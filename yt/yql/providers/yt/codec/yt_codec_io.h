@@ -10,8 +10,8 @@
 #include <yql/essentials/minikql/codegen/codegen.h>
 #endif
 
-#include <yt/cpp/mapreduce/interface/io.h>
-#include <yt/cpp/mapreduce/io/stream_table_reader.h>
+#include <yt/cpp/mapreduce/interface/fwd.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
 
 #include <library/cpp/yson/zigzag.h>
 
@@ -22,8 +22,10 @@
 #include <util/generic/maybe.h>
 #include <util/stream/output.h>
 #include <util/stream/input.h>
-#include <util/stream/holder.h>
 #include <util/system/compiler.h>
+
+#include <atomic>
+#include <exception>
 
 namespace NYql {
 
@@ -86,6 +88,12 @@ protected:
 //////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 class TMkqlWriterImpl: public IMkqlWriterImpl {
+public:
+    enum class ERawWriterMode {
+        Default,
+        RpcSkiff,
+    };
+
 protected:
     struct TOutput {
         TOutput(IOutputStream& streams, size_t blockCount, size_t blockSize, NKikimr::NMiniKQL::TStatTimer& timerWrite);
@@ -103,7 +111,7 @@ public:
     TMkqlWriterImpl(IOutputStream& stream, size_t blockCount, size_t blockSize);
     // client writer
     TMkqlWriterImpl(const TVector<NYT::TRawTableWriterPtr>& streams, size_t blockSize);
-    TMkqlWriterImpl(NYT::TRawTableWriterPtr stream, size_t blockSize);
+    TMkqlWriterImpl(NYT::TRawTableWriterPtr stream, size_t blockSize, ERawWriterMode mode = ERawWriterMode::Default);
 
     ~TMkqlWriterImpl();
 
@@ -137,17 +145,32 @@ protected:
     NCodegen::ICodegen::TPtr Codegen_;
 #endif
     TMaybe<ui64> WriteLimit;
+
+private:
+    const NYT::TRawTableWriterPtr RpcStream_;
+    std::exception_ptr RpcWriteError_;
+
+    void CheckRpcWriteError() const;
+    void AbortFailedRpcWrite() noexcept;
 };
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-class TMkqlInput: public THoldingStream<NYT::NDetail::TInputStreamProxy, IInputStream> {
-    using TBase = THoldingStream<NYT::NDetail::TInputStreamProxy, IInputStream>;
+class TMkqlInput final: public NYT::TRawTableReader {
 public:
-    TMkqlInput(::THolder<IInputStream> h)
-        : TBase(std::move(h))
-    {
-    }
+    explicit TMkqlInput(THolder<IInputStream> input);
+
+    bool Retry(const TMaybe<ui32>&, const TMaybe<ui64>&, const std::exception_ptr&) override;
+    void ResetRetries() override;
+    bool HasRangeIndices() const override;
+    void Abort() override;
+    bool IsAborted() const override;
+
+private:
+    size_t DoRead(void* buf, size_t len) override;
+
+    THolder<IInputStream> Input_;
+    std::atomic<bool> Aborted_ = false;
 };
 
 THolder<IInputStream> MakeStringInput(const TString& str, bool decompress);

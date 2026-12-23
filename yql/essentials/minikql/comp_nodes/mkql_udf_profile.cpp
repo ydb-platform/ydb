@@ -4,6 +4,7 @@
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
 #include <yql/essentials/minikql/mkql_alloc.h>
+#include <yql/essentials/utils/hash.h>
 
 #include <library/cpp/hyperloglog/hyperloglog.h>
 
@@ -59,9 +60,8 @@ public:
     }
 
     void RecordCall(TDuration elapsed, ui64 argsHash) {
-        // shuffle bits by multiply to the fibonacci constant, HLL uses mostly high bits
-        // https://probablydance.com/2018/06/16/fibonacci-hashing-the-optimization-that-the-world-forgot-or-a-better-alternative-to-integer-modulo/
-        argsHash = 11400714819323198485LLU * argsHash;
+        // HLL uses mostly high bits, so we need to reshuffle here.
+        argsHash = NYql::SplitMix(argsHash);
         ++CallCount_;
         TotalTime_ += elapsed;
         if (elapsed >= MinTime_) {

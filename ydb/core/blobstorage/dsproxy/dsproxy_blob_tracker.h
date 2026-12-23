@@ -98,13 +98,14 @@ namespace NKikimr {
             }
         }
 
-        TBlobStorageGroupInfo::EBlobState GetBlobState(const TBlobStorageGroupInfo *info, bool *lostByIngress) const {
-            const auto& checker = info->GetQuorumChecker();
-            TBlobStorageGroupInfo::EBlobState state = checker.GetBlobState(PresentParts, FaultyDisks);
+        TBlobStorageGroupInfo::EBlobState GetBlobState(const TBlobStorageGroupInfo *info, bool *lostByIngress,
+                const TBlobStorageGroupInfo::TGroupVDisks* failedGroupDisks = nullptr) const {
+            const ui32 hash = FullId.Hash();
+            auto state = info->GetBlobState(hash, PresentParts, FaultyDisks, failedGroupDisks);
 
             if (state == TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY || state == TBlobStorageGroupInfo::EBS_DISINTEGRATED) {
                 // if the blob seems lost/never written according to fitting parts, fall back to all seen parts
-                state = checker.GetBlobState(PresentUnconditionally, FaultyDisks);
+                state = info->GetBlobState(hash, PresentUnconditionally, FaultyDisks, failedGroupDisks);
                 if (state == TBlobStorageGroupInfo::EBS_FULL) { // but restore this blob's layout correctly then
                     state = TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY;
                 }
@@ -112,7 +113,7 @@ namespace NKikimr {
 
             // check if the blob was completely written according to returned Ingress information
             const bool fullByIngress = HasIngress &&
-                checker.GetBlobState(TSubgroupPartLayout::CreateFromIngress(Ingress, info->Type),
+                info->GetBlobState(hash, TSubgroupPartLayout::CreateFromIngress(Ingress, info->Type),
                 TBlobStorageGroupInfo::TSubgroupVDisks(&info->GetTopology())) == TBlobStorageGroupInfo::EBS_FULL;
 
             // in case we have an ingress and we don't have all the replicas, we can update the state accoring to ingress

@@ -1,0 +1,15 @@
+package NSc.NBenchmark;
+
+message TItem {
+    optional int64 Id = 1;
+    optional string Name = 2;
+    optional double Score = 3;
+    optional bool Enabled = 4;
+    optional bytes Payload = 5;
+}
+
+message TInput {
+    repeated int64 Numbers = 1;
+    repeated TItem Items = 2;
+    map<string, TItem> ItemMap = 3;
+}

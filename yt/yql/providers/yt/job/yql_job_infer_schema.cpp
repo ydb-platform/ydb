@@ -2,6 +2,8 @@
 
 #include <yt/yql/providers/yt/lib/infer_schema/infer_schema.h>
 
+#include <yt/cpp/mapreduce/io/job_reader.h>
+#include <yt/cpp/mapreduce/io/job_writer.h>
 #include <yt/cpp/mapreduce/io/node_table_reader.h>
 #include <yt/cpp/mapreduce/io/node_table_writer.h>
 #include <library/cpp/yson/node/node_io.h>

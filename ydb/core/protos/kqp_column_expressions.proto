@@ -1,0 +1,39 @@
+syntax = "proto2";
+
+package NKikimrKqp;
+
+import "ydb/core/protos/flat_scheme_op.proto";
+import "ydb/public/api/protos/ydb_issue_message.proto";
+import "ydb/public/api/protos/ydb_status_codes.proto";
+
+message TColumnExpressionValidationInput {
+    // Writable DEFAULT expressions must be stored and carry no dependency names.
+    repeated NKikimrSchemeOp.TColumnDescription ArbitraryDefaults = 1;
+
+    // Each column carries its expression and any previously recorded dependency names.
+    // Validation derives the actual dependency names from the SQL text.
+    repeated NKikimrSchemeOp.TColumnDescription Generated = 2;
+
+    // The remaining columns available to generated expressions. Only their types and
+    // whether they are generated are needed. Columns being validated supply their own types.
+    repeated NKikimrSchemeOp.TColumnDescription ContextColumns = 3;
+}
+
+message TEvValidateColumnExpressionsRequest {
+    optional TColumnExpressionValidationInput Input = 1;
+    // Required. Absolute deadline in microseconds since the Unix epoch.
+    optional uint64 DeadlineMicros = 2;
+    // Identify the database whose compute route is rechecked for serverless validation.
+    optional string LogicalDatabase = 3;
+    // Verify that a remotely selected compiler still serves this compute database.
+    optional string ExpectedComputeDatabase = 4;
+}
+
+message TEvValidateColumnExpressionsResponse {
+    optional Ydb.StatusIds.StatusCode Status = 1;
+    repeated Ydb.Issue.IssueMessage Issues = 2;
+    // On success, contains one column per expression. Only column Name and
+    // DefaultFromExpression.DependencyColumnNames are populated (DEFAULT has none).
+    // Expression text, expression mode and all other column/table fields are absent.
+    optional NKikimrSchemeOp.TTableDescription Result = 3;
+}

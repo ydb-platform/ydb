@@ -201,6 +201,11 @@ void TTableMountInfo::ValidateReplicationLog() const
     }
 }
 
+bool TTableMountInfo::IsUsingHunkStorage() const
+{
+    return HunkStorageId && (IsOrdered() || IsPhysicallyLog());
+}
+
 TTableMountInfoPtr TTableMountInfo::Clone() const
 {
     return New<TTableMountInfo>(*this);

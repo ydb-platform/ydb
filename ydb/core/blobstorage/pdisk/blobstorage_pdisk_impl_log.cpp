@@ -116,8 +116,8 @@ bool TPDisk::InitCommonLogger() {
         }
         CommonLogger->SwitchToNewChunk(TReqId(TReqId::InitCommonLoggerSwitchToNewChunk, 0), nullptr);
 
-        // Log chunk can be collected as soon as no one needs it
-        ChunkState[chunkIdx].CommitState = TChunkState::DATA_COMMITTED;
+        // The full log chunk is released like any other committed log chunk as soon as no one needs it
+        ChunkState[chunkIdx].CommitState = TChunkState::LOG_COMMITTED;
     }
     bool isOk = LogNonceJump(InitialPreviousNonce);
     return isOk;
@@ -319,6 +319,13 @@ bool TPDisk::ProcessChunk0(const NPDisk::TEvReadLogResult &readLogResult, TStrin
     // Set initial chunk owners
     // Use actual format info to set busy chunks mask
     ui32 chunkCount = (ui32)(Format.DiskSize / (ui64)Format.ChunkSize);
+    if (SysLogRecord.LogHeadChunkIdx < Format.SystemChunkCount || SysLogRecord.LogHeadChunkIdx >= chunkCount) {
+        errorReason = TStringBuilder() << "Invalid LogHeadChunkIdx# " << SysLogRecord.LogHeadChunkIdx
+            << " SystemChunkCount# " << Format.SystemChunkCount << " chunkCount# " << chunkCount;
+        YDB_LOG_P_LOG(PRI_ERROR, errorReason,
+            {"marker", "BPD101"});
+        return false;
+    }
     Y_VERIFY_DEBUG_S(ChunkState.size() == 0, PCtx->PDiskLogPrefix);
     ChunkState = TVector<TChunkState>(chunkCount);
     Y_VERIFY_S(ChunkState.size() >= Format.SystemChunkCount, PCtx->PDiskLogPrefix);
@@ -502,6 +509,13 @@ bool TPDisk::ProcessChunk0(const NPDisk::TEvReadLogResult &readLogResult, TStrin
         Y_VERIFY_S(lastSysLogRecord.size() >= minSize, PCtx->PDiskLogPrefix
                 << "SysLogRecord is too small, minSize# " << minSize << " size# " << lastSysLogRecord.size());
         FirstLogChunkToParseCommits = ReadUnaligned<ui32>(firstChunk);
+        if (FirstLogChunkToParseCommits < Format.SystemChunkCount || FirstLogChunkToParseCommits >= chunkCount) {
+            errorReason = TStringBuilder() << "Invalid FirstLogChunkToParseCommits# " << FirstLogChunkToParseCommits
+                << " SystemChunkCount# " << Format.SystemChunkCount << " chunkCount# " << chunkCount;
+            YDB_LOG_P_LOG(PRI_ERROR, errorReason,
+                {"marker", "BPD102"});
+            return false;
+        }
     }
 
     bool suppressCompatibilityCheck = Cfg->FeatureFlags.GetSuppressCompatibilityCheck();
@@ -796,6 +810,7 @@ void TPDisk::WriteSysLogRestorePoint(TCompletionAction *action, TReqId reqId, NW
         if (chunkStateSize > i
                 && (ChunkState[i].CommitState == TChunkState::DATA_COMMITTED
                     || ChunkState[i].CommitState == TChunkState::DATA_COMMITTED_DELETE_IN_PROGRESS
+                    || ChunkState[i].CommitState == TChunkState::DATA_COMMITTED_DECOMMIT_IN_PROGRESS
                     || ChunkState[i].CommitState == TChunkState::DATA_COMMITTED_DELETE_ON_QUARANTINE)
                 && IsOwnerUser(ChunkState[i].OwnerId)) {
             info.OwnerId = ChunkState[i].OwnerId;
@@ -916,9 +931,11 @@ void TPDisk::ProcessLogWriteBatch(TVector<TLogWrite*> logWrites, TVector<TLogWri
 
     for (TLogWrite *logCommit : commits) {
         TStringStream errorReason;
-        NKikimrProto::EReplyStatus status = ValidateRequest(logCommit, errorReason);
+        NKikimrProto::EReplyStatus status = ValidateRequest(logCommit);
         if (status == NKikimrProto::OK) {
             status = BeforeLoggingCommitRecord(*logCommit, errorReason);
+        } else {
+            PrintValidationError(logCommit, errorReason);
         }
         if (status != NKikimrProto::OK) {
             PrepareLogError(logCommit, errorReason, status);
@@ -932,8 +949,7 @@ void TPDisk::ProcessLogWriteBatch(TVector<TLogWrite*> logWrites, TVector<TLogWri
         Y_VERIFY_DEBUG_S(logWrite, PCtx->PDiskLogPrefix);
         Mon.LogQueueTime.Increment(logWrite->LifeDurationMs(now));
         logOperationSizeBytes += logWrite->Data.size();
-        TStringStream errorReason;
-        NKikimrProto::EReplyStatus status = ValidateRequest(logWrite, errorReason);
+        NKikimrProto::EReplyStatus status = ValidateRequest(logWrite);
         if (status == NKikimrProto::OK) {
             logWrite->Span.Event("PDisk.BeforeBlockDevice");
             LogWrite(*logWrite, logChunksToCommit);
@@ -942,6 +958,8 @@ void TPDisk::ProcessLogWriteBatch(TVector<TLogWrite*> logWrites, TVector<TLogWri
                 traceId = std::move(logWriteTraceId);
             }
         } else {
+            TStringStream errorReason;
+            PrintValidationError(logWrite, errorReason);
             PrepareLogError(logWrite, errorReason, status);
         }
     }
@@ -1102,12 +1120,11 @@ void TPDisk::LogWrite(TLogWrite &evLog, TVector<ui32> &logChunksToCommit) {
             << " Marker# BPD70";
         YDB_LOG_P_LOG(PRI_ERROR, str.Str(),
             {"marker", "BPD70"});
-        evLog.Result.Reset(new NPDisk::TEvLogResult(NKikimrProto::OUT_OF_SPACE,
+        evLog.Result.emplace(NKikimrProto::OUT_OF_SPACE,
             NotEnoughDiskSpaceStatusFlags(evLog.Owner, evLog.OwnerGroupType), str.Str(),
-            Keeper.GetLogChunkCount()));
-        Y_VERIFY_S(evLog.Result.Get(), PCtx->PDiskLogPrefix);
+            Keeper.GetLogChunkCount());
         evLog.Result->Headroom = Keeper.GetSpaceHeadroom(evLog.Owner);
-        evLog.Result->Results.push_back(NPDisk::TEvLogResult::TRecord(evLog.Lsn, evLog.Cookie));
+        evLog.Result->Results.emplace_back(evLog.Lsn, evLog.Cookie);
         return;
     }
     if (!CommonLogger->NextChunks.empty()) {
@@ -1172,11 +1189,10 @@ void TPDisk::LogWrite(TLogWrite &evLog, TVector<ui32> &logChunksToCommit) {
     }
     Y_VERIFY_S(CommonLogger->NextChunks.empty(), PCtx->PDiskLogPrefix);
 
-    evLog.Result.Reset(new NPDisk::TEvLogResult(NKikimrProto::OK,
-        GetStatusFlags(OwnerSystem, evLog.OwnerGroupType), "", Keeper.GetLogChunkCount()));
-    Y_VERIFY_S(evLog.Result.Get(), PCtx->PDiskLogPrefix);
+    evLog.Result.emplace(NKikimrProto::OK,
+        GetStatusFlags(OwnerSystem, evLog.OwnerGroupType), "", Keeper.GetLogChunkCount());
     evLog.Result->Headroom = Keeper.GetSpaceHeadroom(evLog.Owner);
-    evLog.Result->Results.push_back(NPDisk::TEvLogResult::TRecord(evLog.Lsn, evLog.Cookie));
+    evLog.Result->Results.emplace_back(evLog.Lsn, evLog.Cookie);
 }
 
 void TPDisk::LogFlush(TCompletionAction *action, TVector<ui32> *logChunksToCommit, TReqId reqId,
@@ -1228,6 +1244,14 @@ NKikimrProto::EReplyStatus TPDisk::BeforeLoggingCommitRecord(const TLogWrite &lo
             return NKikimrProto::ERROR;
         }
     }
+    if (TPDisk::IS_SHRED_ENABLED) {
+        for (ui32 chunkIdx : logWrite.CommitRecord.DirtyChunks) {
+            if (chunkIdx >= ChunkState.size()) {
+                outErrorReason << "Invalid DirtyChunks chunkIdx# " << chunkIdx << " total# " << ChunkState.size();
+                return NKikimrProto::ERROR;
+            }
+        }
+    }
 
     for (ui32 chunkIdx : logWrite.CommitRecord.CommitChunks) {
         if (ChunkState[chunkIdx].CommitState == TChunkState::DATA_RESERVED) {
@@ -1243,26 +1267,15 @@ NKikimrProto::EReplyStatus TPDisk::BeforeLoggingCommitRecord(const TLogWrite &lo
     }
     bool isDirtyMarked = false;
     if (TPDisk::IS_SHRED_ENABLED) {
-        bool isLogged = false;
         for (ui32 chunkIdx : logWrite.CommitRecord.DirtyChunks) {
-            if (chunkIdx >= ChunkState.size()) {
-                if (!isLogged) {
-                    isLogged = true;
-                    YDB_LOG_CRIT_CTX(*PCtx->ActorSystem, "Commit DirtyChunk contains invalid",
-                        {"PDiskLogPrefix", PCtx->PDiskLogPrefix},
-                        {"chunkIdx", chunkIdx},
-                        {"shredGeneration", ShredGeneration});
-                }
-            } else {
-                if (!ChunkState[chunkIdx].IsDirty) {
-                    ChunkState[chunkIdx].IsDirty = true;
-                    isDirtyMarked = true;
-                    YDB_LOG_DEBUG_CTX(*PCtx->ActorSystem, "Marked as dirty",
-                        {"PDiskLogPrefix", PCtx->PDiskLogPrefix},
-                        {"chunkIdx", chunkIdx},
-                        {"chunkShredGeneration", ChunkState[chunkIdx].ShredGeneration},
-                        {"shredGeneration", ShredGeneration});
-                }
+            if (!ChunkState[chunkIdx].IsDirty) {
+                ChunkState[chunkIdx].IsDirty = true;
+                isDirtyMarked = true;
+                YDB_LOG_DEBUG_CTX(*PCtx->ActorSystem, "Marked as dirty",
+                    {"PDiskLogPrefix", PCtx->PDiskLogPrefix},
+                    {"chunkIdx", chunkIdx},
+                    {"chunkShredGeneration", ChunkState[chunkIdx].ShredGeneration},
+                    {"shredGeneration", ShredGeneration});
             }
         }
     }
@@ -1471,7 +1484,7 @@ void TPDisk::DeleteChunk(ui32 chunkIdx, TOwner owner) {
         Y_VERIFY_S(state.OwnerId == owner, PCtx->PDiskLogPrefix); // TODO DELETE
         state.OwnerId = OwnerUnallocated;
         state.CommitState = TChunkState::FREE;
-        Keeper.PushFreeOwnerChunk(owner, chunkIdx);
+        ReturnChunkToFreeList(owner, chunkIdx);
         break;
     case TChunkState::DATA_COMMITTED_DELETE_ON_QUARANTINE:
         // Mark chunk as quarantine, so it will be released through default quarantine way
@@ -1547,15 +1560,15 @@ void TPDisk::OnLogCommitDone(TLogCommitDone &req) {
         if (ShredIsWaitingForCutLog) {
             isContinueShredScheduled = true;
         }
-        THolder<TCompletionEventSender> completion(isContinueShredScheduled ?
-            new TCompletionEventSender(this, PCtx->PDiskActor, new NPDisk::TEvContinueShred()) :
-            new TCompletionEventSender(this));
-        if (ReleaseUnusedLogChunks(completion.Get())) {
+        auto completion = isContinueShredScheduled
+            ? std::make_unique<TCompletionEventSender>(this, PCtx->PDiskActor, NActors::MakeEventUnique<NPDisk::TEvContinueShred>())
+            : std::make_unique<TCompletionEventSender>(this);
+        if (ReleaseUnusedLogChunks(completion.get())) {
             if (isContinueShredScheduled) {
                 ShredIsWaitingForCutLog = 0;
                 ContinueShredsInFlight++;
             }
-            WriteSysLogRestorePoint(completion.Release(), req.ReqId, {}); // FIXME: wilson
+            WriteSysLogRestorePoint(completion.release(), req.ReqId, {}); // FIXME: wilson
         } else {
             isContinueShredScheduled = false;
         }
@@ -1566,8 +1579,8 @@ void TPDisk::OnLogCommitDone(TLogCommitDone &req) {
             ShredIsWaitingForCutLog = 0;
             if (ContinueShredsInFlight == 0) {
                 ContinueShredsInFlight++;
-                PCtx->ActorSystem->Send(new IEventHandle(
-                    PCtx->PDiskActor, PCtx->PDiskActor, new TEvContinueShred(), 0, 0));
+                PCtx->ActorSystem->Send(IEventHandle::Create(
+                    PCtx->PDiskActor, PCtx->PDiskActor, NActors::NewEvent<TEvContinueShred>(), 0, 0));
             }
         }
     }
@@ -1584,9 +1597,8 @@ void TPDisk::MarkChunksAsReleased(TReleaseChunks& req) {
     }
 
     if (req.IsChunksFromLogSplice) {
-        auto *releaseReq = ReqCreator.CreateFromArgs<TReleaseChunks>(std::move(req.ChunksToRelease));
-
-        auto flushAction = MakeHolder<TCompletionEventSender>(this, THolder<TReleaseChunks>(releaseReq));
+        std::unique_ptr<TReleaseChunks> releaseReq(ReqCreator.CreateFromArgs<TReleaseChunks>(std::move(req.ChunksToRelease)));
+        auto flushAction = std::make_unique<TCompletionEventSender>(this, std::move(releaseReq));
 
         ui64 nonce = req.GapStart->LastNonce;
         ui32 desiredSectorIdx = UsableSectorsPerLogChunk();
@@ -1601,7 +1613,7 @@ void TPDisk::MarkChunksAsReleased(TReleaseChunks& req) {
         ui64 expectedNonce = req.GapEnd->DesiredPrevChunkLastNonce + 1;
 
         req.GapEnd->IsEndOfSplice = true;
-        writer.WriteNextChunkReference(req.GapEnd->ChunkIdx, expectedNonce, flushAction.Release(), {}, {});
+        writer.WriteNextChunkReference(req.GapEnd->ChunkIdx, expectedNonce, flushAction.release(), {}, {});
         YDB_LOG_P_LOG(PRI_INFO, "Write nextChunkReference",
             {"marker", "BPD81"},
             {"gapStartChunkIdx", req.GapStart->ChunkIdx},
@@ -1622,10 +1634,10 @@ void TPDisk::InitiateReadSysLog(const TActorId &pDiskActor) {
     Y_VERIFY_S(InitPhase == EInitPhase::Uninitialized, PCtx->PDiskLogPrefix
             << "expect InitPhase to be Uninitialized, but InitPhase# " << InitPhase.load());
     ui32 formatSectorsSize = FormatSectorSize * ReplicationFactor;
-    THolder<TEvReadFormatResult> evReadFormatResult(new TEvReadFormatResult(formatSectorsSize, UseHugePages));
+    auto evReadFormatResult = NActors::MakeEventUnique<TEvReadFormatResult>(formatSectorsSize, UseHugePages);
     ui8 *formatSectors = evReadFormatResult->FormatSectors.Get();
     BlockDevice->PreadAsync(formatSectors, formatSectorsSize, 0,
-        new TCompletionEventSender(this, pDiskActor, evReadFormatResult.Release()), TReqId(TReqId::InitialFormatRead, 0), {});
+        new TCompletionEventSender(this, pDiskActor, std::move(evReadFormatResult)), TReqId(TReqId::InitialFormatRead, 0), {});
     *Mon.PDiskState = NKikimrBlobStorage::TPDiskState::InitialFormatRead;
     *Mon.PDiskDetailedState = TPDiskMon::TPDisk::BootingFormatRead;
     InitPhase = EInitPhase::ReadingSysLog;
@@ -1656,7 +1668,7 @@ void TPDisk::ProcessReadLogResult(const NPDisk::TEvReadLogResult &evReadLogResul
 
         }
         errStr << "evReadLogResult# " << evReadLogResult.ToString() << " Marker# BPD88";
-        PCtx->ActorSystem->Send(pDiskActor, new TEvLogInitResult(false, errStr.Str()));
+        PCtx->ActorSystem->Send(pDiskActor, NActors::NewEvent<TEvLogInitResult>(false, errStr.Str()));
         return;
     }
 
@@ -1671,7 +1683,7 @@ void TPDisk::ProcessReadLogResult(const NPDisk::TEvReadLogResult &evReadLogResul
                 *Mon.PDiskState = NKikimrBlobStorage::TPDiskState::InitialSysLogParseError;
                 *Mon.PDiskBriefState = TPDiskMon::TPDisk::Error;
                 *Mon.PDiskDetailedState = TPDiskMon::TPDisk::ErrorInitialSysLogParse;
-                PCtx->ActorSystem->Send(pDiskActor, new TEvLogInitResult(false,
+                PCtx->ActorSystem->Send(pDiskActor, NActors::NewEvent<TEvLogInitResult>(false,
                     errorReason));
                 return;
             }
@@ -1689,7 +1701,7 @@ void TPDisk::ProcessReadLogResult(const NPDisk::TEvReadLogResult &evReadLogResul
                 *Mon.PDiskState = NKikimrBlobStorage::TPDiskState::InitialCommonLogParseError;
                 *Mon.PDiskBriefState = TPDiskMon::TPDisk::Error;
                 *Mon.PDiskDetailedState = TPDiskMon::TPDisk::ErrorInitialCommonLogParse;
-                PCtx->ActorSystem->Send(pDiskActor, new TEvLogInitResult(false,
+                PCtx->ActorSystem->Send(pDiskActor, NActors::NewEvent<TEvLogInitResult>(false,
                             "Error while parsing common log at booting state"));
                 return;
             }
@@ -1791,7 +1803,7 @@ void TPDisk::ProcessReadLogResult(const NPDisk::TEvReadLogResult &evReadLogResul
                     *Mon.PDiskState = NKikimrBlobStorage::TPDiskState::ChunkQuotaError;
                     *Mon.PDiskBriefState = TPDiskMon::TPDisk::Error;
                     *Mon.PDiskDetailedState = TPDiskMon::TPDisk::ErrorCalculatingChunkQuotas;
-                    PCtx->ActorSystem->Send(pDiskActor, new TEvLogInitResult(false, errorReason));
+                    PCtx->ActorSystem->Send(pDiskActor, NActors::NewEvent<TEvLogInitResult>(false, errorReason));
                     return;
                 }
             }
@@ -1825,7 +1837,7 @@ void TPDisk::ProcessReadLogResult(const NPDisk::TEvReadLogResult &evReadLogResul
                     *Mon.PDiskState = NKikimrBlobStorage::TPDiskState::CommonLoggerInitError;
                     *Mon.PDiskBriefState = TPDiskMon::TPDisk::Error;
                     *Mon.PDiskDetailedState = TPDiskMon::TPDisk::ErrorCommonLoggerInit;
-                    PCtx->ActorSystem->Send(pDiskActor, new TEvLogInitResult(false, "Error in common logger init"));
+                    PCtx->ActorSystem->Send(pDiskActor, NActors::NewEvent<TEvLogInitResult>(false, "Error in common logger init"));
                     return;
                 }
             }
@@ -1836,11 +1848,12 @@ void TPDisk::ProcessReadLogResult(const NPDisk::TEvReadLogResult &evReadLogResul
             *Mon.PDiskDetailedState = TPDiskMon::TPDisk::EverythingIsOk;
 
             if (Cfg->ReadOnly) {
-                PCtx->ActorSystem->Send(pDiskActor, new TEvLogInitResult(true, "OK"));
+                PCtx->ActorSystem->Send(pDiskActor, NActors::NewEvent<TEvLogInitResult>(true, "OK"));
             } else {
-                auto completion = MakeHolder<TCompletionEventSender>(this, pDiskActor, new TEvLogInitResult(true, "OK"));
-                ReleaseUnusedLogChunks(completion.Get());
-                WriteSysLogRestorePoint(completion.Release(), TReqId(TReqId::AfterInitCommonLoggerSysLog, 0), {});
+                auto completion = std::make_unique<TCompletionEventSender>(
+                    this, pDiskActor, NActors::MakeEventUnique<TEvLogInitResult>(true, "OK"));
+                ReleaseUnusedLogChunks(completion.get());
+                WriteSysLogRestorePoint(completion.release(), TReqId(TReqId::AfterInitCommonLoggerSysLog, 0), {});
             }
 
             // Start reading metadata.

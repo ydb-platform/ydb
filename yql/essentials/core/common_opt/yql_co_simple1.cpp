@@ -1,9 +1,11 @@
 #include "yql_co.h"
+#include "yql_co_ifpresent.h"
 #include "yql_co_sqlin.h"
 #include "yql_co_pgselect.h"
 #include "yql_co_sqlselect.h"
 #include "yql_co_yqlselect.h"
 
+#include <yql/essentials/core/langver/feature.gen.h>
 #include <yql/essentials/core/sql_types/yql_atom_enums.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_join.h>
@@ -3440,11 +3442,6 @@ TExprNode::TPtr DoNormalizeFrames(const TExprNode::TPtr& sortSpec, const TExprNo
 
     normalized.clear();
     for (auto& winOn : frames->ChildrenList()) {
-        if (hasAnsiCumeDists(winOn)) {
-            normalized.push_back(winOn);
-            continue;
-        }
-
         TWindowFrameSettings frameSettings = TWindowFrameSettings::Parse(*winOn, ctx);
         if (frameSettings.GetFrameType() == EFrameType::FrameByRows) {
             // TODO: maybe we need to rewrite non-trivial ROWS frames also
@@ -3459,8 +3456,8 @@ TExprNode::TPtr DoNormalizeFrames(const TExprNode::TPtr& sortSpec, const TExprNo
             auto item = winOn->Child(i)->Child(1);
             // all non-aggregating window functions except first_value/last_value/nth_value work on partition, not frame,
             // so we rewrite their frames to most basic one - ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-            // (first_value/last_value/nth_value are handled by WindowTraits)
-            if (item->IsCallable("WindowTraits")) {
+            // first_value/last_value/nth_value use WindowTraits; ANSI CumeDist keeps its RANGE frame.
+            if (item->IsCallable("WindowTraits") || (item->IsCallable("CumeDist") && HasSetting(item->Tail(), "ansi"))) {
                 winOnChildrenRest.push_back(winOn->ChildPtr(i));
                 continue;
             }
@@ -4339,7 +4336,7 @@ bool IsSomeMergeLambda(const TExprNode& lambda) {
     return &body == &a || &body == &b;
 }
 
-TExprNode::TPtr NarrowTraitsLambdaOutputToFields(TCoLambda lambda, ui32 requiredArgsCount, const TSet<TString>& usedFields, TExprContext& ctx) {
+TExprNode::TPtr NarrowTraitsLambdaOutputToFields(TCoLambda lambda, const TSet<TString>& usedFields, TExprContext& ctx) {
     const TTypeAnnotationNode* bodyType = lambda.Body().Ref().GetTypeAnn();
     if (bodyType->GetKind() != ETypeAnnotationKind::Struct) {
         return nullptr;
@@ -4357,40 +4354,9 @@ TExprNode::TPtr NarrowTraitsLambdaOutputToFields(TCoLambda lambda, ui32 required
     }
     auto subsetType = ctx.MakeType<TStructExprType>(subsetItems);
 
-    const ui32 argCount = lambda.Args().Size();
-    if (argCount != requiredArgsCount) {
-        return nullptr;
-    }
-
-    const auto pos = lambda.Pos();
-    const auto& lambdaRef = lambda.Ref();
-    if (argCount == 1) {
-        return ctx.Builder(pos)
-            .Lambda()
-                .Param("state")
-                .Callable("CastStruct")
-                    .Apply(0, lambdaRef)
-                        .With(0, "state")
-                    .Seal()
-                    .Add(1, ExpandType(lambda.Body().Pos(), *subsetType, ctx))
-                .Seal()
-            .Seal()
-            .Build();
-    } else {
-        return ctx.Builder(pos)
-            .Lambda()
-                .Param("state")
-                .Param("item")
-                .Callable("CastStruct")
-                    .Apply(0, lambdaRef)
-                        .With(0, "state")
-                        .With(1, "item")
-                    .Seal()
-                    .Add(1, ExpandType(lambda.Body().Pos(), *subsetType, ctx))
-                .Seal()
-            .Seal()
-            .Build();
-    }
+    auto body = ctx.NewCallable(lambda.Body().Pos(), "CastStruct",
+                                {lambda.Body().Ptr(), ExpandType(lambda.Body().Pos(), *subsetType, ctx)});
+    return ctx.DeepCopyLambda(*ctx.ChangeChild(lambda.Ref(), TCoLambda::idx_Body, std::move(body)));
 }
 
 } // namespace
@@ -5631,23 +5597,15 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
     };
 
     map["If"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
-        for (auto i = 0U; i < node->ChildrenSize() - 1U; ++++i) {
-            if (node->Child(i)->IsCallable("Bool")) {
-                YQL_CLOG(DEBUG, Core) << node->Content() << " over " << node->Child(i)->Content() << " '" << node->Child(i)->Head().Content();
-                auto children = node->ChildrenList();
-                if (FromString<bool>(children[i]->Head().Content())) {
-                    const auto last = i;
-                    children[last] = std::move(children[++i]);
-                    children.resize(i);
-                } else {
-                    auto it = children.cbegin();
-                    std::advance(it, i);
-                    children.erase(it, it + 2U);
-                 }
-                 auto res = children.size() > 1U ? ctx.ChangeChildren(*node, std::move(children)) : children.front();
-                 res = KeepWorld(res, *node, ctx, *optCtx.Types);
-                 return res;
+        if (node->Head().IsCallable("Bool")) {
+            const auto value = FromString<bool>(node->Head().Head().Content());
+            YQL_CLOG(DEBUG, Core) << node->Content() << " over Bool '" << node->Head().Head().Content();
+            auto res = node->ChildPtr(value ? 1U : 2U);
+            // The Assume* callables require the container itself, not an optional wrapping it.
+            if (node->GetTypeAnn()->GetKind() != ETypeAnnotationKind::Optional) {
+                res = KeepConstraints(std::move(res), *node, ctx);
             }
+            return KeepWorld(res, *node, ctx, *optCtx.Types);
         }
 
         if (const auto lastPredicateIndex = node->ChildrenSize() - 3U; node->Child(lastPredicateIndex)->IsCallable("Not")) {
@@ -5671,8 +5629,12 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
         return node;
     };
 
-    map["Chopper"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext&) {
+    map["Chopper"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
+        const auto& groupSwitch = node->Child(2)->Tail();
+        const bool singleGroup = groupSwitch.IsCallable("Bool") && !FromString<bool>(groupSwitch.Head().Content());
+        // The key extractor has no lambda-argument dependencies, so every input item has the same key.
         if (const auto extractor = node->Child(1); !extractor->Tail().GetDependencyScope()->first) {
+            // Substitute the constant key if the handler or group-switch predicate uses its key argument.
             if (IsDepended(node->Tail().Tail(), node->Tail().Head().Head()) || IsDepended(node->Child(2)->Tail(), node->Child(2)->Head().Head())) {
                 YQL_CLOG(DEBUG, Core) << node->Content() << " by constant key.";
                 // clang-format off
@@ -5699,8 +5661,8 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
                     .Seal().Build();
                 // clang-format on
             }
-
-            if (node->Child(2)->Tail().IsCallable("Bool") && !FromString<bool>(node->Child(2)->Tail().Head().Content())) {
+            // Inlining the handler also invokes it on empty input.
+            if (!optCtx.Types->FixedPartitionsByKeysAndLMapBehavior && singleGroup) {
                 YQL_CLOG(DEBUG, Core) << "Drop " << node->Content() << " by constant key.";
                 // clang-format off
                 return ctx.Builder(node->Pos())
@@ -5712,7 +5674,30 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
             }
         }
 
+        // The handler does not use its group stream argument, so only the key of each group is needed.
         if (!IsDepended(node->Tail().Tail(), node->Tail().Head().Tail())) {
+            if (optCtx.Types->FixedPartitionsByKeysAndLMapBehavior && singleGroup) {
+                if (IsDepended(node->Tail().Tail(), node->Tail().Head().Head()) || !IsStrict(node->Child(1)->TailPtr())) {
+                    return node;
+                }
+                // One input row suffices to invoke the independent handler for the only group.
+                // clang-format off
+                auto result = ctx.Builder(node->Pos())
+                    .Callable("OrderedFlatMap")
+                        .Callable(0, "Take")
+                            .Add(0, node->HeadPtr())
+                            .Callable(1, "Uint64")
+                                .Atom(0, "1")
+                            .Seal()
+                        .Seal()
+                        .Lambda(1)
+                            .Param("item")
+                            .Set(node->Tail().TailPtr())
+                        .Seal()
+                    .Seal().Build();
+                // clang-format on
+                return PreserveConstraints(std::move(result), *node, ctx);
+            }
             YQL_CLOG(DEBUG, Core) << node->Content() << " where handler isn't depended on group stream";
             // clang-format off
             return ctx.Builder(node->Pos())
@@ -5753,7 +5738,15 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
         return node;
     };
 
-    map["IfPresent"] = std::bind(&OptimizeIfPresent<true>, _1, _2);
+    map["IfPresent"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
+        if (IsIfPresentFixMultiusageEnabled(optCtx.Types)) {
+            // Defer conversion to FlatMap so flow1 can try IfPresent fusion first.
+            // FlatMap fusion skips outer lambdas whose argument is used in DependsOn.
+            return OptimizeIfPresent<EIfPresentFinalRewrite::None>(node, ctx, *optCtx.Types);
+        }
+
+        return OptimizeIfPresent<EIfPresentFinalRewrite::ConvertToFlatMap>(node, ctx, *optCtx.Types);
+    };
 
     map["Optional"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& /*optCtx*/) {
         YQL_CLOG(DEBUG, Core) << node->Content();
@@ -6051,8 +6044,16 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
             return node;
         }
 
-        auto newInit = NarrowTraitsLambdaOutputToFields(self.InitHandler(), 1, usedFields, ctx);
-        auto newUpdate = NarrowTraitsLambdaOutputToFields(self.UpdateHandler(), 2, usedFields, ctx);
+        const auto update = self.UpdateHandler();
+        const auto state = update.Args().Arg(1);
+        // Forwarding state is safe; other updates must retain every state field they read.
+        if (update.Body().Raw() != state.Raw() &&
+            !HaveFieldsSubset(update.Body().Ptr(), state.Ref(), usedFields, *optCtx.ParentsMap)) {
+            return node;
+        }
+
+        auto newInit = NarrowTraitsLambdaOutputToFields(self.InitHandler(), usedFields, ctx);
+        auto newUpdate = NarrowTraitsLambdaOutputToFields(self.UpdateHandler(), usedFields, ctx);
         if (!newInit || !newUpdate) {
             return node;
         }
@@ -6470,29 +6471,36 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
     };
 
     map["Switch"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
-        TExprNode::TPtr flatMap;
-        for (auto i = 3U; !flatMap && i < node->ChildrenSize(); ++++i) {
-            flatMap = FindNode(node->Child(i)->TailPtr(),
-                [handler = node->Child(i)](const TExprNode::TPtr& child) {
-                    return child->IsCallable({"FlatMap", "OrderedFlatMap"}) && child->Head().IsCallable() && child->Head().IsComplete() && child->Tail().GetDependencyScope()->first == handler
-                        && (ETypeAnnotationKind::Flow == child->Head().GetTypeAnn()->GetKind() || ETypeAnnotationKind::Stream == child->Head().GetTypeAnn()->GetKind());
-                }
-            );
-        }
-
-        if (flatMap) {
-            YQL_CLOG(DEBUG, Core) << node->Content() << " bring out " << flatMap->Content() << " by independent " << flatMap->Head().Content() << " from handler.";
-            auto children = node->ChildrenList();
-            const auto arg = ctx.NewArgument(flatMap->Tail().Head().Head().Pos(), "outsider");
-            TNodeOnNodeOwnedMap replaces((children.size() >> 1U) - 1U);
-            for (auto i = 3U; i < children.size(); ++++i) {
-                const auto ins = replaces.emplace(children[i].Get(), TExprNode::TPtr());
-                if (ins.second) {
-                    ins.first->second = ctx.DeepCopyLambda(*ins.first->first, ctx.ReplaceNode(ins.first->first->TailPtr(), *flatMap, ctx.ReplaceNode(flatMap->Tail().TailPtr(), flatMap->Tail().Head().Head(), arg)));
-                }
-                children[i] = ins.first->second;
+        const bool fixedSwitchBehavior = optCtx.Types->FixedSwitchBehavior;
+        // Hoisting a stream out of the handler would evaluate it even when its branch is empty.
+        if (!fixedSwitchBehavior) {
+            TExprNode::TPtr flatMap;
+            // Look for FlatMap or OrderedFlatMap over a callable that produces a stream or flow
+            // without capturing any lambda arguments. Its mapping lambda must capture the Switch
+            // handler's argument, so the source can move outside Switch while the body stays inside.
+            for (auto i = 3U; !flatMap && i < node->ChildrenSize(); ++++i) {
+                flatMap = FindNode(node->Child(i)->TailPtr(),
+                    [handler = node->Child(i)](const TExprNode::TPtr& child) {
+                        return child->IsCallable({"FlatMap", "OrderedFlatMap"}) && child->Head().IsCallable() && child->Head().IsComplete() && child->Tail().GetDependencyScope()->first == handler
+                            && (ETypeAnnotationKind::Flow == child->Head().GetTypeAnn()->GetKind() || ETypeAnnotationKind::Stream == child->Head().GetTypeAnn()->GetKind());
+                    }
+                );
             }
-            return ctx.ChangeChildren(*flatMap, {CloneCompleteFlow(flatMap->HeadPtr(), ctx), ctx.NewLambda(flatMap->Tail().Pos(), ctx.NewArguments(flatMap->Tail().Head().Pos(), {arg}), ctx.ChangeChildren(*node, std::move(children)))});
+
+            if (flatMap) {
+                YQL_CLOG(DEBUG, Core) << node->Content() << " bring out " << flatMap->Content() << " by independent " << flatMap->Head().Content() << " from handler.";
+                auto children = node->ChildrenList();
+                const auto arg = ctx.NewArgument(flatMap->Tail().Head().Head().Pos(), "outsider");
+                TNodeOnNodeOwnedMap replaces((children.size() >> 1U) - 1U);
+                for (auto i = 3U; i < children.size(); ++++i) {
+                    const auto ins = replaces.emplace(children[i].Get(), TExprNode::TPtr());
+                    if (ins.second) {
+                        ins.first->second = ctx.DeepCopyLambda(*ins.first->first, ctx.ReplaceNode(ins.first->first->TailPtr(), *flatMap, ctx.ReplaceNode(flatMap->Tail().TailPtr(), flatMap->Tail().Head().Head(), arg)));
+                    }
+                    children[i] = ins.first->second;
+                }
+                return ctx.ChangeChildren(*flatMap, {CloneCompleteFlow(flatMap->HeadPtr(), ctx), ctx.NewLambda(flatMap->Tail().Pos(), ctx.NewArguments(flatMap->Tail().Head().Pos(), {arg}), ctx.ChangeChildren(*node, std::move(children)))});
+            }
         }
 
         const auto inputItemType = GetSeqItemType(node->Head().GetTypeAnn());
@@ -6507,6 +6515,13 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
         bool ordered = false;
 
         if (singleInput && singleHandler && node->Child(2)->ChildrenSize() == 1) { // Exactly one index
+            const auto& lambda = *node->Child(3);
+            const auto& arg = lambda.Head().Head();
+            const auto& body = lambda.Tail();
+            // Applying the handler directly must preserve empty input.
+            if (fixedSwitchBehavior && &body != &arg && !(TCoFlatMapBase::Match(&body) && &body.Head() == &arg)) {
+                return node;
+            }
             YQL_CLOG(DEBUG, Core) << node->Content() << " with single input and single handler";
             // clang-format off
             return ctx.Builder(node->Pos())
@@ -7610,6 +7625,13 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
 
     map["SqlAggregateAll"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
         YQL_CLOG(DEBUG, Core) << "Expand " << node->Content();
+        const auto* itemType = GetSeqItemType(node->Head().GetTypeAnn());
+        const auto mode = optCtx.Types->EmptyStructDistinctMode.GetOrElse(
+            IsAvailable(NFeature::FixSqlAggregateAllEmptyStruct, *optCtx.Types) ? EEmptyStructDistinctMode::New : EEmptyStructDistinctMode::Legacy);
+        if (mode == EEmptyStructDistinctMode::New && itemType && itemType->Cast<TStructExprType>()->GetSize() == 0) {
+            auto one = ctx.NewCallable(node->Pos(), "Uint64", {ctx.NewAtom(node->Pos(), "1")});
+            return KeepColumnOrder(ctx.NewCallable(node->Pos(), "Take", {node->HeadPtr(), one}), *node, ctx, *optCtx.Types);
+        }
         auto voidNode = ctx.NewCallable(node->Pos(), "Void", {});
         auto emptyTuple = ctx.NewList(node->Pos(), {});
         auto res = ctx.NewCallable(node->Pos(), "Aggregate", { node->HeadPtr(), voidNode, emptyTuple, emptyTuple});
@@ -7924,7 +7946,7 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
     map["PgIsUnknown"] = std::bind(&ExpandPgIsUnknown, _1, _2);
     map["PgCast"] = std::bind(&OptimizePgCastOverPgConst, _1, _2);
 
-    map["Ensure"] = [](const TExprNode::TPtr& node, TExprContext& /*ctx*/, TOptimizeContext& /*optCtx*/) {
+    map["Ensure"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
         TCoEnsure self(node);
         TMaybeNode<TCoBool> pred;
         if (self.Predicate().Maybe<TCoJust>()) {
@@ -7935,22 +7957,28 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
 
         if (pred && FromString<bool>(pred.Cast().Literal().Value())) {
             YQL_CLOG(DEBUG, Core) << node->Content() << " with literal True";
-            return self.Value().Ptr();
+            return KeepWorld(self.Value().Ptr(), *node, ctx, *optCtx.Types);
         }
         return node;
     };
 
     map["PartitionsByKeys"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
-        if (IsEmpty(node->Head(), *optCtx.Types)) {
-            if (FindNode(&node->Tail(),
-                    [](const TExprNode::TPtr& child) { return child->IsCallable({"EmptyIterator", "ToFlow"}) && child->ChildrenSize() > 1;})) {
-                return node;
+        if (!optCtx.Types->FixedPartitionsByKeysAndLMapBehavior) {
+            if (IsEmpty(node->Head(), *optCtx.Types)) {
+                if (FindNode(&node->Tail(), [](const TExprNode::TPtr& child) {
+                        return child->IsCallable({"EmptyIterator", "ToFlow"}) && child->ChildrenSize() > 1;
+                    })) {
+                    return node;
+                }
+                auto sequence = KeepConstraints(node->HeadPtr(), node->Tail().Head().Head(), ctx);
+                auto lambdaResult = ctx.Builder(node->Pos()).Apply(node->Tail()).With(0, sequence).Seal().Build();
+                return KeepWorld(lambdaResult, *node, ctx, *optCtx.Types);
             }
+            return node;
+        }
+        if (IsEmpty(node->Head(), *optCtx.Types) && !node->HasSideEffects() && CanRewriteToEmptyContainer(*node)) {
             YQL_CLOG(DEBUG, Core) << node->Content() << " over empty input.";
-
-            TExprNode::TPtr sequence = KeepConstraints(node->HeadPtr(), node->Tail().Head().Head(), ctx);
-            auto lambdaResult = ctx.Builder(node->Pos()).Apply(node->Tail()).With(0, sequence).Seal().Build();
-            return KeepWorld(lambdaResult, *node, ctx, *optCtx.Types);
+            return KeepWorld(MakeEmptyCollectionWithConstraintsFrom(*node, ctx, optCtx), *node, ctx, *optCtx.Types);
         }
         return node;
     };

@@ -4,9 +4,12 @@
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 
 #include <ydb/library/actors/core/log.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/table.h>
 #include <util/string/join.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_SCAN
 
 namespace NKikimr::NArrow::NAccessor {
 
@@ -26,7 +29,7 @@ void TAccessorsCollection::AddCalculated(const ui32 columnId, const arrow::Datum
 
 void TAccessorsCollection::AddInput(const ui32 columnId, const arrow::Datum& data, const bool withFilter) {
     if (data.is_scalar()) {
-        AFL_VERIFY(!withFilter);
+        YDB_LOG_VERIFY_OR_THROW(!withFilter);
         AddConstantVerified(columnId, data.scalar());
         RecordsCountActual = 1;
     } else {
@@ -39,18 +42,19 @@ void TAccessorsCollection::AddVerified(const ui32 columnId, const std::shared_pt
 }
 
 void TAccessorsCollection::AddVerified(const ui32 columnId, const TAccessorCollectedContainer& data, const bool withFilter) {
-    AFL_VERIFY(columnId);
+    YDB_LOG_VERIFY_OR_THROW(columnId);
     if (UseFilter && withFilter && !Filter->IsTotalAllowFilter()) {
         auto filtered = Filter->Apply(data.GetData());
         RecordsCountActual = filtered->GetRecordsCount();
-        AFL_VERIFY(Accessors.emplace(columnId, filtered).second)("id", columnId);
+        YDB_LOG_VERIFY_OR_THROW(Accessors.emplace(columnId, filtered).second,
+            {"id", columnId});
     } else {
         if (Filter->IsTotalAllowFilter()) {
             RecordsCountActual = data->GetRecordsCount();
         } else {
             RecordsCountActual = Filter->GetFilteredCount();
         }
-        AFL_VERIFY(Accessors.emplace(columnId, data).second);
+        YDB_LOG_VERIFY_OR_THROW(Accessors.emplace(columnId, data).second);
     }
 }
 
@@ -65,7 +69,7 @@ std::shared_ptr<arrow::Array> TAccessorsCollection::GetArrayVerified(const ui32 
 }
 
 std::shared_ptr<arrow::Table> TAccessorsCollection::GetTable(const std::vector<ui32>& columnIds) const {
-    AFL_VERIFY(columnIds.size());
+    YDB_LOG_VERIFY_OR_THROW(columnIds.size());
     auto accessors = GetAccessors(columnIds);
     std::vector<std::shared_ptr<arrow::Field>> fields;
     std::vector<std::shared_ptr<arrow::ChunkedArray>> arrays;
@@ -77,11 +81,11 @@ std::shared_ptr<arrow::Table> TAccessorsCollection::GetTable(const std::vector<u
         if (!recordsCount) {
             recordsCount = arr->GetRecordsCount();
         } else {
-            AFL_VERIFY(*recordsCount == arr->GetRecordsCount());
+            YDB_LOG_VERIFY_OR_THROW(*recordsCount == arr->GetRecordsCount());
         }
         ++idx;
     }
-    AFL_VERIFY(recordsCount);
+    YDB_LOG_VERIFY_OR_THROW(recordsCount);
     return arrow::Table::Make(std::make_shared<arrow::Schema>(std::move(fields)), std::move(arrays), *recordsCount);
 }
 
@@ -110,11 +114,13 @@ std::vector<std::shared_ptr<IChunkedArray>> TAccessorsCollection::GetAccessors(c
         if (!recordsCount) {
             recordsCount = accessor->GetRecordsCount();
         } else {
-            AFL_VERIFY(*recordsCount == accessor->GetRecordsCount())("rc", recordsCount)("accessor", accessor->GetRecordsCount());
+            YDB_LOG_VERIFY_OR_THROW(*recordsCount == accessor->GetRecordsCount(),
+                {"rc", recordsCount},
+                {"accessor", accessor->GetRecordsCount()});
         }
         result.emplace_back(accessor);
     }
-    AFL_VERIFY(recordsCount);
+    YDB_LOG_VERIFY_OR_THROW(recordsCount);
     return result;
 }
 
@@ -152,8 +158,8 @@ TAccessorsCollection::TChunkedArguments TAccessorsCollection::GetArguments(
         if (it == Accessors.end()) {
             result.AddScalar(GetConstantScalarVerified(i));
         } else if (specialArgument) {
-            AFL_VERIFY(specialArgumentIndex);
-            AFL_VERIFY(*specialArgumentIndex == index);
+            YDB_LOG_VERIFY_OR_THROW(specialArgumentIndex);
+            YDB_LOG_VERIFY_OR_THROW(*specialArgumentIndex == index);
             if (specialArgument->GetType() == IChunkedArray::EType::Dictionary) {
                 result.AddDictionary(std::static_pointer_cast<TDictionaryArray>(specialArgument), index);
             } else {
@@ -169,13 +175,14 @@ TAccessorsCollection::TChunkedArguments TAccessorsCollection::GetArguments(
 
 std::shared_ptr<IChunkedArray> TAccessorsCollection::GetConstantVerified(const ui32 columnId, const ui32 recordsCount) const {
     auto it = Constants.find(columnId);
-    AFL_VERIFY(it != Constants.end());
-    return std::make_shared<TTrivialArray>(NArrow::TStatusValidator::GetValid(arrow::MakeArrayFromScalar(*it->second, recordsCount)));
+    YDB_LOG_VERIFY_OR_THROW(it != Constants.end());
+    return std::make_shared<TTrivialArray>(NArrow::TStatusValidator::GetValidOrThrow(arrow::MakeArrayFromScalar(*it->second, recordsCount)));
 }
 
 const std::shared_ptr<arrow::Scalar>& TAccessorsCollection::GetConstantScalarVerified(const ui32 columnId) const {
     auto it = Constants.find(columnId);
-    AFL_VERIFY(it != Constants.end())("id", columnId);
+    YDB_LOG_VERIFY_OR_THROW(it != Constants.end(),
+        {"id", columnId});
     return it->second;
 }
 
@@ -279,9 +286,47 @@ std::optional<TAccessorsCollection> TAccessorsCollection::SelectOptional(const s
     }
     if (withFilters) {
         result.UseFilter = UseFilter;
-        result.AddFilter(*Filter);
+        result.Filter = std::make_shared<TColumnFilter>(*Filter);
+        result.RecordsCountActual = Filter->GetFilteredCount();
     }
     return result;
+}
+
+TConclusionStatus TAccessorsCollection::AddFilter(const TColumnFilter& filter) {
+    if (filter.IsTotalAllowFilter()) {
+        // IsTotalAllowFilter() is true for both the sentinel empty filter and a single-span Add(true, N)
+        // carrying row-count metadata; only the latter passes the !IsEmpty() gate below.
+        if (filter.IsEmpty()) {
+            return TConclusionStatus::Success();
+        }
+        // Exclusive duplicate interval: allow-all over explicit row span. Keep metadata for fetch gates.
+        if (!UseFilter && Filter->IsEmpty()) {
+            *Filter = filter;
+            RecordsCountActual = filter.GetFilteredCount();
+        }
+        return TConclusionStatus::Success();
+    }
+    if (!UseFilter) {
+        // The filters are merged position by position, so both have to describe the same row space.
+        YDB_LOG_VERIFY_OR_FAIL(Filter->IsEmpty() || filter.IsEmpty() || Filter->GetRecordsCount() == filter.GetRecordsCount(),
+            {"event", "filter_row_space_mismatch"},
+            {"collected_records", Filter->GetRecordsCount()},
+            {"filter_records", filter.GetRecordsCount()});
+        *Filter = Filter->And(filter);
+    } else {
+        // The filter is applied to the held arrays, so it has to be built over their current length.
+        const std::optional<ui32> currentRecords = Accessors.empty() ? RecordsCountActual : Accessors.begin()->second->GetRecordsCount();
+        YDB_LOG_VERIFY_OR_FAIL(!currentRecords || filter.IsEmpty() || *currentRecords == filter.GetRecordsCountVerified(),
+            {"event", "filter_row_space_mismatch"},
+            {"current_records", currentRecords},
+            {"filter_records", filter.GetRecordsCount()});
+        *Filter = Filter->CombineSequentialAnd(filter);
+        for (auto&& i : Accessors) {
+            i.second = TAccessorCollectedContainer(i.second.GetData()->ApplyFilter(filter, i.second.GetData()));
+        }
+    }
+    RecordsCountActual = Filter->GetFilteredCount();
+    return TConclusionStatus::Success();
 }
 
 void TAccessorsCollection::RemainOnly(const std::vector<ui32>& columns, const bool useAsSequence) {
@@ -304,7 +349,7 @@ void TAccessorsCollection::RemainOnly(const std::vector<ui32>& columns, const bo
             columnIds.erase(i);
         }
     }
-    AFL_VERIFY(columnIds.empty());
+    YDB_LOG_VERIFY_OR_THROW(columnIds.empty());
     for (auto&& i : toRemove) {
         Remove(i);
     }
@@ -331,7 +376,8 @@ TAccessorCollectedContainer::TAccessorCollectedContainer(const arrow::Datum& dat
             Data = std::make_shared<TTrivialChunkedArray>(data.chunked_array());
         }
     } else {
-        AFL_VERIFY(false)("kind", data.ToString());
+        YDB_LOG_VERIFY_OR_THROW(false,
+            {"kind", data});
     }
 }
 

@@ -598,7 +598,7 @@ void THarmonizer::AddPool(IExecutorPool* pool, TSelfPingInfo *pingInfo, bool ign
 
 void THarmonizer::Enable(bool enable) {
     TGuard<TSpinLock> guard(Lock);
-    IsDisabled = enable;
+    IsDisabled = !enable;
 }
 
 std::unique_ptr<IHarmonizer> MakeHarmonizer(ui64 ts) {

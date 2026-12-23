@@ -4,6 +4,12 @@ RECURSE(
 
 PY3TEST()
 
+STYLE_PYTHON()
+
+PY_EXTRA_LINT_FILES(
+    examples/sdk/ld_plugin.py
+)
+
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
 
 ENV(YDB_KV_VOLUME_TOOL_PATH="ydb/tests/stress/kv_volume_tool/kv_volume_tool")
@@ -20,12 +26,15 @@ SPLIT_FACTOR(10)
 DEPENDS(
     ydb/apps/ydb/experimental/ydb
     ydb/tests/stress/kv_volume_tool
+    ydb/tests/functional/udf_store/examples/native_math
+    ydb/tests/functional/udf_store/examples/native_http
     yql/essentials/udfs/examples/dicts
     ydb/tests/functional/udf_store/upload_udf
 )
 
 PEERDIR(
     contrib/python/PyYAML
+    ydb/library/ydb_issue/proto
     ydb/public/api/grpc
     ydb/public/api/protos
     contrib/python/grpcio

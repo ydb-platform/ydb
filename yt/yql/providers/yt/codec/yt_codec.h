@@ -8,7 +8,8 @@
 #include <yql/essentials/minikql/mkql_node.h>
 #include <yql/essentials/minikql/runtime_settings/runtime_settings.h>
 
-#include <yt/cpp/mapreduce/interface/io.h>
+#include <yt/cpp/mapreduce/interface/fwd.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/reader_impl_base.h>
 
 #include <library/cpp/yson/node/node.h>
 
@@ -121,12 +122,14 @@ public:
 
     // Fill specific initialization
     void Init(NCommon::TCodecContext& codecCtx,
-        const TString& outSpecs
+        const TString& outSpecs,
+        NKikimr::NMiniKQL::IStatsRegistry* jobStats = nullptr
     );
 
     // Fill specific initialization
     void Init(NCommon::TCodecContext& codecCtx,
-        const NYT::TNode& outAttrs
+        const NYT::TNode& outAttrs,
+        NKikimr::NMiniKQL::IStatsRegistry* jobStats = nullptr
     );
 
     void SetUseSkiff(const TString& optLLVM, TSystemFields sysFields = {}) {

@@ -1,6 +1,7 @@
 #include "kqp_opt_phy_rules.h"
 #include "predicate_collector.h"
 #include "kqp_opt_phy_olap_filter.h"
+#include <ydb/core/kqp/common/kqp_expr_helpers.h>
 
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/opt/kqp_opt.h>
@@ -775,12 +776,32 @@ TMaybeNode<TExprBase> YqlApplyPushdown(const TExprBase& apply, const TExprNode& 
         replacements.emplace(pptr.Get(), lambdaArgs.back());
     }
 
+    const auto like = TryParseLikeExpression(apply.Ptr());
+    TString likePattern;
+    std::optional<ui32> hintArgument;
+    if (like && ExtractLiteral(like->Pattern, likePattern)) {
+        for (ui32 i = 0; i < members.size(); ++i) {
+            if (members[i] == like->Column) {
+                hintArgument = static_cast<ui32>(externalArgs.size() + i);
+                break;
+            }
+        }
+    }
 
-    return Build<TKqpOlapApply>(ctx, apply.Pos())
+    auto built = Build<TKqpOlapApply>(ctx, apply.Pos())
         .Lambda(ctx.NewLambda(apply.Pos(), ctx.NewArguments(argument.Pos(), std::move(lambdaArgs)), ctx.ReplaceNodes(apply.Ptr(), replacements)))
         .Args().Add(std::move(realArgs)).Build()
-        .KernelName(ctx.NewAtom(apply.Pos(), ""))
-        .Done();
+        .KernelName(ctx.NewAtom(apply.Pos(), ""));
+    if (hintArgument) {
+        auto hintList = ctx.NewList(apply.Pos(), {
+            ctx.NewAtom(apply.Pos(), *hintArgument),
+            ctx.NewAtom(apply.Pos(), likePattern, TNodeFlags::BinaryContent),
+            ctx.NewAtom(apply.Pos(), like->Escape ? TString(1, *like->Escape) : TString(), TNodeFlags::BinaryContent),
+            ctx.NewAtom(apply.Pos(), like->CaseSensitive ? "true" : "false"),
+        });
+        built.LikeHint(TExprList(hintList));
+    }
+    return built.Done();
 }
 
 TExprNode::TPtr ReplaceJsonValuesWithExternalArgs(const TExprNode::TPtr& predicate, const TExprNode& argument, TExprContext& ctx,
@@ -1445,6 +1466,12 @@ TExprBase KqpPushOlapFilter(TExprBase node, TExprContext& ctx, const TKqpOptimiz
 
             YQL_ENSURE(predicateTree.IsValid(), "Collected OLAP predicates are invalid");
             auto [pushable, remaining] = SplitForPartialPushdown(predicateTree, true);
+            if (!remaining.empty()) {
+                // Peephole can split one predicate into several conjuncts. Keep the original predicate
+                // unless the whole rewritten expression can be pushed, without appending its fragments.
+                remainingAfterApply.push_back(predicateExprHolder);
+                continue;
+            }
             for (const auto &p : pushable) {
                 if (p.CanBePushed) {
                     auto pred = PredicatePushdown(TExprBase(p.ExprNode), lArg, ctx, node.Pos(), applyPushdownOptions);
@@ -1454,11 +1481,6 @@ TExprBase KqpPushOlapFilter(TExprBase node, TExprContext& ctx, const TKqpOptimiz
                     TFilterOpsLevels pred(expr);
                     pushedPredicates.emplace_back(pred);
                 }
-            }
-            if (remaining.size()) {
-                Y_ENSURE(remaining.size() == 1);
-                // Use an original expr node if we cannot push to cs.
-                remainingAfterApply.push_back(predicateExprHolder);
             }
         }
         remaining = std::move(remainingAfterApply);

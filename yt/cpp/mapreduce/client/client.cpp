@@ -32,6 +32,7 @@
 #include <yt/cpp/mapreduce/interface/fluent.h>
 #include <yt/cpp/mapreduce/interface/logging/yt_log.h>
 #include <yt/cpp/mapreduce/interface/skiff_row.h>
+#include <yt/cpp/mapreduce/interface/tvm.h>
 
 #include <yt/cpp/mapreduce/io/yamr_table_reader.h>
 #include <yt/cpp/mapreduce/io/yamr_table_writer.h>
@@ -1195,12 +1196,12 @@ ILockPtr TTransaction::Lock(
     ELockMode mode,
     const TLockOptions& options)
 {
-    auto lockId = RequestWithRetry<TLockId>(
+    auto lockResult = RequestWithRetry<TRawLockResult>(
         ClientRetryPolicy_->CreatePolicyForGenericRequest(),
         [this, &path, &mode, &options] (TMutationId& mutationId) {
             return RawClient_->Lock(mutationId, TransactionId_, path, mode, options);
         });
-    return ::MakeIntrusive<TLock>(lockId, GetParentClientImpl(), options.Waitable_);
+    return ::MakeIntrusive<TLock>(lockResult, GetParentClientImpl(), options.Waitable_);
 }
 
 void TTransaction::Unlock(
@@ -1873,13 +1874,23 @@ TClientContext CreateClientContext(
         context.HttpClient = NHttpClient::CreateDefaultHttpClient();
     }
 
-    context.Token = context.Config->Token;
-    if (options.Token_) {
-        context.Token = options.Token_;
-    } else if (options.TokenPath_) {
-        context.Token = TConfig::LoadTokenFromFile(options.TokenPath_);
-    } else if (options.ServiceTicketAuth_) {
+    if (!options.UserTicket_.empty()) {
+        if (!options.ServiceTicketAuth_ || !options.ServiceTicketAuth_->Ptr) {
+            ythrow TApiUsageError()
+                << "When UserTicket is specified, ServiceTicketAuth must also be provided "
+                << "to supply the accompanying service ticket.";
+        }
+        context.UserTicket = options.UserTicket_;
         context.ServiceTicketAuth = options.ServiceTicketAuth_;
+    } else {
+        context.Token = context.Config->Token;
+        if (options.Token_) {
+            context.Token = options.Token_;
+        } else if (options.TokenPath_) {
+            context.Token = TConfig::LoadTokenFromFile(options.TokenPath_);
+        } else if (options.ServiceTicketAuth_) {
+            context.ServiceTicketAuth = options.ServiceTicketAuth_;
+        }
     }
 
     context.ImpersonationUser = options.ImpersonationUser_;

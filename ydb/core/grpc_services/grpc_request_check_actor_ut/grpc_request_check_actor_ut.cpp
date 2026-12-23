@@ -22,7 +22,7 @@ struct TTestSetup {
     TPortManager PortManager;
     const ui16 KikimrPort;
     const TString AccessServiceEndpoint;
-    TTicketParserAccessServiceMockV2 AccessServiceMock;
+    TTicketParserAccessServiceMock AccessServiceMock;
     std::unique_ptr<grpc::Server> AccessServiceServer;
     std::unique_ptr<TServer> Server;
     // Keep request-check counters independent of resets by TLabelsMaintainer
@@ -45,7 +45,7 @@ struct TTestSetup {
     static const THashSet<TString> ClusterPermissions;
 
     TTestSetup(const TString& userSid, const TString& dbPath, const std::vector<std::pair<TString, TString>>& userAttributes,
-        bool useRealThreads = true)
+        bool useRealThreads = false)
         : KikimrPort(PortManager.GetPort(2134))
         , AccessServiceEndpoint("localhost:" + ToString(PortManager.GetPort(4284)))
         , Server(std::make_unique<TServer>(GetSettings(useRealThreads)))

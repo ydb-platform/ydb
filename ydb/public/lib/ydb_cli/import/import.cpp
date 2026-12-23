@@ -432,18 +432,19 @@ public:
     TProgressFile(const TString& sourceFilePath)
         : SourceFilePath(sourceFilePath)
     {
-        TString progressFileName;
         if (SourceFilePath.empty()) {
-            progressFileName = "std_input";
-        } else {
-            std::vector<TString> pathParts;
-            StringSplitter(SourceFilePath).Split('/').Collect(&pathParts);
-            for (ui32 i = 0; i < pathParts.size(); ++i) {
-                if (i > 0) {
-                    progressFileName += '_';
-                }
-                progressFileName += pathParts[i];
+            // Stdin cannot be resumed and has no stable identity. Keep its
+            // progress in memory so concurrent imports do not share a file.
+            return;
+        }
+        TString progressFileName;
+        std::vector<TString> pathParts;
+        StringSplitter(SourceFilePath).Split('/').Collect(&pathParts);
+        for (ui32 i = 0; i < pathParts.size(); ++i) {
+            if (i > 0) {
+                progressFileName += '_';
             }
+            progressFileName += pathParts[i];
         }
         ProgressFilePath = TFsPath(pathToProgressFiles).Child(progressFileName);
         ProgressFilePath.Fix();
@@ -475,6 +476,9 @@ public:
     }
 
     bool Save() {
+        if (!ProgressFilePath.IsDefined()) {
+            return true;
+        }
         if (FailedToSave) {
             // Failed to save once, do not try to save again
             return false;
@@ -1672,7 +1676,6 @@ TStatus TImportFileClient::TImpl::UpsertParquet([[maybe_unused]] const TString& 
         if (!batch) {
             break;
         }
-
         // Only the reader thread updates buffered progress. In particular, the
         // callback's per-file lastReportedBytes is not accessed by batch workers.
         progress.OnRead(batch->num_rows());
@@ -1680,8 +1683,11 @@ TStatus TImportFileClient::TImpl::UpsertParquet([[maybe_unused]] const TString& 
         auto upsertParquetBatch = [&, batch = std::move(batch)]() {
             const TString strSchema = NYdb_cli::NArrow::SerializeSchema(*batch->schema());
             const size_t totalSize = NYdb_cli::NArrow::GetBatchDataSize(batch);
-            const size_t sliceCount =
+            const size_t estimatedSliceCount =
                 (totalSize / (size_t)Settings.BytesPerRequest_) + (totalSize % Settings.BytesPerRequest_ != 0 ? 1 : 0);
+            // Keep a nonzero divisor even for empty batches, and at least one row
+            // per slice for nonempty batches.
+            const size_t sliceCount = Max<size_t>(1, Min<size_t>(batch->num_rows(), estimatedSliceCount));
             const i64 rowsInSlice = batch->num_rows() / sliceCount;
 
             for (i64 currentRow = 0; currentRow < batch->num_rows(); currentRow += rowsInSlice) {

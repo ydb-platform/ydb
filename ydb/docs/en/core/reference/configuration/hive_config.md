@@ -10,6 +10,7 @@ These options allow you to control the speed at which [tablets are booted](../..
 || Configuration Parameter Name | Hive Web-viewer Parameter Name | Format | Description | Default Value ||
 || `max_tablets_scheduled` | MaxTabletsScheduled | Integer | Maximum number of tablets simultaneously in the startup process on a single node. | 100 ||
 || `max_boot_batch_size` | MaxBootBatchSize | Integer | Maximum number of tablets from the Hive [boot queue](../../contributor/hive-booting.md#bootqueue) processed at once. | 1000 ||
+|| `bridge_tablet_placement` | BridgeTabletPlacement | Enumeration | Controls [database tablet leader placement in bridge mode](../../concepts/bridge.md#tablet-leader-placement). In steady state, `PRIMARY_PILE_ONLY` allows leaders only in `PRIMARY`. `ALL_SYNCHRONIZED_PILES` also allows leaders in `SYNCHRONIZED` piles. | `PRIMARY_PILE_ONLY` ||
 || `node_select_strategy` | NodeSelectStrategy | Enumeration | Node selection strategy for tablet startup. Possible values:
 
 - `HIVE_NODE_SELECT_STRATEGY_WEIGHTED_RANDOM` — weighted random selection based on consumption;
@@ -45,6 +46,8 @@ default_tablet_preference:
 | Empty section ||
 || `system_category_id` | — | Integer | When specifying any number other than 0, all coordinators and mediators are launched in the same data center whenever possible. | 1 ||
 |# {wide-content}
+
+To check the effective placement policy, open [Settings](../ydb-ui/hive.md#settings) in the web interface of the relevant Hive and check the current value of **BridgeTabletPlacement**. If this Hive has a local override, click **Reset** next to the setting to use the cluster policy again.
 
 ### Example
 
@@ -86,7 +89,7 @@ These options control the [auto-balancing](../../contributor/hive.md#autobalanci
 || `min_cpuscatter_to_balance` | MinCPUScatterToBalance | Real number | Threshold for Scatter metric for CPU resource. | 0.5 ||
 || `min_memory_scatter_to_balance` | MinMemoryScatterToBalance | Real number | Threshold for Scatter metric for Memory resource. | 0.5 ||
 || `min_network_scatter_to_balance` | MinNetworkScatterToBalance | Real number | Threshold for Scatter metric for Network resource. | 0.5 ||
-|| `min_counter_scatter_to_balance` | MinCounterScatterToBalance | Real number | Threshold for Scatter metric for virtual [Counter](../../contributor/hive.md#counter) resource. | 0.02 ||
+|| `min_counter_scatter_to_balance` | MinCounterScatterToBalance | Real number | Threshold for Scatter metric for virtual [Counter](../../contributor/hive.md#resources) resource. | 0.02 ||
 || `min_node_usage_to_balance` | MinNodeUsageToBalance | Real number | Resource consumption on a node below this value is equated to this value. Used to avoid balancing tablets between lightly loaded nodes. | 0.1 ||
 || `max_node_usage_to_kick` | MaxNodeUsageToKick | Real number | Resource consumption threshold on a node for triggering emergency auto-balancing. | 0.9 ||
 || `node_usage_range_to_kick` | NodeUsageRangeToKick | Real number | Minimum difference in resource consumption level between nodes, below which auto-balancing is considered inappropriate. | 0.2 ||
@@ -197,12 +200,14 @@ This table contains advanced settings that in most cases do not require modifica
 - `HIVE_STORAGE_SELECT_STRATEGY_RANDOM_MIN_7P` — select random group among 7% of groups with lowest consumption;
 - `HIVE_STORAGE_SELECT_STRATEGY_RANDOM` — select random group;
 - `HIVE_STORAGE_SELECT_STRATEGY_ROUND_ROBIN` — select group within storage pool using [Round-robin](https://en.wikipedia.org/wiki/Round-robin_scheduling) principle.
+
   | `HIVE_STORAGE_SELECT_STRATEGY_WEIGHTED_RANDOM` ||
   || `min_period_between_reassign` | MinPeriodBetweenReassign | Integer seconds | Minimum time period between storage group reassignments for channels of one tablet. | 300 ||
   || `storage_pool_fresh_period` | StoragePoolFreshPeriod | Integer milliseconds | Frequency of updating storage pool information. | 60000 ||
   || `space_usage_penalty_threshold` | SpaceUsagePenaltyThreshold | Real number | Minimum ratio of free space in target group to free space in source group, at which the target group will be penalized by applying a multiplicative penalty to the weight when moving a channel. | 1.1 ||
   || `space_usage_penalty` | SpaceUsagePenalty | Real number | Penalty factor for the penalization described above. | 0.2 ||
   || `channel_balance_strategy` | ChannelBalanceStrategy | Enumeration | Strategy for selecting channel for reassignment during channel balancing. Possible values:
+
 - `HIVE_CHANNEL_BALANCE_STRATEGY_WEIGHTED_RANDOM` — weighted random selection based on consumption;
 - `HIVE_CHANNEL_BALANCE_STRATEGY_HEAVIEST` — select channel with maximum consumption;
 - `HIVE_CHANNEL_BALANCE_STRATEGY_RANDOM` — select random channel.

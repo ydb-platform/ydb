@@ -5,7 +5,7 @@ IF (NOT EXPORT_CMAKE OR NOT OPENSOURCE OR OPENSOURCE_PROJECT != "yt")
         library/cpp/getopt
         library/cpp/json
         library/cpp/on_disk/tar_archive
-        yql/essentials/sql/v1/highlight
+        yql/essentials/sql/v1/highlight/impl
         yql/essentials/utils
     )
 

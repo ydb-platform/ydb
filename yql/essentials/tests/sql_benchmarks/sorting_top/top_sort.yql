@@ -1,0 +1,5 @@
+SELECT
+    ListTopSort(items, 2UL) AS value
+FROM
+    Input
+;

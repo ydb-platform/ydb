@@ -35,6 +35,7 @@ using TEvImportDataRequest = TGrpcRequestOperationCall<Ydb::Import::ImportDataRe
     Ydb::Import::ImportDataResponse>;
 
 class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataRequest, true> {
+    using TBase = TRpcRequestActor<TImportDataRPC, TEvImportDataRequest, true>;
     using TNavigate = NSchemeCache::TSchemeCacheNavigate;
     using TEvNavigate = TEvTxProxySchemeCache::TEvNavigateKeySet;
     using TResolve = NSchemeCache::TSchemeCacheRequest;
@@ -168,6 +169,10 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
         }
 
         for (const auto& [_, column] : entry.Columns) {
+            if (column.IsBuildInProgress) {
+                return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR,
+                    TStringBuilder() << "ImportData is unavailable while column " << column.Name << " is being built");
+            }
             Y_ABORT_UNLESS(Columns.emplace(column.Name, column).second);
         }
 
@@ -234,6 +239,8 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
 
         auto ev = MakeHolder<TEvDataShard::TEvUploadRowsRequest>();
         ev->Record.SetTableId(KeyDesc->TableId.PathId.LocalPathId);
+        ev->Record.SetSchemaVersion(KeyDesc->TableId.SchemaVersion);
+        ev->Record.SetRequireNoActiveColumnBuild(true);
         if (Request != nullptr && Request->GetInternalToken() != nullptr) {
             ev->Record.SetUserSID(Request->GetInternalToken()->GetUserSID());
         }
@@ -266,12 +273,18 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
     template <typename TCont>
     bool FillColumnIds(const TCont& columnNames, NKikimrTxDataShard::TEvUploadRowsRequest& request) {
         auto& rowScheme = *request.MutableRowScheme();
+        const bool disablePgCompatibility = AppData()->FeatureFlags.GetDisablePgCompatibility();
 
         for (const auto& column : columnNames) {
             const auto* info = Columns.FindPtr(column);
             if (!info) {
                 Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR,
                     TStringBuilder() << "Unknown column: " << column);
+                return false;
+            }
+
+            if (disablePgCompatibility && info->PType.GetTypeId() == NScheme::NTypeIds::Pg) {
+                Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, "PostgreSQL compatibility is disabled");
                 return false;
             }
 
@@ -404,6 +417,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
         switch (record.GetStatus()) {
         case NKikimrTxDataShard::TError::OK:
             return Reply(MakeOperation(StatusIds::SUCCESS));
+        case NKikimrTxDataShard::TError::SCHEME_CHANGED:
         case NKikimrTxDataShard::TError::SCHEME_ERROR:
             return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR, record.GetErrorDescription());
         case NKikimrTxDataShard::TError::BAD_ARGUMENT:
@@ -427,9 +441,13 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
     }
 
 public:
-    using TRpcRequestActor<TImportDataRPC, TEvImportDataRequest, true>::TRpcRequestActor;
+    using TBase::TBase;
 
     void Bootstrap() {
+        if (!AppData()->FeatureFlags.GetEnableClientModifications()) {
+            return Reply(StatusIds::PRECONDITION_FAILED, TIssuesIds::DEFAULT_ERROR,
+                "Client data writes are disabled");
+        }
         switch (GetProtoRequest()->format_case()) {
         case Import::ImportDataRequest::kYdbDump:
             break;
@@ -438,6 +456,13 @@ public:
         }
 
         GetProxyServices();
+    }
+
+    void PassAway() override {
+        if (LeaderPipeCache) {
+            Send(LeaderPipeCache, new TEvPipeCache::TEvUnlink(0));
+        }
+        TBase::PassAway();
     }
 
 private:

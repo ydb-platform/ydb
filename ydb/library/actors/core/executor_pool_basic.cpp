@@ -1165,7 +1165,8 @@ namespace NActors {
     void TBasicExecutorPool::GetWaitingStats(TWaitingStats<ui64> &acc) const {
         acc.Clear();
         double resolutionUs = TWaitingStatsConstants::HistogramResolutionUs;
-        for (ui32 idx = 0; idx < ThreadCount; ++idx) {
+        const i16 threadCount = GetFullThreadCount();
+        for (i16 idx = 0; idx < threadCount; ++idx) {
             for (ui32 bucketIdx = 0; bucketIdx < TWaitingStatsConstants::BucketCount; ++bucketIdx) {
                 LWPROBE(WaitingHistogramPerThread, PoolId, PoolName, idx, resolutionUs * bucketIdx, resolutionUs * (bucketIdx + 1), WaitingStats[idx].WaitingUntilNeedsTimeHist[bucketIdx].load());
             }
@@ -1177,7 +1178,8 @@ namespace NActors {
     }
 
     void TBasicExecutorPool::ClearWaitingStats() const {
-        for (ui32 idx = 0; idx < ThreadCount; ++idx) {
+        const i16 threadCount = GetFullThreadCount();
+        for (i16 idx = 0; idx < threadCount; ++idx) {
             WaitingStats[idx].Clear();
         }
     }

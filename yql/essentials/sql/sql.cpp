@@ -50,7 +50,8 @@ NYql::TAstParseResult SqlToYql(const TTranslators& translators, const TString& q
         parsedSettings.Arena = &arena;
     }
 
-    if (!parsedSettings.DeclaredNamedExprs.empty() && !parsedSettings.PgParser && parsedSettings.SyntaxVersion != 1) {
+    if (!parsedSettings.PgParser && parsedSettings.SyntaxVersion != 1 &&
+        (!parsedSettings.DeclaredNamedExprs.empty() || !parsedSettings.ProjectSettings.Parameters.AsMap().empty())) {
         result.Issues.AddIssue(NYql::YqlIssue(NYql::TPosition(), NYql::TIssuesIds::DEFAULT_ERROR,
                                               "Externally declared named expressions not supported in V0 syntax"));
         return result;
@@ -180,14 +181,14 @@ ILexer::TPtr SqlLexer(const TTranslators& translators, const TString& query, NYq
 }
 
 NYql::TAstParseResult SqlASTToYql(const TTranslators& translators, const TString& query,
-                                  const google::protobuf::Message& protoAst, const TSQLHints& hints, const TTranslationSettings& settings) {
+                                  const google::protobuf::Message& protoAst, const TParsedTokenList& tokens, const TTranslationSettings& settings) {
     NYql::TAstParseResult result;
     if (settings.Syntax) {
         auto translator = FindCustomTranslator(translators, *settings.Syntax, result.Issues);
         if (!translator) {
             return result;
         }
-        return translator->TextAndMessageToAst(query, protoAst, hints, settings);
+        return translator->TextAndMessageToAst(query, protoAst, tokens, settings);
     }
 
     switch (settings.SyntaxVersion) {
@@ -204,9 +205,9 @@ NYql::TAstParseResult SqlASTToYql(const TTranslators& translators, const TString
                 return result;
             }
 
-            return translators.V0->TextAndMessageToAst(query, protoAst, hints, settings);
+            return translators.V0->TextAndMessageToAst(query, protoAst, tokens, settings);
         case 1:
-            return translators.V1->TextAndMessageToAst(query, protoAst, hints, settings);
+            return translators.V1->TextAndMessageToAst(query, protoAst, tokens, settings);
         default:
             result.Issues.AddIssue(NYql::YqlIssue(NYql::TPosition(), NYql::TIssuesIds::DEFAULT_ERROR,
                                                   TStringBuilder() << "Unknown SQL syntax version: " << settings.SyntaxVersion));
@@ -234,7 +235,8 @@ TVector<NYql::TAstParseResult> SqlToAstStatements(const TTranslators& translator
         *actualSyntaxVersion = parsedSettings.SyntaxVersion;
     }
 
-    if (!parsedSettings.DeclaredNamedExprs.empty() && !parsedSettings.PgParser && parsedSettings.SyntaxVersion != 1) {
+    if (!parsedSettings.PgParser && parsedSettings.SyntaxVersion != 1 &&
+        (!parsedSettings.DeclaredNamedExprs.empty() || !parsedSettings.ProjectSettings.Parameters.AsMap().empty())) {
         issues.AddIssue(NYql::YqlIssue(NYql::TPosition(), NYql::TIssuesIds::DEFAULT_ERROR,
                                        "Externally declared named expressions not supported in V0 syntax"));
         return {};

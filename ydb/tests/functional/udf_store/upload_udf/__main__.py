@@ -10,7 +10,7 @@ handle to delete that row. `md5` is only a checksum of the uploaded body,
 checked when the chunks are joined back together.
 
 Upload:
-  NATIVE_UNSAFE: KV volume (key=name) + modules row (chunk_count=0)
+  NATIVE_UNSAFE: KV volume (key=name for MiniKQL, host/<uid> for providers) + modules row (chunk_count=0)
   WASM udf / library: modules row + module_chunks
 
 Delete:
@@ -24,8 +24,10 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
 import uuid
 
 import ydb
@@ -38,7 +40,9 @@ from ydb.tests.functional.udf_store.lib.constants import (
     WASM_BLOB_CHUNK_SIZE,
 )
 
-_HASH_CHUNK_SIZE = 4 * 1024 * 1024  # 4 MiB
+# Keep the provider manifest contract in sync with wasm/native_host.cpp.
+_MAX_PROVIDER_NAME = 3969
+_HOST_TYPES = ("i32", "i64", "f32", "f64")
 
 
 def _uint64(value: int):
@@ -56,19 +60,6 @@ def _kv_tool() -> str:
     return path
 
 
-def _compute_md5(path: str) -> tuple:
-    ctx = hashlib.md5()
-    size = 0
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(_HASH_CHUNK_SIZE)
-            if not chunk:
-                break
-            ctx.update(chunk)
-            size += len(chunk)
-    return ctx.hexdigest(), size
-
-
 def _read_file(path: str) -> bytes:
     with open(path, "rb") as f:
         return f.read()
@@ -77,26 +68,35 @@ def _read_file(path: str) -> bytes:
 def _split_blob(data: bytes, chunk_size: int = WASM_BLOB_CHUNK_SIZE) -> list:
     if not data:
         return []
-    return [data[i:i + chunk_size] for i in range(0, len(data), chunk_size)]
+    return [data[i : i + chunk_size] for i in range(0, len(data), chunk_size)]
 
 
-def _upload_to_kv(endpoint: str, database: str, udf_file: str, key: str) -> None:
+def _upload_to_kv(endpoint: str, database: str, udf_file: str, key: str, *, verbose: bool = True) -> None:
     full_volume_path = "{}/{}".format(database, UDF_KV_BINARIES_PATH)
     cmd = [
-        _kv_tool(), "upload",
-        "-e", endpoint,
-        "-d", database,
-        "-p", full_volume_path,
-        "-v",
-        "--partition-id", "0",
-        "--key", key,
-        "--file", udf_file,
+        _kv_tool(),
+        "upload",
+        "-e",
+        endpoint,
+        "-d",
+        database,
+        "-p",
+        full_volume_path,
+        # Verbose mode dumps entire binary chunks to the captured stderr.
+        *(["-v"] if verbose else []),
+        "--partition-id",
+        "0",
+        "--key",
+        key,
+        "--file",
+        udf_file,
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     if result.returncode != 0:
         raise RuntimeError(
             "kv_volume_tool upload failed (rc={}): stdout={!r}, stderr={!r}".format(
-                result.returncode, result.stdout, result.stderr)
+                result.returncode, result.stdout, result.stderr
+            )
         )
 
 
@@ -174,16 +174,14 @@ def _upsert_module_row(
         "DECLARE $version AS Uint64; "
         "DECLARE $chunk_count AS Uint64; "
     )
-    if module_type in ("WASM", "LIBRARY"):
-        params["$manifest"] = _json(manifest)
-        decls += "DECLARE $manifest AS Json; "
-        columns += ", manifest"
-        values += ", $manifest"
-    query = (
-        "{decls}"
-        "UPSERT INTO `{table}` ({columns}) "
-        "VALUES ({values});"
-    ).format(decls=decls, table=full_table, columns=columns, values=values)
+    # Clear any previous host manifest when replacing with a plain YQL UDF.
+    params["$manifest"] = _json(manifest or "{}")
+    decls += "DECLARE $manifest AS Json; "
+    columns += ", manifest"
+    values += ", $manifest"
+    query = ("{decls}" "UPSERT INTO `{table}` ({columns}) " "VALUES ({values});").format(
+        decls=decls, table=full_table, columns=columns, values=values
+    )
     pool.execute_with_retries(query, params)
 
 
@@ -222,10 +220,7 @@ def _upsert_wasm_or_library(
 
 def _delete_by_key(pool, database: str, table: str, column: str, value: str) -> None:
     full_table = "{}/{}".format(database, table)
-    query = (
-        "DECLARE $key AS Utf8; "
-        "DELETE FROM `{}` WHERE {} = $key;"
-    ).format(full_table, column)
+    query = ("DECLARE $key AS Utf8; " "DELETE FROM `{}` WHERE {} = $key;").format(full_table, column)
     pool.execute_with_retries(query, {"$key": value})
 
 
@@ -255,11 +250,9 @@ def _delete_artifacts(driver, pool, database: str, artifact_id: str, kind: str) 
             (table_rel, " AND kind = $kind"),
         ):
             full_table = "{}/{}".format(database, rel)
-            query = (
-                "DECLARE $id AS Utf8; "
-                "DECLARE $kind AS Utf8; "
-                "DELETE FROM `{}` WHERE id = $id{};"
-            ).format(full_table, extra)
+            query = ("DECLARE $id AS Utf8; " "DECLARE $kind AS Utf8; " "DELETE FROM `{}` WHERE id = $id{};").format(
+                full_table, extra
+            )
             try:
                 pool.execute_with_retries(query, {"$id": artifact_id, "$kind": kind})
             except Exception as exc:
@@ -273,10 +266,9 @@ def _select_module_row(pool, database: str, *, uid: str = "", name: str = "", mo
     """Return {uid, md5, name, type} for a modules row, or {} if missing."""
     full_table = "{}/{}".format(database, UDF_TABLE_MODULES_PATH)
     if uid:
-        query = (
-            "DECLARE $uid AS Utf8; "
-            "SELECT uid, md5, name, type FROM `{}` WHERE uid = $uid LIMIT 1;"
-        ).format(full_table)
+        query = ("DECLARE $uid AS Utf8; " "SELECT uid, md5, name, type FROM `{}` WHERE uid = $uid LIMIT 1;").format(
+            full_table
+        )
         result = pool.execute_with_retries(query, {"$uid": uid})
     elif name:
         decls = "DECLARE $name AS Utf8; "
@@ -286,9 +278,7 @@ def _select_module_row(pool, database: str, *, uid: str = "", name: str = "", mo
             decls += "DECLARE $type AS Utf8; "
             where += " AND type = $type"
             params["$type"] = module_type
-        query = (
-            decls + "SELECT uid, md5, name, type FROM `{}` WHERE {} LIMIT 1;"
-        ).format(full_table, where)
+        query = (decls + "SELECT uid, md5, name, type FROM `{}` WHERE {} LIMIT 1;").format(full_table, where)
         result = pool.execute_with_retries(query, params)
     else:
         return {}
@@ -306,16 +296,12 @@ def _select_module_row(pool, database: str, *, uid: str = "", name: str = "", mo
 def _delete_module_by_uid(driver, pool, database: str, uid: str, udf_type: str = "") -> str:
     row = _select_module_row(pool, database, uid=uid)
     if not row:
-        raise RuntimeError(
-            "no modules row with uid={} (already deleted or wrong --database)".format(uid)
-        )
+        raise RuntimeError("no modules row with uid={} (already deleted or wrong --database)".format(uid))
     module_type = row["type"] or udf_type
     md5 = row["md5"] or ""
     name = row["name"] or ""
     print(
-        "[upload_udf] deleting module: uid={} md5={} name={} type={}".format(
-            uid, md5, name, module_type
-        ),
+        "[upload_udf] deleting module: uid={} md5={} name={} type={}".format(uid, md5, name, module_type),
         file=sys.stderr,
     )
     _delete_chunks(pool, database, uid)
@@ -338,9 +324,7 @@ def _delete_udf(driver, pool, database: str, name: str) -> None:
     if not row:
         raise RuntimeError(
             "no modules row with name={} (already deleted or wrong --database). "
-            "List rows: SELECT uid, name, type FROM `{}/{}`".format(
-                name, database, UDF_TABLE_MODULES_PATH
-            )
+            "List rows: SELECT uid, name, type FROM `{}/{}`".format(name, database, UDF_TABLE_MODULES_PATH)
         )
     _delete_module_by_uid(driver, pool, database, row["uid"], row["type"])
 
@@ -348,9 +332,7 @@ def _delete_udf(driver, pool, database: str, name: str) -> None:
 def _delete_library(driver, pool, database: str, name: str) -> None:
     uid = _find_uid(pool, database, name=name, module_type="LIBRARY")
     if not uid:
-        raise RuntimeError(
-            "no LIBRARY modules row with name={} (already deleted or wrong --database)".format(name)
-        )
+        raise RuntimeError("no LIBRARY modules row with name={} (already deleted or wrong --database)".format(name))
     _delete_module_by_uid(driver, pool, database, uid, "LIBRARY")
 
 
@@ -363,6 +345,62 @@ def _module_name_from_manifest(manifest_text: str) -> str:
     if not isinstance(name, str) or not name.strip():
         raise RuntimeError("manifest must contain a non-empty module_name")
     return name.strip()
+
+
+def _native_manifest_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key == "calling_convention" or key in obj:
+            raise RuntimeError(f"invalid or duplicate native manifest field: {key}")
+        obj[key] = value
+    return obj
+
+
+def _is_identifier(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_]+", value) is not None
+
+
+def _validate_native_manifest(text: str) -> str:
+    manifest = json.loads(text, object_pairs_hook=_native_manifest_object)
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("module_type") != "library"
+        or manifest.get("module_kind") != "native"
+    ):
+        raise RuntimeError("expected a native library manifest")
+    name = manifest.get("module_name")
+    if not _is_identifier(name) or len(name) > _MAX_PROVIDER_NAME or name in ("env", "wasi_snapshot_preview1"):
+        raise RuntimeError("invalid or reserved native host module name")
+    for field in (
+        "functions",
+        "objects",
+        "required_libraries",
+        "required_native_modules",
+        "service_methods",
+        "service_abi_version",
+        "module_extension",
+    ):
+        if field in manifest:
+            raise RuntimeError(f"{field} is only applicable to WASM")
+    exports = manifest.get("host_exports")
+    if not isinstance(exports, list) or not exports:
+        raise RuntimeError("host_exports must be a non-empty array")
+    names = set()
+    for entry in exports:
+        export = entry.get("name") if isinstance(entry, dict) else None
+        if not _is_identifier(export) or export in names:
+            raise RuntimeError(f"invalid or duplicate host export: {export}")
+        names.add(export)
+        symbol = entry.get("symbol", export)
+        if not _is_identifier(symbol) or symbol == "YdbWasmBindMemoryV1":
+            raise RuntimeError(f"invalid native symbol: {symbol}")
+        for field in ("params", "results"):
+            types = entry.get(field, [])
+            if not isinstance(types, list) or any(t not in _HOST_TYPES for t in types):
+                raise RuntimeError(f"invalid native host {field} for {export}")
+            if field == "results" and len(types) > 1:
+                raise RuntimeError(f"expected at most one native result for {export}")
+    return name
 
 
 def _do_upload(args) -> str:
@@ -383,10 +421,20 @@ def _do_upload(args) -> str:
         if args.library_name and args.library_name != udf_name:
             raise RuntimeError("--library-name must match manifest module_name")
 
-    md5, size = _compute_md5(args.udf_file)
+    elif args.manifest:
+        with open(args.manifest, "r", encoding="utf-8") as manifest_file:
+            manifest_text = manifest_file.read().strip()
+        udf_name = _validate_native_manifest(manifest_text)
+
     body = _read_file(args.udf_file)
-    print("[upload_udf] file={} size={} md5={} type={} kind={} chunks={}".format(
-        args.udf_file, size, md5, args.type, args.kind, len(_split_blob(body))), file=sys.stderr)
+    size = len(body)
+    md5 = hashlib.md5(body).hexdigest()
+    print(
+        "[upload_udf] file={} size={} md5={} type={} kind={} chunks={}".format(
+            args.udf_file, size, md5, args.type, args.kind, len(_split_blob(body))
+        ),
+        file=sys.stderr,
+    )
 
     with ydb.Driver(ydb.DriverConfig(endpoint=args.endpoint, database=args.database)) as driver:
         driver.wait(timeout=30, fail_fast=True)
@@ -402,8 +450,9 @@ def _do_upload(args) -> str:
                     body=body,
                     manifest=manifest_text,
                 )
-                print("[upload_udf] library uploaded: name={} uid={} md5={}".format(
-                    udf_name, uid, md5), file=sys.stderr)
+                print(
+                    "[upload_udf] library uploaded: name={} uid={} md5={}".format(udf_name, uid, md5), file=sys.stderr
+                )
                 return udf_name
             if args.type == "WASM":
                 uid = _upsert_wasm_or_library(
@@ -416,12 +465,25 @@ def _do_upload(args) -> str:
                     body=body,
                     manifest=manifest_text,
                 )
-                print("[upload_udf] WASM module uploaded: name={} uid={} md5={}".format(
-                    udf_name, uid, md5), file=sys.stderr)
+                print(
+                    "[upload_udf] WASM module uploaded: name={} uid={} md5={}".format(udf_name, uid, md5),
+                    file=sys.stderr,
+                )
                 return udf_name
 
             uid = str(uuid.uuid4())
-            _upload_to_kv(args.endpoint, args.database, args.udf_file, udf_name)
+            if manifest_text:
+                if not body:
+                    raise RuntimeError("empty native host binary")
+                # Give kv_volume_tool a stable copy of the bytes we hashed. It
+                # reopens the file when retrying a write on another KV node.
+                with tempfile.TemporaryDirectory() as directory:
+                    path = os.path.join(directory, "provider.so")
+                    with open(path, "wb") as out:
+                        out.write(body)
+                    _upload_to_kv(args.endpoint, args.database, path, f"host/{uid}", verbose=False)
+            else:
+                _upload_to_kv(args.endpoint, args.database, args.udf_file, udf_name)
             _upsert_module_row(
                 pool,
                 args.database,
@@ -430,11 +492,14 @@ def _do_upload(args) -> str:
                 name=udf_name,
                 size=size,
                 module_type="NATIVE_UNSAFE",
+                manifest=manifest_text,
                 chunk_count=0,
                 version=args.version,
             )
-            print("[upload_udf] native binary uploaded to KV: name={} uid={} md5={}".format(
-                udf_name, uid, md5), file=sys.stderr)
+            print(
+                "[upload_udf] native binary uploaded to KV: name={} uid={} md5={}".format(udf_name, uid, md5),
+                file=sys.stderr,
+            )
             return udf_name
 
 

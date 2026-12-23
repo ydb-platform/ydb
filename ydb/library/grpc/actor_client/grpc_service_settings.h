@@ -5,6 +5,9 @@
 
 namespace NGrpcActorClient {
 
+enum class EGrpcRetries { ServiceConfig, Disabled };
+enum class EGrpcResponseLog { Payload, StatusCode };
+
 struct TGrpcClientSettings {
     TString Endpoint;
     TString CertificateRootCA; // root CA certificate PEM/x509
@@ -16,6 +19,8 @@ struct TGrpcClientSettings {
     std::unordered_map<TString, TString> Headers;
     TString SslTargetNameOverride;
     TString UserAgentPrefix;
+    EGrpcRetries Retries = EGrpcRetries::ServiceConfig;
+    EGrpcResponseLog ResponseLog = EGrpcResponseLog::Payload;
 };
 
 } // namespace NGrpcActorClient

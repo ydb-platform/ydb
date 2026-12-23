@@ -39,7 +39,8 @@
 | --- | --- |
 | Nodes count | Количество запущенных узлов YDB, в шт. |
 | Nodes uptime | Время непрерывной работы каждого узла с момента запуска; помогает обнаруживать перезапуски и нестабильные узлы, в секундах. |
-| VDisks count | Количество доступных VDisk в кластере, в шт. |
+| VDisks count | Общее количество VDisk, по которым поступают метрики, включая VDisk в процессе восстановления или в состоянии ошибки. Фильтр по базе данных на график не влияет. |
+| VDisks in OK state | Количество VDisk, находящихся в состоянии OK, по счётчикам `vdisks_VDiskState_*`. |
 
 ### Секция Saturation {#ydbessentials-saturation}
 
@@ -47,8 +48,8 @@
 
 | Имя | Описание |
 | --- | --- |
-| CPU by thread pool (dynnodes) | Потребление CPU динамическими узлами в разрезе [пулов исполнения](../../../devops/configuration-management/configuration-v2/config-settings.md#tuneconfig), в ядрах CPU. |
-| CPU utilization (dynnodes) | Утилизация CPU динамическими узлами в разрезе [пулов исполнения](../../../devops/configuration-management/configuration-v2/config-settings.md#tuneconfig), в %. |
+| CPU by thread pool (dynnodes) | Потребление CPU динамическими узлами в разрезе [пулов исполнения](../../configuration/actor_system_config.md#tuneconfig), в ядрах CPU. |
+| CPU utilization (dynnodes) | Утилизация CPU динамическими узлами в разрезе [пулов исполнения](../../configuration/actor_system_config.md#tuneconfig), в %. |
 | Elapsed Time vs CPU Time | Соотношение реального времени выполнения операций (`ElapsedMicrosec`) и процессорного времени (`CpuMicrosec`) по узлам. Устойчивое превышение отметки 100% означает, что сессии проводят время в ожидании, а не в активной работе: как правило, это ожидание I/O или CPU overcommit на стороне гипервизора. |
 | RSS size by node | Объём оперативной памяти (Resident set size), потребляемой каждым динамическим узлом, с отображением лимитов памяти cgroup, в байтах. |
 | Storage usage | Логический размер базы данных и установленный на него лимит, в байтах. |
@@ -100,7 +101,7 @@
 
 ## CPU {#cpu}
 
-Потребление CPU в [пулах исполнения](../../../devops/configuration-management/configuration-v2/config-settings.md#tuneconfig).
+Потребление CPU в [пулах исполнения](../../configuration/actor_system_config.md#tuneconfig).
 
 | Имя | Описание |
 | --- | --- |

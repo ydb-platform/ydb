@@ -8,7 +8,7 @@ IF (SANITIZER_TYPE)
     REQUIREMENTS(cpu:2)
 ELSE()
     SIZE(MEDIUM)
-    REQUIREMENTS(cpu:2)
+    REQUIREMENTS(cpu:1)
 ENDIF()
 
 IF(SANITIZER_TYPE == "memory")
@@ -24,6 +24,7 @@ SRCS(
     kqp_flip_join_ut.cpp
     kqp_index_lookup_join_ut.cpp
     kqp_join_ut.cpp
+    kqp_semi_join_residual_ut.cpp
 )
 
 PEERDIR(

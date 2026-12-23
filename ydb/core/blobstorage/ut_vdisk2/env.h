@@ -60,9 +60,9 @@ namespace NKikimr {
             void Handle(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev) {
                 EdgeId = ev->Sender;
                 for (auto& id : Subscribers) {
-                    auto update = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+                    auto update = std::make_unique<NConsole::TEvConsole::TEvConfigNotificationRequest>();
                     update->Record.CopyFrom(ev->Get()->Record);
-                    Send(id, update.Release());
+                    Send(id, std::move(update));
                 }
             }
 
@@ -71,7 +71,7 @@ namespace NKikimr {
             }
 
             void Handle(NConsole::TEvConfigsDispatcher::TEvRemoveConfigSubscriptionRequest::TPtr& ev) {
-                Send(ev->Sender, MakeHolder<NConsole::TEvConsole::TEvRemoveConfigSubscriptionResponse>().Release());
+                Send(ev->Sender, NActors::NewEvent<NConsole::TEvConsole::TEvRemoveConfigSubscriptionResponse>());
             }
         };
 
@@ -128,7 +128,7 @@ namespace NKikimr {
                 db,
                 freshOnly ? TEvCompactVDisk::EMode::FRESH_ONLY : TEvCompactVDisk::EMode::FULL,
                 true);
-            Runtime->Send(new IEventHandle(VDiskServiceId, edge, ev), NodeId);
+            Runtime->Send(IEventHandle::Create(VDiskServiceId, edge, ev), NodeId);
             auto res = Runtime->WaitForEdgeActorEvent({edge});
             Runtime->DestroyActor(edge);
             Y_VERIFY(res->GetTypeRewrite() == TEvBlobStorage::EvCompactVDiskResult);
@@ -168,7 +168,7 @@ namespace NKikimr {
         NKikimrBlobStorage::TEvVGetResult GetIndex(const TLogoBlobID& id,
                 NKikimrBlobStorage::EGetHandleClass prio = NKikimrBlobStorage::EGetHandleClass::FastRead) {
             auto query = TEvBlobStorage::TEvVGet::CreateExtremeIndexQuery(VDiskId, TInstant::Max(), prio,
-                TEvBlobStorage::TEvVGet::EFlags::None, Nothing(), {id.FullID()});
+                TEvBlobStorage::TEvVGet::EFlags::ShowInternals, Nothing(), {id.FullID()});
             return ExecuteQuery<TEvBlobStorage::TEvVGetResult>(std::unique_ptr<IEventBase>(query.release()),
                 GetQueueId(prio));
         }
@@ -185,7 +185,7 @@ namespace NKikimr {
 
         void ChangeMinHugeBlobSize(ui32 minHugeBlobSize) {
             const TActorId& edge = Runtime->AllocateEdgeActor(NodeId);
-            auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+            auto request = std::make_unique<NConsole::TEvConsole::TEvConfigNotificationRequest>();
             auto perfConfig = NKikimrConfig::TBlobStorageConfig_TVDiskPerformanceConfig();
             perfConfig.SetPDiskType(PDiskTypeToPDiskType(VDiskConfig->BaseInfo.DeviceType));
             perfConfig.SetMinHugeBlobSizeInBytes(minHugeBlobSize);
@@ -193,7 +193,7 @@ namespace NKikimr {
             auto* vdiskTypes = request->Record.MutableConfig()->MutableBlobStorageConfig()->MutableVDiskPerformanceSettings()->MutableVDiskTypes();
             vdiskTypes->Add(std::move(perfConfig));
 
-            Runtime->Send(new IEventHandle(NConsole::MakeConfigsDispatcherID(NodeId), edge, request.Release()), NodeId);
+            Runtime->Send(IEventHandle::Create(NConsole::MakeConfigsDispatcherID(NodeId), edge, request.release()), NodeId);
             auto ev = Runtime->WaitForEdgeActorEvent({edge});
             Runtime->DestroyActor(edge);
             auto *msg = ev->CastAsLocal<NConsole::TEvConsole::TEvConfigNotificationResponse>();
@@ -205,7 +205,7 @@ namespace NKikimr {
         decltype(std::declval<TEvVResult>().Record) ExecuteQuery(std::unique_ptr<IEventBase> query,
                 NKikimrBlobStorage::EVDiskQueueId queueId, std::unique_ptr<TEvVResult> *rp = nullptr) {
             const TActorId& edge = Runtime->AllocateEdgeActor(NodeId);
-            Runtime->Send(new IEventHandle(QueueIds.at(queueId), edge, query.release()), NodeId);
+            Runtime->Send(IEventHandle::Create(QueueIds.at(queueId), edge, query.release()), NodeId);
             auto ev = Runtime->WaitForEdgeActorEvent({edge});
             Runtime->DestroyActor(edge);
             auto *msg = ev->CastAsLocal<TEvVResult>();

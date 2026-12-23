@@ -8,8 +8,7 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/base/tablet_pipe.h>
-#include <ydb/core/kqp/common/kqp.h>
-#include <ydb/core/kqp/executer_actor/kqp_executer.h>
+#include <ydb/core/kqp/common/simple/tx_request.h>
 #include <ydb/core/tablet/tablet_pipe_client_cache.h>
 #include <ydb/core/protos/counters_tx_proxy.pb.h>
 #include <ydb/core/util/queue_inplace.h>
@@ -272,6 +271,11 @@ class TTxProxy : public TActorBootstrapped<TTxProxy> {
             return;
         }
 
+        if (tx.HasPublishChecksumResult()) {
+            ctx.Register(CreatePublishChecksumResultReq(Services, std::move(ev)));
+            return;
+        }
+
         if (ev->Get()->HasSnapshotProposal()) {
             auto cookie = ev->Cookie;
             auto userReqId = tx.GetUserRequestId();
@@ -336,7 +340,7 @@ class TTxProxy : public TActorBootstrapped<TTxProxy> {
             {"selfId", SelfId()},
             {"txId", txid});
 
-        auto executerEv = MakeHolder<NKqp::TEvKqpExecuter::TEvTxRequest>();
+        auto executerEv = MakeHolder<NKqp::TEvKqpExecuterTxRequest>();
         ActorIdToProto(ev->Sender, executerEv->Record.MutableTarget());
         executerEv->Record.MutableRequest()->SetTxId(txid);
         ctx.Send(ev->Get()->ExecuterId, executerEv.Release());

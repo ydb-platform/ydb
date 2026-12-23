@@ -16,6 +16,7 @@
 #include <ydb/core/persqueue/public/write_id.h>
 #include <ydb/core/protos/msgbus.pb.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
+#include <ydb/core/protos/pqevents_global.pb.h>
 #include <ydb/core/tablet/tablet_counters.h>
 #include <ydb/library/persqueue/topic_parser/topic_parser.h>
 
@@ -30,6 +31,7 @@
 
 #include <ydb/core/persqueue/events/internal/protos/events.pb.h>
 
+#include <util/generic/deque.h>
 #include <util/generic/maybe.h>
 #include <expected>
 
@@ -248,6 +250,12 @@ struct TEvPQ {
         EvProcessBatchKeysResult,
         EvResetOffsetRequest,
         EvResetOffsetResponse,
+        EvReplicationData,
+        EvReplicationDataAck,
+        EvPersistDone,
+        EvUnused,
+        EvApplyReplicationConfig,
+        EvReadBalancerChanged,
         EvEnd,
     };
 
@@ -345,6 +353,7 @@ struct TEvPQ {
         bool IsDirectWrite;
         std::optional<ui64> InitialSeqNo;
         EWriteExternalDeduplicationStatus ExternalDeduplicationStatus;
+        TActorId MirrorerActor;
     };
 
     struct TEvReadTimeout : public TEventLocal<TEvReadTimeout, EvReadTimeout> {
@@ -394,6 +403,7 @@ struct TEvPQ {
         TActorId PipeClient;
         ui64 LastOffset;
         TActorId ReplyTo;
+        TActorId ReadSessionActor;
 
         bool IsInternal() {
             return !!ReplyTo;
@@ -497,6 +507,7 @@ struct TEvPQ {
         bool Strict;
         bool MLPRequest;
         TActorId PipeClient;
+        TActorId ReadSessionActor;
         std::optional<TString> CommittedMetadata;
         bool IsInternal = false;
         bool AllowInactiveRewind = false;
@@ -601,17 +612,19 @@ struct TEvPQ {
     };
 
     struct TEvError : public TEventLocal<TEvError, EvError> {
-        TEvError(const NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error, ui64 cookie, bool internal = false)
+        TEvError(const NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error, ui64 cookie, bool internal = false, bool closeSession = false)
         : ErrorCode(errorCode)
         , Error(error)
         , Cookie(cookie)
         , IsInternal(internal)
+        , CloseSession(closeSession)
         {}
 
         NPersQueue::NErrorCode::EErrorCode ErrorCode;
         TString Error;
         ui64 Cookie;
         bool IsInternal = false;
+        bool CloseSession = false;
     };
 
     struct TEvBlobRequest : public TEventLocal<TEvBlobRequest, EvBlobRequest> {
@@ -650,8 +663,10 @@ struct TEvPQ {
         void Check() const
         {
             //error or empty response(all from cache) or not empty response at all
-            AFL_ENSURE(Error.HasError() || Blobs.empty() || (!Blobs[0].Empty()))
-                ("Cookie", Cookie)("Error code", NPersQueue::NErrorCode::EErrorCode_Name(Error.ErrorCode))("blobs count", Blobs.size());
+            YDB_LOG_ENSURE(Error.HasError() || Blobs.empty() || (!Blobs[0].Empty()),
+                {"cookie", Cookie},
+                {"errorCode", NPersQueue::NErrorCode::EErrorCode_Name(Error.ErrorCode)},
+                {"blobsCount", Blobs.size()});
         }
 
     private:
@@ -675,6 +690,7 @@ struct TEvPQ {
         TActorId Sender;
         bool Force;
         bool RegisterIfNotExists;
+        TDuration WriteSessionQuotaWaitTime = TDuration::Zero();
     };
 
     struct TEvPipeDisconnected : public TEventLocal<TEvPipeDisconnected, EvPipeDisconnected> {
@@ -1116,12 +1132,19 @@ struct TEvPQ {
         TEvSubDomainStatus() {
         }
 
-        explicit TEvSubDomainStatus(bool subDomainOutOfSpace)
+        explicit TEvSubDomainStatus(bool diskQuotaExceeded, bool storageSpaceExhausted = false, bool spaceStatusKnown = true)
         {
-            Record.SetSubDomainOutOfSpace(subDomainOutOfSpace);
+            Record.SetSubDomainDiskQuotaExceeded(diskQuotaExceeded);
+            Record.SetSubDomainStorageSpaceExhausted(storageSpaceExhausted);
+            if (!spaceStatusKnown) {
+                Record.SetSpaceStatusKnown(false);
+            }
         }
 
-        bool SubDomainOutOfSpace() const { return Record.GetSubDomainOutOfSpace(); }
+        explicit TEvSubDomainStatus(const NKikimrPQ::TEvSubDomainStatus& status)
+        {
+            Record.CopyFrom(status);
+        }
     };
 
     struct TEvStatsWakeup : public TEventLocal<TEvStatsWakeup, EvStatsWakeup> {
@@ -1366,6 +1389,26 @@ struct TEvPQ {
         TString Consumer;
         ui32 PartitionId;
         ui64 Cookie;
+    };
+
+    struct TEvReplicationData : public TEventLocal<TEvReplicationData, EvReplicationData> {
+        THashMap<TString, ui64> OffsetsByConsumers;
+        TMaybe<ui64> MirroredOffset;
+        TMaybe<NKikimrPQ::TPQTabletConfig> TabletConfig;
+    };
+
+    struct TEvApplyReplicationConfig : public TEventPB<TEvApplyReplicationConfig, NKikimrPQ::TEvApplyReplicationConfig, EvApplyReplicationConfig> {
+    };
+
+    struct TEvReadBalancerChanged : public TEventLocal<TEvReadBalancerChanged, EvReadBalancerChanged> {
+    };
+
+    struct TEvPersistDone : public TEventLocal<TEvPersistDone, EvPersistDone> {
+        explicit TEvPersistDone(ui64 endOffset)
+            : EndOffset(endOffset)
+        {}
+
+        ui64 EndOffset;
     };
 
     struct TEvPartitionScaleStatusChanged : public TEventPB<TEvPartitionScaleStatusChanged, NKikimrPQ::TEvPartitionScaleStatusChanged, EvPartitionScaleStatusChanged> {
@@ -1834,6 +1877,10 @@ struct TEvPQ {
         ui32 GetPartitionId() const {
             return Record.GetPartitionId();
         }
+
+        std::optional<ui64> GetToOffset() const {
+            return Record.HasToOffset() ? std::make_optional(Record.GetToOffset()) : std::nullopt;
+        }
     };
 
     struct TEvMLPPurgeResponse : TEventPB<TEvMLPPurgeResponse, NKikimrPQ::TEvMLPPurgeResponse, EvMLPPurgeResponse> {
@@ -1995,6 +2042,82 @@ struct TEvPQ {
 
     struct TEvTopicSqsActionMetrics : TEventPB<TEvTopicSqsActionMetrics, NKikimrPQ::TEvTopicSqsActionMetrics, EvTopicSqsActionMetrics> {
         TEvTopicSqsActionMetrics() = default;
+    };
+};
+
+struct TEvWriteSessionsQuoter {
+    enum EEv {
+        EvNotify = InternalEventSpaceBegin(NPQ::NEvents::EServices::WRITE_SESSIONS_QUOTER),
+        EvAcquireQuota,
+        EvQuotaAcquired,
+        EvRemove,
+        EvQuotaDeclined,
+        EvCancel,
+        EvEnd,
+    };
+
+    static_assert(EvEnd <= InternalEventSpaceBegin(NPQ::NEvents::EServices::END));
+
+    struct TEvNotify : TEventLocal<TEvNotify, EvNotify> {
+        TEvNotify(const TString& database, const TString& topic, ui32 partition, ui32 generation)
+            : Database(database)
+            , Topic(topic)
+            , Partition(partition)
+            , Generation(generation)
+        {
+        }
+
+        const TString Database;
+        const TString Topic;
+        const ui32 Partition;
+        const ui32 Generation;
+    };
+
+    struct TEvAcquireQuota : TEventLocal<TEvAcquireQuota, EvAcquireQuota> {
+        TEvAcquireQuota(const TString& database, const TString& topic, ui32 partition, ui32 generation)
+            : Database(database)
+            , Topic(topic)
+            , Partition(partition)
+            , Generation(generation)
+        {
+        }
+
+        const TString Database;
+        const TString Topic;
+        const ui32 Partition;
+        const ui32 Generation;
+    };
+
+    struct TEvQuotaAcquired : TEventLocal<TEvQuotaAcquired, EvQuotaAcquired> {
+        TEvQuotaAcquired(TDuration quotaWaitTime)
+            : QuotaWaitTime(quotaWaitTime)
+        {
+        }
+
+        const TDuration QuotaWaitTime;
+    };
+
+    struct TEvQuotaDeclined : TEventLocal<TEvQuotaDeclined, EvQuotaDeclined> {
+        TEvQuotaDeclined() = default;
+    };
+
+    struct TEvCancel : TEventLocal<TEvCancel, EvCancel> {
+        TEvCancel() = default;
+    };
+
+    struct TEvRemove : TEventLocal<TEvRemove, EvRemove> {
+        TEvRemove(const TString& database, const TString& topic, ui32 partition, ui32 generation)
+            : Database(database)
+            , Topic(topic)
+            , Partition(partition)
+            , Generation(generation)
+        {
+        }
+
+        const TString Database;
+        const TString Topic;
+        const ui32 Partition;
+        const ui32 Generation;
     };
 };
 

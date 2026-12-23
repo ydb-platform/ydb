@@ -1,4 +1,5 @@
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/testlib/audit_helpers/audit_helper.h>
 #include <ydb/core/tx/replication/service/worker.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/schemeshard_info_types.h>
@@ -8,6 +9,7 @@
 #include <ydb/core/tablet_flat/flat_scan_iface.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <library/cpp/string_utils/base64/base64.h>
+#include <util/generic/algorithm.h>
 #include <util/string/printf.h>
 
 #define DEFAULT_NAME_1 "MyCollection1"
@@ -427,6 +429,40 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
             TestBackupBackupCollection(runtime, ++txId, "/MyRoot",
                 R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")",
                 {NKikimrScheme::EStatus::StatusPathDoesNotExist});
+            env.TestWaitNotification(runtime, txId);
+        }
+
+        Y_UNIT_TEST(BackupOmittedTableRejected) {
+            TTestBasicRuntime runtime;
+            TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true));
+            ui64 txId = 100;
+
+            SetupLogging(runtime);
+
+            PrepareDirs(runtime, env, txId);
+
+            TestCreateBackupCollection(runtime, ++txId, "/MyRoot/.backups/collections/", DefaultCollectionSettings());
+            env.TestWaitNotification(runtime, txId);
+
+            TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+                Name: "Table1"
+                Columns { Name: "key" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+            )");
+            env.TestWaitNotification(runtime, txId);
+
+            TestUserAttrs(runtime, ++txId, "/MyRoot", "Table1", AlterUserAttrs({{"__omit_backup", "true"}}));
+            env.TestWaitNotification(runtime, txId);
+
+            TestBackupBackupCollection(runtime, ++txId, "/MyRoot",
+                R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")",
+                {NKikimrScheme::EStatus::StatusPreconditionFailed});
+
+            TestUserAttrs(runtime, ++txId, "/MyRoot", "Table1", AlterUserAttrs({}, {"__omit_backup"}));
+            env.TestWaitNotification(runtime, txId);
+
+            TestBackupBackupCollection(runtime, ++txId, "/MyRoot",
+                R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")");
             env.TestWaitNotification(runtime, txId);
         }
 
@@ -1152,6 +1188,44 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
 
     }
 
+    Y_UNIT_TEST(DropCollectionDuringUnrelatedCopyTable) {
+        // A copy outside the collection must not hang drop: the ancestor walk used to loop on the root.
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true));
+        ui64 txId = 100;
+
+        SetupLogging(runtime);
+        PrepareDirs(runtime, env, txId);
+
+        TestCreateBackupCollection(runtime, ++txId, "/MyRoot/.backups/collections/", DefaultCollectionSettings());
+        env.TestWaitNotification(runtime, txId);
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Unrelated"
+            Columns { Name: "key"   Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // Keep the copy in flight
+        TBlockEvents<TEvDataShard::TEvProposeTransactionResult> block(runtime);
+        AsyncCopyTable(runtime, ++txId, "/MyRoot", "UnrelatedCopy", "/MyRoot/Unrelated");
+        const ui64 copyTxId = txId;
+        TestModificationResult(runtime, copyTxId);
+        runtime.WaitFor("copy table propose", [&]{ return !block.empty(); });
+
+        TestDropBackupCollection(runtime, ++txId, "/MyRoot/.backups/collections",
+            "Name: \"" DEFAULT_NAME_1 "\"");
+        env.TestWaitNotification(runtime, txId);
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/.backups/collections/" DEFAULT_NAME_1),
+            {NLs::PathNotExist});
+
+        block.Stop().Unblock();
+        env.TestWaitNotification(runtime, copyTxId);
+    }
+
     Y_UNIT_TEST(VerifyCdcStreamCleanupInIncrementalBackup) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true));
@@ -1212,6 +1286,228 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
         // TODO: Add specific CDC stream cleanup verification
         // This requires understanding the CDC stream naming and location patterns
         // Current test verifies basic incremental backup drop functionality
+    }
+
+    enum class EIncrBackupLimit {
+        Shards,
+        PathShards,
+        PqPartitions,
+        Depth,
+    };
+
+    // Table1's backup table writes on propose before the part that hits the limit;
+    // the limit is rejected one below `needed` and accepted at it
+    void CheckIncrementalBackupLimit(EIncrBackupLimit limit, bool withIndex, ui64 needed) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true));
+        ui64 txId = 100;
+
+        PrepareDirs(runtime, env, txId);
+
+        TestCreateBackupCollection(runtime, ++txId, "/MyRoot/.backups/collections/", R"(
+            Name: ")" DEFAULT_NAME_1 R"("
+            ExplicitEntryList {
+                Entries { Type: ETypeTable Path: "/MyRoot/Table1" }
+                Entries { Type: ETypeTable Path: "/MyRoot/Table2" }
+            }
+            Cluster: {}
+            IncrementalBackupConfig: {}
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const TString table1 = R"(
+            Name: "Table1"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )";
+        if (withIndex) {
+            TestCreateIndexedTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                TableDescription { %s }
+                IndexDescription { Name: "ValueIndex" KeyColumnNames: ["value"] Type: EIndexTypeGlobal }
+            )", table1.c_str()));
+        } else {
+            TestCreateTable(runtime, ++txId, "/MyRoot", table1);
+        }
+        env.TestWaitNotification(runtime, txId);
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table2"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+            UniformPartitionsCount: 4
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestBackupBackupCollection(runtime, ++txId, "/MyRoot",
+            R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto domain = DescribePath(runtime, "/MyRoot").GetPathDescription().GetDomainDescription();
+        auto setLimit = [&](ui64 value) {
+            NSchemeShard::TSchemeLimits limits;
+            switch (limit) {
+            case EIncrBackupLimit::Shards:
+                limits.MaxShards = domain.GetShardsInside() + value;
+                break;
+            case EIncrBackupLimit::PathShards:
+                limits.MaxShardsInPath = value;
+                break;
+            case EIncrBackupLimit::PqPartitions:
+                limits.MaxPQPartitions = domain.GetPQPartitionsInside() + value;
+                break;
+            case EIncrBackupLimit::Depth:
+                limits.MaxDepth = value;
+                break;
+            }
+            SetSchemeshardSchemaLimits(runtime, limits);
+        };
+
+        setLimit(needed - 1);
+        runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+        TestBackupIncrementalBackupCollection(runtime, ++txId, "/MyRoot",
+            R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")",
+            {limit == EIncrBackupLimit::Depth ? NKikimrScheme::StatusSchemeError : NKikimrScheme::StatusResourceExhausted});
+        env.TestWaitNotification(runtime, txId);
+
+        setLimit(needed);
+        runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+        TestBackupIncrementalBackupCollection(runtime, ++txId, "/MyRoot",
+            R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")");
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    // Backup tables get 1 shard; Table1: 1 + topic 2, Table2: 1 + topic 3
+    Y_UNIT_TEST(IncrementalBackupRejectedByShardsLimit) {
+        CheckIncrementalBackupLimit(EIncrBackupLimit::Shards, false, 7);
+    }
+
+    // Table2's topic
+    Y_UNIT_TEST(IncrementalBackupRejectedByPathShardsLimit) {
+        CheckIncrementalBackupLimit(EIncrBackupLimit::PathShards, false, 3);
+    }
+
+    // Each topic (1 and 4) fits on its own
+    Y_UNIT_TEST(IncrementalBackupRejectedByPqPartitionsLimit) {
+        CheckIncrementalBackupLimit(EIncrBackupLimit::PqPartitions, false, 5);
+    }
+
+    // The index impl table adds backup table 1 + topic 2, proposed after both tables
+    Y_UNIT_TEST(IncrementalBackupWithIndexRejectedByShardsLimit) {
+        CheckIncrementalBackupLimit(EIncrBackupLimit::Shards, true, 10);
+    }
+
+    // The index impl table's backup is deeper than Table1's
+    Y_UNIT_TEST(IncrementalBackupWithIndexRejectedByDepthLimit) {
+        CheckIncrementalBackupLimit(EIncrBackupLimit::Depth, true, 10);
+    }
+
+    // The backup tables share the incremental dir; each table and the collection get only 2 children
+    Y_UNIT_TEST(IncrementalBackupRejectedByChildrenLimit) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true));
+        ui64 txId = 100;
+
+        PrepareDirs(runtime, env, txId);
+
+        TestCreateBackupCollection(runtime, ++txId, "/MyRoot/.backups/collections/", R"(
+            Name: ")" DEFAULT_NAME_1 R"("
+            ExplicitEntryList {
+                Entries { Type: ETypeTable Path: "/MyRoot/Table1" }
+                Entries { Type: ETypeTable Path: "/MyRoot/Table2" }
+                Entries { Type: ETypeTable Path: "/MyRoot/Table3" }
+            }
+            Cluster: {}
+            IncrementalBackupConfig: {}
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        for (const char* name : {"Table1", "Table2", "Table3"}) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                Name: "%s"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+            )", name));
+            env.TestWaitNotification(runtime, txId);
+        }
+
+        TestBackupBackupCollection(runtime, ++txId, "/MyRoot",
+            R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")");
+        env.TestWaitNotification(runtime, txId);
+
+        NSchemeShard::TSchemeLimits limits;
+        limits.MaxChildrenInDir = 2;
+        SetSchemeshardSchemaLimits(runtime, limits);
+        runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+        TestBackupIncrementalBackupCollection(runtime, ++txId, "/MyRoot",
+            R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")",
+            {NKikimrScheme::StatusResourceExhausted});
+        env.TestWaitNotification(runtime, txId);
+
+        limits.MaxChildrenInDir = 3;
+        SetSchemeshardSchemaLimits(runtime, limits);
+        runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+        TestBackupIncrementalBackupCollection(runtime, ++txId, "/MyRoot",
+            R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")");
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    // Table2's backup table adds a column; Table1's backup table writes first
+    Y_UNIT_TEST(IncrementalBackupRejectedByColumnsLimit) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true));
+        ui64 txId = 100;
+
+        PrepareDirs(runtime, env, txId);
+
+        TestCreateBackupCollection(runtime, ++txId, "/MyRoot/.backups/collections/", R"(
+            Name: ")" DEFAULT_NAME_1 R"("
+            ExplicitEntryList {
+                Entries { Type: ETypeTable Path: "/MyRoot/Table1" }
+                Entries { Type: ETypeTable Path: "/MyRoot/Table2" }
+            }
+            Cluster: {}
+            IncrementalBackupConfig: {}
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table1"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table2"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value1" Type: "Utf8" }
+            Columns { Name: "value2" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestBackupBackupCollection(runtime, ++txId, "/MyRoot",
+            R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")");
+        env.TestWaitNotification(runtime, txId);
+
+        NSchemeShard::TSchemeLimits limits;
+        limits.MaxTableColumns = 3;
+        SetSchemeshardSchemaLimits(runtime, limits);
+        runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+        TestBackupIncrementalBackupCollection(runtime, ++txId, "/MyRoot",
+            R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")",
+            {NKikimrScheme::StatusSchemeError});
+        env.TestWaitNotification(runtime, txId);
+
+        limits.MaxTableColumns = 4;
+        SetSchemeshardSchemaLimits(runtime, limits);
+        runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+        TestBackupIncrementalBackupCollection(runtime, ++txId, "/MyRoot",
+            R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")");
+        env.TestWaitNotification(runtime, txId);
     }
 
     Y_UNIT_TEST(VerifyCdcStreamCleanupInIncrementalDrop) {
@@ -1427,6 +1723,30 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
                           {NLs::PathNotExist});
     }
 
+    Y_UNIT_TEST(RestoreMissingBackupCollectionHasReason) {
+        std::vector<std::string> auditLines;
+        TTestBasicRuntime runtime;
+        runtime.AuditLogBackends = Tests::CreateTestAuditLogBackends(auditLines);
+        TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true));
+        const ui64 txId = 100;
+
+        const TString reason = "Backup collection not found: /MyRoot/.backups/collections/Collection";
+        TestCreateLongIncrementalRestoreOp(runtime, txId, "/MyRoot", R"(
+            Name: ".backups/collections/Collection"
+        )", {{NKikimrScheme::StatusPathDoesNotExist, reason}});
+
+        const std::string marker = "tx_id=" + std::to_string(txId);
+        runtime.WaitFor("scheme audit record", [&] {
+            return AnyOf(auditLines, [&](const auto& line) { return line.find(marker) != std::string::npos; });
+        }, TDuration::Seconds(10));
+        const auto line = Tests::FindAuditLine(auditLines, marker);
+        UNIT_ASSERT_STRING_CONTAINS(line, "component=schemeshard");
+        UNIT_ASSERT_STRING_CONTAINS(line, "operation=RESTORE INCREMENTAL");
+        UNIT_ASSERT_STRING_CONTAINS(line, "detailed_status=StatusPathDoesNotExist");
+        UNIT_ASSERT_STRING_CONTAINS(line, "status=ERROR");
+        UNIT_ASSERT_STRING_CONTAINS(line, TStringBuilder() << "reason=" << reason);
+    }
+
     Y_UNIT_TEST(RestorePathStatePersistenceAcrossRestart) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true));
@@ -1527,6 +1847,29 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
     }
 
     // TODO: DropCollectionWithIncrementalRestoreStateCleanup
+
+    Y_UNIT_TEST(IncrementalBackupOmittedTableRejected) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true));
+        ui64 txId = 100;
+        PrepareDirs(runtime, env, txId);
+        TestCreateBackupCollection(runtime, ++txId, "/MyRoot/.backups/collections/", DefaultIncrementalCollectionSettings());
+        env.TestWaitNotification(runtime, txId);
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table1"
+            Columns { Name: "key" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestBackupBackupCollection(runtime, ++txId, "/MyRoot",
+            R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")");
+        env.TestWaitNotification(runtime, txId);
+        TestUserAttrs(runtime, ++txId, "/MyRoot", "Table1", AlterUserAttrs({{"__omit_backup", "true"}}));
+        env.TestWaitNotification(runtime, txId);
+        TestBackupIncrementalBackupCollection(runtime, ++txId, "/MyRoot",
+            R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")",
+            {NKikimrScheme::StatusPreconditionFailed});
+    }
 
     Y_UNIT_TEST(IncrementalBackupOperation) {
         TTestBasicRuntime runtime;

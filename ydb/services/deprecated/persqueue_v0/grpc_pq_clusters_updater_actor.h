@@ -20,6 +20,12 @@ public:
         Y_UNUSED(enabled);
     }
 
+    virtual void CheckAccountChange(const TString& account, const bool enabled)
+    {
+        Y_UNUSED(account);
+        Y_UNUSED(enabled);
+    }
+
     virtual void ClustersListUpdated(NPQ::NClusterTracker::TClustersList::TConstPtr list)
     {
         Y_UNUSED(list);

@@ -1,0 +1,5 @@
+SELECT
+    Unpickle(Dict<Int64, String>, operand) AS result
+FROM
+    Input
+;

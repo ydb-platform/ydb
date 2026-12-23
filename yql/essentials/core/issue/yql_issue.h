@@ -12,15 +12,16 @@
 
 namespace NYql {
 
-extern const std::array<char, 14> IssueMapResource;
+// Android Clang 18 rejects std::array::data() as a template argument because it points to a subobject.
+extern const char IssueMapResource[14]; // NOLINT(modernize-avoid-c-arrays)
 using EYqlIssueCode = TIssuesIds::EIssueCode;
 
 inline ESeverity GetSeverity(EYqlIssueCode id) {
-    return GetSeverity<TIssuesIds, IssueMapResource.data()>(id);
+    return GetSeverity<TIssuesIds, IssueMapResource>(id);
 }
 
 inline TString GetMessage(EYqlIssueCode id) {
-    return GetMessage<TIssuesIds, IssueMapResource.data()>(id);
+    return GetMessage<TIssuesIds, IssueMapResource>(id);
 }
 
 inline TIssue& SetIssueCode(EYqlIssueCode id, TIssue& issue) {

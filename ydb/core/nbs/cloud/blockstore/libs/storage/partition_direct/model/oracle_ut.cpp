@@ -664,7 +664,7 @@ Y_UNIT_TEST_SUITE(TOracle)
         UNIT_ASSERT_VALUES_EQUAL(
             TDuration::MilliSeconds(40),
             oracle.GetFlushRequestCooldown(
-                THostMask::MakeOne(1).Include(THostMask::MakeOne(3))));
+                THostMask::MakeOne(1).Union(THostMask::MakeOne(3))));
 
         // A mask restricted to the less-penalized host returns its own value.
         UNIT_ASSERT_VALUES_EQUAL(
@@ -675,7 +675,7 @@ Y_UNIT_TEST_SUITE(TOracle)
         UNIT_ASSERT_VALUES_EQUAL(
             TDuration::Zero(),
             oracle.GetFlushRequestCooldown(
-                THostMask::MakeOne(0).Include(THostMask::MakeOne(4))));
+                THostMask::MakeOne(0).Union(THostMask::MakeOne(4))));
     }
 
     Y_UNIT_TEST(GetFlushRequestCooldownIsClampedToMaxReconnectDelay)
@@ -709,6 +709,25 @@ Y_UNIT_TEST_SUITE(TOracle)
         UNIT_ASSERT_VALUES_EQUAL(
             maxReconnectDelay,
             oracle.GetFlushRequestCooldown(THostMask::MakeOne(0)));
+    }
+
+    Y_UNIT_TEST(PBufferReconnectDelayIsIndependentOfDDisk)
+    {
+        NProto::TStorageServiceConfig rawConfig;
+        auto storageConfig = std::make_shared<TStorageConfig>(rawConfig);
+        TOracle oracle(storageConfig, nullptr, DefaultHostHealths);
+
+        const auto initial = oracle.GetPBufferReconnectDelay(1);
+        UNIT_ASSERT_GT(oracle.GetPBufferReconnectDelay(1), initial);
+
+        // PBuffer reconnects do not delay the DDisk of the host, and a DDisk
+        // connect does not reset the PBuffer backoff.
+        UNIT_ASSERT_VALUES_EQUAL(initial, oracle.GetHostReconnectDelay(1));
+        oracle.OnDDiskConnected(1, TInstant::Now());
+        UNIT_ASSERT_GT(oracle.GetPBufferReconnectDelay(1), initial);
+
+        oracle.OnPBufferConnected(1);
+        UNIT_ASSERT_VALUES_EQUAL(initial, oracle.GetPBufferReconnectDelay(1));
     }
 
     Y_UNIT_TEST(ThinkDoesNotQueryAddHostWhenAllHostsOnline)

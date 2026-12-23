@@ -39,21 +39,6 @@ TConclusion<TExecutionResult> TOriginalColumnDataProcessor::DoExecute(
             logic.insert(logic.end(), conclusion.GetResult().begin(), conclusion.GetResult().end());
         }
     }
-    for (auto&& [_, i] : HeaderContext) {
-        auto conclusion = source.StartFetchHeader(context, i);
-        if (conclusion.IsFail()) {
-            return conclusion;
-        } else if (!!conclusion.GetResult()) {
-            auto entityId = conclusion.GetResult()->GetEntityId();
-            auto [_, emplaced] = uniqueEntityIds.emplace(entityId);
-            if (!emplaced) {
-                return TConclusionStatus::Fail(TStringBuilder{} << "Try to process the same entity id (header) " << entityId << " twice");
-            }
-            logic.emplace_back(conclusion.DetachResult());
-        } else {
-            continue;
-        }
-    }
 
     return source.StartFetch(context, logic);
 }

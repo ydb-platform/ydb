@@ -7,7 +7,7 @@ namespace NKikimr::NOlap::NDataAccessorControl {
 
 void IGranuleDataAccessor::AskData(
     THashMap<TInternalPathId, TPortionsByConsumer>&& portions, const std::shared_ptr<IAccessorCallback>& callback) {
-    AFL_VERIFY(portions.size());
+    YDB_LOG_VERIFY(portions.size());
     DoAskData(std::move(portions), callback);
 }
 
@@ -19,7 +19,7 @@ std::vector<TPortionInfo::TConstPtr> TConsumerPortions::GetPortions(const TGranu
     std::vector<TPortionInfo::TConstPtr> result;
     result.reserve(PortionIds.size());
     for (auto&& i : PortionIds) {
-        auto portion = granule.GetPortionOptional(i, false);
+        auto portion = granule.GetPortionForAccessorLoad(i);
         if (portion) {
             result.emplace_back(portion);
         }

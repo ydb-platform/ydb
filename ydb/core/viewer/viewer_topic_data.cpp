@@ -127,7 +127,7 @@ void TTopicData::SendPQReadRequest() {
 
     cmdRead->SetTimeoutMs(READ_TIMEOUT_MS);
     cmdRead->SetExternalOperation(true);
-    cmdRead->SetCanReadBatches(true);
+    cmdRead->AddSupportedBatchCodecs(Ydb::Topic::CODEC_BATCH_KAFKA);
 
     auto req = MakeHolder<TEvPersQueue::TEvRequest>();
     req->Record.Swap(&request);
@@ -312,7 +312,7 @@ NYdb::NTopic::ICodec* TTopicData::GetCodec(NPersQueueCommon::ECodec codec) {
     if (iter != Codecs.end()) {
         return iter->second.Get();
     }
-    if (codecId == static_cast<ui32>(Ydb::Topic::CODEC_KAFKA_BATCH) - 1) {
+    if (codecId == static_cast<ui32>(Ydb::Topic::CODEC_BATCH_KAFKA) - 1) {
         auto [iterator, ins] = Codecs.emplace(codecId, MakeHolder<NYdb::NTopic::TKafkaBatchCodec>());
         return iterator->second.Get();
     }
@@ -346,7 +346,7 @@ void TTopicData::Bootstrap() {
     if (!Database.empty() && TBase::NeedToRedirect()) {
         return;
     }
-    const auto& params(Event->Get()->Request.GetParams());
+    const auto& params = Params;
     Timeout = TDuration::Seconds(std::min((ui32)Timeout.Seconds(), 30u));
 
     TruncateLongMessages = FromStringWithDefault<bool>(params.Get("truncate"), true);

@@ -15,6 +15,11 @@ namespace NKikimr {
     using TBlocksSnapshot = TLevelIndexSnapshot<TKeyBlock, TMemRecBlock>;
     using TBarriersSnapshot = NBarriers::TBarriersDsSnapshot;
 
+    struct THullQuerySnap {
+        TLogoBlobsSnapshot LogoBlobsSnap;
+        NBarriers::TMemViewSnap BarriersMemViewSnap;
+    };
+
     ////////////////////////////////////////////////////////////////////////////
     // THullDsSnap
     // Union of all data structure snapshots

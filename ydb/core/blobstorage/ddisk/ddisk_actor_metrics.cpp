@@ -37,13 +37,13 @@ void TDDiskActor::CollectMemoryMetrics() {
             TSpaceMetricsFrontend::Value<TSpaceMetrics::TData>(MonMappedDataChunks * chunkSize),
             TSpaceMetricsFrontend::Value<TSpaceMetrics::TChecksums>(checksumChunks * chunkSize),
             TSpaceMetricsFrontend::Value<TSpaceMetrics::TPersistentBuffer>(PersistentBufferChunks.size() * chunkSize),
-            TSpaceMetricsFrontend::Value<TSpaceMetrics::TReserve>(ChunkReserve.size() * chunkSize),
+            TSpaceMetricsFrontend::Value<TSpaceMetrics::TReserve>(ChunkManager.GetReservedChunkCount() * chunkSize),
         });
     }
     if (!IsPersistentBufferActor) {
         RecordOperationMetrics(TActivationContext::Monotonic());
     }
-    Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup(EWakeupTag::WakeupCollectMemoryMetrics));
+    Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>(EWakeupTag::WakeupCollectMemoryMetrics));
 }
 
 void TDDiskActor::RecordOperationMetrics(TMonotonic sampledAt) {

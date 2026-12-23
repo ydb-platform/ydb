@@ -10,6 +10,7 @@
 #include <ydb/core/cms/console/util/config_index.h>
 #include <ydb/core/mind/tenant_pool.h>
 #include <ydb/core/mon/mon.h>
+#include <ydb/core/path_aliasing/path_normalizer.h>
 #include <ydb/core/config/init/init.h>
 #include <ydb/core/config/init/mock.h>
 
@@ -25,6 +26,8 @@
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/protobuf/json/proto2json.h>
 #include <library/cpp/protobuf/json/util.h>
+
+#include <google/protobuf/util/message_differencer.h>
 
 #include <util/generic/bitmap.h>
 #include <util/generic/ptr.h>
@@ -74,6 +77,7 @@ const THashSet<ui32> DYNAMIC_KINDS({
     (ui32)NKikimrConsole::TConfigItem::ColumnShardConfigItem,
     (ui32)NKikimrConsole::TConfigItem::UdfStoreConfigItem,
     (ui32)NKikimrConsole::TConfigItem::CompositeConveyorConfigItem,
+    (ui32)NKikimrConsole::TConfigItem::ResourcePathPrefixMappingItem,
 });
 
 const THashSet<ui32> NON_YAML_KINDS({
@@ -207,7 +211,6 @@ public:
     void Handle(TEvConsole::TEvFetchStartupConfigRequest::TPtr &ev);
     void Handle(TEvConsole::TEvGetNodeConfigurationVersionRequest::TPtr &ev);
     void Handle(TEvConfigsDispatcher::TEvGetStateRequest::TPtr &ev);
-    void Handle(TEvConfigsDispatcher::TEvGetStorageYamlRequest::TPtr &ev);
     void Handle(TEvNodeWardenStorageConfig::TPtr &ev);
 
     void ReplyMonJson(TActorId mailbox);
@@ -240,8 +243,6 @@ public:
 
         state.ConfigurationVersion = ConfigurationVersion.value_or("unknown");
 
-        state.HasStorageYaml = !StartupStorageYaml.empty();
-        state.StorageYamlSize = StartupStorageYaml.size();
         state.YamlConfigEnabled = YamlConfigEnabled;
         state.SubscriptionsCount = SubscriptionsByKinds.size();
         state.LastReplayUsedSeedNodesPath = LastReplayUsedSeedNodesPath;
@@ -266,7 +267,6 @@ public:
             hFuncTraced(TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest, Handle);
             hFuncTraced(TEvConfigsDispatcher::TEvRemoveConfigSubscriptionRequest, Handle);
             hFuncTraced(TEvConfigsDispatcher::TEvGetStateRequest, Handle);
-            hFuncTraced(TEvConfigsDispatcher::TEvGetStorageYamlRequest, Handle);
             // Resolve
             hFunc(TEvConsole::TEvGetNodeLabelsRequest, Handle);
             hFunc(TEvConsole::TEvFetchStartupConfigRequest, Handle);
@@ -294,7 +294,6 @@ public:
             hFuncTraced(TEvConsole::TEvConfigNotificationResponse, Handle);
             IgnoreFunc(TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse);
             hFuncTraced(TEvConfigsDispatcher::TEvGetStateRequest, Handle);
-            hFuncTraced(TEvConfigsDispatcher::TEvGetStorageYamlRequest, Handle);
             // Resolve
             hFunc(TEvConsole::TEvGetNodeLabelsRequest, Handle);
             hFunc(TEvConsole::TEvFetchStartupConfigRequest, Handle);
@@ -316,8 +315,9 @@ private:
     const std::variant<std::monostate, TDenyList, TAllowList> ItemsServeRules;
     const NKikimrConfig::TAppConfig BaseConfig;
     NKikimrConfig::TAppConfig CurrentConfig;
+    TString PathAliasesConfig;
+    std::shared_ptr<const NPathAliasing::TPathNormalizer> PathNormalizer;
     const TString StartupConfigYaml;
-    const TString StartupStorageYaml;
     NKikimrConfig::TAppConfig CandidateStartupConfig;
     bool StartupConfigProcessError = false;
     bool StartupConfigProcessDiff = false;
@@ -373,8 +373,8 @@ TConfigsDispatcher::TConfigsDispatcher(const TConfigsDispatcherInitInfo& initInf
         , ItemsServeRules(initInfo.ItemsServeRules)
         , BaseConfig(initInfo.InitialConfig)
         , CurrentConfig(initInfo.InitialConfig)
+        , PathAliasesConfig(initInfo.InitialConfig.GetResourcePathPrefixMapping().SerializeAsString())
         , StartupConfigYaml(initInfo.StartupConfigYaml)
-        , StartupStorageYaml(initInfo.StartupStorageYaml)
         , CandidateStartupConfig(initInfo.InitialConfig)
         , DebugInfo(initInfo.DebugInfo)
         , RecordedInitialConfiguratorDeps(std::move(initInfo.RecordedInitialConfiguratorDeps))
@@ -387,8 +387,10 @@ void TConfigsDispatcher::Bootstrap()
 {
     YDB_LOG_DEBUG("TConfigsDispatcher Bootstrap");
 
+    PathNormalizer = AppData()->GetPathNormalizer();
     NActors::TMon *mon = AppData()->Mon;
     if (mon) {
+        mon->UpdatePathNormalizer(PathNormalizer);
         NMonitoring::TIndexMonPage *actorsMonPage = mon->RegisterIndexPage("actors", "Actors");
         mon->RegisterActorPage(actorsMonPage, "configs_dispatcher", "Configs Dispatcher", false, TActivationContext::ActorSystem(), SelfId());
     }
@@ -451,6 +453,7 @@ void TConfigsDispatcher::SendUpdateToSubscriber(TSubscription::TPtr subscription
     notification->Record.CopyFrom(subscription->UpdateInProcess->Record);
     // Parsed once when UpdateInProcess was built; share the (read-only) result.
     notification->OpaqueConfigs = subscription->UpdateInProcess->OpaqueConfigs;
+    notification->PathNormalizer = subscription->UpdateInProcess->PathNormalizer;
 
     YDB_LOG_TRACE("Send TEvConsole::TEvConfigNotificationRequest",
         {"subscriber", subscriber},
@@ -572,10 +575,6 @@ void TConfigsDispatcher::ReplyMonJson(TActorId mailbox) {
         response.InsertValue("config_source", it->second);
     }
     response.InsertValue("configuration_version", state.ConfigurationVersion);
-    response.InsertValue("has_storage_yaml", state.HasStorageYaml);
-    if (state.HasStorageYaml) {
-        response.InsertValue("storage_yaml_size", static_cast<i64>(state.StorageYamlSize));
-    }
     response.InsertValue("last_replay_seed_nodes", state.LastReplayUsedSeedNodesPath);
     response.InsertValue("last_replay_dynamic_config", state.LastReplayUsedDynamicConfigPath);
 
@@ -914,34 +913,6 @@ void TConfigsDispatcher::Handle(TEvInterconnect::TEvNodesInfo::TPtr &ev)
                             }
                         }
                         str << "<br />" << Endl;
-                        COLLAPSED_REF_CONTENT("storage-yaml-config", "Storage YAML Config (Seed Nodes)") {
-                            if (!StartupStorageYaml.empty()) {
-                                DIV() {
-                                    TAG(TH5) {
-                                        str << "Startup Storage Config (from seed nodes)" << Endl;
-                                    }
-                                    TAG_CLASS_STYLE(TDiv, "configs-dispatcher", "padding: 0 12px;") {
-                                        TAG_ATTRS(TDiv, {{"class", "yaml-sticky-btn-wrap fold-yaml-config yaml-btn-3"}, {"title", "fold"}}) {
-                                            DIV_CLASS("yaml-sticky-btn") { }
-                                        }
-                                        TAG_ATTRS(TDiv, {{"class", "yaml-sticky-btn-wrap unfold-yaml-config yaml-btn-2"}, {"title", "unfold"}}) {
-                                            DIV_CLASS("yaml-sticky-btn") { }
-                                        }
-                                        TAG_ATTRS(TDiv, {{"class", "yaml-sticky-btn-wrap copy-yaml-config yaml-btn-1"}, {"title", "copy"}}) {
-                                            DIV_CLASS("yaml-sticky-btn") { }
-                                        }
-                                        DIV_CLASS("yaml-config-item") {
-                                            str << StartupStorageYaml;
-                                        }
-                                    }
-                                }
-                            } else {
-                                str << "<div class=\"alert alert-info\" role=\"alert\">" << Endl;
-                                str << "No storage config available. This is normal for non-seed-nodes initialization." << Endl;
-                                str << "</div>" << Endl;
-                            }
-                        }
-                        str << "<br />" << Endl;
                         COLLAPSED_REF_CONTENT("resolved-unknown-fields", "Unknown fields") {
                             TAG_ATTRS(TDiv, {{"id", "resolved-unknown-fields-list"}, {"class", "unknown-fields-list"}}) { }
                         }
@@ -1044,10 +1015,6 @@ public:
         return DatabaseYamlConfig;
     }
 
-    const std::optional<TString>& GetStorageYamlConfig() const override {
-        return StorageYamlConfig;
-    }
-
     const TString& GetSourceAddress() const override {
         return SourceAddress;
     }
@@ -1064,7 +1031,6 @@ public:
     std::optional<TString> MainYamlConfig;
     TMap<ui64, TString> VolatileYamlConfigs;
     TString DatabaseYamlConfig;
-    std::optional<TString> StorageYamlConfig;
     TString SourceAddress;
     TString Endpoint;
     TString PrimaryIssueMessage;
@@ -1099,9 +1065,6 @@ try {
 
     switch (configSource) {
         case EConfigSource::SeedNodes:
-            if (StartupStorageYaml) {
-                configs->StorageYamlConfig = StartupStorageYaml;
-            }
             {
                 auto configClient = std::make_unique<TConfigClientMock>();
                 configClient->SavedResult = configs;
@@ -1321,6 +1284,28 @@ void TConfigsDispatcher::Handle(TEvConsole::TEvConfigSubscriptionNotification::T
 
     std::swap(YamlProtoConfig, newYamlProtoConfig);
 
+    const auto aliasKinds = FilterKinds(KindsToBitMap(TVector<ui32>{
+        NKikimrConsole::TConfigItem::ResourcePathPrefixMappingItem}));
+    if (!aliasKinds.Empty()) {
+        const auto& source = YamlConfigEnabled ? YamlProtoConfig : CurrentConfig;
+        const auto& aliases = source.HasResourcePathPrefixMapping()
+            ? source.GetResourcePathPrefixMapping() : BaseConfig.GetResourcePathPrefixMapping();
+        const TString serialized = aliases.SerializeAsString();
+        if (serialized != PathAliasesConfig) {
+            try {
+                PathNormalizer = aliases.RulesSize()
+                    ? std::make_shared<NPathAliasing::TPathNormalizer>(aliases, AppData()->Counters) : nullptr;
+                PathAliasesConfig = serialized;
+                AppData()->SetPathNormalizer(PathNormalizer);
+                if (AppData()->Mon) {
+                    AppData()->Mon->UpdatePathNormalizer(PathNormalizer);
+                }
+            } catch (const yexception& e) {
+                YDB_LOG_ERROR("Invalid path aliases configuration", {"error", e.what()});
+            }
+        }
+    }
+
     THashSet<ui32> affectedKinds;
     for (const auto& kind : ev->Get()->Record.GetAffectedKinds()) {
         affectedKinds.insert(kind);
@@ -1396,6 +1381,7 @@ void TConfigsDispatcher::Handle(TEvConsole::TEvConfigSubscriptionNotification::T
                 subscription->UpdateInProcess->Record.AddItemKinds(kind);
             }
             PopulateWithOpaqueConfigs(*subscription->UpdateInProcess, FilterKinds(kinds));
+            subscription->UpdateInProcess->PathNormalizer = PathNormalizer;
             subscription->UpdateInProcessCookie = ++NextRequestCookie;
             subscription->UpdateInProcessConfigVersion = FilterVersion(ev->Get()->Record.GetConfig().GetVersion(), FilterKinds(kinds));
 
@@ -1570,16 +1556,18 @@ void TConfigsDispatcher::Handle(TEvConfigsDispatcher::TEvSetConfigSubscriptionRe
         if (!subscription->UpdateInProcess) {
             subscription->UpdateInProcess = MakeHolder<TEvConsole::TEvConfigNotificationRequest>();
             NKikimrConfig::TAppConfig trunc;
-            if (YamlConfigEnabled) {
+            if (subscription->Yaml && YamlConfigEnabled) {
                 ReplaceConfigItems(YamlProtoConfig, trunc, FilterKinds(kinds), BaseConfig);
             } else {
                 ReplaceConfigItems(CurrentConfig, trunc, FilterKinds(kinds), BaseConfig);
             }
             subscription->UpdateInProcess->Record.MutableConfig()->CopyFrom(trunc);
+            subscription->UpdateInProcess->Record.SetLocal(true);
             Y_FOR_EACH_BIT(kind, kinds) {
                 subscription->UpdateInProcess->Record.AddItemKinds(kind);
             }
             PopulateWithOpaqueConfigs(*subscription->UpdateInProcess, FilterKinds(kinds));
+            subscription->UpdateInProcess->PathNormalizer = PathNormalizer;
             subscription->UpdateInProcessCookie = ++NextRequestCookie;
             subscription->UpdateInProcessConfigVersion = FilterVersion(CurrentConfig.GetVersion(), kinds);
         }
@@ -1709,10 +1697,6 @@ void TConfigsDispatcher::Handle(TEvConsole::TEvGetNodeConfigurationVersionReques
 void TConfigsDispatcher::Handle(TEvConfigsDispatcher::TEvGetStateRequest::TPtr &ev) {
     auto state = GetState();
     Send(ev->Sender, new TEvConfigsDispatcher::TEvGetStateResponse(std::move(state)));
-}
-
-void TConfigsDispatcher::Handle(TEvConfigsDispatcher::TEvGetStorageYamlRequest::TPtr &ev) {
-    Send(ev->Sender, new TEvConfigsDispatcher::TEvGetStorageYamlResponse(StartupStorageYaml));
 }
 
 IActor *CreateConfigsDispatcher(const TConfigsDispatcherInitInfo& initInfo) {

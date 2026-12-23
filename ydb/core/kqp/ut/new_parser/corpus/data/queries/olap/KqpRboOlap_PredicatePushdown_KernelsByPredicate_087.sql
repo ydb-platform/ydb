@@ -1,0 +1,1 @@
+SELECT id FROM `/Root/t` WHERE i32 = 1 ORDER BY id;

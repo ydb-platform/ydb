@@ -29,6 +29,7 @@ DEFINE_ENUM(ERowRangeIndexMode,
 DEFINE_ENUM(EOptionalKind,
     (None)
     (Variant8)
+    (VariantVar)
 );
 
 class TFieldDescription
@@ -83,6 +84,7 @@ std::vector<TSkiffTableDescription> CreateTableDescriptionList(
 
 std::vector<std::shared_ptr<NSkiff::TSkiffSchema>> ParseSkiffSchemas(
     const NYTree::IMapNodePtr& skiffSchemaRegistry,
+    const NYTree::IMapNodePtr& avroSchemaRegistry,
     const NYTree::IListNodePtr& tableSkiffSchemas);
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -1,10 +1,11 @@
 #pragma once
 
-#include <yt/yql/providers/yt/codec/yt_codec_job.h>
+#include "yt_codec_job.h"
+
 #include <yql/essentials/providers/common/codec/yql_codec.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node.h>
 
-#include <yt/cpp/mapreduce/interface/io.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/reader_impl_base.h>
 
 #include <util/generic/string.h>
 #include <util/generic/vector.h>

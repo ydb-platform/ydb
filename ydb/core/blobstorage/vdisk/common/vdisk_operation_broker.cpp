@@ -143,7 +143,7 @@ namespace NKikimr {
             }
 
             void SendToken(const TEntry& entry) {
-                this->Send(entry.OwnerActorId, new TEvVDiskOperationToken, IEventHandle::FlagTrackDelivery);
+                this->Send(entry.OwnerActorId, NActors::NewEvent<TEvVDiskOperationToken>(), IEventHandle::FlagTrackDelivery);
             }
 
             void Activate(TEntry&& entry) {
@@ -192,7 +192,7 @@ namespace NKikimr {
 
             void ScheduleProcessQueueWakeup() {
                 if (!ProcessQueueWakeupScheduled && !WaitQueue.empty()) {
-                    this->Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup);
+                    this->Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvents::TEvWakeup>());
                     ProcessQueueWakeupScheduled = true;
                 }
             }
@@ -494,7 +494,7 @@ namespace NKikimr {
                     }
                 }
 
-                this->Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), ev->Get()->SubRequestId));
+                this->Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), ev->Get()->SubRequestId));
             }
         };
 

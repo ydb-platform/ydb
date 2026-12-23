@@ -136,6 +136,10 @@ template <bool Bool>
 TExprNode::TPtr MakeBool(TPositionHandle position, TExprContext& ctx);
 TExprNode::TPtr MakePgBool(TPositionHandle position, bool value, TExprContext& ctx);
 TExprNode::TPtr MakeIdentityLambda(TPositionHandle position, TExprContext& ctx);
+TExprNode::TPtr MakeFirstRowFlatMap(const TExprNode::TPtr& handler, TExprContext& ctx);
+TExprNode::TPtr MakeSingleGroupChopper(const TExprNode::TPtr& handler, TExprContext& ctx);
+TExprNode::TPtr MakeNonEmptyLMapHandler(const TExprNode::TPtr& handler, TExprContext& ctx);
+TExprNode::TPtr ExpandTraitsDefaultLambda(const TExprNode& lambda, TExprNode::TPtr finishType, TExprContext& ctx);
 
 constexpr std::initializer_list<std::string_view> SkippableCallables = {
     "Unordered",
@@ -160,8 +164,6 @@ void ExtractSessionWindowParams(TPositionHandle pos, TSessionWindowParams& sessi
 
 TExprNode::TPtr BuildKeySelector(TPositionHandle pos, const TStructExprType& rowType, const TExprNode::TPtr& keyColumns, TExprContext& ctx);
 
-template <bool Cannonize, bool EnableNewOptimizers = true>
-TExprNode::TPtr OptimizeIfPresent(const TExprNode::TPtr& node, TExprContext& ctx);
 TExprNode::TPtr OptimizeExists(const TExprNode::TPtr& node, TExprContext& ctx, TTypeAnnotationContext& typeCtx);
 
 bool WarnUnroderedSubquery(const TExprNode& unourderedSubquery, TExprContext& ctx);
@@ -194,6 +196,7 @@ bool HasDependsOn(const TExprNode::TPtr& node, const TExprNode::TPtr& arg);
 TExprNode::TPtr KeepSortedConstraint(TExprNode::TPtr node, const TSortedConstraintNode* sorted, const TTypeAnnotationNode* rowType, TExprContext& ctx);
 TExprNode::TPtr MakeSortByConstraint(TExprNode::TPtr node, const TSortedConstraintNode* sorted, const TTypeAnnotationNode* rowType, TExprContext& ctx);
 TExprNode::TPtr KeepConstraints(TExprNode::TPtr node, const TExprNode& src, TExprContext& ctx);
+TExprNode::TPtr PreserveConstraints(TExprNode::TPtr result, const TExprNode& source, TExprContext& ctx);
 TExprNode::TPtr KeepUniqueDistinct(TExprNode::TPtr node, const TExprNode& src, TExprContext& ctx);
 bool HasMissingWorlds(const TExprNode::TPtr& node, const TExprNode& src, const TTypeAnnotationContext& types);
 TExprNode::TPtr KeepWorld(TExprNode::TPtr node, const TExprNode& src, TExprContext& ctx, const TTypeAnnotationContext& types);
@@ -257,5 +260,7 @@ bool CanFuseLambdas(const TExprNode& outer, const TExprNode& inner);
 bool IsEmitPruneKeysEnabled(const TTypeAnnotationContext* types);
 
 bool CanPushdownFiltersOverWindow(const TTypeAnnotationContext* types);
+
+bool IsIfPresentFixMultiusageEnabled(const TTypeAnnotationContext* types);
 
 } // namespace NYql

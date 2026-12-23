@@ -13200,6 +13200,76 @@ selector_config: []
         }
     };
 
+    Y_UNIT_TEST_TWIN(StaticNodesLearnPileDisconnectWithoutQuorum, updatedChild) {
+        TStartupBridgeFailoverFixture f;
+        auto next = MakeNextConfig(f.Config);
+        next.MutableClusterStateDetails()->AddUnsyncedHistory()->MutableClusterState()->CopyFrom(f.Config.GetClusterState());
+        next.MutableClusterState()->SetPerPileState(1, NKikimrBridge::TClusterState::DISCONNECTED);
+        UNIT_ASSERT(!NStorage::TDistributedConfigKeeper::TransformConfigBeforeCommit(&next, f.Config));
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&next);
+        f.State.RequiredParentNodeIds[6] = 0;
+        std::vector<std::unique_ptr<IEventHandle>> writes;
+        bool holdWrite = updatedChild;
+        bool collected = false;
+        TActorId session;
+        bool bound = false;
+        bool siblingBound = false;
+        f.InjectFault = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (holdWrite && nodeId == 6 && ev->GetTypeRewrite() == NStorage::TEvNodeWardenWriteMetadata::EventType) {
+                writes.push_back(std::move(ev));
+                return false;
+            }
+            if (nodeId == 5 && ev->Sender.NodeId() == 6 && ev->GetTypeRewrite() == NStorage::TEvNodeConfigGather::EventType) {
+                collected |= ev->Get<NStorage::TEvNodeConfigGather>()->Record.HasCollectConfigs();
+            }
+            if (ev->Sender.NodeId() == 5 && ev->InterconnectSession && ev->GetTypeRewrite() == NStorage::TEvNodeConfigReversePush::EventType) {
+                const bool accepted = !ev->Get<NStorage::TEvNodeConfigReversePush>()->Record.GetRejected();
+                if (nodeId == 6) {
+                    if (!session) {
+                        session = ev->InterconnectSession;
+                    }
+                    UNIT_ASSERT_EQUAL(session, ev->InterconnectSession);
+                    bound |= accepted;
+                } else if (nodeId == 7) {
+                    siblingBound |= accepted;
+                }
+            }
+            return true;
+        };
+        const auto parent = f.StartNode(5);
+        const auto child = f.StartNode(6);
+        f.StartNode(7);
+        UNIT_ASSERT(SimUntil(f.Runtime, [&] { return session && siblingBound; }));
+
+        // Only one node learns of the disconnect from another pile. Binding reuses the existing session.
+        const auto updated = updatedChild ? child : parent;
+        f.Runtime.Send(IEventHandle::Create(updated, {}, NActors::NewEvent<NStorage::TEvNodeWardenUpdateConfigFromPeer>(
+            next, next)), updated.NodeId());
+        auto committed = [&](ui32 nodeId) {
+            return f.Metadata(nodeId).GetCommittedStorageConfig().GetFingerprint() == next.GetFingerprint();
+        };
+        UNIT_ASSERT(SimUntil(f.Runtime, [&] { return updatedChild ? !writes.empty() : committed(5); }));
+        UNIT_ASSERT(!committed(updatedChild ? 5 : 6));
+
+        f.State.RequiredParentNodeIds[6] = 5;
+        UNIT_ASSERT(SimUntil(f.Runtime, [&] { return bound; }));
+        if (updatedChild) {
+            // The first collection races the checkpoint write and can only see the old generation.
+            UNIT_ASSERT(SimUntil(f.Runtime, [&] { return collected; }));
+            f.Runtime.Sim([&] { return f.Runtime.HasImmediateEvents(); });
+            UNIT_ASSERT(!committed(5));
+            UNIT_ASSERT_VALUES_EQUAL(f.State.NodeWardenConfigs.at(5)->GetFingerprint(), f.Config.GetFingerprint());
+            holdWrite = false;
+            ReplayDelayedEvents(f.Runtime, writes);
+        }
+        UNIT_ASSERT(SimUntil(f.Runtime, [&] {
+            return std::ranges::all_of(f.Keepers, [&](TActorId id) {
+                return committed(id.NodeId()) && f.State.NodeWardenConfigs.at(id.NodeId())->GetFingerprint() == next.GetFingerprint();
+            });
+        }));
+        UNIT_ASSERT(!QueryKeeper(f.Runtime, parent, true).HasScepter());
+    }
+
     Y_UNIT_TEST(StartupBridgeFailoverPromotesSurvivingPile) {
         TStartupBridgeFailoverFixture f;
         f.StartNode(5, f.Options);

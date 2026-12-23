@@ -1061,6 +1061,10 @@ namespace NKikimr::NStorage {
             }
         }
 
+        if (IsBridged() && prev != node.Configs.back() && (meta.GetGeneration() > StorageConfig->GetGeneration()
+                || BridgeInfo->SelfNodePile->State == NKikimrBridge::TClusterState::DISCONNECTED)) {
+            BridgeConfigCheckPending = true;
+        }
         if (msg && prev != node.Configs.back()) { // update config for this node
             auto *boundNode = msg->Record.AddBoundNodes();
             it->first.Serialize(boundNode->MutableNodeId());
@@ -1096,6 +1100,7 @@ namespace NKikimr::NStorage {
         const auto refIt = node.Refs.find(refererNodeId);
         node.Configs.erase(refIt->second);
         node.Refs.erase(refIt);
+        BridgeConfigCheckPending |= IsBridged();
 
         if (node.Refs.empty()) {
             AllBoundNodes.erase(it);

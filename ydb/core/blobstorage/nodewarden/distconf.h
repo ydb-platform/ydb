@@ -484,6 +484,7 @@ namespace NKikimr::NStorage {
         };
         THashMap<ui32, TBoundNode> DirectBoundNodes; // a set of nodes directly bound to this one
         std::multiset<ui32> BoundSubtreeHeights;
+        bool BridgeConfigCheckPending = false;
         bool ConfigPropagationRetryScheduled = false;
         TDuration ConfigPropagationRetryDelay = TDuration::Seconds(1);
         std::optional<TStorageConfigMeta> KnownAppliedConfig;
@@ -719,6 +720,8 @@ namespace NKikimr::NStorage {
         void FanOutReversePush(const NKikimrBlobStorage::TStorageConfig *committedStorageConfig, bool onlyOutdated = false);
         bool NeedsConfigUpdate(ui32 refererNodeId, const TBoundNode& node,
                                const NKikimrBlobStorage::TStorageConfig& config) const;
+        void CheckDisconnectedPileConfig(const NKikimrBlobStorage::TStorageConfig *recovered = nullptr);
+        void ScheduleConfigPropagationRetry();
         void HandleRetryConfigPropagation(STATEFN_SIG);
         bool RememberAppliedConfig(const TStorageConfigMeta& meta);
         void RequestConfigRecovery(bool invalidateInFlight);
@@ -968,6 +971,11 @@ namespace NKikimr::NStorage {
         std::weak_ptr<TFreshConfigQueryGroup> PendingFreshConfigQueryGroup;
         THashMap<ui32, std::weak_ptr<TFreshConfigQueryGroup>> PendingRefillQueryGroups;
 
+        struct TCollectDisconnectedPileConfig {
+            TStorageConfigMeta Expected;
+            bool Outdated;
+        };
+
         struct TCollectConfigsAndPropose {
         };
 
@@ -985,6 +993,7 @@ namespace NKikimr::NStorage {
 
         using TInvokeQuery = std::variant<
             TInvokeExternalOperation,
+            TCollectDisconnectedPileConfig,
             TCollectConfigsAndPropose,
             TProposeConfig,
             TPromoteStaticGroup

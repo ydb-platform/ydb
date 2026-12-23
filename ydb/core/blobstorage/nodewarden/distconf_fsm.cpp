@@ -130,6 +130,10 @@ namespace NKikimr::NStorage {
                           || AllBoundNodes.contains(AllNodeIds.at(RootProbe->NodeId)))) {
             AbortRootProbe();
         }
+        if (!Binding && !Scepter && !GlobalQuorum && RootState == ERootState::INITIAL && InvokeQ.empty()
+                && std::exchange(BridgeConfigCheckPending, false)) {
+            CheckDisconnectedPileConfig();
+        }
         IssueNextBindRequest();
 
         Y_VERIFY_S(Binding ? (RootState == ERootState::INITIAL || RootState == ERootState::ERROR_TIMEOUT) && !Scepter :
@@ -1729,12 +1733,75 @@ namespace NKikimr::NStorage {
         return outdated;
     }
 
+    void TDistributedConfigKeeper::CheckDisconnectedPileConfig(const NKikimrBlobStorage::TStorageConfig *recovered) {
+        const bool bootstrapping = !StorageConfig->GetGeneration() && BaseConfig->GetSelfManagementConfig().GetEnabled();
+        if (Scepter || Binding || Halted || !IsBridged() || DirectBoundNodes.empty() || (!SelfManagementEnabled && !bootstrapping)) {
+            return;
+        }
+
+        // A pile can lose its uplink before the disconnect reaches the whole tree. Metadata travels up even
+        // without a scepter. Recheck it after collection in case the tree changed while reading the disks.
+        TStorageConfigMeta latest(*StorageConfig);
+        bool conflict = false;
+        bool outdated = false;
+        for (const auto& node : AllBoundNodes | std::views::values) {
+            for (const auto& meta : node.Configs) {
+                if (meta.GetGeneration() > latest.GetGeneration()) {
+                    latest = meta;
+                    outdated = true;
+                    conflict = false;
+                } else if (meta.GetGeneration() == latest.GetGeneration()) {
+                    conflict |= meta != latest;
+                } else {
+                    outdated = true;
+                }
+            }
+        }
+        if (conflict || (latest.GetGeneration() == StorageConfig->GetGeneration()
+                && BridgeInfo->SelfNodePile->State != NKikimrBridge::TClusterState::DISCONNECTED)) {
+            return;
+        }
+
+        const auto *committed = recovered ? recovered : CommittedStorageConfig.get();
+        if (!committed || TStorageConfigMeta(*committed) != latest) {
+            if (!recovered) {
+                Invoke(TCollectDisconnectedPileConfig{latest, outdated});
+            }
+            return;
+        }
+        if (!recovered && !outdated) {
+            return;
+        }
+
+        // Reverse pushes reach children before the new node list takes effect. Every recipient must still be a member.
+        const auto registry = GetConfigPileRegistry(*committed);
+        size_t members = 0;
+        bool disconnected = false;
+        for (const auto& node : committed->GetAllNodes()) {
+            if (AllBoundNodes.contains(TNodeIdentifier(node))) {
+                ++members;
+                const auto pile = ResolveNodePileId(registry, TNodeLocation(node.GetLocation()));
+                disconnected |= pile && NBridge::GetPileState(committed->GetClusterState(), *pile)
+                    == NKikimrBridge::TClusterState::DISCONNECTED;
+            }
+        }
+        if (members == AllBoundNodes.size() && disconnected) {
+            if (recovered) {
+                ApplyCommittedStorageConfig(*recovered);
+            } else {
+                FanOutReversePush(committed, /*onlyOutdated=*/ true);
+            }
+        }
+    }
+
     void TDistributedConfigKeeper::HandleRetryConfigPropagation(STATEFN_SIG) {
         if (ev->Cookie != ScepterCounter) {
             return;
         }
         ConfigPropagationRetryScheduled = false;
-        if (Scepter && SelfManagementEnabled && CommittedStorageConfig) {
+        if (!Scepter && IsBridged()) {
+            BridgeConfigCheckPending = true;
+        } else if (Scepter && SelfManagementEnabled && CommittedStorageConfig) {
             if (ConfigRecoveryRequired) {
                 ScheduleConfigRecovery();
             } else {
@@ -1773,7 +1840,13 @@ namespace NKikimr::NStorage {
                 info.LastReportedRootNodeId = GetRootNodeId();
             }
         }
-        if (configSent && Scepter && !ConfigPropagationRetryScheduled) {
+        if (configSent && Scepter) {
+            ScheduleConfigPropagationRetry();
+        }
+    }
+
+    void TDistributedConfigKeeper::ScheduleConfigPropagationRetry() {
+        if (!ConfigPropagationRetryScheduled) {
             ConfigPropagationRetryScheduled = true;
             TActivationContext::Schedule(ConfigPropagationRetryDelay, IEventHandle::Create(TEvPrivate::EvRetryConfigPropagation, 0,
                                                                                      SelfId(), {}, nullptr, ScepterCounter));

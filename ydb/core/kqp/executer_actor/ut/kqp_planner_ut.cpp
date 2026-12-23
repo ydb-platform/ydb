@@ -279,8 +279,12 @@ Y_UNIT_TEST_SUITE(KqpPlanner) {
             UNIT_ASSERT_VALUES_EQUAL(task.Meta.ExpectedNodeId.value(), executer.NodeId());
 
             planner.Submit();
-            UNIT_ASSERT(planner.SendStartKqpTasksRequest(0, localService));
-            UNIT_ASSERT(!planner.SendStartKqpTasksRequest(0, localService));
+            const auto [retrySent, retryError] = planner.SendStartKqpTasksRequest(0, localService);
+            UNIT_ASSERT(retrySent);
+            UNIT_ASSERT(!retryError);
+            const auto [extraRetrySent, extraRetryError] = planner.SendStartKqpTasksRequest(0, localService);
+            UNIT_ASSERT(!extraRetrySent);
+            UNIT_ASSERT(!extraRetryError);
             return true;
         });
 

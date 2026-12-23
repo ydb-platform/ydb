@@ -142,7 +142,8 @@ bool HasSupportedResultStage(const TKqpPhysicalTx& tx, const NKqpProto::TKqpPhyT
 void TryCompileVectorExecution(const NYql::NNodes::TKqpPhysicalTx& tx, NKqpProto::TKqpPhyTx& proto) {
     if (proto.GetType() != NKqpProto::TKqpPhyTx::TYPE_GENERIC || proto.GetHasEffects()
         || (proto.StagesSize() != 2 && proto.StagesSize() != 3)
-        || proto.ResultsSize() != 1 || !proto.GetResults(0).GetIsStream() || !HasSupportedResultStage(tx, proto)) {
+        || proto.ResultsSize() != 1 || !proto.GetResults(0).GetIsStream() || proto.GetResults(0).GetCanSkipChannel()
+        || !HasSupportedResultStage(tx, proto)) {
         return;
     }
     // Match a singleton vector feeding vector search with TopSort and projection.

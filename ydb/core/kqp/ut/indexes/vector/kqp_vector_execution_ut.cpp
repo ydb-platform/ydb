@@ -1,10 +1,13 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_memory.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 
 #include <util/datetime/base.h>
+#include <util/generic/scope.h>
 
 namespace NKikimr::NKqp {
 
@@ -17,6 +20,10 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
         scoreTransport.SetValue("true");
         settings.SetKqpSettings({scoreTransport});
         settings.FeatureFlags.SetEnableKqpRuntimeStats(true);
+        settings.FeatureFlags.SetEnableResourcePoolsScheduler(true);
+        settings.FeatureFlags.SetEnableComputeSchedulerMemory(true);
+        settings.AppConfig.MutableTableServiceConfig()->MutableComputeSchedulerSettings()->SetAccountDefaultPool(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableDiscardSelect(true);
         // The level cache retains 10 MiB reservations under its own transaction.
         // Exclude it when asserting that per-query allocations return to zero.
         settings.AppConfig.MutableTableServiceConfig()->MutableResourceManager()->SetKqpLevelCacheMaxSizeBytes(0);
@@ -86,17 +93,19 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
         };
         auto client = kikimr.GetQueryClient();
         const TString metricFunction = innerProduct ? "Knn::InnerProductSimilarity" : "Knn::EuclideanDistance";
-        auto sql = [innerProduct, metricFunction](bool specialized, const TString& projection, const TString& tail) {
+        auto sql = [innerProduct, metricFunction](bool specialized, const TString& projection, const TString& tail,
+                                                bool discard = false) {
             return TStringBuilder() << "PRAGMA ydb.HNSWSpecializedExecution='" << (specialized ? "true" : "false") << "'; "
                 << "PRAGMA ydb.HNSWFuseTopSort='true'; "
                 << "DECLARE $key AS Uint64; DECLARE $limit AS Uint64; "
-                << "$q=(SELECT emb FROM Vectors WHERE id=$key); SELECT " << projection
+                << "$q=(SELECT emb FROM Vectors WHERE id=$key); " << (discard ? "DISCARD SELECT " : "SELECT ") << projection
                 << " FROM Vectors VIEW idx " << tail << " ORDER BY " << metricFunction << "(emb,$q)"
                 << (innerProduct ? " DESC" : " ASC") << " LIMIT $limit;";
         };
         auto query = [&](bool specialized, ui64 key, ui64 limit, const TString& projection = "UNWRAP(CAST(id AS String)) AS id",
                          const TString& tail = "", bool stale = true,
-                         NYdb::NQuery::EStatsMode statsMode = NYdb::NQuery::EStatsMode::None, ui32 chunkSize = 0) {
+                         NYdb::NQuery::EStatsMode statsMode = NYdb::NQuery::EStatsMode::None, ui32 chunkSize = 0,
+                         bool discard = false) {
             Cerr << "Vector execution case: specialized=" << specialized << " key=" << key
                 << " limit=" << limit << " projection=" << projection << " tail=" << tail << Endl;
             auto params = NYdb::TParamsBuilder().AddParam("$key").Uint64(key).Build()
@@ -105,7 +114,7 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
             if (chunkSize) {
                 executionSettings.OutputChunkMaxSize(chunkSize);
             }
-            auto result = kikimr.RunCall([&] { return client.ExecuteQuery(sql(specialized, projection, tail),
+            auto result = kikimr.RunCall([&] { return client.ExecuteQuery(sql(specialized, projection, tail, discard),
                 NYdb::NQuery::TTxControl::BeginTx(stale ? NYdb::NQuery::TTxSettings::StaleRO()
                     : NYdb::NQuery::TTxSettings::SerializableRW()).CommitTx(), params,
                 executionSettings).ExtractValueSync(); });
@@ -172,6 +181,47 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
         UNIT_ASSERT_VALUES_EQUAL(started->Val(), before);
         UNIT_ASSERT_VALUES_EQUAL(started->Val(), completed->Val());
         UNIT_ASSERT(fallback->Val() > 0);
+
+        const auto discarded = query(true, 1, 3, "id", "", true, NYdb::NQuery::EStatsMode::None, 0, true);
+        UNIT_ASSERT_C(discarded.IsSuccess(), discarded.GetIssues().ToString());
+        UNIT_ASSERT(discarded.GetResultSets().empty());
+        UNIT_ASSERT_VALUES_EQUAL(started->Val(), before);
+
+        {
+            // Pass the target directly so the vector transaction is first to request memory.
+            const TString text = TStringBuilder()
+                << "PRAGMA ydb.HNSWSpecializedExecution='true'; PRAGMA ydb.HNSWFuseTopSort='true'; "
+                << "DECLARE $q AS String; DECLARE $limit AS Uint64; "
+                << "SELECT id FROM Vectors VIEW idx ORDER BY " << metricFunction << "(emb,$q)"
+                << (innerProduct ? " DESC" : " ASC") << " LIMIT $limit;";
+            const auto params = NYdb::TParamsBuilder()
+                .AddParam("$q").String(TString("\x00\x00\x80\x3F\x00\x00\x00\x00\x01", 9)).Build()
+                .AddParam("$limit").Uint64(3).Build().Build();
+            const auto search = [&] {
+                return kikimr.RunCall([&] { return client.ExecuteQuery(text,
+                    NYdb::NQuery::TTxControl::BeginTx(NYdb::NQuery::TTxSettings::StaleRO()).CommitTx(), params,
+                    NYdb::NQuery::TExecuteQuerySettings().RetrySettings(NYdb::NQuery::TRetryOperationSettings().MaxRetries(0)))
+                        .ExtractValueSync(); });
+            };
+            const auto admitted = search();
+            UNIT_ASSERT_C(admitted.IsSuccess(), admitted.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(started->Val(), before + 1);
+            waitForResources(retainedMemory, true);
+
+            const auto& scheduler = runtime->GetAppData().KqpComputeScheduler;
+            UNIT_ASSERT(scheduler && scheduler->IsMemoryEnabled());
+            NScheduler::TSchedulableMemory memory(scheduler->GetOrCreateMemoryPool("/Root", NResourcePool::DEFAULT_POOL_ID));
+            const auto available = memory.GetAvailability();
+            UNIT_ASSERT_GT(available, 0);
+            UNIT_ASSERT(memory.TryIncreaseUsage(available));
+            Y_DEFER { memory.DecreaseUsage(available); };
+
+            const auto beforeFallback = fallback->Val();
+            const auto overloaded = search();
+            UNIT_ASSERT_VALUES_EQUAL_C(overloaded.GetStatus(), NYdb::EStatus::OVERLOADED, overloaded.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(started->Val(), before + 1);
+            UNIT_ASSERT_VALUES_EQUAL(fallback->Val(), beforeFallback + 1);
+        }
 
         const auto basicBefore = started->Val();
         const auto basic = query(true, 1, 3, "UNWRAP(CAST(id AS String)) AS id", "", true, NYdb::NQuery::EStatsMode::Basic);

@@ -4,6 +4,7 @@
 #include <ydb/core/base/appdata.h>
 
 #include <ydb/core/kqp/common/kqp_resolve.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_memory.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
 #include <ydb/library/yql/dq/runtime/dq_transport.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
@@ -156,12 +157,21 @@ TMaybe<TString> TKqpVectorExecution::Start(const TActorId& parent, NYql::NDq::ID
 {
     const auto started = GetCycleCountFast();
     Y_DEFER { CpuTimeUs += NHPTimer::GetSeconds(GetCycleCountFast() - started) * 1'000'000; };
-    auto rm = Request.ResourceManager_;
-    const double memoryPoolPercent = Context->PoolConfig
+    const bool schedulerMemory = NScheduler::IsMemoryScheduled();
+    const double memoryPoolPercent = !schedulerMemory && Context->PoolConfig
         ? Context->PoolConfig->TotalMemoryLimitPercentPerNode : 100;
-    Quota = CreateQueryQuotaManager(MakeIntrusive<NRm::TTxState>(rm, TxId, TInstant::Now(),
-        Context->PoolId, memoryPoolPercent, Settings.GetDatabase(), Request.CaFactory_->GetVerboseMemoryLimitException()),
-        Request.CaFactory_->EnableTaskAwareMemoryAvailability.load());
+    auto resourceManager = Request.ResourceManager_;
+    auto tx = MakeIntrusive<NRm::TTxState>(resourceManager, TxId, TInstant::Now(), Context->PoolId,
+        memoryPoolPercent, Settings.GetDatabase(), Request.CaFactory_->GetVerboseMemoryLimitException());
+    const bool taskAwareMemory = Request.CaFactory_->EnableTaskAwareMemoryAvailability.load();
+    if (schedulerMemory) {
+        Quota = CreateQueryQuotaManager(std::move(tx),
+            NScheduler::CreateSchedulableMemory({}, Context->DatabaseId, Context->PoolId,
+                Request.CaFactory_->ElasticMemoryPercent),
+            Request.CaFactory_->TaskMemory.load(), taskAwareMemory);
+    } else {
+        Quota = CreateQueryQuotaManager(std::move(tx), taskAwareMemory);
+    }
     ui64 limit = Request.CaFactory_->MkqlLightProgramMemoryLimit.load();
     if (!limit) {
         limit = 1_MB;
@@ -179,9 +189,7 @@ TMaybe<TString> TKqpVectorExecution::Start(const TActorId& parent, NYql::NDq::ID
     Alloc->Alloc->SetLimit(limit);
     auto taskQuota = CreateTaskQuotaManager(Quota, VectorSearchTaskId, limit);
     YQL_ENSURE(taskQuota->AllocateQuota(limit, false));
-    // As in a normal compute task, the initial reservation is a guarantee,
-    // not an additional query memory limit. Charge every growth to the same
-    // resource manager and retain the configured per-query ceiling.
+    // Charge allocator growth through the same quota and retain the per-query ceiling.
     Alloc->Alloc->Ref().SetIncreaseMemoryLimitCallback(
         [quota = std::move(taskQuota), alloc = Alloc->Alloc.get(), maxMemory = Request.MkqlMemoryLimit](ui64 current, ui64 required) {
             if ((!maxMemory || required <= maxMemory) && quota->AllocateQuota(required - current, false)) {

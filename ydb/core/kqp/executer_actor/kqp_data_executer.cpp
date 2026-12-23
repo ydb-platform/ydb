@@ -679,6 +679,10 @@ private:
             OnShardsResolve();
             return;
         }
+        ExecuteDq();
+    }
+
+    void ExecuteDq() {
         if (Request.Transactions.size() == 1 && Request.Transactions.front().Body->GetVectorExecution()) {
             Counters->Counters->VectorSpecializedFallback->Inc();
         }
@@ -1019,7 +1023,6 @@ private:
     }
 
     void StartVectorExecution() {
-        ResponseEv->InitTxResult(Request.Transactions.front().Body);
         ExecuterStateSpan = MakeQueryPhaseTraceSpan(TWilsonKqp::DataExecuterRunTasks,
             ExecuterSpan.GetTraceId(), {
                 .Name = "Vector search",
@@ -1028,9 +1031,12 @@ private:
             }, NWilson::EFlags::AUTO_END);
         if (auto failure = VectorExecution->Start(SelfId(), *AsyncIoFactory, GetSnapshot(),
                 Request.QuerySpanId, ExecuterStateSpan.GetTraceId())) {
-            ReplyErrorAndDie(Ydb::StatusIds::OVERLOADED, NYql::TIssue(*failure));
+            ExecuterStateSpan.EndError(*failure);
+            VectorExecution.reset();
+            ExecuteDq();
             return;
         }
+        ResponseEv->InitTxResult(Request.Transactions.front().Body);
         Counters->Counters->VectorSpecializedStarted->Inc();
         Become(&TKqpDataExecuter::VectorExecuteState);
         ScheduleVectorStats();

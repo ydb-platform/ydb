@@ -74,7 +74,14 @@ public:
                 {"rid", rid},
                 {"tid", tid});
 
+<<<<<<< HEAD
             if (!removing && Replication->CheckAlterDone()) {
+=======
+            // A deferred schema-sync alter completes only through TTxResumeDeferredAlter.
+            const bool deferred = (IsSchemaSync(Replication->GetConfig()) && Self->DeferredAlters.contains(rid))
+                || Self->ShouldPauseTargetsUntilDone(*Replication);
+            if (!removing && !deferred && Replication->CheckAlterDone()) {
+>>>>>>> e288c947a85 (fix datashard : defer async index changes until GLOBAL replication commit (3/3: stop replication) (#63931))
                 YDB_LOG_NOTICE_CTX(ctx, "Replication altered",
                     {"rid", rid},
                     {"state", Replication->GetDesiredState()});

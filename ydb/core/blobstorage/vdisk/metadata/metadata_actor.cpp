@@ -79,11 +79,12 @@ void PrepareMetadataSync(const TVDiskGroupConfig& stored, TVDiskGroupConfig& cur
         && !(adjacent && before.GetMirror3dcState() == G::DC_FAILURE));
 
     const bool active = state == G::DC_SOLO_RECOVERY_INV1 || state == G::DC_SOLO_RECOVERY_INV2;
-    if (active && selfRealm < static_cast<ui32>(after.RingsSize()) && IsIncluded(after.GetRings(selfRealm).GetState())) {
+    if (active && current.HasMetadataGeneration() && before.RingsSize() == 3 && after.RingsSize() == 3
+            && selfRealm < 3 && IsIncluded(after.GetRings(selfRealm).GetState())) {
         const bool widening = (state == G::DC_SOLO_RECOVERY_INV1 && before.GetMirror3dcState() == G::DC_SOLO_RECOVERY_INV1_PENDING)
             || (state == G::DC_SOLO_RECOVERY_INV2 && before.GetMirror3dcState() == G::DC_SOLO_RECOVERY_INV2_PENDING);
         if ((same && stored.GetReplicatedBeforeSoloRecovery()) || (adjacent && widening && replicated
-                && current.HasMetadataGeneration() && current.GetMetadataGeneration() == generation - 1
+                && current.GetMetadataGeneration() == generation - 1
                 && IsIncluded(before.GetRings(selfRealm).GetState()))) {
             current.SetReplicatedBeforeSoloRecovery(true);
         }

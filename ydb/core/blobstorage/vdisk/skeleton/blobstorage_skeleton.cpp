@@ -3022,7 +3022,8 @@ namespace NKikimr {
                     {"VDiskLogPrefix", VCtx->VDiskLogPrefix},
                     {"marker", "BSVS31"});
                 DbBirthLsn = ev->Get()->DbBirthLsn;
-                if (ev->Get()->IntactRestart && GroupConfig.GetReplicatedBeforeSoloRecovery()
+                if (ev->Get()->IntactRestart && GroupConfig.GetGroup().GetGroupGeneration() == SelfVDiskId.GroupGeneration
+                        && GroupConfig.GetReplicatedBeforeSoloRecovery()
                         && CanConfirmLocalFinal(GroupConfig)) {
                     RestartedSoloGeneration = SelfVDiskId.GroupGeneration;
                 }

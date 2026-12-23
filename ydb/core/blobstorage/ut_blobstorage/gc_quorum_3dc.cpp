@@ -1,6 +1,8 @@
 #include <ydb/core/blobstorage/syncer/group_state.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/vdisk/syncer/blobstorage_syncer_data.h>
+#include <ydb/library/testlib/helpers.h>
+
 #include <map>
 #include <random>
 #include <set>

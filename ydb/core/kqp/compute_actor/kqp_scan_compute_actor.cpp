@@ -30,12 +30,12 @@ static constexpr TDuration RL_MAX_BATCH_DELAY = TDuration::Seconds(50);
 } // anonymous namespace
 
 TKqpScanComputeActor::TKqpScanComputeActor(NScheduler::TSchedulableOptions schedulableOptions, const TActorId& executerId, ui64 txId,
-    NDqProto::TDqTask* task, IDqAsyncIoFactory::TPtr asyncIoFactory,
+    TDqTaskSettings&& task, IDqAsyncIoFactory::TPtr asyncIoFactory,
     const TComputeRuntimeSettings& settings, const TComputeMemoryLimits& memoryLimits, NWilson::TTraceId traceId,
-    TIntrusivePtr<NActors::TProtoArenaHolder> arena, EBlockTrackingMode mode,
+    EBlockTrackingMode mode,
     TIntrusiveConstPtr<NACLib::TUserToken> userToken, const TString& database)
-    : TBase(std::move(schedulableOptions), executerId, txId, task, std::move(asyncIoFactory), AppData()->FunctionRegistry, settings,
-        memoryLimits, /* ownMemoryQuota = */ true, /* passExceptions = */ true, /* taskCounters = */ nullptr, std::move(traceId), std::move(arena))
+    : TBase(std::move(schedulableOptions), executerId, txId, std::move(task), std::move(asyncIoFactory), AppData()->FunctionRegistry, settings,
+        memoryLimits, /* ownMemoryQuota = */ true, /* passExceptions = */ true, /* taskCounters = */ nullptr, std::move(traceId))
     , ComputeCtx(settings.StatsMode)
     , BlockTrackingMode(mode)
 {
@@ -280,11 +280,10 @@ void TKqpScanComputeActor::DoBootstrap() {
     YDB_LOG_DEBUG("Starting KQP scan compute actor bootstrap",
         {"logPrefix", this->LogPrefix});
 
-    const auto& taskParams = GetTask().GetTaskParams();
-    if (const auto it = taskParams.find(TString(NUdfStore::NWasm::WasmUdfModulesTaskParam)); it != taskParams.end()) {
+    if (const auto* modules = GetTask().FindTaskParam(NUdfStore::NWasm::WasmUdfModulesTaskParam)) {
         try {
             WasmQueryCompartment_.emplace(
-                NUdfStore::NWasm::ParseWasmUdfModulesTaskParam(it->second),
+                NUdfStore::NWasm::ParseWasmUdfModulesTaskParam(*modules),
                 GetAllocatorPtr());
         } catch (const std::exception& e) {
             InternalError(NYql::NDqProto::StatusIds::INTERNAL_ERROR, NYql::TIssuesIds::DEFAULT_ERROR,
@@ -316,9 +315,7 @@ void TKqpScanComputeActor::DoBootstrap() {
     settings.OptLLVM = (GetTask().HasUseLlvm() && GetTask().GetUseLlvm()) ? "--compile-options=disable-opt" : "OFF";
     settings.UseCacheForLLVM = AppData()->FeatureFlags.GetEnableLLVMCache();
 
-    for (const auto& [paramsName, paramsValue] : GetTask().GetTaskParams()) {
-        settings.TaskParams[paramsName] = paramsValue;
-    }
+    GetTask().CopyTaskParamsTo(settings.TaskParams);
 
     for (const auto& [paramsName, paramsValue] : GetTask().GetSecureParams()) {
         settings.SecureParams[paramsName] = paramsValue;

@@ -405,6 +405,10 @@ namespace NKikimr::NStorage {
             return BridgeInfo && !BridgeInfo->IsImplicit;
         }
 
+        bool CanForceReplace() const {
+            return SelfManagementEnabled && StorageConfig && !IsBridged() && !StorageConfig->HasClusterState();
+        }
+
         // currently active storage config
         TStorageConfigPtr StorageConfig;
         TStorageConfigPtr RecoveredLegacyBase; // published after voting ended, pending full proposal recovery
@@ -1285,7 +1289,8 @@ namespace NKikimr::NStorage {
 
     std::optional<TString> ValidateConfig(const NKikimrBlobStorage::TStorageConfig& config);
 
-    void CheckDistconfRecoveryYaml(const TString& yaml);
+    void CheckDistconfRecoveryYaml(const TString& yaml, const NKikimrConfig::TAppConfig& appConfig,
+        const NKikimrBlobStorage::TStorageConfig& base, bool allowUnknownFields);
 
     std::optional<TString> ValidateBridgeClusterState(const NKikimrBridge::TClusterState& state);
 

@@ -1303,8 +1303,8 @@ namespace NKikimr::NStorage {
             return;
         }
         if (const auto& record = ev->Get()->Record; !IsSelfStatic && (record.HasQueryBridgeRollbackStatus() ||
-                record.HasRollbackBridge() || record.HasChangeDataCenterState() || (record.GetReplaceStorageConfig().GetForce()
-                && StorageConfig && UsesConfigBallot(*StorageConfig)))) {
+                record.HasRollbackBridge() || record.HasChangeDataCenterState() ||
+                (record.GetReplaceStorageConfig().GetForce() && CanForceReplace()))) {
             if (ConnectedToStaticNode && StaticNodeSessionId) {
                 // dynamic nodes have no binding of their own, the static node they are subscribed to forwards it
                 ForwardInvokeOnRoot(std::move(ev), ConnectedToStaticNode);
@@ -1469,16 +1469,12 @@ namespace NKikimr::NStorage {
             ev->Release().Release(), IEventHandle::FlagSubscribeOnSession));
     }
 
-    bool TInvokeRequestHandlerActor::IsForcedReplace(const TQuery::TReplaceStorageConfig& request) const {
-        return request.GetForce() && Self->SelfManagementEnabled && Self->StorageConfig && Self->UsesConfigBallot(*Self->StorageConfig);
-    }
-
     TDistributedConfigKeeper::TInvokeOperation::EKind TInvokeRequestHandlerActor::ClassifyForQueue() {
         using EKind = TInvokeOperation::EKind;
         if (const auto* op = std::get_if<TInvokeExternalOperation>(&Query)) {
             if (op->Command.HasReplaceStorageConfig()) {
                 const auto& request = op->Command.GetReplaceStorageConfig();
-                return !request.GetDryRun() && IsForcedReplace(request) ? EKind::ForcedReplace : EKind::ConfigUpdate;
+                return request.GetForce() && !request.GetDryRun() && Self->CanForceReplace() ? EKind::ForcedReplace : EKind::ConfigUpdate;
             }
             if (op->Command.HasChangeDataCenterState() && CanPrioritizeDataCenterChange(op->Command.GetChangeDataCenterState())) {
                 return EKind::DataCenterFailover;

@@ -343,6 +343,10 @@ namespace NKikimr::NStorage {
         TActivationContext::Send(std::move(handle));
     }
 
+    bool TInvokeRequestHandlerActor::AllowUnknownFields(const TQuery::TReplaceStorageConfig& request) const {
+        return request.GetAllowUnknownFields() || (request.GetForce() && !Self->CanForceReplace());
+    }
+
     void TInvokeRequestHandlerActor::ReplaceStorageConfig(const TQuery::TReplaceStorageConfig& request) {
         RunCommonChecks();
         if (ConfigAwaitingCommit && TStorageConfigMeta(*ConfigAwaitingCommit) != TStorageConfigMeta(*Self->StorageConfig)) {
@@ -375,7 +379,7 @@ namespace NKikimr::NStorage {
         }
 
         // start deriving a config from current one
-        const bool force = IsForcedReplace(request);
+        const bool force = request.GetForce() && Self->CanForceReplace();
         TString state;
         NKikimrBlobStorage::TStorageConfig config(*Self->StorageConfig);
         bool pileListChanged = false;
@@ -409,9 +413,9 @@ namespace NKikimr::NStorage {
 
             state = "parsing final config";
             NKikimrConfig::TAppConfig appConfig;
-            NYaml::Parse(main, NYaml::GetJsonToProtoConfig(request.GetAllowUnknownFields()), appConfig, true);
+            NYaml::Parse(main, NYaml::GetJsonToProtoConfig(AllowUnknownFields(request)), appConfig, true);
             if (force) {
-                CheckDistconfRecoveryYaml(NewYaml);
+                CheckDistconfRecoveryYaml(NewYaml, appConfig, *Self->StorageConfig, request.GetAllowUnknownFields());
             }
             const auto& domains = appConfig.GetDomainsConfig();
             const bool compareDeclaredLayouts = Self->SelfManagementEnabled && (domains.StateStorageSize() ||
@@ -447,9 +451,6 @@ namespace NKikimr::NStorage {
         ProposedStorageConfig = std::move(config);
 
         if (force) {
-            if (!IsVotingConfig(ProposedStorageConfig)) {
-                throw TExError() << "Disable configuration voting with a regular Replace";
-            }
             return ReplaceStorageConfigResume(NextMainYamlVersion(), /*enablingDistconf=*/false, /*force=*/true);
         }
 
@@ -542,7 +543,7 @@ namespace NKikimr::NStorage {
         EnablingDistconf = enablingDistconf;
         if (force || request.GetSkipConsoleValidation()) {
             ReplaceStorageConfigExecute();
-        } else if (!Self->EnqueueConsoleConfigValidation(SelfId(), enablingDistconf, NewYaml, request.GetAllowUnknownFields())) {
+        } else if (!Self->EnqueueConsoleConfigValidation(SelfId(), enablingDistconf, NewYaml, AllowUnknownFields(request))) {
             throw TExRace() << "Console pipe is not available";
         }
     }

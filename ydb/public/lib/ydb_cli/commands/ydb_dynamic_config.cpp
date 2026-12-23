@@ -499,8 +499,8 @@ void TCommandConfigReplace::Config(TConfig& config) {
         .StoreTrue(&DryRun);
     config.Opts->AddLongOption("allow-unknown-fields", "Allow fields not present in config")
         .StoreTrue(&AllowUnknownFields);
-    config.Opts->AddLongOption("force", "With Distconf voting, prioritize the replacement and skip BSC and Console checks. "
-        "The cluster, version and quorum must still match")
+    config.Opts->AddLongOption("force", "With Distconf outside bridge mode, prioritize the replacement and skip BSC and Console checks. "
+        "Requires a matching cluster, the next YAML version and a quorum. Use --allow-unknown-fields for unknown fields")
         .StoreTrue(&Force);
     config.AllowEmptyDatabase = AllowEmptyDatabase;
     config.SetFreeArgsNum(0);

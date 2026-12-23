@@ -14108,8 +14108,8 @@ selector_config: []
         UNIT_ASSERT_VALUES_EQUAL(commits, expected);
     }
 
-    Y_UNIT_TEST(VotingConsoleCatchesUpAfterMissedVersion) {
-        CheckConsolePublishesLatestConfig(false, true, true);
+    Y_UNIT_TEST_TWIN(ConsoleCatchesUpAfterMissedVersion, voting) {
+        CheckConsolePublishesLatestConfig(false, voting, true);
     }
 
     Y_UNIT_TEST_TWIN(ConsolePublishesLatestConfigAfterDelayedCommit, voting) {
@@ -15587,6 +15587,7 @@ selector_config: []
         const TInstant started = runtime.GetClock();
         auto replace = fixture.MakeReplaceRequest(0, "mirror-3-dc");
         replace->Record.MutableReplaceStorageConfig()->SetSkipConsoleValidation(wait != EConfigValidationWait::ConsoleConfig);
+        replace->Record.MutableReplaceStorageConfig()->SetAllowUnknownFields(scenario == EValidationScenario::ForcedReplace);
         runtime.Send(IEventHandle::Create(fixture.Keepers.front(), replaceEdge, replace.release()), 1);
         if (slowResponses) {
             UNIT_ASSERT(SimUntil(runtime, [&] { return slowReplies == 1; }));
@@ -15669,6 +15670,7 @@ selector_config: []
             UNIT_ASSERT_C(queryResponse->GetStatus() == TResult::OK, queryResponse->DebugString());
             const auto& winner = queryResponse->GetQueryConfig().GetConfig();
             UNIT_ASSERT_VALUES_EQUAL(winner.GetGeneration(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(NStorage::IsVotingConfig(winner), voting);
             UNIT_ASSERT(proposedWrites > 0);
             ReplayDelayedEvents(runtime, delayedResponses);
             CheckDurableConfigConverges(fixture, winner);
@@ -15718,15 +15720,18 @@ selector_config: []
         CheckChangedReplaceValidation(EConfigValidationWait::ConsoleConfig, false, EValidationScenario::SlowResponses);
     }
 
-    Y_UNIT_TEST_TWIN(ForcedReplacePreemptsValidation, console) {
-        CheckChangedReplaceValidation(console ? EConfigValidationWait::ConsoleConfig : EConfigValidationWait::ControllerConfig,
-            true, EValidationScenario::ForcedReplace);
+    Y_UNIT_TEST_TWIN(ForcedReplacePreemptsBscValidation, voting) {
+        CheckChangedReplaceValidation(EConfigValidationWait::ControllerConfig, voting, EValidationScenario::ForcedReplace);
     }
 
-    Y_UNIT_TEST(ForcedReplaceDoesNotInterruptAccept) {
+    Y_UNIT_TEST_TWIN(ForcedReplacePreemptsConsoleValidation, voting) {
+        CheckChangedReplaceValidation(EConfigValidationWait::ConsoleConfig, voting, EValidationScenario::ForcedReplace);
+    }
+
+    Y_UNIT_TEST_TWIN(ForcedReplaceDoesNotInterruptProposal, voting) {
         using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
         TCommitConfirmationFixture fixture(true);
-        fixture.UseMirror3dcGroup(3, true);
+        fixture.UseMirror3dcGroup(3, voting);
         fixture.State.RequiredRootNodeId = 1;
         fixture.Start();
         auto& runtime = fixture.Runtime;
@@ -15751,6 +15756,7 @@ selector_config: []
         }));
         auto request = fixture.MakeReplaceRequest(0, "mirror-3-dc", "  log_config: {default_level: 5}\n");
         request->Record.MutableReplaceStorageConfig()->SetForce(true);
+        request->Record.MutableReplaceStorageConfig()->SetSkipConsoleValidation(false);
         runtime.Send(IEventHandle::Create(root, second, request.release()), 1);
         UNIT_ASSERT(!SimUntil(runtime, [&] { return firstResponse || secondResponse; }, TDuration::Seconds(1)));
         hold = false;

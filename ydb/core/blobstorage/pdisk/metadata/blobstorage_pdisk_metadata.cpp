@@ -313,7 +313,7 @@ NKikimrBlobStorage::TStorageConfigMeta RecoverPDiskMetadata(const TString& path,
     }
     NKikimrConfig::TAppConfig app, prior;
     NYaml::Parse(main, NYaml::GetJsonToProtoConfig(), app, true);
-    CheckDistconfRecoveryYaml(yaml);
+    CheckDistconfRecoveryYaml(yaml, app, base, /*allowUnknownFields=*/true);
     if (app.HasBridgeConfig()) {
         ythrow yexception() << "Offline voting recovery requires distconf without bridge";
     }

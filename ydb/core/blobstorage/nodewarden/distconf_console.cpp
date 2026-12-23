@@ -132,7 +132,7 @@ namespace NKikimr::NStorage {
                 }
 
                 CommitRequestInFlight = true;
-                ConsoleNeedsAnotherCommit = StorageConfig && UsesConfigBallot(*StorageConfig)
+                ConsoleNeedsAnotherCommit = CanForceReplace()
                     && record.HasConsoleConfigVersion() && record.GetConsoleConfigVersion() < std::get<1>(*ProposedConfigHashVersion);
                 NTabletPipe::SendData(SelfId(), ConsolePipeId, new TEvBlobStorage::TEvControllerConsoleCommitRequest(
                     ProposedConfigYaml), // FIXME: probably should propagate force here

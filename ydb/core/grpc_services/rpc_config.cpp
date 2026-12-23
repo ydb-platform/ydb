@@ -299,7 +299,7 @@ public:
         cmd->SetPeerName(Request_->GetPeerName());
         cmd->SetDryRun(protoRequest->dry_run());
         cmd->SetForce(protoRequest->bypass_checks());
-        cmd->SetAllowUnknownFields(protoRequest->allow_unknown_fields() || protoRequest->bypass_checks());
+        cmd->SetAllowUnknownFields(protoRequest->allow_unknown_fields());
     }
 
     void FillDistconfResult(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult& /*record*/,

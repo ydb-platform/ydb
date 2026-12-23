@@ -333,17 +333,31 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         const auto response = test.WaitTerminalResponse();
         UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::DONE, response.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(progress.size(), 2u);
-        UNIT_ASSERT_C(response.HasMeteringStats(), response.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(response.GetLastKeyAck(), TSerializedCellVec::Serialize({TCell::Make(rowCount)}));
 
         const auto keyBytes = TSerializedCellVec::SerializedSize({TCell::Make(rowCount)});
-        const auto readBytesPerRow = keyBytes + TSerializedCellVec::SerializedSize({dependency});
+        const auto readBytesPerRow = sizeof(ui32) + payload.size();
         const auto uploadBytesPerRow = keyBytes + TSerializedCellVec::SerializedSize({TCell::Make<ui32>(payload.size())});
-        const auto& metering = response.GetMeteringStats();
-        UNIT_ASSERT_VALUES_EQUAL(metering.GetReadRows(), rowCount);
-        UNIT_ASSERT_VALUES_EQUAL(metering.GetReadBytes(), rowCount * readBytesPerRow);
-        UNIT_ASSERT_VALUES_EQUAL(metering.GetUploadRows(), rowCount);
-        UNIT_ASSERT_VALUES_EQUAL(metering.GetUploadBytes(), rowCount * uploadBytesPerRow);
+        const auto checkMetering = [&](const auto& record, ui64 rows) {
+            UNIT_ASSERT_C(record.HasMeteringStats(), record.DebugString());
+            const auto& metering = record.GetMeteringStats();
+            UNIT_ASSERT_VALUES_EQUAL(metering.GetReadRows(), rows);
+            UNIT_ASSERT_VALUES_EQUAL(metering.GetReadBytes(), rows * readBytesPerRow);
+            UNIT_ASSERT_VALUES_EQUAL(metering.GetUploadRows(), rows);
+            UNIT_ASSERT_VALUES_EQUAL(metering.GetUploadBytes(), rows * uploadBytesPerRow);
+        };
+
+        const auto& firstProgress = progress[0]->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(firstProgress.GetRowsDelta(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(firstProgress.GetBytesDelta(), 2 * uploadBytesPerRow);
+        checkMetering(firstProgress, 2);
+
+        const auto& secondProgress = progress[1]->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(secondProgress.GetRowsDelta(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(secondProgress.GetBytesDelta(), uploadBytesPerRow);
+        checkMetering(secondProgress, 3);
+
+        checkMetering(response, rowCount);
     }
 
     Y_UNIT_TEST(GeneratedScanPreservesDecimalKey) {

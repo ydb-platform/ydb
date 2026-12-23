@@ -657,7 +657,9 @@ private:
 
         try {
             auto result = Evaluate(key, cells, keyBytes);
-            ReadBuf.AddRow(TSerializedCellVec(key), std::move(result.Serialized), CountRowCellBytes(key, {}) + result.CellBytes, inputBytes);
+            const auto uploadCellBytes = CountRowCellBytes(key, {}) + result.CellBytes;
+            const auto readCellBytes = CountRowCellBytes(key, cells);
+            ReadBuf.AddRow(TSerializedCellVec(key), std::move(result.Serialized), uploadCellBytes, readCellBytes);
         } catch (const TMemoryLimitExceededException&) {
             SetBuildError("Generated column evaluation exceeded its memory limit");
             return EScan::Final;

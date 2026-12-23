@@ -21,7 +21,7 @@ Paths omit `ydbd`. An alias in parentheses replaces the last word; descendants i
 
 ## Top level
 
-The public root contains `server`, `client` and `tools`. Legacy commands still accept their original arguments and root connection options. A warning on stderr points to the replacement for each deprecated command or asks users to contact YDB support if there is no equivalent for their invocation. Hidden diagnostics that are not scheduled for removal do not warn.
+The public root contains `server`, `client` and `tools`. Legacy commands still accept their original arguments and root connection options. Deprecated commands warn on stderr. The warning suggests a replacement when available, otherwise it directs users to YDB support. The deprecated Interconnect diagnostics only warn about removal. Hidden diagnostics that are not scheduled for removal do not warn.
 
 For `ydb` replacements below, use either `ydb [options] ...` or `ydbd client [options] ...`. The embedded client omits `version`, `update` and `config completion`. For `ydbd tools scheme execute`, specify the legacy connection options **after `execute`**.
 
@@ -125,13 +125,13 @@ The CLI reuses the same idempotency key when retrying a create, storage or quota
 
 | Path (aliases) | Now | Target | Progress | Comment |
 | --- | --- | --- | --- | --- |
-| `admin debug` | hidden | hidden | 🟢 Done | Keep hidden for BlobStorage diagnostics. |
-| `admin debug interconnect` (ic) | hidden | hidden | 🟢 Done | Keep hidden for BlobStorage diagnostics. |
-| `admin debug interconnect closeinputsession` | hidden | hidden | 🟢 Done | Keep hidden for BlobStorage diagnostics. |
-| `admin debug interconnect closepeersocket` | hidden | hidden | 🟢 Done | Keep hidden for BlobStorage diagnostics. |
-| `admin debug interconnect load` | hidden | hidden | 🟢 Done | Keep hidden for BlobStorage diagnostics. |
-| `admin debug interconnect poisonsession` | hidden | hidden | 🟢 Done | Keep hidden for BlobStorage diagnostics. |
-| `admin debug interconnect slowpoke` | hidden | hidden | 🟢 Done | Keep hidden for BlobStorage diagnostics. |
+| `admin debug` | hidden | removed | 🟡 In progress | Remove with its last subcommand. |
+| `admin debug interconnect` (ic) | hidden | removed | 🟡 In progress | Keep both names callable until the remaining callers have migrated. |
+| `admin debug interconnect closeinputsession` | hidden | removed | 🟡 In progress | Migrate or retire the [YDS recovery test](../../tests/fq/yds/test_recovery.py) before disabling. |
+| `admin debug interconnect closepeersocket` | hidden | removed | 🟡 In progress | Check for callers before disabling. |
+| `admin debug interconnect load` | hidden | removed | 🟡 In progress | Migrate [icv2_load](../../tests/stability/icv2_load/icv2_load.py) before disabling. |
+| `admin debug interconnect poisonsession` | hidden | removed | 🟡 In progress | Check for callers before disabling. |
+| `admin debug interconnect slowpoke` | hidden | removed | 🟡 In progress | Migrate or retire the [YDS recovery test](../../tests/fq/yds/test_recovery.py) before disabling. |
 
 ## admin node
 

@@ -188,6 +188,26 @@ def test_legacy_command_without_equivalent_suggests_support(run_legacy, args):
     )
 
 
+@pytest.mark.parametrize("mode", ["-h", "-hh"])
+def test_interconnect_not_listed_in_legacy_help(mode):
+    assert "debug" not in _commands(_help("admin", mode))
+    assert "interconnect" not in _commands(_help("admin", "debug", mode))
+
+
+@pytest.mark.parametrize("name", ["interconnect", "ic"])
+@pytest.mark.parametrize("args", [
+    ("closeinputsession", "--node", "2"),
+    ("closepeersocket", "--node", "2"),
+    ("poisonsession", "--node", "2"),
+    ("load", "--hops", "1,2", "--infly", "1", "--duration", "1s"),
+    ("slowpoke", "--num-actors", "1", "--pool-id", "0", "--duration", "1s",
+     "--sleep-min", "1ms", "--sleep-max", "2ms", "--reschedule-min", "1ms", "--reschedule-max", "2ms"),
+])
+def test_interconnect_only_warns_about_removal(run_legacy, name, args):
+    result = run_legacy("admin", "debug", name, *args)
+    assert result.stderr.splitlines()[0] == "Warning: Deprecated; will be removed."
+
+
 def test_hidden_disk_diagnostics_are_not_deprecated(run_alias):
     result = run_alias("admin", "bs", "disk", "metadata", "read", "missing-disk")
     assert "missing-disk" in result.stderr + result.stdout

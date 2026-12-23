@@ -399,22 +399,23 @@ public:
             }
             const auto legacyPath = JoinSeq(" ", path);
             // These internal diagnostics are intentionally hidden, not deprecated.
-            if (legacyPath.StartsWith("admin debug ") || legacyPath.StartsWith("admin blobstorage disk metadata ")) {
+            if (legacyPath.StartsWith("admin blobstorage disk metadata ")) {
                 return;
             }
 
             const auto replacement = FindLegacyReplacement(legacyPath, config);
+            Cerr << "Warning: Deprecated; will be removed.";
             if (replacement.Path) {
                 const auto* invocation = config.InitialArgV[0];
-                Cerr << "Warning: Deprecated; will be removed. Use " << invocation << " " << replacement.Path
+                Cerr << " Use " << invocation << " " << replacement.Path
                      << " instead" << replacement.Scope << ".";
                 if (replacement.Path.StartsWith("client ")) {
                     Cerr << " Connection options: " << invocation << " client --help";
                 }
-                Cerr << Endl;
-            } else {
-                Cerr << "Warning: Deprecated; will be removed. If you still need this command, contact YDB support." << Endl;
+            } else if (!legacyPath.StartsWith("admin debug interconnect ")) {
+                Cerr << " If you still need this command, contact YDB support.";
             }
+            Cerr << Endl;
         }
     }
 

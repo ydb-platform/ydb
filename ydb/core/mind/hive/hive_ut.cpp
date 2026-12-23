@@ -15917,6 +15917,54 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(NJson::WriteJson(test.Read(), false), original);
     }
 
+    Y_UNIT_TEST(TestMonSettingsResetAllowedMetricsBool) {
+        TMonSettingsTest test;
+        const auto defaults = test.Read()["allowedMetrics"];
+        test.Update({
+            {"MaxBootBatchSize", "77"},
+            {"BalancerIgnoreTabletTypes", "DataShard"},
+            {"DefaultTabletLimit", "DS:17"},
+            {"allowedMetrics", "DS:000;23:000"}});
+        const TString original = NJson::WriteJson(test.Read(), false);
+
+        for (const TString& value : {"0", "false"}) {
+            const auto result = test.Update({{"resetAllowedMetrics", value}});
+            UNIT_ASSERT_VALUES_EQUAL(NJson::WriteJson(result, false), original);
+        }
+
+        auto operationsLog = [&]() {
+            test.Runtime.SendToPipe(test.Tablet, test.Sender,
+                new NMon::TEvRemoteHttpInfo("/app?page=OperationsLog"), 0, GetPipeConfigWithRetries());
+            return test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(test.Sender)->Get()->Html;
+        };
+        const TString originalLog = operationsLog();
+        for (const TString& value : {"bogus", "nope", "TRUE", "2"}) {
+            const auto result = test.Update({
+                {"resetAllowedMetrics", value},
+                {"MaxBootBatchSize", "23"},
+                {"BalancerIgnoreTabletTypes", "Hive"},
+                {"DefaultTabletLimit", "DS:0"},
+                {"allowedMetrics", "DS:111;23:111"}}, true);
+            UNIT_ASSERT_STRING_CONTAINS(result["error"].GetString(), "resetAllowedMetrics");
+            UNIT_ASSERT_VALUES_EQUAL(NJson::WriteJson(test.Read(), false), original);
+            UNIT_ASSERT_VALUES_EQUAL(operationsLog(), originalLog);
+        }
+        RebootTablet(test.Runtime, test.Tablet, test.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(NJson::WriteJson(test.Read(), false), original);
+        UNIT_ASSERT_VALUES_EQUAL(operationsLog(), originalLog);
+
+        for (const TString& value : {"", "1", "true"}) {
+            auto result = test.Update({{"resetAllowedMetrics", value}});
+            UNIT_ASSERT_VALUES_EQUAL(result["allowedMetrics"], defaults);
+            UNIT_ASSERT(!result["allowedMetricsOverridden"].GetBoolean());
+            RebootTablet(test.Runtime, test.Tablet, test.Sender);
+            result = test.Read();
+            UNIT_ASSERT_VALUES_EQUAL(result["allowedMetrics"], defaults);
+            UNIT_ASSERT(!result["allowedMetricsOverridden"].GetBoolean());
+            test.Update({{"allowedMetrics", "DS:000;23:000"}});
+        }
+    }
+
     Y_UNIT_TEST(TestMonSettingsUnsupportedFields) {
         TMonSettingsTest test;
         // These supported settings have no HTML controls; routing parameters remain accepted.

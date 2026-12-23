@@ -1290,6 +1290,11 @@ public:
         if (!ValidateConfig(params)) {
             return true;
         }
+        bool resetAllowedMetrics = params.contains("resetAllowedMetrics");
+        if (!params.Get("resetAllowedMetrics").empty() && !ParseMonBool(params, "resetAllowedMetrics", resetAllowedMetrics)) {
+            InvalidConfig("resetAllowedMetrics", "expected an empty flag, 0, 1, false or true");
+            return true;
+        }
         for (const auto& [param, value] : params) {
             if (Self->DatabaseConfig.GetDescriptor()->FindFieldByName(param)
                 || param == "allowedMetrics" || param == "resetAllowedMetrics")
@@ -1402,7 +1407,7 @@ public:
                 }
             }
         }
-        if (params.contains("resetAllowedMetrics")) {
+        if (resetAllowedMetrics) {
             ChangeRequest = true;
             if (Event->GetMethod() != HTTP_METHOD_POST) {
                 Status = "error";
@@ -1893,7 +1898,7 @@ public:
         }
         out << "</table></div>";
         out << "<div class='col-sm-1' style='padding-top:22px'><button type='button' class='btn' style='margin-top:5px' onclick='applyTab(this);' disabled='true'>Apply</button></div>";
-        out << "<div class='col-sm-1' style='padding-top:22px'><button type='button' class='btn' style='margin-top:5px' onclick='resetTab(this);' " << (allowedMetricsLocalOverridden ? "" : "disabled='true'") << ">Reset</button></div>";
+        out << "<div class='col-sm-1' style='padding-top:22px'><button type='button' class='btn' style='margin-top:5px' onclick='resetTab(this);' " << (allowedMetricsLocalOverridden ? "" : "disabled='true'") << ">Reset all types</button></div>";
         out << "</div>";
 
         out << "</div>";

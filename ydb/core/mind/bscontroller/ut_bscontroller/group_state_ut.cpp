@@ -314,6 +314,52 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
         }
     }
 
+    Y_UNIT_TEST(OnlyActiveSoloRecoveryCanSkipCurrentDurabilityOnCancellation) {
+        using G = NKikimrBlobStorage::TGroupState;
+        using TInfo = TBlobStorageGroupInfo;
+        for (auto [from, to, cancel] : {
+                std::tuple{G::DC_SOLO_RECOVERY_INV1, G::DC_SOLO_INV1, true},
+                std::tuple{G::DC_SOLO_RECOVERY_INV2, G::DC_SOLO_INV2, true},
+                std::tuple{G::DC_SOLO_RECOVERY_INV1_PENDING, G::DC_SOLO_INV1, false},
+                std::tuple{G::DC_SOLO_RECOVERY_INV2_PENDING, G::DC_SOLO_INV2, false},
+                std::tuple{G::DC_RECOVERY_INV1, G::DC_FAILURE_INV1, false}}) {
+            TGroupStateFixture fixture;
+            const auto roles = *GetMirror3dcRealmStates(from);
+            const auto next = *GetMirror3dcRealmStates(to);
+            fixture.Info.PolicyStep = TMirror3dcGroupConfiguration{to, next};
+            fixture.Update(8, from, roles);
+            fixture.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+            const ui32 count = from == G::DC_RECOVERY_INV1 ? 6 : 3;
+            fixture.ReplyRound(count, {.DurabilityReplicated = false});
+            if (!cancel) {
+                fixture.AssertNoProposal();
+                fixture.ReplyRound(count);
+            }
+            UNIT_ASSERT(fixture.GetProposal().State == to);
+
+            auto makeGroup = [&](auto state, auto realms, ui32 generation) {
+                TInfo::TDynamicInfo dynamic(TGroupId::FromValue(42), generation);
+                dynamic.Mirror3dcState = {state, realms};
+                dynamic.ServiceIdForOrderNumber.resize(9);
+                return TInfo(fixture.Info.Topology, std::move(dynamic), TString(), {}, NPDisk::DEVICE_TYPE_UNKNOWN);
+            };
+            const auto current = makeGroup(from, roles, 8);
+            const auto restored = makeGroup(to, next, 9);
+            const auto* top = fixture.Info.Topology.get();
+            using TDisks = TInfo::TGroupVDisks;
+            const auto survivors = TDisks::CreateFromMask(top, (1u << count) - 1);
+            UNIT_ASSERT_VALUES_EQUAL(current.CheckMetadataQuorumForGroup(survivors), !cancel);
+            // Even if no metadata was pulled during recovery, a Keep written
+            // before or during it must reach every possible new sync quorum.
+            for (ui32 mask = 0; mask < (1u << 9); ++mask) {
+                const auto recipients = TDisks::CreateFromMask(top, mask);
+                if (current.CheckQuorumForConfiguredGroup(recipients) || restored.CheckQuorumForConfiguredGroup(recipients)) {
+                    UNIT_ASSERT(!restored.CheckMetadataQuorumForGroup(~recipients));
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST(PolicyChangeDiscardsInFlightConfirmations) {
         using S = NKikimrBlobStorage::TGroupState;
         TGroupStateFixture fixture;

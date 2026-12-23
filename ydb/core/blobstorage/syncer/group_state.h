@@ -61,7 +61,8 @@ struct TEvGroupState {
     struct TEvProposalResult : TEventLocal<TEvProposalResult, EvProposalResult> {};
 };
 
-bool ConfirmsDurability(const NKikimrBlobStorage::TEvVStatusResult& status, const TVDiskID& expected);
+bool ConfirmsTransition(const NKikimrBlobStorage::TEvVStatusResult& status, const TVDiskID& expected,
+    const TMirror3dcGroupConfiguration& current, const TMirror3dcGroupConfiguration& next);
 
 // The confirmed disks must both contain an ensured layout and intersect every
 // possible ensured layout of the destination.

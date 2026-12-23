@@ -191,8 +191,9 @@ namespace NKikimr::NStorage {
         const TVDiskID disk = it->second;
         check.Queries.erase(it);
         auto& group = check.Groups.at(disk.GroupID.GetRawId());
+        const auto& current = group.Current->GetMirror3dcState();
         if (group.Ready || ev->Sender.NodeId() != group.Current->GetActorId(disk).NodeId()
-                || !NGroupSyncer::ConfirmsDurability(ev->Get()->Record, disk)) {
+                || !NGroupSyncer::ConfirmsTransition(ev->Get()->Record, disk, {current.State, current.FailRealmStates}, group.Next)) {
             return;
         }
         group.Confirmed |= TBlobStorageGroupInfo::TGroupVDisks(&group.Current->GetTopology(), disk);

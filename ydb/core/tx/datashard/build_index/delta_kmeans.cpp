@@ -54,7 +54,7 @@ using namespace NKMeans;
  * separately in the future - it also requires coordination between PrefixKMeansScans.
  */
 
-class TDeltaKMeansScan: public TActor<TDeltaKMeansScan>, public IActorExceptionHandler, public NTable::TDeltaScan {
+class TDeltaKMeansScan: public NActors::TActorWithExceptionHandler<TActor<TDeltaKMeansScan>>, public NTable::TDeltaScan {
 protected:
     using TBaseScan = NTable::TDeltaScan;
 
@@ -123,6 +123,12 @@ protected:
     TVector<TResolveRef> ResolveRefs;
     ui64 ResolveRequestId = 0;
     bool ResolveInFlight = false;
+    bool ApplyingPending = false;
+    TVector<NBuildIndex::TNewPrefix> PendingPrefixes;
+    size_t NextPrefix = 0;
+    size_t NextRow = 0;
+    size_t NextErase = 0;
+    size_t NextPosting = 0;
     // Prefixes this scan has already generated ids for. Prevents issuing several
     // ids for one prefix within this scan while the inserted prefixes are not
     // visible in the prefix table yet.
@@ -141,7 +147,7 @@ public:
         const TRowVersion& from, const TRowVersion& to,
         const TActorId& responseActorId, TAutoPtr<TEvDataShard::TEvDeltaKMeansResponse>&& response,
         std::unique_ptr<IClusters>&& clusters)
-        : TActor(&TThis::StateWork)
+        : TActorWithExceptionHandler(&TThis::StateWork)
         , TBaseScan(from, to)
         , TabletId(tabletId)
         , BuildId(request.GetId())
@@ -165,10 +171,13 @@ public:
             }
         }
         PrefixColumns = PrefixColumnNames.size();
-        DataColumnsCount = request.DataColumnsSize();
 
         const auto& embedding = request.GetEmbeddingColumn();
-        ScanTags = MakeScanTags(table, embedding, request.GetDataColumns(), false /* forBuild */, EmbeddingPos, DataPos);
+        // An HNSW index keeps vectors in the posting table, so the embedding must be
+        // part of the uploaded data columns (same as in the local/reshuffle scans).
+        const auto data = MakeUploadDataColumns(table, embedding, request.GetDataColumns(), request.GetIndexType());
+        DataColumnsCount = data.size();
+        ScanTags = MakeScanTags(table, embedding, data, false /* forBuild */, EmbeddingPos, DataPos);
 
         if (PrefixColumns > 0) {
             auto allTags = GetAllTags(table);
@@ -194,7 +203,7 @@ public:
         }
 
         PostingBuf = Uploader.AddDestination(request.GetOutputName(),
-            MakeOutputTypes(table, NKikimrTxDataShard::UPLOAD_MAIN_TO_POSTING, embedding, request.GetDataColumns(),
+            MakeOutputTypes(table, NKikimrTxDataShard::UPLOAD_MAIN_TO_POSTING, embedding, data,
                 {}, false /* withForeignFlag */));
         PostingEraseBuf = Uploader.AddEraseDestination(request.GetOutputName());
         if (PrefixColumns > 0) {
@@ -390,7 +399,9 @@ protected:
         }
 
         if (batchUploaded) {
-            if (auto flushed = Uploader.GetMinFlushedKey(); flushed && Uploader.GetUploadBytes() >= NextCheckpointAtBytes) {
+            if (auto flushed = Uploader.GetMinFlushedKey(); flushed && flushed->GetBuffer()
+                    && flushed->GetBuffer() != LastAckedKey.GetBuffer()
+                    && Uploader.GetUploadBytes() >= NextCheckpointAtBytes) {
                 NextCheckpointAtBytes = Uploader.GetUploadBytes() + ScanSettings.GetMaxCheckpointBytes();
                 LastAckedKey = std::move(*flushed);
 
@@ -406,7 +417,7 @@ protected:
             }
         }
 
-        if (!ResolveInFlight) {
+        if (!ResolveInFlight && (!ApplyingPending || ApplyPending()) && !Uploader.ShouldWaitUpload()) {
             Driver->Touch(EScan::Feed);
         }
     }
@@ -503,24 +514,8 @@ protected:
             clusters = std::move(response->Clusters[pos]);
         }
 
-        for (auto& newPrefix : response->NewPrefixes) {
-            // Already inserted by this scan: do not duplicate the prefix row.
-            if (LocalPrefixes.contains(newPrefix.Prefix.GetBuffer())) {
-                continue;
-            }
-            LocalPrefixes.emplace(newPrefix.Prefix.GetBuffer(), newPrefix.Id);
-
-            TVector<TCell> pk(newPrefix.Prefix.GetCells().begin(), newPrefix.Prefix.GetCells().end());
-            pk.push_back(TCell::Make(newPrefix.Id));
-            PrefixBuf->AddRow(pk, {});
-        }
-
-        ApplyPending();
-
-        if (!Driver) {
-            return;
-        }
-        if (!Uploader.ShouldWaitUpload()) {
+        PendingPrefixes = std::move(response->NewPrefixes);
+        if (Driver && ApplyPending() && !Uploader.ShouldWaitUpload()) {
             Driver->Touch(EScan::Feed);
         }
     }
@@ -550,8 +545,7 @@ private:
         return true;
     }
 
-    // Sends the pending rows to the resolver. Returns false when nothing has to
-    // be resolved asynchronously (the rows are already applied in that case).
+    // Returns whether the scan must wait for the resolver or uploader.
     bool StartResolve()
     {
         if (Pending.empty()) {
@@ -605,8 +599,7 @@ private:
         }
 
         if (request->Vectors.empty()) {
-            ApplyPending();
-            return Uploader.ShouldWaitUpload();
+            return !ApplyPending() || Uploader.ShouldWaitUpload();
         }
 
         Y_ENSURE(ResolverId, "Resolver is not registered");
@@ -615,38 +608,83 @@ private:
         return true;
     }
 
-    void ApplyPending()
+    bool ApplyPending()
     {
-        for (auto& row : Pending) {
-            ApplyRow(row);
+        if (!ApplyingPending) {
+            for (auto& row : Pending) {
+                SortUnique(row.OldClusters);
+                SortUnique(row.NewClusters);
+            }
+            ApplyingPending = true;
+        }
+
+        while (NextPrefix < PendingPrefixes.size()) {
+            const auto& prefix = PendingPrefixes[NextPrefix];
+            if (!LocalPrefixes.contains(prefix.Prefix.GetBuffer())) {
+                const auto cells = prefix.Prefix.GetCells();
+                TVector<TCell> pk(cells.begin(), cells.end());
+                pk.push_back(TCell::Make(prefix.Id));
+                if (!TryAddUploadRow(*PrefixBuf, ScanSettings, pk, {})) {
+                    if (!Uploader.TryFlushRows(*PrefixBuf)) {
+                        return false;
+                    }
+                    continue;
+                }
+                LocalPrefixes.emplace(prefix.Prefix.GetBuffer(), prefix.Id);
+            }
+            ++NextPrefix;
+        }
+        PendingPrefixes.clear();
+        NextPrefix = 0;
+
+        while (NextRow < Pending.size()) {
+            auto& row = Pending[NextRow];
+            if (!ApplyRow(row)) {
+                return false;
+            }
+            // A batch flushed mid-row can only acknowledge earlier source keys.
+            Uploader.SetCurrentSourceKey(TSerializedCellVec(row.Key));
+            row = {};
+            ++NextRow;
+            NextErase = 0;
+            NextPosting = 0;
         }
         Pending.clear();
         PendingBytes = 0;
         ResolveRefs.clear();
+        NextRow = 0;
+        ApplyingPending = false;
+        return true;
     }
 
-    void ApplyRow(TRowDelta& row)
+    bool ApplyRow(const TRowDelta& row)
     {
-        SortUnique(row.OldClusters);
-        SortUnique(row.NewClusters);
-
-        Uploader.SetCurrentSourceKey(TSerializedCellVec(row.Key));
-
-        for (TClusterId cluster : row.OldClusters) {
-            if (std::binary_search(row.NewClusters.begin(), row.NewClusters.end(), cluster)) {
-                // The row stays in this cluster, the upsert below overwrites it.
-                continue;
+        while (NextErase < row.OldClusters.size()) {
+            const auto cluster = row.OldClusters[NextErase];
+            // Clusters present in both versions only need the upsert below.
+            if (!std::binary_search(row.NewClusters.begin(), row.NewClusters.end(), cluster)) {
+                const auto pk = PostingKey(cluster, row.Key);
+                if (!PostingEraseBuf->IsEmpty() && (PostingEraseBuf->GetKeys() > ScanSettings.GetMaxBatchRows()
+                        || PostingEraseBuf->GetBufferBytes() + TSerializedCellVec::SerializedSize(pk) > ScanSettings.GetMaxBatchBytes())) {
+                    if (!Uploader.TryFlushKeys(*PostingEraseBuf)) {
+                        return false;
+                    }
+                    continue;
+                }
+                PostingEraseBuf->AddKey(pk);
             }
-            PostingEraseBuf->AddKey(PostingKey(cluster, row.Key));
+            ++NextErase;
         }
 
-        for (TClusterId cluster : row.NewClusters) {
-            // The resolver returns leaf cluster ids, which are posting parents already.
-            TVector<TCell> pk(::Reserve(row.Key.size() + 1));
-            pk.push_back(TCell::Make(cluster));
-            pk.insert(pk.end(), row.Key.begin(), row.Key.end());
-            PostingBuf->AddRow(pk, row.NewData, row.Key);
+        while (NextPosting < row.NewClusters.size()) {
+            const auto pk = PostingKey(row.NewClusters[NextPosting], row.Key);
+            if (TryAddUploadRow(*PostingBuf, ScanSettings, pk, row.NewData)) {
+                ++NextPosting;
+            } else if (!Uploader.TryFlushRows(*PostingBuf)) {
+                return false;
+            }
         }
+        return true;
     }
 
     static TVector<TCell> PostingKey(TClusterId cluster, TConstArrayRef<TCell> key)
@@ -689,6 +727,8 @@ public:
         , Ev(std::move(ev))
     {
     }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext&, const TActorContext& ctx) final
     {

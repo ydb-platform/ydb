@@ -85,7 +85,7 @@ public:
 
         TScopedAlloc Alloc;
         TTypeEnvironment TypeEnv;
-        TMemoryUsageInfo MemInfo;
+        TMemoryUsageHolder MemInfo;
         const IFunctionRegistry::TPtr FunctionRegistry;
         THolderFactory HolderFactory;
         TDefaultValueBuilder ValueBuilder;

@@ -25,6 +25,7 @@ TTieringProcessContext::EAddPortionResult TTieringProcessContext::AddPortion(
         return EAddPortionResult::PORTION_LOCKED;
     }
     if (DataLocksManager->IsLocked(*info, NDataLocks::ELockCategory::Actualization)) {
+        Counters.OnActualizationSkipRWProgress();
         return EAddPortionResult::PORTION_LOCKED;
     }
 
@@ -46,7 +47,9 @@ TTieringProcessContext::EAddPortionResult TTieringProcessContext::AddPortion(
         } else {
             return EAddPortionResult::TASK_LIMIT_EXCEEDED;
         }
-        features.OnSkipPortionWithProcessMemory(Counters, *dWait);
+        if (dWait) {
+            features.OnSkipPortionWithProcessMemory(Counters, *dWait);
+        }
     }
     if (features.NeedRewrite()) {
         if (MemoryUsageLimit <= it->second.back().GetMemoryUsage()) {
@@ -55,7 +58,9 @@ TTieringProcessContext::EAddPortionResult TTieringProcessContext::AddPortion(
             } else {
                 return EAddPortionResult::TASK_LIMIT_EXCEEDED;
             }
-            features.OnSkipPortionWithTxLimit(Counters, *dWait);
+            if (dWait) {
+                features.OnSkipPortionWithTxLimit(Counters, *dWait);
+            }
         }
         it->second.back().MutableMemoryUsage() = it->second.back().GetMemoryPredictor()->AddPortion(info);
     }
@@ -69,7 +74,7 @@ TTieringProcessContext::EAddPortionResult TTieringProcessContext::AddPortion(
             {"f", it->first.DebugString()});
     } else {
         if (!dWait) {
-            YDB_LOG_VERIFY(features.GetCurrentScheme()->GetVersion() < features.GetTargetScheme()->GetVersion());
+            YDB_LOG_VERIFY(features.GetPortionSchemaVersion() < features.GetTargetScheme()->GetVersion());
         } else {
             Counters.OnPortionToEvict(info->GetTotalBlobBytes(), *dWait);
         }

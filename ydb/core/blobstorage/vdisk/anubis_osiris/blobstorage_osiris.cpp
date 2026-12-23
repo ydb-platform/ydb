@@ -1,8 +1,11 @@
 #include "blobstorage_osiris.h"
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all_snap_events.h>
 #include <ydb/core/protos/blobstorage.pb.h>
+
+#include <optional>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_SYNCER
 
@@ -14,13 +17,13 @@ namespace NKikimr {
     // THullOsirisActor
     ////////////////////////////////////////////////////////////////////////////
     struct TLogoBlobFilterForOsiris {
-        TLogoBlobFilterForOsiris(TIntrusivePtr<THullCtx> hullCtx, TBarriersSnapshot&& bsnap)
+        TLogoBlobFilterForOsiris(TIntrusivePtr<THullCtx> hullCtx, NBarriers::TMemViewSnap barriersMemViewSnap)
             : HullCtx(hullCtx)
-            , BarriersSnap(std::move(bsnap))
+            , BarriersMemViewSnap(std::move(barriersMemViewSnap))
         {}
 
         void BuildBarriersEssence() {
-            BarriersEssence = BarriersSnap.CreateEssence(HullCtx);
+            BarriersEssence = NGcOpt::TBarriersEssence::Create(HullCtx, std::move(BarriersMemViewSnap));
         }
 
         bool Check(const TKeyLogoBlob &key, const TMemRecLogoBlob &memRec, bool allowKeepFlags) const {
@@ -28,7 +31,7 @@ namespace NKikimr {
         }
 
         TIntrusivePtr<THullCtx> HullCtx;
-        TBarriersSnapshot BarriersSnap;
+        NBarriers::TMemViewSnap BarriersMemViewSnap;
         TIntrusivePtr<TBarriersSnapshot::TBarriersEssence> BarriersEssence;
     };
 
@@ -51,10 +54,12 @@ namespace NKikimr {
             , Filter(filter)
             , CurIt(HullCtx, &Snapshot)
         {
+            Snapshot.FreshSnap.ReleaseIndexRegistrations();
             CurIt.SeekToFirst();
         }
 
         void SeekToFirst() {
+            Filter->BuildBarriersEssence();
             CurIt.SeekToFirst();
             // position ourself to the item to resurrect
             ScanUntilItemToResurrect();
@@ -83,6 +88,7 @@ namespace NKikimr {
         const TIntrusivePtr<TBlobStorageGroupInfo> GroupInfo;
         TLogoBlobsSnapshot Snapshot;
         const std::shared_ptr<TFilter> Filter;
+        const bool AllowNormalOsiris22 = AppData()->FeatureFlags.GetEnableMirror3DCNormalOsirisLayout111Or22();
 
         // As an iterator we position at some element, below are data extracted from this element
         TIndexForwardIterator CurIt; // current iterator we have
@@ -102,14 +108,7 @@ namespace NKikimr {
 
             const TSubgroupPartLayout layout = TSubgroupPartLayout::CreateFromIngress(CurIngress, topology.GType);
             const ui32 idxInSubgroup = topology.GetIdxInSubgroup(self, CurKey.Hash());
-            ui32 partsMask;
-            if (GroupInfo->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
-                const std::optional<TMirror3dcWriteQuorumChecker> checker = TMirror3dcWriteQuorumChecker::TryCreate(*GroupInfo, CurKey.Hash());
-                Y_VERIFY_S(checker, HullCtx->VCtx->VDiskLogPrefix << "Unsupported mirror-3-dc realm states");
-                partsMask = checker->GetPartsToResurrect(layout, idxInSubgroup);
-            } else {
-                partsMask = topology.GetQuorumChecker().GetPartsToResurrect(layout, idxInSubgroup);
-            }
+            const ui32 partsMask = GroupInfo->GetPartsToResurrect(CurKey.Hash(), layout, idxInSubgroup, AllowNormalOsiris22);
             if (!partsMask) {
                 return false;
             }
@@ -150,8 +149,8 @@ namespace NKikimr {
         const TActorId NotifyId;
         const TActorId ParentId;
         const TActorId SkeletonId;
-        std::shared_ptr<TLogoBlobFilterForOsiris> LogoBlobFilter;
-        TSaviour<TLogoBlobFilterForOsiris> Saviour;
+        TIntrusivePtr<TBlobStorageGroupInfo> GroupInfo;
+        std::optional<TSaviour<TLogoBlobFilterForOsiris>> Saviour;
         ui64 InFly = 0;
         ui64 BlobsResurrected = 0;
         ui64 PartsResurrected = 0;
@@ -163,10 +162,15 @@ namespace NKikimr {
         void Bootstrap(const TActorContext &ctx) {
             YDB_LOG_INFO_CTX(ctx, VDISKP(HullCtx->VCtx->VDiskLogPrefix, "THullOsirisActor: START"));
             Become(&TThis::StateFunc);
-            // prepare filter
-            LogoBlobFilter->BuildBarriersEssence();
+            StartScan(ctx);
+        }
+
+        void StartScan(const TActorContext& ctx) {
+            // Report the completed pass only, excluding rejected attempts.
+            BlobsResurrected = 0;
+            PartsResurrected = 0;
             // position iterator to the beginning
-            Saviour.SeekToFirst();
+            Saviour->SeekToFirst();
             // scan Hull database and send messages up to MaxInFly
             ScanAndSend(ctx);
             // check if we need to finish
@@ -175,10 +179,10 @@ namespace NKikimr {
 
         void ScanAndSend(const TActorContext& ctx) {
             // send up to MaxInFly + epsilon
-            while (Saviour.Valid() && InFly < MaxInFly) {
+            while (Saviour->Valid() && InFly < MaxInFly) {
                 // find parts to resurrect
-                TLogoBlobID lb = Saviour.LogoBlobID();
-                NMatrix::TVectorType v = Saviour.GetPartsToResurrect();
+                TLogoBlobID lb = Saviour->LogoBlobID();
+                NMatrix::TVectorType v = Saviour->GetPartsToResurrect();
 
                 // for every part send a message to skeleton, we can send more than
                 // MaxInFly if we need to resurrect several parts
@@ -186,30 +190,57 @@ namespace NKikimr {
                     auto partId = i + 1;
                     TLogoBlobID id(lb, partId);
                     YDB_LOG_ERROR_CTX(ctx, VDISKP(HullCtx->VCtx->VDiskLogPrefix, "THullOsirisActor: RESURRECT: id# %s", id.ToString().data()));
-                    ctx.Send(SkeletonId, new TEvAnubisOsirisPut(id));
+                    ctx.Send(SkeletonId, NActors::NewEvent<TEvAnubisOsirisPut>(id));
                     ++InFly;
                     ++PartsResurrected;
                 }
                 ++BlobsResurrected;
-                Saviour.Next();
+                Saviour->Next();
             }
         }
 
         void Handle(TEvAnubisOsirisPutResult::TPtr& ev, const TActorContext& ctx) {
-            Y_VERIFY_S(ev->Get()->Status == NKikimrProto::OK,
-                HullCtx->VCtx->VDiskLogPrefix << "Status# " << ev->Get()->Status);
+            if (ev->Get()->Status == NKikimrProto::OUT_OF_SPACE) {
+                // Release the snapshot so compaction can reclaim space while we wait.
+                Saviour.reset();
+            } else {
+                Y_VERIFY_S(ev->Get()->Status == NKikimrProto::OK,
+                    HullCtx->VCtx->VDiskLogPrefix << "Status# " << ev->Get()->Status);
+            }
             --InFly;
+            if (!Saviour) {
+                // Drain the entire batch before taking a new snapshot of the accepted writes.
+                if (!InFly) {
+                    Retry(ctx);
+                }
+                return;
+            }
             // scan and send messages up to MaxInFly
             ScanAndSend(ctx);
             // check if we need to finish
             FinishIfRequired(ctx);
         }
 
+        void Retry(const TActorContext& ctx) {
+            if (HullCtx->VCtx->GetOutOfSpaceState().GetGlobalColor() >= TSpaceColor::RED) {
+                ctx.Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+                return;
+            }
+            ctx.Send(SkeletonId, new TEvTakeHullSnapshot(true));
+        }
+
+        void Handle(TEvTakeHullSnapshotResult::TPtr& ev, const TActorContext& ctx) {
+            THullDsSnap& snap = ev->Get()->Snap;
+            Saviour.emplace(HullCtx, GroupInfo, std::move(snap.LogoBlobsSnap),
+                std::make_shared<TLogoBlobFilterForOsiris>(HullCtx, snap.BarriersSnap.GetMemViewSnap()));
+            StartScan(ctx);
+        }
+
         void FinishIfRequired(const TActorContext& ctx) {
             if (InFly == 0) {
                 YDB_LOG_ERROR_CTX(ctx, VDISKP(HullCtx->VCtx->VDiskLogPrefix, "THullOsirisActor: FINISH: BlobsResurrected# %" PRIu64 " PartsResurrected# %" PRIu64, BlobsResurrected, PartsResurrected));
-                ctx.Send(NotifyId, new TEvOsirisDone(ConfirmedLsn));
-                ctx.Send(ParentId, new TEvents::TEvGone);
+                ctx.Send(NotifyId, NActors::NewEvent<TEvOsirisDone>(ConfirmedLsn));
+                ctx.Send(ParentId, NActors::NewEvent<TEvents::TEvGone>());
                 Die(ctx);
             }
         }
@@ -220,6 +251,8 @@ namespace NKikimr {
 
         STRICT_STFUNC(StateFunc,
             HFunc(TEvAnubisOsirisPutResult, Handle)
+            CFunc(TEvents::TSystem::Wakeup, Retry)
+            HFunc(TEvTakeHullSnapshotResult, Handle)
             CFunc(TEvents::TSystem::PoisonPill, HandlePoison)
         )
 
@@ -233,17 +266,20 @@ namespace NKikimr {
                 const TActorId &parentId,
                 const TActorId &skeletonId,
                 TIntrusivePtr<TBlobStorageGroupInfo> groupInfo,
-                THullDsSnap &&fullSnap,
+                const THullCtxPtr& hullCtx,
+                TLogoBlobsSnapshot&& logoBlobsSnap,
+                NBarriers::TMemViewSnap barriersMemViewSnap,
                 ui64 confirmedLsn,
                 ui64 anubisOsirisMaxInFly)
             : TActorBootstrapped<THullOsirisActor>()
-            , HullCtx(fullSnap.HullCtx)
+            , HullCtx(hullCtx)
             , ConfirmedLsn(confirmedLsn)
             , NotifyId(notifyId)
             , ParentId(parentId)
             , SkeletonId(skeletonId)
-            , LogoBlobFilter(std::make_shared<TLogoBlobFilterForOsiris>(HullCtx, std::move(fullSnap.BarriersSnap)))
-            , Saviour(HullCtx, std::move(groupInfo), std::move(fullSnap.LogoBlobsSnap), LogoBlobFilter)
+            , GroupInfo(std::move(groupInfo))
+            , Saviour(std::in_place, HullCtx, GroupInfo, std::move(logoBlobsSnap),
+                std::make_shared<TLogoBlobFilterForOsiris>(HullCtx, std::move(barriersMemViewSnap)))
             , MaxInFly(anubisOsirisMaxInFly)
         {}
     };
@@ -257,10 +293,13 @@ namespace NKikimr {
             const TActorId &parentId,
             const TActorId &skeletonId,
             TIntrusivePtr<TBlobStorageGroupInfo> groupInfo,
-            THullDsSnap &&fullSnap,
+            const THullCtxPtr& hullCtx,
+            TLogoBlobsSnapshot&& logoBlobsSnap,
+            NBarriers::TMemViewSnap barriersMemViewSnap,
             ui64 confirmedLsn,
             ui64 maxInFly) {
-        return new THullOsirisActor(notifyId, parentId, skeletonId, std::move(groupInfo), std::move(fullSnap), confirmedLsn, maxInFly);
+        return new THullOsirisActor(notifyId, parentId, skeletonId, std::move(groupInfo), hullCtx,
+            std::move(logoBlobsSnap), std::move(barriersMemViewSnap), confirmedLsn, maxInFly);
     }
 
 } // NKikimr

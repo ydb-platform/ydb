@@ -16,7 +16,11 @@ class StreamingDisposition;
 
 namespace NKikimr::NKqp {
 
+class IRBOPlanObserver;
+
 struct TUserRequestContext : public TAtomicRefCount<TUserRequestContext> {
+    // In-process compiler instrumentation; never serialized to request metadata.
+    std::shared_ptr<IRBOPlanObserver> RBOPlanObserver;
     TString TraceId;
     TString Database;
     TString DatabaseId;

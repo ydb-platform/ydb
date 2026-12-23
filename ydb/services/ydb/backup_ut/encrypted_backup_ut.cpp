@@ -1157,6 +1157,7 @@ class TBackupEncryptionCommonRequirementsTestFixture : public TS3BackupTestFixtu
 
         AppConfig().MutableFeatureFlags()->SetEnableExternalDataSources(true);
         AppConfig().MutableFeatureFlags()->SetDisableOldSecretCreation(false);
+        AppConfig().MutableFeatureFlags()->SetDisableOldSecrets(false);
     }
 
     void TearDown(NUnitTest::TTestContext& /* context */) override {
@@ -1202,8 +1203,6 @@ protected:
         using namespace ::fmt::literals;
 
         auto& runtime = *Server().GetRuntime();
-        NKikimr::TControlBoard::SetValue(1, runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusExport);
-        NKikimr::TControlBoard::SetValue(1, runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusImport);
         THolder<TTempDir> tempDirHolder;
         TString basePath;
         if (isFsBackup) {
@@ -1353,10 +1352,13 @@ protected:
         }
 
         // Create recursive export
+        // Root secrets are dependencies of the objects tested here; keep them
+        // outside this test's existing anonymization scope.
         if (isFsBackup) {
             NExport::TExportToFsSettings settings;
             settings
                 .BasePath(basePath)
+                .AppendExcludeRegexp("^(id|key|id2|key2)$")
                 .SymmetricEncryption(NExport::TExportToS3Settings::TEncryptionAlgorithm::AES_128_GCM, "Cool random key!");
 
             auto res = YdbExportClient().ExportToFs(settings).GetValueSync();
@@ -1364,6 +1366,7 @@ protected:
         } else {
             NExport::TExportToS3Settings settings = MakeExportSettings("", "Prefix");
             settings
+                .AppendExcludeRegexp("^(id|key|id2|key2)$")
                 .SymmetricEncryption(NExport::TExportToS3Settings::TEncryptionAlgorithm::AES_128_GCM, "Cool random key!");
 
             auto res = YdbExportClient().ExportToS3(settings).GetValueSync();

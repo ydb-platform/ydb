@@ -3,6 +3,7 @@
 #include <ydb/core/formats/arrow/container/container.h>
 #include <ydb/core/formats/arrow/filter/filter.h>
 #include <ydb/core/formats/arrow/program/collection.h>
+#include <ydb/core/formats/arrow/program/execution.h>
 #include <ydb/core/formats/arrow/size_calcer.h>
 #include <ydb/core/tx/columnshard/blob.h>
 #include <ydb/core/tx/columnshard/blobs_reader/task.h>
@@ -128,8 +129,6 @@ public:
         return GetTable().GetFilteredCount(recordsCount, defLimit);
     }
 
-    void SyncTableColumns(const std::vector<std::shared_ptr<arrow::Field>>& fields, const ISnapshotSchema& schema, const ui32 recordsCount);
-
     const std::shared_ptr<NArrow::TColumnFilter>& GetAppliedFilter() const {
         return GetTable().GetAppliedFilter();
     }
@@ -172,9 +171,9 @@ public:
         MutableTable().Clear();
     }
 
-    void AddFilter(const std::shared_ptr<NArrow::TColumnFilter>& filter) {
+    [[nodiscard]] TConclusionStatus AddFilter(const std::shared_ptr<NArrow::TColumnFilter>& filter) {
         if (!filter) {
-            return;
+            return TConclusionStatus::Success();
         }
         return MutableTable().AddFilter(*filter);
     }
@@ -183,12 +182,12 @@ public:
         return GetTable().ToGeneralContainer();
     }
 
-    void CutFilter(const ui32 recordsCount, const ui32 limit, const bool reverse) {
-        MutableTable().CutFilter(recordsCount, limit, reverse);
+    [[nodiscard]] TConclusionStatus CutFilter(const ui32 recordsCount, const ui32 limit, const bool reverse) {
+        return MutableTable().CutFilter(recordsCount, limit, reverse);
     }
 
-    void AddFilter(const NArrow::TColumnFilter& filter) {
-        MutableTable().AddFilter(filter);
+    [[nodiscard]] TConclusionStatus AddFilter(const NArrow::TColumnFilter& filter) {
+        return MutableTable().AddFilter(filter);
     }
 
     void MarkDictionaryOnlyFetch(const ui32 columnId) {

@@ -16,6 +16,7 @@
 
 #include <library/cpp/sliding_window/sliding_window.h>
 #include <util/generic/queue.h>
+#include <yql/essentials/public/purecalc/interface/exception.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT ::NKikimrServices::FQ_ROW_DISPATCHER
 
@@ -433,6 +434,7 @@ private:
     void HandleError(TEvRowDispatcher::TEvStartSession::TPtr& ev);
     void HandleException(const std::exception& err);
     void HandleMemoryLimitException(const NKikimr::TMemoryLimitExceededException&);
+    void HandlePurecalcMemoryException(const NYql::NPureCalc::TMemoryException&);
 
     void SendStatistics();
     bool CheckNewClient(TEvRowDispatcher::TEvStartSession::TPtr& ev);
@@ -454,6 +456,7 @@ private:
         cFunc(TEvents::TEvPoisonPill::EventType, PassAway);
         hFunc(TEvRowDispatcher::TEvStopSession, Handle);,
         ExceptionFunc(NKikimr::TMemoryLimitExceededException, HandleMemoryLimitException)
+        ExceptionFunc(NYql::NPureCalc::TMemoryException, HandlePurecalcMemoryException)
         ExceptionFunc(std::exception, HandleException)
     )
 
@@ -469,6 +472,7 @@ private:
         IgnoreFunc(TEvPrivate::TEvReconnectSession);
         IgnoreFunc(TEvPrivate::TEvGetEventByTimerEvent);,
         ExceptionFunc(NKikimr::TMemoryLimitExceededException, HandleMemoryLimitException)
+        ExceptionFunc(NYql::NPureCalc::TMemoryException, HandlePurecalcMemoryException)
         ExceptionFunc(std::exception, HandleException)
     )
 };
@@ -606,7 +610,7 @@ TMessageStreamReadSessionSettings TTopicSession::GetReadSessionSettings(const TS
         .MinLongRetryDelay = TDuration::Seconds(5),
         .MaxDelay = TDuration::Seconds(20),
         .MaxRetries = 100,
-        .MaxTime = TDuration::Seconds(60),
+        .MaxTime = TDuration::Seconds(120),
         .ScaleFactor = 2.0,
         .RetryAuthenticationErrors = true,
     };
@@ -1167,6 +1171,12 @@ void TTopicSession::SendDataArrived(TClientsInfo& info) {
 }
 
 void TTopicSession::HandleMemoryLimitException(const NKikimr::TMemoryLimitExceededException& error) {
+    if (CurrentStateFunc() != &TThis::ErrorState) {
+        FatalError(TStatus::Fail(EStatusId::OVERLOADED, GetMemoryLimitExceededMessage(error)));
+    }
+}
+
+void TTopicSession::HandlePurecalcMemoryException(const NYql::NPureCalc::TMemoryException& error) {
     if (CurrentStateFunc() != &TThis::ErrorState) {
         FatalError(TStatus::Fail(EStatusId::OVERLOADED, GetMemoryLimitExceededMessage(error)));
     }

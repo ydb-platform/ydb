@@ -2,7 +2,6 @@ PY3TEST()
 ENV(YDB_HARD_MEMORY_LIMIT_BYTES="107374182400")
 
 TEST_SRCS(
-    test_clean.py
     test_clickbench.py
     #test_workload_simple_queue.py
     #test_workload_oltp.py
@@ -10,7 +9,6 @@ TEST_SRCS(
     test_diff_processing.py
     test_upload.py
     test_import_csv.py
-    test_default_path.py
     test_tpch_wm.py
     test_wm_oltp.py
     test_wm_oltp_tpch.py
@@ -22,12 +20,12 @@ TEST_SRCS(
 
 FORK_TEST_FILES()
 
-REQUIREMENTS(ram:16 cpu:1)
-
 IF (SANITIZER_TYPE)
+    REQUIREMENTS(ram:80 cpu:1)
     SIZE(LARGE)
     INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 ELSE()
+    REQUIREMENTS(ram:16 cpu:1)
     SIZE(MEDIUM)
 ENDIF()
 
@@ -56,3 +54,7 @@ DATA(
     arcadia/ydb/tests/functional/tpc/data
 )
 END()
+
+RECURSE_ROOT_RELATIVE(
+    ydb/tests/functional/ydb_cli/workload
+)

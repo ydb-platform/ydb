@@ -96,7 +96,7 @@ private:
     const NKikimr::NMiniKQL::IFunctionRegistry* FunctionRegistry_;
     const ui64 NextUniqueId_;
     TVector<TDataProviderInitializer> DataProvidersInit_;
-    TMaybe<TLangVersion> LangVer_;
+    TLangVersion LangVer_ = UnknownLangVersion;
     TLangVersion MaxLangVer_ = UnknownLangVersion;
     bool VolatileResults_ = false;
     TUserDataTable UserDataTable_;
@@ -222,7 +222,6 @@ public:
 
     TIssues Issues() const;
     TIssues CompletedIssues() const;
-    void FinalizeIssues();
 
     void Print(IOutputStream* exprOut, IOutputStream* planOut, bool cleanPlan = false);
 
@@ -273,6 +272,13 @@ public:
 
     TMaybe<TString> GetStatistics(bool totalOnly = false, THashMap<TString, TStringBuf> extraYsons = {});
 
+    void SetFlexibleStatsOutput(IOutputStream* output, NYson::EYsonFormat format = NYson::EYsonFormat::Binary) {
+        FlexibleStatsOutput_ = output;
+        FlexibleStatsOutputFormat_ = format;
+    }
+
+    void SaveFlexibleStats() const;
+
     TMaybe<TString> GetDiscoveredData();
 
     TMaybe<TString> GetLineage();
@@ -307,6 +313,16 @@ public:
     void SetAuthenticatedUser(const TString& user) {
         Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
         OperationOptions_.AuthenticatedUser = user;
+    }
+
+    void SetIsAgent(bool isAgent) {
+        Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
+        OperationOptions_.IsAgent = isAgent;
+    }
+
+    void SetAgentOwner(const TString& owner) {
+        Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
+        OperationOptions_.AgentOwner = owner;
     }
 
     void SetOperationId(const TString& id) {
@@ -417,6 +433,7 @@ private:
     TTypeAnnotationContextPtr GetAnnotationContext() const;
     TTypeAnnotationContextPtr ProvideAnnotationContext(const TString& username);
     bool CollectUsedClusters();
+    void ApplyParameters(const NYT::TNode& node);
     bool CheckParameters();
     bool ValidateLangVersion();
 
@@ -506,6 +523,8 @@ private:
 
     IOutputStream* ExprStream_ = nullptr;
     IOutputStream* PlanStream_ = nullptr;
+    IOutputStream* FlexibleStatsOutput_ = nullptr;
+    NYson::EYsonFormat FlexibleStatsOutputFormat_ = NYson::EYsonFormat::Binary;
     TOperationProgressWriter ProgressWriter_ = [](const TOperationProgress&) {};
     TString ExtractedQueryParametersMetadataYson_;
     const bool EnableRangeComputeFor_;
@@ -516,7 +535,6 @@ private:
     TMaybe<TString> LineageStr_;
 
     TQContext QContext_;
-    TIssues FinalIssues_;
     TMaybe<TIssue> ParametersIssue_;
     bool EnableLineage_ = false;
     bool FuzzUntypedLambda_ = false;

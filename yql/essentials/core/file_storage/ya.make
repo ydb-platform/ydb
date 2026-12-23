@@ -18,21 +18,19 @@ PEERDIR(
     library/cpp/logger/global
     library/cpp/threading/future
     library/cpp/protobuf/util
-    library/cpp/uri
-    yql/essentials/core/file_storage/proto
     yql/essentials/core/file_storage/defs
+    yql/essentials/core/file_storage/proto
     yql/essentials/core/file_storage/download
-    yql/essentials/core/file_storage/http_download
     yql/essentials/public/issue
     yql/essentials/utils
     yql/essentials/utils/log
-    yql/essentials/utils/fetch
 )
 
 END()
 
 RECURSE(
     external_utils
+    impl
 )
 
 RECURSE_FOR_TESTS(

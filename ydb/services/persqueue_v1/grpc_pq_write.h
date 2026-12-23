@@ -68,6 +68,8 @@ private:
     TAtomic LastCookie = 0;
 
     THashMap<ui64, TActorId> Sessions;
+    THashSet<TString> NotifiedDisabledAccounts;
+    NPQ::NClusterTracker::TClustersList::TConstPtr ClustersListWithWriteOverrides;
     // Created at by session cookie map by remote preferred cluster name
     THashMap<TString, THashMap<ui64, TInstant>> SessionsByRemotePreferredCluster;
     THashMap<ui64, TString> RemotePreferredClusterBySessionCookie;
@@ -119,6 +121,9 @@ void TPQWriteService::HandleWriteRequest(typename WriteRequest::TPtr& ev, const 
     }
 
     TString localCluster = AvailableLocalCluster(ctx);
+    if (HaveClusters && localCluster.empty() && LocalCluster && ClustersListWithWriteOverrides) {
+        localCluster = *LocalCluster;
+    }
 
     if (HaveClusters && localCluster.empty()) {
         ev->Get()->Attach(ctx.SelfID);

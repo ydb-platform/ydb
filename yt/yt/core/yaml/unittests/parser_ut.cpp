@@ -21,9 +21,10 @@ std::string ParseYaml(const std::string& yaml, EYsonType ysonType)
 {
     TMemoryInput inputStream(yaml);
     TStdStringStream outputStream;
-    TYsonWriter writer(&outputStream, EYsonFormat::Pretty, ysonType);
+    TBufferedYsonWriter writer(&outputStream, EYsonFormat::Pretty, ysonType);
     auto config = New<TYamlFormatConfig>();
     ParseYaml(&inputStream, &writer, config, ysonType);
+    writer.Flush();
     return outputStream.Str();
 }
 
@@ -484,6 +485,22 @@ a: &foo bar
         EXPECT_THROW_MESSAGE_HAS_SUBSTR(ParseYaml(yaml, EYsonType::Node), std::exception, error)
             << "For YAML: " << yaml << std::endl;
     }
+}
+
+TEST(TYamlParserTest, LongAliasesInsideAnchor)
+{
+    // The aliases are expanded from the recorded anchors while another anchor is being recorded into the same stream.
+    std::string value(600, 'x');
+    std::string aliases = "*a";
+    std::string values = value;
+    for (int index = 0; index < 15; ++index) {
+        aliases += ", *a";
+        values += ", " + value;
+    }
+
+    EXPECT_EQ(
+        ParseYaml("a: &a " + value + "\nb: &b [" + aliases + "]\nc: *b\n", EYsonType::Node),
+        ParseYaml("a: " + value + "\nb: [" + values + "]\nc: [" + values + "]\n", EYsonType::Node));
 }
 
 TEST(TYamlParserTest, Empty)

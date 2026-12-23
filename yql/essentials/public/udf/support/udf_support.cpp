@@ -1,9 +1,9 @@
 #define BUILD_UDF
 #include <util/system/backtrace.h>
+#include <yql/essentials/public/udf/udf_registrator.h>
+#include <yql/essentials/minikql/codegen/unwind/unwind.h>
 
 #if defined(_win_) || defined(_darwin_)
-    #include <yql/essentials/public/udf/udf_registrator.h>
-
     #include <exception>
 
 static NYql::NUdf::TStaticSymbols Symbols;
@@ -49,6 +49,10 @@ extern "C" void BindSymbols(const NYql::NUdf::TStaticSymbols& symbols) {
 #endif
 
 namespace NYql::NUdf {
+
+TUnwindFrameCallback GetUnwindFrameCallbackImpl() noexcept {
+    return NCodegen::GetLibunwindFrameCallback();
+}
 
 namespace {
 

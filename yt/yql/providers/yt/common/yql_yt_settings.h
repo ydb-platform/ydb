@@ -142,10 +142,12 @@ public:
     NCommon::TConfSetting<ui32, StaticPerCluster> QLFilterDepthLimit;
     NCommon::TConfSetting<ui64, StaticPerCluster> NativeYtTypeCompatibility;
     NCommon::TConfSetting<bool, StaticPerCluster> ApplyMaxJobCountToAll;
+    NCommon::TConfSetting<bool, StaticPerCluster> _IntermediateOutputRecalculation;
 
     // static global
     NCommon::TConfSetting<TString, Static> Auth;
     NCommon::TConfSetting<TDuration, Static> TempTablesTtl;
+    NCommon::TConfSetting<TDuration, Static> _DefaultTempTablesTtl;
     NCommon::TConfSetting<bool, Static> KeepTempTables;
     NCommon::TConfSetting<ui32, Static> InflightTempTablesLimit;
     NCommon::TConfSetting<EReleaseTempDataMode, Static> ReleaseTempData;
@@ -162,6 +164,7 @@ public:
     NCommon::TConfSetting<bool, Static> QueryCacheIgnoreTableRevision;
     NCommon::TConfSetting<TString, Static> QueryCacheSalt;
     NCommon::TConfSetting<TDuration, Static> QueryCacheTtl;
+    NCommon::TConfSetting<TDuration, Static> _DefaultQueryCacheTtl;
     NCommon::TConfSetting<bool, Static> QueryCacheUseExpirationTimeout;
     NCommon::TConfSetting<bool, Static> QueryCacheUseForCalc;
     NCommon::TConfSetting<bool, Static> QueryCacheReportProgress;
@@ -171,6 +174,7 @@ public:
     NCommon::TConfSetting<TDuration, Static> BinaryExpirationInterval;
     NCommon::TConfSetting<bool, Static> IgnoreTypeV3;
     NCommon::TConfSetting<TDuration, Static> FileCacheTtl;
+    NCommon::TConfSetting<TDuration, Static> _DefaultFileCacheTtl;
     NCommon::TConfSetting<bool, Static> _EnableFileCacheLock;
     NCommon::TConfSetting<TString, Static> _ImpersonationUser;
     NCommon::TConfSetting<EInferSchemaMode, Static> InferSchemaMode;
@@ -197,7 +201,7 @@ public:
     NCommon::TConfSetting<NYT::TNode, Static> _SecureTmpAttributes;
     NCommon::TConfSetting<ETmpSecurityMode, Static> TmpSecurity;
     NCommon::TConfSetting<bool, Static> _ParseExpressionColumns;
-    NCommon::TConfSetting<TDuration, Static> _SecureTmpTokenUsersAccessPeriod;
+    NCommon::TConfSetting<TDuration, Static> _SecureTmpAccessPeriod;
     NCommon::TConfSetting<bool, Static> _FixEndlessLoopInDropIfExists;
     NCommon::TConfSetting<bool, Static> _ForbidReservedColumns;
     NCommon::TConfSetting<bool, Static> _ReplaceEmptyOpWithTouch;
@@ -295,6 +299,7 @@ public:
     NCommon::TConfSetting<bool, Dynamic> EnforceJobUtc;
     NCommon::TConfSetting<ui64, Static> _EnforceRegexpProbabilityFail;
     NCommon::TConfSetting<bool, Dynamic> UseRPCReaderInDQ;
+    NCommon::TConfSetting<bool, Dynamic> UseRPCWriterInDQ;
     NCommon::TConfSetting<bool, Dynamic> PassOptLLVMToDqCodecs;
     NCommon::TConfSetting<size_t, Dynamic> DQRPCReaderInflight;
     NCommon::TConfSetting<TDuration, Dynamic> DQRPCReaderTimeout;
@@ -368,6 +373,7 @@ public:
     NCommon::TConfSetting<ui16, Static> WideFlowLimit;
     NCommon::TConfSetting<bool, Static> UseSystemColumns;
     NCommon::TConfSetting<bool, Static> HybridDqExecution;
+    NCommon::TConfSetting<bool, Static> EnableHybridSortWithAuxColumns;
     NCommon::TConfSetting<TDuration, Static> HybridDqTimeSpentLimit;
     NCommon::TConfSetting<NSize::TSize, Static> HybridDqDataSizeLimitForOrdered;
     NCommon::TConfSetting<NSize::TSize, Static> HybridDqDataSizeLimitForUnordered;
@@ -415,6 +421,10 @@ EJoinCollectColumnarStatisticsMode GetJoinCollectColumnarStatisticsMode(const TY
 using TSecureTmpStatePtr = std::shared_ptr<const std::atomic<bool>>;
 
 TString GetUserTablesTmpFolder(const TYtSettings& settings, const TString& cluster);
+TDuration GetTempTablesTtl(const TYtSettings& settings, const TString& cluster);
+TDuration GetQueryCacheTtl(const TYtSettings& settings, const TString& cluster);
+TDuration GetFileCacheTtl(const TYtSettings& settings, TStringBuf fileStorage);
+TString GetSecureTmpOwner(const TYqlOperationOptions& operationOptions);
 TString GetTablesTmpFolder(const TYtSettings& settings, const TString& cluster, const TSecureTmpStatePtr& useSecureTmp, const TYqlOperationOptions& operationOptions);
 
 struct TYtConfiguration : public NCommon::TDispatcherAndSettings<TYtSettings> {

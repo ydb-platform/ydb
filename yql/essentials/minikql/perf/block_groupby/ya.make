@@ -15,4 +15,6 @@ SRCS(
 
 YQL_LAST_ABI_VERSION()
 
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
+
 END()

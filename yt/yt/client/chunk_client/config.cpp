@@ -278,6 +278,8 @@ void TErasureReaderConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("enable_auto_repair", &TThis::EnableAutoRepair)
         .Default(true);
+    registrar.Parameter("enable_session_failure_history", &TThis::EnableSessionFailureHistory)
+        .Default(false);
     registrar.Parameter("replication_reader_speed_limit_per_sec", &TThis::ReplicationReaderSpeedLimitPerSec)
         .Default(5_MB);
     registrar.Parameter("slow_reader_expiration_timeout", &TThis::SlowReaderExpirationTimeout)
@@ -319,6 +321,11 @@ void TReplicationWriterConfig::Register(TRegistrar registrar)
         .Default(10_MB)
         .GreaterThan(0);
     registrar.Parameter("node_channel", &TThis::NodeChannel)
+        .DefaultNew();
+    registrar.Parameter("retry_on_transport_timeout", &TThis::RetryOnTransportTimeout)
+        .Default(false)
+        .DontSerializeDefault();
+    registrar.Parameter("transport_timeout_node_channel", &TThis::TransportTimeoutNodeChannel)
         .DefaultNew();
     registrar.Parameter("node_rpc_timeout", &TThis::NodeRpcTimeout)
         .Default(TDuration::Seconds(300));
@@ -372,6 +379,8 @@ void TReplicationWriterConfig::Register(TRegistrar registrar)
     registrar.Preprocessor([] (TThis* config) {
         config->NodeChannel->RetryBackoffTime = TDuration::Seconds(10);
         config->NodeChannel->RetryAttempts = 100;
+        config->TransportTimeoutNodeChannel->RetryBackoffTime = TDuration::Seconds(1);
+        config->TransportTimeoutNodeChannel->RetryAttempts = 3;
     });
 
     registrar.Postprocessor([] (TThis* config) {

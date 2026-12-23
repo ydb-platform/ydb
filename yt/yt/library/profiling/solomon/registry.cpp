@@ -53,6 +53,14 @@ void TSolomonRegistry::Configure(const TSolomonRegistryConfigPtr& config)
     RseqEnabled_.store(enabled, std::memory_order::relaxed);
 }
 
+void TSolomonRegistry::ReconfigureWindowSize(int newWindowSize)
+{
+    WindowSize_ = newWindowSize;
+    for (auto& [_, set] : Sensors_) {
+        set.ReconfigureWindowSize(newWindowSize);
+    }
+}
+
 bool TSolomonRegistry::IsRseqEnabled() const
 {
     return RseqEnabled_.load(std::memory_order::relaxed);

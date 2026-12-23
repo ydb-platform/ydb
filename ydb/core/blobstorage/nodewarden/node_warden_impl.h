@@ -19,6 +19,14 @@
 #include <ydb/core/protos/blobstorage_distributed_config.pb.h>
 #include <ydb/core/util/backoff.h>
 
+#include <library/cpp/openssl/crypto/sha.h>
+
+#include <array>
+
+namespace NKikimr::NBlobDepot {
+    struct TS3BalancerEndpoint;
+}
+
 namespace NKikimr {
     struct TNodeWardenConfig;
 
@@ -48,7 +56,6 @@ namespace NKikimr::NStorage {
     constexpr TDuration SlayRetryInitialDelay = TDuration::Seconds(5);
     constexpr const char *MockDevicesPath = "/Berkanavt/kikimr/testing/mock_devices.txt";
     constexpr const char *YamlConfigFileName = "config.yaml";
-    constexpr const char *StorageConfigFileName = "storage.yaml";
 
     template<typename T, typename TPred>
     T *FindOrCreateProtoItem(google::protobuf::RepeatedPtrField<T> *collection, TPred&& pred) {
@@ -106,6 +113,12 @@ namespace NKikimr::NStorage {
         struct TLifetimeToken {};
         const std::shared_ptr<TLifetimeToken> LifetimeToken = std::make_shared<TLifetimeToken>();
         ui32 RefCount = 0;
+        std::array<TActorId, 2> ConfigVoteActors;
+        struct TVoterRecovery {
+            TActorId PDiskActor;
+            ui64 Generation = 0;
+        };
+        TVoterRecovery VoterRecovery;
         bool Temporary = false;
         TMonotonic TemporaryIdleDeadline;
         ui64 StopCookie = 0;
@@ -180,8 +193,10 @@ namespace NKikimr::NStorage {
         ui32 AvailDomainId;
         std::optional<TString> InstanceId; // instance ID of BS_CONTROLLER running this node
         TActorId PipeClientId;
+        ui64 RegisterNodeCookie = 0;
         ui64 ControllerServiceSetGeneration = 0;
         ui64 LastConfirmedControllerServiceSetGeneration = 0;
+        bool RegisteredAtController = false; // BSC has confirmed registration over the current pipe
         bool ControllerServicesDropped = false; // BSC has to resend disk services this node had to ignore
 
         ui64 NextConfigCookie = 1;
@@ -204,6 +219,7 @@ namespace NKikimr::NStorage {
         // blob_storage_config.vdisk_heap_allocator_num_leading_disks; unset is 0. Config notifications refresh it
         // and do not restart VDisks.
         ui32 VDiskHeapAllocatorNumLeadingDisks = 0;
+        ui32 VDiskFreshLogoBlobBTreeNumLeadingDisks = 0;
 
         struct TEvPrivate {
             enum EEv {
@@ -236,6 +252,7 @@ namespace NKikimr::NStorage {
                 std::weak_ptr<TPDiskRecord::TLifetimeToken> PDiskLifetime;
                 std::optional<TString> ReadPath;
                 std::unique_ptr<IEventHandle> Forward;
+                TPDiskRecord::TVoterRecovery VoterRecovery;
 
                 TEvDereferencePDisk(TPDiskKey pdiskKey, std::weak_ptr<TPDiskRecord::TLifetimeToken> pdiskLifetime,
                         std::optional<TString> readPath = {},
@@ -259,17 +276,12 @@ namespace NKikimr::NStorage {
             };
 
             struct TEvRetrySaveConfig : TEventLocal<TEvRetrySaveConfig, EvRetrySaveConfig> {
-                std::optional<TString> MainYaml;
+                TString MainYaml;
                 ui64 MainYamlVersion;
-                std::optional<TString> StorageYaml;
-                std::optional<ui64> StorageYamlVersion;
 
-                TEvRetrySaveConfig(std::optional<TString> mainYaml, ui64 mainYamlVersion, std::optional<TString> storageYaml,
-                        std::optional<ui64> storageYamlVersion)
+                TEvRetrySaveConfig(TString mainYaml, ui64 mainYamlVersion)
                     : MainYaml(std::move(mainYaml))
                     , MainYamlVersion(mainYamlVersion)
-                    , StorageYaml(std::move(storageYaml))
-                    , StorageYamlVersion(storageYamlVersion)
                 {}
             };
 
@@ -344,6 +356,7 @@ namespace NKikimr::NStorage {
         TControlWrapper VolatilePhantomFlagStorageBlobSizeLimitBytes;
         TControlWrapper EnableChecksumReadValidationOnVDisk;
         TControlWrapper EnableChecksumWriteValidationOnVDisk;
+        TControlWrapper EnableVDiskSectorPreparation;
 
         TControlWrapper EnableChunkKeeper;
         TControlWrapper SpaceReportPeriodSeconds;
@@ -462,7 +475,7 @@ namespace NKikimr::NStorage {
         TActorId StartEjectedProxy(ui32 groupId);
         void StartInvalidGroupProxy();
         void StopInvalidGroupProxy();
-        void StartLocalProxy(ui32 groupId);
+        TActorId StartLocalProxy(ui32 groupId, bool privateOnly = false);
         void StartVirtualGroupAgent(ui32 groupId);
         void StartRequestReportingThrottler();
 
@@ -512,7 +525,6 @@ namespace NKikimr::NStorage {
         };
 
         std::map<TPathId, TDatabaseSpaceSubscription> DatabaseSpaceSubscriptions; // database's domain key -> subscription
-        bool RegisteredAtController = false; // BSC has confirmed registration over the current pipe
 
         void OnRegisteredAtController();
         void Handle(TEvBlobStorage::TEvControllerSubscribeDatabaseSpace::TPtr ev);
@@ -721,6 +733,7 @@ namespace NKikimr::NStorage {
         void EnqueueSyncOp(std::function<std::function<void()>(const TActorContext&)> callback);
 
         using TWrappedCacheOp = std::function<std::function<void()>(NKikimrBlobStorage::TNodeWardenServiceSet*)>;
+        static bool ParseCache(const TString& data, NKikimrBlobStorage::TNodeWardenCache& cache);
         std::function<std::function<void()>(const TActorContext&)> WrapCacheOp(TWrappedCacheOp operation);
 
         TWrappedCacheOp UpdateGroupInCache(const NKikimrBlobStorage::TGroupInfo& group);
@@ -745,7 +758,8 @@ namespace NKikimr::NStorage {
             NKikimrBlobStorage::TGroupInfo EncryptionParams; // latest encryption parameters; set only when encryption enabled; overlay in respect to Group
             TActorId ProxyId; // actor id of running DS proxy or agent
             bool MustSubscribe = false; // keep RegisterNode subscription for this group even when proxy is not running
-            bool AgentProxy = false; // was the group started as an BlobDepot agent proxy?
+            std::optional<ui64> AgentTabletId; // zero for a virtual group waiting for its binding
+            bool AgentHasProxy = false; // the agent owns a physical proxy
             bool InlinePileProxy = false; // is the bridge proxy put in front of the DS proxy of the inline pile?
             bool GetGroupRequestPending = false; // if true, then we are waiting for GetGroup response for this group
             bool ProposeRequestPending = false; // if true, then we have sent ProposeKey request and waiting for the group
@@ -775,9 +789,9 @@ namespace NKikimr::NStorage {
         // get encryption key for the group
         TEncryptionKey& GetGroupMainKey(ui32 groupId);
 
-        // process group information structure
-        void ApplyGroupInfo(ui32 groupId, ui32 generation, const NKikimrBlobStorage::TGroupInfo *newGroup, bool fromController,
-            bool fromResolver);
+        // Returns whether local syncers changed and their gauges need to be refreshed after the batch.
+        [[nodiscard]] bool ApplyGroupInfo(ui32 groupId, ui32 generation, const NKikimrBlobStorage::TGroupInfo *newGroup,
+            bool fromController, bool fromResolver, THashMap<TGroupId, bool> *pendingLayouts = nullptr);
 
         // issue GetGroup request to BSC/GroupResolver actor
         void RequestGroupConfig(ui32 groupId, TGroupRecord& group);
@@ -812,10 +826,23 @@ namespace NKikimr::NStorage {
 
         struct TBlobDepotS3RouterRec {
             TActorId Router;
+            ui32 Generation = 0;
             NKikimrBlobDepot::TS3BackendSettings Settings;
-            THashSet<TActorId> Consumers;
+            std::shared_ptr<NBlobDepot::TS3BalancerEndpoint> LastEndpoint;
+            THashMap<TActorId, ui32> Consumers;
         };
         THashMap<ui64 /*tabletId*/, TBlobDepotS3RouterRec> BlobDepotS3Routers;
+
+        struct TS3EndpointHandoff {
+            ui64 TabletId;
+            ui32 Generation;
+            TMonotonic Expires;
+            NOpenSsl::NSha256::TDigest Route;
+            TString Host;
+            ui16 Port;
+        };
+        std::deque<TS3EndpointHandoff> S3EndpointHandoffs; // ordered by expiration
+        void ExpireS3EndpointHandoffs();
 
         void Handle(TAutoPtr<TEventHandle<TEvNodeWardenAcquireBlobDepotS3Router>> ev);
         void Handle(TAutoPtr<TEventHandle<TEvNodeWardenReleaseBlobDepotS3Router>> ev);
@@ -833,8 +860,7 @@ namespace NKikimr::NStorage {
         void Handle(NPDisk::TEvChangeExpectedSlotCountResult::TPtr ev);
         void ProcessShredStatus(ui64 cookie, ui64 generation, std::optional<TString> error);
 
-        void PersistConfig(std::optional<TString> mainYaml, ui64 mainYamlVersion, std::optional<TString> storageYaml,
-            std::optional<ui64> storageYamlVersion);
+        void PersistConfig(TString mainYaml, ui64 mainYamlVersion);
         void LoadConfigVersion();
 
         void Handle(TEvRegisterPDiskLoadActor::TPtr ev);
@@ -937,6 +963,20 @@ namespace NKikimr::NStorage {
         };
 
         std::set<TWorkingSyncer> WorkingSyncers;
+        struct TBridgeSyncNodeCounters {
+            using TCounterPtr = ::NMonitoring::TDynamicCounters::TCounterPtr;
+            struct TModeCounters {
+                TCounterPtr Running;
+                TCounterPtr WaitingForConfig;
+                TCounterPtr NodeActive;
+            };
+            std::array<TModeCounters, 2> Modes;
+            TCounterPtr AnyNodeActive;
+            TCounterPtr RateLimit;
+
+            explicit TBridgeSyncNodeCounters(const ::NMonitoring::TDynamicCounterPtr& root);
+        };
+        std::optional<TBridgeSyncNodeCounters> BridgeSyncNodeCounters;
 
         // the parts of HOT_STANDBY piles the local bridge proxies have found missing a write, reported to BSC along
         // with the syncer progress; the value tells whether a blob write may have been lost
@@ -945,7 +985,8 @@ namespace NKikimr::NStorage {
         // the bridge proxies running on this node by the group they serve, and the seals of the parts promoted from
         // HOT_STANDBY being waited for from them (by cookie); a proxy registering while the seal is in progress gets it
         // too
-        THashMap<TGroupId, THashSet<TActorId>> BridgeProxies;
+        THashMap<TGroupId, THashMap<TActorId, bool>> BridgeProxies; // value is subscription to physical read layouts
+        void SendBridgeReadLayouts(TGroupId groupId, bool resolveMissing = false);
         struct TStandbySealInProgress {
             TGroupId BridgeProxyGroupId;
             ui32 BridgeProxyGroupGeneration;
@@ -976,8 +1017,9 @@ namespace NKikimr::NStorage {
         void Handle(NGroupSyncer::TEvMirror3dcRepairScanResult::TPtr& ev);
 
         void UpdateSyncRateQuoter();
+        void UpdateSyncerCounters();
         void ApplyWorkingSyncers(const NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate& update);
-        void StartSyncerIfNeeded(TWorkingSyncer& syncer);
+        bool StartSyncerIfNeeded(TWorkingSyncer& syncer);
         void Handle(TAutoPtr<TEventHandle<TEvNodeWardenNotifySyncerFinished>> ev);
         void Handle(TAutoPtr<TEventHandle<TEvNodeWardenStandbyDirty>> ev);
         void Handle(TAutoPtr<TEventHandle<TEvNodeWardenRegisterBridgeProxy>> ev);
@@ -1023,7 +1065,7 @@ namespace NKikimr::NStorage {
 
         void Handle(TEventHandle<TEvNodeWardenReadMetadata>::TPtr ev);
         void Handle(TEventHandle<TEvNodeWardenWriteMetadata>::TPtr ev);
-        std::optional<TPDiskKey> GetPDiskForMetadata(const TString& path);
+        std::optional<TPDiskKey> GetPDiskForMetadata(const TString& path, bool vote = false);
         void Handle(TEvPrivate::TEvDereferencePDisk::TPtr ev);
         void Handle(TEvPrivate::TEvCleanupTemporaryPDisk::TPtr ev);
 
@@ -1096,7 +1138,7 @@ namespace NKikimr::NStorage {
     };
 
     bool DeriveStorageConfig(const NKikimrConfig::TAppConfig& appConfig, NKikimrBlobStorage::TStorageConfig *config,
-        TString *errorReason);
+        TString *errorReason, const NKikimrConfig::TDomainsConfig *previousDomains = nullptr);
 
     void EscapeHtmlString(IOutputStream& out, const TString& s);
     void OutputPrettyMessage(IOutputStream& out, const NProtoBuf::Message& message);

@@ -70,6 +70,7 @@ using namespace NKikimr::NKqp::NYqlTests;
 void TestFilter(bool columnTables) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
     appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
@@ -168,6 +169,7 @@ void TestFilter(bool columnTables) {
 void TestMultipleSelects(bool columnTables) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackOnMultipleStatements(false);
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
@@ -246,6 +248,7 @@ bool HasParam(const std::string& ast, const std::string& param) {
  void TestParams(bool columnTables) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
@@ -335,6 +338,7 @@ TKikimrSettings SqlInSettings(bool columnStore = false) {
     NKikimrConfig::TAppConfig appConfig;
     auto* config = appConfig.MutableTableServiceConfig();
     config->SetEnableNewRBO(true);
+    config->SetEnableFallbackOnRowTables(false);
     config->SetEnableFallbackToYqlOptimizer(false);
     config->SetAllowOlapDataQuery(columnStore);
     return TKikimrSettings(appConfig).SetWithSampleTables(false);
@@ -425,6 +429,7 @@ TValue MakeSqlInListParameter(EPrimitiveType primitive, bool optional, const TVe
 void TestConstantFolding(bool columnTables) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -486,9 +491,44 @@ void TestConstantFolding(bool columnTables) {
     }
 }
 
+std::string TestUdfConstantFolding(bool columnStore, const TString& query, size_t resultCount = 1,
+                                   bool newRbo = true, bool foldUdfs = true) {
+    NKikimrConfig::TAppConfig appConfig;
+    auto* config = appConfig.MutableTableServiceConfig();
+    config->SetEnableNewRBO(newRbo);
+    config->SetEnableFoldUdfs(foldUdfs);
+    config->SetEnableFallbackToYqlOptimizer(false);
+    config->SetEnableFallbackOnRowTables(false);
+    config->SetDefaultCostBasedOptimizationLevel(4);
+    TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+    auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+
+    const TString storage = columnStore ? " WITH (STORE = COLUMN)" : "";
+    for (const TString schema : {
+            "CREATE TABLE `/Root/R` (id Int32 NOT NULL, payload1 String, ts Date, PRIMARY KEY (id))",
+            "CREATE TABLE `/Root/S` (id Int32 NOT NULL, payload2 String, PRIMARY KEY (id))"}) {
+        auto result = session.ExecuteQuery(schema + storage + ";", NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
+    auto explained = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+        NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
+    UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+    UNIT_ASSERT_C(explained.GetStats() && explained.GetStats()->GetAst(), "Missing final AST");
+
+    auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).GetValueSync();
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), resultCount);
+    for (const auto& resultSet : result.GetResultSets()) {
+        UNIT_ASSERT_VALUES_EQUAL(resultSet.RowsCount(), 0);
+    }
+    return *explained.GetStats()->GetAst();
+}
+
 void TestQueryClient(bool columnTables) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
     appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
@@ -574,6 +614,7 @@ void TestQueryClient(bool columnTables) {
 void TestLimit(bool columnTables) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
@@ -670,6 +711,7 @@ void InsertIntoAliasesRenames(NYdb::NTable::TTableClient &db, std::string tableN
 void AliasesRenamesTest(bool newRbo) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(newRbo);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -743,6 +785,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(Select) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
 
         appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
@@ -776,6 +819,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST_TWIN(AsTable, EnablePeepholeNewRbo) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetEnableNewRBOPhysicalStagePeephole(EnablePeepholeNewRbo);
 
@@ -1038,9 +1082,91 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         TestConstantFolding(ColumnStore);
     }
 
+    Y_UNIT_TEST_TWIN(UdfConstantFold, ColumnStore) {
+        // Replicate ut/join/data/queries/udf_constant_fold.sql with RBO fallback disabled.
+        const TString query = R"(
+            SELECT * FROM `/Root/S` AS S WHERE S.payload2 = String::HexDecode("54");
+            SELECT * FROM `/Root/R` AS R
+            WHERE R.ts = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d')("2023-10-20"));
+            SELECT CAST("[6]" AS JsonDocument) AS doc FROM `/Root/R` AS R;
+            SELECT CAST("1.23" AS DyNumber) AS doc FROM `/Root/R` AS R;
+            SELECT * FROM `/Root/R` AS R
+            WHERE CAST("1.32" AS DyNumber) = CAST("1.23" AS DyNumber);
+        )";
+        TestUdfConstantFolding(ColumnStore, query, 5);
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldString, ColumnStore) {
+        TestUdfConstantFolding(ColumnStore, R"(
+            SELECT * FROM `/Root/S` AS S WHERE S.payload2 = String::HexDecode("54");
+        )");
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldDateTime, ColumnStore) {
+        const auto ast = TestUdfConstantFolding(ColumnStore, R"(
+            SELECT * FROM `/Root/R` AS R WHERE R.ts = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d')("2023-10-20"));
+        )");
+        UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "Udf"), 0, ast);
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldDateTimeFromColumn, ColumnStore) {
+        const auto ast = TestUdfConstantFolding(ColumnStore, R"(
+            SELECT * FROM `/Root/R` AS R
+            WHERE R.ts = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d')(COALESCE(R.payload1, "")));
+        )");
+        UNIT_ASSERT_STRING_CONTAINS(ast, "DateTime2.Parse");
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldDateTimeWithRowDependentShift, ColumnStore) {
+        const auto ast = TestUdfConstantFolding(ColumnStore, R"(
+            $date = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d')("2023-10-20"));
+            SELECT DateTime::MakeDate(DateTime::ShiftYears($date, id)) AS shifted FROM `/Root/R`;
+        )");
+        UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "DateTime2.Parse"), 0, ast);
+        UNIT_ASSERT_STRING_CONTAINS(ast, "DateTime2.ShiftYears");
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldDateTimeWithRandom, ColumnStore) {
+        const auto ast = TestUdfConstantFolding(ColumnStore, R"(
+            $date = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d')("2023-10-20"));
+            SELECT Yql::Map($date, ($d) -> (RandomNumber($d))) AS value FROM `/Root/R`;
+        )");
+        UNIT_ASSERT_STRING_CONTAINS(ast, "RandomNumber");
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldDisabled, ColumnStore) {
+        const auto ast = TestUdfConstantFolding(ColumnStore, R"(
+            SELECT * FROM `/Root/R` AS R
+            WHERE R.ts = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d')("2023-10-20"))
+                AND R.payload1 = String::HexDecode("54");
+        )", 1, /*newRbo=*/true, /*foldUdfs=*/false);
+        UNIT_ASSERT_STRING_CONTAINS(ast, "DateTime2.Parse");
+        UNIT_ASSERT_STRING_CONTAINS(ast, "String.HexDecode");
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldDateTimeLegacyOptimizer, ColumnStore) {
+        TestUdfConstantFolding(ColumnStore, R"(
+            SELECT * FROM `/Root/R` AS R WHERE R.ts = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d')("2023-10-20"));
+        )", 1, false);
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldJsonDocument, ColumnStore) {
+        TestUdfConstantFolding(ColumnStore, R"(
+            SELECT CAST("[6]" AS JsonDocument) AS doc FROM `/Root/R` AS R;
+        )");
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldDyNumber, ColumnStore) {
+        TestUdfConstantFolding(ColumnStore, R"(
+            SELECT CAST("1.23" AS DyNumber) AS doc FROM `/Root/R` AS R;
+            SELECT * FROM `/Root/R` AS R WHERE CAST("1.32" AS DyNumber) = CAST("1.23" AS DyNumber);
+        )", 2);
+    }
+
     Y_UNIT_TEST(OrderBy) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -1130,6 +1256,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(UnionAll) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -1216,6 +1343,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(SetOps) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();

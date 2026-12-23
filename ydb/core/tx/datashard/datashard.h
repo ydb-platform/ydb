@@ -416,6 +416,12 @@ namespace TEvDataShard {
         EvDeltaKMeansRequest,
         EvDeltaKMeansResponse,
 
+        EvPublishChecksumResult,
+        EvPublishChecksumResultResponse,
+
+        EvGetLockChangeRecords,
+        EvLockChangeRecords,
+
         EvEnd
     };
 
@@ -564,6 +570,22 @@ namespace TEvDataShard {
             Record.MutableProcessingParams()->CopyFrom(processingParams);
         }
 
+        // Same envelope without a TxBody: for callers that compose the body
+        // separately (e.g. staged pipe-message fragments appending serialized
+        // pieces after the envelope).
+        TEvProposeTransaction(NKikimrTxDataShard::ETransactionKind txKind, ui64 ssId, const TActorId& source, ui64 txId,
+            const NKikimrSubDomains::TProcessingParams &processingParams, ui32 flags = NDataShard::TTxFlags::Default)
+        {
+            Y_ENSURE(txKind == NKikimrTxDataShard::TX_KIND_SCHEME);
+            Record.SetTxKind(txKind);
+            ActorIdToProto(source, Record.MutableSourceDeprecated());
+            Record.SetTxId(txId);
+            Record.SetExecLevel(0);
+            Record.SetFlags(flags);
+            Record.SetSchemeShardId(ssId);
+            Record.MutableProcessingParams()->CopyFrom(processingParams);
+        }
+
         TEvProposeTransaction(NKikimrTxDataShard::ETransactionKind txKind, ui64 ssId, ui64 subDomainPathId, const TActorId& source, ui64 txId,
             const TStringBuf& txBody, const NKikimrSubDomains::TProcessingParams &processingParams, ui32 flags = NDataShard::TTxFlags::Default)
             : TEvProposeTransaction(txKind, ssId, source, txId, txBody, processingParams, flags)
@@ -692,6 +714,7 @@ namespace TEvDataShard {
             auto entry = Record.AddTxLocks();
             entry->SetLockId(lockId);
             entry->SetDataShard(shard);
+            entry->SetCreatedOn(shard);
             entry->SetGeneration(generation);
             entry->SetCounter(counter);
             entry->SetSchemeShard(ssId);
@@ -1297,6 +1320,12 @@ namespace TEvDataShard {
                                                          TEvDataShard::EvGetDataHistogramResponse> {
     };
 
+    struct TEvPublishChecksumResult: TEventPB<TEvPublishChecksumResult, NKikimrTxDataShard::TEvPublishChecksumResult, EvPublishChecksumResult> {
+    };
+
+    struct TEvPublishChecksumResultResponse
+        : TEventPB<TEvPublishChecksumResultResponse, NKikimrTxDataShard::TEvPublishChecksumResultResponse, EvPublishChecksumResultResponse> {};
+
     struct TEvRefreshVolatileSnapshotRequest
         : public TEventPB<TEvRefreshVolatileSnapshotRequest,
                           NKikimrTxDataShard::TEvRefreshVolatileSnapshotRequest,
@@ -1383,13 +1412,24 @@ namespace TEvDataShard {
         EStatus Status;
         TMaybe<TString> Error;
         TVector<TString> Parts;
+        NKikimrBackup::TDataDigestState::TPending PendingDataDigest;
 
-        explicit TEvChangeS3UploadStatus(const TActorId& replyTo, ui64 txId, EStatus status, TVector<TString>&& parts)
+        explicit TEvChangeS3UploadStatus(
+                const TActorId& replyTo,
+                ui64 txId,
+                EStatus status,
+                TVector<TString>&& parts,
+                const TString& uploadId = {},
+                TString dataDigest = {})
             : ReplyTo(replyTo)
             , TxId(txId)
             , Status(status)
             , Parts(std::move(parts))
         {
+            if (dataDigest) {
+                PendingDataDigest.SetUploadId(uploadId);
+                PendingDataDigest.SetDigest(std::move(dataDigest));
+            }
         }
 
         explicit TEvChangeS3UploadStatus(const TActorId& replyTo, ui64 txId, EStatus status, const TString& error)
@@ -2053,6 +2093,12 @@ namespace TEvDataShard {
             }
         }
     };
+
+    struct TEvGetLockChangeRecords : TEventPB<TEvGetLockChangeRecords,
+        NKikimrTxDataShard::TEvGetLockChangeRecords, EvGetLockChangeRecords> {};
+
+    struct TEvLockChangeRecords : TEventPB<TEvLockChangeRecords,
+        NKikimrTxDataShard::TEvLockChangeRecords, EvLockChangeRecords> {};
 
     struct TEvGetReplicationSourceOffsets
         : public TEventPB<TEvGetReplicationSourceOffsets,

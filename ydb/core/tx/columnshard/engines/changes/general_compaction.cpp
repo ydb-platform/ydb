@@ -24,7 +24,7 @@ std::vector<TWritePortionInfoWithBlobsResult> TGeneralCompactColumnEngineChanges
     NCompaction::TMerger merger(context, SaverContext);
     merger.SetPortionExpectedSize(PortionExpectedSize);
     for (auto&& i : portions) {
-        merger.AddBatch(i.GetBatch(), i.GetFilter());
+        merger.AddBatch(i.GetBatch(), i.GetFilter(), i.GetSchema());
     }
 
     std::optional<ui64> shardingActualVersion;
@@ -68,18 +68,21 @@ TConclusionStatus TGeneralCompactColumnEngineChanges::DoConstructBlobs(TConstruc
 
         std::vector<TReadPortionInfoWithBlobs> portions = TReadPortionInfoWithBlobs::RestorePortions(accessors, Blobs, context.SchemaVersions);
         THashSet<ui64> usedPortionIds;
-        YDB_LOG_VERIFY(PortionsIndexSnapshot);
         std::vector<std::shared_ptr<ISubsetToMerge>> currentToMerge;
         for (auto&& i : portions) {
             YDB_LOG_VERIFY(usedPortionIds.emplace(i.GetPortionInfo().GetPortionId()).second);
-            currentToMerge.emplace_back(std::make_shared<TReadPortionToMerge>(std::move(i), GranuleMeta, PortionsIndexSnapshot));
+            currentToMerge.emplace_back(std::make_shared<TReadPortionToMerge>(std::move(i), GranuleMeta, HasDeletions, PortionsIndexSnapshot));
         }
 
-        const auto buildPortionsToMerge = [&](const std::vector<std::shared_ptr<ISubsetToMerge>>& toMerge, const bool useDeletion) {
+        const auto buildPortionsToMerge = [&](const std::vector<std::shared_ptr<ISubsetToMerge>>& toMerge,
+                                              const bool useDeletion) -> TConclusion<std::vector<TPortionToMerge>> {
             std::vector<TPortionToMerge> result;
             for (auto&& i : toMerge) {
                 auto mergePortions = i->BuildPortionsToMerge(context, seqDataColumnIds, resultFiltered, usedPortionIds, useDeletion);
-                result.insert(result.end(), mergePortions.begin(), mergePortions.end());
+                if (mergePortions.IsFail()) {
+                    return mergePortions.GetError();
+                }
+                result.insert(result.end(), mergePortions->begin(), mergePortions->end());
             }
             return result;
         };
@@ -95,10 +98,14 @@ TConclusionStatus TGeneralCompactColumnEngineChanges::DoConstructBlobs(TConstruc
                 if (NYDBTest::TControllers::GetColumnShardController()->CheckPortionsToMergeOnCompaction(
                         sumMemory + i->GetColumnMaxChunkMemory(), subsetsCount) &&
                     subsetsCount > 1) {
-                    auto merged = BuildAppendedPortionsByChunks(context, buildPortionsToMerge(toMerge, false), resultFiltered, stats);
+                    auto mergePortions = buildPortionsToMerge(toMerge, false);
+                    if (mergePortions.IsFail()) {
+                        return mergePortions.GetError();
+                    }
+                    auto merged = BuildAppendedPortionsByChunks(context, mergePortions.DetachResult(), resultFiltered, stats);
                     if (merged.size()) {
                         appendedToMerge.emplace_back(
-                            std::make_shared<TWritePortionsToMerge>(std::move(merged), GranuleMeta, PortionsIndexSnapshot));
+                            std::make_shared<TWritePortionsToMerge>(std::move(merged), GranuleMeta, HasDeletions, PortionsIndexSnapshot));
                     }
                     toMerge.clear();
                     sumMemory = 0;
@@ -110,12 +117,15 @@ TConclusionStatus TGeneralCompactColumnEngineChanges::DoConstructBlobs(TConstruc
                 ++subsetsCount;
             }
             if (toMerge.size()) {
-                auto merged =
-                    BuildAppendedPortionsByChunks(context, buildPortionsToMerge(toMerge, appendedToMerge.empty()), resultFiltered, stats);
+                auto mergePortions = buildPortionsToMerge(toMerge, appendedToMerge.empty());
+                if (mergePortions.IsFail()) {
+                    return mergePortions.GetError();
+                }
+                auto merged = BuildAppendedPortionsByChunks(context, mergePortions.DetachResult(), resultFiltered, stats);
                 if (appendedToMerge.size()) {
                     if (merged.size()) {
                         appendedToMerge.emplace_back(
-                            std::make_shared<TWritePortionsToMerge>(std::move(merged), GranuleMeta, PortionsIndexSnapshot));
+                            std::make_shared<TWritePortionsToMerge>(std::move(merged), GranuleMeta, HasDeletions, PortionsIndexSnapshot));
                     }
                 } else {
                     context.Counters.OnCompactionCorrectMemory(totalSumMemory);
@@ -168,9 +178,8 @@ void TGeneralCompactColumnEngineChanges::DoWriteIndexOnComplete(NColumnShard::TC
 void TGeneralCompactColumnEngineChanges::DoStart(NColumnShard::TColumnShard& self) {
     YDB_LOG_VERIFY(PrioritiesAllocationGuard);
     TBase::DoStart(self);
-    auto& g = *GranuleMeta;
-    self.Counters.GetCSCounters().OnSplitCompactionInfo(
-        g.GetAdditiveSummary().GetCompacted().GetTotalPortionsSize(), g.GetAdditiveSummary().GetCompacted().GetPortionsCount());
+    const TSimplePortionsGroupInfo compacted = GranuleMeta->GetDataStats().GetCompacted();
+    self.Counters.GetCSCounters().OnSplitCompactionInfo(compacted.GetBlobBytes(), compacted.GetCount());
 }
 
 NColumnShard::ECumulativeCounters TGeneralCompactColumnEngineChanges::GetCounterIndex(const bool isSuccess) const {

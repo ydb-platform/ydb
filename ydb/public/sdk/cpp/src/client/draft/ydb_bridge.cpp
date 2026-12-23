@@ -26,6 +26,7 @@ std::vector<TPileStateUpdate> StateFromProto(const Ydb::Bridge::GetClusterStateR
         state.push_back({
             .PileName = s.pile_name(),
             .State = static_cast<EPileState>(s.state()),
+            .Type = static_cast<EPileType>(s.type()),
         });
     }
     return state;
@@ -97,6 +98,7 @@ TPileSynchronization PileSynchronizationFromProto(const Ydb::Bridge::PileSynchro
     return {
         .PileName = proto.has_pile_name() ? std::optional<std::string>(proto.pile_name()) : std::nullopt,
         .Databases = DatabaseSyncCountsFromProto(proto.databases()),
+        .PendingBackupConfigs = proto.pending_backup_configs(),
     };
 }
 
@@ -128,6 +130,12 @@ TGroupSynchronization GroupSynchronizationFromProto(const Ydb::Bridge::GroupSync
         .SyncStatus = SynchronizationStatusFromProto(proto.sync_status()),
         .SyncPhase = proto.sync_phase(),
         .LastSyncError = proto.has_last_sync_error() ? std::optional<TSynchronizationError>(SynchronizationErrorFromProto(proto.last_sync_error())) : std::nullopt,
+        .VirtualGroupId = proto.has_virtual_group_id() ? std::optional<uint32_t>(proto.virtual_group_id()) : std::nullopt,
+        .BlobDepotId = proto.has_blob_depot_id() ? std::optional<uint64_t>(proto.blob_depot_id()) : std::nullopt,
+        .VirtualGroupState = proto.has_virtual_group_state() ? std::optional<std::string>(proto.virtual_group_state()) : std::nullopt,
+        .DesiredConfigRevision = proto.has_desired_config_revision() ? std::optional<uint64_t>(proto.desired_config_revision()) : std::nullopt,
+        .AppliedConfigRevision = proto.has_applied_config_revision() ? std::optional<uint64_t>(proto.applied_config_revision()) : std::nullopt,
+        .ProvisioningError = proto.has_provisioning_error() ? std::optional<std::string>(proto.provisioning_error()) : std::nullopt,
     };
 }
 
@@ -355,6 +363,17 @@ public:
             TRpcRequestSettings::Make(settings));
     }
 
+    TAsyncStatus SetBackupCredentials(const std::string& pileName, const std::string& accessKey,
+            const std::string& secretKey, const TSetBackupCredentialsSettings& settings) {
+        auto request = MakeOperationRequest<Ydb::Bridge::SetBackupCredentialsRequest>(settings);
+        request.set_pile_name(pileName);
+        request.set_access_key(accessKey);
+        request.set_secret_key(secretKey);
+        return RunSimple<Ydb::Bridge::V1::BridgeService, Ydb::Bridge::SetBackupCredentialsRequest,
+            Ydb::Bridge::SetBackupCredentialsResponse>(std::move(request),
+                &Ydb::Bridge::V1::BridgeService::Stub::AsyncSetBackupCredentials, TRpcRequestSettings::Make(settings));
+    }
+
     TAsyncStatus AddPile(const std::string& pileName, const TAddPileSettings& settings) {
         auto request = MakeOperationRequest<Ydb::Bridge::AddPileRequest>(settings);
         request.set_pile_name(pileName);
@@ -470,6 +489,11 @@ TAsyncListGroupSynchronizationResult TBridgeClient::ListGroupSynchronization(con
 
 TAsyncStatus TBridgeClient::ConvertToBridge(const TConvertToBridgeSettings& settings) {
     return Impl_->ConvertToBridge(settings);
+}
+
+TAsyncStatus TBridgeClient::SetBackupCredentials(const std::string& pileName, const std::string& accessKey,
+        const std::string& secretKey, const TSetBackupCredentialsSettings& settings) {
+    return Impl_->SetBackupCredentials(pileName, accessKey, secretKey, settings);
 }
 
 TAsyncStatus TBridgeClient::AddPile(const std::string& pileName, const TAddPileSettings& settings) {

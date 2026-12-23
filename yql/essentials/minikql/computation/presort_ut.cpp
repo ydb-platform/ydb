@@ -67,7 +67,7 @@ void Decode(TPresortDecoder& decoder, TStringBuf input, const TSimpleTypes& valu
 
 struct TPresortTest {
     TScopedAlloc Alloc;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
 
     TPresortTest()
         : Alloc(__LOCATION__)
@@ -543,7 +543,7 @@ Y_UNIT_TEST(GenericList) {
     TScopedAlloc alloc(__LOCATION__);
     TTypeEnvironment env(alloc);
     auto type = TListType::Create(TDataType::Create(NUdf::TDataType<bool>::Id, env), env);
-    TMemoryUsageInfo memInfo("test");
+    TMemoryUsageHolder memInfo("test");
     THolderFactory holderFactory(alloc.Ref(), memInfo);
     auto value = holderFactory.GetEmptyContainerLazy();
     TGenericPresortEncoder encoder(type);
@@ -568,7 +568,7 @@ Y_UNIT_TEST(GenericTuple) {
     tupleTypes[0] = TDataType::Create(NUdf::TDataType<bool>::Id, env);
     tupleTypes[1] = TDataType::Create(NUdf::TDataType<ui32>::Id, env);
     auto type = TTupleType::Create(2, tupleTypes.data(), env);
-    TMemoryUsageInfo memInfo("test");
+    TMemoryUsageHolder memInfo("test");
     THolderFactory holderFactory(alloc.Ref(), memInfo);
     NUdf::TUnboxedValue* items;
     auto value = holderFactory.CreateDirectArrayHolder(2, items);
@@ -586,7 +586,7 @@ Y_UNIT_TEST(GenericStruct) {
     structTypes[0] = TStructMember("A", TDataType::Create(NUdf::TDataType<bool>::Id, env));
     structTypes[1] = TStructMember("B", TDataType::Create(NUdf::TDataType<ui32>::Id, env));
     auto type = TStructType::Create(2, structTypes.data(), env);
-    TMemoryUsageInfo memInfo("test");
+    TMemoryUsageHolder memInfo("test");
     THolderFactory holderFactory(alloc.Ref(), memInfo);
     NUdf::TUnboxedValue* items;
     auto value = holderFactory.CreateDirectArrayHolder(2, items);
@@ -605,7 +605,7 @@ Y_UNIT_TEST(GenericTupleVariant) {
     tupleTypes[1] = TDataType::Create(NUdf::TDataType<ui32>::Id, env);
     auto underlying = TTupleType::Create(2, tupleTypes.data(), env);
     auto type = TVariantType::Create(underlying, env);
-    TMemoryUsageInfo memInfo("test");
+    TMemoryUsageHolder memInfo("test");
     THolderFactory holderFactory(alloc.Ref(), memInfo);
     TGenericPresortEncoder encoder(type);
     auto value = holderFactory.CreateVariantHolder(NUdf::TUnboxedValuePod(true), 0);
@@ -624,7 +624,7 @@ Y_UNIT_TEST(GenericStructVariant) {
     structTypes[1] = TStructMember("B", TDataType::Create(NUdf::TDataType<ui32>::Id, env));
     auto underlying = TStructType::Create(2, structTypes.data(), env);
     auto type = TVariantType::Create(underlying, env);
-    TMemoryUsageInfo memInfo("test");
+    TMemoryUsageHolder memInfo("test");
     THolderFactory holderFactory(alloc.Ref(), memInfo);
     TGenericPresortEncoder encoder(type);
     auto value = holderFactory.CreateVariantHolder(NUdf::TUnboxedValuePod(true), 0);
@@ -648,7 +648,7 @@ Y_UNIT_TEST(GenericDict) {
     UNIT_ASSERT(!isTuple);
     UNIT_ASSERT(!encoded);
     UNIT_ASSERT(!useIHash);
-    TMemoryUsageInfo memInfo("test");
+    TMemoryUsageHolder memInfo("test");
     THolderFactory holderFactory(alloc.Ref(), memInfo);
     auto value = holderFactory.GetEmptyContainerLazy();
     TGenericPresortEncoder encoder(type);

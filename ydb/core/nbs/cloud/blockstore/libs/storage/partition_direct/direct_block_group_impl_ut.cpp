@@ -17,6 +17,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 using namespace NKikimr;
@@ -30,6 +32,8 @@ constexpr auto WaitTimeout = TDuration::Seconds(10);
 
 using EConnectionType = NTransport::THostConnection::EConnectionType;
 using TStorageTransportMock = NTransport::TStorageTransportMock;
+using TListPersistentBufferResult =
+    TStorageTransportMock::TEvListPersistentBufferResult;
 using TICStorageTransportTestAdapter =
     NTransport::NTestLib::TICStorageTransportTestAdapter;
 using TDDiskId = NBsController::TDDiskId;
@@ -44,6 +48,36 @@ TVector<TDDiskId> MakeDDiskIds(ui32 baseNodeId, ui32 count)
         ids.emplace_back(baseNodeId + i, 1, i);
     }
     return ids;
+}
+
+size_t CountListRequests(
+    const TStorageTransportMock& transport,
+    const TDDiskId& pbufferId)
+{
+    return Count(transport.RequestedPBufferIds, pbufferId);
+}
+
+// A successful connect result that carries the token.
+TStorageTransportMock::TEvConnectResult MakeConnectResultWithToken(
+    const NKikimr::NDDisk::TConnectionToken& token)
+{
+    auto result = TStorageTransportMock::MakeConnectResult();
+    token.Serialize(result.MutableConnectionToken());
+    return result;
+}
+
+// The last listing request to the PBuffer was sent with the expected
+// connection token.
+void AssertLastListRequestToken(
+    const TStorageTransportMock& transport,
+    const TDDiskId& pbufferId,
+    const NKikimr::NDDisk::TConnectionToken& expected)
+{
+    const auto* token = transport.LastListRequestTokens.FindPtr(pbufferId);
+    UNIT_ASSERT(token);
+    UNIT_ASSERT(*token);
+    UNIT_ASSERT_VALUES_EQUAL(expected.Low, (*token)->Low);
+    UNIT_ASSERT_VALUES_EQUAL(expected.High, (*token)->High);
 }
 
 TGuardedSgList MakeSgList(TString& buffer)
@@ -115,12 +149,332 @@ void ExpectChecksums(
     }
 }
 
+// The connection to the first host holds the expected token.
+void AssertConnectionToken(
+    const TExecutorPtr& executor,
+    const std::shared_ptr<TDirectBlockGroup>& dbg,
+    NTransport::THostConnection::EConnectionType connectionType,
+    const NKikimr::NDDisk::TConnectionToken& expected)
+{
+    const auto token = TDBGFixture::GetConnectionToken(
+        executor,
+        dbg,
+        connectionType,
+        0,
+        WaitTimeout);
+    UNIT_ASSERT(token);
+    UNIT_ASSERT_VALUES_EQUAL(expected.Low, token->Low);
+    UNIT_ASSERT_VALUES_EQUAL(expected.High, token->High);
+}
+
 }   // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
 Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 {
+    Y_UNIT_TEST_F(ShouldRestorePBufferFromAddedHostOnStartup, TDBGFixture)
+    {
+        constexpr ui32 hostCount = DirectBlockGroupHostCount + 1;
+
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        const auto ddisks = MakeDDiskIds(100, hostCount);
+        const auto pbuffers = MakeDDiskIds(200, hostCount);
+
+        const TPBufferKey key{.Generation = 1, .Lsn = 17};
+        auto addedHostListPromise = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[pbuffers.back()] =
+            addedHostListPromise.GetFuture();
+
+        auto dbg = MakeDirectBlockGroup(executor, transport, ddisks, pbuffers);
+        WaitReady(executor, RunAndGetInitialReady(dbg));
+
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            TraceService.get(),
+            Service.get(),
+            DiskDescription,
+            TVChunkConfig::MakeDefault(0, hostCount, DefaultPrimaryCount),
+            false,
+            TDirtyMapStateProto{},
+            dbg,
+            1000,
+            DefaultBlockSize,
+            DefaultVChunkSize);
+        vchunk->Start();
+        DrainExecutor(executor);
+
+        RunOnExecutor(
+            executor,
+            [transport, vchunk, pbuffers]
+            {
+                UNIT_ASSERT_VALUES_EQUAL(
+                    pbuffers.size(),
+                    transport->RequestedPBufferIds.size());
+                UNIT_ASSERT(transport->RequestedPBufferIds == pbuffers);
+
+                UNIT_ASSERT(!TBaseFixture::IsDirtyMapReady(*vchunk));
+
+                return true;
+            })
+            .GetValue(WaitTimeout);
+
+        addedHostListPromise.SetValue(
+            TStorageTransportMock::MakeListing({key}));
+        WaitDirtyMapReady(executor, vchunk);
+
+        RunOnExecutor(
+            executor,
+            [vchunk]
+            {
+                UNIT_ASSERT_VALUES_EQUAL(1, vchunk->GetPBuffersUsage(5).Count);
+                UNIT_ASSERT_VALUES_EQUAL(
+                    DefaultBlockSize,
+                    vchunk->GetPBuffersUsage(5).Size);
+
+                for (THostIndex host = 0; host < 5; ++host) {
+                    UNIT_ASSERT_VALUES_EQUAL(
+                        0,
+                        vchunk->GetPBuffersUsage(host).Count);
+                }
+
+                return true;
+            })
+            .GetValue(WaitTimeout);
+
+        vchunk->Stop().GetValue(WaitTimeout);
+    }
+
+    Y_UNIT_TEST_F(ShouldListFailedHostAgainOnStartup, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        const auto pbuffers = transport->GetPBufferIds();
+
+        const TPBufferKey firstKey{.Generation = 1, .Lsn = 16};
+        const TPBufferKey key{.Generation = 1, .Lsn = 17};
+        transport->ListResponsesByPBufferId[pbuffers.front()] =
+            MakeFuture(TStorageTransportMock::MakeListing({firstKey}));
+        auto failedListPromise = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[pbuffers.back()] =
+            failedListPromise.GetFuture();
+
+        auto dbg = MakeDirectBlockGroup(executor, transport);
+        WaitReady(
+            executor,
+            RunAndGetInitialReady(dbg, false /* dropScheduledCallbacks */));
+
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(false, restored.HasValue());
+
+        // Arm the second list of the host before the first one fails.
+        auto retriedListPromise = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[pbuffers.back()] =
+            retriedListPromise.GetFuture();
+
+        TListPersistentBufferResult failedList;
+        failedList.SetStatus(NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR);
+        failedListPromise.SetValue(std::move(failedList));
+
+        // Drain the failed list (queues the retry), then the retry itself.
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+
+        // A failed list is asked again instead of publishing a partial one.
+        UNIT_ASSERT_VALUES_EQUAL(false, restored.HasValue());
+        const auto requested =
+            RunOnExecutor(
+                executor,
+                [transport] { return transport->RequestedPBufferIds; })
+                .GetValue(WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(pbuffers.size() + 1, requested.size());
+        UNIT_ASSERT(requested.back() == pbuffers.back());
+
+        retriedListPromise.SetValue(TStorageTransportMock::MakeListing({key}));
+        const auto response = WaitFuture(executor, restored, WaitTimeout);
+
+        // The record of the first attempt is kept next to the retried one.
+        UNIT_ASSERT_VALUES_EQUAL(2, response.Meta.size());
+        UNIT_ASSERT_VALUES_EQUAL(
+            0u,
+            static_cast<ui32>(response.Meta[0].HostIndex));
+        UNIT_ASSERT_VALUES_EQUAL(firstKey.Lsn, response.Meta[0].PBufferKey.Lsn);
+        UNIT_ASSERT_VALUES_EQUAL(
+            4u,
+            static_cast<ui32>(response.Meta[1].HostIndex));
+        UNIT_ASSERT_VALUES_EQUAL(key.Lsn, response.Meta[1].PBufferKey.Lsn);
+    }
+
+    Y_UNIT_TEST_F(ShouldNotListAgainAfterBlockedGeneration, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        const auto pbuffers = transport->GetPBufferIds();
+
+        auto failedListPromise = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[pbuffers.back()] =
+            failedListPromise.GetFuture();
+
+        auto dbg = MakeDirectBlockGroup(executor, transport);
+        WaitReady(
+            executor,
+            RunAndGetInitialReady(dbg, false /* dropScheduledCallbacks */));
+
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+
+        // A newer tablet generation blocks this one while a list is failing.
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                TDBGFixture::HandleBlockedGeneration(dbg, 0);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+
+        TListPersistentBufferResult failedList;
+        failedList.SetStatus(NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR);
+        failedListPromise.SetValue(std::move(failedList));
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+
+        // The stale tablet neither asks the host again nor publishes.
+        UNIT_ASSERT_VALUES_EQUAL(false, restored.HasValue());
+        const auto requested =
+            RunOnExecutor(
+                executor,
+                [transport] { return transport->RequestedPBufferIds; })
+                .GetValue(WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(pbuffers.size(), requested.size());
+    }
+
+    // Before the restore is published the dirty maps are empty, so the drain
+    // check cannot see the host's records and the removal is refused.
+    Y_UNIT_TEST_F(ShouldRejectRemoveHostUntilPBuffersRestored, TDBGFixture)
+    {
+        constexpr ui32 grownHostCount = DirectBlockGroupHostCount + 1;
+
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        const auto ddisks = MakeDDiskIds(100, grownHostCount);
+        const auto pbuffers = MakeDDiskIds(200, grownHostCount);
+
+        auto listPromise = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[pbuffers.back()] =
+            listPromise.GetFuture();
+
+        auto dbg = MakeDirectBlockGroup(executor, transport, ddisks, pbuffers);
+        WaitReady(executor, RunAndGetInitialReady(dbg));
+
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                dbg->QueryRemoveHost(2);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(0u, Service->RemoveHostRequests.size());
+
+        listPromise.SetValue(TStorageTransportMock::MakeListing({}));
+        WaitFuture(executor, restored, WaitTimeout);
+
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                dbg->QueryRemoveHost(2);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(1u, Service->RemoveHostRequests.size());
+    }
+
+    Y_UNIT_TEST_F(ShouldSkipRemovedSlotWhenRestoringPBuffers, TDBGFixture)
+    {
+        constexpr ui32 hostCount = DirectBlockGroupHostCount + 1;
+
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        const auto ddisks = MakeDDiskIds(100, hostCount);
+        const auto pbuffers = MakeDDiskIds(200, hostCount);
+
+        const TPBufferKey key{.Generation = 1, .Lsn = 17};
+        transport->ListResponsesByPBufferId[pbuffers.back()] =
+            MakeFuture(TStorageTransportMock::MakeListing({key}));
+
+        auto dbg = MakeDirectBlockGroup(executor, transport, ddisks, pbuffers);
+        Service = std::make_shared<TPartitionDirectServiceMock>(
+            true /* dropScheduledCallbacks */);
+
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            TraceService.get(),
+            Service.get(),
+            DiskDescription,
+            TVChunkConfig::MakeDefault(0, hostCount, DefaultPrimaryCount),
+            false,
+            TDirtyMapStateProto{},
+            dbg,
+            1000,
+            DefaultBlockSize,
+            DefaultVChunkSize);
+        vchunk->Start();
+
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                dbg->OnRemoveHostSucceeded(4, 1);
+                TDBGFixture::CompleteConnectionsAndListPBuffers(dbg);
+
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        WaitDirtyMapReady(executor, vchunk);
+
+        RunOnExecutor(
+            executor,
+            [transport, vchunk, pbuffers]
+            {
+                const TVector<TDDiskId> expected{
+                    pbuffers[0],
+                    pbuffers[1],
+                    pbuffers[2],
+                    pbuffers[3],
+                    pbuffers[5]};
+
+                UNIT_ASSERT_VALUES_EQUAL(
+                    expected.size(),
+                    transport->RequestedPBufferIds.size());
+                UNIT_ASSERT(transport->RequestedPBufferIds == expected);
+
+                UNIT_ASSERT_VALUES_EQUAL(0, vchunk->GetPBuffersUsage(4).Count);
+                UNIT_ASSERT_VALUES_EQUAL(1, vchunk->GetPBuffersUsage(5).Count);
+                UNIT_ASSERT_VALUES_EQUAL(
+                    DefaultBlockSize,
+                    vchunk->GetPBuffersUsage(5).Size);
+
+                return true;
+            })
+            .GetValue(WaitTimeout);
+
+        vchunk->Stop().GetValue(WaitTimeout);
+    }
+
     Y_UNIT_TEST_F(ShouldSelectDDiskOnMostLoadedHostForDemote, TDBGFixture)
     {
         auto executor = MakeExecutor();
@@ -1280,16 +1634,13 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
             sentIds[2].GetDDiskSlotId());
     }
 
-    Y_UNIT_TEST_F(
-        ShouldReplyForCoordinatorOnlyWhenNodeDisconnected,
-        TDBGFixture)
+    Y_UNIT_TEST_F(ShouldAnswerEveryDiskOnIndirectUndelivery, TDBGFixture)
     {
         const auto coordinatorHost = THostIndex(2);
 
         auto executor = MakeExecutor();
         auto transport = std::make_shared<TStorageTransportMock>();
-        transport->WriteToManyPBufferCoordinatorOnlyStatus =
-            NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR;
+        transport->WriteToManyPBuffersUndelivered = true;
         auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
 
         TPartitionDirectServiceMock service(true);
@@ -1335,15 +1686,19 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         auto writeResponse =
             pendingWrite.GetValue(WaitTimeout).GetValue(WaitTimeout);
 
-        // Only the coordinator host is present in the response with an error.
-        UNIT_ASSERT_VALUES_EQUAL(1, writeResponse.Responses.size());
-        UNIT_ASSERT_VALUES_EQUAL(
-            coordinatorHost,
-            writeResponse.Responses[0].HostIndex);
-        UNIT_ASSERT_VALUES_EQUAL_C(
-            E_FAIL,
-            writeResponse.Responses[0].Error.GetCode(),
-            FormatError(writeResponse.Responses[0].Error));
+        UNIT_ASSERT_VALUES_EQUAL(3, writeResponse.Responses.size());
+        for (const auto& hostResponse: writeResponse.Responses) {
+            if (hostResponse.HostIndex == coordinatorHost) {
+                UNIT_ASSERT_VALUES_EQUAL_C(
+                    E_FAIL,
+                    hostResponse.Error.GetCode(),
+                    FormatError(hostResponse.Error));
+            } else {
+                UNIT_ASSERT_C(
+                    IsCoordinatorFailedError(hostResponse.Error),
+                    FormatError(hostResponse.Error));
+            }
+        }
 
         // Coordinator host: the WriteToManyPBuffers inflight is drained and an
         // error is counted.
@@ -1486,6 +1841,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         auto transport = std::make_shared<TStorageTransportMock>();
         transport->ReadFromDDiskStatus =
             NKikimrBlobStorage::NDDisk::TReplyStatus::BLOCKED;
+        auto* transportPtr = transport.get();
         auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
 
         TPartitionDirectServiceMock service(true);
@@ -1516,6 +1872,83 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
         UNIT_ASSERT_VALUES_EQUAL(1, service.BlockedGenerationCount);
         UNIT_ASSERT(service.LastBlockedReason.Contains("ReadFromDDisk"));
+
+        // The DDisk was connected before BLOCKED. Its old successful connect
+        // result must not cause another attempt to wait for the session.
+        const TVector<TPBufferSegment> segments{
+            {TPBufferKey{.Generation = 1, .Lsn = 100},
+             TBlockRange16::WithLength(0, 1)},
+            {TPBufferKey{.Generation = 1, .Lsn = 101},
+             TBlockRange16::WithLength(1, 1)}};
+
+        struct TRequests
+        {
+            TFuture<TDBGReadBlocksResponse> Read;
+            TFuture<TDBGReadBlocksResponse> ReadFromOtherHost;
+            TFuture<TDBGWriteBlocksResponse> Write;
+            TFuture<TDBGFlushResponse> Flush;
+            bool AllPending = false;
+        };
+
+        const auto requests =
+            RunOnExecutor(
+                executor,
+                [&]
+                {
+                    // A read through the transport on a still-connected host
+                    // would succeed, even though the tablet is now blocked.
+                    transportPtr->ReadFromDDiskStatus =
+                        NKikimrBlobStorage::NDDisk::TReplyStatus::OK;
+                    TRequests result{
+                        .Read = dbg->ReadBlocksFromDDisk(
+                            0,
+                            0,
+                            range,
+                            MakeSgList(readBuffer),
+                            CreateTraceId()),
+                        .ReadFromOtherHost = dbg->ReadBlocksFromDDisk(
+                            0,
+                            1,
+                            range,
+                            MakeSgList(readBuffer),
+                            CreateTraceId()),
+                        .Write = dbg->WriteBlocksToDDisk(
+                            0,
+                            0,
+                            range,
+                            MakeSgList(readBuffer),
+                            TBlockChecksums(),
+                            CreateTraceId()),
+                        .Flush = dbg->SyncWithPBuffer(
+                            0,
+                            1,
+                            0,
+                            segments,
+                            CreateTraceId())};
+                    result.AllPending = !result.Read.HasValue() &&
+                                        !result.ReadFromOtherHost.HasValue() &&
+                                        !result.Write.HasValue() &&
+                                        !result.Flush.HasValue();
+                    return result;
+                })
+                .GetValue(WaitTimeout);
+
+        UNIT_ASSERT(requests.AllPending);
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_REJECTED,
+            requests.Read.GetValue(WaitTimeout).Error.GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_REJECTED,
+            requests.ReadFromOtherHost.GetValue(WaitTimeout).Error.GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_REJECTED,
+            requests.Write.GetValue(WaitTimeout).Error.GetCode());
+        const auto& flush = requests.Flush.GetValue(WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(segments.size(), flush.Errors.size());
+        for (const auto& error: flush.Errors) {
+            UNIT_ASSERT_VALUES_EQUAL(E_REJECTED, error.GetCode());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(1, service.BlockedGenerationCount);
     }
 
     // BLOCKED on SyncWithPBuffer: the DDisk receiver is stale. All segments
@@ -1573,8 +2006,13 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
     {
         auto executor = MakeExecutor();
         auto transport = std::make_shared<TStorageTransportMock>();
-        transport->WriteToDDiskStatus =
-            NKikimrBlobStorage::NDDisk::TReplyStatus::BLOCKED;
+        const auto& ddisks = transport->GetDDiskIds();
+        auto firstReply = transport->SetPendingWriteToDDisk(
+            EConnectionType::DDisk,
+            ddisks[0]);
+        auto secondReply = transport->SetPendingWriteToDDisk(
+            EConnectionType::DDisk,
+            ddisks[1]);
         auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
 
         TPartitionDirectServiceMock service(true);
@@ -1583,23 +2021,42 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         UNIT_ASSERT(initialReady.HasValue());
 
         const auto range = TBlockRange16::WithLength(0, 1);
-        for (THostIndex host: {THostIndex(0), THostIndex(1)}) {
-            TString writeBuffer(DefaultBlockSize, 'w');
-            auto pendingWrite = RunOnExecutor(
+        TString writeBuffer(DefaultBlockSize, 'w');
+        const auto writes =
+            RunOnExecutor(
                 executor,
                 [&]
                 {
-                    return dbg->WriteBlocksToDDisk(
-                        0,
-                        host,
-                        range,
-                        MakeSgList(writeBuffer),
-                        TBlockChecksums(),
-                        CreateTraceId());
-                });
+                    TVector<TFuture<TDBGWriteBlocksResponse>> requests;
+                    for (THostIndex host: {THostIndex(0), THostIndex(1)}) {
+                        requests.push_back(dbg->WriteBlocksToDDisk(
+                            0,
+                            host,
+                            range,
+                            MakeSgList(writeBuffer),
+                            TBlockChecksums(),
+                            CreateTraceId()));
+                    }
+                    return requests;
+                })
+                .GetValue(WaitTimeout);
+        for (const auto& write: writes) {
+            UNIT_ASSERT(!write.HasValue());
+        }
+
+        const auto makeBlockedReply = []
+        {
+            NKikimrBlobStorage::NDDisk::TEvWriteResult result;
+            result.SetStatus(NKikimrBlobStorage::NDDisk::TReplyStatus::BLOCKED);
+            return result;
+        };
+        firstReply.SetValue(makeBlockedReply());
+        secondReply.SetValue(makeBlockedReply());
+
+        for (const auto& write: writes) {
             UNIT_ASSERT_VALUES_EQUAL(
                 E_REJECTED,
-                GetResponse(pendingWrite).Error.GetCode());
+                write.GetValue(WaitTimeout).Error.GetCode());
         }
 
         // Barrier on the executor to make sure all callbacks have run.
@@ -1779,6 +2236,991 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         reconnectPending.SetValue(TStorageTransportMock::MakeConnectResult());
         DrainExecutor(executor);
         UNIT_ASSERT_VALUES_EQUAL(0, Service->BlockedGenerationCount);
+    }
+
+    // A PBuffer deactivates the connection when its interconnect session is
+    // lost, so the old token is rejected. An IC disconnect on a PBuffer must
+    // therefore trigger a fresh Connect, and the token from its result must
+    // replace the old one. The DDisk of the same host is not reconnected.
+    Y_UNIT_TEST_F(ShouldReconnectPBufferOnNodeDisconnect, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+
+        const auto& ddisks = transportPtr->GetDDiskIds();
+        const auto& pbuffers = transportPtr->GetPBufferIds();
+
+        const NDDisk::TConnectionToken firstToken{1, 11};
+        const NDDisk::TConnectionToken secondToken{2, 22};
+
+        auto firstConnect = transportPtr->SetPendingConnect(
+            EConnectionType::PBuffer,
+            pbuffers[0]);
+
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        WaitReady(executor, initialReady);
+
+        firstConnect.SetValue(MakeConnectResultWithToken(firstToken));
+        DrainExecutor(executor);
+
+        AssertConnectionToken(
+            executor,
+            dbg,
+            EConnectionType::PBuffer,
+            firstToken);
+
+        UNIT_ASSERT_VALUES_EQUAL(
+            1,
+            transportPtr
+                ->GetConnectCredentials(EConnectionType::PBuffer, pbuffers[0])
+                .size());
+        UNIT_ASSERT_VALUES_EQUAL(
+            1,
+            transportPtr
+                ->GetConnectCredentials(EConnectionType::DDisk, ddisks[0])
+                .size());
+
+        // Defer the reconnect of PBuffer[0].
+        auto secondConnect = transportPtr->SetPendingConnect(
+            EConnectionType::PBuffer,
+            pbuffers[0]);
+
+        transportPtr->FireDisconnect(
+            EConnectionType::PBuffer,
+            pbuffers[0],
+            pbuffers[0].NodeId);
+        // drain OnNodeDisconnected and queue reconnect
+        DrainExecutor(executor);
+        // drain reconnect
+        DrainExecutor(executor);
+
+        // A reconnect Connect was issued for PBuffer[0]; PBuffer has no
+        // session seq_no.
+        const auto credentials = transportPtr->GetConnectCredentials(
+            EConnectionType::PBuffer,
+            pbuffers[0]);
+        UNIT_ASSERT_VALUES_EQUAL(2, credentials.size());
+        UNIT_ASSERT_VALUES_EQUAL(0, credentials.back().DDiskSessionSeqNo);
+
+        // The DDisk of the same host keeps its session.
+        UNIT_ASSERT_VALUES_EQUAL(
+            1,
+            transportPtr
+                ->GetConnectCredentials(EConnectionType::DDisk, ddisks[0])
+                .size());
+        UNIT_ASSERT_VALUES_EQUAL(
+            1,
+            GetDDiskSessionSeqNo(executor, dbg, 0, WaitTimeout));
+
+        secondConnect.SetValue(MakeConnectResultWithToken(secondToken));
+        DrainExecutor(executor);
+
+        // Further PBuffer requests carry the token of the new connection.
+        AssertConnectionToken(
+            executor,
+            dbg,
+            EConnectionType::PBuffer,
+            secondToken);
+
+        UNIT_ASSERT_VALUES_EQUAL(0, Service->BlockedGenerationCount);
+    }
+
+    // The transport reports a disconnect for every completed connect attempt,
+    // failed ones included. After a failed connect and its successful retry,
+    // one IC disconnect resolves the disconnect futures of both attempts, and
+    // only the current attempt's may start a reconnect: two concurrent
+    // reconnects would resolve the same connect promise twice.
+    Y_UNIT_TEST_F(
+        ShouldReconnectOnceAfterFailedConnectAndDisconnect,
+        TDBGFixture)
+    {
+        for (const auto connectionType:
+             {EConnectionType::PBuffer, EConnectionType::DDisk})
+        {
+            auto executor = MakeExecutor();
+            auto transport = std::make_shared<TStorageTransportMock>();
+            auto* transportPtr = transport.get();
+
+            const auto hostId = connectionType == EConnectionType::DDisk
+                                    ? transportPtr->GetDDiskIds()[0]
+                                    : transportPtr->GetPBufferIds()[0];
+            const auto connectCount = [&]
+            {
+                return transportPtr
+                    ->GetConnectCredentials(connectionType, hostId)
+                    .size();
+            };
+
+            auto firstConnect =
+                transportPtr->SetPendingConnect(connectionType, hostId);
+
+            auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+            auto initialReady = RunAndGetInitialReady(dbg, false);
+            WaitReady(executor, initialReady);
+            UNIT_ASSERT_VALUES_EQUAL(1, connectCount());
+
+            // The first attempt fails and its retry succeeds.
+            auto secondConnect =
+                transportPtr->SetPendingConnect(connectionType, hostId);
+            firstConnect.SetValue(TStorageTransportMock::MakeConnectResult(
+                1,
+                NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR));
+            DrainExecutor(executor);
+            DrainExecutor(executor);
+            UNIT_ASSERT_VALUES_EQUAL(2, connectCount());
+            secondConnect.SetValue(TStorageTransportMock::MakeConnectResult());
+            DrainExecutor(executor);
+
+            // The disconnect resolves the disconnect futures of both attempts.
+            auto thirdConnect =
+                transportPtr->SetPendingConnect(connectionType, hostId);
+            transportPtr->FireDisconnect(connectionType, hostId, hostId.NodeId);
+            // drain OnNodeDisconnected and queue reconnect
+            DrainExecutor(executor);
+            // drain reconnect
+            DrainExecutor(executor);
+            UNIT_ASSERT_VALUES_EQUAL_C(
+                3,
+                connectCount(),
+                "a single reconnect is expected");
+
+            const NDDisk::TConnectionToken token{3, 33};
+            thirdConnect.SetValue(MakeConnectResultWithToken(token));
+            DrainExecutor(executor);
+            DrainExecutor(executor);
+            UNIT_ASSERT_VALUES_EQUAL(3, connectCount());
+
+            AssertConnectionToken(executor, dbg, connectionType, token);
+            UNIT_ASSERT_VALUES_EQUAL(0, Service->BlockedGenerationCount);
+        }
+    }
+
+    // The startup listing of a PBuffer disconnected while connecting fails and
+    // is asked again, and the PBuffer is listed once it is reconnected. An
+    // unreachable node ends every connect attempt this way.
+    Y_UNIT_TEST_F(ShouldRestorePBufferListedAfterReconnect, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+
+        const auto& pbuffers = transportPtr->GetPBufferIds();
+        const TPBufferKey key{.Generation = 1, .Lsn = 17};
+        transportPtr->ListResponsesByPBufferId[pbuffers[0]] =
+            MakeFuture(TStorageTransportMock::MakeListing({key}));
+
+        auto firstConnect = transportPtr->SetPendingConnect(
+            EConnectionType::PBuffer,
+            pbuffers[0]);
+
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        WaitReady(executor, initialReady);
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+
+        auto secondConnect = transportPtr->SetPendingConnect(
+            EConnectionType::PBuffer,
+            pbuffers[0]);
+        transportPtr->FireDisconnect(
+            EConnectionType::PBuffer,
+            pbuffers[0],
+            pbuffers[0].NodeId);
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(
+            2,
+            transportPtr
+                ->GetConnectCredentials(EConnectionType::PBuffer, pbuffers[0])
+                .size());
+        UNIT_ASSERT_C(
+            !restored.HasValue(),
+            "the restore must wait for the listing of every PBuffer");
+
+        secondConnect.SetValue(TStorageTransportMock::MakeConnectResult());
+        const auto response = WaitFuture(executor, restored, WaitTimeout);
+        UNIT_ASSERT_C(!HasError(response.Error), FormatError(response.Error));
+        UNIT_ASSERT_VALUES_EQUAL(1, response.Meta.size());
+        UNIT_ASSERT_VALUES_EQUAL(0, response.Meta[0].HostIndex);
+        UNIT_ASSERT_VALUES_EQUAL(key.Lsn, response.Meta[0].PBufferKey.Lsn);
+        Y_UNUSED(firstConnect);
+    }
+
+    // A listing lost with its connection fails, and the PBuffer is listed
+    // again over the re-established connection, with its token.
+    Y_UNIT_TEST_F(
+        ShouldListPBufferAgainOverReestablishedConnection,
+        TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+
+        const auto& pbuffers = transportPtr->GetPBufferIds();
+        const TPBufferKey key{.Generation = 1, .Lsn = 17};
+        auto lostListing = NewPromise<TListPersistentBufferResult>();
+        transportPtr->ListResponsesByPBufferId[pbuffers[0]] =
+            lostListing.GetFuture();
+
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        WaitReady(executor, initialReady);
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(
+            1,
+            CountListRequests(*transportPtr, pbuffers[0]));
+
+        auto reconnect = transportPtr->SetPendingConnect(
+            EConnectionType::PBuffer,
+            pbuffers[0]);
+        // As the transport does, the disconnect is reported before the
+        // requests of the lost session are rejected.
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                transportPtr->ListResponsesByPBufferId[pbuffers[0]] =
+                    MakeFuture(TStorageTransportMock::MakeListing({key}));
+                transportPtr->FireDisconnect(
+                    EConnectionType::PBuffer,
+                    pbuffers[0],
+                    pbuffers[0].NodeId);
+                TListPersistentBufferResult rejected;
+                rejected.SetStatus(
+                    NKikimrBlobStorage::NDDisk::TReplyStatus::OUTDATED);
+                lostListing.SetValue(std::move(rejected));
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(
+            2,
+            transportPtr
+                ->GetConnectCredentials(EConnectionType::PBuffer, pbuffers[0])
+                .size());
+        // The listing is asked again and waits for the reconnect.
+        UNIT_ASSERT_VALUES_EQUAL(
+            1,
+            CountListRequests(*transportPtr, pbuffers[0]));
+        UNIT_ASSERT(!restored.HasValue());
+
+        const NDDisk::TConnectionToken token{2, 22};
+        reconnect.SetValue(MakeConnectResultWithToken(token));
+
+        const auto response = WaitFuture(executor, restored, WaitTimeout);
+        UNIT_ASSERT_C(!HasError(response.Error), FormatError(response.Error));
+        UNIT_ASSERT_VALUES_EQUAL(1, response.Meta.size());
+        UNIT_ASSERT_VALUES_EQUAL(0, response.Meta[0].HostIndex);
+        UNIT_ASSERT_VALUES_EQUAL(key.Lsn, response.Meta[0].PBufferKey.Lsn);
+        UNIT_ASSERT_VALUES_EQUAL(
+            2,
+            CountListRequests(*transportPtr, pbuffers[0]));
+        AssertLastListRequestToken(*transportPtr, pbuffers[0], token);
+    }
+
+    // A host removed while the listing waits for its PBuffer connect fails its
+    // listing and is not listed again: the restore is published without it,
+    // and the late connect result is ignored.
+    Y_UNIT_TEST_F(ShouldRestoreWithoutHostRemovedWhileConnecting, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+
+        const auto& pbuffers = transportPtr->GetPBufferIds();
+        const TPBufferKey key{.Generation = 1, .Lsn = 17};
+        transportPtr->ListResponsesByPBufferId[pbuffers[1]] =
+            MakeFuture(TStorageTransportMock::MakeListing({key}));
+
+        auto firstConnect = transportPtr->SetPendingConnect(
+            EConnectionType::PBuffer,
+            pbuffers[0]);
+
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        WaitReady(executor, initialReady);
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!restored.HasValue());
+
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                dbg->OnRemoveHostSucceeded(0, 1);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+
+        const auto response = WaitFuture(executor, restored, WaitTimeout);
+        UNIT_ASSERT_C(!HasError(response.Error), FormatError(response.Error));
+        UNIT_ASSERT_VALUES_EQUAL(1, response.Meta.size());
+        UNIT_ASSERT_VALUES_EQUAL(1, response.Meta[0].HostIndex);
+        UNIT_ASSERT_VALUES_EQUAL(
+            0,
+            CountListRequests(*transportPtr, pbuffers[0]));
+
+        firstConnect.SetValue(TStorageTransportMock::MakeConnectResult());
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+    }
+
+    // A host removed while the listing waits for an earlier host fails its
+    // listing when its turn comes and is not listed again.
+    Y_UNIT_TEST_F(ShouldSkipHostRemovedDuringPBufferListing, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+
+        const auto& pbuffers = transportPtr->GetPBufferIds();
+        const THostIndex removed = pbuffers.size() - 1;
+        const TPBufferKey key{.Generation = 1, .Lsn = 17};
+        transportPtr->ListResponsesByPBufferId[pbuffers[0]] =
+            MakeFuture(TStorageTransportMock::MakeListing({key}));
+
+        auto firstConnect = transportPtr->SetPendingConnect(
+            EConnectionType::PBuffer,
+            pbuffers[0]);
+
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        WaitReady(executor, initialReady);
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+
+        RunOnExecutor(
+            executor,
+            [dbg, removed]
+            {
+                dbg->OnRemoveHostSucceeded(removed, 1);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        firstConnect.SetValue(TStorageTransportMock::MakeConnectResult());
+
+        const auto response = WaitFuture(executor, restored, WaitTimeout);
+        UNIT_ASSERT_C(!HasError(response.Error), FormatError(response.Error));
+        UNIT_ASSERT_VALUES_EQUAL(1, response.Meta.size());
+        UNIT_ASSERT_VALUES_EQUAL(0, response.Meta[0].HostIndex);
+        UNIT_ASSERT_VALUES_EQUAL(
+            0,
+            CountListRequests(*transportPtr, pbuffers[removed]));
+    }
+
+    // A host removed after its PBuffer connect succeeded, but before the
+    // listing waiting for that connect resumes, is not listed: the removal
+    // leaves the successful connect in place.
+    Y_UNIT_TEST_F(ShouldNotListHostRemovedAfterItsConnect, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+
+        const auto& pbuffers = transportPtr->GetPBufferIds();
+        const TPBufferKey key{.Generation = 1, .Lsn = 17};
+        transportPtr->ListResponsesByPBufferId[pbuffers[0]] =
+            MakeFuture(TStorageTransportMock::MakeListing({key}));
+        transportPtr->ListResponsesByPBufferId[pbuffers[1]] =
+            MakeFuture(TStorageTransportMock::MakeListing({key}));
+
+        auto firstConnect = transportPtr->SetPendingConnect(
+            EConnectionType::PBuffer,
+            pbuffers[0]);
+
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        WaitReady(executor, initialReady);
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!restored.HasValue());
+
+        // The connect result is handled first and wakes the listing up, and
+        // the removal is handled before the listing resumes.
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                firstConnect.SetValue(
+                    TStorageTransportMock::MakeConnectResult());
+                auto removeHost = [dbg]
+                {
+                    dbg->OnRemoveHostSucceeded(0, 1);
+                };
+                executor->ExecuteSimple(std::move(removeHost));
+                return true;
+            })
+            .GetValue(WaitTimeout);
+
+        const auto response = WaitFuture(executor, restored, WaitTimeout);
+        UNIT_ASSERT_C(!HasError(response.Error), FormatError(response.Error));
+        UNIT_ASSERT_VALUES_EQUAL(1, response.Meta.size());
+        UNIT_ASSERT_VALUES_EQUAL(1, response.Meta[0].HostIndex);
+        UNIT_ASSERT_VALUES_EQUAL(
+            0,
+            CountListRequests(*transportPtr, pbuffers[0]));
+    }
+
+    // A host removed while its listing is in flight is not restored from,
+    // though its listing succeeds.
+    Y_UNIT_TEST_F(ShouldNotRestoreFromHostRemovedDuringItsListing, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+
+        const auto& pbuffers = transportPtr->GetPBufferIds();
+        const TPBufferKey key{.Generation = 1, .Lsn = 17};
+        auto listing =
+            NewPromise<TStorageTransportMock::TEvListPersistentBufferResult>();
+        transportPtr->ListResponsesByPBufferId[pbuffers[0]] =
+            listing.GetFuture();
+        transportPtr->ListResponsesByPBufferId[pbuffers[1]] =
+            MakeFuture(TStorageTransportMock::MakeListing({key}));
+
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        WaitReady(executor, initialReady);
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(
+            1,
+            CountListRequests(*transportPtr, pbuffers[0]));
+        UNIT_ASSERT(!restored.HasValue());
+
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                dbg->OnRemoveHostSucceeded(0, 1);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        listing.SetValue(TStorageTransportMock::MakeListing({key}));
+
+        const auto response = WaitFuture(executor, restored, WaitTimeout);
+        UNIT_ASSERT_C(!HasError(response.Error), FormatError(response.Error));
+        UNIT_ASSERT_VALUES_EQUAL(1, response.Meta.size());
+        UNIT_ASSERT_VALUES_EQUAL(1, response.Meta[0].HostIndex);
+    }
+
+    // A blocked generation stops all reconnects, so the waiters of pending
+    // connects, like the startup listing, are released.
+    Y_UNIT_TEST_F(ShouldReleaseConnectWaitersOnBlockedGeneration, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+
+        const auto& ddisks = transportPtr->GetDDiskIds();
+        const auto& pbuffers = transportPtr->GetPBufferIds();
+        auto pendingDDisk1 =
+            transportPtr->SetPendingConnect(EConnectionType::DDisk, ddisks[1]);
+        auto pendingPBuffer0 = transportPtr->SetPendingConnect(
+            EConnectionType::PBuffer,
+            pbuffers[0]);
+
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        WaitReady(executor, initialReady);
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!restored.HasValue());
+
+        pendingDDisk1.SetValue(TStorageTransportMock::MakeConnectResult(
+            1,
+            NKikimrBlobStorage::NDDisk::TReplyStatus::BLOCKED));
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(1, Service->BlockedGenerationCount);
+
+        const auto pbufferConnect = GetConnectFuture(
+            executor,
+            dbg,
+            EConnectionType::PBuffer,
+            0,
+            WaitTimeout);
+        UNIT_ASSERT(pbufferConnect.HasValue());
+        UNIT_ASSERT(HasError(pbufferConnect.GetValue()));
+        // The restore of a stale generation is not published.
+        UNIT_ASSERT(!restored.HasValue());
+
+        // The result of the abandoned connect is ignored.
+        pendingPBuffer0.SetValue(TStorageTransportMock::MakeConnectResult());
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+    }
+
+    // A host removed while its PBuffer was connecting is not a connected
+    // PBuffer for the initial quorum.
+    Y_UNIT_TEST_F(ShouldNotCountRemovedHostInPBufferQuorum, TDBGFixture)
+    {
+        constexpr ui32 hostCount = DirectBlockGroupHostCount + 1;
+
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+        const auto ddisks = MakeDDiskIds(100, hostCount);
+        const auto pbuffers = MakeDDiskIds(200, hostCount);
+
+        // Two PBuffers connect at once, one short of the quorum.
+        TVector<TStorageTransportMock::TConnectPromise> pendingPBuffers;
+        for (ui32 host = 0; host + 2 < hostCount; ++host) {
+            pendingPBuffers.push_back(transportPtr->SetPendingConnect(
+                EConnectionType::PBuffer,
+                pbuffers[host]));
+        }
+        auto pendingDDisk =
+            transportPtr->SetPendingConnect(EConnectionType::DDisk, ddisks[1]);
+
+        auto dbg = MakeDirectBlockGroup(executor, transport, ddisks, pbuffers);
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!initialReady.HasValue());
+
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                dbg->OnRemoveHostSucceeded(0, 1);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        // A successful connect makes the group check its quorums again.
+        pendingDDisk.SetValue(TStorageTransportMock::MakeConnectResult());
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!initialReady.HasValue());
+
+        pendingPBuffers[1].SetValue(TStorageTransportMock::MakeConnectResult());
+        WaitReady(executor, initialReady);
+    }
+
+    // A host removed after its PBuffer connected is no longer a quorum member.
+    Y_UNIT_TEST_F(
+        ShouldNotCountHostRemovedAfterConnectInPBufferQuorum,
+        TDBGFixture)
+    {
+        constexpr ui32 hostCount = DirectBlockGroupHostCount + 1;
+
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+        const auto ddisks = MakeDDiskIds(100, hostCount);
+        const auto pbuffers = MakeDDiskIds(200, hostCount);
+
+        // PBuffers 0, 4 and 5 connect at once and make the quorum; DDisks 4
+        // and 5 lock, one short of the quorum.
+        TVector<TStorageTransportMock::TConnectPromise> pendingDDisks;
+        TVector<TStorageTransportMock::TConnectPromise> pendingPBuffers;
+        for (ui32 host = 0; host + 2 < hostCount; ++host) {
+            pendingDDisks.push_back(transportPtr->SetPendingConnect(
+                EConnectionType::DDisk,
+                ddisks[host]));
+            if (host != 0) {
+                pendingPBuffers.push_back(transportPtr->SetPendingConnect(
+                    EConnectionType::PBuffer,
+                    pbuffers[host]));
+            }
+        }
+
+        auto dbg = MakeDirectBlockGroup(executor, transport, ddisks, pbuffers);
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!initialReady.HasValue());
+
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                dbg->OnRemoveHostSucceeded(0, 1);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        // DDisk 1 completes the locked quorum, but only two live PBuffers are
+        // connected.
+        pendingDDisks[1].SetValue(TStorageTransportMock::MakeConnectResult());
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!initialReady.HasValue());
+
+        // PBuffer 1.
+        pendingPBuffers[0].SetValue(TStorageTransportMock::MakeConnectResult());
+        WaitReady(executor, initialReady);
+    }
+
+    // A host removed after its DDisk locked is no longer a quorum member.
+    Y_UNIT_TEST_F(ShouldNotCountHostRemovedAfterLockInLockedQuorum, TDBGFixture)
+    {
+        constexpr ui32 hostCount = DirectBlockGroupHostCount + 1;
+
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+        const auto ddisks = MakeDDiskIds(100, hostCount);
+        const auto pbuffers = MakeDDiskIds(200, hostCount);
+
+        // DDisks 0, 4 and 5 lock at once and make the quorum; PBuffers 4 and
+        // 5 connect, one short of the quorum.
+        TVector<TStorageTransportMock::TConnectPromise> pendingDDisks;
+        TVector<TStorageTransportMock::TConnectPromise> pendingPBuffers;
+        for (ui32 host = 0; host + 2 < hostCount; ++host) {
+            if (host != 0) {
+                pendingDDisks.push_back(transportPtr->SetPendingConnect(
+                    EConnectionType::DDisk,
+                    ddisks[host]));
+            }
+            pendingPBuffers.push_back(transportPtr->SetPendingConnect(
+                EConnectionType::PBuffer,
+                pbuffers[host]));
+        }
+
+        auto dbg = MakeDirectBlockGroup(executor, transport, ddisks, pbuffers);
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!initialReady.HasValue());
+
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                dbg->OnRemoveHostSucceeded(0, 1);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        // PBuffer 1 completes the PBuffer quorum, but only two live DDisks are
+        // locked.
+        pendingPBuffers[1].SetValue(TStorageTransportMock::MakeConnectResult());
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!initialReady.HasValue());
+
+        // DDisk 1.
+        pendingDDisks[0].SetValue(TStorageTransportMock::MakeConnectResult());
+        WaitReady(executor, initialReady);
+    }
+
+    // A reconnect scheduled before another host reports a blocked generation
+    // must not connect the stale generation again.
+    Y_UNIT_TEST_F(ShouldNotRunScheduledReconnectAfterBlocked, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+
+        const auto& ddisks = transportPtr->GetDDiskIds();
+        const auto& pbuffers = transportPtr->GetPBufferIds();
+        const auto connectCount = [&]
+        {
+            return transportPtr
+                ->GetConnectCredentials(EConnectionType::PBuffer, pbuffers[0])
+                .size();
+        };
+
+        auto pendingDDisk1 =
+            transportPtr->SetPendingConnect(EConnectionType::DDisk, ddisks[1]);
+
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        WaitReady(executor, initialReady);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(1, connectCount());
+
+        // The disconnect handler is queued first, then the BLOCKED connect
+        // result, and only then the reconnect that the handler schedules.
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                transportPtr->FireDisconnect(
+                    EConnectionType::PBuffer,
+                    pbuffers[0],
+                    pbuffers[0].NodeId);
+                pendingDDisk1.SetValue(TStorageTransportMock::MakeConnectResult(
+                    1,
+                    NKikimrBlobStorage::NDDisk::TReplyStatus::BLOCKED));
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+
+        UNIT_ASSERT_VALUES_EQUAL(1, Service->BlockedGenerationCount);
+        UNIT_ASSERT_VALUES_EQUAL(1, connectCount());
+    }
+
+    // A disconnect handled after the connect succeeded, but before the listing
+    // waiting for that connect resumes, resets the connection without failing
+    // the waited future. The listing must not go out over the token of the
+    // reset connection: it fails and is asked again over the re-established
+    // connection.
+    Y_UNIT_TEST_F(
+        ShouldNotListPBufferOverConnectionResetDuringWait,
+        TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+
+        const auto& pbuffers = transportPtr->GetPBufferIds();
+        const TPBufferKey key{.Generation = 1, .Lsn = 17};
+        transportPtr->ListResponsesByPBufferId[pbuffers[0]] =
+            MakeFuture(TStorageTransportMock::MakeListing({key}));
+
+        auto firstConnect = transportPtr->SetPendingConnect(
+            EConnectionType::PBuffer,
+            pbuffers[0]);
+
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        WaitReady(executor, initialReady);
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(
+            0,
+            CountListRequests(*transportPtr, pbuffers[0]));
+
+        auto reconnect = transportPtr->SetPendingConnect(
+            EConnectionType::PBuffer,
+            pbuffers[0]);
+        // The connect result is handled first and wakes the listing up, and
+        // the disconnect is handled before the listing resumes.
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                firstConnect.SetValue(MakeConnectResultWithToken(
+                    NDDisk::TConnectionToken{1, 11}));
+                transportPtr->FireDisconnect(
+                    EConnectionType::PBuffer,
+                    pbuffers[0],
+                    pbuffers[0].NodeId);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(
+            2,
+            transportPtr
+                ->GetConnectCredentials(EConnectionType::PBuffer, pbuffers[0])
+                .size());
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            0,
+            CountListRequests(*transportPtr, pbuffers[0]),
+            "the token of the reset connection must not be used");
+        UNIT_ASSERT(!restored.HasValue());
+
+        const NDDisk::TConnectionToken token{2, 22};
+        reconnect.SetValue(MakeConnectResultWithToken(token));
+
+        const auto response = WaitFuture(executor, restored, WaitTimeout);
+        UNIT_ASSERT_C(!HasError(response.Error), FormatError(response.Error));
+        UNIT_ASSERT_VALUES_EQUAL(1, response.Meta.size());
+        UNIT_ASSERT_VALUES_EQUAL(0, response.Meta[0].HostIndex);
+        UNIT_ASSERT_VALUES_EQUAL(key.Lsn, response.Meta[0].PBufferKey.Lsn);
+        UNIT_ASSERT_VALUES_EQUAL(
+            1,
+            CountListRequests(*transportPtr, pbuffers[0]));
+        AssertLastListRequestToken(*transportPtr, pbuffers[0], token);
+    }
+
+    // A connect result of an attempt already superseded by a reconnect must
+    // not resolve the promise of the reconnect: resolving it twice terminates.
+    // The interconnect transport drops the result of a connect pending at a
+    // node disconnect, but the group does not rely on that.
+    Y_UNIT_TEST_F(ShouldIgnoreConnectResultOfSupersededAttempt, TDBGFixture)
+    {
+        for (const auto connectionType:
+             {EConnectionType::PBuffer, EConnectionType::DDisk})
+        {
+            auto executor = MakeExecutor();
+            auto transport = std::make_shared<TStorageTransportMock>();
+            auto* transportPtr = transport.get();
+
+            const auto hostId = connectionType == EConnectionType::DDisk
+                                    ? transportPtr->GetDDiskIds()[0]
+                                    : transportPtr->GetPBufferIds()[0];
+            const auto connectCount = [&]
+            {
+                return transportPtr
+                    ->GetConnectCredentials(connectionType, hostId)
+                    .size();
+            };
+
+            auto firstConnect =
+                transportPtr->SetPendingConnect(connectionType, hostId);
+
+            auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+            auto initialReady = RunAndGetInitialReady(dbg, false);
+            WaitReady(executor, initialReady);
+            UNIT_ASSERT_VALUES_EQUAL(1, connectCount());
+
+            auto secondConnect =
+                transportPtr->SetPendingConnect(connectionType, hostId);
+            transportPtr->FireDisconnect(connectionType, hostId, hostId.NodeId);
+            firstConnect.SetValue(
+                MakeConnectResultWithToken(NDDisk::TConnectionToken{1, 11}));
+            // drain OnNodeDisconnected, the superseded result and the
+            // reconnect
+            DrainExecutor(executor);
+            DrainExecutor(executor);
+            UNIT_ASSERT_VALUES_EQUAL(2, connectCount());
+
+            const NDDisk::TConnectionToken token{2, 22};
+            secondConnect.SetValue(MakeConnectResultWithToken(token));
+            DrainExecutor(executor);
+
+            AssertConnectionToken(executor, dbg, connectionType, token);
+            UNIT_ASSERT_VALUES_EQUAL(0, Service->BlockedGenerationCount);
+        }
+    }
+
+    // A host removed while its reconnect waits for the backoff delay must not
+    // be connected again.
+    Y_UNIT_TEST_F(ShouldNotReconnectRemovedHost, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+
+        const auto& pbuffers = transportPtr->GetPBufferIds();
+        const THostIndex host = pbuffers.size() - 1;
+        const auto connectCount = [&]
+        {
+            return transportPtr
+                ->GetConnectCredentials(
+                    EConnectionType::PBuffer,
+                    pbuffers[host])
+                .size();
+        };
+
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        WaitReady(executor, initialReady);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(1, connectCount());
+
+        // The disconnect handler is queued first, then the removal, and only
+        // then the reconnect that the handler schedules.
+        RunOnExecutor(
+            executor,
+            [transportPtr, executor, dbg, &pbuffers, host]
+            {
+                transportPtr->FireDisconnect(
+                    EConnectionType::PBuffer,
+                    pbuffers[host],
+                    pbuffers[host].NodeId);
+                executor->ExecuteSimple(
+                    [dbg, host] { dbg->OnRemoveHostSucceeded(host, 1); });
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+
+        UNIT_ASSERT_VALUES_EQUAL(1, connectCount());
+    }
+
+    // Nothing reconnects a removed host, so the waiters of its pending
+    // connects are released with an error.
+    Y_UNIT_TEST_F(ShouldReleaseConnectWaitersOfRemovedHost, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+
+        const auto& ddisks = transportPtr->GetDDiskIds();
+        const auto& pbuffers = transportPtr->GetPBufferIds();
+        const THostIndex host = pbuffers.size() - 1;
+
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        WaitReady(executor, initialReady);
+        DrainExecutor(executor);
+
+        // Both connections of the host are lost and their reconnects hang.
+        auto ddiskReconnect = transportPtr->SetPendingConnect(
+            EConnectionType::DDisk,
+            ddisks[host]);
+        auto pbufferReconnect = transportPtr->SetPendingConnect(
+            EConnectionType::PBuffer,
+            pbuffers[host]);
+        // Both are fired on the executor: the reconnects they start use the
+        // transport mock too.
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                transportPtr->FireDisconnect(
+                    EConnectionType::DDisk,
+                    ddisks[host],
+                    ddisks[host].NodeId);
+                transportPtr->FireDisconnect(
+                    EConnectionType::PBuffer,
+                    pbuffers[host],
+                    pbuffers[host].NodeId);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+        const EConnectionType types[] = {
+            EConnectionType::DDisk,
+            EConnectionType::PBuffer};
+        for (const auto type: types) {
+            UNIT_ASSERT(
+                !GetConnectFuture(executor, dbg, type, host, WaitTimeout)
+                     .HasValue());
+        }
+
+        RunOnExecutor(
+            executor,
+            [dbg, host]
+            {
+                dbg->OnRemoveHostSucceeded(host, 1);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+
+        for (const auto type: types) {
+            const auto connect =
+                GetConnectFuture(executor, dbg, type, host, WaitTimeout);
+            UNIT_ASSERT(connect.HasValue());
+            UNIT_ASSERT(HasError(connect.GetValue()));
+        }
+
+        // The results of the abandoned connects are ignored.
+        ddiskReconnect.SetValue(TStorageTransportMock::MakeConnectResult());
+        pbufferReconnect.SetValue(TStorageTransportMock::MakeConnectResult());
+        DrainExecutor(executor);
+        DrainExecutor(executor);
     }
 
     // Startup must not fail permanently on a non-BLOCKED connect
@@ -2062,6 +3504,15 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         auto initialReady = RunAndGetInitialReady(dbg);
         WaitReady(executor, initialReady);
 
+        // A host is removed only after the PBuffer restore is published.
+        WaitFuture(
+            executor,
+            RunOnExecutor(
+                executor,
+                [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                .GetValue(WaitTimeout),
+            WaitTimeout);
+
         auto config = TVChunkConfig::MakeDefault(
             100,
             grownHostCount,
@@ -2120,6 +3571,15 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
         auto initialReady = RunAndGetInitialReady(dbg);
         WaitReady(executor, initialReady);
+
+        // A host is removed only after the PBuffer restore is published.
+        WaitFuture(
+            executor,
+            RunOnExecutor(
+                executor,
+                [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                .GetValue(WaitTimeout),
+            WaitTimeout);
 
         auto config =
             TVChunkConfig::MakeDefault(0, grownHostCount, DefaultPrimaryCount);

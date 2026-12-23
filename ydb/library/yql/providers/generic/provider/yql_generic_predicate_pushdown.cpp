@@ -2,6 +2,7 @@
 
 #include <ydb/core/fq/libs/common/util.h>
 
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/library/yql/providers/common/pushdown/collection.h>
 #include <ydb/library/yql/providers/generic/connector/api/service/protos/connector.pb.h>
 
@@ -17,7 +18,6 @@ namespace NYql {
 using namespace NNodes;
 using namespace NConnector::NApi;
 
-TString FormatColumn(const TString& value);
 TString FormatType(const Ydb::Type& type);
 TString FormatTypedValue(const Ydb::TypedValue& typedValue);
 TString FormatValue(const Ydb::Value& value);
@@ -715,13 +715,9 @@ bool SerializePredicate(const TExprBase& predicate, TPredicate* proto, TSerializ
 }
 }   // namespace
 
-TString FormatColumn(const TString& value) {
-    return NFq::EncloseAndEscapeString(value, '`');
-}
-
 TString FormatStructMember(const TExpression::TStructMember& structMember) {
     return TStringBuilder() << '(' << FormatExpression(structMember.operand()) << ')' << "."
-                            << NFq::EncloseAndEscapeString(structMember.field(), '`');
+                            << NKikimr::QuoteYqlIdentifier(structMember.field());
 }
 
 TString FormatTupleNth(const TExpression::TTupleNth& tupleNth) {
@@ -952,7 +948,7 @@ TString FormatExpression(const TExpression& expression) {
         case TExpression::PAYLOAD_NOT_SET:
             return {};
         case TExpression::kColumn:
-            return FormatColumn(expression.column());
+            return NKikimr::QuoteYqlIdentifier(expression.column());
         case TExpression::kTypedValue:
             return FormatTypedValue(expression.typed_value());
         case TExpression::kArithmeticalExpression:

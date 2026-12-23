@@ -2,6 +2,7 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/formats/arrow/serializer/native.h>
+#include <ydb/core/kqp/ut/common/columnshard.h>
 #include <ydb/core/kqp/ut/common/olap_indexes_enums.h>
 #include <ydb/core/kqp/ut/olap/combinatory/variator.h>
 #include <ydb/core/kqp/ut/olap/helpers/local.h>
@@ -791,7 +792,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
             FROM AS_TABLE($data2);
         )");
 
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/olap_indexes_applied_test");
 
         struct TQueryResult {
             ui64 CountResult;
@@ -965,7 +966,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
             Unwrap(DateTime::FromSeconds(CAST(item AS Uint32))) as `value_ts`
             FROM AS_TABLE($data1);
         )");
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/minmax_test_appropriate_storage_location");
 
 
         using TQueryResult = TVector<TString>;
@@ -1089,7 +1090,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
             UPSERT INTO `/Root/minmax_nulls` (`key`, `null_value`)
             SELECT CAST(item AS Int32) AS `key`, CAST(Null AS String?) AS `null_value` FROM AS_TABLE($data2);
         )");
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/minmax_nulls");
 
         auto init_approved = csController->GetIndexesApprovedOnSelect().Val();
 
@@ -1272,7 +1273,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
             UPSERT INTO `/Root/olapStringNgram` (`key`, `value`)
             SELECT CAST(item AS Int32) AS `key`, "value_" || CAST(item AS String) AS `value` FROM AS_TABLE($rows);
         )");
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/olapStringNgram");
 
         // Correctness: the LIKE select returns the expected row.
         CompareYson(R"([["value_1234567"]])",
@@ -2335,7 +2336,7 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             CompareYson(result, R"([[20000u;]])");
         }
 
-        YDB_LOG_VERIFY(updatesCount + 6 ==
+        YDB_LOG_VERIFY(updatesCount + 3 ==
             (ui64)csController->GetActualizationRefreshSchemeCount().Val(),
             {"updates", updatesCount},
             {"count", csController->GetActualizationRefreshSchemeCount().Val()});
@@ -2866,21 +2867,15 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
         }
     };
 
-    Y_UNIT_TEST(IndexesInBS, EUseQueryService) {
-        const bool UseQueryService = (Arg<0>() == EUseQueryService::QueryService);
-        Y_UNUSED(UseQueryService);
+    Y_UNIT_TEST(IndexesInBS) {
         TTestIndexesScenario().SetStorageId("__DEFAULT").Initialize().ExecuteSkipIndexesScenario();
     }
 
-    Y_UNIT_TEST(IndexesInLocalMetadata, EUseQueryService) {
-        const bool UseQueryService = (Arg<0>() == EUseQueryService::QueryService);
-        Y_UNUSED(UseQueryService);
+    Y_UNIT_TEST(IndexesInLocalMetadata) {
         TTestIndexesScenario().SetStorageId("__LOCAL_METADATA").Initialize().ExecuteSkipIndexesScenario();
     }
 
-    Y_UNIT_TEST(CheckCompactionFailingOnIndexes, EUseQueryService) {
-        const bool UseQueryService = (Arg<0>() == EUseQueryService::QueryService);
-        Y_UNUSED(UseQueryService);
+    Y_UNIT_TEST(CheckCompactionFailingOnIndexes) {
         TTestIndexesScenario().SetStorageId("__DEFAULT").Initialize().ExecuteAddColumnWithIndexesScenario();
     }
 
@@ -3352,7 +3347,7 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             )", NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/indexTypesTable");
         ExecQuery(kikimr, UseQueryService, R"(
             ALTER OBJECT `/Root/indexTypesTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);
         )");
@@ -3458,7 +3453,7 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
 
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/bloomEqualTypesTable");
         ExecQuery(kikimr, UseQueryService, R"(
             ALTER OBJECT `/Root/bloomEqualTypesTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);
         )");
@@ -3568,7 +3563,7 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
 
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/bloomEqualTypesTable");
         ExecQuery(kikimr, UseQueryService, R"(
             ALTER OBJECT `/Root/bloomEqualTypesTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);
         )");
@@ -4413,6 +4408,110 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
         UNIT_ASSERT_VALUES_EQUAL(disabledLike, 0);
         UNIT_ASSERT_VALUES_EQUAL(disabledIlike, 0);
         UNIT_ASSERT_VALUES_EQUAL(disabledSecond, 0);
+    }
+
+    static void AssertMinMaxIndexQueryWithNulls(const TString& query, const TString& expected, const bool expectIndexSkip) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+        TKikimrRunner kikimr(settings);
+        auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+
+        ExecQuery(kikimr, true, R"(
+            CREATE TABLE `/Root/minMaxNullUnderNot` (
+                key Int32 NOT NULL,
+                a Int32,
+                b Int32 NOT NULL,
+                PRIMARY KEY (key),
+                INDEX a_mm LOCAL USING min_max ON (a)
+            ) PARTITION BY HASH (key) WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )");
+        ExecQuery(kikimr, true, R"(
+            ALTER OBJECT `/Root/minMaxNullUnderNot` (TYPE TABLE) SET
+                (ACTION=UPSERT_OPTIONS, `INSERT_OPTIONS.BUILD_INDEXES_ENABLED`=`true`);
+        )");
+        ExecQuery(kikimr, true, R"(
+            REPLACE INTO `/Root/minMaxNullUnderNot` (key, a, b) VALUES
+                (1, CAST(NULL AS Int32?), 0), (2, 1, 0), (3, 1, 7);
+        )");
+
+        const intptr_t skipBefore = csController->GetIndexesSkippingOnSelect().Val();
+        auto result = kikimr.GetQueryClient().ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson(FormatResultSetYson(result.GetResultSet(0)), expected);
+        UNIT_ASSERT_VALUES_EQUAL_C(csController->GetIndexesSkippingOnSelect().Val() > skipBefore, expectIndexSkip, query);
+    }
+
+    Y_UNIT_TEST(MinMaxIndexRejectsMissingValue) {
+        AssertMinMaxIndexQueryWithNulls(R"(
+            SELECT COUNT(*) FROM `/Root/minMaxNullUnderNot` WHERE a = 5;
+        )", "[[0u]]", true);
+    }
+
+    Y_UNIT_TEST(MinMaxIndexPreservesNullUnderNotOr) {
+        AssertMinMaxIndexQueryWithNulls(R"(
+            SELECT key FROM `/Root/minMaxNullUnderNot`
+            WHERE NOT (a = 5 OR b = 7) ORDER BY key;
+        )", "[[2]]", false);
+    }
+
+    Y_UNIT_TEST(MinMaxIndexUnderNotCoalesceFalse) {
+        AssertMinMaxIndexQueryWithNulls(R"(
+            SELECT key FROM `/Root/minMaxNullUnderNot`
+            WHERE NOT COALESCE(a = 5, false) ORDER BY key;
+        )", "[[1];[2];[3]]", true);
+    }
+
+    Y_UNIT_TEST(MinMaxIndexUnderNotCoalesceFalseAnd) {
+        AssertMinMaxIndexQueryWithNulls(R"(
+            SELECT key FROM `/Root/minMaxNullUnderNot`
+            WHERE NOT (COALESCE(a = 5, false) AND b = 0) ORDER BY key;
+        )", "[[1];[2];[3]]", true);
+    }
+
+    Y_UNIT_TEST(MinMaxIndexUnderNotCoalesceFalseAndWithNullComparison) {
+        AssertMinMaxIndexQueryWithNulls(R"(
+            SELECT key FROM `/Root/minMaxNullUnderNot`
+            WHERE NOT (COALESCE(a = 1, false) AND b = 0) ORDER BY key;
+        )", "[[1];[3]]", false);
+    }
+
+    Y_UNIT_TEST(MinMaxIndexUnderCoalesceFalseOr) {
+        AssertMinMaxIndexQueryWithNulls(R"(
+            SELECT key FROM `/Root/minMaxNullUnderNot`
+            WHERE COALESCE(a = 5, false) OR b = 7 ORDER BY key;
+        )", "[[3]]", true);
+    }
+
+    Y_UNIT_TEST(MinMaxIndexUnderNotAndNotNull) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+        TKikimrRunner kikimr(settings);
+        auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+
+        ExecQuery(kikimr, true, R"(
+            CREATE TABLE `/Root/minMaxNotNullUnderNot` (
+                key Int32 NOT NULL,
+                a Int32 NOT NULL,
+                payload String NOT NULL,
+                PRIMARY KEY (key),
+                INDEX a_mm LOCAL USING min_max ON (a)
+            ) PARTITION BY HASH (key) WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )");
+        ExecQuery(kikimr, true, R"(
+            ALTER OBJECT `/Root/minMaxNotNullUnderNot` (TYPE TABLE) SET
+                (ACTION=UPSERT_OPTIONS, `INSERT_OPTIONS.BUILD_INDEXES_ENABLED`=`true`);
+        )");
+        ExecQuery(kikimr, true, R"(
+            REPLACE INTO `/Root/minMaxNotNullUnderNot` (key, a, payload) VALUES
+                (1, 1, "x"), (2, 4, "x");
+        )");
+
+        const intptr_t skipBefore = csController->GetIndexesSkippingOnSelect().Val();
+        auto result = kikimr.GetQueryClient().ExecuteQuery(R"(
+            SELECT key FROM `/Root/minMaxNotNullUnderNot`
+            WHERE NOT (a = 5 AND payload = "x") ORDER BY key;
+        )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson(FormatResultSetYson(result.GetResultSet(0)), "[[1];[2]]");
+        UNIT_ASSERT(csController->GetIndexesSkippingOnSelect().Val() > skipBefore);
     }
 }
 

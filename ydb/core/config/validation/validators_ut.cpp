@@ -461,6 +461,61 @@ Y_UNIT_TEST_SUITE(StateStorageConfigValidation) {
         UNIT_ASSERT(res.empty());
     }
 
+    Y_UNIT_TEST(RejectNestedRingIndexPolicyBeforeBootstrapAndAllowItsRemoval) {
+        NKikimrConfig::TAppConfig app;
+        app.MutableSelfManagementConfig()->SetEnabled(true);
+        auto* domains = app.MutableDomainsConfig();
+        auto* legacy = domains->AddStateStorage();
+        auto* explicitBoard = domains->MutableExplicitStateStorageBoardConfig();
+        for (auto* config : {legacy, explicitBoard}) {
+            FillRing(config == legacy ? config->MutableRing() : config->AddRingGroups());
+            auto valid = *config;
+            auto* group = config->HasRing() ? config->MutableRing() : config->MutableRingGroups(0);
+            group->MutableRing(0)->SetUseRingIndexForNodeSelection(true);
+
+            std::vector<TString> errors;
+            UNIT_ASSERT_EQUAL(ValidateStateStorageConfig(app, errors), EValidationResult::Error);
+            UNIT_ASSERT_STRING_CONTAINS(errors.at(0), "must be set on the ring group");
+            UNIT_ASSERT(!ValidateStateStorageConfig("Board", valid, *config).empty());
+            UNIT_ASSERT(ValidateStateStorageConfig("Board", *config, valid).empty());
+            config->Swap(&valid);
+        }
+    }
+
+    Y_UNIT_TEST(BootstrapLayoutAcceptsPersistedRingIndexMigration) {
+        NKikimrConfig::TStateStorageConfig config;
+        auto* group = config.AddRingGroups();
+        FillRing(group, 3, 3);
+        group->SetUseRingIndexForNodeSelection(true);
+        group->MutableRing(0)->SetIsDisabled(true);
+        UNIT_ASSERT(ValidateStateStorageConfigLayout("SchemeBoard", config).empty());
+        group->SetNToSelect(4);
+        UNIT_ASSERT_STRING_CONTAINS(ValidateStateStorageConfigLayout("SchemeBoard", config), "SchemeBoard RingGroups[0].NToSelect");
+        group->SetNToSelect(3);
+        group->SetWriteOnly(true);
+        UNIT_ASSERT_STRING_CONTAINS(ValidateStateStorageConfigLayout("SchemeBoard", config), "WriteOnly");
+    }
+
+    Y_UNIT_TEST(RingIndexSelectionRequiresNewGroup) {
+        NKikimrConfig::TStateStorageConfig current;
+        FillRing(current.MutableRing());
+        auto changed = current;
+        changed.MutableRing()->SetUseRingIndexForNodeSelection(true);
+        UNIT_ASSERT(!ValidateStateStorageConfig("SchemeBoard", current, changed).empty());
+
+        current.ClearRing();
+        FillRing(current.AddRingGroups());
+        auto* other = current.AddRingGroups();
+        FillRing(other);
+        other->SetRingGroupActorIdOffset(32);
+        changed = current;
+        changed.MutableRingGroups(1)->SetUseRingIndexForNodeSelection(true);
+        for (bool reassign : {false, true}) {
+            UNIT_ASSERT(ValidateStateStorageConfig("SchemeBoard", current, current, reassign).empty());
+            UNIT_ASSERT(!ValidateStateStorageConfig("SchemeBoard", current, changed, reassign).empty());
+        }
+    }
+
     Y_UNIT_TEST(SelectionBoundsForSuppliedSections) {
         for (bool selfManagement : {false, true}) {
             for (ui32 section : xrange<ui32>(4)) {
@@ -666,6 +721,55 @@ Y_UNIT_TEST_SUITE(StateStorageConfigValidation) {
         UNIT_ASSERT(res.StartsWith("StateStorage ring #0differs from# Ring"));
     }
 
+    Y_UNIT_TEST(ChangeNToSelectRequiresNewReplicaIds) {
+        NKikimrConfig::TStateStorageConfig primary;
+        FillRing(primary.AddRingGroups(), 3, 3);
+
+        auto target = primary;
+        auto* group = target.AddRingGroups();
+        FillRing(group, 3, 1);
+        group->SetWriteOnly(true);
+        group->SetRingGroupActorIdOffset(100);
+        auto res = ValidateStateStorageConfig("StateStorage", primary, target);
+        UNIT_ASSERT_C(res.empty(), res);
+
+        auto current = target;
+        current.MutableRingGroups(1)->SetNToSelect(3);
+        res = ValidateStateStorageConfig("StateStorage", current, target);
+        UNIT_ASSERT_STRING_CONTAINS(res, "from a changed WriteOnly ring group");
+
+        target.MutableRingGroups(1)->SetRingGroupActorIdOffset(200);
+        res = ValidateStateStorageConfig("StateStorage", current, target);
+        UNIT_ASSERT_C(res.empty(), res);
+    }
+
+    Y_UNIT_TEST(WriteOnlyRingMembershipIsImmutable) {
+        NKikimrConfig::TStateStorageConfig current;
+        FillRing(current.AddRingGroups(), 3, 3);
+        auto* group = current.AddRingGroups();
+        group->SetNToSelect(1);
+        group->SetWriteOnly(true);
+        group->SetRingGroupActorIdOffset(100);
+        group->AddRing()->AddNode(1);
+
+        auto expanded = current;
+        expanded.MutableRingGroups(1)->MutableRing(0)->AddNode(2);
+        auto res = ValidateStateStorageConfig("StateStorage", current, expanded);
+        UNIT_ASSERT_STRING_CONTAINS(res, "from a changed WriteOnly ring group");
+        res = ValidateStateStorageConfig("StateStorage", expanded, current);
+        UNIT_ASSERT_STRING_CONTAINS(res, "from a changed WriteOnly ring group");
+
+        expanded.MutableRingGroups(1)->SetRingGroupActorIdOffset(200);
+        res = ValidateStateStorageConfig("StateStorage", current, expanded);
+        UNIT_ASSERT_C(res.empty(), res);
+
+        auto promoted = expanded;
+        promoted.MutableRingGroups(1)->ClearWriteOnly();
+        promoted.MutableRingGroups()->SwapElements(0, 1);
+        res = ValidateStateStorageConfig("StateStorage", expanded, promoted);
+        UNIT_ASSERT_C(res.empty(), res);
+    }
+
     Y_UNIT_TEST(CanReassignNodeInMultiGroupConfig) {
         NKikimrConfig::TStateStorageConfig current;
         FillRing(current.AddRingGroups());
@@ -686,6 +790,13 @@ Y_UNIT_TEST_SUITE(StateStorageConfigValidation) {
         replaced.MutableRingGroups(1)->MutableRing(0)->MutableNode()->Set(0, 1000);
         res = ValidateStateStorageConfig("StateStorage", disabled, replaced, true);
         UNIT_ASSERT_C(res.empty(), res);
+
+        auto writeOnly = disabled;
+        writeOnly.MutableRingGroups(1)->SetWriteOnly(true);
+        auto reassigned = replaced;
+        reassigned.MutableRingGroups(1)->SetWriteOnly(true);
+        res = ValidateStateStorageConfig("StateStorage", writeOnly, reassigned, true);
+        UNIT_ASSERT_STRING_CONTAINS(res, "ring group #1 ring #0 differs");
 
         auto unsafe = current;
         unsafe.MutableRingGroups(1)->MutableRing(0)->MutableNode()->Set(0, 1000);

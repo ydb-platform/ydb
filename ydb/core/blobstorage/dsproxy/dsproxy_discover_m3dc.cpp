@@ -1,7 +1,6 @@
 #include "dsproxy.h"
 #include "dsproxy_mon.h"
 #include "dsproxy_quorum_tracker.h"
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
@@ -331,7 +330,7 @@ private:
                 failedGroupDisks += TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), worker.GetVDiskId());
             }
         }
-        return TMirror3dcWriteQuorumChecker::CheckFailModelForGroup(*Info, failedGroupDisks);
+        return Info->CheckFailureModelForGroup(failedGroupDisks);
     }
 
     bool ProcessDiscovery() {
@@ -391,13 +390,13 @@ private:
             TBlobStorageGroupInfo::TSubgroupVDisks failedSubgroupDisks(&Info->GetTopology());
             CollectFailedDisks(perDiskStatus.data(), perDiskStatus.size(), failedSubgroupDisks);
             auto layout = TSubgroupPartLayout::CreateFromIngress(mergedIngress, Info->Type);
-            auto checker = TMirror3dcWriteQuorumChecker::TryCreate(*Info, maxId.Hash());
-            if (!checker || !checker->CheckFailModelForSubgroup(failedSubgroupDisks)) {
+            const auto quorum = Info->TryPrepareBlobQuorum(maxId.Hash());
+            if (!quorum || !quorum->CheckFailModelForSubgroup(failedSubgroupDisks)) {
                 return false;
             }
             const TBlobStorageGroupInfo::TSubgroupVDisks none(&Info->GetTopology());
-            bool mustExist = checker->CheckEnsuredLayout(layout, none);
-            if (mustExist || checker->CheckEnsuredLayout(layout, failedSubgroupDisks)) {
+            const bool mustExist = quorum->CheckEnsuredLayout(layout, none);
+            if (mustExist || quorum->CheckEnsuredLayout(layout, failedSubgroupDisks)) {
                 StateQ.push(TDiscoveryState{maxId, mustExist});
             }
         }
@@ -473,7 +472,7 @@ public:
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartDiscover;
-        auto ev = std::make_unique<TEvBlobStorage::TEvDiscover>(TabletId, MinGeneration, ReadBody, DiscoverBlockedGeneration,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscover>(TabletId, MinGeneration, ReadBody, DiscoverBlockedGeneration,
             Deadline, ForceBlockedGeneration, FromLeader);
         ev->RestartCounter = counter;
         return ev;
@@ -567,7 +566,7 @@ public:
             if (ResultBlobId) {
                 GetInFlight = true;
                 Y_ABORT_UNLESS(ResultBlobId.PartId() == 0);
-                auto query = std::make_unique<TEvBlobStorage::TEvGet>(ResultBlobId, 0U, 0U, Deadline,
+                auto query = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(ResultBlobId, 0U, 0U, Deadline,
                         NKikimrBlobStorage::Discover, true, !ReadBody,
                         TEvBlobStorage::TEvGet::TForceBlockTabletData(TabletId, ForceBlockedGeneration));
                 query->IsInternal = true;
@@ -651,10 +650,10 @@ public:
         if (GetFinished && GetBlockFinished) {
             std::unique_ptr<TEvBlobStorage::TEvDiscoverResult> response;
             if (ResultBlobId) {
-                response.reset(new TEvBlobStorage::TEvDiscoverResult(ResultBlobId, MinGeneration,
+                response.reset(NActors::NewEvent<TEvBlobStorage::TEvDiscoverResult>(ResultBlobId, MinGeneration,
                         ReadBody ? Buffer : TString(), BlockedGeneration));
             } else {
-                response.reset(new TEvBlobStorage::TEvDiscoverResult(NKikimrProto::NODATA, MinGeneration,
+                response.reset(NActors::NewEvent<TEvBlobStorage::TEvDiscoverResult>(NKikimrProto::NODATA, MinGeneration,
                             BlockedGeneration));
             }
 
@@ -677,8 +676,8 @@ public:
         const TDuration duration = TActivationContext::Monotonic() - RequestStartTime;
         LWPROBE(DSProxyRequestDuration, TEvBlobStorage::EvDiscover, 0, duration.SecondsFloat() * 1000.0,
                 TabletId, Info->GroupID.GetRawId(), TLogoBlobID::MaxChannel, "", false);
-        std::unique_ptr<TEvBlobStorage::TEvDiscoverResult> response(new TEvBlobStorage::TEvDiscoverResult(
-                    status, MinGeneration, 0U));
+        auto response = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscoverResult>(
+                    status, MinGeneration, 0U);
         response->ErrorReason = ErrorReason;
         SendResponseAndDie(std::move(response));
         Responded = true;

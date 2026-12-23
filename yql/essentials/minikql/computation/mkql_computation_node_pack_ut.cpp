@@ -1472,7 +1472,7 @@ private:
     TScopedAlloc Alloc_;
     TTypeEnvironment Env_;
     TProgramBuilder PgmBuilder_;
-    TMemoryUsageInfo MemInfo_;
+    TMemoryUsageHolder MemInfo_;
     THolderFactory HolderFactory_;
     arrow::MemoryPool* const ArrowPool_;
 };

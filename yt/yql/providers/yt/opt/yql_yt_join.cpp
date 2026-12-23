@@ -4,6 +4,8 @@
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/utils/yql_panic.h>
 
+#include <algorithm>
+
 namespace NYql {
 
 TChoice Invert(TChoice choice) {
@@ -24,6 +26,14 @@ bool IsLeftOrRight(TChoice choice) {
 
 TChoice Merge(TChoice a, TChoice b) {
     return TChoice(ui8(a) | ui8(b));
+}
+
+ui64 TMapJoinSettings::CalculatePartCount(ui64 rows, ui64 size, ui64 memSize, bool useShards) const {
+    if (rows && size && useShards) {
+        YQL_ENSURE(MapJoinLimit && memSize);
+        return std::min((memSize + MapJoinLimit - 1) / MapJoinLimit, rows);
+    }
+    return 1;
 }
 
 TMaybe<ui64> TMapJoinSettings::CalculatePartSize(ui64 rows) const {

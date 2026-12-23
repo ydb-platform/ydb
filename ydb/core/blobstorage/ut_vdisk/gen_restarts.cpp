@@ -29,7 +29,7 @@ void MultiPutWriteRestartRead(const TMultiPutWriteRestartReadSettings &settings,
     Conf.Prepare(settings.WriteRunSetup.get());
     std::shared_ptr<TSet<ui32>> badSteps(new TSet<ui32>());
 
-    TManyMultiPutsTest w(false, settings.MsgNum, settings.MsgSize, settings.BatchSize, settings.Cls, badSteps);
+    TManyMultiPutsTest w(false, settings.MsgNum, settings.BatchSize, settings.MsgSize, settings.Cls, badSteps);
     bool success1 = Conf.Run<TManyMultiPutsTest>(&w, testTimeout);
     UNIT_ASSERT(success1);
     Conf.Shutdown();

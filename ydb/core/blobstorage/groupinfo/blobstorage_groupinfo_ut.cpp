@@ -353,16 +353,28 @@ Y_UNIT_TEST_SUITE(TBlobStorageGroupInfoTest) {
                 return vdisks;
             };
 
-            const auto& checker = info.GetQuorumChecker();
             for (ui32 vdiskMask = 1; vdiskMask < (1U << numVDisks); ++vdiskMask) {
                 for (ui32 domainMask : goodMask) {
-                    UNIT_ASSERT(checker.CheckQuorumForGroup(~createGroupVDisks(domainMask, vdiskMask)));
+                    UNIT_ASSERT(TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(~createGroupVDisks(domainMask, vdiskMask)));
                 }
                 for (ui32 domainMask : badMask) {
-                    UNIT_ASSERT(!checker.CheckQuorumForGroup(~createGroupVDisks(domainMask, vdiskMask)));
+                    UNIT_ASSERT(!TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(~createGroupVDisks(domainMask, vdiskMask)));
                 }
             }
         }
+    }
+
+    Y_UNIT_TEST(Mirror3of4GeometryToleratesTwoFailures) {
+        const TBlobStorageGroupInfo::TTopology topology(TBlobStorageGroupType::ErasureMirror3of4, 1, 8, 1, true);
+        using TGroupVDisks = TBlobStorageGroupInfo::TGroupVDisks;
+        using TSubgroupVDisks = TBlobStorageGroupInfo::TSubgroupVDisks;
+        const auto twoFailed = TGroupVDisks::CreateFromMask(&topology, 0x03);
+        const auto threeFailed = TGroupVDisks::CreateFromMask(&topology, 0x07);
+        UNIT_ASSERT(TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(twoFailed));
+        UNIT_ASSERT(TBlobStorageGroupInfo::IsDegraded(twoFailed));
+        UNIT_ASSERT(!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(threeFailed));
+        UNIT_ASSERT(TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(TSubgroupVDisks::CreateFromMask(&topology, 0x3f)));
+        UNIT_ASSERT(!TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(TSubgroupVDisks::CreateFromMask(&topology, 0x1f)));
     }
 
     Y_UNIT_TEST(GroupQuorumCheckerMirror3dc) {
@@ -427,12 +439,11 @@ Y_UNIT_TEST_SUITE(TBlobStorageGroupInfoTest) {
             return vdisks;
         };
 
-        const auto& checker = info.GetQuorumChecker();
         for (ui32 domainMask : goodMask) {
-            UNIT_ASSERT(checker.CheckQuorumForGroup(~createGroupVDisks(domainMask)));
+            UNIT_ASSERT(TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(~createGroupVDisks(domainMask)));
         }
         for (ui32 domainMask : badMask) {
-            UNIT_ASSERT(!checker.CheckQuorumForGroup(~createGroupVDisks(domainMask)));
+            UNIT_ASSERT(!TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(~createGroupVDisks(domainMask)));
         }
     }
 }

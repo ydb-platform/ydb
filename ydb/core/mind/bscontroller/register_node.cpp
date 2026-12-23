@@ -254,7 +254,7 @@ public:
         if (!Self->OnRegisterNode(Request->Recipient, nodeId, Request->InterconnectSession)) {
             return true;
         }
-        Self->ProcessVDiskStatus(record.GetVDiskStatus());
+        Self->ProcessVDiskStatus(nodeId, record.GetVDiskStatus());
 
         // the node resubscribes to database space state after every registration
         Self->DatabaseSpace.UnsubscribeNode(nodeId);
@@ -337,8 +337,7 @@ public:
         db.Table<Schema::Node>().Key(nodeId).Update<Schema::Node::LastConnectTimestamp>(node.LastConnectTimestamp);
 
         for (const TGroupId groupId : groupsToSubscribe) {
-            node.GroupsRequested.insert(groupId);
-            Self->GroupToNode.emplace(groupId, nodeId);
+            Self->SubscribeNodeToGroup(nodeId, node, groupId);
         }
 
         for (const auto& status : record.GetShredStatus()) {
@@ -386,27 +385,6 @@ public:
             // TODO(alexvru): report?
         }
 
-        if (Self->StorageYamlConfig) {
-            const ui64 configVersion = Self->StorageYamlConfigVersion;
-            auto *yamlConfig = Response->Record.MutableYamlConfig();
-            yamlConfig->SetStorageConfigVersion(Self->StorageYamlConfigVersion);
-            Y_DEBUG_ABORT_UNLESS(yamlConfig->HasMainConfigVersion()); // no storage config without main one
-
-            if (!record.HasStorageConfigVersion() || record.GetStorageConfigVersion() < configVersion) {
-                yamlConfig->SetCompressedStorageConfig(CompressStorageYamlConfig(*Self->StorageYamlConfig));
-            } else if (configVersion < record.GetStorageConfigVersion()) {
-                YDB_LOG_ALERT("Storage config version on node is greater than one known to BSC",
-                    {"marker", "BSCTXRN10"},
-                    {"nodeId", record.GetNodeID()},
-                    {"nodeVersion", record.GetMainConfigVersion()},
-                    {"storedVersion", configVersion});
-            } else if (record.GetStorageConfigHash() != Self->StorageYamlConfigHash) {
-                YDB_LOG_ALERT("Node storage config hash mismatch",
-                    {"marker", "BSCTXRN12"},
-                    {"nodeId", record.GetNodeID()});
-            }
-        }
-
         return true;
     }
 
@@ -425,6 +403,8 @@ public:
                 Self->SendInReply(*Request, std::move(Response));
                 Self->Execute(new TTxUpdateNodeDrives(std::move(UpdateNodeDrivesRecord), Self));
             }
+            // The comprehensive report can mark standby parts dirty even if the pipe has already closed.
+            Self->ScheduleSyncers();
         }
         Self->ShredState.OnNodeReportTxComplete();
     }
@@ -459,9 +439,19 @@ void TBlobStorageController::ReadGroups(TSet<TGroupId>& groupIDsToRead, bool dis
         const TGroupId groupId = *it;
         TGroupInfo *group = FindGroup(groupId);
         if (group || discard) {
+            if (group && group->IsBackupPileMember() && nodeId) {
+                // A syncer assignment supplies the child and its parent without a GetGroup request.
+                // The warden can keep using both proxies after the assignment finishes.
+                if (auto* node = FindNode(nodeId); node && node->ConnectedServerId) {
+                    SubscribeNodeToGroup(nodeId, *node, groupId);
+                    if (group->BridgeProxyGroupId) {
+                        SubscribeNodeToGroup(nodeId, *node, *group->BridgeProxyGroupId);
+                    }
+                }
+            }
             NKikimrBlobStorage::TNodeWardenServiceSet *serviceSetProto = result->Record.MutableServiceSet();
-            NKikimrBlobStorage::TGroupInfo *groupProto = serviceSetProto->AddGroups();
             if (!group) {
+                auto *groupProto = serviceSetProto->AddGroups();
                 groupProto->SetGroupID(groupId.GetRawId());
                 groupProto->SetEntityStatus(NKikimrBlobStorage::DESTROY);
             } else if (group->Listable()) {
@@ -474,9 +464,9 @@ void TBlobStorageController::ReadGroups(TSet<TGroupId>& groupIDsToRead, bool dis
                     Y_ABORT_UNLESS(!info.SchemeshardId && !info.PathItemId);
                 }
 
-                SerializeGroupInfo(groupProto, *group, info, scopeId);
+                SerializeGroupInfo(serviceSetProto->AddGroups(), *group, info, scopeId);
             } else if (nodeId) {
-                // group is not listable, so we have to postpone the request from NW
+                // Publish the group once its BlobDepot setup succeeds or fails.
                 group->WaitingNodes.insert(nodeId);
                 GetNode(nodeId).WaitingForGroups.insert(group->ID);
             }
@@ -544,9 +534,7 @@ void TBlobStorageController::ReadVSlot(const TVSlotInfo& vslot, TEvBlobStorage::
         const TStoragePoolInfo& info = StoragePools.at(group->StoragePoolId);
         vDisk->SetStoragePoolName(info.Name);
         vDisk->SetGroupSizeInUnits(group->GroupSizeInUnits);
-        if (info.VDiskHeapAllocatorNumLeadingDisks) {
-            vDisk->SetVDiskHeapAllocatorNumLeadingDisks(*info.VDiskHeapAllocatorNumLeadingDisks);
-        }
+        info.FillVDiskOverrides(vDisk);
 
         const TVSlotFinder vslotFinder{[this](TVSlotId vslotId, auto&& callback) {
             if (const TVSlotInfo *vslot = FindVSlot(vslotId)) {
@@ -565,7 +553,15 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerRegisterNode::T
 }
 
 void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateNodeDrives::TPtr& ev) {
-    Execute(new TTxUpdateNodeDrives(std::move(ev->Get()->Record), this));
+    auto& record = ev->Get()->Record;
+    if (record.GetNodeId() != ev->Sender.NodeId()) {
+        YDB_LOG_ERROR("NodeId field mismatch",
+            {"marker", "BSCTXRN13"},
+            {"request", record},
+            {"sender", ev->Sender});
+        return;
+    }
+    Execute(new TTxUpdateNodeDrives(std::move(record), this));
 }
 
 void TBlobStorageController::Handle(TEvTabletPipe::TEvServerConnected::TPtr& ev) {
@@ -609,6 +605,7 @@ void TBlobStorageController::OnWardenConnected(TNodeId nodeId, TActorId serverId
         }
         ScrubState.OnNodeDisconnected(nodeId);
         EraseKnownDrivesOnDisconnected(&node);
+        OnStandbyWriterLost(nodeId);
     }
     node.ConnectedServerId = serverId;
     node.Registered = false;
@@ -702,7 +699,7 @@ void TBlobStorageController::OnWardenDisconnected(TNodeId nodeId, TActorId serve
     node.DisconnectedTimestampMono = mono;
     Execute(new TTxUpdateNodeDisconnectTimestamp(nodeId, this));
     if (!StandbySealingTargets.empty()) {
-        ProcessSyncers(); // the seals waiting for the node stop waiting in a while
+        ScheduleSyncers(); // the seals waiting for the node stop waiting in a while
     }
 }
 

@@ -5,9 +5,10 @@ PEERDIR(
     library/cpp/sliding_window
     ydb/library/actors/core
     ydb/library/services
+    ydb/library/yql/dq/actors/common
+    ydb/library/yql/dq/actors/compute
     ydb/library/yql/providers/abstract
     ydb/library/yql/providers/common/message_stream
-    ydb/library/yql/dq/actors/compute
     yql/essentials/minikql/computation
     yql/essentials/utils/log
 )

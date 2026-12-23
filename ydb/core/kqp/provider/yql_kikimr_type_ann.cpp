@@ -323,16 +323,13 @@ private:
                             << "Required global index not found, index name: " << view->Name));
                         return TStatus::Error;
                     }
-                    // The index impl table may have been concurrently dropped (e.g. an
-                    // atomic index replace) after the main table metadata was resolved.
-                    // Its metadata is then loaded with DoesExist == false. Fail fast with
-                    // a scheme error here instead of letting compilation reach the
-                    // ExistingTable() invariant, which would abort with a fatal
-                    // INTERNAL_ERROR (S_FATAL) that the client cannot act on.
-                    if (!indexImplTable->DoesExist) {
-                        ctx.AddError(YqlIssue(ctx.GetPosition(node.Pos()), TIssuesIds::KIKIMR_SCHEME_ERROR, TStringBuilder()
-                            << "Index was concurrently dropped or its scheme changed during query compilation, index name: " << view->Name));
-                        return TStatus::Error;
+                    // The index may be replaced between lookups of its impl tables.
+                    for (auto implTable = indexImplTable; implTable; implTable = implTable->Next) {
+                        if (!implTable->DoesExist) {
+                            ctx.AddError(YqlIssue(ctx.GetPosition(node.Pos()), TIssuesIds::KIKIMR_SCHEME_ERROR, TStringBuilder()
+                                << "Index was concurrently dropped or its scheme changed during query compilation, index name: " << view->Name));
+                            return TStatus::Error;
+                        }
                     }
                 }
                 bool sysColumnsEnabled = SessionCtx->Config().SystemColumnsEnabled();

@@ -395,6 +395,20 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
         if (!FillDefaultValues(item, indexedTable, error)) {
             return nullptr;
         }
+
+        if (item.State == TImportInfo::EState::DropPlaceholder && item.ValidatedColumns) {
+            // Validate against the current DDL rules before replacing the replica placeholder.
+            if (!ValidateReplicaImportTableSchema(ss, domainPath, TPath::Resolve(item.DstPathName, ss), indexedTable, error)) {
+                return nullptr;
+            }
+            // Indexes rebuilt from restored rows need the same expression check as materialized indexes.
+            for (const auto& index : item.Table->indexes()) {
+                if (!NTableIndex::IsLocalTableIndex(index.type_case())
+                        && !NTableIndex::CheckIndexColumnExpressions(tableDesc, index.index_columns(), index.data_columns(), error)) {
+                    return nullptr;
+                }
+            }
+        }
     }
 
     if (importInfo.UserSID) {

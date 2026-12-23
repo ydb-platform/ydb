@@ -36,6 +36,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/test_with_reboots.h>
+#include <ydb/core/tx/tx_allocator_client/actor_client.h>
 #include <ydb/core/wrappers/events/get_object.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
 #include <ydb/core/ydb_convert/kesus_description.h>
@@ -13982,6 +13983,173 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
         UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues()),
             "references an unknown column: missing_column");
         TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+    }
+
+    void CheckReplicaImportKeepsPlaceholder(TExpressionImportEnv<>& t, TStringBuf issue,
+            void (TFeatureFlags::*disableFeature)(bool) = nullptr, bool rebootBeforeDrop = false) {
+        NTestSuiteTImportTests::CreateReplicaPlaceholder(t.Runtime, t.Env, 90);
+        const auto placeholder = DescribePath(t.Runtime, "/MyRoot/Table").GetPathId();
+        size_t validated = 0;
+        auto responses = t.Runtime.AddObserver<TValidatedExpressions>([&](const auto& ev) {
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+            ++validated;
+        });
+        size_t dropProposals = 0;
+        auto proposals = t.Runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpDropTable) {
+                    ++dropProposals;
+                }
+            }
+        });
+        TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> allocations(t.Runtime, [&](const auto& ev) {
+            return disableFeature && ev->Cookie == 100;
+        });
+
+        t.Start();
+        if (disableFeature) {
+            t.Runtime.WaitFor("transaction allocation after scheme acceptance", [&] { return !allocations.empty(); });
+            UNIT_ASSERT_VALUES_EQUAL(validated, 1);
+            (t.Runtime.GetAppData().FeatureFlags.*disableFeature)(false);
+            allocations.Stop();
+            if (rebootBeforeDrop) {
+                RebootTablet(t.Runtime, TTestTxConfig::SchemeShard, t.Runtime.AllocateEdgeActor());
+            } else {
+                allocations.Unblock();
+            }
+        }
+        const auto result = t.Finish(Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues()), issue);
+        UNIT_ASSERT_VALUES_EQUAL(validated, 1);
+
+        const auto desc = DescribePath(t.Runtime, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL_C(dropProposals, 0, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetStatus(), NKikimrScheme::StatusSuccess);
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetPathId(), placeholder);
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetPathDescription().GetTable().GetReplicationConfig().GetImportState(),
+            TTableReplicationConfig::WAITING_IMPORT);
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForGeneratedPrimaryKey) {
+        TExpressionImportEnv<> t(MixedExpressions + R"(primary_key: "stored")");
+        CheckReplicaImportKeepsPlaceholder(t, "Generated column 'stored' cannot be part of the primary key");
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForStoredGeneratedColumnDependingOnSerial) {
+        TExpressionImportEnv<> t(R"(
+            columns {
+                name: "key"
+                type { optional_type { item { type_id: INT64 } } }
+                from_sequence { name: "key_sequence" data_type { type_id: INT64 } }
+            }
+            primary_key: "key"
+            columns {
+                name: "generated"
+                type { optional_type { item { type_id: INT64 } } }
+                generated_from_expression { expression: "key + 1l" mode: MODE_STORED }
+            }
+        )");
+        CheckReplicaImportKeepsPlaceholder(t, "STORED generated column 'generated' cannot depend on Serial column 'key'");
+    }
+
+    Y_UNIT_TEST_FLAG(ReplicaImportKeepsPlaceholderWhenGeneratedModeIsDisabled, Stored) {
+        TExpressionImportEnv<> t;
+        if constexpr (Stored) {
+            CheckReplicaImportKeepsPlaceholder(t, "STORED GENERATED columns are disabled. Column: stored",
+                &TFeatureFlags::SetEnableGeneratedStored, /*rebootBeforeDrop=*/true);
+        } else {
+            CheckReplicaImportKeepsPlaceholder(t, "VIRTUAL GENERATED columns are disabled. Column: virtual",
+                &TFeatureFlags::SetEnableGeneratedVirtual);
+        }
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderWhenDefaultExpressionsAreDisabled) {
+        TExpressionImportEnv<> t;
+        CheckReplicaImportKeepsPlaceholder(t, "DEFAULT expressions are disabled. Column: writable",
+            &TFeatureFlags::SetEnableDefaultFromExpression);
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForVirtualColumnInFamily) {
+        TExpressionImportEnv<> t(ExpressionKey + R"(
+            storage_settings {
+                tablet_commit_log0 { media: "pool-kind-1" }
+                tablet_commit_log1 { media: "pool-kind-1" }
+            }
+            columns {
+                name: "virtual"
+                type { optional_type { item { type_id: UTF8 } } }
+                family: "data"
+                generated_from_expression { expression: "key" }
+            }
+        )");
+        CheckReplicaImportKeepsPlaceholder(t, "Cannot set column family for virtual generated column 'virtual'");
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForVirtualTtlColumn) {
+        TExpressionImportEnv<> t(MixedExpressions + R"(
+            ttl_settings {
+                value_since_unix_epoch { column_name: "virtual" column_unit: UNIT_SECONDS expire_after_seconds: 1 }
+            }
+        )");
+        CheckReplicaImportKeepsPlaceholder(t, "Cannot enable TTL on virtual generated column: 'virtual'");
+    }
+
+    Y_UNIT_TEST_FLAG(ReplicaImportKeepsPlaceholderForVirtualIndexColumn, IndexKey) {
+        const TString index = IndexKey
+            ? R"(indexes { name: "by_virtual" index_columns: "virtual" global_index {} })"
+            : R"(indexes { name: "by_stored" index_columns: "stored" data_columns: "virtual" global_index {} })";
+        TExpressionImportEnv<> t(MixedExpressions + index);
+        CheckReplicaImportKeepsPlaceholder(t, IndexKey
+            ? "VIRTUAL generated column 'virtual' cannot be used as an index key"
+            : "VIRTUAL generated column 'virtual' cannot be used as an index data column");
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForVirtualFulltextRowId) {
+        TExpressionImportEnv<> t(ExpressionKey + R"(
+            columns {
+                name: "__ydb_row_id"
+                type { optional_type { item { type_id: UINT64 } } }
+                generated_from_expression { expression: "1ul" }
+            }
+        )");
+        CheckReplicaImportKeepsPlaceholder(t, "Column '__ydb_row_id' cannot be VIRTUAL GENERATED");
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForPostgreSQLExpression) {
+        TExpressionImportEnv<> t(ExpressionKey + R"pb(
+            columns {
+                name: "pg_value"
+                type { pg_type { type_name: "pgint8" oid: 20 } }
+                default_from_expression { expression: "ToPg(42l)" }
+            }
+        )pb");
+        t.Runtime.GetAppData().FeatureFlags.SetEnableTablePgTypes(true);
+        t.Runtime.GetAppData().FeatureFlags.SetDisablePgCompatibility(false);
+        CheckReplicaImportKeepsPlaceholder(t,
+            "PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions: pg_value");
+    }
+
+    Y_UNIT_TEST_FLAG(ReplicaImportColumnExpressions, RebootBeforeCreate) {
+        TExpressionImportEnv<> t;
+        NTestSuiteTImportTests::CreateReplicaPlaceholder(t.Runtime, t.Env, 90);
+        const auto placeholder = DescribePath(t.Runtime, "/MyRoot/Table").GetPathId();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> create(t.Runtime, [](const auto& ev) {
+            return RebootBeforeCreate && AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetCreateIndexedTable().GetTableDescription().GetReplicationConfig().GetImportState()
+                    == TTableReplicationConfig::IMPORTING;
+            });
+        });
+        t.Start();
+        if constexpr (RebootBeforeCreate) {
+            t.Runtime.WaitFor("recreating replica after DROP", [&] { return !create.empty(); });
+            TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+            create.Stop();
+            RebootTablet(t.Runtime, TTestTxConfig::SchemeShard, t.Runtime.AllocateEdgeActor());
+        }
+        t.Finish();
+        NTestSuiteTImportTests::CheckImportedReplica(t.Runtime, "/MyRoot/Table");
+        UNIT_ASSERT_UNEQUAL(DescribePath(t.Runtime, "/MyRoot/Table").GetPathId(), placeholder);
+        t.CheckMixedSchemaAndRows();
     }
 
     Y_UNIT_TEST(ImportColumnExpressionsIgnoresResultAfterCancel) {

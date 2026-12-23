@@ -850,7 +850,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     struct TCredentialAlter {
         TTestBasicRuntime Runtime;
-        TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true)};
+        TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true)};
         ui64 TxId = 100;
         ui64 PathId;
 

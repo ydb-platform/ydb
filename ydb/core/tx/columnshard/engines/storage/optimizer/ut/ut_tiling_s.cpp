@@ -5,6 +5,7 @@
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/generic/size_literals.h>
 #include <util/system/hp_timer.h>
 
 namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling {
@@ -222,13 +223,13 @@ Y_UNIT_TEST_SUITE(TilingSSettings) {
         TSnapshotTilingSettings settings;
         UNIT_ASSERT_C(settings.Validate().IsSuccess(), settings.Validate().GetErrorMessage());
         // 256 MB holds sixteen 8 MB portions; 32 MB portions need 512 MB in the budget of every kind.
-        settings.PortionExpectedSize = 8ULL * 1024 * 1024;
+        settings.PortionExpectedSize = 8_MB;
         UNIT_ASSERT(settings.Validate().IsSuccess());
-        settings.PortionExpectedSize = 32ULL * 1024 * 1024;
+        settings.PortionExpectedSize = 32_MB;
         UNIT_ASSERT(!settings.Validate().IsSuccess());
-        settings.AccumulatorTaskBytes = settings.SnapshotTaskBytes = 512ULL * 1024 * 1024;
+        settings.AccumulatorTaskBytes = settings.SnapshotTaskBytes = 512_MB;
         UNIT_ASSERT(!settings.Validate().IsSuccess());
-        settings.LevelTaskBytes = 512ULL * 1024 * 1024;
+        settings.LevelTaskBytes = 512_MB;
         UNIT_ASSERT(settings.Validate().IsSuccess());
         // The overload height must be above the trigger.
         settings.OverloadHeight = settings.TriggerHeight;
@@ -253,16 +254,16 @@ Y_UNIT_TEST_SUITE(TilingSSettings) {
     Y_UNIT_TEST(Json) {
         TSnapshotTilingSettings settings;
         NJson::TJsonValue json(NJson::JSON_MAP);
-        json["task_bytes"] = 128ULL * 1024 * 1024;
+        json["task_bytes"] = 128_MB;
         json["task_portions"] = 500;
         json["snapshot_task_portions"] = 300;
         json["ideal_sweep_budgets"] = 4;
         const auto status = settings.DeserializeFromJson(json);
         UNIT_ASSERT_C(status.IsSuccess(), status.GetErrorMessage());
         // The shorthands set every kind; a key of its own wins whatever the order the keys are read in.
-        UNIT_ASSERT_VALUES_EQUAL(settings.AccumulatorTaskBytes, 128ULL * 1024 * 1024);
-        UNIT_ASSERT_VALUES_EQUAL(settings.LevelTaskBytes, 128ULL * 1024 * 1024);
-        UNIT_ASSERT_VALUES_EQUAL(settings.SnapshotTaskBytes, 128ULL * 1024 * 1024);
+        UNIT_ASSERT_VALUES_EQUAL(settings.AccumulatorTaskBytes, 128_MB);
+        UNIT_ASSERT_VALUES_EQUAL(settings.LevelTaskBytes, 128_MB);
+        UNIT_ASSERT_VALUES_EQUAL(settings.SnapshotTaskBytes, 128_MB);
         UNIT_ASSERT_VALUES_EQUAL(settings.AccumulatorTaskPortions, 500);
         UNIT_ASSERT_VALUES_EQUAL(settings.LevelTaskPortions, 500);
         UNIT_ASSERT_VALUES_EQUAL(settings.SnapshotTaskPortions, 300);
@@ -346,7 +347,7 @@ Y_UNIT_TEST_SUITE(TilingSSettings) {
         };
         NJson::TJsonValue json(NJson::JSON_MAP);
         json["trigger_height"] = 3;
-        json["task_bytes"] = 128ULL * 1024 * 1024;
+        json["task_bytes"] = 128_MB;
         json["delay_trigger_seconds"] = NJson::TJsonValue(NJson::JSON_NULL);
         json["node_portions_count_limit"] = 1000;
         const auto fromJson = build();
@@ -357,7 +358,7 @@ Y_UNIT_TEST_SUITE(TilingSSettings) {
         fromJson->SerializeToProto(proto);
         UNIT_ASSERT(proto.HasSnapshotTiling() && !proto.HasTiling());
         UNIT_ASSERT_VALUES_EQUAL(proto.GetSnapshotTiling().GetTriggerHeight(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(proto.GetSnapshotTiling().GetLevelTaskBytes(), 128ULL * 1024 * 1024);
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetSnapshotTiling().GetLevelTaskBytes(), 128_MB);
         UNIT_ASSERT_VALUES_EQUAL(proto.GetNodePortionsCountLimit(), 1000);
         const auto fromProto = build();
         UNIT_ASSERT(fromProto->DeserializeFromProto(proto));

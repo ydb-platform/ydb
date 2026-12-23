@@ -6,6 +6,7 @@
 
 #include <library/cpp/json/writer/json_value.h>
 #include <util/datetime/base.h>
+#include <util/generic/size_literals.h>
 #include <util/system/types.h>
 
 #include <optional>
@@ -18,7 +19,7 @@ struct TSnapshotTilingSettings {
     using TProto = NKikimrSchemeOp::TCompactionPlannerConstructorContainer::TSnapshotTilingOptimizer;
 
     /// Portions below this blob size go to the accumulator.
-    ui64 AccumulatorPortionSizeLimit = 512ULL * 1024;
+    ui64 AccumulatorPortionSizeLimit = 512_KB;
     /// Width threshold T: wider than T against the level below stays on the current level.
     ui8 WidthThreshold = 10;
     /// Interval-tree levels, numbered from 2 up to 1 + TreeLevelsCount.
@@ -32,9 +33,9 @@ struct TSnapshotTilingSettings {
     ui64 AccumulatorOverloadPortions = 10'000;
     /// Budget of each task kind. Bytes are raw, uncompressed: what a task holds in memory; the small-portion limit above
     /// is in blob bytes. A task takes two inputs even beyond the bytes.
-    ui64 AccumulatorTaskBytes = 256ULL * 1024 * 1024;
-    ui64 LevelTaskBytes = 256ULL * 1024 * 1024;
-    ui64 SnapshotTaskBytes = 256ULL * 1024 * 1024;
+    ui64 AccumulatorTaskBytes = 256_MB;
+    ui64 LevelTaskBytes = 256_MB;
+    ui64 SnapshotTaskBytes = 256_MB;
     ui64 AccumulatorTaskPortions = 10'000;
     ui64 LevelTaskPortions = 1'000;
     ui64 SnapshotTaskPortions = 1'000;
@@ -42,7 +43,7 @@ struct TSnapshotTilingSettings {
     /// walk every portion the window chains to.
     ui32 IdealSweepBudgets = 8;
     /// Expected blob size of an output portion; every byte budget must hold at least MinTaskPortionsFactor of them.
-    ui64 PortionExpectedSize = 4ULL * 1024 * 1024;
+    ui64 PortionExpectedSize = 4_MB;
     ui32 MinTaskPortionsFactor = 16;
     /// Settle time: the advance ignores younger portions.
     TDuration SettleTime = TDuration::Seconds(10);

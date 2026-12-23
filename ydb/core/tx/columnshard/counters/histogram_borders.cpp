@@ -1,5 +1,6 @@
 #include "histogram_borders.h"
 
+#include <util/generic/size_literals.h>
 #include <util/string/cast.h>
 
 namespace NKikimr::NColumnShard {
@@ -63,7 +64,7 @@ NMonitoring::IHistogramCollectorPtr THistorgamBorders::TaskCountHistogram() {
 
 NMonitoring::IHistogramCollectorPtr THistorgamBorders::TaskBytesHistogram() {
     NMonitoring::TBucketBounds bounds;
-    for (ui64 base = 1ull << 20; base <= (1ull << 35); base *= 2) {
+    for (ui64 base = 1_MB; base <= 32_GB; base *= 2) {
         bounds.push_back(double(base));
         bounds.push_back(double(base + base / 4));
         bounds.push_back(double(base + base / 2));

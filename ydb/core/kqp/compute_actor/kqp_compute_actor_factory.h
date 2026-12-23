@@ -104,11 +104,10 @@ public:
         const TMaybe<ui64> LockTxId;
         const ui32 LockNodeId;
         const TMaybe<NKikimrDataEvents::ELockMode> LockMode;
-        NYql::NDqProto::TDqTask* Task;
+        NYql::NDq::TDqTaskSettings Task;
         TIntrusivePtr<NRm::TTxState> TxInfo;
         const NYql::NDq::TComputeRuntimeSettings& RuntimeSettings;
         NWilson::TTraceId TraceId;
-        TIntrusivePtr<NActors::TProtoArenaHolder> Arena;
         const TString& SerializedGUCSettings;
         const ui32 NumberOfTasks;
         const ui64 OutputChunkMaxSize;

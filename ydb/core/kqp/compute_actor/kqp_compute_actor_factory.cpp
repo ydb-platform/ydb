@@ -108,13 +108,29 @@ public:
         MinMemFreeSize.store(config.GetMinMemFreeSize());
     }
 
+<<<<<<< HEAD
     TActorStartResult CreateKqpComputeActor(TCreateArgs&& args) override {
+=======
+    bool GetVerboseMemoryLimitException() override {
+        return VerboseMemoryLimitException.load();
+    }
+
+    TShardsScanningPolicy GetShardsScanningPolicy() override {
+        return TShardsScanningPolicy(AggregationGroupByLimit.load(), AggregationNoGroupLimit.load(), ScanLimit.load(),
+            IsParallelScanningAvailable.load(), ShardSplitFactor.load(), CriticalTotalRetriesCount.load(), ReaskShardRetriesCount.load());
+    }
+
+    TActorId CreateKqpComputeActor(TCreateArgs&& args) override {
+        auto& task = *args.Task.GetTask();
+        args.TraceId = GetTaskTraceParent(task, args.TraceId);
+>>>>>>> a60f40b875b ([KIKIMR-27292] Share stage programs and parameters across KQP compute tasks (#64282))
         NYql::NDq::TComputeMemoryLimits memoryLimits;
         memoryLimits.ChannelBufferSize = 0;
         memoryLimits.MkqlLightProgramMemoryLimit = MkqlLightProgramMemoryLimit.load();
         memoryLimits.MkqlHeavyProgramMemoryLimit = MkqlHeavyProgramMemoryLimit.load();
         memoryLimits.MinMemAllocSize = MinMemAllocSize.load();
         memoryLimits.MinMemFreeSize = MinMemFreeSize.load();
+<<<<<<< HEAD
         memoryLimits.ArrayBufferMinFillPercentage = args.Task->GetArrayBufferMinFillPercentage();
         if (args.Task->HasBufferPageAllocSize()) {
             memoryLimits.BufferPageAllocSize = args.Task->GetBufferPageAllocSize();
@@ -125,6 +141,16 @@ public:
         resourcesRequest.MemoryPool = args.MemoryPool;
         resourcesRequest.ExecutionUnits = 1;
         resourcesRequest.Memory = memoryLimits.MkqlLightProgramMemoryLimit;
+=======
+        memoryLimits.EnableOperatorMemoryQuota = EnableOperatorMemoryQuota.load();
+        memoryLimits.ArrayBufferMinFillPercentage = task.GetArrayBufferMinFillPercentage();
+        if (task.HasBufferPageAllocSize()) {
+            memoryLimits.BufferPageAllocSize = task.GetBufferPageAllocSize();
+        }
+
+        auto estimation = BuildInitialTaskResources(task, args.Task.GetProgram());
+        ResourceManager_->EstimateTaskResources(estimation, args.NumberOfTasks);
+>>>>>>> a60f40b875b ([KIKIMR-27292] Share stage programs and parameters across KQP compute tasks (#64282))
 
         NScheduler::TSchedulableActorOptions schedulableOptions {
             .Query = args.Query,
@@ -142,19 +168,29 @@ public:
 
         {
             ui32 inputChannelsCount = 0;
-            for (auto&& i : args.Task->GetInputs()) {
+            for (auto&& i : task.GetInputs()) {
                 inputChannelsCount += i.ChannelsSize();
             }
 
             memoryLimits.ChannelBufferSize = std::max<ui32>(estimation.ChannelBufferMemoryLimit / std::max<ui32>(1, inputChannelsCount), MinChannelBufferSize.load());
             memoryLimits.OutputChunkMaxSize = args.OutputChunkMaxSize;
             memoryLimits.ChunkSizeLimit = ChannelChunkSizeLimit.load();
+<<<<<<< HEAD
             AFL_DEBUG(NKikimrServices::KQP_COMPUTE)("event", "channel_info")
                 ("ch_size", estimation.ChannelBufferMemoryLimit)
                 ("ch_count", estimation.ChannelBuffersCount)
                 ("ch_limit", memoryLimits.ChannelBufferSize)
                 ("inputs", args.Task->InputsSize())
                 ("input_channels_count", inputChannelsCount);
+=======
+            YDB_LOG_DEBUG("Computed compute actor channel memory limits",
+                {"event", "channel_info"},
+                {"chSize", estimation.ChannelBufferMemoryLimit},
+                {"chCount", estimation.ChannelBuffersCount},
+                {"chLimit", memoryLimits.ChannelBufferSize},
+                {"inputs", task.InputsSize()},
+                {"inputChannelsCount", inputChannelsCount});
+>>>>>>> a60f40b875b ([KIKIMR-27292] Share stage programs and parameters across KQP compute tasks (#64282))
         }
 
         auto& taskOpts = args.Task->GetProgram().GetSettings();
@@ -176,7 +212,7 @@ public:
         runtimeSettings.WithProgressStats = args.WithProgressStats;
 
         if (runtimeSettings.UseSpilling) {
-            args.Task->SetEnableSpilling(runtimeSettings.UseSpilling);
+            task.SetEnableSpilling(runtimeSettings.UseSpilling);
         }
 
         if (args.Deadline) {
@@ -187,8 +223,14 @@ public:
             runtimeSettings.RlPath = args.RlPath;
         }
 
+<<<<<<< HEAD
         NYql::NDq::IMemoryQuotaManager::TWeakPtr memoryQuotaManager = memoryLimits.MemoryQuotaManager;
         runtimeSettings.TerminateHandler = [memoryQuotaManager, state=args.State, txId=args.TxId, taskId=args.Task->GetId()]
+=======
+        runtimeSettings.TerminateHandler = [state=args.State, query=args.QueryQuotaManager, initialMemoryLimit=args.InitialMemoryLimit,
+                elasticMemory=args.ElasticMemory,
+                txId=args.TxId, executerId=args.ExecuterId, taskId=task.GetId()]
+>>>>>>> a60f40b875b ([KIKIMR-27292] Share stage programs and parameters across KQP compute tasks (#64282))
             (bool success, const NYql::TIssues& issues) {
                 if (auto manager = memoryQuotaManager.lock()) {
                     static_cast<TMemoryQuotaManager*>(manager.get())->TerminateHandler(success, issues);
@@ -211,16 +253,17 @@ public:
         };
 
         ETableKind tableKind = ETableKind::Unknown;
-        if (args.Task->HasMetaId()) {
+        if (task.HasMetaId()) {
             YQL_ENSURE(args.ComputesByStages);
-            YQL_ENSURE(args.ComputesByStages->GetMetaById(*args.Task, meta) || args.Task->GetMeta().UnpackTo(&meta), "cannot take meta on MetaId exists in tasks");
+            YQL_ENSURE(args.ComputesByStages->GetMetaById(task, meta) || task.GetMeta().UnpackTo(&meta), "cannot take meta on MetaId exists in tasks");
             tableKind = tableKindExtract(meta);
-        } else if (args.Task->GetMeta().UnpackTo(&meta)) {
+        } else if (task.GetMeta().UnpackTo(&meta)) {
             tableKind = tableKindExtract(meta);
         }
 
         if (tableKind == ETableKind::Datashard || tableKind == ETableKind::Olap) {
             YQL_ENSURE(args.ComputesByStages);
+<<<<<<< HEAD
             auto& info = args.ComputesByStages->UpsertTaskWithScan(*args.Task, meta);
             IActor* computeActor = CreateKqpScanComputeActor(
                 args.ExecuterId, args.TxId, args.Task, AsyncIoFactory, runtimeSettings, memoryLimits,
@@ -229,14 +272,28 @@ public:
             TActorId result = TlsActivationContext->Register(computeActor);
             info.MutableActorIds().emplace_back(result);
             return result;
+=======
+            auto& info = args.ComputesByStages->UpsertTaskWithScan(task, meta);
+            info.TraceId = NWilson::TTraceId(args.TraceId);
+            // Allocate bookkeeping before registering the actor.
+            auto& actorId = info.MutableActorIds().emplace_back();
+            IActor* computeActor = CreateKqpScanComputeActor(
+                args.ExecuterId, args.TxId, std::move(args.Task), AsyncIoFactory, runtimeSettings, memoryLimits,
+                std::move(args.TraceId),
+                std::move(schedulableOptions), args.BlockTrackingMode, std::move(args.UserToken), args.Database);
+            actorId = args.UseBatchPool
+                ? TlsActivationContext->Register(computeActor, TActorId(), TMailboxType::HTSwap, AppData()->BatchPoolId)
+                : TlsActivationContext->Register(computeActor);
+            return actorId;
+>>>>>>> a60f40b875b ([KIKIMR-27292] Share stage programs and parameters across KQP compute tasks (#64282))
         } else {
             std::shared_ptr<TGUCSettings> GUCSettings;
             if (!args.SerializedGUCSettings.empty()) {
                 GUCSettings = std::make_shared<TGUCSettings>(args.SerializedGUCSettings);
             }
             IActor* computeActor = NKqp::CreateKqpComputeActor(
-                args.ExecuterId, args.TxId, args.Task, AsyncIoFactory, runtimeSettings, memoryLimits,
-                std::move(args.TraceId), std::move(args.Arena),
+                args.ExecuterId, args.TxId, std::move(args.Task), AsyncIoFactory, runtimeSettings, memoryLimits,
+                std::move(args.TraceId),
                 FederatedQuerySetup, GUCSettings,
                 std::move(schedulableOptions), args.BlockTrackingMode, std::move(args.UserToken), args.Database);
             return args.ShareMailbox ? TlsActivationContext->AsActorContext().RegisterWithSameMailbox(computeActor) :

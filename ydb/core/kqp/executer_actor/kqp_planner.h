@@ -105,6 +105,10 @@ private:
     void PrepareToProcess();
     TString GetEstimationsInfo() const;
 
+<<<<<<< HEAD
+=======
+    NYql::NDqProto::TDqTask* SerializeTaskForExecution(const TTask& task, NYql::NDqProto::TDqTask* sharedProgram = nullptr);
+>>>>>>> a60f40b875b ([KIKIMR-27292] Share stage programs and parameters across KQP compute tasks (#64282))
     std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> SerializeRequest(const TRequestData& requestData);
     ui32 CalcSendMessageFlagsForNode(ui32 nodeId);
 

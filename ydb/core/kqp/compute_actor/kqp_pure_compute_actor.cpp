@@ -14,16 +14,17 @@ bool TKqpComputeActor::IsDebugLogEnabled(const TActorSystem* actorSystem) {
 }
 
 TKqpComputeActor::TKqpComputeActor(
-    const TActorId& executerId, ui64 txId, NDqProto::TDqTask* task, IDqAsyncIoFactory::TPtr asyncIoFactory,
+    const TActorId& executerId, ui64 txId, TDqTaskSettings&& task, IDqAsyncIoFactory::TPtr asyncIoFactory,
     const TComputeRuntimeSettings& settings, const TComputeMemoryLimits& memoryLimits,
-    NWilson::TTraceId traceId, TIntrusivePtr<NActors::TProtoArenaHolder> arena,
+    NWilson::TTraceId traceId,
     const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup, const TGUCSettings::TPtr& GUCSettings,
     NScheduler::TSchedulableActorOptions schedulableOptions,
     NKikimrConfig::TTableServiceConfig::EBlockTrackingMode mode,
     TIntrusiveConstPtr<NACLib::TUserToken> userToken,
     const TString& database
 )
-    : TBase(std::move(schedulableOptions), executerId, txId, task, std::move(asyncIoFactory), AppData()->FunctionRegistry, settings, memoryLimits, /* ownMemoryQuota = */ true, /* passExceptions = */ true, /*taskCounters = */ nullptr, std::move(traceId), std::move(arena), GUCSettings)
+    : TBase(std::move(schedulableOptions), executerId, txId, std::move(task), std::move(asyncIoFactory), AppData()->FunctionRegistry,
+        settings, memoryLimits, /* ownMemoryQuota = */ true, /* passExceptions = */ true, /*taskCounters = */ nullptr, std::move(traceId), GUCSettings)
     , ComputeCtx(settings.StatsMode)
     , FederatedQuerySetup(federatedQuerySetup)
     , BlockTrackingMode(mode)
@@ -44,6 +45,26 @@ TKqpComputeActor::TKqpComputeActor(
 void TKqpComputeActor::DoBootstrap() {
     const TActorSystem* actorSystem = TlsActivationContext->ActorSystem();
 
+<<<<<<< HEAD
+=======
+    if (const auto* modules = GetTask().FindTaskParam(NUdfStore::NWasm::WasmUdfModulesTaskParam)) {
+        try {
+            WasmQueryCompartment_.emplace(
+                NUdfStore::NWasm::ParseWasmUdfModulesTaskParam(*modules),
+                GetAllocatorPtr());
+        } catch (const std::exception& e) {
+            ErrorFromIssue(TIssuesIds::DEFAULT_ERROR, TStringBuilder()
+                << "Failed to acquire WASM query compartment: " << e.what());
+            return;
+        }
+    }
+
+    std::optional<NUdfStore::NWasm::TCurrentQueryCompartmentGuard> wasmGuard;
+    if (WasmQueryCompartment_ && WasmQueryCompartment_->HasHandle()) {
+        wasmGuard.emplace(WasmQueryCompartment_->MakeTlsGuard());
+    }
+
+>>>>>>> a60f40b875b ([KIKIMR-27292] Share stage programs and parameters across KQP compute tasks (#64282))
     TLogFunc logger;
     if (IsDebugLogEnabled(actorSystem)) {
         logger = [actorSystem, txId = this->GetTxId(), taskId = GetTask().GetId()] (const TString& message) {
@@ -70,9 +91,7 @@ void TKqpComputeActor::DoBootstrap() {
     settings.OptLLVM = (GetTask().HasUseLlvm() && GetTask().GetUseLlvm()) ? "--compile-options=disable-opt" : "OFF";
     settings.UseCacheForLLVM = AppData()->FeatureFlags.GetEnableLLVMCache();
 
-    for (const auto& [paramsName, paramsValue] : GetTask().GetTaskParams()) {
-        settings.TaskParams[paramsName] = paramsValue;
-    }
+    GetTask().CopyTaskParamsTo(settings.TaskParams);
 
     for (const auto& [paramsName, paramsValue] : GetTask().GetSecureParams()) {
         settings.SecureParams[paramsName] = paramsValue;
@@ -328,10 +347,10 @@ ui64 TKqpComputeActor::CalculateFreeSpace() const {
     return channelBufferSize > storedBytes ? channelBufferSize - storedBytes : 0;
 }
 
-IActor* CreateKqpComputeActor(const TActorId& executerId, ui64 txId, NDqProto::TDqTask* task,
+IActor* CreateKqpComputeActor(const TActorId& executerId, ui64 txId, TDqTaskSettings&& task,
     IDqAsyncIoFactory::TPtr asyncIoFactory,
     const TComputeRuntimeSettings& settings, const TComputeMemoryLimits& memoryLimits,
-    NWilson::TTraceId traceId, TIntrusivePtr<NActors::TProtoArenaHolder> arena,
+    NWilson::TTraceId traceId,
     const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup,
     const TGUCSettings::TPtr& GUCSettings,
     NScheduler::TSchedulableActorOptions schedulableOptions,
@@ -339,8 +358,8 @@ IActor* CreateKqpComputeActor(const TActorId& executerId, ui64 txId, NDqProto::T
     TIntrusiveConstPtr<NACLib::TUserToken> userToken,
     const TString& database
 ) {
-    return new TKqpComputeActor(executerId, txId, task, std::move(asyncIoFactory),
-        settings, memoryLimits, std::move(traceId), std::move(arena), federatedQuerySetup, GUCSettings, std::move(schedulableOptions), mode, std::move(userToken), database);
+    return new TKqpComputeActor(executerId, txId, std::move(task), std::move(asyncIoFactory),
+        settings, memoryLimits, std::move(traceId), federatedQuerySetup, GUCSettings, std::move(schedulableOptions), mode, std::move(userToken), database);
 }
 
 } // namespace NKqp

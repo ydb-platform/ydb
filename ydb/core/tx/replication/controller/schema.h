@@ -1,7 +1,6 @@
 #pragma once
 
 #include "replication.h"
-#include "replication_aggregate.h"
 #include "schema_sync.h"
 
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
@@ -38,7 +37,6 @@ struct TControllerSchema: NIceDb::Schema {
 
         struct SourceOffsetMismatch: Column<15, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
         struct FirstCommitProposed: Column<16, NScheme::NTypeIds::Bool> { static constexpr bool Default = true; };
-        struct Status: Column<19, NScheme::NTypeIds::Uint8> { using Type = EReplicationStatus; };
 
         using TKey = TableKey<Id>;
         using TColumns = TableColumns<
@@ -55,8 +53,7 @@ struct TControllerSchema: NIceDb::Schema {
             CommittedStep,
             CommittedTxId,
             SourceOffsetMismatch,
-            FirstCommitProposed,
-            Status
+            FirstCommitProposed
         >;
     };
 

@@ -119,9 +119,9 @@ public:
                 target->SetDstState(Replication->GetDesiredState() == TReplication::EState::Paused
                     ? TReplication::EDstState::Paused
                     : TReplication::EDstState::Ready);
-                const bool deferred = IsSchemaSync(Replication->GetConfig()) && Self->HasDeferredAlter(rid);
+                const bool deferred = IsSchemaSync(Replication->GetConfig()) && Replication->HasDeferredAlter();
                 if (wasAltering && !deferred) {
-                    Self->GetAggregate(*Replication).CompleteTransition();
+                    Replication->CompleteAlter();
                 }
             }
 
@@ -154,9 +154,10 @@ public:
                 const auto desired = Replication->GetDesiredState();
                 if (dstState == TReplication::EDstState::Alter && Replication->GetState() != desired
                     && (desired == TReplication::EState::Ready || desired == TReplication::EState::Paused)
-                    && !Self->HasDeferredAlter(rid) && Self->GetAggregate(*Replication).CompleteTransition())
+                    && !Replication->HasDeferredAlter() && Replication->CompleteAlter())
                 {
-                    Self->SaveStatus(db, *Replication);
+                    db.Table<Schema::Replications>().Key(rid).Update(
+                        NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()));
                 }
                 return true;
             }
@@ -178,7 +179,10 @@ public:
             target->SetIssue({});
         }
 
-        Self->SaveStatus(db, *Replication);
+        db.Table<Schema::Replications>().Key(rid).Update(
+            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
+            NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())
+        );
         db.Table<Schema::Targets>().Key(rid, tid).Update(
             NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(target->GetDstPathId().OwnerId),
             NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(target->GetDstPathId().LocalPathId),

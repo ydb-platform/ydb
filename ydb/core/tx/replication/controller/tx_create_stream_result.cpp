@@ -139,7 +139,10 @@ public:
             NIceDb::TUpdate<Schema::SrcStreams::SchemaChanges>(target->GetStreamSchemaChanges().value_or(false))
         );
         db.Table<Schema::Targets>().Key(rid, tid).Update<Schema::Targets::Issue>(target->GetIssue());
-        Self->SaveStatus(db, *Replication);
+        db.Table<Schema::Replications>().Key(rid).Update(
+            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
+            NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())
+        );
         Self->ResumeSchemaObjectRemoval(db, *Replication, *target, ctx.Now());
 
         return true;

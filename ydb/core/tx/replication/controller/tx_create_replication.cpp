@@ -53,6 +53,8 @@ public:
             NIceDb::TUpdate<Schema::Replications::PathLocalId>(pathId.LocalPathId),
             NIceDb::TUpdate<Schema::Replications::Config>(record.GetConfig().SerializeAsString()),
             NIceDb::TUpdate<Schema::Replications::Database>(record.GetDatabase()),
+            NIceDb::TUpdate<Schema::Replications::State>(initialState),
+            NIceDb::TUpdate<Schema::Replications::DesiredState>(initialState),
             NIceDb::TUpdate<Schema::Replications::FirstCommitProposed>(false)
         );
         if (IsSchemaSync(record.GetConfig())) {
@@ -63,11 +65,8 @@ public:
         }
         Replication = Self->Add(rid, pathId, std::move(*record.MutableConfig()), std::move(record.GetDatabase()));
         if (initialState == TReplication::EState::Paused) {
-            Replication->SetState(initialState);
-            Replication->SetDesiredState(initialState);
-            Self->GetAggregate(*Replication).Restore(false, std::nullopt);
+            Replication->Restore(initialState, initialState, false, {});
         }
-        Self->SaveStatus(db, *Replication);
 
         Result->Record.SetStatus(NKikimrReplication::TEvCreateReplicationResult::SUCCESS);
         return true;

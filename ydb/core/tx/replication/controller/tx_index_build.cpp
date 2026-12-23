@@ -641,12 +641,15 @@ public:
             } else {
                 target->SetDstState(TReplication::EDstState::Error);
                 target->SetIssue(ResultEvent->Get()->Error);
-                Self->GetAggregate(*Replication).RegisterFailure(ResultEvent->Get()->Error);
+                Replication->RegisterFailure(ResultEvent->Get()->Error);
                 db.Table<Schema::Targets>().Key(key.first, key.second).Update(
                     NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                     NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue())
                 );
-                Self->SaveStatus(db, *Replication);
+                db.Table<Schema::Replications>().Key(key.first).Update(
+                    NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
+                    NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())
+                );
             }
         }
 

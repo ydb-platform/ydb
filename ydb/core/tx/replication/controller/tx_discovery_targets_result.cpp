@@ -70,15 +70,16 @@ public:
             }
         } else {
             const auto error = JoinSeq(", ", Ev->Get()->Failed);
-            Self->GetAggregate(*Replication).RegisterFailure(TStringBuilder() << "Discovery error: " << error);
+            Replication->RegisterFailure(TStringBuilder() << "Discovery error: " << error);
 
             YDB_LOG_ERROR_CTX(ctx, "Discovery error",
                 {"rid", rid},
                 {"error", error});
         }
 
-        Self->SaveStatus(db, *Replication);
         db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
+            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
+            NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()),
             NIceDb::TUpdate<Schema::Replications::NextTargetId>(Replication->GetNextTargetId())
         );
 

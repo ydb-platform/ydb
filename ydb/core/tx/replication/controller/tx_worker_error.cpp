@@ -124,10 +124,11 @@ public:
                 return true;
             }
             NIceDb::TNiceDb db(txc.DB);
-            Self->GetAggregate(*replication).RegisterFailure(TStringBuilder() << Error << " Worker " << WorkerId << ".");
+            replication->RegisterFailure(TStringBuilder() << Error << " Worker " << WorkerId << ".");
             Self->ReplicationsWithSourceOffsetMismatch.insert(WorkerId.ReplicationId());
-            Self->SaveStatus(db, *replication);
             db.Table<Schema::Replications>().Key(WorkerId.ReplicationId()).Update(
+                NIceDb::TUpdate<Schema::Replications::State>(replication->GetState()),
+                NIceDb::TUpdate<Schema::Replications::Issue>(replication->GetIssue()),
                 NIceDb::TUpdate<Schema::Replications::SourceOffsetMismatch>(true));
             YDB_LOG_ERROR_CTX(ctx, "Destination source offset mismatch", {"worker", WorkerId}, {"issue", replication->GetIssue()});
             StopWorkers = true;
@@ -168,7 +169,10 @@ public:
         Self->SetReplicationError(*replication, *target);
 
         NIceDb::TNiceDb db(txc.DB);
-        Self->SaveStatus(db, *replication);
+        db.Table<Schema::Replications>().Key(WorkerId.ReplicationId()).Update(
+            NIceDb::TUpdate<Schema::Replications::State>(replication->GetState()),
+            NIceDb::TUpdate<Schema::Replications::Issue>(replication->GetIssue())
+        );
         db.Table<Schema::Targets>().Key(WorkerId.ReplicationId(), WorkerId.TargetId()).Update(
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
             NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue())

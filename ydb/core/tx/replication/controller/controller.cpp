@@ -208,7 +208,6 @@ void TController::Reset() {
     }
     Replications.clear();
     ReplicationsByPathId.clear();
-    ReplicationAggregates.clear();
     UpdateLagCounters();
     SchemaSyncCounts.clear();
     UpdateSchemaSyncCounters();
@@ -291,7 +290,7 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
     }
 
     const auto* wait = DoneWaits.FindPtr(replicationId);
-    if (!wait && HasDeferredAlter(replicationId)) {
+    if (!wait && replication->HasDeferredAlter()) {
         return false;
     }
     if (CommittingTxId && !CommitRetryScheduled) {
@@ -307,7 +306,7 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
 
 bool TController::ShouldPauseTargetsUntilDone(const TReplication& replication) const {
     return replication.GetDesiredState() == TReplication::EState::Done
-        && HasDeferredAlter(replication.GetId())
+        && replication.HasDeferredAlter()
         && !HasActiveSchemaBarrier(replication.GetId())
         && !IsSchemaSync(replication.GetConfig());
 }
@@ -326,7 +325,7 @@ void TController::PauseAlteringTargets(NIceDb::TNiceDb& db, const TReplication& 
 
 void TController::UpdateDoneWait(ui64 replicationId, NIceDb::TNiceDb& db, const TActorContext& ctx) {
     const auto replication = Find(replicationId);
-    if (!replication || !HasDeferredAlter(replicationId)
+    if (!replication || !replication->HasDeferredAlter()
         || replication->GetDesiredState() != TReplication::EState::Done
         || !replication->GetConfig().GetConsistencySettings().HasGlobal()
         || HasWorkBeforeAlter(replicationId))
@@ -361,11 +360,12 @@ bool TController::CanProposeGlobalCommit(const TReplication& replication) const 
     }
 
     const auto* wait = DoneWaits.FindPtr(replication.GetId());
-    return HasDeferredAlter(replication.GetId()) && (!wait || !wait->Expired);
+    return replication.HasDeferredAlter() && (!wait || !wait->Expired);
 }
 
 void TController::MaybeResumeDeferredAlter(ui64 replicationId, const TActorContext& ctx) {
-    if (HasDeferredAlter(replicationId) && !HasPendingAlter(replicationId)) {
+    const auto replication = Find(replicationId);
+    if (replication && replication->HasDeferredAlter() && !HasPendingAlter(replicationId)) {
         ctx.Send(ctx.SelfID, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
     }
 }
@@ -1440,7 +1440,6 @@ void TController::Remove(ui64 id) {
     it->second->SetLagChangedCallback({});
     it->second->SetProgressCallback({});
     ReplicationsByPathId.erase(it->second->GetPathId());
-    ReplicationAggregates.erase(id);
     Replications.erase(it);
     UpdateLagCounters();
     SchemaSyncCounts.erase(id);

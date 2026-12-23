@@ -53,9 +53,12 @@ public:
             YDB_LOG_ERROR_CTX(ctx, "Resolve resource id error",
                 {"rid", rid},
                 {"error", Ev->Get()->Error});
-            Self->GetAggregate(*Replication).RegisterFailure(Ev->Get()->Error);
+            Replication->RegisterFailure(Ev->Get()->Error);
 
-            Self->SaveStatus(db, *Replication);
+            db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
+                NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
+                NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())
+            );
         }
 
         return true;

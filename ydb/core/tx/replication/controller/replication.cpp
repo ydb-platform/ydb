@@ -426,18 +426,6 @@ public:
         return result;
     }
 
-    TVector<TString> GetTargetTablePaths() const {
-        TVector<TString> paths;
-        paths.reserve(Targets.size());
-        for (const auto& [_, target] : Targets) {
-            // State changes must take effect in retries of an in-flight commit.
-            if (target->GetDstState() != EDstState::Removing) {
-                paths.push_back(target->GetDstPath());
-            }
-        }
-        return paths;
-    }
-
     void Progress(const TActorContext& ctx) {
         if (State == EState::Done) {
             return;
@@ -543,6 +531,61 @@ public:
     void SetState(EState state, TString issue = {}) {
         State = state;
         Issue = TruncatedIssue(issue);
+        UpdateStatus();
+    }
+
+    void SetDesiredState(EState state) {
+        if (state == EState::Done && DesiredState != state) {
+            // Even a deferred DONE retires source lookups immediately. A subsequent
+            // DROP may need fresh lookups before the deferred reset has run.
+            ++CredentialsRevision;
+        }
+        DesiredState = state;
+        UpdateStatus();
+    }
+
+    void SetDeferredAlter(bool value) {
+        DeferredAlter = value;
+        UpdateStatus();
+    }
+
+    bool CompleteAlter() {
+        if ((State != EState::Ready && State != EState::Paused) || !PendingAlterTargets.empty()) {
+            return false;
+        }
+        SetState(DesiredState);
+        return true;
+    }
+
+    void UpdateStatus() {
+        switch (State) {
+        case EState::Done:
+            Status = EStatus::Done;
+            return;
+        case EState::Removing:
+            Status = EStatus::Removing;
+            return;
+        case EState::Error:
+            Status = EStatus::Error;
+            return;
+        case EState::Ready:
+        case EState::Paused:
+            break;
+        }
+
+        switch (DesiredState) {
+        case EState::Done:
+            Status = DeferredAlter ? EStatus::DoneInitiated : EStatus::Finishing;
+            return;
+        case EState::Paused:
+            Status = State == EState::Paused ? EStatus::Paused : EStatus::PauseInitiated;
+            return;
+        case EState::Ready:
+        case EState::Removing:
+        case EState::Error:
+            Status = State == EState::Paused && DeferredAlter ? EStatus::Paused : EStatus::Running;
+            return;
+        }
     }
 
     static void KeepResourceId(
@@ -674,6 +717,8 @@ private:
     EState State = EState::Ready;
     TString Issue;
     EState DesiredState = EState::Ready;
+    bool DeferredAlter = false;
+    EStatus Status = EStatus::Running;
     ui64 NextTargetId = 1;
     THashMap<ui64, TTarget> Targets;
     THashMap<ui64, TVector<TTargetCdcTopic*>> CdcChildren;
@@ -780,10 +825,6 @@ TVector<TReplication::ITarget*> TReplication::GetIndexTargets(const TString& tab
     return Impl->GetIndexTargets(tableSrcPath);
 }
 
-TVector<TString> TReplication::GetTargetTablePaths() const {
-    return Impl->GetTargetTablePaths();
-}
-
 bool IsTopicTarget(TReplication::ETargetKind kind) {
     return kind == TReplication::ETargetKind::Topic || kind == TReplication::ETargetKind::CdcTopic;
 }
@@ -874,8 +915,63 @@ const TString& TReplication::GetDatabase() const {
     return Impl->Database;
 }
 
-void TReplication::SetState(EState state, TString issue) {
+void TReplication::Restore(EState state, EState desiredState, bool deferredAlter, const TString& issue) {
     Impl->SetState(state, issue);
+    Impl->SetDesiredState(desiredState);
+    Impl->SetDeferredAlter(deferredAlter);
+}
+
+void TReplication::Pause() {
+    Impl->SetDesiredState(EState::Paused);
+}
+
+void TReplication::Resume() {
+    Impl->SetDesiredState(EState::Ready);
+}
+
+void TReplication::Finish() {
+    Impl->SetDesiredState(EState::Done);
+}
+
+void TReplication::Remove() {
+    Impl->SetDeferredAlter(false);
+    Impl->SetState(EState::Removing);
+}
+
+void TReplication::DeferAlter() {
+    Impl->SetDeferredAlter(true);
+}
+
+void TReplication::ResumeDeferredAlter() {
+    Impl->SetDeferredAlter(false);
+}
+
+bool TReplication::CompleteAlter() {
+    return Impl->CompleteAlter();
+}
+
+void TReplication::RegisterFailure(const TString& issue) {
+    Impl->SetState(EState::Error, issue);
+}
+
+void TReplication::RecoverFromFailure() {
+    if (Impl->State == EState::Error) {
+        Impl->SetState(EState::Ready);
+    }
+}
+
+void TReplication::RecoverPausedFromFailure() {
+    if (Impl->State == EState::Error) {
+        Impl->SetState(EState::Paused);
+    }
+}
+
+TReplication::EStatus TReplication::GetStatus() const {
+    return Impl->Status;
+}
+
+bool TReplication::HasDeferredAlter() const {
+    return Impl->DeferredAlter;
 }
 
 TReplication::EState TReplication::GetState() const {
@@ -888,15 +984,6 @@ const TString& TReplication::GetIssue() const {
 
 TReplication::EState TReplication::GetDesiredState() const {
     return Impl->DesiredState;
-}
-
-void TReplication::SetDesiredState(EState state) {
-    if (state == EState::Done && Impl->DesiredState != state) {
-        // Even a deferred DONE retires source lookups immediately. A subsequent
-        // DROP may need fresh lookups before the deferred reset has run.
-        ++Impl->CredentialsRevision;
-    }
-    Impl->DesiredState = state;
 }
 
 void TReplication::SetNextTargetId(ui64 value) {
@@ -1137,10 +1224,6 @@ void TReplication::AddPendingAlterTarget(ui64 id) {
 
 void TReplication::RemovePendingAlterTarget(ui64 id) {
     Impl->PendingAlterTargets.erase(id);
-}
-
-bool TReplication::CheckAlterDone() const {
-    return (Impl->State == EState::Ready || Impl->State == EState::Paused) && Impl->PendingAlterTargets.empty();
 }
 
 void TReplication::UpdateLag(ui64 targetId, std::optional<TDuration> lag) {

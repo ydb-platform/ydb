@@ -108,8 +108,11 @@ public:
             it = Self->SchemaBarriers.erase(it);
         }
 
-        Self->GetAggregate(*Replication).Remove();
-        Self->SaveStatus(db, *Replication);
+        Replication->Remove();
+        db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
+            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
+            NIceDb::TUpdate<Schema::Replications::DeferredAlter>(false)
+        );
 
         for (ui64 tid = 0; tid < Replication->GetNextTargetId(); ++tid) {
             auto* target = Replication->FindTarget(tid);

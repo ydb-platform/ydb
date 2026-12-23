@@ -384,8 +384,8 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         auto it = Self->SchemaBarriers.find(key);
         const bool canReplace = it != Self->SchemaBarriers.end() && CanReplaceBarrier(it->second, schema);
         const auto replication = Self->Find(key.first);
-        if ((canReplace || it == Self->SchemaBarriers.end()) && Self->HasDeferredAlter(key.first)
-            && replication && replication->GetDesiredState() == TReplication::EState::Done
+        if ((canReplace || it == Self->SchemaBarriers.end())
+            && replication && replication->HasDeferredAlter() && replication->GetDesiredState() == TReplication::EState::Done
             && IsGlobalConsistency(*replication)
             && !Self->HasWorkBeforeAlter(key.first))
         {
@@ -480,7 +480,9 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         target->SetDstState(TReplication::EDstState::Error);
         target->SetIssue(TString(error));
         Self->SetReplicationError(*replication, *target);
-        Self->SaveStatus(db, *replication);
+        db.Table<Schema::Replications>().Key(key.first).Update(
+            NIceDb::TUpdate<Schema::Replications::State>(replication->GetState()),
+            NIceDb::TUpdate<Schema::Replications::Issue>(replication->GetIssue()));
         db.Table<Schema::Targets>().Key(key.first, key.second).Update(
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
             NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
@@ -1258,9 +1260,11 @@ public:
                 Failed = true;
                 target->SetDstState(TReplication::EDstState::Error);
                 target->SetIssue(TStringBuilder() << "Schema change error: " << Event->Get()->Error);
-                Self->GetAggregate(*replication).RegisterFailure(
+                replication->RegisterFailure(
                     TStringBuilder() << "Error in target #" << target->GetId() << ": " << target->GetIssue());
-                Self->SaveStatus(db, *replication);
+                db.Table<Schema::Replications>().Key(key.first).Update(
+                    NIceDb::TUpdate<Schema::Replications::State>(replication->GetState()),
+                    NIceDb::TUpdate<Schema::Replications::Issue>(replication->GetIssue()));
                 db.Table<Schema::Targets>().Key(key.first, key.second).Update(
                     NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                     NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));

@@ -81,9 +81,9 @@ public:
                 {"tid", tid});
 
             // A deferred schema-sync alter completes only through TTxResumeDeferredAlter.
-            const bool deferred = (IsSchemaSync(Replication->GetConfig()) && Self->HasDeferredAlter(rid))
+            const bool deferred = (IsSchemaSync(Replication->GetConfig()) && Replication->HasDeferredAlter())
                 || Self->ShouldPauseTargetsUntilDone(*Replication);
-            if (!removing && !deferred && Self->GetAggregate(*Replication).CompleteTransition()) {
+            if (!removing && !deferred && Replication->CompleteAlter()) {
                 YDB_LOG_NOTICE_CTX(ctx, "Replication altered",
                     {"rid", rid},
                     {"state", Replication->GetDesiredState()});
@@ -107,9 +107,9 @@ public:
                 // Only this object fails: schema-sync rounds go on.
                 // This target may have been the last one a resume waited for.
                 if (Replication->GetState() != desired && desired == TReplication::EState::Ready
-                    && !Self->HasDeferredAlter(rid))
+                    && !Replication->HasDeferredAlter())
                 {
-                    Self->GetAggregate(*Replication).CompleteTransition();
+                    Replication->CompleteAlter();
                 }
             } else {
                 Self->SetReplicationError(*Replication, *target);
@@ -124,7 +124,10 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
         Self->EraseSchemaSyncOnDone(db, *Replication);
-        Self->SaveStatus(db, *Replication);
+        db.Table<Schema::Replications>().Key(rid).Update(
+            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
+            NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())
+        );
         db.Table<Schema::Targets>().Key(rid, tid).Update(
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
             NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue())

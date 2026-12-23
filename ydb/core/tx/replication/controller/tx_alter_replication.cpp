@@ -30,14 +30,14 @@ bool HasRelevantTransferConfigChanges(
             != nextSpecific.GetBatching().GetFlushIntervalMilliSeconds();
 }
 
-void ApplyDesiredState(TReplicationAggregate& aggregate, TReplication::EState desiredState) {
+void ApplyDesiredState(TReplication& replication, TReplication::EState desiredState) {
     switch (desiredState) {
     case TReplication::EState::Ready:
-        return aggregate.Resume();
+        return replication.Resume();
     case TReplication::EState::Paused:
-        return aggregate.Pause();
+        return replication.Pause();
     case TReplication::EState::Done:
-        return aggregate.Finish();
+        return replication.Finish();
     case TReplication::EState::Removing:
     case TReplication::EState::Error:
         break;
@@ -72,6 +72,7 @@ bool RetryPausedBootstrap(
     // A public config ALTER is an explicit retry even if the credential
     // reference is unchanged (its secret or source ACL may be fixed).
     // Persist the reset before Progress can start a replacement creator.
+    replication.RecoverPausedFromFailure();
     for (auto* target : replication.GetTargets()) {
         if (target->GetStreamState() != TReplication::EStreamState::Error) {
             continue;
@@ -307,7 +308,7 @@ public:
 
         auto desiredState = Replication->GetDesiredState();
         const bool doneReleased = desiredState == TReplication::EState::Done
-            && !Self->HasDeferredAlter(Replication->GetId());
+            && !Replication->HasDeferredAlter();
         if (record.HasSwitchState() && !Self->ReplicationsWithSourceOffsetMismatch.contains(Replication->GetId())) {
             switch (record.GetSwitchState().GetStateCase()) {
                 case NKikimrReplication::TReplicationState::kDone:
@@ -328,11 +329,14 @@ public:
         }
 
         if (alter && Replication->GetState() == TReplication::EState::Error) {
-            Self->GetAggregate(*Replication).RecoverFromFailure();
+            Replication->RecoverFromFailure();
             ResetFailedSchemaBarriers = true;
             EraseNodesIf(Self->TargetsWithStoppedIndexedTable, [rid = Replication->GetId()](const auto& key) {
                 return key.first == rid;
             });
+            if (desiredState == TReplication::EState::Error) {
+                desiredState = TReplication::EState::Ready;
+            }
         }
 
         NIceDb::TNiceDb db(txc.DB);
@@ -341,8 +345,12 @@ public:
             FailHeldTargets(db, ctx);
         }
 
+        auto issue = Replication->GetIssue();
         if (alter) {
-            ApplyDesiredState(Self->GetAggregate(*Replication), desiredState);
+            ApplyDesiredState(*Replication, desiredState);
+            if (desiredState == TReplication::EState::Ready) {
+                issue = "";
+            }
         }
 
         Replication->SetConfig(std::move(newConfig));
@@ -358,7 +366,7 @@ public:
             ChecksumsAborted = Self->AbortChecksums(*Replication, db, ctx.Now());
         }
         if (!alter && RetryPausedBootstrap(*Replication, db, ctx)) {
-            Self->GetAggregate(*Replication).RecoverPausedFromFailure();
+            issue.clear();
         }
         if (ResetFailedSchemaBarriers) {
             RecoverFailedSchemaBarriers(db);
@@ -386,12 +394,14 @@ public:
         }
 
         db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
-            NIceDb::TUpdate<Schema::Replications::Config>(Replication->GetConfig().SerializeAsString())
+            NIceDb::TUpdate<Schema::Replications::Config>(Replication->GetConfig().SerializeAsString()),
+            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
+            NIceDb::TUpdate<Schema::Replications::DesiredState>(desiredState),
+            NIceDb::TUpdate<Schema::Replications::Issue>(issue)
         );
 
         if (!alter) {
-            Self->SaveStatus(db, *Replication);
-            if (!Self->HasDeferredAlter(Replication->GetId())) {
+            if (!Replication->HasDeferredAlter()) {
                 Replication->ResetCredentials(ctx);
             }
             Result->Record.SetStatus(NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
@@ -406,8 +416,9 @@ public:
             ? Self->HasWorkBeforeAlter(Replication->GetId())
             : Self->HasPendingAlter(Replication->GetId());
         if (!recoverReady && pending) {
-            Self->GetAggregate(*Replication).RegisterUnfinishedWork();
-            Self->SaveStatus(db, *Replication);
+            Replication->DeferAlter();
+            db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
+                NIceDb::TUpdate<Schema::Replications::DeferredAlter>(true));
             YDB_LOG_NOTICE_CTX(ctx, "Defer replication alter until pending work and GLOBAL commits complete",
                 {"rid", Replication->GetId()});
             if (Self->ShouldPauseTargetsUntilDone(*Replication)) {
@@ -462,9 +473,10 @@ public:
             alter = true;
         }
 
-        const bool completed = Self->GetAggregate(*Replication).CompleteTransition();
-        Self->SaveStatus(db, *Replication);
-        if (completed) {
+        if (Replication->CompleteAlter()) {
+            db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
+                NIceDb::TUpdate<Schema::Replications::State>(desiredState)
+            );
             Self->EraseSchemaSyncOnDone(db, *Replication);
         }
 
@@ -549,7 +561,8 @@ public:
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         const auto replicationId = Event->Get()->ReplicationId;
-        if (!Self->HasDeferredAlter(replicationId)) {
+        const auto replication = Self->Find(replicationId);
+        if (!replication || !replication->HasDeferredAlter()) {
             return true;
         }
 
@@ -561,9 +574,11 @@ public:
         }
 
         Self->DoneWaits.erase(replicationId);
-        Replication = Self->Find(replicationId);
-        Self->GetAggregate(*Replication).RegisterWorkFinished();
+        Replication = replication;
+        Replication->ResumeDeferredAlter();
         Replication->ResetCredentials(ctx);
+        db.Table<Schema::Replications>().Key(replicationId).Update(
+            NIceDb::TUpdate<Schema::Replications::DeferredAlter>(false));
 
         for (ui64 tid = 0; tid < Replication->GetNextTargetId(); ++tid) {
             auto* target = Replication->FindTarget(tid);
@@ -585,9 +600,9 @@ public:
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
         }
 
-        const bool completed = Self->GetAggregate(*Replication).CompleteTransition();
-        Self->SaveStatus(db, *Replication);
-        if (completed) {
+        if (Replication->CompleteAlter()) {
+            db.Table<Schema::Replications>().Key(replicationId).Update(
+                NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()));
             Self->EraseSchemaSyncOnDone(db, *Replication);
         }
 

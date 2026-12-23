@@ -38,6 +38,17 @@ public:
         Error = Max<ui8>()
     };
 
+    enum class EStatus: ui8 {
+        Running,
+        PauseInitiated,
+        Paused,
+        DoneInitiated,
+        Finishing,
+        Done,
+        Removing,
+        Error,
+    };
+
     enum class ETargetKind: ui8 {
         Table,
         IndexTable,
@@ -167,9 +178,6 @@ public:
         virtual IActor* CreateWorkerRegistar(const TActorContext& ctx) const = 0;
     };
 
-    friend class TTargetBase;
-    void AddPendingAlterTarget(ui64 id);
-    void RemovePendingAlterTarget(ui64 id);
     void UpdateLag(ui64 targetId, std::optional<TDuration> lag);
 
     struct TDropOp {
@@ -192,7 +200,6 @@ public:
     TConstArrayRef<TTargetCdcTopic*> GetCdcChildren(ui64 parentId) const;
     bool HasIndexTableTargets() const;
     TVector<ITarget*> GetIndexTargets(const TString& tableSrcPath) const; // IndexTable targets of the table
-    TVector<TString> GetTargetTablePaths() const;
 
     bool IsExpectedTargetDiscoverer(const TActorId& actorId) const;
     void FinishTargetDiscovery();
@@ -216,11 +223,25 @@ public:
     void SetLocation(const NKikimrReplication::TReplicationLocationConfig& location);
     void ResetCredentials(const TActorContext& ctx);
     const NKikimrReplication::TReplicationConfig& GetConfig() const;
-    void SetState(EState state, TString issue = {});
+
+    void Restore(EState state, EState desiredState, bool deferredAlter, const TString& issue);
+    void Pause();
+    void Resume();
+    void Finish();
+    void Remove();
+    void DeferAlter();
+    void ResumeDeferredAlter();
+    bool CompleteAlter();
+    void RegisterFailure(const TString& issue);
+    void RecoverFromFailure();
+    void RecoverPausedFromFailure();
+
+    EStatus GetStatus() const;
     EState GetState() const;
     EState GetDesiredState() const;
-    void SetDesiredState(EState state);
+    bool HasDeferredAlter() const;
     const TString& GetIssue() const;
+
     const std::optional<TDuration> GetLag() const;
     void SetLagChangedCallback(std::function<void()> callback);
     void SetProgressCallback(std::function<void()> callback);
@@ -240,8 +261,6 @@ public:
     bool IsExpectedResourceIdResolver(const TActorId& actorId) const;
 
     const TString& GetDatabase() const;
-
-    bool CheckAlterDone() const;
 
     // Schema sync rounds: one poller at a time, started by Progress when due.
     bool IsExpectedSchemaPoller(const TActorId& actorId, ui64 roundId) const;
@@ -278,6 +297,10 @@ public:
     const std::optional<TDropOp>& GetDropOp() const;
 
 private:
+    friend class TTargetBase;
+    void AddPendingAlterTarget(ui64 id);
+    void RemovePendingAlterTarget(ui64 id);
+
     class TImpl;
     std::shared_ptr<TImpl> Impl;
     std::optional<TDropOp> DropOp;

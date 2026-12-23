@@ -79,24 +79,18 @@ class TController::TTxInit: public TTxBase {
             const auto database = rowset.GetValue<Schema::Replications::Database>();
 
             auto replication = Self->Add(rid, pathId, config, database);
-            replication->SetState(state, issue);
+            replication->Restore(state, desiredState,
+                rowset.GetValueOrDefault<Schema::Replications::DeferredAlter>(false), issue);
             if (rowset.GetValueOrDefault<Schema::Replications::SourceOffsetMismatch>(false)) {
                 Self->ReplicationsWithSourceOffsetMismatch.insert(rid);
             }
             replication->SetNextTargetId(nextTid);
-            replication->SetDesiredState(desiredState);
             Self->CommittedVersions[rid] = TRowVersion(
                 rowset.GetValueOrDefault<Schema::Replications::CommittedStep>(0),
                 rowset.GetValueOrDefault<Schema::Replications::CommittedTxId>(0));
             if (rowset.GetValueOrDefault<Schema::Replications::FirstCommitProposed>(true)) {
                 Self->ReplicationsWithProposedFirstCommit.insert(rid);
             }
-            std::optional<EReplicationStatus> savedStatus;
-            if (rowset.HaveValue<Schema::Replications::Status>()) {
-                savedStatus = rowset.GetValue<Schema::Replications::Status>();
-            }
-            Self->GetAggregate(*replication).Restore(
-                rowset.GetValueOrDefault<Schema::Replications::DeferredAlter>(false), savedStatus);
 
             if (!rowset.Next()) {
                 return false;

@@ -14767,13 +14767,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             return test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(test.Sender)->Get()->Html;
         };
         const TString originalLog = operationsLog();
-        for (const TString& value : {
-                "",
-                "bogus",
-                "nope",
-                "TRUE",
-                "2",
-        }) {
+        for (const TString& value : {"", "bogus", "nope", "TRUE", "2"}) {
             const auto result = test.Update({
                 {"resetAllowedMetrics", value},
                 {"MaxBootBatchSize", "23"},

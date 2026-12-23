@@ -220,7 +220,18 @@ bool SelectLookupKeys(const IOperator& leftInput, const IOperator& rightInput, T
     }
 
     const auto valid = [&](const TLookupKey& key) { return typesMatch(key, allowCast); };
-    return std::ranges::all_of(keys.LookupKeys, valid) && std::ranges::all_of(keys.PrefixKeys, valid);
+    const auto validProbe = [&](const TLookupKey& key) {
+        if (valid(key)) {
+            return true;
+        }
+        // A repeated integer probe can use SafeCast below level 4. Overflow gives a null probe.
+        const auto* target = StripOptional(rightInput.GetIUType(key.RightIU, ctx));
+        const bool repeated = std::ranges::find(keys.ResidualKeys, key.Column, &TLookupKey::Column) != keys.ResidualKeys.end();
+        return repeated && target && target->GetKind() == ETypeAnnotationKind::Data
+            && IsDataTypeIntegral(target->Cast<TDataExprType>()->GetSlot())
+            && typesMatch(key, /*allowMixed=*/true);
+    };
+    return std::ranges::all_of(keys.LookupKeys, validProbe) && std::ranges::all_of(keys.PrefixKeys, valid);
 }
 
 // Multiple equalities on the same lookup column can be checked on the left row alone.

@@ -1443,7 +1443,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
     // A lookup key of another type than its key column is cast to the column type when the cast keeps equality: an
     // integer to another integer, Utf8 to String. A value out of the range of the column must find no row, as a hash join
     // finds none. Other types fall back to a map join since a shuffle by different key types could lose matches.
-    // Below level 4 the probe needs an exact type match. A second equality on its column is checked on the fetched row.
+    // Below level 4 a repeated integer lookup key can use a checked cast when none of its equalities has an exact type.
     Y_UNIT_TEST_TWIN(LookupJoinKeyTypes, CostBased) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
@@ -1462,6 +1462,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
                 id  Int64 NOT NULL,
                 k32 Int32,
                 k64 Int64,
+                other64 Int64 NOT NULL,
                 kd  Double,
                 ks  Utf8,
                 PRIMARY KEY (id)
@@ -1492,10 +1493,12 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             NYdb::TValueBuilder rows;
             rows.BeginList();
             for (i64 id = 0; id < 10; ++id) {
+                const i64 k64 = id == 9 ? (i64(1) << 32) + 2 : id * 2;
                 rows.AddListItem().BeginStruct()
                     .AddMember("id").Int64(id)
                     .AddMember("k32").OptionalInt32(id * 2)
-                    .AddMember("k64").OptionalInt64(id == 9 ? (i64(1) << 32) + 2 : id * 2)
+                    .AddMember("k64").OptionalInt64(k64)
+                    .AddMember("other64").Int64(id == 9 ? k64 : id)
                     .AddMember("kd").OptionalDouble(id == 1 ? 2.5 : id * 2.0)
                     .AddMember("ks").OptionalUtf8(ToString(id * 2))
                     .EndStruct();
@@ -1547,7 +1550,11 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             {"exact key first", "l.k64 = r.id AND l.k32 = r.id", "r64", "JOIN", EPlan::Lookup, matched},
             {"residual rejects a hit", "l.k32 = r.id AND l.id = r.id", "r32", "LEFT JOIN", EPlan::Lookup,
              R"([[0;[100]];[1;#];[2;#];[3;#];[4;#];[5;#];[6;#];[7;#];[8;#];[9;#]])"},
-            {"no exact key", "l.id = r.id AND l.k64 = r.id", "r32", "JOIN", castPlan, R"([[0;[100]]])"},
+            {"no exact key", "l.id = r.id AND l.k64 = r.id", "r32", "JOIN", EPlan::CastLookup, R"([[0;[100]]])"},
+            {"repeated keys agree out of Int32 range", "l.other64 = r.id AND l.k64 = r.id", "r32", "LEFT JOIN", EPlan::CastLookup,
+             R"([[0;[100]];[1;#];[2;#];[3;#];[4;#];[5;#];[6;#];[7;#];[8;#];[9;#]])"},
+            {"repeated key with Double", "l.kd = r.id AND l.k64 = r.id", "r32", "JOIN", EPlan::Broadcast,
+             R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
             {"unrelated residual", "l.k64 = r.id AND l.k32 = r.v", "r64", "JOIN", CostBased ? EPlan::Lookup : EPlan::Broadcast, "[]"},
         };
 

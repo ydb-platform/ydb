@@ -155,8 +155,9 @@ public:
 
         auto settings = Build<TCoNameValueTupleList>(ctx, read.Pos());
 
+        auto consumerName = State_->Configuration->Consumer.Get();
         if (auto consumer = topicKeyParser.GetConsumer()) {
-            if (!State_->IsYtflowEngine()) {
+            if (!State_->EnableConsumerHint) {
                 ctx.AddError(TIssue(ctx.GetPosition(consumer->Pos()), "CONSUMER hint is not supported"));
                 return nullptr;
             }
@@ -167,7 +168,24 @@ public:
                 ctx.AddError(TIssue(ctx.GetPosition(consumer->Pos()), "CONSUMER must not be empty"));
                 return nullptr;
             }
+            consumerName = TString(consumer->Child(1)->Content());
             settings.Add(std::move(consumer));
+        }
+
+        // Metadata is shared by all reads of a topic, but each read can select its own consumer.
+        if (consumerName && !consumerName->empty() && topicMeta->FederatedTopic) {
+            for (const auto& topic : *topicMeta->FederatedTopic) {
+                // A zero partition count means that topic description failed or the physical cluster is unavailable for read.
+                if (topic.PartitionsCount && !topic.Consumers.contains(*consumerName)) {
+                    TStringBuilder message;
+                    message << "Consumer `" << *consumerName << "` does not exist in topic `" << topicKeyParser.GetTopicPath() << '`';
+                    if (!topic.Info.Name.empty()) {
+                        message << " on cluster `" << topic.Info.Name << '`';
+                    }
+                    ctx.AddError(TIssue(ctx.GetPosition(read.Pos()), message));
+                    return nullptr;
+                }
+            }
         }
 
         bool hasDateTimeFormat = false;

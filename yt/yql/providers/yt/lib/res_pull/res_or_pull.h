@@ -9,6 +9,7 @@
 
 #include <library/cpp/yson/writer.h>
 
+#include <util/stream/holder.h>
 #include <util/stream/length.h>
 #include <util/generic/maybe.h>
 #include <util/generic/vector.h>

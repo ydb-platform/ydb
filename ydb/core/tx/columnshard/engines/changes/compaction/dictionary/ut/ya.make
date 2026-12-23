@@ -5,6 +5,7 @@ SIZE(SMALL)
 PEERDIR(
     ydb/core/formats/arrow/accessor/composite
     ydb/core/formats/arrow/accessor/dictionary
+    ydb/core/formats/arrow/accessor/plain
     ydb/core/tx/columnshard/counters
     ydb/core/tx/columnshard/engines
     ydb/core/tx/columnshard/test_helper

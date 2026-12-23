@@ -354,7 +354,19 @@ namespace NKikimr::NBlobDepot {
         }
 #undef FORWARD_STORAGE_PROXY
 
+        bool IsRecommissioning() const {
+            return Recommissioning || (GroupInfo &&
+                GroupInfo->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING);
+        }
+
         void PassAway() override {
+            if (IsRecommissioning()) {
+                // NodeWarden installs the replacement service before retiring this agent.
+                const auto proxy = TActivationContext::ActorSystem()->LookupLocalService(MakeBlobStorageProxyID(VirtualGroupId));
+                if (proxy && proxy != SelfId()) {
+                    ForwardPendingEvents();
+                }
+            }
             ClearPendingEventQueue("BlobDepot agent destroyed");
             // Destruction releases outstanding subrequests. Normal PUT error cleanup can also issue
             // new tablet requests, so shutdown only needs to send each client's terminal reply.
@@ -377,12 +389,16 @@ namespace NKikimr::NBlobDepot {
                 return;
             }
             Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()),
-                new NStorage::TEvNodeWardenReleaseBlobDepotS3Router(TabletId, std::exchange(S3RouterGeneration, 0)));
+                NActors::NewEvent<NStorage::TEvNodeWardenReleaseBlobDepotS3Router>(TabletId, std::exchange(S3RouterGeneration, 0)));
             S3WrapperId = {};
         }
 
         void Handle(TEvBlobStorage::TEvConfigureProxy::TPtr ev) {
             bool done = false;
+            if (const auto& id = ev->Get()->PhysicalProxyId) {
+                Y_ABORT_UNLESS(!ProxyId);
+                ProxyId = id;
+            }
             GroupInfo = ev->Get()->Info;
             if (const auto& info = GroupInfo) {
                 Y_ABORT_UNLESS(info->BlobDepotId);
@@ -455,6 +471,9 @@ namespace NKikimr::NBlobDepot {
 
         TIntrusivePtr<TBlobStorageGroupInfo> GroupInfo;
         bool ManagedBridgeChild = false;
+        bool Recommissioning = false;
+        std::unique_ptr<TEvBlobDepot::TEvPushNotifyResult> PendingRecommissionAck;
+        NKikimrBlobDepot::ERecommissionAdmission RecommissionAdmission = NKikimrBlobDepot::RECOMMISSION_OPEN;
         ui32 BlobDepotGeneration = 0;
         std::optional<ui32> DecommitGroupId;
         NKikimrBlobStorage::TPDiskSpaceColor::E SpaceColor = {};
@@ -518,11 +537,12 @@ namespace NKikimr::NBlobDepot {
         protected:
             TIntrusivePtr<TBlobStorageGroupInfo> EncryptionInfo;
             std::unique_ptr<IEventHandle> Event; // original query event
+            size_t ChargedBytes = 0;
             const TMonotonic Received;
             const ui64 QueryId;
             mutable TString QueryIdString;
             const TMonotonic StartTime;
-            const TInstant Deadline;
+            TInstant Deadline;
             TMonotonic DeadlineMonotonic;
             std::multimap<TMonotonic, TQuery*>::iterator QueryWatchdogMapIter;
             NLog::EPriority WatchdogPriority = NLog::PRI_WARN;
@@ -533,6 +553,7 @@ namespace NKikimr::NBlobDepot {
             bool CheckLocalBridgeGeneration();
             void IssueGenerationCheck();
             void SendSuccess(std::unique_ptr<IEventBase> response);
+            void ReleaseCharge(size_t bytes);
             ui32 BlockChecksRemain = 3;
             NWilson::TSpan Span;
 
@@ -544,11 +565,13 @@ namespace NKikimr::NBlobDepot {
 
             std::optional<ui32> GetBridgeGroupGeneration() const;
             TRope CryptPayload(const TRope& buffer, TLogoBlobID id, ui32 offset) const;
+            bool TryCharge(size_t bytes);
             void Start();
             void HandleGenerationCheck(const NKikimrBlobDepot::TEvBridgeScanResult& result);
             ui32 RacingGeneration = 0;
             ui64 GetQueryNumber() const { return QueryId; }
             TInstant GetDeadline() const { return Deadline; }
+            void LimitHotWriteCreditWait();
             ui64 HotWriteCreditNeeded = 0;
             bool HotWriteCreditFailOnSlowDown = false;
             virtual void OnHotWriteCredit() { Y_ABORT(); }
@@ -572,17 +595,20 @@ namespace NKikimr::NBlobDepot {
             virtual void Initiate() = 0;
 
             virtual void OnUpdateBlock() {}
+            virtual void OnBlockConfirmed(ui32 /*blockedGeneration*/) { Y_ABORT(); }
             virtual void OnRead(ui64 /*tag*/, TReadOutcome&& /*outcome*/) {}
             virtual void OnIdAllocated(bool /*success*/, const TString& /*errorReason*/) {}
             virtual void OnDestroy(bool /*success*/) {}
             virtual void OnCheckIntegrity(TCheckOutcome&& /*outcome*/) {}
 
-            NKikimrProto::EReplyStatus CheckBlockForTablet(ui64 tabletId, std::optional<ui32> generation,
-                ui32 *blockedGeneration = nullptr);
+            NKikimrProto::EReplyStatus CheckBlockForTablet(ui64 tabletId, ui32 generation);
+            void ConfirmBlock(ui64 tabletId);
+            ui32 GetKnownBlock(ui64 tabletId) const;
 
             using TFinishCallback = std::function<void(NKikimrProto::EReplyStatus, TString, const char*)>;
             void IssueReadS3(const TString& key, ui32 offset, ui32 len, TFinishCallback finish, ui64 readId);
 
+            void LimitDeadline(TMonotonic deadline);
             void LimitS3Deadline(TInstant callerDeadline);
             void IssueWriteS3(TString&& key, TRope&& buffer, TLogoBlobID id, TS3Locator locator);
 
@@ -629,14 +655,12 @@ namespace NKikimr::NBlobDepot {
 
         ui64 HotWriteCreditEpoch = 0;
         ui64 HotWriteCreditAvailable = 0;
-        // Include fixed request storage so tiny writes also stay bounded during an outage.
-        static constexpr ui64 HotWriteCreditWaiterOverhead = sizeof(TQuery) + sizeof(TEvBlobStorage::TEvPut) + sizeof(IEventHandle);
-        ui64 HotWriteCreditQueueBytes = 0;
+        bool SupportsHotWriteCreditRefill = false;
         bool HotWriteCreditInFlight = false;
         bool HotWriteCreditReturnScheduled = false;
         TIntrusiveList<TQuery, TPendingHotWriteCredit> QueriesWaitingForHotWriteCredit;
 
-        bool EnsureHotWriteCredit(TQuery *query, ui64 bytes, bool failOnSlowDown);
+        bool ReserveHotWriteCredit(TQuery *query, ui64 bytes, bool failOnSlowDown);
         bool RemoveHotWriteCreditWaiter(TQuery *query);
         void ProcessHotWriteCreditQueue();
         void ScheduleReturnIdleHotWriteCredits();
@@ -675,8 +699,9 @@ namespace NKikimr::NBlobDepot {
         // Dispatch stays FIFO, while deadlines can expire in a different order.
         TPendingEventExpirations PendingEventExpirations;
         TWakeupTimer PendingEventQueueTimer;
-        size_t PendingEventBytes = 0;
-        static constexpr size_t MaxPendingEventBytes = 32'000'000; // ~32 MB
+        // Queued events and executing queries share one budget, including their S3 read requests.
+        size_t RequestBytes = 0;
+        static constexpr size_t MaxRequestBytes = 32'000'000;
         static constexpr TDuration EventExpirationTime = TDuration::Seconds(60);
         // A query cancellation can unlink pending reads during agent destruction.
         std::list<ui64> PendingS3Reads;
@@ -689,12 +714,14 @@ namespace NKikimr::NBlobDepot {
         template<ui32 EventType> TQuery *CreateQuery(std::unique_ptr<IEventHandle> ev, TMonotonic received);
         void HandleStorageProxy(TAutoPtr<IEventHandle> ev);
 
+        bool CanReadWhileDraining(IEventHandle& ev) const;
         void HandlePendingEvent();
+        void ForwardPendingEvents();
         void HandleProcessPendingEvent();
         TPendingEvent ExtractPendingEvent(TPendingEventQueue::iterator it);
         void ExpirePendingEvent(TPendingEventQueue::iterator it);
         void ClearPendingEventQueue(const TString& reason);
-        void ProcessStorageEvent(std::unique_ptr<IEventHandle> ev, TMonotonic received);
+        void ProcessStorageEvent(std::unique_ptr<IEventHandle> ev, TMonotonic received, size_t size);
         void SchedulePendingEventQueueWatchdog();
         void HandlePendingEventQueueWatchdog(const TAutoPtr<IEventHandle>& ev);
         void Handle(TEvBlobStorage::TEvBunchOfEvents::TPtr ev);

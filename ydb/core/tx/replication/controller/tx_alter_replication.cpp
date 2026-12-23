@@ -82,8 +82,11 @@ class TController::TTxAlterReplication: public TTxBase {
     THolder<TEvController::TEvAlterReplicationResult> Result;
     TReplication::TPtr Replication;
     bool ResetFailedSchemaBarriers = false;
+    bool ChecksumsAborted = false;
     TVector<std::pair<ui64, ui64>> AlterersToStop;
+    TVector<std::pair<ui64, ui64>> FailedTargets;
     THashSet<TWorkerId> BarrierWorkersToRestart;
+    bool RetriedRemovals = false;
 
     static bool ShouldCancelBarrier(const TSchemaBarrier& barrier, bool targetUnavailable) {
         return barrier.Phase == ESchemaBarrierPhase::Error
@@ -155,6 +158,7 @@ class TController::TTxAlterReplication: public TTxBase {
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(0),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(TString()),
                 NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+                NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(TString()),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));
         }
     }
@@ -227,6 +231,29 @@ class TController::TTxAlterReplication: public TTxBase {
         }
     }
 
+    // Rounds stop once DONE is requested, so no round would ever confirm or release a hold.
+    void FailHeldTargets(NIceDb::TNiceDb& db, const TActorContext& ctx) {
+        const auto rid = Replication->GetId();
+        for (auto* target : Replication->GetTargets()) {
+            auto error = Replication->ReleaseHeldTarget(target->GetId());
+            if (!error) {
+                continue;
+            }
+            db.Table<Schema::Targets>().Key(rid, target->GetId()).UpdateToNull<Schema::Targets::HeldError>();
+            if (target->GetDstState() == TReplication::EDstState::Removing) {
+                continue;
+            }
+            target->SetDstState(TReplication::EDstState::Error);
+            target->SetIssue(*error);
+            Self->SetReplicationError(*Replication, *target);
+            FailedTargets.emplace_back(rid, target->GetId());
+            db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+            YDB_LOG_ERROR_CTX(ctx, "Held worker error failed by DONE", {"rid", rid}, {"tid", target->GetId()}, {"error", *error});
+        }
+    }
+
 public:
     explicit TTxAlterReplication(TController* self, TEvController::TEvAlterReplication::TPtr& ev)
         : TTxBase("TxAlterReplication", self)
@@ -291,9 +318,18 @@ public:
         if (alter && Replication->GetState() == TReplication::EState::Error) {
             Replication->SetState(TReplication::EState::Ready);
             ResetFailedSchemaBarriers = true;
+            EraseNodesIf(Self->TargetsWithStoppedIndexedTable, [rid = Replication->GetId()](const auto& key) {
+                return key.first == rid;
+            });
             if (desiredState == TReplication::EState::Error) {
                 desiredState = TReplication::EState::Ready;
             }
+        }
+
+        NIceDb::TNiceDb db(txc.DB);
+        // After the step out of Error: an error the user has not seen keeps DONE from completing.
+        if (desiredState == TReplication::EState::Done) {
+            FailHeldTargets(db, ctx);
         }
 
         auto issue = Replication->GetIssue();
@@ -305,12 +341,17 @@ public:
         }
 
         Replication->SetConfig(std::move(newConfig));
+        if (Replication->GetConfig().HasSchemaSync()) {
+            Result->Record.SetSchemaSyncEnabled(IsSchemaSync(Replication->GetConfig()));
+        }
 
         if (record.HasLocation()) {
             Replication->SetLocation(record.GetLocation());
         }
 
-        NIceDb::TNiceDb db(txc.DB);
+        if (alter && (desiredState == TReplication::EState::Paused || desiredState == TReplication::EState::Done)) {
+            ChecksumsAborted = Self->AbortChecksums(*Replication, db, ctx.Now());
+        }
         if (!alter && RetryPausedBootstrap(*Replication, db, ctx)) {
             issue.clear();
         }
@@ -336,6 +377,7 @@ public:
                     );
                 }
             }
+            RetriedRemovals = Self->RetryFailedSchemaSyncRemovals(db, *Replication);
         }
 
         db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
@@ -362,7 +404,8 @@ public:
                 NIceDb::TUpdate<Schema::Replications::DeferredAlter>(true));
             YDB_LOG_NOTICE_CTX(ctx, "Defer replication alter until schema barriers complete",
                 {"rid", Replication->GetId()});
-            if (BarrierWorkersToRestart.empty()) {
+            // Restarted removals have nothing else to start their removers.
+            if (BarrierWorkersToRestart.empty() && !RetriedRemovals) {
                 Replication.Reset();
             }
             return true;
@@ -371,7 +414,8 @@ public:
         Replication->ResetCredentials(ctx);
         for (ui64 tid = 0; tid < Replication->GetNextTargetId(); ++tid) {
             auto* target = Replication->FindTarget(tid);
-            if (!target) {
+            if (!target || Self->IsSchemaSyncRemoval(*Replication, *target)) {
+                // A state change must not bring back a target that schema sync is removing (H11).
                 continue;
             }
 
@@ -412,6 +456,7 @@ public:
             db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
                 NIceDb::TUpdate<Schema::Replications::State>(desiredState)
             );
+            Self->EraseSchemaSyncOnDone(db, *Replication);
         }
 
         if (alter) {
@@ -433,14 +478,23 @@ public:
             Self->StopSchemaChangeDstAlter(key, ctx);
         }
 
+        for (const auto& key : FailedTargets) {
+            Self->StopIndexedTableWorkers(key);
+        }
+
         if (Result) {
             ctx.Send(Ev->Sender, Result.Release(), 0, Ev->Cookie);
         }
 
         if (Replication) {
             Replication->Progress(ctx);
+        } else if (auto replication = Self->Find(TPathId::FromProto(Ev->Get()->Record.GetPathId()))) {
+            Self->UpdateSchemaSyncCounters(replication->GetId());
         }
 
+        if (ChecksumsAborted) {
+            Self->RunTxChecksum(ctx);
+        }
         Self->RunTxIndexBuild(ctx);
 
         for (const auto& id : BarrierWorkersToRestart) {
@@ -499,7 +553,9 @@ public:
 
         for (ui64 tid = 0; tid < Replication->GetNextTargetId(); ++tid) {
             auto* target = Replication->FindTarget(tid);
-            if (!target || KeepsRemovingOnAlter(*target, Replication->GetDesiredState())) {
+            if (!target || KeepsRemovingOnAlter(*target, Replication->GetDesiredState())
+                || Self->IsSchemaSyncRemoval(*Replication, *target))
+            {
                 continue;
             }
             target->Shutdown(ctx);
@@ -513,6 +569,13 @@ public:
             }
             db.Table<Schema::Targets>().Key(replicationId, tid).Update(
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
+        }
+
+        if (Replication->CheckAlterDone()) {
+            Replication->SetState(Replication->GetDesiredState());
+            db.Table<Schema::Replications>().Key(replicationId).Update(
+                NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()));
+            Self->EraseSchemaSyncOnDone(db, *Replication);
         }
 
         return true;

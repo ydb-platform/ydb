@@ -178,7 +178,6 @@ class TestServices(KqpRunTest):
     def test_manually_registered_services_on_root_and_tenant_nodes(self):
         expected = {
             "REPLICATION_SERVICE",
-            "CDC_AGGREGATOR_SERVICE",
             "FEATURE_FLAGS_CONFIGURATOR",
             "GRPC_PROXY",
             "IMMEDITE_CONTROLS_CONFIGURATOR",

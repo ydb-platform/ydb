@@ -1,15 +1,12 @@
 IF (NOT EXPORT_CMAKE OR NOT OPENSOURCE OR OPENSOURCE_PROJECT != "yt")
-    PROGRAM()
-
+    YQL_PREBUILT_PROGRAM(yql_linter)
+    IF (NOT OPENSOURCE AND NOT BUILD_YQL_FROM_SOURCES)
+        INCLUDE(${ARCADIA_ROOT}/yql/resources.inc)
+    ENDIF()
     PEERDIR(
-        library/cpp/getopt
-        yql/essentials/public/fastcheck/impl
-        library/cpp/colorizer
+        yql/essentials/public/fastcheck
     )
-
-    SRCS(
-        yql_linter.cpp
-    )
-
+    INCLUDE(ya.make.inc)
     END()
+
 ENDIF()

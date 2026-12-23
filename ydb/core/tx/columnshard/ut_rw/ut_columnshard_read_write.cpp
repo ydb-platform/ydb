@@ -7,12 +7,16 @@
 #include <ydb/core/protos/long_tx_service_config.pb.h>
 #include <ydb/core/sys_view/common/registry.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/tx/columnshard/bg_tasks/events/local.h>
+#include <ydb/core/tx/columnshard/blobs_action/transaction/tx_write_index.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
+#include <ydb/core/tx/columnshard/data_accessor/abstract/collector.h>
 #include <ydb/core/tx/columnshard/engines/changes/cleanup_portions.h>
 #include <ydb/core/tx/columnshard/engines/changes/compaction.h>
 #include <ydb/core/tx/columnshard/engines/changes/with_appended.h>
 #include <ydb/core/tx/columnshard/engines/portions/portion_info.h>
+#include <ydb/core/tx/columnshard/engines/writer/buffer/events.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/operations/write_data.h>
@@ -2665,6 +2669,103 @@ Y_UNIT_TEST_SUITE(EvWrite) {
     }
 }
 
+Y_UNIT_TEST_SUITE(WritingBuffer) {
+    const std::vector<NArrow::NTest::TTestColumn> Schema = { NArrow::NTest::TTestColumn("key", TTypeInfo(NTypeIds::Uint64)),
+        NArrow::NTest::TTestColumn("field", TTypeInfo(NTypeIds::Utf8)) };
+    constexpr ui64 TableId = 1;
+    constexpr ui32 Completed = NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED;
+
+    // Only writes without a lock reach the writing buffer.
+    void SendNoTxWrite(TTestBasicRuntime & runtime, const TActorId& sender, const std::pair<ui64, ui64> keys, const bool isBulk) {
+        auto write = std::make_unique<NEvents::TDataEvents::TEvWrite>(NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+        auto& operation = write->AddOperation(
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_REPLACE, TTableId(0, TableId, 1), {}, 0, NKikimrDataEvents::FORMAT_ARROW);
+        *operation.MutablePayloadSchema() = NArrow::SerializeSchema(*NArrow::MakeArrowSchema(Schema));
+        operation.SetIsBulk(isBulk);
+        NEvWrite::TPayloadWriter<NEvents::TDataEvents::TEvWrite> writer(*write);
+        writer.AddDataToPayload(MakeTestBlob(keys, Schema));
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, write.release());
+    }
+
+    ui32 NoTxWrite(TTestBasicRuntime & runtime, const TActorId& sender, const std::pair<ui64, ui64> keys, const bool isBulk) {
+        SendNoTxWrite(runtime, sender, keys, isBulk);
+        return WaitWriteResult(runtime, TTestTxConfig::TxTablet0);
+    }
+
+    class TFlushCounter {
+    public:
+        TTestBasicRuntime Runtime;
+        TActorId Sender;
+        ui32 Flushes = 0;
+
+    private:
+        TTestActorRuntimeBase::TEventObserverHolder Observer;
+        NKikimr::NYDBTest::TControllers::TGuard<TDefaultTestsController> Controller;
+
+    public:
+        TFlushCounter()
+            : Controller(NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>())
+        {
+            TTester::Setup(Runtime);
+            Runtime.GetAppData().ColumnShardConfig.SetWritingBufferDurationMs(100);
+            // The buffer actor is not a tablet actor, so the default filter drops its scheduled flushes.
+            auto previous = Runtime.SetScheduledEventFilter(&TTestActorRuntimeBase::NopFilterFunc);
+            Runtime.SetScheduledEventFilter(
+                [previous](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event, TDuration delay, TInstant& deadline) {
+                    if (event->GetTypeRewrite() == NOlap::NWritingPortions::TEvFlushBuffer::EventType) {
+                        deadline = runtime.GetTimeProvider()->Now() + delay;
+                        return false;
+                    }
+                    return previous(runtime, event, delay, deadline);
+                });
+            Observer = Runtime.AddObserver<NOlap::NWritingPortions::TEvFlushBuffer>([this](auto&) {
+                ++Flushes;
+            });
+            Y_UNUSED(PrepareTablet(Runtime, TableId, Schema));
+            Sender = Runtime.AllocateEdgeActor();
+        }
+    };
+
+    Y_UNIT_TEST(IdleShardDoesNotFlush) {
+        TFlushCounter test;
+        test.Runtime.SimulateSleep(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 0);
+    }
+
+    Y_UNIT_TEST(ImmediateWritesDoNotScheduleFlush) {
+        TFlushCounter test;
+        for (ui64 i = 0; i < 3; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(NoTxWrite(test.Runtime, test.Sender, { i * 100, (i + 1) * 100 }, /*isBulk=*/false), Completed);
+        }
+        test.Runtime.SimulateSleep(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 0);
+    }
+
+    Y_UNIT_TEST(BufferedWriteFlushesOnce) {
+        TFlushCounter test;
+        UNIT_ASSERT_VALUES_EQUAL(NoTxWrite(test.Runtime, test.Sender, { 0, 100 }, /*isBulk=*/true), Completed);
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 1);
+
+        test.Runtime.SimulateSleep(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 1);
+
+        UNIT_ASSERT_VALUES_EQUAL(NoTxWrite(test.Runtime, test.Sender, { 100, 200 }, /*isBulk=*/true), Completed);
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 2);
+    }
+
+    Y_UNIT_TEST(BufferedAndImmediateWritesFlushOnce) {
+        TFlushCounter test;
+        SendNoTxWrite(test.Runtime, test.Sender, { 0, 100 }, /*isBulk=*/true);
+        SendNoTxWrite(test.Runtime, test.Sender, { 100, 200 }, /*isBulk=*/false);
+        UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(test.Runtime, TTestTxConfig::TxTablet0), Completed);
+        UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(test.Runtime, TTestTxConfig::TxTablet0), Completed);
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 1);
+
+        test.Runtime.SimulateSleep(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 1);
+    }
+}
+
 Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
     Y_UNIT_TEST(Write) {
         TestTableDescription table;
@@ -2720,10 +2821,17 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         // the live portions' schema versions at the shard's last reply (background compaction may go on afterwards)
         std::optional<std::set<ui64>> VersionsOnReply;
 
-        explicit TForcedCompactionTest(const TString& planner)
+        // defaultStorageOnly: no column is kept in another storage, as in a table created by a user. Only then a rewrite
+        // may run several tasks at once (TController::GetLimitForAddress).
+        explicit TForcedCompactionTest(const TString& planner, const bool defaultStorageOnly = false)
             : Specials(TTestSchema::TTableSpecials().WithCompactionPlanner(planner))
             , Controller(NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>())
         {
+            if (defaultStorageOnly) {
+                for (auto& column : Schema) {
+                    column.SetStorageId("");
+                }
+            }
             TTester::Setup(Runtime);
             Controller->SetOverridePeriodicWakeupActivationPeriod(TDuration::Seconds(1));
             Controller->SetOverrideTasksActualizationLag(TDuration::Zero());
@@ -2907,6 +3015,83 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
             return TString(sb);
         }
     };
+
+    Y_UNIT_TEST(CompactionPublishesAfterScanSnapshot) {
+        TForcedCompactionTest t("tiling++");
+        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.DisableBackground(TForcedCompactionTest::EBackground::Cleanup);
+        t.WriteBatch({ 0, 10 });
+        t.WriteBatch({ 0, 10 });
+        const auto scanSnapshot = NOlap::TSnapshot::MaxForPlanStep(t.Controller->GetTheOnlyShard()->GetSnapshotOrdering().GetMaxObservedStep());
+        const auto visiblePortions = [&](const NOlap::TSnapshot& snapshot) {
+            std::set<ui64> ids;
+            const auto& tables = t.Controller->GetTheOnlyShard()->GetIndexAs<NOlap::TColumnEngineForLogs>().GetTables();
+            UNIT_ASSERT_VALUES_EQUAL(tables.size(), 1);
+            for (const auto& [id, portion] : tables.begin()->second->GetPortions()) {
+                if (portion->IsVisible(snapshot)) {
+                    ids.insert(id);
+                }
+            }
+            return ids;
+        };
+        const auto inputs = visiblePortions(scanSnapshot);
+        UNIT_ASSERT_VALUES_EQUAL(inputs.size(), 2);
+
+        TBlockEvents<NColumnShard::TEvPrivate::TEvWriteIndex> publication(t.Runtime, [](const auto& ev) {
+            return ev->Get()->GetPutStatus() == NKikimrProto::OK &&
+                   dynamic_cast<const NOlap::TCompactColumnEngineChanges*>(ev->Get()->IndexChanges.get());
+        });
+        t.EnableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.SendCompact(1, false);
+        t.Runtime.WaitFor("compaction ready to publish", [&] {
+            return !publication.empty();
+        }, TDuration::Seconds(10));
+        publication.Stop();
+        const auto shardId = t.Controller->GetTheOnlyShard()->SelfId();
+        auto* shard = dynamic_cast<TColumnShard*>(t.Runtime.FindActor(shardId));
+        UNIT_ASSERT(shard);
+        UNIT_ASSERT(shard->GetSnapshotOrdering().GetSnapshotForInternalModification(shard->GetProgressTxController()) <= scanSnapshot);
+        auto compactTx = std::make_unique<TTxWriteIndex>(shard, publication.front());
+        publication.pop_front();
+
+        const auto read = [&] {
+            TShardReader reader(t.Runtime, TTestTxConfig::TxTablet0, /*tableId=*/1, scanSnapshot);
+            reader.SetReplyColumnIds(TTestSchema::GetColumnIds(TTestSchema::YdbSchema(), { "timestamp" }));
+            reader.ReadAll();
+            UNIT_ASSERT(reader.IsCorrectlyFinished());
+            UNIT_ASSERT_VALUES_EQUAL(reader.GetRecordsCount(), 10);
+        };
+        read();
+        t.Runtime.Send(shardId, t.Sender, new NOlap::NBackground::TEvExecuteGeneralLocalTransaction(std::move(compactTx)));
+        UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
+        UNIT_ASSERT(visiblePortions(scanSnapshot) == inputs);
+        t.Reboot();
+        read();
+        UNIT_ASSERT(visiblePortions(scanSnapshot) == inputs);
+        const auto replacements = visiblePortions({ scanSnapshot.GetPlanStep() + 1, 1 });
+        UNIT_ASSERT(!replacements.empty());
+        for (const auto id : inputs) {
+            UNIT_ASSERT(!replacements.contains(id));
+        }
+    }
+
+    Y_UNIT_TEST(RestartDoesNotReuseCompactionSnapshotForNoTxWrite) {
+        TForcedCompactionTest t("tiling++");
+        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.WriteBatch({ 0, 10 });
+        t.WriteBatch({ 0, 10 });
+        t.Reboot();
+
+        const auto step = t.Controller->GetTheOnlyShard()->GetSnapshotOrdering().GetMaxObservedStep();
+        t.EnableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.SendCompact(1, false);
+        UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
+        t.Reboot();
+
+        const auto* shard = t.Controller->GetTheOnlyShard();
+        const auto next = shard->GetSnapshotOrdering().GetSnapshotForNoTxWrite(shard->GetProgressTxController());
+        UNIT_ASSERT_VALUES_EQUAL(next, NOlap::TSnapshot(step + 1, 2));
+    }
 
     Y_UNIT_TEST(ForcedCompactionWaitsForMediatorTime) {
         TForcedCompactionTest t("tiling++");
@@ -3178,6 +3363,32 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         t.SendCompact(3, true);   // a new operation: its threshold is the new current schema
         UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TResult::OK);
         t.AssertVersionsOnReply({ 5 });
+    }
+
+    Y_UNIT_TEST(ForcedCompactionCascadeRewritesInSeveralTasks) {
+        // A rewrite task takes 999 portions. The portions beyond that go to the next tasks of the same round, and all
+        // of the tasks complete.
+        using TResult = TForcedCompactionTest::TResult;
+        using EBackground = TForcedCompactionTest::EBackground;
+        const ui32 portionsCount = 1001;
+        TForcedCompactionTest t("lc-buckets", /*defaultStorageOnly=*/true);
+        t.DisableBackground(EBackground::Compaction);   // the portions stay as written
+        for (ui32 i = 0; i < portionsCount; ++i) {
+            t.WriteBatch({ i * 10, i * 10 + 10 });
+        }
+        t.Runtime.SimulateSleep(TDuration::Seconds(3));   // the writes become portions
+        UNIT_ASSERT_EQUAL(t.PortionsByVersion(), (std::map<ui64, i64>{ { 1, portionsCount } }));
+        t.AlterSchema();   // version 2
+
+        // the queue sizes seen between the events: every portion leaves the queue in one round
+        std::set<i64> queued;
+        const auto observer = t.Runtime.AddObserver([&](IEventHandle::TPtr&) {
+            queued.emplace(t.QueuedForActualization());
+        });
+        t.SendCompact(1, true);
+        UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TResult::OK);
+        t.AssertVersionsOnReply({ 2 });
+        UNIT_ASSERT_EQUAL_C(queued, (std::set<i64>{ 0, portionsCount }), JoinSeq(",", queued));
     }
 
     Y_UNIT_TEST(WriteReadDuplicate) {
@@ -4564,6 +4775,119 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         TestCleanupSnapshotPersistenceAfterReboot();
     }
 
+    // YDBBUGS-1375: cleanup has erased LocalDB metadata, but the portion is still in the granule.
+    Y_UNIT_TEST(PortionMetadataRequestBetweenCleanupExecuteAndComplete) {
+        class TAccessorsProbe: public NOlap::NDataAccessorControl::IAccessorCallback {
+            void OnAccessorsFetched(std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>>&& accessors) override {
+                Result = std::move(accessors);
+            }
+
+        public:
+            std::optional<std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>>> Result;
+        };
+
+        class TObservedCleanup: public NOlap::TCleanupPortionsColumnEngineChanges {
+            void DoWriteIndexOnExecute(TColumnShard* self, NOlap::TWriteIndexContext& context) override {
+                TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(self, context);
+                Executed = true;
+            }
+
+        public:
+            using TCleanupPortionsColumnEngineChanges::TCleanupPortionsColumnEngineChanges;
+            bool Executed = false;
+        };
+
+        class TTxRunOnComplete: public NTabletFlatExecutor::ITransaction {
+            std::function<void(const TActorContext&)> Action;
+
+        public:
+            explicit TTxRunOnComplete(std::function<void(const TActorContext&)> action)
+                : Action(std::move(action))
+            {
+            }
+
+            bool Execute(NTabletFlatExecutor::TTransactionContext&, const TActorContext&) override {
+                return true;
+            }
+
+            void Complete(const TActorContext& ctx) override {
+                Action(ctx);
+            }
+        };
+
+        TForcedCompactionTest t("tiling++");
+        t.DisableBackground(TForcedCompactionTest::EBackground::Cleanup);
+        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.WriteBatch({ 0, 10 });
+        t.WriteBatch({ 0, 10 });
+        t.EnableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.SendCompact(1, false);
+        UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
+        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
+
+        auto* shard = dynamic_cast<TColumnShard*>(t.Runtime.FindActor(t.Controller->GetTheOnlyShard()->SelfId()));
+        UNIT_ASSERT(shard);
+        const auto& tables = shard->GetIndexAs<NOlap::TColumnEngineForLogs>().GetTables();
+        UNIT_ASSERT_VALUES_EQUAL(tables.size(), 1);
+        const auto pathId = tables.begin()->first;
+        const auto& granule = *tables.begin()->second;
+        ui64 portionToDrop = 0;
+        ui64 portionToKeep = 0;
+        for (const auto& [id, portion] : granule.GetPortions()) {
+            if (portion->HasRemoveSnapshot()) {
+                portionToDrop = id;
+            } else {
+                portionToKeep = id;
+            }
+        }
+        UNIT_ASSERT(portionToDrop && portionToKeep);
+
+        const auto askAccessors = [&] {
+            auto probe = std::make_shared<TAccessorsProbe>();
+            THashMap<TInternalPathId, NOlap::NDataAccessorControl::TPortionsByConsumer> portions;
+            auto& consumer = portions[pathId].UpsertConsumer(NOlap::NGeneralCache::TPortionsMetadataCachePolicy::EConsumer::FETCH_ON_LOAD);
+            consumer.AddPortion(portionToDrop);
+            consumer.AddPortion(portionToKeep);
+            t.Runtime.Send(shard->SelfId(), t.Sender, new TEvPrivate::TEvAskTabletDataAccessors(std::move(portions), probe));
+            t.Runtime.WaitFor("portion metadata fetched", [&] {
+                return probe->Result.has_value();
+            }, TDuration::Seconds(10));
+            return std::move(*probe->Result);
+        };
+
+        auto beforeCleanup = askAccessors();
+        UNIT_ASSERT_VALUES_EQUAL(beforeCleanup.size(), 2);
+        auto cleanup = std::make_shared<TObservedCleanup>(shard->GetStoragesManager());
+        cleanup->AddPortionToDrop(granule.GetPortionVerifiedPtr(portionToDrop));
+        cleanup->SetFetchedDataAccessors(NOlap::TDataAccessorsResult(std::move(beforeCleanup)),
+            NOlap::TDataAccessorsInitializationContext(shard->MutableIndexAs<NOlap::TColumnEngineForLogs>().GetVersionedIndexReadonlyCopy()));
+
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(t.Runtime, [](const auto& ev) {
+            return ev->Get()->TabletID == TTestTxConfig::TxTablet0;
+        });
+        t.Runtime.Send(shard->SelfId(), t.Sender,
+            new NOlap::NBackground::TEvExecuteGeneralLocalTransaction(std::make_unique<TTxRunOnComplete>([&](const TActorContext& ctx) {
+                cleanup->Start(*shard);
+                auto event = std::make_unique<TEvPrivate::TEvWriteIndex>(cleanup, false);
+                event->SetPutStatus(NKikimrProto::OK);
+                ctx.Send(shard->SelfId(), event.release());
+            })));
+        t.Runtime.WaitFor("cleanup Execute", [&] {
+            return cleanup->Executed;
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT(granule.GetPortionOptional(portionToDrop));
+
+        const auto afterCleanup = askAccessors();
+        UNIT_ASSERT_VALUES_EQUAL(afterCleanup.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(afterCleanup.front()->GetPortionInfo().GetPortionId(), portionToKeep);
+        UNIT_ASSERT(granule.GetPortionOptional(portionToDrop));
+
+        commits.Stop().Unblock();
+        t.Runtime.WaitFor("cleanup Complete", [&] {
+            return !granule.GetPortionOptional(portionToDrop);
+        }, TDuration::Seconds(10));
+    }
+
     Y_UNIT_TEST(CleanupDroppedTableRespectsBatchLimits) {
         TTestBasicRuntime runtime;
         auto csDefaultControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
@@ -4635,11 +4959,9 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         const auto dropPlanStep = ProposeSchemaTx(runtime, sender, dropTxBody, ++txId);
         PlanSchemaTx(runtime, sender, NOlap::TSnapshot(dropPlanStep, txId));
 
-        // Advance the plan step by committing empty plan steps so that
-        // minSnapshotForNewReads (based on GetOutdatedStep() - MaxReadStaleness) can exceed
-        // the dropSnapshot and allow cleanup of the dropped table's portions.
         for (ui32 i = 0; i < 10; ++i) {
-            PlanCommit(runtime, sender, TPlanStep{ dropPlanStep + i + 1 }, TSet<ui64>{});
+            AdvanceMediatorTime(runtime, sender, dropPlanStep.Val() + i + 1);
+            Wakeup(runtime, sender, TTestTxConfig::TxTablet0);
             runtime.SimulateSleep(TDuration::Seconds(1));
         }
 

@@ -7,6 +7,7 @@
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_expr_constraint.h>
+#include <yql/essentials/core/yql_flexible_stats_helpers.h>
 #include <yql/essentials/core/yql_opt_range.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/yql_opt_window.h>
@@ -14,6 +15,7 @@
 #include <yql/essentials/core/yql_opt_match_recognize.h>
 #include <yql/essentials/core/yql_join.h>
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
+#include <yql/essentials/core/common_opt/yql_co_ifpresent.h>
 #include <yql/essentials/core/common_opt/yql_co_transformer.h>
 #include <yql/essentials/core/yql_gc_transformer.h>
 #include <yql/essentials/core/yql_expr_csee.h>
@@ -24,11 +26,17 @@
 #include <yql/essentials/core/services/yql_out_transformers.h>
 #include <yql/essentials/utils/yql_paths.h>
 
+#include <util/generic/maybe.h>
 #include <util/generic/xrange.h>
+#include <util/generic/yexception.h>
 #include <util/string/ascii.h>
 
 #include <library/cpp/svnversion/svnversion.h>
+#include <library/cpp/yson/node/node.h>
 #include <library/cpp/yson/writer.h>
+
+#include <optional>
+#include <utility>
 
 namespace NYql {
 
@@ -3200,10 +3208,111 @@ TExprNode::TPtr ExpandRightOverCons(const TExprNode::TPtr& node, TExprContext& c
     return node;
 }
 
-TExprNode::TPtr ExpandPartitionsByKeys(const TExprNode::TPtr& node, TExprContext& ctx) {
+TExprNode::TPtr ConvertPartitionSequence(TExprNode::TPtr sequence, ETypeAnnotationKind kind, const TExprNode::TPtr& parent, TExprContext& ctx) {
+    const auto pos = sequence->Pos();
+    if (kind == ETypeAnnotationKind::List) {
+        // clang-format off
+        sequence = ctx.Builder(pos)
+            .Callable("Collect")
+                .Add(0, std::move(sequence))
+            .Seal()
+            .Build();
+        // clang-format on
+    }
+    // clang-format off
+    return ctx.Builder(pos)
+        .Callable("Block")
+            .Lambda(0)
+                .Param("parent")
+                .ApplyPartial({}, std::move(sequence))
+                    .WithNode(*parent, "parent")
+                .Seal()
+            .Seal()
+        .Seal().Build();
+    // clang-format on
+}
+
+TExprNode::TPtr ApplyPartitionHandlerToNonEmptyInput(const TExprNode::TPtr& node, TExprNode::TPtr sorted, TExprContext& ctx) {
+    const auto parent = ctx.NewArgument(node->Pos(), "parent");
+    // clang-format off
+    const auto dependsOn = ctx.Builder(node->Pos())
+        .Callable("DependsOn")
+            .Add(0, parent)
+        .Seal().Build();
+    // clang-format on
+    const auto inputKind = node->Head().GetTypeAnn()->GetKind();
+    const TStringBuf sequenceAdapter = inputKind == ETypeAnnotationKind::Flow ? "ToFlow" : "ToStream";
+    const bool handlerReturnsFlow = node->Tail().Tail().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Flow;
+    const TStringBuf handlerAdapter = inputKind != ETypeAnnotationKind::Flow && handlerReturnsFlow ? "FromFlow" : sequenceAdapter;
+    TStringBuf groupAdapter = sequenceAdapter;
+    if (inputKind == ETypeAnnotationKind::List) {
+        // List handlers may iterate their argument repeatedly; the list-backed group cannot yield.
+        groupAdapter = "Collect";
+    }
+    // A single Chopper group starts only after the first input row, without buffering the stream.
+    // clang-format off
+    auto adaptedHandler = ctx.Builder(node->Pos())
+        .Lambda()
+            .Param("group")
+            .Callable(handlerAdapter)
+                .Apply(0, node->Tail())
+                    .With(0)
+                        .Callable(groupAdapter)
+                            .Arg(0, "group")
+                            .Do([&](TExprNodeBuilder& builder) -> TExprNodeBuilder& {
+                                return inputKind == ETypeAnnotationKind::Flow ? builder.Add(1, dependsOn) : builder;
+                            })
+                        .Seal()
+                    .Done()
+                .Seal()
+                .Do([&](TExprNodeBuilder& builder) -> TExprNodeBuilder& {
+                    return handlerAdapter == "FromFlow" ? builder : builder.Add(1, dependsOn);
+                })
+            .Seal()
+        .Seal()
+        .Build();
+    auto result = ctx.Builder(node->Pos())
+        .Apply(*MakeSingleGroupChopper(adaptedHandler, ctx))
+            .With(0)
+                .Callable(sequenceAdapter)
+                    .Add(0, std::move(sorted))
+                    .Add(1, dependsOn)
+                .Seal()
+            .Done()
+        .Seal().Build();
+    // clang-format on
+    return ConvertPartitionSequence(std::move(result), node->GetTypeAnn()->GetKind(), parent, ctx);
+}
+
+TExprNode::TPtr ExpandPartitionsByKeys(const TExprNode::TPtr& node, TExprContext& ctx, TTypeAnnotationContext& types) {
     YQL_CLOG(DEBUG, CorePeepHole) << "Expand " << node->Content();
+    if (types.FixedPartitionsByKeysAndLMapBehavior && !IsDepended(node->Tail().Tail(), node->Tail().Head().Head())) {
+        // An independent handler needs only the emptiness check, not partitioning or sorting.
+        auto handlerBody = node->Tail().TailPtr();
+        if (node->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Stream &&
+            handlerBody->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Flow) {
+            // clang-format off
+            handlerBody = ctx.Builder(node->Pos())
+                .Callable("FromFlow")
+                    .Add(0, std::move(handlerBody))
+                .Seal().Build();
+            // clang-format on
+        }
+        // clang-format off
+        auto handler = ctx.Builder(node->Pos())
+            .Lambda()
+                .Param("item")
+                .Set(std::move(handlerBody))
+            .Seal().Build();
+        auto result = ctx.Builder(node->Pos())
+            .Apply(*MakeFirstRowFlatMap(handler, ctx))
+                .With(0, node->HeadPtr())
+            .Seal().Build();
+        // clang-format on
+        return PreserveConstraints(std::move(result), *node, ctx);
+    }
     const bool isStream = node->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Flow ||
-        node->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Stream;
+                          node->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Stream;
     TExprNode::TPtr sort;
     const auto keyExtractor = node->Child(TCoPartitionsByKeys::idx_KeySelectorLambda);
     const bool isConstKey = !IsDepended(keyExtractor->Tail(), keyExtractor->Head().Head());
@@ -3321,7 +3430,10 @@ TExprNode::TPtr ExpandPartitionsByKeys(const TExprNode::TPtr& node, TExprContext
         }
     }
 
-    return ctx.ReplaceNode(node->Tail().TailPtr(), node->Tail().Head().Head(), std::move(sort));
+    if (!types.FixedPartitionsByKeysAndLMapBehavior) {
+        return ctx.ReplaceNode(node->Tail().TailPtr(), node->Tail().Head().Head(), std::move(sort));
+    }
+    return ApplyPartitionHandlerToNonEmptyInput(node, std::move(sort), ctx);
 }
 
 TExprNode::TPtr ExpandLPartitionsByKeys(const TExprNode::TPtr& node, TExprContext& ctx) {
@@ -3422,15 +3534,17 @@ TExprNode::TPtr ExpandMux(const TExprNode::TPtr& node, TExprContext& ctx) {
     return node;
 }
 
-TExprNode::TPtr ExpandLMapOrShuffleByKeys(const TExprNode::TPtr& node, TExprContext& ctx) {
+TExprNode::TPtr ExpandLMapOrShuffleByKeys(const TExprNode::TPtr& node, TExprContext& ctx, const TTypeAnnotationContext& types) {
     YQL_CLOG(DEBUG, CorePeepHole) << "Expand " << node->Content();
+    const bool guardEmptyInput = types.FixedPartitionsByKeysAndLMapBehavior && !node->IsCallable("ShuffleByKeys");
+    const auto handler = guardEmptyInput ? MakeNonEmptyLMapHandler(node->TailPtr(), ctx) : node->TailPtr();
     // clang-format off
-    return ctx.Builder(node->Pos())
+    auto result = ctx.Builder(node->Pos())
         .Callable("Block")
             .Lambda(0)
                 .Param("parent")
                 .Callable("Collect")
-                    .Apply(0, node->Tail())
+                    .Apply(0, *handler)
                         .With(0)
                             .Callable("Iterator")
                                 .Add(0, node->HeadPtr())
@@ -3444,6 +3558,7 @@ TExprNode::TPtr ExpandLMapOrShuffleByKeys(const TExprNode::TPtr& node, TExprCont
             .Seal()
         .Seal().Build();
     // clang-format on
+    return guardEmptyInput ? PreserveConstraints(std::move(result), *node, ctx) : result;
 }
 
 bool ShouldUseLPartitionsByKeysForWindowsPeepHole(const TTypeAnnotationContext& types) {
@@ -3462,14 +3577,14 @@ bool IsExpandLMapOrShuffleByKeysPromoted(const TTypeAnnotationContext& types) {
 
 TExprNode::TPtr ExpandLMapOrShuffleByKeysAtCommonStage(const TExprNode::TPtr& node, TExprContext& ctx, TTypeAnnotationContext& types) {
     if (IsExpandLMapOrShuffleByKeysPromoted(types)) {
-        return ExpandLMapOrShuffleByKeys(node, ctx);
+        return ExpandLMapOrShuffleByKeys(node, ctx, types);
     }
     return node;
 }
 
 TExprNode::TPtr ExpandLMapOrShuffleByKeysAtFinalStage(const TExprNode::TPtr& node, TExprContext& ctx, TTypeAnnotationContext& types) {
     if (!IsExpandLMapOrShuffleByKeysPromoted(types)) {
-        return ExpandLMapOrShuffleByKeys(node, ctx);
+        return ExpandLMapOrShuffleByKeys(node, ctx, types);
     }
     return node;
 }
@@ -9302,7 +9417,6 @@ struct TPeepHoleRules {
         {"FoldMap", &CleckClosureOnUpperLambdaOverList<2U>},
         {"Fold1Map", &CleckClosureOnUpperLambdaOverList<1U, 2U>},
         {"Chain1Map", &CleckClosureOnUpperLambdaOverList<1U, 2U>},
-        {"PartitionsByKeys", &ExpandPartitionsByKeys},
         {"LPartitionsByKeys", &ExpandLPartitionsByKeys},
         {"DictItems", &MapForOptionalContainer},
         {"DictKeys", &MapForOptionalContainer},
@@ -9367,6 +9481,7 @@ struct TPeepHoleRules {
     };
 
     const TExtPeepHoleOptimizerMap CommonStageExtRules = {
+        {"PartitionsByKeys", &ExpandPartitionsByKeys},
         {"EquiJoin", &ExpandEquiJoin},
         {"SqlIn", &ExpandSqlIn},
         {"Aggregate", &ExpandAggregatePeephole},
@@ -9395,7 +9510,6 @@ struct TPeepHoleRules {
         {"OptionalIf", &ExpandContainerIf<false, false>},
         {"FlatListIf", &ExpandContainerIf<true, true>},
         {"FlatOptionalIf", &ExpandContainerIf<true, false>},
-        {"IfPresent", &OptimizeIfPresent<false>},
         {"FlatMap", &ExpandFlatMap<false>},
         {"OrderedFlatMap", &ExpandFlatMap<true>},
         {"Map", &OptimizeMap<false>},
@@ -9403,6 +9517,9 @@ struct TPeepHoleRules {
     };
 
     const TExtPeepHoleOptimizerMap SimplifyStageExtRules = {
+        {"IfPresent", [](const TExprNode::TPtr& node, TExprContext& ctx, TTypeAnnotationContext& types) {
+            return OptimizeIfPresent<EIfPresentFinalRewrite::PullUpIndependentInputs>(node, ctx, types);
+        }},
     };
 
     const TPeepHoleOptimizerMap FinalStageRules = {
@@ -9601,6 +9718,7 @@ THolder<IGraphTransformer> CreatePeepHoleFinalStageTransformer(TTypeAnnotationCo
         CreateFunctorTransformer(
             [&types, cache = TProcessedNodesSet()](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) mutable -> IGraphTransformer::TStatus {
                 if (types.IsBlockEngineEnabled()) {
+                    NFlexibleStats::InitBlockStats(types.FlexibleStats);
                     const auto& extStageRules = TPeepHoleRules::Instance().BlockStageExtRules;
                     return PeepHoleBlockStage(input, output, ctx, types, extStageRules, cache);
                 } else {
@@ -9634,8 +9752,6 @@ THolder<IGraphTransformer> CreatePeepHoleFinalStageTransformer(TTypeAnnotationCo
     return pipeline.BuildWithNoArgChecks(false);
 }
 
-}
-
 IGraphTransformer::TStatus DoPeepHoleOptimizeNode(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx,
     IGraphTransformer& commonTransformer, IGraphTransformer& finalTransformer)
 {
@@ -9657,26 +9773,173 @@ IGraphTransformer::TStatus DoPeepHoleOptimizeNode(const TExprNode::TPtr& input, 
     return IGraphTransformer::TStatus::Ok;
 }
 
+class TPeepHoleRunTransformer final: public TSyncTransformerBase {
+public:
+    TPeepHoleRunTransformer(THolder<IGraphTransformer> common, THolder<IGraphTransformer> final)
+        : Common_(std::move(common))
+        , Final_(std::move(final))
+    {
+    }
+
+    TStatus DoTransform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) override {
+        return DoPeepHoleOptimizeNode(input, output, ctx, *Common_, *Final_);
+    }
+
+    void Rewind() override {
+        Common_->Rewind();
+        Final_->Rewind();
+    }
+
+private:
+    THolder<IGraphTransformer> Common_;
+    THolder<IGraphTransformer> Final_;
+};
+
+THolder<IGraphTransformer> CreatePeepHoleRunTransformer(TTypeAnnotationContext& types,
+    IGraphTransformer* typeAnnotator, bool* hasNonDeterministicFunctions, const TPeepholeSettings& settings)
+{
+    auto common = CreatePeepHoleCommonStageTransformer(types, typeAnnotator, settings);
+    auto final = CreatePeepHoleFinalStageTransformer(types, typeAnnotator, hasNonDeterministicFunctions, settings);
+    return MakeHolder<TPeepHoleRunTransformer>(std::move(common), std::move(final));
+}
+
+class TUseBlocksSimulationTransformer final: public TSyncTransformerBase {
+public:
+    TUseBlocksSimulationTransformer(THolder<IGraphTransformer> peephole, TTypeAnnotationContext& types)
+        : Peephole_(std::move(peephole))
+        , Types_(types)
+    {
+        YQL_ENSURE(Peephole_, "Simulation requires a peephole transformer");
+    }
+
+    TStatus DoTransform(TExprNode::TPtr input, TExprNode::TPtr&, TExprContext& ctx) override {
+        if (Passed_) {
+            return TStatus::Ok;
+        }
+        const auto steps = ctx.Step;
+        const auto repeatCounter = std::exchange(ctx.RepeatTransformCounter, 0);
+        ctx.IssueManager.Mute(/*onlyWarnings=*/false);
+        bool success = false;
+        TString reason;
+        try {
+            // Keep the diagnostic graph local. The choice transformer checks changed outputs
+            // for free arguments, which are valid in peephole subgraphs.
+            const auto status = InstantTransform(*Peephole_, input, ctx, input->IsLambda());
+            success = status == TStatus::Ok;
+            YQL_CLOG(INFO, CorePeepHole) << "SimulateUseBlocks status: " << status;
+        } catch (...) {
+            reason = CurrentExceptionMessage();
+            YQL_CLOG(INFO, CorePeepHole) << "SimulateUseBlocks exception: " << reason;
+        }
+        ctx.IssueManager.Unmute();
+        ctx.RepeatTransformCounter = repeatCounter;
+        ctx.Step = steps;
+        NFlexibleStats::RecordBlockSimulationStatus(Types_.FlexibleStats, success, reason);
+        Passed_ = true;
+        return TStatus::Ok;
+    }
+
+    void Rewind() override {
+        Peephole_->Rewind();
+        Passed_ = false;
+    }
+
+private:
+    THolder<IGraphTransformer> Peephole_;
+    TTypeAnnotationContext& Types_;
+    bool Passed_ = false;
+};
+
+struct TUseBlocksSimulationState {
+    TExprNode::TPtr Root;
+    TMaybe<NYT::TNode> BlockStats;
+};
+
+THolder<IGraphTransformer> CreatePeepHoleOptimizationTransformer(TTypeAnnotationContext& types,
+    IGraphTransformer* typeAnnotator, bool* hasNonDeterministicFunctions, const TPeepholeSettings& settings)
+{
+    auto transformer = CreatePeepHoleRunTransformer(types, typeAnnotator, hasNonDeterministicFunctions, settings);
+    // Only system configuration can set SimulateUseBlocks, so checking it once when building the pipeline is sufficient.
+    if (!types.SimulateUseBlocks) {
+        return transformer;
+    }
+    THolder<IGraphTransformer> simulation;
+    try {
+        auto diagnostic = CreatePeepHoleRunTransformer(types, typeAnnotator, /*hasNonDeterministicFunctions=*/nullptr, settings);
+        simulation = MakeHolder<TUseBlocksSimulationTransformer>(std::move(diagnostic), types);
+    } catch (...) {
+        const auto reason = CurrentExceptionMessage();
+        NFlexibleStats::RecordBlockSimulationStatus(types.FlexibleStats, /*success=*/false, reason);
+        YQL_CLOG(INFO, CorePeepHole) << "SimulateUseBlocks construction exception: " << reason;
+        return transformer;
+    }
+    auto state = MakeSimpleShared<TUseBlocksSimulationState>();
+    TTransformationPipeline pipeline(&types);
+    pipeline.Add(CreateSinglePassFunctorTransformer(
+                     [state, &types](const TExprNode::TPtr& input, TExprNode::TPtr&, TExprContext&) {
+                         YQL_ENSURE(!state->Root, "SimulateUseBlocks has already saved the original graph");
+                         state->Root = input;
+                         NFlexibleStats::PreserveBlockStats(types.FlexibleStats, state->BlockStats);
+                         NFlexibleStats::InitBlockStatsForSimulation(types.FlexibleStats);
+                         types.UseBlocks = true;
+                         YQL_CLOG(INFO, CorePeepHole) << "SimulateUseBlocks Save: graph #" << input->UniqueId() << ", UseBlocks=" << types.UseBlocks;
+                         return IGraphTransformer::TStatus::Ok;
+                     }), "Save");
+    pipeline.Add(std::move(simulation), "UseBlocksSimulation");
+    pipeline.Add(CreateSinglePassFunctorTransformer(
+                     [state, &types, typeAnnotator](const TExprNode::TPtr&, TExprNode::TPtr& output, TExprContext&) {
+                         YQL_ENSURE(state->Root, "SimulateUseBlocks must save the original graph");
+                         output = std::move(state->Root);
+                         types.UseBlocks = false;
+                         NFlexibleStats::SaveSimulationBlockStats(types.FlexibleStats);
+                         NFlexibleStats::RestoreBlockStats(types.FlexibleStats, state->BlockStats);
+                         if (typeAnnotator) {
+                             try {
+                                 // Both runs share the external annotator. An interrupted simulation can
+                                 // leave traversal state behind; reset it before the normal run.
+                                 // Completed type annotations remain on the graph nodes.
+                                 typeAnnotator->Rewind();
+                             } catch (...) {
+                                 const auto reason = CurrentExceptionMessage();
+                                 NFlexibleStats::RecordBlockSimulationStatus(types.FlexibleStats, /*success=*/false, reason);
+                                 YQL_CLOG(INFO, CorePeepHole) << "SimulateUseBlocks rewind exception: " << reason;
+                             }
+                         }
+                         YQL_CLOG(INFO, CorePeepHole) << "SimulateUseBlocks Restore: graph #" << output->UniqueId() << ", UseBlocks=" << types.UseBlocks;
+                         return IGraphTransformer::TStatus::Ok;
+                     }), "Restore");
+
+    TTransformationPipeline peephole(&types);
+    peephole.Add(CreateChoiceGraphTransformer(
+                     [&types](const TExprNode::TPtr&, TExprContext&) {
+                         // Configure! applies SQL pragmas after the peephole pipeline is built.
+                         return !types.IsBlockEngineEnabled();
+                     },
+                     TTransformStage(pipeline.BuildWithNoArgChecks(false), "Simulation", TIssuesIds::CORE_EXEC),
+                     TTransformStage(new TNullTransformer(), "SkipSimulation", TIssuesIds::CORE_EXEC)),
+                 "SimulateUseBlocks");
+    peephole.Add(std::move(transformer), "PeepHole");
+    return peephole.BuildWithNoArgChecks(false);
+}
+
+} // namespace
+
 IGraphTransformer::TStatus PeepHoleOptimizeNode(const TExprNode::TPtr& input, TExprNode::TPtr& output,
     TExprContext& ctx, TTypeAnnotationContext& types, IGraphTransformer* typeAnnotator,
     bool& hasNonDeterministicFunctions, const TPeepholeSettings& peepholeSettings)
 {
     hasNonDeterministicFunctions = false;
-    const auto commonTransformer = CreatePeepHoleCommonStageTransformer(types, typeAnnotator, peepholeSettings);
-    const auto finalTransformer = CreatePeepHoleFinalStageTransformer(types, typeAnnotator,
+    const auto transformer = CreatePeepHoleOptimizationTransformer(types, typeAnnotator,
         &hasNonDeterministicFunctions, peepholeSettings);
-    return DoPeepHoleOptimizeNode(input, output, ctx, *commonTransformer, *finalTransformer);
+    output = input;
+    return InstantTransform(*transformer, output, ctx, input->IsLambda());
 }
 
 THolder<IGraphTransformer> MakePeepholeOptimization(TTypeAnnotationContextPtr typeAnnotationContext, const IPipelineConfigurator* config) {
     TPeepholeSettings peepholeSettings;
     peepholeSettings.CommonConfig = peepholeSettings.FinalConfig = config;
-    auto commonTransformer = CreatePeepHoleCommonStageTransformer(*typeAnnotationContext, /*typeAnnotator=*/nullptr, peepholeSettings);
-    auto finalTransformer = CreatePeepHoleFinalStageTransformer(*typeAnnotationContext, /*typeAnnotator=*/nullptr, /*hasNonDeterministicFunctions=*/nullptr, peepholeSettings);
-    return CreateFunctorTransformer(
-            [common = std::move(commonTransformer), final = std::move(finalTransformer)](TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) -> IGraphTransformer::TStatus {
-                return DoPeepHoleOptimizeNode(input, output, ctx, *common, *final);
-            });
+    return CreatePeepHoleOptimizationTransformer(*typeAnnotationContext, /*typeAnnotator=*/nullptr,
+        /*hasNonDeterministicFunctions=*/nullptr, peepholeSettings);
 }
 
 }

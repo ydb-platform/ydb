@@ -116,7 +116,7 @@ private:
             }
 
             // nonconflicting: visible in the snapshot or own portions
-            auto nonconflicting = portion->IsVisible(Snapshot, true) || (OwnPortions.has_value() && OwnPortions->contains(writeId));
+            auto nonconflicting = portion->IsVisible(Snapshot) || (OwnPortions.has_value() && OwnPortions->contains(writeId));
             auto conflicting = !nonconflicting;
 
             if (nonconflicting && !WithNonconflicting || conflicting && !WithConflicting) {
@@ -147,7 +147,7 @@ private:
                 continue;
             }
 
-            auto nonconflicting = portion->IsVisible(Snapshot, true);
+            auto nonconflicting = portion->IsVisible(Snapshot);
             auto conflicting = !nonconflicting;
 
             // take compacted portions only if all the records are visible in the snapshot
@@ -188,7 +188,7 @@ private:
                 return true;
             }
 
-            auto nonconflicting = portion->IsVisible(Snapshot, true);
+            auto nonconflicting = portion->IsVisible(Snapshot);
             auto conflicting = !nonconflicting;
 
             // take compacted portions only if all the records are visible in the snapshot
@@ -734,7 +734,9 @@ std::vector<std::shared_ptr<TTTLColumnEngineChanges>> TColumnEngineForLogs::Star
     }
 
     if (ActualizationStarted) {
-        NActors::TLogContextGuard logGuard = TLogContextBuilder::Build()("queue", "ttl")("external_count", pathEviction.size());
+        YDB_LOG_CREATE_CONTEXT(
+            {"queue", "ttl"},
+            {"externalCount", pathEviction.size()});
         for (auto&& i : GranulesStorage->GetTables()) {
             if (pathEviction.contains(i.first)) {
                 continue;
@@ -763,19 +765,15 @@ std::vector<std::shared_ptr<TTTLColumnEngineChanges>> TColumnEngineForLogs::Star
     return result;
 }
 
-bool TColumnEngineForLogs::ApplyChangesOnTxCreate(std::shared_ptr<TColumnEngineChanges> indexChanges, const TSnapshot& snapshot) noexcept {
-    TFinalizationContext context(LastGranule, LastPortion, snapshot);
+bool TColumnEngineForLogs::ApplyChangesOnExecute(IDbWrapper& db, std::shared_ptr<TColumnEngineChanges> indexChanges,
+    const TSnapshot& commitSnapshot, const TSnapshot& lastPlannedSnapshot) noexcept {
+    TFinalizationContext context(LastGranule, LastPortion, commitSnapshot);
     indexChanges->Compile(context);
-    return true;
-}
-
-bool TColumnEngineForLogs::ApplyChangesOnExecute(
-    IDbWrapper& db, std::shared_ptr<TColumnEngineChanges> /*indexChanges*/, const TSnapshot& snapshot) noexcept {
     db.WriteCounter(LAST_PORTION, LastPortion);
     db.WriteCounter(LAST_GRANULE, LastGranule);
 
-    if (LastSnapshot < snapshot) {
-        LastSnapshot = snapshot;
+    if (LastSnapshot < lastPlannedSnapshot) {
+        LastSnapshot = lastPlannedSnapshot;
         db.WriteCounter(LAST_PLAN_STEP, LastSnapshot.GetPlanStep());
         db.WriteCounter(LAST_TX_ID, LastSnapshot.GetTxId());
     }
@@ -812,7 +810,7 @@ bool TColumnEngineForLogs::ErasePortion(const TPortionInfo& portionInfo) {
             {"tabletId", TabletId});
         return false;
     } else {
-        Y_ABORT_UNLESS(spg.ErasePortion(portion));
+        Y_ABORT_UNLESS(spg.ErasePortionOnComplete(portion));
         return true;
     }
 }
@@ -906,24 +904,6 @@ void TColumnEngineForLogs::DoRegisterTable(const TInternalPathId pathId, TLoaded
         g->StartActualizationIndex();
         g->RefreshScheme();
     }
-}
-
-bool TColumnEngineForLogs::TestingLoad(IDbWrapper& db) {
-    {
-        TMemoryProfileGuard g("TTxInit/LoadShardingInfo");
-        if (!MutableVersionedIndex().LoadShardingInfo(db)) {
-            return false;
-        }
-    }
-
-    if (!LoadCounters(db)) {
-        return false;
-    }
-    for (auto&& [_, i] : GranulesStorage->GetTables()) {
-        i->TestingLoad(db, *this);
-    }
-    FinishLoading();
-    return true;
 }
 
 bool TColumnEngineForLogs::LoadCounters(IDbWrapper& db) {

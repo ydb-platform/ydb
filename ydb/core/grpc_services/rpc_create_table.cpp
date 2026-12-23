@@ -16,6 +16,7 @@
 #include <ydb/core/ydb_convert/column_families.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/table_profiles.h>
+#include <ydb/core/ydb_convert/tiers.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::GRPC_PROXY
 
@@ -109,6 +110,12 @@ private:
     bool MakeCreateColumnTable(const Ydb::Table::CreateTableRequest& req, const TString& tableName,
                             NKikimrSchemeOp::TModifyScheme& schemaProto,
                             StatusIds::StatusCode& code, NYql::TIssues& issues) {
+        if (req.tiers_size()) {
+            code = StatusIds::BAD_REQUEST;
+            issues.AddIssue(NYql::TIssue("TIER is not supported for column tables"));
+            return false;
+        }
+
         schemaProto.SetOperationType(NKikimrSchemeOp::EOperationType::ESchemeOpCreateColumnTable);
         auto tableDesc = schemaProto.MutableCreateColumnTable();
         tableDesc->SetName(tableName);
@@ -425,7 +432,7 @@ private:
 
         tableDesc->SetName(name);
 
-        if (!FillColumnDescription(*tableDesc, req->columns(), code, error, /*preserveColumnIds*/ true)) {
+        if (!FillCreateTableColumns(*tableDesc, *req, code, error)) {
             NYql::TIssues issues;
             issues.AddIssue(NYql::TIssue(error));
             return Reply(code, issues, ctx);
@@ -452,6 +459,12 @@ private:
         }
 
         if (!Profiles.ApplyTableProfile(req->profile(), *tableDesc, code, error)) {
+            NYql::TIssues issues;
+            issues.AddIssue(NYql::TIssue(error));
+            return Reply(code, issues, ctx);
+        }
+
+        if (!ApplyCreateTableTierSettings(*req, tableDesc->MutablePartitionConfig(), &code, &error)) {
             NYql::TIssues issues;
             issues.AddIssue(NYql::TIssue(error));
             return Reply(code, issues, ctx);

@@ -1,0 +1,6 @@
+SELECT
+    index / 2 AS key,
+    ToPg(index) AS item
+FROM
+    Input
+;

@@ -1766,6 +1766,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
         ui32 bridgeRequests = 0;
         ui32 groupResponses = 0;
         ui32 poolResponses = 0;
+        bool expectFilterPools = false;
+        auto staticMode = NKikimrBridge::STORAGE_MODE_UNSPECIFIED;
+        auto reportStatus = Ydb::StatusIds::SUCCESS;
         bool sharedPoolBridged = true;
         auto mode = testCase == EBridgeStorageScopeCase::SharedMixed ? NKikimrBridge::MIXED : NKikimrBridge::BRIDGED;
         runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
@@ -1861,6 +1864,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             UNIT_ASSERT(query.GetView() == NKikimrBridge::TStorageQuery::DATABASES);
             UNIT_ASSERT(query.GetGroupByStoragePool());
             UNIT_ASSERT(query.GetIncludeSyncMetrics());
+            UNIT_ASSERT_VALUES_EQUAL(query.GetFilterPools(), expectFilterPools);
             UNIT_ASSERT(!query.HasStoragePool());
             UNIT_ASSERT_VALUES_EQUAL(query.PoolNamesSize(), 0);
             std::set<std::pair<ui64, ui64>> actual;
@@ -1879,10 +1883,13 @@ Y_UNIT_TEST_SUITE(Viewer) {
                     expected.emplace(1, 11);
                 }
             }
-            UNIT_ASSERT(query.GetFilterPools() ? actual == expected : actual.empty());
+            UNIT_ASSERT(expectFilterPools ? actual == expected : actual.empty());
             auto result = std::make_unique<TEvBlobStorage::TEvControllerQueryBridgeStorageResult>();
             auto& record = result->Record;
-            record.SetStatus(mode == NKikimrBridge::STORAGE_MODE_UNSPECIFIED ? Ydb::StatusIds::UNAVAILABLE : Ydb::StatusIds::SUCCESS);
+            record.SetStatus(reportStatus);
+            if (query.GetIncludeStaticStorageMode() && staticMode != NKikimrBridge::STORAGE_MODE_UNSPECIFIED) {
+                record.SetStaticStorageMode(staticMode);
+            }
             if (record.GetStatus() == Ydb::StatusIds::SUCCESS) {
                 record.MutableDatabases();
                 if (!expected.empty() && testCase != EBridgeStorageScopeCase::EmptyResult) {
@@ -1939,17 +1946,25 @@ Y_UNIT_TEST_SUITE(Viewer) {
             sendRequest(sender, path, token);
             return receiveJson(sender);
         };
-        auto getTenant = [&](bool general = false) {
+        auto getTenant = [&](bool general = false, const TString& database = "/Root/db", bool storage = false) {
             const auto before = bridgeRequests;
-            const auto json = getJson(general ? "/viewer/tenantinfo?storage=false&direct=true"
-                : "/viewer/tenantinfo?database=/Root/db&storage=false&direct=true");
-            UNIT_ASSERT_VALUES_EQUAL(bridgeRequests - before, unavailable ? 0 : 1);
+            const auto beforeGroups = groupResponses;
+            expectFilterPools = !general;
+            TString path = "/viewer/tenantinfo?direct=true";
+            if (!general) {
+                path += "&database=" + database;
+            }
+            const auto json = getJson(path + (storage ? "&storage=true&use_cache=false" : "&storage=false"));
+            const bool childWithoutPools = testCase == EBridgeStorageScopeCase::EmptyPools && database != "/Root";
+            const bool expectBridgeRequest = general || (!unavailable && !childWithoutPools);
+            UNIT_ASSERT_VALUES_EQUAL(bridgeRequests - before, expectBridgeRequest ? 1 : 0);
+            UNIT_ASSERT_VALUES_EQUAL(groupResponses - beforeGroups, storage ? 1 : 0);
             const auto& tenants = json["TenantInfo"].GetArray();
             if (!general) {
                 UNIT_ASSERT_VALUES_EQUAL(tenants.size(), 1);
             }
             for (const auto& tenant : tenants) {
-                if (tenant["Name"].GetString() == "/Root/db") {
+                if (tenant["Name"].GetString() == database) {
                     return tenant;
                 }
             }
@@ -2080,6 +2095,25 @@ Y_UNIT_TEST_SUITE(Viewer) {
             UNIT_ASSERT(tenant["BridgeMode"].GetBoolean());
             UNIT_ASSERT_VALUES_EQUAL(tenant["BridgeSyncStatus"].GetString(), "PENDING");
         }
+        if (testCase == EBridgeStorageScopeCase::EmptyPools) {
+            UNIT_ASSERT(!getTenant(false, "/Root").Has("BridgeMode"));
+            reportStatus = Ydb::StatusIds::NOT_FOUND;
+            staticMode = NKikimrBridge::ORDINARY;
+            const auto ordinaryRoot = getTenant(false, "/Root");
+            UNIT_ASSERT(ordinaryRoot.Has("BridgeMode"));
+            UNIT_ASSERT(!ordinaryRoot["BridgeMode"].GetBoolean());
+            UNIT_ASSERT(!ordinaryRoot.Has("BridgeSyncStatus"));
+            reportStatus = Ydb::StatusIds::SUCCESS;
+            staticMode = NKikimrBridge::BRIDGED;
+            for (bool storage : {false, true}) {
+                UNIT_ASSERT(!getTenant(false, "/Root/db", storage).Has("BridgeMode"));
+                UNIT_ASSERT(getTenant(false, "/Root", storage)["BridgeMode"].GetBoolean());
+                UNIT_ASSERT(getTenant(true, "/Root", storage)["BridgeMode"].GetBoolean());
+            }
+            UNIT_ASSERT(!getTenant(true).Has("BridgeMode"));
+            staticMode = NKikimrBridge::MIXED;
+            UNIT_ASSERT(!getTenant(true, "/Root").Has("BridgeMode"));
+        }
         if (shared && !unavailable) {
             const auto general = getTenant(true);
             UNIT_ASSERT_VALUES_EQUAL(general.Has("BridgeMode"), tenant.Has("BridgeMode"));
@@ -2104,6 +2138,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             UNIT_ASSERT(!tenant.Has("BridgeMode"));
             UNIT_ASSERT_VALUES_EQUAL(tenant["BridgeSyncStatus"].GetString(), "PENDING");
             mode = NKikimrBridge::STORAGE_MODE_UNSPECIFIED;
+            reportStatus = Ydb::StatusIds::UNAVAILABLE;
             checkCapabilities(std::nullopt);
             tenant = getTenant();
             UNIT_ASSERT(!tenant.Has("BridgeMode"));
@@ -3044,6 +3079,14 @@ Y_UNIT_TEST_SUITE(Viewer) {
         }
     }
 
+    Y_UNIT_TEST(ClusterBridgeReportsSuspendedPile) {
+        const auto json = GetClusterBridgeInfo({.RemoteState = NKikimrBridge::TClusterState::SUSPENDED});
+        const auto& piles = json["BridgeInfo"]["Piles"].GetArraySafe();
+        UNIT_ASSERT_VALUES_EQUAL(piles.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(piles[1]["Name"].GetStringSafe(), "pile2");
+        UNIT_ASSERT_VALUES_EQUAL(piles[1]["State"].GetStringSafe(), "SUSPENDED");
+    }
+
     Y_UNIT_TEST_TWIN(ClusterBridgeWhiteboardTimeout, offloadMerge) {
         const auto json = GetClusterBridgeInfo({.OffloadMerge = offloadMerge, .DropWhiteboard = true});
         const auto& piles = json["BridgeInfo"]["Piles"].GetArraySafe();
@@ -3210,6 +3253,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         UNIT_ASSERT_C(domainState.IsMap(), tenant.GetStringRobust());
         UNIT_ASSERT_VALUES_EQUAL(domainState["DiskQuotaExceeded"].GetBoolean(), true);
         UNIT_ASSERT_VALUES_EQUAL(domainState["StorageSpaceExhausted"].GetBoolean(), true);
+        UNIT_ASSERT(!domainState.Has("SeparateStorageSpaceErrors"));
         UNIT_ASSERT_C(!domainState.Has("SmallBlobsQuotaExceeded"), domainState.GetStringRobust());
         const auto& quotaUsage = tenant["DiskSpaceQuotaUsage"];
         UNIT_ASSERT_C(quotaUsage.IsMap(), tenant.GetStringRobust());
@@ -3225,6 +3269,32 @@ Y_UNIT_TEST_SUITE(Viewer) {
         UNIT_ASSERT_VALUES_EQUAL(tenant["TablesStorage"].GetArray().size(), 2);
         CheckTablesStorage(tenant, "SSD", 130, 0, 1000);
         CheckTablesStorage(tenant, "HDD", 50, 0, 0);
+    }
+
+    Y_UNIT_TEST_QUAD(TenantInfoDomainStateWithSeparateStorageErrors, quota, storage)
+    {
+        const auto tenant = GetTenantInfoWithDomainDescription([=](NKikimrSubDomains::TDomainDescription& domain) {
+            if (quota) {
+                domain.MutableDomainState()->SetDiskQuotaExceeded(true);
+            }
+            if (storage) {
+                domain.MutableDomainState()->SetStorageSpaceExhausted(true);
+                domain.MutableDomainState()->SetSeparateStorageSpaceErrors(true);
+            }
+        });
+
+        UNIT_ASSERT_VALUES_EQUAL(tenant.Has("DomainState"), quota || storage);
+        const auto& state = tenant["DomainState"];
+        UNIT_ASSERT_VALUES_EQUAL(state.Has("DiskQuotaExceeded"), quota);
+        UNIT_ASSERT_VALUES_EQUAL(state.Has("StorageSpaceExhausted"), storage);
+        UNIT_ASSERT_VALUES_EQUAL(state.Has("SeparateStorageSpaceErrors"), storage);
+        if (quota) {
+            UNIT_ASSERT(state["DiskQuotaExceeded"].GetBoolean());
+        }
+        if (storage) {
+            UNIT_ASSERT(state["StorageSpaceExhausted"].GetBoolean());
+            UNIT_ASSERT(state["SeparateStorageSpaceErrors"].GetBoolean());
+        }
     }
 
     Y_UNIT_TEST(TenantInfoWithoutDomainStateAndDiskSpaceQuotaUsage)
@@ -8560,6 +8630,79 @@ Y_UNIT_TEST_SUITE(Viewer) {
         UNIT_ASSERT(ticketParser);
         UNIT_ASSERT_VALUES_EQUAL_C(ticketParser->AuthorizeTicketRequests, 1, response);
         UNIT_ASSERT_VALUES_EQUAL_C(ticketParser->AuthorizeTicketSuccesses, 1, response);
+    }
+
+    Y_UNIT_TEST(AutocompleteRequiresDescribeSchema) {
+        TPortManager tp;
+        const ui16 grpcPort = tp.GetPort(2135);
+        const ui16 monPort = tp.GetPort(8765);
+        auto settings = TServerSettings(tp.GetPort(2134));
+        settings.InitKikimrRunConfig()
+                .SetNodeCount(1)
+                .SetUseRealThreads(true)
+                .SetDomainName("Root")
+                .SetUseSectorMap(true)
+                .SetMonitoringPortOffset(monPort, true);
+        settings.FeatureFlags.SetEnableExtraSidsControlForHttpViewer(true);
+        settings.FeatureFlags.SetEnableDatabaseAccessCheckForHttpMonitoring(true);
+        auto& securityConfig = *settings.AppConfig->MutableDomainsConfig()->MutableSecurityConfig();
+        securityConfig.SetEnforceUserTokenCheckRequirement(true);
+        securityConfig.AddDatabaseAllowedSIDs("username");
+        settings.CreateTicketParser = CreateFakeTicketParser;
+
+        TServer server(settings);
+        server.EnableGRpc(grpcPort);
+        TClient client(settings);
+        client.InitRootScheme();
+        CreateUser(client);
+        client.TestGrantConnect("username");
+
+        // Database resolution requires DescribeSchema on /Root. Do not inherit it so that
+        // autocomplete reaches its own access check for /Root/dir without access to that path.
+        NACLib::TDiffACL rootAccess;
+        rootAccess.AddAccess(
+            NACLib::EAccessType::Allow,
+            NACLib::DescribeSchema,
+            "username",
+            NACLib::EInheritanceType::InheritNone);
+        client.TestModifyACL("/", "Root", rootAccess.SerializeAsString());
+        client.TestMkDir("/Root", "dir");
+        client.TestMkDir("/Root/dir", "dir2");
+
+        TKeepAliveHttpClient httpClient("localhost", monPort);
+        WaitForHttpReady(httpClient);
+
+        TKeepAliveHttpClient::THeaders headers;
+        headers["Authorization"] = VALID_TOKEN;
+        const auto requestAutocomplete = [&] {
+            TStringStream responseStream;
+            const auto statusCode = httpClient.DoGet(
+                "/viewer/autocomplete?database=%2FRoot&prefix=dir%2F",
+                &responseStream,
+                headers);
+            const TString response = responseStream.ReadAll();
+            UNIT_ASSERT_VALUES_EQUAL_C(statusCode, HTTP_OK, response);
+
+            NJson::TJsonValue json;
+            NJson::ReadJsonTree(response, &json, /* throwOnError = */ true);
+            return std::pair(std::move(json), response);
+        };
+
+        auto [denied, deniedResponse] = requestAutocomplete();
+        UNIT_ASSERT_C(!denied["Success"].GetBoolean(), deniedResponse);
+        UNIT_ASSERT_C(!denied.Has("Result") || !denied["Result"].Has("Entities"), deniedResponse);
+
+        NACLib::TDiffACL grant;
+        grant.AddAccess(NACLib::EAccessType::Allow, NACLib::DescribeSchema, "username");
+        client.TestModifyACL("/Root", "dir", grant.SerializeAsString());
+
+        auto [allowed, allowedResponse] = requestAutocomplete();
+        UNIT_ASSERT_C(allowed["Success"].GetBoolean(), allowedResponse);
+        UNIT_ASSERT_VALUES_EQUAL_C(allowed["Result"]["Total"].GetUInteger(), 1, allowedResponse);
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            allowed["Result"]["Entities"][0]["Name"].GetString(),
+            "dir2",
+            allowedResponse);
     }
 
     Y_UNIT_TEST(SimpleFeatureFlags) {

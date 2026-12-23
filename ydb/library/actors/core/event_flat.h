@@ -1011,6 +1011,11 @@ namespace NActors {
             }
 
             template <class F>
+            static void ForEachInlineField(F&& f) {
+                (ForEachInlineFieldImpl<TItems>(f), ...);
+            }
+
+            template <class F>
             static void ForEachPayloadField(F&& f) {
                 (ForEachPayloadFieldImpl<TItems>(f), ...);
             }
@@ -1041,6 +1046,17 @@ namespace NActors {
                     return 0;
                 } else {
                     return (TItemTraits<TFirst>::IsPayload ? 1u : 0u) + GetPayloadIndexImpl<TTag, TRest...>();
+                }
+            }
+
+            template <class TField, class F>
+            static void ForEachInlineFieldImpl(F& f) {
+                if constexpr (TItemTraits<TField>::IsField) {
+                    if constexpr (TField::Kind == EFieldKind::InlineBytes) {
+                        f.template operator()<TField>(TField::InlineSize);
+                    } else if constexpr (TField::Kind == EFieldKind::InlineArray) {
+                        f.template operator()<TField>(TField::MaxElements);
+                    }
                 }
             }
 
@@ -1948,6 +1964,15 @@ namespace NActors {
                 "Unexpected number of flat payload slots " << Payloads.size() << ", expected 0.." << TScheme::PayloadFieldCount);
             Y_ENSURE(ArrayPayloads.empty() || ArrayPayloads.size() <= TScheme::PayloadFieldCount,
                 "Unexpected number of flat array payload slots " << ArrayPayloads.size() << ", expected 0.." << TScheme::PayloadFieldCount);
+
+            TScheme::ForEachInlineField([&]<class TField>(size_t capacity) {
+                if (HasStoredField<TScheme, TField>()) {
+                    constexpr size_t offset = sizeof(ui8) + TScheme::template GetFieldOffset<TField>();
+                    ui16 size = ReadUnaligned<ui16>(HeaderData() + offset);
+                    Y_ENSURE(size <= capacity, "Flat inline field " << TField::Id
+                        << " has size " << size << ", capacity " << capacity);
+                }
+            });
 
             TScheme::ForEachPayloadField([&]<class TField>() {
                 constexpr size_t payloadIndex = TScheme::template GetPayloadIndex<TField>();

@@ -9,6 +9,10 @@
 
 #include <ydb/core/protos/replication.pb.h>
 
+#include <util/generic/algorithm.h>
+
+#include <tuple>
+
 namespace NKikimr::NReplication {
 
 using TFamily = NKikimrReplication::TSchemaChange::TFamily;
@@ -103,16 +107,8 @@ bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
             return false;
         }
 
-        THashSet<TString> indexColumns;
-        for (const auto& name : index.GetIndexColumns()) {
-            if (!columns.contains(name) || !indexColumns.insert(name).second) {
-                return false;
-            }
-        }
-        for (const auto& name : index.GetDataColumns()) {
-            if (!columns.contains(name) || !indexColumns.insert(name).second) {
-                return false;
-            }
+        if (!IsValidIndexColumns(index, columns, keys)) {
+            return false;
         }
     }
 
@@ -159,5 +155,49 @@ bool IsSameSchemaChange(const NKikimrReplication::TSchemaChange& lhs,
     return left.SerializeAsString() == right.SerializeAsString();
 }
 
+namespace {
+
+template <typename... TLists>
+auto AsSets(const TLists&... lists) {
+    return std::make_tuple(THashSet<TString>(lists.begin(), lists.end())...);
+}
+
+bool CheckValidInput(const THashSet<TString>& onColumns, const THashSet<TString>& coverColumns,
+        const NKikimrReplication::TSchemaChange::TIndex& index)
+{
+    return onColumns.size() == index.IndexColumnsSize()
+        && coverColumns.size() == index.DataColumnsSize();
+}
+
+bool IsSecondaryIndex(TStringBuf type) {
+    return type == "GlobalSync" || type == "GlobalAsync" || type == "GlobalUnique";
+}
+
+bool Intersects(const THashSet<TString>& lhs, const THashSet<TString>& rhs) {
+    return AnyOf(lhs, [&](const auto& name) { return rhs.contains(name); });
+}
+
+bool IsSubset(const THashSet<TString>& subset, const THashSet<TString>& set) {
+    return AllOf(subset, [&](const auto& name) { return set.contains(name); });
+}
+
+}
+
+bool IsValidIndexColumns(const NKikimrReplication::TSchemaChange::TIndex& index,
+        const THashSet<TString>& tableColumns, const THashSet<TString>& tablePrimaryKeyColumns)
+{
+    const auto [onColumns, coverColumns] = AsSets(index.GetIndexColumns(), index.GetDataColumns());
+    if (!CheckValidInput(onColumns, coverColumns, index)) {
+        return false;
+    }
+
+    if (IsSecondaryIndex(index.GetType()) && Intersects(onColumns, coverColumns)) {
+        return false;
+    }
+    if (Intersects(coverColumns, tablePrimaryKeyColumns)) {
+        return false;
+    }
+    return IsSubset(onColumns, tableColumns) && IsSubset(coverColumns, tableColumns);
+}
 
 }

@@ -6,6 +6,7 @@ import "ydb/core/protos/compaction.proto";
 import "ydb/core/protos/filestore_config.proto";
 import "ydb/core/protos/follower_group.proto";
 import "ydb/core/protos/fs_settings.proto";
+import "ydb/core/protos/generated_column.proto";
 import "ydb/core/protos/index_builder.proto";
 import "ydb/core/protos/pqconfig.proto";
 import "ydb/core/protos/replication.proto";
@@ -102,14 +103,6 @@ message TColumnCompression {
     optional int64 Level = 2;
 }
 
-message TDefaultExpressionColumnDescription {
-    optional string ExprText = 1;
-    repeated string DependencyColumnNames = 2;
-    optional bool Stored = 3 [default = false];
-    optional bool Writable = 4 [default = false];
-    optional uint32 ExprTextVersion = 5 [default = 1];
-}
-
 message TColumnDescription {
     optional string Name = 1;
     optional string Type = 2;
@@ -132,6 +125,8 @@ message TColumnDescription {
     // flag that indicates that SET NOT NULL operation is currently in progress
     // for this column (full scan is running to verify no nulls exist).
     optional bool SetNotNullInProgress = 14 [default = false];
+    // DataShard-persisted authorization for generated-column backfill uploads.
+    optional uint64 BuildIndexId = 16;
 }
 
 message TStorageSettings {
@@ -1305,7 +1300,6 @@ message TCdcStreamDescription {
     optional ECdcStreamCompression Compression = 15 [default = ECdcStreamCompressionNone];
     optional int32 CompressionLevel = 16;
     optional ECdcStreamPartitioningMode PartitioningMode = 17;
-    optional fixed64 AggregatorTabletId = 18;
 }
 
 message TCreateCdcStream {
@@ -1317,6 +1311,9 @@ message TCreateCdcStream {
     // Topic autopartitioning settings
     optional bool TopicAutoPartitioning = 5 [default = false]; // we always can split and merge of topic partitions
     optional uint32 MaxPartitionCount = 6;
+
+    // Exclusive upper bounds of static topic partitions, serialized as TSerializedCellVec.
+    repeated bytes TopicPartitionBoundaries = 7;
 }
 
 message TAlterCdcStream {
@@ -1662,6 +1659,16 @@ message TTaskCleaner {
     optional string TieringId = 3;
 }
 
+// Export prefixes of separate index impl-table items inside the table prefix
+message TIndexExportPrefixes {
+    message TIndex {
+        optional string ImplTablePrefix = 1; // relative path: <index name>/<impl table name>
+        optional string ExportPrefix = 2;
+    }
+
+    repeated TIndex Indexes = 1;
+}
+
 message TBackupTask {
     optional string TableName = 1;
     optional uint64 TableId = 2;
@@ -1723,6 +1730,10 @@ message TBackupTask {
 
     optional TEncryptionSettings EncryptionSettings = 19;
     optional bool ComputeTableChecksum = 25;
+
+    // Index impl tables to list in the table metadata. Set by SchemeShard for encrypted
+    // exports with index data. If not set, DataShard computes the list itself.
+    optional TIndexExportPrefixes IndexExportPrefixes = 26;
 }
 
 message TRestoreTask {
@@ -2067,6 +2078,7 @@ message TApplyIf {
     optional uint64 LockedTxId = 3;
     optional bool CheckEntityVersion = 4 [default = false];
     repeated EPathType PathTypes = 5;
+    optional uint64 PathOwnerId = 6; // Defaults to the executing SchemeShard for PathId.
 }
 
 message TUpgradeSubDomain {
@@ -2770,6 +2782,13 @@ message TChangefeedUnderlyingTopics {
     repeated TPathDescription ChangefeedUnderlyingTopics = 1;
 }
 
+message TExportIndexIVs {
+    // Relative index impl-table path -> IV of its separate backup item.
+    map<string, bytes> IVs = 1;
+    // Physical directories from the authenticated schema mapping, persisted on import.
+    map<string, string> ExportPrefixes = 2;
+}
+
 message TExportMetadata {
     message TSchemaMappingItem {
         optional string SourcePath = 1;
@@ -2777,6 +2796,9 @@ message TExportMetadata {
 
         // encryption details
         optional bytes IV = 3;
+        optional TExportIndexIVs IndexIVs = 4;
+        // Fixed once per export, the same list is sent to DataShard
+        optional TIndexExportPrefixes IndexExportPrefixes = 5;
     }
 
     repeated TSchemaMappingItem SchemaMapping = 1;

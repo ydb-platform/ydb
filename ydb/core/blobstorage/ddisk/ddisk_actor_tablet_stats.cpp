@@ -5,7 +5,7 @@ namespace NKikimr::NDDisk {
 void TDDiskActor::NotifyTabletStats() {
     if (!Stopping && TabletStatsActor && !TabletStatsActive && TabletStats.NextDeadline()) {
         TabletStatsActive = true;
-        Send(TabletStatsActor, new TEvTabletStatsChanged());
+        Send(TabletStatsActor, NActors::NewEvent<TEvTabletStatsChanged>());
     }
 }
 
@@ -31,7 +31,7 @@ void TDDiskActor::Handle(TEvCollectTabletStats::TPtr ev) {
     if (Stopping) {
         return;
     }
-    auto batch = std::make_unique<TEvTabletStatsBatch>();
+    auto batch = NActors::MakeEventUnique<TEvTabletStatsBatch>();
     batch->Samples = TabletStats.Collect(TActivationContext::Monotonic());
     batch->SampledAt = TActivationContext::Now();
     batch->NextDeadline = TabletStats.NextDeadline();
@@ -50,7 +50,7 @@ void TDDiskActor::Handle(TEvGetTabletStats::TPtr ev) {
     if (TabletStatsActor && !Stopping) {
         Forward(ev, TabletStatsActor);
     } else {
-        auto result = std::make_unique<TEvTabletStats>();
+        auto result = NActors::MakeEventUnique<TEvTabletStats>();
         result->Available = false;
         Send(ev->Sender, result.release(), 0, ev->Cookie);
     }

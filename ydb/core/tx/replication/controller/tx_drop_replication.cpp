@@ -1,5 +1,7 @@
 #include "controller_impl.h"
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -80,6 +82,9 @@ public:
         NIceDb::TNiceDb db(txc.DB);
 
         Self->DeferredAlters.erase(Replication->GetId());
+        EraseNodesIf(Self->TargetsWithDeferredSchemaReport, [rid = Replication->GetId()](const auto& key) {
+            return key.first == rid;
+        });
         for (auto it = Self->SchemaBarriers.begin(); it != Self->SchemaBarriers.end();) {
             if (it->first.first != Replication->GetId()) {
                 ++it;
@@ -98,6 +103,7 @@ public:
                     NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(0),
                     NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(TString()),
                     NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+                    NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(TString()),
                     NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));
             }
             it = Self->SchemaBarriers.erase(it);
@@ -171,6 +177,7 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
         db.Table<Schema::Replications>().Key(rid).Delete();
+        EraseSchemaSync(db, rid, Replication->GetSchemaSync());
 
         if (const auto& op = Replication->GetDropOp()) {
             auto ev = MakeHolder<TEvController::TEvDropReplicationResult>();

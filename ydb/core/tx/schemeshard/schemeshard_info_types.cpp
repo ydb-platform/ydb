@@ -16,6 +16,7 @@
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/table_metrics_settings.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
@@ -27,6 +28,7 @@
 #include <yql/essentials/minikql/mkql_type_ops.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/is_in.h>
 
 namespace {
 
@@ -357,12 +359,13 @@ bool TSubDomainInfo::CheckSmallBlobsQuotas(IQuotaCounters* counters) {
     return ApplyQuotaExceededStatus(combinedStatus, SmallBlobsQuotaExceeded, COUNTER_SMALL_BLOBS_QUOTA_EXCEEDED, counters);
 }
 
-bool TSubDomainInfo::ApplyStorageSpaceExhausted(bool value, IQuotaCounters* counters) {
-    if (StorageSpaceExhausted == value) {
+bool TSubDomainInfo::ApplyStorageSpaceState(bool exhausted, bool separateStorageSpaceErrors, IQuotaCounters* counters) {
+    if (StorageSpaceExhausted != exhausted) {
+        counters->ChangeSimpleCounter(COUNTER_STORAGE_SPACE_EXHAUSTED, exhausted ? +1 : -1);
+    } else if (!exhausted || SeparateStorageSpaceErrors == separateStorageSpaceErrors) {
         return false;
     }
-    StorageSpaceExhausted = value;
-    counters->ChangeSimpleCounter(COUNTER_STORAGE_SPACE_EXHAUSTED, value ? +1 : -1);
+    SetStorageSpaceState(exhausted, separateStorageSpaceErrors);
     ++DomainStateVersion;
     return true;
 }
@@ -525,6 +528,122 @@ ui32 TTableInfo::GetColumnIdByNameSlow(const TString& columnName) const {
 
     return InvalidColumnId;
 }
+
+namespace {
+
+bool ValidateGeneratedColumnNullabilityChange(const TTableInfo& source, const TTableInfo::TColumn& sourceColumn, TString& errStr)
+{
+    const auto& colName = sourceColumn.Name;
+    if (sourceColumn.IsGenerated()) {
+        errStr = Sprintf("Can't change nullability of generated column '%s'", colName.c_str());
+        return false;
+    }
+
+    for (const auto& [_, srcCol] : source.Columns) {
+        NKikimrSchemeOp::TDefaultExpressionColumnDescription generatedDesc;
+        if (srcCol.IsDropped() || !srcCol.TryGetDefaultExpression(generatedDesc) || generatedDesc.GetWritable()) {
+            continue;
+        }
+
+        if (IsIn(generatedDesc.GetDependencyColumnNames(), colName)) {
+            errStr = Sprintf("Can't change nullability of column '%s': it is used by generated column '%s'",
+                colName.c_str(), srcCol.Name.data());
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool ValidateNewColumnExpression(const NKikimrSchemeOp::TColumnDescription& col,
+    const TTableInfo::TCreateAlterDataFeatureFlags& featureFlags, bool isAlter, bool hasNonDefaultFamily, TString& errStr)
+{
+    const auto& colName = col.GetName();
+    const auto& defaultExpression = col.GetDefaultFromExpression();
+    const bool stored = defaultExpression.GetStored();
+    if (defaultExpression.GetWritable()) {
+        if (isAlter) {
+            errStr = "Adding a column with a DEFAULT expression is not supported";
+            return false;
+        }
+        if (!featureFlags.EnableDefaultFromExpression) {
+            errStr = Sprintf("DEFAULT expressions are disabled. Column: %s", colName.c_str());
+            return false;
+        }
+    } else if (stored && !featureFlags.EnableGeneratedStored) {
+        errStr = Sprintf("STORED GENERATED columns are disabled. Column: %s", colName.c_str());
+        return false;
+    } else if (!stored && !featureFlags.EnableGeneratedVirtual) {
+        errStr = Sprintf("VIRTUAL GENERATED columns are disabled. Column: %s", colName.c_str());
+        return false;
+    }
+
+    if (isAlter && stored) {
+        errStr = "Adding STORED GENERATED columns is not supported";
+        return false;
+    }
+
+    if (isAlter && !stored && !featureFlags.EnableAddColumnGeneratedVirtual) {
+        errStr = "Adding VIRTUAL GENERATED columns is disabled (EnableAddColumnGeneratedVirtual)";
+        return false;
+    }
+
+    if (!defaultExpression.GetWritable() && !stored && colName == NTableIndex::NFulltext::RowIdColumn) {
+        errStr = Sprintf("Column '%s' cannot be VIRTUAL GENERATED", colName.c_str());
+        return false;
+    }
+
+    if (!stored && hasNonDefaultFamily) {
+        errStr = Sprintf("Cannot set column family for virtual generated column '%s'", colName.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool ValidateGeneratedColumnDependencies(
+    const TTableInfo* source,
+    const NKikimrSchemeOp::TTableDescription& op,
+    const TMap<ui32, TTableInfo::TColumn>& alteredColumns,
+    const THashMap<TString, ui32>& colName2Id,
+    TString& errStr)
+{
+    const auto& referenceColumns = source ? source->Columns : alteredColumns;
+
+    // KQP infers dependencies from SQL. Other producers must supply names matching ExprText.
+    for (const auto& column : op.GetColumns()) {
+        if (!column.HasDefaultFromExpression() || column.GetDefaultFromExpression().GetWritable()) {
+            continue;
+        }
+
+        const auto& columnName = column.GetName();
+        for (const auto& dependency : column.GetDefaultFromExpression().GetDependencyColumnNames()) {
+            if (dependency == columnName) {
+                errStr = TStringBuilder() << "Generated column " << columnName << " can not reference itself";
+                return false;
+            }
+
+            const auto* dependencyId = colName2Id.FindPtr(dependency);
+            const auto* dependencyColumn = dependencyId ? referenceColumns.FindPtr(*dependencyId) : nullptr;
+            if (!dependencyColumn || dependencyColumn->IsDropped()) {
+                errStr = TStringBuilder() << "Generated column " << columnName << " references an unknown column: " << dependency
+                    << (source ? ". Dependencies must already exist in the table" : "");
+                return false;
+            }
+            if (dependencyColumn->IsGenerated()) {
+                errStr = TStringBuilder() << "Generated column " << columnName << " references another generated column: " << dependency;
+                return false;
+            }
+            if (source && (alteredColumns.contains(*dependencyId) || dependencyColumn->IsBuildInProgress || dependencyColumn->SetNotNullInProgress)) {
+                errStr = TStringBuilder() << "Cannot add generated column '" << columnName
+                    << "': dependency '" << dependency << "' has a pending change";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
 
 TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
     TPtr source,
@@ -729,26 +848,10 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 }
             }
 
-            if (isChangeNotNullConstraint || isChangeSetNotNullInProgress) {
-                if (sourceColumn.IsGenerated()) {
-                    errStr = Sprintf("Can't change nullability of generated column '%s'", colName.c_str());
-                    return nullptr;
-                }
-
-                for (const auto& [_, srcCol] : source->Columns) {
-                    NKikimrSchemeOp::TDefaultExpressionColumnDescription generatedDesc;
-                    if (srcCol.IsDropped() || !srcCol.TryGetDefaultExpression(generatedDesc) || generatedDesc.GetWritable()) {
-                        continue;
-                    }
-
-                    for (const auto& dependency : generatedDesc.GetDependencyColumnNames()) {
-                        if (dependency == colName) {
-                            errStr = Sprintf("Can't change nullability of column '%s': it is used by generated column '%s'", colName.c_str(),
-                                srcCol.Name.data());
-                            return nullptr;
-                        }
-                    }
-                }
+            if ((isChangeNotNullConstraint || isChangeSetNotNullInProgress)
+                && !ValidateGeneratedColumnNullabilityChange(*source, sourceColumn, errStr))
+            {
+                return nullptr;
             }
 
             if (col.HasDefaultFromSequence()) {
@@ -890,33 +993,10 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 return nullptr;
             }
 
-            if (col.HasDefaultFromExpression()) {
-                const auto& defaultExpression = col.GetDefaultFromExpression();
-                const bool stored = defaultExpression.GetStored();
-                if (source) {
-                    errStr = defaultExpression.GetWritable()
-                        ? "Adding a column with a DEFAULT expression is not supported"
-                        : "Adding a column with a GENERATED ALWAYS AS expression is not supported";
-                    return nullptr;
-                }
-
-                if (defaultExpression.GetWritable()) {
-                    if (!featureFlags.EnableDefaultFromExpression) {
-                        errStr = Sprintf("DEFAULT expressions are disabled. Column: %s", colName.c_str());
-                        return nullptr;
-                    }
-                } else if (stored && !featureFlags.EnableGeneratedStored) {
-                    errStr = Sprintf("STORED GENERATED columns are disabled. Column: %s", colName.c_str());
-                    return nullptr;
-                } else if (!stored && !featureFlags.EnableGeneratedVirtual) {
-                    errStr = Sprintf("VIRTUAL GENERATED columns are disabled. Column: %s", colName.c_str());
-                    return nullptr;
-                }
-
-                if (!stored && columnFamily && columnFamily->GetId() != 0) {
-                    errStr = Sprintf("Cannot set column family for virtual generated column '%s'", colName.c_str());
-                    return nullptr;
-                }
+            if (col.HasDefaultFromExpression()
+                && !ValidateNewColumnExpression(col, featureFlags, bool(source), columnFamily && columnFamily->GetId() != 0, errStr))
+            {
+                return nullptr;
             }
 
             alterData->NextColumnId = Max(colId + 1, alterData->NextColumnId);
@@ -937,6 +1017,14 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 column.DefaultValue = col.GetDefaultFromLiteral().SerializeAsString();
             } else if (col.HasDefaultFromExpression()) {
                 column.SetDefaultExpression(col.GetDefaultFromExpression());
+            }
+        }
+
+        if (col.HasDefaultFromExpression()) {
+            const auto& column = alterData->Columns.at(colName2Id.at(colName));
+            if (column.PType.GetTypeId() == NScheme::NTypeIds::Pg) {
+                errStr = Sprintf("PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions: %s", colName.c_str());
+                return nullptr;
             }
         }
     }
@@ -979,23 +1067,21 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 errStr = Sprintf("Can't drop TTL column: '%s', disable TTL first ", colName.data());
                 return nullptr;
             }
+
             for (const auto& [srcColId, srcCol] : source->Columns) {
                 NKikimrSchemeOp::TDefaultExpressionColumnDescription generatedDesc;
                 if (srcCol.IsDropped() || !srcCol.TryGetDefaultExpression(generatedDesc) || generatedDesc.GetWritable()) {
                     continue;
                 }
 
-                if (auto it = alterData->Columns.find(srcColId);
-                    it != alterData->Columns.end() && it->second.DeleteVersion == alterData->AlterVersion)
-                {
+                const auto* altered = alterData->Columns.FindPtr(srcColId);
+                if (altered && altered->DeleteVersion == alterData->AlterVersion) {
                     continue;
                 }
 
-                for (const auto& dependency : generatedDesc.GetDependencyColumnNames()) {
-                    if (dependency == colName) {
-                        errStr = Sprintf("Can't drop column '%s': it is used by generated column '%s'", colName.data(), srcCol.Name.data());
-                        return nullptr;
-                    }
+                if (IsIn(generatedDesc.GetDependencyColumnNames(), colName)) {
+                    errStr = Sprintf("Can't drop column '%s': it is used by generated column '%s'", colName.data(), srcCol.Name.data());
+                    return nullptr;
                 }
             }
 
@@ -1029,6 +1115,10 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 }
             }
         }
+    }
+
+    if (!ValidateGeneratedColumnDependencies(source.Get(), op, alterData->Columns, colName2Id, errStr)) {
+        return nullptr;
     }
 
     const ui64 tierCount = alterData->PartitionConfigFull().TiersSize();
@@ -1383,21 +1473,18 @@ void TTableInfo::ResetDescriptionCache() {
 
 TVector<ui32> TTableInfo::FillDescriptionCache(TPathElement::TPtr pathInfo) {
     Y_ENSURE(pathInfo && pathInfo->IsTable());
+    return FillDescriptionCache(pathInfo->Name, pathInfo->PathId);
+}
 
-    TVector<ui32> keyColumnIds;
-    for (auto& col : Columns) {
-        ui32 colId = col.second.Id;
-        ui32 keyOrder = col.second.KeyOrder;
-        if (keyOrder != (ui32)-1) {
-            keyColumnIds.resize(std::max<ui32>(keyColumnIds.size(), keyOrder+1));
-            keyColumnIds[keyOrder] = colId;
-        }
-    }
+TVector<ui32> TTableInfo::FillDescriptionCache(const TString& name, TPathId pathId) {
+    // KeyColumnIds is maintained at every Columns mutation point, so reuse it
+    // instead of rescanning Columns on every call.
+    const TVector<ui32>& keyColumnIds = KeyColumnIds;
 
     if (!TableDescription.HasPathId()) {
-        TableDescription.SetName(pathInfo->Name);
-        TableDescription.SetId_Deprecated(pathInfo->PathId.LocalPathId);
-        pathInfo->PathId.ToProto(TableDescription.MutablePathId());
+        TableDescription.SetName(name);
+        TableDescription.SetId_Deprecated(pathId.LocalPathId);
+        pathId.ToProto(TableDescription.MutablePathId());
 
         for (auto& c : Columns) {
             const TColumn& column = c.second;
@@ -1533,7 +1620,7 @@ bool TPartitionConfigMerger::ApplyChanges(
     NKikimrSchemeOp::TPartitionConfig &result,
     const NKikimrSchemeOp::TPartitionConfig &src, const NKikimrSchemeOp::TPartitionConfig &changes,
     const ::google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription>& columns,
-    const TAppData *appData, const bool isServerlessDomain, TString &errDescr)
+    const TAppData *appData, const bool isServerlessDomain, TString &errDescr, bool allowDisabledKeyWithPrefixes)
 {
     for (const auto& family : changes.GetColumnFamilies()) {
         if ((family.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecZSTD
@@ -1722,7 +1809,8 @@ bool TPartitionConfigMerger::ApplyChanges(
         result.MutablePipelineConfig()->CopyFrom(changes.GetPipelineConfig());
     }
 
-    if (changes.HasEnableFilterByKey() && !changes.GetEnableFilterByKey() &&
+    // A fresh table can declare physical prefixes independently of the full-key filter.
+    if (!allowDisabledKeyWithPrefixes && changes.HasEnableFilterByKey() && !changes.GetEnableFilterByKey() &&
         changes.ByKeyFilterPrefixesSize() > 0) {
         errDescr = "Cannot disable KEY_BLOOM_FILTER and add bloom filter prefixes in the same operation";
         return false;
@@ -1741,7 +1829,7 @@ bool TPartitionConfigMerger::ApplyChanges(
         TMap<ui32, double> prefixMap;
         for (const auto& p : result.GetByKeyFilterPrefixes()) {
             if (p.GetPrefixLength() > 0) {
-                double fpp = p.HasFalsePositiveProbability() ? p.GetFalsePositiveProbability() : NTable::DefaultBloomFilterFpp;
+                const double fpp = NTable::GetBloomFilterFpp(p);
                 if (fpp <= 0.0 || fpp >= 1.0) {
                     errDescr = TStringBuilder() << "Bloom filter FalsePositiveProbability " << fpp << " out of range (0, 1)";
                     return false;
@@ -1751,8 +1839,8 @@ bool TPartitionConfigMerger::ApplyChanges(
         }
         for (const auto& p : changes.GetByKeyFilterPrefixes()) {
             if (p.GetPrefixLength() > 0) {
-                double fpp = p.HasFalsePositiveProbability() ? p.GetFalsePositiveProbability() : NTable::DefaultBloomFilterFpp;
-                if (fpp <= 0.0 || fpp >= 1.0) {
+                const double fpp = NTable::GetBloomFilterFpp(p);
+                if (!NTable::IsValidBloomFilterFpp(fpp)) {
                     errDescr = TStringBuilder() << "Bloom filter FalsePositiveProbability " << fpp << " out of range (0, 1)";
                     return false;
                 }
@@ -2622,13 +2710,10 @@ void TTableInfo::SetPartitioning(TVector<TTableShardInfo>&& newPartitioning) {
     }
     newPartitioning.clear();
 
-    PreserializedTablePartitionsElems.clear();
-    PreserializedTablePartitionsNoKeysElems.clear();
-    PreserializedTableSplitBoundariesElems.clear();
+    PreserializedTablePartitionsChunks.clear();
+    PreserializedTablePartitionsNoKeysChunks.clear();
+    PreserializedTableSplitBoundariesChunks.clear();
     PreserializedTablePartitionStatsElems.clear();
-    PreserializedTablePartitionsCompact.clear();
-    PreserializedTablePartitionsNoKeysCompact.clear();
-    PreserializedTableSplitBoundariesCompact.clear();
 
     // Only schedule TTL sweeps when TTL is actually enabled — non-TTL tables
     // don't need entries in CondEraseSchedule at all.
@@ -2673,12 +2758,9 @@ void TTableInfo::MovePartitioning(TVector<TTableShardInfo>&& newPartitioning) {
         Partitions[i]->Position = i;
     }
 
-    PreserializedTablePartitionsElems.clear();
-    PreserializedTablePartitionsNoKeysElems.clear();
-    PreserializedTableSplitBoundariesElems.clear();
-    PreserializedTablePartitionsCompact.clear();
-    PreserializedTablePartitionsNoKeysCompact.clear();
-    PreserializedTableSplitBoundariesCompact.clear();
+    PreserializedTablePartitionsChunks.clear();
+    PreserializedTablePartitionsNoKeysChunks.clear();
+    PreserializedTableSplitBoundariesChunks.clear();
     // positions may reshuffle at an unchanged count — the size token would not catch it
     PreserializedTablePartitionStatsElems.clear();
 
@@ -2727,16 +2809,93 @@ void TTableInfo::CopyPartitioning(TVector<TTableShardInfo>&& newPartitioning) {
         Partitions[i]->Position = i;
     }
 
-    PreserializedTablePartitionsElems.clear();
-    PreserializedTablePartitionsNoKeysElems.clear();
-    PreserializedTableSplitBoundariesElems.clear();
-    PreserializedTablePartitionsCompact.clear();
-    PreserializedTablePartitionsNoKeysCompact.clear();
-    PreserializedTableSplitBoundariesCompact.clear();
+    PreserializedTablePartitionsChunks.clear();
+    PreserializedTablePartitionsNoKeysChunks.clear();
+    PreserializedTableSplitBoundariesChunks.clear();
     // PartitionStats were re-keyed above; entries are stale even at an unchanged count
     PreserializedTablePartitionStatsElems.clear();
 
     VerifyConsistency();
+}
+
+
+void SpliceChunks(
+    TVector<TDescribeChunk>& chunks,
+    ui64 sectionEntryCount,
+    ui64 splitFirstIdx,
+    ui64 kRemoved,
+    ui64 kAdded
+) {
+    // Stale shape: the entry counts no longer tile the section - drop
+    // everything and let the next describe rebuild from scratch
+    ui64 total = 0;
+    for (const auto& chunk : chunks) {
+        total += chunk.Count;
+    }
+    if (total != sectionEntryCount) {
+        chunks.clear();
+        return;
+    }
+    const ui64 windowBegin = splitFirstIdx;
+    const ui64 windowEnd = splitFirstIdx + kRemoved;
+    TVector<size_t> dirty;
+    ui64 pos = 0;
+    for (size_t c = 0; c < chunks.size(); ++c) {
+        const ui64 start = pos;
+        pos += chunks[c].Count;
+        // Overlap with the removed window; one position to the right is
+        // marked conservatively: required for boundaries, whose last window
+        // entry can survive at the position the mutation shifts it into,
+        // harmless for partitions (one extra rebuilt chunk)
+        if (start < windowEnd + 1 && pos > windowBegin) {
+            chunks[c].Bytes.clear();
+            dirty.push_back(c);
+        }
+    }
+    i64 delta = i64(kAdded) - i64(kRemoved);
+    for (size_t j = dirty.size(); j-- > 0 && delta != 0;) {
+        TDescribeChunk& chunk = chunks[dirty[j]];
+        const i64 count = i64(chunk.Count);
+        const i64 take = (delta >= 0) ? delta : Max<i64>(delta, -count);
+        chunk.Count = ui32(count + take);
+        delta -= take;
+    }
+    // delta > 0 after the loop means the window overlapped no chunk (dirty
+    // empty - the last-partition boundaries split): grow the trailing
+    // chunk to cover the added entries, marking it dirty - its rebuild
+    // produces the new boundary entries, and an over-K chunk decomposes
+    // back to balanced pieces. Growing - instead of appending a fresh
+    // chunk per split - keeps repeated tail splits from accumulating
+    // one-entry chunks
+    if (delta > 0) {
+        if (chunks.empty()) {
+            TDescribeChunk extra;
+            extra.Count = ui32(delta);
+            chunks.push_back(std::move(extra));
+        } else {
+            TDescribeChunk& last = chunks.back();
+            last.Bytes.clear();
+            last.Count += ui32(delta);
+        }
+    }
+    // A leftover negative delta means an infeasible shape (unreachable: the
+    // dirty chunks tile the removed window, so their total count is at least
+    // kRemoved) - drop the section and let the next describe rebuild from
+    // scratch
+    if (delta < 0) {
+        chunks.clear();
+        return;
+    }
+    // Drop zero-count chunks left by the clamp: they tile nothing, and
+    // keeping them would leak one vector element plus a no-op rebuild per
+    // merge
+    for (auto it = chunks.begin(); it != chunks.end();) {
+        if (it->Count == 0) {
+            it = chunks.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void TTableInfo::ApplySplitMerge(
@@ -2878,14 +3037,22 @@ void TTableInfo::ApplySplitMerge(
         elems.erase(elems.begin() + splitFirstIdx, elems.begin() + splitFirstIdx + kRemoved);
         elems.insert(elems.begin() + splitFirstIdx, kAdded, TElem{});
     };
-    spliceElems(PreserializedTablePartitionsElems);
-    spliceElems(PreserializedTablePartitionsNoKeysElems);
-    spliceElems(PreserializedTableSplitBoundariesElems);
     spliceElems(PreserializedTablePartitionStatsElems);
-    // the spliced sections must re-compact before the next warm describe
-    PreserializedTablePartitionsCompact.clear();
-    PreserializedTablePartitionsNoKeysCompact.clear();
-    PreserializedTableSplitBoundariesCompact.clear();
+
+    // The chunked sections: survivor bytes are immutable wire entries, so
+    // chunks entirely after the mutation window keep their bytes (their
+    // positional range drifts by kAdded - kRemoved, which the prefix sums of
+    // Counts absorb). Only chunks overlapping the removed window are marked
+    // dirty (Bytes cleared) and re-serialize from the current partitioning on
+    // the next describe; the entry-count delta is absorbed into the last
+    // dirty chunk of each section.
+    SpliceChunks(PreserializedTablePartitionsChunks, oldPartitionCount, splitFirstIdx, kRemoved, kAdded);
+    SpliceChunks(PreserializedTablePartitionsNoKeysChunks, oldPartitionCount, splitFirstIdx, kRemoved, kAdded);
+    SpliceChunks(
+        PreserializedTableSplitBoundariesChunks,
+        oldPartitionCount - Min<ui64>(oldPartitionCount, 1),
+        splitFirstIdx, kRemoved, kAdded
+    );
 
 
     VerifyConsistency();
@@ -3020,18 +3187,26 @@ void TTableInfo::RecomputeOldestPendingCandidateAt() {
 }
 
 void TTableInfo::VerifyConsistency() const {
-    // Describe caches are either empty or exactly partition-sized (the size
-    // is the validity token of the lazy build). Always enforced - O(1),
-    // unlike the checks below, and the describe correctness depends on it.
+    // Describe caches are either empty or tile the partitioning exactly (the
+    // chunk entry counts are the validity token of the lazy build). Always
+    // enforced - O(chunks) with ~1000 entries per chunk, unlike the checks
+    // below, and the describe correctness depends on it.
+    auto chunkCountSum = [](const TVector<TDescribeChunk>& chunks) {
+        ui64 total = 0;
+        for (const auto& chunk : chunks) {
+            total += chunk.Count;
+        }
+        return total;
+    };
     Y_ABORT_UNLESS(
-        PreserializedTablePartitionsElems.empty()
-        || PreserializedTablePartitionsElems.size() == Partitions.size());
+        PreserializedTablePartitionsChunks.empty()
+        || chunkCountSum(PreserializedTablePartitionsChunks) == Partitions.size());
     Y_ABORT_UNLESS(
-        PreserializedTablePartitionsNoKeysElems.empty()
-        || PreserializedTablePartitionsNoKeysElems.size() == Partitions.size());
+        PreserializedTablePartitionsNoKeysChunks.empty()
+        || chunkCountSum(PreserializedTablePartitionsNoKeysChunks) == Partitions.size());
     Y_ABORT_UNLESS(
-        PreserializedTableSplitBoundariesElems.empty()
-        || PreserializedTableSplitBoundariesElems.size() == Partitions.size());
+        PreserializedTableSplitBoundariesChunks.empty()
+        || chunkCountSum(PreserializedTableSplitBoundariesChunks) + 1 == Partitions.size());
     Y_ABORT_UNLESS(
         PreserializedTablePartitionStatsElems.empty()
         || PreserializedTablePartitionStatsElems.size() == Partitions.size());
@@ -3552,7 +3727,17 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
     reason = TStringBuilder() << "shard with tabletId: " << tabletId
         << " " << shardMergeReason;
 
+    // The merge-group width is ICB-configurable (`MaxShardsToMerge`): the
+    // byte caps sum shard sizes, not shard counts, and cannot bound a stretch
+    // of empty or near-empty shards.
+    const ui64 maxShardsToMerge = splitSettings.MaxShardsToMerge;
+    bool widthCapped = false;
+
     for (i64 pi = partitionIdx - 1; pi >= 0; --pi) {
+        if (shardsToMerge.size() >= maxShardsToMerge) {
+            widthCapped = true;
+            break;
+        }
         if (!TryAddShardToMerge(splitSettings, forceShardSplitSettings, GetPartitions()[pi]->ShardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
             break;
         }
@@ -3561,6 +3746,10 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
     Reverse(shardsToMerge.begin(), shardsToMerge.end());
 
     for (ui64 pi = partitionIdx + 1; pi < GetPartitions().size(); ++pi) {
+        if (shardsToMerge.size() >= maxShardsToMerge) {
+            widthCapped = true;
+            break;
+        }
         if (!TryAddShardToMerge(splitSettings, forceShardSplitSettings, GetPartitions()[pi]->ShardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
             break;
         }
@@ -3572,6 +3761,9 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
         << ", sizeToMerge: " << GetSizeToMerge(forceShardSplitSettings)
         << ", totalLoad: " << totalLoad
         << ", loadThreshold: " << cpuMergeThreshold;
+    if (widthCapped) {
+        reason += ", width-capped";
+    }
 
     return shardsToMerge.size() > 1;
 }
@@ -4103,8 +4295,8 @@ NProtoBuf::Timestamp SecondsToProtoTimeStamp(ui64 sec) {
     return timestamp;
 }
 
-TImportInfo::TFillItemsFromSchemaMappingResult TImportInfo::FillItemsFromSchemaMapping(TSchemeShard* ss) {
-    TFillItemsFromSchemaMappingResult result;
+TImportInfo::TResolveItemsFromSchemaMappingResult TImportInfo::ResolveItemsFromSchemaMapping(TSchemeShard* ss) {
+    TResolveItemsFromSchemaMappingResult result;
 
     if (TString err; !CompileExcludeRegexps(err)) {
         result.AddError(err);
@@ -4136,9 +4328,15 @@ TImportInfo::TFillItemsFromSchemaMappingResult TImportInfo::FillItemsFromSchemaM
         item.SrcPrefix = TStringBuilder() << sourcePrefix << NBackup::NormalizeItemPrefix(schemaMappingItem.ExportPrefix);
         item.SrcPath = schemaMappingItem.ObjectPath;
         item.ExportItemIV = schemaMappingItem.IV;
+        item.ExportIndexIVs.Clear();
+        for (const auto& [path, indexIV] : schemaMappingItem.IndexIVs) {
+            (*item.ExportIndexIVs.MutableIVs())[path] = indexIV.GetBinaryString();
+        }
+        for (const auto& [path, prefix] : schemaMappingItem.IndexExportPrefixes) {
+            (*item.ExportIndexIVs.MutableExportPrefixes())[path] = prefix;
+        }
     };
 
-    TVector<TImportInfo::TItem> items;
     if (Items.empty()) { // Fill the whole list from schema mapping
         for (const auto& schemaMappingItem : SchemaMapping->Items) {
             if (IsExcludedFromImport(schemaMappingItem.ObjectPath)) {
@@ -4152,7 +4350,7 @@ TImportInfo::TFillItemsFromSchemaMappingResult TImportInfo::FillItemsFromSchemaM
                 continue;
             }
 
-            auto& item = items.emplace_back(dstPath);
+            auto& item = result.Items.emplace_back(dstPath);
             init(schemaMappingItem, item);
         }
     } else { // Take existing items from items list
@@ -4220,7 +4418,7 @@ TImportInfo::TFillItemsFromSchemaMappingResult TImportInfo::FillItemsFromSchemaM
                         continue;
                     }
 
-                    auto& item = items.emplace_back(dstPath);
+                    auto& item = result.Items.emplace_back(dstPath);
                     init(schemaMappingItem, item);
                 }
             } else {
@@ -4234,20 +4432,15 @@ TImportInfo::TFillItemsFromSchemaMappingResult TImportInfo::FillItemsFromSchemaM
         }
     }
 
-
-    if (items.empty()) {
+    if (result.Items.empty()) {
         // Schema mapping should not be empty
         result.AddError("no items to import");
-    }
-
-    if (result.Success) {
-        Items.swap(items);
     }
 
     return result;
 }
 
-void TImportInfo::TFillItemsFromSchemaMappingResult::AddError(const TString& err) {
+void TImportInfo::TResolveItemsFromSchemaMappingResult::AddError(const TString& err) {
     Success = false;
     if (++ErrorsCount > 30) {
         return;

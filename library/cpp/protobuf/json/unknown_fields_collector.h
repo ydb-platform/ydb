@@ -18,6 +18,8 @@ namespace NProtobufJson {
     struct IUnknownFieldsCollector {
         virtual ~IUnknownFieldsCollector() = default;
 
+        // The key stays valid through the matching OnLeaveMapItem call, or until
+        // traversal unwinds on error. Copy it to retain it beyond that point.
         virtual void OnEnterMapItem(const TString& key) = 0;
         virtual void OnLeaveMapItem() = 0;
 

@@ -7,6 +7,7 @@ option java_package = "com.yandex.ydb.bridge.proto";
 option java_outer_classname = "BridgeProtos";
 option java_multiple_files = true;
 
+import "ydb/public/api/protos/annotations/sensitive.proto";
 import "ydb/public/api/protos/annotations/validation.proto";
 import "ydb/public/api/protos/ydb_bridge_common.proto";
 import "ydb/public/api/protos/ydb_operation.proto"; 
@@ -322,6 +323,20 @@ message ConvertToBridgeResponse {
 }
 
 message ConvertToBridgeResult {
+}
+
+// Install or replace S3 credentials for the named backup pile.
+message SetBackupCredentialsRequest {
+    Ydb.Operations.OperationParams operation_params = 1;
+    string pile_name = 2;
+    string access_key = 3 [(Ydb.sensitive) = true];
+    string secret_key = 4 [(Ydb.sensitive) = true];
+}
+
+message SetBackupCredentialsResult {}
+
+message SetBackupCredentialsResponse {
+    Ydb.Operations.Operation operation = 1;
 }
 
 // Add an INACTIVE pile, listed in the bridge config with its hosts, to the cluster: create its parts of storage

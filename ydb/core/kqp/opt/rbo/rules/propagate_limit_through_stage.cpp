@@ -8,8 +8,7 @@ namespace {
 // As in the old optimizer, an unsorted datashard read takes the limit right over it. The read actor of each task stops
 // at the limit, and the read runs one shard at a time, so it stops reading shards once it has the rows.
 bool CanPushLimitToRowRead(const TOpLimit& limit, const TOpRead& read, TRBOContext& ctx) {
-    const auto count = limit.GetLimitCond().GetExpressionBody();
-    if (read.SortDir != ESortDir::None || read.Parents.size() != 1 || (!TCoUint64::Match(count.Get()) && !TCoParameter::Match(count.Get()))) {
+    if (read.SortDir != ESortDir::None || read.Parents.size() != 1 || !CanEvaluateRowReadLimit(limit.GetLimitCond())) {
         return false;
     }
     const auto& kqpCtx = ctx.KqpCtx;
@@ -44,11 +43,6 @@ bool CanPushLimitToRead(const TIntrusivePtr<TOpLimit>& limit, const TIntrusivePt
 bool CanPushLimitOverInput(const TIntrusivePtr<TOpLimit>& limit, const TIntrusivePtr<IOperator>& input) {
     const auto kind = input->GetKind();
     return (kind == EOperator::Map && limit->Props.StageId == input->Props.StageId);
-}
-
-// The intermediate limit goes to the stage of its input, so that each task of the stage stops at the limit.
-bool CanPushLimitToStage(const TIntrusivePtr<TOpLimit>& limit, const TIntrusivePtr<IOperator>& input) {
-    return !(limit->Props.StageId == input->Props.StageId || input->Kind == EOperator::Replicate);
 }
 
 bool IsSuitableToPropagateLimitThroughStage(const TIntrusivePtr<IOperator>& input) {
@@ -102,14 +96,15 @@ TIntrusivePtr<IOperator> TPropagateLimitThroughStageRule::SimpleMatchAndApply(co
         const auto newLimit = MakeIntrusive<TOpLimit>(CastOperator<IUnaryOperator>(limitInput)->GetInput(), limit->Pos, limitProps, limit->GetLimitCond(),
                                                       limit->GetLimitPhase());
         return MakeIntrusive<TOpMap>(newLimit, map->Pos, mapProps, map->GetMapElements());
-    } else if (CanPushLimitToStage(limit, limitInput)) {
+    } else if (TShareRowReadsStage::CanFuseWithInput(*limit, ctx, props)) {
+        // Each task in the input stage can stop at the intermediate limit.
         auto limitProps = limit->Props;
         limitProps.StageId = limitInput->Props.StageId;
         limitProps.StageInputEdges.clear();
         return MakeIntrusive<TOpLimit>(limitInput, limit->Pos, limitProps, limit->GetLimitCond(), limit->GetLimitPhase());
     } else if (CanPushLimitToRead(limit, limitInput, ctx)) {
         const auto read = CastOperator<TOpRead>(limitInput);
-        const auto limitCond = limit->GetLimitCond().Node->ChildPtr(1);
+        const auto limitCond = limit->GetLimitCond().GetExpressionBody();
         return MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), read->GetTableStorageType(), read->TableCallable, read->OlapFilterLambda, limitCond,
                                       read->RangeInfo, read->OriginalPredicate, read->SortDir, read->Props, read->Pos, read->RequireSortedRead);
     }

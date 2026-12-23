@@ -753,7 +753,7 @@ public:
                 working += {&*group->Topology, slot->GetShortVDiskId()};
             }
         }
-        return group->Topology->QuorumChecker->OneStepFromDegradedOrWorse(~working);
+        return TBlobStorageGroupInfo::OneStepFromDegradedOrWorse(~working);
     }
 
     void UpdateVDiskState(const TVSlotInfo *slot, TInstant now) {
@@ -792,7 +792,7 @@ TBlobStorageController::TScrubState::~TScrubState()
 
 void TBlobStorageController::TScrubState::HandleTimer() {
     Impl->OnTimer(TActivationContext::Now());
-    TActivationContext::Schedule(TDuration::Minutes(1), new IEventHandle(Impl->SelfId(), {}, new TEvPrivate::TEvScrub));
+    TActivationContext::Schedule(TDuration::Minutes(1), IEventHandle::Create(Impl->SelfId(), {}, NActors::NewEvent<TEvPrivate::TEvScrub>()));
 }
 
 void TBlobStorageController::TScrubState::Clear() {

@@ -167,7 +167,6 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
     DESCRIBE_HANDLE(HandleDeregisterMessageGroupRequest)
     DESCRIBE_HANDLE(HandleUpdateReadMetricsRequest)
     DESCRIBE_HANDLE(HandleSplitMessageGroupRequest)
-    DESCRIBE_HANDLE(HandleEmitHeartbeatRequest)
 #undef DESCRIBE_HANDLE
 
     void HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId traceId, const TActorId& partActor,
@@ -401,7 +400,7 @@ private:
     THolder<NTabletPipe::IClientCache> PipeClientCache;
     TMap<ui64, TActorId> PartitionWriteQuoters;
 
-    bool SubDomainOutOfSpace = false;
+    NKikimrPQ::TEvSubDomainStatus SubDomainStatus;
 
     void BeginWriteTxs(const TActorContext& ctx);
     void EndWriteTxs(const NKikimrClient::TResponse& resp,

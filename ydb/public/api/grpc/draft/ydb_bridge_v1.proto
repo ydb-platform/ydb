@@ -34,6 +34,9 @@ service BridgeService {
     // Convert a running non-bridged cluster into a bridged one with a single pile
     rpc ConvertToBridge(Ydb.Bridge.ConvertToBridgeRequest) returns (Ydb.Bridge.ConvertToBridgeResponse);
 
+    // Install or rotate S3 credentials for a backup pile.
+    rpc SetBackupCredentials(Ydb.Bridge.SetBackupCredentialsRequest) returns (Ydb.Bridge.SetBackupCredentialsResponse);
+
     // Add an INACTIVE pile to the cluster, so that it can be rejoined then
     rpc AddPile(Ydb.Bridge.AddPileRequest) returns (Ydb.Bridge.AddPileResponse);
 

@@ -57,7 +57,7 @@ NUdf::TDataTypeId GetYqlTypeId(NYdb::TTypeParser&& type, TExprContext& ctx) {
 
 class TYdbLoadTableMetadataTransformer : public TGraphTransformerBase {
 
-using TCluster2ClientPerSnapshotHandle = std::unordered_map<std::string_view, std::pair<TMetaClient, std::optional<TCreateSnapshotHandleResult>>>;
+using TCluster2ClientPerSnapshotHandle = std::unordered_map<TString, std::pair<TMetaClient, std::optional<TCreateSnapshotHandleResult>>>;
 using TTableKey2DescribeTableResult = std::unordered_map<std::pair<TString, TString>, std::optional<TDescribeTableResult>, THash<std::pair<TString, TString>>>;
 
 public:
@@ -216,7 +216,7 @@ public:
                 snapshots.emplace(client.first, snapshot.ExtractResult());
             } else {
                 failed = true;
-                const auto& config = State_->Configuration->Clusters[TString(client.first)];
+                const auto& config = State_->Configuration->Clusters[client.first];
                 ctx.AddError(TIssue({}, TStringBuilder() << "Failed to take snapshot for: `" << client.first << "`, endpoint: " << config.Endpoint << ", status: " << snapshot.GetStatus()));
                 for (const auto& issue : snapshot.GetIssues())
                     ctx.AddError(NYdb::NAdapters::ToYqlIssue(issue));

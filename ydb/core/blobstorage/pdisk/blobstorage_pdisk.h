@@ -578,7 +578,7 @@ struct TEvLog : TEventLocal<TEvLog, TEvBlobStorage::EvLog> {
 };
 
 struct TEvMultiLog : TEventLocal<TEvMultiLog, TEvBlobStorage::EvMultiLog> {
-    void AddLog(THolder<TEvLog> &&ev, NWilson::TTraceId traceId = {}) {
+    void AddLog(std::unique_ptr<TEvLog> &&ev, NWilson::TTraceId traceId = {}) {
         Logs.emplace_back(std::move(ev), std::move(traceId));
         auto &log = *Logs.back().Event;
         if (Logs.size() == 1) {
@@ -605,12 +605,12 @@ struct TEvMultiLog : TEventLocal<TEvMultiLog, TEvBlobStorage::EvMultiLog> {
     }
 
     struct TItem {
-        TItem(THolder<TEvLog>&& event, NWilson::TTraceId&& traceId)
+        TItem(std::unique_ptr<TEvLog>&& event, NWilson::TTraceId&& traceId)
             : Event(std::move(event))
             , TraceId(std::move(traceId))
         {}
 
-        THolder<TEvLog> Event;
+        std::unique_ptr<TEvLog> Event;
         NWilson::TTraceId TraceId;
     };
 
@@ -1906,7 +1906,7 @@ struct TEvCutLog : TEventLocal<TEvCutLog, TEvBlobStorage::EvCutLog> {
     {}
 
     TEvCutLog *Clone() const {
-        return new TEvCutLog(Owner, OwnerRound, FreeUpToLsn,
+        return NActors::NewEvent<TEvCutLog>(Owner, OwnerRound, FreeUpToLsn,
                 LogSizeChunks, OwnedLogChunks, YellowZoneChunks, RedZoneChunks);
     }
 
@@ -1967,15 +1967,23 @@ inline bool MetadataMatches(const TRcBuf& expected, const TRcBuf* actual) {
     return expected.size() == size && (size == 0 || std::memcmp(expected.data(), actual->data(), size) == 0);
 }
 
+using TMetadataWriteGuard = bool (*)(const TRcBuf* current);
+
+inline bool CanWriteMetadata(const TRcBuf* current, const std::optional<TRcBuf>& expected, TMetadataWriteGuard guard) {
+    return (!expected || MetadataMatches(*expected, current)) && (!guard || guard(current));
+}
+
 struct TEvWriteMetadata : TEventLocal<TEvWriteMetadata, TEvBlobStorage::EvWriteMetadata> {
     TRcBuf Metadata;
-    // An empty expected payload matches NO_METADATA; an absent condition permits any payload.
+    // An empty expected payload matches NO_METADATA.
     std::optional<TRcBuf> ExpectedMetadata;
+    TMetadataWriteGuard Guard;
 
     // An empty payload clears metadata; subsequent reads return NO_METADATA.
-    TEvWriteMetadata(TRcBuf&& metadata, std::optional<TRcBuf> expectedMetadata = {})
+    TEvWriteMetadata(TRcBuf&& metadata, std::optional<TRcBuf> expectedMetadata = {}, TMetadataWriteGuard guard = nullptr)
         : Metadata(std::move(metadata))
         , ExpectedMetadata(std::move(expectedMetadata))
+        , Guard(guard)
     {}
 };
 
@@ -1983,6 +1991,7 @@ struct TEvWriteMetadataResult : TEventLocal<TEvWriteMetadataResult, TEvBlobStora
     EPDiskMetadataOutcome Outcome;
     std::optional<ui64> PDiskGuid;
     bool ConditionFailed;
+    std::optional<TRcBuf> CurrentOnCapacityError;
 
     TEvWriteMetadataResult(EPDiskMetadataOutcome outcome, std::optional<ui64> pdiskGuid, bool conditionFailed = false)
         : Outcome(outcome)

@@ -216,10 +216,13 @@ private:
                 state.SerializedResult = protoState.GetSerializedResult();
                 if (protoState.HasGcWriteSeqNum()) {
                     state.GcWriteSeqNum = protoState.GetGcWriteSeqNum();
-                    AFL_ENSURE(ancestor.TabletId == ancestor.CreatedOn && *state.GcWriteSeqNum
-                            && *state.GcWriteSeqNum <= state.WriteSeqNum)
-                        ("owner", ancestor.TabletId)("createdOn", ancestor.CreatedOn)("writer", state.WriterIndex)
-                        ("gcWriteSeqNum", *state.GcWriteSeqNum)("writeSeqNum", state.WriteSeqNum);
+                    YDB_LOG_ENSURE(ancestor.TabletId == ancestor.CreatedOn && *state.GcWriteSeqNum
+                            && *state.GcWriteSeqNum <= state.WriteSeqNum,
+                        {"owner", ancestor.TabletId},
+                        {"createdOn", ancestor.CreatedOn},
+                        {"writer", state.WriterIndex},
+                        {"gcWriteSeqNum", *state.GcWriteSeqNum},
+                        {"writeSeqNum", state.WriteSeqNum});
                 }
                 ui64 maxBranchWriteSeqNum = 0;
                 TSet<TVector<ui64>> paths;
@@ -453,6 +456,18 @@ public:
             {"tabletId", Self->TabletID()},
             {"snapshot", record.DebugString()});
 
+        NIceDb::TNiceDb db(txc.DB);
+        const auto& uploadFence = record.GetIndexBuildUploadFence();
+        if (record.HasIndexBuildUploadFence() && uploadFence.GetSchemeShardId() == Self->GetCurrentSchemeShardId()) {
+            ui64 generation = 0;
+            if (!Self->SysGetUi64(db, Schema::Sys_IndexBuildUploadGeneration, generation)) {
+                return false;
+            }
+            if (uploadFence.GetGeneration() > generation) {
+                Self->PersistSys(db, Schema::Sys_IndexBuildUploadGeneration, uploadFence.GetGeneration());
+            }
+        }
+
         if (!Self->DstSplitSchemaInitialized) {
             LegacyInitSchema(txc);
         } else {
@@ -475,8 +490,6 @@ public:
                 restoreLegacyRemovedRowVersions = true;
             }
         }
-
-        NIceDb::TNiceDb db(txc.DB);
 
         // Choose the highest write version, so we won't overwrite any important data
         TRowVersion minWriteVersion(record.GetMinWriteVersionStep(), record.GetMinWriteVersionTxId());
@@ -504,16 +517,17 @@ public:
         for (const auto& snapshot : record.GetPersistentSnapshots()) {
             TSnapshotKey key(snapshot.GetOwnerId(), snapshot.GetPathId(), snapshot.GetStep(), snapshot.GetTxId());
             if (!isFirstSnapshot) {
-                // The same key should have the same data
                 receivedKeys.insert(key);
                 continue;
             }
 
-            Self->GetSnapshotManager().PersistAddSnapshot(
-                db, key,
-                snapshot.GetName(),
-                snapshot.GetFlags(),
-                TDuration::MilliSeconds(snapshot.GetTimeoutMs()));
+            // A merged shard may still owe a result for one of its source ranges.
+            // Retrying can publish another copy on ranges that already received it.
+            ui64 flags = snapshot.GetFlags();
+            if (Self->DstSplitDescription->SourceRangesSize() > 1) {
+                flags &= ~TSnapshot::FlagChecksumResultPublished;
+            }
+            Self->GetSnapshotManager().PersistAddSnapshot(db, key, snapshot.GetName(), flags, TDuration::MilliSeconds(snapshot.GetTimeoutMs()));
         }
 
         // Snapshots are only valid when received from all source shards
@@ -541,6 +555,7 @@ public:
         // Persist the fact that the snapshot has been received, so that duplicate event can be ignored
         db.Table<Schema::SplitDstReceivedSnapshots>().Key(srcTabletId).Update();
         Self->ReceiveSnapshotsFrom.erase(srcTabletId);
+        Self->RemoveLockChangeRecordsTransfer(db, srcTabletId);
 
         if (record.GetWaitForActivation()) {
             Self->ReceiveActivationsFrom.insert(srcTabletId);
@@ -926,6 +941,21 @@ void TDataShard::Handle(TEvDataShard::TEvInitSplitMergeDestination::TPtr& ev, co
 }
 
 void TDataShard::Handle(TEvDataShard::TEvSplitTransferSnapshot::TPtr& ev, const TActorContext& ctx) {
+    const ui64 srcTabletId = ev->Get()->Record.GetSrcTabletId();
+    if (IsLockChangeRecordsTransferRunning(srcTabletId)) {
+        auto& snapshot = LockChangeRecordsTransfers[srcTabletId].Snapshot;
+        if (ev->Get()->Record.GetSrcTabletGeneration() >= snapshot->Get()->Record.GetSrcTabletGeneration()) {
+            snapshot = std::move(ev);
+        }
+    } else if (ShouldTransferLockChangeRecords(*ev->Get())) {
+        LockChangeRecordsTransfers[srcTabletId].Snapshot = std::move(ev);
+        TransferLockChangeRecords(srcTabletId);
+    } else {
+        ApplySplitSnapshot(std::move(ev), ctx);
+    }
+}
+
+void TDataShard::ApplySplitSnapshot(TEvDataShard::TEvSplitTransferSnapshot::TPtr&& ev, const TActorContext& ctx) {
     const auto* msg = ev->Get();
     const ui64 srcTabletId = msg->Record.GetSrcTabletId();
     const ui64 srcTabletGen = msg->Record.GetSrcTabletGeneration();

@@ -1683,7 +1683,7 @@ void TPersQueue::FillBatchInfo(
     }
     msg.LogicalMessageCount = static_cast<ui32>(cmd.GetLogicalMessageCount());
     msg.IsBatch = cmd.GetIsBatch();
-    if (cmd.GetPartNo() > 0) {
+    if (msg.PartNo > 0) {
         return;
     }
 
@@ -2394,26 +2394,6 @@ void TPersQueue::HandleSplitMessageGroupRequest(ui64 responseCookie, NWilson::TT
     ctx.Send(partActor, new TEvPQ::TEvSplitMessageGroup(responseCookie, std::move(deregistrations), std::move(registrations)), 0, 0, std::move(traceId));
 }
 
-void TPersQueue::HandleEmitHeartbeatRequest(ui64 responseCookie, NWilson::TTraceId traceId, const TActorId& partActor,
-    const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx)
-{
-    PQ_ENSURE(req.HasCmdEmitHeartbeat());
-    const auto& cmd = req.GetCmdEmitHeartbeat();
-
-    if (!cmd.HasHeartbeat()) {
-        return ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::BAD_REQUEST, "no Heartbeat");
-    }
-    if (cmd.GetHeartbeat().GetData().empty()) {
-        return ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::BAD_REQUEST, "empty Heartbeat");
-    }
-    if (cmd.GetHeartbeat().GetData().size() > MAX_HEARTBEAT_SIZE) {
-        return ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::BAD_REQUEST, "Too big Heartbeat");
-    }
-
-    InitResponseBuilder(responseCookie, 1, COUNTER_LATENCY_PQ_WRITE);
-    ctx.Send(partActor, new TEvPQ::TEvEmitHeartbeat(responseCookie, THeartbeat::Parse(cmd.GetHeartbeat())), 0, 0, std::move(traceId));
-}
-
 const TPartitionInfo& TPersQueue::GetPartitionInfo(const NKikimrClient::TPersQueuePartitionRequest& req) const
 {
     PQ_ENSURE(req.HasWriteId());
@@ -2744,8 +2724,7 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
         + req.HasCmdPublishRead()
         + req.HasCmdForgetRead()
         + req.HasCmdUpdateReadMetrics()
-        + req.HasCmdAbortDeferredStaging()
-        + req.HasCmdEmitHeartbeat();
+        + req.HasCmdAbortDeferredStaging();
 
     if (count != 1) {
         ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::BAD_REQUEST,
@@ -2769,7 +2748,7 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
     }
 
     if (IsTopicMutateDisabled(ctx)
-        && (req.CmdWriteSize() > 0 || req.HasCmdEmitHeartbeat()))
+        && req.CmdWriteSize() > 0)
     {
         ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::ERROR,
                    "Topic mutations are temporarily disabled");
@@ -2834,8 +2813,6 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
         HandleSplitMessageGroupRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx);
     } else if (req.HasCmdUpdateReadMetrics()) {
         HandleUpdateReadMetricsRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx);
-    } else if (req.HasCmdEmitHeartbeat()) {
-        HandleEmitHeartbeatRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx);
     } else {
         PQ_LOG_ERROR_AND_DIE("unknown or empty command");
         return;
@@ -5424,7 +5401,7 @@ IActor* TPersQueue::CreatePartitionActor(const TPartitionId& partitionId,
                           IsServerless,
                           config,
                           Counters,
-                          SubDomainOutOfSpace,
+                          SubDomainStatus,
                           (ui32)channels,
                           GetPartitionQuoter(partitionId),
                           BatchProcessorActor,
@@ -5632,11 +5609,15 @@ void TPersQueue::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext
     const bool readBalancerChanged = ReadBalancerActorId != ev->Sender;
     ReadBalancerActorId = ev->Sender;
 
-    const TEvPQ::TEvSubDomainStatus& event = *ev->Get();
-    SubDomainOutOfSpace = event.SubDomainOutOfSpace();
+    const bool spaceStatusKnown = ev->Get()->Record.GetSpaceStatusKnown();
+    if (spaceStatusKnown) {
+        SubDomainStatus.CopyFrom(ev->Get()->Record);
+    }
 
     for (auto& p : Partitions) {
-        ctx.Send(p.second.Actor, new TEvPQ::TEvSubDomainStatus(event.SubDomainOutOfSpace()));
+        if (spaceStatusKnown) {
+            ctx.Send(p.second.Actor, new TEvPQ::TEvSubDomainStatus(SubDomainStatus));
+        }
         if (readBalancerChanged) {
             ctx.Send(p.second.Actor, new TEvPQ::TEvReadBalancerChanged());
         }

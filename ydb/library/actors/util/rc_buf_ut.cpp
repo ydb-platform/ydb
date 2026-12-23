@@ -5,6 +5,8 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/random/random.h>
 
+#include <limits>
+
 Y_UNIT_TEST_SUITE(TRcBuf) {
     Y_UNIT_TEST(TypeSize) {
         UNIT_ASSERT_EQUAL(sizeof(TRcBuf), 4 * sizeof(uintptr_t));
@@ -18,6 +20,23 @@ Y_UNIT_TEST_SUITE(TRcBuf) {
         UNIT_ASSERT_VALUES_EQUAL(TString(data.Slice(1, 3)), TString("ell"));
         UNIT_ASSERT_VALUES_EQUAL(TString(data.Slice(1, 100)), TString("ello"));
         UNIT_ASSERT_VALUES_EQUAL(TString(data.Slice(0, 4)), TString("Hell"));
+    }
+
+    Y_UNIT_TEST(CompareLargeSpanLengths) {
+        const TContiguousSpan empty;
+        auto checkLength = [&](size_t length) {
+            // Only compare against an empty span: the common prefix has no bytes to read.
+            const TContiguousSpan large("", length);
+            UNIT_ASSERT(large != empty);
+            UNIT_ASSERT(empty != large);
+            UNIT_ASSERT(large > empty);
+            UNIT_ASSERT(empty < large);
+        };
+        checkLength(size_t(std::numeric_limits<int>::max()) + 1);
+        if constexpr (std::numeric_limits<size_t>::digits > std::numeric_limits<unsigned int>::digits) {
+            checkLength(size_t(std::numeric_limits<unsigned int>::max()) + 1);
+        }
+        UNIT_ASSERT(empty == TContiguousSpan());
     }
 
     Y_UNIT_TEST(CrossCompare) {
@@ -69,6 +88,25 @@ Y_UNIT_TEST_SUITE(TRcBuf) {
         UNIT_ASSERT_EQUAL(res, data2.GetData());
         UNIT_ASSERT_EQUAL(::memcmp(res, "test", 4), 0);
         UNIT_ASSERT_EQUAL(::memcmp(data.GetData(), "test", 4), 0);
+    }
+
+    Y_UNIT_TEST(GetDataMutSharedSliceWithHeadroom) {
+        TRcBuf source = TRcBuf::Copy("abcde", 5);
+        TRcBuf slice(TRcBuf::Piece, source.GetData() + 1, 3, source);
+        UNIT_ASSERT(!slice.IsPrivate());
+        UNIT_ASSERT(slice.GetData() == source.GetData() + 1);
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(slice), "bcd");
+
+        char* data = slice.GetDataMut(8, 5);
+        UNIT_ASSERT_C(data == slice.GetData(), "Writable pointer must address the logical beginning, not the reserved prefix");
+        UNIT_ASSERT(data != source.GetData() + 1);
+        UNIT_ASSERT_VALUES_EQUAL(slice.Headroom(), 8);
+        UNIT_ASSERT_VALUES_EQUAL(slice.Tailroom(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(slice.GetSize(), 3);
+
+        *data = 'X';
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(slice), "Xcd");
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(source), "abcde");
     }
 
     Y_UNIT_TEST(DetachAndDestroySrc) {
@@ -299,6 +337,35 @@ Y_UNIT_TEST_SUITE(TRcBuf) {
         TRcBuf same = payloadSibling.ExpandFront(0);
         UNIT_ASSERT_VALUES_EQUAL(same.GetSize(), payloadStr.size());
         UNIT_ASSERT(same.GetData() == payloadPtr);
+    }
+
+    Y_UNIT_TEST(InternalBackendDetachEmpty) {
+        NDetail::TRcBufInternalBackend empty;
+        UNIT_ASSERT(empty.Detach() == nullptr);
+    }
+
+    Y_UNIT_TEST(InternalBackendDetachPrivate) {
+        NDetail::TRcBufInternalBackend backend = NDetail::TRcBufInternalBackend::Copy("abc", 3);
+        char* payload = backend.mutable_data();
+        UNIT_ASSERT(backend.IsPrivate());
+        char* detached = backend.Detach();
+        UNIT_ASSERT_C(detached == payload, "Detach must return the payload of a private buffer");
+        UNIT_ASSERT_VALUES_EQUAL(backend.ToString(), "abc");
+    }
+
+    Y_UNIT_TEST(InternalBackendDetachShared) {
+        NDetail::TRcBufInternalBackend source = NDetail::TRcBufInternalBackend::Copy("abc", 3);
+        NDetail::TRcBufInternalBackend backend = source;
+        UNIT_ASSERT(backend.IsShared());
+        UNIT_ASSERT(backend.data() == source.data());
+        char* detached = backend.Detach();
+        UNIT_ASSERT_C(detached == backend.data(), "Detach must return the payload of the detached copy");
+        UNIT_ASSERT(detached != source.data());
+        UNIT_ASSERT(backend.IsPrivate());
+        UNIT_ASSERT_VALUES_EQUAL(backend.ToString(), "abc");
+        detached[0] = 'X';
+        UNIT_ASSERT_VALUES_EQUAL(backend.ToString(), "Xbc");
+        UNIT_ASSERT_VALUES_EQUAL(source.ToString(), "abc");
     }
 
     Y_UNIT_TEST(UninitializedAlignedZeroSize) {

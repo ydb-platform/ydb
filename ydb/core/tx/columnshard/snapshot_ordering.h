@@ -9,27 +9,29 @@ class TVersionedIndex;
 
 namespace NKikimr::NColumnShard {
 
-class TMediatorTime;
-class TTxController;
+class IMediatorTime;
+class IPlannedTxs;
 
 class TSnapshotOrdering {
-    const TMediatorTime& MediatorTime;
-    NOlap::TSnapshot LastPlannedSnapshot = NOlap::TSnapshot::Zero();
+    const IMediatorTime& MediatorTime;
+    NOlap::TSnapshot MaxPlannedSnapshot = NOlap::TSnapshot::Zero();
     NOlap::TSnapshot LastCompletedTx = NOlap::TSnapshot::Zero();
     NOlap::TSnapshot MaxAdmittedScanSnapshot = NOlap::TSnapshot::Zero();
+    NOlap::TSnapshot MaxCommittedNoTxSnapshot = NOlap::TSnapshot::Zero();
+    NOlap::TSnapshot MaxInternalCommitSnapshot = NOlap::TSnapshot::Zero();
 
 public:
-    explicit TSnapshotOrdering(const TMediatorTime& mediatorTime)
+    explicit TSnapshotOrdering(const IMediatorTime& mediatorTime)
         : MediatorTime(mediatorTime)
     {
     }
 
     NOlap::TSnapshot GetLastPlannedSnapshot() const {
-        return LastPlannedSnapshot;
+        return MaxPlannedSnapshot;
     }
 
     void SetLastPlannedSnapshot(const NOlap::TSnapshot& snapshot) {
-        LastPlannedSnapshot = snapshot;
+        MaxPlannedSnapshot = snapshot;
     }
 
     NOlap::TSnapshot GetLastCompletedTx() const {
@@ -41,17 +43,25 @@ public:
     }
 
     void OnTxCompleted(const NOlap::TSnapshot& snapshot);
+    bool IsTxFinished(const NOlap::TSnapshot& snapshot, const IPlannedTxs& plannedTxs) const;
 
     ui64 GetMaxObservedStep() const;
     ui64 GetMinStepForTxProposal() const;
-    NOlap::TSnapshot GetMaxAllowedScanSnapshot(const TTxController& txController) const;
-    NOlap::TSnapshot GetReadSnapshotForSchema(
-        const NOlap::ISnapshotSchema& schema, const NOlap::TVersionedIndex& versionedIndex, const TTxController& txController) const;
-    NOlap::TSnapshot GetSnapshotForNoTxWrites() const;
-    NOlap::TSnapshot GetSnapshotForInternalModification() const;
+    NOlap::TSnapshot GetMaxAllowedScanSnapshot(const IPlannedTxs& plannedTxs) const;
+    NOlap::TSnapshot GetReadSnapshotForSnapshotlessWrite(
+        const NOlap::ISnapshotSchema& schema, const NOlap::TVersionedIndex& versionedIndex, const IPlannedTxs& plannedTxs) const;
+    NOlap::TSnapshot GetSnapshotForNoTxWrite(const IPlannedTxs& plannedTxs) const;
+    bool AdvanceNoTxCommitSnapshot(const NOlap::TSnapshot& snapshot);
+    NOlap::TSnapshot GetSnapshotForInternalModification(const IPlannedTxs& plannedTxs) const;
+    bool AdvanceInternalCommitSnapshot(const NOlap::TSnapshot& snapshot);
+    NOlap::TSnapshot GetSnapshotForWriteAbort(const IPlannedTxs& plannedTxs) const;
 
     void OnScanAdmitted(const NOlap::TSnapshot& snapshot);
     void OnMediatorTimeReady();
+
+private:
+    NOlap::TSnapshot GetNoTxSnapshotWithEmptyQueue(ui64 observedStep) const;
+    NOlap::TSnapshot GetNoTxSnapshotWithPendingTxs(const IPlannedTxs& plannedTxs, ui64 observedStep) const;
 };
 
 }   // namespace NKikimr::NColumnShard

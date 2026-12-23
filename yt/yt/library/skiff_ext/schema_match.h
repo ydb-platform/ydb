@@ -84,6 +84,7 @@ std::vector<TSkiffTableDescription> CreateTableDescriptionList(
 
 std::vector<std::shared_ptr<NSkiff::TSkiffSchema>> ParseSkiffSchemas(
     const NYTree::IMapNodePtr& skiffSchemaRegistry,
+    const NYTree::IMapNodePtr& avroSchemaRegistry,
     const NYTree::IListNodePtr& tableSkiffSchemas);
 
 ////////////////////////////////////////////////////////////////////////////////

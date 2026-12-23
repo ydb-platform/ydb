@@ -2269,9 +2269,9 @@ public:
 
         TSelfCheckContext rrContext(&context, "NODE_UPTIME");
         if (databaseState.NodeRestartsPerPeriod[nodeId] >= HealthCheckConfig.GetThresholds().GetNodeRestartsOrange()) {
-            rrContext.ReportStatus(Ydb::Monitoring::StatusFlag::ORANGE, "Node is restarting too often", ETags::Uptime);
+            rrContext.ReportStatus(Ydb::Monitoring::StatusFlag::ORANGE, "Node is reconnecting too often", ETags::Uptime);
         } else if (databaseState.NodeRestartsPerPeriod[nodeId] >= HealthCheckConfig.GetThresholds().GetNodeRestartsYellow()) {
-            rrContext.ReportStatus(Ydb::Monitoring::StatusFlag::YELLOW, "The number of node restarts has increased", ETags::Uptime);
+            rrContext.ReportStatus(Ydb::Monitoring::StatusFlag::YELLOW, "Frequent node reconnections", ETags::Uptime);
         } else {
             rrContext.ReportStatus(Ydb::Monitoring::StatusFlag::GREEN);
         }
@@ -2343,7 +2343,7 @@ public:
 
         }
         FillComputeDatabaseClockSkew(databaseState, computeStatus, {&context, "CLOCK_SKEW"}, context);
-        context.ReportWithMaxChildStatus("Some nodes are restarting too often", ETags::PileComputeState, {ETags::Uptime});
+        context.ReportWithMaxChildStatus("Some nodes are reconnecting too often", ETags::PileComputeState, {ETags::Uptime});
         context.ReportWithMaxChildStatus("Compute is overloaded", ETags::PileComputeState, {ETags::OverloadState});
         context.ReportWithMaxChildStatus("Compute quota usage", ETags::PileComputeState, {ETags::QuotaUsage});
         if (!context.ReportWithMaxChildStatus("Clock skew issues", ETags::PileComputeState, {ETags::DatabaseClockSkew})) {
@@ -2534,7 +2534,7 @@ public:
                     FillComputeNodeStatus(databaseState, nodeId, computeNode, {&context, "COMPUTE_NODE"});
                 }
                 FillComputeDatabaseClockSkew(databaseState, computeStatus, {&context, "CLOCK_SKEW"}, context);
-                context.ReportWithMaxChildStatus("Some nodes are restarting too often", ETags::ComputeState, {ETags::Uptime});
+                context.ReportWithMaxChildStatus("Some nodes are reconnecting too often", ETags::ComputeState, {ETags::Uptime});
                 context.ReportWithMaxChildStatus("Compute is overloaded", ETags::ComputeState, {ETags::OverloadState});
                 context.ReportWithMaxChildStatus("Compute quota usage", ETags::ComputeState, {ETags::QuotaUsage});
                 if (!context.ReportWithMaxChildStatus("Clock skew issues", ETags::ComputeState, {ETags::DatabaseClockSkew})) {
@@ -3157,7 +3157,7 @@ public:
             return GetVerdict(FailedDisks + UnknownDisks, realms);
         }
 
-        void ReportStatus(TSelfCheckContext& context) const {
+        Ydb::Monitoring::StatusFlag::Status ReportStatus(TSelfCheckContext& context) const {
             context.OverallStatus = Ydb::Monitoring::StatusFlag::GREEN;
             if (!LayoutCorrect) {
                 context.ReportStatus(Ydb::Monitoring::StatusFlag::ORANGE, "Group layout is incorrect", Tag);
@@ -3172,6 +3172,7 @@ public:
                     context.ReportNoData("Group has disks with no data", Tag, {ETags::VDiskNoData});
                 }
             }
+            return known.Status;
         }
     };
 
@@ -3374,12 +3375,15 @@ public:
                 }
                 if (IsBridgeMode(TActivationContext::AsActorContext()) && it->Tag == ETags::GroupState) {
                     if (it->IssueLog.reason_size() == 1) {
-                        const auto& reason = issueById[it->IssueLog.reason(0)]->IssueLog;
-                        const auto& pile = reason.location().storage().pool().group().pile();
-                        if (!pile.name().empty() && message.find("in pile") == std::string::npos) {
-                            message = TStringBuilder() << reason.message() <<  " in pile " << reason.location().storage().pool().group().pile().name();
-                        }
+                        const auto& reason = *issueById[it->IssueLog.reason(0)];
+                        const auto& pile = reason.IssueLog.location().storage().pool().group().pile();
                         if (!pile.name().empty()) {
+                            if (reason.Tag == ETags::BridgeGroupState) {
+                                // Keep both the aggregate diagnosis and the affected pile in the metric message.
+                                message = TStringBuilder() << message << " (affected pile: " << pile.name() << ')';
+                            } else if (message.find("in pile") == std::string::npos) {
+                                message = TStringBuilder() << reason.IssueLog.message() << " in pile " << pile.name();
+                            }
                             it->IssueLog.mutable_location()->mutable_storage()->mutable_pool()->mutable_group()->mutable_pile()->CopyFrom(pile);
                         }
                     }
@@ -3715,6 +3719,7 @@ public:
             if (itGroup->second.BridgePileId) { // inline pile: group converted from non-bridged one is also its own part
                 parts.insert(parts.begin(), &itGroup->second);
             }
+            size_t partsWithoutRedundancy = 0;
             auto getStatus = [&](const TGroupState* group) {
                 TGroupChecker checker(group->ErasureSpecies, group->LayoutCorrect, ETags::BridgeGroupState);
                 TSelfCheckContext pileContext(&context, "BRIDGE_GROUP");
@@ -3726,7 +3731,9 @@ public:
                 }
                 pileContext.Location.mutable_storage()->mutable_pool()->mutable_group()->set_id(0, ToString(group->Id));
                 CheckGroupVSlots(checker, group->VSlots, storageGroupStatus, pileContext);
-                checker.ReportStatus(pileContext);
+                if (checker.ReportStatus(pileContext) == Ydb::Monitoring::StatusFlag::ORANGE) {
+                    ++partsWithoutRedundancy;
+                }
                 return pileContext.GetOverallStatus();
             };
             auto isSyncPile = [&](const TGroupState* group) {
@@ -3770,6 +3777,7 @@ public:
             context.OverallStatus = status;
             if (status != Ydb::Monitoring::StatusFlag::GREEN) {
                 TStringBuilder issue;
+                bool allPilesAffected = minStatus == maxStatus;
                 switch (maxStatus) {
                     default:
                     case Ydb::Monitoring::StatusFlag::BLUE:
@@ -3779,17 +3787,22 @@ public:
                         issue << "Group degraded";
                         break;
                     case Ydb::Monitoring::StatusFlag::ORANGE:
-                        issue << "Group has no redundancy";
+                        if (partsWithoutRedundancy > 0) {
+                            issue << "Group has no redundancy";
+                            allPilesAffected = partsWithoutRedundancy == evaluated.size();
+                        } else {
+                            issue << "Group layout is incorrect";
+                        }
                         break;
                     case Ydb::Monitoring::StatusFlag::RED:
                         issue << "Group dead";
                         break;
                 }
-                if (minStatus == maxStatus) {
-                    issue << " in all piles";
-                } else {
-                    issue << " in some piles";
+                issue << (allPilesAffected ? " in all" : " in some");
+                if (evaluated.size() < parts.size()) {
+                    issue << " participating";
                 }
+                issue << " piles";
                 context.ReportStatus(status, issue, ETags::GroupState, {ETags::BridgeGroupState});
             }
         }

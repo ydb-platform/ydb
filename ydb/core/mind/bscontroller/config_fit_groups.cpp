@@ -299,7 +299,7 @@ namespace NKikimr {
                         NKikimrBlobStorage::TAllocateVirtualGroup cmd;
                         cmd.SetHiveId(AppData()->DomainsInfo->GetHive());
                         cmd.MutableChannelProfiles()->CopyFrom(pile->Backup.GetChannelProfiles());
-                        cmd.MutableS3BackendSettings()->CopyFrom(pile->Backup.GetS3());
+                        *cmd.MutableS3BackendSettings() = State.GetBackupPileS3Backend(*pile);
                         return State.CreateVirtualGroup(cmd, StoragePoolId, bridgePileId, bridgeProxyGroupId,
                             groupSizeInUnitsOverride.value_or(StoragePool.DefaultGroupSizeInUnits));
                     }
@@ -388,29 +388,46 @@ namespace NKikimr {
                 if (allocate) {
                     TGroupInfo *groupInfo = State.Groups.FindForUpdate(groupId);
                     Y_ABORT_UNLESS(groupInfo);
+                    if (groupInfo->VDisksInGroup || StoragePool.BridgeMode || DDisk ||
+                            Geometry.GetErasure() != groupInfo->ErasureSpecies) {
+                        throw TExFitGroupError() << "incompatible storage pool for recommission of GroupId# " << groupId;
+                    }
                     groupInfo->Topology = Geometry.CreateTopology();
                     groupInfo->Topology->FinalizeConstruction();
                     groupInfo->VDisksInGroup.resize(groupInfo->Topology->GetTotalVDisksNum());
 
-                    // TODO(alexvru): calculate required space
+                    // PDisk identifies the owner without its group generation. An old slay must never hit a new VDisk.
+                    TGroupMapper::TForbiddenPDisks forbidden;
+                    for (const TVSlotId& id : groupInfo->VSlotsBeingDeleted) {
+                        forbidden.insert(id.ComprisingPDiskId());
+                    }
+                    // Reverse ScaleGroupResource, rounding up. The mapper also enforces its configured space margin.
+                    const auto type = Geometry.GetType();
+                    const auto bytes = static_cast<unsigned __int128>(State.Fit.GroupsToAllocate.at(groupId)) * type.TotalPartCount();
+                    const ui64 divisor = groupInfo->VDisksInGroup.size() * type.DataParts();
+                    const auto space = (bytes + divisor - 1) / divisor;
+                    if (space > Max<i64>()) {
+                        throw TExFitGroupError() << "recommission data size exceeds VDisk capacity";
+                    }
                     TGroupMapper::TGroupDefinition group;
-                    Geometry.ResizeGroup(group);
-                    AllocateNewGroup(groupId, group, groupInfo->GroupSizeInUnits, Min<i64>(), groupInfo->BridgePileId);
+                    AllocateNewGroup(groupId, group, groupInfo->GroupSizeInUnits, static_cast<i64>(space),
+                        groupInfo->BridgePileId, std::move(forbidden));
                     CreateVSlotsForGroup(groupInfo, group, {});
                     return;
+                }
+
+                const bool layoutRepairRequested = State.SanitizingRequests.contains(groupId);
+                if (layoutRepairRequested && groupInfo->VDisksInGroup.empty()) {
+                    throw TExFitGroupError() << "Group has no VDisks to sanitize";
                 }
 
                 auto reassignment = PrepareGroupReassignment(*groupInfo);
                 if (!reassignment.ReplacedSlots.empty()) {
                     CheckBridgedPartReassignment(*groupInfo, reassignment); // before looking for the place for it
                 }
-                const bool layoutRepairRequested = State.SanitizingRequests.contains(groupId);
                 if (layoutRepairRequested) {
-                    if (groupInfo->Topology->QuorumChecker->OneStepFromDegradedOrWorse(reassignment.NonOperationalVDisks)) {
+                    if (TBlobStorageGroupInfo::OneStepFromDegradedOrWorse(reassignment.NonOperationalVDisks)) {
                         throw TExFitGroupError() << "Sanitizing requst was blocked, group is one step from DEGRADED or worse";
-                    }
-                    if (groupInfo->VDisksInGroup.empty()) {
-                        throw TExFitGroupError() << "Group has been decommitted and cannot be sanitized";
                     }
                 }
 
@@ -507,8 +524,10 @@ namespace NKikimr {
                     }
                 }
                 for (const TVSlotId& id : groupInfo.VSlotsBeingDeleted) {
-                    const TVSlotInfo *vslot = State.VSlots.Find(id);
-                    if (needsPlacement(vslot->GetShortVDiskId())) {
+                    // A previous physical layout may have had a different geometry.
+                    const auto disk = State.VSlots.Find(id)->GetShortVDiskId();
+                    if (disk.FailRealm >= group.size() || disk.FailDomain >= group[disk.FailRealm].size() ||
+                            disk.VDisk >= group[disk.FailRealm][disk.FailDomain].size() || needsPlacement(disk)) {
                         forbidden.insert(id.ComprisingPDiskId());
                     }
                 }
@@ -691,10 +710,9 @@ namespace NKikimr {
                     throw TExGroupLayoutIncorrect(groupInfo.ID.GetRawId());
                 }
                 if (!IgnoreGroupFailModelChecks) {
-                    const auto& checker = *groupInfo.Topology->QuorumChecker;
-                    if (!checker.CheckFailModelForGroup(nonOperationalVDisks)) {
+                    if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(nonOperationalVDisks)) {
                         throw TExMayLoseData(groupInfo.ID.GetRawId());
-                    } else if (!IgnoreDegradedGroupsChecks && checker.IsDegraded(nonOperationalVDisks)) {
+                    } else if (!IgnoreDegradedGroupsChecks && TBlobStorageGroupInfo::IsDegraded(nonOperationalVDisks)) {
                         throw TExMayGetDegraded(groupInfo.ID.GetRawId());
                     }
                 }
@@ -803,10 +821,10 @@ namespace NKikimr {
             }
 
             void AllocateNewGroup(TGroupId groupId, TGroupMapper::TGroupDefinition& group, ui32 groupSizeInUnits,
-                                  i64 requiredSpace, TBridgePileId bridgePileId) {
+                                  i64 requiredSpace, TBridgePileId bridgePileId, TGroupMapper::TForbiddenPDisks forbidden = {}) {
                 EnsureGroupMapper();
                 TGroupMapper::TGroupConstraintsDefinition constraints;
-                Geometry.AllocateGroup(*Mapper, groupId, group, constraints, {}, {}, groupSizeInUnits, requiredSpace,
+                Geometry.AllocateGroup(*Mapper, groupId, group, constraints, {}, std::move(forbidden), groupSizeInUnits, requiredSpace,
                     GetPlacementScope(bridgePileId));
             }
 
@@ -826,16 +844,11 @@ namespace NKikimr {
                     builder.SetPrecomputedReplicationTracker(std::move(tracker));
                 }
 
+                const TStoragePoolInfo::TPlacementFilters filters = StoragePool.GetPlacementFilters();
                 State.PDisks.ForEach([&](const TPDiskId& id, const TPDiskInfo& info) {
                     bool usable = info.BoxId == boxId && !State.PDisksToRemove.contains(id);
                     if (usable) {
-                        usable = false;
-                        for (const auto& filter : StoragePool.PDiskFilters) {
-                            if (filter.MatchPDisk(info, State.HostRecords->GetLocation(id.NodeId))) {
-                                usable = true;
-                                break;
-                            }
-                        }
+                        usable = filters.Matches(info.Kind, info.SharedWithOs, info.ReadCentric, State.HostRecords->GetLocation(id.NodeId));
                     }
                     if (!usable && !RequiredPDisks.contains(id)) {
                         return;
@@ -1083,19 +1096,18 @@ namespace NKikimr {
                         << "," << storagePool.DomainLevelBegin << "," << storagePool.DomainLevelEnd
                         << "," << storagePool.NumFailRealms << "," << storagePool.NumFailDomainsPerFailRealm
                         << "," << storagePool.NumVDisksPerFailDomain;
-                    for (const auto& filter : storagePool.PDiskFilters) {
-                        identifier << " Filter# " << filter.Type << "," << filter.SharedWithOs
-                            << "," << filter.ReadCentric << "," << filter.Kind;
-                        if (filter.Location) {
-                            identifier << " Location# " << filter.Location->size() << ":" << *filter.Location;
-                        }
-                    }
+                    const TString filterData = storagePool.GetPlacementFilters().Serialize();
+                    identifier << " Filters# " << filterData.size() << ":" << filterData;
                     auto& [numGroups, id] = filterMap[identifier];
                     numGroups += storagePool.NumGroups;
                     id = storagePoolId;
 
                     for (const TGroupId groupId : groupIds) {
-                        fitter.FitExistingGroup(groupId, state.Fit.GroupsToAllocate.contains(groupId));
+                        const bool allocate = state.Fit.GroupsToAllocate.contains(groupId);
+                        fitter.FitExistingGroup(groupId, allocate);
+                        if (allocate) {
+                            changedFilters.insert(identifier);
+                        }
                         if (const TGroupInfo *group = state.Groups.Find(groupId); group && !group->IsBridgePileOnly()) {
                             ++numActualGroups;
                         }

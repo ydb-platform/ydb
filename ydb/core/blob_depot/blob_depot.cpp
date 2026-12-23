@@ -173,6 +173,7 @@ namespace NKikimr::NBlobDepot {
                 cFunc(TEvPrivate::EvKickSpaceMonitor, KickSpaceMonitor);
 
                 hFunc(TEvTablet::TEvMoveData, Handle);
+                fFunc(TEvPrivate::EvRecommissionLeasesExpired, OnRecommissionLeasesExpired);
                 cFunc(TEvPrivate::EvMoveDataContinue, ContinueMoveData);
                 hFunc(TEvMoveDataBlobCopied, Handle);
 
@@ -215,13 +216,13 @@ namespace NKikimr::NBlobDepot {
 
     void TBlobDepot::PassAway() {
         // An unlimited-deadline restore waiting for space can have no other event in flight.
-        for (const auto& [key, eventType] : InternalHotWriteWaiters) {
+        for (const auto& [key, waiter] : InternalHotWriteWaiters) {
             const TActorId actor = key.second;
             if (actor != SelfId() && actor != GroupAssimilatorId) {
-                TActivationContext::Send(new IEventHandle(eventType, 0, actor, SelfId(), nullptr, 0));
+                TActivationContext::Send(new IEventHandle(waiter.EventType, 0, actor, SelfId(), nullptr, 0));
             }
         }
-        for (const TActorId& actorId : {GroupAssimilatorId, CopyBlobActorId}) {
+        for (const TActorId& actorId : {GroupAssimilatorId, CopyBlobActorId, RecommissionerId}) {
             if (actorId) {
                 TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
             }

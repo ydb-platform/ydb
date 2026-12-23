@@ -605,6 +605,7 @@ Y_UNIT_TEST(TestEscaping) {
 
         UNIT_ASSERT_NO_EXCEPTION(Proto2Json(proto, jsonStr, config));
         UNIT_ASSERT_JSON_STRINGS_EQUAL(modelStr, jsonStr.Str());
+        UNIT_ASSERT_VALUES_EQUAL(Proto2Json(proto, config), jsonStr.Str());
     }
 
     // TCEscapeTransform

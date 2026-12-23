@@ -30,7 +30,7 @@ bool KqpCollectJoinRelationsWithStats(
     TVector<std::shared_ptr<TRelOptimizerNode>>& rels,
     TKqpStatsStore& kqpStats,
     const TCoEquiJoin& equiJoin,
-    const TProviderCollectFunction& collector
+    const TJoinRelationFactory& makeRelation
 ) {
     if (equiJoin.ArgCount() < 3) {
         return false;
@@ -53,7 +53,9 @@ bool KqpCollectJoinRelationsWithStats(
         }
 
         TStringBuf label = scope.Cast<TCoAtom>();
-        collector(rels, label, joinArg.Ptr(), stats);
+        auto rel = makeRelation(label, joinArg.Ptr(), *stats);
+        rel->InputType = joinArg.Ref().GetTypeAnn();
+        rels.push_back(std::move(rel));
     }
     return true;
 }
@@ -145,6 +147,8 @@ TExprBase BuildPostJoinFilter(const TExprBase& input, const TJoinOptimizerNode& 
     auto predicate = conditions.size() == 1 ? conditions.front() : ctx.NewCallable(input.Pos(), "And", std::move(conditions));
     predicate = ctx.NewCallable(input.Pos(), "Coalesce", {predicate,
         ctx.NewCallable(input.Pos(), "Bool", {ctx.NewAtom(input.Pos(), "false")})});
+    // Pushing this filter back into ON would change the key used to select an ANY row.
+    predicate = ctx.WrapByCallableIf(join.LeftAny || join.RightAny, "NoPush", std::move(predicate));
     auto body = ctx.NewCallable(input.Pos(), "OptionalIf", {std::move(predicate), row});
     return TExprBase(ctx.NewCallable(input.Pos(), "FlatMap", {input.Ptr(),
         ctx.NewLambda(input.Pos(), ctx.NewArguments(input.Pos(), {row}), std::move(body))}));
@@ -623,6 +627,7 @@ void CollectInterestingOrderingsFromJoinTree(
         TString label = scope.Cast<TCoAtom>().StringValue();
         TOptimizerStatistics dummy;
         rels.emplace_back(std::make_shared<TRelOptimizerNode>(label, std::move(dummy)));
+        rels.back()->InputType = input.List().Ref().GetTypeAnn();
     }
 
     auto joinTuple = equiJoin.Arg(equiJoin.ArgCount() - 2).Cast<TCoEquiJoinTuple>();
@@ -663,7 +668,7 @@ TExprBase KqpOptimizeEquiJoinWithCosts(
     TKqpStatsStore& kqpStats,
     ui32 optLevel,
     IOptimizerNew& opt,
-    const TProviderCollectFunction& providerCollect,
+    const TJoinRelationFactory& makeRelation,
     const TOptimizerHints& hints,
     bool enableShuffleElimination,
     TShufflingOrderingsByJoinLabels* shufflingOrderingsByJoinLabels,
@@ -677,7 +682,7 @@ TExprBase KqpOptimizeEquiJoinWithCosts(
         kqpStats,
         optLevel,
         opt,
-        providerCollect,
+        makeRelation,
         dummyEquiJoinCounter,
         hints,
         enableShuffleElimination,
@@ -693,7 +698,7 @@ TExprBase KqpOptimizeEquiJoinWithCosts(
     TKqpStatsStore& kqpStats,
     ui32 optLevel,
     IOptimizerNew& opt,
-    const TProviderCollectFunction& providerCollect,
+    const TJoinRelationFactory& makeRelation,
     int& equiJoinCounter,
     const TOptimizerHints& hints,
     bool /* enableShuffleElimination */,
@@ -732,7 +737,7 @@ TExprBase KqpOptimizeEquiJoinWithCosts(
     // The arguments of the EquiJoin are 1..n-2, n-2 is the  join tree
     // of the EquiJoin and n-1 argument are the parameters to EquiJoin
 
-    if (!KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, providerCollect)){
+    if (!KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, makeRelation)) {
         ctx.AddWarning(
             YqlIssue(ctx.GetPosition(equiJoin.Pos()), TIssuesIds::CBO_MISSING_TABLE_STATS,
             "Cost Based Optimizer could not be applied to this query: couldn't load statistics"

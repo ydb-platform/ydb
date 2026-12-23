@@ -27,10 +27,26 @@ Y_UNIT_TEST_SUITE(DstDeliveryRetry) {
 
         const TPathId pathId(1, 1);
         const auto actor = runtime.Register(alter
-            ? CreateDstAlterer(parent, pathId.OwnerId, 1, 1,
-                TReplication::ETargetKind::Table, pathId, TReplication::EState::Done, TPathId(1, 3))
-            : CreateDstRemover(parent, pathId.OwnerId, {}, 1, 1,
-                TReplication::ETargetKind::Table, pathId, TPathId(1, 3)));
+            ? CreateDstAlterer({
+                .Parent = parent,
+                .SchemeShardId = pathId.OwnerId,
+                .ReplicationId = 1,
+                .TargetId = 1,
+                .Kind = TReplication::ETargetKind::Table,
+                .DstPathId = pathId,
+                .DesiredState = TReplication::EState::Done,
+                .ReplicationPathId = TPathId(1, 3),
+            })
+            : CreateDstRemover({
+                .Parent = parent,
+                .SchemeShardId = pathId.OwnerId,
+                .Proxy = TActorId(),
+                .ReplicationId = 1,
+                .TargetId = 1,
+                .Kind = TReplication::ETargetKind::Table,
+                .DstPathId = pathId,
+                .ReplicationPathId = TPathId(1, 3),
+            }));
 
         NTxProxy::TTxProxyServices services;
         services.LeaderPipeCache = pipeCache;
@@ -131,16 +147,25 @@ Y_UNIT_TEST_SUITE(DstAlterRetry) {
             PipeCache = Runtime.AllocateEdgeActor();
             Runtime.RegisterService(MakeTxProxyID(), Allocator);
             auto* alterer = dropTopic
-                ? CreateDstRemover(Parent, PathId.OwnerId, {}, 1, 1,
-                    TReplication::ETargetKind::Topic, PathId, TPathId(1, 3))
-                : CreateDstAlterer(
-                Parent,
-                PathId.OwnerId,
-                1,
-                1,
-                TReplication::ETargetKind::Table,
-                PathId,
-                TReplication::EState::Done);
+                ? CreateDstRemover({
+                    .Parent = Parent,
+                    .SchemeShardId = PathId.OwnerId,
+                    .Proxy = TActorId(),
+                    .ReplicationId = 1,
+                    .TargetId = 1,
+                    .Kind = TReplication::ETargetKind::Topic,
+                    .DstPathId = PathId,
+                    .ReplicationPathId = TPathId(1, 3),
+                })
+                : CreateDstAlterer({
+                    .Parent = Parent,
+                    .SchemeShardId = PathId.OwnerId,
+                    .ReplicationId = 1,
+                    .TargetId = 1,
+                    .Kind = TReplication::ETargetKind::Table,
+                    .DstPathId = PathId,
+                    .DesiredState = TReplication::EState::Done,
+                });
             Alterer = Runtime.Register(alterer);
             Runtime.SetScheduledEventFilter([](
                 TTestActorRuntimeBase& runtime,
@@ -180,6 +205,16 @@ Y_UNIT_TEST_SUITE(DstAlterRetry) {
             Runtime.Send(Alterer, PipeCache, response);
         }
 
+        void AcceptAndCheckSubscription(ui64 txId) {
+            Reply(NKikimrScheme::StatusAccepted, txId);
+            const auto subscribe = Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(PipeCache);
+            UNIT_ASSERT_VALUES_EQUAL(
+                subscribe->Get()->Ev->Type(),
+                TEvSchemeShard::TEvNotifyTxCompletion::EventType);
+            const auto* request = static_cast<TEvSchemeShard::TEvNotifyTxCompletion*>(subscribe->Get()->Ev.Get());
+            UNIT_ASSERT_VALUES_EQUAL(request->Record.GetTxId(), txId);
+        }
+
         void Complete(ui64 txId) {
             Runtime.Send(Alterer, PipeCache, new TEvSchemeShard::TEvNotifyTxCompletionResult(txId));
         }
@@ -213,18 +248,29 @@ Y_UNIT_TEST_SUITE(DstAlterRetry) {
             env.Complete(100);
             // Even the current transaction cannot complete before acceptance.
             env.Complete(101);
-            env.Reply(NKikimrScheme::StatusAccepted, 101);
-            const auto subscribe = env.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(env.PipeCache);
-            UNIT_ASSERT_VALUES_EQUAL(
-                subscribe->Get()->Ev->Type(),
-                TEvSchemeShard::TEvNotifyTxCompletion::EventType);
-            const auto* request = static_cast<TEvSchemeShard::TEvNotifyTxCompletion*>(subscribe->Get()->Ev.Get());
-            UNIT_ASSERT_VALUES_EQUAL(request->Record.GetTxId(), 101);
+            env.AcceptAndCheckSubscription(101);
             env.Complete(100);
             UNIT_ASSERT_C(env.Runtime.FindActor(env.Alterer), "Obsolete completion finished the current attempt");
             env.Complete(101);
             UNIT_ASSERT(env.Runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(env.Parent)->Get()->IsSuccess());
         }
+    }
+
+    Y_UNIT_TEST(RetryAfterSubscriptionIgnoresLateCompletion) {
+        TEnv env;
+        env.AcceptAndCheckSubscription(100);
+        env.Runtime.Send(env.Alterer, env.PipeCache,
+            new TEvPipeCache::TEvDeliveryProblem(env.PathId.OwnerId, false));
+        UNIT_ASSERT_VALUES_EQUAL(env.Runtime.CaptureScheduledEvents().size(), 1);
+        env.Runtime.Send(env.Alterer, env.Parent, new TEvents::TEvWakeup());
+        env.Allocate(101);
+
+        env.Complete(100);
+        UNIT_ASSERT_C(env.Runtime.FindActor(env.Alterer), "Previous subscription completed the retry before acceptance");
+
+        env.AcceptAndCheckSubscription(101);
+        env.Complete(101);
+        UNIT_ASSERT(env.Runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(env.Parent)->Get()->IsSuccess());
     }
 
     Y_UNIT_TEST(TopicDropRetriesTransientRejection) {

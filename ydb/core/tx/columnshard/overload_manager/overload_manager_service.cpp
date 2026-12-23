@@ -14,6 +14,21 @@ namespace {
 std::atomic_uint64_t DEFAULT_WRITES_IN_FLY_LIMIT{ 0 };
 std::atomic_uint64_t DEFAULT_WRITES_SIZE_IN_FLY_LIMIT{ 0 };
 
+struct alignas(16) TWriteResources {
+    ui64 Bytes = 0;
+    ui32 Count = 0;
+    EResourcesStatus Status = EResourcesStatus::Ok;
+
+    bool BelowSoftLimits() const {
+        constexpr double softLimit = 0.9;
+        return Count <= TOverloadManagerServiceOperator::GetShardWritesInFlyLimit() * softLimit &&
+               Bytes <= TOverloadManagerServiceOperator::GetShardWritesSizeInFlyLimit() * softLimit;
+    }
+};
+
+static_assert(sizeof(TWriteResources) == 16);
+std::atomic<TWriteResources> WriteResources{ TWriteResources{} };
+
 using NFlowControl::TFlowControlManagerServiceOperator;
 
 // TActivationContext::ActorSystem() dereferences TlsActivationContext. Mailbox cleanup during
@@ -44,11 +59,34 @@ bool TrySendToOverloadManager(NActors::IEventBase* event) {
     return true;
 }
 
+template <class TUpdate>
+EResourcesStatus UpdateWriteResources(TUpdate update, bool forceNotification = false) {
+    auto current = WriteResources.load();
+    while (true) {
+        auto next = current;
+        const auto result = update(next);
+        // If the write is rejected, leave the shared state unchanged.
+        if (result != EResourcesStatus::Ok) {
+            return result;
+        }
+        if (!WriteResources.compare_exchange_weak(current, next)) {
+            continue;
+        }
+
+        const bool statusChanged = current.Status != next.Status;
+        const bool recovered = statusChanged && next.Status == EResourcesStatus::Ok;
+        if (recovered || (forceNotification && next.BelowSoftLimits())) {
+            SendToOverloadManager(new NOverload::TEvOverloadResourcesReleased());
+        }
+        if (statusChanged) {
+            TOverloadManagerServiceOperator::SyncNodeOverloadPublication();
+        }
+        return EResourcesStatus::Ok;
+    }
+}
+
 }   // namespace
 
-TPositiveControlInteger TOverloadManagerServiceOperator::WritesInFlight;
-TPositiveControlInteger TOverloadManagerServiceOperator::WritesSizeInFlight;
-std::atomic<EResourcesStatus> TOverloadManagerServiceOperator::ResourcesStatus{ EResourcesStatus::Ok };
 std::atomic<bool> TOverloadManagerServiceOperator::CompactionOverloaded{ false };
 
 ui64 TOverloadManagerServiceOperator::GetShardWritesInFlyLimit() {
@@ -57,9 +95,10 @@ ui64 TOverloadManagerServiceOperator::GetShardWritesInFlyLimit() {
         const uint64_t newValue = std::max(NKqp::TStagePredictor::GetPossibleMaxLimitThreads() * 10000, ui32(100000));
         DEFAULT_WRITES_IN_FLY_LIMIT.compare_exchange_strong(oldValue, newValue);
     }
-    return (HasAppData() && AppDataVerified().ColumnShardConfig.HasWritingInFlightRequestsCountLimit())
-               ? AppDataVerified().ColumnShardConfig.GetWritingInFlightRequestsCountLimit()
-               : DEFAULT_WRITES_IN_FLY_LIMIT.load();
+    if (HasAppData() && AppDataVerified().ColumnShardConfig.HasWritingInFlightRequestsCountLimit()) {
+        return Min<ui64>(AppDataVerified().ColumnShardConfig.GetWritingInFlightRequestsCountLimit(), Max<ui32>());
+    }
+    return DEFAULT_WRITES_IN_FLY_LIMIT.load();
 }
 
 ui64 TOverloadManagerServiceOperator::GetShardWritesSizeInFlyLimit() {
@@ -73,9 +112,16 @@ ui64 TOverloadManagerServiceOperator::GetShardWritesSizeInFlyLimit() {
                : DEFAULT_WRITES_SIZE_IN_FLY_LIMIT.load();
 }
 
-bool TOverloadManagerServiceOperator::AreWriteResourcesBelowSoftLimit() {
-    return WritesInFlight.Val() <= GetShardWritesInFlyLimit() * WritesInFlightSoftLimitCoefficient &&
-           WritesSizeInFlight.Val() <= GetShardWritesSizeInFlyLimit() * WritesInFlightSizeSoftLimitCoefficient;
+ui64 TOverloadManagerServiceOperator::GetShardWritesInFly() {
+    return WriteResources.load().Count;
+}
+
+ui64 TOverloadManagerServiceOperator::GetShardWritesSizeInFly() {
+    return WriteResources.load().Bytes;
+}
+
+bool TOverloadManagerServiceOperator::IsWriteSideOverloaded() {
+    return WriteResources.load().Status != EResourcesStatus::Ok;
 }
 
 NActors::TActorId TOverloadManagerServiceOperator::MakeServiceId() {
@@ -97,40 +143,46 @@ void TOverloadManagerServiceOperator::SyncNodeOverloadPublication() {
     SendToOverloadManager(new TEvSyncNodeOverloadPublication());
 }
 
-void TOverloadManagerServiceOperator::NotifyIfResourcesAvailable(bool force) {
-    const auto previousStatus = ResourcesStatus.load();
-    if ((force || previousStatus != EResourcesStatus::Ok) && AreWriteResourcesBelowSoftLimit()) {
-        ResourcesStatus = EResourcesStatus::Ok;
-        SendToOverloadManager(new NOverload::TEvOverloadResourcesReleased());
-        if (previousStatus != EResourcesStatus::Ok) {
-            SyncNodeOverloadPublication();
-        }
-    }
-}
-
 EResourcesStatus TOverloadManagerServiceOperator::RequestResources(ui64 writesCount, ui64 writesSize) {
-    if (auto status = ResourcesStatus.load(); status != EResourcesStatus::Ok) {
-        return status;
-    }
+    const auto countLimit = GetShardWritesInFlyLimit();
+    const auto bytesLimit = GetShardWritesSizeInFlyLimit();
+    return UpdateWriteResources([&](TWriteResources& resources) {
+        if (resources.Status != EResourcesStatus::Ok) {
+            return resources.Status;
+        }
 
-    auto resWritesInFlight = WritesInFlight.Add(writesCount);
-    auto resWriteSizeInFlight = WritesSizeInFlight.Add(writesSize);
-    if (resWritesInFlight >= GetShardWritesInFlyLimit()) {
-        ResourcesStatus = EResourcesStatus::WritesInFlyLimitReached;
-        SyncNodeOverloadPublication();
-    } else if (resWriteSizeInFlight >= GetShardWritesSizeInFlyLimit()) {
-        ResourcesStatus = EResourcesStatus::WritesSizeInFlyLimitReached;
-        SyncNodeOverloadPublication();
-    }
-
-    return EResourcesStatus::Ok;
+        Y_ABORT_UNLESS(writesCount <= Max<ui32>() - resources.Count);
+        Y_ABORT_UNLESS(writesSize <= Max<ui64>() - resources.Bytes);
+        resources.Count += writesCount;
+        resources.Bytes += writesSize;
+        if (resources.Count >= countLimit) {
+            resources.Status = EResourcesStatus::WritesInFlyLimitReached;
+        } else if (resources.Bytes >= bytesLimit) {
+            resources.Status = EResourcesStatus::WritesSizeInFlyLimitReached;
+        }
+        return EResourcesStatus::Ok;
+    });
 }
 
 void TOverloadManagerServiceOperator::ReleaseResources(ui64 writesCount, ui64 writesSize) {
-    WritesInFlight.Sub(writesCount);
-    WritesSizeInFlight.Sub(writesSize);
+    ReleaseResourcesAndNotify(writesCount, writesSize, /*forceNotification=*/false);
+}
 
-    NotifyIfResourcesAvailable(false);
+void TOverloadManagerServiceOperator::NotifyIfResourcesAvailable() {
+    ReleaseResourcesAndNotify(0, 0, /*forceNotification=*/true);
+}
+
+void TOverloadManagerServiceOperator::ReleaseResourcesAndNotify(ui64 writesCount, ui64 writesSize, bool forceNotification) {
+    UpdateWriteResources([&](TWriteResources& resources) {
+        Y_ABORT_UNLESS(writesCount <= resources.Count);
+        Y_ABORT_UNLESS(writesSize <= resources.Bytes);
+        resources.Count -= writesCount;
+        resources.Bytes -= writesSize;
+        if (resources.Status != EResourcesStatus::Ok && resources.BelowSoftLimits()) {
+            resources.Status = EResourcesStatus::Ok;
+        }
+        return EResourcesStatus::Ok;
+    }, forceNotification);
 }
 
 bool TOverloadManagerServiceOperator::ReportCompactionOverload(ui64 tabletId, bool overloaded) {

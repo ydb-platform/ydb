@@ -10,6 +10,7 @@
 #include <library/cpp/logger/backend.h>
 #include <library/cpp/logger/record.h>
 #include <library/cpp/monlib/dynamic_counters/counters.h>
+#include <library/cpp/monlib/metrics/metric_registry.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/digest/md5/md5.h>
 #include <atomic>
@@ -87,7 +88,7 @@ void RunScopeClassCounterRebindTest(TScopeId peerScopeId, TStringBuf expectedPee
 
     auto counters = CreateInterconnectCounters(common);
     counters->SetPeerInfo("peer-host:19001", "dc-1", "unknown");
-    counters->SetConnected(0);
+    counters->SetConnected(0, EInterconnectSessionVersion::V1);
     counters->SetRdmaRetryWatchdogPending(0);
 
     UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "unknown", "Connected"), 0);
@@ -95,7 +96,7 @@ void RunScopeClassCounterRebindTest(TScopeId peerScopeId, TStringBuf expectedPee
     UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "unknown", "Disconnections"), 0);
 
     counters->SetPeerScopeId(peerScopeId);
-    counters->SetConnected(1);
+    counters->SetConnected(1, EInterconnectSessionVersion::V1);
     counters->SetRdmaRetryWatchdogPending(1);
     counters->IncDisconnections();
 
@@ -107,6 +108,44 @@ void RunScopeClassCounterRebindTest(TScopeId peerScopeId, TStringBuf expectedPee
     UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "unknown", "Disconnections"), 0);
     UNIT_ASSERT_C(!common->MonCounters->FindSubgroup("peer", "peer-host:19001"),
         "scope class aggregation must not publish counters under the original peer host label");
+}
+
+// Two proxies feed the node-wide per-version connected peer gauges; each contributes at most one peer, the version
+// may change between sessions, and destroying the metrics object withdraws its contribution.
+template <typename TCreateMetrics, typename TGetValue>
+void RunConnectedPeersBySessionVersionTest(TCreateMetrics&& createMetrics, TGetValue&& getValue) {
+    using EVersion = EInterconnectSessionVersion;
+    auto check = [&](i64 v1, i64 v2) {
+        UNIT_ASSERT_VALUES_EQUAL(getValue("v1"), v1);
+        UNIT_ASSERT_VALUES_EQUAL(getValue("v2"), v2);
+    };
+
+    std::shared_ptr<IInterconnectMetrics> a = createMetrics();
+    std::shared_ptr<IInterconnectMetrics> b = createMetrics();
+    a->SetPeerInfo("peer-a:19001", "dc-1", "");
+    b->SetPeerInfo("peer-b:19001", "dc-1", "");
+    a->SetConnected(0, EVersion::V1);
+    b->SetConnected(0, EVersion::V2);
+    check(0, 0);
+
+    a->SetConnected(1, EVersion::V1);
+    b->SetConnected(1, EVersion::V2);
+    check(1, 1);
+
+    a->SetConnected(1, EVersion::V1); // repeated update does not count twice
+    check(1, 1);
+
+    a->SetConnected(0, EVersion::V1);
+    check(0, 1);
+
+    a->SetConnected(1, EVersion::V2); // the next session of the same proxy is v2
+    check(0, 2);
+
+    b.reset(); // proxy goes away while connected
+    check(0, 1);
+
+    a->SetConnected(0, EVersion::V2);
+    check(0, 0);
 }
 
 ui64 GetHistogramSamples(const NMonitoring::THistogramPtr& histogram) {
@@ -148,14 +187,14 @@ public:
     {}
 
     void Bootstrap() {
-        Send(Proxy, new TEvents::TEvSubscribe);
+        Send(Proxy, NActors::NewEvent<TEvents::TEvSubscribe>());
         Become(&TThis::StateFunc);
     }
 
 private:
     void Handle(TEvInterconnect::TEvNodeConnected::TPtr& ev) {
         Promise.SetValue(ev->Sender.PoolID());
-        Send(Proxy, new TEvents::TEvUnsubscribe);
+        Send(Proxy, NActors::NewEvent<TEvents::TEvUnsubscribe>());
         PassAway();
     }
 
@@ -210,7 +249,7 @@ public:
 
     void Bootstrap() {
         Become(&TThis::StateFunc);
-        Send(TActivationContext::InterconnectProxy(PeerNodeId), new TEvents::TEvSubscribe);
+        Send(TActivationContext::InterconnectProxy(PeerNodeId), NActors::NewEvent<TEvents::TEvSubscribe>());
     }
 
     bool IsConnected() const {
@@ -482,7 +521,7 @@ void CloseXdcCatchReplayInputSession(
     Sleep(TDuration::MilliSeconds(100));
     UNIT_ASSERT_VALUES_EQUAL(receiver->GetReceived(), 0u);
 
-    cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), new TEvInterconnect::TEvCloseInputSession);
+    cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), NActors::NewEvent<TEvInterconnect::TEvCloseInputSession>());
     Sleep(TDuration::MilliSeconds(100));
     cluster.StopBlackhole(1);
 }
@@ -510,7 +549,7 @@ void CloseXdcCatchReplayPeerSocket(
         TTestICCluster& cluster,
         TXdcCatchReplayReceiverActor* receiver) {
     UNIT_ASSERT_VALUES_EQUAL(receiver->GetReceived(), 0u);
-    cluster.GetNode(2)->Send(cluster.InterconnectProxy(1, 2), new TEvInterconnect::TEvClosePeerSocket);
+    cluster.GetNode(2)->Send(cluster.InterconnectProxy(1, 2), NActors::NewEvent<TEvInterconnect::TEvClosePeerSocket>());
 }
 
 bool XdcCatchReplaySessionChangedOrGone(
@@ -735,7 +774,7 @@ public:
         Cerr << (TStringBuilder() << "Subscribe" << Endl);
         Y_ABORT_UNLESS(!SubscribeInFlight);
         SubscribeInFlight = true;
-        Send(TActivationContext::InterconnectProxy(Recipient.NodeId()), new TEvents::TEvSubscribe);
+        Send(TActivationContext::InterconnectProxy(Recipient.NodeId()), NActors::NewEvent<TEvents::TEvSubscribe>());
     }
 
     void IssueQueries() {
@@ -799,7 +838,7 @@ public:
             SessionToCookie.erase(r.first, r.second);
             SessionId = TActorId();
         }
-        Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup);
+        Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr ev) {
@@ -1213,7 +1252,7 @@ void RunKernelLivenessReconnectLocalFallbackNotApplied(bool withRdma) {
         cluster.StartBlackhole(1);
         cluster.StartBlackhole(2);
         sendPendingTraffic();
-        cluster.GetNode(2)->Send(cluster.InterconnectProxy(1, 2), new TEvInterconnect::TEvClosePeerSocket);
+        cluster.GetNode(2)->Send(cluster.InterconnectProxy(1, 2), NActors::NewEvent<TEvInterconnect::TEvClosePeerSocket>());
         cluster.StopBlackhole(1);
         cluster.StopBlackhole(2);
         WaitForCondition(TDuration::Seconds(20), [&] {
@@ -1263,7 +1302,7 @@ void RunKernelLivenessReconnectLocalFallbackNotApplied(bool withRdma) {
         // continuation within the stale template.
         cluster.GetNode(2)->MutableInterconnectSettings().EnableKernelLiveness = true;
         const TString restoreCreatedBefore = GetSessionTextMetric(cluster, 2, 1, "Created");
-        cluster.GetNode(2)->Send(cluster.InterconnectProxy(1, 2), new TEvInterconnect::TEvPoisonSession);
+        cluster.GetNode(2)->Send(cluster.InterconnectProxy(1, 2), NActors::NewEvent<TEvInterconnect::TEvPoisonSession>());
         WaitForCondition(TDuration::Seconds(20), [&] {
             try {
                 return GetSessionTextMetric(cluster, 2, 1, "Created") != restoreCreatedBefore &&
@@ -1400,6 +1439,34 @@ Y_UNIT_TEST_SUITE(Interconnect) {
         }, "regular TCP event delivery after oversized event");
     }
 
+    Y_UNIT_TEST(ConnectedPeersBySessionVersionCounters) {
+        auto common = MakeIntrusive<TInterconnectProxyCommon>();
+        common->MonCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        RunConnectedPeersBySessionVersionTest(
+            [&] { return CreateInterconnectCounters(common); },
+            [&](TStringBuf version) -> i64 {
+                if (auto group = common->MonCounters->FindSubgroup("sessionVersion", TString(version))) {
+                    if (auto counter = group->FindCounter("ConnectedPeers")) {
+                        return counter->Val();
+                    }
+                }
+                return 0;
+            });
+    }
+
+    Y_UNIT_TEST(ConnectedPeersBySessionVersionMetrics) {
+        auto common = MakeIntrusive<TInterconnectProxyCommon>();
+        common->Metrics = std::make_shared<NMonitoring::TMetricRegistry>();
+        RunConnectedPeersBySessionVersionTest(
+            [&] { return CreateInterconnectMetrics(common); },
+            [&](TStringBuf version) -> i64 {
+                return common->Metrics->IntGauge(NMonitoring::MakeLabels({
+                    {"sensor", "interconnect.connected_peers"},
+                    {"session_version", TString(version)},
+                }))->Get();
+            });
+    }
+
     Y_UNIT_TEST(ScopeClassCountersRebindPeerLabel) {
         RunScopeClassCounterRebindTest(TScopeId(0, 1), "system");
         RunScopeClassCounterRebindTest(TScopeId(1, 42), "same_tenant");
@@ -1443,7 +1510,7 @@ Y_UNIT_TEST_SUITE(Interconnect) {
         };
 
         auto send = [&](IEventBase* event) {
-            runtime.Send(new IEventHandle(aggregator, sender, event), 0, true);
+            runtime.Send(IEventHandle::Create(aggregator, sender, event), 0, true);
         };
 
         auto waitForPendingSessions = [&](ui64 expected) {
@@ -1456,21 +1523,21 @@ Y_UNIT_TEST_SUITE(Interconnect) {
                 "last RDMA retry watchdog pending sessions: " << getPendingSessions());
         };
 
-        send(new NInterconnectMetricsAggregator::TEvRegisterPeer("rack-a", "peer-1"));
-        send(new NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending("rack-a", "peer-1", 1));
+        send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvRegisterPeer>("rack-a", "peer-1"));
+        send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending>("rack-a", "peer-1", 1));
         waitForPendingSessions(1);
         UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "rack-a", "RdmaRetryWatchdogPendingSessions"), 1);
 
-        send(new NInterconnectMetricsAggregator::TEvRegisterPeer("rack-a", "peer-2"));
-        send(new NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending("rack-a", "peer-2", 1));
+        send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvRegisterPeer>("rack-a", "peer-2"));
+        send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending>("rack-a", "peer-2", 1));
         waitForPendingSessions(2);
         UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "rack-a", "RdmaRetryWatchdogPendingSessions"), 2);
 
-        send(new NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending("rack-a", "peer-1", 0));
+        send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending>("rack-a", "peer-1", 0));
         waitForPendingSessions(1);
         UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "rack-a", "RdmaRetryWatchdogPendingSessions"), 1);
 
-        send(new NInterconnectMetricsAggregator::TEvUnregisterPeer("rack-a", "peer-2"));
+        send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvUnregisterPeer>("rack-a", "peer-2"));
         waitForPendingSessions(0);
         UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "rack-a", "RdmaRetryWatchdogPendingSessions"), 0);
     }
@@ -1499,7 +1566,7 @@ Y_UNIT_TEST_SUITE(Interconnect) {
 
         const TString handshakeBefore = GetSessionTextMetric(cluster, 1, 2, "LastHandshakeDone");
         const size_t receivedBefore = recipientPtr->GetReceived();
-        cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), new TEvInterconnect::TEvCloseInputSession);
+        cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), NActors::NewEvent<TEvInterconnect::TEvCloseInputSession>());
 
         WaitForCondition(TDuration::Seconds(20), [&] {
             try {
@@ -1533,19 +1600,19 @@ Y_UNIT_TEST_SUITE(Interconnect) {
 
             switch (action) {
                 case 0:
-                    node->Send(proxyId, new TEvInterconnect::TEvClosePeerSocket);
+                    node->Send(proxyId, NActors::NewEvent<TEvInterconnect::TEvClosePeerSocket>());
                     Cerr << (TStringBuilder() << "nodeId# " << nodeId << " peerNodeId# " << peerNodeId
                         << " TEvClosePeerSocket" << Endl);
                     break;
 
                 case 1:
-                    node->Send(proxyId, new TEvInterconnect::TEvCloseInputSession);
+                    node->Send(proxyId, NActors::NewEvent<TEvInterconnect::TEvCloseInputSession>());
                     Cerr << (TStringBuilder() << "nodeId# " << nodeId << " peerNodeId# " << peerNodeId
                         << " TEvCloseInputSession" << Endl);
                     break;
 
                 case 2:
-                    node->Send(proxyId, new TEvInterconnect::TEvPoisonSession);
+                    node->Send(proxyId, NActors::NewEvent<TEvInterconnect::TEvPoisonSession>());
                     Cerr << (TStringBuilder() << "nodeId# " << nodeId << " peerNodeId# " << peerNodeId
                         << " TEvPoisonSession" << Endl);
                     break;
@@ -1670,8 +1737,8 @@ Y_UNIT_TEST_SUITE(Interconnect) {
             }
         }, "both RDMA sessions have pending traffic while proxy forwarding is frozen");
 
-        cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), new TEvInterconnect::TEvClosePeerSocket);
-        cluster.GetNode(2)->Send(cluster.InterconnectProxy(1, 2), new TEvInterconnect::TEvClosePeerSocket);
+        cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), NActors::NewEvent<TEvInterconnect::TEvClosePeerSocket>());
+        cluster.GetNode(2)->Send(cluster.InterconnectProxy(1, 2), NActors::NewEvent<TEvInterconnect::TEvClosePeerSocket>());
 
         Sleep(TDuration::MilliSeconds(100));
         cluster.StopBlackhole(1);

@@ -21,6 +21,7 @@ namespace NTxProxy {
         THolder<TKeyDesc> KeyDescription;
         NSchemeCache::TDomainInfo::TPtr DomainInfo;
         NSchemeCache::TSchemeCacheNavigate::EKind Kind;
+        TVector<NKikimrSchemeOp::TCdcStreamDescription> CdcStreams;
     };
 
     using TResolveTableResponses = TVector<TResolveTableResponse>;

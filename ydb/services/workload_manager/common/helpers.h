@@ -15,17 +15,17 @@
 
 namespace NKikimr::NWorkloadManager {
 
+inline TString ResourcePoolNotFoundMessage(const TString& poolId) {
+    return TStringBuilder() << "Resource pool \"" << poolId << "\" does not exist or you do not have permission to describe it.";
+}
+
+inline TString ResourcePoolAccessDeniedMessage(const TString& poolId) {
+    return TStringBuilder() << "You do not have permission to use resource pool \"" << poolId << "\".";
+}
+
 inline TString GetPoolKey(const TString& databaseId, const TString& poolId) {
     return CanonizePath(TStringBuilder() << databaseId << "/" << poolId);
 }
-
-#define LOG_T(stream) LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << stream)
-#define LOG_D(stream) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << stream)
-#define LOG_I(stream) LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << stream)
-#define LOG_N(stream) LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << stream)
-#define LOG_W(stream) LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << stream)
-#define LOG_E(stream) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << stream)
-#define LOG_C(stream) LOG_CRIT_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << stream)
 
 template <typename TDerived>
 class TSchemeActorBase: public NActors::TActorBootstrapped<TDerived> {
@@ -48,7 +48,8 @@ public:
             return;
         }
 
-        LOG_E("Scheme service is unavailable");
+        YDB_LOG_ERROR_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Scheme service is unavailable",
+            {"logPrefix", LogPrefix()});
         OnFatalError(Ydb::StatusIds::UNAVAILABLE, NYql::TIssue("Scheme service is unavailable"));
     }
 
@@ -72,7 +73,9 @@ protected:
         if (const auto delay = RetryState->GetNextRetryDelay(longDelay)) {
             Issues.AddIssues(issues);
             this->Schedule(*delay, new TEvents::TEvWakeup());
-            LOG_W("Scheduled retry for error: " << issues.ToOneLineString());
+            YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Scheduled retry",
+                {"logPrefix", LogPrefix()},
+                {"error", issues.ToOneLineString()});
             return true;
         }
 

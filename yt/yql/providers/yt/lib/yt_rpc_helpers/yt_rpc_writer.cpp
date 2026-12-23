@@ -4,6 +4,8 @@
 #include "yt_rpc_writer_test_support.h"
 
 #include <yt/cpp/mapreduce/interface/config.h>
+#include <yt/cpp/mapreduce/interface/format.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
 
 #include <yt/yt/client/api/rpc_proxy/client_impl.h>
 #include <yt/yt/client/api/rpc_proxy/config.h>

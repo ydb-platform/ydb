@@ -2149,7 +2149,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         UNIT_ASSERT(session);
 
         const auto initial = f.CheckRow();
-        UNIT_ASSERT_VALUES_EQUAL(initial.GetStatus(), NKikimrKqp::TStreamingQueryState::STATUS_RUNNING);
+        UNIT_ASSERT_C(initial.GetStatus() == NKikimrKqp::TStreamingQueryState::STATUS_RUNNING, initial.DebugString());
         const auto executionId = initial.GetCurrentExecutionId();
         UNIT_ASSERT(executionId);
 
@@ -2186,7 +2186,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         const auto result = f.Runtime.WaitFuture(alter, TDuration::Seconds(60));
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         const auto updated = f.CheckRow();
-        UNIT_ASSERT_VALUES_EQUAL(updated.GetStatus(), NKikimrKqp::TStreamingQueryState::STATUS_RUNNING);
+        UNIT_ASSERT_C(updated.GetStatus() == NKikimrKqp::TStreamingQueryState::STATUS_RUNNING, updated.DebugString());
         UNIT_ASSERT(updated.GetCurrentExecutionId());
         UNIT_ASSERT_VALUES_UNEQUAL(updated.GetCurrentExecutionId(), executionId);
         UNIT_ASSERT_VALUES_EQUAL(updated.PreviousExecutionIdsSize(), 1);

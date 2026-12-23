@@ -53,6 +53,24 @@ CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `source` WITH (
         }
     }
 
+    Y_UNIT_TEST(PreserveNamesAndPathsOutsideSourceDatabase) {
+        TVector<TSecretSetting> secrets = {
+            {"TOKEN_SECRET_NAME", "token"},
+            {"INITIAL_TOKEN_SECRET_PATH", "/Old2/secrets/token"},
+        };
+        RewriteSecretSettings(secrets, "/Old", "/New", "/New");
+        UNIT_ASSERT_VALUES_EQUAL(secrets[0].Value, "token");
+        UNIT_ASSERT_VALUES_EQUAL(secrets[1].Value, "/Old2/secrets/token");
+    }
+
+    Y_UNIT_TEST(RestoreOutsideDriverDatabaseUsesDestinationRoot) {
+        for (const TString& database : {TString("/"), TString("/New")}) {
+            TVector<TSecretSetting> secrets = {{"INITIAL_TOKEN_SECRET_PATH", "/Old/secrets/token"}};
+            RewriteSecretSettings(secrets, "/Old", "/New2", database);
+            UNIT_ASSERT_VALUES_EQUAL(secrets.front().Value, "/New2/secrets/token");
+        }
+    }
+
     Y_UNIT_TEST(PreserveInitialTokenSecretName) {
         TString query = R"(-- database: "/Old"
 CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `source`

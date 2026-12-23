@@ -19,10 +19,12 @@ namespace {
 
 class TRestoreTenantSchemeService : public TRestoreSchemeService {
 public:
+    bool EmptyClusterRoot = false;
+
     grpc::Status ListDirectory(grpc::ServerContext* context, const Ydb::Scheme::ListDirectoryRequest* request,
         Ydb::Scheme::ListDirectoryResponse* response) override
     {
-        if (request->path() != "/") {
+        if (request->path() != "/" || EmptyClusterRoot) {
             return TRestoreSchemeService::ListDirectory(context, request, response);
         }
         Ydb::Scheme::ListDirectoryResult result;
@@ -73,15 +75,24 @@ public:
     }
 };
 
-void CheckRestore(const TString& root, bool schemaSecret, Ydb::StatusIds::StatusCode createStatus, bool malformedQuery = false,
-    const TString& database = "/Old", const TString& folder = "", const char* driverDatabase = nullptr)
+struct TRestoreOptions {
+    bool MalformedQuery = false;
+    TString Database = "/Old";
+    TString Folder = "";
+    const char* DriverDatabase = nullptr;
+    bool EmptyClusterRoot = false;
+};
+
+void CheckRestore(const TString& root, bool schemaSecret, Ydb::StatusIds::StatusCode createStatus,
+    const TRestoreOptions& options = {})
 {
     NTesting::InitPortManagerFromEnv();
     const auto port = NTesting::GetFreePort();
     const TString endpoint = TStringBuilder() << "127.0.0.1:" << port;
     TRestoreTenantSchemeService scheme;
+    scheme.EmptyClusterRoot = options.EmptyClusterRoot;
     TRestoreQueryService query;
-    query.ExpectedPath = root + folder + "/source";
+    query.ExpectedPath = root + options.Folder + "/source";
     query.ExpectedSecret = schemaSecret ? root + "/secrets/token" : "token";
     query.ExpectedSetting = schemaSecret ? "INITIAL_TOKEN_SECRET_PATH" : "INITIAL_TOKEN_SECRET_NAME";
     query.CreateStatus = createStatus;
@@ -96,23 +107,29 @@ void CheckRestore(const TString& root, bool schemaSecret, Ydb::StatusIds::Status
     const auto path = TFsPath(dump.Name()).Child("source");
     path.MkDirs();
     TFileOutput(path.Child(NFiles::CreateExternalDataSource().FileName)).Write(TStringBuilder()
-        << "-- database: \"" << database << "\"\n"
-        << (malformedQuery ? "CREATE EXTERNAL TABLE" : "CREATE EXTERNAL DATA SOURCE")
+        << "-- database: \"" << options.Database << "\"\n"
+        << (options.MalformedQuery ? "CREATE EXTERNAL TABLE" : "CREATE EXTERNAL DATA SOURCE")
         << " IF NOT EXISTS `source`\nWITH (\n"
         << "  SOURCE_TYPE = 'Ydb',\n  LOCATION = 'localhost:2135',\n  DATABASE_NAME = '/Remote',\n"
         << "  AUTH_METHOD = 'IAM',\n  SERVICE_ACCOUNT_ID = 'service-account',\n"
         << "  RESOURCE_ID = 'resource',\n  " << query.ExpectedSetting << " = '"
         << (schemaSecret ? "/Old/secrets/token" : "token") << "'\n);\n");
-    TDriver driver(TDriverConfig().SetEndpoint(endpoint).SetDatabase(driverDatabase ? driverDatabase : root.c_str())
+    TDriver driver(TDriverConfig().SetEndpoint(endpoint).SetDatabase(options.DriverDatabase ? options.DriverDatabase : root.c_str())
         .SetDiscoveryMode(EDiscoveryMode::Off).SetAuthToken("restore-user@builtin"));
     TClient client(driver);
-    const auto result = client.Restore(path.GetPath(), root + folder,
+    const auto result = client.Restore(path.GetPath(), root + options.Folder,
         TRestoreSettings().RestoreACL(false).SavePartialResult(true));
     UNIT_ASSERT_VALUES_EQUAL_C(query.ForbiddenRequests.load(), 0, result.GetIssues().ToString());
-    UNIT_ASSERT_VALUES_EQUAL_C(query.CreateRequests.load(), malformedQuery ? 0 : 1, result.GetIssues().ToString());
-    const auto expectedStatus = malformedQuery ? EStatus::BAD_REQUEST : static_cast<EStatus>(createStatus);
+    if (options.EmptyClusterRoot && schemaSecret) {
+        UNIT_ASSERT_VALUES_EQUAL(query.CreateRequests.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Exactly one cluster root expected");
+        return;
+    }
+    UNIT_ASSERT_VALUES_EQUAL_C(query.CreateRequests.load(), options.MalformedQuery ? 0 : 1, result.GetIssues().ToString());
+    const auto expectedStatus = options.MalformedQuery ? EStatus::BAD_REQUEST : static_cast<EStatus>(createStatus);
     UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expectedStatus, result.GetIssues().ToString());
-    if (malformedQuery) {
+    if (options.MalformedQuery) {
         UNIT_ASSERT(!result.GetIssues().Empty());
     } else if (createStatus != Ydb::StatusIds::SUCCESS) {
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Secret is missing or inaccessible");
@@ -131,20 +148,26 @@ Y_UNIT_TEST_SUITE(RestoreExternalDataSource) {
     }
 
     Y_UNIT_TEST(MalformedCreateQueryIsRejectedBeforeExecution) {
-        CheckRestore("/New", true, Ydb::StatusIds::SUCCESS, true);
+        CheckRestore("/New", true, Ydb::StatusIds::SUCCESS, {.MalformedQuery = true});
     }
 
     Y_UNIT_TEST(LegacyDumpWithoutDatabaseKeepsInitialTokenPath) {
-        CheckRestore("/Old", true, Ydb::StatusIds::SUCCESS, false, "");
-        CheckRestore("/Old", true, Ydb::StatusIds::SUCCESS, false, "/");
+        CheckRestore("/Old", true, Ydb::StatusIds::SUCCESS, {.Database = ""});
+        CheckRestore("/Old", true, Ydb::StatusIds::SUCCESS, {.Database = "/"});
     }
 
     Y_UNIT_TEST(PartialRestoreKeepsDatabaseRelativeTokenPath) {
-        CheckRestore("/Old", true, Ydb::StatusIds::SUCCESS, false, "/Old", "/secrets");
-        CheckRestore("/New", true, Ydb::StatusIds::SUCCESS, false, "/Old", "/secrets");
-        CheckRestore("/New", true, Ydb::StatusIds::SUCCESS, false, "/Old/", "/secrets");
-        CheckRestore("/Root/tenant", true, Ydb::StatusIds::SUCCESS, false, "/Old", "/secrets", "tenant");
-        CheckRestore("/Root", true, Ydb::StatusIds::SUCCESS, false, "/Old", "/secrets", "");
+        CheckRestore("/Old", true, Ydb::StatusIds::SUCCESS, {.Folder = "/secrets"});
+        CheckRestore("/New", true, Ydb::StatusIds::SUCCESS, {.Folder = "/secrets"});
+        CheckRestore("/New", true, Ydb::StatusIds::SUCCESS, {.Database = "/Old/", .Folder = "/secrets"});
+        CheckRestore("/Root/tenant", true, Ydb::StatusIds::SUCCESS, {.Folder = "/secrets", .DriverDatabase = "tenant"});
+        CheckRestore("/Root", true, Ydb::StatusIds::SUCCESS, {.Folder = "/secrets", .DriverDatabase = ""});
+    }
+
+    Y_UNIT_TEST(OnlyInitialTokenPathNeedsClusterRootLookup) {
+        const TRestoreOptions options{.DriverDatabase = "", .EmptyClusterRoot = true};
+        CheckRestore("/Root", true, Ydb::StatusIds::SUCCESS, options);
+        CheckRestore("/Root", false, Ydb::StatusIds::SUCCESS, options);
     }
 
     Y_UNIT_TEST(SecretValidationErrorsArePropagated) {

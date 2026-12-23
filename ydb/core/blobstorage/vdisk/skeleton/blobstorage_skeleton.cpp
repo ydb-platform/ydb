@@ -2249,7 +2249,7 @@ namespace NKikimr {
         bool NeedsMetadataSnapshot(ui32 generation) const {
             // SyncLog carries local writes only. A disk that missed a cut must also
             // pull records that the remaining disks inherited through sync.
-            return generation > 1 && (!MetadataGeneration
+            return PersistGroupConfig && generation > 1 && (!MetadataGeneration
                 || (*MetadataGeneration != generation && *MetadataGeneration != generation - 1));
         }
 
@@ -3484,6 +3484,9 @@ namespace NKikimr {
                 UpdateReplState();
             }
             TryFinishGenerationSync(ctx);
+            if (ev->Cookie && ev->Sender == *SkeletonFrontIDPtr) {
+                ctx.Send(ev->Sender, NActors::NewEvent<TEvVGenerationChangeResult>(), 0, ev->Cookie);
+            }
 
             // FIXME: reconfigure handoff
         }

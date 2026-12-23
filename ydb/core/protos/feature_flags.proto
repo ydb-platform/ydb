@@ -578,6 +578,7 @@ message TFeatureFlags {
     // Enable periodic storage usage reports from KeyValue tablets to SchemeShard for disk quota accounting.
     optional bool EnablePeriodicKeyValueStats = 442 [default = false];
     optional bool EnableStreamingQueryConsumerHint = 443 [default = false];
-    // Persist the group generation, placement and metadata progress in VDisk metadata.
+    // Persist and validate the VDisk group configuration and metadata progress.
+    // Require a Mirror3dc metadata snapshot when the previous generation cannot be verified.
     optional bool EnableVDiskGroupConfigPersistence = 444 [default = false, (RequireRestart) = true];
 }

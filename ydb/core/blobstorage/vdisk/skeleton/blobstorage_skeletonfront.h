@@ -11,6 +11,11 @@ namespace NKikimr {
     struct TPDiskParams;
     class TBlobStorageGroupInfo;
 
+    // Echo the generation cookie after Skeleton has installed the persisted configuration.
+    struct TEvVGenerationChangeResult
+        : TEventLocal<TEvVGenerationChangeResult, TEvBlobStorage::EvVGenerationChangeResult>
+    {};
+
     ////////////////////////////////////////////////////////////////////////////
     // TEvFrontRecoveryStatus
     ////////////////////////////////////////////////////////////////////////////

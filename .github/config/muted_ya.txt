@@ -28,6 +28,8 @@ ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeMixedStorage.SharedDisconnec
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRollback.RollbackAfterPileAddedAndRemoved
 ydb/core/blobstorage/ut_blobstorage/ut_cluster_balancing ClusterBalancing.PDiskLocationFilterExcludesUnreachableBalancingTargets
 ydb/core/blobstorage/ut_blobstorage/ut_cluster_balancing unittest.sole chunk
+ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.PartiallyWrittenWithOfflineDataCenter_mirror3dc
+ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.PhantomWithOfflineDataCenter_mirror3dc
 ydb/core/blobstorage/ut_blobstorage/ut_vdisk_leader VDiskLeaderIntegration.PersistedVoteRejectsConflictingSameTermRequestAfterRestart
 ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.LocalSyncDataUnsuccessfulFullRecoveryDoesNotExhaustLogChunks
 ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.SyncLogMemOverflowSwapsDoNotFragmentDiskIndex
@@ -76,6 +78,8 @@ ydb/core/statistics/database/ut StatisticsSaveLoad.OlderTraversalCannotOverwrite
 ydb/core/sys_view/ut AuthSystemView.AuthGroupMembers_Access
 ydb/core/sys_view/ut AuthSystemView.AuthGroups_Access
 ydb/core/transfer/ut/functional Transfer.RetentionGapDoesNotFailTransfer
+ydb/core/transfer/ut/large TransferLarge.Transfer100KM_10P_ColumnTable
+ydb/core/transfer/ut/large unittest.sole chunk
 ydb/core/tx/columnshard/ut_local_db_backup ColumnShardLocalDbBackup.TwoBackupsInARow
 ydb/core/tx/datashard/ut_stats DataShardStats.CpuUsageAttributedToKeyedOperations
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSet+GlobalConsistency
@@ -118,6 +122,7 @@ ydb/services/persqueue_v1/ut/tablet_restart_session_ut unittest.sole chunk
 ydb/services/scheme_secret/ut/fast DescribeSchemaSecretsService.GroupGrants
 ydb/services/ydb/table_split_ut unittest.[*/*] chunk
 ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_prestable-27-1-1_to_prestable-27-1-1-COLUMN]
+ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_stable-26-3-1_to_stable-26-4-1-COLUMN]
 ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_stable-26-4-1_to_prestable-27-1-1-COLUMN]
 ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_stable-26-4-1_to_stable-26-3-1-COLUMN]
 ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_stable-26-4-1_to_stable-26-4-1-COLUMN]
@@ -133,6 +138,7 @@ ydb/tests/compatibility/indexes test_json_index.py.TestJsonIndex.test_json_index
 ydb/tests/compatibility/indexes test_vector_index.py.TestVectorIndex.test_vector_index[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-True]
+ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster_join[mixed_prestable-27-1-1_and_stable-26-4-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster_join[mixed_prestable-27-1-1_and_stable-26-4-1-True]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster_join[mixed_stable-26-4-1_and_stable-26-3-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster_join[mixed_stable-26-4-1_and_stable-26-3-1-True]
@@ -152,8 +158,15 @@ ydb/tests/compatibility/stress test_stress.py.TestStress.test_tpch1[mixed_presta
 ydb/tests/compatibility/stress test_stress.py.TestStress.test_tpch1[mixed_prestable-27-1-1_and_stable-26-4-1-column]
 ydb/tests/compatibility/stress test_stress.py.TestStress.test_tpch1[mixed_prestable-27-1-1_and_stable-26-4-1-row]
 ydb/tests/compatibility/topics py3test.[test_topic.py */*] chunk
+ydb/tests/compatibility/topics test_kafka_topic.py.TestKafkaTopicMessagesBatchingDisabledRead.test_kafka_batch_written_with_topic_protocol_is_fetched_after_batching_flag_disable[restart_prestable-27-1-1_to_prestable-27-1-1]
+ydb/tests/compatibility/topics test_kafka_topic.py.TestKafkaTopicMessagesBatchingDisabledRead.test_kafka_plain_and_batched_messages_survive_batching_flag_disable[restart_prestable-27-1-1_to_prestable-27-1-1]
+ydb/tests/compatibility/topics test_topic.py.TestTopicMessagesBatchingDisabledRead.test_kafka_batch_cut_reader_commits_middle_after_batching_disable[restart_prestable-27-1-1_to_prestable-27-1-1]
+ydb/tests/compatibility/topics test_topic.py.TestTopicMessagesBatchingDisabledRead.test_kafka_batch_cut_respects_count_and_bytes_limits_after_flag_disable[restart_prestable-27-1-1_to_prestable-27-1-1]
 ydb/tests/compatibility/topics test_topic.py.TestTopicMessagesBatchingDisabledRead.test_kafka_batch_written_with_topic_protocol_is_read_after_flag_disable[restart_prestable-27-1-1_to_prestable-27-1-1]
+ydb/tests/compatibility/topics test_topic.py.TestTopicMessagesBatchingDisabledRead.test_transactional_kafka_batch_commit_middle_after_batching_disable[restart_prestable-27-1-1_to_prestable-27-1-1]
 ydb/tests/compatibility/topics test_topic.py.TestTopicMessagesBatchingDisabledRead.test_transactional_kafka_batch_is_read_after_batching_flag_disable[restart_prestable-27-1-1_to_prestable-27-1-1]
+ydb/tests/compatibility/topics test_topic.py.TestTopicMessagesBatchingDisabledRead.test_transactional_kafka_batch_rollback_is_not_read_after_batching_disable[restart_prestable-27-1-1_to_prestable-27-1-1]
+ydb/tests/compatibility/topics test_topic.py.TestTopicMessagesBatchingDisabledRead.test_transactional_plain_and_batched_messages_survive_batching_flag_disable[restart_prestable-27-1-1_to_prestable-27-1-1]
 ydb/tests/compatibility/topics test_topic.py.TestTopicRollingDowngrade.test_write_and_read_with_availability_period[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/workloads test_snapshot_retention.py.TestSnapshotRetentionLegacyRolling.test_snapshot_and_copy_during_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/workloads test_workload_manager.py.TestWorkloadManagerMixedCluster.test_workload_manager_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1]

@@ -210,7 +210,6 @@ message TFeatureFlags {
     optional bool EnableEncryptedExport = 181 [default = false];
     optional bool EnableAlterDatabase = 182 [default = true];
     optional bool EnableExportAutoDropping = 183 [default = true];
-    optional bool EnableExportCancelledAutoDropping = 445 [default = false];
     optional bool EnableThrottlingReport = 184 [default = true];
     optional bool EnableNodeBrokerDeltaProtocol = 185 [default = true];
     optional bool EnableAccessToIndexImplTables = 186 [default = true];
@@ -582,4 +581,5 @@ message TFeatureFlags {
     // Enable only after all KQP nodes understand TEvStartKqpTasksRequest.StagePrograms.
     // TODO(KIKIMR-27292): when all older readers get updated, remove the flag.
     optional bool EnableKqpStageProgramSharing = 444 [default = false];
+    optional bool EnableExportCancelledAutoDropping = 445 [default = false];
 }

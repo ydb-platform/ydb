@@ -49,6 +49,7 @@ TUploadStatus::TUploadStatus(const NKikimrTxDataShard::TError::EKind status, con
             Code = Ydb::StatusIds::OVERLOADED;
             break;
         case NKikimrTxDataShard::TError::DATABASE_DISK_SPACE_QUOTA_EXCEEDED:
+        case NKikimrTxDataShard::TError::DATABASE_STORAGE_SPACE_EXHAUSTED:
         case NKikimrTxDataShard::TError::DISK_GROUP_OUT_OF_SPACE:
             Code = Ydb::StatusIds::UNAVAILABLE;
             break;

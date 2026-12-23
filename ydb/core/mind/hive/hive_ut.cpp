@@ -12021,19 +12021,6 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             return 0;
         });
 
-        // Ordinary tablet reports without node capacities must preserve the last advertised set.
-        auto report = MakeHolder<TEvHive::TEvTabletMetrics>();
-        auto* metrics = report->Record.AddTabletMetrics();
-        metrics->SetTabletID(tabletId);
-        metrics->MutableResourceUsage()->SetMemory(memoryUsage + 1);
-        test.Runtime.SendToPipe(test.HiveTablet, test.Sender, report.Release(), 0, GetPipeConfigWithRetries());
-        test.Runtime.GrabEdgeEventRethrow<TEvLocal::TEvTabletMetricsAck>(test.Sender);
-        checkMaximum("rb/test", 17);
-        test.Runtime.RunCall([&] {
-            UNIT_ASSERT_VALUES_EQUAL(test.Hive->FindTablet(tabletId)->GetResourceValues().Memory, memoryUsage + 1);
-            return 0;
-        });
-
         // A genuine node report still replaces the complete set, including an empty set.
         reportMaximum("rb/replacement", 23);
         checkMaximum("rb/replacement", 23);

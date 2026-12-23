@@ -1,0 +1,11 @@
+$tagged = Variant<Int64, Int64, Int64>;
+
+SELECT
+    AsList(
+        Variant(index, '0', $tagged),
+        Variant(index + 1L, '1', $tagged),
+        Variant(index + 2L, '2', $tagged)
+    ) AS items
+FROM
+    Input
+;

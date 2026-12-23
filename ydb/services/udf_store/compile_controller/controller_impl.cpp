@@ -329,6 +329,7 @@ void TWasmCompileController::Handle(TEvControllerPrivate::TEvReconcileResult::TP
 }
 
 void TWasmCompileController::Handle(TEvControllerPrivate::TEvScheduleTick::TPtr&) {
+    DeferredUntilTick.clear();
     TStateUpdate update;
     CollectExpiredAssignments(update);
     CollectStaleRows(update);
@@ -437,7 +438,7 @@ void TWasmCompileController::RebuildQueue() {
                 if (!isLibrary && !AreLibrariesReady(entry, cpuSpec)) {
                     continue;
                 }
-                if (Assignments.contains(key)) {
+                if (Assignments.contains(key) || DeferredUntilTick.contains(key)) {
                     continue;
                 }
                 if (Queued.insert(key).second) {
@@ -904,8 +905,10 @@ void TWasmCompileController::Handle(TEvCompileController::TEvCompileFailed::TPtr
     update.ErasedAssignments.push_back(key);
 
     if (record.GetStale()) {
-        // A stale report means a re-upload won the race, not that this module
-        // is broken, so it must not bring the poison pill any closer.
+        // The metadata snapshot can still list a superseded upload. Retrying
+        // immediately would keep assigning the same gap in a tight loop.
+        // Release the slot now. A new UID is eligible without waiting for a tick.
+        DeferredUntilTick.insert(key);
         YDB_LOG_INFO("TWasmCompileController is stale",
             {"tabletID", TabletID()},
             {"key", key});

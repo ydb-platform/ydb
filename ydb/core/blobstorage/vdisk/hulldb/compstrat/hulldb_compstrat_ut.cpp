@@ -12,6 +12,7 @@
 #include <ydb/core/blobstorage/vdisk/hulldb/base/blobstorage_blob.h>
 #include <ydb/core/blobstorage/vdisk/ingress/blobstorage_ingress.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/generic/hullds_leveledssts.h>
+#include <ydb/core/blobstorage/vdisk/hullop/blobstorage_buildslice.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 
@@ -53,8 +54,10 @@ namespace NKikimr {
 
             TTestActorRuntimeBase runtime;
             runtime.Initialize();
+            runtime.GetLogSettings(0)->Append(NKikimrServices::EServiceKikimr_MIN, NKikimrServices::EServiceKikimr_MAX,
+                NKikimrServices::EServiceKikimr_Name);
             const auto actor = runtime.Register(new TRunner(std::move(callback)));
-            runtime.Send(new IEventHandle(actor, {}, new TEvents::TEvWakeup));
+            runtime.Send(IEventHandle::Create(actor, {}, NActors::NewEvent<TEvents::TEvWakeup>()));
         }
 
         template<class TKey, class TMemRec>
@@ -117,7 +120,7 @@ namespace NKikimr {
             }
 
             void CheckRankSensors(const TString &db, ui64 rank0, ui64 rank1to16, ui64 rank17plus) const {
-                auto lsm = Ds->HullCtx->VCtx->VDiskCounters->FindSubgroup("subsystem", "lsmhull");
+                auto lsm = Ds->HullCtx->VCtx->VDiskCounters.Regular->FindSubgroup("subsystem", "lsmhull");
                 UNIT_ASSERT(lsm);
                 auto counters = lsm->FindSubgroup("hull_db", db);
                 UNIT_ASSERT(counters);
@@ -1088,6 +1091,7 @@ namespace NKikimr {
                 ui8 PartIdx;
                 bool Huge;
                 ui8 Parts = 1; // from PartIdx on; several huge ones are a record with an outbound array
+                TIngress Ingress = {};
             };
 
             explicit TLevel0Hull(ui32 blobSize = 2 * Chunk)
@@ -1119,8 +1123,10 @@ namespace NKikimr {
                         parts.Set(partIdx);
                     }
                     const ui32 size = TDiskBlob::CalculateBlobSize(GType, id, parts, HeaderMode);
-                    TMemRecLogoBlob memRec(TIngress().ReplaceLocal(GType, parts));
-                    if (r.Huge && r.Parts > 1) {
+                    TMemRecLogoBlob memRec(r.Ingress.ReplaceLocal(GType, parts));
+                    if (!r.Parts) {
+                        memRec.SetNoBlob();
+                    } else if (r.Huge && r.Parts > 1) {
                         ui32 hugeSize = 0;
                         for (ui8 partIdx : parts) {
                             const ui32 partSize = TDiskBlob::CalculateBlobSize(GType, id,
@@ -1154,13 +1160,7 @@ namespace NKikimr {
                 sst->Info.FirstLsn = Lsn + 1;
                 Lsn += records.size();
                 sst->Info.LastLsn = Lsn;
-                // the placeholder ratio TWriter leaves, recalculated against the barriers by the selector
-                auto ratio = MakeIntrusive<NHullComp::TSstRatio>();
-                ratio->IndexItemsTotal = ratio->IndexItemsKeep = sst->Info.Items;
-                ratio->IndexBytesTotal = ratio->IndexBytesKeep = sst->Info.IdxTotalSize;
-                ratio->InplacedDataTotal = ratio->InplacedDataKeep = sst->Info.InplaceDataTotalSize;
-                ratio->HugeDataTotal = ratio->HugeDataKeep = sst->Info.HugeDataTotalSize;
-                sst->StorageRatio.Set(ratio, TInstant::Zero());
+                sst->ResetStorageRatio();
                 return sst;
             }
 
@@ -1473,6 +1473,46 @@ namespace NKikimr {
             }
         }
 
+        // After the huge threshold rises, a rewrite puts the same part inline. It takes half a chunk, so
+        // charging its huge copy too would make the only cross-level merge appear to save nothing.
+        Y_UNIT_TEST(EmergencyCrossLevelCountsDuplicatePartOnce) {
+            TLevel0Hull f;
+            f.PutLevel(1, {{2, 1, 0, true}}, 20);
+            f.PutLevel(0, {{2, 1, 0, false}}, 10);
+
+            TTask task;
+            AssertAction(f.Select(task, 2, true), NHullComp::ActCompactSsts);
+            AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
+            UNIT_ASSERT_VALUES_EQUAL(task.CompactSsts.TargetLevel, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.HugeGarbageBytes, 0u);
+        }
+
+        Y_UNIT_TEST(EmergencyLevel0CountsDuplicatePartsOnce) {
+            TLevel0Hull f(TLevel0Hull::Chunk);
+            f.PutL0({{2, 1, 0, true, 2}}, 10);
+            f.PutL0({{2, 1, 0, false, 3}}, 11);
+
+            TTask task;
+            AssertAction(f.Select(task, 1, true), NHullComp::ActCompactSsts);
+            AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 1u);
+        }
+
+        // The older inline copy of part 0 in Level 0 is outside the merge of levels 1 and 2. That merge
+        // must still budget for reading part 0 from its huge slot alongside inline part 1.
+        Y_UNIT_TEST(EmergencyCrossLevelCountsPartDuplicatedOutsideMerge) {
+            TLevel0Hull f;
+            f.PutL0({{2, 1, 0, false}}, 30);
+            f.PutLevel(1, {{2, 1, 0, true}}, 20);
+            f.PutLevel(0, {{2, 1, 1, false}}, 10);
+
+            TTask task;
+            AssertAction(f.Select(task, 1, true), NHullComp::ActNothing);
+        }
+
         // Huge parts of tablets 100 and 300 on level 1, an inline record of tablet 200 on level 2: the key ranges
         // overlap, but no blob is in both SSTs. Merging them keeps the huge parts in their slots and writes one chunk
         // instead of two.
@@ -1558,6 +1598,96 @@ namespace NKikimr {
             UNIT_ASSERT(f.Contains(deleted, 0, sst));
             UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 0u);
             UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 1u);
+        }
+
+        // A flag-only GC retry crosses a Fresh flush. Either copy can go while the
+        // other survives, but the last DoNotKeep must mask the external Keep.
+        struct TDuplicateDoNotKeep : TLevel0Hull {
+            TRecord Marker{1, 1, 0, false, 0};
+
+            TDuplicateDoNotKeep() {
+                TIngress keep;
+                keep.SetKeep(TIngress::IngressMode(GType), CollectModeKeep);
+                Marker.Ingress.SetKeep(TIngress::IngressMode(GType), CollectModeDoNotKeep);
+                Marker.Ingress.Merge(keep);
+                PutLevel(Hull.LastLevelIdx(), {{1, 1, 0, false, 0, keep}, {2, 1, 0, false}}, 20);
+                const auto ingress = TBarrierIngress::CreateFromRaw(
+                    Hull.Ctx.GetHullCtx()->IngressCache->BarrierIngressValueMask);
+                Hull.Ds->Barriers->PutToFresh(++Lsn, TKeyBarrier(1, 0, 1, 1, false), TMemRecBarrier(1, 1, ingress));
+            }
+
+            void CheckNextSelection(const TTask& task, const TLogoBlobsSstPtr& survivor) {
+                UNIT_ASSERT(survivor->StorageRatio.Get()->CanDeleteSst());
+                RunInActorContext([&] {
+                    using TUtil = THullOpUtil<TKeyLogoBlob, TMemRecLogoBlob>;
+                    auto& slice = Hull.Ds->LogoBlobs->CurSlice;
+                    slice = TUtil::BuildSlice(Hull.Ctx.GetVCtx(), TActivationContext::AsActorContext(),
+                        Hull.Ctx.GetLevelIndexSettings(), slice.Get(), task, false).NewSlice;
+                });
+                // Select again before the periodic ratio refresh.
+                TTask next;
+                AssertAction(Select(next, 0, true), NHullComp::ActNothing);
+                UNIT_ASSERT_VALUES_EQUAL(survivor->StorageRatio.Get()->IndexItemsKeep, 1u);
+            }
+        };
+
+        Y_UNIT_TEST(EmergencyLevel0KeepsLastDoNotKeep) {
+            TDuplicateDoNotKeep f;
+            const auto a = f.PutL0({f.Marker}, 10);
+            const auto b = f.PutL0({f.Marker}, 11);
+            TTask task;
+            AssertAction(f.Select(task, 0, true), NHullComp::ActCompactSsts);
+            AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
+            UNIT_ASSERT(a->StorageRatio.Get()->CanDeleteSst());
+            UNIT_ASSERT(b->StorageRatio.Get()->CanDeleteSst());
+            const auto deleted = f.SstsToDelete(task);
+            UNIT_ASSERT_VALUES_EQUAL(deleted.size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 0u);
+
+            task.CompactSsts.CompactionFinished({}, {}, {}, false);
+            f.CheckNextSelection(task, f.Contains(deleted, 0, a) ? b : a);
+        }
+
+        Y_UNIT_TEST(EmergencyLevel0KeepsLastDoNotKeepAfterSortedSstDeletion) {
+            TDuplicateDoNotKeep f;
+            const auto sorted = f.PutLevel(0, {f.Marker}, 10);
+            const auto survivor = f.PutL0({f.Marker}, 11);
+
+            TTask task;
+            AssertAction(f.Select(task, 0, true), NHullComp::ActDeleteSsts);
+            AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::DelSst);
+            UNIT_ASSERT(f.Contains(f.SstsToDelete(task), 1, sorted));
+            f.CheckNextSelection(task, survivor);
+        }
+
+        Y_UNIT_TEST(EmergencyLevel0KeepsLastDoNotKeepAfterSortedSstRewrite) {
+            TDuplicateDoNotKeep f;
+            const TLevel0Hull::TRecord live{3, 1, 0, false}, huge{3, 2, 0, true};
+            const auto sorted = f.PutLevel(0, {f.Marker, live}, 10);
+            f.PutLevel(0, {huge}, 11);
+            const auto survivor = f.PutL0({f.Marker}, 12);
+
+            // Before emergency mode, pack the two sorted SSTs into one, dropping their duplicate marker.
+            TTask task;
+            AssertAction(f.Select(task, 1, false), NHullComp::ActCompactSsts);
+            UNIT_ASSERT(f.Contains(f.SstsToDelete(task), 1, sorted));
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 1u);
+            auto output = MakeIntrusive<TTask::TOrderedLevelSegments>(f.MakeSst({live, huge}, 13));
+            task.CompactSsts.CompactionFinished(std::move(output), {}, {}, false);
+            f.CheckNextSelection(task, survivor);
+        }
+
+        Y_UNIT_TEST(EmergencyLevel0ReclaimsDisjointSstsWithoutSpace) {
+            TLevel0Hull f;
+            f.PutL0({{1, 1, 0, true}}, 10);
+            f.PutL0({{1, 2, 0, true}}, 11);
+            f.Drop(1);
+
+            TTask task;
+            AssertAction(f.Select(task, 0, true), NHullComp::ActCompactSsts);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 0u);
         }
     }
 

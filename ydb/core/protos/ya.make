@@ -87,6 +87,7 @@ SRCS(
     feature_flags.proto
     filestore_config.proto
     flat_scheme_op.proto
+    generated_column.proto
     analyze_operation.proto
     flat_tx_scheme.proto
     follower_group.proto
@@ -103,6 +104,7 @@ SRCS(
     kafka.proto
     kesus.proto
     key.proto
+    kqp_column_expressions.proto
     kqp_compile_settings.proto
     kqp_tablemetadata.proto
     kqp.proto

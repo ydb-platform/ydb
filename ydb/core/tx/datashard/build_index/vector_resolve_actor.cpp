@@ -452,7 +452,7 @@ private:
     // Level tables are immutable, so the cache is keyed by the level table
     // PathId and the parent cluster id only; the snapshot does not matter.
     bool UseLevelCache() const {
-        return LevelsCache && LevelTablePathId && LevelsCache->MaxBytes() > 0;
+        return LevelsCache && LevelTablePathId && LevelsCache->IsEnabled();
     }
 
     static TString SerializeParentKey(TClusterId parent) {

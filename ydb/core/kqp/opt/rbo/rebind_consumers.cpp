@@ -27,6 +27,8 @@ bool ForwardsInput(IOperator& op, ui32 child, TInfoUnitId id) {
             return true;
         case EOperator::Replicate:
             return CastOperator<TOpReplicate>(op).IsPrimary();
+        case EOperator::Sequencer:
+            return CastOperator<TOpSequencer>(op).GetInputColumns().Unordered().Contains(id);
         case EOperator::Aggregate: {
             const auto& aggregate = CastOperator<TOpAggregate>(op);
             return !aggregate.IsDistinctAll() && aggregate.GetKeyColumns().Unordered().Contains(id);

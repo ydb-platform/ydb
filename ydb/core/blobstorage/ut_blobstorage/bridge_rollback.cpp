@@ -660,7 +660,7 @@ Y_UNIT_TEST_SUITE(BridgeRollback) {
         const auto edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
         const auto relay = std::make_shared<TEvBlobStorage::TExecutionRelay>();
         auto read = [&](ui64 cookie) {
-            auto request = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::LowRead);
+            auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::LowRead);
             request->ExecutionRelay = relay;
             env.Runtime->WrapInActorContext(edge, [&] { SendToBSProxy(edge, groupId, request.release(), cookie); });
         };
@@ -820,7 +820,7 @@ Y_UNIT_TEST_SUITE(BridgeRollback) {
         for (ui64 cookie : {1, 2}) {
             auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
             request->Record.MutableRollbackBridge();
-            env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(1), edge, request.release(), 0, cookie), 1);
+            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), edge, request.release(), 0, cookie), 1);
         }
         auto first = env.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(edge, false);
         UNIT_ASSERT_VALUES_EQUAL(first->Cookie, 1u);
@@ -886,7 +886,7 @@ Y_UNIT_TEST_SUITE(BridgeRollback) {
             const TActorId edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
             auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
             request->Record.MutableQueryBridgeRollbackStatus();
-            env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(1), edge, request.release()), 1);
+            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), edge, request.release()), 1);
             edges.push_back(edge);
             env.Sim(TDuration::MilliSeconds(100));
         }
@@ -962,8 +962,14 @@ Y_UNIT_TEST_SUITE(BridgeRollback) {
             env.StopNode(nodeId);
         }
         env.ConfiguredNodeCount = 9;
-        res = DropPileFromConfig(env, "pile_2");
-        UNIT_ASSERT_EQUAL_C(res.GetStatus(), TResult::OK, res.GetErrorReason());
+        // Surviving nodes may need to rebind before they can report their bridge capabilities.
+        WaitUntil(env, [&] {
+            res = DropPileFromConfig(env, "pile_2");
+            UNIT_ASSERT_C(res.GetStatus() == TResult::OK || (res.GetStatus() == TResult::ERROR &&
+                res.GetErrorReason().StartsWith("Some static nodes did not report their BridgeConfig, "
+                    "they must be running and connected NodeIds#")), res.ShortDebugString());
+            return res.GetStatus() == TResult::OK;
+        }, "pile removed from main config", [&] { return res.ShortDebugString(); });
         env.Sim(TDuration::Seconds(10));
         UNIT_ASSERT_VALUES_EQUAL(GetPileStates(QueryStorageConfig(env)), "pile_1:SYNCHRONIZED");
         UNIT_ASSERT_VALUES_EQUAL(env.Runtime->GetAppDataBridgeConfig().PilesSize(), 2);

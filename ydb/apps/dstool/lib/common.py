@@ -1072,37 +1072,62 @@ def deserialize_fail_domain(s):
     return res
 
 
+PDISK_FILTER_PROPERTIES = ('Type', 'SharedWithOs', 'ReadCentric', 'Kind', 'Location')
+PDISK_FILTER_LEGACY_LOCATION_FIELDS = ('DataCenterNum', 'RoomNum', 'RackNum', 'BodyNum', 'Body')
+
+
+def pdisk_filter_is_supported(pdisk_filter, *, require_type=True):
+    # Mirror the controller: a branch is usable only when every required property is fully understood, no property
+    # repeats and Location uses the current string fields. Only the configured filters require Type.
+    seen = set()
+    for prop in pdisk_filter.Property:
+        known = type(prop)()
+        known.CopyFrom(prop)
+        known.DiscardUnknownFields()  # Recursive, including unknown Location subfields.
+        if known != prop:
+            return False
+        name = prop.WhichOneof('Property')
+        if name not in PDISK_FILTER_PROPERTIES or name in seen:
+            return False
+        seen.add(name)
+        if name == 'Type' and prop.Type not in EPDiskType.values():
+            return False  # A device type from a newer version; proto3 keeps it in the field, not in unknown fields.
+        if name == 'Location' and any(prop.Location.HasField(field) for field in PDISK_FILTER_LEGACY_LOCATION_FIELDS):
+            return False
+    return not require_type or 'Type' in seen
+
+
 def pdisk_matches_storage_pool(pdisk, sp, location=None):
     if pdisk.BoxId != sp.BoxId:
         return False
 
-    for pdisk_filter in sp.PDiskFilter:
+    def matches(pdisk_filter, *, require_type):
+        if not pdisk_filter_is_supported(pdisk_filter, require_type=require_type):
+            return False
         for prop in pdisk_filter.Property:
             if prop.HasField('Type'):
                 if prop.Type != pdisk.Type:
-                    break
+                    return False
             elif prop.HasField('SharedWithOs'):
                 if prop.SharedWithOs != convert_tristate_bool(pdisk.SharedWithOs):
-                    break
+                    return False
             elif prop.HasField('ReadCentric'):
                 if prop.ReadCentric != convert_tristate_bool(pdisk.ReadCentric):
-                    break
+                    return False
             elif prop.HasField('Kind'):
                 if prop.Kind != pdisk.Kind:
-                    break
+                    return False
             elif prop.HasField('Location'):
-                if location is None or not all(
-                    location.HasField(field.name) and getattr(location, field.name) == value
+                if not all(
+                    location is not None and location.HasField(field.name) and getattr(location, field.name) == value
                     for field, value in prop.Location.ListFields()
                 ):
-                    break
-            else:
-                print('ERROR: unknown property in StoragePool filter', file=sys.stderr)
-                sys.exit(1)
-        else:
-            return True
+                    return False
+        return True
 
-    return False
+    if not any(matches(f, require_type=True) for f in sp.PDiskFilter):
+        return False
+    return all(any(matches(f, require_type=False) for f in group.Filters) for group in sp.AdditionalPDiskFilters)
 
 
 def select_groups(base_config, group_ids=None):

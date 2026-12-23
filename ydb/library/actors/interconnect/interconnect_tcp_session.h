@@ -516,6 +516,7 @@ namespace NActors {
         void CloseInputSession() override;
         ERdmaState GetRdmaState() const override;
         bool SupportsContinuation() const override { return true; }
+        EInterconnectSessionVersion GetSessionVersion() const override { return EInterconnectSessionVersion::V1; }
 
         static TEvTerminate* NewEvTerminate(TDisconnectReason reason) {
             return new TEvTerminate(std::move(reason));

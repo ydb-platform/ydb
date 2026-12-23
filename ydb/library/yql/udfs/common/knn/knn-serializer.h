@@ -85,8 +85,13 @@ public:
                 return TKnnVectorSerializer<i8, float>::Deserialize(valueBuilder, str);
             case EFormat::Uint8Vector:
                 return TKnnVectorSerializer<ui8, float>::Deserialize(valueBuilder, str);
-            case EFormat::BitVector:
+            case EFormat::BitVector: {
+                size_t count = 0;
+                if (!NKnnVectorSerialization::TryGetBitElementCount(str, count)) {
+                    return {};
+                }
                 return TKnnVectorSerializer<bool, float>::Deserialize(valueBuilder, str);
+            }
             default:
                 return {};
         }

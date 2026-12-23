@@ -70,7 +70,7 @@ namespace {
             const TActorId queueActorId = PutQueueIds[subgroupNodeId];
             auto edge = Runtime.AllocateEdgeActor(queueActorId.NodeId(), __FILE__, __LINE__);
             const TLogoBlobID putId(blobId, partIdx + 1);
-            Runtime.Send(new IEventHandle(queueActorId, edge, new TEvBlobStorage::TEvVPut(putId, Parts[partIdx],
+            Runtime.Send(IEventHandle::Create(queueActorId, edge, new TEvBlobStorage::TEvVPut(putId, Parts[partIdx],
                 VDiskIds[subgroupNodeId], false, nullptr, TInstant::Max(),
                 NKikimrBlobStorage::EPutHandleClass::TabletLog, false)), queueActorId.NodeId());
             auto res = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVPutResult>(edge);
@@ -106,16 +106,16 @@ namespace {
             };
             Y_DEFER { Runtime.FilterFunction = {}; };
 
-            auto* put1 = new TEvBlobStorage::TEvPut(blobId1, data1, TInstant::Max(),
+            auto* put1 = NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId1, data1, TInstant::Max(),
                 NKikimrBlobStorage::TabletLog, TEvBlobStorage::TEvPut::TacticDefault);
 
             TString data2 = FastGenDataForLZ4(blobId2.BlobSize(), 1 /*seed*/);
-            auto* put2 = new TEvBlobStorage::TEvPut(blobId2, data2, TInstant::Max(),
+            auto* put2 = NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId2, data2, TInstant::Max(),
                 NKikimrBlobStorage::TabletLog, TEvBlobStorage::TEvPut::TacticDefault);
 
             auto edge = Runtime.AllocateEdgeActor(DSProxyId.NodeId(), __FILE__, __LINE__);
-            Runtime.Send(new IEventHandle(DSProxyId, edge, put1), DSProxyId.NodeId());
-            Runtime.Send(new IEventHandle(DSProxyId, edge, put2), DSProxyId.NodeId());
+            Runtime.Send(IEventHandle::Create(DSProxyId, edge, put1), DSProxyId.NodeId());
+            Runtime.Send(IEventHandle::Create(DSProxyId, edge, put2), DSProxyId.NodeId());
 
             for (size_t i = 0; i < 2; ++i) {
                 auto res = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
@@ -143,7 +143,7 @@ namespace {
 
             const ui32 serviceNodeId = ServiceIds[TestSubgroupNodeId].NodeId();
             TActorId edge = Runtime.AllocateEdgeActor(serviceNodeId, __FILE__, __LINE__);
-            Runtime.Send(new IEventHandle(NConsole::MakeConfigsDispatcherID(serviceNodeId), edge, ev.release()),
+            Runtime.Send(IEventHandle::Create(NConsole::MakeConfigsDispatcherID(serviceNodeId), edge, ev.release()),
                 serviceNodeId);
             Env.WaitForEdgeActorEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(edge);
         }
@@ -162,7 +162,7 @@ namespace {
                 type.SetMinHugeBlobSizeInBytes(hugeBlobSize);
                 const ui32 serviceNodeId = serviceId.NodeId();
                 TActorId edge = Runtime.AllocateEdgeActor(serviceNodeId, __FILE__, __LINE__);
-                Runtime.Send(new IEventHandle(NConsole::MakeConfigsDispatcherID(serviceNodeId), edge, ev.release()),
+                Runtime.Send(IEventHandle::Create(NConsole::MakeConfigsDispatcherID(serviceNodeId), edge, ev.release()),
                     serviceNodeId);
                 Env.WaitForEdgeActorEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(edge);
             }
@@ -174,7 +174,7 @@ namespace {
             const TActorId serviceId = ServiceIds[TestSubgroupNodeId];
             const ui32 serviceNodeId = serviceId.NodeId();
             TActorId edge = Runtime.AllocateEdgeActor(serviceNodeId, __FILE__, __LINE__);
-            Runtime.Send(new IEventHandle(serviceId, edge, TEvCompactVDisk::Create(EHullDbType::LogoBlobs,
+            Runtime.Send(IEventHandle::Create(serviceId, edge, TEvCompactVDisk::Create(EHullDbType::LogoBlobs,
                 TEvCompactVDisk::EMode::FRESH_ONLY)), serviceNodeId);
             Env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(edge);
         }
@@ -185,7 +185,7 @@ namespace {
             const TActorId serviceId = ServiceIds[TestSubgroupNodeId];
             const ui32 serviceNodeId = serviceId.NodeId();
             TActorId edge = Runtime.AllocateEdgeActor(serviceNodeId, __FILE__, __LINE__);
-            Runtime.Send(new IEventHandle(serviceId, edge, TEvCompactVDisk::Create(EHullDbType::LogoBlobs,
+            Runtime.Send(IEventHandle::Create(serviceId, edge, TEvCompactVDisk::Create(EHullDbType::LogoBlobs,
                 TEvCompactVDisk::EMode::FULL)), serviceNodeId);
             Env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(edge);
        }
@@ -228,7 +228,7 @@ namespace {
             const TActorId queueId = GetQueueIds[TestSubgroupNodeId];
             const ui32 queueNodeId = queueId.NodeId();
             auto edge = Runtime.AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
-            Runtime.Send(new IEventHandle(queueId, edge, getQuery.release()), queueNodeId);
+            Runtime.Send(IEventHandle::Create(queueId, edge, getQuery.release()), queueNodeId);
             auto res = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge);
             auto& record = res->Get()->Record;
 
@@ -305,7 +305,7 @@ namespace {
             Cerr << "hard barrier for tablet " << tabletId << Endl;
             const TActorId queueActorId = PutQueueIds[TestSubgroupNodeId];
             auto edge = Runtime.AllocateEdgeActor(queueActorId.NodeId(), __FILE__, __LINE__);
-            Runtime.Send(new IEventHandle(queueActorId, edge, new TEvBlobStorage::TEvVCollectGarbage(tabletId, 1, 1, 0,
+            Runtime.Send(IEventHandle::Create(queueActorId, edge, new TEvBlobStorage::TEvVCollectGarbage(tabletId, 1, 1, 0,
                 true, 1, collectStep, true, nullptr, nullptr, VDiskIds[TestSubgroupNodeId], TInstant::Max())),
                 queueActorId.NodeId());
             auto res = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVCollectGarbageResult>(edge);
@@ -332,7 +332,7 @@ namespace {
             const TActorId edge = Runtime.AllocateEdgeActor(serviceId.NodeId(), __FILE__, __LINE__);
             auto request = std::make_unique<TEvGetVDiskSpaceReportRequest>();
             request->Record.SetForceRecalculation(true);
-            Runtime.Send(new IEventHandle(serviceId, edge, request.release()), serviceId.NodeId());
+            Runtime.Send(IEventHandle::Create(serviceId, edge, request.release()), serviceId.NodeId());
             const auto res = Env.WaitForEdgeActorEvent<TEvGetVDiskSpaceReportResponse>(edge);
             const auto& record = res->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::EReplyStatus_Name(NKikimrProto::OK));
@@ -345,6 +345,42 @@ namespace {
             }
             Cerr << "huge slots total# " << total << " unreferenced# " << unreferenced << Endl;
             return {total, unreferenced};
+        }
+
+        void RunHugeToInlineRewrite() {
+            SwitchHugeBlobSize(true);
+            Put(TestSubgroupNodeId, 0);
+            // Put the old SST below the partially sorted levels so an opportunistic merge of
+            // adjacent levels cannot reclaim the slot before we check the targeted compaction.
+            CompactLevels();
+
+            const TActorId service = ServiceIds[TestSubgroupNodeId];
+            using TLayout = TEvBlobStorage::TEvCaptureVDiskLayoutResult;
+            const auto layout = Env.SyncQuery<TLayout, TEvBlobStorage::TEvCaptureVDiskLayout>(service);
+            THashSet<ui64> tables;
+            for (const auto& item : layout->Layout) {
+                if (item.RecordType == TLayout::ERecordType::HugeBlob && item.BlobId == BlobId) {
+                    tables.insert(item.SstId);
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(tables.size(), 1u);
+            UNIT_ASSERT(!tables.contains(0));
+            UNIT_ASSERT_EQUAL(GetHugeSlots(), std::make_pair(ui64(1), ui64(0)));
+
+            // Defrag rewrites the part at the new threshold and requests compaction of just the
+            // SST referencing the old slot. The request flushes the rewrite into a separate SST.
+            SwitchHugeBlobSize(false);
+            Put(TestSubgroupNodeId, 0);
+            Env.SyncQueryFactory<TEvCompactVDiskResult>(service, [&] {
+                return std::unique_ptr<TEvCompactVDisk>(TEvCompactVDisk::Create(EHullDbType::LogoBlobs, tables));
+            });
+            CheckPartsInPlace(1, 2);
+            UNIT_ASSERT_EQUAL(GetHugeSlots(), std::make_pair(ui64(0), ui64(0)));
+
+            Env.RestartNode(service.NodeId());
+            Env.Sim(TDuration::Seconds(30));
+            Env.CheckBlob(service, VDiskIds[TestSubgroupNodeId], TLogoBlobID(BlobId, 1), Parts[0].ConvertToString());
+            UNIT_ASSERT_EQUAL(GetHugeSlots(), std::make_pair(ui64(0), ui64(0)));
         }
 
         // A table was dropped while its VDisk was short of space: blob G of the dropped tablet is collected, but its
@@ -416,6 +452,11 @@ Y_UNIT_TEST_SUITE(HugeBlobOnlineSizeChange) {
     Y_UNIT_TEST(Compaction5) { THugeBlobTest::CompactionTest(5); }
     Y_UNIT_TEST(Compaction6) { THugeBlobTest::CompactionTest(6); }
     Y_UNIT_TEST(Compaction7) { THugeBlobTest::CompactionTest(7); }
+
+    Y_UNIT_TEST(HugeToInlineRewriteReleasesOldSlot) {
+        THugeBlobTest test = THugeBlobTest::CreateHugeBlobTest();
+        test.RunHugeToInlineRewrite();
+    }
 
     Y_UNIT_TEST(EmergencyLevel0RunPlanned) {
         THugeBlobTest test = THugeBlobTest::CreateHugeBlobTest(true);

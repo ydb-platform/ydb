@@ -131,7 +131,7 @@ struct TPhysicalOpProps {
     std::optional<bool> UseBlockHashJoin;
     std::optional<double> Cost;
 
-    // CBO decision for this join's input edges.
+    // CBO chooses the input shuffles. The cast stage finalizes them before stage assignment.
     // std::nullopt means there was no explicit decision.
     // Empty vector means shuffle is eliminated.
     std::optional<TOrderedIUs<>> LeftShuffleBy;
@@ -627,6 +627,7 @@ public:
         const TStructExprType* PointsItemType = nullptr;
         TVector<TString> Columns;           // physical key columns pinned by the points
         TMaybe<size_t> ExpectedMaxPoints;   // Predicted from the read predicate while the points are not built
+        TMaybe<double> Selectivity;         // Share of the table's rows under the prefix, when the read is chosen by cost
         std::shared_ptr<TLazyPoints> Lazy;  // Shared by copies of the prefix, so the points are built once
         TExprNode::TPtr Predicate;          // The predicate the lazy points are built from
 
@@ -688,6 +689,14 @@ public:
 
     const TUnorderedIUs& GetColumns() const Y_LIFETIME_BOUND { return Columns_; }
     TUnorderedIUs& GetColumns() Y_LIFETIME_BOUND { return Columns_; }
+    // OriginalPredicate keeps range keys available for lookup rewrites. Once the range is final,
+    // a row source only returns columns used by the remaining plan. Diagnostic plans may lack liveness.
+    const TUnorderedIUs& GetSourceColumns() const Y_LIFETIME_BOUND {
+        if (StorageType == NYql::EStorageType::RowStorage && HasRanges() && Props.Analysis.LiveOut) {
+            return *Props.Analysis.LiveOut;
+        }
+        return Columns_;
+    }
     // Columns needed by embedded programs, independently of consumer liveness.
     // Inspect the OLAP program; never rewrite it as part of column pruning.
     TUnorderedIUs GetRequiredColumns(TExprContext& ctx) const;
@@ -702,7 +711,7 @@ public:
     bool PruneOutputs(const TUnorderedIUs& liveOut, TExprContext& ctx) override;
     // Names are resolved from the current registry only for presentation.
     TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
-    virtual TString GetExplainName() const override { return RangeInfo.has_value() ? "TableRangeScan" : "TableFullScan"; }
+    virtual TString GetExplainName() const override { return HasRanges() ? "TableRangeScan" : "TableFullScan"; }
     NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
 
     virtual void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;
@@ -710,6 +719,10 @@ public:
     NYql::EStorageType GetTableStorageType() const;
 
     TExprNode::TPtr GetRanges() const { return RangeInfo ? RangeInfo->ComputeNode : nullptr; }
+    // RangeInfo with no range carries only point prefixes for a lookup join: the read itself is a full scan.
+    bool HasRanges() const {
+        return RangeInfo && (RangeInfo->ComputeNode || RangeInfo->LiteralRange || RangeInfo->ExpectedMaxRanges);
+    }
     TExprNode::TPtr GetLiteralRange() const { return RangeInfo ? RangeInfo->LiteralRange : nullptr; }
     TExprNode::TPtr GetTable() const { return TableCallable; }
 
@@ -1141,6 +1154,9 @@ public:
 
     bool IsMarkJoin() const { return MarkOutput.has_value(); }
 
+    // Effective keys for a physical input. An empty list means no shuffle.
+    TOrderedIUs<> GetInputShuffle(ui32 inputIndex) const;
+
     // The join keys, then the mark keys: the key order of the physical join.
     TJoinIUs::TPairs GetAllKeys() const;
 
@@ -1316,6 +1332,9 @@ public:
     TString GetExplainName() const override { return IsTopSort() ? "TopSort" : "Sort"; }
 
     std::optional<TExpression> LimitCond;
+    // The input yields the rows in the sort order within each task (an ordered index lookup stream). Once a merge
+    // connection orders the tasks, each task only has to apply the limit.
+    bool InputOrdered = false;
 
 protected:
     TIntrusivePtr<IOperator> CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const override;
@@ -1328,6 +1347,8 @@ private:
 enum class ELookupStrategy : ui32 {
     LookupRows,
     LookupJoinRows,
+    // Bind the list of distinct keys from an earlier transaction before looking up rows.
+    LookupRowsWithMaterializedKeys,
 };
 
 class TOpTableLookup: public IUnaryOperator {
@@ -1341,6 +1362,7 @@ public:
         TVector<TString> Columns; // Storage fields of the points tuple.
         TLookupKeys Equalities;
         TMaybe<size_t> ExpectedMaxPoints;
+        TMaybe<double> Selectivity; // Share of the table's rows under the prefix
     };
 
     TOpTableLookup(TIntrusivePtr<IOperator> input, TPositionHandle pos, const TExprNode::TPtr& table,
@@ -1425,6 +1447,7 @@ public:
 
     TString JoinKind;
     TJoinIUs JoinKeys;
+    const IOperator* SatisfiesTopSort = nullptr;
 };
 
 /***

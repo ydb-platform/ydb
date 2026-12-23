@@ -38,7 +38,7 @@ IUnversionedRowBatchPtr TRowBatchReader::Read(const TRowBatchReadOptions& option
 
     StoredRows_.clear();
 
-    if (!ReadyEvent_.IsSet() || !ReadyEvent_.GetOrCrash().IsOK()) {
+    if (!ReadyEvent_.IsSetOK()) {
         return CreateEmptyUnversionedRowBatch();
     }
 
@@ -52,8 +52,7 @@ IUnversionedRowBatchPtr TRowBatchReader::Read(const TRowBatchReadOptions& option
     i64 dataWeight = 0;
 
     while (RowsFuture_ &&
-        RowsFuture_.IsSet() &&
-        RowsFuture_.GetOrCrash().IsOK() &&
+        RowsFuture_.IsSetOK() &&
         !Finished_ &&
         std::ssize(rows) < options.MaxRowsPerRead &&
         dataWeight < options.MaxDataWeightPerRead)

@@ -1,6 +1,7 @@
 #include "common/workload_service_ut_common.h"
 
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
+#include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/datashard/datashard.h>
@@ -9,6 +10,10 @@
 #include <ydb/services/workload_manager/actors/actors.h>
 #include <ydb/services/workload_manager/gateway.h>
 #include <ydb/services/workload_manager/tables/table_queries.h>
+
+#include <yql/essentials/public/udf/udf_data_type.h>
+
+#include <limits>
 
 namespace NKikimr::NWorkloadManager {
 namespace {
@@ -85,6 +90,19 @@ public:
 
     void CreatePool(const TString& settings = "CONCURRENT_QUERY_LIMIT=1, QUEUE_SIZE=1") {
         Ddl(TStringBuilder() << "CREATE RESOURCE POOL uploads WITH (" << settings << ")");
+    }
+
+    void CreatePoolWithDeadline() {
+        // QueryCancelAfter is an internal pool setting, unavailable through DDL.
+        NResourcePool::TPoolSettings settings;
+        settings.ConcurrentQueryLimit = 1;
+        settings.QueueSize = 1;
+        settings.QueryCancelAfter = TDuration::Seconds(10);
+        auto edge = Runtime().AllocateEdgeActor();
+        Runtime().Register(CreatePoolCreatorActor(edge, "/Root", "uploads", settings, nullptr, {}));
+        auto created = Runtime().GrabEdgeEvent<TEvPrivate::TEvCreatePoolResponse>(edge, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(created);
+        UNIT_ASSERT_VALUES_EQUAL_C(created->Get()->Status, Ydb::StatusIds::SUCCESS, created->Get()->Issues.ToOneLineString());
     }
 
     Ydb::Table::BulkUpsertRequest Request(const TString& poolId = "uploads") const {
@@ -248,6 +266,97 @@ struct THeldUpload {
 }   // namespace
 
 Y_UNIT_TEST_SUITE(BulkUpsertWorkloadManager) {
+    Y_UNIT_TEST(ShouldRejectDateOverflowBeforeShardWrite) {
+        TUploadFixture f(false);
+        f.Ddl("ALTER TABLE `/Root/uploads` ADD COLUMN d Date");
+        f.CreatePool();
+
+        auto request = f.Request();
+        auto* rows = request.mutable_rows();
+        auto* dateMember = rows->mutable_type()->mutable_list_type()->mutable_item()->mutable_struct_type()->add_members();
+        dateMember->set_name("d");
+        dateMember->mutable_type()->set_type_id(Ydb::Type::DATE);
+        auto* date = rows->mutable_value()->mutable_items(0)->add_items();
+
+        date->set_uint32_value(std::numeric_limits<ui16>::max() + 1);
+        f.Expect(f.Upload(request), Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT(f.Writes.empty());
+        f.WaitPool(0, 0);
+
+        date->set_uint32_value(NYql::NUdf::MAX_DATE - 1);
+        f.Expect(f.Upload(request));
+        date->set_uint32_value(NYql::NUdf::MAX_DATE);
+        f.Expect(f.Upload(request), Ydb::StatusIds::BAD_REQUEST);
+        date->set_uint32_value(std::numeric_limits<ui16>::min());
+        f.Expect(f.Upload(std::move(request)));
+        f.ExpectShardPool("uploads");
+    }
+
+    Y_UNIT_TEST(ShouldRejectSmallIntegerOverflowBeforeShardWrite) {
+        TUploadFixture f(false);
+        f.Ddl("ALTER TABLE `/Root/uploads` ADD COLUMN i8 Int8");
+        f.Ddl("ALTER TABLE `/Root/uploads` ADD COLUMN u8 Uint8");
+        f.Ddl("ALTER TABLE `/Root/uploads` ADD COLUMN i16 Int16");
+        f.Ddl("ALTER TABLE `/Root/uploads` ADD COLUMN u16 Uint16");
+        f.CreatePool();
+
+        auto request = f.Request();
+        auto* rows = request.mutable_rows();
+        auto* structType = rows->mutable_type()->mutable_list_type()->mutable_item()->mutable_struct_type();
+        auto* i8Member = structType->add_members();
+        i8Member->set_name("i8");
+        i8Member->mutable_type()->set_type_id(Ydb::Type::INT8);
+        auto* u8Member = structType->add_members();
+        u8Member->set_name("u8");
+        u8Member->mutable_type()->set_type_id(Ydb::Type::UINT8);
+        auto* i16Member = structType->add_members();
+        i16Member->set_name("i16");
+        i16Member->mutable_type()->set_type_id(Ydb::Type::INT16);
+        auto* u16Member = structType->add_members();
+        u16Member->set_name("u16");
+        u16Member->mutable_type()->set_type_id(Ydb::Type::UINT16);
+        auto* values = rows->mutable_value()->mutable_items(0);
+        auto* i8Value = values->add_items();
+        auto* u8Value = values->add_items();
+        auto* i16Value = values->add_items();
+        auto* u16Value = values->add_items();
+        i8Value->set_int32_value(0);
+        u8Value->set_uint32_value(0);
+        i16Value->set_int32_value(0);
+        u16Value->set_uint32_value(0);
+
+        i8Value->set_int32_value(std::numeric_limits<i8>::max() + 1);
+        f.Expect(f.Upload(request), Ydb::StatusIds::BAD_REQUEST);
+        i8Value->set_int32_value(std::numeric_limits<i8>::min() - 1);
+        f.Expect(f.Upload(request), Ydb::StatusIds::BAD_REQUEST);
+        i8Value->set_int32_value(0);
+
+        u8Value->set_uint32_value(std::numeric_limits<ui8>::max() + 1);
+        f.Expect(f.Upload(request), Ydb::StatusIds::BAD_REQUEST);
+        u8Value->set_uint32_value(0);
+
+        i16Value->set_int32_value(std::numeric_limits<i16>::max() + 1);
+        f.Expect(f.Upload(request), Ydb::StatusIds::BAD_REQUEST);
+        i16Value->set_int32_value(std::numeric_limits<i16>::min() - 1);
+        f.Expect(f.Upload(request), Ydb::StatusIds::BAD_REQUEST);
+        i16Value->set_int32_value(0);
+
+        u16Value->set_uint32_value(std::numeric_limits<ui16>::max() + 1);
+        f.Expect(f.Upload(request), Ydb::StatusIds::BAD_REQUEST);
+        u16Value->set_uint32_value(0);
+        UNIT_ASSERT(f.Writes.empty());
+
+        i8Value->set_int32_value(std::numeric_limits<i8>::max());
+        u8Value->set_uint32_value(std::numeric_limits<ui8>::max());
+        i16Value->set_int32_value(std::numeric_limits<i16>::max());
+        u16Value->set_uint32_value(std::numeric_limits<ui16>::max());
+        f.Expect(f.Upload(request));
+
+        i8Value->set_int32_value(std::numeric_limits<i8>::min());
+        i16Value->set_int32_value(std::numeric_limits<i16>::min());
+        f.Expect(f.Upload(request));
+    }
+
     Y_UNIT_TEST_TWIN(ShouldBypassWithoutPool, Column) {
         TUploadFixture f(Column);
         f.Expect(f.Upload(f.Request("")));
@@ -305,18 +414,23 @@ Y_UNIT_TEST_SUITE(BulkUpsertWorkloadManager) {
         f.WaitPool(0, 0);
     }
 
+    Y_UNIT_TEST_TWIN(ShouldSkipKqpCancellationForAdmittedUploadOnPoolDeadline, Column) {
+        TUploadFixture f(Column);
+        f.CreatePoolWithDeadline();
+        THeldUpload hold(f);
+        NActors::TBlockEvents<NKqp::TEvKqp::TEvCancelQueryRequest> cancellations(f.Runtime(), [&](const auto& ev) {
+            return ev->Get()->Record.GetRequest().GetSessionId() == f.Sessions.front();
+        });
+
+        f.WaitPool(0, 0);
+        UNIT_ASSERT(!hold.First.HasValue());
+        hold.Release();
+        UNIT_ASSERT(cancellations.empty());
+    }
+
     Y_UNIT_TEST_TWIN(ShouldCancelQueuedUploadOnPoolDeadline, Column) {
         TUploadFixture f(Column);
-        // QueryCancelAfter is an internal pool setting, unavailable through DDL.
-        NResourcePool::TPoolSettings settings;
-        settings.ConcurrentQueryLimit = 1;
-        settings.QueueSize = 1;
-        settings.QueryCancelAfter = TDuration::Seconds(10);
-        auto edge = f.Runtime().AllocateEdgeActor();
-        f.Runtime().Register(CreatePoolCreatorActor(edge, "/Root", "uploads", settings, nullptr, {}));
-        auto created = f.Runtime().GrabEdgeEvent<TEvPrivate::TEvCreatePoolResponse>(edge, FUTURE_WAIT_TIMEOUT);
-        UNIT_ASSERT(created);
-        UNIT_ASSERT_VALUES_EQUAL_C(created->Get()->Status, Ydb::StatusIds::SUCCESS, created->Get()->Issues.ToOneLineString());
+        f.CreatePoolWithDeadline();
         THeldUpload hold(f);
         // Keep the older request occupying its slot until the queued request's own deadline.
         NActors::TBlockEvents<TEvPrivate::TEvCancelRequest> firstDeadline(f.Runtime(), [&](const auto& ev) {

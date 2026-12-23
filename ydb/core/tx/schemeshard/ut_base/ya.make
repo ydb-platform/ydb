@@ -33,7 +33,10 @@ SRCS(
     ut_commit_redo_limit.cpp
     ut_database_schema_version.cpp
     ut_db_ref_map.cpp
+    ut_copy_table_proposals.cpp
+    ut_split_merge_proposals.cpp
     ut_table_describe_parts.cpp
+    ut_table_description.cpp
 )
 
 END()

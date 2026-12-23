@@ -1,6 +1,7 @@
 #pragma once
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_util_devicemode.h>
 #include <ydb/core/driver_lib/federated_query/federated_query.h>
+#include <ydb/core/driver_lib/service_initializer/factory.h>
 #include <ydb/core/mon/mon.h>
 #include <ydb/core/tx/datashard/export_iface.h>
 #include <ydb/core/tx/replication/service/transfer_writer_factory.h>
@@ -11,7 +12,6 @@
 #include <ydb/core/base/grpc_service_factory.h>
 
 #include <ydb/core/ymq/actor/auth_factory.h>
-#include <ydb/core/http_proxy/auth_factory.h>
 
 #include <ydb/library/folder_service/folder_service.h>
 #include <ydb/library/folder_service/proto/config.pb.h>
@@ -25,6 +25,8 @@
 
 #include <ydb/library/actors/wilson/wilson_uploader.h>
 
+#include <util/generic/vector.h>
+
 #include <functional>
 #include <unordered_map>
 #include <unordered_set>
@@ -35,6 +37,10 @@ namespace NKikimr::NKqp {
 } // namespace NKikimr::NKqp
 
 namespace NKikimr {
+
+namespace NHttpProxy {
+class IAuthFactory;
+}
 
 namespace NSysView {
     class ISystemViewScanFactory;
@@ -65,6 +71,11 @@ struct TModuleFactories {
     IActor*(*CreateTokenManager)(const TTokenManagerSettings&);
 
     std::shared_ptr<const IFederatedQueryGrpcServicesFactory> FederatedQueryGrpcServicesFactory;
+
+    // Initializers are created after the runner configuration is available.
+    // An empty list temporarily selects the legacy defaults for existing entry points.
+    TVector<TAppDataInitializersFactory> AppDataInitializerFactories;
+    TVector<TServiceInitializersFactory> ServiceInitializerFactories;
 
     // Factory for grpc services
     TGrpcServiceFactory GrpcServiceFactory;

@@ -27,7 +27,7 @@ static constexpr size_t BatchFirstTwoFieldsSize = 12;
 static constexpr size_t KafkaMagic = 2;
 
 NPersQueueCommon::ECodec KafkaBatchCodec() {
-    return static_cast<NPersQueueCommon::ECodec>(static_cast<int>(Ydb::Topic::CODEC_KAFKA_BATCH) - 1);
+    return static_cast<NPersQueueCommon::ECodec>(static_cast<int>(Ydb::Topic::CODEC_BATCH_KAFKA) - 1);
 }
 
 void FillRecordFromDataChunk(TKafkaRecord& record, const NKikimrPQClient::TDataChunk& dataChunk) {
@@ -71,7 +71,7 @@ void TKafkaFetchActor::SendFetchRequests(const TActorContext& ctx) {
             .MaxWaitTimeMs = FetchRequestData->MaxWaitMs <= 0 ? 0u : FetchRequestData->MaxWaitMs,
             .TotalMaxBytes = FetchRequestData->MaxBytes <= 0 ? 8_MB : FetchRequestData->MaxBytes,
             .RuPerRequest = ruPerRequest,
-            .CanReadBatches = true,
+            .SupportedBatchCodecs = {Ydb::Topic::CODEC_BATCH_KAFKA},
             .RequestId = 0,
             .RlCtx = Context->RlContext,
             .UserToken = Context->Token.UserToken

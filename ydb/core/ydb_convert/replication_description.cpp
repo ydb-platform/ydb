@@ -127,6 +127,9 @@ void ConvertStats(
     if (from.GetStandBy().HasInitialScanProgress()) {
         to.mutable_running()->mutable_stats()->set_initial_scan_progress(from.GetStandBy().GetInitialScanProgress());
     }
+    if (from.GetStandBy().IssuesSize()) {
+        *to.mutable_running()->mutable_issues() = from.GetStandBy().GetIssues();
+    }
 }
 
 void ConvertStats(
@@ -201,7 +204,6 @@ void ConvertSchemaSync(
         auto& item = *to.add_objects();
         item.set_source_path(object.GetSrcPath());
         item.set_destination_path(object.GetDstPath());
-        item.set_kind(TObject::KIND_TABLE); // the catalog follows row tables only
         switch (object.GetState()) {
         case NKikimrReplication::TSchemaSyncState::OBJECT_STATE_PENDING:
             item.set_state(TObject::STATE_PENDING);
@@ -219,12 +221,26 @@ void ConvertSchemaSync(
             item.set_state(TObject::STATE_UNSPECIFIED);
             break;
         }
+        // An older controller sends no kind: every object it reports is a table.
+        switch (object.HasKind() ? object.GetKind() : NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TABLE) {
+        case NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TABLE:
+            item.set_kind(TObject::KIND_TABLE);
+            break;
+        case NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TOPIC:
+            item.set_kind(TObject::KIND_TOPIC);
+            break;
+        default:
+            item.set_kind(TObject::KIND_UNSPECIFIED);
+            break;
+        }
         if (object.GetIssue()) {
             AddIssue(object.GetIssue(), *item.mutable_issues());
         }
     }
-    for (const auto& path : from.GetNotReplicated()) {
-        to.add_not_replicated(path);
+    for (const auto& skipped : from.GetNotReplicatedObjects()) {
+        auto& item = *to.add_not_replicated_objects();
+        item.set_source_path(skipped.GetSrcPath());
+        item.set_reason(skipped.GetReason());
     }
 }
 

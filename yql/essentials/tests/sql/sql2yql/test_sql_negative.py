@@ -5,7 +5,7 @@ from yql_utils import get_supported_providers, get_param, is_xsqlfail, get_langv
 
 from test_utils import pytest_generate_tests_for_run, get_config, SQLRUN_PATH, SQL_FLAGS, get_case_file
 
-DEFAULT_LANG_VER = '2025.01'
+DEFAULT_LANG_VER = '2026.01'
 DATA_PATH = yatest.common.source_path('yql/essentials/tests/sql/suites')
 
 

@@ -30,6 +30,7 @@ SRCS(
     execution_unit_kind.h
     export_iface.h
     key_conflicts.h
+    lock_change_records_backlog.cpp
     multi_txids.h
     operation.h
     progress_queue.h

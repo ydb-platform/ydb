@@ -28,6 +28,7 @@ YQL_LAST_ABI_VERSION()
 
 SRCS(
     datashard_ut_replication.cpp
+    lock_change_records_backlog_ut.cpp
 )
 
 END()

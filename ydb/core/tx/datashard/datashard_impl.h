@@ -26,6 +26,7 @@
 #include "hnsw_index/hnsw_memory_tracker.h"
 #include "hnsw/cache/cache.h"
 #include "incr_restore_scan.h"
+#include "lock_change_records_backlog.h"
 #include "datashard_tli.h"
 #include "multi_txids.h"
 #include "progress_queue.h"
@@ -2537,6 +2538,15 @@ public:
     void PersistChangeRecord(NIceDb::TNiceDb& db, const TChangeRecord& record);
     bool HasLockChangeRecords(ui64 lockId) const;
     void CommitLockChangeRecords(NIceDb::TNiceDb& db, ui64 lockId, ui64 group, const TRowVersion& rowVersion, TVector<IDataShardChangeCollector::TChange>& collected);
+    void CommitLockChangeRecordsByPages(
+        NIceDb::TNiceDb& db,
+        ui64 lockId,
+        ui64 group,
+        const TRowVersion& rowVersion,
+        TVector<IDataShardChangeCollector::TChange>& firstPage);
+    TVector<IDataShardChangeCollector::TChange> LoadChangeRecordsFromBacklog();
+    void ClearLockChangeRecordsBacklog();
+    bool CheckLockChangeRecordsBacklogOverflow() const;
     void MoveChangeRecord(NIceDb::TNiceDb& db, ui64 order, const TPathId& pathId);
     void MoveChangeRecord(NIceDb::TNiceDb& db, ui64 lockId, ui64 lockOffset, const TPathId& pathId);
     void RemoveChangeRecord(NIceDb::TNiceDb& db, ui64 order);
@@ -2545,6 +2555,7 @@ public:
     ui32 GetFreeChangeQueueCapacity(ui64 cookie) const;
     ui64 ReserveChangeQueueCapacity(ui32 capacity);
     void UpdateChangeExchangeLag(TInstant now);
+    void UpdateChangesQueueCounters();
     void CreateChangeSender(const TActorContext& ctx);
     void KillChangeSender(const TActorContext& ctx);
     void MaybeActivateChangeSender(const TActorContext& ctx);
@@ -2552,7 +2563,10 @@ public:
     const TActorId& GetChangeSender() const { return OutChangeSender; }
     bool LoadChangeRecords(NIceDb::TNiceDb& db, TVector<IDataShardChangeCollector::TChange>& records);
     bool LoadLockChangeRecords(NIceDb::TNiceDb& db);
-    bool LoadChangeRecordCommits(NIceDb::TNiceDb& db, TVector<IDataShardChangeCollector::TChange>& records);
+    bool LoadChangeRecordCommits(
+        NIceDb::TNiceDb& db,
+        TVector<IDataShardChangeCollector::TChange>& records,
+        bool useBacklog);
     void ScheduleRemoveLockChanges(ui64 lockId);
     void ScheduleAncestorGc(ILocksDb::TAncestorGcTask task);
     void ScheduleRemoveAbandonedLockChanges(const NTable::TDatabase& db);
@@ -3619,6 +3633,7 @@ private:
 
     TControlWrapper ChangesQueueItemsLimit;
     TControlWrapper ChangesQueueBytesLimit;
+    TControlWrapper ChangesQueueBacklogItemsLimit;
 
     // Set of InRS keys to remove from local DB.
     THashSet<TReadSetKey> InRSToRemove;
@@ -3696,6 +3711,7 @@ private:
         ui64 LockId;
         ui64 LockOffset;
         ui64 ReservationCookie;
+        bool FromBacklog = false;
 
         explicit TEnqueuedRecord(ui64 bodySize, const TPathId& tableId, ui64 schemaVersion,
                 TInstant created, ui64 lockId = 0, ui64 lockOffset = 0)
@@ -3768,7 +3784,27 @@ private:
 
         // The number of records that are not deleted yet
         size_t Count = 0;
+
+        IDataShardChangeCollector::TChange MakeCommittedChange(IDataShardChangeCollector::TChange change) const {
+            change.Order = Order + change.LockOffset;
+            change.Group = Group;
+            change.Step = Step;
+            change.TxId = TxId;
+            return change;
+        }
     };
+
+    const TCommittedLockChangeRecords& PersistLockChangeRecordsCommit(
+        NIceDb::TNiceDb& db,
+        ui64 lockId,
+        ui64 group,
+        const TRowVersion& rowVersion);
+    void AddLockChangeRecordsToBacklog(
+        const TCommittedLockChangeRecords& commit,
+        TVector<IDataShardChangeCollector::TChange>&& changes);
+    bool HasOnlyAsyncIndexChanges(const TVector<IDataShardChangeCollector::TChange>& changes);
+
+    TLockChangeRecordsBacklog LockChangeRecordsBacklog;
 
     TVector<ui64> CommittingChangeRecords;
     THashMap<ui64, TUncommittedLockChangeRecords> LockChangeRecords; // ui64 is lock id

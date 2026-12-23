@@ -79,12 +79,13 @@ public:
             return EExecutionStatus::Restart;
         }
 
-        if (!DataShard.LoadChangeRecordCommits(db, op->ChangeRecords())) {
+        if (!DataShard.LoadChangeRecordCommits(db, op->ChangeRecords(), false)) {
             DataShard.SetChangesQueue(std::move(changesQueue));
             DataShard.SetLockChangeRecords(std::move(lockChangeRecords));
             DataShard.SetCommittedLockChangeRecords(std::move(committedLockChangeRecords));
             return EExecutionStatus::Restart;
         }
+        DataShard.ClearLockChangeRecordsBacklog();
 
         YDB_LOG_DEBUG("TMoveIndexUnit Execute changeRecords",
             {"schemeTx", schemeTx.DebugString()},

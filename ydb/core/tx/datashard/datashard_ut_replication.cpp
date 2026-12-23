@@ -2451,6 +2451,175 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "key = 1, value = 22\n");
     }
 
+    struct TIndexBacklogEnv: public TAsyncIndexReplicaEnv {
+        using TEvEnqueueRecords = NChangeExchange::TEvChangeExchange::TEvEnqueueRecords;
+
+        static constexpr ui32 RowsCount = 10;
+        static constexpr ui64 QueueItemsLimit = 4;
+        static constexpr ui64 PageItemsLimit = QueueItemsLimit / 2;
+
+        TString IndexPath = "/Root/table-1/by_value/indexImplTable";
+        TMap<ui32, ui32> KeyToValue;
+        size_t MaxEnqueuedRecords = 0;
+        TTestActorRuntime::TEventObserverHolder EnqueuedRecords;
+        NActors::TBlockEvents<TEvEnqueueRecords> BlockedEnqueueRecords;
+
+        TIndexBacklogEnv()
+            : EnqueuedRecords(Runtime.AddObserver<TEvEnqueueRecords>([this](auto& ev) {
+                MaxEnqueuedRecords = Max(MaxEnqueuedRecords, ev->Get()->Records.size());
+            }))
+            , BlockedEnqueueRecords(Runtime)
+        {
+            TVector<TChange> changes;
+            for (ui32 key = 1; key <= RowsCount; ++key) {
+                changes.push_back(TChange{.Offset = key, .WriteTxId = 123, .Key = key, .Value = key * 10});
+                KeyToValue[key] = key * 10;
+            }
+            ApplyChanges(Server, Shard, TableId, "source", changes);
+            TControlBoard::SetValue(QueueItemsLimit, Runtime.GetAppData().Icb->DataShardControls.ChangesQueueItemsLimit);
+        }
+
+        void CommitRows() {
+            CommitWrites(Server, {"/Root/table-1"}, 123);
+        }
+
+        void ResumeIndexDelivery() {
+            BlockedEnqueueRecords.Stop().Unblock();
+        }
+
+        void ApplyNextRow(
+                NKikimrTxDataShard::TEvApplyReplicationChangesResult::EStatus status,
+                NKikimrTxDataShard::TEvApplyReplicationChangesResult::EReason reason)
+        {
+            ApplyChanges(Server, Shard, TableId, "source", {
+                TChange{.Offset = RowsCount + 1, .WriteTxId = 234, .Key = RowsCount + 1, .Value = 1000},
+            }, status, reason);
+        }
+
+        void WaitForIndex() {
+            TMap<ui32, ui32> valueToKey;
+            for (const auto& [key, value] : KeyToValue) {
+                valueToKey[value] = key;
+            }
+            TVector<TString> rows;
+            for (const auto& [value, key] : valueToKey) {
+                rows.push_back(TStringBuilder() << "value = " << value << ", key = " << key);
+            }
+            WaitForContent(Server, IndexPath, JoinSeq("\n", rows));
+        }
+    };
+
+    Y_UNIT_TEST(ShouldPublishIndexChangesByPagesWhenCommitExceedsQueueLimit) {
+        // given
+        TIndexBacklogEnv env;
+        env.CommitRows();
+
+        // when
+        env.ResumeIndexDelivery();
+
+        // then
+        env.WaitForIndex();
+        UNIT_ASSERT_LE(env.MaxEnqueuedRecords, env.PageItemsLimit);
+    }
+
+    Y_UNIT_TEST(ShouldAcceptReplicationChangesWhenCommittedIndexChangesAreNotDelivered) {
+        // given
+        TIndexBacklogEnv env;
+        env.CommitRows();
+        using TEvResult = NKikimrTxDataShard::TEvApplyReplicationChangesResult;
+
+        // when
+        env.ApplyNextRow(TEvResult::STATUS_OK, TEvResult::REASON_NONE);
+
+        // then
+        env.ResumeIndexDelivery();
+        CommitWrites(env.Server, {"/Root/table-1"}, 234);
+        env.KeyToValue[env.RowsCount + 1] = 1000;
+        env.WaitForIndex();
+    }
+
+    Y_UNIT_TEST(ShouldRejectReplicationChangesUntilBacklogIsBelowLimit) {
+        // given
+        TIndexBacklogEnv env;
+        TControlBoard::SetValue(1, env.Runtime.GetAppData().Icb->DataShardControls.ChangesQueueBacklogItemsLimit);
+        env.CommitRows();
+        using TEvResult = NKikimrTxDataShard::TEvApplyReplicationChangesResult;
+        env.ApplyNextRow(TEvResult::STATUS_REJECTED, TEvResult::REASON_OVERLOADED);
+
+        // when
+        env.ResumeIndexDelivery();
+        env.WaitForIndex();
+
+        // then
+        env.ApplyNextRow(TEvResult::STATUS_OK, TEvResult::REASON_NONE);
+    }
+
+    Y_UNIT_TEST(ShouldPublishIndexChangesByPagesWhenShardRestartsBeforeDelivery) {
+        // given
+        TIndexBacklogEnv env;
+        env.CommitRows();
+
+        // when
+        RebootTablet(env.Runtime, env.Shard, env.Sender);
+        env.ResumeIndexDelivery();
+
+        // then
+        env.WaitForIndex();
+        UNIT_ASSERT_LE(env.MaxEnqueuedRecords, env.PageItemsLimit);
+    }
+
+    Y_UNIT_TEST(ShouldPublishCommittedIndexChangesWhenShardSplitsBeforeDelivery) {
+        // given
+        TIndexBacklogEnv env;
+        env.CommitRows();
+        THashSet<ui64> ackedDstTabletIds;
+        auto acks = env.Runtime.AddObserver<TEvDataShard::TEvSplitTransferSnapshotAck>([&](auto& ev) {
+            ackedDstTabletIds.insert(ev->Get()->Record.GetTabletId());
+        });
+
+        // when
+        const auto splitTxId = AsyncSplitTable(env.Server, env.SplitSender, "/Root/table-1", env.Shard, 5);
+        env.Runtime.WaitFor("split snapshots applied", [&] { return ackedDstTabletIds.size() >= 2; });
+        env.ResumeIndexDelivery();
+        WaitTxNotification(env.Server, env.SplitSender, splitTxId);
+
+        // then
+        env.WaitForIndex();
+    }
+
+    Y_UNIT_TEST(ShouldPublishCommittedIndexChangesWhenTableIsRenamedBeforeDelivery) {
+        // given
+        TIndexBacklogEnv env;
+        env.CommitRows();
+        WaitTxNotification(env.Server, env.Sender, AsyncAlterDropReplicationConfig(env.Server, "/Root", "table-1"));
+
+        // when
+        WaitTxNotification(env.Server, env.Sender, AsyncMoveTable(env.Server, "/Root/table-1", "/Root/table-2"));
+        env.ResumeIndexDelivery();
+
+        // then
+        env.IndexPath = "/Root/table-2/by_value/indexImplTable";
+        env.WaitForIndex();
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldIndexLocalWriteAfterCommittedChangesWhenReplicationStops, Reboot) {
+        // given
+        TIndexBacklogEnv env;
+        env.CommitRows();
+        WaitTxNotification(env.Server, env.Sender, AsyncAlterDropReplicationConfig(env.Server, "/Root", "table-1"));
+
+        // when
+        ExecSQL(env.Server, env.Sender, "UPSERT INTO `/Root/table-1` (key, value) VALUES (5, 555);");
+        if (Reboot) {
+            RebootTablet(env.Runtime, env.Shard, env.Sender);
+        }
+
+        // then
+        env.ResumeIndexDelivery();
+        env.KeyToValue[5] = 555;
+        env.WaitForIndex();
+    }
+
     // The batch must not be applied until the sequence has been advanced past its values: the
     // data shard sends the advance first and waits for the result.
     Y_UNIT_TEST(ApplyWaitsForSequenceAdvance) {

@@ -278,7 +278,9 @@ public:
             return true;
         }
 
-        if (userTable.HasAsyncIndexes() && Self->CheckChangesQueueOverflow()) {
+        if (userTable.HasAsyncIndexes()
+            && (Self->CheckChangesQueueOverflow() || Self->CheckLockChangeRecordsBacklogOverflow()))
+        {
             Self->IncCounter(COUNTER_CHANGE_QUEUE_OVERFLOW_REJECTS);
             Result = MakeHolder<TEvDataShard::TEvApplyReplicationChangesResult>(
                 NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_REJECTED,

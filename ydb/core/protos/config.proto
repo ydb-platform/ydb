@@ -1660,6 +1660,11 @@ message TImmediateControlsConfig {
             MinValue: 0,
             MaxValue: 17179869184,
             DefaultValue: 0 }];
+        optional uint64 ChangesQueueBacklogItemsLimit = 30 [(ControlOptions) = {
+            Description: "Committed async index changes waiting for a place in the change queue, after which a shard rejects new replication changes",
+            MinValue: 1,
+            MaxValue: 100000000,
+            DefaultValue: 2000000 }];
     }
 
     message TTxLimitControls {

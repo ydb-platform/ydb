@@ -83,7 +83,7 @@ public:
         if (DataShard.HasLockChangeRecords(writeTxId)) {
             NIceDb::TNiceDb db(txc.DB);
             const ui64 group = op->IsImmediate() ? DataShard.AllocateChangeRecordGroup(db) : 0;
-            DataShard.CommitLockChangeRecords(db, writeTxId, group, mvccVersion, op->ChangeRecords());
+            DataShard.CommitLockChangeRecordsByPages(db, writeTxId, group, mvccVersion, op->ChangeRecords());
         }
 
         BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);

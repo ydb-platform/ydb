@@ -390,6 +390,7 @@ public:
             ++RemovedCount;
         }
 
+        LoadedChangeRecords = Self->LoadChangeRecordsFromBacklog();
         FillActivationList();
         return true;
     }
@@ -399,6 +400,8 @@ public:
             {"removed", RemovedCount},
             {"left", Self->ChangeRecordsToRemove.size()},
             {"tabletId", Self->TabletID()});
+
+        Self->EnqueueChangeRecords(std::move(LoadedChangeRecords));
 
         if (Self->ChangeRecordsToRemove) {
             Self->Execute(new TTxRemoveChangeRecords(Self), ctx);
@@ -422,6 +425,7 @@ public:
 private:
     static constexpr size_t BucketSize = 1000;
     size_t RemovedCount = 0;
+    TVector<IDataShardChangeCollector::TChange> LoadedChangeRecords;
     THashSet<ui64> ActivationList;
     bool ChangeExchangeSplit = false;
 

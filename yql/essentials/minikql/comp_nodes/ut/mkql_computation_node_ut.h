@@ -16,11 +16,3 @@
                 Sprintf("%s %s == %s", #unboxed, TString(v.AsStringRef()).c_str(), #expected)); \
         }                                                                                       \
     } while (0)
-
-namespace NKikimr::NMiniKQL {
-
-extern const std::vector<std::pair<i8, double>> I8Samples;
-extern const std::vector<std::pair<ui16, double>> Ui16Samples;
-extern const std::vector<std::tuple<ui64, std::string, std::string, double, double, double, double>> TpchSamples;
-
-} // namespace NKikimr::NMiniKQL

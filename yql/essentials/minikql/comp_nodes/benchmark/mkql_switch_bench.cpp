@@ -117,10 +117,12 @@ BENCHMARK_TEMPLATE(SwitchFirstMatch, false, true)->Name("SwitchStreamMap")->Appl
 BENCHMARK_TEMPLATE(SwitchFirstMatch, true, false)->Name("SwitchFlow")->Apply(Cases<false>);
 BENCHMARK_TEMPLATE(SwitchFirstMatch, true, true)->Name("SwitchFlowMap")->Apply(Cases<true>);
 
+#if defined(MKQL_BENCHMARK_CODEGEN)
 BENCHMARK_TEMPLATE(SwitchFirstMatch, false, false, true)->Name("SwitchStreamLLVM")->Apply(Cases<false>);
 BENCHMARK_TEMPLATE(SwitchFirstMatch, false, true, true)->Name("SwitchStreamMapLLVM")->Apply(Cases<true>);
 BENCHMARK_TEMPLATE(SwitchFirstMatch, true, false, true)->Name("SwitchFlowLLVM")->Apply(Cases<false>);
 BENCHMARK_TEMPLATE(SwitchFirstMatch, true, true, true)->Name("SwitchFlowMapLLVM")->Apply(Cases<true>);
+#endif
 
 } // namespace
 } // namespace NKikimr::NMiniKQL

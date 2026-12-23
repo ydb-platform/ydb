@@ -52,6 +52,7 @@ public:
     bool EnableUserAttributesInTopicQuery = false;
     bool StreamingTopicsReadByDefault = true;
     bool AllowYtflowEngine = false;
+    bool EnableConsumerHint = true;
     bool EnableTopicsPredicatePushdown = false;
     bool EnablePqConstraintsTransformer = false;
     bool ForbidYqlSysColumnsAndSystemMetadata = false;

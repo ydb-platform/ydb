@@ -57,8 +57,8 @@ void TColumnShard::WaitForScanPlanStep(ui64 step) {
     if (!MediatorTime.Ready()) {
         return;
     }
-    if (ProgressTxController->GetFirstPendingSnapshot()) {
-        // Completing a pending transaction or NoTx write rechecks waiting scans.
+    if (ProgressTxController->HasPendingTx()) {
+        // Pending transactions will wake waiting scans on completion, so scans don't need their own mediator notification yet.
         return;
     }
     MediatorTime.WaitStep(step, ActorContext());

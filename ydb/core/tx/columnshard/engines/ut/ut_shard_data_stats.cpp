@@ -27,6 +27,18 @@ Y_UNIT_TEST_SUITE(TShardDataStatsTests) {
         return tableStats;
     }
 
+    Y_UNIT_TEST(MetadataMemoryIncludesTheConcretePortionType) {
+        NColumnShard::TShardDataStats stats(TTestStoragesManager::GetInstance(), 1);
+        const auto check = [&](const std::shared_ptr<TPortionInfo>& portion, size_t objectSize) {
+            const auto before = stats.GetAllShardsPortionsMetadataRamBytes();
+            stats.AddPortionOnLoad(portion);
+            const auto extraBytes = portion->GetMeta().GetMetadataMemorySize() - sizeof(TPortionMeta);
+            UNIT_ASSERT_VALUES_EQUAL(stats.GetAllShardsPortionsMetadataRamBytes() - before, objectSize + extraBytes);
+        };
+        check(NTest::MakeTestWrittenPortion(PathId, 1, 1, Committed), sizeof(TWrittenPortionInfo));
+        check(MakeCompacted(2, 1, std::nullopt), sizeof(TCompactedPortionInfo));
+    }
+
     Y_UNIT_TEST(EachPortionGoesToItsStorageAndGroup) {
         NColumnShard::TShardDataStats stats(TTestStoragesManager::GetInstance(), 1);
         stats.AddPortionOnExecute(*NTest::MakeTestWrittenPortion(PathId, 1, 1, Committed));
@@ -144,7 +156,7 @@ Y_UNIT_TEST_SUITE(TShardDataStatsTests) {
         NColumnShard::TShardDataStats stats(TTestStoragesManager::GetInstance(), 1);
         const auto portion = NTest::MakeTestUncommittedPortion(PathId, 1, 1);
         stats.AddPortionOnExecute(*portion);
-        portion->SetCommitSnapshot(Committed);
+        portion->Commit(Committed);
         stats.CommitInsertedPortionOnExecute(*portion);
         const auto& granule = stats.GetGranuleStats(PathId);
         UNIT_ASSERT(granule.GetUncommitted().IsEmpty());
@@ -156,8 +168,7 @@ Y_UNIT_TEST_SUITE(TShardDataStatsTests) {
         NColumnShard::TShardDataStats stats(TTestStoragesManager::GetInstance(), 1);
         const auto portion = NTest::MakeTestUncommittedPortion(PathId, 1, 1);
         stats.AddPortionOnExecute(*portion);
-        portion->SetRemoveSnapshot(Removed);
-        portion->SetCommitSnapshot(Removed);
+        portion->Abort(Removed);
         stats.CommitInsertedPortionOnExecute(*portion);
         const auto& granule = stats.GetGranuleStats(PathId);
         UNIT_ASSERT(granule.GetUncommitted().IsEmpty());
@@ -191,10 +202,9 @@ Y_UNIT_TEST_SUITE(TShardDataStatsTests) {
         stats.AddPortionOnExecute(*aborted);
         auto expected = GetTableStats(stats);
         UNIT_ASSERT_VALUES_EQUAL(expected.GetRowCount(), 0);
-        committed->SetCommitSnapshot(Committed);
+        committed->Commit(Committed);
         stats.CommitInsertedPortionOnExecute(*committed);
-        aborted->SetRemoveSnapshot(Removed);
-        aborted->SetCommitSnapshot(Removed);
+        aborted->Abort(Removed);
         stats.CommitInsertedPortionOnExecute(*aborted);
         expected.SetRowCount(1);
         UNIT_ASSERT_VALUES_EQUAL(GetTableStats(stats).ShortDebugString(), expected.ShortDebugString());

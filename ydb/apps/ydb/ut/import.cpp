@@ -552,6 +552,36 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         }
     }
 
+    Y_UNIT_TEST_F(DirectoryReplacingIndexedTable, TImportFixture) {
+        const TString prefix = "/" + TEST_BUCKET + "/archive/";
+        PutS3Object(prefix + "orders/metadata.json", R"({"object_type":"directory"})");
+        PutS3TableExport("archive/orders");
+        PutS3TableExport("archive/orders/old/indexImplTable");
+        PutS3TableExport("archive/orders/new/indexImplTable");
+        const auto endpoint = GetS3Endpoint();
+        const auto run = [&] {
+            RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "import", "s3",
+                "--bucket", TEST_BUCKET, "--s3-endpoint", endpoint, "--scheme", "http",
+                "--access-key", "test-key", "--secret-key", "test-access-key", "--use-virtual-addressing", "false",
+                "--item", "src=archive,dst=/test_database/restored"});
+        };
+        Service<TImportImpl>().ExpectNoImportCall();
+        ExpectFail();
+        run();
+
+        PutS3Object(prefix + "SchemaMapping/mapping.json", R"({"exportedObjects":{
+            "orders":{"exportPrefix":"orders"},
+            "orders/new/indexImplTable":{"exportPrefix":"orders/new/indexImplTable"}
+        }})");
+        Service<TImportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(endpoint)
+            .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
+            .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+            .ExpectDisableVirtualAddressing(true)
+            .ExpectItem("archive/orders", "/test_database/restored/orders")
+            .ExpectItem("archive/orders/new/indexImplTable", "/test_database/restored/orders/new/indexImplTable");
+        run();
+    }
+
     Y_UNIT_TEST_F(RejectUnknownDirectoryMetadataBeforeImport, TImportFixture) {
         PutS3Object("/" + TEST_BUCKET + "/archive/empty/metadata.json", R"({"object_type":"directorz"})");
         PutS3TableExport("archive/orders");

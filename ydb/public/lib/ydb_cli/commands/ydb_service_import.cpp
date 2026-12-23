@@ -26,6 +26,10 @@
 #include <util/stream/format.h> // for SF_BYTES
 #include <util/string/hex.h>
 
+#if !defined(_win32_)
+#include <ydb/core/base/table_index.h>
+#endif
+
 #if defined(_win32_)
 #include <io.h>
 #elif defined(_unix_)
@@ -254,6 +258,7 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
             struct TMarkers {
                 bool Metadata = false;
                 bool Scheme = false;
+                bool Table = false;
             };
             TMap<TString, TMarkers> objects;
             THashMap<TString, TString> mappedRoots;
@@ -268,19 +273,59 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                         key.RNextTok('/');
                         mappedRoots.emplace(rootKey, TString(key));
                     } else if (IsSupportedObject(fileName)) {
-                        objects[TString(key)].Scheme = true;
+                        auto& marker = objects[TString(key)];
+                        marker.Scheme = true;
+                        marker.Table = marker.Table || fileName == NDump::NFiles::TableScheme().FileName;
                     } else if (fileName == "metadata.json" && key) {
                         objects[TString(key)].Metadata = true;
                     }
                 }
             } while (token);
 
+            THashMap<TString, TS3BackupMapping> mappings;
+            const auto mappingFor = [&](const TString& root) -> const TS3BackupMapping& {
+                auto [it, inserted] = mappings.try_emplace(root);
+                if (inserted) {
+                    it->second = s3Client->ReadBackupMapping(root ? root + "/" : TString{});
+                }
+                return it->second;
+            };
+            // A directory can replace a table without removing its private index
+            // files. Only inspect mappings for ambiguous implementation table names.
+            const auto isStaleIndex = [&](const TString& key, TStringBuf parent, TStringBuf directory) {
+                TStringBuf current = parent;
+                while (true) {
+                    const TString prefix = current ? TString(current) + "/" : TString{};
+                    if (const auto* root = mappedRoots.FindPtr(prefix + "SchemaMapping/root")) {
+                        const auto& exported = mappingFor(*root).ExportPrefixes;
+                        if (exported.contains(key)) {
+                            return false;
+                        }
+                        if (exported.contains(TString(directory))) {
+                            return true;
+                        }
+                    }
+                    if (!current) {
+                        break;
+                    }
+                    current.RNextTok('/');
+                }
+                // A private index has no independent parent object. Without
+                // a mapping, refuse ambiguous selections instead of losing data.
+                if (!objects.contains(TString(parent))) {
+                    throw TMisuseException() << "Cannot distinguish an index from a table at " << key
+                        << ". Select the table separately or exclude this path.";
+                }
+                return false;
+            };
             THashSet<TString> leaves;
+            THashSet<TString> replacedTables;
             for (const auto& [key, marker] : objects) {
                 // Preserve the legacy <table>/<index>/<implementation> rule.
                 // A physical prefix can contain independent exports one level apart.
-                TStringBuf grandparent(key);
-                grandparent.RNextTok('/');
+                TStringBuf parent(key);
+                const auto name = parent.RNextTok('/');
+                TStringBuf grandparent(parent);
                 grandparent.RNextTok('/');
                 if (leaves.contains(TString(grandparent))) {
                     continue;
@@ -302,11 +347,18 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 };
                 // An excluded parent's type can still determine whether its
                 // children are independent objects or private index tables.
-                const bool classify = (!excluded && (!marker.Scheme || root))
+                const bool possibleIndex = !excluded && marker.Table && replacedTables.contains(TString(grandparent))
+                    && NKikimr::NTableIndex::IsImplTable(name);
+                const bool classify = (!excluded && (!marker.Scheme || root || possibleIndex))
                     || (marker.Scheme && marker.Metadata && hasSelectedChildren());
                 const bool directory = marker.Metadata && classify && s3Client->IsDirectoryBackup(key + "/metadata.json");
-                if (!directory && marker.Scheme) {
+                if (directory && marker.Table) {
+                    replacedTables.insert(key);
+                } else if (!directory && marker.Scheme) {
                     leaves.insert(key);
+                    if (possibleIndex && isStaleIndex(key, parent, grandparent)) {
+                        continue;
+                    }
                 }
                 if (excluded || (!directory && !marker.Scheme)) {
                     continue;
@@ -318,8 +370,7 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 if (directory && root) {
                     // A subsequent export can leave an obsolete root in S3.
                     // Only the current mapping may assign it to the destination.
-                    const TString mappingKey = (*root ? *root + "/" : TString{}) + "SchemaMapping/mapping.json";
-                    if (excludedRoot || !s3Client->HasMappedRoot(mappingKey)) {
+                    if (excludedRoot || !mappingFor(*root).HasMappedRoot) {
                         continue;
                     }
                 }

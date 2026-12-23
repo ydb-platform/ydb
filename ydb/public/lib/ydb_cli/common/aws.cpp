@@ -116,13 +116,26 @@ public:
         return true;
     }
 
-    bool HasMappedRoot(const TString& mappingKey) override {
+    TS3BackupMapping ReadBackupMapping(const TString& prefix) override {
+        const TString mappingKey = prefix + "SchemaMapping/mapping.json";
         const auto mapping = ReadJson(mappingKey);
         const auto& objects = mapping["exportedObjects"];
         if (!objects.IsMap()) {
             throw TMisuseException() << "Invalid backup mapping in " << mappingKey;
         }
-        return objects.Has("") && objects[""]["exportPrefix"].GetStringSafe() == "SchemaMapping/root";
+        TS3BackupMapping result;
+        for (const auto& [path, entry] : objects.GetMapSafe()) {
+            const auto& destination = entry["exportPrefix"];
+            if (!destination.IsString()) {
+                throw TMisuseException() << "Invalid export prefix in " << mappingKey;
+            }
+            const auto& relative = destination.GetStringSafe();
+            if (path.empty() && relative == "SchemaMapping/root") {
+                result.HasMappedRoot = true;
+            }
+            result.ExportPrefixes.insert(prefix + relative);
+        }
+        return result;
     }
 
 private:

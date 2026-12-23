@@ -39,7 +39,7 @@ public:
         TNodeId nodeId = Event->Sender.NodeId();
         NIceDb::TNiceDb db(txc.DB);
         TNodeInfo* node = Self->FindNode(nodeId);
-        if (node != nullptr) {
+        if (node != nullptr && record.HasResourceMaximum()) {
             // Validate tablet metrics against the limits advertised in this batch.
             node->UpdateResourceMaximum(record.GetResourceMaximum());
         }

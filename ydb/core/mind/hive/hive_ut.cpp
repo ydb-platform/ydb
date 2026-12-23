@@ -11817,24 +11817,30 @@ Y_UNIT_TEST_SUITE(THiveTest) {
     Y_UNIT_TEST(TestMonUpdateResourcesValidation) {
         TMonDiagnosticsTest test;
         const ui64 tabletId = test.Tablets.front();
-        TVector<NKikimrHive::TTabletMetrics> updates;
+        test.Runtime.RunCall([&] {
+            NKikimrTabletBase::TMetrics maximum;
+            maximum.SetCPU(1000);
+            maximum.SetMemory(3000000);
+            maximum.SetNetwork(3000);
+            test.Hive->FindTablet(tabletId)->Node->UpdateResourceMaximum(maximum);
+            return 0;
+        });
+        size_t localReports = 0;
         auto capture = test.Runtime.AddObserver<TEvHive::TEvTabletMetrics>([&](auto& ev) {
             for (const auto& metrics : ev->Get()->Record.GetTabletMetrics()) {
                 if (metrics.GetTabletID() == tabletId) {
-                    updates.push_back(metrics);
+                    ++localReports;
                 }
             }
-            // Acknowledge the captured UI payload without applying synthetic resource values.
-            test.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, new TEvLocal::TEvTabletMetricsAck));
-            ev.Reset();
         });
+        auto values = [&] { return test.Hive->FindTablet(tabletId)->GetResourceValues(); };
         auto send = [&](const TString& params) {
             test.Runtime.SendToPipe(test.HiveTablet, test.Sender, new NMon::TEvRemoteHttpInfo(
                 TStringBuilder() << "/app?page=UpdateResources&tablet=" << tabletId << params, HTTP_METHOD_POST),
                 0, GetPipeConfigWithRetries());
         };
         auto invalid = [&](const TString& params) {
-            const size_t count = updates.size();
+            const auto before = values();
             send(params);
             const auto response = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(test.Sender);
             const auto& http = response->Get()->Blob;
@@ -11843,7 +11849,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             NJson::TJsonValue result;
             UNIT_ASSERT(NJson::ReadJsonTree(http.substr(http.find("\r\n\r\n") + 4), &result));
             UNIT_ASSERT(result.Has("error"));
-            UNIT_ASSERT_VALUES_EQUAL(updates.size(), count);
+            UNIT_ASSERT_VALUES_EQUAL(values().CPU, before.CPU);
+            UNIT_ASSERT_VALUES_EQUAL(values().Memory, before.Memory);
+            UNIT_ASSERT_VALUES_EQUAL(values().Network, before.Network);
+            UNIT_ASSERT_VALUES_EQUAL(localReports, 0);
         };
         for (TStringBuf name : {"cpu", "kv", "memory", "network"}) {
             for (TStringBuf value : {"", "64MiB", "-1", "%2B1", "1.5", "%201", "18446744073709551616"}) {
@@ -11853,33 +11862,183 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         invalid("&cpu=123&kv=456&memory=789&network=bad");
         invalid("&kv=bad&memory=123");
 
+        invalid("");
+        invalid("&irrelevant=123");
+        const auto maximum = test.Hive->FindTablet(tabletId)->GetResourceMaximumValues();
+        invalid(TStringBuilder() << "&cpu=" << (std::get<NMetrics::EResource::CPU>(maximum) + 1));
+        invalid(TStringBuilder() << "&memory=" << (std::get<NMetrics::EResource::Memory>(maximum) + 1));
+        invalid(TStringBuilder() << "&network=" << (std::get<NMetrics::EResource::Network>(maximum) + 1));
+        // A rejected field must not leave the valid part of a request applied.
+        invalid("&cpu=123&memory=18446744073709551615");
+
         auto valid = [&](const TString& params) {
-            const size_t count = updates.size();
             send(params);
             const auto response = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(test.Sender);
             UNIT_ASSERT_VALUES_EQUAL(response->Get()->Json, "{}");
-            UNIT_ASSERT_VALUES_EQUAL(updates.size(), count + 1);
-            UNIT_ASSERT_VALUES_EQUAL(updates.back().GetTabletID(), tabletId);
-            return updates.back().GetResourceUsage();
+            UNIT_ASSERT_VALUES_EQUAL(localReports, 0);
         };
-        const auto absent = valid("");
-        UNIT_ASSERT(!absent.HasCPU() && !absent.HasMemory() && !absent.HasNetwork());
-        const auto zero = valid("&cpu=0&memory=0&network=0");
-        UNIT_ASSERT(zero.HasCPU() && zero.HasMemory() && zero.HasNetwork());
-        UNIT_ASSERT_VALUES_EQUAL(zero.GetCPU(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(zero.GetMemory(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(zero.GetNetwork(), 0);
-        const auto legacy = valid("&kv=42");
-        UNIT_ASSERT(legacy.HasMemory() && !legacy.HasCPU() && !legacy.HasNetwork());
-        UNIT_ASSERT_VALUES_EQUAL(legacy.GetMemory(), 42);
-        UNIT_ASSERT_VALUES_EQUAL(valid("&kv=0").GetMemory(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(valid("&kv=42&memory=0").GetMemory(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(valid("&kv=42&memory=17").GetMemory(), 17);
-        const auto maximum = valid("&cpu=18446744073709551615&kv=18446744073709551615&network=18446744073709551615");
-        UNIT_ASSERT_VALUES_EQUAL(maximum.GetCPU(), Max<ui64>());
-        UNIT_ASSERT_VALUES_EQUAL(maximum.GetMemory(), Max<ui64>());
-        UNIT_ASSERT_VALUES_EQUAL(maximum.GetNetwork(), Max<ui64>());
-        UNIT_ASSERT_VALUES_EQUAL(valid("&memory=18446744073709551615").GetMemory(), Max<ui64>());
+        valid("&cpu=0&memory=0&network=0");
+        // Memory samples exceed the initial 1 MiB resource profile estimate.
+        valid("&cpu=123&memory=2000000&network=789");
+        UNIT_ASSERT_VALUES_EQUAL(values().CPU, 123);
+        UNIT_ASSERT_VALUES_EQUAL(values().Memory, 2000000);
+        UNIT_ASSERT_VALUES_EQUAL(values().Network, 789);
+        valid("&kv=2100000");
+        UNIT_ASSERT_VALUES_EQUAL(values().Memory, 2100000);
+        valid("&kv=0");
+        valid("&kv=18446744073709551615&memory=2200000");
+        UNIT_ASSERT_VALUES_EQUAL(values().Memory, 2200000);
+        valid("&kv=2300000&memory=0");
+        UNIT_ASSERT_VALUES_EQUAL(values().Memory, 2200000); // Windowed maximum is preserved.
+
+        test.Runtime.RunCall([&] {
+            test.Hive->UpdateConfig([](NKikimrConfig::THiveConfig& config) {
+                using TAllowed = NKikimrConfig::THiveConfig::THiveTabletAllowedMetrics;
+                auto* allowed = config.AddDefaultTabletAllowedMetrics();
+                allowed->AddTabletType(TTabletTypes::Dummy);
+                allowed->SetCPU(TAllowed::Disabled);
+                allowed->SetMemory(TAllowed::Enabled);
+                allowed->SetNetwork(TAllowed::Disabled);
+            });
+            return 0;
+        });
+        invalid("&cpu=0");
+        invalid("&network=1");
+        invalid("&cpu=1&memory=2400000");
+        valid("&memory=2400000");
+        UNIT_ASSERT_VALUES_EQUAL(values().Memory, 2400000);
+        valid("&memory=3000000");
+        UNIT_ASSERT_VALUES_EQUAL(values().Memory, 3000000);
+    }
+
+    Y_UNIT_TEST(TestMonUpdateResourcesDoesNotRefreshHeartbeat) {
+        TMonDiagnosticsTest test;
+        const ui64 stoppedId = test.Tablets.front();
+        const ui64 runningId = test.Tablets.back();
+        const ui32 nodeId = test.Runtime.GetNodeId(0);
+        const auto local = test.Hive->Node(nodeId).Local;
+        TBlockEvents<TEvHive::TEvTabletMetrics> backgroundReports(test.Runtime,
+            [&](const auto& ev) { return ev->Sender == local; });
+
+        SendStopTablet(test.Runtime, test.HiveTablet, stoppedId, 0);
+        MakeSureTabletIsDown(test.Runtime, stoppedId, 0);
+
+        // Seed old timestamps so heartbeat checks do not depend on wall-clock sleeps.
+        constexpr ui64 tabletLastAlive = 1000;
+        constexpr ui64 nodeLastAlive = 2000;
+        test.Runtime.RunCall([&] {
+            auto* stopped = test.Hive->FindTablet(stoppedId);
+            UNIT_ASSERT(stopped->IsStopped());
+            stopped->Statistics.SetLastAliveTimestamp(tabletLastAlive);
+            test.Hive->FindTablet(runningId)->Statistics.SetLastAliveTimestamp(tabletLastAlive);
+            test.Hive->Node(nodeId).Statistics.SetLastAliveTimestamp(nodeLastAlive);
+            return 0;
+        });
+
+        test.Runtime.SendToPipe(test.HiveTablet, test.Sender, new NMon::TEvRemoteHttpInfo(
+            TStringBuilder() << "/app?page=UpdateResources&tablet=" << stoppedId << "&cpu=42", HTTP_METHOD_POST),
+            0, GetPipeConfigWithRetries());
+        const auto response = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(test.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Json, "{}");
+        test.Runtime.RunCall([&] {
+            const auto* stopped = test.Hive->FindTablet(stoppedId);
+            UNIT_ASSERT(stopped->IsStopped());
+            UNIT_ASSERT_VALUES_EQUAL(stopped->GetResourceValues().CPU, 42);
+            UNIT_ASSERT_VALUES_EQUAL(stopped->Statistics.GetLastAliveTimestamp(), tabletLastAlive);
+            UNIT_ASSERT_VALUES_EQUAL(test.Hive->Node(nodeId).Statistics.GetLastAliveTimestamp(), nodeLastAlive);
+            return 0;
+        });
+
+        // The ordinary Local report path still refreshes the reporting tablet and node.
+        auto report = MakeHolder<TEvHive::TEvTabletMetrics>();
+        auto* metrics = report->Record.AddTabletMetrics();
+        metrics->SetTabletID(runningId);
+        metrics->MutableResourceUsage()->SetCPU(43);
+        test.Runtime.SendToPipe(test.HiveTablet, test.Sender, report.Release(), 0, GetPipeConfigWithRetries());
+        test.Runtime.GrabEdgeEventRethrow<TEvLocal::TEvTabletMetricsAck>(test.Sender);
+        test.Runtime.RunCall([&] {
+            const auto* running = test.Hive->FindTablet(runningId);
+            UNIT_ASSERT_VALUES_EQUAL(running->GetResourceValues().CPU, 43);
+            UNIT_ASSERT_GT(running->Statistics.GetLastAliveTimestamp(), tabletLastAlive);
+            UNIT_ASSERT_GT(test.Hive->Node(nodeId).Statistics.GetLastAliveTimestamp(), nodeLastAlive);
+            UNIT_ASSERT_VALUES_EQUAL(test.Hive->FindTablet(stoppedId)->Statistics.GetLastAliveTimestamp(), tabletLastAlive);
+            return 0;
+        });
+    }
+
+    Y_UNIT_TEST(TestMonUpdateResourcesPreservesNodeCapacities) {
+        TMonDiagnosticsTest test;
+        const ui64 tabletId = test.Tablets.front();
+        constexpr ui64 memoryMaximum = 10 * 1024 * 1024;
+        constexpr ui64 memoryUsage = 2 * 1024 * 1024;
+        // Keep periodic Local reports from replacing the controlled node capacities.
+        auto suppressLocalMetrics = test.Runtime.AddObserver<TEvHive::TEvTabletMetrics>([](auto& ev) {
+            if (ev->Get()->Record.HasTotalNodeUsage()) {
+                ev.Reset();
+            }
+        });
+        auto reportMaximum = [&](const TString& name, ui64 value) {
+            auto metrics = MakeHolder<TEvHive::TEvTabletMetrics>();
+            auto* maximum = metrics->Record.MutableResourceMaximum();
+            maximum->SetMemory(memoryMaximum);
+            if (!name.empty()) {
+                auto* resource = maximum->AddNamedResources();
+                resource->SetName(name);
+                resource->SetValue(value);
+            }
+            test.Runtime.SendToPipe(test.HiveTablet, test.Sender, metrics.Release(),
+                0, GetPipeConfigWithRetries());
+            test.Runtime.GrabEdgeEventRethrow<TEvLocal::TEvTabletMetricsAck>(test.Sender);
+        };
+        auto checkMaximum = [&](const TString& name, ui64 value) {
+            test.Runtime.RunCall([&] {
+                const auto& node = test.Hive->Node(test.Runtime.GetNodeId(0));
+                UNIT_ASSERT_VALUES_EQUAL(std::get<NMetrics::EResource::Memory>(node.GetResourceMaximumValues()), memoryMaximum);
+                UNIT_ASSERT_VALUES_EQUAL(node.NamedResourceMaximum.size(), name.empty() ? 0 : 1);
+                if (!name.empty()) {
+                    UNIT_ASSERT_VALUES_EQUAL(node.NamedResourceMaximum.at(name), value);
+                }
+                return 0;
+            });
+        };
+        reportMaximum("rb/test", 17);
+        checkMaximum("rb/test", 17);
+        test.Runtime.SendToPipe(test.HiveTablet, test.Sender, new NMon::TEvRemoteHttpInfo(
+            TStringBuilder() << "/app?page=UpdateResources&tablet=" << tabletId << "&memory=" << memoryUsage, HTTP_METHOD_POST),
+            0, GetPipeConfigWithRetries());
+        const auto response = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(test.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Json, "{}");
+        checkMaximum("rb/test", 17);
+
+        test.Runtime.SendToPipe(test.HiveTablet, test.Sender, new NMon::TEvRemoteHttpInfo(
+            TStringBuilder() << "/app?page=UpdateResources&tablet=" << tabletId, HTTP_METHOD_POST),
+            0, GetPipeConfigWithRetries());
+        const auto invalid = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(test.Sender);
+        UNIT_ASSERT_STRING_CONTAINS(invalid->Get()->Blob, "400 Bad Request");
+        checkMaximum("rb/test", 17);
+        test.Runtime.RunCall([&] {
+            UNIT_ASSERT_VALUES_EQUAL(test.Hive->FindTablet(tabletId)->GetResourceValues().Memory, memoryUsage);
+            return 0;
+        });
+
+        // Ordinary tablet reports without node capacities must preserve the last advertised set.
+        auto report = MakeHolder<TEvHive::TEvTabletMetrics>();
+        auto* metrics = report->Record.AddTabletMetrics();
+        metrics->SetTabletID(tabletId);
+        metrics->MutableResourceUsage()->SetMemory(memoryUsage + 1);
+        test.Runtime.SendToPipe(test.HiveTablet, test.Sender, report.Release(), 0, GetPipeConfigWithRetries());
+        test.Runtime.GrabEdgeEventRethrow<TEvLocal::TEvTabletMetricsAck>(test.Sender);
+        checkMaximum("rb/test", 17);
+        test.Runtime.RunCall([&] {
+            UNIT_ASSERT_VALUES_EQUAL(test.Hive->FindTablet(tabletId)->GetResourceValues().Memory, memoryUsage + 1);
+            return 0;
+        });
+
+        // A genuine node report still replaces the complete set, including an empty set.
+        reportMaximum("rb/replacement", 23);
+        checkMaximum("rb/replacement", 23);
+        reportMaximum("", 0);
+        checkMaximum("", 0);
     }
 
     Y_UNIT_TEST(TestMonDiagnosticsCurrentWeightAndIdOrder) {

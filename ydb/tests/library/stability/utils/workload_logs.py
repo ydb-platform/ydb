@@ -58,6 +58,8 @@ if { [ "$rc" -ne 0 ] || [ "$nonempty" -eq 1 ]; } && [ __INCLUDE_FAILURE_TAIL__ =
         tail -c 8192 "$log" >&2
         echo >&2
     done
+elif [ "$rc" -eq 0 ] && [ __INCLUDE_SUCCESS_STDOUT__ = yes ]; then
+    tail -c 8192 "$out" >&2
 fi
 if [ "$rc" -ne 0 ] || [ "$nonempty" -eq 1 ]; then
 echo STABILITY_LOGS_KEPT=1
@@ -139,6 +141,7 @@ def build_redirected_workload_command(
     log_dir: Optional[str] = None,
     *,
     include_failure_tail: bool = False,
+    include_success_stdout: bool = False,
 ) -> tuple[str, str, str]:
     """Wrap ``command`` so its output stays in files on the executing host.
 
@@ -153,6 +156,7 @@ def build_redirected_workload_command(
     script = (
         _SCRIPT
         .replace("__INCLUDE_FAILURE_TAIL__", "yes" if include_failure_tail else "no")
+        .replace("__INCLUDE_SUCCESS_STDOUT__", "yes" if include_success_stdout else "no")
         .replace("__LOG_DIR__", directory)
         .replace("__STDOUT__", stdout_shell)
         .replace("__STDERR__", stderr_shell)

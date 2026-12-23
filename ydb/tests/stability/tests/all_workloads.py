@@ -135,12 +135,14 @@ def _init_stress_utils():
             'local_path': 'ydb/tests/stress/backup/backup_stress'
         },
         'Streaming': {
+            'timeout_grace_seconds': 1800,
+            'attach_timings': True,
             'args': [
                 "--endpoint", "{node_host}:2135",
                 "--partitions-count", "10",
                 "--path", "streaming_stress/run_{global_run_id}",
                 "--streamlookup",
-                "--mon-endpoint", "http://{node_host}:8765",
+                "{compute_monitoring_args}",
             ],
             'local_path': 'ydb/tests/stress/streaming/streaming'
         },

@@ -3856,7 +3856,8 @@ function updateNamedResources(html) {
         var focusLength = focusNode.nodeType === Node.TEXT_NODE ? focusNode.length : focusNode.childNodes.length;
         if (savedSelection.anchorOffset <= anchorLength && savedSelection.focusOffset <= focusLength
             && (selection.anchorNode !== anchorNode || selection.anchorOffset !== savedSelection.anchorOffset
-                || selection.focusNode !== focusNode || selection.focusOffset !== savedSelection.focusOffset)) {
+                || selection.focusNode !== focusNode || selection.focusOffset !== savedSelection.focusOffset))
+        {
             selection.setBaseAndExtent(anchorNode, savedSelection.anchorOffset, focusNode, savedSelection.focusOffset);
         }
     }

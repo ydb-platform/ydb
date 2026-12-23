@@ -1,10 +1,10 @@
 #pragma once
 
+#include "hive_impl.h"
+
 #include <ydb/core/protos/counters_hive.pb.h>
 #include <ydb/core/protos/tablet_counters.pb.h>
 #include <ydb/core/testlib/tenant_runtime.h>
-
-#include "hive_impl.h"
 
 #include <library/cpp/testing/unittest/registar.h>
 

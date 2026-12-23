@@ -2460,6 +2460,7 @@ void TExecutor::ExecuteTransaction(TSeat* seat, ITransactionPages& pages, TTrans
     TActiveTransactionZone& activeTransaction) {
     TTransactionContext txc(Owner->TabletID(), Generation(), Step(), *Database, txEnv, seat->CurrentTxDataLimit,
         seat->TaskId, seat->Self->TxSpan);
+    txc.HasTxMemoryLimit_ = Memory->Profile->GetTxMemoryLimit() != 0;
     txc.NotEnoughMemory(seat->NotEnoughMemoryCount);
 
     Database->Begin(Stamp(), pages);

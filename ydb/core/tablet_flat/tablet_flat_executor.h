@@ -240,6 +240,11 @@ public:
         return Rescheduled_;
     }
 
+    // The profile limit covers both transaction data and pinned pages on retry.
+    bool HasTxMemoryLimit() const {
+        return HasTxMemoryLimit_;
+    }
+
     void StartExecutionSpan() {
         TransactionExecutionSpan = NWilson::TSpan(TWilsonTablet::TabletDetailed, TransactionSpan.GetTraceId(), "Tablet.Transaction.Execute");
     }
@@ -259,6 +264,7 @@ public:
 
 private:
     bool Rescheduled_ = false;
+    bool HasTxMemoryLimit_ = false;
 };
 
 struct TCompactedPartLoans {

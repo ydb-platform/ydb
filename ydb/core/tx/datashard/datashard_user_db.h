@@ -244,7 +244,8 @@ public:
     bool PrechargeRow(
         const TTableId& tableId,
         const TArrayRef<const TRawTypeValue> key,
-        bool needsMvccRead);
+        bool needsMvccRead,
+        NTable::TTagsRef tags);
 
 private:
     void EnsureVolatileTxId();
@@ -288,6 +289,7 @@ private:
     YDB_ACCESSOR_DEF(ui64, VolatileTxId);
     YDB_ACCESSOR_DEF(bool, IsImmediateTx);
     YDB_ACCESSOR_DEF(bool, IsWriteTx);
+    YDB_READONLY_DEF(TVector<NTable::TTag>, PageFaultTags);
     YDB_ACCESSOR_DEF(bool, UsesMvccSnapshot);
 
     YDB_ACCESSOR_DEF(TRowVersion, MvccVersion);

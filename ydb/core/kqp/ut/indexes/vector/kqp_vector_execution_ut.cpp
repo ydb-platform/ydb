@@ -13,7 +13,8 @@
 namespace NKikimr::NKqp {
 
 Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
-    void CheckMatchesGenericAndFallsBack(bool innerProduct, bool schedulerMemory = true) {
+    void CheckMatchesGenericAndFallsBack(TStringBuf indexMetric, TStringBuf metricFunction,
+        bool descending = false, bool schedulerMemory = true) {
         constexpr ui64 initialMemoryLimit = 1_KB;
         auto settings = TKikimrSettings().SetEnableHnswIndex(true).SetNeedsStatsCollectors(true)
             .SetEnableForceFollowers(true).SetUseRealThreads(false);
@@ -58,15 +59,23 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
             (0,Untag(Knn::ToBinaryStringFloat([-2.0f,0.0f]),"FloatVector"),"zero"),
             (UNWRAP(CAST("18446744073709551615" AS Uint64)),Untag(Knn::ToBinaryStringFloat([4.0f,0.0f]),"FloatVector"),"max");
         )");
-        if (innerProduct) {
+        if (indexMetric == "similarity=inner_product") {
             // Nonzero, fractional targets and signed documents keep rankings
             // distinct while exercising both signs of the similarity score.
             write(R"(UPSERT INTO Vectors (id,emb) VALUES
                 (1,Untag(Knn::ToBinaryStringFloat([0.5f,0.25f]),"FloatVector"));)");
+        } else if (indexMetric.EndsWith("=cosine")) {
+            // Use nonzero vectors with distinct cosine ranks for each query target.
+            write(R"(UPSERT INTO Vectors (id,emb) VALUES
+                (1,Untag(Knn::ToBinaryStringFloat([1.0f,3.0f]),"FloatVector")),
+                (2,Untag(Knn::ToBinaryStringFloat([2.0f,1.0f]),"FloatVector")),
+                (3,Untag(Knn::ToBinaryStringFloat([-1.0f,3.0f]),"FloatVector")),
+                (0,Untag(Knn::ToBinaryStringFloat([-2.0f,1.0f]),"FloatVector")),
+                (UNWRAP(CAST("18446744073709551615" AS Uint64)),Untag(Knn::ToBinaryStringFloat([3.0f,-4.0f]),"FloatVector"));)");
         }
         scheme(R"(ALTER TABLE Vectors SET (READ_REPLICAS_SETTINGS="PER_AZ:1"))");
         scheme(TStringBuilder() << "ALTER TABLE Vectors ADD INDEX idx GLOBAL USING hnsw ON(emb) WITH ("
-            << (innerProduct ? "similarity=inner_product" : "distance=euclidean")
+            << indexMetric
             << ",vector_type=\"float\",vector_dimension=2,levels=1,clusters=1,min_rows=1)");
         const TString posting = "/Root/Vectors/idx/indexImplPostingTable";
         WaitForCompaction(&kikimr.GetTestServer(), posting);
@@ -98,15 +107,14 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
                 << " limit=" << memoryLimit);
         };
         auto client = kikimr.GetQueryClient();
-        const TString metricFunction = innerProduct ? "Knn::InnerProductSimilarity" : "Knn::EuclideanDistance";
-        auto sql = [innerProduct, metricFunction](bool specialized, const TString& projection, const TString& tail,
+        auto sql = [descending, metricFunction](bool specialized, const TString& projection, const TString& tail,
                                                 bool discard = false) {
             return TStringBuilder() << "PRAGMA ydb.HNSWSpecializedExecution='" << (specialized ? "true" : "false") << "'; "
                 << "PRAGMA ydb.HNSWFuseTopSort='true'; "
                 << "DECLARE $key AS Uint64; DECLARE $limit AS Uint64; "
                 << "$q=(SELECT emb FROM Vectors WHERE id=$key); " << (discard ? "DISCARD SELECT " : "SELECT ") << projection
                 << " FROM Vectors VIEW idx " << tail << " ORDER BY " << metricFunction << "(emb,$q)"
-                << (innerProduct ? " DESC" : " ASC") << " LIMIT $limit;";
+                << (descending ? " DESC" : " ASC") << " LIMIT $limit;";
         };
         auto query = [&](bool specialized, ui64 key, ui64 limit, const TString& projection = "UNWRAP(CAST(id AS String)) AS id",
                          const TString& tail = "", bool stale = true,
@@ -199,7 +207,7 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
                 << "PRAGMA ydb.HNSWSpecializedExecution='true'; PRAGMA ydb.HNSWFuseTopSort='true'; "
                 << "DECLARE $q AS String; DECLARE $limit AS Uint64; "
                 << "SELECT id FROM Vectors VIEW idx ORDER BY " << metricFunction << "(emb,$q)"
-                << (innerProduct ? " DESC" : " ASC") << " LIMIT $limit;";
+                << (descending ? " DESC" : " ASC") << " LIMIT $limit;";
             const auto params = NYdb::TParamsBuilder()
                 .AddParam("$q").String(TString("\x00\x00\x80\x3F\x00\x00\x00\x00\x01", 9)).Build()
                 .AddParam("$limit").Uint64(3).Build().Build();
@@ -398,15 +406,24 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
     }
 
     Y_UNIT_TEST(MatchesGenericAndFallsBack) {
-        CheckMatchesGenericAndFallsBack(false);
+        CheckMatchesGenericAndFallsBack("distance=euclidean", "Knn::EuclideanDistance");
     }
 
     Y_UNIT_TEST(InnerProductMatchesGenericAndFallsBack) {
-        CheckMatchesGenericAndFallsBack(true);
+        CheckMatchesGenericAndFallsBack("similarity=inner_product", "Knn::InnerProductSimilarity", true);
+    }
+
+    Y_UNIT_TEST(ManhattanMatchesGenericAndFallsBack) {
+        CheckMatchesGenericAndFallsBack("distance=manhattan", "Knn::ManhattanDistance");
+    }
+
+    Y_UNIT_TEST_QUAD(CosineMatchesGenericAndFallsBack, SimilarityIndex, SimilarityOrder) {
+        CheckMatchesGenericAndFallsBack(SimilarityIndex ? "similarity=cosine" : "distance=cosine",
+            SimilarityOrder ? "Knn::CosineSimilarity" : "Knn::CosineDistance", SimilarityOrder);
     }
 
     Y_UNIT_TEST(LegacyMemoryAdmissionFallsBack) {
-        CheckMatchesGenericAndFallsBack(false, false);
+        CheckMatchesGenericAndFallsBack("distance=euclidean", "Knn::EuclideanDistance", false, false);
     }
 }
 

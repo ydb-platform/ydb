@@ -2,6 +2,7 @@
 #include "kqp_executer_stats.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/kmeans_clusters.h>
 
 #include <ydb/core/kqp/common/kqp_resolve.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_memory.h>
@@ -257,11 +258,19 @@ bool TKqpVectorExecution::Poll(NYql::NDq::TDqSerializedBatch& result) {
     // sort unless these special values require it.
     NMiniKQL::TUnboxedValueVector ordered;
     batch.ForEachRow([&](const NUdf::TUnboxedValue& row) { ordered.emplace_back(row); });
-    const bool ascending = Settings.GetIndexSettings().metric()
-        != Ydb::Table::VectorIndexSettings::SIMILARITY_INNER_PRODUCT;
-    const auto less = [index = Settings.GetScoreColumnIndex(), ascending](const auto& left, const auto& right) {
-        return NMiniKQL::CompareValues(NUdf::EDataSlot::Float, ascending, true,
-            left.GetElement(index), right.GetElement(index)) < 0;
+    const auto& indexSettings = Settings.GetIndexSettings();
+    const bool cosineDistance = Plan.GetSortByCosineDistance();
+    const bool ascending = cosineDistance || (!NKMeans::IsCosineMetric(indexSettings)
+        && indexSettings.metric() != Ydb::Table::VectorIndexSettings::SIMILARITY_INNER_PRODUCT);
+    const auto sortKey = [index = Settings.GetScoreColumnIndex(), cosineDistance](const NUdf::TUnboxedValue& row) {
+        auto score = row.GetElement(index);
+        if (cosineDistance && score) {
+            score = NUdf::TUnboxedValuePod(1.0f - score.Get<float>());
+        }
+        return score;
+    };
+    const auto less = [&](const auto& left, const auto& right) {
+        return NMiniKQL::CompareValues(NUdf::EDataSlot::Float, ascending, true, sortKey(left), sortKey(right)) < 0;
     };
     if (!std::is_sorted(ordered.begin(), ordered.end(), less)) {
         std::sort(ordered.begin(), ordered.end(), less);

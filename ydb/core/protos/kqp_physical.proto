@@ -813,6 +813,9 @@ message TKqpPhyVectorExecution {
     }
     // In canonical result struct order, independent of SQL column hints.
     repeated TProjection Projection = 5;
+    // The score column holds cosine similarity for either cosine index metric.
+    // For CosineDistance ASC the SQL sort key is 1.0f minus that score.
+    bool SortByCosineDistance = 6;
 }
 
 message TKqpPhyTx {

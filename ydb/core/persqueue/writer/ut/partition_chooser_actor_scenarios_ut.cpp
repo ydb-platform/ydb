@@ -677,6 +677,29 @@ Y_UNIT_TEST(FastPath_ActiveWithSeqNo) {
     UNIT_ASSERT(env.Kqp->UpdateRequests >= 1);
 }
 
+Y_UNIT_TEST(MigrationFlags_FirstClassWithoutMappingKeepsOwnershipFastPath) {
+    TKqpSettings settings;
+    settings.Migration = true;
+    TEnv env(/*firstClassCitizen=*/true, /*useSrcIdMapping=*/false, settings);
+    env.IsServerless = true;
+    auto config = MakeSmConfig();
+    config.MutablePQTabletConfig()->SetYdbDatabasePath("/Root/local");
+    config.MutablePQTabletConfig()->SetTopicPath("/Root/local/topic-1");
+    config.MutablePQTabletConfig()->MutableId()->SetId(42);
+    AddPartition(config, 0);
+    env.SetupSm(std::move(config));
+    env.RegisterTablet(0, new TTabletMock(NKikimrPQ::ETopicPartitionStatus::Active, /*checkSeqNo=*/42));
+
+    env.StartSm("source");
+    auto result = env.WaitResult();
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 0);
+    UNIT_ASSERT(result->SeqNo);
+    UNIT_ASSERT_VALUES_EQUAL(*result->SeqNo, 42);
+    UNIT_ASSERT(env.Acl->Requests.empty());
+    UNIT_ASSERT(env.Kqp->Queries.empty());
+}
+
 Y_UNIT_TEST(EmptySourceId_RandomPartition) {
     TEnv env(/*fcc=*/true, /*mapping=*/false);
     auto config = MakeSmConfig();

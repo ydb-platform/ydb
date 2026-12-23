@@ -70,7 +70,7 @@ public:
 
     [[nodiscard]] bool Initialize(const NActors::TActorContext& ctx) {
         if (TableHelper.Initialize(ctx, SourceId)) {
-            MigrationEnabled = IsServerless && SourceId
+            MigrationEnabled = IsServerless && NeedTable(ctx)
                 && AppData(ctx)->FeatureFlags.GetEnableTopicSourceIdMappingById()
                 && AppData(ctx)->FeatureFlags.GetEnablePartitionMappingTableMigrationPhase1();
             if (MigrationEnabled) {

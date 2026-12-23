@@ -107,10 +107,12 @@ Y_UNIT_TEST_SUITE(TMoveDataTest) {
         NColumnShard::TPortionQueue queue;
         const auto portion = NOlap::NTest::MakeTestUncommittedPortion(TestPathId(), 1, 10);
         queue.Add(portion, true);
+        queue.Add(NOlap::NTest::MakeTestUncommittedPortion(TestPathId(), 2, 11), true);
         UNIT_ASSERT(queue.NextBatch(1).empty());
 
         portion->Commit(NOlap::TSnapshot(1, 1));
         queue.OnPortionAdded(portion->GetPortionId());
+        UNIT_ASSERT(queue.HasRewriteCandidates());
         const auto batch = queue.NextBatch(1);
         UNIT_ASSERT_VALUES_EQUAL(batch.size(), 1u);
         UNIT_ASSERT(batch.front() == portion);
@@ -125,16 +127,15 @@ Y_UNIT_TEST_SUITE(TMoveDataTest) {
             "move", std::vector<NOlap::TPortionInfo::TConstPtr>{ blocked, erased }, NOlap::NDataLocks::ELockCategory::Actualization);
         const std::vector<ui64> first{ 1 };
         UNIT_ASSERT_VALUES_EQUAL(f.ExtractPortionIds(), first);
-        UNIT_ASSERT(!f.Queue.OnlyRewriteCandidatesRemain());
         f.Queue.OnPortionErased(3);
         f.Queue.OnPortionRetired(1);
-        f.Queue.OnPortionErased(1);
         UNIT_ASSERT(f.ExtractPortionIds().empty());
-        UNIT_ASSERT(f.Queue.OnlyRewriteCandidatesRemain());
+        UNIT_ASSERT(f.Queue.HasRewriteCandidates());
 
         lock->Release(*f.Locks);
         f.AddPortion(4);
         UNIT_ASSERT_VALUES_EQUAL(f.ExtractPortionIds(), (std::vector<ui64>{ 2, 4 }));
+        f.Queue.OnPortionErased(1);
         f.Queue.OnPortionErased(4);
         f.Queue.OnRewriteAborted(4);
         f.Queue.OnRewriteAborted(2);

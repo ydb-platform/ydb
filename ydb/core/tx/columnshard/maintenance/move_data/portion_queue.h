@@ -37,8 +37,8 @@ public:
     void OnPortionRetired(ui64 id);
     void OnPortionErased(ui64 id);
 
-    bool OnlyRewriteCandidatesRemain() const {
-        return !RewriteQueue.empty() && RewriteQueue.size() == Entries.size();
+    bool HasRewriteCandidates() const {
+        return !RewriteQueue.empty();
     }
 
     std::vector<NOlap::TPortionInfo::TConstPtr> NextBatch(size_t limit);

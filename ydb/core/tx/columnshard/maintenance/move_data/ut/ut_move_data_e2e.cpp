@@ -2,6 +2,7 @@
 
 #include <ydb/core/base/blobstorage.h>
 #include <ydb/core/blobstorage/dsproxy/mock/model.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/columnshard/blobs_action/abstract/gc.h>
 #include <ydb/core/tx/columnshard/blobs_action/abstract/storages_manager.h>
@@ -61,7 +62,7 @@ std::vector<TLogoBlobID> LivePortionBlobs(const NFake::TProxyDS& proxy, const ui
 }
 
 // Private event ids repeat across components, so the type id alone does not identify TEvWriteIndex.
-const TEvPrivate::TEvWriteIndex* AsWriteIndex(IEventHandle::TPtr& ev) {
+const TEvPrivate::TEvWriteIndex* AsWriteIndex(const IEventHandle::TPtr& ev) {
     if (ev->GetTypeRewrite() != TEvPrivate::TEvWriteIndex::EventType || !ev->HasEvent()) {
         return nullptr;
     }
@@ -191,12 +192,16 @@ public:
         return ReassignPastWrittenData();
     }
 
+    auto DropTable() {
+        return SetupSchema(Runtime, Sender, TTestSchema::DropTableTxBody(TableId, 2), 1001);
+    }
+
     void DropTableWithPendingDeletes() {
         Controller->DisableBackground(EBackground::GC);
         const auto& index = Controller->GetTheOnlyShard()->GetIndexAs<NOlap::TColumnEngineForLogs>();
         UNIT_ASSERT_VALUES_EQUAL(index.GetTables().size(), 1u);
         const auto granule = index.GetTables().begin()->second;
-        const auto dropStep = SetupSchema(Runtime, Sender, TTestSchema::DropTableTxBody(TableId, 2), 1001);
+        const auto dropStep = DropTable();
         for (ui32 i = 0; i < 60 && !granule->IsErasable(); ++i) {
             AdvanceMediatorTime(Runtime, Sender, dropStep.Val() + i + 1);
             Wakeup(Runtime, Sender, TabletId);
@@ -591,6 +596,46 @@ Y_UNIT_TEST_SUITE(TColumnShardMoveDataE2E) {
         UNIT_ASSERT_C(!f.DriveGate(30), "Success before the target GC transaction completed");
         f.Runtime.Send(held.Release());
         f.AssertSuccess(f.DriveGate(150));
+    }
+
+    Y_UNIT_TEST(WaitsForMediatorTimeAfterRestart) {
+        TMoveDataFixture f;
+        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> replies(f.Runtime);
+        f.WriteAndReassignPastData();
+        UNIT_ASSERT(!replies.empty());
+        f.StartMove();
+        UNIT_ASSERT(!f.DriveGate(10));
+        UNIT_ASSERT(LivePortionBlobs(*f.NewGroupProxy, TabletId).empty());
+
+        replies.Stop().Unblock();
+        f.AssertSuccess(f.WaitForCleanupAndResponse(150));
+    }
+
+    Y_UNIT_TEST(DropTableAfterRewritePutCollectsReplacementBlobs) {
+        TMoveDataFixture f;
+        f.Controller->DisableBackground(EBackground::TTL);
+        f.WriteAndReassignPastData();
+        TBlockEvents<IEventHandle> rewrites(f.Runtime, [](const auto& ev) {
+            const auto* writeIndex = AsWriteIndex(ev);
+            return writeIndex && writeIndex->GetPutStatus() == NKikimrProto::OK &&
+                   std::dynamic_pointer_cast<NOlap::TTTLColumnEngineChanges>(writeIndex->IndexChanges);
+        });
+        f.StartMove();
+        UNIT_ASSERT(!f.DriveGate(150, {}, [&] {
+            return !rewrites.empty();
+        }));
+        UNIT_ASSERT(!rewrites.empty());
+        UNIT_ASSERT(!LivePortionBlobs(*f.NewGroupProxy, TabletId).empty());
+        f.DropTable();
+        rewrites.Stop().Unblock();
+
+        f.AssertSuccess(f.WaitForCleanupAndResponse(150));
+        // A same-generation delete can cancel Keep. First GC advances the barrier even on a quiet group.
+        f.Restart();
+        f.DriveGate(150, {}, [&] {
+            return LivePortionBlobs(*f.NewGroupProxy, TabletId).empty();
+        });
+        UNIT_ASSERT_C(LivePortionBlobs(*f.NewGroupProxy, TabletId).empty(), "replacement blobs survived DROP TABLE");
     }
 
     Y_UNIT_TEST(SuccessAfterTargetDeletesAreCollectedSurvivesRestart) {

@@ -48,6 +48,7 @@ private:
     std::deque<TRequest> Requests;
     std::optional<TRequestState> State;
     bool AllPortionsLoaded = false;
+    bool MediatorTimeReady = false;
 
     void TryStartNextRequest(const TActorContext& ctx);
     void StartScan(const TActorContext& ctx);
@@ -71,6 +72,7 @@ public:
     }
 
     void AcceptRequest(const TActorId& sender, THashSet<ui32> requested, const TActorContext& ctx);
+    void OnMediatorTimeReady(const TActorContext& ctx);
     void OnAllPortionsLoaded(const TActorContext& ctx);
     void Stop(const TActorContext& ctx);
     void OnShardWakeup();

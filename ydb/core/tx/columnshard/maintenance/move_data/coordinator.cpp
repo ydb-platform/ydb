@@ -111,14 +111,14 @@ void TMoveDataCoordinator::OnGCTaskFinished(const TActorContext& ctx) {
 
 void TMoveDataCoordinator::AcceptRequest(const TActorId& sender, THashSet<ui32> requested, const TActorContext& ctx) {
     Requests.push_back({ sender, std::move(requested) });
-    if (AllPortionsLoaded && !State) {
+    if (!State) {
         TryStartNextRequest(ctx);
     }
 }
 
 void TMoveDataCoordinator::TryStartNextRequest(const TActorContext& ctx) {
     YDB_LOG_ENSURE(!State);
-    if (Requests.empty()) {
+    if (!AllPortionsLoaded || !MediatorTimeReady || Requests.empty()) {
         return;
     }
     State.emplace();
@@ -133,6 +133,11 @@ void TMoveDataCoordinator::TryStartNextRequest(const TActorContext& ctx) {
     State->Phase = EPhase::ProcessingPortions;
     StartScan(ctx);
     TryTransitFromProcessingPortions(ctx);
+}
+
+void TMoveDataCoordinator::OnMediatorTimeReady(const TActorContext& ctx) {
+    MediatorTimeReady = true;
+    TryStartNextRequest(ctx);
 }
 
 void TMoveDataCoordinator::OnAllPortionsLoaded(const TActorContext& ctx) {
@@ -230,7 +235,7 @@ void TMoveDataCoordinator::OnShardWakeup() {
     if (State->ScanActor || !State->InFlightRewrites.empty()) {
         return;
     }
-    if (State->Portions.OnlyRewriteCandidatesRemain()) {
+    if (State->Portions.HasRewriteCandidates()) {
         TryStartPortionRewrites();
     }
 }

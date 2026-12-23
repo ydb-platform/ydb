@@ -1,5 +1,7 @@
 #include "columnshard_impl.h"
 
+#include "maintenance/move_data/coordinator.h"
+
 namespace NKikimr::NColumnShard {
 
 void TColumnShard::TryMakeMediatorTimeReady(const TActorContext& ctx) {
@@ -40,6 +42,7 @@ void TColumnShard::OnMediatorTimeReady() {
 
     RescheduleWaitingReads();
     DrainWriteQueue(ActorContext());
+    MoveDataCoordinator->OnMediatorTimeReady(ActorContext());
 }
 
 void TColumnShard::OnPlanStepAdvanced(const TActorContext& ctx) {

@@ -211,7 +211,17 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
             };
 
             if (op->Kind == EOperator::Replicate) {
-                auto& replicate = CastOperator<TOpReplicate>(*op).GetReplicate();
+                auto& port = CastOperator<TOpReplicate>(*op);
+                auto& replicate = port.GetReplicate();
+                if (IsMaterializedPort(port)) {
+                    if (opStageId == *port.GetInput()->Props.StageId) {
+                        continue;
+                    }
+                    stageBodies[opStageId] = NPhysicalConvertionUtils::TStageBody::Narrow(
+                        NPhysicalConvertionUtils::BuildReplicateOutput(makeStageInput(port), port, names, ctx));
+                    stagePos[opStageId] = op->Pos;
+                    continue;
+                }
                 if (!builtReplicates.insert(&replicate).second) {
                     continue;
                 }
@@ -291,8 +301,15 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
                 auto& join = CastOperator<TOpJoin>(*op);
                 Y_ENSURE(join.Props.UseBlockHashJoin.has_value(), "Physical join implementation has not been selected");
 
-                const auto leftInput = makeStageInput(*op);
-                const auto rightInput = makeStageInput(*op, 1);
+                auto leftInput = makeStageInput(*op);
+                if (IsMaterializedPort(*join.GetLeftInput())) {
+                    auto& port = CastOperator<TOpReplicate>(*join.GetLeftInput());
+                    if (!port.IsPrimary()) {
+                        leftInput = NPhysicalConvertionUtils::BuildReplicateOutput(leftInput, port, names, ctx);
+                    }
+                }
+                const auto rightInput = join.GetRightInput()->Props.StageId == opStageId
+                    ? currentStageBody.AsNarrow(ctx) : makeStageInput(*op, 1);
                 currentStageBody = Build<TPhysicalJoinBuilder>(join, ctx, op->Pos, names, leftInput, rightInput, *join.Props.UseBlockHashJoin, rboCtx.TypeCtx);
 
                 stageBodies[opStageId] = currentStageBody;

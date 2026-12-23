@@ -1,11 +1,13 @@
 #include "kqp_rules_include.h"
 
+#include <ydb/core/kqp/opt/rbo/copy_logical_subtree.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 
 #include <util/generic/map.h>
 
 #include <algorithm>
 #include <functional>
+#include <tuple>
 
 namespace NKikimr::NKqp {
 
@@ -131,6 +133,23 @@ bool HasReplicateParent(const TOpRead& read) {
     return read.Parents.front().first->Kind == EOperator::Replicate;
 }
 
+// Inlining evaluates the expression once for the lookup and once for the join.
+// A volatile predicate must run just once, before its branch is collected.
+bool CanInlineProjection(const TOpRead& read) {
+    auto current = std::cref<IOperator>(read);
+    while (current.get().Parents.size() == 1) {
+        const auto& parent = *current.get().Parents.front().first;
+        if (!IsMapOrFilter(parent.Kind)) {
+            break;
+        }
+        if (!CanDuplicateOperator(parent)) {
+            return false;
+        }
+        current = parent;
+    }
+    return true;
+}
+
 bool HasUniqueColumns(const TOpRead& read, const TInfoUnitRegistry& registry) {
     THashSet<TString> names;
     for (const auto id : read.GetColumns()) {
@@ -141,27 +160,63 @@ bool HasUniqueColumns(const TOpRead& read, const TInfoUnitRegistry& registry) {
     return true;
 }
 
-// Only add bounded branches that need no extra columns from storage. GetColumns()
-// can also contain range keys retained for OriginalPredicate after source pruning.
-void AppendCoveredReads(TReads& selected, const TReads& bounded, const TInfoUnitRegistry& registry) {
-    THashSet<TString> fetched;
-    for (const auto& read : selected) {
-        for (const auto id : read->GetSourceColumns()) {
-            fetched.insert(registry.Get(id).GetColumnName());
-        }
-    }
+struct TReadGroup {
+    TReads Ordinary;
+    TReads Materialized; // The scan itself feeds a lookup binding.
+    TReads Projected;    // Maps or filters precede the binding.
+};
 
-    const auto alreadyFetched = [&](TInfoUnitId id) {
-        return fetched.contains(registry.Get(id).GetColumnName());
-    };
-    for (const auto& read : bounded) {
-        if (CanEvaluateExtraRows(*read) && AllOf(read->GetSourceColumns(), alreadyFetched)) {
-            selected.push_back(read);
+TReadGroup ClassifyReads(const TReads& reads, const TInfoUnitRegistry& registry, bool allowChannelSpilling) {
+    TReadGroup group;
+    for (const auto& read : reads) {
+        // A port can supply only one output ID per source column.
+        if (!HasUniqueColumns(*read, registry)) {
+            continue;
+        }
+
+        auto current = std::cref<IOperator>(*read);
+        bool bounded = false;
+        while (current.get().Parents.size() == 1) {
+            const auto& parent = *current.get().Parents.front().first;
+            if (!IsMapOrFilter(parent.Kind) && !IsSortOrLimit(parent.Kind)) {
+                break;
+            }
+            bounded |= IsSortOrLimit(parent.Kind);
+            current = parent;
+        }
+
+        const auto& parents = current.get().Parents;
+        if (parents.empty() || !IsMaterializedPort(*parents.front().first)) {
+            if (allowChannelSpilling) {
+                group.Ordinary.push_back(read);
+            }
+        } else if (!bounded) {
+            // A sort or limit must keep its own stage before materialization.
+            auto& inputs = current.get().Kind == EOperator::Source ? group.Materialized : group.Projected;
+            inputs.push_back(read);
         }
     }
+    return group;
 }
 
-TReads SelectReadsToShare(const TReads& reads, const TInfoUnitRegistry& registry) {
+// GetColumns() can contain range keys retained for OriginalPredicate after source pruning.
+THashSet<TString> GetFetchedColumns(const TReads& reads, const TInfoUnitRegistry& registry) {
+    THashSet<TString> columns;
+    for (const auto& read : reads) {
+        for (const auto id : read->GetSourceColumns()) {
+            columns.insert(registry.Get(id).GetColumnName());
+        }
+    }
+    return columns;
+}
+
+bool IsCovered(const TOpRead& read, const THashSet<TString>& columns, const TInfoUnitRegistry& registry) {
+    return AllOf(read.GetSourceColumns(), [&](TInfoUnitId id) {
+        return columns.contains(registry.Get(id).GetColumnName());
+    });
+}
+
+TReads SelectOrdinaryReads(const TReads& reads, const TInfoUnitRegistry& registry) {
     if (reads.size() < 2) {
         return {};
     }
@@ -169,10 +224,6 @@ TReads SelectReadsToShare(const TReads& reads, const TInfoUnitRegistry& registry
     TReads selected;
     TReads bounded;
     for (const auto& read : reads) {
-        // A port can supply only one output ID per source column.
-        if (!HasUniqueColumns(*read, registry)) {
-            continue;
-        }
         auto& candidates = IsSortOrLimit(GetBranchConsumer(*read)) ? bounded : selected;
         candidates.push_back(read);
     }
@@ -182,13 +233,18 @@ TReads SelectReadsToShare(const TReads& reads, const TInfoUnitRegistry& registry
         return {};
     }
 
-    // Prefer a named source so its existing ports stay in place.
+    // Keep the named source and its ports in place.
     const auto named = std::ranges::find_if(selected, [](const auto& read) { return HasReplicateParent(*read); });
     if (named != selected.end()) {
         std::iter_swap(selected.begin(), named);
     }
     if (!bounded.empty()) {
-        AppendCoveredReads(selected, bounded, registry);
+        const auto columns = GetFetchedColumns(selected, registry);
+        for (const auto& read : bounded) {
+            if (IsCovered(*read, columns, registry) && CanEvaluateExtraRows(*read)) {
+                selected.push_back(read);
+            }
+        }
     }
     return selected;
 }
@@ -211,12 +267,13 @@ TColumnIds BuildProducerColumns(const TReads& reads, TInfoUnitRegistry& registry
     return columns;
 }
 
-TIntrusivePtr<TReplicate> GetOrCreateReplicate(TOpRead& read, TInfoUnitRegistry& registry) {
+TIntrusivePtr<TReplicate> GetOrCreateReplicate(TOpRead& read, TInfoUnitRegistry& registry, TReplicate::EMode mode) {
     const auto [parent, index] = read.Parents.front();
-    if (HasReplicateParent(read)) {
+    if (mode != TReplicate::EMode::CollectOutputs && HasReplicateParent(read)) {
         return TIntrusivePtr<TReplicate>(&CastOperator<TOpReplicate>(*parent).GetReplicate());
     }
     auto replicate = TReplicate::Create(parent->GetChild(index), read.Pos, registry);
+    replicate->Mode = mode;
     parent->SetChild(index, replicate->AddOutput());
     return replicate;
 }
@@ -243,12 +300,153 @@ void AttachRead(const TOpRead& read, TReplicate& replicate, const TColumnIds& co
     }
 }
 
-void ShareReads(const TReads& reads, TInfoUnitRegistry& registry) {
+bool ShareReads(const TReads& reads, TInfoUnitRegistry& registry, TReplicate::EMode mode) {
+    if (reads.size() < 2) {
+        return false;
+    }
     const auto columns = BuildProducerColumns(reads, registry);
-    const auto replicate = GetOrCreateReplicate(*reads.front(), registry);
+    const auto replicate = GetOrCreateReplicate(*reads.front(), registry, mode);
     for (size_t i = 1; i < reads.size(); ++i) {
         AttachRead(*reads[i], *replicate, columns, registry);
     }
+    return true;
+}
+
+// Only joins on the same materialized scan are compared here. Storage names
+// identify their columns even though each consumer has its own IDs.
+struct TProbeKey {
+    TString Path;
+    TString PathId;
+    TString Version;
+    TVector<std::pair<TString, TString>> Keys;
+    TVector<TString> Columns;
+
+    bool operator<(const TProbeKey& other) const {
+        return std::tie(Path, PathId, Version, Keys, Columns)
+             < std::tie(other.Path, other.PathId, other.Version, other.Keys, other.Columns);
+    }
+};
+
+using TLookupJoins = TVector<TIntrusivePtr<TOpJoin>>;
+using TProbeGroups = TMap<TProbeKey, TLookupJoins>;
+
+std::optional<TProbeKey> GetShareableProbeKey(const TOpJoin& join, const TInfoUnitRegistry& registry) {
+    if (join.GetRightInput()->Kind != EOperator::TableLookup || HasEqualNullsKey(join.JoinKeys)) {
+        return std::nullopt;
+    }
+
+    // One equality per prefix column determines the entire probe, including casts.
+    const auto& lookup = CastOperator<TOpTableLookup>(*join.GetRightInput());
+    if (lookup.Strategy != ELookupStrategy::LookupRows || lookup.Prefix || lookup.FetchedRowFilter
+        || lookup.LookupKeys.Items().size() != join.JoinKeys.Items().size()) {
+        return std::nullopt;
+    }
+
+    const auto table = TKqpTable(lookup.Table);
+    TProbeKey probe{
+        .Path = table.Path().StringValue(),
+        .PathId = table.PathId().StringValue(),
+        .Version = table.Version().StringValue(),
+    };
+    for (const auto& [left, right, _] : join.JoinKeys.Items()) {
+        probe.Keys.emplace_back(registry.Get(left).GetColumnName(), registry.Get(right).GetColumnName());
+    }
+    for (const auto id : lookup.GetColumns()) {
+        probe.Columns.push_back(registry.Get(id).GetColumnName());
+    }
+    std::ranges::sort(probe.Columns);
+    return probe;
+}
+
+void CollectLookupProbes(const TOpRead& read, TProbeGroups& probes, const TInfoUnitRegistry& registry) {
+    for (const auto& [port, _] : read.Parents) {
+        if (port->Parents.size() != 1 || !CastOperator<TOpReplicate>(*port).IsPrimary()) {
+            continue;
+        }
+        const auto [parent, index] = port->Parents.front();
+        if (index != 0 || parent->Kind != EOperator::Join) {
+            continue;
+        }
+        auto& join = CastOperator<TOpJoin>(*parent);
+        if (!join.GetLHSKeys().IsSubsetOf(read.GetColumns())) {
+            continue;
+        }
+        if (auto key = GetShareableProbeKey(join, registry)) {
+            probes[std::move(*key)].emplace_back(&join);
+        }
+    }
+}
+
+void ShareLookupProbe(const TLookupJoins& joins, TInfoUnitRegistry& registry) {
+    const auto lookup = CastOperator<TOpTableLookup>(joins.front()->GetRightInput());
+    TColumnIds columns;
+    for (const auto id : lookup->GetColumns()) {
+        if (!columns.emplace(registry.Get(id).GetColumnName(), id).second) {
+            return;
+        }
+    }
+
+    auto replicate = TReplicate::Create(lookup, lookup->Pos, registry);
+    joins.front()->SetRightInput(replicate->AddOutput());
+    for (size_t i = 1; i < joins.size(); ++i) {
+        const auto& other = CastOperator<TOpTableLookup>(*joins[i]->GetRightInput());
+        TSubstitutions bindings;
+        for (const auto id : other.GetColumns()) {
+            bindings.Add(columns.at(registry.Get(id).GetColumnName()), id);
+        }
+        joins[i]->SetRightInput(replicate->AddOutput(std::move(bindings)));
+    }
+}
+
+// Keep the existing binding on the first output. Reuse it only if doing so
+// won't store an extra filter or projection column for every input row.
+TReads SelectMaterializedOutputs(TReadGroup& group, const TInfoUnitRegistry& registry) {
+    const auto columns = GetFetchedColumns(group.Materialized, registry);
+    TReads outputs{group.Materialized.front()};
+    for (const auto& read : group.Projected) {
+        if (IsCovered(*read, columns, registry) && CanInlineProjection(*read)) {
+            group.Materialized.push_back(read);
+        } else {
+            outputs.push_back(read);
+        }
+    }
+    for (const auto& read : group.Ordinary) {
+        if (GetBranchConsumer(*read) == EOperator::UnionAll && IsCovered(*read, columns, registry)) {
+            group.Materialized.push_back(read);
+        }
+    }
+    return outputs;
+}
+
+bool ShareReadGroup(const TReads& reads, TInfoUnitRegistry& registry, bool allowChannelSpilling) {
+    if (reads.size() < 2) {
+        return false;
+    }
+
+    auto group = ClassifyReads(reads, registry, allowChannelSpilling);
+    if (group.Materialized.empty()) {
+        const auto ordinary = SelectOrdinaryReads(group.Ordinary, registry);
+        const bool shared = ShareReads(ordinary, registry, TReplicate::EMode::Channels);
+        const bool collected = ShareReads(group.Projected, registry, TReplicate::EMode::CollectOutputs);
+        return shared || collected;
+    }
+
+    // Identify identical probes before changing the ports of the original scans.
+    TProbeGroups probes;
+    if (allowChannelSpilling && group.Materialized.size() > 1) {
+        for (const auto& read : group.Materialized) {
+            CollectLookupProbes(*read, probes, registry);
+        }
+    }
+    const auto outputs = SelectMaterializedOutputs(group, registry);
+    const bool shared = ShareReads(group.Materialized, registry, TReplicate::EMode::MaterializeInput);
+    for (const auto& [_, joins] : probes) {
+        if (joins.size() > 1) {
+            ShareLookupProbe(joins, registry);
+        }
+    }
+    const bool collected = ShareReads(outputs, registry, TReplicate::EMode::CollectOutputs);
+    return shared || collected;
 }
 
 } // anonymous namespace
@@ -262,6 +460,9 @@ bool TShareRowReadsStage::CanFuseWithInput(const IUnaryOperator& op, const TRBOC
         return true;
     }
     const auto& port = CastOperator<TOpReplicate>(input);
+    if (port.GetReplicate().Mode == TReplicate::EMode::CollectOutputs) {
+        return IsMapOrFilter(op.Kind);
+    }
     const auto& producer = port.GetInput();
     if (props.WithEffects || producer->Kind != EOperator::Source || !GetShareableReadKey(CastOperator<TOpRead>(*producer), ctx)) {
         return false;
@@ -304,11 +505,7 @@ void TShareRowReadsStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
     auto& registry = root.PlanProps.InfoUnitRegistry;
     bool changed = false;
     for (const auto& [_, reads] : groups) {
-        const auto selected = SelectReadsToShare(reads, registry);
-        if (selected.size() > 1) {
-            ShareReads(selected, registry);
-            changed = true;
-        }
+        changed |= ShareReadGroup(reads, registry, AllowChannelSpilling);
     }
     if (changed) {
         root.RecomputeOutputIUsSubtree();

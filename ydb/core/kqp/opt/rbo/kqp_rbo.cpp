@@ -12,6 +12,22 @@ namespace NKqp {
 
 namespace {
 
+void ResolveMaterializedCtes(NJson::TJsonValue& plan, const THashMap<TString, TString>& names) {
+    for (const auto key : {"Subplan Name", "CTE Name"}) {
+        if (plan.Has(key)) {
+            auto& name = plan[key].GetStringSafe();
+            if (const auto* binding = names.FindPtr(name)) {
+                name = *binding;
+            }
+        }
+    }
+    if (plan.Has("Plans")) {
+        for (auto& child : plan["Plans"].GetArraySafe()) {
+            ResolveMaterializedCtes(child, names);
+        }
+    }
+}
+
 bool HasProperty(ui32 props, ui32 property) {
     return (props & property) == property;
 }
@@ -311,7 +327,20 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& r
         rboCtx.ExplainJson = enableCompilerOptimizations ? std::move(explainJson) : explainJson;
     }
 
-    return ConvertToPhysical(roots, rboCtx);
+    // Render expressions before physical lowering changes them. Only the transaction result
+    // names of materialized CTEs depend on the physical query.
+    auto query = ConvertToPhysical(roots, rboCtx);
+    THashMap<TString, TString> names;
+    for (const auto& root : roots) {
+        for (const auto& [id, cte] : root->PlanProps.MaterializedCtes) {
+            names.emplace(cte.PlanName, cte.BindingName);
+            names.emplace("CTE " + cte.PlanName, "CTE " + cte.BindingName);
+        }
+    }
+    if (!names.empty()) {
+        ResolveMaterializedCtes(*rboCtx.ExecutionJson, names);
+    }
+    return query;
 }
 } // namespace NKqp
 } // namespace NKikimr

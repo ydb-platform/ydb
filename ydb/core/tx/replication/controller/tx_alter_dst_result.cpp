@@ -103,7 +103,7 @@ public:
 
             if (target->GetDstState() == TReplication::EDstState::Done) {
                 for (auto* child : Replication->GetCdcChildren(tid)) {
-                    if (child->FinishAfterDetach()) {
+                    if (child->FinishPrepared()) {
                         db.Table<Schema::Targets>().Key(rid, child->GetId()).Update(
                             NIceDb::TUpdate<Schema::Targets::DstState>(child->GetDstState()),
                             NIceDb::TUpdate<Schema::Targets::CdcState>(child->GetCdc().SerializeAsString()));

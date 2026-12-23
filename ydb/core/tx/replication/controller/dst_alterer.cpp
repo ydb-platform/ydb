@@ -27,7 +27,11 @@ namespace NKikimr::NReplication::NController {
 
 using namespace NSchemeShard;
 
-enum class ECdcOperation { None, CompleteSetup, Detach };
+enum class ECdcOperation {
+    None,
+    CompleteSetup,
+    Detach,
+};
 
 struct TCdcDetachStream {
     TPathId PathId;
@@ -196,21 +200,20 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
             return Error(NKikimrScheme::StatusSchemeError, "Destination is not a topic");
         }
 
+        const auto& self = desc.GetSelf();
+        const auto& config = desc.GetPersQueueGroup().GetPQTabletConfig();
+        const auto& owner = config.GetReplicationSourceConsumer();
         if (IsStoppingCdc()) {
-            const auto& self = desc.GetSelf();
-            const auto& config = desc.GetPersQueueGroup().GetPQTabletConfig();
-            if (TPathId(self.GetSchemeshardId(), self.GetPathId()) != DstPathId
-                || config.GetReplicationSourceConsumer().empty())
-            {
+            const TPathId topicId(self.GetSchemeshardId(), self.GetPathId());
+            if (topicId != DstPathId || owner.empty()) {
                 return Error(NKikimrScheme::StatusPreconditionFailed, "Managed CDC topic identity changed");
             }
+
             if (!self.GetCreateFinished() || self.GetPathState() != NKikimrSchemeOp::EPathStateNoChanges) {
                 return Retry();
             }
         }
 
-        const auto& config = desc.GetPersQueueGroup().GetPQTabletConfig();
-        const auto& owner = config.GetReplicationSourceConsumer();
         const auto& consumer = TopicMirror.Config->GetConsumer();
         const bool owned = !consumer.empty() && owner == consumer;
         const bool detached = Switchover && !config.GetPartitionConfig().HasMirrorFrom();
@@ -243,7 +246,7 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
         tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup);
 
         auto& alter = *tx.MutableAlterPersQueueGroup();
-        alter.SetName(desc.GetSelf().GetName());
+        alter.SetName(self.GetName());
         alter.SetPathId(DstPathId.LocalPathId);
         auto& updated = *alter.MutablePQTabletConfig();
         updated.CopyFrom(config);
@@ -255,14 +258,13 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
 
         auto& partition = *updated.MutablePartitionConfig();
         if (startMirror) {
-            if (Kind == TReplication::ETargetKind::Topic) {
-                updated.SetReplicationSourceConsumer(consumer);
-            }
             auto& mirror = *partition.MutableMirrorFrom();
             mirror.CopyFrom(*TopicMirror.Config);
             if (Kind == TReplication::ETargetKind::CdcTopic) {
                 mirror.SetMirrorProducerId(false);
             } else {
+                updated.SetReplicationSourceConsumer(consumer);
+
                 ui32 rootPartitions = 0;
                 for (const auto& p : desc.GetPersQueueGroup().GetPartitions()) {
                     if (p.ParentPartitionIdsSize() == 0) {
@@ -314,7 +316,7 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
         // Advance the path version even on an already stopped topic to fence a delayed mirror start.
         auto& condition = *tx.AddApplyIf();
         condition.SetPathId(DstPathId.LocalPathId);
-        condition.SetPathVersion(desc.GetSelf().GetPathVersion());
+        condition.SetPathVersion(self.GetPathVersion());
 
         IncreasingPartitionCount = alter.HasTotalGroupCount();
         SendAlter(tx);

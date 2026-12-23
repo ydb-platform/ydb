@@ -96,6 +96,13 @@ class TLiveCdcMirror {
         }, path);
     }
 
+    static void WaitForCdcActivation(TEnv<>& env) {
+        WaitForReplication(env, [&] {
+            return env.GetDescription(DestinationFeed).GetPathDescription().GetCdcStreamDescription().GetState()
+                == NKikimrSchemeOp::ECdcStreamStateReady;
+        }, "CDC activation");
+    }
+
     static void WaitForRow(TEnv<>& env, ui32 key, ui32 value) {
         const auto query = Sprintf("SELECT key FROM `/Root/replica` WHERE key = %uu AND value = %uu;", key, value);
         WaitForReplication(env, [&] {
@@ -134,6 +141,17 @@ class TLiveCdcMirror {
         }, "destination data and consumer offsets");
     }
 
+    static void SeedTable(TEnv<>& env, const char* path) {
+        Scheme(env, Sprintf("CREATE TABLE `%s` (key Uint32, value Uint32, PRIMARY KEY (key));", path));
+        Scheme(env, Sprintf("ALTER TABLE `%s` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');", path));
+        Execute(env, Sprintf("UPSERT INTO `%s` (key, value) VALUES (1u, 10u);", path));
+    }
+
+    static void SetupSource(TEnv<>& env) {
+        RegisterReplicationService(env);
+        env.RunCall([&] { SeedTable(env, "/Root/source"); });
+    }
+
     static void CreateReplication(TEnv<>& destination, const TString& sourceEndpoint, bool global = false) {
         const char* options = global
             ? R"(CONSISTENCY_LEVEL = "GLOBAL", ALLOW_ROW_FOR_TOPICS_IN_GLOBAL = TRUE, AVAILABILITY_PERIOD = Interval('PT2H'))"
@@ -141,6 +159,12 @@ class TLiveCdcMirror {
         Scheme(destination, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
                 %s, INITIAL_SCAN = TRUE);)", sourceEndpoint.c_str(), options));
+    }
+
+    static void CreateSwitchover(TEnv<>& destination, const TString& sourceEndpoint) {
+        AdminExec(destination, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`
+            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
+                CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "SWITCHOVER");)", sourceEndpoint.c_str()));
     }
 
     void ReplicateInitialRow(const TString& expectedPath, bool global = false) {
@@ -198,15 +222,6 @@ public:
         UNIT_ASSERT(!DescribeReplication(env).GetManagesChangefeeds());
     }
 
-    static void SetupSource(TEnv<>& env) {
-        RegisterReplicationService(env);
-        env.RunCall([&] {
-            Scheme(env, "CREATE TABLE `/Root/source` (key Uint32, value Uint32, PRIMARY KEY (key));");
-            Scheme(env, "ALTER TABLE `/Root/source` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');");
-            Execute(env, "UPSERT INTO `/Root/source` (key, value) VALUES (1u, 10u);");
-        });
-    }
-
     static void ResumeBeforeParentAttachment() {
         TEnv<> env(CdcReplicationFlags(), true, ERuntimeMode::Simulated);
         SetupSource(env);
@@ -244,12 +259,8 @@ public:
             }
         });
         env.RunCall([&] {
-            Scheme(env, "CREATE TABLE `/Root/replica` (key Uint32, value Uint32, PRIMARY KEY (key));");
-            Scheme(env, "ALTER TABLE `/Root/replica` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');");
-            Execute(env, "UPSERT INTO `/Root/replica` (key, value) VALUES (1u, 10u);");
-            AdminExec(env, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`
-                WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
-                    CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "SWITCHOVER");)", env.GetEndpoint().c_str()));
+            SeedTable(env, "/Root/replica");
+            CreateSwitchover(env, env.GetEndpoint());
         });
         WaitForReplication(env, [&] { return blocked; }, "CDC preparation after table attachment");
         Pause(env);
@@ -296,10 +307,7 @@ public:
         runtime.Send(started.Release());
         runtime.Send(altered.Release());
 
-        WaitForReplication(env, [&] {
-            return env.GetDescription(DestinationFeed).GetPathDescription().GetCdcStreamDescription().GetState()
-                == NKikimrSchemeOp::ECdcStreamStateReady;
-        }, "CDC activation after deferred DONE");
+        WaitForCdcActivation(env);
     }
 
     static void DeferredDoneDuringSetup() {
@@ -365,10 +373,7 @@ public:
         }, "parent waiting for the stopped mirror");
         holdResume.Remove();
         env.SendAsync(controller, new TEvPrivate::TEvResumeDeferredAlter(rid));
-        WaitForReplication(env, [&] {
-            return env.GetDescription(DestinationFeed).GetPathDescription().GetCdcStreamDescription().GetState()
-                == NKikimrSchemeOp::ECdcStreamStateReady;
-        }, "CDC activation after detach");
+        WaitForCdcActivation(env);
     }
 
     static void DropRetriesUnavailableMirror() {
@@ -410,16 +415,10 @@ public:
         DropWithAbsentStream(forceDone, sourceFeedId);
     }
 
-    void CreateSwitchover() {
-        AdminExec(Destination, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`
-            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
-                CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "SWITCHOVER");)", Source.GetEndpoint().c_str()));
-    }
-
     void SwitchoverWithoutDestinationStream(bool forceDone) {
         const auto sourceFeedId = Source.GetPathId(SourceFeed);
         Scheme(Destination, "CREATE TABLE `/Root/replica` (key Uint32, value Uint32, PRIMARY KEY (key));");
-        CreateSwitchover();
+        CreateSwitchover(Destination, Source.GetEndpoint());
         WaitForState(NKikimrReplication::TReplicationState::kError, "CDC switchover requires an existing destination stream");
         DropWithAbsentStream(forceDone, sourceFeedId);
     }
@@ -430,7 +429,7 @@ public:
         Scheme(Destination, "ALTER TABLE `/Root/replica` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'KEYS_ONLY');");
         const auto feedId = Destination.GetPathId(DestinationFeed);
 
-        CreateSwitchover();
+        CreateSwitchover(Destination, Source.GetEndpoint());
         WaitForState(NKikimrReplication::TReplicationState::kError, "CDC destination stream configuration changed");
         DropAndCheckSource(sourceFeedId);
 

@@ -37,7 +37,7 @@ public:
 
     NKikimrReplicationController::TCdcTarget& GetCdc();
     const NKikimrReplicationController::TCdcTarget& GetCdc() const;
-    bool FinishAfterDetach();
+    bool FinishPrepared();
     bool ActivateOnDetach() const;
     bool PrepareForceDone(const TActorContext& ctx);
     bool PrepareDropDuringCreation(bool cascade, bool abandonSource, const TActorContext& ctx);
@@ -52,6 +52,7 @@ public:
 private:
     struct TConfig;
 
+    void Finish();
     bool CanDetachWithoutStream() const override;
     IActor* MakeDstCreator(const TActorContext& ctx, bool probeOnly) const override;
     IActor* MakeStreamRemover(const TActorContext& ctx) const override;

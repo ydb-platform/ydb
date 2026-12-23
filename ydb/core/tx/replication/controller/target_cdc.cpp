@@ -36,22 +36,20 @@ TTargetCdcTopic::TTargetCdcTopic(TReplication* replication, ui64 id, const IConf
 TTargetCdcTopic::~TTargetCdcTopic() = default;
 
 bool TTargetCdcTopic::IsPrepared() const {
-    switch (Cdc->GetPhase()) {
-    case TCdc::PREPARED:
-    case TCdc::FINISHED:
-        return true;
-    default:
-        return false;
-    }
+    return EqualToOneOf(Cdc->GetPhase(), TCdc::PREPARED, TCdc::FINISHED);
 }
 
-bool TTargetCdcTopic::FinishAfterDetach() {
+void TTargetCdcTopic::Finish() {
+    Cdc->SetPhase(TCdc::FINISHED);
+    SetDstState(EDstState::Done);
+}
+
+bool TTargetCdcTopic::FinishPrepared() {
     if (Cdc->GetPhase() == TCdc::FINISHED) {
         return false;
     }
     Y_ABORT_UNLESS(Cdc->GetPhase() == TCdc::PREPARED);
-    Cdc->SetPhase(TCdc::FINISHED);
-    SetDstState(EDstState::Done);
+    Finish();
     return true;
 }
 
@@ -79,8 +77,7 @@ void TTargetCdcTopic::CompleteCreate(const TPathId& topicPathId, const TPathId& 
     const auto* replication = GetReplication();
     if (replication->GetState() == TReplication::EState::Removing) {
         // Initial setup leaves the disabled stream without a mirrorer.
-        Cdc->SetPhase(TCdc::FINISHED);
-        SetDstState(EDstState::Done);
+        Finish();
     } else if (replication->GetDesiredState() == TReplication::EState::Done
         && Cdc->GetPhase() == TCdc::STOPPING)
     {
@@ -99,8 +96,7 @@ bool TTargetCdcTopic::PrepareForceDone(const TActorContext& ctx) {
 
     if (Cdc->HasSourceStream() && !Cdc->HasInitialCreateTxId()) {
         // Cancel source preparation before any destination DDL. Keep its cleanup metadata.
-        SetDstState(TReplication::EDstState::Done);
-        Cdc->SetPhase(TCdc::FINISHED);
+        Finish();
         if (GetStreamState() != TReplication::EStreamState::Error) {
             SetIssue({});
         }
@@ -155,17 +151,12 @@ bool TTargetCdcTopic::KeepCreateDuringAlter(const TActorContext& ctx) {
 }
 
 bool TTargetCdcTopic::PrepareDirectDrop() {
-    if (Cdc->GetPhase() == TCdc::FINISHED) {
-        return false;
+    if (IsPrepared()) {
+        return FinishPrepared();
     }
 
-    if (Cdc->GetPhase() == TCdc::PREPARED) {
-        Cdc->SetPhase(TCdc::FINISHED);
-        SetDstState(EDstState::Done);
-    } else {
-        Cdc->SetPhase(TCdc::STOPPING);
-        SetDstState(EDstState::Alter);
-    }
+    Cdc->SetPhase(TCdc::STOPPING);
+    SetDstState(EDstState::Alter);
     return true;
 }
 
@@ -178,8 +169,7 @@ bool TTargetCdcTopic::FinishAbsentStream(const TActorContext& ctx) {
     }
 
     Cdc->ClearInitialCreateTxId();
-    Cdc->SetPhase(TCdc::FINISHED);
-    SetDstState(EDstState::Done);
+    Finish();
     Shutdown(ctx);
     return true;
 }
@@ -190,8 +180,7 @@ bool TTargetCdcTopic::OnDstAltered(const TActorContext& ctx) {
     }
 
     if (GetReplication()->GetState() == TReplication::EState::Removing) {
-        Cdc->SetPhase(TCdc::FINISHED);
-        SetDstState(EDstState::Done);
+        Finish();
     } else {
         Cdc->SetPhase(TCdc::PREPARED);
     }
@@ -252,19 +241,14 @@ void TTargetCdcTopic::Progress(const TActorContext& ctx) {
     }
 
     if (GetDstState() == EDstState::Alter) {
-        switch (Cdc->GetPhase()) {
-        case TCdc::RUNNING:
-            if (replication->GetDesiredState() == TReplication::EState::Done) {
-                return; // No CDC handoff policy has been admitted.
-            }
-            break;
-        case TCdc::PREPARED:
-        case TCdc::FINISHED:
+        if (IsPrepared()) {
             return;
-        default:
-            break;
+        }
+        if (Cdc->GetPhase() == TCdc::RUNNING && replication->GetDesiredState() == TReplication::EState::Done) {
+            return; // No CDC handoff policy has been admitted.
         }
     }
+
     TTargetTopic::Progress(ctx);
 }
 

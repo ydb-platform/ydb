@@ -33,10 +33,11 @@ The final output is drained after checkpoint progress and validated as well.
 Exact output multiplicity is not asserted because replay can add valid rows.
 
 `tests/test_streamlookup.py` contains fast mocked validator tests.
-`tests/test_workload.py` starts a real cluster and enables the SLJ probes and
-required server settings. Standalone runs enable them with `--streamlookup` and
-provide `--mon-endpoint` for every execution node. `--duration` controls traffic
-generation in seconds; setup, recovery checks, and draining add time.
+`tests/test_workload.py` covers the original windowed workload on a real cluster.
+To run the additional probes, pass `--streamlookup` and provide `--mon-endpoint`
+for every execution node. Enable local StreamLookup joins, fullscan, shuffle
+mode and streaming query counters on the cluster. The `--duration` option controls
+traffic generation in seconds. Setup, recovery checks and draining add time.
 
 ## Deferred work and limits
 

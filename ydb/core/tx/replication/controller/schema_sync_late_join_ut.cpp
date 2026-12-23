@@ -1143,16 +1143,12 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
                 << "` SET (" << settings << ");");
         }
 
-        // Requested: the poll interval may be too long to wait for.
+        // Requested: the poll interval may be too long to wait for. Sent once: a request during a round queues another.
         void ForceRound() {
             const auto since = TInstant::Now();
-            Env.WaitFor([&] {
-                ForwardToTablet(Env.Destination.GetRuntime(), Env.ControllerId, Env.Destination.GetSender(),
-                    new TEvPrivate::TEvRunSchemaSyncRound(Env.GetReplicationId(), true));
-                Sleep(TDuration::MilliSeconds(200));
-                const auto last = Env.Describe().GetSchemaSync().GetLastRoundTime();
-                return TInstant::Seconds(last.seconds()) + TDuration::MicroSeconds(last.nanos() / 1000) > since;
-            }, "requested round");
+            ForwardToTablet(Env.Destination.GetRuntime(), Env.ControllerId, Env.Destination.GetSender(),
+                new TEvPrivate::TEvRunSchemaSyncRound(Env.GetReplicationId(), true));
+            Env.WaitRound(since);
         }
 
         void Release() {
@@ -1207,6 +1203,9 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
 
         const auto desc = env.Describe();
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjects(0).GetTargetId(), desc.GetTargets(0).GetId(),
+            desc.ShortDebugString());
         UNIT_ASSERT_C(!TString(desc.ShortDebugString()).Contains("cannot be followed"), desc.ShortDebugString());
         join.Release();
     }

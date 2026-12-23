@@ -209,6 +209,25 @@ public:
         UNIT_ASSERT(storage->HasToDelete(NOlap::TUnifiedBlobId(OldGroup, blobs.front()), static_cast<NOlap::TTabletId>(TabletId)));
     }
 
+    TAutoPtr<IEventHandle> HoldTargetGCCompletion() {
+        TAutoPtr<IEventHandle> held;
+        auto observer = Runtime.AddObserver<TEvPrivate::TEvGarbageCollectionFinished>([&](auto& ev) {
+            const auto& deletes = ev->Get()->Action->GetBlobsToRemove().GetDirect();
+            for (auto it = deletes.GetIterator(); it.IsValid(); ++it) {
+                if (it.GetBlobId().GetDsGroup() == OldGroup) {
+                    held.Reset(ev.Release());
+                    break;
+                }
+            }
+        });
+        Controller->EnableBackground(EBackground::GC);
+        DriveGate(150, {}, [&] {
+            return !!held;
+        });
+        UNIT_ASSERT(held);
+        return held;
+    }
+
     // Stand in for the mediator so cleanup can advance past the rewrite's removal snapshot.
     TEvTablet::TEvMoveDataResponse::TPtr WaitForCleanupAndResponse(ui32 steps, TActorId recipient = {}) {
         return DriveGate(steps, [&](ui32) {
@@ -558,6 +577,20 @@ Y_UNIT_TEST_SUITE(TColumnShardMoveDataE2E) {
         f.Controller->EnableBackground(EBackground::GC);
         f.AssertSuccess(f.DriveGate(150));
         UNIT_ASSERT(LivePortionBlobs(*f.OldGroupProxy, TabletId).empty());
+    }
+
+    Y_UNIT_TEST(OnlyTargetGroupWaitsForInFlightGC) {
+        TMoveDataFixture f;
+        f.WriteAndReassignPastData();
+        f.DropTableWithPendingDeletes();
+        auto held = f.HoldTargetGCCompletion();
+
+        f.StartMove({ MidGroup });
+        f.AssertSuccess(f.DriveGate(150));
+        f.StartMove({ OldGroup });
+        UNIT_ASSERT_C(!f.DriveGate(30), "Success before the target GC transaction completed");
+        f.Runtime.Send(held.Release());
+        f.AssertSuccess(f.DriveGate(150));
     }
 
     Y_UNIT_TEST(SuccessAfterTargetDeletesAreCollectedSurvivesRestart) {

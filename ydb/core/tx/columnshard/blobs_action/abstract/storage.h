@@ -165,15 +165,18 @@ public:
         StartGCAction(action);
     }
 
-    bool IsGCInProgress() const {
-        return CurrentGCAction && CurrentGCAction->IsInProgress();
+    const TBlobsByTablet& GetInFlightDirectDeletes() const {
+        if (CurrentGCAction && CurrentGCAction->IsInProgress()) {
+            return CurrentGCAction->GetBlobsToRemove().GetDirect();
+        }
+        return Default<TBlobsByTablet>();
     }
 
     [[nodiscard]] std::shared_ptr<IBlobsGCAction> CreateGC() {
         YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_BLOBS,
             {"storageId", GetStorageId()},
             {"tabletId", GetSelfTabletId()});
-        if (IsGCInProgress()) {
+        if (CurrentGCAction && CurrentGCAction->IsInProgress()) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_BLOBS, "",
                 {"event", "gc_in_progress"});
             return nullptr;

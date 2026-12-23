@@ -68,11 +68,9 @@ void TMoveDataCoordinator::TryTransitFromProcessingPortions(const TActorContext&
 void TMoveDataCoordinator::TransitToWaitingForGC(const TActorContext& ctx) {
     if (!State->Request.Groups.empty()) {
         CollectPendingBlobDeletes();
-        // A running task has already extracted its deletes from the manager.
-        const auto storage = Self->GetStoragesManager()->GetDefaultOperator();
-        if (!State->PendingBlobDeletes.empty() || storage->IsGCInProgress()) {
+        if (!State->PendingBlobDeletes.empty()) {
             State->Phase = EPhase::WaitingForGC;
-            storage->SetOnGCTaskFinished([this] {
+            Self->GetStoragesManager()->GetDefaultOperator()->SetOnGCTaskFinished([this] {
                 OnGCTaskFinished(Self->ActorContext());
             });
             ReportProgress();
@@ -83,11 +81,18 @@ void TMoveDataCoordinator::TransitToWaitingForGC(const TActorContext& ctx) {
 }
 
 void TMoveDataCoordinator::CollectPendingBlobDeletes() {
-    const auto& storage = Self->GetStoragesManager()->GetDefaultOperator();
-    for (const auto& [blob, _] : storage->GetBlobsToDelete()) {
+    const auto collect = [this](const NOlap::TUnifiedBlobId& blob) {
         if (blob.GetLogoBlobId().TabletID() == Self->TabletID() && State->Request.Groups.contains(blob.GetDsGroup())) {
             State->PendingBlobDeletes.insert(blob);
         }
+    };
+    const auto storage = Self->GetStoragesManager()->GetDefaultOperator();
+    for (const auto& [blob, _] : storage->GetBlobsToDelete()) {
+        collect(blob);
+    }
+    // GC extracts deletes from the queues before committing their removal.
+    for (auto it = storage->GetInFlightDirectDeletes().GetIterator(); it.IsValid(); ++it) {
+        collect(it.GetBlobId());
     }
 }
 

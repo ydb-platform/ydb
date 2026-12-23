@@ -1304,7 +1304,8 @@ void THive::Handle(TEvHive::TEvReassignTablet::TPtr &ev) {
     if (tablet != nullptr) {
         // A batch request may have been queued before the tablet was stopped or seized.
         if (!tablet->CanParticipateInReassign()
-                && Find(tablet->ActorsToNotifyOnRestart, ev->Sender) != tablet->ActorsToNotifyOnRestart.end()) {
+                && Find(tablet->ActorsToNotifyOnRestart, ev->Sender) != tablet->ActorsToNotifyOnRestart.end())
+        {
             Send(ev->Sender, new TEvPrivate::TEvRestartCancelled(tablet->GetFullTabletId()));
             return;
         }

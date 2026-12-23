@@ -71,8 +71,13 @@ Y_UNIT_TEST_SUITE(TReassignTabletSelection) {
             if (explicitId) {
                 f.Selection.TabletFilter.TabletId = TTabletId(1);
             }
-            for (auto state : {ETabletState::ReadyToWork, ETabletState::BlockStorage,
-                    ETabletState::GroupAssignment, ETabletState::Stopped, ETabletState::Deleting}) {
+            for (auto state : {
+                    ETabletState::ReadyToWork,
+                    ETabletState::BlockStorage,
+                    ETabletState::GroupAssignment,
+                    ETabletState::Stopped,
+                    ETabletState::Deleting,
+            }) {
                 tablet.State = state;
                 const bool eligible = state == ETabletState::ReadyToWork
                     || state == ETabletState::BlockStorage || state == ETabletState::GroupAssignment;

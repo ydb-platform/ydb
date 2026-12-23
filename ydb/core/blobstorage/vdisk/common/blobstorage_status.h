@@ -31,6 +31,7 @@ namespace NKikimr {
             const TInstant &now,
             bool replDone,
             bool durabilityReplDone,
-            bool isReadOnly);
+            bool isReadOnly,
+            bool replicatedBeforeSoloRecovery);
 
 } // NKikimr

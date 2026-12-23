@@ -34,10 +34,10 @@ bool ConfirmsTransition(const NKikimrBlobStorage::TEvVStatusResult& status, cons
         const TMirror3dcGroupConfiguration& current, const TMirror3dcGroupConfiguration& next) {
     if (!status.HasVDiskID() || VDiskIDFromVDiskID(status.GetVDiskID()) != expected
             || status.GetStatus() != NKikimrProto::OK || !status.GetJoinedGroup()
-            || !status.GetReplicated() || status.GetIsReadOnly()) {
+            || status.GetIsReadOnly()) {
         return false;
     }
-    if (status.GetDurabilityReplicated()) {
+    if (status.GetReplicated() && status.GetDurabilityReplicated()) {
         return true;
     }
     // Only active Solo recovery needs the returning realm for metadata sync (W=2+2).
@@ -48,7 +48,8 @@ bool ConfirmsTransition(const NKikimrBlobStorage::TEvVStatusResult& status, cons
     using G = NKikimrBlobStorage::TGroupState;
     const bool cancel = (current.State == G::DC_SOLO_RECOVERY_INV1 && next.State == G::DC_SOLO_INV1)
         || (current.State == G::DC_SOLO_RECOVERY_INV2 && next.State == G::DC_SOLO_INV2);
-    return cancel && IsAllowedMirror3dcGroupTransition(current, next)
+    return cancel && (status.GetReplicated() || status.GetReplicatedBeforeSoloRecovery())
+        && IsAllowedMirror3dcGroupTransition(current, next)
         && IsIncluded(current.Realms[expected.FailRealm]) && IsIncluded(next.Realms[expected.FailRealm]);
 }
 

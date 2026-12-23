@@ -16,6 +16,11 @@ TVDiskGroupConfig MakeVDiskGroupConfig(const TBlobStorageGroupInfo& info, ui64 i
     std::optional<ui32> metadataGeneration);
 bool CanStartWithGroupConfig(const TVDiskGroupConfig& stored, const TVDiskGroupConfig& current);
 
+// Carry only progress proved by this incarnation. The result is committed before serving the group.
+void PrepareMetadataSync(const TVDiskGroupConfig& stored, TVDiskGroupConfig& current,
+    ui32 selfRealm, bool replicated);
+bool CanConfirmLocalFinal(const TVDiskGroupConfig& config);
+
 struct TEvCommitVDiskMetadata : public TEventLocal<TEvCommitVDiskMetadata, TEvBlobStorage::EvCommitVDiskMetadata> {
     std::optional<NKikimrVDiskData::TElectionState> ElectionState;
     std::optional<TVDiskGroupConfig> GroupConfig;

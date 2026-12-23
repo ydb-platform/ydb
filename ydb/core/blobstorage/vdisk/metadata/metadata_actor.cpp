@@ -53,6 +53,68 @@ bool CanStartWithGroupConfig(const TVDiskGroupConfig& stored, const TVDiskGroupC
             || google::protobuf::util::MessageDifferencer::Equals(before, after));
 }
 
+void PrepareMetadataSync(const TVDiskGroupConfig& stored, TVDiskGroupConfig& current,
+        ui32 selfRealm, bool replicated) {
+    using G = NKikimrBlobStorage::TGroupState;
+    const auto& before = stored.GetGroup();
+    const auto& after = current.GetGroup();
+    const ui32 generation = after.GetGroupGeneration();
+    const bool intact = stored.HasGroup() && stored.HasIncarnationGuid()
+        && stored.GetIncarnationGuid() == current.GetIncarnationGuid() && before.GetGroupID() == after.GetGroupID();
+    // Discard progress from versions which could certify the returning realm without
+    // contacting the original one. Keep the placement for rollback checks.
+    if (intact && stored.HasRequireTwoRealmSync() && stored.HasMetadataGeneration()
+            && stored.GetMetadataGeneration() <= before.GetGroupGeneration()) {
+        current.SetMetadataGeneration(stored.GetMetadataGeneration());
+    }
+    const bool same = intact && before.GetGroupGeneration() == generation;
+    const bool adjacent = intact && generation && before.GetGroupGeneration() == generation - 1;
+    const auto state = after.GetMirror3dcState();
+    // Returning from Solo, skipping generations or starting with no history must
+    // first cover both included realms. A normal first exclusion is already fenced
+    // by the DC_FAILURE repair. INV2_PENDING must tolerate losing its second realm.
+    const bool completed = same && current.HasMetadataGeneration() && current.GetMetadataGeneration() == generation
+        && !stored.GetRequireTwoRealmSync();
+    current.SetRequireTwoRealmSync(state == G::DC_FAILURE_INV1 && !completed
+        && !(adjacent && before.GetMirror3dcState() == G::DC_FAILURE));
+
+    const bool active = state == G::DC_SOLO_RECOVERY_INV1 || state == G::DC_SOLO_RECOVERY_INV2;
+    if (active && current.HasMetadataGeneration() && before.RingsSize() == 3 && after.RingsSize() == 3
+            && selfRealm < 3 && IsIncluded(after.GetRings(selfRealm).GetState())) {
+        const bool widening = (state == G::DC_SOLO_RECOVERY_INV1 && before.GetMirror3dcState() == G::DC_SOLO_RECOVERY_INV1_PENDING)
+            || (state == G::DC_SOLO_RECOVERY_INV2 && before.GetMirror3dcState() == G::DC_SOLO_RECOVERY_INV2_PENDING);
+        if ((same && stored.GetReplicatedBeforeSoloRecovery()) || (adjacent && widening && replicated
+                && current.GetMetadataGeneration() == generation - 1
+                && IsIncluded(before.GetRings(selfRealm).GetState()))) {
+            current.SetReplicatedBeforeSoloRecovery(true);
+        }
+    }
+}
+
+bool CanConfirmLocalFinal(const TVDiskGroupConfig& config) {
+    using G = NKikimrBlobStorage::TGroupState;
+    if (!config.HasRequireTwoRealmSync() || config.GetRequireTwoRealmSync() || !config.HasMetadataGeneration()) {
+        return false;
+    }
+    const auto state = config.GetGroup().GetMirror3dcState();
+    const ui32 generation = config.GetGroup().GetGroupGeneration();
+    const ui32 synced = config.GetMetadataGeneration();
+    const bool current = generation && synced == generation;
+    const bool previous = synced && generation && synced == generation - 1;
+    switch (state) {
+        case G::DC_FAILURE_INV1:
+            return current;
+        case G::DC_FAILURE_INV2_PENDING:
+        case G::DC_FAILURE_INV2:
+            return current || previous;
+        case G::DC_SOLO_RECOVERY_INV1:
+        case G::DC_SOLO_RECOVERY_INV2:
+            return (current || previous) && config.GetReplicatedBeforeSoloRecovery();
+        default:
+            return false;
+    }
+}
+
 class TMetadataActor : public TActor<TMetadataActor> {
     TIntrusivePtr<TVDiskLogContext> LogCtx;
     NKikimrVDiskData::TMetadataEntryPoint MetadataEntryPoint;

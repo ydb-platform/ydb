@@ -306,7 +306,7 @@ namespace NKikimr {
         void SyncGuid(const TActorContext &ctx) {
             Become(&TThis::SyncGuidStateFunc);
             GuidRecoveryId = ctx.Register(CreateVDiskGuidRecoveryActor(SyncerCtx->VCtx, GInfo, CommitterId, SelfId(),
-                LocalSyncerState, SyncerCtx->Config->BaseInfo.ReadOnly));
+                LocalSyncerState, SyncerCtx->Config->BaseInfo.ReadOnly, SyncerData->ConfirmLocalFinalGeneration));
             ActiveActors.Insert(GuidRecoveryId, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
             Phase = TPhaseVal::PhaseSyncGuid;
         }

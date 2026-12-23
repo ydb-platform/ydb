@@ -87,6 +87,8 @@ namespace NKikimr {
         // Global stat about huge heap fragmentation
         THugeHeapFragmentation HugeHeapFragmentation;
         friend class TDskSpaceTrackerActor;
+        std::atomic<ui64> RecoveryEpoch;
+        std::atomic<ui64> UnfencedPeers = Max<ui64>(); // nothing is known until the syncer recovers the GUID
 
     public:
         TLogger Logger;
@@ -107,6 +109,34 @@ namespace NKikimr {
                 TReplQuoter::TPtr replNodeResponseQuoter = nullptr,
                 TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskSpaceReportCounters = nullptr,
                 TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskExtendedCounters = MakeIntrusive<NMonitoring::TDynamicCounters>());
+
+        // Volatile nonzero identifier, unique for every run of the VDisk. It also changes before the VDisk supplies a baseline to
+        // a peer that may have lost its data. When a reply carries the same epoch as was seen before the request was sent,
+        // every such baseline taken since then contains the effect of the request.
+        ui64 GetRecoveryEpoch() const {
+            return RecoveryEpoch.load(std::memory_order_acquire);
+        }
+
+        // Has to be called on the Skeleton mailbox, which orders it with writes and Hull snapshots.
+        void ChangeRecoveryEpoch();
+
+        // Peers (a bit for each order number) that have not supplied a committed baseline to this database, while the database
+        // may have replaced a lost one. They may not have changed their epochs since the loss.
+        ui64 GetUnfencedPeers() const {
+            return UnfencedPeers.load(std::memory_order_acquire);
+        }
+
+        bool IsPeerFenced(ui32 orderNumber) const {
+            return !(GetUnfencedPeers() >> orderNumber & 1);
+        }
+
+        void SetUnfencedPeers(ui64 peers) {
+            UnfencedPeers.store(peers, std::memory_order_release);
+        }
+
+        void SetPeerFenced(ui32 orderNumber) {
+            UnfencedPeers.fetch_and(~(ui64(1) << orderNumber), std::memory_order_release);
+        }
 
         // The function checks response from PDisk. Normally, it's OK.
         // Other alternatives are: 1) shutdown; 2) FAIL

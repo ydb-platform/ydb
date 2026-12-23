@@ -130,7 +130,10 @@ void TGetImpl::PrepareReply(NKikimrProto::EReplyStatus status, TString errorReas
 
                                 case TBlobState::ESituation::Absent:
                                 case TBlobState::ESituation::Lost:
-                                    // sure we don't have this part
+                                    if (PhantomCheckUnfencedDisks >> disk.OrderNumber & 1) {
+                                        // a delayed write of this part may still succeed
+                                        possiblyPresent.AddItem(idxInSubgroup, partIdx, Info->Type);
+                                    }
                                     break;
                             }
                         }

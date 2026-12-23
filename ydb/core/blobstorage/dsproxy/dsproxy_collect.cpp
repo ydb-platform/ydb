@@ -166,7 +166,9 @@ public:
         , IgnoreBlock(params.Common.Event->IgnoreBlock)
         , WriteSource(params.Common.Event->WriteSource)
         , QuorumTracker(Info.Get())
-    {}
+    {
+        TrackRecoveryEpochs = true;
+    }
 
     void Bootstrap() override {
         DSP_LOG_INFO_S("DSPC03", "bootstrap"

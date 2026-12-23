@@ -3805,6 +3805,47 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             "Partition at keys has 2 key values while there are only 1 key columns", "Unexpected error message");
     }
 
+    Y_UNIT_TEST(CreateTableWithNullPartitionAtKeys) {
+        TKikimrRunner kikimr;
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        auto query = TStringBuilder() << R"(
+            --!syntax_v1
+            CREATE TABLE `/Root/TableWithNullPartitionAtKeys` (
+                Key Uint64 NOT NULL,
+                Value String,
+                PRIMARY KEY (Key)
+            )
+            WITH (
+                PARTITION_AT_KEYS = (NULL)
+            );)";
+        auto result = session.ExecuteSchemeQuery(query).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::GENERIC_ERROR, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS_C(result.GetIssues().ToString(),
+            "Partition at keys boundary can't be NULL", "Unexpected error message");
+    }
+
+    Y_UNIT_TEST(CreateTableWithNullBoundaryComponentInCompositePartitionAtKeys) {
+        TKikimrRunner kikimr;
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        auto query = TStringBuilder() << R"(
+            --!syntax_v1
+            CREATE TABLE `/Root/TableWithNullBoundaryComponentPartitionAtKeys` (
+                Key Uint64,
+                SubKey Uint64,
+                Value String,
+                PRIMARY KEY (Key, SubKey)
+            )
+            WITH (
+                PARTITION_AT_KEYS = ((10, 20), (NULL, 30))
+            );)";
+        auto result = session.ExecuteSchemeQuery(query).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::GENERIC_ERROR, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS_C(result.GetIssues().ToString(),
+            "Partition at keys boundary can't be NULL", "Unexpected error message");
+    }
+
     struct testData {
         TString condition;
         ui64 resultRows;

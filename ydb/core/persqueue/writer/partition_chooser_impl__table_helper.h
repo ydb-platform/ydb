@@ -27,6 +27,7 @@ public:
     TTableHelper(const NPersQueue::TTopicConverterPtr& fullConverter,
                   const NKikimrPQ::TPQTabletConfig::TTopicId* topicId = nullptr)
         : TopicName(fullConverter->GetClientsideName())
+        , RelativePath(fullConverter->GetRelativePath())
         , TopicHashName(fullConverter->GetTopicForSrcIdHash())
         , TopicId(topicId ? topicId->GetId() : 0)
         , IdTxStep(topicId ? topicId->GetTxStep() : 0)
@@ -51,7 +52,7 @@ public:
 
         // Relative topic names and local path IDs can coincide across serverless databases.
         const TString topicUniqueId = pqConfig.GetTopicsAreFirstClassCitizen() && !isServerless
-            ? TopicName + "+" + ToString(TopicId)
+            ? RelativePath + "+" + ToString(TopicId)
             : ToString(OwnerId) + "+" + ToString(TopicId);
         TopicKey = mappingByIdEnabled ? topicUniqueId : TopicName;
         // The fallback to the legacy name-based key is required only when the Id was
@@ -94,7 +95,7 @@ public:
         // The local table is scoped to the topic's database.
         TableGeneration = ESourceIdTableGeneration::PartitionMapping;
         if (TopicId) {
-            TopicKey = TopicName + "+" + ToString(TopicId);
+            TopicKey = RelativePath + "+" + ToString(TopicId);
         }
 
         EncodedSourceId = NSourceIdEncoding::EncodeSrcId(
@@ -375,6 +376,7 @@ private:
     };
 
     const TString TopicName;
+    const TString RelativePath;
     const TString TopicHashName;
     const ui64 TopicId;
     const ui64 IdTxStep;

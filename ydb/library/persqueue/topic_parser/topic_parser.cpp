@@ -728,6 +728,10 @@ TTopicConverterPtr TTopicNameConverter::ForFederation(
         AFL_ENSURE(!res->FullLegacyName.empty())("scheme_name", schemeName)("database", database);
         res->Account = *res->Account_;
         res->InternalName = res->FullLegacyName;
+        TStringBuf path(res->PrimaryPath);
+        path.SkipPrefix("/");
+        SkipPathPrefix(path, normDb);
+        res->RelativePath = path;
     }
     return res;
 }
@@ -772,6 +776,13 @@ void TTopicNameConverter::BuildInternals(const NKikimrPQ::TPQTabletConfig& confi
     db.SkipPrefix("/");
     db.ChopSuffix("/");
     Database = db;
+    TStringBuf relativePath = path;
+    if (relativePath.empty()) {
+        relativePath = PrimaryPath;
+        relativePath.SkipPrefix("/");
+    }
+    SkipPathPrefix(relativePath, db);
+    RelativePath = relativePath;
     if (FstClass) {
         AFL_ENSURE(!path.empty())("topic_path", config.GetTopicPath())("database", db);
         path.SkipPrefix(db);
@@ -818,6 +829,10 @@ const TString& TTopicNameConverter::GetClientsideName() const {
     AFL_ENSURE(Valid)("reason", Reason)("original_topic", OriginalTopic);
     AFL_ENSURE(!ClientsideName.empty())("original_topic", OriginalTopic)("primary_path", PrimaryPath);
     return ClientsideName;
+}
+
+const TString& TTopicNameConverter::GetRelativePath() const {
+    return RelativePath;
 }
 
 const TString& TTopicNameConverter::GetShortClientsideName() const {

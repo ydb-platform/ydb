@@ -12106,6 +12106,38 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         check(node["Tablets"]["Dummy"]["Tablets"]);
     }
 
+    Y_UNIT_TEST(TestMonStopResumeTabletExactJsonId) {
+        TMonDiagnosticsTest test;
+        const ui64 tabletId = test.Tablets[1];
+        UNIT_ASSERT_GT(tabletId, (1ULL << 53));
+        UNIT_ASSERT_VALUES_UNEQUAL(static_cast<ui64>(static_cast<double>(tabletId)), tabletId);
+
+        auto command = [&](TStringBuf page, bool wait) {
+            test.Runtime.SendToPipe(test.HiveTablet, test.Sender, new NMon::TEvRemoteHttpInfo(
+                TStringBuilder() << "/app?page=" << page << "&tablet=" << tabletId << "&wait=" << wait,
+                HTTP_METHOD_POST), 0, GetPipeConfigWithRetries());
+            const auto response = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(test.Sender);
+            if (!wait) {
+                UNIT_ASSERT_VALUES_EQUAL(response->Get()->Json, "{}");
+                return;
+            }
+            NJson::TJsonValue json;
+            UNIT_ASSERT(NJson::ReadJsonTree(response->Get()->Json, &json));
+            UNIT_ASSERT(json.Has("Status"));
+            UNIT_ASSERT(json["TabletID"].IsInteger() || json["TabletID"].IsUInteger());
+            UNIT_ASSERT_VALUES_EQUAL(json["TabletID"].GetUInteger(), tabletId);
+            UNIT_ASSERT_VALUES_EQUAL(json["TabletIdString"].GetString(), ToString(tabletId));
+        };
+        for (bool wait : {false, true}) {
+            command("StopTablet", wait);
+            test.Runtime.WaitFor("tablet stop applied", [&] {
+                return test.Hive->FindTablet(tabletId)->State == NHive::ETabletState::Stopped;
+            });
+            command("ResumeTablet", wait);
+            MakeSureTabletIsUp(test.Runtime, tabletId, 0);
+        }
+    }
+
     enum class EMonWaitEnd {
         Stop,
         Poison,
@@ -12169,6 +12201,11 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 NProtobufJson::Proto2Json(result.front()->Get()->Record, serialized, config);
             }
             UNIT_ASSERT(NJson::ReadJsonTree(serialized, &expected));
+            if constexpr (std::is_same_v<TResult, TEvHive::TEvStopTabletResult>
+                || std::is_same_v<TResult, TEvHive::TEvResumeTabletResult>)
+            {
+                expected["TabletIdString"] = ToString(tablet);
+            }
         }
         if (end == EMonWaitEnd::Result) {
             result.Unblock();

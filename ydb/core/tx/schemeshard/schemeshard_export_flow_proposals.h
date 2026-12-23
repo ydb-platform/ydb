@@ -72,6 +72,16 @@ TConclusion<TVector<NBackup::TIndexMetadata>> PrepareIndexExportMetadata(TScheme
 void PrepareDropping(TSchemeShard* ss, TExportInfo& exportInfo, NIceDb::TNiceDb& db,
     TExportInfo::EState droppingState, std::function<void(ui64)> func);
 void PrepareDropping(TSchemeShard* ss, TExportInfo& exportInfo, NIceDb::TNiceDb& db);
+TPathId FindExportCopy(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);
+
+void PersistExportPreparation(
+    TSchemeShard* ss,
+    NTabletFlatExecutor::TTransactionContext& txc,
+    const NKikimrScheme::TEvModifySchemeTransaction& request,
+    const NKikimrScheme::TEvModifySchemeTransactionResult& result);
+
+bool IsCancelledExportDroppingEnabled();
+bool PrepareCancelledExportDropping(TSchemeShard* ss, TExportInfo& exportInfo, NIceDb::TNiceDb& db);
 
 } // NSchemeShard
 } // NKikimr

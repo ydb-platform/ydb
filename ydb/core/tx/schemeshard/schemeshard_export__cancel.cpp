@@ -43,6 +43,7 @@ void TSchemeShard::TXxport::TTxBase::CancelExportItemPublication(
 
 struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
     TEvExport::TEvCancelExportRequest::TPtr Request;
+    bool Progress = false;
 
     explicit TTxCancel(TSelf *self, TEvExport::TEvCancelExportRequest::TPtr& ev)
         : TXxport::TTxBase(self)
@@ -80,12 +81,13 @@ struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
         cancel.SetStatus(Ydb::StatusIds::SUCCESS);
 
         const bool allItemsDone = AllOf(exportInfo->Items, &TExportInfo::TItem::IsDone);
-        const bool publishingCompletion = exportInfo->IsWorking() && allItemsDone;
-        const bool committingS3Export = exportInfo->Kind == TExportInfo::EKind::S3
-            && (exportInfo->IsAutoDropping() || publishingCompletion);
+        const bool publishingS3Completion = exportInfo->Kind == TExportInfo::EKind::S3
+            && exportInfo->IsWorking() && allItemsDone;
         // An existing cancellation may have been initiated by another caller or
         // an internal failure. Preserve its attribution and original issue.
-        if (exportInfo->IsFinished() || exportInfo->IsCancelling() || exportInfo->IsDropping() || committingS3Export) {
+        if (exportInfo->IsFinished() || exportInfo->IsCancelling() || exportInfo->IsDropping()
+            || exportInfo->IsAutoDropping() || publishingS3Completion)
+        {
             Send(Request->Sender, std::move(response), 0, Request->Cookie);
             return true;
         }
@@ -108,11 +110,26 @@ struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
             CancelExportItemPublication(db, *exportInfo, itemIdx);
         }
 
-        if (exportInfo->State < TExportInfo::EState::Transferring) {
+        if (exportInfo->IsPreparing()) {
             exportInfo->State = TExportInfo::EState::Cancelled;
 
-            Self->TxIdToExport.erase(exportInfo->WaitTxId);
-            exportInfo->WaitTxId = InvalidTxId;
+            // A proposal may already be sent, but its result has not arrived yet.
+            if (exportInfo->WaitTxId == InvalidTxId) {
+                for (const auto& [txId, target] : Self->TxIdToExport) {
+                    if (target.first == exportInfo->Id && target.second == Max<ui32>()) {
+                        exportInfo->WaitTxId = txId;
+                        break;
+                    }
+                }
+            }
+
+            if (!IsCancelledExportDroppingEnabled()) {
+                Self->TxIdToExport.erase(exportInfo->WaitTxId);
+                exportInfo->WaitTxId = InvalidTxId;
+            } else if (exportInfo->WaitTxId != InvalidTxId) {
+                // Wait before cleaning up: the transaction can still create temporary paths.
+                exportInfo->State = TExportInfo::EState::Cancellation;
+            }
         } else {
             exportInfo->State = TExportInfo::EState::Cancelled;
 
@@ -124,12 +141,15 @@ struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
                 if (item.WaitTxId != InvalidTxId) {
                     exportInfo->State = TExportInfo::EState::Cancellation;
                     Send(Self->SelfId(), CancelPropose(*exportInfo, item.WaitTxId), 0, exportInfo->Id);
+                } else if (IsCancelledExportDroppingEnabled() && item.SubState == TExportInfo::TItem::ESubState::Proposed) {
+                    exportInfo->State = TExportInfo::EState::Cancellation;
                 }
             }
         }
 
         if (exportInfo->State == TExportInfo::EState::Cancelled) {
             exportInfo->EndTime = TAppData::TimeProvider->Now();
+            Progress = PrepareCancelledExportDropping(Self, *exportInfo, db);
         }
 
         Self->PersistExportState(db, *exportInfo);
@@ -145,7 +165,10 @@ struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
         return true;
     }
 
-    void DoComplete(const TActorContext&) override {
+    void DoComplete(const TActorContext& ctx) override {
+        if (Progress) {
+            Self->Execute(Self->CreateTxProgressExport(Request->Get()->Record.GetRequest().GetId()), ctx);
+        }
     }
 
 }; // TTxCancel
@@ -153,6 +176,7 @@ struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
 struct TSchemeShard::TExport::TTxCancelAck: public TSchemeShard::TXxport::TTxBase {
     const ui64 ExportId;
     const TTxId TxId;
+    bool Progress = false;
 
     explicit TTxCancelAck(TSelf* self, ui64 exportId, TTxId txId)
         : TXxport::TTxBase(self)
@@ -195,6 +219,8 @@ struct TSchemeShard::TExport::TTxCancelAck: public TSchemeShard::TXxport::TTxBas
 
             if (item.WaitTxId != InvalidTxId) {
                 ++cancellableItems;
+            } else if (IsCancelledExportDroppingEnabled() && item.SubState == TExportInfo::TItem::ESubState::Proposed) {
+                ++cancellableItems;
             }
 
             if (item.WaitTxId == TxId) {
@@ -221,6 +247,7 @@ struct TSchemeShard::TExport::TTxCancelAck: public TSchemeShard::TXxport::TTxBas
         if (cancelledItems == cancellableItems) {
             exportInfo->State = TExportInfo::EState::Cancelled;
             exportInfo->EndTime = TAppData::TimeProvider->Now();
+            Progress = PrepareCancelledExportDropping(Self, *exportInfo, db);
             Self->PersistExportState(db, *exportInfo);
             Self->EraseEncryptionKey(db, *exportInfo);
         }
@@ -234,7 +261,10 @@ struct TSchemeShard::TExport::TTxCancelAck: public TSchemeShard::TXxport::TTxBas
         return true;
     }
 
-    void DoComplete(const TActorContext&) override {
+    void DoComplete(const TActorContext& ctx) override {
+        if (Progress) {
+            Self->Execute(Self->CreateTxProgressExport(ExportId), ctx);
+        }
     }
 
 }; // TTxCancelAck

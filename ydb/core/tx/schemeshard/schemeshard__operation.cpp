@@ -7,6 +7,7 @@
 #include "schemeshard__operation_part.h"
 #include "schemeshard__operation_side_effects.h"
 #include "schemeshard_audit_log.h"
+#include "schemeshard_export_flow_proposals.h"
 #include "schemeshard_impl.h"
 #include "schemeshard_operation_factory.h"
 #include "schemeshard_operation_registry.h"
@@ -546,6 +547,12 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
 
         if (Self->Operations.contains(txId)) {
             Y_ABORT_UNLESS(Response->IsDone() || Response->IsAccepted() || Response->IsConditionalAccepted());
+
+            if (Response->IsAccepted() && record.TransactionSize() == 1 && record.GetTransaction(0).GetInternal()
+                && IsCancelledExportDroppingEnabled())
+            {
+                PersistExportPreparation(Self, txc, record, Response->Record);
+            }
 
             // Check local tx commit redo size
             TString reason;

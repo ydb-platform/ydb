@@ -4006,6 +4006,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
         Dropping = 241,
         Dropped = 242,
         AutoDropping = 243,
+        AutoDroppingCancelled = 244,
         Cancellation = 250,
         Cancelled = 251,
     };
@@ -4020,6 +4021,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
         enum class ESubState: ui8 {
             AllocateTxId = 0,
             Proposed,
+            DropFailed, // Recovery retries a rejected drop while its siblings are still pending.
             Subscribed,
         };
 
@@ -4030,6 +4032,8 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
         EState State = EState::Waiting;
         ESubState SubState = ESubState::AllocateTxId;
+        ui32 PendingBackups = 0; // Includes backups of index impl tables during cancellation.
+        ui32 DropRetries = 0;
         TTxId WaitTxId = InvalidTxId;
         TActorId SchemeUploader;
         TString Issue;
@@ -4073,6 +4077,11 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     TDeque<ui32> PendingItems;
     TDeque<ui32> PendingDropItems;
+    // Set only for a directory created by this export. Zero means no accepted copy yet.
+    TMaybe<TTxId> CopyTablesTxId;
+    ui32 DropDirRetries = 0;
+    bool DropDirProposed = false;
+    TString DropIssue;
 
     TSet<TActorId> Subscribers;
 
@@ -4143,7 +4152,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
     }
 
     bool IsAutoDropping() const {
-        return State == EState::AutoDropping;
+        return State == EState::AutoDropping || State == EState::AutoDroppingCancelled;
     }
 
     bool IsCancelling() const {

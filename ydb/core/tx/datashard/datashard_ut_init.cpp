@@ -4,6 +4,7 @@
 #include <ydb/core/scheme/scheme_types_defs.h>
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/time_cast/time_cast.h>
 #include <ydb/core/util/pb.h>
 #include <ydb/public/lib/deprecated/kicli/kicli.h>
 
@@ -51,6 +52,42 @@ TString GetTablePath(TTestActorRuntime &runtime,
 }
 
 Y_UNIT_TEST_SUITE(TTxDataShardTestInit) {
+
+    Y_UNIT_TEST(SubscribeReadStepOnlyOnRecovery) {
+        TPortManager pm;
+        TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings.SetDomainName("Root").SetUseRealThreads(false);
+        serverSettings.FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
+
+        Tests::TServer::TPtr server = new TServer(serverSettings);
+        auto& runtime = *server->GetRuntime();
+        auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+
+        THashMap<ui64, TActorId> registrations;
+        THashSet<TActorId> subscribers;
+        auto observeRegistration = runtime.AddObserver<TEvMediatorTimecast::TEvRegisterTablet>(
+            [&](TEvMediatorTimecast::TEvRegisterTablet::TPtr& ev) {
+                registrations[ev->Get()->TabletId] = ev->Sender;
+            });
+        auto observeSubscription = runtime.AddObserver<TEvMediatorTimecast::TEvSubscribeReadStep>(
+            [&](TEvMediatorTimecast::TEvSubscribeReadStep::TPtr& ev) {
+                subscribers.insert(ev->Sender);
+            });
+
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table", 1);
+        const ui64 shard = shards.at(0);
+        WaitFor(runtime, [&] { return registrations.contains(shard); }, "initial timecast registration");
+        const auto firstActor = registrations.at(shard);
+        UNIT_ASSERT(!subscribers.contains(firstActor));
+
+        RebootTablet(runtime, shard, sender);
+        WaitFor(runtime, [&] {
+            const auto actor = registrations.at(shard);
+            return actor != firstActor && subscribers.contains(actor);
+        }, "read step subscription after cold restart");
+        UNIT_ASSERT(!subscribers.contains(firstActor));
+    }
 
     Y_UNIT_TEST(TestGetShardStateAfterInitialization) {
         TTestBasicRuntime runtime;

@@ -3653,7 +3653,11 @@ private:
     TStatus ValidateObjectNodeAnnotation(const TNode& node, TExprContext& ctx) {
         const auto typeId = node.TypeId().Value();
         NKikimr::NMetadata::IClassBehaviour::TPtr cBehaviour(NKikimr::NMetadata::IClassBehaviour::TFactory::Construct(typeId));
-        YQL_ENSURE(cBehaviour, "Unsupported object type: \"" << typeId << "\"");
+        if (!cBehaviour) {
+            ctx.AddError(YqlIssue(ctx.GetPosition(node.Pos()), TIssuesIds::KIKIMR_UNSUPPORTED,
+                TStringBuilder() << "Unsupported object type: \"" << typeId << "\""));
+            return TStatus::Error;
+        }
 
         if (const auto optimizationManager = cBehaviour->ConstructOptimizationManager()) {
             return optimizationManager->ValidateObjectNodeAnnotation(node.Ptr(), ctx);
@@ -3671,7 +3675,57 @@ private:
         return TStatus::Ok;
     }
 
+    static bool CheckModuleSettings(const TCoNameValueTupleList& settings, TExprContext& ctx) {
+        if (!HasSetting(settings.Ref(), "type")) {
+            ctx.AddError(TIssue(ctx.GetPosition(settings.Pos()), "CREATE MODULE requires TYPE"));
+            return false;
+        }
+        bool hasSourceTable = false;
+        bool hasDataSource = false;
+        bool hasObjectKey = false;
+        for (const auto& setting : settings) {
+            const auto name = setting.Name().Value();
+            const auto value = setting.Value().Maybe<TCoAtom>();
+            if (name == "type") {
+                if (!value || value.Cast().Value() != "wasm") {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Pos()), "Unsupported module type, expected 'wasm'"));
+                    return false;
+                }
+                continue;
+            }
+            if (name == "source_table") {
+                hasSourceTable = true;
+            } else if (name == "data_source") {
+                hasDataSource = true;
+            } else if (name == "object_key") {
+                hasObjectKey = true;
+            } else {
+                ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                    TStringBuilder() << "Unknown CREATE MODULE setting: " << name));
+                return false;
+            }
+            if (!value) {
+                ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                    TStringBuilder() << "CREATE MODULE requires a value for " << name));
+                return false;
+            }
+        }
+        if (hasDataSource != hasObjectKey) {
+            ctx.AddError(TIssue(ctx.GetPosition(settings.Pos()), "CREATE MODULE requires data_source and object_key together"));
+            return false;
+        }
+        if (hasSourceTable == hasDataSource) {
+            ctx.AddError(TIssue(ctx.GetPosition(settings.Pos()),
+                "CREATE MODULE requires exactly one source: source_table or (data_source, object_key)"));
+            return false;
+        }
+        return true;
+    }
+
     virtual TStatus HandleCreateObject(TKiCreateObject node, TExprContext& ctx) override {
+        if (node.TypeId().Value() == "MODULE" && !CheckModuleSettings(node.Features(), ctx)) {
+            return TStatus::Error;
+        }
         if (const auto status = ValidateObjectNodeAnnotation(node, ctx); status != TStatus::Ok) {
             return status;
         }

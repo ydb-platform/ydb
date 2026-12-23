@@ -1541,18 +1541,13 @@ public:
             {
                 const auto& typeId = key.GetObjectType();
                 NMetadata::IClassBehaviour::TPtr cBehaviour(NMetadata::IClassBehaviour::TFactory::Construct(typeId));
-                if (!cBehaviour) {
-                    ctx.AddError(YqlIssue(ctx.GetPosition(node->Pos()), TIssuesIds::KIKIMR_UNSUPPORTED,
-                        TStringBuilder() << "Unsupported object type: \"" << typeId << "\""));
-                    return nullptr;
-                }
 
                 NCommon::TWriteObjectSettings settings = NCommon::ParseWriteObjectSettings(TExprList(node->Child(4)), ctx);
                 YQL_ENSURE(settings.Mode);
                 auto mode = settings.Mode.Cast();
 
                 TExprNode::TPtr ast;
-                if (const auto optimizationManager = cBehaviour->ConstructOptimizationManager()) {
+                if (const auto optimizationManager = cBehaviour ? cBehaviour->ConstructOptimizationManager() : nullptr) {
                     ast = optimizationManager->ExtractWorldFeatures(settings.Features, ctx);
                     if (!ast) {
                         return nullptr;

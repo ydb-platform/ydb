@@ -7,15 +7,13 @@ from copy import deepcopy
 import json
 import logging
 
-import allure
-import pytest
 import yatest.common
-from yatest_lib.ya import TestMisconfigurationException
 
 from ydb.tests.library.harness.cluster_topology import yaml_has_bridge_piles
 
 _all_stress_utils = None
 _not_selected = []
+_missing_definitions = set()
 
 
 def _init_stress_utils():
@@ -285,6 +283,17 @@ def _init_stress_utils():
             'local_path': 'ydb/tests/stress/kv_volume/workload_keyvalue_volume'
         }
 
+    # Keep names from the runner for reporting, but never run its arguments
+    # against a binary from a revision without a matching definition.
+    manifest = yatest.common.get_param('workload-definitions', None)
+    if manifest:
+        with open(manifest, encoding='utf-8') as stream:
+            definitions = json.load(stream)['bridge' if is_bridge else 'default']
+        if not isinstance(definitions, dict) or not definitions:
+            raise ValueError(f'Invalid workload definitions in {manifest}')
+        _missing_definitions.update(_all_stress_utils.keys() - definitions.keys())
+        _all_stress_utils.update(definitions)
+
     filtered_stress_utils_arg: str = yatest.common.get_param('stress-utils-to-run', None)
 
     if filtered_stress_utils_arg:
@@ -319,10 +328,17 @@ _init_stress_utils()
 
 def _available_workloads(workloads):
     """Check at test execution time so missing cases stay visible in Allure."""
+    import allure
+    from yatest_lib.ya import TestMisconfigurationException
+
     available = {}
     skipped = []
     for name, workload in workloads.items():
         path = workload['local_path']
+        if name in _missing_definitions:
+            logging.warning("Skipping %s: no workload definition in the tested revision", name)
+            skipped.append({'name': name, 'binary': path, 'reason': 'definition_not_found'})
+            continue
         try:
             # Use the same build root and PATH lookup as StressUtilDeployer.
             yatest.common.binary_path(path)
@@ -361,7 +377,8 @@ def get_stress_util(name, common_args):
     """
     workload = _all_stress_utils[name]
     if not _available_workloads({name: workload}):
-        pytest.skip(f"Missing workload binary for {name}: {workload['local_path']}")
+        import pytest
+        pytest.skip(f"Workload unavailable: {name} ({workload['local_path']})")
     workload_copy = deepcopy(workload)
     workload_copy['args'] += common_args
     if 'pre_nemesis_args' in workload_copy:
@@ -386,7 +403,8 @@ def get_all_stress_utils(common_args):
     """
     available = _available_workloads(_all_stress_utils)
     if not available:
-        pytest.fail("No selected workload binaries are available")
+        import pytest
+        pytest.fail("No selected workloads are available")
     workload_copy = deepcopy(available)
     for wl, arg in workload_copy.items():
         arg['args'] += common_args

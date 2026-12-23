@@ -372,6 +372,19 @@ bool TBlobStorageGroupInfo::CheckQuorumForGroup(const TGroupVDisks& disks, EQuor
     return CheckFailureModelForGroup(~disks, quorum);
 }
 
+bool TBlobStorageGroupInfo::CheckMetadataQuorumForGroup(const TGroupVDisks& disks) const {
+    // All predecessors of these two states write to both surviving realms.
+    // In INV1 an entire realm intersects every such write. In INV2 two
+    // domains suffice because every preceding write has two copies per realm.
+    // Requiring a new 2+2 write here would prevent failover to Solo.
+    const auto state = GetMirror3dcState().State;
+    if (Mirror3dcQuorum && (state == NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1
+            || state == NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2)) {
+        return CheckQuorumForGroup(disks, EQuorum::Read);
+    }
+    return CheckQuorumForConfiguredGroup(disks);
+}
+
 bool TBlobStorageGroupInfo::CheckQuorumForConfiguredGroup(const TGroupVDisks& disks) const {
     return (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || Mirror3dcQuorum) && CheckQuorumForGroup(disks);
 }

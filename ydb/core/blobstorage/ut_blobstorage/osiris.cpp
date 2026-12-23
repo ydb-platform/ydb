@@ -364,9 +364,14 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
     std::map<ui32, ui32> nodeRealms;
     std::array<ui32, 3> startupSyncDone{};
     std::array<ui32, 3> fullSyncRequests{};
+    const bool delayBoundary = scenario == EMirror3dcDisconnectionScenario::DelayedGenerationBoundary
+        || scenario == EMirror3dcDisconnectionScenario::RestartBeforeGenerationBoundary;
+    TFeatureFlags flags;
+    flags.SetEnableVDiskGroupConfigPersistence(delayBoundary);
     TEnvironmentSetup env(TEnvironmentSetup::TSettings{
         .NodeCount = 9,
         .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+        .FeatureFlags = flags,
     });
     env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& event) {
         const ui32 type = event->GetTypeRewrite();
@@ -418,7 +423,8 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
     }
     std::function<void(TMirror3dcGroupState)> setStates = [&](TMirror3dcGroupState next) {
         states = next;
-        revision += 100;
+        // The delayed write tests exercise the incremental path across adjacent generations.
+        revision += delayBoundary ? 1 : 100;
         Cerr << "Applying realm states; revision# " << revision << Endl;
         for (ui32 node = 1; node <= 9; ++node) {
             std::unique_ptr<TEvBlobStorage::TEvControllerNodeServiceSetUpdate> update = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(NKikimrProto::OK, node);
@@ -474,8 +480,7 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
         }
         UNIT_ASSERT_C(replicated, "Realm must complete replication; realm# " << realm);
     };
-    if (scenario == EMirror3dcDisconnectionScenario::DelayedGenerationBoundary ||
-            scenario == EMirror3dcDisconnectionScenario::RestartBeforeGenerationBoundary) {
+    if (delayBoundary) {
         TBlobStorageGroupInfo::TOrderNums subgroup;
         originalInfo->GetTopology().PickSubgroup(blobId.Hash(), subgroup);
         TVDiskID source = originalInfo->GetVDiskId(subgroup[0]);
@@ -490,6 +495,8 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
         source.GroupGeneration = originalGroup.GetGroupGeneration() + revision;
 
         // In SOLO_INV2_PENDING the two other disks in this realm each need the source for quorum.
+        const ui32 legacyReceiver = *receivers.begin();
+        bool delayedLegacyData = false;
         std::map<ui32, std::unique_ptr<IEventHandle>> heldWrites;
         std::set<ui32> osirisDone, replDone;
         bool hold = true;
@@ -497,6 +504,13 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
         Y_DEFER { env.Runtime->FilterFunction = {}; };
         env.Runtime->FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& event) {
             if (receivers.contains(node)) {
+                if (node == legacyReceiver && event->GetTypeRewrite() == TEvBlobStorage::EvVSyncResult) {
+                    auto& reply = event->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
+                    if (VDiskIDFromVDiskID(reply.GetVDiskID()).SameExceptGeneration(source)) {
+                        reply.ClearGenerationStartLsn();
+                        delayedLegacyData |= hold && !reply.GetData().empty();
+                    }
+                }
                 if (hold && event->GetTypeRewrite() == TEvLocalSyncData::EventType) {
                     TEvLocalSyncData& write = *event->Get<TEvLocalSyncData>();
                     if (write.VDiskID.SameExceptGeneration(source)) {
@@ -532,6 +546,7 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
         setStates(next);
         env.Sim(TDuration::Seconds(10));
         UNIT_ASSERT_VALUES_EQUAL(heldWrites.size(), 2);
+        UNIT_ASSERT(delayedLegacyData);
         UNIT_ASSERT_C(osirisDone.empty(), "Osiris ran before the old LogoBlob record was applied");
         UNIT_ASSERT_C(replDone.empty(), "Replication finished before the old LogoBlob record was applied");
 

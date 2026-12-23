@@ -625,8 +625,10 @@ namespace NKikimr {
                         LocRecCtx->PDiskCtx->Dsk->AppendBlockSize,
                         AppData(ctx)->FeatureFlags.GetEnableCollectByCompleteDeletionBlock());
 
-                hullCtx->WaitForMetadataOnStartup = Config->RunSyncer && Config->RunRepl
-                    && !Config->BaseInfo.DonorMode && !Config->BaseInfo.ReadOnly
+                // Read-only disks cannot fetch a missing Keep. Keep their soft barriers
+                // suspended until a writable restart can complete synchronization.
+                hullCtx->WaitForMetadataOnStartup = (Config->BaseInfo.ReadOnly || (Config->RunSyncer && Config->RunRepl))
+                    && !Config->BaseInfo.DonorMode
                     && LocRecCtx->VCtx->Top->GType.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
                     && LocRecCtx->VCtx->Top->GetTotalFailRealmsNum() == 3;
 

@@ -393,6 +393,8 @@ public:
     bool CheckQuorumForGroup(const TGroupVDisks& disks, EQuorum quorum = EQuorum::ReadWrite) const;
     // Client I/O and full sync require a supported realm configuration.
     bool CheckQuorumForConfiguredGroup(const TGroupVDisks& disks) const;
+    // Only for the generation boundary on an existing Hull, never for writes or lost-data recovery.
+    bool CheckMetadataQuorumForGroup(const TGroupVDisks& disks) const;
     bool CheckFailureModelForSubgroup(ui32 blobHash, const TSubgroupVDisks& failedDisks) const;
     bool CheckQuorumForSubgroup(ui32 blobHash, const TSubgroupVDisks& disks) const;
     bool CheckQuorumForLayout(ui32 blobHash, const TSubgroupPartLayout& parts, EQuorum quorum = EQuorum::ReadWrite) const;

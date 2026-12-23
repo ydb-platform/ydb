@@ -498,3 +498,41 @@ message TEvDatabaseFreezeResult {
     optional uint32 Status = 4; // Ydb.StatusIds.StatusCode
     optional string Issue = 5;
 }
+
+message TTxEventPath {
+    optional NKikimrProto.TPathID PathId = 1;
+    optional string Path = 2;
+    optional uint64 Version = 3;
+    optional NKikimrSchemeOp.EPathType ParentPathType = 4;
+}
+
+message TTxEvent {
+    optional uint64 SeqNo = 1;
+    optional uint64 TxId = 2;
+    optional uint64 PlanStep = 3;
+    optional uint32 TxType = 4;
+    optional TTxEventPath Target = 5;
+    optional TTxEventPath Source = 6;
+    optional uint64 CreatedAtUs = 7;
+}
+
+message TEvReadTxEvents {
+    optional uint64 FromSeqNo = 1;
+    optional uint64 ConfirmedSeqNo = 2;
+    optional uint64 MaxBatchSize = 3;
+    optional bool ResyncCompleted = 4;
+}
+
+message TEvTxEventsBatch {
+    enum EStatus {
+        STATUS_OK = 0;
+        STATUS_RESYNC_REQUIRED = 1;
+        STATUS_OVERLOADED = 2;
+    }
+
+    optional EStatus Status = 1;
+    repeated TTxEvent Items = 2;
+    optional uint64 StartSeqNo = 3;
+    optional uint64 EndSeqNo = 4;
+    optional uint64 RetryAfterMs = 5;
+}

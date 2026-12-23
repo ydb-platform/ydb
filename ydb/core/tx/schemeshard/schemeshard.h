@@ -117,6 +117,9 @@ namespace TEvSchemeShard {
         EvDatabaseFreeze,
         EvDatabaseFreezeResult,
 
+        EvReadTxEvents,
+        EvTxEventsBatch,
+
         EvEnd
     };
 
@@ -127,6 +130,24 @@ namespace TEvSchemeShard {
 
     struct TEvDatabaseFreezeResult : public TEventPB<TEvDatabaseFreezeResult,
         NKikimrScheme::TEvDatabaseFreezeResult, EvDatabaseFreezeResult> {};
+
+    struct TEvReadTxEvents : public TEventPB<TEvReadTxEvents,
+        NKikimrScheme::TEvReadTxEvents, EvReadTxEvents> {
+        TEvReadTxEvents() = default;
+
+        explicit TEvReadTxEvents(ui64 fromSeqNo, ui64 confirmedSeqNo = 0, ui64 maxBatchSize = 0) {
+            Record.SetFromSeqNo(fromSeqNo);
+            if (confirmedSeqNo > 0) {
+                Record.SetConfirmedSeqNo(confirmedSeqNo);
+            }
+            if (maxBatchSize > 0) {
+                Record.SetMaxBatchSize(maxBatchSize);
+            }
+        }
+    };
+
+    struct TEvTxEventsBatch : public TEventPB<TEvTxEventsBatch,
+        NKikimrScheme::TEvTxEventsBatch, EvTxEventsBatch> {};
 
     struct TEvProcessingResponse: public TEventPB<TEvProcessingResponse,
         NKikimrScheme::TEvProcessingResponse, EvProcessingResponse> {

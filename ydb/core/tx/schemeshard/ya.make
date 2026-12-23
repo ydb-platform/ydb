@@ -93,6 +93,7 @@ RECURSE_FOR_TESTS(
     ut_truncate_table_reboots
     ut_truncate_table_simple
     ut_ttl
+    ut_tx_event_log
     ut_user_attributes
     ut_user_attributes_reboots
     ut_vector_index_build_reboots
@@ -360,6 +361,12 @@ SRCS(
     schemeshard_user_attr_limits.h
     schemeshard_validate_ttl.cpp
     schemeshard_xxport__helpers.cpp
+    tx_event_log/model.cpp
+    tx_event_log/model.h
+    tx_event_log/repository.cpp
+    tx_event_log/repository.h
+    tx_event_log/service.cpp
+    tx_event_log/service.h
     user_attributes.cpp
 )
 

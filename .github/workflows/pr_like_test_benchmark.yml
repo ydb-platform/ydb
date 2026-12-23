@@ -10,8 +10,14 @@ jobs:
   # Keep runner and build/test settings in sync with the build_and_test job in pr_check.yml.
   # Intentional differences: run the full configured test selection and disable remote cache reads/writes.
   benchmark:
-    name: Build and test relwithdebinfo
-    runs-on: [self-hosted, auto-provisioned, build-preset-relwithdebinfo]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build_preset: relwithdebinfo
+          - build_preset: release-asan
+    name: Build and test ${{ matrix.build_preset }}
+    runs-on: [self-hosted, auto-provisioned, "${{ format('build-preset-{0}', matrix.build_preset) }}"]
 
     steps:
       - name: Checkout
@@ -26,7 +32,7 @@ jobs:
       - name: Build and test
         uses: ./.github/actions/build_and_test_ya
         with:
-          build_preset: relwithdebinfo
+          build_preset: ${{ matrix.build_preset }}
           build_target: ydb/
           increment: false
           run_tests: true

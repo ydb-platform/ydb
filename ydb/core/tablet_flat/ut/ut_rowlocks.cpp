@@ -131,6 +131,36 @@ Y_UNIT_TEST_SUITE(DBRowLocks) {
         me.ToLine().Commit();
     }
 
+    Y_UNIT_TEST(PointReadsAcrossMemTables) {
+        TDbExec me;
+        const ui32 table = 1;
+
+        me.ToLine().Begin();
+        me.ToLine().Apply(*TAlter()
+            .AddTable("test", table)
+            .AddColumn(table, "key", 1, ETypes::Uint64, false, false)
+            .AddColumn(table, "value", 2, ETypes::Uint64, false, false)
+            .AddColumnToKey(table, 1));
+        me.ToLine().WriteVer({1, 11}).PutN(table, 1_u64, 42_u64);
+        me.ToLine().Commit();
+        me.ToLine().Snap(table);
+
+        // The lock is in the mutable memtable and the committed row is frozen.
+        me.ToLine().Begin();
+        me.ToLine().WriteTx(123).LockRowN(table, ELockMode::Exclusive, 1_u64);
+        me.ToLine().Commit();
+
+        me.ToLine().Begin();
+        me.ToLine().Select(table).HasN(1_u64, 42_u64);
+        me.ToLine().Select(table).NoKeyN(2_u64);
+        auto result = me.ToLine().SelectRowVersionN(table, 1_u64);
+        UNIT_ASSERT_VALUES_EQUAL(result.Ready, EReady::Data);
+        UNIT_ASSERT_VALUES_EQUAL(result.RowVersion, TRowVersion(1, 11));
+        UNIT_ASSERT_VALUES_EQUAL(result.LockMode, ELockMode::Exclusive);
+        UNIT_ASSERT_VALUES_EQUAL(result.LockTxId, 123u);
+        me.ToLine().Commit();
+    }
+
     Y_UNIT_TEST(LockOverCompactedErase) {
         TDbExec me;
 

@@ -199,13 +199,12 @@ struct TEvUpdatePoolInfo: public NActors::TEventLocal<TEvUpdatePoolInfo, TWorklo
 
 struct TEvFetchDatabaseResponse: public NActors::TEventLocal<TEvFetchDatabaseResponse, TWorkloadManagerEvents::EvFetchDatabaseResponse> {
     TEvFetchDatabaseResponse(Ydb::StatusIds::StatusCode status, const TString& database, const TString& databaseId, bool serverless,
-        TPathId pathId, NYql::TIssues issues, ui64 schemeShardId = 0)
+        TPathId pathId, NYql::TIssues issues)
         : Status(status)
         , Database(database)
         , DatabaseId(databaseId)
         , Serverless(serverless)
         , PathId(pathId)
-        , SchemeShardId(schemeShardId)
         , Issues(std::move(issues))
     {
     }
@@ -215,7 +214,6 @@ struct TEvFetchDatabaseResponse: public NActors::TEventLocal<TEvFetchDatabaseRes
     const TString DatabaseId;
     const bool Serverless;
     const TPathId PathId;
-    const ui64 SchemeShardId;
     const NYql::TIssues Issues;
 };
 

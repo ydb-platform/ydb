@@ -134,6 +134,7 @@ PEERDIR(
     ydb/services/replication
     ydb/services/scheme_secret
     ydb/services/tablet
+    ydb/services/workload_manager/registry
     ydb/services/workload_manager/service
     ydb/services/ydb
     ydb/services/ymq

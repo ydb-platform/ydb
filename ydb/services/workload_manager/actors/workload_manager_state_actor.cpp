@@ -1,4 +1,3 @@
-#include "resource_pool_registry.h"
 #include "workload_manager_state_actor.h"
 
 #include <ydb/core/base/appdata.h>

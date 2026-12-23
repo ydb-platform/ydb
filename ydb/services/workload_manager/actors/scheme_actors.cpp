@@ -593,7 +593,6 @@ public:
                 if (result.DomainInfo) {
                     Serverless = result.DomainInfo->IsServerless();
                     PathId = result.DomainInfo->DomainKey;
-                    SchemeShardId = result.DomainInfo->ExtractSchemeShard();
                 }
                 Reply(Ydb::StatusIds::SUCCESS);
                 return;
@@ -644,8 +643,8 @@ private:
         }
 
         Issues.AddIssues(std::move(issues));
-        Send(ReplyActorId, new TEvFetchDatabaseResponse(status, Database, CreateDatabaseId(Database, Serverless, PathId), Serverless, PathId,
-                               std::move(Issues), SchemeShardId));
+        Send(ReplyActorId, new TEvFetchDatabaseResponse(
+                               status, Database, CreateDatabaseId(Database, Serverless, PathId), Serverless, PathId, std::move(Issues)));
         PassAway();
     }
 
@@ -668,7 +667,6 @@ private:
     const NACLib::EAccessRights CheckAccess;
 
     bool Serverless = false;
-    ui64 SchemeShardId = 0;
     TPathId PathId;
 };
 

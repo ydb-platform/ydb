@@ -32,7 +32,8 @@ public:
     ///
     /// Call once per (databaseId, poolId) on each node. Repeated calls
     /// are idempotent. The registry tracks the pool across deletion
-    /// and recreation.
+    /// and recreation, including recreation of a dedicated database at
+    /// the same path. A new serverless database requires its own TrackPool.
     ///
     /// Registration is asynchronous. GetReadQuery may return an empty
     /// result until registration completes.

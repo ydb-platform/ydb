@@ -4,8 +4,8 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/library/actors/core/actorsystem.h>
-#include <ydb/services/workload_manager/actors/resource_pool_registry.h>
 #include <ydb/services/workload_manager/actors/workload_manager_state_actor.h>
+#include <ydb/services/workload_manager/common/service_id.h>
 #include <ydb/services/workload_manager/service/service.h>
 
 #include <library/cpp/testing/unittest/registar.h>

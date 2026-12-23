@@ -538,18 +538,6 @@ protected:
     NKikimrHive::EMigrationState MigrationState = NKikimrHive::EMigrationState::MIGRATION_UNKNOWN;
     i32 MigrationProgress = 0;
     NKikimrHive::TEvSeizeTablets MigrationFilter;
-    bool SeizeRequested = false;
-    ui32 SeizeRequestSequence = 0;
-    // Outbound transfers can outlive a pipe, but an executing transaction
-    // cannot outlive this parent Hive incarnation.
-    std::unordered_map<TTabletId, ui64> LastSeizeRequest;
-    void RequestMigrationBatch();
-    ui32 ImportsInProgress = 0;
-    THashSet<TTabletId> PendingTabletReleases;
-    // Tablet -> (destination Hive, transfer ID) for unfinished outbound transfers.
-    std::unordered_map<TTabletId, std::pair<TTabletId, ui64>> SeizeReservations;
-    NKikimrHive::TEvReleaseTablets PendingRejection;
-    void RetryTabletReleases();
     TBridgeInfo::TPtr BridgeInfo;
 
     TActorId ResponsivenessActorID;
@@ -606,8 +594,6 @@ protected:
     };
 
     std::unordered_map<std::pair<ui64, ui64>, TPendingCreateTablet> PendingCreateTablets;
-    // Keys may change during adoption. Keep every caller waiting on the imported ID.
-    std::unordered_map<TTabletId, TVector<TPendingCreateTablet>> PendingImportUpdates;
     std::deque<THolder<IEventHandle>> PendingOperations;
 
     ui64 UpdateTabletMetricsInProgress = 0;

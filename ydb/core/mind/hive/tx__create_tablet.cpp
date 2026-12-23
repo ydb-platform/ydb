@@ -175,8 +175,7 @@ public:
             db.Table<Schema::Tablet>().Key(TabletId)
                 .Update<Schema::Tablet::State, Schema::Tablet::ReassignReason, Schema::Tablet::ActorsToNotify>(
                     tablet.State, NKikimrHive::TEvReassignTablet::HIVE_REASSIGN_REASON_NO,
-                    tablet.ActorsToNotify
-                    );
+                    BatchReply ? TVector<TActorId>{} : TVector<TActorId>{Sender});
             return true;
         }
         return false;
@@ -258,8 +257,7 @@ public:
         return BatchIndices.empty() ? NHive::TXTYPE_CREATE_TABLET : NHive::TXTYPE_CREATE_TABLET_BATCH;
     }
 
-    // Compare the stored inputs: in memory, channel bindings include Hive defaults
-    // and Hive can convert a total follower count to a per-DC count on reload.
+    // Compare the original channel bindings before Hive applied its defaults.
     bool ReadReplayParameters(NIceDb::TNiceDb& db) {
         ConflictingReplayParameters.clear();
         for (const ui64 index : BatchIndices) {
@@ -269,11 +267,12 @@ public:
             }
             // The on-disk category records what the caller supplied. A system tablet may
             // also have a category assigned in memory from a changeable Hive default.
-            auto stored = db.Table<Schema::Tablet>().Key(existing->second).Select<Schema::Tablet::Category>();
+            auto stored = db.Table<Schema::Tablet>().Key(existing->second).Select<Schema::Tablet::Category, Schema::Tablet::BalancerPolicy>();
             if (!stored.IsReady()) {
                 return false;
             }
-            if (stored.EndOfSet() || stored.GetValueOrDefault<Schema::Tablet::Category>() != TabletCategory.GetTabletCategoryID()) {
+            if (stored.EndOfSet() || stored.GetValueOrDefault<Schema::Tablet::Category>()
+                    || stored.GetValueOrDefault<Schema::Tablet::BalancerPolicy>() != BalancerPolicy) {
                 ConflictingReplayParameters.insert(existing->second);
                 continue;
             }
@@ -299,51 +298,9 @@ public:
             }
             if (!rows.EndOfSet() || channel != BoundChannels.size()) {
                 ConflictingReplayParameters.insert(existing->second);
-                continue;
-            }
-
-            if (!FollowerGroups.empty()) {
-                using TGroups = Schema::TabletFollowerGroup;
-                auto groups = db.Table<TGroups>().Range(existing->second).Select<TGroups::FollowerCount, TGroups::FollowerCountPerDataCenter>();
-                if (!groups.IsReady()) {
-                    return false;
-                }
-                size_t groupIndex = 0;
-                while (!groups.EndOfSet() && groupIndex < FollowerGroups.size()) {
-                    const auto& group = FollowerGroups[groupIndex];
-                    if (groups.GetValue<TGroups::FollowerCount>() != group.GetFollowerCount()
-                            || groups.GetValueOrDefault<TGroups::FollowerCountPerDataCenter>() != group.GetFollowerCountPerDataCenter()) {
-                        break;
-                    }
-                    ++groupIndex;
-                    if (!groups.Next()) {
-                        return false;
-                    }
-                }
-                if (!groups.EndOfSet() || groupIndex != FollowerGroups.size()) {
-                    ConflictingReplayParameters.insert(existing->second);
-                }
             }
         }
         return true;
-    }
-
-    void StoreFollowerGroup(NIceDb::TNiceDb& db, const TFollowerGroup& followerGroup) const {
-        db.Table<Schema::TabletFollowerGroup>().Key(TabletId, followerGroup.Id).Update(
-            NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCount>(followerGroup.GetRawFollowerCount()),
-            NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowLeaderPromotion>(followerGroup.AllowLeaderPromotion),
-            NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowClientRead>(followerGroup.AllowClientRead),
-            NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowedNodes>(followerGroup.NodeFilter.AllowedNodes),
-            NIceDb::TUpdate<Schema::TabletFollowerGroup::NewAllowedDataCenterIds>(followerGroup.NodeFilter.AllowedDataCenters),
-            NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireAllDataCenters>(followerGroup.RequireAllDataCenters),
-            NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCountPerDataCenter>(followerGroup.FollowerCountPerDataCenter),
-            NIceDb::TUpdate<Schema::TabletFollowerGroup::LocalNodeOnly>(followerGroup.LocalNodeOnly),
-            NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireDifferentNodes>(followerGroup.RequireDifferentNodes));
-    }
-
-    bool MatchesCategoryOptions(const TTabletCategoryInfo& category) const {
-        return (!TabletCategory.HasMaxDisconnectTimeout() || category.MaxDisconnectTimeout == TabletCategory.GetMaxDisconnectTimeout())
-            && (!TabletCategory.HasStickTogetherInDC() || category.StickTogetherInDC == TabletCategory.GetStickTogetherInDC());
     }
 
     bool MatchesCreateParameters(const TLeaderTabletInfo& tablet) const {
@@ -352,36 +309,14 @@ public:
         const auto allowed = AllowedDomains.empty() ? TVector<TSubDomainKey>{domain} : AllowedDomains;
         // OwnerToTablet already matched the owner. After adoption the accounting
         // key may still refer to the former owner until Hive reloads the tablet.
-        if (tablet.Type != TabletType || tablet.ObjectId.second != ObjectId
-                || tablet.ObjectDomain != domain || tablet.NodeFilter.AllowedDomains != allowed
-                || tablet.IsBackup != IsBackup || tablet.BootMode != BootMode || tablet.BalancerPolicy != BalancerPolicy
-                || tablet.NodeFilter.BackupPileId != BackupPileId
-                || tablet.NodeFilter.BackupPileAddedGeneration != RequestData.GetBackupPileAddedGeneration()
-                || tablet.NodeFilter.AllowedNodes != AllowedNodeIds
-                || tablet.NodeFilter.AllowedDataCenters.SerializeAsString() != AllowedDataCenterIds.SerializeAsString()
-                || tablet.DataCentersPreference.SerializeAsString() != DataCentersPreference.SerializeAsString()
-                || ConflictingReplayParameters.contains(tablet.Id) || tablet.FollowerGroups.size() != FollowerGroups.size()) {
-            return false;
-        }
-
-        if ((tablet.Category && !MatchesCategoryOptions(*tablet.Category))
-                || (!tablet.Category && (TabletCategory.HasMaxDisconnectTimeout() || TabletCategory.HasStickTogetherInDC()))) {
-            return false;
-        }
-        auto existing = tablet.FollowerGroups.begin();
-        for (const auto& group : FollowerGroups) {
-            const auto& current = *existing++;
-            if (current.AllowLeaderPromotion != group.GetAllowLeaderPromotion()
-                    || current.AllowClientRead != group.GetAllowClientRead()
-                    || current.RequireAllDataCenters != group.GetRequireAllDataCenters()
-                    || current.RequireDifferentNodes != group.GetRequireDifferentNodes()
-                    || current.LocalNodeOnly != group.GetLocalNodeOnly()
-                    || !std::ranges::equal(current.NodeFilter.AllowedNodes, group.GetAllowedNodeIDs())
-                    || !std::ranges::equal(current.NodeFilter.AllowedDataCenters.GetDataCenter(), group.GetAllowedDataCenters())) {
-                return false;
-            }
-        }
-        return true;
+        return tablet.Type == TabletType && tablet.ObjectId.second == ObjectId
+            && tablet.ObjectDomain == domain && tablet.NodeFilter.AllowedDomains == allowed
+            && tablet.IsBackup == IsBackup && tablet.BootMode == BootMode && tablet.BalancerPolicy == BalancerPolicy
+            && tablet.NodeFilter.BackupPileId == BackupPileId
+            && tablet.NodeFilter.BackupPileAddedGeneration == RequestData.GetBackupPileAddedGeneration()
+            && tablet.NodeFilter.AllowedNodes.empty() && !tablet.NodeFilter.AllowedDataCenters.ByteSizeLong()
+            && !tablet.DataCentersPreference.ByteSizeLong() && tablet.FollowerGroups.empty()
+            && !ConflictingReplayParameters.contains(tablet.Id);
     }
 
     bool Execute(TTransactionContext &txc, const TActorContext&) override {
@@ -450,15 +385,6 @@ public:
             ReplyToSender(NKikimrProto::BLOCKED);
             return;
         }
-        // A redirected update can reach us before the parent confirms an
-        // adoption. Even an existing key may still identify a different tablet.
-        if (!BatchReply && RequestData.HasTabletID()) {
-            const auto* imported = Self->FindTablet(RequestData.GetTabletID());
-            if (imported && imported->NeedToReleaseFromParent) {
-                Self->PendingImportUpdates[imported->Id].push_back({std::move(RequestData), Sender, Cookie});
-                return;
-            }
-        }
         // check if tablet has already been created
 
         {
@@ -517,10 +443,6 @@ public:
                     }
 
                     if (BootMode == NKikimrHive::TABLET_BOOT_MODE_EXTERNAL) {
-                        if (!tablet->IsBootingSuppressed() && Self->MigrationState == NKikimrHive::MIGRATION_ACTIVE) {
-                            // A deferred update can cancel the boot awaited by the release actor.
-                            tablet->NotifyOnRestart("external restart", SideEffects);
-                        }
                         // Make sure any running tablets are stopped
                         for (TFollowerTabletInfo& follower : tablet->Followers) {
                             follower.InitiateStop(SideEffects, EHiveEventReason::BootingSuppressed);
@@ -575,7 +497,15 @@ public:
                         }
                         *followerGroup = srcFollowerGroup;
 
-                        StoreFollowerGroup(db, *followerGroup);
+                        db.Table<Schema::TabletFollowerGroup>().Key(TabletId, followerGroup->Id).Update(
+                                    NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCount>(followerGroup->GetRawFollowerCount()),
+                                    NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowLeaderPromotion>(followerGroup->AllowLeaderPromotion),
+                                    NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowClientRead>(followerGroup->AllowClientRead),
+                                    NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowedNodes>(followerGroup->NodeFilter.AllowedNodes),
+                                    NIceDb::TUpdate<Schema::TabletFollowerGroup::NewAllowedDataCenterIds>(followerGroup->NodeFilter.AllowedDataCenters),
+                                    NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireAllDataCenters>(followerGroup->RequireAllDataCenters),
+                                    NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCountPerDataCenter>(followerGroup->FollowerCountPerDataCenter),
+                                    NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireDifferentNodes>(followerGroup->RequireDifferentNodes));
                     }
 
                     auto followerGroupsEnd = itFollowerGroup;
@@ -614,21 +544,6 @@ public:
                 } else {
                     ReplyToSender(NKikimrProto::TRYLATER);
                 }
-                return;
-            }
-        }
-        // The parent can still confirm a different owner for a tablet adopted
-        // during migration. Do not allocate that owner's key in the meantime.
-        if (BatchReply && (Self->ImportsInProgress || !Self->PendingTabletReleases.empty())) {
-            ReplyToSender(NKikimrProto::TRYLATER);
-            return;
-        }
-        if (BatchReply && TabletCategory.HasTabletCategoryID()) {
-            const auto category = Self->TabletCategories.find(TabletCategory.GetTabletCategoryID());
-            if (category != Self->TabletCategories.end() && !MatchesCategoryOptions(category->second)) {
-                // Changing a shared category here would also change other tablets.
-                ErrorReason = NKikimrHive::ERROR_REASON_CREATE_PARAMETERS_MISMATCH;
-                ReplyToSender(NKikimrProto::ERROR);
                 return;
             }
         }
@@ -787,7 +702,14 @@ public:
             TFollowerGroup& followerGroup = tablet.AddFollowerGroup();
             followerGroup = srcFollowerGroup;
 
-            StoreFollowerGroup(db, followerGroup);
+            db.Table<Schema::TabletFollowerGroup>().Key(TabletId, followerGroup.Id).Update(
+                        NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCount>(followerGroup.GetRawFollowerCount()),
+                        NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowLeaderPromotion>(followerGroup.AllowLeaderPromotion),
+                        NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowClientRead>(followerGroup.AllowClientRead),
+                        NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowedNodes>(followerGroup.NodeFilter.AllowedNodes),
+                        NIceDb::TUpdate<Schema::TabletFollowerGroup::NewAllowedDataCenterIds>(followerGroup.NodeFilter.AllowedDataCenters),
+                        NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireAllDataCenters>(followerGroup.RequireAllDataCenters),
+                        NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCountPerDataCenter>(followerGroup.FollowerCountPerDataCenter));
         }
 
         Self->CreateTabletFollowers(tablet, db, SideEffects);

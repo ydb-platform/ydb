@@ -124,6 +124,7 @@ message TEvCreateTablet {
     optional uint32 BackupPileId = 28; // BSC-owned BlobDepot pinned to this bridge pile
     optional uint64 BackupPileAddedGeneration = 29;
     // Exactly one addressing mode: OwnerIdx + Count, or a nonempty OwnerIdxs.
+    // Batches support one allowed domain, default placement and no followers.
     // OwnerIdx alone retains the single-tablet update-or-create semantics.
     optional uint32 Count = 30;
     repeated uint64 OwnerIdxs = 31 [packed = true];
@@ -493,8 +494,6 @@ message TEvSeizeTablets {
     optional NKikimrSubDomains.TDomainKey FilterDomain = 2;
     optional uint32 MaxTabletsToSeize = 3 [default = 1];
     optional bool WaitForTabletsToRise = 4 [default = true];
-    // Assigned by the child Hive on every send, including retries.
-    optional fixed64 SeizeRequestId = 5;
 }
 
 message TTabletChannelGenInfo {
@@ -539,30 +538,19 @@ message TTabletInfo {
     optional bool InWaitQueue = 25;
     optional bool IsBackup = 26 [default = false];
     optional uint32 ConfirmedStorageVersion = 27;
-    optional TTabletCategory PlacementCategory = 29;
-    repeated uint32 AllowedNodes = 30;
-    optional TDataCentersGroup AllowedDataCenters = 31;
-    optional TDataCentersPreference DataCentersPreference = 32;
 }
 
 message TEvSeizeTabletsReply {
     repeated TTabletInfo Tablets = 1;
-    optional fixed64 TransferId = 2;
 }
 
 message TEvReleaseTablets {
     optional fixed64 NewOwnerID = 1;
     repeated fixed64 TabletIDs = 2;
-    // A rejected import must never instruct an older parent to delete the tablets.
-    repeated fixed64 RejectedTabletIDs = 3;
-    optional fixed64 RejectedTransferId = 4;
 }
 
 message TEvReleaseTabletsReply {
     repeated fixed64 TabletIDs = 1;
-    // Final owners in TabletIDs order. Adoption may have raced with the transfer.
-    repeated TTabletOwner TabletOwners = 2;
-    optional fixed64 RejectedTransferId = 3;
 }
 
 message TEvConfigureHive {

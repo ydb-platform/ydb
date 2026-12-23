@@ -39,8 +39,6 @@ struct TSchemeIds {
         ResourceOvercommitment,
         TabletOwnersSynced,
         LastReassignStatus,
-        PendingMigrationRejection,
-        PendingMigrationFilter,
     };
 };
 
@@ -107,8 +105,6 @@ struct Schema : NIceDb::Schema {
         };
         struct BackupPileId : Column<128, NScheme::NTypeIds::Uint32> {};
         struct BackupPileAddedGeneration : Column<129, NScheme::NTypeIds::Uint64> {};
-        // Child Hive and transfer ID that reserved this tablet.
-        struct SeizeReservation : Column<130, NScheme::NTypeIds::PairUi64Ui64> {};
 
         using TKey = TableKey<ID>;
         using TColumns = TableColumns<
@@ -141,8 +137,7 @@ struct Schema : NIceDb::Schema {
             IsBackup,
             ConfirmedStorageVersion,
             BackupPileId,
-            BackupPileAddedGeneration,
-            SeizeReservation
+            BackupPileAddedGeneration
         >;
     };
 

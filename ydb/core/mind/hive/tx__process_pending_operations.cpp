@@ -19,13 +19,11 @@ public:
             {"logPrefix", GetLogPrefix()});
         for (auto& [owner, pendingCreateTablet] : Self->PendingCreateTablets) {
             THolder<TEvHive::TEvCreateTablet> evCreateTablet(new TEvHive::TEvCreateTablet());
-            evCreateTablet->Record = std::move(pendingCreateTablet.CreateTablet);
+            evCreateTablet->Record = pendingCreateTablet.CreateTablet;
             YDB_LOG_DEBUG("THive::TTxProcessPendingOperations::Execute retrying pending create tablet",
                 {"logPrefix", GetLogPrefix()});
             TlsActivationContext->Send(new IEventHandle(Self->SelfId(), pendingCreateTablet.Sender, evCreateTablet.Release(), 0, pendingCreateTablet.Cookie));
         }
-        // A retry that still cannot run will be queued again by PostponeCreateTablet.
-        Self->PendingCreateTablets.clear();
         for (auto& handle : Self->PendingOperations) {
             TlsActivationContext->Send(handle.Release());
         }

@@ -2018,6 +2018,7 @@ private:
             return CancelAndPersist(db, importInfo, msg.ItemIdx, msg.Error, "cannot get scheme");
         }
 
+        const bool checkCommitRedoSize = msg.ValidatedColumns && item.Table && !IsColumnTable(item);
         if (msg.ValidatedColumns) {
             if (ctx.Monotonic() >= msg.ValidationDeadline) {
                 return CancelAndPersist(db, importInfo, msg.ItemIdx,
@@ -2157,7 +2158,7 @@ private:
         if (!IsCreatedByQuery(item)) {
             if (item.SysView) {
                 ProcessSysViewRestore(txc, importInfo, msg.ItemIdx, ctx);
-            } else {
+            } else if (!checkCommitRedoSize) {
                 AllocateTxId(*importInfo, msg.ItemIdx);
             }
         }
@@ -2180,8 +2181,10 @@ private:
             // duplicate impl-table items (and their persisted schemes) on re-runs
             materializedIndexes.clear();
         }
-        item.ChildItems.reserve(item.ChildItems.size() + materializedIndexes.size());
-        importInfo->Items.reserve(importInfo->Items.size() + materializedIndexes.size());
+        const size_t childCount = item.ChildItems.size();
+        const size_t itemCount = importInfo->Items.size();
+        item.ChildItems.reserve(childCount + materializedIndexes.size());
+        importInfo->Items.reserve(itemCount + materializedIndexes.size());
 
         for (auto& [indexMetadata, scheme, metadata, checksumIssue] : materializedIndexes) {
             auto src = TStringBuilder() << parentSrc << "/" << indexMetadata.ExportPrefix;
@@ -2210,6 +2213,31 @@ private:
         }
 
         Self->PersistImportState(db, *importInfo);
+
+        if (checkCommitRedoSize) {
+            // Check the whole scheme-ready commit, including the materialized index items.
+            const ui64 limitBytes = (ui64(Self->MaxCommitRedoMB) - 1) << 20;
+            const ui64 redoBytes = txc.DB.GetCommitRedoBytes();
+            if (redoBytes >= limitBytes) {
+                txc.DB.RollbackChanges();
+                importInfo->Items.resize(itemCount);
+                auto& rejected = importInfo->Items.at(msg.ItemIdx);
+                rejected.ChildItems.resize(childCount);
+                rejected.State = EState::GetScheme;
+                rejected.DstPathId = {};
+                rejected.ReplicationConfig.Clear();
+                rejected.Table.Clear();
+                rejected.ValidatedColumns.Clear();
+                rejected.Permissions.Clear();
+                rejected.Metadata = {};
+                rejected.Changefeeds.Clear();
+                return CancelAndPersist(db, importInfo, msg.ItemIdx,
+                    TStringBuilder() << "Table backup with column expressions exceeds the SchemeShard commit redo budget: "
+                        << redoBytes << " bytes, limit " << limitBytes << " bytes",
+                    "table backup is too large");
+            }
+            AllocateTxId(*importInfo, msg.ItemIdx);
+        }
 
         SendNotificationsIfFinished(importInfo);
 

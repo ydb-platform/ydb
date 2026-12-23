@@ -86,9 +86,11 @@ The partition for writing is determined by the strategy set by the `sink.partiti
 
 The source works on behalf of the consumer set by the `consumer` option. The connector does not create the consumer, so add it before starting the job, for example with [ALTER TOPIC ... ADD CONSUMER](../../../../yql/reference/syntax/alter-topic.md#add-consumer). The [scheme describe](../../../../reference/ydb-cli/commands/scheme-describe.md) command lists the consumers of a topic.
 
-Every time the job starts, including recovery from a [checkpoint](https://nightlies.apache.org/flink/flink-docs-release-1.20/docs/dev/datastream/fault-tolerance/checkpointing/) or a [savepoint](https://nightlies.apache.org/flink/flink-docs-release-1.20/docs/ops/state/savepoints/), the source starts from the positions committed to the consumer. If there are no positions, the source starts from the earliest available message or from the moment set by the `read_from` consumer setting.
+When the job starts without state, the source starts from the positions committed to the consumer. If there are no positions, the source starts from the earliest available message or from the moment set by the `read_from` consumer setting.
 
-After each completed checkpoint, the source asynchronously commits the current positions to the consumer. If the commit fails, the job keeps running, and the source sends the current positions after the next checkpoint. When the job restarts, it processes the messages received after the last commit again. Sending commit requests is reflected in the [source metrics](reference.md#source-metrics) `commitsSucceeded` and `commitsFailed`. For more information, see [Read Positions](reference.md#offsets) in the reference.
+When the job is restored from a [checkpoint](https://nightlies.apache.org/flink/flink-docs-release-1.20/docs/dev/datastream/fault-tolerance/checkpointing/), the source starts from the positions saved in the job state. The job processes again the messages read after the checkpoint was taken.
+
+After each completed checkpoint, the source asynchronously commits the current positions to the consumer. If the commit fails, the job keeps running, and the source sends the current positions after the next checkpoint. Sending commit requests is reflected in the [source metrics](reference.md#source-metrics) `commitsSucceeded` and `commitsFailed`. For more information, see [Read Positions](reference.md#offsets) in the reference.
 
 ## Features and Limitations {#limitations}
 

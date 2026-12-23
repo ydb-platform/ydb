@@ -86,9 +86,9 @@ The [read position](../../../../concepts/datamodel/topic.md#consumer-offset) in 
 
 If a commit fails, the job keeps running, and the source sends the current positions after the next checkpoint. If a position has not changed, the source skips the commit.
 
-Every time the job starts, the source starts from the positions committed to the consumer. This also applies to recovery from a checkpoint or a [savepoint](https://nightlies.apache.org/flink/flink-docs-release-1.20/docs/ops/state/savepoints/): positions from the job state are not used, so reading does not go back to the moment the snapshot was taken. If there are no positions, the source starts from the earliest available message or from the time set by the `read_from` consumer option. The consumer options are described in [CREATE TOPIC](../../../../yql/reference/syntax/create-topic.md).
+When the job starts without state, the source starts from the positions committed to the consumer. If there are no positions, the source starts from the earliest available message or from the time set by the `read_from` consumer option. The consumer options are described in [CREATE TOPIC](../../../../yql/reference/syntax/create-topic.md).
 
-The connector has no option for setting the starting position. To read a topic from a different point, stop the job and move the consumer position with the [topic consumer offset commit](../../../../reference/ydb-cli/topic-consumer-offset-commit.md) command, or set the `consumer` option to a new consumer created with `read_from`.
+When the job is restored from a [checkpoint](https://nightlies.apache.org/flink/flink-docs-release-1.20/docs/dev/datastream/fault-tolerance/checkpointing/), the source starts from the positions saved in the job state. Before reading, it commits them to the consumer, so the consumer position can move both forward and backward. If the messages at the saved position have already been deleted by retention, the source starts from the earliest available message.
 
 ### Delayed Reading {#read-delay}
 

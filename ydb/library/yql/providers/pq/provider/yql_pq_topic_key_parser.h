@@ -73,6 +73,10 @@ public:
         return StreamingTopicRead;
     }
 
+    TExprNode::TPtr GetSharedReading() const {
+        return SharedReading;
+    }
+
     TExprNode::TPtr GetConsumer() const {
         return Consumer;
     }
@@ -102,6 +106,7 @@ private:
     TExprNode::TPtr SkipJsonErrors;
     TExprNode::TPtr CsvDelimiter;
     TExprNode::TPtr StreamingTopicRead;
+    TExprNode::TPtr SharedReading;
     TExprNode::TPtr Consumer;
 };
 

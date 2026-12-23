@@ -399,7 +399,7 @@ private:
         }
         const auto buffer = std::static_pointer_cast<arrow::StringScalar>(jsonPathScalar)->value;
         std::string_view svPath((const char*)buffer->data(), buffer->size());
-        auto parsedPath = NAccessor::NSubColumns::ParseJsonPath(svPath);
+        auto parsedPath = NAccessor::NSubColumns::ParseJsonPathAsSubcolumn(svPath);
         if (parsedPath.IsFail()) {
             return TConclusionStatus::Fail(parsedPath.GetErrorMessage());
         }

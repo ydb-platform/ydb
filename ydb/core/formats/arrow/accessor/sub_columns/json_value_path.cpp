@@ -123,7 +123,7 @@ TConclusion<TSplittedJsonPath> SplitJsonPath(TJsonPathBuf jsonPath, const TJsonP
 
 } // namespace
 
-TConclusion<TParsedJsonPath> ParseJsonPath(const TJsonPathBuf jsonPath) {
+TConclusion<TParsedJsonPath> ParseJsonPathAsSubcolumn(const TJsonPathBuf jsonPath) {
     auto result = SplitJsonPath(jsonPath, TJsonPathSplitSettings{.FillTypes = true, .FillStartPositions = true});
     if (result.IsFail()) {
         return TConclusionStatus::Fail(result.GetErrorMessage());
@@ -131,7 +131,7 @@ TConclusion<TParsedJsonPath> ParseJsonPath(const TJsonPathBuf jsonPath) {
     return TParsedJsonPath{jsonPath, result.DetachResult()};
 }
 
-TConclusionStatus ValidateJsonPath(TJsonPathBuf jsonPath) {
+TConclusionStatus ValidateSubcolumnPath(TJsonPathBuf jsonPath) {
     const auto result = SplitJsonPath(jsonPath, TJsonPathSplitSettings{.FillTypes = false, .FillStartPositions = false});
     if (result.IsSuccess()) {
         return TConclusionStatus::Success();

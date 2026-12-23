@@ -19675,7 +19675,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             request->Record.SetStoragePool("def1");
             request->Record.SetNewSize(newSize);
             request->Record.SetVersion(version);
-            runtime.SendToPipe(hiveTablet, senderA, request.release(), 0, GetPipeConfigWithRetries());
+            runtime.SendToPipe(hiveTablet, senderA, request.release(), 0, GetPipeConfigWithRetries(), {}, version);
         };
         auto makeRequest = [&](ui64 newSize, NKikimrProto::EReplyStatus expectedStatus, ui64 version) {
             sendRequest(newSize, version);
@@ -19694,28 +19694,20 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         makeRequest(0, NKikimrProto::ERROR, ++version);
         makeRequest(5, NKikimrProto::OK, ++version);
 
-        // A reply from a tenant hive is forwarded to the initiator by TTxShrinkPoolReply
-        {
-            auto reply = std::make_unique<TEvHive::TEvShrinkStoragePoolReply>();
-            reply->Record.SetStatus(NKikimrProto::ERROR);
-            runtime.SendToPipe(hiveTablet, senderA, reply.release(), 0, GetPipeConfigWithRetries());
-            TAutoPtr<IEventHandle> handle;
-            runtime.GrabEdgeEventRethrow<TEvHive::TEvShrinkStoragePoolReply>(handle);
-        }
-        UNIT_ASSERT_GT(GetTabletTxCompleted(runtime, hiveTablet, "Hive/TxShrinkPoolReply"), 0);
-
         // A late Done from the first shrink must trigger a check of the second plan.
         auto rootActor = ResolveTablet(runtime, hiveTablet);
         auto* root = dynamic_cast<NHive::THive*>(runtime.FindActor(rootActor));
         UNIT_ASSERT(root);
         TVector<ui64> confirmations;
         ui64 forwardedVersion = 0;
+        ui64 attemptCookie = 0;
         TSet<ui32> reportedGroups;
         bool sentDone = false;
         TTestActorRuntimeBase::TEventFilter previousFilter;
         previousFilter = runtime.SetEventFilter([&](TTestActorRuntimeBase& rt, TAutoPtr<IEventHandle>& ev) {
             if (ev->Sender == rootActor && ev->Type == TEvHive::EvShrinkStoragePool && ev->GetTypeRewrite() == TEvTabletPipe::EvSend) {
                 forwardedVersion = ev->Get<TEvHive::TEvShrinkStoragePool>()->Record.GetVersion();
+                attemptCookie = ev->Cookie;
             }
             if (ev->Type == TEvHive::EvRequestHiveStorageStats && ev->GetTypeRewrite() == TEvTabletPipe::EvSend &&
                     dynamic_cast<NHive::THive*>(rt.FindActor(ev->Sender))) {
@@ -19737,7 +19729,14 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         // Drive the forwarding path and supply this tenant's responses from the fixture.
         auto* domain = root->FindDomain(TSubDomainKey(TTestTxConfig::SchemeShard, 1));
         UNIT_ASSERT(domain);
-        domain->HiveId = MakeTabletID(false, 12345);
+        // Use the test tablet as the tenant endpoint so retries traverse a real tablet pipe.
+        domain->HiveId = tabletId;
+        auto atTenant = [&](const auto& ev) {
+            auto* target = dynamic_cast<NTabletFlatExecutor::TTabletExecutedFlat*>(runtime.FindActor(ev->GetRecipientRewrite()));
+            return target && target->TabletID() == tabletId;
+        };
+        TBlockEvents<TEvHive::TEvShrinkStoragePool> delivered(runtime, atTenant);
+        TBlockEvents<TEvHive::TEvRequestHiveStorageStats> queries(runtime, atTenant);
         auto updateDomain = std::make_unique<TEvHive::TEvUpdateDomain>();
         updateDomain->Record.MutableDomainKey()->SetSchemeShard(TTestTxConfig::SchemeShard);
         updateDomain->Record.MutableDomainKey()->SetPathId(1);
@@ -19747,10 +19746,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         auto forwardShrink = [&] {
             sendRequest(3, ++version);
             runtime.WaitFor("root awaiting tenant shrink", [&] {
-                return pool.ConsoleVersion == version && pool.ShrinkRequestPending;
+                return forwardedVersion == version && pool.ShrinkRequestPending;
             }, TDuration::Seconds(30));
         };
-        auto sendTenantReply = [&](NKikimrProto::EReplyStatus status = NKikimrProto::OK) {
+        auto sendTenantReply = [&](NKikimrProto::EReplyStatus status = NKikimrProto::OK, std::optional<ui64> cookie = {}) {
             auto reply = std::make_unique<TEvHive::TEvShrinkStoragePoolReply>();
             reply->Record.SetStatus(status);
             reply->Record.SetStoragePool("def1");
@@ -19760,7 +19759,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             if (status == NKikimrProto::OK) {
                 *reply->Record.MutableGroupsToRemove() = groupsToRemove;
             }
-            runtime.SendToPipe(hiveTablet, senderA, reply.release(), 0, GetPipeConfigWithRetries());
+            runtime.Send(new IEventHandle(rootActor, senderA, reply.release(), 0, cookie.value_or(attemptCookie)));
         };
         auto sendDone = [&](ui32 group) {
             auto done = std::make_unique<TEvHive::TEvShrinkStoragePoolDone>();
@@ -19779,7 +19778,21 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(groupsToRemove.size(), 2);
         const ui32 tenantGroup = groupsToRemove[0];
         forwardShrink();
+        runtime.WaitFor("tenant received the first shrink", [&] { return delivered.size() == 1; }, TDuration::Seconds(30));
+        const auto firstAttempt = delivered.front()->Cookie;
+        const auto firstRequest = delivered.front()->Get()->Record.SerializeAsString();
+        const auto lostPipe = domain->HivePipeClient;
+        runtime.Send(new IEventHandle(lostPipe, senderA, new TEvents::TEvPoisonPill()));
+        runtime.WaitFor("tenant received replay after pipe loss", [&] { return delivered.size() == 2; }, TDuration::Seconds(30));
+        UNIT_ASSERT_UNEQUAL(lostPipe, domain->HivePipeClient);
+        UNIT_ASSERT_VALUES_EQUAL(delivered.back()->Get()->Record.SerializeAsString(), firstRequest);
+        UNIT_ASSERT_VALUES_UNEQUAL(firstAttempt, delivered.back()->Cookie);
+        sendTenantReply(NKikimrProto::ERROR, firstAttempt);
         sendTenantReply();
+        auto consoleReply = runtime.GrabEdgeEventRethrow<TEvHive::TEvShrinkStoragePoolReply>(senderA, TDuration::Seconds(30));
+        UNIT_ASSERT(consoleReply);
+        UNIT_ASSERT_VALUES_EQUAL(consoleReply->Get()->Record.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(consoleReply->Cookie, version);
         runtime.WaitFor("first confirmation requested", [&] { return confirmations.size() == 1; }, TDuration::Seconds(30));
         forwardShrink();
         const auto revision = pool.ShrinkRevision;
@@ -20131,8 +20144,15 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         NHive::THive* Hive;
         ui64 TabletId;
 
-        TShrinkHistoryTest() {
-            Setup(Runtime, true, 2, [](TAppPrepare& app) {
+        explicit TShrinkHistoryTest(bool allowCuts = false) {
+            if (allowCuts) {
+                SetupResourceBroker(Runtime, 0, {});
+                SetupSharedPageCache(Runtime, 0, {});
+            }
+            Setup(Runtime, true, 2, [allowCuts](TAppPrepare& app) {
+                if (allowCuts) {
+                    app.HiveConfig.SetCutHistoryAllowList("Dummy");
+                }
                 app.HiveConfig.SetStorageSelectStrategy(NKikimrConfig::THiveConfig::HIVE_STORAGE_SELECT_STRATEGY_ROUND_ROBIN);
             });
             const auto actor = CreateTestBootstrapper(Runtime, CreateTestTabletInfo(HiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
@@ -20180,6 +20200,195 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         reassign.Stop().Unblock();
         test.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
         UNIT_ASSERT_VALUES_EQUAL(done.size(), 1);
+    }
+
+    Y_UNIT_TEST(TestShrinkWaitsForSeizedTabletRelease) {
+        TShrinkHistoryTest test;
+        const auto tenant = MakeConsoleID();
+        const auto domainKey = test.Hive->FindTablet(test.TabletId)->ObjectDomain;
+        auto seize = MakeHolder<TEvHive::TEvSeizeTablets>();
+        seize->Record.SetNewOwnerID(tenant);
+        seize->Record.MutableFilterDomain()->CopyFrom(domainKey);
+        test.Runtime.SendToPipe(test.HiveTablet, test.Sender, seize.Release(), 0, GetPipeConfigWithRetries());
+        auto snapshot = test.Runtime.GrabEdgeEventRethrow<TEvHive::TEvSeizeTabletsReply>(test.Sender, TDuration::Seconds(30));
+        UNIT_ASSERT(snapshot);
+        const auto& tablets = snapshot->Get()->Record.GetTablets();
+        UNIT_ASSERT_VALUES_EQUAL(tablets.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(tablets[0].GetTabletID(), test.TabletId);
+        const auto group = tablets[0].GetTabletChannels(0).GetHistory(0).GetGroup();
+
+        // Both candidate groups are in the frozen snapshot. A local shrink cannot drain them.
+        test.Shrink(1, 1);
+        auto rejected = test.Runtime.GrabEdgeEventRethrow<TEvHive::TEvShrinkStoragePoolReply>(test.Sender, TDuration::Seconds(30));
+        UNIT_ASSERT(rejected);
+        UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->Record.GetStatus(), NKikimrProto::ERROR);
+
+        // Drive the tenant side of a delegated shrink independently of the parent release.
+        auto* domain = test.Hive->FindDomain(TSubDomainKey(TTestTxConfig::SchemeShard, 1));
+        UNIT_ASSERT(domain);
+        domain->HiveId = tenant;
+        const auto root = test.Hive->SelfId();
+        ui64 forward = 0;
+        ui64 confirmation = 0;
+        bool done = false;
+        TTestActorRuntimeBase::TEventFilter previous;
+        previous = test.Runtime.SetEventFilter([&](auto& rt, TAutoPtr<IEventHandle>& ev) {
+            if (ev->Sender == root && ev->GetTypeRewrite() == TEvTabletPipe::EvSend) {
+                if (ev->Type == TEvHive::EvShrinkStoragePool) {
+                    forward = ev->Cookie;
+                    return true;
+                }
+                if (ev->Type == TEvHive::EvRequestHiveStorageStats) {
+                    confirmation = ev->Cookie;
+                    return true;
+                }
+                if (ev->Type == TEvHive::EvShrinkStoragePoolDone) {
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Get<TEvHive::TEvShrinkStoragePoolDone>()->Record.GetGroupsToRemove(0), group);
+                    done = true;
+                }
+            }
+            return previous(rt, ev);
+        });
+        Y_DEFER { test.Runtime.SetEventFilter(std::move(previous)); };
+        test.Shrink(2, 1);
+        test.Runtime.WaitFor("shrink forwarded to tenant", [&] { return forward != 0; }, TDuration::Seconds(30));
+        auto accepted = MakeHolder<TEvHive::TEvShrinkStoragePoolReply>();
+        accepted->Record.SetVersion(2);
+        accepted->Record.SetStatus(NKikimrProto::OK);
+        accepted->Record.SetStoragePool("def1");
+        accepted->Record.MutableSubDomain()->SetSchemeShard(TTestTxConfig::SchemeShard);
+        accepted->Record.MutableSubDomain()->SetPathId(1);
+        accepted->Record.AddGroupsToRemove(group);
+        test.Runtime.Send(new IEventHandle(root, test.Sender, accepted.Release(), 0, forward));
+        auto& pool = test.Hive->GetStoragePool("def1");
+        test.Runtime.WaitFor("source tracking frozen history", [&] {
+            return pool.ShrinkHistoryInitialized && !pool.RemainingHistory.empty();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(confirmation, 0);
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(test.Runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == test.Hive->ExecutorID();
+        });
+        auto release = MakeHolder<TEvHive::TEvReleaseTablets>();
+        release->Record.SetNewOwnerID(tenant);
+        release->Record.AddTabletIDs(test.TabletId);
+        test.Runtime.SendToPipe(test.HiveTablet, test.Sender, release.Release(), 0, GetPipeConfigWithRetries());
+        test.Runtime.WaitFor("release awaiting commit", [&] {
+            return !test.Hive->FindTablet(test.TabletId) && !commits.empty();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT(pool.RemainingHistory.empty());
+        UNIT_ASSERT(!pool.IsShrinkHistoryCommitted());
+        UNIT_ASSERT_VALUES_EQUAL(confirmation, 0);
+        UNIT_ASSERT(!done);
+        commits.Stop().Unblock();
+        test.Runtime.WaitFor("tenant confirmation after release commit", [&] { return confirmation != 0; }, TDuration::Seconds(30));
+        UNIT_ASSERT(!done);
+        auto confirmed = MakeHolder<TEvHive::TEvResponseHiveStorageStats>();
+        confirmed->Record.SetShrinkReady(true);
+        confirmed->Record.AddConfirmedGroups(group);
+        test.Runtime.Send(new IEventHandle(root, test.Sender, confirmed.Release(), 0, confirmation));
+        test.Runtime.WaitFor("root reported completion", [&] { return done; }, TDuration::Seconds(30));
+    }
+
+    Y_UNIT_TEST(TestShrinkDrainsLocalHistoryBeforeSeize) {
+        TShrinkHistoryTest test(true);
+        bool moved = false;
+        auto move = test.Runtime.AddObserver<TEvTablet::TEvMoveDataResponse>([&](auto&& ev) {
+            moved |= ev->Get()->Record.GetStatus() == NKikimrTabletBase::TEvMoveDataResponse::Success;
+        });
+        test.Shrink(1, 1);
+        test.Runtime.WaitFor("tablet moved data for local shrink", [&] { return moved; }, TDuration::Seconds(30));
+        const auto* tablet = test.Hive->FindTablet(test.TabletId);
+        auto seize = MakeHolder<TEvHive::TEvSeizeTablets>();
+        seize->Record.SetNewOwnerID(MakeConsoleID());
+        seize->Record.MutableFilterDomain()->CopyFrom(tablet->ObjectDomain);
+        size_t requests = 0;
+        auto retries = test.Runtime.AddObserver<TEvHive::TEvSeizeTablets>([&](auto&&) { ++requests; });
+        test.Runtime.SendToPipe(test.HiveTablet, test.Sender, seize.Release(), 0, GetPipeConfigWithRetries());
+        test.Runtime.WaitFor("seize deferred while source holds history", [&] { return requests >= 2; }, TDuration::Seconds(30));
+        UNIT_ASSERT(!tablet->SeizedByChild);
+        const auto& pool = test.Hive->GetStoragePool("def1");
+        UNIT_ASSERT_VALUES_EQUAL(pool.InactiveGroups.size(), 1);
+        const auto group = *pool.InactiveGroups.begin();
+        const auto remaining = pool.RemainingHistory;
+        UNIT_ASSERT(!remaining.empty());
+        for (const auto& entry : remaining) {
+            auto cut = MakeHolder<TEvTablet::TEvCutTabletHistory>();
+            cut->Record.SetTabletID(entry.Tablet);
+            cut->Record.SetChannel(entry.Channel);
+            cut->Record.SetFromGeneration(entry.Generation);
+            cut->Record.SetGroupID(group);
+            test.Runtime.SendToPipe(test.HiveTablet, test.Sender, cut.Release(), 0, GetPipeConfigWithRetries());
+        }
+        auto snapshot = test.Runtime.GrabEdgeEventRethrow<TEvHive::TEvSeizeTabletsReply>(test.Sender, TDuration::Seconds(30));
+        UNIT_ASSERT(snapshot);
+        const auto& tablets = snapshot->Get()->Record.GetTablets();
+        UNIT_ASSERT_VALUES_EQUAL(tablets.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(tablets[0].GetTabletID(), test.TabletId);
+        for (const auto& channel : tablets[0].GetTabletChannels()) {
+            for (const auto& entry : channel.GetHistory()) {
+                UNIT_ASSERT_UNEQUAL(entry.GetGroup(), group);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(TestShrinkTracksImportedTabletHistory) {
+        TShrinkHistoryTest test;
+        test.Shrink(1, 1);
+        auto& pool = test.Hive->GetStoragePool("def1");
+        test.Runtime.WaitFor("active shrink", [&] { return pool.ShrinkHistoryInitialized; }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(pool.InactiveGroups.size(), 1);
+        const auto group = *pool.InactiveGroups.begin();
+        const auto id = MakeTabletID(false, 100501);
+        auto import = [&](ui32 generation) {
+            auto snapshot = MakeHolder<TEvHive::TEvSeizeTabletsReply>();
+            auto* tablet = snapshot->Record.AddTablets();
+            tablet->SetTabletID(id);
+            tablet->SetTabletType(TTabletTypes::Dummy);
+            tablet->SetState(static_cast<ui32>(NHive::ETabletState::ReadyToWork));
+            tablet->SetGeneration(10);
+            tablet->MutableTabletOwner()->SetOwner(test.Owner);
+            tablet->MutableTabletOwner()->SetOwnerIdx(1);
+            tablet->MutableObjectDomain()->CopyFrom(test.Hive->FindTablet(test.TabletId)->ObjectDomain);
+            for (ui32 i = 0; i < 3; ++i) {
+                auto* channel = tablet->AddTabletChannels();
+                channel->SetStoragePool("def1");
+                *channel->MutableBinding() = GetChannelBind("def1");
+                auto* entry = channel->AddHistory();
+                entry->SetGeneration(generation);
+                entry->SetGroup(group);
+            }
+            test.Runtime.SendToPipe(test.HiveTablet, test.Sender, snapshot.Release(), 0, GetPipeConfigWithRetries());
+            UNIT_ASSERT(test.Runtime.GrabEdgeEventRethrow<TEvHive::TEvReleaseTablets>(test.Sender, TDuration::Seconds(30)));
+        };
+        import(1);
+        import(2);
+        for (ui32 ch = 0; ch < 3; ++ch) {
+            UNIT_ASSERT(!pool.RemainingHistory.contains(NHive::TStoragePoolInfo::THistoryEntry{id, ch, 1}));
+            UNIT_ASSERT(pool.RemainingHistory.contains(NHive::TStoragePoolInfo::THistoryEntry{id, ch, 2}));
+        }
+        auto* tablet = test.Hive->FindTablet(id);
+        UNIT_ASSERT(tablet && tablet->NeedToReleaseFromParent);
+        TBlockEvents<TEvHive::TEvSeizeTablets> nextBatch(test.Runtime);
+        auto release = MakeHolder<TEvHive::TEvReleaseTabletsReply>();
+        release->Record.AddTabletIDs(id);
+        test.Runtime.SendToPipe(test.HiveTablet, test.Sender, release.Release(), 0, GetPipeConfigWithRetries());
+        test.Runtime.WaitFor("new owner reassigned imported channels", [&] {
+            return !tablet->NeedToReleaseFromParent && std::ranges::all_of(tablet->TabletStorageInfo->Channels, [&](const auto& channel) {
+                return channel.LatestEntry()->GroupID != group;
+            });
+        }, TDuration::Seconds(30));
+        import(1);
+        for (ui32 ch = 0; ch < 3; ++ch) {
+            UNIT_ASSERT(!pool.RemainingHistory.contains(NHive::TStoragePoolInfo::THistoryEntry{id, ch, 1}));
+            UNIT_ASSERT(pool.RemainingHistory.contains(NHive::TStoragePoolInfo::THistoryEntry{id, ch, 2}));
+            UNIT_ASSERT_UNEQUAL(tablet->TabletStorageInfo->Channels[ch].LatestEntry()->GroupID, group);
+        }
+
+        SendDeleteTestTablet(test.Runtime, test.HiveTablet, MakeHolder<TEvHive::TEvDeleteTablet>(test.Owner, 1, 0));
+        test.Runtime.WaitFor("imported tablet deleted", [&] { return !test.Hive->FindTabletEvenInDeleting(id); }, TDuration::Seconds(30));
+        import(1);
+        UNIT_ASSERT(!test.Hive->FindTabletEvenInDeleting(id));
+        UNIT_ASSERT(std::ranges::none_of(pool.RemainingHistory, [&](const auto& entry) { return entry.Tablet == id; }));
     }
 
     Y_UNIT_TEST(TestShrinkWaitsForTabletDeletionCommit) {

@@ -393,7 +393,7 @@ protected:
     ITransaction* CreateSetDown(TEvHive::TEvSetDown::TPtr& event);
     ITransaction* CreateProcessTabletMetrics();
     ITransaction* CreateShrinkPool(TEvHive::TEvShrinkStoragePool::TPtr event, bool forward = false);
-    ITransaction* CreateShrinkPoolReply(TEvHive::TEvShrinkStoragePoolReply::TPtr event);
+    ITransaction* CreateShrinkPoolReply(TEvHive::TEvShrinkStoragePoolReply::TPtr event, TActorId source, ui64 cookie);
 
 public:
     TDomainsView DomainsView;
@@ -403,7 +403,14 @@ protected:
     THashSet<ISubActor*> DirectForcedReassigns;
     TActorId RootHivePipeClient;
     TActorId ConsolePipeClient;
-    TActorId ShrinkPoolInitiator;
+    struct TForwardedShrink {
+        TEvHive::TEvShrinkStoragePool::TPtr Request;
+        TActorId Pipe;
+        ui32 Cookie;
+    };
+    THashMap<TString, TForwardedShrink> ForwardedShrinks;
+    void ForwardShrinkToTenant(TEvHive::TEvShrinkStoragePool::TPtr ev);
+    void RetryTenantShrinks(TDomainInfo& domain);
     TTabletId RootHiveId;
     TTabletId HiveId;
     ui64 HiveGeneration;
@@ -1445,8 +1452,11 @@ protected:
 
     void StartShrinkPool(TStoragePoolInfo& pool);
     void StartShrinkPool(const TString& poolName, ui64 revision);
-    bool ReassignInactiveGroups(TStoragePoolInfo& pool);
-    bool MoveDataInactiveGroups(TStoragePoolInfo& pool);
+    bool ReassignInactiveGroups(TStoragePoolInfo& pool, TArrayRef<const TTabletId> tabletIds = {});
+    bool MoveDataInactiveGroups(TStoragePoolInfo& pool, TArrayRef<const TTabletId> tabletIds = {});
+    using TRemovedHistoryGroups = THashMap<TString, THashSet<TStorageGroupId>>;
+    void RemoveTabletChannelHistory(TLeaderTabletInfo& tablet, NIceDb::TNiceDb& db, TRemovedHistoryGroups& removed);
+    void CompleteHistoryRemovals(const TRemovedHistoryGroups& removed, TSideEffects& sideEffects);
     void CheckRemainingHistory(TStoragePoolInfo& pool);
     void CheckRemainingHistory(TStoragePoolInfo& pool, TSideEffects& sideEffects);
 };

@@ -68,7 +68,7 @@ public:
     bool PrepareForcedReassign(const TLeaderTabletInfo* tablet, std::bitset<MAX_TABLET_CHANNELS>& channels) {
         const auto& request = ForcedReassign->Request;
         const auto& snapshot = *ForcedReassign->Snapshot;
-        if (!tablet || !tablet->IsReadyToReassignTablet() || tablet->NeedToReleaseFromParent
+        if (!tablet || !tablet->IsReadyToReassignTablet()
                 || request.ChannelsSize() == 0 || request.ChannelsSize() != request.ForcedGroupIDsSize()) {
             return false;
         }

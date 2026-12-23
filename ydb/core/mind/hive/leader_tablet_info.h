@@ -135,7 +135,7 @@ public:
     }
 
     bool IsReadyToReassignTablet() const {
-        return !SeizedByChild && State == ETabletState::ReadyToWork;
+        return !SeizedByChild && !NeedToReleaseFromParent && State == ETabletState::ReadyToWork;
     }
 
     bool CanParticipateInReassign() const {

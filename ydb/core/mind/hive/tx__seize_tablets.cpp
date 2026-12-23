@@ -8,6 +8,7 @@ namespace NHive {
 
 class TTxSeizeTablets : public TTransactionBase<THive> {
     THolder<TEvHive::TEvSeizeTablets::THandle> Request;
+    bool WaitingForShrink = false;
     THolder<TEvHive::TEvSeizeTabletsReply> Response = MakeHolder<TEvHive::TEvSeizeTabletsReply>();
 
 public:
@@ -49,10 +50,28 @@ public:
             {"request", request});
         TTabletId newOwnerId = request.GetNewOwnerID();
         response.ClearTablets();
+        WaitingForShrink = false;
         NIceDb::TNiceDb db(txc.DB);
         ui32 seizedTablets = 0;
         for (auto& [tabletId, tablet] : Self->Tablets) {
             if (IsMatch(tablet, request) && IsAbleToMigrate(tablet)) {
+                if (!tablet.SeizedByChild && std::ranges::any_of(tablet.TabletStorageInfo->Channels, [&](const auto& channel) {
+                    auto* pool = Self->FindStoragePool(tablet.GetChannelStoragePoolName(channel));
+                    if (!pool || pool->InactiveGroups.empty()) {
+                        return false;
+                    }
+                    auto* domain = Self->FindDomain(pool->ShrinkDomain);
+                    if (pool->ShrinkDomain == tablet.ObjectDomain && domain && domain->HiveId == newOwnerId) {
+                        return false; // Both Hives participate in this pool's shrink.
+                    }
+                    return std::ranges::any_of(channel.History, [&](const auto& entry) {
+                        return pool->InactiveGroups.contains(entry.GroupID);
+                    });
+                })) {
+                    // Only the source can drain this history. Keep it writable until the cut.
+                    WaitingForShrink = true;
+                    continue;
+                }
                 // to simplify migration we skip following fields:
                 // Schema::Tablet::Category - because nobody is using it now
                 // Schema::Tablet::ActorsToNotify - because it's volatile and we are going to restart the tablet
@@ -170,7 +189,13 @@ public:
         YDB_LOG_DEBUG("THive::TTxSeizeTablets::Complete",
             {"logPrefix", GetLogPrefix()},
             {"requestRecord", Request->Get()->Record});
-        txc.Send(Request->Sender, Response.Release(), 0, Request->Cookie);
+        if (WaitingForShrink && !Response->Record.TabletsSize()) {
+            // An empty reply would tell the child that migration is finished.
+            txc.Schedule(TDuration::Seconds(1), std::make_unique<IEventHandle>(Self->SelfId(), Request->Sender,
+                Request->Release().Release(), 0, Request->Cookie));
+        } else {
+            txc.Send(Request->Sender, Response.Release(), 0, Request->Cookie);
+        }
     }
 };
 

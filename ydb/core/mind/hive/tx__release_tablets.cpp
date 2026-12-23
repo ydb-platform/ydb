@@ -12,6 +12,7 @@ class TTxReleaseTablets : public TTransactionBase<THive> {
     TVector<std::pair<TTabletId, TActorId>> UnlockedFromActor;
     bool NeedToProcessPendingOperations = false;
     TSideEffects SideEffects;
+    THive::TRemovedHistoryGroups ReleasedGroups;
 
 public:
     TTxReleaseTablets(THolder<TEvHive::TEvReleaseTablets::THandle> event, THive *hive)
@@ -44,12 +45,7 @@ public:
                 }
 
                 db.Table<Schema::Metrics>().Key(tablet->Id, 0).Delete();
-                for (const TTabletChannelInfo& channelInfo : tablet->TabletStorageInfo->Channels) {
-                    for (const TTabletChannelInfo::THistoryEntry& historyInfo : channelInfo.History) {
-                        db.Table<Schema::TabletChannelGen>().Key(tablet->Id, channelInfo.Channel, historyInfo.FromGeneration).Delete();
-                    }
-                    db.Table<Schema::TabletChannel>().Key(tablet->Id, channelInfo.Channel).Delete();
-                }
+                Self->RemoveTabletChannelHistory(*tablet, db, ReleasedGroups);
                 for (TFollowerTabletInfo& follower : tablet->Followers) {
                     auto fullTabletId = follower.GetFullTabletId();
                     db.Table<Schema::TabletFollowerTablet>().Key(fullTabletId).Delete();
@@ -87,6 +83,7 @@ public:
             {"logPrefix", GetLogPrefix()},
             {"requestRecord", Request->Get()->Record},
             {"sideEffects", SideEffects});
+        Self->CompleteHistoryRemovals(ReleasedGroups, SideEffects);
         SideEffects.Complete(ctx, Self->Requests);
         for (const auto& unlockedFromActor : UnlockedFromActor) {
             // Notify lock owner that lock has been lost

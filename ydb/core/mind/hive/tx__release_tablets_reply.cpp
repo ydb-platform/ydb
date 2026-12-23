@@ -76,7 +76,10 @@ public:
             {"request", request});
         NIceDb::TNiceDb db(txc.DB);
         for (const TTabletId tabletId : request.GetTabletIDs()) {
-            db.Table<Schema::Tablet>().Key(tabletId).Update<Schema::Tablet::NeedToReleaseFromParent>(false);
+            const auto* tablet = Self->FindTabletEvenInDeleting(tabletId);
+            if (tablet && tablet->NeedToReleaseFromParent) {
+                db.Table<Schema::Tablet>().Key(tabletId).Update<Schema::Tablet::NeedToReleaseFromParent>(false);
+            }
         }
         return true;
     }
@@ -94,9 +97,21 @@ public:
             Self->SubActors.emplace_back(waitActor);
         }
 
+        THashMap<TString, TVector<TTabletId>> releasedByPool;
         for (TTabletId tabletId : request.GetTabletIDs()) {
             TLeaderTabletInfo* tablet = Self->FindTablet(tabletId);
-            if (tablet != nullptr) {
+            if (tablet && tablet->NeedToReleaseFromParent) {
+                for (const auto& channel : tablet->TabletStorageInfo->Channels) {
+                    auto& pool = Self->GetStoragePool(tablet->GetChannelStoragePoolName(channel));
+                    if (pool.ShrinkHistoryInitialized && std::ranges::any_of(channel.History, [&](const auto& entry) {
+                        return pool.InactiveGroups.contains(entry.GroupID);
+                    })) {
+                        auto& ids = releasedByPool[pool.Name];
+                        if (ids.empty() || ids.back() != tabletId) {
+                            ids.push_back(tabletId);
+                        }
+                    }
+                }
                 tablet->NeedToReleaseFromParent = false;
                 if (tablet->IsReadyToAssignGroups()) {
                     tablet->InitiateAssignTabletGroups();
@@ -113,6 +128,12 @@ public:
                         tablet->ActorsToNotifyOnRestart.emplace_back(waitActorId);
                     }
                 }
+            }
+        }
+        for (const auto& [name, ids] : releasedByPool) {
+            auto& pool = Self->GetStoragePool(name);
+            if (!Self->ReassignInactiveGroups(pool, ids)) {
+                Self->MoveDataInactiveGroups(pool, ids);
             }
         }
         Self->MigrationProgress += request.TabletIDsSize();

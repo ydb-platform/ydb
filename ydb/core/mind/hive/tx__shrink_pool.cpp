@@ -71,16 +71,6 @@ public:
 
     TTxType GetTxType() const override { return NHive::TXTYPE_SHRINK_POOL; }
 
-    struct TGroupCmp {
-        static auto GetKey(const TStorageGroupInfo* group) {
-            return group->AcquiredResources.Size;
-        }
-
-        bool operator()(const TStorageGroupInfo* lhs, const TStorageGroupInfo* rhs) {
-            return GetKey(lhs) < GetKey(rhs);
-        }
-    };
-
     void ReplyWithError(NIceDb::TNiceDb& db, TDomainInfo* domain, const TString& error) {
         Rejected = true;
         if (domain) {
@@ -119,18 +109,13 @@ public:
             ReplyWithError(db, domainInfo, "unknown domain");
             return true;
         }
-        std::vector<TStorageGroupInfo*> activeGroups;
-        TVector<TStorageGroupId> groupsToRemove;
+        TVector<TStorageGroupInfo*> groups;
         for (auto& [_, group] : storagePool->Groups) {
             if (group.IsReported()) {
-                if (group.IsActive()) {
-                    activeGroups.push_back(&group);
-                } else {
-                    groupsToRemove.push_back(group.Id);
-                }
+                groups.push_back(&group);
             }
         }
-        if (NewSize > activeGroups.size() + groupsToRemove.size()) {
+        if (NewSize > groups.size()) {
             ReplyWithError(db, domainInfo, "cannot increase number of groups with ShrinkPool operation");
             return true;
         }
@@ -139,30 +124,45 @@ public:
             return true;
         }
 
-        if (activeGroups.size() < NewSize) {
-            std::ranges::sort(groupsToRemove, TGroupCmp(), [storagePool](auto groupId) { return &storagePool->GetStorageGroup(groupId); });
+        // A snapshot already sent to a child cannot be changed by this Hive. A
+        // locally decided shrink must keep those groups active until handoff.
+        THashSet<TStorageGroupId> exported;
+        if (Self->AreWeRootHive()) {
+            for (const auto& [_, tablet] : Self->Tablets) {
+                if (tablet.SeizedByChild) {
+                    for (const auto& channel : tablet.TabletStorageInfo->Channels) {
+                        if (tablet.GetChannelStoragePoolName(channel) == StoragePool) {
+                            for (const auto& entry : channel.History) {
+                                exported.insert(entry.GroupID);
+                            }
+                        }
+                    }
+                }
+            }
         }
-        for (size_t size = activeGroups.size(); size < NewSize; ++size) {
-            auto groupId = groupsToRemove.back();
-            YDB_LOG_DEBUG("THive::TTxShrinkPool::Execute marking storage group as active",
-                {"logPrefix", GetLogPrefix()},
-                {"groupId", groupId});
-            storagePool->InactiveGroups.erase(groupId);
-            db.Table<Schema::Group>().Key(groupId).Delete();
-            groupsToRemove.pop_back();
+        // Preserve the previous inactive set where possible, then prefer the
+        // least used groups. Exported groups must stay active.
+        const size_t removeCount = groups.size() - NewSize;
+        std::ranges::sort(groups, {}, [&](const TStorageGroupInfo* group) {
+            return std::tuple{exported.contains(group->Id), group->IsActive(), group->AcquiredResources.Size, group->Id};
+        });
+        if (removeCount && exported.contains(groups[removeCount - 1]->Id)) {
+            ReplyWithError(db, domainInfo, "storage groups are being transferred to another Hive");
+            return true;
         }
-        if (activeGroups.size() > NewSize) {
-            std::ranges::sort(activeGroups, TGroupCmp());
-            for (auto* group : activeGroups | std::views::take(activeGroups.size() - NewSize)) {
-                YDB_LOG_DEBUG("THive::TTxShrinkPool::Execute marking storage group as inactive",
-                    {"logPrefix", GetLogPrefix()},
-                    {"groupId", group->Id});
-                storagePool->InactiveGroups.insert(group->Id);
-                db.Table<Schema::Group>().Key(group->Id).Update(
-                    NIceDb::TUpdate<Schema::Group::StoragePool>(StoragePool),
-                    NIceDb::TUpdate<Schema::Group::Status>(EGroupState::Inactive)
-                );
-                groupsToRemove.push_back(group->Id);
+
+        TVector<TStorageGroupId> groupsToRemove;
+        for (size_t i = 0; i < groups.size(); ++i) {
+            const auto groupId = groups[i]->Id;
+            if (i < removeCount) {
+                groupsToRemove.push_back(groupId);
+                if (storagePool->InactiveGroups.insert(groupId).second) {
+                    db.Table<Schema::Group>().Key(groupId).Update(
+                        NIceDb::TUpdate<Schema::Group::StoragePool>(StoragePool),
+                        NIceDb::TUpdate<Schema::Group::Status>(EGroupState::Inactive));
+                }
+            } else if (storagePool->InactiveGroups.erase(groupId)) {
+                db.Table<Schema::Group>().Key(groupId).Delete();
             }
         }
         std::ranges::sort(groupsToRemove);
@@ -179,6 +179,7 @@ public:
         SideEffects.Send(Source, reply.release(), 0, Cookie);
         storagePool->ShrinkRequestPending = false;
         storagePool->NeedShrinkFromTenant = false;
+        storagePool->ShrinkDomain = TSubDomainKey();
         storagePool->TenantGroupsToRemove.reset();
         storagePool->PendingTenantDone.reset();
         storagePool->ResumeShrinkOnRefresh = false;
@@ -189,12 +190,7 @@ public:
     void Complete(const TActorContext& ctx) override {
         if (ForwardRequest) {
             if (Self->GetStoragePool(StoragePool).ConsoleVersion == Version) {
-                if (auto pipe = Self->GetPipeToTenantHive(Self->FindDomain(SubDomain))) {
-                    const ui32 cookie = Self->Requests.AddRequest(ForwardRequest->Get(), *pipe);
-                    NTabletPipe::SendData(Self->SelfId(), *pipe, ForwardRequest->Release().Release(), cookie);
-                } else {
-                    Self->Handle(ForwardRequest);
-                }
+                Self->ForwardShrinkToTenant(std::move(ForwardRequest));
             }
             return;
         }
@@ -216,14 +212,18 @@ ITransaction* THive::CreateShrinkPool(TEvHive::TEvShrinkStoragePool::TPtr ev, bo
 
 class TTxShrinkPoolReply : public TTransactionBase<THive> {
     TEvHive::TEvShrinkStoragePoolReply::TPtr Event;
+    const TActorId Source;
+    const ui64 Cookie;
     ui64 ShrinkRevision = 0;
 
     TTxType GetTxType() const override { return NHive::TXTYPE_SHRINK_POOL_REPLY; }
 
 public:
-    TTxShrinkPoolReply(TEvHive::TEvShrinkStoragePoolReply::TPtr ev, THive* hive)
+    TTxShrinkPoolReply(TEvHive::TEvShrinkStoragePoolReply::TPtr ev, TActorId source, ui64 cookie, THive* hive)
         : TBase(hive)
         , Event(ev)
+        , Source(source)
+        , Cookie(cookie)
     {
     }
 
@@ -287,12 +287,12 @@ public:
                 Self->ResumeShrinkAfterRejection(*pool);
             }
         }
-        ctx.Send(Self->ShrinkPoolInitiator, Event->Release(), 0, Event->Cookie);
+        ctx.Send(Source, Event->Release(), 0, Cookie);
     }
 };
 
-ITransaction* THive::CreateShrinkPoolReply(TEvHive::TEvShrinkStoragePoolReply::TPtr ev) {
-    return new TTxShrinkPoolReply(std::move(ev), this);
+ITransaction* THive::CreateShrinkPoolReply(TEvHive::TEvShrinkStoragePoolReply::TPtr ev, TActorId source, ui64 cookie) {
+    return new TTxShrinkPoolReply(std::move(ev), source, cookie, this);
 }
 
 } // NKikimr::NHive

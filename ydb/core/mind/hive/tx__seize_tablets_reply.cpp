@@ -9,6 +9,7 @@ namespace NHive {
 class TTxSeizeTabletsReply : public TTransactionBase<THive> {
     THolder<TEvHive::TEvSeizeTabletsReply::THandle> Request;
     TVector<TTabletId> TabletIds;
+    THive::TRemovedHistoryGroups ReplacedGroups;
 
 public:
     TTxSeizeTabletsReply(THolder<TEvHive::TEvSeizeTabletsReply::THandle> event, THive *hive)
@@ -26,7 +27,19 @@ public:
         for (const NKikimrHive::TTabletInfo& protoTabletInfo : request.GetTablets()) {
             TTabletId tabletId = protoTabletInfo.GetTabletID();
             std::pair<ui64, ui64> owner(protoTabletInfo.GetTabletOwner().GetOwner(), protoTabletInfo.GetTabletOwner().GetOwnerIdx());
+            auto* existing = Self->FindTabletEvenInDeleting(tabletId);
+            if (existing ? !existing->NeedToReleaseFromParent
+                         : Self->Keeper.GetOwner(UniqPartFromTabletID(tabletId)) == Self->TabletID()) {
+                // A late snapshot must not undo cuts or deletion by the new owner.
+                TabletIds.emplace_back(tabletId);
+                continue;
+            }
+            if (existing) {
+                existing->ReleaseAllocationUnits();
+                Self->RemoveTabletChannelHistory(*existing, db, ReplacedGroups);
+            }
             TLeaderTabletInfo& tablet = Self->GetTablet(tabletId);
+            tablet.NeedToReleaseFromParent = true;
             // A repeated import must remove the previous resources before replacing tablet data.
             tablet.BecomeStopped(EHiveEventReason::Seized);
             tablet.SetType(protoTabletInfo.GetTabletType());
@@ -79,6 +92,7 @@ public:
                 }
             }
             tablet.BoundChannels.clear();
+            tablet.ChannelProfileNewGroup.reset();
             tablet.TabletStorageInfo.Reset(new TTabletStorageInfo(tablet.Id, tablet.Type));
             tablet.TabletStorageInfo->TenantPathId = tablet.GetTenant();
             tablet.TabletStorageInfo->Version = protoTabletInfo.GetTabletStorageVersion();
@@ -140,8 +154,9 @@ public:
 
                 TTabletChannelInfo& channel = tablet.TabletStorageInfo->Channels[channelId];
 
+                auto& pool = Self->GetStoragePool(tablet.GetChannelStoragePoolName(channel));
                 for (const auto& protoTabletChannelGen : protoTabletChannel.GetHistory()) {
-                    ui64 generation = protoTabletChannelGen.GetGeneration();
+                    ui32 generation = protoTabletChannelGen.GetGeneration();
                     ui32 groupId = protoTabletChannelGen.GetGroup();
                     TInstant timestamp = TInstant::MilliSeconds(protoTabletChannelGen.GetTimestamp());
                     db.Table<Schema::TabletChannelGen>().Key(tabletId, channelId, generation).Update(
@@ -150,8 +165,14 @@ public:
                                 NIceDb::TUpdate<Schema::TabletChannelGen::Timestamp>(timestamp.MilliSeconds()));
 
                     channel.History.emplace_back(generation, groupId, timestamp, protoTabletChannelGen.GetVersion());
+                    if (pool.InactiveGroups.contains(groupId)) {
+                        pool.RemainingHistory.emplace(tabletId, channelId, generation);
+                    }
                 }
 
+                if (!channel.History.empty()) {
+                    Self->TabletCounters->Percentile()[NHive::COUNTER_TABLET_CHANNEL_HISTORY_SIZE].IncrementFor(channel.History.size());
+                }
                 ++channelId;
             }
 
@@ -201,6 +222,10 @@ public:
     void Complete(const TActorContext& ctx) override {
         YDB_LOG_DEBUG("THive::TTxSeizeTabletsReply::Complete",
             {"logPrefix", GetLogPrefix()});
+        TSideEffects sideEffects;
+        sideEffects.Reset(Self->SelfId());
+        Self->CompleteHistoryRemovals(ReplacedGroups, sideEffects);
+        sideEffects.Complete(ctx, Self->Requests);
         if (!TabletIds.empty()) {
             THolder<TEvHive::TEvReleaseTablets> request(new TEvHive::TEvReleaseTablets());
             request->Record.SetNewOwnerID(Self->TabletID());

@@ -16,6 +16,13 @@ def post_install(self):
     with open(curl_config, "a") as config:
         config.write(
             """
+// Bundled ngtcp2 uses quictls APIs absent from upstream OpenSSL.
+#if defined(ARCADIA_CURL_DISABLE_HTTP3)
+#   undef USE_NGHTTP3
+#   undef USE_NGTCP2
+#   undef USE_NGTCP2_CRYPTO_QUICTLS
+#endif
+
 // Do not misrepresent host on Android and iOS.
 #undef OS
 #define OS "arcadia"
@@ -83,6 +90,34 @@ def post_install(self):
 
         # add ifaddrs implementation if needed
         m.PEERDIR.add("contrib/libs/libc_compat")
+
+        # Keep headers available to the scanner even without the quictls backend.
+        m.before("PEERDIR", "INCLUDE(../openssl/variant.ya.inc)")
+        http3_deps = [
+            "contrib/libs/nghttp3",
+            "contrib/libs/ngtcp2",
+            "contrib/libs/ngtcp2/crypto/quictls",
+        ]
+        m.PEERDIR -= set(http3_deps)
+        m.ADDINCL.extend(
+            [
+                "contrib/libs/nghttp3/lib/includes",
+                "contrib/libs/ngtcp2/lib/includes",
+            ]
+        )
+        m.after(
+            "PEERDIR",
+            Switch(
+                {
+                    "OPENSSL_VARIANT == quictls": Linkable(
+                        PEERDIR=http3_deps,
+                    ),
+                    "default": Linkable(
+                        CFLAGS=[GLOBAL("-DARCADIA_CURL_DISABLE_HTTP3")],
+                    ),
+                },
+            ),
+        )
 
         # make c-ares dependency conditional,
         # but leave ADDINCL in place to make CONFIGURE work
@@ -179,8 +214,6 @@ curl = GNUMakeNixProject(
         "ngtcp2/ngtcp2_crypto_gnutls.h",
         "ngtcp2/ngtcp2_crypto_wolfssl.h",
         "nwconio.h",
-        # NB: openssl/core_names.h appeared in OpenSSL 3.0, while we have only 1.1.1l at the time
-        "openssl/core_names.h",
         "plarenas.h",
         "proto/",
         "quiche.h",

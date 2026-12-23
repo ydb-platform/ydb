@@ -9,7 +9,6 @@
 #include "../buffer_data.h"
 
 #include <ydb/core/base/appdata.h>
-#include <ydb/core/base/counters.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/datashard_config.pb.h>
 #include <ydb/core/protos/generated_column.pb.h>
@@ -637,11 +636,6 @@ private:
 
         Program = std::move(result.Program);
         InputCells.reserve(InputColumns.size());
-
-        const auto countersGroup = GetServiceCounters(AppData()->Counters, "tablets")->GetSubgroup("subsystem", "generated_column_backfill");
-        const auto bufferBytes = countersGroup->GetCounter("UploadBufferBytes");
-        ReadBuf.TrackBufferBytes(bufferBytes);
-        WriteBuf.TrackBufferBytes(bufferBytes);
         return true;
     }
 

@@ -1,7 +1,6 @@
 #include "column_build_test.h"
 
 #include <ydb/core/base/blobstorage.h>
-#include <ydb/core/base/counters.h>
 #include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/library/generated_columns/row_program.h>
@@ -25,13 +24,8 @@ public:
     using TColumnBuildTest::TColumnBuildTest;
 
     THolder<TScanRequest> MakeDefaultScan(ui64 round, const TRowVersion& snapshot) {
-        auto request = MakeScanRequest(round);
-        auto& record = request->Record;
-        record.SetSnapshotStep(snapshot.Step);
-        record.SetSnapshotTxId(snapshot.TxId);
-        FirstShard().GetUserTables().at(TableId.PathId.LocalPathId)->Range.Serialize(*record.MutableKeyRange());
-
-        auto* column = record.MutableColumnBuildSettings()->add_column();
+        auto request = MakeScanWithRange(round, snapshot);
+        auto* column = request->Record.MutableColumnBuildSettings()->add_column();
         column->SetColumnName("value");
         auto* literal = column->mutable_default_from_literal();
         literal->mutable_type()->set_type_id(Ydb::Type::UINT32);
@@ -40,12 +34,8 @@ public:
     }
 
     THolder<TScanRequest> MakeGeneratedScanWithRange(const NKikimrSchemeOp::TDefaultExpressionColumnDescription& expression) {
-        auto request = MakeDefaultScan(1, TRowVersion::Max());
-        auto* settings = request->Record.MutableColumnBuildSettings();
-        settings->SetBuildIndexId(BuildId);
-        auto* column = settings->mutable_column(0);
-        column->SetColumnId(ValueColumn);
-        *column->mutable_default_from_expression() = expression;
+        auto request = MakeScanWithRange(1, TRowVersion::Max());
+        AddGeneratedColumn(*request, expression);
         return request;
     }
 
@@ -96,6 +86,30 @@ protected:
         record.SetSeqNoRound(round);
         return request;
     }
+
+    NKikimrIndexBuilder::TColumnBuildSetting* AddGeneratedColumn(
+        TScanRequest& request, const NKikimrSchemeOp::TDefaultExpressionColumnDescription& expression)
+    {
+        auto* settings = request.Record.MutableColumnBuildSettings();
+        settings->SetBuildIndexId(BuildId);
+        auto* column = settings->add_column();
+        column->SetColumnId(ValueColumn);
+        column->SetColumnName("value");
+        // The uploader reads the result type from this field.
+        column->mutable_default_from_literal()->mutable_type()->set_type_id(Ydb::Type::UINT32);
+        *column->mutable_default_from_expression() = expression;
+        return column;
+    }
+
+private:
+    THolder<TScanRequest> MakeScanWithRange(ui64 round, const TRowVersion& snapshot) {
+        auto request = MakeScanRequest(round);
+        auto& record = request->Record;
+        record.SetSnapshotStep(snapshot.Step);
+        record.SetSnapshotTxId(snapshot.TxId);
+        FirstShard().GetUserTables().at(TableId.PathId.LocalPathId)->Range.Serialize(*record.MutableKeyRange());
+        return request;
+    }
 };
 
 class TGeneratedColumnScanTest : public TColumnBuildScanTest {
@@ -122,13 +136,7 @@ public:
 
     THolder<TScanRequest> MakeScan(ui64 round = 1, const TVector<TString>& dependencies = {"key", "a"}) {
         auto request = MakeScanRequest(round);
-        auto* settings = request->Record.MutableColumnBuildSettings();
-        settings->SetBuildIndexId(BuildId);
-        auto* column = settings->add_column();
-        column->SetColumnId(ValueColumn);
-        column->SetColumnName("value");
-        column->mutable_default_from_literal()->mutable_type()->set_type_id(Ydb::Type::UINT32);
-        *column->mutable_default_from_expression() = MakeExpression(dependencies);
+        auto* column = AddGeneratedColumn(*request, MakeExpression(dependencies));
 
         NMiniKQL::TScopedAlloc alloc(__LOCATION__);
         NMiniKQL::TTypeEnvironment types(alloc);
@@ -318,16 +326,9 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         request->Record.MutableColumnBuildSettings()->mutable_column(0)->SetGeneratedProgram(MakePayloadLengthProgram(runtime));
         request->Record.MutableScanSettings()->SetMaxBatchRows(1);
 
-        const auto bufferBytes = GetServiceCounters(runtime.GetAppData().Counters, "tablets")
-            ->GetSubgroup("subsystem", "generated_column_backfill")->GetCounter("UploadBufferBytes");
-        TBlockEvents<TUpload> uploads(runtime);
+        // Only the terminal response should reach the receiver.
         TBlockEvents<TScanProgress> progress(runtime, IsColumnBuildProgress);
         test.SendScan(std::move(request), client);
-        runtime.WaitFor("first upload waiting for delivery", [&] { return !uploads.empty(); }, TDuration::Seconds(10));
-        const auto bufferedBytes = bufferBytes->Val();
-
-        // Deliver the uploads while keeping progress replies blocked.
-        uploads.Stop().Unblock();
 
         const auto response = test.WaitTerminalResponse();
         UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::DONE, response.DebugString());
@@ -343,8 +344,6 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         UNIT_ASSERT_VALUES_EQUAL(metering.GetReadBytes(), rowCount * readBytesPerRow);
         UNIT_ASSERT_VALUES_EQUAL(metering.GetUploadRows(), rowCount);
         UNIT_ASSERT_VALUES_EQUAL(metering.GetUploadBytes(), rowCount * uploadBytesPerRow);
-        UNIT_ASSERT_GE(bufferedBytes, static_cast<i64>(2 * uploadBytesPerRow));
-        UNIT_ASSERT_VALUES_EQUAL(bufferBytes->Val(), 0);
     }
 
     Y_UNIT_TEST(GeneratedScanPreservesDecimalKey) {
@@ -416,6 +415,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         TGeneratedColumnScanTest test;
         auto request = test.MakeScan();
         auto* settings = request->Record.MutableColumnBuildSettings();
+        // Give the expression column a value so the ordinary scan would accept it.
         settings->mutable_column(0)->mutable_default_from_literal()->mutable_value()->set_uint32_value(777);
 
         auto* literal = settings->add_column();

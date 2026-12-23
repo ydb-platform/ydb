@@ -292,9 +292,24 @@ Y_UNIT_TEST_SUITE(THttpCommands) {
     Y_UNIT_TEST(UndeliveredAndTimeoutHaveDistinctOutcomeContracts) {
         THttpFixture f;
         f.Admission->Open(f.Controller);
+        f.Runtime.SetScheduledEventFilter([](auto&, auto&, TDuration, TInstant&) { return false; });
+        const auto timeout = TDuration::Seconds(15);
+        const auto tick = TDuration::MicroSeconds(1);
+        const auto deadline = f.Runtime.GetCurrentTime() + timeout;
+        TInstant responseTime;
+        auto observer = f.Runtime.AddObserver<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>([&](auto&) {
+            if (!responseTime) {
+                responseTime = f.Runtime.GetCurrentTime();
+            }
+        });
+
         f.Post("/api/mode", ModeBody);
         const auto command = f.Runtime.GrabEdgeEvent<TEvSkipper::TEvCommand>(f.Controller);
-        f.Runtime.Send(NActors::IEventHandle::Create(command->Sender, {}, NActors::NewEvent<NActors::TEvents::TEvWakeup>()), 0, true);
+        f.Runtime.SimulateSleep(timeout - tick);
+        UNIT_ASSERT(!responseTime);
+        // Cross the deadline so the sleep marker and the request timer never tie.
+        f.Runtime.SimulateSleep(tick + tick);
+        UNIT_ASSERT_VALUES_EQUAL(responseTime, deadline);
         UNIT_ASSERT_STRING_CONTAINS(f.Response("504"), "COMMAND_OUTCOME_UNKNOWN");
         // Timeout ends the HTTP actor only, leaving the original command valid.
         TCommandResult result;

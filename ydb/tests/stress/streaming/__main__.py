@@ -18,8 +18,33 @@ if __name__ == '__main__':
     parser.add_argument('--database', default=None, required=True, help='A database to connect')
     parser.add_argument('--duration', default=60, type=lambda x: int(x), help='A duration of workload in seconds.')
     parser.add_argument('--partitions-count', default=10, type=lambda x: int(x), help='Partitions count.')
-    parser.add_argument('--prefix', default=None, help='Topic/source name prefix')
+    parser.add_argument(
+        '--path', '--prefix', dest='prefix', default='streaming_stress', help='Topic/table/source name prefix'
+    )
+    parser.add_argument(
+        '--mon-endpoint',
+        '--monitoring-endpoint',
+        dest='mon_endpoints',
+        action='append',
+        default=[],
+        help='Node monitoring URL (repeat for all execution nodes)',
+    )
+    parser.add_argument(
+        '--streamlookup',
+        action='store_true',
+        help='Enable local SLJ probes (requires SLJ feature flags and monitoring URLs for all execution nodes)',
+    )
+    parser.add_argument('--seed', default=0, type=int, help='SLJ probe random seed')
     args = parser.parse_args()
 
-    with Workload(args.endpoint, args.database, args.duration, args.partitions_count, args.prefix) as workload:
+    with Workload(
+        args.endpoint,
+        args.database,
+        args.duration,
+        args.partitions_count,
+        args.prefix,
+        monitoring_endpoints=args.mon_endpoints,
+        seed=args.seed,
+        streamlookup=args.streamlookup,
+    ) as workload:
         workload.loop()

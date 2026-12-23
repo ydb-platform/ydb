@@ -313,7 +313,7 @@ private:
         if (auto it = request.GetYdbParameters().find("$SeqNo"); it != request.GetYdbParameters().end()) {
             query.SeqNo = it->second.value().uint64_value();
         }
-        const bool nameKey = Settings.Migration && query.Topic != (shared ? "0+42" : "topic-1+42");
+        const bool nameKey = Settings.Migration && query.Topic == "topic-1";
         Queries.push_back(std::move(query));
         auto response = MakeHolder<NKqp::TEvKqp::TEvQueryResponse>();
 
@@ -1256,6 +1256,34 @@ Y_UNIT_TEST(MigrationPhase2_LocalMissCreatesOnlyLocalRow) {
     UNIT_ASSERT_VALUES_EQUAL(queries[1].Partition, 0);
 }
 
+Y_UNIT_TEST(FirstClassMappingByIdScopesSharedKeysByOwner) {
+    for (ui64 ownerId : {1001u, 1002u}) {
+        TKqpSettings settings;
+        settings.SelectPartition = 1;
+        TEnv env(/*firstClassCitizen=*/true, /*useSrcIdMapping=*/true, settings);
+        env.Runtime.GetAppData().FeatureFlags.SetEnableTopicSourceIdMappingById(true);
+        env.Runtime.GetAppData().TenantName = "/Root/shared";
+        SetupMigration(env);
+        auto* tablet = env.Config.MutablePQTabletConfig();
+        const TString database = "/Root/db" + ToString(ownerId);
+        tablet->SetYdbDatabasePath(database);
+        tablet->SetTopicPath(database + "/topic-1");
+        tablet->MutableId()->SetOwnerId(ownerId);
+        env.Converter = MakeConverter(env.Config);
+
+        env.StartOld("source");
+        UNIT_ASSERT(env.WaitResult());
+        UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 2);
+        const TString expected = ToString(ownerId) + "+42";
+        const auto key = NSourceIdEncoding::EncodeSrcId(expected, "source", ESourceIdTableGeneration::PartitionMapping);
+        for (const auto& query : env.Kqp->Queries) {
+            UNIT_ASSERT_VALUES_EQUAL(query.Database, "/Root/shared");
+            UNIT_ASSERT_VALUES_EQUAL(query.Topic, expected);
+            UNIT_ASSERT_VALUES_EQUAL(query.Hash, key.KeysHash);
+        }
+    }
+}
+
 Y_UNIT_TEST(MigrationPhase1_FirstClassLocalHitUpdatesSharedMapping) {
     TKqpSettings settings;
     settings.Migration = true;
@@ -1264,11 +1292,15 @@ Y_UNIT_TEST(MigrationPhase1_FirstClassLocalHitUpdatesSharedMapping) {
     TEnv env(/*firstClassCitizen=*/true, /*useSrcIdMapping=*/true, settings);
     env.Runtime.GetAppData().TenantName = "/Root/shared";
     SetupMigration(env);
+    env.Config.MutablePQTabletConfig()->MutableId()->SetOwnerId(1001);
     env.StartOld("source");
     UNIT_ASSERT(env.WaitResult());
 
     const auto& queries = env.Kqp->Queries;
     UNIT_ASSERT_VALUES_EQUAL(queries.size(), 3);
+    UNIT_ASSERT_VALUES_EQUAL(queries[0].Topic, "topic-1+42");
+    UNIT_ASSERT_VALUES_EQUAL(queries[1].Topic, "1001+42");
+    UNIT_ASSERT_VALUES_EQUAL(queries[2].Topic, "topic-1+42");
     UNIT_ASSERT_VALUES_EQUAL(queries[1].Database, "/Root/shared");
     UNIT_ASSERT(queries[1].Query.Contains("/Root/shared/.metadata/TopicPartitionsMapping`"));
     UNIT_ASSERT(queries[1].Query.Contains("ProducerId = $SourceId AND Partition = $Partition RETURNING Partition;"));

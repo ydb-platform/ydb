@@ -408,9 +408,88 @@ TExprNode::TListType ExpandStarItems(const TExprNode& result, const TVector<TSta
     return items;
 }
 
-TExprNode::TPtr BuildProjectionSettings(const TExprNode& settings, const TExprNode& result, const TVector<TStarProjection>& stars,
-                                        const TProjectionInputs& scope, bool grouped, TExprContext& ctx) {
+TExprNode::TListType ReplaceStarColumns(const TExprNode::TListType& items, size_t starSize, bool caseSensitive) {
+    THashMap<TString, TExprNode::TPtr> replacements;
+    const auto key = [caseSensitive](const TExprNode& item) {
+        return caseSensitive ? TString(item.Head().Content()) : to_lower(TString(item.Head().Content()));
+    };
+    for (size_t i = starSize; i < items.size(); ++i) {
+        replacements.emplace(key(*items[i]), items[i]);
+    }
+    TExprNode::TListType result;
+    THashSet<TString> replaced;
+    for (size_t i = 0; i < starSize; ++i) {
+        const auto name = key(*items[i]);
+        const auto* replacement = replacements.FindPtr(name);
+        result.push_back(replacement ? *replacement : items[i]);
+        replaced.insert(name);
+    }
+    for (size_t i = starSize; i < items.size(); ++i) {
+        if (!replaced.contains(key(*items[i]))) {
+            result.push_back(items[i]);
+        }
+    }
+    return result;
+}
+
+TExprNode::TPtr MapProjectionItem(const TExprNode& item, const TExprNode& mapping, TExprContext& ctx) {
+    const auto& lambda = item.Tail();
+    auto body = ctx.NewCallable(item.Pos(), "Apply", {mapping.ChildPtr(1), lambda.TailPtr()});
+    return ctx.ChangeChild(item, item.ChildrenSize() - 1, ctx.NewLambda(lambda.Pos(), lambda.HeadPtr(), std::move(body)));
+}
+
+bool MapProjectionColumns(TExprNode::TListType& items, const TExprNode& mappings, bool caseSensitive, TExprContext& ctx) {
+    for (const auto& mapping : mappings.Children()) {
+        const auto option = [&](TStringBuf name) {
+            return mapping->ChildrenSize() == 3 && AnyOf(mapping->Tail().Children(), [&](const auto& atom) { return atom->Content() == name; });
+        };
+        const bool sensitive = caseSensitive || option("case_sensitive");
+        THashSet<TString> requested;
+        for (const auto& name : mapping->Head().Children()) {
+            requested.emplace(sensitive ? TString(name->Content()) : to_lower(TString(name->Content())));
+        }
+        auto missing = requested;
+        for (auto& item : items) {
+            if (option("case_sensitive") && !caseSensitive) {
+                EraseNodesIf(missing, [&](const auto& requestedName) { return AsciiEqualsIgnoreCase(requestedName, item->Head().Content()); });
+            }
+            const auto name = sensitive ? TString(item->Head().Content()) : to_lower(TString(item->Head().Content()));
+            if (requested.empty() || requested.contains(name)) {
+                missing.erase(name);
+                item = MapProjectionItem(*item, *mapping, ctx);
+            }
+        }
+        if (!missing.empty()) {
+            ctx.AddError(TIssue(ctx.GetPosition(mapping->Pos()), TStringBuilder() << "Unknown column: " << *missing.begin()));
+            return false;
+        }
+    }
+    return true;
+}
+
+TMaybe<TExprNode::TPtr> BuildProjectionSettings(const TExprNode& settings, const TExprNode& result, const TVector<TStarProjection>& stars,
+                                                const TProjectionInputs& scope, bool grouped, TExprContext& ctx) {
     auto items = ExpandStarItems(result, stars, scope, ctx);
+    if (const auto mappings = GetSetting(settings, "map_columns")) {
+        if (!MapProjectionColumns(items, mappings->Tail(), !HasSetting(settings, "case_insensitive_columns"), ctx)) {
+            return Nothing();
+        }
+    }
+    if (HasSetting(settings, "replace_columns")) {
+        YQL_ENSURE(stars.size() == 1);
+        items = ReplaceStarColumns(items, stars.front().Expansion.size(), !HasSetting(settings, "case_insensitive_columns"));
+    }
+    if (const auto renames = GetSetting(settings, "rename_columns")) {
+        const bool caseSensitive = !HasSetting(settings, "case_insensitive_columns");
+        for (const auto& rename : renames->Tail().Children()) {
+            for (auto& item : items) {
+                const auto name = item->Head().Content();
+                if (caseSensitive ? name == rename->Head().Content() : AsciiEqualsIgnoreCase(name, rename->Head().Content())) {
+                    item = ctx.ChangeChild(*item, 0, rename->TailPtr());
+                }
+            }
+        }
+    }
     if (grouped) {
         // Unbound items acquire projection order after their group references are resolved.
         auto options = ReplaceSetting(settings, result.Pos(), "result", ctx.NewList(result.Pos(), std::move(items)), ctx);
@@ -426,7 +505,7 @@ TExprNode::TPtr BuildProjectionSettings(const TExprNode& settings, const TExprNo
     auto options = settings.ChildrenList();
     EraseIf(options, [](const auto& setting) {
         const auto name = setting->Head().Content();
-        return name == "result" || name == "projection_order" ||
+        return name == "result" || name == "projection_order" || name == "replace_columns" || name == "rename_columns" || name == "map_columns" ||
                name == "group_by_projection_aliases" || name == "having_projection_aliases";
     });
 
@@ -528,12 +607,15 @@ TMaybe<TExprNode::TPtr> RewriteYqlProjection(
     }
 
     const auto without = GetSetting(settings, "without");
+    const bool replaceColumns = HasSetting(settings, "replace_columns");
+    const bool renameColumns = HasSetting(settings, "rename_columns");
+    const bool mapColumns = HasSetting(settings, "map_columns");
     const bool ansiJoins = HasSetting(settings, "ansi_joins");
     const bool hasExternalInput = AnyOf(inputs, [](const TInput& input) { return input.Priority == TInput::External; });
 
     // ANSI JOIN keeps the source-specific keys of qualified stars.
     const bool canCoalesceQualifiedStars = info->Count > 1 && !usingColumns.empty() && !ansiJoins;
-    if (!groups && !info->HasSynthetic && !without && !canCoalesceQualifiedStars && !hasExternalInput && !(info->HasBareStar && !usingColumns.empty())) {
+    if (!groups && !info->HasSynthetic && !without && !replaceColumns && !renameColumns && !mapColumns && !canCoalesceQualifiedStars && !hasExternalInput && !(info->HasBareStar && !usingColumns.empty())) {
         return TExprNode::TPtr{};
     }
 
@@ -578,7 +660,7 @@ TMaybe<TExprNode::TPtr> RewriteYqlProjection(
         }
     }
 
-    if (groups || changed || hasExternalInput) {
+    if (groups || changed || hasExternalInput || replaceColumns || renameColumns || mapColumns) {
         return BuildProjectionSettings(settings, result, stars, projectionInputs, groups != nullptr, ctx);
     }
 

@@ -212,6 +212,7 @@ namespace NKikimr::NStorage {
             OnPileLeaseConfigApplied(prevGeneration);
 
             if (IsSelfStatic) {
+                DisconnectConfigSessions.clear();
                 ApplyConfigUpdateToDynamicNodes(false);
                 ConnectToConsole();
                 SendConfigProposeRequest();

@@ -94,7 +94,7 @@ namespace NKikimr::NBlobDepot {
 
         void Complete(const TActorContext&) override {
             const bool del = Barrier.Generation() == Max<ui32>() && Barrier.Step() == Max<ui32>();
-            auto ev = std::make_unique<TEvBlobStorage::TEvCollectGarbage>(
+            auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(
                 TabletId, Max<ui32>(), del ? Max<ui32>() : PerGenerationCounter, Channel, true, Barrier.Generation(),
                 Barrier.Step(), nullptr, nullptr, TInstant::Max(), false, TWriteSource::BlobDepotGC, /*hard=*/ true
             );
@@ -215,7 +215,7 @@ namespace NKikimr::NBlobDepot {
             {"id", Self->GetLogId()},
             {"selfId", SelfId()});
         Y_ABORT_UNLESS(Self->Config.GetIsDecommittingGroup());
-        SendToBSProxy(SelfId(), Self->Config.GetVirtualGroupId(), new TEvBlobStorage::TEvAssimilate(SkipBlocksUpTo,
+        SendToBSProxy(SelfId(), Self->Config.GetVirtualGroupId(), NActors::NewEvent<TEvBlobStorage::TEvAssimilate>(SkipBlocksUpTo,
             SkipBarriersUpTo, SkipBlobsUpTo, false, false));
     }
 
@@ -518,7 +518,7 @@ namespace NKikimr::NBlobDepot {
                     query->Set(id);
                     ++query;
                 }
-                auto ev = std::make_unique<TEvBlobStorage::TEvGet>(queries, sz, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead);
+                auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(queries, sz, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead);
                 ev->Decommission = true;
                 const ui64 getId = NextGetId++;
                 SendToBSProxy(SelfId(), Self->Config.GetVirtualGroupId(), ev.release(), getId);
@@ -576,7 +576,7 @@ namespace NKikimr::NBlobDepot {
         const auto id = blobSeqId->MakeBlobId(Self->TabletID(), EBlobType::VG_DATA_BLOB, 0, source.BlobSize());
         const ui64 putId = NextPutId++;
         // Assimilation copies user payload and is subject to the destination's USER write admission.
-        SendToBSProxy(SelfId(), channel.GroupId, new TEvBlobStorage::TEvPut(TEvBlobStorage::TEvPut::TParameters{
+        SendToBSProxy(SelfId(), channel.GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
             .BlobId = id,
             .Buffer = std::move(buffer),
             .Deadline = TInstant::Max(),

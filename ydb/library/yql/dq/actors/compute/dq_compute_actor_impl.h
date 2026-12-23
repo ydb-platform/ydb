@@ -2047,7 +2047,9 @@ protected:
         NDqProto::TWatermark watermark;
         NDqProto::TCheckpoint checkpoint;
 
-        const ui64 dataSize = !outputInfo.Finished ? sink->Pop(dataBatch, bytes) : 0;
+        // Row capacity limits data only. Control records can still be popped at the head of the queue.
+        const ui64 freeRows = outputInfo.AsyncOutput->GetFreeRows();
+        const ui64 dataSize = !outputInfo.Finished && freeRows ? sink->Pop(dataBatch, bytes, freeRows) : 0;
         const bool hasWatermark = sink->Pop(watermark);
         const bool hasCheckpoint = sink->Pop(checkpoint);
         if (!dataSize && !hasCheckpoint) {

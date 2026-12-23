@@ -6,7 +6,6 @@ SRCS(
     arrow_columnar_batch.cpp
     arrow_columnar_converter.cpp
     arrow_conversion.cpp
-    arrow_helpers.cpp
     arrow_parser.cpp
     arrow_writer.cpp
     blob_writer.cpp
@@ -42,6 +41,7 @@ PEERDIR(
     yt/yt/client
     yt/yt/client/formats
     yt/yt/core/yaml
+    yt/yt/library/arrow_metadata
     yt/yt/library/column_converters
     yt/yt/library/tz_types
 

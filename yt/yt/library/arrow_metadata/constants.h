@@ -1,8 +1,8 @@
 #pragma once
 
-#include <yt/yt/core/misc/common.h>
+#include <string>
 
-namespace NYT::NFormats {
+namespace NYT::NArrow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -13,4 +13,4 @@ inline const std::string YTTypeMetadataValueYson("yson");
 
 ////////////////////////////////////////////////////////////////////////////////
 
-} // namespace NYT::NFormats
+} // namespace NYT::NArrow

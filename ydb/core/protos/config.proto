@@ -2788,6 +2788,15 @@ message TImmediateControlsConfig {
             DefaultValue: 16 }];
     }
     optional TViewerControls ViewerControls = 24;
+
+    message TReplicationControls {
+        optional uint64 DoneCommitTimeoutSeconds = 1 [(ControlOptions) = {
+            Description: "Time a GLOBAL replication waits on DONE to commit the changes its workers received",
+            MinValue: 0,
+            MaxValue: 86400,
+            DefaultValue: 30 }];
+    }
+    optional TReplicationControls ReplicationControls = 25;
 };
 
 message TMeteringConfig {

@@ -935,6 +935,8 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
         auto& ctx = f.ExprCtx;
         const auto* field = ctx.MakeType<TItemExprType>(ctx.GetIndexAsString(b), ctx.MakeType<TDataExprType>(EDataSlot::Int64));
         right->Type = ctx.MakeType<TListExprType>(ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{field}));
+        left->Props.Metadata.emplace().ColumnsCount = 1;
+        right->Props.Metadata.emplace().ColumnsCount = 1;
         join->ComputeMetadata(f.RboCtx, root->PlanProps);
 
         UNIT_ASSERT_EXCEPTION_CONTAINS(TAssignStagesStage().RunStage(*root, f.RboCtx),
@@ -959,6 +961,8 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
             TPairedIUs{{leftKey, rightKey}}), {});
         f.SetType(*leftPort, {leftKey});
         f.SetType(*rightPort);
+        leftPort->Props.Metadata.emplace().ColumnsCount = leftPort->GetOutputIUs().Size();
+        rightPort->Props.Metadata.emplace().ColumnsCount = rightPort->GetOutputIUs().Size();
         root->GetInput()->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
         root->GetInput()->Props.UseBlockHashJoin = false;
         TAssignStagesStage().RunStage(*root, f.RboCtx);

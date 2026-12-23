@@ -37,14 +37,8 @@ void FinalizeJoinPhysicalProps(TOpJoin& join, const TRBOContext& rboCtx) {
     }
 }
 
-// A shared Read feeds a consumer stage through a UnionAll connection, any other
-// shared producer through a Map one.
 TIntrusivePtr<TConnection> MakePortConnection(const IOperator& port, ui32 outputIndex) {
-    const IOperator* producer = &port;
-    while (producer->Kind == EOperator::Replicate) {
-        producer = CastOperator<TOpReplicate>(*producer).GetReplicate().GetInput().Get();
-    }
-    if (producer->Kind == EOperator::Source) {
+    if (IsReplicatedRead(port)) {
         return MakeIntrusive<TUnionAllConnection>(outputIndex);
     }
     return MakeIntrusive<TMapConnection>(outputIndex);
@@ -119,11 +113,21 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
             props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, MakeIntrusive<TBroadcastConnection>(rightOutput)));
         }
         else {
-            const auto& effectiveLeftShuffleKeys = join->GetInputShuffle(0);
-            const auto& effectiveRightShuffleKeys = join->GetInputShuffle(1);
-            const bool leftShuffleEliminated = effectiveLeftShuffleKeys.Items().empty();
-            const bool rightShuffleEliminated = effectiveRightShuffleKeys.Items().empty();
-            Y_ENSURE(!leftShuffleEliminated || !rightShuffleEliminated, "Join partitioning must be resolved");
+            const auto& config = *ctx.KqpCtx.Config;
+            const bool allowReuse = config.GetEnableShuffleElimination();
+            auto [leftKeys, rightKeys] = GetInputPartitioning(*join, allowReuse);
+            Y_ENSURE(!leftKeys.Items().empty() && !rightKeys.Items().empty(), "Join partitioning must be resolved");
+
+            const auto canReuse = [&](const IOperator& child, const TOrderedIUs<>& keys) {
+                return allowReuse && child.Props.Metadata->ShuffledByColumns == keys;
+            };
+            bool reuseLeft = canReuse(*join->GetLeftInput(), leftKeys);
+            bool reuseRight = canReuse(*join->GetRightInput(), rightKeys);
+            if (reuseLeft && reuseRight && !config._KqpShuffleEliminationBothSides.Get().GetOrElse(false)) {
+                // Keep CBO's mapped side. With no preference keep the left input.
+                reuseRight = join->RightShuffleBy && join->RightShuffleBy->Items().empty();
+                reuseLeft = !reuseRight;
+            }
 
             // A cast in the join stage would be too late to affect the input hashes.
             // FIXME: Should a shuffle join require matching key types here, or should it
@@ -148,25 +152,18 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
             //
             // All other things set UseSpilling = false instead (the default in TShuffleConnection)
 
-            if (leftShuffleEliminated) {
-                props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*join->GetLeftInput()), newStage, MakeIntrusive<TMapConnection>(leftOutput)));
-            } else {
-                auto shuffleConnection = MakeIntrusive<TShuffleConnection>(
-                    effectiveLeftShuffleKeys, leftOutput,
-                    /*useSpilling=*/true
-                );
-                props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*join->GetLeftInput()), newStage, std::move(shuffleConnection)));
-            }
-
-            if (rightShuffleEliminated) {
-                props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, MakeIntrusive<TMapConnection>(rightOutput)));
-            } else {
-                auto shuffleConnection = MakeIntrusive<TShuffleConnection>(
-                    effectiveRightShuffleKeys, rightOutput,
-                    /*useSpilling=*/true
-                );
-                props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, std::move(shuffleConnection)));
-            }
+            const auto connect = [&](ui32 index, ui32 output, TOrderedIUs<> keys, bool reuse) {
+                TIntrusivePtr<TConnection> connection;
+                if (reuse) {
+                    connection = MakeIntrusive<TMapConnection>(output);
+                } else {
+                    connection = MakeIntrusive<TShuffleConnection>(std::move(keys), output, /*useSpilling=*/true);
+                }
+                const auto& producer = props.GetStage(*join->GetChild(index));
+                props.BindStageInput(*join, index, props.StageGraph.Connect(producer, newStage, std::move(connection)));
+            };
+            connect(0, leftOutput, std::move(leftKeys), reuseLeft);
+            connect(1, rightOutput, std::move(rightKeys), reuseRight);
         }
         YQL_CLOG(TRACE, CoreDq) << "Assign stages join";
     } else if (input->Kind == EOperator::Filter || input->Kind == EOperator::Map) {

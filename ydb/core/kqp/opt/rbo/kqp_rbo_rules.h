@@ -461,6 +461,15 @@ class TPushSimpleJoinFilterRule : public IRule {
     virtual bool MatchAndApply(TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;
 };
 
+class TSimplifyJoinFiltersRule final : public IRule {
+public:
+    TSimplifyJoinFiltersRule()
+        : IRule("Simplify constant join filters", 0) {}
+
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    bool MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
+};
+
 // Supply equality keys for joins that cannot run keyless.
 class TAddKeylessJoinKeysRule final : public IRule {
 public:

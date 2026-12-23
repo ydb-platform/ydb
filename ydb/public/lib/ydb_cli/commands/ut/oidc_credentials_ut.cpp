@@ -5,6 +5,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/credentials/credentials.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/string/builder.h>
 #include <util/system/tempfile.h>
 
 namespace NYdb::NConsoleClient {
@@ -69,9 +70,45 @@ void ConfigureOidc(TClientCommand::TConfig& config) {
     };
 }
 
+void CheckMaintenanceHint(const TVector<TString>& oidcArgs) {
+    TTempFileHandle profile;
+    profile.Write("{}", 2);
+    TVector<TString> args = {"ydb", "-e", "grpcs://localhost:2135", "--profile-file", profile.Name()};
+    args.insert(args.end(), oidcArgs.begin(), oidcArgs.end());
+    const TVector<TString> expected(args.begin() + 1, args.end());
+    args.insert(args.end(), {"admin", "node", "cordon", "42"});
+    TVector<char*> argv;
+    for (auto& arg : args) {
+        argv.push_back(arg.Detach());
+    }
+
+    TTestRoot root(MakeYdbClientSettings());
+    TClientCommand::TConfig config(argv.size(), argv.data());
+    root.Prepare(config);
+    root.ExtractParams(config);
+    root.Validate(config);
+    UNIT_ASSERT(config.ConnectionHintArgs);
+    UNIT_ASSERT(*config.ConnectionHintArgs == expected);
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(TOidcCommandCredentials) {
+    Y_UNIT_TEST(MaintenanceHintsPreserveOidcFilePathsAndRepeatedScopes) {
+        TTempFileHandle secret;
+        secret.Write("dummy", 5);
+        CheckMaintenanceHint({"--oidc-issuer", "https://issuer.example", "--oidc-flow", "client",
+            "--oidc-client-id", "client", "--oidc-client-secret-file", secret.Name(),
+            "--oidc-scope", "read write", "--oidc-scope", "admin"});
+        CheckMaintenanceHint({"--oidc-issuer", "https://issuer.example", "--oidc-access-token-file", secret.Name()});
+
+        TTempFileHandle oidcConfig;
+        const TString yaml = TStringBuilder() << "issuer: https://issuer.example\nstatic_credentials:\n  access_token_file: "
+            << secret.Name() << "\n";
+        oidcConfig.Write(yaml.data(), yaml.size());
+        CheckMaintenanceHint({"--oidc-config", oidcConfig.Name()});
+    }
+
     Y_UNIT_TEST(CommonRootSelectsOidcAndPreservesTokenPriority) {
         TTestRoot root(ClientSettings());
         char name[] = "ydb";

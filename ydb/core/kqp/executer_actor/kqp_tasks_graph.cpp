@@ -1613,6 +1613,12 @@ void TKqpTasksGraph::BuildKqpStageChannels(TStageInfo& stageInfo, ui64 txId, boo
             }
 
             case NKqpProto::TKqpPhyConnection::kStreamLookup: {
+                // Stream lookup pairs tasks by index. Its table metadata belongs to the
+                // lookup table, but the shard mapping comes from the input.
+                if (enableShuffleElimination && stage.GetIsShuffleEliminated()) {
+                    const auto& inputMeta = inputStageInfo.Meta;
+                    columnShardHashV1Params = inputMeta.GetColumnShardHashV1Params(outputIdx);
+                }
                 BuildStreamLookupChannels(stageInfo, inputIdx, inputStageInfo, outputIdx,
                     input.GetStreamLookup(), enableSpilling, log);
                 break;

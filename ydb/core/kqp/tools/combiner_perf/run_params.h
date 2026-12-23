@@ -51,6 +51,9 @@ struct TRunParams {
     std::vector<std::string> DqBlockColumns;
     std::vector<std::string> DqBlockKeyColumns;
     std::vector<std::string> DqBlockAggregations;
+    ui32 DqNativeVersion = 0;
+    bool DqBlocksStream = false;
+    bool DqVerifyOnly = false;
     std::string DqBlockImpl = "DqHashAggregate";
     std::string DqBlockAstFile;
     std::string DqBlockGeneratorAstFile;

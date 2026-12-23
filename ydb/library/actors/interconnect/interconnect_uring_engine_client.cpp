@@ -82,7 +82,7 @@ namespace NActors {
                 {
                     std::lock_guard guard(Mutex);
                     if (!PendingDestruction) {
-                        PendingDestruction = std::make_unique<TEvDestroyEvents>();
+                        PendingDestruction = NActors::MakeEventUnique<TEvDestroyEvents>();
                     }
                     if (event) {
                         PendingDestruction->Events.push_back(std::move(event));
@@ -110,7 +110,7 @@ namespace NActors {
                 if (Y_LIKELY(!DestructorQueueSize ||
                         DestructorQueueSize->fetch_add(ev->Bytes, std::memory_order_relaxed) + ev->Bytes <=
                             MaxDestructorQueueSize)) {
-                    Send(std::make_unique<IEventHandle>(
+                    Send(IEventHandle::CreateUnique(
                         DestructorActorId,
                         TActorId(),
                         ev.release()));

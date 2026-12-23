@@ -239,9 +239,10 @@ void TestSchedulerAdoptsRecoveredCursor(ERecoveryPeer mode) {
     THashMap<TActorId, TActorId> jobs;
     std::optional<TSyncState> checkpoint, staged, firstOrdinary;
     std::unique_ptr<IEventHandle> delayedWrite;
+    std::unique_ptr<IEventHandle> osirisDone;
     std::vector<std::unique_ptr<IEventHandle>> commits;
     bool holdCommits = returning;
-    bool osiris = false;
+    bool quorumReady = false;
     bool startupDone = false;
     bool delay = true;
     env.Runtime->FilterFunction = [&](ui32 current, std::unique_ptr<IEventHandle>& ev) {
@@ -272,17 +273,20 @@ void TestSchedulerAdoptsRecoveredCursor(ERecoveryPeer mode) {
             } else if (delay && type == TEvBlobStorage::EvLocalSyncData && peer) {
                 const auto& write = *ev->Get<TEvLocalSyncData>();
                 if (write.VDiskID == *peer && containsBlock(write.Data)) {
-                    UNIT_ASSERT(osiris);
+                    UNIT_ASSERT(quorumReady);
                     delayedWrite = std::move(ev);
                     return false;
                 }
-            } else if (type == TEvBlobStorage::EvCallOsiris) {
-                osiris = true;
+            } else if (type == TEvBlobStorage::EvSyncerFullSyncQuorumReady) {
+                quorumReady = true;
+            } else if (type == TEvBlobStorage::EvOsirisDone) {
+                osirisDone = std::move(ev);
+                return false;
             } else if (type == TEvBlobStorage::EvStartupDataSyncDone) {
                 startupDone = true;
             }
         }
-        if (returning && osiris && !firstOrdinary && peer && ev->Recipient == service && type == TEvBlobStorage::EvVSyncFull) {
+        if (returning && quorumReady && !firstOrdinary && peer && ev->Recipient == service && type == TEvBlobStorage::EvVSyncFull) {
             const auto& record = ev->Get<TEvBlobStorage::TEvVSyncFull>()->Record;
             UNIT_ASSERT(!(record.GetSessionAction() == NKikimrBlobStorage::FullSyncOpen
                     && VDiskIDFromVDiskID(record.GetSourceVDiskID()) == recoveringDisk));
@@ -300,7 +304,7 @@ void TestSchedulerAdoptsRecoveredCursor(ERecoveryPeer mode) {
     env.Sim(TDuration::Minutes(1));
     UNIT_ASSERT(peer && checkpoint);
     if (returning) {
-        UNIT_ASSERT(!commits.empty() && !osiris);
+        UNIT_ASSERT(!commits.empty() && !quorumReady && !osirisDone);
         auto block = [&](ui32 generation) {
             env.WithQueueId(*peer, NKikimrBlobStorage::PutTabletLog, [&](TActorId queue) {
                 const auto reply = env.SyncQuery<TEvBlobStorage::TEvVBlockResult, TEvBlobStorage::TEvVBlock>(
@@ -319,16 +323,18 @@ void TestSchedulerAdoptsRecoveredCursor(ERecoveryPeer mode) {
             env.Runtime->Send(std::move(ev), node);
         }
         env.Sim(TDuration::Minutes(1));
-        UNIT_ASSERT(osiris && startupDone && delayedWrite && !firstOrdinary);
+        UNIT_ASSERT(osirisDone && startupDone && delayedWrite && !firstOrdinary);
         delay = false;
         env.Runtime->Send(std::move(delayedWrite), node);
         env.Sim(TDuration::Minutes(1));
         UNIT_ASSERT(staged->SyncedLsn > firstFragment.SyncedLsn);
     }
-    UNIT_ASSERT(osiris && firstOrdinary);
+    UNIT_ASSERT(osirisDone && firstOrdinary);
     UNIT_ASSERT(firstOrdinary->Guid == checkpoint->Guid);
     UNIT_ASSERT(firstOrdinary->SyncedLsn >= (staged ? staged->SyncedLsn : checkpoint->SyncedLsn));
     env.Runtime->FilterFunction = {};
+    env.Runtime->Send(std::move(osirisDone), node);
+    env.Sim(TDuration::Seconds(30));
     if (staged) {
         env.WithQueueId(recoveringDisk, NKikimrBlobStorage::GetFastRead, [&](TActorId queue) {
             const auto reply = env.SyncQuery<TEvBlobStorage::TEvVGetBlockResult, TEvBlobStorage::TEvVGetBlock>(
@@ -657,7 +663,7 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
         env.Runtime->FilterFunction = {};
     }
 
-    Y_UNIT_TEST(SchedulerResumesAdoptedTailAfterOsiris) { TestSchedulerAdoptsRecoveredCursor(ERecoveryPeer::ReturningRealm); }
+    Y_UNIT_TEST(SchedulerResumesAdoptedTailWhileWaitingForOsiris) { TestSchedulerAdoptsRecoveredCursor(ERecoveryPeer::ReturningRealm); }
     Y_UNIT_TEST(SchedulerResumesSerialPeerFromCommittedCursor) { TestSchedulerAdoptsRecoveredCursor(ERecoveryPeer::Serial); }
 
     Y_UNIT_TEST(DuringFullSync) { TestRestart(ERestartPoint::FullSync); }

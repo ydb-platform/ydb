@@ -345,8 +345,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         ui32 nodeId = sender.NodeId();
         TActorId nodeWarden = MakeBlobStorageNodeWardenID(nodeId);
         ui64 cookie = 6543210;
-        runtime.Send(new IEventHandle(proxy, sender,
-            new TEvBlobStorage::TEvPut(logoBlobId, data, TInstant::Max()),
+        runtime.Send(IEventHandle::Create(proxy, sender,
+            NActors::NewEvent<TEvBlobStorage::TEvPut>(logoBlobId, data, TInstant::Max()),
             IEventHandle::FlagForwardOnNondelivery, cookie, &nodeWarden), sender.NodeId() - runtime.GetNodeId(0));
 
         TAutoPtr<IEventHandle> handle;
@@ -362,8 +362,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         ui32 nodeId = sender.NodeId();
         TActorId nodeWarden = MakeBlobStorageNodeWardenID(nodeId);
         ui64 cookie = 6543210;
-        runtime.Send(new IEventHandle(proxy, sender,
-            new TEvBlobStorage::TEvGet(logoBlobId, 0, 0, TInstant::Max(),
+        runtime.Send(IEventHandle::Create(proxy, sender,
+            NActors::NewEvent<TEvBlobStorage::TEvGet>(logoBlobId, 0, 0, TInstant::Max(),
                 NKikimrBlobStorage::EGetHandleClass::LowRead),
             IEventHandle::FlagForwardOnNondelivery, cookie, &nodeWarden), sender.NodeId() - runtime.GetNodeId(0));
 

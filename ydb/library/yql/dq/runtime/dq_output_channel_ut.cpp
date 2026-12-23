@@ -1,3 +1,4 @@
+#include <ydb/library/yql/dq/runtime/dq_async_output.h>
 #include <ydb/library/yql/dq/runtime/dq_columns_resolve.h>
 #include <ydb/library/yql/dq/runtime/dq_output_channel.h>
 #include <ydb/library/yql/dq/runtime/dq_output_consumer.h>
@@ -9,6 +10,8 @@
 #include <yql/essentials/minikql/mkql_string_util.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+
+#include <util/generic/size_literals.h>
 
 using namespace NActors;
 using namespace NKikimr;
@@ -605,6 +608,50 @@ void TestChunkSizeLimit(TTestContext& ctx) {
 
 
 } // anonymous namespace
+
+Y_UNIT_TEST_SUITE(DqAsyncOutputBufferTests) {
+    Y_UNIT_TEST(RowAndByteLimitsPreserveBarrierOrder) {
+        TTestContext ctx;
+        auto buffer = CreateDqAsyncOutputBuffer(0, "test", ctx.GetOutputType(), 1_MB, TCollectStatsLevel::Profile);
+        for (ui32 i = 1; i <= 3; ++i) {
+            buffer->Push(std::move(*ctx.CreateRow(i).Head()));
+        }
+        NDqProto::TWatermark watermark;
+        watermark.SetTimestampUs(42);
+        buffer->Push(std::move(watermark));
+        NDqProto::TCheckpoint checkpoint;
+        checkpoint.SetId(7);
+        buffer->Push(std::move(checkpoint));
+        buffer->Push(std::move(*ctx.CreateRow(4).Head()));
+        buffer->Push(std::move(*ctx.CreateRow(5).Head()));
+        buffer->Finish();
+
+        TUnboxedValueBatch batch(ctx.GetOutputType());
+        UNIT_ASSERT_VALUES_EQUAL(buffer->Pop(batch, 1_MB, 0), 0);
+        UNIT_ASSERT(batch.empty());
+        UNIT_ASSERT(!buffer->Pop(watermark));
+        UNIT_ASSERT(!buffer->Pop(checkpoint));
+        UNIT_ASSERT(buffer->Pop(batch, 1_MB, 1) > 0);
+        ValidateBatch(ctx, batch, 1, 1);
+        UNIT_ASSERT(!buffer->Pop(watermark));
+        UNIT_ASSERT(!buffer->Pop(checkpoint));
+        UNIT_ASSERT(buffer->Pop(batch, 1, 10) > 0);
+        ValidateBatch(ctx, batch, 2, 1);
+        UNIT_ASSERT(buffer->Pop(batch, 1_MB, 10) > 0);
+        ValidateBatch(ctx, batch, 3, 1);
+        UNIT_ASSERT_VALUES_EQUAL(buffer->Pop(batch, 1_MB, 0), 0);
+        UNIT_ASSERT(batch.empty());
+        UNIT_ASSERT(buffer->Pop(watermark));
+        UNIT_ASSERT_VALUES_EQUAL(watermark.GetTimestampUs(), 42);
+        UNIT_ASSERT_VALUES_EQUAL(buffer->Pop(batch, 1_MB, 0), 0);
+        UNIT_ASSERT(buffer->Pop(checkpoint));
+        UNIT_ASSERT_VALUES_EQUAL(checkpoint.GetId(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(buffer->Pop(batch, 1_MB, 0), 0);
+        UNIT_ASSERT(buffer->Pop(batch, 1_MB) > 0);
+        ValidateBatch(ctx, batch, 4, 2);
+        UNIT_ASSERT(buffer->IsFinished());
+    }
+}
 
 Y_UNIT_TEST_SUITE(DqOutputChannelTests) {
 

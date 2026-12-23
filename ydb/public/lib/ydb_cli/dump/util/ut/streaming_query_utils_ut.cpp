@@ -138,39 +138,20 @@ INSERT INTO `src/ends\x5C` SELECT * FROM `/db/src/\u00E9`;)", issues);
         UNIT_ASSERT_STRING_CONTAINS(sql, "USE `/db/dst/remote`; SELECT * FROM bindings.`/db/src/input`;");
     }
 
-    Y_UNIT_TEST(RelocatedReadsKeepImplicitAliases) {
+    Y_UNIT_TEST(RewritePathsWhenNoSinglePrefixFits) {
         NYql::TIssues issues;
         auto sql = Archive(R"(
-            INSERT INTO `src/output` SELECT `src/input` /* qualifier */ .Data FROM `src/input`;
-            SELECT `/db/src/input`.* FROM db.`/db/src/input` WITH (foo) SAMPLE 0.5;
-            SELECT `src/t:idx`.k FROM `src/t` VIEW idx;
-            SELECT `src/t``x`.k FROM `src/t\x60x`;
-            SELECT l.k FROM `src/l` AS l JOIN `src/r` ON l.k = `src/r`.k;
+            INSERT INTO `src/output` SELECT * FROM `src/input`;
+            SELECT i.k AS x FROM `/db/src/t` VIEW idx AS i;
+            SELECT * FROM `src/t` VIEW idx;
         )", issues);
         UNIT_ASSERT_C(!sql.empty() && issues.Empty(), issues.ToString());
         UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/db", "/db/dst", "/db/dst/q", issues), issues.ToString());
-        UNIT_ASSERT_STRING_CONTAINS(sql, "INSERT INTO `dst/output` SELECT `src/input` /* qualifier */ .Data FROM `dst/input` AS `src/input`;");
-        UNIT_ASSERT_STRING_CONTAINS(sql, "FROM db.`/db/dst/input` WITH (foo) AS `/db/src/input` SAMPLE 0.5;");
-        UNIT_ASSERT_STRING_CONTAINS(sql, "FROM `dst/t` VIEW idx AS `src/t:idx`;");
-        UNIT_ASSERT_STRING_CONTAINS(sql, "FROM `dst/t``x` AS `src/t``x`;");
-        UNIT_ASSERT_STRING_CONTAINS(sql, "FROM `dst/l` AS l JOIN `dst/r` AS `src/r` ON l.k = `src/r`.k;");
-    }
-
-    Y_UNIT_TEST(RelocationRespectsExistingAliasesAndUnqualifiedReads) {
-        NYql::TIssues issues;
-        auto sql = Archive(R"(
-            PRAGMA AnsiOptionalAs;
-            SELECT `src/input`.k FROM `src/input` AS `src/input`;
-            SELECT `src/input`.k FROM `src/input` `src/input`;
-            SELECT * FROM `src/plain`; -- `src/plain`.k
-            SELECT `src/input`.* FROM (SELECT * FROM `src/plain`) AS `src/input`;
-        )", issues);
-        UNIT_ASSERT_C(!sql.empty() && issues.Empty(), issues.ToString());
-        UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/db", "/db/dst", "/db/dst/q", issues), issues.ToString());
-        UNIT_ASSERT_STRING_CONTAINS(sql, "FROM `dst/input` AS `src/input`;");
-        UNIT_ASSERT_STRING_CONTAINS(sql, "FROM `dst/input` `src/input`;");
-        UNIT_ASSERT_STRING_CONTAINS(sql, "FROM `dst/plain`; -- `src/plain`.k");
-        UNIT_ASSERT_STRING_CONTAINS(sql, "FROM (SELECT * FROM `dst/plain`) AS `src/input`;");
+        UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+        UNIT_ASSERT(!sql.Contains("TablePathPrefix"));
+        UNIT_ASSERT_STRING_CONTAINS(sql, "INSERT INTO `dst/output` SELECT * FROM `dst/input`;");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "SELECT i.k AS x FROM `/db/dst/t` VIEW idx AS i;");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "SELECT * FROM `dst/t` VIEW idx;");
     }
 
     Y_UNIT_TEST(ViewRelativeNamesShareALocalTablePrefix) {
@@ -189,6 +170,33 @@ INSERT INTO `src/ends\x5C` SELECT * FROM `/db/src/\u00E9`;)", issues);
         UNIT_ASSERT_STRING_CONTAINS(sql, "`nested/r`");
         UNIT_ASSERT_STRING_CONTAINS(sql, "`/other/copy/absolute`");
         UNIT_ASSERT_STRING_CONTAINS(sql, "`/other/copy/external`.`remote/key`");
+    }
+
+    Y_UNIT_TEST(ReuseFinalClusterPrefixForRelativeReadsAndWrites) {
+        NYql::TIssues issues;
+        const TString ddl = R"(CREATE STREAMING QUERY q AS DO BEGIN
+PRAGMA TablePathPrefix('db', '/db/unused');
+PRAGMA TablePathPrefix('db', /* reset */ '');
+INSERT INTO output SELECT * FROM `nested/input` JOIN lookup ON true;
+END DO;)";
+        auto sql = BuildCreateStreamingQuery("q", "/db/q", ddl, "/db", "/db", issues);
+        UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/other", "/other/copy", "/other/copy/q", issues), issues.ToString());
+        UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(StringSplitter(sql).SplitByString("TablePathPrefix").Count() - 1, 2, sql);
+        UNIT_ASSERT_STRING_CONTAINS(sql, R"(PRAGMA TablePathPrefix('db', /* reset */ "/other/copy");)");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "INSERT INTO output SELECT * FROM `nested/input` JOIN lookup ON true;");
+    }
+
+    Y_UNIT_TEST(SharedPrefixAfterGlobalResetIsSchemaRelative) {
+        NYql::TIssues issues;
+        const TString ddl =
+            "CREATE STREAMING QUERY q AS DO BEGIN PRAGMA TablePathPrefix = ''; "
+            "INSERT INTO `db/output` SELECT * FROM `db/input`; END DO;";
+        auto sql = BuildCreateStreamingQuery("q", "/db/q", ddl, "/db", "/db", issues);
+        UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/other", "/other/copy/db", "/other/copy/db/q", issues), issues.ToString());
+        UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, R"(PRAGMA TablePathPrefix('db', "/other/copy");)");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "PRAGMA TablePathPrefix = ''; INSERT INTO `db/output` SELECT * FROM `db/input`;");
     }
 
     Y_UNIT_TEST(ViewTableReferencesUseTheSameIdentifierEncoding) {

@@ -33,7 +33,6 @@ class TRule_bind_parameter;
 class TRule_cluster_expr;
 class TRule_expr;
 class TRule_named_nodes_stmt;
-class TRule_named_single_source;
 class TRule_object_ref;
 class TRule_pragma_stmt;
 class TRule_sql_query;
@@ -71,7 +70,7 @@ public:
 protected:
     virtual bool VisitSpecific(const google::protobuf::Message& message);
     void VisitTable(const NSQLv1Generated::TRule_cluster_expr* cluster, bool temporary, std::optional<ui32> pathToken,
-        const NSQLTranslationV1::TTokenIndexRange& range, const NSQLv1Generated::TRule_named_single_source* source = nullptr);
+        const NSQLTranslationV1::TTokenIndexRange& range);
 
 private:
     class TPathRewriter;
@@ -90,7 +89,6 @@ private:
         ui32 TokenIndex = 0;
         TString Path;
         const TCteBinding* VisibleCte = nullptr;
-        const NSQLv1Generated::TRule_named_single_source* Source = nullptr;
         TString RelocatedPath;
     };
 
@@ -102,7 +100,6 @@ private:
     void VisitScopedReferences(const google::protobuf::Message& root, const google::protobuf::Message* parameters = nullptr);
     void VisitReferences(const google::protobuf::Message& root);
     void RewriteTables();
-    TString CommonTablePrefix() const;
     TString PragmaStringValue(TStringBuf token);
     TString QuotePrefix(TStringBuf path) const;
     TString IdentifierValue(TStringBuf token);
@@ -116,6 +113,7 @@ private:
     TPathPrefix ProviderPrefix;
     TPathPrefix ClusterPrefix;
     std::optional<ui32> GlobalPrefixReset;
+    std::optional<ui32> ClusterPrefixToken;
     bool ExternalCluster = false;
     THashSet<TString> NamedSources;
     std::deque<TCteBinding> CteBindings;
@@ -131,7 +129,7 @@ private:
     NYql::TIssues& Issues;
     bool Failed = false;
     bool NeedsImplicitPrefix = false;
-    bool HasPathPrefixPragma = false;
+    bool HasComputedPath = false;
     TString LiteralTablePrefix;
 };
 

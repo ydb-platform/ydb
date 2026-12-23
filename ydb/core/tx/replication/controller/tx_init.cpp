@@ -78,8 +78,7 @@ class TController::TTxInit: public TTxBase {
             const auto desiredState = rowset.GetValue<Schema::Replications::DesiredState>();
             const auto database = rowset.GetValue<Schema::Replications::Database>();
 
-            auto replication = Self->Add(rid, pathId, config, database,
-                {.State = state, .DesiredState = desiredState, .Issue = issue});
+            auto replication = Self->Add(rid, pathId, config, database, state, desiredState, issue);
             if (rowset.GetValueOrDefault<Schema::Replications::SourceOffsetMismatch>(false)) {
                 Self->ReplicationsWithSourceOffsetMismatch.insert(rid);
             }

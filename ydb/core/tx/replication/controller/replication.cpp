@@ -703,12 +703,12 @@ private:
 
 }; // TImpl
 
-TReplication::TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config, const TString& database, const TSavedState& state)
+TReplication::TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config, const TString& database,
+        EState initialState)
     : Impl(std::make_shared<TImpl>(id, pathId, config, database))
-    , Status(DetermineStatus(state))
 {
-    SetState(state.State, state.Issue);
-    SetDesiredState(state.DesiredState);
+    SetState(initialState);
+    SetDesiredState(initialState);
 }
 
 TReplication::TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config, TString&& database)
@@ -722,9 +722,13 @@ static auto ParseConfig(const TString& config) {
     return cfg;
 }
 
-TReplication::TReplication(ui64 id, const TPathId& pathId, const TString& config, const TString& database, const TSavedState& state)
-    : TReplication(id, pathId, ParseConfig(config), database, state)
+TReplication::TReplication(ui64 id, const TPathId& pathId, const TString& config, const TString& database,
+        EState state, EState desiredState, const TString& issue)
+    : Impl(std::make_shared<TImpl>(id, pathId, ParseConfig(config), database))
+    , Status(DetermineStatus(state, desiredState))
 {
+    SetState(state, issue);
+    SetDesiredState(desiredState);
 }
 
 ui64 TReplication::AddTarget(ETargetKind kind, const ITarget::IConfig::TPtr& config) {
@@ -779,6 +783,8 @@ void TReplication::Progress(const TActorContext& ctx) {
     Impl->Progress(ctx);
     if (GetState() == EState::Error) {
         RegisterError(GetIssue());
+    } else {
+        RegisterCreated();
     }
     if (Impl->ProgressCallback) {
         Impl->ProgressCallback();
@@ -1127,6 +1133,15 @@ void TReplication::AddPendingAlterTarget(ui64 id) {
 
 void TReplication::RemovePendingAlterTarget(ui64 id) {
     Impl->PendingAlterTargets.erase(id);
+}
+
+bool TReplication::HasTargetsToCreate() const {
+    const bool discovered = IsSchemaSync(Impl->Config)
+        ? Impl->SchemaSync.InitialRoundDone
+        : Impl->TargetDiscoveryComplete || !Impl->Targets.empty();
+    return !discovered || AnyOf(Impl->Targets, [](const auto& item) {
+        return item.second->GetDstState() == EDstState::Creating && item.second->GetStreamState() != EStreamState::Error;
+    });
 }
 
 bool TReplication::CheckAlterDone() const {

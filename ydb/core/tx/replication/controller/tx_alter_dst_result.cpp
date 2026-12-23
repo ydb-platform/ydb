@@ -87,7 +87,7 @@ public:
                 YDB_LOG_NOTICE_CTX(ctx, "Replication altered",
                     {"rid", rid},
                     {"state", Replication->GetDesiredState()});
-                Replication->RegisterTargetsAltered();
+                Replication->RegisterAltered();
             }
         } else {
             target->SetDstState(TReplication::EDstState::Error);
@@ -110,7 +110,7 @@ public:
                 if (Replication->GetState() != desired && desired == TReplication::EState::Ready
                     && !Self->DeferredAlters.contains(rid) && Replication->CheckAlterDone())
                 {
-                    Replication->RegisterTargetsAltered();
+                    Replication->RegisterAltered();
                 }
             } else {
                 Self->SetReplicationError(*Replication, *target);

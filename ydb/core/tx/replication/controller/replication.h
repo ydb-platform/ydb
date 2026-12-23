@@ -39,6 +39,7 @@ public:
     };
 
     enum class EStatus: ui8 {
+        Creating,
         Running,
         PauseInitiated,
         Paused,
@@ -46,12 +47,6 @@ public:
         Done,
         Removing,
         Error,
-    };
-
-    struct TSavedState {
-        EState State;
-        EState DesiredState;
-        TString Issue;
     };
 
     enum class ETargetKind: ui8 {
@@ -183,6 +178,9 @@ public:
         virtual IActor* CreateWorkerRegistar(const TActorContext& ctx) const = 0;
     };
 
+    friend class TTargetBase;
+    void AddPendingAlterTarget(ui64 id);
+    void RemovePendingAlterTarget(ui64 id);
     void UpdateLag(ui64 targetId, std::optional<TDuration> lag);
 
     struct TDropOp {
@@ -191,9 +189,11 @@ public:
     };
 
 public:
-    explicit TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config, const TString& database, const TSavedState& state = {});
+    explicit TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config, const TString& database,
+        EState initialState = EState::Ready);
     explicit TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config, TString&& database);
-    explicit TReplication(ui64 id, const TPathId& pathId, const TString& config, const TString& database, const TSavedState& state = {});
+    explicit TReplication(ui64 id, const TPathId& pathId, const TString& config, const TString& database,
+        EState state, EState desiredState, const TString& issue);
 
     ui64 AddTarget(ETargetKind kind, const ITarget::IConfig::TPtr& config);
     ITarget* AddTarget(ui64 id, ETargetKind kind, const ITarget::IConfig::TPtr& config);
@@ -228,17 +228,20 @@ public:
     void SetLocation(const NKikimrReplication::TReplicationLocationConfig& location);
     void ResetCredentials(const TActorContext& ctx);
     const NKikimrReplication::TReplicationConfig& GetConfig() const;
+
+    std::optional<TString> RegisterCreated();
     std::optional<TString> RegisterPauseRequest();
     std::optional<TString> RegisterStandByRequest();
     std::optional<TString> RegisterDoneRequest();
-    std::optional<TString> RegisterDropRequest();
     std::optional<TString> RegisterRetryRequest();
+    std::optional<TString> RegisterAltered();
+    std::optional<TString> RegisterDropRequest();
     std::optional<TString> RegisterError(const TString& issue);
-    std::optional<TString> RegisterTargetsAltered();
     EStatus GetStatus() const;
     EState GetState() const;
     EState GetDesiredState() const;
     const TString& GetIssue() const;
+
     const std::optional<TDuration> GetLag() const;
     void SetLagChangedCallback(std::function<void()> callback);
     void SetProgressCallback(std::function<void()> callback);
@@ -296,20 +299,18 @@ public:
     const std::optional<TDropOp>& GetDropOp() const;
 
 private:
-    friend class TTargetBase;
-    void AddPendingAlterTarget(ui64 id);
-    void RemovePendingAlterTarget(ui64 id);
-
-    static EStatus DetermineStatus(const TSavedState& state);
     void SetState(EState state, TString issue = {});
     void SetDesiredState(EState state);
-    std::optional<TString> RegisterRequest(EState desiredState, EStatus status);
+    bool HasTargetsToCreate() const;
+    void LeaveError();
+    void EnterNextStatus();
 
+private:
     class TImpl;
     std::shared_ptr<TImpl> Impl;
     std::optional<TDropOp> DropOp;
-    EStatus Status = EStatus::Running;
-    std::optional<EStatus> StatusAfterPause;
+    EStatus Status = EStatus::Creating;
+    std::optional<EStatus> NextStatus;
 
 }; // TReplication
 
@@ -327,5 +328,7 @@ bool FailsReplicationOnObjectError();
 // destination tables have been filled and handed over; a switchover has nothing to wait for,
 // because its tables already hold the data, so it starts working once they are demoted.
 TReplication::EState InitialReplicationState(const NKikimrReplication::TReplicationConfig& config);
+
+TReplication::EStatus DetermineStatus(TReplication::EState state, TReplication::EState desiredState);
 
 }

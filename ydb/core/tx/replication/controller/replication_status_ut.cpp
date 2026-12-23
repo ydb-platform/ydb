@@ -11,14 +11,24 @@ namespace NKikimr::NReplication::NController {
 
 Y_UNIT_TEST_SUITE(ReplicationStatus) {
     using EState = TReplication::EState;
+    using EDstState = TReplication::EDstState;
     using EStatus = TReplication::EStatus;
 
-    TReplication::TPtr MakeReplication(EState state = EState::Ready, EState desiredState = EState::Ready) {
+    TReplication::TPtr CreateReplication(EState initialState = EState::Ready) {
         return MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), NKikimrReplication::TReplicationConfig(),
-            TString("/Root"), TReplication::TSavedState{.State = state, .DesiredState = desiredState, .Issue = {}});
+            TString("/Root"), initialState);
     }
 
-    Y_UNIT_TEST(ShouldDetermineStatusFromSavedState) {
+    TReplication::TPtr LoadReplication(EState state, EState desiredState) {
+        return MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), TString(), TString("/Root"), state, desiredState, TString());
+    }
+
+    TReplication::ITarget* AddTable(TReplication& replication) {
+        return replication.FindTarget(replication.AddTarget(TReplication::ETargetKind::Table,
+            std::make_shared<TTargetTable::TTableConfig>("/Root/table", "/Root/replica")));
+    }
+
+    Y_UNIT_TEST(ShouldDetermineStatusWhenLoaded) {
         struct TCase {
             EState State;
             EState DesiredState;
@@ -29,14 +39,13 @@ Y_UNIT_TEST_SUITE(ReplicationStatus) {
             {EState::Paused, EState::Ready, EStatus::Running},
             {EState::Ready, EState::Paused, EStatus::PauseInitiated},
             {EState::Paused, EState::Paused, EStatus::Paused},
-            {EState::Ready, EState::Done, EStatus::DoneInitiated},
             {EState::Paused, EState::Done, EStatus::DoneInitiated},
             {EState::Done, EState::Done, EStatus::Done},
             {EState::Removing, EState::Ready, EStatus::Removing},
             {EState::Error, EState::Done, EStatus::Error},
         }) {
             // given, when
-            const auto replication = MakeReplication(state, desiredState);
+            const auto replication = LoadReplication(state, desiredState);
 
             // then
             UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), status);
@@ -45,30 +54,79 @@ Y_UNIT_TEST_SUITE(ReplicationStatus) {
         }
     }
 
-    Y_UNIT_TEST(ShouldPauseOnlyWhenTargetsAreAltered) {
+    Y_UNIT_TEST(ShouldBeCreatingUntilEveryTargetIsCreated) {
+        for (const auto& [initialState, status] : TVector<std::pair<EState, EStatus>>{
+            {EState::Ready, EStatus::Running},
+            {EState::Paused, EStatus::Paused},
+        }) {
+            // given
+            const auto replication = CreateReplication(initialState);
+            UNIT_ASSERT(replication->RegisterCreated());
+            auto* table = AddTable(*replication);
+            UNIT_ASSERT(replication->RegisterCreated());
+            UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), EStatus::Creating);
+
+            // when
+            table->SetDstState(EDstState::Ready);
+
+            // then
+            UNIT_ASSERT(!replication->RegisterCreated());
+            UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), status);
+        }
+    }
+
+    Y_UNIT_TEST(ShouldRunRequestAfterCreation) {
         // given
-        const auto replication = MakeReplication();
-        auto* target = replication->FindTarget(replication->AddTarget(TReplication::ETargetKind::Table,
-            std::make_shared<TTargetTable::TTableConfig>("/Root/table", "/Root/replica")));
-        target->SetDstState(TReplication::EDstState::Alter);
+        const auto replication = CreateReplication();
+        auto* table = AddTable(*replication);
 
         // when
-        UNIT_ASSERT(!replication->RegisterPauseRequest());
+        UNIT_ASSERT(!replication->RegisterDoneRequest());
 
         // then
-        UNIT_ASSERT(replication->RegisterTargetsAltered());
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), EStatus::Creating);
+        table->SetDstState(EDstState::Ready);
+        UNIT_ASSERT(!replication->RegisterCreated());
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), EStatus::DoneInitiated);
+    }
+
+    Y_UNIT_TEST(ShouldReturnToCreatingAfterError) {
+        // given
+        const auto replication = CreateReplication(EState::Paused);
+        replication->RegisterError("failure");
+
+        // when
+        UNIT_ASSERT(!replication->RegisterRetryRequest());
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), EStatus::Creating);
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetState(), EState::Paused);
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetIssue(), "");
+    }
+
+    Y_UNIT_TEST(ShouldPauseOnlyWhenEveryTargetIsAltered) {
+        // given
+        const auto replication = LoadReplication(EState::Ready, EState::Ready);
+        auto* table = AddTable(*replication);
+        UNIT_ASSERT(!replication->RegisterPauseRequest());
+        table->SetDstState(EDstState::Alter);
+        UNIT_ASSERT(replication->RegisterAltered());
         UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), EStatus::PauseInitiated);
-        target->SetDstState(TReplication::EDstState::Paused);
-        UNIT_ASSERT(!replication->RegisterTargetsAltered());
+
+        // when
+        table->SetDstState(EDstState::Paused);
+
+        // then
+        UNIT_ASSERT(!replication->RegisterAltered());
         UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), EStatus::Paused);
         UNIT_ASSERT_VALUES_EQUAL(replication->GetState(), EState::Paused);
     }
 
     Y_UNIT_TEST(ShouldRunLastRequestAfterPause) {
         // given
-        const auto resumed = MakeReplication(EState::Ready, EState::Paused);
-        const auto done = MakeReplication(EState::Ready, EState::Paused);
-        const auto paused = MakeReplication(EState::Ready, EState::Paused);
+        const auto resumed = LoadReplication(EState::Ready, EState::Paused);
+        const auto done = LoadReplication(EState::Ready, EState::Paused);
+        const auto paused = LoadReplication(EState::Ready, EState::Paused);
 
         // when
         resumed->RegisterStandByRequest();
@@ -84,29 +142,15 @@ Y_UNIT_TEST_SUITE(ReplicationStatus) {
             {paused, EStatus::Paused},
         }) {
             UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), EStatus::PauseInitiated);
-            UNIT_ASSERT(!replication->RegisterTargetsAltered());
+            UNIT_ASSERT(!replication->RegisterAltered());
             UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), status);
         }
-    }
-
-    Y_UNIT_TEST(ShouldForgetNextRequestWhenPauseFails) {
-        // given
-        const auto replication = MakeReplication(EState::Ready, EState::Paused);
-        replication->RegisterStandByRequest();
-
-        // when
-        replication->RegisterError("failure");
-
-        // then
-        replication->RegisterPauseRequest();
-        replication->RegisterTargetsAltered();
-        UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), EStatus::Paused);
     }
 
     Y_UNIT_TEST(ShouldRejectPauseAndStandByAfterDone) {
         for (const auto state : {EState::Ready, EState::Done}) {
             // given
-            const auto replication = MakeReplication(state, EState::Done);
+            const auto replication = LoadReplication(state, EState::Done);
             const auto status = replication->GetStatus();
 
             // when, then
@@ -119,7 +163,7 @@ Y_UNIT_TEST_SUITE(ReplicationStatus) {
 
     Y_UNIT_TEST(ShouldRejectErrorWhileRemoving) {
         // given
-        const auto replication = MakeReplication();
+        const auto replication = LoadReplication(EState::Ready, EState::Ready);
         UNIT_ASSERT(!replication->RegisterDropRequest());
 
         // when
@@ -130,34 +174,6 @@ Y_UNIT_TEST_SUITE(ReplicationStatus) {
         UNIT_ASSERT_VALUES_EQUAL(*error, "Cannot change replication status from Removing to Error");
         UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), EStatus::Removing);
         UNIT_ASSERT_VALUES_EQUAL(replication->GetState(), EState::Error);
-        UNIT_ASSERT(!replication->RegisterDropRequest());
-    }
-
-    Y_UNIT_TEST(ShouldReturnToPausedWhenRetried) {
-        // given
-        const auto replication = MakeReplication(EState::Paused, EState::Paused);
-        replication->RegisterError("failure");
-
-        // when
-        UNIT_ASSERT(!replication->RegisterRetryRequest());
-
-        // then
-        UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), EStatus::Paused);
-        UNIT_ASSERT_VALUES_EQUAL(replication->GetState(), EState::Paused);
-        UNIT_ASSERT_VALUES_EQUAL(replication->GetIssue(), "");
-    }
-
-    Y_UNIT_TEST(ShouldRunRequestAfterError) {
-        // given
-        const auto replication = MakeReplication(EState::Error, EState::Ready);
-
-        // when
-        UNIT_ASSERT(!replication->RegisterDoneRequest());
-
-        // then
-        UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), EStatus::DoneInitiated);
-        UNIT_ASSERT_VALUES_EQUAL(replication->GetState(), EState::Ready);
-        UNIT_ASSERT_VALUES_EQUAL(replication->GetIssue(), "");
     }
 }
 

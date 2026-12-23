@@ -46,6 +46,7 @@ class WorkloadRunner:
             # The next run removes any leftovers on entry.
             for workload in self._workloads:
                 if isinstance(workload, WorkloadSecondaryIndex):
+                    print(workload.get_summary(), flush=True)
                     workload.drop_remaining_tables()
             self._cleanup()
         except Exception:

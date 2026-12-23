@@ -9,7 +9,6 @@ _TYPES = ("Uint32", "Uint64", "Int32", "Int64", "Uint8", "Bool", "Int8", "String
 _INDEX_COUNTS = (1, 2, 3, 8, 16)
 _SERIAL_PROBABILITY = 0.30
 _MIXED_PROBABILITY = 0.50
-_ONLINE_PROBABILITY = 0.20
 
 
 def _key_width(rng):
@@ -194,12 +193,18 @@ def _index(rng, pk_size, available, unique, *, key=None, cover=None, reuse=False
     return IndexInfo(columns, data, unique)
 
 
-def generate_table(seed, fixed_schema=None):
+def generate_table(seed, fixed_schema=None, *, online_probability=0.0, disable_unique=False):
     rng = random.Random(seed)
-    if fixed_schema is not None:
-        table = deepcopy(FIXED_SCHEMAS[fixed_schema])
-        table.online = rng.random() < _ONLINE_PROBABILITY
-        return table
+    table = deepcopy(FIXED_SCHEMAS[fixed_schema]) if fixed_schema is not None else _random_table(rng)
+    table.online = rng.random() < online_probability
+    if disable_unique:
+        # Preserve the same keys, COVER columns and online draw for a given seed.
+        for index in table.indexes:
+            index.unique = False
+    return table
+
+
+def _random_table(rng):
     size = rng.choices((4, 8, 16, 32), weights=(15, 50, 25, 10))[0]
     count = rng.choice(_INDEX_COUNTS)
     types = rng.choices(_TYPES, k=size)
@@ -283,4 +288,4 @@ def generate_table(seed, fixed_schema=None):
     if rng.random() < explicit_probability:
         ordinary = [i for i in range(size) if i != serial]
         not_null.update(rng.sample(ordinary, rng.randint(1, len(ordinary) - 1)))
-    return TableInfo(pk_size, types, indexes, not_null, defaults, partitioned, rng.random() < _ONLINE_PROBABILITY)
+    return TableInfo(pk_size, types, indexes, not_null, defaults, partitioned, online=False)

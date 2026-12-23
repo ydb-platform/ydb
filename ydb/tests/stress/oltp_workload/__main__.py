@@ -33,6 +33,11 @@ if __name__ == "__main__":
     parser.add_argument("--idx-tables", type=int, default=WorkloadConfig.tables_inflight)
     parser.add_argument("--idx-workers", type=int, default=WorkloadConfig.workers_per_table)
     parser.add_argument("--idx-transactions", type=int, default=WorkloadConfig.transactions_per_table)
+    parser.add_argument("--idx-online-probability", type=float, default=WorkloadConfig.online_probability,
+                        help="Probability per table of building a regular index and, unless disabled, a UNIQUE index online "
+                             "(0 to 1, default: %(default)s)")
+    parser.add_argument("--idx-disable-unique", action="store_true",
+                        help="Use regular indexes in place of UNIQUE indexes and skip online UNIQUE builds")
     parser.add_argument("--idx-timeout", type=int, default=WorkloadConfig.timeout_seconds,
                         help="Maximum runtime of each idx_test process in seconds (default: %(default)s)")
     args = parser.parse_args()
@@ -40,6 +45,8 @@ if __name__ == "__main__":
         tables_inflight=args.idx_tables,
         workers_per_table=args.idx_workers,
         transactions_per_table=args.idx_transactions,
+        online_probability=args.idx_online_probability,
+        disable_unique=args.idx_disable_unique,
         idx_test_path=args.idx_test_path,
         timeout_seconds=args.idx_timeout,
     )

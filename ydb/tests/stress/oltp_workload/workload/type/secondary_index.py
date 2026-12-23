@@ -40,12 +40,16 @@ class WorkloadConfig:
     transactions_per_table: int = 512
     idx_test_path: Optional[str] = None
     timeout_seconds: int = 600
+    online_probability: float = 0.0
+    disable_unique: bool = False
 
     def __post_init__(self):
         if min(self.tables_inflight, self.workers_per_table, self.transactions_per_table) < 1:
             raise ValueError("Secondary index table, worker and transaction counts must be positive")
         if self.timeout_seconds <= 0:
             raise ValueError("idx_test timeout must be positive")
+        if not 0 <= self.online_probability <= 1:
+            raise ValueError("--idx-online-probability must be between 0 and 1 inclusive")
 
 
 @contextmanager
@@ -100,12 +104,20 @@ class WorkloadSecondaryIndex(WorkloadBase):
         self.seed = seed if seed is not None else random.getrandbits(64)
         self.stats = Counter()
         self.schema_runs = Counter()
+        self._committed_total = 0
         self._stats_lock = threading.Lock()
         self._pending_drops = set()
 
     def get_stat(self):
         with self._stats_lock:
             return f"seed={self.seed} schema_runs={dict(self.schema_runs)} {dict(self.stats)}"
+
+    def get_summary(self):
+        with self._stats_lock:
+            return (
+                f"Secondary index summary: tables checked={self.stats['tables']}, "
+                f"SUCCESS transactions={self._committed_total}"
+            )
 
     def _record_start(self, schema):
         # Successful Popen counts as a launch even if the checker subsequently fails.
@@ -182,12 +194,21 @@ class WorkloadSecondaryIndex(WorkloadBase):
         built = counters["built_indexes"]
         rejected = counters["rejected_unique_builds"]
         # Only the UNIQUE build can be rejected, the ordinary build must succeed.
-        expected = {(2, 0), (1, 1)} if table.online else {(0, 0)}
-        if stopped and table.online:
-            # A stopped run may have completed only a prefix of the requested builds.
-            expected.update(((0, 0), (1, 0)))
+        expected = {(0, 0)}
+        if table.online:
+            expected = {(1, 0)} if self.config.disable_unique else {(2, 0), (1, 1)}
+            if stopped:
+                # The ordinary index is built first, so either build may still be pending.
+                expected.update(((0, 0), (1, 0)))
         if (built, rejected) not in expected:
             raise ValueError(f"{path}: online={table.online}, built={built}, rejected={rejected}")
+
+        with self._stats_lock:
+            # idx_test writes the commit count before running the checker.
+            self._committed_total += counters["committed"]
+            if checked:
+                self.stats.update(table.coverage())
+                self.stats.update(counters)
 
         # Keep retries separate so idx_test_transaction matches the workload limit.
         collector = getattr(self.client, "metrics_collector", None)
@@ -201,16 +222,9 @@ class WorkloadSecondaryIndex(WorkloadBase):
                 ("idx_test_dml", counters["dml"] - counters["successful_dml"], "FailedDml"),
             ):
                 collector.record_query(operation, error is None, error, __name__, count=count)
-        if not checked:
-            return
-        with self._stats_lock:
-            self.stats.update(table.coverage())
-            self.stats.update(counters)
 
     def _record_failure_metrics(self, path, table, dml_seed, report, *, exit_code: Optional[int]):
         collector = getattr(self.client, "metrics_collector", None)
-        if collector is None:
-            return
         operation = "idx_test_process"
         error = "TimeoutExpired" if exit_code is None else "ProcessFailed"
         try:
@@ -223,6 +237,8 @@ class WorkloadSecondaryIndex(WorkloadBase):
                     operation, error = "idx_test_checker", "CheckerFailed"
         except Exception:
             logger.exception("Cannot read idx_test failure report for %s", path)
+        if collector is None:
+            return
         try:
             collector.record_query(operation, False, error, __name__)
         except Exception:
@@ -233,7 +249,8 @@ class WorkloadSecondaryIndex(WorkloadBase):
         if self.is_stop_requested():
             return
         schema_seed, dml_seed = self.table_seeds(table_name)
-        table = generate_table(schema_seed, fixed_schema)
+        table = generate_table(schema_seed, fixed_schema, online_probability=self.config.online_probability,
+                               disable_unique=self.config.disable_unique)
         schema = fixed_schema or "random"
         path = self.get_table_path(table_name)
         ddl = table.create_sql(path)
@@ -250,7 +267,9 @@ class WorkloadSecondaryIndex(WorkloadBase):
                 "--seed", str(dml_seed),
             ]
             if table.online:
-                command.extend(["--online-indexes", "1", "--online-unique-indexes", "1"])
+                command.extend(["--online-indexes", "1"])
+                if not self.config.disable_unique:
+                    command.extend(["--online-unique-indexes", "1"])
             command.append("stress")
             logger.info("Starting %s schema=%s schema_seed=%d dml_seed=%d", path, schema, schema_seed, dml_seed)
             try:

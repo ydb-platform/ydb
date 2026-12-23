@@ -84,7 +84,11 @@ void TPersQueue::NotifyPartitionDatabaseReadOnly(const TPartitionId& partitionId
     DatabaseReadOnlyPendingPartitionCreations.erase(partitionId);
     DatabaseReadOnlyPendingPartitions.insert(partition.Actor);
     DatabaseReadOnlyPendingPartitionDrains.insert(partition.Actor);
-    auto status = MakeHolder<TEvPQ::TEvSubDomainStatus>(SubDomainOutOfSpace);
+    auto status = MakeHolder<TEvPQ::TEvSubDomainStatus>(SubDomainStatus);
+    if (!SubDomainStatus.HasSubDomainDiskQuotaExceeded()) {
+        status->Record.SetSubDomainDiskQuotaExceeded(false);
+        status->Record.SetSpaceStatusKnown(false);
+    }
     status->Record.SetDatabaseReadOnly(DatabaseReadOnly.GetReadOnly());
     status->Record.SetDatabaseReadOnlyVersion(DatabaseReadOnly.GetVersion());
     ctx.Send(partition.Actor, status.Release());

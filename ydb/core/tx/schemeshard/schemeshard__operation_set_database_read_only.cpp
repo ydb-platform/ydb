@@ -264,6 +264,14 @@ public:
                         return Finish(context, Ydb::StatusIds::UNSUPPORTED, "READ_ONLY does not support column tables");
                     }
                 }
+                for (const auto& [_, shard] : context.SS->ShardInfos) {
+                    if (shard.TabletType == ETabletType::ColumnShard
+                        && context.SS->PathsById.contains(shard.PathId)
+                        && context.SS->ResolvePathIdForDomain(shard.PathId) == tx.TargetPathId)
+                    {
+                        return Finish(context, Ydb::StatusIds::UNSUPPORTED, "READ_ONLY does not support column tables");
+                    }
+                }
             }
             THashSet<TShardIdx> participants;
             THashSet<TShardIdx> serviceShards;

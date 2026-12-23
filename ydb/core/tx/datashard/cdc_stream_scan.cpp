@@ -301,7 +301,7 @@ public:
         // Index delivery is intentionally stopped by READ_ONLY. Its backlog
         // must not consume the bounded capacity reserved for the finite CDC scan.
         const bool overflow = Self->IsDatabaseReadOnly()
-            ? Self->GetDatabaseReadOnlyCdcQueueUsage().second >= AppData()->DataShardConfig.GetChangesQueueBytesLimit()
+            ? Self->GetDatabaseReadOnlyCdcQueueUsage().second >= Self->GetChangesQueueBytesLimit()
             : Self->CheckChangesQueueOverflow(ev.ReservationCookie);
         if (overflow) {
             YDB_LOG_INFO_CTX(ctx, "[CdcStreamScan] CDC stream scan rescheduled: change queue overflow",

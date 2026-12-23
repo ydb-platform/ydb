@@ -11,6 +11,7 @@
 #include <ydb/core/tx/columnshard/blobs_action/transaction/tx_write_index.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
+#include <ydb/core/tx/columnshard/data_accessor/abstract/collector.h>
 #include <ydb/core/tx/columnshard/engines/changes/cleanup_portions.h>
 #include <ydb/core/tx/columnshard/engines/changes/compaction.h>
 #include <ydb/core/tx/columnshard/engines/changes/with_appended.h>
@@ -4285,6 +4286,118 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
 
     Y_UNIT_TEST(CleanupSnapshotPersistenceAfterReboot) {
         TestCleanupSnapshotPersistenceAfterReboot();
+    }
+
+    // YDBBUGS-1375: cleanup has erased LocalDB metadata, but the portion is still in the granule.
+    Y_UNIT_TEST(PortionMetadataRequestBetweenCleanupExecuteAndComplete) {
+        class TAccessorsProbe: public NOlap::NDataAccessorControl::IAccessorCallback {
+            void OnAccessorsFetched(std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>>&& accessors) override {
+                Result = std::move(accessors);
+            }
+
+        public:
+            std::optional<std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>>> Result;
+        };
+
+        class TObservedCleanup: public NOlap::TCleanupPortionsColumnEngineChanges {
+            void DoWriteIndexOnExecute(TColumnShard* self, NOlap::TWriteIndexContext& context) override {
+                TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(self, context);
+                Executed = true;
+            }
+
+        public:
+            using TCleanupPortionsColumnEngineChanges::TCleanupPortionsColumnEngineChanges;
+            bool Executed = false;
+        };
+
+        class TTxRunOnComplete: public NTabletFlatExecutor::ITransaction {
+            std::function<void(const TActorContext&)> Action;
+
+        public:
+            explicit TTxRunOnComplete(std::function<void(const TActorContext&)> action)
+                : Action(std::move(action))
+            {
+            }
+
+            bool Execute(NTabletFlatExecutor::TTransactionContext&, const TActorContext&) override {
+                return true;
+            }
+
+            void Complete(const TActorContext& ctx) override {
+                Action(ctx);
+            }
+        };
+
+        TForcedCompactionTest t;
+        t.Controller->DisableBackground(TForcedCompactionTest::EBackground::Cleanup);
+        t.WriteBatch({ 0, 10 });
+        t.WriteBatch({ 0, 10 });
+        t.Controller->EnableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.SendCompact();
+        UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
+        t.Controller->DisableBackground(TForcedCompactionTest::EBackground::Compaction);
+
+        auto* shard = dynamic_cast<TColumnShard*>(t.Runtime.FindActor(t.Controller->GetTheOnlyShard()->SelfId()));
+        UNIT_ASSERT(shard);
+        const auto& tables = shard->GetIndexAs<NOlap::TColumnEngineForLogs>().GetTables();
+        UNIT_ASSERT_VALUES_EQUAL(tables.size(), 1);
+        const auto pathId = tables.begin()->first;
+        const auto& granule = *tables.begin()->second;
+        ui64 portionToDrop = 0;
+        ui64 portionToKeep = 0;
+        for (const auto& [id, portion] : granule.GetPortions()) {
+            if (portion->HasRemoveSnapshot()) {
+                portionToDrop = id;
+            } else {
+                portionToKeep = id;
+            }
+        }
+        UNIT_ASSERT(portionToDrop && portionToKeep);
+
+        const auto askAccessors = [&] {
+            auto probe = std::make_shared<TAccessorsProbe>();
+            THashMap<TInternalPathId, NOlap::NDataAccessorControl::TPortionsByConsumer> portions;
+            auto& consumer = portions[pathId].UpsertConsumer(NOlap::NGeneralCache::TPortionsMetadataCachePolicy::EConsumer::FETCH_ON_LOAD);
+            consumer.AddPortion(portionToDrop);
+            consumer.AddPortion(portionToKeep);
+            t.Runtime.Send(shard->SelfId(), t.Sender, new TEvPrivate::TEvAskTabletDataAccessors(std::move(portions), probe));
+            t.Runtime.WaitFor("portion metadata fetched", [&] {
+                return probe->Result.has_value();
+            }, TDuration::Seconds(10));
+            return std::move(*probe->Result);
+        };
+
+        auto beforeCleanup = askAccessors();
+        UNIT_ASSERT_VALUES_EQUAL(beforeCleanup.size(), 2);
+        auto cleanup = std::make_shared<TObservedCleanup>(shard->GetStoragesManager());
+        cleanup->AddPortionToDrop(granule.GetPortionVerifiedPtr(portionToDrop));
+        cleanup->SetFetchedDataAccessors(NOlap::TDataAccessorsResult(std::move(beforeCleanup)),
+            NOlap::TDataAccessorsInitializationContext(shard->MutableIndexAs<NOlap::TColumnEngineForLogs>().GetVersionedIndexReadonlyCopy()));
+
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(t.Runtime, [](const auto& ev) {
+            return ev->Get()->TabletID == TTestTxConfig::TxTablet0;
+        });
+        t.Runtime.Send(shard->SelfId(), t.Sender,
+            new NOlap::NBackground::TEvExecuteGeneralLocalTransaction(std::make_unique<TTxRunOnComplete>([&](const TActorContext& ctx) {
+                cleanup->Start(*shard);
+                auto event = std::make_unique<TEvPrivate::TEvWriteIndex>(cleanup, false);
+                event->SetPutStatus(NKikimrProto::OK);
+                ctx.Send(shard->SelfId(), event.release());
+            })));
+        t.Runtime.WaitFor("cleanup Execute", [&] {
+            return cleanup->Executed;
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT(granule.GetPortionOptional(portionToDrop));
+
+        const auto afterCleanup = askAccessors();
+        UNIT_ASSERT_VALUES_EQUAL(afterCleanup.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(afterCleanup.front()->GetPortionInfo().GetPortionId(), portionToKeep);
+        UNIT_ASSERT(granule.GetPortionOptional(portionToDrop));
+
+        commits.Stop().Unblock();
+        t.Runtime.WaitFor("cleanup Complete", [&] {
+            return !granule.GetPortionOptional(portionToDrop);
+        }, TDuration::Seconds(10));
     }
 
     Y_UNIT_TEST(CleanupDroppedTableRespectsBatchLimits) {

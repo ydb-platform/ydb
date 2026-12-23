@@ -124,6 +124,7 @@ struct TSchemeShard::TTxInitRoot : public TSchemeShard::TRwTxBase {
         TSubDomainInfo::TPtr newDomain = new TSubDomainInfo(0, Self->RootPathId());
         newDomain->InitializeAsGlobal(Self->CreateRootProcessingParams(ctx));
         Self->SubDomains.Set(Self->RootPathId(), newDomain);
+        Self->RecomputeSplitMergeSettings();
 
         NACLib::TDiffACL diffAcl;
         for (const auto& defaultAccess : securityConfig.GetDefaultAccess()) {
@@ -456,6 +457,7 @@ struct TSchemeShard::TTxInitTenantSchemeShard : public TSchemeShard::TRwTxBase {
         Self->PersistUpdateNextShardIdx(db);
 
         Self->SubDomains.Set(Self->RootPathId(), subdomain);
+        Self->RecomputeSplitMergeSettings();
 
         Self->InitState = initiateMigration ? TTenantInitState::Inprogress : TTenantInitState::Done;
         Self->PersistInitState(db);

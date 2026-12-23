@@ -285,8 +285,9 @@ struct TPartitioningFreezeEnv : TFreezeEnv {
             TVector<TShardIdx> candidates;
             TString reason;
             bool byLoad = false;
-            UNIT_ASSERT_C(table->CheckCanMergePartitions(shard->SplitSettings,
-                shard->SplitSettings.GetForceShardSplitSettings(), shardIdx, TTabletId(tabletId),
+            UNIT_ASSERT_C(table->CheckCanMergePartitions(
+                TSplitMergeSettings(shard->SplitSettingsICBControls),
+                shardIdx, TTabletId(tabletId),
                 candidates, nullptr, Runtime.GetCurrentTime(), reason, byLoad),
                 reason << "; policy: " << table->PartitionConfig().DebugString());
             return true;

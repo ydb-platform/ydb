@@ -5,6 +5,7 @@
 #include "schemeshard_pq_helpers.h"  // for PQGroupReserve
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/protos/schemeshard_database_settings.pb.h>  // for NKikimrDatabaseSettings::TDatabaseSettings
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/table_metrics_settings.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
@@ -1674,6 +1675,12 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     if (rootDomainInfo->GetStorageSpaceExhausted()) {
                         Self->ChangeSimpleCounter(COUNTER_STORAGE_SPACE_EXHAUSTED, +1);
                     }
+                    // The range loop below skips the root row on the root schemeshard.
+                    if (row.HaveValue<Schema::SubDomains::DatabaseSettings>()) {
+                        NKikimrDatabaseSettings::TDatabaseSettings databaseSettings;
+                        Y_ABORT_UNLESS(ParseFromStringNoSizeLimit(databaseSettings, row.GetValue<Schema::SubDomains::DatabaseSettings>()));
+                        rootDomainInfo->SetDatabaseSettings(std::move(databaseSettings));
+                    }
                 }
 
                 rootDomainInfo->InitializeAsGlobal(Self->CreateRootProcessingParams(ctx));
@@ -1764,6 +1771,17 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                             NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelUnspecified
                         )
                     );
+
+                    if (rowset.HaveValue<Schema::SubDomains::DatabaseSettings>()) {
+                        NKikimrDatabaseSettings::TDatabaseSettings databaseSettings;
+                        Y_ABORT_UNLESS(ParseFromStringNoSizeLimit(databaseSettings, rowset.GetValue<Schema::SubDomains::DatabaseSettings>()));
+                        if (pathId != Self->RootPathId()) {
+                            // Split/merge settings are stored only on the main
+                            // subdomain (RootPathId); stale bytes here are stripped on load.
+                            databaseSettings.ClearSplitMergeSettings();
+                        }
+                        domainInfo->SetDatabaseSettings(std::move(databaseSettings));
+                    }
                 }
 
                 if (!rowset.Next())
@@ -1845,6 +1863,10 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         );
                     }
 
+                    // The sidecar never rides the alter row; ActualizeAlterData()
+                    // carries the live value onto the alter before the wholesale
+                    // replace at commit.
+
                     subdomainInfo->SetAlter(alter);
 
                     if (!rowset.Next())
@@ -1852,9 +1874,20 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 }
             }
 
+            // All subdomains are loaded: derive the effective split/merge settings.
+            Self->RecomputeSplitMergeSettings();
+
             // Set ResourcesDomainId for older subdomains & check validity
             for (auto [id, subDomain] : Self->SubDomains) {
                 auto alter = subDomain->GetAlter();
+
+                if (id != Self->RootPathId()) {
+                    // Only the main subdomain (RootPathId) may hold split-merge settings.
+                    Y_DEBUG_ABORT_UNLESS(
+                        !subDomain->GetDatabaseSettings().HasSplitMergeSettings(),
+                        "Non-root subdomain holds split-merge settings after load, pathId: %s",
+                        ToString(id).c_str());
+                }
 
                 if (!subDomain->GetResourcesDomainId() && (!alter || !alter->GetResourcesDomainId())) {
                     if (Self->IsDomainSchemeShard) {

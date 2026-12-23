@@ -577,4 +577,6 @@ message TFeatureFlags {
     optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
     // Enable periodic storage usage reports from KeyValue tablets to SchemeShard for disk quota accounting.
     optional bool EnablePeriodicKeyValueStats = 442 [default = false];
+    // Enables per-database settings stored in schemeshard.
+    optional bool EnableDatabaseLevelSettings = 443 [default = false];
 }

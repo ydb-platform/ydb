@@ -1,10 +1,15 @@
 #include "schemeshard_impl.h"
+
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/message.h>
 #include "schemeshard__operation_common.h"
 
 #include <ydb/core/base/mon_auth.h>
 #include <ydb/core/tx/schemeshard/schemeshard__monitoring.h_serialized.h>  // for enum ESweepAlert support methods
+#include <ydb/core/protos/schemeshard_database_settings.pb.h>  // for NKikimrDatabaseSettings::TDatabaseSettings
 
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/tx/datashard/range_ops.h>
 #include <ydb/core/tx/schemeshard/index/index_build_info.h>
@@ -13,7 +18,9 @@
 #include <library/cpp/html/pcdata/pcdata.h>
 #include <library/cpp/protobuf/json/proto2json.h>
 
+#include <algorithm>
 #include <util/string/cast.h>
+#include <util/string/strip.h>
 
 #include <format>
 
@@ -137,10 +144,16 @@ struct TCgi {
     static const TParam StoragePool;
     static const TParam ConfirmSamePool;
 
+    // Settings page tabs (selected via the Page param): DatabaseSettings
+    // (effective settings + override editor), BaseSettings (ICB/config/
+    // feature flags), SubDomainsSettings (direct subdomains).
     struct TPages {
         static constexpr TStringBuf MainPage = "Main";
         static constexpr TStringBuf AdminPage = "Admin";
         static constexpr TStringBuf AdminRequest = "AdminRequest";
+        static constexpr TStringBuf DatabaseSettings = "DatabaseSettings";
+        static constexpr TStringBuf BaseSettings = "BaseSettings";
+        static constexpr TStringBuf SubDomainsSettings = "SubDomainsSettings";
         static constexpr TStringBuf TransactionList = "TxList";
         static constexpr TStringBuf TransactionInfo = "TxInfo";
         static constexpr TStringBuf PathInfo = "PathInfo";
@@ -150,6 +163,7 @@ struct TCgi {
     };
 
     struct TActions {
+        static constexpr TStringBuf ChangeDatabaseSettings = "ChangeDatabaseSettings";
         static constexpr TStringBuf SplitOneToOne = "SplitOneToOne";
         static constexpr TStringBuf ForceDropUnsafe = "ForceDropUnsafe";
         static constexpr TStringBuf TablePartitionsFormatSwitch = "TablePartitionsFormatSwitch";
@@ -191,6 +205,9 @@ namespace {
 
 bool IsSchemeShardDevUiMonitoringPage(TStringBuf page) {
     return page == TCgi::TPages::MainPage
+        || page == TCgi::TPages::DatabaseSettings
+        || page == TCgi::TPages::BaseSettings
+        || page == TCgi::TPages::SubDomainsSettings
         || page == TCgi::TPages::TransactionList
         || page == TCgi::TPages::TransactionInfo
         || page == TCgi::TPages::PathInfo
@@ -727,6 +744,21 @@ public:
             OutputAdminPage(Answer);
             OutputTablePartitionsFormatSweepSection(Answer);
         }
+        else if (page == TCgi::TPages::DatabaseSettings)
+        {
+            OutputSettingsTabs(Answer, page);
+            OutputDatabaseSettingsPage(Answer);
+        }
+        else if (page == TCgi::TPages::BaseSettings)
+        {
+            OutputSettingsTabs(Answer, page);
+            OutputBaseSettingsPage(Answer);
+        }
+        else if (page == TCgi::TPages::SubDomainsSettings)
+        {
+            OutputSettingsTabs(Answer, page);
+            OutputSubDomainsSettingsPage(Answer);
+        }
         else if (page == TCgi::TPages::BuildIndexInfo)
         {
             auto id = TIndexBuildId(FromStringWithDefault<ui64>(cgi.Get(TCgi::BuildIndexId), ui64(InvalidIndexBuildId)));
@@ -1222,6 +1254,438 @@ private:
         }
     }
 
+    // Renders one ICB control row with its value's source label
+    // (CONFIG/ICB/CODE); a non-default value is highlighted.
+    void OutputControlRow(
+        TStringStream& str,
+        const TStringBuf name,
+        const TControlWrapper& control,
+        const google::protobuf::Message* configSection = nullptr
+    ) const {
+        const auto* configField = configSection
+            ? configSection->GetDescriptor()->FindFieldByName(name)
+            : nullptr;
+        const auto source = Self->ResolveBaseControlSource(control, configSection, configField);
+        HTML(str) {
+            TABLER() {
+                TABLED() { str << name; }
+                if (!control.IsDefault()) {
+                    TABLED() { str << "<b><font color='red'>" << i64(control) << "</font></b>"; }
+                } else {
+                    TABLED() { str << i64(control); }
+                }
+                TABLED() { str << control.GetDefault(); }
+                TABLED() { str << ToString(source); }
+            }
+            str << "\n";
+        }
+    }
+
+    void OutputControlSection(
+        TStringStream& str,
+        const TStringBuf title,
+        const TVector<std::pair<TStringBuf, TControlWrapper*>>& controls,
+        const google::protobuf::Message* configSection = nullptr
+    ) const {
+        HTML(str) {
+            TAG(TH3) { str << title; }
+            TABLE_SORTABLE_CLASS("table") {
+                TABLEHEAD() {
+                    TABLER() {
+                        TABLEH() { str << "Control"; }
+                        TABLEH() { str << "Current value"; }
+                        TABLEH() { str << "Default"; }
+                        TABLEH() { str << "Source"; }
+                    }
+                    str << "\n";
+                }
+                for (const auto& [name, control] : controls) {
+                    OutputControlRow(str, name, *control, configSection);
+                }
+            }
+        }
+    }
+
+    // Shared tab navigation of the settings pages.
+    void OutputSettingsTabs(TStringStream& str, TStringBuf activePage) const {
+        const TStringBuf appPath = TabletDevUiAppPath();
+        const auto tabUrl = [&](TStringBuf page) {
+            return TStringBuilder() << appPath
+                << "?" << TCgi::TabletID.AsCgiParam(Self->TabletID())
+                << "&" << TCgi::Page.AsCgiParam(page);
+        };
+        const auto tab = [&](TStringBuf page, TStringBuf label) {
+            str << "<li role='presentation' class='" << (page == activePage ? "active" : "") << "'>"
+                << "<a href='" << tabUrl(page) << "'>" << label << "</a></li>";
+        };
+        HTML(str) {
+            TAG(TH3) { str << "Settings:"; }
+            str << "<ul class='nav nav-tabs'>";
+            tab(TCgi::TPages::DatabaseSettings, "Database settings");
+            tab(TCgi::TPages::BaseSettings, "Base settings");
+            if (!Self->IsDomainSchemeShard) {
+                tab(TCgi::TPages::SubDomainsSettings, "Subdomains settings");
+            }
+            str << "</ul>";
+            str << "<br/>";
+        }
+    }
+
+    // Feature flags as seen by this schemeshard, rendered from the shared
+    // registry: the config field name, the member value and the discipline.
+    void OutputFeatureFlagsSection(TStringStream& str) const {
+        HTML(str) {
+            TAG(TH3) { str << "Feature flags:"; }
+            str << "<p>As seen by this schemeshard. Live flags are refreshed on every "
+                   "config delivery (a reload suffices); boot-only flags are baked at "
+                   "tablet start and marked restart required.</p>";
+            TABLE_SORTABLE_CLASS("table") {
+                TABLEHEAD() {
+                    TABLER() {
+                        TABLEH() { str << "Flag"; }
+                        TABLEH() { str << "Value"; }
+                        TABLEH() { str << "Discipline"; }
+                    }
+                    str << "\n";
+                }
+                for (const auto& desc : FeatureFlagRegistry) {
+                    TABLER() {
+                        TABLED() { str << desc.ConfigName; }
+                        TABLED() { str << (Self->*desc.Member ? 1 : 0); }
+                        TABLED() {
+                            if (desc.BootOnly) {
+                                str << "Boot-only (restart required)";
+                            } else {
+                                str << "Live (config reload)";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // BaseSettings tab: base values before any database-level overrides —
+    // node-level ICB controls, config values and feature flags.
+    void OutputBaseSettingsPage(TStringStream& str) const {
+        HTML(str) {
+            TAG(TH3) { str << "Base settings (before database-level overrides):"; }
+
+            OutputControlSection(str, "ICB controls: SchemeShard", {
+                {"AllowConditionalEraseOperations", &Self->AllowConditionalEraseOperations},
+                {"AllowServerlessStorageBilling", &Self->AllowServerlessStorageBilling},
+                {"DisablePublicationsOfDropping", &Self->DisablePublicationsOfDropping},
+                {"FillAllocatePQ", &Self->FillAllocatePQ},
+                {"TolerateOrphanedPaths", &Self->TolerateOrphanedPaths},
+                {"AllowDataColumnForIndexTable", &Self->AllowDataColumnForIndexTable},
+            }, &Self->LastConfigView.GetSchemeShardControls());
+
+            // MaxCommitRedoMB's config field lives in TabletControls, not
+            // SchemeShardControls — hence a separate section with the right join
+            OutputControlSection(str, "ICB controls: Tablet", {
+                {"MaxCommitRedoMB", &Self->MaxCommitRedoMB},
+            }, &Self->LastConfigView.GetTabletControls());
+
+            OutputControlSection(str, "ICB controls: Split/merge", {
+                {"SplitMergePartCountLimit", &Self->SplitSettingsICBControls.SplitMergePartCountLimit},
+                {"FastSplitSizeThreshold", &Self->SplitSettingsICBControls.FastSplitSizeThreshold},
+                {"FastSplitRowCountThreshold", &Self->SplitSettingsICBControls.FastSplitRowCountThreshold},
+                {"FastSplitCpuPercentageThreshold", &Self->SplitSettingsICBControls.FastSplitCpuPercentageThreshold},
+                {"SplitByLoadEnabled", &Self->SplitSettingsICBControls.SplitByLoadEnabled},
+                {"SplitByLoadMaxShardsDefault", &Self->SplitSettingsICBControls.SplitByLoadMaxShardsDefault},
+                {"MergeByLoadMinUptimeSec", &Self->SplitSettingsICBControls.MergeByLoadMinUptimeSec},
+                {"MergeByLoadMinLowLoadDurationSec", &Self->SplitSettingsICBControls.MergeByLoadMinLowLoadDurationSec},
+                {"ForceShardSplitDataSize", &Self->SplitSettingsICBControls.ForceShardSplitDataSize},
+                {"DisableForceShardSplit", &Self->SplitSettingsICBControls.DisableForceShardSplit},
+                {"EnableSplitMergeFairScheduling", &Self->SplitSettingsICBControls.EnableSplitMergeFairScheduling},
+                {"MergeBySizeEnabled", &Self->SplitSettingsICBControls.MergeBySizeEnabled},
+                {"MaxShardsToMerge", &Self->SplitSettingsICBControls.MaxShardsToMerge},
+                {"SplitMergeInFlightLimit", &Self->SplitSettingsICBControls.SplitMergeInFlightLimit},
+            }, &Self->LastConfigView.GetSchemeShardControls());
+
+            OutputControlSection(str, "ICB controls: Backup/S3", {
+                {"EnableAsyncReplicationExport", &Self->BackupSettings.S3Settings.EnableAsyncReplicationExport},
+                {"EnableAsyncReplicationImport", &Self->BackupSettings.S3Settings.EnableAsyncReplicationImport},
+                {"EnableTransferExport", &Self->BackupSettings.S3Settings.EnableTransferExport},
+                {"EnableTransferImport", &Self->BackupSettings.S3Settings.EnableTransferImport},
+                {"EnableExternalDataSourceExport", &Self->BackupSettings.S3Settings.EnableExternalDataSourceExport},
+                {"EnableExternalDataSourceImport", &Self->BackupSettings.S3Settings.EnableExternalDataSourceImport},
+                {"EnableExternalTableExport", &Self->BackupSettings.S3Settings.EnableExternalTableExport},
+                {"EnableExternalTableImport", &Self->BackupSettings.S3Settings.EnableExternalTableImport},
+                {"EnableSysViewPermissionsExport", &Self->BackupSettings.S3Settings.EnableSysViewPermissionsExport},
+                {"EnableSysViewPermissionsImport", &Self->BackupSettings.S3Settings.EnableSysViewPermissionsImport},
+            }, &Self->LastConfigView.GetS3Controls());
+
+            OutputControlSection(str, "ICB controls: Incremental restore", {
+                {"MaxIncrementalRestoreTablesInFlight", &Self->IncrementalRestoreSettings.MaxIncrementalRestoreTablesInFlight},
+                {"MaxIncrementalRestoreOverallDurationSeconds", &Self->IncrementalRestoreSettings.MaxIncrementalRestoreOverallDurationSeconds},
+                {"MaxIncrementalRestoreStageDurationSeconds", &Self->IncrementalRestoreSettings.MaxIncrementalRestoreStageDurationSeconds},
+            }, &Self->LastConfigView.GetSchemeShardControls());
+
+            OutputFeatureFlagsSection(str);
+
+            TAG(TH3) { str << "Config-derived values:"; }
+            str << "<p>Console config (SchemeShardConfig section) as last delivered to this "
+                   "node. Set values are config-sourced: CONFIG_DATABASE for a dedicated "
+                   "database (it owns its nodes, so the delivered config is its own); "
+                   "serverless databases run on the shared database's nodes and see its "
+                   "config, so a database-scoped redefinition is not applicable there "
+                   "(marked n/a). Unset values fall back to the compiled-in defaults "
+                   "(CODE).</p>";
+            TABLE_SORTABLE_CLASS("table") {
+                TABLEHEAD() {
+                    TABLER() {
+                        TABLEH() { str << "Setting"; }
+                        TABLEH() { str << "Value"; }
+                        TABLEH() { str << "Source"; }
+                    }
+                    str << "\n";
+                }
+                const auto& schemeShardConfig = Self->LastConfigView.GetSchemeShardConfig();
+                const auto* configDescriptor = schemeShardConfig.GetDescriptor();
+                const auto* configReflection = schemeShardConfig.GetReflection();
+                // the main database of the root schemeshard is never
+                // serverless; on a tenant schemeshard the only subdomain is
+                // serverless iff its resources come from a foreign domain
+                const auto mainSubDomain = Self->SubDomains.FindPtr(Self->RootPathId());
+                const bool serverless = mainSubDomain && Self->IsServerlessDomain(*mainSubDomain);
+                for (int i = 0; i < configDescriptor->field_count(); ++i) {
+                    const auto* field = configDescriptor->field(i);
+                    if (field->is_repeated()
+                        || field->cpp_type() == google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE) {
+                        continue; // composite sections: skip
+                    }
+                    if (!configReflection->HasField(schemeShardConfig, field)) {
+                        continue; // unset: compiled-in default in force
+                    }
+                    TString value;
+                    switch (field->cpp_type()) {
+                        case google::protobuf::FieldDescriptor::CPPTYPE_BOOL:
+                            value = ToString(configReflection->GetBool(schemeShardConfig, field) ? 1 : 0);
+                            break;
+                        case google::protobuf::FieldDescriptor::CPPTYPE_STRING:
+                            // never render raw strings into HTML
+                            value = EncodeHtmlPcdata(configReflection->GetString(schemeShardConfig, field));
+                            break;
+                        case google::protobuf::FieldDescriptor::CPPTYPE_UINT64:
+                            value = ToString(configReflection->GetUInt64(schemeShardConfig, field));
+                            break;
+                        case google::protobuf::FieldDescriptor::CPPTYPE_INT64:
+                            value = ToString(configReflection->GetInt64(schemeShardConfig, field));
+                            break;
+                        case google::protobuf::FieldDescriptor::CPPTYPE_UINT32:
+                            value = ToString(configReflection->GetUInt32(schemeShardConfig, field));
+                            break;
+                        case google::protobuf::FieldDescriptor::CPPTYPE_INT32:
+                            value = ToString(configReflection->GetInt32(schemeShardConfig, field));
+                            break;
+                        default:
+                            continue; // not a rendered scalar kind
+                    }
+                    TABLER() {
+                        TABLED() { str << field->name(); }
+                        TABLED() { str << value; }
+                        TABLED() {
+                            if (serverless) {
+                                // The config belongs to the shared database's
+                                // nodes; a database-scoped redefinition is not
+                                // applicable.
+                                str << ToString(ESplitMergeSettingSource::CONFIG) << " ("
+                                    << ToString(ESplitMergeSettingSource::CONFIG_DATABASE) << ": n/a)";
+                            } else {
+                                str << ToString(ESplitMergeSettingSource::CONFIG_DATABASE);
+                            }
+                        }
+                    }
+                    str << "\n";
+                }
+            }
+
+            TAG(TH3) { str << "Feature flags (as seen by schemeshard):"; }
+            TABLE_SORTABLE_CLASS("table") {
+                TABLEHEAD() {
+                    TABLER() {
+                        TABLEH() { str << "Flag"; }
+                        TABLEH() { str << "Value"; }
+                    }
+                    str << "\n";
+                }
+                TABLER() {
+                    TABLED() { str << "EnableDatabaseLevelSettings"; }
+                    TABLED() { str << AppData()->FeatureFlags.GetEnableDatabaseLevelSettings(); }
+                }
+                str << "\n";
+            }
+        }
+    }
+
+    // Split/merge editor of the main subdomain: stored overrides, base and
+    // effective values with source labels, and a POST form to
+    // ChangeDatabaseSettings (empty field = clear the override).
+    // Reflection-driven: a new knob in TSplitMergeSettings appears without
+    // per-field code.
+    void OutputDatabaseSettingsEditor(
+        TStringStream& str,
+        const TSubDomainInfo::TPtr& subDomainInfo
+    ) const {
+        const TStringBuf appPath = TabletDevUiAppPath();
+        const auto& stored = subDomainInfo->GetDatabaseSettings().GetSplitMergeSettings();
+        const auto base = Self->BuildBaseSplitMergeSettings();
+        // one fresh resolution for both value and provenance, so the row
+        // never mixes the recompute-cached snapshot with live labels
+        TSplitMergeSettings effective;
+        const auto sources = [&] {
+            std::array<TSchemeShard::TSplitMergeProvenance, SplitMergeSettingsOverridableCount> sources;
+            Self->ResolveSplitMergeSettings(effective, &sources);
+            return sources;
+        }();
+
+        const auto* descriptor = NKikimrDatabaseSettings::TSplitMergeSettings::descriptor();
+        const auto* storedReflection = stored.GetReflection();
+
+        const auto formatValue = [](
+            const google::protobuf::Message& message,
+            const google::protobuf::FieldDescriptor* field
+        ) {
+            const auto* reflection = message.GetReflection();
+            if (field->cpp_type() == google::protobuf::FieldDescriptor::CPPTYPE_BOOL) {
+                return ToString(reflection->GetBool(message, field) ? 1 : 0);
+            }
+            return ToString(reflection->GetInt64(message, field));
+        };
+
+        // Format a resolved plain-value struct member by proto knob order
+        // (pinned by the mirror-mapping UT)
+        const auto formatEffective = [&effective](int fieldIndex) {
+            switch (ESplitMergeSetting(fieldIndex)) {
+                case ESplitMergeSetting::SplitByLoadEnabled:
+                    return ToString(effective.SplitByLoadEnabled ? 1 : 0);
+                case ESplitMergeSetting::MergeBySizeEnabled:
+                    return ToString(effective.MergeBySizeEnabled ? 1 : 0);
+                case ESplitMergeSetting::MergeByLoadMinUptimeSec:
+                    return ToString(effective.MergeByLoadMinUptimeSec);
+                case ESplitMergeSetting::MergeByLoadMinLowLoadDurationSec:
+                    return ToString(effective.MergeByLoadMinLowLoadDurationSec);
+                case ESplitMergeSetting::MaxShardsToMerge:
+                    return ToString(effective.MaxShardsToMerge);
+            }
+            return TString();
+        };
+
+        HTML(str) {
+            TAG(TH4) { str << "Split/merge settings:"; }
+            if (!AppData()->FeatureFlags.GetEnableDatabaseLevelSettings()
+                && subDomainInfo->GetDatabaseSettings().HasSplitMergeSettings()) {
+                str << "<p class='text-warning'>The EnableDatabaseLevelSettings feature flag is off:"
+                       " stored overrides are kept but not applied — effective values come from"
+                       " the node-level settings.</p>";
+            }
+            if (Self->IsServerlessDomain(subDomainInfo)) {
+                str << "<p class='text-muted'>This is a serverless database: it is served by the "
+                       "shared database's nodes, so a config redefinition is not applicable "
+                       "here (CONFIG_DATABASE: n/a).</p>";
+            }
+            str << "<p class='text-muted'>An empty field clears the override (inherit); fields "
+                   "not included in the request are left unchanged. An override equal to the "
+                   "base value changes nothing (clearing it is cosmetic). The node-level kill "
+                   "switches force the gates off but do not clamp the hysteresis timers.</p>";
+            str << "<form method='POST' action='" << appPath << "'>"
+                << TCgi::TabletID.AsHiddenInput(Self->TabletID())
+                << TCgi::Page.AsHiddenInput(TCgi::TPages::DatabaseSettings)
+                << TCgi::Action.AsHiddenInput(TCgi::TActions::ChangeDatabaseSettings);
+            TABLE_SORTABLE_CLASS("table") {
+                TABLEHEAD() {
+                    TABLER() {
+                        TABLEH() { str << "Field"; }
+                        TABLEH() { str << "Stored value (empty = inherit)"; }
+                        TABLEH() { str << "Base value"; }
+                        TABLEH() { str << "Base source"; }
+                        TABLEH() { str << "Effective value"; }
+                        TABLEH() { str << "Effective source"; }
+                    }
+                }
+                for (int i = 0; i < descriptor->field_count(); ++i) {
+                    const auto* field = descriptor->field(i);
+                    // Knob order mirrors ESplitMergeSetting; guard against
+                    // fields not yet in the mapping (pinned by the mirror-mapping UT).
+                    Y_DEBUG_ABORT_UNLESS(
+                        field->number() >= 1 && size_t(field->number() - 1) < sources.size(),
+                        "TSplitMergeSettings field %d is outside the provenance array",
+                        field->number()
+                    );
+                    const auto& provenance = sources[std::clamp<int>(field->number() - 1, 0, int(sources.size()) - 1)];
+                    const bool hasStored = storedReflection->HasField(stored, field);
+                    const auto storedValue = hasStored
+                        ? formatValue(stored, field)
+                        : TString();
+                    TABLER() {
+                        TABLED() { str << field->name(); }
+                        TABLED() { str << "<input type='text' name='" << field->name() << "' value='" << storedValue << "'/>"; }
+                        TABLED() { str << formatValue(base, field); }
+                        TABLED() { str << ToString(provenance.Base); }
+                        TABLED() { str << formatEffective(field->number() - 1); }
+                        TABLED() { str << ToString(provenance.Effective); }
+                    }
+                }
+                str << "\n";
+            }
+            str << SubmitButton("Change") << "</form>";
+        }
+    }
+
+    // DatabaseSettings tab: effective settings of the main subdomain.
+    void OutputDatabaseSettingsPage(TStringStream& str) const {
+        HTML(str) {
+            TAG(TH3) { str << "Database settings (effective values driving the runtime):"; }
+            str << "<p>Effective settings of the database served by this schemeshard: "
+                   "database-level overrides take precedence; unset fields inherit the base values "
+                   "(see the Base settings tab).</p>";
+
+            auto subDomainInfo = Self->SubDomains.FindPtr(Self->RootPathId());
+            if (!subDomainInfo) {
+                str << "<p>Main subdomain not found</p>";
+                return;
+            }
+
+            OutputDatabaseSettingsEditor(str, *subDomainInfo);
+        }
+    }
+
+    // SubDomainsSettings tab: subdomains served directly by this schemeshard.
+    // Extsubdomains are not listed (owned by their own schemeshard); pure
+    // subdomains have no split/merge settings of their own.
+    void OutputSubDomainsSettingsPage(TStringStream& str) const {
+        HTML(str) {
+            TAG(TH3) { str << "Subdomains settings:"; }
+
+            TABLE_SORTABLE_CLASS("table") {
+                TABLEHEAD() {
+                    TABLER() {
+                        TABLEH() { str << "Subdomain"; }
+                        TABLEH() { str << "PathId"; }
+                    }
+                }
+                for (const auto& [pathId, subDomainInfo] : Self->SubDomains) {
+                    if (pathId == Self->RootPathId()) {
+                        continue; // the main subdomain has its own DatabaseSettings tab
+                    }
+                    if (subDomainInfo->GetTenantSchemeShardID()) {
+                        continue; // served by its own schemeshard, not this one
+                    }
+                    const auto pathIt = Self->PathsById.find(pathId);
+                    const TString pathString = (pathIt != Self->PathsById.end())
+                        ? TPath::Init(pathId, Self).PathString()
+                        : TStringBuilder() << pathId;
+                    TABLER() {
+                        TABLED() { str << pathString; }
+                        TABLED() { str << pathId; }
+                    }
+                }
+                str << "\n";
+            }
+        }
+    }
+
     void OutputMainPage(TStringStream& str) const {
         HTML(str) {
             TAG(TH3) {str << "SchemeShard main page:";}
@@ -1233,6 +1697,16 @@ private:
                     << TCgi::TabletID.AsCgiParam(Self->TabletID())
                     << "&" << TCgi::Page.AsCgiParam(TCgi::TPages::AdminPage)
                     << "'> Administration settings </a>";
+                str << "</legend>";
+            }
+
+            {
+                const TStringBuf appPath = TabletDevUiAppPath();
+                str << "<legend>";
+                str << "<a href='" << appPath << "?"
+                    << TCgi::TabletID.AsCgiParam(Self->TabletID())
+                    << "&" << TCgi::Page.AsCgiParam(TCgi::TPages::DatabaseSettings)
+                    << "'> Settings </a>";
                 str << "</legend>";
             }
 
@@ -2231,6 +2705,108 @@ private:
             } else {
                 params = request.Cgi();
             }
+        }
+
+        if (action == TCgi::TActions::ChangeDatabaseSettings) {
+            if (!AppData()->FeatureFlags.GetEnableDatabaseLevelSettings()) {
+                SendBadRequest("EnableDatabaseLevelSettings feature flag is off", ctx);
+                return;
+            }
+
+            // Serves the main subdomain only: the others have no
+            // split/merge settings of their own.
+            const TPathId pathId = Self->RootPathId();
+            auto subDomainInfo = Self->SubDomains.FindPtr(pathId);
+            if (!subDomainInfo) {
+                SendBadRequest("Main subdomain not found", ctx);
+                return;
+            }
+            NKikimrDatabaseSettings::TDatabaseSettings newSettings;
+            const auto& oldSettings = (*subDomainInfo)->GetDatabaseSettings();
+            auto& splitMerge = *newSettings.MutableSplitMergeSettings();
+            // PATCH semantics: the request carries only the fields it
+            // touches; the rest of the stored state is kept as is
+            splitMerge.CopyFrom(oldSettings.GetSplitMergeSettings());
+            const auto* descriptor = NKikimrDatabaseSettings::TSplitMergeSettings::descriptor();
+            auto* reflection = splitMerge.GetReflection();
+            // Admissible ranges — must match the TSplitMergeICBControls
+            // constructor bounds; the mirror-mapping UT pins the field set.
+            const std::pair<TStringBuf, std::pair<i64, i64>> ranges[] = {
+                {"SplitByLoadEnabled", {0, 1}},
+                {"MergeBySizeEnabled", {0, 1}},
+                {"MergeByLoadMinUptimeSec", {0, 4ll * 1000 * 1000 * 1000}},
+                {"MergeByLoadMinLowLoadDurationSec", {0, 4ll * 1000 * 1000 * 1000}},
+                {"MaxShardsToMerge", {2, 100000}},
+            };
+            // Tri-state parse of each field: absent = keep the stored value,
+            // empty = inherit (clear the override), unparsable/negative/
+            // out-of-range = error, else = override. Only bool and int64 are
+            // admissible: a future uint/enum/string member must be decided
+            // here, not coerced through SetInt64.
+            for (int i = 0; i < descriptor->field_count(); ++i) {
+                if (params.NumOfValues(descriptor->field(i)->name()) > 1) {
+                    SendBadRequest(TStringBuilder() << "Duplicate field: " << descriptor->field(i)->name(), ctx);
+                    return;
+                }
+            }
+            for (int i = 0; i < descriptor->field_count(); ++i) {
+                const auto* field = descriptor->field(i);
+                if (params.NumOfValues(field->name()) == 0) {
+                    continue; // absent from the request: unchanged
+                }
+                const TString raw = StripString(params.Get(field->name()));
+                if (raw.empty()) {
+                    reflection->ClearField(&splitMerge, field);
+                    continue;
+                }
+                i64 value = 0;
+                if (field->cpp_type() == google::protobuf::FieldDescriptor::CPPTYPE_BOOL) {
+                    if (raw == "0" || raw == "false") {
+                        value = 0;
+                    } else if (raw == "1" || raw == "true") {
+                        value = 1;
+                    } else {
+                        SendBadRequest("Invalid field value (booleans: 0/1/true/false, integers: within range; empty = inherit)", ctx);
+                        return;
+                    }
+                    reflection->SetBool(&splitMerge, field, value != 0);
+                    continue;
+                }
+                if (field->type() != google::protobuf::FieldDescriptor::TYPE_INT64) {
+                    SendBadRequest(TStringBuilder() << "Field has an unsupported type: " << field->name(), ctx);
+                    return;
+                }
+                if (!TryFromString(raw, value) || value < 0) {
+                    SendBadRequest("Invalid field value (booleans: 0/1/true/false, integers: within range; empty = inherit)", ctx);
+                    return;
+                }
+                const auto* range = std::find_if(
+                    std::begin(ranges), std::end(ranges),
+                    [&](const auto& entry) { return entry.first == field->name(); });
+                if (!range || value < range->second.first || value > range->second.second) {
+                    SendBadRequest(TStringBuilder() << "Field value out of range: " << field->name(), ctx);
+                    return;
+                }
+                reflection->SetInt64(&splitMerge, field, value);
+            }
+
+            YDB_LOG_NOTICE_CTX(ctx, "ChangeDatabaseSettings",
+                {"pathId", pathId},
+                {"oldValue", oldSettings.ShortUtf8DebugString()},
+                {"newValue", newSettings.ShortUtf8DebugString()},
+            );
+            (*subDomainInfo)->SetDatabaseSettings(std::move(newSettings));
+            Self->PersistSubDomainDatabaseSettings(db, pathId, **subDomainInfo);
+            Self->RecomputeSplitMergeSettings();
+
+            const TStringBuf appPath = TabletDevUiAppPath();
+            SendRedirect(
+                TStringBuilder() << appPath
+                    << "?" << TCgi::TabletID.AsCgiParam(Self->TabletID())
+                    << "&" << TCgi::Page.AsCgiParam(TCgi::TPages::DatabaseSettings),
+                ctx
+            );
+            return;
         }
 
         if (action == TCgi::TActions::SplitOneToOne) {

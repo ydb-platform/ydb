@@ -1,0 +1,34 @@
+package NKikimrDatabaseSettings;
+
+import "ydb/core/protos/config.proto";
+import "ydb/core/protos/schemeshard_config.proto";
+
+// Per-database split/merge knobs. Unset fields inherit the node-level ICB value.
+message TSplitMergeSettings {
+    optional bool SplitByLoadEnabled = 1;
+    optional bool MergeBySizeEnabled = 2;
+    optional int64 MergeByLoadMinUptimeSec = 3;
+    optional int64 MergeByLoadMinLowLoadDurationSec = 4;
+    // The bound on how many shards a single merge action may combine.
+    optional int64 MaxShardsToMerge = 5;
+}
+
+// Per-database settings. Two instances exist: the stored one persisted in
+// schemeshard's local DB (SubDomains row; the only disk writer is the
+// ChangeDatabaseSettings monitoring action, which fills SplitMergeSettings
+// only) and the in-memory config view (TSchemeShard::LastConfigView) with
+// the console-config sections last delivered to this node, used for
+// per-setting source labeling and never persisted. Unset/undelivered fields
+// inherit the base value from the underlying source: the node-level ICB
+// control, the config value, or the compiled-in default. Unlike
+// SchemeLimits/DatabaseQuotas/AuditSettings, this is not changeable via
+// scheme operations and is not part of the subdomain description.
+message TDatabaseSettings {
+    optional TSplitMergeSettings SplitMergeSettings = 1;
+
+    // Config view (in-memory only).
+    optional NKikimrConfig.TSchemeShardConfig SchemeShardConfig = 2;
+    optional NKikimrConfig.TImmediateControlsConfig.TSchemeShardControls SchemeShardControls = 3;
+    optional NKikimrConfig.TImmediateControlsConfig.TBackupControls.TBackupToS3Controls S3Controls = 4;
+    optional NKikimrConfig.TImmediateControlsConfig.TTabletControls TabletControls = 5;
+}

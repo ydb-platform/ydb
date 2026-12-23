@@ -115,6 +115,29 @@ void FillHnswPostingTableDescription(
     NKikimrSchemeOp::TTableDescription* tableDescr
 );
 
+// Number of overridable split/merge knobs (indexes into the provenance array
+// returned by ResolveSplitMergeSettingsSources).
+static constexpr size_t SplitMergeSettingsOverridableCount = 5;
+
+// Knob order of the overridable split/merge settings.
+enum class ESplitMergeSetting : size_t {
+    SplitByLoadEnabled = 0,
+    MergeBySizeEnabled = 1,
+    MergeByLoadMinUptimeSec = 2,
+    MergeByLoadMinLowLoadDurationSec = 3,
+    MaxShardsToMerge = 4,
+};
+
+// Source of a resolved setting value: the layer it came from. The line
+// comments are the generated serialization strings.
+enum class ESplitMergeSettingSource : ui8 {
+    ICB = 0,                // ICB
+    DATABASE = 1,           // DATABASE
+    CONFIG_DATABASE = 2,    // CONFIG_DATABASE
+    CONFIG = 3,             // CONFIG
+    CODE = 4,               // CODE
+};
+
 class TSchemeShard
     : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TSchemeShard>>
     , public NTabletFlatExecutor::TTabletExecutedFlat
@@ -258,7 +281,23 @@ public:
     // Shared with NTabletFlatExecutor::TExecutor
     TControlWrapper MaxCommitRedoMB;
 
-    TSplitSettings SplitSettings;
+    TSplitMergeICBControls SplitSettingsICBControls;
+
+    // Resolved split/merge settings (node-level controls + the main subdomain's
+    // stored overrides); read via GetSplitMergeSettings, refreshed by
+    // RecomputeSplitMergeSettings.
+    TSplitMergeSettings SplitMergeSettings;
+
+    // Per-knob provenance: the base (node level) and effective (after the
+    // database override) value sources; indexes are ESplitMergeSetting.
+    struct TSplitMergeProvenance {
+        ESplitMergeSettingSource Base = ESplitMergeSettingSource::ICB;
+        ESplitMergeSettingSource Effective = ESplitMergeSettingSource::ICB;
+    };
+
+    // Console-config sections, as last delivered to this node. In-memory
+    // only; feeds the per-setting source labeling.
+    NKikimrDatabaseSettings::TDatabaseSettings LastConfigView;
 
     TBackupSettings BackupSettings;
 
@@ -473,6 +512,8 @@ public:
     bool EnableResourcePoolsOnServerless = false;
     bool EnableInitialUniqueIndex = false;
     bool EnableAddUniqueIndex = false;
+    // Boot-only: baked in OnActivateExecutor, skipped by ApplyConsoleConfigs —
+    // a config reload needs a restart.
     bool EnableOnlineAddUniqueIndex = false;
     bool EnableConsistentVectorIndexBuild = false;
     bool EnableHnswIndex = false;
@@ -482,7 +523,6 @@ public:
     bool EnableExternalDataSourcesOnServerless = false;
     bool EnableShred = false;
     bool EnableExternalSourceSchemaInference = false;
-    bool EnableMoveColumnTable = false;
     bool EnableVectorIndexTtl = false;
 
     TShardDeleter ShardDeleter;
@@ -783,6 +823,37 @@ public:
     TSubDomainInfo::TPtr ResolveDomainInfo(TPathId pathId) const;
     TSubDomainInfo::TPtr ResolveDomainInfo(TPathElement::TPtr pathEl) const;
 
+    // Resolved SplitMergeSettings; refreshed by RecomputeSplitMergeSettings.
+    const TSplitMergeSettings& GetSplitMergeSettings() const;
+
+    // Per-knob provenance, computed on demand (render-time only);
+    // indexes are ESplitMergeSetting.
+    std::array<TSplitMergeProvenance, SplitMergeSettingsOverridableCount> ResolveSplitMergeSettingsSources() const;
+
+    // Shared resolution of the split/merge settings from the node-level
+    // controls, the config view and the main subdomain's stored overrides.
+    // Provenance is filled only when requested.
+    void ResolveSplitMergeSettings(
+        TSplitMergeSettings& settings,
+        std::array<TSplitMergeProvenance, SplitMergeSettingsOverridableCount>* sources) const;
+
+    // Base-layer source label: the control value compared against the config
+    // view and the registered default. ICB wins by definition when its value
+    // differs from both; an equal value credits the layer below.
+    static ESplitMergeSettingSource ResolveBaseControlSource(
+        const TControlWrapper& control,
+        const google::protobuf::Message* configSection,
+        const google::protobuf::FieldDescriptor* configField);
+
+    // For devui settings editor. ICB/config base values of the overridable settings.
+    NKikimrDatabaseSettings::TSplitMergeSettings BuildBaseSplitMergeSettings() const;
+
+    // Resolves SplitMergeSettings from the ICB/config base values and the
+    // stored database-level overrides (main subdomain, RootPathId). Call
+    // after any change of the stored settings, the node-level controls, the
+    // console config or the EnableDatabaseLevelSettings flag.
+    void RecomputeSplitMergeSettings();
+
     TPathId GetDomainKey(TPathElement::TPtr pathEl) const;
     TPathId GetDomainKey(TPathId pathId) const;
 
@@ -1012,6 +1083,7 @@ public:
     void PersistDeleteSubDomainAlter(NIceDb::TNiceDb& db, const TPathId& pathId, const TSubDomainInfo& subDomain);
     void PersistSubDomainAuditSettings(NIceDb::TNiceDb& db, const TPathId& pathId, const TSubDomainInfo& subDomain);
     void PersistSubDomainAuditSettingsAlter(NIceDb::TNiceDb& db, const TPathId& pathId, const TSubDomainInfo& subDomain);
+    void PersistSubDomainDatabaseSettings(NIceDb::TNiceDb& db, const TPathId& pathId, const TSubDomainInfo& subDomain);
     void PersistSubDomainServerlessComputeResourcesMode(NIceDb::TNiceDb& db, const TPathId& pathId, const TSubDomainInfo& subDomain);
     void PersistSubDomainServerlessComputeResourcesModeAlter(NIceDb::TNiceDb& db, const TPathId& pathId, const TSubDomainInfo& subDomain);
     void PersistSubDomainTablesMetricsLevel(NIceDb::TNiceDb& db, const TPathId& pathId, const TSubDomainInfo& subDomain);
@@ -1273,7 +1345,7 @@ public:
 
     // --- Cross-table fair scheduler (EnableSplitMergeFairScheduling). ---
     bool IsSplitMergeFairSchedulingEnabled(bool demandTracking) const {
-        return demandTracking && ui64(SplitSettings.EnableSplitMergeFairScheduling) != 0;
+        return demandTracking && ui64(SplitMergeSettings.EnableSplitMergeFairScheduling) != 0;
     }
     // Append a table to the round-robin re-eval queue (once, guarded by QueuedForRevisit) and ensure a
     // single TEvRevisitSplitMerge is in flight.
@@ -2453,6 +2525,46 @@ public:
         virtual void DoExecute(NTabletFlatExecutor::TTransactionContext &txc, const TActorContext &ctx) = 0;
         virtual void DoComplete(const TActorContext &ctx) = 0;
     };
+};
+
+// One registry entry: the TFeatureFlags field, the native bool it feeds and
+// whether the member is boot-only (baked at boot, skipped on config delivery).
+struct TFeatureFlagBinding {
+    TStringBuf ConfigName;
+    bool TSchemeShard::*Member;
+    bool BootOnly;
+};
+
+// The single registry of the schemeshard-consumed feature flags: walked by
+// the boot bake, ApplyConsoleConfigs and the DevUI section — a flag missing
+// here is absent everywhere. Adding a flag is one line here plus the member
+// declaration.
+inline constexpr TFeatureFlagBinding FeatureFlagRegistry[] = {
+    {"EnableBackgroundCompaction", &TSchemeShard::EnableBackgroundCompaction, false},
+    {"EnableBackgroundCompactionServerless", &TSchemeShard::EnableBackgroundCompactionServerless, false},
+    {"EnableBorrowedSplitCompaction", &TSchemeShard::EnableBorrowedSplitCompaction, false},
+    {"EnableMoveIndex", &TSchemeShard::EnableMoveIndex, false},
+    {"EnableRebuildIndex", &TSchemeShard::EnableRebuildIndex, false},
+    {"EnableAlterDatabaseCreateHiveFirst", &TSchemeShard::EnableAlterDatabaseCreateHiveFirst, false},
+    {"EnableStatistics", &TSchemeShard::EnableStatistics, false},
+    {"EnableWasmCompileController", &TSchemeShard::EnableWasmCompileController, false},
+    {"EnableServerlessExclusiveDynamicNodes", &TSchemeShard::EnableServerlessExclusiveDynamicNodes, false},
+    {"EnableAddColumsWithDefaults", &TSchemeShard::EnableAddColumsWithDefaults, false},
+    {"EnableReplaceIfExistsForExternalEntities", &TSchemeShard::EnableReplaceIfExistsForExternalEntities, false},
+    {"EnableTempTables", &TSchemeShard::EnableTempTables, false},
+    {"EnableUniqConstraint", &TSchemeShard::EnableInitialUniqueIndex, false},
+    {"EnableAddUniqueIndex", &TSchemeShard::EnableAddUniqueIndex, false},
+    {"EnableOnlineAddUniqueIndex", &TSchemeShard::EnableOnlineAddUniqueIndex, true},
+    {"EnableConsistentVectorIndexBuild", &TSchemeShard::EnableConsistentVectorIndexBuild, false},
+    {"EnableHnswIndex", &TSchemeShard::EnableHnswIndex, false},
+    {"EnableFulltextIndex", &TSchemeShard::EnableFulltextIndex, false},
+    {"EnableCompactFulltextIndex", &TSchemeShard::EnableCompactFulltextIndex, false},
+    {"EnableJsonIndex", &TSchemeShard::EnableJsonIndex, false},
+    {"EnableResourcePoolsOnServerless", &TSchemeShard::EnableResourcePoolsOnServerless, false},
+    {"EnableExternalDataSourcesOnServerless", &TSchemeShard::EnableExternalDataSourcesOnServerless, false},
+    {"EnableDataErasure", &TSchemeShard::EnableShred, false},
+    {"EnableExternalSourceSchemaInference", &TSchemeShard::EnableExternalSourceSchemaInference, false},
+    {"EnableVectorIndexTtl", &TSchemeShard::EnableVectorIndexTtl, false},
 };
 
 } // namespace NSchemeShard

@@ -405,12 +405,10 @@ bool TTxPartitionHistogram::Execute(TTransactionContext& txc, const TActorContex
     ESplitReason splitReason = ESplitReason::NO_SPLIT;
     TString splitReasonMsg;
 
+    const auto& splitMergeSettings = Self->GetSplitMergeSettings();
+
     if (trySplitBySize) {
-        if (tableInfo->ShouldSplitBySize(
-            rec.GetTableStats().GetDataSize(),
-            Self->SplitSettings.GetForceShardSplitSettings(),
-            splitReasonMsg
-        )) {
+        if (tableInfo->ShouldSplitBySize(rec.GetTableStats().GetDataSize(), splitMergeSettings, splitReasonMsg)) {
             splitReason = ESplitReason::SPLIT_BY_SIZE;
         }
     }
@@ -443,7 +441,7 @@ bool TTxPartitionHistogram::Execute(TTransactionContext& txc, const TActorContex
         }
 
         if (tableInfo->CheckSplitByLoad(
-            Self->SplitSettings,
+            splitMergeSettings,
             shardIdx,
             currentCpuUsage,
             Self->GetMainTableForIndex(tableId),

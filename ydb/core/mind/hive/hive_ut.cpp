@@ -14767,7 +14767,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             return test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(test.Sender)->Get()->Html;
         };
         const TString originalLog = operationsLog();
-        for (const TString& value : {"", "bogus", "nope", "TRUE", "2"}) {
+        for (const TString& value : {"bogus", "nope", "TRUE", "2"}) {
             const auto result = test.Update({
                 {"resetAllowedMetrics", value},
                 {"MaxBootBatchSize", "23"},
@@ -14782,7 +14782,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(NJson::WriteJson(test.Read(), false), original);
         UNIT_ASSERT_VALUES_EQUAL(operationsLog(), originalLog);
 
-        for (const TString& value : {"1", "true"}) {
+        for (const TString& value : {"", "1", "true"}) {
             auto result = test.Update({{"resetAllowedMetrics", value}});
             UNIT_ASSERT_VALUES_EQUAL(result["allowedMetrics"], defaults);
             UNIT_ASSERT(!result["allowedMetricsOverridden"].GetBoolean());

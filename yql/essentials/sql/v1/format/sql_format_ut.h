@@ -521,10 +521,15 @@ Y_UNIT_TEST(KillSession) {
 
 Y_UNIT_TEST(ModuleOperations) {
     TCases cases = {
-        {"create module `/Root/app/udfs/geo` with(type='wasm') from `module_storage`.`geo/v3/geo.tar`",
-         "CREATE MODULE `/Root/app/udfs/geo` WITH (TYPE = 'wasm') FROM `module_storage`.`geo/v3/geo.tar`;\n"},
-        {"create module geo with(type='wasm') from `/Root/app/geo_package`",
-         "CREATE MODULE geo WITH (TYPE = 'wasm') FROM `/Root/app/geo_package`;\n"},
+        {"create module `/Root/app/udfs/geo` from `module_storage`.`geo/v3/geo.tar` with(TYPE='wasm')",
+         "CREATE MODULE `/Root/app/udfs/geo` FROM `module_storage`.`geo/v3/geo.tar` WITH (TYPE = 'wasm');\n"},
+        {"create module geo from `/Root/app/geo_package` with(type='wasm')",
+         "CREATE MODULE geo FROM `/Root/app/geo_package` WITH (type = 'wasm');\n"},
+        {"create module mOdUlE from MoDuLe.moDule with(TyPe='wasm',mOdUlE='value')",
+         "CREATE MODULE mOdUlE FROM MoDuLe.moDule WITH (\n\tTyPe = 'wasm',\n\tmOdUlE = 'value'\n);\n"},
+        {"create module geo from mOdUlE with(TYPE='wasm')",
+         "CREATE MODULE geo FROM mOdUlE WITH (TYPE = 'wasm');\n"},
+        {"drop module mOdUlE", "DROP MODULE mOdUlE;\n"},
         {"drop module `/Root/app/udfs/geo`", "DROP MODULE `/Root/app/udfs/geo`;\n"},
     };
 

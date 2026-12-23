@@ -354,6 +354,15 @@ Y_UNIT_TEST(Create) {
     UNIT_ASSERT_VALUES_EQUAL(Complete(engine, "CREATE "), expected);
 }
 
+Y_UNIT_TEST(CreateModule) {
+    auto engine = MakeSqlCompletionEngineUT();
+    const TVector<TCandidate> from = {{.Kind = Keyword, .Content = "FROM"}};
+    const TVector<TCandidate> with = {{.Kind = Keyword, .Content = "WITH()", .CursorShift = 1}};
+    UNIT_ASSERT_VALUES_EQUAL(Complete(engine, "CREATE MODULE geo "), from);
+    UNIT_ASSERT_VALUES_EQUAL(Complete(engine, "CREATE MODULE geo FROM packages "), with);
+    UNIT_ASSERT_VALUES_EQUAL(Complete(engine, "CREATE MODULE geo FROM storage.`geo.tar` "), with);
+}
+
 Y_UNIT_TEST(CreateTable) {
     auto engine = MakeSqlCompletionEngineUT();
     {

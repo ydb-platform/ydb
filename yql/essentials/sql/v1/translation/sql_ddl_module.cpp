@@ -5,6 +5,8 @@
 #include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
 #include <yql/essentials/utils/yql_paths.h>
 
+#include <util/string/ascii.h>
+
 namespace NSQLTranslationV1 {
 
 TMaybe<TDeferredAtom> TModuleTranslation::ModulePath(const TRule_object_ref& ref, TObjectOperatorContext& context) {
@@ -16,6 +18,27 @@ TMaybe<TDeferredAtom> TModuleTranslation::ModulePath(const TRule_object_ref& ref
     return path;
 }
 
+bool TModuleTranslation::AddSetting(const TRule_table_settings_entry& entry, TObjectFeatureNode& features) {
+    const auto id = IdEx(entry.GetRule_an_id1(), *this);
+    const auto name = to_lower(id.Name);
+    if (name == "source_table" || name == "data_source" || name == "object_key") {
+        Ctx_.Error(id.Pos) << "Module source must be specified in FROM";
+        return false;
+    }
+
+    auto [feature, inserted] = features.AddFeature(name, id.Pos);
+    if (!inserted) {
+        Ctx_.Error(id.Pos) << "Duplicate CREATE MODULE setting: " << id.Name;
+        return false;
+    }
+    TDeferredAtom value;
+    if (!StoreString(entry.GetRule_table_setting_value3(), value, Ctx_, id.Name)) {
+        return false;
+    }
+    feature = value.Build();
+    return true;
+}
+
 TNodePtr TModuleTranslation::Build(const TRule_create_module_stmt& node) {
     TObjectOperatorContext context(Ctx_.Scoped);
     auto module = ModulePath(node.GetRule_object_ref3(), context);
@@ -23,34 +46,30 @@ TNodePtr TModuleTranslation::Build(const TRule_create_module_stmt& node) {
         return {};
     }
 
-    const auto& typeToken = node.GetToken8();
-    const auto typePos = Ctx_.TokenPosition(typeToken);
-    const auto type = StringContent(Ctx_, typePos, Ctx_.Token(typeToken));
-    if (!type) {
-        return {};
-    }
-    if (type->Content != "wasm" || type->PgType ||
-        (type->Type != NUdf::EDataSlot::String && type->Type != NUdf::EDataSlot::Utf8)) {
-        Ctx_.Error(typePos) << "Unsupported module type, expected 'wasm'";
-        return {};
-    }
-
-    const auto& source = node.GetRule_module_source11();
-    const auto name = IdEx(source.GetRule_id_or_type1(), *this);
-    const auto path = BuildTablePath(Ctx_.GetPrefixPath(context.ServiceId, context.Cluster), name.Name);
-    std::map<TString, TDeferredAtom> features;
-    features.emplace("type", TDeferredAtom(typePos, type->Content));
-    if (source.HasBlock2()) {
-        const auto key = IdEx(source.GetBlock2().GetRule_id_or_type2(), *this);
-        features.emplace("data_source", TDeferredAtom(name.Pos, path));
-        features.emplace("object_key", TDeferredAtom(key.Pos, key.Name));
-    } else {
-        features.emplace("source_table", TDeferredAtom(name.Pos, path));
-    }
-
     const auto pos = Ctx_.Position(node);
-    return BuildCreateObjectOperation(pos, *module, "MODULE", /*existingOk=*/false, /*replaceIfExists=*/false,
-                                      new TObjectFeatureNode(pos, features), context);
+    TObjectFeatureNodePtr features = new TObjectFeatureNode(pos);
+    const auto& source = node.GetRule_module_source5();
+    const auto name = IdEx(source.GetRule_an_id1(), *this);
+    const auto path = BuildTablePath(Ctx_.GetPrefixPath(context.ServiceId, context.Cluster), name.Name);
+    if (source.HasBlock2()) {
+        const auto key = IdEx(source.GetBlock2().GetRule_an_id2(), *this);
+        features->AddFeature("data_source", name.Pos).first = BuildQuotedAtom(name.Pos, path);
+        features->AddFeature("object_key", key.Pos).first = BuildQuotedAtom(key.Pos, key.Name);
+    } else {
+        features->AddFeature("source_table", name.Pos).first = BuildQuotedAtom(name.Pos, path);
+    }
+
+    const auto& settings = node.GetRule_with_table_settings6();
+    if (!AddSetting(settings.GetRule_table_settings_entry3(), *features)) {
+        return {};
+    }
+    for (const auto& block : settings.GetBlock4()) {
+        if (!AddSetting(block.GetRule_table_settings_entry2(), *features)) {
+            return {};
+        }
+    }
+
+    return BuildCreateObjectOperation(pos, *module, "MODULE", /*existingOk=*/false, /*replaceIfExists=*/false, features, context);
 }
 
 TNodePtr TModuleTranslation::Build(const TRule_drop_module_stmt& node) {

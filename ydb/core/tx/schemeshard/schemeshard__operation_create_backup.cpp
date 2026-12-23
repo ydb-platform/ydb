@@ -120,10 +120,7 @@ TMaybe<std::pair<TExportInfo::TPtr, ui32>> FindExportBackupItem(
     }
     const auto [exportId, itemIdx] = route->second;
     auto info = ss->Exports.Value(exportId, nullptr);
-    if (!info
-        || (info->Kind != TExportInfo::EKind::S3 && info->Kind != TExportInfo::EKind::FS)
-        || itemIdx >= info->Items.size())
-    {
+    if (!info || itemIdx >= info->Items.size()) {
         return Nothing();
     }
     return std::pair(std::move(info), itemIdx);
@@ -131,7 +128,8 @@ TMaybe<std::pair<TExportInfo::TPtr, ui32>> FindExportBackupItem(
 
 bool MatchesExportBackupKind(const TExportInfo& info, const NKikimrSchemeOp::TBackupTask& backup) {
     return (info.Kind == TExportInfo::EKind::S3 && backup.HasS3Settings())
-        || (info.Kind == TExportInfo::EKind::FS && backup.HasFSSettings());
+        || (info.Kind == TExportInfo::EKind::FS && backup.HasFSSettings())
+        || (info.Kind == TExportInfo::EKind::YT && backup.HasYTSettings());
 }
 
 bool PrepareExportBackup(
@@ -145,7 +143,10 @@ bool PrepareExportBackup(
     }
     const auto& [info, itemIdx] = *exportItem;
     auto& item = info->Items.at(itemIdx);
-    if (item.WaitTxId != backupTxId || !MatchesExportBackupKind(*info, backup)) {
+    if (info->Kind == TExportInfo::EKind::YT
+        || item.WaitTxId != backupTxId
+        || !MatchesExportBackupKind(*info, backup))
+    {
         return true;
     }
     if (!info->IsWorking() || item.Issue) {
@@ -403,9 +404,7 @@ struct TBackup {
 
         NIceDb::TNiceDb db(context.GetDB());
         context.SS->PersistBackupSettings(db, pathId, tx.GetBackup());
-        if (tx.GetBackup().HasS3Settings()) {
-            PersistExportBackupTxId(pathId, tx, context, db);
-        }
+        PersistExportBackupTxId(pathId, tx, context, db);
     }
 
     static void PersistTableTask(const TPathId& pathId, const TTxTransaction& tx, TOperationContext& context) {
@@ -426,11 +425,7 @@ struct TBackup {
         NIceDb::TNiceDb& db)
     {
         const auto& backup = tx.GetBackup();
-        if (!tx.GetInternal()
-            || (!backup.GetComputeTableChecksum()
-                && !backup.HasCompression()
-                && !backup.HasEncryptionSettings()))
-        {
+        if (!tx.GetInternal()) {
             return;
         }
         // Save WaitTxId with the backup task in case SchemeShard reboots before OnModifyResult.
@@ -441,7 +436,10 @@ struct TBackup {
         }
         const auto& [info, itemIdx] = *exportItem;
         auto& item = info->Items.at(itemIdx);
-        if (item.WaitTxId != InvalidTxId) {
+        if ((!info->IsWorking() && !info->IsCancelling())
+            || item.State != TExportInfo::EState::Transferring
+            || item.WaitTxId != InvalidTxId)
+        {
             return;
         }
         item.WaitTxId = backupTxId;

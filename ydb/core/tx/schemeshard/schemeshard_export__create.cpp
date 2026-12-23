@@ -1397,7 +1397,8 @@ private:
 
         case EState::Cancellation:
             exportInfo->State = EState::Cancelled;
-            // will be switched back to Cancellation if there is any active backup tx
+            // Older versions could accept Backup before saving its id. Wait for
+            // such a backup even when we cannot safely cancel it.
             for (ui32 itemIdx : xrange(exportInfo->Items.size())) {
                 auto& item = exportInfo->Items.at(itemIdx);
 
@@ -1406,15 +1407,14 @@ private:
                 }
 
                 if (!CancelTransferring(*exportInfo, itemIdx)) {
-                    const TTxId txId = GetActiveBackupTxId(*exportInfo, itemIdx);
-
-                    if (txId == InvalidTxId) {
-                        item.State = EState::Cancelled;
-                    } else {
-                        item.WaitTxId = txId;
-                        CancelTransferring(*exportInfo, itemIdx);
+                    if (const auto backupTxId = GetActiveBackupTxId(*exportInfo, itemIdx)) {
+                        exportInfo->State = EState::Cancellation;
+                        item.SubState = ESubState::WaitingForBackup;
+                        Self->TxIdToExport[backupTxId] = {exportInfo->Id, itemIdx};
+                        SubscribeTx(backupTxId);
+                        continue;
                     }
-
+                    item.State = EState::Cancelled;
                     Self->PersistExportItemState(db, *exportInfo, itemIdx);
                 }
             }
@@ -1929,6 +1929,17 @@ private:
         NIceDb::TNiceDb db(txc.DB);
 
         switch (exportInfo->State) {
+        case EState::Cancellation:
+            if (itemIdx < exportInfo->Items.size() && exportInfo->Items[itemIdx].SubState == ESubState::WaitingForBackup) {
+                auto& item = exportInfo->Items[itemIdx];
+                item.State = EState::Cancelled;
+                Self->PersistExportItemState(db, *exportInfo, itemIdx);
+                if (!AnyOf(exportInfo->Items, [](const auto& other) { return other.State == EState::Transferring; })) {
+                    EndExport(exportInfo, EState::Cancelled, db);
+                }
+            }
+            return;
+
         case EState::CreateExportDir: {
             exportInfo->WaitTxId = InvalidTxId;
 

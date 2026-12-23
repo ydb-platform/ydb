@@ -193,7 +193,7 @@ struct TSchemeShard::TExport::TTxCancelAck: public TSchemeShard::TXxport::TTxBas
                 continue;
             }
 
-            if (item.WaitTxId != InvalidTxId) {
+            if (item.WaitTxId != InvalidTxId || item.SubState == TExportInfo::TItem::ESubState::WaitingForBackup) {
                 ++cancellableItems;
             }
 

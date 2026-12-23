@@ -4021,6 +4021,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
             AllocateTxId = 0,
             Proposed,
             Subscribed,
+            WaitingForBackup, // An older version lost the backup id. Wait without cancelling it.
         };
 
         TString SourcePathName;

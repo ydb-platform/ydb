@@ -399,6 +399,12 @@ INode::TPtr CreateChangefeedDesc(const TChangefeedDescription& desc, const INode
     if (desc.Settings.Format) {
         settings = node.L(settings, node.Q(node.Y(node.Q("format"), desc.Settings.Format)));
     }
+    if (desc.Settings.Compression) {
+        settings = node.L(settings, node.Q(node.Y(node.Q("compression"), desc.Settings.Compression)));
+    }
+    if (desc.Settings.CompressionLevel) {
+        settings = node.L(settings, node.Q(node.Y(node.Q("compression_level"), desc.Settings.CompressionLevel)));
+    }
     if (desc.Settings.InitialScan) {
         settings = node.L(settings, node.Q(node.Y(node.Q("initial_scan"), desc.Settings.InitialScan)));
     }
@@ -484,9 +490,13 @@ std::pair<INode::TPtr, INode::TPtr> BuildDefaultExpressionSource(
     return {std::move(contextText), std::move(exprText)};
 }
 
-INode::TPtr CreateSetDefaultValueConstraint(const TDefaultExpression& defaultExpr, TPosition pos, const INode& node) {
+TNodePtr InitDefaultExpression(const TNodePtr& expr, TContext& ctx) {
+    return MakeIntrusive<TDefaultExpressionSource>(expr)->Build(ctx);
+}
+
+INode::TPtr CreateSetDefaultValueConstraint(const TDefaultExpression& defaultExpr, TNodePtr value, TPosition pos, const INode& node) {
     auto [contextText, exprText] = BuildDefaultExpressionSource(defaultExpr, pos);
-    return node.Q(node.Y(node.Q("setDefaultValue"), defaultExpr.Expr, contextText, exprText));
+    return node.Q(node.Y(node.Q("setDefaultValue"), std::move(value), contextText, exprText));
 }
 
 INode::TPtr CreateDefaultSourceConstraint(const TDefaultExpression& defaultExpr, TPosition pos, const INode& node) {
@@ -1379,11 +1389,12 @@ public:
 
                 if (col.Default && col.Default->Expr) {
                     const auto& defaultExpr = *col.Default;
-                    if (!defaultExpr.Expr->Init(ctx, src)) {
+                    auto value = InitDefaultExpression(defaultExpr.Expr, ctx);
+                    if (!value) {
                         return false;
                     }
 
-                    columnConstraints = L(columnConstraints, Q(Y(Q("default"), defaultExpr.Expr)));
+                    columnConstraints = L(columnConstraints, Q(Y(Q("default"), std::move(value))));
                     columnConstraints = L(columnConstraints, CreateDefaultSourceConstraint(defaultExpr, Pos_, *this));
                 }
 
@@ -1750,11 +1761,12 @@ public:
 
                 if (col.Default && col.Default->Expr) {
                     const auto& defaultExpr = *col.Default;
-                    if (!defaultExpr.Expr->Init(ctx, src)) {
+                    auto value = InitDefaultExpression(defaultExpr.Expr, ctx);
+                    if (!value) {
                         return false;
                     }
 
-                    columnConstraints = L(columnConstraints, Q(Y(Q("default"), defaultExpr.Expr)));
+                    columnConstraints = L(columnConstraints, Q(Y(Q("default"), std::move(value))));
                     columnConstraints = L(columnConstraints, CreateDefaultSourceConstraint(defaultExpr, Pos_, *this));
                 }
 
@@ -1854,11 +1866,12 @@ public:
                         YQL_ENSURE(col.Default->Expr);
 
                         const auto& defaultExpr = *col.Default;
-                        if (!defaultExpr.Expr->Init(ctx, src)) {
+                        auto value = InitDefaultExpression(defaultExpr.Expr, ctx);
+                        if (!value) {
                             return false;
                         }
 
-                        columnDesc = L(columnDesc, CreateSetDefaultValueConstraint(defaultExpr, Pos_, *this));
+                        columnDesc = L(columnDesc, CreateSetDefaultValueConstraint(defaultExpr, std::move(value), Pos_, *this));
                         columns = L(columns, Q(columnDesc));
 
                         break;
@@ -2998,7 +3011,7 @@ public:
             for (const auto& value : Values_) {
                 Node_ = L(Node_, value.Build());
             }
-        } else if (Name_ == TStringBuf("AddFileByUrl") || Name_ == TStringBuf("SetFileOption") || Name_ == TStringBuf("AddFolderByUrl") || Name_ == TStringBuf("ImportUdfs") || Name_ == TStringBuf("SetPackageVersion") || Name_ == TStringBuf("Layer")) {
+        } else if (Name_ == TStringBuf("AddFileByUrl") || Name_ == TStringBuf("SetFileOption") || Name_ == TStringBuf("AddFolderByUrl") || Name_ == TStringBuf("ImportUdfs") || Name_ == TStringBuf("SetPackageVersion") || Name_ == TStringBuf("Layer") || Name_ == TStringBuf("DynamicLibrary")) {
             Node_ = L(Node_, BuildQuotedAtom(Pos_, Name_));
             for (const auto& value : Values_) {
                 Node_ = L(Node_, value.Build());

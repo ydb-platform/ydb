@@ -1,3 +1,4 @@
+#include "yql_pq_helpers.h"
 #include "yql_pq_provider_impl.h"
 #include "yql_pq_settings.h"
 #include "yql_pq_topic_key_parser.h"
@@ -110,8 +111,10 @@ public:
                         return IPqGateway::TDescribeFederatedTopicResult{ std::move(info) };
                     });
                 } else {
-                    pending.Future = State_->Gateway->DescribeFederatedTopic(State_->SessionId, cluster,
-                        State_->Configuration->GetDatabaseForTopic(cluster), topic, State_->Configuration->Tokens.at(cluster));
+                    auto [databasePath, topicPath] =
+                        AdjustDatabaseAndTopicPaths(State_->Configuration->GetDatabaseForTopic(cluster), topic, State_->DatabasePathsToAdjust);
+                    pending.Future = State_->Gateway->DescribeFederatedTopic(
+                        State_->SessionId, cluster, databasePath, topicPath, State_->Configuration->Tokens.at(cluster));
                 }
 
                 // Use a completion promise that always resolves with a value (never exceptional),

@@ -1,4 +1,4 @@
-YQL_LIBRARY()
+LIBRARY()
 
 SRCS(
     schema.cpp
@@ -9,9 +9,8 @@ PEERDIR(
     yt/cpp/mapreduce/interface
     yql/essentials/utils
     yql/essentials/utils/log
-    yql/essentials/providers/common/codec
-    yql/essentials/providers/common/schema/expr
-    yt/yql/providers/yt/common
+    yql/essentials/providers/common/codec/type_flags
+    yt/yql/providers/yt/common/names
 )
 
 END()

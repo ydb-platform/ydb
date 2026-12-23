@@ -2,6 +2,7 @@
 
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/engine/mkql_proto.h>
@@ -23,7 +24,7 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     const TString& tableName,
     const TString& streamName,
     bool acceptExisted,
-    bool internal = false,
+    const TCdcStreamAccess& access = {},
     bool isAsyncReplication = false);
 
 void DoCreateStreamImpl(
@@ -33,7 +34,7 @@ void DoCreateStreamImpl(
     const TPath& tablePath,
     const bool acceptExisted,
     const bool initialScan,
-    const bool internal = false);
+    const TCdcStreamAccess& access = {});
 
 void DoCreateStream(
     TVector<ISubOperation::TPtr>& result,
@@ -43,37 +44,11 @@ void DoCreateStream(
     const TPath& tablePath,
     const bool acceptExisted,
     const bool initialScan,
-    const bool internal = false);
+    const TCdcStreamAccess& access = {});
 
-std::pair<std::optional<NKikimrSchemeOp::ECdcStreamHeartbeatMode>, TString> ChooseHeartbeatMode(
+std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> ChoosePartitioningMode(
     const NKikimrSchemeOp::TCreateCdcStream& op,
     const TFeatureFlags& featureFlags);
-
-TMaybe<TChannelsBindings> CheckCdcAggregatorCanBeCreated(
-    const NKikimrSchemeOp::TCreateCdcStream& op,
-    const TPath& streamPath,
-    TOperationContext& context,
-    const THolder<TProposeResponse>& result);
-
-// Registers the stream's CdcAggregator shard, sets Aggregated mode and makes the stream creation begin with CreateParts.
-void PlanCdcAggregatorCreation(
-    const TOperationId& opId,
-    const TPath& streamPath,
-    const TChannelsBindings& channelsBindings,
-    TProposeContext& context);
-
-class TConfigureParts: public TSubOperationState {
-public:
-    virtual const char* Name() const override final { return "TConfigureParts"; }
-
-    explicit TConfigureParts(TOperationId id);
-
-    bool ProgressState(TOperationContext& context) override;
-
-private:
-    const TOperationId OperationId;
-
-}; // TConfigureParts
 
 struct TCdcPqPartParams {
     ui32 TotalGroupCount = 0;
@@ -82,6 +57,9 @@ struct TCdcPqPartParams {
     bool KeyRangeAutoPartitioning = false;
     ui32 MinPartitionCount = 0;
     ui32 MaxPartitionCount = 0;
+
+    // PQ tablets and the PQ balancer
+    ui64 ShardsToCreate() const;
 };
 
 // Decides the changefeed topic shape from the source table size.

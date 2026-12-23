@@ -1,0 +1,5 @@
+SELECT
+    ListAggregate(items, AggregationFactory('Sum')) AS value
+FROM
+    Input
+;

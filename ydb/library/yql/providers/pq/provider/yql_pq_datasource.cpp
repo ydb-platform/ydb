@@ -90,10 +90,6 @@ public:
         return *ConstraintsTransformer_;
     }
 
-    bool EnableDqSource() const {
-        return !State_->IsRtmrMode();
-    }
-
     TExprNode::TPtr RewriteIO(const TExprNode::TPtr& node, TExprContext& ctx) override {
         Y_UNUSED(ctx);
         YQL_CLOG(INFO, ProviderPq) << "RewriteIO";
@@ -158,6 +154,21 @@ public:
         }
 
         auto settings = Build<TCoNameValueTupleList>(ctx, read.Pos());
+
+        if (auto consumer = topicKeyParser.GetConsumer()) {
+            if (!State_->IsYtflowEngine()) {
+                ctx.AddError(TIssue(ctx.GetPosition(consumer->Pos()), "CONSUMER hint is not supported"));
+                return nullptr;
+            }
+            if (!EnsureTupleSize(*consumer, 2, ctx) || !EnsureAtom(*consumer->Child(1), ctx)) {
+                return nullptr;
+            }
+            if (consumer->Child(1)->Content().empty()) {
+                ctx.AddError(TIssue(ctx.GetPosition(consumer->Pos()), "CONSUMER must not be empty"));
+                return nullptr;
+            }
+            settings.Add(std::move(consumer));
+        }
 
         bool hasDateTimeFormat = false;
         bool hasDateTimeFormatName = false;

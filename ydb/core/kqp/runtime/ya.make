@@ -33,7 +33,9 @@ SRCS(
     kqp_vector_search_actor.cpp
     kqp_write_actor.cpp
     kqp_write_actor_settings.cpp
+    kqp_write_stats.cpp
     kqp_write_table.cpp
+    kqp_write_tasks_planner.cpp
 )
 
 PEERDIR(
@@ -51,6 +53,7 @@ PEERDIR(
     ydb/core/kqp/common/buffer
     ydb/core/kqp/common/result_set_format
     ydb/core/kqp/common/result_set_format/settings
+    ydb/core/kqp/expr_nodes
     ydb/core/kqp/runtime/common
     ydb/core/kqp/runtime/scheduler
     ydb/core/kqp/runtime/streaming

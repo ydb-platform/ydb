@@ -119,9 +119,19 @@ namespace {
         }
     }
 
+    void CheckStaticStorageMode(TEnvironmentSetup& env, NKikimrBridge::EStorageMode mode, Ydb::StatusIds::StatusCode status) {
+        NKikimrBridge::TStorageQuery query;
+        query.SetView(NKikimrBridge::TStorageQuery::DATABASES);
+        query.SetIncludeStaticStorageMode(true);
+        const auto report = QueryStorageDiagnostics(env, query);
+        UNIT_ASSERT_C(report.GetStatus() == status, report.ShortDebugString());
+        UNIT_ASSERT_C(report.GetStaticStorageMode() == mode, report.ShortDebugString());
+    }
+
     // prepare the rolled back cluster for bridge mode again and convert it
     void ConvertClusterAgain(TEnvironmentSetup& env, TDataChecker& checker, ui32 groupId) {
         RollingRestartWithSinglePileBridgeConfig(env, checker, groupId);
+        CheckStaticStorageMode(env, NKikimrBridge::ORDINARY, Ydb::StatusIds::NOT_FOUND);
         const auto res = ConvertToBridge(env);
         UNIT_ASSERT_EQUAL_C(res.GetStatus(), NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK,
             res.GetErrorReason());
@@ -129,6 +139,7 @@ namespace {
         const auto config = QueryStorageConfig(env);
         UNIT_ASSERT(config.HasClusterState());
         UNIT_ASSERT(!config.HasBridgeRollback());
+        CheckStaticStorageMode(env, NKikimrBridge::BRIDGED, Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT(!config.GetClusterStateDetails().GetBscConversionPending());
         UNIT_ASSERT_VALUES_UNEQUAL(config.GetClusterStateDetails().GetNextStaticGroupId(), 0);
     }
@@ -649,7 +660,7 @@ Y_UNIT_TEST_SUITE(BridgeRollback) {
         const auto edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
         const auto relay = std::make_shared<TEvBlobStorage::TExecutionRelay>();
         auto read = [&](ui64 cookie) {
-            auto request = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::LowRead);
+            auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::LowRead);
             request->ExecutionRelay = relay;
             env.Runtime->WrapInActorContext(edge, [&] { SendToBSProxy(edge, groupId, request.release(), cookie); });
         };
@@ -752,6 +763,7 @@ Y_UNIT_TEST_SUITE(BridgeRollback) {
         for (ui64 storagePoolId : {1, 2}) {
             UNIT_ASSERT(!ReadStoragePool(env, storagePoolId).GetBridgeMode());
         }
+        CheckStaticStorageMode(env, NKikimrBridge::ORDINARY, Ydb::StatusIds::NOT_FOUND);
 
         // running nodes serve the groups as ordinary ones, the data is in place
         for (ui32 nodeId : env.Runtime->GetNodes()) {
@@ -808,7 +820,7 @@ Y_UNIT_TEST_SUITE(BridgeRollback) {
         for (ui64 cookie : {1, 2}) {
             auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
             request->Record.MutableRollbackBridge();
-            env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(1), edge, request.release(), 0, cookie), 1);
+            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), edge, request.release(), 0, cookie), 1);
         }
         auto first = env.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(edge, false);
         UNIT_ASSERT_VALUES_EQUAL(first->Cookie, 1u);
@@ -874,7 +886,7 @@ Y_UNIT_TEST_SUITE(BridgeRollback) {
             const TActorId edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
             auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
             request->Record.MutableQueryBridgeRollbackStatus();
-            env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(1), edge, request.release()), 1);
+            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), edge, request.release()), 1);
             edges.push_back(edge);
             env.Sim(TDuration::MilliSeconds(100));
         }
@@ -939,6 +951,7 @@ Y_UNIT_TEST_SUITE(BridgeRollback) {
         }
         AddPileAndWait(env, "pile_2");
         RejoinPile(env, 1);
+        CheckStaticStorageMode(env, NKikimrBridge::BRIDGED, Ydb::StatusIds::SUCCESS);
         checker.Write(groupId);
         checker.CheckAll();
 
@@ -949,8 +962,14 @@ Y_UNIT_TEST_SUITE(BridgeRollback) {
             env.StopNode(nodeId);
         }
         env.ConfiguredNodeCount = 9;
-        res = DropPileFromConfig(env, "pile_2");
-        UNIT_ASSERT_EQUAL_C(res.GetStatus(), TResult::OK, res.GetErrorReason());
+        // Surviving nodes may need to rebind before they can report their bridge capabilities.
+        WaitUntil(env, [&] {
+            res = DropPileFromConfig(env, "pile_2");
+            UNIT_ASSERT_C(res.GetStatus() == TResult::OK || (res.GetStatus() == TResult::ERROR &&
+                res.GetErrorReason().StartsWith("Some static nodes did not report their BridgeConfig, "
+                    "they must be running and connected NodeIds#")), res.ShortDebugString());
+            return res.GetStatus() == TResult::OK;
+        }, "pile removed from main config", [&] { return res.ShortDebugString(); });
         env.Sim(TDuration::Seconds(10));
         UNIT_ASSERT_VALUES_EQUAL(GetPileStates(QueryStorageConfig(env)), "pile_1:SYNCHRONIZED");
         UNIT_ASSERT_VALUES_EQUAL(env.Runtime->GetAppDataBridgeConfig().PilesSize(), 2);

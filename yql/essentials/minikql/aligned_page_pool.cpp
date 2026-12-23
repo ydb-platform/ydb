@@ -9,7 +9,7 @@
 #include <util/system/info.h>
 
 #include <yql/essentials/public/udf/sanitizer_utils/sanitizer_utils.h>
-#include <yql/essentials/utils/exception_utils.h>
+#include <yql/essentials/public/exception_utils/exception_utils.h>
 
 namespace NKikimr {
 

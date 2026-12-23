@@ -8,6 +8,18 @@ using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TSelectRowsOptionsSerializer::Register(TRegistrar registrar)
+{
+    registrar.UnrecognizedStrategy(EUnrecognizedStrategy::Throw);
+    auto registerParameter = [&] (const std::string& name, auto member) -> auto& {
+        return registrar.ExternalBaseClassParameter(name, member);
+    };
+    NDetail::RegisterSelectRowsOptionsBase(registerParameter);
+    NDetail::RegisterSelectRowsOptions(registerParameter);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 namespace {
 
 EWorkloadCategory FromUserWorkloadCategory(EUserWorkloadCategory category)

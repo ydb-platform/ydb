@@ -79,7 +79,7 @@ Y_UNIT_TEST_SUITE(CompatibilityInfo) {
 
         TActorId sender = env->Runtime->AllocateEdgeActor(1);
         TString data = "Test";
-        auto ev = new TEvBlobStorage::TEvPut(TLogoBlobID(1, 1, 1, 1, data.size(), puts++), data, TInstant::Max());
+        auto ev = NActors::NewEvent<TEvBlobStorage::TEvPut>(TLogoBlobID(1, 1, 1, 1, data.size(), puts++), data, TInstant::Max());
 
         env->Runtime->WrapInActorContext(sender, [&] {
             SendToBSProxy(sender, groupId, ev, 0);
@@ -105,8 +105,8 @@ Y_UNIT_TEST_SUITE(CompatibilityInfo) {
             const TActorId getGenEdge = env->Runtime->AllocateEdgeActor(env->Settings.ControllerNodeId, __FILE__, __LINE__);
             const TActorId stateStorageProxyId = MakeStateStorageProxyID();
             env->Runtime->WrapInActorContext(getGenEdge, [&] {
-                TActivationContext::Send(new IEventHandle(stateStorageProxyId, getGenEdge,
-                    new TEvStateStorage::TEvLookup(env->TabletId, 0), 0, 0)
+                TActivationContext::Send(IEventHandle::Create(stateStorageProxyId, getGenEdge,
+                    NActors::NewEvent<TEvStateStorage::TEvLookup>(env->TabletId, 0), 0, 0)
                 );
             });
             auto response = env->WaitForEdgeActorEvent<TEvStateStorage::TEvInfo>(getGenEdge, true);

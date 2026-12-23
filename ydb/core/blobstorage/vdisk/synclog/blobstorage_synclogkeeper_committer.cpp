@@ -41,7 +41,7 @@ namespace NKikimr {
                 // lsn
                 TLsnSeg seg = SlCtx->LsnMngr->AllocLsnForLocalUse();
                 // commit msg
-                auto commitMsg = std::make_unique<NPDisk::TEvLog>(SlCtx->PDiskCtx->Dsk->Owner,
+                auto commitMsg = NActors::MakeEventUnique<NPDisk::TEvLog>(SlCtx->PDiskCtx->Dsk->Owner,
                         SlCtx->PDiskCtx->Dsk->OwnerRound, TLogSignature::SignatureSyncLogIdx,
                         CommitRecord, TRcBuf(EntryPointSerializer.GetSerializedData()), seg, nullptr,
                         TWriteSource::SyncLogCommitterCommit,
@@ -99,7 +99,7 @@ namespace NKikimr {
                     Y_DEBUG_ABORT_UNLESS(Parts->Size());
                     NPDisk::TEvChunkWrite::TPartsPtr p(Parts.Get());
                     ctx.Send(SlCtx->PDiskCtx->PDiskId,
-                             new NPDisk::TEvChunkWrite(SlCtx->PDiskCtx->Dsk->Owner, SlCtx->PDiskCtx->Dsk->OwnerRound,
+                             NActors::NewEvent<NPDisk::TEvChunkWrite>(SlCtx->PDiskCtx->Dsk->Owner, SlCtx->PDiskCtx->Dsk->OwnerRound,
                                                        chunkIdx, offset, p, SyncLogCookie,
                                                        true, NPriWrite::SyncLog, TWriteSource::SyncLogCommitterWrite,
                                                        true));
@@ -121,7 +121,8 @@ namespace NKikimr {
                     // keeper to dispose of the whole disk sync log. CommitRecord.CommitChunks
                     // holds all chunks we have managed to write during this commit.
                     YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::BS_VDISK_OTHER, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "COMMITTER: OUT_OF_SPACE on chunk write, disposing disk sync log; %s", ev->Get()->ToString().data()));
-                    ctx.Send(NotifyID, new TEvSyncLogDiskOutOfSpace(std::move(CommitRecord.CommitChunks)));
+                    ctx.Send(NotifyID, NActors::NewEvent<TEvSyncLogDiskOutOfSpace>(std::move(CommitRecord.CommitChunks),
+                        std::move(CommitRecord.DeleteChunks)));
                     Die(ctx);
                     return;
                 }
@@ -146,7 +147,7 @@ namespace NKikimr {
                     Y_DEBUG_ABORT_UNLESS(Parts->Size());
                     NPDisk::TEvChunkWrite::TPartsPtr p(Parts.Get());
                     ctx.Send(SlCtx->PDiskCtx->PDiskId,
-                             new NPDisk::TEvChunkWrite(SlCtx->PDiskCtx->Dsk->Owner, SlCtx->PDiskCtx->Dsk->OwnerRound,
+                             NActors::NewEvent<NPDisk::TEvChunkWrite>(SlCtx->PDiskCtx->Dsk->Owner, SlCtx->PDiskCtx->Dsk->OwnerRound,
                                                        chunkIdx, offset, p, SyncLogCookie,
                                                        true, NPriWrite::SyncLog, TWriteSource::SyncLogCommitterWrite,
                                                        true));
@@ -160,7 +161,7 @@ namespace NKikimr {
                 Y_VERIFY_S(ev->Get()->Results.size() == 1, SlCtx->VCtx->VDiskLogPrefix);
                 const ui64 entryPointLsn = ev->Get()->Results[0].Lsn;
                 TCommitHistory commitHistory(TAppData::TimeProvider->Now(), entryPointLsn, EntryPointSerializer.RecoveryLogConfirmedLsn);
-                ctx.Send(NotifyID, new TEvSyncLogCommitDone(commitHistory, EntryPointSerializer.GetEntryPointDbgInfo(),
+                ctx.Send(NotifyID, NActors::NewEvent<TEvSyncLogCommitDone>(commitHistory, EntryPointSerializer.GetEntryPointDbgInfo(),
                     std::move(Delta), std::move(CommitRecord.DeleteChunks)));
                 Die(ctx);
             }

@@ -71,7 +71,7 @@ In Managed installations of {{ ydb-name }} login and password authentication is 
 
     If all settings are correct, a message indicating successful connection testing will appear:
 
-    ![connection test](./_assets/dbeaver-connection-test.png =400x)
+    ![connection test](./_assets/dbeaver-connection-test.png){width=400}
 
 2. Click **Finish** to save the connection.
 

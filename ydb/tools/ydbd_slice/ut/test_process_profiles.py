@@ -6,7 +6,7 @@ from unittest import TestCase, mock
 import yaml
 
 from ydb.tools.ydbd_slice import cluster_description
-from ydb.tools.ydbd_slice import config_yaml
+from ydb.tools.cfg import config_yaml
 from ydb.tools.ydbd_slice import handlers
 from ydb.tools.ydbd_slice import nodes
 from ydb.tools.ydbd_slice import process_profiles

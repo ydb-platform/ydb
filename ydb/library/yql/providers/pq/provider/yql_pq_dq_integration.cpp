@@ -438,17 +438,10 @@ public:
                 if (clusterDesc->Kafka) {
                     srcDesc.SetSaslMechanism(clusterDesc->SaslMechanism);
                 }
-                auto topicPath = topic.Path().Value();
-                auto topicDatabase = topic.Database().Value();
-                if (clusterDesc->ClusterType == NYql::TPqClusterConfig::CT_PERS_QUEUE && topicDatabase == "/Root") {
-                    auto pos = topicPath.find('/');
-                    Y_ENSURE(pos != TStringBuf::npos);
-                    srcDesc.SetTopicPath(TString(topicPath.substr(pos + 1)));
-                    srcDesc.SetDatabase("/logbroker-federation/" + TString(topicPath.substr(0, pos)));
-                } else {
-                    srcDesc.SetTopicPath(TString(topicPath));
-                    srcDesc.SetDatabase(TString(topicDatabase));
-                }
+                auto [databasePath, topicPath] =
+                    AdjustDatabaseAndTopicPaths(topic.Database().StringValue(), topic.Path().StringValue(), State_->DatabasePathsToAdjust);
+                srcDesc.SetTopicPath(topicPath);
+                srcDesc.SetDatabase(databasePath);
                 srcDesc.SetDatabaseId(clusterDesc->DatabaseId);
 
                 const TStructExprType* fullRowType =
@@ -675,10 +668,14 @@ public:
                     if (filterPredicateSql.size() > 4000) {
                         filterPredicateSql = filterPredicateSql.substr(0, 4000) + "...";
                     }
-                    ctx.AddWarning(TIssue(ctx.GetPosition(node.Pos()), "Row dispatcher will use the predicate: " + filterPredicateSql));
+                    TIssue predicateWarning(ctx.GetPosition(node.Pos()), "Row dispatcher will use the predicate: " + filterPredicateSql);
+                    predicateWarning.Severity = TSeverityIds::S_WARNING;
+                    ctx.AddWarning(predicateWarning);
                 }
                 if (sharedReading && !watermarkExprSql.empty()) {
-                    ctx.AddWarning(TIssue(ctx.GetPosition(node.Pos()), "Row dispatcher will use watermark expr: " + watermarkExprSql));
+                    TIssue watermarkWarning(ctx.GetPosition(node.Pos()), "Row dispatcher will use watermark expr: " + watermarkExprSql);
+                    watermarkWarning.Severity = TSeverityIds::S_WARNING;
+                    ctx.AddWarning(watermarkWarning);
                 }
                 if (clusterDesc->Kafka) {
                     YQL_ENSURE(!srcDesc.GetConsumerName().empty(), "Kafka requires PRAGMA kafka.Consumer");
@@ -703,17 +700,10 @@ public:
                 const auto* clusterDesc = State_->Configuration->ClustersConfigurationSettings.FindPtr(cluster);
                 YQL_ENSURE(clusterDesc, "Unknown cluster " << cluster);
                 sinkDesc.SetClusterType(ToClusterType(clusterDesc->ClusterType));
-                auto topicPath = topic.Path().Value();
-                auto topicDatabase = topic.Database().Value();
-                if (clusterDesc->ClusterType == NYql::TPqClusterConfig::CT_PERS_QUEUE && topicDatabase == "/Root") {
-                    auto pos = topicPath.find('/');
-                    Y_ENSURE(pos != TStringBuf::npos);
-                    sinkDesc.SetTopicPath(TString(topicPath.substr(pos + 1)));
-                    sinkDesc.SetDatabase("/logbroker-federation/" + TString(topicPath.substr(0, pos)));
-                } else {
-                    sinkDesc.SetTopicPath(TString(topicPath));
-                    sinkDesc.SetDatabase(TString(topicDatabase));
-                }
+                auto [databasePath, topicPath] =
+                    AdjustDatabaseAndTopicPaths(topic.Database().StringValue(), topic.Path().StringValue(), State_->DatabasePathsToAdjust);
+                sinkDesc.SetTopicPath(topicPath);
+                sinkDesc.SetDatabase(databasePath);
 
                 sinkDesc.SetUseActorSystemThreadsInTopicClient(State_->UseActorSystemThreadsInTopicClient);
 

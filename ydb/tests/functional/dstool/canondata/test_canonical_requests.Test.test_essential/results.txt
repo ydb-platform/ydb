@@ -34,6 +34,7 @@ dstool
 │  ├─ add                               Add groups to the pool
 │  ├─ check                             Check groups
 │  ├─ decommit                          Decommit physical group
+│  ├─ recommission                      Restore fully decommitted groups
 │  ├─ show
 │  │  ├─ blob-info                      Get blob information from group
 │  │  ├─ storage-efficiency             Estimate storage efficiency of VDisks 
@@ -41,6 +42,8 @@ dstool
 │  │  └─ usage-by-tablets               Estimate groups usage by tablets
 │  ├─ state                             Change or query group state
 │  ├─ take-snapshot                     Take snapshot of groups metadata
+│  ├─ update-s3                         Update S3 credentials or routing for a 
+│  │                                    virtual group or backup pile
 │  ├─ resize                            Change group size in units
 │  ├─ list                              List groups
 │  └─ virtual

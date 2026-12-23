@@ -55,7 +55,7 @@ TIntrusivePtr<IOperator> TPeepholePredicate::SimpleMatchAndApply(const TIntrusiv
         .ArgsType(ExpandType(input->Pos, *ctx.ExprCtx.MakeType<TTupleExprType>(argTypes), ctx.ExprCtx))
     .Done();
     // clang-format on
-    YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Before peephole: " << KqpExprToPrettyString(predicateClosure, ctx.ExprCtx);
+    YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Before peephole: " << KqpExprToPrettyString(predicateClosure, ctx.ExprCtx, ctx.KqpCtx.Config->GetEnableCompilerOptimizations());
 
     TExprNode::TPtr afterPeephole;
     bool hasNonDeterministicFunctions;
@@ -66,7 +66,7 @@ TIntrusivePtr<IOperator> TPeepholePredicate::SimpleMatchAndApply(const TIntrusiv
         return input;
     }
     Y_ENSURE(afterPeephole);
-    YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] After peephole: " << KqpExprToPrettyString(TExprBase(afterPeephole), ctx.ExprCtx);
+    YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] After peephole: " << KqpExprToPrettyString(TExprBase(afterPeephole), ctx.ExprCtx, ctx.KqpCtx.Config->GetEnableCompilerOptimizations());
 
     auto lambdaAfterPeephole = TExprBase(afterPeephole).Cast<TKqpPredicateClosure>().Lambda();
     // clang-format off

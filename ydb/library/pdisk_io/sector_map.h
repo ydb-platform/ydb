@@ -222,6 +222,8 @@ public:
     std::optional<std::pair<TDuration, TDuration>> ImitateRandomWait;
     std::atomic<ui64> IoErrorEveryNthRequests;
     std::atomic<ui64> ReadIoErrorEveryNthRequests;
+    std::atomic<ui64> ReadErrorOffset = Max<ui64>();
+    std::atomic<ui64> ReplaySectorOnMultiSectorRead = Max<ui64>();
 
     std::atomic<ui64> AllocatedBytes;
     NSectorMap::TFailureProbabilities FailureProbabilities;
@@ -291,7 +293,7 @@ public:
         Y_ABORT_UNLESS(size % NSectorMap::SECTOR_SIZE == 0);
         Y_ABORT_UNLESS(offset % NSectorMap::SECTOR_SIZE == 0);
 
-        if (ShouldFailRead()) {
+        if (offset == ReadErrorOffset.load(std::memory_order_relaxed) || ShouldFailRead()) {
             return false;
         }
 
@@ -310,7 +312,7 @@ public:
                     value = &std::get<TString>(dataVar);
                 } else {
                     const auto& pair = std::get<std::pair<TString, TString>>(dataVar);
-                    if (ShouldReplayRead()) {
+                    if (ShouldReplayRead(offset, dataSize)) {
                         value = &pair.first;
                     } else {
                         value = &pair.second;
@@ -352,7 +354,8 @@ public:
             for (; size > 0; size -= NSectorMap::SECTOR_SIZE) {
                 TString str = CompressSector(reinterpret_cast<const char*>(data));
 
-                bool replay = FailureProbabilities.ReadReplayProbability.load(std::memory_order_relaxed) > 0;
+                bool replay = offset == ReplaySectorOnMultiSectorRead.load(std::memory_order_relaxed)
+                    || FailureProbabilities.ReadReplayProbability.load(std::memory_order_relaxed) > 0;
                 i64 allocatedBytesDelta = 0;
                 if (auto it = Map.find(offset); it != Map.end()) {
                     if (std::holds_alternative<TString>(it->second)) {
@@ -484,8 +487,9 @@ public:
         return false;
     }
 
-    bool ShouldReplayRead() {
-        if (CheckFailure(FailureProbabilities.ReadReplayProbability.load(std::memory_order_relaxed))) {
+    bool ShouldReplayRead(ui64 offset, ui64 readSize) {
+        if ((readSize > NSectorMap::SECTOR_SIZE && offset == ReplaySectorOnMultiSectorRead.load(std::memory_order_relaxed))
+                || CheckFailure(FailureProbabilities.ReadReplayProbability.load(std::memory_order_relaxed))) {
             EmulatedReadReplays.fetch_add(1, std::memory_order_relaxed);
             return true;
         }

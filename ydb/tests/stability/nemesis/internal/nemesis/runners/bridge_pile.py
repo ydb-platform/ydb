@@ -19,6 +19,7 @@ import time
 
 from ydb.public.api.protos.ydb_bridge_common_pb2 import PileState
 from ydb.tests.library.clients.kikimr_bridge_client import bridge_client_factory
+from ydb.tests.stability.nemesis.internal.config import Settings
 from ydb.tests.stability.nemesis.internal.nemesis.cluster_context import require_external_cluster
 from ydb.tests.stability.nemesis.internal.nemesis.monitored_actor import MonitoredAgentActor
 from ydb.tests.stability.nemesis.internal.nemesis.runners.local_kikimr import (
@@ -29,7 +30,7 @@ from ydb.tests.stability.nemesis.internal.nemesis.runners.local_kikimr import (
 
 
 VALID_FAILOVER_STATES = {PileState.PRIMARY, PileState.SYNCHRONIZED, PileState.NOT_SYNCHRONIZED}
-VALID_REJOIN_STATES = {PileState.DISCONNECTED}
+JOINED_STATES = {PileState.PRIMARY, PileState.PROMOTED, PileState.SYNCHRONIZED, PileState.NOT_SYNCHRONIZED}
 
 PILE_STATE_NAMES = {
     PileState.UNSPECIFIED: "UNSPECIFIED",
@@ -136,28 +137,47 @@ def _do_failover(pile_id, pile_id_to_name, pile_ids, bridge_clients, logger):
         logger.error("Failed to failover pile %d", pile_id)
 
 
-def _do_rejoin(pile_id, pile_id_to_name, pile_ids, bridge_clients, logger):
-    """Perform bridge rejoin for the given pile (cluster-wide gRPC API)."""
-    another_pile_id = None
-    for pid in pile_ids:
-        if pid != pile_id:
-            another_pile_id = pid
-            break
-    if another_pile_id is None:
-        logger.error("Could not find another pile for bridge restoration")
-        return
+class _BridgePileActor(MonitoredAgentActor):
+    def __init__(self, duration):
+        super().__init__(scope='bridge_pile')
+        self._duration = duration
+        self._pending_rejoin = None
 
-    pile_name = pile_id_to_name[pile_id]
-    current_state = _get_pile_state(pile_name, bridge_clients[another_pile_id])
-    if current_state is not None and current_state not in VALID_REJOIN_STATES:
-        logger.warning("Pile %s in state %s, not valid for rejoin (may already be joined)",
-                       pile_name, get_pile_state_name(current_state))
-        return
+    def _local_pile_id(self, cluster):
+        fqdn, hostname = _resolve_local_host()
+        for node in cluster.nodes.values():
+            if _is_local_host(node.host, fqdn, hostname) and node.bridge_pile_id is not None:
+                return node.bridge_pile_id
+        raise RuntimeError(f"No bridge pile found for {hostname}")
 
-    logger.info("OPERATION: rejoin (pile_id=%d, pile_name=%s)", pile_id, pile_name)
-    result = bridge_clients[another_pile_id].rejoin(pile_name)
-    if not result:
-        logger.error("Failed to rejoin pile %d", pile_id)
+    def _finish_rejoin(self):
+        # Keep ownership if either RPC fails so that agent drain can retry.
+        pile_id = self._pending_rejoin
+        if pile_id is None:
+            return
+
+        cluster = require_external_cluster()
+        nodes, ids, names = _build_bridge_topology(cluster)
+        pile_name = names[pile_id]
+        other = next((pid for pid in ids if pid != pile_id), None)
+        if other is None:
+            raise RuntimeError(f"No peer pile available to rejoin {pile_name}")
+        try:
+            clients = _create_bridge_clients(cluster, nodes, ids)
+            client = clients[other]
+            state = _get_pile_state(pile_name, client)
+            if state == PileState.DISCONNECTED:
+                self._logger.info("OPERATION: rejoin (pile_id=%d, pile_name=%s)", pile_id, pile_name)
+                if not client.rejoin(pile_name):
+                    raise RuntimeError("bridge rejected rejoin")
+            else:
+                # A rejoin updates two quorums. One can accept the update before the other fails.
+                for observer, observed in ((other, state), (pile_id, _get_pile_state(pile_name, clients[pile_id]))):
+                    if observed not in JOINED_STATES:
+                        raise RuntimeError(f"{names[observer]} reports {get_pile_state_name(observed)}")
+        except Exception as error:
+            raise RuntimeError(f"Failed to rejoin pile {pile_name}: {error}") from error
+        self._pending_rejoin = None
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +185,7 @@ def _do_rejoin(pile_id, pile_id_to_name, pile_ids, bridge_clients, logger):
 # ---------------------------------------------------------------------------
 
 
-class ClusterBridgePileStopNodesNemesis(MonitoredAgentActor):
+class ClusterBridgePileStopNodesNemesis(_BridgePileActor):
     """Stop local active kikimr units, then manage bridge state.
 
     The orchestrator's ``BridgePileFanoutPlanner`` dispatches this to every
@@ -176,8 +196,7 @@ class ClusterBridgePileStopNodesNemesis(MonitoredAgentActor):
     """
 
     def __init__(self, duration=60):
-        super().__init__(scope='bridge_pile')
-        self._duration = duration
+        super().__init__(duration)
         # None until inject snapshots systemd.  Extract must not list units again.
         self._stopped_static = False
         self._stopped_slots = None
@@ -185,39 +204,25 @@ class ClusterBridgePileStopNodesNemesis(MonitoredAgentActor):
     def inject_fault(self, payload=None):
         payload = payload if isinstance(payload, dict) else {}
         cluster = require_external_cluster()
-        fqdn, hostname = _resolve_local_host()
-
-        local_pile_id = None
-        for node in cluster.nodes.values():
-            if _is_local_host(node.host, fqdn, hostname) and node.bridge_pile_id is not None:
-                local_pile_id = node.bridge_pile_id
-                break
+        local_pile_id = self._local_pile_id(cluster)
 
         self.start_inject_fault()
         self._snapshot_and_stop()
 
         # Bridge failover (cluster-wide gRPC API)
-        if local_pile_id is not None:
-            try:
-                pile_to_nodes, pile_ids, pile_id_to_name = _build_bridge_topology(cluster)
-                bridge_clients = _create_bridge_clients(cluster, pile_to_nodes, pile_ids)
-                _do_failover(local_pile_id, pile_id_to_name, pile_ids, bridge_clients, self._logger)
-            except Exception as e:
-                self._logger.error("Bridge failover failed: %s", e)
+        self._pending_rejoin = local_pile_id
+        try:
+            pile_to_nodes, pile_ids, pile_id_to_name = _build_bridge_topology(cluster)
+            bridge_clients = _create_bridge_clients(cluster, pile_to_nodes, pile_ids)
+            _do_failover(local_pile_id, pile_id_to_name, pile_ids, bridge_clients, self._logger)
+        except Exception as e:
+            self._logger.error("Bridge failover failed: %s", e)
 
         time.sleep(self._duration)
 
         self._start_remembered()
 
-        # Bridge rejoin
-        if local_pile_id is not None:
-            try:
-                pile_to_nodes, pile_ids, pile_id_to_name = _build_bridge_topology(cluster)
-                bridge_clients = _create_bridge_clients(cluster, pile_to_nodes, pile_ids)
-                _do_rejoin(local_pile_id, pile_id_to_name, pile_ids, bridge_clients, self._logger)
-            except Exception as e:
-                self._logger.error("Bridge rejoin failed: %s", e)
-
+        self._finish_rejoin()
         self.on_success_inject_fault()
 
     def _snapshot_and_stop(self):
@@ -251,10 +256,11 @@ class ClusterBridgePileStopNodesNemesis(MonitoredAgentActor):
     def extract_fault(self, payload=None):
         del payload
         self._start_remembered()
+        self._finish_rejoin()
         self.on_success_extract_fault()
 
 
-class ClusterBridgePileIptablesBlockPortsNemesis(MonitoredAgentActor):
+class ClusterBridgePileIptablesBlockPortsNemesis(_BridgePileActor):
     """Block YDB ports on the local host using ip6tables, then manage bridge state.
 
     The orchestrator's ``BridgePileFanoutPlanner`` dispatches this to every
@@ -263,25 +269,19 @@ class ClusterBridgePileIptablesBlockPortsNemesis(MonitoredAgentActor):
     """
 
     def __init__(self, duration=60):
-        super().__init__(scope='bridge_pile')
-        self._duration = duration
+        super().__init__(duration)
 
+        # --ports matches either end. Keep both API requests and replies reachable.
+        port = Settings().app_port
         self._block_ports_cmd = (
-            "sudo /sbin/ip6tables -w -A YDB_FW -p tcp -m multiport "
+            f"sudo /sbin/ip6tables -w -A YDB_FW -p tcp -m tcp ! --sport {port} ! --dport {port} -m multiport "
             "--ports 2135,2136,8765,19001,31000:32000 -j REJECT"
         )
 
     def inject_fault(self, payload=None):
         payload = payload if isinstance(payload, dict) else {}
         cluster = require_external_cluster()
-        fqdn, hostname = _resolve_local_host()
-
-        # Determine local pile_id
-        local_pile_id = None
-        for node in cluster.nodes.values():
-            if _is_local_host(node.host, fqdn, hostname) and node.bridge_pile_id is not None:
-                local_pile_id = node.bridge_pile_id
-                break
+        local_pile_id = self._local_pile_id(cluster)
 
         self.start_inject_fault()
 
@@ -299,25 +299,17 @@ class ClusterBridgePileIptablesBlockPortsNemesis(MonitoredAgentActor):
             return
 
         # Bridge failover (cluster-wide gRPC API)
-        if local_pile_id is not None:
-            try:
-                pile_to_nodes, pile_ids, pile_id_to_name = _build_bridge_topology(cluster)
-                bridge_clients = _create_bridge_clients(cluster, pile_to_nodes, pile_ids)
-                _do_failover(local_pile_id, pile_id_to_name, pile_ids, bridge_clients, self._logger)
-            except Exception as e:
-                self._logger.error("Bridge failover failed: %s", e)
+        self._pending_rejoin = local_pile_id
+        try:
+            pile_to_nodes, pile_ids, pile_id_to_name = _build_bridge_topology(cluster)
+            bridge_clients = _create_bridge_clients(cluster, pile_to_nodes, pile_ids)
+            _do_failover(local_pile_id, pile_id_to_name, pile_ids, bridge_clients, self._logger)
+        except Exception as e:
+            self._logger.error("Bridge failover failed: %s", e)
 
         time.sleep(self._duration)
 
-        # Bridge rejoin after ports are restored
-        if local_pile_id is not None:
-            try:
-                pile_to_nodes, pile_ids, pile_id_to_name = _build_bridge_topology(cluster)
-                bridge_clients = _create_bridge_clients(cluster, pile_to_nodes, pile_ids)
-                _do_rejoin(local_pile_id, pile_id_to_name, pile_ids, bridge_clients, self._logger)
-            except Exception as e:
-                self._logger.error("Bridge rejoin failed: %s", e)
-
+        self._finish_rejoin()
         self.on_success_inject_fault()
 
     def extract_fault(self, payload=None):
@@ -330,10 +322,11 @@ class ClusterBridgePileIptablesBlockPortsNemesis(MonitoredAgentActor):
             )
         except Exception as e:
             self._logger.error("Failed to flush YDB_FW chain: %s", e)
+        self._finish_rejoin()
         self.on_success_extract_fault()
 
 
-class ClusterBridgePileRouteUnreachableNemesis(MonitoredAgentActor):
+class ClusterBridgePileRouteUnreachableNemesis(_BridgePileActor):
     """Block network routes to other pile nodes from the local host.
 
     The orchestrator's ``BridgePileFanoutPlanner`` dispatches this to every
@@ -342,24 +335,12 @@ class ClusterBridgePileRouteUnreachableNemesis(MonitoredAgentActor):
     """
 
     def __init__(self, duration=60):
-        super().__init__(scope='bridge_pile')
-        self._duration = duration
+        super().__init__(duration)
 
     def inject_fault(self, payload=None):
         payload = payload if isinstance(payload, dict) else {}
         cluster = require_external_cluster()
-        fqdn, hostname = _resolve_local_host()
-
-        # Determine local pile_id
-        local_pile_id = None
-        for node in cluster.nodes.values():
-            if _is_local_host(node.host, fqdn, hostname) and node.bridge_pile_id is not None:
-                local_pile_id = node.bridge_pile_id
-                break
-
-        if local_pile_id is None:
-            self._logger.warning("Cannot determine local bridge pile — skipping")
-            return
+        local_pile_id = self._local_pile_id(cluster)
 
         # Collect IPs of nodes in OTHER piles
         pile_to_nodes, pile_ids, pile_id_to_name = _build_bridge_topology(cluster)
@@ -391,6 +372,7 @@ class ClusterBridgePileRouteUnreachableNemesis(MonitoredAgentActor):
                 self._logger.error("Failed to block route to %s: %s", ip, e)
 
         # Bridge failover (cluster-wide gRPC API)
+        self._pending_rejoin = local_pile_id
         try:
             bridge_clients = _create_bridge_clients(cluster, pile_to_nodes, pile_ids)
             _do_failover(local_pile_id, pile_id_to_name, pile_ids, bridge_clients, self._logger)
@@ -399,13 +381,7 @@ class ClusterBridgePileRouteUnreachableNemesis(MonitoredAgentActor):
 
         time.sleep(self._duration)
 
-        # Bridge rejoin after routes are restored
-        try:
-            bridge_clients = _create_bridge_clients(cluster, pile_to_nodes, pile_ids)
-            _do_rejoin(local_pile_id, pile_id_to_name, pile_ids, bridge_clients, self._logger)
-        except Exception as e:
-            self._logger.error("Bridge rejoin failed: %s", e)
-
+        self._finish_rejoin()
         self.on_success_inject_fault()
 
     def extract_fault(self, payload=None):
@@ -434,4 +410,5 @@ class ClusterBridgePileRouteUnreachableNemesis(MonitoredAgentActor):
                                 )
                             except Exception as e:
                                 self._logger.warning("Failed to remove unreach route for %s: %s", ip, e)
+        self._finish_rejoin()
         self.on_success_extract_fault()

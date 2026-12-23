@@ -17,7 +17,9 @@
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 #include <util/generic/map.h>
 
+#include <cstring>
 #include <memory>
+#include <optional>
 
 
 namespace NKikimr {
@@ -576,7 +578,7 @@ struct TEvLog : TEventLocal<TEvLog, TEvBlobStorage::EvLog> {
 };
 
 struct TEvMultiLog : TEventLocal<TEvMultiLog, TEvBlobStorage::EvMultiLog> {
-    void AddLog(THolder<TEvLog> &&ev, NWilson::TTraceId traceId = {}) {
+    void AddLog(std::unique_ptr<TEvLog> &&ev, NWilson::TTraceId traceId = {}) {
         Logs.emplace_back(std::move(ev), std::move(traceId));
         auto &log = *Logs.back().Event;
         if (Logs.size() == 1) {
@@ -603,12 +605,12 @@ struct TEvMultiLog : TEventLocal<TEvMultiLog, TEvBlobStorage::EvMultiLog> {
     }
 
     struct TItem {
-        TItem(THolder<TEvLog>&& event, NWilson::TTraceId&& traceId)
+        TItem(std::unique_ptr<TEvLog>&& event, NWilson::TTraceId&& traceId)
             : Event(std::move(event))
             , TraceId(std::move(traceId))
         {}
 
-        THolder<TEvLog> Event;
+        std::unique_ptr<TEvLog> Event;
         NWilson::TTraceId TraceId;
     };
 
@@ -968,6 +970,7 @@ struct TEvChunkReserve : TEventLocal<TEvChunkReserve, TEvBlobStorage::EvChunkRes
     EAllocationPurpose Purpose;
     // DDisk waits for a terminal reply even when PDisk stops with this request queued.
     bool IsDDisk = false;
+    bool ReplyOnStop = false;
     // Refuse the reservation unless the owner's colour after it stays strictly better
     // than this, the same sense TSpaceHeadroom::ToPreOrange and GetHeadroomBelow() use.
     // BLACK, the default, is the historical rule: refused only when it would black out
@@ -1052,6 +1055,7 @@ struct TEvChunkForget : TEventLocal<TEvChunkForget, TEvBlobStorage::EvChunkForge
     TVector<TChunkIdx> ForgetChunks;
     // Opt in to DDisk lifecycle replies, execution-time session validation, and cookies.
     bool IsDDisk = false;
+    bool ReplyOnStop = false;
 
     TEvChunkForget(TOwner owner, TOwnerRound ownerRound)
         : Owner(owner)
@@ -1902,7 +1906,7 @@ struct TEvCutLog : TEventLocal<TEvCutLog, TEvBlobStorage::EvCutLog> {
     {}
 
     TEvCutLog *Clone() const {
-        return new TEvCutLog(Owner, OwnerRound, FreeUpToLsn,
+        return NActors::NewEvent<TEvCutLog>(Owner, OwnerRound, FreeUpToLsn,
                 LogSizeChunks, OwnedLogChunks, YellowZoneChunks, RedZoneChunks);
     }
 
@@ -1944,6 +1948,7 @@ struct TEvReadMetadataResult : TEventLocal<TEvReadMetadataResult, TEvBlobStorage
     EPDiskMetadataOutcome Outcome;
     TRcBuf Metadata;
     std::optional<ui64> PDiskGuid;
+    bool Uncertain = false;
 
     TEvReadMetadataResult(EPDiskMetadataOutcome outcome, std::optional<ui64> pdiskGuid)
         : Outcome(outcome)
@@ -1957,22 +1962,41 @@ struct TEvReadMetadataResult : TEventLocal<TEvReadMetadataResult, TEvBlobStorage
     {}
 };
 
+inline bool MetadataMatches(const TRcBuf& expected, const TRcBuf* actual) {
+    const size_t size = actual ? actual->size() : 0;
+    return expected.size() == size && (size == 0 || std::memcmp(expected.data(), actual->data(), size) == 0);
+}
+
+using TMetadataWriteGuard = bool (*)(const TRcBuf* current);
+
+inline bool CanWriteMetadata(const TRcBuf* current, const std::optional<TRcBuf>& expected, TMetadataWriteGuard guard) {
+    return (!expected || MetadataMatches(*expected, current)) && (!guard || guard(current));
+}
+
 struct TEvWriteMetadata : TEventLocal<TEvWriteMetadata, TEvBlobStorage::EvWriteMetadata> {
     TRcBuf Metadata;
+    // An empty expected payload matches NO_METADATA.
+    std::optional<TRcBuf> ExpectedMetadata;
+    TMetadataWriteGuard Guard;
 
     // An empty payload clears metadata; subsequent reads return NO_METADATA.
-    TEvWriteMetadata(TRcBuf&& metadata)
+    TEvWriteMetadata(TRcBuf&& metadata, std::optional<TRcBuf> expectedMetadata = {}, TMetadataWriteGuard guard = nullptr)
         : Metadata(std::move(metadata))
+        , ExpectedMetadata(std::move(expectedMetadata))
+        , Guard(guard)
     {}
 };
 
 struct TEvWriteMetadataResult : TEventLocal<TEvWriteMetadataResult, TEvBlobStorage::EvWriteMetadataResult> {
     EPDiskMetadataOutcome Outcome;
     std::optional<ui64> PDiskGuid;
+    bool ConditionFailed;
+    std::optional<TRcBuf> CurrentOnCapacityError;
 
-    TEvWriteMetadataResult(EPDiskMetadataOutcome outcome, std::optional<ui64> pdiskGuid)
+    TEvWriteMetadataResult(EPDiskMetadataOutcome outcome, std::optional<ui64> pdiskGuid, bool conditionFailed = false)
         : Outcome(outcome)
         , PDiskGuid(pdiskGuid)
+        , ConditionFailed(conditionFailed)
     {}
 };
 

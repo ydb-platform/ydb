@@ -32,6 +32,9 @@
         }                                                                                             \
         extern "C" YQL_UDF_API void SetBackTraceCallback(::NYql::NUdf::TBackTraceCallback callback) { \
             ::NYql::NUdf::SetBackTraceCallbackImpl(callback);                                         \
+        }                                                                                             \
+        extern "C" YQL_UDF_API ::NYql::NUdf::TUnwindFrameCallback GetUnwindFrameCallback() noexcept { \
+            return ::NYql::NUdf::GetUnwindFrameCallbackImpl();                                        \
         }
 #else
     #define REGISTER_MODULES(...)                                    \
@@ -170,6 +173,8 @@ UDF_ASSERT_TYPE_SIZE(IRegistrator, 8);
 
 using TAbiVersionFunctionPtr = ui32 (*)();
 using TBindSymbolsFunctionPtr = void (*)(const TStaticSymbols& symbols);
+using TUnwindFrameCallback = void (*)(void* context, const void* frame, bool registerFrame) noexcept;
+using TGetUnwindFrameCallbackPtr = TUnwindFrameCallback (*)() noexcept;
 
 template <typename TModule>
 static inline void RegisterHelper(IRegistrator& registrator) {
@@ -185,6 +190,7 @@ static inline void RegisterHelper(IRegistrator& registrator) {
 }
 
 void SetBackTraceCallbackImpl(TBackTraceCallback callback);
+TUnwindFrameCallback GetUnwindFrameCallbackImpl() noexcept;
 
 void AddToStaticUdfRegistry(const TYqlUdfStaticLibrary* library);
 
@@ -209,6 +215,7 @@ extern "C" YQL_UDF_API ui32 AbiVersion();
 extern "C" YQL_UDF_API void BindSymbols(const NYql::NUdf::TStaticSymbols& symbols);
 #endif
 extern "C" YQL_UDF_API void SetBackTraceCallback(NYql::NUdf::TBackTraceCallback callback);
+extern "C" YQL_UDF_API NYql::NUdf::TUnwindFrameCallback GetUnwindFrameCallback() noexcept;
 
 namespace NYql::NUdf {
 

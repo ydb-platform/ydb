@@ -2,16 +2,19 @@
 
 #include <ydb/core/base/fulltext.h>
 #include <ydb/core/base/fulltext_query.h>
+#include <ydb/core/base/fulltext_regex.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/kqp/common/kqp_expr_helpers.h>
 #include <ydb/library/json_index/json_index.h>
 #include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/opt/kqp_opt.h>
+#include <ydb/core/protos/kqp_table_sink.pb.h>
 #include <ydb/core/kqp/opt/rbo/kqp_olap_expr_inspection.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+#include <ydb/core/kqp/query_plan/table_label.h>
 #include <ydb/library/formats/arrow/protos/ssa.pb.h>
 #include <ydb/library/yql/dq/actors/protos/dq_stats.pb.h>
 #include <ydb/library/yql/dq/opt/dq_opt.h>
@@ -72,6 +75,22 @@ std::string RemoveForbiddenChars(std::string s) {
     return NYql::IsUtf8(s)? s: "Non-UTF8 string";
 }
 
+NJson::TJsonValue ExplainRegexCandidates(const NFulltext::TRegexCandidates& candidates) {
+    using EOp = NFulltext::TRegexCandidates::EOp;
+    if (candidates.Op == EOp::Term) {
+        return candidates.Term;
+    }
+    if (candidates.Op == EOp::Any) {
+        return true;
+    }
+    NJson::TJsonValue result;
+    auto& children = result[candidates.Op == EOp::And ? "AllOf" : "AnyOf"];
+    for (const auto& child : candidates.Children) {
+        children.AppendValue(ExplainRegexCandidates(child));
+    }
+    return result;
+}
+
 struct TTableRead: public NYql::TSortingOperator<NYql::ERequestSorting::ASC> {
     EPlanTableReadType Type = EPlanTableReadType::Unspecified;
     TVector<TString> LookupBy;
@@ -120,6 +139,13 @@ struct TSerializerCtx {
         , TypeCtx(typeCtx)
         , OptimizeCtx(optCtx)
     {}
+
+    NJson::TJsonValue TableLabel(const TKikimrTableDescription& table, const TString& path) const {
+        if (TablesData->IsBoundPath(path)) {
+            return DeferredTableLabel(path, Database);
+        }
+        return table.RelativePath ? *table.RelativePath : path;
+    }
 
     TMap<TString, TTableInfo> Tables;
     TMap<TString, TExprNode::TPtr> BindNameToStage;
@@ -634,7 +660,7 @@ private:
             readInfo.Type = EPlanTableReadType::Lookup;
             TString tablePath(tableLookup.Table().Path().Value());
             auto& tableData = SerializerCtx.TablesData->GetTable(SerializerCtx.Cluster, tablePath);
-            planNode.NodeInfo["Table"] = tableData.RelativePath ? *tableData.RelativePath : tablePath;
+            planNode.NodeInfo["Table"] = SerializerCtx.TableLabel(tableData, tablePath);
             planNode.NodeInfo["Path"] = tablePath;
 
             readInfo.Columns.reserve(tableLookup.Columns().Size());
@@ -721,6 +747,10 @@ private:
             TVector<TString> readColumns;
             readColumns.reserve(vectorSearch.Columns().Size());
             for (const auto& column : vectorSearch.Columns()) {
+                if (vectorSearch.ScoreColumn().IsValid() && column.Value() == vectorSearch.ScoreColumn().Cast().Value()) {
+                    planNode.NodeInfo["VectorScores"] = true;
+                    continue;
+                }
                 columns.AppendValue(column.Value());
                 readColumns.push_back(TString(column.Value()));
                 if (postingMeta && !postingMeta->Columns.contains(readColumns.back())) {
@@ -729,7 +759,7 @@ private:
             }
 
             if (!covered) {
-                planNode.NodeInfo["Table"] = tableData.RelativePath ? *tableData.RelativePath : tablePath;
+                planNode.NodeInfo["Table"] = SerializerCtx.TableLabel(tableData, tablePath);
                 planNode.NodeInfo["Path"] = tablePath;
 
                 TTableRead readInfo;
@@ -782,7 +812,7 @@ private:
     template<typename TColumnsIterator>
     void ProcessReadRangesCommon(const TReadRangesParams& params, TTableRead& readInfo, TOperator& op, TQueryPlanNode& planNode, TColumnsIterator columnsIter) {
         auto& tableData = SerializerCtx.TablesData->GetTable(SerializerCtx.Cluster, params.TablePath);
-        op.Properties["Table"] = tableData.RelativePath ? *tableData.RelativePath : params.TablePath;
+        op.Properties["Table"] = SerializerCtx.TableLabel(tableData, params.TablePath);
         op.Properties["Path"] = params.TablePath;
         planNode.NodeInfo["Tables"].AppendValue(op.Properties["Table"]);
 
@@ -943,12 +973,21 @@ private:
                     || indexDesc->Type == TIndexDescription::EType::GlobalFulltextCompactRelevance);
 
                 auto& desc = std::get<NKikimrSchemeOp::TFulltextIndexDescription>(indexDesc->SpecializedIndexDescription);
-                for(const auto& column: readColumns) {
+                for(const auto& column: sourceSettings.QueryColumns()) {
                     for(const auto& analyzer: desc.settings().columns()) {
-                        if (analyzer.column() == column) {
-                            const auto terms = mode.empty()
-                                ? NFulltext::BuildSearchTerms(literal, analyzer.analyzers())
-                                : NFulltext::BuildStringMatchTerms(literal, mode, escape, analyzer.analyzers());
+                        if (analyzer.column() == column.Value()) {
+                            TVector<TString> terms;
+                            if (mode == "REGEX") {
+                                const auto candidates = NFulltext::BuildRegexCandidates(literal, analyzer.analyzers());
+                                op.Properties["RegexPostingFilters"].AppendValue(ExplainRegexCandidates(candidates));
+                                terms = candidates.UniqueTerms();
+                            } else if (mode.empty()) {
+                                for (auto& term : NFulltext::BuildSearchTermsStructured(literal, analyzer.analyzers())) {
+                                    terms.push_back(std::move(term.Token));
+                                }
+                            } else {
+                                terms = NFulltext::BuildStringMatchTerms(literal, mode, escape, analyzer.analyzers());
+                            }
                             for(const auto& term: terms) {
                                 searchTerms.push_back(term);
                             }
@@ -972,6 +1011,10 @@ private:
 
         if (settings.ItemsLimit) {
             op.Properties["ItemsLimit"] = GetExprStr(TExprBase(settings.ItemsLimit), true);
+        }
+
+        if (settings.IsSorted()) {
+            op.Properties["Sorted"] = true;
         }
 
         if (settings.SkipLimit) {
@@ -1188,28 +1231,23 @@ private:
         if (dataSinkCategory == NYql::KqpTableSinkName) {
             auto settings = sinkLike.Settings().template Cast<TKqpTableSinkSettings>();
 
-            NKikimrKqp::TKqpTableSinkSettings tableSinkSettings;
-            {
-                YDB_LOG_ENSURE(stagePlanNode.StageProto);
-                bool found = false;
-                for (const auto& protoSink : stagePlanNode.StageProto->GetSinks()) {
-                    if (FromString<ui32>(TStringBuf(sinkLike.Index())) == protoSink.GetOutputIndex()
-                            && protoSink.HasInternalSink()
-                            && protoSink.GetInternalSink().GetSettings().UnpackTo(&tableSinkSettings)) {
-                                found = true;
-                                break;
+            YDB_LOG_ENSURE(stagePlanNode.StageProto);
+            const auto outputIndex = FromString<ui32>(TStringBuf(sinkLike.Index()));
+            auto findSettings = [outputIndex](const auto& outputs) -> const NKikimrKqp::TKqpTableSinkSettings* {
+                for (const auto& output : outputs) {
+                    if (output.GetOutputIndex() == outputIndex && output.HasInternalSink()
+                        && output.GetInternalSink().HasTableSinkSettings()) {
+                        return &output.GetInternalSink().GetTableSinkSettings();
                     }
                 }
-                for (const auto& protoTransform : stagePlanNode.StageProto->GetOutputTransforms()) {
-                    if (FromString<ui32>(TStringBuf(sinkLike.Index())) == protoTransform.GetOutputIndex()
-                            && protoTransform.HasInternalSink()
-                            && protoTransform.GetInternalSink().GetSettings().UnpackTo(&tableSinkSettings)) {
-                                found = true;
-                                break;
-                    }
-                }
-                YDB_LOG_ENSURE(found);
+                return nullptr;
+            };
+            const auto* sinkSettings = findSettings(stagePlanNode.StageProto->GetOutputTransforms());
+            if (!sinkSettings) {
+                sinkSettings = findSettings(stagePlanNode.StageProto->GetSinks());
             }
+            YDB_LOG_ENSURE(sinkSettings);
+            const auto& tableSinkSettings = *sinkSettings;
 
             TString tablePath;
             TTableWrite writeInfo;
@@ -1241,7 +1279,7 @@ private:
             if (settings.Mode().StringValue() != "fill_table") {
                 tablePath = settings.Table().Path().StringValue();
                 const auto& tableData = SerializerCtx.TablesData->GetTable(SerializerCtx.Cluster, tablePath);
-                op.Properties["Table"] = tableData.RelativePath ? *tableData.RelativePath : tablePath;
+                op.Properties["Table"] = SerializerCtx.TableLabel(tableData, tablePath);
                 op.Properties["Path"] = tablePath;
             } else {
                 const auto originalPathNode = GetSetting(settings.Settings().Ref(), "OriginalPath");
@@ -2256,7 +2294,7 @@ private:
 
         TOperator op;
         op.Properties["Name"] = readName;
-        op.Properties["Table"] = tableData.RelativePath ? *tableData.RelativePath : tablePath;
+        op.Properties["Table"] = SerializerCtx.TableLabel(tableData, tablePath);
         op.Properties["Path"] = tablePath;
         auto& columns = op.Properties["ReadColumns"];
         for (auto const& col : lookup.Columns()) {
@@ -2350,7 +2388,7 @@ private:
             std::string ColumnName{};
         };
         auto& tableData = SerializerCtx.TablesData->GetTable(SerializerCtx.Cluster, tablePath);
-        op.Properties["Table"] = tableData.RelativePath ? *tableData.RelativePath : tablePath;
+        op.Properties["Table"] = SerializerCtx.TableLabel(tableData, tablePath);
         op.Properties["Path"] = tablePath;
         planNode.NodeInfo["Tables"].AppendValue(op.Properties["Table"]);
         TVector<TKeyPartRange> scanRangeDescr(tableData.Metadata->KeyColumnNames.size());
@@ -2674,6 +2712,8 @@ void PhyQuerySetTxPlans(NKqpProto::TKqpPhyQuery& queryProto, const TKqpPhysicalQ
             serializer.Serialize();
             NJsonWriter::TBuf writer;
             writer.SetIndentSpaces(2);
+            // SSA constants may contain NaN or infinities, which are not JSON numbers.
+            writer.SetWriteNanAsString(true);
             serializer.WriteToJson(writer);
             queryProto.MutableTransactions(txId)->SetPlan(writer.Str());
         });

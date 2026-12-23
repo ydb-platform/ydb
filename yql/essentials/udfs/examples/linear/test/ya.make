@@ -7,5 +7,9 @@ DEPENDS(
     yql/essentials/udfs/examples/linear
 )
 
+DATA(
+    arcadia/yql/essentials/data/language/langver.json
+)
+
 END()
 

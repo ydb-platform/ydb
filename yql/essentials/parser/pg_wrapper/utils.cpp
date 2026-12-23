@@ -113,13 +113,9 @@ TExtensionsRegistry::TExtensionsRegistry()
     Y_UNUSED(TouchReadTableApi());
 }
 
-std::shared_ptr<TExtensionsRegistry>& TExtensionsRegistry::InstanceShared() {
-    return *Singleton<std::shared_ptr<TExtensionsRegistry>>(std::make_shared<TExtensionsRegistry>());
-}
-
 TExtensionsRegistry& TExtensionsRegistry::Instance() {
-    static TExtensionsRegistry* instance = InstanceShared().get();
-    return *instance;
+    // Extension cleanup runs during destruction of the TLS singleton (priority 1).
+    return *SingletonWithPriority<TExtensionsRegistry, 0>();
 }
 
 void TExtensionsRegistry::InitThread() {
@@ -127,7 +123,9 @@ void TExtensionsRegistry::InitThread() {
 }
 
 void TExtensionsRegistry::CleanupThread() {
-    Impl_->CleanupThread();
+    if (PgExtIndexMax) {
+        Instance().Impl_->CleanupThread();
+    }
 }
 
 void TExtensionsRegistry::Load(ui32 extensionIndex, const TString& name, const TString& path) {

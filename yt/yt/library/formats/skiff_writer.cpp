@@ -956,7 +956,10 @@ ISchemalessFormatWriterPtr CreateWriterForSkiff(
 {
     try {
         auto config = NYTree::ConvertTo<TSkiffFormatConfigPtr>(attributes);
-        auto skiffSchemas = ParseSkiffSchemas(config->SkiffSchemaRegistry, config->TableSkiffSchemas);
+        auto skiffSchemas = ParseSkiffSchemas(
+            config->SkiffSchemaRegistry,
+            config->AvroSchemaRegistry,
+            config->TableSkiffSchemas);
 
         auto copySchemas = schemas;
         if (config->OverrideIntermediateTableSchema) {

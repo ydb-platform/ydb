@@ -9,6 +9,7 @@
 
 #include <util/string/cast.h>
 
+#include <atomic>
 #include <thread>
 
 using namespace NYdb;
@@ -23,18 +24,26 @@ public:
     {
     }
 
-    grpc::Status ListEndpoints([[maybe_unused]] grpc::ServerContext* context,
-                               [[maybe_unused]] const Ydb::Discovery::ListEndpointsRequest* request,
+    grpc::Status ListEndpoints(grpc::ServerContext*,
+                               const Ydb::Discovery::ListEndpointsRequest* request,
                                Ydb::Discovery::ListEndpointsResponse* response) override {
         if (Paused_.load()) {
             return grpc::Status(grpc::StatusCode::UNAVAILABLE, "Server is paused");
         }
 
+        if (!request->snapshot_hash().empty()) {
+            ++EarlyDeadlines;
+            return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "proxy deadline");
+        }
         Ydb::Discovery::ListEndpointsResult result;
-        auto info = result.add_endpoints();
-        info->set_address("localhost");
-        info->set_port(Port_);
-        info->set_node_id(1);
+        if (AdvertiseEndpoint) {
+            auto* info = result.add_endpoints();
+            info->set_address("localhost");
+            info->set_port(Port_);
+            info->set_node_id(1);
+        } else {
+            result.set_snapshot_hash("empty");
+        }
 
         response->mutable_operation()->mutable_result()->PackFrom(result);
         response->mutable_operation()->set_id("ydb://operation/1");
@@ -46,6 +55,9 @@ public:
     void SetPort(int port) {
         Port_ = port;
     }
+
+    std::atomic_bool AdvertiseEndpoint = true;
+    std::atomic_uint EarlyDeadlines = 0;
 
 private:
     int Port_;
@@ -142,15 +154,14 @@ protected:
 
         DisoveryService_->SetPort(port);
 
-        Driver_ = std::make_unique<TDriver>(TDriverConfig()
+        DriverConfig_ = TDriverConfig()
             .SetEndpoint("localhost:" + std::to_string(port))
             .SetDatabase(database)
-            .SetDiscoveryMode(EDiscoveryMode::Async)
-        );
+            .SetDiscoveryMode(EDiscoveryMode::Async);
     }
 
     TDriver GetDriver() {
-        return *Driver_;
+        return TDriver(DriverConfig_);
     }
 
     void PauseServer() {
@@ -159,6 +170,10 @@ protected:
 
     void UnpauseServer() {
         Paused_.store(false);
+    }
+
+    TDiscoveryProxy& Discovery() {
+        return *DisoveryService_;
     }
 
 private:
@@ -170,7 +185,7 @@ private:
     std::unique_ptr<TQueryProxy> QueryService_;
     std::unique_ptr<grpc::Server> Server_;
 
-    std::unique_ptr<TDriver> Driver_;
+    TDriverConfig DriverConfig_;
 };
 
 
@@ -204,4 +219,24 @@ TEST_F(ServerRestartTest, RestartOnGetSession) {
     thread.join();
 
     ASSERT_EQ(client.GetActiveSessionCount(), 0);
+}
+
+TEST_F(ServerRestartTest, DiscoverRecoveredEndpointDuringPollBackoff) {
+    auto& discovery = Discovery();
+    discovery.AdvertiseEndpoint = false;
+    TQueryClient client(GetDriver());
+
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (discovery.EarlyDeadlines < 2 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(10ms);
+    }
+    ASSERT_EQ(discovery.EarlyDeadlines.load(), 2u);
+    std::this_thread::sleep_for(1s); // A fast deadline reply must put discovery into backoff.
+    ASSERT_EQ(discovery.EarlyDeadlines.load(), 2u);
+
+    discovery.AdvertiseEndpoint = true;
+    auto query = client.ExecuteQuery("SELECT 1", TTxControl::BeginTx().CommitTx());
+    ASSERT_TRUE(query.Wait(TDuration::Seconds(5)));
+    const auto& result = query.GetValueSync();
+    ASSERT_TRUE(result.IsSuccess()) << result.GetIssues().ToString();
 }

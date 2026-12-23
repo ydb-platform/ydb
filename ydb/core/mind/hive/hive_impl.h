@@ -116,6 +116,12 @@ inline IOutputStream& operator <<(IOutputStream& out, NKikimr::NHive::TSequencer
 namespace NKikimr {
 namespace NHive {
 
+struct TFindBestNodeOptions {
+    TNodeId SuggestedNodeId = 0;
+    const TNodeFilter* TargetNodeFilter = nullptr;
+    ENodeOverloadPolicy OverloadPolicy = ENodeOverloadPolicy::RespectMoveThreshold;
+};
+
 TResourceRawValues ResourceRawValuesFromMetrics(const NKikimrTabletBase::TMetrics& metrics);
 NKikimrTabletBase::TMetrics MetricsFromResourceRawValues(const TResourceRawValues& values);
 TResourceRawValues ResourceRawValuesFromMetrics(const NKikimrHive::TTabletMetrics& tabletMetrics);
@@ -160,7 +166,7 @@ TString GetTabletTypeShortName(TTabletTypes::EType type);
 TTabletTypes::EType GetTabletTypeByShortName(const TString& name);
 TString GetTypesHtml(const std::set<TTabletTypes::EType>& typesToShow, const std::unordered_map<TTabletTypes::EType, NKikimrConfig::THiveTabletLimit>& tabletLimits);
 
-class THive : public TActor<THive>, public TTabletExecutedFlat, public THiveSharedSettings {
+class THive : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<THive>>, public TTabletExecutedFlat, public THiveSharedSettings {
 public:
     using IActorOps::Register;
 
@@ -276,7 +282,6 @@ protected:
 
     friend struct TStoragePoolInfo;
 
-    bool IsSafeOperation(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorContext& ctx);
     bool IsItPossibleToStartBalancer(EBalancerType balancerType);
     // balancerType is empty when the suppression is not about a specific type
     void LogBalancerNotStarted(const TString& balancerType, EBalancerSuppressReason reason);
@@ -579,7 +584,7 @@ protected:
     std::queue<TTabletId> ResumeTenantTabletsQueue;
     bool NotEnoughResources = false;
     std::queue<TFullTabletId> ProcessTabletMetricsQueue;
-    ui64 LastProtoMetricsRevision = 0;
+    ui64 LastMetricsRevision = 0;
 
     struct TPendingCreateTablet {
         NKikimrHive::TEvCreateTablet CreateTablet;
@@ -813,7 +818,8 @@ protected:
     struct TNotEnoughResources {};
     using TBestNodeResult = std::variant<TNodeInfo*, TNoNodeFound, TTooManyTabletsStarting, TNotEnoughResources>;
 
-    TBestNodeResult FindBestNode(const TTabletInfo& tablet, TNodeId suggestedNodeId = 0);
+    // TargetNodeFilter restricts the scan after preferred and suggested nodes are checked.
+    TBestNodeResult FindBestNode(const TTabletInfo& tablet, const TFindBestNodeOptions& options = {});
 
     struct TSelectedNode {
         double Usage;
@@ -951,8 +957,8 @@ public:
     TTabletMetricsAggregates DefaultResourceMetricsAggregates;
     ui64 MetricsWindowSize = TDuration::Minutes(1).MilliSeconds();
     const TTabletMetricsAggregates& GetDefaultResourceMetricsAggregates() const;
-    ui64 AllocateProtoMetricsRevision() {
-        const ui64 revision = ++LastProtoMetricsRevision;
+    ui64 AllocateMetricsRevision() {
+        const ui64 revision = ++LastMetricsRevision;
         Y_ABORT_UNLESS(revision != 0);
         return revision;
     }
@@ -1241,8 +1247,20 @@ public:
         return CurrentConfig.GetLessSystemTabletsMoves();
     }
 
+    double GetDataCenterImbalanceToBalance() const {
+        return std::max(0.0, CurrentConfig.GetDataCenterImbalanceToBalance());
+    }
+
+    int GetMaxMovementsOnDataCenterBalancer() const {
+        return static_cast<int>(std::min<ui64>(CurrentConfig.GetMaxMovementsOnDataCenterBalancer(), std::numeric_limits<int>::max()));
+    }
+
     ui64 GetMaxPingsInFlight() const {
         return CurrentConfig.GetMaxPingsInFlight();
+    }
+
+    TDuration GetNodeRestartPenaltyCooldown() const {
+        return TDuration::Seconds(CurrentConfig.GetNodeRestartPenaltyCooldownSeconds());
     }
 
     ui64 GetNodeRestartsForPenalty() const {
@@ -1370,6 +1388,20 @@ protected:
     THiveStats GetStats() const;
     template<std::forward_iterator TIter>
     THiveStats GetStats(TIter begin, TIter end) const;
+
+    // Tablet counts per data center among the nodes of one segment. Only nodes which are alive, not down
+    // and have a known data center are considered.
+    template<std::forward_iterator TIter>
+    TDataCenterBalanceStats GetDataCenterBalanceStats(TIter begin, TIter end) const;
+    // Leaders not tied to particular data centers: without data center preferences and not sticking together in one
+    bool IsTabletCountedForDataCenterBalance(const TTabletInfo& tablet) const;
+    // Recounts a running tablet in its node's DataCenterBalanceTablets after its settings changed
+    void UpdateTabletCountedForDataCenterBalance(TTabletInfo& tablet);
+    // If tablet counts in data centers of the segment need balancing, returns settings of the balancer
+    template<std::forward_iterator TIter>
+    std::optional<TBalancerSettings> CheckDataCenterBalance(const TSegmentId& segmentId, TIter begin, TIter end) const;
+    // Max data center imbalance over the segments, for counters
+    double GetMaxDataCenterImbalance() const;
     void RemoveNodeFromSegments(TNodeInfo* node);
     void RemoveNodeFromSegments(TNodeId nodeId);
     void UpdateNodeSegments(TNodeInfo* node);

@@ -18,7 +18,7 @@ Y_UNIT_TEST_SUITE(Get) {
     {
         TArrayHolder<TEvBlobStorage::TEvGet::TQuery> getQueries{new TEvBlobStorage::TEvGet::TQuery[1]};
         getQueries[0].Id = blobId;
-        auto ev = std::make_unique<TEvBlobStorage::TEvGet>(getQueries, 1, TInstant::Max(),
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(getQueries, 1, TInstant::Max(),
                 NKikimrBlobStorage::AsyncRead, mustRestoreFirst, isIndexOnly, forceBlockTabletData);
         ev->ReaderTabletData = readerTabletData;
         test.Runtime->WrapInActorContext(test.Edge, [&] {
@@ -38,7 +38,7 @@ Y_UNIT_TEST_SUITE(Get) {
     void SendPut(const TTestInfo &test, const TLogoBlobID &blobId, const TString &data,
             NKikimrProto::EReplyStatus status)
     {
-        std::unique_ptr<IEventBase> ev = std::make_unique<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max());
+        std::unique_ptr<IEventBase> ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max());
 
         test.Runtime->WrapInActorContext(test.Edge, [&] {
             SendToBSProxy(test.Edge, test.Info->GroupID, ev.release());
@@ -77,7 +77,7 @@ Y_UNIT_TEST_SUITE(Get) {
                         auto result = std::make_unique<TEvBlobStorage::TEvVGetResult>();
                         result->MakeError(NKikimrProto::ERROR, "part is unavailable",
                             ev->Get<TEvBlobStorage::TEvVGet>()->Record);
-                        env.Runtime->Send(new IEventHandle(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie),
+                        env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie),
                             ev->Sender.NodeId());
                         return false;
                     }
@@ -87,7 +87,7 @@ Y_UNIT_TEST_SUITE(Get) {
 
             const TInstant deadline = env.Now() + TDuration::Seconds(10);
             env.Runtime->WrapInActorContext(test.Edge, [&] {
-                SendToBSProxy(test.Edge, test.Info->GroupID, new TEvBlobStorage::TEvGet(
+                SendToBSProxy(test.Edge, test.Info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvGet>(
                     id, 0, 0, deadline, NKikimrBlobStorage::FastRead, mustRestoreFirst));
             });
             auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(
@@ -121,15 +121,16 @@ Y_UNIT_TEST_SUITE(Get) {
         constexpr ui32 size = 100;
         TString data(size, 'a');
         TLogoBlobID originalBlobId(tabletId, tabletGeneration, 0, 0, size, 0);
+        const TLogoBlobID secondBlobId(tabletId, tabletGeneration, 1, 0, size, 0);
 
-        // check that TEvGet returns OK without reader params
         SendPut(test, originalBlobId, data, NKikimrProto::OK);
+        SendPut(test, secondBlobId, data, NKikimrProto::OK);
         // check that TEvGet returns OK with reader params
         SendGet(test, originalBlobId, data, NKikimrProto::OK, TEvBlobStorage::TEvGet::TReaderTabletData(tabletId, tabletGeneration));
 
         // block tablet generation
         ui32 blockedTabletGeneration = tabletGeneration + 1;
-        auto ev = std::make_unique<TEvBlobStorage::TEvBlock>(tabletId, blockedTabletGeneration, TInstant::Max());
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvBlock>(tabletId, blockedTabletGeneration, TInstant::Max());
 
         test.Runtime->WrapInActorContext(test.Edge, [&] {
             SendToBSProxy(test.Edge, test.Info->GroupID, ev.release());
@@ -139,11 +140,30 @@ Y_UNIT_TEST_SUITE(Get) {
         UNIT_ASSERT_EQUAL(handle->Type, TEvBlobStorage::EvBlockResult);
         auto blockResult = handle->Get<TEvBlobStorage::TEvBlockResult>();
         UNIT_ASSERT(blockResult);
+        UNIT_ASSERT_VALUES_EQUAL(blockResult->Status, NKikimrProto::OK);
 
         // check that TEvGet still returns OK for blocked generation without reader params
         SendGet(test, originalBlobId, data, NKikimrProto::OK);
         // check that now TEvGet returns BLOCKED for blocked generation with reader params
         SendGet(test, originalBlobId, data, NKikimrProto::BLOCKED, TEvBlobStorage::TEvGet::TReaderTabletData(tabletId, tabletGeneration));
+
+        // Exceed the single Get query limit with two distinct blobs to force a MultiGet.
+        constexpr ui32 queryCount = 10'001;
+        TArrayHolder<TEvBlobStorage::TEvGet::TQuery> queries(new TEvBlobStorage::TEvGet::TQuery[queryCount]);
+        for (ui32 i = 0; i < queryCount; ++i) {
+            queries[i].Set(i % 2 ? secondBlobId : originalBlobId);
+        }
+        auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(queries, queryCount, TInstant::Max(), NKikimrBlobStorage::AsyncRead);
+        get->ReaderTabletData = {tabletId, tabletGeneration};
+        test.Runtime->WrapInActorContext(test.Edge, [&] {
+            SendToBSProxy(test.Edge, test.Info->GroupID, get.release());
+        });
+        auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(test.Edge);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::BLOCKED);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->ResponseSz, queryCount);
+        for (ui32 i = 0; i < queryCount; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Responses[i].Status, NKikimrProto::BLOCKED);
+        }
     }
 
     Y_UNIT_TEST(TestForceBlockTabletDataWithIndexRestoreGetRequest) {

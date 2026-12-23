@@ -249,18 +249,6 @@ BELONGS Lib/ya.make
     Files with this license:
         Lib/ctypes/macholib/README.ctypes [3:3]
 
-KEEP     Apache-2.0           25d6998a982e789fc9ddc50a8f220b94
-BELONGS Lib/ya.make
-    License text:
-            "/etc/apache2/mime.types",                  # Apache 2
-    Scancode info:
-        Original SPDX id: Apache-2.0
-        Score           : 100.00
-        Match type      : REFERENCE
-        Links           : http://www.apache.org/licenses/, http://www.apache.org/licenses/LICENSE-2.0, https://spdx.org/licenses/Apache-2.0
-    Files with this license:
-        Lib/mimetypes.py [53:53]
-
 KEEP     BSD-3-Clause         27f0cfb340e0af6e181354e20ee0b92e
 BELONGS Lib/ya.make
     Note: matched license text is too long. Read it in the source files.
@@ -435,7 +423,7 @@ BELONGS Lib/ya.make
         Match type      : NOTICE
         Links           : https://github.com/nexB/scancode-toolkit/tree/develop/src/licensedcode/data/licenses/unknown-license-reference.LICENSE
     Files with this license:
-        Lib/_pydatetime.py [1196:1196]
+        Lib/_pydatetime.py [1206:1206]
 
 KEEP     MIT AND Apache-2.0   451f44d41ca04c35a541c85bdc284bb3
 BELONGS Lib/ya.make
@@ -1123,6 +1111,18 @@ BELONGS Lib/ya.make
         Lib/xml/etree/ElementPath.py [50:51]
         Lib/xml/etree/ElementTree.py [37:38]
         Lib/xml/etree/__init__.py [32:33]
+
+KEEP     Apache-2.0           dfd0a0de8ab3202ed393dc0517e7f7eb
+BELONGS Lib/ya.make
+    License text:
+                "/etc/apache2/mime.types",                  # Apache 2
+    Scancode info:
+        Original SPDX id: Apache-2.0
+        Score           : 100.00
+        Match type      : REFERENCE
+        Links           : http://www.apache.org/licenses/, http://www.apache.org/licenses/LICENSE-2.0, https://spdx.org/licenses/Apache-2.0
+    Files with this license:
+        Lib/mimetypes.py [59:59]
 
 KEEP     Zlib                 e016c8b3c4399311d17cf74e14e4c31b
 BELONGS Modules/_sqlite/ya.make

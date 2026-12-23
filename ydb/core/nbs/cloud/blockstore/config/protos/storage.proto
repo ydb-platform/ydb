@@ -170,7 +170,9 @@ message TStorageServiceConfig
     optional bool UseDirectSessionTransport = 31;
 
     // Defaults to true. When false, NBS does not calculate or attach per-block
-    // checksums and DDisk/PersistentBuffer ignore checksum machinery.
+    // checksums to requests. When explicitly set for embedded NBS, this also
+    // overrides GlobalDDiskConfig.EnableChecksums for DDisk payload checksums
+    // and integrity chunks. PersistentBuffer always checksums its on-disk records.
     optional bool EnableChecksums = 32;
 
     // Defaults to false. When true (and EnableChecksums is true), DDisk and

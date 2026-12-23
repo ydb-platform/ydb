@@ -228,9 +228,9 @@ Y_UNIT_TEST_SUITE(BSCMovePDisk) {
             // "Attach" source drive to the destination PDisk.
             // This is a mock operation that simulates the drive being moved.
             TActorId edge = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId);
-            auto* evChangeState = new TEvMoveDrive(srcPDiskState);
+            auto* evChangeState = NActors::NewEvent<TEvMoveDrive>(srcPDiskState);
             TActorId destinationPDiskActorId = MakeBlobStoragePDiskID(destinationNodeId, destinationPDiskId);
-            env.Runtime->Send(new IEventHandle(destinationPDiskActorId, edge, evChangeState), destinationNodeId);
+            env.Runtime->Send(IEventHandle::Create(destinationPDiskActorId, edge, evChangeState), destinationNodeId);
         }
 
         // Execute the move PDisk command. This command will remove source PDisk.
@@ -248,7 +248,7 @@ Y_UNIT_TEST_SUITE(BSCMovePDisk) {
         {
             TActorId edge = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId);
             env.Runtime->WrapInActorContext(edge, [&] {
-                auto* ev = new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead);
+                auto* ev = NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead);
                 SendToBSProxy(edge, groupId, ev);
             });
             auto ev = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge);
@@ -312,9 +312,9 @@ Y_UNIT_TEST_SUITE(BSCMovePDisk) {
         StopPDisk(env, destination);
         auto srcPDiskState = env.PDiskMockStates[std::make_pair(source.first, source.second)];
         TActorId edge = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId);
-        auto *evChangeState = new TEvMoveDrive(srcPDiskState);
+        auto *evChangeState = NActors::NewEvent<TEvMoveDrive>(srcPDiskState);
         TActorId destinationPDiskActorId = MakeBlobStoragePDiskID(destination.first, destination.second);
-        env.Runtime->Send(new IEventHandle(destinationPDiskActorId, edge, evChangeState), destination.first);
+        env.Runtime->Send(IEventHandle::Create(destinationPDiskActorId, edge, evChangeState), destination.first);
         const auto response = InvokeMovePDisk(env, source, destination);
         UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
         WaitForPDiskRestart(env);

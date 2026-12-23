@@ -464,12 +464,9 @@ namespace NKikimr {
         }
 
         if (AppData()->FeatureFlags.GetEnableVDiskThrottling()) {
-            auto snapshot = Hull->GetSnapshot(); // THullDsSnap
-            auto& logoBlobsSnap = snapshot.LogoBlobsSnap; // TLogoBlobsSnapshot
-            auto& sliceSnap = logoBlobsSnap.SliceSnap; // TLevelSliceSnapshot
-
-            ui64 sstCount = sliceSnap.GetLevel0SstsNum();
-            ui64 dataInplacedSize = logoBlobsSnap.AllLevelsDataInplaced;
+            const auto& logoBlobs = *Hull->GetHullDs()->LogoBlobs;
+            const ui64 sstCount = logoBlobs.CurSlice->Level0CurSstsNum();
+            const ui64 dataInplacedSize = logoBlobs.GetAllLevelsDataInplaced();
             float occupancy = 1.f - VCtx->GetOutOfSpaceState().GetFreeSpaceShare();
 
             auto now = ctx.Now();
@@ -502,7 +499,7 @@ namespace NKikimr {
                     auto left = EmergencyQueue->GetHeadEventSize() - bytes;
                     auto duration = ThrottlingController->BytesToDuration(left);
                     duration += TDuration::MilliSeconds(1);
-                    ctx.Schedule(duration, new TEvKickEmergencyPutQueue);
+                    ctx.Schedule(duration, NActors::NewEvent<TEvKickEmergencyPutQueue>());
                     KickInFlight = true;
                 }
 

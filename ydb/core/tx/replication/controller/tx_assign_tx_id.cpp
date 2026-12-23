@@ -22,11 +22,21 @@ void PersistAssignedTxIds(NIceDb::TNiceDb& db, const TGlobalWriteTxsDiff& change
     }
 }
 
+TRowVersion FindAlreadyCommittedVersion(
+    const TMap<ui64, TRowVersion>& committedVersions,
+    const TReplication::TPtr& replication)
+{
+    return replication
+        ? committedVersions.Value(replication->GetId(), TRowVersion::Min())
+        : TRowVersion::Min();
+}
+
 }
 
 class TController::TTxAssignTxId: public TTxBase {
     THashMap<ui32, THolder<TEvService::TEvTxIdResult>> Result;
     bool TxIdsExhausted = false;
+    size_t AllocatedTxIdsAfterExecute = 0;
     ui64 CommitIntervalMs = 0;
 
     void Reply(const TVector<ui64>& pendingWriteTxIds) {
@@ -52,6 +62,16 @@ class TController::TTxAssignTxId: public TTxBase {
         }
     }
 
+    bool ShouldAssignAgain() const {
+        if (!Self->PendingTxId) {
+            return false;
+        }
+        if (!TxIdsExhausted) {
+            return true;
+        }
+        return Self->AllocatedTxIds->Count() > AllocatedTxIdsAfterExecute;
+    }
+
 public:
     explicit TTxAssignTxId(TController* self)
         : TTxBase("TxAssignTxId", self)
@@ -74,13 +94,21 @@ public:
             Self->PendingTxId.clear();
             return true;
         }
-        if (replication && AppData()->FeatureFlags.GetEnableCdcKeyRangeHeartbeats()) {
+        if (replication && AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning()) {
             CommitIntervalMs = replication->GetConfig().GetConsistencySettings()
                 .GetGlobal().GetCommitIntervalMilliSeconds();
         }
 
+        const auto alreadyCommittedVersion = FindAlreadyCommittedVersion(Self->CommittedVersions, replication);
+
         NIceDb::TNiceDb db(txc.DB);
-        const auto assignment = Self->GlobalWriteTxs.AssignTableWriteTxs(Self->PendingTxId, Self->IndexBuilds);
+        if (replication && Self->ShouldJoinFirstWriteTx(*replication)) {
+            Self->GlobalWriteTxs.JoinEarliestWriteTx(Self->PendingTxId);
+        }
+        const auto assignment = replication && Self->ShouldShareFirstWriteTx(*replication)
+            ? Self->GlobalWriteTxs.AssignSharedWriteTx(Self->PendingTxId)
+            : Self->GlobalWriteTxs.AssignTableWriteTxs(
+                Self->PendingTxId, Self->IndexBuilds, Self->CommittingTxId, alreadyCommittedVersion);
         Self->SaveGlobalWriteTxs(db);
         Reply(assignment.PendingWriteTxIds);
 
@@ -95,6 +123,7 @@ public:
             break;
         }
         TxIdsExhausted = !Self->PendingTxId.empty();
+        AllocatedTxIdsAfterExecute = Self->AllocatedTxIds->Count();
         return true;
     }
 
@@ -118,7 +147,7 @@ public:
 
         Self->AllocateTxIds(ctx);
 
-        if (!TxIdsExhausted && Self->PendingTxId) {
+        if (ShouldAssignAgain()) {
             Self->Execute(new TTxAssignTxId(Self), ctx);
         } else {
             Self->AssignTxIdInFlight = false;

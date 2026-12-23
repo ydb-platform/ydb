@@ -6,6 +6,8 @@
 #include <util/folder/tempdir.h>
 #include <util/stream/file.h>
 
+#include <stdexcept>
+
 using namespace NYdb::NConsoleClient;
 
 Y_UNIT_TEST_SUITE(ConfigurationManagerTests) {
@@ -229,6 +231,9 @@ Y_UNIT_TEST_SUITE(ConfigurationManagerTests) {
         TConfigurationManager config(configPath);
         config["key"].SetString("original");
 
+        auto original = config["key"];
+        auto selected = original;
+
         // Manually overwrite file
         {
             TFileOutput file(configPath);
@@ -241,6 +246,49 @@ Y_UNIT_TEST_SUITE(ConfigurationManagerTests) {
         // After reload - sees new value
         config.Reload();
         UNIT_ASSERT_VALUES_EQUAL(config["key"].AsString(), "modified");
+        // A cached value remains available until the caller explicitly refreshes it.
+        UNIT_ASSERT_VALUES_EQUAL(selected.AsString(), "original");
+        const auto refreshed = config["key"];
+        selected = refreshed;
+        UNIT_ASSERT_VALUES_EQUAL(selected.AsString(), "modified");
+        UNIT_ASSERT_VALUES_EQUAL(original.AsString(), "original");
+    }
+
+    Y_UNIT_TEST(RecoverAfterInterruptedConfigEdit) {
+        TTempDir tempDir;
+        const auto path = tempDir.Path() / "config.yaml";
+        const TString truncated = "connections: [{endpoint: localhost";
+        TFileOutput(path).Write(truncated);
+        TConfigurationManager config(path);
+        UNIT_ASSERT_VALUES_EQUAL(config["interactive.timeout"].AsDouble(2.5), 2.5);
+        // Falling back to defaults should leave the user's file available for repair.
+        UNIT_ASSERT_VALUES_EQUAL(TFileInput(path).ReadAll(), truncated);
+
+        TFileOutput(path).Write(R"(
+            connections:
+              - {name: staging, timeout: 1.5}
+              - {name: production, timeout: auto}
+            interactive:
+              enable_hints: false
+        )");
+        config.Reload();
+        auto connections = config["connections"];
+        UNIT_ASSERT(connections.IsSequence());
+        auto primary = connections[size_t{0}];
+        UNIT_ASSERT_VALUES_EQUAL(primary["timeout"].AsDouble(), 1.5);
+        auto fallback = connections[size_t{1}];
+        UNIT_ASSERT_VALUES_EQUAL(fallback["timeout"].AsDouble(2.5), 2.5);
+        UNIT_ASSERT_VALUES_EQUAL(fallback["name"].GetPath(), "connections[1].name");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(fallback["timeout"]["seconds"], std::runtime_error, "seconds");
+
+        // A settings change must preserve the recovered list, including its non-numeric sentinel.
+        config["interactive.enable_hints"].SetBool(true);
+        TConfigurationManager saved(path);
+        UNIT_ASSERT(saved["interactive.enable_hints"].AsBool());
+        auto entries = saved["connections"];
+        UNIT_ASSERT_VALUES_EQUAL(entries[size_t{0}]["name"].AsString(), "staging");
+        UNIT_ASSERT_VALUES_EQUAL(entries[size_t{1}]["name"].AsString(), "production");
+        UNIT_ASSERT_VALUES_EQUAL(entries[size_t{1}]["timeout"].AsString(), "auto");
     }
 
     Y_UNIT_TEST(DeeplyNestedPath) {

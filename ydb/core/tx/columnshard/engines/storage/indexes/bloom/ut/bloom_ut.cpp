@@ -10,6 +10,7 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_binary.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
+#include <contrib/libs/apache/arrow/cpp/src/arrow/array/util.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <yql/essentials/types/binary_json/write.h>
 
@@ -89,6 +90,25 @@ std::shared_ptr<NIndexes::TBloomIndexMeta> MakeBloomMeta(const double falsePosit
     return std::make_shared<NIndexes::TBloomIndexMeta>(BloomIndexId, "bloom", IStoragesManager::DefaultStorageId, false, columnId, request,
         NIndexes::TReadDataExtractorContainer(std::make_shared<NIndexes::TDefaultDataExtractor>()),
         NIndexes::IBitsStorageConstructor::GetDefault());
+}
+
+using TBloomCheck = std::pair<std::shared_ptr<arrow::Scalar>, bool>;
+
+void CheckBloomValues(
+    const NScheme::TTypeInfo& columnType, const std::shared_ptr<arrow::Scalar>& storedValue, const std::vector<TBloomCheck>& checks) {
+    const auto schema = MakeBloomSchema(columnType, NIndexes::NDefaults::FalsePositiveProbability, std::nullopt);
+    const auto array = arrow::MakeArrayFromScalar(*storedValue, 1).ValueOrDie();
+    const auto chunk = BuildColumnChunkFromArray(*schema, ValueColumnId, array);
+    const THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>> data = { { ValueColumnId, { chunk } } };
+    const auto index = schema->GetIndexInfo().GetIndexVerified(BloomIndexId);
+    const auto result = index->BuildIndexOptional(data, 1, schema->GetIndexInfo());
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(result->size(), 1);
+    const NArrow::NSSA::TIndexCheckOperation operation(NArrow::NSSA::TIndexCheckOperation::EOperation::Equals, true);
+    for (const auto& [value, expected] : checks) {
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            index->CheckValue(result->front()->GetData(), std::nullopt, value, operation, schema->GetIndexInfo()), expected, value->ToString());
+    }
 }
 
 }   // namespace
@@ -217,6 +237,51 @@ Y_UNIT_TEST_SUITE(TBloomReuseCompatibility) {
         const auto differentColumn = MakeBloomMeta(0.1, ValueColumnId + 1);
         UNIT_ASSERT(current->CheckModificationCompatibility(differentColumn).IsFail());
         UNIT_ASSERT(current->CheckReuseCompatibility(differentColumn).IsFail());
+    }
+}
+
+Y_UNIT_TEST_SUITE(TBloomIndexCheck) {
+    Y_UNIT_TEST(MismatchedIntegerScalars) {
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Int64), std::make_shared<arrow::Int64Scalar>(5),
+            {
+                { std::make_shared<arrow::Int32Scalar>(5), true },
+                { std::make_shared<arrow::Int32Scalar>(6), false },
+                { std::make_shared<arrow::DoubleScalar>(5.0), true },
+                { std::make_shared<arrow::DoubleScalar>(6.0), false },
+                { std::make_shared<arrow::DoubleScalar>(5.5), true },
+            });
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Uint64), std::make_shared<arrow::UInt64Scalar>(5),
+            {
+                { std::make_shared<arrow::Int32Scalar>(5), true },
+                { std::make_shared<arrow::Int32Scalar>(6), false },
+                { std::make_shared<arrow::Int32Scalar>(-1), true },
+            });
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Uint8), std::make_shared<arrow::UInt8Scalar>(5),
+            {
+                { std::make_shared<arrow::Int32Scalar>(5), true },
+                { std::make_shared<arrow::Int32Scalar>(6), false },
+                { std::make_shared<arrow::Int32Scalar>(256), true },
+            });
+    }
+
+    Y_UNIT_TEST(MismatchedFloatingScalars) {
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Float), std::make_shared<arrow::FloatScalar>(1.5f),
+            {
+                { std::make_shared<arrow::DoubleScalar>(1.5), true },
+                { std::make_shared<arrow::DoubleScalar>(2.0), false },
+                { std::make_shared<arrow::DoubleScalar>(1.50000001), true },
+            });
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Float), std::make_shared<arrow::FloatScalar>(-0.0f),
+            {
+                { std::make_shared<arrow::DoubleScalar>(0.0), true },
+            });
+    }
+
+    Y_UNIT_TEST(LargeFloatingScalarDoesNotSkipInteger) {
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Int64), std::make_shared<arrow::Int64Scalar>(9007199254740993LL),
+            {
+                { std::make_shared<arrow::DoubleScalar>(9007199254740992.0), true },
+            });
     }
 }
 

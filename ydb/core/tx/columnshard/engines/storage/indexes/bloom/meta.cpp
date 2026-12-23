@@ -2,6 +2,7 @@
 
 #include <ydb/core/formats/arrow/hash/calcer.h>
 #include <ydb/core/local_indexes/bloom/sizing.h>
+#include <ydb/core/tx/columnshard/engines/scheme/index_info.h>
 #include <ydb/core/tx/columnshard/engines/storage/chunks/data.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/bits_storage/array_power2.h>
 #include <ydb/core/tx/program/program.h>
@@ -10,14 +11,80 @@
 #include <ydb/library/formats/arrow/hash/xx_hash.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
+#include <contrib/libs/apache/arrow/cpp/src/arrow/compute/cast.h>
+#include <contrib/libs/apache/arrow/cpp/src/arrow/type_traits.h>
 #include <library/cpp/deprecated/atomic/atomic.h>
 
 #include <bit>
 #include <cmath>
+#include <limits>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
 namespace NKikimr::NOlap::NIndexes {
+
+namespace {
+
+struct TFloatingScalarValue {
+    double Value;
+    int Precision;
+};
+
+std::optional<TFloatingScalarValue> GetFloatingScalarValue(const std::shared_ptr<arrow::Scalar>& scalar) {
+    std::optional<TFloatingScalarValue> result;
+    NArrow::SwitchType(scalar->type->id(), [&](const auto& type) {
+        using T = typename std::decay_t<decltype(type)>::T;
+        if constexpr (arrow::is_physical_floating_type<T>::value) {
+            using TScalar = typename arrow::TypeTraits<T>::ScalarType;
+            result = TFloatingScalarValue{ static_cast<double>(static_cast<const TScalar&>(*scalar).value),
+                std::numeric_limits<typename T::c_type>::digits };
+        }
+        return true;
+    });
+    return result;
+}
+
+bool IsByteHashedType(const std::shared_ptr<arrow::DataType>& type) {
+    return NArrow::SwitchType(type->id(), [](const auto& typeTag) {
+        using T = typename std::decay_t<decltype(typeTag)>::T;
+        return arrow::has_string_view<T>::value;
+    });
+}
+
+// Value with byyte representation corresponding to column type
+std::shared_ptr<arrow::Scalar> GetHashableScalar(
+    const std::shared_ptr<arrow::Scalar>& value, const std::shared_ptr<arrow::DataType>& columnType) {
+    if (value->type->Equals(columnType) || (IsByteHashedType(value->type) && IsByteHashedType(columnType))) {
+        return value;
+    }
+
+    const auto sourceType = value->type->id();
+    const auto targetType = columnType->id();
+    if (!(arrow::is_integer(sourceType) || arrow::is_floating(sourceType)) ||
+        !(arrow::is_integer(targetType) || arrow::is_floating(targetType))) {
+        return nullptr;
+    }
+
+    if (const auto floating = GetFloatingScalarValue(value); floating && arrow::is_integer(targetType)) {
+        // Distinct large integers can compare equal after conversion to a floating-point type.
+        if (!std::isfinite(floating->Value) || std::abs(floating->Value) >= std::ldexp(1.0, floating->Precision)) {
+            return nullptr;
+        }
+    }
+
+    const auto casted = arrow::compute::Cast(arrow::Datum(value), columnType);
+    if (!casted.ok()) {
+        return nullptr;
+    }
+    const auto hashValue = casted->scalar();
+    if (const auto floating = GetFloatingScalarValue(hashValue); floating && (!std::isfinite(floating->Value) || floating->Value == 0)) {
+        return nullptr;
+    }
+    const auto restored = arrow::compute::Cast(*casted, value->type);
+    return restored.ok() && restored->scalar()->Equals(*value) ? hashValue : nullptr;
+}
+
+}   // namespace
 
 std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> TBloomIndexMeta::DoBuildIndexImpl(
     TChunkedBatchReader& reader, const ui32 recordsCount) const {
@@ -101,22 +168,29 @@ std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> TBloomIndexMeta::DoBui
 }
 
 bool TBloomIndexMeta::DoCheckValueImpl(const IBitsStorageViewer& data, const std::optional<ui64> category,
-    const std::shared_ptr<arrow::Scalar>& value, const NArrow::NSSA::TIndexCheckOperation& op, const TIndexInfo&) const {
+    const std::shared_ptr<arrow::Scalar>& value, const NArrow::NSSA::TIndexCheckOperation& op, const TIndexInfo& info) const {
+    auto hashValue = value;
+    if (!category) {   // for subcolumns we do not know the target type
+        hashValue = GetHashableScalar(value, info.GetColumnFieldVerified(GetColumnId())->type());
+        if (!hashValue) {
+            return true;
+        }
+    }
+
     const ui32 hashesCount = Request.ResolvedHashesCount();
-    std::set<ui64> hashes;
     YDB_LOG_VERIFY(op.GetOperation() == EOperation::Equals,
         {"op", op.DebugString()});
     const ui32 bitsCount = data.GetBitsCount();
     if (!!category) {
         for (ui64 hashSeed = 0; hashSeed < hashesCount; ++hashSeed) {
-            const ui64 hash = NArrow::NHash::TXX64::CalcForScalar(value, hashSeed);
+            const ui64 hash = NArrow::NHash::TXX64::CalcForScalar(hashValue, hashSeed);
             if (!data.Get(CombineHashes(*category, hash) % bitsCount)) {
                 return false;
             }
         }
     } else {
         for (ui64 hashSeed = 0; hashSeed < hashesCount; ++hashSeed) {
-            const ui64 hash = NArrow::NHash::TXX64::CalcForScalar(value, hashSeed);
+            const ui64 hash = NArrow::NHash::TXX64::CalcForScalar(hashValue, hashSeed);
             if (!data.Get(hash % bitsCount)) {
                 return false;
             }

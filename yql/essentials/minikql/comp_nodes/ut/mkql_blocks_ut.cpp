@@ -1,7 +1,14 @@
 #include "mkql_computation_node_ut.h"
 
+<<<<<<< HEAD
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/comp_nodes/ut/mkql_program_builder_test_utils.h>
+=======
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_block_test_helper.h>
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_program_builder_test_utils.h>
+#include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
+#include <yql/essentials/minikql/mkql_type_builder.h>
+>>>>>>> 25a5ca36dcc (Fix MiniKQL tuple and struct construction when scalar expansion produces multiple chunks)
 #include <yql/essentials/minikql/udf_value_test_support/udf_value_comparator_utils.h>
 
 #include <arrow/compute/exec_internal.h>
@@ -498,6 +505,77 @@ Y_UNIT_TEST_LLVM(TestBlockFuncWithScalar) {
 
     const auto graph = setup.BuildGraph(pgmReturn);
     AssertUnboxedValueElementEqual(graph->GetValue(), TVector<ui64>{1110, 1120, 1130});
+}
+
+Y_UNIT_TEST(TestBlockAsTupleWithChunkedScalars) {
+    TSetup<false> setup;
+    auto& pb = *setup.PgmBuilder;
+
+    // The expanded strings split after every two and three rows, respectively.
+    const TString first(MaxBlockSizeInBytes / 2, 'a');
+    const TString second(MaxBlockSizeInBytes / 3, 'b');
+    const auto left = pb.AsScalar(NTest::ConvertValueToLiteralNode(pb, TStringBuf(first)));
+    const auto right = pb.AsScalar(NTest::ConvertValueToLiteralNode(pb, TStringBuf(second)));
+    const TVector<ui64> ids{10, 20, 30, 40, 50};
+    const auto list = NTest::ConvertValueToLiteralNode(pb, ids);
+    const auto tuples = pb.Map(pb.ToBlocks(pb.ToFlow(list, {})), [&](TRuntimeNode id) {
+        return pb.BlockAsTuple({left, id, right});
+    });
+
+    const auto graph = setup.BuildGraph(pb.Collect(pb.FromBlocks(tuples)));
+    TVector<std::tuple<TStringBuf, ui64, TStringBuf>> expected;
+    for (auto id : ids) {
+        expected.emplace_back(first, id, second);
+    }
+    AssertUnboxedValueElementEqual(graph->GetValue(), expected);
+}
+
+Y_UNIT_TEST(TestBlockMemberAcrossScalarChunkBoundary) {
+    const TVector<ui64> ids{10, 20, 30};
+    const size_t limit = MaxBlockSizeInBytes / ids.size();
+    for (size_t size : {limit, limit + 1}) {
+        TSetup<false> setup;
+        auto& pb = *setup.PgmBuilder;
+        const TString text(size, 'x');
+        const auto scalar = pb.AsScalar(NTest::ConvertValueToLiteralNode(pb, TStringBuf(text)));
+        const auto list = NTest::ConvertValueToLiteralNode(pb, ids);
+        const auto result = pb.Map(pb.ToBlocks(pb.ToFlow(list, {})), [&](TRuntimeNode id) {
+            std::vector<std::pair<std::string_view, TRuntimeNode>> members{{"id", id}, {"text", scalar}};
+            return pb.BlockMember(pb.BlockAsStruct(members), "id");
+        });
+
+        const auto graph = setup.BuildGraph(pb.Collect(pb.FromBlocks(result)));
+        AssertUnboxedValueElementEqual(graph->GetValue(), ids);
+    }
+}
+
+Y_UNIT_TEST(TestBlockContainersWithChunkedScalarsWideStream) {
+    const TString first(MaxBlockSizeInBytes / 2, 'a');
+    const TString second(MaxBlockSizeInBytes / 3, 'b');
+    const TVector<TMaybe<ui64>> ids{10, 20, Nothing(), 40, 50, Nothing(), 70};
+    TVector<std::tuple<TStringBuf, TMaybe<ui64>, TStringBuf>> expected;
+    for (const auto& id : ids) {
+        expected.emplace_back(first, id, second);
+    }
+
+    TBlockHelper helper;
+    helper.WithScopedFuzzers([&] {
+        helper.RunNodeOverWideStream(
+            expected,
+            [](TSetup<false>& setup, TRuntimeNode left, TRuntimeNode id, TRuntimeNode right) {
+                return setup.PgmBuilder->BlockAsTuple({left, id, right});
+            },
+            first, ids, second);
+
+        helper.RunNodeOverWideStream(
+            ids,
+            [](TSetup<false>& setup, TRuntimeNode id, TRuntimeNode text) {
+                auto& pb = *setup.PgmBuilder;
+                std::vector<std::pair<std::string_view, TRuntimeNode>> members{{"id", id}, {"text", text}};
+                return pb.BlockMember(pb.BlockAsStruct(members), "id");
+            },
+            ids, first);
+    }, /*iterations=*/10);
 }
 
 Y_UNIT_TEST_LLVM(TestWideFromBlocks) {

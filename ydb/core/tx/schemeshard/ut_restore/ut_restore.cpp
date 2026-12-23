@@ -4654,6 +4654,38 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         };
     }
 
+    Y_UNIT_TEST_TWIN(ImportValidatesOnlyTablesWithColumnExpressions, WithExpressions) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(WithExpressions).SetupKqpProxy(WithExpressions));
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+
+        const auto plain = GenerateTestData(Utf8KeyValueScheme(), {{"a", 1}});
+        auto objects = ConvertTestData(plain);
+        TStringBuf expressionItem;
+        if constexpr (WithExpressions) {
+            for (auto& [file, contents] : ColumnExpressionBackup()) {
+                objects.emplace(TStringBuilder() << "/expression" << file, std::move(contents));
+            }
+            expressionItem = R"pb(items { source_prefix: "expression" destination_path: "/MyRoot/ExpressionTable" })pb";
+        }
+
+        ui32 validationRequests = 0;
+        auto observeRequests = runtime.AddObserver<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest>([&](const auto& ev) {
+            ++validationRequests;
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetInput().ArbitraryDefaultsSize(), 1);
+        });
+        Run(runtime, env, std::move(objects), ImportTableRequest(expressionItem));
+
+        UNIT_ASSERT_VALUES_EQUAL(validationRequests, WithExpressions ? 1u : 0u);
+        const auto shards = GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+        const auto content = ReadTable(runtime, shards.front(), "Table", {"key"}, {"key", "value"});
+        NKqp::CompareYson(plain.Data[0].YsonStr, content);
+        if constexpr (WithExpressions) {
+            TestLs(runtime, "/MyRoot/ExpressionTable", false, NLs::PathExist);
+        }
+    }
+
     Y_UNIT_TEST_TWIN(ColumnExpressionValidationRejectsPermanentErrors, MissingResult) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
@@ -5045,6 +5077,11 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         const auto port = ports.GetPort();
         TS3Mock s3(ColumnExpressionBackup(literal, /*withVirtual=*/true), TS3Mock::TSettings(port));
         UNIT_ASSERT(s3.Start());
+
+        ui32 validationRequests = 0;
+        auto observeRequests = runtime.AddObserver<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest>([&](const auto&) {
+            ++validationRequests;
+        });
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> creates(runtime, [](const auto& ev) {
             return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
                 return tx.HasCreateTable() || tx.HasCreateIndexedTable();
@@ -5057,6 +5094,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             return !creates.empty() || broken->Val() != initialBroken;
         }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL_C(broken->Val(), initialBroken, "Persisting the column expression schema broke a tablet executor");
+        UNIT_ASSERT_VALUES_EQUAL(validationRequests, 1u);
 
         // The small limit covers persisting the import schema. The subsequent create has its own redo.
         TControlBoard::SetValue(256, runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
@@ -5065,6 +5103,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
         env.TestWaitNotification(runtime, importId);
         TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(validationRequests, 1u);
         const auto table = DescribePath(runtime, "/MyRoot/Table");
         const auto& columns = table.GetPathDescription().GetTable().GetColumns();
         UNIT_ASSERT_VALUES_EQUAL(columns.size(), 4);
@@ -5119,7 +5158,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             void (TFeatureFlags::*setFeatureFlag)(bool) = nullptr, bool materializeIndexes = false) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true)
-            .EnableTablePgTypes(true).DisablePgCompatibility(false).EnableParameterizedDecimal(true)
+            .EnableTablePgTypes(true).DisablePgCompatibility(false)
             .EnableIndexMaterialization(materializeIndexes));
         auto& flags = runtime.GetAppData().FeatureFlags;
         flags.SetEnableDefaultFromExpression(true);
@@ -5922,8 +5961,11 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         }
 
         if constexpr (Reboot) {
+            const auto discoverer = lookups.front()->Sender;
+            UNIT_ASSERT(runtime.FindActor(discoverer));
             lookups.clear();
             RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+            runtime.WaitFor("previous validation discoverer stopped", [&] { return !runtime.FindActor(discoverer); });
         }
 
         if constexpr (DropDatabase) {

@@ -10,14 +10,16 @@
 
 namespace NFq::NWasmServices {
 
+class IServiceModuleSource;
+
 inline constexpr TStringBuf ServiceTransformType = "WasmService";
 
-NYql::TDqFunctionGatewayFactory::TPtr CreateServiceGatewayFactory(
-    const NConfig::TWasmServicesConfig& config, const THashMap<TString, FederatedQuery::Connection>& connections);
+NYql::TDqFunctionGatewayFactory::TPtr CreateServiceGatewayFactory(const IServiceModuleSource& source, const NConfig::TWasmServicesConfig& config,
+    const THashMap<TString, FederatedQuery::Connection>& connections);
 TString ServiceConnectionKey(const TString& id);
 TString ServiceInvocationConnection(const TString& invocation);
 TString PrepareServiceConnection(const FederatedQuery::Connection& connection, const TString& currentIamToken);
-void RegisterServiceTransforms(NYql::NDq::TDqAsyncIoFactory& factory, const NConfig::TWasmServicesConfig& config, ui32 userPool,
-    NMonitoring::TDynamicCounterPtr counters = {});
+std::shared_ptr<const IServiceModuleSource> RegisterServiceTransforms(NYql::NDq::TDqAsyncIoFactory& factory,
+    const NConfig::TWasmServicesConfig& config, ui32 userPool, NMonitoring::TDynamicCounterPtr counters = {});
 
 }   // namespace NFq::NWasmServices

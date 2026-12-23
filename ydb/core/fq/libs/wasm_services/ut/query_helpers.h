@@ -6,6 +6,7 @@
 #include <ydb/core/fq/libs/wasm_services/query/module_source.h>
 #include <ydb/core/fq/libs/wasm_services/query/query.h>
 
+#include <ydb/library/actors/core/events.h>
 #include <ydb/library/protobuf_printer/security_printer.h>
 #include <ydb/library/yql/providers/common/ut_helpers/dq_fake_ca.h>
 #include <ydb/library/yql/providers/function/proto/dq_function.pb.h>
@@ -95,12 +96,32 @@ inline THashMap<TString, FederatedQuery::Connection> TestServiceConnections(cons
     return { { name, TestServiceConnection(name) } };
 }
 
+class TDeadlineObserver final: public NActors::TDecorator {
+public:
+    TDeadlineObserver(NActors::IActor* actor, std::atomic<size_t>& wakeups)
+        : TDecorator(THolder<NActors::IActor>(actor))
+        , Wakeups(wakeups)
+    {
+    }
+
+    bool DoBeforeReceiving(TAutoPtr<NActors::IEventHandle>& event, const NActors::TActorContext&) override {
+        if (event->GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType) {
+            ++Wakeups;
+        }
+        return true;
+    }
+
+private:
+    std::atomic<size_t>& Wakeups;
+};
+
 struct TQueryTransformEnv {
     TTempFile Module;
     TTempFile Manifest;
     bool UsesStore = false;
     NYql::NDq::TDqAsyncIoFactory Factory;
     std::shared_ptr<TQueryOutput> Output = std::make_shared<TQueryOutput>();
+    std::atomic<size_t> DeadlineWakeups = 0;
     NYql::NDq::TFakeCASetup Setup;
 
     TQueryTransformEnv(const TBinding& binding, ui32 timeoutMs = 5000, ui32 batchRows = 1, ui32 batchBytes = 0, ui32 maxBufferedRows = 65536,
@@ -140,28 +161,28 @@ struct TQueryTransformEnv {
         if (binding.Protocol == EProtocol::Grpc) {
             entry->set_protocol(FederatedQuery::ExternalService::GRPC);
         }
+        std::shared_ptr<const IServiceModuleSource> source;
         UsesStore = useStore;
         if (useStore) {
             config.SetModuleSource(NFq::NConfig::TWasmServicesConfig::UDF_STORE);
             config.ClearModules();
             // Initialize the executor factory before the module exists: UDF Store
             // loads modules asynchronously after ydbd/FQ startup.
-            RegisterServiceTransforms(Factory, config, 1);
+            source = RegisterServiceTransforms(Factory, config, 1);
             const auto bytes = NResource::Find("/fq_transport_coroutine.wasm");
             NKikimr::NUdfStore::NWasm::TWasmLoadParams params;
             params.Manifest = NKikimr::NUdfStore::NWasm::ParseManifest(NResource::Find("/ydb/udfs/wasm/profile/manifest.json"));
             params.ModuleWasmData = bytes;
             params.ModuleObjectCode = NKikimr::NUdfStore::NWasm::CompileModuleObjectCode(bytes, NYdb::NWasm::EBytecodeFormat::Binary);
             NKikimr::NUdfStore::NWasm::LoadWasmFromManifest(params);
+        } else {
+            source = RegisterServiceTransforms(Factory, config, 1);
         }
-        auto gateway = CreateServiceGatewayFactory(config, { { "profiles", connection } });
+        auto gateway = CreateServiceGatewayFactory(*source, config, { { "profiles", connection } });
         auto description =
             gateway->CreateDqFunctionGateway(TString(ProfileTransformType), {}, "profiles")->ResolveFunction({}, "Profile").GetValueSync();
         UNIT_ASSERT_STRING_CONTAINS(description.InvokeUrl, "profiles");
         UNIT_ASSERT_EXCEPTION(gateway->CreateDqFunctionGateway(TString(ProfileTransformType), {}, "missing"), yexception);
-        if (!useStore) {
-            RegisterServiceTransforms(Factory, config, 1);
-        }
         Setup.Execute([&](NYql::NDq::TFakeActor& actor) {
             using namespace NKikimr::NMiniKQL;
             auto* input = TStructTypeBuilder(actor.TypeEnv).Add("id", TDataType::Create(NYql::NUdf::TDataType<ui64>::Id, actor.TypeEnv)).Build();
@@ -190,7 +211,7 @@ struct TQueryTransformEnv {
                     .Alloc = std::shared_ptr<TScopedAlloc>(&actor.Alloc, [](auto*) {
                     }),
                     .TraceId = {} });
-            actor.InitAsyncOutput(sink, sinkActor);
+            actor.InitAsyncOutput(sink, new TDeadlineObserver(sinkActor, DeadlineWakeups));
         });
     }
 

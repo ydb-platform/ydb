@@ -29,13 +29,13 @@ compartment keeps its loaded code; new transforms, restarted queries and differe
 workers may use a newer module. A missing module or incompatible method/schema
 fails normally before network dispatch. ABI and framing checks remain mandatory.
 
-`fqrun` explicitly selects `LOCAL_FILES`, with no UDF Store dependency. For
-explicit local-file mode in a server configuration, set `ModuleSource: LOCAL_FILES`
+To load modules from local files, explicitly set `ModuleSource: LOCAL_FILES`
 and install the matching files on each compiling/executing node. The manifest
 extends the common WASM fields with `service_methods`, as documented in
 `ydb/udfs/wasm/sdk/services/README.md`. The author-owned manifest supplies schemas;
 the build generates guest dispatch constants, not a separate runtime manifest.
-Local modules compile once during registration and require a restart to update.
+Query preparation and execution share the local manifests and compiled modules
+loaded during registration. Restart the node to update them.
 Both sources use the same compartment, async runtime, HTTP/gRPC transport,
 credentials, user pool, limits, deadline and cancellation paths.
 
@@ -72,10 +72,20 @@ WasmServices {
 ```
 
 `CpuBudgetMs` limits guest CPU time per invocation (one batch), accumulated
-across resumes. Waiting for network I/O does not consume this budget.
+across resumes. Each guest entry also has an elapsed-time deadline equal to
+the remaining CPU budget, capped by the call deadline. A descheduled worker can
+hit that deadline even if it used less CPU. Waiting for network I/O between
+guest entries does not consume the CPU budget.
 Omitting the setting or setting it to zero keeps the runtime default of 100 ms.
 Large responses may need more CPU time for decoding even within `MaxBatchBytes`.
 The separate `CallTimeoutMs` deadline includes network waits.
+
+Service graphs use the sync DQ compute actor to wire the output transform,
+even if the configured default is async. HTTP and gRPC waits remain asynchronous.
+The transform reuses one argument buffer and keeps at most one deadline wakeup
+scheduled. Connection metadata has a separate 32 KiB limit and counts toward
+transport reservations. Invalid input fields fail with `BAD_REQUEST` so the
+default FQ retry policy does not replay the query.
 
 Enable `EXTERNAL_SERVICE` in the existing control-plane storage connection-type
 allowlist (`AvailableConnection`). Create connections through the ordinary FQ

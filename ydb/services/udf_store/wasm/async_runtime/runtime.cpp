@@ -119,6 +119,8 @@ TRuntime::TRuntime(TQueryCompartmentHandlePtr query, std::shared_ptr<NKikimr::NM
     Y_ENSURE(Query_ && Query_->Compartment && Query_->BridgeNodes && Alloc_ && Transport_,
         "Async runtime requires a compartment, allocator and transport");
     Y_ENSURE(limits.CpuBudget > TDuration::Zero(), "Async CPU budget must be positive");
+    Y_ENSURE(!limits.ArgumentBufferBytes || (limits.MaxCalls == 1 && limits.ArgumentBufferBytes <= limits.MaxPayloadBytes &&
+                                                limits.ArgumentBufferBytes <= limits.MaxBufferedBytes), "Invalid async argument buffer limits");
     State_->Limits = limits;
     State_->Wakeup = std::move(wakeup);
     KeepAsyncHostIntrinsicsLinked();
@@ -211,6 +213,8 @@ THandle TRuntime::Start(TStringBuf arguments, TInstant deadline) {
         std::lock_guard lock(State_->Mutex);
         Y_ENSURE(!State_->Closed && !State_->Poisoned, "Async runtime is closed");
         Y_ENSURE(State_->Calls.size() < State_->Limits.MaxCalls, "Async call quota exhausted");
+        Y_ENSURE(
+            !State_->Limits.ArgumentBufferBytes || arguments.size() <= State_->Limits.ArgumentBufferBytes, "Async argument buffer exhausted");
         State_->Reserve(arguments.size());
         call->ArgumentBytes = arguments.size();
         State_->Calls.emplace(handle, call);
@@ -218,7 +222,15 @@ THandle TRuntime::Start(TStringBuf arguments, TInstant deadline) {
     try {
         Enter(handle, [&] {
             if (!arguments.empty()) {
-                call->Arguments = Query_->Compartment->AllocateBytes(arguments.size());
+                // MaxCalls == 1 guarantees Drop has retired the previous frame before reuse.
+                if (const auto capacity = State_->Limits.ArgumentBufferBytes) {
+                    if (!ArgumentBuffer_) {
+                        ArgumentBuffer_ = Query_->Compartment->AllocateBytes(capacity);
+                    }
+                    call->Arguments = ArgumentBuffer_;
+                } else {
+                    call->Arguments = Query_->Compartment->AllocateBytes(arguments.size());
+                }
                 Y_ENSURE(call->Arguments, "Async argument allocation failed");
                 std::memcpy(Query_->Compartment->GetHostPointer(call->Arguments, arguments.size()), arguments.data(), arguments.size());
             }
@@ -328,7 +340,7 @@ void TRuntime::DropImpl(THandle handle) {
         Enter(handle, [&] {
             NYdb::NWasm::TCompartmentFunction<void(ui64)> drop(Query_->Compartment.get(), "WasmAsyncCallDrop");
             drop(call->Frame);
-            if (call->Arguments) {
+            if (call->Arguments && !ArgumentBuffer_) {
                 Query_->Compartment->FreeBytes(call->Arguments);
             }
         }, true);

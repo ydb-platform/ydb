@@ -162,6 +162,12 @@ class WasmExtension(ExtensionPoint):
             config['modules'][1]['manifest_path'] = path
         for tenant in kikimr.tenants.values():
             tenant.fq_config['wasm_services'] = config
+            if self.batch_config.get('async_actor'):
+                for setting in tenant.fq_config['gateways']['dq']['default_settings']:
+                    if setting['name'] == 'ComputeActorType':
+                        setting['value'] = 'async'
+        if self.batch_config.get('default_retries'):
+            kikimr.control_plane.fq_config['control_plane_storage'].pop('retry_policy_mapping')
         kikimr.control_plane.fq_config['control_plane_storage']['available_connection'].append('EXTERNAL_SERVICE')
 
 

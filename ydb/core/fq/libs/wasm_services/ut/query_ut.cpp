@@ -4,7 +4,74 @@
 
 using namespace NFq::NWasmServices::NTestHelpers;
 
+namespace {
+auto CreateTestGateway(const NFq::NConfig::TWasmServicesConfig& config, const THashMap<TString, FederatedQuery::Connection>& connections) {
+    return CreateServiceGatewayFactory(*CreateServiceModuleSource(config), config, connections);
+}
+}   // namespace
+
 Y_UNIT_TEST_SUITE(TFqWasmQueryTest) {
+    Y_UNIT_TEST(LocalGatewayUsesRegisteredManifestSnapshot) {
+        TTempFile path(MakeTempName()), manifest(MakeTempName());
+        TFileOutput(path.Name()).Write(NResource::Find("/fq_transport_coroutine.wasm"));
+        TFileOutput(manifest.Name()).Write(NResource::Find("/ydb/udfs/wasm/profile/manifest.json"));
+        NFq::NConfig::TWasmServicesConfig config;
+        config.SetEnabled(true);
+        config.SetModuleSource(NFq::NConfig::TWasmServicesConfig::LOCAL_FILES);
+        auto* module = config.AddModules();
+        module->SetModulePath(path.Name());
+        module->SetManifestPath(manifest.Name());
+        NYql::NDq::TDqAsyncIoFactory factory;
+        const auto source = RegisterServiceTransforms(factory, config, 1);
+        TFileOutput(manifest.Name()).Write("invalidated after registration");
+        const auto gateway = CreateServiceGatewayFactory(*source, config, TestServiceConnections());
+        UNIT_ASSERT(gateway->CreateDqFunctionGateway("WASM_PROFILE", {}, "service")->ResolveFunction({}, "Profile").GetValueSync().Type ==
+                    "WASM_PROFILE");
+    }
+
+    Y_UNIT_TEST(DqSmallPayloadAllowsLargerBinding) {
+        THttpMock http;
+        TGrpcMock grpc;
+        auto binding = Bindings(http, grpc)[2];
+        const TString bearer = "Bearer " + TString(512, 'x');
+        binding.Headers = { { "Authorization", bearer } };
+        TQueryTransformEnv env(binding, 5000, 1, 304);
+        env.Start();
+        UNIT_ASSERT(HasHeader(*http.State->Wait(), "Authorization", bearer));
+        http.State->Reply(0, R"({"id":42,"name":"Ada","score":97,"version":1})", 200);
+        Eventually([&] {
+            return env.Output->Finished.load();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(env.Output->Rows.size(), 1);
+        TTransportLimits limits;
+        limits.MaxBindingBytes = 304;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TTransport({ binding }, TestExecutor(), limits), yexception, "Binding exceeds transport quota");
+    }
+
+    Y_UNIT_TEST(DqDeadlineRearmedAfterFastCalls) {
+        THttpMock http;
+        TGrpcMock grpc;
+        TQueryTransformEnv env(Bindings(http, grpc)[2], 1000);
+        const auto error = env.Setup.AsyncOutputPromises->Issue.GetFuture();
+        env.Start(TVector<ui64>(33, 42));
+        for (size_t i = 0; i < 32; ++i) {
+            http.State->Wait(i);
+            http.State->Reply(i, R"({"id":42,"name":"Ada","score":97,"version":1})", 200);
+        }
+        http.State->Wait(32);
+        const auto duringBurst = env.DeadlineWakeups.load();
+        UNIT_ASSERT(error.Wait(TDuration::Seconds(10)));
+        Eventually([&] {
+            return env.DeadlineWakeups.load() > duringBurst;
+        });
+        // At most the earlier deadline and the last request's own deadline
+        // can arrive after this burst, even if the transport also times out.
+        UNIT_ASSERT(env.DeadlineWakeups.load() <= duringBurst + 2);
+        UNIT_ASSERT(!env.Output->Finished);
+        std::lock_guard lock(env.Output->Mutex);
+        UNIT_ASSERT_VALUES_EQUAL(env.Output->Rows.size(), 32);
+    }
+
     Y_UNIT_TEST(LocalServiceRejectsRequiredNativeModules) {
         NJson::TJsonValue manifest;
         UNIT_ASSERT(NJson::ReadJsonTree(NResource::Find("/ydb/udfs/wasm/profile/manifest.json"), &manifest, true));
@@ -38,7 +105,7 @@ Y_UNIT_TEST_SUITE(TFqWasmQueryTest) {
 
         NFq::NConfig::TWasmServicesConfig config;
         config.SetEnabled(true);
-        auto factory = CreateServiceGatewayFactory(config, TestServiceConnections());
+        auto factory = CreateTestGateway(config, TestServiceConnections());
         auto gateway = factory->CreateDqFunctionGateway(profile->ModuleName, {}, "service");
         UNIT_ASSERT_VALUES_EQUAL(gateway->ResolveFunction({}, "Profile").GetValueSync().Type, profile->ModuleName);
         UNIT_ASSERT_EXCEPTION_CONTAINS(factory->CreateDqFunctionGateway(echo->ModuleName, {}, "service"), yexception, "required_native_modules");
@@ -68,7 +135,7 @@ Y_UNIT_TEST_SUITE(TFqWasmQueryTest) {
             // current name. Removal affects only future module acquisition.
             NKikimr::NUdfStore::NWasm::GetWasmModuleCatalog().Unregister(TString(ProfileTransformType));
             UNIT_ASSERT_EXCEPTION(source->Load(TString(ProfileTransformType)), yexception);
-            UNIT_ASSERT(!CreateServiceGatewayFactory(config, TestServiceConnections())->IsKnownFunctionType(TString(ProfileTransformType)));
+            UNIT_ASSERT(!CreateTestGateway(config, TestServiceConnections())->IsKnownFunctionType(TString(ProfileTransformType)));
             env.Start();
             auto state = bindingIndex == 2 ? http.State : grpc.State;
             state->Wait();
@@ -96,35 +163,35 @@ Y_UNIT_TEST_SUITE(TFqWasmQueryTest) {
             module->SetModulePath("unused");
             module->SetManifestPath(manifest);
         }
-        const auto factory = CreateServiceGatewayFactory(config, TestServiceConnections());
+        const auto factory = CreateTestGateway(config, TestServiceConnections());
         auto gateway = factory->CreateDqFunctionGateway("Echo", {}, "service");
         const auto description = gateway->ResolveFunction({}, "Length").GetValueSync();
         UNIT_ASSERT_VALUES_EQUAL(description.Type, "Echo");
         UNIT_ASSERT_STRING_CONTAINS(description.InvokeUrl, "Length");
         UNIT_ASSERT_EXCEPTION(gateway->ResolveFunction({}, "Profile"), yexception);
         UNIT_ASSERT_EXCEPTION(factory->CreateDqFunctionGateway("Echo", {}, "missing"), yexception);
-        const auto hidden = CreateServiceGatewayFactory(config, {});
+        const auto hidden = CreateTestGateway(config, {});
         UNIT_ASSERT_EXCEPTION(hidden->CreateDqFunctionGateway("Echo", {}, "service"), yexception);
         auto wrongType = TestServiceConnections();
         wrongType.at("service").mutable_content()->mutable_setting()->mutable_monitoring();
-        UNIT_ASSERT_EXCEPTION(CreateServiceGatewayFactory(config, wrongType)->CreateDqFunctionGateway("Echo", {}, "service"), yexception);
+        UNIT_ASSERT_EXCEPTION(CreateTestGateway(config, wrongType)->CreateDqFunctionGateway("Echo", {}, "service"), yexception);
         UNIT_ASSERT(!description.InvokeUrl.Contains("http://"));
         config.MutableModules(1)->SetManifestPath(profile.Name());
-        UNIT_ASSERT_EXCEPTION(CreateServiceGatewayFactory(config, TestServiceConnections()), yexception);
+        UNIT_ASSERT_EXCEPTION(CreateTestGateway(config, TestServiceConnections()), yexception);
         config.MutableModules(1)->SetManifestPath(echo.Name());
         config.SetMaxBufferedBytes(1);
         UNIT_ASSERT_EXCEPTION(
-            CreateServiceGatewayFactory(config, TestServiceConnections())->CreateDqFunctionGateway("Echo", {}, "service")->ResolveFunction({},
-                "Echo"), yexception);
+            CreateTestGateway(config, TestServiceConnections())->CreateDqFunctionGateway("Echo", {}, "service")->ResolveFunction({}, "Echo"),
+            yexception);
         config.SetMaxBufferedBytes(0);
         config.SetMaxBatchBytes(592);
-        const auto limited = CreateServiceGatewayFactory(config, TestServiceConnections());
+        const auto limited = CreateTestGateway(config, TestServiceConnections());
         UNIT_ASSERT(limited->CreateDqFunctionGateway("WASM_PROFILE", {}, "service")->ResolveFunction({}, "Profile").GetValueSync().Type ==
                     "WASM_PROFILE");
         UNIT_ASSERT_EXCEPTION(limited->CreateDqFunctionGateway("Echo", {}, "service")->ResolveFunction({}, "Echo"), yexception);
         config.SetMaxBatchBytes(0);
         config.SetModulePath("ambiguous");
-        UNIT_ASSERT_EXCEPTION(CreateServiceGatewayFactory(config, TestServiceConnections()), yexception);
+        UNIT_ASSERT_EXCEPTION(CreateTestGateway(config, TestServiceConnections()), yexception);
     }
 
     Y_UNIT_TEST(ExternalServiceValidationAndCredentialIsolation) {
@@ -182,7 +249,7 @@ Y_UNIT_TEST_SUITE(TFqWasmQueryTest) {
         config.SetEnabled(true);
         config.SetModuleSource(NFq::NConfig::TWasmServicesConfig::LOCAL_FILES);
         config.SetModulePath(artifact.Name());
-        const auto factory = CreateServiceGatewayFactory(config, TestServiceConnections());
+        const auto factory = CreateTestGateway(config, TestServiceConnections());
         UNIT_ASSERT_VALUES_EQUAL(
             factory->CreateDqFunctionGateway("WASM_PROFILE", {}, "service")->ResolveFunction({}, "Profile").GetValueSync().Type, "WASM_PROFILE");
     }
@@ -483,14 +550,14 @@ Y_UNIT_TEST_SUITE(TFqWasmQueryTest) {
         module->SetModulePath("unused");
         module->SetManifestPath(manifest.Name());
         config.SetMaxBatchRows(MaxProfileBatchRows + 1);
-        UNIT_ASSERT_EXCEPTION(CreateServiceGatewayFactory(config, TestServiceConnections("profiles")), yexception);
+        UNIT_ASSERT_EXCEPTION(CreateTestGateway(config, TestServiceConnections("profiles")), yexception);
         config.SetMaxBatchRows(2);
         config.SetMaxBatchBytes(sizeof(TProfileBatchHeader) + sizeof(TProfileResult) - 1);
-        UNIT_ASSERT_EXCEPTION(CreateServiceGatewayFactory(config, TestServiceConnections("profiles"))
+        UNIT_ASSERT_EXCEPTION(CreateTestGateway(config, TestServiceConnections("profiles"))
                                   ->CreateDqFunctionGateway("WASM_PROFILE", {}, "profiles")
                                   ->ResolveFunction({}, "Profile"), yexception);
         config.SetMaxBatchBytes(MaxProfileBatchBytes + 1);
-        UNIT_ASSERT_EXCEPTION(CreateServiceGatewayFactory(config, TestServiceConnections("profiles")), yexception);
+        UNIT_ASSERT_EXCEPTION(CreateTestGateway(config, TestServiceConnections("profiles")), yexception);
     }
 
     Y_UNIT_TEST(DqProfileHttpBackpressureAndTypedRows) {

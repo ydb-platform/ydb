@@ -242,7 +242,10 @@ public:
             limits.MaxPayloadBytes = Config->BatchBytes;
             Transport = std::make_shared<TTransport>(TVector<TBinding>{ Binding }, SharedTransport->Get(), limits);
             auto wasmAlloc = std::make_shared<TScopedAlloc>(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), false);
-            Runtime = std::make_unique<NAsync::TRuntime>(std::move(query), std::move(wasmAlloc), Transport, Config->RuntimeLimits,
+            auto runtimeLimits = Config->RuntimeLimits;
+            runtimeLimits.MaxCalls = 1;
+            runtimeLimits.ArgumentBufferBytes = Config->BatchBytes;
+            Runtime = std::make_unique<NAsync::TRuntime>(std::move(query), std::move(wasmAlloc), Transport, runtimeLimits,
                 [system = NActors::TActivationContext::ActorSystem(), owner = SelfId()] {
                     system->Send(new NActors::IEventHandle(owner, owner, new TEvReady));
                 });
@@ -274,6 +277,9 @@ public:
             Y_ENSURE(!Finished && !Failed && !batch.IsWide(), "Invalid WASM service input batch");
             Y_ENSURE(batch.RowCount() <= GetFreeRows(), "WASM service row/byte quota exceeded");
             batch.ForEachRow([&](const NUdf::TUnboxedValue& row) {
+                if (Failed) {
+                    return;
+                }
                 TString bytes(Method.MaxInputRowBytes, '\0');
                 TRowWriter writer(bytes.Detach(), bytes.size());
                 for (size_t i = 0; i < Method.Input.size(); ++i) {
@@ -301,11 +307,17 @@ public:
                             break;
                         }
                     }
-                    Y_ENSURE(valid, "Invalid WASM service input field or byte limit");
+                    if (!valid) {
+                        Fail("Invalid WASM service input field or byte limit", NYql::NDqProto::StatusIds::BAD_REQUEST);
+                        return;
+                    }
                 }
                 bytes.resize(writer.Size());
                 Pending.push_back(std::move(bytes));
             });
+            if (Failed) {
+                return;
+            }
             Finished = finished;
             Send(SelfId(), new TEvReady);
         } catch (...) {
@@ -338,10 +350,24 @@ private:
         Pump();
     }
 
-    void Handle(NActors::TEvents::TEvWakeup::TPtr& ev) {
-        if (Runtime && Call && ev->Get()->Tag == Call) {
+    void ArmDeadline() {
+        // Calls are serial and share the same timeout. An earlier wakeup can
+        // service a later call, so only one event needs to be outstanding.
+        if (!DeadlineArmed && Runtime && Call) {
+            const auto deadline = Runtime->NextDeadline();
+            if (deadline != TInstant::Max()) {
+                DeadlineArmed = true;
+                Schedule(deadline, new NActors::TEvents::TEvWakeup());
+            }
+        }
+    }
+
+    void Handle(NActors::TEvents::TEvWakeup::TPtr&) {
+        DeadlineArmed = false;
+        if (Runtime && Call) {
             Runtime->Expire(TInstant::Now());
             Pump();
+            ArmDeadline();
         }
     }
 
@@ -442,7 +468,7 @@ private:
                     ActiveCount, Config->BatchBytes, Config->BatchRows > 1 ? 1u : 0u };
                 const auto bytes = Encode(header, { rows.data(), rows.size() });
                 Call = Runtime->Start(TStringBuf(bytes.data(), bytes.size()), TInstant::Now() + Config->Timeout);
-                Schedule(Config->Timeout, new NActors::TEvents::TEvWakeup(Call));
+                ArmDeadline();
                 Send(SelfId(), new TEvReady);
             } else if (Finished && !Acknowledged) {
                 auto guard = Guard(*Alloc);
@@ -455,7 +481,7 @@ private:
         }
     }
 
-    void Fail(const TString& message) {
+    void Fail(const TString& message, NYql::NDqProto::StatusIds::StatusCode code = NYql::NDqProto::StatusIds::EXTERNAL_ERROR) {
         if (std::exchange(Failed, true)) {
             return;
         }
@@ -465,7 +491,7 @@ private:
         ActiveCount = 0;
         Call = 0;
         auto guard = Guard(*Alloc);
-        Callback->OnAsyncOutputError(Index, NYql::TIssues{ NYql::TIssue(message) }, NYql::NDqProto::StatusIds::EXTERNAL_ERROR);
+        Callback->OnAsyncOutputError(Index, NYql::TIssues{ NYql::TIssue(message) }, code);
     }
 
     void Cleanup() {
@@ -490,6 +516,7 @@ private:
     TDqAsyncStats Stats;
     TDeque<TString> Pending, Results;
     NAsync::THandle Call = 0;
+    bool DeadlineArmed = false;
     bool Finished = false, Acknowledged = false, Failed = false;
     std::shared_ptr<TTransport> Transport;
     std::unique_ptr<NAsync::TRuntime> Runtime;
@@ -523,9 +550,8 @@ TString PrepareServiceConnection(const FederatedQuery::Connection& connection, c
     return payload;
 }
 
-NYql::TDqFunctionGatewayFactory::TPtr CreateServiceGatewayFactory(
-    const NConfig::TWasmServicesConfig& config, const THashMap<TString, FederatedQuery::Connection>& connections) {
-    auto source = CreateServiceModuleSource(config);
+NYql::TDqFunctionGatewayFactory::TPtr CreateServiceGatewayFactory(const IServiceModuleSource& source, const NConfig::TWasmServicesConfig& config,
+    const THashMap<TString, FederatedQuery::Connection>& connections) {
     THashMap<TString, TString> aliases;
     for (const auto& [id, connection] : connections) {
         if (connection.content().setting().has_external_service()) {
@@ -536,10 +562,11 @@ NYql::TDqFunctionGatewayFactory::TPtr CreateServiceGatewayFactory(
     const ui32 bytes = config.GetMaxBatchBytes() ? config.GetMaxBatchBytes() : MaxServiceBatchBytes;
     const ui32 rows = config.GetMaxBatchRows() ? config.GetMaxBatchRows() : 1;
     const ui64 bufferedBytes = config.GetMaxBufferedBytes() ? config.GetMaxBufferedBytes() : 64 << 20;
-    for (const auto& module : source->Describe()) {
-        factory->Register(module.Services->Name, [module, aliases, bytes, rows, bufferedBytes](const auto&, const TString& connection) {
-            const auto it = aliases.find(connection);
-            Y_ENSURE(it != aliases.end(), "Unknown or inaccessible external service connection");
+    auto sharedAliases = std::make_shared<const THashMap<TString, TString>>(std::move(aliases));
+    for (const auto& module : source.Describe()) {
+        factory->Register(module.Services->Name, [module, sharedAliases, bytes, rows, bufferedBytes](const auto&, const TString& connection) {
+            const auto it = sharedAliases->find(connection);
+            Y_ENSURE(it != sharedAliases->end(), "Unknown or inaccessible external service connection");
             // An unsupported module in the shared catalog must not disable unrelated queries.
             module.Validate();
             return std::make_shared<TServiceGateway>(module.Services, connection, it->second, bytes, rows, bufferedBytes);
@@ -548,7 +575,7 @@ NYql::TDqFunctionGatewayFactory::TPtr CreateServiceGatewayFactory(
     return factory;
 }
 
-void RegisterServiceTransforms(
+std::shared_ptr<const IServiceModuleSource> RegisterServiceTransforms(
     TDqAsyncIoFactory& factory, const NConfig::TWasmServicesConfig& config, ui32 userPool, NMonitoring::TDynamicCounterPtr counters) {
     auto source = CreateServiceModuleSource(config);
     // Compile local modules at startup, never on a transform's user-pool turn.
@@ -624,6 +651,7 @@ void RegisterServiceTransforms(
             auto* actor = new TServiceTransform(prepared, method->second, std::move(binding), sharedTransport, std::move(args));
             return std::pair<IDqComputeActorAsyncOutput*, NActors::IActor*>(actor, actor);
         });
+    return source;
 }
 
 }   // namespace NFq::NWasmServices

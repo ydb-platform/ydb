@@ -78,11 +78,23 @@ def test_second_module_wrong_schema_has_no_network_access(client, services, yq_v
 
 
 @yq_v1
-def test_second_module_oversized_input_has_no_network_access(client, services, yq_version):
+@pytest.mark.parametrize('batch_config', [{'async_actor': True}], indirect=True)
+def test_service_graph_with_async_compute_default(client, services, yq_version, batch_config):
+    query_id = start(client, query('profiles_http'))
+    client.wait_query_status(query_id, fq.QueryMeta.COMPLETED)
+    assert services.requests == [('http', 42, 'Bearer host-secret')]
+
+
+@yq_v1
+@pytest.mark.parametrize('batch_config', [{'default_retries': True}], indirect=True)
+def test_second_module_oversized_input_has_no_network_access(client, services, yq_version, batch_config):
     oversized = '"' + 'x' * 1025 + '"'
     sql = echo_query().replace('"hello"', oversized).replace('""', oversized)
     query_id = start(client, sql)
     client.wait_query_status(query_id, fq.QueryMeta.FAILED)
+    failed = client.describe_query(query_id).result.query
+    assert 'BAD_REQUEST' in str(failed.issue)
+    assert 'will be restarted' not in str(failed.transient_issue)
     assert not services.requests
 
 

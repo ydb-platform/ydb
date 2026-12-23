@@ -511,6 +511,11 @@ void TSideEffects::DoUpdateTenant(TSchemeShard* ss, NTabletFlatExecutor::TTransa
             hasChanges = true;
         }
 
+        // The parent's current subdomain version is always included: a tenant
+        // whose link version is already caught up still needs it to accept a
+        // private-shard announce, otherwise the announce arrives versionless
+        // and the tenant schemeshard cannot apply it (YDBBUGS-1691).
+        message->Record.SetSubdomainVersion(subDomain->GetVersion());
         if (tenantLink.SubdomainVersion < subDomain->GetVersion()) {
             message->SetStoragePools(subDomain->GetStoragePools(), subDomain->GetVersion());
             if (subDomain->GetDeclaredSchemeQuotas()) {

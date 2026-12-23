@@ -378,6 +378,9 @@ ui64 TNodeInfo::GetMaxTabletsScheduled() const {
 }
 
 ui64 TNodeInfo::GetMaxCountForTabletType(TTabletTypes::EType tabletType) const {
+    if (DisabledTabletTypes.contains(tabletType)) {
+        return 0;
+    }
     ui64 maxCount = 0;
     const TTabletAvailabilityInfo* availabilityInfo = nullptr;
     if (!TabletAvailability.empty()) {

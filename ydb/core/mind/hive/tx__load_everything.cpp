@@ -893,8 +893,12 @@ public:
                 auto node = Self->FindNode(nodeId);
                 if (node) {
                     auto tabletType = availabilityRestrictionsRowset.GetValue<Schema::TabletAvailabilityRestrictions::TabletType>();
-                    auto maxCount = availabilityRestrictionsRowset.GetValue<Schema::TabletAvailabilityRestrictions::MaxCount>();
-                    node->TabletAvailabilityRestrictions[tabletType] = maxCount;
+                    if (availabilityRestrictionsRowset.HaveValue<Schema::TabletAvailabilityRestrictions::MaxCount>()) {
+                        node->TabletAvailabilityRestrictions[tabletType] = availabilityRestrictionsRowset.GetValue<Schema::TabletAvailabilityRestrictions::MaxCount>();
+                    }
+                    if (availabilityRestrictionsRowset.GetValueOrDefault<Schema::TabletAvailabilityRestrictions::Disabled>(false)) {
+                        node->DisabledTabletTypes.insert(tabletType);
+                    }
                 } else {
                     ++numMissingNodes;
                 }

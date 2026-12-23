@@ -81,7 +81,6 @@ static bool ParseMonBool(const TCgiParameters& params, const TString& name, bool
 }
 
 // These handlers answer through NMon::TEvRemoteJsonInfoRes instead of this helper:
-//   * TTxMonEvent_TabletAvailability
 //   * TTxMonEvent_ResetTablet
 //   * TTxMonEvent_SetDomain
 //   * TTxMonEvent_ManualOps, on parameter validation
@@ -90,10 +89,10 @@ static bool ParseMonBool(const TCgiParameters& params, const TString& name, bool
 // They answer with an unconditional 200, which is wrong: the payload may carry an error.
 //
 // TODO: migrate all handlers to this helper to make sure the status is always properly reported.
-NMon::TEvRemoteBinaryInfoRes* MakeRawHttpEvent(const TString& status, const TString& content) {
+NMon::TEvRemoteBinaryInfoRes* MakeRawHttpEvent(const TString& status, const TString& content, TStringBuf contentType) {
     return new NMon::TEvRemoteBinaryInfoRes(
         TStringBuilder() << "HTTP/1.1 " << status << "\r\n"
-        << "Content-Type: application/json\r\n\r\n"
+        << "Content-Type: " << contentType << "\r\n\r\n"
         << content
     );
 }
@@ -2109,8 +2108,10 @@ public:
     const TActorId Source;
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
     bool ChangeRequest = false;
-    TNodeId NodeId;
+    TNodeId NodeId = 0;
     TNodeInfo* Node = nullptr;
+    TString Status = THttpStatus::BAD_REQUEST;
+    TString Error;
 
     TTxMonEvent_TabletAvailability(const TActorId &source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf *hive)
         : TBase(hive)
@@ -2118,7 +2119,6 @@ public:
         , Source(source)
         , Event(ev->Release())
     {
-        NodeId = FromStringWithDefault<TNodeId>(GetParams(Event.Get()).Get("node"), 0);
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_TABLET_AVAILABILITY; }
@@ -2134,18 +2134,25 @@ public:
 
     bool Execute(TTransactionContext &txc, const TActorContext&) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
+            Error = "Must use POST request";
+            return true;
+        }
+        const auto cgi = GetParams(Event.Get());
+        if (!cgi.Has("node") || !ParseMonUnsigned(cgi, "node", NodeId)) {
+            Error = "node is required and must be an unsigned integer";
             return true;
         }
         NIceDb::TNiceDb db(txc.DB);
         Node = Self->FindNode(NodeId);
         if (Node == nullptr) {
+            Status = THttpStatus::NOT_FOUND;
+            Error = TStringBuilder() << "Node " << NodeId << " not found";
             return true;
         }
 
         NJson::TJsonValue jsonOperation;
         jsonOperation["NodeId"] = NodeId;
 
-        const auto cgi = GetParams(Event.Get());
         auto changeType = ParseTabletType(cgi.Get("changetype"));
         auto maxCount = TryFromString<ui64>(cgi.Get("maxcount"));
         auto resetType = ParseTabletType(cgi.Get("resettype"));
@@ -2153,30 +2160,79 @@ public:
             || (cgi.Has("maxcount") && (!maxCount || changeType == TTabletTypes::TypeInvalid))
             || (cgi.Has("resettype") && resetType == TTabletTypes::TypeInvalid))
         {
+            Error = "Invalid tablet type or maxcount";
             return true;
         }
 
+        const bool toggle = cgi.Has("enabletype") || cgi.Has("disabletype");
+        const bool enable = cgi.Has("enabletype");
+        const auto toggleType = ParseTabletType(cgi.Get(enable ? "enabletype" : "disabletype"));
+        if (toggle && (cgi.Has("enabletype") == cgi.Has("disabletype")
+            || cgi.Has("changetype") || cgi.Has("maxcount") || cgi.Has("resettype")
+            || toggleType == TTabletTypes::TypeInvalid || !Node->TabletAvailability.contains(toggleType))) {
+            Error = "Toggle requires one supported tablet type and cannot be combined with quota changes";
+            return true;
+        }
+
+        auto logAvailability = [&](TTabletTypes::EType type, TStringBuf action) {
+            NJson::TJsonValue jsonUpdate;
+            jsonUpdate["Type"] = GetTabletTypeShortName(type);
+            jsonUpdate["RequestedAction"] = action;
+            const auto restriction = Node->TabletAvailabilityRestrictions.find(type);
+            const bool inherited = restriction == Node->TabletAvailabilityRestrictions.end();
+            const bool disabled = Node->DisabledTabletTypes.contains(type);
+            const ui64 effectiveMaxCount = Node->GetMaxCountForTabletType(type);
+            if (inherited) {
+                jsonUpdate["MaxCount"] = "[default]";
+            } else {
+                jsonUpdate["MaxCount"] = restriction->second;
+            }
+            jsonUpdate["Inherited"] = inherited;
+            jsonUpdate["Explicit"] = !inherited || disabled;
+            jsonUpdate["Disabled"] = disabled;
+            jsonUpdate["Enabled"] = effectiveMaxCount > 0;
+            jsonUpdate["EffectiveMaxCount"] = effectiveMaxCount;
+            jsonOperation["TabletAvailability"].AppendValue(std::move(jsonUpdate));
+        };
+
         TStringBuilder eventDetails;
+        if (toggle) {
+            ChangeRequest = true;
+            if (enable) {
+                Node->DisabledTabletTypes.erase(toggleType);
+                // A zero quota (local or inherited) needs an explicit allow in this request.
+                if (Node->GetMaxCountForTabletType(toggleType) == 0) {
+                    Node->SetTabletAvailabilityRestriction(toggleType, TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE);
+                    db.Table<Schema::TabletAvailabilityRestrictions>().Key(NodeId, toggleType)
+                        .Update<Schema::TabletAvailabilityRestrictions::MaxCount>(TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE);
+                }
+            } else {
+                Node->DisabledTabletTypes.insert(toggleType);
+            }
+            db.Table<Schema::TabletAvailabilityRestrictions>().Key(NodeId, toggleType)
+                .Update<Schema::TabletAvailabilityRestrictions::Disabled>(!enable);
+            eventDetails << "type=" << GetTabletTypeShortName(toggleType) << " enabled=" << enable << " ";
+            logAvailability(toggleType, enable ? "enable" : "disable");
+        }
         if (changeType != TTabletTypes::TypeInvalid && maxCount) {
             ChangeRequest = true;
             eventDetails << "type=" << GetTabletTypeShortName(changeType) << " maxCount=" << *maxCount << " ";
-            NJson::TJsonValue jsonUpdate;
-            jsonUpdate["Type"] = GetTabletTypeShortName(changeType);
-            jsonUpdate["MaxCount"] = *maxCount;
-            jsonOperation["TabletAvailability"].AppendValue(std::move(jsonUpdate));
             db.Table<Schema::TabletAvailabilityRestrictions>().Key(NodeId, changeType).Update<Schema::TabletAvailabilityRestrictions::MaxCount>(*maxCount);
             Node->SetTabletAvailabilityRestriction(changeType, *maxCount);
+            Node->DisabledTabletTypes.erase(changeType);
+            db.Table<Schema::TabletAvailabilityRestrictions>().Key(NodeId, changeType)
+                .Update<Schema::TabletAvailabilityRestrictions::Disabled>(false);
+            logAvailability(changeType, "set");
         }
         // For types the node does not report, reset can only remove an existing restriction
         if (resetType != TTabletTypes::TypeInvalid
-            && (Node->TabletAvailability.contains(resetType) || Node->TabletAvailabilityRestrictions.contains(resetType))) {
+            && (Node->TabletAvailability.contains(resetType) || Node->TabletAvailabilityRestrictions.contains(resetType) || Node->DisabledTabletTypes.contains(resetType))) {
             ChangeRequest = true;
             eventDetails << "type=" << GetTabletTypeShortName(resetType) << " maxCount=default ";
-            NJson::TJsonValue jsonUpdate;
-            jsonUpdate["Type"] = GetTabletTypeShortName(resetType);
-            jsonUpdate["MaxCount"] = "[default]";
-            jsonOperation["TabletAvailability"].AppendValue(std::move(jsonUpdate));
+            Node->DisabledTabletTypes.erase(resetType);
             if (Node->ResetTabletAvailabilityRestriction(resetType)) {
+                db.Table<Schema::TabletAvailabilityRestrictions>().Key(NodeId, resetType)
+                    .Update<Schema::TabletAvailabilityRestrictions::Disabled>(false);
                 db.Table<Schema::TabletAvailabilityRestrictions>()
                   .Key(NodeId, resetType)
                   .Update<Schema::TabletAvailabilityRestrictions::MaxCount>(TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE);
@@ -2185,6 +2241,7 @@ public:
                   .Key(NodeId, resetType)
                   .Delete();
             }
+            logAvailability(resetType, "reset");
         }
         if (ChangeRequest) {
             Self->ObjectDistributions.RemoveNode(*Node);
@@ -2200,7 +2257,10 @@ public:
         if (ChangeRequest) {
             ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(R"({"status":"ok"})"));
         } else {
-            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(R"({"status":"error"})"));
+            NJson::TJsonValue result;
+            result["status"] = "error";
+            result["error"] = Error.empty() ? TString("No tablet availability restriction to change") : Error;
+            ctx.Send(Source, MakeRawHttpEvent(Status, NJson::WriteJson(result, false)));
         }
     }
 
@@ -3658,7 +3718,7 @@ function changeTypeAvailability(element, node, type, enable) {
         type: 'POST',
         dataType: 'json',
         url: '?TabletID=' + hiveId + '&node=' + node + '&page=TabletAvailability&'
-            + (enable ? 'resettype=' : 'maxcount=0&changetype=') + type,
+            + (enable ? 'enabletype=' : 'disabletype=') + type,
         success: function(result) { finish(result && result.status === 'ok'); },
         error: function() { finish(false); }
     });
@@ -4299,7 +4359,7 @@ public:
                         TTabletsRunningInfo current(node.Id, tabletType);
                         current.MaxCount = node.GetMaxCountForTabletType(tabletType);
                         if (auto it = node.TabletAvailability.find(tabletType); it != node.TabletAvailability.end()) {
-                            current.Explicit = it->second.IsSet;
+                            current.Explicit = it->second.IsSet || node.DisabledTabletTypes.contains(tabletType);
                         }
                         if (auto it = node.TabletsRunningByType.find(tabletType); it != node.TabletsRunningByType.end()) {
                             for (const auto* tablet : it->second) {
@@ -6130,7 +6190,13 @@ public:
         if (Html) {
             TStringStream out;
             RenderHtml(out);
-            ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(out.Str()));
+            if (Result.Has("error")) {
+                ctx.Send(Source, MakeRawHttpEvent(THttpStatus::NOT_FOUND, out.Str(), "text/html"));
+            } else {
+                ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(out.Str()));
+            }
+        } else if (Result.Has("error")) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::NOT_FOUND, NJson::WriteJson(Result, false)));
         } else {
             ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(Result, false)));
         }
@@ -7226,12 +7292,13 @@ public:
             TStringBuilder availability;
             for (const auto& [type, avail] : node.TabletAvailability) {
                 availability << (availability.empty() ? "" : ", ") << GetTabletTypeShortName(type) << "=";
-                if (avail.EffectiveMaxCount == TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE) {
+                const ui64 maxCount = node.GetMaxCountForTabletType(type);
+                if (maxCount == TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE) {
                     availability << "default";
                 } else {
-                    availability << avail.EffectiveMaxCount;
+                    availability << maxCount;
                 }
-                if (avail.FromLocal.GetMaxCount() != avail.EffectiveMaxCount) {
+                if (avail.FromLocal.GetMaxCount() != maxCount) {
                     availability << " (local=" << avail.FromLocal.GetMaxCount() << ")";
                 }
             }
@@ -7293,7 +7360,11 @@ public:
             }
             TStringStream out;
             NJson::WriteJson(&out, &json);
-            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(out.Str()));
+            if (node == nullptr) {
+                ctx.Send(Source, MakeRawHttpEvent(THttpStatus::NOT_FOUND, out.Str()));
+            } else {
+                ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(out.Str()));
+            }
             return true;
         }
         TStringStream out;
@@ -7370,7 +7441,11 @@ document.querySelectorAll('#node-pages a').forEach(function(link) {
             out << "</table>";
         }
         out << "</body>";
-        ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(out.Str()));
+        if (node == nullptr) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::NOT_FOUND, out.Str(), "text/html"));
+        } else {
+            ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(out.Str()));
+        }
         return true;
     }
 

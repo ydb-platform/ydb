@@ -11761,6 +11761,21 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         error("page=UpdateResources&tablet=1", "404 Not Found");
         error("page=UpdateResources", "404 Not Found");
         error("page=ResetTablet", "400 Bad Request");
+        error("page=NodeInfo&format=json&node=0", "404 Not Found");
+        error("page=TabletInfo&tablet=0", "404 Not Found");
+
+        for (const TString& query : {"page=NodeInfo&node=0", "page=TabletInfo&tablet=0&format=html"}) {
+            runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo("/app?" + query),
+                0, GetPipeConfigWithRetries());
+            const auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(sender);
+            const auto& http = response->Get()->Blob;
+            UNIT_ASSERT_STRING_CONTAINS(http, "HTTP/1.1 404 Not Found\r\n");
+            UNIT_ASSERT_STRING_CONTAINS(http, "Content-Type: text/html\r\n");
+            UNIT_ASSERT_STRING_CONTAINS(http, query.StartsWith("page=NodeInfo")
+                ? "Node 0 is not known to this Hive." : "Tablet 0: Not found");
+            UNIT_ASSERT_STRING_CONTAINS(http, "Hive pages:");
+            UNIT_ASSERT_STRING_CONTAINS(http, TStringBuilder() << "href='?TabletID=" << hiveTablet << "'>App</a>");
+        }
 
         runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(TStringBuilder() << "/app?TabletID=" << hiveTablet), 0, GetPipeConfigWithRetries());
         const auto landing = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(sender);
@@ -12338,6 +12353,193 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         MakeSureTabletIsUp(runtime, tabletId, 0);
     }
 
+    void CheckTabletAvailabilityToggle(ui64 defaultLimit) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 1, [defaultLimit](TAppPrepare& app) {
+            auto* limit = app.HiveConfig.AddDefaultTabletLimit();
+            limit->SetType(TTabletTypes::Dummy);
+            limit->SetMaxCount(defaultLimit);
+        });
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const TActorId sender = runtime.AllocateEdgeActor();
+        NHive::TTestHive* hive = nullptr;
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                hive = new NHive::TTestHive(info, tablet);
+                return hive;
+            });
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        runtime.WaitFor("node registration", [&] {
+            auto* node = hive->FindNode(runtime.GetNodeId(0));
+            return node && node->TabletAvailability.contains(TTabletTypes::Dummy);
+        });
+
+        auto update = [&](const TVector<std::pair<TString, TString>>& params, bool postParams = false,
+                          TStringBuf status = "200 Ok", HTTP_METHOD method = HTTP_METHOD_POST) {
+            NActorsProto::TRemoteHttpInfo request;
+            request.SetMethod(method);
+            request.SetPath("/app");
+            auto* page = request.AddQueryParams();
+            page->SetKey("page");
+            page->SetValue("TabletAvailability");
+            auto* node = request.AddQueryParams();
+            node->SetKey("node");
+            node->SetValue(ToString(runtime.GetNodeId(0)));
+            for (const auto& [key, value] : params) {
+                if (key == "node") {
+                    node->SetValue(value);
+                    continue;
+                }
+                auto* param = postParams ? request.AddPostParams() : request.AddQueryParams();
+                param->SetKey(key);
+                param->SetValue(value);
+            }
+            runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(std::move(request)), 0, GetPipeConfigWithRetries());
+            NJson::TJsonValue result;
+            if (status == "200 Ok") {
+                const auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(sender);
+                UNIT_ASSERT(NJson::ReadJsonTree(response->Get()->Json, &result));
+            } else {
+                const auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(sender);
+                const auto& http = response->Get()->Blob;
+                UNIT_ASSERT_STRING_CONTAINS(http, TStringBuilder() << "HTTP/1.1 " << status << "\r\n");
+                UNIT_ASSERT_STRING_CONTAINS(http, "Content-Type: application/json\r\n");
+                UNIT_ASSERT_C(NJson::ReadJsonTree(http.substr(http.find("\r\n\r\n") + 4), &result), http);
+                UNIT_ASSERT(!result["error"].GetStringSafe().empty());
+            }
+            return result["status"].GetString();
+        };
+        const TString dummy = ToString(static_cast<ui32>(TTabletTypes::Dummy));
+        auto count = [&] { return hive->Node(runtime.GetNodeId(0)).GetMaxCountForTabletType(TTabletTypes::Dummy); };
+        auto restart = [&] {
+            RebootTablet(runtime, hiveTablet, sender);
+            runtime.WaitFor("node registration", [&] {
+                return hive->Node(runtime.GetNodeId(0)).TabletAvailability.contains(TTabletTypes::Dummy);
+            });
+        };
+        auto toggle = [&](bool enable) {
+            UNIT_ASSERT_VALUES_EQUAL(update({{enable ? "enabletype" : "disabletype", dummy}}, enable), "ok");
+        };
+        auto quota = [&](ui64 value) {
+            UNIT_ASSERT_VALUES_EQUAL(update({{"changetype", dummy}, {"maxcount", ToString(value)}}), "ok");
+        };
+
+        // The switch preserves finite explicit quotas across repeated requests and Hive restart.
+        quota(7);
+        toggle(false);
+        toggle(false);
+        UNIT_ASSERT_VALUES_EQUAL(count(), 0);
+        restart();
+        UNIT_ASSERT_VALUES_EQUAL(count(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(hive->Node(runtime.GetNodeId(0)).TabletAvailabilityRestrictions.at(TTabletTypes::Dummy), 7);
+        toggle(true);
+        toggle(true);
+        UNIT_ASSERT_VALUES_EQUAL(count(), 7);
+        restart();
+        UNIT_ASSERT_VALUES_EQUAL(count(), 7);
+
+        // A legacy explicit zero is allowed with one click, including a forbidden default.
+        quota(0);
+        toggle(true);
+        UNIT_ASSERT(count() > 0);
+        restart();
+        UNIT_ASSERT(count() > 0);
+        const auto oldLocal = hive->Node(runtime.GetNodeId(0)).Local;
+        SendKillLocal(runtime, 0);
+        WaitForEvServerDisconnected(runtime);
+        CreateLocal(runtime, 0);
+        runtime.WaitFor("local registration", [&] {
+            const auto& node = hive->Node(runtime.GetNodeId(0));
+            return node.Local != oldLocal && node.IsAlive() && node.TabletAvailability.contains(TTabletTypes::Dummy);
+        });
+        UNIT_ASSERT(count() > 0);
+
+        // Toggle-only rows do not turn an inherited finite quota into an explicit quota.
+        quota(7);
+        UNIT_ASSERT_VALUES_EQUAL(update({{"resettype", dummy}}), "ok");
+        UNIT_ASSERT(!hive->Node(runtime.GetNodeId(0)).TabletAvailabilityRestrictions.contains(TTabletTypes::Dummy));
+        toggle(false);
+        restart();
+        UNIT_ASSERT_VALUES_EQUAL(count(), 0);
+        toggle(true);
+        UNIT_ASSERT_VALUES_EQUAL(count(), defaultLimit ? defaultLimit : NHive::TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE);
+        restart();
+        UNIT_ASSERT_VALUES_EQUAL(count(), defaultLimit ? defaultLimit : NHive::TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE);
+
+        // Legacy quota requests supersede the switch. Reset still removes an explicit quota.
+        toggle(false);
+        quota(9);
+        UNIT_ASSERT_VALUES_EQUAL(count(), 9);
+        toggle(false);
+        UNIT_ASSERT_VALUES_EQUAL(update({{"resettype", dummy}}), "ok");
+        UNIT_ASSERT_VALUES_EQUAL(count(), defaultLimit);
+        restart();
+        UNIT_ASSERT_VALUES_EQUAL(count(), defaultLimit);
+
+        const auto restrictions = hive->Node(runtime.GetNodeId(0)).TabletAvailabilityRestrictions;
+        const auto disabledTypes = hive->Node(runtime.GetNodeId(0)).DisabledTabletTypes;
+        for (const auto& params : TVector<TVector<std::pair<TString, TString>>>{
+                {{"enabletype", "bad"}},
+                {{"disabletype", "bad"}},
+                {{"enabletype", ""}},
+                {{"disabletype", "4294967296"}},
+                {{"enabletype", dummy}, {"disabletype", dummy}},
+                {{"enabletype", dummy}, {"changetype", dummy}, {"maxcount", "0"}},
+                {{"disabletype", dummy}, {"resettype", dummy}},
+                {{"enabletype", dummy}, {"maxcount", "0"}},
+        }) {
+            for (bool postParams : {false, true}) {
+                UNIT_ASSERT_VALUES_EQUAL(update(params, postParams, "400 Bad Request"), "error");
+                UNIT_ASSERT_VALUES_EQUAL(count(), defaultLimit);
+                UNIT_ASSERT(hive->Node(runtime.GetNodeId(0)).TabletAvailabilityRestrictions == restrictions);
+                UNIT_ASSERT(hive->Node(runtime.GetNodeId(0)).DisabledTabletTypes == disabledTypes);
+            }
+        }
+        for (const TString& action : {TString("enabletype"), TString("disabletype")}) {
+            UNIT_ASSERT_VALUES_EQUAL(update({{"node", "0"}, {action, dummy}}, false, "404 Not Found"), "error");
+            UNIT_ASSERT_VALUES_EQUAL(update({{"node", "bad"}, {action, dummy}}, false, "400 Bad Request"), "error");
+            UNIT_ASSERT_VALUES_EQUAL(update({{action, dummy}}, false, "400 Bad Request", HTTP_METHOD_GET), "error");
+            UNIT_ASSERT_VALUES_EQUAL(count(), defaultLimit);
+            UNIT_ASSERT(hive->Node(runtime.GetNodeId(0)).TabletAvailabilityRestrictions == restrictions);
+            UNIT_ASSERT(hive->Node(runtime.GetNodeId(0)).DisabledTabletTypes == disabledTypes);
+        }
+
+        // Allowing cannot exceed the finite upper bound advertised by Local.
+        quota(9);
+        auto& node = hive->Node(runtime.GetNodeId(0));
+        auto& availability = node.TabletAvailability.at(TTabletTypes::Dummy);
+        availability.FromLocal.SetMaxCount(5);
+        availability.UpdateRestriction(9);
+        toggle(false);
+        toggle(true);
+        UNIT_ASSERT_VALUES_EQUAL(count(), 5);
+        quota(0);
+        toggle(true);
+        UNIT_ASSERT_VALUES_EQUAL(count(), 5);
+
+        // A valid tablet type not advertised by Local remains unsupported.
+        quota(7);
+        UNIT_ASSERT_VALUES_EQUAL(update({{"resettype", dummy}}), "ok");
+        toggle(false);
+        node.TabletAvailability.erase(TTabletTypes::Dummy);
+        UNIT_ASSERT_VALUES_EQUAL(update({{"enabletype", dummy}}, false, "400 Bad Request"), "error");
+        UNIT_ASSERT_VALUES_EQUAL(update({{"disabletype", dummy}}, false, "400 Bad Request"), "error");
+        UNIT_ASSERT_VALUES_EQUAL(count(), 0);
+        // A legacy reset also clears a disabled-only row for a no-longer-advertised type.
+        UNIT_ASSERT_VALUES_EQUAL(update({{"resettype", dummy}}), "ok");
+        UNIT_ASSERT(!node.DisabledTabletTypes.contains(TTabletTypes::Dummy));
+        restart();
+        UNIT_ASSERT(!hive->Node(runtime.GetNodeId(0)).DisabledTabletTypes.contains(TTabletTypes::Dummy));
+    }
+
+    Y_UNIT_TEST(TestTabletAvailabilityToggleFiniteDefault) {
+        CheckTabletAvailabilityToggle(17);
+    }
+
+    Y_UNIT_TEST(TestTabletAvailabilityToggleForbiddenDefault) {
+        CheckTabletAvailabilityToggle(0);
+    }
+
     Y_UNIT_TEST(TestTabletAvailabilityValidation) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true);
@@ -12355,9 +12557,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             return node && node->TabletAvailability.contains(TTabletTypes::Dummy);
         });
 
-        auto update = [&](const TVector<std::pair<TString, TString>>& params, bool postParams = false) {
+        auto update = [&](const TVector<std::pair<TString, TString>>& params, bool postParams = false,
+                          TStringBuf status = "200 Ok", HTTP_METHOD method = HTTP_METHOD_POST) {
             NActorsProto::TRemoteHttpInfo request;
-            request.SetMethod(HTTP_METHOD_POST);
+            request.SetMethod(method);
             request.SetPath("/app");
             auto* page = request.AddQueryParams();
             page->SetKey("page");
@@ -12366,14 +12569,27 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             node->SetKey("node");
             node->SetValue(ToString(runtime.GetNodeId(0)));
             for (const auto& [key, value] : params) {
+                if (key == "node") {
+                    node->SetValue(value);
+                    continue;
+                }
                 auto* param = postParams ? request.AddPostParams() : request.AddQueryParams();
                 param->SetKey(key);
                 param->SetValue(value);
             }
             runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(std::move(request)), 0, GetPipeConfigWithRetries());
-            const auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(sender);
             NJson::TJsonValue result;
-            UNIT_ASSERT(NJson::ReadJsonTree(response->Get()->Json, &result));
+            if (status == "200 Ok") {
+                const auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(sender);
+                UNIT_ASSERT(NJson::ReadJsonTree(response->Get()->Json, &result));
+            } else {
+                const auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(sender);
+                const auto& http = response->Get()->Blob;
+                UNIT_ASSERT_STRING_CONTAINS(http, TStringBuilder() << "HTTP/1.1 " << status << "\r\n");
+                UNIT_ASSERT_STRING_CONTAINS(http, "Content-Type: application/json\r\n");
+                UNIT_ASSERT_C(NJson::ReadJsonTree(http.substr(http.find("\r\n\r\n") + 4), &result), http);
+                UNIT_ASSERT(!result["error"].GetStringSafe().empty());
+            }
             return result["status"].GetString();
         };
         const TString dummy = ToString(static_cast<ui32>(TTabletTypes::Dummy));
@@ -12397,7 +12613,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         };
         for (bool postParams : {false, true}) {
             auto reject = [&](const TVector<std::pair<TString, TString>>& params) {
-                UNIT_ASSERT_VALUES_EQUAL(update(params, postParams), "error");
+                UNIT_ASSERT_VALUES_EQUAL(update(params, postParams, "400 Bad Request"), "error");
                 UNIT_ASSERT(hive->Node(runtime.GetNodeId(0)).TabletAvailabilityRestrictions == restrictions);
                 UNIT_ASSERT_VALUES_EQUAL(hive->Node(runtime.GetNodeId(0)).TabletAvailability.at(TTabletTypes::Dummy).EffectiveMaxCount, 7);
             };
@@ -12423,10 +12639,17 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                     {"resettype", dummy}});
             }
             reject({{"changetype", dummy}});
+            reject({});
             reject({
                 {"maxcount", "0"},
                 {"resettype", dummy}});
         }
+        for (const TString& node : TVector<TString>{"", "-1", "bad", "4294967296"}) {
+            UNIT_ASSERT_VALUES_EQUAL(update({{"node", node}, {"resettype", dummy}}, false, "400 Bad Request"), "error");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(update({{"node", "0"}, {"resettype", dummy}}, false, "404 Not Found"), "error");
+        UNIT_ASSERT_VALUES_EQUAL(update({{"resettype", dummy}}, false, "400 Bad Request", HTTP_METHOD_GET), "error");
+        UNIT_ASSERT(hive->Node(runtime.GetNodeId(0)).TabletAvailabilityRestrictions == restrictions);
         RebootTablet(runtime, hiveTablet, sender);
         UNIT_ASSERT(hive->Node(runtime.GetNodeId(0)).TabletAvailabilityRestrictions == restrictions);
         UNIT_ASSERT_VALUES_EQUAL(update({{"resettype", dummy}}, true), "ok");
@@ -14903,6 +15126,194 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_STRING_CONTAINS(test.ReadLog(), "<td>second@builtin</td>");
     }
 
+    Y_UNIT_TEST(TestMonOperationsLogReassignTargets) {
+        TMonOperationsLogTest test;
+        const ui64 tablet = test.CreateTablet();
+        const auto& channels = test.Hive->FindTablet(tablet)->TabletStorageInfo->Channels;
+        const ui32 firstGroup = channels[0].History.back().GroupID;
+        const ui32 secondGroup = channels[1].History.back().GroupID;
+        UNIT_ASSERT(firstGroup != secondGroup);
+        const TString query = TStringBuilder() << "page=ReassignTablet&tablet=" << tablet
+            << "&type=" << ui32(TTabletTypes::Dummy) << "&wait=0&inflight=2&channel=1,0&forcedGroup="
+            << firstGroup << ',' << secondGroup;
+        const TString before = test.ReadLog();
+        UNIT_ASSERT_STRING_CONTAINS(test.Request(query, HTTP_METHOD_GET), "Must use POST");
+        UNIT_ASSERT_STRING_CONTAINS(test.Request(query + ",3"), "forcedGroup size");
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadLog(), before);
+
+        TBlockEvents<TEvHive::TEvReassignTablet> blocked(test.Runtime);
+        for (const TString& filter : TVector<TString>{TString(), TStringBuilder() << "&group=" << firstGroup << "&storagePool=def1"}) {
+            NJson::TJsonValue response;
+            UNIT_ASSERT(NJson::ReadJsonTree(test.Request<NMon::TEvRemoteJsonInfoRes>(query + filter), &response));
+            UNIT_ASSERT_VALUES_EQUAL(response["tablets"].GetUInteger(), 1);
+            const auto operations = test.Operations();
+            const auto& operation = operations[0];
+            UNIT_ASSERT_VALUES_EQUAL(operation["Reassign"].GetString(), TStringBuilder() << tablet << ", Dummy, "
+                << (filter ? TStringBuilder() << "def1, " << firstGroup : TString("all groups")));
+            UNIT_ASSERT_VALUES_EQUAL(operation["Tablet"].GetUInteger(), tablet);
+            UNIT_ASSERT_VALUES_EQUAL(operation["TabletType"].GetString(), "Dummy");
+            UNIT_ASSERT_VALUES_EQUAL(operation["TabletsCount"].GetUInteger(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(operation["MaxInFlight"].GetUInteger(), 2);
+            UNIT_ASSERT(!operation["Async"].GetBoolean());
+            UNIT_ASSERT_VALUES_EQUAL(operation["Percent"].GetUInteger(), 100);
+            UNIT_ASSERT_VALUES_EQUAL(operation["Channels"].GetArray().size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(operation["Channels"][0].GetUInteger(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(operation["Channels"][1].GetUInteger(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(operation["ForcedGroups"].GetArray().size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(operation["ForcedGroups"][0]["Channel"].GetUInteger(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(operation["ForcedGroups"][0]["GroupId"].GetUInteger(), firstGroup);
+            UNIT_ASSERT_VALUES_EQUAL(operation["ForcedGroups"][1]["Channel"].GetUInteger(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(operation["ForcedGroups"][1]["GroupId"].GetUInteger(), secondGroup);
+            if (filter) {
+                UNIT_ASSERT_VALUES_EQUAL(operation["SourceGroup"].GetUInteger(), firstGroup);
+                UNIT_ASSERT_VALUES_EQUAL(operation["StoragePool"].GetString(), "def1");
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(operation["SourceGroup"].GetString(), "all");
+                UNIT_ASSERT_VALUES_EQUAL(operation["StoragePool"].GetString(), "");
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(test.Operations().size(), 2);
+        const TString accepted = test.ReadLog();
+        UNIT_ASSERT_STRING_CONTAINS(accepted, "<td>operator@builtin</td>");
+        RebootTablet(test.Runtime, test.Tablet, test.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadLog(), accepted);
+    }
+
+    Y_UNIT_TEST(TestMonOperationsLogReassignSelectors) {
+        TMonOperationsLogTest test;
+        test.CreateTablet();
+        for (const TString& pool : {TString(), TString("all")}) {
+            NJson::TJsonValue response;
+            UNIT_ASSERT(NJson::ReadJsonTree(test.Request<NMon::TEvRemoteJsonInfoRes>(
+                TStringBuilder() << "page=ReassignTablet&tablet=all&type=" << ui32(TTabletTypes::Dummy)
+                    << "&wait=0&async=1&percent=50&storagePool=" << pool), &response));
+            UNIT_ASSERT_VALUES_EQUAL(response["tablets"].GetUInteger(), 0);
+            const auto operations = test.Operations();
+            UNIT_ASSERT_VALUES_EQUAL(operations.size(), pool ? 2 : 1);
+            const auto& operation = operations[0];
+            UNIT_ASSERT_VALUES_EQUAL(operation["Tablet"].GetString(), "all");
+            UNIT_ASSERT_VALUES_EQUAL(operation["TabletType"].GetString(), "Dummy");
+            UNIT_ASSERT_VALUES_EQUAL(operation["SourceGroup"].GetString(), "all");
+            UNIT_ASSERT_VALUES_EQUAL(operation["StoragePool"].GetString(), pool);
+            UNIT_ASSERT_VALUES_EQUAL(operation["Channels"].GetString(), "all");
+            UNIT_ASSERT(operation["ForcedGroups"].GetArray().empty());
+            UNIT_ASSERT_VALUES_EQUAL(operation["Percent"].GetUInteger(), 50);
+            UNIT_ASSERT_VALUES_EQUAL(operation["TabletsCount"].GetUInteger(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(operation["MaxInFlight"].GetUInteger(), 1);
+            UNIT_ASSERT(operation["Async"].GetBoolean());
+        }
+    }
+
+    Y_UNIT_TEST(TestMonOperationsLogTabletAvailability) {
+        TMonOperationsLogTest test;
+        const auto nodeId = test.Runtime.GetNodeId(0);
+        test.Runtime.WaitFor("node registration", [&] {
+            const auto* node = test.Hive->FindNode(nodeId);
+            return node && node->TabletAvailability.contains(TTabletTypes::Dummy);
+        });
+        test.Update({{"DefaultTabletLimit", "Dummy:0"}});
+        const TString query = TStringBuilder() << "page=TabletAvailability&node=" << nodeId;
+        const TString type = ToString(ui32(TTabletTypes::Dummy));
+        auto update = [&](const TString& params) {
+            UNIT_ASSERT_VALUES_EQUAL(test.Request<NMon::TEvRemoteJsonInfoRes>(query + params), R"({"status":"ok"})");
+            const auto operations = test.Operations();
+            UNIT_ASSERT_VALUES_EQUAL(operations[0]["NodeId"].GetUInteger(), nodeId);
+            UNIT_ASSERT_VALUES_EQUAL(operations[0]["TabletAvailability"].GetArray().size(), 1);
+            return operations[0]["TabletAvailability"][0];
+        };
+        auto checkState = [&](const NJson::TJsonValue& operation, bool inherited, bool disabled, ui64 effectiveMaxCount) {
+            UNIT_ASSERT_VALUES_EQUAL(operation["Inherited"].GetBoolean(), inherited);
+            UNIT_ASSERT_VALUES_EQUAL(operation["Explicit"].GetBoolean(), !inherited || disabled);
+            UNIT_ASSERT_VALUES_EQUAL(operation["Disabled"].GetBoolean(), disabled);
+            UNIT_ASSERT_VALUES_EQUAL(operation["Enabled"].GetBoolean(), effectiveMaxCount > 0);
+            UNIT_ASSERT_VALUES_EQUAL(operation["EffectiveMaxCount"].GetUInteger(), effectiveMaxCount);
+            UNIT_ASSERT_VALUES_EQUAL(test.Hive->Node(nodeId).GetMaxCountForTabletType(TTabletTypes::Dummy), effectiveMaxCount);
+        };
+        auto operation = update("&changetype=" + type + "&maxcount=7");
+        UNIT_ASSERT_VALUES_EQUAL(operation["RequestedAction"].GetString(), "set");
+        UNIT_ASSERT_VALUES_EQUAL(operation["Type"].GetString(), NHive::GetTabletTypeShortName(TTabletTypes::Dummy));
+        UNIT_ASSERT_VALUES_EQUAL(operation["MaxCount"].GetUInteger(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(operation["EffectiveMaxCount"].GetUInteger(), 7);
+        checkState(operation, false, false, 7);
+
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            operation = update("&disabletype=" + type);
+            UNIT_ASSERT_VALUES_EQUAL(operation["RequestedAction"].GetString(), "disable");
+            UNIT_ASSERT_VALUES_EQUAL(operation["MaxCount"].GetUInteger(), 7);
+            checkState(operation, false, true, 0);
+        }
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            operation = update("&enabletype=" + type);
+            UNIT_ASSERT_VALUES_EQUAL(operation["RequestedAction"].GetString(), "enable");
+            UNIT_ASSERT_VALUES_EQUAL(operation["MaxCount"].GetUInteger(), 7);
+            checkState(operation, false, false, 7);
+        }
+
+        operation = update("&resettype=" + type);
+        UNIT_ASSERT_VALUES_EQUAL(operation["RequestedAction"].GetString(), "reset");
+        UNIT_ASSERT_VALUES_EQUAL(operation["MaxCount"].GetString(), "[default]");
+        UNIT_ASSERT(operation["Inherited"].GetBoolean());
+        UNIT_ASSERT_VALUES_EQUAL(operation["EffectiveMaxCount"].GetUInteger(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(test.Hive->Node(nodeId).GetMaxCountForTabletType(TTabletTypes::Dummy), 0);
+
+        operation = update("&resettype=" + type);
+        UNIT_ASSERT_VALUES_EQUAL(operation["RequestedAction"].GetString(), "reset");
+        UNIT_ASSERT_VALUES_EQUAL(operation["MaxCount"].GetUInteger(), NHive::TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE);
+        UNIT_ASSERT(!operation["Inherited"].GetBoolean());
+        UNIT_ASSERT_VALUES_EQUAL(operation["EffectiveMaxCount"].GetUInteger(), NHive::TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE);
+        UNIT_ASSERT_VALUES_EQUAL(test.Hive->Node(nodeId).GetMaxCountForTabletType(TTabletTypes::Dummy), NHive::TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE);
+
+        // With a forbidden default, one enable request creates an explicit allow.
+        update("&changetype=" + type + "&maxcount=7");
+        operation = update("&resettype=" + type);
+        checkState(operation, true, false, 0);
+        operation = update("&disabletype=" + type);
+        UNIT_ASSERT_VALUES_EQUAL(operation["MaxCount"].GetString(), "[default]");
+        checkState(operation, true, true, 0);
+        operation = update("&enabletype=" + type);
+        UNIT_ASSERT_VALUES_EQUAL(operation["RequestedAction"].GetString(), "enable");
+        UNIT_ASSERT_VALUES_EQUAL(operation["MaxCount"].GetUInteger(), NHive::TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE);
+        checkState(operation, false, false, NHive::TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE);
+
+        // The switch retains inheritance when a positive default already permits tablets.
+        test.Update({{"DefaultTabletLimit", "Dummy:17"}});
+        update("&changetype=" + type + "&maxcount=7");
+        operation = update("&resettype=" + type);
+        checkState(operation, true, false, 17);
+        operation = update("&disabletype=" + type);
+        UNIT_ASSERT_VALUES_EQUAL(operation["MaxCount"].GetString(), "[default]");
+        checkState(operation, true, true, 0);
+        const TString beforeInvalid = test.ReadLog();
+        for (const TString& params : TVector<TString>{
+                "&enabletype=bad", "&disabletype=bad",
+                "&enabletype=" + type + "&disabletype=" + type,
+                "&enabletype=" + type + "&resettype=" + type,
+                "&disabletype=" + type + "&changetype=" + type + "&maxcount=7",
+        }) {
+            const TString response = test.Request(query + params);
+            UNIT_ASSERT_STRING_CONTAINS(response, "400 Bad Request");
+            UNIT_ASSERT_STRING_CONTAINS(response, "Toggle requires one supported tablet type");
+            UNIT_ASSERT_VALUES_EQUAL(test.ReadLog(), beforeInvalid);
+            UNIT_ASSERT(test.Hive->Node(nodeId).DisabledTabletTypes.contains(TTabletTypes::Dummy));
+            UNIT_ASSERT(!test.Hive->Node(nodeId).TabletAvailabilityRestrictions.contains(TTabletTypes::Dummy));
+            UNIT_ASSERT_VALUES_EQUAL(test.Hive->Node(nodeId).GetMaxCountForTabletType(TTabletTypes::Dummy), 0);
+        }
+        operation = update("&enabletype=" + type);
+        UNIT_ASSERT_VALUES_EQUAL(operation["MaxCount"].GetString(), "[default]");
+        checkState(operation, true, false, 17);
+
+        // A stored request for an unreported type cannot make it available on this node.
+        const auto unreportedType = TTabletTypes::TxAllocator;
+        UNIT_ASSERT(!test.Hive->Node(nodeId).TabletAvailability.contains(unreportedType));
+        operation = update("&changetype=" + ToString(ui32(unreportedType)) + "&maxcount=17");
+        UNIT_ASSERT_VALUES_EQUAL(operation["MaxCount"].GetUInteger(), 17);
+        UNIT_ASSERT_VALUES_EQUAL(operation["EffectiveMaxCount"].GetUInteger(), 0);
+        UNIT_ASSERT(!operation["Inherited"].GetBoolean());
+        const TString accepted = test.ReadLog();
+        RebootTablet(test.Runtime, test.Tablet, test.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadLog(), accepted);
+    }
+
     Y_UNIT_TEST(TestMonOperationsLogCommands) {
         TMonOperationsLogTest test;
         const TString node = ToString(test.Runtime.GetNodeId(0));
@@ -14995,6 +15406,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         test.Runtime.SendToPipe(test.Tablet, test.Runtime.AllocateEdgeActor(),
             new NMon::TEvRemoteHttpInfo(TStringBuilder() << "/app?page=MoveTablet&wait=1&tablet=" << tablet
                 << "&node=" << test.Runtime.GetNodeId(0), HTTP_METHOD_POST), 0, GetPipeConfigWithRetries());
+        test.Runtime.WaitFor("move completion blocked", [&] { return !restarts.empty(); });
         const auto html = test.Request<NMon::TEvRemoteHttpInfoRes>("page=Subactors", HTTP_METHOD_GET);
         const auto description = html.find("TMoveTabletWaitActor");
         UNIT_ASSERT_C(description != TString::npos, html);
@@ -19558,7 +19970,13 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT(empty["Tablets"].IsMap());
         UNIT_ASSERT(empty["Tablets"].GetMapSafe().empty());
 
-        const auto unknown = request("page=NodeInfo&format=json&node=0");
+        runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo("/app?page=NodeInfo&format=json&node=0"),
+            0, GetPipeConfigWithRetries());
+        const auto unknownResponse = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(sender);
+        const auto& http = unknownResponse->Get()->Blob;
+        UNIT_ASSERT_STRING_CONTAINS(http, "HTTP/1.1 404 Not Found\r\n");
+        NJson::TJsonValue unknown;
+        UNIT_ASSERT(NJson::ReadJsonTree(http.substr(http.find("\r\n\r\n") + 4), &unknown));
         UNIT_ASSERT_VALUES_EQUAL(unknown["error"].GetStringSafe(), "Node 0 not found");
         UNIT_ASSERT(!unknown.Has("Node"));
         UNIT_ASSERT(!unknown.Has("Tablets"));

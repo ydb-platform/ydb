@@ -79,6 +79,26 @@ $mapper = ($msg) -> {
             query, preamble + "CREATE TRANSFER `/Root/dst/new``copy` FROM `/Root/dst/input` TO `/Root/dst/output` USING $mapper;");
     }
 
+    Y_UNIT_TEST(RestoreTransferKeepsArchivedDirectivesAsComments) {
+        const TString headers = "-- database: \"/Root\"\n-- backup root: \"/Root/src\"\n";
+        const TString preamble = "\n$mapper = ($msg) -> { RETURN [<| k: $msg._offset, label: '--!literal' |>]; };\n";
+        for (const auto* comment : { "!ansi_lexer", "!syntax_v1", "! an ordinary comment" }) {
+            TString query = headers + "\n  --" + comment + preamble +
+                            "CREATE TRANSFER copy FROM `/Root/src/input` TO `/Root/src/output` USING $mapper;";
+            NYql::TIssues issues;
+            UNIT_ASSERT_C(RewriteCreateTransferQueryNoSecrets(query, "/Root", "/Root/dst", "/Root/dst/copy", issues), issues.ToString());
+            UNIT_ASSERT_VALUES_EQUAL(query, TString("\n  -- ") + comment + preamble +
+                "CREATE TRANSFER `/Root/dst/copy` FROM `/Root/dst/input` TO `/Root/dst/output` USING $mapper;");
+        }
+    }
+
+    Y_UNIT_TEST(RestoreTransferPreservesDirectiveWithoutArchiveHeaders) {
+        TString query = "--!ansi_lexer\nCREATE TRANSFER copy FROM src TO dst USING $mapper;";
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(RewriteCreateTransferQueryNoSecrets(query, "/Root", "/Root/dst", "/Root/dst/copy", issues), issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(query, "--!ansi_lexer\nCREATE TRANSFER `/Root/dst/copy` FROM src TO dst USING $mapper;");
+    }
+
     Y_UNIT_TEST(RestoreAsyncReplicationWithCreateInComment) {
         const TString preamble = "-- CREATE ASYNC REPLICATION `copy`\n";
         TString query = "-- database: \"/Root\"\n-- backup root: \"/Root/src\"\n" + preamble +

@@ -5,6 +5,7 @@ This command performs no network access or upload. Retain the emitted manifest
 and SHA256 beside the archive for repository-owner approval before registration.
 """
 import argparse
+from contextlib import ExitStack
 import hashlib
 import gzip
 import json
@@ -252,8 +253,11 @@ def prepare(args):
     verify_staged_browser(args.browser, getattr(args, "browser_archive", None), args.platform)
     verify_staged_fonts(args.fonts, args.font_license)
     output = args.output.resolve()
+    for source in (args.playwright, args.browser, args.native, args.native_licenses):
+        if source is not None and output.is_relative_to(source.resolve()):
+            raise ValueError("bundle output must be outside the source tree: %s" % source)
     output.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="skipper-browser-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="skipper-browser-", dir=output) as temporary:
         root = Path(temporary) / "bundle"
         root.mkdir()
         copy_tree(args.playwright, root / "node_modules" / "playwright-core")
@@ -291,10 +295,9 @@ def prepare(args):
                 manifest["files"][str(path.relative_to(root))] = sha256(path)
         (root / "bundle.json").write_text(json.dumps(manifest, indent=2) + "\n")
         prepared = output / args.platform
-        if prepared.exists():
+        if prepared.exists() or prepared.is_symlink():
             raise ValueError("prepared output directory already exists: %s" % prepared)
-        shutil.copytree(root, prepared, symlinks=True)
-        archive = output / ("skipper-browser-%s-pw%s-r%s.tar.gz" % (args.platform, PLAYWRIGHT, REVISION))
+        archive = Path(temporary) / ("skipper-browser-%s-pw%s-r%s.tar.gz" % (args.platform, PLAYWRIGHT, REVISION))
         # Normalize ownership/timestamps so approval hashes reproduce.
         def normalize(info):
             info.uid = info.gid = 0
@@ -307,8 +310,19 @@ def prepare(args):
                     for path in sorted(root.iterdir()):
                         packed.add(path, arcname=path.name, filter=normalize)
         manifest["archive_sha256"] = sha256(archive)
-        (output / (archive.name + ".manifest.json")).write_text(json.dumps(manifest, indent=2) + "\n")
-        print(json.dumps({"archive": str(archive), "sha256": manifest["archive_sha256"],
+        report = archive.with_name(archive.name + ".manifest.json")
+        report.write_text(json.dumps(manifest, indent=2) + "\n")
+
+        # Publish complete files without replacing existing outputs. The directory
+        # is the last step, so a failed publication can be retried in place.
+        with ExitStack() as rollback:
+            for staged in (archive, report):
+                target = output / staged.name
+                os.link(staged, target)
+                rollback.callback(target.unlink)
+            root.rename(prepared)
+            rollback.pop_all()
+        print(json.dumps({"archive": str(output / archive.name), "sha256": manifest["archive_sha256"],
                           "upload": "not performed; repository-owner approval required"}))
 
 

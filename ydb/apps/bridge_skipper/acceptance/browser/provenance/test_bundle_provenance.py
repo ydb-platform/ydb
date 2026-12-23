@@ -235,6 +235,63 @@ class BundleProvenanceTest(unittest.TestCase):
             for name, expected in manifest["files"].items():
                 self.assertEqual(hashlib.sha256(packed.extractfile(name).read()).hexdigest(), expected, name)
 
+    def test_preparation_can_retry_after_archive_write_failure(self):
+        args, upstream = self.preparation()
+        args.output.mkdir()
+        existing = args.output / "keep.txt"
+        existing.write_bytes(b"keep")
+        with mock.patch.object(self.preparer.gzip.GzipFile, "write", side_effect=OSError("archive write failed")):
+            with self.assertRaisesRegex(OSError, "archive write failed"):
+                self.prepare(args, upstream)
+
+        leftovers = set(args.output.iterdir())
+        self.prepare(args, upstream)
+        self.assertEqual(leftovers, {existing})
+        self.assertEqual(existing.read_bytes(), b"keep")
+        self.assertTrue((args.output / PLATFORM / "bundle.json").is_file())
+        archive, = args.output.glob("*.tar.gz")
+        manifest = json.loads((args.output / (archive.name + ".manifest.json")).read_text())
+        self.assertEqual(manifest["archive_sha256"], digest(archive))
+
+    def test_preparation_rejects_staging_inside_a_source_tree(self):
+        args, upstream = self.preparation()
+        args.output = args.playwright / "output"
+        with self.assertRaisesRegex(ValueError, "bundle output must be outside the source tree"):
+            self.prepare(args, upstream)
+        self.assertFalse(args.output.exists())
+
+    def test_preparation_preserves_existing_output_directory(self):
+        args, upstream = self.preparation()
+        prepared = args.output / PLATFORM
+        prepared.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "prepared output directory already exists"):
+            self.prepare(args, upstream)
+        self.assertEqual(set(args.output.iterdir()), {prepared})
+        self.assertEqual(list(prepared.iterdir()), [])
+
+    def test_preparation_preserves_existing_archive_and_manifest(self):
+        args, upstream = self.preparation()
+        args.output.mkdir()
+        archive = args.output / ("skipper-browser-%s-pw%s-r%s.tar.gz" % (
+            PLATFORM, self.preparer.PLAYWRIGHT, self.preparer.REVISION))
+        for existing in (archive, args.output / (archive.name + ".manifest.json")):
+            with self.subTest(existing=existing.name):
+                existing.write_bytes(b"keep")
+                with self.assertRaises(FileExistsError):
+                    self.prepare(args, upstream)
+                self.assertEqual(set(args.output.iterdir()), {existing})
+                self.assertEqual(existing.read_bytes(), b"keep")
+                existing.unlink()
+
+    def test_preparation_rolls_back_files_when_directory_publication_fails(self):
+        args, upstream = self.preparation()
+        with mock.patch.object(Path, "rename", side_effect=OSError("rename failed")):
+            with self.assertRaisesRegex(OSError, "rename failed"):
+                self.prepare(args, upstream)
+        self.assertEqual(list(args.output.iterdir()), [])
+        self.prepare(args, upstream)
+        self.assertTrue((args.output / PLATFORM / "bundle.json").is_file())
+
     def test_preparation_rejects_tampered_pinned_archive(self):
         args, upstream = self.preparation()
         args.browser_archive.write_bytes(args.browser_archive.read_bytes() + b"tampered-archive")

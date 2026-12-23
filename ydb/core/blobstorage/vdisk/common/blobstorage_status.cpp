@@ -24,6 +24,7 @@ namespace NKikimr {
         const bool ReplDone;
         const bool DurabilityReplDone;
         const bool IsReadOnly;
+        const bool ReplicatedBeforeSoloRecovery;
         unsigned Counter;
         std::unique_ptr<TEvBlobStorage::TEvVStatusResult> Result;
 
@@ -45,6 +46,9 @@ namespace NKikimr {
             Result = std::make_unique<TEvBlobStorage::TEvVStatusResult>(
                 NKikimrProto::OK, SelfVDiskId, true, ReplDone, IsReadOnly, IncarnationGuid);
             Result->Record.SetDurabilityReplicated(DurabilityReplDone);
+            if (ReplicatedBeforeSoloRecovery) {
+                Result->Record.SetReplicatedBeforeSoloRecovery(true);
+            }
 
             const auto& oos = VCtx->GetOutOfSpaceState();
             // The controller checks the returning disk's own space before promoting its realm.
@@ -109,7 +113,8 @@ namespace NKikimr {
                 const TInstant &now,
                 bool replDone,
                 bool durabilityReplDone,
-                bool isReadOnly)
+                bool isReadOnly,
+                bool replicatedBeforeSoloRecovery)
             : TActorBootstrapped<TStatusRequestHandler>()
             , VCtx(vctx)
             , SkeletonId(skeletonId)
@@ -125,6 +130,7 @@ namespace NKikimr {
             , ReplDone(replDone)
             , DurabilityReplDone(durabilityReplDone)
             , IsReadOnly(isReadOnly)
+            , ReplicatedBeforeSoloRecovery(replicatedBeforeSoloRecovery)
             , Counter(0)
         {}
     };
@@ -143,9 +149,10 @@ namespace NKikimr {
             const TInstant &now,
             bool replDone,
             bool durabilityReplDone,
-            bool isReadOnly) {
+            bool isReadOnly,
+            bool replicatedBeforeSoloRecovery) {
         return new TStatusRequestHandler(vctx, skeletonId, syncerId, syncLogId, ifaceMonGroup, selfVDiskId,
-            incarnationGuid, groupInfo, ev, notifyId, now, replDone, durabilityReplDone, isReadOnly);
+            incarnationGuid, groupInfo, ev, notifyId, now, replDone, durabilityReplDone, isReadOnly, replicatedBeforeSoloRecovery);
     }
 
 } // NKikimr

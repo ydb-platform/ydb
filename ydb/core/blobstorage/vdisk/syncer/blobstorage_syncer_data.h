@@ -239,6 +239,7 @@ namespace NKikimr {
         const TString VDiskLogPrefix;
         TSyncNeighborsPtr Neighbors;
         NSyncer::TLocalSyncerState LocalSyncerState;
+        std::optional<ui32> ConfirmLocalFinalGeneration;
         // The Syncer owns this until it starts the Scheduler.
         bool RequireMetadataSnapshot = false;
         const TActorId NotifyId;

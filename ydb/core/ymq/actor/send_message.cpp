@@ -3,7 +3,6 @@
 #include "executor.h"
 #include "log.h"
 #include "params.h"
-#include "serviceid.h"
 
 #include "topic_pqrb_metrics.h"
 
@@ -20,7 +19,6 @@
 #include <ydb/public/lib/value/value.h>
 
 #include <library/cpp/digest/md5/md5.h>
-#include <util/random/random.h>
 
 using NKikimr::NClient::TValue;
 
@@ -168,39 +166,7 @@ private:
 
     void DoAction() override {
         Y_ABORT_UNLESS(QueueAttributes_.Defined());
-        if (FeatureFlags_.EnableSQSMigrationCompatibility_ && IsTopicCreated()) {
-            if (IsFifoQueue() && !FeatureFlags_.EnableSQSMigrationFinished_) {
-                DoActionDeduplicateTopicImplementation();
-            } else {
-                DoActionTopicImplementation();
-            }
-        } else {
-            DoActionTableImplementation();
-        }
-    }
-
-    void DoActionDeduplicateTopicImplementation() {
-        Become(&TThis::StateFunc);
-
-        auto req = MakeHolder<TSqsEvents::TEvDeduplicateMessageBatch>();
-        req->RequestId = RequestId_;
-        req->SenderId = UserSID_;
-
-        for (size_t i = 0, size = IsBatch_ ? BatchRequest().EntriesSize() : 1; i < size; ++i) {
-            auto* currentRequest = IsBatch_ ? &BatchRequest().GetEntries(i) : &Request();
-
-            try {
-                req->DeduplicationMessageIds.push_back(GetDeduplicationMessageId(*currentRequest));
-            } catch (const std::exception& ex) {
-                RLOG_SQS_ERROR("Failed to calculate SHA-256 of message body: " << ex.what());
-            }
-        }
-
-        if (req->DeduplicationMessageIds.empty()) {
-            DoActionTopicImplementation();
-        } else {
-            Send(QueueLeader_, std::move(req));
-        }
+        DoActionTopicImplementation();
     }
 
     TString GetDeduplicationMessageId(auto& request) {
@@ -244,14 +210,6 @@ private:
                 } catch (const std::exception& ex) {
                     RLOG_SQS_ERROR("Failed to calculate SHA-256 of message body: " << ex.what());
                     MakeError(currentResponse, NErrors::INTERNAL_FAILURE);
-                    continue;
-                }
-
-                auto it = BlockedDeduplicationMessageIds_.find(deduplicationId);
-                if (it != BlockedDeduplicationMessageIds_.end()) {
-                    const auto& [messageId, sequenceNumber] = it->second;
-                    AddResponse(currentRequest, currentResponse, messageId, sequenceNumber);
-                    AccumulateTopicSendMetrics(Ydb::StatusIds::ALREADY_EXISTS, 0);
                     continue;
                 }
             }
@@ -372,7 +330,6 @@ private:
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvWakeup,         HandleWakeup);
             hFunc(NPQ::NMLP::TEvWriteResponse, Handle);
-            hFunc(TSqsEvents::TEvDeduplicateMessageBatchResponse, Handle);
             hFunc(TSqsEvents::TEvSendMessageBatchResponse, HandleSendResponseTableImplementation);
         }
     }
@@ -474,24 +431,6 @@ private:
         SendReplyAndDie();
     }
 
-    void Handle(TSqsEvents::TEvDeduplicateMessageBatchResponse::TPtr& ev) {
-        if (ev->Get()->StatusCode == Ydb::StatusIds::SUCCESS) {
-            BlockedDeduplicationMessageIds_ = std::move(ev->Get()->BlockedDeduplicationMessageIds);
-            DoActionTopicImplementation();
-        } else {
-            RLOG_SQS_DEBUG("Message deduplication error");
-            if (IsBatch_) {
-                for (size_t i = 0, size = BatchRequest().EntriesSize(); i < size; ++i) {
-                    auto* currentResponse = Response_.MutableSendMessageBatch()->MutableEntries(i);
-                    MakeError(currentResponse, NErrors::INTERNAL_FAILURE);
-                }
-            } else {
-                MakeError(Response_.MutableSendMessage(), NErrors::INTERNAL_FAILURE);
-            }
-            SendReplyAndDie();
-        }
-    }
-
     void HandleSendResponseTableImplementation(TSqsEvents::TEvSendMessageBatchResponse::TPtr& ev) {
         const bool isFifo = IsFifoQueue();
         for (size_t i = 0, size = ev->Get()->Statuses.size(); i < size; ++i) {
@@ -531,8 +470,6 @@ private:
     std::vector<size_t> RequestToReplyIndexMapping_;
 
     const bool IsBatch_;
-    // deduplication message id -> sequenceNumber
-    std::unordered_map<TString, std::pair<TString, ui64>> BlockedDeduplicationMessageIds_;
     ui64 TopicSendWrittenCount_ = 0;
     ui64 TopicSendBytesWritten_ = 0;
     ui64 TopicSendDedupCount_ = 0;

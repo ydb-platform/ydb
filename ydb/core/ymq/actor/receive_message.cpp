@@ -131,20 +131,7 @@ private:
 
         InitParams();
 
-        if (!FeatureFlags_.EnableSQSMigrationFinished_ || !IsTopicCreated()) {
-            auto receiveRequest = MakeHolder<TSqsEvents::TEvReceiveMessageBatch>();
-            receiveRequest->RequestId = RequestId_;
-            receiveRequest->MaxMessagesCount = MaxMessagesCount_;
-            receiveRequest->ReceiveAttemptId = ReceiveAttemptId_;
-            receiveRequest->VisibilityTimeout = GetVisibilityTimeout();
-            if (WaitTime_ && !FeatureFlags_.EnableSQSMigrationCompatibility_) {
-                receiveRequest->WaitDeadline = WaitDeadline();
-            }
-
-            Send(QueueLeader_, std::move(receiveRequest));
-        } else {
-            DoActionTopicImplementation();
-        }
+        DoActionTopicImplementation();
     }
 
     TString DoGetQueueName() const override {
@@ -172,7 +159,6 @@ private:
             .WaitTime = WaitTime_,
             .ProcessingTimeout = GetVisibilityTimeout(),
             .MaxNumberOfMessage = static_cast<ui32>(MaxMessagesCount_),
-            .SkipMessageGroups = std::move(LockedMessageGroups_),
         };
         // Only client-supplied receive-request-attempt-id enables replay semantics; an
         // auto-generated id would be unique per request and never replayed.
@@ -187,7 +173,6 @@ private:
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvWakeup, HandleWakeup);
             hFunc(NPQ::NMLP::TEvReadResponse, Handle);
-            hFunc(TSqsEvents::TEvGetMessageGroupsResponse, Handle);
             hFunc(TSqsEvents::TEvReceiveMessageBatchResponse, HandleReceiveMessageBatchResponse);
         }
     }
@@ -203,17 +188,6 @@ private:
             MakeError(Response_.MutableReceiveMessage(), NErrors::OVER_LIMIT);
         } else {
             if (ev->Get()->Messages.empty()) {
-                // Fall through to the topic path only when the migration topic exists.
-                // Otherwise Compatibility with TopicCreated=false would hit a missing topic
-                // and surface as an error instead of an empty AWS-compatible receive.
-                if (FeatureFlags_.EnableSQSMigrationCompatibility_ && IsTopicCreated()) {
-                    if (FeatureFlags_.EnableSQSMigrationFinished_ || !IsFifoQueue()) {
-                        return DoActionTopicImplementation();
-                    } else {
-                        Send(QueueLeader_, new TSqsEvents::TEvGetMessageGroups(RequestId_));
-                        return;
-                    }
-                }
                 if (MaybeScheduleWait()) {
                     return;
                 } else {
@@ -262,20 +236,6 @@ private:
             }
         }
         SendReplyAndDie();
-    }
-
-    void Handle(TSqsEvents::TEvGetMessageGroupsResponse::TPtr& ev) {
-        auto status = ev->Get()->StatusCode;
-        if (status == Ydb::StatusIds::SUCCESS) {
-            LockedMessageGroups_ = std::move(ev->Get()->MessageGroups);
-            DoActionTopicImplementation();
-        } else if (status == Ydb::StatusIds::OVERLOADED) {
-            // a lot of messages. do not fetch from topic
-            SendReplyAndDie();
-        } else {
-            MakeError(Response_.MutableReceiveMessage(), NErrors::INTERNAL_FAILURE);
-            SendReplyAndDie();
-        }
     }
 
     void Handle(NPQ::NMLP::TEvReadResponse::TPtr& ev) {
@@ -434,8 +394,6 @@ private:
     bool ParamsAreInited_ = false;
     size_t MaxMessagesCount_ = 0;
     TDuration TotalWaitDuration_;
-
-    std::vector<TString> LockedMessageGroups_;
 };
 
 IActor* CreateReceiveMessageActor(const NKikimrClient::TSqsRequest& sourceSqsRequest, THolder<IReplyCallback> cb) {

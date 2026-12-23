@@ -140,12 +140,6 @@ struct TSqsEvents {
         EvActionCounterChanged,
         EvLocalCounterChanged,
 
-        EvDeduplicateMessageBatch,
-        EvDeduplicateMessageBatchResponse,
-
-        EvGetMessageGroups,
-        EvGetMessageGroupsResponse,
-
         /// Periodic wakeup for deferred LogBroker topic creation (SQS service self-schedules).
         EvPeriodicCreateTopic,
 
@@ -169,11 +163,6 @@ struct TSqsEvents {
         // has operator<<
     };
 
-    struct TUserSettings {
-        size_t MigrationCompatibility: 1 = 0;
-        size_t MigrationFinished: 1 = 0;
-    };
-
     struct TEvGetConfiguration : public NActors::TEventLocal<TEvGetConfiguration, EvGetConfiguration> {
         TString  RequestId;
         TString  UserName;
@@ -181,8 +170,6 @@ struct TSqsEvents {
         TString  FolderId;
         bool EnableThrottling = true;
         ui64 Flags = 0;
-
-        TUserSettings Settings;
 
         enum EFlags {
             NeedQueueLeader = 1,
@@ -234,9 +221,6 @@ struct TSqsEvents {
         // Existence
         bool UserExists = false;
         bool QueueExists = false;
-
-        // User settings
-        TUserSettings Settings;
 
         // Event processing was throttled
         bool Throttled = false;
@@ -730,29 +714,6 @@ struct TSqsEvents {
         std::vector<TMessageResult> Statuses;
     };
 
-    struct TEvDeduplicateMessageBatch : public NActors::TEventLocal<TEvDeduplicateMessageBatch, EvDeduplicateMessageBatch> {
-        TString RequestId;
-        TString SenderId;
-        std::vector<TString> DeduplicationMessageIds;
-    };
-
-    struct TEvDeduplicateMessageBatchResponse : public NActors::TEventLocal<TEvDeduplicateMessageBatchResponse, EvDeduplicateMessageBatchResponse> {
-        TEvDeduplicateMessageBatchResponse(std::unordered_map<TString, std::pair<TString, ui64>>&& blockedDeduplicationMessageIds)
-            : StatusCode(Ydb::StatusIds::SUCCESS)
-            , BlockedDeduplicationMessageIds(std::move(blockedDeduplicationMessageIds))
-        {
-        }
-
-        TEvDeduplicateMessageBatchResponse(Ydb::StatusIds::StatusCode statusCode)
-            : StatusCode(statusCode)
-        {
-        }
-
-        Ydb::StatusIds::StatusCode StatusCode = Ydb::StatusIds::SUCCESS;
-        // deduplication message id -> sequenceNumber
-        std::unordered_map<TString, std::pair<TString, ui64>> BlockedDeduplicationMessageIds;
-    };
-
     // Request to try to receive message batch.
     // While processing this request leader doesn't perform long polling.
     struct TEvReceiveMessageBatch : public NActors::TEventLocal<TEvReceiveMessageBatch, EvReceiveMessageBatch> {
@@ -782,32 +743,6 @@ struct TSqsEvents {
             TString SenderId;
         };
         std::vector<TMessageResult> Messages;
-    };
-
-    struct TEvGetMessageGroups : public NActors::TEventLocal<TEvGetMessageGroups, EvGetMessageGroups> {
-        TEvGetMessageGroups(TString requestId)
-            : RequestId(std::move(requestId))
-        {
-        }
-
-        TString RequestId;
-    };
-
-    struct TEvGetMessageGroupsResponse : public NActors::TEventLocal<TEvGetMessageGroupsResponse, EvGetMessageGroupsResponse> {
-
-        TEvGetMessageGroupsResponse(std::vector<TString>&& messageGroups)
-            : StatusCode(Ydb::StatusIds::SUCCESS)
-            , MessageGroups(std::move(messageGroups))
-        {
-        }
-
-        TEvGetMessageGroupsResponse(Ydb::StatusIds::StatusCode statusCode)
-            : StatusCode(statusCode)
-        {
-        }
-
-        Ydb::StatusIds::StatusCode StatusCode;
-        std::vector<TString> MessageGroups;
     };
 
     struct TEvDeleteMessageBatch : public NActors::TEventLocal<TEvDeleteMessageBatch, EvDeleteMessageBatch> {

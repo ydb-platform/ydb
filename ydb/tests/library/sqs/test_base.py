@@ -2,7 +2,6 @@
 # -*- coding: utf-8 -*-
 import itertools
 import logging
-import os
 import time
 import requests
 import json
@@ -29,39 +28,6 @@ from concurrent import futures
 
 DEFAULT_VISIBILITY_TIMEOUT = 30
 DEFAULT_TABLES_FORMAT = 1
-
-# Feature flag keys use the dense snake_case form produced by the YAML config
-# parser (NProtobufJson::ToSnakeCaseDense): the acronym "SQS" keeps no underscore
-# before the following "Migration", so EnableSQSMigrationTopicCreation becomes
-# enable_sqsmigration_topic_creation.
-SQS_MIGRATION_FEATURE_FLAGS = [
-    'enable_sqsmigration_topic_creation',
-    'enable_sqsmigration_compatibility',
-    'enable_sqsmigration_finished',
-]
-
-SQS_MIGRATION_REQUIRED_FEATURE_FLAGS = [
-    'enable_topic_message_level_parallelism',
-]
-
-SQS_MIGRATION_STAGES = {
-    'topic_creation': {
-        'enable_sqsmigration_topic_creation': True,
-        'enable_sqsmigration_compatibility': False,
-        'enable_sqsmigration_finished': False,
-    },
-    'compatibility': {
-        'enable_sqsmigration_topic_creation': True,
-        'enable_sqsmigration_compatibility': True,
-        'enable_sqsmigration_finished': False,
-    },
-    'finished': {
-        'enable_sqsmigration_topic_creation': True,
-        'enable_sqsmigration_compatibility': True,
-        'enable_sqsmigration_finished': True,
-    },
-}
-
 
 logger = logging.getLogger(__name__)
 
@@ -311,28 +277,12 @@ class KikimrSqsTestBase(object):
             cls.cluster.stop()
 
     @classmethod
-    def _get_sqs_migration_feature_flags(cls):
-        stage = os.environ.get('YDB_SQS_MIGRATION_STAGE')
-        if stage is None:
-            return {flag: False for flag in SQS_MIGRATION_FEATURE_FLAGS}
-        if stage not in SQS_MIGRATION_STAGES:
-            raise RuntimeError('Unknown YDB_SQS_MIGRATION_STAGE: {}'.format(stage))
-        return SQS_MIGRATION_STAGES[stage]
-
-    @classmethod
-    def _is_topic_migration_stage(cls):
-        return os.environ.get('YDB_SQS_MIGRATION_STAGE') in ('compatibility', 'finished')
-
-    @classmethod
-    def _is_topic_migration_finished(cls):
-        return os.environ.get('YDB_SQS_MIGRATION_STAGE') == 'finished'
-
-    @classmethod
     def _setup_config_generator(cls):
-        log_configs = {'SQS': LogLevels.TRACE}
-        if cls._is_topic_migration_stage():
-            log_configs['PQ_MLP_DLQ_MOVER'] = LogLevels.DEBUG
-            log_configs['PQ_MLP_CONSUMER'] = LogLevels.DEBUG
+        log_configs = {
+            'SQS': LogLevels.TRACE,
+            'PQ_MLP_DLQ_MOVER': LogLevels.DEBUG,
+            'PQ_MLP_CONSUMER': LogLevels.DEBUG,
+        }
 
         config_generator = KikimrConfigGenerator(
             erasure=cls.erasure,
@@ -340,11 +290,7 @@ class KikimrSqsTestBase(object):
             additional_log_configs=log_configs,
             enable_sqs=True,
         )
-        for flag, enabled in cls._get_sqs_migration_feature_flags().items():
-            config_generator.yaml_config['feature_flags'][flag] = enabled
-        if os.environ.get('YDB_SQS_MIGRATION_STAGE') is not None:
-            for flag in SQS_MIGRATION_REQUIRED_FEATURE_FLAGS:
-                config_generator.yaml_config['feature_flags'][flag] = True
+        config_generator.yaml_config['feature_flags']['enable_topic_message_level_parallelism'] = True
         config_generator.yaml_config['sqs_config']['root'] = cls.sqs_root
         config_generator.yaml_config['sqs_config']['enable_queue_master'] = True
         config_generator.yaml_config['sqs_config']['masters_describer_update_time_ms'] = 2000
@@ -354,10 +300,8 @@ class KikimrSqsTestBase(object):
         config_generator.yaml_config['sqs_config']['check_all_shards_in_receive_message'] = True
         config_generator.yaml_config['sqs_config']['create_legacy_duration_counters'] = False
         config_generator.yaml_config['sqs_config']['validate_message_body'] = True
-
-        if cls._is_topic_migration_stage():
-            config_generator.yaml_config['pqconfig']['balancer_wakeup_interval_sec'] = 1
-            config_generator.yaml_config['pqconfig']['balancer_stats_wakeup_interval_sec'] = 1
+        config_generator.yaml_config['pqconfig']['balancer_wakeup_interval_sec'] = 1
+        config_generator.yaml_config['pqconfig']['balancer_stats_wakeup_interval_sec'] = 1
 
         return config_generator
 
@@ -709,13 +653,13 @@ class KikimrSqsTestBase(object):
     def _async_metrics_retry_attempts(self, attempts=None):
         if attempts is not None:
             return attempts
-        return 30 if self._is_topic_migration_stage() else 10
+        return 30
 
     def _retry_attempts(self, non_migration, migration):
-        return migration if self._is_topic_migration_stage() else non_migration
+        return migration
 
     def _visibility_timeout_unlock_grace_sec(self):
-        return 2 if self._is_topic_migration_stage() else 0
+        return 2
 
     def _sleep_for_visibility_timeout(self, visibility_timeout, extra=0.1):
         time.sleep(visibility_timeout + extra + self._visibility_timeout_unlock_grace_sec())
@@ -733,14 +677,9 @@ class KikimrSqsTestBase(object):
         attempts = self._retry_attempts(20, 60)
         while attempts:
             attempts -= 1
-            if self._is_topic_migration_stage():
-                message_count = int(self._sqs_api.get_queue_attributes(dlq_url).get('ApproximateNumberOfMessages', 0))
-                msgs = self._read_single_message_no_wait(dlq_url)
-                if message_count >= expected_message_count and len(msgs) >= min(expected_message_count, 1):
-                    if message_count == expected_message_count:
-                        return
-            else:
-                message_count = int(self._sqs_api.get_queue_attributes(dlq_url)['ApproximateNumberOfMessages'])
+            message_count = int(self._sqs_api.get_queue_attributes(dlq_url).get('ApproximateNumberOfMessages', 0))
+            msgs = self._read_single_message_no_wait(dlq_url)
+            if message_count >= expected_message_count and len(msgs) >= min(expected_message_count, 1):
                 if message_count == expected_message_count:
                     return
             time.sleep(sleep_sec)
@@ -779,7 +718,7 @@ class KikimrSqsTestBase(object):
         self, queue_url, msg_body, visibility_timeout=0, per_read_wait_timeout=None, sleep_sec=0.5
     ):
         if per_read_wait_timeout is None:
-            per_read_wait_timeout = 1 if self._is_topic_migration_stage() else 10
+            per_read_wait_timeout = 1
         attempts = self._retry_attempts(1, 60)
         result_list = []
         while attempts:
@@ -793,13 +732,11 @@ class KikimrSqsTestBase(object):
             if result_list and result_list[0]['Body'] == msg_body:
                 return result_list
             result_list = []
-            if self._is_topic_migration_stage() and attempts:
+            if attempts:
                 logging.debug(
                     'Wait for message restore to source queue after DLQ delete. Attempts left: {}'.format(
                         attempts))
                 time.sleep(sleep_sec)
-            else:
-                break
         assert_that(result_list[0]['Body'], equal_to(msg_body))
         return result_list
 
@@ -991,18 +928,6 @@ class KikimrSqsTestBase(object):
                 table_path = self._smart_make_table_path(self._username, queue_name, queue_version, shard, table_name)
                 rows_count = self._get_table_lines_count(table_path, rows_condition)
                 assert_that(rows_count, equal_to(0))
-
-    def _break_queue(self, username, queuename, is_fifo):
-        version = self._get_queue_version_number(username, queuename)
-        session = self._driver.table_client.session().create()
-        if is_fifo:
-            session.drop_table(self._smart_make_table_path(username, queuename, version, None, 'Messages'))
-            session.drop_table(self._smart_make_table_path(username, queuename, version, None, 'Data'))
-        else:
-            shards = self._get_queue_shards_count(username, queuename, version)
-            for shard in range(shards):
-                session.drop_table(self._smart_make_table_path(username, queuename, version, shard, 'Messages'))
-                session.drop_table(self._smart_make_table_path(username, queuename, version, shard, 'MessageData'))
 
     def _set_tables_format(self, username=None, tables_format=1):
         if username is None:

@@ -352,7 +352,6 @@ struct TSqsService::TUserInfo : public TAtomicRefCount<TUserInfo> {
     }
 
     TString UserName_;
-    TSqsEvents::TUserSettings Settings_;
     TIntrusivePtr<TUserCounters> Counters_;
     std::map<TString, TSqsService::TQueueInfoPtr> Queues_;
     std::map<TString, TIntrusivePtr<TFolderCounters>> FolderCounters_;
@@ -646,9 +645,6 @@ void TSqsService::AnswerNotExists(TSqsEvents::TEvGetConfiguration::TPtr& ev, con
     auto answer = MakeHolder<TSqsEvents::TEvConfiguration>();
     answer->UserExists = userInfo != nullptr;
     answer->QueueExists = false;
-    if (userInfo) {
-        answer->Settings = userInfo->Settings_;
-    }
     answer->RootUrl = RootUrl_;
     answer->SqsCoreCounters = SqsCoreCounters_;
     answer->UserCounters = userInfo ? userInfo->Counters_ : nullptr;
@@ -756,7 +752,6 @@ void TSqsService::AnswerLeaderlessConfiguration(TSqsEvents::TEvGetConfiguration:
     auto answer = MakeHolder<TSqsEvents::TEvConfiguration>();
     answer->UserExists = true;
     answer->QueueExists = true;
-    answer->Settings = userInfo->Settings_;
     answer->RootUrl = RootUrl_;
     answer->SqsCoreCounters = SqsCoreCounters_;
     answer->QueueName = queueInfo->QueueName_;
@@ -778,7 +773,6 @@ void TSqsService::ProcessConfigurationRequestForQueue(TSqsEvents::TEvGetConfigur
         IncLocalLeaderRef(ev->Sender, queueInfo, LEADER_CREATE_REASON_USER_REQUEST);
         RLOG_SQS_REQ_DEBUG(ev->Get()->RequestId, "Forward configuration request to queue [" << queueInfo->UserName_ << "/" << queueInfo->QueueName_ << "] leader");
         if (queueInfo->LocalLeader_) {
-            ev->Get()->Settings = userInfo->Settings_;
             TActivationContext::Send(ev->Forward(queueInfo->LocalLeader_));
         } else {
             queueInfo->GetConfigurationRequests_.emplace_back(std::move(ev));
@@ -1155,20 +1149,6 @@ void TSqsService::HandleUserSettingsChanged(TSqsEvents::TEvUserSettingsChanged::
             queue.second->UseLeaderCPUOptimization = use;
         }
     }
-
-    if (IsIn(*diff, USER_SETTING_MIGRATION_COMPATIBILITY)) {
-        const auto it = newSettings->find(USER_SETTING_MIGRATION_COMPATIBILITY);
-        Y_ABORT_UNLESS(it != newSettings->end());
-        const bool value = FromStringWithDefault(it->second, false);
-        user->Settings_.MigrationCompatibility = value;
-    }
-
-    if (IsIn(*diff, USER_SETTING_MIGRATION_FINISHED)) {
-        const auto it = newSettings->find(USER_SETTING_MIGRATION_FINISHED);
-        Y_ABORT_UNLESS(it != newSettings->end());
-        const bool value = FromStringWithDefault(it->second, false);
-        user->Settings_.MigrationFinished = value;
-    }
 }
 
 TSqsService::TUserInfoPtr TSqsService::MutableUser(const TString& userName, bool moveUserRequestsToUserRecord, bool* requestsWereMoved) {
@@ -1460,11 +1440,6 @@ TString TSqsService::MakeDeferredTopicCreationKey(const TString& userName, const
 
 void TSqsService::HandlePeriodicCreateTopic(TSqsEvents::TEvPeriodicCreateTopic::TPtr&) {
     LOG_SQS_DEBUG("HandlePeriodicCreateTopic");
-    if (!AppData()->FeatureFlags.GetEnableSQSMigrationTopicCreation()) {
-        SchedulePeriodicCreateTopic();
-        return;
-    }
-
     for (const auto& user : Users_) {
         for (const auto& queue : user.second->Queues_) {
             const TQueueInfoPtr& q = queue.second;

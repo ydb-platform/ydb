@@ -4,9 +4,6 @@
 #include "log.h"
 #include "purge.h"
 #include "retention.h"
-#include "get_message_groups.h"
-
-#include <ydb/core/ymq/actor/deduplicator.h>
 #include <ydb/core/ymq/base/run_query.h>
 #include <ydb/public/lib/value/value.h>
 #include <ydb/core/ymq/actor/serviceid.h>
@@ -97,8 +94,6 @@ void TQueueLeader::BecomeWorking() {
     } else {
         Schedule(TDuration::MilliSeconds(randomTimeToWait), new TEvWakeup(UPDATE_COUNTERS_TAG));
     }
-    Schedule(TDuration::Seconds(1), new TEvWakeup(UPDATE_MESSAGES_METRICS_TAG));
-
     std::vector<TSqsEvents::TEvExecute::TPtr> requests;
     requests.swap(ExecuteRequests_);
     for (auto& req : requests) {
@@ -108,16 +103,6 @@ void TQueueLeader::BecomeWorking() {
     for (auto&& [reqId, reqInfo] : SendMessageRequests_) {
         ProcessSendMessageBatch(reqInfo);
     }
-
-    for (auto&& [reqId, reqInfo] : DeduplicateMessageRequests_) {
-        ProcessDeduplicateMessageBatch(std::move(reqInfo));
-    }
-    DeduplicateMessageRequests_.clear();
-
-    for (auto&& [reqId, reqInfo] : GetMessageGroupsRequests_) {
-        ProcessGetMessageGroups(std::move(reqInfo));
-    }
-    GetMessageGroupsRequests_.clear();
 
     for (auto&& [reqId, reqInfo] : ReceiveMessageRequests_) {
         ProcessReceiveMessageBatch(reqInfo);
@@ -152,8 +137,6 @@ STATEFN(TQueueLeader::StateInit) {
         hFunc(TSqsEvents::TEvDeadLetterQueueNotification, HandleDeadLetterQueueNotification); // service periodically notifies active dead letter queues
         hFunc(TSqsEvents::TEvForceReloadState, HandleForceReloadState);
         hFunc(TSqsEvents::TEvReloadStateRequest, HandleReloadStateRequest);
-        hFunc(TSqsEvents::TEvDeduplicateMessageBatch, HandleDeduplicateMessageBatchWhileIniting); // from send message action actor
-        hFunc(TSqsEvents::TEvGetMessageGroups, HandleGetMessageGroupsWhileIniting); // from receive message action actor
 
         // internal
         hFunc(TSqsEvents::TEvQueueId, HandleQueueId); // discover dlq id and version
@@ -182,8 +165,6 @@ STATEFN(TQueueLeader::StateWorking) {
         hFunc(TSqsEvents::TEvDeadLetterQueueNotification, HandleDeadLetterQueueNotification); // service periodically notifies active dead letter queues
         hFunc(TSqsEvents::TEvForceReloadState, HandleForceReloadState);
         hFunc(TSqsEvents::TEvReloadStateRequest, HandleReloadStateRequest);
-        hFunc(TSqsEvents::TEvDeduplicateMessageBatch, HandleDeduplicateMessageBatchWhileWorking); // from send message action actor
-        hFunc(TSqsEvents::TEvGetMessageGroups, HandleGetMessageGroupsWhileWorking); // from receive message action actor
 
         // internal
         hFunc(TSqsEvents::TEvQueueId, HandleQueueId); // discover dlq id and version
@@ -277,27 +258,6 @@ void TQueueLeader::HandleForceReloadState(TSqsEvents::TEvForceReloadState::TPtr&
 }
 
 void TQueueLeader::ForceReloadState() {
-    if (UpdateStateRequestStartedAt) {
-        LOG_SQS_DEBUG("Update state request already in process for queue " << TLogQueueName(UserName_, QueueName_));
-        return;
-    }
-    UpdateStateRequestStartedAt = TActivationContext::Now();
-    LOG_SQS_DEBUG("Start update state request for queue " << TLogQueueName(UserName_, QueueName_));
-    TExecutorBuilder(SelfId(), "")
-        .User(UserName_)
-        .Queue(QueueName_)
-        .QueueLeader(SelfId())
-        .TablesFormat(TablesFormat_)
-        .QueryId(GET_STATE_ID)
-        .QueueVersion(QueueVersion_)
-        .Fifo(IsFifoQueue_)
-        .RetryOnTimeout()
-        .OnExecuted([this](const TSqsEvents::TEvExecuted::TRecord& ev) { HandleState(ev); })
-        .Counters(Counters_)
-        .Params()
-            .Uint64("QUEUE_ID_NUMBER", QueueVersion_)
-            .Uint64("QUEUE_ID_NUMBER_HASH", GetKeysHash(QueueVersion_))
-        .ParentBuilder().Start();
     AskQueueAttributes();
 }
 
@@ -588,62 +548,14 @@ void TQueueLeader::HandleSendMessageBatchWhileWorking(TSqsEvents::TEvSendMessage
 }
 
 void TQueueLeader::ProcessSendMessageBatch(TSendMessageBatchRequestProcessing& reqInfo) {
-    reqInfo.Init(ShardsCount_); // init if not inited
-    if (!IncActiveMessageRequests(reqInfo.Shard, reqInfo.Event->Get()->RequestId)) {
-        return;
+    auto answer = MakeHolder<TSqsEvents::TEvSendMessageBatchResponse>();
+    answer->Statuses.resize(reqInfo.Event->Get()->Messages.size());
+    for (auto& status : answer->Statuses) {
+        status.Status = TSqsEvents::TEvSendMessageBatchResponse::ESendMessageStatus::Failed;
     }
-
-    auto& shardInfo = Shards_[reqInfo.Shard];
-    shardInfo.SendBatchingState.AddRequest(reqInfo);
-    shardInfo.SendBatchingState.TryExecute(this);
+    Send(reqInfo.Event->Sender, answer.Release());
+    SendMessageRequests_.erase(reqInfo.Event->Get()->RequestId);
 }
-
-void TQueueLeader::HandleDeduplicateMessageBatchWhileIniting(TSqsEvents::TEvDeduplicateMessageBatch::TPtr& ev) {
-    TString reqId = ev->Get()->RequestId;
-    Y_ABORT_UNLESS(DeduplicateMessageRequests_.emplace(std::move(reqId), std::move(ev)).second);
-}
-
-void TQueueLeader::HandleDeduplicateMessageBatchWhileWorking(TSqsEvents::TEvDeduplicateMessageBatch::TPtr& ev) {
-    ProcessDeduplicateMessageBatch(std::move(ev));
-}
-
-void TQueueLeader::ProcessDeduplicateMessageBatch(TSqsEvents::TEvDeduplicateMessageBatch::TPtr&& ev) {
-    Register(new TDeduplicatorActor(std::move(ev), TDeduplicatorSettings{
-        .UserName = UserName_,
-        .QueueName = QueueName_,
-        .QueueVersion = QueueVersion_,
-        .TablesFormat = TablesFormat_
-    }));
-}
-
-void TQueueLeader::HandleGetMessageGroupsWhileIniting(TSqsEvents::TEvGetMessageGroups::TPtr& ev) {
-    TString reqId = ev->Get()->RequestId;
-    Y_ABORT_UNLESS(GetMessageGroupsRequests_.emplace(std::move(reqId), std::move(ev)).second);
-}
-
-void TQueueLeader::HandleGetMessageGroupsWhileWorking(TSqsEvents::TEvGetMessageGroups::TPtr& ev) {
-    ProcessGetMessageGroups(std::move(ev));
-}
-
-void TQueueLeader::ProcessGetMessageGroups(TSqsEvents::TEvGetMessageGroups::TPtr&& ev) {
-    auto messageCount = Shards_[0].MessagesCount;
-    RLOG_SQS_REQ_DEBUG(ev->Get()->RequestId, "Handle TEvGetMessageGroups"
-       << " count: " << messageCount);
-
-    if (messageCount == 0) {
-        Send(ev->Sender, new TSqsEvents::TEvGetMessageGroupsResponse(std::vector<TString>()));
-    } else if (messageCount > 100) {
-        Send(ev->Sender, new TSqsEvents::TEvGetMessageGroupsResponse(Ydb::StatusIds::OVERLOADED));
-    } else {
-        Register(new TGetMessageGroupsActor(std::move(ev), TGetMessageGroupsSettings{
-            .UserName = UserName_,
-            .QueueName = QueueName_,
-            .QueueVersion = QueueVersion_,
-            .TablesFormat = TablesFormat_
-        }));
-    }
-}
-
 
 void TQueueLeader::OnMessageSent(const TString& requestId, size_t index, const TSqsEvents::TEvExecuted::TRecord& reply, const NKikimr::NClient::TValue* messageRecord) {
     auto reqInfoIt = SendMessageRequests_.find(requestId);
@@ -743,7 +655,11 @@ void TQueueLeader::HandleReceiveMessageBatchWhileWorking(TSqsEvents::TEvReceiveM
 }
 
 void TQueueLeader::ProcessReceiveMessageBatch(TReceiveMessageBatchRequestProcessing& reqInfo) {
-    reqInfo.Init(ShardsCount_); // init if not inited
+    reqInfo.Init(ShardsCount_);
+    reqInfo.Answer->Failed = true;
+    Send(reqInfo.Event->Sender, std::move(reqInfo.Answer));
+    ReceiveMessageRequests_.erase(reqInfo.Event->Get()->RequestId);
+    return;
 
     if (reqInfo.WaitingAddMessagesToInfly) {
         return;
@@ -1293,6 +1209,16 @@ void TQueueLeader::HandleDeleteMessageBatchWhileWorking(TSqsEvents::TEvDeleteMes
 }
 
 void TQueueLeader::ProcessDeleteMessageBatch(TDeleteMessageBatchRequestProcessing& reqInfo) {
+    auto answer = MakeHolder<TSqsEvents::TEvDeleteMessageBatchResponse>();
+    answer->Shard = reqInfo.Event->Get()->Shard;
+    answer->Statuses.resize(reqInfo.Event->Get()->Messages.size());
+    for (auto& status : answer->Statuses) {
+        status.Status = TSqsEvents::TEvDeleteMessageBatchResponse::EDeleteMessageStatus::Failed;
+    }
+    Send(reqInfo.Event->Sender, answer.Release());
+    DeleteMessageRequests_.erase(std::make_pair(reqInfo.Event->Get()->RequestId, reqInfo.Event->Get()->Shard));
+    return;
+
     auto& req = reqInfo.Event;
     if (!IncActiveMessageRequests(req->Get()->Shard, req->Get()->RequestId)) {
         return;
@@ -1441,6 +1367,16 @@ void TQueueLeader::HandleChangeMessageVisibilityBatchWhileWorking(TSqsEvents::TE
 }
 
 void TQueueLeader::ProcessChangeMessageVisibilityBatch(TChangeMessageVisibilityBatchRequestProcessing& reqInfo) {
+    auto answer = MakeHolder<TSqsEvents::TEvChangeMessageVisibilityBatchResponse>();
+    answer->Shard = reqInfo.Event->Get()->Shard;
+    answer->Statuses.resize(reqInfo.Event->Get()->Messages.size());
+    for (auto& status : answer->Statuses) {
+        status.Status = TSqsEvents::TEvChangeMessageVisibilityBatchResponse::EMessageStatus::Failed;
+    }
+    Send(reqInfo.Event->Sender, answer.Release());
+    ChangeMessageVisibilityRequests_.erase(std::make_pair(reqInfo.Event->Get()->RequestId, reqInfo.Event->Get()->Shard));
+    return;
+
     auto& req = *reqInfo.Event->Get();
     if (!IncActiveMessageRequests(req.Shard, req.RequestId)) {
         return;
@@ -1566,7 +1502,6 @@ void TQueueLeader::AnswerGetConfiguration(TSqsEvents::TEvGetConfiguration::TPtr&
     resp->SchemeCache = SchemeCache_;
     resp->QueueLeader = SelfId();
     resp->QuoterResources = QuoterResources_;
-    resp->Settings = req->Get()->Settings;
 
     if (req->Get()->NeedQueueAttributes) {
         Y_ABORT_UNLESS(QueueAttributes_);
@@ -1664,10 +1599,6 @@ void TQueueLeader::OnQueueConfiguration(const TSqsEvents::TEvExecuted::TRecord& 
 
             if (!GetConfigurationRequests_.empty()) {
                 AskQueueAttributes();
-            }
-
-            if (!IsFifoQueue_) {
-                StartLoadingInfly();
             }
 
             InitQuoterResources();
@@ -1838,8 +1769,7 @@ void TQueueLeader::HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
 }
 
 void TQueueLeader::HandlePurgeQueue(TSqsEvents::TEvPurgeQueue::TPtr& ev) {
-    CreateBackgroundActors();
-    Send(PurgeActor_, MakeHolder<TSqsEvents::TEvPurgeQueue>(*ev->Get()));
+    Y_UNUSED(ev);
 }
 
 void TQueueLeader::CheckStillDLQ() {
@@ -1855,19 +1785,11 @@ void TQueueLeader::CheckStillDLQ() {
 
 
 void TQueueLeader::StartGatheringMetrics() {
-    if (UseCPUOptimization) {
-        return;
-    }
-
-    for (ui64 shard = 0; shard < ShardsCount_; ++shard) {
-        if (IsFifoQueue_ || IsDlqQueue_) {
-            RequestMessagesCountMetrics(shard);
-        }
-        RequestOldestTimestampMetrics(shard);
-    }
 }
 
 void TQueueLeader::RequestMessagesCountMetrics(ui64 shard) {
+    Y_UNUSED(shard);
+    return;
     if (Shards_[shard].MessagesCountIsRequesting) {
         LOG_SQS_DEBUG("Messages count for " << TLogQueueName(UserName_, QueueName_, shard) << " is already requesting");
         return;
@@ -1894,6 +1816,8 @@ void TQueueLeader::RequestMessagesCountMetrics(ui64 shard) {
 }
 
 void TQueueLeader::RequestOldestTimestampMetrics(ui64 shard) {
+    Y_UNUSED(shard);
+    return;
     if (Shards_[shard].OldestMessageAgeIsRequesting) {
         LOG_SQS_DEBUG("Oldest message timestamp " << TLogQueueName(UserName_, QueueName_, shard) << " is already requesting");
         return;
@@ -2093,34 +2017,6 @@ void TQueueLeader::ReportOldestTimestampMetricsIfReady() {
 }
 
 void TQueueLeader::CreateBackgroundActors() {
-    if ((!IsFifoQueue_ || DeduplicationCleanupActor_) && (!IsFifoQueue_ || ReadsCleanupActor_) && RetentionActor_ && PurgeActor_) {
-        return;
-    }
-
-    if (IsFifoQueue_) {
-        auto createCleaner = [&](TCleanupActor::ECleanupType type) {
-            auto actor = Register(new TCleanupActor(GetQueuePath(), TablesFormat_, SelfId(), type));
-            LOG_SQS_DEBUG(
-                "Created new " << type << " cleanup actor for queue " << TLogQueueName(UserName_, QueueName_)
-                    << ". Actor id: " << actor
-            );
-            return actor;
-        };
-        if (!DeduplicationCleanupActor_) {
-            DeduplicationCleanupActor_ = createCleaner(TCleanupActor::ECleanupType::Deduplication);
-        }
-        if (!ReadsCleanupActor_) {
-            ReadsCleanupActor_ = createCleaner(TCleanupActor::ECleanupType::Reads);
-        }
-    }
-    if (!RetentionActor_) {
-        RetentionActor_ = Register(new TRetentionActor(GetQueuePath(), TablesFormat_, SelfId(), UseCPUOptimization));
-        LOG_SQS_DEBUG("Created new retention actor for queue " << TLogQueueName(UserName_, QueueName_) << ". Actor id: " << RetentionActor_);
-    }
-    if (!PurgeActor_) {
-        PurgeActor_ = Register(new TPurgeActor(GetQueuePath(), TablesFormat_, Counters_, SelfId(), IsFifoQueue_));
-        LOG_SQS_DEBUG("Created new purge actor for queue " << TLogQueueName(UserName_, QueueName_) << ". Actor id: " << PurgeActor_);
-    }
 }
 
 void TQueueLeader::MarkInflyReloading(ui64 shard, i64 invalidatedCount, const TString& invalidationReason) {
@@ -2133,12 +2029,12 @@ void TQueueLeader::MarkInflyReloading(ui64 shard, i64 invalidatedCount, const TS
 }
 
 void TQueueLeader::StartLoadingInfly() {
-    for (ui64 shard = 0; shard < Shards_.size(); ++shard) {
-        StartLoadingInfly(shard);
-    }
 }
 
 void TQueueLeader::StartLoadingInfly(ui64 shard, bool afterFailure) {
+    Y_UNUSED(shard);
+    Y_UNUSED(afterFailure);
+    return;
     auto& shardInfo = Shards_[shard];
     if (shardInfo.InflyLoadState == TShardInfo::EInflyLoadState::Fifo
         || shardInfo.InflyLoadState == TShardInfo::EInflyLoadState::WaitingForActiveRequests && shardInfo.ActiveMessageRequests > 0
@@ -2253,6 +2149,8 @@ void TQueueLeader::OnInflyLoaded(ui64 shard, const TSqsEvents::TEvExecuted::TRec
 }
 
 bool TQueueLeader::AddMessagesToInfly(ui64 shard) {
+    Y_UNUSED(shard);
+    return false;
     auto& shardInfo = Shards_[shard];
     LOG_SQS_INFO("Adding messages to infly for queue " << TLogQueueName(UserName_, QueueName_, shard));
     shardInfo.AddingMessagesToInfly = true;

@@ -49,55 +49,15 @@ protected:
                 return;
             }
             RLOG_SQS_DEBUG("Decoded receipt handle: " << receipt);
-            if (receipt.GetSource() == TReceipt::Table) {
-                if (receipt.GetShard() >= Shards_) {
-                    throw yexception() << "Invalid shard: " << receipt.GetShard();
-                }
-
-                const bool isFifo = IsFifoQueue();
-                if (isFifo && !receipt.GetMessageGroupId()) {
-                    throw yexception() << "No message group id";
-                }
-
-                auto& shardInfo = ShardInfo_[receipt.GetShard()];
-                // Create request
-                if (!shardInfo.Request_) {
-                    ++RequestsToLeader_;
-                    shardInfo.Request_ = MakeHolder<TSqsEvents::TEvChangeMessageVisibilityBatch>();
-                    shardInfo.Request_->Shard = receipt.GetShard();
-                    shardInfo.Request_->RequestId = RequestId_;
-                    shardInfo.Request_->NowTimestamp = NowTimestamp_;
-                }
-
-                // Add new message to shard request
-                if (IsBatch_) {
-                    shardInfo.RequestToReplyIndexMapping_.push_back(requestIndexInBatch);
-                }
-                shardInfo.Request_->Messages.emplace_back();
-                auto& msgReq = shardInfo.Request_->Messages.back();
-                msgReq.Offset = receipt.GetOffset();
-                msgReq.LockTimestamp = TInstant::MilliSeconds(receipt.GetLockTimestamp());
-                if (isFifo) {
-                    msgReq.MessageGroupId = receipt.GetMessageGroupId();
-                    msgReq.ReceiveAttemptId = receipt.GetReceiveRequestAttemptId();
-                }
-
-                msgReq.VisibilityDeadline = NowTimestamp_ + newVisibilityTimeout;
-            } else if (FeatureFlags_.EnableSQSMigrationCompatibility_) {
-                const NPQ::NMLP::TMessageId messageId(static_cast<ui32>(receipt.GetShard()), receipt.GetOffset());
-                MLPEntries_.push_back({messageId, requestIndexInBatch});
-
-                MLPRequest_.Messages.push_back(messageId);
-                MLPRequest_.Deadlines.emplace_back(NowTimestamp_ + newVisibilityTimeout);
-            } else {
-                if (IsBatch_) {
-                    ProcessAnswer(Response_.MutableChangeMessageVisibilityBatch()->MutableEntries(requestIndexInBatch),
-                        TSqsEvents::TEvChangeMessageVisibilityBatchResponse::EMessageStatus::Failed);
-                } else {
-                    ProcessAnswer(Response_.MutableChangeMessageVisibility(),
-                        TSqsEvents::TEvChangeMessageVisibilityBatchResponse::EMessageStatus::Failed);
-                }
+            if (receipt.GetSource() != TReceipt::Topic) {
+                throw yexception() << "Invalid receipt handle source";
             }
+
+            const NPQ::NMLP::TMessageId messageId(static_cast<ui32>(receipt.GetShard()), receipt.GetOffset());
+            MLPEntries_.push_back({messageId, requestIndexInBatch});
+
+            MLPRequest_.Messages.push_back(messageId);
+            MLPRequest_.Deadlines.emplace_back(NowTimestamp_ + newVisibilityTimeout);
         } catch (...) {
             RLOG_SQS_WARN("Failed to process receipt handle " << entry.GetReceiptHandle() << ": " << CurrentExceptionMessage());
             MakeError(resp, NErrors::RECEIPT_HANDLE_IS_INVALID);

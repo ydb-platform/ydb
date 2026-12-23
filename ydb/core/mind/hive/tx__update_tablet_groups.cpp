@@ -159,6 +159,7 @@ public:
                 {"tabletId", tablet->Id});
             db.Table<Schema::Tablet>().Key(tablet->Id).Update<Schema::Tablet::State>(ETabletState::ReadyToWork);
             tablet->State = ETabletState::ReadyToWork;
+            tablet->UpdateMonitoringRunningTablets();
             tablet->TryToBoot();
             NotifyCancel(tablet);
             return true;
@@ -170,6 +171,7 @@ public:
                 {"tabletId", tablet->Id});
             db.Table<Schema::Tablet>().Key(tablet->Id).Update<Schema::Tablet::State>(ETabletState::ReadyToWork);
             tablet->State = ETabletState::ReadyToWork;
+            tablet->UpdateMonitoringRunningTablets();
             tablet->TryToBoot();
             NotifyCancel(tablet);
             return true;
@@ -197,6 +199,7 @@ public:
                 if (!ForcedReassign) {
                     db.Table<Schema::Tablet>().Key(tablet->Id).Update<Schema::Tablet::State>(ETabletState::ReadyToWork);
                     tablet->State = ETabletState::ReadyToWork;
+                    tablet->UpdateMonitoringRunningTablets();
                     tablet->TryToBoot();
                 }
                 NotifyCancel(tablet);
@@ -294,6 +297,7 @@ public:
                 }
                 Y_ABORT_UNLESS(tabletStorageInfo->Version < Max<ui32>());
                 ++tabletStorageInfo->Version;
+                tablet->UpdateMonitoringRunningTablets();
                 db.Table<Schema::Tablet>().Key(tablet->Id).Update<Schema::Tablet::TabletStorageVersion>(tabletStorageInfo->Version);
             }
 
@@ -420,6 +424,7 @@ public:
             db.Table<Schema::Tablet>().Key(tablet->Id).Update<Schema::Tablet::ConfirmedStorageVersion>(
                 tablet->ConfirmedStorageVersion);
         }
+        tablet->UpdateMonitoringRunningTablets();
 
         if (!tabletBootState.empty()) {
             tablet->BootState = tabletBootState;

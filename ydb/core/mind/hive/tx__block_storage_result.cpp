@@ -52,6 +52,7 @@ public:
                     } else {
                         tablet->State = ETabletState::ReadyToWork;
                     }
+                    tablet->UpdateMonitoringRunningTablets();
                     db.Table<Schema::Tablet>().Key(tablet->Id).Update(
                         NIceDb::TUpdate<Schema::Tablet::State>(tablet->State),
                         NIceDb::TUpdate<Schema::Tablet::ConfirmedStorageVersion>(
@@ -145,6 +146,7 @@ public:
                 tablet->ChannelProfileReassignReason =
                     NKikimrHive::TEvReassignTablet::HIVE_REASSIGN_REASON_NO;
                 tablet->State = ETabletState::GroupAssignment;
+                tablet->UpdateMonitoringRunningTablets();
                 db.Table<Schema::Tablet>().Key(tablet->Id).Update(
                     NIceDb::TUpdate<Schema::Tablet::ConfirmedStorageVersion>(confirmedVersion),
                     NIceDb::TUpdate<Schema::Tablet::KnownGeneration>(tablet->KnownGeneration),

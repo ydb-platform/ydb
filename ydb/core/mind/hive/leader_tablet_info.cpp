@@ -208,6 +208,7 @@ TActorId TLeaderTabletInfo::SetLockedToActor(const TActorId& actor, const TDurat
             }
         }
         LockedToActor = actor;
+        UpdateMonitoringRunningTablets();
     }
     LockedReconnectTimeout = timeout;
     PendingUnlockSeqNo = 0;

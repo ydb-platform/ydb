@@ -134,6 +134,7 @@ public:
             tablet.ChannelProfileNewGroup |= newChannels;
             if (tablet.IsReadyToReassignTablet()) {
                 tablet.State = ETabletState::GroupAssignment;
+                tablet.UpdateMonitoringRunningTablets();
             }
             tablet.ChannelProfileReassignReason = NKikimrHive::TEvReassignTablet::HIVE_REASSIGN_REASON_NO;
             // Units that keep their group store a pointer into BoundChannels. Release them
@@ -320,6 +321,7 @@ public:
                     tablet->ObjectId = {OwnerId, ObjectId};
                     db.Table<Schema::Tablet>().Key(TabletId).Update<Schema::Tablet::ObjectID>(ObjectId);
                     tablet->BootMode = BootMode;
+                    tablet->UpdateMonitoringRunningTablets();
                     db.Table<Schema::Tablet>().Key(TabletId).Update<Schema::Tablet::BootMode>(BootMode);
                     tablet->BalancerPolicy = BalancerPolicy;
                     db.Table<Schema::Tablet>().Key(TabletId).Update<Schema::Tablet::BalancerPolicy>(BalancerPolicy);
@@ -564,6 +566,7 @@ public:
             }
         }
 
+        tablet.UpdateMonitoringRunningTablets();
         ProcessTablet(tablet, txc);
 
         return true;

@@ -34,6 +34,7 @@ public:
                     Self->UpdateCounterTabletsStarting(-1);
                 }
                 tablet->State = ETabletState::Deleting;
+                tablet->UpdateMonitoringRunningTablets();
                 Self->RecordTabletEvent(*tablet, EHiveEventType::Deleting, EHiveEventReason::OwnerRequest);
                 db.Table<Schema::Tablet>().Key(tablet->Id).Update<Schema::Tablet::State, Schema::Tablet::LeaderNode>(ETabletState::Deleting, 0);
                 tablet->NotifyOnRestart(TEvPrivate::TEvRestartComplete::TabletDeleted, SideEffects);

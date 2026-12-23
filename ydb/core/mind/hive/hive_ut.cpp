@@ -5046,6 +5046,16 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(deleteCount, NUM_TABLETS);
     }
 
+    void WaitForStorageBalancer(TTestActorRuntime& runtime, const TActorId& hiveActor) {
+        TDispatchOptions options;
+        // The controller's target location timer uses the same private event ID.
+        options.FinalEvents.emplace_back([hiveActor](const IEventHandle& event) {
+            return event.GetTypeRewrite() == NHive::TEvPrivate::EvStorageBalancerOut
+                && event.GetRecipientRewrite() == hiveActor;
+        });
+        UNIT_ASSERT_C(runtime.DispatchEvents(options, TDuration::Minutes(1)), "Hive storage balancer did not finish");
+    }
+
     Y_UNIT_TEST(TestStorageBalancer) {
         static constexpr ui64 NUM_TABLETS = 4;
         TTestBasicRuntime runtime(1, false);
@@ -5116,6 +5126,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
         runtime.SendToPipe(MakeBSControllerID(), sender, updateDiskStatus.Release(), 0, GetPipeConfigWithRetries());
 
+        const TActorId hiveActor = GetHiveActor(runtime, hiveTablet);
         TChannelsBindings channels = BINDED_CHANNELS;
         channels[0].SetSize(500'000'000);
         for (auto tablet : {tabletA, tabletB}) {
@@ -5123,11 +5134,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             SendCreateTestTablet(runtime, hiveTablet, testerTablet, updateTablet, 0, true);
         }
 
-        {
-            TDispatchOptions options;
-            options.FinalEvents.emplace_back(NHive::TEvPrivate::EvStorageBalancerOut);
-            runtime.DispatchEvents(options, TDuration::Minutes(1));
-        }
+        WaitForStorageBalancer(runtime, hiveActor);
 
         UNIT_ASSERT_VALUES_UNEQUAL(getGroup(tabletA), getGroup(tabletB));
     }
@@ -5154,6 +5161,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             MakeSureTabletIsUp(runtime, tabletId, 0);
         }
 
+        const TActorId hiveActor = GetHiveActor(runtime, hiveTablet);
         TBlockEvents<NHive::TEvPrivate::TEvRestartComplete> block(runtime);
 
         runtime.SendToPipe(hiveTablet, sender, new NHive::TEvPrivate::TEvStartStorageBalancer({.NumReassigns = NUM_TABLETS, .MaxInFlight = 1}), 0, GetPipeConfigWithRetries());
@@ -5169,11 +5177,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
         block.Stop().Unblock();
 
-        {
-            TDispatchOptions options;
-            options.FinalEvents.emplace_back(NHive::TEvPrivate::EvStorageBalancerOut);
-            runtime.DispatchEvents(options, TDuration::Minutes(1));
-        }
+        WaitForStorageBalancer(runtime, hiveActor);
 
     }
 

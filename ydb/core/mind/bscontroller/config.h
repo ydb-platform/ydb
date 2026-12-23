@@ -100,6 +100,7 @@ namespace NKikimr {
             THashMap<TVSlotId, TPDiskId> ExplicitReconfigureMap;
             std::set<TVSlotId> SuppressDonorMode;
             std::unordered_set<TGroupId> SanitizingRequests;
+            bool TargetLocationMigration = false;
 
             // just-created vslots, which are not yet committed to the storage
             TSet<TVSlotId> UncommittedVSlots;

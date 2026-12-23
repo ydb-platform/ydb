@@ -860,7 +860,7 @@ namespace NKikimr::NBsController {
             throw TExError() << "GroupId# " << cmd.GetGroupId() << " not found";
         } else if (group->Generation != cmd.GetGroupGeneration()) {
             throw TExError() << "GroupId# " << cmd.GetGroupId() << " generation mismatch";
-        } else if (!group->Topology->IsValidId(vdiskId)) {
+        } else if (group->VDisksInGroup.empty() || !group->Topology->IsValidId(vdiskId)) {
             throw TExError() << "VDiskId# " << vdiskId << " out of range";
         }
 
@@ -877,7 +877,20 @@ namespace NKikimr::NBsController {
             targetPDiskId = pdiskId;
         }
 
-        ExplicitReconfigureMap.emplace(vslotId, targetPDiskId);
+        if (TargetLocationMigration) {
+            // The probe covered this generation, but a policy update need not change it.
+            // Recompute the entire move from the current pool and live slots before fitting.
+            const TStoragePoolInfo& pool = StoragePools.Get().at(group->StoragePoolId);
+            const std::vector<const TVSlotInfo*> moves = Self.SelectTargetLocationMoves(*group, pool.GetTargetLocationFilters());
+            if (moves.empty() || moves.front()->VSlotId != vslotId) {
+                throw TExError() << "target location migration no longer applicable";
+            }
+            for (const TVSlotInfo* slot : moves) {
+                ExplicitReconfigureMap.emplace(slot->VSlotId, TPDiskId());
+            }
+        } else {
+            ExplicitReconfigureMap.emplace(vslotId, targetPDiskId);
+        }
         if (cmd.GetSuppressDonorMode()) {
             SuppressDonorMode.insert(vslotId);
         }

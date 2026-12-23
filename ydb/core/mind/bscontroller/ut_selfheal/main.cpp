@@ -8,6 +8,10 @@
 #include <ydb/core/mind/bscontroller/layout_helpers.h>
 #include <ydb/core/util/pb.h>
 
+namespace NKikimr::NPDisk {
+extern const ui64 YdbDefaultPDiskSequence = 0x7e5700007e570000;
+}
+
 Y_UNIT_TEST_SUITE(BsControllerTest) {
 
     struct TTestSelfHeal {

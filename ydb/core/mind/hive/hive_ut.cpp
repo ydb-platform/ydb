@@ -11862,17 +11862,8 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
     Y_UNIT_TEST(TestMonEventsLinkLimit) {
         TMonDiagnosticsTest test;
-        for (const TString& limit : {
-                "",
-                "&max=1",
-                "&max=0",
-                "&max=1024",
-        }) {
-            for (const TString& sourceKind : {
-                    "",
-                    "&kind=node",
-                    "&kind=tablet",
-            }) {
+        for (const TString& limit : {"", "&max=1", "&max=0", "&max=1024"}) {
+            for (const TString& sourceKind : {"", "&kind=node", "&kind=tablet"}) {
                 const TString html = test.Html("page=Events" + sourceKind + limit);
                 for (const auto& [label, targetKind] : TVector<std::pair<TString, TString>>{
                         {"all", ""},

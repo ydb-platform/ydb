@@ -910,12 +910,14 @@ private:
     void EndFailedDrop(const TExportInfo::TPtr& exportInfo, NIceDb::TNiceDb& db) {
         if (exportInfo->IsDropping()) {
             exportInfo->State = exportInfo->StateBeforeForget;
-            if (exportInfo->State == EState::Invalid) {
-                // Older in-flight Forget requests did not record the original outcome.
+            const bool hadErrors = !exportInfo->Issue.empty() || AnyOf(exportInfo->Items, [](const auto& item) {
+                return !item.Issue.empty();
+            });
+            // Older versions neither write this column nor clear a previous
+            // Done when cancelling an export during a rollback.
+            if (exportInfo->State == EState::Invalid || (exportInfo->IsDone() && hadErrors)) {
                 exportInfo->State = EState::Cancelled;
-                if (exportInfo->Issue.empty() && AllOf(exportInfo->Items, [](const auto& item) {
-                    return item.Issue.empty();
-                })) {
+                if (!hadErrors) {
                     exportInfo->Issue = exportInfo->DropIssue;
                 }
             }

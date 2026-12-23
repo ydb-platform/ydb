@@ -263,7 +263,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         TestDescribeResult(DescribePath(runtime, "/MyRoot/export-" + ToString(exportId)), {NLs::PathNotExist});
     }
 
-    Y_UNIT_TEST_QUAD(ForgetFailurePreservesExportOutcome, Cancelled, Legacy) {
+    void CheckForgetFailure(bool Cancelled, bool Legacy, bool staleDone = false) {
         TTempDir tempDir;
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -310,7 +310,17 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         TestForgetExport(runtime, 104, "/MyRoot", 101);
         runtime.WaitFor("forget directory proposal", [&] { return !rmdir.empty(); });
         rmdir.Stop();
-        if (Legacy) {
+        if (staleDone) {
+            // An older binary cancelled the export without updating a
+            // previous StateBeforeForget (EState::Done = 240).
+            LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, R"(
+                (
+                    (let key '('('Id (Uint64 '101))))
+                    (let update '('('StateBeforeForget (Uint8 '240))))
+                    (return (AsList (UpdateRow 'Exports key update)))
+                )
+            )");
+        } else if (Legacy) {
             // Simulate Forget started before the StateBeforeForget column existed.
             LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, R"(
                 (
@@ -341,6 +351,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         TestForgetExport(runtime, 106, "/MyRoot", 101);
         env.TestWaitNotification(runtime, 101);
         TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+    }
+
+    Y_UNIT_TEST_QUAD(ForgetFailurePreservesExportOutcome, Cancelled, Legacy) {
+        CheckForgetFailure(Cancelled, Legacy);
+    }
+
+    Y_UNIT_TEST(ForgetAfterRollbackPreservesCancellation) {
+        CheckForgetFailure(true, true, true);
     }
 
     Y_UNIT_TEST(ShouldAcceptCompressionForFs) {

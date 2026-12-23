@@ -78,29 +78,6 @@ void TIntegrityManager::CommitChunkDeletion(TDataChunkKey key) {
     Extents.erase(it);
 }
 
-void TIntegrityManager::PrepareTabletChunksDeletion(ui64 tabletId) {
-    bool found = false;
-    for (const auto& [key, _] : Extents) {
-        if (key.TabletId == tabletId) {
-            PrepareChunkDeletion(key);
-            found = true;
-        }
-    }
-    Y_ABORT_UNLESS(found, "tablet deletion has no integrity extents, TabletId# %" PRIu64, tabletId);
-}
-
-void TIntegrityManager::CommitTabletChunksDeletion(ui64 tabletId) {
-    bool found = false;
-    for (auto it = Extents.begin(); it != Extents.end(); ) {
-        const auto key = (it++)->first;
-        if (key.TabletId == tabletId) {
-            CommitChunkDeletion(key);
-            found = true;
-        }
-    }
-    Y_ABORT_UNLESS(found, "tablet deletion was not prepared, TabletId# %" PRIu64, tabletId);
-}
-
 void TIntegrityManager::FreeExtent(TDataChunkKey key, TExtentInfo& extent) {
     for (const auto& [_, entry] : extent.Cache) {
         Y_ABORT_UNLESS(entry.use_count() == 1 && entry->Writer.expired());
@@ -519,15 +496,6 @@ bool TIntegrityManager::HasInFlightOperations(TDataChunkKey key) const {
     for (const auto& [_, entry] : it->second.Cache) {
         if (entry.use_count() > 1 || entry->State == ECacheState::WaitingRead
                 || entry->State == ECacheState::WaitingWrite || !entry->Writers.empty()) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool TIntegrityManager::HasInFlightOperationsForTablet(ui64 tabletId) const {
-    for (const auto& [key, _] : Extents) {
-        if (key.TabletId == tabletId && HasInFlightOperations(key)) {
             return true;
         }
     }

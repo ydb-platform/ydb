@@ -334,12 +334,10 @@ public:
     // reusing a slot before the deletion snapshot commits could overwrite an extent that recovery
     // would still map to the old data chunk.
     void PrepareChunkDeletion(TDataChunkKey key);
-    void PrepareTabletChunksDeletion(ui64 tabletId);
 
     // Completes a prepared deletion after its removal snapshot commits. The extents are erased and
     // their slots become available for pending allocations / integrity-chunk reclamation.
     void CommitChunkDeletion(TDataChunkKey key);
-    void CommitTabletChunksDeletion(ui64 tabletId);
 
     // ---- integrity chunk / I/O completions ----
 
@@ -398,7 +396,6 @@ public:
     size_t PendingReadCount() const { return PendingReads.size(); }
     size_t MaxCachedBlockStates() const { return MaxBlockStates; }
     bool HasInFlightOperations(TDataChunkKey key) const;
-    bool HasInFlightOperationsForTablet(ui64 tabletId) const;
 
 private:
     enum class EChunkState {

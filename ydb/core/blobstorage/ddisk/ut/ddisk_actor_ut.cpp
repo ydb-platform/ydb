@@ -11079,11 +11079,57 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         }
     }
 
+    Y_UNIT_TEST(DeleteDirectBlockGroupChunksWaitsForAllocationBeforeReclamation) {
+        // One extent per integrity chunk. The survivor cannot keep the
+        // deleted group's integrity chunk alive and hide the second snapshot.
+        TTestContext ctx;
+        const auto disk = ctx.RegisterDDisk(61, 1);
+        ctx.BootstrapDDisk(disk, 140 * 1024);
+        const auto removed = Connect(ctx, disk.ServiceId, 240, 1);
+        const auto survivor = Connect(ctx, disk.ServiceId, 240, 1, 1);
+        SendToDDisk(ctx, disk.ServiceId, MakeWrite(removed, 0, 0, MakeData('A', BlockSize)).release());
+        auto first = ctx.CollectAllocationTraffic(disk, true, 1);
+        const auto record = TTestContext::ParseChunkMapLog(*first.Increment->Get());
+        const auto integrity = record.GetIncrement().GetIntegrityChunk().GetChunkIdx();
+        ctx.ReplyRawWriteOk(disk, *first.DataWrites[0]);
+        ctx.ReplyLog(disk, *first.Increment);
+        AssertStatus(WaitFromDDisk<NDDisk::TEvWriteResult>(ctx), TReplyStatus::OK);
+
+        SendToDDisk(ctx, disk.ServiceId, new NDDisk::TEvDeleteDirectBlockGroupChunks(removed));
+        auto deletion = ctx.WaitPDiskRequest<NPDisk::TEvLog>(disk);
+        SendToDDisk(ctx, disk.ServiceId, MakeWrite(survivor, 1, 0, MakeData('B', BlockSize)).release());
+        auto second = ctx.CollectAllocationTraffic(disk, false, 1);
+        ctx.ReplyRawWriteOk(disk, *second.DataWrites[0]);
+        ctx.ReplyLog(disk, *deletion);
+        // Use the actor response as a barrier without consuming a log request.
+        SendToDDisk(ctx, disk.ServiceId, new NDDisk::TEvRead(removed, {0, 0, BlockSize}, {true}));
+        auto read = ctx.Runtime.WaitForEdgeActorEvent({ctx.Edge});
+        UNIT_ASSERT_VALUES_EQUAL(read->GetTypeRewrite(), NDDisk::TEvReadResult::EventType);
+        UNIT_ASSERT(read->Get<NDDisk::TEvReadResult>()->Record.GetStatus() == TReplyStatus::BUSY);
+        ctx.DrainReadyPDiskTraffic(disk, [&](auto& ev) {
+            UNIT_ASSERT_VALUES_UNEQUAL(ev->GetTypeRewrite(), NPDisk::TEvLog::EventType);
+            return ctx.TryAutoServeIntegrityTraffic<TEvents::TEvWakeup>(*ev);
+        });
+        ctx.ReplyLog(disk, *second.Increment);
+        auto reclaim = ctx.WaitPDiskRequest<NPDisk::TEvLog>(disk);
+        UNIT_ASSERT_VALUES_EQUAL(reclaim->Get()->CommitRecord.DeleteChunks.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(reclaim->Get()->CommitRecord.DeleteChunks.front(), integrity);
+        const auto snapshot = TTestContext::ParseChunkMapLog(*reclaim->Get());
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.GetSnapshot().TabletRecordsSize(), 1);
+        const auto& remaining = snapshot.GetSnapshot().GetTabletRecords(0);
+        UNIT_ASSERT_VALUES_EQUAL(remaining.ChunkRefsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(remaining.GetChunkRefs(0).GetDirectBlockGroupIndex(), 1);
+        AssertStatus(WaitFromDDisk<NDDisk::TEvWriteResult>(ctx), TReplyStatus::OK);
+        ctx.ReplyLog(disk, *reclaim);
+        AssertStatus(WaitFromDDisk<NDDisk::TEvDeleteDirectBlockGroupChunksResult>(ctx), TReplyStatus::OK);
+    }
+
     Y_UNIT_TEST(DeleteDirectBlockGroupChunksWaitsForPersistentBufferMap) {
         using TDelete = NDDisk::TEvDeleteDirectBlockGroupChunks;
         enum class EScenario { Allocation, CutLog, Reclamation };
         for (auto scenario : {EScenario::Allocation, EScenario::CutLog, EScenario::Reclamation}) {
-            for (bool fail : {false, true}) {
+            enum class EOutcome { Success, Rejected, Broken };
+            for (auto outcome : {EOutcome::Success, EOutcome::Rejected, EOutcome::Broken}) {
                 TControlledDDisk f(false);
                 f.Initialize();
                 f.HoldLogs = true;
@@ -11118,11 +11164,19 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 f.Read(0, BlockSize, 611);
                 f.Reply<NDDisk::TEvReadResult>(611, TReplyStatus::BUSY);
                 UNIT_ASSERT_VALUES_EQUAL_C(f.Logs.size(), count, "deletion must retain the previous PB starting point");
+                if (outcome == EOutcome::Broken) {
+                    // PB service can finish its own log after the data actor
+                    // has failed and consumed the pending deletion.
+                    f.Stop(true);
+                    f.Reply<TDelete::TResult>(610, TReplyStatus::ERROR);
+                }
                 auto reply = NActors::MakeEventUnique<NPDisk::TEvLogResult>(
-                    fail ? NKikimrProto::OUT_OF_SPACE : NKikimrProto::OK, 0, "", 0);
+                    outcome == EOutcome::Rejected ? NKikimrProto::OUT_OF_SPACE : NKikimrProto::OK, 0, "", 0);
                 reply->Results.emplace_back(pb.Lsn, pb.Cookie);
                 SendToDDisk(f.Ctx, f.Disk.ServiceId, reply.release(), pending.Cookie);
-                if (!fail) {
+                f.Pump();
+                const bool success = outcome == EOutcome::Success;
+                if (success) {
                     f.Until([&] {
                         return f.Logs.size() == count + 1;
                     });
@@ -11131,8 +11185,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                     f.HoldLogs = false;
                     f.CompleteLog(*f.Logs.back());
                 }
-                f.Reply<TDelete::TResult>(610, fail ? TReplyStatus::ERROR : TReplyStatus::OK);
-                UNIT_ASSERT_VALUES_EQUAL(f.Logs.size(), count + !fail);
+                f.Reply<TDelete::TResult>(610, success ? TReplyStatus::OK : TReplyStatus::ERROR);
+                UNIT_ASSERT_VALUES_EQUAL(f.Logs.size(), count + success);
                 f.Shutdown();
             }
         }
@@ -15453,6 +15507,14 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 ctx, disk.ServiceId, new NDDisk::TEvDeleteTabletChunks(internal));
         };
         AssertStatus(retry(), TReplyStatus::BUSY);
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvReadResult>(
+            ctx, disk.ServiceId, new NDDisk::TEvRead(creds, {0, 0, BlockSize}, {true})), TReplyStatus::BUSY);
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvWriteResult>(
+            ctx, disk.ServiceId, MakeWrite(creds, 1, 0, payload).release()), TReplyStatus::BUSY);
+        auto sync = std::make_unique<NDDisk::TEvSync>(creds);
+        sync->AddSegmentFromDDisk(MakeSyncSourceId(181, 1), 42, {1, 0, BlockSize});
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvSyncResult>(
+            ctx, disk.ServiceId, sync.release()), TReplyStatus::BUSY);
         AssertStatus(SendToDDiskAndWait<NDDisk::TEvDeleteDirectBlockGroupChunksResult>(
             ctx, disk.ServiceId, new NDDisk::TEvDeleteDirectBlockGroupChunks(creds)), TReplyStatus::BUSY);
         AssertNoClientReplyBeforeSentinel(ctx, "original deletion still waits for reclamation");

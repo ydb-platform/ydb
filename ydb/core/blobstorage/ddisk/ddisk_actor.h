@@ -1106,6 +1106,7 @@ namespace NKikimr::NDDisk {
             Disconnect,
             InterconnectSessionLost,
             TabletChunksDeleted,
+            GroupChunksDeleted,
             PersistentBufferUnregistered,
         };
 

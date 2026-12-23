@@ -19,7 +19,7 @@ namespace NKikimr::NDDisk {
         };
 
         if (DeletionBlocks(creds)) {
-            reject(TStatus::BUSY, "tablet chunk deletion is in flight");
+            reject(TStatus::BUSY, "chunk deletion is in flight");
             return;
         }
 

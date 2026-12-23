@@ -671,11 +671,11 @@ namespace NKikimr::NDDisk {
         const std::optional<TString>& reason)
     {
         const auto& creds = deletion.Creds;
-        constexpr auto invalidation = EConnectionTokenInvalidationReason::TabletChunksDeleted;
         std::unique_ptr<IEventBase> reply;
         if (deletion.Scope == EDeletionScope::Tablet) {
             if (status == TStatus::OK) {
-                DropTabletConnections(creds.TabletId, creds.Generation, invalidation);
+                DropTabletConnections(creds.TabletId, creds.Generation,
+                    EConnectionTokenInvalidationReason::TabletChunksDeleted);
             }
             reply = std::make_unique<TEvDeleteTabletChunksResult>(status, reason);
         } else {
@@ -684,7 +684,7 @@ namespace NKikimr::NDDisk {
                 // any fence established by interconnect session loss intact.
                 auto it = ConnectionIndexBySession.find(TConnectionKey{creds.TabletId, creds.DirectBlockGroupIndex});
                 if (it != ConnectionIndexBySession.end() && Connections[it->second].Token == *creds.ConnectionToken) {
-                    DeactivateConnection(it, invalidation);
+                    DeactivateConnection(it, EConnectionTokenInvalidationReason::GroupChunksDeleted);
                 }
             }
             reply = std::make_unique<TEvDeleteDirectBlockGroupChunksResult>(status, reason);
@@ -702,7 +702,7 @@ namespace NKikimr::NDDisk {
             {"directBlockGroupIndex", deletion.Creds.DirectBlockGroupIndex});
 
         if (ChunkDeletions.contains(tabletId)) {
-            ReplyChunkDeletion(deletion, TStatus::BUSY, "tablet chunk deletion is in flight");
+            ReplyChunkDeletion(deletion, TStatus::BUSY, "chunk deletion is in flight");
             return;
         }
 
@@ -780,6 +780,8 @@ namespace NKikimr::NDDisk {
                     auto waiter = DataIncrementsDrained.Wait();
                     co_await NonCancellable(waiter);
                     if (!--WaitingGroupSnapshots) {
+                        // NotifyAll queues continuations. No new increment can run
+                        // before we submit this snapshot or suspend on a PB map.
                         GroupSnapshotsSubmitted.NotifyAll();
                     }
                 } else {

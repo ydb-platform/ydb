@@ -329,14 +329,14 @@ public:
                 || !actor.DelayedRetries.empty()
                 || !actor.SyncsInFlight.empty()
                 || !actor.SyncSourceCookies.empty()
-                || (actor.IntegrityManager
-                    && actor.IntegrityManager->HasInFlightOperationsForTablet(tabletId))) {
+                || actor.ChunkDeletions.contains(tabletId)) {
             return false;
         }
         const auto tablet = actor.Tablets.find(tabletId);
         if (tablet != actor.Tablets.end()) {
-            for (const auto& [_, chunk] : tablet->second.ChunkRefs) {
-                if (chunk.AllocationPending || chunk.ChunkRefPins) {
+            for (const auto& [index, chunk] : tablet->second.ChunkRefs) {
+                if (chunk.AllocationPending || chunk.ChunkRefPins
+                        || (actor.IntegrityManager && actor.IntegrityManager->HasInFlightOperations({tabletId, index}))) {
                     return false;
                 }
             }

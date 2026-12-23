@@ -188,7 +188,7 @@ namespace NKikimr::NDDisk {
             Counters.Interface.Write.Reply(false);
             SendReply(*ev, std::make_unique<TEvWriteResult>(
                 TStatus::BUSY,
-                "tablet chunk deletion is in flight"));
+                "chunk deletion is in flight"));
             return;
         }
 
@@ -693,7 +693,7 @@ namespace NKikimr::NDDisk {
             Counters.Interface.Read.Reply(false);
             SendReply(*ev, std::make_unique<TEvReadResult>(
                 TStatus::BUSY,
-                "tablet chunk deletion is in flight"));
+                "chunk deletion is in flight"));
             return;
         }
 

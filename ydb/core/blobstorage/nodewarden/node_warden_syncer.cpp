@@ -146,7 +146,7 @@ namespace NKikimr::NStorage {
                     {"reconcile", syncer.Reconcile},
                     {"pendingBridgeProxyGroupGeneration", syncer.PendingBridgeProxyGroupGeneration},
                     {"actorId", syncer.ActorId});
-                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, syncer.ActorId, {}, nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, syncer.ActorId, {}, nullptr, 0));
             }
             WorkingSyncers.erase(syncer);
         }
@@ -176,7 +176,7 @@ namespace NKikimr::NStorage {
 
         if (stopCurrent) {
             // we've got already running syncer, but group generation gets changed, we need to restart it
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, syncer.ActorId, {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, syncer.ActorId, {}, nullptr, 0));
             syncer.ActorId = {};
             ++syncer.NumStop;
         }
@@ -281,7 +281,7 @@ namespace NKikimr::NStorage {
                     auto& [cookie, seal] = *it;
                     seal.Flush = true;
                     for (const TActorId& proxyId : seal.ProxiesPending) {
-                        Send(proxyId, new TEvNodeWardenStandbySeal(seal.TargetGroupId, seal.BridgeProxyGroupGeneration,
+                        Send(proxyId, NActors::NewEvent<TEvNodeWardenStandbySeal>(seal.TargetGroupId, seal.BridgeProxyGroupGeneration,
                             true), IEventHandle::FlagTrackDelivery, cookie);
                     }
                     continue;
@@ -306,7 +306,7 @@ namespace NKikimr::NStorage {
 
     void TNodeWarden::SendStandbySeal(ui64 cookie, TStandbySealInProgress& seal, TActorId proxyId) {
         if (seal.ProxiesPending.insert(proxyId).second) {
-            Send(proxyId, new TEvNodeWardenStandbySeal(seal.TargetGroupId, seal.BridgeProxyGroupGeneration, seal.Flush),
+            Send(proxyId, NActors::NewEvent<TEvNodeWardenStandbySeal>(seal.TargetGroupId, seal.BridgeProxyGroupGeneration, seal.Flush),
                 IEventHandle::FlagTrackDelivery, cookie);
         }
     }

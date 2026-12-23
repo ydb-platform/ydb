@@ -1,0 +1,8 @@
+SELECT
+    Variant(
+        index - 500000, '0', Variant<Int64, Int64>
+    ) AS payload,
+    EvaluateExpr(Unwrap(ListConcat(ListReplicate('a'u, 128u)))) AS selector
+FROM
+    Input
+;

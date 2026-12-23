@@ -484,7 +484,8 @@ public:
     TReplicate(const TReplicate&) = delete;
     TReplicate& operator=(const TReplicate&) = delete;
 
-    TIntrusivePtr<TOpReplicate> AddOutput();
+    // When replacing an existing branch, reuse its IDs for the corresponding input columns.
+    TIntrusivePtr<TOpReplicate> AddOutput(TSubstitutions rebindings = {});
     TIntrusivePtr<IOperator>& GetInput() Y_LIFETIME_BOUND { return Input_; }
     const TIntrusivePtr<IOperator>& GetInput() const Y_LIFETIME_BOUND { return Input_; }
     void SetInput(TIntrusivePtr<IOperator> input) {
@@ -689,6 +690,14 @@ public:
 
     const TUnorderedIUs& GetColumns() const Y_LIFETIME_BOUND { return Columns_; }
     TUnorderedIUs& GetColumns() Y_LIFETIME_BOUND { return Columns_; }
+    // OriginalPredicate keeps range keys available for lookup rewrites. Once the range is final,
+    // a row source only returns columns used by the remaining plan. Diagnostic plans may lack liveness.
+    const TUnorderedIUs& GetSourceColumns() const Y_LIFETIME_BOUND {
+        if (StorageType == NYql::EStorageType::RowStorage && HasRanges() && Props.Analysis.LiveOut) {
+            return *Props.Analysis.LiveOut;
+        }
+        return Columns_;
+    }
     // Columns needed by embedded programs, independently of consumer liveness.
     // Inspect the OLAP program; never rewrite it as part of column pruning.
     TUnorderedIUs GetRequiredColumns(TExprContext& ctx) const;
@@ -1324,6 +1333,9 @@ public:
     TString GetExplainName() const override { return IsTopSort() ? "TopSort" : "Sort"; }
 
     std::optional<TExpression> LimitCond;
+    // The input yields the rows in the sort order within each task (an ordered index lookup stream). Once a merge
+    // connection orders the tasks, each task only has to apply the limit.
+    bool InputOrdered = false;
 
 protected:
     TIntrusivePtr<IOperator> CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const override;
@@ -1436,6 +1448,7 @@ public:
 
     TString JoinKind;
     TJoinIUs JoinKeys;
+    const IOperator* SatisfiesTopSort = nullptr;
 };
 
 /***

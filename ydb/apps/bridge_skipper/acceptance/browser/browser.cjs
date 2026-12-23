@@ -195,10 +195,14 @@ function fixtures(original, count, expired = false) {
   data.decision = { kind: 'BLOCKED', reason: 'Fixture pending observation', blocker: 'NO_VIEW', plan: null, cli_command: null };
   data.decision_text = 'Actions blocked: Fixture pending observation';
   data.failover_action = { label: 'Review failover', available: false, reason: 'No Ready failover plan' };
+  const ageMs = expired ? 630000 : 3000;
+  const ttlMs = 30000;
+  const sampleAt = Date.parse(data.now) - ageMs;
+  const timestamp = ms => new Date(ms).toISOString().replace('.000Z', 'Z');
   data.cards = Array.from({ length: count }, (_, index) => {
     const name = `pile-${String(index + 1).padStart(2, '0')}`;
-    const evidence = { age_ms: expired ? 630000 : 3000, ttl_ms: 30000, expired,
-      expired_for_ms: expired ? 600000 : 0, sample_at: '2026-11-01T06:30:00Z', expires_at: '2026-11-01T06:30:30Z' };
+    const evidence = { age_ms: ageMs, ttl_ms: ttlMs, expired: ageMs >= ttlMs,
+      expired_for_ms: Math.max(0, ageMs - ttlMs), sample_at: timestamp(sampleAt), expires_at: timestamp(sampleAt + ttlMs) };
     const metadata = { verdict: index === 0 ? 'FAILED' : 'HEALTHY', reasons: ['Fixture evidence'],
       fallback_red: false, self_quorum: true, evidence: { ...evidence, source: 'controller_assessment' },
       assessment: expired ? 'expired' : 'available', down_since: null, confirmed: index === 0 };
@@ -218,10 +222,10 @@ function fixtures(original, count, expired = false) {
   data.last_known_piles = [];
   data.endpoints = [];
   data.view = { ...data.view, piles: data.cards.map(card => ({ name: card.name, state: card.state })) };
-  data.history = { rows: [{ id: 'fixture:1', at, type: 'view', generation: '42', origin: 'baseline',
+  data.history = { rows: [{ cursor: 'fixture:1', at, type: 'view', generation: '42', origin: 'baseline',
     summary: 'Observation baseline', origin_label: 'Baseline' },
-    { id: 'fixture:2', at: '2026-11-01T06:30:00Z', type: 'view', generation: '43', origin: 'external',
-      summary: 'Observed pile state transition', origin_label: 'External/unknown' }], coverage_gap: true, next_cursor: 'fixture:1' };
+    { cursor: 'fixture:2', at: '2026-11-01T06:30:00Z', type: 'view', generation: '43', origin: 'external',
+      summary: 'Observed pile state transition', origin_label: 'External/unknown' }], coverage_gap: true, next_cursor: 'fixture:2' };
   data.logs = { boot_id: 'fixture', rows: [{ id: 'fixture:1', at, level: 'info', message: 'Retained fixture log' }],
     coverage_gap: true, next_cursor: 'fixture:1', capture_level: 'info' };
   return data;
@@ -271,8 +275,17 @@ async function presentation(browser) {
       if (count > columns) assert.equal(boxes[columns].x, boxes[0].x, 'incomplete rows align left');
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'no page horizontal overflow');
       assert.equal(await cards.first().evaluate(element => getComputedStyle(element).borderTopWidth), '2px');
-      await cards.last().scrollIntoViewIfNeeded();
-      assert.ok((await cards.last().boundingBox()).height > 0, 'last card reachable by vertical scroll');
+      const lastCard = cards.last();
+      await lastCard.scrollIntoViewIfNeeded();
+      const inView = await lastCard.evaluate(element => new Promise(resolve => {
+        const observer = new IntersectionObserver(([entry]) => {
+          observer.disconnect();
+          const { width, height } = entry.intersectionRect;
+          resolve(width > 0 && height > 0);
+        });
+        observer.observe(element);
+      }));
+      assert.ok(inView, 'last card reachable by vertical scroll');
       await byId(page, 'theme-select').selectOption('dark');
       const dark = await byId(page, 'logs-tail').evaluate(element => getComputedStyle(element).backgroundColor);
       await byId(page, 'theme-select').selectOption('light');
@@ -286,16 +299,18 @@ async function presentation(browser) {
   data.cards[2].name = data.cards[2].display_name = 'exact pile with <tags> & "quotes" ' + 'long-name-'.repeat(20);
   const { context, page } = await fixturePage(browser, data, { viewport: { width: 640, height: 800 } });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-  await byId(page, 'pile-card').first().locator('.more summary').click();
+  const more = byId(page, 'pile-card').first().locator('.more summary');
+  await more.click();
   const disabled = byId(page, 'pile-card').first().locator('[data-action="switchover"]').first();
   assert.equal(await disabled.isDisabled(), true);
   const reasonId = await disabled.getAttribute('aria-describedby');
   assert.ok(reasonId, 'disabled action is linked to a reason');
   assert.match(await page.locator('#' + reasonId).innerText(), /Enable Manual/);
   const wrapper = disabled.locator('..');
-  await wrapper.focus();
-  assert.equal(await wrapper.getAttribute('tabindex'), '0', 'disabled reason is reachable by keyboard');
-  await byId(page, 'pile-card').first().locator('.more summary').click();
+  assert.equal(await wrapper.getAttribute('tabindex'), '0');
+  await more.press('Tab');
+  assert.equal(await wrapper.evaluate(element => element === document.activeElement), true, 'disabled reason is reachable by keyboard');
+  await more.click();
   const details = page.locator('[data-details]').first();
   await details.focus();
   await page.keyboard.press('Enter');
@@ -784,8 +799,18 @@ async function defaultInfoDebug(browser) {
     'captured Debug remains available for an explicit filter');
   await page.locator('#log-level').selectOption('debug');
   await until(async () => (await visibleLogRecords(page)).some(row => row.level === 'debug'), 'explicit Debug filter reveals captured records');
+  const infoReply = page.waitForResponse(response => {
+    const target = new URL(response.url());
+    return target.pathname === '/api/logs' && target.searchParams.get('level') === 'info' && !target.searchParams.get('after');
+  });
   await page.locator('#log-level').selectOption('info');
-  await until(async () => (await visibleLogRecords(page)).every(row => !['debug', 'trace'].includes(row.level)), 'Info filter hides previously loaded Debug rows');
+  const info = await (await infoReply).json();
+  const expectedCursor = info.rows.at(-1)?.cursor;
+  assert.ok(expectedCursor, 'Info+ response contains a retained record');
+  await until(async () => {
+    const rows = await visibleLogRecords(page);
+    return rows.some(row => row.cursor === expectedCursor) && rows.every(row => !['debug', 'trace'].includes(row.level));
+  }, 'Info filter restores retained records and hides previously loaded Debug rows');
   const retained = await (await page.request.get(url + '/api/logs?level=debug')).json();
   assert.ok(retained.rows.some(row => row.level === 'debug'), 'display filtering never deletes retained Debug records');
   await screenshot(page, 'debug-capture-info-hydrated');

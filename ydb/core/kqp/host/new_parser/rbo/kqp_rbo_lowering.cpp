@@ -156,14 +156,13 @@ public:
         for (TColumnId id = 0; id < names.Columns.size(); ++id) {
             if (const auto* source = names.Columns[id].Source) { SourceColumns[source].push_back(id); }
         }
-        for (const auto& [query, outputs] : names.QueryOutputs) {
-            for (const auto id : outputs) { OutputQueries[id] = query; }
-        }
         for (const auto& [name, query] : names.NamedQueries) {
             Y_UNUSED(name);
             NamedQueries.insert(query);
         }
         for (const auto& [source, query] : names.NamedSources) {
+            // A star may hide every column, but the alias still has a schema.
+            SourceColumns.try_emplace(source);
             if (source->Alias) { ++SharedSourceUses[query][SourceSharingKey(*source)]; }
         }
     }
@@ -209,7 +208,9 @@ public:
                 Y_UNUSED(id);
                 columnHints.push_back(name);
             }
-        } else if (const auto* set = std::get_if<TSetOperation>(&query.Body)) {
+        } else if (const auto* set = std::get_if<TSetOperation>(&query.Body); set && query.OrderBy.empty()) {
+            // Legacy wraps a name-based set with an outer ORDER BY in SELECT *,
+            // so YqlSelectWriteOptions omits its presentation hints as well.
             columnHints = NamedSetColumnHints(*set);
         }
         auto root = MakeIntrusive<TOpRoot>(std::move(plan.Op), Pos(query.Range), std::move(columns), std::move(columnHints));
@@ -790,16 +791,6 @@ private:
         return Input(*Names.Columns[id].Input, columnMappings);
     }
 
-    // Recover the query that produces a resolved derived-source column.
-    // OutputQueries identifies query outputs; Input links bridge intervening
-    // renames and aliases. This follows resolved provenance rather than table
-    // spelling, and requires the chain to end at a known query output.
-    const TQuery& Producer(TColumnId id) const {
-        if (const auto* query = OutputQueries.FindPtr(id)) { return **query; }
-        Y_ENSURE(Names.Columns[id].Input, "Missing derived query output " << id);
-        return Producer(*Names.Columns[id].Input);
-    }
-
     // Lower or reuse a derived/named query producer and return one consumer port.
     // Sharing caches the producer hub and its output mapping. When enabled,
     // equivalent deterministic queries can reuse a canonical producer, with
@@ -1052,13 +1043,12 @@ private:
                 result.ColumnMappings[id] = iu;
             }
             result.Op = MakeIntrusive<TOpEmptySource>(pos, annotated.Lambda->TailPtr(), std::move(ius));
+        } else if (const auto* derived = std::get_if<TDerivedTable>(&source.Value)) {
+            result = Reference(*derived->Query);
+        } else if (const auto* named = Names.NamedSources.FindPtr(&source)) {
+            result = Reference(**named);
         } else {
-            const auto* derived = std::get_if<TDerivedTable>(&source.Value);
-            const auto* named = Names.NamedSources.FindPtr(&source);
-            // Named preamble queries share the same producer/port machinery as
-            // WITH CTEs. The source-to-query link was fixed at definition/use
-            // resolution, so later redefinitions cannot retarget this read.
-            result = Reference(named ? **named : derived ? *derived->Query : Producer(columns.front()));
+            result = Reference(*Names.CteSources.at(&source));
         }
         TColumnMappings visible;
         for (const auto id : columns) { visible[id] = Input(id, result.ColumnMappings); }
@@ -1133,7 +1123,13 @@ private:
             definitions.Add(id, std::move(expression));
             return id;
         };
-        for (const auto& [column, expression] : grouping->Keys) {
+        // FIXME: SQL does not require a specific aggregate key order. For now, match
+        // the legacy parser by emitting unnamed keys before aliases, each in source order.
+        auto orderedKeys = grouping->Keys;
+        std::ranges::sort(orderedKeys, {}, [&](const auto& key) {
+            return std::pair{Names.GroupAliases.contains(key.second), key.second->Range.Begin};
+        });
+        for (const auto& [column, expression] : orderedKeys) {
             const auto id = map(Expression(*expression, input.ColumnMappings), "group_key");
             keys.Append(id); outputs[column] = id;
         }
@@ -1751,7 +1747,6 @@ private:
     TCompileTrace* const Trace;
     TPlanProps Props;
     THashMap<const TSource*, TVector<TColumnId>> SourceColumns;
-    THashMap<TColumnId, const TQuery*> OutputQueries;
     TProducerSharing Sharing;
     THashMap<const TQuery*, THashMap<TString, size_t>> SharedSourceUses;
     THashSet<const TQuery*> NamedQueries;

@@ -3,6 +3,9 @@
 #include <ydb/core/kqp/provider/generated_columns/generated_column.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <yql/essentials/core/type_ann/type_ann_expr.h>
+#include <yql/essentials/core/yql_expr_type_annotation.h>
+
 #include <util/string/builder.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 
@@ -235,6 +238,63 @@ Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
         UNIT_ASSERT_VALUES_EQUAL(stored->front().Lambda->Tail().ChildrenSize(), 2);
     }
 
+    Y_UNIT_TEST_F(DefaultRandomKeepsRowDependencyAfterTypeAnnotation, TFixture) {
+        const TVector<TString> expressions = {"Random(TableRow())"};
+        const TVector<TString> names = {"r"};
+        auto stored = CompileStoredDefaultExprs(expressions, 1, names, Ctx, Sql);
+        UNIT_ASSERT_C(stored, Ctx.IssueManager.GetIssues().ToString());
+        auto& lambda = stored->front();
+        const auto* emptyRow = Ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{});
+        UNIT_ASSERT(UpdateLambdaAllArgumentsTypes(lambda, {emptyRow}, Ctx));
+        UNIT_ASSERT_C(InstantAnnotateTypes(lambda, Ctx, false, Types), Ctx.IssueManager.GetIssues().ToString());
+
+        UNIT_ASSERT(lambda->Tail().IsCallable("Random"));
+        const auto& dependency = lambda->Tail().Head();
+        UNIT_ASSERT(dependency.IsCallable("DependsOn"));
+        UNIT_ASSERT(&dependency.Head() == &lambda->Head().Head());
+    }
+
+    Y_UNIT_TEST_F(DefaultRowOnlyInDependencyArguments, TFixture) {
+        const TVector<TString> valid = {
+            "Random(TableRow())", "RandomNumber(AsTuple(1, 2), TableRow())",
+            "RandomUuid(JoinTableRow())", "CurrentUtcDate(TableRow())",
+            "CurrentTzTimestamp('UTC', TableRow())", "RandomNumber(1)", "42"};
+        const TVector<TString> names = {"r", "n", "u", "d", "t", "shared", "literal"};
+        for (size_t i = 0; i < valid.size(); ++i) {
+            UNIT_ASSERT_C(CompileDefaultExpr(valid[i], 1, names[i], Ctx, Sql),
+                          valid[i] << ": " << Ctx.IssueManager.GetIssues().ToString());
+        }
+        UNIT_ASSERT_C(CompileStoredDefaultExprs(valid, 1, names, Ctx, Sql), Ctx.IssueManager.GetIssues().ToString());
+
+        for (const TString& expr : TVector<TString>{
+                 "TableRow()", "Just(JoinTableRow())", "CurrentTzDate(TableRow())",
+                 "Random(TableRow().key)", "RandomNumber(JoinTableRow().key)",
+                 "RandomNumber(AsTuple(TableRow(), 1))", "Random(Just(TableRow()))",
+                 "Random(TypeOf(TableRow()))", "Random(RandomNumber(TableRow()))",
+                 "CurrentTzDate('UTC', TableRow().key)",
+                 "AsTuple(Random(TableRow()), TableRow())", "YQL::DependsOn(TableRow())"}) {
+            TExprContext ddl;
+            UNIT_ASSERT_C(!CompileDefaultExpr(expr, 1, "v", ddl, Sql), expr);
+            UNIT_ASSERT_STRING_CONTAINS_C(ddl.IssueManager.GetIssues().ToString(), "only as a dependency", expr);
+
+            TExprContext write;
+            const TVector<TString> batch = {"Random(TableRow())", expr};
+            const TVector<TString> columns = {"ok", "v"};
+            UNIT_ASSERT_C(!CompileStoredDefaultExprs(batch, 1, columns, write, Sql), expr);
+            UNIT_ASSERT_STRING_CONTAINS_C(write.IssueManager.GetIssues().ToString(), "only as a dependency", expr);
+        }
+    }
+
+    Y_UNIT_TEST_F(DefaultRowWithSystemColumnPrefixes, TFixture) {
+        Sql.Settings.ExtraSystemColumnPrefixes = {"__ydb_row_id", "__ydb_offset"};
+        const TVector<TString> expressions = {"Random(TableRow())", "RandomNumber(JoinTableRow())"};
+        const TVector<TString> names = {"r", "n"};
+        UNIT_ASSERT_C(CompileStoredDefaultExprs(expressions, 1, names, Ctx, Sql), Ctx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT(CompileDefaultExpr(expressions[0], 1, "r", Ctx, Sql));
+        UNIT_ASSERT(!CompileDefaultExpr("Random(TableRow().key)", 1, "r", Ctx, Sql));
+        UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "only as a dependency");
+    }
+
     Y_UNIT_TEST_F(DefaultDefinitionRequiresOneExpression, TFixture) {
         const TVector<TString> invalid = {
             "1;", "1, 2", "1 AS value", "1 FROM (SELECT 1 AS n) AS source", "1)", "1 UNION ALL SELECT 2", "1 /* unclosed comment",
@@ -348,7 +408,7 @@ Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
         UNIT_ASSERT(stored->front()->Tail().IsList());
         UNIT_ASSERT_VALUES_EQUAL(stored->front()->Tail().ChildrenSize(), 2);
 
-        for (const TString& body : {TString("1, 2"), TString("* FROM (SELECT 1 AS n) AS nested")}) {
+        for (const TString& body : {TString("1, 2"), TString("*")}) {
             TExprContext ctx;
             const TVector<TString> expressions = {body};
             UNIT_ASSERT_C(!CompileStoredDefaultExprs(expressions, 1, names, ctx, Sql), body);

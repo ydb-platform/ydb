@@ -139,11 +139,28 @@ inline constexpr std::string_view kTopicReaderCommitAcknowledged    = "ydb.topic
 inline constexpr std::string_view kTopicReaderPartitionSessionCount = "ydb.topic.reader.partition_session.count";
 inline constexpr std::string_view kTopicReaderCommitOffsetLagMax    = "ydb.topic.reader.commit_offset.lag.max";
 
+inline constexpr std::string_view kTopicReaderLocalBufferMessages = "ydb.topic.reader.local_buffer.messages";
+inline constexpr std::string_view kTopicReaderLocalBufferMessageAgeMax = "ydb.topic.reader.local_buffer.message_age.max";
+inline constexpr std::string_view kTopicReaderCreditBalanceBytes = "ydb.topic.reader.credit_balance_bytes";
+
 inline constexpr std::string_view kTopicReaderCompressionDuration = "ydb.topic.reader.compression.duration";
 inline constexpr std::string_view kTopicReaderMessageProcessingDuration = "ydb.topic.reader.message.processing.duration";
 
 inline constexpr std::string_view kTopicReaderReceivedBytes = "ydb.topic.reader.received.bytes";
 inline constexpr std::string_view kTopicReaderSessionErrors = "ydb.topic.reader.session.errors";
+
+// Topic writer instruments.
+inline constexpr std::string_view kTopicWriterSendingMessages = "ydb.topic.writer.sending.messages";
+inline constexpr std::string_view kTopicWriterSendingBytes    = "ydb.topic.writer.sending.bytes";
+inline constexpr std::string_view kTopicWriterWrittenMessages = "ydb.topic.writer.written.messages";
+inline constexpr std::string_view kTopicWriterSessionErrors   = "ydb.topic.writer.session.errors";
+inline constexpr std::string_view kTopicWriterBufferUsedBytes    = "ydb.topic.writer.buffer.used.bytes";
+inline constexpr std::string_view kTopicWriterBufferLimitBytes   = "ydb.topic.writer.buffer.limit.bytes";
+inline constexpr std::string_view kTopicWriterBufferWaitDuration = "ydb.topic.writer.buffer.wait.duration";
+inline constexpr std::string_view kTopicWriterMessageAckDuration = "ydb.topic.writer.message.ack.duration";
+inline constexpr std::string_view kTopicWriterSendingOldestAge    = "ydb.topic.writer.sending.oldest_age";
+inline constexpr std::string_view kTopicWriterCompressionDuration = "ydb.topic.writer.compression.duration";
+inline constexpr std::string_view kTopicWriterMessageProcessingDuration = "ydb.topic.writer.message.processing.duration";
 
 } // namespace MetricName
 
@@ -165,6 +182,13 @@ inline constexpr std::string_view kTopicReaderCommitOffsetLagMax =
 inline constexpr std::string_view kTopicReaderPartitionSessionCount =
     "Current number of partition sessions assigned to the reader, including sessions awaiting start confirmation or graceful release; terminal readers contribute zero.";
 
+inline constexpr std::string_view kTopicReaderLocalBufferMessages =
+    "Current number of logical messages across all topics owned by the Reader and not yet delivered to the application.";
+inline constexpr std::string_view kTopicReaderLocalBufferMessageAgeMax =
+    "Current age in seconds of the oldest logical message across all topics owned by the Reader and not yet delivered to the application.";
+inline constexpr std::string_view kTopicReaderCreditBalanceBytes =
+    "Reader-wide signed sum of requested bytes minus received bytes for active Topic read streams.";
+
 inline constexpr std::string_view kTopicReaderCompressionDuration =
     "Elapsed seconds inside one Topic codec decompression call, excluding SDK queue wait and all work before and after the codec call.";
 inline constexpr std::string_view kTopicReaderMessageProcessingDuration =
@@ -174,6 +198,23 @@ inline constexpr std::string_view kTopicReaderReceivedBytes =
     "The number of bytes reported by received Topic read responses.";
 inline constexpr std::string_view kTopicReaderSessionErrors =
     "The number of Topic reader stream errors that lead to recovery or termination.";
+
+inline constexpr std::string_view kTopicWriterSendingMessages = "Messages accepted by the Topic writer";
+inline constexpr std::string_view kTopicWriterSendingBytes = "Uncompressed body bytes accepted by the Topic writer";
+inline constexpr std::string_view kTopicWriterWrittenMessages = "Messages acknowledged by the Topic writer";
+inline constexpr std::string_view kTopicWriterSessionErrors = "Topic writer session errors by recovery decision";
+inline constexpr std::string_view kTopicWriterBufferUsedBytes = "Buffer budget bytes in use by the Topic writer";
+inline constexpr std::string_view kTopicWriterBufferLimitBytes = "Buffer budget limit of the Topic writer";
+inline constexpr std::string_view kTopicWriterBufferWaitDuration =
+    "Time an admitted Topic writer message waited for buffer space";
+inline constexpr std::string_view kTopicWriterMessageAckDuration =
+    "Time from the first send of a Topic writer message to its acknowledgement";
+inline constexpr std::string_view kTopicWriterSendingOldestAge =
+    "Age of the oldest message accepted by the Topic writer and not yet acknowledged";
+inline constexpr std::string_view kTopicWriterMessageProcessingDuration =
+    "Seconds from Topic writer admission until the message's compressed block is ready to send or its codec call fails, for each message written with Write when the writer's codec is not RAW.";
+inline constexpr std::string_view kTopicWriterCompressionDuration =
+    "Seconds inside one Topic writer codec call, excluding compression executor queue wait.";
 
 } // namespace MetricDescription
 
@@ -213,6 +254,7 @@ inline constexpr std::string_view kDatabase   = "database";
 inline constexpr std::string_view kTopic      = "topic";
 inline constexpr std::string_view kConsumer   = "consumer";
 inline constexpr std::string_view kReaderName = "reader.name";
+inline constexpr std::string_view kWriterName = "writer.name";
 
 inline constexpr std::string_view kCodec = "codec";
 inline constexpr std::string_view kOutcome = "outcome";

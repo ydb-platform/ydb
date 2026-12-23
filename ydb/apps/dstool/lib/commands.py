@@ -21,6 +21,7 @@ import ydb.apps.dstool.lib.dstool_cmd_group_add as group_add
 import ydb.apps.dstool.lib.dstool_cmd_group_check as group_check
 import ydb.apps.dstool.lib.dstool_cmd_group_decommit as group_decommit
 import ydb.apps.dstool.lib.dstool_cmd_group_list as group_list
+import ydb.apps.dstool.lib.dstool_cmd_group_recommission as group_recommission
 import ydb.apps.dstool.lib.dstool_cmd_group_show_blob_info as group_show_blob_info
 import ydb.apps.dstool.lib.dstool_cmd_group_show_storage_efficiency as group_show_storage_efficiency
 import ydb.apps.dstool.lib.dstool_cmd_group_show_usage_by_tablets as group_show_usage_by_tablets
@@ -77,7 +78,7 @@ modules = [
     node_list,
     box_list,
     pool_list, pool_set, pool_set_bridge_mode, pool_create_virtual,
-    group_check, group_decommit, group_show_blob_info, group_show_storage_efficiency, group_show_usage_by_tablets,
+    group_check, group_decommit, group_recommission, group_show_blob_info, group_show_storage_efficiency, group_show_usage_by_tablets,
     group_state, group_take_snapshot, group_update_s3, group_add, group_resize, group_list, group_virtual_create, group_virtual_cancel, group_virtual_reconfigure,
     pdisk_add_by_serial, pdisk_remove_by_serial, pdisk_set, pdisk_list, pdisk_stop, pdisk_restart, pdisk_readonly, pdisk_move, pdisk_populate,
     vdisk_evict, vdisk_list, vdisk_set_read_only, vdisk_remove_donor, vdisk_wipe, vdisk_compact, device_list,
@@ -88,7 +89,7 @@ default_structure = [
     ('device', ['list']),
     ('pdisk', ['add-by-serial', 'remove-by-serial', 'set', 'list', 'stop', 'restart', 'readonly', 'move', 'populate']),
     ('vdisk', ['evict', 'list', 'set-read-only', 'remove-donor', 'wipe', 'compact']),
-    ('group', ['add', 'check', 'decommit', ('show', ['blob-info', 'storage-efficiency', 'usage-by-tablets']),
+    ('group', ['add', 'check', 'decommit', 'recommission', ('show', ['blob-info', 'storage-efficiency', 'usage-by-tablets']),
                'state', 'take-snapshot', 'update-s3', 'resize', 'list', ('virtual', ['create', 'cancel', 'reconfigure'])]),
     ('pool', ['list', 'set', 'set-bridge-mode', ('create', ['virtual'])]),
     ('box', ['list']),

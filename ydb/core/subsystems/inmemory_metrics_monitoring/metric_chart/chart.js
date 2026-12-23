@@ -26,6 +26,14 @@ export function chartPointAt(series,time){
  if(series.step)return a?series.points[a-1]:null;
  const p=series.points[a-1],q=series.points[a];return !p?q:!q?p:time-p.time<=q.time-time?p:q;
 }
+function zeroCrossing(a,b){
+ if(a.time>=b.time||!((a.value>0&&b.value<0)||(a.value<0&&b.value>0)))return;
+ const duration=b.time-a.time,time=a.time+duration/(1-b.value/a.value);
+ if(time>a.time&&time<b.time)return time;
+ // A fractional millisecond can round to an epoch timestamp. Keep the zero inside the segment.
+ const inset=Math.min(duration/2,Math.max(1,Math.abs(time))*Number.EPSILON);
+ return time<=a.time?a.time+inset:b.time-inset;
+}
 // Interpolate sampled lines and preserve discontinuities of on-change lines.
 function sampleAt(series,time,before=false){
  const points=series.points;let a=0,b=points.length;
@@ -35,6 +43,8 @@ function sampleAt(series,time,before=false){
  if(next?.time===time)return next.value;
  if(previous?.time===time)return previous.value;
  if(!previous||!next||previous.value===null||next.value===null)return null;
+ // Recomputing a value at a fractional timestamp can leave a nonzero rounding residual.
+ if(series.type==='area'&&time===zeroCrossing(previous,next))return 0;
  return previous.value+(next.value-previous.value)*(time-previous.time)/(next.time-previous.time);
 }
 function stackBase(areas,index,time,value,before=false){
@@ -43,7 +53,17 @@ function stackBase(areas,index,time,value,before=false){
 // Yagr requires a shared timeline. Duplicate timestamps preserve both sides of
 // discontinuities in stacked layers, including explicit null gaps.
 export function prepareChartKitSeries(series,begin,end){
- const allTimes=[...new Set([begin,end,...series.flatMap(s=>s.points.filter(p=>p.time>=begin&&p.time<=end).map(p=>p.time))])].sort((a,b)=>a-b);
+ const grid=new Set([begin,end]);
+ for(const s of series){
+  for(const [i,p] of s.points.entries()){
+   if(p.time>=begin&&p.time<=end)grid.add(p.time);
+   if(i&&!s.step&&s.type==='area'){
+    const crossing=zeroCrossing(s.points[i-1],p);
+    if(crossing>=begin&&crossing<=end)grid.add(crossing);
+   }
+  }
+ }
+ const allTimes=[...grid].sort((a,b)=>a-b);
  // Bound aligned cells, not only source samples: unrelated timestamps would
  // otherwise multiply each retained history by every other history's length.
  const graphCount=series.reduce((count,s)=>count+(s.type==='area'?2*(Number(s.points.some(p=>p.value!==null&&p.value>=0))+Number(s.points.some(p=>p.value<0))):2),0);
@@ -59,12 +79,15 @@ export function prepareChartKitSeries(series,begin,end){
  for(const s of series){
   const common={id:s.key,name:s.display,color:s.color,spanGaps:false,interpolation:s.step?'left':'linear',showInLegend:false,showInTooltip:false};
   if(s.type==='area'){
-   const samples=align(s).map((value,i)=>{const stack=value<0?negativeBase:positive,base=stack[i];if(value!==null)stack[i]+=value;return {value,base,top:value===null?null:stack[i]};});
+   const values=align(s);
    for(const negative of [false,true]){
-    if(!samples.some(p=>p.value!==null&&(p.value<0)===negative))continue;
-    const top=graphs.length,sign=p=>p.value!==null&&(p.value<0)===negative;
-    graphs.push({...common,id:s.key+':'+negative+':top',color:s.width===undefined?'transparent':s.color,lineWidth:s.width??0,width:s.width??0,data:samples.map(p=>sign(p)?p.top:null)});
-    graphs.push({...common,id:s.key+':'+negative+':base',color:'transparent',data:samples.map(p=>sign(p)?p.base:null)});
+    if(!values.some(v=>v!==null&&(v<0)===negative))continue;
+    // A sampled zero closes both bands, each at its own stack base.
+    const stack=negative?negativeBase:positive,top=graphs.length;
+    const base=values.map((v,i)=>v!==null&&((v<0)===negative||(!s.step&&v===0))?stack[i]:null);
+    const data=base.map((v,i)=>v===null?null:stack[i]+=values[i]);
+    graphs.push({...common,id:s.key+':'+negative+':top',color:s.width===undefined?'transparent':s.color,lineWidth:s.width??0,width:s.width??0,data});
+    graphs.push({...common,id:s.key+':'+negative+':base',color:'transparent',data:base});
     pairs.push({top,base:top+1,negative,color:s.width!==undefined&&/^#[0-9a-f]{6}$/i.test(s.color)?s.color+'59':s.color});
    }
   }else{
@@ -107,7 +130,12 @@ function formatAxisTime(time,step){const ms=step<MILLISECOND_TICK_MS;return new 
 function formatTooltipTime(time,step){const ms=step<MILLISECOND_TICK_MS,options=timeOptions(ms);return new Date(ms?Math.round(time):Math.floor(time)).toLocaleString(undefined,options&&{year:'numeric',month:'numeric',day:'numeric',...options});}
 export function createMetricChart(chart,options={}){
  const hidden=new Set();
- if(!document.querySelector('link[data-metric-chartkit]')){const link=document.createElement('link');link.rel='stylesheet';link.href=new URL('./chartkit.css',import.meta.url).href;link.dataset.metricChartkit='';document.head.append(link);}
+ if(!document.querySelector('link[data-metric-chartkit]')){
+  const link=document.createElement('link');link.rel='stylesheet';link.href=new URL('./chartkit.css',import.meta.url).href;link.dataset.metricChartkit='';
+  // A failed link must not prevent a later chart from loading the stylesheet.
+  link.addEventListener('error',()=>link.remove(),{once:true});
+  document.head.append(link);
+ }
  let unmount=null,generation=0;
  let settings={...defaultChartSettings,...options.settings};
  const format=value=>formatMetricValue(value,settings);

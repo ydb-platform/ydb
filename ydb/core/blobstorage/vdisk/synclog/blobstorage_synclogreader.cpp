@@ -151,6 +151,7 @@ namespace NKikimr {
             ui64 LastLsn;
             ui32 DiskReads;
             const ui64 DbBirthLsn;
+            ui64 GenerationStartLsn;
             const TInstant Now;
 
             friend class TActorBootstrapped<TSyncLogReaderActor>;
@@ -159,7 +160,7 @@ namespace NKikimr {
                 Become(&TThis::StateInitFunc);
                 const auto* request = Ev->Get();
                 const ui32 orderNumber = SlCtx->VCtx->Top->GetOrderNumber(TVDiskIdShort(SourceVDisk));
-                ctx.Send(KeeperId, new TEvSyncLogSnapshot(orderNumber, request->GetReadCursor().SyncedLsn,
+                ctx.Send(KeeperId, NActors::NewEvent<TEvSyncLogSnapshot>(orderNumber, request->GetReadCursor().SyncedLsn,
                         request->Record.HasReadAfter()));
             }
 
@@ -172,6 +173,7 @@ namespace NKikimr {
                 auto result = std::make_unique<TEvBlobStorage::TEvVSyncResult>(status, SelfVDiskId,
                     TSyncState(VDiskIncarnationGuid, lsn), finished, SlCtx->VCtx->GetOutOfSpaceState().GetLocalStatusFlags(),
                     Now, SlCtx->IFaceMonGroup.SyncReadResMsgsPtr(), nullptr, Ev->GetChannel());
+                result->Record.SetGenerationStartLsn(GenerationStartLsn);
                 if (const auto& record = Ev->Get()->Record; record.HasReadAfter()) {
                     *result->Record.MutableReadAfter() = record.GetReadAfter();
                 }
@@ -185,7 +187,7 @@ namespace NKikimr {
                 }
 
                 // Queue the unlock before the peer can issue its next read.
-                ctx.Send(ParentId, new TEvSyncLogReadFinished(SourceVDisk));
+                ctx.Send(ParentId, NActors::NewEvent<TEvSyncLogReadFinished>(SourceVDisk));
                 SendVDiskResponse(ctx, Ev->Sender, result.release(), Ev->Cookie, SlCtx->VCtx, {});
                 Die(ctx);
             }
@@ -335,7 +337,7 @@ namespace NKikimr {
                     DiskReads++;
                     // send read request
                     ctx.Send(SlCtx->PDiskCtx->PDiskId,
-                             new NPDisk::TEvChunkRead(SlCtx->PDiskCtx->Dsk->Owner, SlCtx->PDiskCtx->Dsk->OwnerRound,
+                             NActors::NewEvent<NPDisk::TEvChunkRead>(SlCtx->PDiskCtx->Dsk->Owner, SlCtx->PDiskCtx->Dsk->OwnerRound,
                                                       chunkIdx, offs, size,
                                                       NPriRead::SyncLog, nullptr));
                 }
@@ -419,6 +421,7 @@ namespace NKikimr {
                     const TVDiskID &selfVDiskId,
                     const TVDiskID &sourceVDisk,
                     ui64 dbBirthLsn,
+                    ui64 generationStartLsn,
                     TInstant now)
                 : TActorBootstrapped<TSyncLogReaderActor>()
                 , SlCtx(slCtx)
@@ -435,6 +438,7 @@ namespace NKikimr {
                 , LastLsn(0)
                 , DiskReads(0)
                 , DbBirthLsn(dbBirthLsn)
+                , GenerationStartLsn(generationStartLsn)
                 , Now(now)
             {}
         };
@@ -451,10 +455,11 @@ namespace NKikimr {
             const TVDiskID &selfVDiskId,
             const TVDiskID &sourceVDisk,
             ui64 dbBirthLsn,
+            ui64 generationStartLsn,
             TInstant now)
         {
             return new TSyncLogReaderActor(slCtx, vdiskIncarnationGuid, ev, parentId, keeperId,
-                selfVDiskId, sourceVDisk, dbBirthLsn, now);
+                selfVDiskId, sourceVDisk, dbBirthLsn, generationStartLsn, now);
         }
 
 

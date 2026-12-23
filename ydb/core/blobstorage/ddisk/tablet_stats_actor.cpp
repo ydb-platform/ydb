@@ -17,7 +17,7 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
 
     void RequestBatch() {
         RequestInFlight = true;
-        Send(Owner, new TEvCollectTabletStats());
+        Send(Owner, NActors::NewEvent<TEvCollectTabletStats>());
     }
 
     void Handle(TEvTabletStatsChanged::TPtr ev) {
@@ -103,7 +103,7 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
                 RequestBatch();
             } else {
                 TimerScheduled = true;
-                Schedule(*deadline - now, new NActors::TEvents::TEvWakeup());
+                Schedule(*deadline - now, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
             }
         }
     }
@@ -111,7 +111,7 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
     void Handle(TEvGetTabletStatsSnapshot::TPtr ev) {
         // Read-only page requests also arrive from the monitoring snapshot actor.
         auto& request = *ev->Get();
-        auto result = std::make_unique<TEvTabletStatsSnapshot>();
+        auto result = NActors::MakeEventUnique<TEvTabletStatsSnapshot>();
         auto& info = result->Info;
         info.StatsTablets = Tablets.size();
         info.StatsChunks = TotalChunks;
@@ -235,7 +235,7 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
             return result;
         };
         const auto& query = *ev->Get();
-        auto result = std::make_unique<TEvTabletStats>();
+        auto result = NActors::MakeEventUnique<TEvTabletStats>();
         result->TotalChunks = TotalChunks;
         result->TotalIops = std::max(0.0, TotalIops);
         result->TotalBytesPerSecond = std::max(0.0, TotalBytesPerSecond);

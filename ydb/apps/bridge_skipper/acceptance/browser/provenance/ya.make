@@ -10,6 +10,7 @@ PEERDIR(
 )
 
 DATA(
+    arcadia/ydb/apps/bridge_skipper/acceptance/browser/fetch_inputs.py
     arcadia/ydb/apps/bridge_skipper/acceptance/browser/test_browser.py
     arcadia/ydb/apps/bridge_skipper/acceptance/browser/prepare_bundle.py
     arcadia/ydb/apps/bridge_skipper/acceptance/browser/resources/upstream.json

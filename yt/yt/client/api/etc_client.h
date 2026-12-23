@@ -24,6 +24,7 @@ struct TGetClusterMetaOptions
     bool PopulateTimestampProviderAddresses = false;
     bool PopulateFeatures = false;
     bool PopulateUserDirectory = false;
+    bool PopulateProxyDirectory = false;
 };
 
 struct TClusterMeta
@@ -35,6 +36,8 @@ struct TClusterMeta
     std::vector<std::string> MasterCacheNodeAddresses;
     std::vector<std::string> TimestampProviderAddresses;
     NYTree::IMapNodePtr Features;
+    NYTree::IMapNodePtr ProxyDirectory;
+    ui64 ProxyDirectoryVersion = 0;
 };
 
 struct TCheckClusterLivenessOptions

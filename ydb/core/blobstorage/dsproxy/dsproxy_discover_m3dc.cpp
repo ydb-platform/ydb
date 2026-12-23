@@ -472,7 +472,7 @@ public:
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartDiscover;
-        auto ev = std::make_unique<TEvBlobStorage::TEvDiscover>(TabletId, MinGeneration, ReadBody, DiscoverBlockedGeneration,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscover>(TabletId, MinGeneration, ReadBody, DiscoverBlockedGeneration,
             Deadline, ForceBlockedGeneration, FromLeader);
         ev->RestartCounter = counter;
         return ev;
@@ -566,7 +566,7 @@ public:
             if (ResultBlobId) {
                 GetInFlight = true;
                 Y_ABORT_UNLESS(ResultBlobId.PartId() == 0);
-                auto query = std::make_unique<TEvBlobStorage::TEvGet>(ResultBlobId, 0U, 0U, Deadline,
+                auto query = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(ResultBlobId, 0U, 0U, Deadline,
                         NKikimrBlobStorage::Discover, true, !ReadBody,
                         TEvBlobStorage::TEvGet::TForceBlockTabletData(TabletId, ForceBlockedGeneration));
                 query->IsInternal = true;
@@ -650,10 +650,10 @@ public:
         if (GetFinished && GetBlockFinished) {
             std::unique_ptr<TEvBlobStorage::TEvDiscoverResult> response;
             if (ResultBlobId) {
-                response.reset(new TEvBlobStorage::TEvDiscoverResult(ResultBlobId, MinGeneration,
+                response.reset(NActors::NewEvent<TEvBlobStorage::TEvDiscoverResult>(ResultBlobId, MinGeneration,
                         ReadBody ? Buffer : TString(), BlockedGeneration));
             } else {
-                response.reset(new TEvBlobStorage::TEvDiscoverResult(NKikimrProto::NODATA, MinGeneration,
+                response.reset(NActors::NewEvent<TEvBlobStorage::TEvDiscoverResult>(NKikimrProto::NODATA, MinGeneration,
                             BlockedGeneration));
             }
 
@@ -676,8 +676,8 @@ public:
         const TDuration duration = TActivationContext::Monotonic() - RequestStartTime;
         LWPROBE(DSProxyRequestDuration, TEvBlobStorage::EvDiscover, 0, duration.SecondsFloat() * 1000.0,
                 TabletId, Info->GroupID.GetRawId(), TLogoBlobID::MaxChannel, "", false);
-        std::unique_ptr<TEvBlobStorage::TEvDiscoverResult> response(new TEvBlobStorage::TEvDiscoverResult(
-                    status, MinGeneration, 0U));
+        auto response = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscoverResult>(
+                    status, MinGeneration, 0U);
         response->ErrorReason = ErrorReason;
         SendResponseAndDie(std::move(response));
         Responded = true;

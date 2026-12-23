@@ -32,8 +32,8 @@ public:
 };
 
 TProxyState QueryProxyState(TTestActorRuntime& runtime, const TDSProxyEnv& env) {
-    runtime.Send(new IEventHandle(env.RealProxyActorId, env.FakeProxyActorId,
-        new TEvRequestProxySessionsState));
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, env.FakeProxyActorId,
+        NActors::NewEvent<TEvRequestProxySessionsState>()));
     TAutoPtr<IEventHandle> handle;
     auto response = runtime.GrabEdgeEventRethrow<TEvProxySessionsState>(handle);
     UNIT_ASSERT(response);
@@ -89,13 +89,13 @@ void DisableQueueSchedules(TTestActorRuntime& runtime, const TIntrusivePtr<TGrou
 }
 
 void SendGetBlock(TTestActorRuntime& runtime, const TDSProxyEnv& env, TInstant deadline = TInstant::Max()) {
-    runtime.Send(new IEventHandle(env.RealProxyActorId, env.FakeProxyActorId,
-        new TEvBlobStorage::TEvGetBlock(12345, deadline)));
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, env.FakeProxyActorId,
+        NActors::NewEvent<TEvBlobStorage::TEvGetBlock>(12345, deadline)));
 }
 
 void SendInvalidPut(TTestActorRuntime& runtime, const TDSProxyEnv& env) {
-    runtime.Send(new IEventHandle(env.RealProxyActorId, env.FakeProxyActorId,
-        new TEvBlobStorage::TEvPut(TLogoBlobID(1, 1, 1, 0, 0, 0), TString(), TInstant::Max())));
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, env.FakeProxyActorId,
+        NActors::NewEvent<TEvBlobStorage::TEvPut>(TLogoBlobID(1, 1, 1, 0, 0, 0), TString(), TInstant::Max())));
 }
 
 void RegisterGroupStatSinks(TTestActorRuntime& runtime, const TDSProxyEnv& env) {
@@ -223,8 +223,8 @@ Y_UNIT_TEST_SUITE(TDSProxyDormantTest) {
             }
         });
         const TLogoBlobID id(1, 1, 1, 0, state.BlobSize, 0);
-        runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor,
-            new TEvBlobStorage::TEvPut(id, state.BlobData, TInstant::Max(), NKikimrBlobStorage::TabletLog)));
+        runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+            NActors::NewEvent<TEvBlobStorage::TEvPut>(id, state.BlobData, TInstant::Max(), NKikimrBlobStorage::TabletLog)));
         state.HandleVPutsWithMock(1);
         state.ReceivePutResults(1, {{id, NKikimrProto::OK}});
         runtime.SimulateSleep(TDuration::MilliSeconds(1));

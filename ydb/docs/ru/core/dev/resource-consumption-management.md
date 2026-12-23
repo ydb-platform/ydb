@@ -224,33 +224,28 @@ ydb -p <profile_name> sql -s 'select 1' --stats full --format json-unicode
 - `ResourcePoolId` — имя пула ресурсов, к которому был привязан запрос.
 - `QueuedTimeUs` — общее время ожидания запроса в очереди.
 
-### Статус выполняющегося запроса
+### Статус запроса
 
-Информацию о том, как обрабатывается запрос в Workload Manager, можно получить на основе системного представления [`.sys/query_sessions`](system-views.md#query-sessions). В этом представлении есть следующие поля:
+Чтобы узнать, какие запросы ожидают в очереди, а какие уже выполняются, обратитесь к системному представлению [`.sys/query_sessions`](system-views.md#query-sessions).
 
-- `WmPoolId` `(Utf8)` - Идентификатор пула, в котором выполняется запрос.
-- `WmState` `(Utf8)` - Статус запроса в WM.
-- `WmEnterTime` `(Timestamp)` - Время, когда запрос перешел в статус PENDING или DELAYED.
-- `WmExitTime` `(Timestamp)` - Время, когда запрос передан на выполнение.
+- `State` `(Utf8)` — состояние сессии. Значение `QUEUED` означает, что запрос ожидает в очереди, а `EXECUTING` — что запрос выполняется.
+- `WmPoolId` `(Utf8)` — идентификатор пула ресурсов, в который направлен запрос.
+- `WmClassifiedBy` `(Utf8)` — способ выбора пула. Например, значение `CLASSIFIER: analytics_users` означает, что сработал классификатор `analytics_users`.
+- `StateChangeAt` `(Timestamp)` — время последнего изменения состояния сессии. Для запроса в очереди это время постановки в очередь.
+- `QueryStartAt` `(Timestamp)` — время начала выполнения запроса. Пока запрос в очереди, поле содержит `NULL`.
 
-Возможные значения поля WmState:
-
-- `NONE` - Не обрабатывается.
-- `PENDING` - Обрабатывается (в процессе классификации/маршрутизации).
-- `DELAYED` - В очереди.
-- `EXITED` - Передан на исполнение.
-
-Следующий запрос выводит информацию обо всех активных запросах в системе:
+В примере ниже выборка включает и ожидающие, и выполняющиеся запросы.
 
 ```yql
-select
-    Query,          -- Запрос
-    WmPoolId,       -- Идентификатор пула
-    WmState,        -- Статус запроса в WM
-    WmEnterTime,    -- Время, когда запрос перешел в статус PENDING или DELAYED
-    WmExitTime      -- Время, когда запрос передан на выполнение
-from `.sys/query_sessions`
-where State = 'EXECUTING'
+SELECT
+    Query,
+    State,
+    WmPoolId,
+    WmClassifiedBy,
+    StateChangeAt,
+    QueryStartAt
+FROM `.sys/query_sessions`
+WHERE State IN ('QUEUED', 'EXECUTING')
 ```
 
 ### Метрики

@@ -60,7 +60,7 @@ struct TPersistentBufferMonInfo {
         ui32 DirectBlockGroupIndex = 0;
         bool Registered = false;
         TString RemovalStage;
-        std::optional<TInstant> RemovalDeadline;
+        std::optional<TDuration> RemovalTimeLeft;
         std::optional<ui32> BarrierGeneration;
         std::optional<ui64> BarrierLsn;
         ui64 Records = 0;

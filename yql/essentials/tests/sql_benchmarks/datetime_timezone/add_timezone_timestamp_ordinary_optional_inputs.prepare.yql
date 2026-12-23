@@ -1,0 +1,6 @@
+SELECT
+    Just(Unwrap(CAST(1700000000123456 AS Timestamp))) AS value,
+    Just(63us) AS zone
+FROM
+    Input
+;

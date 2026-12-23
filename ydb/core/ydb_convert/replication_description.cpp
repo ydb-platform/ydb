@@ -127,6 +127,9 @@ void ConvertStats(
     if (from.GetStandBy().HasInitialScanProgress()) {
         to.mutable_running()->mutable_stats()->set_initial_scan_progress(from.GetStandBy().GetInitialScanProgress());
     }
+    if (from.GetStandBy().IssuesSize()) {
+        *to.mutable_running()->mutable_issues() = from.GetStandBy().GetIssues();
+    }
 }
 
 void ConvertStats(
@@ -234,8 +237,10 @@ void ConvertSchemaSync(
             AddIssue(object.GetIssue(), *item.mutable_issues());
         }
     }
-    for (const auto& path : from.GetNotReplicated()) {
-        to.add_not_replicated(path);
+    for (const auto& skipped : from.GetNotReplicatedObjects()) {
+        auto& item = *to.add_not_replicated_objects();
+        item.set_source_path(skipped.GetSrcPath());
+        item.set_reason(skipped.GetReason());
     }
 }
 

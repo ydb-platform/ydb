@@ -1055,6 +1055,9 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
         } else {
             Out << desc.GetState();
         }
+        if (const auto& issues = desc.GetRunningState().GetIssues(); !issues.Empty()) {
+            Out << Endl << "Warnings: " << issues.ToOneLineString();
+        }
         break;
     case NReplication::TReplicationDescription::EState::Error:
         Out << "Error: " << desc.GetErrorState().GetIssues().ToOneLineString();
@@ -1186,13 +1189,16 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
                     .Column(3, state)
                     .Column(4, TString(object.Issues.ToOneLineString()));
             }
-            Out << Endl << "Objects not active:" << Endl << table;
+            Out << Endl << "Objects not active or kept at DONE:" << Endl << table;
         }
 
-        if (!schemaSync->NotReplicated.empty()) {
-            Out << Endl << "Not replicated:";
-            for (const auto& path : schemaSync->NotReplicated) {
-                Out << Endl << "  " << SkipDatabasePrefix(TStringBuf(path), TStringBuf(srcDatabase));
+        if (!schemaSync->NotReplicatedObjects.empty()) {
+            Out << Endl << "Not replicated objects:";
+            for (const auto& [sourcePath, reason] : schemaSync->NotReplicatedObjects) {
+                Out << Endl << "  " << SkipDatabasePrefix(TStringBuf(sourcePath), TStringBuf(srcDatabase));
+                if (!reason.empty()) {
+                    Out << " — " << reason;
+                }
             }
         }
     }

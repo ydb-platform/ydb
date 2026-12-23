@@ -163,7 +163,7 @@ namespace {
         }
 
         void Wakeup() {
-            Runtime.Send(new IEventHandle{LoggerActor, {}, new TEvents::TEvWakeup});
+            Runtime.Send(IEventHandle::Create(LoggerActor, {}, NActors::NewEvent<TEvents::TEvWakeup>()));
         }
 
         void StartAccumulateMessages(TSettings::ELogFormat format, bool emulateBackendError = false) {

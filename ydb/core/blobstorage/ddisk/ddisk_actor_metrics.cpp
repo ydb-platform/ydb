@@ -24,7 +24,7 @@ void TDDiskActor::CollectMonRates() {
     }
     MonRateWindow = MonRateSampledAt && now > MonRateSampledAt ? now - MonRateSampledAt : TDuration::Zero();
     MonRateSampledAt = now;
-    Schedule(MonRatePeriod, new TEvents::TEvWakeup(EWakeupTag::WakeupCollectMonRates));
+    Schedule(MonRatePeriod, NActors::NewEvent<TEvents::TEvWakeup>(EWakeupTag::WakeupCollectMonRates));
 }
 
 void TDDiskActor::InitMemoryMetrics() {
@@ -71,7 +71,7 @@ void TDDiskActor::CollectMemoryMetrics() {
     if (!IsPersistentBufferActor) {
         RecordOperationMetrics(TActivationContext::Monotonic());
     }
-    Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup(EWakeupTag::WakeupCollectMemoryMetrics));
+    Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>(EWakeupTag::WakeupCollectMemoryMetrics));
 }
 
 void TDDiskActor::RecordOperationMetrics(TMonotonic sampledAt) {

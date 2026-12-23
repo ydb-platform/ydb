@@ -36,7 +36,6 @@ private:
     THashSet<ui64> ErasingPortions;
     THashMap<TInsertWriteId, std::shared_ptr<TWrittenPortionInfo>> InsertedPortions;
     THashMap<ui64, std::shared_ptr<TWrittenPortionInfo>> InsertedPortionsById;
-    THashMap<TInsertWriteId, std::shared_ptr<TPortionDataAccessor>> InsertedAccessors;
     std::unique_ptr<PortionIntervalTree::TPortionIntervalTree> IntervalTree;
 
     mutable bool AllowInsertionFlag = false;
@@ -131,14 +130,7 @@ public:
         auto it = InsertedPortions.find(insertWriteId);
         YDB_LOG_VERIFY(it != InsertedPortions.end());
         YDB_LOG_VERIFY(InsertedPortionsById.contains(it->second->GetPortionId()));
-        // it is better to set remove snapshot before the commit snapshot
-        // because otherwise concurrent readers may see the portion as just committed while
-        // the commit snapshot is already set, but the remove snapshot is not set yet.
-        // this problem should be addressed properly by a synchronized (or atomic) access
-        // to this part of the portion info state https://github.com/ydb-platform/ydb/issues/27205.
-        // until then, this workaround is better than nothing.
-        it->second->SetRemoveSnapshot(ssRemove);
-        it->second->SetCommitSnapshot(ssRemove);
+        it->second->Abort(ssRemove);
         TDbWrapper wrapper(txc.DB, nullptr);
         it->second->CommitToDatabase(wrapper);
         DataStats->CommitInsertedPortionOnExecute(*it->second);

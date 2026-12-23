@@ -39,8 +39,8 @@ struct TReadCandidate {
     double Cost = 0;
 };
 
-TIndexScore ScoreKeyOrder(const TKeyRangeMatch& result, size_t keyLen, const TVector<TString>& sortColumns,
-                          const TVector<TString>& keyColumns, bool covering);
+TIndexScore ScoreKeyOrder(const TKeyRangeMatch& result, const TVector<TString>& sortColumns,
+                          const TVector<TString>& keyColumns, bool canUseKeyOrder, bool preservesColumns);
 
 void SetTableSize(TReadCandidate& candidate, const NYql::TKikimrTableMetadata& mainMeta);
 

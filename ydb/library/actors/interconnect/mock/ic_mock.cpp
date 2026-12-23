@@ -61,7 +61,7 @@ namespace NActors {
                 TPeerInfo *peer = GetPeer(peerNodeId);
                 auto guard = TReadGuard(peer->Mutex);
                 if (peer->ActorSystem) {
-                    peer->ActorSystem->Send(new IEventHandle(peer->ProxyId, TActorId(), new TEvInject(std::move(messages),
+                    peer->ActorSystem->Send(IEventHandle::Create(peer->ProxyId, TActorId(), NActors::NewEvent<TEvInject>(std::move(messages),
                         originScopeId, senderSessionId)));
                 } else {
                     for (auto&& ev : messages) {
@@ -118,7 +118,7 @@ namespace NActors {
                         TActivationContext::Send(IEventHandle::ForwardOnNondelivery(std::move(ev), TEvents::TEvUndelivered::Disconnected));
                     }
                     for (const auto& kv : Subscribers) {
-                        Send(kv.first, new TEvInterconnect::TEvNodeDisconnected(Proxy->PeerNodeId), 0, kv.second);
+                        Send(kv.first, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Proxy->PeerNodeId), 0, kv.second);
                     }
                     Y_ABORT_UNLESS(Proxy->Session == this);
                     Proxy->Session = nullptr;
@@ -204,7 +204,7 @@ namespace NActors {
 
                 void Subscribe(const TActorId& actorId, ui64 cookie) {
                     Subscribers[actorId] = cookie;
-                    Send(actorId, new TEvInterconnect::TEvNodeConnected(Proxy->PeerNodeId), 0, cookie);
+                    Send(actorId, NActors::NewEvent<TEvInterconnect::TEvNodeConnected>(Proxy->PeerNodeId), 0, cookie);
                 }
 
                 template <typename TEvent>
@@ -230,14 +230,14 @@ namespace NActors {
                     if (PeerNodeStatus == EPeerNodeStatus::UNKNOWN) {
                         WaitingConnections.emplace_back(ev.release());
                         if (!IsWaitingForNodeInfo) {
-                            Send(Proxy->Common->NameserviceId, new TEvInterconnect::TEvGetNode(Proxy->PeerNodeId));
+                            Send(Proxy->Common->NameserviceId, NActors::NewEvent<TEvInterconnect::TEvGetNode>(Proxy->PeerNodeId));
                             IsWaitingForNodeInfo = true;
                         }
                     } else if (PeerNodeStatus == EPeerNodeStatus::MISSING) {
                         switch (ev->GetTypeRewrite()) {
                             case TEvInterconnect::EvForward:
                                 if (ev->Flags & IEventHandle::FlagSubscribeOnSession) {
-                                    Send(ev->Sender, new TEvInterconnect::TEvNodeDisconnected(Proxy->PeerNodeId), 0, ev->Cookie);
+                                    Send(ev->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Proxy->PeerNodeId), 0, ev->Cookie);
                                 }
                                 TActivationContext::Send(IEventHandle::ForwardOnNondelivery(std::move(ev), TEvents::TEvUndelivered::Disconnected));
                                 break;
@@ -245,7 +245,7 @@ namespace NActors {
                             case TEvForwardSubscribeSession::EventType: {
                                 auto msg = ev->Release<TEvForwardSubscribeSession>();
                                 if (msg->Event) {
-                                    Send(msg->Event->Sender, new TEvInterconnect::TEvNodeDisconnected(Proxy->PeerNodeId), 0, msg->Event->Cookie);
+                                    Send(msg->Event->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Proxy->PeerNodeId), 0, msg->Event->Cookie);
                                     TActivationContext::Send(IEventHandle::ForwardOnNondelivery(std::unique_ptr<IEventHandle>(msg->Event.Release()),
                                         TEvents::TEvUndelivered::Disconnected));
                                 }
@@ -254,7 +254,7 @@ namespace NActors {
 
                             case TEvents::TEvSubscribe::EventType:
                             case TEvInterconnect::TEvConnectNode::EventType:
-                                Send(ev->Sender, new TEvInterconnect::TEvNodeDisconnected(Proxy->PeerNodeId), 0, ev->Cookie);
+                                Send(ev->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Proxy->PeerNodeId), 0, ev->Cookie);
                                 break;
 
                             case TEvents::TEvUnsubscribe::EventType:

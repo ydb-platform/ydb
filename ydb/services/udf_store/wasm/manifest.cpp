@@ -1,4 +1,5 @@
 #include "manifest.h"
+#include "native_host.h"
 #include "registry_helpers.h"
 
 #include <ydb/public/lib/udf/manifest/manifest.h>
@@ -406,6 +407,21 @@ TWasmManifest ParseManifest(TStringBuf manifestJson) {
                 ythrow yexception() << "Each required_libraries entry must be a string";
             }
             manifest.RequiredLibraries.push_back(libraryNode.GetString());
+        }
+    }
+
+    if (root.Has("required_native_modules")) {
+        const auto& names = root["required_native_modules"];
+        Y_ENSURE(names.IsArray(), "required_native_modules must be an array");
+        const THashSet<TString> libraries(manifest.RequiredLibraries.begin(), manifest.RequiredLibraries.end());
+        THashSet<TString> declared;
+        for (const auto& entry : names.GetArray()) {
+            Y_ENSURE(entry.IsString(), "required_native_modules entries must be strings");
+            const auto& name = entry.GetString();
+            ValidateNativeModuleName(name);
+            Y_ENSURE(declared.insert(name).second, "Duplicate native module: " << name);
+            Y_ENSURE(!libraries.contains(name), "Ambiguous library dependency: " << name);
+            manifest.RequiredNativeModules.push_back(name);
         }
     }
 

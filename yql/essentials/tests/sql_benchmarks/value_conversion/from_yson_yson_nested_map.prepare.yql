@@ -1,0 +1,5 @@
+SELECT
+    EvaluateExpr('{a=[1;2;3;];b={s="' || Unwrap(ListConcat(ListReplicate('a', 128u))) || '";};}') AS operand
+FROM
+    Input
+;

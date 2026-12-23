@@ -1,0 +1,5 @@
+SELECT
+    ListLast(items) AS value
+FROM
+    Input
+;

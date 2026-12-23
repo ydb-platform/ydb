@@ -219,6 +219,8 @@ private:
     TYPath Path_;
     NYTree::IAttributeDictionaryPtr Attributes_;
 
+    TConstrainedRichYPath(TYPath path, NYTree::IAttributeDictionaryPtr attributes);
+
     template <class... TOtherValidator>
     void Validate(const TConstrainedRichYPath<TOtherValidator...>& other) const;
     void Validate() const;

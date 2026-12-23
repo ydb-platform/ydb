@@ -28,6 +28,7 @@ LIBRARY()
         persistent_buffer_barriers_manager.cpp
         persistent_buffer_space_allocator.cpp
         persistent_buffer_mon.cpp
+        persistent_buffer_restore.cpp
         write_persistent_buffers_request_actor.cpp
     )
 

@@ -688,4 +688,7 @@ message TTableServiceConfig {
         optional uint32 MaxQueuedRequests = 5 [default = 1000]; // Waiting validations per node.
     }
     optional TColumnExpressionValidationConfig ColumnExpressionValidationConfig = 164;
+
+    // Let the legacy optimizer execute ANY inside block and scalar hash joins.
+    optional bool EnableHashJoinAny = 165 [default = true, (InvalidateCompileCache) = true];
 };

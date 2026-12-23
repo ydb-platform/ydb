@@ -2,7 +2,6 @@
 #include "mock.h"
 #include "yaml_config_helpers.h"
 #include <ydb/core/util/backoff.h>
-#include <util/generic/overloaded.h>
 
 namespace NKikimr::NConfig {
 
@@ -490,12 +489,9 @@ public:
         , Transient(result.Transient())
     {
         for (const auto& entry : result.GetConfigs()) {
-            std::visit(TOverloaded{
-                [&](const NYdb::NConfig::TMainConfigIdentity&) { MainYamlConfig.emplace(entry.Config); },
-                [&](const NYdb::NConfig::TStorageConfigIdentity&) { StorageYamlConfig.emplace(entry.Config); },
-                [&](const NYdb::NConfig::TDatabaseConfigIdentity&) {},
-                [&](const std::monostate&) { Y_DEBUG_ABORT(); }
-            }, entry.Identity);
+            if (std::holds_alternative<NYdb::NConfig::TMainConfigIdentity>(entry.Identity)) {
+                MainYamlConfig.emplace(entry.Config);
+            }
         }
     }
 
@@ -523,10 +519,6 @@ public:
         return MainYamlConfig;
     }
 
-    const std::optional<TString>& GetStorageYamlConfig() const override {
-        return StorageYamlConfig;
-    }
-
     const TString& GetSourceAddress() const override {
         return SourceAddress;
     }
@@ -542,7 +534,6 @@ private:
     TString PrimaryIssueMessage;
     TString IssuesText;
     std::optional<TString> MainYamlConfig;
-    std::optional<TString> StorageYamlConfig;
     TString SourceAddress;
     bool Transient;
 };
@@ -818,21 +809,13 @@ void ApplyMainYamlConfig(
     IConfigUpdateTracer& configUpdateTracer = refs.Tracer;
     Y_ABORT_UNLESS(yamlConfigs.Main);
     const TString& mainYamlConfigString = *yamlConfigs.Main;
-    const auto& storageYamlConfigString = yamlConfigs.Storage;
 
     appConfig.SetStartupConfigYaml(mainYamlConfigString);
-    if (storageYamlConfigString) {
-        appConfig.SetStartupStorageYaml(*storageYamlConfigString);
-    }
 
     if (yamlConfigs.LoadedFromStore) {
         auto *yamlConfig = appConfig.MutableStoredConfigYaml();
         yamlConfig->SetMainConfig(mainYamlConfigString);
         yamlConfig->SetMainConfigVersion(NYamlConfig::GetVersion(mainYamlConfigString));
-        if (storageYamlConfigString) {
-            yamlConfig->SetStorageConfig(*storageYamlConfigString);
-            yamlConfig->SetStorageConfigVersion(NYamlConfig::GetVersion(*storageYamlConfigString));
-        }
     }
 
     /*
@@ -842,13 +825,6 @@ void ApplyMainYamlConfig(
     NKikimrConfig::TAppConfig parsedConfig;
 
     auto main = LoadYamlAsJsonOrThrow(mainYamlConfigString, yamlConfigs.MainSource);
-    if (storageYamlConfigString) {
-        auto storage = LoadYamlAsJsonOrThrow(*storageYamlConfigString, yamlConfigs.StorageSource ? *yamlConfigs.StorageSource : TStringBuf{});
-        auto& target = main["config"].GetMapSafe();
-        for (auto&& [key, value] : std::move(storage["config"].GetMapSafe())) {
-            target.emplace(std::move(key), std::move(value));
-        }
-    }
     ParseJsonConfigOrThrow(main, yamlConfigs.MainSource, parsedConfig, yamlConfigs.AllowUnknownFields);
 
     /*
@@ -983,6 +959,8 @@ NYdb::TDriverConfig CreateDriverConfig(const TGrpcSslSettings& grpcSettings, con
     if (endpoint.EnableSsl.Defined() && endpoint.EnableSsl.GetRef()) {
         if (grpcSettings.PathToGrpcCaFile) {
             config.UseSecureConnection(env.ReadFromFile(grpcSettings.PathToGrpcCaFile, "CA certificates").c_str());
+        } else {
+            config.UseSecureConnection();
         }
         if (grpcSettings.PathToGrpcCertFile && grpcSettings.PathToGrpcPrivateKeyFile) {
             auto certificate = env.ReadFromFile(grpcSettings.PathToGrpcCertFile, "Client certificates");

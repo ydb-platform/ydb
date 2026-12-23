@@ -396,15 +396,15 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
             return nullptr;
         }
 
-        if (item.State == TImportInfo::EState::DropPlaceholder && item.ValidatedColumns) {
+        if (item.ValidatedColumns) {
             // Validate against the current DDL rules before replacing the replica placeholder.
-            if (!ValidateReplicaImportTableSchema(ss, domainPath, TPath::Resolve(item.DstPathName, ss), indexedTable, error)) {
+            if (item.State == TImportInfo::EState::DropPlaceholder
+                    && !ValidateReplicaImportTableSchema(ss, domainPath, TPath::Resolve(item.DstPathName, ss), indexedTable, error)) {
                 return nullptr;
             }
-            // Indexes rebuilt from restored rows need the same expression check as materialized indexes.
+            // Use the backup definitions, including indexes built after restoring the rows.
             for (const auto& index : item.Table->indexes()) {
-                if (!NTableIndex::IsLocalTableIndex(index.type_case())
-                        && !NTableIndex::CheckIndexColumnExpressions(tableDesc, index.index_columns(), index.data_columns(), error)) {
+                if (!NTableIndex::CheckIndexColumnExpressions(tableDesc, index.index_columns(), index.data_columns(), error)) {
                     return nullptr;
                 }
             }

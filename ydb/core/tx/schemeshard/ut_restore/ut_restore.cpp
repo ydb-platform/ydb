@@ -13985,6 +13985,63 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
         TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/Table"), {NLs::PathNotExist});
     }
 
+    Y_UNIT_TEST_QUAD(ImportColumnExpressionsRejectsVirtualIndexColumnBeforeCreate, IndexKey, LocalBloom) {
+        const TString schema = TStringBuilder() << MixedExpressions << R"(indexes { name: "by_column" )"
+            << (IndexKey ? R"(index_columns: "virtual")" : R"(index_columns: "key" data_columns: "virtual")")
+            << (LocalBloom ? " local_bloom_filter_index {} }" : " global_index {} }");
+        TExpressionImportEnv<> t(schema);
+
+        size_t validated = 0;
+        auto responses = t.Runtime.AddObserver<TValidatedExpressions>([&](const auto& ev) {
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+            ++validated;
+        });
+        size_t createProposals = 0;
+        size_t restoreProposals = 0;
+        auto proposals = t.Runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                createProposals += tx.GetOperationType() == ESchemeOpCreateIndexedTable;
+                restoreProposals += tx.GetOperationType() == ESchemeOpRestore;
+            }
+        });
+
+        t.Start();
+        const auto result = t.Finish(Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_VALUES_EQUAL(validated, 1);
+        UNIT_ASSERT_C(createProposals == 0 && restoreProposals == 0,
+            "CREATE proposals: " << createProposals << ", RESTORE proposals: " << restoreProposals);
+        UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues()),
+            IndexKey ? "VIRTUAL generated column 'virtual' cannot be used as an index key"
+                     : "VIRTUAL generated column 'virtual' cannot be used as an index data column");
+        TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(ImportColumnExpressionsRebuildsStoredIndex) {
+        TExpressionImportEnv<> t(MixedExpressions + R"(
+            indexes { name: "by_stored" index_columns: "stored" data_columns: "writable" global_index {} }
+        )");
+        size_t indexBuilds = 0;
+        auto builds = t.Runtime.AddObserver<TEvIndexBuilder::TEvCreateRequest>([&](const auto&) {
+            ++indexBuilds;
+        });
+
+        t.Start();
+        t.Finish();
+        t.CheckMixedSchemaAndRows();
+        UNIT_ASSERT_VALUES_EQUAL(indexBuilds, 1);
+        TestDescribeResult(DescribePrivatePath(t.Runtime, "/MyRoot/Table/by_stored", true, true), {
+            NLs::PathExist,
+            NLs::IndexKeys({"stored"}),
+            NLs::IndexDataColumns({"writable"}),
+            NLs::IndexState(EIndexStateReady),
+        });
+
+        const auto indexTable = DescribePrivatePath(t.Runtime, "/MyRoot/Table/by_stored/indexImplTable", true, true);
+        const auto shard = indexTable.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        NKqp::CompareYson(R"([[[[[["a1"];["archivedStored"];["archivedDefault"]]];%false]]])",
+            ReadTable(t.Runtime, shard, "indexImplTable", {"stored", "key"}, {"key", "stored", "writable"}));
+    }
+
     void CheckReplicaImportKeepsPlaceholder(TExpressionImportEnv<>& t, TStringBuf issue,
             void (TFeatureFlags::*disableFeature)(bool) = nullptr, bool rebootBeforeDrop = false) {
         NTestSuiteTImportTests::CreateReplicaPlaceholder(t.Runtime, t.Env, 90);

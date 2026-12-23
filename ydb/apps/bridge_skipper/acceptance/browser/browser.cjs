@@ -795,8 +795,18 @@ async function defaultInfoDebug(browser) {
     'captured Debug remains available for an explicit filter');
   await page.locator('#log-level').selectOption('debug');
   await until(async () => (await visibleLogRecords(page)).some(row => row.level === 'debug'), 'explicit Debug filter reveals captured records');
+  const infoReply = page.waitForResponse(response => {
+    const target = new URL(response.url());
+    return target.pathname === '/api/logs' && target.searchParams.get('level') === 'info' && !target.searchParams.get('after');
+  });
   await page.locator('#log-level').selectOption('info');
-  await until(async () => (await visibleLogRecords(page)).every(row => !['debug', 'trace'].includes(row.level)), 'Info filter hides previously loaded Debug rows');
+  const info = await (await infoReply).json();
+  const expectedCursor = info.rows.at(-1)?.cursor;
+  assert.ok(expectedCursor, 'Info+ response contains a retained record');
+  await until(async () => {
+    const rows = await visibleLogRecords(page);
+    return rows.some(row => row.cursor === expectedCursor) && rows.every(row => !['debug', 'trace'].includes(row.level));
+  }, 'Info filter restores retained records and hides previously loaded Debug rows');
   const retained = await (await page.request.get(url + '/api/logs?level=debug')).json();
   assert.ok(retained.rows.some(row => row.level === 'debug'), 'display filtering never deletes retained Debug records');
   await screenshot(page, 'debug-capture-info-hydrated');

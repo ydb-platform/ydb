@@ -4,6 +4,8 @@
 
 Команда выполняется через Query Service и может завершать сессии как Query Service, так и Table Service, в том числе на другой ноде. Сессии чтения и записи топиков и сессии сервиса координации этой командой не завершаются.
 
+{% include [kill-session-disabled-by-default-note](../../../_includes/kill-session-disabled-by-default-note.md) %}
+
 ## Синтаксис {#syntax}
 
 Для завершения одной сессии укажите её идентификатор в [бэктиках](lexer.md#keywords-and-ids):

@@ -4,6 +4,8 @@
 
 The statement runs through Query Service and can terminate both Query Service and Table Service sessions, including sessions on another node. It does not terminate topic read or write sessions or Coordination Service sessions.
 
+{% include [kill-session-disabled-by-default-note](../../../_includes/kill-session-disabled-by-default-note.md) %}
+
 ## Syntax {#syntax}
 
 To terminate one session, enclose its identifier in [backticks](lexer.md#keywords-and-ids):

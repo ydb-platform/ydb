@@ -84,6 +84,30 @@ public:
         return true;
     }
 
+<<<<<<< HEAD
+=======
+    void UseLocalTable(const TString& database) {
+        DatabaseOverride = database;
+        LegacyKeySelectEnabled = false;
+        // T0 and T1 use the same topic identity but different hash algorithms.
+        TableGeneration = ESourceIdTableGeneration::PartitionMapping;
+        if (TopicId) {
+            TopicKey = TopicName + "+" + ToString(TopicId);
+        }
+
+        EncodedSourceId = NSourceIdEncoding::EncodeSrcId(
+            TopicId ? TopicKey : TopicHashName, EncodedSourceId.OriginalSourceId, TableGeneration);
+        SetQueries(LocalPartitionMappingTablePath);
+    }
+
+    void ImportRow(const TTableHelper& source) {
+        PartitionId_ = source.PartitionId_;
+        SeqNo_ = source.SeqNo_;
+        CreateTime = source.CreateTime;
+        AccessTime = source.AccessTime;
+    }
+
+>>>>>>> fb5483331ae (use correct topic key when topic partitions mapping is enabled)
     TString GetDatabaseName(const TActorContext& ctx) {
         const auto& pqConfig = AppData(ctx)->PQConfig;
         switch (TableGeneration) {

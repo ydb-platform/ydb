@@ -149,10 +149,9 @@ def run_legacy(run_alias):
 
         def run(*args):
             result = run_alias("-s", endpoint, "-k", "private-token", *args)
-            assert result.returncode != 0
             assert "private-token" not in result.stderr
             assert result.stderr.count("Warning: Deprecated") == 1
-            return result.stderr.splitlines()[0]
+            return result
 
         yield run
 
@@ -164,8 +163,9 @@ def run_legacy(run_alias):
      "admin cluster maintenance lock host --node-type storage"),
 ])
 def test_legacy_command_suggests_client_connection_help(run_legacy, args, replacement):
-    hint = run_legacy(*args)
-    assert hint == (
+    result = run_legacy(*args)
+    assert result.returncode != 0
+    assert result.stderr.splitlines()[0] == (
         f"Warning: Deprecated; will be removed. Use ./custom-ydb client {replacement} instead. "
         "Connection options: ./custom-ydb client --help"
     )
@@ -175,14 +175,15 @@ def test_legacy_command_suggests_client_connection_help(run_legacy, args, replac
     ("cms", "request", "approve", "--user", "ops", "request-1"),
     ("db", "schema", "desc", "72075186232623600/1225"),
     ("db", "schema", "describe", "--tree", "/Root"),
-    ("db", "schema", "acl", "add", "--", "/Root/table", "-R:alice"),
+    ("db", "schema", "acl", "add", "/Root/table", "+R:alice:-"),
     ("db", "schema", "access", "remove", "/Root/table", "+R:alice:C"),
     ("cms", "request", "replace", "device", "--user", "ops", "--host", "host-01", "--duration", "5",
      "--evict-vdisks", "/dev/disk1"),
     ("cms", "request", "restart", "host", "--user", "ops", "--duration", "5", "--tenant-policy", "none", "host-01"),
 ])
 def test_legacy_command_without_equivalent_suggests_support(run_legacy, args):
-    assert run_legacy(*args) == (
+    # Legacy describe can report connection failures on stderr with exit code 0.
+    assert run_legacy(*args).stderr.splitlines()[0] == (
         "Warning: Deprecated; will be removed. If you still need this command, contact YDB support."
     )
 

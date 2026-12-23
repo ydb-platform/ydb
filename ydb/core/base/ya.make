@@ -145,6 +145,7 @@ PEERDIR(
     ydb/library/actors/protos
     ydb/library/actors/wilson
     ydb/library/login
+    ydb/library/naming_conventions
     ydb/library/pdisk_io
     ydb/library/pretty_types_print/protobuf
     ydb/library/vector_distance

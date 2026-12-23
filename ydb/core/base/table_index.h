@@ -1,5 +1,7 @@
 #pragma once
 
+#include <ydb/library/naming_conventions/index_table_names.h>
+
 #include <ydb/public/api/protos/ydb_value.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/public/lib/scheme_types/scheme_type_id.h>
@@ -41,8 +43,6 @@ struct TIndexColumns {
     TVector<TString> DataColumns;
 };
 
-inline constexpr const char* ImplTable = "indexImplTable";
-
 bool IsCompatibleIndex(NKikimrSchemeOp::EIndexType indexType, const TTableColumns& table, const TIndexColumns& index, TString& explain);
 TTableColumns CalcTableImplDescription(NKikimrSchemeOp::EIndexType indexType, const TTableColumns& table, const TIndexColumns& index);
 
@@ -75,13 +75,10 @@ inline constexpr const char* ClusterIdTypeName = "Uint64";
 inline constexpr const char* ParentColumn = "__ydb_parent";
 
 // Level table
-inline constexpr const char* LevelTable = "indexImplLevelTable";
 inline constexpr const char* IdColumn = "__ydb_id";
 inline constexpr const char* CentroidColumn = "__ydb_centroid";
 
 // Posting table
-inline constexpr const char* PostingTable = "indexImplPostingTable";
-
 inline constexpr const char* BuildSuffix0 = "0build";
 inline constexpr const char* BuildSuffix1 = "1build";
 inline constexpr auto IsForeignType = Ydb::Type::BOOL;
@@ -92,7 +89,6 @@ inline constexpr auto DistanceTypeName = "Double";
 inline constexpr const char* DistanceColumn = "__ydb_distance";
 
 // Prefix table
-inline constexpr const char* PrefixTable = "indexImplPrefixTable";
 inline constexpr const char* IdColumnSequence = "__ydb_id_sequence";
 
 inline constexpr const int DefaultKMeansRounds = 3;
@@ -161,7 +157,6 @@ namespace NFulltext {
         return rowId & RowIdSeqMask;
     }
 
-    inline constexpr const char* DocsTable = "indexImplDocsTable";
     inline constexpr const char* DocLengthColumn = "__ydb_length";
 
     // Transient build table used only by the compact build in rowid mode: the main table re-keyed by
@@ -170,9 +165,6 @@ namespace NFulltext {
     // (__ydb_row_id, <text column>, <data columns>); dropped after the build.
     inline constexpr const char* RowIdSrcBuildSuffix = "rowidsrc";
 
-    inline constexpr const char* DictTable = "indexImplDictTable";
-
-    inline constexpr const char* StatsTable = "indexImplStatsTable";
     inline constexpr const char* DocCountColumn = "__ydb_doc_count";
     inline constexpr const char* SumDocLengthColumn = "__ydb_sum_doc_length";
 

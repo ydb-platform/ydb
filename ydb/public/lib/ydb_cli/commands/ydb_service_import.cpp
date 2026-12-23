@@ -15,6 +15,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status/status.h>
 #include <ydb/library/backup/util.h>
+#include <ydb/library/naming_conventions/index_table_names.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
@@ -25,10 +26,6 @@
 #include <util/string/join.h>
 #include <util/stream/format.h> // for SF_BYTES
 #include <util/string/hex.h>
-
-#if !defined(_win32_)
-#include <ydb/core/base/table_index.h>
-#endif
 
 #if defined(_win32_)
 #include <io.h>
@@ -310,13 +307,10 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                     }
                     current.RNextTok('/');
                 }
-                // A private index has no independent parent object. Without
-                // a mapping, refuse ambiguous selections instead of losing data.
-                if (!objects.contains(TString(parent))) {
-                    throw TMisuseException() << "Cannot distinguish an index from a table at " << key
-                        << ". Select the table separately or exclude this path.";
-                }
-                return false;
+                // Even a new directory at the old index path can coexist
+                // with stale files. Only an explicit selection disambiguates it.
+                throw TMisuseException() << "Cannot distinguish an index from a table at " << key
+                    << ". Select the table separately or exclude this path.";
             };
             THashSet<TString> leaves;
             THashSet<TString> replacedTables;
@@ -348,7 +342,7 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 // An excluded parent's type can still determine whether its
                 // children are independent objects or private index tables.
                 const bool possibleIndex = !excluded && marker.Table && replacedTables.contains(TString(grandparent))
-                    && NKikimr::NTableIndex::IsImplTable(name);
+                    && NKikimr::NTableIndex::IsPersistentImplTable(name);
                 const bool classify = (!excluded && (!marker.Scheme || root || possibleIndex))
                     || (marker.Scheme && marker.Metadata && hasSelectedChildren());
                 const bool directory = marker.Metadata && classify && s3Client->IsDirectoryBackup(key + "/metadata.json");

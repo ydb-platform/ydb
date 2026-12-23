@@ -129,7 +129,19 @@ public:
             if (!destination.IsString()) {
                 throw TMisuseException() << "Invalid export prefix in " << mappingKey;
             }
-            const auto& relative = destination.GetStringSafe();
+            // The S3 SDK drops empty segments when constructing the object URI.
+            // Keep literal dots and other characters in the key unchanged.
+            TString relative;
+            TStringBuf remaining(destination.GetStringSafe());
+            while (remaining) {
+                const auto segment = remaining.NextTok('/');
+                if (segment) {
+                    if (relative) {
+                        relative += '/';
+                    }
+                    relative += segment;
+                }
+            }
             if (path.empty() && relative == "SchemaMapping/root") {
                 result.HasMappedRoot = true;
             }

@@ -231,8 +231,9 @@ void TShardDataStats::RecalculateEssentials(NOlap::IDbWrapper& db) {
 
 void TShardDataStats::DoAddPortionOnComplete(const std::shared_ptr<NOlap::TPortionInfo>& portion) {
     SchemaVersionsInUse[portion->GetSchemaVersionVerified()].Inc();
-    PortionsMetadataRamBytes += portion->GetMetadataMemorySize();
-    Counters.OnIndexMetadataUsageBytes(AllShardsPortionsMetadataRamBytes.Add(portion->GetMetadataMemorySize()));
+    const auto bytes = portion->GetMetadataMemorySize();
+    PortionsMetadataRamBytes += bytes;
+    Counters.OnIndexMetadataUsageBytes(AllShardsPortionsMetadataRamBytes.Add(bytes));
     if (portion->IsCommitted()) {
         PortionSizeHistograms.OnNewPortion(portion);
     }
@@ -246,9 +247,10 @@ void TShardDataStats::DoRemovePortionOnComplete(const std::shared_ptr<NOlap::TPo
     if (schemaVersion->second.Dec() == 0) {
         SchemaVersionsInUse.erase(schemaVersion);
     }
-    PortionsMetadataRamBytes -= portion->GetMetadataMemorySize();
+    const auto bytes = portion->GetMetadataMemorySize();
+    PortionsMetadataRamBytes -= bytes;
     YDB_LOG_VERIFY(PortionsMetadataRamBytes >= 0);
-    Counters.OnIndexMetadataUsageBytes(AllShardsPortionsMetadataRamBytes.Sub(portion->GetMetadataMemorySize()));
+    Counters.OnIndexMetadataUsageBytes(AllShardsPortionsMetadataRamBytes.Sub(bytes));
     if (group != EPortionGroup::Uncommitted) {
         PortionSizeHistograms.OnDropPortion(portion);
     }

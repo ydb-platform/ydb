@@ -45,6 +45,7 @@ namespace NKikimr::NBlobDepot {
                 EvScanFound,
                 EvDeleteThrottleWakeup,
                 EvPutThrottleWakeup,
+                EvRecommissionLeasesExpired,
                 EvMoveDataContinue,
                 EvMoveDataBlobCopied,
                 EvRunCooling,
@@ -119,6 +120,8 @@ namespace NKikimr::NBlobDepot {
                 TActorId PipeServerId;
                 TActorId AgentId;
                 ui32 NodeId;
+                TMonotonic BlockLeaseUntil = TMonotonic::Zero();
+                bool GuardedReads = false;
             };
 
             std::optional<TConnection> Connection;
@@ -505,6 +508,16 @@ namespace NKikimr::NBlobDepot {
 
         void Handle(TEvBlobDepot::TEvApplyConfig::TPtr ev);
         void ReplyToS3EmptyChecks();
+        ui32 RecommissionConfigGeneration = 0;
+        bool DecommitCompleted = false;
+        struct TRecommissionCheck {
+            std::unique_ptr<IEventHandle> Response;
+            std::optional<ui64> SealToken;
+        };
+        std::vector<TRecommissionCheck> PendingRecommissionChecks;
+        std::optional<ui64> RecommissionSealToken;
+        bool RecommissionSealApproved = false;
+        void ReplyToRecommissionChecks();
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Blocks
@@ -594,6 +607,45 @@ namespace NKikimr::NBlobDepot {
         } AsStats;
 
         class TGroupAssimilator;
+
+        class TRecommissioner;
+        TActorId RecommissionerId;
+        ui64 RecommissionBytesCopied = 0;
+        ui64 RecommissionBytesInFlight = 0;
+        ui32 RecommissionCatchUpPasses = 0;
+        TString RecommissionError;
+        TString RecommissionPhase;
+        void StartRecommissioner();
+        THashSet<ui64> RecommissionDirtyBlocks;
+        THashSet<std::tuple<ui64, ui8>> RecommissionDirtyBarriers;
+        std::map<TLogoBlobID, ui64> RecommissionDirtyBlobs;
+        ui64 RecommissionRevision = 0;
+        ui64 RecommissionGcInFlight = 0;
+        void OnRecommissionGcDrained();
+        void TrackRecommissionBlock(ui64 tabletId);
+        void TrackRecommissionBarrier(ui64 tabletId, ui8 channel);
+        NKikimrBlobDepot::ERecommissionAdmission RecommissionAdmission = NKikimrBlobDepot::RECOMMISSION_OPEN;
+        bool RecommissionClosing = false;
+        bool RecommissionSealed = false;
+        TMonotonic UntrackedBlockLeaseUntil = TMonotonic::Zero();
+        std::set<std::pair<TMonotonic, ui32>> RecommissionLeases;
+        TWakeupTimer RecommissionLeaseTimer;
+        void RevokeBlockLeases();
+        void OnRecommissionLeasesExpired(TAutoPtr<IEventHandle> ev);
+        void OnRecommissionCopyComplete();
+        TString GetRecommissionPhase() const {
+            if (Config.GetPrepareRecommission()) {
+                return "preparing";
+            } else if (RecommissionSealed) {
+                return "sealed";
+            } else if (RecommissionClosing) {
+                return "draining";
+            }
+            return RecommissionPhase.empty() ? "loading" : RecommissionPhase;
+        }
+        size_t GetRecommissionChanges() const {
+            return RecommissionDirtyBlobs.size() + RecommissionDirtyBlocks.size() + RecommissionDirtyBarriers.size();
+        }
 
         void StartGroupAssimilator();
         void OnUpdateDecommitState();

@@ -159,6 +159,7 @@ class TController::TTxAlterReplication: public TTxBase {
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(0),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(TString()),
                 NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+                NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(TString()),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));
         }
     }
@@ -394,7 +395,7 @@ public:
 
         Result->Record.SetStatus(NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
 
-        Self->UpdateDoneWait(Replication->GetId(), ctx);
+        Self->UpdateDoneWait(Replication->GetId(), db, ctx);
         const bool recoverReady = ResetFailedSchemaBarriers && desiredState == TReplication::EState::Ready;
         const bool pending = doneReleased
             ? Self->HasWorkBeforeAlter(Replication->GetId())
@@ -405,7 +406,10 @@ public:
                 NIceDb::TUpdate<Schema::Replications::DeferredAlter>(true));
             YDB_LOG_NOTICE_CTX(ctx, "Defer replication alter until pending work and GLOBAL commits complete",
                 {"rid", Replication->GetId()});
-            Self->UpdateDoneWait(Replication->GetId(), ctx);
+            if (Self->ShouldPauseTargetsUntilDone(*Replication)) {
+                Self->PauseAlteringTargets(db, *Replication);
+            }
+            Self->UpdateDoneWait(Replication->GetId(), db, ctx);
             RecheckCommits = Self->DoneWaits.contains(Replication->GetId()) && !Self->Workers.empty();
             // Restarted removals have nothing else to start their removers.
             if (BarrierWorkersToRestart.empty() && !RetriedRemovals) {
@@ -547,13 +551,13 @@ public:
             return true;
         }
 
-        Self->UpdateDoneWait(replicationId, ctx);
+        NIceDb::TNiceDb db(txc.DB);
+        Self->UpdateDoneWait(replicationId, db, ctx);
         if (Self->HasPendingAlter(replicationId)) {
             RecheckCommits = Self->DoneWaits.contains(replicationId) && !Self->Workers.empty();
             return true;
         }
 
-        NIceDb::TNiceDb db(txc.DB);
         Self->DeferredAlters.erase(replicationId);
         Self->DoneWaits.erase(replicationId);
         Replication = Self->Find(replicationId);

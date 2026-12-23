@@ -368,7 +368,7 @@ TIntrusivePtr<IOperator> TryReverseSemiJoinLookup(const TOpJoin& join, bool mate
 }
 
 TIntrusivePtr<IOperator> TryForwardLookupJoin(const TIntrusivePtr<TOpJoin>& join, const TString& joinKind,
-                                             TRBOContext& ctx, TPlanProps& props) {
+                                             TRBOContext& ctx, TPlanProps& props, bool& useMapJoin) {
     // Read, Filter -> Read, or a read already redirected to a non-covering index.
     const auto rightSide = MatchLookupJoinRightSide(join->GetRightInput());
     if (!rightSide) {
@@ -440,7 +440,7 @@ TIntrusivePtr<IOperator> TryForwardLookupJoin(const TIntrusivePtr<TOpJoin>& join
     // Shuffle can send equal values of different types to different partitions.
     // Use a map join when the lookup cannot cast the keys safely.
     if (!KeyTypesMatch(*join->GetLeftInput(), *read, *keys, allowCastsAndRepeatedKeys, ctx.ExprCtx)) {
-        join->Props.JoinAlgo = EJoinAlgoType::MapJoin;
+        useMapJoin = true;
         return nullptr;
     }
 
@@ -567,7 +567,7 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
         return input;
     }
 
-    // Check eligibility before the forward rewrite can select MapJoin for incompatible key types.
+    // Try both eligible lookup directions before falling back to a map join.
     const bool canReverse = joinKind == "LeftSemi" && !join->Props.JoinAlgo;
     const bool streamLookup = ctx.KqpCtx.Config->GetEnableKqpDataQueryStreamIdxLookupJoin();
     const bool reverseFirst = canReverse && streamLookup && PreferReverseSemiJoin(*join, ctx.ExprCtx);
@@ -575,13 +575,23 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
     if (reverseFirst) {
         lookup = TryReverseSemiJoinLookup(*join, /*materializeKeys=*/false, ctx, props);
     }
+    bool useMapJoin = false;
     if (!lookup && streamLookup) {
-        lookup = TryForwardLookupJoin(join, joinKind, ctx, props);
+        lookup = TryForwardLookupJoin(join, joinKind, ctx, props, useMapJoin);
     }
     if (!lookup && canReverse && !reverseFirst) {
         lookup = TryReverseSemiJoinLookup(*join, /*materializeKeys=*/!streamLookup, ctx, props);
     }
-    return lookup ? lookup : input;
+    if (lookup) {
+        return lookup;
+    }
+    if (useMapJoin) {
+        auto fallback = join->WithInputs(join->GetLeftInput(), join->GetRightInput(), join->JoinKeys);
+        fallback->Props = join->Props;
+        fallback->Props.JoinAlgo = EJoinAlgoType::MapJoin;
+        return fallback;
+    }
+    return input;
 }
 
 } // namespace NKqp

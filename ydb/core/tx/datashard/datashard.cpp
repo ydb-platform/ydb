@@ -1612,7 +1612,7 @@ void TDataShard::ScheduleRemoveLockChanges(ui64 lockId) {
 }
 
 bool TDataShard::ShouldKeepStagedIndexChanges(const NTable::TDatabase& db, const TUserTable& table, ui64 writeTxId) const {
-    return table.IsReplicated() && db.HasOpenTx(table.LocalTid, writeTxId);
+    return table.IsReplicated() && (State == TShardState::SplitDstReceivingSnapshot || db.HasOpenTx(table.LocalTid, writeTxId));
 }
 
 void TDataShard::ScheduleRemoveAbandonedLockChanges(const NTable::TDatabase& db) {

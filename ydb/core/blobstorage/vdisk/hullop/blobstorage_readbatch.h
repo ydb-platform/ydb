@@ -225,7 +225,7 @@ namespace NKikimr {
             const ui32 size = enclosingRange.second - enclosingRange.first;
             ActiveRequests.emplace(reinterpret_cast<void *>(NextRequestCookie),
                 TActiveRequest{Iterator, outIt, offset, size, hugeBlobId});
-            auto msg = std::make_unique<NPDisk::TEvChunkRead>(owner, ownerRound, chunkIdx, offset, size, priorityClass,
+            auto msg = NActors::MakeEventUnique<NPDisk::TEvChunkRead>(owner, ownerRound, chunkIdx, offset, size, priorityClass,
                     reinterpret_cast<void *>(NextRequestCookie));
             msg->BlobId = hugeBlobId;
             ++NextRequestCookie;

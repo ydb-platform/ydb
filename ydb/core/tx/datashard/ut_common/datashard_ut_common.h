@@ -653,6 +653,13 @@ ui64 AsyncSplitTable(
         ui64 sourceTablet,
         ui32 splitKey);
 
+ui64 AsyncSplitTableAtKeys(
+        Tests::TServer::TPtr server,
+        TActorId sender,
+        const TString& path,
+        ui64 sourceTablet,
+        const TVector<ui32>& splitKeys);
+
 ui64 AsyncMergeTable(
         Tests::TServer::TPtr server,
         TActorId sender,

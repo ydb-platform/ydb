@@ -147,6 +147,8 @@ TExprBase BuildPostJoinFilter(const TExprBase& input, const TJoinOptimizerNode& 
     auto predicate = conditions.size() == 1 ? conditions.front() : ctx.NewCallable(input.Pos(), "And", std::move(conditions));
     predicate = ctx.NewCallable(input.Pos(), "Coalesce", {predicate,
         ctx.NewCallable(input.Pos(), "Bool", {ctx.NewAtom(input.Pos(), "false")})});
+    // Pushing this filter back into ON would change the key used to select an ANY row.
+    predicate = ctx.WrapByCallableIf(join.LeftAny || join.RightAny, "NoPush", std::move(predicate));
     auto body = ctx.NewCallable(input.Pos(), "OptionalIf", {std::move(predicate), row});
     return TExprBase(ctx.NewCallable(input.Pos(), "FlatMap", {input.Ptr(),
         ctx.NewLambda(input.Pos(), ctx.NewArguments(input.Pos(), {row}), std::move(body))}));

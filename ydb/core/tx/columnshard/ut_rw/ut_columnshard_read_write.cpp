@@ -3075,6 +3075,24 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         }
     }
 
+    Y_UNIT_TEST(RestartDoesNotReuseCompactionSnapshotForNoTxWrite) {
+        TForcedCompactionTest t("tiling++");
+        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.WriteBatch({ 0, 10 });
+        t.WriteBatch({ 0, 10 });
+        t.Reboot();
+
+        const auto step = t.Controller->GetTheOnlyShard()->GetSnapshotOrdering().GetMaxObservedStep();
+        t.EnableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.SendCompact(1, false);
+        UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
+        t.Reboot();
+
+        const auto* shard = t.Controller->GetTheOnlyShard();
+        const auto next = shard->GetSnapshotOrdering().GetSnapshotForNoTxWrite(shard->GetProgressTxController());
+        UNIT_ASSERT_VALUES_EQUAL(next, NOlap::TSnapshot(step + 1, 2));
+    }
+
     Y_UNIT_TEST(ForcedCompactionWaitsForMediatorTime) {
         TForcedCompactionTest t("tiling++");
         t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);

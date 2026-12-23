@@ -292,13 +292,13 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
     {
         return false;
     }
-    if (CommittingTxId && !CommitRetryScheduled) {
-        return true;
-    }
 
     const auto* wait = DoneWaits.FindPtr(replicationId);
     if (!wait && DeferredAlters.contains(replicationId)) {
         return false;
+    }
+    if (CommittingTxId && !CommitRetryScheduled) {
+        return true;
     }
     if ((wait && wait->Expired) || ReplicationsWithSourceOffsetMismatch.contains(replicationId)) {
         return false;
@@ -308,7 +308,26 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
         || (!GlobalWriteTxs.GetAssignedTxIds().empty() && CountHeartbeatParticipants() != WorkersWithHeartbeat.size());
 }
 
-void TController::UpdateDoneWait(ui64 replicationId, const TActorContext& ctx) {
+bool TController::ShouldPauseTargetsUntilDone(const TReplication& replication) const {
+    return replication.GetDesiredState() == TReplication::EState::Done
+        && DeferredAlters.contains(replication.GetId())
+        && !HasActiveSchemaBarrier(replication.GetId())
+        && !IsSchemaSync(replication.GetConfig());
+}
+
+void TController::PauseAlteringTargets(NIceDb::TNiceDb& db, const TReplication& replication) const {
+    for (auto* target : replication.GetTargets()) {
+        if (target->GetDstState() != TReplication::EDstState::Alter || target->HasDstCreator()) {
+            continue;
+        }
+
+        target->SetDstState(TReplication::EDstState::Paused);
+        db.Table<Schema::Targets>().Key(replication.GetId(), target->GetId()).Update(
+            NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
+    }
+}
+
+void TController::UpdateDoneWait(ui64 replicationId, NIceDb::TNiceDb& db, const TActorContext& ctx) {
     const auto replication = Find(replicationId);
     if (!replication || !DeferredAlters.contains(replicationId)
         || replication->GetDesiredState() != TReplication::EState::Done
@@ -322,12 +341,13 @@ void TController::UpdateDoneWait(ui64 replicationId, const TActorContext& ctx) {
     auto [it, started] = DoneWaits.try_emplace(replicationId);
     auto& wait = it->second;
     if (started) {
+        PauseAlteringTargets(db, *replication);
         const auto timeout = TDuration::Seconds(DoneCommitTimeoutSeconds);
-        wait.Deadline = ctx.Now() + timeout;
+        wait.Deadline = ctx.Monotonic() + timeout;
         ctx.Schedule(timeout, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
         return;
     }
-    if (wait.Expired || ctx.Now() < wait.Deadline) {
+    if (wait.Expired || ctx.Monotonic() < wait.Deadline) {
         return;
     }
 

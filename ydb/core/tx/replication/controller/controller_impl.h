@@ -89,6 +89,7 @@ private:
         THashSet<TWorkerId> CompletedWorkers;
         THashMap<TWorkerId, ui64> WorkerOffsets;
         ui64 DstAlterTxId = 0;
+        TString DstAlterBuildIndex;
         TVector<ui64> WriteTxIdsBeforeSchemaChange;
 
         const TVector<ui64>& FreezeWriteTxIdsBeforeSchemaChange(const TAssignedTxIds& assignedTxIds);
@@ -132,7 +133,7 @@ private:
     };
 
     struct TDoneWait {
-        TInstant Deadline;
+        TMonotonic Deadline;
         bool Expired = false;
     };
 
@@ -276,6 +277,7 @@ private:
         const TVector<TString>& indexes, const TActorContext& ctx);
     void StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId);
     TSchemaObject* FindSchemaObject(TReplication& replication, const TReplication::ITarget& target) const;
+    bool AwaitsAdoption(TReplication& replication, const TReplication::ITarget& target) const; // legacy, not classified yet
     TVector<ui64> CollectSchemaObjectTargets(TReplication& replication, const TSchemaObject& object) const;
     bool IsSchemaSyncRemoval(TReplication& replication, const TReplication::ITarget& target) const;
     bool IsFailedSchemaSyncRemoval(TReplication& replication, const TReplication::ITarget& target) const;
@@ -394,7 +396,9 @@ private:
     bool HasActiveSchemaBarrier(ui64 replicationId) const;
     bool HasWorkBeforeAlter(ui64 replicationId) const;
     bool HasPendingAlter(ui64 replicationId) const;
-    void UpdateDoneWait(ui64 replicationId, const TActorContext& ctx);
+    bool ShouldPauseTargetsUntilDone(const TReplication& replication) const;
+    void PauseAlteringTargets(NIceDb::TNiceDb& db, const TReplication& replication) const;
+    void UpdateDoneWait(ui64 replicationId, NIceDb::TNiceDb& db, const TActorContext& ctx);
     bool CanProposeGlobalCommit(const TReplication& replication) const;
     std::optional<TAssignedWriteTx> FindGlobalWriteTxToCommit(const TReplication& replication) const;
     bool IsReadingWorker(const TWorkerId& id) const;

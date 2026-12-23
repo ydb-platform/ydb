@@ -1,4 +1,7 @@
 #include "controller_impl.h"
+#include "target_cdc.h"
+
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -63,23 +66,45 @@ public:
             return true;
         }
 
-        if (Ev->Get()->IsSuccess()) {
+        NIceDb::TNiceDb db(txc.DB);
+        auto* cdc = TTargetCdcTopic::Cast(target);
+        if (Ev->Get()->IsSuccess() && cdc) {
+            if (dstState != TReplication::EDstState::Creating) {
+                Replication.Reset();
+                return true;
+            }
+
+            const auto& result = *Ev->Get();
+            if (result.CdcPrepared) {
+                cdc->SaveCreateIntent(*result.CdcPrepared);
+            } else {
+                Y_ABORT_UNLESS(result.DstPathId && result.CdcStreamPathId);
+                cdc->CompleteCreate(result.DstPathId, result.CdcStreamPathId);
+            }
+
+            cdc->Shutdown(ctx);
+            db.Table<Schema::Targets>().Key(rid, tid).Update(
+                NIceDb::TUpdate<Schema::Targets::CdcState>(cdc->GetCdc().SerializeAsString()));
+        } else if (Ev->Get()->IsSuccess()) {
             const bool wasAltering = dstState == TReplication::EDstState::Alter;
             target->SetDstPathId(Ev->Get()->DstPathId);
             if (target->GetKind() == TReplication::ETargetKind::Table) {
-                NIceDb::TNiceDb db(txc.DB);
                 if (auto* object = Self->FindSchemaObject(*Replication, *target);
                     object && SetNotReplicatedIndexes(*object, Ev->Get()->NotReplicatedIndexes))
                 {
                     PersistSchemaObject(db, rid, *object);
                 }
-                Self->SaveNotReplicatedIndexes(db, rid, *target, Ev->Get()->NotReplicatedIndexes, ctx);
+                Self->SaveNotReplicatedIndexes(db, rid, *target, SrcPaths(Ev->Get()->NotReplicatedIndexes), ctx);
             }
-            if (target->GetKind() == TReplication::ETargetKind::Topic) {
+            if (Self->ShouldPauseTargetsUntilDone(*Replication)) {
+                target->SetDstState(TReplication::EDstState::Paused);
+            } else if (target->GetKind() == TReplication::ETargetKind::Topic) {
                 // Topics always go through ALTER after creation.
                 target->SetDstState(TReplication::EDstState::Alter);
             } else if (Replication->GetDesiredState() == TReplication::EState::Done) {
                 target->SetDstState(TReplication::EDstState::Alter);
+            } else if (Ev->Get()->PreparingCdc) {
+                target->SetDstState(TReplication::EDstState::PreparingCdc);
             } else if (Ev->Get()->WaitingImport) {
                 if (Replication->GetDesiredState() == TReplication::EState::Paused) {
                     target->SetDstState(TReplication::EDstState::WaitingImport);
@@ -100,12 +125,6 @@ public:
                 }
             }
 
-            // A destination success says nothing about the source: while the stream is failed,
-            // its issue is still the live one and PAUSE never resets it.
-            if (target->GetStreamState() != TReplication::EStreamState::Error) {
-                target->SetIssue({});
-            }
-
             YDB_LOG_NOTICE_CTX(ctx, "Target dst created",
                 {"rid", rid},
                 {"tid", tid},
@@ -118,7 +137,6 @@ public:
 
             if (auto* object = Self->FindSchemaObject(*Replication, *target)) {
                 // A failed join stays with its row; the next round tries again.
-                NIceDb::TNiceDb db(txc.DB);
                 if (const auto& own = Ev->Get()->DstPathId; own && !target->GetDstPathId()) {
                     // Ours by its mark (a create committed before a restart): dropped with the target, never left behind.
                     target->SetDstPathId(own);
@@ -154,7 +172,14 @@ public:
                 {"error", Ev->Get()->Error});
         }
 
-        NIceDb::TNiceDb db(txc.DB);
+        // A reserved CDC CREATE is still pending. A source failure has its own live issue.
+        if (target->GetDstState() != TReplication::EDstState::Creating
+            && target->GetDstState() != TReplication::EDstState::Error
+            && target->GetStreamState() != TReplication::EStreamState::Error)
+        {
+            target->SetIssue({});
+        }
+
         db.Table<Schema::Replications>().Key(rid).Update(
             NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
             NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())

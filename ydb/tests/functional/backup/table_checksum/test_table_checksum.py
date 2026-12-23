@@ -47,6 +47,7 @@ CLUSTER_CONFIG = dict(
         "enable_import_in_parquet",
         "enable_column_store",
         "enable_index_materialization",
+        "enable_access_to_index_impl_tables",
     ],
 )
 
@@ -542,6 +543,63 @@ def test_table_checksum_types(
         assert table_checksum(pool, restored) == expected_checksum
 
 
+@pytest.mark.parametrize("ydb_cluster", [{"disabled_feature_flags": ["enable_compact_fulltext_index"]}], indirect=True)
+def test_fulltext_posting_checksum_includes_row_id(ydb_cluster, ydb_endpoint, ydb_root, ydb_client_session, tmp_path):
+    pool = ydb_client_session(ydb_root)
+    source = f"{ydb_root}/documents"
+    index_path = "search/indexImplTable"
+    posting = f"{source}/{index_path}"
+    pool.retry_operation_sync(
+        lambda session: session.execute_scheme(
+            f"""
+            CREATE TABLE `{source}` (
+                pk Utf8 NOT NULL,
+                body Utf8 NOT NULL,
+                PRIMARY KEY (pk)
+            );
+            """
+        )
+    )
+    pool.retry_operation_sync(
+        lambda session: session.execute_scheme(
+            f"ALTER TABLE `{source}` ADD INDEX search GLOBAL USING fulltext_plain ON (body) WITH (tokenizer=standard);"
+        )
+    )
+    insert = f'INSERT INTO `{source}` (pk, body) VALUES ("doc"u, "hello"u);'
+    select_posting = f"SELECT __ydb_token AS token, __ydb_row_id AS doc_id FROM `{posting}`;"
+    execute(pool, insert)
+    (before,) = query_rows(pool, select_posting)
+    before_posting_digest = table_checksum(pool, posting)
+    before_main_digest = table_checksum(pool, source)
+
+    execute(pool, f'DELETE FROM `{source}` WHERE pk = "doc"u;')
+    execute(pool, insert)
+    (after,) = query_rows(pool, select_posting)
+    posting_digest = table_checksum(pool, posting)
+    main_digest = table_checksum(pool, source)
+    assert before.token == after.token
+    assert before.doc_id != after.doc_id
+    assert before_posting_digest["count"] == posting_digest["count"] == "1"
+    assert before_posting_digest["hash"] != posting_digest["hash"]
+    assert before_main_digest["count"] == main_digest["count"] == "1"
+    assert before_main_digest["hash"] != main_digest["hash"]
+
+    with grpc.insecure_channel(ydb_endpoint) as channel:
+        backup = BackupStorage("fs", tmp_path, channel, ydb_root)
+        backup.wait(backup.start_export([(source, "table")], include_index_data=True))
+        assert backup.read_table_checksum() == main_digest
+        assert backup.read_table_checksum(prefix=f"table/{index_path}") == posting_digest
+        restored = f"{ydb_root}/restored"
+        operation = backup.restore(
+            restored, index_population_mode=ydb_import_pb2.ImportFromS3Settings.INDEX_POPULATION_MODE_IMPORT
+        )
+        assert not any(
+            "it will be built from the table data" in issue.message for issue in operation.issues
+        ), operation.issues
+        assert table_checksum(pool, restored) == main_digest
+        assert table_checksum(pool, f"{restored}/{index_path}") == posting_digest
+
+
 @pytest.mark.parametrize("storage", ["s3", "fs"])
 def test_multiple_tables_with_index(storage, ydb_cluster, ydb_endpoint, ydb_root, ydb_client_session, tmp_path):
     place_checksum_tablets(ydb_cluster)
@@ -553,21 +611,85 @@ def test_multiple_tables_with_index(storage, ydb_cluster, ydb_endpoint, ydb_root
             insert_sample_rows(pool, path)
     expected = {name: table_rows(pool, path) for name, path in paths.items()}
     checksums = {name: table_checksum(pool, path) for name, path in paths.items()}
+    index_path = "value_index/indexImplTable"
+    index_checksum = table_checksum(pool, f"{paths['indexed']}/{index_path}")
+    index_mode = ydb_import_pb2.ImportFromS3Settings.INDEX_POPULATION_MODE_IMPORT
+    auto_mode = ydb_import_pb2.ImportFromS3Settings.INDEX_POPULATION_MODE_AUTO
 
     with grpc.insecure_channel(ydb_endpoint) as channel:
         backup = BackupStorage(storage, tmp_path, channel, ydb_root)
         backup.wait(backup.start_export([(path, name) for name, path in paths.items()], include_index_data=True))
+        index_prefix = f"indexed/{index_path}"
+        assert backup.read_table_checksum(prefix=index_prefix) == index_checksum
         for name in paths:
             assert backup.read_table_checksum(prefix=name) == checksums[name]
             restored = f"{ydb_root}/restored_{name}"
-            index_mode = (
-                ydb_import_pb2.ImportFromS3Settings.INDEX_POPULATION_MODE_IMPORT if name == "indexed" else None
-            )
-            backup.restore(restored, prefix=name, index_population_mode=index_mode)
+            backup.restore(restored, prefix=name, index_population_mode=index_mode if name == "indexed" else None)
             assert table_rows(pool, restored) == expected[name]
             if name == "indexed":
                 rows = query_rows(pool, f"SELECT key, value FROM `{restored}` VIEW value_index ORDER BY key;")
                 assert [(row.key, row.value) for row in rows] == expected[name]
+                assert table_checksum(pool, f"{restored}/{index_path}") == index_checksum
+
+        def write_index_file_with_checksum(name, content):
+            backup.write(name, content, prefix=index_prefix)
+            file_checksum = hashlib.sha256(content).hexdigest()
+            backup.write(f"{name}.sha256", f"{file_checksum} {name}".encode(), prefix=index_prefix)
+
+        # Keep the file checksum valid so only the backing table digest comparison fails.
+        filename = "table_checksum.json"
+        wrong_digest = json.dumps({**index_checksum, "count": str(int(index_checksum["count"]) + 1)}).encode()
+        write_index_file_with_checksum(filename, wrong_digest)
+        mismatch = f"{ydb_root}/index_checksum_mismatch"
+        backup.restore(
+            mismatch,
+            prefix="indexed",
+            index_population_mode=index_mode,
+            expected=CANCELLED,
+            issue=f"{mismatch}/{index_path}: table checksum mismatch",
+        )
+        skipped = f"{ydb_root}/index_checksum_skipped"
+        backup.restore(skipped, prefix="indexed", index_population_mode=index_mode, skip=True)
+        assert table_checksum(pool, f"{skipped}/{index_path}") == index_checksum
+
+        metadata_file = "metadata.json"
+        backup.write(metadata_file, b'{"version": 0}', prefix=index_prefix)
+        result = backup.restore(
+            f"{ydb_root}/index_metadata_checksum_mismatch",
+            prefix="indexed",
+            index_population_mode=index_mode,
+            expected=CANCELLED,
+            issue="Checksum mismatch for",
+        )
+        assert f"{index_prefix}/{metadata_file}" in str(result.issues)
+
+        if storage == "s3":
+            backup.s3.delete_object(Bucket=backup.bucket, Key=f"{index_prefix}/{metadata_file}")
+        else:
+            (backup.directory / index_prefix / metadata_file).unlink()
+        for mode, suffix in ((index_mode, ""), (auto_mode, "_auto")):
+            backup.restore(
+                f"{ydb_root}/missing_index_metadata{suffix}",
+                prefix="indexed",
+                index_population_mode=mode,
+                expected=CANCELLED,
+                issue=f"{index_prefix}/{metadata_file}",
+            )
+
+        scheme_file = "scheme.pb"
+        scheme = text_format.Parse(
+            backup.read(scheme_file, prefix=index_prefix).decode(), ydb_table_pb2.CreateTableRequest()
+        )
+        primary_key = list(scheme.primary_key)
+        assert len(primary_key) > 1
+        for suffix, altered_key in (("reordered", primary_key[::-1]), ("shortened", primary_key[:-1])):
+            scheme.primary_key[:] = altered_key
+            write_index_file_with_checksum(scheme_file, text_format.MessageToString(scheme).encode())
+            rebuilt = f"{ydb_root}/index_rebuilt_{suffix}"
+            operation = backup.restore(rebuilt, prefix="indexed", index_population_mode=auto_mode)
+            assert any("it will be built from the table data" in issue.message for issue in operation.issues)
+            assert table_rows(pool, rebuilt) == expected["indexed"]
+            assert table_checksum(pool, f"{rebuilt}/{index_path}") == index_checksum
 
 
 def test_row_and_column_tables(ydb_cluster, ydb_endpoint, ydb_root, ydb_client, tmp_path):

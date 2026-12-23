@@ -539,4 +539,6 @@ enum ETxTypes {
     TXTYPE_SYNC_SCHEME_ON_FOLLOWER = 90                   [(TxTypeOpts) = {Name: "TxSyncSchemeOnFollower"}];
     TXTYPE_DATABASE_FREEZE = 91                           [(TxTypeOpts) = {Name: "TxDatabaseFreeze"}];
     TXTYPE_PUBLISH_CHECKSUM_RESULT = 92                   [(TxTypeOpts) = {Name: "TxPublishChecksumResult"}];
+    TXTYPE_READ_LOCK_CHANGE_RECORDS_PAGE = 93             [(TxTypeOpts) = {Name: "TxReadLockChangeRecordsPage"}];
+    TXTYPE_SAVE_LOCK_CHANGE_RECORDS_PAGE = 94             [(TxTypeOpts) = {Name: "TxSaveLockChangeRecordsPage"}];
 }

@@ -20,7 +20,7 @@ namespace NKikimr {
 
         void Bootstrap(TActorId parentId) {
             ParentId = parentId;
-            Send(SkeletonId, new TEvReplInvoke(std::bind(&TThis::ProcessBlobs, std::placeholders::_1, std::placeholders::_2,
+            Send(SkeletonId, NActors::NewEvent<TEvReplInvoke>(std::bind(&TThis::ProcessBlobs, std::placeholders::_1, std::placeholders::_2,
                 Ev->Sender, Ev->Cookie, Ev->Get()->SubRequestId, SelfId(), Ev->Get()->Request.GetParams(), VDiskId,
                 Topology)));
             Become(&TThis::StateFunc);
@@ -80,12 +80,12 @@ namespace NKikimr {
 
         static void Reply(TActorId sender, ui64 cookie, int subRequestId, TActorIdentity selfId, const TString& answer,
                 NMon::TEvHttpInfoRes::EContentType contentType = NMon::TEvHttpInfoRes::Html) {
-            selfId.Send(sender, new NMon::TEvHttpInfoRes(answer, subRequestId, contentType), 0, cookie);
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, selfId, {}, nullptr, 0));
+            selfId.Send(sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(answer, subRequestId, contentType), 0, cookie);
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, selfId, {}, nullptr, 0));
         }
 
         void PassAway() override {
-            Send(ParentId, new TEvents::TEvGone);
+            Send(ParentId, NActors::NewEvent<TEvents::TEvGone>());
             TActorBootstrapped::PassAway();
         }
 

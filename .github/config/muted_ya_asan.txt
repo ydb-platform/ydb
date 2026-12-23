@@ -37,6 +37,7 @@ ydb/core/health_check/ut unittest.[*/*] chunk
 ydb/core/kqp/executer_actor/ut KqpExecuter.OversizedTaskReturnsLimitExceeded
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery06
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery07
+ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery08
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery09
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery10
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery11
@@ -127,6 +128,7 @@ ydb/core/kqp/ut/service KqpKillSession.GenericPermissionsCanKillForeignSession-g
 ydb/core/kqp/ut/service KqpKillSession.ParameterMustBeNonNullUtf8
 ydb/core/kqp/ut/service KqpQueryService.CreateAndDropTopic
 ydb/core/kqp/ut/service KqpQueryService.CreateTempTableDisabled
+ydb/core/kqp/ut/service KqpQueryService.ReturnAndCloseSameTime
 ydb/core/kqp/ut/service unittest.[*/*] chunk
 ydb/core/kqp/ut/tli KqpTli.BasicDataQuery
 ydb/core/kqp/ut/tli unittest.[*/*] chunk
@@ -153,6 +155,7 @@ ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationSnapshotRW
 ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationStaleRO
 ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationStrictSerializableRW
 ydb/core/kqp/ut/tx KqpTx.StrictSerializable_OlapTable_CommitTimestamp
+ydb/core/kqp/ut/tx KqpTxCommitTimestampCdc.StrictSerializable_TopicWrite_CommitTimestamp
 ydb/core/kqp/ut/tx KqpUnsafeTruncate.AclMatchesDelete+UseQueryService+HasDescribeSchema
 ydb/core/kqp/ut/tx KqpUnsafeTruncate.AclMatchesDelete+UseQueryService-HasDescribeSchema
 ydb/core/kqp/ut/tx KqpUnsafeTruncate.AclReaderCannotTruncate+UseQueryService
@@ -349,6 +352,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.TopicSchemaRe
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.UndescribedTopicKeepsItsIssue
 ydb/core/tx/replication/controller/ut_schema_sync unittest.[*/*] chunk
 ydb/core/tx/schemeshard/ut_generated_columns TSchemeShardGeneratedColumnsTest.AlterAddVirtualColumnOnTtlDependency-DisableTtl-true
+ydb/core/tx/schemeshard/ut_generated_columns TSchemeShardGeneratedColumnsTest.AlterCannotAddStoredGeneratedColumnWithoutBackfill
 ydb/core/tx/schemeshard/ut_generated_columns TSchemeShardGeneratedColumnsTest.AlterDependencyNotNullAllowedAfterDropGenerated
 ydb/core/tx/schemeshard/ut_generated_columns TSchemeShardGeneratedColumnsTest.VirtualGeneratedColumnFeatureFlags-1-0-0-0
 ydb/core/tx/schemeshard/ut_generated_columns unittest.sole chunk

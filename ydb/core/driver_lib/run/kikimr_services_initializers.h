@@ -72,7 +72,6 @@ public:
 
 class TBSNodeWardenInitializer : public IKikimrServicesInitializer {
     const std::optional<TBridgeFailoverOnStartup> BridgeFailoverOnStartup;
-    const std::shared_ptr<const NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot::TReplaceStorageConfig> ReplaceConfigOnStartup;
 
 public:
     TBSNodeWardenInitializer(const TKikimrRunConfig& runConfig);

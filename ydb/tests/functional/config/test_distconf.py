@@ -19,7 +19,6 @@ from ydb.tests.library.common.wait_for import retry_assertions, wait_for
 import ydb.tests.library.common.cms as cms
 from ydb.tests.library.clients.kikimr_http_client import SwaggerClient
 from ydb.tests.library.clients.kikimr_dynconfig_client import DynConfigClient
-from ydb.tests.library.harness import daemon
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.kv.helpers import create_kv_tablets_and_wait_for_start
@@ -58,7 +57,7 @@ class DistConfKiKiMRTest(object):
     console_node = 3
 
     @classmethod
-    def _setup_cluster(cls):
+    def _setup_cluster(cls, *, pin_bsc_to_console=False):
         if cls.nodes_count == 0:
             cls.nodes_count = 8 if cls.erasure == Erasure.BLOCK_4_2 else 9
         log_configs = {
@@ -77,6 +76,10 @@ class DistConfKiKiMRTest(object):
                 }
             ],
         }
+        if pin_bsc_to_console:
+            system_tablets["flat_bs_controller"] = [
+                {"info": {"tablet_id": 72057594037932033}, "node": [cls.console_node]}
+            ]
         cls.configurator = KikimrConfigGenerator(
             cls.erasure,
             nodes=cls.nodes_count,
@@ -151,8 +154,8 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
         pass
 
     @pytest.fixture(autouse=True, scope="function")
-    def setup(self):
-        type(self)._setup_cluster()
+    def setup(self, request):
+        type(self)._setup_cluster(**getattr(request, "param", {}))
         yield
         type(self)._teardown_cluster()
 
@@ -718,44 +721,167 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
         )
         return current, follower
 
-    def test_voting_force_replace_on_startup(self, tmp_path):
+    @staticmethod
+    def _disabled_distconf_variants(current):
+        for override, reason in [
+            ({"feature_flags": {"force_distconf_disable": True}}, b"force_distconf_disable"),
+            ({"self_management_config": {"enabled": False}}, b"requires Distconf voting"),
+            ({"self_management_config": {"enabled": True, "enable_distconf_commit_barrier": False}}, b"requires Distconf voting"),
+        ]:
+            selector = {"description": "static nodes", "selector": {"node_kind": "static"}, "config": override}
+            yield yaml.safe_dump({**current, "selector_config": [selector]}), reason
+
+    def _force_replace_cmd(self, node, path):
+        return [self.configurator.get_ydb_cli_path(), "--no-discovery", "-e", f"grpc://{node.endpoint}", "-y",
+                "admin", "cluster", "config", "replace", "--force", "-f", str(path)]
+
+    @pytest.mark.parametrize("setup", [{"pin_bsc_to_console": True}], indirect=True, ids=["single-bootstrap-node"])
+    def test_voting_force_replace_without_bsc_and_console(self, tmp_path):
         nodes = list(self.cluster.nodes.values())
-        current, node = self._enable_voting(nodes)
-        meta = self._distconf_state(node)["configs"]["local_committed"]
-        request = tmp_path / "request.json"
-        current["config"]["self_management_config"]["automatic_state_storage_management"] = True
+        current, target = self._enable_voting(nodes)
+        old = self.cluster.nodes[self.console_node]
+        online = [n for n in nodes if n is not old]
+        tablets = current["config"]["system_tablets"]
+        moved = [tablets[name][0] for name in ("flat_bs_controller", "console")]
+        tablet_ids = {int(t["info"]["tablet_id"]) for t in moved}
+
+        def check_tablets(node):
+            try:
+                response = requests.get(f"http://{node.host}:{node.mon_port}/viewer/json/tabletinfo",
+                                        params={"node_id": ".", "enums": "true"}, timeout=5)
+                response.raise_for_status()
+                active = {int(t["TabletId"]) for t in response.json().get("TabletStateInfo", [])
+                          if t.get("State") == "Active" and not int(t.get("FollowerId", 0))}
+                assert tablet_ids <= active, (node.node_id, tablet_ids, active)
+            except (requests.RequestException, ValueError) as error:
+                raise AssertionError(str(error)) from error
+
+        retry_assertions(lambda: check_tablets(old), timeout_seconds=60)
+        old.force_stop()
+        before = self._wait_for_voting_config(current, online)
+        for tablet in moved:
+            assert tablet["node"] == [old.node_id], tablet
+            tablet["node"] = [target.node_id]
         bump_config_version(current)
-        request.write_text(json.dumps({
-            "YAML": yaml.safe_dump(current),
-            "ExpectedBase": {
-                "Generation": str(meta["generation"]),
-                "Fingerprint": base64.b64encode(bytes.fromhex(meta["fingerprint"])).decode(),
-            },
-        }))
-
-        node.stop()
-        node.update_command(node.command + [f"--replace-config-on-startup={request}"])
-        daemon.Daemon.start(node)
-        updated = self._wait_for_voting_config(current, nodes)
-        assert updated["generation"] == meta["generation"] + 1
-
         config = tmp_path / "config.yaml"
-        current["config"]["self_management_config"]["automatic_state_storage_management"] = False
-        bump_config_version(current)
+        cli = self._force_replace_cmd(target, config)
+        for invalid, reason in self._disabled_distconf_variants(current):
+            config.write_text(invalid)
+            for args in (["--dry-run"], []):
+                denied = yatest.common.execute(cli + args, check_exit_code=False, timeout=60)
+                assert denied.exit_code != 0 and reason in denied.std_err, denied.std_err
+
         config.write_text(yaml.safe_dump(current))
-        cli = [self.configurator.get_ydb_cli_path(), "-e", f"grpc://localhost:{node.port}", "-y",
-               "admin", "cluster", "config", "replace", "--force", "-f", str(config)]
-        yatest.common.execute(cli + ["--dry-run"])
-        assert self._distconf_state(node)["configs"]["local_committed"] == updated
-        yatest.common.execute(cli)
-        latest = self._wait_for_voting_config(current, nodes)
-        assert latest["generation"] == updated["generation"] + 1
+        yatest.common.execute(cli + ["--dry-run"], timeout=60)
+        assert self._distconf_state(target)["configs"]["local_committed"] == before
+        yatest.common.execute(cli, timeout=60)
+        latest = self._wait_for_voting_config(current, online)
+        assert latest["generation"] == before["generation"] + 1
+        for node in online:
+            assert node.read_node_config()["config"]["system_tablets"] == tablets, node.node_id
+
+        target.stop()
+        target.start()
+        self._wait_for_voting_config(current, online, latest)
+        retry_assertions(lambda: check_tablets(target), timeout_seconds=90)
+
         del current["config"]["self_management_config"]["enable_distconf_commit_barrier"]
         bump_config_version(current)
         config.write_text(yaml.safe_dump(current))
-        denied = yatest.common.execute(cli, check_exit_code=False)
+        denied = yatest.common.execute(cli, check_exit_code=False, timeout=60)
         assert denied.exit_code != 0 and b"regular Replace" in denied.std_err, denied.std_err
-        assert self._distconf_state(node)["configs"]["local_committed"] == latest
+        assert self._distconf_state(target)["configs"]["local_committed"] == latest
+
+    def test_voting_offline_recovery(self, tmp_path):
+        nodes = list(self.cluster.nodes.values())
+        paths = [self.swagger_client.pdisk_info(n.node_id)["PDiskStateInfo"][0]["Path"] for n in nodes]
+        current, target = self._enable_voting(nodes)
+        policy = current["config"]["self_management_config"]
+        console = self.cluster.nodes[self.console_node]
+        online = [n for n in nodes if n is not console]
+        console.force_stop()
+        self._wait_for_voting_config(current, online)
+        policy["automatic_state_storage_management"] = True
+        bump_config_version(current)
+        edited = tmp_path / "fixed.yaml"
+        edited.write_text(yaml.safe_dump(current))
+        yatest.common.execute(self._force_replace_cmd(target, edited), timeout=60)
+        old = self._wait_for_voting_config(current, online)
+        for node in online:
+            node.force_stop()
+
+        cli = [nodes[0].binary_path, "admin", "blobstorage", "disk", "metadata"]
+
+        def read(path):
+            return json.loads(yatest.common.execute([*cli, "read", path, "--json"]).std_out)
+
+        source = tmp_path / "source.json"
+        original = read(paths[0])
+        source.write_text(json.dumps(original))
+        new_gen = old["generation"] + 1
+        write = ["--from-json", str(source), "--committed-yaml", str(edited)]
+
+        def reject(*args, reason=None):
+            result = yatest.common.execute([*cli, "write", paths[0], *write, *args], check_exit_code=False)
+            assert result.exit_code != 0
+            if reason:
+                assert reason in result.std_err, result.std_err
+            assert read(paths[0]) == original
+
+        reject()
+        bump_config_version(current)
+        current["metadata"]["cluster"] = "foreign"
+        edited.write_text(yaml.safe_dump(current))
+        reject()
+        current["metadata"]["cluster"] = self.metadata_section["cluster"]
+        policy["enable_distconf_commit_barrier"] = False
+        edited.write_text(yaml.safe_dump(current))
+        reject()
+        policy["enable_distconf_commit_barrier"] = True
+        policy["automatic_state_storage_management"] = False
+        for invalid, reason in self._disabled_distconf_variants(current):
+            edited.write_text(invalid)
+            reject("--dry-run", reason=reason)
+            reject(reason=reason)
+        edited.write_text(yaml.safe_dump(current))
+        reject("--clear-proposed")
+        reject("--auto-prev")
+        changed = json.loads(source.read_text())
+        changed["CommittedStorageConfig"]["Generation"] = str(new_gen)
+        source.write_text(json.dumps(changed))
+        reject()
+        source.write_text(json.dumps(original))
+
+        previews = {yatest.common.execute([*cli, "write", p, *write, "--dry-run"]).std_out for p in paths}
+        assert len(previews) == 1
+        assert read(paths[0]) == original
+        for path in [*paths, paths[0]]:
+            yatest.common.execute([*cli, "write", path, *write])
+        restored = read(paths[0])["CommittedStorageConfig"]
+        assert int(restored["Generation"]) == new_gen
+        assert restored["PrevConfig"]["Fingerprint"] == original["CommittedStorageConfig"]["Fingerprint"]
+        assert restored["SelfManagementConfig"]["AutomaticStateStorageManagement"] is False
+        for path in paths:
+            record = read(path)
+            assert record["CommittedStorageConfig"] == restored
+            if path == paths[0]:
+                assert record.get("PromisedBallot") == original.get("PromisedBallot")
+            assert not {"ProposedStorageConfig", "AcceptedBallot", "CommitPendingFingerprint"}.intersection(record)
+
+        for node in nodes:
+            node.start()
+        assert self._wait_for_voting_config(current, nodes)["generation"] == new_gen
+        policy["automatic_state_storage_management"] = True
+        bump_config_version(current)
+        next_yaml = yaml.safe_dump(current)
+
+        def console_ready():
+            response = self.cluster.config_client.replace_config(next_yaml, dry_run=True)
+            assert response.operation.status == StatusIds.SUCCESS, response.operation
+
+        retry_assertions(console_ready, timeout_seconds=60)
+        assert self.cluster.config_client.replace_config(next_yaml).operation.status == StatusIds.SUCCESS
+        assert self._wait_for_voting_config(current, nodes)["generation"] == new_gen + 1
 
     def test_voting_rollback_with_offline_node(self):
         nodes = list(self.cluster.nodes.values())

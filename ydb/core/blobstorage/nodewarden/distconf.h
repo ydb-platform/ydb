@@ -1285,6 +1285,8 @@ namespace NKikimr::NStorage {
 
     std::optional<TString> ValidateConfig(const NKikimrBlobStorage::TStorageConfig& config);
 
+    void CheckDistconfRecoveryYaml(const TString& yaml);
+
     std::optional<TString> ValidateBridgeClusterState(const NKikimrBridge::TClusterState& state);
 
     std::optional<TString> DecomposeConfig(const TString& configComposite, TString *mainConfigYaml,

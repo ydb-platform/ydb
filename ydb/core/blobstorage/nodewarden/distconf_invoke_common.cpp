@@ -468,7 +468,6 @@ namespace NKikimr::NStorage {
                     case TQuery::kRollbackBridge:
                         return RollbackBridge(op.Command.GetRollbackBridge());
 
-                    case TQuery::kStartupReplace:
                     case TQuery::REQUEST_NOT_SET:
                         throw TExError() << "Request field not set";
 
@@ -1367,13 +1366,8 @@ namespace NKikimr::NStorage {
             // we have binding, so we have to forward this message to 'hop' node and return answer
             ForwardInvokeOnRoot(std::move(ev), Binding->NodeId);
         } else {
-            auto& record = ev->Get()->Record;
-            if (record.HasStartupReplace() && record.GetStartupReplace().HasExpectedBase()) {
-                auto request = std::move(*record.MutableStartupReplace());
-                *record.MutableReplaceStorageConfig() = std::move(request);
-            }
             Invoke(TInvokeExternalOperation{
-                .Command = std::move(record),
+                .Command = std::move(ev->Get()->Record),
                 .Sender = ev->Sender,
                 .SessionId = ev->InterconnectSession,
                 .Cookie = ev->Cookie,
@@ -1475,9 +1469,8 @@ namespace NKikimr::NStorage {
             ev->Release().Release(), IEventHandle::FlagSubscribeOnSession));
     }
 
-    bool TInvokeRequestHandlerActor::MatchesVotingBase(const TQuery::TReplaceStorageConfig& request) const {
-        return Self->SelfManagementEnabled && Self->StorageConfig && Self->UsesConfigBallot(*Self->StorageConfig)
-            && (!request.HasExpectedBase() || TStorageConfigMeta(request.GetExpectedBase()) == TStorageConfigMeta(*Self->StorageConfig));
+    bool TInvokeRequestHandlerActor::IsForcedReplace(const TQuery::TReplaceStorageConfig& request) const {
+        return request.GetForce() && Self->SelfManagementEnabled && Self->StorageConfig && Self->UsesConfigBallot(*Self->StorageConfig);
     }
 
     TDistributedConfigKeeper::TInvokeOperation::EKind TInvokeRequestHandlerActor::ClassifyForQueue() {
@@ -1485,10 +1478,7 @@ namespace NKikimr::NStorage {
         if (const auto* op = std::get_if<TInvokeExternalOperation>(&Query)) {
             if (op->Command.HasReplaceStorageConfig()) {
                 const auto& request = op->Command.GetReplaceStorageConfig();
-                if (request.GetForce() && !request.GetDryRun() && MatchesVotingBase(request)) {
-                    return EKind::ForcedReplace;
-                }
-                return EKind::ConfigUpdate;
+                return !request.GetDryRun() && IsForcedReplace(request) ? EKind::ForcedReplace : EKind::ConfigUpdate;
             }
             if (op->Command.HasChangeDataCenterState() && CanPrioritizeDataCenterChange(op->Command.GetChangeDataCenterState())) {
                 return EKind::DataCenterFailover;

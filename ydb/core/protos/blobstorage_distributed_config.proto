@@ -371,7 +371,6 @@ message TEvNodeConfigInvokeOnRoot {
         bool DryRun = 8;
         bool AllowUnknownFields = 9;
         bool Force = 10;
-        TStorageConfigMeta ExpectedBase = 11;
     }
 
     message TBootstrapCluster {
@@ -503,8 +502,6 @@ message TEvNodeConfigInvokeOnRoot {
         TQueryBridgeRollbackStatus QueryBridgeRollbackStatus = 32;
         TRollbackBridge RollbackBridge = 33;
         TChangeDataCenterState ChangeDataCenterState = 34;
-        // Older roots must reject requests that require ExpectedBase.
-        TReplaceStorageConfig StartupReplace = 35;
     }
 }
 

@@ -344,13 +344,7 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::ReplaceStorageConfig(const TQuery::TReplaceStorageConfig& request) {
-        if (request.HasExpectedBase() && !Self->Scepter) {
-            throw TExRace() << "No working root to check the expected voting configuration";
-        }
         RunCommonChecks();
-        if (request.HasExpectedBase() && !MatchesVotingBase(request)) {
-            throw TExError() << "The expected voting configuration is no longer current";
-        }
         if (ConfigAwaitingCommit && TStorageConfigMeta(*ConfigAwaitingCommit) != TStorageConfigMeta(*Self->StorageConfig)) {
             throw TExRace() << "Configuration changed while confirming the repeated Replace";
         }
@@ -381,6 +375,7 @@ namespace NKikimr::NStorage {
         }
 
         // start deriving a config from current one
+        const bool force = IsForcedReplace(request);
         TString state;
         NKikimrBlobStorage::TStorageConfig config(*Self->StorageConfig);
         bool pileListChanged = false;
@@ -415,8 +410,8 @@ namespace NKikimr::NStorage {
             state = "parsing final config";
             NKikimrConfig::TAppConfig appConfig;
             NYaml::Parse(main, NYaml::GetJsonToProtoConfig(request.GetAllowUnknownFields()), appConfig, true);
-            if (request.GetForce() && MatchesVotingBase(request) && appConfig.GetFeatureFlags().GetForceDistconfDisable()) {
-                throw TExError() << "Cannot disable distconf during a forced voting replacement";
+            if (force) {
+                CheckDistconfRecoveryYaml(NewYaml);
             }
             const auto& domains = appConfig.GetDomainsConfig();
             const bool compareDeclaredLayouts = Self->SelfManagementEnabled && (domains.StateStorageSize() ||
@@ -451,7 +446,7 @@ namespace NKikimr::NStorage {
         // make it proposed one
         ProposedStorageConfig = std::move(config);
 
-        if (request.GetForce() && MatchesVotingBase(request)) {
+        if (force) {
             if (!IsVotingConfig(ProposedStorageConfig)) {
                 throw TExError() << "Disable configuration voting with a regular Replace";
             }

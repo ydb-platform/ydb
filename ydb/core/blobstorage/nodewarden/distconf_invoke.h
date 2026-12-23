@@ -206,7 +206,7 @@ namespace NKikimr::NStorage {
         void HandleWakeup();
         void HandleWakeup(STFUNC_SIG);
         void ReplyToFetchStorageConfig(const std::optional<TString>& mainConfigYaml, bool transient);
-        bool MatchesVotingBase(const TQuery::TReplaceStorageConfig& request) const;
+        bool IsForcedReplace(const TQuery::TReplaceStorageConfig& request) const;
         void ReplaceStorageConfig(const TQuery::TReplaceStorageConfig& request);
         ui64 NextMainYamlVersion() const;
         void ValidateReplaceStorageConfig(ui64 expectedMainYamlVersion);

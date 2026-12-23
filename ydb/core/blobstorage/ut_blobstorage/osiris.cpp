@@ -885,6 +885,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
         ui32 replDone = 0;
         ui32 osirisWrites = 0;
         bool withholdQuorum = false;
+        ui32 snapshotRequests = 0;
         bool holdOsirisDone = false;
         bool holdReplDone = false;
         std::vector<std::unique_ptr<IEventHandle>> heldOsirisDone;
@@ -911,6 +912,10 @@ Y_UNIT_TEST_SUITE(Osiris) {
                     }
                     break;
                 }
+                case TEvBlobStorage::EvVSyncFull:
+                    snapshotRequests += event->Get<TEvBlobStorage::TEvVSyncFull>()->Record
+                        .GetSourceVDiskID().GetGroupGeneration() == originalGroup.GetGroupGeneration() + revision;
+                    break;
                 case TEvBlobStorage::EvVSyncResult: {
                     NKikimrBlobStorage::TEvVSyncResult& reply = event->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
                     if (reply.GetStatus() == NKikimrProto::OK || reply.GetStatus() == NKikimrProto::ALREADY) {
@@ -995,10 +1000,16 @@ Y_UNIT_TEST_SUITE(Osiris) {
         withholdQuorum = false;
         env.Sim(TDuration::Seconds(30));
         checkReplicationFlags(true);
+        // applyStates skips 100 generations. Equal endpoint layouts cannot prove
+        // that no intermediate generation changed the metadata quorum.
+        snapshotRequests = 0;
         withholdQuorum = true;
         applyStates();
-        checkReplicationFlags(true);
+        UNIT_ASSERT_GT(snapshotRequests, 0u);
+        checkReplicationFlags(false);
         withholdQuorum = false;
+        env.Sim(TDuration::Seconds(30));
+        checkReplicationFlags(true);
         UNIT_ASSERT_VALUES_EQUAL(osirisDone, 0);
         UNIT_ASSERT_VALUES_EQUAL(replDone, 0);
         states = {NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1,

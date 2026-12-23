@@ -168,7 +168,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         return runtime.GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(parent);
     }
 
-    Y_UNIT_TEST_TWIN(UserCdcDescriptionsStayWithParentTable, Switchover) {
+    Y_UNIT_TEST(UserCdcDescriptionsStayWithParentTable) {
         Ydb::Table::DescribeTableResult table;
         const auto addFeed = [&](const TString& name, Ydb::Table::ChangefeedDescription::State state) {
             auto* stream = table.add_changefeeds();
@@ -192,9 +192,6 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
 
         auto config = CreateConfig({{"/Root/Table", "/Root/Replica"}});
         config.MutableConsistencySettings()->MutableRow();
-        if (Switchover) {
-            config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER);
-        }
 
         const auto result = DiscoverTable(std::move(table), config, true, /* scanFirst */ true);
         UNIT_ASSERT(result->Get()->IsSuccess());

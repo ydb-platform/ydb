@@ -10,14 +10,9 @@
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/mind/hive/hive.h>
 
-<<<<<<< HEAD
-=======
-#include <util/generic/algorithm.h>
-
 #include <google/protobuf/io/coded_stream.h>
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 
->>>>>>> 13494e92681 (schemeshard, datashard: optimize copy-table proposal building (#55723))
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 // CopyTable ConfigureParts proposal building on plain-data TShardProposalInputs

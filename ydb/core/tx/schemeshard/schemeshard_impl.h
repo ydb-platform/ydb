@@ -1,12 +1,8 @@
 #pragma once
 
 #include "dedicated_pipe_pool.h"
-<<<<<<< HEAD
-=======
 #include "schemeshard_table_description.h"
 
-#include <ydb/core/persqueue/public/constants.h>
->>>>>>> 13494e92681 (schemeshard, datashard: optimize copy-table proposal building (#55723))
 #include "olap/manager/manager.h"
 #include "operation_queue_timer.h"
 #include "schemeshard.h"

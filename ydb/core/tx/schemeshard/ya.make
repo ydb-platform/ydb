@@ -19,13 +19,7 @@ RECURSE_FOR_TESTS(
     ut_consistent_copy_tables
     ut_continuous_backup
     ut_continuous_backup_reboots
-<<<<<<< HEAD
-=======
     ut_copy_table_bench
-    ut_database_freeze
-    ut_default_expr
-    ut_describe_table_bench
->>>>>>> 13494e92681 (schemeshard, datashard: optimize copy-table proposal building (#55723))
     ut_shred
     ut_shred_reboots
     ut_export

@@ -99,10 +99,6 @@ struct TDirectoryEntry {
     TMaybe<NKikimrSysView::ESysViewType> SysViewType;
 };
 
-<<<<<<< HEAD
-=======
-
->>>>>>> 13494e92681 (schemeshard, datashard: optimize copy-table proposal building (#55723))
 }   // anonymous namespace
 
 const TSchemeLimits TSchemeShard::DefaultLimits = {};
@@ -8402,8 +8398,6 @@ void TSchemeShard::FillSeqNo(NKikimrTxColumnShard::TSchemaTxBody& tx, TMessageSe
     tx.MutableSeqNo()->SetRound(seqNo.Round);
 }
 
-<<<<<<< HEAD
-=======
 // The owning index is the source of truth for posting-table settings and the
 // embedding column. Use the assigned table column id, including during creation.
 void FillHnswPostingTableDescription(
@@ -8472,7 +8466,6 @@ void FillHnswPostingTableDescription(
     }
 }
 
->>>>>>> 13494e92681 (schemeshard, datashard: optimize copy-table proposal building (#55723))
 TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, TMessageSeqNo seqNo) const {
     Y_VERIFY_S(Tables.contains(pathId), "Unknown table " << pathId);
     Y_VERIFY_S(PathsById.contains(pathId), "Unknown path " << pathId);
@@ -8613,66 +8606,10 @@ std::optional<TTempDirInfo> TSchemeShard::ResolveTempDirInfo(const TPathId& path
 }
 
 // Fills CreateTable transaction for datashard with the specified range
-<<<<<<< HEAD
-void TSchemeShard::FillTableDescriptionForShardIdx(
-        TPathId tableId, TShardIdx shardIdx, NKikimrSchemeOp::TTableDescription* tableDescr,
-        TString rangeBegin, TString rangeEnd,
-        bool rangeBeginInclusive, bool rangeEndInclusive, bool newTable)
-{
-    Y_VERIFY_S(Tables.contains(tableId), "Unknown table id " << tableId);
-    const TTableInfo::TPtr tinfo = Tables.at(tableId);
-    TPathElement::TPtr pinfo = *PathsById.FindPtr(tableId);
-
-    TVector<ui32> keyColumnIds = tinfo->FillDescriptionCache(pinfo);
-    if (!tinfo->TableDescription.HasPath()) {
-        tinfo->TableDescription.SetPath(PathToString(pinfo));
-    }
-    tableDescr->CopyFrom(tinfo->TableDescription);
-
-    if (rangeBegin.empty()) {
-        // First partition starts with <NULL, NULL, ..., NULL> key
-        TVector<TCell> nullKey(keyColumnIds.size());
-        rangeBegin = TSerializedCellVec::Serialize(nullKey);
-    }
-
-    tableDescr->SetPartitionRangeBegin(std::move(rangeBegin));
-    tableDescr->SetPartitionRangeEnd(std::move(rangeEnd));
-    tableDescr->SetPartitionRangeBeginIsInclusive(rangeBeginInclusive);
-    tableDescr->SetPartitionRangeEndIsInclusive(rangeEndInclusive);
-
-    // Patch partition config for new-style shards
-    if (const auto* patch = tinfo->PerShardPartitionConfig.FindPtr(shardIdx)) {
-        ApplyPartitionConfigStoragePatch(
-            *tableDescr->MutablePartitionConfig(),
-            *patch);
-    }
-
-    if (tinfo->IsBackup) {
-        tableDescr->SetIsBackup(true);
-    }
-
-    if (tinfo->IsRestore) {
-        tableDescr->SetIsRestore(true);
-    }
-
-    if (tinfo->HasReplicationConfig()) {
-        tableDescr->MutableReplicationConfig()->CopyFrom(tinfo->ReplicationConfig());
-    }
-
-    if (tinfo->HasIncrementalBackupConfig()) {
-        tableDescr->MutableIncrementalBackupConfig()->CopyFrom(tinfo->IncrementalBackupConfig());
-    }
-
-    if (AppData()->DisableRichTableDescriptionForTest) {
-        return;
-    }
-
-=======
 void TSchemeShard::FillChildrenDescriptionTemplate(
     TPathId tableId, const TPathElement::TPtr& pinfo, bool newTable,
     NKikimrSchemeOp::TTableDescription* children
 ) {
->>>>>>> 13494e92681 (schemeshard, datashard: optimize copy-table proposal building (#55723))
     // Fill indexes & cdc streams (if any)
     for (const auto& child : pinfo->GetChildren()) {
         const auto& childName = child.first;

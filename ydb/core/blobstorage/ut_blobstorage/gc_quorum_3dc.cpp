@@ -213,7 +213,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         TFeatureFlags flags;
         flags.SetEnableVDiskGroupConfigPersistence(true);
         TEnvironmentSetup env({.NodeCount = 9, .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
-            .FeatureFlags = flags});
+            .FeatureFlags = flags, .TrackSharedQuotaInPDiskMock = true});
         auto& runtime = env.Runtime;
         env.CreateBoxAndPool(1, 1);
         env.Sim(TDuration::Seconds(30));

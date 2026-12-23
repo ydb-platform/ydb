@@ -327,6 +327,17 @@ struct TPerDbgState {
     std::array<ui32, kBufferStateCount> StateCount = {};        // # of LSNs in each state
 
     TPerDbgCounters Counters;
+
+    void UpdatePbFreeSpace(ui32 k, double freeSpace) {
+        // The write coordinator reports -1 when delivery fails without a measurement.
+        if (!(freeSpace >= 0.0 && freeSpace <= 1.0)) {
+            return;
+        }
+        LastFreeSpace[k] = freeSpace;
+        if (Counters.PerPeerEnabled && Counters.Peers[k].FreeSpacePct) {
+            Counters.Peers[k].FreeSpacePct->Set(static_cast<i64>(100.0 * (1.0 - freeSpace)));
+        }
+    }
 };
 
 struct TRootCounters {
@@ -3031,11 +3042,7 @@ void TNbsDbgLikeActor::HandleWritePbsResult(
             info.WriteConfirmed.set(k);
         }
         if (sub.GetResult().HasFreeSpace()) {
-            dbg.LastFreeSpace[k] = sub.GetResult().GetFreeSpace();
-            if (dbg.Counters.PerPeerEnabled && dbg.Counters.Peers[k].FreeSpacePct) {
-                dbg.Counters.Peers[k].FreeSpacePct->Set(
-                    static_cast<i64>(100.0 * (1.0 - sub.GetResult().GetFreeSpace())));
-            }
+            dbg.UpdatePbFreeSpace(k, sub.GetResult().GetFreeSpace());
         }
         if (!ok) {
             const auto& pbId = sub.GetPersistentBufferId();
@@ -3729,11 +3736,7 @@ void TNbsDbgLikeActor::HandleEraseResult(
     const std::vector<ui64>& lsns = batchInfo.Lsns;
 
     if (msg.HasFreeSpace()) {
-        dbg.LastFreeSpace[k] = msg.GetFreeSpace();
-        if (dbg.Counters.PerPeerEnabled && dbg.Counters.Peers[k].FreeSpacePct) {
-            dbg.Counters.Peers[k].FreeSpacePct->Set(
-                static_cast<i64>(100.0 * (1.0 - msg.GetFreeSpace())));
-        }
+        dbg.UpdatePbFreeSpace(k, msg.GetFreeSpace());
     }
     UpdateAvgPbFreeSpacePct(dbg);
 

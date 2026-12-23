@@ -437,7 +437,7 @@ bool TTablesManager::InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* i
         PrimaryIndex->RegisterTableToLoad(i.first);
     }
 
-    using TTruncates = Schema::TableTruncates;
+    using TTruncates = Schema::TableTruncateMarkers;
     auto truncates = db.Table<TTruncates>().Select();
     if (!truncates.IsReady()) {
         return false;
@@ -834,7 +834,7 @@ void TTablesManager::TruncateTableOnExecute(
 
     MutablePrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>().MutableGranuleVerified(*pathId).AddTruncate(version);
     NIceDb::TNiceDb db(database);
-    Schema::SaveTableTruncate(db, *pathId, version);
+    Schema::SaveTableTruncateMarker(db, *pathId, version);
     DataStats->TruncateTableOnExecute(*pathId);
     NOlap::TDbWrapper wrapper(database, nullptr);
     DataStats->PersistEssentials(wrapper);

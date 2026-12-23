@@ -233,7 +233,7 @@ public:
             bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
                 NIceDb::TNiceDb db(txc.DB);
                 for (const auto& snapshot : Snapshots) {
-                    Schema::SaveTableTruncate(db, PathId, snapshot);
+                    Schema::SaveTableTruncateMarker(db, PathId, snapshot);
                 }
                 return true;
             }
@@ -267,7 +267,7 @@ public:
         const auto finished = Controller->GetCleaningFinishedCounter().Val();
         const auto cleanup = Runtime.RunCall([&] {
             auto task = std::make_shared<TObservedCleanup>(tablet->GetStoragesManager());
-            task->SetTruncatesToDrop({ { Engine().GetTables().begin()->first, truncate } });
+            task->SetTruncateMarkersToDrop({ { Engine().GetTables().begin()->first, truncate } });
             task->SetMinSnapshotForNewReads(Snapshot);
             task->Start(*tablet);
             return task;
@@ -750,8 +750,8 @@ Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
         const auto& granule = *shard.Engine().GetTables().begin()->second;
         auto cleanup = std::static_pointer_cast<NOlap::TCleanupPortionsColumnEngineChanges>(events.front()->Get()->IndexChanges);
         UNIT_ASSERT(!cleanup->GetPortionsToDrop().empty());
-        UNIT_ASSERT_VALUES_EQUAL(cleanup->GetTruncatesToDrop().size(), 1);
-        UNIT_ASSERT(cleanup->GetTruncatesToDrop().front() == std::make_pair(granule.GetPathId(), earlier));
+        UNIT_ASSERT_VALUES_EQUAL(cleanup->GetTruncateMarkersToDrop().size(), 1);
+        UNIT_ASSERT(cleanup->GetTruncateMarkersToDrop().front() == std::make_pair(granule.GetPathId(), earlier));
         events.Stop().Unblock();
         shard.Runtime.WaitFor("portions erased", [&] {
             return granule.GetPortions().empty();
@@ -772,7 +772,7 @@ Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
             return shard.Engine().GetTables().empty();
         }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(
-            CountLocalDbTableRows(shard.Runtime, TTestTxConfig::TxTablet0, "TableTruncates",
+            CountLocalDbTableRows(shard.Runtime, TTestTxConfig::TxTablet0, "TableTruncateMarkers",
                 "'('('InternalPathId (Null) (Void)) '('PlanStep (Null) (Void)) '('TxId (Null) (Void)))", "'('InternalPathId)"), 0);
     }
 }

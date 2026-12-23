@@ -126,7 +126,7 @@ struct Schema: NIceDb::Schema {
         TxEvents = 18,
         TableInfoV1 = 19,
         CutHistoryRequests = 20,
-        TableTruncates = 21,
+        TableTruncateMarkers = 21,
     };
 
     struct CutHistoryRequests: Table<(ui32)ECommonTables::CutHistoryRequests> {
@@ -263,7 +263,7 @@ struct Schema: NIceDb::Schema {
             TableColumns<PathId, SchemeShardLocalPathId, DropStep, DropTxId, CopyStep, CopyTxId, IsReadOnly, LastCompletedBackupTransaction>;
     };
 
-    struct TableTruncates: Table<(ui32)ECommonTables::TableTruncates> {
+    struct TableTruncateMarkers: Table<(ui32)ECommonTables::TableTruncateMarkers> {
         struct InternalPathId: Column<1, NScheme::NTypeIds::Uint64> {};
 
         struct PlanStep: Column<2, NScheme::NTypeIds::Uint64> {};
@@ -819,7 +819,7 @@ struct Schema: NIceDb::Schema {
         IndexCounters, SmallBlobs, OneToOneEvictedBlobs, Operations, TierBlobsDraft, TierBlobsToDelete, TierBlobsToDeleteWT, IndexIndexes,
         SharedBlobIds, BorrowedBlobIds, SourceSessions, DestinationSessions, OperationTxIds, IndexPortions, BackgroundSessions, ShardingInfo,
         Normalizers, NormalizerEvents, InFlightSnapshots, TxDependencies, TxStates, TxEvents, IndexColumnsV1, IndexColumnsV2, TableInfoV1,
-        CutHistoryRequests, EssentialStats, TableTruncates>;
+        CutHistoryRequests, EssentialStats, TableTruncateMarkers>;
 
     //
 
@@ -1029,12 +1029,12 @@ struct Schema: NIceDb::Schema {
             .Update(NIceDb::TUpdate<TableInfoV1::IsReadOnly>(isReadOnly));
     }
 
-    static void SaveTableTruncate(NIceDb::TNiceDb& db, TInternalPathId pathId, const NOlap::TSnapshot& snapshot) {
-        db.Table<TableTruncates>().Key(pathId.GetRawValue(), snapshot.GetPlanStep(), snapshot.GetTxId()).Update();
+    static void SaveTableTruncateMarker(NIceDb::TNiceDb& db, TInternalPathId pathId, const NOlap::TSnapshot& snapshot) {
+        db.Table<TableTruncateMarkers>().Key(pathId.GetRawValue(), snapshot.GetPlanStep(), snapshot.GetTxId()).Update();
     }
 
-    static void EraseTableTruncate(NIceDb::TNiceDb& db, TInternalPathId pathId, const NOlap::TSnapshot& snapshot) {
-        db.Table<TableTruncates>().Key(pathId.GetRawValue(), snapshot.GetPlanStep(), snapshot.GetTxId()).Delete();
+    static void EraseTableTruncateMarker(NIceDb::TNiceDb& db, TInternalPathId pathId, const NOlap::TSnapshot& snapshot) {
+        db.Table<TableTruncateMarkers>().Key(pathId.GetRawValue(), snapshot.GetPlanStep(), snapshot.GetTxId()).Delete();
     }
 
     static void SaveTableVersionInfo(

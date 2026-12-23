@@ -11,8 +11,8 @@
 namespace NKikimr::NOlap {
 
 void TCleanupPortionsColumnEngineChanges::DoDebugString(TStringOutput& out) const {
-    if (!TruncatesToDrop.empty()) {
-        out << "drop " << TruncatesToDrop.size() << " truncates;";
+    if (!TruncateMarkersToDrop.empty()) {
+        out << "drop " << TruncateMarkersToDrop.size() << " truncate markers;";
     }
     if (ui32 dropped = PortionsToDrop.size()) {
         out << "drop " << dropped << " portions";
@@ -27,7 +27,7 @@ void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(NColumnShard::TC
         YDB_LOG_ENSURE(FetchedDataAccessors);
         PortionsToRemove.ApplyOnExecute(self, context, *FetchedDataAccessors);
     }
-    if (!self || (PortionsToDrop.empty() && TruncatesToDrop.empty())) {
+    if (!self || (PortionsToDrop.empty() && TruncateMarkersToDrop.empty())) {
         return;
     }
 
@@ -46,8 +46,8 @@ void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(NColumnShard::TC
     }
 
     NIceDb::TNiceDb db(*context.DB);
-    for (const auto& [pathId, snapshot] : TruncatesToDrop) {
-        NColumnShard::Schema::EraseTableTruncate(db, pathId, snapshot);
+    for (const auto& [pathId, snapshot] : TruncateMarkersToDrop) {
+        NColumnShard::Schema::EraseTableTruncateMarker(db, pathId, snapshot);
         context.EngineLogs.MutableGranuleVerified(pathId).EraseTruncate(snapshot);
     }
     if (self->LastCleanupSnapshot < MinSnapshotForNewReads) {

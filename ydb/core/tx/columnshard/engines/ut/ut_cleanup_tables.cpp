@@ -92,8 +92,8 @@ Y_UNIT_TEST_SUITE(TColumnEngineTruncateCleanup) {
     Y_UNIT_TEST(EmptyTableAtLastCompletedTx) {
         const auto changes = StartCleanupForEmptyTable(Truncate);
         UNIT_ASSERT(changes);
-        UNIT_ASSERT_VALUES_EQUAL(changes->GetTruncatesToDrop().size(), 1);
-        UNIT_ASSERT(changes->GetTruncatesToDrop().front() == std::make_pair(PathId, Truncate));
+        UNIT_ASSERT_VALUES_EQUAL(changes->GetTruncateMarkersToDrop().size(), 1);
+        UNIT_ASSERT(changes->GetTruncateMarkersToDrop().front() == std::make_pair(PathId, Truncate));
     }
 
     Y_UNIT_TEST(WaitsForTruncateComplete) {
@@ -125,8 +125,8 @@ Y_UNIT_TEST_SUITE(TColumnEngineTruncateCleanup) {
             return engine.StartCleanupPortions(NoReaders, later, {}, std::make_shared<NDataLocks::TManager>());
         });
         UNIT_ASSERT(changes);
-        UNIT_ASSERT_VALUES_EQUAL(changes->GetTruncatesToDrop().size(), 1);
-        UNIT_ASSERT(changes->GetTruncatesToDrop().front() == std::make_pair(PathId, later));
+        UNIT_ASSERT_VALUES_EQUAL(changes->GetTruncateMarkersToDrop().size(), 1);
+        UNIT_ASSERT(changes->GetTruncateMarkersToDrop().front() == std::make_pair(PathId, later));
     }
 
     Y_UNIT_TEST(LoadRemovesPortionThatAppearedAtTruncate) {
@@ -153,7 +153,7 @@ Y_UNIT_TEST_SUITE(TColumnEngineTruncateCleanup) {
             engine.AddPortionsLoadedInBatch(PathId, { portion }, TLoadedKeyRanges::BuildEverything());
             const auto changes = engine.StartCleanupPortions(NoReaders, Truncate, {}, std::make_shared<NDataLocks::TManager>());
             UNIT_ASSERT(changes);
-            return std::make_pair(changes->GetPortionsToDrop().size(), changes->GetTruncatesToDrop().size());
+            return std::make_pair(changes->GetPortionsToDrop().size(), changes->GetTruncateMarkersToDrop().size());
         });
         UNIT_ASSERT_VALUES_EQUAL(portions, 1);
         UNIT_ASSERT_VALUES_EQUAL(markers, 0);
@@ -184,7 +184,7 @@ Y_UNIT_TEST_SUITE(TColumnEngineTruncateCleanup) {
             engine.AddPortionsLoadedInBatch(PathId, { portion }, TLoadedKeyRanges::BuildEverything());
             const auto changes = engine.StartCleanupPortions(NoReaders, TSnapshot(10, 1001), {}, std::make_shared<NDataLocks::TManager>());
             UNIT_ASSERT(changes);
-            return std::make_pair(changes->GetPortionsToDrop().size(), changes->GetTruncatesToDrop().size());
+            return std::make_pair(changes->GetPortionsToDrop().size(), changes->GetTruncateMarkersToDrop().size());
         });
         UNIT_ASSERT_VALUES_EQUAL(markers, 1000);
         UNIT_ASSERT_VALUES_EQUAL(portions, 1);

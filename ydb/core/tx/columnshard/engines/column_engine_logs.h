@@ -301,7 +301,7 @@ private:
     bool Loaded = false;
 
 private:
-    std::vector<std::pair<TInternalPathId, TSnapshot>> CollectTruncatesForCleanup(
+    std::vector<std::pair<TInternalPathId, TSnapshot>> CollectTruncateMarkersForCleanup(
         const ISnapshotHolders& snapshotHolders, const TSnapshot& lastCompletedTx) const;
     bool ErasePortion(const TPortionInfo& portionInfo);
 

@@ -258,7 +258,7 @@ public:
     // Send a mock TEvSessionStatistic from a topic session actor to the RowDispatcher.
     // This simulates the topic session reporting current queue state for a given partition.
     void MockSessionStatistic(NActors::TActorId topicSessionId, const NYql::NPq::NProto::TDqPqTopicSource& source, NActors::TActorId readActorId,
-        ui32 partitionId, i64 queuedBytes)
+        ui32 partitionId, i64 queuedBytes, i64 queuedRows)
     {
         NFq::TTopicSessionStatistic stat;
         stat.SessionKey.ReadGroup = source.GetReadGroup();
@@ -273,18 +273,17 @@ public:
         clientStat.Generation = 1;
         clientStat.PartitionId = partitionId;
         clientStat.QueuedBytes = queuedBytes;
+        clientStat.QueuedRows = queuedRows;
         stat.Clients.push_back(clientStat);
 
         auto event = std::make_unique<NFq::TEvRowDispatcher::TEvSessionStatistic>(stat);
         Runtime.Send(new IEventHandle(RowDispatcher, topicSessionId, event.release()));
     }
 
-    // Grab the next TEvStatistics event delivered to the given read actor
-    // and return the QueuedBytes field from it.
-    ui64 ExpectStatisticsQueuedBytes(NActors::TActorId readActorId) {
+    NFq::NRowDispatcherProto::TEvStatistics ExpectStatistics(NActors::TActorId readActorId) {
         auto eventHolder = Runtime.GrabEdgeEvent<NFq::TEvRowDispatcher::TEvStatistics>(readActorId, TDuration::Seconds(5));
         UNIT_ASSERT(eventHolder.Get() != nullptr);
-        return eventHolder->Get()->Record.GetQueuedBytes();
+        return eventHolder->Get()->Record;
     }
 
     TActorSystemStub actorSystemStub;
@@ -702,24 +701,34 @@ Y_UNIT_TEST_SUITE(RowDispatcherTests) {
         ExpectStartSession(topicSession0);
         ExpectStartSession(topicSession1);
 
-        const i64 queuedBytes0 = 100;
-        const i64 queuedBytes1 = 50;
+        MockSessionStatistic(topicSession0, Source1, ReadActorId1, PartitionId0, 100, 10);
+        MockSessionStatistic(topicSession1, Source1, ReadActorId1, PartitionId1, 50, 5);
 
-        MockSessionStatistic(topicSession0, Source1, ReadActorId1, PartitionId0, queuedBytes0);
-        MockSessionStatistic(topicSession1, Source1, ReadActorId1, PartitionId1, queuedBytes1);
+        const auto first = ExpectStatistics(ReadActorId1);
+        UNIT_ASSERT_VALUES_EQUAL(first.PartitionSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(first.GetQueuedBytes(), 150);
+        UNIT_ASSERT_VALUES_EQUAL(first.GetQueuedRows(), 15);
 
-        Runtime.SimulateSleep(TDuration::Seconds(2));
-        ui64 firstQueuedBytes = ExpectStatisticsQueuedBytes(ReadActorId1);
-        UNIT_ASSERT_VALUES_EQUAL_C(
-            firstQueuedBytes, queuedBytes0 + queuedBytes1, "First statistics send: expected combined queued bytes from both partitions");
+        MockSessionStatistic(topicSession0, Source1, ReadActorId1, PartitionId0, 120, 12);
 
-        MockSessionStatistic(topicSession0, Source1, ReadActorId1, PartitionId0, queuedBytes0);
+        const auto second = ExpectStatistics(ReadActorId1);
+        UNIT_ASSERT_VALUES_EQUAL(second.PartitionSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(second.GetPartition(0).GetPartitionId(), PartitionId0);
+        UNIT_ASSERT_VALUES_EQUAL(second.GetQueuedBytes(), 170);
+        UNIT_ASSERT_VALUES_EQUAL(second.GetQueuedRows(), 17);
 
-        Runtime.SimulateSleep(TDuration::Seconds(2));
-        ui64 secondQueuedBytes = ExpectStatisticsQueuedBytes(ReadActorId1);
-        UNIT_ASSERT_VALUES_EQUAL_C(secondQueuedBytes, queuedBytes0 + queuedBytes1,
-            "Second statistics send: QueuedBytes from all partitions (including ones without "
-            "recent updates) must be included — QueuedBytes is a snapshot, not an increment");
+        const auto unchanged = ExpectStatistics(ReadActorId1);
+        UNIT_ASSERT_VALUES_EQUAL(unchanged.PartitionSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(unchanged.GetQueuedBytes(), 170);
+        UNIT_ASSERT_VALUES_EQUAL(unchanged.GetQueuedRows(), 17);
+
+        MockSessionStatistic(topicSession0, Source1, ReadActorId1, PartitionId0, 0, 0);
+
+        const auto emptied = ExpectStatistics(ReadActorId1);
+        UNIT_ASSERT_VALUES_EQUAL(emptied.PartitionSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(emptied.GetPartition(0).GetPartitionId(), PartitionId0);
+        UNIT_ASSERT_VALUES_EQUAL(emptied.GetQueuedBytes(), 50);
+        UNIT_ASSERT_VALUES_EQUAL(emptied.GetQueuedRows(), 5);
     }
 
     Y_UNIT_TEST_F(TwoSessionsFatalError, TFixture) {

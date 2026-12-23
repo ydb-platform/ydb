@@ -100,7 +100,7 @@ void CheckBloomValues(
     const auto array = arrow::MakeArrayFromScalar(*storedValue, 1).ValueOrDie();
     const auto chunk = BuildColumnChunkFromArray(*schema, ValueColumnId, array);
     const THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>> data = { { ValueColumnId, { chunk } } };
-    const auto index = schema->GetIndexInfo().GetIndexVerified(BloomIndexId);
+    const auto index = schema->GetIndexInfo().GetIndexVerified(BloomIndexId).GetObjectPtrVerifiedAs<NIndexes::TBloomIndexMeta>();
     const auto result = index->BuildIndexOptional(data, 1, schema->GetIndexInfo());
     UNIT_ASSERT(result);
     UNIT_ASSERT_VALUES_EQUAL(result->size(), 1);
@@ -281,6 +281,23 @@ Y_UNIT_TEST_SUITE(TBloomIndexCheck) {
         CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Int64), std::make_shared<arrow::Int64Scalar>(9007199254740993LL),
             {
                 { std::make_shared<arrow::DoubleScalar>(9007199254740992.0), true },
+            });
+    }
+
+    Y_UNIT_TEST(TimestampLiteralSkipsAbsentValue) {
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Timestamp),
+            std::make_shared<arrow::TimestampScalar>(1000000, arrow::timestamp(arrow::TimeUnit::MICRO)),
+            {
+                { std::make_shared<arrow::UInt64Scalar>(1000000), true },
+                { std::make_shared<arrow::UInt64Scalar>(2000000), false },
+            });
+    }
+
+    Y_UNIT_TEST(IntervalLiteralSkipsAbsentValue) {
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Interval), std::make_shared<arrow::Int64Scalar>(-1000000),
+            {
+                { std::make_shared<arrow::Int64Scalar>(-1000000), true },
+                { std::make_shared<arrow::Int64Scalar>(-2000000), false },
             });
     }
 }

@@ -51,7 +51,7 @@ bool IsByteHashedType(const std::shared_ptr<arrow::DataType>& type) {
     });
 }
 
-// Value with byyte representation corresponding to column type
+// Value with byte representation corresponding to column type
 std::shared_ptr<arrow::Scalar> GetHashableScalar(
     const std::shared_ptr<arrow::Scalar>& value, const std::shared_ptr<arrow::DataType>& columnType) {
     if (value->type->Equals(columnType) || (IsByteHashedType(value->type) && IsByteHashedType(columnType))) {
@@ -60,6 +60,10 @@ std::shared_ptr<arrow::Scalar> GetHashableScalar(
 
     const auto sourceType = value->type->id();
     const auto targetType = columnType->id();
+    // Timestamp literals are represented as UInt64 microseconds.
+    if (sourceType == arrow::Type::UINT64 && columnType->Equals(arrow::timestamp(arrow::TimeUnit::MICRO))) {
+        return value;
+    }
     if (!(arrow::is_integer(sourceType) || arrow::is_floating(sourceType)) ||
         !(arrow::is_integer(targetType) || arrow::is_floating(targetType))) {
         return nullptr;

@@ -3527,6 +3527,11 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
 
         checkSkipOnAbsentEqual(R"(
             --!syntax_v1
+            SELECT COUNT(*) FROM `/Root/bloomEqualTypesTable` WHERE ts_col = Timestamp("2024-01-04T00:00:00Z")
+        )", "ts_col");
+
+        checkSkipOnAbsentEqual(R"(
+            --!syntax_v1
             SELECT COUNT(*) FROM `/Root/bloomEqualTypesTable` WHERE message = "missing"
         )", "message");
 

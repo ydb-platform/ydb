@@ -44,7 +44,7 @@ class TPropertyJoinSolver {
         TDynBitMap Incident;
     };
 
-    struct TCut {
+    struct TJoinContext {
         TFrontier& Output;
         THints Hints;
         bool Root;
@@ -134,7 +134,7 @@ private:
         if (output.Plans.Empty()) {
             output.Incident = first.Incident | second.Incident;
         }
-        const TCut cut{output.Plans, GetHints(set), set == Root_, TJoinKeys(inputs), inputs.FilterSelectivity(Graph_)};
+        const TJoinContext cut{output.Plans, GetHints(set), set == Root_, TJoinKeys(inputs), inputs.FilterSelectivity()};
         const bool flip = !inputs.Forward || (inputs.Reverse && inputs.Edges.front()->IsReversed);
         const auto forward = inputs.Orient(flip);
         const auto reverse = inputs.Orient(!flip);
@@ -175,7 +175,7 @@ private:
     // A property can bind several rules, each with its own view of which
     // inputs are useful. Project the frontiers only after all rules are bound.
     template <class... TRules>
-    Y_FORCE_INLINE void TryAlgorithm(const TCut& cut, const TFrontier& left, const TFrontier& right,
+    Y_FORCE_INLINE void TryAlgorithm(const TJoinContext& cut, const TFrontier& left, const TFrontier& right,
                                      const TOrientation& inputs, EJoinAlgoType algo, bool forced, const TRules&... rules) {
         if constexpr (sizeof...(rules) < sizeof...(TProperties)) {
             std::get<sizeof...(rules)>(Properties_).Bind(inputs, algo, [&](const auto& rule) {
@@ -201,9 +201,9 @@ private:
     }
 
     template <class... TRules>
-    Y_FORCE_INLINE void Cost(const TCut& cut, const TEntry& lhs, const TEntry& rhs, const TEdge& edge,
-              const TJoinKeyList& leftKeys, const TJoinKeyList& rightKeys, EJoinAlgoType algo,
-              const TJoinActions& actions, const TRules&... rules) {
+    Y_FORCE_INLINE void Cost(const TJoinContext& cut, const TEntry& lhs, const TEntry& rhs, const TEdge& edge,
+                             const TJoinKeyList& leftKeys, const TJoinKeyList& rightKeys, EJoinAlgoType algo,
+                             const TJoinActions& actions, const TRules&... rules) {
         if constexpr (sizeof...(rules) != 0) {
             CheckTimeout();
         }

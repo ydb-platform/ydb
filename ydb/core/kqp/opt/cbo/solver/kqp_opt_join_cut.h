@@ -30,27 +30,27 @@ struct TJoinCut {
 
     const TNodeSet Left;
     const TNodeSet Right;
-    const TVector<TEdge>& All;
+    const TGraph& Graph;
     TStackVec<const TEdge*, 8> Edges;
     TVector<std::pair<TJoinColumn, TJoinColumn>> Filters;
     bool Forward = true;
     bool Reverse = true;
 
     TJoinCut(const TGraph& graph, const TNodeSet& left, const TNodeSet& right)
-        : Left(left), Right(right), All(graph.GetEdges())
+        : Left(left), Right(right), Graph(graph)
     {
-        for (const auto& edge : All) {
+        for (const auto& edge : Graph.GetEdges()) {
             const auto used = edge.Left | edge.Right;
             if (!edge.IsReversed && Overlaps(used, left) && Overlaps(used, right)) {
                 Add(edge);
             }
         }
-        Resolve(graph);
+        Resolve();
     }
 
     TJoinCut(const TGraph& graph, const TNodeSet& left, const TNodeSet& right,
              const TDynBitMap& lhs, const TDynBitMap& rhs)
-        : Left(left), Right(right), All(graph.GetEdges())
+        : Left(left), Right(right), Graph(graph)
     {
         // Iterate the intersection without allocating a temporary bitmap.
         constexpr size_t ChunkBits = std::numeric_limits<TDynBitMap::TChunk>::digits;
@@ -58,19 +58,19 @@ struct TJoinCut {
         for (size_t i = 0; i < count; ++i) {
             auto bits = lhs.GetChunks()[i] & rhs.GetChunks()[i];
             while (bits) {
-                Add(All[i * ChunkBits + std::countr_zero(bits)]);
+                Add(Graph.GetEdges()[i * ChunkBits + std::countr_zero(bits)]);
                 bits &= bits - 1;
             }
         }
-        Resolve(graph);
+        Resolve();
     }
 
-    std::optional<double> FilterSelectivity(const TGraph& graph) const {
+    std::optional<double> FilterSelectivity() const {
         if (Filters.empty()) {
             return std::nullopt;
         }
         auto stats = [&](const TJoinColumn& key) -> const TOptimizerStatistics& {
-            return graph.GetNodes()[graph.GetNodeId(key.RelName)].RelationOptimizerNode->Stats;
+            return Graph.GetNodes()[Graph.GetNodeId(key.RelName)].RelationOptimizerNode->Stats;
         };
         double selectivity = 1.;
         for (const auto& [left, right] : Filters) {
@@ -88,7 +88,7 @@ struct TJoinCut {
         size_t Size() const { return Cut.Edges.size(); }
         const TEdge& Edge(size_t i = 0) const {
             const auto& e = *Cut.Edges[i];
-            return Flipped ? Cut.All[e.ReversedEdgeId] : e;
+            return Flipped ? Cut.Graph.GetEdges()[e.ReversedEdgeId] : e;
         }
     };
 
@@ -101,7 +101,7 @@ private:
         }
         const TEdge* e = &edge;
         if (IsSubset(edge.Left, Right) && IsSubset(edge.Right, Left)) {
-            e = &All[edge.ReversedEdgeId];
+            e = &Graph.GetEdges()[edge.ReversedEdgeId];
         } else if (!IsSubset(edge.Left, Left) || !IsSubset(edge.Right, Right)) {
             AddFilter(edge);
             return;
@@ -114,7 +114,7 @@ private:
         }
     }
 
-    void Resolve(const TGraph& graph) {
+    void Resolve() {
         // Prefer a required operator over movable equalities and crosses.
         const TEdge* op = nullptr;
         for (auto* e : Edges) {
@@ -131,12 +131,23 @@ private:
                 if (e->JoinKind == op->JoinKind && e->LeftAny == op->LeftAny && e->RightAny == op->RightAny) {
                     return false;
                 }
-                AddFilter(e->IsReversed ? All[e->ReversedEdgeId] : *e);
+                AddFilter(e->IsReversed ? Graph.GetEdges()[e->ReversedEdgeId] : *e);
                 return true;
             };
             Edges.erase(std::remove_if(Edges.begin(), Edges.end(), residual), Edges.end());
         }
-        if (!Filters.empty() && !CanApplyFilters(*op, graph)) {
+        // An inner join already guarantees its ON equalities. On an outer
+        // join the same predicate can still reject null-extended rows.
+        if (!Filters.empty() && op->JoinKind == InnerJoin && !op->LeftAny && !op->RightAny) {
+            EraseIf(Filters, [&](const auto& filter) {
+                const auto& [a, b] = filter;
+                return AnyOf(Edges, [&](const TEdge* edge) {
+                    const auto keys = Zip(edge->LeftJoinKeys, edge->RightJoinKeys);
+                    return ContainsCondition(keys, a, b) || ContainsCondition(keys, b, a);
+                });
+            });
+        }
+        if (!Filters.empty() && !CanApplyFilters(*op)) {
             Forward = Reverse = false;
         }
     }
@@ -166,7 +177,7 @@ private:
         }
     }
 
-    bool CanApplyFilters(const TEdge& op, const TGraph& graph) const {
+    bool CanApplyFilters(const TEdge& op) const {
         // Semi and anti joins expose only one of their inputs.
         const bool left = op.JoinKind == LeftSemi || op.JoinKind == LeftOnly;
         const bool right = op.JoinKind == RightSemi || op.JoinKind == RightOnly;
@@ -174,7 +185,7 @@ private:
             const auto inputs = Orient(op.IsReversed);
             const auto& output = left ? inputs.Left() : inputs.Right();
             for (const auto& [a, b] : Filters) {
-                if (!output[graph.GetNodeId(a.RelName)] || !output[graph.GetNodeId(b.RelName)]) {
+                if (!output[Graph.GetNodeId(a.RelName)] || !output[Graph.GetNodeId(b.RelName)]) {
                     return false;
                 }
             }

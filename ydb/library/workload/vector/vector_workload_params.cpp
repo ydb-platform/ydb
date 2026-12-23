@@ -84,7 +84,7 @@ void TVectorWorkloadParams::ConfigureCommonOpts(NLastGetopt::TOpts& opts) {
 
 void TVectorWorkloadParams::ConfigureIndexOpts(NLastGetopt::TOpts& opts) {
     NVector::ConfigureVectorOpts(opts, &VectorOpts);
-    opts.AddLongOption("index-type", "Type of index. Possible values: 'None', 'KmeansTree', 'Hnsw'")
+    opts.AddLongOption("index-type", "Type of index. Possible values: 'None', 'KmeansTree', 'HNSW'")
         .DefaultValue(IndexType).StoreResult(&IndexType);
     opts.AddLongOption("distance", "Distance/similarity function. "
             "Possible values: 'inner_product', 'cosine', 'euclidean', 'manhattan'")
@@ -102,7 +102,7 @@ TString TVectorWorkloadParams::GetBuildIndexQuery() const {
         return {};
     }
 
-    const bool hnsw = AsciiEqualsIgnoreCase(IndexType, "Hnsw");
+    const bool hnsw = AsciiEqualsIgnoreCase(IndexType, "HNSW");
     const bool similarity = Distance == "inner_product" || Distance == "cosine_similarity";
     TStringBuilder query;
     query << "ALTER TABLE `" << GetFullTableName(TableOpts.Name.c_str()) << "`\n";

@@ -401,8 +401,15 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
         snapshot.BootUtc = TInstant::Seconds(1);
         const auto page = RenderPage(snapshot, TMonotonic::Seconds(100), TInstant::Seconds(100));
         UNIT_ASSERT_STRING_CONTAINS(page, "cluster&lt;script&gt;&amp;&quot;");
-        UNIT_ASSERT_STRING_CONTAINS(page, "PRIMARY");
-        UNIT_ASSERT_STRING_CONTAINS(page, "SYNCHRONIZED");
+        const auto pileState = [&](TStringBuf cardMarker) {
+            const auto begin = page.find(cardMarker);
+            UNIT_ASSERT_C(begin != TString::npos, cardMarker);
+            const auto end = page.find("</article>", begin);
+            UNIT_ASSERT_C(end != TString::npos, cardMarker);
+            return ElementText(TStringBuf(page).SubStr(begin, end - begin), "<span class=\"state-badge\">");
+        };
+        UNIT_ASSERT_VALUES_EQUAL(pileState("data-testid=\"pile-card\" data-pile-name=\"\""), "PRIMARY");
+        UNIT_ASSERT_VALUES_EQUAL(pileState("data-testid=\"pile-card\" data-pile-name=\"b\""), "SYNCHRONIZED");
         UNIT_ASSERT_STRING_CONTAINS(page, "9007199254740993");
         UNIT_ASSERT_STRING_CONTAINS(page, "UTC");
         UNIT_ASSERT_STRING_CONTAINS(page, "Empty pile name");

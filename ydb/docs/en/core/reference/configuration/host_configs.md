@@ -23,7 +23,7 @@ The `host_config_id` attribute specifies a numeric configuration ID. The `drive`
 - `path`: Path to the mounted block device, for example, `/dev/disk/by-partlabel/ydb_disk_ssd_01`
 - `type`: Type of the device's physical media: `ssd`, `nvme`, or `rot` (rotational - HDD)
 
-Additionally, an optional `disk_scope` attribute can be specified — a label for calculating fail domains for some reduced configurations, see [Configuring disk_scope](#disk-scope).
+Use the optional `disk_scope` attribute to [group disks into failure domains within a server](#disk-scope).
 
 ## Examples
 
@@ -63,57 +63,59 @@ host_configs:
 
 ## Configuring disk_scope {#disk-scope}
 
-`disk_scope` is an optional string attribute of a disk that defines a finer-grained failure zone within a single node. It is taken into account when calculating [fail domains](../../concepts/glossary.md#fail-domain) during the selection of disks for placing [VDisks](../../concepts/glossary.md#vdisk) of [storage groups](../../concepts/glossary.md#storage-group).
+`disk_scope` is a string label that groups disks on the same server into [failure domains](../../concepts/glossary.md#fail-domain). You can reuse labels on different servers. When placement uses these labels, each domain holds at most one [VDisk](../../concepts/glossary.md#vdisk) from a given [storage group](../../concepts/glossary.md#storage-group).
 
-A fail domain is determined by the physical location of a disk (data center, rack, server, physical device), so either no two VDisks of the same group can be placed on the same node (if the fail domain corresponds to a server or a server rack), or several VDisks of the same group can be placed on the same node on different disks (if the fail domain corresponds to an individual physical device). In the first case, it is impossible to create a configuration in `block-4-2` mode with fewer than 8 storage nodes, and in the second case the configuration might not stand the failure of a single node. To limit the number of VDisks of the same group placed on a single node, physical devices can be labeled with the `disk_scope` attribute, and fail domain calculation can be enabled at the `disk_scope` level. This makes it possible to build some fault-tolerant configurations in installations that have fewer servers than the number of fail domains required by the chosen [fault tolerance mode](../../concepts/topology.md).
+### Four-node block-4-2 example {#disk-scope-example}
 
-### Example {#disk-scope-example}
+The [four-node `block-4-2` configuration](../../concepts/topology.md#reduced) requires two failure domains per server. Using a separate domain for every disk could place more than two VDisks from the same group on a server with more than two disks. Losing that server would exceed the group's fault tolerance.
 
-A cluster of 4 servers with 4 disks on each server, in the `block-4-2` fault tolerance mode:
+The [`ydbd_slice` template](https://github.com/ydb-platform/ydb/blob/main/ydb/tools/ydbd_slice/baremetal/templates/block-4-2-4-nodes-fault-tolerant.yaml) uses `fail_domain_type: disk_scope` at the top level and in `domains[].storage_pool_kinds[]`. Older versions of `ydbd` reject this value in `config.yaml`. To support these versions, specify `geometry` explicitly for both the static group and the storage pools.
 
+- Set `geometry` in [`self_management_config`](self_management_config.md#parameters) for the [static group](../../concepts/glossary.md#static-group).
+- Set `geometry` in `storage_pool_types[].pool_config` for each [storage pool type](domains_config.md#domains-blob). Dynamic groups do not inherit the static group's placement settings.
 
-``` yaml
-host_configs:
-- host_config_id: 1
-  drive:
-  - path: /dev/disk/by-partlabel/ydb_disk_ssd_01
-    type: SSD
-    disk_scope: fail-domain-1
-  - path: /dev/disk/by-partlabel/ydb_disk_ssd_02
-    type: SSD
-    disk_scope: fail-domain-1
-  - path: /dev/disk/by-partlabel/ydb_disk_ssd_03
-    type: SSD
-    disk_scope: fail-domain-2
-  - path: /dev/disk/by-partlabel/ydb_disk_ssd_04
-    type: SSD
-    disk_scope: fail-domain-2
-```
+In the following [configuration V2](../../devops/configuration-management/configuration-v2/config-overview.md) fragment, the realm levels select the data center. Setting `domain_level_end` to `60` includes the server location and `disk_scope` in the failure domain and excludes the individual disk ID.
 
-
-To calculate fail domains at the `disk_scope` level for the static group and other storage groups, specify the corresponding fail domain type in the yaml config (top-level key):
-
-
-``` yaml
-fail_domain_type: disk_scope
-```
-
-
-And in the domain configuration:
-
+Each server has four SSDs split evenly between `fail-domain-1` and `fail-domain-2`. In [`hosts`](hosts.md), set `host_config_id: 1` for all four servers and give each server a distinct location.
 
 ```yaml
-domains:
-- domain_name: <domain name>
-  ...
-  storage_pool_kinds:
-  - kind: <type of physical devices used>
-    fail_domain_type: disk_scope
-    ...
+config:
+  erasure: block-4-2
+  default_disk_type: SSD
+  self_management_config:
+    enabled: true
+    geometry:
+      realm_level_begin: 10
+      realm_level_end: 20
+      domain_level_begin: 10
+      domain_level_end: 60
+  storage_pool_types:
+  - kind: ssd
+    pool_config:
+      box_id: 1
+      geometry:
+        realm_level_begin: 10
+        realm_level_end: 20
+        domain_level_begin: 10
+        domain_level_end: 60
+  host_configs:
+  - host_config_id: 1
+    drive:
+    - path: /dev/disk/by-partlabel/ydb_disk_ssd_01
+      type: SSD
+      disk_scope: fail-domain-1
+    - path: /dev/disk/by-partlabel/ydb_disk_ssd_02
+      type: SSD
+      disk_scope: fail-domain-1
+    - path: /dev/disk/by-partlabel/ydb_disk_ssd_03
+      type: SSD
+      disk_scope: fail-domain-2
+    - path: /dev/disk/by-partlabel/ydb_disk_ssd_04
+      type: SSD
+      disk_scope: fail-domain-2
 ```
 
-
-With this configuration, two VDisks of each storage group will be placed on each server, and the maximum tolerated failure in such a configuration is the failure of a single server.
+Each storage group spans eight failure domains, two per server. Losing one server makes two VDisks in each group unavailable, which is the limit for `block-4-2`.
 
 ## Kubernetes Features {#host-configs-k8s}
 

@@ -29,7 +29,7 @@ Fault-tolerant distributed storage operating modes require a significant amount 
 | `mirror-3-dc` *(3 nodes)*, survives failure of 1 node or 1 data center | 3 | 3 | Server | Data center | 3 | Not important |
 | `block-4-2`, survives failure of 2 racks | 1.5 | 8 ( [10 recommended](*recommended-node-count)) | Rack | Data center | 1 | 8 |
 | `block-4-2` *(simplified)*, survives failure of 1 rack | 1.5 | 10 | ½ rack | Data center | 1 | 5 |
-| `block-4-2` *(simplified fault-tolerant)*, survives failure of 1 node | 1.5 | 4 | Server | Data center | 1 | Not important |
+| `block-4-2` *(simplified fault-tolerant)*, survives failure of 1 node | 1.5 | 4 | Disks sharing a [`disk_scope`](../reference/configuration/host_configs.md#disk-scope) on one server | Data center | 1 | Not important |
 | `none`, no redundancy | 1 | 1 | Node | Node | 1 | 1 |
 
 {% note info %}
@@ -63,7 +63,7 @@ In cases where it is impossible to use the [recommended number](#cluster-config)
 There are 2 options for the minimum fault-tolerant configuration of the {{ ydb-short-name }} cluster:
 
 - A variant of the `mirror-3-dc` operating mode with 3 nodes, which requires only three servers with three disks each. In this configuration, each server acts as both a failure domain and a fault domain. Thus, the cluster can withstand the failure of only one server. Each server must be located in its own independent data center to ensure an adequate level of fault tolerance.
-- A variant of the `block-4-2` operating mode with 4 nodes, which requires 4 servers with 2 or more disks each. In this configuration, the disks of each server are divided into 2 failure domains using the [`disk_scope`](../reference/configuration/host_configs.md#disk-scope) attribute, resulting in a total of 8 failure domains required for the `block-4-2` mode to operate. Such a cluster remains operational if one server fails.
+- The four-node `block-4-2` configuration requires at least two disks per server. [Label the disks with `disk_scope` and configure placement](../reference/configuration/host_configs.md#disk-scope) to create two failure domains per server. This gives the cluster the eight required failure domains and allows it to survive the loss of one server.
 
 Clusters {{ ydb-short-name }}, configured using one of these approaches, can be used in production environments if they do not require enhanced fault tolerance guarantees.
 

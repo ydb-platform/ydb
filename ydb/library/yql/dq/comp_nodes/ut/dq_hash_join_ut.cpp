@@ -3165,7 +3165,7 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
     }
 
     Y_UNIT_TEST(TestAnyProbeReplayReleasesOtherPartitions) {
-        TDqSetup<false, true> setup;
+        TDqSetup<false, true> setup(GetDqNodeFactory(), {}, /*supportsSizedAllocators=*/true);
         setup.Alloc.Ref().ForcefullySetMemoryYellowZone(false);
         setup.Alloc.SetLimit(setup.Alloc.GetAllocated() + 30_MB);
         auto layout = NPackedTuple::TTupleLayout::Create({

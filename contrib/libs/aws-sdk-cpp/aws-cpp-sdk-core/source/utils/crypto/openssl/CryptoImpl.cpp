@@ -59,7 +59,7 @@ namespace Aws
 #define OPENSSL_VERSION_LESS_3_0 (OPENSSL_VERSION_NUMBER < 0x30000000L)
 
 #if !OPENSSL_VERSION_LESS_3_0
-#include <openssl/core_names.h>
+#error #include <openssl/core_names.h>
 #endif
 
 #if OPENSSL_VERSION_LESS_1_1

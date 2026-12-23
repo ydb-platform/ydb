@@ -11920,6 +11920,149 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     }
 
+    Y_UNIT_TEST(TestMonDiagnosticsBoundedTabletOrder) {
+        TMonDiagnosticsTest test(false);
+        TBlockEvents<NHive::TEvPrivate::TEvProcessBootQueue> blockBootQueue(test.Runtime);
+        test.Runtime.RunCall([&] {
+            test.Hive->GetBootQueue() = {};
+            auto& waitQueue = test.Hive->GetBootQueue().WaitQueue;
+            for (ui64 id : test.Tablets) {
+                auto& leader = *test.Hive->FindTablet(id);
+                leader.GetMutableResourceValues().Memory = (id - test.Tablets.front()) * (1ULL << 30);
+                auto& group = leader.AddFollowerGroup();
+                for (ui32 followerId : {10, 2}) {
+                    auto& follower = leader.AddFollower(group, followerId);
+                    follower.GetMutableResourceValues() = leader.GetResourceValues();
+                    waitQueue.emplace(follower, 0, 0);
+                }
+                waitQueue.emplace(leader, 0, 0);
+            }
+            // Preserve duplicate entries, and skip stale tablet/follower records.
+            const auto& leader = *test.Hive->FindTablet(test.Tablets.front());
+            waitQueue.emplace(leader, 0, 0);
+            NHive::TBootQueue::TBootQueueRecord missing(leader, 0, 0);
+            missing.TabletId = Max<ui64>();
+            waitQueue.push(missing);
+            missing.TabletId = leader.Id;
+            missing.FollowerId = 99;
+            waitQueue.push(missing);
+            return 0;
+        });
+        auto rows = [&](const TString& query) {
+            const TString html = test.Html("page=MemStateTablets" + query);
+            TVector<TString> result;
+            size_t pos = html.find("<tbody>");
+            UNIT_ASSERT(pos != TString::npos);
+            while ((pos = html.find("<tr>", pos)) != TString::npos) {
+                const size_t end = html.find("</tr>", pos);
+                UNIT_ASSERT(end != TString::npos);
+                result.push_back(html.substr(pos, end + 5 - pos));
+                pos = end + 5;
+            }
+            return result;
+        };
+        for (bool equalWeights : {false, true}) {
+            if (equalWeights) {
+                test.Runtime.RunCall([&] {
+                    for (ui64 id : test.Tablets) {
+                        auto& leader = *test.Hive->FindTablet(id);
+                        leader.GetMutableResourceValues() = {};
+                        for (auto& follower : leader.Followers) {
+                            follower.GetMutableResourceValues() = {};
+                        }
+                    }
+                    return 0;
+                });
+            }
+            for (TStringBuf sort : {"", "&sort=id", "&sort=weight"}) {
+                for (TStringBuf filter : {"", "&wait=1", "&bad=1", "&wait=1&bad=1"}) {
+                    const TString query = TStringBuilder() << sort << filter;
+                    const auto all = rows(query);
+                    UNIT_ASSERT_VALUES_EQUAL(all.size(), filter.Contains("wait") ? 10 : 9);
+                    if (equalWeights) {
+                        UNIT_ASSERT_VALUES_EQUAL(all, rows(TStringBuilder() << "&sort=id" << filter));
+                    }
+                    for (ui64 limit : TVector<ui64>{0, 1, 3, 9, 100, Max<ui64>()}) {
+                        auto expected = all;
+                        if (limit != 0 && limit < expected.size()) {
+                            expected.resize(limit);
+                        }
+                        UNIT_ASSERT_VALUES_EQUAL(rows(TStringBuilder() << query << "&max=" << limit), expected);
+                    }
+                }
+            }
+        }
+        test.Runtime.RunCall([&] {
+            test.Hive->GetBootQueue() = {};
+            return 0;
+        });
+        UNIT_ASSERT(rows("&wait=1&bad=1&sort=weight&max=1").empty());
+    }
+
+    Y_UNIT_TEST(TestMonDiagnosticsOnlyRefreshEligibleWeights) {
+        TMonDiagnosticsTest test(false);
+        TBlockEvents<NHive::TEvPrivate::TEvProcessBootQueue> blockBootQueue(test.Runtime);
+        constexpr double staleWeight = -123;
+        test.Runtime.RunCall([&] {
+            test.Hive->GetBootQueue() = {};
+            test.Hive->MakeNodes(1);
+            for (ui64 id : test.Tablets) {
+                auto& leader = *test.Hive->FindTablet(id);
+                leader.GetMutableResourceValues().Memory = 1ULL << 30;
+                leader.Weight = staleWeight;
+            }
+            return 0;
+        });
+        const TString first = test.Html("page=MemStateTablets&max=1");
+        UNIT_ASSERT_STRING_CONTAINS(first, TStringBuilder() << ">" << test.Tablets.front() << ".0</a>");
+        test.Runtime.RunCall([&] {
+            auto& selected = *test.Hive->FindTablet(test.Tablets.front());
+            UNIT_ASSERT(selected.Weight > 0);
+            UNIT_ASSERT_STRING_CONTAINS(first, TStringBuilder() << "<td>" << Sprintf("%.9f", selected.Weight) << "</td>");
+            UNIT_ASSERT_VALUES_EQUAL(test.Hive->FindTablet(test.Tablets[1])->Weight, staleWeight);
+            UNIT_ASSERT_VALUES_EQUAL(test.Hive->FindTablet(test.Tablets[2])->Weight, staleWeight);
+            selected.Weight = staleWeight;
+            selected.BecomeRunning(1, NHive::EHiveEventReason::StatusOk);
+            test.Hive->FindTablet(test.Tablets[1])->LockedToActor = test.Sender;
+            auto& external = *test.Hive->FindTablet(test.Tablets[2]);
+            external.BootMode = NKikimrHive::TABLET_BOOT_MODE_EXTERNAL;
+            auto& group = external.AddFollowerGroup();
+            for (ui32 followerId : {10, 2, 20}) {
+                auto& follower = external.AddFollower(group, followerId);
+                follower.GetMutableResourceValues().Memory = 1ULL << 30;
+                follower.Weight = staleWeight;
+                if (followerId != 2) {
+                    follower.BecomeRunning(1, NHive::EHiveEventReason::StatusOk);
+                }
+                if (followerId == 10) {
+                    for (ui64 i = 0; i < test.Hive->GetTabletRestartsMaxCount(); ++i) {
+                        follower.Statistics.AddRestartTimestamp(0);
+                    }
+                }
+                test.Hive->GetBootQueue().WaitQueue.emplace(follower, 0, 0);
+            }
+            return 0;
+        });
+        for (TStringBuf filter : {"", "&wait=1"}) {
+            const TString top = test.Html(TStringBuilder() << "page=MemStateTablets&bad=1&sort=weight&max=1" << filter);
+            UNIT_ASSERT_STRING_CONTAINS(top, TStringBuilder() << ">" << test.Tablets.back() << ".2</a>");
+            UNIT_ASSERT(!top.Contains(TStringBuilder() << ">" << test.Tablets.back() << ".10</a>"));
+            test.Runtime.RunCall([&] {
+                for (ui64 id : test.Tablets) {
+                    UNIT_ASSERT_VALUES_EQUAL(test.Hive->FindTablet(id)->Weight, staleWeight);
+                }
+                for (const auto& follower : test.Hive->FindTablet(test.Tablets.back())->Followers) {
+                    if (follower.Id == 20) {
+                        UNIT_ASSERT_VALUES_EQUAL(follower.Weight, staleWeight);
+                    } else {
+                        UNIT_ASSERT(follower.Weight > 0);
+                    }
+                }
+                return 0;
+            });
+        }
+    }
+
     Y_UNIT_TEST(TestMonDiagnosticsGroupsValidationAndActiveChannels) {
         TMonDiagnosticsTest test;
         for (TStringBuf name : {"tablet_id", "group_id"}) {

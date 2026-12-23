@@ -18,6 +18,7 @@
 
 #include <util/string/vector.h>
 
+#include <algorithm>
 #include <cmath>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::HIVE
@@ -452,9 +453,20 @@ public:
     }
 
     void RenderHTMLPage(IOutputStream &out) {
+        const bool sortByWeight = Sort == "weight";
         TVector<TTabletInfo*> tablets;
         auto addTablet = [&](TTabletInfo& tablet) {
-            tablet.UpdateWeight();
+            if (BadOnly) {
+                if (tablet.IsAlive() && !tablet.RestartsOften()) {
+                    return;
+                }
+                if (tablet.IsLeader() && (tablet.AsLeader().IsLockedToActor() || tablet.AsLeader().IsExternalBoot())) {
+                    return;
+                }
+            }
+            if (sortByWeight) {
+                tablet.UpdateWeight();
+            }
             tablets.push_back(&tablet);
         };
         if (WaitingOnly) {
@@ -473,12 +485,18 @@ public:
                 }
             }
         }
-        std::sort(tablets.begin(), tablets.end(), [&](const TTabletInfo* a, const TTabletInfo* b) {
-            if (Sort == "weight" && a->Weight != b->Weight) {
+        const auto compare = [&](const TTabletInfo* a, const TTabletInfo* b) {
+            if (sortByWeight && a->Weight != b->Weight) {
                 return a->Weight > b->Weight;
             }
             return a->GetFullTabletId() < b->GetFullTabletId();
-        });
+        };
+        if (MaxCount != 0 && MaxCount < tablets.size()) {
+            std::partial_sort(tablets.begin(), tablets.begin() + MaxCount, tablets.end(), compare);
+            tablets.resize(MaxCount);
+        } else {
+            std::sort(tablets.begin(), tablets.end(), compare);
+        }
 
         out << "<script>$('.container').css('width', 'auto');</script>";
         out << GetHivePagesLine(Self->TabletID(), Event.Get());
@@ -488,20 +506,10 @@ public:
             << "<th>AllowedMetrics</th><th class='sorter-false'></th></tr>";
         out << "</thead>";
         out << "<tbody>";
-        ui64 count = 0;
         for (TTabletInfo* tablet : tablets) {
             TTabletInfo& x = *tablet;
-            if (BadOnly) {
-                if (x.IsAlive() && !x.RestartsOften()) {
-                    continue;
-                }
-                if (x.IsLeader() && (x.AsLeader().IsLockedToActor() || x.AsLeader().IsExternalBoot())) {
-                    continue;
-                }
-            }
-            ++count;
-            if (MaxCount != 0 && count > MaxCount) {
-                break;
+            if (!sortByWeight) {
+                x.UpdateWeight();
             }
             TFullTabletId tabletId = x.GetFullTabletId();
             out << "<tr>";

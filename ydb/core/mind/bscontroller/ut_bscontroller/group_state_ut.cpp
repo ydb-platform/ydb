@@ -345,6 +345,19 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
             };
             const auto current = makeGroup(from, roles, 8);
             const auto restored = makeGroup(to, next, 9);
+            const auto disk = current.GetVDiskId(0);
+            TEvBlobStorage::TEvVStatusResult restarted(NKikimrProto::OK, disk, true, false, false, 1);
+            auto confirms = [&] {
+                return ConfirmsTransition(restarted.Record, disk, {from, roles}, {to, next});
+            };
+            UNIT_ASSERT(!confirms());
+            restarted.Record.SetReplicatedBeforeSoloRecovery(true);
+            UNIT_ASSERT_VALUES_EQUAL(confirms(), cancel);
+            restarted.Record.SetIsReadOnly(true);
+            UNIT_ASSERT(!confirms());
+            restarted.Record.SetIsReadOnly(false);
+            restarted.Record.MutableVDiskID()->SetGroupGeneration(7);
+            UNIT_ASSERT(!confirms());
             const auto* top = fixture.Info.Topology.get();
             using TDisks = TInfo::TGroupVDisks;
             const auto survivors = TDisks::CreateFromMask(top, (1u << count) - 1);

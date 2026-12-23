@@ -143,6 +143,101 @@ Y_UNIT_TEST(GroupConfigRejectsRollbackAndSubstitution) {
     UNIT_ASSERT(!CanStartWithGroupConfig(stored, next));
 }
 
+TVDiskGroupConfig MirrorConfig(ui32 generation, EMirror3dcGroupState state, ui64 guid = 123) {
+    TVDiskGroupConfig config;
+    config.SetIncarnationGuid(guid);
+    auto* group = config.MutableGroup();
+    group->SetGroupID(42);
+    group->SetGroupGeneration(generation);
+    group->SetErasureSpecies(TBlobStorageGroupType::ErasureMirror3dc);
+    group->SetMirror3dcState(state);
+    const auto roles = *GetMirror3dcRealmStates(state);
+    for (auto role : roles) {
+        group->AddRings()->SetState(role);
+    }
+    return config;
+}
+
+Y_UNIT_TEST(FirstSyncAfterRejoinSurvivesConfigCommitAndRestart) {
+    using G = NKikimrBlobStorage::TGroupState;
+    for (auto from : {G::DC_SOLO_RECOVERY_INV1, G::DC_SOLO_RECOVERY_INV2}) {
+        auto stored = MirrorConfig(11, from);
+        stored.SetMetadataGeneration(11);
+        stored.SetRequireTwoRealmSync(false);
+        auto next = MirrorConfig(12, G::DC_FAILURE_INV1);
+        PrepareMetadataSync(stored, next, 1, true);
+        UNIT_ASSERT(next.GetRequireTwoRealmSync());
+        UNIT_ASSERT(!CanConfirmLocalFinal(next));
+        UNIT_ASSERT_VALUES_EQUAL(next.GetMetadataGeneration(), 11);
+        auto restart = [&](const TVDiskGroupConfig& saved, ui64 guid = 123) {
+            auto current = MirrorConfig(12, G::DC_FAILURE_INV1, guid);
+            PrepareMetadataSync(saved, current, 1, false);
+            return current;
+        };
+        auto recovered = restart(next);
+        UNIT_ASSERT(recovered.GetRequireTwoRealmSync());
+        UNIT_ASSERT(!CanConfirmLocalFinal(recovered));
+        recovered.SetMetadataGeneration(12);
+        recovered.SetRequireTwoRealmSync(false);
+        UNIT_ASSERT(!restart(recovered).GetRequireTwoRealmSync());
+        UNIT_ASSERT(CanConfirmLocalFinal(restart(recovered)));
+        UNIT_ASSERT(restart(recovered, 456).GetRequireTwoRealmSync());
+        UNIT_ASSERT(!restart(recovered, 456).HasMetadataGeneration());
+        UNIT_ASSERT(!CanConfirmLocalFinal(restart(recovered, 456)));
+        // A pre-upgrade M12 could have been obtained from a single realm.
+        auto legacy = recovered;
+        legacy.ClearRequireTwoRealmSync();
+        UNIT_ASSERT(restart(legacy).GetRequireTwoRealmSync());
+        UNIT_ASSERT(!restart(legacy).HasMetadataGeneration());
+        UNIT_ASSERT(!CanConfirmLocalFinal(restart(legacy)));
+        recovered.SetMetadataGeneration(11);
+        UNIT_ASSERT(restart(recovered).GetRequireTwoRealmSync());
+        UNIT_ASSERT(!CanConfirmLocalFinal(restart(recovered)));
+        recovered.ClearMetadataGeneration();
+        UNIT_ASSERT(restart(recovered).GetRequireTwoRealmSync());
+        UNIT_ASSERT(!CanConfirmLocalFinal(restart(recovered)));
+        UNIT_ASSERT(restart({}).GetRequireTwoRealmSync());
+    }
+    auto first = MirrorConfig(11, G::DC_FAILURE);
+    auto next = MirrorConfig(12, G::DC_FAILURE_INV1);
+    PrepareMetadataSync(first, next, 0, true);
+    UNIT_ASSERT(!next.GetRequireTwoRealmSync());
+    auto gap = MirrorConfig(13, G::DC_FAILURE_INV1);
+    PrepareMetadataSync(first, gap, 0, true);
+    UNIT_ASSERT(gap.GetRequireTwoRealmSync());
+    next.SetMetadataGeneration(12);
+    auto pending = MirrorConfig(13, G::DC_FAILURE_INV2_PENDING);
+    PrepareMetadataSync(next, pending, 0, true);
+    UNIT_ASSERT(!pending.GetRequireTwoRealmSync());
+    UNIT_ASSERT(CanConfirmLocalFinal(pending));
+    auto active = MirrorConfig(14, G::DC_FAILURE_INV2);
+    PrepareMetadataSync(pending, active, 0, false);
+    UNIT_ASSERT(!CanConfirmLocalFinal(active));
+}
+
+Y_UNIT_TEST(SoloRecoveryRestartProofIsBoundToIncarnationAndRole) {
+    using G = NKikimrBlobStorage::TGroupState;
+    for (auto [pending, active] : {std::pair{G::DC_SOLO_RECOVERY_INV1_PENDING, G::DC_SOLO_RECOVERY_INV1},
+            std::pair{G::DC_SOLO_RECOVERY_INV2_PENDING, G::DC_SOLO_RECOVERY_INV2}}) {
+        auto before = MirrorConfig(10, pending, 123);
+        before.SetMetadataGeneration(10);
+        before.SetRequireTwoRealmSync(false);
+        auto prepare = [&](const TVDiskGroupConfig& stored, ui32 realm, bool replicated, ui64 guid = 123) {
+            auto config = MirrorConfig(11, active, guid);
+            PrepareMetadataSync(stored, config, realm, replicated);
+            return config;
+        };
+        const auto valid = prepare(before, 0, true);
+        UNIT_ASSERT(CanConfirmLocalFinal(valid));
+        UNIT_ASSERT(CanConfirmLocalFinal(prepare(valid, 0, false)));
+        UNIT_ASSERT(!CanConfirmLocalFinal(prepare(valid, 0, false, 456)));
+        UNIT_ASSERT(!CanConfirmLocalFinal(prepare(before, 0, false)));
+        UNIT_ASSERT(!CanConfirmLocalFinal(prepare(before, 1, true)));
+        before.SetMetadataGeneration(9);
+        UNIT_ASSERT(!CanConfirmLocalFinal(prepare(before, 0, true)));
+    }
+}
+
 Y_UNIT_TEST(GroupConfigSurvivesElectionCommit) {
     TMetadataActorFixture fixture(true);
     const auto sender = fixture.Runtime.AllocateEdgeActor();

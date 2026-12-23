@@ -1,9 +1,10 @@
 #include "target_cdc.h"
+#include "private_events.h"
 #include "stream_remover.h"
 
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <util/generic/algorithm.h>
 
@@ -160,11 +161,24 @@ bool TTargetCdcTopic::PrepareDirectDrop() {
     return true;
 }
 
-bool TTargetCdcTopic::FinishAbsentStream(const TActorContext& ctx) {
-    const auto* replication = GetReplication();
-    const bool stoppingForDone = replication->GetDesiredState() == TReplication::EState::Done
-        && Cdc->GetPhase() == TCdc::STOPPING;
-    if (replication->GetState() != TReplication::EState::Removing && !stoppingForDone) {
+bool TTargetCdcTopic::HandleCreateFailure(ECdcCreateFailure failure, const TActorContext& ctx) {
+    switch (failure) {
+    case ECdcCreateFailure::UnsupportedPartitions:
+        // The source consumer was registered before we knew both partition layouts.
+        if (GetStreamState() == EStreamState::Ready) {
+            SetStreamState(EStreamState::Removing);
+        }
+        break;
+    case ECdcCreateFailure::StreamAbsent: {
+        const auto* replication = GetReplication();
+        const bool stoppingForDone = replication->GetDesiredState() == TReplication::EState::Done
+            && Cdc->GetPhase() == TCdc::STOPPING;
+        if (replication->GetState() != TReplication::EState::Removing && !stoppingForDone) {
+            return false;
+        }
+        break;
+    }
+    case ECdcCreateFailure::Other:
         return false;
     }
 
@@ -267,15 +281,22 @@ const TTargetCdcTopic* TTargetCdcTopic::Cast(const TReplication::ITarget* target
         ? static_cast<const TTargetCdcTopic*>(target) : nullptr;
 }
 
-bool TTargetCdcTopic::IsUserStream(const NYdb::NTable::TChangefeedDescription& stream) {
-    Ydb::Table::ChangefeedDescription proto;
-    stream.SerializeTo(proto);
-    return IsUserStream(proto);
-}
-
 bool TTargetCdcTopic::IsUserStream(const Ydb::Table::ChangefeedDescription& stream) {
     return stream.format() != Ydb::Table::ChangefeedFormat::FORMAT_UNSPECIFIED
         && !stream.attributes().contains("__async_replication");
+}
+
+bool TTargetCdcTopic::CanMirror(const Ydb::Table::ChangefeedDescription& stream) {
+    using TFeed = Ydb::Table::ChangefeedDescription;
+    if (!EqualToOneOf(stream.state(), TFeed::STATE_ENABLED, TFeed::STATE_DISABLED, TFeed::STATE_INITIAL_SCAN)) {
+        return false;
+    }
+
+    if (!IsUserStream(stream) || stream.name().empty() || stream.name().find('/') != TString::npos) {
+        return false;
+    }
+
+    return !stream.schema_changes() && !stream.virtual_timestamps() && !stream.has_resolved_timestamps_interval();
 }
 
 }

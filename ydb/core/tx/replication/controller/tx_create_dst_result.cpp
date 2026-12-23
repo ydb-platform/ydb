@@ -67,6 +67,7 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        const auto streamState = target->GetStreamState();
         auto* cdc = TTargetCdcTopic::Cast(target);
         if (Ev->Get()->IsSuccess() && cdc) {
             if (dstState != TReplication::EDstState::Creating) {
@@ -127,7 +128,10 @@ public:
                 {"rid", rid},
                 {"tid", tid},
                 {"pathId", Ev->Get()->DstPathId});
-        } else if (cdc && Ev->Get()->ManagedStreamAbsent && cdc->FinishAbsentStream(ctx)) {
+        } else if (cdc && cdc->HandleCreateFailure(Ev->Get()->CdcFailure, ctx)) {
+            if (target->GetStreamState() != streamState) {
+                db.Table<Schema::SrcStreams>().Key(rid, tid).Update<Schema::SrcStreams::State>(target->GetStreamState());
+            }
             db.Table<Schema::Targets>().Key(rid, tid).Update(
                 NIceDb::TUpdate<Schema::Targets::CdcState>(cdc->GetCdc().SerializeAsString()));
         } else {

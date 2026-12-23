@@ -408,11 +408,43 @@ public:
         UNIT_ASSERT(!desc.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom());
     }
 
-    void DropAfterCdcCreationFailed(bool forceDone) {
+    void SkipIncompatiblePartitions() {
+        CheckTableReplicationWithoutChangefeed();
+        CheckSourceConsumers();
+        Scheme(Destination, "DROP ASYNC REPLICATION `/Root/replication`;");
+    }
+
+    void DropAfterTableRemoval() {
         const auto sourceFeedId = Source.GetPathId(SourceFeed);
-        CreateReplication(Destination, Source.GetEndpoint());
-        WaitForState(NKikimrReplication::TReplicationState::kError, "source feed has 2 partitions, destination table has 1");
-        DropWithAbsentStream(forceDone, sourceFeedId);
+        ReplicateInitialRow(DestinationFeed);
+        Pause(Destination);
+        WaitForState(NKikimrReplication::TReplicationState::kPaused);
+        Scheme(Destination, "DROP TABLE `/Root/replica`;");
+        DropAndCheckSource(sourceFeedId);
+    }
+
+    void DropWithFrozenSource() {
+        const auto sourceFeedId = Source.GetPathId(SourceFeed);
+        auto& app = Source.GetRuntime().GetAppData();
+        app.AdministrationAllowedSIDs = {"admin@builtin"};
+        ReplicateInitialRow(DestinationFeed);
+        app.FeatureFlags.SetEnableClientModifications(false);
+
+        NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(Source.GetEndpoint())
+            .SetDatabase("/Root").SetAuthToken("root@builtin"));
+        NYdb::NTopic::TTopicClient client(driver);
+        const auto denied = client.AlterTopic(SourceFeed,
+            NYdb::NTopic::TAlterTopicSettings().AppendDropConsumers(Consumer)).GetValueSync();
+        UNIT_ASSERT(!denied.IsSuccess());
+
+        const auto description = client.DescribeTopic(SourceFeed).GetValueSync();
+        UNIT_ASSERT_C(description.IsSuccess(), description.GetIssues().ToString());
+        const auto& mirror = description.GetTopicDescription().GetAttributes().at("_ydb_replication_consumer");
+        const auto mixed = client.AlterTopic(SourceFeed, NYdb::NTopic::TAlterTopicSettings()
+            .AppendDropConsumers(mirror).AppendDropConsumers(Consumer)).GetValueSync();
+        UNIT_ASSERT(!mixed.IsSuccess());
+
+        DropAndCheckSource(sourceFeedId);
     }
 
     void SwitchoverWithoutDestinationStream(bool forceDone) {
@@ -457,6 +489,10 @@ public:
         UNIT_ASSERT_VALUES_EQUAL(Destination.GetDescription("/Root/replication").GetSchemeStatus(),
             NKikimrScheme::StatusPathDoesNotExist);
         UNIT_ASSERT_VALUES_EQUAL(Source.GetPathId(SourceFeed), sourceFeedId);
+        CheckSourceConsumers();
+    }
+
+    void CheckSourceConsumers() {
         const auto source = NYdb::NTopic::TTopicClient(Source.GetDriver()).DescribeTopic(SourceFeed).GetValueSync();
         UNIT_ASSERT_C(source.IsSuccess(), source.GetIssues().ToString());
         const auto& consumers = source.GetTopicDescription().GetConsumers();
@@ -652,9 +688,19 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
         TLiveCdcMirror::DropRetriesUnavailableMirror();
     }
 
-    Y_UNIT_TEST_TWIN(DropAfterCdcCreationFailed, ForceDone) {
-        TLiveCdcMirror test(CdcReplicationFlags(ForceDone), 2);
-        test.DropAfterCdcCreationFailed(ForceDone);
+    Y_UNIT_TEST(SkipIncompatiblePartitions) {
+        TLiveCdcMirror test(CdcReplicationFlags(), 2);
+        test.SkipIncompatiblePartitions();
+    }
+
+    Y_UNIT_TEST(DropAfterTableRemoval) {
+        TLiveCdcMirror test(CdcReplicationFlags());
+        test.DropAfterTableRemoval();
+    }
+
+    Y_UNIT_TEST(DropWithFrozenSource) {
+        TLiveCdcMirror test(CdcReplicationFlags());
+        test.DropWithFrozenSource();
     }
 
     Y_UNIT_TEST(DropAfterIncompatibleSwitchover) {

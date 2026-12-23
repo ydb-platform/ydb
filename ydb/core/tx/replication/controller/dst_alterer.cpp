@@ -180,7 +180,8 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
     }
 
     bool IsStoppingCdc() const {
-        return Kind == TReplication::ETargetKind::CdcTopic && DesiredState == TReplication::EState::Done;
+        return Kind == TReplication::ETargetKind::CdcTopic
+            && EqualToOneOf(DesiredState, TReplication::EState::Done, TReplication::EState::Removing);
     }
 
     void HandleTopic(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
@@ -308,7 +309,7 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
                 // Later cleanup of this replication must not detach the restored mirror.
                 updated.ClearReplicationSourceConsumer();
             }
-            if (DesiredState == TReplication::EState::Removing) {
+            if (Kind == TReplication::ETargetKind::Topic && DesiredState == TReplication::EState::Removing) {
                 updated.ClearReplicationSourceConsumer();
             }
         }
@@ -397,14 +398,15 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
     }
 
     void DestinationMissing() {
-        if (IsStoppingCdc() && DstPathId) {
+        const bool finishingCdc = Kind == TReplication::ETargetKind::CdcTopic && DesiredState == TReplication::EState::Done;
+        if (finishingCdc && DstPathId) {
             return Error(NKikimrScheme::StatusPathDoesNotExist, "Managed CDC topic is missing");
         }
         if (IsTopicTarget(Kind) && DesiredState == TReplication::EState::Ready) {
             return Error(NKikimrScheme::StatusPathDoesNotExist,
                 "Cannot resume mirroring: destination topic does not exist");
         }
-        // PAUSE, DONE and DROP have nothing left to detach.
+        // DROP needs no activation when the destination is already gone.
         Success();
     }
 
@@ -591,7 +593,7 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
     const bool removing = replication->GetState() == TReplication::EState::Removing;
     auto desiredState = replication->GetDesiredState();
     if (removing) {
-        desiredState = target->GetKind() == TReplication::ETargetKind::Topic
+        desiredState = IsTopicTarget(target->GetKind())
             ? TReplication::EState::Removing : TReplication::EState::Done;
     }
 

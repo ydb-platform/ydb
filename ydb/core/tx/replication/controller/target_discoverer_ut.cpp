@@ -174,6 +174,10 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         auto* ready = addFeed("Ready", Ydb::Table::ChangefeedDescription::STATE_ENABLED);
         (*ready->mutable_attributes())["user"] = "value";
         addFeed("Disabled", Ydb::Table::ChangefeedDescription::STATE_DISABLED);
+        addFeed("Virtual", Ydb::Table::ChangefeedDescription::STATE_ENABLED)->set_virtual_timestamps(true);
+        addFeed("Schema", Ydb::Table::ChangefeedDescription::STATE_ENABLED)->set_schema_changes(true);
+        addFeed("Resolved", Ydb::Table::ChangefeedDescription::STATE_ENABLED)
+            ->mutable_resolved_timestamps_interval()->set_seconds(1);
         auto* service = addFeed("Service", Ydb::Table::ChangefeedDescription::STATE_ENABLED);
         (*service->mutable_attributes())["__async_replication"] = "";
         addFeed("Internal", Ydb::Table::ChangefeedDescription::STATE_ENABLED)
@@ -199,20 +203,35 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         UNIT_ASSERT(streams[1].GetState() == NYdb::NTable::EChangefeedState::Disabled);
     }
 
-    Y_UNIT_TEST_TWIN(GlobalCdcMirroringRequiresRowOptIn, AllowRow) {
+    Ydb::Table::DescribeTableResult TableWithChangefeed() {
         Ydb::Table::DescribeTableResult table;
         auto& feed = *table.add_changefeeds();
         feed.set_name("Feed");
         feed.set_state(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
         feed.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
         feed.set_mode(Ydb::Table::ChangefeedMode::MODE_UPDATES);
+        return table;
+    }
+
+    Y_UNIT_TEST(LocalCdcMirroringRequiresEndpoint) {
+        auto config = CreateConfig({{"/Root/Table", "/Root/Replica"}});
+        config.MutableSrcConnectionParams()->ClearEndpoint();
+        config.MutableConsistencySettings()->MutableRow();
+
+        const auto result = DiscoverTable(TableWithChangefeed(), config, false);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Failed.size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Failed.front().Error.GetIssues().ToOneLineString(),
+            "CDC mirroring requires a source endpoint");
+    }
+
+    Y_UNIT_TEST_TWIN(GlobalCdcMirroringRequiresRowOptIn, AllowRow) {
         auto config = CreateConfig({{"/Root/Table", "/Root/Replica"}});
         config.MutableConsistencySettings()->MutableGlobal();
         if (AllowRow) {
             config.SetAllowRowForTopicsInGlobal(true);
         }
 
-        const auto result = DiscoverTable(std::move(table), config, AllowRow);
+        const auto result = DiscoverTable(TableWithChangefeed(), config, AllowRow);
         UNIT_ASSERT(result->Get()->IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->ToAdd.size(), 1);
         const auto& target = result->Get()->ToAdd.front();

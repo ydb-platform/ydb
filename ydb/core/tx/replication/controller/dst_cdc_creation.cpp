@@ -52,19 +52,6 @@ void CopyTopicSetup(const NKikimrPQ::TPQTabletConfig& source, NKikimrPQ::TPQTabl
     }
 }
 
-bool CanMirrorChangefeed(const Ydb::Table::ChangefeedDescription& source) {
-    if (!EqualToOneOf(source.state(), Ydb::Table::ChangefeedDescription::STATE_ENABLED,
-            Ydb::Table::ChangefeedDescription::STATE_DISABLED)) {
-        return false;
-    }
-
-    if (source.name().empty() || source.name().find('/') != TString::npos || !TTargetCdcTopic::IsUserStream(source)) {
-        return false;
-    }
-
-    return !source.schema_changes() && !source.virtual_timestamps() && !source.has_resolved_timestamps_interval();
-}
-
 void AddPathVersionCondition(NKikimrSchemeOp::TModifyScheme& tx, const TPathId& pathId, ui64 version) {
     auto& condition = *tx.AddApplyIf();
     condition.SetPathId(pathId.LocalPathId);
@@ -87,10 +74,31 @@ bool TCdcCreation::MatchesSource(const NYdb::NTable::TTableDescription& table,
     return google::protobuf::util::MessageDifferencer::Equivalent(expected, actual);
 }
 
+bool TCdcCreation::SupportsPartitions(const NYdb::NTopic::TTopicDescription& topic) {
+    const auto& partitions = topic.GetPartitions();
+    if (partitions.empty()
+        || topic.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()
+            != NYdb::NTopic::EAutoPartitioningStrategy::Disabled)
+    {
+        return false;
+    }
+
+    THashSet<ui64> ids;
+    for (const auto& partition : partitions) {
+        const bool activeUnsplit = partition.GetActive()
+            && partition.GetParentPartitionIds().empty() && partition.GetChildPartitionIds().empty();
+        const auto id = partition.GetPartitionId();
+        if (!activeUnsplit || id >= partitions.size() || !ids.insert(id).second) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool TCdcCreation::Prepare(const NYdb::NTopic::TTopicDescription& topic,
         const Ydb::Table::ChangefeedDescription& source, TString& error)
 {
-    if (!CanMirrorChangefeed(source)) {
+    if (!TTargetCdcTopic::CanMirror(source) || source.state() == Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN) {
         error = "CDC mirroring requires a user Enabled/Disabled stream without schema changes or timestamps";
         return false;
     }
@@ -118,26 +126,7 @@ bool TCdcCreation::Prepare(const NYdb::NTopic::TTopicDescription& topic,
         return false;
     }
 
-    const auto& partitions = topic.GetPartitions();
-    THashSet<ui64> ids;
-    if (partitions.empty()
-        || topic.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()
-            != NYdb::NTopic::EAutoPartitioningStrategy::Disabled)
-    {
-        error = "CDC mirroring requires fixed nonempty source partitions";
-        return false;
-    }
-    for (const auto& partition : partitions) {
-        const bool activeUnsplit = partition.GetActive()
-            && partition.GetParentPartitionIds().empty() && partition.GetChildPartitionIds().empty();
-        const auto id = partition.GetPartitionId();
-        if (!activeUnsplit || id >= partitions.size() || !ids.insert(id).second) {
-            error = "CDC mirroring requires unsplit contiguous source partitions";
-            return false;
-        }
-    }
-
-    Definition.SetTopicPartitions(partitions.size());
+    Definition.SetTopicPartitions(topic.GetPartitions().size());
     ActivateOnDetach = source.state() == Ydb::Table::ChangefeedDescription::STATE_ENABLED;
     return true;
 }

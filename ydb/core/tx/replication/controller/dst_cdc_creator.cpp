@@ -94,6 +94,11 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         }
 
         const auto& topic = result.GetTopicDescription();
+        if (!TCdcCreation::SupportsPartitions(topic)) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, "CDC mirroring requires fixed unsplit source partitions",
+                ECdcCreateFailure::UnsupportedPartitions);
+        }
+
         TString error;
         if (!Cdc.Prepare(topic, SourceStream, error)) {
             return Error(NKikimrScheme::StatusInvalidParameter, error);
@@ -209,7 +214,7 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
 
     void HandleCdcTable(const NKikimrScheme::TEvDescribeSchemeResult& record) {
         if (record.GetStatus() == NKikimrScheme::StatusPathDoesNotExist) {
-            return Error(record.GetStatus(), record.GetReason(), true);
+            return Error(record.GetStatus(), record.GetReason(), ECdcCreateFailure::StreamAbsent);
         }
         if (!CheckDescribe(record)) {
             return;
@@ -226,15 +231,16 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
     void HandleCdcStream(const NKikimrScheme::TEvDescribeSchemeResult& record) {
         if (record.GetStatus() == NKikimrScheme::StatusPathDoesNotExist) {
             if (Cdc.Switchover) {
-                return Error(record.GetStatus(), "CDC switchover requires an existing destination stream", true);
+                return Error(record.GetStatus(), "CDC switchover requires an existing destination stream",
+                    ECdcCreateFailure::StreamAbsent);
             }
             if (Cdc.Settings.StreamPathId || Cdc.Settings.TopicPathId) {
                 return Error(record.GetStatus(), record.GetReason());
             }
             if (Cdc.TablePartitionCount != Cdc.Definition.GetTopicPartitions()) {
-                return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
-                    << "Cannot create CDC mirror: source feed has " << Cdc.Definition.GetTopicPartitions()
-                    << " partitions, destination table has " << Cdc.TablePartitionCount, true);
+                const TString reason = TStringBuilder() << "Source feed has " << Cdc.Definition.GetTopicPartitions()
+                    << " partitions, destination table has " << Cdc.TablePartitionCount;
+                return Error(NKikimrScheme::StatusPreconditionFailed, reason, ECdcCreateFailure::UnsupportedPartitions);
             }
 
             Cdc.FillCreate(TxBody);
@@ -249,7 +255,8 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         if (!Cdc.CheckStream(record, SchemeShardId, Owner, error)) {
             const auto createTxId = record.GetPathDescription().GetSelf().GetCreateTxId();
             const bool otherCreator = !Cdc.Switchover && createTxId && createTxId != Cdc.InitialCreateTxId;
-            return Error(NKikimrScheme::StatusPreconditionFailed, error, otherCreator);
+            return Error(NKikimrScheme::StatusPreconditionFailed, error,
+                otherCreator ? ECdcCreateFailure::StreamAbsent : ECdcCreateFailure::Other);
         }
 
         DescribeCdc(EPath::Topic);
@@ -284,7 +291,8 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         if (Refusal
             && google::protobuf::util::MessageDifferencer::Equivalent(TxBody, Refusal->Proposal))
         {
-            return Error(Refusal->Status, Refusal->Reason, TxBody.HasCreateCdcStream());
+            return Error(Refusal->Status, Refusal->Reason,
+                TxBody.HasCreateCdcStream() ? ECdcCreateFailure::StreamAbsent : ECdcCreateFailure::Other);
         }
         if (TxBody.HasCreateCdcStream() && Cdc.InitialCreateTxId) {
             TxId = Cdc.InitialCreateTxId;
@@ -349,13 +357,19 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         PassAway();
     }
 
-    void Error(NKikimrScheme::EStatus status, const TString& error, bool managedStreamAbsent = false) {
-        YDB_LOG_ERROR("Error",
-            {"status", status},
-            {"reason", error});
+    void Error(NKikimrScheme::EStatus status, const TString& error,
+            ECdcCreateFailure failure = ECdcCreateFailure::Other)
+    {
+        if (failure == ECdcCreateFailure::UnsupportedPartitions) {
+            YDB_LOG_WARN("Skipping CDC mirror", {"reason", error});
+        } else {
+            YDB_LOG_ERROR("Error",
+                {"status", status},
+                {"reason", error});
+        }
 
         auto result = MakeHolder<TEvPrivate::TEvCreateDstResult>(ReplicationId, TargetId, status, error);
-        result->ManagedStreamAbsent = managedStreamAbsent;
+        result->CdcFailure = failure;
         Send(Parent, result.Release());
         PassAway();
     }

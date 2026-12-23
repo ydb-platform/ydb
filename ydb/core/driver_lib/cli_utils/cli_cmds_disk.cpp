@@ -450,7 +450,6 @@ public:
     bool ClearProposed = false;
     bool ValidateCfg = false;
     bool AutoPrev = false;
-    std::optional<ui64> RecoveryGeneration;
     bool DryRun = false;
 
     void Config(TConfig& config) override {
@@ -461,7 +460,11 @@ public:
             .Optional().RequiredArgument("PATH").StoreResult(&ProtoFile);
         config.Opts->AddLongOption("from-json", "Read TPDiskMetadataRecord from JSON file")
             .Optional().RequiredArgument("PATH").StoreResult(&JsonFile);
-        config.Opts->AddLongOption("committed-yaml", "YAML file for CommittedStorageConfig.ConfigComposite")
+        config.Opts->AddLongOption("committed-yaml",
+            "YAML file for CommittedStorageConfig.ConfigComposite. With voting enabled, stop and isolate the cluster first. "
+            "Use the same unedited dump and corrected YAML on every static group disk. The new generation follows the "
+            "highest commit or proposal in the dump. This discards accepted changes, including potentially acknowledged "
+            "updates. Compare --dry-run fingerprints on all voters before writing and verify every disk before restarting")
             .Optional().RequiredArgument("PATH").StoreResult(&CommittedYamlPath);
         config.Opts->AddLongOption("proposed-yaml", "YAML file for ProposedStorageConfig.ConfigComposite")
             .Optional().RequiredArgument("PATH").StoreResult(&ProposedYamlPath);
@@ -469,13 +472,7 @@ public:
             .Optional().StoreTrue(&ClearProposed);
         config.Opts->AddLongOption("validate-config", "Validate storage configs before writing")
             .Optional().StoreTrue(&ValidateCfg);
-        config.Opts->AddLongOption("offline-recovery",
-            "Install the same corrected --committed-yaml and unedited voting snapshot on every static group disk. "
-            "Stop and isolate the cluster first. Choose a generation higher than every commit and proposal. "
-            "This discards accepted changes, including potentially acknowledged updates. "
-            "Compare --dry-run fingerprints on all voters before writing and verify every disk before restarting")
-            .Optional().RequiredArgument("GENERATION").StoreResult(&RecoveryGeneration);
-        config.Opts->AddLongOption("dry-run", "Check --offline-recovery without writing")
+        config.Opts->AddLongOption("dry-run", "Check voting metadata recovery without writing")
             .Optional().StoreTrue(&DryRun);
         config.Opts->AddLongOption("auto-prev", "Record the current committed configuration as the parent when applying new committed-yaml")
             .Optional().StoreTrue(&AutoPrev);
@@ -521,21 +518,25 @@ public:
             return EXIT_FAILURE;
         }
 
-        if (RecoveryGeneration || DryRun) {
-            if (!RecoveryGeneration || CommittedYamlPath.empty() || !ProposedYamlPath.empty() || ClearProposed || AutoPrev) {
-                Cerr << "Use --offline-recovery GENERATION with --committed-yaml and an unmodified metadata dump" << Endl;
+        if (NStorage::IsVotingConfig(rec.GetCommittedStorageConfig()) && !CommittedYamlPath.empty()) {
+            if (!ProposedYamlPath.empty() || ClearProposed || AutoPrev) {
+                Cerr << "Voting recovery requires --committed-yaml without other metadata edits" << Endl;
                 return EXIT_FAILURE;
             }
             try {
-                const auto fingerprint = NPDisk::RecoverPDiskMetadata(Path, rec, MainKey,
-                    TUnbufferedFileInput(CommittedYamlPath).ReadAll(), *RecoveryGeneration, DryRun);
-                Cout << (DryRun ? "Validated" : "Stored") << " generation " << *RecoveryGeneration
-                     << " fingerprint " << HexEncode(fingerprint) << Endl;
+                const auto meta = NPDisk::RecoverPDiskMetadata(Path, rec, MainKey,
+                    TUnbufferedFileInput(CommittedYamlPath).ReadAll(), DryRun);
+                Cout << (DryRun ? "Validated" : "Stored") << " generation " << meta.GetGeneration()
+                     << " fingerprint " << HexEncode(meta.GetFingerprint()) << Endl;
                 return EXIT_SUCCESS;
             } catch (const std::exception& ex) {
                 Cerr << ex.what() << Endl;
                 return EXIT_FAILURE;
             }
+        }
+        if (DryRun) {
+            Cerr << "--dry-run requires a voting metadata dump and --committed-yaml" << Endl;
+            return EXIT_FAILURE;
         }
 
         if (rec.HasAcceptedBallot() && (ClearProposed || !ProposedYamlPath.empty() || !CommittedYamlPath.empty())) {

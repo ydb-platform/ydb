@@ -243,7 +243,7 @@ void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMet
         if (google::protobuf::util::MessageDifferencer::Equals(previous.Metadata, record)) {
             return;
         }
-        ythrow yexception() << "Cannot overwrite voting metadata. Use Replace or stop the cluster for --offline-recovery";
+        ythrow yexception() << "Cannot overwrite voting metadata. Use Replace or stop the cluster and use --committed-yaml";
     }
 
     NKikimrBlobStorage::TPDiskMetadataRecord adjustedRecord(record);
@@ -259,15 +259,19 @@ void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMet
     StoreMetadata(path, adjustedRecord, mainKey, std::move(previous.Payload));
 }
 
-TString RecoverPDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMetadataRecord& source,
-        const TMainKey& mainKey, const TString& yaml, ui64 generation, bool dryRun) {
+NKikimrBlobStorage::TStorageConfigMeta RecoverPDiskMetadata(const TString& path,
+        const NKikimrBlobStorage::TPDiskMetadataRecord& source, const TMainKey& mainKey, const TString& yaml, bool dryRun) {
     using namespace NStorage;
     using TKeeper = TDistributedConfigKeeper;
     const auto& base = source.GetCommittedStorageConfig();
-    if (!IsVotingConfig(base) || !IsValidConfigBallotRecord(source) || base.GetSelfAssemblyUUID().empty()
-            || generation == Max<ui64>() || generation <= base.GetGeneration()) {
-        ythrow yexception() << "Expected an unedited voting checkpoint and a higher recovery generation";
+    if (!IsVotingConfig(base) || !IsValidConfigBallotRecord(source) || base.GetSelfAssemblyUUID().empty()) {
+        ythrow yexception() << "Expected an unedited voting checkpoint";
     }
+    const ui64 lastGeneration = Max(base.GetGeneration(), source.GetProposedStorageConfig().GetGeneration());
+    if (lastGeneration >= Max<ui64>() - 1) {
+        ythrow yexception() << "No generation available for recovery";
+    }
+    const ui64 generation = lastGeneration + 1;
 
     auto disk = ReadMetadata(path, mainKey);
     const auto& current = disk.Metadata.GetCommittedStorageConfig();
@@ -339,7 +343,7 @@ TString RecoverPDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDi
         *recovered.MutablePromisedBallot() = disk.Metadata.GetPromisedBallot();
     }
     if (google::protobuf::util::MessageDifferencer::Equals(disk.Metadata, recovered)) {
-        return config.GetFingerprint();
+        return TStorageConfigMeta(config);
     }
 
     const auto check = [&](const auto& old, bool checkYaml = true) {
@@ -370,7 +374,7 @@ TString RecoverPDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDi
     if (!dryRun) {
         StoreMetadata(path, recovered, mainKey, std::move(disk.Payload));
     }
-    return config.GetFingerprint();
+    return TStorageConfigMeta(config);
 }
 
 void CleanPDiskMetadata(const TString& path, const NPDisk::TMainKey& mainKey) {

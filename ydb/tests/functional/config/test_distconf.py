@@ -630,36 +630,40 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
         original = read(paths[0])
         source.write_text(json.dumps(original))
         edited = tmp_path / "fixed.yaml"
-        new_gen = old["generation"] + 2
+        new_gen = old["generation"] + 1
         write = ["--from-json", str(source), "--committed-yaml", str(edited)]
-        recovery = [*write, "--offline-recovery", str(new_gen)]
 
         def reject(*args):
-            result = yatest.common.execute([*cli, "write", paths[0], *args], check_exit_code=False)
+            result = yatest.common.execute([*cli, "write", paths[0], *write, *args], check_exit_code=False)
             assert result.exit_code != 0
             assert read(paths[0]) == original
 
         edited.write_text(yaml.safe_dump(current))
-        reject(*recovery)
+        reject()
         bump_config_version(current)
         current["metadata"]["cluster"] = "foreign"
         edited.write_text(yaml.safe_dump(current))
-        reject(*recovery)
+        reject()
         current["metadata"]["cluster"] = self.metadata_section["cluster"]
         policy["enable_distconf_commit_barrier"] = False
         edited.write_text(yaml.safe_dump(current))
-        reject(*recovery)
+        reject()
         policy["enable_distconf_commit_barrier"] = True
         policy["automatic_state_storage_management"] = False
         edited.write_text(yaml.safe_dump(current))
-        reject(*write)
-        reject(*write, "--offline-recovery", str(old["generation"]))
+        reject("--clear-proposed")
+        reject("--auto-prev")
+        changed = json.loads(source.read_text())
+        changed["CommittedStorageConfig"]["Generation"] = str(new_gen)
+        source.write_text(json.dumps(changed))
+        reject()
+        source.write_text(json.dumps(original))
 
-        previews = {yatest.common.execute([*cli, "write", p, *recovery, "--dry-run"]).std_out for p in paths}
+        previews = {yatest.common.execute([*cli, "write", p, *write, "--dry-run"]).std_out for p in paths}
         assert len(previews) == 1
         assert read(paths[0]) == original
         for path in [*paths, paths[0]]:
-            yatest.common.execute([*cli, "write", path, *recovery])
+            yatest.common.execute([*cli, "write", path, *write])
         restored = read(paths[0])["CommittedStorageConfig"]
         assert int(restored["Generation"]) == new_gen
         assert restored["PrevConfig"]["Fingerprint"] == original["CommittedStorageConfig"]["Fingerprint"]

@@ -9493,6 +9493,10 @@ struct TAccessService : TTicketParserAccessServiceMock {
     grpc::Status BulkAuthorize(grpc::ServerContext* ctx, const NIam::BulkAuthorizeRequest* request,
                                NIam::BulkAuthorizeResponse* response) override {
         // The monitoring service also uses BulkAuthorize to authenticate the caller.
+        if (request->iam_token() == "anonymous") {
+            response->mutable_subject()->mutable_anonymous_account();
+            return grpc::Status::OK;
+        }
         if (request->actions().items_size() && request->actions().items(0).permission() == "ydb.schemas.getMetadata") {
             with_lock (MetadataMutex) {
                 Batches.push_back(*request);
@@ -9500,8 +9504,8 @@ struct TAccessService : TTicketParserAccessServiceMock {
             if (request->iam_token() == "timeout") {
                 return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "Timeout");
             }
-            if (request->iam_token() == "expired") {
-                response->mutable_unauthenticated_error()->set_message("Expired token");
+            if (request->iam_token() == "expired" || request->iam_token() == "Bearer subject") {
+                response->mutable_unauthenticated_error()->set_message("Invalid or expired token");
                 return grpc::Status::OK;
             }
             if (request->iam_token() == "empty-response") {
@@ -9555,6 +9559,8 @@ struct TSetup {
             security->AddMonitoringAllowedSIDs("monitoring@as");
         }
         security->AddViewerAllowedSIDs("viewer@as");
+        security->AddViewerAllowedSIDs("viewer@builtin");
+        security->AddViewerAllowedSIDs("anonymous@as");
         security->AddDatabaseAllowedSIDs("database@as");
 
         Server = std::make_unique<Tests::TServer>(settings);
@@ -9608,7 +9614,6 @@ Y_UNIT_TEST_SUITE(ViewerTenantInfo) {
     Y_UNIT_TEST(CallerAccess) {
         TSetup setup;
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", nullptr), HTTP_UNAUTHORIZED);
-        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "root@builtin"), HTTP_FORBIDDEN);
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer invalid"), HTTP_FORBIDDEN);
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer database"), HTTP_FORBIDDEN);
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer database", "/viewer/tenantinfo?database=/Root"), HTTP_FORBIDDEN);
@@ -9621,6 +9626,9 @@ Y_UNIT_TEST_SUITE(ViewerTenantInfo) {
         with_lock (setup.AccessService.MetadataMutex) {
             UNIT_ASSERT(setup.AccessService.Batches.empty());
         }
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "viewer@builtin"), HTTP_OK);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer anonymous"), HTTP_OK);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "root@builtin"), HTTP_OK);
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer monitoring"), HTTP_OK);
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer admin"), HTTP_OK);
     }
@@ -9684,7 +9692,7 @@ Y_UNIT_TEST_SUITE(ViewerTenantInfo) {
         TSetup setup;
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, nullptr), HTTP_BAD_REQUEST);
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, ""), HTTP_BAD_REQUEST);
-        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "Bearer subject"), HTTP_BAD_REQUEST);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, " \t "), HTTP_BAD_REQUEST);
         for (const auto* body : {"{", "{}", R"({"databases":{}})", R"({"databases":[]})",
                 R"({"databases":[null]})", R"({"databases":[{"folder_id":"folder"}]})",
                 R"({"databases":[{"database_id":"db"}]})", R"({"databases":[{"database_id":"db","folder_id":""}]})",
@@ -9706,6 +9714,11 @@ Y_UNIT_TEST_SUITE(ViewerTenantInfo) {
 
     Y_UNIT_TEST(BatchErrors) {
         TSetup setup;
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "Bearer subject"), HTTP_BAD_GATEWAY);
+        with_lock (setup.AccessService.MetadataMutex) {
+            UNIT_ASSERT_VALUES_EQUAL(setup.AccessService.Batches.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(setup.AccessService.Batches.front().iam_token(), "Bearer subject");
+        }
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "expired"), HTTP_BAD_GATEWAY);
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "empty-response"), HTTP_BAD_GATEWAY);
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "wrong-folder"), HTTP_BAD_GATEWAY);

@@ -14,7 +14,7 @@
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_config.h>
 #include <ydb/core/mon/audit/audit.h>
 #include <ydb/library/ycloud/api/access_service.h>
-#include <library/cpp/json/json_reader.h>
+#include <library/cpp/json/json_value.h>
 #include <util/generic/guid.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
@@ -143,12 +143,7 @@ public:
 
 private:
     THolder<TEvAccessService::TEvBulkAuthorizeRequest> MakeAccessRequest(TStringBuf subjectToken) {
-        // TViewerPipeClient populates PostData only for application/json.
-        auto postData = std::move(PostData);
-        if (!postData.IsDefined() && !NJson::ReadJsonTree(HttpEvent->Get()->Request->Body, &postData)) {
-            return {};
-        }
-        const auto& databases = postData["databases"].GetArray();
+        const auto& databases = PostData["databases"].GetArray();
         if (databases.empty() || databases.size() > MaxDatabases) {
             return {};
         }
@@ -225,20 +220,15 @@ private:
         PassAway();
     }
 
-    void CheckDatabaseAccess() {
-        const auto& http = *HttpEvent->Get()->Request;
+    void HandlePost(const NHttp::THttpIncomingRequest& http) {
+        if (!Viewer->CheckAccessViewer(GetRequest())) {
+            return ReplyAndPassAway(GETHTTPACCESSDENIED("text/plain"), "Access denied");
+        }
+
         const NHttp::THeaders headers(http.Headers);
-        auto authorization = headers.Get("Authorization");
-        if (authorization.empty()) {
-            return ReplyAccessError("401", "Unauthorized");
-        }
-        if (!authorization.SkipPrefix("Bearer ") || StripString(authorization).empty()
-            || HttpEvent->Get()->UserToken.empty() || !Viewer->CheckAccessViewer(GetRequest())) {
-            return ReplyAccessError("403", "Forbidden");
-        }
         const auto subjectToken = StripString(headers.Get("X-YaCloud-SubjectToken"));
-        if (subjectToken.empty() || subjectToken.find_first_of(" \t") != TStringBuf::npos) {
-            return ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "Expected X-YaCloud-SubjectToken without Bearer"));
+        if (subjectToken.empty()) {
+            return ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "X-YaCloud-SubjectToken is required"));
         }
 
         auto request = MakeAccessRequest(subjectToken);
@@ -258,7 +248,7 @@ private:
     STATEFN(StateCheckingAccess) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvAccessService::TEvBulkAuthorizeResponse, Handle);
-            hFunc(TEvents::TEvUndelivered, HandleAccessUndelivered);
+            hFunc(TEvents::TEvUndelivered, Undelivered);
             cFunc(TEvents::TSystem::Wakeup, HandleAccessTimeout);
             default:
                 return TBase::StateWork(ev);
@@ -276,13 +266,6 @@ private:
         ReplyAndPassAway(GetHTTPOKJSON(*response));
     }
 
-    void HandleAccessUndelivered(TEvents::TEvUndelivered::TPtr& ev) {
-        if (ev->Get()->SourceType == TEvAccessService::EvBulkAuthorizeRequest) {
-            return ReplyAccessError("502", "Bad Gateway", "IAM authorization failed");
-        }
-        TBase::Undelivered(ev);
-    }
-
     void HandleAccessTimeout() {
         ReplyAndPassAway(GetHTTPGATEWAYTIMEOUT("text/plain", "IAM authorization timed out"));
     }
@@ -291,12 +274,10 @@ public:
     void Bootstrap() override {
         const auto& http = *HttpEvent->Get()->Request;
         if (http.Method == "POST") {
-            // A batch can span several databases. Never redirect it to a single database.
-            return CheckDatabaseAccess();
+            return HandlePost(http);
         }
-        // Database also accepts tenant and path, but database-only callers must specify database explicitly.
-        if (AppData()->FeatureFlags.GetEnableExtraSidsControlForHttpViewer() && IsStrictDatabaseOnlyRequest()
-            && TCgiParameters(http.URL.After('?')).Get("database").empty()) {
+
+        if (AppData()->FeatureFlags.GetEnableExtraSidsControlForHttpViewer() && HttpEvent->Get()->Database.empty() && IsStrictDatabaseOnlyRequest()) {
             return ReplyAndPassAway(GetHTTPBADREQUEST("text/plain",
                 TStringBuilder() << "`database` is required for " << http.GetURI()));
         }
@@ -874,9 +855,15 @@ public:
         ErrorRequest(OffloadedTabletStateResponse, nodeId, error);
     }
 
-    void Undelivered(TEvents::TEvUndelivered::TPtr &ev) {
-        ui32 nodeId = ev.Get()->Cookie;
-        ErrorRequests(nodeId, "undelivered");
+    void Undelivered(TEvents::TEvUndelivered::TPtr& ev) {
+        switch (ev->Get()->SourceType) {
+            case TEvAccessService::EvBulkAuthorizeRequest:
+                return ReplyAccessError("502", "Bad Gateway", "IAM authorization failed");
+            case NHttp::TEvHttpProxy::EvSubscribeForCancel:
+                return TBase::Undelivered(ev);
+            default:
+                ErrorRequests(ev->Cookie, "undelivered");
+        }
     }
 
     void Disconnected(TEvInterconnect::TEvNodeDisconnected::TPtr& ev) {
@@ -1586,7 +1573,7 @@ public:
             .Method = "get",
             .Tag = "viewer",
             .Summary = "Tenant info (detailed)",
-            .Description = "Returns information about tenants",
+            .Description = "Returns information about tenants. Requires database access or higher.",
         });
         yaml.AddParameter({
             .Name = "path",
@@ -1662,9 +1649,7 @@ public:
         yaml.Root["post"] = YAML::Load(R"(
             tags: [viewer]
             summary: Check access to database metadata
-            description: Requires a bearer token with viewer access or higher. Checks ydb.schemas.getMetadata for the subject.
-            security:
-              - bearerAuth: []
+            description: Requires viewer access or higher. Checks ydb.schemas.getMetadata for the subject.
             parameters:
               - name: X-YaCloud-SubjectToken
                 in: header
@@ -1702,8 +1687,8 @@ public:
                                         type: array
                                         uniqueItems: true
                                         items: {type: string}
-                400: {description: Invalid batch or subject token header}
-                401: {description: Missing Authorization header}
+                400: {description: Invalid batch or missing X-YaCloud-SubjectToken}
+                401: {description: Authentication required}
                 403: {description: Caller lacks viewer access or supplied invalid credentials}
                 502: {description: IAM authorization failed}
                 504: {description: IAM authorization timed out}

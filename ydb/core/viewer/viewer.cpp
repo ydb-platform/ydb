@@ -400,7 +400,7 @@ public:
                     {"/viewer/computation_graph", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/storage_stats", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/database_stats", {EViewerEndpointAccessType::Database, true}},
-                    // Tenant info checks the required access level and database parameter per HTTP method.
+                    // TMon applies one rule to both methods. GET needs Database, POST additionally checks Viewer in the handler.
                     {"/viewer/tenantinfo", {EViewerEndpointAccessType::Database, false}},
                     // The effective access level of healthcheck endpoint is checked in the handler:
                     // it requires the Monitoring level, except for the prometheus format,
@@ -973,9 +973,6 @@ private:
             info["description"] = "YDB API for external introspection";
         }
         yaml["paths"] = GetSwaggerPathsYaml();
-        auto bearer = yaml["components"]["securitySchemes"]["bearerAuth"];
-        bearer["type"] = "http";
-        bearer["scheme"] = "bearer";
 
         return yaml;
     }

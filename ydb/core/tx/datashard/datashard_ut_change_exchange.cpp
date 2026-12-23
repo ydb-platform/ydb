@@ -11,6 +11,7 @@
 
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/resource_profile.h>
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
@@ -5495,6 +5496,166 @@ Y_UNIT_TEST_SUITE(Cdc) {
         scans.Finish(EScan::ByOther);
         scans.RebootSchemeShard();
         queries.CheckWritesAndReads();
+    }
+
+    void CheckImagePrechargeColumnFamily(bool separateFamily, bool limitMemory) {
+        TPortManager portManager;
+        auto settings = TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
+            .SetUseRealThreads(false)
+            .SetDomainName("Root")
+            .SetEnableDataShardVolatileTransactions(false);
+        settings.AppConfig->MutableSharedCacheConfig()->SetMemoryLimit(0);
+        TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.GetAppData().FeatureFlags.SetEnableLocalDBBtreeIndex(false);
+        InitRoot(server, sender);
+
+        // One row per page in each family. Only the placement of metadata differs.
+        auto policy = NLocalDb::CreateDefaultTablePolicy();
+        policy->MinDataPageSize = 1;
+        const auto opts = SimpleTable()
+            .Columns({
+                {"key", "Uint32", true, false},
+                {"value", "Uint32", false, false},
+                {"metadata", "Json", false, false, separateFamily ? "compressed" : "default"},
+            })
+            .Families({
+                {.Name = "default", .ColumnCodec = NKikimrSchemeOp::ColumnCodecLZ4},
+                {.Name = "compressed", .ColumnCodec = NKikimrSchemeOp::ColumnCodecLZ4},
+            })
+            .Policy(policy.Get())
+            .ExecutorCacheSize(1);
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "Table", opts);
+        const ui64 shard = shards.at(0);
+
+        constexpr TStringBuf metadata = R"({"v":1})";
+        std::vector<TCell> initialCells;
+        std::vector<TCell> updatedCells;
+        TVector<TString> expected;
+        for (ui32 key = 1; key <= 32; ++key) {
+            initialCells.push_back(TCell::Make(key));
+            initialCells.push_back(TCell::Make(key * 10));
+            initialCells.emplace_back(metadata.data(), metadata.size());
+            updatedCells.push_back(TCell::Make(key));
+            updatedCells.push_back(TCell::Make(key * 100));
+            expected.push_back(TStringBuilder()
+                << R"({"key":[)" << key << R"(],"update":{},"ts":"***",)"
+                << R"("oldImage":{"value":)" << key * 10 << R"(,"metadata":)" << metadata << "},"
+                << R"("newImage":{"value":)" << key * 100 << R"(,"metadata":)" << metadata << "}}");
+        }
+        Upsert(runtime, sender, shard, tableId, {}, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
+            {1, 2, 3}, initialCells);
+        UNIT_ASSERT_VALUES_EQUAL(CompactTable(runtime, shard, tableId).GetStatus(),
+            NKikimrTxDataShard::TEvCompactTableResult::OK);
+        WaitTxNotification(server, sender, AsyncAlterAddStream(server, "/Root", "Table",
+            WithVirtualTimestamps(NewAndOldImages(NKikimrSchemeOp::ECdcStreamFormatJson, "Stream", false, false))));
+        const auto currentTableId = ResolveTableId(server, sender, "/Root/Table");
+        // The tablet gets its effective resource profile in the boot event.
+        auto configureLimit = runtime.AddObserver<TEvTablet::TEvBoot>([&](auto& ev) {
+            if (!limitMemory || ev->Get()->TabletID != shard) {
+                return;
+            }
+            TResourceProfiles::TResourceProfile profile;
+            profile.SetTabletType(NKikimrTabletBase::TTabletTypes::DataShard);
+            profile.SetName("default");
+            profile.SetTxMemoryLimit(12 << 20);
+            auto& profiles = ev->Get()->ResourceProfiles;
+            profiles = new TResourceProfiles;
+            profiles->AddProfile(profile);
+        });
+        RebootTablet(runtime, shard, sender);
+
+        // The write omits metadata, but both CDC images must include it.
+        const auto prepared = Upsert(runtime, sender, shard, currentTableId, 100,
+            NKikimrDataEvents::TEvWrite::MODE_PREPARE, {1, 2}, updatedCells);
+        const ui64 before = GetCumulativeCounter(runtime, shard, "DataShard/TxTabletNotReady");
+        SendProposeToCoordinator(runtime, sender, shards, {
+            .TxId = prepared.GetTxId(),
+            .Coordinator = prepared.GetDomainCoordinators(0),
+            .MinStep = prepared.GetMinStep(),
+            .MaxStep = prepared.GetMaxStep(),
+        });
+        WaitForWriteCompleted(runtime, sender);
+        const ui64 retries = GetCumulativeCounter(runtime, shard, "DataShard/TxTabletNotReady") - before;
+        WaitForContent(server, sender, "/Root/Table/Stream", expected);
+
+        UNIT_ASSERT_C(retries > 0, "The write must encounter cold pages");
+        if (limitMemory) {
+            // With a hard limit we must not pin the whole value family on a retry.
+            UNIT_ASSERT_C(retries > 4, "Expected demand reads under a memory limit, got " << retries << " retries");
+            return;
+        }
+        // Allow one index and one data page round per family, independent of row count.
+        UNIT_ASSERT_C(retries <= 4, "Expected batch precharge for CDC images, got " << retries << " retries");
+    }
+
+    Y_UNIT_TEST_TWIN(ImagePrechargeColumnFamily, SeparateFamily) {
+        CheckImagePrechargeColumnFamily(SeparateFamily, false);
+    }
+
+    Y_UNIT_TEST(ImagePrechargeWithMemoryLimit) {
+        CheckImagePrechargeColumnFamily(true, true);
+    }
+
+    Y_UNIT_TEST(ImagePrechargeSkipsReplacedRows) {
+        TPortManager portManager;
+        auto settings = TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
+            .SetUseRealThreads(false)
+            .SetDomainName("Root");
+        settings.AppConfig->MutableSharedCacheConfig()->SetMemoryLimit(0);
+        TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.GetAppData().FeatureFlags.SetEnableLocalDBBtreeIndex(false);
+        InitRoot(server, sender);
+
+        auto policy = NLocalDb::CreateDefaultTablePolicy();
+        policy->MinDataPageSize = 1;
+        const auto opts = SimpleTable()
+            .Columns({
+                {"key", "Uint32", true, false},
+                {"value", "Uint32", false, false, "extra"},
+            })
+            .Families({{.Name = "default"}, {.Name = "extra"}})
+            .Policy(policy.Get())
+            .ExecutorCacheSize(1);
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "Table", opts);
+        const ui64 shard = shards.at(0);
+
+        constexpr ui32 rowCount = 8;
+        std::vector<TCell> cells;
+        for (ui32 key = 1; key <= rowCount; ++key) {
+            cells.push_back(TCell::Make(key));
+            cells.push_back(TCell::Make(key * 10));
+        }
+        Upsert(runtime, sender, shard, tableId, {}, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE, {1, 2}, cells);
+        UNIT_ASSERT_VALUES_EQUAL(CompactTable(runtime, shard, tableId).GetStatus(),
+            NKikimrTxDataShard::TEvCompactTableResult::OK);
+
+        // All but the first row now have a complete replacement in memory.
+        auto replace = MakeWriteRequest({}, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_REPLACE, tableId,
+            {1, 2}, std::vector<TCell>(cells.begin() + 2, cells.end()));
+        NKikimr::Write(runtime, sender, shard, std::move(replace), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        WaitTxNotification(server, sender, AsyncAlterAddStream(server, "/Root", "Table",
+            NewAndOldImages(NKikimrSchemeOp::ECdcStreamFormatJson, "Stream", false, false)));
+        const auto currentTableId = ResolveTableId(server, sender, "/Root/Table");
+        RebootTablet(runtime, shard, sender);
+
+        ui32 dataPages = 0;
+        auto observePages = runtime.AddObserver<NSharedCache::TEvRequest>([&](auto& ev) {
+            if (ev->Get()->PageCollection->Label().TabletID() == shard &&
+                ev->Cookie == static_cast<ui64>(NSharedCache::ERequestTypeCookie::Transaction))
+            {
+                for (const auto& page : ev->Get()->Pages) {
+                    dataPages += page.Type == NTable::NPage::EPage::DataPage;
+                }
+            }
+        });
+        Upsert(runtime, sender, shard, currentTableId, {}, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE, {1, 2}, cells);
+        // Only the first row needs a key page and a value page from disk.
+        UNIT_ASSERT_VALUES_EQUAL(dataPages, 1 + 1);
     }
 
     Y_UNIT_TEST_TWIN(InitialScanPrecharge, KeysOnly) {

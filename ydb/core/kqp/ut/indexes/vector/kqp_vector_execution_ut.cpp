@@ -217,8 +217,13 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
             Y_DEFER { memory.DecreaseUsage(available); };
 
             const auto beforeFallback = fallback->Val();
-            const auto overloaded = search();
-            UNIT_ASSERT_VALUES_EQUAL_C(overloaded.GetStatus(), NYdb::EStatus::OVERLOADED, overloaded.GetIssues().ToString());
+            const auto rejected = search();
+            const auto issues = rejected.GetIssues().ToString();
+            // DQ can reject the fallback during placement on this single-node cluster
+            // or during compute task admission if the placement estimate allows it.
+            UNIT_ASSERT_C(rejected.GetStatus() == NYdb::EStatus::OVERLOADED
+                || (rejected.GetStatus() == NYdb::EStatus::PRECONDITION_FAILED
+                    && issues.find("Not enough resources to execute query locally") != std::string::npos), issues);
             UNIT_ASSERT_VALUES_EQUAL(started->Val(), before + 1);
             UNIT_ASSERT_VALUES_EQUAL(fallback->Val(), beforeFallback + 1);
         }

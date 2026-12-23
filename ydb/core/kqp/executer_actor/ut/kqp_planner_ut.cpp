@@ -216,12 +216,12 @@ Y_UNIT_TEST_SUITE(KqpPlanner) {
         }
     }
 
-    Y_UNIT_TEST(VectorScoreTasksStayOnExecuterNode) {
+    Y_UNIT_TEST(VectorScoreTasksKeepRemotePlacement) {
         TKikimrRunner kikimr(TKikimrSettings().SetNodeCount(2).SetUseRealThreads(false).SetWithSampleTables(false));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         const auto executer = runtime.AllocateEdgeActor();
-        const auto localService = MakeKqpNodeServiceID(executer.NodeId());
         const auto remoteNode = runtime.GetNodeId(1);
+        const auto remoteService = MakeKqpNodeServiceID(remoteNode);
         NActors::TBlockEvents<TEvKqpNode::TEvStartKqpTasksRequest> requests(runtime, [&](const auto& ev) {
             return ev->Sender == executer;
         });
@@ -247,8 +247,8 @@ Y_UNIT_TEST_SUITE(KqpPlanner) {
             input.Meta.VectorSearchSettings = graph.GetMeta().Allocate<NKikimrTxDataShard::TKqpVectorSearchSettings>();
             input.Meta.VectorSearchSettings->SetScoreColumnIndex(0);
 
-            NKikimrKqp::TKqpNodeResources remoteResources;
-            remoteResources.SetNodeId(remoteNode);
+            NKikimrKqp::TKqpNodeResources localResources;
+            localResources.SetNodeId(executer.NodeId());
             NWilson::TSpan span;
             TKqpPlanner planner({
                 .TasksGraph = graph,
@@ -261,7 +261,7 @@ Y_UNIT_TEST_SUITE(KqpPlanner) {
                 .StatsReportingSettings = {},
                 .RlPath = {},
                 .ExecuterSpan = span,
-                .ResourcesSnapshot = {remoteResources},
+                .ResourcesSnapshot = {localResources},
                 .ExecuterRetriesConfig = config.GetExecuterRetriesConfig(),
                 .MkqlMemoryLimit = 0,
                 .AsyncIoFactory = nullptr,
@@ -276,22 +276,26 @@ Y_UNIT_TEST_SUITE(KqpPlanner) {
                 .EnableWatermarks = false,
             });
             UNIT_ASSERT(!planner.PlanExecution());
-            UNIT_ASSERT_VALUES_EQUAL(task.Meta.ExpectedNodeId.value(), executer.NodeId());
+            UNIT_ASSERT_VALUES_EQUAL(task.Meta.ExpectedNodeId.value(), remoteNode);
 
             planner.Submit();
-            const auto [retrySent, retryError] = planner.SendStartKqpTasksRequest(0, localService);
+            const auto [retrySent, retryError] = planner.SendStartKqpTasksRequest(0, remoteService);
             UNIT_ASSERT(retrySent);
             UNIT_ASSERT(!retryError);
-            const auto [extraRetrySent, extraRetryError] = planner.SendStartKqpTasksRequest(0, localService);
+            const auto [extraRetrySent, extraRetryError] =
+                planner.SendStartKqpTasksRequest(0, MakeKqpNodeServiceID(executer.NodeId()));
             UNIT_ASSERT(!extraRetrySent);
             UNIT_ASSERT(!extraRetryError);
             return true;
         });
 
         runtime.WaitFor("initial start and retry", [&] { return requests.size() == 2; }, TDuration::Seconds(5));
-        for (const auto& request : requests) {
-            UNIT_ASSERT_VALUES_EQUAL(request->GetRecipientRewrite().NodeId(), executer.NodeId());
-        }
+        UNIT_ASSERT(AnyOf(requests, [&](const auto& request) {
+            return request->GetRecipientRewrite().NodeId() == remoteNode;
+        }));
+        UNIT_ASSERT(AnyOf(requests, [&](const auto& request) {
+            return request->GetRecipientRewrite().NodeId() == executer.NodeId();
+        }));
     }
 
     Y_UNIT_TEST_TWIN(NoStreamingReadinessDuringShutdown, ComputeStateFirst) {

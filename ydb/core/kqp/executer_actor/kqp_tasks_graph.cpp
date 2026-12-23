@@ -3525,12 +3525,6 @@ static const NKikimrKqp::TKqpTableSinkSettings& GetEffectiveTableSinkSettings(
 }
 
 bool TKqpTasksGraph::StageNeedsLocalPlacement(const NKqpProto::TKqpPhyStage& stage, const TStageInfo& stageInfo) const {
-    if (stage.InputsSize() == 1 && stage.GetInputs(0).HasVectorSearch()
-        && stage.GetInputs(0).GetVectorSearch().HasScoreColumnName()) {
-        // The local worker understands the synthetic score column emitted by this plan.
-        return true;
-    }
-
     for (const auto& transform : stage.GetOutputTransforms()) {
         if (transform.HasInternalSink()) {
             // BuildInternalOutputTransform always sets Type = KqpTableSinkName for these, unconditionally.
@@ -4510,7 +4504,9 @@ void TKqpTasksGraph::CountComputeTasks(TStageInfo& stageInfo, const ui32 nodesCo
         }
     }
 
-    // AddTask propagates a local placement requirement to the shared column of a COPY group.
+    // Tasks writing through the shared per-query buffer actor must run on the executer's own node (see
+    // StageNeedsLocalPlacement, mirrors the old NeedToRunLocally). A write stage is not expected to be COPY, but if it
+    // is, AddTask propagates this pin to the group's shared column (root) so the whole column stays co-located and local.
     std::optional<ui64> pinnedNode;
     if (StageNeedsLocalPlacement(stage, stageInfo)) {
         pinnedNode = GetMeta().ExecuterId.NodeId();

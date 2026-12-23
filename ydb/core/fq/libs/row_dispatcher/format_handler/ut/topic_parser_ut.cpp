@@ -724,6 +724,7 @@ Y_UNIT_TEST_SUITE(TestJsonParser) {
                 type << ';';
             }
             type << "]]";
+            ExpectedBatches = 0;
             const auto before = fallbacks->Val();
             CheckSuccess(MakeParser({ { "v", type }, { "v", object ? "[DictType; [DataType; String]; [DataType; Int32]]"
                                                                    : "[ListType; [DataType; Int32]]" } }, [](ui64 rows, auto) {

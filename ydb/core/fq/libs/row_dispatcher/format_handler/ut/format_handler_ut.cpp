@@ -638,6 +638,30 @@ Y_UNIT_TEST_SUITE(TestFormatHandler) {
         }), false) });
     }
 
+    Y_UNIT_TEST_F(MalformedNestedReplayIsShared, TProjectionIsolationFixture) {
+        for (bool shared : { false, true }) {
+            for (bool skip : { false, true }) {
+                MakeHandler(skip, {}, shared);
+                auto x = AddClient("[StructType; [[x; [DataType; Int32]]]]");
+                auto y = AddClient("[StructType; [[y; [DataType; Int32]]]]");
+                x->ExpectedErrors = y->ExpectedErrors = skip ? 0 : 1;
+                Handler->ParseRecords({ GetRecord(42, R"({"v":{"y":1,"x":truX}})"), GetRecord(43, R"({"v":{"x":2,"y":2}})") });
+                for (const auto& client : { x, y }) {
+                    if (skip) {
+                        auto cell = MakeIntrusive<TCheckedCell>(client->Columns.front().TypeYson, [](const auto& v) {
+                            UNIT_ASSERT_VALUES_EQUAL(v.GetElement(0).template Get<i32>(), 2);
+                        });
+                        CheckData(client, { 43 }, TBatch{ TRow().AddCell(cell, false) });
+                    } else {
+                        CheckData(client, {}, {});
+                        UNIT_ASSERT_VALUES_EQUAL(client->Errors.size(), 1);
+                        UNIT_ASSERT(client->Errors.front().GetErrorMessage().Contains("offset 42"));
+                    }
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST_F(UniqueFieldReleasesExceptionalReplay, TProjectionIsolationFixture) {
         MakeHandler(true);
         auto client = AddClient("[DataType; Int32]");

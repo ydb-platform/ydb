@@ -40,7 +40,7 @@ public:
         } else {
             const auto& clientCertificates = msg.FindClientCert();
             if (!clientCertificates.empty()) {
-                TBase::SetPeerCertificate(TString(clientCertificates.front()));
+                TBase::SetClientCertificate(TString(clientCertificates.front()));
             }
         }
         // Don`t require admin access for GetNodeConfigRequest

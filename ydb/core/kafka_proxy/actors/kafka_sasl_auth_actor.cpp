@@ -370,7 +370,7 @@ void TKafkaSaslAuthActor::SendMtlsAuthRequest(const NActors::TActorContext&) {
         .Ticket = ClientCert,
         .Database = DatabasePath,
         .TraceContext = {TStringBuilder() << Address, RequestId},
-        .TicketIsPeerCertificate = true,
+        .TicketIsClientCertificate = true,
     }));
     Become(&TKafkaSaslAuthActor::StateTicketResolve);
 }

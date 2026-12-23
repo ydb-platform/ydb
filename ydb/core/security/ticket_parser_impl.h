@@ -1085,10 +1085,10 @@ private:
                 {"database", ev->Get()->Database});
         }
 
-        const bool isPeerCertificate = ev->Get()->TicketIsPeerCertificate;
+        const bool isClientCertificate = ev->Get()->TicketIsClientCertificate;
         TStringBuf ticket;
         TStringBuf ticketType;
-        if (!isPeerCertificate) {
+        if (!isClientCertificate) {
             CrackTicket(ev->Get()->Ticket, ticket, ticketType);
         }
         // Checked before the cache lookup: certificate records are keyed by the certificate text,
@@ -1096,10 +1096,10 @@ private:
         // The explicit "Certificate <PEM>" form is a certificate too, although it does not start with a PEM header.
         const bool isCertificate = IsTicketCertificate(ev->Get()->Ticket)
             || ticketType == TDerived::TTokenRecord::CertificateAuthType;
-        if (isCertificate != isPeerCertificate) {
+        if (isCertificate != isClientCertificate) {
             CounterTicketsReceived->Inc();
             TEvTicketParser::TError error;
-            error.Message = isPeerCertificate
+            error.Message = isClientCertificate
                 ? "Peer certificate is not in PEM format"
                 : "Certificate is not accepted as a ticket";
             error.Retryable = false;
@@ -1112,7 +1112,7 @@ private:
             Send(ev->Sender, new TEvTicketParser::TEvAuthorizeTicketResult(ev->Get()->Ticket, error), 0, ev->Cookie);
             return;
         }
-        if (isPeerCertificate) {
+        if (isClientCertificate) {
             ticket = ev->Get()->Ticket;
             ticketType = TDerived::TTokenRecord::CertificateAuthType;
         }

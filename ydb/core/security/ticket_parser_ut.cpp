@@ -820,7 +820,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
             .Ticket = TString(clientCert.Certificate),
             .TraceContext = {PEER_NAME, REQUEST_ID},
-            .TicketIsPeerCertificate = true,
+            .TicketIsClientCertificate = true,
         })), 0);
 
         TAutoPtr<IEventHandle> handle;
@@ -857,11 +857,11 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
 
         const TString certificate(clientCert.Certificate);
 
-        auto authorize = [&](const TString& ticket, bool isPeerCertificate) {
+        auto authorize = [&](const TString& ticket, bool isClientCertificate) {
             runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
                 .Ticket = ticket,
                 .TraceContext = {PEER_NAME, REQUEST_ID},
-                .TicketIsPeerCertificate = isPeerCertificate,
+                .TicketIsClientCertificate = isClientCertificate,
             })), 0);
             TAutoPtr<IEventHandle> handle;
             auto* result = runtime->GrabEdgeEvent<TEvTicketParser::TEvAuthorizeTicketResult>(handle);
@@ -918,7 +918,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
             .Ticket = TString(clientCert.Certificate),
             .TraceContext = {PEER_NAME, REQUEST_ID},
-            .TicketIsPeerCertificate = true,
+            .TicketIsClientCertificate = true,
         })), 0);
 
         TAutoPtr<IEventHandle> handle;
@@ -973,7 +973,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
             .Ticket = TString(clientCert.Certificate),
             .TraceContext = {PEER_NAME, REQUEST_ID},
-            .TicketIsPeerCertificate = true,
+            .TicketIsClientCertificate = true,
         })), 0);
 
         TAutoPtr<IEventHandle> handle;
@@ -1030,7 +1030,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
             .Ticket = TString(clientCert.Certificate),
             .TraceContext = {PEER_NAME, REQUEST_ID},
-            .TicketIsPeerCertificate = true,
+            .TicketIsClientCertificate = true,
         })), 0);
 
         TAutoPtr<IEventHandle> handle;
@@ -1085,7 +1085,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
             .Ticket = TString(clientCert.Certificate),
             .TraceContext = {PEER_NAME, REQUEST_ID},
-            .TicketIsPeerCertificate = true,
+            .TicketIsClientCertificate = true,
         })), 0);
 
         TAutoPtr<IEventHandle> handle;
@@ -1133,7 +1133,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
             .Ticket = TString(clientCert.Certificate),
             .TraceContext = {PEER_NAME, REQUEST_ID},
-            .TicketIsPeerCertificate = true,
+            .TicketIsClientCertificate = true,
         })), 0);
 
         TAutoPtr<IEventHandle> handle;
@@ -1181,7 +1181,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
             .Ticket = TString(clientCert.Certificate),
             .TraceContext = {PEER_NAME, REQUEST_ID},
-            .TicketIsPeerCertificate = true,
+            .TicketIsClientCertificate = true,
         })), 0);
 
         TAutoPtr<IEventHandle> handle;
@@ -1230,7 +1230,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
             .Ticket = TString(clientCert.Certificate),
             .TraceContext = {PEER_NAME, REQUEST_ID},
-            .TicketIsPeerCertificate = true,
+            .TicketIsClientCertificate = true,
         })), 0);
 
         TAutoPtr<IEventHandle> handle;

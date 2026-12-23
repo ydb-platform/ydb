@@ -3257,6 +3257,7 @@ $('#move-data').on('shown.bs.modal', function() {
 });
 $('#rebalance').on('shown.bs.modal', function() {
     $('#balancer_max_movements').focus();
+    refreshMoveHistory();
 });
 $('#move_data_subactors').attr('href', '?TabletID=' + hiveId + '&page=Subactors');
 $('#move_data_groups, #move_data_storage_pool').on('input', resetMoveDataPreview);
@@ -3515,9 +3516,11 @@ function rebalanceTablets() {
 }
 
 var rebalanceDialogGeneration = 0;
+var rebalanceDialogVisible = false;
 
-$('#rebalance').on('show.bs.modal hide.bs.modal', function() {
+$('#rebalance').on('show.bs.modal hide.bs.modal', function(event) {
     ++rebalanceDialogGeneration;
+    rebalanceDialogVisible = event.type === 'show';
     $('#tenant_name').val('');
     $('#rebalance_error').text('');
 });
@@ -3780,13 +3783,26 @@ function getBalancerString(balancer) {
     return 'runs=' + balancer.TotalRuns + ' moves=' + balancer.TotalMovements;
 }
 
-function updateMoveHistory(result) {
-    if ('Moves' in result) {
+function updateMoveHistory(result, generation) {
+    if (!rebalanceDialogVisible || generation !== rebalanceDialogGeneration) {
+        return;
+    }
+    if (result && typeof result === 'object' && 'Moves' in result) {
         $('#move_history > tbody').empty();
         (result.Moves || []).forEach(function(move) {
             $(move).appendTo('#move_history > tbody');
         });
     }
+}
+
+function refreshMoveHistory() {
+    if (!rebalanceDialogVisible) {
+        return;
+    }
+    var generation = rebalanceDialogGeneration;
+    $.ajax({url: '?TabletID=' + hiveId + '&page=LandingData&moves=1&named_resources=0',
+        success: function(result){ updateMoveHistory(result, generation); }
+    });
 }
 
 // Capture immediately before a refresh, so a delayed response cannot reclaim focus.
@@ -3836,13 +3852,63 @@ function restoreNodeTableFocus(focus) {
     target.focus({preventScroll: true});
 }
 
-function fillDataShort(result) {
+function updateNamedResources(html) {
+    var body = document.getElementById('named_resource_rows');
+    var incoming = document.createElement('tbody');
+    incoming.innerHTML = html || '';
+    var rowsByName = new Map(Array.from(body.rows, function(row) {
+        return [row.cells[0].textContent, row];
+    }));
+    var selection = window.getSelection();
+    var savedSelection = selection && (body.contains(selection.anchorNode) || body.contains(selection.focusNode)) ? {
+        anchorNode: selection.anchorNode,
+        anchorOffset: selection.anchorOffset,
+        focusNode: selection.focusNode,
+        focusOffset: selection.focusOffset
+    } : null;
+
+    Array.from(incoming.rows).forEach(function(row, index) {
+        var name = row.cells[0].textContent;
+        var existing = rowsByName.get(name);
+        if (existing) {
+            // Keep unchanged cells, including their selected text nodes, attached.
+            Array.from(row.cells).forEach(function(cell, cellIndex) {
+                var existingCell = existing.cells[cellIndex];
+                if (existingCell.innerHTML !== cell.innerHTML) {
+                    existingCell.innerHTML = cell.innerHTML;
+                }
+            });
+            row = existing;
+            rowsByName.delete(name);
+        }
+        if (body.rows[index] !== row) {
+            body.insertBefore(row, body.rows[index] || null);
+        }
+    });
+    rowsByName.forEach(function(row) { row.remove(); });
+
+    // Moving a retained row can reset the browser's selection even when its text survives.
+    if (savedSelection && savedSelection.anchorNode.isConnected && savedSelection.focusNode.isConnected) {
+        var anchorNode = savedSelection.anchorNode;
+        var focusNode = savedSelection.focusNode;
+        var anchorLength = anchorNode.nodeType === Node.TEXT_NODE ? anchorNode.length : anchorNode.childNodes.length;
+        var focusLength = focusNode.nodeType === Node.TEXT_NODE ? focusNode.length : focusNode.childNodes.length;
+        if (savedSelection.anchorOffset <= anchorLength && savedSelection.focusOffset <= focusLength
+            && (selection.anchorNode !== anchorNode || selection.anchorOffset !== savedSelection.anchorOffset
+                || selection.focusNode !== focusNode || selection.focusOffset !== savedSelection.focusOffset))
+        {
+            selection.setBaseAndExtent(anchorNode, savedSelection.anchorOffset, focusNode, savedSelection.focusOffset);
+        }
+    }
+}
+
+function fillDataShort(result, generation) {
     if (!result || typeof result !== 'object' || !("TotalTablets" in result)) {
         toggleAlert();
         return false;
     }
     try {
-        updateMoveHistory(result);
+        updateMoveHistory(result, generation);
         if ("TotalTablets" in result) {
             var values = result.RunningTablets + ' of ' + result.TotalTablets;
             if (result.TotalTablets > 0) {
@@ -3881,8 +3947,12 @@ function fillDataShort(result) {
             $('#resourceScatterMemory').html(result.ScatterHtml.Memory);
             $('#resourceScatterNetwork').html(result.ScatterHtml.Network);
 
-            $('#named_resource_rows').html(result.NamedResourceRows);
-            $('#named_resources').prop('hidden', !result.NamedResourceRows);
+            if ("HasNamedResources" in result) {
+                $('#named_resources').prop('hidden', !result.HasNamedResources);
+            }
+            if ("NamedResourceRows" in result && document.getElementById('named_resources').open) {
+                updateNamedResources(result.NamedResourceRows);
+            }
             $('#types .box').attr({role: 'button', tabindex: '0'});
 
             $('#current_balancers > tbody > tr').remove();
@@ -3918,17 +3988,17 @@ function fillDataShort(result) {
     return true;
 }
 
-function onFreshDataShort(result) {
-    fillDataShort(result);
+function onFreshDataShort(result, generation) {
+    fillDataShort(result, generation);
     setTimeout(function(){updateDataShort();}, 500);
 }
 
-function onFreshDataLong(result, pollStateVersion) {
+function onFreshDataLong(result, pollStateVersion, generation) {
     var focus = captureNodeTableFocus();
     var i, nlen;
     try {
         updatingNodes = true;
-        if (!fillDataShort(result)) {
+        if (!fillDataShort(result, generation)) {
             throw new Error('Invalid LandingData response');
         }
         if ("Nodes" in result) {
@@ -4057,21 +4127,36 @@ function onFreshDataLong(result, pollStateVersion) {
 
 var switchToLong = false;
 
+function namedResourcesQuery() {
+    return '&named_resources=' + (document.getElementById('named_resources').open ? '1' : '0');
+}
+
+document.getElementById('named_resources').addEventListener('toggle', function() {
+    if (this.open) {
+        $.ajax({url: '?TabletID=' + hiveId + '&page=LandingData&named_resources=1',
+            success: function(result){ fillDataShort(result); },
+            error: toggleAlert
+        });
+    }
+});
+
 function updateDataShort() {
     if (switchToLong) {
         updateDataLong();
         return;
     }
-    $.ajax({url: ('?TabletID=' + hiveId + '&page=LandingData' + ($('#rebalance').hasClass('in') ? '&moves=1' : '')),
-        success: function(result){ onFreshDataShort(result); },
+    var generation = rebalanceDialogGeneration;
+    $.ajax({url: ('?TabletID=' + hiveId + '&page=LandingData' + namedResourcesQuery() + (rebalanceDialogVisible ? '&moves=1' : '')),
+        success: function(result){ onFreshDataShort(result, generation); },
         error: function(){ toggleAlert(); setTimeout(updateDataShort, 1000); }
     });
 }
 
 function updateDataLong() {
     var pollStateVersion = nodeStateVersion;
-    $.ajax({url: ('?TabletID=' + hiveId + '&page=LandingData&nodes=1&moves=1'),
-        success: function(result){ onFreshDataLong(result, pollStateVersion); },
+    var generation = rebalanceDialogGeneration;
+    $.ajax({url: ('?TabletID=' + hiveId + '&page=LandingData&nodes=1' + namedResourcesQuery() + (rebalanceDialogVisible ? '&moves=1' : '')),
+        success: function(result){ onFreshDataLong(result, pollStateVersion, generation); },
         error: function(){ toggleAlert(); setTimeout(updateDataLong, 1000); }
     });
 }
@@ -4237,7 +4322,11 @@ public:
         jsonData["AliveNodes"] = aliveNodes;
         jsonData["ResourceTotal"] = GetResourceValuesJson(Self->TotalRawResourceValues);
         jsonData["ResourceVariance"] = GetResourceValuesJson(Self->GetStDevResourceValues());
-        jsonData["NamedResourceRows"] = GetNamedResourceRowsHtml();
+        jsonData["HasNamedResources"] = !Self->NamedResourceRegistry.GetKnownNames().empty();
+        // Missing parameter preserves the legacy LandingData response for existing clients.
+        if (Cgi.Get("named_resources") != "0") {
+            jsonData["NamedResourceRows"] = GetNamedResourceRowsHtml();
+        }
         jsonData["BootQueueSize"] = Self->BootQueue.BootQueue.size();
         jsonData["WaitQueueSize"] = Self->BootQueue.WaitQueue.size();
         jsonData["HiveUptime"] = GetDurationString(TActivationContext::Now() - Self->StartTime());

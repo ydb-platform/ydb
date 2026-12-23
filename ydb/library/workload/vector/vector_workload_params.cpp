@@ -171,11 +171,11 @@ void TVectorWorkloadParams::Init() {
             }
             EmbeddingColumn = keyColumns.back();
 
-            // The SDK exposes both K-means and HNSW settings as TKMeansTreeSettings.
-            const auto& vectorSettings = std::get<NYdb::NTable::TKMeansTreeSettings>(index.GetIndexSettings()).Settings;
-            Metric = vectorSettings.Metric;
-            VectorOpts.VectorDimension = vectorSettings.VectorDimension;
-            VectorOpts.VectorType = ToString(vectorSettings.VectorType);
+            // Both K-means and HNSW expose their vector settings as TKMeansTreeSettings.
+            const auto& indexSettings = std::get<NYdb::NTable::TKMeansTreeSettings>(index.GetIndexSettings());
+            Metric = indexSettings.Settings.Metric;
+            VectorOpts.VectorDimension = indexSettings.Settings.VectorDimension;
+            VectorOpts.VectorType = ToString(indexSettings.Settings.VectorType);
 
             break;
         }

@@ -9,6 +9,8 @@ SRCS(
 
 PEERDIR(
     library/cpp/getopt
+    library/cpp/testing/common
+    ydb/public/api/grpc
     ydb/public/lib/ydb_cli/import
 )
 

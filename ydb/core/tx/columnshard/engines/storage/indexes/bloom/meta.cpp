@@ -44,6 +44,22 @@ std::optional<TFloatingScalarValue> GetFloatingScalarValue(const std::shared_ptr
     return result;
 }
 
+std::shared_ptr<arrow::Scalar> GetOppositeFloatingZero(const std::shared_ptr<arrow::Scalar>& scalar) {
+    std::shared_ptr<arrow::Scalar> result;
+    NArrow::SwitchType(scalar->type->id(), [&](const auto& type) {
+        using T = typename std::decay_t<decltype(type)>::T;
+        if constexpr (arrow::is_physical_floating_type<T>::value) {
+            using TScalar = typename arrow::TypeTraits<T>::ScalarType;
+            const auto value = static_cast<const TScalar&>(*scalar).value;
+            if (value == 0) {
+                result = std::make_shared<TScalar>(-value);
+            }
+        }
+        return true;
+    });
+    return result;
+}
+
 bool IsByteHashedType(const std::shared_ptr<arrow::DataType>& type) {
     return NArrow::SwitchType(type->id(), [](const auto& typeTag) {
         using T = typename std::decay_t<decltype(typeTag)>::T;
@@ -81,7 +97,7 @@ std::shared_ptr<arrow::Scalar> GetHashableScalar(
         return nullptr;
     }
     const auto hashValue = casted->scalar();
-    if (const auto floating = GetFloatingScalarValue(hashValue); floating && (!std::isfinite(floating->Value) || floating->Value == 0)) {
+    if (const auto floating = GetFloatingScalarValue(hashValue); floating && !std::isfinite(floating->Value)) {
         return nullptr;
     }
     const auto restored = arrow::compute::Cast(*casted, value->type);
@@ -185,23 +201,23 @@ bool TBloomIndexMeta::DoCheckValueImpl(const IBitsStorageViewer& data, const std
     YDB_LOG_VERIFY(op.GetOperation() == EOperation::Equals,
         {"op", op.DebugString()});
     const ui32 bitsCount = data.GetBitsCount();
-    if (!!category) {
+    const auto checkCandidate = [&](const std::shared_ptr<arrow::Scalar>& candidate) {
         for (ui64 hashSeed = 0; hashSeed < hashesCount; ++hashSeed) {
-            const ui64 hash = NArrow::NHash::TXX64::CalcForScalar(hashValue, hashSeed);
-            if (!data.Get(CombineHashes(*category, hash) % bitsCount)) {
+            const ui64 hash = NArrow::NHash::TXX64::CalcForScalar(candidate, hashSeed);
+            if (!data.Get((category ? CombineHashes(*category, hash) : hash) % bitsCount)) {
                 return false;
             }
         }
-    } else {
-        for (ui64 hashSeed = 0; hashSeed < hashesCount; ++hashSeed) {
-            const ui64 hash = NArrow::NHash::TXX64::CalcForScalar(hashValue, hashSeed);
-            if (!data.Get(hash % bitsCount)) {
-                return false;
-            }
-        }
-    }
+        return true;
+    };
 
-    return true;
+    if (checkCandidate(hashValue)) {
+        return true;
+    }
+    if (const auto oppositeZero = GetOppositeFloatingZero(hashValue)) {
+        return checkCandidate(oppositeZero);
+    }
+    return false;
 }
 
 std::optional<ui64> TBloomIndexMeta::DoCalcCategory(const NArrow::NAccessor::NSubColumns::TCanonicalSubColumnName& subColumnName) const {

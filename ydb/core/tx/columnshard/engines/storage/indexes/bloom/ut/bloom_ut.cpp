@@ -94,6 +94,17 @@ std::shared_ptr<NIndexes::TBloomIndexMeta> MakeBloomMeta(const double falsePosit
 
 using TBloomCheck = std::pair<std::shared_ptr<arrow::Scalar>, bool>;
 
+std::vector<TBloomCheck> MakeZeroChecks(const bool expected) {
+    return {
+        { std::make_shared<arrow::FloatScalar>(0.0f), expected },
+        { std::make_shared<arrow::FloatScalar>(-0.0f), expected },
+        { std::make_shared<arrow::DoubleScalar>(0.0), expected },
+        { std::make_shared<arrow::DoubleScalar>(-0.0), expected },
+        { std::make_shared<arrow::Int32Scalar>(0), expected },
+        { std::make_shared<arrow::UInt64Scalar>(0), expected },
+    };
+}
+
 void CheckBloomValues(
     const NScheme::TTypeInfo& columnType, const std::shared_ptr<arrow::Scalar>& storedValue, const std::vector<TBloomCheck>& checks) {
     const auto schema = MakeBloomSchema(columnType, NIndexes::NDefaults::FalsePositiveProbability, std::nullopt);
@@ -299,6 +310,26 @@ Y_UNIT_TEST_SUITE(TBloomIndexCheck) {
                 { std::make_shared<arrow::Int64Scalar>(-1000000), true },
                 { std::make_shared<arrow::Int64Scalar>(-2000000), false },
             });
+    }
+
+    Y_UNIT_TEST(FloatSignedZeroMatchesBothSigns) {
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Float), std::make_shared<arrow::FloatScalar>(0.0f), MakeZeroChecks(true));
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Float), std::make_shared<arrow::FloatScalar>(-0.0f), MakeZeroChecks(true));
+    }
+
+    Y_UNIT_TEST(DoubleSignedZeroMatchesBothSigns) {
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Double), std::make_shared<arrow::DoubleScalar>(0.0), MakeZeroChecks(true));
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Double), std::make_shared<arrow::DoubleScalar>(-0.0), MakeZeroChecks(true));
+    }
+
+    Y_UNIT_TEST(AbsentFloatingZeroIsSkipped) {
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Float), std::make_shared<arrow::FloatScalar>(1.5f), MakeZeroChecks(false));
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Double), std::make_shared<arrow::DoubleScalar>(1.5), MakeZeroChecks(false));
+    }
+
+    Y_UNIT_TEST(FloatingZeroAgainstIntegerColumn) {
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Int32), std::make_shared<arrow::Int32Scalar>(0), MakeZeroChecks(true));
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Int32), std::make_shared<arrow::Int32Scalar>(1), MakeZeroChecks(false));
     }
 }
 

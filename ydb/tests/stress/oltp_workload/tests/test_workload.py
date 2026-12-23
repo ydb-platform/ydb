@@ -12,7 +12,7 @@ import yatest.common
 
 from ydb.tests.stress.oltp_workload.workload import WorkloadRunner
 from ydb.tests.stress.oltp_workload.workload.type.secondary_index import WorkloadConfig, WorkloadSecondaryIndex
-from ydb.tests.stress.oltp_workload.workload.type.secondary_index_schema import FIXED_SCHEMAS, generate_table
+from ydb.tests.stress.oltp_workload.workload.type.secondary_index_schema import FIXED_SCHEMAS
 from ydb.tests.stress.common.instrumented_client import InstrumentedYdbClient
 from ydb.tests.library.stress.fixtures import StressFixture
 from ydb.tests.library.harness.util import LogLevels
@@ -81,16 +81,13 @@ class TestYdbWorkload(StressFixture):
             with WorkloadRunner(client, "idx_integration", 0) as runner:
                 workload = WorkloadSecondaryIndex(client, runner.name, threading.Event(), config, seed=42)
                 # Exercise both CLI variants regardless of the random schema distribution.
-                for online in (False, True):
-                    name = next(
-                        name for name in (f"test_{i}" for i in range(1000))
-                        if generate_table(workload.table_seeds(name)[0]).online == online
-                    )
+                for name, probability in (("test_online", 1.0), ("test_offline", 0.0)):
+                    config.online_probability = probability
                     workload.run_for_table(name, idx_test_path)
                     assert client.describe(workload.get_table_path(name)) is None
                 stats = workload.stats
                 assert stats["tables"] == 2
-                assert stats["committed"] + stats["aborted"] + stats["key_conflicts"] == 32
+                assert stats["committed"] + stats["key_conflicts"] == stats["attempts"] == 32
                 assert stats["committed"] > 0
                 assert stats["online_tables"] == 1
                 assert stats["built_indexes"] + stats["rejected_unique_builds"] == 2
@@ -137,7 +134,8 @@ class TestYdbWorkload(StressFixture):
                 assert result.returncode == 0, result.stderr
                 counters = json.loads(report.read_text())
                 assert counters["stopped_early"] == 1
-                assert counters["committed"] == counters["aborted"] == counters["key_conflicts"] == 0
+                assert counters["attempts"] == counters["committed"] == counters["key_conflicts"] == 0
+                assert counters["aborted_attempts"] == counters["unknown_commit_attempts"] == 0
                 assert counters["dml"] == counters["successful_dml"] == 0
                 # The JSON is written before the checker, so it cannot prove the index was read.
                 _, index_read, progress = result.stderr.partition(f"Reading {path}/by_v/indexImplTable...")

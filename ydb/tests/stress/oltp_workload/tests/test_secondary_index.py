@@ -95,7 +95,7 @@ def test_generated_schemas():
     index_counts = Counter()
     samples = 3000
     for seed in range(samples):
-        table = generate_table(seed)
+        table = generate_table(seed, online_probability=0.20)
         coverage = table.coverage()
         stats.update(coverage)
         index_counts[len(table.indexes)] += 1
@@ -119,7 +119,9 @@ def test_generated_schemas():
             key, cover = set(index.columns), set(index.cover)
             assert 1 <= len(key) == len(index.columns) <= 4
             assert len(cover) == len(index.cover) <= 4
-            assert key != pk and key <= columns
+            # SchemeShard allows a permutation of the primary key.
+            assert index.columns != list(range(table.primary_key_size))
+            assert key <= columns
             assert cover <= columns - pk - key
             indexed.update(key | cover)
         if table.defaults:
@@ -157,7 +159,8 @@ def test_generated_schemas():
 
 
 @pytest.mark.parametrize("endpoint", ["localhost:2135", "grpc://localhost:2135", "grpcs://localhost:2135"])
-def test_checker_failure_after_report(monkeypatch, caplog, endpoint):
+@pytest.mark.parametrize("exit_code,error", [(1, "CheckerFailed"), (3, "IndexMismatch"), (4, "CheckerReadFailed")])
+def test_checker_failure_after_report(monkeypatch, caplog, endpoint, exit_code, error):
     collector = MetricsCollector(MetricsPublisher())
     client = Mock(database="/Root", endpoint=endpoint, metrics_collector=collector)
     workload = secondary_index.WorkloadSecondaryIndex(client, "test", threading.Event(), seed=42)
@@ -174,24 +177,29 @@ def test_checker_failure_after_report(monkeypatch, caplog, endpoint):
         assert arg("--infly") == "1" and arg("--rows") == "512"
         assert Path(arg("--stop-file")) == stop_file and not stop_file.exists()
         assert command[-1] == "stress" and "--skip-check" not in command
-        report = _report(generate_table(schema_seed), dml_seed)
-        report.update(committed=510, dml=900, successful_dml=898)
+        report = _report(generate_table(schema_seed), dml_seed, committed=510)
+        report.update(dml=900, successful_dml=898)
         Path(arg("--json")).write_text(json.dumps(report))
         log.write(b"checker found inconsistent COVER")
-        return 1
+        return exit_code
 
     monkeypatch.setattr(secondary_index, "_run_process", fail_checker)
-    with pytest.raises(RuntimeError, match="exited with code 1"):
+    with pytest.raises(RuntimeError, match=f"exited with code {exit_code}"):
         workload.run_for_table("t", "idx_test")
     assert not workload.stats
+    assert workload.get_summary() == "Secondary index summary: tables checked=0, SUCCESS transactions=510"
     assert workload.schema_runs == {"random": 1}
     client.drop_table.assert_not_called()
     assert collector.metrics["by_operation"] == {
         "idx_test_transaction": {"success": 510, "fail": 2},
+        "idx_test_transaction_retry": {"success": 0, "fail": 1},
         "idx_test_dml": {"success": 898, "fail": 2},
         "idx_test_checker": {"success": 0, "fail": 1},
     }
-    for marker in ("schema_seed=", "dml_seed=", "CREATE TABLE", "idx_test -e", "inconsistent COVER"):
+    assert collector.metrics["by_error_type"][error] == 1
+    for marker in (
+        "schema_seed=", "dml_seed=", "CREATE TABLE", "idx_test -e", "idx_test --print-queries", "inconsistent COVER",
+    ):
         assert marker in caplog.text
 
 
@@ -210,7 +218,9 @@ def test_process_failure_with_broken_report(monkeypatch, caplog):
         workload.run_for_table("t", "idx_test")
     assert "process failed" in caplog.text
     client.drop_table.assert_not_called()
-    client.metrics_collector.record_query.assert_not_called()
+    client.metrics_collector.record_query.assert_called_once_with(
+        "idx_test_process", False, "ProcessFailed", secondary_index.__name__
+    )
 
 
 @pytest.mark.parametrize("shutdown", [True, False])
@@ -224,8 +234,13 @@ def test_reap_stuck_process(shutdown, tmp_path):
         process = popen.return_value.__enter__.return_value
         process.pid = 42
         process.poll.return_value = None
-        timeout = subprocess.TimeoutExpired("idx_test", secondary_index.WORKER_SHUTDOWN_TIMEOUT - 10)
-        process.wait.side_effect = [timeout, timeout, -9] if shutdown else [timeout, -9]
+
+        def wait(timeout=None):
+            if timeout is not None:
+                raise subprocess.TimeoutExpired("idx_test", timeout)
+            return -9
+
+        process.wait.side_effect = wait
         on_started = Mock()
         with pytest.raises(subprocess.TimeoutExpired):
             secondary_index._run_process(["idx_test"], stop, stop_file, Mock(), 600, on_started)
@@ -236,9 +251,10 @@ def test_reap_stuck_process(shutdown, tmp_path):
         process.wait.assert_called_with()
 
 
-def _report(table, seed):
+def _report(table, seed, *, committed=2):
     return {
-        "seed": seed, "committed": 2, "aborted": 1, "key_conflicts": 1,
+        "seed": seed, "committed": committed, "key_conflicts": 2, "attempts": committed + 2,
+        "aborted_attempts": 1, "unknown_commit_attempts": 0,
         "initial_sync_indexes": len(table.indexes),
         "built_indexes": int(table.online), "rejected_unique_builds": int(table.online),
         "dml": 9, "successful_dml": 7,
@@ -276,6 +292,7 @@ def test_timeout_preserves_report_metrics(monkeypatch, report_state):
     expected = {"idx_test_process": {"success": 0, "fail": 1}}
     if report_state in ("complete", "stopped"):
         expected["idx_test_transaction"] = {"success": 2, "fail": 2}
+        expected["idx_test_transaction_retry"] = {"success": 0, "fail": 1}
         expected["idx_test_dml"] = {"success": 7, "fail": 2}
     assert collector.metrics["by_operation"] == expected
     assert collector.metrics["by_error_type"]["TimeoutExpired"] == 1
@@ -303,8 +320,8 @@ def test_stop_before_first_transaction():
     workload = secondary_index.WorkloadSecondaryIndex(Mock(metrics_collector=collector), "test", stop)
     table = generate_table(42)
     report = _report(table, 1)
-    report.update(stopped_early=1, committed=0, aborted=0, key_conflicts=0, dml=0, successful_dml=0,
-                  built_indexes=0, rejected_unique_builds=0)
+    report.update(stopped_early=1, attempts=0, committed=0, aborted_attempts=0, key_conflicts=0,
+                  dml=0, successful_dml=0, built_indexes=0, rejected_unique_builds=0)
     workload._record_report("t", table, 1, report)
     assert workload.stats["tables"] == workload.stats["stopped_early"] == 1
     assert collector.metrics["total_queries"] == 0
@@ -344,6 +361,7 @@ def test_report_metrics_and_shutdown_cleanup(monkeypatch, tmp_path, early):
         stop.set()
         report = _report(generate_table(schema_seed), dml_seed)
         report["stopped_early"] = int(early)
+        report["unknown_commit_attempts"] = 1
         Path(command[command.index("--json") + 1]).write_text(json.dumps(report))
         return 0
 
@@ -352,12 +370,14 @@ def test_report_metrics_and_shutdown_cleanup(monkeypatch, tmp_path, early):
     client.drop_table.assert_not_called()
     assert workload.stats["tables"] == 1
     assert workload.stats["stopped_early"] == int(early)
+    assert workload.get_summary() == "Secondary index summary: tables checked=1, SUCCESS transactions=2"
     assert collector.metrics["by_operation"] == {
         "idx_test_transaction": {"success": 2, "fail": 2},
+        "idx_test_transaction_retry": {"success": 0, "fail": 2},
         "idx_test_dml": {"success": 7, "fail": 2},
     }
     saved = Counter(json.loads(line)["type"] for line in events.read_text().splitlines())
-    assert saved == {"success": 9, "Aborted": 1, "KeyConflict": 1, "FailedDml": 2}
+    assert saved == {"success": 9, "Aborted": 1, "UnknownCommit": 1, "KeyConflict": 2, "FailedDml": 2}
     publisher.flush()
     batch = publisher._send_buffer_to_server.call_args.args[0]
     sent = Counter()

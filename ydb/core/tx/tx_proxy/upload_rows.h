@@ -7,6 +7,10 @@ namespace Ydb {
     class Type;
 }
 
+namespace NKikimrTxDataShard {
+    class TIndexBuildUploadFence;
+}
+
 namespace NKikimr {
 
 class TSerializedCellVec;
@@ -22,6 +26,7 @@ enum class EUploadRowsMode {
 struct TColumnBuildTarget {
     ui64 BuildId;
     ui32 ColumnId;
+    ui64 SourceTabletId = 0;
 };
 
 using TUploadTypes = TVector<std::pair<TString, Ydb::Type>>;
@@ -37,7 +42,8 @@ IActor* CreateUploadRowsInternal(const TActorId& sender,
                                  bool writeToIndexImplTable = false,
                                  bool disableChangeCollection = false,
                                  ui64 cookie = 0,
-                                 TBackoff backoff = TBackoff(0));
+                                 TBackoff backoff = TBackoff(0),
+                                 const NKikimrTxDataShard::TIndexBuildUploadFence* indexBuildUploadFence = nullptr);
 
 // Fill one building column only where its value is still unset. This mode
 // updates existing rows and suppresses change collection as one operation.

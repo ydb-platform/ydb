@@ -2,6 +2,7 @@
 
 #include <library/cpp/monlib/encode/encoder.h>
 #include <library/cpp/monlib/encode/format.h>
+#include <library/cpp/monlib/encode/process_start_time.h>
 
 class IOutputStream;
 
@@ -21,9 +22,13 @@ namespace NMonitoring {
     };
 
     IMetricEncoderPtr EncoderJson(IOutputStream* out, int indentation = 0);
+    IMetricEncoderPtr EncoderJsonWithStartTime(
+        IOutputStream* out, int indentation = 0, ui32 defaultCommonStartTimeSeconds = GetProcessStartTimeSeconds());
 
     /// Buffered encoder will merge series with same labels into one.
     IMetricEncoderPtr BufferedEncoderJson(IOutputStream* out, int indentation = 0);
+    IMetricEncoderPtr BufferedEncoderJsonWithStartTime(
+        IOutputStream* out, int indentation = 0, ui32 defaultCommonStartTimeSeconds = GetProcessStartTimeSeconds());
 
     IMetricEncoderPtr EncoderCloudJson(IOutputStream* out,
                                        int indentation = 0,

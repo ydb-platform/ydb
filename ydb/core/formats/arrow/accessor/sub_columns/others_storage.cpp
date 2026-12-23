@@ -10,22 +10,23 @@
 #include <ydb/library/formats/arrow/simple_arrays_cache.h>
 
 #include <yql/essentials/types/binary_json/read.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
 TOthersData::TBuilderWithStats::TBuilderWithStats() {
     Builders = NArrow::MakeBuilders(GetSchema());
-    YDB_LOG_VERIFY(Builders.size() == 3);
-    YDB_LOG_VERIFY(Builders[0]->type()->id() == arrow::uint32()->id());
-    YDB_LOG_VERIFY(Builders[1]->type()->id() == arrow::uint32()->id());
-    YDB_LOG_VERIFY(Builders[2]->type()->id() == arrow::binary()->id());
+    YDB_LOG_VERIFY_OR_THROW(Builders.size() == 3);
+    YDB_LOG_VERIFY_OR_THROW(Builders[0]->type()->id() == arrow::uint32()->id());
+    YDB_LOG_VERIFY_OR_THROW(Builders[1]->type()->id() == arrow::uint32()->id());
+    YDB_LOG_VERIFY_OR_THROW(Builders[2]->type()->id() == arrow::binary()->id());
     RecordIndex = static_cast<arrow::UInt32Builder*>(Builders[0].get());
     KeyIndex = static_cast<arrow::UInt32Builder*>(Builders[1].get());
     Values = static_cast<arrow::BinaryBuilder*>(Builders[2].get());
 }
 
 void TOthersData::TBuilderWithStats::AddImpl(const ui32 recordIndex, const ui32 keyIndex, const std::string_view* value) {
-    YDB_LOG_VERIFY(Builders.size());
+    YDB_LOG_VERIFY_OR_THROW(Builders.size());
     if (StatsByKeyIndex.size() <= keyIndex) {
         StatsByKeyIndex.resize((keyIndex + 1) * 2);
     }
@@ -36,34 +37,34 @@ void TOthersData::TBuilderWithStats::AddImpl(const ui32 recordIndex, const ui32 
         LastRecordIndex = recordIndex;
         LastKeyIndex = keyIndex;
     } else {
-        YDB_LOG_VERIFY(*LastRecordIndex < recordIndex || (*LastRecordIndex == recordIndex/* && *LastKeyIndex < keyIndex*/));
+        YDB_LOG_VERIFY_OR_THROW(*LastRecordIndex < recordIndex || (*LastRecordIndex == recordIndex/* && *LastKeyIndex < keyIndex*/));
     }
-    TStatusValidator::Validate(RecordIndex->Append(recordIndex));
+    TStatusValidator::ValidateOrThrow(RecordIndex->Append(recordIndex));
     RTKeyIndexes.emplace_back(keyIndex);
     if (value) {
-        TStatusValidator::Validate(Values->Append(value->data(), value->size()));
+        TStatusValidator::ValidateOrThrow(Values->Append(value->data(), value->size()));
     } else {
-        TStatusValidator::Validate(Values->AppendNull());
+        TStatusValidator::ValidateOrThrow(Values->AppendNull());
     }
     ++RecordsCount;
 }
 
 TOthersData TOthersData::TBuilderWithStats::Finish(const TFinishContext& finishContext) {
-    YDB_LOG_VERIFY(Builders.size());
+    YDB_LOG_VERIFY_OR_THROW(Builders.size());
     auto arrRecordIndex = NArrow::FinishBuilder(std::move(Builders[0]));
     auto arrValues = NArrow::FinishBuilder(std::move(Builders[2]));
-    YDB_LOG_VERIFY(arrRecordIndex->type()->id() == arrow::uint32()->id());
+    YDB_LOG_VERIFY_OR_THROW(arrRecordIndex->type()->id() == arrow::uint32()->id());
     auto arrRecordIndexValue = std::static_pointer_cast<arrow::UInt32Array>(arrRecordIndex);
     std::optional<TDictStats> resultStats = finishContext.GetActualStats();
     if (finishContext.GetRemap()) {
         for (ui32 idx = 0; idx < RTKeyIndexes.size(); ++idx) {
-            YDB_LOG_VERIFY(RTKeyIndexes[idx] < finishContext.GetRemap()->size());
+            YDB_LOG_VERIFY_OR_THROW(RTKeyIndexes[idx] < finishContext.GetRemap()->size());
             const ui32 newIndex = (*finishContext.GetRemap())[RTKeyIndexes[idx]];
-            YDB_LOG_VERIFY(newIndex < finishContext.GetActualStats().GetColumnsCount());
-            TStatusValidator::Validate(KeyIndex->Append(newIndex));
+            YDB_LOG_VERIFY_OR_THROW(newIndex < finishContext.GetActualStats().GetColumnsCount());
+            TStatusValidator::ValidateOrThrow(KeyIndex->Append(newIndex));
             if (idx) {
                 const ui32 predKeyIndex = (*finishContext.GetRemap())[RTKeyIndexes[idx - 1]];
-                YDB_LOG_VERIFY((arrRecordIndexValue->Value(idx - 1) < arrRecordIndexValue->Value(idx)) ||
+                YDB_LOG_VERIFY_OR_THROW((arrRecordIndexValue->Value(idx - 1) < arrRecordIndexValue->Value(idx)) ||
                 (arrRecordIndexValue->Value(idx - 1) == arrRecordIndexValue->Value(idx) && predKeyIndex < newIndex),
                     {"r1", arrRecordIndexValue->Value(idx - 1)},
                     {"r2", arrRecordIndexValue->Value(idx)},
@@ -73,9 +74,9 @@ TOthersData TOthersData::TBuilderWithStats::Finish(const TFinishContext& finishC
         }
     } else {
         for (ui32 idx = 0; idx < RTKeyIndexes.size(); ++idx) {
-            TStatusValidator::Validate(KeyIndex->Append(RTKeyIndexes[idx]));
+            TStatusValidator::ValidateOrThrow(KeyIndex->Append(RTKeyIndexes[idx]));
             if (idx) {
-                YDB_LOG_VERIFY((arrRecordIndexValue->Value(idx - 1) < arrRecordIndexValue->Value(idx)) ||
+                YDB_LOG_VERIFY_OR_THROW((arrRecordIndexValue->Value(idx - 1) < arrRecordIndexValue->Value(idx)) ||
                 (arrRecordIndexValue->Value(idx - 1) == arrRecordIndexValue->Value(idx) && RTKeyIndexes[idx - 1] < RTKeyIndexes[idx]),
                     {"r1", arrRecordIndexValue->Value(idx - 1)},
                     {"r2", arrRecordIndexValue->Value(idx)},
@@ -152,20 +153,20 @@ TOthersData TOthersData::ApplyFilter(const TColumnFilter& filter, const TSetting
     for (auto it = filter.GetFilter().begin(); itOthersData.IsValid() && it != filter.GetFilter().end(); ++it) {
         for (; itOthersData.IsValid(); itOthersData.Next()) {
             if (itOthersData.GetRecordIndex() < filterIntervalStart) {
-                YDB_LOG_VERIFY(false);
+                YDB_LOG_VERIFY_OR_THROW(false);
             } else if (itOthersData.GetRecordIndex() < filterIntervalStart + *it) {
                 if (currentAcceptance) {
-                    YDB_LOG_VERIFY(shiftSkippedCount <= itOthersData.GetRecordIndex(),
+                    YDB_LOG_VERIFY_OR_THROW(shiftSkippedCount <= itOthersData.GetRecordIndex(),
                         {"shift", shiftSkippedCount},
                         {"recordIndex", itOthersData.GetRecordIndex()});
                     const ui32 filteredRecordIndex = itOthersData.GetRecordIndex() - shiftSkippedCount;
                     if (predRecordIndex) {
-                        YDB_LOG_VERIFY(*predRecordIndex <= filteredRecordIndex,
+                        YDB_LOG_VERIFY_OR_THROW(*predRecordIndex <= filteredRecordIndex,
                             {"pred", predRecordIndex},
                             {"index", filteredRecordIndex});
                     }
                     predRecordIndex = filteredRecordIndex;
-                    YDB_LOG_VERIFY(filteredRecordIndex < resultRecordsCount,
+                    YDB_LOG_VERIFY_OR_THROW(filteredRecordIndex < resultRecordsCount,
                         {"newRecordIndex", filteredRecordIndex},
                         {"count", resultRecordsCount},
                         {"shift", shiftSkippedCount},
@@ -202,7 +203,7 @@ TOthersData TOthersData::ApplyFilter(const TColumnFilter& filter, const TSetting
 }
 
 TOthersData TOthersData::Slice(const ui32 offset, const ui32 count, const TSettings& settings) const {
-    YDB_LOG_VERIFY(Records->GetColumnsCount() == 3);
+    YDB_LOG_VERIFY_OR_THROW(Records->GetColumnsCount() == 3);
     if (!count || !Records || !Records->num_rows()) {
         return TOthersData::BuildEmpty();
     }
@@ -231,9 +232,9 @@ TOthersData TOthersData::Slice(const ui32 offset, const ui32 count, const TSetti
         itOthersData.MoveToPosition(*startPosition);
         for (; itOthersData.IsValid() && itOthersData.GetRecordIndex() < offset + count; itOthersData.Next()) {
             NArrow::Append<arrow::UInt32Type>(*recordIndexBuilder, itOthersData.GetRecordIndex() - offset);
-            YDB_LOG_VERIFY(itOthersData.GetKeyIndex() < keyIndexDecoder.size());
+            YDB_LOG_VERIFY_OR_THROW(itOthersData.GetKeyIndex() < keyIndexDecoder.size());
             const ui32 newKeyIndex = keyIndexDecoder[itOthersData.GetKeyIndex()];
-            YDB_LOG_VERIFY(newKeyIndex < sliceStats.GetColumnsCount());
+            YDB_LOG_VERIFY_OR_THROW(newKeyIndex < sliceStats.GetColumnsCount());
             NArrow::Append<arrow::UInt32Type>(*keyIndexBuilder, keyIndexDecoder[itOthersData.GetKeyIndex()]);
         }
         auto recordIndexes = NArrow::FinishBuilder(std::move(recordIndexBuilder));
@@ -277,7 +278,7 @@ std::shared_ptr<TJsonPathAccessor> TOthersData::GetPathAccessor(TDictStats::TRes
 }
 
 NArrow::NAccessor::TJsonValueView TOthersData::TIterator::GetValue() const {
-    YDB_LOG_VERIFY(IsValid());
+    YDB_LOG_VERIFY_OR_THROW(IsValid());
     auto view = Values->GetView(CurrentIndex);
     return NArrow::NAccessor::TJsonValueView::OfBinaryJson(TStringBuf(view.data(), view.size()));
 }

@@ -100,6 +100,11 @@ namespace NKikimr {
 
         void TPeerGuidInfo::Parse(const NKikimrVDiskData::TSyncerVDiskEntry &pb) {
             Info = pb.GetSyncGuidInfo();
+            if (Info.GetState() == NKikimrBlobStorage::TSyncGuidInfo::Final) {
+                FinalGuidForReply = Info.GetGuid();
+            } else {
+                FinalGuidForReply = 0;
+            }
         }
 
         TString TPeerGuidInfo::ToString() const {
@@ -219,11 +224,13 @@ namespace NKikimr {
     void TSyncNeighbors::ApplyChanges(
             const TVDiskID& vDiskId,
             const NSyncer::TPeerSyncState& peerSyncState,
+            TInstant now,
+            TMonotonic monotonicNow,
             TDuration syncTimeInterval) {
-        TInstant schTime = TAppData::TimeProvider->Now() + syncTimeInterval;
         NSyncer::TPeerSyncState &ref = Neighbors[vDiskId].Get().PeerSyncState;
         ref = peerSyncState;
-        ref.SchTime = schTime;
+        ref.SchTime = now + syncTimeInterval;
+        ref.SchTimeMonotonic = monotonicNow + syncTimeInterval;
     }
 
     ////////////////////////////////////////////////////////////////////////////

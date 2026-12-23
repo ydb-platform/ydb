@@ -10,7 +10,7 @@ Paths are relative to the repository root. The CLI and HTTP details below come f
    ./ya make --build relwithdebinfo ydb/tests/stability/nemesis
    ```
 
-2. The resulting executable is ydb/tests/stability/nemesis/nemesis. Keep static/ beside it, or supply an absolute --static-location. The installer resolves the binary and relative assets beside the invoked executable, not the working directory.
+2. The resulting executable is ydb/tests/stability/nemesis/nemesis. The orchestrator serves its UI directly from the binary.
 3. Use the actual cluster YAML and, for a split configuration, the database template. The topology requires a recognized static_erasure or erasure and host location.rack; mirror-3-dc also requires location.data_center. Hosts/config may be top-level or under config. The first **sorted hostname** is the orchestrator; YAML order does not select it.
 4. Inspect the destination before installation: install deploys and starts nemesis-agent.service on every configured host, uses sudo, and defaults to /Berkanavt/nemesis. --install-root changes files, but does not give the service a distinct name. It cannot isolate two installations on the same host by itself.
 5. Once this deployment is within the task's scope, use the relevant form (replace example paths):

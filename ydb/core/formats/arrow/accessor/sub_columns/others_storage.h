@@ -11,6 +11,7 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_base.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
@@ -61,15 +62,15 @@ public:
             , ValuesReader(records->GetColumnVerified(2)) {
             if (RecordsCount) {
                 auto recordIndexChunk = RecordIndexReader.GetReadChunk(0);
-                YDB_LOG_VERIFY(recordIndexChunk.GetArray()->length() == RecordsCount);
+                YDB_LOG_VERIFY_OR_THROW(recordIndexChunk.GetArray()->length() == RecordsCount);
                 RecordIndex = std::static_pointer_cast<arrow::UInt32Array>(recordIndexChunk.GetArray());
 
                 auto keyIndexChunk = KeyIndexReader.GetReadChunk(0);
-                YDB_LOG_VERIFY(keyIndexChunk.GetArray()->length() == RecordsCount);
+                YDB_LOG_VERIFY_OR_THROW(keyIndexChunk.GetArray()->length() == RecordsCount);
                 KeyIndex = std::static_pointer_cast<arrow::UInt32Array>(keyIndexChunk.GetArray());
 
                 auto valuesChunk = ValuesReader.GetReadChunk(0);
-                YDB_LOG_VERIFY(valuesChunk.GetArray()->length() == RecordsCount);
+                YDB_LOG_VERIFY_OR_THROW(valuesChunk.GetArray()->length() == RecordsCount);
                 Values = std::static_pointer_cast<arrow::BinaryArray>(valuesChunk.GetArray());
             }
 
@@ -77,7 +78,7 @@ public:
         }
 
         bool SkipRecordTo(const ui32 recordIndex) {
-            YDB_LOG_VERIFY(IsValid());
+            YDB_LOG_VERIFY_OR_THROW(IsValid());
             if (recordIndex <= RecordIndex->Value(CurrentIndex)) {
                 return true;
             }
@@ -87,7 +88,7 @@ public:
                 return false;
             } else {
                 CurrentIndex = *idx;
-                YDB_LOG_VERIFY(recordIndex <= RecordIndex->Value(CurrentIndex));
+                YDB_LOG_VERIFY_OR_THROW(recordIndex <= RecordIndex->Value(CurrentIndex));
                 return CurrentIndex < RecordsCount;
             }
         }
@@ -98,21 +99,21 @@ public:
 
         void MoveToPosition(const ui32 index) {
             CurrentIndex = index;
-            YDB_LOG_VERIFY(IsValid());
+            YDB_LOG_VERIFY_OR_THROW(IsValid());
         }
 
         ui32 GetRecordIndex() const {
-            YDB_LOG_VERIFY(IsValid());
+            YDB_LOG_VERIFY_OR_THROW(IsValid());
             return RecordIndex->Value(CurrentIndex);
         }
 
         ui32 GetKeyIndex() const {
-            YDB_LOG_VERIFY(IsValid());
+            YDB_LOG_VERIFY_OR_THROW(IsValid());
             return KeyIndex->Value(CurrentIndex);
         }
 
         std::string_view GetRawValue() const {
-            YDB_LOG_VERIFY(IsValid());
+            YDB_LOG_VERIFY_OR_THROW(IsValid());
             auto view = Values->GetView(CurrentIndex);
             auto res = std::string_view(view.data(), view.size());
             return res;
@@ -121,23 +122,23 @@ public:
         // The Others store is always BinaryJson; exposed as (array, local index) like the column
         // iterator so the general iterator reads both uniformly.
         const arrow::Array& GetArray() const {
-            YDB_LOG_VERIFY(IsValid());
+            YDB_LOG_VERIFY_OR_THROW(IsValid());
             return *Values;
         }
         ui32 GetLocalIndex() const {
-            YDB_LOG_VERIFY(IsValid());
+            YDB_LOG_VERIFY_OR_THROW(IsValid());
             return CurrentIndex;
         }
 
         NArrow::NAccessor::TJsonValueView GetValue() const;
 
         bool HasValue() const {
-            YDB_LOG_VERIFY(IsValid());
+            YDB_LOG_VERIFY_OR_THROW(IsValid());
             return true;
         }
 
         bool Next() {
-            YDB_LOG_VERIFY(IsValid());
+            YDB_LOG_VERIFY_OR_THROW(IsValid());
             return ++CurrentIndex < RecordsCount;
         }
 
@@ -164,12 +165,12 @@ public:
     TOthersData(const TDictStats& stats, const std::shared_ptr<TGeneralContainer>& records)
         : Stats(stats)
         , Records(records) {
-        YDB_LOG_VERIFY(Records);
-        YDB_LOG_VERIFY(Records->num_columns() == 3,
+        YDB_LOG_VERIFY_OR_THROW(Records);
+        YDB_LOG_VERIFY_OR_THROW(Records->num_columns() == 3,
             {"count", Records->num_columns()});
-        YDB_LOG_VERIFY(Records->GetColumnVerified(0)->GetDataType()->id() == arrow::uint32()->id());
-        YDB_LOG_VERIFY(Records->GetColumnVerified(1)->GetDataType()->id() == arrow::uint32()->id());
-        YDB_LOG_VERIFY(Records->GetColumnVerified(2)->GetDataType()->id() == arrow::binary()->id());
+        YDB_LOG_VERIFY_OR_THROW(Records->GetColumnVerified(0)->GetDataType()->id() == arrow::uint32()->id());
+        YDB_LOG_VERIFY_OR_THROW(Records->GetColumnVerified(1)->GetDataType()->id() == arrow::uint32()->id());
+        YDB_LOG_VERIFY_OR_THROW(Records->GetColumnVerified(2)->GetDataType()->id() == arrow::binary()->id());
     }
 
     const std::shared_ptr<IChunkedArray>& GetValuesArray() const {

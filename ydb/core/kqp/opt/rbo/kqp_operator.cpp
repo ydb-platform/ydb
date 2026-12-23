@@ -83,9 +83,11 @@ TIntrusivePtr<TReplicate> TReplicate::Create(TIntrusivePtr<IOperator> input, TPo
     return TIntrusivePtr<TReplicate>(new TReplicate(std::move(input), pos, registry));
 }
 
-TIntrusivePtr<TOpReplicate> TReplicate::AddOutput() {
+TIntrusivePtr<TOpReplicate> TReplicate::AddOutput(TSubstitutions rebindings) {
+    Y_ENSURE(NextOutputIndex_ || rebindings.Keys().Empty(), "The primary Replicate output keeps the producer's IDs");
     Y_ENSURE(NextOutputIndex_ < std::numeric_limits<ui32>::max(), "Too many Replicate outputs");
     auto output = TIntrusivePtr<TOpReplicate>(new TOpReplicate(this, NextOutputIndex_));
+    output->Rebindings_ = std::move(rebindings);
     output->GetOutputIUs();
     ++NextOutputIndex_;
     return output;
@@ -511,6 +513,18 @@ TIntrusivePtr<TOpJoin> TOpJoin::WithInputs(TIntrusivePtr<IOperator> left, TIntru
         return MakeIntrusive<TOpJoin>(std::move(left), std::move(right), Pos, std::move(keys), MarkKeys, *MarkOutput);
     }
     return MakeIntrusive<TOpJoin>(std::move(left), std::move(right), Pos, JoinKind, std::move(keys), JoinFilters);
+}
+
+TOrderedIUs<> TOpJoin::GetInputShuffle(ui32 inputIndex) const {
+    const auto& shuffle = inputIndex == 0 ? Props.LeftShuffleBy : Props.RightShuffleBy;
+    if (shuffle) {
+        return *shuffle;
+    }
+    TOrderedIUs<> keys;
+    for (const auto& key : JoinKeys.Items()) {
+        keys.Append(inputIndex == 0 ? key.first : key.second);
+    }
+    return keys;
 }
 
 TJoinIUs::TPairs TOpJoin::GetAllKeys() const {

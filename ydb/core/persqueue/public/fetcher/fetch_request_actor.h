@@ -5,6 +5,8 @@
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/library/actors/core/actorsystem_fwd.h>
 
+#include <util/generic/hash_set.h>
+
 namespace NKikimr::NPQ {
 
 struct TPartitionFetchRequest {
@@ -33,7 +35,7 @@ struct TFetchRequestSettings {
     ui64 TotalMaxBytes = 0;
 
     bool RuPerRequest = false;
-    bool CanReadBatches = false;
+    THashSet<i32> SupportedBatchCodecs;
     ui64 RequestId = 0;
 
     TRlContext RlCtx = {};

@@ -52,7 +52,7 @@ namespace NKikimr {
             }
             TActorId logger = loggerSettings->LoggerActorId;
             for (auto it = Lines.begin(); it != Lines.end(); ++it) {
-                TActivationContext::Send(new IEventHandle(logger, TActorId(), new ::NActors::NLog::TEvLog(it->Priority, it->Component, it->Formatted)));
+                TActivationContext::Send(IEventHandle::Create(logger, TActorId(), NActors::NewEvent<::NActors::NLog::TEvLog>(it->Priority, it->Component, it->Formatted)));
             }
             Lines.clear();
         }
@@ -100,8 +100,8 @@ namespace NKikimr {
                     } \
                     TStringBuilder logStringBuilder; \
                     logStringBuilder << stream; \
-                    TActivationContext::Send(new IEventHandle(mSettings->LoggerActorId, TActorId(), \
-                        new ::NActors::NLog::TEvLog(mPriority, mComponent, (TString)logStringBuilder)); \
+                    TActivationContext::Send(IEventHandle::Create(mSettings->LoggerActorId, TActorId(), \
+                        NActors::NewEvent<::NActors::NLog::TEvLog>(mPriority, mComponent, (TString)logStringBuilder)); \
                 } else { \
                     if (!(isRelease)) { \
                         TStringBuilder logStringBuilder; \

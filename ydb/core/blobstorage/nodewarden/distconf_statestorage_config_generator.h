@@ -6,6 +6,8 @@
 
 namespace NKikimr::NStorage {
 
+    std::optional<TString> ValidateDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config);
+
     class TStateStoragePerPileGenerator {
     public:
         TStateStoragePerPileGenerator(THashMap<TString, std::vector<std::tuple<ui32, TNodeLocation>>>& nodes,

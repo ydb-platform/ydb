@@ -18,11 +18,11 @@ TActorId StartReplBroker(TTestActorRuntime& runtime) {
 
 void Query(TTestActorRuntime& runtime, const TActorId& brokerId, const TActorId& clientId, ui32 pdiskId,
         TReplTokenPriority priority, bool supportsYield = true) {
-    runtime.Send(brokerId, clientId, new TEvQueryReplToken(pdiskId, priority, supportsYield));
+    runtime.Send(brokerId, clientId, NActors::NewEvent<TEvQueryReplToken>(pdiskId, priority, supportsYield));
 }
 
 void Release(TTestActorRuntime& runtime, const TActorId& brokerId, const TActorId& clientId) {
-    runtime.Send(brokerId, clientId, new TEvReleaseReplToken);
+    runtime.Send(brokerId, clientId, NActors::NewEvent<TEvReleaseReplToken>());
 }
 
 } // anonymous namespace
@@ -81,7 +81,7 @@ Y_UNIT_TEST_SUITE(TReplBrokerPriority) {
         runtime.GrabEdgeEventRethrow<TEvReplToken>(holder);
         Query(runtime, brokerId, first, 1, 2);
         Query(runtime, brokerId, promoted, 1, 3);
-        runtime.Send(brokerId, promoted, new TEvUpdateReplTokenPriority(1));
+        runtime.Send(brokerId, promoted, NActors::NewEvent<TEvUpdateReplTokenPriority>(1));
         runtime.GrabEdgeEventRethrow<TEvYieldReplToken>(holder);
 
         Release(runtime, brokerId, holder);
@@ -105,7 +105,7 @@ Y_UNIT_TEST_SUITE(TReplBrokerPriority) {
         // the meantime, the deliberately simple Release + Query protocol may still grant the token to the old waiter.
         // The fresh request must use the latest priority, preempt a yield-capable waiter, and eventually make progress;
         // the stale handoff must neither leak nor duplicate the token.
-        runtime.Send(brokerId, holder, new TEvUpdateReplTokenPriority(0));
+        runtime.Send(brokerId, holder, NActors::NewEvent<TEvUpdateReplTokenPriority>(0));
         Release(runtime, brokerId, holder);
         runtime.GrabEdgeEventRethrow<TEvReplToken>(waiter);
 
@@ -132,9 +132,9 @@ Y_UNIT_TEST_SUITE(TReplBrokerPriority) {
         // Disabling the feature on an outstanding request must cancel the broker's pending advisory yield. Re-enabling
         // it with an urgent waiter present must produce a new event; if the old YieldRequested state were retained, the
         // broker would incorrectly suppress this request.
-        runtime.Send(brokerId, holder, new TEvUpdateReplTokenPriority(2, false));
+        runtime.Send(brokerId, holder, NActors::NewEvent<TEvUpdateReplTokenPriority>(2, false));
         Query(runtime, brokerId, urgent, 1, 0, true);
-        runtime.Send(brokerId, holder, new TEvUpdateReplTokenPriority(2, true));
+        runtime.Send(brokerId, holder, NActors::NewEvent<TEvUpdateReplTokenPriority>(2, true));
         runtime.GrabEdgeEventRethrow<TEvYieldReplToken>(holder);
 
         Release(runtime, brokerId, holder);
@@ -161,7 +161,7 @@ Y_UNIT_TEST_SUITE(TReplBrokerPriority) {
         // remaining stale winner does not support Yield, the now-urgent former holder waits for its normal Release.
         // This is a fairness delay, not a token leak: both requests must still make progress in ownership order.
         Release(runtime, brokerId, trigger);
-        runtime.Send(brokerId, holder, new TEvUpdateReplTokenPriority(0));
+        runtime.Send(brokerId, holder, NActors::NewEvent<TEvUpdateReplTokenPriority>(0));
         Release(runtime, brokerId, holder);
         runtime.GrabEdgeEventRethrow<TEvReplToken>(nonYielding);
         Query(runtime, brokerId, holder, 1, 0, true);
@@ -200,7 +200,7 @@ Y_UNIT_TEST_SUITE(TReplBrokerPriority) {
         runtime.GrabEdgeEventRethrow<TEvReplToken>(holder);
         Query(runtime, brokerId, first, 1, DefaultReplTokenPriority, false);
         Query(runtime, brokerId, second, 1, DefaultReplTokenPriority, false);
-        runtime.Send(brokerId, first, new TEvUpdateReplTokenPriority(DefaultReplTokenPriority, true));
+        runtime.Send(brokerId, first, NActors::NewEvent<TEvUpdateReplTokenPriority>(DefaultReplTokenPriority, true));
 
         Release(runtime, brokerId, holder);
         runtime.GrabEdgeEventRethrow<TEvReplToken>(first, TDuration::Seconds(5));

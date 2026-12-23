@@ -43,7 +43,7 @@ void TDDiskActor::CollectMemoryMetrics() {
     if (!IsPersistentBufferActor) {
         RecordOperationMetrics(TActivationContext::Monotonic());
     }
-    Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup(EWakeupTag::WakeupCollectMemoryMetrics));
+    Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>(EWakeupTag::WakeupCollectMemoryMetrics));
 }
 
 void TDDiskActor::RecordOperationMetrics(TMonotonic sampledAt) {

@@ -223,13 +223,10 @@ public:
     void FinalizePortionConstructor(const TSnapshot& finalizationSnapshot) {
         YDB_LOG_VERIFY(!!PortionConstructor);
         YDB_LOG_VERIFY(!PortionResult);
-        if (PortionConstructor->MutablePortionConstructor().GetType() == EPortionType::Compacted) {
-            auto* cPortion = static_cast<TCompactedPortionInfoConstructor*>(&PortionConstructor->MutablePortionConstructor());
-            if (!cPortion->GetAppearanceSnapshot()) {
-                cPortion->SetAppearanceSnapshot(finalizationSnapshot);
-            } else {
-                YDB_LOG_VERIFY(cPortion->GetAppearanceSnapshot()->Valid());
-            }
+        auto& portion = PortionConstructor->MutablePortionConstructor();
+        if (portion.GetType() == EPortionType::Compacted) {
+            // A rewrite preserves row versions, but the replacement portion first appears at rewrite commit.
+            static_cast<TCompactedPortionInfoConstructor&>(portion).SetAppearanceSnapshot(finalizationSnapshot);
         }
         PortionResult = PortionConstructor->Build(true);
         PortionConstructor.reset();

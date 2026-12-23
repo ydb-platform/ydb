@@ -109,8 +109,8 @@ class TProbeBatchResumeExecutorPool : public TBasicExecutorPool {
             const TActorId recipient = event->GetRecipientRewrite();
             const TActorId sender = event->Sender;
             const ui64 cookie = event->Cookie;
-            auto envelope = std::make_unique<TEvProbeBatchResume>(event.release());
-            event = std::make_unique<IEventHandle>(recipient, sender, envelope.release(), 0, cookie);
+            auto envelope = NActors::MakeEventUnique<TEvProbeBatchResume>(event.release());
+            event = IEventHandle::CreateUnique(recipient, sender, envelope.release(), 0, cookie);
         }
     }
 
@@ -167,7 +167,7 @@ public:
 #if defined(__linux__)
             router = NDDisk::TDDiskActorTestPeer::UsesRouter(*static_cast<NDDisk::TDDiskActor*>(Actor.Get()));
 #endif
-            ctx.Send(ev->Sender, new TEvGateState(Held.size(), IoCompletions, router,
+            ctx.Send(ev->Sender, NActors::NewEvent<TEvGateState>(Held.size(), IoCompletions, router,
                 NDDisk::TDDiskActorTestPeer::ReservedChunks(*static_cast<NDDisk::TDDiskActor*>(Actor.Get()))));
             return false;
         }
@@ -187,7 +187,7 @@ public:
         if (ev->GetTypeRewrite() != TEvProbeReservations::EventType) {
             return true;
         }
-        ctx.Send(ev->Sender, new TEvReservationsSettled(
+        ctx.Send(ev->Sender, NActors::NewEvent<TEvReservationsSettled>(
             NDDisk::TDDiskActorTestPeer::ReservationsSettled(*static_cast<NDDisk::TDDiskActor*>(Actor.Get()))));
         return false;
     }
@@ -397,7 +397,7 @@ public:
     void StopDDisk(ui32 diskIdx) {
         const auto wardenEdge = Runtime->AllocateEdgeActor();
         Runtime->RegisterService(MakeBlobStorageNodeWardenID(NodeId), wardenEdge);
-        Runtime->Send(new IEventHandle(Disks[diskIdx].DDiskServiceId, Edge,
+        Runtime->Send(IEventHandle::Create(Disks[diskIdx].DDiskServiceId, Edge,
             new TEvents::TEvPoison()));
         // Router callbacks can keep the actor in Stopping after poison. Gone
         // marks completed shutdown without racing it with a client probe.
@@ -423,13 +423,13 @@ public:
         const ui32 pdiskId = PDisks[pdiskIdx].PDiskId;
         TActorId pdiskServiceId = MakeBlobStoragePDiskID(NodeId, pdiskId);
 
-        Runtime->Send(new IEventHandle(pdiskServiceId, Edge,
-            new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStop, nullptr)));
+        Runtime->Send(IEventHandle::Create(pdiskServiceId, Edge,
+            NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStop, nullptr)));
         auto stopRes = Grab<NPDisk::TEvYardControlResult>();
         UNIT_ASSERT_VALUES_EQUAL(stopRes->Get()->Status, NKikimrProto::OK);
 
-        Runtime->Send(new IEventHandle(pdiskServiceId, Edge,
-            new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStart,
+        Runtime->Send(IEventHandle::Create(pdiskServiceId, Edge,
+            NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStart,
                 reinterpret_cast<void*>(&PDiskMainKey))));
         auto startRes = Grab<NPDisk::TEvYardControlResult>();
         UNIT_ASSERT_VALUES_EQUAL(startRes->Get()->Status, NKikimrProto::OK);
@@ -446,7 +446,7 @@ public:
     void WaitForReservationsSettled() {
         UNIT_ASSERT(ProbeReservations);
         const auto deadline = TInstant::Now() + TDuration::Seconds(30);
-        while (!SendAndGrab<TEvReservationsSettled>(new TEvProbeReservations())->Get()->Settled) {
+        while (!SendAndGrab<TEvReservationsSettled>(NActors::NewEvent<TEvProbeReservations>())->Get()->Settled) {
             UNIT_ASSERT_C(TInstant::Now() < deadline, "DDisk reservations did not settle");
             Sleep(TDuration::MilliSeconds(10));
         }
@@ -466,16 +466,16 @@ public:
     }
 
     void ForceCutLog(ui32 diskIdx) {
-        Runtime->Send(new IEventHandle(Disks[diskIdx].DDiskServiceId, Edge,
-            new NPDisk::TEvCutLog(0, 0, Max<ui64>(), 0, 0, 0, 0)));
+        Runtime->Send(IEventHandle::Create(Disks[diskIdx].DDiskServiceId, Edge,
+            NActors::NewEvent<NPDisk::TEvCutLog>(0, 0, Max<ui64>(), 0, 0, 0, 0)));
     }
 
     void Send(IEventBase* event, ui64 cookie = 0) {
-        Runtime->Send(new IEventHandle(DDiskServiceId, Edge, event, 0, cookie));
+        Runtime->Send(IEventHandle::Create(DDiskServiceId, Edge, event, 0, cookie));
     }
 
     void SendTo(ui32 diskIdx, IEventBase* event, ui64 cookie = 0) {
-        Runtime->Send(new IEventHandle(Disks[diskIdx].DDiskServiceId, Edge, event, 0, cookie));
+        Runtime->Send(IEventHandle::Create(Disks[diskIdx].DDiskServiceId, Edge, event, 0, cookie));
     }
 
     void DecreaseDispatchTimeout() {
@@ -1595,6 +1595,8 @@ NDDisk::TQueryCredentials ConnectTo(TTestContext& ctx, ui32 diskIdx, ui64 tablet
     auto freeResult = ctx.SendToAndGrab<NDDisk::TEvDeleteTabletChunksResult>(diskIdx,
         new NDDisk::TEvDeleteTabletChunks(creds2));
     AssertStatus<NDDisk::TEvDeleteTabletChunksResult>(freeResult, TReplyStatus::OK);
+    // The successful deletion dropped tablet2's connection, so reconnect it.
+    creds2 = ConnectTo(ctx, diskIdx, tablet2Id, 1);
 
     auto verifyAfterFree = [&](NDDisk::TQueryCredentials& c1, NDDisk::TQueryCredentials& c2) {
         // Tablet1 should still read its original data from both VChunks

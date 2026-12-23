@@ -79,6 +79,10 @@ TImportFromS3Response::TImportFromS3Response(TStatus&& status, Ydb::Operations::
     Metadata_.Settings.NumberOfRetries(metadata.settings().number_of_retries());
     Metadata_.Settings.IndexPopulationMode(TProtoAccessor::FromProto(metadata.settings().index_population_mode()));
 
+    if (metadata.settings().skip_checksum_validation()) {
+        Metadata_.Settings.SkipChecksumValidation(true);
+    }
+
     // progress
     Metadata_.Progress = TProtoAccessor::FromProto(metadata.progress());
     Metadata_.ItemsProgress = ItemsProgressFromProto(metadata.items_progress());

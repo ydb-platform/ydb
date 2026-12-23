@@ -1,0 +1,5 @@
+SELECT
+    ListReverse(ListFromRange(first_value, end_value)) AS value
+FROM
+    Input
+;

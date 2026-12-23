@@ -14,7 +14,8 @@ public:
     }
 
     virtual bool Execute(TTransactionContext& txc, const TActorContext&) override {
-        Self->GetOperationsManager().AbortTransactionOnExecute(*Self, 0, LockId, txc);
+        // MaybeAbortTransaction() marks the lock as Aborting before scheduling this transaction to prevent duplicate aborts.
+        Self->GetOperationsManager().DoAbortTransactionOnExecute(*Self, 0, LockId, txc);
         return true;
     }
 
@@ -30,13 +31,14 @@ private:
     ui64 LockId;
 };
 
-void TColumnShard::SubscribeLockIfNotAlready(const ui64 lockId, const ui32 lockNodeId) const {
-    auto& lock = OperationsManager->GetLockVerified(lockId);
-    if (!lock.IsSubscribed()) {
+const TLockFeatures& TColumnShard::RegisterLock(ui64 lockId, std::optional<ui32> lockNodeId) {
+    auto& lock = OperationsManager->GetOrCreateLock(lockId, Generation());
+    if (lockNodeId && !lock.IsSubscribed()) {
         lock.SetSubscribed();
         Send(NLongTxService::MakeLongTxServiceID(SelfId().NodeId()),
-            std::make_unique<NLongTxService::TEvLongTxService::TEvSubscribeLock>(lockId, lockNodeId));
+            std::make_unique<NLongTxService::TEvLongTxService::TEvSubscribeLock>(lockId, *lockNodeId));
     }
+    return lock;
 }
 
 void TColumnShard::TransactionToAbort(const ui64 lockId) {

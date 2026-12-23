@@ -7,6 +7,7 @@ import allure
 import logging
 import os
 import time as time_module
+import threading
 from typing import Optional
 
 import yatest.common
@@ -76,8 +77,7 @@ class StressUtilDeployer:
     nemesis_installed: bool
     hosts: list[str]
 
-    def __init__(self, binaries_deploy_path: str, cluster_path: str, yaml_config: str,
-                 static_location: Optional[str] = None):
+    def __init__(self, binaries_deploy_path: str, cluster_path: str, yaml_config: str):
         self.binaries_deploy_path = binaries_deploy_path
         self.nemesis_started = False
         self.nemesis_installed = False
@@ -85,7 +85,6 @@ class StressUtilDeployer:
         self.hosts = []
         self.cluster_path = cluster_path
         self.yaml_config = yaml_config
-        self.static_location = static_location
         self.nodes = _ssh_cluster_nodes(load_kafka_port=True)
         patch_max_suffix(1000000)
 
@@ -643,8 +642,6 @@ class StressUtilDeployer:
         )
         if database_config_location:
             cmd += f" --database-config-location {database_config_location}"
-        if self.static_location:
-            cmd += f" --static-location {self.static_location}"
         nemesis_log.append(f"Nemesis binary: {nemesis_binary}")
         nemesis_log.append(f"Cluster config: {yaml_config_location}")
         nemesis_log.append(f"Running: {cmd}")
@@ -917,16 +914,14 @@ class StressUtilDeployer:
             )
             return nemesis_log + [error_msg]
 
-    def delayed_nemesis_start(self, delay_seconds: int, stress_util_names: list[str]):
+    def delayed_nemesis_start(self, delay_seconds: int, stress_util_names: list[str], cancelled: threading.Event):
         """
         Starts nemesis with delay after workload begins
 
         Args:
             delay_seconds: Delay in seconds before starting nemesis
-
-        Note:
-            Creates a separate thread to handle the delayed start
-            and attaches detailed timing information to Allure report
+            stress_util_names: Workloads with at least one prepared host.
+            cancelled: Set when workload execution ends.
         """
         try:
             # Create log for Allure
@@ -954,8 +949,8 @@ class StressUtilDeployer:
                 attachment_type=allure.attachment_type.TEXT,
             )
 
-            # Wait specified time
-            time_module.sleep(delay_seconds)
+            if cancelled.wait(delay_seconds):
+                return
 
             # Update log
             actual_start_time = datetime.now()

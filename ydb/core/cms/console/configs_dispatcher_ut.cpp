@@ -1743,13 +1743,6 @@ Y_UNIT_TEST_SUITE(TConfigsDispatcherObservabilityTests) {
         return response->State;
     }
 
-    TString QueryStorageYaml(TTenantTestRuntime& runtime, TActorId dispatcherId) {
-        runtime.Send(new IEventHandle(dispatcherId, runtime.Sender, new TEvConfigsDispatcher::TEvGetStorageYamlRequest()));
-        TAutoPtr<IEventHandle> handle;
-        auto response = runtime.GrabEdgeEventRethrow<TEvConfigsDispatcher::TEvGetStorageYamlResponse>(handle);
-        return response->StorageYaml;
-    }
-
     TTenantTestConfig ConfigWithoutDispatcher() {
         TTenantTestConfig cfg = DefaultConsoleTestConfig();
         cfg.CreateConfigsDispatcher = false;
@@ -1974,25 +1967,12 @@ selector_config: []
         UNIT_ASSERT(state.SubscriptionsCount >= 0);
     }
 
-    Y_UNIT_TEST(TestGetStorageYamlRequestResponse) {
-        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
-        InitConfigsDispatcher(runtime);
-
-        TActorId dispatcherId = GetRuntimeDispatcherId(runtime);
-        TString storageYaml = QueryStorageYaml(runtime, dispatcherId);
-
-        UNIT_ASSERT(storageYaml.empty());
-    }
-
     Y_UNIT_TEST(TestSeedNodesInitialization) {
         NKikimrConfig::TAppConfig config;
-        TString storageYaml = "storage:\n  nodes:\n  - node1:2135\n  - node2:2135\n";
-        config.SetStartupStorageYaml(storageYaml);
 
         NConfig::TConfigsDispatcherInitInfo initInfo;
         initInfo.InitialConfig = config;
         initInfo.StartupConfigYaml = "config:\n  log_config:\n    cluster_name: test\n";
-        initInfo.StartupStorageYaml = storageYaml;
         initInfo.Labels["config_source"] = "seed_nodes";
         initInfo.DebugInfo = NConfig::TDebugInfo{};
 
@@ -2012,11 +1992,6 @@ selector_config: []
 
         UNIT_ASSERT_EQUAL(state.ConfigSource, EConfigSource::SeedNodes);
         UNIT_ASSERT_VALUES_EQUAL(state.ConfigSourceLabel, "seed_nodes");
-        UNIT_ASSERT(state.HasStorageYaml);
-        UNIT_ASSERT(state.StorageYamlSize > 0);
-
-        TString retrievedStorageYaml = QueryStorageYaml(runtime, dispatcherId);
-        UNIT_ASSERT_VALUES_EQUAL(retrievedStorageYaml, storageYaml);
     }
 
     Y_UNIT_TEST(TestDynamicConfigInitialization) {
@@ -2045,11 +2020,6 @@ selector_config: []
 
         UNIT_ASSERT_EQUAL(state.ConfigSource, EConfigSource::DynamicConfig);
         UNIT_ASSERT_VALUES_EQUAL(state.ConfigSourceLabel, "dynamic");
-        UNIT_ASSERT(!state.HasStorageYaml);
-        UNIT_ASSERT_VALUES_EQUAL(state.StorageYamlSize, 0);
-
-        TString retrievedStorageYaml = QueryStorageYaml(runtime, dispatcherId);
-        UNIT_ASSERT(retrievedStorageYaml.empty());
     }
 
     Y_UNIT_TEST(TestUnknownConfigSource) {
@@ -2076,7 +2046,6 @@ selector_config: []
 
         UNIT_ASSERT_EQUAL(state.ConfigSource, EConfigSource::DynamicConfig);
         UNIT_ASSERT(state.ConfigSourceLabel.empty());
-        UNIT_ASSERT(!state.HasStorageYaml);
     }
 
     // The dispatcher computes unknown/deprecated fields for the *resolved* config it
@@ -2208,7 +2177,6 @@ selector_config: []
                 }
             },
             "current_json_config": {},
-            "has_storage_yaml": false,
             "yaml_config": "",
             "unknown_fields": [],
             "initial_json_config": {

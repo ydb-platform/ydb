@@ -42,6 +42,7 @@ extern const std::string YqlAgentUserName;
 extern const std::string TabletBalancerUserName;
 extern const std::string PermissionCacheUserName;
 extern const std::string ReplicatedTableTrackerUserName;
+extern const std::string ChaosReplicatedTableTrackerUserName;
 extern const std::string ChunkReplicaCacheUserName;
 extern const std::string SignatureKeysmithUserName;
 

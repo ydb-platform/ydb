@@ -2285,7 +2285,7 @@ TNodeResult TSqlExpression::YqlXorSubExpr(
 
     if (alt.HasBlock3()) {
         Token(alt.GetBlock3().GetToken1());
-        Ctx_.IncrementMonCounter("sql_features", "IsCompactHint");
+        return UnsupportedYqlSelect(Ctx_, "COMPACT");
     }
 
     TNodeResult rhs = [&]() {
@@ -2302,12 +2302,9 @@ TNodeResult TSqlExpression::YqlXorSubExpr(
 
     TNodePtr expr;
     if (auto source = GetYqlSource(*rhs)) {
-        expr = BuildYqlInSubquery(std::move(source), std::move(lhs), alt.HasBlock3());
+        expr = BuildYqlInSubquery(std::move(source), std::move(lhs));
     } else {
         TNodePtr hints = BuildTuple(Ctx_.Pos(), {});
-        if (alt.HasBlock3()) {
-            hints = BuildTuple(Ctx_.Pos(), {BuildTuple(Ctx_.Pos(), {BuildQuotedAtom(Ctx_.Pos(), "isCompact")})});
-        }
         TVector<TNodePtr> args = {
             std::move(lhs),
             std::move(*rhs),

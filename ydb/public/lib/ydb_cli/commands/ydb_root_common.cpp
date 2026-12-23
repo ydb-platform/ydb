@@ -762,12 +762,16 @@ void TClientCommandRootCommon::ExtractParams(TConfig& config) {
     }
 
     if (config.ConnectionHintArgs) {
-        // Only copy explicit connection options, before resolving credentials.
+        // Read only argv, never credentials resolved from profiles or environment variables.
+        const auto explicitOption = [&](const char* name) {
+            // Not all clients enable every authentication method.
+            const auto* option = Opts.GetOpts().FindLongOption(name);
+            return option ? ParseResult->GetCommandLineParseResult().FindOptParseResult(option) : nullptr;
+        };
         auto& args = *config.ConnectionHintArgs;
         args.clear();
         const auto copyArg = [&](const char* name, const TString& canonical) {
-            const auto* parsed = ParseResult->FindResult(name);
-            if (parsed && parsed->GetValueSource() == EOptionValueSource::Explicit) {
+            if (const auto* parsed = explicitOption(name)) {
                 for (const auto& value : parsed->Values()) {
                     args.push_back(canonical);
                     args.push_back(value);
@@ -785,7 +789,7 @@ void TClientCommandRootCommon::ExtractParams(TConfig& config) {
             copyArg(name, TStringBuilder() << "--" << name);
         }
         for (const char* flag : {"no-discovery", "use-metadata-credentials", "no-password"}) {
-            if (ParseResult->Has(flag)) {
+            if (explicitOption(flag)) {
                 args.push_back(TStringBuilder() << "--" << flag);
             }
         }

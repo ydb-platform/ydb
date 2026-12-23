@@ -56,7 +56,7 @@ public:
 };
 
 enum class EInvalidResponse {
-    None, NoActions, WrongAction, UnknownStatus, UnknownAction, RepeatedScope, ForeignTask
+    None, NoActions, WrongAction, WrongNode, MissingScope, UnknownStatus, UnknownAction, RepeatedScope, ForeignTask
 };
 
 class TMaintenanceService : public V1::MaintenanceService::Service {
@@ -66,6 +66,8 @@ public:
     std::atomic<int> CreateCalls = 0;
     std::atomic<int> ListCalls = 0;
     bool Pending = false;
+    bool OmitRetryAfter = false;
+    bool FailCreate = false;
     bool SecondPending = false;
     bool OmitFirstDryRunGroup = false;
     bool MultipleNodes = false;
@@ -116,6 +118,9 @@ public:
         ++CreateCalls;
         std::lock_guard lock(Mutex);
         CreatedTaskRequest = *request;
+        if (FailCreate) {
+            return grpc::Status(grpc::StatusCode::UNAVAILABLE, "CMS unavailable");
+        }
         auto result = TaskState(Pending);
         // CMS may return only the permissions it would grant, omitting pending groups.
         if (OmitFirstDryRunGroup && request->task_options().dry_run() && result.action_group_states_size()) {
@@ -144,13 +149,18 @@ public:
         std::lock_guard lock(Mutex);
         GetMaintenanceTaskResult result;
         const auto& id = request->task_uid();
-        if (id == "task-a" || id == "task-b") {
+        if (id == "task-a" || id == "task-b" || id == "-team") {
             result.mutable_task_options()->set_task_uid(id);
             auto* state = result.add_action_group_states()->add_action_states();
             auto* scope = state->mutable_action()->mutable_lock_action()->mutable_scope();
-            if (id == "task-a") {
+            if (id != "task-b") {
                 scope->set_host("host-01");
                 state->set_status(ActionState::ACTION_STATUS_PERFORMED);
+                if (id == "-team") {
+                    state->mutable_action_uid()->set_task_uid(id);
+                    state->mutable_action_uid()->set_group_id("group");
+                    state->mutable_action_uid()->set_action_id("permission");
+                }
                 state->mutable_deadline()->set_seconds(4102444800LL); // 2100-01-01 UTC
             } else {
                 scope->set_node_id(42);
@@ -217,7 +227,7 @@ private:
         MaintenanceTaskResult result;
         result.set_task_uid(CreatedTaskRequest.task_options().task_uid());
         result.mutable_create_time()->set_seconds(100);
-        if (pending && Invalid == EInvalidResponse::None) {
+        if (pending && !OmitRetryAfter) {
             result.mutable_retry_after()->set_seconds(1);
         }
         int groupIdx = 0;
@@ -231,8 +241,17 @@ private:
                     state->set_status(ActionState::ACTION_STATUS_PENDING);
                     state->set_reason(ActionState::ACTION_REASON_DISABLED_NODES_LIMIT_REACHED);
                     state->set_details("Too many unavailable nodes");
+                    if (CreatedTaskRequest.task_options().dry_run()) {
+                        // Diagnostics may contain only a reason or only a message.
+                        if (groupIdx == 0) {
+                            state->clear_details();
+                        } else {
+                            state->clear_reason();
+                        }
+                    }
                 } else {
                     state->set_status(ActionState::ACTION_STATUS_PERFORMED);
+                    state->set_reason(ActionState::ACTION_REASON_OK);
                     if (action.has_lock_action()) {
                         state->mutable_deadline()->set_seconds(4102444800LL);
                         state->mutable_deadline()->set_nanos(123000000);
@@ -257,6 +276,10 @@ private:
             auto* state = states->mutable_action_states(0);
             if (Invalid == EInvalidResponse::WrongAction) {
                 state->mutable_action()->mutable_cordon_action()->mutable_scope()->set_node_id(17);
+            } else if (Invalid == EInvalidResponse::WrongNode) {
+                state->mutable_action()->mutable_drain_action()->mutable_scope()->set_node_id(17);
+            } else if (Invalid == EInvalidResponse::MissingScope) {
+                state->mutable_action()->mutable_drain_action()->clear_scope();
             } else if (Invalid == EInvalidResponse::UnknownStatus) {
                 state->clear_status();
             } else if (Invalid == EInvalidResponse::RepeatedScope) {
@@ -280,7 +303,7 @@ private:
     CompleteActionRequest Completed;
 };
 
-int RunCommand(TVector<TString> args, int port = 0, bool assumeYes = true) {
+int RunCommand(TVector<TString> args, int port = 0, bool assumeYes = true, const TString& database = {}) {
     args.insert(args.begin(), "ydb");
     TVector<char*> argv;
     for (auto& arg : args) {
@@ -289,6 +312,7 @@ int RunCommand(TVector<TString> args, int port = 0, bool assumeYes = true) {
     argv.push_back(nullptr);
     TClientCommand::TConfig config(args.size(), argv.data());
     config.Address = TStringBuilder() << "127.0.0.1:" << port;
+    config.Database = database;
     config.EnableSsl = false;
     config.SkipDiscovery = true;
     config.AssumeYes = assumeYes;
@@ -308,13 +332,14 @@ struct TCapturedOutput {
     TString Hints;
 };
 
+void Redirect(const TFile& file, int fd) {
+    TFileHandle handle(file.GetHandle());
+    Y_DEFER { handle.Release(); };
+    UNIT_ASSERT(handle.Duplicate2Posix(fd) != -1);
+}
+
 template <typename TRun>
 TCapturedOutput CaptureCommand(TRun run) {
-    auto redirect = [](const TFile& file, int fd) {
-        TFileHandle handle(file.GetHandle());
-        Y_DEFER { handle.Release(); };
-        UNIT_ASSERT(handle.Duplicate2Posix(fd) != -1);
-    };
     Cout.Flush();
     Cerr.Flush();
     TFile savedOut = Duplicate(stdout);
@@ -324,11 +349,11 @@ TCapturedOutput CaptureCommand(TRun run) {
     Y_DEFER {
         Cout.Flush();
         Cerr.Flush();
-        redirect(savedOut, 1);
-        redirect(savedErr, 2);
+        Redirect(savedOut, 1);
+        Redirect(savedErr, 2);
     };
-    redirect(out, 1);
-    redirect(err, 2);
+    Redirect(out, 1);
+    Redirect(err, 2);
     const int result = run();
     Cout.Flush();
     Cerr.Flush();
@@ -385,12 +410,15 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
         server.Service.ReturnedTaskId = server.Service.ExpectedDropId;
         server.Start();
         TTempFileHandle profile;
-        profile.Write("{}", 2);
+        const TString yaml = "profiles:\n  team=ops:\n    database: /Root/tenant\n";
+        profile.Write(yaml.data(), yaml.size());
         TTempFileHandle tokenFile;
         tokenFile.Write("mock-token", 10);
         const TString endpoint = TStringBuilder() << "grpc://127.0.0.1:" << server.Port;
-        TVector<TString> args = {"./custom-server", "client", "-y", "--profile-file", profile.Name(), "-e", endpoint,
-            "--token-file", tokenFile.Name(), "--no-discovery", "admin", "node", "cordon", "42"};
+        // An explicitly empty database overrides the tenant in the profile.
+        TVector<TString> args = {"./custom-server", "client", "-y", "--profile-file", profile.Name(),
+            "-p", "team=ops", "-d", "", "-e" + endpoint, "--token-file", tokenFile.Name(), "--no-discovery",
+            "admin", "node", "cordon", "42"};
         TVector<char*> argv;
         for (auto& arg : args) {
             argv.push_back(arg.Detach());
@@ -400,11 +428,15 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
         TClientCommandTree root("custom-server");
         root.AddCommand(std::make_unique<TEmbeddedYdbClientCommand>());
         const auto hint = CaptureCommand([&] { return root.Process(config); }).Hints;
-        UNIT_ASSERT_STRING_CONTAINS(hint, "./custom-server client -e " + endpoint);
+        UNIT_ASSERT_STRING_CONTAINS(hint, "./custom-server client -p ");
+        UNIT_ASSERT_STRING_CONTAINS(hint, " -e " + endpoint);
+        UNIT_ASSERT(!hint.Contains("/Root/tenant"));
         UNIT_ASSERT_STRING_CONTAINS(hint, "--token-file " + TString(tokenFile.Name()));
         UNIT_ASSERT(!hint.Contains("mock-token"));
         UNIT_ASSERT_STRING_CONTAINS(hint, "--no-discovery admin cluster maintenance drop -- ");
 #ifndef _win_
+        UNIT_ASSERT_STRING_CONTAINS(hint, "-p 'team=ops'");
+        UNIT_ASSERT_STRING_CONTAINS(hint, "-d ''");
         UNIT_ASSERT_STRING_CONTAINS(hint, R"('-team'\''s task')");
 #endif
         UNIT_ASSERT_VALUES_EQUAL(RunCommand({"maintenance", "drop", "--", "-team's task"}, server.Port), EXIT_SUCCESS);
@@ -438,7 +470,8 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
     }
 
     Y_UNIT_TEST(DrainWaitRejectsInvalidOrReplacedTasks) {
-        for (const auto invalid : {EInvalidResponse::NoActions, EInvalidResponse::WrongAction, EInvalidResponse::UnknownStatus}) {
+        for (const auto invalid : {EInvalidResponse::NoActions, EInvalidResponse::WrongAction, EInvalidResponse::UnknownStatus,
+                 EInvalidResponse::WrongNode, EInvalidResponse::MissingScope, EInvalidResponse::RepeatedScope}) {
             TMockServer server;
             server.Service.Invalid = invalid;
             server.Start();
@@ -598,6 +631,34 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
         UNIT_ASSERT_VALUES_EQUAL(server.Service.RefreshCalls.load(), 0);
     }
 
+    Y_UNIT_TEST(DecliningARealLockDoesNotSendTheRequest) {
+        TMockServer server;
+        server.Start();
+        TTempFileHandle answer;
+        answer.Write("no\n", 3);
+        answer.Seek(0, sSet);
+        TFile saved = Duplicate(stdin);
+        Y_DEFER { Redirect(saved, 0); };
+        Redirect(answer, 0);
+        UNIT_ASSERT_VALUES_EQUAL(RunCommand(
+            {"maintenance", "lock", "node", "17", "--duration", "30m"}, server.Port, /* assumeYes */ false), EXIT_FAILURE);
+        UNIT_ASSERT_VALUES_EQUAL(server.Service.CreateCalls.load(), 0);
+    }
+
+    Y_UNIT_TEST(DryRunReportsEachDenialWithAvailableDetails) {
+        TMockServer server;
+        server.Service.Pending = true;
+        server.Start();
+        const auto [output, hints] = RunAndCapture(
+            {"maintenance", "lock", "node", "17", "42", "--duration", "1h", "--dry-run"}, server.Port);
+        for (const auto* node : {"node 17", "node 42"}) {
+            AssertDryRunRow(output, node, "NOT GRANTED");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(output.find("Details:"), output.rfind("Details:"));
+        UNIT_ASSERT_STRING_CONTAINS(output, "Details:\n  node 17 [DISABLED_NODES_LIMIT_REACHED]\n  node 42: Too many unavailable nodes");
+        UNIT_ASSERT(!hints.Contains("admin cluster maintenance"));
+    }
+
     Y_UNIT_TEST(DryRunMatchesPartialResponseByTargetNotPosition) {
         TMockServer server;
         server.Service.OmitFirstDryRunGroup = true;
@@ -705,6 +766,33 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
         UNIT_ASSERT_VALUES_EQUAL(server.Service.CompletedActions().action_uids_size(), 0);
         UNIT_ASSERT_VALUES_EQUAL(RunCommand({"maintenance", "complete", id, "--node", "17"}, server.Port), EXIT_SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(server.Service.CompletedActions().action_uids_size(), 1);
+    }
+
+    Y_UNIT_TEST(CompleteHintPlacesTheSelectorBeforeTheOptionTerminator) {
+        TMockServer server;
+        server.Start();
+        const auto task = RunAndCapture({"maintenance", "get", "--", "-team"}, server.Port);
+        UNIT_ASSERT_STRING_CONTAINS(task.Hints, "maintenance complete --host host-01 -- -team");
+        UNIT_ASSERT_VALUES_EQUAL(RunCommand(
+            {"maintenance", "complete", "--host", "host-01", "--", "-team"}, server.Port), EXIT_SUCCESS);
+        const auto completed = server.Service.CompletedActions();
+        UNIT_ASSERT_VALUES_EQUAL(completed.action_uids_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(completed.action_uids(0).task_uid(), "-team");
+    }
+
+    Y_UNIT_TEST(DoNotSuggestOrReleaseLocksWithoutAValidPermission) {
+        TMockServer server;
+        server.Service.Invalid = EInvalidResponse::UnknownStatus;
+        server.Start();
+        const auto missingId = RunAndCapture({"maintenance", "get", "task-a"}, server.Port);
+        UNIT_ASSERT_STRING_CONTAINS(missingId.Output, "PERFORMED");
+        UNIT_ASSERT(!missingId.Hints.Contains("maintenance complete"));
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"maintenance", "complete", "task-a", "--host", "host-01"},
+            server.Port), TMisuseException, "No granted permission");
+        const auto missingStatus = RunAndCapture(
+            {"maintenance", "lock", "host", "host-01", "--duration", "1h"}, server.Port);
+        UNIT_ASSERT(!missingStatus.Hints.Contains("maintenance complete"));
+        UNIT_ASSERT_VALUES_EQUAL(server.Service.CompletedActions().action_uids_size(), 0);
     }
 
     Y_UNIT_TEST(AmbiguousScopeRequiresAnExplicitActionId) {
@@ -825,9 +913,9 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
         TMockServer server;
         server.Discovery.RequireDatabase = true;
         server.Start();
-        const auto hints = [&](TVector<TString> args) {
+        const auto hints = [&](TVector<TString> args, const TString& database = {}) {
             return CaptureCommand([&] {
-                UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand(std::move(args), server.Port), yexception,
+                UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand(std::move(args), server.Port, true, database), yexception,
                     "Requests without specified database are not allowed");
                 return EXIT_SUCCESS;
             }).Hints;
@@ -838,10 +926,11 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
         const auto drain = hints({"node", "drain", "42"});
         UNIT_ASSERT_STRING_CONTAINS(drain, "-d <root-domain>");
         UNIT_ASSERT(!drain.Contains("--user"));
+        UNIT_ASSERT(!hints({"maintenance", "list"}, "/Root").Contains("-d <root-domain>"));
         UNIT_ASSERT_VALUES_EQUAL(server.Service.ListCalls.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(server.Service.CreateCalls.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(RunCommand({"maintenance", "list", "--user", "ops"}, server.Port), EXIT_SUCCESS);
-        UNIT_ASSERT_VALUES_EQUAL(server.Discovery.Calls.load(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(server.Discovery.Calls.load(), 3);
         UNIT_ASSERT_VALUES_EQUAL(server.Service.ListedUser(), "ops");
     }
 
@@ -887,6 +976,21 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
         server.Service.EmptyUid = true;
         server.Start();
         UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"node", "cordon", "42"}, server.Port), yexception, "no task ID");
+    }
+
+    Y_UNIT_TEST(UnconfirmedCreateSuggestsCheckingTheGeneratedId) {
+        TMockServer server;
+        server.Service.FailCreate = true;
+        server.Start();
+        const auto hints = CaptureCommand([&] {
+            UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand(
+                {"maintenance", "lock", "node", "17", "--duration", "1h"}, server.Port), yexception, "CMS unavailable");
+            return EXIT_SUCCESS;
+        }).Hints;
+        const TString id(server.Service.CreatedTask().task_options().task_uid());
+        UNIT_ASSERT(id.StartsWith("maint-"));
+        UNIT_ASSERT_STRING_CONTAINS(hints, "maintenance get " + id);
+        UNIT_ASSERT(!hints.Contains("maintenance complete"));
     }
 
     Y_UNIT_TEST(CompleteRejectsUnknownAndFailedActions) {
@@ -937,9 +1041,10 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
     }
 
     Y_UNIT_TEST(DrainRetriesOnlyWhenPermissionIsPending) {
-        for (const bool pending : {true, false}) {
+        for (const auto& [pending, omitRetryAfter] : {std::pair{true, false}, std::pair{true, true}, std::pair{false, false}}) {
             TMockServer server;
             server.Service.Pending = pending;
+            server.Service.OmitRetryAfter = omitRetryAfter;
             server.Service.InProgress = !pending;
             server.Start();
             UNIT_ASSERT_VALUES_EQUAL(RunCommand({"node", "drain", "42", "--wait"}, server.Port), EXIT_SUCCESS);
@@ -949,9 +1054,14 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
     }
 
     Y_UNIT_TEST(RejectInvalidValuesBeforeContactingService) {
-        UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"node", "get", "0"}), TMisuseException, "positive numeric");
+        for (const auto* id : {"", "0", "17x", "4294967296"}) {
+            UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"node", "get", id}), TMisuseException, "positive numeric");
+        }
         UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"node", "drain"}), TMisuseException, "Specify NODE_ID");
         UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"maintenance", "get", "bad\nid"}), TMisuseException, "control");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"maintenance", "get", "bad\x7fid"}), TMisuseException, "control");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"maintenance", "get", ""}), TMisuseException, "1 to 128");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"maintenance", "get", TString(129, 'x')}), TMisuseException, "1 to 128");
         UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"node", "list", "--host", TString(256, 'x')}), TMisuseException, "255");
         UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"maintenance", "lock", "host", "42", "--duration", "1h"}),
             TMisuseException, "numeric node IDs");
@@ -959,6 +1069,11 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
             TMisuseException, "more than once");
         UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"maintenance", "lock", "host", "host-01", "--duration", "0s"}),
             TMisuseException, "positive duration");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"maintenance", "lock", "host", "host-01", "--duration", "315576000001s"}),
+            TMisuseException, "representable");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand(
+            {"maintenance", "lock", "pdisk", "/" + TString(255, 'x'), "--host", "host-01", "--duration", "1h"}),
+            TMisuseException, "255 bytes");
         UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"maintenance", "lock", "pdisk", "disk", "--host", "host-01", "--duration", "1h"}),
             TMisuseException, "absolute physical disk path");
         UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"maintenance", "complete", "work", "--action-id", "a", "--action-id", "a"}),

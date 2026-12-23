@@ -17,17 +17,14 @@ namespace {
 
 namespace NProto = Ydb::Maintenance;
 
-template <typename TResponse, typename TResult>
-grpc::Status Reply(TResponse* response, const TResult& result) {
-    auto* operation = response->mutable_operation();
-    operation->set_ready(true);
-    operation->set_status(Ydb::StatusIds::SUCCESS);
-    operation->mutable_result()->PackFrom(result);
-    return grpc::Status::OK;
-}
+enum class EReply { Normal, Denied, Unavailable, Missing, Malformed };
 
 class TMaintenanceService : public NProto::V1::MaintenanceService::Service {
 public:
+    explicit TMaintenanceService(EReply reply)
+        : Mode(reply)
+    {}
+
     grpc::Status ListClusterNodes(grpc::ServerContext*, const NProto::ListClusterNodesRequest*,
         NProto::ListClusterNodesResponse* response) override
     {
@@ -96,19 +93,6 @@ public:
     {
         context->AddInitialMetadata("test-header", "test-value");
         const auto& id = request->task_uid();
-        if (id == "unavailable") {
-            return grpc::Status(grpc::StatusCode::UNAVAILABLE, "CMS unavailable");
-        }
-        if (id == "denied" || id == "missing" || id == "malformed") {
-            auto* operation = response->mutable_operation();
-            operation->set_ready(true);
-            operation->set_status(id == "denied" ? Ydb::StatusIds::UNAUTHORIZED : Ydb::StatusIds::SUCCESS);
-            operation->add_issues()->set_message("server diagnostic");
-            if (id == "malformed") {
-                operation->mutable_result()->PackFrom(NProto::ListClusterNodesResult{});
-            }
-            return grpc::Status::OK;
-        }
         NProto::GetMaintenanceTaskResult result;
         auto* options = result.mutable_task_options();
         options->set_task_uid(id);
@@ -131,6 +115,11 @@ public:
         auto* state = result.add_action_group_states()->add_action_states();
         state->mutable_action()->mutable_drain_action()->mutable_scope()->set_node_id(42);
         state->set_status(NProto::ActionState::ACTION_STATUS_IN_PROGRESS);
+        if (id == "future") {
+            options->set_availability_mode(static_cast<NProto::AvailabilityMode>(1234));
+            state->set_status(static_cast<NProto::ActionState::ActionStatus>(1234));
+            state->set_reason(static_cast<NProto::ActionState::ActionReason>(1234));
+        }
         return Reply(response, result);
     }
 
@@ -146,6 +135,10 @@ public:
         state->set_status(NProto::ActionState::ACTION_STATUS_PERFORMED);
         state->set_reason(NProto::ActionState::ACTION_REASON_OK);
         state->mutable_deadline()->set_seconds(567);
+        if (request->task_uid() == "future") {
+            state->set_status(static_cast<NProto::ActionState::ActionStatus>(1234));
+            state->set_reason(static_cast<NProto::ActionState::ActionReason>(1234));
+        }
         const auto status = Reply(response, result);
         if (request->task_uid() == "truncated") {
             // Correct Any type, but the decoder can read only part of the task.
@@ -178,9 +171,35 @@ public:
     std::atomic<int> ListCalls = 0;
     NThreading::TPromise<NProto::CreateMaintenanceTaskRequest> CreateRequest =
         NThreading::NewPromise<NProto::CreateMaintenanceTaskRequest>();
+
+private:
+    template <typename TResponse, typename TResult>
+    grpc::Status Reply(TResponse* response, const TResult& result) const {
+        if (Mode == EReply::Unavailable) {
+            return grpc::Status(grpc::StatusCode::UNAVAILABLE, "CMS unavailable");
+        }
+        auto* operation = response->mutable_operation();
+        operation->set_ready(true);
+        operation->set_status(Mode == EReply::Denied ? Ydb::StatusIds::UNAUTHORIZED : Ydb::StatusIds::SUCCESS);
+        if (Mode == EReply::Normal) {
+            operation->mutable_result()->PackFrom(result);
+        } else {
+            operation->add_issues()->set_message("server diagnostic");
+            if (Mode == EReply::Malformed) {
+                operation->mutable_result()->PackFrom(NProto::ActionUid{});
+            }
+        }
+        return grpc::Status::OK;
+    }
+
+    const EReply Mode;
 };
 
 struct TFixture {
+    explicit TFixture(EReply mode = EReply::Normal)
+        : Service(mode)
+    {}
+
     NTesting::TPortHolder Port = NTesting::GetFreePort();
     TMaintenanceService Service;
     std::string Address = "localhost:" + std::to_string(static_cast<ui16>(Port));
@@ -333,7 +352,8 @@ Y_UNIT_TEST_SUITE(MaintenanceClient) {
         // Exercise the wire mapping independently of server-side restrictions on action combinations.
         const auto result = f.Client.CreateMaintenanceTask(options, {
             {{EActionType::Drain, 42u}}, {{EActionType::Cordon, 17u}},
-            {{EActionType::Lock, {}, TDuration::Minutes(5)}}, {TAction{}}}).GetValueSync();
+            {{EActionType::Lock, {}, TDuration::Minutes(5)}}, {TAction{}},
+            {{static_cast<EActionType>(1234), 17u}}}).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         const auto& groups = result.GetActionGroupStates();
         UNIT_ASSERT(groups.at(0).at(0).Action.Type == EActionType::Drain);
@@ -342,6 +362,10 @@ Y_UNIT_TEST_SUITE(MaintenanceClient) {
         UNIT_ASSERT_VALUES_EQUAL(std::get<uint32_t>(groups.at(1).at(0).Action.Scope), 17);
         UNIT_ASSERT(std::holds_alternative<std::monostate>(groups.at(2).at(0).Action.Scope));
         UNIT_ASSERT(groups.at(3).at(0).Action.Type == EActionType::Unknown);
+        // An unrecognized action must never turn into a real lock, drain or cordon.
+        const auto request = f.Service.CreateRequest.GetFuture().GetValueSync();
+        UNIT_ASSERT(request.action_groups(4).actions(0).action_case() == NProto::Action::ACTION_NOT_SET);
+        UNIT_ASSERT(groups.at(4).at(0).Action.Type == EActionType::Unknown);
     }
 
     Y_UNIT_TEST(GetDoesNotAssumeAnUnreportedLimitIsUnlimited) {
@@ -408,28 +432,66 @@ Y_UNIT_TEST_SUITE(MaintenanceClient) {
         UNIT_ASSERT(f.Client.DropMaintenanceTask("other").GetValueSync().GetStatus() == EStatus::NOT_FOUND);
     }
 
-    Y_UNIT_TEST(RejectsInvalidPayloadsAndPreservesServerErrors) {
+    Y_UNIT_TEST(UnknownEnumValuesDoNotLookLikeAGrantedPermission) {
         TFixture f;
-        for (const auto* id : {"missing", "malformed"}) {
-            const auto response = f.Client.GetMaintenanceTask(id).GetValueSync();
-            UNIT_ASSERT(response.GetStatus() == EStatus::CLIENT_INTERNAL_ERROR);
-            UNIT_ASSERT_STRING_CONTAINS(response.GetIssues().ToString(), "Invalid maintenance service response");
-            UNIT_ASSERT_STRING_CONTAINS(response.GetIssues().ToString(), "server diagnostic");
-            UNIT_ASSERT(response.GetResponseMetadata().contains("test-header"));
-            UNIT_ASSERT(!response.GetTaskOptions());
-            UNIT_ASSERT(response.GetActionGroupStates().empty());
+        const auto current = f.Client.GetMaintenanceTask("future").GetValueSync();
+        const auto refreshed = f.Client.RefreshMaintenanceTask("future").GetValueSync();
+        for (const auto* result : {&current, &refreshed}) {
+            UNIT_ASSERT(result->IsSuccess());
+            const auto& state = result->GetActionGroupStates().at(0).at(0);
+            UNIT_ASSERT(state.Status == EActionStatus::UNSPECIFIED);
+            UNIT_ASSERT(state.Reason == EActionReason::UNSPECIFIED);
         }
+        UNIT_ASSERT(current.GetTaskOptions().value().AvailabilityMode == EAvailabilityMode::UNSPECIFIED);
+    }
+
+    Y_UNIT_TEST(RejectsInvalidPayloadsAndPreservesServerErrors) {
+        for (const auto mode : {EReply::Missing, EReply::Malformed, EReply::Denied, EReply::Unavailable}) {
+            TFixture f(mode);
+            auto check = [mode](const TStatus& response) {
+                if (mode == EReply::Unavailable) {
+                    UNIT_ASSERT_C(response.IsTransportError(), response.GetIssues().ToString());
+                    UNIT_ASSERT_STRING_CONTAINS(response.GetIssues().ToString(), "CMS unavailable");
+                    return;
+                }
+                UNIT_ASSERT_STRING_CONTAINS(response.GetIssues().ToString(), "server diagnostic");
+                if (mode == EReply::Denied) {
+                    UNIT_ASSERT(response.GetStatus() == EStatus::UNAUTHORIZED);
+                } else {
+                    UNIT_ASSERT(response.GetStatus() == EStatus::CLIENT_INTERNAL_ERROR);
+                    UNIT_ASSERT_STRING_CONTAINS(response.GetIssues().ToString(), "Invalid maintenance service response");
+                }
+            };
+            const auto nodes = f.Client.ListClusterNodes().GetValueSync();
+            check(nodes);
+            UNIT_ASSERT(nodes.GetNodes().empty());
+            const auto tasks = f.Client.ListMaintenanceTasks().GetValueSync();
+            check(tasks);
+            UNIT_ASSERT(tasks.GetTaskUids().empty());
+            TMaintenanceTaskOptions options;
+            options.TaskUid = "task";
+            const auto created = f.Client.CreateMaintenanceTask(options, {{{EActionType::Cordon, 42u}}}).GetValueSync();
+            check(created);
+            UNIT_ASSERT(created.GetTaskUid().empty());
+            const auto current = f.Client.GetMaintenanceTask("task").GetValueSync();
+            check(current);
+            if (mode != EReply::Unavailable) {
+                UNIT_ASSERT(current.GetResponseMetadata().contains("test-header"));
+            }
+            UNIT_ASSERT(!current.GetTaskOptions());
+            UNIT_ASSERT(current.GetActionGroupStates().empty());
+            const auto refreshed = f.Client.RefreshMaintenanceTask("task").GetValueSync();
+            check(refreshed);
+            UNIT_ASSERT(refreshed.GetActionGroupStates().empty());
+            const auto completed = f.Client.CompleteAction({{"task", "group", "permission"}}).GetValueSync();
+            check(completed);
+            UNIT_ASSERT(completed.GetActionStatuses().empty());
+        }
+        TFixture f;
         const auto truncated = f.Client.RefreshMaintenanceTask("truncated").GetValueSync();
         UNIT_ASSERT(truncated.GetStatus() == EStatus::CLIENT_INTERNAL_ERROR);
         UNIT_ASSERT_STRING_CONTAINS(truncated.GetIssues().ToString(), "Invalid maintenance service response");
         UNIT_ASSERT(truncated.GetTaskUid().empty());
         UNIT_ASSERT(truncated.GetActionGroupStates().empty());
-
-        const auto denied = f.Client.GetMaintenanceTask("denied").GetValueSync();
-        UNIT_ASSERT(denied.GetStatus() == EStatus::UNAUTHORIZED);
-        UNIT_ASSERT_STRING_CONTAINS(denied.GetIssues().ToString(), "server diagnostic");
-        const auto unavailable = f.Client.GetMaintenanceTask("unavailable").GetValueSync();
-        UNIT_ASSERT_C(unavailable.IsTransportError(), unavailable.GetIssues().ToString());
-        UNIT_ASSERT_STRING_CONTAINS(unavailable.GetIssues().ToString(), "CMS unavailable");
     }
 }

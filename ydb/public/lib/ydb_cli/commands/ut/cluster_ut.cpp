@@ -93,6 +93,10 @@ Y_UNIT_TEST_SUITE(ClusterDatabaseValidation) {
     }
 
     Y_UNIT_TEST(RejectsTenantDatabase) {
+        for (const auto* option : {"-d/Root/db", "-d=/Root/db"}) {
+            UNIT_ASSERT_EXCEPTION_CONTAINS(
+                ValidateCommand({option, "admin", "cluster", "maintenance", "get", "task"}), TMisuseException, "requires a root domain");
+        }
         for (const TString& database : {"/Root/db", "/Root/db/nested", "//Root//db//"}) {
             for (const auto& command : ClusterCommands) {
                 TVector<TString> args = {"-d", database, "admin", "cluster"};

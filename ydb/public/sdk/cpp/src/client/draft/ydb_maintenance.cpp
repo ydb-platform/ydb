@@ -225,7 +225,8 @@ public:
         auto promise = NThreading::NewPromise<TResult>();
         auto extract = [promise, convert](google::protobuf::Any* data, TPlainStatus status) mutable {
             TProto proto;
-            if (status.Ok() && (!data || !data->UnpackTo(&proto))) {
+            const auto& payload = data ? *data : google::protobuf::Any::default_instance();
+            if (status.Ok() && !payload.UnpackTo(&proto)) {
                 status.Status = EStatus::CLIENT_INTERNAL_ERROR;
                 status.Issues.AddIssue(NIssue::TIssue("Invalid maintenance service response"));
                 proto.Clear();

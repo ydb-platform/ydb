@@ -648,29 +648,28 @@ public:
         auto driver = CreateDriver(config);
         TMaintenanceClient client(driver);
         switch (Command) {
-            case ETaskCommand::Get:
-                PrintTask(config, TaskId, GetTask(client, TaskId, timeout).GetActionGroupStates());
-                return EXIT_SUCCESS;
-            case ETaskCommand::Refresh: {
-                auto result = RefreshTask(client, TaskId, timeout);
-                // Only Get reports actual Hive drain progress, not the CMS permission.
-                if (std::ranges::any_of(result.GetActionGroupStates(), [](const auto& group) {
-                        return std::ranges::any_of(group, [](const auto& state) {
-                            return state.Action.Type == EActionType::Drain;
-                        });
-                    })) {
-                    result = GetTask(client, TaskId, timeout);
-                }
-                PrintTask(config, TaskId, result.GetActionGroupStates());
-                return EXIT_SUCCESS;
-            }
             case ETaskCommand::Complete:
                 return Complete(client, timeout);
             case ETaskCommand::Drop:
                 Check(client.DropMaintenanceTask(TaskId, TDropMaintenanceTaskSettings().ClientTimeout(timeout)));
                 return EXIT_SUCCESS;
+            case ETaskCommand::Get:
+            case ETaskCommand::Refresh:
+                break;
         }
-        return EXIT_FAILURE;
+
+        const bool refresh = Command == ETaskCommand::Refresh;
+        auto result = refresh ? RefreshTask(client, TaskId, timeout) : GetTask(client, TaskId, timeout);
+        // Only Get reports actual Hive drain progress, not the CMS permission.
+        if (refresh && std::ranges::any_of(result.GetActionGroupStates(), [](const auto& group) {
+                return std::ranges::any_of(group, [](const auto& state) {
+                    return state.Action.Type == EActionType::Drain;
+                });
+            })) {
+            result = GetTask(client, TaskId, timeout);
+        }
+        PrintTask(config, TaskId, result.GetActionGroupStates());
+        return EXIT_SUCCESS;
     }
 
 private:
@@ -895,7 +894,7 @@ public:
 
         // Create/Refresh report CMS permissions. Only Get reports actual Hive drain progress.
         // If CMS has not granted the initial permission yet, renew the attempt separately.
-        while (true) {
+        for (;;) {
             const auto current = GetTask(client, actualTaskId, timeout);
             const auto& groups = current.GetActionGroupStates();
             if (groups.size() != 1 || groups.front().size() != 1) {

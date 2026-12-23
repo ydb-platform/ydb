@@ -68,6 +68,17 @@ Y_UNIT_TEST_SUITE(TSkipperConfiguration) {
         UNIT_ASSERT_VALUES_EQUAL(config.Timing.MutationClientTimeout, TDuration::Seconds(12));
     }
 
+    Y_UNIT_TEST(MutationTimeoutLeavesRoomForClientDeadline) {
+        const auto maxSeconds = TDuration::Max().Seconds();
+        const auto yaml = [](ui64 seconds) {
+            return Minimal(TStringBuilder() << "timing: {mutation_operation_timeout_seconds: " << seconds << "}\n");
+        };
+        const auto config = ParseConfig(yaml(maxSeconds - 2));
+        UNIT_ASSERT_VALUES_EQUAL(config.Timing.MutationClientTimeout, TDuration::Seconds(maxSeconds));
+        Reject(yaml(maxSeconds - 1), "mutation_operation_timeout_seconds is too large");
+        Reject(yaml(maxSeconds), "mutation_operation_timeout_seconds is too large");
+    }
+
     Y_UNIT_TEST(PileEndpointsAndNestedOverrides) {
         const auto config = ParseConfig(
             "cluster_id: test\nendpoints: {dc-a: [grpcs://a:1, grpcs://a:2], '': [grpcs://b:1]}\n"

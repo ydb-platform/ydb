@@ -1795,8 +1795,8 @@ private:
         size_t Marked = 0;
     };
 
-    TClearCachedErrorsResult ClearCachedErrors(const TString& subject = {}, const TString& remoteAddress = {},
-            const TString& clearId = {}) {
+    TClearCachedErrorsResult ClearCachedErrors(const TString& subject, const TString& remoteAddress,
+            const TString& clearId) {
         auto& userTokens = GetDerived()->GetUserTokens();
         TClearCachedErrorsResult result;
         EraseNodesIf(userTokens, [&](auto& entry) {
@@ -1876,8 +1876,7 @@ private:
             const bool hasSubject = token.ParseFromString(ev->Get()->UserToken) && !token.GetUserSID().empty();
             const auto subjectType = hasSubject ? token.GetSubjectType() : NACLibProto::SUBJECT_TYPE_ANONYMOUS;
             const TString subject = hasSubject ? token.GetUserSID() : "{none}";
-            const auto address = request.GetRemoteAddr();
-            const TString remoteAddress = address.empty() ? "{none}" : address;
+            const TString remoteAddress = request.GetRemoteAddr();
             const TString clearId = AppData()->AuditConfig.EnableLogging(TLogClassConfig::ClusterAdmin, TLogClassConfig::Completed, subjectType)
                 ? CreateGuidAsString() : TString();
             if (!canClearTicketCache) {
@@ -1889,7 +1888,7 @@ private:
             const auto result = ClearCachedErrors(subject, remoteAddress, clearId);
             AuditLogClearCachedErrorsSummary(result, subject, remoteAddress, clearId);
             YDB_LOG_INFO_COMP(NKikimrServices::TICKET_PARSER, "Ticket cache clear requested",
-                {"remoteAddress", address},
+                {"remoteAddress", remoteAddress},
                 {"removed", result.Removed},
                 {"marked", result.Marked});
             Send(ev->Sender, new NMon::TEvHttpInfoRes("HTTP/1.1 303 See Other\r\nLocation: /actors/ticket_parser\r\n\r\n",

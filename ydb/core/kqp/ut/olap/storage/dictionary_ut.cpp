@@ -857,7 +857,8 @@ Y_UNIT_TEST_SUITE(KqpOlapDictionary) {
             (3u, 3u, 'a', 2u),
             (4u, 4u, 'c', 1u);
         ------
-        ONE_COMPACTION
+        ONE_COMPACTION:
+        ALTER TABLE `/Root/ColumnTable` COMPACT
         ------
         CHECK_COUNTER: Deriviative/Dictionary/OnlyOptimization/Count
         PATH: tablets/subsystem/columnshard/module_id/Scan
@@ -1080,7 +1081,8 @@ Y_UNIT_TEST_SUITE(KqpOlapDictionary) {
         REPLACE INTO `/Root/ColumnTable` (pk, message) VALUES
             (2u, NULL);
         ------
-        ONE_COMPACTION
+        ONE_COMPACTION:
+        ALTER TABLE `/Root/ColumnTable` COMPACT
         ------
         READ: SELECT pk, message FROM `/Root/ColumnTable` ORDER BY pk;
         EXPECTED: [[1u;#];[2u;#]]
@@ -1137,7 +1139,8 @@ Y_UNIT_TEST_SUITE(KqpOlapDictionary) {
         DATA:
         REPLACE INTO `/Root/ColumnTable` (pk, extra) VALUES (100u, 'post_add');
         ------
-        ONE_COMPACTION
+        ONE_COMPACTION:
+        ALTER TABLE `/Root/ColumnTable` COMPACT
         ------
         READ: SELECT pk, extra FROM `/Root/ColumnTable` ORDER BY pk;
         EXPECTED: [[100u;["post_add"]]]
@@ -1169,7 +1172,8 @@ Y_UNIT_TEST_SUITE(KqpOlapDictionary) {
         DATA:
         REPLACE INTO `/Root/ColumnTable` (pk, extra) VALUES (201u, 'only_new_pk');
         ------
-        ONE_COMPACTION
+        ONE_COMPACTION:
+        ALTER TABLE `/Root/ColumnTable` COMPACT
         ------
         READ: SELECT pk, extra FROM `/Root/ColumnTable` ORDER BY pk;
         EXPECTED: [[200u;#];[201u;["only_new_pk"]]]
@@ -1217,7 +1221,8 @@ Y_UNIT_TEST_SUITE(KqpOlapDictionary) {
         PATH: tablets/subsystem/columnshard/module_id/Scan
         EXPECTED: 0
         ------
-        ONE_COMPACTION
+        ONE_COMPACTION:
+        ALTER TABLE `/Root/ColumnTable` COMPACT
         ------
         READ: SELECT pk, message FROM `/Root/ColumnTable` ORDER BY pk;
         EXPECTED: [[2u;["b"]];[3u;["a"]];[4u;#]]
@@ -1272,7 +1277,8 @@ Y_UNIT_TEST_SUITE(KqpOlapDictionary) {
         PATH: tablets/subsystem/columnshard/module_id/Scan
         EXPECTED: 0
         ------
-        ONE_COMPACTION
+        ONE_COMPACTION:
+        ALTER TABLE `/Root/ColumnTable` COMPACT
         ------
         READ: SELECT pk, message FROM `/Root/ColumnTable` ORDER BY pk;
         EXPECTED: [[1u;["a"]];[3u;["a"]];[4u;#]]
@@ -1323,7 +1329,8 @@ Y_UNIT_TEST_SUITE(KqpOlapDictionary) {
         PATH: tablets/subsystem/columnshard/module_id/Scan
         EXPECTED: 0
         ------
-        ONE_COMPACTION
+        ONE_COMPACTION:
+        ALTER TABLE `/Root/ColumnTable` COMPACT
         ------
         READ: SELECT pk, message FROM `/Root/ColumnTable` ORDER BY pk;
         EXPECTED: [[1u;["a"]];[2u;["b"]];[3u;["a"]]]
@@ -1374,7 +1381,8 @@ Y_UNIT_TEST_SUITE(KqpOlapDictionary) {
         PATH: tablets/subsystem/columnshard/module_id/Scan
         EXPECTED: 0
         ------
-        ONE_COMPACTION
+        ONE_COMPACTION:
+        ALTER TABLE `/Root/ColumnTable` COMPACT
         ------
         READ: SELECT pk, message FROM `/Root/ColumnTable` ORDER BY pk;
         EXPECTED: []

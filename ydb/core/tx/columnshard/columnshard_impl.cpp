@@ -663,19 +663,29 @@ void TColumnShard::StartOneCompactionTask(const std::shared_ptr<NOlap::NCompacti
     indexChanges->SetActivityFlag(GetTabletActivity());
     indexChanges->SetQueueGuard(guard);
     indexChanges->Start(*this);
+    StartCompactionDataFetching(indexChanges);
+}
 
+void TColumnShard::StartCompactionDataFetching(const std::shared_ptr<NOlap::NCompaction::TGeneralCompactColumnEngineChanges>& indexChanges) {
     const ui64 compactionStageMemoryLimit =
         HasAppData() ? AppDataVerified().ColumnShardConfig.GetCompactionStageMemoryLimit() : NOlap::TGlobalLimits::GeneralCompactionMemoryLimit;
     auto actualIndexInfo = TablesManager.GetPrimaryIndex()->GetVersionedIndexReadonlyCopy();
     static std::shared_ptr<NOlap::NGroupedMemoryManager::TStageFeatures> stageFeatures =
         NOlap::NGroupedMemoryManager::TCompMemoryLimiterOperator::BuildStageFeatures("COMPACTION", compactionStageMemoryLimit);
     auto processGuard = NOlap::NGroupedMemoryManager::TCompMemoryLimiterOperator::BuildProcessGuard({ stageFeatures });
-    NOlap::NDataFetcher::TRequestInput rInput(indexChanges->GetSwitchedPortions(), actualIndexInfo,
+    NOlap::NDataFetcher::TRequestInput rInput(indexChanges->GetPortionsToAccess(), actualIndexInfo,
         NOlap::NBlobOperations::EConsumer::GENERAL_COMPACTION, indexChanges->GetTaskIdentifier(), processGuard, TabletID());
     auto env = std::make_shared<NOlap::NDataFetcher::TEnvironment>(DataAccessorsManager.GetObjectPtrVerified(), StoragesManager);
-    NOlap::NDataFetcher::TPortionsDataFetcher::StartFullPortionsFetching(
-        std::move(rInput), std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), indexChanges, actualIndexInfo,
-                               Counters.GetIndexationCounters(), TabletActivityImpl), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+    const bool needBlobs = indexChanges->NeedConstruction();
+    std::shared_ptr<NOlap::NDataFetcher::IFetchCallback> executor = std::make_shared<TCompactionExecutor>(
+        TabletID(), SelfId(), indexChanges, actualIndexInfo, Counters.GetIndexationCounters(), TabletActivityImpl, needBlobs);
+    if (needBlobs) {
+        NOlap::NDataFetcher::TPortionsDataFetcher::StartFullPortionsFetching(
+            std::move(rInput), std::move(executor), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+    } else {
+        NOlap::NDataFetcher::TPortionsDataFetcher::StartAccessorPortionsFetching(
+            std::move(rInput), std::move(executor), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+    }
 }
 
 void TColumnShard::StartCompactionTasksUpToLimit() {
@@ -735,25 +745,11 @@ void TColumnShard::StartCompaction(const std::shared_ptr<NPrioritiesQueue::TAllo
         return;
     }
 
-    const ui64 compactionStageMemoryLimit =
-        HasAppData() ? AppDataVerified().ColumnShardConfig.GetCompactionStageMemoryLimit() : NOlap::TGlobalLimits::GeneralCompactionMemoryLimit;
     for (const auto& indexChanges : indexChangesList) {
         YDB_LOG_VERIFY(indexChanges);
-        auto& compaction = *VerifyDynamicCast<NOlap::NCompaction::TGeneralCompactColumnEngineChanges*>(indexChanges.get());
-        compaction.SetActivityFlag(GetTabletActivity());
-        compaction.SetQueueGuard(guard);
-        compaction.Start(*this);
-
-        auto actualIndexInfo = TablesManager.GetPrimaryIndex()->GetVersionedIndexReadonlyCopy();
-        static std::shared_ptr<NOlap::NGroupedMemoryManager::TStageFeatures> stageFeatures =
-            NOlap::NGroupedMemoryManager::TCompMemoryLimiterOperator::BuildStageFeatures("COMPACTION", compactionStageMemoryLimit);
-        auto processGuard = NOlap::NGroupedMemoryManager::TCompMemoryLimiterOperator::BuildProcessGuard({ stageFeatures });
-        NOlap::NDataFetcher::TRequestInput rInput(compaction.GetSwitchedPortions(), actualIndexInfo,
-            NOlap::NBlobOperations::EConsumer::GENERAL_COMPACTION, compaction.GetTaskIdentifier(), processGuard, TabletID());
-        auto env = std::make_shared<NOlap::NDataFetcher::TEnvironment>(DataAccessorsManager.GetObjectPtrVerified(), StoragesManager);
-        NOlap::NDataFetcher::TPortionsDataFetcher::StartFullPortionsFetching(std::move(rInput),
-            std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), indexChanges, actualIndexInfo, Counters.GetIndexationCounters(),
-                TabletActivityImpl), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+        auto compaction = std::dynamic_pointer_cast<NOlap::NCompaction::TGeneralCompactColumnEngineChanges>(indexChanges);
+        YDB_LOG_VERIFY(compaction);
+        StartOneCompactionTask(compaction, guard);
     }
 }
 
@@ -1191,6 +1187,17 @@ void TColumnShard::Handle(TEvDataShard::TEvCompactTable::TPtr& ev, const TActorC
             engine.SetSchemeNeedActualization(false);
         }
         ForcedCompactionActualizeSchema = cascade;
+        ++ForcedCompactionOperation;
+        // Everything committed so far. On a ready shard that is the end of the last step it has observed: a write without
+        // a transaction may be committed past that step, but it is answered only when mediator time has reached it. A
+        // restarted shard whose mediator time is not ready has observed its last planned step only, and there the
+        // restored snapshot of the last such write is what covers the writes committed since.
+        ForcedCompactionSnapshot =
+            std::max(NOlap::TSnapshot::MaxForPlanStep(SnapshotOrdering.GetMaxObservedStep()), SnapshotOrdering.GetMaxCommittedNoTxSnapshot());
+    }
+    // a planner with a forced mode (tiling-s) starts it for a new operation and ignores a retry
+    if (ForcedCompactionSnapshot) {
+        granule->StartForcedCompaction(ForcedCompactionOperation, *ForcedCompactionSnapshot);
     }
 
     // the latest request supersedes the held one: a cancelled operation's waiter must not answer for the next
@@ -1203,6 +1210,8 @@ void TColumnShard::Handle(TEvDataShard::TEvCompactTable::TPtr& ev, const TActorC
             {"pathId", pathId},
             {"requestedFrom", ev->Sender});
         FinishForcedCompactionActualization();
+        granule->FinishForcedCompaction();
+        ForcedCompactionSnapshot.reset();
         reply(NKikimrTxDataShard::TEvCompactTableResult::NOT_NEEDED);
         return;
     }
@@ -1230,8 +1239,14 @@ void TColumnShard::RecheckForcedCompactions(const TActorContext& ctx) {
     if (!granule) {
         // The table has gone away (e.g. dropped): fail the pending request.
         status = NKikimrTxDataShard::TEvCompactTableResult::FAILED;
-    } else if (CanReportForcedCompactionComplete(*granule, ForcedCompactionActualizeSchema)) {
-        status = NKikimrTxDataShard::TEvCompactTableResult::OK;
+    } else {
+        // a planner rebuilt since the request (a settings change) learns the operation here; the others ignore it
+        if (ForcedCompactionSnapshot) {
+            granule->StartForcedCompaction(ForcedCompactionOperation, *ForcedCompactionSnapshot);
+        }
+        if (CanReportForcedCompactionComplete(*granule, ForcedCompactionActualizeSchema)) {
+            status = NKikimrTxDataShard::TEvCompactTableResult::OK;
+        }
     }
     if (!status) {
         return;
@@ -1244,6 +1259,10 @@ void TColumnShard::RecheckForcedCompactions(const TActorContext& ctx) {
     auto response = MakeHolder<TEvDataShard::TEvCompactTableResult>(TabletID(), waiter.SchemePathId, *status);
     ctx.Send(waiter.Sender, response.Release(), 0, waiter.Cookie);
     FinishForcedCompactionActualization();   // the request is over whatever the answer
+    if (granule) {
+        granule->FinishForcedCompaction();
+    }
+    ForcedCompactionSnapshot.reset();
     ForcedCompactionWaiter.reset();
 }
 

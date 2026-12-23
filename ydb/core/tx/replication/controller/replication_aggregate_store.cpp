@@ -19,19 +19,14 @@ void TController::SaveStatus(NIceDb::TNiceDb& db, const TReplication& replicatio
     const auto replicationId = replication.GetId();
     auto& aggregate = GetAggregate(replication);
     const auto status = aggregate.GetStatus();
-    const auto statusRow = aggregate.GetStatusRow();
-    const auto stateRow = aggregate.GetStateRow();
     db.Table<Schema::Replications>().Key(replicationId).Update(
-        NIceDb::TUpdate<Schema::Replications::State>(stateRow.State),
-        NIceDb::TUpdate<Schema::Replications::DesiredState>(stateRow.DesiredState),
-        NIceDb::TUpdate<Schema::Replications::DeferredAlter>(stateRow.DeferredAlter),
+        NIceDb::TUpdate<Schema::Replications::State>(replication.GetState()),
+        NIceDb::TUpdate<Schema::Replications::DesiredState>(replication.GetDesiredState()),
+        NIceDb::TUpdate<Schema::Replications::DeferredAlter>(aggregate.HasUnfinishedWork()),
         NIceDb::TUpdate<Schema::Replications::Issue>(replication.GetIssue()),
-        NIceDb::TUpdate<Schema::Replications::Status>(statusRow.Status),
-        NIceDb::TUpdate<Schema::Replications::OriginStatus>(statusRow.OriginStatus),
-        NIceDb::TUpdate<Schema::Replications::WaitReason>(statusRow.WaitReason),
-        NIceDb::TUpdate<Schema::Replications::ResumeRequested>(statusRow.ResumeRequested));
+        NIceDb::TUpdate<Schema::Replications::Status>(status));
 
-    if (aggregate.ExtractStatusChange()) {
+    if (aggregate.MarkStatusSaved()) {
         db.GetDatabase().OnPersistent([this, replicationId, status] {
             HandleStatusChanged(replicationId, status);
         });

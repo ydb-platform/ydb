@@ -79,31 +79,24 @@ class TController::TTxInit: public TTxBase {
             const auto database = rowset.GetValue<Schema::Replications::Database>();
 
             auto replication = Self->Add(rid, pathId, config, database);
-            std::optional<TReplicationStatusRow> statusRow;
-            if (rowset.HaveValue<Schema::Replications::Status>() && rowset.HaveValue<Schema::Replications::OriginStatus>()) {
-                statusRow = TReplicationStatusRow{
-                    .Status = rowset.GetValue<Schema::Replications::Status>(),
-                    .OriginStatus = rowset.GetValue<Schema::Replications::OriginStatus>(),
-                    .WaitReason = rowset.GetValueOrDefault<Schema::Replications::WaitReason>(0),
-                    .ResumeRequested = rowset.GetValueOrDefault<Schema::Replications::ResumeRequested>(false),
-                };
-            }
-            const TReplicationStateRow stateRow{
-                .State = state,
-                .DesiredState = desiredState,
-                .DeferredAlter = rowset.GetValueOrDefault<Schema::Replications::DeferredAlter>(false),
-            };
-            Self->GetAggregate(*replication).Restore(stateRow, issue, statusRow);
+            replication->SetState(state, issue);
             if (rowset.GetValueOrDefault<Schema::Replications::SourceOffsetMismatch>(false)) {
                 Self->ReplicationsWithSourceOffsetMismatch.insert(rid);
             }
             replication->SetNextTargetId(nextTid);
+            replication->SetDesiredState(desiredState);
             Self->CommittedVersions[rid] = TRowVersion(
                 rowset.GetValueOrDefault<Schema::Replications::CommittedStep>(0),
                 rowset.GetValueOrDefault<Schema::Replications::CommittedTxId>(0));
             if (rowset.GetValueOrDefault<Schema::Replications::FirstCommitProposed>(true)) {
                 Self->ReplicationsWithProposedFirstCommit.insert(rid);
             }
+            std::optional<EReplicationStatus> savedStatus;
+            if (rowset.HaveValue<Schema::Replications::Status>()) {
+                savedStatus = rowset.GetValue<Schema::Replications::Status>();
+            }
+            Self->GetAggregate(*replication).Restore(
+                rowset.GetValueOrDefault<Schema::Replications::DeferredAlter>(false), savedStatus);
 
             if (!rowset.Next()) {
                 return false;

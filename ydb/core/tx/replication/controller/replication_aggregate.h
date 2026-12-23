@@ -21,40 +21,11 @@ enum class EReplicationStatus: ui8 {
     Error = 7,
 };
 
-enum class EReplicationWaitReason: ui8 {
-    None = 0,
-    UnfinishedWork = 1,
-    WorkersStop = 2,
-};
-
-enum class EReplicationGoal: ui8 {
-    Run = 0,
-    Pause = 1,
-    Finish = 2,
-};
-
-struct TReplicationStatusRow {
-    ui8 Status = 0;
-    ui8 OriginStatus = 0;
-    ui8 WaitReason = 0;
-    bool ResumeRequested = false;
-
-    bool operator==(const TReplicationStatusRow&) const = default;
-};
-
-struct TReplicationStateRow {
-    TReplication::EState State = TReplication::EState::Ready;
-    TReplication::EState DesiredState = TReplication::EState::Ready;
-    bool DeferredAlter = false;
-
-    bool operator==(const TReplicationStateRow&) const = default;
-};
-
 class TReplicationAggregate {
 public:
     explicit TReplicationAggregate(TReplication::TPtr data);
 
-    void Restore(const TReplicationStateRow& state, const TString& issue, const std::optional<TReplicationStatusRow>& status);
+    void Restore(bool hasUnfinishedWork, std::optional<EReplicationStatus> savedStatus);
 
     void Pause();
     void Resume();
@@ -71,31 +42,16 @@ public:
 
     EReplicationStatus GetStatus();
     bool HasUnfinishedWork() const;
-    TReplicationStatusRow GetStatusRow() const;
-    TReplicationStateRow GetStateRow() const;
-    std::optional<EReplicationStatus> ExtractStatusChange();
+    bool MarkStatusSaved();
 
 private:
-    static EReplicationGoal GetStatusGoal(EReplicationStatus status);
-    static bool IsValid(const TReplicationStatusRow& row);
-
-    bool IsInterrupted() const;
-    bool IsPaused() const;
-    EReplicationGoal GetGoal() const;
-
-    void ChangeGoal(EReplicationGoal goal, bool hasUnfinishedWork);
-    void EnterStatus(EReplicationGoal goal, bool hasUnfinishedWork, bool paused);
-    void ReadStatusRow(const TReplicationStatusRow& row);
-    void DeriveStatus(const TReplicationStateRow& state);
-    void AbsorbDataFailure();
-    void WriteStateToData(const TString& issue = {});
+    void ChangeDesiredState(TReplication::EState desiredState);
+    void UpdateStatus();
 
     TReplication::TPtr Data;
     EReplicationStatus Status = EReplicationStatus::Running;
-    EReplicationStatus Origin = EReplicationStatus::Running;
-    EReplicationWaitReason WaitReason = EReplicationWaitReason::None;
-    bool ResumeRequested = false;
-    EReplicationStatus ReportedStatus = EReplicationStatus::Running;
+    EReplicationStatus SavedStatus = EReplicationStatus::Running;
+    bool UnfinishedWork = false;
 };
 
 TStringBuf GetStatusEventName(EReplicationStatus status);

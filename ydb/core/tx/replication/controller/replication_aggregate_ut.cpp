@@ -17,16 +17,18 @@ namespace {
 using EState = TReplication::EState;
 
 struct TStateFields {
-    TReplicationStateRow Row;
+    EState State = EState::Ready;
+    EState DesiredState = EState::Ready;
+    bool DeferredAlter = false;
     TString Issue;
 
     void SetState(EState state, const TString& issue = {}) {
-        Row.State = state;
+        State = state;
         Issue = issue;
     }
 
     bool CheckAlterDone() const {
-        return Row.State == EState::Ready || Row.State == EState::Paused;
+        return State == EState::Ready || State == EState::Paused;
     }
 };
 
@@ -38,48 +40,48 @@ struct TStep {
 };
 
 bool AcceptsCommands(const TStateFields& fields) {
-    return fields.Row.State != EState::Done;
+    return fields.State != EState::Done;
 }
 
 const TVector<TStep>& GetSteps() {
     static const TVector<TStep> steps = {
         {"pause", AcceptsCommands,
-            [](TStateFields& fields) { fields.Row.DesiredState = EState::Paused; },
+            [](TStateFields& fields) { fields.DesiredState = EState::Paused; },
             [](TReplicationAggregate& aggregate) { aggregate.Pause(); }},
         {"resume", AcceptsCommands,
-            [](TStateFields& fields) { fields.Row.DesiredState = EState::Ready; },
+            [](TStateFields& fields) { fields.DesiredState = EState::Ready; },
             [](TReplicationAggregate& aggregate) { aggregate.Resume(); }},
         {"finish", [](const TStateFields&) { return true; },
-            [](TStateFields& fields) { fields.Row.DesiredState = EState::Done; },
+            [](TStateFields& fields) { fields.DesiredState = EState::Done; },
             [](TReplicationAggregate& aggregate) { aggregate.Finish(); }},
-        {"remove", [](const TStateFields& fields) { return fields.Row.State != EState::Removing; },
-            [](TStateFields& fields) { fields.Row.DeferredAlter = false; fields.SetState(EState::Removing); },
+        {"remove", [](const TStateFields& fields) { return fields.State != EState::Removing; },
+            [](TStateFields& fields) { fields.DeferredAlter = false; fields.SetState(EState::Removing); },
             [](TReplicationAggregate& aggregate) { aggregate.Remove(); }},
         {"unfinished work", [](const TStateFields& fields) {
-                return AcceptsCommands(fields) && fields.Row.State != EState::Removing;
+                return AcceptsCommands(fields) && fields.State != EState::Removing;
             },
-            [](TStateFields& fields) { fields.Row.DeferredAlter = true; },
+            [](TStateFields& fields) { fields.DeferredAlter = true; },
             [](TReplicationAggregate& aggregate) { aggregate.RegisterUnfinishedWork(); }},
-        {"work finished", [](const TStateFields& fields) { return fields.Row.DeferredAlter; },
-            [](TStateFields& fields) { fields.Row.DeferredAlter = false; },
+        {"work finished", [](const TStateFields& fields) { return fields.DeferredAlter; },
+            [](TStateFields& fields) { fields.DeferredAlter = false; },
             [](TReplicationAggregate& aggregate) { aggregate.RegisterWorkFinished(); }},
         {"complete transition", [](const TStateFields& fields) {
-                return !(fields.Row.DeferredAlter && fields.Row.DesiredState == EState::Done);
+                return !(fields.DeferredAlter && fields.DesiredState == EState::Done);
             },
             [](TStateFields& fields) {
                 if (fields.CheckAlterDone()) {
-                    fields.SetState(fields.Row.DesiredState);
+                    fields.SetState(fields.DesiredState);
                 }
             },
             [](TReplicationAggregate& aggregate) { aggregate.CompleteTransition(); }},
         {"failure", [](const TStateFields&) { return true; },
             [](TStateFields& fields) { fields.SetState(EState::Error, "failure"); },
             [](TReplicationAggregate& aggregate) { aggregate.RegisterFailure("failure"); }},
-        {"recover", [](const TStateFields& fields) { return fields.Row.State == EState::Error; },
+        {"recover", [](const TStateFields& fields) { return fields.State == EState::Error; },
             [](TStateFields& fields) { fields.SetState(EState::Ready); },
             [](TReplicationAggregate& aggregate) { aggregate.RecoverFromFailure(); }},
         {"recover paused", [](const TStateFields& fields) {
-                return fields.Row.State == EState::Error && fields.Row.DesiredState == EState::Paused;
+                return fields.State == EState::Error && fields.DesiredState == EState::Paused;
             },
             [](TStateFields& fields) { fields.SetState(EState::Paused); },
             [](TReplicationAggregate& aggregate) { aggregate.RecoverPausedFromFailure(); }},
@@ -98,31 +100,25 @@ struct TFixture {
     {
     }
 
-    explicit TFixture(
-            const TReplicationStateRow& state,
-            const TString& issue = {},
-            const std::optional<TReplicationStatusRow>& status = std::nullopt)
+    explicit TFixture(const TStateFields& fields, std::optional<EReplicationStatus> savedStatus = std::nullopt)
         : TFixture()
     {
-        Aggregate.Restore(state, issue, status);
+        Replication->SetState(fields.State, fields.Issue);
+        Replication->SetDesiredState(fields.DesiredState);
+        Aggregate.Restore(fields.DeferredAlter, savedStatus);
     }
 };
 
-void CheckSameState(const TStateFields& fields, const TFixture& fixture, const TString& path) {
-    const auto& [replication, aggregate] = fixture;
-    UNIT_ASSERT_C(aggregate.GetStateRow() == fields.Row, path);
-    UNIT_ASSERT_VALUES_EQUAL_C(replication->GetState(), fields.Row.State, path);
-    UNIT_ASSERT_VALUES_EQUAL_C(replication->GetDesiredState(), fields.Row.DesiredState, path);
-    UNIT_ASSERT_VALUES_EQUAL_C(replication->GetIssue(), fields.Issue, path);
-
-    const TFixture restored(aggregate.GetStateRow(), replication->GetIssue(), aggregate.GetStatusRow());
-    UNIT_ASSERT_C(restored.Aggregate.GetStatusRow() == aggregate.GetStatusRow(), path);
-    UNIT_ASSERT_C(restored.Aggregate.GetStateRow() == aggregate.GetStateRow(), path);
-    UNIT_ASSERT_VALUES_EQUAL_C(restored.Replication->GetIssue(), replication->GetIssue(), path);
+void CheckSameState(const TStateFields& fields, TFixture& fixture, const TString& path) {
+    UNIT_ASSERT_VALUES_EQUAL_C(fixture.Replication->GetState(), fields.State, path);
+    UNIT_ASSERT_VALUES_EQUAL_C(fixture.Replication->GetDesiredState(), fields.DesiredState, path);
+    UNIT_ASSERT_VALUES_EQUAL_C(fixture.Replication->GetIssue(), fields.Issue, path);
+    UNIT_ASSERT_VALUES_EQUAL_C(fixture.Aggregate.HasUnfinishedWork(), fields.DeferredAlter, path);
+    UNIT_ASSERT_VALUES_EQUAL_C(fixture.Aggregate.GetStatus(), TFixture(fields).Aggregate.GetStatus(), path);
 }
 
 void CheckAllSteps(
-        const TReplicationStateRow& initial,
+        const TStateFields& initial,
         const TStateFields& fields,
         TVector<const TStep*>& steps,
         ui32 depth)
@@ -155,80 +151,86 @@ Y_UNIT_TEST_SUITE(ReplicationAggregate) {
     Y_UNIT_TEST(ShouldMatchStateFieldsForEverySequenceOfSteps) {
         for (const auto state : {EState::Ready, EState::Paused}) {
             // given
-            const TReplicationStateRow initial{.State = state, .DesiredState = state};
+            const TStateFields initial{.State = state, .DesiredState = state, .Issue = {}};
             TVector<const TStep*> steps;
 
             // when, then
-            CheckAllSteps(initial, {.Row = initial}, steps, 5);
+            CheckAllSteps(initial, initial, steps, 5);
         }
     }
 
-    Y_UNIT_TEST(ShouldRestoreEveryStateWrittenByOlderVersion) {
-        for (const auto state : {EState::Ready, EState::Paused, EState::Error}) {
-            for (const auto desiredState : {EState::Ready, EState::Paused, EState::Done}) {
-                for (const bool deferredAlter : {false, true}) {
-                    // given
-                    const TReplicationStateRow saved{
-                        .State = state,
-                        .DesiredState = desiredState,
-                        .DeferredAlter = deferredAlter,
-                    };
+    Y_UNIT_TEST(ShouldRestoreStatusFromStateFields) {
+        struct TCase {
+            EState State;
+            EState DesiredState;
+            bool DeferredAlter;
+            EReplicationStatus Status;
+        };
+        for (const auto& [state, desiredState, deferredAlter, status] : TVector<TCase>{
+            {EState::Ready, EState::Ready, false, EReplicationStatus::Running},
+            {EState::Ready, EState::Ready, true, EReplicationStatus::Running},
+            {EState::Paused, EState::Ready, false, EReplicationStatus::Running},
+            {EState::Paused, EState::Ready, true, EReplicationStatus::Paused},
+            {EState::Ready, EState::Paused, false, EReplicationStatus::PauseInitiated},
+            {EState::Ready, EState::Paused, true, EReplicationStatus::PauseInitiated},
+            {EState::Paused, EState::Paused, false, EReplicationStatus::Paused},
+            {EState::Paused, EState::Paused, true, EReplicationStatus::Paused},
+            {EState::Ready, EState::Done, false, EReplicationStatus::Finishing},
+            {EState::Ready, EState::Done, true, EReplicationStatus::DoneInitiated},
+            {EState::Paused, EState::Done, false, EReplicationStatus::Finishing},
+            {EState::Paused, EState::Done, true, EReplicationStatus::DoneInitiated},
+            {EState::Done, EState::Done, false, EReplicationStatus::Done},
+            {EState::Removing, EState::Ready, false, EReplicationStatus::Removing},
+            {EState::Error, EState::Done, true, EReplicationStatus::Error},
+        }) {
+            // given
+            const TStateFields saved{
+                .State = state,
+                .DesiredState = desiredState,
+                .DeferredAlter = deferredAlter,
+                .Issue = {},
+            };
 
-                    // when
-                    const TFixture fixture(saved, "failure");
+            // when
+            TFixture restored(saved);
 
-                    // then
-                    UNIT_ASSERT(fixture.Aggregate.GetStateRow() == saved);
-                    UNIT_ASSERT_VALUES_EQUAL(fixture.Replication->GetIssue(), state == EState::Error ? "failure" : "");
-                }
-            }
+            // then
+            UNIT_ASSERT_VALUES_EQUAL(restored.Aggregate.GetStatus(), status);
+            UNIT_ASSERT_VALUES_EQUAL(restored.Aggregate.HasUnfinishedWork(), deferredAlter);
         }
     }
 
-    Y_UNIT_TEST(ShouldRestoreSavedStatusWhenStateFieldsCannotExpressIt) {
+    Y_UNIT_TEST(ShouldReportStatusWhenOlderVersionChangedStateFields) {
         // given
-        TFixture fixture;
-        fixture.Aggregate.Pause();
-        fixture.Aggregate.RegisterUnfinishedWork();
-        fixture.Aggregate.Resume();
-
-        // when
-        TFixture restored(fixture.Aggregate.GetStateRow(), {}, fixture.Aggregate.GetStatusRow());
-
-        // then
-        UNIT_ASSERT_VALUES_EQUAL(restored.Aggregate.GetStatus(), EReplicationStatus::PauseInitiated);
-        UNIT_ASSERT(restored.Aggregate.GetStatusRow().ResumeRequested);
-    }
-
-    Y_UNIT_TEST(ShouldTrustStateFieldsWhenOlderVersionChangedThem) {
-        // given
-        const TReplicationStateRow changedByOlderVersion{
+        const TStateFields changedByOlderVersion{
             .State = EState::Paused,
             .DesiredState = EState::Paused,
+            .Issue = {},
         };
-        const auto savedBeforeRollback = TFixture().Aggregate.GetStatusRow();
 
         // when
-        TFixture restored(changedByOlderVersion, {}, savedBeforeRollback);
+        TFixture restored(changedByOlderVersion, EReplicationStatus::Running);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(restored.Aggregate.GetStatus(), EReplicationStatus::Paused);
+        UNIT_ASSERT(restored.Aggregate.MarkStatusSaved());
+        UNIT_ASSERT(!restored.Aggregate.MarkStatusSaved());
     }
 
-    Y_UNIT_TEST(ShouldTrustStateFieldsWhenSavedStatusIsUnknown) {
+    Y_UNIT_TEST(ShouldForgetUnfinishedWorkOfCompletedReplicationWhenRestored) {
         // given
-        const TReplicationStateRow saved{
-            .State = EState::Ready,
+        const TStateFields savedByOlderVersion{
+            .State = EState::Done,
             .DesiredState = EState::Done,
             .DeferredAlter = true,
+            .Issue = {},
         };
-        const TReplicationStatusRow savedByNewerVersion{.Status = 200, .OriginStatus = 200};
 
         // when
-        TFixture restored(saved, {}, savedByNewerVersion);
+        const TFixture restored(savedByOlderVersion);
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL(restored.Aggregate.GetStatus(), EReplicationStatus::DoneInitiated);
+        UNIT_ASSERT(!restored.Aggregate.HasUnfinishedWork());
     }
 
     Y_UNIT_TEST(ShouldForgetUnfinishedWorkWhenDoneCompletes) {
@@ -247,60 +249,60 @@ Y_UNIT_TEST_SUITE(ReplicationAggregate) {
 
     Y_UNIT_TEST(ShouldStayPausedWhenResumeWaitsForUnfinishedWork) {
         // given
-        TFixture fixture({.State = EState::Paused, .DesiredState = EState::Paused});
+        TFixture fixture({.State = EState::Paused, .DesiredState = EState::Paused, .Issue = {}});
 
         // when
         fixture.Aggregate.Resume();
         fixture.Aggregate.RegisterUnfinishedWork();
 
         // then
-        UNIT_ASSERT(!fixture.Aggregate.ExtractStatusChange());
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Aggregate.GetStatus(), EReplicationStatus::Paused);
+        UNIT_ASSERT(!fixture.Aggregate.MarkStatusSaved());
         fixture.Aggregate.RegisterWorkFinished();
-        UNIT_ASSERT(fixture.Aggregate.ExtractStatusChange() == EReplicationStatus::Running);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Aggregate.GetStatus(), EReplicationStatus::Running);
+        UNIT_ASSERT(fixture.Aggregate.MarkStatusSaved());
     }
 
-    Y_UNIT_TEST(ShouldStayPauseInitiatedWhenResumeWaitsForUnfinishedWork) {
+    Y_UNIT_TEST(ShouldReportNothingWhenStatusReturnsBeforeSave) {
         // given
         TFixture fixture;
+
+        // when
         fixture.Aggregate.Pause();
-        fixture.Aggregate.RegisterUnfinishedWork();
-        fixture.Aggregate.ExtractStatusChange();
-
-        // when
         fixture.Aggregate.Resume();
 
         // then
-        UNIT_ASSERT(!fixture.Aggregate.ExtractStatusChange());
-        fixture.Aggregate.RegisterWorkFinished();
-        UNIT_ASSERT(fixture.Aggregate.ExtractStatusChange() == EReplicationStatus::Running);
-    }
-
-    Y_UNIT_TEST(ShouldReportOnlyLastStatusWhenItChangesTwice) {
-        // given
-        TFixture fixture;
-
-        // when
-        fixture.Aggregate.Finish();
-        fixture.Aggregate.RegisterUnfinishedWork();
-
-        // then
-        UNIT_ASSERT(fixture.Aggregate.ExtractStatusChange() == EReplicationStatus::DoneInitiated);
-        UNIT_ASSERT(!fixture.Aggregate.ExtractStatusChange());
+        UNIT_ASSERT(!fixture.Aggregate.MarkStatusSaved());
     }
 
     Y_UNIT_TEST(ShouldReportNothingWhenReplicationIsRestored) {
         // given
-        const TReplicationStateRow saved{
+        const TStateFields saved{
             .State = EState::Error,
             .DesiredState = EState::Done,
             .DeferredAlter = true,
+            .Issue = "failure",
         };
 
         // when
-        TFixture restored(saved, "failure");
+        TFixture restored(saved);
 
         // then
-        UNIT_ASSERT(!restored.Aggregate.ExtractStatusChange());
+        UNIT_ASSERT(!restored.Aggregate.MarkStatusSaved());
+    }
+
+    Y_UNIT_TEST(ShouldIgnoreCommandsWhenDone) {
+        // given
+        TFixture fixture({.State = EState::Done, .DesiredState = EState::Done, .Issue = {}});
+
+        // when
+        fixture.Aggregate.Pause();
+        fixture.Aggregate.RegisterUnfinishedWork();
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Aggregate.GetStatus(), EReplicationStatus::Done);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Replication->GetDesiredState(), EState::Done);
+        UNIT_ASSERT(!fixture.Aggregate.HasUnfinishedWork());
     }
 
     Y_UNIT_TEST(ShouldAbsorbFailureWhenReplicationFailsByItself) {
@@ -312,6 +314,7 @@ Y_UNIT_TEST_SUITE(ReplicationAggregate) {
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(fixture.Aggregate.GetStatus(), EReplicationStatus::Error);
+        UNIT_ASSERT(fixture.Aggregate.MarkStatusSaved());
         UNIT_ASSERT(!fixture.Aggregate.CompleteTransition());
         UNIT_ASSERT_VALUES_EQUAL(fixture.Replication->GetIssue(), "no database");
     }

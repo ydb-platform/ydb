@@ -30,7 +30,7 @@ bool HasRelevantTransferConfigChanges(
             != nextSpecific.GetBatching().GetFlushIntervalMilliSeconds();
 }
 
-void SendCommand(TReplicationAggregate& aggregate, TReplication::EState desiredState) {
+void ApplyDesiredState(TReplicationAggregate& aggregate, TReplication::EState desiredState) {
     switch (desiredState) {
     case TReplication::EState::Ready:
         return aggregate.Resume();
@@ -342,7 +342,7 @@ public:
         }
 
         if (alter) {
-            SendCommand(Self->GetAggregate(*Replication), desiredState);
+            ApplyDesiredState(Self->GetAggregate(*Replication), desiredState);
         }
 
         Replication->SetConfig(std::move(newConfig));

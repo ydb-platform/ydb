@@ -132,10 +132,16 @@ vim dynconfig.yaml
 {{ ydb-cli }} -p cluster admin cluster config replace -f dynconfig.yaml
 ```
 
-вывод команды:
+Пример вывода `replace` без предупреждений:
 
 ```text
-OK
+Status: SUCCESS
+```
+
+Снова получите конфигурацию кластера и убедитесь, что изменённые параметры содержат ожидаемые значения:
+
+```bash
+{{ ydb-cli }} -p cluster admin cluster config fetch
 ```
 
 ### Посмотреть конфигурацию для определённого набора лейблов

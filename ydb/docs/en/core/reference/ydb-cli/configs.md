@@ -132,10 +132,16 @@ vim dynconfig.yaml
 {{ ydb-cli }} -p cluster admin cluster config replace -f dynconfig.yaml
 ```
 
-Command output:
+Example output of `replace` without warnings:
 
 ```text
-OK
+Status: SUCCESS
+```
+
+To verify the saved values, fetch the cluster configuration again and check the settings you changed:
+
+```bash
+{{ ydb-cli }} -p cluster admin cluster config fetch
 ```
 
 ### View the configuration for a specific set of labels

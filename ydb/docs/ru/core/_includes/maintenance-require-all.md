@@ -1,7 +1,9 @@
 {% if feature_flags.enable_single_composite_action_group == false %}
-{% note warning "Несколько целей с --require-all" %}
+{% note warning "Экспериментальная функциональность: --require-all для нескольких целей" %}
 
-Чтобы запросить несколько разрешений одной группой (`--require-all`), нужен флаг [`enable_single_composite_action_group`](../reference/configuration/feature_flags.md#check-availability). По умолчанию он выключен.
+В Maintenance API выдача разрешений одной группой по умолчанию отключена флагом [`enable_single_composite_action_group`](../reference/configuration/feature_flags.md#check-availability).
+
+{% include [experimental-feature-warning-body](experimental-feature-warning-body.md) %}
 
 {% endnote %}
 {% endif %}

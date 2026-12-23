@@ -692,10 +692,12 @@ void ExportEmptyDirectoriesWithCliFiltersImpl(TBackupTestFixture& f, bool filter
     settings.ExplicitItems(true);
     f.WaitOpStatus(traits.Export(f, settings), EStatus::BAD_REQUEST);
     auto wrongType = settings;
-    wrongType.AppendItem(typename TExportSettings::TItem{.Src = root, .ExpectedType = NYdb::NScheme::ESchemeEntryType::Table});
+    wrongType.AppendItem(typename TExportSettings::TItem{.Src = root});
+    wrongType.ExpectedTypes({{root, NYdb::NScheme::ESchemeEntryType::Table}});
     f.WaitOpStatus(traits.Export(f, wrongType), EStatus::BAD_REQUEST);
 
-    settings.AppendItem(typename TExportSettings::TItem{.Src = root, .ExpectedType = NYdb::NScheme::ESchemeEntryType::Directory});
+    settings.AppendItem(typename TExportSettings::TItem{.Src = root});
+    settings.ExpectedTypes({{root, NYdb::NScheme::ESchemeEntryType::Directory}});
     if (filterRoot) {
         settings.AppendItem(typename TExportSettings::TItem{.Src = root + "/dir3"});
         settings.AppendItem(typename TExportSettings::TItem{.Src = root + "/abab"});

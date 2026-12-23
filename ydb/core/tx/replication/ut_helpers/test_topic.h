@@ -37,6 +37,7 @@ struct TTopicOffsets {
     ui64 Start;
     ui64 End;
     ui64 Committed;
+    size_t PartitionCount;
 };
 
 std::optional<TTopicOffsets> GetTopicOffsets(TEnv<true>& env, const TString& topic, const TString& consumer, ui32 partitionId = 0);

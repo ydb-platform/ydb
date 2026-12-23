@@ -344,6 +344,15 @@ class NativeCopyrightTest(unittest.TestCase):
         with mock.patch.object(fetcher, "ar_data", return_value=data.getvalue()):
             fetcher.extract_libraries(root / "example.deb", root, root / "licenses")
 
+    def test_single_notice_keeps_pinned_bundle_layout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            licenses = root / "licenses"
+            licenses.mkdir()
+            self.extract(root, {"./usr/share/doc/example/copyright": b"notice"})
+            self.assertEqual(list(licenses.iterdir()), [licenses / "example.deb.copyright"])
+            self.assertEqual((licenses / "example.deb.copyright").read_bytes(), b"notice")
+
     def test_preserves_each_notice_at_its_package_path(self):
         notices = {"./usr/share/doc/first/copyright": b"first notice",
                    "usr/share/doc/second/copyright": b"second notice"}
@@ -360,6 +369,10 @@ class NativeCopyrightTest(unittest.TestCase):
             (root / "licenses").mkdir()
             (root / "licenses/example.deb").mkdir()
             (root / "licenses/example.deb/doc").symlink_to(root, target_is_directory=True)
+            (root / "licenses/example.deb.copyright").symlink_to(root / "outside")
             for name in ("../copyright", str(root / "copyright"), "doc/copyright"):
                 with self.subTest(name=name), self.assertRaises(ValueError):
-                    self.extract(root, {name: b"invalid"})
+                    self.extract(root, {name: b"invalid", "other/copyright": b"valid"})
+            with self.assertRaises(ValueError):
+                self.extract(root, {"doc/copyright": b"invalid"})
+            self.assertFalse((root / "outside").exists())

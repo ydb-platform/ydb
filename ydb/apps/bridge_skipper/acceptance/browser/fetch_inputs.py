@@ -76,6 +76,7 @@ def extract_libraries(archive, libraries, licenses):
     with tarfile.open(fileobj=io.BytesIO(ar_data(archive)), mode="r:*") as unpacked:
         members = unpacked.getmembers()
         by_name = {member.name.removeprefix("./"): member for member in members}
+        notices = []
         for member in members:
             name = member.name.removeprefix("./")
             if "/lib/" in "/" + name and ".so" in Path(name).name and (member.isfile() or member.issym() or member.islnk()):
@@ -99,13 +100,18 @@ def extract_libraries(archive, libraries, licenses):
                             raise ValueError("native library name collision: %s" % target.name)
                         target.write_bytes(payload)
             if member.isfile() and (name == "copyright" or name.endswith("/copyright")):
-                relative = PurePosixPath(name)
-                target = licenses / archive.name / relative
-                if (relative.is_absolute() or ".." in relative.parts
-                        or not target.resolve().is_relative_to(licenses.resolve())):
-                    raise ValueError("unsafe copyright path: %s" % name)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(unpacked.extractfile(member).read())
+                notices.append((PurePosixPath(name), member))
+
+        for relative, member in notices:
+            # A single notice already has a unique name in the pinned Linux bundle.
+            target = licenses / archive.name / relative
+            if len(notices) == 1:
+                target = licenses / (archive.name + ".copyright")
+            if (relative.is_absolute() or ".." in relative.parts
+                    or not target.resolve().is_relative_to(licenses.resolve())):
+                raise ValueError("unsafe copyright path: %s" % member.name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(unpacked.extractfile(member).read())
 
 
 def main():

@@ -248,6 +248,9 @@ class TNetworkInterfaceCache {
 public:
     TNetworkInterfaceCache() {
         Interfaces = NAddr::GetNetworkInterfaces();
+        if (Interfaces.empty()) {
+            Cerr << "Err: unable to get list of network interfaces." << Endl;
+        }
     }
     TRdmaCtx* GetAndUpdate(const TString& interfaceName) {
         //TODO: Maybe implement invalidation and rescan ifaces

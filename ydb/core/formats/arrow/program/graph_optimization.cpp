@@ -493,7 +493,6 @@ TConclusion<bool> TGraph::OptimizeForFetchDictionaryOnly(TGraphNode* node, const
     return SetDictionaryOnlyOnFetch(columnId);
 }
 
-<<<<<<< HEAD
 TConclusion<bool> TGraph::OptimizeIndexesToApply(TGraphNode* condNode) {
     if (condNode->GetProcessor()->GetProcessorType() != EProcessorType::CheckIndexData) {
         return false;
@@ -523,7 +522,8 @@ TConclusion<bool> TGraph::OptimizeIndexesToApply(TGraphNode* condNode) {
         return true;
     }
     return false;
-=======
+}
+
 namespace {
 
 bool IsFalseScalar(const arrow::Scalar& scalar) {
@@ -592,13 +592,12 @@ bool TGraph::CanUseIndexDenyAsFalse(const TGraphNode* node) const {
         const auto scalar = fallback->GetProcessorAs<TConstProcessor>()->GetScalarConstant();
         return scalar && IsFalseScalar(*scalar);
     }
-    if (!consumer->Is(EProcessorType::ShortCircuitLogic)) {
+    if (!consumer->Is(EProcessorType::StreamLogic)) {
         return false;
     }
-    const auto operation = consumer->GetProcessorAs<TShortCircuitLogicProcessor>()->GetOperation();
+    const auto operation = consumer->GetProcessorAs<TStreamLogicProcessor>()->GetOperation();
     return (operation == NKernels::EOperation::And || operation == NKernels::EOperation::Or) &&
         CanUseIndexDenyAsFalse(consumer);
->>>>>>> c499e1fa31b ([YDBBUGS-1479] Use index checks only when false and null are equivalent for its consumer. (#63740))
 }
 
 std::optional<TResourceAddress> TGraph::GetOriginalAddress(TGraphNode* condNode) const {
@@ -651,93 +650,6 @@ std::optional<TResourceAddress> TGraph::GetOriginalAddress(TGraphNode* condNode)
     }
 }
 
-<<<<<<< HEAD
-=======
-// ANDs one index check per hint into the kernel result when false and NULL are equivalent
-// for its consumer. The rewrite moves the kernel's only output edge.
-TConclusion<bool> TGraph::OptimizeConditionsForPatternHints(TGraphNode* condNode) {
-    if (condNode->GetProcessor()->GetProcessorType() != EProcessorType::Calculation) {
-        return false;
-    }
-    if (IndexesConstructed.contains(condNode->GetIdentifier())) {
-        return false;
-    }
-    auto calc = condNode->GetProcessorAs<TCalculationProcessor>();
-    if (!calc->GetKernelLogic()) {
-        return false;
-    }
-    const auto& hints = calc->GetKernelLogic()->GetIndexHints();
-    if (hints.empty() || !CanUseIndexDenyAsFalse(condNode)) {
-        return false;
-    }
-    struct TResolved {
-        TResourceAddress Addr;
-        TIndexCheckOperation Operation;
-        TString Value;
-    };
-    std::vector<TResolved> resolved;
-    for (const auto& hint : hints) {
-        if (hint.InputIndex >= calc->GetInput().size()) {
-            continue;
-        }
-        auto* dataNode = GetProducerVerified(calc->GetInput()[hint.InputIndex].GetColumnId());
-        if (auto addr = GetOriginalAddress(dataNode)) {
-            resolved.push_back(TResolved{*addr, hint.Operation, hint.Value});
-        }
-    }
-    if (resolved.empty()) {
-        return false;
-    }
-    IndexesConstructed.emplace(condNode->GetIdentifier());
-
-    auto* dest = condNode->GetOutputEdges().begin()->second;
-    const ui32 destResourceId = condNode->GetOutputEdges().begin()->first.GetResourceId();
-    RemoveEdge(condNode, dest, destResourceId);
-
-    std::vector<ui32> andInputs;
-    std::vector<TGraphNode*> andSources;
-    const ui32 calcResourceId = BuildNextResourceId();
-    RegisterProducer(calcResourceId, condNode);
-    calc->SetOutputResourceIdOnce(calcResourceId);
-    andInputs.push_back(calcResourceId);
-    andSources.push_back(condNode);
-
-    for (const auto& item : resolved) {
-        const ui32 constId = BuildNextResourceId();
-        auto scalar = std::make_shared<arrow::BinaryScalar>(
-            arrow::Buffer::FromString(std::string(item.Value.data(), item.Value.size())), arrow::binary());
-        auto constNode = AddNode(std::make_shared<TConstProcessor>(scalar, constId));
-        RegisterProducer(constId, constNode.get());
-
-        const ui32 fetchId = BuildNextResourceId();
-        IDataSource::TFetchIndexContext fetchContext(item.Addr.GetColumnId(),
-            IDataSource::TFetchIndexContext::TOperationsBySubColumn().Add(item.Addr.GetSubColumnName(), item.Operation));
-        auto fetchNode = AddNode(std::make_shared<TOriginalColumnDataProcessor>(fetchId, fetchContext));
-        RegisterProducer(fetchId, fetchNode.get());
-
-        const ui32 checkId = BuildNextResourceId();
-        const auto columnName = Resolver.GetColumnName(item.Addr.GetColumnId(), false);
-        IDataSource::TCheckIndexContext checkContext(item.Addr.GetColumnId(), item.Addr.GetSubColumnName(), item.Operation,
-            columnName.empty() ? "COLUMN_NAME_NOT_RESOLVED" : columnName);
-        auto checkNode = AddNode(std::make_shared<TIndexCheckerProcessor>(fetchId, constId, checkContext, checkId));
-        RegisterProducer(checkId, checkNode.get());
-        AddEdge(fetchNode.get(), checkNode.get(), fetchId);
-        AddEdge(constNode.get(), checkNode.get(), constId);
-        andInputs.push_back(checkId);
-        andSources.push_back(checkNode.get());
-    }
-
-    auto andNode = AddNode(std::make_shared<TShortCircuitLogicProcessor>(
-        TColumnChainInfo::BuildVector(andInputs), TColumnChainInfo(destResourceId), NKernels::EOperation::And));
-    for (size_t i = 0; i < andInputs.size(); ++i) {
-        AddEdge(andSources[i], andNode.get(), andInputs[i]);
-    }
-    AddEdge(andNode.get(), dest, destResourceId);
-    ResetProducer(destResourceId, andNode.get());
-    return true;
-}
-
->>>>>>> c499e1fa31b ([YDBBUGS-1479] Use index checks only when false and null are equivalent for its consumer. (#63740))
 TConclusion<bool> TGraph::OptimizeConditionsForIndexes(TGraphNode* condNode) {
     if (condNode->GetProcessor()->GetProcessorType() != EProcessorType::Calculation) {
         return false;

@@ -166,19 +166,8 @@ private:
         return it->second;
     }
     std::optional<TResourceAddress> GetOriginalAddress(TGraphNode* condNode) const;
-<<<<<<< HEAD
-=======
     bool IsNonNullableIndexPredicate(const TGraphNode* node) const;
     bool CanUseIndexDenyAsFalse(const TGraphNode* node) const;
-
-    void MergeFilters();
-    void AddDeduplicationFilter();
-    TConclusionStatus OptimizeConditions();
-    TConclusionStatus OptimizeSubColumnFetching();
-    TConclusionStatus OptimizeDictionaryOnlyFetching();
-    TConclusionStatus MergeFetching();
-
->>>>>>> c499e1fa31b ([YDBBUGS-1479] Use index checks only when false and null are equivalent for its consumer. (#63740))
     TConclusion<bool> OptimizeForFetchSubColumns(TGraphNode* condNode);
     TConclusion<bool> OptimizeConditionsForHeadersCheck(TGraphNode* condNode);
 

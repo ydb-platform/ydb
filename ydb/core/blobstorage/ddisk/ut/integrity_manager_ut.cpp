@@ -310,7 +310,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
                         firstBlock + block == 1 || firstBlock + block == 2);
                 }
             }
-            UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
+            UNIT_ASSERT(!manager.HasInFlightOperations(key));
             UNIT_ASSERT(manager.Submissions.empty());
         };
         UNIT_ASSERT_VALUES_EQUAL(manager.CachedBlockStates(), 0);
@@ -468,7 +468,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         });
         UNIT_ASSERT_VALUES_EQUAL(notifications, 1);
         AssertChecksums(ReadReadyResult(manager, key, 0, IntegrityUnitSize).Checksums, std::vector<ui64>{0x123});
-        UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
+        UNIT_ASSERT(!manager.HasInFlightOperations(key));
     }
 
     Y_UNIT_TEST(FailedHeaderResolvesFormattingAndDurabilityWaits) {
@@ -492,7 +492,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         UNIT_ASSERT(writer.IsReady());
         UNIT_ASSERT_EQUAL(writer.GetResult()->Status, TIntegrityManager::EOperationStatus::Failed);
         UNIT_ASSERT(!manager.IsExtentReady(key));
-        UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
+        UNIT_ASSERT(!manager.HasInFlightOperations(key));
     }
 
     Y_UNIT_TEST(Geometry) {
@@ -793,8 +793,8 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         CompleteWrites(manager, formatting.Writes);
         UNIT_ASSERT(!manager.IsExtentReady(key));
         UNIT_ASSERT(manager.Submissions.empty());
-        manager.PrepareTabletChunksDeletion(key.TabletId);
-        manager.CommitTabletChunksDeletion(key.TabletId);
+        manager.PrepareChunkDeletion(key);
+        manager.CommitChunkDeletion(key);
         // Failed chunk headers keep the uncommitted integrity chunk out of releasable Ready chunks.
         UNIT_ASSERT(manager.TakeReleasableIntegrityChunks().empty());
     }
@@ -821,8 +821,8 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         const ui64 oldFormatId = extents.front().Id;
         const ui64 oldGeneration = manager.FindExtentRef(key)->VChunkGeneration;
 
-        manager.PrepareTabletChunksDeletion(key.TabletId);
-        manager.CommitTabletChunksDeletion(key.TabletId);
+        manager.PrepareChunkDeletion(key);
+        manager.CommitChunkDeletion(key);
         manager.StartExtent(key, 101);
         auto newAllocation = Drain(manager);
         UNIT_ASSERT_VALUES_EQUAL(newAllocation.Allocations.size(), 1);
@@ -1310,11 +1310,11 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         UNIT_ASSERT_VALUES_EQUAL(manager.CachedBlockStates(), 1);
 
         // Write submits the pair image; deletion stays blocked until it retires.
-        UNIT_ASSERT(manager.HasInFlightOperationsForTablet(11));
+        UNIT_ASSERT(manager.HasInFlightOperations(key));
         CompleteWrites(manager, Drain(manager).Writes);
-        UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(11));
-        manager.PrepareTabletChunksDeletion(11);
-        manager.CommitTabletChunksDeletion(11);
+        UNIT_ASSERT(!manager.HasInFlightOperations(key));
+        manager.PrepareChunkDeletion(key);
+        manager.CommitChunkDeletion(key);
         UNIT_ASSERT_VALUES_EQUAL(manager.CachedBlockStates(), 0);
 
         // Reallocation starts clean: no stale checksums or bitmap.
@@ -1340,11 +1340,11 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         }
 
         // Write submits the pair image; deletion stays blocked until it retires.
-        UNIT_ASSERT(manager.HasInFlightOperationsForTablet(7));
+        UNIT_ASSERT(manager.HasInFlightOperations(key));
         CompleteWrites(manager, Drain(manager).Writes);
-        UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(7));
-        manager.PrepareTabletChunksDeletion(7);
-        manager.CommitTabletChunksDeletion(7);
+        UNIT_ASSERT(!manager.HasInFlightOperations(key));
+        manager.PrepareChunkDeletion(key);
+        manager.CommitChunkDeletion(key);
         UNIT_ASSERT(!manager.IsExtentReady(key));
         UNIT_ASSERT(!manager.FindExtentRef(key));
         // The deleted extent cannot supply a read snapshot.
@@ -1373,6 +1373,41 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         UNIT_ASSERT_EQUAL(ReadReadyResult(manager, key, 0, IntegrityUnitSize).ReadPlan.Kind, TReadPlan::AllZero);
     }
 
+    Y_UNIT_TEST(DirectBlockGroupDeletionQuarantinesOnlySelectedExtent) {
+        NIntegrityTest::TFixture manager(TinyChunkSize, TestDDiskId, TestPDiskGuid);
+        TChunkIdx nextChunk = 755;
+        for (ui32 i = 0; i < 4; ++i) {
+            MakeReady(manager, TKey{40, i}, 650 + i, &nextChunk);
+        }
+        const TKey removed{40, 2};
+        const TKey survivor{40, 3};
+        const TKey pending{40, 4};
+        const auto old = *manager.FindExtentRef(removed);
+        const auto kept = *manager.FindExtentRef(survivor);
+        auto writer = manager.PrepareWrite(survivor, 0, IntegrityUnitSize);
+        UNIT_ASSERT(manager.HasInFlightOperations(survivor));
+        UNIT_ASSERT(!manager.HasInFlightOperations(removed));
+        manager.PrepareChunkDeletion(removed);
+        UNIT_ASSERT_VALUES_EQUAL(manager.SnapshotMapping().Extents.size(), 3);
+        UNIT_ASSERT(!manager.FindExtentRef(removed));
+        manager.StartExtent(pending, 660);
+        UNIT_ASSERT_VALUES_EQUAL(Drain(manager).Allocations.size(), 1);
+        UNIT_ASSERT(!manager.FindExtentRef(pending));
+        manager.CommitChunkDeletion(removed);
+        UNIT_ASSERT(manager.TakeReleasableIntegrityChunks().empty());
+        const auto* reused = manager.FindExtentRef(pending);
+        UNIT_ASSERT(reused);
+        UNIT_ASSERT_VALUES_EQUAL(reused->IntegrityChunkIdx, old.IntegrityChunkIdx);
+        UNIT_ASSERT_VALUES_EQUAL(reused->ExtentSlot, old.ExtentSlot);
+        UNIT_ASSERT_GT(reused->VChunkGeneration, old.VChunkGeneration);
+        UNIT_ASSERT_VALUES_EQUAL(manager.FindExtentRef(survivor)->VChunkGeneration, kept.VChunkGeneration);
+        UNIT_ASSERT(manager.HasInFlightOperations(survivor));
+        writer.Cancel();
+        auto work = Drain(manager);
+        CompleteWrites(manager, work.Writes);
+        UNIT_ASSERT(manager.IsExtentReady(pending));
+    }
+
     Y_UNIT_TEST(PreparedDeletionQuarantinesSlotsUntilCommit) {
         NIntegrityTest::TFixture manager(TinyChunkSize, TestDDiskId, TestPDiskGuid); // 4 extents per chunk
         TChunkIdx nextIntegrityChunkIdx = 755;
@@ -1381,7 +1416,9 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         }
         UNIT_ASSERT_VALUES_EQUAL(nextIntegrityChunkIdx, 756);
 
-        manager.PrepareTabletChunksDeletion(40);
+        for (ui32 i = 0; i < 4; ++i) {
+            manager.PrepareChunkDeletion({40, i});
+        }
 
         // Prepared mappings disappear from the next durable snapshot, but all four physical
         // slots remain quarantined while that snapshot is in flight.
@@ -1398,7 +1435,9 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
 
         // Only the durable commit releases the old slots. Reclamation gives slot 0 to the pending
         // extent before considering the integrity chunk for release.
-        manager.CommitTabletChunksDeletion(40);
+        for (ui32 i = 0; i < 4; ++i) {
+            manager.CommitChunkDeletion({40, i});
+        }
         UNIT_ASSERT(manager.TakeReleasableIntegrityChunks().empty());
         TActions formatLog = Drain(manager);
         UNIT_ASSERT_VALUES_EQUAL(formatLog.Writes.size(), 1);
@@ -1427,13 +1466,13 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         UNIT_ASSERT_VALUES_EQUAL(formatLogWrites.size(), 1);
         CompleteWrites(manager, headers);
 
-        manager.PrepareTabletChunksDeletion(42);
+        manager.PrepareChunkDeletion(key);
         // The physical write may finish first, but it must neither publish readiness nor release
         // its slot/chunk before the deletion snapshot is acknowledged.
         CompleteWrites(manager, formatLogWrites);
         UNIT_ASSERT(manager.TakeReleasableIntegrityChunks().empty());
 
-        manager.CommitTabletChunksDeletion(42);
+        manager.CommitChunkDeletion(key);
         const auto released = manager.TakeReleasableIntegrityChunks();
         UNIT_ASSERT_VALUES_EQUAL(released.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(released[0], 757);
@@ -1455,8 +1494,8 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         CompleteWrites(manager, headers);
 
         // The tablet's chunks are deleted while the extent format write is in flight.
-        manager.PrepareTabletChunksDeletion(8);
-        manager.CommitTabletChunksDeletion(8);
+        manager.PrepareChunkDeletion(key);
+        manager.CommitChunkDeletion(key);
         CompleteWrites(manager, formatLog);
         UNIT_ASSERT(!manager.IsExtentReady(key));
 
@@ -1486,8 +1525,8 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         CompleteWrites(manager, staleHeaders);
 
         // Free the extent while its format write is in flight and immediately reallocate the key.
-        manager.PrepareTabletChunksDeletion(12);
-        manager.CommitTabletChunksDeletion(12);
+        manager.PrepareChunkDeletion(key);
+        manager.CommitChunkDeletion(key);
         manager.StartExtent(key, 901);
         TActions newFormat = Drain(manager);
         UNIT_ASSERT_VALUES_EQUAL(newFormat.Allocations.size(), 0);
@@ -1536,8 +1575,8 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
 
         // Free it mid-format. A new allocation finds no free slot (slot 3 is withheld) and no
         // format write can be issued yet - but capacity accounting may request a chunk.
-        manager.PrepareTabletChunksDeletion(15);
-        manager.CommitTabletChunksDeletion(15);
+        manager.PrepareChunkDeletion(inFlightKey);
+        manager.CommitChunkDeletion(inFlightKey);
         const TKey pendingKey{.TabletId = 14, .VChunkIndex = 0};
         manager.StartExtent(pendingKey, 920);
         TActions log = Drain(manager);
@@ -1642,8 +1681,12 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
 
         // Deleting a restored tablet and reallocating bumps VChunkGeneration past the persisted
         // watermark (generations 9..11 were drawn by tablet 12 above).
-        restored.PrepareTabletChunksDeletion(10);
-        restored.CommitTabletChunksDeletion(10);
+        for (ui32 i = 0; i < 3; ++i) {
+            restored.PrepareChunkDeletion({10, i});
+        }
+        for (ui32 i = 0; i < 3; ++i) {
+            restored.CommitChunkDeletion({10, i});
+        }
         restored.StartExtent(TKey{10, 0}, 950);
         Drain(restored);
         const auto* ref = restored.FindExtentRef(TKey{10, 0});
@@ -1690,8 +1733,12 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         UNIT_ASSERT(manager.TakeReleasableIntegrityChunks().empty());
 
         // Delete the tablet: both chunks become fully free and are handed back for deallocation.
-        manager.PrepareTabletChunksDeletion(30);
-        manager.CommitTabletChunksDeletion(30);
+        for (ui32 i = 0; i < 5; ++i) {
+            manager.PrepareChunkDeletion({30, i});
+        }
+        for (ui32 i = 0; i < 5; ++i) {
+            manager.CommitChunkDeletion({30, i});
+        }
         auto released = manager.TakeReleasableIntegrityChunks();
         std::sort(released.begin(), released.end());
         UNIT_ASSERT_VALUES_EQUAL(released.size(), 2);
@@ -1723,8 +1770,12 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
 
         // Deleting the first tablet frees all four slots, but the pending extent takes one before
         // releasability is decided: the chunk stays owned and the extent's format write goes out.
-        manager.PrepareTabletChunksDeletion(31);
-        manager.CommitTabletChunksDeletion(31);
+        for (ui32 i = 0; i < 4; ++i) {
+            manager.PrepareChunkDeletion({31, i});
+        }
+        for (ui32 i = 0; i < 4; ++i) {
+            manager.CommitChunkDeletion({31, i});
+        }
         UNIT_ASSERT(manager.TakeReleasableIntegrityChunks().empty());
         log = Drain(manager);
         UNIT_ASSERT_VALUES_EQUAL(log.Writes.size(), 1);
@@ -1756,8 +1807,8 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
 
         // Delete while the format write is in flight: its slot is withheld, so the chunk must not
         // be released - the write could still land on it after PDisk reassigns the chunk.
-        manager.PrepareTabletChunksDeletion(33);
-        manager.CommitTabletChunksDeletion(33);
+        manager.PrepareChunkDeletion(key);
+        manager.CommitChunkDeletion(key);
         UNIT_ASSERT(manager.TakeReleasableIntegrityChunks().empty());
 
         // Once the orphaned write settles the chunk is fully free and releasable.
@@ -1780,8 +1831,8 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
 
         // The extent is freed while the chunk is still writing its headers (and possibly the
         // extent format): the chunk is not releasable until every in-flight write settles.
-        manager.PrepareTabletChunksDeletion(34);
-        manager.CommitTabletChunksDeletion(34);
+        manager.PrepareChunkDeletion(key);
+        manager.CommitChunkDeletion(key);
         UNIT_ASSERT(manager.TakeReleasableIntegrityChunks().empty());
 
         CompleteWrites(manager, headerLog.Writes);
@@ -1827,8 +1878,8 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
 
         // Delete the tablet: the extent vanishes from the mapping, so after a restart only the
         // watermark can prevent the generation from being reused.
-        manager.PrepareTabletChunksDeletion(36);
-        manager.CommitTabletChunksDeletion(36);
+        manager.PrepareChunkDeletion(key);
+        manager.CommitChunkDeletion(key);
         const auto snapshot = manager.SnapshotMapping();
         UNIT_ASSERT_VALUES_EQUAL(snapshot.Extents.size(), 0);
         UNIT_ASSERT_VALUES_EQUAL(snapshot.GenerationCounter, 2);
@@ -1945,7 +1996,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
             UNIT_ASSERT_VALUES_EQUAL(image.Header.UsedBlocksBitmap[0], 3);
             manager.CompleteWrite(actions.Writes.front());
             UNIT_ASSERT(second.GetResult());
-            UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
+            UNIT_ASSERT(!manager.HasInFlightOperations(key));
         }
     }
 
@@ -1987,7 +2038,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         manager.CompleteWrite(writes.front());
         UNIT_ASSERT(third.GetResult());
         UNIT_ASSERT(Drain(manager).Writes.empty());
-        UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
+        UNIT_ASSERT(!manager.HasInFlightOperations(key));
     }
 
     Y_UNIT_TEST(SynchronousFollowupCanDeleteAndRecreateExtent) {
@@ -2011,8 +2062,8 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
                     co_await second.WaitChanged();
                 }
                 UNIT_ASSERT_EQUAL(second.GetResult()->Status, TIntegrityManager::EOperationStatus::Ok);
-                manager.PrepareTabletChunksDeletion(key.TabletId);
-                manager.CommitTabletChunksDeletion(key.TabletId);
+                manager.PrepareChunkDeletion(key);
+                manager.CommitChunkDeletion(key);
                 if (recreate) {
                     manager.StartExtent(key, 1701);
                 }
@@ -2068,7 +2119,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         UNIT_ASSERT(manager.GetBlockChecksum(key, 0, &checksum));
         UNIT_ASSERT_VALUES_EQUAL(checksum, 127);
         UNIT_ASSERT(manager.Submissions.empty());
-        UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
+        UNIT_ASSERT(!manager.HasInFlightOperations(key));
     }
 
     Y_UNIT_TEST(TwoPairWriteRemainsOwnedUntilItsSingleFinalCompletion) {
@@ -2086,13 +2137,13 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
                 manager.Stop();
             }
             UNIT_ASSERT(!operation.GetResult());
-            UNIT_ASSERT(manager.HasInFlightOperationsForTablet(key.TabletId));
+            UNIT_ASSERT(manager.HasInFlightOperations(key));
             manager.CompleteWrite(writes.front(), false);
             const auto done = ResultOf(operation);
             UNIT_ASSERT_EQUAL(done.Status, TIntegrityManager::EOperationStatus::Failed);
-            UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
-            manager.PrepareTabletChunksDeletion(key.TabletId);
-            manager.CommitTabletChunksDeletion(key.TabletId);
+            UNIT_ASSERT(!manager.HasInFlightOperations(key));
+            manager.PrepareChunkDeletion(key);
+            manager.CommitChunkDeletion(key);
         }
     }
 
@@ -2112,8 +2163,8 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
             while (!read.GetResult()) {
                 co_await read.WaitChanged();
             }
-            manager.PrepareTabletChunksDeletion(key.TabletId);
-            manager.CommitTabletChunksDeletion(key.TabletId);
+            manager.PrepareChunkDeletion(key);
+            manager.CommitChunkDeletion(key);
             manager.StartExtent(key, 1701);
             ++completed;
         });
@@ -2192,7 +2243,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
             for (size_t count : notifications) {
                 UNIT_ASSERT_VALUES_EQUAL(count, 1);
             }
-            UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
+            UNIT_ASSERT(!manager.HasInFlightOperations(key));
             UNIT_ASSERT(manager.Submissions.empty());
         }
     }
@@ -2273,7 +2324,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
                     UNIT_ASSERT_EQUAL(write.GetResult()->Status, status);
                 }
                 UNIT_ASSERT_VALUES_EQUAL(completed, (std::vector<int>{0, 1}));
-                UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
+                UNIT_ASSERT(!manager.HasInFlightOperations(key));
                 UNIT_ASSERT(manager.Submissions.empty());
             }
         }
@@ -2544,7 +2595,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
                 MakeIntegrityBlock(key, ref, chunkGeneration, 0, 0, {}),
                 MakeIntegrityBlock(key, ref, chunkGeneration, 0, 1, {})),
             TRope(std::move(invalid))));
-        UNIT_ASSERT(!restored.HasInFlightOperationsForTablet(key.TabletId));
+        UNIT_ASSERT(!restored.HasInFlightOperations(key));
         UNIT_ASSERT_EQUAL(read.GetResult()->Status,
             NIntegrityTest::TFixture::EOperationStatus::Corrupted);
 
@@ -2555,8 +2606,8 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         UNIT_ASSERT(Drain(restored).Reads.empty());
         UNIT_ASSERT_EQUAL(preparation.Warm->Status, NIntegrityTest::TFixture::EOperationStatus::Corrupted);
 
-        restored.PrepareTabletChunksDeletion(key.TabletId);
-        restored.CommitTabletChunksDeletion(key.TabletId);
+        restored.PrepareChunkDeletion(key);
+        restored.CommitChunkDeletion(key);
     }
 
     Y_UNIT_TEST(PrepareColdReadClaimsWithoutSubmittingAndSharesLoadsAfterDetach) {
@@ -2597,7 +2648,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         });
         UNIT_ASSERT(detached);
         owner.Pending = {};
-        UNIT_ASSERT(manager.HasInFlightOperationsForTablet(key.TabletId));
+        UNIT_ASSERT(manager.HasInFlightOperations(key));
         waiters.Actor.RunSync([&] {
             TIntegrityManager::TMetadataReadResult result{owner.MetadataReads[0].Id, {true,
                 JoinRopes(
@@ -2619,11 +2670,11 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         UNIT_ASSERT_VALUES_EQUAL(result->Checksums.front(), 0xAA);
         UNIT_ASSERT_VALUES_EQUAL(result->Checksums.back(), 0xBB);
         UNIT_ASSERT_VALUES_EQUAL(manager.CachedBlockStates(), 1);
-        UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
+        UNIT_ASSERT(!manager.HasInFlightOperations(key));
         waiters.Observe(joined.Pending, joinedNotifications);
         UNIT_ASSERT_VALUES_EQUAL(joinedNotifications, 2);
-        manager.PrepareTabletChunksDeletion(key.TabletId);
-        manager.CommitTabletChunksDeletion(key.TabletId);
+        manager.PrepareChunkDeletion(key);
+        manager.CommitChunkDeletion(key);
         UNIT_ASSERT_VALUES_EQUAL(result->Checksums.front(), 0xAA);
         UNIT_ASSERT_VALUES_EQUAL(result->Checksums.back(), 0xBB);
     }
@@ -2798,7 +2849,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
             manager.NotifyCompleted();
         }
         UNIT_ASSERT_VALUES_EQUAL(manager.CachedBlockStates(), 0);
-        UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
+        UNIT_ASSERT(!manager.HasInFlightOperations(key));
     }
 
     Y_UNIT_TEST(SuccessfulWriterReleaseWakesOnlyNextQueuedWriter) {
@@ -2865,7 +2916,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         }
         UNIT_ASSERT(reader.GetResult());
         UNIT_ASSERT_EQUAL(reader.GetResult()->Status, TIntegrityManager::EOperationStatus::Failed);
-        UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
+        UNIT_ASSERT(!manager.HasInFlightOperations(key));
     }
 
     Y_UNIT_TEST(SubmittedContextRetainsOwnershipAfterHandleCancellationAndDestruction) {
@@ -2884,7 +2935,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
             manager.NotifyCompleted();
         }
         UNIT_ASSERT(!second.IsReady());
-        UNIT_ASSERT(manager.HasInFlightOperationsForTablet(key.TabletId));
+        UNIT_ASSERT(manager.HasInFlightOperations(key));
         {
             manager.CompleteMetadataWrite(context, true);
             manager.NotifyCompleted();
@@ -2899,7 +2950,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
             manager.CompleteMetadataWrite(secondContext, true);
             manager.NotifyCompleted();
         }
-        UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
+        UNIT_ASSERT(!manager.HasInFlightOperations(key));
         UNIT_ASSERT_VALUES_EQUAL(manager.CachedBlockStates(), 0);
     }
 
@@ -2953,7 +3004,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
             for (size_t count : notifications) {
                 UNIT_ASSERT_VALUES_EQUAL(count, 1);
             }
-            UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
+            UNIT_ASSERT(!manager.HasInFlightOperations(key));
             UNIT_ASSERT(manager.Submissions.empty());
         }
     }
@@ -2979,7 +3030,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         UNIT_ASSERT_EQUAL(third.GetResult()->Status, TIntegrityManager::EOperationStatus::Failed);
         UNIT_ASSERT(!first.GetResult());
         UNIT_ASSERT(!reader.GetResult());
-        UNIT_ASSERT(manager.HasInFlightOperationsForTablet(key.TabletId));
+        UNIT_ASSERT(manager.HasInFlightOperations(key));
         UNIT_ASSERT(context->Transform(TReadPayload(MakeIntegrityPair(
             MakeIntegrityBlock(key, ref, generation, 0, 0, {}),
             MakeIntegrityBlock(key, ref, generation, 0, 1, {})))));
@@ -2989,7 +3040,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         }
         UNIT_ASSERT_EQUAL(first.GetResult()->Status, TIntegrityManager::EOperationStatus::Failed);
         UNIT_ASSERT_EQUAL(reader.GetResult()->Status, TIntegrityManager::EOperationStatus::Failed);
-        UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
+        UNIT_ASSERT(!manager.HasInFlightOperations(key));
     }
 
     Y_UNIT_TEST(WaitingWriterUnlinksOnCoroutineCancellationAndForcedTeardown) {
@@ -3029,7 +3080,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
                 manager.CompleteMetadataWrite(context, true);
                 manager.NotifyCompleted();
             }
-            UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
+            UNIT_ASSERT(!manager.HasInFlightOperations(key));
             UNIT_ASSERT_VALUES_EQUAL(manager.CachedBlockStates(), 0);
         }
     }
@@ -3052,7 +3103,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         CompleteWrites(manager, formatting);
         UNIT_ASSERT(!manager.IsExtentReady(key));
         UNIT_ASSERT(Drain(manager).Writes.empty());
-        UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
+        UNIT_ASSERT(!manager.HasInFlightOperations(key));
     }
 
     Y_UNIT_TEST(CompletedFollowerRetainsChecksumsAfterImmediateMetadataEviction) {
@@ -3089,8 +3140,8 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         });
         UNIT_ASSERT_VALUES_EQUAL(manager.CachedBlockStates(), 0);
         UNIT_ASSERT_VALUES_EQUAL(notifications, (std::vector<int>{1, 2}));
-        manager.PrepareTabletChunksDeletion(key.TabletId);
-        manager.CommitTabletChunksDeletion(key.TabletId);
+        manager.PrepareChunkDeletion(key);
+        manager.CommitChunkDeletion(key);
         UNIT_ASSERT(follower.GetResult());
         AssertChecksums(follower.GetResult()->Checksums, (std::vector<ui64>{0xAA, GetZeroBlockChecksum()}));
         UNIT_ASSERT_EQUAL(follower.GetResult()->ReadPlan.Kind, TReadPlan::Mixed);
@@ -3147,7 +3198,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         });
         UNIT_ASSERT_VALUES_EQUAL(notifications, 0);
         UNIT_ASSERT(!read.Pending.GetResult());
-        UNIT_ASSERT(manager.HasInFlightOperationsForTablet(key.TabletId));
+        UNIT_ASSERT(manager.HasInFlightOperations(key));
         waiters.Actor.RunSync([&] {
             TIntegrityManager::TMetadataReadResult result{read.MetadataReads[0].Id, {false, {}}};
             manager.CompleteMetadataReads(TConstArrayRef<TIntegrityManager::TMetadataReadResult>(&result, 1));
@@ -3156,9 +3207,9 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         UNIT_ASSERT_VALUES_EQUAL(notifications, 1);
         UNIT_ASSERT(read.Pending.IsDone());
         UNIT_ASSERT_EQUAL(read.Pending.GetResult()->Status, TIntegrityManager::EOperationStatus::Failed);
-        UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
-        manager.PrepareTabletChunksDeletion(key.TabletId);
-        manager.CommitTabletChunksDeletion(key.TabletId);
+        UNIT_ASSERT(!manager.HasInFlightOperations(key));
+        manager.PrepareChunkDeletion(key);
+        manager.CommitChunkDeletion(key);
     }
 
     Y_UNIT_TEST(FailedWarmRmwImageEvictionRetainsCorruptionForKnownHolesAndWriters) {
@@ -3238,7 +3289,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
             UNIT_ASSERT_EQUAL(nextWriter.GetResult()->Status, TIntegrityManager::EOperationStatus::Corrupted);
             UNIT_ASSERT_VALUES_EQUAL(nextWriter.GetResult()->LostWriteDetected, lostWrite);
             UNIT_ASSERT(manager.Submissions.empty());
-            UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
+            UNIT_ASSERT(!manager.HasInFlightOperations(key));
             AssertChecksums(warmRead.GetResult()->Checksums, (std::vector<ui64>{0xAA}));
         }
     }
@@ -3276,7 +3327,7 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         UNIT_ASSERT(result.ErrorReason.Contains("digest mismatch"));
         UNIT_ASSERT(result.LostWriteDetected);
         UNIT_ASSERT(manager.Submissions.empty());
-        UNIT_ASSERT(!manager.HasInFlightOperationsForTablet(key.TabletId));
+        UNIT_ASSERT(!manager.HasInFlightOperations(key));
     }
 
     Y_UNIT_TEST(PinnedDigestDetectsLostWriteAfterEviction) {

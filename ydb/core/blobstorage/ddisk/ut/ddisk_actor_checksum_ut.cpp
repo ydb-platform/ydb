@@ -3221,6 +3221,8 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
             // outstanding metadata or data still prevents deleting the physical chunks.
             AssertStatus(SendToDDiskAndWait<NDDisk::TEvDeleteTabletChunksResult>(
                 ctx, disk.ServiceId, new NDDisk::TEvDeleteTabletChunks(creds)), TReplyStatus::BUSY);
+            AssertStatus(SendToDDiskAndWait<NDDisk::TEvDeleteDirectBlockGroupChunksResult>(
+                ctx, disk.ServiceId, new NDDisk::TEvDeleteDirectBlockGroupChunks(creds)), TReplyStatus::BUSY);
             // PDisk completion runs on the actor, so the library bridge schedules the
             // resume in that activation instead of posting a mailbox event.
             UNIT_ASSERT_VALUES_EQUAL(batchResumes, 0u);

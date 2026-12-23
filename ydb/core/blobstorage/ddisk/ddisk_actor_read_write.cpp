@@ -183,12 +183,12 @@ namespace NKikimr::NDDisk {
             return;
         }
 
-        if (TabletChunkDeletionsInFlight.contains(creds.TabletId)) {
+        if (DeletionBlocks(creds, selector.VChunkIndex)) {
             Counters.Interface.Write.Request(0);
             Counters.Interface.Write.Reply(false);
             SendReply(*ev, std::make_unique<TEvWriteResult>(
                 TStatus::BUSY,
-                "tablet chunk deletion is in flight"));
+                "chunk deletion is in flight"));
             return;
         }
 
@@ -281,11 +281,7 @@ namespace NKikimr::NDDisk {
         // The write owns every input it needs beyond this turn, including the original token.
         ev.Reset(nullptr);
 
-        // THashMap keeps references stable; the pin forbids deleting this entry while the
-        // write coroutine owns it. The coroutine releases it after replying.
-        auto& chunkRef = tablet.ChunkRefs[selector.VChunkIndex];
-        ++chunkRef.ChunkRefPins;
-        ExecuteDataWrite(std::move(write), &chunkRef);
+        ExecuteDataWrite(std::move(write));
     }
 
     bool TDDiskActor::WriteSessionMatches(
@@ -322,8 +318,11 @@ namespace NKikimr::NDDisk {
         IntegrityManager->NotifyCompleted();
     }
 
-    void TDDiskActor::ExecuteDataWrite(TDataWrite write, TChunkRef* chunk) {
+    void TDDiskActor::ExecuteDataWrite(TDataWrite write) {
         using EOperationStatus = TIntegrityManager::EOperationStatus;
+
+        TChunkRef* chunk = nullptr;
+        bool ownerMismatch = false;
 
         TSyncInFlight* const sync = write.Sync.get();
         const ui64 tabletId = write.ResolvedCredentials.TabletId;
@@ -408,8 +407,25 @@ namespace NKikimr::NDDisk {
                 }
 
                 if (!chunk) {
-                    chunk = &Tablets[tabletId].ChunkRefs[vChunkIndex];
-                    ++chunk->ChunkRefPins; // Y_DEFER above handles the decrement
+                    if (sync && DeletionBlocks(write.ResolvedCredentials, vChunkIndex)) {
+                        status = TStatus::BUSY;
+                        error = "chunk deletion is in flight";
+                        break;
+                    }
+                    // A Sync claims its destination only after a valid source reply. Establish
+                    // ownership and pin the node before starting or joining any allocation.
+                    auto [it, inserted] = Tablets[tabletId].ChunkRefs.try_emplace(vChunkIndex);
+                    auto& ref = it->second;
+                    if (inserted) {
+                        ref.DirectBlockGroupIndex = write.ResolvedCredentials.DirectBlockGroupIndex;
+                    } else if (ref.DirectBlockGroupIndex != write.ResolvedCredentials.DirectBlockGroupIndex) {
+                        status = TStatus::INCORRECT_REQUEST;
+                        error = "destination chunk belongs to another direct block group";
+                        ownerMismatch = true;
+                        break;
+                    }
+                    chunk = &ref;
+                    ++chunk->ChunkRefPins;
                 }
 
                 // chunk allocation here is getting reserve from PDisk (might be already gotten)
@@ -555,7 +571,7 @@ namespace NKikimr::NDDisk {
 
         // Admitted data is acknowledged only after the chunk mapping commits. A Sync waits even
         // after a source failure, for any allocation already admitted for its chunk.
-        if (sync || dataAdmitted) {
+        if ((sync && !ownerMismatch) || dataAdmitted) {
             auto& commitChanged = sync ? sync->Changed : chunk->CommitReady;
             while (!IsChunkCommitted(tabletId, vChunkIndex) && !Stopping && !IsBroken()) {
                 auto waiter = commitChanged.Wait();
@@ -672,12 +688,12 @@ namespace NKikimr::NDDisk {
             return;
         }
 
-        if (TabletChunkDeletionsInFlight.contains(creds.TabletId)) {
+        if (DeletionBlocks(creds, selector.VChunkIndex)) {
             Counters.Interface.Read.Request(0);
             Counters.Interface.Read.Reply(false);
             SendReply(*ev, std::make_unique<TEvReadResult>(
                 TStatus::BUSY,
-                "tablet chunk deletion is in flight"));
+                "chunk deletion is in flight"));
             return;
         }
 

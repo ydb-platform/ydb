@@ -133,7 +133,9 @@ namespace NKikimr::NDDisk {
                 }
                 auto& tabletChunkMap = Tablets[tabletRecord.GetTabletId()].ChunkRefs;
                 for (const auto& chunkRef : tabletRecord.GetChunkRefs()) {
-                    SetDataChunkMapping(tabletRecord.GetTabletId(), &tabletChunkMap[chunkRef.GetVChunkIndex()], chunkRef.GetChunkIdx());
+                    auto& mapping = tabletChunkMap[chunkRef.GetVChunkIndex()];
+                    mapping.DirectBlockGroupIndex = chunkRef.GetDirectBlockGroupIndex();
+                    SetDataChunkMapping(tabletRecord.GetTabletId(), &mapping, chunkRef.GetChunkIdx());
                     ++*Counters.Chunks.ChunksOwned;
                     if (chunkRef.HasExtentRef()) {
                         const auto& ref = chunkRef.GetExtentRef();
@@ -208,8 +210,9 @@ namespace NKikimr::NDDisk {
                                     ++*Counters.Chunks.ChunksOwned;
                                 }
                                 const auto& data = increment.GetDataChunk();
-                                SetDataChunkMapping(data.GetTabletId(), &Tablets[data.GetTabletId()].ChunkRefs[data.GetVChunkIndex()],
-                                    data.GetChunkIdx());
+                                auto& mapping = Tablets[data.GetTabletId()].ChunkRefs[data.GetVChunkIndex()];
+                                mapping.DirectBlockGroupIndex = data.GetDirectBlockGroupIndex();
+                                SetDataChunkMapping(data.GetTabletId(), &mapping, data.GetChunkIdx());
                                 ++*Counters.Chunks.ChunksOwned;
                                 if (data.HasExtentRef()) {
                                     const auto& ref = data.GetExtentRef();

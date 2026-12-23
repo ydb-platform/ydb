@@ -366,9 +366,18 @@ namespace NKikimr::NDDisk {
                         break;
                     }
                 }
-                if (current() && (co_await WaitForLog(CommitDataChunk(tabletId, vChunkIndex, token)))
-                        && current()) {
-                    CompleteDataChunkAllocation(tabletId, vChunkIndex, token);
+                while (current() && WaitingGroupSnapshots) {
+                    auto waiter = GroupSnapshotsSubmitted.Wait();
+                    co_await NonCancellable(waiter);
+                }
+                if (current()) {
+                    ++DataIncrementsInFlight;
+                    if ((co_await WaitForLog(CommitDataChunk(tabletId, vChunkIndex, token))) && current()) {
+                        CompleteDataChunkAllocation(tabletId, vChunkIndex, token);
+                    }
+                    if (!--DataIncrementsInFlight) {
+                        DataIncrementsDrained.NotifyAll();
+                    }
                 }
             } while (false);
         }
@@ -485,7 +494,7 @@ namespace NKikimr::NDDisk {
         auto allocation = std::move(it->second);
         DataChunkAllocationsInFlight.erase(it);
 
-        TChunkRef& chunkRef = Tablets[tabletId].ChunkRefs[vChunkIndex];
+        TChunkRef& chunkRef = Tablets.at(tabletId).ChunkRefs.at(vChunkIndex);
         Y_ABORT_UNLESS(chunkRef.ChunkIdx == allocation.ChunkIdx);
         Y_ABORT_UNLESS(chunkRef.ChunkRefPins);
 
@@ -573,12 +582,13 @@ namespace NKikimr::NDDisk {
                 }
                 if (const auto allocation = DataChunkAllocationsInFlight.find({tabletId, vChunkIndex});
                         allocation != DataChunkAllocationsInFlight.end() && !allocation->second.LogIssued) {
-                    // Include issued increments: PDisk commits them before this snapshot.
+                    // This mapping has no preceding log record yet.
                     continue;
                 }
                 auto *item = tabletRecord->AddChunkRefs();
                 item->SetVChunkIndex(vChunkIndex);
                 item->SetChunkIdx(chunkRef.ChunkIdx);
+                item->SetDirectBlockGroupIndex(chunkRef.DirectBlockGroupIndex);
                 if (Config.EnableChecksums) {
                     fillExtentRef(item, tabletId, vChunkIndex);
                 }
@@ -614,6 +624,7 @@ namespace NKikimr::NDDisk {
         data->SetTabletId(tabletId);
         data->SetVChunkIndex(vChunkIndex);
         data->SetChunkIdx(chunkIdx);
+        data->SetDirectBlockGroupIndex(Tablets.at(tabletId).ChunkRefs.at(vChunkIndex).DirectBlockGroupIndex);
 
         if (extentRef) {
             auto *ref = data->MutableExtentRef();
@@ -626,146 +637,199 @@ namespace NKikimr::NDDisk {
         return record;
     }
 
-    void TDDiskActor::Handle(TEvDeleteTabletChunks::TPtr ev) {
-        if (!CheckQuery(*ev, nullptr)) {
-            co_return;
+    using TStatus = NKikimrBlobStorage::NDDisk::TReplyStatus;
+
+    void TDDiskActor::Handle(TEvDeleteDirectBlockGroupChunks::TPtr ev) {
+        // A server context can resolve without a live connection. Only an original
+        // client token can identify the exact session to retire on success.
+        if (IsPersistentBufferActor || ev->Get()->Record.GetCredentials().HasInternal()) {
+            SendReply(*ev, std::make_unique<TEvDeleteDirectBlockGroupChunksResult>(
+                TStatus::INCORRECT_REQUEST, "group deletion requires a data DDisk connection token"));
+            return;
         }
+        TQueryCredentials creds;
+        if (CheckQueryImpl<false>(*ev, nullptr, creds)) {
+            DeleteChunks({EDeletionScope::DirectBlockGroup, creds, {ev->Sender, ev->InterconnectSession, ev->Cookie}});
+        }
+    }
 
-        const TQueryCredentials creds(ev->Get()->Record.GetCredentials());
-        const ui64 tabletId = creds.TabletId;
+    void TDDiskActor::Handle(TEvDeleteTabletChunks::TPtr ev) {
+        TQueryCredentials creds;
+        if (CheckQueryImpl<false>(*ev, nullptr, creds)) {
+            DeleteChunks({EDeletionScope::Tablet, creds, {ev->Sender, ev->InterconnectSession, ev->Cookie}});
+        }
+    }
 
-        YDB_LOG_DEBUG("TDDiskActor::Handle(TEvDeleteTabletChunks)",
+    bool TDDiskActor::DeletionBlocks(const TQueryCredentials& creds, std::optional<ui64> vChunkIndex) const {
+        const auto it = ChunkDeletions.find(creds.TabletId);
+        return it != ChunkDeletions.end() && it->second.Matches(creds.DirectBlockGroupIndex, vChunkIndex);
+    }
+
+    void TDDiskActor::ReplyChunkDeletion(
+        const TChunkDeletion& deletion,
+        TStatus::E status,
+        const std::optional<TString>& reason)
+    {
+        const auto& creds = deletion.Creds;
+        std::unique_ptr<IEventBase> reply;
+        if (deletion.Scope == EDeletionScope::Tablet) {
+            if (status == TStatus::OK) {
+                DropTabletConnections(creds.TabletId, creds.Generation,
+                    EConnectionTokenInvalidationReason::TabletChunksDeleted);
+            }
+            reply = std::make_unique<TEvDeleteTabletChunksResult>(status, reason);
+        } else {
+            if (status == TStatus::OK) {
+                // A replacement session may have the same generation. Leave it and
+                // any fence established by interconnect session loss intact.
+                auto it = ConnectionIndexBySession.find(TConnectionKey{creds.TabletId, creds.DirectBlockGroupIndex});
+                if (it != ConnectionIndexBySession.end() && Connections[it->second].Token == *creds.ConnectionToken) {
+                    DeactivateConnection(it, EConnectionTokenInvalidationReason::GroupChunksDeleted);
+                }
+            }
+            reply = std::make_unique<TEvDeleteDirectBlockGroupChunksResult>(status, reason);
+        }
+        SendReply(deletion.Reply.OriginalRequester, deletion.Reply.Cookie, deletion.Reply.InterconnectSession, std::move(reply));
+    }
+
+    void TDDiskActor::DeleteChunks(TChunkDeletion deletion) {
+        const ui64 tabletId = deletion.Creds.TabletId;
+        YDB_LOG_DEBUG("TDDiskActor::DeleteChunks",
             {"marker", "BSDD51"},
             {"DDiskId", DDiskId},
-            {"tabletId", tabletId});
+            {"tabletId", tabletId},
+            {"wholeTablet", deletion.Scope == EDeletionScope::Tablet},
+            {"directBlockGroupIndex", deletion.Creds.DirectBlockGroupIndex});
 
-        if (TabletChunkDeletionsInFlight.contains(tabletId)) {
-            SendReply(*ev, std::make_unique<TEvDeleteTabletChunksResult>(
-                NKikimrBlobStorage::NDDisk::TReplyStatus::BUSY,
-                "tablet chunk deletion is in flight"));
-            co_return;
+        if (ChunkDeletions.contains(tabletId)) {
+            ReplyChunkDeletion(deletion, TStatus::BUSY, "chunk deletion is in flight");
+            return;
         }
 
-        // Source reads and target writes of an in-flight sync may not have reached the target
-        // chunk yet. Deleting now could free the physical chunk underneath a write or let a late
-        // source result recreate the just-deleted mapping.
-        for (const auto& [syncId, sync] : SyncsInFlight) {
-            Y_UNUSED(syncId);
-            if (sync->Creds.TabletId == tabletId) {
-                SendReply(*ev, std::make_unique<TEvDeleteTabletChunksResult>(
-                    NKikimrBlobStorage::NDDisk::TReplyStatus::BUSY,
-                    "sync is in flight for tablet"));
-                co_return;
-            }
-        }
-
-        // Reject if any chunk allocation for this tablet is in flight (covers both allocations
-        // whose increment log record is pending and those still waiting for an extent ref).
-        for (const auto& [key, allocation] : DataChunkAllocationsInFlight) {
-            Y_UNUSED(allocation);
-            if (key.first == tabletId) {
-                SendReply(*ev, std::make_unique<TEvDeleteTabletChunksResult>(
-                    NKikimrBlobStorage::NDDisk::TReplyStatus::BUSY,
-                    "chunk allocation is in flight for tablet"));
-                co_return;
-            }
-        }
-
-        if (Config.EnableChecksums && IntegrityManager->HasInFlightOperationsForTablet(tabletId)) {
-            SendReply(*ev, std::make_unique<TEvDeleteTabletChunksResult>(
-                NKikimrBlobStorage::NDDisk::TReplyStatus::BUSY,
-                "integrity I/O is in flight for tablet"));
-            co_return;
-        }
-
-        // A successful deletion also drops the tablet's connections, except those of a newer generation.
-        const auto replyDeleted = [&] {
-            DropTabletConnections(tabletId, creds.Generation, EConnectionTokenInvalidationReason::TabletChunksDeleted);
-            SendReply(*ev, std::make_unique<TEvDeleteTabletChunksResult>(NKikimrBlobStorage::NDDisk::TReplyStatus::OK));
-        };
-
-        const auto tabletIt = Tablets.find(tabletId);
-
-        if (tabletIt == Tablets.end()) {
-            // tablet has no chunks
-            replyDeleted();
-            co_return;
-        }
-
-        // ChunkRefPins protect the mapping and physical chunk throughout requests,
-        // including allocation, data I/O, metadata, and commit waits.
-        for (const auto& [vChunkIndex, chunkRef] : tabletIt->second.ChunkRefs) {
-            if (chunkRef.AllocationPending || chunkRef.ChunkRefPins) {
-                SendReply(*ev, std::make_unique<TEvDeleteTabletChunksResult>(
-                    NKikimrBlobStorage::NDDisk::TReplyStatus::BUSY,
-                    "chunk allocation or integrity-extent write is queued for tablet"));
-                co_return;
-            }
-        }
-
-        // Collect physical data chunk IDs.
         TVector<TChunkIdx> chunksToDelete;
-        for (const auto& [vChunkIndex, chunkRef] : tabletIt->second.ChunkRefs) {
-            if (chunkRef.ChunkIdx) {
-                chunksToDelete.push_back(chunkRef.ChunkIdx);
+        const auto tablet = Tablets.find(tabletId);
+        if (tablet != Tablets.end()) {
+            for (const auto& [index, ref] : tablet->second.ChunkRefs) {
+                if (!deletion.Matches(ref.DirectBlockGroupIndex)) {
+                    continue;
+                }
+                // The owner is set even before reservation. A foreign read may
+                // pin this same key, and an issued increment is still in flight.
+                if (ref.AllocationPending || ref.ChunkRefPins || DataChunkAllocationsInFlight.contains({tabletId, index})
+                        || (Config.EnableChecksums && IntegrityManager->HasInFlightOperations({tabletId, index}))) {
+                    ReplyChunkDeletion(deletion, TStatus::BUSY, "chunk allocation or I/O is in flight");
+                    return;
+                }
+                if (ref.ChunkIdx) {
+                    deletion.VChunks.insert(index);
+                    chunksToDelete.push_back(ref.ChunkIdx);
+                }
             }
         }
 
+        // A Sync can be waiting for its source before its destination even exists.
+        for (const auto& [_, sync] : SyncsInFlight) {
+            if (sync->Creds.TabletId == tabletId && deletion.Matches(sync->Creds.DirectBlockGroupIndex, sync->VChunkIndex)) {
+                ReplyChunkDeletion(deletion, TStatus::BUSY, "sync is in flight");
+                return;
+            }
+        }
         if (chunksToDelete.empty()) {
-            tabletIt->second.ChunkRefs.clear();
-            CountTabletChunks(tabletId, 0);
-            replyDeleted();
-            co_return;
+            if (deletion.Scope == EDeletionScope::Tablet && tablet != Tablets.end()) {
+                tablet->second.ChunkRefs.clear();
+                CountTabletChunks(tabletId, 0);
+            }
+            ReplyChunkDeletion(deletion, TStatus::OK);
+            return;
         }
 
-        // Remove the logical mapping from the snapshot now, but quarantine the corresponding
-        // integrity slots until this removal record commits. Formatting a reused slot earlier
-        // could overwrite metadata that recovery still maps to this tablet after a crash.
-        const bool inserted = TabletChunkDeletionsInFlight.insert(tabletId).second;
-        Y_ABORT_UNLESS(inserted);
-        if (Config.EnableChecksums) {
-            IntegrityManager->PrepareTabletChunksDeletion(tabletId);
+        // Install the guard before detaching any mapping. The retained keys also
+        // protect against another group's first write until the final log commits.
+        Y_ABORT_UNLESS(ChunkDeletions.emplace(tabletId, std::move(deletion)).second);
+        CommitChunkDeletion(tabletId, std::move(chunksToDelete));
+    }
+
+    std::shared_ptr<TDDiskActor::TLogTicket> TDDiskActor::PendingPersistentBufferMap() {
+        auto it = LogWaiters.find(PersistentBufferChunkMapSnapshotLsn);
+        if (it == LogWaiters.end()) {
+            return {};
         }
-        CountTabletChunks(tabletId, -static_cast<i64>(chunksToDelete.size()));
-        tabletIt->second.ChunkRefs.clear();
-
-        *Counters.Chunks.ChunksOwned -= chunksToDelete.size();
-
-        // Capture reply info before issuing the async log record
-        const TActorId replyTo = ev->Sender;
-        const ui64 replyCookie = ev->Cookie;
-        const TActorId replySession = ev->InterconnectSession;
-        const bool replyInserted = TabletChunkDeletionReplies.emplace(tabletId,
-            TTabletChunkDeletionReply{
-                .ReplyTo = replyTo,
-                .Cookie = replyCookie,
-                .InterconnectSession = replySession,
-            }).second;
-        Y_ABORT_UNLESS(replyInserted);
-
-        // The first snapshot removes and deallocates only the data chunks. Integrity chunks stay
-        // owned because their deleted extents are not reusable until this snapshot is durable.
-        auto ticket = std::make_shared<TLogTicket>();
-        ticket->IsDDisk = true;
-        IssuePDiskLogRecord(TLogSignature::SignatureDDiskChunkMap, 0,
-            CreateChunkMapSnapshot(), &ChunkMapSnapshotLsn, std::move(chunksToDelete),
-            ticket);
-        if (!(co_await WaitForLog(ticket))) {
-            co_return;
+        // A cut-log snapshot normally has no waiter. Attach one only when
+        // a deletion needs to use that starting point for FirstLsnToKeep.
+        auto& ticket = it->second.Ticket;
+        if (!ticket) {
+            ticket = std::make_shared<TLogTicket>();
         }
-        TabletChunkDeletionsInFlight.erase(tabletId);
-        if (Config.EnableChecksums) {
-            IntegrityManager->CommitTabletChunksDeletion(tabletId);
-            IntegrityManager->NotifyCompleted();
-            const auto reclamation = PrepareIntegrityReclamation(true);
-            if (!reclamation.Ok || (reclamation.Ticket && !(co_await WaitForLog(reclamation.Ticket)))) {
+        return ticket;
+    }
+
+    void TDDiskActor::CommitChunkDeletion(ui64 tabletId, TVector<TChunkIdx> chunksToDelete) {
+        const bool scoped = ChunkDeletions.at(tabletId).Scope == EDeletionScope::DirectBlockGroup;
+        enum class EPhase { Data, Integrity };
+        for (auto phase : {EPhase::Data, EPhase::Integrity}) {
+            // At RED, PDisk may accept a deletion after rejecting an allocation.
+            // Both the surviving data mappings and the PB starting point used
+            // for log retention must be confirmed. Recheck both after each wait.
+            while (scoped) {
+                if (auto pb = PendingPersistentBufferMap()) {
+                    if (!(co_await WaitForLog(std::move(pb)))) {
+                        co_return;
+                    }
+                } else if (DataIncrementsInFlight) {
+                    ++WaitingGroupSnapshots;
+                    auto waiter = DataIncrementsDrained.Wait();
+                    co_await NonCancellable(waiter);
+                    if (!--WaitingGroupSnapshots) {
+                        // NotifyAll queues continuations. No new increment can run
+                        // before we submit this snapshot or suspend on a PB map.
+                        GroupSnapshotsSubmitted.NotifyAll();
+                    }
+                } else {
+                    break;
+                }
+                if (Stopping || IsBroken()) {
+                    co_return;
+                }
+            }
+
+            std::shared_ptr<TLogTicket> ticket;
+            if (phase == EPhase::Data) {
+                auto& refs = Tablets.at(tabletId).ChunkRefs;
+                for (ui64 index : ChunkDeletions.at(tabletId).VChunks) {
+                    if (Config.EnableChecksums) {
+                        IntegrityManager->PrepareChunkDeletion({tabletId, index});
+                    }
+                    refs.erase(index);
+                }
+                CountTabletChunks(tabletId, -static_cast<i64>(chunksToDelete.size()));
+                *Counters.Chunks.ChunksOwned -= chunksToDelete.size();
+                ticket = std::make_shared<TLogTicket>();
+                ticket->IsDDisk = true;
+                IssuePDiskLogRecord(TLogSignature::SignatureDDiskChunkMap, 0,
+                    CreateChunkMapSnapshot(), &ChunkMapSnapshotLsn, std::move(chunksToDelete), ticket);
+            } else {
+                // Keep the integrity slots quarantined until the data snapshot is durable.
+                for (ui64 index : ChunkDeletions.at(tabletId).VChunks) {
+                    IntegrityManager->CommitChunkDeletion({tabletId, index});
+                }
+                IntegrityManager->NotifyCompleted();
+                auto reclamation = PrepareIntegrityReclamation(true);
+                if (!reclamation.Ok) {
+                    co_return;
+                }
+                ticket = std::move(reclamation.Ticket);
+            }
+            if (ticket && !(co_await WaitForLog(ticket))) {
                 co_return;
             }
+            if (!Config.EnableChecksums) {
+                break;
+            }
         }
-        // Broken/Stopping consumes the registry and sends the terminal reply.
-        if (TabletChunkDeletionReplies.erase(tabletId)) {
-            // Session replacement cannot undo this already durable deletion.
-            replyDeleted();
+        // Broken/Stopping consumes the same entry and sends the terminal error.
+        if (auto it = ChunkDeletions.find(tabletId); it != ChunkDeletions.end()) {
+            ReplyChunkDeletion(it->second, TStatus::OK);
+            ChunkDeletions.erase(it);
         }
     }
 

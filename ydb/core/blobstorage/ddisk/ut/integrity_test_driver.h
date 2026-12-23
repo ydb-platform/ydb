@@ -108,8 +108,8 @@ public:
         NotifyCompleted();
     }
 
-    void CommitTabletChunksDeletion(ui64 tablet) {
-        TIntegrityManager::CommitTabletChunksDeletion(tablet);
+    void CommitChunkDeletion(TDataChunkKey key) {
+        TIntegrityManager::CommitChunkDeletion(key);
         NotifyCompleted();
     }
 

@@ -22,6 +22,7 @@ message TChunkMapLogRecord {
             uint64 VChunkIndex = 1; // in tablet's namespace
             uint32 ChunkIdx = 2; // in local PDisk coordinates
             TExtentRef ExtentRef = 3;
+            uint32 DirectBlockGroupIndex = 4;
         }
 
         uint64 TabletId = 1;
@@ -50,6 +51,7 @@ message TChunkMapLogRecord {
         uint64 VChunkIndex = 2;
         uint32 ChunkIdx = 3;
         TExtentRef ExtentRef = 4;
+        uint32 DirectBlockGroupIndex = 5;
     }
 
     // One allocation's log record. IntegrityChunk is set when this allocation also took the

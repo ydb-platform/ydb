@@ -79,6 +79,7 @@ struct TEvControlGate : TEventLocal<TEvControlGate, EventSpaceBegin(TEvents::ES_
     ui32 Type = 0;
     bool Release = false;
     bool Broken = false;
+    NKikimrProto::EReplyStatus LogStatus = NKikimrProto::OK;
     TEvControlGate(ui32 type = 0, bool release = false, bool broken = false)
         : Type(type), Release(release), Broken(broken) {
         }
@@ -88,6 +89,8 @@ struct TEvGateState : TEventLocal<TEvGateState, EventSpaceBegin(TEvents::ES_PRIV
     ui64 IoCompletions;
     bool Router;
     size_t Reserved;
+    ui64 LastLogLsn = 0;
+    NKikimrProto::EReplyStatus LastLogStatus = NKikimrProto::OK;
     TEvGateState(size_t held, ui64 io, bool router, size_t reserved)
         : Held(held), IoCompletions(io), Router(router), Reserved(reserved) {
         }
@@ -133,6 +136,9 @@ public:
 // A mailbox probe avoids racing test-thread reads of the actor's reservation state.
 class TReservationProbeDecorator : public TDecorator {
     ui32 GateType = 0;
+    NKikimrProto::EReplyStatus GateLogStatus = NKikimrProto::OK;
+    ui64 LastLogLsn = 0;
+    NKikimrProto::EReplyStatus LastLogStatus = NKikimrProto::OK;
     ui64 IoCompletions = 0;
     std::vector<TAutoPtr<IEventHandle>> Held;
     std::set<IEventHandle*> Released;
@@ -151,6 +157,7 @@ public:
             const auto& command = *ev->Get<TEvControlGate>();
             if (command.Type) {
                 GateType = command.Type;
+                GateLogStatus = command.LogStatus;
             }
             if (command.Broken) {
                 NDDisk::TDDiskActorTestPeer::EnterBroken(*static_cast<NDDisk::TDDiskActor*>(Actor.Get()),
@@ -167,12 +174,22 @@ public:
 #if defined(__linux__)
             router = NDDisk::TDDiskActorTestPeer::UsesRouter(*static_cast<NDDisk::TDDiskActor*>(Actor.Get()));
 #endif
-            ctx.Send(ev->Sender, NActors::NewEvent<TEvGateState>(Held.size(), IoCompletions, router,
-                NDDisk::TDDiskActorTestPeer::ReservedChunks(*static_cast<NDDisk::TDDiskActor*>(Actor.Get()))));
+            auto state = NActors::MakeEventUnique<TEvGateState>(Held.size(), IoCompletions, router,
+                NDDisk::TDDiskActorTestPeer::ReservedChunks(*static_cast<NDDisk::TDDiskActor*>(Actor.Get())));
+            state->LastLogLsn = LastLogLsn;
+            state->LastLogStatus = LastLogStatus;
+            ctx.Send(ev->Sender, state.release());
             return false;
         }
         if (Released.erase(ev.Get())) {
             return true;
+        }
+        if (type == NPDisk::TEvLogResult::EventType) {
+            const auto& log = *ev->Get<NPDisk::TEvLogResult>();
+            if (!log.Results.empty()) {
+                LastLogLsn = log.Results.back().Lsn;
+                LastLogStatus = log.Status;
+            }
         }
         const bool batchResume = type == TEvents::TEvResumeRunnable::EventType;
         if (batchResume) {
@@ -180,7 +197,7 @@ public:
         }
         if (type == GateType && (type != TEvents::TEvResumeRunnable::EventType || batchResume)
                 && (type != NPDisk::TEvLogResult::EventType
-                || ev->Get<NPDisk::TEvLogResult>()->Status == NKikimrProto::OK)) {
+                || ev->Get<NPDisk::TEvLogResult>()->Status == GateLogStatus)) {
             Held.emplace_back(ev.Release());
             return false;
         }
@@ -231,7 +248,8 @@ public:
             ui32 numDisks = 1, std::optional<ui32> physicalChunkSize = std::nullopt,
             bool probeReservations = false, bool abandonReservations = false,
             TIntrusivePtr<NPDisk::TSectorMap> sectorMap = nullptr,
-            std::optional<NDDisk::TPersistentBufferFormat> pbFormat = std::nullopt)
+            std::optional<NDDisk::TPersistentBufferFormat> pbFormat = std::nullopt,
+            bool separateLog = false)
         : SectorMap(std::move(sectorMap))
         , CustomPBFormat(std::move(pbFormat))
         , PhysicalChunkSize(physicalChunkSize)
@@ -262,7 +280,7 @@ public:
         AbandonReservations = abandonReservations;
 
         for (ui32 d = 0; d < numDisks; ++d) {
-            AddDisk();
+            AddDDiskOnPDisk(AddPDisk(separateLog));
         }
 
         DDiskServiceId = Disks[0].DDiskServiceId;
@@ -270,7 +288,7 @@ public:
 
     // Formats a fresh on-disk file, registers a new PDisk actor for it, and returns its
     // index in PDisks. Does NOT attach a DDisk; use AddDDiskOnPDisk for that.
-    ui32 AddPDisk() {
+    ui32 AddPDisk(bool separateLog = false) {
         Y_ENSURE(!SectorMap || PDisks.empty(), "SectorMap supports exactly one PDisk");
         const ui32 p = static_cast<ui32>(PDisks.size());
         const ui32 pdiskId = PDiskId + p;
@@ -303,6 +321,9 @@ public:
         pdiskConfig->GetDriveDataSwitch = NKikimrBlobStorage::TPDiskConfig::DoNotTouch;
         pdiskConfig->WriteCacheSwitch = NKikimrBlobStorage::TPDiskConfig::DoNotTouch;
         pdiskConfig->FeatureFlags.SetEnableSmallDiskOptimization(true);
+        if (separateLog) {
+            pdiskConfig->FeatureFlags.SetEnablePDiskLogForSmallDisks(true);
+        }
         if (ProbeReservations && p == 0) {
             UncommittedChunkCount = GetServiceCounters(Counters, "pdisks")
                 ->GetSubgroup("pdisk", Sprintf("%09u", pdiskId))
@@ -326,7 +347,7 @@ public:
     // Attaches a new DDisk slot on the given PDisk. The slot id auto-increments per-PDisk
     // (1, 2, 3, ...) and the new slot uses a fresh group id so PDisk treats it as a
     // distinct VDisk owner. Returns the new disk's index in Disks.
-    ui32 AddDDiskOnPDisk(ui32 pdiskIdx) {
+    ui32 AddDDiskOnPDisk(ui32 pdiskIdx, EGroupConfigurationType type = EGroupConfigurationType::Static) {
         ui32 slotId = SlotId;
         for (const auto& d : Disks) {
             if (d.PDiskIdx == pdiskIdx) {
@@ -340,7 +361,7 @@ public:
             .SlotId = slotId,
             .OwnerRound = 2,
             .PDiskIdx = pdiskIdx,
-            .GroupId = d, // unique per disk slot
+            .GroupId = TGroupID(type, 0, d).GetRaw(), // unique per disk slot
         });
         StartDDisk(d);
         return d;
@@ -478,6 +499,12 @@ public:
         Runtime->Send(IEventHandle::Create(Disks[diskIdx].DDiskServiceId, Edge, event, 0, cookie));
     }
 
+    template<typename TEvent>
+    typename TEvent::TPtr SendToPDiskAndGrab(IEventBase* event) {
+        Runtime->Send(IEventHandle::Create(MakeBlobStoragePDiskID(NodeId, PDiskId), Edge, event));
+        return Grab<TEvent>();
+    }
+
     void DecreaseDispatchTimeout() {
         Runtime->SetDispatchTimeout(TDuration::Seconds(1));
     }
@@ -576,8 +603,9 @@ TString AssertReadResult(const NDDisk::TEvReadResult::TPtr& readResult, TStringB
     return actual;
 }
 
-NDDisk::TQueryCredentials Connect(TTestContext& ctx, ui64 tabletId, ui32 generation) {
+NDDisk::TQueryCredentials Connect(TTestContext& ctx, ui64 tabletId, ui32 generation, ui32 group = 0) {
     NDDisk::TQueryCredentials creds;
+    creds.DirectBlockGroupIndex = group;
     creds.TabletId = tabletId;
     creds.Generation = generation;
 

@@ -337,6 +337,8 @@ namespace NKikimr::NDDisk {
                 return "interconnect session lost";
             case EConnectionTokenInvalidationReason::TabletChunksDeleted:
                 return "tablet chunks deleted";
+            case EConnectionTokenInvalidationReason::GroupChunksDeleted:
+                return "direct block group chunks deleted";
             case EConnectionTokenInvalidationReason::PersistentBufferUnregistered:
                 return "persistent buffer unregistered";
         }

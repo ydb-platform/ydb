@@ -137,6 +137,227 @@ void TestDevNullWriteAndRead(bool checksums) {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
+    Y_UNIT_TEST(DirectBlockGroupOwnershipReplay) {
+        using namespace NDDisk;
+        for (const bool checksums : {false, true}) {
+            TDDiskConfig config;
+            config.EnableChecksums = checksums;
+            config.ForcePDiskFallback = true;
+            TTestContext ctx(config, NLog::PRI_ERROR, 1, ChunkSize, false, false,
+                MakeIntrusive<NPDisk::TSectorMap>(64_GB));
+
+            const auto write = [&](const TQueryCredentials& creds, ui32 chunk, char value, TReplyStatus::E status) {
+                auto request = std::make_unique<TEvWrite>(creds, TBlockSelector(chunk, 0, MinBlockSize), TWriteInstruction(0));
+                request->AddPayloadThenChecksum(MakeAlignedRope(MakeData(value, MinBlockSize)));
+                AssertStatus<TEvWriteResult>(ctx.SendAndGrab<TEvWriteResult>(request.release()), status);
+            };
+            for (ui32 pass = 0; pass < 3; ++pass) {
+                const auto zero = Connect(ctx, 701, pass + 1, 0);
+                const auto high = Connect(ctx, 701, pass + 1, 0x100ff);
+                const auto other = Connect(ctx, 701, pass + 1, 255);
+                if (!pass) {
+                    write(zero, 32, 'A', TReplyStatus::OK);
+                    write(high, 33, 'B', TReplyStatus::OK);
+                }
+                write(other, 32, 'C', TReplyStatus::INCORRECT_REQUEST);
+                write(other, 33, 'D', TReplyStatus::INCORRECT_REQUEST);
+                AssertReadResult(ctx.SendAndGrab<TEvReadResult>(
+                    new TEvRead(other, {32, 0, MinBlockSize}, {true})), MakeData('A', MinBlockSize), checksums);
+                AssertReadResult(ctx.SendAndGrab<TEvReadResult>(
+                    new TEvRead(zero, {33, 0, MinBlockSize}, {true})), MakeData('B', MinBlockSize), checksums);
+                write(high, 33, 'B', TReplyStatus::OK);
+                if (pass == 1) {
+                    ctx.ForceCutLog(0);
+                    ctx.ForceCutLog(0);
+                    write(other, 34, 'E', TReplyStatus::OK);
+                } else if (pass == 2) {
+                    write(high, 34, 'F', TReplyStatus::INCORRECT_REQUEST);
+                    AssertReadResult(ctx.SendAndGrab<TEvReadResult>(
+                        new TEvRead(other, {34, 0, MinBlockSize}, {true})), MakeData('E', MinBlockSize), checksums);
+                }
+                if (pass < 2) {
+                    ctx.RestartDDisk(0);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(DeleteDirectBlockGroupChunksRecoveryBeforeReply) {
+        using namespace NDDisk;
+        for (const ui32 phase : {0u, 1u, 2u}) {
+            TDDiskConfig config;
+            config.EnableChecksums = phase != 0;
+            config.ForcePDiskFallback = true;
+            TTestContext ctx(config, NLog::PRI_ERROR, 1, ChunkSize, true, false,
+                MakeIntrusive<NPDisk::TSectorMap>(64_GB));
+            const auto write = [&](const TQueryCredentials& creds, char value) {
+                auto request = std::make_unique<TEvWrite>(creds, TBlockSelector(32, 0, MinBlockSize), TWriteInstruction(0));
+                request->AddPayloadThenChecksum(MakeAlignedRope(MakeData(value, MinBlockSize)));
+                AssertStatus<TEvWriteResult>(ctx.SendAndGrab<TEvWriteResult>(request.release()), TReplyStatus::OK);
+            };
+            const auto creds = Connect(ctx, 731, 4, 255);
+            write(creds, 'A');
+            ctx.WaitForReservationsSettled();
+            ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>(NPDisk::TEvLogResult::EventType));
+            ctx.Send(new TEvDeleteDirectBlockGroupChunks(creds), 701);
+            WaitNativeGate(ctx);
+            if (phase == 2) {
+                ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>(NPDisk::TEvLogResult::EventType, true));
+                WaitNativeGate(ctx);
+            }
+
+            // PDisk has durably applied the removal, but DDisk still awaits its
+            // result. In phase one boot must also reclaim the empty integrity chunk.
+            ctx.StopDDisk(0);
+            auto interrupted = ctx.Grab<TEvDeleteDirectBlockGroupChunksResult>();
+            AssertStatus<TEvDeleteDirectBlockGroupChunksResult>(interrupted, TReplyStatus::ERROR);
+            UNIT_ASSERT_VALUES_EQUAL(interrupted->Cookie, 701);
+            ctx.StartDDisk(0);
+            AssertStatus<TEvDeleteDirectBlockGroupChunksResult>(ctx.SendAndGrab<TEvDeleteDirectBlockGroupChunksResult>(
+                new TEvDeleteDirectBlockGroupChunks(creds)), TReplyStatus::SESSION_MISMATCH);
+            const auto fresh = Connect(ctx, 731, 5, 255);
+            AssertReadResult(ctx.SendAndGrab<TEvReadResult>(new TEvRead(fresh, {32, 0, MinBlockSize}, {true})),
+                TString(MinBlockSize, '\0'), config.EnableChecksums);
+            AssertStatus<TEvDeleteDirectBlockGroupChunksResult>(ctx.SendAndGrab<TEvDeleteDirectBlockGroupChunksResult>(
+                new TEvDeleteDirectBlockGroupChunks(fresh)), TReplyStatus::OK);
+
+            write(Connect(ctx, 731, 5, 256), 'B');
+            ctx.WaitForReservationsSettled();
+            ctx.StopDDisk(0);
+            ctx.RestartPDisk(0);
+            ctx.StartDDisk(0);
+            const auto replacement = Connect(ctx, 731, 6, 256);
+            AssertReadResult(ctx.SendAndGrab<TEvReadResult>(new TEvRead(replacement, {32, 0, MinBlockSize}, {true})),
+                MakeData('B', MinBlockSize), config.EnableChecksums);
+        }
+    }
+
+    Y_UNIT_TEST(DeleteDirectBlockGroupChunksAtRedLogPressure) {
+        using namespace NDDisk;
+        using TLock = NPDisk::TEvChunkLock;
+        TTestContext ctx({.ForcePDiskFallback = true}, NLog::PRI_ERROR, 1, ChunkSize, true, false,
+            MakeIntrusive<NPDisk::TSectorMap>(64_GB), std::nullopt, /*separateLog=*/true);
+        // Use a dynamic owner so no static-group log bonus can mask RED.
+        const auto slot = ctx.AddDDiskOnPDisk(0, EGroupConfigurationType::Dynamic);
+        ctx.DDiskServiceId = ctx.Disks[slot].DDiskServiceId;
+        const auto removed = Connect(ctx, 730, 1);
+        const auto kept = Connect(ctx, 730, 1, 1);
+        const auto retained = Connect(ctx, 730, 1, 2);
+        const auto startWrite = [&](const TQueryCredentials& creds, ui32 chunk, char value) {
+            auto request = std::make_unique<TEvWrite>(creds, TBlockSelector(chunk, 0, MinBlockSize), TWriteInstruction(0));
+            request->AddPayloadThenChecksum(MakeAlignedRope(MakeData(value, MinBlockSize)));
+            ctx.Send(request.release());
+        };
+        startWrite(removed, 32, 'A');
+        AssertStatus<TEvWriteResult>(ctx.Grab<TEvWriteResult>(), TReplyStatus::OK);
+        startWrite(retained, 35, 'D');
+        AssertStatus<TEvWriteResult>(ctx.Grab<TEvWriteResult>(), TReplyStatus::OK);
+        startWrite(kept, 33, 'B');
+        AssertStatus<TEvWriteResult>(ctx.Grab<TEvWriteResult>(), TReplyStatus::OK);
+        ctx.WaitForReservationsSettled();
+        const auto before = ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>());
+        const auto locked = ctx.SendToPDiskAndGrab<NPDisk::TEvChunkLockResult>(
+            NActors::NewEvent<TLock>(TLock::LOG, 0, NKikimrBlobStorage::TPDiskSpaceColor::RED));
+        UNIT_ASSERT_C(!locked->Get()->LockedChunks.empty(), locked->Get()->ToString());
+        AssertStatus<TEvDeleteDirectBlockGroupChunksResult>(ctx.SendAndGrab<TEvDeleteDirectBlockGroupChunksResult>(
+            new TEvDeleteDirectBlockGroupChunks(removed)), TReplyStatus::OK);
+        const auto deletion = ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>());
+        UNIT_ASSERT_GT(deletion->Get()->LastLogLsn, before->Get()->LastLogLsn);
+        UNIT_ASSERT(deletion->Get()->LastLogStatus == NKikimrProto::OK);
+
+        // Hold PDisk's actual rejection of another group's increment. The
+        // dependent snapshot must never become a starting point at RED.
+        auto gate = NActors::MakeEventUnique<TEvControlGate>(NPDisk::TEvLogResult::EventType);
+        gate->LogStatus = NKikimrProto::OUT_OF_SPACE;
+        ctx.SendAndGrab<TEvGateState>(gate.release());
+        startWrite(kept, 34, 'C');
+        WaitNativeGate(ctx);
+        const auto failure = ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>());
+        UNIT_ASSERT_GT(failure->Get()->LastLogLsn, deletion->Get()->LastLogLsn);
+        UNIT_ASSERT(failure->Get()->LastLogStatus == NKikimrProto::OUT_OF_SPACE);
+        ctx.Send(new TEvDeleteDirectBlockGroupChunks(retained), 704);
+        AssertStatus<TEvReadResult>(ctx.SendAndGrab<TEvReadResult>(
+            new TEvRead(retained, {35, 0, MinBlockSize}, {true})), TReplyStatus::BUSY);
+        ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>(0, true));
+        auto interrupted = ctx.Grab<TEvDeleteDirectBlockGroupChunksResult>();
+        UNIT_ASSERT_VALUES_EQUAL(interrupted->Cookie, 704);
+        AssertStatus<TEvDeleteDirectBlockGroupChunksResult>(interrupted, TReplyStatus::ERROR);
+        AssertStatus<TEvWriteResult>(ctx.Grab<TEvWriteResult>(), TReplyStatus::SESSION_MISMATCH);
+        const auto unlocked = ctx.SendToPDiskAndGrab<NPDisk::TEvChunkUnlockResult>(
+            NActors::NewEvent<NPDisk::TEvChunkUnlock>(TLock::LOG));
+        UNIT_ASSERT_VALUES_EQUAL(unlocked->Get()->UnlockedChunks, locked->Get()->LockedChunks.size());
+
+        for (const bool restartPDisk : {false, true}) {
+            ctx.StopDDisk(slot);
+            if (restartPDisk) {
+                ctx.RestartPDisk(slot);
+            }
+            ctx.StartDDisk(slot);
+            ctx.DDiskServiceId = ctx.Disks[slot].DDiskServiceId;
+            const auto fresh = Connect(ctx, 730, 2, 1);
+            for (ui32 chunk : {32u, 33u, 34u, 35u}) {
+                AssertReadResult(ctx.SendAndGrab<TEvReadResult>(new TEvRead(fresh, {chunk, 0, MinBlockSize}, {true})),
+                    MakeData(chunk == 33 ? 'B' : chunk == 35 ? 'D' : '\0', MinBlockSize));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(DeleteDirectBlockGroupChunksReplay) {
+        using namespace NDDisk;
+        for (const bool checksums : {false, true}) {
+            TDDiskConfig config;
+            config.EnableChecksums = checksums;
+            config.ForcePDiskFallback = true;
+            TTestContext ctx(config, NLog::PRI_ERROR, 1, ChunkSize, false, false,
+                MakeIntrusive<NPDisk::TSectorMap>(64_GB));
+            auto zero = Connect(ctx, 701, 1);
+            auto one = Connect(ctx, 701, 1, 1);
+            auto other = Connect(ctx, 702, 1);
+            const auto write = [&](const TQueryCredentials& creds, ui32 chunk, char value) {
+                auto request = std::make_unique<TEvWrite>(creds, TBlockSelector(chunk, 0, MinBlockSize), TWriteInstruction(0));
+                request->AddPayloadThenChecksum(MakeAlignedRope(MakeData(value, MinBlockSize)));
+                AssertStatus<TEvWriteResult>(ctx.SendAndGrab<TEvWriteResult>(request.release()), TReplyStatus::OK);
+            };
+            const auto read = [&](const TQueryCredentials& creds, ui32 chunk, char value) {
+                AssertReadResult(ctx.SendAndGrab<TEvReadResult>(
+                    new TEvRead(creds, {chunk, 0, MinBlockSize}, {true})), MakeData(value, MinBlockSize), checksums);
+            };
+            write(zero, 0, 'A');
+            write(zero, 32, 'B');
+            write(one, 1, 'C');
+            write(one, 33, 'D');
+            write(other, 0, 'E');
+
+            for (ui32 pass = 0; pass < 3; ++pass) {
+                if (pass == 2) {
+                    AssertStatus<TEvDeleteTabletChunksResult>(ctx.SendAndGrab<TEvDeleteTabletChunksResult>(
+                        new TEvDeleteTabletChunks(zero)), TReplyStatus::OK);
+                } else {
+                    AssertStatus<TEvDeleteDirectBlockGroupChunksResult>(ctx.SendAndGrab<TEvDeleteDirectBlockGroupChunksResult>(
+                        new TEvDeleteDirectBlockGroupChunks(zero)), TReplyStatus::OK);
+                    read(one, 1, 'C');
+                    read(one, 33, 'D');
+                }
+                read(other, 0, 'E');
+                const auto old = zero;
+                ctx.RestartDDisk(0);
+                AssertStatus<TEvDeleteDirectBlockGroupChunksResult>(ctx.SendAndGrab<TEvDeleteDirectBlockGroupChunksResult>(
+                    new TEvDeleteDirectBlockGroupChunks(old)), TReplyStatus::SESSION_MISMATCH);
+                zero = Connect(ctx, 701, 1);
+                one = Connect(ctx, 701, 1, 1);
+                other = Connect(ctx, 702, 1);
+                read(zero, 0, '\0');
+                read(zero, 32, '\0');
+                read(one, 1, pass == 2 ? '\0' : 'C');
+                read(one, 33, pass == 2 ? '\0' : 'D');
+                read(other, 0, 'E');
+            }
+            write(one, 32, 'F');
+            ctx.RestartDDisk(0);
+            read(Connect(ctx, 701, 2, 1), 32, 'F');
+        }
+    }
+
     Y_UNIT_TEST(PersistentBufferCutoffSurvivesRestart) {
         using namespace NDDisk;
         constexpr ui64 tabletId = 1201;
@@ -149,8 +370,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
         format.EnableWritesBatching = false;
         TTestContext ctx({.ForcePDiskFallback = true}, NLog::PRI_ERROR, 1, ChunkSize,
             false, false, MakeIntrusive<NPDisk::TSectorMap>(64_GB), format);
+        TQueryCredentials dataCreds;
         const auto connect = [&] {
-            Connect(ctx, tabletId, generation);
+            dataCreds = Connect(ctx, tabletId, generation);
             ctx.DDiskServiceId = MakeBlobStoragePersistentBufferId(ctx.NodeId, PDiskId, SlotId);
             auto creds = TQueryCredentials::ToPersistentBuffer(tabletId, generation, std::nullopt, 0);
             auto result = ctx.SendAndGrab<TEvConnectResult>(new TEvConnect(creds));
@@ -181,8 +403,22 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
                 new TEvReadPersistentBuffer(creds, selector, lsn, generation, {true}));
         };
 
+        // Pull the first data mapping from this very PB. Local DDisk deletion
+        // must preserve the PB registration, payload and erase barrier.
+        auto sync = std::make_unique<TEvSync>(dataCreds);
+        sync->AddSegmentFromPB({ctx.NodeId, PDiskId, SlotId}, *creds.DDiskInstanceGuid, selector, lsn, generation);
+        AssertStatus<TEvSyncResult>(ctx.SendToAndGrab<TEvSyncResult>(0, sync.release()), TReplyStatus::OK);
+        AssertReadResult(ctx.SendToAndGrab<TEvReadResult>(0, new TEvRead(dataCreds, selector, {true})), payload);
+        auto remove = [&] {
+            AssertStatus<TEvDeleteDirectBlockGroupChunksResult>(ctx.SendToAndGrab<TEvDeleteDirectBlockGroupChunksResult>(
+                0, new TEvDeleteDirectBlockGroupChunks(dataCreds)), TReplyStatus::OK);
+        };
+        remove();
+        UNIT_ASSERT_VALUES_EQUAL(list()->Get()->Record.RecordsSize(), 1);
         ctx.RestartDDisk(0);
         creds = connect();
+        AssertReadResult(ctx.SendToAndGrab<TEvReadResult>(0, new TEvRead(dataCreds, selector, {true})),
+            TString(selector.Size, '\0'));
         const auto retained = list();
         UNIT_ASSERT_VALUES_EQUAL(retained->Get()->Record.RecordsSize(), 1);
         const auto& record = retained->Get()->Record.GetRecords(0);
@@ -197,6 +433,10 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
 
         AssertStatus<TEvErasePersistentBufferResult>(ctx.SendAndGrab<TEvErasePersistentBufferResult>(
             new TEvErasePersistentBuffer(creds, lsn)), TReplyStatus::OK);
+        auto rewrite = std::make_unique<TEvWrite>(dataCreds, selector, TWriteInstruction(0));
+        rewrite->AddPayloadThenChecksum(MakeAlignedRope(payload));
+        AssertStatus<TEvWriteResult>(ctx.SendToAndGrab<TEvWriteResult>(0, rewrite.release()), TReplyStatus::OK);
+        remove();
         ctx.RestartDDisk(0);
         creds = connect();
         const auto erased = list();
@@ -385,7 +625,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
                 ctx.Send(NActors::NewEvent<NPDisk::TEvLogResult>(NKikimrProto::INVALID_ROUND, 0, "native session loss", 0));
             }
             auto reply = ctx.Grab<NDDisk::TEvDeleteTabletChunksResult>();
-            AssertStatus<NDDisk::TEvDeleteTabletChunksResult>(reply, broken ? TReplyStatus::ERROR : TReplyStatus::SESSION_MISMATCH);
+            AssertStatus<NDDisk::TEvDeleteTabletChunksResult>(reply, TReplyStatus::ERROR);
             UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, 501);
             ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>(0, true));
             // A same-type reply barrier catches a duplicate completion without a timed quiet window.

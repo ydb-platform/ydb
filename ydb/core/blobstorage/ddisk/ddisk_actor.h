@@ -471,8 +471,7 @@ namespace NKikimr::NDDisk {
         void RejectQueryWhenStopping(IEventHandle& ev);
         void RejectQuery(IEventHandle& ev,
             NKikimrBlobStorage::NDDisk::TReplyStatus::E status, const TString& reason);
-        void RejectPendingDDiskQueries(
-            NKikimrBlobStorage::NDDisk::TReplyStatus::E status, const TString& reason);
+        void RejectPendingDDiskQueries(const TString& reason);
         void RejectQueuedQueries();
         void FinishStopping();
         void HandleStopIoTimeout();
@@ -545,6 +544,7 @@ namespace NKikimr::NDDisk {
 
         struct TChunkRef {
             TChunkIdx ChunkIdx = 0;
+            ui32 DirectBlockGroupIndex = 0;
 
             // Keeps the mapping and physical chunk alive through requests and allocation.
             ui32 ChunkRefPins = 0;
@@ -700,16 +700,38 @@ namespace NKikimr::NDDisk {
         void Handle(NPDisk::TEvCutLog::TPtr ev);
         void ProcessCutLog(ui64 freeUpToLsn);
         void Handle(TEvDeleteTabletChunks::TPtr ev);
-        // Tablets whose removal snapshot is not committed yet. Their integrity extents are
-        // quarantined in TIntegrityManager and data operations must not start a new incarnation
-        // with the same (TabletId, VChunkIndex) keys until the deletion becomes durable.
-        absl::flat_hash_set<ui64> TabletChunkDeletionsInFlight;
-        struct TTabletChunkDeletionReply {
-            TActorId ReplyTo;
-            ui64 Cookie = 0;
+        void Handle(TEvDeleteDirectBlockGroupChunks::TPtr ev);
+
+        // Where a reply goes once the originating request handle has been dropped.
+        struct TClientReplyRoute {
+            TActorId OriginalRequester;
             TActorId InterconnectSession;
+            ui64 Cookie = 0;
         };
-        THashMap<ui64, TTabletChunkDeletionReply> TabletChunkDeletionReplies;
+
+        enum class EDeletionScope { Tablet, DirectBlockGroup };
+
+        struct TChunkDeletion {
+            EDeletionScope Scope;
+            TQueryCredentials Creds;
+            TClientReplyRoute Reply;
+            absl::flat_hash_set<ui64> VChunks = {};
+
+            bool Matches(ui32 group, std::optional<ui64> index = std::nullopt) const {
+                return Scope == EDeletionScope::Tablet || Creds.DirectBlockGroupIndex == group
+                    || (index && VChunks.contains(*index));
+            }
+        };
+
+        // One selection and reply route per tablet through both log phases.
+        THashMap<ui64, TChunkDeletion> ChunkDeletions;
+
+        bool DeletionBlocks(const TQueryCredentials& creds, std::optional<ui64> vChunkIndex = std::nullopt) const;
+        void DeleteChunks(TChunkDeletion deletion);
+        std::shared_ptr<TLogTicket> PendingPersistentBufferMap();
+        void CommitChunkDeletion(ui64 tabletId, TVector<TChunkIdx> chunksToDelete);
+        void ReplyChunkDeletion(const TChunkDeletion& deletion, NKikimrBlobStorage::NDDisk::TReplyStatus::E status,
+            const std::optional<TString>& reason = std::nullopt);
 
         void Handle(NPDisk::TEvChunkWriteRawResult::TPtr ev);
         void Handle(NPDisk::TEvChunkReadRawResult::TPtr ev);
@@ -759,6 +781,12 @@ namespace NKikimr::NDDisk {
             ui32 NewlyCommittedChunks = 0;
         };
         absl::flat_hash_map<std::pair<ui64, ui64>, TDataChunkAllocationInFlight> DataChunkAllocationsInFlight;
+        // A scoped deletion snapshots the entire DDisk. While it is waiting
+        // for issued increments, queue later increments behind that snapshot.
+        size_t DataIncrementsInFlight = 0;
+        size_t WaitingGroupSnapshots = 0;
+        NActors::TAsyncEvent DataIncrementsDrained;
+        NActors::TAsyncEvent GroupSnapshotsSubmitted;
         ui64 NextDataAllocationToken = 1;
 
         void SubmitIntegrityWork(TIntegrityManager::TWork work);
@@ -943,13 +971,6 @@ namespace NKikimr::NDDisk {
             return TNonCancellableAwaiter<TInner>(inner);
         }
 
-        // Where a reply goes once the originating request handle has been dropped.
-        struct TClientReplyRoute {
-            TActorId OriginalRequester;
-            TActorId InterconnectSession;
-            ui64 Cookie = 0;
-        };
-
         // Actor work through physical submission, result processing, notifications and replies.
         // Client, metadata and format runners all retain a guard until their cleanup finishes.
         // Forced teardown can destroy frames first; shared callbacks retain their results.
@@ -1045,9 +1066,9 @@ namespace NKikimr::NDDisk {
         // data write and the metadata image write go to the device as one batch, which drains
         // before the next piece starts.
         //
-        // Owns the request and the caller's pin on chunk, if any. A Sync passes no chunk and
-        // pins it on its first valid source piece.
-        void ExecuteDataWrite(TDataWrite write, TChunkRef* chunk);
+        // Claims and pins the destination on the first valid piece. A Sync waits for
+        // its first successful source read before claiming a mapping.
+        void ExecuteDataWrite(TDataWrite write);
         bool WriteSessionMatches(const TQueryCredentials& original, const TQueryCredentials& resolved) const;
         std::unique_ptr<TDDiskIoOp> PrepareDataWrite(TChunkIdx chunk, const TBlockSelector& selector,
             TRope data);
@@ -1085,6 +1106,7 @@ namespace NKikimr::NDDisk {
             Disconnect,
             InterconnectSessionLost,
             TabletChunksDeleted,
+            GroupChunksDeleted,
             PersistentBufferUnregistered,
         };
 

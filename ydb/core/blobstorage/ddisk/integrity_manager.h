@@ -329,15 +329,15 @@ public:
     // Close admission. Operations retain their pins until accepted dependencies retire.
     void Stop();
 
-    // Starts a durable tablet deletion. Matching extents stop participating in snapshots and
-    // pending assignment, but their slots remain withheld until CommitTabletChunksDeletion():
+    // Starts a durable deletion. Matching extents stop participating in snapshots and
+    // pending assignment, but their slots remain withheld until the deletion commits:
     // reusing a slot before the deletion snapshot commits could overwrite an extent that recovery
     // would still map to the old data chunk.
-    void PrepareTabletChunksDeletion(ui64 tabletId);
+    void PrepareChunkDeletion(TDataChunkKey key);
 
     // Completes a prepared deletion after its removal snapshot commits. The extents are erased and
     // their slots become available for pending allocations / integrity-chunk reclamation.
-    void CommitTabletChunksDeletion(ui64 tabletId);
+    void CommitChunkDeletion(TDataChunkKey key);
 
     // ---- integrity chunk / I/O completions ----
 
@@ -395,7 +395,7 @@ public:
     // by another reader.
     size_t PendingReadCount() const { return PendingReads.size(); }
     size_t MaxCachedBlockStates() const { return MaxBlockStates; }
-    bool HasInFlightOperationsForTablet(ui64 tabletId) const;
+    bool HasInFlightOperations(TDataChunkKey key) const;
 
 private:
     enum class EChunkState {

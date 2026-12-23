@@ -82,10 +82,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         UNIT_ASSERT_VALUES_EQUAL(settings.items(0).destination_path(), "backup/Table");
     }
 
-    void RejectProposal(TTestBasicRuntime& runtime, TEvSchemeShard::TEvModifySchemeTransaction::TPtr& ev, const TString& reason) {
+    void RejectProposal(TTestBasicRuntime& runtime, TEvSchemeShard::TEvModifySchemeTransaction::TPtr& ev, const TString& reason,
+            NKikimrScheme::EStatus status = NKikimrScheme::StatusNameConflict) {
         auto reply = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>();
         reply->Record.SetTxId(ev->Get()->Record.GetTxId());
-        reply->Record.SetStatus(NKikimrScheme::StatusNameConflict);
+        reply->Record.SetStatus(status);
         reply->Record.SetReason(reason);
         runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, reply.Release()), 0, true);
         ev.Reset();
@@ -261,6 +262,42 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         env.TestWaitNotification(runtime, exportId);
         TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
         TestDescribeResult(DescribePath(runtime, "/MyRoot/export-" + ToString(exportId)), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST_TWIN(ForgetRetriesTransientDropErrors, DropDirectory) {
+        TTempDir tempDir;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
+        runtime.GetAppData().FeatureFlags.SetEnableExportAutoDropping(false);
+        CreateExportTable(runtime, env);
+        StartTableExport(runtime, tempDir);
+        env.TestWaitNotification(runtime, 101);
+        TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        const auto operation = DropDirectory ? NKikimrSchemeOp::ESchemeOpRmDir : NKikimrSchemeOp::ESchemeOpDropTable;
+        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(runtime, [&](auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).GetOperationType() == operation;
+        });
+        auto reject = [&](NKikimrScheme::EStatus status) {
+            runtime.WaitFor("drop proposal", [&] { return !drops.empty(); });
+            RejectProposal(runtime, drops.front(), "temporary failure", status);
+            drops.pop_front();
+        };
+        TestForgetExport(runtime, 102, "/MyRoot", 101);
+        reject(NKikimrScheme::StatusReadOnly);
+        for (ui32 attempt = 0; attempt < 4; ++attempt) {
+            reject(NKikimrScheme::StatusResourceExhausted);
+        }
+        env.TestWaitNotification(runtime, 101);
+        TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        // A new Forget gets its own retry budget.
+        TestForgetExport(runtime, 103, "/MyRoot", 101);
+        reject(NKikimrScheme::StatusResourceExhausted);
+        drops.Stop();
+        env.TestWaitNotification(runtime, 101);
+        TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
     }
 
     void CheckForgetFailure(bool Cancelled, bool Legacy, bool staleDone = false) {

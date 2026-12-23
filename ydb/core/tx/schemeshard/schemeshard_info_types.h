@@ -4031,6 +4031,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
         EState State = EState::Waiting;
         ESubState SubState = ESubState::AllocateTxId;
+        ui32 DropRetries = 0;
         TTxId WaitTxId = InvalidTxId;
         TActorId SchemeUploader;
         TString Issue;
@@ -4074,6 +4075,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     TDeque<ui32> PendingItems;
     TDeque<ui32> PendingDropItems;
+    ui32 DropDirRetries = 0;
     TString DropIssue; // Cleared when a new cleanup attempt starts.
 
     TSet<TActorId> Subscribers;

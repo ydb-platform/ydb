@@ -523,6 +523,7 @@ struct TSchemeShard::TExport::TTxProgress: public TSchemeShard::TXxport::TTxBase
     using ESubState = TExportInfo::TItem::ESubState;
 
     static constexpr ui32 IssuesSizeLimit = 2 * 1024;
+    static constexpr ui32 MaxDropResourceRetries = 3;
 
     ui64 Id;
     TEvTxAllocatorClient::TEvAllocateResult::TPtr AllocateResult = nullptr;
@@ -1696,7 +1697,9 @@ private:
 
             case EState::AutoDropping:
             case EState::Dropping:
-                if (isMultipleMods || isNotExist) {
+                if (isMultipleMods || isNotExist || status == NKikimrScheme::StatusReadOnly
+                    || status == NKikimrScheme::StatusResourceExhausted)
+                {
                     if (record.GetPathDropTxId()) {
                         // We may need to wait for an earlier tx
                         txId = TTxId(record.GetPathDropTxId());
@@ -1704,6 +1707,15 @@ private:
                         // Already dropped and fully forgotten
                         txId = TTxId(record.GetTxId());
                     } else {
+                        if (status == NKikimrScheme::StatusResourceExhausted) {
+                            // A cascading drop can exceed the limit even on an idle SchemeShard.
+                            auto& retries = itemIdx < exportInfo->Items.size()
+                                ? exportInfo->Items[itemIdx].DropRetries : exportInfo->DropDirRetries;
+                            if (retries >= MaxDropResourceRetries) {
+                                return OnDropRejected(exportInfo, itemIdx, record.GetReason(), db);
+                            }
+                            ++retries;
+                        }
                         // We need to wait and retry the operation
                         txId = TTxId(record.GetTxId());
                         THolder<IEventBase> ev;

@@ -31,6 +31,7 @@ RECURSE(
     topic
     topic_kafka
     topic_sqs
+    tpcc
     transfer
     vector_workload
     viewer

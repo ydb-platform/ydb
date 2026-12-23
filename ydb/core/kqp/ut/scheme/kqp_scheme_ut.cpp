@@ -16710,6 +16710,48 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
 
 Y_UNIT_TEST_SUITE(KqpOlapScheme) {
 
+    Y_UNIT_TEST(CreateTableWithLocalIndexAndDuplicateColumns) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalBloomFilterIndex(true);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(true);
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        auto description = TTableBuilder()
+            .SetStoreType(EStoreType::Column)
+            .AddNonNullableColumn("Key", EPrimitiveType::Uint64)
+            .AddNullableColumn("Value", EPrimitiveType::Utf8)
+            .AddNullableColumn("Value", EPrimitiveType::Utf8)
+            .SetPrimaryKeyColumn("Key")
+            .AddSecondaryIndex("bloom", EIndexType::LocalBloomFilter, "Value")
+            .Build();
+        const auto result = session.CreateTable("/Root/Table", std::move(description)).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SCHEME_ERROR, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Duplicate column 'Value'");
+    }
+
+    Y_UNIT_TEST(CreateTableWithInvalidLocalIndexColumnType) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalBloomNgramFilterIndex(true);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(true);
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        auto description = TTableBuilder()
+            .SetStoreType(EStoreType::Column)
+            .AddNonNullableColumn("Key", EPrimitiveType::Uint64)
+            .AddNullableColumn("Value", EPrimitiveType::Uint64)
+            .SetPrimaryKeyColumn("Key")
+            .AddSecondaryIndex("ngram", EIndexType::LocalBloomNgramFilter, "Value")
+            .Build();
+        const auto result = session.CreateTable("/Root/Table", std::move(description)).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Invalid index 'ngram'");
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "inappropriate column type");
+    }
+
     Y_UNIT_TEST(DropTable) {
         TKikimrSettings runnerSettings;
         runnerSettings.WithSampleTables = false;

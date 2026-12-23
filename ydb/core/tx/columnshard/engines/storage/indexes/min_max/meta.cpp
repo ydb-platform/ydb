@@ -3,6 +3,7 @@
 #include <ydb/core/formats/arrow/program/functions.h>
 #include <ydb/core/tx/columnshard/engines/scheme/index_info.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/misc/misc.h>
+#include <ydb/core/tx/schemeshard/olap/schema/schema.h>
 
 #include <ydb/library/arrow_kernels/operations.h>
 #include <ydb/library/formats/arrow/scalar/serialization.h>
@@ -59,15 +60,33 @@ TString TIndexMeta::DoBuildAbsentColumnIndexData(const ui32 columnId, const TInd
     return NArrow::NAccessor::TMinMax::MakeNull(indexInfo.GetColumnFieldVerified(columnId)->type()).ToBinaryString();
 }
 
-bool TIndexMeta::DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) {
-    YDB_LOG_VERIFY(TBase::DoDeserializeFromProto(proto));
-    YDB_LOG_VERIFY(proto.HasMinMaxIndex());
+TConclusionStatus TIndexMeta::DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) {
+    if (auto status = TBase::DoDeserializeFromProto(proto); status.IsFail()) {
+        return status;
+    }
+    if (!proto.HasMinMaxIndex()) {
+        return TConclusionStatus::Fail("Missing MinMaxIndex section");
+    }
     auto& minMax = proto.GetMinMaxIndex();
+    if (!minMax.GetColumnId()) {
+        return TConclusionStatus::Fail("min_max index column id cannot be zero");
+    }
     AddColumnId(minMax.GetColumnId());
     if (!MutableDataExtractor().DeserializeFromProto(minMax.GetDataExtractor())) {
-        return false;
+        return TConclusionStatus::Fail("Invalid min_max data extractor");
     }
-    return true;
+    return TConclusionStatus::Success();
+}
+
+TConclusionStatus TIndexMeta::ValidateForSchema(const NSchemeShard::TOlapSchema& schema) const {
+    if (auto status = TBase::ValidateForSchema(schema); status.IsFail()) {
+        return status;
+    }
+    const auto* column = schema.GetColumns().GetById(GetColumnId());
+    if (!IsAvailableType(column->GetType())) {
+        return TConclusionStatus::Fail("inappropriate column type for min_max index: " + column->GetTypeName());
+    }
+    return TConclusionStatus::Success();
 }
 
 bool TIndexMeta::DoCheckValue(const TString& data, const std::optional<ui64> cat, const std::shared_ptr<arrow::Scalar>& requestValue,

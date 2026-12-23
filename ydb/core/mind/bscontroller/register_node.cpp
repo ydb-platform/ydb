@@ -621,6 +621,9 @@ void TBlobStorageController::OnWardenConnected(TNodeId nodeId, TActorId serverId
     for (auto it = VSlots.lower_bound(startingId); it != VSlots.end() && it->first.NodeId == nodeId; ++it) {
         it->second->LastMetricsSequence = 0;
     }
+    for (auto it = StaticVSlots.lower_bound(startingId); it != StaticVSlots.end() && it->first.NodeId == nodeId; ++it) {
+        it->second.LastMetricsSequence = 0;
+    }
 
     node.LastConnectTimestamp = TInstant::Now();
     node.DisconnectedTimestampMono = TMonotonic::Max();

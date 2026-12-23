@@ -935,6 +935,34 @@ Y_UNIT_TEST_SUITE(BsControllerNodeReports) {
         UNIT_ASSERT_VALUES_EQUAL(accepted.GetStatus(), "READY");
     }
 
+    Y_UNIT_TEST_TWIN(ResourceMetricsSequence, staticGroup) {
+        TEnv env(staticGroup);
+        env.Register(env.Owner);
+        const auto update = [&](ui64 sequence, bool valid) {
+            auto ev = std::make_unique<TEvBlobStorage::TEvControllerUpdateDiskStatus>();
+            ev->Record.SetMetricsSequence(sequence);
+            auto* metrics = ev->Record.AddVDisksMetrics();
+            metrics->MutableVDiskId()->CopyFrom(env.Status.GetVDiskId());
+            metrics->SetDiskResourceValid(valid);
+            if (valid) {
+                metrics->SetDiskResourceAvailable(250);
+                metrics->SetDiskResourceConsumed(sequence);
+                metrics->SetBurstDurationRatio(42);
+            }
+            env.Send(env.Owner, ev.release());
+            return FindVSlot(FetchBaseConfig(&env), env.Slot.GetVSlotId()).GetVDiskMetrics();
+        };
+
+        // A high-priority recovery batch overtakes the older expiry.
+        UNIT_ASSERT_VALUES_EQUAL(update(3, true).GetDiskResourceConsumed(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(update(2, false).GetDiskResourceConsumed(), 3);
+        UNIT_ASSERT(!update(4, false).HasDiskResourceConsumed());
+        UNIT_ASSERT(!update(3, true).HasDiskResourceConsumed());
+
+        env.Register(env.Owner);
+        UNIT_ASSERT_VALUES_EQUAL(update(1, true).GetDiskResourceConsumed(), 1);
+    }
+
     Y_UNIT_TEST_TWIN(RegistrationStatus, staticGroup) {
         TEnv env(staticGroup);
         env.Register(env.Other, &env.Status);

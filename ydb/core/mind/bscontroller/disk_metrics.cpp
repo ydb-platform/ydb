@@ -97,21 +97,24 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
     std::set<const TGroupInfo*> dirtyGroups;
     for (const auto& m : record.GetVDisksMetrics()) {
         const TVDiskID vdiskId = VDiskIDFromVDiskID(m.GetVDiskId());
-        if (const auto *slot = FindVSlot(vdiskId)) {
-            if (slot->VSlotId.NodeId != nodeId) {
-                continue;
-            }
-            // incoming events are processed by priority, so a newer report may have overtaken this one
+        // Incoming events are processed by priority, so a newer report may have overtaken this one.
+        const auto acceptMetrics = [&](ui64& lastSequence) {
             if (const ui64 sequence = record.GetMetricsSequence()) {
-                if (sequence < slot->LastMetricsSequence) {
+                if (sequence < lastSequence) {
                     YDB_LOG_DEBUG("Ignoring outdated VDisk metrics",
                         {"marker", "BSCTXUDM04"},
                         {"VDiskId", vdiskId},
                         {"sequence", sequence},
-                        {"lastSequence", slot->LastMetricsSequence});
-                    continue;
+                        {"lastSequence", lastSequence});
+                    return false;
                 }
-                slot->LastMetricsSequence = sequence;
+                lastSequence = sequence;
+            }
+            return true;
+        };
+        if (const TVSlotInfo* slot = FindVSlot(vdiskId)) {
+            if (slot->VSlotId.NodeId != nodeId || !acceptMetrics(slot->LastMetricsSequence)) {
+                continue;
             }
 
             // process persistent metrics
@@ -152,6 +155,9 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
                 continue;
             }
             TStaticVSlotInfo& info = StaticVSlots.at(it->second);
+            if (!acceptMetrics(info.LastMetricsSequence)) {
+                continue;
+            }
 
             NKikimrBlobStorage::TVDiskMetrics metrics;
             if (info.PersistedVDiskMetrics) {

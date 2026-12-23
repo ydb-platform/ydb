@@ -108,7 +108,7 @@ namespace NActors {
     protected:
         void Notify(TSocketRecord *record, bool read, bool write) {
             auto issue = [&](const TActorId& recipient) {
-                ActorSystem->Send(new IEventHandle(recipient, {}, new TEvPollerReady(record->Socket, read, write)));
+                ActorSystem->Send(IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvPollerReady>(record->Socket, read, write)));
             };
             if (read && record->ReadActorId) {
                 issue(record->ReadActorId);
@@ -300,12 +300,12 @@ namespace NActors {
             auto socket = impl->Socket();
             TPollerToken::TPtr token(new TPollerToken(std::move(impl)));
             if (msg->ReadActorId && msg->WriteActorId && msg->WriteActorId != msg->ReadActorId) {
-                Send(msg->ReadActorId, new TEvPollerRegisterResult(socket, token));
-                Send(msg->WriteActorId, new TEvPollerRegisterResult(socket, std::move(token)));
+                Send(msg->ReadActorId, NActors::NewEvent<TEvPollerRegisterResult>(socket, token));
+                Send(msg->WriteActorId, NActors::NewEvent<TEvPollerRegisterResult>(socket, std::move(token)));
             } else if (msg->ReadActorId) {
-                Send(msg->ReadActorId, new TEvPollerRegisterResult(socket, std::move(token)));
+                Send(msg->ReadActorId, NActors::NewEvent<TEvPollerRegisterResult>(socket, std::move(token)));
             } else if (msg->WriteActorId) {
-                Send(msg->WriteActorId, new TEvPollerRegisterResult(socket, std::move(token)));
+                Send(msg->WriteActorId, NActors::NewEvent<TEvPollerRegisterResult>(socket, std::move(token)));
             }
         }
     };

@@ -484,7 +484,8 @@ public:
     TReplicate(const TReplicate&) = delete;
     TReplicate& operator=(const TReplicate&) = delete;
 
-    TIntrusivePtr<TOpReplicate> AddOutput();
+    // When replacing an existing branch, reuse its IDs for the corresponding input columns.
+    TIntrusivePtr<TOpReplicate> AddOutput(TSubstitutions rebindings = {});
     TIntrusivePtr<IOperator>& GetInput() Y_LIFETIME_BOUND { return Input_; }
     const TIntrusivePtr<IOperator>& GetInput() const Y_LIFETIME_BOUND { return Input_; }
     void SetInput(TIntrusivePtr<IOperator> input) {

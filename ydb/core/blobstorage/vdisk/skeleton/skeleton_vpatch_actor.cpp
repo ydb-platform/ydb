@@ -1,5 +1,6 @@
 #include "skeleton_vpatch_actor.h"
 
+#include <ydb/core/blobstorage/vdisk/common/vdisk_queues.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_response.h>
 
 #include <util/generic/serialized_enum.h>
@@ -856,6 +857,25 @@ namespace NKikimr::NPrivate {
 } // NKikimr::NPrivate
 
 namespace NKikimr {
+
+    TOwnedVPatchCtx::TOwnedVPatchCtx(TActorId parent, const TIntrusivePtr<TBlobStorageGroupInfo>& info,
+            const TVDiskContextPtr& vCtx, bool useActorSystemTimeInBSQueue) {
+        TIntrusivePtr<::NMonitoring::TDynamicCounters> patchGroup = vCtx->VDiskCounters.Regular->GetSubgroup("subsystem", "patch");
+        NBackpressure::TQueueClientId clientId(NBackpressure::EQueueClientType::VPatch,
+                vCtx->Top->GetOrderNumber(vCtx->ShortSelfVDisk));
+        CreateQueuesForVDisks(AsyncBlobQueues, parent, info, vCtx, info->GetVDisks(), patchGroup,
+                clientId, NKikimrBlobStorage::EVDiskQueueId::PutAsyncBlob, "PeerVPatch",
+                TInterconnectChannels::IC_BLOBSTORAGE_ASYNC_DATA, useActorSystemTimeInBSQueue);
+    }
+
+    TOwnedVPatchCtx::~TOwnedVPatchCtx() {
+        // During actor system teardown there is no activation to send from.
+        if (NActors::TlsActivationContext) {
+            for (const auto& [vdisk, queue] : AsyncBlobQueues) {
+                TActivationContext::Send(queue, std::make_unique<TEvents::TEvPoison>());
+            }
+        }
+    }
 
     IActor* CreateSkeletonVPatchActor(TActorId leaderId, const TBlobStorageGroupType &gType,
             TEvBlobStorage::TEvVPatchStart::TPtr &ev, TInstant now, TActorIDPtr skeletonFrontIDPtr,

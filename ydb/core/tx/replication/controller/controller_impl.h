@@ -192,6 +192,7 @@ private:
     void Handle(TEvPrivate::TEvBootPersistedWorkers::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvRemoveWorker::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvCompleteWorkerSet::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvRefreshCredentials::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvResumeDeferredAlter::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvSchemaChangeDstAlterTxId::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvSchemaChangeDstAlterResult::TPtr& ev, const TActorContext& ctx);
@@ -245,6 +246,7 @@ private:
     void RemoveParentsWithReadyChildren(const TActorContext& ctx);
     TReplication::ITarget* FindTarget(const TWorkerId& id) const;
     bool IsHeartbeatParticipant(const TWorkerId& id) const;
+    bool IsGlobalCommitBlocked() const;
     size_t CountHeartbeatParticipants() const;
     bool IsBeforeFirstInitialScanCommit(const TReplication& replication) const;
     bool ShouldShareFirstWriteTx(const TReplication& replication) const;
@@ -300,6 +302,7 @@ private:
     class TTxDropStreamResult;
     class TTxCreateDstResult;
     class TTxAlterDstResult;
+    class TTxRefreshCredentials;
     class TTxDropDstResult;
     class TTxResolveSecretResult;
     class TTxResolveResourceIdResult;
@@ -345,9 +348,11 @@ private:
     void RunTxCreateDstResult(TEvPrivate::TEvCreateDstResult::TPtr& ev, const TActorContext& ctx);
     void RunTxAlterDstResult(TEvPrivate::TEvAlterDstResult::TPtr& ev, const TActorContext& ctx);
     void RunTxDropDstResult(TEvPrivate::TEvDropDstResult::TPtr& ev, const TActorContext& ctx);
+    TString AllocateCredentialInstanceId();
     void RunTxResolveSecretResult(TEvPrivate::TEvResolveSecretResult::TPtr& ev, const TActorContext& ctx);
     void RunTxResolveResourceIdResult(TEvPrivate::TEvResolveResourceIdResult::TPtr& ev, const TActorContext& ctx);
-    void RunTxWorkerError(const TWorkerId& id, const TString& error, const TActorContext& ctx, bool sourceOffsetMismatch = false, TMaybe<ui64> sourceCommittedOffset = Nothing());
+    void RunTxWorkerError(const TWorkerId& id, const NKikimrReplication::TEvWorkerStatus& status,
+        const TActorContext& ctx);
     void RunTxAssignTxId(const TActorContext& ctx);
     void RunTxHeartbeat(const TActorContext& ctx);
     void RunTxIndexBuild(const TActorContext& ctx);
@@ -439,6 +444,7 @@ private:
     TTabletCountersBase* TabletCounters;
 
     TSysParams SysParams;
+    ui64 CredentialInstanceSequence = 0;
     THashMap<ui64, TReplication::TPtr> Replications;
     THashMap<TPathId, TReplication::TPtr> ReplicationsByPathId;
     struct TTargetDescriberInfo {

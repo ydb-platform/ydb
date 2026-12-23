@@ -1,22 +1,36 @@
 #include "logging.h"
 #include "private_events.h"
 #include "secret_resolver.h"
+#include "source_stream_probe.h"
 
 #include <ydb/core/kqp/common/events/script_executions.h>
-#include <ydb/services/scheme_secret/resolver.h>
+#include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/library/actors/async/sleep.h>
+#include <ydb/library/actors/async/timeout.h>
+#include <ydb/library/actors/async/wait_for_event.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/services/metadata/secret/fetcher.h>
 #include <ydb/services/metadata/secret/secret.h>
 #include <ydb/services/metadata/secret/snapshot.h>
 #include <ydb/services/metadata/service.h>
+#include <ydb/services/scheme_secret/resolver.h>
 
 #include <util/generic/ptr.h>
+#include <util/generic/scope.h>
+#include <util/string/cast.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
+
+enum class ESecretResolution {
+    Normal,
+    Removal,
+    Refresh,
+};
 
 class TSecretResolver: public TActorBootstrapped<TSecretResolver> {
     static NMetadata::NFetcher::ISnapshotsFetcher::TPtr SnapshotFetcher() {
@@ -39,6 +53,10 @@ class TSecretResolver: public TActorBootstrapped<TSecretResolver> {
         default:
             YDB_LOG_WARN("Unexpected status",
                 {"entry", entry});
+            if (Purpose == ESecretResolution::Refresh) {
+                // The refresh actor schedules the next attempt.
+                return Reply(false, "Cannot resolve replication owner");
+            }
             return Schedule(RetryInterval, new TEvents::TEvWakeup);
         }
 
@@ -59,11 +77,12 @@ class TSecretResolver: public TActorBootstrapped<TSecretResolver> {
                 userToken,
                 Database,
                 actorSystem,
-                {.RetryPolicy = NSecret::ERetryPolicy::LongRetries});
+                {.RetryPolicy = Purpose == ESecretResolution::Refresh
+                    ? NSecret::ERetryPolicy::NoRetries : NSecret::ERetryPolicy::LongRetries});
             future.Subscribe([actorSystem, replyActorId](const NThreading::TFuture<NKqp::TEvDescribeSecretsResponse::TDescription>& result) {
                 actorSystem->Send(replyActorId, new NKqp::TEvDescribeSecretsResponse(result.GetValue()));
             });
-        } else if (AppData()->FeatureFlags.GetDisableOldSecrets() && !ForRemove) {
+        } else if (AppData()->FeatureFlags.GetDisableOldSecrets() && Purpose != ESecretResolution::Removal) {
             return Reply(false, "Usage of old secrets is disabled now. Please use new secrets");
         } else {
             // Existing replications still need their source credentials to remove changefeeds on DROP.
@@ -80,16 +99,22 @@ class TSecretResolver: public TActorBootstrapped<TSecretResolver> {
             return Reply(false, secretValue.GetErrorMessage());
         }
 
-        Reply(secretValue.DetachResult());
+        Reply(secretValue.DetachResult(), LegacySecretRecoveryMarker);
     }
 
     void Handle(NKqp::TEvDescribeSecretsResponse::TPtr& ev) {
-        if (ev->Get()->Description.Status != Ydb::StatusIds::SUCCESS) {
-            return Reply(false, ev->Get()->Description.Issues.ToOneLineString());
+        const auto& description = ev->Get()->Description;
+        if (description.Status != Ydb::StatusIds::SUCCESS) {
+            return Reply(false, description.Issues.ToOneLineString());
         }
 
-        Y_ENSURE(ev->Get()->Description.SecretValues.size() == 1);
-        Reply(ev->Get()->Description.SecretValues[0]);
+        Y_ENSURE(description.SecretValues.size() == 1);
+        TString revision;
+        if (description.SecretRevisions) {
+            const auto& value = description.SecretRevisions->front();
+            revision = TStringBuilder() << "schema:" << value.PathOwnerId << ':' << value.LocalPathId << ':' << value.Version;
+        }
+        Reply(description.SecretValues.front(), std::move(revision));
     }
 
     template <typename... Args>
@@ -110,14 +135,14 @@ public:
             const TString& secretName,
             const ui64 cookie,
             const TString& database,
-            const bool forRemove)
+            ESecretResolution purpose)
         : Parent(parent)
         , ReplicationId(rid)
         , PathId(pathId)
         , SecretName(secretName)
         , Cookie(cookie)
         , Database(database)
-        , ForRemove(forRemove)
+        , Purpose(purpose)
         , LogPrefix(CreateActorLogPrefix("SecretResolver", ReplicationId))
     {
     }
@@ -160,7 +185,7 @@ private:
     const TString SecretName;
     const ui64 Cookie;
     const TString Database;
-    const bool ForRemove;
+    const ESecretResolution Purpose;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     static constexpr auto RetryInterval = TDuration::Seconds(1);
@@ -171,7 +196,8 @@ private:
 IActor* CreateSecretResolver(const TActorId& parent, ui64 rid,
         const TPathId& pathId, const TString& secretName, const ui64 cookie, const TString& database, const bool forRemove)
 {
-    return new TSecretResolver(parent, rid, pathId, secretName, cookie, database, forRemove);
+    return new TSecretResolver(parent, rid, pathId, secretName, cookie, database,
+        forRemove ? ESecretResolution::Removal : ESecretResolution::Normal);
 }
 
 
@@ -258,6 +284,146 @@ IActor* CreateSecretsResolver(const TActorId& parent, ui64 rid,
         const TPathId& pathId, const TVector<TString>& secretNames, const ui64 cookie, const TString& database, const bool forRemove)
 {
     return new TSecretsResolver(parent, rid, pathId, secretNames, cookie, database, forRemove);
+}
+
+static constexpr auto MaxSecretRetryDelay = TDuration::Minutes(5);
+
+std::optional<TDuration> GetSecretRefreshDelay(TStringBuf failed, TStringBuf resolved) {
+    if (failed == LegacySecretRecoveryMarker && resolved == LegacySecretRecoveryMarker) {
+        return TDuration::Zero();
+    }
+    const auto parseSchemaRevision = [](TStringBuf marker, NKqp::TSecretRevision& revision) {
+        return marker.SkipPrefix("schema:")
+            && TryFromString(marker.NextTok(':'), revision.PathOwnerId)
+            && TryFromString(marker.NextTok(':'), revision.LocalPathId)
+            && TryFromString(marker, revision.Version);
+    };
+    NKqp::TSecretRevision previous, next;
+    if (failed == MissingIndexStreamRecoveryMarker) {
+        // After a controller restart, revalidate the current credentials on all
+        // remaining streams before resuming the base workers.
+        if (resolved == LegacySecretRecoveryMarker || parseSchemaRevision(resolved, next)) {
+            return TDuration::Zero();
+        }
+        return std::nullopt;
+    }
+    if (!parseSchemaRevision(failed, previous) || !parseSchemaRevision(resolved, next)
+        || previous.PathOwnerId != next.PathOwnerId || previous.LocalPathId != next.LocalPathId
+        || next.Version < previous.Version)
+    {
+        return std::nullopt;
+    }
+    // A read permission can be granted after DescribeTopic accepted this revision.
+    // A fresh refresh actor starts after each reader failure, including after reboot.
+    return next.Version == previous.Version ? MaxSecretRetryDelay : TDuration::Zero();
+}
+
+class TSecretRefresh: public TActorBootstrapped<TSecretRefresh> {
+    static constexpr auto PollInterval = TDuration::Seconds(30);
+    static constexpr auto RequestTimeout = TDuration::Seconds(30);
+
+    const TActorId Parent;
+    const ui64 ReplicationId;
+    const TPathId PathId;
+    const TString Database;
+    const NKikimrReplication::TConnectionParams Params;
+    const TString FailedRevision;
+    const TVector<TSecretProbeTopic> Topics;
+
+    NActors::async<TEvPrivate::TEvResolveSecretResult::TPtr> ResolvePassword() {
+        const auto cookie = NActors::AllocateWaitCookie();
+        const auto resolver = Register(new TSecretResolver(SelfId(), ReplicationId, PathId,
+            Params.GetStaticCredentials().GetPasswordSecretName(), cookie, Database, ESecretResolution::Refresh));
+        Y_DEFER { SelfId().Send(resolver, new TEvents::TEvPoison()); };
+        co_return co_await NActors::ActorWaitForEvent<TEvPrivate::TEvResolveSecretResult>(cookie);
+    }
+
+    NActors::async<NYdb::EStatus> ProbeStreams(const TString& password, THashSet<ui64>& missingIndexStreams) {
+        auto credentials = Params.GetStaticCredentials();
+        credentials.SetPassword(password);
+        const auto proxy = Register(CreateYdbProxy(Params.GetEndpoint(), Params.GetDatabase(),
+            Params.GetEnableSsl(), Params.GetCaCert(), credentials));
+        Y_DEFER { SelfId().Send(proxy, new TEvents::TEvPoison()); };
+
+        for (const auto& topic : Topics) {
+            const auto status = co_await NActors::WithTimeout(RequestTimeout, ProbeSourceStream(proxy, topic, missingIndexStreams));
+            if (status != NYdb::EStatus::SUCCESS) {
+                co_return status.value_or(NYdb::EStatus::TIMEOUT);
+            }
+        }
+        co_return NYdb::EStatus::SUCCESS;
+    }
+
+public:
+    TSecretRefresh(TActorId parent, ui64 rid, TPathId pathId, TString database,
+            NKikimrReplication::TConnectionParams params, TString failedRevision, TVector<TSecretProbeTopic> topics)
+        : Parent(parent)
+        , ReplicationId(rid)
+        , PathId(pathId)
+        , Database(std::move(database))
+        , Params(std::move(params))
+        , FailedRevision(std::move(failedRevision))
+        , Topics(std::move(topics))
+    {
+        Y_ABORT_UNLESS(!Topics.empty());
+    }
+
+    void Bootstrap() {
+        Become(&TThis::StateWork);
+        const auto& failedCredentials = Params.GetStaticCredentials();
+        const auto startedAt = TActivationContext::Monotonic();
+        TString rejectedRevision;
+        TDuration retryDelay = TDuration::Zero();
+        TMonotonic retryAt = TMonotonic::Zero();
+        for (;;) {
+            co_await NActors::AsyncSleepFor(PollInterval);
+            const auto response = co_await NActors::WithTimeout(RequestTimeout, ResolvePassword());
+            if (!response || !(*response)->Get()->IsSuccess()) {
+                continue;
+            }
+
+            const auto& secret = *(*response)->Get();
+            const auto delay = GetSecretRefreshDelay(FailedRevision, secret.Revision);
+            const auto now = TActivationContext::Monotonic();
+            if (!delay || now < startedAt + *delay || (secret.Revision == rejectedRevision && now < retryAt)) {
+                continue;
+            }
+            // The legacy store exposes only a value. A later consumer grant may
+            // also make the installed password usable without another rotation.
+            if (FailedRevision == LegacySecretRecoveryMarker && failedCredentials.HasPassword()
+                && secret.Value == failedCredentials.GetPassword() && now < startedAt + MaxSecretRetryDelay)
+            {
+                continue;
+            }
+
+            THashSet<ui64> missingIndexStreams;
+            const auto status = co_await ProbeStreams(secret.Value, missingIndexStreams);
+            if (status == NYdb::EStatus::SUCCESS) {
+                Send(Parent, new TEvPrivate::TEvRefreshCredentials(ReplicationId, secret.Value, secret.Revision, std::move(missingIndexStreams)));
+                PassAway();
+                co_return;
+            }
+            if (status == NYdb::EStatus::UNAUTHORIZED || status == NYdb::EStatus::CLIENT_UNAUTHENTICATED) {
+                retryDelay = secret.Revision == rejectedRevision
+                    ? Min(retryDelay * 2, MaxSecretRetryDelay) : TDuration::Minutes(1);
+                rejectedRevision = secret.Revision;
+                retryAt = TActivationContext::Monotonic() + retryDelay;
+            }
+        }
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvents::TEvPoison::EventType) {
+            PassAway();
+        }
+    }
+};
+
+IActor* CreateSecretRefresh(const TActorId& parent, ui64 rid, const TPathId& pathId,
+        const TString& database, const NKikimrReplication::TConnectionParams& params,
+        const TString& failedRevision, TVector<TSecretProbeTopic> topics)
+{
+    return new TSecretRefresh(parent, rid, pathId, database, params, failedRevision, std::move(topics));
 }
 
 }

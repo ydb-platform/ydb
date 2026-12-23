@@ -310,7 +310,7 @@ public:
             }
         }
 
-        if (alter && Replication->GetState() == TReplication::EState::Error) {
+        if (alter && Replication->GetOperationalState() == TReplication::EState::Error) {
             Replication->SetState(TReplication::EState::Ready);
             ResetFailedSchemaBarriers = true;
             EraseNodesIf(Self->TargetsWithStoppedIndexedTable, [rid = Replication->GetId()](const auto& key) {
@@ -379,7 +379,9 @@ public:
             NIceDb::TUpdate<Schema::Replications::Config>(Replication->GetConfig().SerializeAsString()),
             NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
             NIceDb::TUpdate<Schema::Replications::DesiredState>(desiredState),
-            NIceDb::TUpdate<Schema::Replications::Issue>(issue)
+            NIceDb::TUpdate<Schema::Replications::Issue>(Replication->IsReconcilingIndexStreams() ? Replication->GetIssue() : issue),
+            NIceDb::TUpdate<Schema::Replications::AuthenticationRecoverySecretRevision>(Replication->GetAuthenticationErrorRevision()),
+            NIceDb::TUpdate<Schema::Replications::AuthenticationRecoveryTargetId>(Replication->GetAuthenticationErrorTargetId())
         );
 
         if (!alter) {
@@ -448,9 +450,7 @@ public:
 
         if (Replication->CheckAlterDone()) {
             Replication->SetState(desiredState);
-            db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
-                NIceDb::TUpdate<Schema::Replications::State>(desiredState)
-            );
+            PersistReplicationState(db, *Replication);
             Self->EraseSchemaSyncOnDone(db, *Replication);
         }
 
@@ -568,8 +568,7 @@ public:
 
         if (Replication->CheckAlterDone()) {
             Replication->SetState(Replication->GetDesiredState());
-            db.Table<Schema::Replications>().Key(replicationId).Update(
-                NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()));
+            PersistReplicationState(db, *Replication);
             Self->EraseSchemaSyncOnDone(db, *Replication);
         }
 

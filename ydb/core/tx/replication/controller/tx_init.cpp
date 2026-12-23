@@ -1,4 +1,5 @@
 #include "controller_impl.h"
+#include "secret_resolver.h"
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_cdc.h"
@@ -26,6 +27,8 @@ void DeleteCompletedSplitMergeWorkers(NIceDb::TNiceDb& db, const TVector<TWorker
 }
 
 class TController::TTxInit: public TTxBase {
+    bool CanRestoreAuthenticationRevision = false;
+
     template <typename TRowset>
     class TSysParamLoader: public ISysParamLoader {
     public:
@@ -56,6 +59,11 @@ class TController::TTxInit: public TTxBase {
             }
         }
 
+        // A controller without recovery support leaves a gap in the recorded generations.
+        const ui64 generation = Self->Executor()->Generation();
+        CanRestoreAuthenticationRevision = generation > 1
+            && Self->SysParams.GetAuthenticationRecoveryGeneration() == generation - 1;
+        Self->SysParams.SetAuthenticationRecoveryGeneration(generation, db);
         return true;
     }
 
@@ -85,6 +93,22 @@ class TController::TTxInit: public TTxBase {
             }
             replication->SetNextTargetId(nextTid);
             replication->SetDesiredState(desiredState);
+            const auto storedRevision = rowset.GetValueOrDefault<Schema::Replications::AuthenticationRecoverySecretRevision>(TString());
+            const auto failedTarget = rowset.GetValueOrDefault<Schema::Replications::AuthenticationRecoveryTargetId>(0);
+            if (CanRestoreAuthenticationRevision
+                && state == TReplication::EState::Error && desiredState == TReplication::EState::Ready)
+            {
+                if (storedRevision == MissingIndexStreamRecoveryMarker) {
+                    replication->SetAuthenticationError(storedRevision, 0);
+                } else if (failedTarget && GetSecretRefreshDelay(storedRevision, storedRevision)) {
+                    replication->SetAuthenticationError(storedRevision, failedTarget);
+                }
+            }
+            if (replication->GetAuthenticationErrorRevision() != storedRevision
+                || replication->GetAuthenticationErrorTargetId() != failedTarget)
+            {
+                PersistReplicationState(db, *replication);
+            }
             Self->CommittedVersions[rid] = TRowVersion(
                 rowset.GetValueOrDefault<Schema::Replications::CommittedStep>(0),
                 rowset.GetValueOrDefault<Schema::Replications::CommittedTxId>(0));
@@ -317,6 +341,20 @@ class TController::TTxInit: public TTxBase {
 
             target->SetStreamName(name);
             target->SetStreamState(state);
+            if (state == TReplication::EStreamState::Removed && target->GetDstState() != TReplication::EDstState::Removing
+                && rowset.GetValueOrDefault<Schema::SrcStreams::MissingIndexStream>(false))
+            {
+                replication->MarkMissingIndexStream(tid);
+                // An older controller can set this target Ready during a PAUSE/RESUME.
+                if (target->GetDstState() == TReplication::EDstState::Ready) {
+                    target->SetDstState(TReplication::EDstState::Error);
+                    db.Table<Schema::Targets>().Key(rid, tid).Update<Schema::Targets::DstState>(target->GetDstState());
+                    if (replication->GetOperationalState() == TReplication::EState::Ready) {
+                        replication->SetState(TReplication::EState::Ready);
+                        PersistReplicationState(db, *replication);
+                    }
+                }
+            }
             target->SetStreamConsumerName(consumerName);
             if (rowset.HaveValue<Schema::SrcStreams::SchemaChanges>()) {
                 target->SetStreamSchemaChanges(rowset.GetValue<Schema::SrcStreams::SchemaChanges>());

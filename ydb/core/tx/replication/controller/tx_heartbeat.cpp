@@ -53,6 +53,16 @@ bool TController::IsHeartbeatParticipant(const TWorkerId& id) const {
     return target && target->GetDstState() != TReplication::EDstState::Removing && !target->IsIndexBuild();
 }
 
+bool TController::IsGlobalCommitBlocked() const {
+    const auto replication = GetSingle();
+    // PAUSE clears the worker set. A missing index feed cannot enumerate it again on RESUME.
+    return !replication || !ReplicationsWithSourceOffsetMismatch.empty()
+        || AnyOf(replication->GetMissingIndexStreams(), [&](ui64 tid) {
+            const auto key = std::make_pair(replication->GetId(), tid);
+            return !CompleteWorkerSets.contains(key) || !replication->FindTarget(tid)->HasWorkers();
+        });
+}
+
 size_t TController::CountHeartbeatParticipants() const {
     return CountIf(Workers, [this](const auto& item) {
         return IsHeartbeatParticipant(item.first);
@@ -209,7 +219,7 @@ public:
         }
 
         const auto participants = Self->CountHeartbeatParticipants();
-        if (!participants || participants != Self->WorkersWithHeartbeat.size()) {
+        if (!participants || participants != Self->WorkersWithHeartbeat.size() || Self->IsGlobalCommitBlocked()) {
             return true; // no quorum
         }
 
@@ -261,7 +271,7 @@ public:
         Self->TabletCounters->Simple()[COUNTER_WORKERS_WITH_HEARTBEAT] = Self->WorkersWithHeartbeat.size();
         Self->TabletCounters->Simple()[COUNTER_WORKERS_PENDING_HEARTBEAT] = Self->PendingHeartbeats.size();
 
-        if (CommitProposal && !Self->ReplicationsWithSourceOffsetMismatch.empty()) {
+        if (CommitProposal && Self->IsGlobalCommitBlocked()) {
             Self->CommittingTxId = 0;
             CommitProposal.Reset();
         }
@@ -340,7 +350,7 @@ public:
                 {"issues", NYql::IssuesFromMessageAsString(record.GetIssues())});
             Self->TabletCounters->Cumulative()[COUNTER_ERROR_COMMITTING_CHANGES] += 1;
 
-            if (!Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
+            if (!Self->IsGlobalCommitBlocked()) {
                 CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(writeTxEnd));
             } else {
                 Self->WriteTxIdToCommitBackoff.erase(Self->CommittingTxId);
@@ -368,7 +378,7 @@ public:
         Self->SaveGlobalWriteTxs(db);
         const auto nextWriteTx = Self->GlobalWriteTxs.GetWriteTxToCommit();
         Self->CommittingTxId = 0;
-        if (Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
+        if (Self->IsGlobalCommitBlocked()) {
             return true;
         }
 
@@ -410,7 +420,7 @@ public:
 
         Self->TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = Self->GlobalWriteTxs.GetAssignedTxIds().size();
 
-        if (CommitProposal && !Self->ReplicationsWithSourceOffsetMismatch.empty()) {
+        if (CommitProposal && Self->IsGlobalCommitBlocked()) {
             Self->WriteTxIdToCommitBackoff.erase(Self->CommittingTxId);
             Self->CommittingTxId = 0;
             CommitProposal.Reset();

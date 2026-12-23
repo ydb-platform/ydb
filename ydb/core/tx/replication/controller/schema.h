@@ -37,6 +37,10 @@ struct TControllerSchema: NIceDb::Schema {
 
         struct SourceOffsetMismatch: Column<15, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
         struct FirstCommitProposed: Column<16, NScheme::NTypeIds::Bool> { static constexpr bool Default = true; };
+        // Empty disables recovery. Other values identify the failed secret or a recovery marker.
+        struct AuthenticationRecoverySecretRevision: Column<17, NScheme::NTypeIds::String> {};
+        // The target whose worker or registrar reported the authentication failure.
+        struct AuthenticationRecoveryTargetId: Column<18, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
 
         using TKey = TableKey<Id>;
         using TColumns = TableColumns<
@@ -53,7 +57,9 @@ struct TControllerSchema: NIceDb::Schema {
             CommittedStep,
             CommittedTxId,
             SourceOffsetMismatch,
-            FirstCommitProposed
+            FirstCommitProposed,
+            AuthenticationRecoverySecretRevision,
+            AuthenticationRecoveryTargetId
         >;
     };
 
@@ -151,9 +157,11 @@ struct TControllerSchema: NIceDb::Schema {
         struct State: Column<4, NScheme::NTypeIds::Uint8> { using Type = TReplication::EStreamState; };
         struct ConsumerName: Column<5, NScheme::NTypeIds::Utf8> {};
         struct SchemaChanges: Column<6, NScheme::NTypeIds::Bool> {};
+        // A recovery probe saw this index feed disappear before the base worker reported DROP INDEX.
+        struct MissingIndexStream: Column<7, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
 
         using TKey = TableKey<ReplicationId, TargetId>;
-        using TColumns = TableColumns<ReplicationId, TargetId, Name, State, ConsumerName, SchemaChanges>;
+        using TColumns = TableColumns<ReplicationId, TargetId, Name, State, ConsumerName, SchemaChanges, MissingIndexStream>;
     };
 
     struct TxIds: Table<5> {
@@ -308,6 +316,18 @@ struct TControllerSchema: NIceDb::Schema {
     >;
 
 }; // TControllerSchema
+
+// Persist the cause with the state so a later generic error cannot resume a secret refresh after reboot.
+template <typename... TUpdates>
+void PersistReplicationState(NIceDb::TNiceDb& db, const TReplication& replication, const TUpdates&... updates) {
+    using TRow = TControllerSchema::Replications;
+    db.Table<TRow>().Key(replication.GetId()).Update(
+        NIceDb::TUpdate<TRow::State>(replication.GetState()),
+        NIceDb::TUpdate<TRow::Issue>(replication.GetIssue()),
+        NIceDb::TUpdate<TRow::AuthenticationRecoverySecretRevision>(replication.GetAuthenticationErrorRevision()),
+        NIceDb::TUpdate<TRow::AuthenticationRecoveryTargetId>(replication.GetAuthenticationErrorTargetId()),
+        updates...);
+}
 
 // Fills the reasons of the decoded names from the aligned reasons column; an older row has none.
 TVector<TNotReplicatedObject> MergeNotReplicatedReasons(

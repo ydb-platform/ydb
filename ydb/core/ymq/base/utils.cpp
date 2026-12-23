@@ -6,7 +6,7 @@
 namespace NKikimr::NSQS {
 
 TString ToMessageId(const NPQ::NMLP::TMessageId& messageId, const NPQ::NMLP::TTopicIdentity& topicIdentity) {
-    return TStringBuilder() << "m-" << topicIdentity << "-" << messageId.PartitionId << "-" << messageId.Offset;
+    return topicIdentity.GuidString(messageId.PartitionId, messageId.Offset);
 }
 
 } // namespace NKikimr::NSQS

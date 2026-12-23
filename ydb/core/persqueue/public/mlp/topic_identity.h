@@ -1,5 +1,6 @@
 #pragma once
 
+#include <util/generic/string.h>
 #include <util/stream/fwd.h>
 #include <util/system/types.h>
 
@@ -14,6 +15,8 @@ namespace NKikimr::NPQ::NMLP {
         TTopicIdentity() = default;
 
         static TTopicIdentity FromDirEntry(const NKikimrSchemeOp::TDirEntry& entry);
+
+        TString GuidString(ui32 partitionId, ui64 offset) const;
 
     private:
         TTopicIdentity(ui64 schemeshardId, ui64 pathId)

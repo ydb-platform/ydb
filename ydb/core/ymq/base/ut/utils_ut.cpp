@@ -3,6 +3,7 @@
 #include <ydb/core/ymq/base/utils.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/generic/guid.h>
 
 namespace NKikimr::NSQS {
 
@@ -24,10 +25,20 @@ namespace NKikimr::NSQS {
                 .Offset = 17,
             };
             const TString first = ToMessageId(messageId, TopicIdentity(11, 22));
-            UNIT_ASSERT_VALUES_EQUAL(first, "m-B-16-3-17");
+            TGUID guid;
+            UNIT_ASSERT(GetGuid(first, guid));
+            UNIT_ASSERT_VALUES_EQUAL(guid.AsGuidString(), first);
             UNIT_ASSERT_VALUES_EQUAL(ToMessageId(messageId, TopicIdentity(11, 22)), first);
             UNIT_ASSERT_VALUES_UNEQUAL(ToMessageId(messageId, TopicIdentity(11, 99)), first);
             UNIT_ASSERT_VALUES_UNEQUAL(ToMessageId(messageId, TopicIdentity(77, 22)), first);
+            UNIT_ASSERT_VALUES_UNEQUAL(ToMessageId(NPQ::NMLP::TMessageId{
+                .PartitionId = 4,
+                .Offset = 17,
+            }, TopicIdentity(11, 22)), first);
+            UNIT_ASSERT_VALUES_UNEQUAL(ToMessageId(NPQ::NMLP::TMessageId{
+                .PartitionId = 3,
+                .Offset = 18,
+            }, TopicIdentity(11, 22)), first);
         }
     } // Y_UNIT_TEST_SUITE(ToMessageIdTest)
 

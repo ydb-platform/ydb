@@ -1413,37 +1413,49 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
     }
 
     Y_UNIT_TEST(RepeatedKeysSkipUnmatchableLookups) {
-        TKikimrRunner kikimr(StreamLookupSettings(/*streamLookup=*/true));
+        auto settings = StreamLookupSettings(/*streamLookup=*/true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(true);
+        TKikimrRunner kikimr(settings);
         auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
         AssertSuccessResult(session.ExecuteSchemeQuery(R"(
-            CREATE TABLE probes (id Uint32 NOT NULL, x Int32, y Int32, z Int32, PRIMARY KEY (id));
-            CREATE TABLE tenants (tenant Int32, seq Int32, PRIMARY KEY (tenant, seq));
+            CREATE TABLE probes (id Uint32 NOT NULL, x Int32, y Int32, z Int32, a Int64, b Uint64, PRIMARY KEY (id));
+            CREATE TABLE tenants (tenant Int32, bucket Int32, seq Int32, tag Int32, PRIMARY KEY (tenant, bucket, seq));
         )").GetValueSync());
         AssertSuccessResult(session.ExecuteDataQuery(R"(
-            REPLACE INTO probes (id, x, y, z) VALUES
-                (1u, 1, 1, 1), (2u, 2, 2, 3), (3u, 3, 2, 2), (4u, 2, NULL, 2);
-            REPLACE INTO tenants (tenant, seq) VALUES (1, 10), (1, 11), (2, 20), (3, 30);
+            REPLACE INTO probes (id, x, y, z, a, b) VALUES
+                (1u, 1, 1, 1, 1l, 1ul), (2u, 2, 2, 3, 2l, 3ul), (3u, 3, 2, 2, 3l, 2ul), (4u, 2, NULL, 2, 2l, NULL);
+            REPLACE INTO tenants (tenant, bucket, seq, tag) VALUES
+                (1, 1, 10, 1), (1, 1, 11, 1), (2, 2, 20, 2), (3, 2, 30, 3);
         )", TTxControl::BeginTx().CommitTx()).GetValueSync());
 
         auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
-        const auto check = [&](TStringBuf joinKind, const TString& expected) {
-            const TString query = TStringBuilder() << "SELECT l.id FROM probes AS l " << joinKind << " tenants AS r "
-                << "ON l.x = r.tenant AND l.y = r.tenant AND l.z = r.tenant ORDER BY l.id";
+        const auto check = [&](TStringBuf join, const TString& expected, ui64 reads) {
+            const TString query = TStringBuilder() << "SELECT l.id FROM probes AS l " << join << " ORDER BY l.id";
             const auto result = querySession.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
                 NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).ExtractValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), query);
-            // Only tenant 1 is probed. Every possible probe for a disagreeing row also exists in the table.
-            AssertTableStats(result, "/Root/tenants", {.ExpectedReads = 2});
+            AssertTableStats(result, "/Root/tenants", {.ExpectedReads = reads});
         };
-        check("LEFT JOIN", "[[1u];[1u];[2u];[3u];[4u]]");
-        check("LEFT ONLY JOIN", "[[2u];[3u];[4u]]");
+        // Every possible probe for a disagreeing row exists. Only tenant 1 should be read.
+        const TString leftRows = "[[1u];[1u];[2u];[3u];[4u]]";
+        check("LEFT JOIN tenants AS r ON l.x = r.tenant AND l.y = r.tenant AND l.z = r.tenant", leftRows, 2);
+        check("LEFT ONLY JOIN tenants AS r ON l.x = r.tenant AND l.y = r.tenant AND l.z = r.tenant", "[[2u];[3u];[4u]]", 2);
+        check("LEFT JOIN tenants AS r ON l.a = r.tenant AND l.b = r.tenant", leftRows, 2);
+        // The second component can suppress a probe even when the first one agrees.
+        check("LEFT ONLY JOIN tenants AS r ON l.x = r.tenant AND l.a = r.tenant AND l.y = r.bucket AND l.z = r.bucket",
+              "[[2u];[4u]]", 3);
+        // Neither row with bucket 2 satisfies both equalities on the fixed prefix.
+        check("LEFT JOIN (SELECT * FROM tenants WHERE tenant = 2) AS r "
+              "ON l.x = r.tenant AND l.y = r.tenant AND l.z = r.bucket", "[[1u];[2u];[3u];[4u]]", 0);
+        // Only probes 1 and 3 agree on the non-key column. The fetched tag still has to match.
+        check("LEFT ONLY JOIN tenants AS r ON l.x = r.tenant AND l.y = r.tag AND l.z = r.tag", "[[2u];[3u];[4u]]", 3);
     }
 
     // A lookup key of another type than its key column is cast to the column type when the cast keeps equality: an
     // integer to another integer, Utf8 to String. A value out of the range of the column must find no row, as a hash join
     // finds none. Other types fall back to a map join since a shuffle by different key types could lose matches.
-    // Below level 4 a repeated integer lookup key can use a checked cast when none of its equalities has an exact type.
+    // Below level 4 only joins with repeated key columns can use checked casts.
     Y_UNIT_TEST_TWIN(LookupJoinKeyTypes, CostBased) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
@@ -1465,6 +1477,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
                 other64 Int64 NOT NULL,
                 kd  Double,
                 ks  Utf8,
+                ks2 Utf8,
                 PRIMARY KEY (id)
             );
 
@@ -1501,6 +1514,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
                     .AddMember("other64").Int64(id == 9 ? k64 : id)
                     .AddMember("kd").OptionalDouble(id == 1 ? 2.5 : id * 2.0)
                     .AddMember("ks").OptionalUtf8(ToString(id * 2))
+                    .AddMember("ks2").OptionalUtf8(ToString(id))
                     .EndStruct();
             }
             rows.EndList();
@@ -1545,17 +1559,23 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             {"Int64 to Int32, left join", "l.k64 = r.id", "r32", "LEFT JOIN", castPlan,
              R"([[0;[100]];[1;[102]];[2;[104]];[3;[106]];[4;[108]];[5;#];[6;#];[7;#];[8;#];[9;#]])"},
             {"Utf8 to String", "l.ks = r.id", "rs", "JOIN", castPlan, matched},
+            {"repeated Utf8 to String", "l.ks = r.id AND l.ks2 = r.id", "rs", "JOIN", EPlan::CastLookup, R"([[0;[100]]])"},
             {"Double to Int64", "l.kd = r.id", "r64", "JOIN", EPlan::Broadcast, R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
             {"exact key second", "l.k32 = r.id AND l.k64 = r.id", "r64", "JOIN", EPlan::Lookup, matched},
             {"exact key first", "l.k64 = r.id AND l.k32 = r.id", "r64", "JOIN", EPlan::Lookup, matched},
-            {"residual rejects a hit", "l.k32 = r.id AND l.id = r.id", "r32", "LEFT JOIN", EPlan::Lookup,
+            {"second equality rejects a hit", "l.k32 = r.id AND l.id = r.id", "r32", "LEFT JOIN", EPlan::Lookup,
              R"([[0;[100]];[1;#];[2;#];[3;#];[4;#];[5;#];[6;#];[7;#];[8;#];[9;#]])"},
             {"no exact key", "l.id = r.id AND l.k64 = r.id", "r32", "JOIN", EPlan::CastLookup, R"([[0;[100]]])"},
             {"repeated keys agree out of Int32 range", "l.other64 = r.id AND l.k64 = r.id", "r32", "LEFT JOIN", EPlan::CastLookup,
              R"([[0;[100]];[1;#];[2;#];[3;#];[4;#];[5;#];[6;#];[7;#];[8;#];[9;#]])"},
-            {"repeated key with Double", "l.kd = r.id AND l.k64 = r.id", "r32", "JOIN", EPlan::Broadcast,
+            {"compare Double with checked probe", "l.kd = r.id AND l.k64 = r.id", "r32", "JOIN", EPlan::CastLookup,
+             R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
+            {"compare Double with exact probe", "l.kd = r.id AND l.k32 = r.id", "r32", "JOIN", EPlan::Lookup,
+             R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
+            {"Int64 not exactly representable in Double", "l.kd = r.id AND l.k64 = r.id", "r64", "JOIN", EPlan::Broadcast,
              R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
             {"unrelated residual", "l.k64 = r.id AND l.k32 = r.v", "r64", "JOIN", CostBased ? EPlan::Lookup : EPlan::Broadcast, "[]"},
+            {"repeated probe and mixed residual", "l.k64 = r.id AND l.other64 = r.id AND l.k32 = r.v", "r64", "JOIN", EPlan::Lookup, "[]"},
         };
 
         auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();

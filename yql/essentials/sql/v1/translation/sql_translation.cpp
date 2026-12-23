@@ -5220,7 +5220,7 @@ TNodePtr TSqlTranslation::YqlSelectOrLegacy(
         }
     }
 
-    if (mode == EYqlSelect::Disable) {
+    if (mode == EYqlSelect::Disable || Ctx_.DisableYqlSelectForTests) {
         return legacy();
     }
 

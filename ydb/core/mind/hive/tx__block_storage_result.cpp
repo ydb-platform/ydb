@@ -10,6 +10,7 @@ class TTxBlockStorageResult : public TTransactionBase<THive> {
     TEvTabletBase::TEvBlockBlobStorageResult::TPtr Result;
     TTabletId TabletId;
     TSideEffects SideEffects;
+    THive::TRemovedHistoryGroups RemovedGroups;
 public:
     TTxBlockStorageResult(TEvTabletBase::TEvBlockBlobStorageResult::TPtr& ev, THive* hive)
         : TBase(hive)
@@ -84,6 +85,7 @@ public:
                 struct THistoryEntry {
                     ui32 Channel;
                     ui32 Generation;
+                    TStorageGroupId Group;
                 };
                 TVector<THistoryEntry> entries;
                 auto rowset = db.Table<Schema::TabletChannelGen>().Range(tablet->Id).Select();
@@ -101,6 +103,7 @@ public:
                             .Channel = static_cast<ui32>(
                                 rowset.GetValue<Schema::TabletChannelGen::Channel>()),
                             .Generation = generation,
+                            .Group = static_cast<TStorageGroupId>(rowset.GetValue<Schema::TabletChannelGen::Group>()),
                         });
                     }
                     if (!rowset.Next()) {
@@ -119,7 +122,10 @@ public:
                     db.Table<Schema::TabletChannelGen>().Key(
                         tablet->Id, entry.Channel, entry.Generation).Delete();
                     if (entry.Channel < tablet->TabletStorageInfo->Channels.size()) {
-                        auto& history = tablet->TabletStorageInfo->Channels[entry.Channel].History;
+                        auto& channel = tablet->TabletStorageInfo->Channels[entry.Channel];
+                        auto& pool = Self->GetStoragePool(tablet->GetChannelStoragePoolName(channel));
+                        pool.BeginHistoryRemoval({tablet->Id, entry.Channel, entry.Generation}, entry.Group, RemovedGroups[pool.Name]);
+                        auto& history = channel.History;
                         auto& histogram =
                             Self->TabletCounters->Percentile()[NHive::COUNTER_TABLET_CHANNEL_HISTORY_SIZE];
                         if (!history.empty()) {
@@ -183,6 +189,7 @@ public:
             {"logPrefix", GetLogPrefix()},
             {"tabletId", TabletId},
             {"replyStatus", NKikimrProto::EReplyStatus_Name(msg->Status)});
+        Self->CompleteHistoryRemovals(RemovedGroups, SideEffects);
         SideEffects.Complete(ctx, Self->Requests);
     }
 };

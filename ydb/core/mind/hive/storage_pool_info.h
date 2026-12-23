@@ -84,6 +84,13 @@ struct TStoragePoolInfo {
     // including when a new shrink starts between Execute and Complete.
     THashMap<TStorageGroupId, size_t> PendingHistoryRemovals;
 
+    void BeginHistoryRemoval(const THistoryEntry& entry, TStorageGroupId group, THashSet<TStorageGroupId>& removedGroups) {
+        RemainingHistory.erase(entry);
+        if (removedGroups.insert(group).second) {
+            ++PendingHistoryRemovals[group];
+        }
+    }
+
     bool FinishHistoryRemoval(TStorageGroupId group) {
         auto it = PendingHistoryRemovals.find(group);
         Y_ABORT_UNLESS(it != PendingHistoryRemovals.end());

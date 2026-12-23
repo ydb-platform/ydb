@@ -5635,10 +5635,7 @@ void THive::RemoveTabletChannelHistory(TLeaderTabletInfo& tablet, NIceDb::TNiceD
         auto& pool = GetStoragePool(tablet.GetChannelStoragePoolName(channelInfo));
         for (const TTabletChannelInfo::THistoryEntry& historyInfo : channelInfo.History) {
             const TStoragePoolInfo::THistoryEntry entry{tablet.Id, channelInfo.Channel, historyInfo.FromGeneration};
-            pool.RemainingHistory.erase(entry);
-            if (removed[pool.Name].insert(historyInfo.GroupID).second) {
-                ++pool.PendingHistoryRemovals[historyInfo.GroupID];
-            }
+            pool.BeginHistoryRemoval(entry, historyInfo.GroupID, removed[pool.Name]);
             db.Table<Schema::TabletChannelGen>().Key(tablet.Id, channelInfo.Channel, historyInfo.FromGeneration).Delete();
         }
         db.Table<Schema::TabletChannel>().Key(tablet.Id, channelInfo.Channel).Delete();

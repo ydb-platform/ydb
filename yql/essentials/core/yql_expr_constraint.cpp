@@ -28,7 +28,7 @@ namespace {
 bool NeedMultiConstraintInferenceFix(const TTypeAnnotationContext* types) {
     YQL_ENSURE(types);
     static const char Flag[] = "FixMultiConstraintInference";
-    return IsOptimizerEnabled<Flag>(*types) || !IsOptimizerDisabled<Flag>(*types);
+    return IsOptimizerEnabled<Flag>(*types) && !IsOptimizerDisabled<Flag>(*types);
 }
 
 TConstraintNode::TListType GetRecurringStateConstraints(const TExprNode& initialState) {

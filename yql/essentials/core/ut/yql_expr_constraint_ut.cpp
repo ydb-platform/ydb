@@ -5114,7 +5114,7 @@ Y_UNIT_TEST(MultiWithEmptyAndUnknownLambdaMulti) {
         for (const TStringBuf flag : {"", "FixMultiConstraintInference", "DisableFixMultiConstraintInference"}) {
             TExprContext exprCtx;
             const auto exprRoot = ParseAndAnnotate(s, exprCtx, {.OptimizerFlag = flag});
-            const bool fixMultiInference = flag != "DisableFixMultiConstraintInference";
+            const bool fixMultiInference = flag == "FixMultiConstraintInference";
             CheckConstraint<TEmptyConstraintNode>(exprRoot, "Take", "Empty");
             CheckConstraint<TMultiConstraintNode>(exprRoot, "Mux", "Multi(1:{})");
             // The constant field prevents MakeCommon from inferring Multi in either mode.

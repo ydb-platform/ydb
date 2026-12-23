@@ -177,6 +177,30 @@ public:
     }
 };
 
+class TToolsSchemeExecute final : public TClientCommandSchemaExec {
+public:
+    explicit TToolsSchemeExecute(TClientCommandRootKikimrBase& root)
+        : Root(root)
+    {}
+
+    void Config(TConfig& config) override {
+        TClientCommandSchemaExec::Config(config);
+        Root.AddConnectionOptions(config);
+    }
+
+    void Parse(TConfig& config) override {
+        TClientCommandSchemaExec::Parse(config);
+        Root.ParseConnection(config);
+    }
+
+private:
+    TClientCommandRootKikimrBase& Root;
+};
+
+std::unique_ptr<TClientCommand> CreateToolsSchemeExecute(TClientCommandRootKikimrBase& root) {
+    return std::make_unique<TToolsSchemeExecute>(root);
+}
+
 class TClientCommandSchemaDescribe : public TClientCommand {
 public:
     TClientCommandSchemaDescribe()

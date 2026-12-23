@@ -97,6 +97,8 @@ std::vector<TReassignOperation> TTxReassignTablets::SelectOperations() const {
             operations.emplace_back(tablet->Id, TabletChannels, ForcedGroupIds, Async);
         } else {
             operations.emplace_back(tablet->Id, channels, forcedGroupIds, Async);
+            operations.back().SourceGroupId = GroupId;
+            operations.back().SourceStoragePool = StoragePool;
         }
     };
 

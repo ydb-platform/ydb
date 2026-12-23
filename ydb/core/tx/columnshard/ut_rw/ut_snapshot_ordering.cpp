@@ -5,6 +5,7 @@
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/data_accessor/cache_policy/policy.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
+#include <ydb/core/tx/columnshard/engines/portions/compacted.h>
 #include <ydb/core/tx/columnshard/engines/reader/actor/actor.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/operations/events.h>
@@ -66,7 +67,7 @@ public:
                 return false;
             }
             const auto& controller = Tablet().GetProgressTxController();
-            return controller.GetFirstPendingSnapshot() && !controller.GetNextTxToExecute();
+            return controller.HasPendingTx() && !controller.GetNextTxToExecute();
         });
     }
 
@@ -172,13 +173,12 @@ public:
         return step;
     }
 
-    TPlanStep StartDistributedCommitWithSchemaChange(ui64 minStep = 0) {
+    TPlanStep StartDistributedCommitWithSchemaChange(ui64 minStep = 0, ui64 schemaTxId = SchemaTxId) {
         const auto commit = ProposeDistributedCommit();
         const auto create = ProposeSchemaTx(
-            Runtime, Sender, TTestSchema::CreateTableTxBody(TableId + 1, Table.Standalone, Table.Schema, Table.Pk, {}, 1), SchemaTxId);
+            Runtime, Sender, TTestSchema::CreateTableTxBody(TableId + 1, Table.Standalone, Table.Schema, Table.Pk, {}, 1), schemaTxId);
         const TPlanStep step(std::max({ minStep, commit.Val(), create.Val() }));
-        // Adjacent IDs force the NoTx snapshot after the schema change.
-        Plan(step, { TxId, SchemaTxId });
+        Plan(step, { TxId, schemaTxId });
         WaitForLocalVote();
         return step;
     }
@@ -284,7 +284,7 @@ public:
         reader.SetReplyColumnIds(Table.GetColumnIds({ "timestamp" }));
         reader.ReadAll();
         UNIT_ASSERT(reader.IsCorrectlyFinished());
-        UNIT_ASSERT(!Tablet().GetProgressTxController().GetFirstPendingSnapshot());
+        UNIT_ASSERT(!Tablet().GetProgressTxController().HasPendingTx());
 
         publication.Stop().Unblock();
         const auto reply = Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(Sender, Timeout);
@@ -528,16 +528,39 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
             tablet.GetSnapshotOrdering().GetSnapshotForInternalModification(tablet.GetProgressTxController()), NOlap::TSnapshot(step, TxId));
     }
 
-    Y_UNIT_TEST(RestartKeepsCompactionAfterCommittedNoTxWrite) {
+    Y_UNIT_TEST(CompactionSharesPendingSchemaSnapshotAfterRestart) {
         TTestShard shard;
-        const auto step = shard.StartDistributedCommit();
+        using EBackground = NYDBTest::ICSController::EBackground;
+        shard.Controller->DisableBackground(EBackground::Compaction);
+        shard.Controller->DisableBackground(EBackground::Cleanup);
+        shard.SubmitNoTxWrite(1, NEvWrite::EModificationType::Upsert);
+        shard.ExpectNoTxReply(shard.Sender);
+
+        const auto step = shard.StartDistributedCommitWithSchemaChange(0, SecondTxId);
+        const NOlap::TSnapshot writeSnapshot(step, TxId + 1);
+        const NOlap::TSnapshot schemaSnapshot(step, SecondTxId);
         shard.SubmitNoTxWrite(1, NEvWrite::EModificationType::Upsert);
         shard.ExpectNoTxReply(shard.Sender);
         shard.RestartAndWaitForMediator();
 
+        shard.Controller->EnableBackground(EBackground::Compaction);
+        ForwardToTablet(shard.Runtime, shard.Tablet().TabletID(), shard.Sender, new TEvDataShard::TEvCompactTable(1, TableId));
         const auto& tablet = shard.Tablet();
-        UNIT_ASSERT_VALUES_EQUAL(
-            tablet.GetSnapshotOrdering().GetSnapshotForInternalModification(tablet.GetProgressTxController()), NOlap::TSnapshot(step, TxId + 2));
+        const auto pathId = *tablet.GetTablesManager().ResolveInternalPathId(TSchemeShardLocalPathId::FromRawValue(TableId), false);
+        const auto& portions = tablet.GetIndexAs<NOlap::TColumnEngineForLogs>().GetGranuleVerified(pathId).GetPortions();
+        shard.Runtime.WaitFor("compaction installed the replacement portion", [&] {
+            return portions.size() == 3;
+        }, Timeout);
+
+        for (const auto& [_, portion] : portions) {
+            if (const auto* compacted = dynamic_cast<const NOlap::TCompactedPortionInfo*>(portion.get())) {
+                UNIT_ASSERT_VALUES_EQUAL(compacted->GetAppeared(), schemaSnapshot);
+                UNIT_ASSERT_VALUES_EQUAL(portion->RecordSnapshotMax(), writeSnapshot);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(portion->GetRemoveSnapshotVerified(), schemaSnapshot);
+                UNIT_ASSERT(!portion->IsAborted());
+            }
+        }
     }
 
     Y_UNIT_TEST(QueuedNoTxCommitSurvivesRestart) {
@@ -589,12 +612,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
 
     Y_UNIT_TEST(LaterSchemaChangeDoesNotBlockFullRowWrite) {
         TTestShard shard;
-        const auto commit = shard.ProposeDistributedCommit();
-        const auto create = ProposeSchemaTx(shard.Runtime, shard.Sender,
-            TTestSchema::CreateTableTxBody(TableId + 1, shard.Table.Standalone, shard.Table.Schema, shard.Table.Pk, {}, 1), SecondTxId);
-        const TPlanStep step(std::max(commit.Val(), create.Val()));
-        shard.Plan(step, { TxId, SecondTxId });
-        shard.WaitForLocalVote();
+        const auto step = shard.StartDistributedCommitWithSchemaChange(0, SecondTxId);
 
         shard.SubmitNoTxWrite(1, NEvWrite::EModificationType::Upsert);
         shard.ExpectNoTxReply(shard.Sender);
@@ -1165,7 +1183,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         shard.Runtime.WaitFor("last plan executed, completion blocked", [&] {
             return !commits.empty();
         }, Timeout);
-        UNIT_ASSERT(controller.GetFirstPendingSnapshot());
+        UNIT_ASSERT(controller.HasPendingTx());
         UNIT_ASSERT(!controller.GetNextTxToExecute());
         UNIT_ASSERT_VALUES_EQUAL(ordering.GetSnapshotForInternalModification(controller), NOlap::TSnapshot(step, TxId + 2));
         commits.Stop().Unblock();

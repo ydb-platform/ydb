@@ -56,10 +56,10 @@ void TPartition::HandleMonitoring(TEvPQ::TEvMonRequest::TPtr& ev, const TActorCo
                         PROPERTY("State", NKikimrPQ::ETopicPartitionStatus_Name(PartitionConfig->GetStatus()));
                         PROPERTY("Disk", (DiskIsFull ? "Full" : "Normal"));
                         PROPERTY("Quota", (WaitingForSubDomainQuota() ? "Out of space" : "Normal"));
-                        if (SubDomainStorageSpaceKnown) {
+                        if (!LegacySubDomainClear && SubDomainStorageSpaceKnown) {
                             PROPERTY("Database disk quota exceeded", SubDomainDiskQuotaExceeded);
                             PROPERTY("Database storage space exhausted", SubDomainStorageSpaceExhausted);
-                        } else if (SubDomainDiskQuotaExceeded) {
+                        } else if (IsSubDomainOutOfSpace()) {
                             PROPERTY("Database out of space", true);
                         }
                     }

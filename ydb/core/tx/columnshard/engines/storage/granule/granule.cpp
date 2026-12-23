@@ -342,7 +342,7 @@ void TGranuleMeta::CommitPortionOnExecute(
     NTabletFlatExecutor::TTransactionContext& txc, const TInsertWriteId insertWriteId, const TSnapshot& snapshot) const {
     auto it = InsertedPortions.find(insertWriteId);
     YDB_LOG_VERIFY(it != InsertedPortions.end());
-    it->second->SetCommitSnapshot(snapshot);
+    it->second->Commit(snapshot);
     TDbWrapper wrapper(txc.DB, nullptr);
     it->second->CommitToDatabase(wrapper);
     DataStats->CommitInsertedPortionOnExecute(*it->second);
@@ -359,7 +359,7 @@ void TGranuleMeta::CommitImmediateOnExecute(
     auto writtenPortion = std::static_pointer_cast<TWrittenPortionInfo>(portionImpl);
 
     YDB_LOG_VERIFY(!InsertedPortions.contains(writtenPortion->GetInsertWriteId()));
-    writtenPortion->SetCommitSnapshot(snapshot);
+    writtenPortion->Commit(snapshot);
     TDbWrapper wrapper(txc.DB, nullptr);
     portion.SaveToDatabase(wrapper, FirstPKColumnId, false);
     DataStats->AddPortionOnExecute(*writtenPortion);

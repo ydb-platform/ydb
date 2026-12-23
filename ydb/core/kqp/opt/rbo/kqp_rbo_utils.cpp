@@ -32,6 +32,17 @@ bool IsCostBasedLookupJoinSelectionEnabled(const NOpt::TKqpOptimizeContext& kqpC
     return config.CostBasedOptimizationLevel.Get().GetOrElse(config.GetDefaultCostBasedOptimizationLevel()) >= 4;
 }
 
+void AddConstantJoinKeys(TOpJoin& join, bool match, TRBOContext& ctx, TPlanProps& props) {
+    const auto leftKey = props.InfoUnitRegistry.AddGenerated("left_join_key");
+    const auto rightKey = props.InfoUnitRegistry.AddGenerated("right_join_key");
+    TMapIUs leftColumns, rightColumns;
+    leftColumns.Add(leftKey, MakeConstant("Uint64", "0", join.Pos, &ctx.ExprCtx));
+    rightColumns.Add(rightKey, MakeConstant("Uint64", match ? "0" : "1", join.Pos, &ctx.ExprCtx));
+    join.SetLeftInput(MakeIntrusive<TOpMap>(join.GetLeftInput(), join.Pos, std::move(leftColumns)));
+    join.SetRightInput(MakeIntrusive<TOpMap>(join.GetRightInput(), join.Pos, std::move(rightColumns)));
+    join.JoinKeys.Add(leftKey, rightKey);
+}
+
 bool JoinOutputsLeft(const TString& joinKind) {
     return joinKind != "RightOnly" && joinKind != "RightSemi";
 }

@@ -20,6 +20,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.SharedCopy
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.SharedCopyOverwrittenBeforeIndexUpdate
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.TrashNotEmptyDuringCheckTrash
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.ValueChainChangeNeedsAnotherPass
+ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.RecommissionDrainsAndReopens
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot unittest.[*/*] chunk
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot unittest.sole chunk
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeAddPile.RemoveUnprovisionedBackupAfterBootstrap
@@ -246,6 +247,7 @@ ydb/tests/functional/tpc/large test_tpch_spilling.py.TestTpchSpillingS10.test_tp
 ydb/tests/functional/tpc/large test_tpch_spilling.py.TestTpchSpillingS10.test_tpch[8]
 ydb/tests/functional/tpc/large test_tpch_spilling.py.TestTpchSpillingS10.test_tpch[9]
 ydb/tests/functional/tpc/medium py3test.[test_clickbench.py] chunk
+ydb/tests/functional/ydb_cli test_ydb_scheme.py.TestSchemeDescribe.test_describe_replication_topology
 ydb/tests/functional/ydb_cli test_ydb_topic.py.TestTopicArchive.test_export_resumes_from_committed_offset
 ydb/tests/stability/nemesis/ut test_local_process.py.test_suspend_and_restore_same_process
 ydb/tests/stress/reconfig_state_storage_workload/tests/large py3test.[test_board_workload.py] chunk

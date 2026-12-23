@@ -570,6 +570,14 @@ Y_UNIT_TEST_SUITE(TestFormatHandler) {
         }
     }
 
+    Y_UNIT_TEST_F(ProjectionBatchSplitsAtOffsetRewind, TProjectionIsolationFixture) {
+        MakeHandler(false);
+        auto client = AddClient("[DataType; Int32]", {}, 100);
+        Handler->ParseRecords({ GetRecord(100, R"({"v":1})"), GetRecord(42, R"({"v":2147483648})") });
+        CheckData(client, { 100 }, TBatch{ IntRow(1, true) });
+        UNIT_ASSERT_VALUES_EQUAL(client->Next, 101);
+    }
+
     Y_UNIT_TEST_F(ProjectionFailuresRespectClientOffsets, TProjectionIsolationFixture) {
         for (bool skip : { false, true }) {
             MakeHandler(skip);

@@ -98,12 +98,7 @@ struct TJsonParserBuffer: public TNonCopyable {
         Y_ENSURE(!Finished, "Cannot add messages into finished buffer");
 
         const auto offset = record.Id.Offset;
-        if (Y_UNLIKELY(Offsets && Offsets.back() > offset)) {
-            YDB_LOG_WARN("Got message with offset which is less than previous offset",
-                {"logPrefix", LogPrefix},
-                {"offset", offset},
-                {"offsetsBack", Offsets.back()});
-        }
+        Y_ENSURE(Offsets.empty() || Offsets.back() <= offset, "JSON batch offsets must be nondecreasing");
 
         if (!record.Data) {
             ythrow TMessageStreamException(EMessageStreamStatus::Unsupported) << "PQ parser does not support null message payloads";
@@ -142,7 +137,6 @@ struct TJsonParserBuffer: public TNonCopyable {
 private:
     NKikimr::NMiniKQL::TScopedAlloc& Alloc;
     TParserString Values = {};
-    const TString LogPrefix = "TJsonParser: Buffer: ";
 };
 
 class TColumnParser: public TMoveOnly {
@@ -1683,10 +1677,16 @@ public:
 
         Y_ENSURE(!Buffer.Finished, "Cannot parse messages with finished buffer");
         for (auto record = records.begin(); record != records.end();) {
+            // Topic restarts normally flush the parser. Also split at a rewind
+            // here so offset-based client selection always sees a sorted batch.
+            if (Buffer.IsReady() && Buffer.Offsets.back() > record->Id.Offset) {
+                ParseBuffer();
+            }
             with_lock(Alloc) {
                 do {
                     Buffer.AddRecord(*record++);
-                } while (record != records.end() && Buffer.NumberValues < MaxNumberRows && Buffer.GetSize() < Config.BatchSize);
+                } while (record != records.end() && Buffer.NumberValues < MaxNumberRows && Buffer.GetSize() < Config.BatchSize &&
+                         Buffer.Offsets.back() <= record->Id.Offset);
             }
             if (Buffer.IsReady() && (Buffer.NumberValues >= MaxNumberRows || Buffer.GetSize() >= Config.BatchSize)) {
                 ParseBuffer();

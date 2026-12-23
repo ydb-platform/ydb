@@ -552,6 +552,19 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         }
     }
 
+    Y_UNIT_TEST_F(RejectUnknownDirectoryMetadataBeforeImport, TImportFixture) {
+        PutS3Object("/" + TEST_BUCKET + "/archive/empty/metadata.json", R"({"object_type":"directorz"})");
+        PutS3TableExport("archive/orders");
+        Service<TImportImpl>().ExpectNoImportCall();
+        ExpectFail();
+        TString error;
+        RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "import", "s3",
+            "--bucket", TEST_BUCKET, "--s3-endpoint", GetS3Endpoint(), "--scheme", "http",
+            "--access-key", "test-key", "--secret-key", "test-access-key", "--use-virtual-addressing", "false",
+            "--item", "src=archive,dst=/test_database/restored"}, {}, {}, &error);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Unsupported backup object type in archive/empty/metadata.json");
+    }
+
     Y_UNIT_TEST_F(ImportDirectoryAtBackupRoot, TImportFixture) {
         const TString prefix = "/" + TEST_BUCKET + "/backup/";
         const TString directory = R"({"object_type":"directory"})";

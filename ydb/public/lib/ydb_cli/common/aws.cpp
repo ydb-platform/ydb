@@ -106,7 +106,14 @@ public:
 
     bool IsDirectoryBackup(const TString& metadataKey) override {
         const auto metadata = ReadJson(metadataKey);
-        return metadata.Has("object_type") && metadata["object_type"].GetStringSafe() == "directory";
+        if (!metadata.Has("object_type")) {
+            return false;
+        }
+        const auto& type = metadata["object_type"];
+        if (!type.IsString() || type.GetStringSafe() != "directory") {
+            throw TMisuseException() << "Unsupported backup object type in " << metadataKey;
+        }
+        return true;
     }
 
     bool HasMappedRoot(const TString& mappingKey) override {

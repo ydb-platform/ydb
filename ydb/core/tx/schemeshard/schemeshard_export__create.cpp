@@ -722,15 +722,6 @@ private:
         NBackup::TMetadata metadata;
         metadata.SetVersion(exportInfo.EnableChecksums ? 1 : 0);
         metadata.SetEnablePermissions(exportInfo.EnablePermissions);
-        if (item.SourcePathType == NKikimrSchemeOp::EPathTypeExternalDataSource
-            || item.SourcePathType == NKikimrSchemeOp::EPathTypeExternalTable)
-        {
-            metadata.SetSourceDatabase(databaseRoot);
-        }
-        if (item.SourcePathType == NKikimrSchemeOp::EPathTypeExternalDataSource) {
-            // Neither the SQL object name nor an arbitrary S3 prefix identifies the original directory.
-            metadata.SetExternalDataSourcePath(CanonizePath(item.SourcePathName));
-        }
 
         TMaybe<NBackup::TEncryptionIV> iv;
         if (exportSettings.has_encryption_settings()) {

@@ -32,7 +32,8 @@ bool RewriteCreateQuery(TString& query, std::string_view pattern, const std::str
 
 TString GetBackupRoot(const TString& query);
 TString GetDatabase(const TString& query);
-TVector<TSecretSetting> GetSecretSettings(const TString& query);
+TString GetExternalDataSourceName(const TString& query);
+TVector<TSecretSetting> GetSecretSettings(const TString& query, TStringBuf extraSetting = {});
 
 std::string KeyValueToString(std::string_view key, std::string_view value);
 
@@ -41,12 +42,14 @@ bool IsSchemaSecret(TStringBuf secretName);
 void RewriteSecretSettings(
     TVector<TSecretSetting>& secretSettings,
     const TString& database,
-    const TString& dbRestoreRoot);
+    const TString& dbRestoreRoot,
+    TStringBuf sourceDir = {},
+    TStringBuf destinationDir = {});
 
 bool RewriteQuerySecrets(
     TString& query,
     TVector<TSecretSetting>& secretSettings,
-    NYql::TIssues issues);
+    NYql::TIssues& issues);
 
 bool RewriteQuerySecretsNoCheck(
     TString& query,

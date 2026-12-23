@@ -117,14 +117,15 @@ bool IsColumnTable(const TItem& item) {
     return item.Table && item.Table->store_type() == Ydb::Table::STORE_TYPE_COLUMN;
 }
 
-bool RewriteCreateQuery(
-    TString& query,
-    const TString& dbRestoreRoot,
-    const TString& dbPath,
-    NYql::TIssues& issues)
-{
+bool RewriteCreateQuery(TItem& item, const TString& database, NYql::TIssues& issues) {
     if (const auto* provider = AppData()->SqlBackupProvider) {
-        return provider->RewriteCreateQuery(query, dbRestoreRoot, dbPath, issues);
+        TString sourcePath;
+        if (!provider->RewriteCreateQuery(item.CreationQuery, database, item.DstPathName, sourcePath, issues)) {
+            return false;
+        }
+        // Persist the original reference together with the rewritten SQL for retries after restart.
+        item.Metadata.SetExternalDataSourcePath(sourcePath);
+        return true;
     }
     issues.AddIssue("SQL object import/export is not supported by this SchemeShard build");
     return false;
@@ -1221,9 +1222,9 @@ private:
         modifyScheme = *item.PreparedCreationQuery;
         modifyScheme.SetInternal(true);
 
-        if (modifyScheme.HasCreateExternalTable() || modifyScheme.HasCreateExternalDataSource()) {
+        if (modifyScheme.HasCreateExternalTable()) {
             TString error;
-            if (!importInfo->RewriteExternalObjectPaths(itemIdx, GetDatabase(*Self), modifyScheme, error)) {
+            if (!importInfo->RewriteExternalTableSource(item.Metadata.GetExternalDataSourcePath(), *modifyScheme.MutableCreateExternalTable(), error)) {
                 NIceDb::TNiceDb db(txc.DB);
                 CancelAndPersist(db, importInfo, itemIdx, error, "cannot resolve external object paths");
                 return false;
@@ -2038,7 +2039,7 @@ private:
             const TString source = TStringBuilder() << item.SrcPath;
 
             NYql::TIssues issues;
-            if (!RewriteCreateQuery(item.CreationQuery, database, item.DstPathName, issues)) {
+            if (!RewriteCreateQuery(item, database, issues)) {
                 issues.AddIssue(TStringBuilder() << "path: " << source);
                 return CancelAndPersist(db, importInfo, msg.ItemIdx, issues.ToString(), "invalid creation query");
             }

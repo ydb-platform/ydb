@@ -3,6 +3,7 @@
 
 #include <ydb/public/api/protos/ydb_table.pb.h>
 
+#include <util/generic/vector.h>
 #include <util/string/join.h>
 
 #include <format>
@@ -54,9 +55,14 @@ bool RewriteCreateExternalDataSourceQuery(
     TString& query,
     const TString& dbRestoreRoot,
     const TString& dbPath,
+    TString& sourcePath,
     NYql::TIssues& issues)
 {
-    if (!RewriteQuerySecretsNoCheck(query, dbRestoreRoot, issues)) {
+    sourcePath = GetExternalDataSourceName(query);
+    auto secrets = GetSecretSettings(query, "INITIAL_TOKEN_SECRET_PATH");
+    RewriteSecretSettings(secrets, GetDatabase(query), dbRestoreRoot,
+        TStringBuf(sourcePath).RBefore('/'), TStringBuf(dbPath).RBefore('/'));
+    if (!RewriteQuerySecrets(query, secrets, issues)) {
         return false;
     }
     return RewriteCreateExternalDataSourceQueryNoSecrets(query, dbPath, issues);

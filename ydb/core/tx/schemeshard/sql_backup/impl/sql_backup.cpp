@@ -129,6 +129,8 @@ bool BuildExternalDataSourceScheme(
 
     FillExternalDataSourceDescription(dataSourceDescResult, dataSourceDesc, pathDesc.GetSelf());
     dataSourceDescResult.mutable_properties()->erase("REFERENCES");
+    // Preserve the full path in the DDL. Import replaces it with the requested destination.
+    dataSourceDescResult.mutable_self()->set_name(describeResult.GetPath());
 
     scheme = NYdb::NDump::BuildCreateExternalDataSourceQuery(dataSourceDescResult, database);
 
@@ -184,6 +186,7 @@ bool RewriteSqlQuery(
     TString& query,
     const TString& dbRestoreRoot,
     const TString& dbPath,
+    TString& externalDataSourcePath,
     NYql::TIssues& issues)
 {
     if (IsCreateViewQuery(query)) {
@@ -193,9 +196,9 @@ bool RewriteSqlQuery(
     } else if (IsCreateTransferQuery(query)) {
         return NYdb::NDump::RewriteCreateTransferQuery(query, dbRestoreRoot, dbPath, issues);
     } else if (IsCreateExternalDataSourceQuery(query)) {
-        return NYdb::NDump::RewriteCreateExternalDataSourceQuery(query, dbRestoreRoot, dbPath, issues);
+        return NYdb::NDump::RewriteCreateExternalDataSourceQuery(query, dbRestoreRoot, dbPath, externalDataSourcePath, issues);
     } else if (IsCreateExternalTableQuery(query)) {
-        return NYdb::NDump::RewriteCreateExternalTableQuery(query, dbRestoreRoot, dbPath, issues);
+        return NYdb::NDump::RewriteCreateExternalTableQuery(query, dbRestoreRoot, dbPath, issues, &externalDataSourcePath);
     }
 
     issues.AddIssue(TStringBuilder() << "unsupported create query: " << query);
@@ -232,9 +235,10 @@ public:
         TString& query,
         const TString& dbRestoreRoot,
         const TString& dbPath,
+        TString& externalDataSourcePath,
         NYql::TIssues& issues) const override
     {
-        return RewriteSqlQuery(query, dbRestoreRoot, dbPath, issues);
+        return RewriteSqlQuery(query, dbRestoreRoot, dbPath, externalDataSourcePath, issues);
     }
 };
 

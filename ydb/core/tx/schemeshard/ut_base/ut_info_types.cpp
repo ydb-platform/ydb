@@ -1768,38 +1768,8 @@ ColumnFamilies {
 
     }
 
-    Y_UNIT_TEST(ImportExternalDataSourceSecretPaths) {
-        TImportInfo info(42, "uid", TImportInfo::EKind::S3, Ydb::Import::ImportFromS3Settings{}, TPathId{}, "localhost");
-        auto& item = info.Items.emplace_back("/target/restored/renamed");
-        item.Metadata.SetSourceDatabase("/origin");
-        item.Metadata.SetExternalDataSourcePath("/origin/dir/source");
-
-        NKikimrSchemeOp::TModifyScheme scheme;
-        auto& source = *scheme.MutableCreateExternalDataSource();
-        source.SetLocation("/target/dir/bucket");
-        auto& aws = *source.MutableAuth()->MutableAws();
-        aws.SetAwsAccessKeyIdSecretName("/target/dir/keys/id");
-        aws.SetAwsSecretAccessKeySecretName("/target/dir_shared/key");
-        TString error;
-        UNIT_ASSERT_C(info.RewriteExternalObjectPaths(0, "/target", scheme, error), error);
-        UNIT_ASSERT_VALUES_EQUAL(aws.GetAwsAccessKeyIdSecretName(), "/target/restored/keys/id");
-        UNIT_ASSERT_VALUES_EQUAL(aws.GetAwsSecretAccessKeySecretName(), "/target/dir_shared/key");
-        UNIT_ASSERT_VALUES_EQUAL(source.GetLocation(), "/target/dir/bucket");
-
-        auto& token = *source.MutableAuth()->MutableToken();
-        token.SetTokenSecretName("legacy_name");
-        UNIT_ASSERT_C(info.RewriteExternalObjectPaths(0, "/target", scheme, error), error);
-        UNIT_ASSERT_VALUES_EQUAL(token.GetTokenSecretName(), "legacy_name");
-
-        auto& iam = *source.MutableAuth()->MutableIam();
-        iam.SetInitialTokenSecretName("/origin/dir/token");
-        UNIT_ASSERT_C(info.RewriteExternalObjectPaths(0, "/target", scheme, error), error);
-        UNIT_ASSERT_VALUES_EQUAL(iam.GetInitialTokenSecretName(), "/target/restored/token");
-    }
-
     Y_UNIT_TEST(ImportExternalTableSourcePaths) {
         TImportInfo info(42, "uid", TImportInfo::EKind::S3, Ydb::Import::ImportFromS3Settings{}, TPathId{}, "localhost");
-        info.Items.emplace_back("/target/table");
         auto addSource = [&](const TString& src, const TString& dst) {
             auto& item = info.Items.emplace_back(dst);
             item.Metadata.SetExternalDataSourcePath(src);
@@ -1810,41 +1780,26 @@ ColumnFamilies {
         addSource("/other/dir/source", "/target/other");
         addSource("/origin/duplicate", "/target/a");
         addSource("/origin/duplicate", "/target/b");
+        addSource("legacy", "/target/legacy");
 
-        NKikimrSchemeOp::TModifyScheme scheme;
-        auto& table = *scheme.MutableCreateExternalTable();
-        table.SetDataSourcePath("/target/dir/source");
+        NKikimrSchemeOp::TExternalTableDescription table;
         TString error;
-        info.Items.front().Metadata.SetSourceDatabase("/origin");
-        UNIT_ASSERT_C(info.RewriteExternalObjectPaths(0, "/target", scheme, error), error);
+        table.SetDataSourcePath("/target/dir/source");
+        UNIT_ASSERT_C(info.RewriteExternalTableSource("/origin/dir/source", table, error), error);
         UNIT_ASSERT_VALUES_EQUAL(table.GetDataSourcePath(), "/target/renamed");
 
         table.SetDataSourcePath("/target/shared/source");
-        UNIT_ASSERT_C(info.RewriteExternalObjectPaths(0, "/target", scheme, error), error);
+        UNIT_ASSERT_C(info.RewriteExternalTableSource("/origin/shared/source", table, error), error);
         UNIT_ASSERT_VALUES_EQUAL(table.GetDataSourcePath(), "/target/shared/source");
 
-        table.SetDataSourcePath("/target/duplicate");
-        UNIT_ASSERT(!info.RewriteExternalObjectPaths(0, "/target", scheme, error));
+        table.SetDataSourcePath("/target/legacy");
+        UNIT_ASSERT_C(info.RewriteExternalTableSource("/origin/legacy", table, error), error);
+        table.SetDataSourcePath("/target/original/legacy");
+        UNIT_ASSERT(!info.RewriteExternalTableSource("/origin/original/legacy", table, error));
+        UNIT_ASSERT_STRING_CONTAINS(error, "backup lacks the original source path");
+
+        UNIT_ASSERT(!info.RewriteExternalTableSource("/origin/duplicate", table, error));
         UNIT_ASSERT_STRING_CONTAINS(error, "/origin/duplicate");
-    }
-
-    Y_UNIT_TEST(ImportLegacyExternalTableSourcePaths) {
-        TImportInfo info(42, "uid", TImportInfo::EKind::S3, Ydb::Import::ImportFromS3Settings{}, TPathId{}, "localhost");
-        info.Items.emplace_back("/target/table");
-        auto& source = info.Items.emplace_back("/target/source");
-        source.PreparedCreationQuery.ConstructInPlace();
-        source.PreparedCreationQuery->MutableCreateExternalDataSource();
-
-        NKikimrSchemeOp::TModifyScheme scheme;
-        auto& table = *scheme.MutableCreateExternalTable();
-        table.SetDataSourcePath("/target/source");
-        TString error;
-        UNIT_ASSERT_C(info.RewriteExternalObjectPaths(0, "/target", scheme, error), error);
-        UNIT_ASSERT_VALUES_EQUAL(table.GetDataSourcePath(), "/target/source");
-
-        table.SetDataSourcePath("/target/original/source");
-        UNIT_ASSERT(!info.RewriteExternalObjectPaths(0, "/target", scheme, error));
-        UNIT_ASSERT_STRING_CONTAINS(error, "backup lacks original source paths");
     }
 
     Y_UNIT_TEST(FillItemsFromSchemaMappingTest) {

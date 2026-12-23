@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import heapq
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -236,6 +237,26 @@ class QueryOutcome:
     work_total: int = 0
 
 
+def _elastic_share(budget: int, reserve_pct: float) -> int:
+    if budget <= 0 or reserve_pct <= 0.0:
+        return budget
+    if reserve_pct >= 100.0:
+        return 0
+    return min(budget, int(budget * (100.0 - reserve_pct) / 100.0))
+
+
+def _inflate_for_reserve(demand: int, reserve_pct: float) -> int:
+    if demand <= 0 or reserve_pct <= 0.0:
+        return demand
+    keep_ratio = (100.0 - reserve_pct) / 100.0
+    if keep_ratio <= 0.0:
+        return 1 << 62
+    inflated = max(demand, math.ceil(demand / keep_ratio))
+    while _elastic_share(inflated, reserve_pct) < demand:
+        inflated += 1
+    return inflated
+
+
 def _weighted_max_min(budget: int, weights_and_caps: dict[object, tuple[float, int]]) -> dict[object, int]:
     """Oracle weighted max-min fair-share water-filling across active consumers."""
     alloc: dict[object, int] = {k: 0 for k in weights_and_caps}
@@ -447,7 +468,8 @@ class DiscreteEventSim:
                 # Entitled ceiling for qid's pool when qid wants up to pool_limit.
                 cap = pool_limit
             else:
-                cap = min(pool_limit, sum(a.oracle_demand for a in agents))
+                raw_demand = sum(a.oracle_demand for a in agents)
+                cap = min(pool_limit, _inflate_for_reserve(raw_demand, self.mandatory_reserve_pct))
             pool_specs[pid] = (self.pool_weights.get(pid, 1.0), cap)
 
         pool_shares = _weighted_max_min(named_budget, pool_specs)
@@ -455,7 +477,11 @@ class DiscreteEventSim:
 
         query_specs: dict[object, tuple[float, int]] = {}
         for a in pools_to_agents.get(target_agent.pool, ()):
-            q_cap = my_pool_share if a.qid == qid else min(my_pool_share, a.oracle_demand)
+            q_cap = (
+                my_pool_share
+                if a.qid == qid
+                else min(my_pool_share, _inflate_for_reserve(a.oracle_demand, self.mandatory_reserve_pct))
+            )
             query_specs[a.qid] = (1.0, q_cap)
         return _weighted_max_min(my_pool_share, query_specs).get(qid, 0)
 
@@ -465,7 +491,7 @@ class DiscreteEventSim:
         if agent is None:
             return False
         oracle_share = self.oracle_query_share(qid)
-        elastic_share = int(oracle_share * elastic_pct / 100.0)
+        elastic_share = _elastic_share(oracle_share, 100.0 - elastic_pct)
         if requested_bytes > 0:
             return agent.usage + requested_bytes <= elastic_share
         return agent.usage < elastic_share
@@ -889,17 +915,12 @@ class SemiNobleQuery(BaseQueryAgent):
             self._record_spill(self.chunk_bytes, premature=False)
             return True
 
-        avail = self.sim.client.avail(self.qid)
-        if avail < 0 and self.usage > self.min_mem:
-            self._trigger_spill()
-            return False
-
         if self.usage < self.target_bytes:
             grow = min(self.chunk_bytes, self.target_bytes - self.usage)
             if self.sim.client.mem(self.qid, grow, optional=False):
                 self.usage += grow
-                # Prod TDqMemoryQuota checks avail on growth callback -> YellowZone
-                if self.sim.client.avail(self.qid) < 0:
+                # Prod TDqMemoryQuota updates YellowZone only inside DoRequestExtraMemory.
+                if self.sim.client.avail(self.qid) < 0 and self.usage > self.min_mem:
                     self._trigger_spill()
                 return True
             else:

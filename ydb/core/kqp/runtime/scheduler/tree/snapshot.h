@@ -26,6 +26,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         ui64 MemoryFairShare = 0;
         ui64 MemoryStartShare = 0; // fallback weighted share for cold-starting a query when MemoryFairShare is 0
         ui64 MemoryDemand = 0;
+        ui64 ClosingMemoryDemand = 0;
         ui64 MemoryUsage = 0;
         bool HasActiveMemoryConsumer = false;
 

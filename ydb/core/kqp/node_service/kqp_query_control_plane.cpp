@@ -174,7 +174,9 @@ public:
     }
 
     // the elastic memory is the demand for the compute scheduler, the resource manager has no use for it
-    NRm::TKqpRMAllocateResult AllocateTasks(ui64 executionUnits, ui64 externalMemory, ui64 /* elasticMemory */) override {
+    NRm::TKqpRMAllocateResult AllocateTasks(ui64 executionUnits, ui64 externalMemory, ui64 /* elasticMemory */,
+        NScheduler::TSchedulableMemory* /* initialMemory */ = nullptr) override
+    {
         auto result = Tx->ResourceManager->AllocateResources(*Tx, 0,
             NRm::TKqpResourcesRequest{.ExecutionUnits = executionUnits, .ExternalMemory = externalMemory});
         if (result) {
@@ -293,7 +295,9 @@ public:
         delete MaxAllocationBacktrace.load();
     }
 
-    NRm::TKqpRMAllocateResult AllocateTasks(ui64 executionUnits, ui64 externalMemory, ui64 elasticMemory) override {
+    NRm::TKqpRMAllocateResult AllocateTasks(ui64 executionUnits, ui64 externalMemory, ui64 elasticMemory,
+        NScheduler::TSchedulableMemory* initialMemory = nullptr) override
+    {
         // the execution units first, then the memory
         auto result = Tx->ResourceManager->AllocateResources(*Tx, 0, NRm::TKqpResourcesRequest{.ExecutionUnits = executionUnits});
         if (!result) {
@@ -314,7 +318,7 @@ public:
         ElasticMemory.fetch_add(elasticMemory);
         Allocated(externalMemory);
         if (Memory) {
-            Memory->IncreaseDemand(externalMemory + elasticMemory);
+            Memory->AcquireDemand(externalMemory + elasticMemory, initialMemory);
         }
         Tx->Counters->RmExternalMemory->Add(externalMemory);
         return result;
@@ -581,6 +585,7 @@ struct TMemoryQuotaManager : public NYql::NDq::TGuaranteeQuotaManager {
         const bool granted = TGuaranteeQuotaManager::AllocateQuota(memorySize, isOptional);
         if (granted) {
             if (isOptional) {
+                ClearPendingOptionalExtra();
                 TotalExtraMemory += memorySize;
             }
             Accounting->UpdateTask(Slot, Limit, TotalExtraMemory);
@@ -604,6 +609,8 @@ struct TMemoryQuotaManager : public NYql::NDq::TGuaranteeQuotaManager {
             } else {
                 SetPendingOptionalExtra(extraSize);
             }
+        } else if (granted) {
+            ReducePendingOptionalExtra(extraSize);
         }
         return granted;
     }
@@ -654,14 +661,24 @@ struct TMemoryQuotaManager : public NYql::NDq::TGuaranteeQuotaManager {
 
 private:
     void SetPendingOptionalExtra(ui64 bytes) {
-        if (!SchedulerQuery || !bytes) {
+        if (!SchedulerQuery || !bytes || PendingOptionalExtra == bytes) {
             return;
         }
-        const ui64 next = std::max(PendingOptionalExtra, bytes);
-        if (next != PendingOptionalExtra) {
-            SchedulerQuery->IncreasePendingOptionalDemand(next - PendingOptionalExtra);
-            PendingOptionalExtra = next;
+        if (bytes > PendingOptionalExtra) {
+            SchedulerQuery->IncreasePendingOptionalDemand(bytes - PendingOptionalExtra);
+        } else {
+            SchedulerQuery->DecreasePendingOptionalDemand(PendingOptionalExtra - bytes);
         }
+        PendingOptionalExtra = bytes;
+    }
+
+    void ReducePendingOptionalExtra(ui64 bytes) {
+        if (!SchedulerQuery || !PendingOptionalExtra || !bytes) {
+            return;
+        }
+        const ui64 take = std::min(bytes, PendingOptionalExtra);
+        SchedulerQuery->DecreasePendingOptionalDemand(take);
+        PendingOptionalExtra -= take;
     }
 
     void ClearPendingOptionalExtra() {
@@ -1000,8 +1017,8 @@ public:
 
         // the tasks and the channels start with their part of it; a task returns its part when its compute actor
         // terminates, the rest is returned when the query quota manager dies
-        auto rmResult = QueryQuotaManager->AllocateTasks(tasksCount, externalMemory, elasticMemory);
-        // AllocateTasks has already published actual demand on success; release the startup reservation either way.
+        auto rmResult = QueryQuotaManager->AllocateTasks(tasksCount, externalMemory, elasticMemory, initialMemory.get());
+        // AllocateTasks has transferred actual demand on success; release any remaining startup reservation either way.
         initialMemory.reset();
 
         if (!rmResult) {

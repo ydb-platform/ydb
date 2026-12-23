@@ -647,7 +647,9 @@ NYql::NDqProto::TDqTask* TKqpPlanner::SerializeTaskForExecution(const TTask& tas
 
 // optimizeProtoForLocalExecution - if we want to execute compute actor locally and don't want to serialize & then deserialize proto message
 // instead we just give ptr to proto message and after that we swap/copy it
-std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize, NYql::NDqProto::TDqTask* taskDesc) {
+std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize,
+    NYql::NDqProto::TDqTask* taskDesc, NScheduler::TSchedulableMemory* initialMemory)
+{
     auto& task = TasksGraph.GetTask(taskId);
     if (!taskDesc) {
         taskDesc = SerializeTaskForExecution(task);
@@ -690,7 +692,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
         CaFactory_->MkqlLightProgramMemoryLimit.load(), CaFactory_->MkqlHeavyProgramMemoryLimit.load());
 
     // the task starts with it and returns it when its compute actor terminates
-    auto rmResult = QueryQuotaManager->AllocateTasks(1, initialMemoryLimit, elasticMemory);
+    auto rmResult = QueryQuotaManager->AllocateTasks(1, initialMemoryLimit, elasticMemory, initialMemory);
 
     if (!rmResult) {
         return MakeActorStartFailureError(ExecuterId, rmResult.GetFailReason(), NYql::NDqProto::StatusIds::OVERLOADED);
@@ -797,19 +799,13 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
             lightLimit = CaFactory_->MkqlLightProgramMemoryLimit;
             heavyLimit = CaFactory_->MkqlHeavyProgramMemoryLimit;
         }
-        struct TPreparedLocalTask {
-            ui64 TaskId = 0;
-            NYql::NDqProto::TDqTask* Desc = nullptr;
-            ui64 InitialDemand = 0;
-        };
-        TVector<TPreparedLocalTask> prepared;
+        TVector<std::pair<ui64, NYql::NDqProto::TDqTask*>> prepared;
         prepared.reserve(tasks.size());
         ui64 totalInitialDemand = 0;
         for (ui64 taskId : tasks) {
             auto* desc = SerializeTaskForExecution(TasksGraph.GetTask(taskId));
-            const ui64 demand = lightLimit + EstimateTaskElasticMemory(*desc, lightLimit, lightLimit, heavyLimit);
-            totalInitialDemand += demand;
-            prepared.push_back({.TaskId = taskId, .Desc = desc, .InitialDemand = demand});
+            totalInitialDemand += lightLimit + EstimateTaskElasticMemory(*desc, lightLimit, lightLimit, heavyLimit);
+            prepared.emplace_back(taskId, desc);
         }
 
         NScheduler::TSchedulableMemoryPtr initialMemory;
@@ -817,12 +813,9 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
             initialMemory = std::make_shared<NScheduler::TSchedulableMemory>(Query);
             initialMemory->IncreaseDemand(totalInitialDemand);
         }
-        for (const auto& item : prepared) {
-            if (auto error = ExecuteDataComputeTask(item.TaskId, tasks.size(), item.Desc)) {
+        for (const auto& [taskId, desc] : prepared) {
+            if (auto error = ExecuteDataComputeTask(taskId, tasks.size(), desc, initialMemory.get())) {
                 return error;
-            }
-            if (initialMemory && item.InitialDemand > 0) {
-                initialMemory->DecreaseDemand(item.InitialDemand);
             }
         }
         return nullptr;

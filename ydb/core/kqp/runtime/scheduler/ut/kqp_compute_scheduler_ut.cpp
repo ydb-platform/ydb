@@ -4228,9 +4228,10 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT(m2.TryIncreaseUsage(50, false));
 
         // RAII handoff transfers startup estimate to live TSchedulableMemory demand without double-counting.
-        m2.IncreaseDemand(250);
+        m2.AcquireDemand(250, init2.get());
+        UNIT_ASSERT_VALUES_EQUAL(ui64(q2->MemoryDemand), 300);
         init2.reset();
-        UNIT_ASSERT_VALUES_EQUAL(q2->MemoryDemand.load(), 250);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(q2->MemoryDemand), 250);
         scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'250);
 
@@ -5028,6 +5029,111 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         init1.reset();
         init2.reset();
         mActive.DecreaseDemand(100);
+    }
+
+    Y_UNIT_TEST(AtomicStartupDemandTransferClosingPoolInflationAndIntraQueryTaskRotation) {
+        /*
+            Regressions for external review P2.1, P2.2, P2.3:
+            - P2.1: AcquireDemand transfers published startup demand across batch tasks without a
+              transient 1.5x/2x spike while initialMemory is still alive.
+            - P2.2: Closing queries reserve only their held MemoryUsage without mandatory-reserve
+              inflation, so a pool holding only a closing query at 400 MiB leaves 600 MiB (not 500 MiB)
+              to an active sibling pool under 20% mandatory reserve.
+            - P2.3: TQuery::ResumeTasks rotates across throttled tasks of the same query when multiple
+              CPU slots are released before wakeup events are delivered.
+        */
+        auto scheduler = MakeScheduler(1'000);
+        scheduler->SetTotalCpuLimit(2);
+        scheduler->SetMandatoryMemoryReserve(20.0);
+        scheduler->AddOrUpdatePool("db1", "pA", {});
+        scheduler->AddOrUpdatePool("db1", "pB", {});
+
+        // 1. P2.1: Multi-task batch demand transfer keeps leaf demand flat at 60 during handoff.
+        {
+            auto [qBatch, initBatch] = scheduler->AddOrUpdateQuery("db1", "pA", 1, /* initialMemoryDemand = */ 60);
+            TSchedulableMemory working(qBatch);
+            UNIT_ASSERT_VALUES_EQUAL(ui64(qBatch->MemoryDemand), 60);
+
+            working.AcquireDemand(30, initBatch.get());
+            UNIT_ASSERT_VALUES_EQUAL(ui64(qBatch->MemoryDemand), 60);
+
+            working.AcquireDemand(40, initBatch.get()); // 30 transferred + 10 deficit added
+            UNIT_ASSERT_VALUES_EQUAL(ui64(qBatch->MemoryDemand), 70);
+
+            initBatch.reset();
+            UNIT_ASSERT_VALUES_EQUAL(ui64(qBatch->MemoryDemand), 70);
+            working.DecreaseDemand(70);
+            UNIT_ASSERT(scheduler->RemoveQuery(1));
+        }
+
+        // 2. P2.2: Closing query holding 400 in pA vs active query demanding 1000 in pB (20% reserve).
+        {
+            auto qClosing = scheduler->AddOrUpdateQuery("db1", "pA", 2);
+            auto qPeer = scheduler->AddOrUpdateQuery("db1", "pB", 3);
+            auto mClosing = std::make_unique<TSchedulableMemory>(qClosing);
+            TSchedulableMemory mPeer(qPeer);
+
+            scheduler->UpdateFairShare();
+            UNIT_ASSERT(mClosing->TryIncreaseUsage(400, /* optional = */ false));
+            mPeer.IncreaseDemand(1'000);
+            UNIT_ASSERT(scheduler->RemoveQuery(2));
+            UNIT_ASSERT(qClosing->IsClosing());
+
+            scheduler->UpdateFairShare();
+            const auto pASnap = scheduler->GetSnapshotPool("db1", "pA");
+            const auto pBSnap = scheduler->GetSnapshotPool("db1", "pB");
+            UNIT_ASSERT_VALUES_EQUAL(pASnap->MemoryDemand, 400);
+            UNIT_ASSERT_VALUES_EQUAL(pASnap->MemoryFairShare, 400);
+            UNIT_ASSERT_VALUES_EQUAL(pBSnap->MemoryFairShare, 600);
+            UNIT_ASSERT_VALUES_EQUAL(ui64(qClosing->MemoryFairShare), 400);
+            UNIT_ASSERT_VALUES_EQUAL(ui64(qPeer->MemoryFairShare), 600);
+
+            // Adding an active query in pA wanting 80 inflates only the active 80 (-> 100), so pA gets 400 + 100 = 500.
+            auto qLiveA = scheduler->AddOrUpdateQuery("db1", "pA", 4);
+            TSchedulableMemory mLiveA(qLiveA);
+            mLiveA.IncreaseDemand(80);
+            scheduler->UpdateFairShare();
+            UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pA")->MemoryFairShare, 500);
+            UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pB")->MemoryFairShare, 500);
+            UNIT_ASSERT_VALUES_EQUAL(ui64(qClosing->MemoryFairShare), 400);
+            UNIT_ASSERT_VALUES_EQUAL(ui64(qLiveA->MemoryFairShare), 100);
+            UNIT_ASSERT_VALUES_EQUAL(mLiveA.GetAvailability(), 80);
+
+            mLiveA.DecreaseDemand(80);
+            UNIT_ASSERT(scheduler->RemoveQuery(4));
+            mClosing->DecreaseUsage(400);
+            mClosing.reset();
+            mPeer.DecreaseDemand(1'000);
+            UNIT_ASSERT(scheduler->RemoveQuery(3));
+            scheduler->UpdateFairShare();
+        }
+
+        // 3. P2.3: Intra-query task rotation when two running tasks release CPU before wakeup delivery.
+        {
+            auto qCpu = scheduler->AddOrUpdateQuery("db1", "pA", 5);
+            TSchedulableBase running1({.Query = qCpu, .IsSchedulable = true});
+            TSchedulableBase running2({.Query = qCpu, .IsSchedulable = true});
+            TSchedulableBase waiting1({.Query = qCpu, .IsSchedulable = true});
+            TSchedulableBase waiting2({.Query = qCpu, .IsSchedulable = true});
+            std::vector<ui32> wakeups;
+            waiting1.RegisterForResume([&] { wakeups.push_back(1); });
+            waiting2.RegisterForResume([&] { wakeups.push_back(2); });
+            scheduler->UpdateFairShare();
+
+            const auto now = TMonotonic::Now();
+            UNIT_ASSERT(!running1.TryStartExecution(now));
+            UNIT_ASSERT(!running2.TryStartExecution(now));
+            UNIT_ASSERT(waiting1.TryStartExecution(now));
+            UNIT_ASSERT(waiting2.TryStartExecution(now));
+
+            running1.StopExecution();
+            running2.StopExecution();
+            UNIT_ASSERT_VALUES_EQUAL(wakeups, (std::vector<ui32>{1, 2}));
+
+            waiting1.StopExecution();
+            waiting2.StopExecution();
+            UNIT_ASSERT(scheduler->RemoveQuery(5));
+        }
     }
 
 }

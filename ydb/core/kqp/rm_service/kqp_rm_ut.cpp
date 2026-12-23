@@ -4016,14 +4016,18 @@ void KqpRm::SchedulerTaskQuotaManagerOptional() {
         }
 
         // Per-task refused optional requests sum additively across tasks without being cleared by channel frees
-        // or by a sibling task shrinking.
+        // or by a sibling task shrinking, and startup InitialMemory handoff never double-counts demand.
         {
-            auto poolQuery = scheduler->AddOrUpdateQuery(DATABASE_ID, POOL_ID, 77);
+            auto [poolQuery, initialMem] = scheduler->AddOrUpdateQuery(DATABASE_ID, POOL_ID, 77, /* initialMemoryDemand = */ 200);
             scheduler->UpdateFairShare(); // POOL_MEMORY_LIMIT = 500, elastic = 400
             auto query = CreateQueryQuotaManager(
                 MakeTx(77, rm, POOL_ID, 100, DATABASE_ID),
                 std::make_shared<NScheduler::TSchedulableMemory>(poolQuery));
-            UNIT_ASSERT(query->AllocateTasks(2, 200)); // 2 tasks * 100 initial, 200 elastic headroom left
+            UNIT_ASSERT_VALUES_EQUAL(ui64(poolQuery->MemoryDemand), 200u);
+            UNIT_ASSERT(query->AllocateTasks(2, 200, 0, initialMem.get())); // 2 tasks * 100 initial, 200 elastic headroom left
+            UNIT_ASSERT_VALUES_EQUAL(ui64(poolQuery->MemoryDemand), 200u); // P2.1: no 400 spike before initialMem.reset()
+            initialMem.reset();
+            UNIT_ASSERT_VALUES_EQUAL(ui64(poolQuery->MemoryDemand), 200u);
 
             auto t1 = CreateTaskQuotaManager(query, 1, 100, 16);
             auto t2 = CreateTaskQuotaManager(query, 2, 100, 16);
@@ -4037,23 +4041,41 @@ void KqpRm::SchedulerTaskQuotaManagerOptional() {
             UNIT_ASSERT(!t1->AllocateQuota(128, /* isOptional = */ true));
             UNIT_ASSERT(!t1->AllocateQuota(128, /* isOptional = */ true));
             UNIT_ASSERT(!t2->AllocateQuota(128, /* isOptional = */ true));
-            UNIT_ASSERT_VALUES_EQUAL(poolQuery->PendingOptionalDemand.load(), 256u);
+            UNIT_ASSERT_VALUES_EQUAL(ui64(poolQuery->PendingOptionalDemand), 256u);
 
             // Mandatory channel alloc + excess step drain must NOT wipe out tasks' pending optional demand.
             UNIT_ASSERT(cm->AllocateQuota(128, /* isOptional = */ false)); // usage = 488 <= 500
             cm->FreeQuota(128);
             cm.reset();
-            UNIT_ASSERT_VALUES_EQUAL(poolQuery->PendingOptionalDemand.load(), 256u);
+            UNIT_ASSERT_VALUES_EQUAL(ui64(poolQuery->PendingOptionalDemand), 256u);
             scheduler->UpdateFairShare();
             UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 360u + 256u);
 
             // Task 1 shrinks its optional extra quota -> clears only task 1's 128, keeping task 2's 128 intact.
             t1->FreeQuota(160);
-            UNIT_ASSERT_VALUES_EQUAL(poolQuery->PendingOptionalDemand.load(), 128u);
+            UNIT_ASSERT_VALUES_EQUAL(ui64(poolQuery->PendingOptionalDemand), 128u);
 
             // Now 200 elastic headroom is free again -> task 2 succeeds +128 optional and clears its 128 pending demand.
             UNIT_ASSERT(t2->AllocateQuota(128, /* isOptional = */ true));
-            UNIT_ASSERT_VALUES_EQUAL(poolQuery->PendingOptionalDemand.load(), 0u);
+            UNIT_ASSERT_VALUES_EQUAL(ui64(poolQuery->PendingOptionalDemand), 0u);
+
+            // P2.4: Optional allocation satisfied from prepaid local leftover (< step = 16) clears PendingOptionalDemand.
+            UNIT_ASSERT(t1->AllocateQuota(64, /* isOptional = */ true)); // usage = 392 (8 left before 400 elastic ceiling)
+            t1->FreeQuota(4); // 4 bytes prepaid locally (< 16 step, not returned)
+            UNIT_ASSERT(!t1->AllocateQuota(8, /* isOptional = */ true)); // needs +16 step > 8 left -> refused, pending = 16
+            UNIT_ASSERT_VALUES_EQUAL(ui64(poolQuery->PendingOptionalDemand), 16u);
+            t1->FreeQuota(8); // 12 bytes prepaid locally (< 16 step, FreeExtraQuota not called)
+            UNIT_ASSERT(t1->AllocateQuota(8, /* isOptional = */ true)); // satisfied from prepaid leftover -> clears pending!
+            UNIT_ASSERT_VALUES_EQUAL(ui64(poolQuery->PendingOptionalDemand), 0u);
+
+            // Smaller refused optional probe updates pending demand instead of pinning max, and mandatory extra growth
+            // deducts its granted bytes from pending optional demand without double-counting.
+            UNIT_ASSERT(!t1->AllocateQuota(64, /* isOptional = */ true));
+            UNIT_ASSERT_VALUES_EQUAL(ui64(poolQuery->PendingOptionalDemand), 64u);
+            UNIT_ASSERT(!t1->AllocateQuota(32, /* isOptional = */ true));
+            UNIT_ASSERT_VALUES_EQUAL(ui64(poolQuery->PendingOptionalDemand), 32u);
+            UNIT_ASSERT(t1->AllocateQuota(16, /* isOptional = */ false)); // +16 mandatory extra step -> pending 32 -> 16
+            UNIT_ASSERT_VALUES_EQUAL(ui64(poolQuery->PendingOptionalDemand), 16u);
         }
     }
 

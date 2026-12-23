@@ -63,6 +63,7 @@ void TTreeElement::UpdateCpuBottomUp(ui64 totalCpuLimit, TDuration) {
 
 ui64 TTreeElement::UpdateMemoryBottomUp() {
     MemoryDemand = Min<ui64>(MemoryDemand, GetMemoryLimit());
+    ClosingMemoryDemand = Min<ui64>(ClosingMemoryDemand, MemoryDemand);
     return MemoryDemand;
 }
 
@@ -165,7 +166,10 @@ void DistributeMemoryBudget(const std::vector<TTreeElement*>& children, ui64 bud
     for (auto* child : children) {
         child->MemoryFairShare = 0;
         const ui64 cap = Min(child->GetMemoryLimit(), budget);
-        const ui64 demand = InflateDemandForMandatoryReserve(child->MemoryDemand, reservePercent);
+        const ui64 closingDemand = Min(child->ClosingMemoryDemand, child->MemoryDemand);
+        const ui64 activeDemand = child->MemoryDemand - closingDemand;
+        const ui64 inflatedActive = InflateDemandForMandatoryReserve(activeDemand, reservePercent);
+        const ui64 demand = closingDemand + Min(inflatedActive, Infinity() - closingDemand);
         unsatisfiedDemand.push_back(Min(demand, cap));
     }
     // 1st pass: satisfy declared and live memory demand first.
@@ -397,9 +401,11 @@ void TQuery::UpdateCpuBottomUp(ui64 totalCpuLimit, TDuration period) {
 ui64 TQuery::UpdateMemoryBottomUp() {
     if (IsClosing()) {
         MemoryDemand = MemoryUsage;
+        ClosingMemoryDemand = MemoryUsage;
     } else {
         const ui64 liveMemoryDemand = MemoryUsage + Min(PendingOptionalDemand, Infinity() - MemoryUsage);
         MemoryDemand = Max(MemoryDemand, liveMemoryDemand);
+        ClosingMemoryDemand = 0;
     }
     const ui64 unclampedMemoryDemand = GetMemoryLimit() > 0 ? MemoryDemand : 0;
 
@@ -531,6 +537,7 @@ void TPool::UpdateCpuBottomUp(ui64 totalCpuLimit, TDuration period) {
 
 ui64 TPool::UpdateMemoryBottomUp() {
     ui64 childrenMemoryDemand = 0;
+    ui64 childrenClosingDemand = 0;
     ui64 unclampedMemoryDemand = 0;
     bool hasActiveMemoryChild = false;
     ForEachChild<TTreeElement>([&](TTreeElement* child, size_t) {
@@ -538,10 +545,12 @@ ui64 TPool::UpdateMemoryBottomUp() {
         unclampedMemoryDemand += Min(childUnclampedMemoryDemand, Infinity() - unclampedMemoryDemand);
         if (!dynamic_cast<const TDefaultPool*>(child)) {
             childrenMemoryDemand += Min(child->MemoryDemand, Infinity() - childrenMemoryDemand);
+            childrenClosingDemand += Min(child->ClosingMemoryDemand, Infinity() - childrenClosingDemand);
             hasActiveMemoryChild |= child->HasActiveMemoryConsumer;
         }
     });
     MemoryDemand = childrenMemoryDemand;
+    ClosingMemoryDemand = childrenClosingDemand;
     HasActiveMemoryConsumer = hasActiveMemoryChild && GetMemoryLimit() > 0;
 
     TTreeElement::UpdateMemoryBottomUp();

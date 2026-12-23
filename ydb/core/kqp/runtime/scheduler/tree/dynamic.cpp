@@ -203,15 +203,18 @@ ui32 TQuery::ResumeTasks(ui32 count) {
         return run;
     }
 
-    count = std::min<ui32>(count, SchedulableTasks.size());
+    const size_t limit = SchedulableTasks.size();
+    count = std::min<ui32>(count, limit);
     count = std::min<ui32>(count, CpuThrottle);
 
-    for (auto it = SchedulableTasks.begin(); run < count && it != SchedulableTasks.end();) {
+    auto it = SchedulableTasks.begin();
+    for (size_t visited = 0; run < count && visited < limit && it != SchedulableTasks.end(); ++visited) {
         if (auto task = it->first.lock()) {
-            if (it->second && task->TryResume()) {
+            auto current = it++;
+            if (current->second && task->TryResume()) {
+                SchedulableTasks.splice(SchedulableTasks.end(), SchedulableTasks, current);
                 ++run;
             }
-            ++it;
         } else {
             // Lazy removal is acceptable since the query initially has constant number of tasks.
             it = SchedulableTasks.erase(it);

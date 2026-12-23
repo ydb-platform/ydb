@@ -28,6 +28,9 @@ public:
 
     // Expected memory of this consumer. Multiple consumers can share one leaf.
     void IncreaseDemand(ui64 bytes);
+    // Transfers up to `bytes` of already-published demand from `donor` on the same leaf without
+    // modifying the leaf total, and publishes only the remaining deficit (if any).
+    void AcquireDemand(ui64 bytes, TSchedulableMemory* donor);
     void DecreaseDemand(ui64 bytes);
 
     // Additive unsatisfied optional-demand hooks for multi-task consumers (e.g. per-task TMemoryQuotaManager).

@@ -190,6 +190,25 @@ void TSchedulableMemory::IncreaseDemand(ui64 bytes) {
     MemoryDemand += bytes;
 }
 
+void TSchedulableMemory::AcquireDemand(ui64 bytes, TSchedulableMemory* donor) {
+    if (!bytes) {
+        return;
+    }
+    ui64 transferred = 0;
+    if (donor && donor != this && donor->DemandLeaf == DemandLeaf) {
+        ui64 donorDemand = donor->MemoryDemand;
+        while (donorDemand > 0) {
+            const ui64 take = Min(bytes, donorDemand);
+            if (donor->MemoryDemand.compare_exchange_weak(donorDemand, donorDemand - take)) {
+                transferred = take;
+                MemoryDemand += transferred;
+                break;
+            }
+        }
+    }
+    IncreaseDemand(bytes - transferred);
+}
+
 void TSchedulableMemory::DecreaseDemand(ui64 bytes) {
     if (!bytes) {
         return;

@@ -250,12 +250,12 @@ public:
             const auto qid = num(1);
             const auto bytes = nonNegative(2, "Demand");
             auto& entry = GetMemoryEntry(qid);
-            entry.InitialMemory.reset();
             if (bytes >= entry.Demand) {
-                entry.Memory->IncreaseDemand(bytes - entry.Demand);
+                entry.Memory->AcquireDemand(bytes - entry.Demand, entry.InitialMemory.get());
             } else {
                 entry.Memory->DecreaseDemand(entry.Demand - bytes);
             }
+            entry.InitialMemory.reset();
             entry.Demand = bytes;
             reply << "ok";
         } else if (cmd == "free") {

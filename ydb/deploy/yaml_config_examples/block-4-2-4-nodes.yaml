@@ -1,15 +1,18 @@
-# Each server contributes two failure domains. The cluster tolerates one server failure.
-# Use the same disk scope geometry for the static group and the SSD pool.
+# YDB configuration options and their values
+# are described in documentation: https://ydb.tech/docs/en/reference/configuration/
+
 metadata:
   kind: MainConfig
   cluster: ""
   version: 0
 config:
   yaml_config_enabled: true
-  erasure: block-4-2
-  default_disk_type: SSD
-  self_management_config:
+  erasure: block-4-2 # erasure is the parameter that describes
+                     # the fault tolerance mode of the cluster.
+                     # See docs for more details https://ydb.tech/docs/en/reference/configuration/domains_config#domains-blob
+  self_management_config: # automatic management of static resources (static group, state storage, etc)
     enabled: true
+    # Each server contributes two failure domains. Use the same geometry for the SSD pool.
     geometry:
       realm_level_begin: 10
       realm_level_end: 20
@@ -24,6 +27,7 @@ config:
         realm_level_end: 20
         domain_level_begin: 10
         domain_level_end: 60
+  default_disk_type: SSD # default disk type used for group creation of both kinds
   host_configs: # the list of available host configurations in the cluster.
   - host_config_id: 1
     drive:
@@ -43,9 +47,12 @@ config:
   - host: ydb-node-zone-a-1.local     # storage node DNS name
     host_config_id: 1                 # numeric host configuration template identifier
     location:                         # this parameter describes where host is located.
-      body: 1
-      data_center: 'zone-a'
-      rack: '1'
+      body: 1                         # string representing a host serial number.
+      data_center: 'zone-a'           # string representing the datacenter / availability zone where the host is located.
+                                      # if cluster is deployed using mirror-3-dc fault tolerance mode, all hosts must be distributed
+                                      # across 3 datacenters.
+      rack: '1'                       # string representing a rack identifier where the host is located.
+                                      # This four-node layout tolerates the loss of one server.
   - host: ydb-node-zone-a-2.local
     host_config_id: 1
     location:

@@ -195,10 +195,14 @@ function fixtures(original, count, expired = false) {
   data.decision = { kind: 'BLOCKED', reason: 'Fixture pending observation', blocker: 'NO_VIEW', plan: null, cli_command: null };
   data.decision_text = 'Actions blocked: Fixture pending observation';
   data.failover_action = { label: 'Review failover', available: false, reason: 'No Ready failover plan' };
+  const ageMs = expired ? 630000 : 3000;
+  const ttlMs = 30000;
+  const sampleAt = Date.parse(data.now) - ageMs;
+  const timestamp = ms => new Date(ms).toISOString().replace('.000Z', 'Z');
   data.cards = Array.from({ length: count }, (_, index) => {
     const name = `pile-${String(index + 1).padStart(2, '0')}`;
-    const evidence = { age_ms: expired ? 630000 : 3000, ttl_ms: 30000, expired,
-      expired_for_ms: expired ? 600000 : 0, sample_at: '2026-11-01T06:30:00Z', expires_at: '2026-11-01T06:30:30Z' };
+    const evidence = { age_ms: ageMs, ttl_ms: ttlMs, expired: ageMs >= ttlMs,
+      expired_for_ms: Math.max(0, ageMs - ttlMs), sample_at: timestamp(sampleAt), expires_at: timestamp(sampleAt + ttlMs) };
     const metadata = { verdict: index === 0 ? 'FAILED' : 'HEALTHY', reasons: ['Fixture evidence'],
       fallback_red: false, self_quorum: true, evidence: { ...evidence, source: 'controller_assessment' },
       assessment: expired ? 'expired' : 'available', down_since: null, confirmed: index === 0 };

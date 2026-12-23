@@ -1302,6 +1302,13 @@ void THive::Handle(TEvHive::TEvReassignTablet::TPtr &ev) {
         {"record", ev->Get()->Record.ShortUtf8DebugString()});
     TLeaderTabletInfo* tablet = FindTablet(ev->Get()->Record.GetTabletID());
     if (tablet != nullptr) {
+        // A batch request may have been queued before the tablet was stopped or seized.
+        if (!tablet->CanParticipateInReassign()
+                && Find(tablet->ActorsToNotifyOnRestart, ev->Sender) != tablet->ActorsToNotifyOnRestart.end())
+        {
+            Send(ev->Sender, new TEvPrivate::TEvRestartCancelled(tablet->GetFullTabletId()));
+            return;
+        }
         const auto& record(ev->Get()->Record);
         if (record.ForcedGroupIDsSize() && RequiresForcedReassignValidation(*tablet)) {
             return StartForcedReassign(*tablet, ev);

@@ -640,7 +640,6 @@ struct TUserTable : public TThrRefBase {
     }
 
     void SetSchema(const NKikimrSchemeOp::TTableDescription& description) {
-        CdcLayout = ComputeCdcLayout();
         Schema.clear();
         Y_PROTOBUF_SUPPRESS_NODISCARD description.SerializeToString(&Schema);
     }
@@ -668,7 +667,6 @@ struct TUserTable : public TThrRefBase {
     void DropCdcStream(const TPathId& streamPathId);
     bool HasCdcStreams() const;
     bool NeedSchemaSnapshots() const;
-    ui64 GetCdcLayout() const { return CdcLayout; }
     const TSet<TPathId>& GetSchemaChangesCdcStreams() const;
 
     bool IsReplicated() const;
@@ -682,8 +680,6 @@ private:
 
 private:
     TString Schema;
-    ui64 CdcLayout = 0;
-    ui64 ComputeCdcLayout() const;
     ui64 TableSchemaVersion = 0;
 
     void CheckSpecialColumns();

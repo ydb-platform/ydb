@@ -40,7 +40,7 @@ public:
     {
         if (Binary) {
             const auto& binary = static_cast<const TBinaryChangeRecord&>(record);
-            if (!binary.Validate(schema, error)) {
+            if (!binary.Validate(*Schema, schema, error)) {
                 return ESchemaChangeResult::Error;
             }
             return binary.GetKind() == TBinaryChangeRecord::EKind::CdcSchemaChange

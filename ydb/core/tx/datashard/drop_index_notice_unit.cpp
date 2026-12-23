@@ -69,7 +69,7 @@ public:
         }
 
         if (readyIndexDropped) {
-            PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo, *tableInfo);
+            PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo);
         }
 
         BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);

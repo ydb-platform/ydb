@@ -321,7 +321,7 @@ EExecutionStatus TAlterTableUnit::Execute(TOperation::TPtr op,
         || HasNewVisibleColumns(*oldInfo, *newInfo)
         || HasNewVisibleColumns(*newInfo, *oldInfo);
     if (schemaChanged) {
-        PersistCdcSchemaChange(DataShard, txc, op, tableId, *newInfo, *oldInfo);
+        PersistCdcSchemaChange(DataShard, txc, op, tableId, *newInfo);
     }
 
     BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);

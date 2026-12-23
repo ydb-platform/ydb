@@ -383,9 +383,6 @@ class TTableDescription::TImpl {
 
         // columns
         for (const auto& col : proto.columns()) {
-            if (col.has_id()) {
-                ColumnIds_.emplace(col.name(), col.id());
-            }
             std::optional<bool> not_null;
             if (col.has_not_null()) {
                 not_null = col.not_null();
@@ -541,9 +538,6 @@ public:
     TImpl(const Ydb::Table::CreateTableRequest& request, TCreateTableRequestTag)
         : TImpl(request)
     {
-        if (request.has_next_column_id()) {
-            Proto_.set_next_column_id(request.next_column_id());
-        }
         if (!request.compaction_policy().empty()) {
             SetCompactionPolicy(request.compaction_policy());
         }
@@ -688,10 +682,6 @@ public:
         return Columns_;
     }
 
-    const std::unordered_map<std::string, std::uint32_t>& GetColumnIds() const {
-        return ColumnIds_;
-    }
-
     const std::unordered_map<std::string, Ydb::TypedValue>& GetLiteralDefaults() const {
         return LiteralDefaults_;
     }
@@ -802,7 +792,6 @@ private:
     TStorageSettings StorageSettings_;
     std::vector<std::string> PrimaryKey_;
     std::vector<TTableColumn> Columns_;
-    std::unordered_map<std::string, std::uint32_t> ColumnIds_;
     std::unordered_map<std::string, Ydb::TypedValue> LiteralDefaults_;
     std::vector<TIndexDescription> Indexes_;
     std::vector<TMultiColumnStatisticsDescription> MultiColumnStatistics_;
@@ -1113,17 +1102,10 @@ const Ydb::Table::DescribeTableResult& TTableDescription::GetProto() const {
 }
 
 void TTableDescription::SerializeTo(Ydb::Table::CreateTableRequest& request) const {
-    if (GetProto().has_next_column_id()) {
-        request.set_next_column_id(GetProto().next_column_id());
-    }
     const auto& literalDefaults = Impl_->GetLiteralDefaults();
     for (const auto& column : Impl_->GetColumns()) {
         auto& protoColumn = *request.add_columns();
         protoColumn.set_name(TStringType{column.Name});
-        const auto& ids = Impl_->GetColumnIds();
-        if (const auto it = ids.find(column.Name); it != ids.end()) {
-            protoColumn.set_id(it->second);
-        }
         protoColumn.mutable_type()->CopyFrom(TProtoAccessor::GetProto(column.Type));
         protoColumn.set_family(TStringType{column.Family});
         if (column.NotNull.has_value()) {

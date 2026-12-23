@@ -25,10 +25,10 @@ THashSet<TString> CollectRetainedIndexPaths(const TReplication::ITarget& table, 
     return retained;
 }
 
-bool IsValidSchemaReport(const NKikimrReplication::TSchemaChange& schema) {
+bool IsValidSchemaReport(const NKikimrReplication::TSchemaChange& schema, bool binary) {
     if (schema.HasChecksumResult() || schema.HasChecksumCheckpoint()) {
         const auto& metadata = schema.HasChecksumResult() ? schema.GetChecksumResult().GetMeta() : schema.GetChecksumCheckpoint().GetMeta();
-        return !schema.HasPreviousLayout() && !schema.HasSnapshotChecksum()
+        return !binary
             && schema.HasVersion()
             && metadata.GetSnapshotStep()
             && metadata.GetSnapshotTxId()
@@ -36,7 +36,7 @@ bool IsValidSchemaReport(const NKikimrReplication::TSchemaChange& schema) {
             && (!schema.HasChecksumResult()
                 || schema.GetChecksumResult().GetStatus() != Ydb::StatusIds::STATUS_CODE_UNSPECIFIED);
     }
-    return IsValidSchemaChange(schema);
+    return IsValidSchemaChange(schema, binary);
 }
 
 bool IsNewerSchemaChange(const NKikimrReplication::TSchemaChange& lhs, const NKikimrReplication::TSchemaChange& rhs) {
@@ -837,8 +837,13 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
-        if (!IsValidSchemaReport(schema) || replication->GetConfig().GetBinaryCdc() != schema.HasPreviousLayout()) {
-            FailTarget(key, db, "Malformed or incompatible schema change report");
+        const bool binary = replication->GetConfig().GetBinaryCdc();
+        if (!IsValidSchemaReport(schema, binary)) {
+            if (binary) {
+                FailTarget(key, db, "Malformed or incompatible binary schema change report");
+            } else {
+                YDB_LOG_ERROR_CTX(ctx, "Malformed schema change report", {"worker", id});
+            }
             return true;
         }
         if (schema.HasChecksumResult()) {

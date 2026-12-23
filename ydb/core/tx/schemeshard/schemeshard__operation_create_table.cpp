@@ -23,7 +23,7 @@ using namespace NKikimr;
 using namespace NSchemeShard;
 
 void PrepareScheme(NKikimrSchemeOp::TTableDescription& schema) {
-    if (!schema.GetPreserveColumnIds()) {
+    if (!schema.HasNextColumnId()) {
         for (auto& col : *schema.MutableColumns()) {
             col.ClearId();
         }
@@ -32,10 +32,6 @@ void PrepareScheme(NKikimrSchemeOp::TTableDescription& schema) {
 }
 
 bool CheckColumnConstraints(const NKikimrSchemeOp::TTableDescription& desc, TString& errMsg) {
-    if (desc.HasNextColumnId() && !desc.GetPreserveColumnIds()) {
-        errMsg = "Restoring the next column id requires physical column ids";
-        return false;
-    }
     THashSet<TString> keyColumns(desc.GetKeyColumnNames().begin(), desc.GetKeyColumnNames().end());
     THashSet<TString> sequenceColumns;
     for (const auto& column : desc.GetColumns()) {
@@ -57,7 +53,7 @@ bool CheckColumnConstraints(const NKikimrSchemeOp::TTableDescription& desc, TStr
             }
         }
 
-        if (desc.GetPreserveColumnIds() && (!column.GetId() || column.GetId() >= TKeyDesc::EColumnIdSystemStart)) {
+        if (desc.HasNextColumnId() && (!column.GetId() || column.GetId() >= TKeyDesc::EColumnIdSystemStart)) {
             errMsg = TStringBuilder() << "Missing or invalid physical id for column '" << column.GetName() << "'";
             return false;
         }
@@ -649,6 +645,9 @@ public:
             return result;
         }
 
+        if (!Transaction.GetInternal()) {
+            schema.ClearNextColumnId();
+        }
         PrepareScheme(schema);
 
         TString errStr;

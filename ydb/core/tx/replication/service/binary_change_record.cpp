@@ -1,6 +1,7 @@
 #include "binary_change_record.h"
 
-#include <ydb/core/change_exchange/binary_cdc.h>
+#include <ydb/core/scheme/scheme_type_info.h>
+#include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/io_formats/cell_maker/cell_maker.h>
 #include <ydb/core/protos/base.pb.h>
 #include <ydb/core/protos/replication.pb.h>
@@ -46,12 +47,11 @@ bool CheckCells(const Ydb::Cdc::SerializedCells& input, const TLightweightSchema
 
 TBinaryChangeRecord::TBinaryChangeRecord(const TString& source, ui64 offset, TString&& body,
         const TLightweightSchema& schema)
-    : Layout(schema.Layout)
 {
     SourceId = source;
     Order = offset;
     Body = std::move(body);
-    if (!Record.ParseFromString(Body) || !Record.has_step() || !Record.has_tx_id() || !Record.has_checksum()
+    if (!Record.ParseFromString(Body) || !Record.has_step() || !Record.has_tx_id()
             || Record.kind_case() == Ydb::Cdc::ChangeRecord::KIND_NOT_SET
             || Record.ByteSizeLong() != Body.size() || offset > Max<i64>()) {
         Error = "Invalid binary CDC envelope";
@@ -64,41 +64,6 @@ TBinaryChangeRecord::TBinaryChangeRecord(const TString& source, ui64 offset, TSt
             Error = "Expected an UPDATES changefeed record";
             return;
         }
-        RowChecksum = NBinaryCdc::RowChecksum(Layout, row);
-    }
-    if (Record.checksum() != NBinaryCdc::RecordChecksum(Record, RowChecksum)) {
-        Error = "Binary CDC checksum or physical schema mismatch";
-        return;
-    }
-    if (Record.has_schema_change()) {
-        const auto& next = Record.schema_change();
-        if (size_t(next.primary_key_size()) != schema.KeyTags.size()) {
-            Error = "Binary CDC primary key size changed";
-            return;
-        }
-        for (size_t i = 0; i < schema.KeyTags.size(); ++i) {
-            const auto* key = schema.PhysicalColumns.FindPtr(schema.KeyTags[i]);
-            if (!key || next.primary_key(i) != key->Name) {
-                Error = "Binary CDC primary key changed";
-                return;
-            }
-        }
-        THashMap<TStringBuf, ui32> ids;
-        for (const auto& [id, column] : schema.PhysicalColumns) {
-            ids.emplace(column.Name, id);
-        }
-        for (const auto& column : next.columns()) {
-            const auto* current = schema.PhysicalColumns.FindPtr(column.id());
-            const auto* id = ids.FindPtr(column.name());
-            if ((id && *id != column.id()) || (current && (column.name() != current->Name
-                    || column.type() != current->TypeName || column.not_null() != current->NotNull))) {
-                Error = "Binary CDC changed an existing column identity, type or nullability";
-                return;
-            }
-        }
-    }
-    if (Record.has_data_change()) {
-        const auto& row = Record.data_change();
         if (!CheckCells(row.key(), schema, true, Key, Error)) {
             return;
         }
@@ -116,34 +81,70 @@ TBinaryChangeRecord::EKind TBinaryChangeRecord::GetKind() const {
     return Record.has_heartbeat() ? EKind::CdcHeartbeat : EKind::CdcDataChange;
 }
 
-bool TBinaryChangeRecord::Validate(NKikimrReplication::TSchemaChange& schema, TString& error) const {
+bool TBinaryChangeRecord::Validate(const TLightweightSchema& destination,
+        NKikimrReplication::TSchemaChange& schema, TString& error) const {
     if (Error) {
         error = Error;
         return false;
     }
-    if (Record.has_schema_change() && !ParseSchema(schema)) {
-        error = "Invalid binary schema change or missing predecessor";
+    if (!Record.has_schema_change()) {
+        return true;
+    }
+    if (!ParseSchema(schema)) {
+        error = "Invalid binary schema change";
         return false;
+    }
+    if (schema.PrimaryKeyColumnNamesSize() != destination.KeyTags.size()) {
+        error = "Binary CDC primary key size changed";
+        return false;
+    }
+    for (size_t i = 0; i < destination.KeyTags.size(); ++i) {
+        const auto* key = destination.PhysicalColumns.FindPtr(destination.KeyTags[i]);
+        if (!key || schema.GetPrimaryKeyColumnNames(i) != key->Name) {
+            error = "Binary CDC primary key changed";
+            return false;
+        }
+    }
+    THashMap<TStringBuf, ui32> ids;
+    for (const auto& [id, column] : destination.PhysicalColumns) {
+        ids.emplace(column.Name, id);
+    }
+    for (const auto& column : schema.GetColumns()) {
+        const auto* current = destination.PhysicalColumns.FindPtr(column.GetId());
+        const auto* id = ids.FindPtr(column.GetName());
+        if ((id && *id != column.GetId()) || (current && (column.GetName() != current->Name
+                || column.GetType() != current->TypeName || column.GetNotNull() != current->NotNull))) {
+            error = "Binary CDC changed an existing column identity, type or nullability";
+            return false;
+        }
     }
     return true;
 }
 
 bool TBinaryChangeRecord::ParseSchema(NKikimrReplication::TSchemaChange& schema) const {
     const auto& in = Record.schema_change();
-    if (!in.has_previous_layout() || !GetStep()) {
+    if (!GetStep()) {
         return false;
     }
     schema.Clear();
     schema.MutableVersion()->SetStep(GetStep());
     schema.MutableVersion()->SetTxId(GetTxId());
     schema.SetSourceSchemaVersion(in.version());
-    schema.SetPreviousLayout(in.previous_layout());
     schema.MutablePrimaryKeyColumnNames()->CopyFrom(in.primary_key());
     for (const auto& column : in.columns()) {
+        const auto& type = column.type();
+        const auto& item = type.has_optional_type() ? type.optional_type().item() : type;
+        NScheme::TTypeInfoMod parsed;
+        TString error;
+        if (!column.has_not_null() || (!type.has_pg_type() && type.has_optional_type() == column.not_null())
+                || (item.has_type_id() && (!Ydb::Type::PrimitiveTypeId_IsValid(item.type_id()) || !item.type_id()))
+                || !NScheme::TypeInfoFromProto(item, parsed, error)) {
+            return false;
+        }
         auto* out = schema.AddColumns();
         out->SetName(column.name());
-        out->SetId(column.id());
-        out->SetType(column.type());
+        out->SetId(column.column_id());
+        out->SetType(NScheme::TypeName(parsed.TypeInfo, parsed.TypeMod));
         out->SetNotNull(column.not_null());
         out->SetFamily(column.family());
     }
@@ -172,14 +173,12 @@ bool TBinaryChangeRecord::ParseSchema(NKikimrReplication::TSchemaChange& schema)
         out->MutableIndexColumns()->CopyFrom(index.index_columns());
         out->MutableDataColumns()->CopyFrom(index.data_columns());
     }
-    schema.SetSnapshotChecksum(CityHash64(schema.SerializeAsString()));
-    return IsValidSchemaChange(schema) && MatchesSchemaTransition(schema, Layout);
+    return IsValidSchemaChange(schema, true);
 }
 
 void TBinaryChangeRecord::Serialize(NKikimrTxDataShard::TEvApplyReplicationChanges_TChange& out) const {
     const auto& row = Record.data_change();
     out.SetSourceOffset(GetOrder());
-    out.SetBinaryChecksum(RowChecksum);
     if (WriteTxId) {
         out.SetWriteTxId(WriteTxId);
     }

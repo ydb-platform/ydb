@@ -2,8 +2,8 @@ LIBRARY()
 
 PEERDIR(
     contrib/libs/zstd
-    ydb/core/change_exchange
     ydb/core/protos
+    ydb/core/scheme
     ydb/library/actors/core
     ydb/library/protobuf_printer
 )

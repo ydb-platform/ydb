@@ -1,4 +1,4 @@
-* Added `EChangefeedFormat::Binary` and preserved physical column IDs and the next available ID when copying row-table schemas.
+* Added `EChangefeedFormat::Binary` for row-table changefeeds.
 
 * Fixed a deadlock when a session wait timed out and its callback called `GetSession` on the same `TQueryClient`.
 

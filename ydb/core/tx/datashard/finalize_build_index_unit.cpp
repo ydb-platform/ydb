@@ -38,12 +38,12 @@ public:
         const auto version = params.GetTableSchemaVersion();
         Y_ENSURE(version);
 
-        const auto oldTable = DataShard.FindUserTable(pathId);
         TUserTable::TPtr tableInfo;
         bool schemaChanged = false;
         if (params.HasOutcome() && params.GetOutcome().HasApply()) {
             const auto indexPathId = TPathId::FromProto(params.GetOutcome().GetApply().GetIndexPathId());
 
+            const auto oldTable = DataShard.FindUserTable(pathId);
             if (const auto it = oldTable->Indexes.find(indexPathId); it != oldTable->Indexes.end()) {
                 schemaChanged = it->second.State != NKikimrSchemeOp::EIndexStateReady;
             }
@@ -77,7 +77,7 @@ public:
         }
 
         if (schemaChanged) {
-            PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo, *oldTable);
+            PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo);
         }
 
         ui64 step = params.GetSnapshotStep();

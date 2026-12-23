@@ -3,7 +3,6 @@
 #include <ydb/core/protos/generated_column.pb.h>
 
 #include <ydb/core/base/path.h>
-#include <ydb/core/change_exchange/binary_cdc.h>
 
 #include <util/generic/algorithm.h>
 #include <ydb/core/scheme/scheme_type_info.h>
@@ -303,16 +302,6 @@ void TUserTable::DropCdcStream(const TPathId& streamPathId) {
 
 bool TUserTable::HasCdcStreams() const {
     return !CdcStreams.empty();
-}
-
-ui64 TUserTable::ComputeCdcLayout() const {
-    NBinaryCdc::TLayout layout;
-    for (const auto& [id, column] : Columns) {
-        if (!column.IsBuildInProgress) {
-            layout.AddColumn(id, column.Name, NScheme::TypeName(column.Type, column.TypeMod), column.NotNull);
-        }
-    }
-    return layout.Fingerprint(KeyColumnIds);
 }
 
 bool TUserTable::NeedSchemaSnapshots() const {

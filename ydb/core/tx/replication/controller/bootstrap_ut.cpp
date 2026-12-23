@@ -315,6 +315,10 @@ Y_UNIT_TEST_SUITE(BootstrapImport) {
         TestBootstrap(false, false, false, GlobalConsistency, false, true);
     }
 
+    Y_UNIT_TEST(BinaryCdcWithIndex) {
+        TestBootstrap(true, true, false, true, false, true);
+    }
+
     Y_UNIT_TEST_QUAD(SourceWithIndex, Materialized, DirectImport) {
         TestBootstrap(true, Materialized, DirectImport);
     }

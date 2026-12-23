@@ -27,7 +27,7 @@ public:
     void Accept(NChangeExchange::IVisitor& visitor) const override { visitor.Visit(*this); }
     void RewriteTxId(ui64 value) override { WriteTxId = value; }
 
-    bool Validate(NKikimrReplication::TSchemaChange& schema, TString& error) const;
+    bool Validate(const TLightweightSchema& destination, NKikimrReplication::TSchemaChange& schema, TString& error) const;
     TConstArrayRef<TCell> GetKey() const { return Key; }
     void Serialize(NKikimrTxDataShard::TEvApplyReplicationChanges_TChange& out) const;
 
@@ -37,8 +37,6 @@ private:
     Ydb::Cdc::ChangeRecord Record;
     TVector<TCell> Key; // Borrows the native bytes in Record.
     ui64 WriteTxId = 0;
-    ui64 RowChecksum = 0;
-    ui64 Layout = 0;
     TString Error;
 };
 

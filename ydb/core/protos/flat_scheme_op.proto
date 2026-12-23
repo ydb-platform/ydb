@@ -380,7 +380,6 @@ message TTableReplicationConfig {
     // Empty is a mismatch; SnapshotFeedsKnown tells that apart from never enumerated.
     repeated TAsyncReplicationFeed SnapshotReplicationFeeds = 6;
     optional bool SnapshotFeedsKnown = 7 [default = false];
-    // Require a layout-bound checksum on every replicated row, including after import.
     optional bool BinaryCdc = 8 [default = false];
 }
 
@@ -515,8 +514,6 @@ message TTableDescription {
     // The accepting SchemeShard adds Mode=NONE to pending AlterData for its DataShards.
     repeated NKikimrProto.TPathID ActivateCdcStreams = 59;
 
-    // Create only. Restore a complete set of physical column ids.
-    optional bool PreserveColumnIds = 60;
     // The first unallocated id, including ids retired by DROP COLUMN.
     optional uint32 NextColumnId = 61;
 }

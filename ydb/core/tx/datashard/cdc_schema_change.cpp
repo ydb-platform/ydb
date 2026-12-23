@@ -1,12 +1,11 @@
 #include "cdc_schema_change.h"
 
-#include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/library/aclib/user_context.h>
 
 namespace NKikimr::NDataShard {
 
 void PersistCdcSchemaChange(TDataShard& dataShard, NTabletFlatExecutor::TTransactionContext& txc,
-    TOperation::TPtr op, const TPathId& tableId, const TUserTable& table, const TUserTable& previous)
+    TOperation::TPtr op, const TPathId& tableId, const TUserTable& table)
 {
     if (table.GetSchemaChangesCdcStreams().empty()) {
         return;
@@ -14,13 +13,7 @@ void PersistCdcSchemaChange(TDataShard& dataShard, NTabletFlatExecutor::TTransac
 
     NIceDb::TNiceDb db(txc.DB);
     for (const auto& streamPathId : table.GetSchemaChangesCdcStreams()) {
-        NKikimrChangeExchange::TSchemaChange change;
-        if (table.CdcStreams.at(streamPathId).Format == NKikimrSchemeOp::ECdcStreamFormatBinary) {
-            change.SetPreviousLayout(previous.GetCdcLayout());
-            change.SetNewLayout(table.GetCdcLayout());
-        }
         auto recordPtr = TChangeRecordBuilder(TChangeRecord::EKind::CdcSchemaChange)
-            .WithBody(change.SerializeAsString())
             .WithOrder(dataShard.AllocateChangeRecordOrder(db))
             .WithGroup(0)
             .WithStep(op->GetStep())

@@ -325,30 +325,28 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                 << "Source index has no replication target yet: " << *missing);
         }
         description.SerializeTo(scheme);
-        if (BinaryCdc && !scheme.has_next_column_id()) {
-            return Error(NKikimrScheme::StatusSchemeError, "Source did not provide the next column id for binary CDC");
-        }
-        if (!BinaryCdc) {
-            scheme.clear_next_column_id();
-        }
 
-        // SDK table descriptions do not retain literal defaults when serialized.
         const auto& source = NYdb::TProtoAccessor::GetProto(description);
-        THashMap<TStringBuf, const Ydb::TypedValue*> literalDefaults;
-        for (const auto& column : source.columns()) {
-            if (column.has_from_literal()) {
-                literalDefaults.emplace(column.name(), &column.from_literal());
+        if (BinaryCdc) {
+            if (!source.has_next_column_id()) {
+                return Error(NKikimrScheme::StatusSchemeError, "Source did not provide the next column id for binary CDC");
             }
+            scheme.set_next_column_id(source.next_column_id());
+        }
+        THashMap<TStringBuf, const Ydb::Table::ColumnMeta*> sourceColumns;
+        for (const auto& column : source.columns()) {
+            sourceColumns.emplace(column.name(), &column);
         }
         for (auto& column : *scheme.mutable_columns()) {
-            if (BinaryCdc && !column.has_id()) {
-                return Error(NKikimrScheme::StatusSchemeError, "Source did not provide physical column ids for binary CDC");
+            const auto it = sourceColumns.find(column.name());
+            if (BinaryCdc) {
+                if (it == sourceColumns.end() || !it->second->has_column_id()) {
+                    return Error(NKikimrScheme::StatusSchemeError, "Source did not provide physical column ids for binary CDC");
+                }
+                column.set_column_id(it->second->column_id());
             }
-            if (!BinaryCdc) {
-                column.clear_id();
-            }
-            if (const auto it = literalDefaults.find(column.name()); it != literalDefaults.end()) {
-                column.mutable_from_literal()->CopyFrom(*it->second);
+            if (it != sourceColumns.end() && it->second->has_from_literal()) {
+                column.mutable_from_literal()->CopyFrom(it->second->from_literal());
             }
         }
 
@@ -407,7 +405,10 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             desc = TxBody.MutableCreateTable();
         }
 
-        NeedToCheck |= BinaryCdc;
+        if (BinaryCdc) {
+            TxBody.SetInternal(true);
+            NeedToCheck = true;
+        }
         // Import replaces the placeholder. SWITCHOVER keeps the destination's filters.
         if (RestoreBloomPrefixes && InitialScan) {
             RestoreRowTableBloomFilterSettings(*desc, scheme);
@@ -556,7 +557,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     void OnTxIdAllocated() {
         if (AttachTx.HasOperationType()) {
             ExecuteSchemeTx(AttachTx, Owner);
-        } else if (InitialScan || CreatePlaceholder) {
+        } else if (Kind != TReplication::ETargetKind::IndexTable && (InitialScan || CreatePlaceholder)) {
             CreateDst();
         } else {
             DescribeDstPath();
@@ -712,7 +713,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return Success();
         }
         case NKikimrScheme::StatusPathDoesNotExist:
-            if (!InitialScan || (AttachImportedTopic && DstPathId)) {
+            if (!InitialScan || Kind == TReplication::ETargetKind::IndexTable || (AttachImportedTopic && DstPathId)) {
                 return Error(record.GetStatus(), TStringBuilder() << "`" << DstPath << "` does not exist");
             }
             return AllocateTxId();
@@ -1218,6 +1219,11 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return Error(NKikimrScheme::StatusPreconditionFailed, "Index table is not owned by this replication");
         }
         DstPathId = ev->Get()->PathId;
+        if (BinaryCdc && Kind == TReplication::ETargetKind::IndexTable) {
+            // The index owns its implementation table. Check its physical ids before starting the writer.
+            Send(std::exchange(Subscriber, {}), new TEvents::TEvPoison());
+            return Resolve(PathId);
+        }
         if (Kind == TReplication::ETargetKind::IndexTable && NeedsIndexParentCheck(desc.GetPathDescription().GetTable())) {
             return DescribeIndexParent();
         }

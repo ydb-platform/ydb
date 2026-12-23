@@ -1,12 +1,12 @@
 #include "binary_change_record.h"
 
-#include <ydb/core/change_exchange/binary_cdc.h>
 #include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/library/aclib/user_context.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/tx/datashard/change_record.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
@@ -43,19 +43,12 @@ struct TFixture {
             {5, {value, false, false, "left", "String"}},
             {9, {value, false, false, "right", "String"}},
         };
-        Destination.Layout = Source->GetCdcLayout();
     }
 
-    TString Encode(EKind kind, TString body = {}) {
-        if (kind == EKind::CdcDataChange) {
-            NKikimrChangeExchange::TDataChange row;
-            UNIT_ASSERT(row.ParseFromString(body));
-            row.SetBinaryChecksum(NBinaryCdc::RowChecksum(Source->GetCdcLayout(), row));
-            body = row.SerializeAsString();
-        }
+    TString Encode(EKind kind, TString body = {}, TIntrusivePtr<NACLib::TUserContext> user = {}) {
         auto record = NDataShard::TChangeRecordBuilder(kind)
             .WithOrder(1).WithStep(10).WithTxId(20).WithSchemaVersion(42)
-            .WithSchema(Source).WithBody(std::move(body)).Build();
+            .WithSchema(Source).WithUserCtx(user).WithBody(std::move(body)).Build();
         NKikimrClient::TPersQueuePartitionRequest::TCmdWrite command;
         Serializer->Serialize(command, *record);
         NKikimrPQClient::TDataChunk chunk;
@@ -68,7 +61,7 @@ struct TFixture {
         TBinaryChangeRecord record("source", 1, std::move(bytes), Destination);
         NKikimrReplication::TSchemaChange schema;
         TString error;
-        return record.Validate(schema, error);
+        return record.Validate(Destination, schema, error);
     }
 
     static NKikimrChangeExchange::TDataChange MakeRow(bool reset = false) {
@@ -93,7 +86,7 @@ Y_UNIT_TEST_SUITE(BinaryCdc) {
             TBinaryChangeRecord record("source", 17, f.Encode(EKind::CdcDataChange, row.SerializeAsString()), f.Destination);
             NKikimrReplication::TSchemaChange schema;
             TString error;
-            UNIT_ASSERT_C(record.Validate(schema, error), error);
+            UNIT_ASSERT_C(record.Validate(f.Destination, schema, error), error);
             UNIT_ASSERT_VALUES_EQUAL(record.GetKey()[0].AsValue<ui32>(), 123);
             UNIT_ASSERT_VALUES_EQUAL(record.GetStep(), 10);
             UNIT_ASSERT_VALUES_EQUAL(record.GetTxId(), 20);
@@ -108,7 +101,6 @@ Y_UNIT_TEST_SUITE(BinaryCdc) {
             UNIT_ASSERT_VALUES_EQUAL(updates.GetTags(0), 9);
             UNIT_ASSERT_VALUES_EQUAL(updates.GetTags(1), 5);
             UNIT_ASSERT_VALUES_EQUAL(updates.GetData(), reset ? row.GetReset().GetData() : row.GetUpsert().GetData());
-            UNIT_ASSERT(out.HasBinaryChecksum());
         }
         auto row = f.MakeRow();
         row.MutableErase();
@@ -116,24 +108,31 @@ Y_UNIT_TEST_SUITE(BinaryCdc) {
         UNIT_ASSERT(f.Accepts(f.Encode(EKind::CdcHeartbeat)));
     }
 
-    Y_UNIT_TEST(RejectsCorruptRecordsAndWrongLayout) {
+    Y_UNIT_TEST_TWIN(UserContext, Enabled) {
+        TFixture f;
+        f.Serializer.Reset(NDataShard::CreateChangeRecordSerializer({
+            .StreamFormat = NKikimrSchemeOp::ECdcStreamFormatBinary,
+            .StreamMode = NKikimrSchemeOp::ECdcStreamModeUpdate,
+            .UserSIDs = Enabled,
+            .TraceIds = Enabled,
+        }));
+        const auto trace = NWilson::TTraceId::NewTraceId(15, 4095);
+        auto user = MakeIntrusive<NACLib::TUserContext>("test-user", trace);
+        Ydb::Cdc::ChangeRecord record;
+        UNIT_ASSERT(record.ParseFromString(f.Encode(EKind::CdcDataChange, f.MakeRow().SerializeAsString(), user)));
+        UNIT_ASSERT_VALUES_EQUAL(record.data_change().user_sid(), Enabled ? "test-user" : "");
+        UNIT_ASSERT_VALUES_EQUAL(record.data_change().trace_id(), Enabled ? trace.GetHexTraceId() : TString());
+    }
+
+    Y_UNIT_TEST(RejectsTruncatedRecords) {
         TFixture f;
         const auto bytes = f.Encode(EKind::CdcDataChange, f.MakeRow().SerializeAsString());
         for (size_t size = 0; size < bytes.size(); ++size) {
             UNIT_ASSERT(!f.Accepts(bytes.substr(0, size)));
         }
-        Ydb::Cdc::ChangeRecord proto;
-        UNIT_ASSERT(proto.ParseFromString(bytes));
-        auto* tags = proto.mutable_data_change()->mutable_upsert()->mutable_tags();
-        tags->SwapElements(0, 1);
-        UNIT_ASSERT(!f.Accepts(proto.SerializeAsString()));
-        std::swap(f.Source->Columns.at(5).Name, f.Source->Columns.at(9).Name);
-        f.Source->SetSchema({});
-        f.Destination.Layout = f.Source->GetCdcLayout();
-        UNIT_ASSERT(!f.Accepts(bytes));
     }
 
-    Y_UNIT_TEST(RejectsInvalidInputEvenWithMatchingChecksum) {
+    Y_UNIT_TEST(RejectsInvalidCells) {
         TFixture f;
         const auto check = [&](auto mutate) {
             auto row = f.MakeRow();
@@ -152,49 +151,42 @@ Y_UNIT_TEST_SUITE(BinaryCdc) {
 
     Y_UNIT_TEST(RejectsReassignedColumnsBeforeAlter) {
         TFixture f;
-        NKikimrChangeExchange::TSchemaChange previous;
-        previous.SetPreviousLayout(f.Source->GetCdcLayout());
-        previous.SetNewLayout(f.Source->GetCdcLayout());
-        const auto bytes = f.Encode(EKind::CdcSchemaChange, previous.SerializeAsString());
+        const auto bytes = f.Encode(EKind::CdcSchemaChange);
         UNIT_ASSERT(f.Accepts(bytes));
         Ydb::Cdc::ChangeRecord record;
         UNIT_ASSERT(record.ParseFromString(bytes));
         auto& next = *record.mutable_schema_change();
-        next.mutable_columns(1)->set_id(9);
-        next.mutable_columns(2)->set_id(5);
-        record.set_checksum(NBinaryCdc::RecordChecksum(record, 0));
+        next.mutable_columns(1)->set_column_id(9);
+        next.mutable_columns(2)->set_column_id(5);
         UNIT_ASSERT(!f.Accepts(record.SerializeAsString()));
     }
 
-    Y_UNIT_TEST(SchemaPredecessorAndReplay) {
+    Y_UNIT_TEST(SchemaChangeAndReplay) {
         TFixture f;
-        NKikimrChangeExchange::TSchemaChange previous;
-        previous.SetPreviousLayout(f.Source->GetCdcLayout());
         f.Source->Columns.erase(5);
         f.Source->SetSchema({});
-        previous.SetNewLayout(f.Source->GetCdcLayout());
-        const auto bytes = f.Encode(EKind::CdcSchemaChange, previous.SerializeAsString());
+        const auto bytes = f.Encode(EKind::CdcSchemaChange);
         TBinaryChangeRecord record("source", 23, TString(bytes), f.Destination);
         NKikimrReplication::TSchemaChange schema;
         TString error;
-        UNIT_ASSERT_C(record.Validate(schema, error), error);
+        UNIT_ASSERT_C(record.Validate(f.Destination, schema, error), error);
         UNIT_ASSERT_VALUES_EQUAL(schema.GetColumns(1).GetId(), 9);
         UNIT_ASSERT_VALUES_EQUAL(schema.GetColumns(1).GetName(), "right");
         UNIT_ASSERT_VALUES_EQUAL(schema.GetSourceSchemaVersion(), 42);
         UNIT_ASSERT(schema.HasIndexes());
-        UNIT_ASSERT(IsValidSchemaChange(schema));
-        schema.MutableColumns(1)->SetName("different");
-        UNIT_ASSERT(!IsValidSchemaChange(schema));
-        f.Destination.Layout = f.Source->GetCdcLayout();
+        UNIT_ASSERT(IsValidSchemaChange(schema, true));
+        f.Destination.PhysicalColumns.erase(5);
         UNIT_ASSERT(f.Accepts(bytes));
-        f.Destination.Layout ^= 1;
-        UNIT_ASSERT(!f.Accepts(bytes));
 
         Ydb::Cdc::ChangeRecord proto;
         UNIT_ASSERT(proto.ParseFromString(bytes));
-        proto.mutable_schema_change()->mutable_columns(1)->set_id(2);
-        proto.set_checksum(NBinaryCdc::RecordChecksum(proto, 0));
-        f.Destination.Layout = previous.GetPreviousLayout();
+        auto& column = *proto.mutable_schema_change()->mutable_columns(1);
+        column.clear_column_id();
+        UNIT_ASSERT(!f.Accepts(proto.SerializeAsString()));
+        column.set_column_id(9);
+        column.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT32);
+        UNIT_ASSERT(!f.Accepts(proto.SerializeAsString()));
+        column.set_column_id(2);
         UNIT_ASSERT(!f.Accepts(proto.SerializeAsString()));
     }
 }

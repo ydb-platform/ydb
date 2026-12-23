@@ -154,8 +154,6 @@ bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
     Ydb::StatusIds::StatusCode& status, TString& error);
 bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
     const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in, Ydb::StatusIds::StatusCode& status, TString& error);
-bool FillCreateTableColumns(NKikimrSchemeOp::TTableDescription& out, const Ydb::Table::CreateTableRequest& in,
-    Ydb::StatusIds::StatusCode& status, TString& error, const NKikimrSchemeOp::TTableDescription* validatedColumnSchema = nullptr);
 bool FillColumnsForExpressionValidation(NKikimrSchemeOp::TTableDescription& out,
     const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in, Ydb::StatusIds::StatusCode& status, TString& error);
 bool HasColumnExpressions(const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& columns);

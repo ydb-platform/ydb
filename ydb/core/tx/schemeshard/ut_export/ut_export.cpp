@@ -3357,6 +3357,7 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
       }
     }
   }
+  column_id: 1
 }
 columns {
   name: "value"
@@ -3381,6 +3382,7 @@ columns {
       }
     }
   }
+  column_id: 2
 }
 primary_key: "key"
 storage_settings {
@@ -3395,6 +3397,7 @@ partitioning_settings {
   partitioning_by_load: DISABLED
   min_partitions_count: 1
 }
+next_column_id: 3
 )");
     }
 
@@ -3566,6 +3569,7 @@ partitioning_settings {
       }
     }
   }
+  column_id: 1
 }
 columns {
   name: "value"
@@ -3590,6 +3594,7 @@ columns {
       }
     }
   }
+  column_id: 2
 }
 primary_key: "key"
 attributes {
@@ -3601,6 +3606,7 @@ partitioning_settings {
   partitioning_by_load: DISABLED
   min_partitions_count: 1
 }
+next_column_id: 3
 )");
     }
 
@@ -5870,9 +5876,11 @@ partitioning_settings {
         UNIT_ASSERT(metadataChecksum);
         UNIT_ASSERT_VALUES_EQUAL(*metadataChecksum, NBackup::ComputeChecksum(*metadata) + " metadata.json");
 
+        const auto* scheme = S3Mock().GetData().FindPtr("/scheme.pb");
+        UNIT_ASSERT(scheme);
         const auto* schemeChecksum = S3Mock().GetData().FindPtr("/scheme.pb.sha256");
         UNIT_ASSERT(schemeChecksum);
-        UNIT_ASSERT_VALUES_EQUAL(*schemeChecksum, "cb1fb80965ae92e6369acda2b3b5921fd5518c97d6437f467ce00492907f9eb6 scheme.pb");
+        UNIT_ASSERT_VALUES_EQUAL(*schemeChecksum, NBackup::ComputeChecksum(*scheme) + " scheme.pb");
 
         const auto* permissionsChecksum = S3Mock().GetData().FindPtr("/permissions.pb.sha256");
         UNIT_ASSERT(permissionsChecksum);
@@ -5940,9 +5948,11 @@ partitioning_settings {
         UNIT_ASSERT(metadataChecksum);
         UNIT_ASSERT_VALUES_EQUAL(*metadataChecksum, NBackup::ComputeChecksum(*metadata) + " metadata.json");
 
+        const auto* scheme = S3Mock().GetData().FindPtr("/scheme.pb");
+        UNIT_ASSERT(scheme);
         const auto* schemeChecksum = S3Mock().GetData().FindPtr("/scheme.pb.sha256");
         UNIT_ASSERT(schemeChecksum);
-        UNIT_ASSERT_VALUES_EQUAL(*schemeChecksum, "cb1fb80965ae92e6369acda2b3b5921fd5518c97d6437f467ce00492907f9eb6 scheme.pb");
+        UNIT_ASSERT_VALUES_EQUAL(*schemeChecksum, NBackup::ComputeChecksum(*scheme) + " scheme.pb");
 
         const auto* permissionsChecksum = S3Mock().GetData().FindPtr("/permissions.pb.sha256");
         UNIT_ASSERT(permissionsChecksum);

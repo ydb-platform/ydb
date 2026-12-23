@@ -899,8 +899,8 @@ message ColumnMeta {
     }
     optional ColumnCompression compression = 8;
     repeated ColumnEncoding encoding = 9;
-    // Physical row-table column id. A schema copy must preserve all ids together.
-    optional uint32 id = 12;
+    // Physical row-table column id. Ignored by CreateTable.
+    optional uint32 column_id = 12;
 }
 
 message EvictionToExternalStorageSettings {
@@ -1219,7 +1219,7 @@ message CreateTableRequest {
     repeated TableMultiColumnStatistics statistics = 22;
     // Named storage tiers for a row table.
     repeated Tier tiers = 23;
-    // Restore the row table's allocator together with the complete set of column ids.
+    // Used by backup and restore. Ignored by CreateTable.
     optional uint32 next_column_id = 24;
 }
 

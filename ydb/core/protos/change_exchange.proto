@@ -14,9 +14,6 @@ message TDataChange {
         optional bytes Data = 2;
     }
 
-    // Bound at collection time, before the schema snapshot lookup on send.
-    optional fixed64 BinaryChecksum = 7;
-
     /* key columns */
     optional TSerializedCells Key = 1;
 
@@ -40,8 +37,6 @@ message TDataChange {
 }
 
 message TSchemaChange {
-    optional fixed64 PreviousLayout = 1;
-    optional fixed64 NewLayout = 2;
 }
 
 message TCdcHeartbeat {

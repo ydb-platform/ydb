@@ -4,7 +4,6 @@ PEERDIR(
     contrib/libs/zstd
     ydb/core/backup/common
     ydb/core/base
-    ydb/core/change_exchange
     ydb/core/discovery
     ydb/core/engine/minikql
     ydb/core/kqp/common/events

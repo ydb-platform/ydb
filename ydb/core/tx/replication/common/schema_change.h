@@ -11,9 +11,7 @@ namespace NKikimrReplication {
 
 namespace NKikimr::NReplication {
 
-bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema);
-// A worker may replay the barrier after the destination DDL committed.
-bool MatchesSchemaTransition(const NKikimrReplication::TSchemaChange& schema, ui64 currentLayout);
+bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema, bool binary);
 bool IsSameSchemaChange(const NKikimrReplication::TSchemaChange& lhs,
     const NKikimrReplication::TSchemaChange& rhs);
 

@@ -4,7 +4,6 @@
 #include "incr_restore_helpers.h"
 #include "stream_scan_common.h"
 
-#include <ydb/core/change_exchange/binary_cdc.h>
 #include <ydb/core/protos/datashard_config.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 
@@ -354,9 +353,6 @@ public:
                     Y_ENSURE(false, "Invalid stream mode: " << static_cast<ui32>(it->second.Mode));
             }
 
-            if (it->second.Format == NKikimrSchemeOp::ECdcStreamFormatBinary) {
-                body.SetBinaryChecksum(NBinaryCdc::RowChecksum(table->GetCdcLayout(), body));
-            }
             auto recordPtr = TChangeRecordBuilder(TChangeRecord::EKind::CdcDataChange)
                 .WithOrder(Self->AllocateChangeRecordOrder(db))
                 .WithGroup(0)

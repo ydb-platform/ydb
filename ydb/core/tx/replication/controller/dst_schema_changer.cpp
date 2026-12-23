@@ -5,7 +5,6 @@
 #include "replication.h"
 
 #include <ydb/core/base/appdata.h>
-#include <ydb/core/change_exchange/binary_cdc.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
@@ -272,21 +271,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             return false;
         }
 
-        if (DesiredSchema.HasPreviousLayout()) {
-            NBinaryCdc::TLayout layout;
-            for (const auto& column : current.GetColumns()) {
-                if (!column.HasId() || column.GetIsBuildInProgress()
-                        || !layout.AddColumn(column.GetId(), column.GetName(), column.GetType(), column.GetNotNull())) {
-                    error = "invalid physical destination schema";
-                    return false;
-                }
-            }
-            const auto& key = current.GetKeyColumnIds();
-            if (!IsValidSchemaChange(DesiredSchema)
-                    || !MatchesSchemaTransition(DesiredSchema, layout.Fingerprint({key.data(), size_t(key.size())}))) {
-                error = "destination does not match the previous or new binary CDC schema";
-                return false;
-            }
+        if (current.GetReplicationConfig().GetBinaryCdc() && !IsValidSchemaChange(DesiredSchema, true)) {
+            error = "invalid binary CDC schema change";
+            return false;
         }
 
         THashSet<TString> desiredKeys;

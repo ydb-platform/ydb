@@ -4,7 +4,6 @@
 #include "worker.h"
 
 #include <ydb/core/base/tablet_pipecache.h>
-#include <ydb/core/change_exchange/binary_cdc.h>
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/change_exchange/util.h>
 #include <ydb/core/tablet_flat/base/flat_row_eggs.h>
@@ -381,13 +380,12 @@ class TLocalTableWriter
             schema->Version = entry.Self->Info.GetVersion().GetTableSchemaVersion();
         }
 
-        NBinaryCdc::TLayout layout;
         THashSet<TStringBuf> names;
         for (const auto& [id, column] : entry.Columns) {
             if (BinaryCdc) {
                 const auto typeName = NScheme::TypeName(column.PType, column.PTypeMod);
                 if (!id || id != column.Id || column.IsBuildInProgress || !names.insert(column.Name).second
-                        || !layout.AddColumn(id, column.Name, typeName, column.IsNotNullColumn)) {
+                        || column.Name.empty() || typeName.empty()) {
                     return LogCritAndLeave("Invalid physical destination schema");
                 }
                 schema->PhysicalColumns.emplace(id, TLightweightSchema::TPhysicalColumn{
@@ -421,11 +419,8 @@ class TLocalTableWriter
             }
         }
 
-        if (BinaryCdc) {
-            if (schema->KeyTags.empty() || Find(schema->KeyTags, 0u) != schema->KeyTags.end()) {
-                return LogCritAndLeave("Incomplete primary key");
-            }
-            schema->Layout = layout.Fingerprint(schema->KeyTags);
+        if (BinaryCdc && (schema->KeyTags.empty() || Find(schema->KeyTags, 0u) != schema->KeyTags.end())) {
+            return LogCritAndLeave("Incomplete primary key");
         }
 
         if (RefreshingSchema) {

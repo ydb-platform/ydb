@@ -884,26 +884,17 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         Basic("/Root/Replicated");
     }
 
-    Y_UNIT_TEST(BinaryCdcRejectsDifferentNextColumnId) {
+    Y_UNIT_TEST(BinaryCdcRejectsSwitchoverWithDifferentNextColumnId) {
         TEnv env;
-        auto source = MakeTableDescription(TTestTableDescription{
-            .Name = "Source",
-            .KeyColumns = {"key"},
-            .Columns = {{.Name = "key", .Type = "Uint32"}},
-            .ReplicationConfig = Nothing(),
-        });
-        source->SetPreserveColumnIds(true);
-        source->MutableColumns(0)->SetId(1);
-        source->SetNextColumnId(5);
-        env.CreateTable("/Root", *source);
-
-        auto destination = MakeTableDescription(TTestTableDescription{
-            .Name = "Dst",
-            .KeyColumns = {"key"},
-            .Columns = {{.Name = "key", .Type = "Uint32"}},
-        });
-        destination->MutableReplicationConfig()->SetBinaryCdc(true);
-        env.CreateTable("/Root", *destination);
+        env.CreateTable("/Root", *MakeTableDescription(PlainTable("Source")));
+        env.CreateTable("/Root", *MakeTableDescription(PlainTable("Dst")));
+        NYdb::NTable::TTableClient client(env.GetDriver());
+        auto session = client.CreateSession().GetValueSync().GetSession();
+        for (const auto& query : {"ALTER TABLE `/Root/Dst` ADD COLUMN tmp Uint64;",
+                                  "ALTER TABLE `/Root/Dst` DROP COLUMN tmp;"}) {
+            const auto result = session.ExecuteSchemeQuery(query).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
 
         env.GetRuntime().Register(CreateDstCreator({
             .Parent = env.GetSender(),
@@ -916,11 +907,15 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             .Kind = TReplication::ETargetKind::Table,
             .SrcPath = "/Root/Source",
             .DstPath = "/Root/Dst",
+            .InitialScan = false,
             .BinaryCdc = true,
+            .Switchover = true,
         }));
         const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT(!result->Get()->IsSuccess());
-        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Next column id mismatch: source 5, destination 2");
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Next column id mismatch: source 3, destination 4");
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/Dst").GetPathDescription().GetTable().GetReplicationConfig().GetMode(),
+            NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
     }
 
     Y_UNIT_TEST(RejectsExpressionDefaultBootstrap) {

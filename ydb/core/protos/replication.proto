@@ -680,9 +680,6 @@ message TSchemaChange {
         NKikimrChangeExchange.TCdcChecksumCheckpoint ChecksumCheckpoint = 7;
         NKikimrChangeExchange.TCdcChecksumResult ChecksumResult = 8;
     }
-    optional fixed64 PreviousLayout = 9;
-    // Protect the translated schema across worker reports, persistence and DDL retries.
-    optional fixed64 SnapshotChecksum = 10;
 }
 
 message TEvSchemaChangeReport {

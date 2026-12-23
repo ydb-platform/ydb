@@ -780,7 +780,7 @@ enum class ERowColumnConversion {
 
 static bool FillRowColumns(NKikimrSchemeOp::TTableDescription& out,
     const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
-    Ydb::StatusIds::StatusCode& status, TString& error, ERowColumnConversion conversion, bool preserveColumnIds = false);
+    Ydb::StatusIds::StatusCode& status, TString& error, ERowColumnConversion conversion);
 
 static bool CheckColumnExpressionSupport(const Ydb::Table::ColumnMeta& column,
     Ydb::StatusIds::StatusCode& status, TString& error)
@@ -1313,7 +1313,7 @@ void FillColumnDescriptionImpl(TYdbProto& out,
         }
         auto newColumn = out.add_columns();
         if (column.HasId()) {
-            newColumn->set_id(column.GetId());
+            newColumn->set_column_id(column.GetId());
         }
         Ydb::Type* columnType = AddColumn(newColumn, column);
 
@@ -1755,18 +1755,13 @@ static bool FillRowColumn(const Ydb::Table::ColumnMeta& column, NKikimrSchemeOp:
 
 static bool FillRowColumns(NKikimrSchemeOp::TTableDescription& out,
     const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& columns,
-    Ydb::StatusIds::StatusCode& status, TString& error, ERowColumnConversion conversion, bool preserveColumnIds)
+    Ydb::StatusIds::StatusCode& status, TString& error, ERowColumnConversion conversion)
 {
     for (const auto& column : columns) {
         if (conversion == ERowColumnConversion::RejectExpressions && !CheckColumnExpressionSupport(column, status, error)) {
             return false;
         }
-        auto& dst = *out.AddColumns();
-        if (preserveColumnIds && column.has_id()) {
-            out.SetPreserveColumnIds(true);
-            dst.SetId(column.id());
-        }
-        if (!FillRowColumn(column, dst, status, error)) {
+        if (!FillRowColumn(column, *out.AddColumns(), status, error)) {
             return false;
         }
     }
@@ -3833,22 +3828,6 @@ bool CopyValidatedExpressionDependencies(NKikimrSchemeOp::TTableDescription& tab
     return false;
 }
 
-bool FillCreateTableColumns(NKikimrSchemeOp::TTableDescription& out, const Ydb::Table::CreateTableRequest& in,
-    Ydb::StatusIds::StatusCode& status, TString& error, const NKikimrSchemeOp::TTableDescription* validatedColumnSchema)
-{
-    if (validatedColumnSchema) {
-        out.ClearColumns();
-    }
-    const auto conversion = validatedColumnSchema ? ERowColumnConversion::PrepareExpressions : ERowColumnConversion::RejectExpressions;
-    if (!FillRowColumns(out, in.columns(), status, error, conversion, /*preserveColumnIds*/ true)) {
-        return false;
-    }
-    if (in.has_next_column_id()) {
-        out.SetNextColumnId(in.next_column_id());
-    }
-    return !validatedColumnSchema || CopyValidatedExpressionDependencies(out, *validatedColumnSchema, status, error);
-}
-
 bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
         const Ydb::Table::CreateTableRequest& in, const TTableProfiles& profiles,
         Ydb::StatusIds::StatusCode& status, TString& error, bool indexedTable,
@@ -3861,8 +3840,21 @@ bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
         tableDesc = out.MutableCreateTable();
     }
 
-    if (!FillCreateTableColumns(*tableDesc, in, status, error, validatedColumnSchema)) {
+    if (validatedColumnSchema) {
+        tableDesc->MutableColumns()->Clear();
+        if (!FillColumnsForExpressionValidation(*tableDesc, in.columns(), status, error)
+            || !CopyValidatedExpressionDependencies(*tableDesc, *validatedColumnSchema, status, error)) {
+            return false;
+        }
+    } else if (!FillColumnDescription(*tableDesc, in.columns(), status, error)) {
         return false;
+    }
+
+    if (in.has_next_column_id()) {
+        tableDesc->SetNextColumnId(in.next_column_id());
+        for (int i = 0; i < in.columns_size(); ++i) {
+            tableDesc->MutableColumns(i)->SetId(in.columns(i).column_id());
+        }
     }
 
     tableDesc->MutableKeyColumnNames()->CopyFrom(in.primary_key());

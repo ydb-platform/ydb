@@ -2,7 +2,8 @@
 #include "change_record.h"
 #include "type_serialization.h"
 
-#include <ydb/core/change_exchange/binary_cdc.h>
+#include <ydb/core/scheme/scheme_types_proto.h>
+#include <ydb/public/api/protos/ydb_cdc.pb.h>
 #include <ydb/core/change_exchange/visitor.h>
 #include <ydb/core/io_formats/json/json.h>
 #include <ydb/core/io_formats/json/json_number_tokens.h>
@@ -132,9 +133,12 @@ static void FillSchema(Ydb::Cdc::SchemaChange& out, const TChangeRecord& record)
             continue;
         }
         auto* value = out.add_columns();
-        value->set_id(tag);
+        value->set_column_id(tag);
         value->set_name(column.Name);
-        value->set_type(NScheme::TypeName(column.Type, column.TypeMod));
+        NScheme::ProtoFromTypeInfo(column.Type, *value->mutable_type(), column.NotNull);
+        if (value->type().has_pg_type()) {
+            value->mutable_type()->mutable_pg_type()->set_type_modifier(column.TypeMod);
+        }
         value->set_not_null(column.NotNull);
         if (const auto family = schema->Families.find(column.Family); family != schema->Families.end()) {
             value->set_family(family->second.GetName());
@@ -228,32 +232,29 @@ class TBinarySerializer final: public TBaseSerializer {
         Ydb::Cdc::ChangeRecord out;
         out.set_step(record.GetStep());
         out.set_tx_id(record.GetTxId());
-        ui64 rowChecksum = 0;
         switch (record.GetKind()) {
             case TChangeRecord::EKind::CdcDataChange: {
-                const auto& row = record.GetDataChange();
-                if (row.HasBinaryChecksum()) {
-                    FillRow(*out.mutable_data_change(), row);
-                    rowChecksum = row.GetBinaryChecksum();
+                auto& row = *out.mutable_data_change();
+                FillRow(row, record.GetDataChange());
+                if (auto ctx = record.GetUserCtx()) {
+                    if (Opts.UserSIDs) {
+                        row.set_user_sid(ctx->GetUserSID());
+                    }
+                    if (Opts.TraceIds && ctx->GetUserTraceId()) {
+                        row.set_trace_id(ctx->GetUserTraceId().GetHexTraceId());
+                    }
                 }
                 break;
             }
-            case TChangeRecord::EKind::CdcSchemaChange: {
-                NKikimrChangeExchange::TSchemaChange change;
-                if (record.GetSchema() && change.ParseFromString(record.GetBody()) && change.HasPreviousLayout()
-                        && change.HasNewLayout() && change.GetNewLayout() == record.GetSchema()->GetCdcLayout()) {
-                    FillSchema(*out.mutable_schema_change(), record);
-                    out.mutable_schema_change()->set_previous_layout(change.GetPreviousLayout());
-                }
+            case TChangeRecord::EKind::CdcSchemaChange:
+                FillSchema(*out.mutable_schema_change(), record);
                 break;
-            }
             case TChangeRecord::EKind::CdcHeartbeat:
                 out.mutable_heartbeat();
                 break;
             default:
                 break;
         }
-        out.set_checksum(NBinaryCdc::RecordChecksum(out, rowChecksum));
         data.SetData(out.SerializeAsString());
     }
 
@@ -686,7 +687,8 @@ protected:
             table["primaryKeyColumnNames"].AppendValue(key);
         }
         for (const auto& column : snapshot.columns()) {
-            table["columns"][column.name()]["type"] = column.type();
+            const auto& source = record.GetSchema()->Columns.at(column.column_id());
+            table["columns"][column.name()]["type"] = NScheme::TypeName(source.Type, source.TypeMod);
             table["columns"][column.name()]["family"] = column.family();
         }
 

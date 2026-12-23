@@ -3,7 +3,6 @@
 #include "table_writer.h"
 #include "worker.h"
 
-#include <ydb/core/change_exchange/binary_cdc.h>
 #include <ydb/core/change_exchange/change_exchange.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
@@ -38,60 +37,6 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
         }));
         UNIT_ASSERT_VALUES_EQUAL(gone->Get()->Status, TEvWorker::TEvGone::SCHEME_ERROR);
         UNIT_ASSERT_STRING_CONTAINS(gone->Get()->ErrorDescription, "Invalid binary CDC envelope");
-    }
-
-    Y_UNIT_TEST_TWIN(BinaryCdcRejectsChangeAfterWriterValidation, StripChecksum) {
-        TEnv env(true, ERuntimeMode::Simulated);
-        auto table = MakeTableDescription(TTestTableDescription{
-            .Name = "Table",
-            .KeyColumns = {"key"},
-            .Columns = {
-                {.Name = "key", .Type = "Uint32"},
-                {.Name = "left", .Type = "Uint32"},
-                {.Name = "right", .Type = "Uint32"},
-            },
-        });
-        table->MutableReplicationConfig()->SetBinaryCdc(true);
-        UNIT_ASSERT_VALUES_EQUAL(env.CreateTable("/Root", *table), NMsgBusProxy::MSTATUS_OK);
-
-        NBinaryCdc::TLayout layout;
-        layout.AddColumn(1, "key", "Uint32", false);
-        layout.AddColumn(2, "left", "Uint32", false);
-        layout.AddColumn(3, "right", "Uint32", false);
-        Ydb::Cdc::ChangeRecord record;
-        record.set_step(100);
-        record.set_tx_id(10);
-        auto& row = *record.mutable_data_change();
-        row.mutable_key()->add_tags(1);
-        row.mutable_key()->set_data(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make(ui32(1))}));
-        row.mutable_upsert()->add_tags(2);
-        row.mutable_upsert()->set_data(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make(ui32(42))}));
-        const auto checksum = NBinaryCdc::RowChecksum(layout.Fingerprint(TVector<ui32>{1}), row);
-        record.set_checksum(NBinaryCdc::RecordChecksum(record, checksum));
-
-        bool intercepted = false;
-        auto observer = env.GetRuntime().AddObserver<TEvDataShard::TEvApplyReplicationChanges>([&](auto& ev) {
-            auto* change = ev->Get()->Record.MutableChanges(0);
-            UNIT_ASSERT_VALUES_EQUAL(change->GetBinaryChecksum(), checksum);
-            if (StripChecksum) {
-                change->ClearBinaryChecksum();
-            } else {
-                change->MutableUpsert()->SetTags(0, 3);
-            }
-            intercepted = true;
-        });
-
-        NKikimrReplication::TLocalTableWriterSettings settings;
-        settings.SetBinaryCdc(true);
-        auto writer = env.GetRuntime().Register(CreateLocalTableWriter("/Root", env.GetPathId("/Root/Table"),
-            EWriteMode::Simple, &settings));
-        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
-        const auto gone = env.Send<TEvWorker::TEvGone>(writer, new TEvWorker::TEvData(0, "TestSource", {
-            TRecord(1, record.SerializeAsString()),
-        }));
-        UNIT_ASSERT(intercepted);
-        UNIT_ASSERT_VALUES_EQUAL(gone->Get()->Status, TEvWorker::TEvGone::SCHEME_ERROR);
-        UNIT_ASSERT_STRING_CONTAINS(gone->Get()->ErrorDescription, "Cannot apply changes");
     }
 
     Y_UNIT_TEST(WriteTable) {

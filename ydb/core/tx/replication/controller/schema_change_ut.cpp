@@ -3047,7 +3047,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
         UNIT_ASSERT(run->Get()->Record.GetCommand().GetLocalTableWriter().GetBinaryCdc());
         const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
         AttachWorkers(env, info.ControllerId, {worker});
-        // Simulate a dependency dropping physical ids and the schema predecessor.
+        // Simulate a dependency dropping physical column ids.
         env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, MakeSchemaChange()));
         UNIT_ASSERT(WaitFor([&] {
             return DescribeReplication(env, info)->Get()->Record.GetState().HasError();

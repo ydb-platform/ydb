@@ -1,4 +1,3 @@
-#include <ydb/core/change_exchange/binary_cdc.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/tx/replication/service/binary_change_record.h>
@@ -16,17 +15,11 @@ extern "C" int LLVMFuzzerTestOneInput(const ui8* data, size_t size) {
         {3, {type, false, false, "left", "Uint32"}},
         {7, {type, false, false, "right", "Uint32"}},
     };
-    NBinaryCdc::TLayout layout;
-    layout.AddColumn(1, "key", "Uint32", true);
-    layout.AddColumn(3, "left", "Uint32", false);
-    layout.AddColumn(7, "right", "Uint32", false);
-    schema.Layout = layout.Fingerprint(schema.KeyTags);
-
     auto decode = [&](TString body, const Ydb::Cdc::DataChange* expected = nullptr) {
         TBinaryChangeRecord record("fuzz", 1, std::move(body), schema);
         NKikimrReplication::TSchemaChange change;
         TString error;
-        if (!record.Validate(change, error) || record.GetKind() != TBinaryChangeRecord::EKind::CdcDataChange) {
+        if (!record.Validate(schema, change, error) || record.GetKind() != TBinaryChangeRecord::EKind::CdcDataChange) {
             return false;
         }
         NKikimrTxDataShard::TEvApplyReplicationChanges::TChange out;
@@ -50,21 +43,17 @@ extern "C" int LLVMFuzzerTestOneInput(const ui8* data, size_t size) {
     const TString input(reinterpret_cast<const char*>(data), size);
     decode(input);
 
-    // Recompute the checksum for arbitrary payloads to reach semantic validation.
     Ydb::Cdc::ChangeRecord record;
     record.set_step(1);
     record.set_tx_id(2);
     if (record.mutable_schema_change()->ParseFromString(input)) {
-        record.mutable_schema_change()->set_previous_layout(schema.Layout);
-        record.set_checksum(NBinaryCdc::RecordChecksum(record, 0));
         decode(record.SerializeAsString());
     }
     // Also start with a real transition. Random protobufs rarely contain the
-    // mandatory family, primary key and a valid predecessor simultaneously.
+    // mandatory family and primary key simultaneously.
     auto& ddl = *record.mutable_schema_change();
     ddl.Clear();
     ddl.set_version(2);
-    ddl.set_previous_layout(schema.Layout);
     ddl.add_primary_key("key");
     auto* family = ddl.add_families();
     family->set_name("default");
@@ -72,10 +61,14 @@ extern "C" int LLVMFuzzerTestOneInput(const ui8* data, size_t size) {
     family->set_cache_mode(Ydb::Table::ColumnFamily::CACHE_MODE_REGULAR);
     auto addColumn = [&](ui32 id, TString name, bool key = false) {
         auto* column = ddl.add_columns();
-        column->set_id(id);
+        column->set_column_id(id);
         column->set_name(name);
         column->set_not_null(key);
-        column->set_type("Uint32");
+        auto* type = column->mutable_type();
+        if (!key) {
+            type = type->mutable_optional_type()->mutable_item();
+        }
+        type->set_type_id(Ydb::Type::UINT32);
         column->set_family("default");
     };
     addColumn(1, "key", true);
@@ -86,11 +79,10 @@ extern "C" int LLVMFuzzerTestOneInput(const ui8* data, size_t size) {
     if (size > 2) {
         addColumn(data[2], "new");
     }
-    record.set_checksum(NBinaryCdc::RecordChecksum(record, 0));
     TBinaryChangeRecord transition("fuzz", 2, record.SerializeAsString(), schema);
     NKikimrReplication::TSchemaChange change;
     TString error;
-    if (transition.Validate(change, error)) {
+    if (transition.Validate(schema, change, error)) {
         Y_ABORT_UNLESS(left == 3 && right == 7);
         Y_ABORT_UNLESS(change.GetColumns(1).GetId() == 3 && change.GetColumns(2).GetId() == 7);
     }
@@ -105,7 +97,6 @@ extern "C" int LLVMFuzzerTestOneInput(const ui8* data, size_t size) {
         row.mutable_key()->add_tags(1);
         row.mutable_key()->set_data(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make(ui32(1))}));
     }
-    record.set_checksum(NBinaryCdc::RecordChecksum(record, NBinaryCdc::RowChecksum(schema.Layout, row)));
     decode(record.SerializeAsString(), &row);
 
     // Every input also exercises a valid row with distinct values. Check the
@@ -118,22 +109,11 @@ extern "C" int LLVMFuzzerTestOneInput(const ui8* data, size_t size) {
     values->add_tags((right & 1) ? 7 : 3);
     const ui32 value = (left << 8) | right;
     values->set_data(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make(value), TCell::Make(~value)}));
-    record.set_checksum(NBinaryCdc::RecordChecksum(record, NBinaryCdc::RowChecksum(schema.Layout, row)));
     const TString bytes = record.SerializeAsString();
     Y_ABORT_UNLESS(decode(bytes, &row));
-    values->mutable_tags()->SwapElements(0, 1);
+    values->set_tags(0, values->tags(1));
     Y_ABORT_UNLESS(!decode(record.SerializeAsString()));
-
-    NBinaryCdc::TLayout changed;
-    changed.AddColumn(1, "key", "Uint32", true);
-    if (left & 2) {
-        changed.AddColumn(3, "right", "Uint32", false);
-        changed.AddColumn(7, "left", "Uint32", false);
-    } else {
-        changed.AddColumn(3, "left", "Uint32", false);
-        changed.AddColumn(8 + right, "right", "Uint32", false);
-    }
-    schema.Layout = changed.Fingerprint(schema.KeyTags);
+    schema.PhysicalColumns.erase(3);
     Y_ABORT_UNLESS(!decode(bytes));
     return 0;
 }

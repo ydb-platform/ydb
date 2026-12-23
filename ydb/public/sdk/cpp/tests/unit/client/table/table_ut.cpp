@@ -287,23 +287,25 @@ TEST(TableTest, BinaryCdcRoundTrip) {
     EXPECT_EQ(feed.format(), Ydb::Table::ChangefeedFormat::FORMAT_BINARY);
     EXPECT_EQ(TProtoAccessor::FromProto(feed).GetFormat(), EChangefeedFormat::Binary);
     EXPECT_TRUE(TProtoAccessor::FromProto(feed).GetSchemaChanges());
+}
+
+TEST(TableTest, CreateTableDoesNotCopyPhysicalIds) {
+    using namespace NTable;
 
     Ydb::Table::DescribeTableResult desc;
     desc.set_next_column_id(11);
     for (const auto id : {7u, 2u}) {
         auto* col = desc.add_columns();
         col->set_name(std::to_string(id));
-        col->set_id(id);
+        col->set_column_id(id);
         col->mutable_type()->set_type_id(Ydb::Type::UINT64);
     }
     Ydb::Table::CreateTableRequest create;
     TTableDescription(std::move(desc), TDescribeTableSettings()).SerializeTo(create);
-    Ydb::Table::CreateTableRequest restored;
-    TProtoAccessor::FromProto(create).SerializeTo(restored);
-    ASSERT_EQ(restored.columns_size(), 2);
-    EXPECT_EQ(restored.columns(0).id(), 7u);
-    EXPECT_EQ(restored.columns(1).id(), 2u);
-    EXPECT_EQ(restored.next_column_id(), 11u);
+    ASSERT_EQ(create.columns_size(), 2);
+    EXPECT_FALSE(create.columns(0).has_column_id());
+    EXPECT_FALSE(create.columns(1).has_column_id());
+    EXPECT_FALSE(create.has_next_column_id());
 }
 
 TEST(TableTest, ChangefeedCompressionRoundTripAndOverwrite) {

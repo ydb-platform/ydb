@@ -1034,8 +1034,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
         }
     }
 
-    // Both CREATE and COPY (including the export snapshot) start without a source.
-    // Dropping the highest numbered column must never make its id available again.
+    // A snapshot may have dropped the highest allocated column id.
     if (!source && op.HasNextColumnId()) {
         if (op.GetNextColumnId() < alterData->NextColumnId || op.GetNextColumnId() > TKeyDesc::EColumnIdSystemStart) {
             errStr = TStringBuilder() << "Invalid next column id " << op.GetNextColumnId()

@@ -26,18 +26,11 @@ message DataChange {
         // Reset unspecified columns to defaults before applying these cells.
         SerializedCells reset = 6;
     }
+    string user_sid = 7;
+    string trace_id = 8;
 }
 
 message SchemaChange {
-    message Column {
-        uint32 id = 1;
-        string name = 2;
-        // YQL type name including type parameters.
-        string type = 3;
-        string family = 4;
-        bool not_null = 5;
-    }
-
     message Index {
         string name = 1;
         string type = 2;
@@ -46,12 +39,10 @@ message SchemaChange {
     }
 
     uint64 version = 1;
-    repeated Column columns = 2;
+    repeated Table.ColumnMeta columns = 2;
     repeated string primary_key = 3;
     repeated Table.ColumnFamily families = 4;
     repeated Index indexes = 5;
-    // Identifies the physical layout to which this change applies.
-    optional fixed64 previous_layout = 6;
 }
 
 message ChangeRecord {
@@ -63,6 +54,4 @@ message ChangeRecord {
         google.protobuf.Empty heartbeat = 9;
         SchemaChange schema_change = 11;
     }
-    // Integrity check covering the record and, for rows, the source layout.
-    optional fixed64 checksum = 12;
 }

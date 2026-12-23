@@ -245,12 +245,6 @@ public:
 
         switch (streamDesc.GetFormat()) {
         case NKikimrSchemeOp::ECdcStreamFormatBinary:
-            if (streamDesc.GetUserSIDs() || streamDesc.GetTraceIds()) {
-                result->SetError(NKikimrScheme::StatusInvalidParameter,
-                    "BINARY format does not support user SIDs or trace ids");
-                return result;
-            }
-            break;
         case NKikimrSchemeOp::ECdcStreamFormatProto:
         case NKikimrSchemeOp::ECdcStreamFormatJson:
             break;

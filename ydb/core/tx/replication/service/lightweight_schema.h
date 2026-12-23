@@ -33,7 +33,6 @@ struct TLightweightSchema: public TThrRefBase {
 
     TVector<ui32> KeyTags;
     THashMap<ui32, TPhysicalColumn> PhysicalColumns;
-    ui64 Layout = 0;
 };
 
 }

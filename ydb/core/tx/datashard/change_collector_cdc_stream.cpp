@@ -2,7 +2,6 @@
 #include "datashard_impl.h"
 #include "datashard_user_db.h"
 
-#include <ydb/core/change_exchange/binary_cdc.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 #include <ydb/library/aclib/user_context.h>
 
@@ -394,9 +393,6 @@ void TCdcStreamChangeCollector::Persist(const TTableId& tableId, const TPathId& 
         SerializeUpdates(body, rop, key, keyTags, updates);
     }
 
-    if (table->CdcStreams.at(pathId).Format == NKikimrSchemeOp::ECdcStreamFormatBinary) {
-        body.SetBinaryChecksum(NBinaryCdc::RowChecksum(table->GetCdcLayout(), body));
-    }
     Sink.AddChange(tableId, pathId, TChangeRecord::EKind::CdcDataChange, body, userCtx);
 }
 
@@ -407,10 +403,6 @@ void TCdcStreamChangeCollector::Persist(const TTableId& tableId, const TPathId& 
 {
     NKikimrChangeExchange::TDataChange body;
     SerializeImages(body, rop, key, keyTags, oldState, newState, valueTags);
-    const auto table = Self->GetUserTables().at(tableId.PathId.LocalPathId);
-    if (table->CdcStreams.at(pathId).Format == NKikimrSchemeOp::ECdcStreamFormatBinary) {
-        body.SetBinaryChecksum(NBinaryCdc::RowChecksum(table->GetCdcLayout(), body));
-    }
     Sink.AddChange(tableId, pathId, TChangeRecord::EKind::CdcDataChange, body, userCtx);
 }
 

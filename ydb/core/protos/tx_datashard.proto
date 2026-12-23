@@ -3057,9 +3057,6 @@ message TEvApplyReplicationChanges {
             // Reset all columns to default values and apply updates
             TUpdates Reset = 6;
         }
-
-        // Binary CDC binds native cells and tags to the source column layout.
-        optional fixed64 BinaryChecksum = 7;
     }
 
     // Table these changes are applied to

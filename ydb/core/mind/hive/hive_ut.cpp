@@ -11814,6 +11814,84 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     };
 
+    TString ExtractMonLinkQuery(const TString& html, TStringBuf label) {
+        const auto end = html.find(TStringBuilder() << "'>" << label << "</a>");
+        UNIT_ASSERT_C(end != TString::npos, label);
+        const TString prefix = "<a href='?";
+        const auto start = html.rfind(prefix, end);
+        UNIT_ASSERT_C(start != TString::npos, label);
+        return DecodeHtmlPcdata(html.substr(start + prefix.size(), end - start - prefix.size()));
+    }
+
+    Y_UNIT_TEST(TestMonNodeInfoLinkLimit) {
+        TMonDiagnosticsTest test;
+        const TString query = TStringBuilder() << "page=NodeInfo&node=" << test.Runtime.GetNodeId(0);
+        for (const auto& [limit, count] : TVector<std::pair<TString, size_t>>{
+                {"", 3}, {"&tablets=1", 1}, {"&tablets=0", 0}, {"&tablets=100", 3}}) {
+            const TString html = test.Html(query + limit);
+            const TString link = ExtractMonLinkQuery(html, "JSON");
+            UNIT_ASSERT_STRING_CONTAINS(link, TStringBuilder() << "TabletID=" << test.HiveTablet);
+            UNIT_ASSERT_STRING_CONTAINS(link, query);
+            UNIT_ASSERT_STRING_CONTAINS(link, "&format=json");
+            if (limit.empty()) {
+                UNIT_ASSERT(!link.Contains("&tablets="));
+            } else {
+                UNIT_ASSERT_STRING_CONTAINS(link, limit);
+            }
+            const auto json = test.Json(link);
+            UNIT_ASSERT_VALUES_EQUAL(json["Tablets"]["Dummy"]["Count"].GetUIntegerSafe(), 3);
+            const auto& tablets = json["Tablets"]["Dummy"]["Tablets"].GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL(tablets.size(), count);
+            size_t listed = 0;
+            for (ui64 id : test.Tablets) {
+                listed += html.Contains(TStringBuilder() << ">" << id << "</a>");
+            }
+            UNIT_ASSERT_VALUES_EQUAL(listed, count);
+            for (const auto& tablet : tablets) {
+                UNIT_ASSERT_STRING_CONTAINS(html, TStringBuilder() << ">"
+                    << tablet["TabletId"].GetUIntegerSafe() << "</a>");
+            }
+            UNIT_ASSERT_STRING_CONTAINS(html, TStringBuilder() << "<a href='?TabletID=" << test.HiveTablet
+                << "&page=Events&kind=node'>All recent node events</a>");
+        }
+    }
+
+    Y_UNIT_TEST(TestMonEventsLinkLimit) {
+        TMonDiagnosticsTest test;
+        for (const TString& limit : {"", "&max=1", "&max=0", "&max=1024"}) {
+            for (const TString& sourceKind : {"", "&kind=node", "&kind=tablet"}) {
+                const TString html = test.Html("page=Events" + sourceKind + limit);
+                for (const auto& [label, targetKind] : TVector<std::pair<TString, TString>>{
+                        {"all", ""}, {"nodes", "&kind=node"}, {"tablets", "&kind=tablet"}}) {
+                    const TString link = ExtractMonLinkQuery(html, label);
+                    UNIT_ASSERT_VALUES_EQUAL(link, TStringBuilder() << "TabletID=" << test.HiveTablet
+                        << "&page=Events" << targetKind << limit);
+                    const TString targetHtml = test.Html(link);
+                    const auto json = test.Json(link + "&format=json");
+                    const auto& events = json["Events"].GetArraySafe();
+                    if (limit == "&max=1") {
+                        UNIT_ASSERT_VALUES_EQUAL(events.size(), 1);
+                    } else if (limit == "&max=0") {
+                        UNIT_ASSERT(events.empty());
+                    } else {
+                        UNIT_ASSERT(events.size() > 1);
+                        UNIT_ASSERT_VALUES_EQUAL(events, test.Json("page=Events" + targetKind + "&format=json")["Events"].GetArraySafe());
+                    }
+                    for (const auto& event : events) {
+                        if (!targetKind.empty()) {
+                            UNIT_ASSERT_VALUES_EQUAL(event["Kind"].GetStringSafe(), targetKind == "&kind=node" ? "Node" : "Tablet");
+                        }
+                    }
+                    size_t rows = 0;
+                    for (size_t pos = targetHtml.find("<tbody>"); (pos = targetHtml.find("<tr>", pos)) != TString::npos; pos += 4) {
+                        ++rows;
+                    }
+                    UNIT_ASSERT_VALUES_EQUAL(rows, events.size());
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST(TestMonUpdateResourcesValidation) {
         TMonDiagnosticsTest test;
         const ui64 tabletId = test.Tablets.front();

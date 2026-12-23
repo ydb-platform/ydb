@@ -506,7 +506,6 @@ jobs:
         build_target: ${{ matrix.build_target }}
         increment: true
         run_tests: ${{ contains(fromJSON('["relwithdebinfo", "release-asan", "release-tsan", "release-msan"]'), matrix.build_preset) }}
-        ignore_test_result: ${{ matrix.build_preset == 'release-asan' }}
         test_size: ${{ matrix.test_size }}
         test_threads: ${{ matrix.threads_count }}
         put_build_results_to_cache: true

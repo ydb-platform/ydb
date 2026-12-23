@@ -60,10 +60,6 @@ inputs:
     type: string
     required: false
     description: "Pull request number (for workflow_call events)"
-  ignore_test_result:
-    type: boolean
-    default: false
-    description: "If true, failed tests do not fail the job."
 defaults:
   run:
     shell: bash
@@ -363,9 +359,7 @@ runs:
               --build "release" --sanitize="address"
             )
             DASHBOARD_SANITIZER="address"
-            if [ "${{ inputs.ignore_test_result }}" = "true" ]; then
-              IS_TEST_RESULT_IGNORED=1
-            fi
+            IS_TEST_RESULT_IGNORED=1
             ;;
           release-tsan)
             params+=(

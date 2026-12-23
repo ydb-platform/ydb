@@ -685,13 +685,17 @@ private:
     void GetScheme(TImportInfo::TPtr importInfo, ui32 itemIdx, const TActorContext& ctx) {
         Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
         auto& item = importInfo->Items.at(itemIdx);
+        if (item.SchemeGetter) {
+            return;
+        }
 
         YDB_LOG_INFO("TImport::TTxProgress: Get scheme",
             {"info", importInfo->ToString()},
             {"item", item.ToString(itemIdx)},
         );
 
-        item.SchemeGetter = ctx.RegisterWithSameMailbox(CreateSchemeGetter(Self->SelfId(), importInfo, itemIdx, item.ExportItemIV));
+        item.SchemeGetter = ctx.RegisterWithSameMailbox(CreateSchemeGetter(
+            Self->SelfId(), importInfo, itemIdx, item.ExportItemIV, GetLiveImportDatabase(Self, *importInfo)));
         Self->RunningImportSchemeGetters.emplace(item.SchemeGetter);
     }
 
@@ -1976,7 +1980,7 @@ private:
     void OnSchemeResult(TTransactionContext& txc, const TActorContext& ctx) {
         Y_ABORT_UNLESS(SchemeResult);
 
-        const auto& msg = *SchemeResult->Get();
+        auto& msg = *SchemeResult->Get();
 
         YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemeResult",
             {"id", msg.ImportId},
@@ -1984,40 +1988,35 @@ private:
             {"success", msg.Success},
         );
 
-        if (!Self->Imports.contains(msg.ImportId)) {
-            YDB_LOG_ERROR("TImport::TTxProgress: OnSchemeResult received unknown id",
-                {"id", msg.ImportId},
-            );
-            Self->RunningImportSchemeGetters.erase(SchemeResult->Sender);
+        auto it = Self->Imports.find(msg.ImportId);
+        if (it == Self->Imports.end() || it->second->State != EState::Waiting
+                || msg.ItemIdx >= it->second->Items.size()) {
             return;
         }
 
-        TImportInfo::TPtr importInfo = Self->Imports.at(msg.ImportId);
-        if (msg.ItemIdx >= importInfo->Items.size()) {
-            YDB_LOG_ERROR("TImport::TTxProgress: OnSchemeResult received unknown item",
-                {"id", msg.ImportId},
-                {"item", msg.ItemIdx},
-            );
-            Self->RunningImportSchemeGetters.erase(SchemeResult->Sender);
-            return;
-        }
-
-        NIceDb::TNiceDb db(txc.DB);
-
+        TImportInfo::TPtr importInfo = it->second;
         auto& item = importInfo->Items.at(msg.ItemIdx);
+        if (item.State != EState::GetScheme || !item.SchemeGetter || item.SchemeGetter != SchemeResult->Sender) {
+            return;
+        }
+
         Self->RunningImportSchemeGetters.erase(std::exchange(item.SchemeGetter, {}));
 
-        if (importInfo->State == EState::Cancelled || importInfo->State == EState::Done) {
-            // A late getter reply must not resurrect a finished import
-            YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemeResult dropped, import is finished",
-                {"id", msg.ImportId},
-                {"item", msg.ItemIdx},
-            );
-            return;
-        }
-
+        NIceDb::TNiceDb db(txc.DB);
         if (!msg.Success) {
             return CancelAndPersist(db, importInfo, msg.ItemIdx, msg.Error, "cannot get scheme");
+        }
+
+        if (msg.ValidatedColumns) {
+            if (ctx.Monotonic() >= msg.ValidationDeadline) {
+                return CancelAndPersist(db, importInfo, msg.ItemIdx,
+                    "KQP column expression validation timed out", "cannot get scheme");
+            }
+            if (!IsInLiveImportDatabase(Self, *importInfo, item.DstPathName)) {
+                return CancelAndPersist(db, importInfo, msg.ItemIdx,
+                    "Import destination no longer belongs to the validated database", "cannot get scheme");
+            }
+            item.ValidatedColumns = std::move(*msg.ValidatedColumns);
         }
 
         if (IsCreatedByQuery(item)) {
@@ -2557,6 +2556,13 @@ private:
 
         Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
         auto& item = importInfo->Items.at(itemIdx);
+
+        if (item.State == EState::CreateSchemeObject && item.ValidatedColumns
+                && !IsInLiveImportDatabase(Self, *importInfo, item.DstPathName)) {
+            Self->TxIdToImport.erase(txId);
+            return CancelAndPersist(db, importInfo, itemIdx,
+                "Import destination no longer belongs to the validated database", "create destination failed");
+        }
 
         if (IsCreatedByQuery(item)) {
             // As for created by query objects query must be compiled to execute

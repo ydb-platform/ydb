@@ -235,6 +235,14 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     modifyScheme.SetInternal(true);
 
     const TPath domainPath = TPath::Init(importInfo.DomainPathId, ss);
+    if (!domainPath.IsResolved() || domainPath.IsDeleted() || domainPath.IsUnderDeleting()) {
+        error = "Import destination database no longer exists";
+        return nullptr;
+    }
+    if (item.ValidatedColumns && !IsInLiveImportDatabase(ss, importInfo, item.DstPathName)) {
+        error = "Import destination no longer belongs to the validated database";
+        return nullptr;
+    }
 
     std::pair<TString, TString> wdAndPath;
     if (!TrySplitPathByDb(item.DstPathName, domainPath.PathString(), wdAndPath, error)) {
@@ -262,8 +270,15 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
 
         Y_ABORT_UNLESS(ss->TableProfilesLoaded);
         Ydb::StatusIds::StatusCode status;
-        if (!FillTableDescription(modifyScheme, *item.Table, ss->TableProfiles, status, error, true)) {
+        if (!FillTableDescription(modifyScheme, *item.Table, ss->TableProfiles, status, error, true,
+                item.ValidatedColumns.Get())) {
             return nullptr;
+        }
+
+        if (item.ValidatedColumns) {
+            auto* applyIf = modifyScheme.AddApplyIf();
+            applyIf->SetPathOwnerId(importInfo.DomainPathId.OwnerId);
+            applyIf->SetPathId(importInfo.DomainPathId.LocalPathId);
         }
 
         const bool physicalBloomOnly = !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
@@ -453,11 +468,17 @@ static NKikimrSchemeOp::TTableDescription RebuildTableDescription(
     }
 
     for (const auto& column : scheme.columns()) {
+        // The row conversion treats an unspecified generated mode as VIRTUAL.
+        if (column.has_generated_from_expression()
+                && column.generated_from_expression().mode() != Ydb::Table::GeneratedExpression::MODE_STORED) {
+            continue;
+        }
+
         auto it = columnNameToIdx.find(column.name());
         Y_ABORT_UNLESS(it != columnNameToIdx.end());
 
         Y_ABORT_UNLESS(it->second < src.ColumnsSize());
-        tableDesc.MutableColumns()->Add()->CopyFrom(src.GetColumns(it->second));
+        tableDesc.AddColumns()->CopyFrom(src.GetColumns(it->second));
     }
 
     for (const auto& stat : scheme.statistics()) {

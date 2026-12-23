@@ -1373,6 +1373,42 @@ Y_UNIT_TEST_SUITE(TIntegrityManagerTest) {
         UNIT_ASSERT_EQUAL(ReadReadyResult(manager, key, 0, IntegrityUnitSize).ReadPlan.Kind, TReadPlan::AllZero);
     }
 
+    Y_UNIT_TEST(DirectBlockGroupDeletionQuarantinesOnlySelectedExtent) {
+        NIntegrityTest::TFixture manager(TinyChunkSize, TestDDiskId, TestPDiskGuid);
+        TChunkIdx nextChunk = 755;
+        for (ui32 i = 0; i < 4; ++i) {
+            MakeReady(manager, TKey{40, i}, 650 + i, &nextChunk);
+        }
+        const TKey removed{40, 2};
+        const TKey survivor{40, 3};
+        const TKey pending{40, 4};
+        const auto old = *manager.FindExtentRef(removed);
+        const auto kept = *manager.FindExtentRef(survivor);
+        auto writer = manager.PrepareWrite(survivor, 0, IntegrityUnitSize);
+        UNIT_ASSERT(manager.HasInFlightOperations(survivor));
+        UNIT_ASSERT(!manager.HasInFlightOperations(removed));
+        manager.PrepareChunkDeletion(removed);
+        UNIT_ASSERT_VALUES_EQUAL(manager.SnapshotMapping().Extents.size(), 3);
+        UNIT_ASSERT(!manager.FindExtentRef(removed));
+        manager.StartExtent(pending, 660);
+        UNIT_ASSERT_VALUES_EQUAL(Drain(manager).Allocations.size(), 1);
+        UNIT_ASSERT(!manager.FindExtentRef(pending));
+        manager.CommitChunkDeletion(removed);
+        manager.NotifyCompleted();
+        UNIT_ASSERT(manager.TakeReleasableIntegrityChunks().empty());
+        const auto* reused = manager.FindExtentRef(pending);
+        UNIT_ASSERT(reused);
+        UNIT_ASSERT_VALUES_EQUAL(reused->IntegrityChunkIdx, old.IntegrityChunkIdx);
+        UNIT_ASSERT_VALUES_EQUAL(reused->ExtentSlot, old.ExtentSlot);
+        UNIT_ASSERT_GT(reused->VChunkGeneration, old.VChunkGeneration);
+        UNIT_ASSERT_VALUES_EQUAL(manager.FindExtentRef(survivor)->VChunkGeneration, kept.VChunkGeneration);
+        UNIT_ASSERT(manager.HasInFlightOperations(survivor));
+        writer.Cancel();
+        auto work = Drain(manager);
+        CompleteWrites(manager, work.Writes);
+        UNIT_ASSERT(manager.IsExtentReady(pending));
+    }
+
     Y_UNIT_TEST(PreparedDeletionQuarantinesSlotsUntilCommit) {
         NIntegrityTest::TFixture manager(TinyChunkSize, TestDDiskId, TestPDiskGuid); // 4 extents per chunk
         TChunkIdx nextIntegrityChunkIdx = 755;

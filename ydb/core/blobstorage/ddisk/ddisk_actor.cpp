@@ -477,7 +477,7 @@ namespace {
             FailDirectIoOp(std::move(op));
         }
 
-        RejectPendingDDiskQueries(NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR, GetBrokenReason());
+        RejectPendingDDiskQueries(GetBrokenReason());
 
         CancelPendingSyncSources();
         for (auto& [_, allocation] : DataChunkAllocationsInFlight) {
@@ -553,6 +553,7 @@ namespace {
             hFunc(TEvRead, handleQuery)
             hFunc(TEvSync, handleQuery)
             hFunc(TEvDeleteTabletChunks, handleQuery)
+            hFunc(TEvDeleteDirectBlockGroupChunks, handleQuery)
             hFunc(TEvPrivate::TEvIssuePersistentBufferChunkAllocation, Handle)
             hFunc(TEvPrivate::TEvDeallocatePersistentBufferChunk, Handle)
 
@@ -617,6 +618,7 @@ namespace {
             hFunc(TEvPrivate::TEvProcessPersistentBufferRemoval, Handle)
             hFunc(TEvConnect, Handle)
             hFunc(TEvDisconnect, Handle)
+            hFunc(TEvDeleteDirectBlockGroupChunks, Handle)
             hFunc(TEvWritePersistentBuffer, Handle)
             hFunc(TEvReadPersistentBuffer, Handle)
             hFunc(TEvErasePersistentBuffer, Handle)
@@ -704,6 +706,7 @@ namespace {
             REJECT_QUERY(RegisterPersistentBuffer, nullptr)
             REJECT_QUERY(UnregisterPersistentBuffer, nullptr)
             REJECT_QUERY(DeleteTabletChunks, nullptr)
+            REJECT_QUERY(DeleteDirectBlockGroupChunks, nullptr)
             REJECT_QUERY(WritePersistentBuffer, &Counters.Interface.WritePersistentBuffer)
             REJECT_QUERY(ReadPersistentBuffer, &Counters.Interface.ReadPersistentBuffer)
             REJECT_QUERY(ErasePersistentBuffer, &Counters.Interface.ErasePersistentBuffer)
@@ -737,8 +740,7 @@ namespace {
         SendReply(ev, std::move(reply));
     }
 
-    void TDDiskActor::RejectPendingDDiskQueries(
-            NKikimrBlobStorage::NDDisk::TReplyStatus::E status, const TString& reason) {
+    void TDDiskActor::RejectPendingDDiskQueries(const TString& reason) {
         for (auto& [tabletId, tablet] : Tablets) {
             auto& chunks = tablet.ChunkRefs;
             Y_UNUSED(tabletId);
@@ -752,12 +754,12 @@ namespace {
             }
         }
 
-        for (const auto& [tabletId, pending] : TabletChunkDeletionReplies) {
-            Y_UNUSED(tabletId);
-            SendReply(pending.ReplyTo, pending.Cookie, pending.InterconnectSession,
-                std::make_unique<TEvDeleteTabletChunksResult>(status, reason));
+        // These deletions passed admission. A submitted snapshot may already
+        // be durable even though the actor cannot confirm its outcome.
+        for (const auto& [_, pending] : ChunkDeletions) {
+            ReplyChunkDeletion(pending, NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR, reason);
         }
-        TabletChunkDeletionReplies.clear();
+        ChunkDeletions.clear();
     }
 
     void TDDiskActor::RejectQueuedQueries() {
@@ -770,7 +772,7 @@ namespace {
             }
         };
         drain(PendingQueries);
-        RejectPendingDDiskQueries(TStatus::SESSION_MISMATCH, TString(StoppingReason));
+        RejectPendingDDiskQueries(TString(StoppingReason));
         *Counters.PersistentBuffer.PendingEventsQueueSize -= PendingPersistentBufferEvents.size();
         drain(PendingPersistentBufferEvents);
 
@@ -804,6 +806,7 @@ namespace {
             hFunc(TEvRegisterPersistentBuffer, reject)
             hFunc(TEvUnregisterPersistentBuffer, reject)
             hFunc(TEvDeleteTabletChunks, reject)
+            hFunc(TEvDeleteDirectBlockGroupChunks, reject)
             hFunc(TEvWritePersistentBuffer, reject)
             hFunc(TEvReadPersistentBuffer, reject)
             hFunc(TEvErasePersistentBuffer, reject)

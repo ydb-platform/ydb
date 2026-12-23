@@ -59,21 +59,31 @@ std::pair<TIntegrityManager::TExtent, TIntegrityManager::TWork> TIntegrityManage
     return {TExtent(std::move(completion)), TakeWork()};
 }
 
+void TIntegrityManager::PrepareChunkDeletion(TDataChunkKey key) {
+    auto& extent = Extents.at(key);
+    Y_ABORT_UNLESS(!extent.DeletionPending);
+    extent.DeletionPending = true;
+
+    // A pending extent has no physical slot yet. Keep it out of assignment
+    // until the deletion record commits and the extent can be erased.
+    if (!extent.Completion->Placed) {
+        std::erase(PendingExtents, key);
+    }
+}
+
+void TIntegrityManager::CommitChunkDeletion(TDataChunkKey key) {
+    const auto it = Extents.find(key);
+    Y_ABORT_UNLESS(it != Extents.end() && it->second.DeletionPending);
+    FreeExtent(key, it->second);
+    Extents.erase(it);
+}
+
 void TIntegrityManager::PrepareTabletChunksDeletion(ui64 tabletId) {
     bool found = false;
-    for (auto& [key, extent] : Extents) {
-        if (key.TabletId != tabletId) {
-            continue;
-        }
-        Y_ABORT_UNLESS(!extent.DeletionPending);
-        extent.DeletionPending = true;
-        found = true;
-
-        // A pending extent has no durable mapping and no physical slot yet. Stop it from being
-        // assigned while the deletion record is in flight; CommitTabletChunksDeletion will erase
-        // the extent itself.
-        if (!extent.Completion->Placed) {
-            std::erase(PendingExtents, key);
+    for (const auto& [key, _] : Extents) {
+        if (key.TabletId == tabletId) {
+            PrepareChunkDeletion(key);
+            found = true;
         }
     }
     Y_ABORT_UNLESS(found, "tablet deletion has no integrity extents, TabletId# %" PRIu64, tabletId);
@@ -82,13 +92,10 @@ void TIntegrityManager::PrepareTabletChunksDeletion(ui64 tabletId) {
 void TIntegrityManager::CommitTabletChunksDeletion(ui64 tabletId) {
     bool found = false;
     for (auto it = Extents.begin(); it != Extents.end(); ) {
-        if (it->first.TabletId == tabletId) {
-            Y_ABORT_UNLESS(it->second.DeletionPending);
+        const auto key = (it++)->first;
+        if (key.TabletId == tabletId) {
+            CommitChunkDeletion(key);
             found = true;
-            FreeExtent(it->first, it->second);
-            Extents.erase(it++);
-        } else {
-            ++it;
         }
     }
     Y_ABORT_UNLESS(found, "tablet deletion was not prepared, TabletId# %" PRIu64, tabletId);
@@ -504,15 +511,24 @@ bool TIntegrityManager::GetBlockChecksum(TDataChunkKey key, ui32 blockIdx, ui64*
     return true;
 }
 
+bool TIntegrityManager::HasInFlightOperations(TDataChunkKey key) const {
+    const auto it = Extents.find(key);
+    if (it == Extents.end()) {
+        return false;
+    }
+    for (const auto& [_, entry] : it->second.Cache) {
+        if (entry.use_count() > 1 || entry->State == ECacheState::WaitingRead
+                || entry->State == ECacheState::WaitingWrite || !entry->Writers.empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool TIntegrityManager::HasInFlightOperationsForTablet(ui64 tabletId) const {
-    for (const auto& [key, extent] : Extents) {
-        if (key.TabletId == tabletId) {
-            for (const auto& [_, entry] : extent.Cache) {
-                if (entry.use_count() > 1 || entry->State == ECacheState::WaitingRead
-                        || entry->State == ECacheState::WaitingWrite || !entry->Writers.empty()) {
-                    return true;
-                }
-            }
+    for (const auto& [key, _] : Extents) {
+        if (key.TabletId == tabletId && HasInFlightOperations(key)) {
+            return true;
         }
     }
     return false;

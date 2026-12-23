@@ -75,7 +75,7 @@ public:
     // Live client/metadata/format runners and aggregates which keep their own records.
     static size_t RequestWaiters(const TDDiskActor& actor) {
         return actor.DataRequestsInFlight + actor.SyncsInFlight.size()
-            + actor.TabletChunkDeletionReplies.size();
+            + actor.ChunkDeletions.size();
     }
 
     // Actor-work guards, including metadata and format runners.

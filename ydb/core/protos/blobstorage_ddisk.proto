@@ -237,6 +237,15 @@ message TEvDeleteTabletChunksResult {
 
 }
 
+message TEvDeleteDirectBlockGroupChunks {
+    TRequestCredentials Credentials = 1;
+}
+
+message TEvDeleteDirectBlockGroupChunksResult {
+    TReplyStatus.E Status = 1;
+    optional string ErrorReason = 2;
+}
+
 message TEvWritePersistentBuffer {
     TRequestCredentials Credentials = 1;
     TBlockSelector Selector = 2;

@@ -18,7 +18,7 @@ namespace NKikimr::NDDisk {
             SendReply(*ev, std::make_unique<TEvSyncResult>(status, std::move(reason)));
         };
 
-        if (TabletChunkDeletionsInFlight.contains(creds.TabletId)) {
+        if (DeletionBlocks(creds)) {
             reject(TStatus::BUSY, "tablet chunk deletion is in flight");
             return;
         }
@@ -76,6 +76,11 @@ namespace NKikimr::NDDisk {
             return;
         }
 
+        if (DeletionBlocks(creds, vchunk)) {
+            reject(TStatus::BUSY, "chunk deletion is in flight");
+            return;
+        }
+
         for (const auto& input : sync->Requests) {
             // Logical source bytes admitted to this Sync, including overlapping ranges.
             sync->RequestedBytes += input.Selector.Size;
@@ -105,7 +110,7 @@ namespace NKikimr::NDDisk {
         Y_ABORT_UNLESS(SyncsInFlight.emplace(sync->Id, sync).second);
 
         ev.Reset(nullptr);
-        ExecuteDataWrite(std::move(write), nullptr);
+        ExecuteDataWrite(std::move(write));
     }
 
     void TDDiskActor::SendSyncSourceRead(TDataWrite& write, const TSyncReadRequest& input) {

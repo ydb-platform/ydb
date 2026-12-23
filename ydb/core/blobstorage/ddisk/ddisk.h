@@ -153,6 +153,8 @@ namespace NKikimr::NDDisk {
             EvGetTabletStats,
             EvTabletStats,
             EvTabletStatsChanged,
+            EvDeleteDirectBlockGroupChunks,
+            EvDeleteDirectBlockGroupChunksResult,
         };
     };
 
@@ -554,6 +556,8 @@ struct TPersistentBufferFormat {
     struct TEvPersistentBufferInfo;
     struct TEvDeleteTabletChunks;
     struct TEvDeleteTabletChunksResult;
+    struct TEvDeleteDirectBlockGroupChunks;
+    struct TEvDeleteDirectBlockGroupChunksResult;
     struct TEvRegisterPersistentBufferResult;
     struct TEvUnregisterPersistentBufferResult;
 
@@ -1171,6 +1175,30 @@ struct TPersistentBufferFormat {
 
         TEvDeleteTabletChunksResult(NKikimrBlobStorage::NDDisk::TReplyStatus::E status,
                 const std::optional<TString>& errorReason = std::nullopt) {
+            Record.SetStatus(status);
+            if (errorReason) {
+                Record.SetErrorReason(*errorReason);
+            }
+        }
+    };
+
+    DECLARE_DDISK_EVENT(DeleteDirectBlockGroupChunks) {
+        using TResult = TEvDeleteDirectBlockGroupChunksResult;
+
+        TEvDeleteDirectBlockGroupChunks() = default;
+
+        explicit TEvDeleteDirectBlockGroupChunks(const TQueryCredentials& creds) {
+            creds.SerializeForRequest(Record.MutableCredentials());
+        }
+    };
+
+    DECLARE_DDISK_EVENT(DeleteDirectBlockGroupChunksResult) {
+        TEvDeleteDirectBlockGroupChunksResult() = default;
+
+        TEvDeleteDirectBlockGroupChunksResult(
+            NKikimrBlobStorage::NDDisk::TReplyStatus::E status,
+            const std::optional<TString>& errorReason = std::nullopt)
+        {
             Record.SetStatus(status);
             if (errorReason) {
                 Record.SetErrorReason(*errorReason);

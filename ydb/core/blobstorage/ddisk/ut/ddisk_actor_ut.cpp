@@ -2956,6 +2956,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             AssertStoppingRejects<NDDisk::TEvRead>(ctx, disk.ServiceId);
             AssertStoppingRejects<NDDisk::TEvSync>(ctx, disk.ServiceId);
             AssertStoppingRejects<NDDisk::TEvDeleteTabletChunks>(ctx, disk.ServiceId);
+            AssertStoppingRejects<NDDisk::TEvDeleteDirectBlockGroupChunks>(ctx, disk.ServiceId);
 
             // A timeout while callbacks still own the actor cannot retire it.
             SendToDDisk(ctx, disk.ServiceId, NActors::NewEvent<NDDisk::TDDiskActor::TEvPrivate::TEvStopIoTimeout>());
@@ -4306,6 +4307,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         auto deletion = SendToDDiskAndWait<NDDisk::TEvDeleteTabletChunksResult>(
             ctx, disk.ServiceId, new NDDisk::TEvDeleteTabletChunks(creds));
         AssertStatus(deletion, TReplyStatus::BUSY);
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvDeleteDirectBlockGroupChunksResult>(
+            ctx, disk.ServiceId, new NDDisk::TEvDeleteDirectBlockGroupChunks(creds)), TReplyStatus::BUSY);
 
         std::vector<ui64> journal;
         ctx.Runtime.FilterEnqueue = [&](ui32, std::unique_ptr<IEventHandle>& ev, ISchedulerCookie*, TInstant) {
@@ -10867,6 +10870,415 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         }
     }
 
+    Y_UNIT_TEST(DirectBlockGroupFirstWriterOwnsPendingAllocation) {
+        for (const bool router : {false, true}) {
+            TControlledDDisk f(router);
+            auto other = f.Creds;
+            other.DirectBlockGroupIndex = 0x100ff;
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvConnect(other), 501);
+            other.ConnectionToken.emplace(f.Reply<NDDisk::TEvConnectResult>(501, TReplyStatus::OK).GetConnectionToken());
+
+            // The source reply arrives after another group claims the destination.
+            f.Sync(0, BlockSize, 502, true, true, 32);
+            f.Until([&] {
+                return f.Sources.size() == 1;
+            });
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvDeleteDirectBlockGroupChunks(f.Creds), 503);
+            f.Reply<NDDisk::TEvDeleteDirectBlockGroupChunksResult>(503, TReplyStatus::BUSY);
+            f.HoldLogs = true;
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, MakeWrite(other, 32, 2 * BlockSize, MakeData('A', BlockSize)).release(), 504);
+            f.Until([&] {
+                return !f.Io.empty();
+            });
+            f.Write(3 * BlockSize, 'B', 505, 32);
+            f.Reply<NDDisk::TEvWriteResult>(505, TReplyStatus::INCORRECT_REQUEST);
+            f.AnswerSource(0, 'S');
+            f.Until([&] {
+                return f.Sources.size() == 2;
+            });
+            f.AnswerSource(1, 'T');
+            const auto& result = f.Reply<NDDisk::TEvSyncResult>(502, TReplyStatus::ERROR);
+            UNIT_ASSERT_VALUES_EQUAL(result.SegmentResultsSize(), 2);
+            for (const auto& segment : result.GetSegmentResults()) {
+                UNIT_ASSERT(segment.GetStatus() == TReplyStatus::INCORRECT_REQUEST);
+            }
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvDeleteDirectBlockGroupChunks(other), 506);
+            f.Reply<NDDisk::TEvDeleteDirectBlockGroupChunksResult>(506, TReplyStatus::BUSY);
+            f.FinishIo();
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvDeleteDirectBlockGroupChunks(other), 507);
+            f.Reply<NDDisk::TEvDeleteDirectBlockGroupChunksResult>(507, TReplyStatus::BUSY);
+            for (const auto& log : f.Logs) {
+                f.CompleteLog(*log);
+            }
+            f.Reply<NDDisk::TEvWriteResult>(504, TReplyStatus::OK);
+            UNIT_ASSERT_VALUES_EQUAL(f.DurableLogs.back().first.GetIncrement().GetDataChunk().GetDirectBlockGroupIndex(),
+                other.DirectBlockGroupIndex);
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvRead(other, {32, 2 * BlockSize, BlockSize}, {true}), 508);
+            f.FinishIo();
+            const auto& read = f.Reply<NDDisk::TEvReadResult>(508, TReplyStatus::OK);
+            const auto expected = MakeData('A', BlockSize);
+            UNIT_ASSERT_VALUES_EQUAL(read.GetChecksums(0), MakeBlockChecksums(expected)[0]);
+            UNIT_ASSERT_VALUES_EQUAL(f.Replies.back()->Get<NDDisk::TEvReadResult>()->GetPayload(0).ConvertToString(), expected);
+            f.Shutdown();
+        }
+    }
+
+    Y_UNIT_TEST(DeleteDirectBlockGroupChunksProtectsKeysAndReplacement) {
+        for (const bool checksums : {false, true}) {
+            TControlledDDisk f(false, checksums);
+            f.Initialize();
+            auto other = f.Creds;
+            other.DirectBlockGroupIndex = 1;
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvConnect(other), 490);
+            other.ConnectionToken.emplace(f.Reply<NDDisk::TEvConnectResult>(490, TReplyStatus::OK).GetConnectionToken());
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvRead(other, {0, 0, BlockSize}, {true}), 491);
+            f.Until([&] {
+                return !f.Io.empty();
+            });
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvDeleteDirectBlockGroupChunks(f.Creds), 492);
+            f.Reply<NDDisk::TEvDeleteDirectBlockGroupChunksResult>(492, TReplyStatus::BUSY);
+            f.FinishIo();
+            f.Reply<NDDisk::TEvReadResult>(491, TReplyStatus::OK);
+
+            f.HoldLogs = true;
+            const auto old = f.Creds;
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvDeleteDirectBlockGroupChunks(old), 493);
+            f.Until([&] {
+                return f.Logs.size() == 1;
+            });
+            ++f.Creds.DDiskSessionSeqNo;
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvConnect(f.Creds), 494);
+            f.Creds.ConnectionToken.emplace(f.Reply<NDDisk::TEvConnectResult>(494, TReplyStatus::OK).GetConnectionToken());
+            for (ui32 phase = 0; phase <= ui32(checksums); ++phase) {
+                const ui32 cookie = 500 + phase * 10;
+                f.Until([&] {
+                    return f.Logs.size() == phase + 1;
+                });
+                f.Write(0, 'Z', cookie, 42);
+                f.Reply<NDDisk::TEvWriteResult>(cookie, TReplyStatus::BUSY);
+                SendToDDisk(f.Ctx, f.Disk.ServiceId, MakeWrite(other, 0, 0, MakeData('B', BlockSize)).release(), cookie + 1);
+                f.Reply<NDDisk::TEvWriteResult>(cookie + 1, TReplyStatus::BUSY);
+                const auto internal = NDDisk::TQueryCredentials::ForInternal(990, 1, other.DDiskInstanceGuid, 1);
+                SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvRead(internal, {0, 0, BlockSize}, {true}), cookie + 2);
+                f.Reply<NDDisk::TEvReadResult>(cookie + 2, TReplyStatus::BUSY);
+                SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvDeleteTabletChunks(internal), cookie + 3);
+                f.Reply<NDDisk::TEvDeleteTabletChunksResult>(cookie + 3, TReplyStatus::BUSY);
+                SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvDeleteDirectBlockGroupChunks(other), cookie + 4);
+                f.Reply<NDDisk::TEvDeleteDirectBlockGroupChunksResult>(cookie + 4, TReplyStatus::BUSY);
+                auto sync = std::make_unique<NDDisk::TEvSync>(other);
+                sync->AddSegmentFromDDisk(MakeSyncSourceId(181, 1), 42, {0, 0, BlockSize});
+                SendToDDisk(f.Ctx, f.Disk.ServiceId, sync.release(), cookie + 5);
+                f.Reply<NDDisk::TEvSyncResult>(cookie + 5, TReplyStatus::BUSY);
+                SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvRead(other, {42, 0, BlockSize}, {true}), cookie + 6);
+                f.Reply<NDDisk::TEvReadResult>(cookie + 6, TReplyStatus::OK);
+                UNIT_ASSERT(f.Sources.empty());
+                UNIT_ASSERT(f.Io.empty());
+                UNIT_ASSERT_VALUES_EQUAL(f.Logs.size(), phase + 1);
+                UNIT_ASSERT(std::none_of(f.Replies.begin(), f.Replies.end(), [](const auto& ev) {
+                    return ev->Cookie == 493;
+                }));
+                f.CompleteLog(*f.Logs[phase]);
+            }
+            f.Reply<NDDisk::TEvDeleteDirectBlockGroupChunksResult>(493, TReplyStatus::OK);
+            f.HoldLogs = false;
+            f.Write(0, 'Z', 530);
+            f.FinishIo();
+            f.Reply<NDDisk::TEvWriteResult>(530, TReplyStatus::OK);
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvDeleteDirectBlockGroupChunks(old), 531);
+            f.Reply<NDDisk::TEvDeleteDirectBlockGroupChunksResult>(531, TReplyStatus::SESSION_MISMATCH);
+            f.Read(0, BlockSize, 532);
+            f.FinishIo();
+            f.Reply<NDDisk::TEvReadResult>(532, TReplyStatus::OK);
+            UNIT_ASSERT_VALUES_EQUAL(f.Replies.back()->Get<NDDisk::TEvReadResult>()->GetPayload(0).ConvertToString(),
+                MakeData('Z', BlockSize));
+            f.Shutdown();
+        }
+    }
+
+    Y_UNIT_TEST(DeleteDirectBlockGroupChunksConflictsWithForeignSync) {
+        TControlledDDisk f(false);
+        f.Initialize();
+        const auto owner = f.Creds;
+        f.Creds = NDDisk::TQueryCredentials::ToDDisk(990, 1, 0, std::nullopt, 1);
+        SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvConnect(f.Creds), 510);
+        f.Creds.ConnectionToken.emplace(f.Reply<NDDisk::TEvConnectResult>(510, TReplyStatus::OK).GetConnectionToken());
+        f.Sync(BlockSize, BlockSize, 511);
+        f.Until([&] {
+            return f.Sources.size() == 1;
+        });
+        SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvDeleteDirectBlockGroupChunks(owner), 512);
+        f.Reply<NDDisk::TEvDeleteDirectBlockGroupChunksResult>(512, TReplyStatus::BUSY);
+        f.AnswerSource(0, 'B');
+        const auto& result = f.Reply<NDDisk::TEvSyncResult>(511, TReplyStatus::ERROR);
+        UNIT_ASSERT(result.GetSegmentResults(0).GetStatus() == TReplyStatus::INCORRECT_REQUEST);
+        SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvDeleteDirectBlockGroupChunks(owner), 513);
+        f.Reply<NDDisk::TEvDeleteDirectBlockGroupChunksResult>(513, TReplyStatus::OK);
+        f.Shutdown();
+    }
+
+    Y_UNIT_TEST(DeleteDirectBlockGroupChunksWaitsForAllocationLog) {
+        using TDelete = NDDisk::TEvDeleteDirectBlockGroupChunks;
+        for (bool fail : {false, true}) {
+            TControlledDDisk f(false);
+            f.Initialize();
+            auto other = NDDisk::TQueryCredentials::ToDDisk(990, 1, 0, std::nullopt, 1);
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvConnect(other), 601);
+            other.ConnectionToken.emplace(f.Reply<NDDisk::TEvConnectResult>(601, TReplyStatus::OK).GetConnectionToken());
+            f.HoldLogs = true;
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, MakeWrite(other, 33, 0, MakeData('B', BlockSize)).release(), 602);
+            f.FinishIo();
+            UNIT_ASSERT_VALUES_EQUAL(f.Logs.size(), 1);
+            const auto& increment = *f.Logs.front()->Get<NPDisk::TEvLog>();
+            UNIT_ASSERT(TTestContext::ParseChunkMapLog(increment).HasIncrement());
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, new TDelete(f.Creds), 603);
+            f.Read(0, BlockSize, 604);
+            f.Reply<NDDisk::TEvReadResult>(604, TReplyStatus::BUSY);
+            UNIT_ASSERT_VALUES_EQUAL_C(f.Logs.size(), 1, "deletion must not snapshot an unconfirmed increment");
+            // Later allocations can do I/O, but cannot keep moving the
+            // snapshot's dependency forward while the first log is held.
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, MakeWrite(other, 34, 0, MakeData('C', BlockSize)).release(), 606);
+            f.FinishIo();
+            UNIT_ASSERT_VALUES_EQUAL(f.Logs.size(), 1);
+            if (fail) {
+                auto error = NActors::MakeEventUnique<NPDisk::TEvLogResult>(
+                    NKikimrProto::OUT_OF_SPACE, 0, "allocation rejected at RED", 0);
+                error->Results.emplace_back(increment.Lsn, increment.Cookie);
+                SendToDDisk(f.Ctx, f.Disk.ServiceId, error.release(), f.Logs.front()->Cookie);
+                f.Reply<TDelete::TResult>(603, TReplyStatus::ERROR);
+                f.Reply<NDDisk::TEvWriteResult>(602, TReplyStatus::SESSION_MISMATCH);
+                f.Reply<NDDisk::TEvWriteResult>(606, TReplyStatus::SESSION_MISMATCH);
+                UNIT_ASSERT_VALUES_EQUAL(f.Logs.size(), 1);
+            } else {
+                f.CompleteLog(*f.Logs.front());
+                f.Reply<NDDisk::TEvWriteResult>(602, TReplyStatus::OK);
+                f.Until([&] {
+                    return f.Logs.size() == 3;
+                });
+                const auto& deletion = *f.Logs[1]->Get<NPDisk::TEvLog>();
+                UNIT_ASSERT_GT(deletion.Lsn, increment.Lsn);
+                const auto map = TTestContext::ParseChunkMapLog(deletion);
+                UNIT_ASSERT_VALUES_EQUAL(map.GetSnapshot().TabletRecordsSize(), 1);
+                const auto& kept = map.GetSnapshot().GetTabletRecords(0);
+                UNIT_ASSERT_VALUES_EQUAL(kept.ChunkRefsSize(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(kept.GetChunkRefs(0).GetVChunkIndex(), 33);
+                UNIT_ASSERT_VALUES_EQUAL(kept.GetChunkRefs(0).GetDirectBlockGroupIndex(), 1);
+                const auto& later = *f.Logs.back()->Get<NPDisk::TEvLog>();
+                UNIT_ASSERT_GT(later.Lsn, deletion.Lsn);
+                const auto laterRecord = TTestContext::ParseChunkMapLog(later);
+                UNIT_ASSERT_VALUES_EQUAL(laterRecord.GetIncrement().GetDataChunk().GetVChunkIndex(), 34);
+                f.CompleteLog(*f.Logs[1]);
+                f.Pump();
+                UNIT_ASSERT_VALUES_EQUAL(f.Logs.size(), 3);
+                f.CompleteLog(*f.Logs.back());
+                f.Reply<NDDisk::TEvWriteResult>(606, TReplyStatus::OK);
+                f.Reply<TDelete::TResult>(603, TReplyStatus::OK);
+                f.Read(0, BlockSize, 605);
+                f.Reply<NDDisk::TEvReadResult>(605, TReplyStatus::SESSION_MISMATCH);
+            }
+            f.Shutdown();
+        }
+    }
+
+    Y_UNIT_TEST(DeleteDirectBlockGroupChunksConcurrentSnapshots) {
+        using TDelete = NDDisk::TEvDeleteDirectBlockGroupChunks;
+        TControlledDDisk::TPersistedImage image;
+        {
+            TControlledDDisk f(false);
+            f.Initialize();
+            const auto connect = [&](ui64 tablet, ui32 group, ui64 cookie) {
+                auto creds = NDDisk::TQueryCredentials::ToDDisk(tablet, 1, 0, std::nullopt, group);
+                SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvConnect(creds), cookie);
+                const auto& r = f.Reply<NDDisk::TEvConnectResult>(cookie, TReplyStatus::OK);
+                creds.ConnectionToken.emplace(r.GetConnectionToken());
+                creds.DDiskInstanceGuid = r.GetDDiskInstanceGuid();
+                return creds;
+            };
+            const auto zero = f.Creds;
+            const auto one = connect(990, 1, 601);
+            const auto other = connect(991, 0, 602);
+            const auto firstChunk = f.DurableLogs.back().first.GetIncrement().GetDataChunk().GetChunkIdx();
+
+            f.Sync(0, BlockSize, 603, true, false, 32);
+            f.Until([&] {
+                return f.Sources.size() == 1;
+            });
+            f.AnswerSource(0, 'B');
+            f.FinishIo();
+            f.Reply<NDDisk::TEvSyncResult>(603, TReplyStatus::OK);
+            const auto secondChunk = f.DurableLogs.back().first.GetIncrement().GetDataChunk().GetChunkIdx();
+
+            f.Creds = one;
+            f.Sync(0, BlockSize, 604, false, false, 33);
+            f.Until([&] {
+                return f.Sources.size() == 2;
+            });
+            f.AnswerSource(1, 'C');
+            f.FinishIo();
+            f.Reply<NDDisk::TEvSyncResult>(604, TReplyStatus::OK);
+            const auto survivor = f.DurableLogs.back().first.GetIncrement().GetDataChunk();
+            UNIT_ASSERT_VALUES_EQUAL(survivor.GetDirectBlockGroupIndex(), 1);
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, MakeWrite(other, 0, 0, MakeData('D', BlockSize)).release(), 605);
+            f.FinishIo();
+            f.Reply<NDDisk::TEvWriteResult>(605, TReplyStatus::OK);
+            const auto otherChunk = f.DurableLogs.back().first.GetIncrement().GetDataChunk().GetChunkIdx();
+            const auto owned = f.Disk.DiskCounters->GetSubgroup("subsystem", "chunks")->GetCounter("ChunksOwned", false);
+            const auto before = owned->Val();
+
+            // Keep a survivor pinned as both tablets detach their selected keys.
+            f.HoldLogs = true;
+            f.Write(0, 'E', 606, 33);
+            f.Until([&] {
+                return !f.Io.empty();
+            });
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, new TDelete(zero), 607);
+            f.Until([&] {
+                return f.Logs.size() == 1;
+            });
+            const auto& first = *f.Logs[0]->Get<NPDisk::TEvLog>();
+            const auto& ids = first.CommitRecord.DeleteChunks;
+            UNIT_ASSERT_VALUES_EQUAL(ids.size(), 2);
+            UNIT_ASSERT((std::set<ui32>(ids.begin(), ids.end()) == std::set<ui32>{firstChunk, secondChunk}));
+            UNIT_ASSERT_VALUES_EQUAL(owned->Val(), before - 2);
+            const auto record = TTestContext::ParseChunkMapLog(first);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetSnapshot().TabletRecordsSize(), 2);
+            for (const auto& tablet : record.GetSnapshot().GetTabletRecords()) {
+                UNIT_ASSERT_VALUES_EQUAL(tablet.ChunkRefsSize(), 1);
+                const auto& ref = tablet.GetChunkRefs(0);
+                if (tablet.GetTabletId() == 990) {
+                    UNIT_ASSERT_VALUES_EQUAL(ref.GetVChunkIndex(), 33);
+                    UNIT_ASSERT_VALUES_EQUAL(ref.GetDirectBlockGroupIndex(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(ref.GetChunkIdx(), survivor.GetChunkIdx());
+                    UNIT_ASSERT_VALUES_EQUAL(ref.GetExtentRef().GetVChunkGeneration(), survivor.GetExtentRef().GetVChunkGeneration());
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL(tablet.GetTabletId(), 991);
+                    UNIT_ASSERT_VALUES_EQUAL(ref.GetChunkIdx(), otherChunk);
+                }
+            }
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, new TDelete(other), 608);
+            f.Until([&] {
+                return f.Logs.size() == 2;
+            });
+            UNIT_ASSERT_VALUES_EQUAL(owned->Val(), before - 3);
+            const auto& second = *f.Logs[1]->Get<NPDisk::TEvLog>();
+            UNIT_ASSERT_VALUES_EQUAL(second.CommitRecord.DeleteChunks.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(second.CommitRecord.DeleteChunks.front(), otherChunk);
+            f.FinishIo();
+            f.Reply<NDDisk::TEvWriteResult>(606, TReplyStatus::OK);
+            f.CompleteLog(*f.Logs[0]);
+            f.CompleteLog(*f.Logs[1]);
+            f.Reply<TDelete::TResult>(607, TReplyStatus::OK);
+            f.Reply<TDelete::TResult>(608, TReplyStatus::OK);
+            UNIT_ASSERT_VALUES_EQUAL(f.Logs.size(), 2);
+            image = {f.Storage, {f.DurableLogs.back()}};
+            f.Shutdown();
+        }
+        TControlledDDisk recovered(false, image);
+        auto secondTablet = NDDisk::TQueryCredentials::ToDDisk(991, 1, 0, std::nullopt, 0);
+        SendToDDisk(recovered.Ctx, recovered.Disk.ServiceId, new NDDisk::TEvConnect(secondTablet), 699);
+        secondTablet.ConnectionToken.emplace(
+            recovered.Reply<NDDisk::TEvConnectResult>(699, TReplyStatus::OK).GetConnectionToken());
+        for (ui64 index : {0u, 32u, 33u}) {
+            SendToDDisk(recovered.Ctx, recovered.Disk.ServiceId,
+                new NDDisk::TEvRead(recovered.Creds, {index, 0, BlockSize}, {true}), 700 + index);
+            recovered.FinishIo();
+            const auto& result = recovered.Reply<NDDisk::TEvReadResult>(700 + index, TReplyStatus::OK);
+            const auto payload = MakeData(index == 33 ? 'E' : '\0', BlockSize);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetChecksums(0), MakeBlockChecksums(payload)[0]);
+            UNIT_ASSERT_VALUES_EQUAL(recovered.Replies.back()->Get<NDDisk::TEvReadResult>()->GetPayload(0).ConvertToString(),
+                payload);
+        }
+        SendToDDisk(recovered.Ctx, recovered.Disk.ServiceId,
+            new NDDisk::TEvRead(secondTablet, {0, 0, BlockSize}, {true}), 734);
+        recovered.FinishIo();
+        const auto& read = recovered.Reply<NDDisk::TEvReadResult>(734, TReplyStatus::OK);
+        const auto hole = MakeData('\0', BlockSize);
+        UNIT_ASSERT_VALUES_EQUAL(read.GetChecksums(0), MakeBlockChecksums(hole)[0]);
+        UNIT_ASSERT_VALUES_EQUAL(recovered.Replies.back()->Get<NDDisk::TEvReadResult>()->GetPayload(0).ConvertToString(), hole);
+        recovered.Shutdown();
+    }
+
+    Y_UNIT_TEST(DeleteDirectBlockGroupChunksRecoveryBeforeCommit) {
+        using TDelete = NDDisk::TEvDeleteDirectBlockGroupChunks;
+        TControlledDDisk::TPersistedImage image;
+        {
+            TControlledDDisk f(false);
+            f.Initialize();
+            f.HoldLogs = true;
+            SendToDDisk(f.Ctx, f.Disk.ServiceId, new TDelete(f.Creds), 610);
+            f.Until([&] {
+                return f.Logs.size() == 1;
+            });
+            // The actor detached the mapping, but PDisk has not persisted the deletion.
+            image = f.CaptureImage();
+            f.Stop(false);
+            f.Reply<TDelete::TResult>(610, TReplyStatus::ERROR);
+            f.Shutdown();
+        }
+        TControlledDDisk recovered(false, image);
+        recovered.Read(0, BlockSize, 611);
+        recovered.FinishIo();
+        const auto& read = recovered.Reply<NDDisk::TEvReadResult>(611, TReplyStatus::OK);
+        const auto original = MakeData('A', BlockSize);
+        UNIT_ASSERT_VALUES_EQUAL(read.GetChecksums(0), MakeBlockChecksums(original)[0]);
+        UNIT_ASSERT_VALUES_EQUAL(recovered.Replies.back()->Get<NDDisk::TEvReadResult>()->GetPayload(0).ConvertToString(),
+            original);
+        SendToDDisk(recovered.Ctx, recovered.Disk.ServiceId, new TDelete(recovered.Creds), 612);
+        recovered.Reply<TDelete::TResult>(612, TReplyStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(recovered.DurableLogs.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(recovered.DurableLogs.back().first.GetSnapshot().IntegrityChunksSize(), 0);
+        recovered.Shutdown();
+    }
+
+    Y_UNIT_TEST(DeleteDirectBlockGroupChunksInterruptedOnce) {
+        enum class EFailure { Broken, OwnerLoss, NoSpace, Undelivered, Poison };
+        for (const bool router : {false, true}) {
+            for (ui32 phase : {0u, 1u, 2u}) {
+                for (const auto failure : {EFailure::Broken, EFailure::OwnerLoss, EFailure::NoSpace,
+                        EFailure::Undelivered, EFailure::Poison}) {
+                    TControlledDDisk f(router, phase != 0);
+                    f.Initialize();
+                    f.HoldLogs = true;
+                    f.HoldChildGone = true;
+                    SendToDDisk(f.Ctx, f.Disk.ServiceId, new NDDisk::TEvDeleteDirectBlockGroupChunks(f.Creds), 601);
+                    f.Until([&] {
+                        return f.Logs.size() == 1;
+                    });
+                    if (phase == 2) {
+                        f.CompleteLog(*f.Logs.front());
+                        f.Until([&] {
+                            return f.Logs.size() == 2;
+                        });
+                    }
+                    auto& held = *f.Logs.back();
+                    const auto* log = held.Get<NPDisk::TEvLog>();
+                    if (failure == EFailure::NoSpace) {
+                        auto error = NActors::MakeEventUnique<NPDisk::TEvLogResult>(
+                            NKikimrProto::OUT_OF_SPACE, 0, "log preallocation failed", 0);
+                        error->Results.emplace_back(log->Lsn, log->Cookie);
+                        SendToDDisk(f.Ctx, f.Disk.ServiceId, error.release(), held.Cookie);
+                    } else if (failure == EFailure::Undelivered) {
+                        SendToDDisk(f.Ctx, f.Disk.ServiceId, new TEvents::TEvUndelivered(
+                            NPDisk::TEvLog::EventType, TEvents::TEvUndelivered::ReasonActorUnknown), held.Cookie);
+                    } else {
+                        f.Stop(failure == EFailure::Broken, failure == EFailure::Poison);
+                    }
+                    f.Reply<NDDisk::TEvDeleteDirectBlockGroupChunksResult>(601, TReplyStatus::ERROR);
+                    const auto submissions = f.Submissions;
+                    for (ui32 repeat = 0; repeat < 2; ++repeat) {
+                        auto late = NActors::MakeEventUnique<NPDisk::TEvLogResult>(NKikimrProto::OK, 0, "", 0);
+                        late->Results.emplace_back(log->Lsn, log->Cookie);
+                        SendToDDisk(f.Ctx, f.Disk.ServiceId, late.release(), held.Cookie);
+                    }
+                    f.Pump();
+                    UNIT_ASSERT_VALUES_EQUAL(f.Replies.size(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(f.Logs.size(), phase == 2 ? 2 : 1);
+                    UNIT_ASSERT_VALUES_EQUAL(f.Submissions, submissions);
+                    f.Shutdown();
+                }
+            }
+        }
+    }
+
     void TestControlledDeletionInterruption(bool router, bool broken, ui32 phase) {
         TControlledDDisk f(router, phase != 0);
         f.Initialize();
@@ -10882,8 +11294,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             });
         }
         f.Stop(broken);
-        f.Reply<NDDisk::TEvDeleteTabletChunksResult>(601,
-            broken ? TReplyStatus::ERROR : TReplyStatus::SESSION_MISMATCH);
+        f.Reply<NDDisk::TEvDeleteTabletChunksResult>(601, TReplyStatus::ERROR);
         const auto logCount = f.LogSubmissions;
         const auto submissions = f.Submissions;
         // Phase two has already acknowledged the first log. Only the currently
@@ -14411,7 +14822,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             if (raw->Cookie == 303) {
                 UNIT_ASSERT_VALUES_EQUAL(raw->GetTypeRewrite(), NDDisk::TEvDeleteTabletChunksResult::EventType);
                 UNIT_ASSERT(raw->Get<NDDisk::TEvDeleteTabletChunksResult>()->Record.GetStatus()
-                    == TReplyStatus::SESSION_MISMATCH);
+                    == TReplyStatus::ERROR);
             } else {
                 UNIT_ASSERT_VALUES_EQUAL(raw->GetTypeRewrite(), NDDisk::TEvWriteResult::EventType);
                 UNIT_ASSERT(raw->Get<NDDisk::TEvWriteResult>()->Record.GetStatus()
@@ -14902,6 +15313,95 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 NActors::NewEvent<NPDisk::TEvChunkReadRawResult>(TRope(payload)));
             AssertStatus(WaitFromDDisk<NDDisk::TEvReadResult>(ctx), TReplyStatus::OK);
         }
+    }
+
+    Y_UNIT_TEST(DeleteDirectBlockGroupChunksRequiresDataToken) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(52, 2);
+        const auto data = Connect(ctx, disk.ServiceId, 229, 1);
+        const auto pb = Connect(ctx, disk.PBServiceId, 229, 1);
+        using TRequest = NDDisk::TEvDeleteDirectBlockGroupChunks;
+        auto reject = [&](const TActorId& service, TRequest* request, TReplyStatus::E status) {
+            auto reply = SendToDDiskAndWait<TRequest::TResult>(ctx, service, request, 431);
+            AssertStatus(reply, status);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, 431);
+        };
+        reject(disk.ServiceId, new TRequest(), TReplyStatus::SESSION_MISMATCH);
+        reject(disk.ServiceId, new TRequest(pb), TReplyStatus::SESSION_MISMATCH);
+        reject(disk.PBServiceId, new TRequest(data), TReplyStatus::INCORRECT_REQUEST);
+        reject(disk.PBServiceId, new TRequest(pb), TReplyStatus::INCORRECT_REQUEST);
+        reject(disk.ServiceId, new TRequest(NDDisk::TQueryCredentials::ForInternal(
+            229, 1, data.DDiskInstanceGuid, 0)), TReplyStatus::INCORRECT_REQUEST);
+        auto resolved = std::make_unique<TRequest>();
+        data.Serialize(resolved->Record.MutableCredentials()->MutableInternal());
+        reject(disk.ServiceId, resolved.release(), TReplyStatus::INCORRECT_REQUEST);
+        AssertStatus(SendToDDiskAndWait<TRequest::TResult>(ctx, disk.ServiceId, new TRequest(data)), TReplyStatus::OK);
+    }
+
+    Y_UNIT_TEST(DeleteDirectBlockGroupChunksQueuedAtShutdown) {
+        TTestContext ctx;
+        const auto disk = ctx.RegisterDDisk(125, 1);
+        ctx.WaitPDiskRequest<NPDisk::TEvYardInit>(disk);
+        TShutdownObserver shutdown(ctx, disk);
+        SendToDDisk(ctx, disk.ServiceId, new NDDisk::TEvDeleteDirectBlockGroupChunks(), 602);
+        AssertNoClientReplyBeforeSentinel(ctx, "request should await bootstrap");
+        shutdown.Poison();
+        auto result = WaitFromDDisk<NDDisk::TEvDeleteDirectBlockGroupChunksResult>(ctx);
+        AssertStatus(result, TReplyStatus::SESSION_MISMATCH);
+        UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 602);
+        shutdown.WaitGone();
+    }
+
+    Y_UNIT_TEST(DeleteDirectBlockGroupChunksEmptyRetiresOneToken) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(52, 2);
+        const auto zero = Connect(ctx, disk.ServiceId, 229, 1);
+        const auto other = Connect(ctx, disk.ServiceId, 229, 1, 255);
+        ui32 logs = 0;
+        ctx.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == NPDisk::TEvLog::EventType) {
+                ++logs;
+            }
+            return true;
+        };
+        const auto remove = [&](const auto& creds, TReplyStatus::E expected) {
+            AssertStatus(SendToDDiskAndWait<NDDisk::TEvDeleteDirectBlockGroupChunksResult>(
+                ctx, disk.ServiceId, new NDDisk::TEvDeleteDirectBlockGroupChunks(creds)), expected);
+        };
+        remove(zero, TReplyStatus::OK);
+        remove(zero, TReplyStatus::SESSION_MISMATCH);
+        remove(Connect(ctx, disk.ServiceId, 229, 1), TReplyStatus::OK);
+        remove(other, TReplyStatus::OK);
+        AssertNoClientReplyBeforeSentinel(ctx, "empty deletes must not log");
+        UNIT_ASSERT_VALUES_EQUAL(logs, 0);
+    }
+
+    Y_UNIT_TEST(DeleteTabletChunksBusyThroughReclamation) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(52, 2);
+        const auto creds = Connect(ctx, disk.ServiceId, 229, 1);
+        const TString payload = MakeData('A', BlockSize);
+        auto initial = DoWriteWithChunkAllocation(ctx, disk, MakeWrite(creds, 0, 0, payload),
+            disk.FirstChunkId + PersistentBufferInitChunks, 0, payload, true, true);
+        AssertStatus(initial.WriteResult, TReplyStatus::OK);
+        SendToDDisk(ctx, disk.ServiceId, new NDDisk::TEvDeleteTabletChunks(creds), 701);
+        auto log = ctx.WaitPDiskRequest<NPDisk::TEvLog>(disk);
+        ctx.ReplyLog(disk, *log);
+        auto reclamation = ctx.WaitPDiskRequest<NPDisk::TEvLog>(disk);
+        const auto internal = NDDisk::TQueryCredentials::ForInternal(229, 1, creds.DDiskInstanceGuid, 0);
+        const auto retry = [&] {
+            return SendToDDiskAndWait<NDDisk::TEvDeleteTabletChunksResult>(
+                ctx, disk.ServiceId, new NDDisk::TEvDeleteTabletChunks(internal));
+        };
+        AssertStatus(retry(), TReplyStatus::BUSY);
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvDeleteDirectBlockGroupChunksResult>(
+            ctx, disk.ServiceId, new NDDisk::TEvDeleteDirectBlockGroupChunks(creds)), TReplyStatus::BUSY);
+        AssertNoClientReplyBeforeSentinel(ctx, "original deletion still waits for reclamation");
+        ctx.ReplyLog(disk, *reclamation);
+        auto result = WaitFromDDisk<NDDisk::TEvDeleteTabletChunksResult>(ctx);
+        AssertStatus(result, TReplyStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 701);
+        AssertStatus(retry(), TReplyStatus::OK);
     }
 
     Y_UNIT_TEST(DeleteTabletChunksKeepsSuccessAcrossSessionReplacement) {
@@ -17517,6 +18017,38 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             TReplyStatus::SESSION_MISMATCH);
         AssertReadStatus(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ForInternal(84, 5, instanceGuid, 0),
             TReplyStatus::OK);
+    }
+
+    Y_UNIT_TEST(DeleteDirectBlockGroupChunksPreservesLostSessionFence) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(135, 1);
+        const TActorId session = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        std::map<TActorId, ui32> subscriptions;
+        AbsorbSessionSubscriptions(ctx, subscriptions);
+        const auto creds = ConnectOverSession(ctx, disk.ServiceId, session,
+            NDDisk::TQueryCredentials::ToDDisk(82, 5, 3, std::nullopt, 0));
+        const auto payload = MakeData('A', BlockSize);
+        auto initial = DoWriteWithChunkAllocation(ctx, disk, MakeWrite(creds, 0, 0, payload),
+            disk.FirstChunkId + PersistentBufferInitChunks, 0, payload, true, true);
+        AssertStatus(initial.WriteResult, TReplyStatus::OK);
+
+        using TRequest = NDDisk::TEvDeleteDirectBlockGroupChunks;
+        auto serialized = IEventHandle::CreateUnique(disk.ServiceId, session, new TRequest(creds))->GetChainBuffer();
+        ctx.Runtime.Send(IEventHandle::Create(session, TRequest::EventType, IEventHandle::TEventFlags(0),
+            disk.ServiceId, session, std::move(serialized), 721, TScopeId(), NWilson::TTraceId()), NodeId);
+        auto first = ctx.WaitPDiskRequest<NPDisk::TEvLog>(disk);
+        LoseSession(ctx, disk.ServiceId, session);
+        ctx.ReplyLog(disk, *first);
+        auto second = ctx.WaitPDiskRequest<NPDisk::TEvLog>(disk);
+        ctx.ReplyLog(disk, *second);
+        auto forwarded = ctx.Runtime.WaitForEdgeActorEvent({session});
+        UNIT_ASSERT_VALUES_EQUAL(forwarded->Cookie, 721);
+        UNIT_ASSERT_VALUES_EQUAL(forwarded->GetTypeRewrite(), static_cast<ui32>(TEvInterconnect::EvForward));
+        UNIT_ASSERT(forwarded->Get<TRequest::TResult>()->Record.GetStatus() == TReplyStatus::OK);
+        AssertConnectStatus(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ToDDisk(82, 4, 0, std::nullopt, 0),
+            TReplyStatus::BLOCKED);
+        const auto replacement = Connect(ctx, disk.ServiceId, 82, 6);
+        AssertReadStatus(ctx, disk.ServiceId, replacement, TReplyStatus::OK);
     }
 
     Y_UNIT_TEST(DeleteTabletChunksDropsTabletConnections) {

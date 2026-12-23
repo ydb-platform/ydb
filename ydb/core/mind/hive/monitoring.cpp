@@ -701,7 +701,7 @@ public:
         out << "<tr>";
         out << "<th>TenantId</th>";
         out << "<th>Name</th>";
-        out << "<th>Hive</th>";
+        out << "<th class='sorter-hive-tablet-id'>Hive</th>";
         out << "<th>Status</th>";
         out << "<th>TabletsAliveInTenantDomain</th>";
         out << "<th>TabletsAliveInOtherDomains</th>";

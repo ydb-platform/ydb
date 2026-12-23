@@ -5838,11 +5838,12 @@ namespace {
         for (auto& column : columnOrder) {
             YQL_ENSURE(column->IsAtom());
             auto colName = TString(column->Content());
-            auto pos = FindOrReportMissingMember(colName, input->Head().Pos(), *structType, ctx.Expr);
+            const auto physicalName = order.AddColumn(colName);
+            auto pos = FindOrReportMissingMember(physicalName, input->Head().Pos(), *structType, ctx.Expr);
             if (!pos) {
                 return IGraphTransformer::TStatus::Error;
             }
-            inputColumns.erase(inputColumns.find(order.AddColumn(colName)));
+            inputColumns.erase(inputColumns.find(physicalName));
         }
 
         if (input->IsCallable("AssumeColumnOrderPartial")) {

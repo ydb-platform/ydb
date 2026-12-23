@@ -365,8 +365,9 @@ namespace NActors {
                 const TString stackTrace = collectTrace
                     ? ExtractCurrentStackTrace()
                     : TString();
-                auto wrapped = std::make_unique<IEventHandle>(originalRecipient, sender,
-                    new TEvForwardSubscribeSession(ev.release(), activityIndex, eventTypeName, stackTrace),
+                auto wrapped = IEventHandle::CreateUnique(originalRecipient, sender,
+                    NActors::NewEvent<TEvForwardSubscribeSession>(
+                        TAutoPtr<IEventHandle>(ev.release()), activityIndex, eventTypeName, stackTrace),
                     flags, cookie, forwardOnNondelivery, std::move(traceId));
                 wrapped->Rewrite(TEvForwardSubscribeSession::EventType, recipient);
                 ev = std::move(wrapped);
@@ -569,7 +570,7 @@ namespace NActors {
         Scheduler->PrepareStart();
         ExecutorThreadsPrepared = true;
         CpuManager->Start();
-        Send(MakeSchedulerActorId(), new TEvSchedulerInitialize(scheduleReaders, &CurrentTimestamp, &CurrentMonotonic));
+        Send(MakeSchedulerActorId(), NActors::NewEvent<TEvSchedulerInitialize>(scheduleReaders, &CurrentTimestamp, &CurrentMonotonic));
         Scheduler->Start();
 
         ForEachSubSystem(SubSystems, SubSystemOrder, [this](ISubSystem& subsystem) {

@@ -103,6 +103,13 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(parent);
         NTxProxy::TTxProxyServices services;
         services.LeaderPipeCache = parent;
+        runtime.EnableScheduleForActor(actor);
+        runtime.Send(actor, parent, new TEvTxUserProxy::TEvAllocateTxIdResult(99, services, {}));
+        runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(parent);
+        runtime.Send(actor, parent, new TEvSS::TEvModifySchemeTransactionResult(
+            NKikimrScheme::StatusMultipleModifications, 99, owner.OwnerId));
+
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(parent, TDuration::Seconds(5)));
         runtime.Send(actor, parent, new TEvTxUserProxy::TEvAllocateTxIdResult(100, services, {}));
 
         const auto proposal = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(parent);

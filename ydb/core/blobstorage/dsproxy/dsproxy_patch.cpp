@@ -668,7 +668,9 @@ public:
         auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(OriginalId, 0, OriginalId.BlobSize(), Deadline,
             NKikimrBlobStorage::AsyncRead);
         get->Orbit = std::move(Orbit);
-        if (OriginalGroupId == Info->GroupID) {
+        // the inline pile shares its id with the bridged group; its own part may lack the original blob while being synced,
+        // so the blob is read through the bridge proxy, the same way as DS proxies of other piles do
+        if (OriginalGroupId == Info->GroupID && !Info->IsInlinePileView()) {
             SendToProxy(std::move(get), PatchedId.Hash(), Span.GetTraceId());
         } else {
             get->IsProxySubrequest = true;

@@ -485,7 +485,7 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
         alter.SetManagesChangefeeds(AnyOf(ToAdd, [](const auto& target) { return !target.CdcStreams.empty(); }));
         alter.SetChangefeedDiscoveryRevision(DiscoveryRevision);
 
-        ExecuteSchemeTx(std::move(tx));
+        ExecuteSchemeTx(tx);
     }
 
     void OnSchemeTxResult(const NKikimrScheme::TEvModifySchemeTransactionResult& record) {
@@ -517,11 +517,14 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
     }
 
     void Handle(TEvents::TEvWakeup::TPtr&) {
-        AllocateTxId();
+        if (CurrentStateFunc() == &TThis::StateExecuteSchemeTx) {
+            AllocateTxId();
+        }
     }
 
     STATEFN(StateBase) {
         switch (ev->GetTypeRewrite()) {
+            hFunc(TEvents::TEvWakeup, Handle);
             sFunc(TEvPipeCache::TEvDeliveryProblem, RetryRegistration);
             sFunc(TEvents::TEvPoison, PassAway);
         }

@@ -15,7 +15,9 @@
 
 #include <google/protobuf/port_def.inc>
 
+#include <util/generic/algorithm.h>
 #include <util/stream/format.h>
+#include <util/string/builder.h>
 #include <util/string/join.h>
 
 namespace NYdb {
@@ -97,6 +99,48 @@ void CheckDatabaseBoundary(NScheme::TSchemeClient& client, const TString& path, 
             throw TMisuseException() << "Path must be within the connected database: " << path;
         }
     }
+}
+
+TString UnsupportedCopyMessage(const TString& path, NScheme::ESchemeEntryType type) {
+    return TStringBuilder() << "Cannot copy '" << path << "': copying objects of type " << type << " is not supported yet.";
+}
+
+struct TDirectoryCopyPlan {
+    TVector<TString> Directories;
+    TVector<TString> Tables;
+    bool SkippedEntries = false;
+};
+
+TDirectoryCopyPlan BuildCopyPlan(NScheme::TSchemeClient& client, const TString& source,
+                                 const NScheme::TListDirectorySettings& settings, bool bestEffort) {
+    using NScheme::ESchemeEntryType;
+
+    TDirectoryCopyPlan plan;
+    plan.Directories.push_back(source);
+    // The directory list doubles as a queue, so parents always precede their children.
+    for (size_t i = 0; i < plan.Directories.size(); ++i) {
+        const auto directory = plan.Directories[i];
+        const auto listing = client.ListDirectory(directory, settings).ExtractValueSync();
+        NStatusHelpers::ThrowOnErrorOrPrintIssues(listing);
+        if (listing.GetEntry().Type != ESchemeEntryType::Directory) {
+            throw TMisuseException() << "Source is no longer a directory: " << directory;
+        }
+        for (const auto& child : listing.GetChildren()) {
+            auto path = Join('/', directory, child.Name);
+            if (child.Type == ESchemeEntryType::Directory) {
+                plan.Directories.push_back(std::move(path));
+            } else if (child.Type == ESchemeEntryType::Table) {
+                plan.Tables.push_back(std::move(path));
+            } else if (!bestEffort) {
+                throw TMisuseException() << UnsupportedCopyMessage(path, child.Type) << Endl
+                    << "Use --best-effort to copy only supported objects.";
+            } else {
+                Cerr << "Skipped: " << path << " (" << child.Type << " is not supported)" << Endl;
+                plan.SkippedEntries = true;
+            }
+        }
+    }
+    return plan;
 }
 
 } // anonymous namespace
@@ -232,12 +276,12 @@ int TCommandRemoveSchemeObject::Run(TConfig& config) {
 }
 
 TCommandCopySchemeObject::TCommandCopySchemeObject()
-    : TYdbOperationCommand("cp", {"copy"}, "Copy a row table or a directory of row tables")
+    : TYdbOperationCommand("cp", {"copy"}, "Copy a row table or directory tree")
 {}
 
 void TCommandCopySchemeObject::Config(TConfig& config) {
     TYdbOperationCommand::Config(config);
-    config.Opts->AddLongOption('r', "recursive", "Copy an empty directory or a directory containing only row tables. Nested directories are not supported")
+    config.Opts->AddLongOption('r', "recursive", "Copy a directory tree of row tables. The command checks the tree before writing, but the copy is not atomic")
         .StoreTrue(&Recursive);
     config.Opts->AddLongOption("best-effort", "Skip unsupported entries. Still stop on any copy error. An incomplete copy returns a nonzero exit code")
         .StoreTrue(&BestEffort);
@@ -299,7 +343,7 @@ int TCommandCopySchemeObject::Run(TConfig& config) {
 
     const auto sourceType = source.GetEntry().Type;
     if (sourceType != ESchemeEntryType::Table && sourceType != ESchemeEntryType::Directory) {
-        throw TMisuseException() << "Cannot copy '" << Source << "': unsupported entry type " << sourceType;
+        throw TMisuseException() << UnsupportedCopyMessage(Source, sourceType);
     }
     if (sourceType == ESchemeEntryType::Directory && !Recursive) {
         throw TMisuseException() << "Use --recursive to copy a directory";
@@ -326,40 +370,32 @@ int TCommandCopySchemeObject::Run(TConfig& config) {
     }
 
     const auto listSettings = FillSettings(NScheme::TListDirectorySettings());
-    const auto children = schemeClient.ListDirectory(Source, listSettings).ExtractValueSync();
-    NStatusHelpers::ThrowOnErrorOrPrintIssues(children);
-    if (children.GetEntry().Type != ESchemeEntryType::Directory) {
-        throw TMisuseException() << "Source is no longer a directory: " << Source;
-    }
-    bool incomplete = false;
-    for (const auto& child : children.GetChildren()) {
-        if (child.Type == ESchemeEntryType::Table) {
-            continue;
+    const auto plan = BuildCopyPlan(schemeClient, Source, listSettings, BestEffort);
+    const auto destinationPath = [&](const TString& src) {
+        return Destination + src.substr(Source.size());
+    };
+    const auto mkdirSettings = FillSettings(NScheme::TMakeDirectorySettings());
+    for (const auto& directory : plan.Directories) {
+        const auto dst = destinationPath(directory);
+        const auto mkdir = schemeClient.MakeDirectory(dst, mkdirSettings).ExtractValueSync();
+        // MakeDirectory maps AlreadyExists to SUCCESS with an error issue. An empty
+        // directory created by another client would pass the listing check below.
+        if (mkdir.IsSuccess() && AnyOf(mkdir.GetIssues(), [](const auto& issue) {
+            return issue.GetSeverity() <= NIssue::ESeverity::Error;
+        })) {
+            throw yexception() << "Cannot confirm creation of a new directory: " << dst << Endl << mkdir.GetIssues().ToString();
         }
-        const auto path = Join('/', Source, child.Name);
-        if (!BestEffort) {
-            throw TMisuseException() << "Cannot copy '" << path << "': unsupported entry type " << child.Type;
+        NStatusHelpers::ThrowOnErrorOrPrintIssues(mkdir);
+        const auto created = schemeClient.ListDirectory(dst, listSettings).ExtractValueSync();
+        NStatusHelpers::ThrowOnErrorOrPrintIssues(created);
+        if (created.GetEntry().Type != ESchemeEntryType::Directory || !created.GetChildren().empty()) {
+            throw TMisuseException() << "Destination is no longer an empty directory: " << dst;
         }
-        Cerr << "Skipped: " << path << " (" << child.Type << " is not supported)" << Endl;
-        incomplete = true;
+        Cout << "Created directory: " << dst << Endl;
     }
-    NStatusHelpers::ThrowOnErrorOrPrintIssues(
-        schemeClient.MakeDirectory(Destination, FillSettings(NScheme::TMakeDirectorySettings())).ExtractValueSync());
-    // MakeDirectory is idempotent on existing directories. Refuse to merge if
-    // another client populated this destination after our preflight.
-    const auto createdDirectory = schemeClient.ListDirectory(Destination, listSettings).ExtractValueSync();
-    NStatusHelpers::ThrowOnErrorOrPrintIssues(createdDirectory);
-    if (createdDirectory.GetEntry().Type != ESchemeEntryType::Directory || !createdDirectory.GetChildren().empty()) {
-        throw TMisuseException() << "Destination is no longer an empty directory: " << Destination;
-    }
-    Cout << "Created directory: " << Destination << Endl;
 
-    for (const auto& child : children.GetChildren()) {
-        if (child.Type != ESchemeEntryType::Table) {
-            continue;
-        }
-        const auto src = Join('/', Source, child.Name);
-        const auto dst = Join('/', Destination, child.Name);
+    for (const auto& src : plan.Tables) {
+        const auto dst = destinationPath(src);
         const auto status = copyTable(src, dst);
         if (!status.IsSuccess()) {
             Cerr << "Failed: " << src << " -> " << dst << " (" << status.GetStatus() << "): "
@@ -369,7 +405,7 @@ int TCommandCopySchemeObject::Run(TConfig& config) {
         NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
         Cout << "Copied: " << src << " -> " << dst << Endl;
     }
-    return incomplete ? EXIT_FAILURE : EXIT_SUCCESS;
+    return plan.SkippedEntries ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
 TCommandDescribe::TCommandDescribe()

@@ -480,6 +480,11 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
             const auto* hdr = reinterpret_cast<const NDDisk::TPersistentBufferHeader*>(rawData.data());
             UNIT_ASSERT_VALUES_EQUAL_C(hdr->BatchSize, 1u,
                 "BatchSize in header must equal the number of batched records");
+            // Restore orders data headers by their write sequence.
+            const TString rawAData = rawA->Get()->Data.ConvertToString();
+            const auto* hdrA = reinterpret_cast<const NDDisk::TPersistentBufferHeader*>(rawAData.data());
+            UNIT_ASSERT_C(hdrA->RecordLsn > 0, "data headers carry a write sequence");
+            UNIT_ASSERT_VALUES_EQUAL(hdr->RecordLsn, hdrA->RecordLsn + 1);
         }
 
         // ── Step 5: complete the combined write → B's reply arrives ──────────

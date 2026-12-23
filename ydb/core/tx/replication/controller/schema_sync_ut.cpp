@@ -6,6 +6,7 @@
 
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/tx/replication/service/service.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
 
@@ -624,6 +625,36 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         UNIT_ASSERT_VALUES_EQUAL(sync->NotReplicatedObjects.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(sync->NotReplicatedObjects[0].SourcePath, "/Root/src/table/by_async");
         UNIT_ASSERT_VALUES_EQUAL(sync->NotReplicatedObjects[0].Reason, "Async index replication is not enabled");
+    }
+
+    // YDBBUGS-1549: an excluded topic carries its reason in the public describe across rounds and a reboot.
+    Y_UNIT_TEST_TWIN(ExcludedTopicReasonInPublicDescribe, FlagOffAtRuntime) {
+        auto flags = FlagOffAtRuntime ? TSchemaSyncEnv::TopicFlags() : TSchemaSyncEnv::DefaultFlags();
+        TSchemaSyncEnv env(true, flags);
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        if (FlagOffAtRuntime) {
+            env.Destination.GetRuntime().GetAppData().FeatureFlags.SetEnableTopicReplication(false);
+        }
+        const TString reason = FlagOffAtRuntime ? "Topic replication is not enabled" : "Topics are not followed";
+        env.CreateTopic(env.Source, "/Root/src/topic");
+        const auto hasReason = [&] {
+            const auto result = PublicDescribe(env);
+            const auto& notReplicated = result.GetReplicationDescription().GetSchemaSync()->NotReplicatedObjects;
+            return notReplicated.size() == 1 && notReplicated[0].SourcePath == "/Root/src/topic"
+                && notReplicated[0].Reason == reason;
+        };
+        env.WaitFor(hasReason, "topic listed with its reason");
+        for (bool reboot : {false, true}) {
+            if (reboot) {
+                env.RebootController();
+                UNIT_ASSERT_C(hasReason(), env.Describe().ShortDebugString());
+            }
+            for (int i = 0; i < 3; ++i) {
+                env.WaitRound();
+                UNIT_ASSERT_C(hasReason(), env.Describe().ShortDebugString());
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 0);
     }
 
     Y_UNIT_TEST(ShouldWarnFromSchemaObjectWhenTargetHasNoNotReplicatedIndexes) {

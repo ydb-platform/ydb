@@ -329,7 +329,7 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
             ReplicationPathId.ToProto(tx.MutableExpectedReplicationOwnerPathId());
         }
 
-        ExecuteSchemeTx(std::move(tx));
+        ExecuteSchemeTx(tx);
     }
 
     void OnSchemeTxResult(const NKikimrScheme::TEvModifySchemeTransactionResult& record) {
@@ -443,10 +443,6 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
             sFunc(TEvents::TEvWakeup, AllocateTxId);
             sFunc(TEvents::TEvPoison, PassAway);
         }
-    }
-
-    void Handle(TEvents::TEvWakeup::TPtr&) {
-        // Only StateRetry may start another proposal.
     }
 
     void PassAway() override {

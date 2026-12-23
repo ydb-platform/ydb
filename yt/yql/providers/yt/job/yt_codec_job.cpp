@@ -2,9 +2,6 @@
 
 #include <yt/yql/providers/yt/common/yql_configuration.h>
 
-#include <yt/cpp/mapreduce/io/job_reader.h>
-#include <yt/cpp/mapreduce/io/job_writer.h>
-
 #include <util/system/file.h>
 #include <util/stream/output.h>
 #include <util/generic/xrange.h>
@@ -18,8 +15,7 @@ using namespace NKikimr::NMiniKQL;
 namespace NPrivate {
 
 TInStreamHolder::TInStreamHolder(const TFile& inHandle)
-    : Input(inHandle)
-    , Proxy(&Input)
+    : Input(MakeHolder<TUnbufferedFileInput>(inHandle))
 {
 }
 
@@ -42,7 +38,7 @@ TVector<IOutputStream*> TOutStreamsHolder::GetVectorOfStreams() {
 
 TJobMkqlReaderImpl::TJobMkqlReaderImpl(const TFile& in)
     : NPrivate::TInStreamHolder(in)
-    , TMkqlReaderImpl(GetYtStream(), YQL_JOB_CODEC_BLOCK_COUNT, YQL_JOB_CODEC_BLOCK_SIZE)
+    , TMkqlReaderImpl(Input, YQL_JOB_CODEC_BLOCK_COUNT, YQL_JOB_CODEC_BLOCK_SIZE)
 {
 }
 

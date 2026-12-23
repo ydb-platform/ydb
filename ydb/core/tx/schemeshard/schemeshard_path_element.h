@@ -91,6 +91,8 @@ struct TPathElement : TSimpleRefCount<TPathElement> {
     NJson::TJsonValue AsyncReplication;
     bool IsAsyncReplica = false;
     bool IsIncrementalRestoreTable = false;
+    // Derived from the parent on creation and restart. A force drop may remove the table first.
+    bool IsBackupIndex = false;
 
     // Number of references to this path element in the database
     size_t DbRefCount = 0;

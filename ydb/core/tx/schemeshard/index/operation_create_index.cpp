@@ -178,6 +178,7 @@ public:
             }
         }
 
+        const bool isBackup = parentPath.IsBackupTable();
         const TString acl = Transaction.GetModifyACL().GetDiffACL();
 
         NSchemeShard::TPath dstPath = parentPath.Child(name);
@@ -195,7 +196,9 @@ public:
             }
 
             if (checks) {
-                checks.PathsLimit();
+                if (!isBackup) {
+                    checks.PathsLimit();
+                }
                 if (!internal) {
                     // Internal operations (e.g. index build auto-provisioning the unique index over
                     // __ydb_row_id) may legitimately create system-prefixed index names that the
@@ -258,6 +261,7 @@ public:
         newIndexPath->CreateTxId = OperationId.GetTxId();
         newIndexPath->LastTxId = OperationId.GetTxId();
         newIndexPath->PathType = TPathElement::EPathType::EPathTypeTableIndex;
+        newIndexPath->IsBackupIndex = isBackup;
 
         context.SS->Indexes.Set(newIndexPath->PathId, newIndexData);
 
@@ -267,8 +271,8 @@ public:
 
         context.OnComplete.ActivateTx(OperationId);
 
-        dstPath.DomainInfo()->IncPathsInside(context.SS);
-        IncAliveChildrenSafeWithUndo(OperationId, parentPath, context); // for correct discard of ChildrenExist prop
+        dstPath.DomainInfo()->IncPathsInside(context.SS, 1, context.SS->GetPathCategory(*newIndexPath));
+        IncAliveChildrenSafeWithUndo(OperationId, parentPath, context, isBackup); // for correct discard of ChildrenExist prop
 
         SetState(NextState());
         return result;

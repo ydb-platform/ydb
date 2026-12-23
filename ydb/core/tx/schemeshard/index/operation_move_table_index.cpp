@@ -23,8 +23,8 @@ void MarkSrcDropped(NIceDb::TNiceDb& db,
     context.SS->PersistRemoveTable(db, srcPath->PathId, context.Ctx);
     context.SS->PersistUserAttributes(db, srcPath->PathId, srcPath->UserAttrs, nullptr);
 
-    DecAliveChildrenDirect(operationId, srcPath.Parent().Base(), context);
-    srcPath.DomainInfo()->DecPathsInside(context.SS);
+    DecAliveChildrenDirect(operationId, srcPath.Parent().Base(), context, srcPath->IsBackupIndex);
+    srcPath.DomainInfo()->DecPathsInside(context.SS, 1, context.SS->GetPathCategory(*srcPath.Base()));
 
     IncParentDirAlterVersionWithRepublish(operationId, srcPath, context);
 }
@@ -69,7 +69,7 @@ public:
 
         dstPath->StepCreated = step;
         context.SS->PersistCreateStep(db, dstPath.Base()->PathId, step);
-        dstPath.DomainInfo()->IncPathsInside(context.SS);
+        dstPath.DomainInfo()->IncPathsInside(context.SS, 1, context.SS->GetPathCategory(*dstPath.Base()));
 
         dstPath.Activate();
         IncParentDirAlterVersionWithRepublish(OperationId, dstPath, context);
@@ -458,7 +458,8 @@ public:
         dstPath.Base()->UserAttrs->AlterData = srcPath.Base()->UserAttrs;
         dstPath.Base()->ACL = srcPath.Base()->ACL;
 
-        IncAliveChildrenSafeWithUndo(OperationId, dstParentPath, context); // for correct discard of ChildrenExist prop
+        dstPath->IsBackupIndex = dstParentPath.IsBackupTable();
+        IncAliveChildrenSafeWithUndo(OperationId, dstParentPath, context, dstPath->IsBackupIndex); // for correct discard of ChildrenExist prop
 
         // create tx state, do not catch shards right now
         TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxMoveTableIndex,  dstPath.Base()->PathId, srcPath.Base()->PathId);

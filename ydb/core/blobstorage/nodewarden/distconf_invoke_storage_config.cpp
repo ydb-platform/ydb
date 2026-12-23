@@ -265,6 +265,9 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::HandleWakeup(STFUNC_SIG) {
+        if (ev->Cookie == DataCenterPollCookie) {
+            return PollDataCenterGroups();
+        }
         if (ev->Cookie == VStatusTimeoutCookie) {
             if (!PendingVDiskIds.empty()) {
                 if (DropAllDonorsBase) {

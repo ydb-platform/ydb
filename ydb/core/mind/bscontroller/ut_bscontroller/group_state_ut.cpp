@@ -80,7 +80,7 @@ public:
         for (const auto& disk : Info.VDisks) {
             auto events = Runtime.CaptureMailboxEvents(disk.ActorId.Hint(), disk.ActorId.NodeId());
             const bool excluded = Info.PolicyStep
-                ? !IsReadable(Info.PolicyStep->Realms[disk.Id.FailRealm])
+                ? !IsIncluded(Info.PolicyStep->Realms[disk.Id.FailRealm])
                 : IsExcluded(Info.States[disk.Id.FailRealm]);
             UNIT_ASSERT_VALUES_EQUAL(events.size(), excluded ? 0u : 1u);
             if (!excluded) {
@@ -284,20 +284,56 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
 
     Y_UNIT_TEST(SoloWaitsForSurvivingMetadata) {
         using S = NKikimrBlobStorage::TGroupState;
+        for (auto [from, to, required] : {
+                std::tuple{S::DC_FAILURE_INV1, S::DC_SOLO_INV1, 3u},
+                std::tuple{S::DC_FAILURE_INV2_PENDING, S::DC_SOLO_INV2_PENDING, 3u},
+                std::tuple{S::DC_FAILURE_INV2, S::DC_SOLO_INV2, 2u}}) {
+            TGroupStateFixture fixture;
+            fixture.Info.PolicyStep = TMirror3dcGroupConfiguration{to,
+                {TFailRealm::INCLUDED, TFailRealm::EXCLUDED, TFailRealm::EXCLUDED}};
+            fixture.Update(7, from, {TFailRealm::INCLUDED, TFailRealm::INCLUDED, TFailRealm::EXCLUDED});
+            fixture.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+            auto reply = [&](ui32 count, bool readOnly) {
+                auto round = fixture.CaptureStatusRound();
+                UNIT_ASSERT_VALUES_EQUAL(round.size(), 3);
+                for (const auto& [disk, request] : round) {
+                    TVDiskReplicationStatus status;
+                    status.DurabilityReplicated = disk.FailDomain < count;
+                    status.ReadOnly = readOnly && disk.FailDomain == 0;
+                    fixture.ReplyStatus(*request, status);
+                }
+            };
+            reply(required - 1, false);
+            fixture.AssertNoProposal();
+            fixture.Runtime.SimulateSleep(TDuration::Seconds(5));
+            reply(required, true); // Do not count an earlier confirmation from the read-only disk.
+            fixture.AssertNoProposal();
+            fixture.Runtime.SimulateSleep(TDuration::Seconds(5));
+            reply(required, false);
+            UNIT_ASSERT(fixture.GetProposal().State == to);
+        }
+    }
+
+    Y_UNIT_TEST(PolicyChangeDiscardsInFlightConfirmations) {
+        using S = NKikimrBlobStorage::TGroupState;
         TGroupStateFixture fixture;
+        const TFailRealmStates roles{TFailRealm::INCLUDED, TFailRealm::INCLUDED, TFailRealm::EXCLUDED};
+        fixture.Info.PolicyStep = TMirror3dcGroupConfiguration{S::DC_FAILURE_INV2_PENDING, roles};
+        fixture.Update(7, S::DC_FAILURE_INV1, roles);
+        fixture.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        auto old = fixture.CaptureStatusRound();
         fixture.Info.PolicyStep = TMirror3dcGroupConfiguration{S::DC_SOLO_INV1,
             {TFailRealm::INCLUDED, TFailRealm::EXCLUDED, TFailRealm::EXCLUDED}};
-        fixture.Update(7, S::DC_FAILURE_INV1, {TFailRealm::INCLUDED, TFailRealm::INCLUDED, TFailRealm::EXCLUDED});
-        fixture.Runtime.SimulateSleep(TDuration::Seconds(6));
-        auto round = fixture.CaptureStatusRound();
-        UNIT_ASSERT_VALUES_EQUAL(round.size(), 3);
-        for (const auto& [disk, request] : round) {
-            TVDiskReplicationStatus status;
-            status.DurabilityReplicated = disk.FailDomain != 0;
-            fixture.ReplyStatus(*request, status);
+        fixture.Update(7, S::DC_FAILURE_INV1, roles);
+        fixture.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        auto current = fixture.CaptureStatusRound();
+        for (const auto& [_, request] : old) {
+            fixture.ReplyStatus(*request);
         }
         fixture.AssertNoProposal();
-        fixture.ReplyRound(3);
+        for (const auto& [_, request] : current) {
+            fixture.ReplyStatus(*request);
+        }
         UNIT_ASSERT(fixture.GetProposal().State == S::DC_SOLO_INV1);
     }
 

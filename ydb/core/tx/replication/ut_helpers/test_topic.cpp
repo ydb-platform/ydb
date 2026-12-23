@@ -109,7 +109,7 @@ std::optional<TTopicOffsets> DescribeTopicOffsets(TEnv<true>& env, const TString
     if (!stats || !consumerStats) {
         return std::nullopt;
     }
-    return TTopicOffsets{stats->GetStartOffset(), stats->GetEndOffset(), consumerStats->GetCommittedOffset()};
+    return TTopicOffsets{stats->GetStartOffset(), stats->GetEndOffset(), consumerStats->GetCommittedOffset(), partitions.size()};
 }
 
 } // namespace

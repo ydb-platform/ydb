@@ -337,7 +337,8 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
 bool TController::ShouldPauseTargetsUntilDone(const TReplication& replication) const {
     return replication.GetDesiredState() == TReplication::EState::Done
         && DeferredAlters.contains(replication.GetId())
-        && !HasActiveSchemaBarrier(replication.GetId());
+        && !HasActiveSchemaBarrier(replication.GetId())
+        && !IsSchemaSync(replication.GetConfig());
 }
 
 void TController::PauseAlteringTargets(NIceDb::TNiceDb& db, const TReplication& replication) const {

@@ -101,7 +101,7 @@ TOpReplicate::TOpReplicate(TIntrusivePtr<TReplicate> input, ui32 index)
     }
 }
 
-bool IsSharedReadPort(const IOperator& op) {
+bool IsReplicatedRead(const IOperator& op) {
     const auto* producer = &op;
     while (producer->Kind == EOperator::Replicate) {
         producer = CastOperator<TOpReplicate>(*producer).GetInput().Get();

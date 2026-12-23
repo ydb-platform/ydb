@@ -568,8 +568,8 @@ private:
     TUnorderedIUs InputIUs_;
 };
 
-// A separate consumer stage for a shared read gathers the port through UnionAll.
-bool IsSharedReadPort(const IOperator& op);
+// A separate consumer stage gathers a replicated read through UnionAll.
+bool IsReplicatedRead(const IOperator& op);
 
 // Follow same-stage unary inputs to a Replicate port, or return nullopt.
 // Its physical index is its rank among the hub's reachable logical port ordinals.

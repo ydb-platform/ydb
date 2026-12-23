@@ -73,6 +73,8 @@ public:
         std::int64_t LeftJoinKeysShuffleOrderingIdx = TJoinOptimizerNodeInternal::NoOrdering;
         std::int64_t RightJoinKeysShuffleOrderingIdx = TJoinOptimizerNodeInternal::NoOrdering;
 
+        // Returns {reuseLeft, reuseRight}. Each true value means we can skip that input's shuffle.
+        // Reuse requires a matching join key order and one hash argument per join key.
         std::pair<bool, bool> GetShuffleReuse(TOptimizerStatistics& left, TOptimizerStatistics& right, bool allowBothSides) const {
             const auto matches = [](auto& orderings, i64 ordering, size_t keyCount) {
                 return orderings.ContainsShuffle(ordering) && orderings.GetShuffleHashFuncArgsCount() == static_cast<i64>(keyCount);

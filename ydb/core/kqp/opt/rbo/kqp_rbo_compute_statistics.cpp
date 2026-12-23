@@ -274,7 +274,7 @@ void TOpTableEffect::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 void TOpReplicate::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
     Props.Metadata = GetInput()->Props.Metadata;
-    if (IsSharedReadPort(*GetInput())) {
+    if (IsReplicatedRead(*GetInput())) {
         Props.Metadata->ShuffledByColumns = {};
     }
     if (IsPrimary() || !Props.Metadata) {
@@ -616,7 +616,7 @@ void TOpFilter::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     }
 
     Props.Metadata = GetInput()->Props.Metadata;
-    if (IsSharedReadPort(*GetInput())) {
+    if (IsReplicatedRead(*GetInput())) {
         Props.Metadata->ShuffledByColumns = {};
     }
 
@@ -681,7 +681,7 @@ void TOpMap::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     // A Map appends columns. The input distribution survives unless the
     // consumer gathers a shared read into a separate stage.
     Props.Metadata->KeyColumns = inputMetadata.KeyColumns;
-    if (!IsSharedReadPort(*GetInput())) {
+    if (!IsReplicatedRead(*GetInput())) {
         Props.Metadata->ShuffledByColumns = inputMetadata.ShuffledByColumns;
     }
     Props.Metadata->SourceStatsColumns = inputMetadata.SourceStatsColumns;

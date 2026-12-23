@@ -141,6 +141,9 @@ protected:
 template <typename TNodeSet>
 class TDPHypSolverShuffleElimination : public TDPHypSolverBase<TNodeSet, TDPHypSolverShuffleElimination<TNodeSet>> {
 public:
+    // Suppose A and B are both hash-partitioned by id. For A JOIN B ON A.id = B.id,
+    // DPHyp can skip both shuffles if allowBothSides is true. Otherwise it plans
+    // to reshuffle the smaller input.
     TDPHypSolverShuffleElimination(
         TJoinHypergraph<TNodeSet>& graph,
         IProviderContext& ctx,

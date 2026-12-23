@@ -1282,6 +1282,11 @@ public:
         if (!ValidateConfig(params)) {
             return true;
         }
+        bool resetAllowedMetrics = false;
+        if (!ParseMonBool(params, "resetAllowedMetrics", resetAllowedMetrics)) {
+            InvalidConfig("resetAllowedMetrics", "expected 0, 1, false or true");
+            return true;
+        }
         for (const auto& [param, value] : params) {
             if (Self->DatabaseConfig.GetDescriptor()->FindFieldByName(param)
                 || param == "allowedMetrics" || param == "resetAllowedMetrics")
@@ -1394,7 +1399,7 @@ public:
                 }
             }
         }
-        if (params.contains("resetAllowedMetrics")) {
+        if (resetAllowedMetrics) {
             ChangeRequest = true;
             if (Event->GetMethod() != HTTP_METHOD_POST) {
                 Status = "error";

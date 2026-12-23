@@ -13,7 +13,7 @@ private:
     friend class TCompactedPortionInfoConstructor;
     virtual void DoSaveMetaToDatabase(const std::vector<TUnifiedBlobId>& blobIds, NIceDb::TNiceDb& db) const override;
 
-    size_t GetObjectSize() const override {
+    size_t GetFixedSize() const override {
         return sizeof(*this);
     }
 

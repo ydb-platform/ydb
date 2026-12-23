@@ -82,7 +82,7 @@ TString TPortionInfo::DebugString(const bool withDetails) const {
 }
 
 ui64 TPortionInfo::GetMetadataMemorySize() const {
-    return GetObjectSize() - sizeof(TPortionMeta) + Meta.GetMetadataMemorySize();
+    return GetFixedSize() - sizeof(TPortionMeta) + Meta.GetMetadataMemorySize();
 }
 
 ui64 TPortionInfo::GetApproxChunksCount(const ui32 schemaColumnsCount) const {

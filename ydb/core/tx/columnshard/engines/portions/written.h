@@ -45,7 +45,7 @@ private:
         return EPortionType::Written;
     }
 
-    size_t GetObjectSize() const override {
+    size_t GetFixedSize() const override {
         return sizeof(*this);
     }
 

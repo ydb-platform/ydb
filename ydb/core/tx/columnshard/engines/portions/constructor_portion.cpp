@@ -43,7 +43,7 @@ std::shared_ptr<TPortionInfo> TPortionInfoConstructor::Build() {
         {"dataSize", result->GetDataSize()},
         {"sum", sumValues.Add(result->GetMemorySize())},
         {"count", countValues.Inc()},
-        {"sizeOfPortion", result->GetObjectSize()});
+        {"sizeOfPortion", result->GetFixedSize()});
     return result;
 }
 

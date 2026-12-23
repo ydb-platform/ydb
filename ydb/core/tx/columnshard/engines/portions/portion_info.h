@@ -99,7 +99,7 @@ private:
 
     virtual void DoSaveMetaToDatabase(const std::vector<TUnifiedBlobId>& blobIds, NIceDb::TNiceDb& db) const = 0;
 
-    virtual size_t GetObjectSize() const = 0;
+    virtual size_t GetFixedSize() const = 0;
     virtual const TSnapshot* GetRemoveSnapshot() const = 0;
     virtual bool DoIsVisible(const TSnapshot& snapshot) const = 0;
 
@@ -163,13 +163,13 @@ public:
     }
 
     ui64 GetMemorySize() const {
-        return GetObjectSize() - sizeof(TPortionMeta) + Meta.GetMemorySize();
+        return GetFixedSize() - sizeof(TPortionMeta) + Meta.GetMemorySize();
     }
 
     virtual std::shared_ptr<TPortionInfo> MakeCopy() const = 0;
 
     ui64 GetDataSize() const {
-        return GetObjectSize() - sizeof(TPortionMeta) + Meta.GetDataSize();
+        return GetFixedSize() - sizeof(TPortionMeta) + Meta.GetDataSize();
     }
 
     virtual ~TPortionInfo() = default;

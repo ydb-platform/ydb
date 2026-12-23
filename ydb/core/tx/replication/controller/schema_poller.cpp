@@ -37,6 +37,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         DescribeTopic,
         CheckKnown,
         ConfirmListed, // lists a directory again for the topics whose describe failed with SCHEME_ERROR
+        CheckScan, // best effort: a failure leaves the scan unconfirmed for a later round
     };
 
     struct TRequest {
@@ -47,6 +48,8 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         TReplication::ETargetKind ObjectKind = TReplication::ETargetKind::Table;
         TBackoff Backoff = TBackoff(5);
         TString Error; // a describe that failed with SCHEME_ERROR, waiting for its confirmation
+        ui64 TargetId = 0;
+        TString StreamName;
     };
 
     static TString ChildOf(const TString& parent, const std::string& name) {
@@ -79,6 +82,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 NYdb::NScheme::TListDirectorySettings().ClientTimeout(Request.RequestTimeout)), 0, id);
             break;
         case EKind::DescribeTable:
+        case EKind::CheckScan:
             Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(req.SrcPath,
                 NYdb::NTable::TDescribeTableSettings().ClientTimeout(Request.RequestTimeout)), 0, id);
             break;
@@ -106,12 +110,16 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
         auto req = std::move(it->second);
         Inflight.erase(it);
+        SendPending();
+        return req;
+    }
+
+    void SendPending() {
         while (!Pending.empty() && Inflight.size() < Max<ui32>(Request.MaxInflight, 1)) {
             auto next = std::move(Pending.front());
             Pending.pop_front();
             SendRequest(std::move(next));
         }
-        return req;
     }
 
     bool MaybeRetry(TRequest& req, const NYdb::TStatus& status) {
@@ -172,13 +180,13 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             if (!Request.WalkDue && Result->Version && (Result->Version == Request.KnownVersion || throttled)) {
                 // Nothing visible changed since the last walk, or a change waits for the throttle; it is not stored.
                 Result->Walked = false;
+                Checking = true;
                 YDB_LOG_DEBUG("Schema round skipped the walk",
                     {"roundId", RoundId},
                     {"version", *Result->Version},
                     {"knownVersion", *Request.KnownVersion});
                 Result->Version = Request.KnownVersion;
-                Send(Parent, Result.Release());
-                return PassAway();
+                return MaybeDone();
             }
             return StartWalk();
         }
@@ -273,7 +281,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             case NYdb::NScheme::ESchemeEntryType::Topic:
             case NYdb::NScheme::ESchemeEntryType::PqGroup: {
                 if (!Request.FollowTopics) {
-                    Result->NotReplicated.push_back(src);
+                    Result->NotReplicatedObjects.push_back({src, "Topics are not followed", true});
                     break;
                 }
                 // A legacy mirror is still described: the round may adopt it, but joins nothing new.
@@ -284,14 +292,14 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                         // The listing shows a new creation at a followed path: retire the old target, join nothing.
                         ReplacedPaths.insert(src);
                     }
-                    Result->NotReplicated.push_back(src);
+                    Result->NotReplicatedObjects.push_back({src, "Topic replication is not enabled", true});
                     break;
                 }
                 if (MirrorError) {
                     YDB_LOG_INFO("Topic not replicated",
                         {"path", src},
                         {"reason", MirrorError});
-                    Result->NotReplicated.push_back(src);
+                    Result->NotReplicatedObjects.push_back({src, MirrorError, true});
                     break;
                 }
                 if (!SeenObjects.insert(src).second) {
@@ -306,7 +314,8 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             }
             default:
                 // A nested database (SubDomain) is not entered.
-                Result->NotReplicated.push_back(src);
+                Result->NotReplicatedObjects.push_back({src, child.Type == NYdb::NScheme::ESchemeEntryType::SubDomain
+                    ? "Nested database is not entered" : "Path type is not replicated"});
                 break;
             }
         }
@@ -325,6 +334,14 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
 
         const auto& result = ev->Get()->Result;
+        if (req->Kind == EKind::CheckScan) {
+            if (result.IsSuccess() && AnyOf(result.GetTableDescription().GetChangefeedDescriptions(), [&](const auto& cf) {
+                return cf.GetName() == req->StreamName && cf.GetState() == NYdb::NTable::EChangefeedState::Enabled;
+            })) {
+                Result->ScanDone.push_back(req->TargetId);
+            }
+            return MaybeDone();
+        }
         Y_ABORT_UNLESS(req->ObjectIdx < Result->Objects.size());
         if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
             return Vanished(*req);
@@ -439,7 +456,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 // A known path is still checked: a topic where a table was is the table gone.
                 Ineligible.insert(req->ObjectIdx);
                 SeenObjects.erase(req->SrcPath);
-                Result->NotReplicated.push_back(req->SrcPath);
+                Result->NotReplicatedObjects.push_back({req->SrcPath, error, true});
                 return MaybeDone();
             }
             topic.Issue = error;
@@ -539,7 +556,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
         Ineligible.insert(failed.ObjectIdx);
         SeenObjects.erase(failed.SrcPath);
-        Result->NotReplicated.push_back(failed.SrcPath);
+        Result->NotReplicatedObjects.push_back({failed.SrcPath, TStringBuilder() << "Cannot describe topic: " << failed.Error, true});
     }
 
     void Vanished(const TRequest& req) {
@@ -621,6 +638,11 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             // Its SDK call ends with the same timeout.
             Inflight.erase(it);
             return MaybeReportFailure();
+        }
+        if (it->second.Kind == EKind::CheckScan) {
+            Inflight.erase(it);
+            SendPending();
+            return MaybeDone();
         }
         if (it->second.Kind == EKind::DescribeDatabase) {
             // The version is an optimisation: a source that does not answer it is walked.
@@ -715,7 +737,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 return;
             }
         }
-        if (Request.LegacyDstPaths && !DestinationsDescribed) {
+        if (Result->Walked && Request.LegacyDstPaths && !DestinationsDescribed) {
             // After the source walk: a stream Ready by now was Ready before its describe.
             return DescribeLegacyDestinations();
         }
@@ -808,6 +830,17 @@ public:
         Become(&TThis::StateWork);
         if (!Request.Paths.empty()) {
             return Fail("Path-scoped rounds are not supported yet");
+        }
+        auto checks = Request.ScanChecks;
+        SortBy(checks, [](const auto& check) { return check.TargetId; });
+        std::rotate(checks.begin(), FindIf(checks, [&](const auto& check) {
+            return check.TargetId > Request.ScanCheckAfter;
+        }), checks.end());
+        checks.resize(Min<size_t>(checks.size(), Max<ui32>(Request.MaxScanChecks, 1)));
+        for (const auto& check : checks) {
+            SendRequest(TRequest{.Kind = EKind::CheckScan, .SrcPath = check.SrcPath, .TargetId = check.TargetId,
+                .StreamName = check.StreamName});
+            Result->LastScanCheck = check.TargetId;
         }
         if (Request.SourceDatabase) {
             // Read before the walk: a change made during the walk moves the version past this value.

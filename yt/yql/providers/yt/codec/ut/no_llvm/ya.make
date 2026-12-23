@@ -9,6 +9,7 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/streams/brotli
     library/cpp/yson/node
     yql/essentials/minikql/codegen/no_llvm
     yql/essentials/minikql/computation/no_llvm
@@ -17,6 +18,7 @@ PEERDIR(
     yql/essentials/sql/pg_dummy
     yql/essentials/providers/common/codec
     yql/essentials/providers/common/mkql
+    yt/cpp/mapreduce/interface/raw_io_interface
     yt/yql/providers/yt/lib/yson_helpers
     yt/yql/providers/yt/codec/codegen/no_llvm
 )

@@ -73,12 +73,14 @@ Y_UNIT_TEST_SUITE(DqHashJoinInterface) {
         }
     }
 
-    Y_UNIT_TEST(EmptyKeysAllowedForFullButRejectedForInner) {
+    Y_UNIT_TEST(EmptyKeysAllowedForOuterSemiAndOnlyButRejectedForInner) {
         for (const bool block : {false, true}) {
             TExprContext ctx;
             const auto* input = MakeInputType(ctx, block);
             const auto callable = block ? "BlockHashJoinCore" : "ScalarHashJoinCore";
-            AnnotateHashJoin(ctx, callable, input, input, "Full", true);
+            for (const auto kind : {"Full", "Left", "LeftSemi", "LeftOnly"}) {
+                AnnotateHashJoin(ctx, callable, input, input, kind, true);
+            }
 
             const auto inner = MakeHashJoin(ctx, callable, input, input, "Inner", true);
             TExprNode::TPtr output;

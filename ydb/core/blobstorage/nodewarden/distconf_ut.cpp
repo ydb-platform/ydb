@@ -6864,6 +6864,7 @@ selector_config: []
         std::unique_ptr<IEventHandle> repair;
         std::unique_ptr<IEventHandle> replay;
         bool replicated = true;
+        bool durabilityReplicated = false;
         ui32 healthQueries = 0;
         ui32 proposals = 0;
         runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
@@ -6875,6 +6876,7 @@ selector_config: []
                     ++healthQueries;
                 }
                 auto result = std::make_unique<TEvBlobStorage::TEvVStatusResult>(NKikimrProto::OK, disk, true, replicated, false, 1);
+                result->Record.SetDurabilityReplicated(durabilityReplicated);
                 runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
                 return false;
             }
@@ -6912,6 +6914,11 @@ selector_config: []
         UNIT_ASSERT(SimUntil(runtime, [&] { return healthQueries >= 12; })); // two rounds on six Included VDisks
         UNIT_ASSERT_VALUES_EQUAL(proposals, 0);
         replicated = true;
+        // Startup replication alone cannot confirm the new durability layout.
+        const ui32 beforeDurabilityCheck = healthQueries;
+        UNIT_ASSERT(SimUntil(runtime, [&] { return healthQueries >= beforeDurabilityCheck + 12; }));
+        UNIT_ASSERT_VALUES_EQUAL(proposals, 0);
+        durabilityReplicated = true;
         auto currentGeneration = [&] { return fixture.Metadata(1).GetCommittedStorageConfig().GetGeneration(); };
         UNIT_ASSERT(SimUntil(runtime, [&] { return currentGeneration() > committed.GetGeneration(); }));
         const auto promoted = fixture.Metadata(1).GetCommittedStorageConfig();

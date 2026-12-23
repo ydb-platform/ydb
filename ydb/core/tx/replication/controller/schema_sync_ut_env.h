@@ -536,6 +536,37 @@ public:
         return result;
     }
 
+    // SrcStreams.State of a target; Max<ui32>() without a row.
+    ui32 StreamState(ui64 tid) {
+        const auto row = LocalQuery(Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+            (return (AsList (SetResult 'R (SelectRow 'SrcStreams key '('State)))))
+        ))", GetReplicationId(), tid)).GetValue().GetStruct(0).GetOptional();
+        return row.HasOptional() ? row.GetOptional().GetStruct(0).GetOptional().GetUint32() : Max<ui32>();
+    }
+
+    // Targets a round has marked initial sync done.
+    ui32 SyncDoneTargets() {
+        const auto rows = LocalQuery(R"((
+            (let range '('('ReplicationId (Null) (Void)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'Targets range '('InitialSyncDone) '()))))
+        ))").GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        ui32 count = 0;
+        for (size_t i = 0; i < rows.ListSize(); ++i) {
+            const auto& value = rows.GetList(i).GetStruct(0);
+            count += value.HasOptional() && value.GetOptional().GetBool();
+        }
+        return count;
+    }
+
+    ui32 SchemaObjectRows() {
+        const auto rows = LocalQuery(R"((
+            (let range '('('ReplicationId (Null) (Void)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Id) '()))))
+        ))").GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        return rows.ListSize();
+    }
+
     ui64 GetReplicationId() {
         const auto result = LocalQuery(R"((
             (let range '('('Id (Null) (Void))))

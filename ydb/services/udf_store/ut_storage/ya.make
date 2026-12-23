@@ -8,6 +8,7 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/digest/md5
     library/cpp/testing/unittest
     ydb/core/kqp/ut/common
     ydb/public/sdk/cpp/src/client/proto

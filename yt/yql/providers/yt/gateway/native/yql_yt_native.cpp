@@ -54,6 +54,7 @@
 #include <yt/cpp/mapreduce/common/helpers.h>
 #include <yt/cpp/mapreduce/common/wait_proxy.h>
 #include <yt/cpp/mapreduce/interface/error_codes.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
 
 #include <library/cpp/yson/node/node_io.h>
 #include <library/cpp/threading/future/async.h>

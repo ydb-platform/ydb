@@ -616,10 +616,10 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
     }
 
-    Y_UNIT_TEST(QualifiedStarSubqueryFallsBackToYqlOptimizer) {
+    Y_UNIT_TEST_TWIN(QualifiedStarSubqueryWithStats, FallbackOnRowTables) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(FallbackOnRowTables);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
 
@@ -662,6 +662,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         ).ExtractValueSync();
 
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(HasFallbackIssue(result.GetIssues()), FallbackOnRowTables, result.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), R"([[["enabled"]]])");
         UNIT_ASSERT_C(result.GetStats().has_value(), "Missing full query statistics");
         UNIT_ASSERT_C(result.GetStats()->GetPlan().has_value(), "Missing query plan in full statistics");
@@ -675,14 +676,16 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT_C(planRoot.contains("Stats"), plan);
 
         const auto compileCountersAfter = GetNewRBOCompileCounters(kikimr);
-        UNIT_ASSERT_VALUES_EQUAL(compileCountersAfter.first, compileCountersBefore.first);
-        UNIT_ASSERT_VALUES_EQUAL(compileCountersAfter.second, compileCountersBefore.second + 1);
+        UNIT_ASSERT_VALUES_EQUAL(compileCountersAfter.first, compileCountersBefore.first + (FallbackOnRowTables ? 0 : 1));
+        UNIT_ASSERT_VALUES_EQUAL(compileCountersAfter.second, compileCountersBefore.second + (FallbackOnRowTables ? 1 : 0));
     }
 
     Y_UNIT_TEST(ReqJsonLogsActualOptimizer) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnDML(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnMultipleStatements(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
 
@@ -726,18 +729,19 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
         auto newRboResult = querySession.ExecuteQuery(R"(
             /* req-json-new-rbo */
-            SELECT `id` FROM `doc` WHERE `flag`;
+            SELECT `d`.`id` FROM (SELECT `d_src`.* FROM `doc` AS `d_src` WHERE `d_src`.`flag`) AS `d`;
         )", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_C(newRboResult.IsSuccess(), newRboResult.GetIssues().ToString());
         const auto newRboRequest = getCompletedRequest("req-json-new-rbo");
         UNIT_ASSERT_C(newRboRequest["used_new_rbo"].GetBooleanSafe(), newRboRequest.GetStringRobust());
 
-        // New RBO does not support this query, so it is compiled again with the old one.
+        // Force a retry for writes independently of which SELECT forms the new RBO supports.
         auto fallbackResult = querySession.ExecuteQuery(R"(
             /* req-json-fallback */
-            SELECT `d`.`id` FROM (SELECT `d_src`.* FROM `doc` AS `d_src` WHERE `d_src`.`flag`) AS `d`;
+            UPSERT INTO `doc` (`id`, `flag`) VALUES ('logged', true);
         )", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_C(fallbackResult.IsSuccess(), fallbackResult.GetIssues().ToString());
+        UNIT_ASSERT_C(HasFallbackIssue(fallbackResult.GetIssues()), fallbackResult.GetIssues().ToString());
         const auto fallbackRequest = getCompletedRequest("req-json-fallback");
         UNIT_ASSERT_C(!fallbackRequest["used_new_rbo"].GetBooleanSafe(), fallbackRequest.GetStringRobust());
 
@@ -750,13 +754,14 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         const auto allNewRboRequest = getCompletedRequest("req-json-all-new-rbo");
         UNIT_ASSERT_C(allNewRboRequest["used_new_rbo"].GetBooleanSafe(), allNewRboRequest.GetStringRobust());
 
-        // Statements are compiled together, so one unsupported statement sends the whole query to the old RBO.
+        // Both statements are compiled together, so the write triggers a retry for the entire query.
         auto mixedResult = querySession.ExecuteQuery(R"(
             /* req-json-mixed */
             SELECT `id` FROM `doc` WHERE `flag`;
-            SELECT `d`.`id` FROM (SELECT `d_src`.* FROM `doc` AS `d_src` WHERE `d_src`.`flag`) AS `d`;
+            UPSERT INTO `doc` (`id`, `flag`) VALUES ('logged', true);
         )", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_C(mixedResult.IsSuccess(), mixedResult.GetIssues().ToString());
+        UNIT_ASSERT_C(HasFallbackIssue(mixedResult.GetIssues()), mixedResult.GetIssues().ToString());
         const auto mixedRequest = getCompletedRequest("req-json-mixed");
         UNIT_ASSERT_C(!mixedRequest["used_new_rbo"].GetBooleanSafe(), mixedRequest.GetStringRobust());
     }

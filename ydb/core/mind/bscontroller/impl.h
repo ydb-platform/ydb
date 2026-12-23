@@ -987,10 +987,14 @@ public:
             }
         }
 
+        bool CountsTowardsGroupSpace(const TVSlotInfo& slot) const {
+            return !FailRealmStates || IsIncluded(FailRealmStates->at(slot.RingIdx));
+        }
+
         TStorageStatusFlags GetStorageStatusFlags() const {
             TStorageStatusFlags res;
             for (const TVSlotInfo *slot : VDisksInGroup) {
-                if (const auto& m = slot->Metrics; m.HasStatusFlags()) {
+                if (const auto& m = slot->Metrics; CountsTowardsGroupSpace(*slot) && m.HasStatusFlags()) {
                     res.Merge(m.GetStatusFlags());
                 }
             }
@@ -3229,13 +3233,13 @@ public:
             Execute(CreateTxUpdateLastSeenReady(std::move(timingQ)));
         }
         if (!updates.empty()) {
-            Send(SelfHealId, new TEvControllerUpdateSelfHealInfo(std::move(updates)));
+            Send(SelfHealId, NActors::NewEvent<TEvControllerUpdateSelfHealInfo>(std::move(updates)));
         }
     }
 
     void ScheduleVSlotReadyUpdate() {
         if (!VSlotReadyTimestampQ.empty() && !std::exchange(VSlotReadyUpdateScheduled, true)) {
-            Schedule(VSlotReadyTimestampQ.front().first, new TEvPrivate::TEvVSlotReadyUpdate);
+            Schedule(VSlotReadyTimestampQ.front().first, NActors::NewEvent<TEvPrivate::TEvVSlotReadyUpdate>());
         }
     }
 
@@ -3268,7 +3272,7 @@ public:
                 Y_DEBUG_ABORT_UNLESS(false);
             }
         }
-        Schedule(TDuration::Seconds(15), new TEvPrivate::TEvVSlotNotReadyHistogramUpdate);
+        Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvPrivate::TEvVSlotNotReadyHistogramUpdate>());
     }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

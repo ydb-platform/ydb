@@ -23,6 +23,8 @@ namespace NKikimr::NDDisk {
         ui64 Checksum;
         ui64 Version;
         ui64 Flags;
+        // Barrier and erase headers: the version of the barrier or erase record.
+        // Data headers: the persistent buffer write sequence that orders them at restore.
         ui64 RecordLsn;
         ui32 RecordIdx;
 
@@ -48,6 +50,10 @@ namespace NKikimr::NDDisk {
         // never pass a direct block group) keep using persistent buffer namespace 0, matching the
         // pre-existing "one namespace per tablet" behavior.
         ui8 DirectBlockGroupIndex = 0;
+
+        bool Covers(ui32 generation, ui64 lsn) const {
+            return generation < Generation || (generation == Generation && lsn <= Lsn);
+        }
     };
 
     struct TPersistentBufferBarriers {

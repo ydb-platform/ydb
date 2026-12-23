@@ -134,7 +134,11 @@ object eval_file(str fname, object global = globals(), object local = object()) 
     int closeFile = 1;
     std::string fname_str = (std::string) fname;
 #    if PY_VERSION_HEX >= 0x03040000
+#    if PY_VERSION_HEX >= 0x030E0000
+    FILE *f = Py_fopen(fname.ptr(), "r");
+#    else
     FILE *f = _Py_fopen_obj(fname.ptr(), "r");
+#    endif
 #    else
     /* No unicode support in open() :( */
     auto fobj = reinterpret_steal<object>(

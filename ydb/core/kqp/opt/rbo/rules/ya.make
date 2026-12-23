@@ -11,6 +11,7 @@ SRCS(
     propagate_topsort_through_stage.cpp
     pull_up_map_over_cbo.cpp
     push_map_elements_through_input.cpp
+    share_row_reads.cpp
 )
 
 JOIN_SRCS(
@@ -87,6 +88,7 @@ JOIN_SRCS(
     decorrelation/pull_up_correlated_predicate.cpp
     disable_blocks_on_columns_limit.cpp
     eliminate_duplicate_aggregations.cpp
+    eliminate_duplicate_sort_keys.cpp
     eliminate_left_join.cpp
     fuse_filters.cpp
 )

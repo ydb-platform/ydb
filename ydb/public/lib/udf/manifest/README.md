@@ -3,14 +3,15 @@
 `NYdb::NUdfManifest::Parse` validates the common JSON contract without depending
 on server code. Every manifest requires nonempty string `module_name`,
 `module_type` (`module` or `library`) and `module_kind` (`wasm` or `native`).
-Classification values are case-sensitive. Native classification is reserved;
-this library does not implement native upload or loading.
+Classification values are case-sensitive. The public upload API accepts WASM only. The trusted
+`NATIVE_UNSAFE` loader can also read a [native host library manifest](../../../../services/udf_store/wasm/native_host.md).
 
 WASM modules and libraries may specify `module_extension`: `wasm` (default),
 `wat` or `wast`. The manifest determines the format, not the local filename.
-`functions`, `objects`, `calling_convention`, `required_libraries`,
+`functions`, `objects`, `required_libraries`, `required_native_modules`,
 `service_methods` and `service_abi_version` apply only
-to WASM modules. Inapplicable fields are rejected even when empty.
+to WASM modules. The runtime uses Bridge ABI and rejects `calling_convention`.
+Only native libraries can declare `host_exports`. Inapplicable fields are rejected even when empty.
 
 The runtime WASM parser additionally validates callable declarations. The library
 compiler reads the saved manifest and verifies its name and classification.

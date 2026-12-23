@@ -80,7 +80,7 @@ public:
         for (const auto& disk : Info.VDisks) {
             auto events = Runtime.CaptureMailboxEvents(disk.ActorId.Hint(), disk.ActorId.NodeId());
             const bool excluded = Info.PolicyStep
-                ? !IsReadable(Info.PolicyStep->Realms[disk.Id.FailRealm])
+                ? !IsIncluded(Info.PolicyStep->Realms[disk.Id.FailRealm])
                 : IsExcluded(Info.States[disk.Id.FailRealm]);
             UNIT_ASSERT_VALUES_EQUAL(events.size(), excluded ? 0u : 1u);
             if (!excluded) {

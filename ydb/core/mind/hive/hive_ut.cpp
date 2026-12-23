@@ -16091,6 +16091,132 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     };
 
+    Y_UNIT_TEST(TestMonInitMigrationFilterValidation) {
+        TMonOperationsLogTest test;
+        test.Target = MakeTabletID(false, 123);
+        CreateTestBootstrapper(test.Runtime, CreateTestTabletInfo(test.Target, TTabletTypes::Hive), &CreateDefaultHive);
+        MakeSureTabletIsUp(test.Runtime, test.Target, 0);
+        TBlockEvents<TEvHive::TEvInitMigration> migration(test.Runtime);
+        TBlockEvents<TEvHive::TEvSeizeTablets> seize(test.Runtime);
+        const TString before = test.ReadLog();
+        for (const TString& body : {
+                "[]",
+                "null",
+                "{",
+                R"({"FilterDomain":{}})",
+                R"({"MigrationFlter":{}})",
+                R"({"MigrationFilter":null})",
+                R"({"MigrationFilter":[]})",
+                R"({"MigrationFilter":{"FilterDomain":null}})",
+                R"({"MigrationFilter":{"FilterDomain":[]}})",
+                R"({"MigrationFilter":{"FilterDomain":{"SchemeSharrd":1}}})",
+                R"({"MigrationFilter":{"NewOwnerID":null}})",
+                R"({"MigrationFilter":{"NewOwnerID":"123"}})",
+                R"({"MigrationFilter":{"NewOwnerID":-1}})",
+                R"({"MigrationFilter":{"NewOwnerID":18446744073709551616}})",
+                R"({"MigrationFilter":{"FilterDomain":{"SchemeShard":1.5}}})",
+                R"({"MigrationFilter":{"FilterDomain":{"PathId":18446744073709551616}}})",
+                R"({"MigrationFilter":{"MaxTabletsToSeize":-1}})",
+                R"({"MigrationFilter":{"MaxTabletsToSeize":4294967296}})",
+                R"({"MigrationFilter":{"WaitForTabletsToRise":1}})",
+                R"({"MigrationFilter":{},"MigrationFilter":{}})",
+                R"({"MigrationFilter":{"FilterDomain":{"SchemeShard":1,"SchemeShard":2}}})",
+        }) {
+            UNIT_ASSERT_STRING_CONTAINS_C(test.Request("page=InitMigration&wait=0", HTTP_METHOD_POST,
+                "operator@builtin", body), "400 Bad Request", body);
+            UNIT_ASSERT_VALUES_EQUAL(test.ReadLog(), before);
+            UNIT_ASSERT(migration.empty());
+            UNIT_ASSERT(seize.empty());
+        }
+        const TString filter = R"({"MigrationFilter":{"NewOwnerID":18446744073709551615,"FilterDomain":{"SchemeShard":72057594046678945,"PathId":18446744073709551614},"MaxTabletsToSeize":4294967295,"WaitForTabletsToRise":false}})";
+        UNIT_ASSERT_STRING_CONTAINS(test.Request("page=InitMigration&wait=truu", HTTP_METHOD_POST,
+            "operator@builtin", filter), "400 Bad Request");
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadLog(), before);
+        UNIT_ASSERT(migration.empty());
+        UNIT_ASSERT(seize.empty());
+
+        UNIT_ASSERT_VALUES_EQUAL(test.Request<NMon::TEvRemoteJsonInfoRes>("page=InitMigration&wait=0",
+            HTTP_METHOD_POST, "operator@builtin", filter), "{}");
+        test.Runtime.WaitFor("validated migration dispatch", [&] { return !migration.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(migration.size(), 1);
+        const auto& record = migration.front()->Get()->Record.GetMigrationFilter();
+        UNIT_ASSERT_VALUES_EQUAL(record.GetNewOwnerID(), Max<ui64>());
+        UNIT_ASSERT_VALUES_EQUAL(record.GetFilterDomain().GetSchemeShard(), 72057594046678945ULL);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetFilterDomain().GetPathId(), Max<ui64>() - 1);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetMaxTabletsToSeize(), Max<ui32>());
+        UNIT_ASSERT(!record.GetWaitForTabletsToRise());
+        const auto operations = test.Operations();
+        UNIT_ASSERT_VALUES_EQUAL(operations.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(operations[0]["EffectiveDomain"]["SchemeShard"].GetUInteger(), record.GetFilterDomain().GetSchemeShard());
+        UNIT_ASSERT_VALUES_EQUAL(operations[0]["EffectiveDomain"]["PathId"].GetUInteger(), record.GetFilterDomain().GetPathId());
+        migration.Unblock();
+        test.Runtime.WaitFor("filtered migration reaches root", [&] { return !seize.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(seize.size(), 1);
+        const auto& dispatched = seize.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(dispatched.GetFilterDomain().GetSchemeShard(), 72057594046678945ULL);
+        UNIT_ASSERT_VALUES_EQUAL(dispatched.GetFilterDomain().GetPathId(), Max<ui64>() - 1);
+        UNIT_ASSERT_VALUES_EQUAL(dispatched.GetMaxTabletsToSeize(), Max<ui32>());
+        UNIT_ASSERT(!dispatched.GetWaitForTabletsToRise());
+    }
+
+    Y_UNIT_TEST(TestMonWaitValidation) {
+        TMonOperationsLogTest test;
+        const ui64 tablet = test.CreateTablet();
+        const TString target = TStringBuilder() << "&tablet=" << tablet << "&node=" << test.Runtime.GetNodeId(0);
+        const ui64 childHive = MakeTabletID(false, 123);
+        CreateTestBootstrapper(test.Runtime, CreateTestTabletInfo(childHive, TTabletTypes::Hive), &CreateDefaultHive);
+        MakeSureTabletIsUp(test.Runtime, childHive, 0);
+        for (const TString& command : {"StopTablet", "ResumeTablet", "MoveTablet", "DrainNode", "InitMigration"}) {
+            test.Target = command == "InitMigration" ? childHive : test.Tablet;
+            const TString before = test.ReadLog();
+            for (const TString& invalid : {"truu", "", "2", "-1", " true", "false "}) {
+                const TString response = test.Request("page=" + command + target + "&wait=" + invalid);
+                UNIT_ASSERT_STRING_CONTAINS_C(response, "400 Bad Request", command + ": " + invalid);
+                UNIT_ASSERT_VALUES_EQUAL_C(test.ReadLog(), before, command + ": " + invalid);
+            }
+        }
+        test.Target = test.Tablet;
+        // A rejected stop or move must leave the tablet running on its original node.
+        test.Runtime.SendToPipe(test.Tablet, test.Sender, new TEvHive::TEvRequestHiveInfo(tablet), 0, GetPipeConfigWithRetries());
+        const auto info = test.Runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(test.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(info->Get()->Record.TabletsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(info->Get()->Record.GetTablets(0).GetNodeID(), test.Runtime.GetNodeId(0));
+        UNIT_ASSERT_VALUES_EQUAL(info->Get()->Record.GetTablets(0).GetState(), static_cast<ui32>(NHive::ETabletState::ReadyToWork));
+    }
+
+    Y_UNIT_TEST(TestMonWaitAcceptedValues) {
+        for (const auto& [suffix, wait] : std::initializer_list<std::pair<TString, bool>>{
+                {"", true}, {"&wait=true", true}, {"&wait=1", true}, {"&wait=YES", true},
+                {"&wait=false", false}, {"&wait=0", false}, {"&wait=off", false}, {"&wait=no", false}, {"&wait=FALSE", false},
+        }) {
+            TMonOperationsLogTest test;
+            const ui64 tablet = test.CreateTablet();
+            const TString target = TStringBuilder() << "&tablet=" << tablet << "&node=" << test.Runtime.GetNodeId(0);
+            for (const TString& command : {"StopTablet", "ResumeTablet", "MoveTablet"}) {
+                const TString response = test.Request<NMon::TEvRemoteJsonInfoRes>("page=" + command + target + suffix);
+                UNIT_ASSERT_C(!response.empty(), command + suffix);
+            }
+            test.Target = MakeTabletID(false, 123);
+            CreateTestBootstrapper(test.Runtime, CreateTestTabletInfo(test.Target, TTabletTypes::Hive), &CreateDefaultHive);
+            MakeSureTabletIsUp(test.Runtime, test.Target, 0);
+            TBlockEvents<TEvHive::TEvSeizeTablets> seize(test.Runtime);
+            const TString response = test.Request<NMon::TEvRemoteJsonInfoRes>("page=InitMigration" + suffix);
+            UNIT_ASSERT_C(!response.empty(), suffix);
+            if (wait) {
+                UNIT_ASSERT_STRING_CONTAINS(response, "OK");
+            }
+            UNIT_ASSERT_VALUES_EQUAL(test.Operations().size(), 1);
+
+            test.Target = test.Tablet;
+            if (wait) {
+                UNIT_ASSERT_STRING_CONTAINS(test.Request<NMon::TEvRemoteJsonInfoRes>("page=DrainNode" + target + suffix), "status");
+            } else {
+                UNIT_ASSERT_STRING_CONTAINS(test.Request("page=DrainNode" + target + suffix), "SCHEDULED");
+            }
+            UNIT_ASSERT_VALUES_EQUAL(test.Operations().size(), 4);
+        }
+    }
+
     Y_UNIT_TEST(TestMonOperationsLogMoveTablet) {
         TMonOperationsLogTest test;
         const ui64 tablet = test.CreateTablet();

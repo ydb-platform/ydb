@@ -423,6 +423,23 @@ Y_UNIT_TEST_SUITE(ExportTest) {
         }
     }
 
+    Y_UNIT_TEST_F(ExportUserDirectoryWithMetadataSuffix, TExportFixture) {
+        const TString root = GetDatabase() + "/team.metadata";
+        auto& scheme = Service<TSchemeImpl>();
+        scheme.SupportExplicitItems = true;
+        scheme.ExpectListDirectory(root)
+            .ExpectChild(root, "secrets", Ydb::Scheme::Entry::DIRECTORY)
+            .ExpectListDirectory(root + "/secrets")
+            .ExpectChild(root, "skip", Ydb::Scheme::Entry::TABLE);
+        auto& service = Service<TExportImpl>();
+        service.ExpectExplicitItems = true;
+        service.ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+            .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+            .ExpectCommonSourcePrefix(root).ExpectCommonDstPrefix("dst")
+            .ExpectItem(root, "").ExpectItem(root + "/secrets", "");
+        RunCli(ExportArgs({"--root-path", root, "--exclude", "^skip$"}, {}, false));
+    }
+
     Y_UNIT_TEST_F(RelativeRootInAbsoluteDatabase, TExportFixture) {
         const TString root = GetDatabase() + "/app";
         for (const bool nfs : {false, true}) {

@@ -59,7 +59,7 @@ namespace {
                 continue;
             }
 
-            if (settings.SkipOldSecrets_ && path.EndsWith(METADATA_DIR_NAME)
+            if (settings.SkipOldSecrets_ && TStringBuf(path).RAfter('/') == METADATA_DIR_NAME
                 && child.Name == OLD_SECRETS_DIR_NAME && child.Type == ESchemeEntryType::Directory) {
                 continue;
             }

@@ -7,15 +7,9 @@
 
 namespace NKikimr::NOlap {
 
-<<<<<<< HEAD
-bool TGeneralSerializedSlice::GroupBlobsImpl(const NSplitter::TGroupFeatures& features, std::vector<TSplittedBlob>& blobs) {
+TConclusionStatus TGeneralSerializedSlice::GroupBlobsImpl(const NSplitter::TGroupFeatures& features, std::vector<TSplittedBlob>& blobs) {
     AFL_VERIFY(features.GetSplitSettings().GetMaxBlobSize() >= 2 * features.GetSplitSettings().GetMinBlobSize())(
                                                                    "event", "we need be sure that 2 * small < big");
-=======
-TConclusionStatus TGeneralSerializedSlice::GroupBlobsImpl(const NSplitter::TGroupFeatures& features, std::vector<TSplittedBlob>& blobs) {
-    YDB_LOG_VERIFY(features.GetSplitSettings().GetMaxBlobSize() >= 2 * features.GetSplitSettings().GetMinBlobSize(),
-        {"event", "we need be sure that 2 * small < big"});
->>>>>>> dc8c3f8b0bb (8 Mb row limit (#63893))
     const auto pred = [](const TSplittedEntity* l, const TSplittedEntity* r) {
         return r->GetSize() < l->GetSize();
     };

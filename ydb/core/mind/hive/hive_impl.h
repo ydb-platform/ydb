@@ -235,6 +235,7 @@ protected:
     friend class TTxMonEvent_Events;
     friend class TTxMonEvent_NodeInfo;
     friend class TTxMonEvent_ShrinkPool;
+    friend class TTxMonEvent_UpdateResources;
     friend class TTxKillNode;
     friend class TTxLoadEverything;
     friend class TTxRestartTablet;

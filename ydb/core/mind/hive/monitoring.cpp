@@ -86,7 +86,7 @@ static bool ParseMonBool(const TCgiParameters& params, const TString& name, bool
 //   * TTxMonEvent_ResetTablet
 //   * TTxMonEvent_SetDomain
 //   * TTxMonEvent_ManualOps, on parameter validation
-//   * TUpdateResourcesActor and TDeleteTabletActor, on timeout
+//   * TDeleteTabletActor, on timeout
 //
 // They answer with an unconditional 200, which is wrong: the payload may carry an error.
 //
@@ -6403,46 +6403,83 @@ public:
     }
 };
 
-class TUpdateResourcesActor : public TActorBootstrapped<TUpdateResourcesActor> {
+class TTxMonEvent_UpdateResources
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
+    const TActorId Source;
+    const NKikimrHive::TTabletMetrics Metrics;
+    TString Error;
+    TString Status = THttpStatus::BAD_REQUEST;
+
 public:
-    TActorId Source;
-    TActorId Hive;
-    NKikimrHive::TTabletMetrics Metrics;
-
-    static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
-        return NKikimrServices::TActivity::HIVE_MON_REQUEST;
-    }
-
-    TUpdateResourcesActor(const TActorId& source, const TActorId& hive, const NKikimrHive::TTabletMetrics& metrics)
-        : Source(source)
-        , Hive(hive)
+    TTxMonEvent_UpdateResources(NMon::TEvRemoteHttpInfo::TPtr& ev, THive* hive,
+            const NKikimrHive::TTabletMetrics& metrics)
+        : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
+        , Source(ev->Sender)
         , Metrics(metrics)
     {}
 
-    void HandleTimeout(const TActorContext& ctx) {
-        ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(R"({"error":"Timeout"})"));
-        Die(ctx);
-    }
-
-    void Handle(TEvLocal::TEvTabletMetricsAck::TPtr, const TActorContext& ctx) {
-        ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes("{}"));
-        Die(ctx);
-    }
-
-    STFUNC(StateWork) {
-        switch (ev->GetTypeRewrite()) {
-            HFunc(TEvLocal::TEvTabletMetricsAck, Handle);
-            CFunc(TEvents::TSystem::Wakeup, HandleTimeout);
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        auto* tablet = Self->FindTablet(Metrics.GetTabletID());
+        if (!tablet) {
+            Status = THttpStatus::NOT_FOUND;
+            Error = "Tablet not found";
+            return true;
         }
+        const auto& usage = Metrics.GetResourceUsage();
+        if (!usage.HasCPU() && !usage.HasMemory() && !usage.HasNetwork()) {
+            Error = "Supply at least one of cpu, kv, memory or network";
+            return true;
+        }
+        const auto maximum = tablet->GetResourceMaximumValues();
+        auto validate = [&](bool supplied, ui64 value, EResourceToBalance resource, ui64 limit, TStringBuf name) {
+            if (!supplied) {
+                return true;
+            }
+            if (!tablet->HasAllowedMetric(resource)) {
+                Error = TStringBuilder() << name << " metric is disabled for this tablet type";
+                return false;
+            }
+            if (value > limit) {
+                Error = TStringBuilder() << name << " metric exceeds maximum " << limit;
+                return false;
+            }
+            return true;
+        };
+        if (!validate(usage.HasCPU(), usage.GetCPU(), EResourceToBalance::CPU,
+                std::get<NMetrics::EResource::CPU>(maximum), "cpu")
+            || !validate(usage.HasMemory(), usage.GetMemory(), EResourceToBalance::Memory,
+                std::get<NMetrics::EResource::Memory>(maximum), "memory")
+            || !validate(usage.HasNetwork(), usage.GetNetwork(), EResourceToBalance::Network,
+                std::get<NMetrics::EResource::Network>(maximum), "network"))
+        {
+            return true;
+        }
+
+        // Manual updates use the tablet's node limits without impersonating a Local report.
+        tablet->UpdateResourceUsage(usage);
+        Self->EnqueueUpdateMetrics(tablet);
+
+        NIceDb::TNiceDb db(txc.DB);
+        NJson::TJsonValue operation;
+        operation["Command"] = "UpdateResources";
+        operation["Phase"] = "Completed";
+        operation["Tablet"] = Metrics.GetTabletID();
+        operation["Metrics"] = Metrics.ShortDebugString();
+        WriteOperation(db, operation, "Hive UI: tablet resource usage updated");
+        return true;
     }
 
-    void Bootstrap(const TActorContext& ctx) {
-        TAutoPtr<TEvHive::TEvTabletMetrics> event(new TEvHive::TEvTabletMetrics());
-        auto& record = event->Record;
-        auto& metrics = *record.AddTabletMetrics();
-        metrics = Metrics;
-        ctx.Send(Hive, event.Release());
-        Become(&TUpdateResourcesActor::StateWork, ctx, TDuration::MilliSeconds(30), NActors::NewEvent<TEvents::TEvWakeup>());
+    void Complete(const TActorContext& ctx) override {
+        if (Error) {
+            NJson::TJsonValue response;
+            response["error"] = Error;
+            ctx.Send(Source, MakeRawHttpEvent(Status, NJson::WriteJson(response, false)));
+        } else {
+            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes("{}"));
+        }
     }
 };
 
@@ -7862,13 +7899,7 @@ void THive::CreateEvMonitoring(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorCo
                 {"logPrefix", GetLogPrefix()},
                 {"user", GetMonUserForLog(httpInfo)},
                 {"metrics", metrics.ShortDebugString()});
-            NJson::TJsonValue operation;
-            operation["Command"] = "UpdateResources";
-            operation["Phase"] = "Requested";
-            operation["Tablet"] = tabletId;
-            operation["Metrics"] = metrics.ShortDebugString();
-            Execute(new TTxMonEvent_ActorRequest(ev, this,
-                new TUpdateResourcesActor(ev->Sender, SelfId(), metrics), std::move(operation)), ctx);
+            Execute(new TTxMonEvent_UpdateResources(ev, this, metrics), ctx);
             return;
         }
         ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::NOT_FOUND, R"({"error":"Tablet not found"})"));

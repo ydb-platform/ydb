@@ -26,6 +26,8 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/api.h>
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
 LWTRACE_USING(DATASHARD_PROVIDER)
@@ -179,6 +181,7 @@ TDataShard::TDataShard(const TActorId &tablet, TTabletStorageInfo *info)
     , ReadIteratorKeysExtBlobsPrecharge(0, 0, 1)
     , ChangesQueueItemsLimit(0, 0, 10000000)
     , ChangesQueueBytesLimit(0, 0, 17179869184)
+    , ChangesQueueBacklogItemsLimit(2000000, 1, 100000000)
     , DataShardSysTables(InitDataShardSysTables(this))
     , ChangeSenderActivator(info->TabletID)
     , ChangeExchangeSplitter(this)
@@ -388,6 +391,7 @@ void TDataShard::InitControls() {
 
         TControlBoard::RegisterSharedControl(ChangesQueueItemsLimit, icb.DataShardControls.ChangesQueueItemsLimit);
         TControlBoard::RegisterSharedControl(ChangesQueueBytesLimit, icb.DataShardControls.ChangesQueueBytesLimit);
+        TControlBoard::RegisterSharedControl(ChangesQueueBacklogItemsLimit, icb.DataShardControls.ChangesQueueBacklogItemsLimit);
 
         IcbRegistered = true;
     }
@@ -1101,20 +1105,13 @@ void TDataShard::CommitLockChangeRecords(NIceDb::TNiceDb& db, ui64 lockId, ui64 
         {"version", rowVersion},
         {"tabletId", TabletID()});
 
-    auto it = LockChangeRecords.find(lockId);
-    Y_ENSURE(it != LockChangeRecords.end() && !it->second.Changes.empty(), "Cannot commit lock " << lockId << " change records: there are no pending change records");
-
-    ui64 count = it->second.Changes.back().LockOffset + 1;
-    ui64 order = AllocateChangeRecordOrder(db, count);
+    const auto& entry = PersistLockChangeRecordsCommit(db, lockId, group, rowVersion);
+    const auto& changes = LockChangeRecords.at(lockId).Changes;
 
     // Transform uncommitted changes into their committed form
-    collected.reserve(collected.size() + it->second.Changes.size());
-    for (const auto& change : it->second.Changes) {
-        auto committed = change;
-        committed.Order = order + change.LockOffset;
-        committed.Group = group;
-        committed.Step = rowVersion.Step;
-        committed.TxId = rowVersion.TxId;
+    collected.reserve(collected.size() + changes.size());
+    for (const auto& change : changes) {
+        const auto committed = entry.MakeCommittedChange(change);
         collected.push_back(committed);
 
         auto res = ChangesQueue.emplace(committed.Order, committed);
@@ -1125,22 +1122,6 @@ void TDataShard::CommitLockChangeRecords(NIceDb::TNiceDb& db, ui64 lockId, ui64 
                 TSchemaSnapshotKey(res.first->second.TableId, res.first->second.SchemaVersion));
         }
     }
-
-    Y_ENSURE(!CommittedLockChangeRecords.contains(lockId), "Cannot commit lock " << lockId << " more than once");
-
-    auto& entry = CommittedLockChangeRecords[lockId];
-    Y_ENSURE(entry.Order == Max<ui64>(), "Cannot commit lock " << lockId << " change records multiple times");
-    entry.Order = order;
-    entry.Group = group;
-    entry.Step = rowVersion.Step;
-    entry.TxId = rowVersion.TxId;
-    entry.Count = it->second.Changes.size();
-
-    db.Table<Schema::ChangeRecordCommits>().Key(order).Update(
-        NIceDb::TUpdate<Schema::ChangeRecordCommits::LockId>(lockId),
-        NIceDb::TUpdate<Schema::ChangeRecordCommits::Group>(group),
-        NIceDb::TUpdate<Schema::ChangeRecordCommits::PlanStep>(rowVersion.Step),
-        NIceDb::TUpdate<Schema::ChangeRecordCommits::TxId>(rowVersion.TxId));
 
     db.GetDatabase().OnCommit([this, lockId]() {
         // We expect operation to enqueue transformed change records,
@@ -1170,6 +1151,102 @@ void TDataShard::CommitLockChangeRecords(NIceDb::TNiceDb& db, ui64 lockId, ui64 
         }
 
         CommittedLockChangeRecords.erase(it);
+    });
+}
+
+const TDataShard::TCommittedLockChangeRecords& TDataShard::PersistLockChangeRecordsCommit(
+        NIceDb::TNiceDb& db,
+        ui64 lockId,
+        ui64 group,
+        const TRowVersion& rowVersion)
+{
+    auto it = LockChangeRecords.find(lockId);
+    Y_ENSURE(it != LockChangeRecords.end() && !it->second.Changes.empty(), "Cannot commit lock " << lockId << " change records: there are no pending change records");
+    Y_ENSURE(!CommittedLockChangeRecords.contains(lockId), "Cannot commit lock " << lockId << " more than once");
+
+    auto& entry = CommittedLockChangeRecords[lockId];
+    entry.Order = AllocateChangeRecordOrder(db, it->second.Changes.back().LockOffset + 1);
+    entry.Group = group;
+    entry.Step = rowVersion.Step;
+    entry.TxId = rowVersion.TxId;
+    entry.Count = it->second.Changes.size();
+
+    db.Table<Schema::ChangeRecordCommits>().Key(entry.Order).Update(
+        NIceDb::TUpdate<Schema::ChangeRecordCommits::LockId>(lockId),
+        NIceDb::TUpdate<Schema::ChangeRecordCommits::Group>(group),
+        NIceDb::TUpdate<Schema::ChangeRecordCommits::PlanStep>(rowVersion.Step),
+        NIceDb::TUpdate<Schema::ChangeRecordCommits::TxId>(rowVersion.TxId));
+    return entry;
+}
+
+void TDataShard::CommitLockChangeRecordsByPages(
+        NIceDb::TNiceDb& db,
+        ui64 lockId,
+        ui64 group,
+        const TRowVersion& rowVersion,
+        TVector<IDataShardChangeCollector::TChange>& firstPage)
+{
+    YDB_LOG_DEBUG("CommitLockChangeRecordsByPages",
+        {"lockId", lockId},
+        {"group", group},
+        {"version", rowVersion},
+        {"tabletId", TabletID()});
+
+    PersistLockChangeRecordsCommit(db, lockId, group, rowVersion);
+
+    db.GetDatabase().OnCommit([this, lockId, &firstPage]() {
+        auto it = LockChangeRecords.find(lockId);
+        Y_ENSURE(it != LockChangeRecords.end(), "Unexpected failure to find lockId# " << lockId);
+        AddLockChangeRecordsToBacklog(CommittedLockChangeRecords.at(lockId), std::move(it->second.Changes));
+        LockChangeRecords.erase(it);
+        firstPage = LoadChangeRecordsFromBacklog();
+        UpdateChangesQueueCounters();
+    });
+    db.GetDatabase().OnRollback([this, lockId]() {
+        CommittedLockChangeRecords.erase(lockId);
+    });
+}
+
+void TDataShard::AddLockChangeRecordsToBacklog(
+        const TCommittedLockChangeRecords& commit,
+        TVector<IDataShardChangeCollector::TChange>&& changes)
+{
+    for (auto& change : changes) {
+        change = commit.MakeCommittedChange(change);
+    }
+    LockChangeRecordsBacklog.AddCommit(std::move(changes));
+}
+
+TVector<IDataShardChangeCollector::TChange> TDataShard::LoadChangeRecordsFromBacklog() {
+    auto page = LockChangeRecordsBacklog.ExtractPage(GetChangesQueueItemsLimit() / 2, GetChangesQueueBytesLimit() / 2);
+    for (const auto& change : page) {
+        const auto [it, inserted] = ChangesQueue.emplace(change.Order, change);
+        Y_ENSURE(inserted, "Duplicate change record: " << change.Order);
+
+        auto& record = it->second;
+        record.FromBacklog = true;
+        if (record.SchemaVersion) {
+            record.SchemaSnapshotAcquired = SchemaSnapshotManager.AcquireReference(
+                TSchemaSnapshotKey(record.TableId, record.SchemaVersion));
+        }
+    }
+
+    return page;
+}
+
+void TDataShard::ClearLockChangeRecordsBacklog() {
+    LockChangeRecordsBacklog.Clear();
+}
+
+bool TDataShard::CheckLockChangeRecordsBacklogOverflow() const {
+    return LockChangeRecordsBacklog.GetItems() >= static_cast<ui64>(ChangesQueueBacklogItemsLimit);
+}
+
+bool TDataShard::HasOnlyAsyncIndexChanges(const TVector<IDataShardChangeCollector::TChange>& changes) {
+    return AllOf(changes, [this](const auto& change) {
+        const auto table = FindUserTable(change.TableId);
+        const auto* index = table ? table->Indexes.FindPtr(change.PathId) : nullptr;
+        return index && index->Type == TUserTable::TTableIndex::EType::EIndexTypeGlobalAsync;
     });
 }
 
@@ -1229,6 +1306,10 @@ void TDataShard::RemoveChangeRecord(NIceDb::TNiceDb& db, ui64 order) {
     Y_ENSURE(record.BodySize <= ChangesQueueBytes);
     ChangesQueueBytes -= record.BodySize;
 
+    if (record.FromBacklog) {
+        LockChangeRecordsBacklog.CompleteDelivery(record.PathId, record.BodySize);
+    }
+
     if (record.SchemaSnapshotAcquired) {
         const auto snapshotKey = TSchemaSnapshotKey(record.TableId, record.SchemaVersion);
         if (SchemaSnapshotManager.ReleaseReference(snapshotKey)) {
@@ -1249,10 +1330,14 @@ void TDataShard::RemoveChangeRecord(NIceDb::TNiceDb& db, ui64 order) {
     ChangesQueue.erase(it);
 
     IncCounter(COUNTER_CHANGE_RECORDS_REMOVED);
-    SetCounter(COUNTER_CHANGE_QUEUE_SIZE, ChangesQueue.size());
-    SetCounter(COUNTER_CHANGE_QUEUE_BYTES, ChangesQueueBytes);
+    UpdateChangesQueueCounters();
 
     CheckChangesQueueNoOverflow();
+}
+
+void TDataShard::UpdateChangesQueueCounters() {
+    SetCounter(COUNTER_CHANGE_QUEUE_SIZE, ChangesQueue.size() + LockChangeRecordsBacklog.GetItems());
+    SetCounter(COUNTER_CHANGE_QUEUE_BYTES, ChangesQueueBytes + LockChangeRecordsBacklog.GetBytes());
 }
 
 void TDataShard::EnqueueChangeRecords(TVector<IDataShardChangeCollector::TChange>&& inRecords, ui64 cookie, bool afterMove) {
@@ -1295,21 +1380,36 @@ void TDataShard::EnqueueChangeRecords(TVector<IDataShardChangeCollector::TChange
             continue;
         }
 
-        forward.emplace_back(record.Order, record.PathId, record.BodySize);
+        const NChangeExchange::TEvChangeExchange::TEvEnqueueRecords::TRecordInfo info(record.Order, record.PathId, record.BodySize);
+        const bool fromBacklog = it->second.FromBacklog;
+        if (fromBacklog) {
+            LockChangeRecordsBacklog.CompleteEnqueue(record.PathId, record.Order);
+        }
 
         it->second.PathId = record.PathId;
-        it->second.EnqueuedAt = now;
+        it->second.EnqueuedAt = fromBacklog ? Min(now, it->second.CreatedAt) : now;
         it->second.ReservationCookie = cookie;
-        ChangesList.PushBack(&it->second);
+        if (fromBacklog || !LockChangeRecordsBacklog.TryPostpone(info)) {
+            ChangesList.PushBack(&it->second);
+            forward.push_back(info);
+        }
 
         Y_ENSURE(ChangesQueueBytes <= (Max<ui64>() - record.BodySize));
         ChangesQueueBytes += record.BodySize;
     }
 
+    for (const auto& record : LockChangeRecordsBacklog.ExtractUnblockedRecords()) {
+        ChangesList.PushBack(&ChangesQueue.at(record.Order));
+        forward.push_back(record);
+    }
+
     UpdateChangeExchangeLag(now);
     IncCounter(COUNTER_CHANGE_RECORDS_ENQUEUED, forward.size());
-    SetCounter(COUNTER_CHANGE_QUEUE_SIZE, ChangesQueue.size());
-    SetCounter(COUNTER_CHANGE_QUEUE_BYTES, ChangesQueueBytes);
+    UpdateChangesQueueCounters();
+
+    if (!forward) {
+        return;
+    }
 
     Y_ENSURE(OutChangeSender);
     Send(OutChangeSender, new NChangeExchange::TEvChangeExchange::TEvEnqueueRecords(std::move(forward)));
@@ -1532,7 +1632,11 @@ bool TDataShard::LoadLockChangeRecords(NIceDb::TNiceDb& db) {
     return true;
 }
 
-bool TDataShard::LoadChangeRecordCommits(NIceDb::TNiceDb& db, TVector<IDataShardChangeCollector::TChange>& records) {
+bool TDataShard::LoadChangeRecordCommits(
+        NIceDb::TNiceDb& db,
+        TVector<IDataShardChangeCollector::TChange>& records,
+        bool useBacklog)
+{
     using Schema = TDataShard::Schema;
 
     YDB_LOG_DEBUG("LoadChangeRecordCommits",
@@ -1558,20 +1662,19 @@ bool TDataShard::LoadChangeRecordCommits(NIceDb::TNiceDb& db, TVector<IDataShard
         entry.Step = step;
         entry.TxId = txId;
 
-        for (auto& record : LockChangeRecords[lockId].Changes) {
-            records.push_back(IDataShardChangeCollector::TChange{
-                .Order = order + record.LockOffset,
-                .Group = group,
-                .Step = step,
-                .TxId = txId,
-                .PathId = record.PathId,
-                .BodySize = record.BodySize,
-                .TableId = record.TableId,
-                .SchemaVersion = record.SchemaVersion,
-                .LockId = record.LockId,
-                .LockOffset = record.LockOffset,
-            });
-            entry.Count++;
+        auto& changes = LockChangeRecords[lockId].Changes;
+        entry.Count += changes.size();
+        if (useBacklog && HasOnlyAsyncIndexChanges(changes)) {
+            AddLockChangeRecordsToBacklog(entry, std::move(changes));
+            LockChangeRecords.erase(lockId);
+            if (!rowset.Next()) {
+                return false;
+            }
+            continue;
+        }
+
+        for (const auto& record : changes) {
+            records.push_back(entry.MakeCommittedChange(record));
             needSort = true;
 
             auto res = ChangesQueue.emplace(records.back().Order, records.back());
@@ -1587,6 +1690,13 @@ bool TDataShard::LoadChangeRecordCommits(NIceDb::TNiceDb& db, TVector<IDataShard
 
         if (!rowset.Next()) {
             return false;
+        }
+    }
+
+    if (useBacklog) {
+        for (auto& change : LoadChangeRecordsFromBacklog()) {
+            records.push_back(std::move(change));
+            needSort = true;
         }
     }
 

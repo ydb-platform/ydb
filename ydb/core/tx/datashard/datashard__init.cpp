@@ -85,6 +85,7 @@ bool TDataShard::TTxInit::Execute(TTransactionContext& txc, const TActorContext&
         Self->ChangesQueue.clear();
         Self->LockChangeRecords.clear();
         Self->CommittedLockChangeRecords.clear();
+        Self->ClearLockChangeRecordsBacklog();
         Self->InitialState.emplace();
 
         bool done = ReadEverything(txc);
@@ -645,7 +646,7 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
     }
 
     if (Self->State != TShardState::Offline && txc.DB.GetScheme().GetTableInfo(Schema::ChangeRecordCommits::TableId)) {
-        if (!Self->LoadChangeRecordCommits(db, Self->InitialState->ChangeRecords)) {
+        if (!Self->LoadChangeRecordCommits(db, Self->InitialState->ChangeRecords, true)) {
             return false;
         }
     }

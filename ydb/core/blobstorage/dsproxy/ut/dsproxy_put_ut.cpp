@@ -556,6 +556,28 @@ Y_UNIT_TEST(MalformedPutReplies) {
     check([](auto& r) { LogoBlobIDFromLogoBlobID(LogoBlobIDFromLogoBlobID(r.GetBlobID()).FullID(), r.MutableBlobID()); });
 }
 
+Y_UNIT_TEST(FailedMultiPutHasNoSuccessfulItems) {
+    for (auto itemStatus : {NKikimrProto::OK, NKikimrProto::ALREADY}) {
+        TTestBasicRuntime runtime;
+        SetupRuntime(runtime);
+        TDSProxyEnv env;
+        env.Configure(runtime, TErasureType::ErasureNone, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+        TTestState state(runtime, env.Info);
+        const auto tactic = TEvBlobStorage::TEvPut::TacticDefault;
+        const auto cls = NKikimrBlobStorage::TabletLog;
+        const TLogoBlobID first(123456, 1, 1, 0, state.BlobSize, 1);
+        const TLogoBlobID second(123456, 1, 1, 0, state.BlobSize, 2);
+        TBatchedVec<TEvBlobStorage::TEvPut::TPtr> batch;
+        batch.push_back(state.CreatePutRequest({first, state.BlobData}, tactic, cls));
+        batch.push_back(state.CreatePutRequest({second, state.BlobData}, tactic, cls));
+        runtime.Register(env.CreatePutRequestActor(batch, tactic, cls).release());
+        auto req = state.GrabEventPtr<TEvBlobStorage::TEvVMultiPut>();
+        runtime.Send(state.CreateEventResultPtr(req, NKikimrProto::ERROR,
+            TVector<NKikimrProto::EReplyStatus>{itemStatus, NKikimrProto::ERROR}, env.Info->GetVDiskId(0)).Release());
+        state.ReceivePutResults(2, {{first, NKikimrProto::ERROR}, {second, NKikimrProto::ERROR}});
+    }
+}
+
 Y_UNIT_TEST(TestBlock42PutStatusOkWith_0_0_VdiskErrors) {
     TestPutResultWithVDiskResults({TErasureType::Erasure4Plus2Block}, {}, 6, NKikimrProto::OK);
 }

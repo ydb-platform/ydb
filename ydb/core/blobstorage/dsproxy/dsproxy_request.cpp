@@ -1057,7 +1057,7 @@ namespace NKikimr {
             case TEvBlobStorage::EvVGetResult: {
                 auto* msg = ev->Get<TEvBlobStorage::TEvVGetResult>();
                 for (auto& item : *msg->Record.MutableResult()) {
-                    if (item.HasPayloadId() && item.GetPayloadId() >= msg->GetPayloadCount()) {
+                    if (!msg->IsPayloadIdValid(item)) {
                         DSP_LOG_ERROR_S("BPG79", "Invalid payload index in TEvVGetResult from "
                             << VDiskIDFromVDiskID(msg->Record.GetVDiskID())
                             << " for " << LogoBlobIDFromLogoBlobID(item.GetBlobID()));

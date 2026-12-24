@@ -330,10 +330,11 @@ public:
             return false;
         }
         const auto& queries = request->Subrequests;
-        auto validate = [&](auto& item, ui32 idx) {
+        auto validate = [&](auto& item, ui32 idx, bool canSucceed) {
             const auto& id = queries[idx].BlobId;
             const auto status = item.GetStatus();
             if (!item.HasStatus() || !item.HasBlobID() || LogoBlobIDFromLogoBlobID(item.GetBlobID()) != id ||
+                    (!canSucceed && (status == NKikimrProto::OK || status == NKikimrProto::ALREADY)) ||
                     (!IsValidPutStatus(status) && (!cookie || (status != NKikimrProto::BLOCKED && status != NKikimrProto::DEADLINE)))) {
                 if (cookie) {
                     YDB_LOG_ERROR_COMP(NKikimrServices::BS_PROXY_PUT, "Invalid VDisk put reply",
@@ -348,7 +349,7 @@ public:
             if (queries.size() != 1) {
                 return false;
             }
-            validate(record, 0);
+            validate(record, 0, true);
         } else {
             if (queries.size() < 2) {
                 return false;
@@ -362,8 +363,10 @@ public:
                     record.AddItems();
                 }
             }
+            // An error of the whole batch applies to every item; mixed results come with OK.
+            const bool canSucceed = record.GetStatus() == NKikimrProto::OK;
             for (ui32 i = 0; i < queries.size(); ++i) {
-                validate(*record.MutableItems(i), i);
+                validate(*record.MutableItems(i), i, canSucceed);
             }
         }
         return true;

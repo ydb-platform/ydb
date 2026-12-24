@@ -251,6 +251,7 @@ Y_UNIT_TEST_SUITE(TDSProxyIndexRestoreGet) {
             check([](auto& r) { r.MutableResult(1)->AddParts(0); });
             check([](auto& r) { r.MutableResult(1)->AddParts(2); });
             if (range) {
+                check([](auto& r) { r.MutableResult(1)->SetStatus(NKikimrProto::NODATA); });
                 for (bool reverse : {false, true}) {
                     check([](auto& r) { r.MutableResult()->SwapElements(0, 1); }, reverse);
                 }

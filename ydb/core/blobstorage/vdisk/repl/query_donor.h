@@ -98,6 +98,10 @@ namespace NKikimr {
                 }
 
                 auto *res = result.MutableResult(index);
+                if (LogoBlobIDFromLogoBlobID(item.GetBlobID()) != LogoBlobIDFromLogoBlobID(res->GetBlobID()) ||
+                        !ev->Get()->IsPayloadIdValid(item)) {
+                    continue;
+                }
 
                 if (item.GetStatus() == NKikimrProto::OK) {
                     const bool keep = res->GetKeep();

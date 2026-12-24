@@ -427,7 +427,7 @@ void TGetImpl::ValidateVGetResult(TLogContext& logCtx, TEvBlobStorage::TEvVGetRe
         const auto valid = [&] {
             if (!item->HasStatus() || !item->HasBlobID() || LogoBlobIDFromLogoBlobID(item->GetBlobID()) != query.BlobId ||
                     (ReportDetailedPartMap && (!item->HasCookie() || item->GetCookie() != query.Cookie)) ||
-                    (item->HasPayloadId() && item->GetPayloadId() >= ev.GetPayloadCount())) {
+                    !ev.IsPayloadIdValid(*item)) {
                 return false;
             }
             switch (item->GetStatus()) {

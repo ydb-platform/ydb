@@ -691,7 +691,7 @@ public:
             switch (result.GetStatus()) {
                 case NKikimrProto::OK:
                     ++stat.LogoBlobGotIt;
-                    if (!result.HasPayloadId() || result.GetPayloadId() < msg.GetPayloadCount()) {
+                    if (msg.IsPayloadIdValid(result)) {
                         stat.LogoBlobDataSize += msg.GetBlobSize(result);
                     }
                     break;

@@ -108,7 +108,8 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
         } else {
             for (const auto& blob : record.GetResult()) {
                 const auto id = LogoBlobIDFromLogoBlobID(blob.GetBlobID());
-                if (!TBlobStatusTracker::IsValidIndexResult(blob, id, vdisk, *Info) ||
+                // A range query returns only the blobs it has found, all of them with OK.
+                if (!TBlobStatusTracker::IsValidIndexResult(blob, id, vdisk, *Info) || blob.GetStatus() != NKikimrProto::OK ||
                         (From <= To ? id < lastBlobId || id > To.FullID() : id > lastBlobId || id < To.FullID())) {
                     ErrorReason = "Invalid or out-of-order TEvVGetResult item in range query";
                     return ReplyAndDie(NKikimrProto::ERROR);

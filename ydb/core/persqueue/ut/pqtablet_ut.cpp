@@ -163,7 +163,7 @@ public:
 
 private:
     void HandleDeferredDestinationUpsert(TEvPartitionWriter::TEvRequestDeferredDestinationUpsert::TPtr&) {
-        auto* result = new TEvPartitionWriter::TEvDeferredDestinationUpsertResult;
+        auto* result = NActors::NewEvent<TEvPartitionWriter::TEvDeferredDestinationUpsertResult>();
         result->Success = true;
         Send(WriterId, result);
     }
@@ -5487,17 +5487,10 @@ void TPQTabletFixture::SendAcquireExclusiveLock()
                        new TEvPQ::TEvAcquireExclusiveLock());
 }
 
-class TEvReadTestEventHandle: public NActors::IEventHandle {
-public:
-    TEvReadTestEventHandle(THolder<TEvPQ::TEvRead>&& event, const TActorId& sender)
-        : NActors::IEventHandle(TActorId{}, sender, event.Release())
-    {}
-};
-
 void TPQTabletFixture::SendAcquireReadQuota(ui64 cookie, const TActorId& sender) {
     EnsureReadQuoterExists();
 
-    auto request = MakeHolder<TEvPQ::TEvRead>(
+    auto request = NActors::MakeEventUnique<TEvPQ::TEvRead>(
         cookie,
         0, // offset
         99999, // lastOffset
@@ -5514,7 +5507,7 @@ void TPQTabletFixture::SendAcquireReadQuota(ui64 cookie, const TActorId& sender)
         false, // externalOperation
         TActorId{} // pipeClient
     );
-    auto handle = new TEvReadTestEventHandle(std::move(request), sender);
+    auto handle = NActors::IEventHandle::Create({}, sender, request.release());
     Ctx->Runtime->Send(ReadQuoter->Quoter,
                        Ctx->Edge,
                        new TEvPQ::TEvRequestQuota(cookie, handle));

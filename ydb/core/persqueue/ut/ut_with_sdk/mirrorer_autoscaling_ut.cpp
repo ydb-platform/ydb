@@ -118,16 +118,9 @@ namespace NKikimr::NPersQueueTests {
                 Cerr << (TStringBuilder() << "ALTER_SCHEME: " << scheme << "\n") << Flush;
 
                 const auto sender = runtime.AllocateEdgeActor();
-                const auto request = CreateRequest(txId, CreateTransaction("/Root/PQ", scheme));
-                runtime.Send(new IEventHandle(
-                                MakeTabletResolverID(),
-                                sender,
-                                new TEvTabletResolver::TEvForward(
-                                    SS,
-                                    new IEventHandle(TActorId(), sender, request),
-                                    {},
-                                    TEvTabletResolver::TEvForward::EActor::Tablet)),
-                            0);
+                auto forward = NActors::MakeEventUnique<TEvTabletResolver::TEvForward>(SS, nullptr);
+                forward->Ev.Reset(new IEventHandle(TActorId(), sender, CreateRequest(txId, CreateTransaction("/Root/PQ", scheme))));
+                runtime.Send(IEventHandle::Create(MakeTabletResolverID(), sender, forward.release()), 0);
 
                 auto subscriber = NSchemeShardUT_Private::CreateNotificationSubscriber(runtime, SS);
                 runtime.Send(new IEventHandle(subscriber, sender, new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(txId)));

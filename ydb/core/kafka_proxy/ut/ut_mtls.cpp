@@ -69,7 +69,7 @@ public:
     void Handle(TEvTicketParser::TEvAuthorizeTicket::TPtr& ev, const NActors::TActorContext& ctx) {
         Requests.fetch_add(1);
         ctx.Send(ev->Sender,
-                 new TEvTicketParser::TEvAuthorizeTicketResult(
+                 NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicketResult>(
                      ev->Get()->Ticket, TIntrusiveConstPtr<NACLib::TUserToken>()),
                  0, ev->Cookie);
     }
@@ -164,9 +164,9 @@ Y_UNIT_TEST_SUITE(KafkaMtls) {
 
         auto clientResponse = std::make_shared<TEvKafka::TEvResponse>(
             0, std::make_shared<TSaslAuthenticateResponseData>(), EKafkaErrors::NONE_ERROR);
-        runtime->Send(new NActors::IEventHandle(
+        runtime->Send(NActors::IEventHandle::Create(
             connectionId, NActors::TActorId(),
-            new TEvKafka::TEvAuthResult(EAuthSteps::SUCCESS, clientResponse)));
+            NActors::NewEvent<TEvKafka::TEvAuthResult>(EAuthSteps::SUCCESS, clientResponse)));
 
         // The duplicate result must be ignored and the connection stay open.
         // The server sends TLS 1.3 session tickets to the client during the

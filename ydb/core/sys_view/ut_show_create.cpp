@@ -376,14 +376,19 @@ private:
     template <typename TProtobufDescription>
     void CompareDescriptions(TProtobufDescription describeResultOrig, TProtobufDescription describeResultNew, const std::string& showCreateTableQuery) {
         if constexpr (std::is_same_v<TProtobufDescription, Ydb::Table::DescribeTableResult>) {
-            auto sortIndexes = [](TProtobufDescription& desc) {
+            auto normalize = [](TProtobufDescription& desc) {
+                // SHOW CREATE describes the logical schema. Recreating it can close gaps left by DROP COLUMN.
+                desc.clear_next_column_id();
+                for (auto& column : *desc.mutable_columns()) {
+                    column.clear_column_id();
+                }
                 if (desc.indexes_size() > 1) {
                     std::sort(desc.mutable_indexes()->begin(), desc.mutable_indexes()->end(),
                         [](const auto& a, const auto& b) { return a.name() < b.name(); });
                 }
             };
-            sortIndexes(describeResultOrig);
-            sortIndexes(describeResultNew);
+            normalize(describeResultOrig);
+            normalize(describeResultNew);
         }
 
         TString first;

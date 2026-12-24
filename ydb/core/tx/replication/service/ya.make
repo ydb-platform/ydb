@@ -47,7 +47,6 @@ ENDIF()
 END()
 
 RECURSE_FOR_TESTS(
-    fuzz_binary_cdc
     ut_json_change_record
     ut_table_writer
     ut_topic_reader

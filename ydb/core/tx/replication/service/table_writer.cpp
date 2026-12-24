@@ -36,11 +36,11 @@ public:
     }
 
     ESchemaChangeResult ParseSchemaChange(const NChangeExchange::IChangeRecord& record,
-            NKikimrReplication::TSchemaChange& schema, TString& error) const override
+            NKikimrReplication::TSchemaChange& schemaChange, TString& error) const override
     {
         if (Binary) {
             const auto& binary = static_cast<const TBinaryChangeRecord&>(record);
-            if (!binary.Validate(*Schema, schema, error)) {
+            if (!binary.Validate(*Schema, schemaChange, error)) {
                 return ESchemaChangeResult::Error;
             }
             return binary.GetKind() == TBinaryChangeRecord::EKind::CdcSchemaChange
@@ -56,7 +56,7 @@ public:
             return ESchemaChangeResult::NotSchemaChange;
         }
 
-        if (!jsonRecord.TryGetSchemaChange(schema, error)) {
+        if (!jsonRecord.TryGetSchemaChange(schemaChange, error)) {
             return ESchemaChangeResult::Error;
         }
 

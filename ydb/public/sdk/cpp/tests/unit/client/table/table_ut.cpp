@@ -281,12 +281,16 @@ TEST(TableTest, ColumnFamilyCompressionLevelRoundTrip) {
 TEST(TableTest, BinaryCdcRoundTrip) {
     using namespace NTable;
 
-    Ydb::Table::Changefeed feed;
-    TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Binary)
-        .WithSchemaChanges().SerializeTo(feed);
-    EXPECT_EQ(feed.format(), Ydb::Table::ChangefeedFormat::FORMAT_BINARY);
-    EXPECT_EQ(TProtoAccessor::FromProto(feed).GetFormat(), EChangefeedFormat::Binary);
-    EXPECT_TRUE(TProtoAccessor::FromProto(feed).GetSchemaChanges());
+    const auto check = [](auto proto) {
+        TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Binary)
+            .WithSchemaChanges().SerializeTo(proto);
+        EXPECT_EQ(proto.format(), Ydb::Table::ChangefeedFormat::FORMAT_BINARY);
+        const auto feed = TProtoAccessor::FromProto(proto);
+        EXPECT_EQ(feed.GetFormat(), EChangefeedFormat::Binary);
+        EXPECT_TRUE(feed.GetSchemaChanges());
+    };
+    check(Ydb::Table::Changefeed{});
+    check(Ydb::Table::ChangefeedDescription{});
 }
 
 TEST(TableTest, CreateTableDoesNotCopyPhysicalIds) {

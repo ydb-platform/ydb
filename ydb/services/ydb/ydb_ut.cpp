@@ -1395,6 +1395,7 @@ columns {
       }
     }
   }
+  column_id: 1
 }
 columns {
   name: "Value"
@@ -1405,6 +1406,7 @@ columns {
       }
     }
   }
+  column_id: 2
 }
 primary_key: "Key"
 partitioning_settings {
@@ -1413,6 +1415,7 @@ partitioning_settings {
   min_partitions_count: 1
 }
 partition_count: 1
+next_column_id: 3
 )___";
            UNIT_ASSERT_NO_DIFF(tmp, expected);
         }
@@ -1733,6 +1736,7 @@ columns {
       }
     }
   }
+  column_id: 1
 }
 columns {
   name: "IValue"
@@ -1743,6 +1747,7 @@ columns {
       }
     }
   }
+  column_id: 2
 }
 primary_key: "Key"
 indexes {
@@ -1766,6 +1771,7 @@ partitioning_settings {
   min_partitions_count: 1
 }
 partition_count: 1
+next_column_id: 3
 )___";
            UNIT_ASSERT_NO_DIFF(tmp, expected);
         }

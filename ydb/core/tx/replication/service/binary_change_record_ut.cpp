@@ -105,7 +105,22 @@ Y_UNIT_TEST_SUITE(BinaryCdc) {
         auto row = f.MakeRow();
         row.MutableErase();
         UNIT_ASSERT(f.Accepts(f.Encode(EKind::CdcDataChange, row.SerializeAsString())));
-        UNIT_ASSERT(f.Accepts(f.Encode(EKind::CdcHeartbeat)));
+    }
+
+    Y_UNIT_TEST(HeartbeatRequiresBothTimestampFields) {
+        TFixture f;
+        Ydb::Cdc::ChangeRecord record;
+        UNIT_ASSERT(record.ParseFromString(f.Encode(EKind::CdcHeartbeat)));
+        UNIT_ASSERT(record.has_heartbeat());
+        UNIT_ASSERT_VALUES_EQUAL(record.step(), 10);
+        UNIT_ASSERT_VALUES_EQUAL(record.tx_id(), 20);
+        record.set_tx_id(0);
+        UNIT_ASSERT(f.Accepts(record.SerializeAsString()));
+        record.clear_tx_id();
+        UNIT_ASSERT(!f.Accepts(record.SerializeAsString()));
+        record.set_tx_id(0);
+        record.clear_step();
+        UNIT_ASSERT(!f.Accepts(record.SerializeAsString()));
     }
 
     Y_UNIT_TEST_TWIN(UserContext, Enabled) {

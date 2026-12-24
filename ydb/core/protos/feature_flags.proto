@@ -561,8 +561,6 @@ message TFeatureFlags {
     optional bool EnableKqpPeepholeCache = 433 [default = false];
     // Replicate ADD SYNC INDEX under ROW consistency; enable once every controller supports it.
     optional bool EnableAsyncReplicationRowSyncIndex = 434 [default = false];
-    // Selected at CREATE ASYNC REPLICATION. Requires binary CDC support on both clusters.
-    optional bool EnableAsyncReplicationBinaryCdc = 445 [default = false];
     // When a NORMAL group loses one DC, expand MinLatency writes from 2+2 to 3+3
     // where possible. This leaves the initial 2+2+2 plan and the 2+2 quorum unchanged.
     optional bool Enable3Plus3RequestsForMirror3DCMinLatencyPut = 435 [default = false];
@@ -579,5 +577,7 @@ message TFeatureFlags {
     optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
     // Enable periodic storage usage reports from KeyValue tablets to SchemeShard for disk quota accounting.
     optional bool EnablePeriodicKeyValueStats = 442 [default = false];
+    // Selected at CREATE ASYNC REPLICATION. Requires binary CDC support on both clusters.
+    optional bool EnableAsyncReplicationBinaryCdc = 447 [default = false];
     optional bool EnableStreamingQueryConsumerHint = 443 [default = false];
 }

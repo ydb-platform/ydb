@@ -1,5 +1,6 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/base/tablet_vector_read_pipecache.h>
 
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/library/actors/core/hfunc.h>
@@ -132,6 +133,52 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
         }
 
         UNIT_ASSERT_C(observedConnects > 10, "Observed only " << observedConnects << " tablet reconnects");
+    }
+
+    Y_UNIT_TEST(VectorReadCacheExpiresAfterLastUnlink) {
+        TTestBasicRuntime runtime;
+        SetupTabletServices(runtime);
+        const ui64 tablet = TTestTxConfig::TxTablet0;
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(tablet, TTabletTypes::Dummy),
+            [](const TActorId& tablet, TTabletStorageInfo* info) {
+                return new TCustomTablet(tablet, info);
+            });
+        TDispatchOptions options;
+        options.FinalEvents.emplace_back(TEvTablet::EvBoot, 1);
+        runtime.DispatchEvents(options);
+
+        auto config = MakeIntrusive<TPipePerNodeCacheConfig>();
+        config->PipeConfig.AllowFollower = true;
+        const auto cache = runtime.Register(CreateVectorReadFollowerPipeCache(config));
+        runtime.EnableScheduleForActor(cache);
+        const auto first = runtime.AllocateEdgeActor();
+        const auto second = runtime.AllocateEdgeActor();
+        auto read = [&](TActorId sender) {
+            runtime.Send(new IEventHandle(cache, sender, new TEvPipeCache::TEvForward(
+                new TEvCustomTablet::TEvHelloRequest, tablet, true)), 0, true);
+            return runtime.GrabEdgeEventRethrow<TEvCustomTablet::TEvHelloResponse>(sender)->Get()->ClientId;
+        };
+        const auto client = read(first);
+        UNIT_ASSERT_VALUES_EQUAL(read(second), client);
+        bool disconnected = false;
+        auto observer = runtime.AddObserver<TEvTabletPipe::TEvServerDisconnected>([&](auto& ev) {
+            disconnected |= ev->Get()->ClientId == client;
+        });
+
+        runtime.Send(new IEventHandle(cache, first, new TEvPipeCache::TEvUnlink(tablet)), 0, true);
+        runtime.SimulateSleep(TDuration::Minutes(1));
+        UNIT_ASSERT(!disconnected);
+
+        runtime.Send(new IEventHandle(cache, second, new TEvPipeCache::TEvUnlink(tablet)), 0, true);
+        runtime.SimulateSleep(TDuration::Seconds(20));
+        UNIT_ASSERT_VALUES_EQUAL(read(first), client);
+        runtime.Send(new IEventHandle(cache, first, new TEvPipeCache::TEvUnlink(tablet)), 0, true);
+        runtime.SimulateSleep(TDuration::Seconds(15));
+        UNIT_ASSERT(!disconnected);
+
+        runtime.SimulateSleep(TDuration::Seconds(20));
+        UNIT_ASSERT(disconnected);
+        UNIT_ASSERT_UNEQUAL(read(second), client);
     }
 
     Y_UNIT_TEST(TestTabletNode) {

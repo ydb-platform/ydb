@@ -1,5 +1,6 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/base/tablet_pipe.h>
+#include <ydb/core/base/tablet_vector_read_pipecache.h>
 #include <ydb/library/services/services.pb.h>
 
 #include <util/generic/set.h>
@@ -12,6 +13,17 @@ namespace NKikimr {
 class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
     TIntrusiveConstPtr<TPipePerNodeCacheConfig> Config;
     NTabletPipe::TClientConfig PipeConfig;
+    const TDuration IdleTimeout;
+
+    struct TEvExpireIdle : TEventLocal<TEvExpireIdle, EventSpaceBegin(TEvents::ES_PRIVATE)> {
+        const ui64 TabletId;
+        const TActorId Client;
+
+        TEvExpireIdle(ui64 tabletId, TActorId client)
+            : TabletId(tabletId)
+            , Client(client)
+        {}
+    };
 
     struct TCounters {
         ::NMonitoring::TDynamicCounters::TCounterPtr Tablets;
@@ -70,6 +82,7 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
         ui64 LastSentSeqNo = 0;
         ui64 MaxForwardedSeqNo = Max<ui64>();
         TVector<TNodeRequest> NodeRequests;
+        TMonotonic IdleDeadline = TMonotonic::Zero();
         ui32 NodeId = 0;
         bool Connected = false;
     };
@@ -145,6 +158,33 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
         }
     }
 
+    void RefreshIdleDeadline(ui64 tablet, TClientState& client) {
+        if (IdleTimeout && client.Peers.empty() && client.NodeRequests.empty()) {
+            const bool scheduled = client.IdleDeadline != TMonotonic::Zero();
+            client.IdleDeadline = TActivationContext::Monotonic() + IdleTimeout;
+            if (!scheduled) {
+                Schedule(IdleTimeout, new TEvExpireIdle(tablet, client.Client));
+            }
+        }
+    }
+
+    void Handle(TEvExpireIdle::TPtr& ev) {
+        const auto& request = *ev->Get();
+        auto* tabletState = FindTablet(request.TabletId);
+        if (!tabletState || !tabletState->IsActive(request.Client)) {
+            return;
+        }
+        auto& client = *tabletState->GetActive();
+        if (client.Peers || client.NodeRequests) {
+            client.IdleDeadline = TMonotonic::Zero();
+        } else if (const auto now = TActivationContext::Monotonic(); now < client.IdleDeadline) {
+            Schedule(client.IdleDeadline - now, new TEvExpireIdle(request.TabletId, request.Client));
+        } else {
+            NTabletPipe::CloseClient(SelfId(), request.Client);
+            DropClient(request.TabletId, request.Client, client.Connected, false, false);
+        }
+    }
+
     void RemoveClientPeer(TTabletState* tabletState, TClientState* clientState, const TActorId& peer) {
         clientState->Peers.erase(peer);
 
@@ -176,7 +216,11 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
         Y_ABORT_UNLESS(clientState, "Unexpected nullptr in tablet's ByPeer links");
         tabletState->ByPeer.erase(byPeerIt);
 
+        const bool active = tabletState->IsActive(clientState);
         RemoveClientPeer(tabletState, clientState, peer);
+        if (active) {
+            RefreshIdleDeadline(tablet, *clientState);
+        }
 
         // Avoid keeping dead tablets forever
         if (tabletState->ByClient.empty()) {
@@ -282,6 +326,7 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
 
         if (clientState->Connected) {
             Send(ev->Sender, new TEvPipeCache::TEvGetTabletNodeResult(tablet, clientState->NodeId), 0, ev->Cookie);
+            RefreshIdleDeadline(tablet, *clientState);
             return;
         }
 
@@ -380,6 +425,7 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
             NTabletPipe::SendDataWithSeqNo(peer, clientState->Client, msg->Ev.Release(), seqNo, cookie, std::move(traceId));
         } else {
             NTabletPipe::SendData(peer, clientState->Client, msg->Ev.Release(), cookie, std::move(traceId));
+            RefreshIdleDeadline(tablet, *clientState);
         }
     }
 
@@ -439,6 +485,9 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
                 auto nodeRequests = std::move(clientState->NodeRequests);
                 for (auto &req : nodeRequests) {
                     Send(req.Sender, new TEvPipeCache::TEvGetTabletNodeResult(msg->TabletId, clientState->NodeId), 0, req.Cookie);
+                }
+                if (tabletState->IsActive(clientState)) {
+                    RefreshIdleDeadline(msg->TabletId, *clientState);
                 }
                 return;
             }
@@ -503,10 +552,11 @@ public:
         return NKikimrServices::TActivity::TABLET_PIPE_SERVER;
     }
 
-    TPipePerNodeCache(const TIntrusivePtr<TPipePerNodeCacheConfig> &config)
+    TPipePerNodeCache(const TIntrusivePtr<TPipePerNodeCacheConfig> &config, TDuration idleTimeout = TDuration::Zero())
         : TActor(&TThis::StateWork)
         , Config(config)
         , PipeConfig(Config->PipeConfig)
+        , IdleTimeout(idleTimeout)
         , Counters(Config->Counters)
     {
         PipeConfig.ExpectShutdown = true;
@@ -518,6 +568,7 @@ public:
             hFunc(TEvPipeCache::TEvForcePipeReconnect, Handle);
             hFunc(TEvPipeCache::TEvForward, Handle);
             hFunc(TEvPipeCache::TEvUnlink, Handle);
+            hFunc(TEvExpireIdle, Handle);
             hFunc(TEvTabletPipe::TEvClientConnected, Handle);
             hFunc(TEvTabletPipe::TEvClientShuttingDown, Handle);
             hFunc(TEvTabletPipe::TEvClientDestroyed, Handle);
@@ -547,6 +598,10 @@ NTabletPipe::TClientConfig TPipePerNodeCacheConfig::DefaultPersistentPipeConfig(
 
 IActor* CreatePipePerNodeCache(const TIntrusivePtr<TPipePerNodeCacheConfig> &config) {
     return new TPipePerNodeCache(config);
+}
+
+IActor* CreateVectorReadFollowerPipeCache(const TIntrusivePtr<TPipePerNodeCacheConfig>& config) {
+    return new TPipePerNodeCache(config, TDuration::Seconds(30));
 }
 
 TActorId MakePipePerNodeCacheID(EPipePerNodeCache kind) {

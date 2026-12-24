@@ -32,11 +32,14 @@ public:
 
     private:
         void OnAlteringProblem(const TString& errorMessage) final {
-            Y_UNUSED(errorMessage);
-            OnAlteringFinished();
+            Finish(errorMessage.empty() ? TString("Object operation tracking failed") : errorMessage);
         }
 
         void OnAlteringFinished() final {
+            Finish({});
+        }
+
+        void Finish(const TString& errorMessage) {
             const auto& externalContext = Context.GetExternalData();
             const auto* actorSystem = externalContext.GetActorSystem();
             Y_VALIDATE(actorSystem, "Missing actor system");
@@ -48,6 +51,7 @@ public:
             ev->SetPathId(Context.GetPathId());
             ev->SetRequestGeneration(Context.GetRequestGeneration());
             ev->SetObjectGeneration(Context.GetObjectGeneration());
+            ev->SetErrorMessage(errorMessage);
             actorSystem->Send(MakeServiceId(actorSystem->NodeId), ev.release());
         }
 
@@ -67,7 +71,18 @@ public:
 
 private:
     void DoExecute() const final {
-        GetBehaviour()->GetOperationsManager()->TrackObjectOperation(ObjectId, Context).Subscribe([controller = GetController()](const auto&) {
+        auto tracking = GetBehaviour()->GetOperationsManager()->TrackObjectOperation(ObjectId, Context);
+        tracking.Subscribe([controller = GetController()](const auto& future) {
+            try {
+                if (const auto& status = future.GetValue(); status.IsFail()) {
+                    controller->OnAlteringProblem(status.GetErrorMessage());
+                    return;
+                }
+            } catch (...) {
+                controller->OnAlteringProblem(CurrentExceptionMessage());
+                return;
+            }
+
             controller->OnAlteringFinished();
         });
     }
@@ -228,12 +243,15 @@ void TService::StartTracking(const TEvTrackOperationCompletion& request) {
     externalData.SetDatabaseId(request.GetDatabaseId());
     externalData.SetActorSystem(TActivationContext::ActorSystem());
 
+    if (const auto& token = request.GetUserToken(); !token.empty()) {
+        externalData.SetUserToken(NACLib::TUserToken(token));
+    }
+
     NModifications::IOperationsManager::TOperationTrackContext context(std::move(externalData));
     context.SetPathId(request.GetPathId());
     context.SetRequestGeneration(request.GetRequestGeneration());
     context.SetObjectGeneration(request.GetObjectGeneration());
     context.SetOperationOwner(request.GetOperationOwner());
-    context.SetProperties(request.GetProperties());
     context.SetSchemeTxId(request.GetSchemeTxId());
 
     auto controller = std::make_shared<TObjectTrackCommand::TController>(request.GetTypeId(), request.GetObjectId(), context);
@@ -252,6 +270,17 @@ void TService::Handle(TEvTrackOperationFinished::TPtr& ev) {
     };
     const auto it = InflightTrackOperations.find(id);
     Y_VALIDATE(it != InflightTrackOperations.end(), "Unexpected track operation finish");
+
+    if (const auto& error = ev->Get()->GetErrorMessage(); !error.empty()) {
+        YDB_LOG_WARN("Object operation tracking failed",
+            {"databaseId", id.DatabaseId},
+            {"typeId", id.TypeId},
+            {"objectId", id.ObjectId},
+            {"objectGeneration", id.ObjectGeneration},
+            {"requestGeneration", ev->Get()->GetRequestGeneration()},
+            {"error", error});
+    }
+
     const auto& request = *it->second->Get();
     if (request.GetRequestGeneration() > ev->Get()->GetRequestGeneration()) {
         StartTracking(request);

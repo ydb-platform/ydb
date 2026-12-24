@@ -138,7 +138,11 @@ THashSet<EAlterOperationKind> GetAlterOperationKinds(const Ydb::Table::AlterTabl
 
 THashSet<EAlterOperationKind> GetAlterOperationKinds(const NKikimrKqp::TKqpAlterTableRequest* req)
 {
-    return GetAlterOperationKindsImpl(req);
+    auto ops = GetAlterOperationKindsImpl(req);
+    if (req->alter_indexes_size()) {
+        ops.emplace(EAlterOperationKind::Common);
+    }
+    return ops;
 }
 
 namespace {
@@ -855,6 +859,41 @@ static bool FillAlterTableColumns(const TRequest& request, NKikimrSchemeOp::TTab
     return true;
 }
 
+static bool FillAlterIndex(const NKikimrKqp::TKqpAlterTableRequest& req,
+    NKikimrSchemeOp::TIndexAlteringConfig& alter, Ydb::StatusIds::StatusCode& code, TString& error)
+{
+    // Other table settings also use Common. Check them separately from the KQP-only alter_indexes.
+    if (!GetAlterOperationKindsImpl(&req).empty()) {
+        code = Ydb::StatusIds::UNSUPPORTED;
+        error = "Mixed alter is unsupported";
+        return false;
+    }
+    if (req.alter_indexes_size() != 1) {
+        code = Ydb::StatusIds::UNSUPPORTED;
+        error = "Only one index can be altered by one operation";
+        return false;
+    }
+
+    const auto& index = req.alter_indexes(0);
+    if (!index.has_local_bloom_filter_index()) {
+        code = Ydb::StatusIds::UNSUPPORTED;
+        error = "Only local Bloom filter settings can be altered on a row table";
+        return false;
+    }
+    const auto& bloom = index.local_bloom_filter_index();
+    if (index.name().empty() || !bloom.has_false_positive_probability()
+        || index.index_columns_size() || index.data_columns_size() || index.has_parallel())
+    {
+        code = Ydb::StatusIds::BAD_REQUEST;
+        error = "ALTER INDEX requires only the index name and false_positive_probability";
+        return false;
+    }
+
+    alter.SetName(index.name());
+    alter.MutableBloomFilterDescription()->SetFalsePositiveProbability(bloom.false_positive_probability());
+    return true;
+}
+
 template <typename TRequest>
 static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest* req,
     NKikimrSchemeOp::TModifyScheme* modifyScheme, const TTableProfiles& profiles,
@@ -1004,6 +1043,13 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
 
         auto desc = modifyScheme->MutableAlterTable();
         desc->SetName(name);
+
+        if constexpr (std::is_same_v<TRequest, NKikimrKqp::TKqpAlterTableRequest>) {
+            if (req->alter_indexes_size()) {
+                // Keep AlterTable name-only so older SchemeShards reject the empty table alter.
+                return FillAlterIndex(*req, *modifyScheme->MutableAlterTableIndex(), code, error);
+            }
+        }
 
         if (!FillAlterTableColumns(*req, *desc, workingDir, code, error, conversion)) {
             return false;
@@ -2484,6 +2530,11 @@ bool BuildAlterColumnTableModifyScheme(const TString& path, const Ydb::Table::Al
 bool BuildAlterColumnTableModifyScheme(const TString& path, const NKikimrKqp::TKqpAlterTableRequest* req,
     NKikimrSchemeOp::TModifyScheme* modifyScheme, const NYql::TKikimrTableMetadataPtr& alteredTable, Ydb::StatusIds::StatusCode& status, TString& error)
 {
+    if (req->alter_indexes_size()) {
+        status = Ydb::StatusIds::UNSUPPORTED;
+        error = "Column tables do not support alter_indexes";
+        return false;
+    }
     return BuildAlterColumnTableModifySchemeImpl(path, req, modifyScheme, alteredTable, status, error);
 }
 

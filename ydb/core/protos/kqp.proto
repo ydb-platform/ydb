@@ -290,6 +290,7 @@ message TKqpAlterTableRequest {
     repeated string drop_statistics = 25;
     repeated Ydb.Table.Tier add_tiers = 26;
     repeated Ydb.Table.Tier alter_tiers = 27;
+    repeated Ydb.Table.TableIndex alter_indexes = 28;
 }
 
 message TRlPath {

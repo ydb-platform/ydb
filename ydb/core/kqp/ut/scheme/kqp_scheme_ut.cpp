@@ -3002,6 +3002,157 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         )", EStatus::BAD_REQUEST);
     }
 
+    static void CheckRejectedBloomAlter(TKikimrRunner& kikimr, NYdb::NTable::TSession& session,
+            const TString& path, const TString& fpp, const TString& expectedIssue)
+    {
+        auto describe = [&] {
+            return kikimr.GetTestClient().Ls(path)->Record.GetPathDescription().GetTable();
+        };
+        const auto before = describe();
+        const auto result = session.ExecuteSchemeQuery(TStringBuilder()
+            << "ALTER TABLE `" << path << "` ALTER INDEX idx SET (false_positive_probability=" << fpp << ");"
+        ).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, path << ": " << result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), expectedIssue);
+        // Includes the named indexes, physical prefixes and both schema versions.
+        UNIT_ASSERT_C(google::protobuf::util::MessageDifferencer::Equals(before, describe()), path);
+    }
+
+    Y_UNIT_TEST(AlterRowBloomProbability) {
+        TKikimrSettings settings;
+        settings.SetWithSampleTables(false).SetUseRealThreads(false);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(true);
+        TKikimrRunner kikimr(settings);
+        kikimr.RunCall([&] {
+            auto db = kikimr.GetTableClient();
+            auto session = db.CreateSession().GetValueSync().GetSession();
+            BloomSchemeOk(session, R"(
+                CREATE TABLE `/Root/T` (
+                    tenant Uint64,
+                    id Uint64,
+                    value Uint64,
+                    PRIMARY KEY (tenant, id),
+                    INDEX by_value GLOBAL ON (value),
+                    INDEX idx LOCAL USING bloom_filter ON (tenant) WITH (false_positive_probability=0.01),
+                    INDEX other_idx LOCAL USING bloom_filter ON (tenant, id) WITH (false_positive_probability=0.03)
+                );
+            )");
+
+            const auto global = session.ExecuteSchemeQuery(R"(
+                ALTER TABLE `/Root/T` ALTER INDEX by_value SET (false_positive_probability=0.5);
+            )").ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(global.GetStatus(), EStatus::GENERIC_ERROR, global.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(global.GetIssues().ToString(), "Global index 'by_value' does not support 'indexSettings'");
+
+            // This double rounds to 1.0f. The table proposal must roll back the index proposal.
+            CheckRejectedBloomAlter(kikimr, session, "/Root/T", "0.99999999", "Bloom filter FalsePositiveProbability");
+            BloomSchemeOk(session, R"(
+                ALTER TABLE `/Root/T` ALTER INDEX idx SET (false_positive_probability=0.5);
+            )");
+
+            auto query = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+            auto result = query.ExecuteQuery("SHOW CREATE TABLE `/Root/T`;",
+                NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            NYdb::TResultSetParser parser(result.GetResultSet(0));
+            UNIT_ASSERT(parser.TryNextRow());
+            const auto ddl = parser.ColumnParser(0).GetOptionalUtf8().value_or("");
+            UNIT_ASSERT_STRING_CONTAINS(ddl, "INDEX `idx` LOCAL USING bloom_filter ON (`tenant`) WITH (false_positive_probability = 0.5)");
+            UNIT_ASSERT_STRING_CONTAINS(ddl, "false_positive_probability = 0.03");
+
+            const auto cfg = BloomFilterPartitionConfig(kikimr);
+            UNIT_ASSERT_VALUES_EQUAL(cfg.ByKeyFilterPrefixesSize(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(cfg.GetByKeyFilterPrefixes(0).GetPrefixLength(), 1);
+            UNIT_ASSERT_DOUBLES_EQUAL(cfg.GetByKeyFilterPrefixes(0).GetFalsePositiveProbability(), 0.5, 1e-9);
+            UNIT_ASSERT_VALUES_EQUAL(cfg.GetByKeyFilterPrefixes(1).GetPrefixLength(), 2);
+            UNIT_ASSERT_DOUBLES_EQUAL(cfg.GetByKeyFilterPrefixes(1).GetFalsePositiveProbability(), 0.03, 1e-9);
+        });
+    }
+
+    Y_UNIT_TEST(AlterRowBloomProbabilityLegacyIndexes) {
+        TKikimrSettings settings;
+        settings.SetWithSampleTables(false).SetUseRealThreads(false);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(false);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+
+        // Older Table API requests could store named indexes without a physical prefix.
+        // Recreate that catalog state through the compatibility path for older controllers.
+        auto createTable = [&](const TString& name, const TVector<TString>& keys,
+                const TVector<TString>& siblingKeys = {}, const TVector<TString>& cover = {}) {
+            auto request = std::make_unique<TEvTxUserProxy::TEvProposeTransaction>();
+            request->Record.SetDatabaseName("/Root");
+            auto* tx = request->Record.MutableTransaction()->MutableModifyScheme();
+            tx->SetWorkingDir("/Root");
+            tx->SetOperationType(NKikimrSchemeOp::ESchemeOpCreateIndexedTable);
+            tx->SetInternal(true);
+            auto* create = tx->MutableCreateIndexedTable();
+            auto* table = create->MutableTableDescription();
+            table->SetName(name);
+            for (const auto* columnName : {"tenant", "id", "value"}) {
+                auto* column = table->AddColumns();
+                column->SetName(columnName);
+                column->SetType("Uint64");
+            }
+            table->AddKeyColumnNames("tenant");
+            table->AddKeyColumnNames("id");
+
+            auto addIndex = [&](const TString& indexName, const TVector<TString>& columns, double fpp) {
+                auto* index = create->AddIndexDescription();
+                index->SetName(indexName);
+                index->SetType(NKikimrSchemeOp::EIndexTypeLocalBloomFilter);
+                index->SetState(NKikimrSchemeOp::EIndexStateReady);
+                for (const auto& column : columns) {
+                    index->AddKeyColumnNames(column);
+                }
+                index->MutableBloomFilterDescription()->SetFalsePositiveProbability(fpp);
+                return index;
+            };
+            auto* target = addIndex("idx", keys, 0.01);
+            for (const auto& column : cover) {
+                target->AddDataColumnNames(column);
+            }
+            if (!siblingKeys.empty()) {
+                addIndex("sibling", siblingKeys, 0.03);
+            }
+
+            auto promise = NThreading::NewPromise<IKqpGateway::TGenericResult>();
+            runtime.Register(new TSchemeOpRequestHandler(request.release(), promise, true));
+            const auto result = runtime.WaitFuture(promise.GetFuture());
+            UNIT_ASSERT_C(result.Success(), name << ": " << result.Issues().ToString());
+        };
+        createTable("NonPrefix", {"id"});
+        createTable("Overlong", {"tenant", "id", "value"});
+        createTable("Cover", {"tenant"}, {}, {"value"});
+        createTable("Duplicate", {"tenant"}, {"tenant"});
+        createTable("Ambiguous", {"tenant"}, {"id"});
+        createTable("Valid", {"tenant", "id"});
+
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        kikimr.RunCall([&] {
+            auto db = kikimr.GetTableClient();
+            auto session = db.CreateSession().GetValueSync().GetSession();
+            CheckRejectedBloomAlter(kikimr, session, "/Root/NonPrefix", "0.5", "must cover a primary key prefix");
+            CheckRejectedBloomAlter(kikimr, session, "/Root/Overlong", "0.5", "must cover a primary key prefix");
+            CheckRejectedBloomAlter(kikimr, session, "/Root/Cover", "0.5", "must have no data columns");
+            CheckRejectedBloomAlter(kikimr, session, "/Root/Duplicate", "0.5", "share prefix length 1");
+            CheckRejectedBloomAlter(kikimr, session, "/Root/Ambiguous", "0.5", "share prefix length 1");
+
+            // A valid historical index can acquire its missing physical prefix.
+            UNIT_ASSERT_VALUES_EQUAL(BloomFilterPartitionConfig(kikimr, "/Root/Valid").ByKeyFilterPrefixesSize(), 0);
+            BloomSchemeOk(session, R"(
+                ALTER TABLE `/Root/Valid` ALTER INDEX idx SET (false_positive_probability=0.5);
+            )");
+            const auto table = kikimr.GetTestClient().Ls("/Root/Valid")->Record.GetPathDescription().GetTable();
+            UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), 1);
+            UNIT_ASSERT_DOUBLES_EQUAL(table.GetTableIndexes(0).GetBloomFilterDescription().GetFalsePositiveProbability(), 0.5, 1e-9);
+            const auto& config = table.GetPartitionConfig();
+            UNIT_ASSERT_VALUES_EQUAL(config.ByKeyFilterPrefixesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(0).GetPrefixLength(), 2);
+            UNIT_ASSERT_DOUBLES_EQUAL(config.GetByKeyFilterPrefixes(0).GetFalsePositiveProbability(), 0.5, 1e-9);
+        });
+    }
+
     Y_UNIT_TEST(DataShardBloomFilterIndexSchemeObject) {
         // A row-table prefix bloom filter is mirrored as a named TTableIndex scheme object while the
         // engine keeps its length-only ByKeyFilterPrefix. From a single CREATE, verify every

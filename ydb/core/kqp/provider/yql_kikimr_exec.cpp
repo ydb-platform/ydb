@@ -2984,11 +2984,13 @@ public:
                         ? alterIndexIndexSettingsExpr.Cast<TCoNameValueTupleList>().Size()
                         : 0;
 
-                    if (table.Metadata->StoreType == EStoreType::Column) {
-                        const auto indexIter = std::find_if(table.Metadata->Indexes.begin(), table.Metadata->Indexes.end(), [&alterIndexName] (const auto& index) {
-                            return index.Name == alterIndexName;
-                        });
-                        if (indexIter == table.Metadata->Indexes.end()) {
+                    const bool isColumnTable = table.Metadata->StoreType == EStoreType::Column;
+                    const auto indexIter = std::find_if(table.Metadata->Indexes.begin(), table.Metadata->Indexes.end(), [&alterIndexName] (const auto& index) {
+                        return index.Name == alterIndexName;
+                    });
+
+                    if (indexIter == table.Metadata->Indexes.end()) {
+                        if (isColumnTable) {
                             if (table.Metadata->Indexes.empty()) {
                                 ctx.AddError(TIssue(ctx.GetPosition(action.Name().Pos()),
                                     TStringBuilder() << table.Metadata->Name << " has no indexes, so index " << alterIndexName << " does not exist in " << table.Metadata->Name << "."));
@@ -3008,7 +3010,14 @@ public:
                                 TStringBuilder() << "Index " << alterIndexName << " does not exist in table " << table.Metadata->Name << ". Only these " << table.Metadata->Indexes.size() << " do exist: " << allIndexes));
                             return SyncError();
                         }
+                        ctx.AddError(
+                            YqlIssue(ctx.GetPosition(action.Name().Pos()),
+                                TIssuesIds::KIKIMR_SCHEME_ERROR,
+                                TStringBuilder() << "Unknown index name: " << alterIndexName));
+                        return SyncError();
+                    }
 
+                    if (isColumnTable || indexIter->Type == TIndexDescription::EType::LocalBloomFilter) {
                         if (indexIter->Type != NYql::TIndexDescription::EType::LocalBloomFilter && indexIter->Type != NYql::TIndexDescription::EType::LocalBloomNgramFilter ) {
                             YQL_ENSURE(indexIter->Type ==  NYql::TIndexDescription::EType::LocalMinMax);
                             ctx.AddError(TIssue(ctx.GetPosition(action.Name().Pos()),
@@ -3018,19 +3027,22 @@ public:
                         }
                         if (tableSettingsCount > 0) {
                             ctx.AddError(TIssue(ctx.GetPosition(action.Name().Pos()),
-                                "ALTER INDEX option 'tableSettings' is not supported for column tables; use 'indexSettings'"));
+                                "ALTER INDEX option 'tableSettings' is not supported for local bloom indexes; use 'indexSettings'"));
                             return SyncError();
                         }
 
                         if (indexSettingsCount == 0) {
                             ctx.AddError(TIssue(ctx.GetPosition(action.Name().Pos()),
-                                "ALTER INDEX for column tables requires non-empty option 'indexSettings'"));
+                                "ALTER INDEX for local bloom indexes requires non-empty option 'indexSettings'"));
                             return SyncError();
                         }
 
-                        auto add_index = alterTableRequest.add_add_indexes();
-                        add_index->set_name(alterIndexName);
-                        add_index->add_index_columns(indexIter->KeyColumns[0]);
+                        // Column tables upsert the index. Row tables resolve the live keys in SchemeShard.
+                        auto* index = isColumnTable ? alterTableRequest.add_add_indexes() : alterTableRequest.add_alter_indexes();
+                        index->set_name(alterIndexName);
+                        if (isColumnTable) {
+                            index->add_index_columns(indexIter->KeyColumns[0]);
+                        }
                         const auto alterIndexSettings = alterIndexIndexSettingsExpr.Cast<TCoNameValueTupleList>();
 
                         if (indexIter->Type == NYql::TIndexDescription::EType::LocalBloomFilter) {
@@ -3054,11 +3066,13 @@ public:
                                     return SyncError();
                                 }
                             }
-                            auto* proto = add_index->mutable_local_bloom_filter_index();
-                            if (localBloomFilterDesc.FalsePositiveProbability) {
-                                proto->set_false_positive_probability(*localBloomFilterDesc.FalsePositiveProbability);
+                            if (!localBloomFilterDesc.FalsePositiveProbability) {
+                                ctx.AddError(TIssue(ctx.GetPosition(action.Name().Pos()),
+                                    "ALTER INDEX for a bloom filter requires false_positive_probability"));
+                                return SyncError();
                             }
-
+                            index->mutable_local_bloom_filter_index()->set_false_positive_probability(
+                                *localBloomFilterDesc.FalsePositiveProbability);
                         } else {
                             if (table.Metadata->Kind != EKikimrTableKind::Datashard &&
                                 !SessionCtx->Config().FeatureFlags.GetEnableLocalBloomNgramFilterIndex()) {
@@ -3079,22 +3093,10 @@ public:
                                     return SyncError();
                                 }
                             }
-                            auto* proto = add_index->mutable_local_bloom_ngram_filter_index();
+                            auto* proto = index->mutable_local_bloom_ngram_filter_index();
                             applyLocalBloomNgramFilterIndex(proto, localBloomNgramFilterDesc);
                         }
                     } else {
-                        const auto indexIter = std::find_if(table.Metadata->Indexes.begin(), table.Metadata->Indexes.end(), [&alterIndexName] (const auto& index) {
-                            return index.Name == alterIndexName;
-                        });
-
-                        if (indexIter == table.Metadata->Indexes.end()) {
-                            ctx.AddError(
-                                YqlIssue(ctx.GetPosition(action.Name().Pos()),
-                                    TIssuesIds::KIKIMR_SCHEME_ERROR,
-                                    TStringBuilder() << "Unknown index name: " << alterIndexName));
-                            return SyncError();
-                        }
-
                         auto indexTablePaths = NKikimr::NKqp::NSchemeHelpers::CreateIndexTablePath(table.Metadata->Name, *indexIter);
                         if (indexTablePaths.size() != 1) {
                             ctx.AddError(
@@ -3106,7 +3108,8 @@ public:
                         alterTableRequest.set_path(std::move(indexTablePaths[0]));
                         if (indexSettingsCount > 0) {
                             ctx.AddError(TIssue(ctx.GetPosition(action.Name().Pos()),
-                                "ALTER INDEX option 'indexSettings' is not supported for row tables; use 'tableSettings'"));
+                                TStringBuilder() << "Global index '" << alterIndexName
+                                    << "' does not support 'indexSettings'. Use 'tableSettings' instead."));
                             return SyncError();
                         }
 

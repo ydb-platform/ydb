@@ -8,6 +8,7 @@
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/protos/generated_column.pb.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 
 #include <util/generic/algorithm.h>
 
@@ -1368,7 +1369,9 @@ static ISubOperation::TPtr AppendIndexImplTableAlters(TVector<ISubOperation::TPt
 }
 
 // Collects the names of the table's live local prefix bloom filter index children.
-static TVector<TString> CollectLocalBloomIndexNames(const TPath& path, TOperationContext& context) {
+static TVector<TString> CollectLocalBloomIndexNames(const TPath& path, TOperationContext& context,
+        std::optional<size_t> prefixLength = std::nullopt)
+{
     TVector<TString> names;
     for (const auto& [childName, childPathId] : path.Base()->GetChildren()) {
         const auto& child = context.SS->PathsById.at(childPathId);
@@ -1377,7 +1380,8 @@ static TVector<TString> CollectLocalBloomIndexNames(const TPath& path, TOperatio
         }
         auto it = context.SS->Indexes.find(childPathId);
         if (it != context.SS->Indexes.end()
-            && it->second->Type == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+            && it->second->Type == NKikimrSchemeOp::EIndexTypeLocalBloomFilter
+            && (!prefixLength || it->second->IndexKeys.size() == *prefixLength)) {
             names.push_back(childName);
         }
     }
@@ -1489,6 +1493,86 @@ static std::optional<TVector<ISubOperation::TPtr>> AddLocalBloomIndexes(
     return result;
 }
 
+// A row bloom index has two representations: the named index and the table's
+// prefix filter. Resolve the prefix from the live index and change both in one operation.
+static TVector<ISubOperation::TPtr> AlterLocalBloomIndex(
+    TOperationId id, const TTxTransaction& tx, const TPath& path, TOperationContext& context)
+{
+    const auto& request = tx.GetAlterTableIndex();
+    if (!path->IsTable() || !path.IsCommonSensePath()
+        || !CheckAllowedFields(request, {"Name", "BloomFilterDescription"})
+        || !CheckAllowedFields(request.GetBloomFilterDescription(), {"FalsePositiveProbability"})
+        || !request.GetBloomFilterDescription().HasFalsePositiveProbability()
+        || request.GetName().empty())
+    {
+        return {CreateReject(id, NKikimrScheme::StatusInvalidParameter, "Expected a single row bloom index alter")};
+    }
+
+    const TPath indexPath = path.Child(request.GetName());
+    const auto checks = indexPath.Check();
+    checks.IsResolved().NotDeleted().IsTableIndex();
+    if (!checks) {
+        return {CreateReject(id, checks.GetStatus(), checks.GetError())};
+    }
+    if (auto reject = CheckIndexAlterPath(id, indexPath, context)) {
+        return {reject};
+    }
+
+    const auto& index = context.SS->Indexes.at(indexPath.Base()->PathId);
+    if (index->Type != NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+        return {CreateReject(id, NKikimrScheme::StatusInvalidParameter,
+            TStringBuilder() << "Index " << request.GetName() << " is not a row bloom filter")};
+    }
+
+    // Older CreateTable requests could store named indexes that cannot be
+    // represented by a physical filter, including indexes with COVER columns.
+    if (!index->IndexDataColumns.empty()) {
+        return {CreateReject(id, NKikimrScheme::StatusInvalidParameter,
+            TStringBuilder() << "Bloom filter index " << request.GetName() << " must have no data columns")};
+    }
+    const auto tableIt = context.SS->Tables.find(path.Base()->PathId);
+    if (tableIt == context.SS->Tables.end()) {
+        return {CreateReject(id, NKikimrScheme::StatusPreconditionFailed,
+            TStringBuilder() << "Table metadata is missing for path: " << path.PathString())};
+    }
+    const auto primaryKey = NTableIndex::ExtractInfo(tableIt->second).Keys;
+    if (!NTable::IsBloomFilterKeyPrefix(index->IndexKeys, primaryKey)) {
+        return {CreateReject(id, NKikimrScheme::StatusInvalidParameter,
+            TStringBuilder() << "Bloom filter index " << request.GetName() << " must cover a primary key prefix")};
+    }
+
+    // DataShard identifies a filter by length alone.
+    const auto prefixLength = index->IndexKeys.size();
+    if (CollectLocalBloomIndexNames(path, context, prefixLength).size() > 1) {
+        return {CreateReject(id, NKikimrScheme::StatusInvalidParameter,
+            TStringBuilder() << "Multiple bloom filter indexes share prefix length " << prefixLength
+                << " on table " << path.PathString())};
+    }
+
+    // TPartitionConfigMerger validates the new prefix with IsValidBloomFilterFpp
+    // during the table proposal. A rejection rolls back the index proposal.
+    const double fpp = request.GetBloomFilterDescription().GetFalsePositiveProbability();
+    auto indexTx = TransactionTemplate(path.PathString(), NKikimrSchemeOp::ESchemeOpAlterTableIndex);
+    indexTx.SetInternal(true);
+    *indexTx.MutableLockGuard() = tx.GetLockGuard();
+    auto* indexAlter = indexTx.MutableAlterTableIndex();
+    indexAlter->SetName(request.GetName());
+    indexAlter->SetState(index->State);
+    indexAlter->MutableBloomFilterDescription()->SetFalsePositiveProbability(fpp);
+
+    TTxTransaction tableTx = tx;
+    tableTx.ClearAlterTableIndex();
+    auto* prefix = tableTx.MutableAlterTable()->MutablePartitionConfig()->AddByKeyFilterPrefixes();
+    prefix->SetPrefixLength(prefixLength);
+    prefix->SetFalsePositiveProbability(fpp);
+
+    // Propose the table last because its proposal cannot be rolled back.
+    TVector<ISubOperation::TPtr> result;
+    result.push_back(CreateAlterTableIndex(NextPartId(id, result), indexTx));
+    result.push_back(CreateAlterTable(NextPartId(id, result), tableTx));
+    return result;
+}
+
 TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const TTxTransaction& tx, TOperationContext& context) {
     Y_ABORT_UNLESS(tx.GetOperationType() == NKikimrSchemeOp::EOperationType::ESchemeOpAlterTable);
 
@@ -1496,6 +1580,12 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
 
     const TString& parentPathStr = tx.GetWorkingDir();
     const TString& name = alter.GetName();
+
+    // The plain table fallback accepts Id_Deprecated and would ignore AlterTableIndex.
+    if (tx.HasAlterTableIndex() && !CheckAllowedFields(alter, {"Name", "PathId"})) {
+        return {CreateReject(id, NKikimrScheme::StatusInvalidParameter,
+            "ALTER INDEX accepts only Name or PathId in AlterTable")};
+    }
 
     TPathId pathId = alter.HasPathId() ? TPathId::FromProto(alter.GetPathId()) : InvalidPathId;
 
@@ -1509,6 +1599,10 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
 
     if (!path.IsResolved()) {
         return {CreateAlterTable(id, tx)};
+    }
+
+    if (tx.HasAlterTableIndex()) {
+        return AlterLocalBloomIndex(id, tx, path, context);
     }
 
     if (alter.ActivateCdcStreamsSize()) {

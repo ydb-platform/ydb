@@ -5,6 +5,7 @@
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/kqp.pb.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/testlib/actor_helpers.h>
@@ -1778,6 +1779,51 @@ indexes {
     case_sensitive: true
   }
 })", false /* physicalBloomOnly */);
+    }
+
+    Y_UNIT_TEST(AlterRowBloomIndexSettings) {
+        TActorSystemStub actorSystem;
+        NKikimrKqp::TKqpAlterTableRequest request;
+        request.set_path("/Root/Table");
+        auto* index = request.add_alter_indexes();
+        index->set_name("idx");
+        index->mutable_local_bloom_filter_index()->set_false_positive_probability(0.5);
+
+        const auto scheme = BuildInternalAlter(request);
+        UNIT_ASSERT(scheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable);
+        UNIT_ASSERT_VALUES_EQUAL(scheme.GetWorkingDir(), "/Root");
+        const auto& table = scheme.GetAlterTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.GetName(), "Table");
+        UNIT_ASSERT(!table.HasPartitionConfig());
+        UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), 0);
+        const auto& alter = scheme.GetAlterTableIndex();
+        UNIT_ASSERT_VALUES_EQUAL(alter.GetName(), "idx");
+        UNIT_ASSERT_DOUBLES_EQUAL(alter.GetBloomFilterDescription().GetFalsePositiveProbability(), 0.5, 1e-9);
+
+        auto reject = [&](auto change, auto expectedStatus) {
+            auto invalid = request;
+            change(invalid);
+            NKikimrSchemeOp::TModifyScheme result;
+            auto status = Ydb::StatusIds::SUCCESS;
+            TString error;
+            UNIT_ASSERT(!BuildAlterTableModifyScheme(&invalid, &result, TTableProfiles{}, TPathId{}, status, error));
+            UNIT_ASSERT_VALUES_EQUAL_C(status, expectedStatus, error);
+        };
+        reject([](auto& req) { req.add_alter_indexes()->set_name("other"); }, Ydb::StatusIds::UNSUPPORTED);
+        reject([](auto& req) { req.set_set_key_bloom_filter(Ydb::FeatureFlag::DISABLED); }, Ydb::StatusIds::UNSUPPORTED);
+        reject([](auto& req) { req.add_drop_indexes("idx"); }, Ydb::StatusIds::UNSUPPORTED);
+        reject([](auto& req) { req.mutable_alter_indexes(0)->mutable_global_index(); }, Ydb::StatusIds::UNSUPPORTED);
+        reject([](auto& req) { req.mutable_alter_indexes(0)->clear_name(); }, Ydb::StatusIds::BAD_REQUEST);
+        reject([](auto& req) { req.mutable_alter_indexes(0)->mutable_local_bloom_filter_index()->Clear(); }, Ydb::StatusIds::BAD_REQUEST);
+        reject([](auto& req) { req.mutable_alter_indexes(0)->add_index_columns("key"); }, Ydb::StatusIds::BAD_REQUEST);
+        reject([](auto& req) { req.mutable_alter_indexes(0)->add_data_columns("value"); }, Ydb::StatusIds::BAD_REQUEST);
+        reject([](auto& req) { req.mutable_alter_indexes(0)->set_parallel(1); }, Ydb::StatusIds::BAD_REQUEST);
+
+        NKikimrSchemeOp::TModifyScheme result;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        UNIT_ASSERT(!BuildAlterColumnTableModifyScheme(&request, &result, {}, status, error));
+        UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::UNSUPPORTED);
     }
 
     Y_UNIT_TEST(BloomFilterAlterTableReportsInvalidPath) {

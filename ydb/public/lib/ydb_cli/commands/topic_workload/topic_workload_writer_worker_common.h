@@ -2,6 +2,7 @@
 
 #include "topic_workload_writer.h"
 
+#include <util/generic/utility.h>
 #include <util/system/datetime.h>
 #include <util/system/yassert.h>
 
@@ -138,7 +139,8 @@ inline void ProcessWriterLoopCommon(
 ) {
     Y_ABORT_UNLESS(!producers.empty());
 
-    Sleep(TDuration::Seconds((float)params.WarmupSec * params.WriterIdx / params.ProducerThreadCount));
+    const auto warmupDelay = TDuration::Seconds((double)params.WarmupSec * params.WriterIdx / params.ProducerThreadCount);
+    SleepUntil(Min(endTime, Now() + warmupDelay));
 
     TInstant commitTime = TInstant::Now() + TDuration::MilliSeconds(params.CommitIntervalMs);
 
@@ -159,8 +161,8 @@ inline void ProcessWriterLoopCommon(
 
     TInstant lastWaitTime = TInstant::Zero();
     while (!*params.ErrorFlag) {
-        const auto now = Now();
-        if (now > endTime) {
+        auto now = Now();
+        if (now >= endTime) {
             break;
         }
 
@@ -171,7 +173,7 @@ inline void ProcessWriterLoopCommon(
             // Локальное ожидаемое время следующего сообщения в рамках текущего окна.
             const auto expectedTsInWindow = rateWindowStart + TDuration::Seconds(
                 (double)bytesWrittenInWindow / params.BytesPerSec * params.ProducerThreadCount);
-            timeToNextMessage = expectedTsInWindow - now;
+            timeToNextMessage = Min(expectedTsInWindow, endTime) - now;
         }
 
         const bool hasTokenBeforeWait = hasContinuationToken(producer);
@@ -180,6 +182,11 @@ inline void ProcessWriterLoopCommon(
                 ++windowTokenLimitedIterations;
             }
             producer->WaitForContinuationToken(timeToNextMessage);
+            // Time spent waiting for a token also counts towards the rate limit.
+            now = Now();
+            if (now >= endTime || *params.ErrorFlag) {
+                break;
+            }
         }
 
         bool writingAllowed = hasContinuationToken(producer);
@@ -245,7 +252,8 @@ inline void ProcessWriterLoopCommon(
                 tryCommitTx(commitTime);
             }
             // When toWait is 0 (e.g. waiting for token), sleep briefly to avoid busy loop.
-            Sleep(toWait > TDuration::Zero() ? toWait : TDuration::MilliSeconds(1));
+            const auto delay = toWait > TDuration::Zero() ? toWait : TDuration::MilliSeconds(1);
+            SleepUntil(Min(endTime, now + delay));
         }
 
         // Переодически «перезапускаем» окно лимита скорости, чтобы не накапливать

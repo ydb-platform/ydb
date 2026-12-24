@@ -11,6 +11,8 @@
 #include <util/system/env.h>
 #include <util/system/shellcommand.h>
 
+#include <chrono>
+
 namespace {
 class TFixture : public NUnitTest::TBaseFixture {
 
@@ -153,6 +155,21 @@ Y_UNIT_TEST(Write_Statistics)
     EnsureStatisticsColumns({"run", "write", "-s", "1", "--warmup", "0"},
                             {{"Window", "Write speed", "Write time", "Inflight"},
                             {"#", "msg/s", "MB/s", "percentile,ms", "percentile,msg"}});
+}
+
+Y_UNIT_TEST(WriteStopsBeforeNextRateLimitedMessage)
+{
+    ExecYdb({"init", "--partitions", "1"});
+
+    // The writer normally runs for --seconds + 3. The next message is due in 100 seconds.
+    const auto start = std::chrono::steady_clock::now();
+    const auto output = ExecYdb({"run", "write", "--threads", "1", "--seconds", "2",
+                                 "--warmup", "0", "--message-rate", "0.01"});
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    UNIT_ASSERT_C(elapsed < std::chrono::seconds(30), "Writer took "
+        << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms");
+    UNIT_ASSERT_STRING_CONTAINS(output, "Total");
 }
 
 Y_UNIT_TEST(ReadWrite_Statistics)

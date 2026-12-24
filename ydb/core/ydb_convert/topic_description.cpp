@@ -70,6 +70,10 @@ bool FillConsumer(Ydb::Topic::Consumer& out, const NKikimrPQ::TPQTabletConfig& c
         return false;
     }
     (*out.mutable_attributes())["_service_type"] = serviceType;
+    if (in.HasReadRequestAttemptIdPeriodMs()) {
+        (*out.mutable_attributes())["_sqs_read_request_attempt_id_period_ms"] =
+            TStringBuilder() << in.GetReadRequestAttemptIdPeriodMs();
+    }
 
     switch (in.GetType()) {
         case NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION: {

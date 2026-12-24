@@ -294,6 +294,8 @@ TString InterruptInheritanceExceptDescribe(const TString& initialAcl);
 
 bool IsValidSecretMode(const NKikimrSchemeOp::TSecretSchemaOp& secret);
 
+bool IsAsyncReplicationFeed(const TPath& path);
+
 } // namespace NKikimr::NSchemeShard
 
 namespace NKikimr::NSchemeShard::NTableIndexVersion {

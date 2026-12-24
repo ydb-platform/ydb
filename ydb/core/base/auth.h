@@ -47,4 +47,12 @@ EAccessLevel GetHighestAccessLevel(const TAppData* appData, const TString& userT
 
 bool IsStrictDatabaseOnlyToken(const TAppData* appData, const TString& userTokenSerialized);
 
+// Whether the client modification flags allow this caller to change the schema.
+// System requests (including requests without a token) and administrators are exempt.
+// Replication maintenance must be classified separately by the schema operation handler.
+bool IsClientSchemaModificationAllowed(const TAppData* appData, const NACLib::TUserToken* userToken);
+
+inline constexpr char ClientSchemaModificationsDisabled[] =
+    "Client schema modifications are disabled for non-administrators";
+
 } // namespace NKikimr

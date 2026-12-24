@@ -928,6 +928,25 @@ public:
 
     void Bootstrap() {
         const auto& schemeOp = PhyTx->GetSchemeOperation();
+        const bool isDropCdcStream = schemeOp.HasAlterTable()
+            && schemeOp.GetAlterTable().GetOperationType() == NKikimrSchemeOp::ESchemeOpDropCdcStream;
+        // Fence before CTAS/temporary tables switch to a system token, and before
+        // long-running index/constraint builds lose the original user token.
+        // Keep the legacy EnableClientModifications behavior unchanged here.
+        // AlterTopic and DropCdcStream keep the user token; SchemeShard checks
+        // replication markers and the effective topic config.
+        if (AppData()->FeatureFlags.GetEnableClientSchemaRestrictions()
+            && !schemeOp.HasKillSession()
+            && !schemeOp.HasCompactTable()
+            && !schemeOp.HasAnalyzeTable()
+            && !schemeOp.HasTruncateTable()
+            && !schemeOp.HasAlterTopic()
+            && !isDropCdcStream
+            && !IsClientSchemaModificationAllowed(AppData(), UserToken.Get()))
+        {
+            return ReplyErrorAndDie(Ydb::StatusIds::PRECONDITION_FAILED,
+                NYql::YqlIssue({}, NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED, ClientSchemaModificationsDisabled));
+        }
         if (schemeOp.HasKillSession()) {
             StartKillSession();
         } else if (schemeOp.GetObjectType()) {

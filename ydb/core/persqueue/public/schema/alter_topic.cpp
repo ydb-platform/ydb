@@ -9,6 +9,7 @@
 #include <ydb/library/persqueue/topic_parser/topic_parser.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 
 namespace NKikimr::NPQ::NSchema {
@@ -341,6 +342,9 @@ TResult ApplyChangesInt(
 
     std::vector<std::pair<bool, Ydb::Topic::Consumer>> consumers;
     THashSet<TString> replicationConsumers;
+    THashMap<TString, ui64> readFromTimestamps;
+    THashMap<TString, NKikimrPQ::TPQTabletConfig::TConsumer> consumerMonitoringSettings;
+    const bool preserveMonitoringSettings = attributes.find("_advanced_monitoring") == attributes.end();
 
     i32 dropped = 0;
     for (const auto& c : pqTabletConfig->GetConsumers()) {
@@ -363,6 +367,10 @@ TResult ApplyChangesInt(
 
         if (c.GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION) {
             replicationConsumers.insert(oldName);
+        }
+        readFromTimestamps.emplace(oldName, c.GetReadFromTimestampsMs());
+        if (preserveMonitoringSettings && (c.HasMetricsLevel() || c.HasMonitoringProjectId())) {
+            consumerMonitoringSettings.emplace(oldName, c);
         }
         consumers.push_back({false, Ydb::Topic::Consumer{}}); // do not check service type for presented consumers
         auto& consumer = consumers.back().second;
@@ -398,6 +406,9 @@ TResult ApplyChangesInt(
                     return error_;
                 }
                 consumer.first = true; // check service type
+                if (alter.has_set_read_from()) {
+                    readFromTimestamps.erase(NPersQueue::ConvertNewConsumerName(consumer.second.name(), pqConfig));
+                }
                 break;
             }
         }
@@ -425,11 +436,22 @@ TResult ApplyChangesInt(
         return {errorCode, std::move(error)};
     }
 
-    // FillConsumer/AddConsumer cannot carry the internal replication type through
-    // Ydb::Topic::Consumer. Restore it for consumers that survived this alter.
+    // FillConsumer/AddConsumer lose the internal replication type, subsecond
+    // read-from precision and monitoring settings. Preserve them unless explicitly changed.
     for (auto& consumer : *pqTabletConfig->MutableConsumers()) {
+        if (const auto it = readFromTimestamps.find(consumer.GetName()); it != readFromTimestamps.end()) {
+            consumer.SetReadFromTimestampsMs(it->second);
+        }
         if (replicationConsumers.contains(consumer.GetName())) {
             consumer.SetType(NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+        }
+        if (const auto* settings = consumerMonitoringSettings.FindPtr(consumer.GetName())) {
+            if (settings->HasMetricsLevel()) {
+                consumer.SetMetricsLevel(settings->GetMetricsLevel());
+            }
+            if (settings->HasMonitoringProjectId()) {
+                consumer.SetMonitoringProjectId(settings->GetMonitoringProjectId());
+            }
         }
     }
     if (auto result = ApplyReplicationConsumerAttribute(request.alter_attributes(), *pqTabletConfig); !result) {

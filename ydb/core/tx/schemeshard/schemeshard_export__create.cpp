@@ -446,13 +446,7 @@ private:
     template <typename TSettings>
     bool BuildExportPlan(TExportInfo& exportInfo, TSettings& settings, const TString& databaseRoot,
             const NBackup::TExportLayout& layout, TString& explain) {
-        // A standalone S3 object owns the whole destination, including the
-        // bucket root. Preserve the legacy prefix verbatim: there is no
-        // mapping or second object whose files could collide with it.
-        if (layout.IsS3 && GetCommonDestination(settings).empty() && settings.items_size() == 1
-            && exportInfo.Items.front().SourcePathType != NKikimrSchemeOp::EPathTypeDir) {
-            return true;
-        }
+        const bool rawS3Prefixes = layout.IsS3 && GetCommonDestination(settings).empty();
         const TString root = settings.source_path().empty() ? databaseRoot : CanonizePath(settings.source_path());
         TVector<NBackup::TExportObjectPrefix> prefixes;
         prefixes.reserve(settings.items_size());
@@ -460,10 +454,16 @@ private:
         for (ui32 i : xrange(settings.items().size())) {
             const auto& item = settings.items(i);
             const auto& destination = GetItemDestination(item);
+            const bool directory = exportInfo.Items[i].SourcePathType == NKikimrSchemeOp::EPathTypeDir;
+            if (rawS3Prefixes) {
+                // Without a common prefix, item destinations already refer to the
+                // bucket. Validate their effective keys but preserve the SDK paths.
+                prefixes.push_back({item.source_path(), destination, directory});
+                continue;
+            }
             TString prefix = destination.empty()
                 ? DefaultItemPrefix(settings, i, RelativeExportPath(item.source_path(), root))
                 : NBackup::NormalizeItemPrefix(destination);
-            const bool directory = exportInfo.Items[i].SourcePathType == NKikimrSchemeOp::EPathTypeDir;
             if (directory && destination.empty() && prefix.empty() && layout.WriteSchemaMapping) {
                 // The selected root has an empty logical path. Its own metadata
                 // lives in the reserved mapping tree, separate from backup metadata.

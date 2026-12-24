@@ -75,6 +75,27 @@ Y_UNIT_TEST_SUITE(ExportLayoutTest) {
         UNIT_ASSERT_STRING_CONTAINS(error, "/invoices");
     }
 
+    Y_UNIT_TEST(S3BucketRootWithoutMapping) {
+        const TExportLayout layout{.Permissions = true, .Checksums = true, .IsS3 = true};
+        TString error;
+        UNIT_ASSERT_C(ValidateExportPrefixes({{"/table", "/"}}, layout, error), error);
+        UNIT_ASSERT_C(ValidateExportPrefixes({{"/app", "/", true}, {"/app/orders", "//orders"}}, layout, error), error);
+        UNIT_ASSERT(!ValidateExportPrefixes({{"/app", "/", true}}, {.WriteSchemaMapping = true, .IsS3 = true}, error));
+        UNIT_ASSERT(!ValidateExportPrefixes({{"/app", "", true}}, {}, error));
+
+        for (const bool reverse : {false, true}) {
+            for (const auto* key : {"//metadata.json", "permissions.pb", "metadata.json.sha256", "/"}) {
+                TVector<TExportObjectPrefix> objects{{"/app", "/", true}, {"/other", key}};
+                if (reverse) {
+                    Reverse(objects.begin(), objects.end());
+                }
+                UNIT_ASSERT(!ValidateExportPrefixes(objects, layout, error));
+                UNIT_ASSERT_STRING_CONTAINS(error, "/app");
+                UNIT_ASSERT_STRING_CONTAINS(error, "/other");
+            }
+        }
+    }
+
     Y_UNIT_TEST(S3CollapsesEmptyKeySegments) {
         TVector<TExportObjectPrefix> objects{
             {"/a", "data/items", false},

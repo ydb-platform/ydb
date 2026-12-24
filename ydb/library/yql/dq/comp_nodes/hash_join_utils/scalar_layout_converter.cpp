@@ -484,8 +484,9 @@ public:
     TSerializedColumnDataExtractor(TType* type, bool key, TType* itemType, bool optional)
         : TStringColumnDataExtractor<true>(type)
         , Packer_(key, key && optional ? itemType : type)
+        , ItemType_(itemType)
         , Optional_(optional)
-        , CanHaveNull_(key && CanContainNull(type))
+        , CanHaveNull_(key && CanContainNull(optional ? itemType : type))
         , Original_(key ? std::make_unique<TSerializedColumnDataExtractor>(type, false, itemType, optional) : nullptr)
     {}
 
@@ -501,7 +502,9 @@ public:
         const bool checkInnerNulls = CanHaveNull_ && !EqualNulls_;
         for (ui32 row = 0; row < count; ++row) {
             const auto& value = values[row * stride];
-            if ((Optional_ && !value) || (checkInnerNulls && HasNullValue(Type_, value))) {
+            if (Optional_ && !value) {
+                serialized.emplace_back();
+            } else if (checkInnerNulls && (Optional_ ? HasNullValue(ItemType_, value.GetOptionalValue()) : HasNullValue(Type_, value))) {
                 serialized.emplace_back();
             } else {
                 const auto packed = Original_ && Optional_ ? Packer_.Pack(value.GetOptionalValue()) : Packer_.Pack(value);
@@ -541,6 +544,7 @@ public:
 
 private:
     TValuePacker Packer_;
+    TType* ItemType_;
     const bool Optional_;
     const bool CanHaveNull_;
     bool EqualNulls_ = false;

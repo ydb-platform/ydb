@@ -41,6 +41,20 @@ std::shared_ptr<arrow::Buffer> CopyBitmap(arrow::MemoryPool* pool, const std::sh
     return result;
 }
 
+const ui8* GetOwnNullBitmap(arrow::MemoryPool* pool, const std::shared_ptr<arrow::ArrayData>& array,
+                            TVector<std::shared_ptr<arrow::Buffer>>& nullBitmapRelocationBuffer) {
+    const auto& bitmap = array->buffers[0];
+    if (!bitmap) {
+        return nullptr;
+    }
+    if (!array->offset) {
+        return bitmap->data();
+    }
+    auto result = CopyBitmap(pool, bitmap, array->offset, array->length);
+    nullBitmapRelocationBuffer.push_back(result);
+    return result->data();
+}
+
 struct IColumnDataExtractor {
     using TPtr = std::unique_ptr<IColumnDataExtractor>;
 
@@ -394,7 +408,10 @@ public:
         Y_ENSURE(array->buffers.size() == 1);
         Y_ENSURE(array->child_data.size() == Children_.size());
 
-        TVector<const ui8*> childrenData{nullptr};
+        TVector<const ui8*> childrenData;
+        if constexpr (Nullable) {
+            childrenData.push_back(nullptr);
+        }
         for (size_t i = 0; i < Children_.size(); i++) {
             auto data = Children_[i]->GetColumnsDataConst(array->child_data[i]);
             childrenData.insert(childrenData.end(), data.begin(), data.end());
@@ -407,20 +424,10 @@ public:
         Y_ENSURE(array->buffers.size() == 1);
         Y_ENSURE(array->child_data.size() == Children_.size());
 
-        const ui8* ownBitmap = nullptr;
+        TVector<const ui8*> childrenData;
         if constexpr (Nullable) {
-            if (const auto& bitmap = array->buffers[0]) {
-                if (!array->offset) {
-                    ownBitmap = bitmap->data();
-                } else {
-                    auto result = CopyBitmap(Pool_, bitmap, array->offset, array->length);
-                    nullBitmapRelocationBuffer.push_back(result);
-                    ownBitmap = result->data();
-                }
-            }
+            childrenData.push_back(GetOwnNullBitmap(Pool_, array, nullBitmapRelocationBuffer));
         }
-
-        TVector<const ui8*> childrenData{ownBitmap};
         for (size_t i = 0; i < Children_.size(); i++) {
             auto data = Children_[i]->GetNullBitmapConst(array->child_data[i], nullBitmapRelocationBuffer);
             childrenData.insert(childrenData.end(), data.begin(), data.end());
@@ -433,7 +440,10 @@ public:
         Y_ENSURE(array->buffers.size() == 1);
         Y_ENSURE(array->child_data.size() == Children_.size());
 
-        TVector<ui8*> childrenData{nullptr};
+        TVector<ui8*> childrenData;
+        if constexpr (Nullable) {
+            childrenData.push_back(nullptr);
+        }
         for (size_t i = 0; i < Children_.size(); i++) {
             auto data = Children_[i]->GetColumnsData(array->child_data[i]);
             childrenData.insert(childrenData.end(), data.begin(), data.end());
@@ -446,12 +456,10 @@ public:
         Y_ENSURE(array->buffers.size() == 1);
         Y_ENSURE(array->child_data.size() == Children_.size());
 
-        ui8* ownBitmap = nullptr;
+        TVector<ui8*> childrenData;
         if constexpr (Nullable) {
-            ownBitmap = array->GetMutableValues<ui8>(0);
+            childrenData.push_back(array->GetMutableValues<ui8>(0));
         }
-
-        TVector<ui8*> childrenData{ownBitmap};
         for (size_t i = 0; i < Children_.size(); i++) {
             auto data = Children_[i]->GetNullBitmap(array->child_data[i]);
             childrenData.insert(childrenData.end(), data.begin(), data.end());
@@ -476,7 +484,7 @@ public:
             }
         }
         std::vector<std::shared_ptr<arrow::ArrayData>> reservedChildren;
-        size_t offset = 1;
+        size_t offset = Nullable ? 1 : 0;
         for (size_t i = 0; i < Children_.size(); i++) {
             std::vector<IColumnDataExtractor*> childInner;
             Children_[i]->AppendInnerExtractors(childInner);
@@ -489,7 +497,9 @@ public:
     }
 
     void AppendInnerExtractors(std::vector<IColumnDataExtractor*>& extractors) override {
-        extractors.push_back(this);
+        if constexpr (Nullable) {
+            extractors.push_back(this);
+        }
         for (auto& child: Children_) {
             child->AppendInnerExtractors(extractors);
         }
@@ -545,18 +555,7 @@ public:
         Y_ENSURE(array->buffers.size() > 0);
         Y_ENSURE(array->child_data.size() == 1);
 
-        const ui8* ownBitmap = nullptr;
-        if (const auto& bitmap = array->buffers[0]) {
-            if (!array->offset) {
-                ownBitmap = bitmap->data();
-            } else {
-                auto result = CopyBitmap(Pool_, bitmap, array->offset, array->length);
-                nullBitmapRelocationBuffer.push_back(result);
-                ownBitmap = result->data();
-            }
-        }
-
-        TVector<const ui8*> data{ownBitmap};
+        TVector<const ui8*> data{GetOwnNullBitmap(Pool_, array, nullBitmapRelocationBuffer)};
         auto innerData = Inner_->GetNullBitmapConst(array->child_data[0], nullBitmapRelocationBuffer);
         data.insert(data.end(), innerData.begin(), innerData.end());
         return data;

@@ -950,8 +950,9 @@ message TEvRemoteScanDataAck {
 
 message TEvSendCsScanStats {
     optional uint32 StageId = 1;
+    optional uint64 StageTxId = 2; // TStageId::TxId, the physical transaction index.
     // Delta accumulated by one scan fetcher since its previous report.
-    optional NKikimr.NColumnShard.TScanStats Stats = 2;
+    optional NKikimr.NColumnShard.TScanStats Stats = 3;
 }
 
 message TEvRemoteCostData {

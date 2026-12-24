@@ -1357,15 +1357,6 @@ void TQueryExecutionStats::UpdateTaskStats(ui32 nodeId, ui64 taskId, const NYql:
                     nodeStats.UpdateStats(taskStats, state, stats.GetMemoryUsage(), stats.GetMaxMemoryUsage());
                 }
 
-                if (CollectProfileStats(StatsMode)) {
-                    if (stats.HasExtra()) {
-                        NKqpProto::TKqpComputeActorExtraStats extra;
-                        if (stats.GetExtra().UnpackTo(&extra) && extra.HasCsScanStats()) {
-                            stageStats.CsScanStatsByTask[taskId] = std::move(*extra.MutableCsScanStats());
-                        }
-                    }
-                }
-
                 {
                     auto taskDuration = TDuration::MilliSeconds(
                         taskStats.GetStartTimeMs() != 0 && taskStats.GetFinishTimeMs() >= taskStats.GetStartTimeMs()
@@ -1381,6 +1372,25 @@ void TQueryExecutionStats::UpdateTaskStats(ui32 nodeId, ui64 taskId, const NYql:
                 }
             }
         }
+    }
+}
+
+void TQueryExecutionStats::AddCsScanStats(const TStageId& stageId, NColumnShard::TScanStats&& delta) {
+    if (!CollectProfileStats(StatsMode) || !delta.MetastepsSize()) {
+        return;
+    }
+
+    const auto it = StageStats.find(stageId);
+    if (it == StageStats.end()) {
+        return;
+    }
+
+    // Only one scan operator per stage exist.
+    auto& cumulative = it->second.CsScanStats;
+    if (cumulative) {
+        MergeScanStats(*cumulative, delta);
+    } else {
+        cumulative.emplace(std::move(delta));
     }
 }
 
@@ -1778,8 +1788,8 @@ void TQueryExecutionStats::ExportExecStats(NYql::NDqProto::TDqExecutionStats& st
                             nodeStat.SetShardsCount(n.second);
                         }
                     }
-                    for (const auto& [taskId, snapshot] : stageStat.CsScanStatsByTask) {
-                        MergeScanStats(*extraStats.MutableCsScanStats(), snapshot);
+                    if (stageStat.CsScanStats) {
+                        *extraStats.MutableCsScanStats() = *stageStat.CsScanStats;
                     }
                     if (extraStats.NodeStatsSize() || extraStats.HasCsScanStats()) {
                         stageStats.MutableExtra()->PackFrom(extraStats);

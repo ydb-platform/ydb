@@ -374,6 +374,7 @@ void FillTaskMeta(const TStageInfo& stageInfo, const TTask& task, NYql::NDqProto
             }
             case ETableKind::Olap: {
                 protoTaskMeta.SetDataFormat(NKikimrDataEvents::FORMAT_ARROW);
+                protoTaskMeta.SetStageTxId(stageInfo.Id.TxId);
                 break;
             }
         }

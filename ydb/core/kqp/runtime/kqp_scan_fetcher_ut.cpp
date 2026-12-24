@@ -84,6 +84,7 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
     Y_UNIT_TEST_TWIN(ColumnShardScanStatsAreBatchedForExecuter, Profile) {
         constexpr ui32 columnId = 7;
         constexpr ui32 stageId = 3;
+        constexpr ui64 stageTxId = 1;
         constexpr auto period = TDuration::Seconds(3);
         using namespace NKikimr;
         using namespace NKikimr::NKqp;
@@ -101,6 +102,7 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
         constexpr ui64 secondTablet = 1001002;
         NKikimrTxDataShard::TKqpTransaction_TScanTaskMeta meta;
         meta.MutableTable()->SetTableKind(static_cast<ui32>(ETableKind::Olap));
+        meta.SetStageTxId(stageTxId);
         for (const auto tabletId : {firstTablet, secondTablet}) {
             auto* read = meta.AddReads();
             read->SetShardId(tabletId);
@@ -126,6 +128,7 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
             UNIT_ASSERT(report);
             UNIT_ASSERT_VALUES_EQUAL(report->Sender, fetcher);
             UNIT_ASSERT_VALUES_EQUAL(report->Get()->Record.GetStageId(), stageId);
+            UNIT_ASSERT_VALUES_EQUAL(report->Get()->Record.GetStageTxId(), stageTxId);
             const auto& stats = report->Get()->Record.GetStats();
             UNIT_ASSERT_VALUES_EQUAL(stats.MetastepsSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(stats.GetMetasteps(0).StepsSize(), 1);

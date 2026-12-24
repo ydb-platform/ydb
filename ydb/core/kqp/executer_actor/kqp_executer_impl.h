@@ -964,8 +964,11 @@ protected:
         }
     }
 
-    void HandleCsScanStats(TEvKqp::TEvSendCsScanStats::TPtr&) {
-        // TODO: Merge the delta by stage ID and export it in TKqpStageExtraStats.
+    void HandleCsScanStats(TEvKqp::TEvSendCsScanStats::TPtr& ev) {
+        auto& record = ev->Get()->Record;
+        if (record.HasStageTxId() && record.HasStageId() && record.HasStats()) {
+            Stats->AddCsScanStats({record.GetStageTxId(), record.GetStageId()}, std::move(*record.MutableStats()));
+        }
     }
 
     void HandleHttpInfo(NMon::TEvHttpInfo::TPtr& ev) {

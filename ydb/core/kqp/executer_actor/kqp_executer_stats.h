@@ -286,7 +286,7 @@ struct TStageExecutionStats {
     std::vector<TStageExecutionStats*> InputStages;
     std::vector<TStageExecutionStats*> OutputStages;
     std::unordered_map<ui32, NYql::NDqProto::TDqComputeActorStats> ComputeActors;
-    std::map<ui64, NColumnShard::TScanStats> CsScanStatsByTask;
+    std::optional<NColumnShard::TScanStats> CsScanStats;
 
     TStageExecutionStats() {
         MemoryUsage.Scale = 1_MB;
@@ -528,6 +528,7 @@ public:
     void UpdateTaskStats(ui32 nodeId, ui64 taskId, const NYql::NDqProto::TDqComputeActorStats& stats, NKikimrQueryStats::TTxStats* txStats,
         NYql::NDqProto::EComputeState state, TDuration collectLongTaskStatsTimeout);
     void UpdateNodeStats(ui32 nodeId, const NYql::NDqProto::TEvNodeState& state);
+    void AddCsScanStats(const NYql::NDq::TStageId& stageId, NColumnShard::TScanStats&& delta);
     void ExportExecStats(NYql::NDqProto::TDqExecutionStats& stats);
     void FillStageDurationUs(NYql::NDqProto::TDqStageStats& stats);
     ui64 EstimateCollectMem();

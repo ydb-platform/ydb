@@ -654,6 +654,7 @@ void TKqpScanFetcherActor::ProcessPendingScanDataItem(TEvKqpCompute::TEvScanData
         } else {
             PendingCsScanStats = MakeHolder<TEvKqp::TEvSendCsScanStats>();
             PendingCsScanStats->Record.SetStageId(StageId);
+            PendingCsScanStats->Record.SetStageTxId(Meta.GetStageTxId());
             *PendingCsScanStats->Record.MutableStats() = std::move(*msg.CsScanStats);
             if (RuntimeSettings.ReportStatsSettings && RuntimeSettings.ReportStatsSettings->MaxInterval) {
                 Schedule(RuntimeSettings.ReportStatsSettings->MaxInterval, new NActors::TEvents::TEvWakeup(EEvWakeupTag::ReportCsScanStats));

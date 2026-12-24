@@ -253,6 +253,7 @@ message TKqpTransaction {
         repeated string GroupByColumnNames = 15;
         optional uint32 OptionalSorting = 16;
         optional bool RequireSortedRead = 17;
+        optional uint64 StageTxId = 18; // Physical transaction index in the KQP task graph.
     }
 
     optional EKqpTransactionType Type = 1;

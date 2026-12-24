@@ -1151,6 +1151,37 @@ Y_UNIT_TEST_SUITE(BridgeSkipperHealth) {
         AssertVerdict(s.Evaluate(), "a", EPileVerdict::Healthy);
     }
 
+    Y_UNIT_TEST(HostFallbackBeforeStageTwoInvalidatesCachedCleanReply) {
+        TScenario s;
+        s.Params.BscWarmup = TDuration::Seconds(30);
+        s.Params.EvidenceTtl = TDuration::Seconds(8);
+        s.Cluster.Piles["b"] = EPileState::NotSynchronized;
+        s.AddConnectivity("a", true, false, false);
+        UNIT_ASSERT(!s.Evaluate().Participating.contains("b"));
+
+        s.Now = TMonotonic::Seconds(101);
+        s.AddSelfCheck("a", Classify("fallback_grey"));
+        s.Replies.Endpoints.back().Endpoint = "a2:2135";
+        s.Replies.SelfChecks.back().Endpoint = "a2:2135";
+        UNIT_ASSERT(!s.Evaluate().Participating.contains("b"));
+
+        // Stage two starts without a role change. Only the pre-fallback BSC reply remains.
+        s.Now = TMonotonic::Seconds(102);
+        ++s.Cluster.Generation;
+        s.Cluster.SentAt = s.Now;
+        s.Replies.Endpoints.back().Current = false;
+        s.Replies.Connectivity.clear();
+        s.AddConnectivity("a", true, true);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+
+        for (ui64 time : {106, 112, 118, 124, 130}) {
+            s.Refresh(time);
+            AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+        }
+        s.Refresh(136);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Healthy);
+    }
+
     Y_UNIT_TEST(ReplayedHostFallbackDoesNotMoveWarmupCutoff) {
         TScenario s;
         s.Params.BscWarmup = TDuration::Seconds(30);

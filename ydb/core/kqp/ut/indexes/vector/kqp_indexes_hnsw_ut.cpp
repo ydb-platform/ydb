@@ -4,7 +4,9 @@
 #include <ydb/core/base/tablet_vector_read_pipecache.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/executer_actor/kqp_executer.h>
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
+#include <ydb/core/kqp/rm_service/kqp_rm_service.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/datashard/datashard_impl.h>
@@ -33,10 +35,20 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
     Y_UNIT_TEST_TWIN(HnswStaleReadsDistributeAcrossFollowers, RetryAcrossShards) {
         NKikimrConfig::TAppConfig config;
         config.MutableTableServiceConfig()->SetEnableVectorSearchActor(true);
+        const ui32 nodeCount = RetryAcrossShards ? 2 : 1;
+        if (RetryAcrossShards) {
+            auto* resources = config.MutableTableServiceConfig()->MutableResourceManager();
+            resources->SetMaxNonParallelDataQueryTasksLimit(0);
+            resources->SetMaxNonParallelTopStageExecutionLimit(0);
+        }
         config.MutableMemoryControllerConfig()->SetSharedCacheMinBytes(64_MB);
         config.MutableMemoryControllerConfig()->SetSharedCacheMaxBytes(64_MB);
-        TKikimrRunner kikimr{TKikimrSettings(config).SetEnableHnswIndex(true)
-            .SetNeedsStatsCollectors(true).SetUseRealThreads(false)};
+        auto settings = TKikimrSettings(config).SetEnableHnswIndex(true)
+            .SetNeedsStatsCollectors(true).SetUseRealThreads(false).SetNodeCount(nodeCount);
+        if (RetryAcrossShards) {
+            settings.FeatureFlags.SetEnableComputeSchedulerMemory(false);
+        }
+        TKikimrRunner kikimr(settings);
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         auto db = kikimr.RunCall([&] { return kikimr.GetTableClient(); });
         auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
@@ -79,9 +91,11 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         runtime.SimulateSleep(TDuration::Seconds(2));
 
         THashSet<TActorId> vectorCaches;
-        for (ui32 i = 0; i < VectorReadFollowerPipeCacheCount; ++i) {
-            const auto actor = runtime.GetLocalServiceId(MakeVectorReadFollowerPipeCacheID(i));
-            UNIT_ASSERT(actor && vectorCaches.insert(actor).second);
+        for (ui32 node = 0; node < nodeCount; ++node) {
+            for (ui32 i = 0; i < VectorReadFollowerPipeCacheCount; ++i) {
+                const auto actor = runtime.GetLocalServiceId(MakeVectorReadFollowerPipeCacheID(i), node);
+                UNIT_ASSERT(actor && vectorCaches.insert(actor).second);
+            }
         }
         THashMap<TActorId, TActorId> selectedCaches;
         THashSet<ui32> followers;
@@ -92,6 +106,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         bool secondDropped = false;
         bool retried = false;
         bool stale = true;
+        bool checkedLocalPlacement = false;
         auto retrySecondShard = [&] {
             if (firstResult && secondDropped) {
                 // Deliver the failure after the reader has processed the observed result.
@@ -129,6 +144,14 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                             retried = true;
                         }
                     }
+                }
+            } else if (stale && RetryAcrossShards && !checkedLocalPlacement && reader
+                    && ev->GetTypeRewrite() == TEvKqpExecuter::TEvTxResponse::EventType) {
+                const auto& result = *ev->Get<TEvKqpExecuter::TEvTxResponse>();
+                if (result.ExecutionType == TEvKqpExecuter::TEvTxResponse::EExecutionType::Data) {
+                    UNIT_ASSERT(!result.Snapshot.IsValid());
+                    UNIT_ASSERT_VALUES_EQUAL(reader.NodeId(), ev->Sender.NodeId());
+                    checkedLocalPlacement = true;
                 }
             } else if (stale && RetryAcrossShards && !firstResult
                     && ev->GetTypeRewrite() == TEvDataShard::TEvReadResult::EventType
@@ -169,24 +192,42 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), "[[1u]]");
         };
         if (RetryAcrossShards) {
-            search(TTxSettings::StaleRO());
+            // Make the resource snapshot send unpinned tasks to the other node.
+            const auto node = runtime.GetNodeId();
+            const auto sender = runtime.AllocateEdgeActor();
+            runtime.Send(MakeKqpRmServiceID(node), sender, new NRm::TEvQueryMemoryState(1, 1));
+            const auto rm = GetKqpResourceManager(node);
+            runtime.WaitFor("local and remote planner resources", [&] {
+                const auto snapshot = rm->GetClusterResources();
+                return AnyOf(snapshot, [node](const auto& entry) {
+                    return entry.GetNodeId() == node && entry.GetTotalMemory() == 1;
+                }) && AnyOf(snapshot, [node](const auto& entry) {
+                    return entry.GetNodeId() != node && entry.GetAvailableComputeActors() > 0;
+                });
+            }, TDuration::Seconds(30));
+
+            auto searchStale = [&](const TString& database) {
+                auto request = MakeSQLRequest(searchQuery);
+                request->Record.MutableRequest()->SetDatabase(database);
+                request->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_stale_read_only();
+                runtime.Send(MakeKqpProxyID(node), sender, request.Release());
+                const auto reply = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
+                const auto& record = reply->Get()->Record;
+                UNIT_ASSERT_VALUES_EQUAL_C(record.GetYdbStatus(), Ydb::StatusIds::SUCCESS, record.GetResponse().DebugString());
+                UNIT_ASSERT_VALUES_EQUAL(record.GetResponse().YdbResultsSize(), 1);
+                const auto& result = record.GetResponse().GetYdbResults(0);
+                UNIT_ASSERT_VALUES_EQUAL(result.rows_size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(result.rows(0).items(0).uint64_value(), 1u);
+            };
+            searchStale("/Root");
             UNIT_ASSERT(retried);
+            UNIT_ASSERT(checkedLocalPlacement);
 
             // Legacy requests have no database in their execution context.
             auto& enableLegacySnapshots = runtime.GetAppData().EnableMvccSnapshotWithLegacyDomainRoot;
             const bool saved = std::exchange(enableLegacySnapshots, false);
             Y_DEFER { enableLegacySnapshots = saved; };
-            const auto sender = runtime.AllocateEdgeActor();
-            auto request = MakeSQLRequest(searchQuery);
-            request->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_stale_read_only();
-            runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()));
-            const auto reply = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
-            const auto& record = reply->Get()->Record;
-            UNIT_ASSERT_VALUES_EQUAL_C(record.GetYdbStatus(), Ydb::StatusIds::SUCCESS, record.GetResponse().DebugString());
-            UNIT_ASSERT_VALUES_EQUAL(record.GetResponse().YdbResultsSize(), 1);
-            const auto& result = record.GetResponse().GetYdbResults(0);
-            UNIT_ASSERT_VALUES_EQUAL(result.rows_size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(result.rows(0).items(0).uint64_value(), 1u);
+            searchStale("");
         } else {
             for (ui32 i = 0; i < 48 && followers.size() < 2; ++i) {
                 search(TTxSettings::StaleRO());

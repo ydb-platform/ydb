@@ -125,16 +125,21 @@ public:
         return false;
     }
 
-    bool CanUseStaleHnswRead() const {
+    bool CanRunTasksLocally() const {
+        return !HasExternalSources && !HasOlapTable && !HasDatashardSourceScan;
+    }
+
+    bool TryPinSnapshotlessHnswSearch() {
         if (Request.IsolationLevel != NKqpProto::ISOLATION_LEVEL_READ_STALE
-                || !AppData()->FeatureFlags.GetEnableHnswIndex()) {
+                || !AppData()->FeatureFlags.GetEnableHnswIndex()
+                || !ReadOnlyTx || GetSnapshot().IsValid() || !CanRunTasksLocally()) {
             return false;
         }
 
         // A single covered, unprefixed search can defer the snapshot decision
         // until its read actor knows which posting shards it will read.
-        bool hasSearch = false;
-        for (const auto& task : TasksGraph.GetTasks()) {
+        TTask* searchTask = nullptr;
+        for (auto& task : TasksGraph.GetTasks()) {
             if ((task.Meta.Reads && !task.Meta.Reads->empty()) || task.Meta.Writes) {
                 return false;
             }
@@ -144,15 +149,22 @@ public:
                 }
                 if (input.Transform) {
                     const auto* search = input.Meta.VectorSearchSettings;
-                    if (hasSearch || !search || !search->HasHnswEfSearch()
+                    if (searchTask || !search || !search->HasHnswEfSearch()
                             || search->GetHasPrefix() || !search->GetPostingCovers()) {
                         return false;
                     }
-                    hasSearch = true;
+                    searchTask = &task;
                 }
             }
         }
-        return hasSearch;
+        if (!searchTask) {
+            return false;
+        }
+
+        // During a rolling upgrade, a remote worker may lack the shared-snapshot
+        // fallback. Run this task directly on the same node as the executer.
+        searchTask->Meta.ExpectedNodeId = SelfId().NodeId();
+        return true;
     }
 
     bool ForceAcquireSnapshot() const {
@@ -163,7 +175,7 @@ public:
             !HasPersistentChannels &&
             !HasOlapTable &&
             (!Database.empty() || AppData()->EnableMvccSnapshotWithLegacyDomainRoot) &&
-            !CanUseStaleHnswRead()
+            !HnswSearchPinnedLocally
         );
         YDB_LOG_ENSURE(!forceSnapshot || Request.IsolationLevel != NKqpProto::ISOLATION_LEVEL_READ_COMMITTED_RW);
 
@@ -815,8 +827,7 @@ private:
         size_t sourceScanPartitionsCount = 0;
 
         if (!graphRestored) {
-            const bool mayRunTasksLocally = !HasExternalSources && !HasOlapTable && !HasDatashardSourceScan;
-            sourceScanPartitionsCount = TasksGraph.BuildAllTasks({}, ResourcesSnapshot, Stats.get(), BuildPlacementParams(mayRunTasksLocally));
+            sourceScanPartitionsCount = TasksGraph.BuildAllTasks({}, ResourcesSnapshot, Stats.get(), BuildPlacementParams(CanRunTasksLocally()));
         }
 
         TIssue validateIssue;
@@ -901,6 +912,7 @@ private:
 
         ComputeTasks = std::move(computeTasks);
 
+        HnswSearchPinnedLocally = TryPinSnapshotlessHnswSearch();
         TasksGraph.GetMeta().UseFollowers = GetUseFollowers();
 
         // TODO: use coroutines here.
@@ -1250,7 +1262,7 @@ private:
         LWTRACK(KqpDataExecuterStartTasksAndTxs, ResponseEv->Orbit, TxId, ComputeTasks.size());
 
         TasksGraph.GetMeta().SinglePartitionOptAllowed = !HasOlapTable && !TasksGraph.GetMeta().UnknownAffectedShardCount && !HasExternalSources;
-        TasksGraph.GetMeta().MayRunTasksLocally = !HasExternalSources && !HasOlapTable && !HasDatashardSourceScan;
+        TasksGraph.GetMeta().MayRunTasksLocally = CanRunTasksLocally();
 
         bool isSubmitSuccessful = BuildPlannerAndSubmitTasks();
         if (!isSubmitSuccessful) {
@@ -1652,6 +1664,7 @@ private:
     TInstant LastPrepareReply;
 
     bool HasPersistentChannels = false;
+    bool HnswSearchPinnedLocally = false;
 
     TVector<ui64> ComputeTasks;
 

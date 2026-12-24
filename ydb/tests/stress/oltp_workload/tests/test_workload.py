@@ -40,21 +40,35 @@ class TestYdbWorkload(StressFixture):
             "enable_json_index_auto_select": True,
         }
 
+    @pytest.fixture
+    def expression_columns_enabled(self):
+        return bool(int(yatest.common.get_param("stress_column_expressions", default="1")))
+
     @pytest.fixture(scope="function")
-    def setup_common(self):
-        yield from self.setup_cluster(
-            extra_feature_flags=self._feature_flags() | {
+    def setup_common(self, expression_columns_enabled):
+        flags = self._feature_flags()
+        table_service_config = {
+            "enable_hybrid_search": True,
+            "enable_index_stream_write": True,
+        }
+        if expression_columns_enabled:
+            flags.update({
                 "enable_default_from_expression": True,
                 "enable_generated_stored": True,
                 "enable_generated_virtual": True,
                 "enable_add_column_generated_virtual": True,
-            },
-            table_service_config={
-                "enable_hybrid_search": True,
-                "enable_index_stream_write": True,
-                "enable_compile_time_defaults": True,
-            },
+            })
+            table_service_config["enable_compile_time_defaults"] = True
+        yield from self.setup_cluster(
+            extra_feature_flags=flags,
+            table_service_config=table_service_config,
         )
+
+    @pytest.fixture
+    def setup_expression_columns(self, request, expression_columns_enabled):
+        if not expression_columns_enabled:
+            pytest.skip("Column expression stress is disabled by stress_column_expressions")
+        request.getfixturevalue("setup_common")
 
     @pytest.fixture(scope="function")
     def setup_tli(self):
@@ -69,13 +83,13 @@ class TestYdbWorkload(StressFixture):
             },
         )
 
-    def test(self, setup_common, idx_test_path):
+    def test(self, setup_common, idx_test_path, expression_columns_enabled):
         client = InstrumentedYdbClient(self.endpoint, self.database, True)
         client.wait_connection()
         try:
-            config = WorkloadConfig(idx_test_path=idx_test_path, enable_column_expressions=True)
+            config = WorkloadConfig(idx_test_path=idx_test_path, enable_column_expressions=expression_columns_enabled)
             with WorkloadRunner(client, 'oltp_workload', 120, secondary_index_config=config) as runner:
-                runner.run(disabled_workloads={"tli"}, include_expression_columns=True)
+                runner.run(disabled_workloads={"tli"}, include_expression_columns=expression_columns_enabled)
         finally:
             client.close()
 
@@ -96,12 +110,13 @@ class TestYdbWorkload(StressFixture):
             ),
         ],
     )
-    def test_expression_columns(self, setup_common, workloads):
+    def test_expression_columns(self, setup_expression_columns, workloads):
         client = InstrumentedYdbClient(self.endpoint, self.database, True)
         try:
             client.wait_connection()
-            with WorkloadRunner(client, "expression_columns", int(self.base_duration)) as runner:
+            with WorkloadRunner(client, "expression_columns", 0) as runner:
                 runner.run(enabled_workloads=workloads)
+                assert runner.completed_expression_tables() == dict.fromkeys(workloads, 1)
         finally:
             client.close()
 
@@ -142,8 +157,63 @@ class TestYdbWorkload(StressFixture):
         finally:
             client.close()
 
+    @staticmethod
+    def _check_index_expression_values(client, path):
+        table = f"`{path}`"
+        # idx_test uses keys below 100. Reserve a separate key for committed
+        # writes whose exact base and index values we can check.
+        sentinel = "1000ul"
+        returned = client.query(f"""
+            INSERT INTO {table} (id) VALUES ({sentinel})
+            RETURNING expression_default, stored_value;
+        """, is_ddl=False)[0].rows
+        assert len(returned) == 1
+        before = returned[0].expression_default
+        assert before in range(100, 200)
+        assert returned[0].stored_value == before * 2 + 1
+
+        def read(view="", predicate=""):
+            rows = client.query(f"""
+                SELECT expression_default, stored_value FROM {table} {view}
+                WHERE id = {sentinel} {predicate};
+            """, is_ddl=False)[0].rows
+            return [(row.expression_default, row.stored_value) for row in rows]
+
+        client.query(f"""
+            ALTER TABLE {table} ADD INDEX idx_stored_online GLOBAL SYNC
+            ON (stored_value) COVER (expression_default, a);
+        """, is_ddl=True)
+
+        first = len(FIXED_SCHEMAS["indexed_defaults"].indexes)
+        indexes = {
+            f"idx{first}": "expression_default",
+            f"idx{first + 1}": "stored_value",
+            "idx_stored_online": "stored_value",
+        }
+
+        def index_values(default):
+            return {"expression_default": default, "stored_value": default * 2 + 1}
+
+        actual = index_values(before)
+        assert read() == [(before, actual["stored_value"])]
+        for index, key in indexes.items():
+            assert read(f"VIEW {index}", f"AND {key} = {actual[key]}ul") == [(before, actual["stored_value"])]
+
+        after = 211
+        returned = client.query(f"""
+            UPDATE {table} SET expression_default = {after}ul WHERE id = {sentinel}
+            RETURNING expression_default, stored_value;
+        """, is_ddl=False)[0].rows
+        updated = index_values(after)
+        expected = [(after, updated["stored_value"])]
+        assert [(row.expression_default, row.stored_value) for row in returned] == expected
+        assert read() == expected
+        for index, key in indexes.items():
+            assert read(f"VIEW {index}", f"AND {key} = {actual[key]}ul") == []
+            assert read(f"VIEW {index}", f"AND {key} = {updated[key]}ul") == expected
+
     @pytest.mark.parametrize("disable_unique", [False, True], ids=["unique-enabled", "unique-disabled"])
-    def test_secondary_index_column_expressions(self, setup_common, idx_test_path, disable_unique):
+    def test_secondary_index_column_expressions(self, setup_expression_columns, idx_test_path, disable_unique):
         client = InstrumentedYdbClient(self.endpoint, self.database, True)
         try:
             client.wait_connection()
@@ -152,17 +222,23 @@ class TestYdbWorkload(StressFixture):
                 transactions_per_table=32,
                 enable_column_expressions=True,
                 disable_unique=disable_unique,
+                online_probability=1.0,
             )
             with WorkloadRunner(client, "idx_expressions", 0) as runner:
                 workload = WorkloadSecondaryIndex(client, runner.name, threading.Event(), config, seed=42)
-                for name, probability in (("test_online", 1.0), ("test_offline", 0.0)):
-                    config.online_probability = probability
-                    path = workload.run_for_table(name, idx_test_path, "indexed_defaults")
-                    assert client.describe(path) is None
+                online = workload.run_for_table("test_online", idx_test_path, "indexed_defaults")
+                assert client.describe(online) is None
+
+                config.online_probability = 0.0
+                offline = workload.run_for_table("test_offline", idx_test_path, "indexed_defaults", keep_table=True)
+                self._check_index_expression_values(client, offline)
+                workload.drop_remaining_tables()
+                assert client.describe(offline) is None
 
                 stats = workload.stats
                 assert stats["expression_default_tables"] == stats["generated_stored_tables"] == 2
                 assert stats["omitted_expression_default_cells"] > 0
+                assert stats["committed"] > 0
                 assert stats["committed"] + stats["key_conflicts"] == stats["attempts"] == 64
                 assert stats["built_indexes"] + stats["rejected_unique_builds"] == (1 if disable_unique else 2)
         finally:

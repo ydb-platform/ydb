@@ -62,6 +62,13 @@ class WorkloadRunner:
         deleted = self.client.remove_recursively(self.tables_prefix)
         print(f"Cleaning up {self.tables_prefix}... done, {deleted} tables deleted")
 
+    def completed_expression_tables(self):
+        return {
+            workload.name: workload.completed
+            for workload in self._workloads
+            if isinstance(workload, _WorkloadExpressionColumn)
+        }
+
     def run(
         self, enabled_workloads=None, disabled_workloads=None, *, stop_requested=None, include_expression_columns=False
     ):
@@ -122,48 +129,71 @@ class WorkloadRunner:
 
 def _exercise_expression_defaults(client, table, add_column):
     table = f"`{table}`"
+    batch_size = 8
+    phase_size = 4 * batch_size
+    value_range = 1 << 60
 
     def read_rows(columns):
         return client.query(f"SELECT {columns} FROM {table} ORDER BY key;", is_ddl=False)[0].rows
 
-    altered_column = "" if add_column else "altered_value Uint64,"
+    altered_column = "" if add_column else f"altered_value Uint64 DEFAULT (RandomNumber(2) % {value_range}ul),"
     client.query(f"""
         CREATE TABLE {table} (
             key Int32 NOT NULL,
-            created_value Uint64 DEFAULT (RandomNumber(1) % 100ul + 100ul),
+            created_value Uint64 DEFAULT (RandomNumber(1) % {value_range}ul),
             {altered_column}
             PRIMARY KEY (key)
         ) WITH (PARTITION_AT_KEYS = (16, 48));
     """, is_ddl=True)
 
-    def insert_batch(start, stop):
-        values = ", ".join(f"({key})" for key in range(start, stop))
-        client.query(f"INSERT INTO {table} (key) VALUES {values};", is_ddl=False)
+    values = ", ".join(f"($start + {offset})" for offset in range(batch_size))
+    insert = f"DECLARE $start AS Int32; INSERT INTO {table} (key) VALUES {values};"
 
-    insert_batch(0, 32)
-    original_rows = read_rows("key, created_value")
-    assert [row.key for row in original_rows] == list(range(32))
-    assert all(100 <= row.created_value < 200 for row in original_rows)
+    def insert_batches(start, stop):
+        for key in range(start, stop, batch_size):
+            client.query(insert, is_ddl=False, parameters={"$start": ydb.TypedValue(key, ydb.PrimitiveType.Int32)})
 
-    expression = "(RandomNumber(2) % 100ul + 200ul)"
+    def check_defaults(rows, column, minimum):
+        values = [row[column] for row in rows]
+        draws = values[::batch_size]
+        assert all(draw in range(minimum, minimum + value_range) for draw in draws), (column, draws)
+        # A constant dependency shares one draw within a statement. Across
+        # four executions a frozen 60-bit default is distinguishable from fresh draws.
+        assert values == [draw for draw in draws for _ in range(batch_size)], (column, values)
+        assert len(set(draws)) > 1, (column, draws)
+
+    insert_batches(0, phase_size)
+    columns = "key, created_value, altered_value"
+    original_rows = read_rows("key, created_value" if add_column else columns)
+    assert [row.key for row in original_rows] == list(range(phase_size))
+    check_defaults(original_rows, "created_value", 0)
+    if not add_column:
+        check_defaults(original_rows, "altered_value", 0)
+
+    expression = f"(RandomNumber(2) % {value_range}ul + {value_range}ul)"
     if add_column:
         client.query(f"ALTER TABLE {table} ADD COLUMN altered_value Uint64 DEFAULT {expression};", is_ddl=True)
     else:
         client.query(f"ALTER TABLE {table} ALTER COLUMN altered_value SET DEFAULT {expression};", is_ddl=True)
 
-    insert_batch(32, 64)
+    end = 2 * phase_size
+    insert_batches(phase_size, end)
     client.query(f"""
         INSERT INTO {table} (key, created_value, altered_value)
-        VALUES (64, 10ul, 20ul), (65, NULL, NULL);
+        VALUES ({end}, 10ul, 20ul), ({end + 1}, NULL, NULL);
     """, is_ddl=False)
-    rows = read_rows("key, created_value, altered_value")
-    assert [row.key for row in rows] == list(range(66))
-    assert [row.created_value for row in rows[:32]] == [row.created_value for row in original_rows]
-    assert all(100 <= row.created_value < 200 for row in rows[32:64])
-    if not add_column:
-        assert all(row.altered_value is None for row in rows[:32])
-    assert all(200 <= row.altered_value < 300 for row in rows[0 if add_column else 32:64])
-    assert [(row.created_value, row.altered_value) for row in rows[64:]] == [(10, 20), (None, None)]
+    rows = read_rows(columns)
+    assert [row.key for row in rows] == list(range(end + 2))
+    existing = rows[:phase_size]
+    new = rows[phase_size:end]
+    assert [row.created_value for row in existing] == [row.created_value for row in original_rows]
+    if add_column:
+        assert all(row.altered_value in range(value_range, 2 * value_range) for row in existing)
+    else:
+        assert [row.altered_value for row in existing] == [row.altered_value for row in original_rows]
+    check_defaults(new, "created_value", 0)
+    check_defaults(new, "altered_value", value_range)
+    assert [(row.created_value, row.altered_value) for row in rows[end:]] == [(10, 20), (None, None)]
 
 
 class _WorkloadExpressionColumn(WorkloadBase):

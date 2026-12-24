@@ -251,7 +251,7 @@ class WorkloadSecondaryIndex(WorkloadBase):
             # Metrics must not mask the original process failure.
             logger.exception("Cannot collect idx_test failure metrics for %s", path)
 
-    def run_for_table(self, table_name, binary, fixed_schema=None):
+    def run_for_table(self, table_name, binary, fixed_schema=None, *, keep_table=False):
         if self.is_stop_requested():
             return
         schema_seed, dml_seed = self.table_seeds(table_name)
@@ -307,7 +307,7 @@ class WorkloadSecondaryIndex(WorkloadBase):
                 self._record_report(path, table, dml_seed, json.loads(report.read_text()))
                 # On failure or shutdown the owner cleans up after all workers join.
                 # A slow or failing DROP must not delay propagation of a checker error.
-                if not self.is_stop_requested():
+                if not keep_table and not self.is_stop_requested():
                     self.client.drop_table(path)
                     with self._stats_lock:
                         self._pending_drops.remove(path)

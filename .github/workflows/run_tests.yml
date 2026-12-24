@@ -286,8 +286,8 @@ jobs:
             echo "threads_count=$TEST_THREADS" >> $GITHUB_ENV
             echo "timeout=1200" >> $GITHUB_ENV
           elif [[ "${{ inputs.build_preset }}" == "release-asan" ]]; then
-            # PR-check asan used 64 threads; 43 is that count reduced by 1/3.
-            echo "threads_count=43" >> $GITHUB_ENV
+            # PR-check asan used 64 threads; 32 is 50% of that count.
+            echo "threads_count=32" >> $GITHUB_ENV
             echo "timeout=1200" >> $GITHUB_ENV
           elif [[ "${{ inputs.build_preset }}" == "release-msan" ]]; then
             echo "threads_count=$(awk "BEGIN {x=$TEST_THREADS * 0.35; printf \"%.0f\", (x < 1 ? 1 : x)}")" >> $GITHUB_ENV

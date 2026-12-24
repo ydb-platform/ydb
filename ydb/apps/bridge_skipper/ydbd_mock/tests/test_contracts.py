@@ -129,6 +129,7 @@ class WireContractsTest(unittest.IsolatedAsyncioTestCase):
     async def test_rejoin_exact_empty_name(self):
         c = await self.make()
         await self.update(c, {"": model.PUB_DISCONNECTED})
+        self.assertEqual((await self.states(c))[""], model.PUB_DISCONNECTED)
         await self.update(c, {"": model.PUB_NOT_SYNCHRONIZED})
 
         async def synchronized():

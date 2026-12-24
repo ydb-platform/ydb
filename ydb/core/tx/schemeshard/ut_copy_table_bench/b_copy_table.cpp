@@ -53,7 +53,6 @@ struct TCopyTableBenchFixture : public benchmark::Fixture {
     TTableInfo::TPtr DstTable;
     THashMap<TShardIdx, TTabletId> ShardToTabletMap;
     NKikimrSchemeOp::TTableDescription EmptyChildren;
-    NKikimrSchemeOp::TTableDescription EmptyPatch;
     TVector<TPathId> EmptyStreams;
     NKikimrTxDataShard::TCreateCdcStreamNotice EmptyCdcNotice;
     NKikimrSubDomains::TProcessingParams ProcessingParams;
@@ -97,7 +96,6 @@ struct TCopyTableBenchFixture : public benchmark::Fixture {
             .DstPath = "/Root/dst",
             .DstName = "dst",
             .DstChildrenTemplate = EmptyChildren,
-            .DstDescriptionPatch = EmptyPatch,
             .DstIsAsyncIndexImpl = false,
             .UseIncrementalBackup = false,
             .StreamsToDrop = EmptyStreams,

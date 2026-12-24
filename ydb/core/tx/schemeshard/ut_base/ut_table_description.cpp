@@ -23,34 +23,6 @@ TTableInfo::TPtr MakeTable() {
 
 Y_UNIT_TEST_SUITE(TTableDescriptionFill) {
 
-    Y_UNIT_TEST(ProjectTierFamilies) {
-        // Empty config: no-op.
-        NKikimrSchemeOp::TPartitionConfig empty;
-        ProjectTierFamilies(empty);
-        UNIT_ASSERT_VALUES_EQUAL(empty.TiersSize(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(empty.ColumnFamiliesSize(), 0);
-
-        NKikimrSchemeOp::TPartitionConfig config;
-        config.AddColumnFamilies()->SetId(0); // pre-existing family
-        auto* tier0 = config.AddTiers();
-        tier0->MutableFamily()->SetId(7);
-        tier0->MutableFamily()->SetRoom(1);
-        tier0->MutableFamily()->SetName("archive");
-        config.AddTiers()->MutableFamily()->SetId(8);
-
-        ProjectTierFamilies(config);
-
-        // Tier families appended in order, names cleared, tier list gone,
-        // pre-existing families preserved.
-        UNIT_ASSERT_VALUES_EQUAL(config.TiersSize(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(config.ColumnFamiliesSize(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(config.GetColumnFamilies(0).GetId(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(config.GetColumnFamilies(1).GetId(), 7);
-        UNIT_ASSERT_VALUES_EQUAL(config.GetColumnFamilies(1).GetRoom(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(config.GetColumnFamilies(1).GetName(), "");
-        UNIT_ASSERT_VALUES_EQUAL(config.GetColumnFamilies(2).GetId(), 8);
-    }
-
     Y_UNIT_TEST(ApplyPartitionConfigStoragePatch) {
         NKikimrSchemeOp::TPartitionConfig config;
         config.AddColumnFamilies()->SetId(0);
@@ -77,33 +49,29 @@ Y_UNIT_TEST_SUITE(TTableDescriptionFill) {
     Y_UNIT_TEST(FillPartitionConfigFromCache) {
         auto table = MakeTable();
         auto* config = table->TableDescription.MutablePartitionConfig();
-        config->AddTiers()->MutableFamily()->SetId(7);
-        config->MutableTieringPolicy()->AddRules()->SetTierId(7);
-        // The patch collides with the projected tier family: it must win over
-        // the projection (patch is applied after it).
+        config->AddColumnFamilies()->SetId(0);
+        // The per-shard patch rewrites the family room and replaces the
+        // storage rooms wholesale.
         auto& shardPatch = table->PerShardPartitionConfig[TShardIdx(1, 0)];
-        shardPatch.AddColumnFamilies()->SetId(7);
+        shardPatch.AddColumnFamilies()->SetId(0);
         shardPatch.MutableColumnFamilies(0)->SetRoom(9);
         shardPatch.MutableStorageRooms()->Add()->SetRoomId(20);
 
         NKikimrSchemeOp::TPartitionConfig out;
         FillPartitionConfigFromCache(&out, *table, TShardIdx(1, 0));
 
-        // CopyFrom + projection + per-shard patch, in that order.
-        UNIT_ASSERT_VALUES_EQUAL(out.TiersSize(), 0);
+        // CopyFrom + per-shard patch, in that order.
         UNIT_ASSERT_VALUES_EQUAL(out.ColumnFamiliesSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(out.GetColumnFamilies(0).GetId(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(out.GetColumnFamilies(0).GetId(), 0);
         UNIT_ASSERT_VALUES_EQUAL(out.GetColumnFamilies(0).GetRoom(), 9);
-        UNIT_ASSERT_VALUES_EQUAL(out.GetTieringPolicy().GetRules(0).GetTierId(), 7);
         UNIT_ASSERT_VALUES_EQUAL(out.StorageRoomsSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(out.GetStorageRooms(0).GetRoomId(), 20);
 
-        // A shard without a patch: projection only, nothing patched.
+        // A shard without a patch: passthrough only, nothing patched.
         NKikimrSchemeOp::TPartitionConfig outNoPatch;
         FillPartitionConfigFromCache(&outNoPatch, *table, TShardIdx(1, 5));
-        UNIT_ASSERT_VALUES_EQUAL(outNoPatch.TiersSize(), 0);
         UNIT_ASSERT_VALUES_EQUAL(outNoPatch.ColumnFamiliesSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(outNoPatch.GetColumnFamilies(0).GetRoom(), 0);
+        UNIT_ASSERT(!outNoPatch.GetColumnFamilies(0).HasRoom());
         UNIT_ASSERT_VALUES_EQUAL(outNoPatch.StorageRoomsSize(), 0);
     }
 
@@ -111,18 +79,9 @@ Y_UNIT_TEST_SUITE(TTableDescriptionFill) {
         auto table = MakeTable();
         auto* cacheConfig = table->TableDescription.MutablePartitionConfig();
         cacheConfig->AddColumnFamilies()->SetId(0);
-        cacheConfig->AddTiers()->MutableFamily()->SetId(7);
-        cacheConfig->MutableTieringPolicy()->AddRules()->SetTierId(7);
         table->IsBackup = true;
         table->MutableReplicationConfig().SetMode(
             NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
-
-        NKikimrSchemeOp::TTableDescription patch;
-        patch.MutableLocalHnswIndex()->MutableIndexId()->SetLocalId(777);
-        // The build-wait fields set by FillHnswPostingTableDescription must
-        // flow through as well.
-        patch.SetHnswInitialBuildId(555);
-        patch.SetHnswInitialBuildDeadlineUs(999999);
 
         NKikimrSchemeOp::TTableDescription children;
         children.AddTableIndexes()->SetName("idx");
@@ -138,7 +97,6 @@ Y_UNIT_TEST_SUITE(TTableDescriptionFill) {
                 .RangeEnd = TString(1, '\x02'),
                 .RangeBeginInclusive = true,
                 .RangeEndInclusive = false,
-                .DescriptionPatch = &patch,
                 .ChildrenTemplate = &children,
                 .Path = "/MyRoot/Table",
                 .Name = "Table",
@@ -158,21 +116,12 @@ Y_UNIT_TEST_SUITE(TTableDescriptionFill) {
         UNIT_ASSERT_VALUES_EQUAL(descr.GetPartitionRangeEnd(), TString(1, '\x02'));
         UNIT_ASSERT(descr.GetPartitionRangeBeginIsInclusive());
         UNIT_ASSERT(!descr.GetPartitionRangeEndIsInclusive());
-        // Tier projection ran inside the pipeline.
-        UNIT_ASSERT_VALUES_EQUAL(descr.GetPartitionConfig().TiersSize(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(descr.GetPartitionConfig().ColumnFamiliesSize(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(descr.GetPartitionConfig().GetColumnFamilies(1).GetId(), 7);
-        UNIT_ASSERT_VALUES_EQUAL(descr.GetPartitionConfig().GetTieringPolicy().GetRules(0).GetTierId(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(descr.GetPartitionConfig().ColumnFamiliesSize(), 1);
         // Table flags.
         UNIT_ASSERT(descr.GetIsBackup());
         UNIT_ASSERT_VALUES_EQUAL(
             descr.GetReplicationConfig().GetMode(),
             NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
-        // HNSW identity patch: LocalHnswIndex applied, build transients cleared.
-        UNIT_ASSERT(descr.HasLocalHnswIndex());
-        UNIT_ASSERT_VALUES_EQUAL(descr.GetLocalHnswIndex().GetIndexId().GetLocalId(), 777);
-        UNIT_ASSERT_VALUES_EQUAL(descr.GetHnswInitialBuildId(), 555);
-        UNIT_ASSERT_VALUES_EQUAL(descr.GetHnswInitialBuildDeadlineUs(), 999999);
         // Children merged from the template: all three kinds.
         UNIT_ASSERT_VALUES_EQUAL(descr.TableIndexesSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(descr.GetTableIndexes(0).GetName(), "idx");
@@ -213,35 +162,6 @@ Y_UNIT_TEST_SUITE(TTableDescriptionFill) {
         UNIT_ASSERT((int)descr.GetIncrementalBackupConfig().GetMode()
             == (int)NKikimrSchemeOp::TTableIncrementalBackupConfig::RESTORE_MODE_INCREMENTAL_BACKUP);
         UNIT_ASSERT(!descr.HasReplicationConfig());
-    }
-
-    Y_UNIT_TEST(FillTableDescriptionForShardIdxHnswClearsStaleCache) {
-        auto table = MakeTable();
-        // A stale build id left in the description cache.
-        table->TableDescription.SetHnswInitialBuildId(42);
-
-        NKikimrSchemeOp::TTableDescription emptyPatch;
-
-        NKikimrSchemeOp::TTableDescription descr;
-        FillTableDescriptionForShardIdx(
-            {
-                .TableInfo = *table,
-                .ShardIdx = TShardIdx(1, 0),
-                .RangeBegin = TString(1, '\x01'),
-                .RangeEnd = TString(1, '\x02'),
-                .RangeBeginInclusive = true,
-                .RangeEndInclusive = false,
-                .DescriptionPatch = &emptyPatch, // present but empty
-                .Path = "/MyRoot/Table",
-                .Name = "Table",
-                .PathId = TPathId(1, 10),
-            },
-            &descr
-        );
-
-        // The patch being empty still clears the stale build transients.
-        UNIT_ASSERT(!descr.HasLocalHnswIndex());
-        UNIT_ASSERT(!descr.HasHnswInitialBuildId());
     }
 
     Y_UNIT_TEST(FillTableDescriptionForShardIdxCacheReuse) {
@@ -311,8 +231,7 @@ Y_UNIT_TEST_SUITE(TTableDescriptionFill) {
         UNIT_ASSERT_VALUES_EQUAL(descr.GetPartitionConfig().ColumnFamiliesSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(descr.GetPartitionConfig().GetColumnFamilies(0).GetId(), 3);
         UNIT_ASSERT_VALUES_EQUAL(descr.GetPartitionConfig().GetColumnFamilies(0).GetRoom(), 9);
-        // No enrichments requested: none applied.
-        UNIT_ASSERT(!descr.HasLocalHnswIndex());
+        // No children template: none applied.
         UNIT_ASSERT_VALUES_EQUAL(descr.TableIndexesSize(), 0);
     }
 

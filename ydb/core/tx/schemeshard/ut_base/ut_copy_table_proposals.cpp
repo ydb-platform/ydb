@@ -32,7 +32,6 @@ struct TTestInputs {
     TTableInfo::TPtr DstTable;
     THashMap<TShardIdx, TTabletId> ShardToTabletMap;
     NKikimrSchemeOp::TTableDescription EmptyChildren;
-    NKikimrSchemeOp::TTableDescription EmptyPatch;
     TVector<TPathId> StreamsToDrop;
     NKikimrTxDataShard::TCreateCdcStreamNotice CreateCdcNotice;
     NKikimrSubDomains::TProcessingParams ProcessingParams;
@@ -62,7 +61,6 @@ struct TTestInputs {
             .DstPath = "/Root/dst",
             .DstName = "dst",
             .DstChildrenTemplate = EmptyChildren,
-            .DstDescriptionPatch = EmptyPatch,
             .DstIsAsyncIndexImpl = false,
             .UseIncrementalBackup = useIncrementalBackup,
             .StreamsToDrop = StreamsToDrop,
@@ -157,7 +155,7 @@ TVector<TRefProposal> RefBuildProposals(const NCopyTable::TShardProposalInputs& 
             NCopyTable::FillTableDescription(
                 in.DstTable, i, in.DstSchemaVersion,
                 in.DstPath, in.DstName, in.TargetPathId, createTable,
-                &in.DstDescriptionPatch, &in.DstChildrenTemplate
+                &in.DstChildrenTemplate
             );
             // The impl-table copy's tx must tell the datashard its role.
             if (in.DstIsAsyncIndexImpl) {
@@ -564,84 +562,6 @@ Y_UNIT_TEST_SUITE(TCopyTableProposalsEquivalence) {
         }
     }
 
-    Y_UNIT_TEST(HnswPostingTable) {
-        // A copied HNSW posting table must carry the destination index's graph
-        // identity, not the source's.
-        auto in = MakeTestInputs(4, false);
-        auto* hnsw = in.EmptyPatch.MutableLocalHnswIndex();
-        hnsw->MutableIndexId()->SetOwnerId(5);
-        hnsw->MutableIndexId()->SetLocalId(777);
-        hnsw->SetSchemaVersion(3);
-        auto inputs = in.MakeInputs();
-        auto actual = NCopyTable::BuildConfigurePartsProposals(inputs);
-        auto expected = RefBuildProposals(inputs);
-        AssertProposalsEquivalent(actual, expected);
-
-        // Absolute check: the dst CreateTable carries exactly the dst index id.
-        for (size_t p = 0; p < 4; ++p) {
-            NKikimrTxDataShard::TEvProposeTransaction rec;
-            UNIT_ASSERT(rec.ParseFromString(ChainFragments(actual[2 * p])));
-            NKikimrTxDataShard::TFlatSchemeTransaction body;
-            UNIT_ASSERT(body.ParseFromString(rec.GetTxBody()));
-            const auto& createTable = body.GetCreateTable();
-            UNIT_ASSERT_C(
-                createTable.HasLocalHnswIndex(),
-                "copied posting table must carry LocalHnswIndex"
-            );
-            UNIT_ASSERT_VALUES_EQUAL(
-                createTable.GetLocalHnswIndex().GetIndexId().GetOwnerId(), 5
-            );
-            UNIT_ASSERT_VALUES_EQUAL(
-                createTable.GetLocalHnswIndex().GetIndexId().GetLocalId(), 777
-            );
-            UNIT_ASSERT_VALUES_EQUAL(
-                createTable.GetLocalHnswIndex().GetSchemaVersion(), 3
-            );
-            UNIT_ASSERT_C(
-                !createTable.HasHnswInitialBuildId(),
-                "build-transient fields must be cleared"
-            );
-        }
-    }
-
-    Y_UNIT_TEST(TierProjection) {
-        // The dst partition config carries the tier model as-is; the builders
-        // must project the tiers into datashard-visible column families (the
-        // member FillTableDescriptionForShardIdx does the same), otherwise the
-        // datashard rejects the proposal: the policy references a family id
-        // that only the projection creates.
-        auto in = MakeTestInputs(4, false);
-        auto* config = in.DstTable->TableDescription.MutablePartitionConfig();
-        auto* tier = config->AddTiers();
-        auto* family = tier->MutableFamily();
-        family->SetId(7);
-        family->SetRoom(1);
-        family->SetName("archive");
-        config->MutableTieringPolicy()->AddRules()->SetTierId(7);
-        auto inputs = in.MakeInputs();
-        auto actual = NCopyTable::BuildConfigurePartsProposals(inputs);
-        auto expected = RefBuildProposals(inputs);
-        AssertProposalsEquivalent(actual, expected);
-
-        // Absolute check: the dst CreateTable partition config has the tier's
-        // family projected in and no tier list left.
-        for (size_t p = 0; p < 4; ++p) {
-            NKikimrTxDataShard::TEvProposeTransaction rec;
-            UNIT_ASSERT(rec.ParseFromString(ChainFragments(actual[2 * p])));
-            NKikimrTxDataShard::TFlatSchemeTransaction body;
-            UNIT_ASSERT(body.ParseFromString(rec.GetTxBody()));
-            const auto& partitionConfig = body.GetCreateTable().GetPartitionConfig();
-            UNIT_ASSERT_VALUES_EQUAL(partitionConfig.TiersSize(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(partitionConfig.ColumnFamiliesSize(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(partitionConfig.GetColumnFamilies(0).GetId(), 7);
-            UNIT_ASSERT_VALUES_EQUAL(partitionConfig.GetColumnFamilies(0).GetRoom(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(partitionConfig.GetColumnFamilies(0).GetName(), "");
-            UNIT_ASSERT_VALUES_EQUAL(
-                partitionConfig.GetTieringPolicy().GetRules(0).GetTierId(), 7
-            );
-        }
-    }
-
     Y_UNIT_TEST(WireCarriesSourceFields) {
         // Field-completeness checklist: every field of the cached destination
         // description must survive into the wire CreateTable, unless the
@@ -689,10 +609,6 @@ Y_UNIT_TEST_SUITE(TCopyTableProposalsEquivalence) {
             "PartitionRangeEnd",
             "PartitionRangeBeginIsInclusive",
             "PartitionRangeEndIsInclusive",
-            // HNSW identity comes from the dst DescriptionPatch
-            "LocalHnswIndex",
-            "HnswInitialBuildId",
-            "HnswInitialBuildDeadlineUs",
         };
 
         const auto* d = desc.GetDescriptor();

@@ -11,11 +11,6 @@
 // here — keep this pipeline in sync with them, not the other way around.
 namespace NKikimr::NSchemeShard {
 
-// Projects the tier-model `tiers` entries of a partition config into
-// datashard-visible column families (tier names belong to SchemeShard's
-// namespace) and clears the tier list.
-void ProjectTierFamilies(NKikimrSchemeOp::TPartitionConfig& config);
-
 // Rewrites column family rooms per the per-shard patch; storage rooms are
 // replaced wholesale.
 void ApplyPartitionConfigStoragePatch(
@@ -24,7 +19,7 @@ void ApplyPartitionConfigStoragePatch(
 );
 
 // Fills a standalone partition config from the table's description cache:
-// CopyFrom + ProjectTierFamilies + per-shard patch. Used by the staged
+// CopyFrom + per-shard patch. Used by the staged
 // proposal delta, which ships the config separately from the description.
 void FillPartitionConfigFromCache(
     NKikimrSchemeOp::TPartitionConfig* config,
@@ -32,7 +27,7 @@ void FillPartitionConfigFromCache(
     TShardIdx shardIdx
 );
 
-// Optional SS-derived enrichments; nullptr = skip.
+// Optional enrichments; nullptr = skip.
 struct TFillDescriptionParams {
     TTableInfo& TableInfo;             // description cache, PerShardPartitionConfig, backup/restore/replication flags
 
@@ -43,9 +38,6 @@ struct TFillDescriptionParams {
     bool RangeBeginInclusive = false;
     bool RangeEndInclusive = false;
 
-    // Destination-specific fields (e.g. the HNSW posting-table identity
-    // computed by FillHnswPostingTableDescription against the live context).
-    const NKikimrSchemeOp::TTableDescription* DescriptionPatch = nullptr;
     // Child index/cdc/sequence descriptions to merge (the member's rich
     // description section).
     const NKikimrSchemeOp::TTableDescription* ChildrenTemplate = nullptr;
@@ -57,7 +49,7 @@ struct TFillDescriptionParams {
 };
 
 // Fills tableDescr from the table's description cache plus the per-partition
-// and destination-specific fields. Does not set the schema version — callers
+// fields and the children template. Does not set the schema version — callers
 // do.
 void FillTableDescriptionForShardIdx(
     TFillDescriptionParams params,

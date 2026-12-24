@@ -8398,74 +8398,6 @@ void TSchemeShard::FillSeqNo(NKikimrTxColumnShard::TSchemaTxBody& tx, TMessageSe
     tx.MutableSeqNo()->SetRound(seqNo.Round);
 }
 
-// The owning index is the source of truth for posting-table settings and the
-// embedding column. Use the assigned table column id, including during creation.
-void FillHnswPostingTableDescription(
-    const TSchemeShard& ss, TPathId tableId, bool pendingIndex,
-    NKikimrSchemeOp::TTableDescription* tableDescr
-) {
-    const auto& path = ss.PathsById.at(tableId);
-    if (path->Name != NTableIndex::NKMeans::PostingTable) {
-        return;
-    }
-    const auto indexIt = ss.Indexes.find(path->ParentPathId);
-    if (indexIt == ss.Indexes.end()) {
-        return;
-    }
-    // This metadata is derived from the owning index. In particular, a copied
-    // posting table must not retain a graph identity from the source table.
-    tableDescr->ClearLocalHnswIndex();
-    tableDescr->ClearHnswInitialBuildId();
-    tableDescr->ClearHnswInitialBuildDeadlineUs();
-    const auto index = pendingIndex && indexIt->second->AlterData
-        ? indexIt->second->AlterData : indexIt->second;
-    if (index->Type != NKikimrSchemeOp::EIndexTypeGlobalHnsw || index->IndexKeys.empty()) {
-        return;
-    }
-    const auto* hnsw = std::get_if<NKikimrSchemeOp::THnswIndexDescription>(
-        &index->SpecializedIndexDescription);
-    if (!hnsw) {
-        return;
-    }
-    const auto& table = ss.Tables.at(tableId);
-    for (const auto& [columnId, column] : table->Columns) {
-        if (column.Name != index->IndexKeys.back() || column.IsDropped()) {
-            continue;
-        }
-        auto* description = tableDescr->MutableLocalHnswIndex();
-        path->ParentPathId.ToProto(description->MutableIndexId());
-        description->SetSchemaVersion(index->AlterVersion);
-        *description->MutableHnswIndexDescription() = *hnsw;
-        description->MutableHnswIndexDescription()->SetEmbeddingColumnId(columnId);
-        break;
-    }
-
-    if (!tableDescr->HasLocalHnswIndex() || !AppData()->FeatureFlags.GetEnableHnswIndex()
-            || hnsw->GetSettings().settings().vector_type() != Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT) {
-        return;
-    }
-    const auto& indexPath = ss.PathsById.at(path->ParentPathId);
-    for (const auto& [buildId, build] : ss.IndexBuilds) {
-        if (build->IndexType != NKikimrSchemeOp::EIndexTypeGlobalHnsw
-                || build->State != TIndexBuildInfo::EState::Applying
-                || !build->HnswWaitStartedAt || build->TablePathId != indexPath->ParentPathId) {
-            continue;
-        }
-        const bool replaced = build->SubState == TIndexBuildInfo::ESubState::RebuildReplacing
-            && build->ApplyTxDone && build->IndexName == indexPath->Name;
-        if (build->GetBuildIndexName() != indexPath->Name && !replaced) {
-            continue;
-        }
-        const auto timeout = TDuration::Seconds(AppData()->SchemeShardConfig.GetHnswIndexBuildWaitTimeoutSeconds());
-        const auto deadline = build->HnswWaitStartedAt + timeout;
-        if (timeout && AppData()->TimeProvider->Now() < deadline) {
-            tableDescr->SetHnswInitialBuildId(ui64(buildId));
-            tableDescr->SetHnswInitialBuildDeadlineUs(deadline.MicroSeconds());
-        }
-        break;
-    }
-}
-
 TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, TMessageSeqNo seqNo) const {
     Y_VERIFY_S(Tables.contains(pathId), "Unknown table " << pathId);
     Y_VERIFY_S(PathsById.contains(pathId), "Unknown path " << pathId);
@@ -8677,11 +8609,6 @@ void TSchemeShard::FillTableDescriptionForShardIdx(
     const TTableInfo::TPtr tinfo = Tables.at(tableId);
     TPathElement::TPtr pinfo = *PathsById.FindPtr(tableId);
 
-    // Destination-specific enrichments, computed against the live context and
-    // shipped to the shared fill pipeline as plain data.
-    NKikimrSchemeOp::TTableDescription descriptionPatch;
-    FillHnswPostingTableDescription(*this, tableId, newTable, &descriptionPatch);
-
     NKikimrSchemeOp::TTableDescription childrenTemplate;
     if (!AppData()->DisableRichTableDescriptionForTest) {
         FillChildrenDescriptionTemplate(tableId, pinfo, newTable, &childrenTemplate);
@@ -8701,7 +8628,6 @@ void TSchemeShard::FillTableDescriptionForShardIdx(
             .RangeEnd = std::move(rangeEnd),
             .RangeBeginInclusive = rangeBeginInclusive,
             .RangeEndInclusive = rangeEndInclusive,
-            .DescriptionPatch = &descriptionPatch,
             .ChildrenTemplate = &childrenTemplate,
             .Path = std::move(path),
             .Name = pinfo->Name,

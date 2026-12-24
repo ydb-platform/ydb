@@ -67,10 +67,6 @@ struct TShardProposalInputs {
     // Pre-resolved child index/cdc/sequence descriptions to merge into the dst
     // CreateTable (empty when the table has no children).
     const NKikimrSchemeOp::TTableDescription& DstChildrenTemplate;
-    // Dst-specific description fields derived from the destination context
-    // (HNSW posting-table identity, via FillHnswPostingTableDescription): the
-    // builder clears the build-transient fields and applies LocalHnswIndex.
-    const NKikimrSchemeOp::TTableDescription& DstDescriptionPatch;
     // The dst table is the impl table of an async index
     // (IsAsyncIndexImplTable): its datashards must receive `AsyncIndexInfo`
     // to apply the collected index calls.
@@ -89,7 +85,6 @@ void FillTableDescription(
     TTableInfo& tableInfo, ui32 partitionIdx, ui64 schemaVersion,
     const TString& path, const TString& name, TPathId pathId,
     NKikimrSchemeOp::TTableDescription* tableDescr,
-    const NKikimrSchemeOp::TTableDescription* descriptionPatch = nullptr,
     const NKikimrSchemeOp::TTableDescription* childrenTemplate = nullptr
 );
 

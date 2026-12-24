@@ -106,14 +106,6 @@ struct TIndexBuildInfo;
 struct TSetColumnConstraintOperationInfo;
 struct TIndexBuildShardStatus;
 
-// Dst-specific description enrichment for posting tables of KMeans/HNSW
-// indexes: clears the build-transient fields and derives `LocalHnswIndex`
-// from the owning (destination) index. No-op for other tables.
-void FillHnswPostingTableDescription(
-    const TSchemeShard& ss, TPathId tableId, bool pendingIndex,
-    NKikimrSchemeOp::TTableDescription* tableDescr
-);
-
 class TSchemeShard
     : public TActor<TSchemeShard>
     , public NTabletFlatExecutor::TTabletExecutedFlat

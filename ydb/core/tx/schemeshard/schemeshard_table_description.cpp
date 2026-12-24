@@ -5,17 +5,6 @@
 
 namespace NKikimr::NSchemeShard {
 
-void ProjectTierFamilies(NKikimrSchemeOp::TPartitionConfig& config) {
-    for (const auto& tier : config.GetTiers()) {
-        auto* family = config.AddColumnFamilies();
-        family->CopyFrom(tier.GetFamily());
-        // Tier names belong to SchemeShard's tier namespace, not to the
-        // namespace of column families exposed in the DataShard schema.
-        family->ClearName();
-    }
-    config.ClearTiers();
-}
-
 void ApplyPartitionConfigStoragePatch(
     NKikimrSchemeOp::TPartitionConfig& config,
     const NKikimrSchemeOp::TPartitionConfig& patch
@@ -48,7 +37,6 @@ void FillPartitionConfigFromCache(
     TShardIdx shardIdx
 ) {
     config->CopyFrom(tableInfo.TableDescription.GetPartitionConfig());
-    ProjectTierFamilies(*config);
     if (const auto* patch = tableInfo.PerShardPartitionConfig.FindPtr(shardIdx)) {
         ApplyPartitionConfigStoragePatch(*config, *patch);
     }
@@ -70,29 +58,6 @@ void FillTableDescriptionForShardIdx(
         tableInfo.TableDescription.SetPath(params.Path);
     }
     tableDescr->CopyFrom(tableInfo.TableDescription);
-    if (tableDescr->HasPartitionConfig()) {
-        ProjectTierFamilies(*tableDescr->MutablePartitionConfig());
-    }
-
-    if (params.DescriptionPatch) {
-        // Destination-specific enrichment (HNSW posting-table identity): a
-        // copied posting table must not retain the source graph. The patch is
-        // the post-FillHnswPostingTableDescription state: take all three
-        // fields from it (LocalHnswIndex plus, during an active index build
-        // wait, the build id and deadline).
-        tableDescr->ClearLocalHnswIndex();
-        tableDescr->ClearHnswInitialBuildId();
-        tableDescr->ClearHnswInitialBuildDeadlineUs();
-        if (params.DescriptionPatch->HasLocalHnswIndex()) {
-            tableDescr->MutableLocalHnswIndex()->CopyFrom(params.DescriptionPatch->GetLocalHnswIndex());
-        }
-        if (params.DescriptionPatch->HasHnswInitialBuildId()) {
-            tableDescr->SetHnswInitialBuildId(params.DescriptionPatch->GetHnswInitialBuildId());
-        }
-        if (params.DescriptionPatch->HasHnswInitialBuildDeadlineUs()) {
-            tableDescr->SetHnswInitialBuildDeadlineUs(params.DescriptionPatch->GetHnswInitialBuildDeadlineUs());
-        }
-    }
 
     if (params.RangeBegin.empty()) {
         // First partition starts with <NULL, NULL, ..., NULL> key

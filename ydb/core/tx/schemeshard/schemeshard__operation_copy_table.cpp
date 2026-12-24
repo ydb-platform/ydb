@@ -28,7 +28,6 @@ void FillTableDescription(
     TTableInfo& tableInfo, ui32 partitionIdx, ui64 schemaVersion,
     const TString& path, const TString& name, TPathId pathId,
     NKikimrSchemeOp::TTableDescription* tableDescr,
-    const NKikimrSchemeOp::TTableDescription* descriptionPatch,
     const NKikimrSchemeOp::TTableDescription* childrenTemplate
 ) {
     TString rangeBegin = (partitionIdx != 0)
@@ -45,7 +44,6 @@ void FillTableDescription(
             .RangeEnd = std::move(rangeEnd),
             .RangeBeginInclusive = true,
             .RangeEndInclusive = false,
-            .DescriptionPatch = descriptionPatch,
             .ChildrenTemplate = childrenTemplate,
             .Path = path,
             .Name = name,
@@ -108,11 +106,11 @@ TString BuildDstBodyCommon(const TShardProposalInputs& in) {
     auto* createTable = t.MutableCreateTable();
     // Partition 0's full description minus the delta fields; PartitionConfig is
     // emitted by the delta only (a duplicated message field merges on parse).
-    // The dst-specific enrichments (HNSW identity, children) are applied by the
-    // shared pipeline from the inputs.
+    // The dst-specific enrichments (children) are applied by the shared
+    // pipeline from the inputs.
     FillTableDescription(
         in.DstTable, 0, in.DstSchemaVersion, in.DstPath, in.DstName, in.TargetPathId, createTable,
-        &in.DstDescriptionPatch, &in.DstChildrenTemplate
+        &in.DstChildrenTemplate
     );
     createTable->ClearPartitionConfig();
     createTable->ClearPartitionRangeBegin();
@@ -388,13 +386,6 @@ public:
         const TString dstPathString = context.SS->PathToString(dstPath.Base());
         const TString dstName = dstPath.Base()->Name;
 
-        // Dst-specific description enrichment: for posting tables of
-        // KMeans/HNSW indexes, LocalHnswIndex is derived from the destination
-        // parent index (a copied posting table must not retain the source
-        // graph identity).
-        NKikimrSchemeOp::TTableDescription dstDescriptionPatch;
-        FillHnswPostingTableDescription(*context.SS, txState->TargetPathId, true, &dstDescriptionPatch);
-
         auto shardToTablet = [&context](TShardIdx idx) -> TTabletId {
             return context.SS->ShardInfos[idx].TabletID;
         };
@@ -440,7 +431,6 @@ public:
             .DstPath = dstPathString,
             .DstName = dstName,
             .DstChildrenTemplate = childrenTemplate,
-            .DstDescriptionPatch = dstDescriptionPatch,
             .DstIsAsyncIndexImpl = dstIsAsyncIndexImpl,
             .UseIncrementalBackup = useIncrementalBackup,
             .StreamsToDrop = streamsToDrop,

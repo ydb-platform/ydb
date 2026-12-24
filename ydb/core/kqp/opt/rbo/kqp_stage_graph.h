@@ -404,9 +404,9 @@ public:
     // No cycle/connectivity scan is performed here; use debug checks at boundaries.
     TStageEdge& Connect(const TStage& producer, const TStage& consumer, TIntrusivePtr<TConnection> connection);
 
-    // Absorb a dedicated read stage into its Map consumer. Success invalidates
+    // Absorb a dedicated column read stage into its Map consumer. Success invalidates
     // the edge and its producer. All other stage and edge IDs and addresses survive.
-    bool TryFuseMapRead(const TStageEdge& edge);
+    bool TryFuseColumnRead(const TStageEdge& edge);
 
     // Return all stages with producers before consumers, including disconnected
     // components. Deterministic for a fixed insertion order; does not reorder

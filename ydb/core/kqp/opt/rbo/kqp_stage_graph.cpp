@@ -284,12 +284,12 @@ TStageEdge& TStageGraph::Connect(const TStage& producer, const TStage& consumer,
     return result;
 }
 
-bool TStageGraph::TryFuseMapRead(const TStageEdge& edge) {
+bool TStageGraph::TryFuseColumnRead(const TStageEdge& edge) {
     Y_ENSURE(&GetEdge(edge.Id()) == &edge, "Edge belongs to another graph");
     const auto& source = edge.Producer();
     auto& consumer = MutableStage(edge.Consumer());
-    if (!IsConnection<TMapConnection>(edge.Connection()) || !source.IsSource() || consumer.IsSource() || consumer.IsSink()
-        || !Incoming_.at(source.Id()).empty() || Outgoing_.at(source.Id()).size() != 1) {
+    if (!IsConnection<TMapConnection>(edge.Connection()) || source.StorageType() != NYql::EStorageType::ColumnStorage
+        || consumer.IsSource() || consumer.IsSink() || !Incoming_.at(source.Id()).empty() || Outgoing_.at(source.Id()).size() != 1) {
         return false;
     }
     auto& inputs = Incoming_.at(consumer.Id());
@@ -299,7 +299,6 @@ bool TStageGraph::TryFuseMapRead(const TStageEdge& edge) {
     }
 
     consumer.StorageType_ = source.StorageType_;
-    consumer.SingleKeyRead_ = source.SingleKeyRead_;
     consumer.FusedRead_ = true;
 
     const auto sourceId = source.Id();

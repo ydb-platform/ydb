@@ -2,18 +2,19 @@
 
 namespace NKikimr::NKqp {
 
-bool TFuseMapReadRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
-    return input->Kind == EOperator::Source;
+bool TFuseColumnReadRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
+    return input->Kind == EOperator::Source &&
+        CastOperator<TOpRead>(input)->GetTableStorageType() == NYql::EStorageType::ColumnStorage;
 }
 
-bool TFuseMapReadRule::MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext&, TPlanProps& props) {
+bool TFuseColumnReadRule::MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext&, TPlanProps& props) {
     if (!QuickMatch(input) || input->Parents.size() != 1) {
         return false;
     }
 
     const auto [consumer, index] = input->Parents.front();
     const auto* edge = props.GetStageInputEdge(*consumer, index);
-    if (!edge || !props.StageGraph.TryFuseMapRead(*edge)) {
+    if (!edge || !props.StageGraph.TryFuseColumnRead(*edge)) {
         return false;
     }
 

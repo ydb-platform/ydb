@@ -1113,7 +1113,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         const auto edgeId = edge->Id();
         const auto readStage = *read->Props.StageId;
 
-        TFuseMapReadRule rule;
+        TFuseColumnReadRule rule;
         UNIT_ASSERT(rule.MatchAndApply(aggregate->GetInput(), f.RboCtx, props));
         UNIT_ASSERT(!rule.MatchAndApply(aggregate->GetInput(), f.RboCtx, props));
         UNIT_ASSERT(read->Props.StageId == aggregate->Props.StageId);
@@ -2924,7 +2924,7 @@ PRAGMA ydb.OptimizerHints = '
         )");
     }
 
-    Y_UNIT_TEST(FuseMapReadWithRowBroadcastJoin) {
+    Y_UNIT_TEST(KeepMapReadForRowBroadcastJoin) {
         TKikimrSettings settings;
         auto& config = *settings.AppConfig.MutableTableServiceConfig();
         config.SetEnableNewRBO(true);
@@ -2938,12 +2938,13 @@ PRAGMA ydb.OptimizerHints = '
         for (const auto& tx : prepared->GetPhysicalQuery().GetTransactions()) {
             for (const auto& stage : tx.GetStages()) {
                 for (const auto& input : stage.GetInputs()) {
-                    UNIT_ASSERT(!input.HasMap());
                     if (input.HasBroadcast()) {
                         ++broadcasts;
-                        UNIT_ASSERT_VALUES_EQUAL(stage.SourcesSize(), 1);
-                        UNIT_ASSERT_VALUES_EQUAL(stage.GetSources(0).GetInputIndex(), 0);
-                        UNIT_ASSERT_VALUES_EQUAL(input.GetInputIndex(), 1);
+                        UNIT_ASSERT_VALUES_EQUAL(stage.SourcesSize(), 0);
+                        UNIT_ASSERT_VALUES_EQUAL(stage.InputsSize(), 2);
+                        const auto& probe = stage.GetInputs(0);
+                        UNIT_ASSERT(probe.HasMap());
+                        UNIT_ASSERT_VALUES_EQUAL(tx.GetStages(probe.GetStageIndex()).SourcesSize(), 1);
                     }
                 }
             }

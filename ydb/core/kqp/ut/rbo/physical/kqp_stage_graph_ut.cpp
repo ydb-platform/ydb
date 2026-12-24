@@ -71,8 +71,8 @@ Y_UNIT_TEST_SUITE(KqpStageGraph) {
         const auto& shuffle = graph.Connect(other, join, MakeIntrusive<TShuffleConnection>(TOrderedIUs<>{}, 0));
         const auto& map = graph.Connect(scan, join, MakeIntrusive<TMapConnection>(0));
         const auto& output = graph.Connect(join, result, MakeIntrusive<TUnionAllConnection>(0));
-        UNIT_ASSERT(!graph.TryFuseMapRead(shuffle));
-        UNIT_ASSERT(graph.TryFuseMapRead(map));
+        UNIT_ASSERT(!graph.TryFuseColumnRead(shuffle));
+        UNIT_ASSERT(graph.TryFuseColumnRead(map));
         UNIT_ASSERT(graph.IsConnected());
         UNIT_ASSERT(!graph.ContainsCycles());
         UNIT_ASSERT_VALUES_EQUAL(graph.TopologicalOrder().size(), 3);
@@ -94,9 +94,9 @@ Y_UNIT_TEST_SUITE(KqpStageGraph) {
         const auto& left = graph.Connect(first, join, MakeIntrusive<TMapConnection>(0));
         const auto& right = graph.Connect(second, join, MakeIntrusive<TMapConnection>(0));
         const auto& shared = graph.Connect(first, sibling, MakeIntrusive<TMapConnection>(1));
-        UNIT_ASSERT(!graph.TryFuseMapRead(shared));
-        UNIT_ASSERT(!graph.TryFuseMapRead(left));
-        UNIT_ASSERT(!graph.TryFuseMapRead(right));
+        UNIT_ASSERT(!graph.TryFuseColumnRead(shared));
+        UNIT_ASSERT(!graph.TryFuseColumnRead(left));
+        UNIT_ASSERT(!graph.TryFuseColumnRead(right));
         UNIT_ASSERT_VALUES_EQUAL(graph.Edges().size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(graph.Stages().size(), 4);
     }

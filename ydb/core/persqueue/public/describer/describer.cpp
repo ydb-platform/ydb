@@ -139,6 +139,14 @@ public:
                             {"logPrefix", LOG_PREFIX},
                             {"realPath", realPath});
 
+                        if (!entry.ListNodeEntry || entry.ListNodeEntry->Children.size() != 1) {
+                            Result[originalPath] = TTopicInfo{
+                                .Status = EStatus::NOT_FOUND,
+                                .CdcStream = true
+                            };
+                            break;
+                        }
+
                         CDCPaths[TStringBuilder() << realPath << "/streamImpl"] = {
                             .OriginalPath = originalPath,
                             .CdcStreamName = entry.Self->Info.GetName()

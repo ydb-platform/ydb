@@ -64,6 +64,7 @@ public:
         ShardsIds.insert(shardId);
         auto& shardInfo = ShardsInfo[shardId];
         shardInfo.IsOlap = isOlap;
+        shardInfo.IsDataShard = !isOlap;
         HasOlapTableShard |= isOlap;
 
         const auto [stringsIter, _] = TablePathes.insert(path);
@@ -216,6 +217,7 @@ public:
             auto [toIt, inserted] = ShardsInfo.try_emplace(toShardId);
             auto& to = toIt->second;
             to.IsOlap = from.IsOlap;
+            to.IsDataShard = from.IsDataShard;
             // A merge may transfer several removed shards onto the same target:
             // merge the flags instead of overwriting, or an earlier shard's
             // flag (e.g. READ, used to build SendingShards in StartPrepare)
@@ -354,8 +356,7 @@ public:
     }
 
     void Reattached(ui64 shardId) override {
-        auto& shardInfo = ShardsInfo.at(shardId);
-        shardInfo.Reattaching = false;
+        GetReattachState(shardId).ReattachInfo.Reattaching = false;
     }
 
     void SetRestarting(ui64 shardId) override {
@@ -363,12 +364,25 @@ public:
         shardInfo.Restarting = true;
     }
 
-    bool ShouldReattach(ui64 shardId, TInstant now) override {
+    bool ShouldReattach(ui64 shardId, TInstant now, bool notDelivered) override {
         auto& shardInfo = ShardsInfo.at(shardId);
-        if (!std::exchange(shardInfo.Restarting, false) && !shardInfo.Reattaching) {
+        auto& state = shardInfo.ReattachState;
+        const bool restarted = std::exchange(shardInfo.Restarting, false);
+        // ColumnShard has no attach handler. A topic tablet can resend a completion
+        // the writer already received.
+        if (!shardInfo.IsDataShard) {
             return false;
         }
-        return ::NKikimr::NKqp::ShouldReattach(now, shardInfo.ReattachState.ReattachInfo);;
+        // A failed attach does not rule out delivery of the original write.
+        if (notDelivered && !restarted && !state.ReattachInfo.Reattaching) {
+            return false;
+        }
+        if (!::NKikimr::NKqp::ShouldReattach(now, state.ReattachInfo)) {
+            return false;
+        }
+        // Ignore the previous pipe's reply even during the retry delay.
+        ++state.Cookie;
+        return true;
     }
 
     TReattachState& GetReattachState(ui64 shardId) override {
@@ -772,10 +786,10 @@ private:
         THashMap<TKqpLock::TKey, TLockInfo> Locks;
 
         bool IsOlap = false;
+        bool IsDataShard = false;
         THashSet<TStringBuf> Pathes;
 
         bool Restarting = false;
-        bool Reattaching = false;
         TReattachState ReattachState;
 
         // All QuerySpanIds of queries that wrote to this shard in insertion order.

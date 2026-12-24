@@ -136,14 +136,10 @@ class CompatibilityReadinessMixin:
 
     @staticmethod
     def _is_path_already_exists(error):
-        if isinstance(error, ydb.issues.AlreadyExists):
-            return True
         message = str(error)
-        return "path exist" in message and "creating right now" not in message
-
-    @staticmethod
-    def _is_path_creating(error):
-        return "creating right now" in str(error)
+        if "creating right now" in message:
+            return False
+        return isinstance(error, ydb.issues.AlreadyExists) or "path exist" in message
 
     def _drop_readiness_table(self, table_name, settings, *, best_effort=False):
         # CREATE can outlive the client timeout; retry DROP to avoid leftover paths.
@@ -194,47 +190,42 @@ class CompatibilityReadinessMixin:
         deadline = start_time + timeout
         last_exception = None
         attempt = 0
+        # Give each restart its own path, but keep retrying it while CREATE is in
+        # flight. A timed-out request can still finish on the server.
         table_name = self._new_readiness_table_name()
-        abandoned = []
-        try:
-            while True:
-                remaining = deadline - time.time()
-                if remaining <= 0:
-                    break
-                attempt += 1
-                query = """
-                CREATE TABLE `%s` (
-                    id Int64 NOT NULL,
-                    PRIMARY KEY (id)
-                ) """ % table_name
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            attempt += 1
+            query = """
+            CREATE TABLE `%s` (
+                id Int64 NOT NULL,
+                PRIMARY KEY (id)
+            ) """ % table_name
+            try:
+                logger.info("Readiness check attempt %d on %s", attempt, table_name)
                 try:
-                    logger.info("Readiness check attempt %d on %s", attempt, table_name)
-                    try:
-                        self._execute_scheme_query(query, settings)
-                    except Exception as e:
-                        if not self._is_path_already_exists(e):
-                            raise
-                        logger.info("Readiness table %s already exists", table_name)
-                    if probe_data:
-                        self._probe_data_plane(table_name, settings)
-                    self._drop_readiness_table(table_name, settings)
-                    return
+                    self._execute_scheme_query(query, settings)
                 except Exception as e:
-                    last_exception = e
-                    logger.warning(
-                        "Readiness check attempt %d failed after %.1fs: %r",
-                        attempt,
-                        time.time() - start_time,
-                        e,
-                    )
-                    if self._is_path_creating(e):
-                        abandoned.append(table_name)
-                        table_name = self._new_readiness_table_name()
-                    time.sleep(min(interval, max(0.0, deadline - time.time())))
-        finally:
-            for name in abandoned:
-                self._drop_readiness_table(name, settings, best_effort=True)
+                    if not self._is_path_already_exists(e):
+                        raise
+                    logger.info("Readiness table %s already exists", table_name)
+                if probe_data:
+                    self._probe_data_plane(table_name, settings)
+                self._drop_readiness_table(table_name, settings)
+                return
+            except Exception as e:
+                last_exception = e
+                logger.warning(
+                    "Readiness check attempt %d failed after %.1fs: %r",
+                    attempt,
+                    time.time() - start_time,
+                    e,
+                )
+                time.sleep(min(interval, max(0.0, deadline - time.time())))
 
+        self._drop_readiness_table(table_name, settings, best_effort=True)
         raise last_exception or RuntimeError("readiness check timed out")
 
 

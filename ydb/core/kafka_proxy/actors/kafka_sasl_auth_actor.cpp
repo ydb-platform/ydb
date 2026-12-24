@@ -24,10 +24,10 @@ constexpr char AuditLogKafkaLoginComponent[] = "kafka-login";
 
 void AuditLogLogin(const NRawSocket::TNetworkConfig::TSocketAddressType& address, const TString& database,
     const TString& username, const Ydb::StatusIds_StatusCode status, const TString& reason,
-    const TString& errorDetails, const TString& sanitizedToken, bool isAdmin = false, const TString& userSID = {})
+    const TString& errorDetails, const TString& sanitizedToken, const TString& userSID, bool isAdmin = false)
 {
     NAudit::LogLoginOperationResult(AuditLogKafkaLoginComponent, address->ToString(), database, username,
-        status, reason, errorDetails, sanitizedToken, isAdmin, userSID);
+        status, reason, errorDetails, sanitizedToken, userSID, isAdmin);
 }
 
 const TDuration TKafkaSaslAuthActor::Timeout = TDuration::MilliSeconds(60000);
@@ -109,7 +109,7 @@ void TKafkaSaslAuthActor::HandleFirstLoginResponse(NSasl::TEvSasl::TEvSaslScramF
 }
 
 void TKafkaSaslAuthActor::HandleLoginResult(const NYql::TIssue& issue, const std::string& reason, const std::string& token,
-    const std::string& sanitizedToken, bool isAdmin, const TString& userSID, const NActors::TActorContext& ctx)
+    const std::string& sanitizedToken, const TString& userSID, bool isAdmin, const NActors::TActorContext& ctx)
 {
     Ydb::StatusIds_StatusCode status;
     TString errorMessage;
@@ -120,7 +120,7 @@ void TKafkaSaslAuthActor::HandleLoginResult(const NYql::TIssue& issue, const std
 
         // LOGIN records ticket issuance. The connection is authorized separately.
         AuditLogLogin(Address, AuthDatabasePath, ClientAuthData.UserName, Ydb::StatusIds::SUCCESS, /* reason */ "",
-            /* errorDetails */ "", TString(sanitizedToken), isAdmin, userSID);
+            /* errorDetails */ "", TString(sanitizedToken), userSID, isAdmin);
         SendTicketParserRequest();
         return;
     }
@@ -171,7 +171,7 @@ void TKafkaSaslAuthActor::HandleLoginResult(const NYql::TIssue& issue, const std
 
     if (ClientAuthData.UserName) {
         AuditLogLogin(Address, AuthDatabasePath, ClientAuthData.UserName, status, errorMessage, errorDetails,
-            /* sanitizedToken */ "");
+            /* sanitizedToken */ {}, /* userSID */ {});
     }
 
     if (errorMessage.empty()) {
@@ -184,13 +184,13 @@ void TKafkaSaslAuthActor::HandleLoginResult(const NYql::TIssue& issue, const std
 void TKafkaSaslAuthActor::HandleLoginResult(TEvSasl::TEvSaslPlainLoginResponse::TPtr& ev, const NActors::TActorContext& ctx) {
     auto& loginResult = *ev->Get();
     HandleLoginResult(loginResult.Issue, "", loginResult.Token, loginResult.SanitizedToken,
-        loginResult.IsAdmin, loginResult.UserSID, ctx);
+        loginResult.UserSID, loginResult.IsAdmin, ctx);
 }
 
 void TKafkaSaslAuthActor::HandleLoginResult(TEvSasl::TEvSaslPlainLdapLoginResponse::TPtr& ev, const NActors::TActorContext& ctx) {
     auto& loginResult = *ev->Get();
     HandleLoginResult(loginResult.Issue, loginResult.Reason, loginResult.Token, loginResult.SanitizedToken,
-        loginResult.IsAdmin, loginResult.UserSID, ctx);
+        loginResult.UserSID, loginResult.IsAdmin, ctx);
 }
 
 void TKafkaSaslAuthActor::HandleLoginResult(TEvSasl::TEvSaslScramFinalServerResponse::TPtr& ev, const NActors::TActorContext& ctx) {
@@ -200,7 +200,7 @@ void TKafkaSaslAuthActor::HandleLoginResult(TEvSasl::TEvSaslScramFinalServerResp
     ScramAuthActor = TActorId();
 
     HandleLoginResult(loginResult.Issue, "", loginResult.Token, loginResult.SanitizedToken,
-        loginResult.IsAdmin, ClientAuthData.UserName, ctx);
+        ClientAuthData.UserName, loginResult.IsAdmin, ctx);
 }
 
 void TKafkaSaslAuthActor::Handle(NKikimr::TEvTicketParser::TEvAuthorizeTicketResult::TPtr& ev, const NActors::TActorContext& ctx) {

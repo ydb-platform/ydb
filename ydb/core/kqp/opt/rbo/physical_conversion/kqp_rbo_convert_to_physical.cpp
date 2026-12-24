@@ -301,7 +301,8 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
                 auto& join = CastOperator<TOpJoin>(*op);
                 Y_ENSURE(join.Props.UseBlockHashJoin.has_value(), "Physical join implementation has not been selected");
 
-                auto leftInput = makeStageInput(*op);
+                auto leftInput = join.GetLeftInput()->Props.StageId == opStageId
+                    ? currentStageBody.AsNarrow(ctx) : makeStageInput(*op);
                 if (IsMaterializedPort(*join.GetLeftInput())) {
                     auto& port = CastOperator<TOpReplicate>(*join.GetLeftInput());
                     if (!port.IsPrimary()) {

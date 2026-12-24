@@ -172,27 +172,40 @@ Y_UNIT_TEST_SUITE(KqpNewYqlOptimizerPragma) {
         }
     }
 
-    Y_UNIT_TEST(NativeTableBindingsReusePlan) {
+    Y_UNIT_TEST_TWIN(TableBindingsReusePlan, Native) {
         TCapturedLog logs(true);
-        auto settings = Settings(true, 0, logs);
+        auto settings = Settings(Native, 0, logs);
         settings.FeatureFlags.SetEnableFdwTempTableCache(true);
-        settings.AppConfig.MutableTableServiceConfig()->SetCompileQueryCacheSize(10);
+        auto& config = *settings.AppConfig.MutableTableServiceConfig();
+        config.SetCompileQueryCacheSize(10);
+        config.MutableTableBindingsLimits()->SetMaxBytes(128);
+        config.MutableTableBindingsLimits()->SetMaxEntries(1);
         TKikimrRunner kikimr(settings);
         CreateTables(kikimr);
         auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
-        auto select = [&](const TString& path, bool hit) {
-            const auto start = logs.Snapshot().size();
-            const auto result = session.ExecuteQuery(BindTables({path}) + "SELECT id FROM " + BoundTable(0),
+        auto select = [&](const TVector<TString>& paths) {
+            return session.ExecuteQuery(BindTables(paths) + "SELECT id FROM " + BoundTable(0),
                 NQuery::TTxControl::BeginTx().CommitTx(),
                 NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic).TraceId("native-binding")).GetValueSync();
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetStats()->GetCompilation()->IsFromCache(), hit);
-            if (!hit) {
-                CheckNative(logs, start, "native-binding", true);
-            }
         };
-        select("/Root/a", false);
-        select("/Root/b", true);
+        const auto start = logs.Snapshot().size();
+        const auto cold = select({"/Root/a"});
+        UNIT_ASSERT_C(cold.IsSuccess(), cold.GetIssues().ToString());
+        UNIT_ASSERT(!cold.GetStats()->GetCompilation()->IsFromCache());
+        if (Native) {
+            CheckNative(logs, start, "native-binding", true);
+        }
+        const auto hit = select({"/Root/b"});
+        UNIT_ASSERT_C(hit.IsSuccess(), hit.GetIssues().ToString());
+        UNIT_ASSERT(hit.GetStats()->GetCompilation()->IsFromCache());
+
+        // Same physical table and warm plan. The byte limit applies before path normalization.
+        const auto oversized = select({"/Root/" + TString(128, '/') + "b"});
+        UNIT_ASSERT(!oversized.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(oversized.GetIssues().ToString(), "exceed 128 bytes");
+        const auto extra = select({"/Root/a", "/Root/b"});
+        UNIT_ASSERT(!extra.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(extra.GetIssues().ToString(), "entry limit of 1");
     }
 
     Y_UNIT_TEST_TWIN(TableBindingsSurviveLateFallback, Native) {

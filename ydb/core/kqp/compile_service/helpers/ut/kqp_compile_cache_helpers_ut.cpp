@@ -12,6 +12,15 @@ namespace NKikimr {
 namespace NKqp {
 
 Y_UNIT_TEST_SUITE(KqpCompileServiceHelpers) {
+    Y_UNIT_TEST(TableBindingsLimitsInvalidateCache) {
+        NKikimrConfig::TTableServiceConfig config;
+        config.MutableTableBindingsLimits()->SetMaxBytes(1024);
+        UNIT_ASSERT(ShouldInvalidateCompileCache({}, config));
+        auto updated = config;
+        updated.MutableTableBindingsLimits()->SetMaxEntries(8);
+        UNIT_ASSERT(ShouldInvalidateCompileCache(config, updated));
+    }
+
     Y_UNIT_TEST(CompilerOptimizationsInvalidateCache) {
         NKikimrConfig::TTableServiceConfig disabled;
         UNIT_ASSERT(!disabled.GetEnableCompilerOptimizations());

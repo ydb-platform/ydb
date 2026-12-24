@@ -63,6 +63,8 @@
 #include <library/cpp/random_provider/random_provider.h>
 #include <library/cpp/time_provider/time_provider.h>
 
+#include <util/generic/algorithm.h>
+
 #include <utility>
 
 namespace NKikimr::NKqp {
@@ -525,8 +527,11 @@ public:
         if (tables.HasTableArguments()) {
             auto& query = *QueryCtx->PreparingQuery;
             const auto& bindings = *tables.GetBindings();
-            const TTableParameters parameters(query.GetPhysicalQuery(), bindings);
-            if (const auto& planner = QueryCtx->GenericPlanner) {
+            const TTableParameters parameters(*query.MutablePhysicalQuery(), bindings);
+            // Warnings can refer to this binding's physical path or SQL position.
+            if (const auto& planner = QueryCtx->GenericPlanner; planner && !AnyOf(prepareResult.Issues(), [](const auto& issue) {
+                return issue.GetSeverity() == NYql::TSeverityIds::S_WARNING;
+            })) {
                 planner->Capture(query, tables, parameters, prepareResult.AllowCache, prepareResult.CommandTagName);
             }
             YQL_ENSURE(parameters.Bind(*query.MutablePhysicalQuery(), bindings, tables.GetTableArguments()),

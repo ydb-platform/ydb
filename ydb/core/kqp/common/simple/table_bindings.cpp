@@ -18,13 +18,13 @@ bool IsNameChar(char c) {
 
 } // namespace
 
-TTableBindings::TPtr TTableBindings::Parse(TStringBuf json, TString& error) {
+TTableBindings::TPtr TTableBindings::Parse(TStringBuf json, TString& error, const TLimits& limits) {
     const auto fail = [&error](TStringBuf message) -> TPtr {
         error = TStringBuilder() << "table bindings " << message;
         return {};
     };
-    if (json.size() > MaxBytes) {
-        return fail(TStringBuilder() << "exceed " << MaxBytes << " bytes");
+    if (json.size() > limits.GetMaxBytes()) {
+        return fail(TStringBuilder() << "exceed " << limits.GetMaxBytes() << " bytes");
     }
     NJson::TJsonValue root;
     if (!NJson::ReadJsonTree(json, &root, /*throwOnError=*/false) || !root.IsMap()) {
@@ -46,8 +46,8 @@ TTableBindings::TPtr TTableBindings::Parse(TStringBuf json, TString& error) {
     if (entries.empty()) {
         return fail("must not be empty");
     }
-    if (entries.size() > MaxEntries) {
-        return fail(TStringBuilder() << "exceed " << MaxEntries << " entries");
+    if (entries.size() > limits.GetMaxEntries()) {
+        return fail(TStringBuilder() << "exceed the entry limit of " << limits.GetMaxEntries());
     }
     auto result = std::make_shared<TTableBindings>();
     for (const auto& [logical, value] : entries) {

@@ -7,7 +7,6 @@
 
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
-#include <util/memory/blob.h>
 #include <util/system/spinlock.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPILE_SERVICE
@@ -27,21 +26,16 @@ struct TQueryCacheEntryV2 {
     TString ReplayMessage;
     TInstant LastReplayTime = TInstant::Zero();
     ui64 BodyBytes = 0;
-    // The index borrows this UID. Its storage survives moves and in-place Record replacement.
-    TBlob Uid = {};
 
     ui64 Size() const { return BodyBytes + ReplayMessage.size(); }
     ui64 PreCboGraphBytes() const { return Record.GetPreCboEntry() ? BodyBytes : 0; }
 };
 
-using TQueryCacheKey = std::variant<TStringBuf, TGenericPlanKey>;
-using TCacheEntry = std::variant<TQueryCacheEntryV2, TGenericPlanPtr>;
-
 class TKqpQueryCacheV2 final
     : public TKqpQueryCache
-    , private TKqpCache<TKqpQueryCacheV2, TQueryCacheKey, TCacheEntry>
+    , private TKqpCache<TKqpQueryCacheV2, TString, TQueryCacheEntryV2>
 {
-    using TBase = TKqpCache<TKqpQueryCacheV2, TQueryCacheKey, TCacheEntry>;
+    using TBase = TKqpCache<TKqpQueryCacheV2, TString, TQueryCacheEntryV2>;
     using TEvicted = TBase::TEvicted;
     using TDropped = TBase::TDropped;
     friend TBase;
@@ -55,7 +49,6 @@ public:
     {}
 
     bool SupportsPreCboCache() const override { return Enabled; }
-    bool SupportsGenericPlans() const override { return Enabled; }
     bool CountsAccesses() const override { return true; }
 
     TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write) override {
@@ -79,7 +72,7 @@ public:
             const auto* previous = entry.Record.GetPreCboEntry();
             return write.PreCboGraph && previous && previous->PreCboGraph == write.PreCboGraph && previous->Info->Query == *result->Query;
         };
-        auto* entry = FindQueryLocked(result->Uid, [&](const TQueryCacheEntryV2& entry) {
+        auto* entry = FindEntryLocked(result->Uid, [&](const TQueryCacheEntryV2& entry) {
             return matchesSource(entry) && (write.Deliveries.RefreshTtl || !sameGraph(entry));
         }, now, dropped);
         if (write.ExpectedSource && (!entry || !matchesSource(*entry))) {
@@ -107,11 +100,9 @@ public:
                 fresh.ReplayMessage = entry->ReplayMessage;
                 fresh.LastReplayTime = entry->LastReplayTime;
             }
-            fresh.Uid = TBlob::Copy(result->Uid.data(), result->Uid.size());
-            const auto uid = fresh.Uid.AsStringBuf();
             // Drop hooks remove the old text mapping and return the bytes of all retired entries.
-            auto stored = InsertLocked(uid, std::move(fresh), now, dropped);
-            entry = &std::get<TQueryCacheEntryV2>(stored.Value);
+            auto stored = InsertLocked(result->Uid, std::move(fresh), now, dropped);
+            entry = &stored.Value;
             evicted = stored.Evicted;
             if (Enabled) {
                 if (pgModeChanged) {
@@ -145,51 +136,6 @@ public:
         return {.Record = entry->Record, .Inserted = inserted, .Evicted = evicted, .BudgetRejected = budgetRejected};
     }
 
-    bool PublishGenericPlan(const TGenericPlanPtr& plan) override {
-        if (!Enabled) {
-            return false;
-        }
-        const auto bytes = plan->ByteSize();
-        const auto now = Now();
-        TDropped dropped;
-        TGuard<TAdaptiveLock> guard(Lock);
-        const auto stored = InsertLocked(plan->Key, plan, now, dropped);
-        CacheBytes += bytes;
-        UpdateCounters();
-        return stored.Evicted != 0;
-    }
-
-    TGenericPlanFuture FindOrStartGenericPlanBuild(const TGenericPlanKey& key,
-        const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build) override
-    {
-        build.Finish({});
-        const auto now = Now();
-        TDropped dropped;
-        TGuard<TAdaptiveLock> guard(Lock);
-        TGenericPlanPtr hit;
-        FindEntryLocked(key, [&](const TCacheEntry& entry) {
-            const auto& plan = std::get<TGenericPlanPtr>(entry);
-            if (TGenericPlanTableStats::MayMatch(sizes, plan->Sizes)) {
-                hit = plan;
-            }
-            return bool(hit);
-        }, now, dropped);
-        if (hit) {
-            return NThreading::MakeFuture(std::move(hit));
-        }
-        return GenericBuilds.JoinOrStartLocked(key, sizes, build);
-    }
-
-    void EraseIfCurrent(const TGenericPlan& candidate) override {
-        const auto now = NowFor(false);
-        TDropped dropped;
-        TGuard<TAdaptiveLock> guard(Lock);
-        auto* entry = FindEntryLocked(candidate.Key, false, now, dropped);
-        if (entry && std::get<TGenericPlanPtr>(*entry).get() == &candidate) {
-            EraseLocked(candidate.Key, dropped);
-        }
-    }
-
     void CountSourceAccesses(const TString& uid, const TQueryCacheEntryToken& source, TPlanDeliveries deliveries) override {
         if (!deliveries.Count) {
             return;
@@ -197,7 +143,7 @@ public:
         const TInstant now = Now();
         TDropped dropped;
         TGuard<TAdaptiveLock> guard(Lock);
-        auto* entry = FindQueryLocked(uid, [&](const TQueryCacheEntryV2& entry) {
+        auto* entry = FindEntryLocked(uid, [&](const TQueryCacheEntryV2& entry) {
             return deliveries.RefreshTtl && entry.Record.MatchesSource(source);
         }, now, dropped);
         if (entry && entry->Record.MatchesSource(source)) {
@@ -218,7 +164,7 @@ public:
         TDropped dropped;
         TGuard<TAdaptiveLock> guard(Lock);
 
-        if (auto* entry = FindByUidImpl(uid, false, now, dropped)) {
+        if (auto* entry = FindEntryLocked(uid, false, now, dropped)) {
             CacheBytes = CacheBytes - entry->ReplayMessage.size() + replayMessage.size();
             if (Counters) {
                 *Counters->CompileQueryCacheBytes = CacheBytes;
@@ -233,7 +179,7 @@ public:
         TDropped dropped;
         TGuard<TAdaptiveLock> guard(Lock);
 
-        if (auto* entry = FindByUidImpl(uid, false, now, dropped)) {
+        if (auto* entry = FindEntryLocked(uid, false, now, dropped)) {
             if (entry->LastReplayTime + timeout < now) {
                 entry->LastReplayTime = now;
                 return entry->ReplayMessage;
@@ -289,7 +235,7 @@ public:
             if (auto plan = read.Record.GetPlan(); plan && countAccess) {
                 TDropped dropped;
                 TGuard<TAdaptiveLock> guard(Lock);
-                auto* entry = FindByUidImpl(plan->Uid, false, now, dropped);
+                auto* entry = FindEntryLocked(plan->Uid, false, now, dropped);
                 if (entry && entry->Record.GetPlan() == plan) {
                     ++entry->AccessCount;
                 }
@@ -334,15 +280,11 @@ public:
         TGuard<TAdaptiveLock> guard(Lock);
         TVector<TQueryCacheView::TEntry> out;
         out.reserve(SizeLocked());
-        ForEachLocked([&](const TQueryCacheKey&, const TCacheEntry& value, TInstant touchedAt) {
-            const auto* entry = std::get_if<TQueryCacheEntryV2>(&value);
-            if (!entry) {
-                return;
-            }
-            if (auto* source = entry->Record.GetPreCboEntry()) {
-                out.push_back({source->Info, touchedAt, entry->AccessCount});
+        ForEachLocked([&](const TString&, const TQueryCacheEntryV2& entry, TInstant touchedAt) {
+            if (auto* source = entry.Record.GetPreCboEntry()) {
+                out.push_back({source->Info, touchedAt, entry.AccessCount});
             } else {
-                out.push_back({entry->Record.GetPlan(), touchedAt, entry->AccessCount});
+                out.push_back({entry.Record.GetPlan(), touchedAt, entry.AccessCount});
             }
         });
         return out;
@@ -391,19 +333,14 @@ private:
     }
 
     void OnDropped(const TEvicted& evicted) {
-        if (const auto* plan = std::get_if<TGenericPlanPtr>(&evicted.Value)) {
-            CacheBytes -= (*plan)->ByteSize();
-            UpdateCounters();
-            return;
-        }
-        const auto& entry = std::get<TQueryCacheEntryV2>(evicted.Value);
+        const auto& entry = evicted.Value;
         SubtractEntry(entry);
         UpdateCounters();
 
         // Only if the text still maps to this uid: a late drop of a replaced entry must not take
         // the live mapping with it.
         auto it = QueryIndex.find(entry.Record.GetQuery());
-        if (it != QueryIndex.end() && it->second == std::get<TStringBuf>(evicted.Key)) {
+        if (it != QueryIndex.end() && it->second == evicted.Key) {
             QueryIndex.erase(it);
         }
     }
@@ -430,17 +367,9 @@ private:
         };
     }
 
-    template <typename TShouldPromote>
-    TQueryCacheEntryV2* FindQueryLocked(const TString& uid, TShouldPromote promote, TInstant now, TDropped& dropped) {
-        auto* entry = FindEntryLocked(uid, [&](const TCacheEntry& value) {
-            return promote(std::get<TQueryCacheEntryV2>(value));
-        }, now, dropped);
-        return entry ? &std::get<TQueryCacheEntryV2>(*entry) : nullptr;
-    }
-
     TQueryCacheEntryV2* FindByUidImpl(const TString& uid, bool promote, TInstant now, TDropped& dropped, std::optional<bool> mode = {}) {
         // A graph lookup only starts a compilation. Refresh its TTL on successful delivery.
-        auto* entry = FindQueryLocked(uid, [promote, mode](const TQueryCacheEntryV2& entry) {
+        auto* entry = FindEntryLocked(uid, [promote, mode](const TQueryCacheEntryV2& entry) {
             return promote && !entry.Record.GetPreCboEntry() && (!mode || entry.Record.GetQuery().DisablePgCompatibility() == *mode);
         }, now, dropped);
         return entry && (!mode || entry->Record.GetQuery().DisablePgCompatibility() == *mode) ? entry : nullptr;
@@ -498,7 +427,6 @@ private:
     size_t PreCboGraphs = 0;
     const bool Enabled;
     const TIntrusivePtr<TKqpCounters> Counters;
-    TGenericPlanBuildRegistry GenericBuilds{*this, Lock};
     // One UID for text lookup. Other prepared UIDs remain addressable directly.
     THashMap<TKqpQueryId, TString> QueryIndex;
 

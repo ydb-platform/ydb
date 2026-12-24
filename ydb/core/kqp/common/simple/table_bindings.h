@@ -1,5 +1,7 @@
 #pragma once
 
+#include <ydb/core/protos/table_service_config.pb.h>
+
 #include <util/generic/map.h>
 #include <util/generic/maybe.h>
 #include <util/generic/strbuf.h>
@@ -21,14 +23,13 @@ namespace NKikimr::NKqp {
 class TTableBindings {
 public:
     static constexpr TStringBuf Prefix = "__ydb_bind/";
-    static constexpr size_t MaxBytes = 16 * 1024;
-    static constexpr size_t MaxEntries = 256;
     static constexpr long long CurrentVersion = 1;
 
+    using TLimits = NKikimrConfig::TTableServiceConfig::TTableBindingsLimits;
     using TPtr = std::shared_ptr<const TTableBindings>;
 
     // Parses the JSON object. On failure returns nothing and describes the problem in `error`.
-    static TPtr Parse(TStringBuf json, TString& error);
+    static TPtr Parse(TStringBuf json, TString& error, const TLimits& limits = TLimits::default_instance());
 
     // Append the physical index suffix to the logical table name.
     static TMaybe<TString> IndexSlot(TStringBuf slot, TStringBuf tablePath, TStringBuf indexPath);

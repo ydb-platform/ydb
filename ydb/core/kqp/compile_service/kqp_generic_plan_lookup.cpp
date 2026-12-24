@@ -105,13 +105,14 @@ TGenericPlanKey MakeKey(const TGenericPlanSettings& settings, const TString& log
 
 // Loads the bound tables, looks the plan up by their schema, checks the fixed tables of the plan and
 // binds it. Any miss or mismatch compiles the query instead; a stale plan leaves the cache first.
-std::shared_ptr<TGenericPlanLookup> TGenericPlanLookup::TryCreate(std::shared_ptr<const TGenericPlanSettings> settings, TStringBuf sql) {
+std::shared_ptr<TGenericPlanLookup> TGenericPlanLookup::TryCreate(std::shared_ptr<const TGenericPlanSettings> settings, TStringBuf sql,
+        const TTableBindings::TLimits& limits) {
     const auto pragma = SplitTableBindings(sql);
     if (!pragma || pragma->Rest.size() + settings->QueryContext.size() > TGenericPlan::MaxBytes) {
         return {};
     }
     TString error;
-    auto bindings = TTableBindings::Parse(pragma->Value, error);
+    auto bindings = TTableBindings::Parse(pragma->Value, error, limits);
     if (!bindings) {
         return {}; // The regular SQL translator reports invalid bindings.
     }

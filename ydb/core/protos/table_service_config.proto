@@ -691,4 +691,11 @@ message TTableServiceConfig {
 
     // Let the legacy optimizer execute ANY inside block and scalar hash joins.
     optional bool EnableHashJoinAny = 165 [default = true, (InvalidateCompileCache) = true];
+
+    // Limits apply to the decoded JSON value of PRAGMA ydb.TableBindings.
+    message TTableBindingsLimits {
+        optional uint32 MaxBytes = 1 [default = 16384];
+        optional uint32 MaxEntries = 2 [default = 256];
+    }
+    optional TTableBindingsLimits TableBindingsLimits = 166 [(InvalidateCompileCache) = true];
 };

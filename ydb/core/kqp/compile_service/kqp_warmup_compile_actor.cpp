@@ -353,8 +353,8 @@ public:
     void Bootstrap() {
         Counters = MakeIntrusive<TKqpCounters>(AppData()->Counters, &TlsActivationContext->AsActorContext());
         const auto softDeadline = Config.SoftDeadline;
-        const auto hardDeadline = std::max(Config.HardDeadline, softDeadline);
-        MaxConcurrentCompilations = ResolveCompileConcurrency(Config.MaxConcurrentCompilations);
+        const auto hardDeadline = Config.GetEffectiveHardDeadline();
+        MaxConcurrentCompilations = ResolveWarmupConcurrency(Config.MaxConcurrentCompilations);
         HardDeadlineTimestamp = TActivationContext::Monotonic() + hardDeadline;
 
         YDB_LOG_INFO("Warmup actor started, self-orchestrating topology discovery",
@@ -362,7 +362,7 @@ public:
             {"database", Database},
             {"softDeadline", softDeadline},
             {"hardDeadline", hardDeadline},
-            {"hardDeadlineAdjusted", Config.HardDeadline < softDeadline},
+            {"hardDeadlineAdjusted", Config.HardDeadline != hardDeadline},
             {"originalHardDeadline", Config.HardDeadline},
             {"maxConcurrent", MaxConcurrentCompilations},
             {"maxConcurrentAdjusted", Config.MaxConcurrentCompilations == 0});
@@ -414,6 +414,9 @@ private:
     }
 
     STFUNC(StateWaitingTopology) {
+        if (ev->GetTypeRewrite() == NActors::TEvents::TEvPoison::EventType) {
+            return HandlePoison();
+        }
         const auto now = TActivationContext::Monotonic();
         if (now >= HardDeadlineTimestamp) {
             return HandleHardDeadline();
@@ -426,7 +429,6 @@ private:
             cFunc(TEvPrivate::EvCheckTopology, HandleCheckTopology);
             cFunc(TEvPrivate::EvHardDeadline, HandleHardDeadline);
             cFunc(TEvPrivate::EvSoftDeadline, HandleSoftDeadlineInTopology);
-            cFunc(NActors::TEvents::TEvPoison::EventType, HandlePoison);
         default:
             YDB_LOG_WARN("StateWaitingTopology: unexpected event",
                 {"logPrefix", LogPrefix()},

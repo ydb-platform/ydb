@@ -243,7 +243,6 @@ private:
         try {
             switch (ev->GetTypeRewrite()) {
                 HFunc(TEvKqp::TEvContinueProcess, HandleSplit);
-                hFunc(TEvKqp::TEvAbortExecution, HandleAbort);
                 cFunc(TEvents::TSystem::Wakeup, HandleTimeout);
             default:
                 UnexpectedEvent("SplitState", ev->GetTypeRewrite());

@@ -42,18 +42,22 @@ struct TEvStartWarmup : public NActors::TEventLocal<TEvStartWarmup, TKqpEvents::
 
 struct TKqpWarmupConfig {
     TDuration SoftDeadline = TDuration::Seconds(10);       // Armed after board sync and restarted once for fetch + compilation.
-    TDuration HardDeadline = TDuration::Seconds(20);       // Hard deadline: max time from actor start (must be >= SoftDeadline)
+    TDuration HardDeadline = TDuration::Seconds(20);       // Requested maximum time from actor startup.
     ui32 MaxConcurrentCompilations = 5;
     ui32 MaxQueriesToLoad = 1000;
     ui32 MaxNodesToRequest = 5;                              // Max nodes to query for warmup (0 = all nodes)
     ui64 MaxCompilationDurationMs = 0;                       // Override for fetch filter (0 = use SoftDeadline/2 heuristic) for testing purposes
+
+    // The warmup actor and all fallback timers must use the same duration.
+    TDuration GetEffectiveHardDeadline() const {
+        return std::max(HardDeadline, SoftDeadline);
+    }
 };
 
 inline TKqpWarmupConfig ImportWarmupConfigFromProto(const NKikimrConfig::TTableServiceConfig::TCompileCacheWarmupConfig& proto) {
     TKqpWarmupConfig config;
     config.SoftDeadline = TDuration::Seconds(proto.GetSoftDeadlineSeconds());
-    // Use the same hard limit for the actor and all fallback timers that open the node to clients.
-    config.HardDeadline = std::max(config.SoftDeadline, TDuration::Seconds(proto.GetHardDeadlineSeconds()));
+    config.HardDeadline = TDuration::Seconds(proto.GetHardDeadlineSeconds());
     config.MaxConcurrentCompilations = proto.GetMaxConcurrentCompilations();
     config.MaxQueriesToLoad = proto.GetMaxQueriesToLoad();
     config.MaxNodesToRequest = proto.GetMaxNodesToRequest();

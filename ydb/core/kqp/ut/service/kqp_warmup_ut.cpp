@@ -1157,6 +1157,23 @@ namespace {
             UNIT_ASSERT_VALUES_EQUAL(prepares, 1u);
         }
 
+        Y_UNIT_TEST(WarmupPoisonAfterDeadlineStopsSilently) {
+            TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false));
+            auto& runtime = *kikimr.GetTestServer().GetRuntime();
+            const auto edge = runtime.AllocateEdgeActor();
+            TKqpWarmupConfig config;
+            const auto actor = runtime.Register(CreateKqpWarmupActor(config, "/Root", "", {edge}));
+            TDispatchOptions opts;
+            opts.FinalEvents.emplace_back(TEvents::TSystem::Bootstrap, 1);
+            runtime.DispatchEvents(opts, TDuration::Seconds(1));
+
+            // Deliver shutdown before the overdue topology and deadline timers.
+            runtime.AdvanceCurrentTime(config.HardDeadline);
+            runtime.Send(actor, edge, new TEvents::TEvPoison());
+            UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvKqpWarmupComplete>(edge, TDuration::MilliSeconds(10)));
+            UNIT_ASSERT(!runtime.FindActor(actor));
+        }
+
         Y_UNIT_TEST(WarmupFetchHardDeadline) {
             TWarmupTestParams params;
             params.UseRealThreads = false;
@@ -1183,13 +1200,13 @@ namespace {
             proto.SetSoftDeadlineSeconds(1);
             proto.SetHardDeadlineSeconds(0);
             const auto config = ImportWarmupConfigFromProto(proto);
-            UNIT_ASSERT_VALUES_EQUAL(config.HardDeadline, config.SoftDeadline);
+            UNIT_ASSERT_VALUES_EQUAL(config.GetEffectiveHardDeadline(), config.SoftDeadline);
             const auto start = env.Runtime.GetCurrentTime();
             auto complete = RunWarmup(env, config, TDuration::Seconds(5), true);
             UNIT_ASSERT(complete);
             UNIT_ASSERT(!complete->Get()->Success);
             UNIT_ASSERT_VALUES_EQUAL(complete->Get()->Message, "Hard deadline exceeded");
-            UNIT_ASSERT(env.Runtime.GetCurrentTime() >= start + config.HardDeadline);
+            UNIT_ASSERT(env.Runtime.GetCurrentTime() >= start + config.SoftDeadline);
             UNIT_ASSERT(fetchRequests > 0);
             UNIT_ASSERT_VALUES_EQUAL(prepares, 0);
             UNIT_ASSERT_VALUES_EQUAL(complete->Get()->EntriesLoaded, 0);

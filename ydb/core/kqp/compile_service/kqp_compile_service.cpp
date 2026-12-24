@@ -48,7 +48,7 @@ namespace NKqp {
 using namespace NKikimrConfig;
 using namespace NYql;
 
-ui32 ResolveCompileConcurrency(ui32 configured) {
+ui32 ResolveWarmupConcurrency(ui32 configured) {
     if (configured) {
         return configured;
     }
@@ -263,9 +263,9 @@ public:
         : Counters(counters)
         , MaxSize(maxSize) {}
 
-    void SetLimits(const TTableServiceConfig& config) {
-        Clients.Limit = config.GetCompileMaxActiveRequests();
-        Warmup.Limit = ResolveCompileConcurrency(config.GetCompileCacheWarmupConfig().GetMaxConcurrentCompilations());
+    void SetLimits(size_t clientLimit, size_t warmupLimit) {
+        Clients.Limit = clientLimit;
+        Warmup.Limit = warmupLimit;
     }
 
     std::optional<TKqpCompileRequest> Enqueue(TKqpCompileRequest&& request) {
@@ -547,9 +547,17 @@ public:
         , Validations(counters) {}
 
     void SetLimits(const TTableServiceConfig& config) {
-        MaxActive = ResolveCompileConcurrency(config.GetCompileMaxActiveTasks());
-        Queries.SetLimits(config);
-        Validations.SetLimits(config.GetColumnExpressionValidationConfig());
+        const size_t clientLimit = config.GetCompileMaxActiveRequests();
+        const size_t warmupLimit = ResolveWarmupConcurrency(config.GetCompileCacheWarmupConfig().GetMaxConcurrentCompilations());
+        const auto& validation = config.GetColumnExpressionValidationConfig();
+        Queries.SetLimits(clientLimit, warmupLimit);
+        Validations.SetLimits(validation);
+
+        MaxActive = config.GetCompileMaxActiveTasks();
+        if (!MaxActive) {
+            // Preserve the previous client + validation capacity and let warmup use its full limit at startup.
+            MaxActive = std::max(clientLimit + validation.GetMaxActiveRequests(), warmupLimit);
+        }
     }
 
     bool HasValidationSlot() const {

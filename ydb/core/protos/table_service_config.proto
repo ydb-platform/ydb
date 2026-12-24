@@ -695,6 +695,8 @@ message TTableServiceConfig {
     // Client query compilation, column expression validation and cache warmup have separate
     // concurrency limits. All three can run at once and share the user pool, so the KQP
     // compile service also limits the total number of active workers per node.
-    // Zero uses the user pool thread count. Lowering the limit lets running workers finish.
+    // Zero uses max(CompileMaxActiveRequests + ColumnExpressionValidationConfig.MaxActiveRequests,
+    // CompileCacheWarmupConfig.MaxConcurrentCompilations) after resolving the warmup limit.
+    // Lowering the limit lets running workers finish.
     optional uint32 CompileMaxActiveTasks = 166 [default = 0, (InvalidateCompileCache) = false];
 };

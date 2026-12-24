@@ -611,7 +611,7 @@ class TCompileAdmissionTest {
 public:
     explicit TCompileAdmissionTest(ui32 maxActive = 1, ui32 queueSize = 1,
         const TValidationLimits& validationLimits = {},
-        ui32 compileTimeoutMs = 60000, ui32 maxTasks = 5)
+        ui32 compileTimeoutMs = 60000, ui32 maxTasks = 0)
         : Fixture(MakeSettings(maxActive, queueSize, validationLimits, compileTimeoutMs, maxTasks))
     {}
 
@@ -1816,8 +1816,14 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         }
         checkWorkers(5);
 
+        // Auto capacity is shared with warmup. A higher validation limit increases it immediately.
+        test.SendQuery(false, 5, /*warmup=*/true);
+        checkWorkers(5);
+        test.UpdateCompileLimits(/*validationLimit=*/2);
+        checkWorkers(6);
+
         bootstraps.Stop().Unblock();
-        for (ui32 i = 0; i < 5; ++i) {
+        for (ui32 i = 0; i < 6; ++i) {
             test.CheckQuerySucceeded();
         }
         for (const auto& sender : validationSenders) {

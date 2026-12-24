@@ -336,7 +336,7 @@ public:
         WarmupGateOpen = !WarmupApplicable;
         if (WarmupApplicable) {
             const auto warmupHardDeadline = NKqp::ImportWarmupConfigFromProto(
-                TableServiceConfig.GetCompileCacheWarmupConfig()).HardDeadline;
+                TableServiceConfig.GetCompileCacheWarmupConfig()).GetEffectiveHardDeadline();
             Schedule(warmupHardDeadline, new TEvPrivate::TEvWarmupGateFallback());
         }
         // NOTE: some important actors are constructed within next call

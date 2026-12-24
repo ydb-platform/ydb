@@ -611,10 +611,8 @@ void TCreateQueueSchemaActorV2::Step() {
             } else {
                 if (Cfg().GetQuotingConfig().GetEnableQuoting() && Cfg().GetQuotingConfig().HasKesusQuoterConfig()) {
                     CurrentCreationStep_ = ECreateComponentsStep::AddQuoterResource;
-                } else if (FeatureFlags_.EnableSQSMigrationTopicCreation_) {
-                    CurrentCreationStep_ = ECreateComponentsStep::MakeTopic;
                 } else {
-                    CurrentCreationStep_ = ECreateComponentsStep::Commit;
+                    CurrentCreationStep_ = ECreateComponentsStep::MakeTopic;
                 }
             }
             break;
@@ -640,19 +638,13 @@ void TCreateQueueSchemaActorV2::Step() {
         case ECreateComponentsStep::DiscoverLeaderTabletId: {
             if (Cfg().GetQuotingConfig().GetEnableQuoting() && Cfg().GetQuotingConfig().HasKesusQuoterConfig()) {
                 CurrentCreationStep_ = ECreateComponentsStep::AddQuoterResource;
-            } else if (FeatureFlags_.EnableSQSMigrationTopicCreation_) {
-                CurrentCreationStep_ = ECreateComponentsStep::MakeTopic;
             } else {
-                CurrentCreationStep_ = ECreateComponentsStep::Commit;
+                CurrentCreationStep_ = ECreateComponentsStep::MakeTopic;
             }
             break;
         }
         case ECreateComponentsStep::AddQuoterResource: {
-            if (FeatureFlags_.EnableSQSMigrationTopicCreation_) {
-                CurrentCreationStep_ = ECreateComponentsStep::MakeTopic;
-            } else {
-                CurrentCreationStep_ = ECreateComponentsStep::Commit;
-            }
+            CurrentCreationStep_ = ECreateComponentsStep::MakeTopic;
             break;
         }
         case ECreateComponentsStep::MakeTopic: {
@@ -1148,7 +1140,7 @@ void TCreateQueueSchemaActorV2::CommitNewVersion() {
             .Utf8("CLOUD_EVENT_AUTHTYPE", AuthType_)
             .Utf8("CLOUD_EVENT_PEERNAME", SourceAddress_)
             .Utf8("CLOUD_EVENT_REQUEST_ID", RequestId_)
-            .Bool("TOPIC_CREATED", FeatureFlags_.EnableSQSMigrationTopicCreation_);
+            .Bool("TOPIC_CREATED", true);
     } else {
         TParameters(trans->MutableParams()->MutableProto())
             .Utf8("NAME", QueuePath_.QueueName)
@@ -1176,7 +1168,7 @@ void TCreateQueueSchemaActorV2::CommitNewVersion() {
             .Uint64("DEFAULT_MAX_QUEUES_COUNT", Cfg().GetAccountSettingsDefaults().GetMaxQueuesCount())
             .Utf8("USER_NAME", QueuePath_.UserName)
             .Utf8("TAGS", TagsJson_)
-            .Bool("TOPIC_CREATED", FeatureFlags_.EnableSQSMigrationTopicCreation_);
+            .Bool("TOPIC_CREATED", true);
     }
 
     Register(new TMiniKqlExecutionActor(SelfId(), RequestId_, std::move(ev), false, QueuePath_, GetTransactionCounters(UserCounters_)));

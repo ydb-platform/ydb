@@ -164,8 +164,6 @@ private:
     ECreateComponentsStep CurrentCreationStep_ = ECreateComponentsStep::GetTablesFormatSetting;
 
     TActorId AddQuoterResourceActor_;
-
-    TMigrationFeatureFlags FeatureFlags_;
 };
 
 class TDeleteQueueSchemaActorV2

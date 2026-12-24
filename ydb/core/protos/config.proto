@@ -3036,6 +3036,13 @@ message THiveConfig {
     optional uint64 BalanceCountersRefreshFrequency = 88 [default = 15000]; // milliseconds
     optional bool LockedTabletsSendMetrics = 89 [default = false]; // if true then hive will process metrics from locked tablets
     optional uint64 MaxDeleteTabletInProgress = 90 [default = 100];
+    message TBackupDeleteAdmission {
+        optional uint32 RatePerSecond = 1 [default = 32];
+        optional uint32 Burst = 2 [default = 4];
+        optional uint32 MaxInFlight = 3 [default = 16];
+        optional uint32 ReservedOrdinarySlots = 4 [default = 1];
+    }
+    optional TBackupDeleteAdmission BackupDelete = 106;
     // Positive limits. One slot is kept for recovery whenever the node has at least two.
     message TBootAdmission {
         optional uint32 RatePerSecond = 1 [default = 32];

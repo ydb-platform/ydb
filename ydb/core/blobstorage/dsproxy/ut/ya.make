@@ -22,6 +22,7 @@ YQL_LAST_ABI_VERSION()
 SRCS(
     dsproxy_put_ut.cpp
     dsproxy_quorum_tracker_ut.cpp
+    generation_model_ut.cpp
     dsproxy_get_block_ut.cpp
     dsproxy_status_ut.cpp
     dsproxy_sequence_ut.cpp

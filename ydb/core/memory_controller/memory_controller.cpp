@@ -415,23 +415,24 @@ private:
         // allocatedMemory = otherConsumption + consumersConsumption
         ui64 otherConsumption = SafeDiff(processMemoryInfo.AllocatedMemory, consumersConsumption);
 
-        const auto [externalConsumption, residentGrowthHeadroom, memTableResidentGrowthHeadroom] =
-            GetResidentBudget(
-                processMemoryInfo, consumersConsumption, intentBytes, hardLimitBytes,
-                hasMemTotalHardLimit, HasAllocatorRetentionStats);
+        const auto residentBudget = GetResidentBudget(
+            processMemoryInfo, consumersConsumption, intentBytes, hardLimitBytes,
+            hasMemTotalHardLimit, HasAllocatorRetentionStats);
 
-        // targetConsumersConsumption + otherConsumption + externalConsumption = targetUtilizationBytes
+        // targetConsumersConsumption + otherConsumption + residentBudget.ExternalConsumption = targetUtilizationBytes
         const ui64 targetConsumersConsumption = SafeDiff(
-            SafeDiff(targetUtilizationBytes, otherConsumption), externalConsumption);
+            SafeDiff(targetUtilizationBytes, otherConsumption), residentBudget.ExternalConsumption);
 
         const ui64 targetGrowthHeadroom =
             SafeDiff(targetConsumersConsumption, consumersConsumption);
         auto& memTable = consumers.front();
         // Budget only MemTable growth that the RSS ceiling allows us to grant
         if (memTable.MinBytes
-            && memTableResidentGrowthHeadroom < SafeDiff(memTable.MaxBytes, memTable.Consumption))
+            && residentBudget.MemTableGrowthHeadroom
+                < SafeDiff(memTable.MaxBytes, memTable.Consumption))
         {
-            memTable.ResidentLimitBytes = memTable.Consumption + memTableResidentGrowthHeadroom;
+            memTable.ResidentLimitBytes =
+                memTable.Consumption + residentBudget.MemTableGrowthHeadroom;
         }
         const ui64 memTableMinimumGrowth = SafeDiff(memTable.GetLimit(0.0), memTable.Consumption);
         const bool reclaim = consumersConsumption > targetConsumersConsumption
@@ -467,13 +468,14 @@ private:
         // Reserve the MemTable threshold first. Funding its minimum can push usage above the allocator target,
         // but the reservation must fit within the RSS ceiling of 95% of the hard limit.
         const ui64 memTableGrowthBudget =
-            Min(Max(memTableMinimumGrowth, targetGrowthHeadroom), memTableResidentGrowthHeadroom);
+            Min(Max(memTableMinimumGrowth, targetGrowthHeadroom),
+                residentBudget.MemTableGrowthHeadroom);
         const ui64 memTableGrowth = Min(memTable.RequestedGrowth, memTableGrowthBudget);
         const ui64 memTableGrowthOverTarget = SafeDiff(memTableGrowth, targetGrowthHeadroom);
         const ui64 otherAllowedGrowth =
             Min(otherRequestedGrowth,
                 Min(SafeDiff(targetGrowthHeadroom, memTableGrowth),
-                    SafeDiff(residentGrowthHeadroom, memTableGrowth)));
+                    SafeDiff(residentBudget.GrowthHeadroom, memTableGrowth)));
         const ui64 projectedConsumersConsumption =
             consumersConsumption + memTableGrowth + otherAllowedGrowth;
 
@@ -491,7 +493,7 @@ private:
         Counters->GetCounter("Stats/ConsumersConsumption")
             ->Set(Min<ui64>(consumersConsumption, Max<i64>()));
         Counters->GetCounter("Stats/OtherConsumption")->Set(otherConsumption);
-        Counters->GetCounter("Stats/ExternalConsumption")->Set(externalConsumption);
+        Counters->GetCounter("Stats/ExternalConsumption")->Set(residentBudget.ExternalConsumption);
         Counters->GetCounter("Stats/TargetConsumersConsumption")->Set(targetConsumersConsumption);
         Counters->GetCounter("Stats/Coefficient")->Set(coefficient * 1e9);
         Counters->GetCounter("Stats/ArrowAllocatedMemory")->Set(arrow::default_memory_pool()->bytes_allocated());
@@ -508,10 +510,13 @@ private:
         memoryStats.SetHardLimit(hardLimitBytes);
         memoryStats.SetSoftLimit(softLimitBytes);
         memoryStats.SetTargetUtilization(targetUtilizationBytes);
-        if (hasMemTotalHardLimit) memoryStats.SetExternalConsumption(externalConsumption);
+        if (hasMemTotalHardLimit) {
+            memoryStats.SetExternalConsumption(residentBudget.ExternalConsumption);
+        }
 
         const ui64 softLimitExcess = SafeDiff(
-            projectedConsumersConsumption + otherConsumption + externalConsumption, softLimitBytes);
+            projectedConsumersConsumption + otherConsumption + residentBudget.ExternalConsumption,
+            softLimitBytes);
         ui64 consumersLimitBytes = 0;
         ui64 resultingConsumersConsumption = consumersConsumption;
         ui64 growthRemainder = 0;
@@ -566,7 +571,7 @@ private:
             {"activitiesLimitBytes", HumanReadableBytes(activitiesLimitBytes)},
             {"consumersConsumption", HumanReadableBytes(consumersConsumption)},
             {"otherConsumption", HumanReadableBytes(otherConsumption)},
-            {"externalConsumption", HumanReadableBytes(externalConsumption)},
+            {"externalConsumption", HumanReadableBytes(residentBudget.ExternalConsumption)},
             {"targetConsumersConsumption", HumanReadableBytes(targetConsumersConsumption)},
             {"resultingConsumersConsumption", HumanReadableBytes(resultingConsumersConsumption)},
             {"coefficient", coefficient});

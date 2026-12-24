@@ -355,19 +355,17 @@ protected:
         return output;
     }
 
-    // KqpStreamEnumerate over a connection cannot live in the outer program; push it into the branch's
-    // (single-partition) producing stage so it becomes part of that stage and yields a connection. The
-    // downstream Map/Extend/Aggregate then stage normally. Used by hybrid search to rank each branch's
-    // ordered stream without first materializing it via TDqPrecompute.
+    // Lower KqpStreamEnumerate into a stage so hybrid search can rank each
+    // branch's ordered stream without materializing it via TDqPrecompute.
     TMaybeNode<TExprBase> PushStreamEnumerateToStage(TExprBase node, TExprContext& ctx,
         IOptimizationContext& optCtx, const TGetParents& getParents)
     {
-        Y_UNUSED(getParents);
         auto streamEnumerate = node.Cast<TKqpStreamEnumerate>();
         auto maybeConn = streamEnumerate.Input().Maybe<TDqConnection>();
         if (!maybeConn) {
             return node;  // input not yet lowered to a connection; retry on a later pass
         }
+        const auto connection = maybeConn.Cast();
 
         auto arg = Build<TCoArgument>(ctx, node.Pos()).Name("stream").Done();
         auto lambda = Build<TCoLambda>(ctx, node.Pos())
@@ -377,7 +375,26 @@ protected:
                 .Build()
             .Done();
 
-        auto pushed = DqPushLambdaToStageUnionAll(maybeConn.Cast(), lambda, {}, ctx, optCtx);
+        if (!IsSingleConsumerConnection(connection, *getParents(), /* allowStageMultiUsage */ false)) {
+            // Other consumers need the producer's original rows. Enumerate
+            // this branch in one task to give it a single rank sequence.
+            TDqStageSettings settings;
+            settings.SetPartitionMode(TDqStageSettings::EPartitionMode::Single);
+            TExprBase output = Build<TDqCnUnionAll>(ctx, node.Pos())
+                .Output()
+                    .Stage<TDqStage>()
+                        .Inputs().Add(connection).Build()
+                        .Program(lambda)
+                        .Settings(settings.BuildNode(ctx, node.Pos()))
+                        .Build()
+                    .Index().Build("0")
+                    .Build()
+                .Done();
+            DumpAppliedRule("BuildStreamEnumerateStage", node.Ptr(), output.Ptr(), ctx);
+            return output;
+        }
+
+        auto pushed = DqPushLambdaToStageUnionAll(connection, lambda, {}, ctx, optCtx);
         if (!pushed) {
             return node;
         }

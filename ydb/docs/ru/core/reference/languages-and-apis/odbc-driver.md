@@ -143,8 +143,6 @@ withTables db action =
 
 - Ubuntu 24.04 (amd64)
 
-  Установите GHC и cabal-install через [GHCup](https://www.haskell.org/ghcup/). Пример проверен с GHC 9.14.1 и cabal-install 3.16.1.0.
-
   ```bash
   sudo apt install unixodbc-dev && cabal update && cabal run Main.hs
   ```
@@ -154,7 +152,7 @@ withTables db action =
   Если Homebrew установлен не в `/opt/homebrew`, замените этот путь в `Main.hs` на результат `brew --prefix`.
 
   ```bash
-  brew install ghc cabal-install && cabal update && cabal run Main.hs
+  cabal update && cabal run Main.hs
   ```
 
 {% endlist %}

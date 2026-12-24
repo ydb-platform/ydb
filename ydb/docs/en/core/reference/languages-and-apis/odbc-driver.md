@@ -143,8 +143,6 @@ Run the command for your OS in the directory containing `Main.hs`. Cabal install
 
 - Ubuntu 24.04 (amd64)
 
-  Install GHC and cabal-install with [GHCup](https://www.haskell.org/ghcup/). The example was tested with GHC 9.14.1 and cabal-install 3.16.1.0.
-
   ```bash
   sudo apt install unixodbc-dev && cabal update && cabal run Main.hs
   ```
@@ -154,7 +152,7 @@ Run the command for your OS in the directory containing `Main.hs`. Cabal install
   If Homebrew uses a different prefix, replace `/opt/homebrew` in `Main.hs` with the output of `brew --prefix`.
 
   ```bash
-  brew install ghc cabal-install && cabal update && cabal run Main.hs
+  cabal update && cabal run Main.hs
   ```
 
 {% endlist %}

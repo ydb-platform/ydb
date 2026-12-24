@@ -39,19 +39,7 @@ public:
             return arrow::Status::OK();
         }
 
-<<<<<<< HEAD
-        auto newArrayData = arrow::ArrayData::Make(ReturnArrowType, length, {nullptr}, 0, 0);
         MKQL_ENSURE(ArgTypes.size() == batch.values.size(), "Mismatch batch columns");
-        for (ui32 i = 0; i < batch.values.size(); ++i) {
-            const auto& datum = batch.values[i];
-            if (datum.is_scalar()) {
-                // expand scalar to array
-                auto expandedArray = MakeArrayFromScalar(*datum.scalar(), length, AS_TYPE(TBlockType, ArgTypes[i])->GetItemType(), *ctx->memory_pool());
-                newArrayData->child_data.push_back(expandedArray.array());
-            } else {
-                newArrayData->child_data.push_back(datum.array());
-=======
-        MKQL_ENSURE(ArgTypes_.size() == batch.values.size(), "Mismatch batch columns");
         if (!scalarCount) {
             *res = MakeContainer(batch.values, batch.length);
             return arrow::Status::OK();
@@ -60,9 +48,8 @@ public:
         auto columns = batch.values;
         for (size_t i = 0; i < columns.size(); ++i) {
             if (columns[i].is_scalar()) {
-                auto* itemType = AS_TYPE(TBlockType, ArgTypes_[i])->GetItemType();
+                auto* itemType = AS_TYPE(TBlockType, ArgTypes[i])->GetItemType();
                 columns[i] = MakeArrayFromScalar(*columns[i].scalar(), batch.length, itemType, *ctx->memory_pool());
->>>>>>> 25a5ca36dcc (Fix MiniKQL tuple and struct construction when scalar expansion produces multiple chunks)
             }
         }
 
@@ -79,12 +66,8 @@ public:
     }
 
 private:
-<<<<<<< HEAD
-    const TVector<TType*> ArgTypes;
-    const std::shared_ptr<arrow::DataType> ReturnArrowType;
-=======
     std::shared_ptr<arrow::ArrayData> MakeContainer(const std::vector<arrow::Datum>& columns, size_t length) const {
-        auto data = arrow::ArrayData::Make(ReturnArrowType_, length, {nullptr}, 0, 0);
+        auto data = arrow::ArrayData::Make(ReturnArrowType, length, {nullptr}, 0, 0);
         data->child_data.reserve(columns.size());
         for (const auto& column : columns) {
             data->child_data.push_back(column.array());
@@ -92,9 +75,8 @@ private:
         return data;
     }
 
-    const TVector<TType*> ArgTypes_;
-    const std::shared_ptr<arrow::DataType> ReturnArrowType_;
->>>>>>> 25a5ca36dcc (Fix MiniKQL tuple and struct construction when scalar expansion produces multiple chunks)
+    const TVector<TType*> ArgTypes;
+    const std::shared_ptr<arrow::DataType> ReturnArrowType;
 };
 
 std::shared_ptr<arrow::compute::ScalarKernel> MakeBlockAsContainerKernel(const TVector<TType*>& argTypes, TType* resultType) {

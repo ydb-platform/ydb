@@ -7,6 +7,8 @@ option java_package = "ru.yandex.kikimr.proto";
 message TMeasurement {
     uint64 Sum = 1;
     uint64 Count = 2;
+    uint64 Min = 3;
+    uint64 Max = 4;
 }
 
 message TFetchColumnsDetails {
@@ -110,6 +112,7 @@ message TMetastep {
     EMetastepKind Kind = 1;
     // Steps in script order, aggregated by name within this metastep.
     repeated TStep Steps = 2;
+    uint64 Calls = 3;
 }
 
 message TScanStats {

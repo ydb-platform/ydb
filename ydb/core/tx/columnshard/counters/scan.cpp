@@ -193,11 +193,21 @@ void MergeSourceStepDetails(TStep& target, const TStep& source) {
     NKqp::MergeStepDetails(target, source);
 }
 
+TStep& GetStep(TMetastep& metastep, TStringBuf name) {
+    Y_ABORT_UNLESS(!name.empty());
+    auto& steps = *metastep.MutableSteps();
+    const auto position = std::ranges::find_if(steps, [name](const TStep& step) {
+        return TStringBuf(step.GetName()) == name;
+    });
+    Y_ABORT_UNLESS(
+        position != steps.end(), "Unexpected step %.*s for metastep %d", static_cast<int>(name.size()), name.data(), metastep.GetKind());
+    return *position;
+}
+
 }   // namespace
 
-TStep& TMetastepCounters::GetStep(EMetastepKind kind, TStringBuf name) {
+TMetastep& TMetastepCounters::GetMetastep(EMetastepKind kind) {
     Y_ABORT_UNLESS(kind > UNSPECIFIED && kind < EMetastepKind_ARRAYSIZE);
-    Y_ABORT_UNLESS(!name.empty());
     auto& metasteps = *Stats.MutableMetasteps();
     const auto it = std::ranges::lower_bound(metasteps, kind, {}, &TMetastep::GetKind);
     const int index = it - metasteps.begin();
@@ -207,29 +217,29 @@ TStep& TMetastepCounters::GetStep(EMetastepKind kind, TStringBuf name) {
             metasteps.SwapElements(i, i - 1);
         }
     }
-    auto& steps = *metasteps.Mutable(index)->MutableSteps();
-    const auto position = std::ranges::find_if(steps, [name](const TStep& step) {
-        return TStringBuf(step.GetName()) == name;
-    });
-    Y_ABORT_UNLESS(position != steps.end(), "Unexpected step %.*s for metastep %d", static_cast<int>(name.size()), name.data(), kind);
-    return *position;
+    return *metasteps.Mutable(index);
 }
 
 void TMetastepCounters::AddStepExecution(EMetastepKind kind, const TStep& description, TDuration activeTime) {
     activeTime -= std::exchange(ActiveTimeReduction, TDuration::Zero());
-    auto& step = GetStep(kind, description.GetName());
+    auto& metastep = GetMetastep(kind);
+    if (!EnteredMetasteps[kind]) {
+        metastep.SetCalls(1);
+        EnteredMetasteps.set(kind);
+    }
+    auto& step = GetStep(metastep, description.GetName());
     MergeSourceStepDetails(step, description);
     step.SetCalls(step.GetCalls() + 1);
     step.SetActiveTimeUs((TDuration::MicroSeconds(step.GetActiveTimeUs()) + activeTime).MicroSeconds());
 }
 
 void TMetastepCounters::AddStepWait(EMetastepKind kind, TStringBuf name, TDuration waitTime) {
-    auto& step = GetStep(kind, name);
+    auto& step = GetStep(GetMetastep(kind), name);
     step.SetWaitTimeUs((TDuration::MicroSeconds(step.GetWaitTimeUs()) + waitTime).MicroSeconds());
 }
 
 void TMetastepCounters::AddStepDetails(EMetastepKind kind, const TStep& description) {
-    MergeSourceStepDetails(GetStep(kind, description.GetName()), description);
+    MergeSourceStepDetails(GetStep(GetMetastep(kind), description.GetName()), description);
 }
 
 std::optional<TScanStats> TMetastepCounters::TakeStepStats(std::optional<TScanStats> pending) {

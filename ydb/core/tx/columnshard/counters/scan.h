@@ -16,6 +16,7 @@
 
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 
+#include <bitset>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -302,9 +303,10 @@ public:
 
 class TMetastepCounters {
     TScanStats Stats;
+    std::bitset<EMetastepKind_ARRAYSIZE> EnteredMetasteps;
     TDuration ActiveTimeReduction = TDuration::Zero();
 
-    TStep& GetStep(EMetastepKind kind, TStringBuf name);
+    TMetastep& GetMetastep(EMetastepKind kind);
 
 public:
     // Exclude work already recorded by the nested cursor from the next AddStepExecution.

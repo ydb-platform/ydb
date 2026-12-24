@@ -23,8 +23,17 @@ namespace NKikimr::NKqp {
         }
 
         void MergeMeasurement(NColumnShard::TMeasurement& target, const NColumnShard::TMeasurement& source) {
+            if (!source.GetCount()) {
+                return;
+            }
+            if (!target.GetCount()) {
+                target = source;
+                return;
+            }
             target.SetSum(target.GetSum() + source.GetSum());
             target.SetCount(target.GetCount() + source.GetCount());
+            target.SetMin(std::min(target.GetMin(), source.GetMin()));
+            target.SetMax(std::max(target.GetMax(), source.GetMax()));
         }
 
         template <class T>
@@ -96,6 +105,7 @@ namespace NKikimr::NKqp {
         }
 
         void MergeMetastep(NColumnShard::TMetastep& target, const NColumnShard::TMetastep& source) {
+            target.SetCalls(target.GetCalls() + source.GetCalls());
             auto& steps = *target.MutableSteps();
             // Insert missing steps before the next shared step, preserving script order where possible.
             int insertBefore = steps.size();
@@ -111,6 +121,13 @@ namespace NKikimr::NKqp {
         }
 
     } // namespace
+
+    void SetSingleMeasurement(NColumnShard::TMeasurement& measurement, ui64 value) {
+        measurement.SetCount(1);
+        measurement.SetSum(value);
+        measurement.SetMin(value);
+        measurement.SetMax(value);
+    }
 
     void MergeStepDetails(NColumnShard::TStep& target, const NColumnShard::TStep& source) {
         switch (source.GetDetailsCase()) {

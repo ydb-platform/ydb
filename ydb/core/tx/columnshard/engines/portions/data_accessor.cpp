@@ -7,6 +7,7 @@
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/formats/arrow/accessor/sparsed/accessor.h>
 #include <ydb/core/formats/arrow/container/container.h>
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 #include <ydb/core/protos/cs_scan_stats.pb.h>
 #include <ydb/core/tx/columnshard/blobs_reader/task.h>
 #include <ydb/core/tx/columnshard/data_sharing/protos/data.pb.h>
@@ -41,9 +42,19 @@ TColumnAssemblerInfo* InitColumnStats(NColumnShard::TAssembleDetails* assemblerS
     const auto codec = loader.GetSerializer()->GetCompressionCodec();
     info.SetCodec(codec ? to_upper(TString(codec->name())) : "UNCOMPRESSED");
     info.AddEncodings(loader.GetAccessorConstructor()->GetClassName());
-    info.MutableInputBytes()->SetCount(1);
-    info.MutableOutputBytes()->SetCount(1);
+    info.MutableOutputBytes();
     return &info;
+}
+
+void FinishColumnStats(TColumnAssemblerInfo* column) {
+    if (column) {
+        auto& input = *column->MutableInputBytes();
+        NKqp::SetSingleMeasurement(input, input.GetSum());
+        if (column->HasOutputBytes()) {
+            auto& output = *column->MutableOutputBytes();
+            NKqp::SetSingleMeasurement(output, output.GetSum());
+        }
+    }
 }
 
 void ReportChunkMetrics(TColumnAssemblerInfo& column, ui64 inputBytes, const NArrow::NAccessor::IChunkedArray& accessor) {
@@ -885,6 +896,7 @@ TConclusion<std::shared_ptr<NArrow::NAccessor::IChunkedArray>> TPortionDataAcces
         }
         builder.AddChunk(chunkedArray.DetachResult());
     }
+    FinishColumnStats(columnStats);
     return builder.Finish();
 }
 
@@ -908,6 +920,7 @@ std::shared_ptr<NArrow::NAccessor::IChunkedArray> TPortionDataAccessor::TPrepare
         }
     }
 
+    FinishColumnStats(columnStats);
     if (chunks.size() == 1) {
         return chunks.front();
     } else {

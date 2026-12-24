@@ -1,5 +1,6 @@
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/formats/arrow/serializer/native.h>
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 #include <ydb/core/tx/columnshard/blob_cache.h>
 #include <ydb/core/tx/columnshard/blobs_action/counters/storage.h>
 #include <ydb/core/tx/columnshard/column_fetching/manager.h>
@@ -239,10 +240,8 @@ NColumnShard::TStep MakeAssembleStep(std::initializer_list<ui32> columns, const 
         info.SetColumnId(id);
         info.SetCodec("zstd");
         info.AddEncodings(encoding);
-        info.MutableInputBytes()->SetCount(1);
-        info.MutableInputBytes()->SetSum(bytes);
-        info.MutableOutputBytes()->SetCount(1);
-        info.MutableOutputBytes()->SetSum(bytes * 2);
+        NKqp::SetSingleMeasurement(*info.MutableInputBytes(), bytes);
+        NKqp::SetSingleMeasurement(*info.MutableOutputBytes(), bytes * 2);
     }
     return step;
 }
@@ -302,6 +301,7 @@ Y_UNIT_TEST_SUITE(TestStatsBuilding) {
             UNIT_ASSERT_VALUES_EQUAL(snapshot.MetastepsSize(), 1);
             const auto& metastep = snapshot.GetMetasteps(0);
             UNIT_ASSERT(metastep.GetKind() == expected.Kind);
+            UNIT_ASSERT_VALUES_EQUAL(metastep.GetCalls(), 0);
             UNIT_ASSERT_VALUES_EQUAL(metastep.StepsSize(), expected.Steps.size());
             size_t index = 0;
             for (const auto& [name, details] : expected.Steps) {
@@ -417,11 +417,13 @@ Y_UNIT_TEST_SUITE(TestStatsBuilding) {
 
         const auto stats = counters.TakeStepStats().value();
         const auto& inputs = FindMetastep(stats, FETCH_FILTER_INPUTS);
+        UNIT_ASSERT_VALUES_EQUAL(inputs.GetCalls(), 1);
         UNIT_ASSERT_VALUES_EQUAL(inputs.StepsSize(), 2);
         UNIT_ASSERT_VALUES_EQUAL(inputs.GetSteps(0).GetName(), "ALLOCATE_MEMORY::FILTER");
         UNIT_ASSERT_VALUES_EQUAL(inputs.GetSteps(0).GetCalls(), 1);
         UNIT_ASSERT_VALUES_EQUAL(inputs.GetSteps(1).GetName(), "FETCHING_COLUMNS");
         UNIT_ASSERT_VALUES_EQUAL(inputs.GetSteps(1).GetCalls(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(FindMetastep(stats, DELETION_FILTER).GetCalls(), 1);
         UNIT_ASSERT_VALUES_EQUAL(FindStep(stats, DELETION_FILTER, "ALLOCATE_MEMORY::FILTER").GetCalls(), 0);
         UNIT_ASSERT_VALUES_EQUAL(FindStep(stats, DELETION_FILTER, "ASSEMBLER::SPEC_DELETION").GetCalls(), 1);
         UNIT_ASSERT_VALUES_EQUAL(FindStep(stats, PK_FILTER, "ALLOCATE_MEMORY::FILTER").GetCalls(), 1);
@@ -466,6 +468,8 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         runScript(2, ProbeValueColumnId, secondBlobSize, false);
         const auto both = readContext->ExtractPendingStats().value();
 
+        UNIT_ASSERT_VALUES_EQUAL(FindMetastep(both, FETCH_PROJECTION_COLUMNS).GetCalls(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(FindMetastep(both, PK_FILTER).GetCalls(), 1);
         const auto& fetch = FindStep(both, FETCH_PROJECTION_COLUMNS, "FETCHING_COLUMNS");
         UNIT_ASSERT_VALUES_EQUAL(fetch.GetCalls(), 2);
         UNIT_ASSERT_VALUES_EQUAL(fetch.GetFetchColumns().ReadBytesPerColumnSize(), 2);
@@ -479,6 +483,8 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         const auto& predicate = FindStep(both, PK_FILTER, "PREDICATE");
         UNIT_ASSERT_VALUES_EQUAL(predicate.GetCalls(), 1);
         UNIT_ASSERT_VALUES_EQUAL(predicate.GetPKFilter().GetInputRows().GetSum(), ProbeRows);
+        UNIT_ASSERT_VALUES_EQUAL(predicate.GetPKFilter().GetInputRows().GetMin(), ProbeRows);
+        UNIT_ASSERT_VALUES_EQUAL(predicate.GetPKFilter().GetInputRows().GetMax(), ProbeRows);
         UNIT_ASSERT_VALUES_EQUAL(predicate.GetPKFilter().GetOutputRows().GetSum(), ProbeRows);
         UNIT_ASSERT_VALUES_EQUAL(predicate.GetWaitTimeUs(), 0);
         const auto& next = FindStep(both, BUILD_RESULT, "BUILD_STAGE_RESULT");
@@ -609,8 +615,7 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         auto* lz4 = second.MutableAssemble()->AddColumns();
         lz4->SetColumnId(2);
         lz4->SetCodec("lz4");
-        lz4->MutableInputBytes()->SetCount(1);
-        lz4->MutableInputBytes()->SetSum(7);
+        NKqp::SetSingleMeasurement(*lz4->MutableInputBytes(), 7);
         source.AddStepExecution(FETCH_PROJECTION_COLUMNS, second, TDuration::MicroSeconds(2));
         const auto stats = source.TakeStepStats(std::move(before)).value();
         const auto& step = FindStep(stats, FETCH_PROJECTION_COLUMNS, "ASSEMBLER::LAST");
@@ -625,6 +630,8 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         UNIT_ASSERT_VALUES_EQUAL(column.GetEncodings(1), "Plain");
         UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetCount(), 2);
         UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetSum(), 40);
+        UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetMin(), 10);
+        UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetMax(), 30);
         UNIT_ASSERT_VALUES_EQUAL(column.GetOutputBytes().GetCount(), 2);
         UNIT_ASSERT_VALUES_EQUAL(column.GetOutputBytes().GetSum(), 80);
         UNIT_ASSERT_VALUES_EQUAL(FindAssembledColumn(assembled, 3, "zstd").GetInputBytes().GetSum(), 30);
@@ -823,11 +830,13 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
             build(*source, 2);
             auto second = page(*source, 4);
             const auto firstStats = first.ExtractStepStatsDelta().value();
+            UNIT_ASSERT_VALUES_EQUAL(FindMetastep(firstStats, BUILD_RESULT).GetCalls(), 1);
             UNIT_ASSERT_VALUES_EQUAL(FindStep(firstStats, PK_FILTER, "PREDICATE").GetCalls(), 1);
             UNIT_ASSERT_VALUES_EQUAL(FindStep(firstStats, BUILD_RESULT, "PREPARE_RESULT").GetCalls(), 1);
             UNIT_ASSERT_VALUES_EQUAL(FindStep(firstStats, BUILD_RESULT, "BUILD_RESULT").GetCalls(), 1);
             UNIT_ASSERT(!first.ExtractStepStatsDelta());
             const auto secondStats = second.ExtractStepStatsDelta().value();
+            UNIT_ASSERT_VALUES_EQUAL(FindMetastep(secondStats, BUILD_RESULT).GetCalls(), 0);
             UNIT_ASSERT_VALUES_EQUAL(secondStats.MetastepsSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(FindStep(secondStats, BUILD_RESULT, "PREPARE_RESULT").GetCalls(), 0);
             UNIT_ASSERT_VALUES_EQUAL(FindStep(secondStats, BUILD_RESULT, "BUILD_RESULT").GetCalls(), 1);
@@ -845,6 +854,7 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
             build(*resumed, 8);
             resumed->FlushStepStats();
             const auto thirdStats = third.ExtractStepStatsDelta().value();
+            UNIT_ASSERT_VALUES_EQUAL(FindMetastep(thirdStats, BUILD_RESULT).GetCalls(), 1);
             const auto& initialized = FindStep(thirdStats, PREPARE_SOURCE, "INITIALIZE_SOURCE");
             UNIT_ASSERT_VALUES_EQUAL(initialized.GetCalls(), 1);
             UNIT_ASSERT_VALUES_EQUAL(initialized.GetActiveTimeUs(), 3);
@@ -854,6 +864,7 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
             UNIT_ASSERT(!third.ExtractStepStatsDelta());
             const auto tail = context->ExtractPendingStats().value();
             UNIT_ASSERT_VALUES_EQUAL(tail.MetastepsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(FindMetastep(tail, BUILD_RESULT).GetCalls(), 0);
             UNIT_ASSERT_VALUES_EQUAL(FindStep(tail, BUILD_RESULT, "BUILD_RESULT").GetCalls(), 2);
             resumed->FlushStepStats();
             UNIT_ASSERT(!context->ExtractPendingStats());
@@ -897,8 +908,7 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         using namespace NKikimr::NColumnShard;
         TMetastepCounters source;
         auto start = MakeStep("SHARDING");
-        start.MutableShardingFilter()->MutableInputRows()->SetCount(1);
-        start.MutableShardingFilter()->MutableInputRows()->SetSum(ProbeRows);
+        NKqp::SetSingleMeasurement(*start.MutableShardingFilter()->MutableInputRows(), ProbeRows);
         source.AddStepExecution(SHARDING_FILTER, start, TDuration::MicroSeconds(7));
         auto before = source.TakeStepStats().value();
         const auto& pending = FindStep(before, SHARDING_FILTER, "SHARDING").GetShardingFilter();
@@ -907,7 +917,7 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         UNIT_ASSERT_VALUES_EQUAL(pending.ColumnIdsSize(), 0);
 
         auto finish = MakeStep("SHARDING");
-        finish.MutableShardingFilter()->MutableOutputRows()->SetCount(1);
+        NKqp::SetSingleMeasurement(*finish.MutableShardingFilter()->MutableOutputRows(), 0);
         finish.MutableShardingFilter()->AddColumnIds(ProbeColumnId + 1);
         source.AddStepDetails(SHARDING_FILTER, finish);
         auto later = MakeStep("SHARDING");
@@ -978,10 +988,14 @@ Y_UNIT_TEST_SUITE(TAssemblerChunkStatsTest) {
             UNIT_ASSERT_VALUES_EQUAL(column.GetEncodings(0), "PLAIN");
             UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetCount(), 1);
             UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetSum(), inputBytes);
+            UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetMin(), inputBytes);
+            UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetMax(), inputBytes);
             UNIT_ASSERT_VALUES_EQUAL(column.HasOutputBytes(), !deferred);
             if (!deferred) {
                 UNIT_ASSERT_VALUES_EQUAL(column.GetOutputBytes().GetCount(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(column.GetOutputBytes().GetSum(), outputBytes);
+                UNIT_ASSERT_VALUES_EQUAL(column.GetOutputBytes().GetMin(), outputBytes);
+                UNIT_ASSERT_VALUES_EQUAL(column.GetOutputBytes().GetMax(), outputBytes);
             }
             const auto reported = assemblerStats.SerializeAsString();
             const auto& actual = observed.GetResult()->GetColumnVerified(0);

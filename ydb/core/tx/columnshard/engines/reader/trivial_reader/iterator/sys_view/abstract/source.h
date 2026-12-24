@@ -1,5 +1,6 @@
 #pragma once
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 #include <ydb/core/tx/columnshard/engines/reader/common_reader/iterator/constructor.h>
 #include <ydb/core/tx/columnshard/engines/reader/trivial_reader/iterator/source.h>
 
@@ -49,9 +50,8 @@ private:
                 if (const auto loader = SourceSchema->GetColumnLoaderOptional(i)) {
                     info.AddEncodings(loader->GetAccessorConstructor()->GetClassName());
                 }
-                info.MutableInputBytes()->SetCount(1);
-                info.MutableOutputBytes()->SetCount(1);
-                info.MutableOutputBytes()->SetSum(accessor->GetRawSizeVerified());
+                NKqp::SetSingleMeasurement(*info.MutableInputBytes(), 0);
+                NKqp::SetSingleMeasurement(*info.MutableOutputBytes(), accessor->GetRawSizeVerified());
             }
             MutableStageData().MutableTable().AddVerified(i, std::move(accessor), true);
         }

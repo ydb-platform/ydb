@@ -54,6 +54,29 @@ Y_UNIT_TEST_SUITE(KqpPublicQueryStats) {
 }
 
 Y_UNIT_TEST_SUITE(KqpCsScanStats) {
+    Y_UNIT_TEST(MergeMeasurementIncludesMeasuredZero) {
+        NColumnShard::TStep target;
+        const auto merge = [&](ui64 count, ui64 sum, ui64 min, ui64 max) {
+            NColumnShard::TStep source;
+            auto* rows = source.MutablePKFilter()->MutableOutputRows();
+            rows->SetCount(count);
+            rows->SetSum(sum);
+            rows->SetMin(min);
+            rows->SetMax(max);
+            MergeStepDetails(target, source);
+        };
+        merge(2, 15, 5, 10);
+        merge(0, 0, 0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(target.GetPKFilter().GetOutputRows().GetMin(), 5);
+        merge(2, 24, 4, 20);
+        merge(1, 0, 0, 0);
+        const auto& rows = target.GetPKFilter().GetOutputRows();
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetCount(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetSum(), 39);
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetMin(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetMax(), 20);
+    }
+
     Y_UNIT_TEST(MergeScanStatsByMetastepAndStep) {
         using namespace NColumnShard;
 
@@ -61,6 +84,7 @@ Y_UNIT_TEST_SUITE(KqpCsScanStats) {
             TScanStats stats;
             auto* metastep = stats.AddMetasteps();
             metastep->SetKind(FETCH_PROJECTION_COLUMNS);
+            metastep->SetCalls(1);
             auto* step = metastep->AddSteps();
             step->SetName("FETCHING_COLUMNS");
             step->SetCalls(calls);
@@ -124,6 +148,7 @@ Y_UNIT_TEST_SUITE(KqpCsScanStats) {
         MergeScanStats(merged, repeat);
 
         UNIT_ASSERT_VALUES_EQUAL(merged.MetastepsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(merged.GetMetasteps(0).GetCalls(), 3);
         UNIT_ASSERT_VALUES_EQUAL(merged.GetMetasteps(0).StepsSize(), 2);
         const auto& step = merged.GetMetasteps(0).GetSteps(0);
         UNIT_ASSERT_VALUES_EQUAL(step.GetCalls(), 14);

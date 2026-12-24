@@ -4,6 +4,7 @@
 
 #include <ydb/core/formats/arrow/program/deduplication.h>
 #include <ydb/core/formats/arrow/program/visitor.h>
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 #include <ydb/core/tx/columnshard/engines/reader/tracing/data_source_probes.h>
 #include <ydb/core/tx/columnshard/engines/reader/trivial_reader/duplicates/events.h>
 #include <ydb/core/tx/conveyor_composite/usage/service.h>
@@ -18,11 +19,6 @@ namespace NKikimr::NOlap::NReader::NTrivial {
 LWTRACE_USING(YDB_CS_DATA_SOURCE);
 
 namespace {
-
-void SetRowCount(NColumnShard::TMeasurement& measurement, ui32 rows) {
-    measurement.SetCount(1);
-    measurement.SetSum(rows);
-}
 
 [[nodiscard]] TConclusionStatus ApplyStepFilter(
     NCommon::IDataSource& source, const IFetchingStep& step, const NArrow::TColumnFilter* filter, auto mutableDetails) {
@@ -40,10 +36,10 @@ void SetRowCount(NColumnShard::TMeasurement& measurement, ui32 rows) {
         description.SetName(step.GetName());
         auto* details = (description.*mutableDetails)();
         if (inputRows) {
-            SetRowCount(*details->MutableInputRows(), *inputRows);
+            NKqp::SetSingleMeasurement(*details->MutableInputRows(), *inputRows);
         }
         if (const auto outputRows = data.GetTable().GetRecordsCountActualOptional()) {
-            SetRowCount(*details->MutableOutputRows(), *outputRows);
+            NKqp::SetSingleMeasurement(*details->MutableOutputRows(), *outputRows);
         }
         if (!filter && description.HasDeletionFilter()) {
             description.MutableDeletionFilter()->SetSkipped(1);
@@ -512,7 +508,7 @@ void TDuplicateFilter::TFilterSubscriber::OnFilterReady(NArrow::TColumnFilter&& 
             if (const auto rows = source.GetStageData().GetTable().GetRecordsCountActualOptional()) {
                 NColumnShard::TStep description;
                 description.SetName(step.GetName());
-                SetRowCount(*description.MutableDuplicateFilter()->MutableOutputRows(), *rows);
+                NKqp::SetSingleMeasurement(*description.MutableDuplicateFilter()->MutableOutputRows(), *rows);
                 stepCounters->AddStepDetails(step.GetMetastepKind(), description);
             }
         }
@@ -550,7 +546,7 @@ TConclusion<TExecutionResult> TDuplicateFilter::DoExecuteInplace(NCommon::IDataS
         if (const auto rows = source.GetStageData().GetTable().GetRecordsCountActualOptional()) {
             NColumnShard::TStep description;
             description.SetName(GetName());
-            SetRowCount(*description.MutableDuplicateFilter()->MutableInputRows(), *rows);
+            NKqp::SetSingleMeasurement(*description.MutableDuplicateFilter()->MutableInputRows(), *rows);
             stepCounters->AddStepDetails(GetMetastepKind(), description);
         }
     }

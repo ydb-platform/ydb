@@ -1680,7 +1680,7 @@ TJoinTestData InnerJoinNullKeysDoNotMatchByDefaultTestData() {
     return td;
 }
 
-TJoinTestData CompositeNullTupleKeyTestData(EJoinKind kind, bool optionalOuter, bool leftIsBuild) {
+TJoinTestData CompositeNullTupleKeyTestData(EJoinKind kind, bool optionalOuter, bool leftIsBuild, bool equalNulls = false) {
     TJoinTestData td;
     auto& setup = *td.Setup;
     TProgramBuilder& pb = *setup.PgmBuilder;
@@ -1709,6 +1709,7 @@ TJoinTestData CompositeNullTupleKeyTestData(EJoinKind kind, bool optionalOuter, 
         pb.NewTuple({pb.NewDataLiteral<i32>(-1), key(10, 0)}),
         pb.NewTuple({pb.NewDataLiteral<i32>(-2), key(std::nullopt, 2)}),
         pb.NewTuple({pb.NewDataLiteral<i32>(-3), key(10, std::nullopt)}),
+        pb.NewTuple({pb.NewDataLiteral<i32>(-5), key(std::nullopt, 3)}),
     };
     if (optionalOuter) {
         leftRows.push_back(pb.NewTuple({optI32(4), pb.NewEmptyOptional(keyType)}));
@@ -1719,9 +1720,18 @@ TJoinTestData CompositeNullTupleKeyTestData(EJoinKind kind, bool optionalOuter, 
     td.Right = makeList(pb.NewTupleType({idType, keyType}), std::move(rightRows));
 
     if (kind == EJoinKind::Inner) {
-        td.Result = makeList(pb.NewTupleType({optInt, keyType, idType, keyType}), {
+        TRuntimeNode::TList rows = {
             pb.NewTuple({optI32(std::nullopt), key(10, 0), pb.NewDataLiteral<i32>(-1), key(10, 0)}),
-        });
+        };
+        if (equalNulls) {
+            td.JoinSettings.EqualNullsKeys = {0};
+            rows.push_back(pb.NewTuple({optI32(2), key(std::nullopt, 2), pb.NewDataLiteral<i32>(-2), key(std::nullopt, 2)}));
+            if (optionalOuter) {
+                const auto nullKey = pb.NewEmptyOptional(keyType);
+                rows.push_back(pb.NewTuple({optI32(4), nullKey, pb.NewDataLiteral<i32>(-4), nullKey}));
+            }
+        }
+        td.Result = makeList(pb.NewTupleType({optInt, keyType, idType, keyType}), std::move(rows));
     } else {
         auto* rightKeyType = pb.NewOptionalType(tupleType);
         const auto rightKey = optionalOuter ? key(10, 0) : pb.NewOptional(key(10, 0));
@@ -4010,6 +4020,11 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
     Y_UNIT_TEST_TWIN(TestInnerJoinTupleWithInnerNull, BlockJoin) {
         Test(CompositeNullTupleKeyTestData(EJoinKind::Inner, false, false), BlockJoin);
         Test(CompositeNullTupleKeyTestData(EJoinKind::Inner, false, true), BlockJoin);
+    }
+
+    Y_UNIT_TEST_QUAD(TestInnerJoinTupleEqualNulls, BlockJoin, LeftIsBuild) {
+        Test(CompositeNullTupleKeyTestData(EJoinKind::Inner, false, LeftIsBuild, true), BlockJoin);
+        Test(CompositeNullTupleKeyTestData(EJoinKind::Inner, true, LeftIsBuild, true), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestInnerJoinDoubleKeys, BlockJoin) {

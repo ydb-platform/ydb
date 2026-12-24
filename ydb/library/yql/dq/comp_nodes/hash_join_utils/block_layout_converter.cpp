@@ -478,10 +478,13 @@ public:
         for (size_t i = 0; i < Children_.size(); i++) {
             std::vector<IColumnDataExtractor*> childInner;
             Children_[i]->AppendInnerExtractors(childInner);
+            Y_ENSURE(offset <= bytes.size() && childInner.size() <= bytes.size() - offset,
+                     "Tuple child " << i << " exceeds packed column count");
             TVector<ui64> childBytes(bytes.begin() + offset, bytes.begin() + offset + childInner.size());
             offset += childInner.size();
             reservedChildren.push_back(Children_[i]->ReserveArray(childBytes, len));
         }
+        Y_ENSURE(offset == bytes.size(), "Unexpected packed column count for tuple");
 
         return arrow::ArrayData::Make(ArrowType_, len, {std::move(nullBitmap)}, std::move(reservedChildren));
     }

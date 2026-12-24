@@ -64,7 +64,8 @@ public:
 
     void Bootstrap(const TActorContext& ctx) {
         TBase::Become(&TPublicHttpActor::StateWork);
-        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> ev = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(Config.GetPort()));
+        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> ev =
+            THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(Config.GetPort()));
         ev->Secure = Config.GetSecure();
         ev->CertificateFile = Config.GetCert();
         ev->PrivateKeyFile = Config.GetKey();

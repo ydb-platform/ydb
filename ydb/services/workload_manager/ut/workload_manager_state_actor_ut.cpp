@@ -111,7 +111,8 @@ struct TFixture {
     void InjectPoolInfo(const TString& poolId) {
         NResourcePool::TPoolSettings poolSettings;
         poolSettings.ConcurrentQueryLimit = 10;
-        Runtime.Send(IEventHandle::Create(StateActor, Sender, NActors::NewEvent<TEvUpdatePoolInfo>(TEST_DB, poolId, poolSettings, std::nullopt)));
+        Runtime.Send(
+            IEventHandle::Create(StateActor, Sender, NActors::NewEvent<TEvUpdatePoolInfo>(TEST_DB, poolId, poolSettings, std::nullopt)));
     }
 
     void Sync(const TString& probePoolId) {
@@ -247,13 +248,15 @@ Y_UNIT_TEST_SUITE(WorkloadManagerStateActor) {
             fx.StateActor, fx.Sender, NActors::NewEvent<TEvUpdatePoolInfo>("/Root/db1", "poolA", NResourcePool::TPoolSettings{}, std::nullopt)));
 
         // First deletion signal marks expired and re-subscribes (in-flight was empty).
-        fx.Runtime.Send(IEventHandle::Create(fx.StateActor, fx.Sender, NActors::NewEvent<TEvUpdatePoolInfo>("/Root/db1", "poolA", std::nullopt, std::nullopt)));
+        fx.Runtime.Send(IEventHandle::Create(
+            fx.StateActor, fx.Sender, NActors::NewEvent<TEvUpdatePoolInfo>("/Root/db1", "poolA", std::nullopt, std::nullopt)));
         auto resub = fx.Runtime.GrabEdgeEvent<TEvSubscribeOnPoolChanges>(fx.ServicesEdge, WAIT_TIMEOUT);
         UNIT_ASSERT_VALUES_EQUAL(resub->Get()->PoolId, "poolA");
 
         // Second deletion signal (or duplicate expiration) should not fire another
         // subscribe. Probe with a different pool to force a next event.
-        fx.Runtime.Send(IEventHandle::Create(fx.StateActor, fx.Sender, NActors::NewEvent<TEvUpdatePoolInfo>("/Root/db1", "poolA", std::nullopt, std::nullopt)));
+        fx.Runtime.Send(IEventHandle::Create(
+            fx.StateActor, fx.Sender, NActors::NewEvent<TEvUpdatePoolInfo>("/Root/db1", "poolA", std::nullopt, std::nullopt)));
         fx.Runtime.Send(IEventHandle::Create(fx.StateActor, fx.Sender, NActors::NewEvent<TEvEnsurePoolSubscribed>("/Root/db1", "poolB")));
 
         auto next = fx.Runtime.GrabEdgeEvent<TEvSubscribeOnPoolChanges>(fx.ServicesEdge, WAIT_TIMEOUT);

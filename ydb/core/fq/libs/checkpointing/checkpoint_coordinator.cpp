@@ -240,8 +240,8 @@ void TCheckpointCoordinator::Handle(const TEvCheckpointStorage::TEvRegisterCoord
             {"stateLoadMode", FederatedQuery::StateLoadMode_Name(StateLoadMode)},
             {"loadGraphDescription", loadGraphDescription});
         Send(StorageProxy, NActors::NewEvent<TEvCheckpointStorage::TEvGetCheckpointsMetadataRequest>(CoordinatorId.GraphId,
-                               TVector<ECheckpointStatus>{ ECheckpointStatus::PendingCommit, ECheckpointStatus::Completed }, 1, loadGraphDescription),
-            IEventHandle::FlagTrackDelivery);
+                               TVector<ECheckpointStatus>{ ECheckpointStatus::PendingCommit, ECheckpointStatus::Completed }, 1,
+                               loadGraphDescription), IEventHandle::FlagTrackDelivery);
     } else if (StateLoadMode == FederatedQuery::StateLoadMode::EMPTY) {
         ++*Metrics.StartedFromEmptyCheckpoint;
         CheckpointIdGenerator = std::make_unique<TCheckpointIdGenerator>(CoordinatorId);
@@ -670,8 +670,8 @@ void TCheckpointCoordinator::Handle(const NYql::NDq::TEvDqCompute::TEvSaveTaskSt
                 {"coordinatorId", CoordinatorId},
                 {"checkpointId", checkpointId});
             CheckpointingSnapshotRotationIndex = CheckpointingSnapshotRotationPeriod;   // Next checkpoint is snapshot.
-            Send(StorageProxy, NActors::NewEvent<TEvCheckpointStorage::TEvAbortCheckpointRequest>(CoordinatorId, checkpointId, "Can't save node state"),
-                IEventHandle::FlagTrackDelivery);
+            Send(StorageProxy, NActors::NewEvent<TEvCheckpointStorage::TEvAbortCheckpointRequest>(CoordinatorId, checkpointId,
+                                   "Can't save node state"), IEventHandle::FlagTrackDelivery);
             FailedZeroCheckpoint = InitingZeroCheckpoint;
         } else {
             YDB_LOG_INFO("Got all acks, changing checkpoint status to 'PendingCommit'",

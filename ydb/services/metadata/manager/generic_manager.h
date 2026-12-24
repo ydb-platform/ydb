@@ -70,8 +70,8 @@ protected:
                 case EActivityType::Undefined:
                     return NThreading::MakeFuture<TYqlConclusionStatus>(TYqlConclusionStatus::Fail("undefined action type"));
             }
-            TActivationContext::Send(
-                IEventHandle::Create(NProvider::MakeServiceId(nodeId), {}, NActors::NewEvent<NProvider::TEvObjectsOperation>(modifyObjectCommand)));
+            TActivationContext::Send(IEventHandle::Create(
+                NProvider::MakeServiceId(nodeId), {}, NActors::NewEvent<NProvider::TEvObjectsOperation>(modifyObjectCommand)));
         }
         return promise;
     }

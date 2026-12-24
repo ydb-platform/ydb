@@ -463,8 +463,9 @@ void TActorCoordinator::Handle(NActors::TEvents::TEvUndelivered::TPtr& ev) {
         YDB_LOG_INFO("TEvUndelivered, from nodes manager",
             {"logPrefix", LogPrefix},
             {"reason", ev->Get()->Reason});
-        NActors::TActivationContext::Schedule(NodesManagerRetryPeriod,
-            IEventHandle::Create(NodesManagerId, SelfId(), NActors::NewEvent<NFq::TEvNodesManager::TEvGetNodesRequest>(), IEventHandle::FlagTrackDelivery));
+        NActors::TActivationContext::Schedule(
+            NodesManagerRetryPeriod, IEventHandle::Create(NodesManagerId, SelfId(),
+                                         NActors::NewEvent<NFq::TEvNodesManager::TEvGetNodesRequest>(), IEventHandle::FlagTrackDelivery));
         return;
     }
 

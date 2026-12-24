@@ -111,8 +111,8 @@ private:
     }
 
     void SendResolvedEndpointsAndDie() {
-        Send(Sender,
-            NActors::NewEvent<TEvents::TEvEndpointResponse>(NYql::TDatabaseResolverResponse(std::move(DatabaseId2Description), Issues.Empty(), Issues)));
+        Send(Sender, NActors::NewEvent<TEvents::TEvEndpointResponse>(
+                         NYql::TDatabaseResolverResponse(std::move(DatabaseId2Description), Issues.Empty(), Issues)));
         PassAway();
         YDB_LOG_DEBUG("ResponseProcessor::SendResolvedEndpointsAndDie: passed away",
             {"traceId", TraceId});
@@ -607,7 +607,8 @@ private:
                 Register(new TResponseProcessor(ev->Sender, Cache, ready, requests, TraceId, ev->Get()->MdbEndpointGenerator, Parsers));
 
             for (const auto& [request, _] : requests) {
-                TActivationContext::Send(IEventHandle::Create(HttpProxy, helper, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(request)));
+                TActivationContext::Send(
+                    IEventHandle::Create(HttpProxy, helper, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(request)));
             }
         } else {
             SendResponse(ev->Sender, std::move(ready));

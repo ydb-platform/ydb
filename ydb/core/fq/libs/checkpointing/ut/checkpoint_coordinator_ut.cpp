@@ -211,7 +211,8 @@ struct TTestBootstrap: public TTestActorRuntime {
     }
 
     void MockRegisterCoordinatorResponseEvent(NYql::TIssues issues = NYql::TIssues()) {
-        Send(IEventHandle::Create(CheckpointCoordinator, StorageProxy, NActors::NewEvent<TEvCheckpointStorage::TEvRegisterCoordinatorResponse>(std::move(issues))));
+        Send(IEventHandle::Create(
+            CheckpointCoordinator, StorageProxy, NActors::NewEvent<TEvCheckpointStorage::TEvRegisterCoordinatorResponse>(std::move(issues))));
     }
 
     void MockNewCheckpointCoordinatorAckEvent(TActorId& sender) {
@@ -256,18 +257,18 @@ struct TTestBootstrap: public TTestActorRuntime {
     }
 
     void MockCompleteCheckpointResponse(TCheckpointId& checkpointId, NYql::TIssues issues = NYql::TIssues()) {
-        Send(IEventHandle::Create(
-            CheckpointCoordinator, StorageProxy, NActors::NewEvent<TEvCheckpointStorage::TEvCompleteCheckpointResponse>(checkpointId, std::move(issues))));
+        Send(IEventHandle::Create(CheckpointCoordinator, StorageProxy,
+            NActors::NewEvent<TEvCheckpointStorage::TEvCompleteCheckpointResponse>(checkpointId, std::move(issues))));
     }
 
     void MockAbortCheckpointResponse(TCheckpointId& checkpointId, NYql::TIssues issues = NYql::TIssues()) {
-        Send(IEventHandle::Create(
-            CheckpointCoordinator, StorageProxy, NActors::NewEvent<TEvCheckpointStorage::TEvAbortCheckpointResponse>(checkpointId, std::move(issues))));
+        Send(IEventHandle::Create(CheckpointCoordinator, StorageProxy,
+            NActors::NewEvent<TEvCheckpointStorage::TEvAbortCheckpointResponse>(checkpointId, std::move(issues))));
     }
 
     void MockScheduleCheckpointing() {
-        Send(IEventHandle::Create(
-            CheckpointCoordinator, CheckpointCoordinator, NActors::NewEvent<TEvCheckpointCoordinator::TEvScheduleCheckpointing>(/* waitStatistics */ false)));
+        Send(IEventHandle::Create(CheckpointCoordinator, CheckpointCoordinator,
+            NActors::NewEvent<TEvCheckpointCoordinator::TEvScheduleCheckpointing>(/* waitStatistics */ false)));
     }
 
     void MockRunGraph() {

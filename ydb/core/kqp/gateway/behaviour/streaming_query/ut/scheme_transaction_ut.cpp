@@ -136,7 +136,8 @@ struct TFixture {
     }
 
     void ReplyNavigation(TEvTxProxySchemeCache::TEvNavigateKeySet::TPtr ev) {
-        Runtime.Send(IEventHandle::Create(Actor, Cache, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(ev->Get()->Request))));
+        Runtime.Send(IEventHandle::Create(
+            Actor, Cache, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(ev->Get()->Request))));
     }
 
     static void Allow(TNavigate::TEntry& entry, ui32 access = NACLib::CreateTable | NACLib::AlterSchema) {
@@ -166,13 +167,14 @@ struct TFixture {
 
     void Connect(ui32 node = 0, size_t index = 0, ui64 generation = Generation, NKikimrProto::EReplyStatus status = NKikimrProto::OK,
         bool leader = true) {
-        Runtime.Send(IEventHandle::Create(Actor, Pipe(index),
-            NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(SchemeShard, status, Pipe(index), node ? RemoteMetadata : Tablet, leader, false, generation)));
+        Runtime.Send(IEventHandle::Create(Actor, Pipe(index), NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(SchemeShard, status,
+                                                                  Pipe(index), node ? RemoteMetadata : Tablet, leader, false, generation)));
     }
 
     void Allocate() {
         Runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(Proxy);
-        Runtime.Send(IEventHandle::Create(Actor, Proxy, NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxIdResult>(TxId, NTxProxy::TTxProxyServices{}, TIntrusivePtr<NTxProxy::TTxProxyMon>{})));
+        Runtime.Send(IEventHandle::Create(Actor, Proxy, NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxIdResult>(TxId,
+                                                            NTxProxy::TTxProxyServices{}, TIntrusivePtr<NTxProxy::TTxProxyMon>{})));
     }
 
     auto Proposal() {
@@ -457,12 +459,15 @@ Y_UNIT_TEST_SUITE(StreamingQuerySchemeTransaction) {
         f.Connect();
         f.Runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(f.Proxy);
         const auto oldPipe = f.Pipe();
-        f.Runtime.Send(IEventHandle::Create(f.Actor, oldPipe, NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(TFixture::SchemeShard, oldPipe, f.Tablet)));
+        f.Runtime.Send(IEventHandle::Create(
+            f.Actor, oldPipe, NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(TFixture::SchemeShard, oldPipe, f.Tablet)));
         const auto newPipe = f.Pipe(1);
-        f.Runtime.Send(IEventHandle::Create(f.Actor, f.Proxy, NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxIdResult>(TFixture::TxId, NTxProxy::TTxProxyServices{}, TIntrusivePtr<NTxProxy::TTxProxyMon>{})));
+        f.Runtime.Send(IEventHandle::Create(f.Actor, f.Proxy, NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxIdResult>(TFixture::TxId,
+                                                                  NTxProxy::TTxProxyServices{}, TIntrusivePtr<NTxProxy::TTxProxyMon>{})));
         // Late notifications from the old pipe must not reconnect or fail the actor.
         f.Connect();
-        f.Runtime.Send(IEventHandle::Create(f.Actor, oldPipe, NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(TFixture::SchemeShard, oldPipe, f.Tablet)));
+        f.Runtime.Send(IEventHandle::Create(
+            f.Actor, oldPipe, NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(TFixture::SchemeShard, oldPipe, f.Tablet)));
         f.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
         UNIT_ASSERT_VALUES_EQUAL(f.Proposals, 0);
         f.Connect(0, 1, TFixture::Generation + 1);
@@ -486,7 +491,8 @@ Y_UNIT_TEST_SUITE(StreamingQuerySchemeTransaction) {
         if constexpr (Accepted) {
             f.Accept();
         }
-        f.Runtime.Send(IEventHandle::Create(f.Actor, f.Pipe(), NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(TFixture::SchemeShard, f.Pipe(), f.Tablet)));
+        f.Runtime.Send(IEventHandle::Create(
+            f.Actor, f.Pipe(), NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(TFixture::SchemeShard, f.Pipe(), f.Tablet)));
         f.Response(TStatus::ProxyShardNotAvailable, NKikimrScheme::StatusNotAvailable);
         UNIT_ASSERT_VALUES_EQUAL(f.Pipes.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(f.Proposals, 1);

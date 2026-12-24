@@ -912,7 +912,8 @@ std::function<void()> TStreamingTestFixture::BlockCheckpointCreation(std::option
 
     return [&runtime, blockers = std::move(blockers)] {
         for (const auto& blocker : blockers) {
-            runtime.Send(IEventHandle::Create(blocker, TActorId(), NActors::NewEvent<TEvents::TEvWakeup>()), blocker.NodeId() - runtime.GetFirstNodeId());
+            runtime.Send(
+                IEventHandle::Create(blocker, TActorId(), NActors::NewEvent<TEvents::TEvWakeup>()), blocker.NodeId() - runtime.GetFirstNodeId());
         }
     };
 }

@@ -249,7 +249,8 @@ private:
                     future.TryRethrow();
                     as->Send(IEventHandle::Create(self, self, NActors::NewEvent<TEvPrivate::TEvCheckListStreamsResponse>(), 0));
                 } catch (...) {
-                    as->Send(IEventHandle::Create(self, self, NActors::NewEvent<TEvPrivate::TEvCheckListStreamsResponse>(CurrentExceptionMessage()), 0));
+                    as->Send(IEventHandle::Create(
+                        self, self, NActors::NewEvent<TEvPrivate::TEvCheckListStreamsResponse>(CurrentExceptionMessage()), 0));
                 }
             });
     }

@@ -187,8 +187,9 @@ private:
             {"ticket", NKikimr::MaskTicket(Token)},
             {"error", message});
         Counters->Error->Inc();
-        Send(Sender, NActors::NewEvent<NFq::TEvTestConnection::TEvTestConnectionResponse>(NYql::TIssues{ MakeErrorIssue(NFq::TIssuesIds::BAD_REQUEST,
-                         "Object Storage: " + message) }), 0, Cookie);
+        Send(Sender,
+            NActors::NewEvent<NFq::TEvTestConnection::TEvTestConnectionResponse>(
+                NYql::TIssues{ MakeErrorIssue(NFq::TIssuesIds::BAD_REQUEST, "Object Storage: " + message) }), 0, Cookie);
         DestroyActor(false /* success */);
     }
 

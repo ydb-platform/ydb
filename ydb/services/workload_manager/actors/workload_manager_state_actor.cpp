@@ -106,8 +106,9 @@ public:
 
     void Bootstrap() {
         Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
-            NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(std::initializer_list<ui32>{ (ui32)NKikimrConsole::TConfigItem::FeatureFlagsItem,
-                (ui32)NKikimrConsole::TConfigItem::WorkloadManagerConfigItem }), IEventHandle::FlagTrackDelivery);
+            NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(std::initializer_list<ui32>{
+                (ui32)NKikimrConsole::TConfigItem::FeatureFlagsItem, (ui32)NKikimrConsole::TConfigItem::WorkloadManagerConfigItem }),
+            IEventHandle::FlagTrackDelivery);
 
         ApplyConfig(AppData()->FeatureFlags, AppData()->WorkloadManagerConfig);
 
@@ -118,7 +119,8 @@ public:
         Gateway_->OnUnregistered();
         UnsubscribeFromMetadataForClassifiers();
 
-        Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()), NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvRemoveConfigSubscriptionRequest>());
+        Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
+            NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvRemoveConfigSubscriptionRequest>());
 
         TActorBootstrapped::PassAway();
     }

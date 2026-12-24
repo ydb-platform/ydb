@@ -155,7 +155,8 @@ public:
         TActorId sender = GetRuntime()->AllocateEdgeActor();
         auto request = NActors::MakeEventUnique<TEvCheckpointStorage::TEvRegisterCoordinatorRequest>(coordinatorId);
 
-        GetRuntime()->Send(IEventHandle::Create(NYql::NDq::MakeCheckpointStorageID(), sender, request.release(), IEventHandle::FlagTrackDelivery));
+        GetRuntime()->Send(
+            IEventHandle::Create(NYql::NDq::MakeCheckpointStorageID(), sender, request.release(), IEventHandle::FlagTrackDelivery));
 
         TAutoPtr<IEventHandle> handle;
 
@@ -194,9 +195,9 @@ public:
         TActorId sender = GetRuntime()->AllocateEdgeActor();
 
         TCoordinatorId coordinatorId(graphId, generation);
-        GetRuntime()->Send(IEventHandle::Create(NYql::NDq::MakeCheckpointStorageID(), sender,
-            NActors::NewEvent<TEvCheckpointStorage::TEvCreateCheckpointRequest>(
-                coordinatorId, checkpointId, 0, NProto::TCheckpointGraphDescription())));
+        GetRuntime()->Send(IEventHandle::Create(
+            NYql::NDq::MakeCheckpointStorageID(), sender, NActors::NewEvent<TEvCheckpointStorage::TEvCreateCheckpointRequest>(coordinatorId,
+                                                              checkpointId, 0, NProto::TCheckpointGraphDescription())));
 
         CheckCheckpointResponse<TEvCheckpointStorage::TEvCreateCheckpointResponse>(checkpointId, expectFailure);
     }
@@ -243,8 +244,8 @@ public:
     TCheckpoints GetCheckpoints(const TString& graphId)
     {
         TActorId sender = GetRuntime()->AllocateEdgeActor();
-        GetRuntime()->Send(IEventHandle::Create(NYql::NDq::MakeCheckpointStorageID(), sender,
-            NActors::NewEvent<TEvCheckpointStorage::TEvGetCheckpointsMetadataRequest>(graphId)));
+        GetRuntime()->Send(IEventHandle::Create(
+            NYql::NDq::MakeCheckpointStorageID(), sender, NActors::NewEvent<TEvCheckpointStorage::TEvGetCheckpointsMetadataRequest>(graphId)));
 
         TAutoPtr<IEventHandle> handle;
         auto* event = GetRuntime()->template GrabEdgeEvent<TEvCheckpointStorage::TEvGetCheckpointsMetadataResponse>(handle);
@@ -622,8 +623,8 @@ public:
 
         // Send TEvDeleteGraphRequest event to StorageProxy
         auto sender = GetRuntime()->AllocateEdgeActor();
-        GetRuntime()->Send(IEventHandle::Create(NYql::NDq::MakeCheckpointStorageID(), sender,
-            NActors::NewEvent<TEvCheckpointStorage::TEvDeleteGraphRequest>(GraphId)));
+        GetRuntime()->Send(IEventHandle::Create(
+            NYql::NDq::MakeCheckpointStorageID(), sender, NActors::NewEvent<TEvCheckpointStorage::TEvDeleteGraphRequest>(GraphId)));
 
         // Wait for the response
         TAutoPtr<IEventHandle> handle;

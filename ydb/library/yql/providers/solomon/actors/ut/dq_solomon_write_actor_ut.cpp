@@ -207,7 +207,8 @@ struct TBatchingFixture {
     void Execute(TCallback callback) {
         auto promise = NThreading::NewPromise();
         std::exception_ptr error;
-        Runtime.Send(NActors::IEventHandle::Create(ComputeId, {}, NActors::NewEvent<TEvPrivate::TEvExecute>(promise, std::move(callback), error)));
+        Runtime.Send(
+            NActors::IEventHandle::Create(ComputeId, {}, NActors::NewEvent<TEvPrivate::TEvExecute>(promise, std::move(callback), error)));
         NActors::TDispatchOptions options;
         options.CustomFinalCondition = [&] {
             return promise.GetFuture().HasValue();

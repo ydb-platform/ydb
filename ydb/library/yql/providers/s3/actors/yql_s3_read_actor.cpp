@@ -244,7 +244,8 @@ struct TRetryStuff {
 };
 
 void OnDownloadStart(TActorSystem* actorSystem, const TActorId& self, const TActorId& parent, CURLcode curlResponseCode, long httpResponseCode) {
-    actorSystem->Send(IEventHandle::Create(self, parent, NActors::NewEvent<TEvS3Provider::TEvDownloadStart>(curlResponseCode, httpResponseCode)));
+    actorSystem->Send(
+        IEventHandle::Create(self, parent, NActors::NewEvent<TEvS3Provider::TEvDownloadStart>(curlResponseCode, httpResponseCode)));
 }
 
 void OnNewData(TActorSystem* actorSystem, const TActorId& self, const TActorId& parent, IHTTPGateway::TCountedContent&& data) {
@@ -253,7 +254,8 @@ void OnNewData(TActorSystem* actorSystem, const TActorId& self, const TActorId& 
 
 void OnDownloadFinished(
     TActorSystem* actorSystem, const TActorId& self, const TActorId& parent, size_t pathIndex, CURLcode curlResponseCode, TIssues issues) {
-    actorSystem->Send(IEventHandle::Create(self, parent, NActors::NewEvent<TEvS3Provider::TEvDownloadFinish>(pathIndex, curlResponseCode, std::move(issues))));
+    actorSystem->Send(
+        IEventHandle::Create(self, parent, NActors::NewEvent<TEvS3Provider::TEvDownloadFinish>(pathIndex, curlResponseCode, std::move(issues))));
 }
 
 void DownloadStart(const TRetryStuff::TPtr& retryStuff, TActorSystem* actorSystem, const TActorId& self, const TActorId& parent,
@@ -454,7 +456,8 @@ public:
                     working_buffer = NDB::BufferBase::Buffer(rawData, rawData + RawDataBuffer.size());
                     return true;
                 } else if (Coro->InputBuffer) {
-                    Coro->Send(Coro->DecompressorActorId, NActors::NewEvent<TEvS3Provider::TEvDecompressDataRequest>(std::move(Coro->InputBuffer)));
+                    Coro->Send(
+                        Coro->DecompressorActorId, NActors::NewEvent<TEvS3Provider::TEvDecompressDataRequest>(std::move(Coro->InputBuffer)));
                     Coro->InputBuffer.clear();
                     if (Coro->InputFinished && Coro->DeferredDataParts.empty()) {
                         Coro->FinishDecompressor();
@@ -681,8 +684,8 @@ public:
     static void OnResult(
         TActorSystem* actorSystem, TActorId selfId, TEvS3Provider::TReadRange range, ui64 cookie, IHTTPGateway::TResult&& result) {
         if (result.Issues) {
-            actorSystem->Send(
-                IEventHandle::Create(selfId, TActorId{}, NActors::NewEvent<TEvS3Provider::TEvReadResult2>(range, std::move(result.Issues)), 0, cookie));
+            actorSystem->Send(IEventHandle::Create(
+                selfId, TActorId{}, NActors::NewEvent<TEvS3Provider::TEvReadResult2>(range, std::move(result.Issues)), 0, cookie));
         } else if (const auto httpCode = result.Content.HttpResponseCode; httpCode < 200 || httpCode >= 300) {
             const TString response = result.Content.Extract();
             TString s3ErrorCode;
@@ -691,11 +694,11 @@ public:
                 message = response;
             }
             SubstGlobal(message, '\r', ' ');
-            actorSystem->Send(IEventHandle::Create(
-                selfId, TActorId{}, NActors::NewEvent<TEvS3Provider::TEvReadResult2>(range, BuildIssues(httpCode, s3ErrorCode, message)), 0, cookie));
+            actorSystem->Send(IEventHandle::Create(selfId, TActorId{},
+                NActors::NewEvent<TEvS3Provider::TEvReadResult2>(range, BuildIssues(httpCode, s3ErrorCode, message)), 0, cookie));
         } else {
-            actorSystem->Send(
-                IEventHandle::Create(selfId, TActorId{}, NActors::NewEvent<TEvS3Provider::TEvReadResult2>(range, std::move(result.Content)), 0, cookie));
+            actorSystem->Send(IEventHandle::Create(
+                selfId, TActorId{}, NActors::NewEvent<TEvS3Provider::TEvReadResult2>(range, std::move(result.Content)), 0, cookie));
         }
     }
 
@@ -849,7 +852,8 @@ public:
         if (SourceContext->Add(size, SelfActorId, DownstreamPaused)) {
             SetDownstreamPause(true);
         }
-        Send(ParentActorId, NActors::NewEvent<TEvS3Provider::TEvNextRecordBatch>(convertedBatch, PathIndex, TakeIngressDelta(), TakeCpuTimeDelta()));
+        Send(ParentActorId,
+            NActors::NewEvent<TEvS3Provider::TEvNextRecordBatch>(convertedBatch, PathIndex, TakeIngressDelta(), TakeCpuTimeDelta()));
     }
 
     ui64 ChooseBatchRows(const parquet::RowGroupMetaData& rowGroupMetadata, const std::vector<int>& columnIndices) const {
@@ -1148,7 +1152,8 @@ public:
                 if (SourceContext->Add(size, SelfActorId, DownstreamPaused)) {
                     SetDownstreamPause(true);
                 }
-                Send(ParentActorId, NActors::NewEvent<TEvS3Provider::TEvNextRecordBatch>(convertedBatch, PathIndex, TakeIngressDelta(), TakeCpuTimeDelta()));
+                Send(ParentActorId,
+                    NActors::NewEvent<TEvS3Provider::TEvNextRecordBatch>(convertedBatch, PathIndex, TakeIngressDelta(), TakeCpuTimeDelta()));
                 numRows += batch->num_rows();
             }
             if (StopIfConsumedEnough(numRows)) {
@@ -1342,10 +1347,10 @@ public:
             }
             // Serialize installing the new cancel hook with cancellation in the reader's mailbox.
             // Through the activation context, like TActorCoroImpl::Schedule: the coroutine runs on the actor thread.
-            TActivationContext::Schedule(
-                *RetryStuff->NextRetryDelay, IEventHandle::Create(SelfActorId, SelfActorId,
-                                                 NActors::NewEvent<TEvS3Provider::TEvRetryEventFunc>(std::bind(&DownloadStart, RetryStuff, GetActorSystem(),
-                                                     SelfActorId, ParentActorId, PathIndex, HttpInflightSize, std::move(retryContext)))));
+            TActivationContext::Schedule(*RetryStuff->NextRetryDelay,
+                IEventHandle::Create(SelfActorId, SelfActorId,
+                    NActors::NewEvent<TEvS3Provider::TEvRetryEventFunc>(std::bind(&DownloadStart, RetryStuff, GetActorSystem(), SelfActorId,
+                        ParentActorId, PathIndex, HttpInflightSize, std::move(retryContext)))));
             if (!InputBuffer.empty()) {
                 RetryStuff->Offset -= InputBuffer.size();
                 RetryStuff->SizeLimit += InputBuffer.size();
@@ -1580,7 +1585,8 @@ private:
         if (issues) {
             OnFatalError(std::move(issues), FatalCode);
         } else {
-            Send(ParentActorId, NActors::NewEvent<TEvS3Provider::TEvFileFinished>(PathIndex, TakeIngressDelta(), TakeCpuTimeDelta(), RetryStuff->SizeLimit));
+            Send(ParentActorId,
+                NActors::NewEvent<TEvS3Provider::TEvFileFinished>(PathIndex, TakeIngressDelta(), TakeCpuTimeDelta(), RetryStuff->SizeLimit));
         }
     }
 

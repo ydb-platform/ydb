@@ -291,9 +291,9 @@ private:
         IHTTPGateway::TResult&& result) {
         const TString body = result.Content.Extract();
         if (result.Issues) {
-            actorSystem->Send(IEventHandle::Create(
-                parentId, selfId, NActors::NewEvent<TEvPrivate::TEvUploadError>(TStringBuilder() << "Create upload response issues is not empty, url: " << url,
-                                      requestId, body, result)));
+            actorSystem->Send(IEventHandle::Create(parentId, selfId,
+                NActors::NewEvent<TEvPrivate::TEvUploadError>(
+                    TStringBuilder() << "Create upload response issues is not empty, url: " << url, requestId, body, result)));
             return;
         }
 
@@ -301,17 +301,17 @@ private:
             const TS3Result s3Result(body);
             const auto& root = s3Result.GetRootNode();
             if (s3Result.IsError) {
-                actorSystem->Send(IEventHandle::Create(
-                    parentId, selfId, NActors::NewEvent<TEvPrivate::TEvUploadError>(TStringBuilder() << "Create upload operation failed, url: " << url,
-                                          requestId, body, result)));
+                actorSystem->Send(IEventHandle::Create(parentId, selfId,
+                    NActors::NewEvent<TEvPrivate::TEvUploadError>(
+                        TStringBuilder() << "Create upload operation failed, url: " << url, requestId, body, result)));
             } else if (root.Name() != "InitiateMultipartUploadResult") {
                 actorSystem->Send(IEventHandle::Create(parentId, selfId,
                     NActors::NewEvent<TEvPrivate::TEvUploadError>(TStringBuilder() << "Unexpected response on create upload: " << root.Name()
-                                                                    << ", url: " << url, requestId, body, result)));
+                                                                                   << ", url: " << url, requestId, body, result)));
             } else {
                 const NXml::TNamespacesForXPath nss(1U, { "s3", "http://s3.amazonaws.com/doc/2006-03-01/" });
-                actorSystem->Send(
-                    IEventHandle::Create(selfId, selfId, NActors::NewEvent<TEvPrivate::TEvUploadStarted>(root.Node("s3:UploadId", false, nss).Value<TString>())));
+                actorSystem->Send(IEventHandle::Create(
+                    selfId, selfId, NActors::NewEvent<TEvPrivate::TEvUploadStarted>(root.Node("s3:UploadId", false, nss).Value<TString>())));
             }
         } catch (const std::exception& ex) {
             actorSystem->Send(IEventHandle::Create(parentId, selfId,
@@ -325,20 +325,21 @@ private:
         const TString body = response.Content.Extract();
         if (response.Issues) {
             actorSystem->Send(IEventHandle::Create(parentId, selfId,
-                NActors::NewEvent<TEvPrivate::TEvUploadError>(TStringBuilder() << "Part " << index << " upload finish response issues is not empty, url: "
-                                                                << url, requestId, body, response)));
+                NActors::NewEvent<TEvPrivate::TEvUploadError>(
+                    TStringBuilder() << "Part " << index << " upload finish response issues is not empty, url: " << url, requestId, body,
+                    response)));
             return;
         }
 
         const auto& str = response.Content.Headers;
         const auto headerStr = str.substr(str.rfind("HTTP/"));
         if (const NHttp::THeaders headers(headerStr); headers.Has("Etag")) {
-            actorSystem->Send(
-                IEventHandle::Create(selfId, selfId, NActors::NewEvent<TEvPrivate::TEvUploadPartFinished>(size, index, TString(headers.Get("Etag")))));
-        } else {
             actorSystem->Send(IEventHandle::Create(
-                parentId, selfId, NActors::NewEvent<TEvPrivate::TEvUploadError>(TStringBuilder() << "Part " << index << " upload failed, url: " << url,
-                                      requestId, body, response)));
+                selfId, selfId, NActors::NewEvent<TEvPrivate::TEvUploadPartFinished>(size, index, TString(headers.Get("Etag")))));
+        } else {
+            actorSystem->Send(IEventHandle::Create(parentId, selfId,
+                NActors::NewEvent<TEvPrivate::TEvUploadError>(
+                    TStringBuilder() << "Part " << index << " upload failed, url: " << url, requestId, body, response)));
         }
     }
 
@@ -356,20 +357,21 @@ private:
             const TS3Result s3Result(body);
             const auto& root = s3Result.GetRootNode();
             if (s3Result.IsError) {
-                actorSystem->Send(IEventHandle::Create(
-                    parentId, selfId, NActors::NewEvent<TEvPrivate::TEvUploadError>(TStringBuilder() << "Multipart upload operation failed, url: " << url,
-                                          requestId, body, result)));
+                actorSystem->Send(IEventHandle::Create(parentId, selfId,
+                    NActors::NewEvent<TEvPrivate::TEvUploadError>(
+                        TStringBuilder() << "Multipart upload operation failed, url: " << url, requestId, body, result)));
             } else if (root.Name() != "CompleteMultipartUploadResult") {
                 actorSystem->Send(IEventHandle::Create(parentId, selfId,
-                    NActors::NewEvent<TEvPrivate::TEvUploadError>(TStringBuilder() << "Unexpected response on finish multipart upload: " << root.Name()
-                                                                    << ", url: " << url, requestId, body, result)));
+                    NActors::NewEvent<TEvPrivate::TEvUploadError>(TStringBuilder()
+                                                                      << "Unexpected response on finish multipart upload: " << root.Name()
+                                                                      << ", url: " << url, requestId, body, result)));
             } else {
                 actorSystem->Send(IEventHandle::Create(parentId, selfId, NActors::NewEvent<TEvPrivate::TEvUploadFinished>(key, url, sentSize)));
             }
         } catch (const std::exception& ex) {
             actorSystem->Send(IEventHandle::Create(parentId, selfId,
-                NActors::NewEvent<TEvPrivate::TEvUploadError>(TStringBuilder() << "Error on parse finish multipart upload response: " << ex.what()
-                                                                << ", url: " << url, requestId, body, result)));
+                NActors::NewEvent<TEvPrivate::TEvUploadError>(TStringBuilder() << "Error on parse finish multipart upload response: "
+                                                                               << ex.what() << ", url: " << url, requestId, body, result)));
         }
     }
 
@@ -389,15 +391,16 @@ private:
         const TString& requestId, ui64 sentSize, IHTTPGateway::TResult&& result) {
         const TString body = result.Content.Extract();
         if (result.Issues) {
-            actorSystem->Send(IEventHandle::Create(
-                parentId, selfId, NActors::NewEvent<TEvPrivate::TEvUploadError>(TStringBuilder() << "Upload finish response issues is not empty, url: " << url,
-                                      requestId, body, result)));
+            actorSystem->Send(IEventHandle::Create(parentId, selfId,
+                NActors::NewEvent<TEvPrivate::TEvUploadError>(
+                    TStringBuilder() << "Upload finish response issues is not empty, url: " << url, requestId, body, result)));
             return;
         }
 
         if (result.Content.HttpResponseCode >= 300) {
-            actorSystem->Send(IEventHandle::Create(parentId, selfId,
-                NActors::NewEvent<TEvPrivate::TEvUploadError>(TStringBuilder() << "Upload operation failed, url: " << url, requestId, body, result)));
+            actorSystem->Send(IEventHandle::Create(
+                parentId, selfId, NActors::NewEvent<TEvPrivate::TEvUploadError>(TStringBuilder() << "Upload operation failed, url: " << url,
+                                      requestId, body, result)));
         } else {
             actorSystem->Send(IEventHandle::Create(selfId, selfId, NActors::NewEvent<TEvPrivate::TEvUploadFinished>(key, url, sentSize)));
             actorSystem->Send(IEventHandle::Create(parentId, selfId, NActors::NewEvent<TEvPrivate::TEvUploadFinished>(key, url, sentSize)));

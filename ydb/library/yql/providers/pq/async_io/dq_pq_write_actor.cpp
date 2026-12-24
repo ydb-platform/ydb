@@ -324,7 +324,8 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
 
         TString GetSlowCheckpointDiagnostics(const ui64 sentSeqNo, const ui64 confirmedSeqNo) const {
             Y_VALIDATE(SelfId && SlowCheckpointMonitoringStarted, "Slow checkpoint monitoring is not started");
-            TActivationContext::Schedule(SLOW_CHECKPOINT_DURATION, IEventHandle::Create(SelfId, SelfId, NActors::NewEvent<TEvents::TEvWakeup>()));
+            TActivationContext::Schedule(
+                SLOW_CHECKPOINT_DURATION, IEventHandle::Create(SelfId, SelfId, NActors::NewEvent<TEvents::TEvWakeup>()));
 
             if (!PendingCheckpoint) {
                 return "";
@@ -368,7 +369,8 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
 
             if (!SlowCheckpointMonitoringStarted) {
                 SlowCheckpointMonitoringStarted = true;
-                TActivationContext::Schedule(SLOW_CHECKPOINT_DURATION, IEventHandle::Create(SelfId, SelfId, NActors::NewEvent<TEvents::TEvWakeup>()));
+                TActivationContext::Schedule(
+                    SLOW_CHECKPOINT_DURATION, IEventHandle::Create(SelfId, SelfId, NActors::NewEvent<TEvents::TEvWakeup>()));
             }
 
             Metrics.InFlyCheckpoints->Inc();

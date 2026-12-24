@@ -230,8 +230,8 @@ private:
 
     static void NotifyComputeActorWithError(
         TActorSystem* actorSystem, NActors::TActorId computeActorId, ui64 inputIndex, const NConnector::NApi::TError& error) {
-        actorSystem->Send(
-            computeActorId, NActors::NewEvent<TEvAsyncInputError>(inputIndex, NConnector::ErrorToIssues(error), NConnector::ErrorToDqStatus(error)));
+        actorSystem->Send(computeActorId,
+            NActors::NewEvent<TEvAsyncInputError>(inputIndex, NConnector::ErrorToIssues(error), NConnector::ErrorToDqStatus(error)));
         return;
     }
 

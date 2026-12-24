@@ -113,8 +113,8 @@ public:
         for (ui32 i = 0; i < nodesCount; ++i) {
             nodes.push_back(i);
         }
-        Runtime.Send(
-            NActors::IEventHandle::Create(Coordinator, Nameservice, NActors::NewEvent<TEvTenantNodeEnumerator::TEvLookupResult>("TenantName", std::move(nodes))));
+        Runtime.Send(NActors::IEventHandle::Create(
+            Coordinator, Nameservice, NActors::NewEvent<TEvTenantNodeEnumerator::TEvLookupResult>("TenantName", std::move(nodes))));
     }
 
     TActorSystemStub actorSystemStub;

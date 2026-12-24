@@ -356,7 +356,8 @@ private:
     void Execute(TCallback callback) {
         std::exception_ptr exception;
         auto promise = NThreading::NewPromise();
-        Runtime.Send(IEventHandle::Create(FakeActorId, Runtime.AllocateEdgeActor(), NActors::NewEvent<TEvPrivate::TEvExecute>(promise, callback, exception)));
+        Runtime.Send(IEventHandle::Create(
+            FakeActorId, Runtime.AllocateEdgeActor(), NActors::NewEvent<TEvPrivate::TEvExecute>(promise, callback, exception)));
         TDispatchOptions options;
         options.CustomFinalCondition = [&] {
             return promise.HasValue();

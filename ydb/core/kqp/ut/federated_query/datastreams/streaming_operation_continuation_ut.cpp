@@ -2065,8 +2065,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         auto request = std::move(starting.front());
         starting.pop_front();
         f.Runtime.Send(IEventHandle::Create(request->Sender, request->Recipient,
-            NActors::NewEvent<TEvKqp::TEvScriptResponse>(Ydb::StatusIds::UNAVAILABLE, NYql::TIssues{ NYql::TIssue("Injected transient script creation failure") }), 0,
-            request->Cookie));
+            NActors::NewEvent<TEvKqp::TEvScriptResponse>(
+                Ydb::StatusIds::UNAVAILABLE, NYql::TIssues{ NYql::TIssue("Injected transient script creation failure") }), 0, request->Cookie));
         f.WaitFinished(1);
         UNIT_ASSERT(starting.empty());
         starting.Stop();
@@ -2086,9 +2086,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         f.Runtime.SetFastSimulatedTime(false);
         f.Exec(f.CreateQuery());
         auto denied = f.Runtime.AddObserver<TEvGetScriptExecutionOperation>([&](auto& ev) {
-            f.Runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
-                NActors::NewEvent<TEvGetScriptExecutionOperationResponse>(Ydb::StatusIds::UNAUTHORIZED, NYql::TIssues{ NYql::TIssue("Script lookup denied") }),
-                /* flags */ 0, ev->Cookie));
+            f.Runtime.Send(IEventHandle::Create(
+                ev->Sender, ev->Recipient, NActors::NewEvent<TEvGetScriptExecutionOperationResponse>(Ydb::StatusIds::UNAUTHORIZED,
+                                               NYql::TIssues{ NYql::TIssue("Script lookup denied") }), /* flags */ 0, ev->Cookie));
             ev.Reset();
         });
         const auto result = f.Runtime.WaitFuture(f.Start("ALTER STREAMING QUERY ContinuedQuery SET (RUN = TRUE)"), TDuration::Seconds(60));
@@ -2201,9 +2201,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         TTestActorRuntime::TEventObserverHolder failure;
         if constexpr (ScriptError) {
             failure = f.Runtime.AddObserver<TEvKqp::TEvScriptRequest>([&](auto& ev) {
-                f.Runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
-                    NActors::NewEvent<TEvKqp::TEvScriptResponse>(Ydb::StatusIds::BAD_REQUEST, NYql::TIssues{ NYql::TIssue("Injected script creation failure") }), 0,
-                    ev->Cookie));
+                f.Runtime.Send(IEventHandle::Create(
+                    ev->Sender, ev->Recipient, NActors::NewEvent<TEvKqp::TEvScriptResponse>(Ydb::StatusIds::BAD_REQUEST,
+                                                   NYql::TIssues{ NYql::TIssue("Injected script creation failure") }), 0, ev->Cookie));
                 ev.Reset();
             });
         }

@@ -601,7 +601,8 @@ public:
 
     static void OnCommitMultipartUpload(
         NActors::TActorSystem* actorSystem, NActors::TActorId selfId, TCompleteMultipartUpload::TPtr state, IHTTPGateway::TResult&& result) {
-        actorSystem->Send(NActors::IEventHandle::Create(selfId, {}, NActors::NewEvent<TEvPrivate::TEvCommitMultipartUpload>(state, std::move(result))));
+        actorSystem->Send(
+            NActors::IEventHandle::Create(selfId, {}, NActors::NewEvent<TEvPrivate::TEvCommitMultipartUpload>(state, std::move(result))));
     }
 
     void ListMultipartUploads(TListMultipartUploads::TPtr state) {
@@ -614,7 +615,8 @@ public:
 
     static void OnListMultipartUploads(
         NActors::TActorSystem* actorSystem, NActors::TActorId selfId, TListMultipartUploads::TPtr state, IHTTPGateway::TResult&& result) {
-        actorSystem->Send(NActors::IEventHandle::Create(selfId, {}, NActors::NewEvent<TEvPrivate::TEvListMultipartUploads>(state, std::move(result))));
+        actorSystem->Send(
+            NActors::IEventHandle::Create(selfId, {}, NActors::NewEvent<TEvPrivate::TEvListMultipartUploads>(state, std::move(result))));
     }
 
     void AbortMultipartUpload(TAbortMultipartUpload::TPtr state) {
@@ -627,7 +629,8 @@ public:
 
     static void OnAbortMultipartUpload(
         NActors::TActorSystem* actorSystem, NActors::TActorId selfId, TAbortMultipartUpload::TPtr state, IHTTPGateway::TResult&& result) {
-        actorSystem->Send(NActors::IEventHandle::Create(selfId, {}, NActors::NewEvent<TEvPrivate::TEvAbortMultipartUpload>(state, std::move(result))));
+        actorSystem->Send(
+            NActors::IEventHandle::Create(selfId, {}, NActors::NewEvent<TEvPrivate::TEvAbortMultipartUpload>(state, std::move(result))));
     }
 
     void ListParts(TListParts::TPtr state) {

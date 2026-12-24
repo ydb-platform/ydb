@@ -235,7 +235,8 @@ void TStorageProxy::Bootstrap() {
     }
 
     Send(NKikimr::NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
-        NActors::NewEvent<NKikimr::NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(std::initializer_list<ui32>{ NKikimrConsole::TConfigItem::FeatureFlagsItem }));
+        NActors::NewEvent<NKikimr::NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(
+            std::initializer_list<ui32>{ NKikimrConsole::TConfigItem::FeatureFlagsItem }));
 
     Become(&TStorageProxy::StateFunc);
     FeatureFlags = NKikimr::AppData()->FeatureFlags;
@@ -368,7 +369,8 @@ void TStorageProxy::Handle(TEvCheckpointStorage::TEvSetCheckpointPendingCommitSt
         .Apply([checkpointId = event->CheckpointId, coordinatorId = event->CoordinatorId, cookie = ev->Cookie, sender = ev->Sender,
                    actorSystem = TActivationContext::ActorSystem(), context](const NThreading::TFuture<NYql::TIssues>& issuesFuture) {
             auto issues = issuesFuture.GetValue();
-            auto response = NActors::MakeEventUnique<TEvCheckpointStorage::TEvSetCheckpointPendingCommitStatusResponse>(checkpointId, std::move(issues));
+            auto response =
+                NActors::MakeEventUnique<TEvCheckpointStorage::TEvSetCheckpointPendingCommitStatusResponse>(checkpointId, std::move(issues));
             if (response->Issues) {
                 context->IncError();
                 YDB_LOG_WARN_CTX(*actorSystem, "Failed to set 'PendingCommit'",
@@ -424,8 +426,8 @@ void TStorageProxy::Handle(TEvCheckpointStorage::TEvCompleteCheckpointRequest::T
             YDB_LOG_INFO_CTX(*actorSystem, "Status updated to 'Completed', send TEvNewCheckpointSucceeded to GC",
                 {"coordinatorId", coordinatorId},
                 {"checkpointId", checkpointId});
-            actorSystem->Send(NActors::IEventHandle::Create(
-                actorGC, selfId, NActors::NewEvent<TEvCheckpointStorage::TEvNewCheckpointSucceeded>(sender, coordinatorId, checkpointId, type, cookie)));
+            actorSystem->Send(NActors::IEventHandle::Create(actorGC, selfId,
+                NActors::NewEvent<TEvCheckpointStorage::TEvNewCheckpointSucceeded>(sender, coordinatorId, checkpointId, type, cookie)));
         });
 }
 
@@ -683,24 +685,23 @@ void TStorageProxy::HandleDelayedRequestError(THolder<IEventHandle>& ev, NYql::T
         case TEvCheckpointStorage::TEvRegisterCoordinatorRequest::EventType: {
             YDB_LOG_WARN("Send TEvRegisterCoordinatorResponse",
                 {"issues", issues.ToOneLineString()});
-            Send(ev->Sender,
-                NActors::NewEvent<TEvCheckpointStorage::TEvRegisterCoordinatorResponse>(std::move(issues)), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvCheckpointStorage::TEvRegisterCoordinatorResponse>(std::move(issues)), 0, ev->Cookie);
             break;
         }
         case TEvCheckpointStorage::TEvCreateCheckpointRequest::EventType: {
             YDB_LOG_WARN("Send TEvCreateCheckpointResponse",
                 {"issues", issues.ToOneLineString()});
             auto event = IEventHandle::Release<TEvCheckpointStorage::TEvCreateCheckpointRequest>(ev);
-            auto response =
-                NActors::MakeEventUnique<TEvCheckpointStorage::TEvCreateCheckpointResponse>(event->CheckpointId, std::move(issues), TString(), 0);
+            auto response = NActors::MakeEventUnique<TEvCheckpointStorage::TEvCreateCheckpointResponse>(
+                event->CheckpointId, std::move(issues), TString(), 0);
             Send(ev->Sender, response.release(), 0, ev->Cookie);
             break;
         }
         case TEvCheckpointStorage::TEvGetCheckpointsMetadataRequest::EventType: {
             YDB_LOG_WARN("Send TEvGetCheckpointsMetadataResponse",
                 {"issues", issues.ToOneLineString()});
-            auto response =
-                NActors::MakeEventUnique<TEvCheckpointStorage::TEvGetCheckpointsMetadataResponse>(TVector<TCheckpointMetadata>{}, std::move(issues));
+            auto response = NActors::MakeEventUnique<TEvCheckpointStorage::TEvGetCheckpointsMetadataResponse>(
+                TVector<TCheckpointMetadata>{}, std::move(issues));
             Send(ev->Sender, response.release(), 0, ev->Cookie);
             break;
         }
@@ -708,8 +709,8 @@ void TStorageProxy::HandleDelayedRequestError(THolder<IEventHandle>& ev, NYql::T
             YDB_LOG_WARN("Send TEvSetCheckpointPendingCommitStatusResponse",
                 {"issues", issues.ToOneLineString()});
             auto event = IEventHandle::Release<TEvCheckpointStorage::TEvSetCheckpointPendingCommitStatusRequest>(ev);
-            auto response =
-                NActors::MakeEventUnique<TEvCheckpointStorage::TEvSetCheckpointPendingCommitStatusResponse>(event->CheckpointId, std::move(issues));
+            auto response = NActors::MakeEventUnique<TEvCheckpointStorage::TEvSetCheckpointPendingCommitStatusResponse>(
+                event->CheckpointId, std::move(issues));
             Send(ev->Sender, response.release(), 0, ev->Cookie);
             break;
         }
@@ -717,23 +718,22 @@ void TStorageProxy::HandleDelayedRequestError(THolder<IEventHandle>& ev, NYql::T
             YDB_LOG_WARN("Send TEvCompleteCheckpointResponse",
                 {"issues", issues.ToOneLineString()});
             auto event = IEventHandle::Release<TEvCheckpointStorage::TEvCompleteCheckpointRequest>(ev);
-            Send(ev->Sender,
-                NActors::NewEvent<TEvCheckpointStorage::TEvCompleteCheckpointResponse>(event->CheckpointId, std::move(issues)), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvCheckpointStorage::TEvCompleteCheckpointResponse>(event->CheckpointId, std::move(issues)), 0,
+                ev->Cookie);
             break;
         }
         case TEvCheckpointStorage::TEvAbortCheckpointRequest::EventType: {
             YDB_LOG_WARN("Send TEvAbortCheckpointResponse",
                 {"issues", issues.ToOneLineString()});
             auto event = IEventHandle::Release<TEvCheckpointStorage::TEvAbortCheckpointRequest>(ev);
-            Send(ev->Sender,
-                NActors::NewEvent<TEvCheckpointStorage::TEvAbortCheckpointResponse>(event->CheckpointId, std::move(issues)), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvCheckpointStorage::TEvAbortCheckpointResponse>(event->CheckpointId, std::move(issues)), 0,
+                ev->Cookie);
             break;
         }
         case TEvCheckpointStorage::TEvDeleteGraphRequest::EventType: {
             YDB_LOG_WARN("Send TEvDeleteGraphResponse with",
                 {"issues", issues.ToOneLineString()});
-            Send(ev->Sender,
-                NActors::NewEvent<TEvCheckpointStorage::TEvDeleteGraphResponse>(std::move(issues)), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvCheckpointStorage::TEvDeleteGraphResponse>(std::move(issues)), 0, ev->Cookie);
             break;
         }
         default:

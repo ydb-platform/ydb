@@ -124,7 +124,8 @@ private:
             .Subscribe([state = std::weak_ptr<int>(State), actorSystem = TActivationContext::ActorSystem(), selfId = SelfId(),
                            cookie = Request.Cookie](const NThreading::TFuture<NYdb::TStatus>& statusFuture) {
                 if (state.lock()) {
-                    actorSystem->Send(IEventHandle::Create(selfId, selfId, NActors::NewEvent<TEvents::TEvDbFunctionResponse>(statusFuture.GetValue()), 0, cookie));
+                    actorSystem->Send(IEventHandle::Create(
+                        selfId, selfId, NActors::NewEvent<TEvents::TEvDbFunctionResponse>(statusFuture.GetValue()), 0, cookie));
                 }
             });
     }

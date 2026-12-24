@@ -146,7 +146,8 @@ Y_UNIT_TEST_SUITE(TDSAccessorPathDrift) {
                 auto& entry = nav->ResultSet.emplace_back();
                 entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
                 entry.Kind = NSchemeCache::TSchemeCacheNavigate::EKind::KindTable;
-                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(nav))));
+                runtime.Send(IEventHandle::Create(
+                    ev->Sender, ev->Recipient, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(nav))));
 
                 return TTestActorRuntimeBase::EEventAction::DROP;
             }

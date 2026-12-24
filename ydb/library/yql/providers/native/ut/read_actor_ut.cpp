@@ -155,7 +155,8 @@ Y_UNIT_TEST_SUITE(NativeReadActor) {
         auto execute = [&](TCallback callback) {
             auto promise = NThreading::NewPromise();
             std::exception_ptr error;
-            runtime.Send(NActors::IEventHandle::Create(fakeActorId, {}, NActors::NewEvent<NDq::TEvPrivate::TEvExecute>(promise, std::move(callback), error)));
+            runtime.Send(NActors::IEventHandle::Create(
+                fakeActorId, {}, NActors::NewEvent<NDq::TEvPrivate::TEvExecute>(promise, std::move(callback), error)));
             NActors::TDispatchOptions options;
             options.CustomFinalCondition = [&] {
                 return promise.GetFuture().HasValue();

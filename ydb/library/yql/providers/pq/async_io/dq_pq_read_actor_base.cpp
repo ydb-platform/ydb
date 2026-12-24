@@ -137,7 +137,8 @@ private:
 
     void PassAway() override {
         if (ControlPlaneSubscribed) {
-            Send(NActors::TActivationContext::InterconnectProxy(ControlPlaneActorId.NodeId()), NActors::NewEvent<NActors::TEvents::TEvUnsubscribe>());
+            Send(NActors::TActivationContext::InterconnectProxy(ControlPlaneActorId.NodeId()),
+                NActors::NewEvent<NActors::TEvents::TEvUnsubscribe>());
         }
         TActorBootstrapped::PassAway();
     }
@@ -302,7 +303,8 @@ void TPqReadState::InitConsumerOffsets(const NActors::TActorId& selfId,
         if (!issues.Empty()) {
             ConsumerOffsetsRewindFailed = true;
             NActors::TActivationContext::Send(NActors::IEventHandle::Create(ComputeActorId, NActors::TActivationContext::AsActorContext().SelfID,
-                NActors::NewEvent<IDqComputeActorAsyncInput::TEvAsyncInputError>(InputIndex, std::move(issues), NDqProto::StatusIds::EXTERNAL_ERROR)));
+                NActors::NewEvent<IDqComputeActorAsyncInput::TEvAsyncInputError>(
+                    InputIndex, std::move(issues), NDqProto::StatusIds::EXTERNAL_ERROR)));
             StopConsumerOffsetInitialization();
             return;
         }

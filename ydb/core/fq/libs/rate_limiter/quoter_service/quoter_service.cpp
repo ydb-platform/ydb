@@ -168,8 +168,8 @@ public:
         Counters.InFlySubscribe->Inc();
         asyncStatus.Subscribe([actorSystem = NActors::TActivationContext::ActorSystem(), selfId = SelfId(), cookie, key, amount](
                                   const NYdb::TAsyncStatus& status) {
-            actorSystem->Send(NActors::IEventHandle::Create(
-                selfId, selfId, NActors::NewEvent<TEvPrivate::TEvQuotaReceived>(status.GetValueSync(), key.first, key.second, amount), 0, cookie));
+            actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId,
+                NActors::NewEvent<TEvPrivate::TEvQuotaReceived>(status.GetValueSync(), key.first, key.second, amount), 0, cookie));
         });
     }
 
@@ -183,7 +183,8 @@ public:
             {"requiredAmount", proc.RequiredAmount},
             {"requestedAmount", proc.RequestedAmount});
         while (!proc.Requests.empty() && proc.AvailableAmount >= proc.Requests.front()->Get()->Reqs[0].Amount) {
-            Send(proc.Requests.front()->Sender, NActors::NewEvent<NKikimr::TEvQuota::TEvClearance>(NKikimr::TEvQuota::TEvClearance::EResult::Success));
+            Send(proc.Requests.front()->Sender,
+                NActors::NewEvent<NKikimr::TEvQuota::TEvClearance>(NKikimr::TEvQuota::TEvClearance::EResult::Success));
             proc.AvailableAmount -= proc.Requests.front()->Get()->Reqs[0].Amount;
             proc.RequiredAmount -= proc.Requests.front()->Get()->Reqs[0].Amount;
             proc.Requests.pop_front();
@@ -201,7 +202,8 @@ public:
 
     void FailRequests(TResourceProcessor& proc, ui64 amount) {
         while (!proc.Requests.empty() && amount >= proc.Requests.front()->Get()->Reqs[0].Amount) {
-            Send(proc.Requests.front()->Sender, NActors::NewEvent<NKikimr::TEvQuota::TEvClearance>(NKikimr::TEvQuota::TEvClearance::EResult::GenericError));
+            Send(proc.Requests.front()->Sender,
+                NActors::NewEvent<NKikimr::TEvQuota::TEvClearance>(NKikimr::TEvQuota::TEvClearance::EResult::GenericError));
             proc.RequiredAmount -= proc.Requests.front()->Get()->Reqs[0].Amount;
             proc.Requests.pop_front();
         }

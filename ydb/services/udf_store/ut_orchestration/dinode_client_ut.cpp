@@ -138,7 +138,8 @@ public:
     //! can serve. Delivering its result directly is the seam that lets the
     //! orchestration code run without a database behind it.
     void InitializeService() {
-        SendToService(NActors::NewEvent<TEvArtifactTableInitialized>(TStringBuilder() << TestDatabase << "/.metadata/udf_store/artifacts/" << TestCpuSpec));
+        SendToService(NActors::NewEvent<TEvArtifactTableInitialized>(
+            TStringBuilder() << TestDatabase << "/.metadata/udf_store/artifacts/" << TestCpuSpec));
         Settle();
     }
 

@@ -27,9 +27,11 @@ class MulticlusterTestBase():
         cls.clusters = [cls.build_cluster(), cls.build_cluster()]
 
     @classmethod
-    def build_cluster(cls):
+    def build_cluster(cls, **config_options):
         cluster = KiKiMR(KikimrConfigGenerator(erasure=cls.get_cluster_configuration(),
+                                               **config_options,
                                                extra_feature_flags=cls.get_extra_feature_flags(),
+                                               disabled_feature_flags=cls.get_disabled_feature_flags(),
                                                extra_grpc_services=cls.get_extra_grpc_services(),
                                                column_shard_config={
             'disabled_on_scheme_shard': False,
@@ -64,6 +66,10 @@ class MulticlusterTestBase():
             "enable_external_data_sources",
             "enable_tiering_in_column_shard",
         ]
+
+    @classmethod
+    def get_disabled_feature_flags(cls):
+        return []
 
     @classmethod
     def get_extra_grpc_services(cls):

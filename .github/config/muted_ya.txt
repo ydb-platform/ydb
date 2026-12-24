@@ -17,6 +17,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.SharedCopy
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.SharedCopyOverwrittenBeforeIndexUpdate
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.TrashNotEmptyDuringCheckTrash
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.RecommissionDrainsAndReopens
+ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.RecommissionLosesTargetNode+sealed
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.RecommissionLosesTargetNode-sealed
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.RecommissionPrivateRoutingAndLateCleanup
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot unittest.[*/*] chunk
@@ -44,6 +45,7 @@ ydb/core/kqp/ut/federated_query/scheme KqpSchemeExternalTable.ExternalTableDataS
 ydb/core/kqp/ut/federated_query/scheme KqpSchemeExternalTable.ExternalTableDataSourceUsesLogicalDatabase-enableRelativePaths
 ydb/core/kqp/ut/indexes/fulltext KqpFulltextSearch.ScanQueryRetainsFulltextIndexSnapshot
 ydb/core/kqp/ut/indexes/fulltext KqpFulltextSearch.SubstringSuggestRefs
+ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.NativeCatalogAndResultContract-CompilerOptimizations
 ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.SharedVolatileBindingsUseExplicitFrontendFallback+CompilerOptimizations
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.SparsedDefaultChangeViaPlainKeepsValues
 ydb/core/kqp/ut/olap KqpOlapSysView.StatsSysViewTierNameAfterIndexChanges
@@ -166,6 +168,7 @@ ydb/tests/compatibility/workloads test_snapshot_retention.py.TestSnapshotRetenti
 ydb/tests/compatibility/workloads test_workload_manager.py.TestWorkloadManagerMixedCluster.test_workload_manager_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/fq/streaming py3test.[*/*] chunk
 ydb/tests/fq/streaming test_streaming.py.TestStreamingInYdb.test_csv_with_names_projection_column_order[True]
+ydb/tests/fq/yds test_row_dispatcher.py.TestPqRowDispatcher.test_big_text_query_size
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_list_fallback_to_legacy_api
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_take_snapshot
 ydb/tests/functional/hive py3test.[*/*] chunk

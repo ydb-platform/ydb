@@ -118,9 +118,6 @@ DO BEGIN
 END DO
 ```
 
-<<<<<<< HEAD
-### Start in a resource pool {#example-resource-pool}
-=======
 ### Reading with a Consumer {#example-consumer}
 
 Reading a topic with a [consumer](../../../concepts/datamodel/topic.md#consumer) set in the `PRAGMA pq.Consumer` pragma. For more about consumers, see the [Using a Consumer](#consumer-usage) section.
@@ -148,7 +145,7 @@ WITH (
 END DO
 ```
 
->>>>>>> 288c2e3a4d4 ([YDBDOCS-2753] Clarify important reader flag and add consumer usage example for streaming queries (#54367))
+### Start in a resource pool {#example-resource-pool}
 
 The query is created in the given [resource pool](../../../concepts/glossary.md#resource-pool) but not started automatically (`RUN = FALSE`). You can validate configuration first or start later with [ALTER STREAMING QUERY](alter-streaming-query.md).
 

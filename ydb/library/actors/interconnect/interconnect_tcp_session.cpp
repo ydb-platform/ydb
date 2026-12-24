@@ -137,12 +137,9 @@ namespace NActors {
             }
 
             auto builder = NInterconnect::NRdma::CreateIbVerbsBuilder(1);
-            const TActorId selfId = Session.SelfId();
+            // Each connection has its own input actor, even if the session survives a reconnect.
             builder->AddSendVerb(std::span<const NInterconnect::NRdma::TSendSge>(sgList.data(), sgList.size()),
-                [selfId, regions{std::move(regions)}](TActorSystem* as, NInterconnect::NRdma::TEvRdmaIoDone* ioDone) {
-                    as->Send(selfId, ioDone);
-                    Y_UNUSED(regions);
-                });
+                NInterconnect::NRdma::MakeSendCallback(Session.SelfId(), Session.RdmaQp, std::move(regions), Session.ReceiverId.LocalId()));
 
             if (Session.RdmaCq->DoWrBatchAsync(Session.RdmaQp, std::move(builder))) {
                 YDB_LOG_ERROR("RDMA send post failed",
@@ -1141,6 +1138,9 @@ namespace NActors {
     }
 
     void TInterconnectSessionTCP::Handle(NInterconnect::NRdma::TEvRdmaIoDone::TPtr& ev) {
+        if (!Socket || !RdmaQp || ev->Cookie != ReceiverId.LocalId()) {
+            return;
+        }
         ++RdmaSendWrCompleted;
         if (!ev->Get()->IsSuccess()) {
             YDB_LOG_NOTICE("RDMA send failed",

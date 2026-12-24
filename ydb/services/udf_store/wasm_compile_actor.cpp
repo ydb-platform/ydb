@@ -108,8 +108,10 @@ void TWasmCompileActor::OnQuerySuccess(const Ydb::Table::ExecuteDataQueryRespons
     try {
         switch (Step_) {
             case EStep::ReadModuleSource: {
-                if (!NTableQuery::ParseModuleSourceResponse(response, ModuleSource_)) {
-                    ReplyError(TStringBuilder() << "WASM module row not found for name=" << Name_);
+                // The assignment may have waited in the queue across a re-upload.
+                // Never use its manifest to update another upload's artifact.
+                if (!NTableQuery::ParseModuleSourceResponse(response, ModuleSource_) || ModuleSource_.Uid != AssignedUid_) {
+                    ReplyDeferred(TStringBuilder() << "WASM assignment no longer current for name=" << Name_ << " uid=" << AssignedUid_);
                     return;
                 }
                 ParsedManifest_ = NWasm::ParseManifest(Manifest_);

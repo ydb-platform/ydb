@@ -137,8 +137,15 @@ namespace NKikimr::NStorage {
         auto ev = std::make_unique<TEvNodeWardenDynamicConfigPush>();
         auto& record = ev->Record;
         const auto& config = SelfManagementEnabled ? StorageConfig : BaseConfig;
-        if (!PartOfNodeQuorum()) { // this configuration is not reliable, don't push anything
-            ev->Record.SetNoQuorum(true);
+        if (!PartOfNodeQuorum()) {
+            record.SetNoQuorum(true);
+            // A disconnected pile cannot regain quorum on its own. Its dynamic nodes still need to stop serving.
+            // A retry on the same session follows receipt of NoQuorum, so send the config only once per session.
+            if (SelfManagementEnabled && IsBridged() && BridgeInfo->SelfNodePile->State == NKikimrBridge::TClusterState::DISCONNECTED
+                    && bridgeFeatureLevel >= GetRequiredBridgeFeatureLevel(*config)
+                    && std::exchange(DisconnectConfigSessions[actorId.NodeId()], sessionId) != sessionId) {
+                record.MutableConfig()->CopyFrom(*config);
+            }
         } else if (!StorageConfig) {
             // no storage configuration -- no nothing
         } else if (const ui32 required = GetRequiredBridgeFeatureLevel(*config); bridgeFeatureLevel < required) {

@@ -107,7 +107,9 @@ namespace NKikimr {
             if (NextGroup) {
                 RunFullSync(ctx);
             } else {
-                CallOsiris(ctx);
+                // Keep the tails until Syncer accepts this generation and registers the scheduler.
+                // A generation change or shutdown can still arrive before the acknowledgement.
+                ctx.Send(NotifyId, NActors::NewEvent<TEvSyncerFullSyncQuorumReady>(GInfo->GroupGeneration, RecoveredPeers));
             }
         }
 
@@ -177,12 +179,14 @@ namespace NKikimr {
             HFunc(TEvSyncerFullSyncedWithPeer, Handle)
             HFunc(TEvents::TEvGone, Handle)
             HFunc(TEvVGenerationChange, HandleDuringFullSync)
+            CFunc(TEvents::TSystem::Completed, CallOsiris)
         )
 
         ////////////////////////////////////////////////////////////////////////
         // CALL OSIRIS
         ////////////////////////////////////////////////////////////////////////
         void CallOsiris(const TActorContext &ctx) {
+            RecoveredPeers.clear(); // The scheduler now owns the live tails.
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix, "TSyncerRecoverLostDataActor: CallOsiris"));
             // We must fix DbBirthLsn here, because at this moment we have written some
             // data into Hull Db, but we don't want this data to sync back to other VDisks.
@@ -201,8 +205,6 @@ namespace NKikimr {
         STRICT_STFUNC(WaitOsirisStateFunc,
             HFunc(TEvents::TEvPoisonPill, HandlePoison)
             HFunc(TEvOsirisDone, Handle)
-            IgnoreFunc(TEvSyncerFullSyncedWithPeer)
-            CFunc(TEvBlobStorage::EvVGenerationChange, DropRecoveredTails)
         )
 
         ////////////////////////////////////////////////////////////////////////
@@ -218,32 +220,14 @@ namespace NKikimr {
         void HandleFinalLocally(TEvSyncerCommitDone::TPtr &ev, const TActorContext &ctx) {
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix, "TSyncerRecoverLostDataActor: TEvSyncerCommitDone"));
             Y_UNUSED(ev);
-            Finish(ctx);
+            ctx.Send(NotifyId, NActors::NewEvent<TEvSyncerLostDataRecovered>(
+                TLocalSyncerState(TLocalVal::Final, Guid, DbBirthLsn)));
+            Die(ctx);
         }
 
         STRICT_STFUNC(WriteFinalLocallyStateFunc,
             HFunc(TEvents::TEvPoisonPill, HandlePoison)
             HFunc(TEvSyncerCommitDone, HandleFinalLocally)
-            CFunc(TEvBlobStorage::EvVGenerationChange, DropRecoveredTails)
-            IgnoreFunc(TEvSyncerFullSyncedWithPeer)
-        )
-
-        ////////////////////////////////////////////////////////////////////////
-        // WRITE FINAL GUID LOCALLY
-        ////////////////////////////////////////////////////////////////////////
-        void Finish(const TActorContext &ctx) {
-            YDB_LOG_DEBUG_CTX(ctx, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix, "TSyncerRecoverLostDataActor: FINISH"));
-
-            TLocalSyncerState lss(TLocalVal::Final, Guid, DbBirthLsn);
-            ctx.Send(NotifyId, NActors::NewEvent<TEvSyncerLostDataRecovered>(lss, RecoveredPeers));
-            // Keep ownership until the parent acknowledges. A VDisk shutdown can race with delivery.
-            Become(&TThis::WaitForTransfer);
-        }
-
-        STRICT_STFUNC(WaitForTransfer,
-            HFunc(TEvents::TEvPoisonPill, HandlePoison)
-            CFunc(TEvents::TSystem::Completed, Die)
-            IgnoreFunc(TEvVGenerationChange)
         )
 
         void DropRecoveredTails(const TActorContext& ctx) {

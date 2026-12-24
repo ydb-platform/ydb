@@ -47,7 +47,9 @@ namespace NKikimr {
             Result->Record.SetDurabilityReplicated(DurabilityReplDone);
 
             const auto& oos = VCtx->GetOutOfSpaceState();
-            Result->Record.SetStatusFlags(oos.GetGlobalStatusFlags().Flags);
+            // The controller checks the returning disk's own space before promoting its realm.
+            const bool recovering = !GroupInfo->IsInNormalState() && GroupInfo->IsFailRealmRecovering(SelfVDiskId.FailRealm);
+            Result->Record.SetStatusFlags(recovering ? oos.GetLocalStatusFlags() : oos.GetGlobalStatusFlags().Flags);
             Result->Record.SetApproximateFreeSpaceShare(oos.GetFreeSpaceShare());
 
             // send requests to all actors

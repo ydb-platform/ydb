@@ -48,7 +48,7 @@ class PileStateContractTest(unittest.TestCase):
 class StatusContractTest(unittest.TestCase):
     def test_status_names_used_by_the_mock(self):
         for name in (
-            "SUCCESS", "BAD_REQUEST", "UNAUTHORIZED", "INTERNAL_ERROR", "UNAVAILABLE",
+            "SUCCESS", "BAD_REQUEST", "UNAUTHORIZED", "INTERNAL_ERROR", "ABORTED", "UNAVAILABLE",
             "TIMEOUT", "PRECONDITION_FAILED", "NOT_FOUND", "UNSUPPORTED", "GENERIC_ERROR",
         ):
             self.assertIn(name, StatusIds.StatusCode.keys(), name)

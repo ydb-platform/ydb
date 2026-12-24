@@ -308,7 +308,7 @@ public:
     }
 
     void SetYqlSelectMode(EYqlSelect mode) {
-        YqlSelectMode_ = mode;
+        YqlSelectMode_ = DisableYqlSelectForTests ? EYqlSelect::Disable : mode;
         if (YqlSelectMode_ != EYqlSelect::Disable) {
             DeriveColumnOrder = true;
         }
@@ -360,6 +360,7 @@ public:
     THashMap<TString, std::pair<TPosition, TNodePtr>> Variables;
     THashSet<TString> WeakVariables;
     NSQLTranslation::TTranslationSettings Settings;
+    const bool DisableYqlSelectForTests = Settings.Flags.contains("DisableYqlSelectForTests");
     const TString Query;
     std::unique_ptr<TMemoryPool> Pool;
     NYql::TIssues& Issues;

@@ -2809,11 +2809,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
             // - Each column is an atom, and there is no input column (lambda return arg)
 
             else if (maybeColumn->IsList()) {
-                const bool hasHiddenColumn = AnyOf(maybeColumn->Children(), [&](const auto& column) {
-                    return column->IsAtom() && IsHiddenStarColumn(column->Content(), hiddenPrefixes);
-                });
-                for (size_t i=0; i<maybeColumn->ChildrenSize(); i++) {
-                    auto columnSpec = maybeColumn->Child(i);
+                for (const auto& columnSpec : maybeColumn->Children()) {
                     TExprNode::TPtr outputColumn;
                     TExprNode::TPtr inputColumn;
                     TExprNode::TPtr mapLambda;
@@ -2841,17 +2837,12 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                         outputColumn = columnSpec;
                         auto starLambda = resultItem->TailPtr();
                         Y_ENSURE(starLambda->IsLambda());
-                        // Output column can be found in the struct inside lambda
                         if (starLambda->Tail().IsCallable("AsStruct")) {
+                            // The projection can follow schema order while AsStruct fields are sorted by name.
                             const auto& fields = starLambda->Tail();
-                            size_t index = i;
-                            if (hasHiddenColumn) {
-                                // A positional match can expose the row ID under a visible column's name.
-                                const auto field = fields.GetTypeAnn()->Cast<TStructExprType>()->FindItem(outputColumn->Content());
-                                Y_ENSURE(field, "Missing qualified star column " << outputColumn->Content());
-                                index = *field;
-                            }
-                            const auto& value = fields.Child(index)->Tail();
+                            const auto field = fields.GetTypeAnn()->Cast<TStructExprType>()->FindItem(outputColumn->Content());
+                            Y_ENSURE(field, "Missing qualified star column " << outputColumn->Content());
+                            const auto& value = fields.Child(*field)->Tail();
                             Y_ENSURE(value.IsCallable("Member"), "New RBO supports only direct input columns in qualified star projections");
                             inputColumn = value.TailPtr();
                         }

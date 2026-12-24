@@ -3,9 +3,15 @@
 #include "replication.h"
 #include "required.h"
 
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status_codes.h>
+
 #include <util/generic/hash_set.h>
 
 #include <optional>
+
+namespace NKikimrScheme {
+    enum EStatus : int;
+}
 
 namespace NKikimrSchemeOp {
     class TTableReplicationConfig;
@@ -23,6 +29,8 @@ enum class EConsistencyLevel {
     Row,
     Global,
 };
+
+NKikimrScheme::EStatus ConvertDstCreateStatus(NYdb::EStatus status);
 
 void FillReplicationConfig(
     NKikimrSchemeOp::TTableReplicationConfig& out,
@@ -76,7 +84,6 @@ struct TDstTopicCreatorSettings {
     ETopicBootstrap Bootstrap = ETopicBootstrap::Create;
 };
 
-IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool probeOnly = false);
 IActor* CreateDstCreator(TDstCreatorSettings settings);
 IActor* CreateDstTopicCreator(TDstTopicCreatorSettings settings, TTopicMirrorSettings&& topicMirror);
 

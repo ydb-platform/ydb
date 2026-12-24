@@ -496,6 +496,16 @@ namespace NKikimr::NBlobDepot {
         }
     }
 
+    void TBlobDepotAgent::TQuery::LimitDeadline(TMonotonic deadline) {
+        DeadlineMonotonic = Min(DeadlineMonotonic, deadline);
+        if (QueryWatchdogMapIter->first > DeadlineMonotonic) {
+            auto entry = Agent.QueryWatchdogMap.extract(QueryWatchdogMapIter);
+            entry.key() = DeadlineMonotonic;
+            QueryWatchdogMapIter = Agent.QueryWatchdogMap.insert(std::move(entry));
+            Agent.ScheduleQueryWatchdog();
+        }
+    }
+
     void TBlobDepotAgent::TQuery::LimitS3Deadline(TInstant callerDeadline) {
         if (!Agent.S3BackendSettings) {
             return;
@@ -503,13 +513,7 @@ namespace NKikimr::NBlobDepot {
         const auto timeout = GetS3PutTimeout(Agent.S3BackendSettings->GetSettings(), AppData()->AwsClientConfig);
         const auto now = TActivationContext::Monotonic();
         const auto remaining = Min(timeout, callerDeadline - TActivationContext::Now());
-        DeadlineMonotonic = Min(DeadlineMonotonic, now + remaining);
-        if (QueryWatchdogMapIter->first > DeadlineMonotonic) {
-            auto entry = Agent.QueryWatchdogMap.extract(QueryWatchdogMapIter);
-            entry.key() = DeadlineMonotonic;
-            QueryWatchdogMapIter = Agent.QueryWatchdogMap.insert(std::move(entry));
-            Agent.ScheduleQueryWatchdog();
-        }
+        LimitDeadline(now + remaining);
     }
 
     void TBlobDepotAgent::TQuery::SetResolveParameters(NKikimrBlobDepot::TEvResolve& resolve,
@@ -632,10 +636,8 @@ namespace NKikimr::NBlobDepot {
         DoDestroy();
     }
 
-    NKikimrProto::EReplyStatus TBlobDepotAgent::TQuery::CheckBlockForTablet(ui64 tabletId, std::optional<ui32> generation,
-            ui32 *blockedGeneration) {
-        const NKikimrProto::EReplyStatus status = Agent.BlocksManager.CheckBlockForTablet(tabletId, generation, this,
-            blockedGeneration);
+    NKikimrProto::EReplyStatus TBlobDepotAgent::TQuery::CheckBlockForTablet(ui64 tabletId, ui32 generation) {
+        const NKikimrProto::EReplyStatus status = Agent.BlocksManager.CheckBlockForTablet(tabletId, generation, this);
         if (status != NKikimrProto::OK) {
             if (status != NKikimrProto::UNKNOWN) {
                 EndWithError(status, "block race detected");
@@ -644,6 +646,14 @@ namespace NKikimr::NBlobDepot {
             }
         }
         return status;
+    }
+
+    void TBlobDepotAgent::TQuery::ConfirmBlock(ui64 tabletId) {
+        Agent.BlocksManager.ConfirmBlock(tabletId, this);
+    }
+
+    ui32 TBlobDepotAgent::TQuery::GetKnownBlock(ui64 tabletId) const {
+        return std::get<0>(Agent.BlocksManager.GetBlockForTablet(tabletId));
     }
 
     void TBlobDepotAgent::TQuery::DoDestroy() {

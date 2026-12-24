@@ -11,7 +11,7 @@ class TTablesManager;
 
 namespace NKikimr::NOlap::NNormalizer::NBrokenBlobs {
 
-class TNormalizer: public TPortionsNormalizerBase {
+class TNormalizer: public TPortionsRemovalNormalizer {
 public:
     static TString GetClassNameStatic() {
         return "BROKEN_BLOBS";
@@ -33,20 +33,10 @@ public:
         return GetClassNameStatic();
     }
 
-    TNormalizer(const TNormalizationController::TInitContext& info)
-        : TPortionsNormalizerBase(info)
-    {
-    }
-
-    virtual std::set<ui32> GetColumnsFilter(const ISnapshotSchema::TPtr& /*schema*/) const override {
-        return {};
-    }
+    using TPortionsRemovalNormalizer::TPortionsRemovalNormalizer;
 
     virtual INormalizerTask::TPtr BuildTask(
         std::vector<TPortionDataAccessor>&& portions, std::shared_ptr<THashMap<ui64, ISnapshotSchema::TPtr>> schemas) const override;
-    virtual TConclusion<bool> DoInitImpl(const TNormalizationController& controller, NTabletFlatExecutor::TTransactionContext& txc) override;
-
-    virtual bool CheckPortion(const NColumnShard::TTablesManager& tablesManager, const TPortionDataAccessor& portionInfo) const override;
 };
 
 }   // namespace NKikimr::NOlap::NNormalizer::NBrokenBlobs

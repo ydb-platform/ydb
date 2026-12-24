@@ -515,9 +515,7 @@ const TSortedConstraintNode* TSortedConstraintNode::MakeCommon(const std::vector
 
     std::optional<TContainerType> content;
     for (const auto* constraint : constraints) {
-        if (constraint->GetConstraint<TEmptyConstraintNode>()) {
-            ; // just ignore this input with any other constraints
-        } else if (const auto sort = constraint->GetConstraint<TSortedConstraintNode>()) {
+        if (const auto sort = constraint->GetConstraint<TSortedConstraintNode>()) {
             const auto& nextContent = sort->GetContent();
             if (content) {
                 const auto size = std::min(content->size(), nextContent.size());
@@ -541,9 +539,8 @@ const TSortedConstraintNode* TSortedConstraintNode::MakeCommon(const std::vector
             } else {
                 content = nextContent;
             }
-        } else {
-            content.reset();
-            break;
+        } else if (!constraint->GetConstraint<TEmptyConstraintNode>()) {
+            return nullptr;
         }
     }
 
@@ -2460,6 +2457,16 @@ NYT::TNode TVarIndexConstraintNode::ToYson() const {
 }
 
 const TVarIndexConstraintNode* TVarIndexConstraintNode::MakeCommon(const std::vector<const TConstraintSet*>& constraints, TExprContext& ctx) {
+    // Any branch can produce the result, so a partial mapping cannot prove unreachability.
+    for (const auto* branch : constraints) {
+        if (!branch->GetConstraint<TVarIndexConstraintNode>()) {
+            return nullptr;
+        }
+    }
+    return MergeFields(constraints, ctx);
+}
+
+const TVarIndexConstraintNode* TVarIndexConstraintNode::MergeFields(const std::vector<const TConstraintSet*>& constraints, TExprContext& ctx) {
     if (constraints.empty()) {
         return nullptr;
     }

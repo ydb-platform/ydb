@@ -70,6 +70,23 @@ void CheckMapPullup(const TString& kind, bool fromLeft, EMapUse use, bool expect
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpRboRuleMatching) {
+    Y_UNIT_TEST(RepeatedSortKeysKeepTheFirstOrder) {
+        TIdTestContext f;
+        const auto a = f.Id(), b = f.Id();
+        TSortIUs order{{a, {false, true}}, {b, {true, false}}, {a, {true, false}}};
+        TIntrusivePtr<IOperator> input = MakeIntrusive<TOpSort>(f.Read({a, b}), f.Pos, std::move(order));
+        TEliminateDuplicateSortKeysRule rule;
+        UNIT_ASSERT(rule.QuickMatch(input));
+        UNIT_ASSERT(rule.MatchAndApply(input, f.RboCtx, f.Props));
+        const auto& keys = CastOperator<TOpSort>(*input).GetSortElements().Items();
+        UNIT_ASSERT_VALUES_EQUAL(keys.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(keys[0].first, a);
+        UNIT_ASSERT(!keys[0].second.Ascending && keys[0].second.NullsFirst);
+        UNIT_ASSERT_VALUES_EQUAL(keys[1].first, b);
+        UNIT_ASSERT(keys[1].second.Ascending && !keys[1].second.NullsFirst);
+        UNIT_ASSERT(!rule.MatchAndApply(input, f.RboCtx, f.Props));
+    }
+
     Y_UNIT_TEST(FuseFiltersRevisitsTheReplacement) {
         TIdTestContext f;
         const auto a = f.Id(), b = f.Id(), c = f.Id();
@@ -162,6 +179,30 @@ Y_UNIT_TEST_SUITE(KqpRboRuleMatching) {
 }
 
 Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
+    Y_UNIT_TEST(RemoveTrueJoinFilters) {
+        TSimplifyJoinFiltersRule rule;
+        for (const TString kind : {"Inner", "Cross", "Left", "LeftSemi", "LeftOnly", "Right", "RightSemi", "RightOnly", "Full", "Exclusion"}) {
+            TIdTestContext f;
+            const auto a = f.Id(), b = f.Id();
+            const auto always = MakeConstant("Bool", "true", f.Pos, &f.ExprCtx);
+            const auto predicate = MakeBinaryPredicate("<", f.Column(a), f.Column(b));
+            auto join = MakeIntrusive<TOpJoin>(f.Read({a}), f.Read({b}), f.Pos, kind, TJoinIUs{},
+                TVector<TExpression>{always, predicate, always});
+            TIntrusivePtr<IOperator> input = join;
+            UNIT_ASSERT(rule.MatchAndApply(input, f.RboCtx, f.Props));
+            UNIT_ASSERT_VALUES_EQUAL(join->JoinKind, kind);
+            UNIT_ASSERT_VALUES_EQUAL(join->JoinFilters.size(), 1);
+            UNIT_ASSERT(join->JoinFilters.front().GetExpressionBody() == predicate.GetExpressionBody());
+            UNIT_ASSERT(!rule.MatchAndApply(input, f.RboCtx, f.Props));
+
+            join->JoinFilters = {always};
+            UNIT_ASSERT(rule.MatchAndApply(input, f.RboCtx, f.Props));
+            UNIT_ASSERT(join->JoinFilters.empty());
+            UNIT_ASSERT_VALUES_EQUAL(join->JoinKind, kind == "Inner" ? TString("Cross") : kind);
+            UNIT_ASSERT(join->JoinKeys.Items().empty());
+        }
+    }
+
     Y_UNIT_TEST_TWIN(KeylessJoinKeysPreserveInputsAndFilters, UseBlockHashJoin) {
         for (const TString kind : {"Left", "LeftSemi", "LeftOnly", "Full", "Inner", "Right", "RightSemi", "RightOnly", "Cross"}) {
             for (const bool keyed : {false, true}) {

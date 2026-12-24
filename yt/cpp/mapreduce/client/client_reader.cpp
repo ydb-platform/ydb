@@ -19,7 +19,11 @@
 #include <yt/cpp/mapreduce/io/helpers.h>
 #include <yt/cpp/mapreduce/io/yamr_table_reader.h>
 
+#include <yt/yt/core/profiling/timing.h>
+
 #include <library/cpp/yson/node/serialize.h>
+
+#include <util/generic/scope.h>
 
 #include <util/random/random.h>
 #include <util/stream/file.h>
@@ -30,6 +34,81 @@
 namespace NYT {
 
 using ::ToString;
+
+////////////////////////////////////////////////////////////////////////////////
+
+// Accessed under Lock_.
+class TClientReader::TStatistics
+{
+public:
+    void OnAttemptStarted()
+    {
+        State_ = EState::WaitingForInput;
+        ++Totals_.AttemptCount;
+    }
+
+    void OnInputOpened()
+    {
+        State_ = EState::Reading;
+    }
+
+    void OnBackoffStarted()
+    {
+        State_ = EState::WaitingForInput;
+        BackoffTimer_.Start();
+    }
+
+    void OnBackoffFinished()
+    {
+        BackoffTimer_.Stop();
+    }
+
+    TTableReaderStatistics Snapshot(const IAbortableInputStream* input) const
+    {
+        if (State_ == EState::Frozen) {
+            return Totals_;
+        }
+
+        auto result = Totals_;
+        result.RetryTime = BackoffTimer_.GetElapsedTime();
+        result.TotalTime = SinceFirstAttempt_.GetElapsedTime();
+        if (State_ == EState::Reading) {
+            auto* source = dynamic_cast<const ITableReaderStatisticsSource*>(input);
+            Y_ABORT_UNLESS(source);
+            result.Accumulated += source->GetTimingStatistics();
+        }
+        return result;
+    }
+
+    void Freeze(const IAbortableInputStream* input)
+    {
+        if (State_ == EState::Frozen) {
+            return;
+        }
+
+        // Abort can freeze statistics while Sleep is still running.
+        BackoffTimer_.Stop();
+        Totals_ = Snapshot(input);
+        State_ = EState::Frozen;
+    }
+
+private:
+    enum class EState
+    {
+        // While waiting for a new stream, Input_ may still hold one already included in Totals_.
+        WaitingForInput,
+        // Input_ contributes its live statistics to each snapshot.
+        Reading,
+        // Totals_ holds the complete snapshot until the next retry.
+        Frozen,
+    };
+
+    EState State_ = EState::WaitingForInput;
+    TTableReaderStatistics Totals_;
+    // Measures wall time from the first ReadTable call, including retry delays and caller idle time.
+    NProfiling::TWallTimer SinceFirstAttempt_;
+    NProfiling::TWallTimer BackoffTimer_ = NProfiling::TWallTimer(/*start*/ false);
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -82,6 +161,47 @@ TClientReader::TClientReader(
     TransformYPath();
 }
 
+TClientReader::~TClientReader() = default;
+
+TMaybe<TTableReaderStatistics> TClientReader::GetStatistics() const
+{
+    auto guard = Guard(Lock_);
+    if (Statistics_) {
+        return Statistics_->Snapshot(Input_.get());
+    }
+    return Nothing();
+}
+
+void TClientReader::FreezeStatistics()
+{
+    auto guard = Guard(Lock_);
+    if (Statistics_) {
+        Statistics_->Freeze(Input_.get());
+    }
+}
+
+void TClientReader::SleepBeforeRetry(TDuration duration)
+{
+    {
+        auto guard = Guard(Lock_);
+        if (AbortRequested_) {
+            ythrow TInputStreamAbortedError() << "Stream was aborted";
+        }
+        if (Statistics_) {
+            Statistics_->OnBackoffStarted();
+        }
+    }
+
+    Y_DEFER {
+        auto guard = Guard(Lock_);
+        if (Statistics_) {
+            Statistics_->OnBackoffFinished();
+        }
+    };
+
+    NDetail::TWaitProxy::Get()->Sleep(duration);
+}
+
 bool TClientReader::Retry(
     const TMaybe<ui32>& rangeIndex,
     const TMaybe<ui64>& rowIndex,
@@ -89,44 +209,61 @@ bool TClientReader::Retry(
 {
     NTracing::TCurrentTraceContextGuard guard(TraceContext_->Ptr);
 
-    // We always stop retries if reader is aborted
-    if (IAbortableInputStream::IsAbortedError(error)) {
-        std::rethrow_exception(error);
-    }
+    // The parser may request a retry after a successful read.
+    FreezeStatistics();
 
-    if (CurrentRequestRetryPolicy_) {
-        TMaybe<TDuration> backoffDuration;
-        try {
-            std::rethrow_exception(error);
-        } catch (const TErrorResponse& ex) {
-            if (!IsRetriable(ex)) {
-                throw;
-            }
-            backoffDuration = CurrentRequestRetryPolicy_->OnRetriableError(ex);
-        } catch (const std::exception& ex) {
-            if (!IsRetriable(ex)) {
-                throw;
-            }
-            backoffDuration = CurrentRequestRetryPolicy_->OnGenericError(ex);
-        } catch (...) {
-        }
-
-        if (!backoffDuration) {
+    try {
+        if (!PrepareRetry(error)) {
             return false;
         }
 
-        NDetail::TWaitProxy::Get()->Sleep(*backoffDuration);
+        // Exceptions from the retry policy and the initial backoff must propagate.
+        try {
+            CreateRequest(rangeIndex, rowIndex);
+            return true;
+        } catch (const std::exception& ex) {
+            FreezeStatistics();
+            YT_TLOG_ERROR("Client reader retry failed")
+                .With("Error", ex.what());
+            return false;
+        }
+    } catch (...) {
+        FreezeStatistics();
+        throw;
+    }
+}
+
+bool TClientReader::PrepareRetry(const std::exception_ptr& error)
+{
+    if (IAbortableInputStream::IsAbortedError(error)) {
+        std::rethrow_exception(error);
+    }
+    if (!CurrentRequestRetryPolicy_) {
+        return true;
     }
 
+    TMaybe<TDuration> backoffDuration;
     try {
-        CreateRequest(rangeIndex, rowIndex);
-        return true;
+        std::rethrow_exception(error);
+    } catch (const TErrorResponse& ex) {
+        if (!IsRetriable(ex)) {
+            throw;
+        }
+        backoffDuration = CurrentRequestRetryPolicy_->OnRetriableError(ex);
     } catch (const std::exception& ex) {
-        YT_TLOG_ERROR("Client reader retry failed")
-            .With("Error", ex.what());
-
+        if (!IsRetriable(ex)) {
+            throw;
+        }
+        backoffDuration = CurrentRequestRetryPolicy_->OnGenericError(ex);
+    } catch (...) {
         return false;
     }
+
+    if (!backoffDuration) {
+        return false;
+    }
+    SleepBeforeRetry(*backoffDuration);
+    return true;
 }
 
 void TClientReader::ResetRetries()
@@ -138,6 +275,9 @@ void TClientReader::Abort()
 {
     auto g = Guard(Lock_);
     AbortRequested_ = true;
+    if (Statistics_) {
+        Statistics_->Freeze(Input_.get());
+    }
     if (Input_) {
         Input_->Abort();
     }
@@ -156,8 +296,17 @@ size_t TClientReader::DoRead(void* buf, size_t len)
 {
     NTracing::TCurrentTraceContextGuard guard(TraceContext_->Ptr);
 
-    EnsureInitialized();
-    return Input_->Read(buf, len);
+    try {
+        EnsureInitialized();
+        auto bytesRead = Input_->Read(buf, len);
+        if (len > 0 && bytesRead == 0) {
+            FreezeStatistics();
+        }
+        return bytesRead;
+    } catch (...) {
+        FreezeStatistics();
+        throw;
+    }
 }
 
 void TClientReader::TransformYPath()
@@ -214,13 +363,31 @@ void TClientReader::CreateRequest(const TMaybe<ui32>& rangeIndex, const TMaybe<u
     auto newInput = NDetail::RequestWithRetry<std::unique_ptr<IAbortableInputStream>>(
         CurrentRequestRetryPolicy_,
         [this, &transactionId] (TMutationId /*mutationId*/) {
+            const bool supportsStatistics = RawClient_->SupportsIOStatistics(EIOStatistics::TableReader);
+            {
+                auto guard = Guard(Lock_);
+                if (AbortRequested_) {
+                    ythrow TInputStreamAbortedError() << "Stream was aborted";
+                }
+                if (supportsStatistics) {
+                    if (!Statistics_) {
+                        Statistics_ = std::make_unique<TStatistics>();
+                    }
+                    Statistics_->OnAttemptStarted();
+                }
+            }
             return RawClient_->ReadTable(transactionId, Path_, Format_, Options_);
+        },
+        [this] (TDuration duration) {
+            SleepBeforeRetry(duration);
         });
 
     auto g = Guard(Lock_);
     // NB: Abort could've been called while we are waiting for newInput
     if (AbortRequested_) {
         newInput->Abort();
+    } else if (Statistics_) {
+        Statistics_->OnInputOpened();
     }
 
     Input_ = std::move(newInput);

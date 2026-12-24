@@ -1129,6 +1129,92 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         UNIT_ASSERT_STRING_CONTAINS(result.GetErrorReason(), "no quorum for ProposedStorageConfig");
     }
 
+    Y_UNIT_TEST(DynamicNodeLearnsPileDisconnectWithoutQuorum) {
+        auto config = MakeTwoPileBridgedConfig("pile0", "pile1");
+        config.MutableAllNodes()->DeleteSubrange(1, 1); // node 3 is the only static node in pile1
+        config.MutableClusterStateDetails()->AddUnsyncedHistory()->MutableClusterState()->CopyFrom(config.GetClusterState());
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&config);
+        TNodeWardenTestState state;
+        state.RequiredRootNodeId = 1;
+        FillTwoPileBridgedMetadata(state, config);
+        TTestActorSystem runtime(5);
+        auto& bridge = runtime.GetAppDataBridgeConfig();
+        bridge.AddPiles()->SetName("pile0");
+        bridge.AddPiles()->SetName("pile1");
+        runtime.Start();
+        Y_DEFER { runtime.Stop(); };
+        auto& nameservice = runtime.GetNode(3)->AppData->DynamicNameserviceConfig;
+        nameservice = new TDynamicNameserviceConfig;
+        nameservice->MaxStaticNodeId = 4;
+        nameservice->MinDynamicNodeId = 5;
+        nameservice->MaxDynamicNodeId = 5;
+        const auto root = RegisterKeeper(runtime, config, 1, state, {}, &bridge);
+        const auto peer = RegisterKeeper(runtime, config, 3, state, {}, &bridge);
+        UNIT_ASSERT(SimUntil(runtime, [&] { return FindConvergedRoot(runtime, {root, peer}) == 1; }));
+
+        TActorId session;
+        ui32 noQuorumReplies = 0;
+        ui32 configsWithoutQuorum = 0;
+        runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (nodeId == 5 && ev->GetTypeRewrite() == NStorage::TEvNodeWardenDynamicConfigPush::EventType) {
+                const auto& record = ev->Get<NStorage::TEvNodeWardenDynamicConfigPush>()->Record;
+                if (!session) {
+                    session = ev->InterconnectSession;
+                }
+                UNIT_ASSERT_EQUAL(session, ev->InterconnectSession);
+                if (record.GetNoQuorum()) {
+                    ++noQuorumReplies;
+                    configsWithoutQuorum += record.HasConfig();
+                }
+            }
+            return true;
+        };
+        RegisterKeeper(runtime, config, 5, state, {}, &bridge, nullptr, "pile1");
+        UNIT_ASSERT(SimUntil(runtime, [&] { return state.NodeWardenConfigs.contains(5); }));
+        UNIT_ASSERT_VALUES_EQUAL(state.NodeWardenConfigs.at(5)->GetFingerprint(), config.GetFingerprint());
+
+        runtime.StopNode(1);
+        UNIT_ASSERT(SimUntil(runtime, [&] { return noQuorumReplies; }, TDuration::Seconds(5), 3));
+        UNIT_ASSERT_VALUES_EQUAL(configsWithoutQuorum, 0);
+
+        // A rejected handshake brings the new config to the static node after it dropped the subscription.
+        auto next = config;
+        next.SetGeneration(config.GetGeneration() + 1);
+        next.MutableClusterState()->SetPerPileState(1, NKikimrBridge::TClusterState::DISCONNECTED);
+        UNIT_ASSERT(!NStorage::TDistributedConfigKeeper::TransformConfigBeforeCommit(&next, config));
+        auto updatePeer = [&] {
+            NStorage::TDistributedConfigKeeper::UpdateFingerprint(&next);
+            runtime.Send(IEventHandle::Create(peer, {}, NActors::NewEvent<NStorage::TEvNodeWardenUpdateConfigFromPeer>(
+                next, std::nullopt)), 3);
+            UNIT_ASSERT(SimUntil(runtime, [&] {
+                return state.NodeWardenConfigs.at(3)->GetFingerprint() == next.GetFingerprint();
+            }, TDuration::Seconds(5), 3));
+            UNIT_ASSERT(SimUntil(runtime, [&] {
+                return state.NodeWardenConfigs.at(5)->GetFingerprint() == next.GetFingerprint();
+            }, TDuration::Seconds(5), 3));
+        };
+        updatePeer();
+        UNIT_ASSERT_VALUES_EQUAL(configsWithoutQuorum, 1);
+
+        const auto replies = noQuorumReplies;
+        UNIT_ASSERT(SimUntil(runtime, [&] { return noQuorumReplies > replies; }, TDuration::Seconds(5), 3));
+        UNIT_ASSERT_VALUES_EQUAL(configsWithoutQuorum, 1);
+
+        next.SetGeneration(next.GetGeneration() + 1);
+        updatePeer();
+        UNIT_ASSERT_VALUES_EQUAL(configsWithoutQuorum, 2);
+
+        runtime.StopNode(5);
+        runtime.StartNode(5);
+        const auto oldSession = std::exchange(session, TActorId());
+        state.NodeWardenConfigs.erase(5);
+        RegisterKeeper(runtime, config, 5, state, {}, &bridge, nullptr, "pile1");
+        UNIT_ASSERT(SimUntil(runtime, [&] { return state.NodeWardenConfigs.contains(5); }, TDuration::Seconds(5), 3));
+        UNIT_ASSERT_VALUES_EQUAL(state.NodeWardenConfigs.at(5)->GetFingerprint(), next.GetFingerprint());
+        UNIT_ASSERT_VALUES_EQUAL(configsWithoutQuorum, 3);
+        UNIT_ASSERT_UNEQUAL(session, oldSession);
+    }
+
     Y_UNIT_TEST(DynamicNodeRejectsUnknownPileName) {
         const auto config = MakeTwoPileBridgedConfig("pile0", "pile1");
         TNodeWardenTestState state;
@@ -6864,6 +6950,7 @@ selector_config: []
         std::unique_ptr<IEventHandle> repair;
         std::unique_ptr<IEventHandle> replay;
         bool replicated = true;
+        bool durabilityReplicated = false;
         ui32 healthQueries = 0;
         ui32 proposals = 0;
         runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
@@ -6875,6 +6962,7 @@ selector_config: []
                     ++healthQueries;
                 }
                 auto result = std::make_unique<TEvBlobStorage::TEvVStatusResult>(NKikimrProto::OK, disk, true, replicated, false, 1);
+                result->Record.SetDurabilityReplicated(durabilityReplicated);
                 runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
                 return false;
             }
@@ -6912,6 +7000,11 @@ selector_config: []
         UNIT_ASSERT(SimUntil(runtime, [&] { return healthQueries >= 12; })); // two rounds on six Included VDisks
         UNIT_ASSERT_VALUES_EQUAL(proposals, 0);
         replicated = true;
+        // Startup replication alone cannot confirm the new durability layout.
+        const ui32 beforeDurabilityCheck = healthQueries;
+        UNIT_ASSERT(SimUntil(runtime, [&] { return healthQueries >= beforeDurabilityCheck + 12; }));
+        UNIT_ASSERT_VALUES_EQUAL(proposals, 0);
+        durabilityReplicated = true;
         auto currentGeneration = [&] { return fixture.Metadata(1).GetCommittedStorageConfig().GetGeneration(); };
         UNIT_ASSERT(SimUntil(runtime, [&] { return currentGeneration() > committed.GetGeneration(); }));
         const auto promoted = fixture.Metadata(1).GetCommittedStorageConfig();

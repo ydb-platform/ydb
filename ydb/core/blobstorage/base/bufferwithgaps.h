@@ -102,7 +102,8 @@ namespace NKikimr {
         }
 
         ui8 *RawDataPtr(ui32 offset, ui32 len) {
-            Y_ABORT_UNLESS(offset + len <= Data.size() + Data.Tailroom(), "Buffer has size# %zu less then requested offset# %" PRIu32
+            const size_t totalSize = Data.size() + Data.Tailroom();
+            Y_ABORT_UNLESS(offset <= totalSize && len <= totalSize - offset, "Buffer has size# %zu less then requested offset# %" PRIu32
                     " len# %" PRIu32, Data.size(), offset, len);
             IsCommited = false;
             return reinterpret_cast<ui8 *>(Data.GetDataMut() + offset);
@@ -119,7 +120,7 @@ namespace NKikimr {
 
         bool IsReadable(ui32 offset, ui32 len) const {
             Y_ABORT_UNLESS(IsCommited, "returned data was not commited");
-            if (offset + len > Data.size()) {
+            if (offset > Data.size() || len > Data.size() - offset) {
                 return false;
             }
             const ui32 begin = Offset + offset;

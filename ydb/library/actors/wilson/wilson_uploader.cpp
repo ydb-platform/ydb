@@ -496,7 +496,7 @@ namespace NWilson {
                     }
                 }
 
-                auto* result = new NMon::TEvHttpInfoRes(str.Str(), 0, NMon::IEvHttpInfoRes::EContentType::Html);
+                auto* result = NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), 0, NMon::IEvHttpInfoRes::EContentType::Html);
 
                 Send(ev->Sender, result);
             }

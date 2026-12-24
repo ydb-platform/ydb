@@ -48,7 +48,7 @@ private:
                 auto& info = *assemblerStats->AddColumns();
                 info.SetColumnId(i);
                 if (const auto loader = SourceSchema->GetColumnLoaderOptional(i)) {
-                    info.AddEncodings(loader->GetAccessorConstructor()->GetClassName());
+                    info.SetEncoding(loader->GetAccessorConstructor()->GetClassName());
                 }
                 NKqp::SetSingleMeasurement(*info.MutableInputBytes(), 0);
                 NKqp::SetSingleMeasurement(*info.MutableOutputBytes(), accessor->GetRawSizeVerified());

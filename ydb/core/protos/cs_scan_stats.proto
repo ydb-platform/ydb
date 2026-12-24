@@ -14,11 +14,9 @@ message TMeasurement {
 message TFetchColumnsDetails {
     message TColumnReadBytes {
         uint32 ColumnId = 1;
-        uint64 ReadBytes = 2;
+        TMeasurement ReadBytes = 2;
     }
 
-    // One entry per requested ColumnId, including columns with zero bytes read.
-    // Merge by ColumnId, summing ReadBytes.
     repeated TColumnReadBytes ReadBytesPerColumn = 1;
 }
 
@@ -27,13 +25,12 @@ message TAssembleDetails {
         uint32 ColumnId = 1;
         // An empty string means the codec is unknown. UNCOMPRESSED is a separate value.
         string Codec = 2;
-        // Set of distinct encodings observed for this column and codec.
-        repeated string Encodings = 3;
+        string Encoding = 3;
         TMeasurement InputBytes = 4;
         TMeasurement OutputBytes = 5;
     }
 
-    // One entry per (ColumnId, Codec). Merge measurements and union encodings by this key.
+    // One entry per (ColumnId, Codec, Encoding)
     repeated TColumnAssemblerInfo Columns = 1;
 }
 

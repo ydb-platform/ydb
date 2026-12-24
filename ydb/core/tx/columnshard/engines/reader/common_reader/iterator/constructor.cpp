@@ -1,5 +1,6 @@
 #include "constructor.h"
 
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 #include <ydb/core/tx/columnshard/blobs_reader/actor.h>
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
 #include <ydb/core/tx/conveyor/usage/service.h>
@@ -34,7 +35,12 @@ void TBlobsFetcherTask::DoOnDataReady(const std::shared_ptr<NResourceBroker::NSu
             const auto id = address.GetColumnId();
             const auto column = std::ranges::lower_bound(bytes, id, {}, &NColumnShard::TFetchColumnsDetails::TColumnReadBytes::GetColumnId);
             YDB_LOG_VERIFY(column != bytes.end() && column->GetColumnId() == id);
-            column->SetReadBytes(column->GetReadBytes() + data.size());
+            auto& read = *column->MutableReadBytes();
+            read.SetSum(read.GetSum() + data.size());
+        }
+        for (auto& column : bytes) {
+            auto& read = *column.MutableReadBytes();
+            NKqp::SetSingleMeasurement(read, read.GetSum());
         }
         stepCounters->AddStepDetails(fetching.GetMetastepKind(), description);
     }

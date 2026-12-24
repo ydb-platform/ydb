@@ -41,7 +41,7 @@ TColumnAssemblerInfo* InitColumnStats(NColumnShard::TAssembleDetails* assemblerS
     info.SetColumnId(loader.GetColumnId());
     const auto codec = loader.GetSerializer()->GetCompressionCodec();
     info.SetCodec(codec ? to_upper(TString(codec->name())) : "UNCOMPRESSED");
-    info.AddEncodings(loader.GetAccessorConstructor()->GetClassName());
+    info.SetEncoding(loader.GetAccessorConstructor()->GetClassName());
     info.MutableOutputBytes();
     return &info;
 }

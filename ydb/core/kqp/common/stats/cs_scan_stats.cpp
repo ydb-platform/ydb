@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <functional>
 #include <ranges>
-#include <utility>
+#include <tuple>
 
 namespace NKikimr::NKqp {
 
@@ -22,7 +22,7 @@ namespace NKikimr::NKqp {
             target.Truncate(std::ranges::unique(target).begin() - target.begin());
         }
 
-        void MergeMeasurement(NColumnShard::TMeasurement& target, const NColumnShard::TMeasurement& source) {
+        void MergeMeasurement(NColumnShard::TMeasurement& target, const NColumnShard::TMeasurement& source, bool ignoreZeroMin = false) {
             if (!source.GetCount()) {
                 return;
             }
@@ -32,7 +32,8 @@ namespace NKikimr::NKqp {
             }
             target.SetSum(target.GetSum() + source.GetSum());
             target.SetCount(target.GetCount() + source.GetCount());
-            target.SetMin(std::min(target.GetMin(), source.GetMin()));
+            const auto [lower, higher] = std::minmax({target.GetMin(), source.GetMin()});
+            target.SetMin(ignoreZeroMin && lower == 0 ? higher : lower);
             target.SetMax(std::max(target.GetMax(), source.GetMax()));
         }
 
@@ -57,17 +58,11 @@ namespace NKikimr::NKqp {
 
         void MergeAssemble(NColumnShard::TAssembleDetails& target, const NColumnShard::TAssembleDetails& source) {
             const auto key = [](const auto& column) {
-                return std::pair{column.GetColumnId(), TStringBuf(column.GetCodec())};
+                return std::tuple{column.GetColumnId(), TStringBuf(column.GetCodec()), TStringBuf(column.GetEncoding())};
             };
             MergeColumns(*target.MutableColumns(), source.GetColumns(), key, [](auto& current, const auto& incoming) {
-                auto& encodings = *current.MutableEncodings();
-                for (const auto& encoding : incoming.GetEncodings()) {
-                    if (std::ranges::find(encodings, encoding) == encodings.end()) {
-                        *encodings.Add() = encoding;
-                    }
-                }
                 if (incoming.HasInputBytes()) {
-                    MergeMeasurement(*current.MutableInputBytes(), incoming.GetInputBytes());
+                    MergeMeasurement(*current.MutableInputBytes(), incoming.GetInputBytes(), /*ignoreZeroMin=*/true);
                 }
                 if (incoming.HasOutputBytes()) {
                     MergeMeasurement(*current.MutableOutputBytes(), incoming.GetOutputBytes());
@@ -141,7 +136,7 @@ namespace NKikimr::NKqp {
                 auto& bytesByColumn = *target.MutableFetchColumns()->MutableReadBytesPerColumn();
                 MergeColumns(bytesByColumn, source.GetFetchColumns().GetReadBytesPerColumn(),
                              [](const auto& column) { return column.GetColumnId(); },
-                             [](auto& current, const auto& incoming) { current.SetReadBytes(current.GetReadBytes() + incoming.GetReadBytes()); });
+                             [](auto& current, const auto& incoming) { MergeMeasurement(*current.MutableReadBytes(), incoming.GetReadBytes(), /*ignoreZeroMin=*/true); });
                 break;
             }
             case NColumnShard::TStep::kAssemble:

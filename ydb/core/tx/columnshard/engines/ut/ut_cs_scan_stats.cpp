@@ -122,12 +122,11 @@ class TInMemoryReadAction: public IBlobsReadingAction {
     }
 
 public:
-    TInMemoryReadAction(const TString& storageId, const TBlobRange& range)
+    explicit TInMemoryReadAction(const TString& storageId)
         : IBlobsReadingAction(storageId)
     {
         NBlobOperations::TStorageCounters storageCounters("TestScanStats");
         SetCounters(storageCounters.GetConsumerCounter(NBlobOperations::EConsumer::SCAN)->GetReadCounters());
-        AddRange(range);
     }
 };
 
@@ -135,13 +134,16 @@ class TInMemoryScanSource: public NTrivial::TPortionDataSource {
     NCommon::TExecutionResult DoStartFetchingColumns(
         const NCommon::TFetchingScriptCursor& cursor, const NCommon::TColumnsSetIds& columns) override {
         WaitForMonotonicTick();
-        const auto& record = GetPortionAccessor().GetRecordsVerified().front();
-        if (!columns.GetColumnIds().contains(record.GetColumnId())) {
+        const auto& records = GetPortionAccessor().GetRecordsVerified();
+        const auto columnId = records.front().GetColumnId();
+        if (!columns.GetColumnIds().contains(columnId)) {
             return NCommon::TExecutionResult::Done();
         }
-        const auto range = RestoreBlobRange(record.GetBlobRange());
-        std::vector<std::shared_ptr<IBlobsReadingAction>> actions{ std::make_shared<TInMemoryReadAction>(
-            GetColumnStorageId(record.GetColumnId()), range) };
+        auto action = std::make_shared<TInMemoryReadAction>(GetColumnStorageId(columnId));
+        for (const auto& record : records) {
+            action->AddRange(RestoreBlobRange(record.GetBlobRange()));
+        }
+        std::vector<std::shared_ptr<IBlobsReadingAction>> actions{ action };
         return NCommon::TExecutionResult::Pending(std::make_shared<NCommon::TBlobsFetcherTask::TStartJob>(actions, cursor, "TestScanStats"));
     }
 
@@ -153,11 +155,19 @@ template <class TSource = NTrivial::TPortionDataSource>
 std::shared_ptr<TSource> MakeProbeSource(
     const std::shared_ptr<TReadContext>& readContext, ui32 sourceId, ui32 blobBytes, ui32 columnId = ProbeColumnId, bool isConflicting = false) {
     auto portion = NTest::MakeTestCompactedPortion(TInternalPathId::FromRawValue(1), sourceId, 1, 2, ProbeRows, TSnapshot(1, 1), std::nullopt);
-    auto column = TColumnRecord::TTestInstanceBuilder::Build(columnId, 0, 0, blobBytes, ProbeRows, ProbeRows * sizeof(ui64));
-    column.RegisterBlobIdx(0);
+    // Both chunks contribute to a single column measurement.
+    constexpr ui32 chunkRows = ProbeRows / 2;
+    const ui32 split = blobBytes / 2;
+    using TBuilder = TColumnRecord::TTestInstanceBuilder;
+    std::vector<TColumnRecord> records;
+    records.push_back(TBuilder::Build(columnId, 0, 0, split, chunkRows, chunkRows * sizeof(ui64)));
+    records.push_back(TBuilder::Build(columnId, 1, split, blobBytes - split, chunkRows, chunkRows * sizeof(ui64)));
+    for (auto& record : records) {
+        record.RegisterBlobIdx(0);
+    }
     const TUnifiedBlobId blobId(1, TLogoBlobID(100500, 1, sourceId, 1, blobBytes, 0));
     auto accessor = std::make_shared<TPortionDataAccessor>(
-        portion, std::vector<TUnifiedBlobId>{ blobId }, std::vector<TColumnRecord>{ column }, std::vector<TIndexChunk>{}, false);
+        portion, std::vector<TUnifiedBlobId>{ blobId }, std::move(records), std::vector<TIndexChunk>{}, false);
     auto special = std::make_shared<NTrivial::TSpecialReadContext>(readContext);
     auto source = std::make_shared<TSource>(sourceId, portion, special, isConflicting);
     source->InitStageData(std::make_unique<NCommon::TFetchedData>(false, source->GetRecordsCountOptional()));
@@ -196,17 +206,17 @@ const NColumnShard::TStep& FindStep(const NColumnShard::TScanStats& snapshot, NC
     ythrow yexception() << "Missing step " << name;
 }
 
-ui64 ReadBytesForColumn(const NColumnShard::TFetchColumnsDetails& details, ui32 columnId) {
+const NColumnShard::TMeasurement& ReadBytesForColumn(const NColumnShard::TFetchColumnsDetails& details, ui32 columnId) {
     const auto& columns = details.GetReadBytesPerColumn();
     const auto it = std::ranges::find(columns, columnId, &NColumnShard::TFetchColumnsDetails::TColumnReadBytes::GetColumnId);
     UNIT_ASSERT(it != columns.end());
     return it->GetReadBytes();
 }
 
-const auto& FindAssembledColumn(const NColumnShard::TAssembleDetails& details, ui32 columnId, TStringBuf codec) {
+const auto& FindAssembledColumn(const NColumnShard::TAssembleDetails& details, ui32 columnId, TStringBuf codec, TStringBuf encoding) {
     const auto& columns = details.GetColumns();
     const auto it = std::ranges::find_if(columns, [&](const auto& column) {
-        return column.GetColumnId() == columnId && column.GetCodec() == codec;
+        return column.GetColumnId() == columnId && column.GetCodec() == codec && column.GetEncoding() == encoding;
     });
     UNIT_ASSERT(it != columns.end());
     return *it;
@@ -239,7 +249,7 @@ NColumnShard::TStep MakeAssembleStep(std::initializer_list<ui32> columns, const 
         auto& info = *details->AddColumns();
         info.SetColumnId(id);
         info.SetCodec("zstd");
-        info.AddEncodings(encoding);
+        info.SetEncoding(encoding);
         NKqp::SetSingleMeasurement(*info.MutableInputBytes(), bytes);
         NKqp::SetSingleMeasurement(*info.MutableOutputBytes(), bytes * 2);
     }
@@ -366,8 +376,8 @@ Y_UNIT_TEST_SUITE(TestStatsBuilding) {
         UNIT_ASSERT_VALUES_EQUAL(metastep.GetSteps(1).GetName(), script->GetStep(1)->GetName());
         const auto& fetched = metastep.GetSteps(1).GetFetchColumns();
         UNIT_ASSERT_VALUES_EQUAL(fetched.ReadBytesPerColumnSize(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(ReadBytesForColumn(fetched, 1), 0);
-        UNIT_ASSERT_VALUES_EQUAL(ReadBytesForColumn(fetched, 2), 0);
+        UNIT_ASSERT_VALUES_EQUAL(ReadBytesForColumn(fetched, 1).GetSum(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(ReadBytesForColumn(fetched, 2).GetSum(), 0);
 
         RecordExecution(counters, *script->GetStep(2));
         const auto updated = counters.TakeStepStats().value();
@@ -448,7 +458,8 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
             runtime.RunCall([&]() {
                 source = MakeProbeSource<TInMemoryScanSource>(readContext, sourceId, blobBytes, columnId);
                 auto builder = NCommon::TFetchingScriptBuilder::MakeForTests(index->GetLastSchema());
-                const NCommon::TColumnsSetIds columns(std::vector<ui32>{ columnId });
+                // Each source reads two chunks for one column and zero bytes for the other.
+                const NCommon::TColumnsSetIds columns(std::vector<ui32>{ ProbeColumnId, ProbeValueColumnId });
                 builder.AddStep(std::make_shared<NCommon::TColumnBlobsFetchingStep>(columns, FETCH_PROJECTION_COLUMNS));
                 if (withPredicate) {
                     builder.AddStep(std::make_shared<NTrivial::TPredicateFilter>(PK_FILTER));
@@ -473,8 +484,16 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         const auto& fetch = FindStep(both, FETCH_PROJECTION_COLUMNS, "FETCHING_COLUMNS");
         UNIT_ASSERT_VALUES_EQUAL(fetch.GetCalls(), 2);
         UNIT_ASSERT_VALUES_EQUAL(fetch.GetFetchColumns().ReadBytesPerColumnSize(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(ReadBytesForColumn(fetch.GetFetchColumns(), ProbeColumnId), firstBlobSize);
-        UNIT_ASSERT_VALUES_EQUAL(ReadBytesForColumn(fetch.GetFetchColumns(), ProbeValueColumnId), secondBlobSize);
+        const auto& first = ReadBytesForColumn(fetch.GetFetchColumns(), ProbeColumnId);
+        UNIT_ASSERT_VALUES_EQUAL(first.GetCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(first.GetSum(), firstBlobSize);
+        UNIT_ASSERT_VALUES_EQUAL(first.GetMin(), firstBlobSize);
+        UNIT_ASSERT_VALUES_EQUAL(first.GetMax(), firstBlobSize);
+        const auto& second = ReadBytesForColumn(fetch.GetFetchColumns(), ProbeValueColumnId);
+        UNIT_ASSERT_VALUES_EQUAL(second.GetCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(second.GetSum(), secondBlobSize);
+        UNIT_ASSERT_VALUES_EQUAL(second.GetMin(), secondBlobSize);
+        UNIT_ASSERT_VALUES_EQUAL(second.GetMax(), secondBlobSize);
         UNIT_ASSERT(fetch.GetActiveTimeUs() > 0);
         UNIT_ASSERT(fetch.GetWaitTimeUs() > 0);
         const auto legacy = counters.ReadStepsCounters().at(fetch.GetName());
@@ -519,7 +538,11 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         UNIT_ASSERT_VALUES_EQUAL(fetch.GetCalls(), 1);
         UNIT_ASSERT_VALUES_EQUAL(fetch.GetWaitTimeUs(), 0);
         UNIT_ASSERT_VALUES_EQUAL(fetch.GetFetchColumns().ReadBytesPerColumnSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(ReadBytesForColumn(fetch.GetFetchColumns(), ProbeValueColumnId), 0);
+        const auto& read = ReadBytesForColumn(fetch.GetFetchColumns(), ProbeValueColumnId);
+        UNIT_ASSERT_VALUES_EQUAL(read.GetCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(read.GetSum(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(read.GetMin(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(read.GetMax(), 0);
     }
 
     Y_UNIT_TEST(DeletionWithoutFlagPreservesFilteredRows) {
@@ -610,11 +633,17 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         source.AddStepExecution(FETCH_PROJECTION_COLUMNS, MakeAssembleStep({ 1, 2 }, "Dictionary", 10), TDuration::MicroSeconds(1));
         auto before = source.TakeStepStats().value();
         UNIT_ASSERT_VALUES_EQUAL(FindStep(before, FETCH_PROJECTION_COLUMNS, "ASSEMBLER::LAST").GetAssemble().ColumnsSize(), 2);
-        auto second = MakeAssembleStep({ 2, 3 }, "Plain", 30);
-        second.MutableAssemble()->MutableColumns(0)->AddEncodings("Dictionary");
+        auto second = MakeAssembleStep({ 1, 2, 3 }, "Dictionary", 30);
+        NKqp::SetSingleMeasurement(*second.MutableAssemble()->MutableColumns(0)->MutableInputBytes(), 0);
+        auto& plain = *second.MutableAssemble()->AddColumns();
+        plain.SetColumnId(2);
+        plain.SetCodec("zstd");
+        plain.SetEncoding("Plain");
+        NKqp::SetSingleMeasurement(*plain.MutableInputBytes(), 17);
         auto* lz4 = second.MutableAssemble()->AddColumns();
         lz4->SetColumnId(2);
         lz4->SetCodec("lz4");
+        lz4->SetEncoding("Dictionary");
         NKqp::SetSingleMeasurement(*lz4->MutableInputBytes(), 7);
         source.AddStepExecution(FETCH_PROJECTION_COLUMNS, second, TDuration::MicroSeconds(2));
         const auto stats = source.TakeStepStats(std::move(before)).value();
@@ -622,20 +651,21 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         UNIT_ASSERT_VALUES_EQUAL(step.GetName(), "ASSEMBLER::LAST");
         UNIT_ASSERT_VALUES_EQUAL(step.GetCalls(), 2);
         const auto& assembled = step.GetAssemble();
-        UNIT_ASSERT_VALUES_EQUAL(assembled.ColumnsSize(), 4);
-        UNIT_ASSERT_VALUES_EQUAL(FindAssembledColumn(assembled, 1, "zstd").GetInputBytes().GetSum(), 10);
-        const auto& column = FindAssembledColumn(assembled, 2, "zstd");
-        UNIT_ASSERT_VALUES_EQUAL(column.EncodingsSize(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(column.GetEncodings(0), "Dictionary");
-        UNIT_ASSERT_VALUES_EQUAL(column.GetEncodings(1), "Plain");
+        UNIT_ASSERT_VALUES_EQUAL(assembled.ColumnsSize(), 5);
+        const auto& input = FindAssembledColumn(assembled, 1, "zstd", "Dictionary").GetInputBytes();
+        UNIT_ASSERT_VALUES_EQUAL(input.GetCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(input.GetSum(), 10);
+        UNIT_ASSERT_VALUES_EQUAL(input.GetMin(), 10);
+        UNIT_ASSERT_VALUES_EQUAL(FindAssembledColumn(assembled, 2, "zstd", "Plain").GetInputBytes().GetSum(), 17);
+        const auto& column = FindAssembledColumn(assembled, 2, "zstd", "Dictionary");
         UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetCount(), 2);
         UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetSum(), 40);
         UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetMin(), 10);
         UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetMax(), 30);
         UNIT_ASSERT_VALUES_EQUAL(column.GetOutputBytes().GetCount(), 2);
         UNIT_ASSERT_VALUES_EQUAL(column.GetOutputBytes().GetSum(), 80);
-        UNIT_ASSERT_VALUES_EQUAL(FindAssembledColumn(assembled, 3, "zstd").GetInputBytes().GetSum(), 30);
-        const auto& lz4Stats = FindAssembledColumn(assembled, 2, "lz4");
+        UNIT_ASSERT_VALUES_EQUAL(FindAssembledColumn(assembled, 3, "zstd", "Dictionary").GetInputBytes().GetSum(), 30);
+        const auto& lz4Stats = FindAssembledColumn(assembled, 2, "lz4", "Dictionary");
         UNIT_ASSERT_VALUES_EQUAL(lz4Stats.GetInputBytes().GetCount(), 1);
         UNIT_ASSERT_VALUES_EQUAL(lz4Stats.GetInputBytes().GetSum(), 7);
         UNIT_ASSERT(!lz4Stats.HasOutputBytes());
@@ -781,7 +811,7 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         source.AddStepWait(SHARDING_FILTER, fetch.GetName(), TDuration::MicroSeconds(11));
         auto* column = fetch.MutableFetchColumns()->AddReadBytesPerColumn();
         column->SetColumnId(ProbeColumnId);
-        column->SetReadBytes(13);
+        NKqp::SetSingleMeasurement(*column->MutableReadBytes(), 13);
         source.AddStepDetails(FETCH_FILTER_INPUTS, fetch);
         const auto stats = source.TakeStepStats(std::move(before)).value();
         UNIT_ASSERT(!source.TakeStepStats());
@@ -798,7 +828,7 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         const auto& secondStats = FindStep(stats, FETCH_FILTER_INPUTS, "FETCHING_COLUMNS");
         UNIT_ASSERT_VALUES_EQUAL(secondStats.GetName(), "FETCHING_COLUMNS");
         UNIT_ASSERT_VALUES_EQUAL(secondStats.GetCalls(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(ReadBytesForColumn(secondStats.GetFetchColumns(), ProbeColumnId), 13);
+        UNIT_ASSERT_VALUES_EQUAL(ReadBytesForColumn(secondStats.GetFetchColumns(), ProbeColumnId).GetSum(), 13);
     }
 
     Y_UNIT_TEST(QueuedPagesKeepTheirOwnDeltasAcrossResume) {
@@ -983,9 +1013,7 @@ Y_UNIT_TEST_SUITE(TAssemblerChunkStatsTest) {
             const auto observed = prepared.AssembleToGeneralContainer(sequential, &assemblerStats);
             UNIT_ASSERT_C(observed.IsSuccess(), observed.GetErrorMessage());
             UNIT_ASSERT_VALUES_EQUAL(assemblerStats.ColumnsSize(), 1);
-            const auto& column = FindAssembledColumn(assemblerStats, columnId, CompressedSchema ? "LZ4" : "UNCOMPRESSED");
-            UNIT_ASSERT_VALUES_EQUAL(column.EncodingsSize(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(column.GetEncodings(0), "PLAIN");
+            const auto& column = FindAssembledColumn(assemblerStats, columnId, CompressedSchema ? "LZ4" : "UNCOMPRESSED", "PLAIN");
             UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetCount(), 1);
             UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetSum(), inputBytes);
             UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetMin(), inputBytes);

@@ -1,5 +1,6 @@
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 #include <ydb/core/kqp/compute_actor/kqp_scan_fetcher_actor.h>
 
 #include <ydb/core/testlib/basics/appdata.h>
@@ -121,7 +122,7 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
         runtime.Send(fetcher, secondCompute, new TEvScanExchange::TEvAckData(1024));
 
         const TSet<NActors::TActorId> computes{firstCompute, secondCompute};
-        const auto checkDelta = [&](ui64 expectedBytes, TDuration timeout) {
+        const auto checkDelta = [&](ui64 expectedBytes, ui64 expectedCount, TDuration timeout) {
             const auto report = runtime.GrabEdgeEvent<TEvKqp::TEvSendCsScanStats>(executer, timeout);
             UNIT_ASSERT(report);
             UNIT_ASSERT_VALUES_EQUAL(report->Sender, fetcher);
@@ -134,7 +135,8 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
             UNIT_ASSERT_VALUES_EQUAL(step.GetFetchColumns().ReadBytesPerColumnSize(), 1);
             const auto& column = step.GetFetchColumns().GetReadBytesPerColumn(0);
             UNIT_ASSERT_VALUES_EQUAL(column.GetColumnId(), columnId);
-            UNIT_ASSERT_VALUES_EQUAL(column.GetReadBytes(), expectedBytes);
+            UNIT_ASSERT_VALUES_EQUAL(column.GetReadBytes().GetSum(), expectedBytes);
+            UNIT_ASSERT_VALUES_EQUAL(column.GetReadBytes().GetCount(), expectedCount);
         };
         TSet<ui64> tablets;
         for (size_t i = 0; i < 2; ++i) {
@@ -158,7 +160,7 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
                 step->SetName("FETCHING_COLUMNS");
                 auto* column = step->MutableFetchColumns()->AddReadBytesPerColumn();
                 column->SetColumnId(columnId);
-                column->SetReadBytes(readBytes);
+                SetSingleMeasurement(*column->MutableReadBytes(), readBytes);
                 return data;
             };
             startScan();
@@ -178,14 +180,14 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
                 runtime.Send(fetcher, pack->Recipient, new TEvScanExchange::TEvAckData(1024));
                 UNIT_ASSERT(runtime.GrabEdgeEvent<TEvKqpCompute::TEvScanDataAck>(scanActor, TDuration::Seconds(5)));
                 if (Profile && i == 0 && row == 2) {
-                    checkDelta(tabletId + 1, period + TDuration::Seconds(1));
+                    checkDelta(tabletId + 1, 2, period + TDuration::Seconds(1));
                     UNIT_ASSERT_VALUES_EQUAL(runtime.GetCurrentTime() - started, period);
                     UNIT_ASSERT(runtime.GrabEdgeEvent<TEvKqpCompute::TEvScanPing>(scanActor, TDuration::Seconds(31)));
                     UNIT_ASSERT_VALUES_EQUAL(runtime.GetCurrentTime() - started, TDuration::Seconds(30));
                 }
                 if (Profile && i == 1 && row == 1) {
                     // This interval includes the first tablet's last delta.
-                    checkDelta(5 + tabletId, period + TDuration::Seconds(1));
+                    checkDelta(5 + tabletId, 2, period + TDuration::Seconds(1));
                 }
                 if (i == 1) {
                     runtime.Send(fetcher, pipeCache, new TEvPipeCache::TEvDeliveryProblem(tabletId, false));
@@ -217,7 +219,7 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
 
         if (Profile) {
             // Finish flushes the remaining delta before the next timer.
-            checkDelta(1, TDuration::Seconds(1));
+            checkDelta(1, 1, TDuration::Seconds(1));
         }
         runtime.GrabEdgeEvent<TEvScanExchange::TEvFetcherFinished>(firstCompute);
         runtime.GrabEdgeEvent<TEvScanExchange::TEvFetcherFinished>(secondCompute);

@@ -1,6 +1,7 @@
 #pragma once
 #include "fetching.h"
 
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 #include <ydb/core/tx/limiter/grouped_memory/usage/abstract.h>
 
 namespace NKikimr::NOlap::NReader::NCommon {
@@ -183,7 +184,9 @@ class TColumnBlobsFetchingStep: public IFetchingStep {
         auto* bytes = step.MutableFetchColumns()->MutableReadBytesPerColumn();
         bytes->Reserve(Columns.GetColumnsCount());
         for (const ui32 id : Columns.GetColumnIds()) {
-            bytes->Add()->SetColumnId(id);
+            auto& column = *bytes->Add();
+            column.SetColumnId(id);
+            NKqp::SetSingleMeasurement(*column.MutableReadBytes(), 0);
         }
     }
 

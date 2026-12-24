@@ -69,9 +69,7 @@ For each table in the database, there's a same-name directory in the file struct
 - The `scheme.pb` file describing the table structure and parameters in the [text protobuf](https://developers.google.com/protocol-buffers/docs/reference/cpp/google.protobuf.text_format) format
 - The `permissions.pb` file describes the table ACL and owner in the [text protobuf](https://developers.google.com/protocol-buffers/docs/reference/cpp/google.protobuf.text_format) format
 - One or more `data_XX.csv` files with the table data in `csv` format, where `XX` is the file's sequence number. The export starts with the `data_00.csv` file, with a next file created whenever the current file exceeds 100 MB
-{% if feature_flags.enable_backup_table_checksum == true %}
 - The `table_checksum.json` file when server-side export includes a [backup table checksum](#backup-table-checksums)
-{% endif %}
 - Directories describing the [changefeeds](https://ydb.tech/docs/en/concepts/cdc). Directory names match the names of the changefeeds. Each directory contains the following files:
   - The `changefeed_description.pb` file describing the changefeed in the [text protobuf](https://developers.google.com/protocol-buffers/docs/reference/cpp/google.protobuf.text_format) format
   - The `topic_description.pb` file describing the underlying topic in the [text protobuf](https://developers.google.com/protocol-buffers/docs/reference/cpp/google.protobuf.text_format) format
@@ -101,13 +99,15 @@ $ sha256sum -c scheme.pb.sha256
 scheme.pb: OK
 ```
 
-{% if feature_flags.enable_backup_table_checksum == true %}
-
 ### Backup table checksums {#backup-table-checksums}
 
 Table checksums help detect differences between the data exported to S3 or the filesystem and the data restored during import.
 
-As it scans the data, server-side export calculates one checksum per row table, including index tables exported with `--include-index-data true`. Each checksum includes the row count and a combined hash of the same column values as [`CHECKSUM TABLE`](../../../../yql/reference/syntax/checksum-table.md), including `NULL` values. It is independent of row order and partitioning. A checksum calculation error fails the export.
+{% include [backup-table-checksum-experimental-warning](../../../../_includes/backup-table-checksum-experimental-warning.md) %}
+
+Check the `enable_backup_table_checksum` value in the [final configuration](../../../configuration/feature_flags.md#check-availability) of the source and destination clusters.
+
+When the [`enable_backup_table_checksum`](../../../configuration/feature_flags.md#functional-flags) flag is enabled on the source cluster, server-side export calculates one checksum per row table, including index tables exported with `--include-index-data true`. Each checksum includes the row count and a combined hash of the same column values as [`CHECKSUM TABLE`](../../../../yql/reference/syntax/checksum-table.md), including `NULL` values. It is independent of row order and partitioning. A checksum calculation error fails the export.
 
 The hash excludes columns whose names start with `_yql_` or `__ydb_`. The backup includes their values.
 
@@ -127,15 +127,13 @@ For encrypted exports, the files are named `metadata.json.enc` and `table_checks
 {"version":1,"algorithm":"CityHash64","count":"123","hash":"35AA8C37C0CAF564"}
 ```
 
-Import validates checksums for restored row tables, including index tables, if [backup table checksums](../../../configuration/feature_flags.md#functional-flags) are enabled on the destination cluster, `skip_checksum_validation = false`, and the table's `metadata.json` contains `"table_checksum_enabled": true`. Import reads the checksum file, calculates the checksum as it writes the rows, and compares the two values when the table restore finishes. A mismatch or a missing, invalid, or unsupported advertised checksum fails the import. Restored tables and their data remain in the database, including the table with the checksum mismatch. To retry the import, use an unused destination path.
+Import validates the checksum of a restored row table if the [`enable_backup_table_checksum`](../../../configuration/feature_flags.md#functional-flags) flag is enabled on the destination cluster, `skip_checksum_validation = false`, and the table's `metadata.json` contains `"table_checksum_enabled": true`. The same conditions apply to index backing tables whose data is restored from the backup. Import reads the checksum file, calculates the checksum as it writes the rows, and compares the two values when the table restore finishes. A mismatch or a missing, invalid, or unsupported advertised checksum fails the import. Restored tables and their data remain in the database, including the table with the checksum mismatch. To retry the import, use an unused destination path.
 
 After the first table checksum error, {{ ydb-short-name }} stops starting restores for the remaining tables and requests cancellation of table restores still in progress. The operation also reports checksum mismatches found in other table restores that completed by the time cancellation began. Use [`ydb operation get`](../../operation-get.md) to see the issues.
 
 Use `--skip-checksum-validation` in the CLI or `skip_checksum_validation` in the API to skip validation of table checksums and file checksums for individual objects. When the root `metadata.json` advertises checksums, an import that uses a shared object mapping still validates that file and the metadata and mapping files in `SchemaMapping`. The option is off by default.
 
 {{ ydb-short-name }} calculates table checksums as it reads rows during export and writes them during import. If the backup includes `table_checksum.json`, you can verify the restored data manually after import. Run [`CHECKSUM TABLE`](../../../../yql/reference/syntax/checksum-table.md) with the algorithm recorded in that file and compare the result with the stored checksum. This SQL command requires the separate `enable_checksum_table` flag. For the result to reflect the restored data, the table must remain unchanged from the end of import until the query finishes.
-
-{% endif %}
 
 ## Examples {#example}
 

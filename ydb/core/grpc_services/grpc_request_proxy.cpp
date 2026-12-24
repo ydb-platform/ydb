@@ -231,7 +231,7 @@ private:
             auto it = Databases.find(databaseName);
             if (it != Databases.end() && it->second.IsDatabaseReady()) {
                 database = &it->second;
-            } else if (emptyDatabaseMode == EEmptyDatabaseMode::AllowCertificateAuthWithoutSchemeBoard &&
+            } else if (eventType == NRuntimeEvents::EType::CLUSTER_MANAGEMENT &&
                        !maybeDatabaseName && !requestBaseCtx->GetYdbToken() &&
                        !requestBaseCtx->FindClientCertPropertyValues().empty()) {
                 CheckRequestWithoutSchemeBoard(event, databaseName);

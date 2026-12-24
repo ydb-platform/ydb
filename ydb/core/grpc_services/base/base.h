@@ -325,6 +325,7 @@ enum class EType {
     COMMON,
     BOOTSTRAP_CLUSTER,
     TRIGGER_REDISCOVERY,
+    CLUSTER_MANAGEMENT,
 };
 
 } // NRuntimeEvents
@@ -455,7 +456,6 @@ struct TAuditMode {
 enum class EEmptyDatabaseMode {
     EmptyDatabaseAllowed,
     EmptyDatabaseForbidden,
-    AllowCertificateAuthWithoutSchemeBoard,
 };
 
 class ICheckerIface;
@@ -1301,14 +1301,14 @@ private:
 template <ui32 TRpcId, typename TReq, typename TResp, bool IsOperation, typename TDerived, NRuntimeEvents::EType RuntimeEventType = NRuntimeEvents::EType::COMMON, class TMethodAccessorTraits = TYdbGrpcMethodAccessorTraits<TReq, TResp, IsOperation>>
 class TGRpcRequestWrapperImpl
     : public std::conditional_t<IsOperation,
-        TGrpcResponseSenderImpl<TGRpcRequestWrapperImpl<TRpcId, TReq, TResp, IsOperation, TDerived>>,
+        TGrpcResponseSenderImpl<TGRpcRequestWrapperImpl<TRpcId, TReq, TResp, IsOperation, TDerived, RuntimeEventType, TMethodAccessorTraits>>,
         IRequestNoOpCtx>
     , public std::conditional_t<TRpcId == TRpcServices::EvGrpcRuntimeRequest,
         TEvProxyRuntimeEventWithType<RuntimeEventType>,
         TEvProxyLegacyEvent<TRpcId, TDerived>>
 {
     friend class TProtoResponseHelper;
-    friend class TGrpcResponseSenderImpl<TGRpcRequestWrapperImpl<TRpcId, TReq, TResp, IsOperation, TDerived>>;
+    friend class TGrpcResponseSenderImpl<TGRpcRequestWrapperImpl>;
 
 public:
     using TRequest = TReq;

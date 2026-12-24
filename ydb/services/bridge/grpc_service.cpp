@@ -31,7 +31,7 @@ void TBridgeGRpcService::SetupIncomingRequests(NYdbGrpc::TLoggerPtr logger) {
 #endif
 
 #define SETUP_BRIDGE_METHOD(methodName, methodCallback, rlMode, requestType, auditMode) \
-    SETUP_METHOD(methodName, methodCallback, rlMode, requestType, bridge, auditMode, EEmptyDatabaseMode::AllowCertificateAuthWithoutSchemeBoard)
+    SETUP_METHOD_WITH_EVENT_TYPE(methodName, methodCallback, rlMode, requestType, bridge, auditMode, EEmptyDatabaseMode::EmptyDatabaseAllowed, CLUSTER_MANAGEMENT)
 
     SETUP_BRIDGE_METHOD(GetClusterState, DoGetClusterState, RLMODE(Rps), BRIDGE_GETCLUSTERSTATE, TAuditMode::NonModifying());
     SETUP_BRIDGE_METHOD(ListPileSynchronization, DoListPileSynchronization, RLMODE(Rps), BRIDGE_LISTPILESYNCHRONIZATION, TAuditMode::NonModifying());

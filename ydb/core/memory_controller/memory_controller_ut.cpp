@@ -436,10 +436,15 @@ Y_UNIT_TEST(SharedCache) {
             server->MemoryControllerCounters->GetCounter("Stats/ConsumersConsumption")->Val();
         const auto target =
             server->MemoryControllerCounters->GetCounter("Stats/TargetConsumersConsumption")->Val();
+        const auto memTableMinimum =
+            server->MemoryControllerCounters->GetCounter("Consumer/MemTable/LimitMin")->Val();
+        const auto memTableUsed =
+            server->MemoryControllerCounters->GetCounter("Consumer/MemTable/Consumption")->Val();
+        const auto memTableMinimumGrowth = Max<i64>(0, memTableMinimum - memTableUsed);
         UNIT_ASSERT_LE(
             server->MemoryControllerCounters->GetCounter("Stats/ResultingConsumersConsumption")
                 ->Val(),
-            Max(observed, target));
+            Max(observed + memTableMinimumGrowth, target));
     };
     checkCacheBudget();
 
@@ -945,6 +950,8 @@ Y_UNIT_TEST(ConsumerReportDegradedCoefficient) {
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/Coefficient"), 0);
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit"), 20_MB);
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 0);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 10_MB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Reservation"), 3_MB);
 
     // Interior point: the 100 MB target utilization minus 53 MB of other memory and the 10 MB memtable leaves 37 MB
     fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 90_MB;
@@ -1034,6 +1041,92 @@ Y_UNIT_TEST(AllocatorPressureCapsGrowthUntilResidentMemoryFalls) {
 
     cache->SetConsumption(6_GB);
     checkGrant(1_GB);
+}
+
+Y_UNIT_TEST(AllocatorPressureReservesMemTableGrowthBeforeSharedCache) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(2_GB);
+    config.SetTargetUtilizationBytes(1_GB);
+    config.SetSharedCacheMinBytes(0);
+    config.SetSharedCacheMaxBytes(1_GB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(1_GB);
+    TControllerFixture fixture(config);
+    const bool usesTcMalloc = TStringBuf(NMalloc::MallocInfo().Name).StartsWith("tc");
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetConsumption(256_MB);
+    const auto memTableActor = fixture.Runtime.AllocateEdgeActor();
+    fixture.RegisterMemTable(memTableActor, 1)->SetConsumption(128_MB);
+
+    auto& memory = fixture.Provider->ProcessMemoryInfo;
+    memory.AllocatedMemory = 384_MB;
+    const auto checkGrants = [&](ui64 rss, ui64 memTableGrowth, ui64 cacheGrowth) {
+        memory.Rss = rss;
+        fixture.Tick();
+
+        const ui64 expectedCacheGrowth = usesTcMalloc ? cacheGrowth : 256_MB;
+        UNIT_ASSERT_VALUES_EQUAL(
+            fixture.Counter("Consumer/MemTable/Limit"), 128_MB + memTableGrowth);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Reservation"), memTableGrowth);
+        UNIT_ASSERT_VALUES_EQUAL(
+            fixture.Counter("Consumer/SharedCache/Limit"), 256_MB + expectedCacheGrowth);
+        UNIT_ASSERT_VALUES_EQUAL(
+            fixture.Counter("Consumer/SharedCache/Reservation"), expectedCacheGrowth);
+        UNIT_ASSERT_VALUES_EQUAL(
+            fixture.Counter("Stats/ResultingConsumersConsumption"),
+            384_MB + memTableGrowth + expectedCacheGrowth);
+    };
+    checkGrants(1536_MB, 384_MB, 0);
+    checkGrants(1024_MB, 384_MB, 128_MB);
+    checkGrants(896_MB, 384_MB, 256_MB);
+
+    // Retained bytes can increase soft headroom. Pending reads still count against the MemTable ceiling.
+    memory.AllocatorCachesMemory = 400_MB;
+    cache->SetReport({ .Used = 256_MB, .Demand = 256_MB, .InFlightReadBytes = 32_MB });
+    constexpr ui64 MemTableRssLimit = 2_GB * 95 / 100;
+    checkGrants(MemTableRssLimit - 96_MB, 64_MB, 0);
+    checkGrants(MemTableRssLimit, 0, 0);
+}
+
+Y_UNIT_TEST(MemTableMinimumGrowthReclaimsCacheWhenTargetHeadroomIsInsufficient) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(2_GB);
+    config.SetSharedCacheMinBytes(0);
+    config.SetSharedCacheMaxBytes(1_GB);
+    config.SetMemTableMinBytes(128_MB);
+    config.SetMemTableMaxBytes(128_MB);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetReport({ .Used = 512_MB, .Demand = 512_MB, .Reclaimable = 512_MB });
+    const auto memTableActor = fixture.Runtime.AllocateEdgeActor();
+    fixture.RegisterMemTable(memTableActor, 1)->SetConsumption(64_MB);
+
+    const auto checkLimits = [&](ui64 memTableGrowth, ui64 cacheLimit) {
+        fixture.Tick();
+        UNIT_ASSERT_VALUES_EQUAL(
+            fixture.Counter("Consumer/MemTable/Limit"), 64_MB + memTableGrowth);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Reservation"), memTableGrowth);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit"), cacheLimit);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(
+            fixture.Counter("Stats/ResultingConsumersConsumption"), 576_MB + memTableGrowth);
+    };
+
+    auto& memory = fixture.Provider->ProcessMemoryInfo;
+    memory.AllocatedMemory = 992_MB;
+    checkLimits(64_MB, 480_MB);
+
+    memory.AllocatedMemory = 1_GB;
+    checkLimits(64_MB, 448_MB);
+
+    constexpr ui64 MemTableRssLimit = 2_GB * 95 / 100;
+    memory.Rss = MemTableRssLimit - 32_MB;
+    checkLimits(32_MB, 480_MB);
+
+    memory.Rss = MemTableRssLimit;
+    checkLimits(0, 512_MB);
 }
 
 Y_UNIT_TEST(AllocatorPressureCreditsMeasuredRssAndFallsBackToAllocatorFootprint) {
@@ -1706,10 +1799,11 @@ Y_UNIT_TEST(SoftLimitReductionUsesProratedGrowthExactly) {
     fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 70_GB;
 
     fixture.Tick();
-    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), memTableUsed);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 1_GB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Reservation"), 1);
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 0);
     UNIT_ASSERT_VALUES_EQUAL(
-        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(peerActor)->Get()->LimitBytes, 5_GB);
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(peerActor)->Get()->LimitBytes, 5_GB - 1);
 }
 
 Y_UNIT_TEST(MinimumLimitGrowthUsesExactProjectedUsage) {

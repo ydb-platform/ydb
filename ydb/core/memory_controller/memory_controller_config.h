@@ -76,6 +76,7 @@ inline ui64 GetHardLimitBytes(const NKikimrConfig::TMemoryControllerConfig& conf
 struct TResidentBudget {
     ui64 ExternalConsumption = 0;
     ui64 GrowthHeadroom = Max<ui64>();
+    ui64 MemTableGrowthHeadroom = Max<ui64>();
 };
 
 TResidentBudget GetResidentBudget(

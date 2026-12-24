@@ -10,10 +10,31 @@
 
 namespace NKikimr::NOlap::NDataSharing {
 
+<<<<<<< HEAD
+=======
+namespace {
+
+// a session locks its data at its start, before anything changes it; with deferred loading compaction runs before every portion is loaded
+void EnsureDataSharingSupported() {
+    YDB_LOG_ENSURE(!HasAppData() ||
+            (!AppDataVerified().ColumnShardConfig.GetDeferredPortionLoadingSettings().GetEnabled() &&
+                !AppDataVerified().FeatureFlags.GetEnableColumnshardMoveData()),
+        {"reason", "data sharing is not supported with deferred portion loading or ColumnShard MoveData"});
+}
+
+}   // namespace
+
+>>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
 void TSessionsManager::Start(NColumnShard::TColumnShard& shard) const {
     YDB_LOG_CREATE_CONTEXT(
         {"sessions", "start"},
         {"tabletId", shard.TabletID()});
+<<<<<<< HEAD
+=======
+    if (!SourceSessions.empty() || !DestSessions.empty()) {
+        EnsureDataSharingSupported();
+    }
+>>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
     for (auto&& i : SourceSessions) {
         if (i.second->IsReadyForStarting()) {
             i.second->PrepareToStart(shard);
@@ -129,7 +150,12 @@ bool TSessionsManager::Load(NTable::TDatabase& database, const TColumnEngineForL
 
 std::unique_ptr<NTabletFlatExecutor::ITransaction> TSessionsManager::ProposeDestSession(
     NColumnShard::TColumnShard* self, const std::shared_ptr<TDestinationSession>& session) {
+<<<<<<< HEAD
     AFL_VERIFY(session);
+=======
+    EnsureDataSharingSupported();
+    YDB_LOG_VERIFY(session);
+>>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
     return std::make_unique<TTxProposeFromInitiator>(self, session, DestSessions, "tx_propose_from_initiator");
 }
 
@@ -141,7 +167,12 @@ std::unique_ptr<NTabletFlatExecutor::ITransaction> TSessionsManager::ConfirmDest
 
 std::unique_ptr<NTabletFlatExecutor::ITransaction> TSessionsManager::InitializeSourceSession(
     NColumnShard::TColumnShard* self, const std::shared_ptr<TSourceSession>& session) {
+<<<<<<< HEAD
     AFL_VERIFY(session);
+=======
+    EnsureDataSharingSupported();
+    YDB_LOG_VERIFY(session);
+>>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
     return std::make_unique<TTxStartToSource>(self, session, SourceSessions, "tx_start_to_source");
 }
 

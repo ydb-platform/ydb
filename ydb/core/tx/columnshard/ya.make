@@ -6,6 +6,7 @@ SRCS(
     blob_cache.cpp
     columnshard_find_empty_history_intervals.cpp
     columnshard.cpp
+    columnshard_move_data.cpp
     columnshard__init.cpp
     columnshard__locks.cpp
     columnshard__notify_tx_completion.cpp
@@ -63,6 +64,11 @@ PEERDIR(
     ydb/core/tx/columnshard/export
     ydb/core/tx/columnshard/loading
     ydb/core/tx/columnshard/maintenance/cut_history
+<<<<<<< HEAD
+=======
+    ydb/core/tx/columnshard/maintenance/move_data
+    ydb/core/tx/columnshard/mediator_time
+>>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
     ydb/core/tx/columnshard/normalizer
     ydb/core/tx/columnshard/operations
     ydb/core/tx/columnshard/overload_manager
@@ -111,6 +117,12 @@ RECURSE(
 RECURSE_FOR_TESTS(
     hooks/abstract
     maintenance/cut_history
+<<<<<<< HEAD
+=======
+    maintenance/move_data
+    mediator_time
+    ut_local_db_backup
+>>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
     ut_rw
     ut_schema
     backup

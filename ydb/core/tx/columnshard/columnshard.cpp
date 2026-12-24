@@ -6,6 +6,7 @@
 #include "engines/column_engine_logs.h"
 #include "engines/writer/buffer/actor2.h"
 #include "hooks/abstract/abstract.h"
+#include "maintenance/move_data/coordinator.h"
 #include "resource_subscriber/actor.h"
 #include "transactions/locks/read_finished.h"
 
@@ -56,6 +57,11 @@ void TColumnShard::CleanupActors(const TActorContext& ctx) {
     for (auto&& i : ActorsToStop) {
         ctx.Send(i, new TEvents::TEvPoisonPill);
     }
+<<<<<<< HEAD
+=======
+    MoveDataCoordinator->Stop(ctx);
+    StopLocalDbBackup(ctx);
+>>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
 
     StoragesManager->Stop();
     DataLocksManager->Stop();
@@ -117,6 +123,16 @@ void TColumnShard::TrySwitchToWork(const TActorContext& ctx) {
     AFL_VERIFY(!!StartInstant);
     Counters.GetCSCounters().Initialization.OnSwitchToWork(TMonotonic::Now() - *StartInstant, TMonotonic::Now() - CreateInstant);
     NYDBTest::TControllers::GetColumnShardController()->OnTabletInitCompleted(*this);
+<<<<<<< HEAD
+=======
+    if (DeferredPortionLoader.IsEnabled()) {
+        StartDeferredPortionLoading(ctx);
+    } else {
+        MoveDataCoordinator->OnAllPortionsLoaded(ctx);
+        // the request for every portion takes long to build, so it is not part of the start
+        ctx.Send(SelfId(), new TEvPrivate::TEvPrefetchPortionsMetadata());
+    }
+>>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
 }
 
 void TColumnShard::OnActivateExecutor(const TActorContext& ctx) {
@@ -354,6 +370,7 @@ void TColumnShard::Handle(TEvPrivate::TEvPeriodicWakeup::TPtr& ev, const TActorC
         EnqueueBackgroundActivities();
         ctx.Schedule(PeriodicWakeupActivationPeriod, new TEvPrivate::TEvPeriodicWakeup());
     }
+    MoveDataCoordinator->OnShardWakeup();
 }
 
 void TColumnShard::Handle(NActors::TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx) {

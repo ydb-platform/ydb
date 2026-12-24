@@ -48,6 +48,8 @@ private:
     std::optional<TString> TargetTierName;
     const TString CurrentTierName;
     std::optional<NActualizer::TRWAddress> RWAddress;
+    // MoveData rewrites blobs even when tier and schema stay the same.
+    bool ForcedMove = false;
 
 public:
     TPortionEvictionFeatures(const std::shared_ptr<ISnapshotSchema>& currentScheme, const std::shared_ptr<ISnapshotSchema>& targetScheme,
@@ -59,14 +61,28 @@ public:
         AFL_VERIFY(CurrentTierName);
     }
 
+    bool GetForcedMove() const noexcept {
+        return ForcedMove;
+    }
+
+    void SetForcedMove() noexcept {
+        ForcedMove = true;
+    }
+
     const TString& GetTargetTierName() const {
         AFL_VERIFY(TargetTierName);
         return *TargetTierName;
     }
 
+<<<<<<< HEAD
     void SetTargetTierName(const TString& value) {
         AFL_VERIFY(!TargetTierName);
         TargetTierName = value;
+=======
+    void SetTargetTierName(TString value) {
+        YDB_LOG_VERIFY(!TargetTierName);
+        TargetTierName = std::move(value);
+>>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
     }
 
     void OnSkipPortionWithProcessMemory(const NColumnShard::TEngineLogsCounters& counters, const TDuration dWait) const {
@@ -104,7 +120,14 @@ public:
         if (CurrentScheme->GetVersion() != TargetScheme->GetVersion()) {
             return true;
         }
+<<<<<<< HEAD
         AFL_VERIFY(false);
+=======
+        if (ForcedMove) {
+            return true;
+        }
+        YDB_LOG_VERIFY(false);
+>>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
         return false;
     }
 };

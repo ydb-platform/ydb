@@ -89,8 +89,14 @@ void TTxWriteIndex::Complete(const TActorContext& ctx) {
         Ev->Get()->IndexChanges->WriteIndexOnComplete(Self, context);
     }
 
+<<<<<<< HEAD
     Self->EnqueueBackgroundActivities(false);
     changes->MutableBlobsAction().OnCompleteTxAfterAction(*Self, Ev->Get()->GetPutStatus() == NKikimrProto::OK);
+=======
+    Self->EnqueueBackgroundActivities();
+    changes->MutableBlobsAction().OnCompleteTxAfterAction(*Self, success);
+    Self->MutableIndexAs<NOlap::TColumnEngineForLogs>().OnChangesFinished(*changes, ctx);
+>>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
     NYDBTest::TControllers::GetColumnShardController()->OnWriteIndexComplete(*changes, *Self);
 }
 

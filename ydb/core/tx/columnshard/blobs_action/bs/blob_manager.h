@@ -172,6 +172,7 @@ private:
     // Stores counter updates since last call to GetCountersUpdate()
     // Then the counters are reset and start accumulating new delta
     TBlobManagerCounters CountersUpdate;
+    IBlobsStorageOperator::TGCTaskFinishedCallback OnGCTaskFinishedCallback;
 
     TInstant PreviousGCTime;   // Used for delaying next GC if there are too few blobs to collect
 
@@ -195,9 +196,14 @@ public:
         return BlobsToDelete.Contains(tabletId, blobId) || BlobsToDeleteDelayed.Contains(tabletId, blobId);
     }
 
+    bool HasPendingDelete(const TUnifiedBlobId& blobId) const {
+        return BlobsToDelete.Find(blobId) || BlobsToDeleteDelayed.Find(blobId) || BlobsAwaitingDeleteCompletion.Find(blobId);
+    }
+
     TTabletsByBlob GetBlobsToDeleteAll() const {
         auto result = BlobsToDelete;
         result.Add(BlobsToDeleteDelayed);
+        result.Add(BlobsAwaitingDeleteCompletion);
         return result;
     }
 
@@ -233,6 +239,10 @@ public:
     std::shared_ptr<NBlobOperations::NBlobStorage::TGCTask> BuildGCTask(const TString& storageId, const std::shared_ptr<TBlobManager>& manager,
         const std::shared_ptr<NDataSharing::TStorageSharedBlobsManager>& sharedBlobsInfo,
         const std::shared_ptr<NBlobOperations::TRemoveGCCounters>& counters) noexcept;
+
+    void SetOnGCTaskFinished(IBlobsStorageOperator::TGCTaskFinishedCallback callback) {
+        OnGCTaskFinishedCallback = std::move(callback);
+    }
 
     void OnGCFinishedOnExecute(const std::optional<TGenStep>& genStep, IBlobManagerDb& db);
     void OnGCFinishedOnComplete(const std::optional<TGenStep>& genStep);

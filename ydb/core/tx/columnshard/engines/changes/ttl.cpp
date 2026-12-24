@@ -40,14 +40,19 @@ std::optional<TWritePortionInfoWithBlobsResult> TTTLColumnEngineChanges::UpdateE
     const TPortionInfo& portionInfo = *info.GetPortionInfo();
     auto& evictFeatures = info.GetFeatures();
     auto blobSchema = portionInfo.GetSchema(context.SchemaVersions);
+<<<<<<< HEAD
     Y_ABORT_UNLESS(portionInfo.GetMeta().GetTierName() != evictFeatures.GetTargetTierName() ||
                    blobSchema->GetVersion() < evictFeatures.GetTargetScheme()->GetVersion());
+=======
+    Y_ABORT_UNLESS(evictFeatures.GetForcedMove() || portionInfo.GetMeta().GetTierName() != evictFeatures.GetTargetTierName() ||
+                   portionInfo.GetSchemaVersionVerified() < evictFeatures.GetTargetScheme()->GetVersion());
+>>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
 
     auto portionWithBlobs = TReadPortionInfoWithBlobs::RestorePortion(
         GetPortionDataAccessor(info.GetPortionInfo()->GetPortionId()), srcBlobs, blobSchema->GetIndexInfo());
-    std::optional<TWritePortionInfoWithBlobsResult> result =
-        TReadPortionInfoWithBlobs::SyncPortion(std::move(portionWithBlobs), blobSchema, evictFeatures.GetTargetScheme(),
-            evictFeatures.GetTargetTierName(), SaverContext.GetStoragesManager(), context.Counters.SplitterCounters);
+    std::optional<TWritePortionInfoWithBlobsResult> result = TReadPortionInfoWithBlobs::SyncPortion(std::move(portionWithBlobs), blobSchema,
+        evictFeatures.GetTargetScheme(), evictFeatures.GetTargetTierName(), SaverContext.GetStoragesManager(), context.Counters.SplitterCounters,
+        evictFeatures.GetForcedMove());
     return std::move(result);
 }
 

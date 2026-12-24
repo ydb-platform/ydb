@@ -17,6 +17,8 @@
 #include <ydb/core/tx/columnshard/counters/portion_index.h>
 #include <ydb/core/tx/columnshard/data_accessor/manager.h>
 
+#include <functional>
+
 namespace NKikimr::NArrow {
 struct TSortDescription;
 }
@@ -165,6 +167,8 @@ public:
         const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept override;
     std::shared_ptr<TCleanupTablesColumnEngineChanges> StartCleanupTables(
         const THashSet<TInternalPathId>& pathsToDrop, const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept override;
+
+    NActualizer::TTieringProcessContext CreateActualizationContext(const std::shared_ptr<NDataLocks::TManager>& locks, ui64 memoryLimit) const;
     std::vector<std::shared_ptr<TTTLColumnEngineChanges>> StartTtl(const THashMap<TInternalPathId, TTiering>& pathEviction,
         const std::shared_ptr<NDataLocks::TManager>& locksManager, const ui64 memoryUsageLimit) noexcept override;
 
@@ -258,10 +262,37 @@ public:
         Counters->RemovePortion(*exPortion);
     }
 
+    using TChangesFinishedCallback = std::function<void(const TColumnEngineChanges&, const TActorContext&)>;
+
+    void SetOnChangesFinished(TChangesFinishedCallback callback) {
+        OnChangesFinishedCallback = std::move(callback);
+    }
+
+    void OnChangesFinished(const TColumnEngineChanges& changes, const TActorContext& ctx) const {
+        // The subscriber can unsubscribe while handling the last cleanup.
+        if (auto callback = OnChangesFinishedCallback) {
+            callback(changes, ctx);
+        }
+    }
+
+    using TPortionAddedCallback = std::function<void(ui64)>;
+
+    void SetOnPortionAdded(TPortionAddedCallback callback) {
+        OnPortionAddedCallback = std::move(callback);
+    }
+
+    void OnPortionAdded(ui64 portionId) const {
+        if (auto callback = OnPortionAddedCallback) {
+            callback(portionId);
+        }
+    }
+
     void AppendPortion(const std::shared_ptr<TPortionDataAccessor>& portionInfo);
     void AppendPortion(const std::shared_ptr<TPortionInfo>& portionInfo);
 
 private:
+    TChangesFinishedCallback OnChangesFinishedCallback;
+    TPortionAddedCallback OnPortionAddedCallback;
     ui64 TabletId;
     std::map<TInstant, std::vector<TPortionInfo::TConstPtr>> CleanupPortions;
     std::shared_ptr<NColumnShard::TPortionIndexStats> Counters;

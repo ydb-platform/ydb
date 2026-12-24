@@ -670,6 +670,12 @@ std::shared_ptr<TCleanupPortionsColumnEngineChanges> TColumnEngineForLogs::Start
     return changes;
 }
 
+NActualizer::TTieringProcessContext TColumnEngineForLogs::CreateActualizationContext(
+    const std::shared_ptr<NDataLocks::TManager>& locks, ui64 memoryLimit) const {
+    return NActualizer::TTieringProcessContext(
+        memoryLimit, TSaverContext(StoragesManager), locks, GetVersionedIndex(), SignalCounters, ActualizationController);
+}
+
 std::vector<std::shared_ptr<TTTLColumnEngineChanges>> TColumnEngineForLogs::StartTtl(const THashMap<TInternalPathId, TTiering>& pathEviction,
     const std::shared_ptr<NDataLocks::TManager>& dataLocksManager, const ui64 memoryUsageLimit) noexcept {
     AFL_VERIFY(dataLocksManager);
@@ -753,6 +759,7 @@ void TColumnEngineForLogs::AppendPortion(const std::shared_ptr<TPortionInfo>& po
         AddCleanupPortion(portionInfo);
     }
     SignalCounters.OnPortionAdded((TAppData::TimeProvider->Now() - appendPortionStart));
+    OnPortionAdded(portionInfo->GetPortionId());
 }
 
 void TColumnEngineForLogs::AppendPortion(const std::shared_ptr<TPortionDataAccessor>& portionInfo) {

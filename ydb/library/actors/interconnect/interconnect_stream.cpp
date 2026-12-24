@@ -344,7 +344,9 @@ namespace NInterconnect {
             Y_ABORT_UNLESS(ret == 1, "failed to set max proto version");
 #endif
             SSL_CTX_set_verify(Ctx.get(), SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, &Verify);
-            SSL_CTX_set_mode(*this, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+            constexpr auto requiredModes = SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER;
+            const auto modes = SSL_CTX_set_mode(Ctx.get(), requiredModes);
+            Y_ABORT_UNLESS((modes & requiredModes) == requiredModes, "SSL_CTX_set_mode() failed");
 
             // apply certificates in SSL context
             if (const TString& certificate = Common->Settings.Certificate) {
@@ -358,9 +360,13 @@ namespace NInterconnect {
                 Y_ABORT_UNLESS(ret == 1);
 
                 // loading additional certificates in the chain, if any
-                while(true) {
+                while (true) {
                     X509 *ca = PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr);
                     if (ca == nullptr) {
+                        const auto err = ERR_peek_last_error();
+                        Y_ABORT_UNLESS(ERR_GET_LIB(err) == ERR_LIB_PEM && ERR_GET_REASON(err) == PEM_R_NO_START_LINE,
+                            "failed to parse certificate chain");
+                        ERR_clear_error();
                         break;
                     }
                     ret = SSL_CTX_add0_chain_cert(Ctx.get(), ca);
@@ -390,37 +396,57 @@ namespace NInterconnect {
         }
 
         static int GetExIndex() {
-            static int index = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+            static const int index = NewExIndex();
             return index;
         }
 
         static int GetContextIndex() {
-            static int index = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+            static const int index = NewExIndex();
             return index;
         }
 
     private:
+        static int NewExIndex() {
+            const int index = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+            Y_ABORT_UNLESS(index >= 0, "SSL_get_ex_new_index() failed");
+            return index;
+        }
+
         static int Verify(int preverify, X509_STORE_CTX *ctx) {
             X509* const current = X509_STORE_CTX_get_current_cert(ctx);
-            auto* const ssl = static_cast<SSL*>(X509_STORE_CTX_get_ex_data(ctx, SSL_get_ex_data_X509_STORE_CTX_idx()));
-            auto* const errp = static_cast<TString*>(SSL_get_ex_data(ssl, GetExIndex()));
-            auto* const secureSocketContext = static_cast<TSecureSocketContext*>(SSL_get_ex_data(ssl, GetContextIndex()));
+            const int sslIndex = SSL_get_ex_data_X509_STORE_CTX_idx();
+            auto* const ssl = sslIndex >= 0 ? static_cast<SSL*>(X509_STORE_CTX_get_ex_data(ctx, sslIndex)) : nullptr;
+            auto* const errp = ssl ? static_cast<TString*>(SSL_get_ex_data(ssl, GetExIndex())) : nullptr;
+            auto* const secureSocketContext = ssl ? static_cast<TSecureSocketContext*>(SSL_get_ex_data(ssl, GetContextIndex())) : nullptr;
 
             if (!preverify) {
-                int err = X509_STORE_CTX_get_error(ctx);
-                int depth = X509_STORE_CTX_get_error_depth(ctx);
-                char buffer[1024];
-                X509_NAME_oneline(X509_get_subject_name(current), buffer, sizeof(buffer));
+                if (!errp) {
+                    return 0;
+                }
+                const int err = X509_STORE_CTX_get_error(ctx);
                 TStringBuilder s;
                 s << "Error during certificate validation"
                     << " error# " << X509_verify_cert_error_string(err)
-                    << " depth# " << depth
-                    << " cert# " << buffer;
-                if (err == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT) {
-                    X509_NAME_oneline(X509_get_issuer_name(current), buffer, sizeof(buffer));
-                    s << " issuer# " << buffer;
+                    << " depth# " << X509_STORE_CTX_get_error_depth(ctx);
+                if (current) {
+                    auto appendName = [&s](const char* label, X509_NAME* name) {
+                        char buffer[1024];
+                        if (name && X509_NAME_oneline(name, buffer, sizeof(buffer))) {
+                            s << label << buffer;
+                        }
+                    };
+                    appendName(" cert# ", X509_get_subject_name(current));
+                    if (err == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT) {
+                        appendName(" issuer# ", X509_get_issuer_name(current));
+                    }
                 }
                 *errp = s;
+            } else if (!current || !errp || !secureSocketContext) {
+                if (errp) {
+                    *errp = !current ? "missing certificate during verification" : "missing secure socket context";
+                }
+                X509_STORE_CTX_set_error(ctx, X509_V_ERR_APPLICATION_VERIFICATION);
+                return 0;
             } else if (auto& forbidden = secureSocketContext->Impl->Common->Settings.ForbiddenSignatureAlgorithms) {
                 do {
                     int pknid;
@@ -459,9 +485,11 @@ namespace NInterconnect {
             : Ssl(SSL_new(ctx))
         {
             Y_ABORT_UNLESS(Ssl, "SSL_new() failed");
-            SSL_set_fd(Ssl, fd);
-            SSL_set_ex_data(Ssl, TSecureSocketContext::TImpl::GetExIndex(), &ErrorDescription);
-            SSL_set_ex_data(Ssl, TSecureSocketContext::TImpl::GetContextIndex(), secureSocketContext);
+            Y_ABORT_UNLESS(SSL_set_fd(Ssl, fd) == 1, "SSL_set_fd() failed");
+            Y_ABORT_UNLESS(SSL_set_ex_data(Ssl, TSecureSocketContext::TImpl::GetExIndex(), &ErrorDescription) == 1,
+                "failed to attach the TLS error description");
+            Y_ABORT_UNLESS(SSL_set_ex_data(Ssl, TSecureSocketContext::TImpl::GetContextIndex(), secureSocketContext) == 1,
+                "failed to attach the secure socket context");
         }
 
         ~TImpl() {
@@ -472,11 +500,12 @@ namespace NInterconnect {
             if (ErrorDescription) {
                 return ErrorDescription;
             }
-            std::unique_ptr<BIO, int(*)(BIO*)> mem(BIO_new(BIO_s_mem()), BIO_free);
-            ERR_print_errors(mem.get());
-            char *p = nullptr;
-            auto len = BIO_get_mem_data(mem.get(), &p);
-            return TString(p, len);
+            TString errors;
+            ERR_print_errors_cb([](const char* text, size_t len, void* arg) {
+                static_cast<TString*>(arg)->append(text, len);
+                return 1;
+            }, &errors);
+            return errors;
         }
 
         EStatus ConvertResult(int res, TString& err) {
@@ -516,9 +545,11 @@ namespace NInterconnect {
         } ConnectState = EConnectState::CONNECT;
 
         EStatus Establish(bool server, bool authOnly, TString& err) {
+            // SSL_get_error() requires an empty thread-local error queue before each TLS operation.
             switch (ConnectState) {
                 case EConnectState::CONNECT: {
                     auto callback = server ? SSL_accept : SSL_connect;
+                    ERR_clear_error();
                     const EStatus status = ConvertResult(SSL_get_error(Ssl, callback(Ssl)), err);
                     if (status != EStatus::SUCCESS || !authOnly) {
                         return status;
@@ -528,6 +559,7 @@ namespace NInterconnect {
                 }
 
                 case EConnectState::SHUTDOWN: {
+                    ERR_clear_error();
                     const int res = SSL_shutdown(Ssl);
                     if (res == 1) {
                         return EStatus::SUCCESS;
@@ -541,6 +573,7 @@ namespace NInterconnect {
                 case EConnectState::READ: {
                     char data[256];
                     size_t numRead = 0;
+                    ERR_clear_error();
                     const int res = SSL_get_error(Ssl, SSL_read_ex(Ssl, data, sizeof(data), &numRead));
                     if (res == SSL_ERROR_ZERO_RETURN) {
                         return EStatus::SUCCESS;
@@ -606,16 +639,16 @@ namespace NInterconnect {
         }
 
         TString GetPeerCommonName() const {
-            TString res;
             if (std::unique_ptr<X509, void(*)(X509*)> cert{SSL_get_peer_certificate(Ssl), &X509_free}) {
-                char buffer[256];
-                memset(buffer, 0, sizeof(buffer));
                 if (X509_NAME *name = X509_get_subject_name(cert.get())) {
-                    X509_NAME_get_text_by_NID(name, NID_commonName, buffer, sizeof(buffer));
+                    char buffer[256];
+                    const int len = X509_NAME_get_text_by_NID(name, NID_commonName, buffer, sizeof(buffer));
+                    if (len > 0) {
+                        return TString(buffer, len);
+                    }
                 }
-                res = TString(buffer, strnlen(buffer, sizeof(buffer)));
             }
-            return res;
+            return {};
         }
 
         TString GetSignatureAlgorithm() const {
@@ -625,9 +658,11 @@ namespace NInterconnect {
                 int pknid;
                 int secbits;
                 if (X509_get_signature_info(cert.get(), &mdnid, &pknid, &secbits, nullptr) == 1) {
+                    const char* md = OBJ_nid2ln(mdnid);
+                    const char* pk = OBJ_nid2ln(pknid);
                     res = TStringBuilder()
-                        << "md: " << OBJ_nid2ln(mdnid)
-                        << " pk: " << OBJ_nid2ln(pknid)
+                        << "md: " << (md ? md : "<unknown>")
+                        << " pk: " << (pk ? pk : "<unknown>")
                         << " bits: " << secbits;
                 } else {
                     res = "<failed to get signature info>";
@@ -651,6 +686,7 @@ namespace NInterconnect {
         ssize_t Operate(TBuffer* buffer, size_t len, TOp&& op, TString *err) {
             WantRead_ = WantWrite_ = false;
             size_t processed = 0;
+            ERR_clear_error();
             int ret = op(Ssl, buffer, len, &processed);
             if (ret == 1) {
                 return processed;

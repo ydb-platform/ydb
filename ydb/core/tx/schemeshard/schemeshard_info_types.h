@@ -4289,6 +4289,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
     TActorId SchemaMappingGetter;
     bool CanRestoreRateLimiterMetering = false;
     bool ImportSecrets = false;
+    TVector<ui32> SecretItemIndices;
 
     bool EnableBackupTableChecksum = false;
     EState State = EState::Invalid;

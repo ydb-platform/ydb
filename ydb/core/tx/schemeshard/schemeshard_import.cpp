@@ -360,6 +360,12 @@ void TSchemeShard::PersistImportState(NIceDb::TNiceDb& db, const TImportInfo& im
     );
 }
 
+void TSchemeShard::PersistFinishedImport(NIceDb::TNiceDb& db, TImportInfo& importInfo) {
+    PersistImportState(db, importInfo);
+    EraseEncryptionKey(db, importInfo);
+    EraseImportSecrets(db, importInfo);
+}
+
 void TSchemeShard::PersistImportSettings(NIceDb::TNiceDb& db, const TImportInfo& importInfo) {
     db.Table<Schema::Imports>().Key(importInfo.Id).Update(
         NIceDb::TUpdate<Schema::Imports::Settings>(importInfo.SettingsSerialized)

@@ -760,6 +760,10 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             {"result", result},
         );
 
+        if (IsSecret(SchemeKey) && ImportInfo->IsFinished()) {
+            return Reply();
+        }
+
         if (!CheckResult(result, "GetObject")) {
             return;
         }
@@ -805,6 +809,9 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             }
             item.SysView = sysView;
         } else if (IsSecret(SchemeKey)) {
+            if (!item.Secret) {
+                ImportInfo->SecretItemIndices.push_back(ItemIdx);
+            }
             item.Secret.ConstructInPlace();
             if (!ParseSecret(content, *item.Secret)) {
                 return Reply(Ydb::StatusIds::BAD_REQUEST,

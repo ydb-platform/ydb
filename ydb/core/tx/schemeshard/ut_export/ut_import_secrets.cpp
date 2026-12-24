@@ -54,6 +54,15 @@ void CheckStoredSecret(TSecretBackupEnv& t, bool present) {
     UNIT_ASSERT_VALUES_EQUAL(rows.GetList(0).GetStruct(0).HasOptional(), present);
 }
 
+void CheckStoredEncryptionKey(TSecretBackupEnv& t, bool present) {
+    const auto stored = ReadSystemTable(t.Runtime, TTestTxConfig::SchemeShard, "Imports", {"Id"}, {"Settings"});
+    const auto& rows = stored.GetValue().GetStruct(0).GetOptional().GetStruct(0);
+    UNIT_ASSERT_VALUES_EQUAL(rows.ListSize(), 1);
+    Ydb::Import::ImportFromS3Settings settings;
+    UNIT_ASSERT(settings.ParseFromString(rows.GetList(0).GetStruct(0).GetOptional().GetBytes()));
+    UNIT_ASSERT_VALUES_EQUAL(settings.encryption_settings().has_symmetric_key(), present);
+}
+
 void CheckRoundTrip(TSecretBackupEnv& t, const bool isFs, const bool encrypted, const bool inheritPermissions) {
     const TString secretName = inheritPermissions ? "with_inherited_permissions" : "without_inherited_permissions";
     const TString sourcePath = TStringBuilder() << "/MyRoot/" << secretName;
@@ -475,26 +484,36 @@ Y_UNIT_TEST_SUITE_F(TSchemaSecretsImport, TSecretBackupFixture) {
         UNIT_ASSERT_VALUES_EQUAL(DescribePath(t.Runtime, "/MyRoot/restored/secret").GetStatus(), NKikimrScheme::StatusPathDoesNotExist);
     }
 
-    Y_UNIT_TEST(RestoresPersistedSecretAfterReboot) {
-        auto& t = *Backup;
-        auto exportRequest = t.BuildExportRequest<false>(/* excludeSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
+    Y_UNIT_TEST_TWIN(ClearsRecoveryDataAfterSecretImport, Cancel) {
+        TSecretBackupEnv& t = *Backup;
+        auto exportRequest = t.BuildExportRequest<false>(/* excludeSecrets */ false, /* encrypted */ true, "/MyRoot/secret");
         UNIT_ASSERT_VALUES_EQUAL(t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {}, "/MyRoot").status(), Ydb::StatusIds::SUCCESS);
         t.Wait();
+
         size_t reads = 0;
         using TGet = NKikimr::NWrappers::TEvExternalStorage::TEvGetObjectRequest;
-        auto gets = t.Runtime.AddObserver<TGet>([&](auto& ev) { reads += TString(ev->Get()->Request.GetKey()).EndsWith("/secret.pb"); });
+        auto gets = t.Runtime.AddObserver<TGet>([&](auto& ev) { reads += TStringBuf(ev->Get()->Request.GetKey()).EndsWith("/secret.pb.enc"); });
         NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> blocked(t.Runtime);
-        auto importRequest = t.BuildImportRequest<false>(/* excludeSecrets */ false, /* encrypted */ false, "/MyRoot/restored");
+        auto importRequest = t.BuildImportRequest<false>(/* excludeSecrets */ false, /* encrypted */ true, "/MyRoot/restored");
         UNIT_ASSERT_VALUES_EQUAL(t.Call(std::move(importRequest), OWNER_SID, /* groups */ {}, "/MyRoot").status(), Ydb::StatusIds::SUCCESS);
         t.Runtime.WaitFor("secret creation proposed", [&] { return !blocked.empty(); });
         CheckStoredSecret(t, /* present */ true);
-        RebootTablet(t.Runtime, TTestTxConfig::SchemeShard, t.Runtime.AllocateEdgeActor());
-        blocked.Stop();
-        blocked.Unblock();
-        t.WaitImport(Ydb::StatusIds::SUCCESS);
-        UNIT_ASSERT_VALUES_EQUAL(reads, 1);
-        CheckImportAuditAndValueNotPresent(t, "/MyRoot/restored/secret");
-        UNIT_ASSERT_VALUES_EQUAL(DescribeSecret(t, "/MyRoot/restored/secret").GetPathDescription().GetSecretDescription().GetValue(), SECRET_VALUE);
+        CheckStoredEncryptionKey(t, /* present */ true);
+
+        if constexpr (Cancel) {
+            TestCancelImport(t.Runtime, ++t.TxId, "/MyRoot", t.ImportId);
+            t.WaitImport(Ydb::StatusIds::CANCELLED);
+        } else {
+            RebootTablet(t.Runtime, TTestTxConfig::SchemeShard, t.Runtime.AllocateEdgeActor());
+            blocked.Stop().Unblock();
+            t.WaitImport(Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(reads, 1);
+            CheckImportAuditAndValueNotPresent(t, "/MyRoot/restored/secret");
+            UNIT_ASSERT_VALUES_EQUAL(DescribeSecret(t, "/MyRoot/restored/secret").GetPathDescription().GetSecretDescription().GetValue(), SECRET_VALUE);
+        }
+
+        CheckStoredSecret(t, /* present */ false);
+        CheckStoredEncryptionKey(t, /* present */ false);
     }
 }
 

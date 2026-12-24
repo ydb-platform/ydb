@@ -49,6 +49,14 @@ void TSchemeShard::EraseEncryptionKey(NIceDb::TNiceDb& db, TImportInfo& importIn
     }
 }
 
+void TSchemeShard::EraseImportSecrets(NIceDb::TNiceDb& db, TImportInfo& importInfo) {
+    for (const ui32 itemIdx : importInfo.SecretItemIndices) {
+        db.Table<Schema::ImportItems>().Key(importInfo.Id, itemIdx).UpdateToNull<Schema::ImportItems::Secret>();
+        importInfo.Items[itemIdx].Secret.Clear();
+    }
+    importInfo.SecretItemIndices.clear();
+}
+
 namespace {
 
 using TItem = TImportInfo::TItem;
@@ -648,20 +656,7 @@ private:
             return CancelAndPersist(db, importInfo, message.ItemIdx, message.Error, "cannot restore coordination node contents");
         }
         item.State = EState::Done;
-        Self->PersistImportItemState(db, *importInfo, message.ItemIdx);
-        const auto stateCounts = CountItemsByState(importInfo->Items);
-        if (AllDone(stateCounts)) {
-            importInfo->State = EState::Done;
-            importInfo->EndTime = TAppData::TimeProvider->Now();
-        } else if (AllDoneOrWaiting(stateCounts)) {
-            RetrySchemeObjectsCreation(*importInfo, db, ctx);
-        }
-        Self->PersistImportState(db, *importInfo);
-        SendNotificationsIfFinished(importInfo);
-        if (importInfo->IsFinished()) {
-            Self->EraseEncryptionKey(db, *importInfo);
-            AuditLogImportEnd(*importInfo.Get(), Self);
-        }
+        AdvanceAfterSchemeItem(importInfo, message.ItemIdx, db, ctx);
     }
 
     void ContinueAfterData(TImportInfo& info, ui32 idx) {
@@ -946,8 +941,7 @@ private:
 
         importInfo.State = EState::Cancelled;
         importInfo.EndTime = TAppData::TimeProvider->Now();
-        Self->PersistImportState(db, importInfo);
-        Self->EraseEncryptionKey(db, importInfo);
+        Self->PersistFinishedImport(db, importInfo);
         return true;
     }
 
@@ -1652,8 +1646,12 @@ private:
         }
 
         Cancel(db, *importInfo, itemIdx, marker);
-        PersistImportState(db, *importInfo);
-        EraseEncryptionKey(db, *importInfo);
+        if (importInfo->IsFinished()) {
+            PersistFinishedImport(db, *importInfo);
+        } else {
+            PersistImportState(db, *importInfo);
+            EraseEncryptionKey(db, *importInfo);
+        }
 
         SendNotificationsIfFinished(importInfo);
     }
@@ -1821,7 +1819,7 @@ private:
             importInfo->EndTime = TAppData::TimeProvider->Now();
 
             NIceDb::TNiceDb db(txc.DB);
-            Self->PersistImportState(db, *importInfo);
+            Self->PersistFinishedImport(db, *importInfo);
             SendNotificationsIfFinished(importInfo);
         }
 
@@ -1983,7 +1981,11 @@ private:
         }
 
         Self->PersistImportItemState(db, *importInfo, itemIdx);
-        Self->PersistImportState(db, *importInfo);
+        if (importInfo->IsFinished()) {
+            Self->PersistFinishedImport(db, *importInfo);
+        } else {
+            Self->PersistImportState(db, *importInfo);
+        }
 
         SendNotificationsIfFinished(importInfo);
 
@@ -2248,11 +2250,12 @@ private:
         if (AllDone(stateCounts)) {
             importInfo->State = EState::Done;
             importInfo->EndTime = TAppData::TimeProvider->Now();
+            Self->PersistFinishedImport(db, *importInfo);
+        } else {
+            // TODO: Retry deferred objects when the last active item finishes here
+            // without a scheme transaction completion notification.
+            Self->PersistImportState(db, *importInfo);
         }
-        // TODO: Retry deferred objects when the last active item finishes here
-        // without a scheme transaction completion notification.
-
-        Self->PersistImportState(db, *importInfo);
 
         SendNotificationsIfFinished(importInfo);
 
@@ -2774,13 +2777,10 @@ private:
         if (AllDone(stateCounts)) {
             importInfo->State = EState::Done;
             importInfo->EndTime = TAppData::TimeProvider->Now();
+            Self->PersistFinishedImport(db, *importInfo);
+        } else if (!TryFinishCancelledImport(db, *importInfo)) {
+            Self->PersistImportState(db, *importInfo);
         }
-
-        if (importInfo->State == EState::Cancellation) {
-            TryFinishCancelledImport(db, *importInfo);
-        }
-
-        Self->PersistImportState(db, *importInfo);
 
         SendNotificationsIfFinished(importInfo);
 
@@ -2865,8 +2865,12 @@ private:
                 }
 
                 Cancel(db, *importInfo, itemIdx, "unhappy propose");
-                Self->PersistImportState(db, *importInfo);
-                Self->EraseEncryptionKey(db, *importInfo);
+                if (importInfo->IsFinished()) {
+                    Self->PersistFinishedImport(db, *importInfo);
+                } else {
+                    Self->PersistImportState(db, *importInfo);
+                    Self->EraseEncryptionKey(db, *importInfo);
+                }
 
                 return SendNotificationsIfFinished(importInfo);
             }

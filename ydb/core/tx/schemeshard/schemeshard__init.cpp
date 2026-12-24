@@ -5367,6 +5367,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         NKikimrSchemeOp::TSecretDescription secret;
                         Y_ABORT_UNLESS(ParseFromStringNoSizeLimit(secret, rowset.GetValue<Schema::ImportItems::Secret>()));
                         item.Secret = std::move(secret);
+                        importInfo->SecretItemIndices.push_back(itemIdx);
                     }
                     item.WaitTxId = rowset.GetValueOrDefault<Schema::ImportItems::WaitTxId>(InvalidTxId);
                     item.NextIndexIdx = rowset.GetValueOrDefault<Schema::ImportItems::NextIndexIdx>(0);

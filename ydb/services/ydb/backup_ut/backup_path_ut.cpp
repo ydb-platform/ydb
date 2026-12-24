@@ -3105,6 +3105,16 @@ Y_UNIT_TEST_SUITE_F(BackupPathTest, TBackupPathTestFixture) {
         ValidateS3FileList({});
     }
 
+    Y_UNIT_TEST(DirectoryExportPreservesStandaloneTableAtBucketRoot) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableDirectoryExport(true);
+        auto settings = MakeExportSettings("", "");
+        settings.AppendItem({.Src = "/Root/RecursiveFolderProcessing/Table0", .Dst = "/"});
+        WaitOpSuccess(YdbExportClient().ExportToS3(settings).GetValueSync());
+        UNIT_ASSERT(GetS3Data().contains("/test_bucket/scheme.pb"));
+        UNIT_ASSERT(GetS3Data().contains("/test_bucket/metadata.json"));
+        UNIT_ASSERT(!GetS3Data().contains("/test_bucket/SchemaMapping/mapping.json"));
+    }
+
     Y_UNIT_TEST(DirectoryExportUsesEffectiveS3Keys) {
         using namespace NKikimr;
         Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableDirectoryExport(true);

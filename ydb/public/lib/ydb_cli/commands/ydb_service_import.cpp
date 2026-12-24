@@ -15,8 +15,11 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status/status.h>
 #include <ydb/library/backup/util.h>
+#include <ydb/library/naming_conventions/index_table_names.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/hash.h>
+#include <util/generic/map.h>
 #include <util/generic/serialized_enum.h>
 #include <util/string/builder.h>
 #include <util/string/join.h>
@@ -44,7 +47,7 @@ TCommandImportBase::TCommandImportBase(const TString& name, const TString& descr
 {
     TItem::DefineFields({
         {"Source", {{"source", "src", "s"}, "Source path", true}},
-        {"Destination", {{"destination", "dst", "d"}, "Database path to a table to import to", true}},
+        {"Destination", {{"destination", "dst", "d"}, "Database path for the imported object", true}},
     });
 }
 
@@ -189,12 +192,16 @@ void TCommandImportBase::FillCommonImportSettings(TSettings& settings) {
     }
 }
 
-bool IsSupportedObject(TStringBuf& key) {
-    return key.ChopSuffix(NDump::NFiles::TableScheme().FileName)
-        || key.ChopSuffix(NDump::NFiles::CreateView().FileName)
-        || key.ChopSuffix(NDump::NFiles::CreateTopic().FileName)
-        || key.ChopSuffix(NDump::NFiles::CreateCoordinationNode().FileName)
-        || key.ChopSuffix(NDump::NFiles::CreateExternalDataSource().FileName);
+bool IsSupportedObject(TStringBuf fileName) {
+    return fileName == NDump::NFiles::TableScheme().FileName
+        || fileName == NDump::NFiles::CreateView().FileName
+        || fileName == NDump::NFiles::CreateTopic().FileName
+        || fileName == NDump::NFiles::CreateCoordinationNode().FileName
+        || fileName == NDump::NFiles::CreateAsyncReplication().FileName
+        || fileName == NDump::NFiles::CreateTransfer().FileName
+        || fileName == NDump::NFiles::CreateExternalDataSource().FileName
+        || fileName == NDump::NFiles::CreateExternalTable().FileName
+        || fileName == NDump::NFiles::SystemView().FileName;
 }
 
 template <typename TSettings>
@@ -228,6 +235,8 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromFsSettings& 
 template <>
 void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& settings) const {
 #if defined(_win32_)
+    Cerr << "On Windows, --item imports only the specified object. To include a directory's contents "
+        << "from a backup with a schema mapping, use --source-prefix and --include." << Endl;
     ApplyItems(settings);
 #else
     InitAwsAPI();
@@ -235,6 +244,11 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
         auto s3Client = CreateS3ClientWrapper(settings);
         for (auto item : Items) {
             std::optional<TString> token;
+            // The import RPC uses "/" for the bucket root. S3 lists that
+            // prefix as the empty string and stores metadata.json without a slash.
+            if (item.Source == "/") {
+                item.Source.clear();
+            }
             if (!item.Source.empty() && item.Source.back() != '/') {
                 item.Source += "/";
             }
@@ -245,39 +259,217 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 item.Destination += "/";
             }
 
-            TVector<NImport::TImportFromS3Settings::TItem> items;
+            // --item addresses a physical S3 prefix, including backups without
+            // SchemaMapping. Collect all pages before classifying metadata-only
+            // prefixes so a later scheme.pb never yields a duplicate object.
+            enum class EObjectKind { Unknown, Directory, Export, Leaf };
+            struct TMarkers {
+                EObjectKind Kind = EObjectKind::Unknown;
+                TString MappedSource;
+                std::unique_ptr<TS3BackupMetadata> Contents;
+                bool Metadata = false;
+                bool Scheme = false;
+                bool Table = false;
+            };
+            TMap<TString, TMarkers> objects;
+            TMap<TString, TString> mappedRoots;
             do {
                 auto listResult = s3Client->ListObjectKeys(item.Source, token);
                 token = listResult.NextToken;
                 for (TStringBuf key : listResult.Keys) {
-                    if (IsSupportedObject(key)) {
-                        key.ChopSuffix("/");
-                        TString destination;
-                        if (const auto suffix = key.substr(item.Source.size())) {
-                            destination = item.Destination + suffix;
-                        } else {
-                            destination = NormalizePath(item.Destination);
-                        }
-                        items.push_back({TString(key), std::move(destination)});
+                    const TStringBuf fileName = key.RNextTok('/');
+                    if (fileName == "mapping.json" && (key == "SchemaMapping" || key.EndsWith("/SchemaMapping"))) {
+                        // Each nested backup has a distinct selected root.
+                        const TString rootKey = TString(key) + "/root";
+                        key.RNextTok('/');
+                        mappedRoots.emplace(TString(key), rootKey);
+                    } else if (IsSupportedObject(fileName)) {
+                        auto& marker = objects[TString(key)];
+                        marker.Scheme = true;
+                        marker.Table = marker.Table || fileName == NDump::NFiles::TableScheme().FileName;
+                    } else if (fileName == "metadata.json") {
+                        objects[TString(key)].Metadata = true;
                     }
                 }
             } while (token);
 
-            Sort(items, [](const auto& a, const auto& b) {
-                return a.Src < b.Src;
-            });
+            const auto keyPrefix = [](const TString& key) {
+                return key ? key + "/" : TString{};
+            };
+            using EMetadata = TS3BackupMetadata::EKind;
+            const auto readMetadata = [&](const TString& key, TMarkers& marker) {
+                if (!marker.Contents) {
+                    marker.Contents = std::make_unique<TS3BackupMetadata>(
+                        s3Client->ReadBackupMetadata(keyPrefix(key) + "metadata.json"));
+                }
+                return marker.Contents->Kind;
+            };
+            THashMap<TString, TS3BackupMapping> mappings;
+            const auto mappingFor = [&](const TString& root) -> const TS3BackupMapping& {
+                auto [it, inserted] = mappings.try_emplace(root);
+                if (inserted) {
+                    // A standalone export can overwrite the backup header
+                    // without deleting the former mapping or its root files.
+                    auto* header = objects.FindPtr(root);
+                    if (!header || !header->Metadata || readMetadata(root, *header) == EMetadata::Export) {
+                        it->second = s3Client->ReadBackupMapping(keyPrefix(root));
+                    }
+                }
+                return it->second;
+            };
+            // A physical prefix can contain multiple backups. An explicit
+            // entry in any enclosing mapping takes precedence over an omission
+            // in a nested mapping, regardless of the object's name.
+            enum class EMappingMatch { Object, AncestorOnly, Unknown };
+            const auto matchMapping = [&](const TString& key, TStringBuf ancestor) {
+                EMappingMatch match = EMappingMatch::Unknown;
+                TStringBuf current(key);
+                while (current) {
+                    current.RNextTok('/');
+                    const TString root(current);
+                    if (!mappedRoots.contains(root)) {
+                        continue;
+                    }
+                    const auto& mapping = mappingFor(root);
+                    if (mapping.ExportPrefixes.contains(key)) {
+                        return EMappingMatch::Object;
+                    }
+                    if (mapping.ExportPrefixes.contains(TString(ancestor)) || (root == ancestor && !mapping.ExportPrefixes.empty())) {
+                        match = EMappingMatch::AncestorOnly;
+                    }
+                }
+                return match;
+            };
+            const auto hasSelectedChildren = [&](const TString& key, const TString& ignore = {}, bool skipDirect = false) {
+                const TString prefix = keyPrefix(key);
+                auto child = prefix ? objects.lower_bound(prefix) : objects.upper_bound(key);
+                for (; child != objects.end() && child->first.StartsWith(prefix); ++child) {
+                    if (skipDirect && child->first.find('/', prefix.size()) == TString::npos) {
+                        continue;
+                    }
+                    if (child->first != ignore && !IsExcluded(child->first.c_str(), ExclusionPatterns)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            // The mapping file can outlive the export. An ordinary directory
+            // named SchemaMapping owns its children, including a literal root.
+            for (auto it = mappedRoots.begin(); it != mappedRoots.end();) {
+                const TString folder(TStringBuf(it->second).RBefore('/'));
+                auto* marker = objects.FindPtr(folder);
+                if (marker && marker->Metadata
+                    && (!IsExcluded(folder.c_str(), ExclusionPatterns) || hasSelectedChildren(folder))
+                    && readMetadata(folder, *marker) == EMetadata::Directory) {
+                    it = mappedRoots.erase(it);
+                } else {
+                    ++it;
+                }
+            }
 
-            THashSet<TString> seen;
-            for (auto& item : items) {
-                TStringBuf key = item.Src;
-                // try to skip /<index_name>/<indexImplTable>
-                key.RNextTok('/');
-                key.RNextTok('/');
-                if (seen.contains(key)) {
+            // Resolve mapped directory roots before walking their children.
+            // A backup header (and possibly a stale scheme.pb) occupies the
+            // logical prefix, while its directory object lives at SchemaMapping/root.
+            for (const auto& [root, source] : mappedRoots) {
+                auto* marker = objects.FindPtr(source);
+                if (!marker || !marker->Metadata) {
                     continue;
                 }
-                seen.insert(TString{item.Src});
-                settings.AppendItem(std::move(item));
+                // Do not fetch excluded metadata unless it is needed to classify
+                // a stale scheme or independent objects under this prefix.
+                const bool excluded = IsExcluded(source.c_str(), ExclusionPatterns);
+                const auto* header = objects.FindPtr(root);
+                if (excluded && (!header || !header->Scheme) && !hasSelectedChildren(root, source)) {
+                    objects.erase(source);
+                    continue;
+                }
+                // Legacy exports can use SchemaMapping/root for an ordinary table.
+                if (readMetadata(source, *marker) != EMetadata::Directory) {
+                    continue;
+                }
+                if (mappingFor(root).HasMappedRoot) {
+                    objects[root].MappedSource = source;
+                } else if (matchMapping(source, root) == EMappingMatch::Object) {
+                    // An outer backup can use day/SchemaMapping/root as a
+                    // normal object even if day/ contains its own mapping.
+                    marker->Kind = EObjectKind::Directory;
+                    continue;
+                }
+                objects.erase(source);
+            }
+
+            // The sorted map puts each prefix before its descendants, so
+            // parent and grandparent classifications are already available.
+            for (auto& [key, marker] : objects) {
+                // A physical prefix can also contain independent exports.
+                // Only a table can own <index>/<implementation> objects.
+                TStringBuf parent(key);
+                const auto name = parent.RNextTok('/');
+                TStringBuf grandparent(parent);
+                grandparent.RNextTok('/');
+                const auto* ancestor = parent ? objects.FindPtr(TString(grandparent)) : nullptr;
+                const bool underTable = ancestor && ancestor->Table && ancestor->Kind == EObjectKind::Leaf;
+                const auto* owner = key ? objects.FindPtr(TString(parent)) : nullptr;
+                const bool nestedDirectory = underTable && owner && owner->Kind == EObjectKind::Directory;
+                const auto& source = marker.MappedSource ? marker.MappedSource : key;
+                const bool excluded = IsExcluded(key.c_str(), ExclusionPatterns)
+                    || (marker.MappedSource && IsExcluded(source.c_str(), ExclusionPatterns));
+                // A stale scheme.pb may survive when a directory replaces a table.
+                // Match SchemeShard's metadata-first decision before pruning children.
+                // Ordinary leaf tables require no additional S3 reads.
+                // An excluded prefix only affects index classification if it
+                // can own a scheme or sits between a leaf and a possible index.
+                const bool belowTable = owner && owner->Table && owner->Kind == EObjectKind::Leaf;
+                const bool indexName = marker.Table && NKikimr::NTableIndex::IsPersistentImplTable(name);
+                const bool possibleIndex = indexName && ancestor && ancestor->Table
+                    && (ancestor->Kind == EObjectKind::Directory || ancestor->Kind == EObjectKind::Export || nestedDirectory)
+                    && (!excluded || hasSelectedChildren(key));
+                const bool classify = (!excluded && (!marker.Scheme || possibleIndex || underTable || mappedRoots.contains(key)))
+                    || (marker.Metadata && (marker.Table || belowTable)
+                        && hasSelectedChildren(key, {}, /* skipDirect */ excluded && !belowTable));
+                const bool directory = marker.Kind == EObjectKind::Directory || marker.MappedSource
+                    || (marker.Metadata && classify && readMetadata(key, marker) == EMetadata::Directory);
+                if (!directory && marker.Contents && marker.Contents->Kind == EMetadata::Export) {
+                    // A backup header replaces a table just as a directory does.
+                    // Its mapping can still disambiguate old implementation tables.
+                    marker.Kind = EObjectKind::Export;
+                    continue;
+                }
+                if (underTable && ancestor->Contents && !excluded) {
+                    const TString suffix = grandparent ? key.substr(grandparent.size() + 1) : key;
+                    if (ancestor->Contents->IndexPrefixes.contains(suffix)) {
+                        if (directory || matchMapping(key, grandparent) == EMappingMatch::Object) {
+                            throw TMisuseException() << "Conflicting index and object metadata at " << key;
+                        }
+                        continue;
+                    }
+                }
+                if (directory) {
+                    // Independent backups can be nested below an excluded table.
+                    // A directory cannot be a private implementation table.
+                    marker.Kind = EObjectKind::Directory;
+                } else if (marker.Scheme) {
+                    if (possibleIndex || (indexName && underTable && !nestedDirectory)) {
+                        const auto match = matchMapping(key, grandparent);
+                        if (possibleIndex && match == EMappingMatch::Unknown) {
+                            throw TMisuseException() << "Cannot distinguish an index from a table at " << key
+                                << ". Select the table separately or exclude this path.";
+                        }
+                        if (match != EMappingMatch::Object) {
+                            continue;
+                        }
+                    }
+                    // A stale index cannot own descendants in a newer backup.
+                    marker.Kind = EObjectKind::Leaf;
+                }
+                if (excluded || (!directory && !marker.Scheme)) {
+                    continue;
+                }
+
+                const TString destination = key.size() <= item.Source.size()
+                    ? NormalizePath(item.Destination)
+                    : item.Destination + key.substr(item.Source.size());
+                settings.AppendItem({source.empty() ? TString("/") : source, destination});
             }
         }
     } catch (...) {
@@ -301,7 +493,7 @@ TCommandImportFromS3::TCommandImportFromS3()
 {
     TItemS3::DefineFields({
         {"Source", {{"source", "src", "s"}, "S3 object key prefix", true}},
-        {"Destination", {{"destination", "dst", "d"}, "Database path to a table to import to", true}},
+        {"Destination", {{"destination", "dst", "d"}, "Database path for the imported object", true}},
     });
 }
 
@@ -491,8 +683,8 @@ TCommandImportFromNfs::TCommandImportFromNfs()
     CompletionDescription = "Create import from a shared NFS directory";
 
     TItemNfs::DefineFields({
-        {"Source", {{"source", "src", "s"}, "Path to the exported object in file system (relative to fs-path)", true}},
-        {"Destination", {{"destination", "dst", "d"}, "Database path to a table to import to", true}},
+        {"Source", {{"source", "src", "s"}, "Single object path relative to --fs-path. Use --include to import a directory recursively", true}},
+        {"Destination", {{"destination", "dst", "d"}, "Database path for the imported object", true}},
     });
 }
 

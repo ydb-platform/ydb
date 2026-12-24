@@ -41,18 +41,11 @@ bool ContainsSystemColumn(const auto& columns) {
     return false;
 }
 
-const TString ImplTables[] = {
-    ImplTable,
+const TString BuildImplTables[] = {
     TString{ImplTable} + NFulltext::RowIdSrcBuildSuffix,
     TString{ImplTable} + NKMeans::BuildSuffix0,
-    NKMeans::LevelTable,
-    NKMeans::PostingTable,
-    NKMeans::PrefixTable,
     TString{NKMeans::PostingTable} + NKMeans::BuildSuffix0,
     TString{NKMeans::PostingTable} + NKMeans::BuildSuffix1,
-    NFulltext::DocsTable,
-    NFulltext::DictTable,
-    NFulltext::StatsTable,
 };
 
 constexpr std::string_view GlobalSecondaryImplTables[] = {
@@ -395,7 +388,7 @@ std::span<const std::string_view> GetImplTables(
 }
 
 bool IsImplTable(std::string_view tableName) {
-    return Contains(ImplTables, tableName);
+    return IsPersistentImplTable(tableName) || Contains(BuildImplTables, tableName);
 }
 
 bool IsBuildImplTable(std::string_view tableName) {

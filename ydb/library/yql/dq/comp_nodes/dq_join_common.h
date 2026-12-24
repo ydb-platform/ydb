@@ -894,11 +894,11 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
 
     THybridHashJoin(TSides<Source> sources, TComputationContext& ctx, TString componentName,
                     TSides<const NPackedTuple::TTupleLayout*> layouts, TSides<bool> any,
-                    bool canHaveNullBuildKeys, std::optional<TMarkJoinKeys> markKeys = std::nullopt)
+                    bool needsBuildKeyNullCheck, std::optional<TMarkJoinKeys> markKeys = std::nullopt)
         : Logger_(ctx, componentName)
         , Layouts_(layouts)
         , Any_(any)
-        , DropNullKeyBuildRows_(!PreservedRowsInBuildTable() && !Join.Mark && canHaveNullBuildKeys)
+        , DropNullKeyBuildRows_(!PreservedRowsInBuildTable() && !Join.Mark && needsBuildKeyNullCheck)
         , Spiller_(ctx.SpillerFactory ? ctx.SpillerFactory->CreateSpiller() : nullptr)
         , Sources_(std::move(sources))
     {
@@ -1778,8 +1778,8 @@ inline TVector<ui32> HashJoinEqualNullsKeys(const TBlockHashJoinSettings& settin
     return keys;
 }
 
-inline bool CanHaveNullBuildKeys(const TVector<TType*>& types, const TVector<ui32>& keyColumns,
-                                 const TVector<ui32>& equalNullsKeys) {
+inline bool NeedsBuildKeyNullCheck(const TVector<TType*>& types, const TVector<ui32>& keyColumns,
+                                   const TVector<ui32>& equalNullsKeys) {
     for (ui32 i = 0; i < keyColumns.size(); ++i) {
         if (std::ranges::find(equalNullsKeys, i) != equalNullsKeys.end()) {
             continue;

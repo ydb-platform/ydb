@@ -207,7 +207,7 @@ struct TTupleLayout {
         return mask;
     }
 
-    bool HasNullKey(const ui8* row) const {
+    Y_FORCE_INLINE bool HasNullKey(const ui8* row) const {
         const ui32 bytes = (KeyColumnsNum + 7) / 8;
         for (ui32 byteN = 0; byteN < bytes; ++byteN) {
             const ui32 rem = KeyColumnsNum - byteN * 8;

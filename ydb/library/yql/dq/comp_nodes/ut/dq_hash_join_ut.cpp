@@ -3443,13 +3443,13 @@ Y_UNIT_TEST_SUITE(TDqHashJoinDispatchTest) {
         auto* tuple = pb.NewTupleType({key, optional});
         const TVector<TType*> types{optional, key, tuple, pb.NewTaggedType(key, "id")};
 
-        UNIT_ASSERT(!CanHaveNullBuildKeys(types, {}, {}));
-        UNIT_ASSERT(!CanHaveNullBuildKeys(types, {1}, {}));
-        UNIT_ASSERT(CanHaveNullBuildKeys(types, {1, 0}, {0}));
-        UNIT_ASSERT(!CanHaveNullBuildKeys(types, {1, 0}, {1}));
-        UNIT_ASSERT(CanHaveNullBuildKeys(types, {2}, {}));
-        UNIT_ASSERT(!CanHaveNullBuildKeys(types, {2}, {0}));
-        UNIT_ASSERT(!CanHaveNullBuildKeys(types, {3}, {}));
+        UNIT_ASSERT(!NeedsBuildKeyNullCheck(types, {}, {}));
+        UNIT_ASSERT(!NeedsBuildKeyNullCheck(types, {1}, {}));
+        UNIT_ASSERT(NeedsBuildKeyNullCheck(types, {1, 0}, {0}));
+        UNIT_ASSERT(!NeedsBuildKeyNullCheck(types, {1, 0}, {1}));
+        UNIT_ASSERT(NeedsBuildKeyNullCheck(types, {2}, {}));
+        UNIT_ASSERT(!NeedsBuildKeyNullCheck(types, {2}, {0}));
+        UNIT_ASSERT(!NeedsBuildKeyNullCheck(types, {3}, {}));
     }
 
     Y_UNIT_TEST(InnerAndCrossKeepPreservedSide) {

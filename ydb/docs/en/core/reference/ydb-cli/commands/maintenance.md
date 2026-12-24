@@ -97,7 +97,13 @@ Node `1` has a permission ID (`ACTION ID`). Permission for node `2` is pending b
 
 ### Physical disks {#lock-pdisk}
 
-For `lock pdisk`, specify the host with the required `--host HOST` option and pass one or more space-separated absolute paths to [physical disks](../../../concepts/glossary.md#pdisk) on that host. Example for two disks in a test cluster:
+To find the host and [physical disk](../../../concepts/glossary.md#pdisk) paths, list the disks with [{{ ydb-short-name }} DSTool](../../ydb-dstool/index.md). In this example, `http://node1.example.com:8765` is the monitoring endpoint of a storage node:
+
+```bash
+ydb-dstool -e http://node1.example.com:8765 pdisk list --columns NodeId:PDiskId FQDN Path
+```
+
+For `lock pdisk`, pass the `FQDN` value in the required `--host` option. List the absolute paths from the `Path` column for disks on that host, separated by spaces. For example, for two disks in a test cluster:
 
 ```bash
 {{ ydb-cli }} -p demo admin cluster maintenance lock pdisk --host localhost /tmp/maint2287/pdisk1x27e_f4y.data /tmp/maint2287/pdisk1ttvpiwrh.data --duration 3m --dry-run
@@ -106,6 +112,8 @@ For `lock pdisk`, specify the host with the required `--host HOST` option and pa
 ## Listing tasks {#list}
 
 By default, `list` prints the current user's tasks, one row per target. To list another user's tasks, specify their security identifier with `list --user SID`. Unlike the global `--user` option, this filter does not change the authentication settings.
+
+If the cluster requires a database path to identify the current user, specify the root domain in the connection parameters, for example `-d /Root`, or pass `list --user SID` explicitly.
 
 ```bash
 {{ ydb-cli }} -p demo admin cluster maintenance list

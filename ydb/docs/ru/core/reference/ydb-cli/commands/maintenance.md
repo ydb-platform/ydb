@@ -97,7 +97,13 @@ Details:
 
 ### Физические диски {#lock-pdisk}
 
-В `lock pdisk` укажите хост в обязательной опции `--host HOST` и перечислите абсолютные пути к [физическим дискам](../../../concepts/glossary.md#pdisk) на этом хосте через пробел. Например, для двух дисков тестового кластера:
+Чтобы определить хост и пути к [физическим дискам](../../../concepts/glossary.md#pdisk), запросите список дисков через [{{ ydb-short-name }} DSTool](../../ydb-dstool/index.md). В примере `http://node1.example.com:8765` указывает на порт мониторинга узла хранения:
+
+```bash
+ydb-dstool -e http://node1.example.com:8765 pdisk list --columns NodeId:PDiskId FQDN Path
+```
+
+В команде `lock pdisk` укажите значение `FQDN` в обязательной опции `--host` и перечислите через пробел абсолютные пути из столбца `Path` для дисков на этом хосте. Например, для двух дисков тестового кластера:
 
 ```bash
 {{ ydb-cli }} -p demo admin cluster maintenance lock pdisk --host localhost /tmp/maint2287/pdisk1x27e_f4y.data /tmp/maint2287/pdisk1ttvpiwrh.data --duration 3m --dry-run
@@ -106,6 +112,8 @@ Details:
 ## Список задач {#list}
 
 По умолчанию `list` выводит задачи текущего пользователя, по одной строке на цель. Чтобы отобрать задачи другого пользователя, укажите его идентификатор в опции `list --user SID`. В отличие от глобальной опции `--user`, этот фильтр не меняет параметры аутентификации.
+
+Если для определения текущего пользователя требуется путь к базе данных, укажите корневой домен в параметрах подключения, например `-d /Root`, или передайте `list --user SID` явно.
 
 ```bash
 {{ ydb-cli }} -p demo admin cluster maintenance list

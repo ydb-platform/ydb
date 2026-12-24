@@ -18,20 +18,11 @@ where:
 
 Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-name }} CLI version. For help on a specific command, use `--help`, for example, `{{ ydb-cli }} scheme ls --help`.
 
+### admin cluster {#admin-cluster}
+
 | Command / subcommand | Brief description |
 | --- | --- |
 | [admin cluster bootstrap](../commands/cluster-bootstrap.md) | Initialize a prepared cluster |
-| [admin cluster bridge convert](../commands/bridge/convert.md) | **[Experimental]** Converting an ordinary [cluster](../../../concepts/glossary.md#cluster) to a single-pile [bridge](../../../concepts/bridge.md) |
-| [admin cluster bridge destroy-pile](../commands/bridge/destroy-pile.md) | **[Experimental]** Deleting a disconnected [pile](../../../concepts/glossary.md#pile)'s storage and data |
-| [admin cluster bridge failover](../commands/bridge/failover.md) | **[Experimental]** Emergency switchover when [pile](../../../concepts/glossary.md#pile) is unavailable |
-| [admin cluster bridge join-pile (rejoin)](../commands/bridge/rejoin.md) | **[Experimental]** Joining a provisioned [pile](../../../concepts/glossary.md#pile) or returning it after maintenance |
-| [admin cluster bridge list](../commands/bridge/list.md) | **[Experimental]** List state of each [pile](../../../concepts/glossary.md#pile) in [bridge mode](../../../concepts/bridge.md) |
-| [admin cluster bridge provision-pile](../commands/bridge/provision-pile.md) | **[Experimental]** Preparing storage for a new [pile](../../../concepts/glossary.md#pile) |
-| [admin cluster bridge rollback](../commands/bridge/rollback.md) | **[Experimental]** Returning a converted [cluster](../../../concepts/glossary.md#cluster) from bridge mode to ordinary mode |
-| [admin cluster bridge set-database-mode](../commands/bridge/set-database-mode.md) | **[Experimental]** Switching a [database](../../../concepts/glossary.md#database) between bridged and ordinary storage |
-| [admin cluster bridge set-s3-keys](../commands/bridge/set-s3-keys.md) | **[Experimental]** Set or rotate S3 credentials for a backup pile |
-| [admin cluster bridge switchover](../commands/bridge/switchover.md) | **[Experimental]** Planned `PRIMARY` [pile](../../../concepts/glossary.md#pile) change |
-| [admin cluster bridge takedown](../commands/bridge/takedown.md) | **[Experimental]** Taking [pile](../../../concepts/glossary.md#pile) out of the [cluster](../../../concepts/glossary.md#cluster) for maintenance |
 | [admin cluster config fetch](../commands/configuration/cluster/fetch.md) | Getting the current dynamic configuration of the [cluster](../../../concepts/glossary.md#cluster) |
 | [admin cluster config generate](../commands/configuration/cluster/generate.md) | **[Experimental]** Generating a dynamic configuration from a static startup configuration |
 | [admin cluster config replace](../commands/configuration/cluster/replace.md) | Replacing the [cluster](../../../concepts/glossary.md#cluster) dynamic configuration |
@@ -39,15 +30,41 @@ Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-
 | [admin cluster config version](../commands/configuration/cluster/version.md) | **[Experimental]** Displaying the [cluster](../../../concepts/glossary.md#cluster) configuration version on nodes |
 | [admin cluster diagnostics collect](../../../devops/observability/diagnostics.md) | Collect cluster diagnostics |
 | [admin cluster dump](../export-import/tools-dump.md#cluster) | Dumping cluster' metadata to the file system |
-| [admin cluster maintenance complete](../commands/maintenance.md#complete) | **[Experimental]** Releasing selected locks |
-| [admin cluster maintenance drop](../commands/maintenance.md#drop) | **[Experimental]** Cancelling a maintenance task and releasing its locks |
-| [admin cluster maintenance get](../commands/maintenance.md#get) | **[Experimental]** Viewing the state of a maintenance task |
-| [admin cluster maintenance list](../commands/maintenance.md#list) | **[Experimental]** Listing a user’s maintenance tasks |
-| [admin cluster maintenance lock host](../commands/maintenance.md#lock-host) | **[Experimental]** Requesting permission to maintain hosts or selected nodes on them |
-| [admin cluster maintenance lock node](../commands/maintenance.md#lock-node) | **[Experimental]** Requesting permission to maintain nodes by ID |
-| [admin cluster maintenance lock pdisk](../commands/maintenance.md#lock-pdisk) | **[Experimental]** Requesting permission to maintain physical disks |
-| [admin cluster maintenance refresh](../commands/maintenance.md#refresh) | **[Experimental]** Retrying pending permission requests |
 | [admin cluster restore](../export-import/tools-restore.md#cluster) | Restoring cluster' metadata from the file system |
+
+### admin cluster bridge [Experimental] {#admin-cluster-bridge}
+
+| Command / subcommand | Brief description |
+| --- | --- |
+| [admin cluster bridge convert](../commands/bridge/convert.md) | Converting an ordinary [cluster](../../../concepts/glossary.md#cluster) to a single-pile [bridge](../../../concepts/bridge.md) |
+| [admin cluster bridge destroy-pile](../commands/bridge/destroy-pile.md) | Deleting a disconnected [pile](../../../concepts/glossary.md#pile)'s storage and data |
+| [admin cluster bridge failover](../commands/bridge/failover.md) | Emergency switchover when [pile](../../../concepts/glossary.md#pile) is unavailable |
+| [admin cluster bridge join-pile (rejoin)](../commands/bridge/rejoin.md) | Joining a provisioned [pile](../../../concepts/glossary.md#pile) or returning it after maintenance |
+| [admin cluster bridge list](../commands/bridge/list.md) | List state of each [pile](../../../concepts/glossary.md#pile) in [bridge mode](../../../concepts/bridge.md) |
+| [admin cluster bridge provision-pile](../commands/bridge/provision-pile.md) | Preparing storage for a new [pile](../../../concepts/glossary.md#pile) |
+| [admin cluster bridge rollback](../commands/bridge/rollback.md) | Returning a converted [cluster](../../../concepts/glossary.md#cluster) from bridge mode to ordinary mode |
+| [admin cluster bridge set-database-mode](../commands/bridge/set-database-mode.md) | Switching a [database](../../../concepts/glossary.md#database) between bridged and ordinary storage |
+| [admin cluster bridge set-s3-keys](../commands/bridge/set-s3-keys.md) | Set or rotate S3 credentials for a backup pile |
+| [admin cluster bridge switchover](../commands/bridge/switchover.md) | Planned `PRIMARY` [pile](../../../concepts/glossary.md#pile) change |
+| [admin cluster bridge takedown](../commands/bridge/takedown.md) | Taking [pile](../../../concepts/glossary.md#pile) out of the [cluster](../../../concepts/glossary.md#cluster) for maintenance |
+
+### admin cluster maintenance [Experimental] {#admin-cluster-maintenance}
+
+| Command / subcommand | Brief description |
+| --- | --- |
+| [admin cluster maintenance complete](../commands/maintenance.md#complete) | Releasing selected locks |
+| [admin cluster maintenance drop](../commands/maintenance.md#drop) | Cancelling a maintenance task and releasing its locks |
+| [admin cluster maintenance get](../commands/maintenance.md#get) | Viewing the state of a maintenance task |
+| [admin cluster maintenance list](../commands/maintenance.md#list) | Listing a user’s maintenance tasks |
+| [admin cluster maintenance lock host](../commands/maintenance.md#lock-host) | Requesting permission to maintain hosts or selected nodes on them |
+| [admin cluster maintenance lock node](../commands/maintenance.md#lock-node) | Requesting permission to maintain nodes by ID |
+| [admin cluster maintenance lock pdisk](../commands/maintenance.md#lock-pdisk) | Requesting permission to maintain physical disks |
+| [admin cluster maintenance refresh](../commands/maintenance.md#refresh) | Retrying pending permission requests |
+
+### admin database {#admin-database}
+
+| Command / subcommand | Brief description |
+| --- | --- |
 | [admin database attribute delete](../commands/database-attribute.md#delete) | Delete database attributes |
 | [admin database attribute get](../commands/database-attribute.md#get) | List database attributes |
 | [admin database attribute set](../commands/database-attribute.md#set) | Add or update database attributes |
@@ -69,13 +86,28 @@ Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-
 | [admin database status](../commands/admin-database.md#status) | Viewing database status and resources |
 | [admin database storage-units add](../commands/admin-database.md#storage-units-add) | Adding storage groups |
 | [admin database storage-units remove](../commands/admin-database.md#storage-units-remove) | Reducing the number of storage groups |
+
+### admin node {#admin-node}
+
+| Command / subcommand | Brief description |
+| --- | --- |
 | [admin node config init](../commands/configuration/node/init.md) | Initializing [node](../../../concepts/glossary.md#node) configuration |
 | [admin node cordon](../commands/admin-node.md#cordon) | **[Experimental]** Preventing new tablet placement on a node |
 | [admin node drain](../commands/admin-node.md#drain) | **[Experimental]** Moving tablets off a node |
 | [admin node get](../commands/admin-node.md#get) | **[Experimental]** Getting node information by ID |
 | [admin node list](../commands/admin-node.md#list) | **[Experimental]** Listing cluster nodes |
-| [admin tablet execute](../commands/admin-tablet.md#execute) | **[Experimental]** Running a MiniKQL program on a tablet |
-| [admin tablet restart](../commands/admin-tablet.md#restart) | **[Experimental]** Restarting a tablet |
+
+### admin tablet [Experimental] {#admin-tablet}
+
+| Command / subcommand | Brief description |
+| --- | --- |
+| [admin tablet execute](../commands/admin-tablet.md#execute) | Running a MiniKQL program on a tablet |
+| [admin tablet restart](../commands/admin-tablet.md#restart) | Restarting a tablet |
+
+### auth, config {#auth-config}
+
+| Command / subcommand | Brief description |
+| --- | --- |
 | [auth get-token](../auth-get-token.md) | Getting an [authentication token](../../../concepts/glossary.md#auth-token) from authentication parameters |
 | [config completion](../commands/config-completion.md) | Generate a shell completion script |
 | [config info](../commands/config-info.md) | Viewing [connection parameters](../connect.md) |
@@ -88,10 +120,20 @@ Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-
 | [config profile replace](../profile/create.md) | Creating or replacing a [profile](../profile/index.md) with new parameter values |
 | [config profile set](../profile/activate.md) | Alias for `config profile activate` |
 | [config profile update](../profile/create.md) | Updating an existing [profile](../profile/index.md) |
+
+### debug, discovery {#debug-discovery}
+
+| Command / subcommand | Brief description |
+| --- | --- |
 | [debug latency](../commands/debug.md#latency) | Checking baseline latency with a variable number of parallel requests |
 | [debug ping](../commands/debug.md#ping) | Checking {{ ydb-short-name }} availability |
 | [discovery list](../commands/discovery-list.md) | List of endpoints |
 | [discovery whoami](../commands/discovery-whoami.md) | Authentication check |
+
+### export, import {#export-import}
+
+| Command / subcommand | Brief description |
+| --- | --- |
 | [export nfs](../export-import/export-nfs.md) | Export data to an NFS share |
 | [export s3](../export-import/export-s3.md) | Exporting data to S3 storage |
 | [import file csv](../export-import/import-file.md) | Importing data from a CSV file |
@@ -100,12 +142,22 @@ Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-
 | [import file tsv](../export-import/import-file.md) | Importing data from a TSV file |
 | [import nfs](../export-import/import-nfs.md) | Import data from an NFS share |
 | [import s3](../export-import/import-s3.md) | Importing data from S3 storage |
+
+### init, monitoring, operation {#init-monitoring-operation}
+
+| Command / subcommand | Brief description |
+| --- | --- |
 | [init](../profile/create.md) | Initializing the CLI, creating a [profile](../profile/index.md) |
 | [monitoring healthcheck](../commands/monitoring-healthcheck.md) | Health check |
 | [operation cancel](../operation-cancel.md) | Aborting long-running operations |
 | [operation forget](../operation-forget.md) | Deleting long-running operations from the list |
 | [operation get](../operation-get.md) | Status of long-running operations |
 | [operation list](../operation-list.md) | List of long-running operations |
+
+### scheme {#scheme}
+
+| Command / subcommand | Brief description |
+| --- | --- |
 | [scheme cp](../commands/scheme-cp.md) | Copy a row table or a directory of row tables |
 | [scheme describe](../commands/scheme-describe.md) | Description of a data schema object |
 | [scheme ls](../commands/scheme-ls.md) | List of data schema objects |
@@ -120,8 +172,18 @@ Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-
 | [scheme permissions set-inheritance](../commands/scheme-permissions.md#set-inheritance) | Enable permission inheritance |
 | [scheme rm](../commands/scheme-rm.md) | Remove a schema object or a subtree |
 | [scheme rmdir](../commands/dir.md#rmdir) | Deleting a directory |
+
+### scripting, sql {#scripting-sql}
+
+| Command / subcommand | Brief description |
+| --- | --- |
 | [scripting yql](../scripting-yql.md) | Executing a YQL script (deprecated, use [`ydb sql`](../sql.md)) |
 | [sql](../sql.md) | Execute any query |
+
+### table {#table}
+
+| Command / subcommand | Brief description |
+| --- | --- |
 | [table attribute add](../table-attribute-add.md) | Adding an attribute for a row-oriented or column-oriented [table](../../../concepts/glossary.md#table) |
 | [table attribute drop](../table-attribute-drop.md) | Deleting an attribute from a row-oriented or column-oriented [table](../../../concepts/glossary.md#table) |
 | [table drop](../table-drop.md) | Deleting a row-oriented or column-oriented [table](../../../concepts/glossary.md#table) |
@@ -134,11 +196,21 @@ Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-
 | [table read](../commands/readtable.md) | Streaming row [table](../../../concepts/glossary.md#row-oriented-table) reads |
 | [table ttl set](../table-ttl-set.md) | Setting [TTL](../../../concepts/glossary.md#ttl) parameters for row-oriented and column-oriented [tables](../../../concepts/glossary.md#table) |
 | [table ttl reset](../table-ttl-reset.md) | Resetting [TTL](../../../concepts/glossary.md#ttl) parameters for row-oriented and column-oriented [tables](../../../concepts/glossary.md#table) |
+
+### tools {#tools}
+
+| Command / subcommand | Brief description |
+| --- | --- |
 | [tools copy](../tools-copy.md) | Copying [tables](../../../concepts/glossary.md#table) |
 | [tools dump](../export-import/tools-dump.md#schema-objects) | Dumping individual schema objects to the file system |
 | [tools infer csv](../tools-infer.md) | Generate a `CREATE TABLE` SQL query from a CSV file |
 | [tools rename](../commands/tools/rename.md) | Renaming row-oriented [tables](../../../concepts/glossary.md#row-oriented-table) |
 | [tools restore](../export-import/tools-restore.md#schema-objects) | Restoring individual schema objects from the file system |
+
+### topic {#topic}
+
+| Command / subcommand | Brief description |
+| --- | --- |
 | [topic create](../topic-create.md) | Creating a [topic](../../../concepts/glossary.md#topic) |
 | [topic alter](../topic-alter.md) | Updating [topic](../../../concepts/glossary.md#topic) parameters and [consumers](../../../concepts/glossary.md#consumer) |
 | [topic drop](../topic-drop.md) | Deleting a [topic](../../../concepts/glossary.md#topic) |
@@ -149,10 +221,22 @@ Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-
 | [topic consumer offset reset](../topic-consumer-offset-reset.md) | Resetting consumer offsets across all topic partitions |
 | [topic read](../topic-read.md) | Reading messages from a [topic](../../../concepts/glossary.md#topic) |
 | [topic write](../topic-write.md) | Writing messages to a [topic](../../../concepts/glossary.md#topic) |
+
 {% if ydb-cli == "ydb" %}
+
+### update, version {#update-version}
+
+| Command / subcommand | Brief description |
+| --- | --- |
 | [update](../commands/service.md) | Update the {{ ydb-short-name }} CLI |
 | [version](../commands/service.md) | Output details about the {{ ydb-short-name }} CLI version |
+
 {% endif %}
+
+### workload {#workload}
+
+| Command / subcommand | Brief description |
+| --- | --- |
 | [workload clickbench init](../workload-click-bench.md#init) | Creating and initializing [tables](../../../concepts/glossary.md#table) for the `Clickbench` workload |
 | [workload clickbench import files](../workload-click-bench.md#load) | Loading the `Clickbench` dataset from files |
 | [workload clickbench run](../workload-click-bench.md#run) | Running the `Clickbench` benchmark |
@@ -219,4 +303,9 @@ Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-
 | [workload fulltext run upsert](../workload-fulltext.md#run-upsert) | Inserting or updating documents in a [table](../../../concepts/glossary.md#table) in the `Fulltext` workload |
 | [workload fulltext clean](../workload-fulltext.md#cleanup) | Deleting [tables](../../../concepts/glossary.md#table) created during the `Fulltext` workload initialization |
 | [workload fulltext model](../workload-fulltext.md#model) | Building a Markov chain model from a text dataset for the `Fulltext` workload |
+
+### yql {#yql}
+
+| Command / subcommand | Brief description |
+| --- | --- |
 | [yql](../yql.md) | Executing a YQL script with streaming support (deprecated, use [`ydb sql`](../sql.md)) |

@@ -1,60 +1,66 @@
 # ydbd server
 
-Команда `ydbd server` запускает один [узел {{ ydb-short-name }}](../../concepts/glossary.md#node). Параметры запуска зависят от типа узла и [версии конфигурации](../../devops/configuration-management/compare-configs.md).
+Команда `ydbd server` запускает один [узел {{ ydb-short-name }}](../../concepts/glossary.md#node). Параметры запуска зависят от типа узла.
 
-## Пример запуска статического узла {#example}
+- [Статический узел](../../concepts/glossary.md#static-node) заранее указан в конфигурации кластера. Обычно он выполняет роль [узла хранения](../../concepts/glossary.md#storage-node), но может также обслуживать базу данных.
+- [Динамический узел](../../concepts/glossary.md#dynamic) регистрируется в работающем кластере и обслуживает указанную при запуске базу данных.
 
-В примере используются файлы из [инструкции по развёртыванию кластера с конфигурацией V2](../../devops/deployment-options/manual/initial-deployment/deployment-configuration-v2.md#start-storage). Выполните команду от имени пользователя `ydb` на сервере, где подготовлены конфигурация и сертификаты:
+## Примеры запуска {#example}
 
-```bash
-export LD_LIBRARY_PATH=/opt/ydb/lib
-/opt/ydb/bin/ydbd server --log-level 3 --syslog --tcp --config-dir /opt/ydb/cfg --grpcs-port 2135 --ic-port 19001 --mon-port 8765 --mon-cert /opt/ydb/certs/web.pem --node static
-```
+Выберите инструкцию для вашей [версии конфигурации кластера](../../devops/configuration-management/compare-configs.md). В инструкциях показано, как запустить узлы вручную или через systemd.
 
-## Узел и конфигурация {#server-node}
+Конфигурация | Статический узел | Динамический узел | Проверка
+--- | --- | --- | ---
+V1 | [Запуск с `--yaml-config`](../../devops/deployment-options/manual/initial-deployment/deployment-configuration-v1.md#start-storage) | [Запуск узла базы данных](../../devops/deployment-options/manual/initial-deployment/deployment-configuration-v1.md#start-dynnode) | [Проверка работы БД](../../devops/deployment-options/manual/initial-deployment/deployment-configuration-v1.md#try-first-db)
+V2 | [Запуск с `--config-dir`](../../devops/deployment-options/manual/initial-deployment/deployment-configuration-v2.md#start-storage) | [Запуск узла базы данных](../../devops/deployment-options/manual/initial-deployment/deployment-configuration-v2.md#start-dynnode) | [Проверка работы БД](../../devops/deployment-options/manual/initial-deployment/deployment-configuration-v2.md#try-first-db)
 
-Для статического узла задайте `--node`. При использовании `--node static` укажите также `--ic-port`. Для динамического узла базы данных задайте `--tenant`, `--ic-port` и один из параметров `--node-broker` или `--node-broker-port`. Справку по параметрам установленной сборки выводит `ydbd server --help`.
+В примерах динамический узел подключается к статическим узлам на порту `2135` для регистрации (`--node-broker`), а сам принимает клиентские подключения на порту `2136` (`--grpcs-port`).
 
-Опция | Назначение
---- | ---
-`--yaml-config PATH` | Путь к файлу конфигурации YAML.
-`--config-dir PATH` | Каталог для хранения и чтения конфигурации узла.
-`--seed-nodes PATH` | Файл со списком начальных узлов кластера.
-`--cluster-name NAME`; `--label KEY=VALUE` | Имя кластера и метка узла соответственно.
-`-n`, `--node ID` | Числовой идентификатор [статического узла](../../concepts/glossary.md#static-node) или `static` для автоматического определения по конфигурации и порту `--ic-port`.
-`--node-broker ADDR` | Адрес [NodeBroker](../../concepts/glossary.md#node-broker) для регистрации [динамического узла](../../concepts/glossary.md#dynamic). Опцию можно повторять.
-`--node-broker-port PORT`; `--node-broker-use-tls BOOL` | Порт и использование TLS для NodeBroker, если хосты берутся из конфигурации кластера.
-`--tenant PATH` | Абсолютный путь к БД, которую обслуживает узел.
-`--node-address ADDR`; `--node-host NAME`; `--node-resolve-host NAME`; `--node-domain NAME` | Адрес, имя хоста, имя для разрешения адреса и домен регистрации динамического узла.
-`--data-center NAME`; `--module NAME`; `--rack NAME`; `--body NUM` | Расположение динамического узла: дата-центр, модуль, стойка и корпус.
-`--node-kind NAME`; `--node-type NAME` | Набор запускаемых сервисов (`ydb` или `yq`) и тип узла.
-`--tiny-mode` | Запустить узел с сокращённым набором сервисов.
-`--workload NAME` | Тип нагрузки: `hybrid`, `analytical` или `operational`.
-`--udf PATH`; `--udfs-dir PATH` | Библиотека пользовательских функций или каталог таких библиотек.
-`--bridge-pile-name NAME` | Имя [pile](../../concepts/glossary.md#pile) в режиме bridge.
+## Основные параметры запуска {#server-node}
 
-Для смены основного [pile](../../concepts/glossary.md#pile) при запуске статического узла хранения в [режиме bridge](../../devops/deployment-options/manual/bridge-management.md) требуются все четыре опции:
+Чтобы посмотреть параметры установленной сборки, выполните `ydbd server --help`.
+
+### Статический узел {#static}
+
+Укажите числовой идентификатор узла в `--node` или задайте `--node static`. Во втором случае сервер находит идентификатор в конфигурации кластера по имени хоста и порту [Interconnect](../../concepts/glossary.md#actor-system-interconnect), заданному в `--ic-port`.
 
 Опция | Назначение
 --- | ---
-`--bridge-failover-pile NAME` | Прежний основной pile. До переключения он должен быть остановлен или изолирован.
-`--bridge-failover-new-primary NAME` | Новый основной pile в состоянии `SYNCHRONIZED` в указанном поколении. До первой попытки убедитесь, что запускаемый статический узел хранения находится в этом pile.
-`--bridge-failover-expected-generation NUM` | Последнее зафиксированное поколение состояния кластера. Поколение и состояние нового основного pile требуют независимой проверки: локальные данные узла могут устареть.
-`--bridge-failover-attempt-file PATH` | Абсолютный путь к новому файлу отметки в защищённом каталоге на постоянном диске. Файл предотвращает повторную попытку. После попытки сохраните файл и уберите все четыре опции.
+`--yaml-config PATH` | В конфигурации V1 укажите путь к локальному файлу YAML.
+`--config-dir PATH` | В конфигурации V2 укажите каталог, в котором узел сохраняет актуальную конфигурацию и откуда читает её при перезапуске.
+
+### Динамический узел {#dynamic}
+
+Для запуска узла базы данных укажите `--tenant`, `--ic-port` и одну из опций `--node-broker` или `--node-broker-port`. Идентификатор узла назначает [NodeBroker](../../concepts/glossary.md#node-broker) при регистрации.
+
+Опция | Назначение
+--- | ---
+`--tenant PATH` | Абсолютный путь к базе данных, например `/Root/testdb`.
+`--node-broker ADDR` | Адрес статического узла, например `grpcs://ydb-node-zone-a.local:2135`. Чтобы указать несколько адресов, повторите опцию.
+`--node-broker-port PORT` | Общий порт для хостов из конфигурации кластера. Используйте вместо явного списка адресов. Для подключения по TLS добавьте `--node-broker-use-tls true`.
+`--yaml-config PATH` | Путь к файлу YAML с настройками для запуска узла. В примерах этот файл используется и для V1, и для V2.
+`--bridge-pile-name NAME` | Имя [pile](../../concepts/glossary.md#pile), к которому относится узел в [режиме bridge](../../devops/deployment-options/manual/bridge-management.md#add-pile).
 
 ## Сетевые параметры {#server-network}
 
 Опция | Назначение
 --- | ---
-`--tcp`; `--ic-port PORT` | Включить TCP для межузлового обмена и указать порт обмена.
-`--ic-cert PATH`; `--ic-key PATH`; `--ic-ca PATH` | Сертификат, закрытый ключ и сертификат удостоверяющего центра для межузлового обмена в формате PEM. Короткие формы: `--cert`, `--key`, `--ca`.
-`--grpc-port PORT`; `--grpcs-port PORT` | Порты gRPC без TLS и с TLS соответственно.
+`--ic-port PORT` | Порт Interconnect для обмена данными между узлами.
+`--tcp` | Включает TCP для межузлового обмена.
+`--grpc-port PORT`; `--grpcs-port PORT` | Порты для подключения клиентов по gRPC без TLS и с TLS соответственно.
 `--grpc-public-host HOST`; `--grpc-public-port PORT`; `--grpcs-public-port PORT` | Имя хоста и порты gRPC, которые сервис обнаружения сообщает клиентам.
-`--grpc-cert PATH`; `--grpc-key PATH`; `--grpc-ca PATH` | Сертификат, закрытый ключ и сертификат удостоверяющего центра для gRPC в формате PEM.
-`--kafka-address ADDR`; `--kafka-port PORT` | Адрес и порт Kafka-прокси.
-`--sqs-port PORT`; `--http-proxy-port PORT` | Порты SQS и HTTP-прокси соответственно.
-`--mon-address ADDR`; `--mon-port PORT`; `--mon-threads NUM` | Адрес, порт и число потоков HTTP-сервера мониторинга.
-`--mon-cert PATH`; `--mon-key PATH`; `--mon-ca PATH` | Сертификат и ключ сервера мониторинга, сертификат удостоверяющего центра для проверки клиентских сертификатов.
+`--mon-address ADDR`; `--mon-port PORT` | Адрес и порт HTTP-сервера мониторинга.
+`--kafka-port PORT` | Порт Kafka-прокси.
+
+### Сертификаты TLS {#tls}
+
+В параметрах укажите пути к файлам сертификатов и ключей. При [аутентификации динамического узла](../../devops/concepts/node-authorization.md) используются параметры gRPC.
+
+Интерфейс | Сертификат | Закрытый ключ | Удостоверяющий центр
+--- | --- | --- | ---
+Interconnect | `--ic-cert` (`--cert`) | `--ic-key` (`--key`) | `--ic-ca` (`--ca`)
+gRPC | `--grpc-cert` | `--grpc-key` | `--grpc-ca`
+Мониторинг | `--mon-cert` | `--mon-key` | `--mon-ca`
 
 ## Журналы и диагностика {#server-logs}
 
@@ -63,9 +69,5 @@ export LD_LIBRARY_PATH=/opt/ydb/lib
 Опция | Назначение
 --- | ---
 `--log-level NUM` | [Уровень журналирования](../configuration/log_config.md#log-levels).
-`--log-format NAME` | Формат записей: `full` (по умолчанию), `short` или `json`.
-`--log-sampling-level NUM`; `--log-sampling-rate N` | Из сообщений с уровнем выше `--log-level` и до `--log-sampling-level` включительно записывается в среднем одно из `N`. При `N = 0` сообщения этого диапазона не записываются.
-`--syslog`; `--syslog-service-tag NAME` | Направить журнал в syslog вместо stderr и задать тег сервиса.
-`--log-file-name PATH` | Файл для записи журнала.
-`--log-file PATH`; `--audit-file PATH` | Файлы настроек журналирования и аудита соответственно.
+`--syslog`; `--syslog-service-tag NAME` | Вывод журнала в syslog вместо stderr и тег сервиса.
 `--breakpad-minidumps-path PATH`; `--breakpad-minidumps-script SCRIPT` | Каталог для [минидампов](../../devops/observability/minidumps.md) и скрипт для их обработки.

@@ -14,7 +14,7 @@ Specify [connection parameters](../connect.md) explicitly or select a profile wi
 
 Use `--timeout DURATION` to set the operation timeout, for example `30s` or `1m`. A value without a unit is in milliseconds. Read commands (`list`, `options`, `status`, and `quotas get`) accept `--format pretty` (default) or `--format json`.
 
-Commands that change data or settings ask for confirmation. Use the [global option](global-options.md) `-y` (`--assume-yes`) to skip the prompt.
+Creating, modifying, or deleting a database requires [cluster administrator privileges](../../configuration/security_config.md#security-access-levels). Commands that change data or settings ask for confirmation. Use the [global option](global-options.md) `-y` (`--assume-yes`) to skip the prompt.
 
 ## Listing databases {#list}
 
@@ -44,6 +44,16 @@ The `status` command shows the database state (`State`), the version of its sett
 
 ```bash
 {{ ydb-cli }} -e grpc://localhost:2136 -d /Root admin database status --database-path /Root/orders
+```
+
+Excerpt from the output for a database with seven requested `ssd` groups:
+
+```text
+Database: /Root/orders
+State: RUNNING
+Generation: 5
+Required resources:
+  Storage ssd: 7
 ```
 
 To change storage group counts or quotas only if the settings have not changed since you checked them, pass `--expected-generation N` to `storage-units add`, `storage-units remove`, or `quotas set`. Replace `N` with the `Generation` value from `status`. If the generations differ, the command fails.
@@ -90,6 +100,8 @@ Pass one or more space-separated `KIND:COUNT` pairs, for example `ssd:2 hdd:1`. 
 ```bash
 {{ ydb-cli }} -e grpc://localhost:2136 admin database storage-units add --database-path /Root/test ssd:2
 ```
+
+Check the result with [`status`](#status) for `/Root/test`. The `Required resources` section should show `Storage ssd: 7`. If the response was lost, check this value before retrying: running the command again could add two more groups.
 
 ## Removing storage groups {#storage-units-remove}
 

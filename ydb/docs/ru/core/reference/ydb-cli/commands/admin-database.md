@@ -14,7 +14,7 @@
 
 Опция `--timeout DURATION` задаёт таймаут операции, например `30s` или `1m`. Число без единиц измерения задаёт миллисекунды. Команды чтения (`list`, `options`, `status`, `quotas get`) принимают `--format pretty` (по умолчанию) или `--format json`.
 
-Команды, которые изменяют данные или настройки, запрашивают подтверждение. Чтобы пропустить запрос, используйте [глобальную опцию](global-options.md) `-y` (`--assume-yes`).
+Для создания, изменения и удаления баз данных нужны [права администратора кластера](../../configuration/security_config.md#security-access-levels). Команды, которые изменяют данные или настройки, запрашивают подтверждение. Чтобы пропустить запрос, используйте [глобальную опцию](global-options.md) `-y` (`--assume-yes`).
 
 ## Список баз данных {#list}
 
@@ -44,6 +44,16 @@ Databases:
 
 ```bash
 {{ ydb-cli }} -e grpc://localhost:2136 -d /Root admin database status --database-path /Root/orders
+```
+
+Фрагмент вывода для базы с семью запрошенными группами `ssd`:
+
+```text
+Database: /Root/orders
+State: RUNNING
+Generation: 5
+Required resources:
+  Storage ssd: 7
 ```
 
 Чтобы изменить количество групп хранения или квоты только при условии, что настройки не изменились после проверки, передайте `--expected-generation N` в `storage-units add`, `storage-units remove` или `quotas set`. Вместо `N` укажите значение `Generation` из вывода `status`. При несовпадении поколений команда завершится с ошибкой.
@@ -90,6 +100,8 @@ Databases:
 ```bash
 {{ ydb-cli }} -e grpc://localhost:2136 admin database storage-units add --database-path /Root/test ssd:2
 ```
+
+Проверьте результат командой [`status`](#status) для `/Root/test`. В разделе `Required resources` должно быть `Storage ssd: 7`. Если ответ на запрос потерян, проверьте это значение перед повторным запуском: команда может добавить ещё две группы.
 
 ## Удаление групп хранения {#storage-units-remove}
 

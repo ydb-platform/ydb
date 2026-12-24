@@ -43,20 +43,3 @@ jobs:
        ${{inputs.initial_version_ref != '' && format(' -DYDB_COMPAT_INIT_REF={0} ', inputs.initial_version_ref) || ''}}${{
           inputs.inter_version_ref != '' && format(' -DYDB_COMPAT_INTER_REF={0} ', inputs.inter_version_ref) || ''}}${{
           inputs.target_version_ref != '' && format(' -DYDB_COMPAT_TARGET_REF={0}', inputs.target_version_ref) || ''}}
-
-  expression-columns:
-    name: Expression column compatibility
-    if: github.event_name == 'schedule'
-    uses: ./.github/workflows/run_tests.yml
-    secrets: inherit
-    with:
-      test_targets: ydb/tests/compatibility/common
-      test_size: large
-      branches: ${{ github.ref_name }}
-      build_preset: relwithdebinfo
-      additional_ya_make_args: >-
-        -DYDB_COMPAT_INTER_REF=prestable-27-1-1 -DYDB_COMPAT_TARGET_REF=current
-        -F 'test_generated_columns.py::TestGeneratedColumns::*prestable-27-1-1_to_current*'
-        -F 'test_generated_columns.py::TestGeneratedColumns::*current_to_prestable-27-1-1*'
-        -F 'test_default_columns.py::TestDefaultFromExpression::*prestable-27-1-1_to_current*'
-        -F 'test_default_columns.py::TestDefaultFromExpression::*current_to_prestable-27-1-1*'

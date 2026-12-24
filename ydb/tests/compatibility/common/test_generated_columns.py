@@ -12,6 +12,7 @@ class TestGeneratedColumns(RestartToAnotherVersionFixture):
 
         yield from self.setup_cluster(
             extra_feature_flags=[
+                "enable_default_from_expression",
                 "enable_generated_stored",
                 "enable_generated_virtual",
                 "enable_add_column_generated_virtual",
@@ -48,6 +49,49 @@ class TestGeneratedColumns(RestartToAnotherVersionFixture):
         """)
         self.query("INSERT INTO generated_columns (id, source) VALUES (1, 10);")
         self.restart_and_check()
+
+    def test_create_table_with_mixed_expressions(self):
+        self.query("""
+            CREATE TABLE mixed_generated_columns (
+                id Int32 NOT NULL,
+                literal_value Uint64 DEFAULT 7ul,
+                expression_value Uint64 DEFAULT RandomNumber(1) * 0ul + 42ul,
+                stored_literal Uint64 GENERATED ALWAYS AS (literal_value + 1ul) STORED,
+                virtual_literal Uint64 GENERATED ALWAYS AS (literal_value + 1ul) VIRTUAL,
+                stored_literal_copy Uint64 GENERATED ALWAYS AS (literal_value + 1ul) STORED,
+                stored_expression Uint64 GENERATED ALWAYS AS (expression_value * 2ul) STORED,
+                virtual_expression Uint64 GENERATED ALWAYS AS (expression_value * 2ul) VIRTUAL,
+                virtual_expression_copy Uint64 GENERATED ALWAYS AS (expression_value * 2ul) VIRTUAL,
+                PRIMARY KEY (id)
+            );
+        """)
+
+        columns = (
+            "id", "literal_value", "expression_value",
+            "stored_literal", "virtual_literal", "stored_literal_copy",
+            "stored_expression", "virtual_expression", "virtual_expression_copy",
+        )
+
+        def check_mixed_rows(expected):
+            rows = self.query(f"SELECT {', '.join(columns)} FROM mixed_generated_columns ORDER BY id;")[0].rows
+            assert [tuple(row[column] for column in columns) for row in rows] == expected
+
+        self.query("INSERT INTO mixed_generated_columns (id) VALUES (1);")
+        self.query("INSERT INTO mixed_generated_columns (id, literal_value, expression_value) VALUES (2, 11ul, 13ul);")
+        original_rows = [(1, 7, 42, 8, 8, 8, 84, 84, 84), (2, 11, 13, 12, 12, 12, 26, 26, 26)]
+        check_mixed_rows(original_rows)
+
+        self.change_cluster_version()
+
+        check_mixed_rows(original_rows)
+        self.query("UPDATE mixed_generated_columns SET expression_value = 21ul WHERE id = 1;")
+        self.query("UPDATE mixed_generated_columns SET literal_value = 17ul WHERE id = 2;")
+        self.query("INSERT INTO mixed_generated_columns (id) VALUES (3);")
+        check_mixed_rows([
+            (1, 7, 21, 8, 8, 8, 42, 42, 42),
+            (2, 17, 13, 18, 18, 18, 26, 26, 26),
+            (3, 7, 42, 8, 8, 8, 84, 84, 84),
+        ])
 
     @pytest.mark.parametrize(
         "kind",

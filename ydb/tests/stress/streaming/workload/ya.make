@@ -4,6 +4,8 @@ STYLE_PYTHON()
 
 PY_SRCS(
     __init__.py
+    checkpoints.py
+    exactly_once.py
     partition_growth.py
     read_from.py
     streamlookup.py

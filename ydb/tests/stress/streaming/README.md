@@ -4,9 +4,31 @@ The workload exercises streaming queries and validates their output. Optional
 streamlookup join (SLJ) probes run alongside the existing windowed workload and
 look up **local YDB tables**. Deprecated generic lookup sources are excluded.
 
+## Topic workloads
+
+Run the streaming binary with either `--exactly-once` or `--read-from`.
+Both accept `--endpoint`, `--database`, `--path`, `--duration` and
+`--partitions-count`. Pass `--mon-endpoint` for each execution node to
+verify checkpoint progress. Each workload creates its own objects under a
+fresh path and removes them on exit. Long runs repeat in five-minute
+intervals to bound the number of message IDs held in memory.
+
+## Exactly-once topic writes
+
+`tests/test_exactly_once.py` runs `--exactly-once` with four partitions.
+Enable exactly-once topic writes and deferred publication on the cluster.
+Supply the writer token through `YDB_ACCESS_TOKEN_CREDENTIALS`.
+
+The producer keeps writing numbered messages while the workload stops and
+resumes the query. Each recovery must deliver the backlog and complete a
+new checkpoint. After the final batch the workload waits for two more
+checkpoints, checks for unfinished publications belonging to the query and
+compares both topics' end offsets with the acknowledged count. This catches
+trailing duplicates while allowing SDK redelivery.
+
 ## READ_FROM under load
 
-`tests/test_read_from.py::TestReadFrom::test_read_from_under_load` runs three
+`tests/test_read_from.py` runs `--read-from` with three
 queries against one four-partition topic. Two use named consumers, one reading
 directly and one through a shared external source. The third reads locally
 without a consumer. The producer keeps writing across all four phases.

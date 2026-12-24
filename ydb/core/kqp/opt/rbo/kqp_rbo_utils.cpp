@@ -301,6 +301,13 @@ const TIndexDescription* FindIndexByImplTable(const TKikimrTableMetadata& mainMe
     return nullptr;
 }
 
+// Match the distance and similarity functions used by the YQL optimizer's VectorTopK pushdown.
+bool IsVectorSearchMetric(const TExprNode::TPtr& node) {
+    return node->IsCallable("Udf") && node->Head().IsAtom({
+        "Knn.CosineDistance", "Knn.CosineSimilarity", "Knn.InnerProductSimilarity",
+        "Knn.ManhattanDistance", "Knn.EuclideanDistance"});
+}
+
 bool CanEvaluateRowReadLimit(const TExpression& limit) {
     // The source evaluates the count independently of the final limit, before any rows are available.
     return limit.Node && limit.GetRawInputIUs().Empty() && IsRepeatable(limit.GetExpressionBody());

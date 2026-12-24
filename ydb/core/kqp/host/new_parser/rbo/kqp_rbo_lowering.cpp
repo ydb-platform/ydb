@@ -614,6 +614,12 @@ private:
         return s;
     }
 
+    bool HasRowTable() const {
+        return std::ranges::any_of(Names.Tables, [](const auto& entry) {
+            return entry.second->Kind == ETableKind::Row;
+        });
+    }
+
     // Lower one AST scalar expression in the supplied SQL column scope.
     // Its precomputed annotation supplies the rewritten lambda and ordered
     // input column IDs; AnnotatedExpression replaces those inputs with IU
@@ -643,6 +649,11 @@ private:
         TNodeSet used;
         VisitExpr(annotated.Lambda->TailPtr(), [&](const TExprNode::TPtr& node) {
             if (node->IsArgument()) { used.insert(node.Get()); }
+            // Native lowering bypasses RewriteSelect. Let it decide whether
+            // these expressions require the YQL optimizer for their sources.
+            if (node->IsCallable("HybridRank") || (NNodes::TCoJsonQueryBase::Match(node.Get()) && HasRowTable())) {
+                Unsupported(range, "hybrid search or row-table JSON functions");
+            }
             return true;
         });
         for (size_t i = 0; i < annotated.Inputs.size(); ++i) {
@@ -1396,6 +1407,14 @@ private:
         return result;
     }
 
+    bool IsVectorSortKey(const TExpression& key) const {
+        // Resolve an ORDER BY alias to its projection before checking the metric.
+        const auto* column = Names.ColumnReferences.FindPtr(&key);
+        const auto* expression = column ? Names.Columns[*column].Expression : &key;
+        const auto* annotated = Annotations.Expressions.FindPtr(expression);
+        return annotated && FindNode(annotated->Lambda, IsVectorSearchMetric);
+    }
+
     // Lower ORDER BY expressions in the supplied scope, which can still contain
     // unprojected inputs retained by Query. Direct column keys reuse their IUs;
     // computed keys get hidden definitions in a map immediately below Sort.
@@ -1403,7 +1422,7 @@ private:
     // mappings remain valid and generated keys are not exposed through them,
     // so return only the new operator, or input.Op for an empty ORDER BY.
     TIntrusivePtr<IOperator> Sort(const TVector<TSortSpecification>& orderBy, TPositionHandle pos,
-        const TOperatorWithColumnMappings& input)
+        const TOperatorWithColumnMappings& input, bool hasLimit)
     {
         auto op = input.Op;
         if (!orderBy.empty()) {
@@ -1413,6 +1432,9 @@ private:
             TMapIUs sortDefinitions;
             TSortIUs keys;
             for (const auto& sort : orderBy) {
+                if (hasLimit && IsVectorSortKey(*sort.Expression) && HasRowTable()) {
+                    Unsupported(sort.Expression->Range, "vector search on row tables");
+                }
                 auto expression = Expression(*sort.Expression, input.ColumnMappings);
                 TInfoUnitId id;
                 if (expression.IsColumnAccess()) { id = *expression.GetRawInputIUs().begin(); }
@@ -1531,7 +1553,7 @@ private:
             });
             result = Distinct(distinctColumns, pos, result);
         }
-        if (orderedResult || query.Limit || query.Offset) { result.Op = Sort(query.OrderBy, pos, result); }
+        if (orderedResult || query.Limit || query.Offset) { result.Op = Sort(query.OrderBy, pos, result, bool(query.Limit)); }
         result.Op = Limit(query, result.Op);
         AssertOutputScope(result.ColumnMappings, outputIds);
         return result;
@@ -1732,7 +1754,7 @@ private:
         }
         // A subquery's order is not an output contract. Retain it only when
         // it determines which rows the same query's LIMIT/OFFSET selects.
-        if (orderedResult || query.Limit || query.Offset) { plan.Op = Sort(select->OrderBy, pos, plan); }
+        if (orderedResult || query.Limit || query.Offset) { plan.Op = Sort(select->OrderBy, pos, plan, bool(query.Limit)); }
         plan.Op = Limit(query, plan.Op);
         plan.ColumnMappings = std::move(outputs);
         AssertOutputScope(plan.ColumnMappings, outputIds);

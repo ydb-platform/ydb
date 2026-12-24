@@ -582,6 +582,9 @@ message TFeatureFlags {
     // TODO(KIKIMR-27292): when all older readers get updated, remove the flag.
     optional bool EnableKqpStageProgramSharing = 444 [default = false];
 
+    // Enable only after the destination meets the EnableCdcHandoff rollout requirements.
+    optional bool EnableCdcReplication = 445 [default = false];
+
     // Enable after all restore targets and rollback versions support directory items.
-    optional bool EnableDirectoryExport = 445 [default = false];
+    optional bool EnableDirectoryExport = 447 [default = false];
 }

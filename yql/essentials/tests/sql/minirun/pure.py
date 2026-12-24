@@ -1,5 +1,7 @@
 import codecs
+import difflib
 import os
+import pprint
 import pytest
 import re
 import yql_utils
@@ -36,6 +38,10 @@ def mode_expander(lst):
     return res
 
 
+def disable_yql_select(config):
+    config.SqlCore.TranslationFlags.append('DisableYqlSelectForTests')
+
+
 def run_test(suite, case, cfg, tmpdir, what, yql_http_file_server):
     config = get_config(suite, case, cfg, data_path = DATA_PATH)
 
@@ -63,13 +69,41 @@ def run_test(suite, case, cfg, tmpdir, what, yql_http_file_server):
     patch_name = get_gateway_cfg_patch(config)
     patch_cfg_file = os.path.join(DATA_PATH, suite, patch_name) if patch_name else None
 
-    (res, tables_res) = run_file('pure', suite, case, cfg, config, yql_http_file_server, MINIRUN_PATH,
-                                 allow_llvm=False, data_path=DATA_PATH,
-                                 langver=langver, fuzz_universal=True, patch_cfg_file=patch_cfg_file, udfs=get_udfs(config))
+    if what == 'AutoYqlSelect':
+        comparison = next((item[1] for item in config if item[0] == 'yql_select_test_mode'), 'default')
+        if comparison == 'skip_comparison':
+            pytest.skip('AutoYqlSelect comparison disabled in .cfg')
+
+    run_args = dict(
+        provider='pure', suite=suite, case=case, cfg=cfg, config=config,
+        yql_http_file_server=yql_http_file_server, yqlrun_binary=MINIRUN_PATH,
+        allow_llvm=False, data_path=DATA_PATH,
+        langver=langver, patch_cfg_file=patch_cfg_file, udfs=get_udfs(config),
+    )
+    res, tables_res = run_file(**run_args, fuzz_universal=True)
 
     to_canonize = []
     assert xfail or os.path.exists(res.results_file)
     assert not tables_res
+
+    if what == 'AutoYqlSelect':
+        control, control_tables = run_file_no_cache(
+            **run_args,
+            fuzz_universal=comparison == 'reverse',
+            is_yql_select=comparison == 'default',
+            cfg_postprocess=disable_yql_select if comparison == 'reverse' else None,
+        )
+        assert not control_tables
+        main_result = normalize_result(stable_result_file(res), False)
+        control_result = normalize_result(stable_result_file(control), False)
+        if main_result != control_result:
+            diff = difflib.unified_diff(
+                pprint.pformat(main_result).splitlines(),
+                pprint.pformat(control_result).splitlines(),
+                fromfile='main', tofile='legacy' if comparison == 'reverse' else 'auto', lineterm='',
+            )
+            pytest.fail('RESULTS_DIFFER for mode {} ({})\n{}'.format(what, comparison, '\n'.join(diff)))
+        return None
 
     if what == 'Peephole':
         canonize_peephole = is_canonize_peephole(config)
@@ -100,11 +134,10 @@ def run_test(suite, case, cfg, tmpdir, what, yql_http_file_server):
     if what == 'Debug':
         to_canonize = [yatest.common.canonical_file(res.opt_file, diff_tool=ASTDIFF_PATH)]
 
-    if what == 'RunOnOpt' or what == 'LLVM' or what == 'Blocks' or what == 'AutoYqlSelect' or what == 'PartialTypeCheck':
+    if what == 'RunOnOpt' or what == 'LLVM' or what == 'Blocks' or what == 'PartialTypeCheck':
         is_on_opt = (what == 'RunOnOpt')
         is_llvm = (what == 'LLVM')
         is_blocks = (what == 'Blocks')
-        is_yql_select = (what == 'AutoYqlSelect')
         is_typecheck = (what == 'PartialTypeCheck')
         files = get_files(suite, config, DATA_PATH)
         http_files = get_http_files(suite, config, DATA_PATH)
@@ -120,7 +153,6 @@ def run_test(suite, case, cfg, tmpdir, what, yql_http_file_server):
                 yql_http_file_server,
                 allow_llvm=is_llvm,
                 force_blocks=is_blocks,
-                is_yql_select=is_yql_select,
             ),
             udfs_dir=yql_binary_path('yql/essentials/tests/common/test_framework/udfs_deps'),
             binary=MINIRUN_PATH,

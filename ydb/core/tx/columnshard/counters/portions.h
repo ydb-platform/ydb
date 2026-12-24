@@ -13,25 +13,14 @@
 
 namespace NKikimr::NOlap {
 class TPortionInfo;
-class TPortionDataAccessor;
 
 class TSimplePortionsGroupInfo {
 private:
-    using TCountByChannel = THashMap<ui16, i64>;
     TPositiveControlInteger BlobBytes;
     TPositiveControlInteger IndexBlobBytes;
     TPositiveControlInteger RawBytes;
     TPositiveControlInteger Count;
     TPositiveControlInteger RecordsCount;
-
-protected:
-    void Add(const TSimplePortionsGroupInfo& item) {
-        BlobBytes.Add(item.BlobBytes);
-        IndexBlobBytes.Add(item.IndexBlobBytes);
-        RawBytes.Add(item.RawBytes);
-        Count.Add(item.Count);
-        RecordsCount.Add(item.RecordsCount);
-    }
 
 public:
     ui64 GetCount() const {
@@ -85,7 +74,20 @@ public:
     }
 
     TSimplePortionsGroupInfo& operator+=(const TSimplePortionsGroupInfo& item) {
-        Add(item);
+        BlobBytes.Add(item.BlobBytes);
+        IndexBlobBytes.Add(item.IndexBlobBytes);
+        RawBytes.Add(item.RawBytes);
+        Count.Add(item.Count);
+        RecordsCount.Add(item.RecordsCount);
+        return *this;
+    }
+
+    TSimplePortionsGroupInfo& operator-=(const TSimplePortionsGroupInfo& item) {
+        BlobBytes.Sub(item.BlobBytes);
+        IndexBlobBytes.Sub(item.IndexBlobBytes);
+        RawBytes.Sub(item.RawBytes);
+        Count.Sub(item.Count);
+        RecordsCount.Sub(item.RecordsCount);
         return *this;
     }
 
@@ -121,6 +123,7 @@ public:
     }
 };
 
+<<<<<<< HEAD
 class TFullPortionsGroupInfo: public TSimplePortionsGroupInfo {
 private:
     using TBase = TSimplePortionsGroupInfo;
@@ -178,6 +181,8 @@ public:
     }
 };
 
+=======
+>>>>>>> 31a78fe7d3e (Implement TRUNCATE TABLE in ColumnShard (#64164))
 class TPortionGroupCounters: public NColumnShard::TCommonCountersOwner {
 private:
     using TBase = NColumnShard::TCommonCountersOwner;

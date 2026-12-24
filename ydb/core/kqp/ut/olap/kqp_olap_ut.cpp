@@ -5721,8 +5721,9 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
         }
     }
 
-    Y_UNIT_TEST(TruncateColumnTableFails) {
+    Y_UNIT_TEST(TruncateColumnTableFailsWhenDisabled) {
         NKikimrConfig::TFeatureFlags featureFlags;
+        featureFlags.SetEnableTruncateColumnTable(false);
         auto settings = TKikimrSettings().SetWithSampleTables(false).SetFeatureFlags(featureFlags);
         TKikimrRunner kikimr(settings);
         auto client = kikimr.GetQueryClient();

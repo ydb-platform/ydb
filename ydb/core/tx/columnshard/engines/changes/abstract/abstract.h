@@ -378,6 +378,10 @@ public:
         return StateGuard.GetStage() == NChanges::EStage::Aborted;
     }
 
+    virtual bool ShouldCancel(const TColumnEngineForLogs& /*engine*/) const {
+        return false;
+    }
+
     void StartEmergency();
     void AbortEmergency(const TString& reason);
 

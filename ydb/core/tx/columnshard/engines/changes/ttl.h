@@ -115,7 +115,10 @@ public:
     }
 
     void AddPortionToEvict(const TPortionInfo::TConstPtr& info, TPortionEvictionFeatures&& features) {
+<<<<<<< HEAD
         AFL_VERIFY(!info->HasRemoveSnapshot());
+=======
+>>>>>>> 31a78fe7d3e (Implement TRUNCATE TABLE in ColumnShard (#64164))
         PortionsToEvict.emplace_back(info, std::move(features));
         PortionsToAccess.emplace_back(info);
     }

@@ -1,6 +1,5 @@
 #include "portions.h"
 
-#include <ydb/core/tx/columnshard/engines/portions/data_accessor.h>
 #include <ydb/core/tx/columnshard/engines/portions/portion_info.h>
 
 namespace NKikimr::NColumnShard {
@@ -41,6 +40,7 @@ void TSimplePortionsGroupInfo::AddPortion(const TPortionInfo& p) {
     RecordsCount.Add(p.GetRecordsCount());
 }
 
+<<<<<<< HEAD
 void TFullPortionsGroupInfo::AddPortion(const TPortionDataAccessor& p) {
     TBase::AddPortion(p.GetPortionInfo());
     Blobs.Add(p.GetBlobIdsCount());
@@ -63,4 +63,6 @@ void TFullPortionsGroupInfo::RemovePortion(const TPortionDataAccessor& p) {
     }
 }
 
+=======
+>>>>>>> 31a78fe7d3e (Implement TRUNCATE TABLE in ColumnShard (#64164))
 }   // namespace NKikimr::NOlap

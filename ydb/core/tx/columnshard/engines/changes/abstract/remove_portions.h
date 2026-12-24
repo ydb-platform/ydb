@@ -40,7 +40,10 @@ public:
     }
 
     bool AddPortion(const TPortionInfo::TConstPtr& info) {
+<<<<<<< HEAD
         AFL_VERIFY(!info->HasRemoveSnapshot());
+=======
+>>>>>>> 31a78fe7d3e (Implement TRUNCATE TABLE in ColumnShard (#64164))
         return Portions.emplace(info->GetAddress(), info).second;
     }
 };

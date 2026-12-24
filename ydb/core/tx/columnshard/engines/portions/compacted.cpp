@@ -8,9 +8,13 @@ namespace NKikimr::NOlap {
 
 void TCompactedPortionInfo::DoSaveMetaToDatabase(const std::vector<TUnifiedBlobId>& blobIds, NIceDb::TNiceDb& db) const {
     auto metaProto = GetMeta().SerializeToProto(blobIds, NPortion::EProduced::SPLIT_COMPACTED);
+<<<<<<< HEAD
     AFL_VERIFY(GetAppeared().Valid());
+=======
+    YDB_LOG_VERIFY(GetAppearanceSnapshotVerified().Valid());
+>>>>>>> 31a78fe7d3e (Implement TRUNCATE TABLE in ColumnShard (#64164))
     auto* compactedProto = metaProto.MutableCompactedPortion();
-    GetAppeared().SerializeToProto(*compactedProto->MutableAppearanceSnapshot());
+    GetAppearanceSnapshotVerified().SerializeToProto(*compactedProto->MutableAppearanceSnapshot());
     using IndexPortions = NColumnShard::Schema::IndexPortions;
     const auto removeSnapshot = GetRemoveSnapshotOptional();
     db.Table<IndexPortions>()

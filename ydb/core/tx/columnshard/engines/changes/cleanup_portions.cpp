@@ -11,6 +11,9 @@
 namespace NKikimr::NOlap {
 
 void TCleanupPortionsColumnEngineChanges::DoDebugString(TStringOutput& out) const {
+    if (!TruncateMarkersToDrop.empty()) {
+        out << "drop " << TruncateMarkersToDrop.size() << " truncate markers;";
+    }
     if (ui32 dropped = PortionsToDrop.size()) {
         out << "drop " << dropped << " portions";
         for (auto& portionInfo : PortionsToDrop) {
@@ -20,15 +23,21 @@ void TCleanupPortionsColumnEngineChanges::DoDebugString(TStringOutput& out) cons
 }
 
 void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(NColumnShard::TColumnShard* self, TWriteIndexContext& context) {
+<<<<<<< HEAD
     AFL_VERIFY(FetchedDataAccessors);
     PortionsToRemove.ApplyOnExecute(self, context, *FetchedDataAccessors);
 
     THashSet<TInternalPathId> pathIds;
     if (!self) {
+=======
+    if (!PortionsToAccess.empty()) {
+        YDB_LOG_ENSURE(FetchedDataAccessors);
+        PortionsToRemove.ApplyOnExecute(self, context, *FetchedDataAccessors);
+    }
+    if (!self || (PortionsToDrop.empty() && TruncateMarkersToDrop.empty())) {
+>>>>>>> 31a78fe7d3e (Implement TRUNCATE TABLE in ColumnShard (#64164))
         return;
     }
-    THashSet<ui64> usedPortionIds = PortionsToRemove.GetPortionIds();
-    auto schemaPtr = context.EngineLogs.GetVersionedIndex().GetLastSchema();
 
     THashMap<TString, THashSet<TUnifiedBlobId>> blobIdsByStorage;
 
@@ -36,7 +45,6 @@ void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(NColumnShard::TC
         const auto& accessor = FetchedDataAccessors->GetPortionAccessorVerified(p->GetPortionId());
         context.EngineLogs.MutableGranuleVerified(p->GetPathId()).ErasePortionOnExecute(context.DBWrapper, accessor);
         accessor.FillBlobIdsByStorage(blobIdsByStorage, context.EngineLogs.GetVersionedIndex());
-        pathIds.emplace(p->GetPathId());
     }
     for (auto&& i : blobIdsByStorage) {
         auto action = BlobsAction.GetRemoving(i.first);
@@ -45,9 +53,13 @@ void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(NColumnShard::TC
         }
     }
 
-    if (PortionsToDrop.size() && self->LastCleanupSnapshot < MinSnapshotForNewReads) {
+    NIceDb::TNiceDb db(*context.DB);
+    for (const auto& [pathId, snapshot] : TruncateMarkersToDrop) {
+        NColumnShard::Schema::EraseTableTruncateMarker(db, pathId, snapshot);
+        context.EngineLogs.MutableGranuleVerified(pathId).EraseTruncate(snapshot);
+    }
+    if (self->LastCleanupSnapshot < MinSnapshotForNewReads) {
         self->LastCleanupSnapshot = MinSnapshotForNewReads;
-        NIceDb::TNiceDb db(*context.DB);
         NColumnShard::Schema::SaveSpecialValue(
             db, NColumnShard::Schema::EValueIds::LastCleanupSnapshotStep, self->LastCleanupSnapshot.GetPlanStep());
         NColumnShard::Schema::SaveSpecialValue(
@@ -56,7 +68,9 @@ void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(NColumnShard::TC
 }
 
 void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnComplete(NColumnShard::TColumnShard* self, TWriteIndexCompleteContext& context) {
-    PortionsToRemove.ApplyOnComplete(self, context, *FetchedDataAccessors);
+    if (PortionsToRemove.HasPortions()) {
+        PortionsToRemove.ApplyOnComplete(self, context, *FetchedDataAccessors);
+    }
     for (auto& portionInfo : PortionsToDrop) {
         if (!context.EngineLogs.ErasePortion(*portionInfo)) {
             YDB_LOG_WARN("",
@@ -77,6 +91,12 @@ void TCleanupPortionsColumnEngineChanges::DoStart(NColumnShard::TColumnShard& se
 }
 
 void TCleanupPortionsColumnEngineChanges::DoOnFinish(NColumnShard::TColumnShard& self, TChangesFinishContext& /*context*/) {
+    if (IsAborted()) {
+        auto& engine = self.MutableIndexAs<TColumnEngineForLogs>();
+        for (const auto& portion : PortionsToDrop) {
+            engine.AddCleanupPortion(portion);
+        }
+    }
     self.BackgroundController.FinishCleanupPortions();
 }
 

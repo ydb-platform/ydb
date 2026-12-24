@@ -192,6 +192,45 @@ public:
 
 }   // namespace
 
+Y_UNIT_TEST_SUITE(TActualizationTruncate) {
+    bool ShouldCancelEviction(const std::optional<TSnapshot>& secondTableTruncate) {
+        TTestBasicRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto tabletActor = runtime.AllocateEdgeActor();
+        return runtime.RunCall([&] {
+            const auto cache = std::make_shared<TSchemaObjectsCache>();
+            const auto storages = TTestStoragesManager::GetInstance();
+            TColumnEngineForLogs engine(1, cache, std::make_shared<NDataAccessorControl::TActorAccessorsManager>(tabletActor), storages,
+                TSnapshot(1, 1), MakeTestIndexInfo(cache, 1, false), std::make_shared<NColumnShard::TShardDataStats>(storages, 1));
+            const auto secondPathId = TInternalPathId::FromRawValue(2);
+            engine.RegisterTable(TestPathId);
+            engine.RegisterTable(secondPathId);
+
+            TTestEnv env;
+            TTTLColumnEngineChanges task(env.MakeAddress(Tier2), TSaverContext(storages));
+            task.AddPortionToEvict(NTest::MakeTestWrittenPortion(TestPathId, 1, 10, TSnapshot(10, 1)), env.MakeEvictionFeatures(Tier2));
+            task.AddPortionToEvict(
+                NTest::MakeTestCompactedPortion(secondPathId, 2, 1, 10, 10, TSnapshot(10, 3), std::nullopt), env.MakeEvictionFeatures(Tier2));
+            if (secondTableTruncate) {
+                engine.MutableGranuleVerified(secondPathId).AddTruncate(*secondTableTruncate);
+            }
+            return task.ShouldCancel(engine);
+        });
+    }
+
+    Y_UNIT_TEST(NoTruncateAllowsEviction) {
+        UNIT_ASSERT(!ShouldCancelEviction(std::nullopt));
+    }
+
+    Y_UNIT_TEST(OlderInputFromAnotherTableDoesNotCancelEviction) {
+        UNIT_ASSERT(!ShouldCancelEviction(TSnapshot(10, 2)));
+    }
+
+    Y_UNIT_TEST(InputAtTruncateCancelsWholeEviction) {
+        UNIT_ASSERT(ShouldCancelEviction(TSnapshot(10, 3)));
+    }
+}
+
 Y_UNIT_TEST_SUITE(TTieringProcessContextTests) {
     Y_UNIT_TEST(FirstTaskIsBuiltForFreeAddress) {
         TTestEnv env;
@@ -202,6 +241,50 @@ Y_UNIT_TEST_SUITE(TTieringProcessContextTests) {
         UNIT_ASSERT_VALUES_EQUAL(context.GetTasks().begin()->first, env.MakeAddress(Tier2));
     }
 
+<<<<<<< HEAD
+=======
+    Y_UNIT_TEST(EvictionCanRecordAnInputRemovedAfterSelection) {
+        TTestEnv env;
+        auto portion = env.MakePortion(TDuration::Zero());
+        auto context = env.MakeProcessContext();
+        UNIT_ASSERT_EQUAL(
+            context.AddPortion(portion, env.MakeEvictionFeatures(Tier2), TDuration::Zero()), TTieringProcessContext::EAddPortionResult::SUCCESS);
+        const auto& task = context.GetTasks().begin()->second.front().GetTask();
+
+        portion->SetRemoveSnapshot(TSnapshot(2, 1));
+        task->AddPortionToRemove(portion, /*addIntoDataAccessRequest=*/false);
+        UNIT_ASSERT(task->GetPortionsToRemove().GetPortions().contains(portion->GetAddress()));
+    }
+
+    Y_UNIT_TEST(RWProgressCountsDataLocksOnly) {
+        TTestEnv env;
+        const auto skipped = env.GetCounters().GetDeriviative("Actualization/Skip/RWProgress/Count");
+        const auto before = skipped->Val();
+        auto portion = env.MakePortion(TDuration::Zero());
+        auto guard = env.GetDataLocksManager()->RegisterLock(std::make_shared<NDataLocks::TListPortionsLock>(
+            "test_compaction", std::vector<std::shared_ptr<TPortionInfo>>{ portion }, NDataLocks::ELockCategory::Compaction));
+
+        auto context = env.MakeProcessContext();
+        UNIT_ASSERT_EQUAL(context.AddPortion(portion, env.MakeEvictionFeatures(Tier2), TDuration::Zero()),
+            TTieringProcessContext::EAddPortionResult::PORTION_LOCKED);
+        UNIT_ASSERT_VALUES_EQUAL(skipped->Val(), before + 1);
+        UNIT_ASSERT(context.GetTasks().empty());
+
+        // Reconsidering a portion in the same pass does not encounter the lock again.
+        UNIT_ASSERT_EQUAL(context.AddPortion(portion, env.MakeEvictionFeatures(Tier2), TDuration::Zero()),
+            TTieringProcessContext::EAddPortionResult::PORTION_LOCKED);
+        UNIT_ASSERT_VALUES_EQUAL(skipped->Val(), before + 1);
+        UNIT_ASSERT(context.GetTasks().empty());
+
+        guard->Release(*env.GetDataLocksManager());
+        auto nextContext = env.MakeProcessContext();
+        UNIT_ASSERT_EQUAL(nextContext.AddPortion(portion, env.MakeEvictionFeatures(Tier2), TDuration::Zero()),
+            TTieringProcessContext::EAddPortionResult::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(nextContext.GetTasks().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(skipped->Val(), before + 1);
+    }
+
+>>>>>>> 31a78fe7d3e (Implement TRUNCATE TABLE in ColumnShard (#64164))
     Y_UNIT_TEST(FirstTaskIsNotBuiltForAddressAtLimit) {
         TTestEnv env;
         // tier2 already holds the single task its address is allowed to have in progress

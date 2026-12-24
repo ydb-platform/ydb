@@ -189,8 +189,13 @@ TTxController::TProposeResult TSchemaTransactionOperator::DoStartProposeOnExecut
             break;
         }
         case NKikimrTxColumnShard::TSchemaTxBody::kTruncateTable: {
-            const auto schemeShardLocalPathId = TSchemeShardLocalPathId::FromProto(SchemaTxBody.GetTruncateTable());
-            owner.TablesManager.TruncateTablePropose(schemeShardLocalPathId);
+            const auto pathId = owner.TablesManager.ResolveInternalPathId(*targetPathId, false);
+            if (!pathId || !owner.TablesManager.HasTable(*pathId)) {
+                return TProposeResult(NKikimrTxColumnShard::SCHEMA_ERROR, "No such table");
+            }
+            if (owner.TablesManager.GetTable(*pathId).IsReadOnly(*targetPathId)) {
+                return TProposeResult(NKikimrTxColumnShard::SCHEMA_ERROR, "Cannot truncate a read-only table");
+            }
             break;
         }
         case NKikimrTxColumnShard::TSchemaTxBody::TXBODY_NOT_SET:
@@ -293,6 +298,7 @@ void TSchemaTransactionOperator::DoOnTabletInit(TColumnShard& owner) {
         case NKikimrTxColumnShard::TSchemaTxBody::kAlterTable:
         case NKikimrTxColumnShard::TSchemaTxBody::kAlterStore:
         case NKikimrTxColumnShard::TSchemaTxBody::kDropTable:
+        case NKikimrTxColumnShard::TSchemaTxBody::kTruncateTable:
             break;
         case NKikimrTxColumnShard::TSchemaTxBody::kMoveTable: {
             const auto srcSchemeShardLocalPathId = TSchemeShardLocalPathId::FromRawValue(SchemaTxBody.GetMoveTable().GetSrcPathId());
@@ -314,11 +320,6 @@ void TSchemaTransactionOperator::DoOnTabletInit(TColumnShard& owner) {
             }
             owner.TablesManager.CopyTablePropose(srcSchemeShardLocalPathId);
         } break;
-        case NKikimrTxColumnShard::TSchemaTxBody::kTruncateTable: {
-            const auto schemeShardLocalPathId = TSchemeShardLocalPathId::FromProto(SchemaTxBody.GetTruncateTable());
-            owner.TablesManager.TruncateTablePropose(schemeShardLocalPathId);
-            break;
-        }
         case NKikimrTxColumnShard::TSchemaTxBody::TXBODY_NOT_SET:
             break;
     }

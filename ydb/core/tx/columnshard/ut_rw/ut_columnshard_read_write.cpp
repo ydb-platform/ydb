@@ -41,6 +41,8 @@
 #include <util/string/join.h>
 #include <util/string/printf.h>
 
+#include <algorithm>
+
 namespace NKikimr {
 
 using namespace NColumnShard;
@@ -4574,6 +4576,44 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
 
     Y_UNIT_TEST(CleanupSnapshotPersistenceAfterReboot) {
         TestCleanupSnapshotPersistenceAfterReboot();
+    }
+
+    Y_UNIT_TEST(CleanupRetriesAbortedBatch) {
+        TForcedCompactionTest t("tiling++");
+        t.Runtime.GetAppData().FeatureFlags.SetEnableSnapshotsLocking(false);
+        t.Controller->SetOverrideMaxReadStaleness(TDuration::Zero());
+        t.DisableBackground(TForcedCompactionTest::EBackground::Cleanup);
+        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.WriteBatch({ 0, 10 });
+        t.WriteBatch({ 0, 10 });
+        t.EnableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.SendCompact(1, false);
+        UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
+        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
+
+        const auto* shard = t.Controller->GetTheOnlyShard();
+        const auto& granule = *shard->GetIndexAs<NOlap::TColumnEngineForLogs>().GetTables().begin()->second;
+        TBlockEvents<TEvPrivate::TEvWriteIndex> cleanup(t.Runtime, [](const auto& ev) {
+            return dynamic_cast<const NOlap::TCleanupPortionsColumnEngineChanges*>(ev->Get()->IndexChanges.get());
+        });
+        t.EnableBackground(TForcedCompactionTest::EBackground::Cleanup);
+        AdvanceMediatorTime(t.Runtime, t.Sender, shard->GetSnapshotOrdering().GetMaxObservedStep() + 1);
+        Wakeup(t.Runtime, t.Sender, TTestTxConfig::TxTablet0);
+        t.Runtime.WaitFor("cleanup batch", [&] {
+            return !cleanup.empty();
+        }, TDuration::Seconds(10));
+
+        auto* event = cleanup.front()->Get();
+        const auto batch = std::static_pointer_cast<NOlap::TCleanupPortionsColumnEngineChanges>(event->IndexChanges);
+        UNIT_ASSERT(!batch->GetPortionsToDrop().empty());
+        event->SetPutStatus(NKikimrProto::ERROR);
+        cleanup.Stop().Unblock();
+        t.Runtime.WaitFor("retried cleanup to erase the aborted batch", [&] {
+            return std::ranges::all_of(batch->GetPortionsToDrop(), [&](const auto& portion) {
+                return !granule.GetPortionOptional(portion->GetPortionId());
+            });
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT(batch->IsAborted());
     }
 
     // YDBBUGS-1375: cleanup has erased LocalDB metadata, but the portion is still in the granule.

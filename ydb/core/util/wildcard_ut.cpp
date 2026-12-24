@@ -20,6 +20,8 @@ Y_UNIT_TEST_SUITE(TWildcardTest) {
     }
 
     Y_UNIT_TEST(TestLegacyBehavior) {
+        UNIT_ASSERT(IsMatchesWildcard("service.host.net.other.net", "*.host.net", false));
+        UNIT_ASSERT(!IsMatchesWildcard("service.host.net", "*.other.net", false));
         UNIT_ASSERT(IsMatchesWildcard("service.host.net.other.net", "*.host.net"));
         UNIT_ASSERT(IsMatchesWildcard("service.host.net.other.net", "service.host.net"));
         UNIT_ASSERT(IsMatchesWildcard("service.host.net", "**.other.net"));

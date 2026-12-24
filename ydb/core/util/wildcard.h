@@ -4,22 +4,14 @@
 
 namespace NKikimr {
 
-// By default, preserve legacy matching. fullMatch requires the entire source to match.
-inline bool IsMatchesWildcard(TStringBuf source, TStringBuf wildcard, bool fullMatch = false) {
+inline bool IsMatchesWildcard(TStringBuf source, TStringBuf wildcard) {
     size_t srcPos = 0;
     size_t wldPos = 0;
     size_t srcSize = source.size();
     size_t wldSize = wildcard.size();
-    size_t starPatternPos = TStringBuf::npos;
-    size_t starSourcePos = 0;
-    while (wldPos < wldSize || (fullMatch && srcPos < srcSize)) {
-        if (wldPos < wldSize && wildcard[wldPos] == '*') {
+    while(wldPos < wldSize) {
+        if (wildcard[wldPos] == '*') {
             ++wldPos;
-            if (fullMatch) {
-                starPatternPos = wldPos;
-                starSourcePos = srcPos;
-                continue;
-            }
             size_t partPos = wldPos;
             while (wldPos < wldSize && wildcard[wldPos] != '*' && wildcard[wldPos] != '?') {
                 ++wldPos;
@@ -35,13 +27,32 @@ inline bool IsMatchesWildcard(TStringBuf source, TStringBuf wildcard, bool fullM
             srcPos = partFound + part.size();
             continue;
         }
-        if (srcPos < srcSize && wldPos < wldSize
-            && (wildcard[wldPos] == '?' || source[srcPos] == wildcard[wldPos]))
-        {
+        if (srcPos < srcSize && (wildcard[wldPos] == '?' || source[srcPos] == wildcard[wldPos])) {
             ++srcPos;
             ++wldPos;
             continue;
-        } else if (fullMatch && starPatternPos != TStringBuf::npos && starSourcePos < srcSize) {
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool IsMatchesWildcardFull(TStringBuf source, TStringBuf wildcard) {
+    size_t srcPos = 0;
+    size_t wldPos = 0;
+    size_t starPatternPos = TStringBuf::npos;
+    size_t starSourcePos = 0;
+    while (srcPos < source.size()) {
+        if (wldPos < wildcard.size() && wildcard[wldPos] == '*') {
+            starPatternPos = ++wldPos;
+            starSourcePos = srcPos;
+        } else if (wldPos < wildcard.size()
+            && (wildcard[wldPos] == '?' || wildcard[wldPos] == source[srcPos]))
+        {
+            ++srcPos;
+            ++wldPos;
+        } else if (starPatternPos != TStringBuf::npos) {
             // Retry after the last '*' with one more source character consumed by it.
             wldPos = starPatternPos;
             srcPos = ++starSourcePos;
@@ -49,7 +60,17 @@ inline bool IsMatchesWildcard(TStringBuf source, TStringBuf wildcard, bool fullM
             return false;
         }
     }
-    return true;
+    while (wldPos < wildcard.size() && wildcard[wldPos] == '*') {
+        ++wldPos;
+    }
+    return wldPos == wildcard.size();
+}
+
+inline bool IsMatchesWildcard(TStringBuf source, TStringBuf wildcard, bool fullMatch) {
+    if (fullMatch) {
+        return IsMatchesWildcardFull(source, wildcard);
+    }
+    return IsMatchesWildcard(source, wildcard);
 }
 
 inline bool IsMatchesWildcards(TStringBuf source, TStringBuf wildcards) {

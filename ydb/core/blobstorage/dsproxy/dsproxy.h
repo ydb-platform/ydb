@@ -303,6 +303,9 @@ public:
         bool& setErrorAndPostpone, bool& setRaceToError);
     bool ProcessEvent(TAutoPtr<IEventHandle>& ev, bool suppressCommonErrors = false);
 
+    // The queue echoes the event cookie independently of Record.Cookie used for root cause tracking.
+    static constexpr ui64 AcceleratedRequestCookie = 1;
+
     void SendToQueue(std::unique_ptr<IEventBase> event, ui64 cookie, bool timeStatsEnabled = false,
         const TReplicationQueues* replicationQueues = nullptr);
 

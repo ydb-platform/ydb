@@ -165,7 +165,9 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
                     accelerate
                 );
             }
-            std::visit([&](auto& ev) { SendToQueue(std::move(ev), 0, TimeStatsEnabled); }, ev);
+            std::visit([&](auto& ev) {
+                SendToQueue(std::move(ev), accelerate ? AcceleratedRequestCookie : 0, TimeStatsEnabled);
+            }, ev);
             ++RequestsSent;
             if (AccelerateRequestsSent == 0) {
                 RequestsPendingBeforeAcceleration++;
@@ -312,7 +314,11 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
                 GetVDiskTimeMs(record.GetTimestamps()),
                 GetTotalTimeMs(record.GetTimestamps()) - GetVDiskTimeMs(record.GetTimestamps()),
                 NKikimrBlobStorage::EPutHandleClass_Name(PutImpl.GetPutHandleClass()),
-                NKikimrProto::EReplyStatus_Name(status));
+                NKikimrProto::EReplyStatus_Name(status),
+                record.GetMsgQoS().GetExecTimeStats().GetInSenderQueue() / 1000.0,
+                record.GetMsgQoS().GetExecTimeStats().GetInQueue() / 1000.0,
+                record.GetMsgQoS().GetExecTimeStats().GetExecution() / 1000.0,
+                ev->Cookie == AcceleratedRequestCookie);
         if (RootCauseTrack.IsOn) {
             RootCauseTrack.OnReply(record.GetCookie(),
                 GetTotalTimeMs(record.GetTimestamps()) - GetVDiskTimeMs(record.GetTimestamps()),
@@ -395,7 +401,11 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
                         GetVDiskTimeMs(record.GetTimestamps()),
                         GetTotalTimeMs(record.GetTimestamps()) - GetVDiskTimeMs(record.GetTimestamps()),
                         NKikimrBlobStorage::EPutHandleClass_Name(PutImpl.GetPutHandleClass()),
-                        NKikimrProto::EReplyStatus_Name(itemStatus));
+                        NKikimrProto::EReplyStatus_Name(itemStatus),
+                        record.GetMsgQoS().GetExecTimeStats().GetInSenderQueue() / 1000.0,
+                        record.GetMsgQoS().GetExecTimeStats().GetInQueue() / 1000.0,
+                        record.GetMsgQoS().GetExecTimeStats().GetExecution() / 1000.0,
+                        ev->Cookie == AcceleratedRequestCookie);
             }
         }
 

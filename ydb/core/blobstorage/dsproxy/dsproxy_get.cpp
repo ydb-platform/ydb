@@ -199,7 +199,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         GetImpl.AccelerateGet(LogCtx, GetUnresponsiveDisksMask(), vGets, vPuts);
         *Mon->NodeMon->AccelerateEvVPutCount += vPuts.size();
         *Mon->NodeMon->AccelerateEvVGetCount += vGets.size();
-        SendVGetsAndVPuts(vGets, vPuts);
+        SendVGetsAndVPuts(vGets, vPuts, /*accelerated=*/ true);
         TryScheduleGetAcceleration();
     }
 
@@ -215,12 +215,12 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         GetImpl.AcceleratePut(LogCtx, GetUnresponsiveDisksMask(), vGets, vPuts);
         *Mon->NodeMon->AccelerateEvVPutCount += vPuts.size();
         *Mon->NodeMon->AccelerateEvVGetCount += vGets.size();
-        SendVGetsAndVPuts(vGets, vPuts);
+        SendVGetsAndVPuts(vGets, vPuts, /*accelerated=*/ true);
         TrySchedulePutAcceleration();
     }
 
     void SendVGetsAndVPuts(TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &vGets,
-            TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> &vPuts) {
+            TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> &vPuts, bool accelerated = false) {
         ReportBytes(GetImpl.GrabBytesToReport());
         RequestsSent += vGets.size() + vPuts.size();
         for (const auto& vPut : vPuts) {
@@ -272,15 +272,14 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
                 Info->GetFailDomainOrderNumber(vDiskId),
                 1,
                 vPuts[i]->GetBufferBytes(),
-                true
+                accelerated
             );
         }
+        const ui64 cookie = accelerated ? AcceleratedRequestCookie : 0;
         for (auto& ev : vGets) {
-            const ui64 cookie = ev->Record.GetCookie();
             SendToQueue(std::move(ev), cookie, false, GetImpl.ReplicationQueues.get());
         }
         for (auto& ev : vPuts) {
-            const ui64 cookie = ev->Record.GetCookie();
             SendToQueue(std::move(ev), cookie);
         }
         GetImpl.History.AddAllWaiting();
@@ -341,7 +340,11 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
                 GetVDiskTimeMs(record.GetTimestamps()),
                 GetTotalTimeMs(record.GetTimestamps()) - GetVDiskTimeMs(record.GetTimestamps()),
                 NKikimrBlobStorage::EGetHandleClass_Name(GetImpl.GetHandleClass()),
-                NKikimrProto::EReplyStatus_Name(record.GetStatus()));
+                NKikimrProto::EReplyStatus_Name(record.GetStatus()),
+                record.GetMsgQoS().GetExecTimeStats().GetInSenderQueue() / 1000.0,
+                record.GetMsgQoS().GetExecTimeStats().GetInQueue() / 1000.0,
+                record.GetMsgQoS().GetExecTimeStats().GetExecution() / 1000.0,
+                ev->Cookie == AcceleratedRequestCookie);
         if (RootCauseTrack.IsOn && record.HasCookie()) {
             RootCauseTrack.OnReply(record.GetCookie(),
                     GetTotalTimeMs(record.GetTimestamps()) - GetVDiskTimeMs(record.GetTimestamps()),
@@ -432,7 +435,11 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
                 GetVDiskTimeMs(record.GetTimestamps()),
                 GetTotalTimeMs(record.GetTimestamps()) - GetVDiskTimeMs(record.GetTimestamps()),
                 NKikimrBlobStorage::EPutHandleClass_Name(GetImpl.GetPutHandleClass()),
-                NKikimrProto::EReplyStatus_Name(status));
+                NKikimrProto::EReplyStatus_Name(status),
+                record.GetMsgQoS().GetExecTimeStats().GetInSenderQueue() / 1000.0,
+                record.GetMsgQoS().GetExecTimeStats().GetInQueue() / 1000.0,
+                record.GetMsgQoS().GetExecTimeStats().GetExecution() / 1000.0,
+                ev->Cookie == AcceleratedRequestCookie);
 
         if (RootCauseTrack.IsOn && record.HasCookie()) {
             RootCauseTrack.OnReply(record.GetCookie(),

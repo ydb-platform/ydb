@@ -886,6 +886,10 @@ Y_UNIT_TEST(TestGivenBlock42GroupGenerationGreaterThanVDiskGenerations) {
 }
 
 Y_UNIT_TEST(TestGivenMirror3DCGetWithFirstSlowDisk) {
+    NLWTrace::TManager manager(*Singleton<NLWTrace::TProbeRegistry>(), true);
+    NLWTrace::TTraceRequest trace;
+    trace.SetIsTraced(true);
+
     TBlobStorageGroupType type = {TErasureType::ErasureMirror3dc};
     TTestBasicRuntime runtime(1, false);
     Setup(runtime, type);
@@ -895,11 +899,53 @@ Y_UNIT_TEST(TestGivenMirror3DCGetWithFirstSlowDisk) {
     TTestState testState(runtime, DSProxyEnv.Info);
 
     TEvBlobStorage::TEvGet::TPtr ev = testState.CreateGetRequest({blobId}, false);
+    manager.HandleTraceRequest(trace, ev->Get()->Orbit);
     TActorId getActorId = runtime.Register(DSProxyEnv.CreateGetRequestActor(ev, NKikimrBlobStorage::TabletLog).release());
     runtime.EnableScheduleForActor(getActorId);
 
-    testState.GrabEventPtr<TEvBlobStorage::TEvVGet>();
-    TEvBlobStorage::TEvVGet::TPtr vget = testState.GrabEventPtr<TEvBlobStorage::TEvVGet>();
+    auto original = testState.GrabEventPtr<TEvBlobStorage::TEvVGet>();
+    auto acceleratedGet = testState.GrabEventPtr<TEvBlobStorage::TEvVGet>();
+
+    // The original request replies after acceleration, without execution stats.
+    auto miss = testState.CreateEventResultPtr(original);
+    testState.GetGroupMock().OnVGet(*original->Get(), *miss->Get());
+    runtime.Send(miss.Release());
+
+    auto hit = testState.CreateEventResultPtr(acceleratedGet);
+    const auto& request = acceleratedGet->Get()->Record;
+    const auto partId = LogoBlobIDFromLogoBlobID(request.GetExtremeQueries(0).GetId());
+    hit->Get()->AddResult(NKikimrProto::OK, partId, 0, TRope(TString(blobId.BlobSize(), 'x')));
+    hit->Get()->Record.SetCookie(request.GetCookie());
+    auto* stats = hit->Get()->Record.MutableMsgQoS()->MutableExecTimeStats();
+    stats->SetInSenderQueue(125);
+    stats->SetInQueue(1500);
+    stats->SetExecution(2750);
+    runtime.Send(hit.Release());
+
+    auto result = testState.GrabEventPtr<TEvBlobStorage::TEvGetResult>();
+    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
+    UNIT_ASSERT_VALUES_EQUAL(result->Get()->ResponseSz, 1);
+    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Responses[0].Status, NKikimrProto::OK);
+
+    NLWTrace::TTraceResponse response;
+    result->Get()->Orbit.Serialize(0, *response.MutableTrace());
+    TVector<const NLWTrace::TTraceEvent*> durations;
+    for (const auto& event : response.GetTrace().GetEvents()) {
+        if (event.GetName() == "DSProxyVDiskRequestDuration") {
+            durations.push_back(&event);
+        }
+    }
+    UNIT_ASSERT_VALUES_EQUAL(durations.size(), 2);
+    auto checkDuration = [](const NLWTrace::TTraceEvent& event, double inSenderQueueMs, double inVDiskQueueMs,
+            double executionMs, bool accelerated) {
+        UNIT_ASSERT_VALUES_EQUAL(event.ParamsSize(), 16);
+        UNIT_ASSERT_VALUES_EQUAL(event.GetParams(12).GetDoubleValue(), inSenderQueueMs);
+        UNIT_ASSERT_VALUES_EQUAL(event.GetParams(13).GetDoubleValue(), inVDiskQueueMs);
+        UNIT_ASSERT_VALUES_EQUAL(event.GetParams(14).GetDoubleValue(), executionMs);
+        UNIT_ASSERT_VALUES_EQUAL(event.GetParams(15).GetUintValue(), accelerated);
+    };
+    checkDuration(*durations[0], 0.0, 0.0, 0.0, false);
+    checkDuration(*durations[1], 0.125, 1.5, 2.75, true);
 }
 
 Y_UNIT_TEST(TestGivenBlock42GetThenVGetResponseParts2523Nodata4ThenGetOk) {

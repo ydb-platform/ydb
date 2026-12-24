@@ -83,8 +83,9 @@ struct TUdfModuleInfo {
 
 template <bool UseLLVM, bool EnableSpilling = false>
 struct TSetup {
-    explicit TSetup(TComputationNodeFactory nodeFactory = GetTestFactory(), TVector<TUdfModuleInfo>&& modules = {})
-        : Alloc(__LOCATION__)
+    explicit TSetup(TComputationNodeFactory nodeFactory = GetTestFactory(), TVector<TUdfModuleInfo>&& modules = {},
+                    bool supportsSizedAllocators = false)
+        : Alloc(__LOCATION__, TAlignedPagePoolCounters(), supportsSizedAllocators)
         , StatsRegistry(CreateDefaultStatsRegistry())
         , RuntimeSettings(NYql::MakeRuntimeSettingsMutable())
     {

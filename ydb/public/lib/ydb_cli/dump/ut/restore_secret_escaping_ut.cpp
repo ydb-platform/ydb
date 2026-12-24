@@ -64,8 +64,7 @@ Y_UNIT_TEST_SUITE(RestoreSecretEscaping) {
         TTempDir dump;
         const auto path = TFsPath(dump.Name()).Child("source");
         path.MkDirs();
-        TFileOutput(path.Child(NFiles::CreateExternalDataSource().FileName)).Write(R"sql(-- ydb dump settings: yql-v1
--- database: "/Root"
+        TFileOutput(path.Child(NFiles::CreateExternalDataSource().FileName)).Write(R"sql(-- database: "/Root"
 CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `source`
 WITH (
   SOURCE_TYPE = 'PostgreSQL',

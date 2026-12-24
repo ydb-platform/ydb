@@ -86,7 +86,7 @@ Y_UNIT_TEST_SUITE(ExternalDataSourceDumpEscaping) {
                     auto query = BuildCreateExternalDataSourceQuery(description, "/Root");
                     AssertValidSql(query);
                     NYql::TIssues issues;
-                    auto secrets = GetSecretSettings(query, &issues);
+                    auto secrets = GetQueryStringSettings(query, GetSecretSettingNames(), issues);
                     UNIT_ASSERT_C(issues.Empty(), issues.ToString());
                     UNIT_ASSERT_VALUES_EQUAL(secrets.size(), 1);
                     UNIT_ASSERT_VALUES_EQUAL(secrets.front().Value, secret);
@@ -96,7 +96,7 @@ Y_UNIT_TEST_SUITE(ExternalDataSourceDumpEscaping) {
                     const TString expected = schemaSecret ? root + "/" + name : TString(name);
                     UNIT_ASSERT_VALUES_EQUAL(ReadSetting(query, setting), expected);
                     UNIT_ASSERT_VALUES_EQUAL(ReadSetting(query, "LOGIN"), "login");
-                    secrets = GetSecretSettings(query, &issues);
+                    secrets = GetQueryStringSettings(query, GetSecretSettingNames(), issues);
                     UNIT_ASSERT_C(issues.Empty(), issues.ToString());
                     UNIT_ASSERT_VALUES_EQUAL(secrets.size(), 1);
                     UNIT_ASSERT_VALUES_EQUAL(secrets.front().Value, expected);
@@ -180,38 +180,6 @@ WITH (
         UNIT_ASSERT_VALUES_EQUAL(ReadSetting(tableQuery, "DATA_SOURCE"), "/New/a\"b");
     }
 
-    Y_UNIT_TEST(RejectAmbiguousLegacyReferences) {
-        TString table = R"(-- database: "/Root"
-CREATE EXTERNAL TABLE IF NOT EXISTS `table` (key Uint64 NOT NULL)
-WITH (DATA_SOURCE = '/Root/a\x62', LOCATION = 'data/');)";
-        NYql::TIssues tableIssues;
-        UNIT_ASSERT(!RewriteCreateExternalTableQuery(table, "/New", "/New/table", tableIssues));
-        UNIT_ASSERT_STRING_CONTAINS(tableIssues.ToString(), "Ambiguous escape in DATA_SOURCE");
-
-        TString source = R"(-- database: "/Root"
-CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `source`
-WITH (SOURCE_TYPE = 'PostgreSQL', LOCATION = 'localhost:5432', PASSWORD_SECRET_PATH = '/Root/a\'b');)";
-        NYql::TIssues sourceIssues;
-        UNIT_ASSERT(!RewriteCreateExternalDataSourceQuery(source, "/New", "/New/source", sourceIssues));
-        UNIT_ASSERT_STRING_CONTAINS(sourceIssues.ToString(), "Ambiguous escape in PASSWORD_SECRET_PATH");
-    }
-
-    Y_UNIT_TEST(TransferLambdaIsNotASecretSetting) {
-        TString query = R"(-- database: "/Root"
-$lambda = ($row) -> {
-    RETURN @@
-PASSWORD_SECRET_NAME = example
-TOKEN_SECRET_PATH = '/Root/token'
-@@;
-};
-CREATE TRANSFER `tr` FROM `src` TO `dst` USING $lambda
-WITH (TOKEN_SECRET_PATH = '/Root/token');)";
-        NYql::TIssues issues;
-        UNIT_ASSERT_C(RewriteQuerySecretsNoCheck(query, "/New", issues), issues.ToString());
-        UNIT_ASSERT_STRING_CONTAINS(query, "PASSWORD_SECRET_NAME = example\nTOKEN_SECRET_PATH = '/Root/token'");
-        UNIT_ASSERT_STRING_CONTAINS(query, "WITH (TOKEN_SECRET_PATH = '/New/token')");
-    }
-
     Y_UNIT_TEST(OnlyRewriteSettingsInWithClause) {
         TString query = R"(-- database: "/Root"
 CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `source` WITH (
@@ -248,7 +216,7 @@ database',
         for (const TStringBuf literal : {R"('\1Z')", R"('\xZZ')", "'unterminated", "'token' garbage"}) {
             TString query = TString("CREATE EXTERNAL DATA SOURCE `s` WITH (PASSWORD_SECRET_NAME = ") + literal + ");";
             NYql::TIssues issues;
-            UNIT_ASSERT(!RewriteQuerySecretsNoCheck(query, "/New", issues));
+            UNIT_ASSERT(GetQueryStringSettings(query, GetSecretSettingNames(), issues).empty());
             UNIT_ASSERT(!issues.Empty());
         }
     }

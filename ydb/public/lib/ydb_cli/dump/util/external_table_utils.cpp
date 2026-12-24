@@ -47,7 +47,7 @@ TString BuildCreateExternalTableQuery(
     const TString& backupRoot,
     const Ydb::Table::DescribeExternalTableResult& description)
 {
-    return MarkEscapedSettings(std::format(
+    return std::format(
         "-- database: \"{}\"\n"
         "-- backup root: \"{}\"\n"
         "CREATE EXTERNAL TABLE IF NOT EXISTS {} (\n"
@@ -67,7 +67,7 @@ TString BuildCreateExternalTableQuery(
             ? ""
             : std::string(",\n") +
                 JoinSeq(",\n", std::views::transform(description.content(), PropertyToString)).c_str()
-    ));
+    );
 }
 
 namespace {
@@ -100,7 +100,7 @@ bool RewriteCreateExternalTableQuery(
     NYql::TIssues& issues)
 {
     // Older dumps may contain an unescaped backtick in the original name.
-    return RewriteCreateQuery(query, "CREATE EXTERNAL TABLE IF NOT EXISTS `{}`", dbPath, issues)
+    return RewriteExternalObjectName(query, "CREATE EXTERNAL TABLE IF NOT EXISTS `{}`", dbPath, issues)
         && RewriteDataSourcePath(query, dbRestoreRoot, issues);
 }
 

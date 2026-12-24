@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+import logging
 import time
 import os
 
@@ -12,7 +13,7 @@ import functools
 
 from google.protobuf.text_format import Parse
 from ydb.core.protos import blobstorage_base3_pb2
-from ydb.core.protos import blobstorage_config_pb2
+from ydb.core.protos import blobstorage_config_pb2, flat_tx_scheme_pb2
 import ydb.core.protos.msgbus_pb2 as msgbus
 import ydb.core.protos.grpc_pb2_grpc as grpc_server
 from ydb.core.protos.schemeshard import operations_pb2 as schemeshard_pb2
@@ -20,6 +21,8 @@ from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 from ydb.public.api.grpc.draft import ydb_tablet_v1_pb2_grpc as grpc_tablet_service
 from ydb.public.api.protos.draft.ydb_tablet_pb2 import RestartTabletRequest
 from collections import namedtuple
+
+logger = logging.getLogger(__name__)
 
 
 class FlatTxId(namedtuple('FlatTxId', ['tx_id', 'schemeshard_tablet_id'])):
@@ -119,12 +122,15 @@ class KiKiMRMessageBusClient(object):
     def _get_invoke_callee(self, method):
         return getattr(self._stub, method)
 
+    def _invoke_once(self, request, method):
+        callee = self._get_invoke_callee(method)
+        return callee(request, timeout=self.__timeout)
+
     def invoke(self, request, method):
         retry = self.__retry_count
         while True:
             try:
-                callee = self._get_invoke_callee(method)
-                return callee(request, timeout=self.__timeout)
+                return self._invoke_once(request, method)
             except (RuntimeError, grpc.RpcError):
                 retry -= 1
 
@@ -185,26 +191,96 @@ class KiKiMRMessageBusClient(object):
 
         return self.send_request(request, 'SchemeOperationStatus')
 
-    def bind_storage_pools(self, domain_name, spools, token=None):
+    def bind_storage_pools(self, domain_name, spools, token=None, timeout_seconds=120):
         request = msgbus.TSchemeOperation()
         if token:
             request.SecurityToken = token
-        scheme_transaction = request.Transaction
-        scheme_operation = scheme_transaction.ModifyScheme
-        scheme_operation.WorkingDir = '/'
-        scheme_operation.OperationType = schemeshard_pb2.ESchemeOpAlterSubDomain
-        domain_description = scheme_operation.SubDomain
-        domain_description.Name = domain_name
+        operation = request.Transaction.ModifyScheme
+        operation.WorkingDir = '/'
+        operation.OperationType = schemeshard_pb2.ESchemeOpAlterSubDomain
+        operation.SubDomain.Name = domain_name
         for name, kind in spools.items():
-            domain_description.StoragePools.add(Name=name, Kind=kind)
-        return self.ddl_exec_status(
-            FlatTxId.from_response(
-                self.invoke(
-                    request, 'SchemeOperation'
-                )
-            ),
-            token
-        )
+            operation.SubDomain.StoragePools.add(Name=name, Kind=kind)
+
+        deadline = time.time() + timeout_seconds
+        return self._bind_storage_pools_with_retry(request, domain_name, spools, token, deadline)
+
+    def _bind_storage_pools_with_retry(self, request, domain_name, spools, token, deadline):
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                response = self._invoke_once(request, 'SchemeOperation')
+            except grpc.RpcError as error:
+                if error.code() not in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
+                    raise
+                reason = error.code()
+            else:
+                if MessageBusStatus.is_ok_status(response.Status):
+                    break
+                failed = response.Status == MessageBusStatus.MSTATUS_ERROR
+                if failed and attempts > 1 and response.SchemeStatus == flat_tx_scheme_pb2.StatusMultipleModifications:
+                    # An earlier proposal may still be running. Do not start another alter.
+                    return self._wait_for_storage_pools(domain_name, spools, token, deadline)
+                if not failed or response.SchemeStatus != flat_tx_scheme_pb2.StatusNotAvailable:
+                    raise RuntimeError("Cannot bind storage pools to /%s on attempt %d: %s" % (
+                        domain_name, attempts, response))
+                reason = response
+
+            # A lost reply does not mean the proposal was rejected.
+            logger.warning(
+                "Checking storage pools on /%s after bind attempt %d: %s", domain_name, attempts, reason
+            )
+            time.sleep(0.5)
+            result = self._wait_for_storage_pools(domain_name, spools, token, deadline, retry_on_mismatch=True)
+            if result is not None:
+                return result
+
+        if response.Status == MessageBusStatus.MSTATUS_INPROGRESS:
+            response = self._wait_for_scheme_transaction(response, token, deadline)
+        self._wait_for_storage_pools(domain_name, spools, token, deadline)
+        return response
+
+    def _wait_for_scheme_transaction(self, response, token, deadline):
+        tx = FlatTxId.from_response(response)
+        if not tx.tx_id or not tx.schemeshard_tablet_id:
+            raise RuntimeError("Missing storage pool transaction IDs: %s" % response)
+
+        while time.time() < deadline:
+            response = self.flat_transaction_status(tx.tx_id, tx.schemeshard_tablet_id, timeout=5, token=token)
+            if response.Status == MessageBusStatus.MSTATUS_OK:
+                return response
+            if response.Status not in (MessageBusStatus.MSTATUS_INPROGRESS, MessageBusStatus.MSTATUS_TIMEOUT):
+                raise RuntimeError("Scheme transaction %s failed: %s" % (tx, response))
+        raise RuntimeError("Timed out polling scheme transaction %s: %s" % (tx, response))
+
+    def _get_storage_pools(self, domain_name, token):
+        result = self.describe('/' + domain_name, token or '')
+        if result.SchemeStatus == flat_tx_scheme_pb2.StatusNotAvailable:
+            return result, None
+        if result.Status != MessageBusStatus.MSTATUS_OK:
+            raise RuntimeError("Cannot describe /%s: SchemeStatus=%s ErrorReason=%s" % (
+                domain_name, result.SchemeStatus, result.ErrorReason))
+        pools = result.PathDescription.DomainDescription.StoragePools
+        return result, {pool.Name: pool.Kind for pool in pools}
+
+    def _wait_for_storage_pools(self, domain_name, spools, token, deadline, retry_on_mismatch=False):
+        # Only a successful describe with missing pools permits a new proposal.
+        actual = None
+        delay = 0.5 if retry_on_mismatch else 1.0
+        while time.time() < deadline:
+            result, actual = self._get_storage_pools(domain_name, token)
+            if actual is not None:
+                if all(actual.get(name) == kind for name, kind in spools.items()):
+                    return result
+                if retry_on_mismatch and time.time() < deadline:
+                    return None
+            time.sleep(min(delay, max(0, deadline - time.time())))
+            delay = min(delay * 2, 5)
+        if actual is None:
+            raise RuntimeError("Timed out describing storage pools on /%s" % domain_name)
+        raise RuntimeError("Timed out checking storage pools on /%s: expected=%s actual=%s" % (
+            domain_name, spools, actual))
 
     def flat_transaction_status(self, tx_id, tablet_id, timeout=120, token=None):
         request = msgbus.TSchemeOperationStatus()
@@ -291,10 +367,8 @@ class KiKiMRMessageBusClient(object):
     def tablet_kill(self, tablet_id, assert_success=False):
         request = RestartTabletRequest(tablet_id=tablet_id)
         response = self.tablet_service.RestartTablet(request)
-        if assert_success:
-            assert response.status == StatusIds.SUCCESS
-            if response.status != StatusIds.SUCCESS:
-                raise RuntimeError('ERROR: {status} {issues}'.format(status=response.status, issues=response.issues))
+        if assert_success and response.status != StatusIds.SUCCESS:
+            raise AssertionError("RestartTablet({}) failed: {}".format(tablet_id, response))
         return response
 
     def tablet_state(self, tablet_type=None, tablet_ids=()):

@@ -20,8 +20,8 @@ public:
 };
 
 // A Replicate becomes a stage with several outputs, which needs channel spilling.
-// Give each non-primary port a copy when separate evaluation is safe; the last
-// port reads the producer itself. Enable after logical rewrites and pruning,
+// Give each non-primary output a copy when separate evaluation is safe; the last
+// output reads the producer itself. Enable after logical rewrites and pruning,
 // before read pushdown. Stage assignment rejects remaining sharing without spilling.
 class TExpandReplicateRule final: public IRule {
 public:
@@ -678,7 +678,8 @@ private:
 class TAssignStagesStage final: public IRBOStage {
   public:
     TAssignStagesStage() : IRBOStage("Assign physical stages") {
-        Props = ERuleProperties::RequireParents | ERuleProperties::RequireMetadata | ERuleProperties::RequireTypes;
+        Props = ERuleProperties::RequireParents | ERuleProperties::RequireMetadata | ERuleProperties::RequireTypes
+            | ERuleProperties::RequireLiveness;
     }
     void RunStage(TOpRoot& root, TRBOContext& ctx) override;
 };

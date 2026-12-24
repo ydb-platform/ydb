@@ -86,6 +86,9 @@
 // Common macro for gRPC methods setup
 // Use RLSWITCH or RLMODE macro for rlMode
 #define SETUP_METHOD(methodName, methodCallback, rlMode, requestType, counterName, auditMode, emptyDatabaseMode)    \
+    SETUP_METHOD_WITH_EVENT_TYPE(methodName, methodCallback, rlMode, requestType, counterName, auditMode, emptyDatabaseMode, COMMON)
+
+#define SETUP_METHOD_WITH_EVENT_TYPE(methodName, methodCallback, rlMode, requestType, counterName, auditMode, emptyDatabaseMode, runtimeEventType) \
     SETUP_RUNTIME_EVENT_METHOD(methodName,                                                                          \
         YDB_API_DEFAULT_REQUEST_TYPE(methodName),                                                                   \
         YDB_API_DEFAULT_RESPONSE_TYPE(methodName),                                                                  \
@@ -95,7 +98,7 @@
         YDB_API_DEFAULT_COUNTER_BLOCK(counterName, methodName),                                                     \
         auditMode,                                                                                                  \
         emptyDatabaseMode,                                                                                          \
-        COMMON,                                                                                                     \
+        runtimeEventType,                                                                                           \
         ::NKikimr::NGRpcService::TGrpcRequestOperationCall,                                                         \
         GRpcRequestProxyId_,                                                                                        \
         CQ_,                                                                                                        \

@@ -584,6 +584,10 @@ void TBlobManager::OnGCFinishedOnComplete(const std::optional<TGenStep>& genStep
     } else {
         YDB_LOG_VERIFY(!CollectGenStepInFlight);
     }
+    // The subscriber can unsubscribe while handling the last GC task.
+    if (auto callback = OnGCTaskFinishedCallback) {
+        callback();
+    }
 }
 
 void TBlobManager::OnGCStartOnExecute(const std::optional<TGenStep>& genStep, IBlobManagerDb& db) {

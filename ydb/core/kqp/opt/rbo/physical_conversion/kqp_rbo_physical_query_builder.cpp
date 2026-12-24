@@ -1165,6 +1165,20 @@ bool TPhysicalQueryBuilder::IsSuitableToPropagateWideBlocksThroughHashShuffleCon
 }
 
 bool TPhysicalQueryBuilder::IsCompatibleWithBlocks(const TStructExprType& type, TPositionHandle pos) const {
+    // KQP channels use the V0 value packer. Variant blocks need explicit offsets,
+    // including variants nested inside an optional, struct or tuple.
+    struct TVariantVisitor final : TDefaultTypeAnnotationVisitor {
+        void Visit(const TVariantExprType&) override {
+            Found = true;
+        }
+
+        bool Found = false;
+    } visitor;
+    type.Accept(visitor);
+    if (visitor.Found) {
+        return false;
+    }
+
     TVector<const TTypeAnnotationNode*> types;
     for (const auto& item : type.GetItems()) {
         types.emplace_back(item->GetItemType());

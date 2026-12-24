@@ -75,7 +75,7 @@ class TBlobStorageGroupCollectGarbageRequest : public TBlobStorageGroupRequestAc
             return ReplyAndDie(NKikimrProto::ERROR);
         }
         switch (NKikimrProto::EReplyStatus newStatus = incarnationGuid
-                ? QuorumTracker.ProcessReplyWithCooldown(vdisk, status, TActivationContext::Now(), *incarnationGuid, queryStatus, resend)
+                ? QuorumTracker.ProcessReplyWithCooldown(vdisk, status, TActivationContext::Monotonic(), *incarnationGuid, queryStatus, resend)
                 : QuorumTracker.ProcessReply(vdisk, status)) {
             case NKikimrProto::OK:
                 return ReplyAndDie(newStatus);
@@ -103,6 +103,7 @@ class TBlobStorageGroupCollectGarbageRequest : public TBlobStorageGroupRequestAc
                 Y_ABORT("unexpected newStatus# %s", NKikimrProto::EReplyStatus_Name(newStatus).data());
         }
         for (const TVDiskID& vdiskId : queryStatus) {
+            QuorumTracker.RequestSent(vdiskId, TActivationContext::Monotonic());
             SendToQueue(std::make_unique<TEvBlobStorage::TEvVStatus>(vdiskId), TVDiskIdShort(vdiskId).GetRaw());
             RequestsSent++;
         }
@@ -133,6 +134,7 @@ class TBlobStorageGroupCollectGarbageRequest : public TBlobStorageGroupRequestAc
         if (IgnoreBlock) {
             msg->Record.SetIgnoreBlock(true);
         }
+        QuorumTracker.RequestSent(vdiskId, TActivationContext::Monotonic());
         SendToQueue(std::move(msg), cookie);
         RequestsSent++;
     }
@@ -175,7 +177,9 @@ public:
         , IgnoreBlock(params.Common.Event->IgnoreBlock)
         , WriteSource(params.Common.Event->WriteSource)
         , QuorumTracker(Info.Get())
-    {}
+    {
+        TrackRecoveryEpochs = true;
+    }
 
     void Bootstrap() override {
         DSP_LOG_INFO_S("DSPC03", "bootstrap"

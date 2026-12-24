@@ -113,6 +113,7 @@ void TTxWriteIndex::Complete(const TActorContext& ctx) {
 
     Self->EnqueueBackgroundActivities();
     changes->MutableBlobsAction().OnCompleteTxAfterAction(*Self, success);
+    Self->MutableIndexAs<NOlap::TColumnEngineForLogs>().OnChangesFinished(*changes, ctx);
     NYDBTest::TControllers::GetColumnShardController()->OnWriteIndexComplete(*changes, *Self);
 }
 

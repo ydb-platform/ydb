@@ -322,12 +322,13 @@ public:
             status == NKikimrProto::VDISK_ERROR_STATE || status == NKikimrProto::OUT_OF_SPACE;
     }
 
+    // Returns the request answered by this reply, or nullptr if there is no such request.
     template<class TRecord>
-    bool ValidateResponse(TRecord& record, std::optional<ui64> cookie) {
+    const THistory::TVPutEntry* ValidateResponse(TRecord& record, std::optional<ui64> cookie) {
         const auto disk = VDiskIDFromVDiskID(record.GetVDiskID());
         const auto* request = History.TakeRequest<THistory::TVPutEntry>(disk, cookie);
         if (!request) {
-            return false;
+            return nullptr;
         }
         const auto& queries = request->Subrequests;
         auto validate = [&](auto& item, ui32 idx, bool canSucceed) {
@@ -347,12 +348,12 @@ public:
         };
         if constexpr (std::is_same_v<TRecord, NKikimrBlobStorage::TEvVPutResult>) {
             if (queries.size() != 1) {
-                return false;
+                return nullptr;
             }
             validate(record, 0, true);
         } else {
             if (queries.size() < 2) {
-                return false;
+                return nullptr;
             }
             if (!record.HasStatus() || record.ItemsSize() != queries.size() ||
                     (!IsValidPutStatus(record.GetStatus()) && record.GetStatus() != NKikimrProto::BLOCKED &&
@@ -369,7 +370,7 @@ public:
                 validate(*record.MutableItems(i), i, canSucceed);
             }
         }
-        return true;
+        return request;
     }
 
     template<class T>

@@ -32,6 +32,7 @@ public:
         ui8 OrderNumber;
         bool Replied = false;
         ui32 QueryCount;
+        TMonotonic SendTimestamp; // actor system time, the lifetime of the reply is counted from it
 
         TVRequestEntry(TMonotonic startTime, ui32 queryCount, ui8 orderNumber)
             : TBaseEntry(startTime)
@@ -350,11 +351,14 @@ public:
         return nullptr;
     }
 
-    size_t AddAllWaiting() {
+    size_t AddAllWaiting(TMonotonic sendTimestamp) {
         const size_t first = Entries.size();
         for (TEntry& entry : WaitingEntries) {
             std::visit([&](auto& e) {
                 e.Timestamp = TMonotonic::Now() - StartTime;
+                if constexpr (std::is_base_of_v<TVRequestEntry, std::decay_t<decltype(e)>>) {
+                    e.SendTimestamp = sendTimestamp;
+                }
                 Entries.push_back(std::move(e));
             }, entry);
         }

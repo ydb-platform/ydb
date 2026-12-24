@@ -357,6 +357,7 @@ public:
         if (params.Common.Event->VerifyKeepFlags) {
             FlagVotes.resize(QuerySize);
         } else {
+            TrackRecoveryEpochs = true;
             BlobStatus.reserve(QuerySize);
             for (ui32 idx = 0; idx < QuerySize; ++idx) {
                 BlobStatus.emplace_back(Queries[idx].Id, Info.Get());

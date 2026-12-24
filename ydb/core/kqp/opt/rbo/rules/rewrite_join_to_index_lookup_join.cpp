@@ -164,15 +164,15 @@ TExpression GuardRepeatedKey(const TLookupKey& key, const TExpression& value, bo
 
 TIntrusivePtr<IOperator> PrepareLookupKeys(TIntrusivePtr<IOperator> leftInput, const IOperator& rightInput, TVector<TLookupKey>& keys,
                                            TPositionHandle pos, TExprContext& ctx, TPlanProps& props) {
-    // A new lookup port has fresh column IDs but no type annotation yet.
-    const auto port = IsMaterializedPort(*leftInput) ? CastOperator<TOpReplicate>(leftInput) : nullptr;
-    const bool rebind = port && !port->IsPrimary();
-    const auto& source = rebind ? port->GetInput() : leftInput;
+    // A new lookup output has fresh column IDs but no type annotation yet.
+    const auto replicateOutput = IsMaterializedReplicateOutput(*leftInput) ? CastOperator<TOpReplicate>(leftInput) : nullptr;
+    const bool rebind = replicateOutput && !replicateOutput->IsPrimary();
+    const auto& source = rebind ? replicateOutput->GetInput() : leftInput;
     TMapIUs expressions;
     for (auto& key : keys) {
         const auto* leftType = source->GetIUType(key.LeftIU, ctx);
         if (rebind) {
-            key.RebindLeft(port->GetRebindings());
+            key.RebindLeft(replicateOutput->GetRebindings());
         }
         const auto* rightType = StripOptional(rightInput.GetIUType(key.RightIU, ctx));
         const bool needsCast = StripOptional(leftType) != rightType;
@@ -657,7 +657,7 @@ TIntrusivePtr<IOperator> TryForwardLookupJoin(const TIntrusivePtr<TOpJoin>& join
 TIntrusivePtr<IOperator> TryScalarLookupJoin(const TOpJoin& join, TRBOContext& ctx, TPlanProps& props, bool& useMapJoin) {
     const auto& scalar = join.GetRightInput();
     const auto& table = join.GetLeftInput();
-    if (scalar->Kind == EOperator::Replicate || !scalar->Props.Metadata
+    if (scalar->Kind == EOperator::Replicate
         || scalar->Props.Metadata->LogicalCard != ELogicalCardinality::One
         || table->Kind != EOperator::Source || HasReadModifiers(CastOperator<TOpRead>(*table))) {
         return nullptr;

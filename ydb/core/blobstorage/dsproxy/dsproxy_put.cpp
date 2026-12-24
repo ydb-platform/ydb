@@ -148,7 +148,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
         }
 
         // Send to VDisks.
-        auto cookie = PutImpl.History.AddAllWaiting();
+        auto cookie = PutImpl.History.AddAllWaiting(TActivationContext::Monotonic());
         for (auto& ev : events) {
             if (LWPROBE_ENABLED(DSProxyVPutSent) || Orbit.HasShuttles()) {
                 auto vDiskId = std::visit([](const auto& item) { return VDiskIDFromVDiskID(item->Record.GetVDiskID()); }, ev);
@@ -186,6 +186,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
         TryToScheduleNextAcceleration();
     }
 
+    // The timestamp is the moment when the request was sent, as its reply may be delayed for longer than VDiskCooldownTimeout.
     void HandleIncarnation(TMonotonic timestamp, ui32 orderNumber, ui64 incarnationGuid) {
         timestamp += VDiskCooldownTimeoutOnProxy;
 
@@ -269,7 +270,8 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
     }
 
     void Handle(TEvBlobStorage::TEvVPutResult::TPtr &ev) {
-        if (!PutImpl.ValidateResponse(ev->Get()->Record, ev->Cookie)) {
+        const auto* request = PutImpl.ValidateResponse(ev->Get()->Record, ev->Cookie);
+        if (!request) {
             ErrorReason = "Unexpected TEvVPutResult";
             return ReplyAndDie(NKikimrProto::ERROR);
         }
@@ -305,8 +307,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
         }
 
         if (record.HasIncarnationGuid()) {
-            // TODO: correct timestamp
-            HandleIncarnation(TActivationContext::Monotonic(), vdisk, record.GetIncarnationGuid());
+            HandleIncarnation(request->SendTimestamp, vdisk, record.GetIncarnationGuid());
         }
 
         LWTRACK(DSProxyVDiskRequestDuration, Orbit, TEvBlobStorage::EvVPut, blobId.BlobSize(), blobId.TabletID(),
@@ -343,7 +344,8 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
     }
 
     void Handle(TEvBlobStorage::TEvVMultiPutResult::TPtr &ev) {
-        if (!PutImpl.ValidateResponse(ev->Get()->Record, ev->Cookie)) {
+        const auto* request = PutImpl.ValidateResponse(ev->Get()->Record, ev->Cookie);
+        if (!request) {
             ErrorReason = "Unexpected TEvVMultiPutResult";
             return ReplyAndDie(NKikimrProto::ERROR);
         }
@@ -368,8 +370,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
         }
 
         if (record.HasIncarnationGuid()) {
-            // TODO: correct timestamp
-            HandleIncarnation(TActivationContext::Monotonic(), vdisk, record.GetIncarnationGuid());
+            HandleIncarnation(request->SendTimestamp, vdisk, record.GetIncarnationGuid());
         }
 
         auto prio = NLog::PRI_DEBUG;
@@ -659,6 +660,7 @@ public:
         ReportBytes(sizeof(*this));
         RequestHandleClass = HandleClassToHandleClass(HandleClass);
         MaxSaneRequests = Info->Type.TotalPartCount() * (1ull + Info->Type.Handoff()) * 2;
+        TrackRecoveryEpochs = true;
     }
 
     TBlobStorageGroupPutRequest(TBlobStorageGroupMultiPutParameters& params)
@@ -696,6 +698,7 @@ public:
         ReportBytes(sizeof(*this));
         RequestHandleClass = HandleClassToHandleClass(HandleClass);
         MaxSaneRequests = Info->Type.TotalPartCount() * (1ull + Info->Type.Handoff()) * 2;
+        TrackRecoveryEpochs = true;
     }
 
     void ReportBytes(i64 bytes) {

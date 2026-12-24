@@ -28,7 +28,9 @@ bool ReferencesUnresolvedSubplan(const TExpression& expr, const TPlanProps& prop
 // Positions correspond; preserved input partitioning may use a different order or subset.
 TOrderedIUs<> GetAggregateInputShuffle(const TOpAggregate& aggregate);
 TOrderedIUs<> GetAggregateOutputShuffle(const TOpAggregate& aggregate);
-TOrderedIUs<> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const TRBOContext& ctx);
+std::optional<TOrderedIUs<>> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const TRBOContext& ctx);
+// Translate an actual input partitioning to the grouping columns exposed by the aggregate.
+std::optional<TOrderedIUs<>> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const std::optional<TOrderedIUs<>>& shuffledBy);
 bool CanEliminateAggregateShuffle(const TOpAggregate& aggregate, const TRBOContext& ctx);
 
 void AddConstantJoinKeys(TOpJoin& join, bool match, TRBOContext& ctx, TPlanProps& props);
@@ -52,6 +54,7 @@ struct TJoinKeyTypes {
 TJoinKeyTypes GetJoinKeyTypes(const TOpJoin& join, const TJoinKey& key, TExprContext& ctx, const TTypeAnnotationContext& typesCtx);
 
 const TIndexDescription* FindIndexByImplTable(const TKikimrTableMetadata& mainMeta, const TString& indexTable);
+bool IsVectorSearchMetric(const TExprNode::TPtr& node);
 bool CanEvaluateRowReadLimit(const TExpression& limit);
 // Number of consecutive keys needed after the fixed prefix. Zero means all rows tie, nullopt means the order does not match.
 std::optional<size_t> MatchSortToKey(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen);

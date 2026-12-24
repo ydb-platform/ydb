@@ -76,7 +76,8 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
     std::vector<TIncarnationRecord> IncarnationRecords; // empty unless the blobs have to be restored
 
     // A VDisk may lose its data and get back to work within the same group generation. Its replies can be relied on for
-    // VDiskCooldownTimeoutOnProxy, then it has to confirm that the incarnation is still the same, as TEvPut does.
+    // VDiskCooldownTimeoutOnProxy since the request was sent (this is the timestamp passed here), then it has to confirm that
+    // the incarnation is still the same, as TEvPut does.
     void HandleIncarnation(TMonotonic timestamp, ui32 orderNumber, ui64 incarnationGuid) {
         if (IncarnationRecords.empty()) {
             return;
@@ -275,7 +276,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
                 true
             );
         }
-        auto cookie = GetImpl.History.AddAllWaiting();
+        auto cookie = GetImpl.History.AddAllWaiting(TActivationContext::Monotonic());
         for (auto& ev : vGets) {
             SendToQueue(std::move(ev), cookie++, false, GetImpl.ReplicationQueues.get());
         }
@@ -365,7 +366,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         ResponsesReceived++;
         TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> vPuts;
         if (record.HasIncarnationGuid()) {
-            HandleIncarnation(TActivationContext::Monotonic(), orderNumber, record.GetIncarnationGuid());
+            HandleIncarnation(request->SendTimestamp, orderNumber, record.GetIncarnationGuid());
         }
         UpdateExpiredVDiskSet();
         GetImpl.OnVGetResult(LogCtx, *ev->Get(), vGets, vPuts, getResult, request);
@@ -458,7 +459,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         ResponsesReceived++;
 
         if (record.HasIncarnationGuid()) {
-            HandleIncarnation(TActivationContext::Monotonic(), orderNumber, record.GetIncarnationGuid());
+            HandleIncarnation(request->SendTimestamp, orderNumber, record.GetIncarnationGuid());
         }
         UpdateExpiredVDiskSet();
         GetImpl.OnVPutResult(LogCtx, *ev->Get(), vGets, vPuts, getResult, request);
@@ -609,6 +610,7 @@ public:
         }
         if (GetImpl.MustRestoreFirst) {
             IncarnationRecords.resize(Info->GetTotalVDisksNum());
+            TrackRecoveryEpochs = true;
         }
         ReportBytes(sizeof(*this));
         MaxSaneRequests = params.Common.Event->QuerySize * Info->Type.TotalPartCount() *

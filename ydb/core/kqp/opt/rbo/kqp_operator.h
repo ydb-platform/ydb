@@ -302,7 +302,7 @@ public:
     TIntrusivePtr<IOperator> Copy(TPlanProps& props, TSubstitutions& renames) const;
 
     // Rebuild only this operator, using the supplied children and their already
-    // recorded substitutions. Replicate ports require graph-level handling.
+    // recorded substitutions. Replicate outputs require graph-level handling.
     TIntrusivePtr<IOperator> CopyWithInputs(TVector<TIntrusivePtr<IOperator>> inputs,
         TInfoUnitRegistry& registry, TSubstitutions& renames) const;
 
@@ -313,6 +313,8 @@ public:
      */
     virtual void RenameUsedIUs(const TSubstitutions& substitutions);
 
+    // Called bottom up. Each operator must populate Props.Metadata even when
+    // individual properties such as the output partitioning are unknown.
     virtual void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) = 0;
     virtual void ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) = 0;
     virtual void PropagateLiveness(ILivenessContext& ctx);
@@ -468,11 +470,11 @@ public:
 
 class TOpReplicate;
 
-// Shared binding, not an operator or materialization. All ports expose this
+// Shared binding, not an operator or materialization. All outputs expose this
 // same input slot, so rewriting the producer updates every consumer.
 class TReplicate final: public TSimpleRefCount<TReplicate> {
 public:
-    // The plan's registry must outlive this Replicate and all its output ports.
+    // The plan's registry must outlive this Replicate and all its outputs.
     static TIntrusivePtr<TReplicate> Create(TIntrusivePtr<IOperator> input, TPositionHandle pos, TInfoUnitRegistry& registry);
     TReplicate(const TReplicate&) = delete;
     TReplicate& operator=(const TReplicate&) = delete;
@@ -485,13 +487,13 @@ public:
         Y_ENSURE(input);
         Input_ = std::move(input);
     }
-    // Reachable ports, rebuilt together with parent edges. Independent of local
+    // Reachable outputs, rebuilt together with parent edges. Independent of local
     // references and of producer replacements during the ensuing rewrite.
     const TVector<TOpReplicate*>& GetOutputs() const { return Outputs_; }
 
     enum class EMode {
         Channels,         // Send each Switch output to its consumer.
-        MaterializeInput, // Each port iterates over the same transaction result.
+        MaterializeInput, // Each output iterates over the same transaction result.
         CollectOutputs,   // Collect each Switch output separately in one transaction.
     };
     EMode Mode = EMode::Channels;
@@ -511,8 +513,8 @@ private:
 };
 
 // One row schema per consumer, so ordinary operators retain one output set/type.
-// Only AddOutput can create a port; its ordinal and existing bindings never move
-// when another port disappears or the producer's output set changes.
+// AddOutput creates each Replicate output. Its ordinal and existing bindings stay
+// stable when another output disappears or the producer's column set changes.
 class TOpReplicate final: public IUnaryOperator {
 public:
     TOpReplicate(const TOpReplicate&) = delete;
@@ -538,14 +540,14 @@ public:
     bool IsPrimary() const { return Index_ == 0; }
 
     const TUnorderedIUs& GetOutputIUs() override;
-    // Source -> port IDs. Empty for the identity port. May include sources absent
+    // Source -> output IDs. Empty for the identity output. May include sources absent
     // from the current input; enumerate GetInput()->GetOutputIUs() for the schema.
     const TMappedIUs<TInfoUnitId>& GetRebindings() Y_LIFETIME_BOUND;
     TUnorderedIUs MapToInput(const TUnorderedIUs& outputIUs);
 
     // Simultaneously rekey the stored source -> local correspondence. Fresh
     // sources retain their local IDs; coalesced sources return local substitutions.
-    // The primary port needs no local substitutions. Do not refresh output sets
+    // The primary output needs no local substitutions. Do not refresh output sets
     // until both producer and consumers have been rewritten.
     TSubstitutions RebindInputs(const TSubstitutions& substitutions);
 
@@ -572,13 +574,13 @@ private:
 // A separate consumer stage gathers a replicated read through UnionAll.
 bool IsReplicatedRead(const IOperator& op);
 
-inline bool IsMaterializedPort(const IOperator& op) {
+inline bool IsMaterializedReplicateOutput(const IOperator& op) {
     return op.Kind == EOperator::Replicate
         && CastOperator<TOpReplicate>(op).GetReplicate().Mode == TReplicate::EMode::MaterializeInput;
 }
 
-// Follow same-stage unary inputs to a Replicate port, or return nullopt.
-// Its physical index is its rank among the hub's reachable logical port ordinals.
+// Follow same-stage unary inputs to a Replicate output, or return nullopt.
+// Its physical index is its rank among the hub's reachable logical output ordinals.
 std::optional<ui32> GetReplicateOutputIndex(const IOperator& op);
 
 class TOpEmptySource: public IOperator {

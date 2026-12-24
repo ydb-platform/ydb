@@ -13844,7 +13844,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
     Y_UNIT_TEST(TestReassignRecoveryInflight) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true, 2, [](TAppPrepare& app) {
-            app.HiveConfig.SetReassignRecoveryInflight(2);
+            app.HiveConfig.SetReassignRecoveryInflight(1);
         });
 
         const ui64 hiveTablet = MakeDefaultHiveID();
@@ -13885,7 +13885,20 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             return ev->GetRecipientRewrite() == recoveryHive && tablets.contains(ev->Get()->TabletId);
         });
 
+        const auto dispatcher = runtime.AllocateEdgeActor();
+        runtime.RegisterService(NConsole::MakeConfigsDispatcherID(runtime.GetNodeId(0)), dispatcher, 0);
         RebootTablet(runtime, hiveTablet, sender);
+        const auto request = runtime.GrabEdgeEventRethrow<NConsole::TEvConfigsDispatcher::TEvGetConfigRequest>(dispatcher);
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(!recoveryHive);
+
+        auto config = std::make_shared<NKikimrConfig::TAppConfig>();
+        config->MutableHiveConfig()->CopyFrom(runtime.GetAppData().HiveConfig);
+        config->MutableHiveConfig()->SetReassignRecoveryInflight(2);
+        auto response = std::make_unique<NConsole::TEvConfigsDispatcher::TEvGetConfigResponse>();
+        response->Config = std::move(config);
+        runtime.Send(new IEventHandle(request->Sender, dispatcher, response.release(), 0, request->Cookie));
+
         runtime.WaitFor("two storage blocks after restart", [&] { return blocked.size() >= 2; }, TDuration::Seconds(10));
         runtime.SimulateSleep(TDuration::MilliSeconds(100));
         UNIT_ASSERT_VALUES_EQUAL(blocked.size(), 2);

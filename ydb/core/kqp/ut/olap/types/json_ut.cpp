@@ -1793,7 +1793,7 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         Variator::ToExecutor(Variator::SingleScript(__SCRIPT_CONTENT)).Execute();
     }
 
-    TString BuildNonAsciiJsonPathScript(const char* accessorClass) {
+    TString BuildNonAsciiJsonPathScript(const char* accessorClass, const char* jsonPath) {
         return Sprintf(R"(
         STOP_COMPACTION
         ------
@@ -1824,17 +1824,25 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         ------
         ONE_COMPACTION
         ------
-        READ: SELECT Col1, JSON_VALUE(Col2, "$.\"ключ\".a[0]") FROM `/Root/JsonTable` ORDER BY Col1;
+        READ: SELECT Col1, JSON_VALUE(Col2, "%s") FROM `/Root/JsonTable` ORDER BY Col1;
         EXPECTED: [[1u;["v"]];[2u;#];[3u;["w"]]]
-    )", accessorClass);
+    )", accessorClass, jsonPath);
     }
 
     Y_UNIT_TEST(NonAsciiJsonPathPlainColumn) {
-        Variator::ToExecutor(Variator::SingleScript(BuildNonAsciiJsonPathScript("PLAIN"))).Execute();
+        Variator::ToExecutor(Variator::SingleScript(BuildNonAsciiJsonPathScript("PLAIN", R"($.\"ключ\".a[0])"))).Execute();
     }
 
     Y_UNIT_TEST(NonAsciiJsonPathSubColumns) {
-        Variator::ToExecutor(Variator::SingleScript(BuildNonAsciiJsonPathScript("SUB_COLUMNS"))).Execute();
+        Variator::ToExecutor(Variator::SingleScript(BuildNonAsciiJsonPathScript("SUB_COLUMNS", R"($.\"ключ\".a[0])"))).Execute();
+    }
+
+    Y_UNIT_TEST(NonAsciiJsonPathPlainColumnLineBreak) {
+        Variator::ToExecutor(Variator::SingleScript(BuildNonAsciiJsonPathScript("PLAIN", "$.\\\"ключ\\\"\n.a[0]"))).Execute();
+    }
+
+    Y_UNIT_TEST(NonAsciiJsonPathSubColumnsLineBreak) {
+        Variator::ToExecutor(Variator::SingleScript(BuildNonAsciiJsonPathScript("SUB_COLUMNS", "$.\\\"ключ\\\"\n.a[0]"))).Execute();
     }
 
 }

@@ -79,13 +79,25 @@ TConclusion<TSplittedJsonPath> SplitJsonPath(TJsonPathBuf jsonPath, const TJsonP
         return TConclusionStatus::Fail(issues.ToOneLineString());
     }
 
+    TVector<size_t> codepointByteOffsets;
+    codepointByteOffsets.reserve(jsonPath.size());
+    TVector<size_t> lineStarts{0};
+    for (size_t bytePos = 0; bytePos < jsonPath.size(); ++bytePos) {
+        if (!IsUTF8ContinuationByte(static_cast<unsigned char>(jsonPath[bytePos]))) {
+            codepointByteOffsets.push_back(bytePos);
+            if (jsonPath[bytePos] == '\n') {
+                lineStarts.push_back(codepointByteOffsets.size());
+            }
+        }
+    }
+
     NYql::NJsonPath::TJsonPathReader reader(path);
     auto it = &reader.ReadFirst();
     auto prevPos = jsonPath.size();
     TSplittedJsonPath result;
 
     while (it->Type == NYql::NJsonPath::EJsonPathItemType::MemberAccess || it->Type == NYql::NJsonPath::EJsonPathItemType::ArrayAccess) {
-        auto currentPos = SubstrUTF8(jsonPath, 0, it->Pos.Column).size();
+        auto currentPos = codepointByteOffsets[lineStarts[it->Pos.Row - 1] + it->Pos.Column];
         if (settings.FillTypes) {
             result.PathTypes.push_back(it->Type);
         }

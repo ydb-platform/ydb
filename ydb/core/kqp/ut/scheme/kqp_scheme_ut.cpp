@@ -11,6 +11,7 @@
 #include <ydb/core/kqp/ut/common/columnshard.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/ut/common/olap_indexes_enums.h>
+#include <ydb/core/protos/counters_schemeshard.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
@@ -3022,6 +3023,10 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         TKikimrSettings settings;
         settings.SetWithSampleTables(false).SetUseRealThreads(false);
         settings.AppConfig.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(true);
+        // A rejected ALTER must release the only slot for the next index proposal.
+        auto* limit = settings.AppConfig.MutableSchemeShardConfig()->AddInFlightCounterConfig();
+        limit->SetType(NSchemeShard::COUNTER_IN_FLIGHT_OPS_TxAlterTableIndex);
+        limit->SetInFlightLimit(1);
         TKikimrRunner kikimr(settings);
         kikimr.RunCall([&] {
             auto db = kikimr.GetTableClient();
@@ -3049,6 +3054,13 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             BloomSchemeOk(session, R"(
                 ALTER TABLE `/Root/T` ALTER INDEX idx SET (false_positive_probability=0.5);
             )");
+
+            // STORE produces an empty tableSettings tuple on ALTER. Reject the entire request.
+            const auto mixed = session.ExecuteSchemeQuery(R"(
+                ALTER TABLE `/Root/T` ALTER INDEX idx SET (false_positive_probability=0.25, STORE=COLUMN);
+            )").ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(mixed.GetStatus(), EStatus::GENERIC_ERROR, mixed.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(mixed.GetIssues().ToString(), "'tableSettings' is not supported");
 
             auto query = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
             auto result = query.ExecuteQuery("SHOW CREATE TABLE `/Root/T`;",

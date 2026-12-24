@@ -2977,9 +2977,6 @@ public:
                         return SyncError();
                     }
 
-                    const auto tableSettingsCount = alterIndexTableSettingsExpr
-                        ? alterIndexTableSettingsExpr.Cast<TCoNameValueTupleList>().Size()
-                        : 0;
                     const auto indexSettingsCount = alterIndexIndexSettingsExpr
                         ? alterIndexIndexSettingsExpr.Cast<TCoNameValueTupleList>().Size()
                         : 0;
@@ -3025,7 +3022,7 @@ public:
                                 "Only BLOOM_FILTER and BLOOM_NGRAMM_FILTER indexes can be used in ALTER INDEX statement in Column Shards"));
                             return SyncError();
                         }
-                        if (tableSettingsCount > 0) {
+                        if (alterIndexTableSettingsExpr) {
                             ctx.AddError(TIssue(ctx.GetPosition(action.Name().Pos()),
                                 "ALTER INDEX option 'tableSettings' is not supported for local bloom indexes; use 'indexSettings'"));
                             return SyncError();

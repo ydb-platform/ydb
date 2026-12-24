@@ -678,7 +678,8 @@ private:
 class TAssignStagesStage final: public IRBOStage {
   public:
     TAssignStagesStage() : IRBOStage("Assign physical stages") {
-        Props = ERuleProperties::RequireParents | ERuleProperties::RequireMetadata | ERuleProperties::RequireTypes;
+        Props = ERuleProperties::RequireParents | ERuleProperties::RequireMetadata | ERuleProperties::RequireTypes
+            | ERuleProperties::RequireLiveness;
     }
     void RunStage(TOpRoot& root, TRBOContext& ctx) override;
 };

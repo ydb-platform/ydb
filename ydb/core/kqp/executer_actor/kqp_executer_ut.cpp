@@ -42,7 +42,7 @@ TKikimrSettings RemoteTaskSettings(ui32 channelVersion) {
 
 TActorId StartDistributedCount(TTestActorRuntime& runtime) {
     auto edge = runtime.AllocateEdgeActor();
-    auto query = MakeHolder<TEvKqp::TEvQueryRequest>();
+    auto query = THolder(NActors::NewEvent<TEvKqp::TEvQueryRequest>());
     ActorIdToProto(edge, query->Record.MutableRequestActorId());
     auto& request = *query->Record.MutableRequest();
     request.SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);

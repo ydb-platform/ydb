@@ -100,7 +100,9 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(pending.pile_states), 1)
         await self.gates(cluster, release=["convert"])
         await wait_until(lambda: not cluster.inst("pile1").state.conversion_in_progress)
-        self.assertEqual((await self.state(cluster)).generation, pending.generation)
+        completed = await self.state(cluster)
+        self.assertFalse(completed.conversion_in_progress)
+        self.assertEqual(completed.generation, pending.generation)
 
     async def test_refused_pull_retries_after_same_generation_registry_change(self):
         names = ["a", "b", "c", "d"]

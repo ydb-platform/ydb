@@ -251,7 +251,7 @@ public:
         const auto result = env.RunCall([&] {
             return client.RetryOperationSync([&](NYdb::NTable::TSession session) -> NYdb::TStatus {
                 return session.ExecuteDataQuery(query, NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
-            });
+            }, RetrySettings());
         });
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
@@ -297,7 +297,7 @@ public:
         const auto result = env.RunCall([&] {
             return client.RetryOperationSync([&](NYdb::NTable::TSession session) -> NYdb::TStatus {
                 return session.ExecuteSchemeQuery(query).GetValueSync();
-            });
+            }, RetrySettings());
         });
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
@@ -578,6 +578,12 @@ public:
     }
 
 private:
+    static NYdb::NTable::TRetryOperationSettings RetrySettings() {
+        // Default GetSessionClientTimeout is 5s; asan local clusters often miss it.
+        return NYdb::NTable::TRetryOperationSettings()
+            .GetSessionClientTimeout(TDuration::Seconds(60));
+    }
+
     void CreateReplication(NKikimrReplication::TReplicationConfig config,
             const TString& name = "replication", ui64 txId = 281474976715000) {
         namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;

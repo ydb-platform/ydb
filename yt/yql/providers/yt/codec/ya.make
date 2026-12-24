@@ -30,7 +30,6 @@ PEERDIR(
     yql/essentials/providers/common/schema/parser
     yt/yql/providers/yt/common/names
     yt/yql/providers/yt/lib/mkql_helpers
-    yt/yt/library/decimal
     yql/essentials/providers/common/codec/yt_arrow_converter_interface
 )
 

@@ -169,10 +169,6 @@ private:
                         }
                     }
                 }
-                if (ListChildren && AppData()->FeatureFlags.GetEnableDirectoryExport()
-                    && this->Request_->HasClientCapability(NYdb::YDB_CLIENT_CAPABILITY_EXPLICIT_EXPORT_ITEMS)) {
-                    this->Request_->AddServerHint(NYdb::YDB_CLIENT_CAPABILITY_EXPLICIT_EXPORT_ITEMS);
-                }
                 return this->ReplyWithResult(Ydb::StatusIds::SUCCESS, result, ctx);
             }
             case NKikimrScheme::StatusPathDoesNotExist:

@@ -86,7 +86,6 @@ static bool ParseMonWait(const TCgiParameters& params, bool& wait) {
 }
 
 // These handlers answer through NMon::TEvRemoteJsonInfoRes instead of this helper:
-//   * TTxMonEvent_TabletAvailability
 //   * TTxMonEvent_ResetTablet
 //   * TTxMonEvent_SetDomain
 //   * TTxMonEvent_ManualOps, on parameter validation
@@ -95,10 +94,10 @@ static bool ParseMonWait(const TCgiParameters& params, bool& wait) {
 // They answer with an unconditional 200, which is wrong: the payload may carry an error.
 //
 // TODO: migrate all handlers to this helper to make sure the status is always properly reported.
-NMon::TEvRemoteBinaryInfoRes* MakeRawHttpEvent(const TString& status, const TString& content) {
+NMon::TEvRemoteBinaryInfoRes* MakeRawHttpEvent(const TString& status, const TString& content, TStringBuf contentType) {
     return new NMon::TEvRemoteBinaryInfoRes(
         TStringBuilder() << "HTTP/1.1 " << status << "\r\n"
-        << "Content-Type: application/json\r\n\r\n"
+        << "Content-Type: " << contentType << "\r\n\r\n"
         << content
     );
 }
@@ -2126,8 +2125,10 @@ public:
     const TActorId Source;
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
     bool ChangeRequest = false;
-    TNodeId NodeId;
+    TNodeId NodeId = 0;
     TNodeInfo* Node = nullptr;
+    TString Status = THttpStatus::BAD_REQUEST;
+    TString Error;
 
     TTxMonEvent_TabletAvailability(const TActorId &source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf *hive)
         : TBase(hive)
@@ -2135,7 +2136,6 @@ public:
         , Source(source)
         , Event(ev->Release())
     {
-        NodeId = FromStringWithDefault<TNodeId>(GetParams(Event.Get()).Get("node"), 0);
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_TABLET_AVAILABILITY; }
@@ -2151,18 +2151,25 @@ public:
 
     bool Execute(TTransactionContext &txc, const TActorContext&) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
+            Error = "Must use POST request";
+            return true;
+        }
+        const auto cgi = GetParams(Event.Get());
+        if (!cgi.Has("node") || !ParseMonUnsigned(cgi, "node", NodeId)) {
+            Error = "node is required and must be an unsigned integer";
             return true;
         }
         NIceDb::TNiceDb db(txc.DB);
         Node = Self->FindNode(NodeId);
         if (Node == nullptr) {
+            Status = THttpStatus::NOT_FOUND;
+            Error = TStringBuilder() << "Node " << NodeId << " not found";
             return true;
         }
 
         NJson::TJsonValue jsonOperation;
         jsonOperation["NodeId"] = NodeId;
 
-        const auto cgi = GetParams(Event.Get());
         auto changeType = ParseTabletType(cgi.Get("changetype"));
         auto maxCount = TryFromString<ui64>(cgi.Get("maxcount"));
         auto resetType = ParseTabletType(cgi.Get("resettype"));
@@ -2170,29 +2177,40 @@ public:
             || (cgi.Has("maxcount") && (!maxCount || changeType == TTabletTypes::TypeInvalid))
             || (cgi.Has("resettype") && resetType == TTabletTypes::TypeInvalid))
         {
+            Error = "Invalid tablet type or maxcount";
             return true;
         }
+
+        auto logAvailability = [&](TTabletTypes::EType type, TStringBuf action) {
+            NJson::TJsonValue jsonUpdate;
+            jsonUpdate["Type"] = GetTabletTypeShortName(type);
+            jsonUpdate["RequestedAction"] = action;
+            const auto restriction = Node->TabletAvailabilityRestrictions.find(type);
+            const bool inherited = restriction == Node->TabletAvailabilityRestrictions.end();
+            if (inherited) {
+                jsonUpdate["MaxCount"] = "[default]";
+            } else {
+                jsonUpdate["MaxCount"] = restriction->second;
+            }
+            jsonUpdate["Inherited"] = inherited;
+            jsonUpdate["EffectiveMaxCount"] = Node->GetMaxCountForTabletType(type);
+            jsonOperation["TabletAvailability"].AppendValue(std::move(jsonUpdate));
+        };
 
         TStringBuilder eventDetails;
         if (changeType != TTabletTypes::TypeInvalid && maxCount) {
             ChangeRequest = true;
             eventDetails << "type=" << GetTabletTypeShortName(changeType) << " maxCount=" << *maxCount << " ";
-            NJson::TJsonValue jsonUpdate;
-            jsonUpdate["Type"] = GetTabletTypeShortName(changeType);
-            jsonUpdate["MaxCount"] = *maxCount;
-            jsonOperation["TabletAvailability"].AppendValue(std::move(jsonUpdate));
             db.Table<Schema::TabletAvailabilityRestrictions>().Key(NodeId, changeType).Update<Schema::TabletAvailabilityRestrictions::MaxCount>(*maxCount);
             Node->SetTabletAvailabilityRestriction(changeType, *maxCount);
+            logAvailability(changeType, "set");
         }
         // For types the node does not report, reset can only remove an existing restriction
         if (resetType != TTabletTypes::TypeInvalid
-            && (Node->TabletAvailability.contains(resetType) || Node->TabletAvailabilityRestrictions.contains(resetType))) {
+            && (Node->TabletAvailability.contains(resetType) || Node->TabletAvailabilityRestrictions.contains(resetType)))
+        {
             ChangeRequest = true;
             eventDetails << "type=" << GetTabletTypeShortName(resetType) << " maxCount=default ";
-            NJson::TJsonValue jsonUpdate;
-            jsonUpdate["Type"] = GetTabletTypeShortName(resetType);
-            jsonUpdate["MaxCount"] = "[default]";
-            jsonOperation["TabletAvailability"].AppendValue(std::move(jsonUpdate));
             if (Node->ResetTabletAvailabilityRestriction(resetType)) {
                 db.Table<Schema::TabletAvailabilityRestrictions>()
                   .Key(NodeId, resetType)
@@ -2202,6 +2220,7 @@ public:
                   .Key(NodeId, resetType)
                   .Delete();
             }
+            logAvailability(resetType, "reset");
         }
         if (ChangeRequest) {
             Self->ObjectDistributions.RemoveNode(*Node);
@@ -2217,7 +2236,10 @@ public:
         if (ChangeRequest) {
             ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(R"({"status":"ok"})"));
         } else {
-            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(R"({"status":"error"})"));
+            NJson::TJsonValue result;
+            result["status"] = "error";
+            result["error"] = Error.empty() ? TString("No tablet availability restriction to change") : Error;
+            ctx.Send(Source, MakeRawHttpEvent(Status, NJson::WriteJson(result, false)));
         }
     }
 
@@ -6316,7 +6338,13 @@ public:
         if (Html) {
             TStringStream out;
             RenderHtml(out);
-            ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(out.Str()));
+            if (Result.Has("error")) {
+                ctx.Send(Source, MakeRawHttpEvent(THttpStatus::NOT_FOUND, out.Str(), "text/html"));
+            } else {
+                ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(out.Str()));
+            }
+        } else if (Result.Has("error")) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::NOT_FOUND, NJson::WriteJson(Result, false)));
         } else {
             ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(Result, false)));
         }
@@ -7517,7 +7545,11 @@ public:
             }
             TStringStream out;
             NJson::WriteJson(&out, &json);
-            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(out.Str()));
+            if (node == nullptr) {
+                ctx.Send(Source, MakeRawHttpEvent(THttpStatus::NOT_FOUND, out.Str()));
+            } else {
+                ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(out.Str()));
+            }
             return true;
         }
         TStringStream out;
@@ -7596,7 +7628,11 @@ document.querySelectorAll('#node-pages a').forEach(function(link) {
             out << "</table>";
         }
         out << "</body>";
-        ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(out.Str()));
+        if (node == nullptr) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::NOT_FOUND, out.Str(), "text/html"));
+        } else {
+            ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(out.Str()));
+        }
         return true;
     }
 

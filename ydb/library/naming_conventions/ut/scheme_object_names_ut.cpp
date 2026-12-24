@@ -1,4 +1,3 @@
-#include <ydb/library/naming_conventions/index_table_names.h>
 #include <ydb/library/naming_conventions/scheme_object_names.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -6,16 +5,6 @@
 namespace NKikimr::NNaming {
 
 Y_UNIT_TEST_SUITE(SchemeObjectNames) {
-
-    Y_UNIT_TEST(PersistentIndexTables) {
-        for (const auto name : {"indexImplTable", "indexImplLevelTable", "indexImplPostingTable",
-                "indexImplPrefixTable", "indexImplDocsTable", "indexImplDictTable", "indexImplStatsTable"}) {
-            UNIT_ASSERT_C(NTableIndex::IsPersistentImplTable(name), name);
-        }
-        for (const auto name : {"orders", "indexImplTable0build", "indexImplTablerowidsrc", "indexImplPostingTable1build"}) {
-            UNIT_ASSERT_C(!NTableIndex::IsPersistentImplTable(name), name);
-        }
-    }
 
     Y_UNIT_TEST(Names) {
         const struct {

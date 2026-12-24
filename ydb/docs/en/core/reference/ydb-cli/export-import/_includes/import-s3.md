@@ -16,7 +16,7 @@ Importing tables from an S3-compatible storage in other formats is possible usin
 
 {% include [conn_options_ref.md](../../commands/_includes/conn_options_ref.md) %}
 
-The `import s3` command creates each table from scratch, so the destination path for each table must be available. When directory import is enabled on the server (`EnableDirectoryImport`), the command creates missing directories, including empty ones. If the destination directory already exists, the command reuses it and preserves its current owner, permissions, and user attributes.
+Unlike the [`tools restore` command](../tools-restore.md), the `import s3` command always creates objects entirely, so for it to succeed, none of the imported objects (neither directories nor tables) must exist.
 
 If you need to load additional data into existing tables from S3, you can copy the S3 contents to a file system (for example, using [S3cmd](https://s3tools.org/s3cmd)) and use the [`tools restore` command](../tools-restore.md).
 
@@ -38,14 +38,8 @@ The S3 import command requires specifying [S3 connection parameters](../auth-s3.
 
 {% include [import-alternative-syntax.md](./import-alternative-syntax.md) %}
 
-- Use `source`, `src`, or `s` to specify the S3 key prefix of the directory or table to import.
-- Use `destination`, `dst`, or `d` to specify the destination path in the database.
-
-On Linux and macOS, adding `--item src=app,dst=/Root/shop` to the `import s3` command imports the contents of the `app` prefix into `/Root/shop`. The table `app/orders` is created at `/Root/shop/orders`. This table path must be available.
-
-On Linux and macOS, `--item src=/,dst=/Root/shop` selects the entire bucket. Directory metadata stored at the bucket root applies to `/Root/shop`.
-
-On Windows, `--item` selects only the specified object. Selecting a directory imports the directory alone. To restore a directory and its contents from a backup with a schema mapping, use `--source-prefix` with the backup prefix and `--include` with the directory path in the source database.
+- `source`, `src`, or `s` — the S3 key prefix with the imported directory or table.
+- `destination`, `dst`, or `d` — the path in the database for placing the imported directory or table. The final path element must not exist. All directories on the path will be created if they do not exist.
 
 {% include [import-alternative-syntax-warning.md](./import-alternative-syntax-warning.md) %}
 
@@ -61,8 +55,6 @@ On Windows, `--item` selects only the specified object. Selecting a directory im
 | `--encryption-key-file PATH` | Path to the file containing the encryption key (only for encrypted exports). This file is binary and must contain the exact number of bytes corresponding to the key length in the selected encryption algorithm (16 bytes for `AES-128-GCM`, 32 bytes for `AES-256-GCM` and `ChaCha20-Poly1305`). The key can also be passed via the `YDB_ENCRYPTION_KEY` environment variable, in hexadecimal string representation. |
 | `--list` | List objects in an existing export. |
 | `--format STRING` | Output format.<br/>Allowed values:<br/><ul><li>`pretty` — human-readable format (default);</li><li>`proto-json-base64` — [Protocol Buffers](https://en.wikipedia.org/wiki/Protocol_Buffers) in [JSON](https://en.wikipedia.org/wiki/JSON) format, binary strings encoded in [Base64](https://en.wikipedia.org/wiki/Base64).</li></ul> |
-
-Without a schema mapping, `--list` shows objects below the specified prefix. To see the empty directory `backup/archive`, use `--source-prefix backup --list`. Listing `backup/archive` returns an empty list. To restore the directory itself, use `--item src=backup/archive,dst=/Root/restored`.
 
 ## Running the import {#exec}
 

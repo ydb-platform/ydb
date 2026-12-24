@@ -4,7 +4,6 @@ option cc_enable_arenas = true;
 import "ydb/public/api/protos/annotations/sensitive.proto";
 import "ydb/public/api/protos/annotations/validation.proto";
 import "ydb/public/api/protos/ydb_operation.proto";
-import "ydb/public/api/protos/ydb_scheme.proto";
 
 import "google/protobuf/timestamp.proto";
 
@@ -117,10 +116,6 @@ message ExportToS3Settings {
             * The anonymized path for an encrypted export
         */
         string destination_prefix = 2;
-
-        // ExportItemsToS3 only. A nonzero type must match the resolved entry.
-        reserved 3;
-        Ydb.Scheme.Entry.Type expected_type = 4;
     }
 
     string endpoint = 1 [(required) = true];
@@ -179,9 +174,6 @@ message ExportToS3Settings {
 
     // Exclude schema secrets from the backup and skip their export checks.
     bool exclude_secrets = 20;
-
-    // Output only. True when the non-recursive ExportItems RPC created the operation.
-    bool explicit_items = 21;
 }
 
 message ExportToS3Result {
@@ -238,10 +230,6 @@ message ExportToFsSettings {
             * The anonymized path for an encrypted export
         */
         string destination_path = 2;
-
-        // ExportItemsToFs only. A nonzero type must match the resolved entry.
-        reserved 3;
-        Ydb.Scheme.Entry.Type expected_type = 4;
     }
 
     // Base path on FS where to write all export items
@@ -287,9 +275,6 @@ message ExportToFsSettings {
 
     // Exclude secrets from export operation and skip their export checks.
     bool exclude_secrets = 10;
-
-    // Output only. True when the non-recursive ExportItems RPC created the operation.
-    bool explicit_items = 11;
 }
 
 message ExportToFsResult {

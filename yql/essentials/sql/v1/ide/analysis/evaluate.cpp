@@ -110,6 +110,14 @@ public:
         return TPartialValue(GetText(ctx));
     }
 
+    std::any visitKeyword_pattern_uncompat(SQLv1::Keyword_pattern_uncompatContext* ctx) override {
+        return TPartialValue(GetText(ctx));
+    }
+
+    std::any visitKeyword_skip_uncompat(SQLv1::Keyword_skip_uncompatContext* ctx) override {
+        return TPartialValue(GetText(ctx));
+    }
+
     std::any visitTerminal(antlr4::tree::TerminalNode* node) override {
         switch (node->getSymbol()->getType()) {
             case SQLv1::TOKEN_ID_QUOTED:

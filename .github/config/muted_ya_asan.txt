@@ -30,6 +30,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs PhantomBlobs.TestTwoDeadSom
 ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs unittest.[*/*] chunk
 ydb/core/client/ut TFlatTest.SplitEmptyToMany
 ydb/core/client/ut unittest.[*/*] chunk
+ydb/core/fq/libs/wasm_services/ut TFqWasmModuleTest.ProfileJsonStackHandlesLongStringsWithinResponseLimit
 ydb/core/health_check/ut THealthCheckTest.Block42DisksOfSameDataCenterAreMergedByNode+block82
 ydb/core/health_check/ut THealthCheckTest.BlockParityFailureCounts-block82
 ydb/core/health_check/ut THealthCheckTest.TestStateStorageYellow
@@ -48,6 +49,8 @@ ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery15
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery20ScanTaskOverride
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery21
 ydb/core/kqp/executer_actor/ut unittest.[*/*] chunk
+ydb/core/kqp/runtime/scheduler/ut/simulator/ut py3test.sole chunk
+ydb/core/kqp/runtime/scheduler/ut/simulator/ut test_simulator.py.TestSimulator.test_api_handles_are_isolated
 ydb/core/kqp/script_executions/table_queries/ut ScriptExecutionsTest.GetOperationDuringAtomicUploadFinalization
 ydb/core/kqp/ut/arrow KqpScanArrowInChanels.AggregateEmptySum
 ydb/core/kqp/ut/arrow unittest.[*/*] chunk

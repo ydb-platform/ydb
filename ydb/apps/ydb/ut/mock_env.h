@@ -106,7 +106,7 @@ public:
         std::vector<std::pair<TString, Ydb::Scheme::Entry::Type>> Children;
     };
 
-    grpc::Status ListDirectory(grpc::ServerContext* context, const Ydb::Scheme::ListDirectoryRequest* request, Ydb::Scheme::ListDirectoryResponse* response) override {
+    grpc::Status ListDirectory(grpc::ServerContext* context, const Ydb::Scheme::ListDirectoryRequest* request, Ydb::Scheme::ListDirectoryResponse* response) {
         if (ExpectedDatabase) {
             CheckClientMetadata(context, "x-ydb-database", ExpectedDatabase);
         } else {
@@ -118,10 +118,6 @@ public:
             CheckNoClientMetadata(context, "x-ydb-auth-ticket");
         }
         CheckAuthContext(context);
-        if (SupportExplicitItems) {
-            CheckClientMetadata(context, "x-ydb-client-capabilities", "explicit-export-items");
-            context->AddTrailingMetadata("x-ydb-server-hints", "explicit-export-items");
-        }
         Ydb::Scheme::ListDirectoryResult res;
         auto directory = Directories.find(request->path());
         if (directory == Directories.end()) {
@@ -186,12 +182,10 @@ public:
         Token = token;
     }
 
-    void ClearExpectations() override {
+    void ClearExpectations() {
         ExpectedClientCert = Token = {};
         ExpectedDatabase = TEST_DATABASE;
         Directories.clear();
-        SupportExplicitItems = false;
-        ListDirectoryStatus = Ydb::StatusIds::SUCCESS;
     }
 
     void ExpectClientCert(const TString& cert) {
@@ -203,7 +197,6 @@ public:
     TString Token;
     TString ExpectedClientCert;
     THashMap<TString, TDirectory> Directories;
-    bool SupportExplicitItems = false;
 };
 
 class TAuthImpl : public TMockGrpcServiceBase<Ydb::Auth::V1::AuthService::Service> {

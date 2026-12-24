@@ -3,7 +3,6 @@
 #include "command.h"
 #include "ini_config/config.h"
 
-#include <util/generic/hash_set.h>
 #include <util/generic/maybe.h>
 #include <util/system/env.h>
 
@@ -69,22 +68,9 @@ struct TListS3Result {
     std::optional<TString> NextToken;
 };
 
-struct TS3BackupMetadata {
-    enum class EKind { Object, Directory, Export };
-    EKind Kind = EKind::Object;
-    THashSet<TString> IndexPrefixes;
-};
-
-struct TS3BackupMapping {
-    bool HasMappedRoot = false;
-    THashSet<TString> ExportPrefixes;
-};
-
 class IS3ClientWrapper {
 public:
     virtual TListS3Result ListObjectKeys(const TString& prefix, const std::optional<TString>& token) = 0;
-    virtual TS3BackupMetadata ReadBackupMetadata(const TString& metadataKey) = 0;
-    virtual TS3BackupMapping ReadBackupMapping(const TString& prefix) = 0;
     virtual ~IS3ClientWrapper() = default;
 };
 

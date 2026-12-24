@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import re
@@ -172,28 +173,38 @@ def validate_cfg(result):
             "os",
             "param",
             "langver",
+            "yql_select_test_mode",
             "gateway_cfg_patch",
             "yt_out_table_attr",
             ), "Unknown command in .cfg: %s" % (r[0])
+        if r[0] == "yql_select_test_mode":
+            assert len(r) == 2 and r[1] in ("default", "reverse", "skip_comparison"), \
+                "Invalid yql_select_test_mode setting: %s" % " ".join(r)
 
 
 def get_config(suite, case, cfg, data_path):
     assert data_path is not None
-    result = []
+
+    def read_config(name):
+        with open(os.path.join(data_path, suite, get_cfg_file(name, case))) as stream:
+            config = [line.split() for line in stream if line.strip()]
+        validate_cfg(config)
+        return config
+
+    config = read_config(cfg)
+    if cfg == 'default.txt':
+        return config
+
     try:
-        default_cfg = get_cfg_file('default.txt', case)
-        inherit = ['canonize_peephole', 'canonize_lineage', 'peephole_use_blocks', 'langver']
-        with open(os.path.join(data_path, suite, default_cfg)) as cfg_file_content:
-            result = [line.strip().split() for line in cfg_file_content.readlines() if line.strip() and line.strip().split()[0]]
-        validate_cfg(result)
-        result = [r for r in result if r[0] in inherit]
-    except IOError:
-        pass
-    cfg_file = get_cfg_file(cfg, case)
-    with open(os.path.join(data_path, suite, cfg_file)) as cfg_file_content:
-        result = [line.strip().split() for line in cfg_file_content.readlines() if line.strip()] + result
-    validate_cfg(result)
-    return result
+        defaults = read_config('default.txt')
+    except IOError as error:
+        if error.errno != errno.ENOENT:
+            raise
+        return config
+
+    inherit = {'canonize_peephole', 'canonize_lineage', 'peephole_use_blocks', 'langver', 'yql_select_test_mode'}
+    inherit.difference_update(entry[0] for entry in config)
+    return config + [entry for entry in defaults if entry[0] in inherit]
 
 
 def load_json_file_strip_comments(path):

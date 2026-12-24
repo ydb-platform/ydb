@@ -31,6 +31,7 @@ END DO
 
 * `RUN = (TRUE|FALSE)` — запустить запрос после создания, по умолчанию `TRUE`.
 * `RESOURCE_POOL = <resource_pool_name>` — имя [пула ресурсов](../../../concepts/glossary.md#resource-pool), в котором будет выполняться запрос.
+* `CHECKPOINT_INTERVAL = "<interval>"` — [интервал сохранения чекпоинтов](../../../dev/streaming-query/checkpoints.md#checkpoint-interval). Указывается неотрицательный интервал в формате ISO 8601, по умолчанию `"PT30S"` (30 секунд).
 
 Примеры создания потокового запроса [см. ниже](#examples).
 
@@ -140,6 +141,27 @@ WITH (
 
 END DO
 ```
+
+### Настройка интервала сохранения чекпоинтов {#example-checkpoint-interval}
+
+Запрос читает сообщения из топика `input_topic` и записывает их в топик `output_topic`. Интервал сохранения [чекпоинтов](../../../dev/streaming-query/checkpoints.md#checkpoint-interval) для этого запроса составляет 5 секунд.
+
+```yql
+CREATE STREAMING QUERY my_streaming_query WITH (
+    CHECKPOINT_INTERVAL = "PT5S"
+) AS
+DO BEGIN
+
+    INSERT INTO output_topic
+    SELECT
+        Data
+    FROM
+        input_topic;
+
+END DO
+```
+
+Если при замене запроса с помощью `CREATE OR REPLACE STREAMING QUERY` не указать `CHECKPOINT_INTERVAL`, будет использовано значение по умолчанию.
 
 ### Запуск в пуле ресурсов {#example-resource-pool}
 

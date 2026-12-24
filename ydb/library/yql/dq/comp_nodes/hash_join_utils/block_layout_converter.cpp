@@ -33,30 +33,14 @@ std::unique_ptr<arrow::Buffer> MakeBufferWithSize(int size, arrow::MemoryPool* p
     return buff;
 }
 
-struct TBitmapContext {
-    TVector<std::shared_ptr<arrow::Buffer>>& Buffers;
-    bool EqualNulls;
-    const ui8* Parent = nullptr;
-
-    // Parent is already aligned to logical row zero. Align the child in the same pass.
-    const ui8* GetBitmap(arrow::MemoryPool* pool, const arrow::ArrayData& array) const {
-        Y_ENSURE(!array.buffers.empty());
-        const auto& bitmap = array.buffers[0];
-        if (!bitmap) {
-            return Parent;
-        }
-        if (Parent) {
-            Buffers.push_back(ARROW_RESULT(arrow::internal::BitmapAnd(
-                pool, Parent, 0, bitmap->data(), array.offset, array.length, 0)));
-        } else if (array.offset) {
-            Buffers.push_back(ARROW_RESULT(arrow::AllocateBitmap(array.length, pool)));
-            arrow::internal::CopyBitmap(bitmap->data(), array.offset, array.length, Buffers.back()->mutable_data(), 0);
-        } else {
-            return bitmap->data();
-        }
-        return Buffers.back()->data();
+std::shared_ptr<arrow::Buffer> CopyBitmap(arrow::MemoryPool* pool, const std::shared_ptr<arrow::Buffer>& bitmap, int64_t offset, int64_t len) {
+    std::shared_ptr<arrow::Buffer> result = bitmap;
+    if (bitmap && offset != 0) {
+        result = ARROW_RESULT(arrow::AllocateBitmap(len, pool));
+        arrow::internal::CopyBitmap(bitmap->data(), offset, len, result->mutable_data(), 0);
     }
-};
+    return result;
+}
 
 struct IColumnDataExtractor {
     using TPtr = std::unique_ptr<IColumnDataExtractor>;
@@ -69,7 +53,7 @@ struct IColumnDataExtractor {
     // TupleLayout expects bitmaps aligned to logical row indices [0..length).
     // Therefore, when offset != 0, we must copy and shift the bitmap manually.
     // If offset == 0, the original bitmap can be reused.
-    virtual TVector<const ui8*> GetNullBitmapConst(std::shared_ptr<arrow::ArrayData> array, TBitmapContext ctx) = 0;
+    virtual TVector<const ui8*> GetNullBitmapConst(std::shared_ptr<arrow::ArrayData> array, TVector<std::shared_ptr<arrow::Buffer>>& nullBitmapRelocationBuffer) = 0;
     
     // For writing (Unpack): returns mutable pointers to new buffers
     virtual TVector<ui8*> GetColumnsData(std::shared_ptr<arrow::ArrayData> array) = 0;
@@ -106,8 +90,22 @@ public:
 		return { reinterpret_cast<const ui8*>(array->GetValues<TLayout>(1)) };
 	}
 
-    TVector<const ui8*> GetNullBitmapConst(std::shared_ptr<arrow::ArrayData> array, TBitmapContext ctx) override {
-        return {ctx.GetBitmap(Pool_, *array)};
+    TVector<const ui8*> GetNullBitmapConst(std::shared_ptr<arrow::ArrayData> array, TVector<std::shared_ptr<arrow::Buffer>>& nullBitmapRelocationBuffer) override {
+        Y_ENSURE(array->buffers.size() > 0);
+
+        const auto& bitmap = array->buffers[0];
+        if (!bitmap) {
+            return { nullptr };
+        }
+
+        const int64_t offset = array->offset;
+        if (!offset) {
+            return { bitmap->data() };
+        }
+
+        auto result = CopyBitmap(Pool_, bitmap, offset, array->length);
+        nullBitmapRelocationBuffer.push_back(result);
+        return { result->data() };
     }
 
     TVector<ui8*> GetColumnsData(std::shared_ptr<arrow::ArrayData> array) override {
@@ -172,8 +170,22 @@ public:
 		return { reinterpret_cast<const ui8*>(array->GetValues<NUdf::TUnboxedValue>(1)) };
 	}
 
-    TVector<const ui8*> GetNullBitmapConst(std::shared_ptr<arrow::ArrayData> array, TBitmapContext ctx) override {
-        return {ctx.GetBitmap(Pool_, *array)};
+    TVector<const ui8*> GetNullBitmapConst(std::shared_ptr<arrow::ArrayData> array, TVector<std::shared_ptr<arrow::Buffer>>& nullBitmapRelocationBuffer) override {
+        Y_ENSURE(array->buffers.size() > 0);
+
+        const auto& bitmap = array->buffers[0];
+        if (!bitmap) {
+            return { nullptr };
+        }
+
+        const int64_t offset = array->offset;
+        if (!offset) {
+            return { bitmap->data() };
+        }
+
+        auto result = CopyBitmap(Pool_, bitmap, offset, array->length);
+        nullBitmapRelocationBuffer.push_back(result);
+        return { result->data() };
     }
 
     TVector<ui8*> GetColumnsData(std::shared_ptr<arrow::ArrayData> array) override {
@@ -236,13 +248,14 @@ public:
         return {nullptr};
     }
 
-    TVector<const ui8*> GetNullBitmapConst(std::shared_ptr<arrow::ArrayData> array, TBitmapContext ctx) override {
+    TVector<const ui8*> GetNullBitmapConst(std::shared_ptr<arrow::ArrayData> array, TVector<std::shared_ptr<arrow::Buffer>>& nullBitmapRelocationBuffer) override {
         if constexpr (IsNull) {
             auto bitmap = NYql::NUdf::MakeDenseFalseBitmap(array->length, Pool_);
-            ctx.Buffers.push_back(bitmap);
+            nullBitmapRelocationBuffer.push_back(bitmap);
             return {bitmap->data()};
         } else {
-            return {ctx.Parent};
+            Y_UNUSED(array, nullBitmapRelocationBuffer);
+            return {nullptr};
         }
     }
 
@@ -298,8 +311,22 @@ public:
         return {offsets, values};
     }
 
-    TVector<const ui8*> GetNullBitmapConst(std::shared_ptr<arrow::ArrayData> array, TBitmapContext ctx) override {
-        return {ctx.GetBitmap(Pool_, *array), nullptr};
+    TVector<const ui8*> GetNullBitmapConst(std::shared_ptr<arrow::ArrayData> array, TVector<std::shared_ptr<arrow::Buffer>>& nullBitmapRelocationBuffer) override {
+        Y_ENSURE(array->buffers.size() > 0);
+
+        const auto& bitmap = array->buffers[0];
+        if (!bitmap) {
+            return { nullptr, nullptr };
+        }
+
+        const int64_t offset = array->offset;
+        if (!offset) {
+            return { bitmap->data(), nullptr };
+        }
+
+        auto result = CopyBitmap(Pool_, bitmap, offset, array->length);
+        nullBitmapRelocationBuffer.push_back(result);
+        return { result->data(), nullptr };
     }
 
     TVector<ui8*> GetColumnsData(std::shared_ptr<arrow::ArrayData> array) override {
@@ -377,22 +404,34 @@ public:
         return childrenData;
     }
 
-    TVector<const ui8*> GetNullBitmapConst(std::shared_ptr<arrow::ArrayData> array, TBitmapContext ctx) override {
+    TVector<const ui8*> GetNullBitmapConst(std::shared_ptr<arrow::ArrayData> array, TVector<std::shared_ptr<arrow::Buffer>>& nullBitmapRelocationBuffer) override {
         Y_ENSURE(array->buffers.size() == 1);
         Y_ENSURE(array->child_data.size() == Children_.size());
 
-        const ui8* bitmap = Nullable ? ctx.GetBitmap(Pool_, *array) : ctx.Parent;
-        TVector<const ui8*> childrenData{bitmap};
-        // EqualNulls must ignore both the values and the validity of fields hidden by a null parent.
-        if (ctx.EqualNulls) {
-            ctx.Parent = bitmap;
-        }
-        for (size_t i = 0; i < Children_.size(); i++) {
-            auto data = Children_[i]->GetNullBitmapConst(array->child_data[i], ctx);
-            childrenData.insert(childrenData.end(), data.begin(), data.end());
+        TVector<const ui8*> bitmaps{nullptr};
+        for (size_t i = 0; i < Children_.size(); ++i) {
+            auto child = Children_[i]->GetNullBitmapConst(array->child_data[i], nullBitmapRelocationBuffer);
+            bitmaps.insert(bitmaps.end(), child.begin(), child.end());
         }
 
-        return childrenData;
+        if (!Nullable || !array->GetNullCount()) {
+            return bitmaps;
+        }
+
+        auto parent = CopyBitmap(Pool_, array->buffers[0], array->offset, array->length);
+        nullBitmapRelocationBuffer.push_back(parent);
+        bitmaps[0] = parent->data();
+        for (size_t i = 1; i < bitmaps.size(); ++i) {
+            if (!bitmaps[i]) {
+                bitmaps[i] = parent->data();
+                continue;
+            }
+            auto combined = ARROW_RESULT(arrow::internal::BitmapAnd(
+                Pool_, parent->data(), 0, bitmaps[i], 0, array->length, 0));
+            nullBitmapRelocationBuffer.push_back(combined);
+            bitmaps[i] = combined->data();
+        }
+        return bitmaps;
     }
 
     TVector<ui8*> GetColumnsData(std::shared_ptr<arrow::ArrayData> array) override {
@@ -431,10 +470,8 @@ public:
 
     std::shared_ptr<arrow::ArrayData> ReserveArray(const TVector<ui64>& bytes, ui32 len, [[maybe_unused]] bool isBitmapNull = false) override {
         std::shared_ptr<arrow::Buffer> nullBitmap;
-        if constexpr (Nullable) {
-            if (!isBitmapNull) {
-                nullBitmap = NUdf::AllocateBitmapWithReserve(len, Pool_);
-            }
+        if (Nullable && !isBitmapNull) {
+            nullBitmap = NUdf::AllocateBitmapWithReserve(len, Pool_);
         }
         std::vector<std::shared_ptr<arrow::ArrayData>> reservedChildren;
         size_t offset = 1;
@@ -450,7 +487,6 @@ public:
     }
 
     void AppendInnerExtractors(std::vector<IColumnDataExtractor*>& extractors) override {
-        // An outer join can make only one side optional. Keep the key bitmap positions identical.
         extractors.push_back(this);
         for (auto& child: Children_) {
             child->AppendInnerExtractors(extractors);
@@ -481,7 +517,6 @@ public:
     }
 };
 
-// Arrow represents an external optional as a nullable struct with one field.
 class TExternalOptionalColumnDataExtractor : public TTupleColumnDataExtractor<true> {
 public:
     TExternalOptionalColumnDataExtractor(
@@ -504,8 +539,8 @@ public:
         NotImplemented();
     }
 
-    TVector<const ui8*> GetNullBitmapConst(std::shared_ptr<arrow::ArrayData> array, TBitmapContext ctx) override {
-        Y_UNUSED(array, ctx);
+    TVector<const ui8*> GetNullBitmapConst(std::shared_ptr<arrow::ArrayData> array, TVector<std::shared_ptr<arrow::Buffer>>& nullBitmapRelocationBuffer) override {
+        Y_UNUSED(array, nullBitmapRelocationBuffer);
         NotImplemented();
     }
 
@@ -609,7 +644,7 @@ class TBlockLayoutConverter : public IBlockLayoutConverter {
             auto data = Extractors_[i]->GetColumnsDataConst(column.array());
             columnsData.insert(columnsData.end(), data.begin(), data.end());
 
-            auto nullBitmap = Extractors_[i]->GetNullBitmapConst(column.array(), {nullBitmapRelocationBuffer, EqualNulls_[i]});
+            auto nullBitmap = Extractors_[i]->GetNullBitmapConst(column.array(), nullBitmapRelocationBuffer);
             columnsNullBitmap.insert(columnsNullBitmap.end(), nullBitmap.begin(), nullBitmap.end());
             if (nullBitmap.front() != nullptr) {
                 IsBitmapNull_[i] = false;
@@ -629,7 +664,6 @@ public:
         , InnerMapping_(Extractors_.size())
         , RememberNullBitmaps_(rememberNullBitmaps)
         , IsBitmapNull_(Extractors_.size(), true)
-        , EqualNulls_(Extractors_.size(), false)
     {
         Y_ENSURE(roles.size() == Extractors_.size());
 
@@ -740,11 +774,9 @@ public:
     }
 
     void ApplyEqualNulls(const TVector<ui32>& equalNullsJoinKeys) override {
-        EqualNulls_.assign(Extractors_.size(), false);
         TVector<ui32> flattened;
         for (ui32 inputColumn : equalNullsJoinKeys) {
             Y_ENSURE(inputColumn < InnerMapping_.size(), "EqualNulls column index is out of range");
-            EqualNulls_[inputColumn] = true;
             const auto& mapping = InnerMapping_[inputColumn];
             flattened.insert(flattened.end(), mapping.begin(), mapping.end());
         }
@@ -763,7 +795,6 @@ private:
     THolder<NPackedTuple::TTupleLayout> TupleLayout_;
     bool RememberNullBitmaps_;
     TVector<bool> IsBitmapNull_;
-    TVector<bool> EqualNulls_;
 };
 
 } // anonymous namespace

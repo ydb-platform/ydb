@@ -1688,93 +1688,53 @@ TJoinTestData CompositeNullTupleKeyTestData(EJoinKind kind, bool optionalOuter, 
     TType* optInt = pb.NewOptionalType(idType);
     TType* tupleType = pb.NewTupleType({optInt, optInt});
     TType* keyType = optionalOuter ? pb.NewOptionalType(tupleType) : tupleType;
-    TType* rightKeyOutType = optionalOuter ? keyType : pb.NewOptionalType(keyType);
-
     const auto optI32 = [&](std::optional<i32> v) {
         return v ? pb.NewOptional(pb.NewDataLiteral<i32>(*v)) : pb.NewEmptyOptional(optInt);
     };
-    const auto makeKey = [&](std::optional<std::pair<std::optional<i32>, std::optional<i32>>> v) {
-        if (!v) {
-            return pb.NewEmptyOptional(keyType);
-        }
-        auto t = pb.NewTuple({optI32(v->first), optI32(v->second)});
-        return optionalOuter ? pb.NewOptional(t) : t;
-    };
-    const auto makeRightKeyOut = [&](std::optional<std::pair<std::optional<i32>, std::optional<i32>>> v) {
-        if (!v) {
-            return pb.NewEmptyOptional(rightKeyOutType);
-        }
-        auto t = pb.NewTuple({optI32(v->first), optI32(v->second)});
-        return pb.NewOptional(t);
+    const auto key = [&](std::optional<i32> x, std::optional<i32> y) {
+        auto tuple = pb.NewTuple({optI32(x), optI32(y)});
+        return optionalOuter ? pb.NewOptional(tuple) : tuple;
     };
     const auto makeList = [&](TType* rowType, TRuntimeNode::TList items) {
         const auto list = pb.NewList(rowType, items);
         return TypeAndValue{list.GetStaticType(), setup.BuildGraph(list)->GetValue()};
     };
 
-    TType* leftRowType = pb.NewTupleType({optInt, keyType});
-    TType* rightRowType = pb.NewTupleType({idType, keyType});
-    // A null payload must not be interpreted as the extra key bit of the padded side.
     TRuntimeNode::TList leftRows = {
-        pb.NewTuple({optI32(std::nullopt), makeKey(std::pair<std::optional<i32>, std::optional<i32>>{10, 0})}),
-        pb.NewTuple({optI32(2), makeKey(std::pair<std::optional<i32>, std::optional<i32>>{std::nullopt, 2})}),
-        pb.NewTuple({optI32(3), makeKey(std::pair<std::optional<i32>, std::optional<i32>>{30, 3})}),
+        pb.NewTuple({optI32(std::nullopt), key(10, 0)}),
+        pb.NewTuple({optI32(2), key(std::nullopt, 2)}),
+        pb.NewTuple({optI32(3), key(30, 3)}),
     };
     TRuntimeNode::TList rightRows = {
-        pb.NewTuple({pb.NewDataLiteral<i32>(-1), makeKey(std::pair<std::optional<i32>, std::optional<i32>>{10, 0})}),
-        // The last key bit must still distinguish (10, NULL) from (10, 0) when building on the left.
-        pb.NewTuple({pb.NewDataLiteral<i32>(-3), makeKey(std::pair<std::optional<i32>, std::optional<i32>>{10, std::nullopt})}),
-        pb.NewTuple({pb.NewDataLiteral<i32>(-2), makeKey(std::pair<std::optional<i32>, std::optional<i32>>{std::nullopt, 2})}),
+        pb.NewTuple({pb.NewDataLiteral<i32>(-1), key(10, 0)}),
+        pb.NewTuple({pb.NewDataLiteral<i32>(-2), key(std::nullopt, 2)}),
+        pb.NewTuple({pb.NewDataLiteral<i32>(-3), key(10, std::nullopt)}),
     };
     if (optionalOuter) {
-        leftRows.push_back(pb.NewTuple({optI32(4), makeKey(std::nullopt)}));
-        rightRows.push_back(pb.NewTuple({pb.NewDataLiteral<i32>(-4), makeKey(std::nullopt)}));
+        leftRows.push_back(pb.NewTuple({optI32(4), pb.NewEmptyOptional(keyType)}));
+        rightRows.push_back(pb.NewTuple({pb.NewDataLiteral<i32>(-4), pb.NewEmptyOptional(keyType)}));
     }
 
-    td.Left = makeList(leftRowType, std::move(leftRows));
-    td.Right = makeList(rightRowType, std::move(rightRows));
+    td.Left = makeList(pb.NewTupleType({optInt, keyType}), std::move(leftRows));
+    td.Right = makeList(pb.NewTupleType({idType, keyType}), std::move(rightRows));
 
     if (kind == EJoinKind::Inner) {
-        TType* resRowType = pb.NewTupleType({optInt, keyType, idType, keyType});
-        td.Result = makeList(resRowType, {
-            pb.NewTuple({
-                optI32(std::nullopt),
-                makeKey(std::pair<std::optional<i32>, std::optional<i32>>{10, 0}),
-                pb.NewDataLiteral<i32>(-1),
-                makeKey(std::pair<std::optional<i32>, std::optional<i32>>{10, 0}),
-            }),
+        td.Result = makeList(pb.NewTupleType({optInt, keyType, idType, keyType}), {
+            pb.NewTuple({optI32(std::nullopt), key(10, 0), pb.NewDataLiteral<i32>(-1), key(10, 0)}),
         });
     } else {
-        TType* resRowType = pb.NewTupleType({optInt, keyType, optInt, rightKeyOutType});
-        TRuntimeNode::TList resRows = {
-            pb.NewTuple({
-                optI32(std::nullopt),
-                makeKey(std::pair<std::optional<i32>, std::optional<i32>>{10, 0}),
-                optI32(-1),
-                makeRightKeyOut(std::pair<std::optional<i32>, std::optional<i32>>{10, 0}),
-            }),
-            pb.NewTuple({
-                optI32(2),
-                makeKey(std::pair<std::optional<i32>, std::optional<i32>>{std::nullopt, 2}),
-                optI32(std::nullopt),
-                makeRightKeyOut(std::nullopt),
-            }),
-            pb.NewTuple({
-                optI32(3),
-                makeKey(std::pair<std::optional<i32>, std::optional<i32>>{30, 3}),
-                optI32(std::nullopt),
-                makeRightKeyOut(std::nullopt),
-            }),
+        auto* rightKeyType = pb.NewOptionalType(tupleType);
+        const auto rightKey = optionalOuter ? key(10, 0) : pb.NewOptional(key(10, 0));
+        const auto nullKey = pb.NewEmptyOptional(rightKeyType);
+        TRuntimeNode::TList rows = {
+            pb.NewTuple({optI32(std::nullopt), key(10, 0), optI32(-1), rightKey}),
+            pb.NewTuple({optI32(2), key(std::nullopt, 2), optI32(std::nullopt), nullKey}),
+            pb.NewTuple({optI32(3), key(30, 3), optI32(std::nullopt), nullKey}),
         };
         if (optionalOuter) {
-            resRows.push_back(pb.NewTuple({
-                optI32(4),
-                makeKey(std::nullopt),
-                optI32(std::nullopt),
-                makeRightKeyOut(std::nullopt),
-            }));
+            rows.push_back(pb.NewTuple({optI32(4), nullKey, optI32(std::nullopt), nullKey}));
         }
-        td.Result = makeList(resRowType, std::move(resRows));
+        td.Result = makeList(pb.NewTupleType({optInt, keyType, optInt, rightKeyType}), std::move(rows));
     }
 
     td.LeftKeyColmns = {1};

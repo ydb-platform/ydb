@@ -1,12 +1,11 @@
 #include "cracked_page.h"
 
+#include <ydb/core/util/wildcard.h>
 #include <ydb/library/actors/http/http.h>
 
-#include <contrib/libs/re2/re2/re2.h>
 #include <library/cpp/string_utils/url/url.h>
 
 #include <util/string/ascii.h>
-#include <util/string/subst.h>
 
 namespace NMVP {
 
@@ -24,15 +23,6 @@ bool HasExplicitPort(TStringBuf address) {
     // IPv6 colons belong to the hostname; a port follows the closing bracket.
     const size_t closingBracket = address.rfind(']');
     return closingBracket != TStringBuf::npos && closingBracket < lastColon;
-}
-
-bool MatchesFullWildcard(TStringBuf value, TStringBuf pattern) {
-    // Treat everything literally except '*' (any sequence) and '?' (one character).
-    std::string expression = RE2::QuoteMeta(re2::StringPiece(pattern.data(), pattern.size()));
-    SubstGlobal(expression, "\\*", ".*");
-    SubstGlobal(expression, "\\?", ".");
-    const RE2 regex(expression);
-    return RE2::FullMatch(re2::StringPiece(value.data(), value.size()), regex);
 }
 
 } // namespace
@@ -120,11 +110,11 @@ bool TCrackedPage::IsRequestedHostAllowed(const std::vector<TString>& allowedPro
         TString allowedHostname;
         ui16 allowedPort = 0;
         NHttp::CrackAddress(pattern, allowedHostname, allowedPort);
-        if (!MatchesFullWildcard(hostname, allowedHostname)) {
+        if (!NKikimr::IsMatchesWildcard(hostname, allowedHostname, /*fullMatch*/ true)) {
             continue;
         }
         // Host-only rules allow any port. Rules with a port must also match it.
-        if (HasExplicitPort(pattern) && !MatchesFullWildcard(Host, pattern)) {
+        if (HasExplicitPort(pattern) && !NKikimr::IsMatchesWildcard(Host, pattern, /*fullMatch*/ true)) {
             continue;
         }
         return true;

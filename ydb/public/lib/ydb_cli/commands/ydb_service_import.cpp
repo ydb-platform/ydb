@@ -251,7 +251,7 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
             // --item addresses a physical S3 prefix, including backups without
             // SchemaMapping. Collect all pages before classifying metadata-only
             // prefixes so a later scheme.pb never yields a duplicate object.
-            enum class EObjectKind { Unknown, Directory, Leaf };
+            enum class EObjectKind { Unknown, Directory, Export, Leaf };
             struct TMarkers {
                 EObjectKind Kind = EObjectKind::Unknown;
                 TString MappedSource;
@@ -319,7 +319,7 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                     if (mapping.ExportPrefixes.contains(key)) {
                         return EMappingMatch::Object;
                     }
-                    if (mapping.ExportPrefixes.contains(TString(ancestor)) || (root == ancestor && mapping.HasMappedRoot)) {
+                    if (mapping.ExportPrefixes.contains(TString(ancestor)) || (root == ancestor && !mapping.ExportPrefixes.empty())) {
                         match = EMappingMatch::AncestorOnly;
                     }
                 }
@@ -388,14 +388,16 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 // children are independent objects or private index tables.
                 const bool indexName = marker.Table && NKikimr::NTableIndex::IsPersistentImplTable(name);
                 const bool possibleIndex = indexName && ancestor && ancestor->Table
-                    && (ancestor->Kind == EObjectKind::Directory || nestedDirectory)
+                    && (ancestor->Kind == EObjectKind::Directory || ancestor->Kind == EObjectKind::Export || nestedDirectory)
                     && (!excluded || hasSelectedChildren(key));
                 const bool classify = (!excluded && (!marker.Scheme || possibleIndex || underLeaf || mappedRoots.contains(key)))
                     || (marker.Metadata && hasSelectedChildren(key));
                 const bool directory = marker.Kind == EObjectKind::Directory || marker.MappedSource
                     || (marker.Metadata && classify && readMetadata(key, marker) == EMetadata::Directory);
                 if (!directory && marker.Contents && marker.Contents->Kind == EMetadata::Export) {
-                    // A backup header is not a table, even if an old scheme.pb survived.
+                    // A backup header replaces a table just as a directory does.
+                    // Its mapping can still disambiguate old implementation tables.
+                    marker.Kind = EObjectKind::Export;
                     continue;
                 }
                 if (underLeaf && ancestor->Contents && !excluded) {

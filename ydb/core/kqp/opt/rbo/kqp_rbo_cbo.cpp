@@ -134,7 +134,6 @@ bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& no
 
     auto* read = rightSide->Read.Get();
     auto* rightFilter = rightSide->Filter.Get();
-    Y_ENSURE(read->Props.Metadata, "Lookup applicability requires Read metadata");
 
     THashSet<TString> rightJoinKeys;
     for (const auto& joinCol : joinColumns) {

@@ -37,8 +37,16 @@ public:
     // grouping keys whose ID and global value provenance remain unchanged.
     TMappedIUs<ui32> HintRelations;
     ui32 ColumnsCount = 0;
-    // nullopt means no known shuffle. An engaged list records the ordered
-    // shuffle keys, including [] for a gather, merge or broadcast.
+
+    // Output partitioning guaranteed by the current plan. Parents and CBO can
+    // rely on it even before stage assignment. ComputeMetadata treats explicit
+    // LeftShuffleBy and RightShuffleBy requests as enforced and derives compatible
+    // keys when the join leaves them unset. After stage assignment it uses the
+    // actual input connections.
+    //
+    // nullopt means unknown partitioning. A nonempty list gives the hash keys
+    // in order. An empty list means no partition keys, as after a gather,
+    // merge or broadcast.
     std::optional<TOrderedIUs<>> ShuffledByColumns;
 
     TString ToString(ui32 printOptions, const TInfoUnitRegistry& registry);

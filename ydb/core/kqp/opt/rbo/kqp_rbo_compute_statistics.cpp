@@ -40,8 +40,7 @@ std::optional<TOrderedIUs<>> GetInputShuffling(const IOperator& op, const TPlanP
             return std::nullopt;
         }
     }
-    const auto& input = op.GetChild(childIndex)->Props.Metadata;
-    return input ? input->ShuffledByColumns : std::nullopt;
+    return op.GetChild(childIndex)->Props.Metadata->ShuffledByColumns;
 }
 
 // A stage fed by several Map connections can claim only a shuffle shared by
@@ -74,10 +73,10 @@ bool TrySetCommonMapShuffle(IOperator& op, const TPlanProps& props) {
             if (!edge || !isMap(edge) || !maps.insert(edge->Id()).second) {
                 continue;
             }
-            const auto& metadata = input->Props.Metadata;
+            const auto& shuffle = input->Props.Metadata->ShuffledByColumns;
             if (maps.size() == 1) {
-                common = metadata ? metadata->ShuffledByColumns : std::nullopt;
-            } else if (!metadata || common != metadata->ShuffledByColumns) {
+                common = shuffle;
+            } else if (common != shuffle) {
                 op.Props.Metadata->ShuffledByColumns.reset();
                 return true;
             }
@@ -92,7 +91,7 @@ bool TrySetCommonMapShuffle(IOperator& op, const TPlanProps& props) {
 
 void InheritInputMetadata(IUnaryOperator& op, const TPlanProps& props) {
     op.Props.Metadata = op.GetInput()->Props.Metadata;
-    if (op.Props.Metadata && op.Props.StageId) {
+    if (op.Props.StageId) {
         op.Props.Metadata->ShuffledByColumns = GetInputShuffling(op, props);
     }
 }
@@ -323,10 +322,8 @@ TOptimizerStatistics BuildLookupTableStatistics(const TOpTableLookup& lookup, co
 void IUnaryOperator::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
     InheritInputMetadata(*this, planProps);
-    if (Props.Metadata) {
-        Props.Metadata->SourceStatsColumns.IntersectWith(GetOutputIUs());
-        Props.Metadata->HintRelations.RetainKeys(GetOutputIUs());
-    }
+    Props.Metadata->SourceStatsColumns.IntersectWith(GetOutputIUs());
+    Props.Metadata->HintRelations.RetainKeys(GetOutputIUs());
 }
 
 /**
@@ -341,9 +338,6 @@ void IUnaryOperator::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) 
 
 void TOpTableEffect::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     IUnaryOperator::ComputeMetadata(ctx, planProps);
-    if (!Props.Metadata) {
-        Props.Metadata = TRBOMetadata();
-    }
 
     const auto& table = ctx.KqpCtx.Tables->ExistingTable(ctx.KqpCtx.Cluster, TKqpTable(Table).Path());
     switch (table.Metadata->Kind) {
@@ -362,7 +356,7 @@ void TOpTableEffect::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 void TOpReplicate::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
     InheritInputMetadata(*this, planProps);
-    if (!Props.StageId && Props.Metadata) {
+    if (!Props.StageId) {
         if (IsMaterializedReplicateOutput(*this)) {
             Props.Metadata->ShuffledByColumns.reset();
         } else if (IsReplicatedRead(*GetInput())) {
@@ -370,7 +364,7 @@ void TOpReplicate::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
             Props.Metadata->ShuffledByColumns.emplace();
         }
     }
-    if (IsPrimary() || !Props.Metadata) {
+    if (IsPrimary()) {
         return;
     }
     const auto& bindings = GetRebindings();
@@ -428,7 +422,7 @@ void TOpTableLookup::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     const auto& tableData = ctx.KqpCtx.Tables->ExistingTable(ctx.KqpCtx.Cluster, path.Value());
 
     Props.Metadata = TRBOMetadata();
-    if (IsJoin() && GetInput()->Props.Metadata.has_value()) {
+    if (IsJoin()) {
         InheritInputMetadata(*this, planProps);
     } else if (Props.StageId) {
         Props.Metadata->ShuffledByColumns = GetInputShuffling(*this, planProps);
@@ -462,9 +456,7 @@ void TOpTableLookup::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 
 void TOpIndexLookupJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     IUnaryOperator::ComputeMetadata(ctx, planProps);
-    if (Props.Metadata) {
-        Props.Metadata->LogicalCard = ELogicalCardinality::ZeroOrMore;
-    }
+    Props.Metadata->LogicalCard = ELogicalCardinality::ZeroOrMore;
 }
 
 /***
@@ -492,7 +484,7 @@ void TOpIndexLookupJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planPro
             break;
         }
     }
-    if (lookups.empty() || !left->Props.Statistics.has_value() || !left->Props.Metadata.has_value()) {
+    if (lookups.empty() || !left->Props.Statistics.has_value()) {
         IUnaryOperator::ComputeStatistics(ctx, planProps);
         return;
     }
@@ -582,7 +574,6 @@ void TOpEmptySource::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 void TOpEmptySource::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
     Y_UNUSED(planProps);
-    Y_ENSURE(Props.Metadata.has_value());
     Props.Statistics = TRBOStatistics();
     const bool empty = Props.Metadata->LogicalCard == ELogicalCardinality::Zero;
     Props.Statistics->ERows = empty ? 0.0 : 1.0;
@@ -595,18 +586,17 @@ void TOpEmptySource::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) 
  * This method also fetches Nrows and ByteSize statistics
  */
 void TOpRead::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
-    auto readTable = TKqpTable(TableCallable);
-    auto path = readTable.Path();
+    Props.Metadata = TRBOMetadata();
+    Props.Metadata->ColumnsCount = GetColumns().Size();
 
+    auto readTable = TKqpTable(TableCallable);
     if (readTable.PathId() == "") {
-        // CTAS don't have created table during compilation.
+        // The CTAS table does not exist yet. Only the output columns are known.
         return;
     }
 
-    Props.Metadata = TRBOMetadata();
-
+    auto path = readTable.Path();
     const auto& tableData = ctx.KqpCtx.Tables->ExistingTable(ctx.KqpCtx.Cluster, path.Value());
-    Props.Metadata->ColumnsCount = GetColumns().Size();
     const auto bindings = AddSourceLineage(planProps.ColumnLineage, *Props.Metadata, GetColumns(), planProps.InfoUnitRegistry, path.StringValue(), Alias);
     Props.Metadata->KeyColumns = ResolveStorageColumns(tableData.Metadata->KeyColumnNames, bindings).value_or(TOrderedIUs<>{});
 
@@ -634,11 +624,13 @@ void TOpRead::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
  * Add cost and statistics info for read operator
  */
 void TOpRead::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
-    if (!Props.Metadata.has_value()) {
+    auto readTable = TKqpTable(TableCallable);
+    if (readTable.PathId() == "") {
+        Props.Statistics.reset();
+        Props.Cost.reset();
         return;
     }
 
-    auto readTable = TKqpTable(TableCallable);
     auto path = readTable.Path();
     const auto& tableData = ctx.KqpCtx.Tables->ExistingTable(ctx.KqpCtx.Cluster, path.Value());
 
@@ -701,10 +693,6 @@ void TOpRead::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
 void TOpFilter::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
     InheritInputMetadata(*this, planProps);
-    if (!Props.Metadata) {
-        return;
-    }
-
     auto newCard = Props.Metadata->LogicalCard;
 
     switch( Props.Metadata->LogicalCard) {
@@ -727,7 +715,7 @@ void TOpFilter::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
  */
 void TOpFilter::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
-    if (!GetInput()->Props.Statistics.has_value() || !Props.Metadata.has_value()) {
+    if (!GetInput()->Props.Statistics.has_value()) {
         return;
     }
 
@@ -753,9 +741,6 @@ void TOpFilter::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
  */
 void TOpMap::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
-    if (!GetInput()->Props.Metadata.has_value()) {
-        return;
-    }
     const auto& inputMetadata = *GetInput()->Props.Metadata;
     Props.Metadata = TRBOMetadata();
 
@@ -794,7 +779,7 @@ void TOpMap::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 void TOpMap::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
     Y_UNUSED(planProps);
-    if (!GetInput()->Props.Statistics.has_value() || !Props.Metadata.has_value()) {
+    if (!GetInput()->Props.Statistics.has_value()) {
         return;
     }
 
@@ -819,10 +804,6 @@ void TOpMap::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
  * Compute metadata for aggregare operator
  */
 void TOpAggregate::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
-    if (!GetInput()->Props.Metadata.has_value()) {
-        return;
-    }
-
     const auto& inputMetadata = *GetInput()->Props.Metadata;
 
     Props.Metadata = TRBOMetadata();
@@ -877,7 +858,7 @@ void TOpAggregate::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 
 void TOpWindow::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     IUnaryOperator::ComputeMetadata(ctx, planProps);
-    if (!Props.StageId && Props.Metadata) {
+    if (!Props.StageId) {
         // Stage assignment shuffles by the partition keys or gathers a single partition.
         Props.Metadata->ShuffledByColumns = GetPartitionKeys();
     }
@@ -886,15 +867,11 @@ void TOpWindow::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 void TOpGroupingSets::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
     InheritInputMetadata(*this, planProps);
-    if (!Props.Metadata) {
-        return;
-    }
     auto& metadata = *Props.Metadata;
     // The child aggregate defines the branches; its output is not the input
     // stream consumed by those branches. Sum their bounds over the source.
     const auto& aggregate = CastOperator<TOpAggregate>(*GetInput());
-    const auto& sourceMetadata = aggregate.GetInput()->Props.Metadata;
-    const auto sourceCard = sourceMetadata ? sourceMetadata->LogicalCard : ELogicalCardinality::ZeroOrMore;
+    const auto sourceCard = aggregate.GetInput()->Props.Metadata->LogicalCard;
     TCardinalityBounds bounds{0, 0};
     for (const auto& keys : GetGroupingSets()) {
         const auto branch = TCardinalityBounds::From(keys.Empty() && aggregate.GetAggregationPhase() != EOpPhase::Intermediate
@@ -937,7 +914,7 @@ void TOpGroupingSets::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 void TOpAggregate::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
     Y_UNUSED(planProps);
-    if (!GetInput()->Props.Statistics.has_value() || !Props.Metadata.has_value()) {
+    if (!GetInput()->Props.Statistics.has_value()) {
         return;
     }
 
@@ -971,10 +948,6 @@ void TOpAggregate::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
 }
 
 void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
-    if (!GetLeftInput()->Props.Metadata.has_value() || !GetRightInput()->Props.Metadata.has_value()) {
-        return;
-    }
-
     Props.Metadata = TRBOMetadata();
 
     // FIXME: Compute decent logical cardinality
@@ -1128,10 +1101,6 @@ void TOpJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
 void TOpDependentJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
     Y_UNUSED(planProps);
-    if (!GetDomain()->Props.Metadata.has_value() || !GetInput()->Props.Metadata.has_value()) {
-        return;
-    }
-
     Props.Metadata = TRBOMetadata();
     Props.Metadata->LogicalCard = ELogicalCardinality::ZeroOrMore;
     Props.Metadata->ColumnsCount = GetOutputIUs().Size();
@@ -1152,26 +1121,24 @@ void TOpDependentJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps
 }
 
 void TOpUnionAll::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
-    // Before assignment, predict the connections chosen by AssignStages.
-    // Once assigned, inspect the actual connections on each branch.
-    bool gathered = Props.StageId.has_value() || !ctx.KqpCtx.Config->GetEnableParallelUnionAllConnectionsForExtend();
-    for (ui32 i = 0; i < GetChildCount(); ++i) {
-        if (!GetChild(i)->Props.Metadata) {
-            return;
-        }
-        if (Props.StageId && GetInputShuffling(*this, planProps, i) != TOrderedIUs<>{}) {
-            gathered = false;
-        }
-    }
-
     Props.Metadata = TRBOMetadata();
     Props.Metadata->ColumnsCount = GetOutputIUs().Size();
-    if (Props.StageId && TrySetCommonMapShuffle(*this, planProps)) {
+
+    // Before assignment, predict the connections chosen by AssignStages.
+    // Once assigned, inspect the actual connections on each branch.
+    if (Props.StageId) {
+        if (TrySetCommonMapShuffle(*this, planProps)) {
+            return;
+        }
+        for (ui32 i = 0; i < GetChildCount(); ++i) {
+            if (GetInputShuffling(*this, planProps, i) != TOrderedIUs<>{}) {
+                return;
+            }
+        }
+    } else if (ctx.KqpCtx.Config->GetEnableParallelUnionAllConnectionsForExtend()) {
         return;
     }
-    if (gathered) {
-        Props.Metadata->ShuffledByColumns.emplace();
-    }
+    Props.Metadata->ShuffledByColumns.emplace();
 }
 
 void TOpUnionAll::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
@@ -1206,24 +1173,20 @@ void TOpUnionAll::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
 
 void TOpLimit::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     IUnaryOperator::ComputeMetadata(ctx, planProps);
-    if (Props.Metadata) {
-        // Expect a gather for a global limit until its physical input is known.
-        if (!Props.StageId && GetLimitPhase() != EOpPhase::Intermediate) {
-            Props.Metadata->ShuffledByColumns.emplace();
-        }
-        Props.Metadata->LogicalCard = LimitCardinality(Props.Metadata->LogicalCard, GetLimitCond(), GetOffsetCond(), GetLimitPhase());
+    // Expect a gather for a global limit until its physical input is known.
+    if (!Props.StageId && GetLimitPhase() != EOpPhase::Intermediate) {
+        Props.Metadata->ShuffledByColumns.emplace();
     }
+    Props.Metadata->LogicalCard = LimitCardinality(Props.Metadata->LogicalCard, GetLimitCond(), GetOffsetCond(), GetLimitPhase());
 }
 
 void TOpSort::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     IUnaryOperator::ComputeMetadata(ctx, planProps);
-    if (Props.Metadata) {
-        if (!Props.StageId && GetSortPhase() != EOpPhase::Intermediate) {
-            Props.Metadata->ShuffledByColumns.emplace();
-        }
-        if (LimitCond) {
-            Props.Metadata->LogicalCard = LimitCardinality(Props.Metadata->LogicalCard, *LimitCond, std::nullopt, GetSortPhase());
-        }
+    if (!Props.StageId && GetSortPhase() != EOpPhase::Intermediate) {
+        Props.Metadata->ShuffledByColumns.emplace();
+    }
+    if (LimitCond) {
+        Props.Metadata->LogicalCard = LimitCardinality(Props.Metadata->LogicalCard, *LimitCond, std::nullopt, GetSortPhase());
     }
 }
 
@@ -1248,11 +1211,10 @@ void TOpRoot::ComputePlanMetadata(TRBOContext& ctx) {
     PlanProps.ColumnLineage.Clear();
     for (const auto& it : *this) {
         it.Current->ComputeMetadata(ctx, PlanProps);
-        if (const auto& metadata = it.Current->Props.Metadata) {
-            const auto& outputs = it.Current->GetOutputIUs();
-            Y_ENSURE(metadata->SourceStatsColumns.IsSubsetOf(outputs));
-            Y_ENSURE(metadata->HintRelations.Keys().IsSubsetOf(outputs));
-        }
+        const auto& metadata = *it.Current->Props.Metadata;
+        const auto& outputs = it.Current->GetOutputIUs();
+        Y_ENSURE(metadata.SourceStatsColumns.IsSubsetOf(outputs));
+        Y_ENSURE(metadata.HintRelations.Keys().IsSubsetOf(outputs));
     }
 }
 

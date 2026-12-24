@@ -313,6 +313,8 @@ public:
      */
     virtual void RenameUsedIUs(const TSubstitutions& substitutions);
 
+    // Called bottom up. Each operator must populate Props.Metadata even when
+    // individual properties such as the output partitioning are unknown.
     virtual void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) = 0;
     virtual void ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) = 0;
     virtual void PropagateLiveness(ILivenessContext& ctx);

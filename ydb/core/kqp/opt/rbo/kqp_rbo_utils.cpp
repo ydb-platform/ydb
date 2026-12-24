@@ -143,8 +143,8 @@ std::pair<TOrderedIUs<>, TOrderedIUs<>> GetInputPartitioning(const TOpJoin& join
     const bool requestRight = join.RightShuffleBy && !join.RightShuffleBy->Items().empty();
     const TOrderedIUs<> empty;
     const auto inputKeys = [&](const IOperator& input) -> const TOrderedIUs<>& {
-        const auto& metadata = input.Props.Metadata;
-        return allowReuse && metadata && metadata->ShuffledByColumns ? *metadata->ShuffledByColumns : empty;
+        const auto& shuffle = input.Props.Metadata->ShuffledByColumns;
+        return allowReuse && shuffle ? *shuffle : empty;
     };
     const auto& left = requestLeft ? *join.LeftShuffleBy : inputKeys(*join.GetLeftInput());
     const auto& right = requestRight ? *join.RightShuffleBy : inputKeys(*join.GetRightInput());
@@ -254,12 +254,12 @@ std::optional<TOrderedIUs<>> GetAggregatePreservedShuffling(const TOpAggregate& 
         return std::nullopt;
     }
 
-    const auto& metadata = aggregate.GetInput()->Props.Metadata;
-    if (!metadata || !metadata->ShuffledByColumns || metadata->ShuffledByColumns->Items().empty()) {
+    const auto& shuffle = aggregate.GetInput()->Props.Metadata->ShuffledByColumns;
+    if (!shuffle || shuffle->Items().empty()) {
         return std::nullopt;
     }
 
-    return GetAggregatePreservedShuffling(aggregate, metadata->ShuffledByColumns);
+    return GetAggregatePreservedShuffling(aggregate, shuffle);
 }
 
 std::optional<TOrderedIUs<>> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const std::optional<TOrderedIUs<>>& shuffledBy) {

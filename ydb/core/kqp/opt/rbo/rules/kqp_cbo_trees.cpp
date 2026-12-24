@@ -116,10 +116,6 @@ TCBOLeaf BuildCBOLeaf(
 
 TVector<TString> BuildTranslatedKeyColumns(const TCBOLeaf& leaf) {
     TVector<TString> keyColumns;
-    if (!leaf.Op->Props.Metadata) {
-        return keyColumns;
-    }
-
     const auto& outputs = leaf.Op->GetOutputIUs();
     for (const auto key : leaf.Op->Props.Metadata->KeyColumns.Items()) {
         if (outputs.Contains(key)) {
@@ -134,10 +130,6 @@ TIntrusivePtr<TOptimizerStatistics::TColumnStatMap> BuildTranslatedColumnStatist
     const TColumnLineage& lineage,
     NYql::TTypeAnnotationContext& typeCtx)
 {
-    if (!leaf.Op->Props.Metadata) {
-        return {};
-    }
-
     auto result = MakeIntrusive<TOptimizerStatistics::TColumnStatMap>();
 
     THashMap<TString, THashMap<TString, TString>> cboColumnByTableColumn;
@@ -200,9 +192,7 @@ TOptimizerStatistics BuildLeafOptimizerStatistics(const TCBOLeaf& leaf, const TC
     auto stats = BuildOptimizerStatistics(*leaf.Op, lineage, true, typeCtx);
     stats.KeyColumns = MakeIntrusive<TOptimizerStatistics::TKeyColumns>(BuildTranslatedKeyColumns(leaf));
 
-    if (leaf.Op->Props.Metadata) {
-        stats.StorageType = leaf.Op->Props.Metadata->StorageType;
-    }
+    stats.StorageType = leaf.Op->Props.Metadata->StorageType;
 
     stats.Aliases = MakeSimpleShared<THashSet<TString>>();
     stats.Aliases->insert(leaf.RelationName);
@@ -286,9 +276,6 @@ TShuffleEliminationContext BuildShuffleEliminationContext(
     // Translate existing leaf shufflings and sortings into the CBO relation namespace.
     for (size_t i = 0; i < leaves.size(); ++i) {
         const auto& leaf = leaves[i];
-        if (!leaf.Op->Props.Metadata.has_value()) {
-            continue;
-        }
         const auto& metadata = *leaf.Op->Props.Metadata;
 
         if (metadata.ShuffledByColumns && !metadata.ShuffledByColumns->Items().empty()) {

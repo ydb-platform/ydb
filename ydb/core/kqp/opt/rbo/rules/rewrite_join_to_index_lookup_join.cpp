@@ -657,7 +657,7 @@ TIntrusivePtr<IOperator> TryForwardLookupJoin(const TIntrusivePtr<TOpJoin>& join
 TIntrusivePtr<IOperator> TryScalarLookupJoin(const TOpJoin& join, TRBOContext& ctx, TPlanProps& props, bool& useMapJoin) {
     const auto& scalar = join.GetRightInput();
     const auto& table = join.GetLeftInput();
-    if (scalar->Kind == EOperator::Replicate || !scalar->Props.Metadata
+    if (scalar->Kind == EOperator::Replicate
         || scalar->Props.Metadata->LogicalCard != ELogicalCardinality::One
         || table->Kind != EOperator::Source || HasReadModifiers(CastOperator<TOpRead>(*table))) {
         return nullptr;

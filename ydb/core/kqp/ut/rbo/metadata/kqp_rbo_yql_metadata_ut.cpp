@@ -1125,13 +1125,32 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT(f.Constant().IsLiteralOne());
         const auto maxCount = MakeConstant("Uint64", "18446744073709551615", f.Pos, &f.ExprCtx);
         UNIT_ASSERT_VALUES_EQUAL(*maxCount.GetUnsignedLiteral(), Max<ui64>());
-        auto input = f.Read({});
-        TOpLimit limit(input, f.Pos, f.Constant(), EOpPhase::Undefined);
-        TOpSort top(input, f.Pos, TSortIUs{}, f.Constant());
-        limit.ComputeMetadata(f.RboCtx, f.Props);
-        top.ComputeMetadata(f.RboCtx, f.Props);
-        UNIT_ASSERT(!limit.Props.Metadata);
-        UNIT_ASSERT(!top.Props.Metadata);
+    }
+
+    Y_UNIT_TEST(CtasReadPropagatesMetadataWithoutTableStatistics) {
+        NTests::TIdTestContext f;
+        const auto key = f.Id("key");
+        auto read = f.Read({key});
+        read->TableCallable = NNodes::Build<NNodes::TKqpTable>(f.ExprCtx, f.Pos)
+            .Path().Build("/Root/pending").PathId().Build("")
+            .SysView().Build("").Version().Build("0").Done().Ptr();
+        // Recomputing must discard facts from a previous pass.
+        read->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{key};
+        read->Props.Statistics.emplace();
+        read->Props.Cost = 1.0;
+        auto limit = MakeIntrusive<TOpLimit>(read, f.Pos, f.Constant(), EOpPhase::Undefined);
+        auto top = MakeIntrusive<TOpSort>(limit, f.Pos, TSortIUs{}, f.Constant());
+        auto root = f.Root(top, {{key, "key"}});
+
+        root->ComputePlanMetadata(f.RboCtx);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Metadata->ColumnsCount, 1);
+        UNIT_ASSERT(!read->Props.Metadata->ShuffledByColumns);
+        UNIT_ASSERT(limit->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{});
+        UNIT_ASSERT(top->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{});
+
+        root->ComputePlanStatistics(f.RboCtx);
+        UNIT_ASSERT(!top->Props.Statistics);
+        UNIT_ASSERT(!top->Props.Cost);
     }
 
     Y_UNIT_TEST(LogicalCardinalityLimitBoundsContainConcreteResults) {

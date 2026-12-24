@@ -153,6 +153,16 @@ namespace NKikimr {
             HandleError(ev);
             return;
         }
+        if (!replication) {
+            for (ui32 i = 0; i < ev->Get()->QuerySize; ++i) {
+                const auto& query = ev->Get()->Queries[i];
+                if (!query.Id || query.Id.PartId() || query.Shift >= query.Id.BlobSize()) {
+                    ErrorDescription = TStringBuilder() << "GET requires a full blob ID and a shift within the blob"
+                        << " QueryIndex# " << i << " " << query.ToString();
+                    return HandleError(ev);
+                }
+            }
+        }
         if (IsLimitedKeyless && !ev->Get()->PhantomCheck && !replication) {
             ErrorDescription = "Created as LIMITED without keys. It happens when tenant keys are missing on the node.";
             HandleError(ev);
@@ -198,11 +208,6 @@ namespace NKikimr {
             resultSize.Init();
             for (ui32 queryIdx = 0; queryIdx < querySize; ++queryIdx) {
                 const TEvBlobStorage::TEvGet::TQuery &query = queries[queryIdx];
-                if (!replication && query.Id.PartId()) {
-                    ErrorDescription = "GET requires a full blob ID";
-                    HandleError(ev);
-                    return;
-                }
                 if (lastBlobId.IsSameBlob(query.Id) && queryIdx != 0) {
                     continue;
                 }
@@ -551,6 +556,12 @@ namespace NKikimr {
     }
 
     void TBlobStorageGroupProxy::HandleNormal(TEvBlobStorage::TEvRange::TPtr &ev) {
+        const auto& msg = *ev->Get();
+        if (msg.From.TabletID() != msg.TabletId || msg.To.TabletID() != msg.TabletId) {
+            ErrorDescription = TStringBuilder() << "Range endpoints must belong to tablet " << msg.TabletId
+                << " From# " << msg.From << " To# " << msg.To;
+            return HandleError(ev);
+        }
         if (IsLimitedKeyless) {
             ErrorDescription = "Created as LIMITED without keys. It happens when tenant keys are missing on the node.";
             HandleError(ev);

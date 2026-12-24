@@ -141,6 +141,27 @@ TConclusion<NBinaryJson::TBinaryJson> ToBinaryJson(const TJsonRestorer& restorer
         NBinaryJson::SerializeToBinaryJson(WriteJsonRoundTripSafe(restorer.GetResult())));
 }
 
+<<<<<<< HEAD
+=======
+namespace {
+
+std::vector<NSubColumns::TSplittedJsonPath> BuildResolvedPathsByIndex(const NSubColumns::TDictStats& stats) {
+    std::vector<NSubColumns::TSplittedJsonPath> result;
+    result.reserve(stats.GetColumnsCount());
+    for (ui32 index = 0; index < stats.GetColumnsCount(); ++index) {
+        const auto path = stats.GetColumnName(index);
+        auto parsedResult = NSubColumns::ParseJsonPathAsSubcolumn(NSubColumns::ToJsonPath(path.empty() ? "\"\"" : path));
+        YDB_LOG_VERIFY_OR_THROW(parsedResult.IsSuccess(),
+            {"error", parsedResult.GetErrorMessage()},
+            {"path", path});
+        result.emplace_back(std::move(parsedResult.DetachResult().Items));
+    }
+    return result;
+}
+
+} // namespace
+
+>>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
 std::shared_ptr<arrow::Array> TSubColumnsArray::BuildBJsonArray(const TColumnConstructionContext& context) const {
     auto it = BuildUnorderedIterator();
     auto builder = NArrow::MakeBuilder(GetDataType());

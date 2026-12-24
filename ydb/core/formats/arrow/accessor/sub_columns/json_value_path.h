@@ -34,13 +34,17 @@ struct TJsonPathSplitSettings {
     bool FillStartPositions = false;
 };
 
+<<<<<<< HEAD
 
 TConclusion<TSplittedJsonPath> SplitJsonPath(TJsonPathBuf jsonPath, const TJsonPathSplitSettings& settings = {});
+=======
+TConclusion<TParsedJsonPath> ParseJsonPathAsSubcolumn(TJsonPathBuf jsonPath);
+>>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
 
-TConclusionStatus ValidateJsonPath(TJsonPathBuf jsonPath);
+TConclusionStatus ValidateSubcolumnPath(TJsonPathBuf jsonPath);
 
-inline bool IsValidJsonPath(TJsonPathBuf jsonPath) {
-    return ValidateJsonPath(jsonPath).IsSuccess();
+inline bool IsValidSubcolumnPath(TJsonPathBuf jsonPath) {
+    return ValidateSubcolumnPath(jsonPath).IsSuccess();
 }
 
 TString ToSubcolumnName(TStringBuf path);

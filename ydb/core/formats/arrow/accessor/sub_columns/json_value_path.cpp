@@ -88,7 +88,21 @@ TConclusion<TSplittedJsonPath> SplitJsonPath(TJsonPathBuf jsonPath, const TJsonP
     return result;
 }
 
+<<<<<<< HEAD
 TConclusionStatus ValidateJsonPath(TJsonPathBuf jsonPath) {
+=======
+} // namespace
+
+TConclusion<TParsedJsonPath> ParseJsonPathAsSubcolumn(const TJsonPathBuf jsonPath) {
+    auto result = SplitJsonPath(jsonPath, TJsonPathSplitSettings{.FillTypes = true, .FillStartPositions = true});
+    if (result.IsFail()) {
+        return TConclusionStatus::Fail(result.GetErrorMessage());
+    }
+    return TParsedJsonPath{jsonPath, result.DetachResult()};
+}
+
+TConclusionStatus ValidateSubcolumnPath(TJsonPathBuf jsonPath) {
+>>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
     const auto result = SplitJsonPath(jsonPath, TJsonPathSplitSettings{.FillTypes = false, .FillStartPositions = false});
     if (result.IsSuccess()) {
         return TConclusionStatus::Success();

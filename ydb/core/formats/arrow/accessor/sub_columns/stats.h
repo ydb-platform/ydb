@@ -69,10 +69,21 @@ public:
         CachedJsonPathAccessorTrie = GenerateJsonPathAccessorTrie();
     }
 
+<<<<<<< HEAD
     std::optional<ui32> GetKeyIndexOptional(const std::string_view keyName) const {
         auto accessorResult = CachedJsonPathAccessorTrie ? CachedJsonPathAccessorTrie->GetAccessor(ToJsonPath(keyName))
                                                          : GenerateJsonPathAccessorTrie()->GetAccessor(ToJsonPath(keyName));
         AFL_VERIFY(accessorResult.IsSuccess())("keyName", keyName)("jsonPath", ToJsonPath(keyName))("error", accessorResult.GetErrorMessage());
+=======
+    template <class TColumnPredicate>
+    TConclusion<std::optional<TResolvedPath>> ResolvePath(const TJsonPathBuf jsonPath, const TColumnPredicate& isColumnAvailable) const {
+        auto parsed = ParseJsonPathAsSubcolumn(jsonPath);
+        if (parsed.IsFail()) {
+            return TConclusionStatus::Fail(parsed.GetErrorMessage());
+        }
+        return ResolvePath(parsed.GetResult(), isColumnAvailable);
+    }
+>>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
 
         auto accessor = accessorResult.DetachResult();
         if (!accessor) {
@@ -242,4 +253,40 @@ public:
 
     TDictStats(const std::shared_ptr<arrow::RecordBatch>& original);
 };
+<<<<<<< HEAD
+=======
+
+struct TResolvedPathMatch {
+    TDictStats::TResolvedPath Path;
+    bool IsColumn = false;
+};
+
+inline TConclusion<std::optional<TResolvedPathMatch>> ResolveBestPath(
+    const TDictStats& columnsStats, const TDictStats& othersStats, const TParsedJsonPath& path) {
+    auto columnsResult = columnsStats.ResolvePath(path);
+    if (columnsResult.IsFail()) {
+        return TConclusionStatus::Fail(columnsResult.GetErrorMessage());
+    }
+    auto othersResult = othersStats.ResolvePath(path);
+    if (othersResult.IsFail()) {
+        return TConclusionStatus::Fail(othersResult.GetErrorMessage());
+    }
+    const auto columnsPath = columnsResult.DetachResult();
+    const auto othersPath = othersResult.DetachResult();
+    if (!othersPath || (columnsPath && TDictStats::TResolvedPath::IsBetterOrEqualMatchThan(*columnsPath, *othersPath))) {
+        return columnsPath ? std::optional<TResolvedPathMatch>(TResolvedPathMatch{ *columnsPath, true }) : std::nullopt;
+    }
+    return TResolvedPathMatch{ *othersPath, false };
+}
+
+inline TConclusion<std::optional<TResolvedPathMatch>> ResolveBestPath(
+    const TDictStats& columnsStats, const TDictStats& othersStats, const TJsonPathBuf path) {
+    auto parsed = ParseJsonPathAsSubcolumn(path);
+    if (parsed.IsFail()) {
+        return TConclusionStatus::Fail(parsed.GetErrorMessage());
+    }
+    return ResolveBestPath(columnsStats, othersStats, parsed.GetResult());
+}
+
+>>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
 }   // namespace NKikimr::NArrow::NAccessor::NSubColumns

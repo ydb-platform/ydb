@@ -143,6 +143,13 @@ inline void ProcessWriterLoopCommon(
     SleepUntil(Min(endTime, Now() + warmupDelay));
 
     TInstant commitTime = TInstant::Now() + TDuration::MilliSeconds(params.CommitIntervalMs);
+    const auto waitDeadline = [&](TInstant now) {
+        if (waitForCommitTx) {
+            // Keyed writes must be acknowledged before we can retry the commit.
+            return Min(endTime, now + TDuration::MilliSeconds(1));
+        }
+        return txSupport && !txSupport->Rows.empty() ? Min(endTime, commitTime) : endTime;
+    };
 
     startTimestamp = Now();
     onStart(startTimestamp);
@@ -173,7 +180,7 @@ inline void ProcessWriterLoopCommon(
             // Локальное ожидаемое время следующего сообщения в рамках текущего окна.
             const auto expectedTsInWindow = rateWindowStart + TDuration::Seconds(
                 (double)bytesWrittenInWindow / params.BytesPerSec * params.ProducerThreadCount);
-            timeToNextMessage = Min(expectedTsInWindow, endTime) - now;
+            timeToNextMessage = Min(expectedTsInWindow, waitDeadline(now)) - now;
         }
 
         const bool hasTokenBeforeWait = hasContinuationToken(producer);
@@ -253,12 +260,13 @@ inline void ProcessWriterLoopCommon(
             }
             // When toWait is 0 (e.g. waiting for token), sleep briefly to avoid busy loop.
             const auto delay = toWait > TDuration::Zero() ? toWait : TDuration::MilliSeconds(1);
-            SleepUntil(Min(endTime, now + delay));
+            SleepUntil(Min(waitDeadline(now), now + delay));
         }
 
         // Переодически «перезапускаем» окно лимита скорости, чтобы не накапливать
         // историю overshoot/undershoot на весь срок работы ворклоада.
-        if (now - rateWindowStart >= TDuration::Seconds(1)) {
+        // Waking up for a commit must not grant an early write in a new rate window.
+        if (toWait == TDuration::Zero() && now - rateWindowStart >= TDuration::Seconds(1)) {
             // Для диагностики выводим статистику по оконному лимиту и токенам.
             if (params.BytesPerSec != 0) {
                 const double windowSeconds = (now - rateWindowStart).SecondsFloat();

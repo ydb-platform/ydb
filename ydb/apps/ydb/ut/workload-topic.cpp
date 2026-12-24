@@ -41,10 +41,7 @@ class TFixture : public NUnitTest::TBaseFixture {
                             "--commit", "0",
                             "--format", "newline-delimited",
                             "--limit", "200"});
-            TVector<TString> lines;
-            Split(output, "\n", lines);
-
-            return lines.size();
+            return StringSplitter(output).Split('\n').SkipEmpty().Count();
         }
 
         void EnsureStatisticsColumns(const TList<TString>& args,
@@ -170,6 +167,18 @@ Y_UNIT_TEST(WriteStopsBeforeNextRateLimitedMessage)
     UNIT_ASSERT_C(elapsed < std::chrono::seconds(30), "Writer took "
         << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms");
     UNIT_ASSERT_STRING_CONTAINS(output, "Total");
+}
+
+Y_UNIT_TEST(RateLimitedWriteCommitsBeforeNextMessage)
+{
+    ExecYdb({"init", "--partitions", "1"});
+
+    // The commit is due during the run, but the next message is due in 100 seconds.
+    ExecYdb({"run", "write", "--threads", "1", "--seconds", "2",
+             "--warmup", "0", "--message-rate", "0.01",
+             "--use-tx", "--tx-commit-interval", "1500"});
+
+    UNIT_ASSERT_VALUES_EQUAL(CountMessagesInPartition(0), 1);
 }
 
 Y_UNIT_TEST(ReadWrite_Statistics)

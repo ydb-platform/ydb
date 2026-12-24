@@ -589,6 +589,24 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsImportSelection) {
         }
     }
 
+    Y_UNIT_TEST(ExcludedEncryptedSecretIsNotDownloaded) {
+        TSecretBackupEnv t(/* setupKqp */ false);
+        auto exportRequest = t.BuildExportRequest<false>(/* excludeSecrets */ false, /* encrypted */ true, "/MyRoot/secret");
+        UNIT_ASSERT_VALUES_EQUAL(t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {}, "/MyRoot").status(), Ydb::StatusIds::SUCCESS);
+        t.Wait();
+
+        bool readSecret = false;
+        using TGet = NKikimr::NWrappers::TEvExternalStorage::TEvGetObjectRequest;
+        auto reads = t.Runtime.AddObserver<TGet>([&](const auto& ev) {
+            readSecret |= TStringBuf(ev->Get()->Request.GetKey()).EndsWith("/secret.pb.enc");
+        });
+        auto importRequest = t.BuildImportRequest<false>(/* excludeSecrets */ true, /* encrypted */ true, "/MyRoot/restored");
+        UNIT_ASSERT_VALUES_EQUAL(t.Call(std::move(importRequest), OWNER_SID, /* groups */ {}, "/MyRoot").status(), Ydb::StatusIds::SUCCESS);
+        t.WaitImport(Ydb::StatusIds::SUCCESS);
+
+        UNIT_ASSERT(!readSecret);
+    }
+
     Y_UNIT_TEST_TWIN(SelectedSecretRejectsNoAcl, IsFs) {
         TSecretBackupEnv t(/* setupKqp */ false);
         auto exportRequest = t.BuildExportRequest<IsFs>(/* excludeSecrets */ false, /* encrypted */ false, "/MyRoot/secret");

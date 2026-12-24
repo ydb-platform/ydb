@@ -577,6 +577,13 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return;
         }
 
+        // When exclude_secrets is set or EnableSecretsImport is disabled, mark the secret
+        // after HEAD so SchemeShard can skip it without downloading the value.
+        if (IsSecret(SchemeKey) && !ImportInfo->ImportSecrets) {
+            ImportInfo->Items.at(ItemIdx).Secret.ConstructInPlace();
+            return Reply();
+        }
+
         GetObject(SchemeKey, result.GetResult().GetContentLength());
     }
 
@@ -799,9 +806,6 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             item.SysView = sysView;
         } else if (IsSecret(SchemeKey)) {
             item.Secret.ConstructInPlace();
-            if (!ImportInfo->ImportSecrets) {
-                return Reply();
-            }
             if (!ParseSecret(content, *item.Secret)) {
                 return Reply(Ydb::StatusIds::BAD_REQUEST,
                     TStringBuilder() << SchemeKey << ": cannot parse secret or missing Value");

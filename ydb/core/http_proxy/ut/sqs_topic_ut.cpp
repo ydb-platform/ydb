@@ -1624,6 +1624,49 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxy) {
                 "Queue url database  /Other doesn't belong to /Root");
         }
 
+        // Some SDKs collapse "//" in the QueueUrl, in the body as well as in the request path.
+        Y_UNIT_TEST_F(TestQueueUrlWithCollapsedSlashes, TFixture) {
+            const TString queueName = "CollapsedQueueUrlJson";
+            CreateQueue({{"QueueName", queueName}});
+
+            // An absolute topic name gives a QueueUrl with two "//".
+            for (const TString& name : {queueName, "/Root/" + queueName, "/Root//" + queueName}) {
+                auto json = GetQueueUrl({{"QueueName", name}});
+                const TString queuePath = GetPathFromFullQueueUrl(GetByPath<TString>(json, "QueueUrl"));
+                UNIT_ASSERT_C(queuePath.Contains("//"), queuePath);
+                const TString collapsedPath = CollapseQueueUrlPath(queuePath);
+                UNIT_ASSERT_C(!collapsedPath.Contains("//"), collapsedPath);
+                const TString collapsedUrl = "http://example.amazonaws.com" + collapsedPath;
+
+                for (const TString& requestPath : {TString("/Root"), queuePath, collapsedPath}) {
+                    const TString body = TStringBuilder() << name << " via " << requestPath;
+                    auto res = SendHttpRequest(
+                        requestPath,
+                        "AmazonSQS.SendMessage",
+                        NJson::TJsonMap{{"QueueUrl", collapsedUrl}, {"MessageBody", body}},
+                        FormAuthorizationStr("ru-central1"));
+                    UNIT_ASSERT_VALUES_EQUAL_C(res.HttpCode, 200, requestPath << ": " << res.Body);
+
+                    json = ReceiveMessage({{"QueueUrl", collapsedUrl}, {"WaitTimeSeconds", 20}});
+                    UNIT_ASSERT_VALUES_EQUAL(json["Messages"].GetArray().size(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(json["Messages"][0]["Body"].GetString(), body);
+                    DeleteMessage({
+                        {"QueueUrl", collapsedUrl},
+                        {"ReceiptHandle", json["Messages"][0]["ReceiptHandle"].GetString()},
+                    });
+                }
+            }
+
+            // The database check works on the restored name.
+            auto mismatch = SendMessage({
+                {"QueueUrl", "http://example.amazonaws.com/v1/6/Other/4/name/16/ydb-sqs-consumer"},
+                {"MessageBody", "other-database"},
+            }, 400);
+            UNIT_ASSERT_VALUES_EQUAL(
+                GetByPath<TString>(mismatch, "message"),
+                "Queue url database  /Other doesn't belong to /Root");
+        }
+
         Y_UNIT_TEST_F(TestSendMessageTooBig, TFixture) {
             auto driver = MakeDriver(*this);
             const TSqsTopicPaths path;

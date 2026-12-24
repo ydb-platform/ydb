@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import logging
+import grpc
 import yaml
 import tempfile
 import os
@@ -24,6 +25,9 @@ from ydb.tests.library.harness.util import LogLevels
 
 from test_config_with_metadata import check_replace_config_unknown_fields, fetch_config
 
+from ydb.public.api.grpc import ydb_config_v1_pb2_grpc as config_grpc
+from ydb.public.api.grpc.draft import ydb_bridge_v1_pb2_grpc as bridge_grpc
+from ydb.public.api.protos.draft import ydb_bridge_pb2 as bridge
 import ydb.public.api.protos.ydb_config_pb2 as config
 from ydb.tests.oss.ydb_sdk_import import ydb
 
@@ -794,6 +798,65 @@ class TestDistConfBootstrapValidation:
                 assert stored['selector_config'][0]['config']['unknown_selector_field_for_test'] is True
         finally:
             cluster.stop()
+
+
+@pytest.mark.parametrize('admin', [True, False], ids=['admin', 'bootstrap-only'])
+def test_cluster_rpcs_with_certificate_without_schemeshard(admin):
+    cfg = KikimrConfigGenerator(
+        Erasure.NONE,
+        nodes=2,
+        separate_node_configs=True,
+        use_config_store=True,
+        simple_config=True,
+        use_self_management=True,
+        protected_mode=True,
+        extra_grpc_services=['config', 'bridge'],
+        bridge_config={'piles': [{'name': 'r1'}, {'name': 'r2'}]},
+        # Pin the root SchemeShard to an absent node so SchemeBoard stays empty.
+        system_tablets={'flat_schemeshard': [{'node': [3]}]},
+    )
+    if not admin:
+        cfg.yaml_config['security_config']['administration_allowed_sids'] = ['root@builtin']
+
+    cluster = KiKiMR(configurator=cfg)
+    try:
+        cluster.prepare()
+        cluster.start_node(1)
+        cluster.start_node(2)
+        node = cluster.nodes[1]
+        credentials = grpc.ssl_channel_credentials(cfg.grpc_tls_ca, cfg.grpc_tls_key, cfg.grpc_tls_cert)
+        with grpc.secure_channel(f'{node.host}:{node.grpc_ssl_port}', credentials) as channel:
+            config_stub = config_grpc.ConfigServiceStub(channel)
+            bridge_stub = bridge_grpc.BridgeServiceStub(channel)
+            bootstrap = config.BootstrapClusterRequest(self_assembly_uuid='test-cluster')
+
+            def bootstrap_cluster():
+                operation = config_stub.BootstrapCluster(bootstrap, timeout=10, wait_for_ready=True).operation
+                assert operation.status == StatusIds.SUCCESS, operation
+
+            retry_assertions(bootstrap_cluster, timeout_seconds=30)
+            expected = StatusIds.SUCCESS if admin else StatusIds.UNAUTHORIZED
+
+            fetch = config.FetchConfigRequest()
+            fetch.all.SetInParent()
+            operation = config_stub.FetchConfig(fetch, timeout=10).operation
+            assert operation.status == expected, operation
+
+            current = node.read_node_config()
+            bump_config_version(current)
+            replace = config.ReplaceConfigRequest(replace=yaml.safe_dump(current), dry_run=True)
+            operation = config_stub.ReplaceConfig(replace, timeout=10).operation
+            assert operation.status == expected, operation
+
+            operation = bridge_stub.GetClusterState(bridge.GetClusterStateRequest(), timeout=10).operation
+            assert operation.status == StatusIds.SUCCESS, operation
+            state = bridge.GetClusterStateResult()
+            assert operation.result.Unpack(state)
+            update = bridge.UpdateClusterStateRequest(updates=state.pile_states, expected_generation=state.generation)
+            operation = bridge_stub.UpdateClusterState(update, timeout=10).operation
+            assert operation.status == expected, operation
+    finally:
+        cluster.stop()
 
 
 class TestDistConfWithAuth(DistConfKiKiMRTest):

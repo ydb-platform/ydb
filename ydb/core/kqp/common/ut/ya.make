@@ -6,9 +6,11 @@ SIZE(SMALL)
 
 SRCS(
     kqp_tli_ut.cpp
+    kqp_tx_manager_ut.cpp
 )
 
 PEERDIR(
+    ydb/core/kqp/common
     ydb/core/kqp/ut/common
     yql/essentials/sql/pg_dummy
 )

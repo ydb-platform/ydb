@@ -3392,8 +3392,9 @@ void TDataShard::Handle(TEvDataShard::TEvProposeTransactionAttach::TPtr &ev, con
         op = Pipeline.FindCompletingOp(txId);
     }
 
-    if (op && op->GetTarget() == ev->Sender && !op->IsImmediate() && op->HasStoredFlag() && !op->HasResultSentFlag()) {
-        // This transaction is expected to send reply eventually
+    // A volatile prepare may send PREPARED before its completion callback sets Stored.
+    if (op && op->GetTarget() == ev->Sender && !op->IsImmediate()
+            && (op->HasStoredFlag() || op->HasVolatilePrepareFlag()) && !op->HasResultSentFlag()) {
         status = NKikimrProto::OK;
     }
 

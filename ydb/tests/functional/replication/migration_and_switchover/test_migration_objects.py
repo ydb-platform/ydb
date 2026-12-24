@@ -1,16 +1,18 @@
 import json
 import logging
 import os
-from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, suppress
+from threading import Event
 
 import boto3
 import grpc
 import pytest
 import ydb
 
-from ydb.public.api.grpc import ydb_keyvalue_v1_pb2_grpc, ydb_table_v1_pb2_grpc
+from ydb.public.api.grpc import ydb_cms_v1_pb2_grpc, ydb_keyvalue_v1_pb2_grpc, ydb_table_v1_pb2_grpc
 from ydb.public.api.grpc.draft import ydb_replication_v1_pb2_grpc
-from ydb.public.api.protos import ydb_keyvalue_pb2, ydb_operation_pb2, ydb_table_pb2
+from ydb.public.api.protos import ydb_cms_pb2, ydb_keyvalue_pb2, ydb_operation_pb2, ydb_status_codes_pb2, ydb_table_pb2
 from ydb.public.api.protos.draft import ydb_replication_pb2
 from ydb.tests.functional.replication.migration_and_switchover.fixtures import (
     ADMIN,
@@ -27,13 +29,16 @@ from ydb.tests.functional.replication.migration_and_switchover.fixtures import (
     set_client_modifications,
     wait_for_cms_operation,
     wait_for_replication_commits,
-    wait_for_write_policy,
 )
 from ydb.tests.library.common.wait_for import wait_for
 
 logger = logging.getLogger(__name__)
 
 RECORDS = "objects/nested/records"
+LOAD_TABLES = ("objects/load_items", "objects/load_audit")
+LOAD_BATCH_SIZE = 64
+LOAD_KEYS = range(3, 3 + 1024)
+PENDING_KEY = 2
 SERIALS = "objects/serials"
 LOCAL_COPY = "objects/local_copy"
 TRANSFER_OUTPUT = "objects/transfer_output"
@@ -59,7 +64,7 @@ INDEX_READS = {
     "by_relevance": 'WHERE FulltextMatch(body, "migrationmarker")',
     "by_vector": "ORDER BY Knn::EuclideanDistance(embedding, Knn::ToBinaryStringFloat([1.0f, 0.0f])) LIMIT 1",
 }
-INDEX_NAMES = INDEX_READS.keys() | {"__ydb_unique_row_id"}
+INDEX_NAMES = INDEX_READS.keys() | {"__ydb_unique_row_id", "by_id_bloom"}
 # Async replication support: https://st.yandex-team.ru/KIKIMR-27545.
 # Backup/restore support and selection by the CLI: https://st.yandex-team.ru/KIKIMR-28302.
 NON_TARGET_OBJECTS = {
@@ -133,9 +138,14 @@ def wait_for_rows(pool, path, expected, *, replication_state=None):
     assert wait_for(caught_up, timeout_seconds=TIMEOUT), (path, expected)
 
 
-def write_topic(driver, database_path, topic, message):
+def write_topic(driver, database_path, topic, messages):
     with driver.topic_client.writer(f"{database_path}/{topic}", partition_id=0) as writer:
-        writer.write_with_ack(message, timeout=RPC_TIMEOUT)
+        try:
+            writer.write_with_ack(messages, timeout=RPC_TIMEOUT)
+        except Exception:
+            with suppress(Exception):
+                writer.close(flush=False, timeout=RPC_TIMEOUT)
+            raise
 
 
 def assert_topic_messages(driver, database_path, topic, expected):
@@ -159,10 +169,101 @@ def write_record(pool, key):
     )
 
 
+def expected_load_rows(keys, *, value_increment=0):
+    return tuple(
+        [(key, key * 10 + table_number + value_increment) for key in keys]
+        for table_number in range(len(LOAD_TABLES))
+    )
+
+
+def upsert_load_rows(tx, keys, *, commit_tx, value_increment=0):
+    statements = []
+    for table, records in zip(LOAD_TABLES, expected_load_rows(keys, value_increment=value_increment)):
+        values = ", ".join(f"({key}u, {value}u)" for key, value in records)
+        statements.append(f"UPSERT INTO `{table}` (id, value) VALUES {values};")
+    list(
+        tx.execute(
+            "\n".join(statements),
+            commit_tx=commit_tx,
+            settings=ydb.BaseRequestSettings().with_timeout(RPC_TIMEOUT),
+        )
+    )
+
+
+def write_load_rows(pool, keys, *, value_increment=0):
+    with pool.checkout(timeout=RPC_TIMEOUT) as session, session.transaction() as tx:
+        upsert_load_rows(tx, keys, commit_tx=True, value_increment=value_increment)
+
+
+def disable_writes_under_load(pool, driver, channel, topic_messages):
+    load_ready = Event()
+    stop = Event()
+
+    def write_until_disabled():
+        for first in range(LOAD_KEYS.start, LOAD_KEYS.stop, LOAD_BATCH_SIZE):
+            if stop.is_set():
+                return
+            write_load_rows(pool, range(first, first + LOAD_BATCH_SIZE))
+        load_ready.set()
+        # Update one key in both tables until the policy takes effect.
+        committed_updates = 0
+        while not stop.is_set():
+            try:
+                write_load_rows(pool, [LOAD_KEYS[-1]], value_increment=committed_updates + 1)
+            except ydb.PreconditionFailed as error:
+                assert WRITES_DISABLED in str(error), error
+                return committed_updates
+            committed_updates += 1
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        workload = executor.submit(write_until_disabled)
+        try:
+            assert wait_for(
+                lambda: load_ready.is_set() or workload.done(),
+                timeout_seconds=TIMEOUT,
+                step_seconds=0.01,
+                max_step_seconds=0.05,
+            ), "The workload did not seed all rows before disabling writes"
+            if workload.done():
+                workload.result()
+            write_topic(driver, SOURCE, OUTPUT, topic_messages)
+
+            with pool.checkout(timeout=RPC_TIMEOUT) as session, session.transaction() as pending:
+                settings = ydb.BaseRequestSettings().with_timeout(RPC_TIMEOUT)
+                pending.begin(settings=settings)
+                upsert_load_rows(pending, [PENDING_KEY], commit_tx=False)
+                assert pending.tx_id, "The transaction must be open before disabling writes"
+                assert not workload.done(), "The workload stopped before the YAML update"
+
+                set_client_modifications(channel, SOURCE, enabled=False)
+                committed_updates = workload.result(timeout=TIMEOUT)
+                # The worker has observed the write ban while this transaction is still open.
+                try:
+                    pending.commit(settings=settings)
+                except ydb.PreconditionFailed as error:
+                    assert WRITES_DISABLED in str(error), error
+                    pending_committed = False
+                else:
+                    pending_committed = True
+        finally:
+            stop.set()
+
+    return pending_committed, committed_updates
+
+
+def remove_source_database(channel):
+    cms = ydb_cms_v1_pb2_grpc.CmsServiceStub(channel)
+    request = ydb_cms_pb2.RemoveDatabaseRequest(path=SOURCE)
+    request.operation_params.operation_mode = ydb_operation_pb2.OperationParams.ASYNC
+    operation = cms.RemoveDatabase(request, metadata=AUTH, timeout=RPC_TIMEOUT).operation
+    wait_for_cms_operation(channel, operation)
+    status = cms.GetDatabaseStatus(
+        ydb_cms_pb2.GetDatabaseStatusRequest(path=SOURCE), metadata=AUTH, timeout=RPC_TIMEOUT
+    ).operation
+    assert status.ready and status.status == ydb_status_codes_pb2.StatusIds.NOT_FOUND, status
+
+
 def create_indexed_table(pool):
-    # KIKIMR-27862: a named row-table local bloom index is lost during import.
-    # With default FPP it can also restart SchemeShard during placeholder creation.
-    # KEY_BLOOM_FILTER remains enabled below.
     query(
         pool,
         f'''
@@ -177,6 +278,7 @@ def create_indexed_table(pool):
                 WITH (tokenizer=whitespace, use_filter_lowercase=true),
             INDEX by_relevance GLOBAL USING fulltext_relevance ON (body)
                 WITH (tokenizer=whitespace, use_filter_lowercase=true),
+            INDEX by_id_bloom LOCAL USING bloom_filter ON (id),
             PRIMARY KEY (id, shard)
         ) WITH (KEY_BLOOM_FILTER = ENABLED);
         ''',
@@ -195,8 +297,15 @@ def create_indexed_table(pool):
     )
 
 
+def assert_local_bloom_filter(indexes):
+    bloom = indexes["by_id_bloom"]
+    assert bloom.HasField("local_bloom_filter_index") and list(bloom.index_columns) == ["id"], bloom
+
+
 def assert_indexes(pool, channel, database_path):
-    actual = {index.name for index in describe_table(channel, database_path, RECORDS).indexes}
+    indexes = {index.name: index for index in describe_table(channel, database_path, RECORDS).indexes}
+    assert_local_bloom_filter(indexes)
+    actual = set(indexes)
     assert actual == INDEX_NAMES, (actual, INDEX_NAMES)
     logger.info("Indexes on %s: %s", database_path, sorted(actual))
     for name in sorted(actual & INDEX_READS.keys()):
@@ -400,6 +509,9 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch):
         logger.info("Creating indexed row table and CDC")
         create_indexed_table(source)
         assert_indexes(source, source_channel, SOURCE)
+        for table in LOAD_TABLES:
+            query(source, f"CREATE TABLE `{table}` (id Uint64 NOT NULL, value Uint64, PRIMARY KEY (id));")
+        write_load_rows(source, [0])
         logger.info("Creating topics, transfer, streaming query, serial table and local replication")
         serial_rows = create_pipelines(source, source_driver, source_channel, source_endpoint)
         logger.info("Creating column table and table store")
@@ -428,7 +540,7 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch):
         def state():
             return describe_replication(destination_channel, DESTINATION, REPLICATION)
 
-        row_paths = (RECORDS, SERIALS, LOCAL_COPY, TRANSFER_OUTPUT)
+        row_paths = (RECORDS, SERIALS, LOCAL_COPY, TRANSFER_OUTPUT, *LOAD_TABLES)
         required_paths = (*row_paths, EVENTS, OUTPUT)
         required_targets = {f"{SOURCE}/{path}": f"{DESTINATION}/{path}" for path in required_paths}
 
@@ -477,8 +589,9 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch):
         keys = [obj["Key"] for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket)
                 for obj in page.get("Contents", [])]
         logger.info("Backup object keys: %s", keys)
-        # The third row and the second topic message are written after the backup.
+        # These writes are absent from the backup and must arrive through replication.
         write_record(source, 3)
+        write_load_rows(source, [1])
         write_topic(source_driver, SOURCE, EVENTS, b"before freeze")
         transfer_rows = [(0, "input"), (1, "before freeze")]
         wait_for_rows(source, TRANSFER_OUTPUT, transfer_rows)
@@ -491,13 +604,18 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch):
             check=state,
         )
         logger.info("Objects after import: %s", child_names(destination_driver, f"{DESTINATION}/objects"))
-        actual_indexes = {index.name for index in describe_table(destination_channel, DESTINATION, RECORDS).indexes}
-        logger.info("Indexes after import: %s; missing: %s", sorted(actual_indexes),
-                    sorted(INDEX_NAMES - actual_indexes))
+        imported_indexes = {
+            index.name: index for index in describe_table(destination_channel, DESTINATION, RECORDS).indexes
+        }
+        assert_local_bloom_filter(imported_indexes)
+        logger.info("Indexes after import: %s; missing: %s", sorted(imported_indexes),
+                    sorted(INDEX_NAMES - imported_indexes.keys()))
         assert rows(destination, RECORDS) == [(1, "record-1"), (2, "record-2")]
         assert rows(destination, SERIALS) == serial_rows
         assert rows(destination, LOCAL_COPY) == serial_rows
         assert rows(destination, TRANSFER_OUTPUT) == [(0, "input")]
+        for table, expected in zip(LOAD_TABLES, expected_load_rows([0])):
+            assert rows(destination, table) == expected
         with destination_driver.coordination_client.session(f"{DESTINATION}/{COORDINATION_NODE}") as session:
             assert session.semaphore("seeded").describe(timeout=RPC_TIMEOUT).data == SEMAPHORE_DATA
         query(destination, f'ALTER ASYNC REPLICATION `{REPLICATION}` SET (STATE = "STANDBY");')
@@ -506,9 +624,20 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch):
         wait_for_rows(destination, LOCAL_COPY, serial_rows, replication_state=state)
 
         forward = state()
-        logger.info("Disabling client modifications on the source")
-        set_client_modifications(source_channel, SOURCE, enabled=False)
-        wait_for_write_policy(source, f"DELETE FROM `{RECORDS}` WHERE id = 0u;", enabled=False)
+        logger.info("Disabling client modifications under load")
+        load_messages = [f"load-{key}".encode() for key in LOAD_KEYS]
+        pending_committed, committed_updates = disable_writes_under_load(
+            source, source_driver, source_channel, load_messages
+        )
+        confirmed_keys = [0, 1]
+        if pending_committed:
+            confirmed_keys.append(PENDING_KEY)
+        confirmed_keys.extend(LOAD_KEYS[:-1])
+        latest_rows = expected_load_rows([LOAD_KEYS[-1]], value_increment=committed_updates)
+        expected = tuple(initial + latest for initial, latest in zip(expected_load_rows(confirmed_keys), latest_rows))
+        for table, table_rows in zip(LOAD_TABLES, expected):
+            assert rows(source, table) == table_rows
+            wait_for_rows(destination, table, table_rows, replication_state=state)
         assert rows(source, "objects/column_records") == [(10, "column data")]
         with pytest.raises(ydb.PreconditionFailed, match=WRITES_DISABLED):
             write_record(source, 4)
@@ -520,7 +649,7 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch):
         wait_for_rows(destination, RECORDS, record_rows, replication_state=state)
         wait_for_rows(destination, TRANSFER_OUTPUT, transfer_rows, replication_state=state)
         assert_topic_messages(destination_driver, DESTINATION, EVENTS, [b"input", b"before freeze"])
-        assert_topic_messages(destination_driver, DESTINATION, OUTPUT, [b"output"])
+        assert_topic_messages(destination_driver, DESTINATION, OUTPUT, [b"output", *load_messages])
 
         logger.info("Switching replication to DONE")
         query(
@@ -573,7 +702,15 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch):
         assert destination_serials[-1][0] > serial_rows[-1][0]
         assert destination_serials[-1][1] == "destination-generated id"
         write_record(destination, 4)
+        promoted_key = LOAD_KEYS[-1] + 1
+        write_load_rows(destination, [promoted_key])
         write_topic(destination_driver, DESTINATION, EVENTS, b"after switch")
         assert rows(destination, RECORDS) == [*record_rows, (4, "record-4")]
         assert rows(source, RECORDS) == record_rows
         assert_topic_messages(destination_driver, DESTINATION, EVENTS, [b"input", b"before freeze", b"after switch"])
+
+        with pytest.raises(ydb.PreconditionFailed, match=WRITES_DISABLED):
+            write_load_rows(source, [promoted_key])
+        remove_source_database(source_channel)
+        for table, replicated, promoted in zip(LOAD_TABLES, expected, expected_load_rows([promoted_key])):
+            assert rows(destination, table) == replicated + promoted

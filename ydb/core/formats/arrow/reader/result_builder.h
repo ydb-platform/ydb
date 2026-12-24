@@ -9,6 +9,7 @@
 #include <util/system/types.h>
 
 #include <optional>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NMerger {
 
@@ -36,13 +37,14 @@ public:
         }
 
         ~TRecordGuard() {
-            YDB_LOG_VERIFY(ColumnIdx == Builders.size());
+            // A destructor cannot report the error; the consistency is checked in debug builds only.
+            YDB_LOG_VERIFY_DEBUG(ColumnIdx == Builders.size());
         }
 
         void Add(const arrow::Array& arr, const ui32 position, ui64* recordSize = nullptr) {
-            YDB_LOG_VERIFY(ColumnIdx < Builders.size());
-            YDB_LOG_VERIFY(NArrow::Append(*Builders[ColumnIdx], arr, position, recordSize));
-            YDB_LOG_VERIFY(++ColumnIdx <= Builders.size());
+            YDB_LOG_VERIFY_OR_THROW(ColumnIdx < Builders.size());
+            YDB_LOG_VERIFY_OR_THROW(NArrow::Append(*Builders[ColumnIdx], arr, position, recordSize));
+            YDB_LOG_VERIFY_OR_THROW(++ColumnIdx <= Builders.size());
         }
     };
 

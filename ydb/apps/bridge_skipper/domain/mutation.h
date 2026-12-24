@@ -4,6 +4,8 @@
 
 namespace NBridgeSkipper {
 
+TDuration AmbiguousRetryDelay(TDuration mutationClientTimeout, ui64 ambiguousResends);
+
 // The caller has already checked that the plan is the pending update (D7 in Decide).
 bool MayResend(
     std::optional<TMonotonic> lastSendAt,

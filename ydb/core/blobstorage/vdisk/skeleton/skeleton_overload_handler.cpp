@@ -499,7 +499,7 @@ namespace NKikimr {
                     auto left = EmergencyQueue->GetHeadEventSize() - bytes;
                     auto duration = ThrottlingController->BytesToDuration(left);
                     duration += TDuration::MilliSeconds(1);
-                    ctx.Schedule(duration, new TEvKickEmergencyPutQueue);
+                    ctx.Schedule(duration, NActors::NewEvent<TEvKickEmergencyPutQueue>());
                     KickInFlight = true;
                 }
 

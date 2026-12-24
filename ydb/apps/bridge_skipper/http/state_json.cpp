@@ -517,10 +517,13 @@ NJson::TJsonValue BuildPresentation(const TSkipperSnapshot& snapshot, TMonotonic
                 if (const auto pileActions = snapshot.Actions.find(name); pileActions != snapshot.Actions.end()) {
                     if (const auto found = pileActions->second.find(action); found != pileActions->second.end()) {
                         const bool ready = found->second.Kind == EDecisionKind::Ready && found->second.Plan;
-                        availability["available"] = ready && snapshot.Mode == EMode::Manual && snapshot.ControllerReady && !snapshot.Stopping && viewFresh;
+                        const bool needsTargetAssessment = action == EOperationKind::Switchover && !assessed;
+                        availability["available"] = ready && snapshot.Mode == EMode::Manual && snapshot.ControllerReady
+                            && !snapshot.Stopping && viewFresh && !needsTargetAssessment;
                         availability["reason"] = !snapshot.ControllerReady || snapshot.Stopping ? "Controller unavailable"
                             : snapshot.Mode != EMode::Manual ? "Enable Manual mode for reviewed execution"
-                            : ready && !viewFresh ? "Fresh coherent observations required" : found->second.Reason;
+                            : ready && !viewFresh ? "Fresh coherent observations required"
+                            : ready && needsTargetAssessment ? "Fresh target assessment required" : found->second.Reason;
                     }
                 }
                 if (action == EOperationKind::Failover && snapshot.Decision.Plan && !snapshot.Decision.Plan->Update.contains(name)) {

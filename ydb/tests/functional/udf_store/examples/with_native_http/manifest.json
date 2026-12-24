@@ -1,0 +1,21 @@
+{
+  "module_name": "WithNativeHttp",
+  "module_kind": "wasm",
+  "module_type": "module",
+  "module_extension": "wasm",
+  "required_native_modules": [
+    "native_http"
+  ],
+  "functions": [
+    {
+      "name": "http_get",
+      "argument_types": [
+        "String"
+      ],
+      "result_type": "String"
+    }
+  ],
+  "required_libraries": [
+    "sdk"
+  ]
+}

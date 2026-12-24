@@ -1,6 +1,7 @@
 #include "changefeed_discovery.h"
 #include "logging.h"
 #include "private_events.h"
+#include "replication.h"
 #include "schema_poller.h"
 #include "target_discoverer.h"
 #include "target_topic.h"
@@ -8,6 +9,8 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/util/backoff.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -27,7 +30,6 @@ namespace NKikimr::NReplication::NController {
 class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
     friend class TDstSchemeTxActor<TSchemaPoller>;
     friend class TChangefeedDiscovery<TSchemaPoller>;
-    using TChangefeedDiscovery<TSchemaPoller>::Handle;
     using TResult = TEvPrivate::TEvSchemaRoundResult;
 
     enum class EKind {
@@ -38,6 +40,7 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
         DescribeTopic,
         CheckKnown,
         ConfirmListed, // lists a directory again for the topics whose describe failed with SCHEME_ERROR
+        CheckScan, // best effort: a failure leaves the scan unconfirmed for a later round
     };
 
     struct TRequest {
@@ -48,6 +51,8 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
         TReplication::ETargetKind ObjectKind = TReplication::ETargetKind::Table;
         TBackoff Backoff = TBackoff(5);
         TString Error; // a describe that failed with SCHEME_ERROR, waiting for its confirmation
+        ui64 TargetId = 0;
+        TString StreamName;
     };
 
     static TString ChildOf(const TString& parent, const std::string& name) {
@@ -80,6 +85,7 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
                 NYdb::NScheme::TListDirectorySettings().ClientTimeout(Request.RequestTimeout)), 0, id);
             break;
         case EKind::DescribeTable:
+        case EKind::CheckScan:
             Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(req.SrcPath,
                 NYdb::NTable::TDescribeTableSettings().ClientTimeout(Request.RequestTimeout)), 0, id);
             break;
@@ -107,12 +113,16 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
         }
         auto req = std::move(it->second);
         Inflight.erase(it);
+        SendPending();
+        return req;
+    }
+
+    void SendPending() {
         while (!Pending.empty() && Inflight.size() < Max<ui32>(Request.MaxInflight, 1)) {
             auto next = std::move(Pending.front());
             Pending.pop_front();
             SendRequest(std::move(next));
         }
-        return req;
     }
 
     bool MaybeRetry(TRequest& req, const NYdb::TStatus& status) {
@@ -169,15 +179,17 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
                     {"database", req->SrcPath},
                     {"status", StatusString(result)});
             }
-            if (!Request.WalkDue && Result->Version && Result->Version == Request.KnownVersion) {
-                // Nothing visible changed in the source database since the last walk.
+            const bool throttled = !Request.VersionWalkAllowed && Request.KnownVersion;
+            if (!Request.WalkDue && Result->Version && (Result->Version == Request.KnownVersion || throttled)) {
+                // Nothing visible changed since the last walk, or a change waits for the throttle; it is not stored.
                 Result->Walked = false;
-                Result->RegisteredCdc = Request.RegisteredCdc;
+                Checking = true;
                 YDB_LOG_DEBUG("Schema round skipped the walk",
                     {"roundId", RoundId},
-                    {"version", *Result->Version});
-                Send(Parent, Result.Release());
-                return PassAway();
+                    {"version", *Result->Version},
+                    {"knownVersion", *Request.KnownVersion});
+                Result->Version = Request.KnownVersion;
+                return MaybeDone();
             }
             return StartWalk();
         }
@@ -211,7 +223,10 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
                 gone = true;
             } else if (MaybeRetry(*req, result)) {
                 return;
+            } else if (!FailsReplicationOnObjectError()) {
+                return Unchecked(*req, result);
             }
+            // Strict keeps the old handling: not known to be gone, the round goes on.
         } else if (!IsKind(result.GetEntry().Type, req->ObjectKind)) {
             // Another kind of object took the path: the known one is gone.
             gone = true;
@@ -269,22 +284,25 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
             case NYdb::NScheme::ESchemeEntryType::Topic:
             case NYdb::NScheme::ESchemeEntryType::PqGroup: {
                 if (!Request.FollowTopics) {
-                    Result->NotReplicated.push_back(src);
+                    Result->NotReplicatedObjects.push_back({src, "Topics are not followed", true});
                     break;
                 }
-                if (!Request.JoinNewTopics && !Known.contains(std::make_pair(src, ToString(child.CreatedAt.TxId)))) {
+                // A legacy mirror is still described: the round may adopt it, but joins nothing new.
+                if (!Request.JoinNewTopics && !Known.contains(std::make_pair(src, ToString(child.CreatedAt.TxId)))
+                    && !Request.LegacyTopics.contains(src))
+                {
                     if (KnownKinds.contains(src)) {
                         // The listing shows a new creation at a followed path: retire the old target, join nothing.
                         ReplacedPaths.insert(src);
                     }
-                    Result->NotReplicated.push_back(src);
+                    Result->NotReplicatedObjects.push_back({src, "Topic replication is not enabled", true});
                     break;
                 }
                 if (MirrorError) {
                     YDB_LOG_INFO("Topic not replicated",
                         {"path", src},
                         {"reason", MirrorError});
-                    Result->NotReplicated.push_back(src);
+                    Result->NotReplicatedObjects.push_back({src, MirrorError, true});
                     break;
                 }
                 if (!SeenObjects.insert(src).second) {
@@ -299,7 +317,8 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
             }
             default:
                 // A nested database (SubDomain) is not entered.
-                Result->NotReplicated.push_back(src);
+                Result->NotReplicatedObjects.push_back({src, child.Type == NYdb::NScheme::ESchemeEntryType::SubDomain
+                    ? "Nested database is not entered" : "Path type is not replicated"});
                 break;
             }
         }
@@ -318,6 +337,14 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
         }
 
         const auto& result = ev->Get()->Result;
+        if (req->Kind == EKind::CheckScan) {
+            if (result.IsSuccess() && AnyOf(result.GetTableDescription().GetChangefeedDescriptions(), [&](const auto& cf) {
+                return cf.GetName() == req->StreamName && cf.GetState() == NYdb::NTable::EChangefeedState::Enabled;
+            })) {
+                Result->ScanDone.push_back(req->TargetId);
+            }
+            return MaybeDone();
+        }
         Y_ABORT_UNLESS(req->ObjectIdx < Result->Objects.size());
         if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
             return Vanished(*req);
@@ -325,6 +352,9 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
         if (!result.IsSuccess()) {
             if (MaybeRetry(*req, result)) {
                 return;
+            }
+            if (IsRetryableError(result) && !FailsReplicationOnObjectError()) {
+                return Undescribed(*req, result);
             }
             return Fail(TStringBuilder() << "Cannot describe table " << req->SrcPath << ": " << StatusString(result));
         }
@@ -340,6 +370,12 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
         }
         auto& table = Result->Objects[req->ObjectIdx];
         table.Targets = ExpandTableTargets(req->SrcPath, req->DstPath, description);
+        for (const auto& changefeed : description.GetChangefeedDescriptions()) {
+            table.Streams.emplace_back(changefeed.GetName());
+        }
+        for (const auto& index : description.GetIndexDescriptions()) {
+            table.Indexes.emplace_back(index.GetIndexName());
+        }
         if (CdcOwner && !CollectChangefeeds(table.Targets.front(), description)) {
             // Leave this table pending for the next walk without holding up other tables.
             table.Targets.clear();
@@ -369,6 +405,9 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
             if (MaybeRetry(*req, result)) {
                 return;
             }
+            if (IsRetryableError(result) && !FailsReplicationOnObjectError()) {
+                return Undescribed(*req, result);
+            }
             return Fail(TStringBuilder() << "Cannot describe topic " << req->SrcPath << ": " << StatusString(result));
         }
 
@@ -390,38 +429,66 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
             // Left out of this round; the round is not a full walk, so the next poll walks again.
             return Vanished(*req);
         }
-        if (auto error = CheckTopic(Request.RowConsistency, description)) {
+        auto& topic = Result->Objects[req->ObjectIdx];
+        const bool known = Known.contains(std::make_pair(topic.SrcPath, topic.Identity));
+        const bool newTopic = !known && !Request.LegacyTopics.contains(topic.SrcPath);
+        auto error = CheckTopic(Request.RowConsistency, description);
+        const auto& partitions = description.GetPartitions();
+        // Only roots are provisioned by the controller. The mirror recreates children by replaying splits.
+        ui32 rootPartitions = 0;
+        for (const auto& partition : partitions) {
+            if (error) {
+                break;
+            }
+            const auto parents = partition.GetParentPartitionIds().size();
+            if (partition.GetPartitionId() >= partitions.size()) {
+                error = "Topic replication requires contiguous partition IDs";
+            } else if (parents == 0) {
+                ++rootPartitions;
+            } else if (parents > 1) {
+                error = "Topic replication does not follow partition merges";
+            } else if (!AppData()->FeatureFlags.GetEnableMirroredTopicSplitMerge()) {
+                error = "Topic split replay is disabled";
+            }
+        }
+        if (error) {
             YDB_LOG_INFO("Topic not replicated",
                 {"path", req->SrcPath},
                 {"reason", error});
-            auto& topic = Result->Objects[req->ObjectIdx];
-            if (Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
-                // PQ carries splits and partition changes of a followed topic itself, when it can replay them.
-                const auto& flags = AppData()->FeatureFlags;
-                const bool merged = AnyOf(description.GetPartitions(), [](const auto& partition) {
-                    return partition.GetParentPartitionIds().size() > 1;
-                });
-                if (merged) {
-                    // PQ replays splits only: a merged partition is never created at the destination.
-                    topic.Issue = "Topic replication does not follow partition merges";
-                } else if (!flags.GetEnableTopicSchemaReplication() || !flags.GetEnableMirroredTopicSplitMerge()) {
-                    topic.Issue = error;
+            if (newTopic) {
+                if (KnownKinds.contains(topic.SrcPath)) {
+                    // A replacement of a known object: the known one is gone, whatever now stands at its path.
+                    ReplacedPaths.insert(topic.SrcPath);
                 }
+                // A known path is still checked: a topic where a table was is the table gone.
+                Ineligible.insert(req->ObjectIdx);
+                SeenObjects.erase(req->SrcPath);
+                Result->NotReplicatedObjects.push_back({req->SrcPath, error, true});
                 return MaybeDone();
             }
-            if (KnownKinds.contains(topic.SrcPath)) {
-                // A replacement of a known object: the known one is gone, whatever now stands at its path.
-                ReplacedPaths.insert(topic.SrcPath);
+            topic.Issue = error;
+            if (known) {
+                return MaybeDone();
             }
-            // A known path is still checked: a topic where a table was is the table gone.
-            Ineligible.insert(req->ObjectIdx);
-            SeenObjects.erase(req->SrcPath);
-            Result->NotReplicated.push_back(req->SrcPath);
-            return MaybeDone();
+            // A legacy mirror: described in full so that adoption can classify it.
         }
 
-        auto& topic = Result->Objects[req->ObjectIdx];
-        topic.PartitionCount = description.GetPartitions().size();
+        topic.PartitionCount = rootPartitions;
+        // Active and legacy targets may already own the consumer. Only a new topic waits for a free name.
+        if (newTopic) {
+            topic.Issue = CheckTopicConsumer(description, Request.ConsumerName);
+            if (topic.Issue) {
+                return MaybeDone();
+            }
+        }
+
+        topic.Streams.clear();
+        for (const auto& consumer : description.GetConsumers()) {
+            topic.Streams.emplace_back(consumer.GetConsumerName());
+        }
+        const auto& attrs = description.GetAttributes();
+        const auto marked = attrs.find("_ydb_replication_consumer");
+        topic.ReplicationConsumer = marked != attrs.end() ? TString(marked->second) : TString();
         topic.Targets.clear();
         topic.Targets.emplace_back(TReplication::ETargetKind::Topic,
             std::make_shared<TTargetTopic::TTopicConfig>(req->SrcPath, req->DstPath));
@@ -496,7 +563,7 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
         }
         Ineligible.insert(failed.ObjectIdx);
         SeenObjects.erase(failed.SrcPath);
-        Result->NotReplicated.push_back(failed.SrcPath);
+        Result->NotReplicatedObjects.push_back({failed.SrcPath, TStringBuilder() << "Cannot describe topic: " << failed.Error, true});
     }
 
     void Vanished(const TRequest& req) {
@@ -505,6 +572,39 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
             {"path", req.SrcPath});
         VanishedObjects.insert(req.ObjectIdx);
         SeenObjects.erase(req.SrcPath);
+        MaybeDone();
+    }
+
+    // Kept without targets, so its row stays; the round is not a full walk, so the next poll walks again.
+    void Undescribed(const TRequest& req, const NYdb::TStatus& status) {
+        YDB_LOG_WARN("Object not described this round",
+            {"path", req.SrcPath},
+            {"status", StatusString(status)});
+        Partial = true;
+        if (!Result->Error) {
+            Result->Error = TStringBuilder() << "Cannot describe " << req.SrcPath << ": " << StatusString(status);
+        }
+        Result->Objects[req.ObjectIdx].Undescribed = true;
+        if (const auto& seen = Result->Objects[req.ObjectIdx];
+            KnownKinds.contains(seen.SrcPath) && !Known.contains(std::make_pair(seen.SrcPath, seen.Identity)))
+        {
+            // Only the listing says the known object was replaced: it may be stale, so decide nothing this round.
+            VanishedObjects.insert(req.ObjectIdx);
+            SeenObjects.erase(req.SrcPath);
+        }
+        MaybeDone();
+    }
+
+    // Not known to be gone: the known object stays, the round is not a full walk and the next walk decides.
+    void Unchecked(const TRequest& req, const NYdb::TStatus& status) {
+        YDB_LOG_WARN("Known object not checked this round",
+            {"path", req.SrcPath},
+            {"status", StatusString(status)});
+        Partial = true;
+        if (!Result->Error) {
+            Result->Error = TStringBuilder() << "Cannot check " << req.SrcPath << ": " << StatusString(status);
+        }
+        Result->Absent.push_back(TResult::TGoneCheck{.SrcPath = req.SrcPath, .Gone = false});
         MaybeDone();
     }
 
@@ -517,8 +617,15 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
         }
     }
 
-    void HandleTimeout(TEvents::TEvWakeup::TPtr& ev) {
+    void Handle(TEvents::TEvWakeup::TPtr& ev) {
         const ui64 tag = ev->Get()->Tag;
+        if (tag == DestinationsTimeoutTag) {
+            if (std::exchange(DescribingDestinations, false)) {
+                YDB_LOG_INFO("Legacy destination describe timed out", {"roundId", RoundId});
+                MaybeDone();
+            }
+            return;
+        }
         const ui64 id = tag >> 1;
         if (tag & 1) {
             auto it = Waiting.find(id);
@@ -539,12 +646,34 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
             Inflight.erase(it);
             return MaybeReportFailure();
         }
+        if (it->second.Kind == EKind::CheckScan) {
+            Inflight.erase(it);
+            SendPending();
+            return MaybeDone();
+        }
         if (it->second.Kind == EKind::DescribeDatabase) {
             // The version is an optimisation: a source that does not answer it is walked.
             YDB_LOG_INFO("Source database version timed out, walking",
                 {"database", it->second.SrcPath});
             Inflight.erase(it);
             return StartWalk();
+        }
+        if ((it->second.Kind == EKind::DescribeTable || it->second.Kind == EKind::DescribeTopic
+                || it->second.Kind == EKind::CheckKnown)
+            && !FailsReplicationOnObjectError())
+        {
+            // Handled like the SDK's own deadline reply, whichever comes first; the late one finds no request.
+            auto req = TakeRequest(id);
+            NYdb::NIssue::TIssues issues;
+            issues.AddIssue("Request timeout");
+            const NYdb::TStatus status(NYdb::EStatus::CLIENT_DEADLINE_EXCEEDED, std::move(issues));
+            if (MaybeRetry(*req, status)) {
+                return;
+            }
+            if (req->Kind == EKind::CheckKnown) {
+                return Unchecked(*req, status);
+            }
+            return Undescribed(*req, status);
         }
         const TString path = it->second.SrcPath;
         Inflight.erase(it); // its timer fired and its SDK call ends with it: nothing to wait for
@@ -566,8 +695,41 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
         }
     }
 
+    void DescribeLegacyDestinations() {
+        auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
+        request->DatabaseName = Request.Database;
+        for (const auto& path : Request.LegacyDstPaths) {
+            auto& entry = request->ResultSet.emplace_back();
+            entry.Path = SplitPath(path);
+            entry.RequestType = NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByPath;
+            entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpTable;
+        }
+        DescribingDestinations = DestinationsDescribed = true;
+        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
+        Schedule(Request.RequestTimeout, new TEvents::TEvWakeup(DestinationsTimeoutTag));
+    }
+
+    // An entry that cannot be described stays unknown: its adoption waits for a round that can.
+    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        if (!std::exchange(DescribingDestinations, false)) {
+            return;
+        }
+        for (const auto& entry : ev->Get()->Request->ResultSet) {
+            if (entry.Status != NSchemeCache::TSchemeCacheNavigate::EStatus::Ok
+                || entry.Kind != NSchemeCache::TSchemeCacheNavigate::KindTable)
+            {
+                continue;
+            }
+            auto& indexes = DstIndexes[CanonizePath(entry.Path)];
+            for (const auto& index : entry.Indexes) {
+                indexes.push_back(index.GetName());
+            }
+        }
+        MaybeDone();
+    }
+
     void MaybeDone() {
-        if (Inflight || Waiting || Pending) {
+        if (Inflight || Waiting || Pending || DescribingDestinations) {
             return;
         }
         if (ConfirmQueue) {
@@ -582,10 +744,17 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
                 return;
             }
         }
-        if (VanishedObjects) {
+        if (Result->Walked && Request.LegacyDstPaths && !DestinationsDescribed) {
+            // After the source walk: a stream Ready by now was Ready before its describe.
+            return DescribeLegacyDestinations();
+        }
+        if (VanishedObjects || Partial) {
             // A scheme cache behind the listing reads as vanished: this round must not count as a full walk.
             Result->Version.reset();
             Result->VersionCoversScope = false;
+            for (const auto idx : VanishedObjects) {
+                Result->Indeterminate.insert(Result->Objects[idx].SrcPath);
+            }
         }
         if (VanishedObjects || Ineligible) {
             TVector<TResult::TSeenObject> objects;
@@ -596,19 +765,17 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
             }
             Result->Objects = std::move(objects);
         }
+        for (auto& object : Result->Objects) {
+            if (const auto* indexes = DstIndexes.FindPtr(object.DstPath)) {
+                object.DstIndexes = *indexes;
+            }
+        }
+        Result->LegacyReadyStreams = Request.LegacyReadyStreams;
         YDB_LOG_INFO("Schema round completed",
             {"roundId", RoundId},
             {"objects", Result->Objects.size()},
             {"listedDirs", Result->ListedDirs.size()},
             {"absent", Result->Absent.size()});
-        if (CdcOwner) {
-            Result->RegisteredCdc = Request.HasCdcTargets || AnyOf(Result->Objects, [](const auto& object) {
-                return !object.Targets.empty() && !object.Targets.front().CdcStreams.empty();
-            });
-            if (Request.RegisteredCdc != Result->RegisteredCdc) {
-                return RegisterChangefeeds(*Result->RegisteredCdc);
-            }
-        }
         Reply();
     }
 
@@ -676,9 +843,26 @@ public:
 
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
+        if (Request.RegisterCdc) {
+            Result->RegisteredCdc = Request.RegisterCdc;
+            Result->Walked = false;
+            return RegisterChangefeeds(*Request.RegisterCdc);
+        }
+
         Become(&TThis::StateWork);
         if (!Request.Paths.empty()) {
             return Fail("Path-scoped rounds are not supported yet");
+        }
+        auto checks = Request.ScanChecks;
+        SortBy(checks, [](const auto& check) { return check.TargetId; });
+        std::rotate(checks.begin(), FindIf(checks, [&](const auto& check) {
+            return check.TargetId > Request.ScanCheckAfter;
+        }), checks.end());
+        checks.resize(Min<size_t>(checks.size(), Max<ui32>(Request.MaxScanChecks, 1)));
+        for (const auto& check : checks) {
+            SendRequest(TRequest{.Kind = EKind::CheckScan, .SrcPath = check.SrcPath, .TargetId = check.TargetId,
+                .StreamName = check.StreamName});
+            Result->LastScanCheck = check.TargetId;
         }
         if (Request.SourceDatabase) {
             // Read before the walk: a change made during the walk moves the version past this value.
@@ -708,7 +892,8 @@ public:
             hFunc(TEvYdbProxy::TEvListDirectoryResponse, Handle);
             hFunc(TEvYdbProxy::TEvDescribeTableResponse, Handle);
             hFunc(TEvYdbProxy::TEvDescribeTopicResponse, Handle);
-            hFunc(TEvents::TEvWakeup, HandleTimeout);
+            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
         }
     }
@@ -739,7 +924,12 @@ private:
     THashMap<TString, TVector<TRequest>> ConfirmQueue; // failed topic describes by directory, not yet listed again
     THashMap<TString, TVector<TRequest>> ConfirmBatches; // the same, while their directory is listed again
     bool Checking = false;
+    bool Partial = false; // an object was left undescribed
     bool RootNotDirectory = false;
+    static constexpr ui64 DestinationsTimeoutTag = 0; // request ids start at 1
+    bool DescribingDestinations = false;
+    bool DestinationsDescribed = false;
+    THashMap<TString, TVector<TString>> DstIndexes; // legacy destinations by canonical path
     THolder<TResult> Result;
 
 }; // TSchemaPoller

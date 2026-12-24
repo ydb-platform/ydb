@@ -8,6 +8,7 @@
 #include "type_ann_wide.h"
 #include "type_ann_types.h"
 #include "type_ann_pg.h"
+#include "type_ann_sql.h"
 #include "type_ann_yql.h"
 #include "type_ann_match_recognize.h"
 
@@ -13013,11 +13014,7 @@ IGraphTransformer::TStatus SqlProjectWrapper(const TExprNode::TPtr& input, TExpr
     if (!autoNameIndexes.empty()) {
         auto sqlProjectItems = input->Child(1)->ChildrenList();
         for (size_t nameSuffix = autoNameIndexes.front(), i = 0; i < autoNameIndexes.size();) {
-            TString autoName = "column" + ToString(nameSuffix);
-            if (!addedInProjectionFields.insert(autoName).second) {
-                ++nameSuffix;
-                continue;
-            }
+            TString autoName = AllocateSqlColumnName(nameSuffix, addedInProjectionFields);
 
             if (i + 1 != autoNameIndexes.size()) {
                 nameSuffix = autoNameIndexes[i + 1];
@@ -13081,6 +13078,23 @@ IGraphTransformer::TStatus SqlProjectWrapper(const TExprNode::TPtr& input, TExpr
                                        static_cast<const TTypeAnnotationNode&>(*resultStructType), ctx.Expr);
 
     input->SetTypeAnn(resultType);
+    return IGraphTransformer::TStatus::Ok;
+}
+
+IGraphTransformer::TStatus YqlColumnMapWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
+    Y_UNUSED(output);
+    if (!EnsureMinMaxArgsCount(*input, 2, 3, ctx.Expr) || !EnsureTupleOfAtoms(input->Head(), ctx.Expr)) {
+        return IGraphTransformer::TStatus::Error;
+    }
+    if (input->ChildrenSize() == 3 && !EnsureTupleOfAtoms(input->Tail(), ctx.Expr)) {
+        return IGraphTransformer::TStatus::Error;
+    }
+    bool isUniversal;
+    const auto status = ConvertToLambda(input->ChildRef(1), ctx.Expr, isUniversal, 1);
+    if (status.Level != IGraphTransformer::TStatus::Ok) {
+        return status;
+    }
+    input->SetTypeAnn(ctx.Expr.MakeType<TUnitExprType>());
     return IGraphTransformer::TStatus::Ok;
 }
 
@@ -14519,51 +14533,26 @@ IGraphTransformer::TStatus FromYsonSimpleType(const TExprNode::TPtr& input, TExp
     return IGraphTransformer::TStatus::Ok;
 }
 
-IGraphTransformer::TStatus CurrentOperationIdWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
+template <TMaybe<TString> TYqlOperationOptions::*Option>
+IGraphTransformer::TStatus CurrentOperationOptionWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
     if (!EnsureArgsCount(*input, 0, ctx.Expr)) {
         return IGraphTransformer::TStatus::Error;
     }
 
-    // clang-format off
-    output = ctx.Expr.Builder(input->Pos())
-        .Callable("String")
-            .Atom(0, ctx.Types.OperationOptions.Id.GetOrElse(""))
-        .Seal()
-        .Build();
-    // clang-format on
-
-    return IGraphTransformer::TStatus::Repeat;
-}
-
-IGraphTransformer::TStatus CurrentOperationSharedIdWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
-    if (!EnsureArgsCount(*input, 0, ctx.Expr)) {
-        return IGraphTransformer::TStatus::Error;
+    TString value = (ctx.Types.OperationOptions.*Option).GetOrElse("");
+    const auto& qContext = ctx.Types.QContext;
+    if (qContext) {
+        const TQItemKey key{.Component = "TypeAnnotation", .Label = TString(input->Content())};
+        if (qContext.CanRead()) {
+            const auto loaded = qContext.GetReader()->Get(key).GetValueSync();
+            YQL_ENSURE(loaded, "Missing replay data for " << key.Label);
+            value = loaded->Value;
+        } else {
+            qContext.GetWriter()->Put(key, value).GetValueSync();
+        }
     }
 
-    // clang-format off
-    output = ctx.Expr.Builder(input->Pos())
-        .Callable("String")
-            .Atom(0, ctx.Types.OperationOptions.SharedId.GetOrElse(""))
-        .Seal()
-        .Build();
-    // clang-format on
-
-    return IGraphTransformer::TStatus::Repeat;
-}
-
-IGraphTransformer::TStatus CurrentAuthenticatedUserWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
-    if (!EnsureArgsCount(*input, 0, ctx.Expr)) {
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    // clang-format off
-    output = ctx.Expr.Builder(input->Pos())
-        .Callable("String")
-            .Atom(0, ctx.Types.OperationOptions.AuthenticatedUser.GetOrElse(""))
-        .Seal()
-        .Build();
-    // clang-format on
-
+    output = ctx.Expr.NewCallable(input->Pos(), "String", {ctx.Expr.NewAtom(input->Pos(), value)});
     return IGraphTransformer::TStatus::Repeat;
 }
 
@@ -16511,7 +16500,7 @@ TSyncFunctionsMap::TSyncFunctionsMap() {
     ExtFunctions["AggregationTraits"] = &AggregationTraitsWrapper;
     ExtFunctions["MultiAggregate"] = &MultiAggregateWrapper;
     Functions["AggOverState"] = &AggOverStateWrapper;
-    Functions["SqlAggregateAll"] = &SqlAggregateAllWrapper;
+    ExtFunctions["SqlAggregateAll"] = &SqlAggregateAllWrapper;
     Functions["CountedAggregateAll"] = &CountedAggregateAllWrapper;
     Functions["AggApply"] = &AggApplyWrapper;
     Functions["AggApplyState"] = &AggApplyWrapper;
@@ -16891,9 +16880,9 @@ TSyncFunctionsMap::TSyncFunctionsMap() {
     ExtFunctions["Udf"] = &UdfWrapper;
     ExtFunctions["ScriptUdf"] = &ScriptUdfWrapper;
     ExtFunctions["ParseType"] = &ParseTypeWrapper;
-    ExtFunctions["CurrentOperationId"] = &CurrentOperationIdWrapper;
-    ExtFunctions["CurrentOperationSharedId"] = &CurrentOperationSharedIdWrapper;
-    ExtFunctions["CurrentAuthenticatedUser"] = &CurrentAuthenticatedUserWrapper;
+    ExtFunctions["CurrentOperationId"] = &CurrentOperationOptionWrapper<&TYqlOperationOptions::Id>;
+    ExtFunctions["CurrentOperationSharedId"] = &CurrentOperationOptionWrapper<&TYqlOperationOptions::SharedId>;
+    ExtFunctions["CurrentAuthenticatedUser"] = &CurrentOperationOptionWrapper<&TYqlOperationOptions::AuthenticatedUser>;
     ExtFunctions["CurrentLanguageVersion"] = &CurrentLanguageVersionWrapper;
     ExtFunctions["SecureParam"] = &SecureParamWrapper;
     ExtFunctions["UnsafeTimestampCast"] = &UnsafeTimestampCastWrapper;
@@ -16945,16 +16934,18 @@ TSyncFunctionsMap::TSyncFunctionsMap() {
     ColumnOrderFunctions["CalcOverWindow"] = &OrderForCalcOverWindow;
 
     ColumnOrderFunctions["RemovePrefixMembers"] = &OrderFromFirstAndOutputType;
-    ColumnOrderFunctions["Sort"] = ColumnOrderFunctions["Take"] = ColumnOrderFunctions["Skip"] =
+    ColumnOrderFunctions["Sort"] = ColumnOrderFunctions["Take"] = ColumnOrderFunctions["Skip"] = ColumnOrderFunctions["Reverse"] =
         ColumnOrderFunctions["Filter"] = ColumnOrderFunctions["OrderedFilter"] = &OrderFromFirst;
     ColumnOrderFunctions["AssumeSorted"] = ColumnOrderFunctions["Unordered"] =
         ColumnOrderFunctions["UnorderedSubquery"] = ColumnOrderFunctions["AssumeUniq"] = &OrderFromFirst;
 
     ExtFunctions["YqlFlattenBy"] = &YqlFlattenWrapper;
     ExtFunctions["YqlFlattenColumns"] = &YqlFlattenWrapper;
+    ExtFunctions["YqlSelectWriteOptions"] = &YqlSelectWriteOptionsWrapper;
     ExtFunctions["YqlSelect"] = &SqlSelectWrapper;
     ExtFunctions["YqlSetItem"] = &SqlSetItemWrapper;
     ExtFunctions["YqlResultItem"] = &SqlResultItemWrapper;
+    Functions["YqlColumnMap"] = &YqlColumnMapWrapper;
     ExtFunctions["YqlValuesList"] = &SqlValuesListWrapper;
     Functions["YqlColumnRef"] = &SqlColumnRefWrapper;
     Functions["YqlColumnRefOrType"] = &SqlColumnRefWrapper;

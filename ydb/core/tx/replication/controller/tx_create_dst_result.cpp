@@ -67,6 +67,7 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        const auto streamState = target->GetStreamState();
         auto* cdc = TTargetCdcTopic::Cast(target);
         if (Ev->Get()->IsSuccess() && cdc) {
             if (dstState != TReplication::EDstState::Creating) {
@@ -88,12 +89,17 @@ public:
         } else if (Ev->Get()->IsSuccess()) {
             const bool wasAltering = dstState == TReplication::EDstState::Alter;
             target->SetDstPathId(Ev->Get()->DstPathId);
-            if (auto* object = target->GetKind() == TReplication::ETargetKind::Table ? Self->FindSchemaObject(*Replication, *target) : nullptr;
-                object && SetNotReplicatedIndexes(*object, Ev->Get()->NotReplicatedIndexes))
-            {
-                PersistSchemaObject(db, rid, *object);
+            if (target->GetKind() == TReplication::ETargetKind::Table) {
+                if (auto* object = Self->FindSchemaObject(*Replication, *target);
+                    object && SetNotReplicatedIndexes(*object, Ev->Get()->NotReplicatedIndexes))
+                {
+                    PersistSchemaObject(db, rid, *object);
+                }
+                Self->SaveNotReplicatedIndexes(db, rid, *target, SrcPaths(Ev->Get()->NotReplicatedIndexes), ctx);
             }
-            if (target->GetKind() == TReplication::ETargetKind::Topic) {
+            if (Self->ShouldPauseTargetsUntilDone(*Replication)) {
+                target->SetDstState(TReplication::EDstState::Paused);
+            } else if (target->GetKind() == TReplication::ETargetKind::Topic) {
                 // Topics always go through ALTER after creation.
                 target->SetDstState(TReplication::EDstState::Alter);
             } else if (Replication->GetDesiredState() == TReplication::EState::Done) {
@@ -124,7 +130,10 @@ public:
                 {"rid", rid},
                 {"tid", tid},
                 {"pathId", Ev->Get()->DstPathId});
-        } else if (cdc && Ev->Get()->ManagedStreamAbsent && cdc->FinishAbsentStream(ctx)) {
+        } else if (cdc && cdc->HandleCreateFailure(Ev->Get()->CdcFailure, ctx)) {
+            if (target->GetStreamState() != streamState) {
+                db.Table<Schema::SrcStreams>().Key(rid, tid).Update<Schema::SrcStreams::State>(target->GetStreamState());
+            }
             db.Table<Schema::Targets>().Key(rid, tid).Update(
                 NIceDb::TUpdate<Schema::Targets::CdcState>(cdc->GetCdc().SerializeAsString()));
         } else {
@@ -188,7 +197,7 @@ public:
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
             NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue())
         );
-        Self->ResumeSchemaObjectRemoval(db, *Replication, *target);
+        Self->ResumeSchemaObjectRemoval(db, *Replication, *target, ctx.Now());
 
         return true;
     }

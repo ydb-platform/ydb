@@ -48,7 +48,7 @@ namespace {
                         .To = NTable::TTierRelativeBound{TDuration::Days(730)}, .ToInclusive = true}}});
                 txc.DB.Alter()
                     .SetRoom(TableId, DeepTier, 3, {3}, 3)
-                    .AddFamily(TableId, DeepTier, DeepTier)
+                    .AddFamily(TableId, DeepTier, DeepTier, /*isNamedTier=*/true)
                     .SetCompactionPolicy(TableId, *policy)
                     .SetTieringPolicy(TableId, tiering);
                 return true;

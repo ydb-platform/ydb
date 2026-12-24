@@ -8,6 +8,11 @@
 #include <google/protobuf/util/json_util.h>
 #include <ydb/core/base/mon_auth.h>
 
+#include <util/generic/iterator_range.h>
+
+#include <algorithm>
+#include <iterator>
+
 #define YDB_LOG_THIS_FILE_COMPONENT BS_CONTROLLER
 
 
@@ -1005,8 +1010,7 @@ bool TBlobStorageController::OnRenderAppHtmlPage(NMon::TEvRemoteHttpInfo::TPtr e
                 ShredState.Render(str, cgi);
             }
         } else if (page == "InternalTables") {
-            const TString table = cgi.Has("table") ? cgi.Get("table") : "pdisks";
-            RenderInternalTables(str, table);
+            RenderInternalTables(str, cgi);
         } else if (page == "Bridge") {
             RenderBridge(str);
         } else if (page == "VirtualGroups") {
@@ -1195,7 +1199,24 @@ void TBlobStorageController::RenderMonPage(IOutputStream& out) {
     RenderFooter(out);
 }
 
-void TBlobStorageController::RenderInternalTables(IOutputStream& out, const TString& table) {
+void TBlobStorageController::RenderInternalTables(IOutputStream& out, const TCgiParameters& cgi) {
+    TString table = cgi.Has("table") ? cgi.Get("table") : "pdisks";
+    size_t offset = FromStringWithDefault<size_t>(cgi.Get("RowsOffset"), 0);
+    constexpr size_t MaxRows = 1000;
+    size_t count = std::clamp<size_t>(FromStringWithDefault<size_t>(cgi.Get("RowsCount"), MaxRows), 1, MaxRows);
+    bool hasNext = false;
+
+    // Slice ordered maps before formatting metrics or constructing any row HTML.
+    auto pageRows = [&](const auto& items) {
+        if (offset >= items.size()) {
+            return MakeIteratorRange(items.end(), items.end());
+        }
+        auto first = std::next(items.begin(), offset);
+        auto last = std::next(first, Min(count, items.size() - offset));
+        hasNext = last != items.end();
+        return MakeIteratorRange(first, last);
+    };
+
     RenderHeader(out);
 
     auto gen_li = [&](const TString& component) {
@@ -1235,7 +1256,7 @@ void TBlobStorageController::RenderInternalTables(IOutputStream& out, const TStr
                     }
                 }
                 TABLEBODY() {
-                    for (const auto& [pdiskId, pdisk] : PDisks) {
+                    for (const auto& [pdiskId, pdisk] : pageRows(PDisks)) {
                         const auto& m = pdisk->Metrics;
                         TAG_ATTRS(TTableR, {{"title", m.DebugString()}}) {
                             TPDiskCategory category(pdisk->Kind);
@@ -1266,13 +1287,13 @@ void TBlobStorageController::RenderInternalTables(IOutputStream& out, const TStr
             }
         } else if (table == "vdisks") {
             RenderVSlotTable(out, [&] {
-                for (const auto& [key, value] : VSlots) {
+                for (const auto& [key, value] : pageRows(VSlots)) {
                     RenderVSlotRow(out, *value);
                 }
             });
         } else if (table == "groups") {
             RenderGroupTable(out, [&] {
-                for (const auto& [key, value] : GroupMap) {
+                for (const auto& [key, value] : pageRows(GroupMap)) {
                     RenderGroupRow(out, *value);
                 }
             });
@@ -1301,44 +1322,50 @@ void TBlobStorageController::RenderInternalTables(IOutputStream& out, const TStr
                     }
                 }
                 TABLEBODY() {
+                    // Each pool is a row, and a box without pools contributes one row.
+                    size_t row = 0;
                     for (const auto& [boxId, box] : Boxes) {
-                        auto renderBoxPart = [&, boxId = boxId, &box = box] {
-                            TABLED() { out << boxId; }
-                            TABLED() { out << box.Name; }
-                            TABLED() { out << box.Generation.GetOrElse(0); }
-                        };
-
-                        const TBoxStoragePoolId storagePoolId(boxId, Min<Schema::BoxStoragePool::StoragePoolId::Type>());
-                        size_t enlistedStoragePools = 0;
-                        for (auto it = StoragePools.lower_bound(storagePoolId); it != StoragePools.end() &&
-                                std::get<0>(it->first) == boxId; ++it, ++enlistedStoragePools) {
+                        auto it = StoragePools.lower_bound({boxId, 0});
+                        auto last = StoragePools.upper_bound({boxId, Max<ui64>()});
+                        // Visit an empty range once for the box itself.
+                        do {
+                            if (row++ < offset) {
+                                continue;
+                            }
+                            if (row - offset > count) {
+                                hasNext = true;
+                                break;
+                            }
                             TABLER() {
-                                renderBoxPart();
-                                TABLED() { out << std::get<1>(it->first); }
-                                TABLED() { out << it->second.Name; }
-                                TABLED() { out << TBlobStorageGroupType::ErasureSpeciesName(it->second.ErasureSpecies); }
-                                TABLED() { out << NKikimrBlobStorage::TVDiskKind::EVDiskKind_Name(it->second.VDiskKind); }
-                                TABLED() { out << it->second.Kind; }
-                                TABLED() { out << it->second.NumGroups; }
-                                const auto poolState = DatabaseSpace.GetPoolState(it->first);
-                                TABLED() { RenderSpaceColor(out, poolState ? poolState->BestColor : std::nullopt); }
-                                TABLED() { RenderSpaceColor(out, poolState ? poolState->WorstColor : std::nullopt); }
-                                TABLED() { out << (poolState && poolState->Exhausted ? "<strong>YES</strong>" : ""); }
-                                TABLED() {
-                                    out << "<a href='?TabletID=" << TabletID()
-                                        << "&page=Groups&BoxId=" << boxId
-                                        << "&StoragePoolId=" << std::get<1>(it->first)
-                                        << "'>Detail</a>";
+                                TABLED() { out << boxId; }
+                                TABLED() { out << box.Name; }
+                                TABLED() { out << box.Generation.GetOrElse(0); }
+                                if (it == last) {
+                                    TABLED_ATTRS({{"colspan", "10"}, {"align", "center"}}) {
+                                        out << "No storage pools";
+                                    }
+                                } else {
+                                    TABLED() { out << std::get<1>(it->first); }
+                                    TABLED() { out << it->second.Name; }
+                                    TABLED() { out << TBlobStorageGroupType::ErasureSpeciesName(it->second.ErasureSpecies); }
+                                    TABLED() { out << NKikimrBlobStorage::TVDiskKind::EVDiskKind_Name(it->second.VDiskKind); }
+                                    TABLED() { out << it->second.Kind; }
+                                    TABLED() { out << it->second.NumGroups; }
+                                    std::optional<TDatabaseSpaceTracker::TPoolState> poolState = DatabaseSpace.GetPoolState(it->first);
+                                    TABLED() { RenderSpaceColor(out, poolState ? poolState->BestColor : std::nullopt); }
+                                    TABLED() { RenderSpaceColor(out, poolState ? poolState->WorstColor : std::nullopt); }
+                                    TABLED() { out << (poolState && poolState->Exhausted ? "<strong>YES</strong>" : ""); }
+                                    TABLED() {
+                                        out << "<a href='?TabletID=" << TabletID()
+                                            << "&page=Groups&BoxId=" << boxId
+                                            << "&StoragePoolId=" << std::get<1>(it->first)
+                                            << "'>Detail</a>";
+                                    }
                                 }
                             }
-                        }
-                        if (!enlistedStoragePools) {
-                            TABLER() {
-                                renderBoxPart();
-                                TABLED_ATTRS({{"colspan", "10"}, {"align", "center"}}) {
-                                    out << "No storage pools";
-                                }
-                            }
+                        } while (it != last && ++it != last);
+                        if (hasNext) {
+                            break;
                         }
                     }
                 }
@@ -1358,7 +1385,7 @@ void TBlobStorageController::RenderInternalTables(IOutputStream& out, const TStr
                     }
                 }
                 TABLEBODY() {
-                    for (const auto& [serial, info] : DrivesSerials) {
+                    for (const auto& [serial, info] : pageRows(DrivesSerials)) {
                         TABLER() {
                             TABLED() { out << serial.Serial.Quote(); }
                             TABLED() { out << "(" << PrintMaybe(info->NodeId) << ":" << PrintMaybe(info->PDiskId) << ")"; }
@@ -1372,9 +1399,23 @@ void TBlobStorageController::RenderInternalTables(IOutputStream& out, const TStr
                     }
                 }
             }
+        } else {
+            RenderFooter(out);
+            return;
         }
     }
 
+    auto pageLink = [&](const char* label, size_t start) {
+        out << "<a href='?TabletID=" << TabletID() << "&page=InternalTables&table=" << table
+            << "&RowsCount=" << count << "&RowsOffset=" << start << "'>" << label << "</a> ";
+    };
+    if (offset) {
+        pageLink("First page", 0);
+        pageLink("Previous", offset > count ? offset - count : 0);
+    }
+    if (hasNext) {
+        pageLink("Next", offset + count);
+    }
     RenderFooter(out);
 }
 
@@ -1622,16 +1663,23 @@ void TBlobStorageController::RenderVSlotRow(IOutputStream& out, const TVSlotInfo
                 out << time;
             }
             TABLED() {
+                // GroupDetail contains both rows even when the VDisk list is paginated.
+                auto renderVDiskLink = [&](const TVDiskID& id, const auto& label) {
+                    out << "<a href='?TabletID=" << TabletID() << "&page=GroupDetail&GroupId=" << id.GroupID.GetRawId()
+                        << "#" << id << "'>" << label << "</a>";
+                };
                 if (vslot.Mood == TMood::Donor) {
-                    const auto *x = FindAcceptor(vslot);
-                    out << "<strong>donor for <a href='#" << x->GetVDiskId() << "'>" << x->VSlotId << "</a></strong>";
+                    const TVSlotInfo* acceptor = FindAcceptor(vslot);
+                    out << "<strong>donor for ";
+                    renderVDiskLink(acceptor->GetVDiskId(), acceptor->VSlotId);
+                    out << "</strong>";
                 } else {
                     bool first = true;
                     for (const TVSlotId& donorVSlotId : vslot.Donors) {
                         out << (std::exchange(first, false) ? "" : "<br/>");
-                        const TVSlotInfo *donor = FindVSlot(donorVSlotId);
-                        const TVDiskID vdiskId = donor->GetVDiskId();
-                        out << "<a href='#" << vdiskId.ToString() << "'>" << vdiskId << "</a> at " << donorVSlotId;
+                        TVDiskID donorId = FindVSlot(donorVSlotId)->GetVDiskId();
+                        renderVDiskLink(donorId, donorId);
+                        out << " at " << donorVSlotId;
                     }
                 }
             }

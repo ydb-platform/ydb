@@ -1,0 +1,5 @@
+SELECT
+    YQL::TimezoneName(value) AS result
+FROM
+    Input
+;

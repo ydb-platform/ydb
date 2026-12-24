@@ -201,7 +201,7 @@ bool TWriteGate::WaitsForLoadedPortions(const NOlap::TEvPassWriteGate& batch) co
     if (engine.ArePortionsLoadedFrom(pathId, batch.GetMinKey())) {
         return false;
     }
-    return batch.GetReadsExistingRows() || engine.GetGranuleVerified(pathId).GetOptimizerPlanner().LimitsPortionOverlaps();
+    return batch.NeedsInternalScan() || engine.GetGranuleVerified(pathId).GetOptimizerPlanner().LimitsPortionOverlaps();
 }
 
 void TWriteGate::ScheduleRetry(const TActorContext& ctx) {

@@ -4,6 +4,7 @@
 #include "position.h"
 
 #include <ydb/core/formats/arrow/filter/filter.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NMerger {
 
@@ -45,8 +46,8 @@ private:
 
     template <MergeResultBuilder TBuilder>
     [[nodiscard]] bool DrainCurrentPosition(TBuilder* builder, std::shared_ptr<TSortableScanData>* resultScanData, ui64* resultPosition) {
-        Y_ABORT_UNLESS(SortHeap.Size());
-        Y_ABORT_UNLESS(!SortHeap.Current().IsControlPoint());
+        YDB_ABORT_UNLESS_OR_THROW(SortHeap.Size());
+        YDB_ABORT_UNLESS_OR_THROW(!SortHeap.Current().IsControlPoint());
         CheckSequenceInDebug(SortHeap.Current().GetKeyColumns());
 
         const ui64 startPosition = SortHeap.Current().GetKeyColumns().GetPosition();
@@ -54,7 +55,7 @@ private:
         const TSortableScanData* startVersion = SortHeap.Current().GetVersionColumns().GetSorting().get();
 
         if (MaxVersion) {
-            YDB_LOG_VERIFY(MinUncommittedVersion.has_value());
+            YDB_LOG_VERIFY_OR_THROW(MinUncommittedVersion.has_value());
             bool skippedPk = false;
             while (SortHeap.Size() && !SortHeap.Current().IsControlPoint() &&
                    SortHeap.Current().GetVersionColumns().Compare(*MaxVersion) == std::partial_ordering::greater && SortHeap.Current().GetVersionColumns().Compare(*MinUncommittedVersion) == std::partial_ordering::less && !skippedPk) {
@@ -99,12 +100,12 @@ private:
             //                {"keySkip1", SortHeap.Current().GetKeyColumns().DebugJson().GetStringRobust()});
             auto& anotherIterator = SortHeap.Current();
             if (PossibleSameVersionFlag) {
-                YDB_LOG_VERIFY(anotherIterator.GetVersionColumns().Compare(*startVersion, startPosition) != std::partial_ordering::greater,
+                YDB_LOG_VERIFY_OR_THROW(anotherIterator.GetVersionColumns().Compare(*startVersion, startPosition) != std::partial_ordering::greater,
                     {"r", startVersion->BuildCursor(startPosition).DebugJson()},
                     {"a", anotherIterator.GetVersionColumns().DebugJson()},
                     {"key", startSorting->BuildCursor(startPosition).DebugJson()});
             } else {
-                YDB_LOG_VERIFY(anotherIterator.GetVersionColumns().Compare(*startVersion, startPosition) == std::partial_ordering::less,
+                YDB_LOG_VERIFY_OR_THROW(anotherIterator.GetVersionColumns().Compare(*startVersion, startPosition) == std::partial_ordering::less,
                     {"r", startVersion->BuildCursor(startPosition).DebugJson()},
                     {"a", anotherIterator.GetVersionColumns().DebugJson()},
                     {"key", startSorting->BuildCursor(startPosition).DebugJson()});
@@ -133,14 +134,14 @@ public:
         , VersionColumnNames(versionColumnNames)
         , MaxVersion(maxVersion)
         , MinUncommittedVersion(minUncommittedVersion) {
-        YDB_LOG_VERIFY(maxVersion.has_value() == minUncommittedVersion.has_value());
-        Y_ABORT_UNLESS(SortSchema);
-        Y_ABORT_UNLESS(SortSchema->num_fields());
-        Y_ABORT_UNLESS(!DataSchema || DataSchema->num_fields());
+        YDB_LOG_VERIFY_OR_THROW(maxVersion.has_value() == minUncommittedVersion.has_value());
+        YDB_ABORT_UNLESS_OR_THROW(SortSchema);
+        YDB_ABORT_UNLESS_OR_THROW(SortSchema->num_fields());
+        YDB_ABORT_UNLESS_OR_THROW(!DataSchema || DataSchema->num_fields());
     }
 
     void PutControlPoint(const TSortableBatchPosition& point, const bool deepCopy);
-    ui64 SkipToBound(const TSortableBatchPosition& pos, const bool lower);
+    [[nodiscard]] TConclusion<ui64> SkipToBound(const TSortableBatchPosition& pos, const bool lower);
 
     void SetPossibleSameVersion(const bool value) {
         PossibleSameVersionFlag = value;
@@ -167,12 +168,12 @@ public:
     template <class TDataContainer>
     void AddSource(const std::shared_ptr<TDataContainer>& batch, const std::shared_ptr<NArrow::TColumnFilter>& filter,
         const TIterationOrder& order, const std::optional<ui64> sourceIdExt = std::nullopt) {
-        YDB_LOG_VERIFY(order.GetIsReversed() == Reverse);
+        YDB_LOG_VERIFY_OR_THROW(order.GetIsReversed() == Reverse);
         const ui64 sourceId = sourceIdExt.value_or(SortHeap.Size());
         if (!batch || (i64)batch->num_rows() == (i64)order.GetStart()) {
             return;
         }
-        YDB_LOG_VERIFY((i64)order.GetStart() < (i64)batch->num_rows(),
+        YDB_LOG_VERIFY_OR_THROW((i64)order.GetStart() < (i64)batch->num_rows(),
             {"start", order.GetStart()},
             {"numRows", batch->num_rows()});
         //        Y_DEBUG_ABORT_UNLESS(NArrow::IsSorted(batch, SortSchema));
@@ -198,14 +199,14 @@ public:
             Y_UNUSED(DrainCurrentPosition(&builder, nullptr, nullptr));
         }
     }
-    std::shared_ptr<arrow::Table> SingleSourceDrain(
+    [[nodiscard]] TConclusion<std::shared_ptr<arrow::Table>> SingleSourceDrain(
         const TSortableBatchPosition& readTo, const bool includeFinish, std::optional<TCursor>* lastResultPosition = nullptr);
     std::vector<std::shared_ptr<arrow::RecordBatch>> DrainAllParts(
         const TIntervalPositions& positions, const std::vector<std::shared_ptr<arrow::Field>>& resultFields);
 
     template <MergeResultBuilder TBuilder>
     bool DrainToControlPoint(TBuilder& builder, const bool includeFinish, std::optional<TCursor>* lastResultPosition = nullptr) {
-        YDB_LOG_VERIFY(ControlPoints == 1);
+        YDB_LOG_VERIFY_OR_THROW(ControlPoints == 1);
         builder.ValidateDataSchema(DataSchema);
         bool cpReachedFlag = false;
         std::shared_ptr<TSortableScanData> resultScanData;

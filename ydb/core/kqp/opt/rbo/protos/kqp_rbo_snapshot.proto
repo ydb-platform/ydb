@@ -81,6 +81,7 @@ message TPointPrefix {
     optional uint32 PointsItemType = 3;
     repeated string Columns = 4;
     optional uint64 ExpectedMaxPoints = 5;
+    optional double Selectivity = 6;
 }
 
 message TRangeInfo {

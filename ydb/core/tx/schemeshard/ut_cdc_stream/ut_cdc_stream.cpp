@@ -789,6 +789,135 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         env.TestWaitNotification(runtime, txId);
     }
 
+    void CreateLegacyReplicationSource(TTestBasicRuntime& runtime, TTestEnv& env, ui64& txId) {
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "value" Type: "Uint64" }
+            Columns {
+              Name: "counter"
+              Type: "Uint64"
+              DefaultFromLiteral { type { type_id: UINT64 } value { uint64_value: 7 } }
+            }
+            KeyColumnNames: ["key"]
+            PartitionConfig {
+              ColumnFamilies { Id: 0 StorageConfig { SysLog {} Log {} } }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+              Name: "Stream"
+              Mode: ECdcStreamModeUpdate
+              Format: ECdcStreamFormatJson
+              UserAttributes { Key: "__async_replication" Value: "{\"id\":\"1\",\"path\":\"/Root/replica\"}" }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    std::optional<NKikimrSchemeOp::TColumnDescription> DescribeSourceColumn(TTestBasicRuntime& runtime, const TString& name) {
+        const auto describe = DescribePath(runtime, "/MyRoot/Table");
+        for (const auto& column : describe.GetPathDescription().GetTable().GetColumns()) {
+            if (column.GetName() == name) {
+                return column;
+            }
+        }
+        return std::nullopt;
+    }
+
+    Y_UNIT_TEST(ShouldRejectLiteralDefaultWhenTableHasLegacyReplicationStream) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreateLegacyReplicationSource(runtime, env, txId);
+
+        // when
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns {
+              Name: "value"
+              DefaultFromLiteral { type { type_id: UINT64 } value { uint64_value: 1 } }
+            }
+        )", {{NKikimrScheme::StatusPreconditionFailed, "Cannot alter column defaults on replicated table"}});
+
+        // then
+        const auto value = DescribeSourceColumn(runtime, "value");
+        UNIT_ASSERT(value);
+        UNIT_ASSERT_C(value->GetDefaultValueCase() == NKikimrSchemeOp::TColumnDescription::DEFAULTVALUE_NOT_SET,
+            value->ShortDebugString());
+    }
+
+    Y_UNIT_TEST(ShouldRejectDropDefaultWhenTableHasLegacyReplicationStream) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreateLegacyReplicationSource(runtime, env, txId);
+
+        // when
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "counter" EmptyDefault: NULL_VALUE }
+        )", {{NKikimrScheme::StatusPreconditionFailed, "Cannot alter column defaults on replicated table"}});
+
+        // then
+        const auto counter = DescribeSourceColumn(runtime, "counter");
+        UNIT_ASSERT(counter);
+        UNIT_ASSERT_C(counter->HasDefaultFromLiteral(), counter->ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(counter->GetDefaultFromLiteral().value().uint64_value(), 7u);
+    }
+
+    Y_UNIT_TEST(ShouldRejectSequenceDefaultWhenTableHasLegacyReplicationStream) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreateLegacyReplicationSource(runtime, env, txId);
+        TestCreateSequence(runtime, ++txId, "/MyRoot", R"(
+            Name: "Sequence"
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "value" DefaultFromSequence: "/MyRoot/Sequence" }
+        )", {{NKikimrScheme::StatusPreconditionFailed, "Cannot alter column defaults on replicated table"}});
+
+        // then
+        const auto value = DescribeSourceColumn(runtime, "value");
+        UNIT_ASSERT(value);
+        UNIT_ASSERT_C(value->GetDefaultValueCase() == NKikimrSchemeOp::TColumnDescription::DEFAULTVALUE_NOT_SET,
+            value->ShortDebugString());
+    }
+
+    Y_UNIT_TEST(ShouldAllowFamilyChangeWhenTableHasLegacyReplicationStream) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreateLegacyReplicationSource(runtime, env, txId);
+
+        // when
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "value" Family: 1 }
+            PartitionConfig {
+              ColumnFamilies { Id: 1 ColumnCodec: ColumnCodecLZ4 }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto value = DescribeSourceColumn(runtime, "value");
+        UNIT_ASSERT(value);
+        UNIT_ASSERT_VALUES_EQUAL(value->GetFamily(), 1u);
+    }
+
     NKikimrSchemeOp::TCreateCdcStream ReplicationStream(bool supportsTopicAutopartitioning) {
         NJson::TJsonValue attrs;
         attrs["id"] = "1";
@@ -1704,6 +1833,99 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         env.TestWaitNotification(runtime, txId);
     }
 
+    Y_UNIT_TEST_FLAG(ShouldRejectDropTableWhenGlobalReplicationStreamExists, KeyRange) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableProtoSourceIdInfo(true)
+            .EnableCdcKeyRangePartitioning(KeyRange));
+        ui64 txId = 100;
+        CreateSourceTable(runtime, env, txId);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", GlobalReplicationStream(false, KeyRange).DebugString());
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        TestDropTable(runtime, ++txId, "/MyRoot", "Table",
+            {{NKikimrScheme::StatusPreconditionFailed, "changefeed 'Stream' feeds a GLOBAL replication"}});
+
+        // then
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathExist});
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl"), {NLs::PathExist});
+    }
+
+    Y_UNIT_TEST_FLAG(ShouldDropTableWhenGlobalReplicationStreamIsRemoved, KeyRange) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableProtoSourceIdInfo(true)
+            .EnableCdcKeyRangePartitioning(KeyRange));
+        ui64 txId = 100;
+        CreateSourceTable(runtime, env, txId);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", GlobalReplicationStream(false, KeyRange).DebugString());
+        env.TestWaitNotification(runtime, txId);
+        TestDropCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamName: "Stream"
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        TestDropTable(runtime, ++txId, "/MyRoot", "Table");
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(ShouldDropGlobalReplicationSourceWhenReplicationRemovesItsDestination) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        ui64 txId = 100;
+        CreateSourceTable(runtime, env, txId);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", GlobalReplicationStream(false, false).DebugString());
+        env.TestWaitNotification(runtime, txId);
+        auto request = std::make_unique<TEvSchemeShard::TEvModifySchemeTransaction>(++txId, TTestTxConfig::SchemeShard);
+        auto& transaction = *request->Record.AddTransaction();
+        transaction.SetWorkingDir("/MyRoot");
+        transaction.SetOperationType(NKikimrSchemeOp::EOperationType::ESchemeOpDropTable);
+        transaction.SetInternal(true);
+        transaction.MutableDrop()->SetName("Table");
+        TPathId(TTestTxConfig::SchemeShard, 1).ToProto(transaction.MutableExpectedReplicationOwnerPathId());
+
+        // when
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, request.release(), 0);
+        TestModificationResults(runtime, txId, {NKikimrScheme::StatusAccepted});
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(ShouldDropTableWithRowReplicationAndUnrelatedResolvedStream) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        ui64 txId = 100;
+        CreateSourceTable(runtime, env, txId);
+        auto row = ReplicationStream(false);
+        row.SetTableName("Table");
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", row.DebugString());
+        env.TestWaitNotification(runtime, txId);
+        auto stream = GlobalReplicationStream(false, false);
+        stream.MutableStreamDescription()->SetName("Resolved");
+        stream.MutableStreamDescription()->ClearUserAttributes();
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", stream.DebugString());
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        TestDropTable(runtime, ++txId, "/MyRoot", "Table");
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+    }
+
     Y_UNIT_TEST(ShouldUseKeyRangePartitioningWhenReplicationSupportsKeyRange) {
         // given
         TTestBasicRuntime runtime;
@@ -2049,6 +2271,47 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         }
         UNIT_FAIL("Unknown partition: " << partitionId);
         return {};
+    }
+
+    Y_UNIT_TEST_FLAG(RestoreTopicBoundaryWithDifferentKeyLength, tooLong) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "name" Type: "Utf8" }
+            KeyColumnNames: ["key", "name"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TVector<TCell> boundary = {TCell::Make<ui32>(100)};
+        if (tooLong) {
+            boundary.resize(3);
+        }
+
+        auto* request = CreateCdcStreamRequest(++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+                Name: "Stream"
+                Mode: ECdcStreamModeUpdate
+                Format: ECdcStreamFormatJson
+            }
+            TopicPartitions: 2
+        )");
+        auto& stream = *request->Record.MutableTransaction(0)->MutableCreateCdcStream();
+        stream.AddTopicPartitionBoundaries(TSerializedCellVec::Serialize(boundary));
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(request));
+
+        if (tooLong) {
+            TestModificationResults(runtime, txId, {{NKikimrScheme::StatusInvalidParameter, "Invalid CDC topic partition boundary"}});
+            return;
+        }
+
+        TestModificationResult(runtime, txId);
+        env.TestWaitNotification(runtime, txId);
+        const TVector<TCell> expected = {TCell::Make<ui32>(100), TCell()};
+        UNIT_ASSERT_VALUES_EQUAL(GetStreamTopicPartitionToBound(runtime, 0), TSerializedCellVec::Serialize(expected));
     }
 
     Y_UNIT_TEST(ShouldRejectSplitBoundaryWhenItIsPartitionEnd) {
@@ -3288,6 +3551,70 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
               Format: ECdcStreamFormatProto
             }
         )", {NKikimrScheme::StatusPreconditionFailed});
+    }
+
+    Y_UNIT_TEST(ReplicationConsumerCleanupOnFrozenSource) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+        const auto token = NACLib::TUserToken("replication@builtin", {}).SerializeAsString();
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription { Name: "Feed" Mode: ECdcStreamModeUpdate Format: ECdcStreamFormatJson }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto describe = [&] {
+            return DescribePrivatePath(runtime, "/MyRoot/Table/Feed/streamImpl").GetPathDescription().GetPersQueueGroup();
+        };
+        auto topic = describe();
+        const auto alter = [&](const auto& config, NKikimrScheme::EStatus status) {
+            auto* request = AlterPQGroupRequest(++txId, "/MyRoot/Table/Feed", "");
+            auto& tx = *request->Record.MutableTransaction(0);
+            tx.SetAllowAccessToPrivatePaths(true);
+            auto& group = *tx.MutableAlterPersQueueGroup();
+            group.SetPathId(topic.GetPathId());
+            group.SetPartitionPerTablet(topic.GetPartitionPerTablet());
+            group.MutableAllocate()->SetName(topic.GetName()); // Round-tripped by ALTER with FillAllocatePQ.
+            *group.MutablePQTabletConfig() = config;
+            group.MutablePQTabletConfig()->ClearPartitionKeySchema();
+            request->Record.SetUserToken(token);
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+            TestModificationResult(runtime, txId, status);
+            if (status == NKikimrScheme::StatusAccepted) {
+                env.TestWaitNotification(runtime, txId);
+            }
+        };
+
+        auto config = topic.GetPQTabletConfig();
+        config.AddConsumers()->SetName("application");
+        auto& consumer = *config.AddConsumers();
+        consumer.SetName("mirror");
+        consumer.SetType(NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+        alter(config, NKikimrScheme::StatusAccepted);
+
+        runtime.GetAppData().FeatureFlags.SetEnableClientModifications(false);
+        config = describe().GetPQTabletConfig();
+        auto wrongConsumer = config;
+        wrongConsumer.MutableConsumers()->DeleteSubrange(0, 1);
+        alter(wrongConsumer, NKikimrScheme::StatusPreconditionFailed);
+
+        config.MutableConsumers()->RemoveLast();
+        auto mixed = config;
+        mixed.MutablePartitionConfig()->SetLifetimeSeconds(7200);
+        alter(mixed, NKikimrScheme::StatusPreconditionFailed);
+        alter(config, NKikimrScheme::StatusAccepted);
+        const auto result = describe().GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(result.ConsumersSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetConsumers(0).GetName(), "application");
     }
 
     Y_UNIT_TEST(ClientModificationsAsyncReplicationFeed) {

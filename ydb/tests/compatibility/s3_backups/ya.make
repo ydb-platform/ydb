@@ -8,6 +8,7 @@ SPLIT_FACTOR(10)
 
 TEST_SRCS(
     test_export_import_s3.py
+    test_table_checksum.py
 )
 
 SIZE(LARGE)
@@ -22,6 +23,7 @@ DEPENDS(
 
 PEERDIR(
     contrib/python/boto3
+    library/python/port_manager
     ydb/tests/library
     ydb/tests/library/compatibility
 )

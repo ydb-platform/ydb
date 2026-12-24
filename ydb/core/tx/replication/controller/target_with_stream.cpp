@@ -1,6 +1,7 @@
 #include "event_util.h"
 #include "logging.h"
 #include "private_events.h"
+#include "schema_sync.h"
 #include "stream_creator.h"
 #include "stream_remover.h"
 #include "target_with_stream.h"
@@ -337,10 +338,16 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
 
     switch (GetStreamState()) {
     case EStreamState::Creating:
-        if (GetStreamName().empty() && !NameAssignmentInProcess) {
-            ctx.Send(ctx.SelfID, new TEvPrivate::TEvAssignStreamName(replication->GetId(), GetId()));
-            NameAssignmentInProcess = true;
-        } else if (!StreamCreator && !replication->GetYdbProxy() && IsSchemaSync(replication->GetConfig())
+        if (GetStreamName().empty()) {
+            if (!NameAssignmentInProcess) {
+                ctx.Send(ctx.SelfID, new TEvPrivate::TEvAssignStreamName(replication->GetId(), GetId()));
+                NameAssignmentInProcess = true;
+            }
+            // TTxAssignStreamName progresses again once the name is set.
+            return;
+        }
+
+        if (!StreamCreator && !replication->GetYdbProxy() && IsSchemaSync(replication->GetConfig())
             && replication->GetDesiredState() == TReplication::EState::Done
             && replication->GetState() != TReplication::EState::Removing)
         {
@@ -377,7 +384,9 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
         }
         return;
     case EStreamState::Ready:
-        if (GetKind() == TReplication::ETargetKind::Table && !GetStreamSchemaChanges().has_value() && !StreamCreator) {
+        if (GetKind() == TReplication::ETargetKind::Table && !GetStreamSchemaChanges().has_value() && !StreamCreator
+            && !AwaitsCatalog(*replication))
+        {
             // Streams created before capability persistence need one read-only
             // description. Index workers wait until its result is durable.
             StreamCreator = ctx.Register(CreateStreamCreator(replication, GetId(), ctx, true));
@@ -394,6 +403,15 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
     }
 
     TTargetBase::Progress(ctx);
+}
+
+// A legacy stream may be gone with a re-created source: its probe waits until the catalog has classified it.
+bool TTargetWithStream::AwaitsCatalog(TReplication& replication) const {
+    if (!IsSchemaSync(replication.GetConfig())) {
+        return false;
+    }
+    const auto& state = replication.GetSchemaSync();
+    return !state.Identified.contains(GetId()) && !state.Unadoptable.contains(GetId());
 }
 
 void TTargetWithStream::Shutdown(const TActorContext& ctx) {
@@ -420,7 +438,8 @@ bool TTargetWithStream::IsExpectedStreamCreator(const TActorId& actorId) const {
 }
 
 TString TTargetWithStream::BuildStreamConsumerName() const {
-    return ReplicationConsumerName;
+    const auto& config = GetReplication()->GetConfig();
+    return config.HasConsumerName() ? config.GetConsumerName() : ReplicationConsumerName;
 }
 
 TString TTargetWithStream::GetStreamPath() const {

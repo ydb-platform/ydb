@@ -1,8 +1,7 @@
 #include "schema.h"
 
-#include <yt/yql/providers/yt/common/yql_names.h>
-#include <yql/essentials/providers/common/codec/yql_codec_type_flags.h>
-#include <yql/essentials/providers/common/schema/expr/yql_expr_schema.h>
+#include <yt/yql/providers/yt/common/names/yql_names.h>
+#include <yql/essentials/providers/common/codec/type_flags/yql_codec_type_flags.h>
 
 #include <yql/essentials/utils/log/log.h>
 #include <yql/essentials/utils/yql_panic.h>
@@ -10,7 +9,6 @@
 #include <yt/cpp/mapreduce/interface/serialize.h>
 
 #include <library/cpp/yson/node/node_io.h>
-#include <library/cpp/yson/node/node_builder.h>
 
 #include <util/string/cast.h>
 #include <util/generic/yexception.h>
@@ -1032,13 +1030,6 @@ NYT::TSortColumns ToYTSortColumns(const TVector<std::pair<TString, bool>>& sortC
         res.Add(NYT::TSortColumn().Name(item.first).SortOrder(item.second ? NYT::ESortOrder::SO_ASCENDING : NYT::ESortOrder::SO_DESCENDING));
     }
     return res;
-}
-
-TString GetTypeV3String(const TTypeAnnotationNode& type, ui64 nativeTypeCompatibility) {
-    NYT::TNode typeNode;
-    NYT::TNodeBuilder nodeBuilder(&typeNode);
-    NCommon::WriteTypeToYson(nodeBuilder, &type);
-    return NYT::NodeToCanonicalYsonString(RowSpecYqlTypeToYtComplexType(typeNode, nativeTypeCompatibility));
 }
 
 TString GetColumnGroupSpecFromSchema(const NYT::TNode& schema) {

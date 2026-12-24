@@ -25,8 +25,6 @@ private:
         return 2;
     }
 
-    bool ApplyToFilterFlag = false;
-
     virtual TString DoGetSignalCategoryName() const override {
         return ::ToString(GetProcessorType()) + "::" + IndexContext.GetOperation().GetSignalId();
     }
@@ -42,14 +40,6 @@ private:
     }
 
 public:
-    void SetApplyToFilter() {
-        ApplyToFilterFlag = true;
-    }
-
-    bool GetApplyToFilter() const {
-        return ApplyToFilterFlag;
-    }
-
     const IDataSource::TCheckIndexContext GetIndexContext() const {
         return IndexContext;
     }

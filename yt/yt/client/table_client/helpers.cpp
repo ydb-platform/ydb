@@ -1767,10 +1767,31 @@ REGISTER_INTERMEDIATE_PROTO_INTEROP_BYTES_FIELD_REPRESENTATION(
     /*entries*/ 1,
     TUnversionedOwningRow);
 
+namespace {
+
+using NYTree::Serialize;
+
+////////////////////////////////////////////////////////////////////////////////
+
+void FromBytes(std::vector<ui8>* weights, TStringBuf bytes)
+{
+    weights->assign(bytes.begin(), bytes.end());
+}
+
+void ToBytes(TString* bytes, const std::vector<ui8>& weights)
+{
+    bytes->resize(weights.size());
+    std::copy(weights.begin(), weights.end(), bytes->begin());
+}
+
 REGISTER_INTERMEDIATE_PROTO_INTEROP_BYTES_FIELD_REPRESENTATION(
     NProto::THeavyColumnStatisticsExt,
     /*column_data_weights*/ 5,
-    TUnversionedOwningRow);
+    std::vector<ui8>);
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 

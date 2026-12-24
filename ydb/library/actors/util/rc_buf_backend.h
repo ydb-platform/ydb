@@ -107,7 +107,7 @@ public:
         if (IsShared()) {
             *this = TRcBufInternalBackend::Copy(data(), size());
         }
-        return Data_;
+        return Data_ ? Data() : nullptr;
     }
 
     bool IsPrivate() const {

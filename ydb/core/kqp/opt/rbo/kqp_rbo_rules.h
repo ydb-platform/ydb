@@ -45,6 +45,15 @@ class TExtractJoinExpressionsRule : public IRule {
     virtual bool MatchAndApply(TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;
 };
 
+class TEliminateZeroLimitRule final: public IRule {
+public:
+    TEliminateZeroLimitRule()
+        : IRule("Eliminate zero limit", ERuleProperties::RequireParents | ERuleProperties::RequireTypes | ERuleProperties::RequireLiveness) {}
+
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    bool MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
+};
+
 /**
  * Rewrites scalar subplans into cross join plans
  */
@@ -331,6 +340,15 @@ class TFuseFiltersRule : public ISimplifiedRule {
     virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;
 };
 
+class TEliminateDuplicateSortKeysRule final: public IRule {
+public:
+    TEliminateDuplicateSortKeysRule()
+        : IRule("Eliminate duplicate sort keys", /*props=*/0) {}
+
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    bool MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
+};
+
 /**
  * Push limit into sort operator
  */
@@ -443,6 +461,25 @@ class TPushSimpleJoinFilterRule : public IRule {
     virtual bool MatchAndApply(TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;
 };
 
+class TSimplifyJoinFiltersRule final : public IRule {
+public:
+    TSimplifyJoinFiltersRule()
+        : IRule("Simplify constant join filters", 0) {}
+
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    bool MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
+};
+
+// Supply equality keys for joins that cannot run keyless.
+class TAddKeylessJoinKeysRule final : public IRule {
+public:
+    TAddKeylessJoinKeysRule()
+        : IRule("Add keys to keyless join", ERuleProperties::RequireOutputIUs) {}
+
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    bool MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
+};
+
 /**
  * Peephole predicate.
  */
@@ -460,7 +497,8 @@ class TPeepholePredicate : public ISimplifiedRule {
 class TPushRangesRule: public ISimplifiedRule {
 public:
     TPushRangesRule(NYql::EStorageType applicableTableType)
-        : ISimplifiedRule("Push ranges", ERuleProperties::RequireParents | ERuleProperties::RequireTypes | ERuleProperties::RequireMetadata)
+        : ISimplifiedRule("Push ranges", ERuleProperties::RequireParents | ERuleProperties::RequireTypes | ERuleProperties::RequireMetadata
+            | (applicableTableType == NYql::EStorageType::RowStorage ? ERuleProperties::RequireLiveness : 0u))
         , ApplicableTableType(applicableTableType) {
     }
 
@@ -488,7 +526,20 @@ public:
 class TExpandViewIndexReadRule: public ISimplifiedRule {
 public:
     TExpandViewIndexReadRule()
-        : ISimplifiedRule("Expand view index read") {
+        : ISimplifiedRule("Expand view index read", ERuleProperties::RequireParents) {
+    }
+
+    virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
+};
+
+/**
+ * Apply an unordered LIMIT and OFFSET to the qualifying index keys before fetching the main table rows.
+ */
+class TPushLimitThroughIndexLookupRule: public ISimplifiedRule {
+public:
+    TPushLimitThroughIndexLookupRule()
+        : ISimplifiedRule("Push limit through index lookup", ERuleProperties::RequireParents) {
     }
 
     virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
@@ -531,12 +582,13 @@ class TPushOlapAggregateRule : public ISimplifiedRule {
 /**
  * Disable blocks on columns limit.
  */
-class TDisableBlocksOnColumnsLimitRule : public ISimplifiedRule {
-  public:
-      TDisableBlocksOnColumnsLimitRule() : ISimplifiedRule("Disable blocks on columns limit", ERuleProperties::RequireParents | ERuleProperties::RequireOutputIUs) {}
+class TDisableBlocksOnColumnsLimitRule : public IRule {
+public:
+    TDisableBlocksOnColumnsLimitRule()
+        : IRule("Disable blocks on columns limit", ERuleProperties::RequireParents | ERuleProperties::RequireOutputIUs) {}
 
-      virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
-      virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    bool MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
 };
 
 /**
@@ -594,6 +646,30 @@ class TInlineCBOTreeRule : public ISimplifiedRule {
 
     virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
     virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;
+};
+
+class TMaterializeJoinKeyCastsStage final : public IRBOStage {
+public:
+    TMaterializeJoinKeyCastsStage() : IRBOStage("Materialize join key casts") {
+        Props = ERuleProperties::RequireTypes;
+    }
+    void RunStage(TOpRoot& root, TRBOContext& ctx) override;
+};
+
+class TShareRowReadsStage final : public IRBOStage {
+public:
+    static bool CanFuseWithInput(const IUnaryOperator& op, const TRBOContext& ctx, const TPlanProps& props);
+
+    explicit TShareRowReadsStage(bool allowChannelSpilling)
+        : IRBOStage("Share row table reads")
+        , AllowChannelSpilling(allowChannelSpilling)
+    {
+        Props = ERuleProperties::RequireParents;
+    }
+    void RunStage(TOpRoot& root, TRBOContext& ctx) override;
+
+private:
+    const bool AllowChannelSpilling;
 };
 
 /**
@@ -660,6 +736,14 @@ class TPropagateTopSortThroughStageRule : public ISimplifiedRule {
 
     virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
     virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;
+};
+
+class TFuseFilteredRowReadLimitsRule : public ISimplifiedRule {
+public:
+    TFuseFilteredRowReadLimitsRule() : ISimplifiedRule("Fuse limits over a filtered row read", ERuleProperties::RequireParents) {}
+
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
 };
 
 /**

@@ -63,19 +63,14 @@ namespace NKikimr {
     {}
 
     TCostModel::TMessageCostEssence::TMessageCostEssence(const TEvBlobStorage::TEvVPatchDiff& ev)
-        : HandleClass(NKikimrBlobStorage::EPutHandleClass::AsyncBlob)
+        : HugeWriteSize(LogoBlobIDFromLogoBlobID(ev.Record.GetPatchedPartBlobId()).BlobSize())
     {
-        // it has range vget subquery for finding parts
-        TLogoBlobID id(LogoBlobIDFromLogoBlobID(ev.Record.GetOriginalPartBlobId()));
-        ReadSizes.push_back(id.BlobSize());
-        PutBufferSizes.push_back(id.BlobSize());
+        ReadSizes.push_back(HugeWriteSize);
     }
 
     TCostModel::TMessageCostEssence::TMessageCostEssence(const TEvBlobStorage::TEvVPatchXorDiff& ev)
-        : HandleClass(NKikimrBlobStorage::EPutHandleClass::AsyncBlob)
-    {
-        PutBufferSizes.push_back(ev.DiffSizeSum());
-    }
+        : HugeWriteSize(ev.DiffSizeSum())
+    {}
 
     TCostModel::TMessageCostEssence::TMessageCostEssence(const TEvBlobStorage::TEvVPut& ev)
         : HandleClass(ev.Record.GetHandleClass())
@@ -273,6 +268,9 @@ namespace NKikimr {
         }
         if (essence.SmallWriteSize != -1) {
             cost += SmallWriteCost(essence.SmallWriteSize);
+        }
+        if (essence.HugeWriteSize != -1) {
+            cost += HugeWriteCost(essence.HugeWriteSize);
         }
         if (essence.MovedPatchBlobSize != -1) {
             cost += MovedPatchCostBySize(essence.MovedPatchBlobSize);

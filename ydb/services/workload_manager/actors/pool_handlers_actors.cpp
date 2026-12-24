@@ -721,9 +721,8 @@ protected:
 
         if (SaturationSub(GetLocalSessionsCount() - GetLocalInFlight(), InFlightLimit) > QueueSizeLimit) {
             ReplyContinue(request, Ydb::StatusIds::OVERLOADED,
-                TStringBuilder() << "Request was rejected, number of local pending/delayed requests is "
-                                 << GetLocalSessionsCount() - GetLocalInFlight() << ", that is larger than allowed limit " << QueueSizeLimit
-                                 << " (including concurrent query limit " << InFlightLimit << ") for pool " << PoolId);
+                TStringBuilder() << "Request rejected for pool " << PoolId << ". Local pending/delayed requests: "
+                                 << GetLocalSessionsCount() - GetLocalInFlight() << ". " << DescribeRequestLimit());
             return;
         }
 
@@ -784,6 +783,11 @@ protected:
     }
 
 private:
+    TString DescribeRequestLimit() const {
+        return TStringBuilder() << "Total limit: " << (InFlightLimit + QueueSizeLimit) << " (CONCURRENT_QUERY_LIMIT = " << InFlightLimit
+                                << ", QUEUE_SIZE = " << QueueSizeLimit << ").";
+    }
+
     void HandleRefreshState() {
         RefreshScheduled = false;
         YDB_LOG_TRACE("[WorkloadService] Try to start scheduled refresh",
@@ -864,10 +868,8 @@ private:
             delayedRequests > QueueSizeLimit) {
             RemoveBackRequests(PendingRequests, std::min(delayedRequests - QueueSizeLimit, PendingRequests.size()), [this](TRequest* request) {
                 ReplyContinue(request, Ydb::StatusIds::OVERLOADED,
-                    TStringBuilder() << "Request was rejected, number of local pending requests is " << PendingRequests.size()
-                                     << ", number of global delayed/running requests is " << GlobalState.AmountRequests()
-                                     << ", sum of them is larger than allowed limit " << QueueSizeLimit << " (including concurrent query limit "
-                                     << InFlightLimit << ") for pool " << PoolId);
+                    TStringBuilder() << "Request rejected for pool " << PoolId << ". Local pending requests: " << PendingRequests.size()
+                                     << ". Global running/queued requests: " << GlobalState.AmountRequests() << ". " << DescribeRequestLimit());
             });
             FifoCounters.PendingRequestsCount->Set(PendingRequests.size());
         }

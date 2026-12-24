@@ -33,7 +33,9 @@ TConclusionStatus IScannerConstructor::ParseProgram(const TProgramParsingContext
                 command->MutableProjection()->AddColumns()->SetId(i);
             }
 
-            container.Init(columnResolver, proto).Validate();
+            if (const auto status = container.Init(columnResolver, proto); status.IsFail()) {
+                return status;
+            }
             read.SetProgram(std::move(container));
         }
 

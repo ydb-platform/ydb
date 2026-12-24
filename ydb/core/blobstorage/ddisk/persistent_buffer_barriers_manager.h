@@ -92,7 +92,7 @@ namespace NKikimr::NDDisk {
         // Like MoveBarrier, returns replacement metadata that the caller must persist before
         // releasing the old sector. Keep the header (even if empty) to supersede older copies.
         std::tuple<ui32, ui32, TEraseBarrier&> RemoveBarrier(ui64 tabletId, const TPersistentBufferSectorInfo& newSector, ui8 directBlockGroupIndex = 0);
-        void RestoreBarriers(std::map<TPersistentBufferId, TPersistentBuffer> &persistentBuffers, TPersistentBufferSpaceAllocator& allocator);
+        void RestoreBarriers(TPersistentBufferSpaceAllocator& allocator);
         bool AddBarrier(const TPersistentBufferHeader* header, ui32 chunkIdx, ui32 sectorIdx);
 
         bool Compact(std::vector<ui64>& oldLsns, std::vector<ui64>& newLsns, TPersistentBufferFastErases& header);
@@ -101,6 +101,9 @@ namespace NKikimr::NDDisk {
         ui32 GetErasesCount(ui64 tabletId, ui8 directBlockGroupIndex = 0);
         std::optional<TFastErase> Erase(ui64 tabletId, ui32 generation, std::vector<ui64>& lsns, TPersistentBufferSpaceAllocator& allocator, ui8 directBlockGroupIndex = 0);
         bool AddErase(const TPersistentBufferHeader* header, ui32 chunkIdx, ui32 sectorIdx);
-        void RestoreErases(std::map<TPersistentBufferId, TPersistentBuffer> &persistentBuffers, TPersistentBufferSpaceAllocator& allocator);
+        // Call after RestoreBarriers.
+        void RestoreErases(TPersistentBufferSpaceAllocator& allocator);
+        // Whether a barrier or a fast erase covers the record. A zeroing erase leaves its mark in the record itself.
+        bool IsErased(const TPersistentBufferRecordId& id) const;
     };
 }

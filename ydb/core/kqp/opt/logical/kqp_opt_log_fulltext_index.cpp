@@ -8,6 +8,7 @@
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/kqp/common/kqp_expr_helpers.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 
@@ -1174,7 +1175,6 @@ TExprBase BuildFulltextReadPlan(const TCoFlatMap& flatMap, const TReadMatch& rea
     }
 
     auto indexRead = BuildFulltextIndexRead(read, predicates, pos, ctx);
-    TExprBase input = indexRead;
 
     // A fallback scan must recheck every query on the row.
     const bool canUseScanFallback = matchContext.HasNgrams() && AllOf(predicates.Queries, [](const auto& query) {
@@ -1218,8 +1218,11 @@ TExprBase BuildFulltextReadPlan(const TCoFlatMap& flatMap, const TReadMatch& rea
         }
 
         if (postings.ExactMatchers.empty()) {
-            // The scan's guard opens its ranges only when the index has no terms.
-            input = Build<TCoExtend>(ctx, pos).Add(indexRead).Add(scan.Input).Done();
+            // Filter each branch so TopSortOverExtend can limit it after the row checks.
+            return Build<TCoExtend>(ctx, pos)
+                .Add(FilterFulltextRows(flatMap, indexRead, predicates.Replaces, ctx))
+                .Add(FilterFulltextRows(flatMap, scan.Input, predicates.Replaces, ctx))
+                .Done();
         }
     }
 
@@ -1228,12 +1231,14 @@ TExprBase BuildFulltextReadPlan(const TCoFlatMap& flatMap, const TReadMatch& rea
         predicates.Replaces[matcher] = MakeBool<true>(pos, ctx);
     }
 
-    return FilterFulltextRows(flatMap, input, predicates.Replaces, ctx);
+    return FilterFulltextRows(flatMap, indexRead, predicates.Replaces, ctx);
 }
 
 } // anonymous namespace
 
-TMaybeNode<TExprBase> KqpPushLimitOverFullText(const TExprBase& node, TExprContext& ctx) {
+TMaybeNode<TExprBase> KqpPushLimitOverFullText(const TExprBase& node, TExprContext& ctx,
+    const TKqpOptimizeContext& kqpCtx)
+{
     const auto maybeTop = node.Maybe<TCoTopBase>();
     if (!maybeTop) {
         return node;
@@ -1241,18 +1246,6 @@ TMaybeNode<TExprBase> KqpPushLimitOverFullText(const TExprBase& node, TExprConte
 
     const auto topSort = maybeTop.Cast();
     const auto maybeFlatMap = topSort.Input().Maybe<TCoFlatMapBase>();
-    TExprNode::TPtr structNode;
-    THashMap<TString, TString> renameMap;
-    if (maybeFlatMap) {
-        if (!maybeFlatMap.Cast().Input().Maybe<TKqlReadTableFullTextIndex>()) {
-            return node;
-        }
-
-        if (!IsRenameFlatMapWithMapping(maybeFlatMap.Cast(), structNode, renameMap)) {
-            return node;
-        }
-    }
-
     const auto inputRead = maybeFlatMap ? maybeFlatMap.Cast().Input() : topSort.Input();
     const auto read = inputRead.Maybe<TKqlReadTableFullTextIndex>();
     if (!read) {
@@ -1266,7 +1259,42 @@ TMaybeNode<TExprBase> KqpPushLimitOverFullText(const TExprBase& node, TExprConte
 
     const auto directions = GetSortDirection(topSort.SortDirections());
     const auto sortingKeys = ExtractSortingKeys(topSort.KeySelectorLambda());
-    if (directions != ESortDirection::Reverse || sortingKeys.size() != 1) {
+    if (sortingKeys.size() != 1) {
+        return node;
+    }
+    if (directions == ESortDirection::Forward) {
+        // Persisted streaming plans may resume on a node that ignores the sorted source setting.
+        if ((kqpCtx.UserRequestContext && kqpCtx.UserRequestContext->IsStreamingQuery) ||
+            (!topSort.Count().Maybe<TCoUint64>() && !topSort.Count().Maybe<TCoParameter>()) ||
+            AnyOf(read.Cast().Columns(), [](const TCoAtom& column) {
+                return column.Value() == NTableIndex::NFulltext::FullTextRelevanceColumn;
+            })) {
+            return node;
+        }
+
+        const auto& table = GetTableData(*kqpCtx.Tables, kqpCtx.Cluster, read.Cast().Table().Path());
+        const auto* index = table.Metadata->GetIndex(read.Cast().Index().Value()).second;
+        const auto* fulltext = index ? std::get_if<NKikimrSchemeOp::TFulltextIndexDescription>(&index->SpecializedIndexDescription) : nullptr;
+        TMaybe<THashSet<TStringBuf>> passthrough;
+        if (!fulltext || fulltext->GetUseRowIdAsDocId() || table.Metadata->KeyColumnNames.size() != 1 ||
+            sortingKeys.front() != table.Metadata->KeyColumnNames.front() ||
+            (maybeFlatMap && (!IsPassthroughFlatMap(maybeFlatMap.Cast(), &passthrough) ||
+                (passthrough && !passthrough->contains(sortingKeys.front()))))) {
+            return node;
+        }
+        // Both index formats yield document IDs in order. Apply the limit after all row filters.
+        settings.SetSorting(ERequestSorting::ASC);
+        TExprBase rows(ctx.ChangeChild(read.Cast().Ref(), TKqlReadTableFullTextIndex::idx_Settings,
+            settings.BuildNode(ctx, read.Cast().Pos()).Ptr()));
+        if (maybeFlatMap) {
+            rows = Build<TCoOrderedFlatMap>(ctx, maybeFlatMap.Cast().Pos()).Input(rows).Lambda(maybeFlatMap.Cast().Lambda()).Done();
+        }
+        return Build<TCoTake>(ctx, topSort.Pos()).Input(rows).Count(topSort.Count()).Done();
+    }
+
+    TExprNode::TPtr structNode;
+    THashMap<TString, TString> renameMap;
+    if (directions != ESortDirection::Reverse || (maybeFlatMap && !IsRenameFlatMapWithMapping(maybeFlatMap.Cast(), structNode, renameMap))) {
         return node;
     }
 

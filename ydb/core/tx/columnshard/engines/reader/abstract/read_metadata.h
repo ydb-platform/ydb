@@ -67,7 +67,9 @@ public:
 
     void SetRequestedLimit(const ui64 value) {
         YDB_LOG_VERIFY(!RequestedLimit);
-        if (value == 0 || value >= Max<i64>()) {
+        // Reader limit counters are 32-bit. Leave larger limits to the outer Take
+        // instead of truncating them and stopping the shard before all needed rows are read.
+        if (value == 0 || value > Max<ui32>()) {
             return;
         }
         RequestedLimit = value;

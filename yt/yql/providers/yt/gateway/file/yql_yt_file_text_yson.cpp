@@ -1,6 +1,6 @@
 #include "yql_yt_file_text_yson.h"
 #include <yt/yql/providers/yt/lib/yson_helpers/yson_helpers.h>
-#include <yt/cpp/mapreduce/interface/io.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
 #include <library/cpp/yson/parser.h>
 #include <library/cpp/yson/node/node_io.h>
 #include <util/stream/buffer.h>

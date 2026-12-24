@@ -156,7 +156,9 @@ TConclusion<bool> TStartMergeTask::DoExecuteImpl() {
         }
     }
     Merger->PutControlPoint(MergingContext->GetFinish(), false);
-    Merger->SkipToBound(MergingContext->GetStart(), MergingContext->GetIncludeStart());
+    if (const auto skipped = Merger->SkipToBound(MergingContext->GetStart(), MergingContext->GetIncludeStart()); skipped.IsFail()) {
+        return skipped.GetError();
+    }
     const ui32 originalSourcesCount = Sources.size();
     Sources.clear();
 
@@ -166,7 +168,11 @@ TConclusion<bool> TStartMergeTask::DoExecuteImpl() {
     std::optional<NArrow::NMerger::TCursor> lastResultPosition;
     if (Merger->GetSourcesCount() == 1 && sourcesInMemory) {
         TMemoryProfileGuard mGuard("SCAN_PROFILE::MERGE::ONE", IS_DEBUG_LOG_ENABLED(NKikimrServices::TX_COLUMNSHARD_SCAN_MEMORY));
-        ResultBatch = Merger->SingleSourceDrain(MergingContext->GetFinish(), MergingContext->GetIncludeFinish(), &lastResultPosition);
+        auto drained = Merger->SingleSourceDrain(MergingContext->GetFinish(), MergingContext->GetIncludeFinish(), &lastResultPosition);
+        if (drained.IsFail()) {
+            return drained.GetError();
+        }
+        ResultBatch = drained.DetachResult();
         if (ResultBatch) {
             Context->GetCommonContext()->GetCounters().OnLogScanInterval(ResultBatch->num_rows());
             YDB_LOG_VERIFY(ResultBatch->schema()->Equals(Context->GetProgramInputColumns()->GetSchema()),

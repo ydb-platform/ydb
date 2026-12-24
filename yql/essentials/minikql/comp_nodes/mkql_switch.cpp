@@ -9,6 +9,7 @@
 
 #include <util/string/cast.h>
 
+#include <algorithm>
 #include <utility>
 
 namespace NKikimr::NMiniKQL {
@@ -34,6 +35,79 @@ struct TSwitchHandler {
 };
 
 using TSwitchHandlersList = std::vector<TSwitchHandler, TMKQLAllocator<TSwitchHandler>>;
+
+class THandlerInputIndex {
+public:
+    using TRange = std::pair<size_t, size_t>;
+
+    explicit THandlerInputIndex(const TSwitchHandlersList* handlers)
+        : Handlers_(handlers)
+    {
+    }
+
+    TRange GetHandlerRange(ui32 index, size_t bufferSize) const {
+        return Handlers_ && bufferSize ? PositionRanges_[index] : TRange{0, bufferSize};
+    }
+
+    void Fill(const TPagedUnboxedValueList& buffer) {
+        const auto size = buffer.Size();
+        if (!Handlers_ || !size) {
+            return;
+        }
+
+        // Allocate once on the first nonempty buffer. Keep the handler ranges
+        // together, followed by a compact scratch range for each input tag.
+        const auto count = Handlers_->size();
+        if (PositionRanges_.empty()) {
+            size_t slots = 0;
+            for (const auto& handler : *Handlers_) {
+                for (const auto tag : handler.InputIndices) {
+                    slots = std::max(slots, size_t(tag) + 1);
+                }
+            }
+            PositionRanges_.resize(count + slots);
+        }
+        auto* const tags = PositionRanges_.data() + count;
+        const auto slots = PositionRanges_.size() - count;
+        std::fill_n(tags, slots, TRange{Max<size_t>(), 0});
+
+        // Touch only one tag range per run, even when many handlers share it.
+        size_t runStart = 0;
+        auto runTag = buffer[0].GetVariantIndex();
+        const auto recordRun = [&](size_t runEnd) {
+            if (runTag < slots) {
+                auto& [first, end] = tags[runTag];
+                first = std::min(first, runStart);
+                end = runEnd;
+            }
+        };
+        for (size_t row = 1; row < size; ++row) {
+            const auto tag = buffer[row].GetVariantIndex();
+            if (tag != runTag) {
+                recordRun(row);
+                runStart = row;
+                runTag = tag;
+            }
+        }
+        recordRun(size);
+
+        // Write each handler's bounds once in consumption order. Missing tags
+        // contribute neutral bounds to both reductions.
+        for (size_t i = 0; i < count; ++i) {
+            size_t first = Max<size_t>();
+            size_t end = 0;
+            for (const auto tag : (*Handlers_)[i].InputIndices) {
+                first = std::min(first, tags[tag].first);
+                end = std::max(end, tags[tag].second);
+            }
+            PositionRanges_[i] = {end ? first : 0U, end};
+        }
+    }
+
+private:
+    const TSwitchHandlersList* const Handlers_;
+    std::vector<TRange, TMKQLAllocator<TRange>> PositionRanges_;
+};
 
 class TState: public TComputationValue<TState> {
     using TBase = TComputationValue<TState>;
@@ -101,14 +175,38 @@ class TSwitchFlowWrapper: public TStatefulFlowCodegeneratorNode<TSwitchFlowWrapp
 private:
     class TFlowState: public TState {
     public:
-        TFlowState(TMemoryUsageInfo* memInfo, TAlignedPagePool& pool, ui32 size)
-            : TState(memInfo, size)
+        TFlowState(TMemoryUsageInfo* memInfo, TAlignedPagePool& pool, const TSwitchHandlersList& handlers, bool fixedSwitchBehavior)
+            : TState(memInfo, handlers.size())
+            , InputIndex_(fixedSwitchBehavior && IsInputVariant ? &handlers : nullptr)
             , Buffer_(pool)
+            , Started_(fixedSwitchBehavior ? handlers.size() : 0U, false)
         {
         }
 
         void Add(NUdf::TUnboxedValuePod item) {
             Buffer_.Add(std::move(item));
+        }
+
+        // Wait for this handler's first matching row. Once started, it can have
+        // pending output even when a later buffer contains no rows for it.
+        bool CanRunHandler() {
+            if (RangeHandler_ != ChildReadIndex) {
+                RangeHandler_ = ChildReadIndex;
+                const auto [first, end] = InputIndex_.GetHandlerRange(ChildReadIndex, Buffer_.Size());
+                End_ = end;
+                if (first < end) {
+                    Started_[ChildReadIndex] = true;
+                }
+                Position_ = Started_[ChildReadIndex] ? first : Buffer_.Size();
+            }
+            return Started_[ChildReadIndex];
+        }
+
+        void StartReadingBuffer(IStatsRegistry* stats) {
+            InputIndex_.Fill(Buffer_);
+            ChildReadIndex = 0U;
+            End_ = Buffer_.Size();
+            PushStat(stats);
         }
 
         void PushStat(IStatsRegistry* stats) const {
@@ -118,8 +216,9 @@ private:
             }
         }
 
-        NUdf::TUnboxedValuePod Get(ui32 i) const {
-            if (Buffer_.Size() == i) {
+        NUdf::TUnboxedValuePod Get(size_t i) {
+            if (i >= End_) {
+                Position_ = Buffer_.Size();
                 return IsFinished ? NUdf::TUnboxedValuePod::MakeFinish() : NUdf::TUnboxedValuePod::MakeYield();
             }
 
@@ -131,6 +230,7 @@ private:
         }
 
         void Clear() {
+            RangeHandler_ = Max<ui32>();
             Buffer_.Clear();
         }
 
@@ -146,15 +246,13 @@ private:
                 }
 
                 ++Position_;
-                ui32 streamIndex = 0U;
-
-                if constexpr (IsInputVariant) {
-                    streamIndex = current.GetVariantIndex();
-                    current = current.GetVariantItem().Release();
-                }
+                const ui32 streamIndex = IsInputVariant ? current.GetVariantIndex() : 0U;
 
                 for (ui32 var = 0U; var < handler.InputIndices.size(); ++var) {
                     if (handler.InputIndices[var] == streamIndex) {
+                        if constexpr (IsInputVariant) {
+                            current = current.GetVariantItem().Release();
+                        }
                         if (handler.InputIndices.size() > 1) {
                             current = ctx.HolderFactory.CreateVariantHolder(std::move(current), var);
                         }
@@ -166,16 +264,21 @@ private:
         }
 
     private:
-        ui32 Position_ = 0U;
+        size_t Position_ = 0U; // Its offset is used by TLLVMFieldsStructureForFlowState.
+        size_t End_ = 0;
+        ui32 RangeHandler_ = Max<ui32>();
+        THandlerInputIndex InputIndex_;
         TPagedUnboxedValueList Buffer_;
+        std::vector<bool, TMKQLAllocator<bool>> Started_;
     };
 
 public:
-    TSwitchFlowWrapper(TComputationMutables& mutables, EValueRepresentation kind, IComputationNode* flow, ui64 memLimit, TSwitchHandlersList&& handlers)
+    TSwitchFlowWrapper(TComputationMutables& mutables, EValueRepresentation kind, IComputationNode* flow, ui64 memLimit, TSwitchHandlersList&& handlers, bool fixedSwitchBehavior)
         : TBaseComputation(mutables, flow, kind, EValueRepresentation::Any)
         , Flow_(flow)
         , MemLimit_(memLimit)
         , Handlers_(std::move(handlers))
+        , FixedSwitchBehavior_(fixedSwitchBehavior)
     {
         for (const auto& handler : Handlers_) {
             handler.Item->SetGetter([stateIndex = mutables.CurValueIndex - 1, handler = &handler, this](TComputationContext& context) {
@@ -228,13 +331,17 @@ public:
                     ptr->Add(current.Release());
                 } while (!ctx.CheckAdjustedMemLimit<TrackRss>(MemLimit_, initUsage));
 
-                ptr->ChildReadIndex = 0U;
-                ptr->PushStat(ctx.Stats);
+                ptr->StartReadingBuffer(ctx.Stats);
                 finishedHandlers = 0U;
             }
 
             const TSwitchHandler& handler = Handlers_[ptr->ChildReadIndex];
-            auto childRes = handler.NewItem->GetValue(ctx);
+            NUdf::TUnboxedValue childRes;
+            if (!FixedSwitchBehavior_ || ptr->CanRunHandler()) {
+                childRes = handler.NewItem->GetValue(ctx);
+            } else {
+                childRes = ptr->IsFinished ? NUdf::TUnboxedValuePod::MakeFinish() : NUdf::TUnboxedValuePod::MakeYield();
+            }
             if (childRes.IsSpecial()) {
                 if (childRes.IsYield() && !ptr->IsBufferConsumed()) {
                     return NUdf::TUnboxedValuePod::MakeYield();
@@ -271,33 +378,22 @@ private:
     class TLLVMFieldsStructureForFlowState: public TLLVMFieldsStructureForState {
     private:
         using TBase = TLLVMFieldsStructureForState;
-        llvm::PointerType* StructPtrType_;
-        llvm::IntegerType* IndexType_;
-
-    protected:
-        using TBase::GetContext;
 
     public:
+        using TBase::TBase;
+
+        llvm::IntegerType* GetPositionType() const {
+            return Type::getIntNTy(GetContext(), sizeof(size_t) * 8);
+        }
+
         std::vector<llvm::Type*> GetFieldsArray() {
-            std::vector<llvm::Type*> result = TBase::GetFields();
-            result.emplace_back(IndexType_);     // position
-            result.emplace_back(StructPtrType_); // buffer
+            auto result = TBase::GetFields();
+            result.emplace_back(GetPositionType());
             return result;
         }
 
         llvm::Constant* GetPosition() const {
-            return ConstantInt::get(Type::getInt32Ty(GetContext()), TBase::GetFieldsCount() + 0);
-        }
-
-        llvm::Constant* GetBuffer() const {
-            return ConstantInt::get(Type::getInt32Ty(GetContext()), TBase::GetFieldsCount() + 1);
-        }
-
-        explicit TLLVMFieldsStructureForFlowState(llvm::LLVMContext& context)
-            : TBase(context)
-            , StructPtrType_(PointerType::getUnqual(StructType::get(context)))
-            , IndexType_(Type::getInt32Ty(context))
-        {
+            return ConstantInt::get(Type::getInt32Ty(GetContext()), TBase::GetFieldsCount());
         }
     };
 
@@ -345,7 +441,7 @@ private:
 
         block = loop;
 
-        const auto pos = new LoadInst(indexType, posPtr, "pos", block);
+        const auto pos = new LoadInst(fieldsStruct.GetPositionType(), posPtr, "pos", block);
 
         const auto input = EmitFunctionCall<&TFlowState::Get>(valueType, {stateArg, pos}, ctx, block);
 
@@ -361,9 +457,8 @@ private:
         const auto plus = BinaryOperator::CreateAdd(pos, ConstantInt::get(pos->getType(), 1), "plus", block);
         new StoreInst(plus, posPtr, block);
 
-        const auto unpack = IsInputVariant ? GetVariantParts(input, ctx, block) : std::make_pair(ConstantInt::get(indexType, 0), input);
-
         const auto& handler = Handlers_[i];
+        const auto unpack = IsInputVariant ? GetVariantParts(input, ctx, block, loop, handler.InputIndices) : std::make_pair(ConstantInt::get(indexType, 0), input);
         const auto choise = SwitchInst::Create(unpack.first, loop, handler.InputIndices.size(), block);
 
         for (ui32 idx = 0U; idx < handler.InputIndices.size(); ++idx) {
@@ -482,9 +577,7 @@ public:
             BranchInst::Create(done, loop, check, block);
 
             block = done;
-            new StoreInst(ConstantInt::get(indexType, 0), indexPtr, block);
-
-            EmitFunctionCall<&TFlowState::PushStat>(Type::getVoidTy(context), {stateArg, ctx.GetStat()}, ctx, block);
+            EmitFunctionCall<&TFlowState::StartReadingBuffer>(Type::getVoidTy(context), {stateArg, ctx.GetStat()}, ctx, block);
 
             new StoreInst(ConstantInt::get(indexType, 0), finishedPtr, block);
 
@@ -503,6 +596,18 @@ public:
 
             const auto specialOutput = PHINode::Create(valueType, Handlers_.size(), "special_output", special);
 
+            if (FixedSwitchBehavior_) {
+                const auto run = BasicBlock::Create(context, "run_handler", ctx.Func);
+                const auto emptyInput = BasicBlock::Create(context, "empty_handler_input", ctx.Func);
+                const auto started = EmitFunctionCall<&TFlowState::CanRunHandler>(Type::getInt1Ty(context), {stateArg}, ctx, block);
+                BranchInst::Create(run, emptyInput, started, block);
+                block = emptyInput;
+                const auto inputFinished = new LoadInst(isFinishedType, isFinishedPtr, "input_finished", block);
+                const auto isDone = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_NE, inputFinished, ConstantInt::get(isFinishedType, 0), "done", block);
+                specialOutput->addIncoming(SelectInst::Create(isDone, GetFinish(context), GetYield(context), "empty_status", block), block);
+                BranchInst::Create(special, block);
+                block = run;
+            }
             const auto choise = SwitchInst::Create(index, stub, Handlers_.size(), block);
 
             for (ui32 i = 0U; i < Handlers_.size(); ++i) {
@@ -552,7 +657,7 @@ public:
             new StoreInst(incFinished, finishedPtr, block);
 
             const auto posPtr = GetElementPtrInst::CreateInBounds(stateType, stateArg, {fieldsStruct.This(), fieldsStruct.GetPosition()}, "pos_ptr", block);
-            new StoreInst(ConstantInt::get(indexType, 0), posPtr, block);
+            new StoreInst(ConstantInt::get(fieldsStruct.GetPositionType(), 0), posPtr, block);
 
             const auto plus = BinaryOperator::CreateAdd(index, ConstantInt::get(index->getType(), 1), "plus", block);
             new StoreInst(plus, indexPtr, block);
@@ -573,7 +678,7 @@ public:
 
 private:
     void MakeState(TComputationContext& ctx, NUdf::TUnboxedValue& state) const {
-        state = ctx.HolderFactory.Create<TFlowState>(ctx.HolderFactory.GetPagePool(), Handlers_.size());
+        state = ctx.HolderFactory.Create<TFlowState>(ctx.HolderFactory.GetPagePool(), Handlers_, FixedSwitchBehavior_);
     }
 
     void RegisterDependencies() const final {
@@ -588,6 +693,7 @@ private:
     IComputationNode* const Flow_;
     const ui64 MemLimit_;
     const TSwitchHandlersList Handlers_;
+    const bool FixedSwitchBehavior_;
 };
 
 template <bool IsInputVariant, bool TrackRss>
@@ -612,27 +718,33 @@ private:
             return BufferIndex_ == Buffer_->Size();
         }
 
-        void Reset(bool isFinished) {
-            BufferIndex_ = InputIndex_ = 0U;
+        void Reset(bool isFinished, THandlerInputIndex::TRange range) {
+            BufferIndex_ = range.first;
+            End_ = range.second;
+            InputIndex_ = 0;
             IsFinished_ = isFinished;
         }
 
     private:
         NUdf::EFetchStatus Fetch(NUdf::TUnboxedValue& result) override {
+            // Advance on the next fetch so a handler yielding after the last row
+            // still sees the same buffer until it asks for more input.
+            if (InputIndex_ && InputIndex_ == Handler_.InputIndices.size()) {
+                InputIndex_ = 0;
+                ++BufferIndex_;
+            }
             for (;;) {
-                if (IsBufferConsumed()) {
+                if (BufferIndex_ >= End_) {
+                    BufferIndex_ = Buffer_->Size();
                     return IsFinished_ ? NUdf::EFetchStatus::Finish : NUdf::EFetchStatus::Yield;
                 }
 
-                auto current = (*Buffer_)[BufferIndex_];
-                ui32 streamIndex = 0;
-                if constexpr (IsInputVariant) {
-                    streamIndex = current.GetVariantIndex();
-                    current = current.Release().GetVariantItem();
-                }
+                const auto& row = (*Buffer_)[BufferIndex_];
+                const ui32 streamIndex = IsInputVariant ? row.GetVariantIndex() : 0U;
 
                 for (; InputIndex_ < Handler_.InputIndices.size(); ++InputIndex_) {
                     if (Handler_.InputIndices[InputIndex_] == streamIndex) {
+                        auto current = IsInputVariant ? row.GetVariantItem() : row;
                         if (Handler_.InputIndices.size() > 1) {
                             current = Ctx_.HolderFactory.CreateVariantHolder(current.Release(), InputIndex_);
                         }
@@ -651,7 +763,8 @@ private:
         const TSwitchHandler Handler_;
         TComputationContext& Ctx_;
         const TPagedUnboxedValueList* const Buffer_;
-        ui32 BufferIndex_ = 0U;
+        size_t BufferIndex_ = 0U;
+        size_t End_ = 0U;
         ui32 InputIndex_ = 0U;
         bool IsFinished_ = false;
     };
@@ -668,19 +781,32 @@ private:
                 MKQL_INC_STAT(Ctx_.Stats, Switch_FlushesCount);
             }
 
+            InputIndex_.Fill(Buffer_);
             ChildReadIndex = 0U;
 
-            for (const auto& stream : ChildrenInStreams_) {
-                stream->Reset(IsFinished);
+            for (size_t i = 0; i < ChildrenInStreams_.size(); ++i) {
+                if (const auto& stream = ChildrenInStreams_[i]) {
+                    stream->Reset(IsFinished, InputIndex_.GetHandlerRange(i, Buffer_.Size()));
+                }
             }
         }
 
         NUdf::EFetchStatus Get(NUdf::TUnboxedValue& result) {
-            return ChildrenOutStreams_[ChildReadIndex].Fetch(result);
+            auto& stream = ChildrenOutStreams_[ChildReadIndex];
+            if (!stream) {
+                const auto range = InputIndex_.GetHandlerRange(ChildReadIndex, Buffer_.Size());
+                if (range.first == range.second) {
+                    return IsFinished ? NUdf::EFetchStatus::Finish : NUdf::EFetchStatus::Yield;
+                }
+                StartHandler(ChildReadIndex, range);
+            }
+            return stream.Fetch(result);
         }
 
         bool IsBufferConsumed() const {
-            return ChildrenInStreams_[ChildReadIndex]->IsBufferConsumed();
+            // A handler without a stream has already searched this buffer and found no match.
+            const auto& input = ChildrenInStreams_[ChildReadIndex];
+            return !input || input->IsBufferConsumed();
         }
 
         void AdvanceReadIndex() {
@@ -690,23 +816,34 @@ private:
         }
 
     protected:
-        TValueBase(TMemoryUsageInfo* memInfo, const TSwitchHandlersList& handlers, TComputationContext& ctx)
+        TValueBase(TMemoryUsageInfo* memInfo, const TSwitchHandlersList& handlers, TComputationContext& ctx, bool fixedSwitchBehavior)
             : TState(memInfo, handlers.size())
             , Handlers_(handlers)
+            , InputIndex_(fixedSwitchBehavior && IsInputVariant ? &Handlers_ : nullptr)
             , Buffer_(ctx.HolderFactory.GetPagePool())
             , Ctx_(ctx)
         {
-            ChildrenInStreams_.reserve(Handlers_.size());
-            ChildrenOutStreams_.reserve(Handlers_.size());
-            for (const auto& handler : Handlers_) {
-                const auto stream = Ctx_.HolderFactory.Create<TChildStream>(handler, Ctx_, &Buffer_);
-                ChildrenInStreams_.emplace_back(static_cast<TChildStream*>(stream.AsBoxed().Get()));
-                handler.Item->SetValue(Ctx_, stream);
-                ChildrenOutStreams_.emplace_back(handler.NewItem->GetValue(Ctx_));
+            ChildrenInStreams_.resize(Handlers_.size());
+            ChildrenOutStreams_.resize(Handlers_.size());
+            if (!fixedSwitchBehavior) {
+                for (ui32 i = 0; i < Handlers_.size(); ++i) {
+                    StartHandler(i, {0, 0});
+                }
             }
         }
 
+        void StartHandler(ui32 index, THandlerInputIndex::TRange range) {
+            const auto& handler = Handlers_[index];
+            const auto stream = Ctx_.HolderFactory.Create<TChildStream>(handler, Ctx_, &Buffer_);
+            auto& input = ChildrenInStreams_[index];
+            input.Reset(static_cast<TChildStream*>(stream.AsBoxed().Get()));
+            input->Reset(IsFinished, range);
+            handler.Item->SetValue(Ctx_, stream);
+            ChildrenOutStreams_[index] = handler.NewItem->GetValue(Ctx_);
+        }
+
         const TSwitchHandlersList Handlers_;
+        THandlerInputIndex InputIndex_;
         TPagedUnboxedValueList Buffer_;
         TComputationContext& Ctx_;
         std::vector<NUdf::TRefCountedPtr<TChildStream>, TMKQLAllocator<NUdf::TRefCountedPtr<TChildStream>>> ChildrenInStreams_;
@@ -716,8 +853,8 @@ private:
     class TValue: public TValueBase {
     public:
         TValue(TMemoryUsageInfo* memInfo, NUdf::TUnboxedValue&& stream,
-               const TSwitchHandlersList& handlers, ui64 memLimit, TComputationContext& ctx)
-            : TValueBase(memInfo, handlers, ctx)
+               const TSwitchHandlersList& handlers, ui64 memLimit, TComputationContext& ctx, bool fixedSwitchBehavior)
+            : TValueBase(memInfo, handlers, ctx, fixedSwitchBehavior)
             , Stream_(std::move(stream))
             , MemLimit_(memLimit)
         {
@@ -788,28 +925,29 @@ private:
     class TCodegenValue: public TStreamCodegenSelfStateValue<TValueBase> {
     public:
         using TFetchPtr = typename TStreamCodegenSelfStateValue<TValueBase>::TFetchPtr;
-        TCodegenValue(TMemoryUsageInfo* memInfo, TFetchPtr fetch, TComputationContext* ctx, NUdf::TUnboxedValue&& stream, const TSwitchHandlersList& handlers)
-            : TStreamCodegenSelfStateValue<TValueBase>(memInfo, fetch, ctx, std::move(stream), handlers, *ctx)
+        TCodegenValue(TMemoryUsageInfo* memInfo, TFetchPtr fetch, TComputationContext* ctx, NUdf::TUnboxedValue&& stream, const TSwitchHandlersList& handlers, bool fixedSwitchBehavior)
+            : TStreamCodegenSelfStateValue<TValueBase>(memInfo, fetch, ctx, std::move(stream), handlers, *ctx, fixedSwitchBehavior)
         {
         }
     };
 #endif
 public:
-    TSwitchWrapper(TComputationMutables& mutables, IComputationNode* stream, ui64 memLimit, TSwitchHandlersList&& handlers)
+    TSwitchWrapper(TComputationMutables& mutables, IComputationNode* stream, ui64 memLimit, TSwitchHandlersList&& handlers, bool fixedSwitchBehavior)
         : TBaseComputation(mutables)
         , Stream_(stream)
         , MemLimit_(memLimit)
         , Handlers_(std::move(handlers))
+        , FixedSwitchBehavior_(fixedSwitchBehavior)
     {
     }
 
     NUdf::TUnboxedValuePod DoCalculate(TComputationContext& ctx) const {
 #ifndef MKQL_DISABLE_CODEGEN
         if (ctx.ExecuteLLVM && Switch_) {
-            return ctx.HolderFactory.Create<TCodegenValue>(Switch_, &ctx, Stream_->GetValue(ctx), Handlers_);
+            return ctx.HolderFactory.Create<TCodegenValue>(Switch_, &ctx, Stream_->GetValue(ctx), Handlers_, FixedSwitchBehavior_);
         }
 #endif
-        return ctx.HolderFactory.Create<TValue>(Stream_->GetValue(ctx), Handlers_, MemLimit_, ctx);
+        return ctx.HolderFactory.Create<TValue>(Stream_->GetValue(ctx), Handlers_, MemLimit_, ctx, FixedSwitchBehavior_);
     }
 
 private:
@@ -1055,6 +1193,7 @@ private:
     IComputationNode* const Stream_;
     const ui64 MemLimit_;
     const TSwitchHandlersList Handlers_;
+    const bool FixedSwitchBehavior_;
 };
 
 } // namespace
@@ -1088,14 +1227,15 @@ IComputationNode* WrapSwitch(TCallable& callable, const TComputationNodeFactoryC
         handlers.emplace_back(std::move(handler));
     }
 
+    const bool fixedSwitchBehavior = ctx.RuntimeSettings->FixedSwitchBehavior.Get();
     const bool trackRss = EGraphPerProcess::Single == ctx.GraphPerProcess;
     if (type->IsFlow()) {
         const bool isInputVariant = AS_TYPE(TFlowType, callable.GetInput(0))->GetItemType()->IsVariant();
         const auto kind = GetValueRepresentation(type);
-        return YQL_RUNTIME_DISPATCH_NEW(IComputationNode*, TSwitchFlowWrapper, 2, isInputVariant, trackRss, ctx.Mutables, kind, stream, memLimit, std::move(handlers));
+        return YQL_RUNTIME_DISPATCH_NEW(IComputationNode*, TSwitchFlowWrapper, 2, isInputVariant, trackRss, ctx.Mutables, kind, stream, memLimit, std::move(handlers), fixedSwitchBehavior);
     } else if (type->IsStream()) {
         const bool isInputVariant = AS_TYPE(TStreamType, callable.GetInput(0))->GetItemType()->IsVariant();
-        return YQL_RUNTIME_DISPATCH_NEW(IComputationNode*, TSwitchWrapper, 2, isInputVariant, trackRss, ctx.Mutables, stream, memLimit, std::move(handlers));
+        return YQL_RUNTIME_DISPATCH_NEW(IComputationNode*, TSwitchWrapper, 2, isInputVariant, trackRss, ctx.Mutables, stream, memLimit, std::move(handlers), fixedSwitchBehavior);
     }
 
     THROW yexception() << "Expected flow or stream.";

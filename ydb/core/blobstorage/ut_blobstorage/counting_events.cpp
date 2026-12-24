@@ -17,7 +17,7 @@ Y_UNIT_TEST_SUITE(CountingEvents) {
     void SendPut(const TTestInfo &test, const TLogoBlobID &blobId, const TString &data,
             NKikimrProto::EReplyStatus status)
     {
-        std::unique_ptr<IEventBase> ev = std::make_unique<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max());
+        std::unique_ptr<IEventBase> ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max());
 
         test.Runtime->WrapInActorContext(test.Edge, [&] {
             SendToBSProxy(test.Edge, test.Info->GroupID, ev.release());
@@ -32,7 +32,7 @@ Y_UNIT_TEST_SUITE(CountingEvents) {
     void SendGet(const TTestInfo &test, const TLogoBlobID &blobId, const TString &data,
             NKikimrProto::EReplyStatus status)
     {
-        std::unique_ptr<IEventBase> ev = std::make_unique<TEvBlobStorage::TEvGet>(blobId, 0, 0, TInstant::Max(), NKikimrBlobStorage::AsyncRead);
+        std::unique_ptr<IEventBase> ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(blobId, 0, 0, TInstant::Max(), NKikimrBlobStorage::AsyncRead);
         test.Runtime->WrapInActorContext(test.Edge, [&] {
             SendToBSProxy(test.Edge, test.Info->GroupID, ev.release());
         });
@@ -48,7 +48,7 @@ Y_UNIT_TEST_SUITE(CountingEvents) {
     void SendCollect(const TTestInfo &test, const TLogoBlobID &blobId,
             NKikimrProto::EReplyStatus status)
     {
-        std::unique_ptr<IEventBase> ev = std::make_unique<TEvBlobStorage::TEvCollectGarbage>(blobId.TabletID(), blobId.Generation(),
+        std::unique_ptr<IEventBase> ev = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(blobId.TabletID(), blobId.Generation(),
             blobId.Step(), blobId.Channel(), true, blobId.Generation(), blobId.Step(), nullptr, nullptr, TInstant::Max(), false);
         test.Runtime->WrapInActorContext(test.Edge, [&] {
             SendToBSProxy(test.Edge, test.Info->GroupID, ev.release());
@@ -61,7 +61,7 @@ Y_UNIT_TEST_SUITE(CountingEvents) {
 
     TIntrusivePtr<TGroupQueues> ReceiveGroupQueues(const TTestInfo &test) {
         test.Runtime->WrapInActorContext(test.Edge, [&] {
-            SendToBSProxy(test.Edge, test.Info->GroupID, new TEvRequestProxySessionsState);
+            SendToBSProxy(test.Edge, test.Info->GroupID, NActors::NewEvent<TEvRequestProxySessionsState>());
         });
         std::unique_ptr<IEventHandle> handle = test.Runtime->WaitForEdgeActorEvent({test.Edge});
         UNIT_ASSERT_EQUAL_C(handle->Type, TEvBlobStorage::EvProxySessionsState, "expected# " << (ui64)TEvBlobStorage::EvProxySessionsState

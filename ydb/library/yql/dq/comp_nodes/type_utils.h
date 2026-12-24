@@ -6,6 +6,7 @@
 #include <yql/essentials/minikql/mkql_program_builder.h>
 
 #include <vector>
+#include <optional>
 
 namespace NKikimr {
 namespace NMiniKQL {
@@ -35,20 +36,28 @@ struct TWideUnboxedHasherFib {
     {}
 
     NUdf::THashType operator()(const NUdf::TUnboxedValuePod* values) const {
+        return HashValues([&](size_t index) -> std::optional<NUdf::THashType> {
+            const auto value = values[index];
+            return value ? std::optional{NUdf::GetValueHash(Types[index].first, value)} : std::nullopt;
+        });
+    }
+
+    template <typename TGetHash>
+    Y_FORCE_INLINE NUdf::THashType HashValues(TGetHash&& getHash) const {
         NUdf::THashType hash;
 
         if (Types.size() == 1U) {
-            if (const auto v = *values) {
-                hash = CombineHashes(Seed, NUdf::GetValueHash(Types.front().first, v));
+            if (const auto valueHash = getHash(0)) {
+                hash = CombineHashes(Seed, *valueHash);
             } else {
                 hash = HashOfNull;
             }
         } else {
             hash = Seed;
 
-            for (const auto& type : Types) {
-                if (const auto v = *values++) {
-                    hash = CombineHashes(hash, NUdf::GetValueHash(type.first, v));
+            for (size_t i = 0; i < Types.size(); ++i) {
+                if (const auto valueHash = getHash(i)) {
+                    hash = CombineHashes(hash, *valueHash);
                 } else {
                     hash = CombineHashes(hash, HashOfNull);
                 }

@@ -79,6 +79,9 @@ namespace NKikimr {
                 PhantomFlagStorageState.InitializePersistent(std::move(phantomFlagStorageData), SelfId,
                         SlCtx->ChunkKeeperId, SyncLogPtr->GetAppendBlockSize());
                 for (const auto& [chunkIdx, usedPagesNum] : ChunksToExtract) {
+                    // No snapshot readers survive restart to send TEvSyncLogFreeChunk.
+                    // Forget the source once its deletion commits.
+                    ChunksToForgetPending.insert(chunkIdx);
                     TActivationContext::Register(CreatePhantomFlagChunkExtractorActor(
                             SlCtx, PhantomFlagStorageState.GetProcessorId(),
                             TDeletedChunk{chunkIdx, usedPagesNum},
@@ -620,7 +623,7 @@ namespace NKikimr {
                 std::unique_ptr<TEvPhantomFlagStorageGetSnapshot> request) const {
             Y_ABORT_UNLESS(PhantomFlagStorageState.IsPersistent());
             request->SyncLogSnapshot = SyncLogPtr->GetSnapshot();
-            TActivationContext::Send(new IEventHandle(
+            TActivationContext::Send(IEventHandle::Create(
                     PhantomFlagStorageState.GetProcessorId(), SelfId, request.release()));
         }
 

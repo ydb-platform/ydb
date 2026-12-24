@@ -5,7 +5,6 @@
 namespace NKikimr::NBlobDepot {
     namespace {
         constexpr ui64 CreditBatchBytes = 1 << 20;
-        constexpr TDuration CreditRecallInterval = TDuration::MilliSeconds(250);
 
         void Reply(TEvBlobDepot::TEvHotWriteCredit::THandle& request, NKikimrProto::EReplyStatus status,
                 const char *error, ui64 granted = 0) {
@@ -83,6 +82,36 @@ namespace NKikimr::NBlobDepot {
         }
     }
 
+    ui64 TBlobDepot::GrantHotWriteCredits(TAgent& agent, ui64 minBytes, ui64 desiredBytes) {
+        const ui64 available = GetAvailableHotWriteBytes();
+        Y_DEBUG_ABORT_UNLESS(minBytes <= available);
+        ui64 granted = Min(available, desiredBytes);
+        const auto& mode = Config.GetS3BackendSettings().GetAsyncMode();
+        if (mode.HasThrottleStartBytes() && HotWriteBucket.IsUnlimited()) {
+            // Let a single PUT cross the threshold, but keep speculative credit below the rate limit.
+            const ui64 interval = mode.GetMaxPendingBytes() - mode.GetThrottleStartBytes();
+            granted = Min(granted, Max(minBytes, available - Min(available, interval)));
+        }
+        if (granted) {
+            agent.HotWriteCreditBytes += granted;
+            agent.HotWriteCreditRecallSent = false;
+            ChargeHotWriteCredits(granted);
+        }
+        return granted;
+    }
+
+    ui64 TBlobDepot::RefillHotWriteCredits(TAgent& agent, ui64 bytes) {
+        // Keep enough for one similar PUT without competing with queued demand or spending rate tokens.
+        if (!HotWriteCreditQueue.empty() || !InternalHotWriteWaiters.empty() || agent.HotWriteCreditBytes >= bytes) {
+            return 0;
+        }
+        RefreshHotWriteRate();
+        if (!HotWriteBucket.IsUnlimited()) {
+            return 0;
+        }
+        return GrantHotWriteCredits(agent, 0, Max(bytes, CreditBatchBytes) - agent.HotWriteCreditBytes);
+    }
+
     void TBlobDepot::ChargeHotWriteCredits(ui64 bytes) {
         if (!HotWriteBucket.IsUnlimited()) {
             HotWriteBucket.Take(bytes);
@@ -116,18 +145,17 @@ namespace NKikimr::NBlobDepot {
         } else if (removed) {
             ScheduleHotWriteAdmission();
         }
-        agent.LastHotWriteCreditRecall = {};
+        agent.HotWriteCreditRecallSent = false;
     }
 
     void TBlobDepot::RecallHotWriteCredits() {
         if (!HotWriteCreditBytes) {
             return;
         }
-        const TMonotonic now = TActivationContext::Monotonic();
         for (auto& [_, agent] : Agents) {
-            if (agent.Connection && agent.HotWriteCreditBytes && (!agent.LastHotWriteCreditRecall
-                    || now - agent.LastHotWriteCreditRecall >= CreditRecallInterval)) {
-                agent.LastHotWriteCreditRecall = now;
+            // Each grant can leave new idle bytes, even just after a previous recall.
+            if (agent.Connection && agent.HotWriteCreditBytes && !agent.HotWriteCreditRecallSent) {
+                agent.HotWriteCreditRecallSent = true;
                 auto ev = std::make_unique<TEvBlobDepot::TEvPushNotify>();
                 ev->Record.SetRecallHotWriteCredits(true);
                 TActivationContext::Send(new IEventHandle(agent.Connection->AgentId, agent.Connection->PipeServerId,
@@ -192,8 +220,9 @@ namespace NKikimr::NBlobDepot {
             return false;
         });
         ui64 blockedBytes = 0;
+        bool rejected = false;
         while (!HotWriteCreditQueue.empty() || !InternalHotWriteWaiters.empty()) {
-            ui64 available = GetAvailableHotWriteBytes();
+            const ui64 available = GetAvailableHotWriteBytes();
             const auto internal = InternalHotWriteWaiters.begin();
             const bool hasInternal = internal != InternalHotWriteWaiters.end();
             if (hasInternal && (PreferInternalHotWrite || HotWriteCreditQueue.empty())) {
@@ -201,52 +230,52 @@ namespace NKikimr::NBlobDepot {
                 if (available >= bytes) {
                     Y_ABORT_UNLESS(InternalHotWriteGrants.emplace(actor, bytes).second);
                     ChargeHotWriteCredits(bytes);
-                    TActivationContext::Send(new IEventHandle(internal->second, 0, actor, SelfId(), nullptr, 0));
+                    TActivationContext::Send(new IEventHandle(internal->second.EventType, 0, actor, SelfId(), nullptr, 0));
                     InternalHotWriteWaiters.erase(internal);
                     PreferInternalHotWrite = false;
                     continue;
                 }
-                // Let capacity and rate tokens accumulate for this copy, even under continuous foreground load.
-                blockedBytes = bytes;
                 if (HotWriteCreditQueue.empty()) {
+                    blockedBytes = bytes;
                     break;
                 }
-                available = 0;
             }
             auto& ev = HotWriteCreditQueue.front();
             const auto& request = ev->Get()->Record;
             const ui64 minBytes = request.GetMinBytes();
-            if (available < minBytes) {
+            // A fitting foreground write can pass a waiting copy, up to the copy's size in total.
+            // After that, let both capacity and rate tokens accumulate for the copy.
+            const bool bypass = hasInternal && available < internal->first.first;
+            const bool reserve = bypass && minBytes > internal->second.ForegroundBytesLeft;
+            if (reserve || available < minBytes) {
                 if (request.GetFailOnSlowDown()) {
+                    rejected = true;
                     Reply(*ev, NKikimrProto::ERROR, "SlowDown");
                     HotWriteCreditQueue.pop_front();
                     continue;
                 }
-                if (!blockedBytes) {
-                    blockedBytes = minBytes;
-                }
+                blockedBytes = reserve ? internal->first.first : minBytes;
                 break;
             }
-            ui64 granted = hasInternal ? minBytes : Min(available, Max(minBytes, CreditBatchBytes));
-            const auto& mode = Config.GetS3BackendSettings().GetAsyncMode();
-            if (mode.HasThrottleStartBytes() && HotWriteBucket.IsUnlimited()) {
-                // Let a single PUT cross the threshold, but keep speculative credit below the rate limit.
-                const ui64 remainingBelowThrottle = available - (mode.GetMaxPendingBytes() - mode.GetThrottleStartBytes());
-                granted = Min(granted, Max(minBytes, remainingBelowThrottle));
+            if (bypass) {
+                internal->second.ForegroundBytesLeft -= minBytes;
             }
-            GetAgent(ev->Recipient).HotWriteCreditBytes += granted;
-            ChargeHotWriteCredits(granted);
+            const ui64 granted = GrantHotWriteCredits(GetAgent(ev->Recipient), minBytes,
+                hasInternal ? minBytes : Max(minBytes, CreditBatchBytes));
             Reply(*ev, NKikimrProto::OK, nullptr, granted);
             HotWriteCreditQueue.pop_front();
             PreferInternalHotWrite = true;
         }
         UpdateHotWriteWaiterCount();
+        // Idle credit can also keep the depot throttled or prevent a fail-fast retry from fitting.
+        if (blockedBytes || rejected) {
+            RecallHotWriteCredits();
+        }
         if (!blockedBytes) {
             return;
         }
 
         if (GetHotWriteCoolingBytesNeeded()) {
-            RecallHotWriteCredits();
             S3Manager->MaybeScheduleCooling();
         }
         // Load completion, credit returns and trash commits wake writers waiting for capacity.
@@ -259,7 +288,8 @@ namespace NKikimr::NBlobDepot {
     }
 
     void TBlobDepot::WaitForInternalHotWrite(ui64 bytes, TActorId actor, ui32 eventType) {
-        const bool inserted = InternalHotWriteWaiters.emplace(std::make_pair(bytes, actor), eventType).second;
+        const bool inserted = InternalHotWriteWaiters.emplace(std::make_pair(bytes, actor),
+            TInternalHotWriteWaiter{eventType, bytes}).second;
         Y_ABORT_UNLESS(inserted);
         ScheduleHotWriteAdmission();
     }

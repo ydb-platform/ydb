@@ -8,6 +8,14 @@ using namespace NKikimr::NKqp;
 
 namespace NKikimr::NKqp::NLookupJoinBuilder {
 
+struct TLookupProjection {
+    NYql::TExprNode::TPtr Columns;
+    TVector<std::pair<TString, TString>> Renames;
+};
+
+TLookupProjection BuildLookupProjection(const TOpTableLookup& lookup, const TPhysicalNames& names,
+                                        const TInfoUnitRegistry& registry, NYql::TExprContext& ctx);
+
 struct TLookupKeysResult {
     NYql::TExprNode::TPtr InputStage;
     NYql::TExprNode::TPtr InputType;

@@ -50,19 +50,20 @@ bool IsNeededToUpdateOlapReadType(TExprNode::TPtr lambda) {
     return !!FindNode(lambda, [](const TExprNode::TPtr& node) -> bool { return !!TMaybeNode<TKqpOlapProjections>(node); });
 }
 
-void AnnotateLambdaIfNeeded(TExprNode::TPtr& lambda, TRBOContext& ctx) {
-    if (lambda->GetTypeAnn()) {
+void AnnotateExprIfNeeded(TExprNode::TPtr& expr, TRBOContext& ctx) {
+    if (expr->GetTypeAnn()) {
         return;
     }
 
     ctx.TypeAnnTransformer.Rewind();
     TStatus status(TStatus::Ok);
     do {
-        status = ctx.TypeAnnTransformer.Transform(lambda, lambda, ctx.ExprCtx);
+        status = ctx.TypeAnnTransformer.Transform(expr, expr, ctx.ExprCtx);
     // Could we have an infinity loop?
     } while (status == TStatus::Repeat);
 
-    Y_ENSURE(status == TStatus::Ok, "Cannot type annotate lambda in NEW RBO");
+    Y_ENSURE(status == TStatus::Ok,
+        "Cannot type annotate " << (expr && expr->IsLambda() ? "lambda" : "expression") << " in NEW RBO");
 }
 
 TStatus ComputeTypes(TIntrusivePtr<TOpRead> read, TRBOContext& ctx, TPlanProps& props) {
@@ -111,7 +112,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpRead> read, TRBOContext& ctx, TPlanProps& 
             return IGraphTransformer::TStatus::Error;
         }
 
-        AnnotateLambdaIfNeeded(lambda, ctx);
+        AnnotateExprIfNeeded(lambda, ctx);
         Y_ENSURE(lambda->GetTypeAnn(), "Cannot type annotate original filter lambda.");
     }
 
@@ -122,7 +123,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpRead> read, TRBOContext& ctx, TPlanProps& 
             return IGraphTransformer::TStatus::Error;
         }
 
-        AnnotateLambdaIfNeeded(lambda, ctx);
+        AnnotateExprIfNeeded(lambda, ctx);
         Y_ENSURE(lambda->GetTypeAnn(), "Cannot type annotate olap lambda.");
 
         // The OLAP program's row schema already uses ID field names.
@@ -136,6 +137,8 @@ TStatus ComputeTypes(TIntrusivePtr<TOpRead> read, TRBOContext& ctx, TPlanProps& 
 TStatus ComputeTypes(TIntrusivePtr<TOpEmptySource> emptySource, TRBOContext& ctx, TPlanProps& props) {
     TVector<const TItemExprType*> resultItems;
     if (emptySource->Input) {
+        AnnotateExprIfNeeded(emptySource->Input, ctx);
+        Y_ENSURE(emptySource->Input->GetTypeAnn(), "Cannot type annotate EmptySource input");
         const auto* source = emptySource->Input->GetTypeAnn()->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
         for (const auto id : emptySource->GetOutputIUs()) {
             const auto* type = source->FindItemType(props.InfoUnitRegistry.Get(id).GetFullName());
@@ -228,7 +231,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpFilter> filter, TRBOContext& ctx, TPlanPro
         return IGraphTransformer::TStatus::Error;
     }
 
-    AnnotateLambdaIfNeeded(lambda, ctx);
+    AnnotateExprIfNeeded(lambda, ctx);
 
     const TTypeAnnotationNode* lambdaType = lambda->GetTypeAnn();
     if (!lambdaType) {
@@ -284,7 +287,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpMap> map, TRBOContext& ctx, TPlanProps& pr
             return IGraphTransformer::TStatus::Error;
         }
 
-        AnnotateLambdaIfNeeded(lambda, ctx);
+        AnnotateExprIfNeeded(lambda, ctx);
 
         const TTypeAnnotationNode* lambdaType = lambda->GetTypeAnn();
         Y_ENSURE(lambdaType);
@@ -513,7 +516,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpJoin> join, TRBOContext& ctx) {
             return IGraphTransformer::TStatus::Error;
         }
 
-        AnnotateLambdaIfNeeded(lambda, ctx);
+        AnnotateExprIfNeeded(lambda, ctx);
     }
 
     if (!JoinOutputsRight(join->JoinKind)) {
@@ -572,7 +575,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpLimit> limit, TRBOContext& ctx) {
         return IGraphTransformer::TStatus::Error;
     }
 
-    AnnotateLambdaIfNeeded(lambda, ctx);
+    AnnotateExprIfNeeded(lambda, ctx);
 
     // TODO: Add sanity checks.
     limit->Type = inputType;
@@ -588,7 +591,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpSort> sort, TRBOContext& ctx) {
             return IGraphTransformer::TStatus::Error;
         }
 
-        AnnotateLambdaIfNeeded(lambda, ctx);
+        AnnotateExprIfNeeded(lambda, ctx);
     }
 
     // TODO: Add sanity checks.
@@ -674,7 +677,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpTableLookup> lookup, TRBOContext& ctx, TPl
             return TStatus::Error;
         }
 
-        AnnotateLambdaIfNeeded(lambda, ctx);
+        AnnotateExprIfNeeded(lambda, ctx);
         if (!lambda->GetTypeAnn()) {
             YQL_CLOG(TRACE, CoreDq) << "Could not infer the lookup join filter lambda type";
             return TStatus::Error;

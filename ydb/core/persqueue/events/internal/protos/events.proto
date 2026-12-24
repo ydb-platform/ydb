@@ -6,7 +6,11 @@ package NKikimrPQ;
 option java_package = "ru.yandex.kikimr.proto";
 
 message TEvSubDomainStatus {
-    required bool SubDomainOutOfSpace = 1;
+    // Without the storage field, the quota bit can mean either cause.
+    required bool SubDomainDiskQuotaExceeded = 1;
+    optional bool SubDomainStorageSpaceExhausted = 2;
+    // The balancer can connect before its first domain watch update.
+    optional bool SpaceStatusKnown = 3 [default = true];
 };
 
 message TEvCheckPartitionStatusRequest {

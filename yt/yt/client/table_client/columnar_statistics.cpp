@@ -1,10 +1,13 @@
 #include "columnar_statistics.h"
 
+#include "logical_type.h"
 #include "name_table.h"
 #include "unversioned_row.h"
 #include "versioned_row.h"
 
 #include <library/cpp/iterator/functools.h>
+
+#include <library/cpp/yt/memory/non_null_ptr.h>
 
 #include <numeric>
 
@@ -69,15 +72,41 @@ TUnversionedOwningValue ApproximateMaxValue(TUnversionedValue value)
     }
 }
 
-void UpdateLargeColumnarStatistics(TLargeColumnarStatistics* statistics, TUnversionedValue value)
+void UpdateLargeColumnarStatistics(
+    TNonNullPtr<TColumnarHyperLogLogDigest> digest,
+    TUnversionedValue value)
 {
     if (value.Type != EValueType::Null) {
-        ui16 originalId = value.Id;
         // The value for HLL shouldn't depend on the column ID, as the ID may vary between chunks.
         value.Id = 0;
         value.Flags = EValueFlags::None;
         auto fingerprint = TBitwiseUnversionedValueHash()(value);
-        statistics->ColumnHyperLogLogDigests[originalId].Add(fingerprint);
+        digest->Add(fingerprint);
+    }
+}
+
+Y_FORCE_INLINE void UpdateColumnarExtrema(
+    TUnversionedValue value,
+    TUnversionedValue* minValue,
+    TUnversionedValue* maxValue)
+{
+    if (IsAnyOrComposite(value.Type)) {
+        // Composite and YSON values are not comparable.
+        *minValue = MakeSentinelValue<TUnversionedValue>(EValueType::Min);
+        *maxValue = MakeSentinelValue<TUnversionedValue>(EValueType::Max);
+    } else if (value.Type != EValueType::Null) {
+        if (minValue->Type == EValueType::Null) [[unlikely]] {
+            // minValue has not been initialized yet, so this is the first value.
+            *minValue = value;
+            *maxValue = value;
+        } else {
+            if (value < *minValue) {
+                *minValue = value;
+            }
+            if (value > *maxValue) {
+                *maxValue = value;
+            }
+        }
     }
 }
 
@@ -104,29 +133,14 @@ void UpdateColumnarStatistics(
     if (needsValueStatistics) {
         auto& minValue = (*minValues)[value.Id];
         auto& maxValue = (*maxValues)[value.Id];
-        if (IsAnyOrComposite(value.Type)) {
-            // Composite and YSON values are not comparable.
-            minValue = MakeSentinelValue<TUnversionedValue>(EValueType::Min);
-            maxValue = MakeSentinelValue<TUnversionedValue>(EValueType::Max);
-        } else if (value.Type != EValueType::Null) {
-            if (minValue.Type == EValueType::Null) [[unlikely]] {
-                // minValue has not been initialized yet, so this is the first value.
-                minValue = value;
-                maxValue = value;
-            } else {
-                if (value < minValue) {
-                    minValue = value;
-                }
-                if (value > maxValue) {
-                    maxValue = value;
-                }
-            }
-        }
+        UpdateColumnarExtrema(value, &minValue, &maxValue);
 
         statistics->ColumnNonNullValueCounts[value.Id] += (value.Type != EValueType::Null);
 
         if (needsLargeStatistics) {
-            UpdateLargeColumnarStatistics(&statistics->LargeStatistics, value);
+            UpdateLargeColumnarStatistics(
+                GetPtr(statistics->LargeStatistics.ColumnHyperLogLogDigests[value.Id]),
+                value);
         }
     }
 }
@@ -155,6 +169,38 @@ void UpdateMinAndMax(
 }
 
 } // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
+TColumnarStatisticsAccumulator::TColumnarStatisticsAccumulator(TColumnarStatistics* statistics)
+    : Statistics_(statistics)
+    , MinValues_(statistics->GetColumnCount(), NullUnversionedValue)
+    , MaxValues_(statistics->GetColumnCount(), NullUnversionedValue)
+{
+    Statistics_->ReadDataSizeEstimate.reset();
+}
+
+void TColumnarStatisticsAccumulator::Update(TUnversionedValue value)
+{
+    UpdateColumnarStatistics(
+        value,
+        GetDataWeight(value),
+        Statistics_,
+        &MinValues_,
+        &MaxValues_,
+        Statistics_->HasValueStatistics(),
+        Statistics_->HasLargeStatistics());
+}
+
+void TColumnarStatisticsAccumulator::Finish(i64 rowCount)
+{
+    if (Statistics_->HasValueStatistics()) {
+        UpdateMinAndMax(Statistics_, MinValues_, MaxValues_);
+    }
+    if (Statistics_->ChunkRowCount) {
+        *Statistics_->ChunkRowCount += rowCount;
+    }
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -337,6 +383,21 @@ void TColumnarStatistics::Resize(int columnCount, bool keepValueStatistics, bool
     } else {
         ClearValueStatistics();
     }
+}
+
+void TColumnarStatistics::Update(
+    TRange<const IUnversionedColumnarRowBatch::TColumn*> columns,
+    i64 rowCount)
+{
+    TColumnarStatisticsAccumulator accumulator(this);
+    for (const auto* column : columns) {
+        auto type = GetWireType(
+            column->Dictionary ? column->Dictionary->ValueColumn->Type : column->Type);
+        for (i64 rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
+            accumulator.Update(ReadColumnarValue(*column, rowIndex, type));
+        }
+    }
+    accumulator.Finish(rowCount);
 }
 
 void TColumnarStatistics::Update(TRange<TUnversionedRow> rows)

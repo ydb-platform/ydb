@@ -5,7 +5,11 @@
 #include <util/string/cast.h>
 #include <util/string/split.h>
 #include <util/generic/vector.h>
+#include <util/system/yassert.h>
+
+#include <chrono>
 #include <cstdlib>
+#include <future>
 
 using namespace NActors;
 using namespace NActors::NTests;
@@ -24,6 +28,41 @@ Y_UNIT_TEST_SUITE(HeavyActorBenchmark) {
 
     using TActorBenchmark = ::NActors::NTests::TActorBenchmark<THeavyActorBenchmarkSettings>;
     using TSettings = TActorBenchmark::TSettings;
+
+    Y_UNIT_TEST(StarFollowerBudgets) {
+        ui64 sum = 0;
+        for (ui32 i = 0; i < 10; ++i) {
+            ui64 budget = TActorBenchmark::StarFollowerBudget(166, 10, i);
+            UNIT_ASSERT_VALUES_EQUAL(budget, i < 6 ? 17u : 16u);
+            UNIT_ASSERT_VALUES_EQUAL(TActorBenchmark::StarFollowerBudget(160, 10, i), 16u);
+            UNIT_ASSERT_VALUES_EQUAL(TActorBenchmark::StarFollowerBudget(3, 10, i), i < 3 ? 1u : 0u);
+            sum += budget;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(sum, 166u);
+    }
+
+    SIMPLE_UNIT_FORKED_TEST(StarFiniteWorkloadCompletes) {
+        using TSmallBenchmark = ::NActors::NTests::TActorBenchmark<>;
+        // 1,000 events / 3 stars / 2 directions = 166 messages per leader.
+        // Exercise both uneven quotas and a leader that sends its entire budget at startup.
+        for (ui32 followers : {10u, 167u}) {
+            auto run = std::async(std::launch::async, [followers] {
+                return TSmallBenchmark::BenchStarContentedThreads(1, 3, TSmallBenchmark::EPoolType::Basic,
+                    ESendingType::Common, TDuration::Zero(), followers);
+            });
+            // Fail the isolated process: unwinding here would join the stuck async task.
+            Y_ABORT_UNLESS(run.wait_for(std::chrono::seconds(30)) == std::future_status::ready,
+                "Finite star benchmark timed out (166 messages, %u followers)", followers);
+            const auto result = run.get();
+            // Count all events at each leader: 166 sends plus one receive for every
+            // send after bootstrap. With 167 followers all 166 sends are initial pings.
+            const ui64 perLeader = followers == 167 ? 166 : 166 + (166 - 10);
+            UNIT_ASSERT_VALUES_EQUAL(result.SentEvents, 3 * perLeader);
+            UNIT_ASSERT_VALUES_EQUAL(result.MinPairSentEvents, perLeader);
+            UNIT_ASSERT_VALUES_EQUAL(result.MaxPairSentEvents, perLeader);
+            UNIT_ASSERT(result.ElapsedTime > 0);
+        }
+    }
 
     Y_UNIT_TEST(SendActivateReceiveCSVManual) {
         if (const char* testMode = getenv("ACTORSYSTEM_TEST_MODE"); !testMode || TString(testMode) != "manual") {

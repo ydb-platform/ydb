@@ -1,0 +1,5 @@
+SELECT
+    CAST(operand AS Datetime64) AS result
+FROM
+    Input
+;

@@ -102,7 +102,7 @@ public:
         const TYPath& linkPath,
         const TLinkOptions& options = {}) override;
 
-    TLockId Lock(
+    TRawLockResult Lock(
         TMutationId& mutationId,
         const TTransactionId& transactionId,
         const TYPath& path,
@@ -420,6 +420,8 @@ public:
     IRawClientPtr Clone() override;
 
     IRawClientPtr Clone(const TClientContext& context) override;
+
+    bool SupportsIOStatistics(EIOStatistics statistics) const override;
 
 private:
     void InitPingClient();

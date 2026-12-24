@@ -23,31 +23,36 @@ struct TEvVMockCtlRequest : public TEventLocal<TEvVMockCtlRequest, TEvBlobStorag
     bool ErrorMode = false;
     bool LostMode = false;
 
+private:
+    struct TFactoryKey {
+        explicit TFactoryKey() = default;
+    };
+
+public:
+    TEvVMockCtlRequest(TFactoryKey, EAction action)
+        : Action(action)
+    {}
+
     static TEvVMockCtlRequest *CreateDeleteBlobsRequest(const TLogoBlobID& first, const TLogoBlobID& last) {
-        TEvVMockCtlRequest *request = new TEvVMockCtlRequest(EAction::DeleteBlobs);
+        auto* request = NActors::NewEvent<TEvVMockCtlRequest>(TFactoryKey{}, EAction::DeleteBlobs);
         request->First = first;
         request->Last = last;
         return request;
     }
 
     static TEvVMockCtlRequest *CreateErrorModeRequest(bool errorMode, bool lostMode = false) {
-        TEvVMockCtlRequest *request = new TEvVMockCtlRequest(EAction::SetErrorMode);
+        auto* request = NActors::NewEvent<TEvVMockCtlRequest>(TFactoryKey{}, EAction::SetErrorMode);
         request->ErrorMode = errorMode;
         request->LostMode = lostMode;
         return request;
     }
 
     static TEvVMockCtlRequest *CreateWipeOutBlobsRequest(const TLogoBlobID& first, const TLogoBlobID& last) {
-        TEvVMockCtlRequest *request = new TEvVMockCtlRequest(EAction::WipeOutBlobs);
+        auto* request = NActors::NewEvent<TEvVMockCtlRequest>(TFactoryKey{}, EAction::WipeOutBlobs);
         request->First = first;
         request->Last = last;
         return request;
     }
-
-private:
-    TEvVMockCtlRequest(EAction action)
-        : Action(action)
-    {}
 };
 
 struct TEvVMockCtlResponse : public TEventLocal<TEvVMockCtlResponse, TEvBlobStorage::EvVMockCtlResponse> {

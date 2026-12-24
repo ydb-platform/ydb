@@ -25,8 +25,7 @@ private:
     TExprNode::TPtr BuildCrossJoin(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput);
     void PrepareJoinKeys(TVector<TString>& leftJoinKeys, TVector<TString>& rightJoinKeys, TModifyKeysList& remapLeft, TModifyKeysList& remapRight,
                          THashMap<TString, TString>& leftColumnRemap, THashMap<TString, TString>& rightColumnRemap, TVector<TString>& leftJoinKeyRenames,
-                         TVector<TString>& rightJoinKeyRenames, const bool outer,
-                         const EJoinSide joinSide, const TTypeAnnotationContext& typesCtx);
+                         TVector<TString>& rightJoinKeyRenames, const TTypeAnnotationContext& typesCtx);
     TExprNode::TPtr PrepareJoinSide(TExprNode::TPtr input, const TVector<TInfoUnitId>& colNames, TVector<TString>& joinKeys, const TModifyKeysList& remap,
                                     const bool filterNulls);
     TExprNode::TPtr SqueezeJoinInputToDict(TExprNode::TPtr input, const ui32 width, const TVector<ui32>& joinKeys, const bool withPayloads);

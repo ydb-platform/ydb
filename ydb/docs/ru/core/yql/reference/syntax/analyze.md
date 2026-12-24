@@ -47,6 +47,8 @@ ANALYZE orders SAMPLE 0.1;
 
 ## Сэмплированный сбор статистики {#sampling}
 
+{% include [analyze-sampling-experimental-warning](../../../_includes/analyze-sampling-experimental-warning.md) %}
+
 Чтобы собрать сэмплированную статистику, добавьте `SAMPLE` с долей меньше `1`.
 
 * В строковой таблице каждая строка независимо включается в выборку с вероятностью `rate`.

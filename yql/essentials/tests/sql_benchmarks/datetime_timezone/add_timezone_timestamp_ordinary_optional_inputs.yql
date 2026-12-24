@@ -1,0 +1,5 @@
+SELECT
+    AddTimezone(value, zone) AS result
+FROM
+    Input
+;

@@ -23,6 +23,7 @@
 #include <ydb/core/kqp/query_data/kqp_query_data.h>
 #include <ydb/core/persqueue/public/schema/schema.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/kqp_tablemetadata.pb.h>
 #include <ydb/core/protos/kqp.pb.h>
 #include <ydb/core/protos/kqp_stats.pb.h>
@@ -544,12 +545,19 @@ void FillLocalBloomFilterSetting(TIndexDescription::TLocalBloomFilterDescription
 void FillLocalBloomNgramFilterSetting(TIndexDescription::TLocalBloomNgramFilterDescription& desc,
     const TString& name, const TString& value, TString& error);
 
-struct TColumnFamily {
+struct TDataPlacementSettings {
     TString Name;
     TMaybe<TString> Data;
     TMaybe<TString> Compression;
     TMaybe<i32> CompressionLevel;
     TMaybe<TString> CacheMode;
+};
+
+struct TColumnFamily : TDataPlacementSettings {};
+
+struct TTier : TDataPlacementSettings {
+    TMaybe<bool> KeyIndexInDescriptor;
+    TMaybe<bool> GroupIndexesInDescriptor;
 };
 
 struct TTtlSettings {
@@ -1103,6 +1111,7 @@ struct TKikimrTableMetadata : public TThrRefBase {
     TVector<TMultiColumnStatisticsDescription> MultiColumnStatistics;
 
     TVector<TColumnFamily> ColumnFamilies;
+    TVector<TTier> Tiers;
     TTableSettings TableSettings;
 
     std::variant<std::monostate, TExternalTable, TExternalDataSource> ExternalSource;
@@ -1385,6 +1394,7 @@ struct TCreateTableStoreSettings {
     TVector<TString> ColumnOrder;
     TVector<TIndexDescription> Indexes;
     TVector<TColumnFamily> ColumnFamilies;
+    TVector<TTier> Tiers;
 };
 
 struct TAlterTableStoreSettings {
@@ -1564,6 +1574,7 @@ struct TReplicationSettings : public TReplicationSettingsBase {
     TMaybe<TGlobalConsistency> GlobalConsistency;
     TMaybe<bool> InitialScan;
     bool AllowRowForTopicsInGlobal = false;
+    TMaybe<TString> ConsumerName;
     TMaybe<TString> Bootstrap;
     TMaybe<NKikimrReplication::TAvailabilityPeriod> AvailabilityPeriod;
 

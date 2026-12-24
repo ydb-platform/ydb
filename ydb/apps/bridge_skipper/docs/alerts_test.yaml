@@ -1,0 +1,52 @@
+rule_files:
+  - alerts.yaml
+evaluation_interval: 5s
+tests:
+  - interval: 5s
+    input_series:
+      - series: 'up{job="bridge_skipper",instance="healthy",environment="prod"}'
+        values: '1+0x8'
+      - series: 'skipper_loop_age_seconds{job="bridge_skipper",instance="healthy"}'
+        values: '0.25+0x8'
+      - series: 'up{job="bridge_skipper",instance="never-ticked",environment="prod"}'
+        values: '1+0x8'
+      - series: 'up{job="bridge_skipper",instance="old-tick",environment="prod"}'
+        values: '1+0x8'
+      - series: 'skipper_loop_age_seconds{job="bridge_skipper",instance="old-tick",environment="prod"}'
+        values: '6+0x8'
+      - series: 'up{job="bridge_skipper",instance="down",environment="prod"}'
+        values: '0+0x8'
+    alert_rule_test:
+      - eval_time: 25s
+        alertname: SkipperLoopStalled
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: SkipperLoopStalled
+        exp_alerts:
+          - exp_labels:
+              job: bridge_skipper
+              instance: never-ticked
+              environment: prod
+              severity: critical
+            exp_annotations:
+              summary: "Skipper controller loop has stopped progressing"
+              description: "Inspect service logs and /api/state before relying on its plan."
+          - exp_labels:
+              job: bridge_skipper
+              instance: old-tick
+              environment: prod
+              severity: critical
+            exp_annotations:
+              summary: "Skipper controller loop has stopped progressing"
+              description: "Inspect service logs and /api/state before relying on its plan."
+      - eval_time: 30s
+        alertname: SkipperScrapeUnavailable
+        exp_alerts:
+          - exp_labels:
+              job: bridge_skipper
+              instance: down
+              environment: prod
+              severity: critical
+            exp_annotations:
+              summary: "Skipper cannot be scraped"
+              description: "Check the process, listener and scrape path. HTTP success alone does not prove loop progress."

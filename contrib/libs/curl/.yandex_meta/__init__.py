@@ -114,6 +114,11 @@ def post_install(self):
             ),
         )
 
+        m.before(
+            "SRCS",
+            Switch({'ARCADIA_CURL_DISABLE_PROXY == "yes"': Linkable(CFLAGS=["-DCURL_DISABLE_PROXY"])}),
+        )
+
         # Remove to avoid disabling lots of unneeded includes
         m.SRCS -= {
             "lib/vtls/cyassl.c",

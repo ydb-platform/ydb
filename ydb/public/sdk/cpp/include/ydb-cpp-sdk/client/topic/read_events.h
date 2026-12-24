@@ -8,6 +8,8 @@
 
 #include <optional>
 #include <span>
+#include <string>
+#include <vector>
 
 namespace NYdb::inline Dev::NTopic {
 
@@ -116,6 +118,7 @@ struct TReadSessionEvent {
             uint64_t UncompressedSize;
             std::string MessageGroupId;
             uint64_t LogicalMessageCount;
+            std::optional<uint64_t> CommitOffset;
         };
 
         class TMessageBase: public TPrintable<TMessageBase> {
@@ -131,6 +134,9 @@ struct TReadSessionEvent {
 
             //! Message offset.
             uint64_t GetOffset() const;
+
+            //! First offset to commit, which may be inside an encoded batch.
+            uint64_t GetCommitOffset() const;
 
             //! Number of logical messages covered by this message.
             uint64_t GetLogicalMessageCount() const;
@@ -353,7 +359,14 @@ struct TReadSessionEvent {
     //! Server command for ending partition session.
     //! This is a hint that all messages from the partition have been read and will no longer appear, and that the client must commit offsets.
     struct TEndPartitionSessionEvent: public TPartitionSessionAccessor, public TPrintable<TEndPartitionSessionEvent> {
+        struct TPartitionKeyRange {
+            std::optional<std::string> FromBound; //!< Inclusive, absent for an unbounded lower end.
+            std::optional<std::string> ToBound;   //!< Exclusive, absent for an unbounded upper end.
+        };
+
         TEndPartitionSessionEvent(TPartitionSession::TPtr partitionSession, std::vector<uint32_t>&& adjacentPartitionIds, std::vector<uint32_t>&& childPartitionIds);
+        TEndPartitionSessionEvent(TPartitionSession::TPtr partitionSession, std::vector<uint32_t>&& adjacentPartitionIds,
+                                  std::vector<uint32_t>&& childPartitionIds, std::vector<TPartitionKeyRange>&& childPartitionKeyRanges);
 
         //! A list of the partition IDs that also participated in the partition's merge.
         const std::vector<uint32_t>& GetAdjacentPartitionIds() const {
@@ -365,6 +378,11 @@ struct TReadSessionEvent {
             return ChildPartitionIds;
         }
 
+        //! Key ranges in the same order as GetChildPartitionIds(). Empty for older servers.
+        const std::vector<TPartitionKeyRange>& GetChildPartitionKeyRanges() const {
+            return ChildPartitionKeyRanges;
+        }
+
         //! Confirm partition session destruction.
         //! Confirm has no effect if TPartitionSessionClosedEvent for same partition session with is received.
         void Confirm();
@@ -372,6 +390,7 @@ struct TReadSessionEvent {
     private:
         std::vector<uint32_t> AdjacentPartitionIds;
         std::vector<uint32_t> ChildPartitionIds;
+        std::vector<TPartitionKeyRange> ChildPartitionKeyRanges;
     };
 
     //! Status for partition session requested via TPartitionSession::RequestStatus()

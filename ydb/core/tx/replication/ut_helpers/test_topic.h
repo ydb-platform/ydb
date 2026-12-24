@@ -14,6 +14,7 @@ namespace NKikimrSchemeOp {
 
 namespace NKikimr::NReplication::NTestHelpers {
 
+class TFeatureFlags;
 template <bool UseDatabase> class TEnv;
 
 std::optional<TDuration> DescribeTopicLag(TEnv<true>& env, const TString& replication, const TString& target,
@@ -27,9 +28,6 @@ struct TTestTopicDescription {
 
 THolder<NKikimrSchemeOp::TPersQueueGroupDescription> MakeTopicDescription(const TTestTopicDescription& desc);
 
-class TFeatureFlags;
-template <bool UseDatabase> class TEnv;
-
 TFeatureFlags TopicReplicationFlags();
 void AdminExec(TEnv<true>& env, const TString& query);
 void WaitForReplication(TEnv<true>& env, const std::function<bool()>& ready,
@@ -39,6 +37,7 @@ struct TTopicOffsets {
     ui64 Start;
     ui64 End;
     ui64 Committed;
+    size_t PartitionCount;
 };
 
 std::optional<TTopicOffsets> GetTopicOffsets(TEnv<true>& env, const TString& topic, const TString& consumer, ui32 partitionId = 0);

@@ -56,14 +56,15 @@ protected:
         }
     }
 
-    void Handle(TEvents::TEvWakeup::TPtr& ev) {
-        if (!ev->Get()->Tag) {
+    void Handle(TEvents::TEvWakeup::TPtr&) {
+        if (this->CurrentStateFunc() == &TChangefeedDiscovery::StateExecuteSchemeTx) {
             this->AllocateTxId();
         }
     }
 
     STATEFN(StateBase) {
         switch (ev->GetTypeRewrite()) {
+            hFunc(TEvents::TEvWakeup, Handle);
             sFunc(TEvPipeCache::TEvDeliveryProblem, RetryRegistration);
             sFunc(TEvents::TEvPoison, PassAway);
         }
@@ -82,7 +83,6 @@ protected:
 private:
     const ui64 SchemeShardId;
     const ui64 DiscoveryRevision;
-    const TString Owner;
     bool ManagesChangefeeds = false;
 };
 

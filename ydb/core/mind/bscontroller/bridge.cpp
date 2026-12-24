@@ -150,7 +150,7 @@ public:
             Self->CheckUnsyncedBridgePiles();
         }
 
-        Self->ProcessSyncers();
+        Self->ScheduleSyncers();
     }
 };
 
@@ -215,7 +215,7 @@ public:
         }
 
         Self->CheckUnsyncedBridgePiles();
-        Self->ProcessSyncers();
+        Self->ScheduleSyncers();
     }
 };
 
@@ -588,7 +588,6 @@ private:
                 Self->EnqueueSyncer(it->second);
             }
         }
-        Self->ProcessSyncers();
     }
 };
 
@@ -1026,18 +1025,32 @@ public:
     }
 
 private:
-    // the group of bridged pool stops relying on the single part when it has its synced part in every pile, and every
-    // such pile is synchronized
+    // Parts outside the data quorum catch up on rejoin. The authority pile itself must be synchronized
+    // because TTxCheckUnsynced skips its part while the group relies on it.
     void UpdateBridgedGroup(const TGroupInfo& group) {
         const auto& state = group.BridgeGroupInfo->GetBridgeGroupState();
+        const auto authorityPileId = NBridge::GetAuthorityPileId(state);
+        size_t numParts = 0, numSynced = 0;
         for (const auto& pile : State->BridgeInfo->Piles) {
             if (pile.State == NKikimrBridge::TClusterState::INACTIVE) {
                 continue;
-            } else if (const auto *part = NBridge::GetGroupPile(state, pile.BridgePileId); !part ||
-                    part->GetStage() != NKikimrBridge::TGroupState::SYNCED ||
-                    pile.State != NKikimrBridge::TClusterState::SYNCHRONIZED) {
+            }
+            const auto *part = NBridge::GetGroupPile(state, pile.BridgePileId);
+            if (!part) {
                 return;
             }
+            ++numParts;
+            if (pile.BridgePileId != authorityPileId && !NBridge::PileStateTraits(pile.State).RequiresDataQuorum) {
+                continue;
+            }
+            if (pile.State != NKikimrBridge::TClusterState::SYNCHRONIZED ||
+                    part->GetStage() != NKikimrBridge::TGroupState::SYNCED) {
+                return;
+            }
+            ++numSynced;
+        }
+        if (numParts > 1 && numSynced < 2) {
+            return; // the original part is still the only complete copy
         }
         State->Groups.FindForUpdate(group.ID)->BridgeGroupInfo->MutableBridgeGroupState()->ClearAuthorityPileId();
         State->GroupContentChanged.insert(group.ID);
@@ -1809,11 +1822,11 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
         Execute(std::make_unique<TTxUpdateBridgeSyncState>(this, std::move(updates), TActivationContext::Now()));
     }
 
-    THashSet<TNodeId> nodesToUpdate;
     if (updateNodeWarden) {
-        nodesToUpdate.insert(nodeId);
+        ProcessSyncers({nodeId});
+    } else if (BridgeSyncNodeRatesDirty) {
+        ScheduleSyncers();
     }
-    ProcessSyncers(std::move(nodesToUpdate));
 }
 
 void TBlobStorageController::UpdateStaticGroupBridgeGroupInfo(TGroupId groupId, ui32 generation,
@@ -1842,9 +1855,6 @@ void TBlobStorageController::UpdateStaticGroupBridgeGroupInfo(TGroupId groupId, 
         Y_ABORT_UNLESS(syncerState.InCommit);
         syncerState.InCommit = false;
         EnqueueSyncer(syncerState);
-        if (result.GetStatus() != NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK) {
-            ProcessSyncers();
-        }
     });
 }
 
@@ -1874,6 +1884,7 @@ void TBlobStorageController::CheckSyncerDisconnectedNodes() {
             }
             NodeToSyncerState.erase(beginIt, it);
             BridgeSyncNodeRatesDirty = true;
+            ScheduleSyncers();
         }
     }
 
@@ -1893,6 +1904,27 @@ void TBlobStorageController::EnqueueSyncer(TSyncerState& syncerState) {
         SyncersRequiringAction.PushFront(&syncerState);
     } else {
         SyncersRequiringAction.PushBack(&syncerState);
+    }
+    ScheduleSyncers();
+}
+
+void TBlobStorageController::ScheduleSyncers() {
+    // A rejoining pile can have thousands of blocked targets. Coalesce changes that can make them runnable.
+    if (!Loaded || SyncersScheduled || (SyncersRequiringAction.Empty() && !BridgeSyncNodeRatesDirty)) {
+        return;
+    }
+    SyncersScheduled = true;
+    auto *ev = new IEventHandle(TEvPrivate::EvProcessSyncers, 0, SelfId(), {}, nullptr, 0);
+    if (const auto when = LoadedAt + SyncerReportingTime; TActivationContext::Monotonic() < when) {
+        TActivationContext::Schedule(when, ev);
+    } else {
+        TActivationContext::Send(ev);
+    }
+}
+
+void TBlobStorageController::HandleProcessSyncers() {
+    if (SyncersScheduled) {
+        ProcessSyncers();
     }
 }
 
@@ -1923,6 +1955,11 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate, TSy
         return;
     }
 
+    if (!only) {
+        // A full pass on a syncer report or retry also handles any pending wakeup.
+        SyncersScheduled = false;
+    }
+
     auto limitReached = [&] {
         return BridgeSyncMaxSyncers && BridgeSyncMaxSyncers <= NodeToSyncerState.size();
     };
@@ -1948,7 +1985,7 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate, TSy
             TSyncerState& syncerState = *it++;
 
             if (limitReached() && !StaticGroups.contains(syncerState.BridgeProxyGroupId)) {
-                break; // only syncers of static groups don't wait, and they are all ahead; this runs on every event
+                break; // only syncers of static groups don't wait, and they are all ahead
             }
             if (syncerState.InCommit || syncerState.NodeIds) { // can't happen
                 Y_FAIL_S("InCommit# " << syncerState.InCommit
@@ -2506,7 +2543,9 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateSyncerSta
     for (const auto& item : ev->Get()->Record.GetStandbyDirty()) {
         const auto targetGroupId = TGroupId::FromProto(&item, &std::decay_t<decltype(item)>::GetTargetGroupId);
         if (const auto it = TargetGroupToSyncerState.find(targetGroupId); it != TargetGroupToSyncerState.end()) {
-            // ApplySyncerState below starts the pass when it is due
+            if (it->second.StandbyDirty == EStandbyDirty::None) {
+                ScheduleSyncers();
+            }
             MarkStandbyDirty(it->second, item.GetData() ? EStandbyDirty::Data : EStandbyDirty::Garbage);
         }
     }
@@ -2515,7 +2554,9 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateSyncerSta
         const auto targetGroupId = TGroupId::FromProto(&item, &std::decay_t<decltype(item)>::GetTargetGroupId);
         if (const auto it = TargetGroupToSyncerState.find(targetGroupId); it != TargetGroupToSyncerState.end() &&
                 it->second.StandbySealId == item.GetSealId()) {
-            it->second.StandbySealPendingNodes.erase(nodeId);
+            if (it->second.StandbySealPendingNodes.erase(nodeId) && it->second.StandbySealPendingNodes.empty()) {
+                ScheduleSyncers();
+            }
         }
     }
     TSet<TGroupId> groupIdsToRead;
@@ -2819,6 +2860,7 @@ void TBlobStorageController::CommitSyncerUpdates(TConfigState& state, TTransacti
                 }
             }
             SendSyncersToNodes(nodeIds);
+            ScheduleSyncers();
         });
     }
 
@@ -2845,6 +2887,7 @@ void TBlobStorageController::CommitSyncerUpdates(TConfigState& state, TTransacti
         state.Callbacks.push_back([this] {
             RecheckUnsyncedBridgePiles = true;
             CheckUnsyncedBridgePiles();
+            ScheduleSyncers();
         });
     }
 }

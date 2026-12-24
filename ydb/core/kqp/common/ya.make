@@ -14,6 +14,8 @@ SRCS(
     kqp_resolve.h
     kqp_row_builder.cpp
     kqp_shard_meta.cpp
+    kqp_table_signature.cpp
+    kqp_table_signature.h
     kqp_timeouts.cpp
     kqp_timeouts.h
     kqp_tx.cpp
@@ -64,6 +66,7 @@ GENERATE_ENUM_SERIALIZATION(kqp_resolve.h)
 END()
 
 RECURSE(
+    column_expression_validation
     compilation
     compile_cache
     dynamic_function_registry

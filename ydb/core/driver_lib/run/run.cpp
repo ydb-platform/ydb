@@ -6,12 +6,13 @@
 
 #include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
 #include <ydb/core/driver_lib/federated_query/init/initializers.h>
+#include <ydb/core/driver_lib/http_proxy/init/initializers.h>
+#include <ydb/core/driver_lib/kqp/init/initializers.h>
 #include <ydb/core/driver_lib/workload_manager/init/initializers.h>
 #include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/runtime/kqp_arrow_memory_pool.h>
-#include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
 #include <ydb/core/memory_controller/memory_controller.h>
 #include <ydb/core/path_aliasing/path_normalizer.h>
 #include <ydb/core/persqueue/pqtablet/blob/header.h>
@@ -1282,8 +1283,6 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
             const TFederatedQueryGrpcConfig fqConfig{
                 .Public = hasYandexQuery,
                 .Private = hasYandexQueryPrivate,
-                .Table = hasTableService,
-                .Scheme = hasSchemeService,
             };
             for (const auto& service : ModuleFactories->FederatedQueryGrpcServicesFactory->CreateGrpcServices(
                 fqConfig, ActorSystem.Get(), Counters, grpcRequestProxies[0]))
@@ -1869,7 +1868,18 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
         AppData->UdfStoreConfig.CopyFrom(runConfig.AppConfig.GetUdfStoreConfig());
     }
 
-    AppData->KqpComputeScheduler = NKqp::CreateKqpComputeScheduler(Counters, runConfig.AppConfig);
+    auto initializerFactories = ModuleFactories
+        ? ModuleFactories->AppDataInitializerFactories
+        : TVector<TAppDataInitializersFactory>{};
+    // TODO: Remove the compatibility default after all server entry points supply their app-data initializers.
+    if (initializerFactories.empty()) {
+        initializerFactories = {CreateKqpAppDataInitializer};
+    }
+    for (const auto& factory : initializerFactories) {
+        if (auto initializer = factory({runConfig.AppConfig, this})) {
+            initializer->Initialize(AppData.Get());
+        }
+    }
 
     TAppDataInitializersList appDataInitializers;
     // setup domain info
@@ -2344,11 +2354,15 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
         initializerFactories = {
             CreateWorkloadManagerServiceInitializer,
             CreateFederatedQueryServiceInitializerFactory(std::move(fqDependencies)),
+            CreateKqpServiceInitializer,
+            CreateHttpProxyServiceInitializer,
         };
     }
 
     const TServiceInitializerContext context{
-        runConfig.AppConfig, serviceMask, runConfig.NodeId, AppData.Get(), actorSystemInfo};
+        runConfig.AppConfig, serviceMask, runConfig.NodeId, AppData.Get(), actorSystemInfo, this,
+        ModuleFactories ? ModuleFactories->QueryReplayBackendFactory : nullptr,
+        MakeGRpcServersManagerId(runConfig.NodeId)};
     ModuleServiceInitializers = MakeIntrusive<TServiceInitializersList>();
     for (const auto& factory : initializerFactories) {
         if (auto initializer = factory(context)) {
@@ -2356,10 +2370,6 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
         }
     }
     sil->AddServiceInitializer(ModuleServiceInitializers);
-
-    if (serviceMask.EnableKqp) {
-        sil->AddServiceInitializer(new TKqpServiceInitializer(runConfig, ModuleFactories, *this));
-    }
 
     if (serviceMask.EnableMetadataProvider) {
         sil->AddServiceInitializer(new TMetadataProviderInitializer(runConfig));
@@ -2397,10 +2407,6 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
 
     if (serviceMask.EnableSqs) {
         sil->AddServiceInitializer(new TSqsServiceInitializer(runConfig, ModuleFactories));
-    }
-
-    if (serviceMask.EnableHttpProxy) {
-        sil->AddServiceInitializer(new THttpProxyServiceInitializer(runConfig, ModuleFactories));
     }
 
     if (serviceMask.EnableConfigsDispatcher) {

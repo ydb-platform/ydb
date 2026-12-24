@@ -16,7 +16,7 @@ Y_UNIT_TEST_SUITE(IndexRestoreGet) {
         auto collect = [&](bool advanceBarrier) {
             const auto edge = env.Runtime->AllocateEdgeActor(1);
             env.Runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvCollectGarbage(id.TabletID(), id.Generation(),
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(id.TabletID(), id.Generation(),
                     advanceBarrier ? 2 : 1, id.Channel(), advanceBarrier, id.Generation(), id.Step(), nullptr,
                     advanceBarrier ? nullptr : new TVector<TLogoBlobID>{id}, TInstant::Max(), false));
             });
@@ -29,7 +29,7 @@ Y_UNIT_TEST_SUITE(IndexRestoreGet) {
             for (bool indexOnly : {false, true}) {
                 const auto edge = env.Runtime->AllocateEdgeActor(1);
                 env.Runtime->WrapInActorContext(edge, [&] {
-                    SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(),
+                    SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
                         NKikimrBlobStorage::FastRead, false, indexOnly));
                 });
                 auto reply = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge);
@@ -64,9 +64,9 @@ Y_UNIT_TEST_SUITE(IndexRestoreGet) {
         deletion.DeleteHandoff(&info->GetTopology(), handoff, partId);
         const auto vdiskActor = info->GetActorId(handoff);
         const auto edge = env.Runtime->AllocateEdgeActor(vdiskActor.NodeId());
-        auto ev = std::make_unique<IEventHandle>(vdiskActor, edge, new TEvDelLogoBlobDataSyncLog(id, deletion, 0));
+        auto ev = IEventHandle::CreateUnique(vdiskActor, edge, NActors::NewEvent<TEvDelLogoBlobDataSyncLog>(id, deletion, 0));
         ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, vdiskActor);
-        env.Runtime->Send(ev.release(), edge.NodeId());
+        env.Runtime->Send(std::move(ev), edge.NodeId());
         env.WaitForEdgeActorEvent<TEvDelLogoBlobDataSyncLogResult>(edge);
 
         env.WithQueueId(handoff, NKikimrBlobStorage::EVDiskQueueId::GetFastRead, [&](TActorId queue) {
@@ -134,7 +134,7 @@ Y_UNIT_TEST_SUITE(IndexRestoreGet) {
         {
             const auto edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
             env.Runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvCollectGarbage(id.TabletID(), id.Generation(),
+                SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(id.TabletID(), id.Generation(),
                     1, id.Channel(), true, id.Generation(), id.Step(), new TVector<TLogoBlobID>{id}, nullptr,
                     TInstant::Max(), true, TWriteSource::Unknown, false));
             });
@@ -171,7 +171,7 @@ Y_UNIT_TEST_SUITE(IndexRestoreGet) {
         env.Runtime->WrapInActorContext(edge, [&] {
 //            SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(),
 //                NKikimrBlobStorage::EGetHandleClass::FastRead, true, true));
-            SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvRange(id.TabletID(), id, id, true, TInstant::Max(), true));
+            SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvRange>(id.TabletID(), id, id, true, TInstant::Max(), true));
         });
         auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvRangeResult>(edge);
         UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);

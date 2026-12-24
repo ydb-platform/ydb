@@ -1,9 +1,10 @@
 #include "target_cdc.h"
+#include "private_events.h"
 #include "stream_remover.h"
 
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <util/generic/algorithm.h>
 
@@ -36,22 +37,20 @@ TTargetCdcTopic::TTargetCdcTopic(TReplication* replication, ui64 id, const IConf
 TTargetCdcTopic::~TTargetCdcTopic() = default;
 
 bool TTargetCdcTopic::IsPrepared() const {
-    switch (Cdc->GetPhase()) {
-    case TCdc::PREPARED:
-    case TCdc::FINISHED:
-        return true;
-    default:
-        return false;
-    }
+    return EqualToOneOf(Cdc->GetPhase(), TCdc::PREPARED, TCdc::FINISHED);
 }
 
-bool TTargetCdcTopic::FinishAfterDetach() {
+void TTargetCdcTopic::Finish() {
+    Cdc->SetPhase(TCdc::FINISHED);
+    SetDstState(EDstState::Done);
+}
+
+bool TTargetCdcTopic::FinishPrepared() {
     if (Cdc->GetPhase() == TCdc::FINISHED) {
         return false;
     }
     Y_ABORT_UNLESS(Cdc->GetPhase() == TCdc::PREPARED);
-    Cdc->SetPhase(TCdc::FINISHED);
-    SetDstState(EDstState::Done);
+    Finish();
     return true;
 }
 
@@ -79,8 +78,7 @@ void TTargetCdcTopic::CompleteCreate(const TPathId& topicPathId, const TPathId& 
     const auto* replication = GetReplication();
     if (replication->GetState() == TReplication::EState::Removing) {
         // Initial setup leaves the disabled stream without a mirrorer.
-        Cdc->SetPhase(TCdc::FINISHED);
-        SetDstState(EDstState::Done);
+        Finish();
     } else if (replication->GetDesiredState() == TReplication::EState::Done
         && Cdc->GetPhase() == TCdc::STOPPING)
     {
@@ -93,11 +91,13 @@ bool TTargetCdcTopic::PrepareForceDone(const TActorContext& ctx) {
         return false;
     }
 
+    // Invalidate a pending mirror start before STOPPING, even if DONE is deferred.
+    // Keep the actor completing an admitted CREATE.
+    TBase::Shutdown(ctx);
+
     if (Cdc->HasSourceStream() && !Cdc->HasInitialCreateTxId()) {
         // Cancel source preparation before any destination DDL. Keep its cleanup metadata.
-        Shutdown(ctx);
-        SetDstState(TReplication::EDstState::Done);
-        Cdc->SetPhase(TCdc::FINISHED);
+        Finish();
         if (GetStreamState() != TReplication::EStreamState::Error) {
             SetIssue({});
         }
@@ -113,7 +113,6 @@ bool TTargetCdcTopic::PrepareDropDuringCreation(bool cascade, bool abandonSource
         return false;
     }
 
-    // Direct DROP reconciles an admitted CREATE. CASCADE removes the parent table.
     const bool finishDestination = Cdc->HasInitialCreateTxId() && !cascade;
     const bool removeSource = !abandonSource && !GetStreamName().empty();
     const bool finishSource = removeSource && !Cdc->HasInitialCreateTxId() && GetStreamState() == EStreamState::Creating;
@@ -150,31 +149,38 @@ bool TTargetCdcTopic::KeepCreateDuringAlter(const TActorContext& ctx) {
 }
 
 bool TTargetCdcTopic::PrepareDirectDrop() {
-    if (Cdc->GetPhase() == TCdc::FINISHED) {
-        return false;
+    if (IsPrepared()) {
+        return FinishPrepared();
     }
 
-    if (Cdc->GetPhase() == TCdc::PREPARED) {
-        Cdc->SetPhase(TCdc::FINISHED);
-        SetDstState(EDstState::Done);
-    } else {
-        Cdc->SetPhase(TCdc::STOPPING);
-        SetDstState(EDstState::Alter);
-    }
+    Cdc->SetPhase(TCdc::STOPPING);
+    SetDstState(EDstState::Alter);
     return true;
 }
 
-bool TTargetCdcTopic::FinishAbsentStream(const TActorContext& ctx) {
-    const auto* replication = GetReplication();
-    const bool stoppingForDone = replication->GetDesiredState() == TReplication::EState::Done
-        && Cdc->GetPhase() == TCdc::STOPPING;
-    if (replication->GetState() != TReplication::EState::Removing && !stoppingForDone) {
+bool TTargetCdcTopic::HandleCreateFailure(ECdcCreateFailure failure, const TActorContext& ctx) {
+    switch (failure) {
+    case ECdcCreateFailure::UnsupportedPartitions:
+        // The source consumer was registered before we knew both partition layouts.
+        if (GetStreamState() == EStreamState::Ready) {
+            SetStreamState(EStreamState::Removing);
+        }
+        break;
+    case ECdcCreateFailure::StreamAbsent: {
+        const auto* replication = GetReplication();
+        const bool stoppingForDone = replication->GetDesiredState() == TReplication::EState::Done
+            && Cdc->GetPhase() == TCdc::STOPPING;
+        if (replication->GetState() != TReplication::EState::Removing && !stoppingForDone) {
+            return false;
+        }
+        break;
+    }
+    case ECdcCreateFailure::Other:
         return false;
     }
 
     Cdc->ClearInitialCreateTxId();
-    Cdc->SetPhase(TCdc::FINISHED);
-    SetDstState(EDstState::Done);
+    Finish();
     Shutdown(ctx);
     return true;
 }
@@ -185,8 +191,7 @@ bool TTargetCdcTopic::OnDstAltered(const TActorContext& ctx) {
     }
 
     if (GetReplication()->GetState() == TReplication::EState::Removing) {
-        Cdc->SetPhase(TCdc::FINISHED);
-        SetDstState(EDstState::Done);
+        Finish();
     } else {
         Cdc->SetPhase(TCdc::PREPARED);
     }
@@ -247,19 +252,14 @@ void TTargetCdcTopic::Progress(const TActorContext& ctx) {
     }
 
     if (GetDstState() == EDstState::Alter) {
-        switch (Cdc->GetPhase()) {
-        case TCdc::RUNNING:
-            if (replication->GetDesiredState() == TReplication::EState::Done) {
-                return; // No CDC handoff policy has been admitted.
-            }
-            break;
-        case TCdc::PREPARED:
-        case TCdc::FINISHED:
+        if (IsPrepared()) {
             return;
-        default:
-            break;
+        }
+        if (Cdc->GetPhase() == TCdc::RUNNING && replication->GetDesiredState() == TReplication::EState::Done) {
+            return; // No CDC handoff policy has been admitted.
         }
     }
+
     TTargetTopic::Progress(ctx);
 }
 
@@ -278,15 +278,22 @@ const TTargetCdcTopic* TTargetCdcTopic::Cast(const TReplication::ITarget* target
         ? static_cast<const TTargetCdcTopic*>(target) : nullptr;
 }
 
-bool TTargetCdcTopic::IsUserStream(const NYdb::NTable::TChangefeedDescription& stream) {
-    Ydb::Table::ChangefeedDescription proto;
-    stream.SerializeTo(proto);
-    return IsUserStream(proto);
-}
-
 bool TTargetCdcTopic::IsUserStream(const Ydb::Table::ChangefeedDescription& stream) {
     return stream.format() != Ydb::Table::ChangefeedFormat::FORMAT_UNSPECIFIED
         && !stream.attributes().contains("__async_replication");
+}
+
+bool TTargetCdcTopic::CanMirror(const Ydb::Table::ChangefeedDescription& stream) {
+    using TFeed = Ydb::Table::ChangefeedDescription;
+    if (!EqualToOneOf(stream.state(), TFeed::STATE_ENABLED, TFeed::STATE_DISABLED, TFeed::STATE_INITIAL_SCAN)) {
+        return false;
+    }
+
+    if (!IsUserStream(stream) || stream.name().empty() || stream.name().find('/') != TString::npos) {
+        return false;
+    }
+
+    return !stream.schema_changes() && !stream.virtual_timestamps() && !stream.has_resolved_timestamps_interval();
 }
 
 }

@@ -539,7 +539,7 @@ Y_UNIT_TEST_SUITE(NKMeans) {
         UNIT_ASSERT(!centroid[4]);
     }
 
-    Y_UNIT_TEST(FindClustersPrefersLowerClusterNumberOnEqualDistance) {
+    Y_UNIT_TEST(ClusterLookupsPreferHigherClusterNumberOnEqualDistance) {
         TString error;
         auto clusters = CreateClusters(
             MakeCosineSettings(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, 2),
@@ -557,27 +557,26 @@ Y_UNIT_TEST_SUITE(NKMeans) {
 
         const auto embedding = SerializeVector<float>({2.0f, 0.0f});
 
-        // FindCluster() picks the first of the equally distant clusters,
-        // FindClusters() must pick the same one, otherwise rows are distributed
-        // between clusters differently during the K-means and the upload passes
-        // of the vector index build, which leaves clusters without any rows
+        // The K-means and upload passes must pick the same cluster on ties.
         auto single = clusters->FindCluster(embedding);
         UNIT_ASSERT(single);
-        UNIT_ASSERT_VALUES_EQUAL(*single, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(*single, 2u);
 
         std::vector<std::pair<ui32, double>> found;
         clusters->FindClusters(embedding, found, 1, 0);
         UNIT_ASSERT_VALUES_EQUAL(found.size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(found[0].first, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(found[0].first, *single);
 
         clusters->FindClusters(embedding, found, 2, 0);
         UNIT_ASSERT_VALUES_EQUAL(found.size(), 2u);
-        UNIT_ASSERT_VALUES_EQUAL(found[0].first, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(found[0].first, 2u);
         UNIT_ASSERT_VALUES_EQUAL(found[1].first, 1u);
 
-        // The farthest cluster must still be the last one
         clusters->FindClusters(embedding, found, 4, 0);
         UNIT_ASSERT_VALUES_EQUAL(found.size(), 4u);
+        UNIT_ASSERT_VALUES_EQUAL(found[0].first, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(found[1].first, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(found[2].first, 0u);
         UNIT_ASSERT_VALUES_EQUAL(found[3].first, 3u);
     }
 

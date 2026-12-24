@@ -32,6 +32,7 @@ NYql::NNodes::TMaybeNode<NYql::NNodes::TExprBase> KqpRewriteEquiJoin(
     NYql::TTypeAnnotationContext& typeCtx,
     TKqpStatsStore& kqpStats,
     int& joinCounter,
-    const TOptimizerHints& hints);
+    const TOptimizerHints& hints,
+    bool useScalarHashJoinForAny = false);
 
 } // namespace NKikimr::NKqp

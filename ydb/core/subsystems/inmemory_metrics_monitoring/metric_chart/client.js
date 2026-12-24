@@ -1,7 +1,7 @@
 const palette=['#2678bc','#e77b28','#42a16c','#9062c4','#d45575','#399b9b','#a28735','#647aa6'];
 const numeric=v=>v===null||v===undefined?null:Number.isFinite(Number(v))?Number(v):null;
 const labelText=ls=>(ls||[]).map(l=>l.name+'='+l.value).join(', ');
-const key=line=>line.name+'|'+JSON.stringify([...line.labels].sort((a,b)=>a.name.localeCompare(b.name)));
+const labelKey=labels=>labels.map(({name,value})=>[name,value]).sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0);
 const color=(k,line)=>{const pool=(line.labels||[]).find(l=>l.name==='pool_id');if(pool&&/^\d+$/.test(pool.value))return palette[Number(pool.value)%palette.length];let h=0;for(const c of k)h=(h*31+c.charCodeAt(0))>>>0;return palette[h%palette.length];};
 export function parseQuery(source) {
   if(source.length>2048)throw Error('Query is limited to 2048 characters.');
@@ -23,10 +23,13 @@ export function parseQuery(source) {
   return {metric:metric[0],filters};
  }
 export function formatQuery(query){return query.metric+'{'+query.filters.map(f=>JSON.stringify(f.label)+f.op+JSON.stringify(f.value)).join(', ')+'}';}
+ // Matching is per Unicode code point: '?' matches one code point, '*' any run of code points.
  function globMatch(value,pattern){
-  return pattern.split('|').some(part=>{let i=0,j=0,star=-1,retry=0;
-   while(i<value.length){if(j<part.length&&(part[j]==='?'||part[j]===value[i])){i++;j++;}else if(part[j]==='*'){star=j++;retry=i;}else if(star>=0){j=star+1;i=++retry;}else return false;}
-   while(part[j]==='*')j++;return j===part.length;
+  const chars=Array.from(value);
+  return pattern.split('|').some(part=>{const mask=Array.from(part);let i=0,j=0,star=-1,retry=0;
+   // A pattern star is a wildcard even when the current value character is '*'.
+   while(i<chars.length){if(mask[j]==='*'){star=j++;retry=i;}else if(j<mask.length&&(mask[j]==='?'||mask[j]===chars[i])){i++;j++;}else if(star>=0){j=star+1;i=++retry;}else return false;}
+   while(mask[j]==='*')j++;return j===mask.length;
   });
  }
 export function queryMatches(labels,filters){
@@ -44,13 +47,31 @@ export function createInMemoryMetricsClient({endpoint}){
   if(queries.length>8)throw Error('At most 8 queries are allowed.');
   catalog=catalog||await request({seconds,signal});const common=catalog.common_labels||[],result=[],details=new Map();let limited=false;
   for(const [queryIndex,query] of queries.entries()){
-   const matching=catalog.lines.flatMap(line=>line.fields.map((field,index)=>({line,field,index})).filter(({field})=>field.name===query.metric&&queryMatches([...common,...line.labels,...field.labels],query.filters)));
-   if(matching.length>16)limited=true;
-   for(const {line,field,index} of matching.slice(0,16)){
-    if(result.length>=64){limited=true;break;}
+   if(result.length>=64&&limited)break; // the collected series are final: nothing else can be added
+   // Collect as many matching fields as the window can still take (at most 16). The next match only
+   // marks the query as truncated; once truncation is already known, the search stops when the
+   // window is full.
+   const capacity=Math.min(16,64-result.length),matching=[];let extra=false,full=false;
+   for(const line of catalog.lines){
+    for(const [index,field] of line.fields.entries()){
+     if(field.name!==query.metric||!queryMatches([...common,...line.labels,...field.labels],query.filters))continue;
+     if(matching.length>=capacity){extra=true;break;}
+     matching.push({line,field,index});
+     if(limited&&matching.length===capacity){full=true;break;}
+    }
+    if(extra||full)break;
+   }
+   if(extra)limited=true;
+   const occurrences=new Map();
+   for(const {line,field,index} of matching){
     if(!details.has(line.id))details.set(line.id,await request({line:line.id,seconds,signal}));
-    const detail=details.get(line.id),row=detail.lines[0],k=query.id+'|'+query.metric+'|'+key(line)+'|'+index,labelValues=[...common,...line.labels,...field.labels],labels=labelText(labelValues);
-    result.push({key:k,queryId:query.id,color:queries.length===1?color(k,{...line,labels:labelValues}):palette[result.length%palette.length],name:line.name,metric:query.metric,queryLabel:String.fromCharCode(65+queryIndex),labelValues,labels,display:String.fromCharCode(65+queryIndex)+' \u00b7 '+query.metric+(labels?' \u00b7 '+labels:''),step:line.frontend==='on_change',readable:line.readable,closed:line.closed,truncated:row&&row.truncated,end:detail.timestamp_ms,points:(row?row.points:[]).map(p=>({time:p.timestamp_ms,raw:p.values[index],value:numeric(p.values[index])}))});
+    // The line ID and field index locate history, but can change when a logical series is recreated.
+    const identity=JSON.stringify([query.id,query.metric,line.name,labelKey(line.labels),labelKey(field.labels)]);
+    // Identically labelled fields have no distinguishing metadata; keep them separate by occurrence.
+    const occurrence=occurrences.get(identity)??0,k=identity+'|'+occurrence;
+    occurrences.set(identity,occurrence+1);
+    const detail=details.get(line.id),row=detail.lines[0],labelValues=[...common,...line.labels,...field.labels],labels=labelText(labelValues);
+    result.push({key:k,queryId:query.id,color:queries.length===1?color(k,{...line,labels:labelValues}):palette[result.length%palette.length],name:line.name,metric:query.metric,queryLabel:String.fromCharCode(65+queryIndex),labelValues,labels,display:String.fromCharCode(65+queryIndex)+' \u00b7 '+query.metric+(labels?' \u00b7 '+labels:''),step:line.frontend==='on_change',readable:line.readable,closed:row?.closed??line.closed,truncated:row&&row.truncated,end:detail.timestamp_ms,points:(row?row.points:[]).map(p=>({time:p.timestamp_ms,raw:p.values[index],value:numeric(p.values[index])}))});
    }
   }
   return {catalog,series:result,limited};

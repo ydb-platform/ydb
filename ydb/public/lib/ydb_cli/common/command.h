@@ -110,6 +110,9 @@ public:
         char** ArgV;
         int InitialArgC;
         char** InitialArgV;
+        bool IsEmbeddedClient = false;
+        // Commands that print follow-up invocations can request explicit, non-secret connection arguments.
+        std::optional<TVector<TString>> ConnectionHintArgs;
         TClientCommandOptions* Opts = nullptr;
         const TOptionsParseResult* ParseResult;
         TVector<TString> Tokens;
@@ -201,7 +204,7 @@ public:
         std::shared_ptr<ICredentialsProviderFactory> GetSingletonCredentialsProviderFactory();
 
         bool HasHelpCommand() const {
-            return HasArgs({ "--help" }) || HasArgs({ "-h" }) || HasArgs({ "-?" }) || HasArgs({ "--help-ex" });
+            return HasArgs({ "--help" }) || HasArgs({ "-h" }) || HasArgs({ "-hh" }) || HasArgs({ "-?" }) || HasArgs({ "--help-ex" });
         }
 
         static size_t ParseHelpCommandVerbosity(int argc, char** argv);
@@ -295,6 +298,10 @@ public:
             bool optionArgument = false;
             for (int i = 1; i < ArgC; ++i) {
                 char* pos = ArgV[i];
+                if (!optionArgument && TStringBuf(pos) == "--") {
+                    // Everything after the option terminator is a positional argument, even "-id".
+                    return result + (ArgC - i - 1);
+                }
                 while (*pos == '\"' || *pos == '\'') {
                     ++pos;
                 }
@@ -321,6 +328,12 @@ public:
                         opt = Opts->GetOpts().FindCharOption(*pos);
                     }
                     if (opt && opt->GetHasArg() == NLastGetopt::NO_ARGUMENT) {
+                        optionArgument = false;
+                    } else if (opt && opt->GetHasArg() == NLastGetopt::REQUIRED_ARGUMENT) {
+                        // A separate required value is never an option, even in "--priority -10".
+                        if (optionArgument && (*pos == '-' || pos[1] == '\0')) {
+                            ++i;
+                        }
                         optionArgument = false;
                     }
                 } else {

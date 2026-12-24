@@ -38,6 +38,7 @@
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <yql/essentials/providers/common/structured_token/yql_token_builder.h>
 
+#include <util/generic/adaptor.h>
 #include <util/generic/bitmap.h>
 
 namespace NKikimr::NKqp {
@@ -1034,8 +1035,7 @@ private:
         TExprContext& ctx,
         const TMap<ui64, ui32>& stagesMap,
         TRequestPredictor& rPredictor,
-        THashMap<TString, THashSet<TString>>& tablesMap,
-        THashMap<ui64, NKqpProto::TKqpPhyStage*>& physicalStageByID
+        THashMap<TString, THashSet<TString>>& tablesMap
     ) {
         TStagePredictor& stagePredictor = rPredictor.BuildForStage(stage, ctx);
         stagePredictor.Scan(stage.Program().Ptr());
@@ -1055,7 +1055,7 @@ private:
                 auto connection = input.Cast<TDqConnection>();
 
                 auto& protoInput = *stageProto.AddInputs();
-                FillConnection(connection, stagesMap, protoInput, ctx, tablesMap, physicalStageByID, &stage, inputIndex);
+                FillConnection(connection, stagesMap, protoInput, ctx, tablesMap, &stage, inputIndex);
                 protoInput.SetInputIndex(inputIndex);
             }
         }
@@ -1260,16 +1260,14 @@ private:
         bool hasPqSources = false;
 
         TMap<ui64, ui32> stagesMap;
-        THashMap<ui64, NKqpProto::TKqpPhyStage*> physicalStageByID;
         THashMap<TString, THashSet<TString>> tablesMap;
 
         TRequestPredictor rPredictor;
         for (const auto& stage : tx.Stages()) {
-            physicalStageByID[stage.Ref().UniqueId()] = txProto.AddStages();
-            CompileStage(stage, *physicalStageByID[stage.Ref().UniqueId()], ctx, stagesMap, rPredictor, tablesMap, physicalStageByID);
-            hasEffectStage |= physicalStageByID[stage.Ref().UniqueId()]->GetIsEffectsStage();
+            auto* compiledStage = txProto.AddStages();
+            CompileStage(stage, *compiledStage, ctx, stagesMap, rPredictor, tablesMap);
+            hasEffectStage |= compiledStage->GetIsEffectsStage();
             stagesMap[stage.Ref().UniqueId()] = txProto.StagesSize() - 1;
-            const auto* compiledStage = physicalStageByID[stage.Ref().UniqueId()];
             for (const auto& src : compiledStage->GetSources()) {
                 if (src.HasExternalSource() && src.GetExternalSource().GetType() == "PqSource") {
                     hasPqSources = true;
@@ -1281,7 +1279,25 @@ private:
             i.MutableProgram()->MutableSettings()->SetLevelDataPrediction(rPredictor.GetLevelDataVolume(i.GetProgram().GetSettings().GetStageLevel()));
         }
 
-        // Map connections produced by either optimization need partition-preserving task layout.
+        // A broadcast join accepts any probe layout. Defer marking its map producer
+        // so only downstream partitioning requirements propagate through lookups.
+        TVector<ui32> deferredBroadcastProbes;
+        for (const auto& stage : Reversed(txProto.GetStages())) {
+            const bool broadcastJoin = stage.InputsSize() == 2 &&
+                (stage.GetInputs(0).HasBroadcast() || stage.GetInputs(1).HasBroadcast());
+            for (const auto& input : stage.GetInputs()) {
+                if (input.HasMap() && broadcastJoin && !stage.GetIsShuffleEliminated()) {
+                    deferredBroadcastProbes.push_back(input.GetStageIndex());
+                } else if (input.HasMap() || (stage.GetIsShuffleEliminated() && input.HasStreamLookup())) {
+                    txProto.MutableStages(input.GetStageIndex())->SetIsShuffleEliminated(true);
+                }
+            }
+        }
+        // Preserve the existing task placement for every direct map producer.
+        for (ui32 stageIndex : deferredBroadcastProbes) {
+            txProto.MutableStages(stageIndex)->SetIsShuffleEliminated(true);
+        }
+
         const bool enableShuffleElimination = Config->OptShuffleElimination.Get().GetOrElse(Config->GetDefaultEnableShuffleElimination());
         txProto.SetEnableShuffleElimination(enableShuffleElimination);
         txProto.SetHasEffects(hasEffectStage);
@@ -1321,7 +1337,7 @@ private:
 
             auto& resultProto = *txProto.AddResults();
             auto& connectionProto = *resultProto.MutableConnection();
-            FillConnection(connection, stagesMap, connectionProto, ctx, tablesMap, physicalStageByID, nullptr, 0);
+            FillConnection(connection, stagesMap, connectionProto, ctx, tablesMap, nullptr, 0);
 
             const TTypeAnnotationNode* itemType = nullptr;
             switch (connectionProto.GetTypeCase()) {
@@ -1650,6 +1666,9 @@ private:
             }
 
             TKqpReadTableFullTextIndexSettings settingsObj = TKqpReadTableFullTextIndexSettings::Parse(settings.Settings().Cast());
+            if (settingsObj.IsSorted()) {
+                fullTextProto.SetSorted(true);
+            }
             if (settingsObj.ItemsLimit) {
                 auto itemsLimit = TExprBase(settingsObj.ItemsLimit);
                 if (itemsLimit.Maybe<TCoParameter>()) {
@@ -2802,7 +2821,6 @@ private:
         NKqpProto::TKqpPhyConnection& connectionProto,
         TExprContext& ctx,
         THashMap<TString, THashSet<TString>>& tablesMap,
-        THashMap<ui64, NKqpProto::TKqpPhyStage*>& physicalStageByID,
         const TDqPhyStage* stage,
         ui32 inputIndex
     ) {
@@ -2895,10 +2913,6 @@ private:
         }
 
         if (connection.Maybe<TDqCnMap>()) {
-            auto stageID = connection.Output().Stage().Ref().UniqueId();
-            auto physicalStage = physicalStageByID[stageID];
-            Y_ENSURE(physicalStage != nullptr, TStringBuf{} << "stage#" << stageID);
-            physicalStage->SetIsShuffleEliminated(true);
             connectionProto.MutableMap();
             return;
         }
@@ -2956,21 +2970,6 @@ private:
                 autoIncrementColumns.insert(column.StringValue());
             }
 
-            bool hasFulltextRowIdMode = false;
-            for (const auto& idx : tableMeta->Indexes) {
-                if (idx.Type != TIndexDescription::EType::GlobalFulltextPlain
-                    && idx.Type != TIndexDescription::EType::GlobalFulltextRelevance
-                    && idx.Type != TIndexDescription::EType::GlobalJson)
-                {
-                    continue;
-                }
-                const auto* ftDesc = std::get_if<NKikimrSchemeOp::TFulltextIndexDescription>(&idx.SpecializedIndexDescription);
-                if (ftDesc && ftDesc->GetUseRowIdAsDocId()) {
-                    hasFulltextRowIdMode = true;
-                    break;
-                }
-            }
-
             YQL_ENSURE(resultItemType->GetKind() == ETypeAnnotationKind::Struct);
             for(const auto* column: resultItemType->Cast<TStructExprType>()->GetItems()) {
                 auto columnMeta = tableMeta->Columns.FindPtr(TString(column->GetName()));
@@ -2993,7 +2992,7 @@ private:
                     } else if (columnMeta->IsDefaultFromSequence()) {
                         columnProto->SetDefaultFromSequence(columnMeta->DefaultFromSequence);
                         columnMeta->DefaultFromSequencePathId.ToMessage(columnProto->MutableDefaultFromSequencePathId());
-                        if (hasFulltextRowIdMode && columnMeta->Name == NKikimr::NTableIndex::NFulltext::RowIdColumn) {
+                        if (columnMeta->Name == NKikimr::NTableIndex::NFulltext::RowIdColumn) {
                             columnProto->SetBitReverseSequenceValue(true);
                         }
                     }
@@ -3264,14 +3263,20 @@ private:
             const auto& kmeansDesc = std::get<NKikimrKqp::TVectorIndexKmeansTreeDescription>(indexDesc->SpecializedIndexDescription);
             *proto.MutableIndexSettings() = kmeansDesc.GetSettings().Getsettings();
             proto.SetOverlapClusters(kmeansDesc.GetSettings().overlap_clusters());
-            proto.SetFullRangeHnsw(indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw
-                && indexDesc->KeyColumns.size() == 1);
+            // Prefixed index: the transform input carries the per-group root __ydb_parent.
+            if (const auto hasPrefix = vectorSearch.HasPrefix()) {
+                proto.SetHasPrefix(hasPrefix.Cast().Value() == "true");
+            }
             proto.SetLevels(std::max<ui32>(1, kmeansDesc.GetSettings().levels()));
 
             const bool withOverlap = kmeansDesc.GetSettings().overlap_clusters() > 1;
             proto.SetLevelTop(Config->KMeansTreeSearchTopSize.Get().GetOrElse(withOverlap ? 4 : 10));
             if (indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw) {
                 proto.SetHnswEfSearch(Config->HNSWEfSearch.Get().GetOrElse(NKikimr::NKMeans::DefaultHnswEfSearch));
+                if (!proto.GetHasPrefix() && proto.GetLevels() == 1) {
+                    proto.SetHnswAdaptiveProbeRatio(Config->HNSWAdaptiveProbeRatio.Get().GetOrElse(0.0));
+                    proto.SetHnswAdaptiveOneProbeEfSearch(Config->HNSWAdaptiveOneProbeEfSearch.Get().GetOrElse(0));
+                }
             }
 
             // Main table
@@ -3325,12 +3330,20 @@ private:
             // the actor emits rows matching OutputType. The embedding column must be present
             // (the logical optimizer includes it) so the actor can rank rows by distance.
             const auto& embeddingColumn = indexDesc->KeyColumns.back();
+            if (vectorSearch.ScoreColumn().IsValid()) {
+                proto.SetScoreColumnName(TString(vectorSearch.ScoreColumn().Cast().Value()));
+                proto.SetEmbeddingColumnName(embeddingColumn);
+            }
             ui32 vectorColumnIndex = 0;
             bool hasEmbedding = false;
             ui32 columnIndex = 0;
             for (const auto& item : outputItemType->Cast<TStructExprType>()->GetItems()) {
                 const auto name = TString(item->GetName());
                 proto.AddColumns(name);
+                if (proto.HasScoreColumnName() && name == proto.GetScoreColumnName()) {
+                    ++columnIndex;
+                    continue;
+                }
                 tablesMap[vectorSearch.Table().Path()].emplace(name);
                 // Covered index: the actor reads output columns straight from the
                 // posting table, so register them there too (not just main table).
@@ -3343,17 +3356,17 @@ private:
                 }
                 ++columnIndex;
             }
-            YQL_ENSURE(hasEmbedding, "Vector search output columns must contain the embedding column: " << embeddingColumn);
+            YQL_ENSURE(hasEmbedding || proto.HasScoreColumnName(), "Vector search output columns must contain the embedding column: " << embeddingColumn);
             proto.SetVectorColumnIndex(vectorColumnIndex);
+
+            if (proto.HasScoreColumnName()) {
+                tablesMap[postingTablePath].emplace(embeddingColumn);
+                tablesMap[vectorSearch.Table().Path()].emplace(embeddingColumn);
+            }
 
             // Search parameters. TopK (LIMIT) may be a literal or a query parameter;
             // a parameter is resolved to an actual value at execution time.
             SetVectorTopKLimit(proto.MutableTopK(), vectorSearch.TopK().Ptr());
-
-            // Prefixed index: the transform input carries the per-group root __ydb_parent.
-            if (vectorSearch.HasPrefix().IsValid()) {
-                proto.SetHasPrefix(vectorSearch.HasPrefix().Cast().Value() == "true");
-            }
 
             return;
         }

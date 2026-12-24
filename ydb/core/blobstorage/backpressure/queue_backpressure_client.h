@@ -3,6 +3,8 @@
 #include "defs.h"
 #include "queue_backpressure_common.h"
 
+#include <functional>
+
 namespace NKikimr {
 
     namespace NBackpressure {
@@ -63,6 +65,6 @@ namespace NKikimr {
         const TBSProxyContextPtr& bspctx, const NBackpressure::TQueueClientId& clientId, const TString& queueName,
         ui32 interconnectChannel, bool local, TDuration watchdogTimeout,
         TIntrusivePtr<NBackpressure::TFlowRecord> &flowRecord, NMonitoring::TCountableBase::EVisibility visibility,
-        bool useActorSystemTime = false);
+        bool useActorSystemTime = false, std::function<void(ui64)> onVGetResponse = {});
 
 } // NKikimr

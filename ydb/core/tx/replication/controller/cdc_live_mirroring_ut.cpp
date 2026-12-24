@@ -41,6 +41,7 @@ class TLiveCdcMirror {
     static constexpr const char* Consumer = "application";
     static constexpr const char* SourceFeed = "/Root/source/feed";
     static constexpr const char* DestinationFeed = "/Root/replica/feed";
+    static constexpr const char* DestinationTopic = "/Root/replica/feed/streamImpl";
 
     static NYdb::NTable::TSession Session(TEnv<>& env) {
         NYdb::NTable::TTableClient client(env.GetDriver());
@@ -61,9 +62,56 @@ class TLiveCdcMirror {
         return result;
     }
 
+    static void RegisterReplicationService(TEnv<>& env) {
+        auto& runtime = env.GetRuntime();
+        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), runtime.Register(CreateReplicationService()));
+    }
+
+    static auto DescribeReplication(TEnv<>& env) {
+        return env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription();
+    }
+
+    static void RebootController(TEnv<>& env) {
+        RebootTablet(env.GetRuntime(), DescribeReplication(env).GetControllerId(), env.GetSender());
+    }
+
+    static void Pause(TEnv<>& env) {
+        env.RunCall([&] { Scheme(env, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');"); });
+    }
+
+    static void Resume(TEnv<>& env) {
+        env.RunCall([&] { Scheme(env, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');"); });
+    }
+
+    static void ForceDone(TEnv<>& env) {
+        env.RunCall([&] {
+            Scheme(env, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        });
+    }
+
+    static void WaitForMirror(TEnv<>& env, const TString& path) {
+        WaitForReplication(env, [&] {
+            const auto topic = env.GetDescription(path).GetPathDescription();
+            return topic.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom();
+        }, path);
+    }
+
+    static void WaitForCdcActivation(TEnv<>& env) {
+        WaitForReplication(env, [&] {
+            return env.GetDescription(DestinationFeed).GetPathDescription().GetCdcStreamDescription().GetState()
+                == NKikimrSchemeOp::ECdcStreamStateReady;
+        }, "CDC activation");
+    }
+
+    static void WaitForRow(TEnv<>& env, ui32 key, ui32 value) {
+        const auto query = Sprintf("SELECT key FROM `/Root/replica` WHERE key = %uu AND value = %uu;", key, value);
+        WaitForReplication(env, [&] {
+            return env.RunCall([&] { return Execute(env, query).GetResultSet(0).RowsCount() == 1; });
+        }, query);
+    }
+
     void WaitForState(NKikimrReplication::TReplicationState::StateCase state, const TString& expectedIssue = {}) {
-        const auto description = Destination.GetDescription("/Root/replication").GetPathDescription();
-        const auto controllerId = description.GetReplicationDescription().GetControllerId();
+        const auto controllerId = DescribeReplication(Destination).GetControllerId();
         const auto pathId = Destination.GetPathId("/Root/replication");
 
         WaitForReplication(Destination, [&] {
@@ -93,6 +141,17 @@ class TLiveCdcMirror {
         }, "destination data and consumer offsets");
     }
 
+    static void SeedTable(TEnv<>& env, const char* path) {
+        Scheme(env, Sprintf("CREATE TABLE `%s` (key Uint32, value Uint32, PRIMARY KEY (key));", path));
+        Scheme(env, Sprintf("ALTER TABLE `%s` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');", path));
+        Execute(env, Sprintf("UPSERT INTO `%s` (key, value) VALUES (1u, 10u);", path));
+    }
+
+    static void SetupSource(TEnv<>& env) {
+        RegisterReplicationService(env);
+        env.RunCall([&] { SeedTable(env, "/Root/source"); });
+    }
+
     static void CreateReplication(TEnv<>& destination, const TString& sourceEndpoint, bool global = false) {
         const char* options = global
             ? R"(CONSISTENCY_LEVEL = "GLOBAL", ALLOW_ROW_FOR_TOPICS_IN_GLOBAL = TRUE, AVAILABILITY_PERIOD = Interval('PT2H'))"
@@ -107,10 +166,7 @@ class TLiveCdcMirror {
         WaitForReplication(Destination, [&] {
             return Destination.GetDescription(expectedPath).GetSchemeStatus() == NKikimrScheme::StatusSuccess;
         }, expectedPath);
-        WaitForReplication(Destination, [&] {
-            return Execute(Destination, "SELECT key FROM `/Root/replica` WHERE key = 1u AND value = 10u;")
-                .GetResultSet(0).RowsCount() == 1;
-        }, "initially scanned table row");
+        WaitForRow(Destination, 1, 10);
     }
 
 public:
@@ -118,8 +174,7 @@ public:
         : Source(CdcReplicationFlags(true))
         , Destination(destinationFlags)
     {
-        auto& runtime = Destination.GetRuntime();
-        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), runtime.Register(CreateReplicationService()));
+        RegisterReplicationService(Destination);
         Scheme(Source, "CREATE TABLE `/Root/source` (key Uint32, value Uint32, PRIMARY KEY (key));");
         Scheme(Source, Sprintf("ALTER TABLE `/Root/source` ADD CHANGEFEED feed WITH "
             "(FORMAT = 'JSON', MODE = 'UPDATES', TOPIC_MIN_ACTIVE_PARTITIONS = %u);", feedPartitions));
@@ -133,8 +188,8 @@ public:
 
     static void RediscoverAfterRegisteredFeedDisappears() {
         TEnv<> env(CdcReplicationFlags(), true, ERuntimeMode::Simulated);
+        RegisterReplicationService(env);
         auto& runtime = env.GetRuntime();
-        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), runtime.Register(CreateReplicationService()));
         env.RunCall([&] {
             Scheme(env, "CREATE TABLE `/Root/source` (key Uint32, PRIMARY KEY (key));");
             Scheme(env, "ALTER TABLE `/Root/source` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');");
@@ -150,31 +205,15 @@ public:
         env.RunCall([&] { CreateReplication(env, env.GetEndpoint(), true); });
         WaitForReplication(env, [&] { return blocked; }, "first discovery before controller commit");
         observer.Remove();
-        auto describe = [&] {
-            return env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription();
-        };
-        UNIT_ASSERT(describe().GetManagesChangefeeds());
+        UNIT_ASSERT(DescribeReplication(env).GetManagesChangefeeds());
         env.RunCall([&] { Scheme(env, "ALTER TABLE `/Root/source` DROP CHANGEFEED feed;"); });
-        RebootTablet(runtime, describe().GetControllerId(), env.GetSender());
+        RebootController(env);
         WaitForReplication(env, [&] {
             return env.GetDescription("/Root/replica").GetSchemeStatus() == NKikimrScheme::StatusSuccess;
         }, "destination table after discovery replay");
 
-        const auto result = env.RunCall([&] {
-            return Session(env).ExecuteSchemeQuery("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE');").GetValueSync();
-        });
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        UNIT_ASSERT(!describe().GetManagesChangefeeds());
-    }
-
-    static void SetupSource(TEnv<>& env) {
-        auto& runtime = env.GetRuntime();
-        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), runtime.Register(CreateReplicationService()));
-        env.RunCall([&] {
-            Scheme(env, "CREATE TABLE `/Root/source` (key Uint32, value Uint32, PRIMARY KEY (key));");
-            Scheme(env, "ALTER TABLE `/Root/source` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');");
-            Execute(env, "UPSERT INTO `/Root/source` (key, value) VALUES (1u, 10u);");
-        });
+        env.RunCall([&] { Scheme(env, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE');"); });
+        UNIT_ASSERT(!DescribeReplication(env).GetManagesChangefeeds());
     }
 
     static void ResumeBeforeParentAttachment() {
@@ -194,49 +233,50 @@ public:
         });
         env.RunCall([&] { CreateReplication(env, env.GetEndpoint()); });
         WaitForReplication(env, [&] { return blocked == 1; }, "initial parent attachment");
-        env.RunCall([&] { Scheme(env, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');"); });
+        Pause(env);
         WaitForReplication(env, [&] { return blocked == 2; }, "parent attachment while paused");
-        env.RunCall([&] { Scheme(env, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');"); });
+        Resume(env);
 
-        WaitForReplication(env, [&] {
-            return env.RunCall([&] {
-                return Execute(env, "SELECT key FROM `/Root/replica` WHERE key = 1u AND value = 10u;")
-                    .GetResultSet(0).RowsCount() == 1;
-            });
-        }, "replicated row after parent attachment");
+        WaitForRow(env, 1, 10);
     }
 
-    static void ResumeAttachedSwitchover() {
-        TEnv<> env(CdcReplicationFlags(true), true, ERuntimeMode::Simulated);
+    static void DeferredDoneDuringMirrorStart() {
+        auto flags = CdcReplicationFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        TEnv<> env(flags, true, ERuntimeMode::Simulated);
         SetupSource(env);
         auto& runtime = env.GetRuntime();
-        bool blocked = false;
+        ui64 feed = 0;
+        IEventHandle::TPtr started, altered;
         auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
-            const auto* result = GetPrivateEvent<TEvPrivate::TEvCreateDstResult>(*ev);
-            if (result && result->CdcPrepared) {
-                blocked = true;
-                ev.Reset();
+            if (const auto* result = GetPrivateEvent<TEvPrivate::TEvCreateDstResult>(*ev); result && result->CdcStreamPathId) {
+                feed = result->TargetId;
+            }
+            if (const auto* result = GetPrivateEvent<TEvPrivate::TEvAlterDstResult>(*ev); result && result->TargetId == feed) {
+                UNIT_ASSERT(result->IsSuccess());
+                started = std::move(ev);
+            } else if (GetPrivateEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(*ev)) {
+                altered = std::move(ev);
             }
         });
         env.RunCall([&] {
-            Scheme(env, "CREATE TABLE `/Root/replica` (key Uint32, value Uint32, PRIMARY KEY (key));");
-            Scheme(env, "ALTER TABLE `/Root/replica` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');");
-            Execute(env, "UPSERT INTO `/Root/replica` (key, value) VALUES (1u, 10u);");
-            AdminExec(env, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`
+            Scheme(env, "CREATE TABLE `/Root/other` (key Uint32, PRIMARY KEY (key));");
+            AdminExec(env, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication`
+                FOR `/Root/source` AS `/Root/replica`, `/Root/other` AS `/Root/copy`
                 WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
-                    CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "SWITCHOVER");)", env.GetEndpoint().c_str()));
+                    CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE);)", env.GetEndpoint().c_str()));
         });
-        WaitForReplication(env, [&] { return blocked; }, "CDC preparation after table attachment");
-        env.RunCall([&] { Scheme(env, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');"); });
-        env.RunCall([&] { Scheme(env, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');"); });
-        observer.Remove();
+        runtime.WaitFor("mirror start result", [&] { return bool(started); }, TDuration::Seconds(30));
+        env.RunCall([&] { Scheme(env, "ALTER TABLE `/Root/other` ADD COLUMN extra Uint32;"); });
+        runtime.WaitFor("schema barrier on another table", [&] { return bool(altered); }, TDuration::Seconds(30));
 
-        const auto desc = env.GetDescription("/Root/replication").GetPathDescription();
-        RebootTablet(runtime, desc.GetReplicationDescription().GetControllerId(), env.GetSender());
-        WaitForReplication(env, [&] {
-            const auto topic = env.GetDescription(TString(DestinationFeed) + "/streamImpl").GetPathDescription();
-            return topic.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom();
-        }, "CDC mirror after resuming an attached table");
+        ForceDone(env);
+        observer.Remove();
+        // Deliver the old start while DONE still waits for the other table.
+        runtime.Send(started.Release());
+        runtime.Send(altered.Release());
+
+        WaitForCdcActivation(env);
     }
 
     static void DeferredDoneDuringSetup() {
@@ -266,14 +306,12 @@ public:
         WaitForReplication(env, [&] { return blocked; }, "parent setup result");
         stopping = true;
         blocked = false;
-        env.RunCall([&] {
-            Scheme(env, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
-        });
+        ForceDone(env);
         WaitForReplication(env, [&] { return blocked; }, "mirror stop result");
         observer.Remove();
 
         // Restore the snapshot before a deferred ALTER enters the target loop, with the feed already STOPPING.
-        const auto controller = env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription().GetControllerId();
+        const auto controller = DescribeReplication(env).GetControllerId();
         const auto query = Sprintf(R"((
             (let parent '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
             (let child '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
@@ -304,10 +342,7 @@ public:
         }, "parent waiting for the stopped mirror");
         holdResume.Remove();
         env.SendAsync(controller, new TEvPrivate::TEvResumeDeferredAlter(rid));
-        WaitForReplication(env, [&] {
-            return env.GetDescription(DestinationFeed).GetPathDescription().GetCdcStreamDescription().GetState()
-                == NKikimrSchemeOp::ECdcStreamStateReady;
-        }, "CDC activation after detach");
+        WaitForCdcActivation(env);
     }
 
     static void DropRetriesUnavailableMirror() {
@@ -315,11 +350,7 @@ public:
         SetupSource(env);
         auto& runtime = env.GetRuntime();
         env.RunCall([&] { CreateReplication(env, env.GetEndpoint()); });
-        const TString path = TString(DestinationFeed) + "/streamImpl";
-        WaitForReplication(env, [&] {
-            return env.GetDescription(path).GetPathDescription().GetPersQueueGroup().GetPQTabletConfig()
-                .GetPartitionConfig().HasMirrorFrom();
-        }, "active mirror");
+        WaitForMirror(env, DestinationTopic);
 
         namespace TEv = NSchemeShard::TEvSchemeShard;
         bool failed = false;
@@ -328,7 +359,7 @@ public:
                 return;
             }
             const auto& record = ev->Get<TEv::TEvDescribeSchemeResult>()->GetRecord();
-            if (record.GetPath() == path) {
+            if (record.GetPath() == DestinationTopic) {
                 auto reply = MakeHolder<TEv::TEvDescribeSchemeResultBuilder>();
                 reply->Record.SetStatus(NKikimrScheme::StatusNotAvailable);
                 ev.Reset(new IEventHandle(ev->GetRecipientRewrite(), ev->Sender, reply.Release(), 0, ev->Cookie));
@@ -341,43 +372,92 @@ public:
         });
         UNIT_ASSERT_C(dropped.IsSuccess(), dropped.GetIssues().ToString());
         UNIT_ASSERT(failed);
-        const auto desc = env.GetDescription(path).GetPathDescription();
+        const auto desc = env.GetDescription(DestinationTopic).GetPathDescription();
         UNIT_ASSERT(desc.HasPersQueueGroup());
         UNIT_ASSERT(!desc.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom());
     }
 
-    void DropAfterCdcCreationFailed(bool forceDone) {
-        const auto sourceFeedId = Source.GetPathId(SourceFeed);
+    void SkipIncompatiblePartitions() {
+        auto& runtime = Destination.GetRuntime();
+        auto& limits = *runtime.GetAppData().ReplicationConfig.MutableSchemeOperationLimits();
+        limits.SetInflightDropStreamLimit(0);
         CreateReplication(Destination, Source.GetEndpoint());
-        WaitForState(NKikimrReplication::TReplicationState::kError, "source feed has 2 partitions, destination table has 1");
-        DropWithAbsentStream(forceDone, sourceFeedId);
+
+        const auto controller = DescribeReplication(Destination).GetControllerId();
+        WaitForReplication(Destination, [&] {
+            NKikimrMiniKQL::TResult result;
+            const auto query = R"((
+                (let range '('('ReplicationId (Null) (Void)) '('TargetId (Null) (Void))))
+                (return (AsList (SetResult 'R (SelectRange 'SrcStreams range '('State) '()))))
+            ))";
+            UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, controller, query, result), NKikimrProto::OK);
+            const auto& rows = result.GetValue().GetStruct(0).GetOptional().GetStruct(0);
+            return AnyOf(rows.GetList(), [](const auto& row) {
+                return row.GetStruct(0).GetOptional().GetUint32() == ui32(TReplication::EStreamState::Removing);
+            });
+        }, "skipped feed cleanup");
+
+        Pause(Destination);
+        limits.SetInflightDropStreamLimit(1);
+        Destination.SendAsync(controller, new TEvPrivate::TEvCancelDropStream());
+        WaitForState(NKikimrReplication::TReplicationState::kPaused);
+        WaitForReplication(Destination, [&] {
+            return !DescribeReplication(Destination).GetManagesChangefeeds();
+        }, "last skipped changefeed unregistered");
+        CheckSourceConsumers();
+
+        Resume(Destination);
+        WaitForRow(Destination, 1, 10);
+        UNIT_ASSERT_VALUES_EQUAL(Destination.GetDescription(DestinationFeed).GetSchemeStatus(),
+            NKikimrScheme::StatusPathDoesNotExist);
+        Scheme(Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'CONSISTENT');");
+        UNIT_ASSERT(DescribeReplication(Destination).GetState().HasDone());
     }
 
-    void SwitchoverWithoutDestinationStream(bool forceDone) {
+    void DropAfterTableRemoval() {
         const auto sourceFeedId = Source.GetPathId(SourceFeed);
-        Scheme(Destination, "CREATE TABLE `/Root/replica` (key Uint32, value Uint32, PRIMARY KEY (key));");
-        AdminExec(Destination, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`
-            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
-                CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "SWITCHOVER");)", Source.GetEndpoint().c_str()));
-        WaitForState(NKikimrReplication::TReplicationState::kError, "CDC switchover requires an existing destination stream");
-        DropWithAbsentStream(forceDone, sourceFeedId);
+        ReplicateInitialRow(DestinationFeed);
+        Pause(Destination);
+        WaitForState(NKikimrReplication::TReplicationState::kPaused);
+        Scheme(Destination, "DROP TABLE `/Root/replica`;");
+        DropAndCheckSource(sourceFeedId);
     }
 
-    void DropWithAbsentStream(bool forceDone, const TPathId& sourceFeedId) {
-        if (forceDone) {
-            Scheme(Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
-            WaitForState(NKikimrReplication::TReplicationState::kDone);
-            Execute(Destination, "UPSERT INTO `/Root/replica` (key, value) VALUES (2u, 20u);");
-        }
+    void DropWithFrozenSource() {
+        const auto sourceFeedId = Source.GetPathId(SourceFeed);
+        auto& app = Source.GetRuntime().GetAppData();
+        app.AdministrationAllowedSIDs = {"admin@builtin"};
+        ReplicateInitialRow(DestinationFeed);
+        app.FeatureFlags.SetEnableClientModifications(false);
 
+        NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(Source.GetEndpoint())
+            .SetDatabase("/Root").SetAuthToken("root@builtin"));
+        NYdb::NTopic::TTopicClient client(driver);
+        const auto denied = client.AlterTopic(SourceFeed,
+            NYdb::NTopic::TAlterTopicSettings().AppendDropConsumers(Consumer)).GetValueSync();
+        UNIT_ASSERT(!denied.IsSuccess());
+
+        const auto description = client.DescribeTopic(SourceFeed).GetValueSync();
+        UNIT_ASSERT_C(description.IsSuccess(), description.GetIssues().ToString());
+        const auto& mirror = description.GetTopicDescription().GetAttributes().at("_ydb_replication_consumer");
+        const auto mixed = client.AlterTopic(SourceFeed, NYdb::NTopic::TAlterTopicSettings()
+            .AppendDropConsumers(mirror).AppendDropConsumers(Consumer)).GetValueSync();
+        UNIT_ASSERT(!mixed.IsSuccess());
+
+        DropAndCheckSource(sourceFeedId);
+    }
+
+    void DropAndCheckSource(const TPathId& sourceFeedId) {
         const auto dropped = Session(Destination).ExecuteSchemeQuery("DROP ASYNC REPLICATION `/Root/replication`;",
             NYdb::NTable::TExecSchemeQuerySettings().ClientTimeout(TDuration::Seconds(60))).GetValueSync();
         UNIT_ASSERT_C(dropped.IsSuccess(), dropped.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(Destination.GetDescription("/Root/replication").GetSchemeStatus(),
             NKikimrScheme::StatusPathDoesNotExist);
-        UNIT_ASSERT_VALUES_EQUAL(Destination.GetDescription(DestinationFeed).GetSchemeStatus(),
-            NKikimrScheme::StatusPathDoesNotExist);
         UNIT_ASSERT_VALUES_EQUAL(Source.GetPathId(SourceFeed), sourceFeedId);
+        CheckSourceConsumers();
+    }
+
+    void CheckSourceConsumers() {
         const auto source = NYdb::NTopic::TTopicClient(Source.GetDriver()).DescribeTopic(SourceFeed).GetValueSync();
         UNIT_ASSERT_C(source.IsSuccess(), source.GetIssues().ToString());
         const auto& consumers = source.GetTopicDescription().GetConsumers();
@@ -429,16 +509,13 @@ public:
         UNIT_ASSERT_VALUES_EQUAL(mirrored.SeqNo, first.SeqNo);
         CheckOffsets(1);
 
-        Scheme(Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+        Pause(Destination);
         WaitForState(NKikimrReplication::TReplicationState::kPaused);
         Execute(Source, "UPSERT INTO `/Root/source` (key, value) VALUES (2u, 20u);");
 
-        Scheme(Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
+        Resume(Destination);
         WaitForState(NKikimrReplication::TReplicationState::kStandBy);
-        WaitForReplication(Destination, [&] {
-            return Execute(Destination, "SELECT key FROM `/Root/replica` WHERE key = 2u AND value = 20u;")
-                .GetResultSet(0).RowsCount() == 1;
-        }, "live replicated table row");
+        WaitForRow(Destination, 2, 20);
         const auto source = ReadTopic(Source, SourceFeed, 2);
         const auto destination = ReadTopic(Destination, DestinationFeed, 2);
         UNIT_ASSERT_VALUES_EQUAL(source[1].Data, R"({"update":{"value":20},"key":[2]})");
@@ -453,11 +530,10 @@ public:
 
     void ForceDonePreservesHistory() {
         const auto feedId = Destination.GetPathId(DestinationFeed);
-        const TString topicPath = TString(DestinationFeed) + "/streamImpl";
-        const auto topicId = Destination.GetPathId(topicPath);
-        Scheme(Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+        const auto topicId = Destination.GetPathId(DestinationTopic);
+        Pause(Destination);
         WaitForState(NKikimrReplication::TReplicationState::kPaused);
-        UNIT_ASSERT(!Destination.GetDescription(topicPath).GetPathDescription()
+        UNIT_ASSERT(!Destination.GetDescription(DestinationTopic).GetPathDescription()
             .GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom());
 
         Execute(Source, "UPSERT INTO `/Root/source` (key, value) VALUES (3u, 30u);");
@@ -476,11 +552,11 @@ public:
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "FORCE");
         WaitForState(NKikimrReplication::TReplicationState::kPaused);
 
-        Scheme(Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        ForceDone(Destination);
         WaitForState(NKikimrReplication::TReplicationState::kDone);
         CheckOffsets(2);
         UNIT_ASSERT_VALUES_EQUAL(Destination.GetPathId(DestinationFeed), feedId);
-        UNIT_ASSERT_VALUES_EQUAL(Destination.GetPathId(topicPath), topicId);
+        UNIT_ASSERT_VALUES_EQUAL(Destination.GetPathId(DestinationTopic), topicId);
 
         Execute(Destination, "UPSERT INTO `/Root/replica` (key, value) VALUES (4u, 40u);");
         const auto records = ReadTopic(Destination, DestinationFeed, 3, 0);
@@ -492,49 +568,13 @@ public:
         CheckOffsets(3);
     }
 
-    void ReverseSwitchover() {
-        const auto feedId = Source.GetPathId(SourceFeed);
-        const auto topicId = Source.GetPathId(TString(SourceFeed) + "/streamImpl");
-        Source.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(false);
-        Scheme(Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
-        WaitForState(NKikimrReplication::TReplicationState::kDone);
-        Scheme(Destination, "DROP ASYNC REPLICATION `/Root/replication`;");
-
-        auto& runtime = Source.GetRuntime();
-        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), runtime.Register(CreateReplicationService()));
-        AdminExec(Source, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/reverse` FOR `/Root/replica` AS `/Root/source`
-            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
-                CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "SWITCHOVER");)", Destination.GetEndpoint().c_str()));
-
-        WaitForReplication(Source, [&] {
-            const auto topic = Source.GetDescription(TString(SourceFeed) + "/streamImpl").GetPathDescription();
-            return topic.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom();
-        }, "reverse CDC mirror");
-
-        Execute(Destination, "UPSERT INTO `/Root/replica` (key, value) VALUES (3u, 30u);");
-        NYdb::NTopic::TTopicClient client(Destination.GetDriver());
-        const auto commit = client.CommitOffset(DestinationFeed, 0, Consumer, 2).GetValueSync();
-        UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
-        WaitForTopicOffsets(Source, SourceFeed, Consumer, [](const TTopicOffsets& offsets) {
-            return offsets.End == 3 && offsets.Committed == 2;
-        }, "reverse CDC data and offset");
-
-        UNIT_ASSERT_VALUES_EQUAL(Source.GetPathId(SourceFeed), feedId);
-        UNIT_ASSERT_VALUES_EQUAL(Source.GetPathId(TString(SourceFeed) + "/streamImpl"), topicId);
-        const auto records = ReadTopic(Source, SourceFeed, 3, 0);
-        UNIT_ASSERT_VALUES_EQUAL(records[2].Data, R"({"update":{"value":30},"key":[3]})");
-        UNIT_ASSERT(records[2].Producer.empty());
-        AdminExec(Source, "DROP ASYNC REPLICATION `/Root/reverse`;");
-    }
-
     void DropPreservesHistory(bool pauseFirst) {
-        const TString topicPath = TString(DestinationFeed) + "/streamImpl";
         if (pauseFirst) {
-            Scheme(Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+            Pause(Destination);
             WaitForState(NKikimrReplication::TReplicationState::kPaused);
         }
 
-        const auto before = Destination.GetDescription(topicPath).GetPathDescription();
+        const auto before = Destination.GetDescription(DestinationTopic).GetPathDescription();
         UNIT_ASSERT_VALUES_EQUAL(before.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom(), !pauseFirst);
 
         Scheme(Destination, "DROP ASYNC REPLICATION `/Root/replication`;");
@@ -543,7 +583,7 @@ public:
             NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
         const auto feed = Destination.GetDescription(DestinationFeed).GetPathDescription().GetCdcStreamDescription();
         UNIT_ASSERT_VALUES_EQUAL(feed.GetState(), NKikimrSchemeOp::ECdcStreamStateDisabled);
-        const auto topic = Destination.GetDescription(topicPath).GetPathDescription();
+        const auto topic = Destination.GetDescription(DestinationTopic).GetPathDescription();
         UNIT_ASSERT_GT(topic.GetSelf().GetPathVersion(), before.GetSelf().GetPathVersion());
         UNIT_ASSERT(!topic.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom());
         CheckOffsets(2);
@@ -566,8 +606,8 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
         TLiveCdcMirror::ResumeBeforeParentAttachment();
     }
 
-    Y_UNIT_TEST(ResumeAttachedSwitchover) {
-        TLiveCdcMirror::ResumeAttachedSwitchover();
+    Y_UNIT_TEST(DeferredDoneDuringMirrorStart) {
+        TLiveCdcMirror::DeferredDoneDuringMirrorStart();
     }
 
     Y_UNIT_TEST(DeferredDoneDuringSetup) {
@@ -578,14 +618,19 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
         TLiveCdcMirror::DropRetriesUnavailableMirror();
     }
 
-    Y_UNIT_TEST_TWIN(DropAfterCdcCreationFailed, ForceDone) {
-        TLiveCdcMirror test(CdcReplicationFlags(ForceDone), 2);
-        test.DropAfterCdcCreationFailed(ForceDone);
+    Y_UNIT_TEST(SkipIncompatiblePartitions) {
+        TLiveCdcMirror test(CdcReplicationFlags(), 2);
+        test.SkipIncompatiblePartitions();
     }
 
-    Y_UNIT_TEST_TWIN(DropAfterSwitchoverWithMissingFeed, ForceDone) {
-        TLiveCdcMirror test{CdcReplicationFlags(ForceDone)};
-        test.SwitchoverWithoutDestinationStream(ForceDone);
+    Y_UNIT_TEST(DropAfterTableRemoval) {
+        TLiveCdcMirror test(CdcReplicationFlags());
+        test.DropAfterTableRemoval();
+    }
+
+    Y_UNIT_TEST(DropWithFrozenSource) {
+        TLiveCdcMirror test(CdcReplicationFlags());
+        test.DropWithFrozenSource();
     }
 
     Y_UNIT_TEST(InitialScanSkipsChangefeedsByDefault) {
@@ -597,12 +642,6 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
         TLiveCdcMirror test(CdcReplicationFlags(/* handoff */ true));
         test.InitialScanAndMirror(/* global */ false);
         test.ForceDonePreservesHistory();
-    }
-
-    Y_UNIT_TEST(ReverseSwitchoverPreservesCdcTopicAndOffsets) {
-        TLiveCdcMirror test(CdcReplicationFlags(true));
-        test.InitialScanAndMirror(false);
-        test.ReverseSwitchover();
     }
 
     Y_UNIT_TEST_TWIN(DropPreservesMirroredCdcHistoryAndConsumerOffsetInGlobal, PauseFirst) {

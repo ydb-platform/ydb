@@ -20,8 +20,11 @@ struct TLookupJoinTarget {
 double EstimateRowsPerKeyPrefix(const NYql::TKikimrTableMetadata& meta, size_t prefixLen, double rows, const TString& statsTable,
                                 const NYql::TTypeAnnotationContext* typeCtx);
 
+// lookupsPerLeftRow: the lookups one left row makes, one per point of the point prefix (a IN (3, 7) makes 2)
+// pointPrefixSelectivity: the share of the target's rows under its point prefix of pointPrefixLen columns, if estimated
 double EstimateLookupCostPerLeftRow(const NYql::TKikimrTableMetadata& target, const NYql::TKikimrTableMetadata& mainTableMeta,
-                                    bool covering, size_t lookupPrefixLen, double points, const NYql::TTypeAnnotationContext* typeCtx);
+                                    bool covering, size_t lookupPrefixLen, double lookupsPerLeftRow, const NYql::TTypeAnnotationContext* typeCtx,
+                                    size_t pointPrefixLen = 0, TMaybe<double> pointPrefixSelectivity = Nothing());
 
 // A lookup key goes to storage as a value of its key column, so a join key of another type is cast to the column type.
 // Only casts which keep equality are allowed: an integer to another integer and Utf8 to String. A value out of the range

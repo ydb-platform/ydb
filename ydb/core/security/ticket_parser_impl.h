@@ -2196,6 +2196,7 @@ protected:
         const TExternalAuthInfo& externalAuthInfo = record.ExternalAuthInfo;
         if (externalAuthInfo.Type == Config.GetLdapAuthenticationDomain()) {
             if (Config.HasLdapAuthentication()) {
+                ++record.ResponsesLeft;
                 Send(MakeLdapAuthProviderID(), new TEvLdapAuthProvider::TEvEnrichGroupsRequest(key, externalAuthInfo.Login));
                 return true;
             }

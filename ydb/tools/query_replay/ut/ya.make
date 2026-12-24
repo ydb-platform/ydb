@@ -12,6 +12,7 @@ TEST_SRCS(
     test_query_replay_compile.py
     test_query_replay_fallback.py
     test_query_replay_plans.py
+    test_query_replay_udf_load.py
 )
 
 DEPENDS(

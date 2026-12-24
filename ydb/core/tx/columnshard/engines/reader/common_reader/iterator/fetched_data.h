@@ -171,9 +171,9 @@ public:
         MutableTable().Clear();
     }
 
-    void AddFilter(const std::shared_ptr<NArrow::TColumnFilter>& filter) {
+    [[nodiscard]] TConclusionStatus AddFilter(const std::shared_ptr<NArrow::TColumnFilter>& filter) {
         if (!filter) {
-            return;
+            return TConclusionStatus::Success();
         }
         return MutableTable().AddFilter(*filter);
     }
@@ -182,12 +182,12 @@ public:
         return GetTable().ToGeneralContainer();
     }
 
-    void CutFilter(const ui32 recordsCount, const ui32 limit, const bool reverse) {
-        MutableTable().CutFilter(recordsCount, limit, reverse);
+    [[nodiscard]] TConclusionStatus CutFilter(const ui32 recordsCount, const ui32 limit, const bool reverse) {
+        return MutableTable().CutFilter(recordsCount, limit, reverse);
     }
 
-    void AddFilter(const NArrow::TColumnFilter& filter) {
-        MutableTable().AddFilter(filter);
+    [[nodiscard]] TConclusionStatus AddFilter(const NArrow::TColumnFilter& filter) {
+        return MutableTable().AddFilter(filter);
     }
 
     void MarkDictionaryOnlyFetch(const ui32 columnId) {

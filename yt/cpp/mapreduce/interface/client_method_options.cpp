@@ -1,8 +1,11 @@
 #include "client_method_options.h"
 
+#include "config.h"
 #include "tvm.h"
 
 namespace NYT {
+
+////////////////////////////////////////////////////////////////////////////////
 
 template <typename T>
 static void MergeMaybe(TMaybe<T>& origin, const TMaybe<T>& patch)
@@ -25,10 +28,27 @@ void TFormatHints::Merge(const TFormatHints& patch)
     MergeMaybe(ComplexTypeMode_, patch.ComplexTypeMode_);
 }
 
+////////////////////////////////////////////////////////////////////////////////
+
+TCreateClientOptions::TCreateClientOptions() noexcept = default;
+TCreateClientOptions::TCreateClientOptions(const TCreateClientOptions&) = default;
+TCreateClientOptions::TCreateClientOptions(TCreateClientOptions&&) noexcept = default;
+TCreateClientOptions& TCreateClientOptions::operator=(const TCreateClientOptions&) = default;
+TCreateClientOptions& TCreateClientOptions::operator=(TCreateClientOptions&&) noexcept = default;
+TCreateClientOptions::~TCreateClientOptions() = default;
+
+TCreateClientOptions& TCreateClientOptions::Config(const TConfigPtr& value)
+{
+    Config_ = value;
+    return *this;
+}
+
 TCreateClientOptions& TCreateClientOptions::ServiceTicketAuth(const NAuth::IServiceTicketAuthPtrWrapper& wrapper)
 {
     ServiceTicketAuth_ = std::make_shared<NAuth::IServiceTicketAuthPtrWrapper>(wrapper);
     return *this;
 }
+
+////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT

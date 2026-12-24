@@ -1,0 +1,5 @@
+SELECT
+    DynamicVariant(payload, selector, Variant<a: Int64, b: Int64>) AS value
+FROM
+    Input
+;

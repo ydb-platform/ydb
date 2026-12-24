@@ -38,6 +38,16 @@ def metric(text, name, **labels):
     return values[0]
 
 
+class MutationAssertionTest(unittest.TestCase):
+    def test_rejects_duplicate_pile_update(self):
+        event = {
+            "method": BRIDGE_UPDATE,
+            "summary": "updates=[b=PRIMARY, b=DISCONNECTED] quorum=[] expected_generation=42",
+        }
+        with self.assertRaisesRegex(AssertionError, "duplicate pile update"):
+            assert_mutation(event, 42, {"b": "DISCONNECTED"})
+
+
 class ExecutableCase(unittest.IsolatedAsyncioTestCase):
     async def make(self, start=True, **options):
         output_root = yatest.common.output_ram_drive_path() or yatest.common.output_path()
@@ -83,6 +93,7 @@ class ExecutableTest(ExecutableCase):
             status, _, headers = await asyncio.to_thread(http_request, e.controller.url + "/?mode=auto", method)
             self.assertEqual(status, 200)
             self.assertEqual(headers.get("Cache-Control"), "no-store")
+            self.assertEqual(headers.get("cache-control"), "no-store")
             observed = await e.controller.state()
             self.assertEqual((observed["mode"], observed["mode_revision"]), ("observe", mode_revision))
         status, exported, headers = await asyncio.to_thread(
@@ -137,9 +148,14 @@ class ExecutableTest(ExecutableCase):
         state = await e.healthy()
         body = {"mode": "manual", "expected_boot_id": state["controller_boot_id"],
                 "expected_mode_revision": state["mode_revision"], "request_id": uuid.uuid4().hex}
+        # Let both requests finish before an error can trigger environment cleanup.
         results = await asyncio.gather(
             e.controller.raw_post("/api/mode", body),
-            e.controller.raw_post("/api/mode", dict(body, request_id=uuid.uuid4().hex)))
+            e.controller.raw_post("/api/mode", dict(body, request_id=uuid.uuid4().hex)),
+            return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
         self.assertEqual(sorted(status for status, _, _ in results), [200, 409])
         await e.controller.stop()
         await e.controller.start()
@@ -233,7 +249,15 @@ class ExecutableTest(ExecutableCase):
         await e.control("a", "/failpoints", all=True, method=BRIDGE_UPDATE,
                         stage="after_commit", action="unavailable", once=True)
         await e.blame("b")
-        await e.mutation(generation, {"b": "DISCONNECTED"})
+        mutations = await e.mutation(generation, {"b": "DISCONNECTED"})
+        await wait(lambda: any(
+            event["kind"] == "failpoint.hit"
+            and event["rpc_id"] == mutations[0]["rpc_id"]
+            and event["method"] == BRIDGE_UPDATE
+            and event["stage"] == "after_commit"
+            and event["action"] == "unavailable"
+            for event in e.events()
+        ), "lost UpdateClusterState reply after commit")
         state = await e.controller.until(
             lambda state: state["pending_mutation"] is None
             and state["view"] and int(state["view"]["generation"]) > generation, "pending cleared at G+1")
@@ -307,10 +331,12 @@ class ExecutableTest(ExecutableCase):
         await e.cluster.kill("b")
         await e.control("a", "/followups", release=["suspend"])
         await e.controller.start()
-        state = await e.controller.until(lambda state: state["decision"]["blocker"] == "SUSPENDED_PILE_LOST",
-                                         "suspended maintenance dead end")
+        await e.controller.until(lambda state: state["decision"]["blocker"] == "SUSPENDED_PILE_LOST",
+                                 "suspended maintenance dead end")
         before = e.mutations()
         await e.controller.set_mode("auto")
+        state = await e.controller.until(lambda state: state["mode"] == "auto", "snapshot in Auto")
+        self.assertEqual(state["decision"]["blocker"], "SUSPENDED_PILE_LOST")
         self.assertEqual(state["view"]["piles"], [
             {"name": "a", "state": "PRIMARY"}, {"name": "b", "state": "SUSPENDED"}])
         await e.quiet(4)
@@ -468,22 +494,40 @@ class ExecutableTest(ExecutableCase):
         self.assertEqual(e.mutations(), [])
 
     async def test_e17_black_holed_pile_with_slow_selfcheck(self):
-        # SelfCheck answers 5 s after the call (operation timeout 6 s, client deadline 8 s, round 1 s,
-        # TTL 10 s), so the slot is busy at four of every five round boundaries and the deferred start
-        # keeps the sends 5 s apart. Every connectivity report says binding while b lacks its static quorum.
-        e = await self.make(timing={"selfcheck_operation_timeout_seconds": 6, "evidence_ttl_seconds": 10})
+        # A 5 s reply holds the SelfCheck slot across several 1 s rounds. Evidence ages from the
+        # request start, so allow for two replies plus scheduling overhead.
+        e = await self.make(mode="observe",
+                            timing={"selfcheck_operation_timeout_seconds": 6, "evidence_ttl_seconds": 15})
         await e.all_control("/control", op="delay", all=True, seconds=5, methods=["SelfCheck"])
         await e.all_control("/control", op="binding_flap", all=True, on=True, duty=1.0)
-        await e.controller.until(lambda state: state["piles"] and all(
-            pile["verdict"] == "HEALTHY" for pile in state["piles"]), "warm-up with slow SelfCheck", timeout=60)
+        warmup_started_ns = time.monotonic_ns()
+
+        async def healthy_with_fresh_selfcheck():
+            request_started_ns = time.monotonic_ns()
+            state = await e.controller.state()
+            # The server measures age after the request starts and truncates it
+            # to milliseconds. Use the request start and round the age up.
+            elapsed_ns = request_started_ns - warmup_started_ns
+            return state and state["piles"] and all(
+                pile["verdict"] == "HEALTHY"
+                and (age_ms := pile["evidence"]["age_ms"]) is not None
+                and not pile["evidence"]["expired"]
+                and (age_ms + 1) * 1_000_000 < elapsed_ns
+                for pile in state["piles"]
+            )
+
+        await wait(healthy_with_fresh_selfcheck, "warm-up with slow SelfCheck", timeout=60)
         generation = await e.generation()
         await e.control("b", "/control", op="down", all=True)
         # The settled reports sent before b went down stay current until their TTL.
         await e.controller.until(
             lambda state: piles(state).get("b", {}).get("verdict") == "FAILED"
             and piles(state)["a"]["connectivity"]
-            and all(item["binding_in_progress"] for item in piles(state)["a"]["connectivity"]),
-            "b failed with only binding reports")
+            and all(item["binding_in_progress"] for item in piles(state)["a"]["connectivity"])
+            and state["decision"]["kind"] == "READY",
+            "b failed with only binding reports and failover ready")
+        self.assertEqual(e.mutations(), [])
+        await e.controller.set_mode("auto")
         events = await e.mutation(generation, {"b": "DISCONNECTED"})
         self.assertEqual(events[0]["pile"], "a")
         await e.controller.until(lambda state: state["pending_mutation"] is None and state["last_mutation"]

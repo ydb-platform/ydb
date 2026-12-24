@@ -24,15 +24,7 @@ public:
 
 private:
     TString Filename;
-    TString ClusterYamlPath;
-    TString StorageYamlPath;
-    bool EnableDedicatedStorageSection = false;
-    bool DisableDedicatedStorageSection = false;
-
-    std::optional<TString> ClusterYaml;
-    std::optional<TString> StorageYaml;
-    std::optional<bool> SwitchDedicatedStorageSection;
-    bool DedicatedConfigMode = false;
+    TString ClusterYaml;
 };
 
 class TCommandStorageConfigFetch : public TYdbCommand {
@@ -41,9 +33,5 @@ public:
     void Config(TConfig&) override;
     void Parse(TConfig&) override;
     int Run(TConfig& config) override;
-
-public:
-    bool DedicatedStorageSection = false;
-    bool DedicatedClusterSection = false;
 };
 }

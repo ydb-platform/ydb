@@ -189,6 +189,7 @@ private:
 
     void SendDml(const TString& query, TMaybe<TString> fromAccount = {}) {
         auto req = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+        req->Record.MutableRequest()->SetIsInternalCall(true);
         req->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         req->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
         req->Record.MutableRequest()->SetKeepSession(false);

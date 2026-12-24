@@ -1,5 +1,6 @@
 #include "sourceid.h"
 
+#include <util/generic/algorithm.h>
 #include <util/generic/size_literals.h>
 #include <ydb/library/actors/core/log.h>
 
@@ -178,13 +179,15 @@ TSourceIdInfo TSourceIdInfo::Updated(ui64 seqNo, ui64 offset, TInstant writeTs, 
 TSourceIdInfo TSourceIdInfo::Updated(ui64 seqNo, ui64 offset, TInstant writeTs, TSchemaChangeInfo&& schemaChange, TMaybe<i16> producerEpoch) const {
     auto copy = Updated(seqNo, offset, writeTs, producerEpoch);
     copy.LastSchemaChange = std::move(schemaChange);
+    copy.LastSchemaChangeSeqNo = seqNo;
 
     return copy;
 }
 
-TSourceIdInfo TSourceIdInfo::Updated(TSchemaChangeInfo&& schemaChange) const {
+TSourceIdInfo TSourceIdInfo::Updated(TSchemaChangeInfo&& schemaChange, ui64 schemaChangeSeqNo) const {
     auto copy = *this;
     copy.LastSchemaChange = std::move(schemaChange);
+    copy.LastSchemaChangeSeqNo = schemaChangeSeqNo;
 
     return copy;
 }
@@ -247,6 +250,7 @@ TSourceIdInfo TSourceIdInfo::Parse(const NKikimrPQ::TMessageGroupInfo& proto) {
     }
     if (proto.HasLastSchemaChange()) {
         result.LastSchemaChange = TSchemaChangeInfo::Parse(proto.GetLastSchemaChange());
+        result.LastSchemaChangeSeqNo = proto.GetLastSchemaChangeSeqNo();
     }
 
     return result;
@@ -273,6 +277,7 @@ void TSourceIdInfo::Serialize(NKikimrPQ::TMessageGroupInfo& proto) const {
     }
     if (LastSchemaChange) {
         LastSchemaChange->Serialize(*proto.MutableLastSchemaChange());
+        proto.SetLastSchemaChangeSeqNo(LastSchemaChangeSeqNo);
     }
 }
 
@@ -525,6 +530,31 @@ TRowVersion TSourceIdStorage::GetCommittedSchemaChangeVersion() const {
     return SourceIdsBySchemaChange.begin()->first;
 }
 
+void TSourceIdStorage::AdvanceSeqNoToReleasedSchemaChanges(const TRowVersion& released) {
+    const auto isSchemaChangeSeqNoUnknown = [this](const TString& sourceId) {
+        auto jt = InMemorySourceIds.find(sourceId);
+        return jt != InMemorySourceIds.end() && jt->second.LastSchemaChangeSeqNo == 0;
+    };
+
+    for (auto it = SourceIdsBySchemaChange.begin(); it != SourceIdsBySchemaChange.end() && it->first <= released; ++it) {
+        if (AnyOf(it->second, isSchemaChangeSeqNoUnknown)) {
+            continue;
+        }
+
+        for (const auto& sourceId : it->second) {
+            auto jt = InMemorySourceIds.find(sourceId);
+            if (jt == InMemorySourceIds.end()) {
+                continue;
+            }
+
+            auto& info = jt->second;
+            if (info.LastSchemaChange && info.LastSchemaChange->Version <= released) {
+                info.SeqNo = Max(info.SeqNo, info.LastSchemaChangeSeqNo);
+            }
+        }
+    }
+}
+
 /// TSourceIdWriter
 TSourceIdWriter::TSourceIdWriter(ESourceIdFormat format)
     : Format(format)
@@ -737,8 +767,13 @@ TMaybe<TSchemaChangeInfo> TSchemaChangeEmitter::CanEmit() const {
 
     if (!NewSourceIdsWithSchemaChange.empty()) {
         // got quorum, mixed state
-        if (Storage.SourceIdsBySchemaChange.begin()->first < SourceIdsBySchemaChange.begin()->first) {
-            return GetFromStorage(Storage.SourceIdsBySchemaChange.begin());
+        auto it = Storage.SourceIdsBySchemaChange.begin();
+        while (it != Storage.SourceIdsBySchemaChange.end() && IsAdvancedInBatch(it)) {
+            ++it;
+        }
+
+        if (it != Storage.SourceIdsBySchemaChange.end() && it->first < SourceIdsBySchemaChange.begin()->first) {
+            return GetFromStorage(it);
         } else {
             return GetFromDiff(SourceIdsBySchemaChange.begin());
         }
@@ -797,6 +832,17 @@ TMaybe<TSchemaChangeInfo> TSchemaChangeEmitter::GetFromDiff(TSourceIdsBySchemaCh
 
     YDB_LOG_ENSURE(SchemaChanges.contains(someSourceId));
     return SchemaChanges.at(someSourceId);
+}
+
+bool TSchemaChangeEmitter::IsAdvancedInBatch(TSourceIdsBySchemaChange::const_iterator it) const {
+    const auto& [version, sourceIds] = *it;
+    for (const auto& sourceId : sourceIds) {
+        if (!SchemaChanges.contains(sourceId) || SchemaChanges.at(sourceId).Version <= version) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 }

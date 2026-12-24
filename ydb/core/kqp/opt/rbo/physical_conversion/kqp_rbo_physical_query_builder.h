@@ -23,6 +23,9 @@ public:
 
 private:
     TVector<NYql::TExprNode::TPtr> BuildPhysicalStageGraph(int rootIdx);
+    TVector<NYql::TExprNode::TPtr> OptimizePhysicalStages(TVector<NYql::TExprNode::TPtr>&& physicalStages);
+    TVector<NYql::TExprNode::TPtr> MaterializeRows(int rootIdx, const TStage& stage, const NYql::TExprNode::TPtr& producer);
+    NYql::TExprNode::TPtr BindMaterializedResult(int rootIdx, NYql::TExprNode::TPtr result, std::optional<TStageOutput> output = std::nullopt);
     TVector<NYql::TExprNode::TPtr> LowerPhysicalStageCompatibility(TVector<NYql::TExprNode::TPtr>&& physicalStages);
     TVector<NYql::TExprNode::TPtr> PeepHoleOptimizePhysicalStages(TVector<NYql::TExprNode::TPtr>&& physicalStages);
     TVector<NYql::TExprNode::TPtr> PreparePhysicalStages(TVector<NYql::TExprNode::TPtr>&& physicalStages, bool enableWideChannels);
@@ -44,11 +47,25 @@ private:
     NYql::TExprNode::TPtr TypeAnnotateProgram(NYql::TExprNode::TPtr input, const TVector<const NYql::TTypeAnnotationNode*>& argsType);
     void TypeAnnotate(NYql::TExprNode::TPtr& input);
     NYql::TKqpPhyQuerySettings GetPhysicalQuerySettings() const;
-    NYql::TKqpPhyTxSettings GetPhysicalTxSettings(size_t rootIdx) const;
+    NYql::TKqpPhyTxSettings GetPhysicalTxSettings(bool withEffects, const TVector<NYql::TExprNode::TPtr>& stages) const;
     NYql::TExprNode::TPtr GetFinalStage(const NYql::TExprNode::TPtr& stage) const;
+    NYql::TExprNode::TPtr GatherStage(const NYql::TExprNode::TPtr& stage, ui32 outputIndex, const TString& guid = {}) const;
     bool NeedFinalNarrowing(int rootIdx);
     NYql::TExprNode::TPtr BuildFinalNarrowStage(int rootIdx, const NYql::TExprNode::TPtr& stage) const;
     TVector<NYql::NNodes::TKqpParamBinding> CollectParamBindings(int rootIdx, const NYql::TExprNode::TPtr& rootStage);
+
+    struct TMaterializedResult {
+        int RootIdx;
+        NYql::TExprNode::TPtr Parameter;
+        NYql::TExprNode::TPtr Result;
+        std::optional<TStageOutput> Output;
+    };
+    using TMaterializationBatch = TVector<TMaterializedResult>;
+    TVector<NYql::NNodes::TKqpParamBinding> AppendMaterializationTx(const TMaterializationBatch& batch,
+        TVector<NYql::NNodes::TKqpParamBinding> inputs, TVector<NYql::TExprNode::TPtr>& transactions);
+    TVector<NYql::NNodes::TKqpParamBinding> BuildMaterializationTransactions(size_t begin, size_t end,
+        TVector<NYql::TExprNode::TPtr>& transactions);
+    NYql::TExprNode::TPtr MaterializeReadLimit(int rootIdx, const NYql::NNodes::TCoNameValueTupleList& settings);
     // Computes `node` in a separate transaction and returns the parameter holding its result:
     // read ranges are bound as a tuple, a scalar as a plain value.
     NYql::TExprNode::TPtr BuildMaterialize(int rootIdx, NYql::TExprNode::TPtr node, bool asTuple = true);
@@ -63,8 +80,8 @@ private:
     TVector<THashMap<ui32, NYql::TPositionHandle>> StagePos;
     TVector<TPhysicalNames> Names;
     ui32 UniqueParamsId{0};
-    // Param and PhysicalTx
-    TVector<TVector<std::pair<NYql::TExprNode::TPtr, NYql::TExprNode::TPtr>>> Materialize;
+    TVector<TMaterializationBatch> Materialize;
+    THashSet<TString> ReadInputNames;
     TRBOContext& RBOCtx;
     static constexpr TStringBuf ParamBindingName = "%kqp_physical_tx_param_binding_";
 };

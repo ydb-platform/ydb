@@ -74,7 +74,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
 
         void CheckStatus() {
             Env->Runtime->WrapInActorContext(Edge, [&] {
-                SendToBSProxy(Edge, GroupId, new TEvBlobStorage::TEvStatus(TInstant::Max()));
+                SendToBSProxy(Edge, GroupId, NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max()));
             });
             auto res = Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvStatusResult>(Edge, false, TInstant::Max());
         }
@@ -97,7 +97,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
 
     template <class TDelayedRequest, class TResultRequest>
     void TestImpl(const TBlobStorageGroupType& erasure, TDuration delay, TDuration timeout, TSendRequest sendCallback,
-            ui32 requestsSent = 1) {
+            ui32 requestsSent = 1, void (*checkResponse)(const TDelayedRequest&) = nullptr) {
         Y_ABORT_UNLESS(timeout < delay);
 
         TestCtx ctx(erasure, delay);
@@ -105,10 +105,15 @@ Y_UNIT_TEST_SUITE(Deadlines) {
 
         TInstant now = TAppData::TimeProvider->Now();
 
+        bool checkedResponse = false;
         ctx.VDiskDelayEmulator->LogUnwrap = true;
         ctx.VDiskDelayEmulator->AddHandler(TDelayedRequest::EventType, [&](std::unique_ptr<IEventHandle>& ev) {
             ui32 nodeId = ev->Sender.NodeId();
             if (nodeId < ctx.NodeCount) {
+                if (checkResponse) {
+                    checkResponse(*ev->Get<TDelayedRequest>());
+                    checkedResponse = true;
+                }
                 ctx.VDiskDelayEmulator->DelayMsg(ev);
                 return false;
             }
@@ -131,6 +136,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
             UNIT_ASSERT_C(res, "Recieved responses# " << i);
             UNIT_ASSERT(res->Get()->Status == NKikimrProto::DEADLINE);
         }
+        UNIT_ASSERT_C(!checkResponse || checkedResponse, "No VDisk response intercepted");
     }
 
     template <class TVResult>
@@ -145,7 +151,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
                 TString data = MakeData(10);
                 TLogoBlobID blobId(1, 1, 1, 1, data.size(), 123 + i);
                 ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                        SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvPut(blobId, data, now + timeout,
+                        SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, data, now + timeout,
                                 NKikimrBlobStorage::TabletLog));
                 });
             }
@@ -163,7 +169,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
             TString data = MakeData(1000);
             TLogoBlobID blobId(1, 1, 1, 1, data.size(), 123);
             ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvPut(blobId, data, now + timeout,
+                SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, data, now + timeout,
                         NKikimrBlobStorage::TabletLog));
             });
             auto putRes = ctx.Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(ctx.Edge, false, TInstant::Max());
@@ -171,7 +177,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
             UNIT_ASSERT_VALUES_EQUAL(putRes->Get()->Status, NKikimrProto::OK);
 
             ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvGet(blobId, 0, data.size(), now + timeout,
+                SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(blobId, 0, data.size(), now + timeout,
                     NKikimrBlobStorage::FastRead, restoreGet, indexOnly));
             });
         };
@@ -186,7 +192,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
         auto send = [&](TestCtx& ctx) {
             TInstant now = TAppData::TimeProvider->Now();
             ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvBlock(1, 2, now + timeout));
+                SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvBlock>(1, 2, now + timeout));
             });
         };
 
@@ -201,7 +207,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
             TString data = MakeData(1000);
             TLogoBlobID oldId(1, 1, 1, 1, data.size(), 123);
             ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvPut(oldId, data, TInstant::Max(),
+                SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(oldId, data, TInstant::Max(),
                         NKikimrBlobStorage::TabletLog));
             });
             auto putRes = ctx.Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(ctx.Edge, false, TInstant::Max());
@@ -216,12 +222,18 @@ Y_UNIT_TEST_SUITE(Deadlines) {
             diffs[0].Set(TString(data.size(), 'x'), 0);
             TInstant now = TAppData::TimeProvider->Now();
             ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvPatch(ctx.GroupId, oldId, newId, blobIdMask,
+                SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvPatch>(ctx.GroupId, oldId, newId, blobIdMask,
                         std::move(diffs), 1, now + timeout));
             });
         };
 
-        TestImpl<TEvBlobStorage::TEvVMovedPatchResult, TEvBlobStorage::TEvPatchResult>(erasure, delay, timeout, send);
+        TestImpl<TEvBlobStorage::TEvVMovedPatchResult, TEvBlobStorage::TEvPatchResult>(erasure, delay, timeout, send, 1,
+                [](const TEvBlobStorage::TEvVMovedPatchResult& result) {
+                    const NKikimrBlobStorage::TTimestamps& timestamps = result.Record.GetTimestamps();
+                    UNIT_ASSERT(timestamps.HasReceivedByVDiskUs());
+                    UNIT_ASSERT(timestamps.HasSentByVDiskUs());
+                    UNIT_ASSERT(timestamps.GetSentByVDiskUs() >= timestamps.GetReceivedByVDiskUs());
+                });
     }
 
     void TestDiscoverImpl(const TBlobStorageGroupType& erasure, bool readBody) {
@@ -233,7 +245,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
             ui64 tabletId = 100;
             TLogoBlobID blobId(tabletId, 2, 1, 1, data.size(), 123);
             ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvPut(blobId, data, TInstant::Max(),
+                SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max(),
                         NKikimrBlobStorage::TabletLog));
             });
             auto putRes = ctx.Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(ctx.Edge, false, TInstant::Max());
@@ -242,7 +254,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
 
             TInstant now = TAppData::TimeProvider->Now();
             ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvDiscover(tabletId, 1, readBody, true,
+                SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(tabletId, 1, readBody, true,
                         now + timeout, 1, true));
             });
         };
@@ -260,7 +272,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
                 TString data = MakeData(1000);
                 TLogoBlobID blobId(tabletId, 1, 1, 1, data.size(), cookie);
                 ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                    SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvPut(blobId, data, TInstant::Max(),
+                    SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max(),
                             NKikimrBlobStorage::TabletLog));
                 });
                 auto putRes = ctx.Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(ctx.Edge, false, TInstant::Max());
@@ -272,7 +284,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
             TLogoBlobID from(tabletId, 1, 1, 1, 1, 1);
             TLogoBlobID to(tabletId, 1, 1, 1, 9999, 9999);
             ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvRange(tabletId, from, to, restore, now + timeout,
+                SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvRange>(tabletId, from, to, restore, now + timeout,
                         indexOnly));
             });
         };
@@ -298,7 +310,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
                     keep->push_back(blobId);
                 }
                 ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                    SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvPut(blobId, data, TInstant::Max(),
+                    SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max(),
                             NKikimrBlobStorage::TabletLog));
                 });
                 auto putRes = ctx.Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(ctx.Edge, false, TInstant::Max());
@@ -308,7 +320,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
 
             TInstant now = TAppData::TimeProvider->Now();
             ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvCollectGarbage(tabletId, generation, 1, channel,
+                SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(tabletId, generation, 1, channel,
                         true, generation, steps / 2, keep.release(), nullptr, now + timeout, multicollect,
                         TWriteSource::Unknown, hard));
             });
@@ -324,7 +336,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
         auto send = [&](TestCtx& ctx) {
             TInstant now = TAppData::TimeProvider->Now();
             ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvStatus(now + timeout));
+                SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvStatus>(now + timeout));
             });
         };
 
@@ -504,7 +516,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
             TString data = MakeData(10);
             TLogoBlobID blobId(tabletId, 1, 1, 1, data.size(), ++ctr);
             ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                    SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvPut(blobId, data, TInstant::Max(),
+                    SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max(),
                             NKikimrBlobStorage::TabletLog));
             });
         };

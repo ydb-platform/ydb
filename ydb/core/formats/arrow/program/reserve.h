@@ -1,6 +1,7 @@
 #pragma once
 #include "abstract.h"
 #include "original.h"
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 
@@ -10,7 +11,6 @@ private:
 
     THashMap<ui32, IDataSource::TDataAddress> DataAddresses;
     THashMap<ui32, IDataSource::TFetchIndexContext> IndexContext;
-    THashMap<ui32, IDataSource::TFetchHeaderContext> HeaderContext;
     std::shared_ptr<IMemoryCalculationPolicy> Policy;
 
     virtual NJson::TJsonValue DoDebugJson() const override {
@@ -27,17 +27,11 @@ private:
                 indexesArr.AppendValue(i.second.DebugJson());
             }
         }
-        if (HeaderContext.size()) {
-            auto& headersArr = result.InsertValue("headers", NJson::JSON_ARRAY);
-            for (auto&& i : HeaderContext) {
-                headersArr.AppendValue(i.second.DebugJson());
-            }
-        }
         return result;
     }
 
     virtual TConclusion<TExecutionResult> DoExecute(const TProcessorContext& context, const TExecutionNodeContext& /*nodeContext*/) const override {
-        return context.GetDataSource().StartReserveMemory(context, DataAddresses, IndexContext, HeaderContext, Policy);
+        return context.GetDataSource().StartReserveMemory(context, DataAddresses, IndexContext, Policy);
     }
 
     virtual bool IsAggregation() const override {
@@ -53,10 +47,9 @@ public:
         : TBase({}, {}, EProcessorType::ReserveMemory)
         , DataAddresses(original.GetDataAddresses())
         , IndexContext(original.GetIndexContext())
-        , HeaderContext(original.GetHeaderContext())
         , Policy(policy)
     {
-        YDB_LOG_VERIFY(policy);
+        YDB_LOG_VERIFY_OR_THROW(policy);
     }
 };
 

@@ -1,0 +1,8 @@
+$padding = EvaluateExpr(Unwrap(ListConcat(ListReplicate('a', 128u))));
+
+SELECT
+    Just(Substring('V' || CAST(index AS String) || $padding, 0, 128)) AS value,
+    Substring('F' || CAST(index AS String) || $padding, 0, 128) AS fallback
+FROM
+    Input
+;

@@ -1,4 +1,5 @@
 #include "dst_alterer.h"
+#include "dst_scheme_tx_actor.h"
 #include "logging.h"
 #include "private_events.h"
 #include "schema_sync.h"
@@ -17,7 +18,6 @@
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
-#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 
@@ -27,37 +27,21 @@ namespace NKikimr::NReplication::NController {
 
 using namespace NSchemeShard;
 
-enum class ECdcOperation { None, CompleteSetup, Detach };
+enum class ECdcOperation {
+    None,
+    CompleteSetup,
+    Detach,
+};
 
 struct TCdcDetachStream {
     TPathId PathId;
     bool Activate;
 };
 
-class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
-    void AllocateTxId() {
-        TxId = 0;
-        WaitingForCompletion = false;
-        Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
-        Become(&TThis::StateAllocateTxId);
-    }
+class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
+    friend class TDstSchemeTxActor<TDstAlterer>;
 
-    STATEFN(StateAllocateTxId) {
-        YDB_LOG_CREATE_CONTEXT(LogPrefix,
-            {"actorState","StateAllocateTxId"});
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvTxUserProxy::TEvAllocateTxIdResult, Handle);
-        default:
-            return StateBase(ev);
-        }
-    }
-
-    void Handle(TEvTxUserProxy::TEvAllocateTxIdResult::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-
-        TxId = ev->Get()->TxId;
-        PipeCache = ev->Get()->Services.LeaderPipeCache;
+    void OnTxIdAllocated() {
         if (CdcOperation != ECdcOperation::None) {
             DescribeCdcTable();
         } else if (IsTopicTarget(Kind)) {
@@ -116,23 +100,21 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             return Error(NKikimrScheme::StatusPreconditionFailed, "CDC handoff identities or states changed");
         }
 
+        if (EqualToOneOf(replication.GetImportState(), TConfig::WAITING_IMPORT, TConfig::IMPORTING)) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, "CDC parent import is not complete");
+        }
+
         if (CdcOperation == ECdcOperation::CompleteSetup) {
             if (detached) {
                 return Error(NKikimrScheme::StatusPreconditionFailed, "CDC setup parent is no longer a replica");
             }
-            if (EqualToOneOf(replication.GetImportState(),
-                    NKikimrSchemeOp::TTableReplicationConfig::IMPORT_STATE_NONE,
-                    NKikimrSchemeOp::TTableReplicationConfig::IMPORTED)) {
-                return Success();
-            }
-            if (replication.GetImportState() != NKikimrSchemeOp::TTableReplicationConfig::IMPORTING) {
-                return Error(NKikimrScheme::StatusPreconditionFailed, "CDC setup parent state changed");
-            }
-        } else if (detached) {
+            return Success();
+        }
+        if (detached) {
             return Success();
         }
 
-        AlterCdcTable(replication, self.GetPathVersion());
+        AlterTable(self.GetPathVersion());
     }
 
     bool CheckCdcStreams(const NKikimrSchemeOp::TTableDescription& table, bool detached) const {
@@ -152,27 +134,21 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         return true;
     }
 
-    void AlterCdcTable(const NKikimrSchemeOp::TTableReplicationConfig& replication, ui64 pathVersion) {
+    void AlterTable(ui64 pathVersion = 0) {
         NKikimrSchemeOp::TModifyScheme tx;
         tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
         auto& alter = *tx.MutableAlterTable();
         DstPathId.ToProto(alter.MutablePathId());
 
-        ClearingCdcSetup = replication.GetImportState() == NKikimrSchemeOp::TTableReplicationConfig::IMPORTING;
-        if (ClearingCdcSetup) {
-            auto& config = *alter.MutableReplicationConfig();
-            config = replication;
-            config.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::IMPORT_STATE_NONE);
-        } else {
-            for (const auto& stream : CdcStreams) {
-                if (stream.Activate) {
-                    stream.PathId.ToProto(alter.AddActivateCdcStreams());
-                }
+        for (const auto& stream : CdcStreams) {
+            if (stream.Activate) {
+                stream.PathId.ToProto(alter.AddActivateCdcStreams());
             }
-            // Older SchemeShards must see an empty ALTER if activation is required.
-            if (!alter.ActivateCdcStreamsSize()) {
-                alter.MutableReplicationConfig()->SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
-            }
+        }
+
+        // Older SchemeShards must see an empty ALTER if activation is required.
+        if (!alter.ActivateCdcStreamsSize()) {
+            alter.MutableReplicationConfig()->SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
         }
 
         if (pathVersion) {
@@ -180,6 +156,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             condition.SetPathId(DstPathId.LocalPathId);
             condition.SetPathVersion(pathVersion);
         }
+
         SendAlter(tx);
     }
 
@@ -203,7 +180,8 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
     }
 
     bool IsStoppingCdc() const {
-        return Kind == TReplication::ETargetKind::CdcTopic && DesiredState == TReplication::EState::Done;
+        return Kind == TReplication::ETargetKind::CdcTopic
+            && EqualToOneOf(DesiredState, TReplication::EState::Done, TReplication::EState::Removing);
     }
 
     void HandleTopic(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
@@ -223,21 +201,20 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             return Error(NKikimrScheme::StatusSchemeError, "Destination is not a topic");
         }
 
+        const auto& self = desc.GetSelf();
+        const auto& config = desc.GetPersQueueGroup().GetPQTabletConfig();
+        const auto& owner = config.GetReplicationSourceConsumer();
         if (IsStoppingCdc()) {
-            const auto& self = desc.GetSelf();
-            const auto& config = desc.GetPersQueueGroup().GetPQTabletConfig();
-            if (TPathId(self.GetSchemeshardId(), self.GetPathId()) != DstPathId
-                || config.GetReplicationSourceConsumer().empty())
-            {
+            const TPathId topicId(self.GetSchemeshardId(), self.GetPathId());
+            if (topicId != DstPathId || owner.empty()) {
                 return Error(NKikimrScheme::StatusPreconditionFailed, "Managed CDC topic identity changed");
             }
+
             if (!self.GetCreateFinished() || self.GetPathState() != NKikimrSchemeOp::EPathStateNoChanges) {
                 return Retry();
             }
         }
 
-        const auto& config = desc.GetPersQueueGroup().GetPQTabletConfig();
-        const auto& owner = config.GetReplicationSourceConsumer();
         const auto& consumer = TopicMirror.Config->GetConsumer();
         const bool owned = !consumer.empty() && owner == consumer;
         const bool detached = Switchover && !config.GetPartitionConfig().HasMirrorFrom();
@@ -270,7 +247,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup);
 
         auto& alter = *tx.MutableAlterPersQueueGroup();
-        alter.SetName(desc.GetSelf().GetName());
+        alter.SetName(self.GetName());
         alter.SetPathId(DstPathId.LocalPathId);
         auto& updated = *alter.MutablePQTabletConfig();
         updated.CopyFrom(config);
@@ -282,14 +259,13 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
 
         auto& partition = *updated.MutablePartitionConfig();
         if (startMirror) {
-            if (Kind == TReplication::ETargetKind::Topic) {
-                updated.SetReplicationSourceConsumer(consumer);
-            }
             auto& mirror = *partition.MutableMirrorFrom();
             mirror.CopyFrom(*TopicMirror.Config);
             if (Kind == TReplication::ETargetKind::CdcTopic) {
                 mirror.SetMirrorProducerId(false);
             } else {
+                updated.SetReplicationSourceConsumer(consumer);
+
                 ui32 rootPartitions = 0;
                 for (const auto& p : desc.GetPersQueueGroup().GetPartitions()) {
                     if (p.ParentPartitionIdsSize() == 0) {
@@ -333,7 +309,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
                 // Later cleanup of this replication must not detach the restored mirror.
                 updated.ClearReplicationSourceConsumer();
             }
-            if (DesiredState == TReplication::EState::Removing) {
+            if (Kind == TReplication::ETargetKind::Topic && DesiredState == TReplication::EState::Removing) {
                 updated.ClearReplicationSourceConsumer();
             }
         }
@@ -341,58 +317,25 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         // Advance the path version even on an already stopped topic to fence a delayed mirror start.
         auto& condition = *tx.AddApplyIf();
         condition.SetPathId(DstPathId.LocalPathId);
-        condition.SetPathVersion(desc.GetSelf().GetPathVersion());
+        condition.SetPathVersion(self.GetPathVersion());
 
         IncreasingPartitionCount = alter.HasTotalGroupCount();
         SendAlter(tx);
     }
 
-    void AlterTable() {
-        NKikimrSchemeOp::TModifyScheme tx;
-        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
-        auto& alter = *tx.MutableAlterTable();
-        DstPathId.ToProto(alter.MutablePathId());
-        alter.MutableReplicationConfig()->SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
-        SendAlter(tx);
-    }
-
     void SendAlter(NKikimrSchemeOp::TModifyScheme& tx) {
-        auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, SchemeShardId);
         tx.SetInternal(true);
         if (ReplicationPathId) {
             ReplicationPathId.ToProto(tx.MutableExpectedReplicationOwnerPathId());
         }
 
-        ev->Record.AddTransaction()->Swap(&tx);
-        Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), SchemeShardId, true));
-        Become(&TThis::StateAlterDst);
+        ExecuteSchemeTx(tx);
     }
 
-    STATEFN(StateAlterDst) {
-        YDB_LOG_CREATE_CONTEXT(LogPrefix,
-            {"actorState", "StateAlterDst"});
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvSchemeShard::TEvModifySchemeTransactionResult, Handle);
-            hFunc(TEvSchemeShard::TEvNotifyTxCompletionResult, Handle);
-        default:
-            return StateBase(ev);
-        }
-    }
-
-    void Handle(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-        const auto& record = ev->Get()->Record;
-
-        // A reply from a previous proposal can arrive after its retry started.
-        if (record.GetTxId() != TxId) {
-            return;
-        }
-
+    void OnSchemeTxResult(const NKikimrScheme::TEvModifySchemeTransactionResult& record) {
         switch (record.GetStatus()) {
         case NKikimrScheme::StatusAccepted:
-            WaitingForCompletion = true;
-            return SubscribeTx(record.GetTxId());
+            return SubscribeTx(TxId);
         case NKikimrScheme::StatusResourceExhausted:
             // Partition, shard and storage quotas do not clear by waiting, unlike the in-flight operation limit.
             if (IncreasingPartitionCount && record.GetReason().Contains("limit exceeded")
@@ -407,7 +350,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             return Retry();
         case NKikimrScheme::StatusSuccess:
             // SchemeShard completed the conditional cleanup without changes.
-            return CompleteAlter();
+            return Success();
         case NKikimrScheme::StatusPathDoesNotExist:
             return DestinationMissing();
         case NKikimrScheme::StatusNameConflict:
@@ -420,29 +363,8 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         }
     }
 
-    void Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-        if (!WaitingForCompletion || ev->Get()->Record.GetTxId() != TxId) {
-            return;
-        }
-
-        CompleteAlter();
-    }
-
-    void SubscribeTx(ui64 txId) {
-        YDB_LOG_DEBUG("Subscribe tx",
-            {"txId", txId});
-        Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvNotifyTxCompletion(txId), SchemeShardId));
-    }
-
-    void CompleteAlter() {
-        if (ClearingCdcSetup) {
-            ClearingCdcSetup = false;
-            AllocateTxId();
-        } else {
-            Success();
-        }
+    void OnSchemeTxComplete() {
+        Success();
     }
 
     void CheckDst() {
@@ -476,14 +398,15 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
     }
 
     void DestinationMissing() {
-        if (IsStoppingCdc() && DstPathId) {
+        const bool finishingCdc = Kind == TReplication::ETargetKind::CdcTopic && DesiredState == TReplication::EState::Done;
+        if (finishingCdc && DstPathId) {
             return Error(NKikimrScheme::StatusPathDoesNotExist, "Managed CDC topic is missing");
         }
         if (IsTopicTarget(Kind) && DesiredState == TReplication::EState::Ready) {
             return Error(NKikimrScheme::StatusPathDoesNotExist,
                 "Cannot resume mirroring: destination topic does not exist");
         }
-        // PAUSE, DONE and DROP have nothing left to detach.
+        // DROP needs no activation when the destination is already gone.
         Success();
     }
 
@@ -509,7 +432,6 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
 
     void Retry() {
         YDB_LOG_DEBUG("Retry");
-        WaitingForCompletion = false;
         Schedule(RetryInterval, new TEvents::TEvWakeup);
         Become(&TThis::StateRetry);
     }
@@ -579,9 +501,11 @@ public:
 
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
-        if (IsTopicTarget(Kind)) {
+
+        if (IsTopicTarget(Kind) || CdcOperation != ECdcOperation::None) {
             return DstPathId ? AllocateTxId() : DestinationMissing();
         }
+
         switch (DesiredState) {
         case TReplication::EState::Done:
             if (!DstPathId) {
@@ -648,13 +572,9 @@ private:
     bool IncreasingPartitionCount = false;
     NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
-    ui64 TxId = 0;
     ECdcOperation CdcOperation = ECdcOperation::None;
-    bool ClearingCdcSetup = false;
-    bool WaitingForCompletion = false;
     ui64 DescribeCookie = 0;
     bool CheckingTopicOwnership = false;
-    TActorId PipeCache;
     TString AlterError;
     ui32 ExhaustedRetries = 0;
     static constexpr auto RetryInterval = TDuration::Seconds(10);
@@ -669,7 +589,7 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
     const bool removing = replication->GetState() == TReplication::EState::Removing;
     auto desiredState = replication->GetDesiredState();
     if (removing) {
-        desiredState = target->GetKind() == TReplication::ETargetKind::Topic
+        desiredState = IsTopicTarget(target->GetKind())
             ? TReplication::EState::Removing : TReplication::EState::Done;
     }
 
@@ -712,7 +632,6 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
         }
     }
     if (completingCdcSetup || !streams.empty()) {
-        settings.DesiredState = TReplication::EState::Done;
         return new TDstAlterer(settings, std::move(streams),
             completingCdcSetup ? ECdcOperation::CompleteSetup : ECdcOperation::Detach);
     }

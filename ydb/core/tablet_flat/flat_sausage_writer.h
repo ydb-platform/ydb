@@ -25,6 +25,11 @@ namespace NPageCollection {
             return Record.Pages() || Blobs || Buffer;
         }
 
+        ui32 DataGroup() const noexcept
+        {
+            return Record.Group;
+        }
+
         ui32 AddPage(const TArrayRef<const char> body, ui32 type, ui32* crc32 = nullptr)
         {
             for (size_t offset = 0; offset < body.size(); ) {

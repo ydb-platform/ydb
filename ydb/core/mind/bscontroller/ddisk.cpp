@@ -593,6 +593,7 @@ namespace NKikimr::NBsController {
                         const ui32 to = cmd.GetDDiskIndexTo();
                         defineDirectBlockGroupDisk(to, 0);
                         auto *itemFrom = ddiskRecord->Mutable(from);
+                        changes |= itemFrom->HasDDiskId();
                         ddiskRecord->Mutable(to)->CopyFrom(*itemFrom);
                         itemFrom->ClearDDiskId();
                         itemFrom->SetNumChunksClaimed(0);

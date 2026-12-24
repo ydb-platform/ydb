@@ -1,7 +1,10 @@
+#include "datashard_impl.h"
 #include "datashard_ut_common_kqp.h"
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common_tx.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/tablet_flat/flat_database.h>
+#include <ydb/core/tablet_flat/flat_table_observer.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/protos/query_stats.pb.h>
@@ -201,6 +204,72 @@ Y_UNIT_TEST(PessimisticNoneModeWriteWriteUncommitted) {
         )"),
         "{ items { uint32_value: 1 } items { int32_value: 100 } }, "
         "{ items { uint32_value: 2 } items { int32_value: 202 } }");
+}
+
+struct TLookupCounter : NTable::ITableObserver {
+    ui32 Lookups = 0;
+    bool Installed = false;
+
+    void OnPointLookup() override {
+        ++Lookups;
+    }
+
+    void OnUpdate(NTable::ERowOp, TArrayRef<const TRawTypeValue>,
+            TArrayRef<const NTable::TUpdateOp>, TRowVersion) override {}
+    void OnUpdateTx(NTable::ERowOp, TArrayRef<const TRawTypeValue>,
+            TArrayRef<const NTable::TUpdateOp>, ui64) override {}
+    void OnLockRowTx(NTable::ELockMode, TArrayRef<const TRawTypeValue>, ui64) override {}
+};
+
+struct TInstallLookupCounter : NTabletFlatExecutor::ITransaction {
+    const ui32 LocalTid;
+    TIntrusivePtr<TLookupCounter> Counter;
+
+    TInstallLookupCounter(ui32 localTid, TIntrusivePtr<TLookupCounter> counter)
+        : LocalTid(localTid)
+        , Counter(std::move(counter))
+    {}
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        txc.DB.SetTableObserver(LocalTid, Counter);
+        return true;
+    }
+
+    void Complete(const TActorContext&) override {
+        Counter->Installed = true;
+    }
+};
+
+Y_UNIT_TEST(PessimisticNoneModeConcurrentInserts) {
+    TTestEnv env;
+    auto [server, runtime, sender, tableId, shards] = env.GetAll();
+    TTransactionState tx1(runtime, NKikimrDataEvents::PESSIMISTIC_NONE);
+    TTransactionState tx2(runtime, NKikimrDataEvents::PESSIMISTIC_NONE);
+
+    // Establish a write lock so the normal conflict check would look up the key.
+    UNIT_ASSERT_VALUES_EQUAL(tx1.Write(tableId, shards.at(0), TWriteOperation::Insert(1, 101)), "OK");
+
+    auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ResolveTablet(runtime, shards.at(0))));
+    UNIT_ASSERT(shard);
+    auto* executor = dynamic_cast<NTabletFlatExecutor::NFlatExecutorSetup::IExecutor*>(
+        runtime.FindActor(shard->ExecutorID()));
+    UNIT_ASSERT(executor);
+    auto counter = MakeIntrusive<TLookupCounter>();
+    runtime.RunCall([&] {
+        return executor->Enqueue(new TInstallLookupCounter(shard->GetLocalTableId(tableId), counter));
+    });
+    runtime.WaitFor("install lookup counter", [&] { return counter->Installed; });
+
+    // A missing full key only needs the uniqueness lookup.
+    UNIT_ASSERT_VALUES_EQUAL(tx1.Write(tableId, shards.at(0), TWriteOperation::Insert(2, 201)), "OK");
+    UNIT_ASSERT_VALUES_EQUAL(counter->Lookups, 1u);
+
+    // Key 2 is invisible to tx2. It also needs the conflict lookup to break tx1.
+    counter->Lookups = 0;
+    UNIT_ASSERT_VALUES_EQUAL(tx2.Write(tableId, shards.at(0), TWriteOperation::Insert(2, 202)), "OK");
+    UNIT_ASSERT_VALUES_EQUAL(counter->Lookups, 2u);
+    UNIT_ASSERT_VALUES_EQUAL(tx2.WriteCommit(tableId, shards.at(0)), "OK");
+    UNIT_ASSERT_VALUES_EQUAL(tx1.WriteCommit(tableId, shards.at(0)), "ERROR: STATUS_LOCKS_BROKEN");
 }
 
 Y_UNIT_TEST(BlockedWritesAndConflicts) {

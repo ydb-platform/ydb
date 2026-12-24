@@ -1,0 +1,52 @@
+/* sort outputs */
+
+use plato;
+
+pragma Engine = "ytflow";
+
+pragma Ytflow.Cluster = "plato";
+pragma Ytflow.PipelinePath = "pipelines/test";
+
+$aggregated = select
+    HOP_START() as window_start,
+    HOP_END() as window_end,
+    key,
+    sum(value) as sum_values,
+    sum_if(value, value > 10) as sum_if_values,
+    count(*) as count_values,
+    count_if(value > 10) as count_if_values
+from Input
+group by
+    key,
+    HOP(Datetime::FromSeconds(Unwrap(ts)), "PT5S", "PT5S", "PT10S");
+
+$route = ($row) -> {
+    $left = AsStruct($row.sum_values + 100 as value);
+    $right = AsStruct(
+        $row.sum_values + 200 as value,
+        $row.sum_if_values + 300 as kv_value
+    );
+    $left_type = TypeOf($left);
+    $right_type = TypeOf($right);
+    $variant_type = Variant<$left_type, $right_type>;
+
+    return If(
+        $row.key == "foo",
+        Variant($left, "0", $variant_type),
+        Variant($right, "1", $variant_type)
+    );
+};
+
+$left_stream, $right_stream = process $aggregated using $route(TableRow());
+
+insert into OutputAggregate
+select * from $aggregated;
+
+insert into OutputLeft
+select * from $left_stream;
+
+insert into OutputRight
+select * from $right_stream;
+
+insert into OutputMapped
+select sum_values * 10 + 1 as value from $aggregated;

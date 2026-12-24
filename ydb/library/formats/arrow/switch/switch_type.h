@@ -33,6 +33,7 @@ public:
     static constexpr bool IsStringView = arrow::has_string_view<T>();
     static_assert(!IsCType || !IsStringView);
     static constexpr bool IsAppropriate = IsCType || IsStringView;
+    static constexpr bool IsValueTypeBorrowed = IsStringView;
     static constexpr bool IsIndexType() {
         return std::is_same_v<arrow::UInt32Type, T> || std::is_same_v<arrow::UInt16Type, T> || std::is_same_v<arrow::UInt8Type, T>;
     }

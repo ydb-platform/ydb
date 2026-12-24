@@ -1,0 +1,8 @@
+SELECT
+    key,
+    Pg::sum(item) AS value
+FROM
+    Input
+GROUP BY
+    key
+;

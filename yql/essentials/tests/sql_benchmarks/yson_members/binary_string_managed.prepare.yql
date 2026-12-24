@@ -1,0 +1,5 @@
+SELECT
+    EvaluateExpr('\x01\x80\x02' || Unwrap(ListConcat(ListReplicate('a', 128u)))) AS operand
+FROM
+    Input
+;

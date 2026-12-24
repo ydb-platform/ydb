@@ -6,6 +6,7 @@
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_transfer.h"
+#include "topic_mirror.h"
 #include "util.h"
 
 #include <ydb/core/base/appdata.h>
@@ -22,7 +23,9 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/naming_conventions/scheme_object_names.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
+#include <ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public/topic_parser.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
@@ -126,24 +129,27 @@ TString FindBuildingIndex(const NYdb::NTable::TTableDescription& desc) {
     return {};
 }
 
-TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& description, bool switchover) {
+TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& description) {
     if (!rowConsistency) {
         return "Topic replication supports row consistency only";
     }
-    const auto& partitions = description.GetPartitions();
-    if (partitions.empty()) {
+    if (description.GetPartitions().empty()) {
         return "Source topic has no partitions";
     }
-    if (switchover) {
-        // The creator compares the source graph with the existing destination.
+    return {};
+}
+
+TString CheckTopicConsumer(const NYdb::NTopic::TTopicDescription& description, const TString& consumerName) {
+    if (consumerName.empty()) {
         return {};
     }
-    const auto invalidPartition = FindIf(partitions, [&](const auto& partition) {
-        return !partition.GetActive() || partition.GetPartitionId() >= partitions.size()
-            || !partition.GetParentPartitionIds().empty() || !partition.GetChildPartitionIds().empty();
-    });
-    if (invalidPartition != partitions.end()) {
-        return "Topic replication requires unsplit contiguous partitions";
+    // Use the same canonical name as when assigning the stream name.
+    const auto name = NPersQueue::ConvertNewConsumerName(consumerName);
+    for (const auto& consumer : description.GetConsumers()) {
+        if (NPersQueue::ConvertNewConsumerName(consumer.GetConsumerName()) == name) {
+            return TStringBuilder() << "CONSUMER '" << consumerName
+                << "' already exists in the source topic; replication must create its own consumer";
+        }
     }
     return {};
 }
@@ -165,8 +171,17 @@ bool CollectChangefeeds(TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& table,
 {
     auto& streams = table.CdcStreams;
     streams = description.GetChangefeedDescriptions();
-    EraseIf(streams, [](const auto& stream) {
-        return !TTargetCdcTopic::IsUserStream(stream);
+    EraseIf(streams, [&](const auto& stream) {
+        Ydb::Table::ChangefeedDescription feed;
+        stream.SerializeTo(feed);
+
+        const bool supported = TTargetCdcTopic::CanMirror(feed);
+        if (!supported && TTargetCdcTopic::IsUserStream(feed)) {
+            YDB_LOG_WARN("Skipping unsupported CDC settings",
+                {"table", table.Config->GetSrcPath()},
+                {"feed", feed.name()});
+        }
+        return !supported;
     });
 
     return !AnyOf(streams, [](const auto& stream) {
@@ -176,7 +191,6 @@ bool CollectChangefeeds(TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& table,
 
 class TTargetDiscoverer: public TChangefeedDiscovery<TTargetDiscoverer> {
     friend class TChangefeedDiscovery<TTargetDiscoverer>;
-    using TChangefeedDiscovery<TTargetDiscoverer>::Handle;
     friend class TDstSchemeTxActor<TTargetDiscoverer>;
 
     void DescribePath(ui32 idx) {
@@ -185,11 +199,13 @@ class TTargetDiscoverer: public TChangefeedDiscovery<TTargetDiscoverer> {
         Pending.insert(idx);
     }
 
-    void DescribeTopicParent(ui32 idx) {
-        const auto& path = Paths.at(idx).first;
-        const bool isAbsolutePath = IsStartWithSlash(path);
-        const auto absolutePath = CanonizePath(isAbsolutePath ? path
+    TString CanonicalSourcePath(const TString& path) const {
+        return CanonizePath(IsStartWithSlash(path) ? path
             : Config.GetSrcConnectionParams().GetDatabase() + "/" + path);
+    }
+
+    void DescribeTopicParent(ui32 idx) {
+        const auto absolutePath = CanonicalSourcePath(Paths.at(idx).first);
         Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(TString(ExtractParent(absolutePath)), {}), 0, idx);
         TopicParents.insert(idx);
     }
@@ -219,7 +235,7 @@ class TTargetDiscoverer: public TChangefeedDiscovery<TTargetDiscoverer> {
                 // DescribePath exposes a CDC stream as its hidden topic. Its parent is
                 // a table; the hidden topic's parent is the stream, also exposed as Topic.
                 if (!EqualToOneOf(entry.Type, NYdb::NScheme::ESchemeEntryType::Table,
-                    NYdb::NScheme::ESchemeEntryType::Topic))
+                    NYdb::NScheme::ESchemeEntryType::Topic, NYdb::NScheme::ESchemeEntryType::PqGroup))
                 {
                     return DescribeTopic(ev->Cookie);
                 }
@@ -238,9 +254,10 @@ class TTargetDiscoverer: public TChangefeedDiscovery<TTargetDiscoverer> {
                     return DescribeTable(ev->Cookie);
                 }
                 break;
+            case NYdb::NScheme::ESchemeEntryType::PqGroup:
             case NYdb::NScheme::ESchemeEntryType::Topic:
                 if (IsReplication()) {
-                    if (!AppData()->FeatureFlags.GetEnableTopicReplication()) {
+                    if (!TopicReplicationEnabled) {
                         return RejectTarget(ev->Cookie, "Topic replication is disabled by EnableTopicReplication");
                     }
                     return DescribeTopicParent(ev->Cookie);
@@ -302,7 +319,7 @@ class TTargetDiscoverer: public TChangefeedDiscovery<TTargetDiscoverer> {
                 {"path", path.first});
 
             auto targets = ExpandTableTargets(path.first, path.second, result.GetTableDescription());
-            if (CdcOwner && AllowsTopicMirroring()) {
+            if (CanMirrorChangefeeds()) {
                 if (!CollectChangefeeds(targets.front(), result.GetTableDescription())) {
                     return RetryDescribe(*it, ScanBackoff);
                 }
@@ -352,9 +369,16 @@ class TTargetDiscoverer: public TChangefeedDiscovery<TTargetDiscoverer> {
                 {"path", path.first});
 
             if (IsReplication()) {
-                if (auto error = CheckTopic(AllowsTopicMirroring(), result.GetTopicDescription(), IsSwitchover(Config))) {
+                if (auto error = CheckTopic(AllowsTopicMirroring(), result.GetTopicDescription())) {
                     return RejectTarget(ev->Cookie, error);
                 }
+                if (TopicMirrorError) {
+                    return RejectTarget(ev->Cookie, TopicMirrorError);
+                }
+                if (auto error = CheckTopicConsumer(result.GetTopicDescription(), Config.GetConsumerName())) {
+                    return RejectTarget(ev->Cookie, error);
+                }
+
                 ToAdd.emplace_back(TReplication::ETargetKind::Topic,
                     std::make_shared<TTargetTopic::TTopicConfig>(path.first, path.second));
             } else {
@@ -383,12 +407,62 @@ class TTargetDiscoverer: public TChangefeedDiscovery<TTargetDiscoverer> {
         return consistency.HasRow() || (consistency.HasGlobal() && Config.GetAllowRowForTopicsInGlobal());
     }
 
-    void RejectTarget(ui32 idx, const TString& error) {
+    bool CanMirrorChangefeeds() const {
+        return CdcOwner && AllowsTopicMirroring() && !Config.GetSrcConnectionParams().GetEndpoint().empty();
+    }
+
+    void AddFailure(const TString& src, const TString& error) {
         NYdb::NIssue::TIssues issues;
         issues.AddIssue(error);
-        Failed.emplace_back(Paths.at(idx).first, NYdb::TStatus(NYdb::EStatus::UNSUPPORTED, std::move(issues)));
+        Failed.emplace_back(src, NYdb::TStatus(NYdb::EStatus::UNSUPPORTED, std::move(issues)));
+    }
+
+    void RejectTarget(ui32 idx, const TString& error) {
+        AddFailure(Paths.at(idx).first, error);
         Pending.erase(idx);
         MaybeReply();
+    }
+
+    void ValidateAndDeduplicateTargets() {
+        THashMap<TString, std::pair<TReplication::ETargetKind, TString>> owners;
+        THashSet<TString> topicSources;
+
+        EraseIf(ToAdd, [&](const auto& target) {
+            const auto src = CanonicalSourcePath(target.Config->GetSrcPath());
+            const auto dst = CanonizePath(target.Config->GetDstPath());
+            const auto owner = std::make_pair(target.Kind, src);
+            const auto [it, inserted] = owners.emplace(dst, owner);
+            if (!inserted) {
+                if (it->second != owner) {
+                    AddFailure(src, TStringBuilder() << "Conflicting replication targets for destination " << dst);
+                }
+                return true;
+            }
+
+            if (target.Kind == TReplication::ETargetKind::Topic && !topicSources.insert(src).second) {
+                AddFailure(src, "A source topic cannot be replicated to multiple destinations");
+            }
+            return false;
+        });
+
+        if (Failed) {
+            return;
+        }
+
+        for (const auto& [dst, owner] : owners) {
+            // Index implementation tables are generated below their base table.
+            if (owner.first == TReplication::ETargetKind::IndexTable) {
+                continue;
+            }
+
+            for (auto parent = ExtractParent(dst); parent; parent = parent.RBefore('/')) {
+                if (owners.contains(parent)) {
+                    AddFailure(owner.second, TStringBuilder() << "Conflicting replication targets for destination "
+                        << dst << ": " << parent << " is also a target and cannot be a directory");
+                    return;
+                }
+            }
+        }
     }
 
     void MaybeReply() {
@@ -396,8 +470,11 @@ class TTargetDiscoverer: public TChangefeedDiscovery<TTargetDiscoverer> {
             return;
         }
 
-        const bool registerChangefeeds = CdcOwner && AllowsTopicMirroring();
-        if (Failed.empty() && !Paths.empty() && registerChangefeeds) {
+        if (!Failed) {
+            ValidateAndDeduplicateTargets();
+        }
+
+        if (Failed.empty() && !Paths.empty() && CanMirrorChangefeeds()) {
             return RegisterChangefeeds(AnyOf(ToAdd, [](const auto& target) { return !target.CdcStreams.empty(); }));
         }
         Reply();
@@ -449,6 +526,11 @@ class TTargetDiscoverer: public TChangefeedDiscovery<TTargetDiscoverer> {
             YDB_LOG_DEBUG("Listing succeeded",
                 {"path", path.first});
 
+            const auto addPath = [&](const auto& name) {
+                Paths.emplace_back(path.first + '/' + name, path.second + '/' + name);
+                return Paths.size() - 1;
+            };
+
             for (const auto& child : result.GetChildren()) {
                 switch (child.Type) {
                 case NYdb::NScheme::ESchemeEntryType::SubDomain:
@@ -462,10 +544,13 @@ class TTargetDiscoverer: public TChangefeedDiscovery<TTargetDiscoverer> {
                     }
                     break;
                 case NYdb::NScheme::ESchemeEntryType::Table:
-                    Paths.emplace_back(
-                        path.first  + '/' + child.Name,
-                        path.second + '/' + child.Name);
-                    DescribeTable(Paths.size() - 1);
+                    DescribeTable(addPath(child.Name));
+                    break;
+                case NYdb::NScheme::ESchemeEntryType::PqGroup:
+                case NYdb::NScheme::ESchemeEntryType::Topic:
+                    if (TopicReplicationEnabled) {
+                        DescribeTopic(addPath(child.Name));
+                    }
                     break;
                 default:
                     break;
@@ -554,6 +639,11 @@ public:
 
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
+        TopicReplicationEnabled = AppData()->FeatureFlags.GetEnableTopicReplication();
+        if (TopicReplicationEnabled && IsReplication()) {
+            TopicMirrorError = TTopicMirrorSettings(Config.GetSrcConnectionParams(), "/", "replication").Error;
+        }
+
         for (ui32 i = 0; i < Paths.size(); ++i) {
             DescribePath(i);
         }
@@ -584,6 +674,9 @@ private:
 
     ui64 NextListingId = 1;
     THashMap<ui64, std::pair<TString, TString>> Listings;
+
+    bool TopicReplicationEnabled = false;
+    TString TopicMirrorError;
 
     THashSet<ui32> Pending;
     THashSet<ui32> TopicParents;

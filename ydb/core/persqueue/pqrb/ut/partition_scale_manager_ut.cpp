@@ -505,6 +505,30 @@ Y_UNIT_TEST(UnorderedSplitWhenChildAlreadyExists) {
     UNIT_ASSERT_VALUES_EQUAL(split.ChildPartitionIdsSize(), 2u);
 }
 
+Y_UNIT_TEST(MirroredRootOverlapUsesLocalBoundary) {
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(10000);
+    tc.Runtime->GetAppData(0).FeatureFlags.SetEnableMirroredTopicSplitMerge(true);
+
+    TProposeCapture blocked;
+    InstallProposeCapture(tc, blocked);
+    auto host = StartHost(tc, MakeScaleConfig(10, 2, true));
+    NKikimrPQ::TPartitionScaleParticipants participants;
+    participants.AddChildPartitionIds(1);
+    participants.AddChildPartitionIds(2);
+    // The source split at "m", outside the local range ["a", "b"). Root 1 already exists.
+    SendScale(tc, host, 0, NKikimrPQ::EScaleStatus::NEED_SPLIT, TString("m"), participants);
+    WaitProposes(tc, blocked);
+
+    const auto& split = GroupOf(blocked).GetSplit(0);
+    UNIT_ASSERT(split.GetCreateRootLevelSibling());
+    UNIT_ASSERT_VALUES_EQUAL(split.ChildPartitionIdsSize(), 2u);
+    UNIT_ASSERT_VALUES_EQUAL(split.GetChildPartitionIds(0), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(split.GetChildPartitionIds(1), 2u);
+    UNIT_ASSERT(split.GetSplitBoundary() > "a" && split.GetSplitBoundary() < "b");
+}
+
 Y_UNIT_TEST(QuotaLimitsNumberOfSplits) {
     TTestContext tc;
     tc.Prepare();

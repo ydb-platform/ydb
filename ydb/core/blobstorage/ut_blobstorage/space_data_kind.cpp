@@ -65,7 +65,7 @@ struct TSpaceColorEnv {
         NKikimrProto::EReplyStatus status = NKikimrProto::UNKNOWN;
         Env.WithQueueId(vdiskId, NKikimrBlobStorage::EVDiskQueueId::PutTabletLog, [&](TActorId queueId) {
             const TActorId edge = Env.Runtime->AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
-            Env.Runtime->Send(new IEventHandle(queueId, edge, new TEvBlobStorage::TEvVPut(partId, TRope(Part),
+            Env.Runtime->Send(IEventHandle::Create(queueId, edge, new TEvBlobStorage::TEvVPut(partId, TRope(Part),
                 vdiskId, ignoreBlock, nullptr, TInstant::Max(), NKikimrBlobStorage::EPutHandleClass::TabletLog,
                 false, TWriteSource::Unknown, dataKind)), queueId.NodeId());
             status = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVPutResult>(edge)->Get()->Record.GetStatus();
@@ -133,7 +133,7 @@ struct TPartialBlobEnv {
 
         const TActorId sender = Env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
         Env.Runtime->WrapInActorContext(sender, [&] {
-            auto ev = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
+            auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
                 NKikimrBlobStorage::EGetHandleClass::FastRead, true /*mustRestoreFirst*/);
             ev->DataKind = dataKind;
             SendToBSProxy(sender, Info->GroupID, ev.release());

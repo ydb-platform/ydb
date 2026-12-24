@@ -1,4 +1,5 @@
 #include "ydb_root.h"
+#include "scheme_workload/scheme_workload.h"
 #include "ydb_service_experimental.h"
 
 #include <filesystem>
@@ -6,39 +7,18 @@
 namespace NYdb {
 namespace NConsoleClient {
 
-namespace {
-    void RemoveOption(NLastGetopt::TOpts& opts, const TString& name) {
-        for (auto opt = opts.Opts_.begin(); opt != opts.Opts_.end(); ++opt) {
-            if (opt->Get()->GetName() == name) {
-                opts.Opts_.erase(opt);
-                return;
-            }
-        }
-    }
-} // anonymous namespace
-
 TClientCommandInternalRoot::TClientCommandInternalRoot(const TString& name, const TClientSettings& settings)
-    : TClientCommandRoot(name, settings)
+    : TClientCommandRootCommon(name, settings)
 {
     AddCommand(std::make_unique<TCommandExperimental>());
-}
 
-void TClientCommandInternalRoot::Config(TConfig& config) {
-    TClientCommandRoot::Config(config);
-    RemoveOption(config.Opts->GetOpts(), "svnrevision");
+    auto* workload = dynamic_cast<TClientCommandTree*>(FindNextCommand("workload"));
+    Y_ENSURE(workload, "Expected a workload command tree");
+    workload->AddCommand(std::make_unique<TCommandWorkloadScheme>());
 }
 
 int NewInternalClient(int argc, char** argv) {
-    NYdb::NConsoleClient::TClientSettings settings;
-    settings.EnableSsl = true;
-    settings.UseAccessToken = true;
-    settings.UseDefaultTokenFile = false;
-    settings.UseIamAuth = true;
-    settings.UseStaticCredentials = true;
-    settings.UseOauth2TokenExchange = true;
-    settings.UseExportToYt = false;
-    settings.MentionUserAccount = false;
-    settings.YdbDir = "ydb";
+    auto settings = MakeYdbClientSettings();
 
     settings.BuildInfoProvider = []() -> NYdb::NConsoleClient::TYdbCliBuildInfo {
         return {"ydb-experimental", "0.0.0"};

@@ -201,6 +201,67 @@ def test_wait_column_compaction_checks_all_tables_until_idle_together():
     assert next(pending_counts, None) is None
 
 
+def test_compaction_poll_timeout_restarts_stability_window(monkeypatch):
+    from types import SimpleNamespace
+    from ydb.tests.olap.lib import compaction
+
+    clock = [0]
+    polls = []
+
+    def advance(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(compaction, 'time', SimpleNamespace(monotonic=lambda: clock[0], sleep=advance))
+
+    def execute(query, remaining):
+        polls.append(clock[0])
+        if len(polls) == 4:
+            advance(60)
+            raise subprocess.TimeoutExpired('ydb', 60)
+        return [{'table_path': 'hits', 'pending': 0, 'portions': 2, 'fingerprint': 1}]
+
+    compaction.wait_column_compaction(['hits'], execute, timeout=360, interval=30, stable_for=120)
+    assert polls == [0, 30, 60, 90, 150, 180, 210, 240, 270]
+
+
+def test_compaction_poll_timeouts_share_deadline(monkeypatch):
+    from types import SimpleNamespace
+    from ydb.tests.olap.lib import compaction
+
+    clock = [0]
+    budgets = []
+
+    def advance(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(compaction, 'time', SimpleNamespace(monotonic=lambda: clock[0], sleep=advance))
+
+    def execute(query, remaining):
+        budgets.append(remaining)
+        advance(min(60, remaining))
+        raise subprocess.TimeoutExpired('ydb', min(60, remaining))
+
+    with pytest.raises(TimeoutError, match='Compaction timed out for hits'):
+        compaction.wait_column_compaction(['hits'], execute, timeout=75, interval=30)
+    assert budgets == [75, 15]
+    assert clock[0] == 75
+
+
+@pytest.mark.parametrize(('timeout', 'error'), [
+    (None, subprocess.TimeoutExpired('ydb', 60)),
+    (120, subprocess.CalledProcessError(1, 'ydb')),
+    (120, ValueError('invalid JSON')),
+])
+def test_compaction_poll_propagates_non_retryable_errors(timeout, error):
+    from ydb.tests.olap.lib.compaction import wait_column_compaction
+
+    def execute(query, remaining):
+        raise error
+
+    with pytest.raises(type(error)):
+        wait_column_compaction(['hits'], execute, timeout=timeout)
+
+
 def test_slow_poll_does_not_complete_stability_window(monkeypatch):
     from types import SimpleNamespace
     from ydb.tests.olap.lib import compaction

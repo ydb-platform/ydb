@@ -50,14 +50,13 @@ public:
 
         auto& config = *record.MutableConfig();
         const auto& flags = AppData(ctx)->FeatureFlags;
-        const bool bootstrapCdc = config.GetInitialScan() || IsSwitchover(config);
         const bool cdcEnabled = flags.GetEnableCdcReplication()
             && flags.GetEnableTopicReplication()
             && flags.GetEnableAsyncReplicationTableOwnership();
 
         const auto& source = config.GetSrcConnectionParams();
         const bool supportsMirroring = !source.HasStaticCredentials() && !source.HasIamCredentials() && !source.HasCaCert();
-        config.SetReplicateChangefeeds(config.HasSpecific() && bootstrapCdc && cdcEnabled && supportsMirroring);
+        config.SetReplicateChangefeeds(config.HasSpecific() && config.GetInitialScan() && cdcEnabled && supportsMirroring);
 
         const auto initialState = InitialReplicationState(config);
 
@@ -67,7 +66,8 @@ public:
             NIceDb::TUpdate<Schema::Replications::Config>(config.SerializeAsString()),
             NIceDb::TUpdate<Schema::Replications::Database>(record.GetDatabase()),
             NIceDb::TUpdate<Schema::Replications::State>(initialState),
-            NIceDb::TUpdate<Schema::Replications::DesiredState>(initialState)
+            NIceDb::TUpdate<Schema::Replications::DesiredState>(initialState),
+            NIceDb::TUpdate<Schema::Replications::FirstCommitProposed>(false)
         );
         if (IsSchemaSync(record.GetConfig())) {
             PersistSchemaSyncState(db, rid, TSchemaSyncState());
@@ -76,6 +76,12 @@ public:
             config.MutableLocation()->CopyFrom(record.GetLocation());
         }
         Replication = Self->Add(rid, pathId, std::move(config), std::move(record.GetDatabase()));
+
+        // SchemeShard clears this flag on CREATE. After a restart it must be reconciled.
+        if (IsSchemaSync(Replication->GetConfig())) {
+            Replication->GetSchemaSync().RegisteredCdc = false;
+        }
+
         if (initialState == TReplication::EState::Paused) {
             Replication->SetState(initialState);
             Replication->SetDesiredState(initialState);

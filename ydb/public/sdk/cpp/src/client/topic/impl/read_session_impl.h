@@ -28,6 +28,7 @@
 #include <util/digest/numeric.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -140,6 +141,10 @@ public:
     void Add(TDataDecompressionInfoPtr<UseMigrationProtocol> info, i64 decompressedSize, size_t messagesCount = 1);
     void OnUserRetrievedEvent() const;
 
+    const auto& GetCounters() const {
+        return Counters;
+    }
+
 private:
     struct TCounter {
         i64 DecompressedSize = 0;
@@ -250,6 +255,9 @@ public:
     using TPtr = std::shared_ptr<TDataDecompressionInfo<UseMigrationProtocol>>;
     using TMessage = typename TADataReceivedEvent<UseMigrationProtocol>::TMessage;
     using TCompressedMessage = typename TADataReceivedEvent<UseMigrationProtocol>::TCompressedMessage;
+
+    // Set before tasks are planned; zero without metrics.
+    std::chrono::steady_clock::time_point ReceivedAt;
 
     struct TDecompressedData {
         std::vector<TMessage> Messages;
@@ -376,13 +384,13 @@ private:
         // Decompress and notify about memory consumption changes.
         void operator()();
 
-        void Add(size_t batch, size_t message, size_t sourceDataSize, size_t estimatedDecompressedSize);
+        void Add(size_t batch, size_t message, size_t sourceDataSize, size_t estimatedDecompressedSize, size_t logicalMessagesCount);
 
         size_t AddedDataSize() const {
             return SourceDataSize;
         }
         size_t AddedMessagesCount() const {
-            return Messages.size();
+            return LogicalMessagesCount;
         }
 
         i64 GetEstimatedDecompressedSize() const {
@@ -397,6 +405,7 @@ private:
         i64 SourceDataSize = 0;
         i64 EstimatedDecompressedSize = 0;
         i64 DecompressedSize = 0;
+        size_t LogicalMessagesCount = 0;
         struct TMessageRange {
             size_t Batch;
             std::pair<size_t, size_t> MessageRange;
@@ -410,6 +419,15 @@ private:
                                             size_t batch,
                                             size_t message,
                                             const TDecompressionResult& codecResult);
+    TDecompressedData BuildDecompressedMessageData(TIntrusivePtr<TPartitionStreamImpl<UseMigrationProtocol>> partitionStream,
+                                                   size_t batch,
+                                                   size_t message,
+                                                   const TDecompressionResult& codecResult);
+    TDecompressedData BuildDecompressedBatchData(TIntrusivePtr<TPartitionStreamImpl<UseMigrationProtocol>> partitionStream,
+                                                 size_t batch,
+                                                 size_t message,
+                                                 const TDecompressionResult& codecResult) requires (!UseMigrationProtocol);
+    size_t GetSourceDataSize(size_t batch, size_t message) const;
     void PutDecompressedData(size_t batch,
                              size_t message,
                              TDecompressedData&& data);
@@ -1456,7 +1474,7 @@ private:
 
     // TODO(qyryq) Is it possible to revert back to the approach without TLockFreeQueue?
     // void OnDirectReadDone(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&&, TDeferredActions<false>&);
-    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>); //, TDeferredActions<false>&);
+    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<TDirectReadResponse>>); //, TDeferredActions<false>&);
 
     void StopPartitionSession(TPartitionSessionId);
     void StopPartitionSessionImpl(TIntrusivePtr<TPartitionStreamImpl<false>>, bool graceful, TDeferredActions<false>&);

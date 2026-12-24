@@ -2461,16 +2461,13 @@ bool PrepareOneRead(const TString &key, TIndexRecord &indexRecord, ui64 offset, 
             || intermediate->TotalSize + recSize > intermediate->TotalSizeLimit
             || (cmdLimitBytes && intermediate->TotalSize + recSize > cmdLimitBytes)) {
         response.Status = NKikimrProto::OVERRUN;
-        if (!WithOverrun
-                || std::min(intermediate->TotalSizeLimit, cmdLimitBytes) < intermediate->TotalSize + metaDataSize)
-        {
+        const ui64 sizeLimit = std::min(intermediate->TotalSizeLimit, cmdLimitBytes);
+        if (!WithOverrun || sizeLimit < intermediate->TotalSize + metaDataSize) {
             return true;
         }
-        if (cmdLimitBytes) {
-            size = std::min(intermediate->TotalSizeLimit, cmdLimitBytes) - intermediate->TotalSize - metaDataSize;
-        } else {
-            size = intermediate->TotalSizeLimit - intermediate->TotalSize - metaDataSize;
-        }
+        // recSize reserves ErrorMessageSizeEstimation bytes even for a short read, so the space left may exceed the
+        // requested size
+        size = std::min(size, sizeLimit - intermediate->TotalSize - metaDataSize);
         isOverRun = true;
     }
 
@@ -3434,6 +3431,7 @@ bool TKeyValueState::PrepareReadRequest(const TActorContext &ctx, TEvKeyValue::T
     intermediate->ReadCommand = TIntermediate::TRead();
     auto &response = std::get<TIntermediate::TRead>(*intermediate->ReadCommand);
     response.Key = request.key();
+    response.Offset = request.offset();
 
     if (!TryAcquireRequestSlot(*intermediate, ctx)) {
         ReplyError<TEvKeyValue::TEvReadResponse>(ctx,

@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 import ydb
-import time
 import threading
 
-from ydb.tests.stress.common.common import WorkloadBase
+from ydb.tests.stress.common.common import WorkloadBase, run_thread_workloads
 
 
 class WorkloadCtas(WorkloadBase):
@@ -137,16 +136,4 @@ class WorkloadRunner:
             WorkloadCtas(self.client, self.name, stop, True),
             WorkloadCtas(self.client, self.name, stop, False),
         ]
-        for w in workloads:
-            w.start()
-        started_at = started_at = time.time()
-        while time.time() - started_at < self.duration:
-            print(f"Elapsed {(int)(time.time() - started_at)} seconds, stat:")
-            for w in workloads:
-                print(f"\t{w.name}: {w.get_stat()}")
-            time.sleep(10)
-        stop.set()
-        print("Waiting for stop...")
-        for w in workloads:
-            w.join()
-        print("Waiting for stop... stopped")
+        run_thread_workloads(workloads, stop, self.duration)

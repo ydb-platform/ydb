@@ -494,8 +494,11 @@ private:
         if (rule == P::RuleType_name_decimal) {
             result.Name = Identifier(context->children.front());
             for (auto* parameter : Children(context, P::RuleInteger_or_bind)) {
-                Require(!Child(parameter, P::RuleBind_parameter), parameter, "bound Decimal parameters");
-                result.Parameters.emplace_back(parameter->getText());
+                if (auto* binding = Child(parameter, P::RuleBind_parameter)) {
+                    result.Parameters.push_back(MakeExpression(binding, TParameter{TString(binding->getText())}));
+                } else {
+                    result.Parameters.push_back(MakeExpression(parameter, TLiteral{ELiteralKind::Integer, TString(parameter->getText())}));
+                }
             }
             return result;
         }

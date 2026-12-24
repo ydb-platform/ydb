@@ -5,6 +5,7 @@ from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.oss.ydb_sdk_import import ydb
 
+from email.utils import parsedate_to_datetime
 from hamcrest import assert_that, is_, contains_inanyorder, has_items, equal_to
 import enum
 import json
@@ -949,6 +950,14 @@ class TestTopicBackupRestore(BaseTestBackupInFiles):
         assert are_topic_descriptions_equivalent(self.driver, src_topic, dst_topic)
         assert are_topic_descriptions_equivalent(self.driver, src_feed, dst_feed)
 
+        restored_consumer = self.execute_ydb_cli_command([
+            "scheme", "describe", f"{dst_topic}/{shared_consumer}",
+        ]).stdout
+        read_from, = [
+            line.removeprefix("Read from: ") for line in restored_consumer.splitlines() if line.startswith("Read from: ")
+        ]
+        assert parsedate_to_datetime(read_from).timestamp() == 1000000000
+
         worker = self.execute_ydb_cli_command([
             "topic", "consumer", "describe", dst_feed, "--consumer", "order_worker", "--format", "proto-json-base64",
         ])
@@ -1152,6 +1161,60 @@ class TestIncompleteBackup(BaseTestBackupInFiles):
         assert are_tables_descriptions_the_same(session, "/Root/folder/table", "/Root/restored/table")
         assert self.scheme_listdir("/Root/folder") == ["table"]
 
+        # A corrupt non-key value passes local key parsing, but the server rejects the batch.
+        with open(data_file, "wb") as data:
+            data.write(contents.replace(b",6,", b",bad-number,"))
+        result = self.execute_ydb_cli_command(restore + ["--replace", "--save-partial-result"], check_exit_code=False)
+        assert result.exit_code != 0
+        assert "bad-number" in result.stderr, result.stderr
+        assert f"{data_file}:1-{len(contents.splitlines())}" in result.stderr, result.stderr
+        assert not any(part.rows for part in session.read_table("/Root/restored/table"))
+
+
+class TestMixedStorageBackupRestore(BaseTestBackupInFiles):
+    def test_import_data_restores_event_log_and_daily_totals(self, tmp_path):
+        source, target = "/Root/metrics", "/Root/recovered"
+        self.driver.scheme_client.make_directory(source)
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            pool.execute_with_retries(f"""
+                CREATE TABLE `{source}/events` (
+                    tenant Utf8, recorded_at Timestamp, delta Int64, seq Int32,
+                    PRIMARY KEY (tenant, recorded_at, seq)
+                ) WITH (PARTITION_AT_KEYS = (("west"u)));
+            """)
+            pool.execute_with_retries(f"""
+                CREATE TABLE `{source}/daily` (
+                    day Date NOT NULL, total Int64, PRIMARY KEY (day)
+                ) PARTITION BY HASH(day) WITH (STORE = COLUMN);
+            """)
+            pool.execute_with_retries(f"""
+                UPSERT INTO `{source}/events` (tenant, recorded_at, seq, delta) VALUES
+                    ("east,1"u, Timestamp("2025-01-01T10:00:00Z"), 1, 10),
+                    ("east,1"u, Timestamp("2025-01-01T10:00:00Z"), 2, -3),
+                    ("west"u, Timestamp("2025-01-01T10:00:00Z"), NULL, 5);
+            """)
+            pool.execute_with_retries(f"""
+                UPSERT INTO `{source}/daily` (day, total) VALUES (Date("2025-01-01"), 12);
+            """)
+
+            backup = str(tmp_path / "metrics")
+            self.execute_ydb_cli_command(["tools", "dump", "--path", source, "--output", backup, "--avoid-copy"])
+            restore = ["--verbose", "tools", "restore", "--input", backup, "--path", target, "--import-data"]
+            oversized = self.execute_ydb_cli_command(restore + ["--upload-batch-bytes", "32MiB"], check_exit_code=False)
+            assert oversized.exit_code != 0
+            assert "--upload-batch-bytes cannot be larger" in oversized.stderr
+            assert self.scheme_listdir("/Root") == ["metrics"]
+            result = self.execute_ydb_cli_command(restore + ["--in-flight", "1", "--rps", "100"])
+            assert f"{target}/daily" in result.stderr and "falling back to BulkUpsert" in result.stderr, result.stderr
+
+            def read_rows(path, table, order):
+                result, = pool.execute_with_retries(f"SELECT * FROM `{path}/{table}` ORDER BY {order};")
+                return result.rows
+
+            for table, order in (("events", "tenant, recorded_at, seq"), ("daily", "day")):
+                expected = read_rows(source, table, order)
+                assert expected and read_rows(target, table, order) == expected
+
 
 class TestAlterBackupRestore(BaseTestBackupInFiles):
     def test_alter_table_with_data_backup_restore(self):
@@ -1236,6 +1299,17 @@ class TestAlterBackupRestore(BaseTestBackupInFiles):
             are_tables_the_same(session, self.driver.scheme_client, "/Root/folder/table", "/Root/restored/table"),
             is_(True)
         )
+
+        # Previewing the old backup after a schema migration must preserve the new column and its data.
+        session.execute_scheme("ALTER TABLE `/Root/restored/table` ADD COLUMN note Utf8;")
+        session.transaction().execute('UPDATE `/Root/restored/table` SET note = "keep"u WHERE a = 5;', commit_tx=True)
+        preview = self.execute_ydb_cli_command([
+            "tools", "restore", "--path", "/Root/restored", "--input", backup_files_dir, "--dry-run",
+        ], check_exit_code=False)
+        assert preview.exit_code != 0
+        assert "Columns differ" in preview.stderr and "note" in preview.stderr, preview.stderr
+        result, = session.transaction().execute("SELECT note FROM `/Root/restored/table` WHERE a = 5;", commit_tx=True)
+        assert [row.note for row in result.rows] == ["keep"]
 
 
 class BasePermissionsBackupRestore(BaseTestBackupInFiles):
@@ -1436,6 +1510,12 @@ class TestPermissionsBackupRestoreFolderWithTable(BasePermissionsBackupRestore):
             "/Root/folder/table", table_permissions, table_effective_permissions, check_listing=True,
         )
 
+        # A private table in the same folder must stay isolated after restore.
+        create_table_with_data(session, "folder/private")
+        self.execute_ydb_cli_command(["scheme", "permissions", "chown", "folder/private", "eve"])
+        self.execute_ydb_cli_command(["scheme", "permissions", "clear-inheritance", "folder/private"])
+        self.assert_permissions("/Root/folder/private", {}, {}, interrupted=True)
+
         # Backup folder with table
         backup_files_dir = output_path(self.test_name, "test_folder_with_table", "backup_files_dir")
         yatest.common.execute(
@@ -1482,6 +1562,12 @@ class TestPermissionsBackupRestoreFolderWithTable(BasePermissionsBackupRestore):
         self.assert_permissions(
             "/Root/restored/folder/table", table_permissions, table_effective_permissions,
         )
+
+        private = "/Root/restored/folder/private"
+        self.assert_permissions(private, {}, {}, interrupted=True)
+        details = self.execute_ydb_cli_command(["scheme", "describe", private, "--permissions"]).stdout
+        assert "Owner: eve" in details
+        assert "Is permission inheritance interrupted: true" in details
 
         # Clear the restored table's local permissions without changing its source.
         self.execute_ydb_cli_command(["scheme", "permissions", "clear", "restored/folder/table"])
@@ -2100,14 +2186,14 @@ class BaseTestMultipleClusterBackupInFiles(BaseTestClusterBackupInFiles):
         super().teardown_class()
 
     @classmethod
-    def restore(cls, command, input, additional_args=[], token=""):
+    def restore(cls, command, input, additional_args=[], token="", check_exit_code=True):
         backup_files_dir = os.path.join(
             yatest.common.output_path(),
             cls.test_name,
             input
         )
 
-        yatest.common.execute(
+        return yatest.common.execute(
             [
                 backup_bin(),
                 "--verbose",
@@ -2117,12 +2203,13 @@ class BaseTestMultipleClusterBackupInFiles(BaseTestClusterBackupInFiles):
             + command
             + ["--input", backup_files_dir, "-w", "240s"]
             + additional_args,
-            env={"YDB_TOKEN": token}
+            env={"YDB_TOKEN": token},
+            check_exit_code=check_exit_code,
         )
 
     @classmethod
-    def restore_cluster_backup(cls, input="backup_files_dir", additional_args=[]):
-        cls.restore(
+    def restore_cluster_backup(cls, input="backup_files_dir", additional_args=[], check_exit_code=True):
+        return cls.restore(
             [
                 "--database", cls.restore_root_dir,
                 "admin", "cluster", "restore"
@@ -2130,6 +2217,7 @@ class BaseTestMultipleClusterBackupInFiles(BaseTestClusterBackupInFiles):
             input,
             additional_args,
             token=cls.restore_cluster.config.default_clusteradmin,
+            check_exit_code=check_exit_code,
         )
 
     @classmethod
@@ -2143,6 +2231,15 @@ class BaseTestMultipleClusterBackupInFiles(BaseTestClusterBackupInFiles):
             input,
             additional_args
         )
+
+    @classmethod
+    def restored_group_members(cls):
+        with ydb.QuerySessionPool(cls.restore_driver, size=1) as pool:
+            members, = pool.execute_with_retries(f"""
+                SELECT GroupSid, MemberSid FROM `{cls.restore_database}/.sys/auth_group_members`
+                WHERE GroupSid IN ("dbadmins"u, "people"u);
+            """)
+            return {(row.GroupSid, row.MemberSid) for row in members.rows}
 
 
 class TestClusterBackupRestore(BaseTestMultipleClusterBackupInFiles):
@@ -2164,10 +2261,22 @@ class TestClusterBackupRestore(BaseTestMultipleClusterBackupInFiles):
             "Root/db1/alter_group.sql",
         ])
 
+        # An interrupted tenant dump must fail the whole command, even when the cluster
+        # metadata is complete. Retry the same restore once the copy is complete.
+        tenant_dump = os.path.join(yatest.common.output_path(), self.test_name, "backup_files_dir", "Root", "db1")
+        marker = os.path.join(tenant_dump, "incomplete")
+        open(marker, "w").close()
+        failed = self.restore_cluster_backup(check_exit_code=False)
+        assert failed.exit_code != 0
+        error = failed.std_err.decode("utf-8")
+        assert "There is incomplete file in folder" in error and tenant_dump in error, error
+        os.remove(marker)
         self.restore_cluster_backup()
 
         self.restore_cluster.wait_tenant_up(self.restore_database, self.cluster.config.default_clusteradmin)
         self.restore_driver.wait(timeout=10)
+        # The cluster dump only includes administrators of the tenant.
+        assert self.restored_group_members() == {("dbadmins", "dbadmin1"), ("dbadmins", "dbadmin2")}
 
 
 class TestDatabaseBackupRestore(BaseTestMultipleClusterBackupInFiles):
@@ -2269,7 +2378,20 @@ class TestDatabaseBackupRestore(BaseTestMultipleClusterBackupInFiles):
         self.restore_cluster.wait_tenant_up(self.restore_database, self.cluster.config.default_clusteradmin)
         self.restore_driver.wait(timeout=10)
 
+        # The cluster backup only recreates the tenant and its access policy.
+        tenant = self.restore_driver.scheme_client.list_directory(self.restore_database)
+        assert "table" not in {entry.name for entry in tenant.children}
         self.restore_database_backup(input="database_backup")
+        assert self.restored_group_members() == {
+            ("dbadmins", "dbadmin1"), ("dbadmins", "dbadmin2"), ("people", "alice"), ("people", "bob"),
+        }
+
+        def read_table(driver, database):
+            session = driver.table_client.session().create()
+            return [row for part in session.read_table(f"{database}/table", ordered=True) for row in part.rows]
+
+        original = read_table(self.driver, self.database)
+        assert original and read_table(self.restore_driver, self.restore_database) == original
 
 
 class TestRestoreReplaceOption(BaseTestBackupInFiles):
@@ -2297,22 +2419,43 @@ class TestRestoreReplaceOption(BaseTestBackupInFiles):
                     (1000, "Alice", 100), (1001, "Alice", 110), (1002, "Bob", 120);
             """)
             pool.execute_with_retries(f"""
+                PRAGMA TablePathPrefix = '{source}';
+                CREATE VIEW `{source}/order_details` WITH security_invoker = TRUE AS
+                SELECT id, customer, amount FROM orders;
+            """)
+            pool.execute_with_retries(f"""
                 CREATE VIEW `{source}/alice_orders` WITH security_invoker = TRUE AS
-                SELECT id, amount FROM `{source}/orders` WHERE customer = "Alice"u;
+                SELECT id, amount FROM `{source}/order_details` WHERE customer = "Alice"u;
             """)
 
             def read_alice_orders(path):
                 result, = pool.execute_with_retries(f"SELECT id, amount FROM `{path}/alice_orders` ORDER BY id;")
                 return [(row.id, row.amount) for row in result.rows]
 
+            # A selective backup missing an intermediate view cannot be restored.
+            partial = output_path(self.test_name, "partial")
+            self.execute_ydb_cli_command([
+                "tools", "dump", "--path", source, "--output", partial, "--exclude", "order_details$",
+            ])
+            assert sorted(os.listdir(partial)) == ["alice_orders", "orders"]
+            result = self.execute_ydb_cli_command([
+                "tools", "restore", "--path", destination, "--input", partial,
+            ], check_exit_code=False)
+            assert result.exit_code != 0
+            assert f"{destination}/order_details" in result.stderr, result.stderr
+            assert self.scheme_listdir("/Root") == ["workspace"]
+
             backup_dir = output_path(self.test_name, "backup_files_dir")
             self.execute_ydb_cli_command(["tools", "dump", "--path", source, "--output", backup_dir])
-            assert sorted(os.listdir(backup_dir)) == ["alice_orders", "orders"]
+            assert sorted(os.listdir(backup_dir)) == ["alice_orders", "order_details", "orders"]
 
             restore = [
                 "tools", "restore", "--path", "./restoration/point", "--input", backup_dir,
                 "--import-data", "--upload-batch-bytes", "32",
             ]
+            invalid = self.execute_ydb_cli_command(restore + ["--verify-existence"], check_exit_code=False)
+            assert invalid.exit_code != 0
+            assert "--verify-existence option must be used together with the --replace" in invalid.stderr
             result = self.execute_ydb_cli_command(restore + ["--dry-run"], check_exit_code=False)
             assert result.exit_code != 0
             assert self.scheme_listdir("/Root") == ["workspace"]
@@ -2351,6 +2494,15 @@ class TestRestoreReplaceOption(BaseTestBackupInFiles):
                 result = self.execute_ydb_cli_command(restore + ["--replace"] + flags, check_exit_code=False)
                 assert result.exit_code != 0
                 assert self.scheme_listdir("/Root/restoration") == []
+
+            # A directory reusing the table name must survive a failed replacement.
+            self.driver.scheme_client.make_directory(f"{destination}/orders/receipts")
+            result = self.execute_ydb_cli_command(restore + ["--replace"], check_exit_code=False)
+            assert result.exit_code != 0
+            assert "Type mismatch" in result.stderr and f"{destination}/orders" in result.stderr, result.stderr
+            assert self.scheme_listdir(destination) == ["orders"]
+            assert self.scheme_listdir(f"{destination}/orders") == ["receipts"]
+            self.execute_ydb_cli_command(["scheme", "rmdir", "--force", "--recursive", destination])
 
             self.execute_ydb_cli_command(restore + ["--replace"])
             assert are_tables_the_same(session, self.driver.scheme_client, f"{source}/orders", f"{destination}/orders")
@@ -2438,6 +2590,8 @@ class TestRestoreExternalDataSource(BaseTestBackupInFiles):
             assert {path: describe(path) for path in current_objects} == current_objects
 
             pool.execute_with_retries(f"DROP EXTERNAL TABLE `{preview}`;")
+            self.execute_ydb_cli_command(restore + ["--dry-run"])
+            assert describe(archive) == current_objects[archive]
             self.execute_ydb_cli_command(restore)
             restored_archive = describe(archive)
             for field in ("data_source_path", "source_type", "location", "columns", "content"):
@@ -2577,16 +2731,26 @@ class TestReplaceSysACLOptionEnabled(BaseTestReplaceSysACLOption):
         self.ydb_cli(['tools', 'dump', '--path', '/Root', '--output', backup_files_dir])
         assert_that(os.listdir(backup_files_dir), contains_inanyorder('.sys', 'folder'))
 
-        # Remove directory
-        self.driver.scheme_client.remove_directory('/Root/folder')
-
         # Modify permissions on '.sys' dir and 'partition_stats' sys view
         new_permissions_settings = ydb.ModifyPermissionsSettings()\
             .clear_permissions()\
             .change_owner('user1')
 
-        self.driver.scheme_client.modify_permissions('/Root/.sys', new_permissions_settings)
-        self.driver.scheme_client.modify_permissions('/Root/.sys/partition_stats', new_permissions_settings)
+        sys_paths = ('/Root/.sys', '/Root/.sys/partition_stats')
+        for path in sys_paths:
+            self.driver.scheme_client.modify_permissions(path, new_permissions_settings)
+
+        # The preview must preserve both the owner and local permissions.
+        self.ydb_cli([
+            "tools", "restore", "--path", "/Root", "--input", backup_files_dir,
+            "--replace", "--replace-sys-acl", "true", "--dry-run",
+        ])
+        for path in sys_paths:
+            desc = self.driver.scheme_client.describe_path(path)
+            assert desc.owner == 'user1', path
+            assert not desc.permissions, path
+
+        self.driver.scheme_client.remove_directory('/Root/folder')
 
         # Restore the domain
         self.ydb_cli(['tools', 'restore', '--path', '/Root', '--input', backup_files_dir, '--replace-sys-acl', 'true'])

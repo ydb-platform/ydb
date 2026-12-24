@@ -425,6 +425,9 @@ namespace NKikimr {
 
         void TSyncLog::GetOwnedChunks(TSet<TChunkIdx>& chunks) const {
             DiskRecLog.GetOwnedChunks(chunks);
+            for (const auto& [chunkIdx, _] : ChunksToExtract) {
+                chunks.insert(chunkIdx);
+            }
         }
 
         ////////////////////////////////////////////////////////////////////////

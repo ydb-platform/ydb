@@ -1,0 +1,5 @@
+SELECT
+    ListLast(ListSkip(ListFromRange(first_value, end_value), 2ul)) AS value
+FROM
+    Input
+;

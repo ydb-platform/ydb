@@ -136,9 +136,22 @@ public:
                 tablet.State = ETabletState::GroupAssignment;
             }
             tablet.ChannelProfileReassignReason = NKikimrHive::TEvReassignTablet::HIVE_REASSIGN_REASON_NO;
+            // Units that keep their group store a pointer into BoundChannels. Release them
+            // before the vector is replaced, then acquire them again against the new bindings.
+            std::bitset<MAX_TABLET_CHANNELS> keptChannels;
+            for (ui32 channelId = 0; channelId < tablet.BoundChannels.size(); ++channelId) {
+                if (!newChannels.test(channelId) && tablet.ReleaseAllocationUnit(channelId)) {
+                    keptChannels.set(channelId);
+                }
+            }
             tablet.BoundChannels = BoundChannels;
             for (auto& bind : tablet.BoundChannels) {
                 Self->InitDefaultChannelBind(bind);
+            }
+            for (ui32 channelId = 0; channelId < tablet.BoundChannels.size(); ++channelId) {
+                if (keptChannels.test(channelId)) {
+                    tablet.AcquireAllocationUnit(channelId);
+                }
             }
             db.Table<Schema::Tablet>().Key(TabletId)
                 .Update<Schema::Tablet::State, Schema::Tablet::ReassignReason, Schema::Tablet::ActorsToNotify>(
@@ -185,7 +198,7 @@ public:
         SideEffects.Send(Sender, reply.Release(), 0, Cookie);
     }
 
-    void ProcessTablet(TLeaderTabletInfo& tablet) {
+    void ProcessTablet(TLeaderTabletInfo& tablet, TTransactionContext& txc) {
         if (tablet.IsReadyToAssignGroups()) {
             if (!std::exchange(tablet.IsMarkedForReassign, true)) {
                 Self->UpdateCounterTabletsReassigning(+1);
@@ -193,10 +206,7 @@ public:
             tablet.InitiateAssignTabletGroups();
         } else if (tablet.IsBootingSuppressed()) {
             // Tablet will never boot, so notify about creation right now
-            for (const TActorId& actor : tablet.ActorsToNotify) {
-                SideEffects.Send(actor, new TEvHive::TEvTabletCreationResult(NKikimrProto::OK, TabletId));
-            }
-            tablet.ActorsToNotify.clear();
+            tablet.NotifyTabletCreated(txc, SideEffects);
         } else {
             tablet.TryToBoot();
         }
@@ -358,7 +368,7 @@ public:
                     tablet->FollowerGroups.erase(followerGroupsEnd, tablet->FollowerGroups.end());
 
                     Self->CreateTabletFollowers(*tablet, db, SideEffects);
-                    ProcessTablet(*tablet);
+                    ProcessTablet(*tablet, txc);
 
                     YDB_LOG_DEBUG("THive::TTxCreateTablet::Execute existing tablet updated successfully",
                         {"logPrefix", GetLogPrefix()},
@@ -554,7 +564,7 @@ public:
             }
         }
 
-        ProcessTablet(tablet);
+        ProcessTablet(tablet, txc);
 
         return true;
     }

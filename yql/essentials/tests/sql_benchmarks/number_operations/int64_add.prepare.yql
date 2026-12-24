@@ -1,0 +1,6 @@
+SELECT
+    index AS left_value,
+    Unwrap(index / 2) AS right_value
+FROM
+    Input
+;

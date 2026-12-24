@@ -13,6 +13,7 @@ namespace NYdb::NConsoleClient {
     namespace {
         constexpr i64 MessagesLimitUnlimited = -1;
         constexpr i64 MessagesLimitNonStreamingFormatDefault = 10;
+        constexpr TDuration DefaultCommitTimeout = TDuration::Seconds(30);
 
         bool IsStreamingFormat(EMessagingFormat format) {
             return format == EMessagingFormat::NewlineDelimited ||
@@ -344,6 +345,30 @@ namespace NYdb::NConsoleClient {
         }
         // CSV and TSV are streaming formats - rows already output in HandleReceivedMessage
         output.Flush();
+
+        if (CommitError_) {
+            throw yexception() << *CommitError_;
+        }
+
+        // Commit() is asynchronous. Keep the stream open until the server has
+        // acknowledged the last exported offset of every partition session.
+        if (!PendingCommits_.empty()) {
+            MessagesLeft_ = 0;
+            const auto deadline = (closeTimeout == TDuration::Max() ? DefaultCommitTimeout : closeTimeout).ToDeadLine();
+            while (!PendingCommits_.empty()) {
+                if (TInstant::Now() >= deadline || !ReadSession_->WaitEvent().Wait(deadline)) {
+                    const auto& [sessionId, pending] = *PendingCommits_.begin();
+                    throw yexception() << "Timed out waiting for topic offset commit acknowledgements"
+                                       << " (partition session " << sessionId << ", offset " << pending.Offset << ")";
+                }
+                for (auto& event : ReadSession_->GetEvents(false)) {
+                    if (HandleEvent(event, output) != EXIT_SUCCESS) {
+                        throw yexception() << CommitError_.value_or("Read session closed before topic offset commits were acknowledged");
+                    }
+                }
+            }
+            closeTimeout = deadline - TInstant::Now();
+        }
         bool success = ReadSession_->Close(closeTimeout);
         if (!success) {
             throw yexception() << "Failed to close read session\n";
@@ -391,7 +416,7 @@ namespace NYdb::NConsoleClient {
 
     int TTopicReader::HandleDataReceivedEvent(NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent* event, IOutputStream& output) {
         ui64 sessionId = event->GetPartitionSession()->GetPartitionSessionId();
-        if (!HasSession(sessionId)) {
+        if (MessagesLeft_ == 0 || !HasSession(sessionId)) {
             return EXIT_SUCCESS;
         }
 
@@ -429,6 +454,7 @@ namespace NYdb::NConsoleClient {
 
         if (ReaderParams_.Commit()) {
             defCommit.Commit();
+            PendingCommits_[sessionId].Offset = *ActivePartitionSessions_[sessionId].LastReadOffset + 1;
         }
         LastMessageReceivedTs_ = Now();
 
@@ -461,8 +487,13 @@ namespace NYdb::NConsoleClient {
     }
 
     int TTopicReader::HandleCommitOffsetAcknowledgementEvent(NTopic::TReadSessionEvent::TCommitOffsetAcknowledgementEvent* event) {
-        Y_UNUSED(event);
-
+        auto it = PendingCommits_.find(event->GetPartitionSession()->GetPartitionSessionId());
+        if (it != PendingCommits_.end() && event->GetCommittedOffset() >= it->second.Offset) {
+            if (it->second.DeferredStop) {
+                it->second.DeferredStop->Confirm();
+            }
+            PendingCommits_.erase(it);
+        }
         return EXIT_SUCCESS;
     }
 
@@ -505,36 +536,47 @@ namespace NYdb::NConsoleClient {
     }
 
     int TTopicReader::HandleStopPartitionSessionEvent(NTopic::TReadSessionEvent::TStopPartitionSessionEvent* event) {
-        if (!HasSession(event->GetPartitionSession()->GetPartitionSessionId())) {
+        const auto sessionId = event->GetPartitionSession()->GetPartitionSessionId();
+        if (!HasSession(sessionId)) {
             return EXIT_SUCCESS;
         }
 
-        event->Confirm();
+        if (auto* pending = MapFindPtr(PendingCommits_, sessionId)) {
+            // Confirming the stop releases the session and prevents further acknowledgements.
+            pending->DeferredStop = *event;
+        } else {
+            event->Confirm();
+        }
 
-        auto f = ActivePartitionSessions_.find(event->GetPartitionSession()->GetPartitionSessionId());
-        if (f->second.ReadingStatus == EReadingStatus::PartitionWithData) {
-            --PartitionsBeingRead_;
-        }
-        ActivePartitionSessions_.erase(event->GetPartitionSession()->GetPartitionSessionId());
-        if (PartitionsBeingRead_ == 0) {
-            AllPartitionsAreFullyReadTime = TInstant::Now();
-        }
+        RemovePartitionSession(sessionId);
         return EXIT_SUCCESS;
     }
 
     int TTopicReader::HandlePartitionSessionClosedEvent(NTopic::TReadSessionEvent::TPartitionSessionClosedEvent *event) {
-        if (!HasSession(event->GetPartitionSession()->GetPartitionSessionId())) {
-            return EXIT_SUCCESS;
+        const auto sessionId = event->GetPartitionSession()->GetPartitionSessionId();
+        RemovePartitionSession(sessionId);
+        if (auto it = PendingCommits_.find(sessionId); it != PendingCommits_.end()) {
+            // Let Run return so Close can flush buffered rows, including those already committed.
+            CommitError_ = TStringBuilder() << "Partition " << event->GetPartitionSession()->GetPartitionId()
+                                            << " closed before the commit of offset " << it->second.Offset << " was acknowledged";
+            PendingCommits_.erase(it);
+            return EXIT_FAILURE;
         }
+        return EXIT_SUCCESS;
+    }
 
-        if (ActivePartitionSessions_[event->GetPartitionSession()->GetPartitionSessionId()].ReadingStatus == EReadingStatus::PartitionWithData) {
+    void TTopicReader::RemovePartitionSession(ui64 sessionId) {
+        auto it = ActivePartitionSessions_.find(sessionId);
+        if (it == ActivePartitionSessions_.end()) {
+            return;
+        }
+        if (it->second.ReadingStatus == EReadingStatus::PartitionWithData) {
             --PartitionsBeingRead_;
         }
-        ActivePartitionSessions_.erase(event->GetPartitionSession()->GetPartitionSessionId());
+        ActivePartitionSessions_.erase(it);
         if (PartitionsBeingRead_ == 0) {
             AllPartitionsAreFullyReadTime = TInstant::Now();
         }
-        return EXIT_SUCCESS;
     }
 
     int TTopicReader::HandleEndPartitionSessionEvent(NTopic::TReadSessionEvent::TEndPartitionSessionEvent *event) {

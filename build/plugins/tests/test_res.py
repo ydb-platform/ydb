@@ -175,6 +175,34 @@ def test_ya_tools_conf_collects_selected_tools(tmp_path):
     ]
 
 
+def test_ya_tools_conf_collects_selected_tools_runner(tmp_path):
+    conf_dir = tmp_path / 'conf'
+    tool_dir = conf_dir / 'tools' / 'tools'
+    write_json(
+        tool_dir / 'selected.tool.json',
+        {'tool': {'type': 'simple', 'definition': {'formula': {}, 'runner': ['runners', 'launch.v1']}}},
+    )
+    write_json(tool_dir / 'runners.tool.json', {'tool': {'type': 'parent'}})
+    write_json(tool_dir / 'runners' / 'launch.v1.tool.json', {'tool': {'type': 'simple'}})
+    touch(tmp_path / 'build' / 'external_resources' / 'runners' / 'launch.v1' / 'resources.json')
+
+    unit = FakeUnit(str(tmp_path))
+    res._YA_TOOLS_CONF(unit, 'conf', 'selected', 'runners')
+
+    assert unit.resource_files == [
+        [
+            'PREFIX',
+            'yatools',
+            'STRIP',
+            'conf',
+            'conf/tools/tools/runners.tool.json',
+            'conf/tools/tools/runners/launch.v1.tool.json',
+            'conf/tools/tools/selected.tool.json',
+        ],
+        'build/external_resources/runners/launch.v1/resources.json',
+    ]
+
+
 def test_ya_tools_conf_reports_invalid_selected_tools(tmp_path, monkeypatch):
     conf_dir = tmp_path / 'conf'
     write_json(conf_dir / 'tools' / 'tools' / 'known.tool.json', {'tool': {'type': 'parent'}})

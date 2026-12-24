@@ -14,6 +14,7 @@
 
 #include <optional>
 #include <vector>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NHash {
 
@@ -42,7 +43,7 @@ private:
                     case ENoColumnPolicy::Ignore:
                         break;
                     case ENoColumnPolicy::Verify:
-                        YDB_LOG_VERIFY(false,
+                        YDB_LOG_VERIFY_OR_THROW(false,
                             {"reason", "no_column"},
                             {"columnName", colName});
                     case ENoColumnPolicy::ReturnEmpty:
@@ -72,7 +73,7 @@ public:
 
     template <class TAction>
     static void CalcForAll(const std::shared_ptr<arrow::Array>& array, const ui64 seed, const TAction& action) {
-        YDB_LOG_VERIFY(array);
+        YDB_LOG_VERIFY_OR_THROW(array);
         NArrow::SwitchType(array->type_id(), [&](const auto& type) {
             using TWrap = std::decay_t<decltype(type)>;
             using T = typename TWrap::T;
@@ -90,7 +91,7 @@ public:
                     action(CalcSimple(&value, sizeof(value), seed), idx);
                 } else {
                     static_assert(arrow::is_decimal_type<T>());
-                    YDB_LOG_VERIFY(false);
+                    YDB_LOG_VERIFY_OR_THROW(false);
                 }
             }
             return true;
@@ -138,7 +139,7 @@ public:
     std::shared_ptr<arrow::Array> ExecuteToArray(const std::shared_ptr<TDataContainer>& batch) const {
         auto builder = NArrow::MakeBuilder(arrow::TypeTraits<arrow::UInt64Type>::type_singleton());
         auto& intBuilder = static_cast<arrow::UInt64Builder&>(*builder);
-        TStatusValidator::Validate(intBuilder.Reserve(batch->num_rows()));
+        TStatusValidator::ValidateOrThrow(intBuilder.Reserve(batch->num_rows()));
 
         const auto acceptor = [&](const ui64 hash) {
             intBuilder.UnsafeAppend(hash);
@@ -148,7 +149,7 @@ public:
             return nullptr;
         }
 
-        return NArrow::TStatusValidator::GetValid(builder->Finish());
+        return NArrow::TStatusValidator::GetValidOrThrow(builder->Finish());
     }
 
     template <class TDataContainer>
@@ -160,7 +161,7 @@ public:
             result.emplace_back(hash);
         };
 
-        YDB_LOG_VERIFY(ExecuteToArrayImpl(batch, acceptor));
+        YDB_LOG_VERIFY_OR_THROW(ExecuteToArrayImpl(batch, acceptor));
         return result;
     }
 };

@@ -930,7 +930,8 @@ private:
                     .PeerActorType = "TLongTxService",
                 });
             auto longTxService = NLongTxService::MakeLongTxServiceID(SelfId().NodeId());
-            Send(longTxService, new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(Database, TableIdsForSnapshot),
+            Send(longTxService, new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(
+                Database, TableIdsForSnapshot, GetUserRequestContext()->SessionId),
                 0, 0, ExecuterStateSpan.GetTraceId());
 
             YDB_LOG_TRACE("Create temporary mvcc snapshot, become WaitSnapshotState",

@@ -7,6 +7,10 @@ SRCS(
     service_mask.h
 )
 
+PEERDIR(
+    ydb/library/actors/core
+)
+
 END()
 
 RECURSE_FOR_TESTS(

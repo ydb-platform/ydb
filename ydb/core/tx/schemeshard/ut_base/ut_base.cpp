@@ -7690,9 +7690,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
 
     }
 
-    Y_UNIT_TEST(CreateTableWithBloomFilterPrefixes) {
+    Y_UNIT_TEST_TWIN(CreateTableWithBloomFilterPrefixes, SchemeObjects) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(SchemeObjects);
         ui64 txId = 100;
 
         auto getPartitionConfig = [&]() {
@@ -7700,20 +7701,28 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
                 .GetPathDescription().GetTable().GetPartitionConfig();
         };
 
-        // Create table with bloom filter prefix and custom FPP from the start
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+        constexpr char schema[] = R"(
             Name: "Table"
             Columns { Name: "Key1" Type: "Uint64"}
             Columns { Name: "Key2" Type: "Uint64"}
             Columns { Name: "Value" Type: "Utf8"}
             KeyColumnNames: ["Key1", "Key2"]
             PartitionConfig {
-                ByKeyFilterPrefixes { PrefixLength: 1 FalsePositiveProbability: 0.02 }
+                %s
+                ByKeyFilterPrefixes { PrefixLength: %u FalsePositiveProbability: 0.02 }
             }
-        )");
+        )";
+        // Physical prefixes can coexist with a disabled full-key filter on CREATE.
+        if (!SchemeObjects) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(schema, "", 3u), {NKikimrScheme::StatusInvalidParameter});
+        }
+        TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(schema, SchemeObjects ? "" : "EnableFilterByKey: false", 1u));
         env.TestWaitNotification(runtime, txId);
         {
             auto cfg = getPartitionConfig();
+            if (!SchemeObjects) {
+                UNIT_ASSERT(cfg.HasEnableFilterByKey() && !cfg.GetEnableFilterByKey());
+            }
             UNIT_ASSERT_VALUES_EQUAL(cfg.ByKeyFilterPrefixesSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(cfg.GetByKeyFilterPrefixes(0).GetPrefixLength(), 1);
             UNIT_ASSERT_DOUBLES_EQUAL(cfg.GetByKeyFilterPrefixes(0).GetFalsePositiveProbability(), 0.02, 1e-9);

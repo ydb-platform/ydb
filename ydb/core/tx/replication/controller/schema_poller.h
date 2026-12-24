@@ -6,6 +6,7 @@
 #include <ydb/core/scheme/scheme_pathid.h>
 
 #include <util/datetime/base.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
@@ -43,16 +44,32 @@ struct TSchemaRoundRequest {
     // The version stored after the last walk, and whether the walk must run whatever the version says.
     std::optional<ui64> KnownVersion;
     bool WalkDue = true;
+    bool VersionWalkAllowed = true; // false: a changed version alone does not walk yet
     ui32 MaxInflight = 32;
+    ui32 MaxScanChecks = 64; // a round checks at most this many scans; the rest wait for later rounds
     // Topics are listed only when set (TReplicationConfig.SchemaSync.FollowTopics).
     bool FollowTopics = false;
     bool JoinNewTopics = true; // EnableTopicReplication off: keep following known topics, join no new ones
     bool RowConsistency = true;
+    TString ConsumerName;
     TString TopicMirrorError; // why topics cannot be mirrored over the source connection; empty if they can
+    // Targets made before the catalog: destinations described for adoption, streams Ready before the round.
+    TString Database;
+    TVector<TString> LegacyDstPaths;
+    THashSet<ui64> LegacyReadyStreams;
+    THashSet<TString> LegacyTopics; // canonical src paths: described even when not replicable or not joinable, for adoption to classify
+
+    struct TScanCheck {
+        ui64 TargetId = 0;
+        TString SrcPath;
+        TString StreamName;
+    };
+    TVector<TScanCheck> ScanChecks; // table and index targets whose initial scan is not confirmed yet
+    ui64 ScanCheckAfter = 0; // checks start after this target id and wrap around
+
     TPathId CdcOwner;
     ui64 DiscoveryRevision = 0;
-    bool HasCdcTargets = false;
-    std::optional<bool> RegisteredCdc;
+    std::optional<bool> RegisterCdc;
 };
 
 IActor* CreateSchemaPoller(const TActorId& parent, ui64 rid, ui64 roundId, const TActorId& proxy,

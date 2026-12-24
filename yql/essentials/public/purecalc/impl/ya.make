@@ -6,4 +6,9 @@ PEERDIR(
     yql/essentials/public/purecalc/abi/impl
 )
 
+PEERDIR_FROM_POLICY(
+    ALLOW
+    logfeller/lib/purecalc$
+)
+
 END()

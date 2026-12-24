@@ -72,43 +72,6 @@ private:
 
 }; // TPropose
 
-TPath::TChecker CheckTableForAlter(const TPath& tablePath, bool disableForSwitchover) {
-    const auto checks = tablePath.Check();
-    checks
-        .NotEmpty()
-        .NotUnderDomainUpgrade()
-        .IsAtLocalSchemeShard()
-        .IsResolved()
-        .NotDeleted()
-        .IsTable();
-
-    if (!disableForSwitchover) {
-        checks.NotAsyncReplicaTable();
-    }
-
-    // Allow CDC operations during outgoing incremental restore.
-    if (checks && tablePath.IsUnderOperation() && !tablePath.IsUnderOutgoingIncrementalRestore()) {
-        checks.NotUnderOperation();
-    }
-
-    if (checks && !tablePath.IsInsideTableIndexPath()) {
-        checks.IsCommonSensePath();
-    }
-
-    return checks;
-}
-
-bool CheckTableForAlter(const TPath& tablePath, const TTxTransaction& tx, TProposeResponse& result) {
-    const bool disableForSwitchover = tx.GetAlterCdcStream().HasDisable() && tx.HasExpectedReplicationOwnerPathId();
-    const auto checks = CheckTableForAlter(tablePath, disableForSwitchover);
-    checks.NotUnderDeleting();
-    if (!checks) {
-        result.SetError(checks.GetStatus(), checks.GetError());
-        return false;
-    }
-    return true;
-}
-
 class TAlterCdcStream: public TSubOperation {
     virtual const char* Name() const override final { return "TAlterCdcStream"; }
 
@@ -169,8 +132,32 @@ public:
         }
 
         const auto tablePath = streamPath.Parent();
-        if (!CheckTableForAlter(tablePath, Transaction, *result)) {
-            return result;
+        {
+            const auto checks = tablePath.Check();
+            checks
+                .NotEmpty()
+                .NotUnderDomainUpgrade()
+                .IsAtLocalSchemeShard()
+                .IsResolved()
+                .NotDeleted()
+                .IsTable()
+                .NotAsyncReplicaTable()
+                .NotUnderDeleting();
+
+            // Allow CDC operations on tables that are under incremental backup/restore
+            if (checks && tablePath.IsUnderOperation() &&
+                !tablePath.IsUnderOutgoingIncrementalRestore()) {
+                checks.NotUnderOperation();
+            }
+
+            if (checks && !tablePath.IsInsideTableIndexPath()) {
+                checks.IsCommonSensePath();
+            }
+
+            if (!checks) {
+                result->SetError(checks.GetStatus(), checks.GetError());
+                return result;
+            }
         }
 
         Y_ABORT_UNLESS(context.SS->CdcStreams.contains(streamPath.Base()->PathId));
@@ -387,8 +374,32 @@ public:
         auto result = MakeHolder<TProposeResponse>(NKikimrScheme::StatusAccepted, ui64(OperationId.GetTxId()), context.SS->TabletID());
 
         const auto tablePath = TPath::Resolve(workingDir, context.SS).Child(tableName, TPath::TSplitChildTag{});
-        if (!CheckTableForAlter(tablePath, Transaction, *result)) {
-            return result;
+        {
+            const auto checks = tablePath.Check();
+            checks
+                .NotEmpty()
+                .NotUnderDomainUpgrade()
+                .IsAtLocalSchemeShard()
+                .IsResolved()
+                .NotDeleted()
+                .IsTable()
+                .NotAsyncReplicaTable()
+                .NotUnderDeleting();
+
+            // Allow CDC operations on tables that are under incremental backup/restore
+            if (checks && tablePath.IsUnderOperation() &&
+                !tablePath.IsUnderOutgoingIncrementalRestore()) {
+                checks.NotUnderOperation();
+            }
+
+            if (checks && !tablePath.IsInsideTableIndexPath()) {
+                checks.IsCommonSensePath();
+            }
+
+            if (!checks) {
+                result->SetError(checks.GetStatus(), checks.GetError());
+                return result;
+            }
         }
 
         const auto streamPath = tablePath.Child(streamName);
@@ -491,12 +502,30 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoAlterStreamPathChecks(
         const TOperationId& opId,
         const TPath& workingDirPath,
         const TString& tableName,
-        const TString& streamName,
-        bool disableForSwitchover)
+        const TString& streamName)
 {
     const auto tablePath = workingDirPath.Child(tableName, TPath::TSplitChildTag{});
     {
-        const auto checks = CheckTableForAlter(tablePath, disableForSwitchover);
+        const auto checks = tablePath.Check();
+        checks
+            .NotEmpty()
+            .NotUnderDomainUpgrade()
+            .IsAtLocalSchemeShard()
+            .IsResolved()
+            .NotDeleted()
+            .IsTable()
+            .NotAsyncReplicaTable();
+
+        // Allow CDC operations on tables that are under incremental backup/restore
+        if (checks && tablePath.IsUnderOperation() &&
+            !tablePath.IsUnderOutgoingIncrementalRestore()) {
+            checks.NotUnderOperation();
+        }
+
+        if (checks && !tablePath.IsInsideTableIndexPath()) {
+            checks.IsCommonSensePath();
+        }
+
         if (!checks) {
             return CreateReject(opId, checks.GetStatus(), checks.GetError());
         }
@@ -527,26 +556,26 @@ void DoAlterStream(
         const NKikimrSchemeOp::TAlterCdcStream& op,
         const TOperationId& opId,
         const TPath& workingDirPath,
-        const TPath& tablePath,
-        const TPathId& switchoverOwner)
+        const TPath& tablePath)
 {
-    const auto makeTx = [&](const TPath& path, NKikimrSchemeOp::EOperationType type) {
-        auto tx = TransactionTemplate(path.PathString(), type);
-        tx.MutableAlterCdcStream()->CopyFrom(op);
-        if (switchoverOwner) {
-            switchoverOwner.ToProto(tx.MutableExpectedReplicationOwnerPathId());
-        }
+    {
+        auto outTx = TransactionTemplate(tablePath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpAlterCdcStreamImpl);
+        outTx.MutableAlterCdcStream()->CopyFrom(op);
         if (op.HasGetReady()) {
-            tx.MutableLockGuard()->SetOwnerTxId(op.GetGetReady().GetLockTxId());
+            outTx.MutableLockGuard()->SetOwnerTxId(op.GetGetReady().GetLockTxId());
         }
-        return tx;
-    };
 
-    const auto streamTx = makeTx(tablePath, NKikimrSchemeOp::ESchemeOpAlterCdcStreamImpl);
-    result.push_back(CreateAlterCdcStreamImpl(NextPartId(opId, result), streamTx));
+        result.push_back(CreateAlterCdcStreamImpl(NextPartId(opId, result), outTx));
+    }
+    {
+        auto outTx = TransactionTemplate(workingDirPath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpAlterCdcStreamAtTable);
+        outTx.MutableAlterCdcStream()->CopyFrom(op);
+        if (op.HasGetReady()) {
+            outTx.MutableLockGuard()->SetOwnerTxId(op.GetGetReady().GetLockTxId());
+        }
 
-    const auto tableTx = makeTx(workingDirPath, NKikimrSchemeOp::ESchemeOpAlterCdcStreamAtTable);
-    result.push_back(CreateAlterCdcStreamAtTable(NextPartId(opId, result), tableTx, op.HasGetReady()));
+        result.push_back(CreateAlterCdcStreamAtTable(NextPartId(opId, result), outTx, op.HasGetReady()));
+    }
 }
 
 } // namespace NCdc
@@ -584,23 +613,12 @@ TVector<ISubOperation::TPtr> CreateAlterCdcStream(TOperationId opId, const TTxTr
 
     const auto workingDirPath = TPath::Resolve(tx.GetWorkingDir(), context.SS);
 
-    const bool disableForSwitchover = tx.GetInternal() && op.HasDisable() && tx.HasExpectedReplicationOwnerPathId();
-    const auto checksResult = DoAlterStreamPathChecks(opId, workingDirPath, tableName, streamName, disableForSwitchover);
+    const auto checksResult = DoAlterStreamPathChecks(opId, workingDirPath, tableName, streamName);
     if (std::holds_alternative<ISubOperation::TPtr>(checksResult)) {
         return {std::get<ISubOperation::TPtr>(checksResult)};
     }
 
     const auto [tablePath, streamPath] = std::get<TStreamPaths>(checksResult);
-    TPathId switchoverOwner;
-    if (disableForSwitchover) {
-        const auto& config = context.SS->Tables.at(tablePath.Base()->PathId)->ReplicationConfig();
-        switchoverOwner = TPathId::FromProto(tx.GetExpectedReplicationOwnerPathId());
-        const bool owned = switchoverOwner.OwnerId && switchoverOwner.LocalPathId && config.HasOwnerPathId()
-            && TPathId::FromProto(config.GetOwnerPathId()) == switchoverOwner;
-        if (!owned || config.GetMode() != NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY) {
-            return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, "CDC switchover requires the replica table owner")};
-        }
-    }
 
     TString errStr;
     if (!context.SS->CheckApplyIf(tx, errStr)) {
@@ -613,7 +631,7 @@ TVector<ISubOperation::TPtr> CreateAlterCdcStream(TOperationId opId, const TTxTr
 
     TVector<ISubOperation::TPtr> result;
 
-    DoAlterStream(result, op, opId, workingDirPath, tablePath, switchoverOwner);
+    DoAlterStream(result, op, opId, workingDirPath, tablePath);
 
     if (op.HasGetReady()) {
         auto outTx = TransactionTemplate(workingDirPath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpDropLock);

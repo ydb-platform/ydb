@@ -19,6 +19,7 @@ SRCS(
     circlebuf_ut.cpp
     memusage_ut.cpp
     vdisk_config_ut.cpp
+    vdisk_costmodel_ut.cpp
     vdisk_events_ut.cpp
     vdisk_histogram_latency_ut.cpp
     vdisk_lsnmngr_ut.cpp

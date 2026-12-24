@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <deque>
+#include <memory>
 
 namespace NYdb::inline Dev::NFederatedTopic {
 
@@ -153,6 +154,21 @@ private:
     TAdaptiveLock Lock;
     std::unordered_map<NTopic::TPartitionSession*, TFederatedPartitionSession::TPtr> FederatedPartitionSessions;
     std::shared_ptr<TFederatedDbState> FederationState;
+};
+
+// Two signals may already have left the subscription manager when WaitAny
+// unsubscribes. Only the winner may enter WaitAny: a losing data signal can
+// hold the partition lock that Close needs in the wakeup subscriber.
+class TReadSessionWaitExecutor {
+public:
+    void operator()(const NThreading::TFuture<void>& future, auto& callback) const noexcept {
+        if (!Done->exchange(true, std::memory_order_relaxed)) {
+            callback(future);
+        }
+    }
+
+private:
+    std::shared_ptr<std::atomic<bool>> Done = std::make_shared<std::atomic<bool>>(false);
 };
 
 class TFederatedReadSessionImpl : public NTopic::TEnableSelfContext<TFederatedReadSessionImpl> {

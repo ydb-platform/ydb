@@ -9,22 +9,23 @@
 #include <cstdlib>
 #include <format>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace NYdb {
 namespace {
 
 void CheckEmbedding(NQuery::TQueryClient& client, const std::string& type,
-    const TValue& values, const TValue& embedding) {
-    SCOPED_TRACE(type);
+    const TValue& values, const TValue& embedding, std::string_view format = "Float") {
+    SCOPED_TRACE(std::format("{} as {}Vector", type, format));
 
     const auto query = std::format(R"(
-        DECLARE $values AS List<{}>;
+        DECLARE $values AS List<{0}>;
         DECLARE $embedding AS Bytes;
-        SELECT $embedding = Untag(Knn::ToBinaryStringFloat(
+        SELECT $embedding = Untag(Knn::ToBinaryString{1}(
             ListMap($values, ($value) -> (CAST($value AS Float)))
-        ), "FloatVector");
-    )", type);
+        ), "{1}Vector");
+    )", type, format);
     const auto params = TParamsBuilder()
         .AddParam("$values", values)
         .AddParam("$embedding", embedding)
@@ -60,6 +61,16 @@ TEST(Embedding, MatchesKnnSerialization) {
     CheckEmbedding(client, "Double",
         TValueBuilder().BeginList().AddListItem().Double(-2.5).AddListItem().Double(1.00000001).EndList().Build(),
         NValueHelpers::Embedding(std::vector<double>{-2.5, 1.00000001}));
+
+    const std::array fp8Values = {1.0625f, 1.12501f, -2.0f, 0x1p-9f, 0x1p-16f, 100000.0f};
+    TValueBuilder listBuilder;
+    listBuilder.BeginList();
+    for (const float value : fp8Values) {
+        listBuilder.AddListItem().Float(value);
+    }
+    const auto list = listBuilder.EndList().Build();
+    CheckEmbedding(client, "Float", list, NValueHelpers::EmbeddingFloat8E4M3(fp8Values), "Float8E4M3");
+    CheckEmbedding(client, "Float", list, NValueHelpers::EmbeddingFloat8E5M2(fp8Values), "Float8E5M2");
 }
 
 } // namespace NYdb

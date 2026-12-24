@@ -23,7 +23,7 @@ namespace NKikimr::NStorage {
 
         bool IsUseful() const {
             return Record.BoundNodesSize() || Record.DeletedBoundNodeIdsSize() || Record.HasCacheUpdate()
-                || Record.HasSubtreeHeight() || Record.HasRequestedCommittedConfigGeneration();
+                || Record.HasSubtreeHeight() || Record.HasRequestedCommittedConfigGeneration() || Record.HasVotingLayout();
         }
     };
 
@@ -141,6 +141,7 @@ namespace NKikimr::NStorage {
             std::shared_ptr<const NKikimrBlobStorage::TStorageConfig> Config;
             bool Commit;
             std::optional<TString> VotingCluster = {};
+            std::optional<ui64> ExpectedGuid = {};
         };
 
         TString Path;
@@ -179,6 +180,7 @@ namespace NKikimr::NStorage {
         std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> Record;
         ECheckpointRetry CheckpointRetry = ECheckpointRetry::Uncertain;
         TString VotePath;
+        bool EmptyVoter = false;
         ui64 HigherRound = 0;
 
         TEvNodeWardenWriteMetadataResult(std::optional<ui64> guid, NPDisk::EPDiskMetadataOutcome outcome,

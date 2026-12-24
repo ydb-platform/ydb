@@ -1,0 +1,6 @@
+SELECT
+    index AS start_value,
+    index + 32L AS end_value
+FROM
+    Input
+;

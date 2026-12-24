@@ -13,8 +13,11 @@
 
 #include <util/string/builder.h>
 #include <util/string/join.h>
+#include <util/system/compiler.h>
 
 #include <array>
+#include <cstdint>
+#include <utility>
 
 
 namespace NKikimr::NFormats {
@@ -22,30 +25,35 @@ namespace NKikimr::NFormats {
 namespace {
 class TimestampIntParser: public arrow::TimestampParser {
 public:
-    TimestampIntParser() {}
-
     bool operator()(const char* s, size_t length, arrow::TimeUnit::type out_unit,
         int64_t* out) const override {
         int64_t unitsCount;
         if (!TryFromString(TString(s, length), unitsCount)) {
             return false;
         }
-        *out = unitsCount;
+        int64_t scale = 1;
         switch (out_unit) {
             case arrow::TimeUnit::NANO:
-                *out *= 1000000000;
+                scale = 1000000000;
                 break;
             case arrow::TimeUnit::MICRO:
-                *out *= 1000000;
+                scale = 1000000;
                 break;
             case arrow::TimeUnit::MILLI:
-                *out *= 1000;
+                scale = 1000;
                 break;
             case arrow::TimeUnit::SECOND:
-                *out *= 1;
                 break;
         }
+#if Y_HAS_BUILTIN(__builtin_mul_overflow)
+        return !__builtin_mul_overflow(unitsCount, scale, out);
+#else
+        if (unitsCount < INT64_MIN / scale || unitsCount > INT64_MAX / scale) {
+            return false;
+        }
+        *out = unitsCount * scale;
         return true;
+#endif
     }
 
     const char* kind() const override { return "ts_int"; }
@@ -110,15 +118,22 @@ TArrowCSV::TArrowCSV(const TColummns& columns, bool header, const std::set<std::
 namespace {
 
     template<class TBuilder, class TOriginalArray>
-    std::shared_ptr<arrow::Array> ConvertArray(std::shared_ptr<arrow::ArrayData> data, ui64 dev) {
+    std::shared_ptr<arrow::Array> ConvertArray(std::shared_ptr<arrow::ArrayData> data, i64 divisor, int64_t& overflowRow) {
         auto originalArr = std::make_shared<TOriginalArray>(data);
         TBuilder aBuilder;
         Y_ABORT_UNLESS(aBuilder.Reserve(originalArr->length()).ok());
-        for (long i = 0; i < originalArr->length(); ++i) {
+        for (int64_t i = 0; i < originalArr->length(); ++i) {
             if (originalArr->IsNull(i)) {
                 Y_ABORT_UNLESS(aBuilder.AppendNull().ok());
             } else {
-                aBuilder.UnsafeAppend(originalArr->Value(i) / dev);
+                const i64 raw = originalArr->Value(i);
+                // A partial day before the epoch belongs to the preceding UTC date.
+                const i64 value = raw / divisor - (raw % divisor < 0);
+                if (!std::in_range<typename TBuilder::value_type>(value)) {
+                    overflowRow = i;
+                    return {};
+                }
+                aBuilder.UnsafeAppend(value);
             }
         }
         auto res = aBuilder.Finish();
@@ -181,20 +196,27 @@ std::shared_ptr<arrow::RecordBatch> TArrowCSV::ConvertColumnTypes(std::shared_pt
         if (fArr->type()->Equals(originalType)) {
             resultColumns.emplace_back(fArr);
         } else if (fArr->type()->id() == arrow::TimestampType::type_id) {
-            resultColumns.emplace_back([originalType, fArr]() {
+            int64_t overflowRow = 0;
+            auto converted = [&]() {
                 switch (originalType->id()) {
                 case arrow::UInt16Type::type_id: // Date
-                    return ConvertArray<arrow::UInt16Builder, arrow::TimestampArray>(fArr->data(), 86400);
+                    return ConvertArray<arrow::UInt16Builder, arrow::TimestampArray>(fArr->data(), 86400, overflowRow);
                 case arrow::UInt32Type::type_id: // Datetime
-                    return ConvertArray<arrow::UInt32Builder, arrow::TimestampArray>(fArr->data(), 1);
+                    return ConvertArray<arrow::UInt32Builder, arrow::TimestampArray>(fArr->data(), 1, overflowRow);
                 case arrow::Int32Type::type_id: // Date32
-                    return ConvertArray<arrow::Int32Builder, arrow::TimestampArray>(fArr->data(), 86400);
+                    return ConvertArray<arrow::Int32Builder, arrow::TimestampArray>(fArr->data(), 86400, overflowRow);
                 case arrow::Int64Type::type_id:// Datetime64, Timestamp64
-                    return ConvertArray<arrow::Int64Builder, arrow::TimestampArray>(fArr->data(), 1);
+                    return ConvertArray<arrow::Int64Builder, arrow::TimestampArray>(fArr->data(), 1, overflowRow);
                 default:
                     Y_ABORT_UNLESS(false);
                 }
-            }());
+            }();
+            if (!converted) {
+                errString = TStringBuilder() << ErrorPrefix() << "Temporal value out of range in column "
+                    << f->name() << " at row " << overflowRow;
+                return {};
+            }
+            resultColumns.emplace_back(std::move(converted));
         } else if (fArr->type()->id() == arrow::BooleanType::type_id && originalType->id() == arrow::UInt8Type::type_id) {
             auto boolArray = std::static_pointer_cast<arrow::BooleanArray>(fArr);
             arrow::UInt8Builder builder;

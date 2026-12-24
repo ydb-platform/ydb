@@ -27,6 +27,8 @@ namespace NKikimr {
             TVector<ui32> ReadSizes; // FIXME: optimize
             // handle class for TEvPut and TEvMultiPut only
             NKikimrBlobStorage::EPutHandleClass HandleClass = NKikimrBlobStorage::TabletLog;
+            // VPatch writes are always charged as huge, even below MinHugeBlobInBytes.
+            i32 HugeWriteSize = -1;
 
         public:
             TMessageCostEssence(const TEvBlobStorage::TEvVGet& ev);

@@ -8,6 +8,24 @@ namespace NKikimr::NPersQueueTests {
 
 Y_UNIT_TEST_SUITE(TPartitionWriterCacheActorTests) {
 
+Y_UNIT_TEST_F(InactiveOwnershipReturnsRetryableError, TPartitionWriterCacheActorFixture)
+{
+    auto observer = Ctx->Runtime->AddObserver<TEvPersQueue::TEvResponse>([&](auto& ev) {
+        auto& record = ev->Get()->Record;
+        if (record.GetPartitionResponse().HasCmdGetOwnershipResult()) {
+            record.MutablePartitionResponse()->MutableCmdGetOwnershipResult()->SetStatus(
+                NKikimrPQ::ETopicPartitionStatus::Inactive);
+        }
+    });
+    CreatePartitionWriterCacheActor({.WaitForInitResult = false});
+    auto result = Ctx->Runtime->GrabEdgeEvent<NPQ::TEvPartitionWriter::TEvInitResult>();
+    UNIT_ASSERT(result);
+    UNIT_ASSERT(!result->IsSuccess());
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(result->GetError().Response.GetErrorCode()),
+        static_cast<int>(NPersQueue::NErrorCode::WRITE_ERROR_PARTITION_INACTIVE));
+    UNIT_ASSERT_VALUES_EQUAL(result->GetError().Response.GetErrorReason(), "Partition is inactive");
+}
+
 Y_UNIT_TEST_F(ForwardsWriteSessionQuotaWaitTime, TPartitionWriterCacheActorFixture)
 {
     for (const auto waitTime : {TDuration::Zero(), TDuration::MilliSeconds(1234)}) {

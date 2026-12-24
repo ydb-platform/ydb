@@ -34,7 +34,7 @@ public:
 
     IUnversionedRowBatchPtr Read(const TRowBatchReadOptions& options) override
     {
-        if (!AsyncRows_.IsSet() || !AsyncRows_.GetOrCrash().IsOK()) {
+        if (!AsyncRows_.IsSetOK()) {
             // XXX: shouldn't we throw here?
             return CreateEmptyUnversionedRowBatch();
         }

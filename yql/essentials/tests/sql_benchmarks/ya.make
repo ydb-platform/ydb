@@ -1,5 +1,29 @@
 RECURSE_FOR_TESTS(
     allocator
+    block_expressions
+    block_layout
+    block_operators
+    combiners
+    compound_values
+    datetime_timezone
+    dictionaries
+    event_time
+    filters_limits
+    invoke_and_random
+    joins
+    lists
+    logic_optional
+    maps
     number_operations
+    range_algebra
+    runner
+    sequences
     smoke
+    sorting_top
+    stateful_scans
+    stream_control
+    strings
+    value_conversion
+    window
+    yson_members
 )

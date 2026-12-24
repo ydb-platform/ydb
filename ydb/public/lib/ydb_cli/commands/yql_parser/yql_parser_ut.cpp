@@ -532,39 +532,25 @@ Y_UNIT_TEST_SUITE(TYqlParamParserTest) {
     }
 
     Y_UNIT_TEST(TestInvalidQuery) {
-        {
-            auto types = TYqlParamParser::GetParamTypes("DECLARE $id AS @#$%^;");
-            UNIT_ASSERT(!types.has_value());
-        }
-
-        {
-            auto types = TYqlParamParser::GetParamTypes("DECLARE $id AS");
-            UNIT_ASSERT(!types.has_value());
-        }
-
-        {
-            auto types = TYqlParamParser::GetParamTypes("DECLARE AS $id Uint64;");
-            UNIT_ASSERT(!types.has_value());
-        }
-
-        {
-            auto types = TYqlParamParser::GetParamTypes("DECLARE $invalid AS Optional;");
-            UNIT_ASSERT(!types.has_value());
-        }
-
-        {
-            auto types = TYqlParamParser::GetParamTypes("DECLARE $invalid AS Optional<>;");
-            UNIT_ASSERT(!types.has_value());
-        }
-
-        {
-            auto types = TYqlParamParser::GetParamTypes("DECLARE $invalid AS Optional<Uint64,Utf8>;");
-            UNIT_ASSERT(!types.has_value());
-        }
-
-        {
-            auto types = TYqlParamParser::GetParamTypes("DECLARE $invalid AS SomeUnknownType;");
-            UNIT_ASSERT(!types.has_value());
+        for (const char* declaration : {
+            "DECLARE $id AS @#$%^;",
+            "DECLARE $id AS",
+            "DECLARE AS $id Uint64;",
+            "DECLARE $id Uint64;",
+            "DECLARE $invalid AS Optional;",
+            "DECLARE $invalid AS Optional<>;",
+            "DECLARE $invalid AS Optional<Uint64,Utf8>;",
+            "DECLARE $invalid AS SomeUnknownType;",
+            // A malformed declaration after a valid one must also invalidate the entire map.
+            "DECLARE $batch AS Uint64; DECLARE $prices AS Dict<Utf8>;",
+            "DECLARE $prices AS Dict<Utf8,Decimal(12)>;",
+            "DECLARE $amount AS Decimal(12, cents);",
+            "DECLARE $orders AS List<Struct<id Uint64, amount: Decimal(12,2)>>;",
+            "DECLARE $orders AS List<Struct<id: Uint64 amount: Decimal(12,2)>>;",
+            "DECLARE $orders AS List<Struct<id: Uint64, amount: Decimal(12,2>>;",
+        }) {
+            auto types = TYqlParamParser::GetParamTypes(declaration);
+            UNIT_ASSERT_C(!types.has_value(), declaration);
         }
 
         auto types = *TYqlParamParser::GetParamTypes(R"(
@@ -909,11 +895,12 @@ Y_UNIT_TEST_SUITE(TYqlParamParserTest) {
         NJson::TJsonValue jsonValue;
         UNIT_ASSERT(NJson::ReadJsonTree(jsonContent, &jsonValue));
 
-        for (const auto& [typeName, typeInfo] : jsonValue.GetMap()) {
-            if (typeName == "Generic" || typeName == "Unit" || typeName == "Void" ||
-                typeName == "EmptyList" || typeName == "EmptyDict" || typeName == "Null" ||
-                typeName == "TzDate32" || typeName == "TzDatetime64" || typeName == "TzTimestamp64" ||
-                typeInfo.GetMap().at("kind").GetString() == "Pg") {
+        size_t checked = 0;
+        for (const auto& entry : jsonValue.GetArraySafe()) {
+            const auto& typeInfo = entry.GetMapSafe();
+            const auto& typeName = typeInfo.at("name").GetStringSafe();
+            if (typeInfo.at("kind").GetStringSafe() != "Data" ||
+                typeName == "TzDate32" || typeName == "TzDatetime64" || typeName == "TzTimestamp64") {
                 continue;
             }
 
@@ -922,7 +909,9 @@ Y_UNIT_TEST_SUITE(TYqlParamParserTest) {
             auto types = TYqlParamParser::GetParamTypes(query);
             UNIT_ASSERT_C(types.has_value(), "Unknown type: " << typeName);
             UNIT_ASSERT_VALUES_EQUAL(types->size(), 1);
-            UNIT_ASSERT(types->contains("$param"));
+            UNIT_ASSERT_VALUES_EQUAL(FormatType(types->at("$param")), typeName);
+            ++checked;
         }
+        UNIT_ASSERT_C(checked > 0, "No primitive types found in types.json");
     }
 }

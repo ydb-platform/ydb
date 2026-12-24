@@ -1936,15 +1936,17 @@ public:
             return {};
         }
         YDB_LOG_ENSURE(Partitioning);
-        const auto& partitioning = *Partitioning.GetPartitioning();
-        THashSet<ui64> resolvedShards;
-        resolvedShards.reserve(partitioning.Size());
-        for (const auto& partition : partitioning.GetTablePartitioning()) {
-            resolvedShards.insert(partition.ShardId);
+        // A shard can still be tracked after its last batch was acknowledged.
+        const auto& shards = ShardsInfo.GetShards();
+        if (shards.empty()) {
+            return {};
         }
+
+        // OnPartitioningChanged already indexed all resolved shards.
+        const auto partitionCount = Partitioning.GetPartitioning()->Size();
         TVector<ui64> deletedShards;
-        for (const auto& [shardId, _] : ShardsInfo.GetShards()) {
-            if (!resolvedShards.contains(shardId)) {
+        for (const auto& [shardId, _] : shards) {
+            if (Partitioning.FindPartitionIndex(shardId) == partitionCount) {
                 deletedShards.push_back(shardId);
             }
         }

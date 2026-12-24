@@ -6,8 +6,6 @@
 
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 
-#include <ydb/library/yaml_config/yaml_config.h>
-
 #define YDB_LOG_THIS_FILE_COMPONENT BS_CONTROLLER
 
 namespace NKikimr {
@@ -121,14 +119,6 @@ public:
                 if (state.HaveValue<T::YamlConfig>()) {
                     Self->YamlConfig = DecompressYamlConfig(state.GetValue<T::YamlConfig>());
                     Self->YamlConfigHash = GetSingleConfigHash(*Self->YamlConfig);
-                }
-                if (state.HaveValue<T::StorageYamlConfig>()) {
-                    Self->StorageYamlConfig = DecompressStorageYamlConfig(state.GetValue<T::StorageYamlConfig>());
-                    Self->StorageYamlConfigVersion = NYamlConfig::GetStorageMetadata(*Self->StorageYamlConfig).Version.value_or(0);
-                    Self->StorageYamlConfigHash = NYaml::GetConfigHash(*Self->StorageYamlConfig);
-                }
-                if (state.HaveValue<T::ExpectedStorageYamlConfigVersion>()) {
-                    Self->ExpectedStorageYamlConfigVersion = state.GetValue<T::ExpectedStorageYamlConfigVersion>();
                 }
                 if (state.HaveValue<T::ShredState>()) {
                     Self->ShredState.OnLoad(state.GetValue<T::ShredState>());
@@ -326,6 +316,12 @@ public:
         for (auto& [storagePoolId, storagePool] : Self->StoragePools) {
             if (!storagePool.LoadPDiskFilters(db, storagePoolId)) {
                 return false;
+            }
+            for (const auto& filter : storagePool.PDiskFilters) {
+                if (filter.IsUnsupported) {
+                    YDB_LOG_WARN("Loaded an invalid or unsupported PDisk filter; this branch matches no disks",
+                        {"BoxId", std::get<0>(storagePoolId)}, {"StoragePoolId", std::get<1>(storagePoolId)});
+                }
             }
             Self->SysViewChangedStoragePools.insert(storagePoolId);
         }

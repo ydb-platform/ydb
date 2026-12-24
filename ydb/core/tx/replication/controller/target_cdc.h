@@ -2,8 +2,6 @@
 
 #include "target_topic.h"
 
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/fwd.h>
-
 #include <memory>
 
 namespace NKikimrReplicationController {
@@ -15,6 +13,8 @@ namespace Ydb::Table {
 }
 
 namespace NKikimr::NReplication::NController {
+
+enum class ECdcCreateFailure;
 
 class TTargetCdcTopic: public TTargetTopic {
     using TBase = TTargetTopic;
@@ -29,21 +29,21 @@ public:
 
     static TTargetCdcTopic* Cast(TReplication::ITarget* target);
     static const TTargetCdcTopic* Cast(const TReplication::ITarget* target);
-    static bool IsUserStream(const NYdb::NTable::TChangefeedDescription& stream);
     static bool IsUserStream(const Ydb::Table::ChangefeedDescription& stream);
+    static bool CanMirror(const Ydb::Table::ChangefeedDescription& stream);
 
     TTargetCdcTopic(TReplication* replication, ui64 id, const IConfig::TPtr& config);
     ~TTargetCdcTopic() override;
 
     NKikimrReplicationController::TCdcTarget& GetCdc();
     const NKikimrReplicationController::TCdcTarget& GetCdc() const;
-    bool FinishAfterDetach();
+    bool FinishPrepared();
     bool ActivateOnDetach() const;
     bool PrepareForceDone(const TActorContext& ctx);
     bool PrepareDropDuringCreation(bool cascade, bool abandonSource, const TActorContext& ctx);
     bool PrepareDirectDrop();
     bool KeepCreateDuringAlter(const TActorContext& ctx);
-    bool FinishAbsentStream(const TActorContext& ctx);
+    bool HandleCreateFailure(ECdcCreateFailure failure, const TActorContext& ctx);
     bool OnDstAltered(const TActorContext& ctx);
     bool IsExpectedDstCreator(const TActorId& actor) const override;
     void Progress(const TActorContext& ctx) override;
@@ -52,6 +52,7 @@ public:
 private:
     struct TConfig;
 
+    void Finish();
     bool CanDetachWithoutStream() const override;
     IActor* MakeDstCreator(const TActorContext& ctx, bool probeOnly) const override;
     IActor* MakeStreamRemover(const TActorContext& ctx) const override;

@@ -21,7 +21,9 @@ namespace NKikimr::NBlobDepot {
             bool Execute(TTransactionContext&, const TActorContext&) override {
                 const auto& request = Request->Get()->Record;
                 auto [response, result] = TEvBlobDepot::MakeResponseFor(*Request);
-                if (!Self->Config.HasBridgeGroupGeneration()) {
+                if (request.GetCheckGenerationOnly() && Self->Config.HasRecommissionGeneration()) {
+                    result->SetStatus(Self->RecommissionSealed ? NKikimrProto::ERROR : NKikimrProto::OK);
+                } else if (!Self->Config.HasBridgeGroupGeneration()) {
                     result->SetStatus(NKikimrProto::ERROR);
                 } else if (!Self->CheckBridgeGeneration(request.GetBridgeGroupGeneration())) {
                     result->SetStatus(NKikimrProto::RACE);

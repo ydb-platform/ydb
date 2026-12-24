@@ -578,7 +578,7 @@ Y_UNIT_TEST_SUITE(TConsoleTxProcessorTests) {
         void Bootstrap(const TActorContext &ctx)
         {
             TestFunction(ctx);
-            ctx.Send(Sink, new TEvents::TEvWakeup);
+            ctx.Send(Sink, NActors::NewEvent<TEvents::TEvWakeup>());
         }
     private:
         TActorId Sink;
@@ -1658,7 +1658,7 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
         removed.Stop();
 
         // The current tenant and state still match, but the worker does not.
-        runtime.Send(new IEventHandle(console, runtime.Sender, new TEvRemoved(tenant)), 0, true);
+        runtime.Send(IEventHandle::Create(console, runtime.Sender, NActors::NewEvent<TEvRemoved>(tenant)), 0, true);
         CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
                           Ydb::Cms::GetDatabaseStatusResult::REMOVING, {{"hdd", 1, 1}}, {});
 
@@ -1672,7 +1672,7 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
             }
         });
         removed.Unblock();
-        runtime.Send(new IEventHandle(console, worker, new TEvRemoved(tenant)), 0, true);
+        runtime.Send(IEventHandle::Create(console, worker, NActors::NewEvent<TEvRemoved>(tenant)), 0, true);
         runtime.WaitFor("queued duplicate removal", [&] {
             return notifications == 2 && !commits.empty();
         });
@@ -1681,14 +1681,14 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
         CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::NOT_FOUND,
                           Ydb::Cms::GetDatabaseStatusResult::STATE_UNSPECIFIED, {}, {});
 
-        runtime.Send(new IEventHandle(console, worker, new TEvRemoved(tenant)), 0, true);
+        runtime.Send(IEventHandle::Create(console, worker, NActors::NewEvent<TEvRemoved>(tenant)), 0, true);
         CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::NOT_FOUND,
                           Ydb::Cms::GetDatabaseStatusResult::STATE_UNSPECIFIED, {}, {});
 
         // The same path may already belong to a different tenant object.
         CheckCreateTenant(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1}});
         RestartTenantPool(runtime);
-        runtime.Send(new IEventHandle(console, worker, new TEvRemoved(tenant)), 0, true);
+        runtime.Send(IEventHandle::Create(console, worker, NActors::NewEvent<TEvRemoved>(tenant)), 0, true);
         CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
                           Ydb::Cms::GetDatabaseStatusResult::RUNNING, {{"hdd", 1, 1}}, {});
         CheckCounter(runtime, {}, TTenantsManager::COUNTER_TENANTS, 1);

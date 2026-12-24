@@ -1,0 +1,5 @@
+SELECT
+    ListMap(values, ($item) -> ($item + 1L)) AS value
+FROM
+    Input
+;

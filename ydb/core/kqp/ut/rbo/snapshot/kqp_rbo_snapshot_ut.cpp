@@ -206,6 +206,16 @@ void AssertQueriesRoundTrip(bool spilling) {
         bool ExpectMarkJoin = false;
     };
     const TVector<TQueryCase> queries = {
+        {"zero limit", R"(
+            SELECT b AS payload, a AS id FROM `/Root/t1` ORDER BY c LIMIT 0 OFFSET 2;
+        )"},
+        {"shared empty subquery", R"(
+            $empty = (SELECT a, b FROM `/Root/t1` LIMIT 0);
+            SELECT a FROM $empty UNION ALL SELECT a FROM $empty;
+        )"},
+        {"nested zero limits", R"(
+            SELECT a FROM (SELECT a FROM `/Root/t1` LIMIT 0) LIMIT 0;
+        )"},
         {"join order limit", R"(
             SELECT t1.a, t2.b FROM `/Root/t1` AS t1 JOIN `/Root/t2` AS t2 ON t1.a = t2.a
             WHERE t1.c > 10 ORDER BY t1.a LIMIT 5 OFFSET 2;

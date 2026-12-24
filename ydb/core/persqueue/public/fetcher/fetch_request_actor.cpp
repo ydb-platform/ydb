@@ -568,7 +568,9 @@ public:
         read->SetTimeoutMs(0);
         read->SetBytes(Min<ui32>(fetchRequest.MaxBytes, FetchRequestBytesLeft));
         read->SetReadTimestampMs(fetchRequest.ReadTimestampMs);
-        read->SetCanReadBatches(Settings.CanReadBatches);
+        for (const auto codec : Settings.SupportedBatchCodecs) {
+            read->AddSupportedBatchCodecs(codec);
+        }
         read->SetExternalOperation(true);
 
         return request;

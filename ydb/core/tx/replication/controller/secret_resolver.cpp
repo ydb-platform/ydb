@@ -174,4 +174,90 @@ IActor* CreateSecretResolver(const TActorId& parent, ui64 rid,
     return new TSecretResolver(parent, rid, pathId, secretName, cookie, database, forRemove);
 }
 
+
+class TSecretsResolver: public TActorBootstrapped<TSecretsResolver> {
+    void Handle(TEvPrivate::TEvResolveSecretResult::TPtr& ev) {
+        const auto i = ev->Cookie;
+        Y_ABORT_UNLESS(i < Resolvers.size() && Resolvers[i]);
+        Resolvers[i] = {};
+
+        auto& msg = *ev->Get();
+        if (!msg.IsSuccess()) {
+            return Reply(new TEvPrivate::TEvResolveSecretsResult(ReplicationId, false, msg.Error));
+        }
+
+        Values[i] = msg.Value;
+        if (++Resolved == Values.size()) {
+            Reply(new TEvPrivate::TEvResolveSecretsResult(ReplicationId, std::move(Values)));
+        }
+    }
+
+    void Reply(IEventBase* ev) {
+        Send(Parent, ev, 0, Cookie);
+        PassAway();
+    }
+
+    void PassAway() override {
+        for (const auto& resolver : Resolvers) {
+            if (resolver) {
+                Send(resolver, new TEvents::TEvPoison());
+            }
+        }
+        TActorBootstrapped::PassAway();
+    }
+
+public:
+    static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
+        return NKikimrServices::TActivity::REPLICATION_CONTROLLER_SECRET_RESOLVER;
+    }
+
+    explicit TSecretsResolver(const TActorId& parent, ui64 rid, const TPathId& pathId,
+            const TVector<TString>& secretNames, const ui64 cookie, const TString& database, const bool forRemove)
+        : Parent(parent)
+        , ReplicationId(rid)
+        , PathId(pathId)
+        , SecretNames(secretNames)
+        , Cookie(cookie)
+        , Database(database)
+        , ForRemove(forRemove)
+        , Values(secretNames.size())
+    {
+        Y_ABORT_UNLESS(!SecretNames.empty());
+    }
+
+    void Bootstrap() {
+        for (ui64 i = 0; i < SecretNames.size(); ++i) {
+            Resolvers.push_back(Register(CreateSecretResolver(SelfId(), ReplicationId, PathId,
+                SecretNames[i], i, Database, ForRemove)));
+        }
+        Become(&TThis::StateWork);
+    }
+
+    STATEFN(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvPrivate::TEvResolveSecretResult, Handle);
+            sFunc(TEvents::TEvPoison, PassAway);
+        }
+    }
+
+private:
+    const TActorId Parent;
+    const ui64 ReplicationId;
+    const TPathId PathId;
+    const TVector<TString> SecretNames;
+    const ui64 Cookie;
+    const TString Database;
+    const bool ForRemove;
+    TVector<TString> Values;
+    TVector<TActorId> Resolvers;
+    size_t Resolved = 0;
+
+}; // TSecretsResolver
+
+IActor* CreateSecretsResolver(const TActorId& parent, ui64 rid,
+        const TPathId& pathId, const TVector<TString>& secretNames, const ui64 cookie, const TString& database, const bool forRemove)
+{
+    return new TSecretsResolver(parent, rid, pathId, secretNames, cookie, database, forRemove);
+}
+
 }

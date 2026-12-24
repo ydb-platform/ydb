@@ -95,7 +95,7 @@ struct TPendingPartSwitch {
     struct TLoaderStage {
         NTable::TLoader Loader;
         TLargeGlobLoaders Loaders;
-        const NPageCollection::IPageCollection* Fetching = nullptr;
+        ui64 FetchCookie = 0;
 
         TLoaderStage(THolder<NTable::IPartLoaderEnv> environment, NTable::TPartComponents&& pc)
             : Loader(std::move(environment), std::move(pc))
@@ -460,6 +460,8 @@ class TExecutor
     TWaitingSnaps WaitingSnapshots;
 
     ui64 BootAttempt = 0;
+    // Part loads can overlap across boot attempts and share a page collection
+    ui64 LastPartLoadCookie = 0;
     THolder<TPrivatePageCache> PrivatePageCache;
     TPrivatePageCacheBackend PageCache{ PrivatePageCache };
     // Boot steps borrow PageCache and may run while boot logic is destroyed
@@ -637,6 +639,8 @@ class TExecutor
     void AddFollowerPartSwitch(const NKikimrExecutorFlat::TTablePartSwitch &switchProto,
         const NKikimrExecutorFlat::TFollowerPartSwitchAux::TBySwitch *aux, ui32 updateStep, ui32 step);
     void ApplyExternalPartSwitch(TPendingPartSwitch &partSwitch);
+    void FinishPartMerge(ui32 tableId);
+    void PrepareVacuumCompaction();
 
     void Wakeup(TEvents::TEvWakeup::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvTablet::TEvDropLease::TPtr &ev, const TActorContext &ctx);
@@ -768,7 +772,7 @@ public:
     void StartVacuum(TVacuumTag tag) override;
     void VacuumComplete(TVacuumGeneration generation, const TActorContext& ctx) override;
     void MoveData(TEvTablet::TEvMoveData::TPtr &ev) override;
-    void StartMoveDataVacuumFromOwner() override;
+    void StartMoveDataVacuumFromOwner(THashSet<ui32> groups) override;
 
     void Handle(NMemory::TEvMemTableRegistered::TPtr &ev);
     void Handle(NMemory::TEvMemTableCompact::TPtr &ev);

@@ -1,0 +1,5 @@
+SELECT
+    NOT item AS value
+FROM
+    Input
+;

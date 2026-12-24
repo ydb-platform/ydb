@@ -1,5 +1,9 @@
 UNITTEST_FOR(ydb/core/tx/columnshard/engines)
 
+IF (OS_LINUX)
+    LINKER_SCRIPT(${ARCADIA_ROOT}/ydb/apps/ydbd/strip_debug.ld)
+ENDIF()
+
 FORK_SUBTESTS()
 
 SPLIT_FACTOR(60)
@@ -25,6 +29,7 @@ PEERDIR(
     ydb/core/formats/arrow/accessor/abstract
     ydb/core/formats/arrow/program
     ydb/core/tx/columnshard/engines/storage/indexes/min_max
+    ydb/core/tx/columnshard/engines/storage/indexes/bits_storage
     ydb/core/tx/columnshard/engines/storage/indexes/bloom
     ydb/core/tx/columnshard/engines/storage/indexes/bloom_ngramm
 
@@ -54,11 +59,11 @@ SRCS(
     ut_index_absent_column.cpp
     ut_sync_portion_index_reuse.cpp
     ut_portion_blob_validation.cpp
+    ut_written_portion.cpp
     ut_index_blob_size_limit.cpp
     ut_predicate_ranges_builder.cpp
     ut_index_info_schema_diff.cpp
     ut_shared_schema_cache.cpp
-    ut_bloom_ngram_size.cpp
     ut_loaded_key_ranges.cpp
     ut_cleanup_tables.cpp
     ut_index_key_order.cpp

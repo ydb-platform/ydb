@@ -3,9 +3,19 @@
 #include <util/generic/algorithm.h>
 
 #include <atomic>
+#include <bit>
 #include <utility>
 
 namespace NKikimr::NDataShard {
+
+    namespace {
+
+        ui64 BuildReservationTarget(ui64 requiredBytes) {
+            constexpr ui64 MaxPowerOfTwo = ui64{1} << 63;
+            return requiredBytes <= MaxPowerOfTwo ? std::bit_ceil(requiredBytes) : requiredBytes;
+        }
+
+    } // namespace
 
     THnswCacheMemoryTracker::THnswCacheMemoryTracker(bool growthHeadroom)
         : GrowthHeadroom(growthHeadroom)
@@ -14,16 +24,19 @@ namespace NKikimr::NDataShard {
     void THnswCacheMemoryTracker::Request(ui64 bytes, ui64 owner) {
         std::lock_guard guard(Mutex);
         auto& account = Accounts[owner];
-        ExcessDemand -= account.GetExcessDemand();
-        account.Demand = Max(account.Demand, bytes);
-        ExcessDemand += account.GetExcessDemand();
+        RemoveDemand(account);
+        account.RetryDemand = bytes;
+        AddDemand(account);
+        if (!account.GetDemand()) {
+            Accounts.erase(owner);
+        }
         Report();
     }
 
     ui64 THnswCacheMemoryTracker::GetDemand(ui64 owner) const {
         std::lock_guard guard(Mutex);
         const auto* account = Accounts.FindPtr(owner);
-        return account ? Max(account->Used, account->Demand) : 0;
+        return account ? CapRetryDemand(account->GetDemand(), account->GetDemandFromReservations()) : 0;
     }
 
     void THnswCacheMemoryTracker::SetConsumer(TIntrusivePtr<NMemory::IMemoryConsumer> consumer) {
@@ -36,6 +49,7 @@ namespace NKikimr::NDataShard {
         std::lock_guard guard(Mutex);
         Limit = limit;
         LimitKnown = true;
+        Report();
     }
 
     bool THnswCacheMemoryTracker::HasLimit() const noexcept {
@@ -80,7 +94,30 @@ namespace NKikimr::NDataShard {
 
     bool THnswCacheMemoryTracker::TryAcquire(ui64 bytes, ui64 owner, bool requestOnFailure) {
         std::lock_guard guard(Mutex);
-        return TryAcquireLocked(bytes, owner, requestOnFailure);
+        return TryAcquireLocked(bytes, owner, requestOnFailure ? EFailureDemand::Exact : EFailureDemand::None);
+    }
+
+    bool THnswCacheMemoryTracker::TryAcquireForRebuild(ui64 bytes, ui64 owner) {
+        std::lock_guard guard(Mutex);
+        return TryAcquireLocked(bytes, owner, EFailureDemand::Geometric);
+    }
+
+    bool THnswCacheMemoryTracker::TryGrowColdBuildReservation(ui64 requiredBytes, ui64& reservedBytes, ui64 owner) {
+        std::lock_guard guard(Mutex);
+        Y_DEBUG_ABORT_UNLESS(requiredBytes > reservedBytes);
+        const ui64 targetBytes = BuildReservationTarget(requiredBytes);
+        const ui64 required = requiredBytes - reservedBytes;
+        const ui64 preferred = targetBytes - reservedBytes;
+        const ui64 available = Limit - Min(Used, Limit);
+
+        // Fill only the available part of the chunk if it covers the current row.
+        // A failed chunk reservation lets the next scan make progress past that row.
+        const ui64 bytes = required <= available ? Min(preferred, available) : preferred;
+        if (!TryAcquireLocked(bytes, owner, EFailureDemand::Exact)) {
+            return false;
+        }
+        reservedBytes += bytes;
+        return true;
     }
 
     bool THnswCacheMemoryTracker::TryAcquireOptional(ui64 bytes, ui64 owner) {
@@ -88,33 +125,35 @@ namespace NKikimr::NDataShard {
         if (Used > Limit || bytes > Limit - Used || GetAdmissionDeficit(Limit - Used - bytes, owner)) {
             return false;
         }
-        return TryAcquireLocked(bytes, owner, false);
+        return TryAcquireLocked(bytes, owner, EFailureDemand::None);
     }
 
-    bool THnswCacheMemoryTracker::TryAcquireLocked(ui64 bytes, ui64 owner, bool requestOnFailure) {
+    bool THnswCacheMemoryTracker::TryAcquireLocked(ui64 bytes, ui64 owner, EFailureDemand failureDemand) {
         if (const auto* account = Accounts.FindPtr(owner); account && account->Retiring) {
             return false;
         }
         if (!Limit || Used > Limit || bytes > Limit - Used) {
-            if (requestOnFailure) {
+            if (failureDemand != EFailureDemand::None) {
                 auto& account = Accounts[owner];
-                ExcessDemand -= account.GetExcessDemand();
+                RemoveDemand(account);
                 const ui64 required = SaturatingAdd(account.Used, bytes);
-                account.Demand = Max(account.Demand, required);
+                const ui64 demand = failureDemand == EFailureDemand::Geometric ? BuildReservationTarget(required) : required;
+                account.ReservationDemand = Max(account.ReservationDemand, demand);
+                // Admission can reclaim memory even if the preferred rebuild target exceeds the grant.
                 account.FailedDemand = required;
-                ExcessDemand += account.GetExcessDemand();
+                AddDemand(account);
                 Report();
             }
             return false;
         }
         if (bytes) {
             auto& account = Accounts[owner];
-            ExcessDemand -= account.GetExcessDemand();
+            RemoveDemand(account);
             account.Used += bytes;
             if (account.Used >= account.FailedDemand) {
                 account.FailedDemand = 0;
             }
-            ExcessDemand += account.GetExcessDemand();
+            AddDemand(account);
             Used += bytes;
             Report();
         }
@@ -125,14 +164,14 @@ namespace NKikimr::NDataShard {
         std::lock_guard guard(Mutex);
         if (auto* account = Accounts.FindPtr(owner)) {
             const ui64 released = Min(bytes, account->Used);
-            ExcessDemand -= account->GetExcessDemand();
+            RemoveDemand(*account);
             account->Used -= released;
-            ExcessDemand += account->GetExcessDemand();
+            AddDemand(*account);
             Used -= released;
             if (account->Retiring) {
                 RetiringBytes -= released;
             }
-            if (!account->Used && !account->Demand) {
+            if (!account->GetDemand()) {
                 Accounts.erase(owner);
             }
         }
@@ -142,9 +181,11 @@ namespace NKikimr::NDataShard {
     void THnswCacheMemoryTracker::ResetDemand(ui64 owner) {
         std::lock_guard guard(Mutex);
         if (auto* account = Accounts.FindPtr(owner)) {
-            ExcessDemand -= account->GetExcessDemand();
-            account->Demand = 0;
+            RemoveDemand(*account);
+            account->RetryDemand = 0;
+            account->ReservationDemand = 0;
             account->FailedDemand = 0;
+            AddDemand(*account);
             if (!account->Used) {
                 Accounts.erase(owner);
             }
@@ -222,14 +263,26 @@ namespace NKikimr::NDataShard {
         return account && account->Retiring;
     }
 
-    ui64 THnswCacheMemoryTracker::GetRequiredBytes() const {
-        const auto demand = Used + ExcessDemand;
-        return demand > Max<ui64>() ? Max<ui64>() : static_cast<ui64>(demand);
+    void THnswCacheMemoryTracker::AddDemand(const TAccount& account) {
+        TotalDemand += account.GetDemand();
+        TotalReservationDemand += account.GetDemandFromReservations();
+    }
+
+    void THnswCacheMemoryTracker::RemoveDemand(const TAccount& account) {
+        TotalDemand -= account.GetDemand();
+        TotalReservationDemand -= account.GetDemandFromReservations();
+    }
+
+    ui64 THnswCacheMemoryTracker::CapRetryDemand(unsigned __int128 demand, unsigned __int128 reservationDemand) const {
+        // A single node-wide startup estimate lets cold builds request a first grant.
+        const ui64 retryLimit = Limit ? Limit : InitialBuildMemoryBytes;
+        const auto total = Max(reservationDemand, Min<unsigned __int128>(demand, retryLimit));
+        return static_cast<ui64>(Min<unsigned __int128>(total, Max<ui64>()));
     }
 
     void THnswCacheMemoryTracker::Report() {
         if (Consumer) {
-            ui64 demand = GetRequiredBytes();
+            ui64 demand = CapRetryDemand(TotalDemand, TotalReservationDemand);
             if (GrowthHeadroom && Used) {
                 demand = Max(demand, SaturatingAdd(Used, Max<ui64>(64 * 1024, Used / 8)));
             }

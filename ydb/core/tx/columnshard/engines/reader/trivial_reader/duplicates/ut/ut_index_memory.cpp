@@ -95,7 +95,7 @@ TSchemaBundle MakeSchemaWithBloom() {
 
 ui64 ReservedMemory(NTrivial::TPortionDataSource& source, const THashMap<ui32, NArrow::NSSA::IDataSource::TFetchIndexContext>& indexes) {
     NArrow::NSSA::TProcessorContext context(source, std::make_unique<NArrow::NAccessor::TAccessorsCollection>(), std::nullopt, false);
-    auto conclusion = source.StartReserveMemory(context, {}, indexes, {}, std::make_shared<NArrow::NSSA::TFilterCalculationPolicy>());
+    auto conclusion = source.StartReserveMemory(context, {}, indexes, std::make_shared<NArrow::NSSA::TFilterCalculationPolicy>());
     UNIT_ASSERT(conclusion.IsSuccess());
     auto execution = conclusion.DetachResult();
     UNIT_ASSERT(execution.IsPending());
@@ -226,8 +226,7 @@ Y_UNIT_TEST_SUITE(TIndexReadMemoryTracking) {
                 NArrow::NSSA::TProcessorContext context(source, std::make_unique<NArrow::NAccessor::TAccessorsCollection>(), inputLimit, false);
                 THashMap<ui32, NArrow::NSSA::IDataSource::TDataAddress> columns;
                 columns.emplace(PkColumnId, NArrow::NSSA::IDataSource::TDataAddress(PkColumnId, "pk", std::nullopt));
-                auto conclusion =
-                    source.StartReserveMemory(context, columns, {}, {}, std::make_shared<NArrow::NSSA::TFetchingCalculationPolicy>());
+                auto conclusion = source.StartReserveMemory(context, columns, {}, std::make_shared<NArrow::NSSA::TFetchingCalculationPolicy>());
                 UNIT_ASSERT(conclusion.IsSuccess());
                 auto execution = conclusion.DetachResult();
                 UNIT_ASSERT(execution.IsPending());

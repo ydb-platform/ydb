@@ -1,0 +1,5 @@
+SELECT
+    DictContains(dictionary, key) AS value
+FROM
+    Input
+;

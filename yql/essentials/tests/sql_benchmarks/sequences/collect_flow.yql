@@ -1,0 +1,5 @@
+SELECT
+    YQL::Collect(YQL::Map(YQL::ToFlow(values), ($item) -> ($item + 1L))) AS value
+FROM
+    Input
+;

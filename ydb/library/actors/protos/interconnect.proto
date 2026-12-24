@@ -167,7 +167,7 @@ message THandshakeRequest {
     optional bool RequestXxhash = 24;
     optional bool RequestXdcShuffle = 25;
     optional bool RequestAllowDisablingPayloadChecksums = 28; // Can be requested per event. Affects XDC and RDMA payloads.
-    optional bool RequestSessionV2 = 29; // request TInterconnectSessionTCPv2 (no continuation, no encryption)
+    optional bool RequestSessionV2 = 29; // request TInterconnectSessionTCPv2 (no continuation, no TLS auth-only)
     optional TCompressionOffer CompressionOffer = 30; // only together with RequestSessionV2
 
     optional bytes CompatibilityInfo = 22;

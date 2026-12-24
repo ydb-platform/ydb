@@ -45,14 +45,13 @@ struct TCdcCreation {
     ui64 TableVersion = 0;
     ui64 TablePartitionCount = 0;
     bool ActivateOnDetach = false;
-    bool Switchover = false;
-    bool NeedsDisable = false;
     bool NeedsTopicSetup = false;
     NKikimrSchemeOp::TCreateCdcStream& Definition;
     NKikimrPQ::TPQTabletConfig& Topic;
     TString TablePath;
 
     bool MatchesSource(const NYdb::NTable::TTableDescription& table, const Ydb::Table::ChangefeedDescription& expected) const;
+    static bool SupportsPartitions(const NYdb::NTopic::TTopicDescription& topic);
     bool Prepare(const NYdb::NTopic::TTopicDescription& topic, const Ydb::Table::ChangefeedDescription& source, TString& error);
     bool SetTopicSetup(const NKikimrPQ::TPQTabletConfig& config, TString& error);
     bool CheckTable(const NKikimrScheme::TEvDescribeSchemeResult& record,
@@ -61,7 +60,6 @@ struct TCdcCreation {
         const TString& owner, TString& error);
     bool CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& record, ui64 schemeShardId,
         const TString& owner, TString& error);
-    void FillDisable(NKikimrSchemeOp::TModifyScheme& tx) const;
     void FillCreate(NKikimrSchemeOp::TModifyScheme& tx) const;
     void FillTopicSetup(NKikimrSchemeOp::TModifyScheme& tx,
         const NKikimrScheme::TEvDescribeSchemeResult& record) const;

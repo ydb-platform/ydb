@@ -3,6 +3,7 @@
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/ut/common/pq_ut_common.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_messages_int.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 
@@ -129,7 +130,7 @@ Y_UNIT_TEST_SUITE(WithSDK) {
 
         NKikimrPQClient::TDataChunk dataChunk;
         dataChunk.SetChunkType(NKikimrPQClient::TDataChunk::REGULAR);
-        dataChunk.SetCodec(static_cast<NPersQueueCommon::ECodec>(static_cast<int>(Ydb::Topic::CODEC_KAFKA_BATCH) - 1));
+        dataChunk.SetCodec(static_cast<NPersQueueCommon::ECodec>(static_cast<int>(Ydb::Topic::CODEC_BATCH_KAFKA) - 1));
         dataChunk.SetData(MakeKafkaBatchPayload(values, seqNo));
 
         TString serializedDataChunk;
@@ -921,13 +922,13 @@ Y_UNIT_TEST_SUITE(WithSDK) {
     }
 
     Y_UNIT_TEST(KafkaCompressedBatchCommitUsesLogicalMessageCount) {
-        auto runTest = [&](bool commitDataEvent) {
+        auto runTest = [&](bool commitDataEvent, ui64 initialCommittedOffset) {
             auto serverSettings = TTopicSdkTestSetup::MakeServerSettings();
             serverSettings.FeatureFlags.SetEnableTopicMessagesBatching(true);
             serverSettings.FeatureFlags.SetEnableTopicWriteOffsetDeltaInKeys(true);
 
             const TString testCaseName = TStringBuilder()
-                << TEST_CASE_NAME << (commitDataEvent ? "_DataEvent" : "_Message");
+                << TEST_CASE_NAME << (commitDataEvent ? "_DataEvent" : "_Message") << "_Offset" << initialCommittedOffset;
             TTopicSdkTestSetup setup{testCaseName, serverSettings, false};
             setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 1);
 
@@ -951,6 +952,10 @@ Y_UNIT_TEST_SUITE(WithSDK) {
                 0);
 
             TTopicClient client(setup.MakeDriver());
+            if (initialCommittedOffset) {
+                const auto status = client.CommitOffset(TEST_TOPIC, partitionId, TEST_CONSUMER, initialCommittedOffset).GetValueSync();
+                UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+            }
             TReadSessionSettings settings;
             settings.ConsumerName(TEST_CONSUMER);
             settings.AppendTopics(TTopicReadSettings().Path(TEST_TOPIC));
@@ -968,7 +973,7 @@ Y_UNIT_TEST_SUITE(WithSDK) {
                 UNIT_ASSERT(event.has_value());
 
                 if (auto* start = std::get_if<TStartPartitionEvent>(&*event)) {
-                    UNIT_ASSERT_VALUES_EQUAL(start->GetCommittedOffset(), 0u);
+                    UNIT_ASSERT_VALUES_EQUAL(start->GetCommittedOffset(), initialCommittedOffset);
                     start->Confirm();
                     continue;
                 }
@@ -987,7 +992,9 @@ Y_UNIT_TEST_SUITE(WithSDK) {
 
                     auto& message = data->GetCompressedMessages().front();
                     UNIT_ASSERT_VALUES_EQUAL(message.GetOffset(), 0u);
+                    UNIT_ASSERT_VALUES_EQUAL(message.GetCommitOffset(), initialCommittedOffset);
                     UNIT_ASSERT_VALUES_EQUAL(message.GetLogicalMessageCount(), logicalMessageCount);
+                    UNIT_ASSERT_VALUES_EQUAL(data->GetLogicalMessagesCount(), logicalMessageCount);
                     UNIT_ASSERT_VALUES_EQUAL(NKafka::ReadKafkaRecordBatch(message.GetData()).BaseOffset, message.GetOffset());
 
                     if (commitDataEvent) {
@@ -1004,8 +1011,10 @@ Y_UNIT_TEST_SUITE(WithSDK) {
             UNIT_ASSERT(session->Close(TDuration::Seconds(5)));
         };
 
-        runTest(false);
-        runTest(true);
+        runTest(false, 0);
+        runTest(true, 0);
+        runTest(false, 1);
+        runTest(true, 1);
     }
 
     Y_UNIT_TEST(KafkaCompressedBatchReadRewritesBaseOffsets) {
@@ -1226,14 +1235,14 @@ Y_UNIT_TEST_SUITE(WithSDK) {
         }
     }
 
-    Y_UNIT_TEST(KafkaBatchMessagesWriteRead) {
+    Y_UNIT_TEST_TWIN(KafkaBatchMessagesWriteRead, largeBatch) {
         TTopicSdkTestSetup setup = CreateBatchingSetup();
         setup.GetRuntime().SetScheduledLimit(5000);
 
         TTopicClient client(setup.MakeDriver());
 
         const TString producerId = "sourceid_batch_read";
-        constexpr size_t dataSize = 16;
+        constexpr size_t dataSize = largeBatch ? 256_KB : 16;
         constexpr ui64 maxBatchMessageCount = 5;
 
         const TVector<std::tuple<ui64, ui32, char>> writes = {
@@ -1243,6 +1252,51 @@ Y_UNIT_TEST_SUITE(WithSDK) {
         };
 
         WriteKafkaBatchMessages(client, setup.GetFullTopicPath(), producerId, dataSize, maxBatchMessageCount, writes);
+
+        {
+            auto compressedReader = client.CreateReadSession(TReadSessionSettings()
+                .WithoutConsumer()
+                .AppendTopics(TTopicReadSettings(setup.GetFullTopicPath()).AppendPartitionIds(0))
+                .Decompress(false));
+            ui64 encodedBatchCount = 0;
+            bool sawLargeBatch = false;
+            ui64 received = 0;
+            const TInstant deadline = TInstant::Now() + TDuration::Seconds(30);
+            while (received < 9 && TInstant::Now() < deadline) {
+                UNIT_ASSERT(compressedReader->WaitEvent().Wait(TDuration::Seconds(5)));
+                auto event = compressedReader->GetEvent(false);
+                UNIT_ASSERT(event);
+                if (auto* start = std::get_if<TStartPartitionEvent>(&*event)) {
+                    start->Confirm(0);
+                } else if (auto* stop = std::get_if<TStopPartitionEvent>(&*event)) {
+                    stop->Confirm();
+                } else if (auto* data = std::get_if<TDataEvent>(&*event)) {
+                    for (const auto& message : data->GetCompressedMessages()) {
+                        UNIT_ASSERT_VALUES_EQUAL(message.GetOffset(), received);
+                        UNIT_ASSERT_VALUES_EQUAL(message.GetSeqNo(), received + 1);
+                        if (message.GetCodec() == ECodec::KAFKA_BATCH) {
+                            const auto header = NKafka::ReadKafkaBatchHeader(message.GetData());
+                            UNIT_ASSERT(header);
+                            UNIT_ASSERT_VALUES_EQUAL(header->BaseOffset, message.GetOffset());
+                            UNIT_ASSERT_VALUES_EQUAL(header->RecordsCount, message.GetLogicalMessageCount());
+                            UNIT_ASSERT_VALUES_EQUAL(header->BaseTimestamp, message.GetCreateTime().MilliSeconds());
+                            ++encodedBatchCount;
+                            sawLargeBatch |= message.GetData().size() > 512_KB;
+                        } else {
+                            UNIT_ASSERT_VALUES_EQUAL(message.GetCodec(), ECodec::RAW);
+                            UNIT_ASSERT_VALUES_EQUAL(message.GetLogicalMessageCount(), 1u);
+                        }
+                        received += message.GetLogicalMessageCount();
+                    }
+                } else if (auto* closed = std::get_if<TSessionClosedEvent>(&*event)) {
+                    UNIT_FAIL(closed->DebugString());
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(received, 9u);
+            UNIT_ASSERT(encodedBatchCount > 0);
+            UNIT_ASSERT_VALUES_EQUAL(sawLargeBatch, largeBatch);
+            UNIT_ASSERT(compressedReader->Close(TDuration::Seconds(5)));
+        }
 
         TReadSessionSettings readSettings;
         readSettings.ConsumerName(TEST_CONSUMER);
@@ -1294,6 +1348,234 @@ Y_UNIT_TEST_SUITE(WithSDK) {
         UNIT_ASSERT_VALUES_EQUAL(receivedMessages[8].GetData(), TString(dataSize, 'c'));
 
         UNIT_ASSERT(readSession->Close(TDuration::Seconds(5)));
+    }
+
+    Y_UNIT_TEST(KafkaBatchSequenceNumberGaps) {
+        auto setup = CreateBatchingSetup();
+        setup.GetRuntime().SetScheduledLimit(5000);
+        TTopicClient client(setup.MakeDriver());
+
+        auto writer = client.CreateWriteSession(TWriteSessionSettings()
+            .Path(setup.GetFullTopicPath())
+            .ProducerId("sequence-gap-producer")
+            .MessageGroupId("sequence-gap-producer")
+            .PartitionId(0)
+            .Codec(ECodec::KAFKA_BATCH)
+            .BatchFlushMessageCount(3)
+            .BatchFlushInterval(TDuration::Hours(1)));
+
+        const TVector<ui64> seqNos = {10, 15, 16, 20, 21, 22};
+        std::optional<TContinuationToken> token;
+        size_t sent = 0;
+        size_t acked = 0;
+        while (acked < seqNos.size()) {
+            if (token && sent < seqNos.size()) {
+                TWriteMessage message("value");
+                message.SeqNo(seqNos[sent++]);
+                writer->Write(std::move(*token), std::move(message));
+                token.reset();
+                continue;
+            }
+            UNIT_ASSERT(writer->WaitEvent().Wait(TDuration::Seconds(10)));
+            auto event = writer->GetEvent(false);
+            UNIT_ASSERT(event);
+            if (auto* ready = std::get_if<TWriteSessionEvent::TReadyToAcceptEvent>(&*event)) {
+                token = std::move(ready->ContinuationToken);
+            } else if (auto* acks = std::get_if<TWriteSessionEvent::TAcksEvent>(&*event)) {
+                for (const auto& ack : acks->Acks) {
+                    UNIT_ASSERT(acked < seqNos.size());
+                    UNIT_ASSERT_VALUES_EQUAL(ack.SeqNo, seqNos[acked]);
+                    UNIT_ASSERT_VALUES_EQUAL(ack.State, TWriteSessionEvent::TWriteAck::EES_WRITTEN);
+                    ++acked;
+                }
+            } else if (auto* closed = std::get_if<TSessionClosedEvent>(&*event)) {
+                UNIT_FAIL(closed->DebugString());
+            }
+        }
+        UNIT_ASSERT(writer->Close(TDuration::Seconds(5)));
+
+        auto reader = client.CreateReadSession(TReadSessionSettings()
+            .WithoutConsumer()
+            .AppendTopics(TTopicReadSettings(setup.GetFullTopicPath()).AppendPartitionIds(0))
+            .Decompress(false));
+        const TVector<ui64> expectedBatchSizes = {3, 3};
+        size_t received = 0;
+        size_t batchIndex = 0;
+        const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+        while (received < seqNos.size() && TInstant::Now() < deadline) {
+            UNIT_ASSERT(reader->WaitEvent().Wait(TDuration::Seconds(5)));
+            auto event = reader->GetEvent(false);
+            UNIT_ASSERT(event);
+            if (auto* start = std::get_if<TStartPartitionEvent>(&*event)) {
+                start->Confirm(0);
+            } else if (auto* stop = std::get_if<TStopPartitionEvent>(&*event)) {
+                stop->Confirm();
+            } else if (auto* data = std::get_if<TDataEvent>(&*event)) {
+                for (const auto& message : data->GetCompressedMessages()) {
+                    UNIT_ASSERT(received < seqNos.size());
+                    UNIT_ASSERT(batchIndex < expectedBatchSizes.size());
+                    UNIT_ASSERT_VALUES_EQUAL(message.GetSeqNo(), seqNos[received]);
+                    UNIT_ASSERT_VALUES_EQUAL(message.GetLogicalMessageCount(), expectedBatchSizes[batchIndex]);
+                    ++batchIndex;
+                    received += message.GetLogicalMessageCount();
+                }
+            } else if (auto* closed = std::get_if<TSessionClosedEvent>(&*event)) {
+                UNIT_FAIL(closed->DebugString());
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(received, seqNos.size());
+        UNIT_ASSERT_VALUES_EQUAL(batchIndex, expectedBatchSizes.size());
+        UNIT_ASSERT(reader->Close(TDuration::Seconds(5)));
+
+        received = 0;
+        auto readResult = setup.Read(setup.GetFullTopicPath(), TEST_CONSUMER, [&](TDataEvent& data) {
+            for (const auto& message : data.GetMessages()) {
+                UNIT_ASSERT(received < seqNos.size());
+                UNIT_ASSERT_VALUES_EQUAL(message.GetSeqNo(), seqNos[received]);
+                UNIT_ASSERT(message.GetMessageMeta()->Fields.empty());
+                ++received;
+            }
+            return received < seqNos.size();
+        }, 0, TDuration::Seconds(30));
+        UNIT_ASSERT(!readResult.Timeout);
+        UNIT_ASSERT_VALUES_EQUAL(received, seqNos.size());
+    }
+
+    Y_UNIT_TEST_TWIN(KafkaBatchSequenceNumberWraps, directRead) {
+        auto setup = CreateBatchingSetup();
+        setup.GetRuntime().SetScheduledLimit(5000);
+        TTopicClient client(setup.MakeDriver());
+
+        const ui64 sequenceModulus = static_cast<ui64>(Max<i32>()) + 1;
+        const TVector<std::tuple<ui64, ui32, char>> writes = {
+            {sequenceModulus + 1, 2, 'a'},
+            {2 * sequenceModulus - 1, 2, 'b'},
+            {2 * sequenceModulus + 1, 2, 'c'},
+        };
+        WriteKafkaBatchMessages(client, setup.GetFullTopicPath(), "sequence-producer", 16, 2, writes);
+
+        const TVector<ui64> expectedSeqNos = {
+            sequenceModulus + 1, sequenceModulus + 2,
+            2 * sequenceModulus - 1, 2 * sequenceModulus,
+            2 * sequenceModulus + 1, 2 * sequenceModulus + 2,
+        };
+        auto reader = client.CreateReadSession(TReadSessionSettings()
+            .ConsumerName(TEST_CONSUMER)
+            .AppendTopics(TTopicReadSettings(setup.GetFullTopicPath()).AppendPartitionIds(0))
+            .DirectRead(directRead)
+            .Decompress(false));
+
+        size_t received = 0;
+        const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+        while (received < expectedSeqNos.size() && TInstant::Now() < deadline) {
+            UNIT_ASSERT(reader->WaitEvent().Wait(TDuration::Seconds(5)));
+            auto event = reader->GetEvent(false);
+            UNIT_ASSERT(event);
+            if (auto* start = std::get_if<TStartPartitionEvent>(&*event)) {
+                start->Confirm(0);
+            } else if (auto* stop = std::get_if<TStopPartitionEvent>(&*event)) {
+                stop->Confirm();
+            } else if (auto* data = std::get_if<TDataEvent>(&*event)) {
+                for (const auto& message : data->GetCompressedMessages()) {
+                    UNIT_ASSERT(received < expectedSeqNos.size());
+                    UNIT_ASSERT_VALUES_EQUAL(message.GetCodec(), ECodec::KAFKA_BATCH);
+                    UNIT_ASSERT_VALUES_EQUAL(message.GetLogicalMessageCount(), 2u);
+                    UNIT_ASSERT_VALUES_EQUAL(message.GetSeqNo(), expectedSeqNos[received] % sequenceModulus);
+                    const auto header = NKafka::ReadKafkaBatchHeader(message.GetData());
+                    UNIT_ASSERT(header);
+                    UNIT_ASSERT_VALUES_EQUAL(header->BaseSequence, expectedSeqNos[received] % sequenceModulus);
+                    received += message.GetLogicalMessageCount();
+                }
+            } else if (auto* closed = std::get_if<TSessionClosedEvent>(&*event)) {
+                UNIT_FAIL(closed->DebugString());
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(received, expectedSeqNos.size());
+        UNIT_ASSERT(reader->Close(TDuration::Seconds(5)));
+
+        received = 0;
+        auto readResult = setup.Read(setup.GetFullTopicPath(), TEST_CONSUMER, [&](TDataEvent& data) {
+            for (const auto& message : data.GetMessages()) {
+                UNIT_ASSERT(received < expectedSeqNos.size());
+                UNIT_ASSERT_VALUES_EQUAL(message.GetOffset(), received);
+                UNIT_ASSERT_VALUES_EQUAL(message.GetSeqNo(), expectedSeqNos[received]);
+                ++received;
+            }
+            return received < expectedSeqNos.size();
+        }, 0, TDuration::Seconds(30));
+        UNIT_ASSERT(!readResult.Timeout);
+        UNIT_ASSERT_VALUES_EQUAL(received, expectedSeqNos.size());
+    }
+
+    Y_UNIT_TEST(KafkaBatchMessageMetadataWriteRead) {
+        auto setup = CreateBatchingSetup();
+        setup.GetRuntime().SetScheduledLimit(5000);
+        TTopicClient client(setup.MakeDriver());
+
+        const std::vector<TWriteMessage::TMessageMeta> metadata = {
+            {{"custom", "first"}, {"custom", "duplicate"}, {"__key", "record-key"}},
+            {{"custom", "second"}, {"binary", std::string("a\0b", 3)}, {"__partition_key", "partition-key"}},
+            {},
+        };
+
+        auto writer = client.CreateSimpleBlockingWriteSession(TWriteSessionSettings()
+            .Path(setup.GetFullTopicPath())
+            .ProducerId("metadata-producer")
+            .MessageGroupId("metadata-producer")
+            .PartitionId(0)
+            .Codec(ECodec::KAFKA_BATCH)
+            .BatchInnerCodec(ECodec::GZIP)
+            .BatchFlushMessageCount(metadata.size())
+            .BatchFlushInterval(TDuration::Minutes(1)));
+        for (size_t i = 0; i < metadata.size(); ++i) {
+            TWriteMessage message("value");
+            message.SeqNo(i + 1).MessageMeta(metadata[i]);
+            UNIT_ASSERT(writer->Write(std::move(message), nullptr, TDuration::Seconds(10)));
+        }
+        UNIT_ASSERT(writer->Close(TDuration::Seconds(10)));
+
+        auto compressedReader = client.CreateReadSession(TReadSessionSettings()
+            .WithoutConsumer()
+            .AppendTopics(TTopicReadSettings(setup.GetFullTopicPath()).AppendPartitionIds(0))
+            .Decompress(false));
+        bool receivedBatch = false;
+        const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+        while (!receivedBatch && TInstant::Now() < deadline) {
+            UNIT_ASSERT(compressedReader->WaitEvent().Wait(TDuration::Seconds(10)));
+            auto event = compressedReader->GetEvent(false);
+            UNIT_ASSERT(event);
+            if (auto* start = std::get_if<TStartPartitionEvent>(&*event)) {
+                start->Confirm(0);
+            } else if (auto* stop = std::get_if<TStopPartitionEvent>(&*event)) {
+                stop->Confirm();
+            } else if (auto* data = std::get_if<TDataEvent>(&*event)) {
+                UNIT_ASSERT_VALUES_EQUAL(data->GetCompressedMessages().size(), 1u);
+                const auto& message = data->GetCompressedMessages().front();
+                UNIT_ASSERT_VALUES_EQUAL(message.GetCodec(), ECodec::KAFKA_BATCH);
+                UNIT_ASSERT_VALUES_EQUAL(message.GetLogicalMessageCount(), metadata.size());
+                const auto batch = NKafka::ReadKafkaRecordBatch(message.GetData());
+                UNIT_ASSERT_VALUES_EQUAL(batch.CompressionType(), NKafka::ECompressionType::GZIP);
+                receivedBatch = true;
+            } else if (auto* closed = std::get_if<TSessionClosedEvent>(&*event)) {
+                UNIT_FAIL(closed->DebugString());
+            }
+        }
+        UNIT_ASSERT(receivedBatch);
+        UNIT_ASSERT(compressedReader->Close(TDuration::Seconds(5)));
+
+        size_t received = 0;
+        auto readResult = setup.Read(setup.GetFullTopicPath(), TEST_CONSUMER, [&](TDataEvent& data) {
+            for (const auto& message : data.GetMessages()) {
+                UNIT_ASSERT(received < metadata.size());
+                UNIT_ASSERT_VALUES_EQUAL(message.GetOffset(), received);
+                UNIT_ASSERT_VALUES_EQUAL(message.GetData(), "value");
+                UNIT_ASSERT_VALUES_EQUAL(message.GetMessageMeta()->Fields, metadata[received]);
+                ++received;
+            }
+            return received < metadata.size();
+        }, 0, TDuration::Seconds(30));
+        UNIT_ASSERT(!readResult.Timeout);
+        UNIT_ASSERT_VALUES_EQUAL(received, metadata.size());
     }
 
     Y_UNIT_TEST(KafkaBatchCommitToMiddleOfBatch) {

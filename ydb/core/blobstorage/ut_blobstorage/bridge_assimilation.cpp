@@ -42,12 +42,12 @@ void AssimilationWaitsForLog(bool huge) {
         }
         return true;
     };
-    runtime->Send(new IEventHandle(queue, writer, new TEvBlobStorage::TEvVPut(id, TRope(data), vdiskId,
+    runtime->Send(IEventHandle::Create(queue, writer, new TEvBlobStorage::TEvVPut(id, TRope(data), vdiskId,
         false, nullptr, TInstant::Max(), NKikimrBlobStorage::TabletLog, false)), writer.NodeId());
     env.Sim(TDuration::Seconds(1));
     UNIT_ASSERT(!huge || hugeDataWritten);
     UNIT_ASSERT(!delayed.empty());
-    runtime->Send(new IEventHandle(info->GetActorId(0), reader, new TEvBlobStorage::TEvVAssimilate(
+    runtime->Send(IEventHandle::Create(info->GetActorId(0), reader, new TEvBlobStorage::TEvVAssimilate(
         vdiskId, std::nullopt, std::nullopt, std::nullopt, true, true)), reader.NodeId());
     env.Sim(TDuration::Seconds(1));
     hold = false;
@@ -96,7 +96,7 @@ void RunHugeDataWriteAcrossGeneration(bool changeGeneration) {
         }
         return ev->GetRecipientRewrite() != writer;
     };
-    runtime->Send(new IEventHandle(queue, writer, new TEvBlobStorage::TEvVPut(id, TRope(data), vdiskId,
+    runtime->Send(IEventHandle::Create(queue, writer, new TEvBlobStorage::TEvVPut(id, TRope(data), vdiskId,
         false, nullptr, TInstant::Max(), NKikimrBlobStorage::TabletLog, false)), writer.NodeId());
     env.Sim(TDuration::Seconds(1));
     UNIT_ASSERT(delayed);
@@ -108,11 +108,11 @@ void RunHugeDataWriteAcrossGeneration(bool changeGeneration) {
         const auto updated = MakeIntrusive<TBlobStorageGroupInfo>(std::move(topology), std::move(dynamic),
             TString(), Nothing(), info->GetDeviceType());
         vdiskId = updated->GetVDiskId(0);
-        runtime->Send(new IEventHandle(info->GetActorId(0), {}, new TEvVGenerationChange(vdiskId, updated)), 1);
+        runtime->Send(IEventHandle::Create(info->GetActorId(0), {}, NActors::NewEvent<TEvVGenerationChange>(vdiskId, updated)), 1);
         env.Sim(TDuration::MilliSeconds(100));
     }
     // This is the snapshot used by the new-generation bridge syncer, while the old write has no LSN yet.
-    runtime->Send(new IEventHandle(info->GetActorId(0), reader, new TEvBlobStorage::TEvVAssimilate(
+    runtime->Send(IEventHandle::Create(info->GetActorId(0), reader, new TEvBlobStorage::TEvVAssimilate(
         vdiskId, std::nullopt, std::nullopt, std::nullopt, true, true)), reader.NodeId());
     const auto snapshot = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVAssimilateResult>(reader);
     UNIT_ASSERT_VALUES_EQUAL(snapshot->Get()->Record.GetStatus(), NKikimrProto::OK);
@@ -178,7 +178,7 @@ Y_UNIT_TEST_SUITE(BridgeAssimilationPages) {
                     [](const auto& item) { return std::tuple(item.TabletId, item.Channel); });
                 append(inventory[pile].Blobs, response->Blobs, request->SkipBlobsUpTo,
                     [](const auto& item) { return item.Id; });
-                env.Runtime->Send(new IEventHandle(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie), nodeId);
+                env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie), nodeId);
                 ++requests;
                 return false;
             }
@@ -194,7 +194,7 @@ Y_UNIT_TEST_SUITE(BridgeAssimilationPages) {
         bool finished = false;
         for (ui32 page = 0; page < 20 && !finished; ++page) {
             env.Runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvAssimilate(skipBlocks, skipBarriers, skipBlobs,
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvAssimilate>(skipBlocks, skipBarriers, skipBlobs,
                     true, reverse));
             });
             const auto result = env.WaitForEdgeActorEvent<TResult>(edge, false);

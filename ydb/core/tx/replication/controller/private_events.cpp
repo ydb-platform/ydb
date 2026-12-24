@@ -156,6 +156,34 @@ TString TEvPrivate::TEvResolveSecretResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << TResolveValueResult::ToString();
 }
 
+TEvPrivate::TEvResolveSecretsResult::TEvResolveSecretsResult(ui64 rid, TVector<TString>&& values)
+    : ReplicationId(rid)
+    , Values(std::move(values))
+    , Success(true)
+{
+}
+
+TEvPrivate::TEvResolveSecretsResult::TEvResolveSecretsResult(ui64 rid, bool success, const TString& error)
+    : ReplicationId(rid)
+    , Success(success)
+    , Error(error)
+{
+    Y_ABORT_UNLESS(!success);
+}
+
+bool TEvPrivate::TEvResolveSecretsResult::IsSuccess() const {
+    return Success;
+}
+
+TString TEvPrivate::TEvResolveSecretsResult::ToString() const {
+    return TStringBuilder() << ToStringHeader() << " {"
+        << " ReplicationId: " << ReplicationId
+        << " Secrets: " << Values.size()
+        << " Success: " << Success
+        << " Error: " << Error
+    << " }";
+}
+
 TString TEvPrivate::TEvResolveResourceIdResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << TResolveValueResult::ToString();
 }
@@ -194,6 +222,8 @@ TString TEvPrivate::TEvSchemaChangeDstAlterTxId::ToString() const {
        << " ReplicationId: " << ReplicationId
        << " TargetId: " << TargetId
        << " TxId: " << TxId
+       << " ReplacedTxId: " << ReplacedTxId
+       << " BuildIndex: " << BuildIndex
     << " }";
 }
 
@@ -256,17 +286,28 @@ TString TEvPrivate::TEvRemoveWorker::ToString() const {
     << " }";
 }
 
-TEvPrivate::TEvDescribeTargetsResult::TEvDescribeTargetsResult(const TActorId& sender, ui64 rid, TResult&& result)
+TEvPrivate::TEvDescribeTargetsResult::TEvDescribeTargetsResult(const TActorId& sender, ui64 rid, ui64 revision,
+        std::optional<ui64> cursor, std::shared_ptr<const TResult> result, bool partial)
     : Sender(sender)
     , ReplicationId(rid)
+    , Revision(revision)
+    , Cursor(cursor)
     , Result(std::move(result))
+    , Partial(partial)
 {
 }
 
 TString TEvPrivate::TEvDescribeTargetsResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << " {"
         << " ReplicationId: " << ReplicationId
+        << " Partial: " << Partial
     << " }";
+}
+
+TEvPrivate::TEvJoinTargetDescriber::TEvJoinTargetDescriber(const TActorId& waiter, TInstant deadline)
+    : Waiter(waiter)
+    , Deadline(deadline)
+{
 }
 
 TEvPrivate::TEvSchemaRoundResult::TEvSchemaRoundResult(ui64 rid, ui64 roundId)
@@ -292,7 +333,7 @@ TString TEvPrivate::TEvSchemaRoundResult::ToString() const {
         << " Objects [" << JoinSeq(", ", Objects) << "]"
         << " ListedDirs: " << ListedDirs.size()
         << " Absent [" << JoinSeq(", ", Absent) << "]"
-        << " NotReplicated [" << JoinSeq(",", NotReplicated) << "]"
+        << " NotReplicatedObjects [" << JoinSeq(",", NotReplicatedObjects) << "]"
         << " Walked: " << Walked
     << " }";
     return out;

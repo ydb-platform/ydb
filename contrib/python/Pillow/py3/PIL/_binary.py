@@ -13,9 +13,12 @@
 
 
 """Binary input/output support routines."""
+
 from __future__ import annotations
 
-from struct import pack, unpack_from
+__lazy_modules__ = {"struct"}
+
+from struct import unpack_from
 
 
 def i8(c: bytes) -> int:
@@ -23,7 +26,7 @@ def i8(c: bytes) -> int:
 
 
 def o8(i: int) -> bytes:
-    return bytes((i & 255,))
+    return (i & 255).to_bytes()
 
 
 # Input, le = little endian, be = big endian
@@ -77,6 +80,16 @@ def si32le(c: bytes, o: int = 0) -> int:
     return unpack_from("<i", c, o)[0]
 
 
+def si32be(c: bytes, o: int = 0) -> int:
+    """
+    Converts a 4-bytes (32 bits) string to a signed integer, big endian.
+
+    :param c: string containing bytes to convert
+    :param o: offset of bytes to convert in string
+    """
+    return unpack_from(">i", c, o)[0]
+
+
 def i16be(c: bytes, o: int = 0) -> int:
     return unpack_from(">H", c, o)[0]
 
@@ -87,16 +100,16 @@ def i32be(c: bytes, o: int = 0) -> int:
 
 # Output, le = little endian, be = big endian
 def o16le(i: int) -> bytes:
-    return pack("<H", i)
+    return i.to_bytes(2, "little")
 
 
 def o32le(i: int) -> bytes:
-    return pack("<I", i)
+    return i.to_bytes(4, "little")
 
 
 def o16be(i: int) -> bytes:
-    return pack(">H", i)
+    return i.to_bytes(2, "big")
 
 
 def o32be(i: int) -> bytes:
-    return pack(">I", i)
+    return i.to_bytes(4, "big")

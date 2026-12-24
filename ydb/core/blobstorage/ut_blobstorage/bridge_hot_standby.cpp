@@ -139,7 +139,7 @@ namespace {
                     auto result = ev->Get<TEvBlobStorage::TEvPut>()->MakeErrorResponse(status, "standby failure",
                         TGroupId::FromValue(piles[1]));
                     result->RacingGeneration = Max<ui32>();
-                    env.Runtime->Send(new IEventHandle(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
+                    env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
                     return false;
                 }
             }
@@ -370,7 +370,7 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
                         auto error = ev->Get<TGet>()->MakeErrorResponse(failure, "standby failure",
                             TGroupId::FromValue(piles[1]));
                         error->RacingGeneration = Max<ui32>();
-                        env.Runtime->Send(new IEventHandle(ev->Sender, ev->Recipient, error.release(), 0, ev->Cookie), nodeId);
+                        env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient, error.release(), 0, ev->Cookie), nodeId);
                         return false;
                     }
                     requiredReads += ev->Recipient == MakeBlobStorageProxyID(piles[0]) && ev->Get<TGet>()->ForceGroupGeneration;
@@ -464,7 +464,7 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
                 auto result = ev->Get<TEvBlobStorage::TEvPut>()->MakeErrorResponse(NKikimrProto::RACE, "lagging proxy",
                     TGroupId::FromValue(piles[1]));
                 result->RacingGeneration = 0;
-                env.Runtime->Send(new IEventHandle(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
+                env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
                 return false;
             }
             return true;
@@ -667,7 +667,7 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
         const auto edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
         auto collect = [&](ui32 counter, bool barrier, TVector<TLogoBlobID> *keep, TVector<TLogoBlobID> *doNotKeep) {
             env.Runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvCollectGarbage(a.TabletID(), 1, counter, 0, barrier,
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(a.TabletID(), 1, counter, 0, barrier,
                     1, barrier ? 10 : 0, keep, doNotKeep, TInstant::Max(), false));
             });
             const auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCollectGarbageResult>(edge, false);
@@ -1068,7 +1068,7 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
         auto deliver = [&](const NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate& record) {
             auto ev = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>();
             ev->Record = record;
-            env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), {}, ev.release()), nodeId);
+            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), {}, ev.release()), nodeId);
         };
         deliver(assignment);
         env.Sim(TDuration::Seconds(10));
@@ -1159,7 +1159,7 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
         };
         const auto edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvCollectGarbage(id.TabletID(), 1, 0, 0, true, 1, 10,
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(id.TabletID(), 1, 0, 0, true, 1, 10,
                 new TVector<TLogoBlobID>{id}, nullptr, TInstant::Max(), false));
         });
         const auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCollectGarbageResult>(edge, false,

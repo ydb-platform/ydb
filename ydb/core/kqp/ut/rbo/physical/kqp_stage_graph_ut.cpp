@@ -73,7 +73,7 @@ Y_UNIT_TEST_SUITE(KqpStageGraph) {
         UNIT_ASSERT(static_cast<const TShuffleConnection&>(edge.Connection()).HashFuncType ==
             NYql::NDq::EHashShuffleFuncType::HashV2);
         UNIT_ASSERT(&graph.GetEdge(edge.Id()) == &edge);
-        UNIT_ASSERT_EXCEPTION(edge.SetStreamLookupInputType({}), yexception);
+        UNIT_ASSERT_EXCEPTION(edge.SetStreamLookupSchema({}, {}), yexception);
         UNIT_ASSERT_VALUES_EQUAL(graph.AllocateOutput(source), 8);
         UNIT_ASSERT_VALUES_EQUAL(graph.GetOutput(source, 7), 7);
         UNIT_ASSERT_EXCEPTION(edge.ReplaceConnection(MakeIntrusive<TMapConnection>(0)), yexception);

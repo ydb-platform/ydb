@@ -2,6 +2,7 @@
 
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
 
 #include <util/generic/string.h>
 #include <util/string/builder.h>
@@ -50,6 +51,45 @@ inline bool YqlResultTruncated(const NKikimrKqp::TEvQueryResponse& record, size_
 
 inline ui64 YqlReadBatchSize(ui64 batchSize) {
     return batchSize ? batchSize : 1000;
+}
+
+inline bool YqlIsOptional(const NYdb::TValueParser& parser) {
+    return parser.GetKind() == NYdb::TTypeParser::ETypeKind::Optional;
+}
+
+inline bool YqlBool(NYdb::TValueParser& parser) {
+    if (YqlIsOptional(parser)) {
+        return parser.GetOptionalBool().value_or(false);
+    }
+    return parser.GetBool();
+}
+
+inline ui64 YqlUint64(NYdb::TValueParser& parser) {
+    if (YqlIsOptional(parser)) {
+        return parser.GetOptionalUint64().value_or(0);
+    }
+    return parser.GetUint64();
+}
+
+inline ui32 YqlUint32(NYdb::TValueParser& parser) {
+    if (YqlIsOptional(parser)) {
+        return parser.GetOptionalUint32().value_or(0);
+    }
+    return parser.GetUint32();
+}
+
+inline TString YqlUtf8(NYdb::TValueParser& parser) {
+    if (YqlIsOptional(parser)) {
+        return parser.GetOptionalUtf8().value_or("");
+    }
+    return TString(parser.GetUtf8());
+}
+
+inline TString YqlString(NYdb::TValueParser& parser) {
+    if (YqlIsOptional(parser)) {
+        return parser.GetOptionalString().value_or("");
+    }
+    return TString(parser.GetString());
 }
 
 } // namespace NKikimr::NSQS

@@ -285,16 +285,16 @@ void TCreateQueueSchemaActorV2::OnReadQueueParams(TSqsEvents::TEvYqlExecuted::TP
     if (ev->Get()->IsOk() && YqlHasRows(record)) {
         auto parser = YqlResultSet(record);
         Y_ABORT_UNLESS(parser.TryNextRow());
-        if (parser.ColumnParser("exists").GetBool()) {
+        if (YqlBool(parser.ColumnParser("exists"))) {
             if (IsCloudMode_) {
-                ExistingQueueResourceId_ = parser.ColumnParser("resourceId").GetUtf8();
+                ExistingQueueResourceId_ = YqlUtf8(parser.ColumnParser("resourceId"));
             }
-            const ui64 currentVersion = parser.ColumnParser("version").GetUint64();
-            const ui32 currentTablesFormat = parser.ColumnParser("tablesFormat").GetUint32();
+            const ui64 currentVersion = YqlUint64(parser.ColumnParser("version"));
+            const ui32 currentTablesFormat = YqlUint32(parser.ColumnParser("tablesFormat"));
             MatchQueueAttributes(currentVersion, currentTablesFormat);
             return;
         } else {
-            if (parser.ColumnParser("overLimit").GetBool()) {
+            if (YqlBool(parser.ColumnParser("overLimit"))) {
                 resp = MakeErrorResponse(NErrors::OVER_LIMIT);
                 resp->Error = "Too many queues.";
             } else {
@@ -962,6 +962,7 @@ void TCreateQueueSchemaActorV2::CommitNewVersion() {
     builder
         .User(QueuePath_.UserName)
         .Queue(QueuePath_.QueueName)
+        .RetryOnTimeout()
         .Counters(UserCounters_)
         .CreateExecutorActor(true)
         .Text(query);
@@ -1051,22 +1052,22 @@ void TCreateQueueSchemaActorV2::OnCommit(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
     if (ev->Get()->IsOk() && YqlHasRows(record, resultIndex)) {
         auto parser = YqlResultSet(record, resultIndex);
         Y_ABORT_UNLESS(parser.TryNextRow());
-        if (parser.ColumnParser("commited").GetBool()) {
+        if (YqlBool(parser.ColumnParser("commited"))) {
             // a new born queue is here!
             resp->QueueId = GeneratedQueueId_;
             resp->Success = true;
             resp->ErrorClass = nullptr;
         } else {
             // something is off
-            if (parser.ColumnParser("overLimit").GetBool()) {
+            if (YqlBool(parser.ColumnParser("overLimit"))) {
                 resp->ErrorClass = &NErrors::OVER_LIMIT;
                 resp->Error = "Too many queues.";
-             } else if (parser.ColumnParser("exists").GetBool()) {
+             } else if (YqlBool(parser.ColumnParser("exists"))) {
                 if (IsCloudMode_) {
-                    ExistingQueueResourceId_ = parser.ColumnParser("resourceId").GetUtf8();
+                    ExistingQueueResourceId_ = YqlUtf8(parser.ColumnParser("resourceId"));
                 }
-                const ui64 currentVersion = parser.ColumnParser("version").GetUint64();
-                const ui32 currentTablesFormat = parser.ColumnParser("tablesFormat").GetUint32();
+                const ui64 currentVersion = YqlUint64(parser.ColumnParser("version"));
+                const ui32 currentTablesFormat = YqlUint32(parser.ColumnParser("tablesFormat"));
                 MatchQueueAttributes(currentVersion, currentTablesFormat);
                 return;
              } else {
@@ -1143,15 +1144,15 @@ void TCreateQueueSchemaActorV2::OnAttributesMatch(TSqsEvents::TEvYqlExecuted::TP
     if (ev->Get()->IsOk() && YqlHasRows(record)) {
         auto parser = YqlResultSet(record);
         Y_ABORT_UNLESS(parser.TryNextRow());
-        if (parser.ColumnParser("exists").GetBool()) {
+        if (YqlBool(parser.ColumnParser("exists"))) {
             resp->AlreadyExists = true;
             resp->ErrorClass = nullptr;
             resp->ExistingQueueResourceId = IsCloudMode_ ? ExistingQueueResourceId_ : QueuePath_.QueueName;
-            const bool isSame = parser.ColumnParser("isSame").GetBool();
+            const bool isSame = YqlBool(parser.ColumnParser("isSame"));
             if (isSame || !EnableQueueAttributesValidation_) {
                 resp->Success = true;
                 resp->ErrorClass = nullptr;
-                resp->QueueId = parser.ColumnParser("id").GetString();
+                resp->QueueId = YqlString(parser.ColumnParser("id"));
 
                 if (!isSame) {
                     RLOG_SQS_WARN("Queue attributes do not match for account " << QueuePath_.UserName << " and queue name " << QueuePath_.QueueName);
@@ -1313,11 +1314,14 @@ DECLARE $CLOUD_EVENT_LABELS AS Utf8;
     }
 
     result << TStringBuilder() << "$queue = (SELECT QueueState, Version, FifoQueue, Shards, CustomQueueName, CreatedTimestamp, FolderId, TablesFormat, Tags FROM `" << Cfg().GetRoot() << "/.Queues` WHERE Account = $USER_NAME AND QueueName = $NAME);\n";
+    result << TStringBuilder() << "$removed = (SELECT FifoQueue, Shards FROM `" << Cfg().GetRoot() << "/.RemovedQueues` WHERE QueueIdNumber = $QUEUE_ID_NUMBER AND Account = $USER_NAME AND QueueName = $NAME);\n";
     result << R"__(
 $currentVersion = COALESCE((SELECT Version FROM $queue), 0UL);
 $queueExists = COALESCE($currentVersion = $QUEUE_ID_NUMBER AND (SELECT QueueState FROM $queue) IN (1, 3), false);
-$fifoQueue = COALESCE((SELECT FifoQueue FROM $queue), false);
-$shards = COALESCE((SELECT Shards FROM $queue), 0UL);
+$alreadyRemoved = EXISTS(SELECT * FROM $removed);
+$eraseDone = $queueExists OR $alreadyRemoved;
+$fifoQueue = COALESCE((SELECT FifoQueue FROM $queue), (SELECT FifoQueue FROM $removed), false);
+$shards = COALESCE((SELECT Shards FROM $queue), CAST((SELECT Shards FROM $removed) AS Uint64), 0UL);
 $folderId = COALESCE((SELECT FolderId FROM $queue), CAST("" AS Utf8));
 $customName = COALESCE((SELECT CustomQueueName FROM $queue), CAST("" AS Utf8));
 $tablesFormat = COALESCE((SELECT TablesFormat FROM $queue), 0U);
@@ -1387,8 +1391,8 @@ WHERE $queueExists;
 
     result << R"__(
 SELECT
-    $queueExists AS exists,
-    $currentVersion AS version,
+    $eraseDone AS exists,
+    IF($queueExists, $currentVersion, $QUEUE_ID_NUMBER) AS version,
     $fifoQueue AS FifoQueue,
     $shards AS Shards;
 )__";
@@ -1405,6 +1409,7 @@ void TDeleteQueueSchemaActorV2::NextAction() {
             builder
                 .User(QueuePath_.UserName)
                 .Queue(QueuePath_.QueueName)
+                .RetryOnTimeout()
                 .Counters(UserCounters_)
                 .CreateExecutorActor(true)
                 .Text(GenerateEraseQueueRecordQuery());
@@ -1546,16 +1551,16 @@ void TDeleteQueueSchemaActorV2::HandleYqlExecuted(TSqsEvents::TEvYqlExecuted::TP
     if (ev->Get()->IsOk() && YqlHasRows(record, resultIndex)) {
         auto parser = YqlResultSet(record, resultIndex);
         Y_ABORT_UNLESS(parser.TryNextRow());
-        if (!parser.ColumnParser("exists").GetBool()) {
+        if (!YqlBool(parser.ColumnParser("exists"))) {
             Send(Sender_,
                 MakeHolder<TSqsEvents::TEvQueueDeleted>(QueuePath_, false, "Queue does not exist."));
             PassAway();
             return;
         }
-        Version_ = parser.ColumnParser("version").GetUint64();
+        Version_ = YqlUint64(parser.ColumnParser("version"));
         PrepareCleanupPlan(
-            parser.ColumnParser("FifoQueue").GetBool(),
-            parser.ColumnParser("Shards").GetUint64());
+            YqlBool(parser.ColumnParser("FifoQueue")),
+            YqlUint64(parser.ColumnParser("Shards")));
         DoSuccessOperation();
     } else {
         RLOG_SQS_WARN("request execution error: " << record);

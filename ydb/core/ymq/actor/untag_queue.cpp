@@ -144,7 +144,7 @@ private:
             bool updated = false;
             if (YqlHasRows(record, resultIndex)) {
                 auto parser = YqlResultSet(record, resultIndex);
-                updated = parser.TryNextRow() && parser.ColumnParser("updated").GetBool();
+                updated = parser.TryNextRow() && YqlBool(parser.ColumnParser("updated"));
             }
             if (updated) {
                 RLOG_SQS_DEBUG("Sending clear attributes cache event for queue [" << UserName_ << "/" << GetQueueName() << "]");

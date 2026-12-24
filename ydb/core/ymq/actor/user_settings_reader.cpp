@@ -81,10 +81,10 @@ void TUserSettingsReader::OnUserSettingsRead(const NKikimrKqp::TEvQueryResponse&
 
         const ui64 batchSize = YqlReadBatchSize(Cfg().GetUserSettingsReadBatchSize());
         const bool truncated = YqlResultTruncated(record) || rows == batchSize;
-        if (!truncated) {
+        if (rows == 0 || !truncated) {
             FinishScan();
             ScheduleNextUpdate();
-        } else if (rows == 0 || (lastUser == CurrentUser && lastName == CurrentName)) {
+        } else if (lastUser == CurrentUser && lastName == CurrentName) {
             LOG_SQS_ERROR("User settings scan cursor did not advance");
             CurrentSettings = OldSettings;
             OldSettings = nullptr;

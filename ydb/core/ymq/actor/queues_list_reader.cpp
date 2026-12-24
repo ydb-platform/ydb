@@ -108,8 +108,11 @@ void TQueuesListReader::OnQueuesList(const NKikimrKqp::TEvQueryResponse& record)
 
         const ui64 batchSize = YqlReadBatchSize(Cfg().GetQueuesListReadBatchSize());
         const bool truncated = YqlResultTruncated(record) || rows == batchSize;
-        if (truncated) {
-            if (rows == 0 || (lastUser == CurrentUser && lastQueue == CurrentQueue)) {
+        if (rows == 0) {
+            std::sort(Result->SortedQueues.begin(), Result->SortedQueues.end()); // If .Queues table consists of many shards, result is possibly not sorted.
+            Success();
+        } else if (truncated) {
+            if (lastUser == CurrentUser && lastQueue == CurrentQueue) {
                 LOG_SQS_ERROR("Queues list scan cursor did not advance");
                 Fail();
                 return;

@@ -3435,6 +3435,23 @@ Y_UNIT_TEST_SUITE(TDqHashJoinResourceKeyTest) {
 }
 
 Y_UNIT_TEST_SUITE(TDqHashJoinDispatchTest) {
+    Y_UNIT_TEST(NullBuildKeyDetection) {
+        TDqSetup<false> setup;
+        auto& pb = setup.GetDqProgramBuilder();
+        auto* key = pb.NewDataType(NUdf::EDataSlot::Uint64);
+        auto* optional = pb.NewOptionalType(key);
+        auto* tuple = pb.NewTupleType({key, optional});
+        const TVector<TType*> types{optional, key, tuple, pb.NewTaggedType(key, "id")};
+
+        UNIT_ASSERT(!CanHaveNullBuildKeys(types, {}, {}));
+        UNIT_ASSERT(!CanHaveNullBuildKeys(types, {1}, {}));
+        UNIT_ASSERT(CanHaveNullBuildKeys(types, {1, 0}, {0}));
+        UNIT_ASSERT(!CanHaveNullBuildKeys(types, {1, 0}, {1}));
+        UNIT_ASSERT(CanHaveNullBuildKeys(types, {2}, {}));
+        UNIT_ASSERT(!CanHaveNullBuildKeys(types, {2}, {0}));
+        UNIT_ASSERT(!CanHaveNullBuildKeys(types, {3}, {}));
+    }
+
     Y_UNIT_TEST(InnerAndCrossKeepPreservedSide) {
         const auto inner = DispatchPhysicalJoin(EJoinKind::Inner, ESide::Build, false);
         UNIT_ASSERT(inner.Kind == EJoinKind::Inner);
@@ -3650,7 +3667,7 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         ctx.SpillerFactory = canSpill ? spiller : nullptr;
         const TSides<const NPackedTuple::TTupleLayout*> layouts{sources.Build.Layout, sources.Probe.Layout};
         NJoinPackedTuples::THybridHashJoin<TAnyJoinTestSource, Settings, Join> join(
-            std::move(sources), ctx, "AnyJoin", layouts, any);
+            std::move(sources), ctx, "AnyJoin", layouts, any, /* canHaveNullBuildKeys */ true);
         for (;;) {
             auto status = join.MatchRows(ctx, consume, [] { return false; });
             if (status == EFetchResult::Finish) {
@@ -3702,6 +3719,25 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         Sort(keys);
         UNIT_ASSERT_VALUES_EQUAL(keys, FirstKeys(count));
         UNIT_ASSERT_VALUES_EQUAL(writes, spill ? 20u : 0u);
+    }
+
+    Y_UNIT_TEST_TWIN(TestNullBuildRowsDoNotSpill, AnyBuild) {
+        TDqSetup<false, true> setup;
+        setup.Alloc.Ref().ForcefullySetMemoryYellowZone(true);
+        constexpr TSpillerSettings settings{.Buckets = 8, .BucketSizeBytes = 200, .SpillingPagesAtTime = 2};
+        constexpr TPhysicalJoin join{.Kind = EJoinKind::Inner, .Preserved = ESide::Probe, .IsGrid = false};
+        auto layout = NPackedTuple::TTupleLayout::Create({
+            {.Role = NPackedTuple::EColumnRole::Key, .DataSize = sizeof(ui64)}});
+        TSides<TAnyJoinTestSource> sources{{layout.Get()}, {layout.Get()}};
+        sources.Build.AddKeys(128, true);
+        auto& page = sources.Build.Pages.front();
+        for (i64 i = 0; i < page.NTuples; ++i) {
+            page.PackedTuples[i * layout->TotalRowSize + layout->BitmaskOffset] = 0;
+        }
+        const auto writes = RunAnyJoin<settings, join>(
+            setup, std::move(sources), {.Build = AnyBuild, .Probe = false},
+            [](TSides<TSingleTuple>) { UNIT_FAIL("Unexpected match for a NULL key"); });
+        UNIT_ASSERT_VALUES_EQUAL(writes, 0u);
     }
 
     Y_UNIT_TEST(TestAnyRowsSpillCollidingKeys) {

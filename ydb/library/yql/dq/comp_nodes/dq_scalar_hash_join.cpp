@@ -30,6 +30,7 @@ struct TDqScalarJoinMetadata {
     TDqJoinImplRenames Renames;
     EJoinKind Kind;
     TBlockHashJoinSettings Settings;
+    bool CanHaveNullBuildKeys = false;
     TSides<TVector<TType*>> UserTypes;
     TSides<TVector<int>> ColumnPermutation;
     TType* MarkType = nullptr;
@@ -254,7 +255,7 @@ private:
                                                               .Probe = Converters_.Probe->GetTupleLayout()},
                     SidesForLeftBuild(meta->Settings.LeftIsBuild(), IsAnyJoinLeft(meta->Settings.Any),
                                       IsAnyJoinRight(meta->Settings.Any)),
-                    std::move(markKeys))
+                    meta->CanHaveNullBuildKeys, std::move(markKeys))
             , Output_(meta, {.Build = MarkConverter_ ? MarkConverter_.get() : Converters_.Build.get(),
                              .Probe = Converters_.Probe.get()})
             , PairFilter_(std::move(pairFilter))
@@ -513,6 +514,8 @@ IComputationWideFlowNode* WrapDqScalarHashJoin(TCallable& callable, const TCompu
     for (ESide side : EachSide) {
         EnsureNoResourceKeys(meta.UserTypes.SelectSide(side), meta.KeyColumns.SelectSide(side));
     }
+    meta.CanHaveNullBuildKeys =
+        CanHaveNullBuildKeys(meta.InputTypes.Build, meta.KeyColumns.Build, meta.Settings.EqualNullsKeys);
 
     const auto flows = SidesForLeftBuild(leftIsBuild, leftFlow, rightFlow);
     TJoinFilters filters = ParseJoinFiltersForBuildSide(ctx, callable, filterStart, leftIsBuild);

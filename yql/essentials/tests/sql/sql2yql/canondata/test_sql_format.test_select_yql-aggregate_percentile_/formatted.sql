@@ -24,20 +24,6 @@ FROM
 ;
 
 SELECT
-    key,
-    Median(value) AS median,
-    Percentile(value + 1.0, 0.5) AS percentile
-FROM
-    AS_TABLE($rows)
-GROUP BY
-    key
-HAVING
-    Median(value) > 0.0
-ORDER BY
-    Percentile(value, 0.5)
-;
-
-SELECT
     Median(value) AS median,
     Percentile(value, 0.5) AS percentile
 FROM

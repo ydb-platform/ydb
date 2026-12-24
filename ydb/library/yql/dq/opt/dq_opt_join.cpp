@@ -1577,6 +1577,7 @@ bool BlocksBlockHashJoin(const TTypeAnnotationNode* type) {
         case ETypeAnnotationKind::Dict:
         case ETypeAnnotationKind::Variant:
         case ETypeAnnotationKind::Resource:
+        case ETypeAnnotationKind::Pg:
             return true;
         case ETypeAnnotationKind::Struct:
             for (const auto* item : type->Cast<TStructExprType>()->GetItems()) {

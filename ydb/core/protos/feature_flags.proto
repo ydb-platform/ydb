@@ -581,7 +581,10 @@ message TFeatureFlags {
     // Enable only after all KQP nodes understand TEvStartKqpTasksRequest.StagePrograms.
     // TODO(KIKIMR-27292): when all older readers get updated, remove the flag.
     optional bool EnableKqpStageProgramSharing = 444 [default = false];
+
+    // Enable only after the destination meets the EnableCdcHandoff rollout requirements.
+    optional bool EnableCdcReplication = 445 [default = false];
     // Persist and validate the VDisk group configuration and metadata progress.
     // Require a Mirror3dc metadata snapshot when the previous generation cannot be verified.
-    optional bool EnableVDiskGroupConfigPersistence = 445 [default = false, (RequireRestart) = true];
+    optional bool EnableVDiskGroupConfigPersistence = 446 [default = false, (RequireRestart) = true];
 }

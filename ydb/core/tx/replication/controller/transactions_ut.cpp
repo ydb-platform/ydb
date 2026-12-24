@@ -40,7 +40,7 @@ public:
             Held.clear();
         } else if (Holding && Predicate(*ev)) {
             Held.emplace_back(ev.Release());
-            Send(Edge, new TEvents::TEvWakeup());
+            Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>());
         } else {
             Send(ev->Forward(Destination));
         }
@@ -292,8 +292,8 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         // Supply just one of the real allocated IDs. The next allocation stays
         // held, exposing assigned and pending entries in the same snapshot.
         const auto firstTxId = allocations[0]->Get()->TxIds.front();
-        runtime.Send(new IEventHandle(env.Controller, env.GetSender(),
-            new TEvTxAllocatorClient::TEvAllocateResult(firstTxId)));
+        runtime.Send(IEventHandle::Create(env.Controller, env.GetSender(),
+            NActors::NewEvent<TEvTxAllocatorClient::TEvAllocateResult>(firstTxId)));
         runtime.WaitFor("refill held", [&] { return allocations.size() == 2; });
         auto first = runtime.GrabEdgeEvent<TEvService::TEvTxIdResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(first->Get()->Record.VersionTxIdsSize(), 1);
@@ -903,7 +903,7 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
             env.Handshake();
             UNIT_ASSERT_VALUES_EQUAL(env.Count(), 1);
         } else {
-            env.SendAsync(gate, new TEvents::TEvWakeup());
+            env.SendAsync(gate, NActors::NewEvent<TEvents::TEvWakeup>());
             UNIT_ASSERT(future.Wait(TDuration::Seconds(30)));
             const auto result = future.GetValueSync();
             UNIT_ASSERT(result.HasTransactions());

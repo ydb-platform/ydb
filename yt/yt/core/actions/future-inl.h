@@ -2864,20 +2864,6 @@ TFuture<std::vector<TErrorOr<T>>> AllSet(
 }
 
 template <class T>
-TFuture<std::vector<TErrorOr<T>>> AllSetWithTimeout(
-    std::vector<TFuture<T>> futures,
-    TDuration timeout,
-    TFutureCombinerOptions options,
-    IInvokerPtr invoker)
-{
-    options.Timeout = timeout;
-    if (invoker) {
-        options.TimeoutInvoker = std::move(invoker);
-    }
-    return AllSet(std::move(futures), std::move(options));
-}
-
-template <class T>
 TFuture<typename TFutureCombinerTraits<T>::TCombinedVector> AnyNSucceeded(
     std::vector<TFuture<T>> futures,
     int n,

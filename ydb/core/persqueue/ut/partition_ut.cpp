@@ -886,6 +886,9 @@ void TPartitionFixture::SendSubDomainStatus(bool quota, bool storage)
                 NKikimrPQ::TPartitionMeta meta;
                 UNIT_ASSERT(meta.ParseFromString(write.GetValue()));
                 if (meta.GetSubDomainDiskQuotaExceeded() == quota && meta.GetSubDomainStorageSpaceExhausted() == storage) {
+                    UNIT_ASSERT(meta.HasSubDomainDiskQuotaExceeded());
+                    UNIT_ASSERT(meta.HasSubDomainStorageSpaceExhausted());
+                    UNIT_ASSERT_VALUES_EQUAL(meta.GetSubDomainOutOfSpace(), quota || storage);
                     return;
                 }
             }

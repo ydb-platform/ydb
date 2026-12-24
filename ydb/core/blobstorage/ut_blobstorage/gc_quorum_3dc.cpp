@@ -1,5 +1,8 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
+#include <ydb/core/blobstorage/vdisk/metadata/metadata_actor.h>
+#include <ydb/core/blobstorage/vdisk/scrub/scrub_actor.h>
 #include <ydb/core/blobstorage/vdisk/syncer/blobstorage_syncer_data.h>
+#include <ydb/core/blobstorage/vdisk/syncer/guid_proxyobtain.h>
 #include <ydb/library/testlib/helpers.h>
 
 #include <array>
@@ -307,6 +310,218 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
             return primary;
         }
     };
+
+    enum class ERestartWindow {
+        BeforeMetadataSync,
+        BeforeActiveCommit,
+        DuringGuidSurvey,
+    };
+
+    void CheckRestartWindow(ERestartWindow window) {
+        using G = NKikimrBlobStorage::TGroupState;
+        using TEv = TEvBlobStorage;
+        TSoloRecoveryEnv env;
+        const bool cancel = window == ERestartWindow::BeforeActiveCommit;
+        const bool survey = window == ERestartWindow::DuringGuidSurvey;
+        const auto node = env.Settings.ControllerNodeId;
+        const auto survivor = env.Survivor;
+        const auto other = env.Other;
+        ui32 order = 0;
+        for (const auto& disk : env.Initial->GetVDisks()) {
+            if (env.Initial->GetActorId(disk.OrderNumber).NodeId() == node) {
+                order = disk.OrderNumber;
+                break;
+            }
+        }
+        const auto [nodeId, pdisk, slot] = DecomposeVDiskServiceId(env.Initial->GetActorId(order));
+        UNIT_ASSERT_VALUES_EQUAL(nodeId, node);
+        auto restart = [&](const TBlobStorageGroupInfo& info) {
+            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(node), {},
+                NActors::NewEvent<TEv::TEvAskRestartVDisk>(pdisk, info.GetVDiskId(order))), node);
+        };
+        if (cancel) {
+            env.SetPolicy({survivor});
+        } else if (survey) {
+            env.SetPolicy({survivor, other});
+        }
+        env.Sim(TDuration::Minutes(2));
+        const auto initial = env.CurrentGroup();
+        const ui32 generation = initial->GroupGeneration + (survey ? 1 : 2);
+        bool hold = true;
+        bool voted = false;
+        bool blocked = false;
+        bool intact = false;
+        bool prior = false;
+        std::vector<std::unique_ptr<IEventHandle>> stale, replies;
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
+            const auto type = event->GetTypeRewrite();
+            if (type == TEv::EvVStatusResult) {
+                const auto& status = event->Get<TEv::TEvVStatusResult>()->Record;
+                if (status.HasVDiskID() && status.GetVDiskID().GetRing() == survivor
+                        && status.GetVDiskID().GetDomain() == env.Initial->GetVDiskId(order).FailDomain) {
+                    voted |= status.GetVDiskID().GetGroupGeneration() == generation - 1 && status.GetDurabilityReplicated();
+                    if (cancel && status.GetVDiskID().GetGroupGeneration() == generation && status.GetReplicatedBeforeSoloRecovery()) {
+                        UNIT_ASSERT(!status.GetDurabilityReplicated() && !status.GetReplicated());
+                        prior = true;
+                    }
+                }
+            }
+            // The other realm could otherwise promote the group past PENDING
+            // while this disk is still surveying GUIDs.
+            if (hold && survey && type == TEv::EvPeerSyncedForGeneration && env.Realms.at(dst) == other
+                    && event->Get<TEvPeerSyncedForGeneration>()->Peer.GroupGeneration == generation) {
+                return false;
+            }
+            if (dst != node) {
+                return true;
+            }
+            if (type == TEv::EvSyncGuidRecoveryDone) {
+                intact |= event->Get<TEvSyncGuidRecoveryDone>()->IntactRestart;
+            } else if (hold && cancel && type == TEv::EvCommitVDiskMetadata && event->Cookie == generation) {
+                // NodeWarden has switched to the active generation, the disk still has PENDING.
+                blocked = true;
+                return false;
+            } else if (hold && !cancel && !survey && type == TEv::EvPeerSyncedForGeneration
+                    && event->Get<TEvPeerSyncedForGeneration>()->Peer.GroupGeneration == generation) {
+                blocked = true;
+                return false;
+            } else if (hold && survey && type == TEv::EvVDiskGuidObtained) {
+                const auto& disk = event->Get<TEvVDiskGuidObtained>()->VDiskId;
+                if (disk.GroupGeneration == generation - 1) {
+                    blocked = true;
+                    stale.push_back(std::move(event));
+                } else if (disk.GroupGeneration == generation && disk.FailRealm == survivor) {
+                    replies.push_back(std::move(event));
+                }
+                return false;
+            }
+            return true;
+        };
+        if (survey) {
+            restart(*initial);
+            env.Sim(TDuration::Seconds(2));
+            UNIT_ASSERT(blocked && !intact);
+        }
+        env.SetPolicy({survivor, other}, survey);
+        env.Sim(TDuration::Minutes(1));
+        const auto before = env.CurrentGroup();
+        UNIT_ASSERT_VALUES_EQUAL(before->GroupGeneration, generation);
+        UNIT_ASSERT(before->GetMirror3dcState().State == (cancel ? G::DC_SOLO_RECOVERY_INV1
+            : survey ? G::DC_FAILURE_INV2_PENDING : G::DC_FAILURE_INV1));
+        UNIT_ASSERT(blocked);
+        if (cancel) {
+            UNIT_ASSERT(voted);
+        }
+        env.ConnectOther(false);
+        hold = false;
+        if (survey) {
+            UNIT_ASSERT(!stale.empty() && !replies.empty());
+            for (auto& reply : stale) {
+                env.Runtime->Schedule(env.Runtime->GetClock(), reply.release(), nullptr, node);
+            }
+            env.Sim(TDuration::Seconds(1));
+            UNIT_ASSERT(!intact);
+            for (auto& reply : replies) {
+                env.Runtime->Schedule(env.Runtime->GetClock(), reply.release(), nullptr, node);
+            }
+        } else {
+            restart(*before);
+        }
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT_C(intact, "LocalFinal could not be confirmed on the surviving realm");
+        env.SetPolicy({survivor});
+        env.Sim(TDuration::Minutes(2));
+        if (cancel) {
+            UNIT_ASSERT(prior);
+        }
+        const auto solo = env.CurrentGroup();
+        UNIT_ASSERT_VALUES_EQUAL(solo->GroupGeneration, generation + (survey ? 2 : 1));
+        UNIT_ASSERT(solo->GetMirror3dcState().State == (survey ? G::DC_SOLO_INV2 : G::DC_SOLO_INV1));
+    }
+
+    Y_UNIT_TEST(RestartWindowBeforeMetadataSync) {
+        CheckRestartWindow(ERestartWindow::BeforeMetadataSync);
+    }
+
+    Y_UNIT_TEST(RestartWindowBeforeActiveCommit) {
+        CheckRestartWindow(ERestartWindow::BeforeActiveCommit);
+    }
+
+    Y_UNIT_TEST(RestartWindowDuringGuidSurvey) {
+        CheckRestartWindow(ERestartWindow::DuringGuidSurvey);
+    }
+
+    Y_UNIT_TEST(RestartWindowDurabilityVoteWaitsForCommitAndRevocation) {
+        using G = NKikimrBlobStorage::TGroupState;
+        using TEv = TEvBlobStorage;
+        TSoloRecoveryEnv env;
+        const auto node = env.Settings.ControllerNodeId;
+        env.SetPolicy({env.Survivor});
+        env.Sim(TDuration::Minutes(2));
+        const auto pending = env.CurrentGroup()->GroupGeneration + 1;
+        TActorId skeleton;
+        std::optional<ui64> cookie;
+        std::unique_ptr<IEventHandle> ack;
+        bool revoked = false;
+        bool allowVote = false;
+        bool voted = false;
+        ui32 probes = 0;
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
+            const auto type = event->GetTypeRewrite();
+            if (dst == node && type == TEv::EvCommitVDiskMetadata) {
+                const auto& config = event->Get<TEvCommitVDiskMetadata>()->GroupConfig;
+                if (config && config->GetCurrentGroup().GetGroupGeneration() == pending) {
+                    if (config->GetDurabilityReplicatedGeneration() == pending) {
+                        UNIT_ASSERT_VALUES_EQUAL(config->GetMetadataGeneration(), pending);
+                        skeleton = event->Sender;
+                        cookie = event->Cookie;
+                    } else if (cookie && !config->HasDurabilityReplicatedGeneration()) {
+                        revoked = true;
+                    }
+                }
+            } else if (dst == node && type == TEv::EvCommitVDiskMetadataDone
+                    && cookie == event->Cookie && !revoked && !ack) {
+                ack = std::move(event);
+                return false;
+            } else if (type == TEv::EvVStatusResult && event->Sender.NodeId() == node) {
+                const auto& status = event->Get<TEv::TEvVStatusResult>()->Record;
+                if (status.GetVDiskID().GetGroupGeneration() == pending && status.GetStatus() == NKikimrProto::OK) {
+                    ++probes;
+                    if (status.GetDurabilityReplicated()) {
+                        UNIT_ASSERT(allowVote);
+                        voted = true;
+                    }
+                }
+            }
+            return true;
+        };
+        env.SetPolicy({env.Survivor, env.Other});
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(ack && probes);
+        UNIT_ASSERT(env.CurrentGroup()->GetMirror3dcState().State == G::DC_SOLO_RECOVERY_INV1_PENDING);
+
+        // A scrub failure races the acknowledgement. Replaying that old ACK
+        // must not restore the vote, even when the revocation has already landed.
+        auto scrub = [&](bool unreadable) {
+            env.Runtime->Send(IEventHandle::Create(skeleton, {},
+                NActors::NewEvent<TEvReportScrubStatus>(unreadable)), node);
+            env.Sim(TDuration::Seconds(2));
+        };
+        scrub(true);
+        UNIT_ASSERT(revoked);
+        probes = 0;
+        env.Runtime->Send(std::move(ack), node);
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT(probes);
+        UNIT_ASSERT_VALUES_EQUAL(env.CurrentGroup()->GroupGeneration, pending);
+        allowVote = true;
+        scrub(false);
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(voted);
+        UNIT_ASSERT(env.CurrentGroup()->GroupGeneration > pending);
+    }
 
     // Start from two included realms, or first rejoin the eventual survivor from Solo.
     void CheckRestartBeforeSolo(EMirror3dcGroupState state, bool rejoin = false, bool wipe = false) {

@@ -39,6 +39,8 @@
 
 #include <library/cpp/yson/node/node_io.h>
 
+#include <util/system/spinlock.h>
+
 namespace NYT::NDetail {
 
 using namespace NYT::NConcurrency;
@@ -239,8 +241,43 @@ private:
     const std::unique_ptr<IAbortableInputStream> Underlying_;
 };
 
+TTableReaderStatistics::TTiming FromApiTableReaderTiming(const NApi::TTableReaderTimingStatistics& snapshot)
+{
+    auto convertDataReadTiming = [] (const NChunkClient::TTimingStatistics& timing) {
+        return TTableReaderStatistics::TDataReadTiming{
+            .ReadTime = timing.ReadTime,
+            .WaitTime = timing.WaitTime,
+            .IdleTime = timing.IdleTime,
+        };
+    };
+
+    TTableReaderStatistics::TTiming result;
+    auto& client = result.Client.GetOrEmplace();
+    client.TotalTime = snapshot.TotalTime;
+    if (snapshot.DataReadTiming) {
+        client.DataReadTiming = convertDataReadTiming(*snapshot.DataReadTiming);
+    }
+
+    if (const auto& source = snapshot.Remote) {
+        auto& remote = result.Remote.GetOrEmplace();
+        remote.TotalTime = source->TotalTime;
+        if (source->MasterFetchTime) {
+            remote.MasterFetchTime = *source->MasterFetchTime;
+        }
+        if (source->DataReadTiming) {
+            remote.DataReadTiming = convertDataReadTiming(*source->DataReadTiming);
+        }
+        remote.EncodeTime = source->EncodeTime;
+        remote.WriteStallTime = source->WriteStallTime;
+        remote.WindowDrainedTime = source->WindowDrainedTime;
+    }
+
+    return result;
+}
+
 class TSyncRpcTableInputStream
     : public TSyncRpcInputStream
+    , public ITableReaderStatisticsSource
 {
 public:
     TSyncRpcTableInputStream(
@@ -252,20 +289,31 @@ public:
         , Path_(std::move(path))
     { }
 
+    TTableReaderStatistics::TTiming GetTimingStatistics() const override
+    {
+        auto guard = Guard(StatisticsLock_);
+        return FromApiTableReaderTiming(FinalStatistics_ ? *FinalStatistics_ : Reader_->GetTimingStatistics());
+    }
+
 private:
     const NApi::IFormattedTableReaderPtr Reader_;
     const TYPath Path_;
-    bool TimingLogged_ = false;
+    TAdaptiveLock StatisticsLock_;
+    TMaybe<NApi::TTableReaderTimingStatistics> FinalStatistics_;
 
     size_t DoRead(void* buf, size_t len) override
     {
         auto bytesRead = TSyncRpcInputStream::DoRead(buf, len);
-        if (bytesRead == 0 && len > 0 && !TimingLogged_) {
-            TimingLogged_ = true;
+        if (bytesRead == 0 && len > 0) {
+            auto guard = Guard(StatisticsLock_);
+            if (!FinalStatistics_) {
+                FinalStatistics_ = Reader_->GetTimingStatistics();
+                guard.Release();
 
-            YT_TLOG_DEBUG("RPC table read finished")
-                .With("Path", Path_)
-                .With("TimingStatistics", Reader_->GetTimingStatistics());
+                YT_TLOG_DEBUG("RPC table read finished")
+                    .With("Path", Path_)
+                    .With("TimingStatistics", *FinalStatistics_);
+            }
         }
         return bytesRead;
     }
@@ -2053,6 +2101,11 @@ IRawClientPtr TRpcRawClient::Clone()
 IRawClientPtr TRpcRawClient::Clone(const TClientContext& context)
 {
     return ::MakeIntrusive<TRpcRawClient>(CreateApiClients(context), context.Config);
+}
+
+bool TRpcRawClient::SupportsIOStatistics(EIOStatistics statistics) const
+{
+    return statistics == EIOStatistics::TableReader;
 }
 
 NTracing::TCurrentTraceContextGuard TRpcRawClient::CreateTraceContext(const std::string& spanName)

@@ -116,8 +116,8 @@ Y_UNIT_TEST_SUITE(KqpRboCboFilters) {
                 UNIT_ASSERT_VALUES_EQUAL(join->JoinKeys.Items().size(), 1);
                 UNIT_ASSERT(join->JoinFilters.empty());
                 UNIT_ASSERT(join->Props.JoinAlgo == EJoinAlgoType::GraceJoin);
-                UNIT_ASSERT(join->Props.LeftShuffleBy == TOrderedIUs<>{a});
-                UNIT_ASSERT(join->Props.RightShuffleBy == TOrderedIUs<>{b});
+                UNIT_ASSERT(join->LeftShuffleBy == TOrderedIUs<>{a});
+                UNIT_ASSERT(join->RightShuffleBy == TOrderedIUs<>{b});
                 const auto predicate = filter->GetFilterExpression();
                 UNIT_ASSERT(predicate.GetInputIUs() == (multiple ? TUnorderedIUs({b, bx, c, cx}) : TUnorderedIUs({bx, cx})));
                 const auto conjuncts = predicate.SplitConjunct();

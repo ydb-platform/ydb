@@ -3138,6 +3138,7 @@ namespace NKikimr {
         TIntrusivePtr<TBlobStorageGroupInfo> NewInfo;
         ui64 GenerationStartLsn; // filled by Skeleton for SyncLog
         bool RequireMetadataSnapshot = false; // filled by Skeleton for Syncer
+        std::optional<ui32> ConfirmLocalFinalGeneration;
 
         TEvVGenerationChange(const TVDiskID &newVDiskId, const TIntrusivePtr<TBlobStorageGroupInfo> &newInfo,
                 ui64 generationStartLsn = 0)
@@ -3149,6 +3150,7 @@ namespace NKikimr {
         TEvVGenerationChange *Clone() {
             auto* copy = NActors::NewEvent<TEvVGenerationChange>(NewVDiskId, NewInfo, GenerationStartLsn);
             copy->RequireMetadataSnapshot = RequireMetadataSnapshot;
+            copy->ConfirmLocalFinalGeneration = ConfirmLocalFinalGeneration;
             return copy;
         }
 

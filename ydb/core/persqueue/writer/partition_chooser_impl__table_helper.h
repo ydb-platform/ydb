@@ -27,6 +27,7 @@ public:
     TTableHelper(const NPersQueue::TTopicConverterPtr& fullConverter,
                   const NKikimrPQ::TPQTabletConfig::TTopicId* topicId = nullptr)
         : TopicName(fullConverter->GetClientsideName())
+        , RelativePath(fullConverter->GetRelativePath())
         , TopicHashName(fullConverter->GetTopicForSrcIdHash())
         , TopicId(topicId ? topicId->GetId() : 0)
         , IdTxStep(topicId ? topicId->GetTxStep() : 0)
@@ -41,7 +42,7 @@ public:
         return SeqNo_;
     }
 
-    [[nodiscard]] bool Initialize(const TActorContext& ctx, const TString& sourceId) {
+    [[nodiscard]] bool Initialize(const TActorContext& ctx, const TString& sourceId, bool isServerless) {
         const auto& pqConfig = AppData(ctx)->PQConfig;
 
         TableGeneration = pqConfig.GetTopicsAreFirstClassCitizen() ? ESourceIdTableGeneration::PartitionMapping
@@ -49,8 +50,9 @@ public:
 
         const bool mappingByIdEnabled = TopicId != 0 && AppData(ctx)->FeatureFlags.GetEnableTopicSourceIdMappingById();
 
-        const TString topicUniqueId = pqConfig.GetTopicsAreFirstClassCitizen()
-            ? TopicName + "+" + ToString(TopicId)
+        // Relative topic names and local path IDs can coincide across serverless databases.
+        const TString topicUniqueId = pqConfig.GetTopicsAreFirstClassCitizen() && !isServerless
+            ? RelativePath + "+" + ToString(TopicId)
             : ToString(OwnerId) + "+" + ToString(TopicId);
         TopicKey = mappingByIdEnabled ? topicUniqueId : TopicName;
         // The fallback to the legacy name-based key is required only when the Id was
@@ -90,8 +92,12 @@ public:
     void UseLocalTable(const TString& database) {
         DatabaseOverride = database;
         LegacyKeySelectEnabled = false;
-        // T0 and T1 use the same topic identity but different hash algorithms.
+        // The local table is scoped to the topic's database.
         TableGeneration = ESourceIdTableGeneration::PartitionMapping;
+        if (TopicId) {
+            TopicKey = RelativePath + "+" + ToString(TopicId);
+        }
+
         EncodedSourceId = NSourceIdEncoding::EncodeSrcId(
             TopicId ? TopicKey : TopicHashName, EncodedSourceId.OriginalSourceId, TableGeneration);
         SetQueries(LocalPartitionMappingTablePath);
@@ -255,8 +261,7 @@ public:
         ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
         if (mode == EUpdateMode::AccessTimeReturning) {
-            ev->Record.MutableRequest()->SetQuery(GetUpdateAccessTimeQueryFromPath(
-                AppData(ctx)->PQConfig.GetSourceIdTablePath(), TableGeneration, /*returnPartition=*/true));
+            ev->Record.MutableRequest()->SetQuery(UpdateAccessTimeReturningQuery);
         } else {
             ev->Record.MutableRequest()->SetQuery(mode == EUpdateMode::Upsert || (mode == EUpdateMode::Auto && TxId)
                 ? UpdateQuery : UpdateAccessTimeQuery);
@@ -316,6 +321,7 @@ private:
         SelectQuery = GetSelectSourceIdQueryFromPath(path, TableGeneration);
         UpdateQuery = GetUpdateSourceIdQueryFromPath(path, TableGeneration);
         UpdateAccessTimeQuery = GetUpdateAccessTimeQueryFromPath(path, TableGeneration);
+        UpdateAccessTimeReturningQuery = GetUpdateAccessTimeQueryFromPath(path, TableGeneration, /*returnPartition=*/true);
     }
 
     TString DatabaseOverride;
@@ -370,6 +376,7 @@ private:
     };
 
     const TString TopicName;
+    const TString RelativePath;
     const TString TopicHashName;
     const ui64 TopicId;
     const ui64 IdTxStep;
@@ -387,6 +394,7 @@ private:
     TString SelectQuery;
     TString UpdateQuery;
     TString UpdateAccessTimeQuery;
+    TString UpdateAccessTimeReturningQuery;
 
     TString KqpSessionId;
     TString TxId;

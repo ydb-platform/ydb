@@ -265,14 +265,15 @@ Y_UNIT_TEST_SUITE(KqpSchemeIndexCopy) {
         UNIT_ASSERT_VALUES_EQUAL(after.at("b"), before.at("b"));
         UNIT_ASSERT_C(!after.contains("c"), "deleted row must not retain a row-id mapping");
         UNIT_ASSERT_C(after.contains("d"), "moved sequence must allocate a row id");
-        ui64 maxOldRowId = 0;
+        ui64 maxOldSeq = 0;
         for (const auto& [key, rowId] : before) {
             Y_UNUSED(key);
-            if (rowId > maxOldRowId) {
-                maxOldRowId = rowId;
+            const ui64 seq = NTableIndex::NFulltext::SeqFromRowId(rowId);
+            if (seq > maxOldSeq) {
+                maxOldSeq = seq;
             }
         }
-        UNIT_ASSERT_C(after.at("d") > maxOldRowId,
+        UNIT_ASSERT_C(NTableIndex::NFulltext::SeqFromRowId(after.at("d")) > maxOldSeq,
             "moved sequence must continue after all allocated row ids");
 
         const TString expectedFulltextAfter = R"([["a"];["b"];["d"]])";

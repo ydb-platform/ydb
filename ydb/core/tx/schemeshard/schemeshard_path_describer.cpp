@@ -1610,17 +1610,26 @@ void TSchemeShard::DescribeTableIndex(const TPathId& pathId, const TString& name
     const auto& indexPath = *indexPathPtr->Get();
 
     ui64 dataSize = 0;
-    for (const auto& indexImplTablePathId : indexPath.GetChildren()) {
-        const auto* tableInfoPtr = Tables.FindPtr(indexImplTablePathId.second);
-        if (!tableInfoPtr && NTableIndex::IsBuildImplTable(indexImplTablePathId.first)) {
-            continue; // it's possible because of dropping build index impl tables without dropping index
+    for (const auto& [name, id] : indexPath.GetChildren()) {
+        const bool isBuildTable = NTableIndex::IsBuildImplTable(name);
+        const auto* tableInfoPtr = Tables.FindPtr(id);
+        if (!tableInfoPtr) {
+            if (!isBuildTable) {
+                // Rebuilding an index temporarily drops its regular implementation tables.
+                const auto* path = PathsById.FindPtr(id);
+                Y_ABORT_UNLESS(path && ((*path)->PlannedToDrop() || (*path)->Dropped()));
+            }
+            continue;
         }
-        Y_ABORT_UNLESS(tableInfoPtr);
         const auto& tableInfo = *tableInfoPtr->Get();
 
         const auto& tableStats = tableInfo.GetStats().Aggregated;
         dataSize += tableStats.DataSize + tableStats.IndexSize;
 
+        // Build tables contribute to disk usage, but have no slot in the index settings.
+        if (isBuildTable) {
+            continue;
+        }
         auto* tableDescription = entry.AddIndexImplTableDescriptions();
         if (fillConfig) {
             FillPartitionConfig(tableInfo.PartitionConfig(), *tableDescription->MutablePartitionConfig());

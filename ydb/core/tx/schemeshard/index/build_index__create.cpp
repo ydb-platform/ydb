@@ -322,7 +322,7 @@ public:
             }
         }
 
-        buildInfo->ScanSettings.CopyFrom(settings.GetScanSettings());
+        buildInfo->ScanSettings = Self->ResolveIndexBuildScanSettings(settings.GetScanSettings(), buildInfo->IsBuildColumns());
         if (settings.max_shards_in_flight() > 0) {
             buildInfo->MaxInProgressShards = settings.max_shards_in_flight();
         } else if (Self->MaxBuildIndexShardsInFlight > DefaultMaxShardsInFlight) {

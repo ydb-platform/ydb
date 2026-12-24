@@ -15,6 +15,37 @@ using namespace NYdb;
 using namespace NYdb::NQuery;
 
 Y_UNIT_TEST_SUITE(KqpSnapshotIsolation) {
+    Y_UNIT_TEST(SnapshotRWRequests) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableSnapshotIsolationRW(true);
+        auto kikimr = DefaultKikimrRunner({}, appConfig);
+        auto client = kikimr.GetQueryClient();
+        auto session = client.GetSession().GetValueSync().GetSession();
+        const auto counters = kikimr.GetTestServer().GetRuntime()->GetAppData().Counters->GetSubgroup("counters", "kqp");
+        const auto requests = counters->FindCounter("Isolation/SnapshotRW/Requests");
+        UNIT_ASSERT(requests);
+        const auto initial = requests->Val();
+
+        auto begin = session.BeginTransaction(TTxSettings::SnapshotRW()).ExtractValueSync();
+        UNIT_ASSERT_C(begin.IsSuccess(), begin.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(requests->Val(), initial + 1);
+
+        const auto execute = [&](const std::string& query, const TTxControl& txControl) {
+            auto result = session.ExecuteQuery(query, txControl).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        const std::string query = "SELECT * FROM `/Root/KeyValue` WHERE Key = 1u;";
+        execute(query, TTxControl::Tx(begin.GetTransaction()).CommitTx());
+        execute(query, TTxControl::BeginTx(TTxSettings::SnapshotRO()).CommitTx());
+        UNIT_ASSERT_VALUES_EQUAL(requests->Val(), initial + 1);
+
+        execute(query, TTxControl::BeginTx(TTxSettings::SnapshotRW()).CommitTx());
+        UNIT_ASSERT_VALUES_EQUAL(requests->Val(), initial + 2);
+
+        execute(R"(PRAGMA ydb.DefaultTxMode="SnapshotRW"; )" + query, TTxControl::NoTx());
+        UNIT_ASSERT_VALUES_EQUAL(requests->Val(), initial + 3);
+    }
+
     class TSimple : public TTableDataModificationTester {
     protected:
         void DoExecute() override {

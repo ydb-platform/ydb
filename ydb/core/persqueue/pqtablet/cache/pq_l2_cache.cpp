@@ -111,8 +111,9 @@ void TPersQueueCacheL2::AddBlobs(const TActorContext& ctx, ui64 tabletId, const 
 
         CurrentSize += blob.Value->GetDataSize();
 
-        // manualy manage LRU size
-        while (CurrentSize > MaxSize) {
+        // Manually manage LRU size. Make room by the number of blobs too: otherwise Insert
+        // evicts the oldest blob itself, CurrentSize keeps its bytes and L1 is not notified.
+        while (CurrentSize > MaxSize || Cache.Size() >= Cache.GetMaxSize()) {
             auto oldest = Cache.FindOldest();
             AFL_ENSURE(oldest != Cache.End())
                 ("Tablet", tabletId)

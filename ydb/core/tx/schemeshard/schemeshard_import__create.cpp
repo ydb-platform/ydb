@@ -28,6 +28,10 @@
 
 #include <ydb/core/backup/common/feature_flags.h>
 
+#include <yql/essentials/public/issue/yql_issue.h>
+
+#include <algorithm>
+
 #include <util/generic/algorithm.h>
 #include <util/generic/maybe.h>
 #include <util/generic/ptr.h>
@@ -689,7 +693,7 @@ private:
         Self->RunningImportSchemeGetters.emplace(importInfo->SchemaMappingGetter);
     }
 
-    void DropPlaceholder(TImportInfo& importInfo, ui32 itemIdx, TTxId txId, NIceDb::TNiceDb& db) {
+    bool TryDropPlaceholder(TImportInfo& importInfo, ui32 itemIdx, TTxId txId, NIceDb::TNiceDb& db) {
         auto& item = importInfo.Items.at(itemIdx);
         Y_ABORT_UNLESS(item.ReplicationConfig);
         const auto path = TPath::Init(item.DstPathId, Self);
@@ -697,8 +701,7 @@ private:
             // The drop may have committed before its reply was persisted.
             item.State = EState::CreateSchemeObject;
             Self->PersistImportItemState(db, importInfo, itemIdx);
-            CreateTable(importInfo, itemIdx, txId);
-            return;
+            return false;
         }
 
         auto propose = MakeModifySchemeTransaction(Self, txId, importInfo);
@@ -710,6 +713,7 @@ private:
         tx.MutableDrop()->SetId(item.DstPathId.LocalPathId);
         item.SubState = ESubState::Proposed;
         Send(Self->SelfId(), std::move(propose));
+        return true;
     }
 
     // An index of such a type built from the restored data may differ from the source one
@@ -1026,10 +1030,19 @@ private:
         }
     }
 
-    void CreateTable(TImportInfo& importInfo, ui32 itemIdx, TTxId txId) {
-        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+    bool ProposeTableOperation(TImportInfo& importInfo, ui32 itemIdx, TTxId txId, NIceDb::TNiceDb& db, TString& error) {
         auto& item = importInfo.Items.at(itemIdx);
         Y_ABORT_UNLESS(item.Table);
+        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
+
+        // A previous version may have accepted the saved schema. Validate it before dropping a replica placeholder.
+        auto propose = CreateTablePropose(Self, txId, importInfo, itemIdx, error);
+        if (!propose) {
+            return false;
+        }
+        if (item.State == EState::DropPlaceholder && TryDropPlaceholder(importInfo, itemIdx, txId, db)) {
+            return true;
+        }
 
         item.SubState = ESubState::Proposed;
 
@@ -1038,12 +1051,8 @@ private:
             << ", item# " << item.ToString(itemIdx)
             << ", txId# " << txId);
 
-        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
-
-        auto propose = CreateTablePropose(Self, txId, importInfo, itemIdx);
-        Y_ABORT_UNLESS(propose);
-
         Send(Self->SelfId(), std::move(propose));
+        return true;
     }
 
     void ProcessSysViewRestore(TTransactionContext& txc, TImportInfo::TPtr importInfo, ui32 itemIdx, const TActorContext& ctx) {
@@ -1964,7 +1973,28 @@ private:
                 Self->PersistImportItemDstPathId(db, *importInfo, msg.ItemIdx);
             }
 
+            const bool rowTableWithBloom = !IsColumnTable(item)
+                && AnyOf(item.Table->indexes(), [](const auto& index) {
+                    return index.has_local_bloom_filter_index();
+                });
+
+            // Older versions convert all indexes when creating the table unless
+            // indexes are rebuilt later. With EnableLocalIndexAsSchemeObject enabled,
+            // the regular import path already performs this conversion.
+            const bool needsLegacyIndexConversion = !NeedToBuildIndexes(*importInfo, msg.ItemIdx)
+                && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+
             TString error;
+            // After a downgrade, an older SchemeShard must be able to convert
+            // the saved indexes when resuming the import.
+            if (rowTableWithBloom && needsLegacyIndexConversion) {
+                NKikimrSchemeOp::TIndexedTableCreationConfig legacy;
+                Ydb::StatusIds::StatusCode status;
+                if (!FillIndexDescription(legacy, *item.Table, Self->EnableCompactFulltextIndex, status, error)) {
+                    return CancelAndPersist(db, importInfo, msg.ItemIdx, error, "invalid table scheme");
+                }
+            }
+
             if (!CreateTablePropose(Self, TTxId(), *importInfo, msg.ItemIdx, error)) {
                 return CancelAndPersist(db, importInfo, msg.ItemIdx, error, "invalid table scheme");
             }
@@ -2012,6 +2042,7 @@ private:
             childItem.State = EState::Waiting;
             childItem.ParentIdx = msg.ItemIdx;
             childItem.Table = std::move(scheme);
+            childItem.ExportItemIV = indexMetadata.IV;
 
             Self->PersistNewImportItem(db, *importInfo, childIdx);
             Self->PersistImportItemScheme(db, *importInfo, childIdx);
@@ -2077,15 +2108,26 @@ private:
             }
         }
 
-        const ui32 itemsSizeBefore = importInfo->Items.size();
-        const TImportInfo::TFillItemsFromSchemaMappingResult fillResult = importInfo->FillItemsFromSchemaMapping(Self);
-        if (!fillResult.Success) {
-            return CancelAndPersist(db, importInfo, -1, fillResult.ErrorMessage, "invalid items in schema mapping");
+        auto mapping = importInfo->ResolveItemsFromSchemaMapping(Self);
+        if (!mapping.Success) {
+            return CancelAndPersist(db, importInfo, -1, mapping.ErrorMessage, "invalid items in schema mapping");
         }
 
+        PersistSchemaMappingImportFields(db, *importInfo, mapping.Items);
+        // Reserve 1 MiB for the final state update and executor bookkeeping.
+        const ui64 limitBytes = (ui64(Self->MaxCommitRedoMB) - 1) << 20;
+        const ui64 redoBytes = txc.DB.GetCommitRedoBytes();
+        if (redoBytes >= limitBytes && std::ranges::any_of(mapping.Items, &TItem::HasIndexMapping)) {
+            txc.DB.RollbackChanges();
+            return CancelAndPersist(db, importInfo, -1,
+                TStringBuilder() << "Index IVs in the import schema mapping exceed the maximum SchemeShard commit size: "
+                    << redoBytes << " bytes, limit " << limitBytes << " bytes",
+                "index IV mapping is too large");
+        }
+
+        importInfo->Items = std::move(mapping.Items);
         importInfo->State = EState::Waiting;
         PersistImportState(db, *importInfo);
-        PersistSchemaMappingImportFields(db, *importInfo, itemsSizeBefore);
         Resume(txc, ctx);
     }
 
@@ -2189,12 +2231,7 @@ private:
             }
 
             switch (item.State) {
-            case EState::DropPlaceholder: {
-                NIceDb::TNiceDb db(txc.DB);
-                DropPlaceholder(*importInfo, i, txId, db);
-                itemIdx = i;
-                break;
-            }
+            case EState::DropPlaceholder:
             case EState::CreateSchemeObject:
                 if (item.Kesus) {
                     TString error;
@@ -2238,7 +2275,11 @@ private:
                 if (!Self->TableProfilesLoaded) {
                     Self->WaitForTableProfiles(id, i);
                 } else if (item.Table) {
-                    CreateTable(*importInfo, i, txId);
+                    NIceDb::TNiceDb db(txc.DB);
+                    TString error;
+                    if (!ProposeTableOperation(*importInfo, i, txId, db, error)) {
+                        return CancelAndPersist(db, importInfo, i, error, "invalid table scheme");
+                    }
                     itemIdx = i;
                 }
                 break;

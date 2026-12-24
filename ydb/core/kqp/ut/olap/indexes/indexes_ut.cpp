@@ -3907,6 +3907,77 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             "idx_bloom should not exist after DROP TABLE, but got status: "
                 << static_cast<int>(bloomDesc->Record.GetSchemeStatus()));
     }
+
+    Y_UNIT_TEST(IlikeAfterIndexCaseActualization) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalBloomNgramFilterIndex(true);
+        settings.AppConfig.MutableColumnShardConfig()->SetReaderClassName("SIMPLE");
+        TKikimrRunner kikimr(settings);
+        auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+
+        ExecQuery(kikimr, true, R"(
+            CREATE TABLE `/Root/ilikeCaseAlter` (
+                key Int32 NOT NULL,
+                value Utf8 NOT NULL,
+                PRIMARY KEY (key)
+            )
+            PARTITION BY HASH (key)
+            WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )");
+        ExecQuery(kikimr, true, R"(
+            ALTER TABLE `/Root/ilikeCaseAlter`
+            ADD INDEX idx LOCAL USING bloom_ngram_filter
+                ON (value)
+                WITH (ngram_size = 3, false_positive_probability = 0.01, case_sensitive = true);
+        )");
+        ExecQuery(kikimr, true, R"(
+            ALTER OBJECT `/Root/ilikeCaseAlter` (TYPE TABLE) SET (
+                ACTION = UPSERT_OPTIONS,
+                `INSERT_OPTIONS.BUILD_INDEXES_ENABLED` = `true`
+            );
+        )");
+        ExecQuery(kikimr, true, R"(
+            REPLACE INTO `/Root/ilikeCaseAlter` (key, value) VALUES (1, "AAABBB");
+        )");
+
+        auto tableClient = kikimr.GetTableClient();
+        auto runScan = [&](const TString& query) {
+            auto it = tableClient.StreamExecuteScanQuery(query).GetValueSync();
+            UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
+            return StreamResultToYson(it);
+        };
+        const TString indexCountQuery = R"(
+            SELECT COUNT(*) AS cnt FROM `/Root/ilikeCaseAlter/.sys/primary_index_stats`
+            WHERE EntityName = "idx"
+        )";
+        csController->WaitCondition(TDuration::Minutes(2), [&]() {
+            return runScan(indexCountQuery) == "[[1u]]";
+        });
+
+        ExecQuery(kikimr, true, R"(
+            ALTER TABLE `/Root/ilikeCaseAlter` ALTER INDEX idx SET (case_sensitive = false);
+        )");
+        // Simple ILIKE pushdown probes the ngram index case-insensitively once case_sensitive is false.
+        const TString ilikeQuery = R"(
+            PRAGMA OptimizeSimpleILIKE;
+            PRAGMA AnsiLike;
+            SELECT key FROM `/Root/ilikeCaseAlter` WHERE value ILIKE '%aaa%'
+        )";
+        CompareYson(R"([[1]])", runScan(ilikeQuery));
+
+        ExecQuery(kikimr, true, R"(
+            ALTER OBJECT `/Root/ilikeCaseAlter` (TYPE TABLE) SET (
+                ACTION = UPSERT_OPTIONS,
+                SCHEME_NEED_ACTUALIZATION = `true`
+            );
+        )");
+        csController->WaitActualization(TDuration::Minutes(2));
+        AdvancePlanStep(kikimr);
+
+        CompareYson(R"([[1u]])", runScan(indexCountQuery));
+        CompareYson(R"([[1]])", runScan(ilikeQuery));
+    }
+
     static void AssertMinMaxIndexQueryWithNulls(const TString& query, const TString& expected, const bool expectIndexSkip) {
         auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
         TKikimrRunner kikimr(settings);

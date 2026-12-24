@@ -1809,10 +1809,19 @@ Y_UNIT_TEST_SUITE(TSchemeShardMoveTest) {
                            {NLs::IsTable, NLs::IndexesCount(2)});
 
         auto preMoveDomainDesc = DescribePath(runtime, "/MyRoot");
+        // Wait until temporary index build tablets are actually deleted.
+        // 5 shards: main table + JSON index impl + 2 uniform shards of the auto-provisioned
+        // unique index over __ydb_row_id + root.
+        const ui64 expectedDomainShards = 5;
+        for (int i = 0; i < 5; i++) {
+            if (preMoveDomainDesc.GetPathDescription().GetDomainDescription().GetShardsInside() != expectedDomainShards) {
+                runtime.SimulateSleep(TDuration::Seconds(1));
+            }
+            preMoveDomainDesc = DescribePath(runtime, "/MyRoot");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(preMoveDomainDesc.GetPathDescription().GetDomainDescription().GetShardsInside(), expectedDomainShards);
         const ui64 expectedDomainPaths =
             preMoveDomainDesc.GetPathDescription().GetDomainDescription().GetPathsInside();
-        const ui64 expectedDomainShards =
-            preMoveDomainDesc.GetPathDescription().GetDomainDescription().GetShardsInside();
 
         TestMoveTable(runtime, ++txId, "/MyRoot/texts", "/MyRoot/texts_moved");
         env.TestWaitNotification(runtime, txId);

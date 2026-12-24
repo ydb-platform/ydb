@@ -24,7 +24,7 @@ TTableBindings::TPtr TTableBindings::Parse(TStringBuf json, TString& error, cons
         return {};
     };
     if (json.size() > limits.GetMaxBytes()) {
-        return fail(TStringBuilder() << "exceed " << limits.GetMaxBytes() << " bytes");
+        return fail(TStringBuilder() << "exceed " << limits.GetMaxBytes() << " bytes of JSON text");
     }
     NJson::TJsonValue root;
     if (!NJson::ReadJsonTree(json, &root, /*throwOnError=*/false) || !root.IsMap()) {

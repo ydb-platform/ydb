@@ -472,9 +472,11 @@ public:
         if (tables.HasTableArguments()) {
             auto& query = *queryResult.PreparingQuery->MutablePhysicalQuery();
             const auto& bindings = *tables.GetBindings();
-            const TTableParameters parameters(query, bindings);
-            YQL_ENSURE(parameters.Bind(query, bindings, tables.GetTableArguments()),
-                "Cannot bind physical query table parameters");
+            const auto parameters = TTableParameters::TryCreate(query, bindings);
+            if (!parameters || !parameters->Bind(query, bindings, tables.GetTableArguments())) {
+                queryResult = ResultFromError<TResult>("Cannot bind physical query table parameters");
+                return;
+            }
         }
         queryResult.QueryPlan = queryResult.PreparingQuery->GetPhysicalQuery().GetQueryPlan();
 
@@ -527,15 +529,21 @@ public:
         if (tables.HasTableArguments()) {
             auto& query = *QueryCtx->PreparingQuery;
             const auto& bindings = *tables.GetBindings();
-            const TTableParameters parameters(*query.MutablePhysicalQuery(), bindings);
+            const auto parameters = TTableParameters::TryCreate(*query.MutablePhysicalQuery(), bindings);
+            if (!parameters) {
+                prepareResult = ResultFromError<TResult>("Invalid JSON in a physical query plan");
+                return;
+            }
             // Warnings can refer to this binding's physical path or SQL position.
             if (const auto& planner = QueryCtx->GenericPlanner; planner && !AnyOf(prepareResult.Issues(), [](const auto& issue) {
                 return issue.GetSeverity() == NYql::TSeverityIds::S_WARNING;
             })) {
-                planner->Capture(query, tables, parameters, prepareResult.AllowCache, prepareResult.CommandTagName);
+                planner->Capture(query, tables, *parameters, prepareResult.AllowCache, prepareResult.CommandTagName);
             }
-            YQL_ENSURE(parameters.Bind(*query.MutablePhysicalQuery(), bindings, tables.GetTableArguments()),
-                "Cannot bind physical query table parameters");
+            if (!parameters->Bind(*query.MutablePhysicalQuery(), bindings, tables.GetTableArguments())) {
+                prepareResult = ResultFromError<TResult>("Cannot bind physical query table parameters");
+                return;
+            }
         }
         FillColumnMeta(QueryCtx->PreparingQuery->GetPhysicalQuery(), prepareResult);
 

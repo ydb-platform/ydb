@@ -3,6 +3,7 @@
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
 
+#include <optional>
 #include <tuple>
 
 namespace NKikimr::NKqp {
@@ -13,7 +14,7 @@ public:
     using TArguments = NYql::TKikimrTablesData::TTableArguments;
 
     // Replace dynamic JSON fields with placeholders before copying the plan into the cache.
-    TTableParameters(NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings);
+    static std::optional<TTableParameters> TryCreate(NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings);
 
     // Strip the first execution's table IDs and versions before caching.
     bool PrepareTemplate(NKqpProto::TKqpPhyQuery& query, const TArguments& arguments) const;
@@ -22,6 +23,8 @@ public:
     size_t ByteSize() const;
 
 private:
+    TTableParameters() = default;
+
     struct TField {
         const google::protobuf::FieldDescriptor* Descriptor;
         int Index;
@@ -53,7 +56,7 @@ private:
         TVector<TPosition> Positions;
         int Copies = 1;
 
-        void Prepare(TString& json, const TTableBindings& bindings, TMap<TValue, ui32>& values);
+        bool Prepare(TString& json, const TTableBindings& bindings, TMap<TValue, ui32>& values);
         bool Bind(TString& json, const TVector<TString>& values) const;
     };
 

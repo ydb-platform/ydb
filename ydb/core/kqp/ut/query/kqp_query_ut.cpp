@@ -511,8 +511,9 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             query.AddTransactions()->SetPlan(R"({"Path":"/Root/__ydb_bind/0/by_v/indexImplTable","Table":"0/by_v/indexImplTable","Index":"by_v"})");
         }
         query.AddTransactions()->SetPlan(R"({"name":"__ydb_bind/0","Value":null})");
-        const TTableParameters parameters(query, *bindings);
-        UNIT_ASSERT(parameters.Bind(query, *bindings, {}));
+        const auto parameters = TTableParameters::TryCreate(query, *bindings);
+        UNIT_ASSERT(parameters);
+        UNIT_ASSERT(parameters->Bind(query, *bindings, {}));
         NJson::TJsonValue plan;
         NJson::ReadJsonTree(query.GetQueryPlan(), &plan, true);
         UNIT_ASSERT_VALUES_EQUAL(plan["Alias"].GetStringSafe(), "__ydb_bind/0");
@@ -523,6 +524,13 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         UNIT_ASSERT_VALUES_EQUAL(plan["Table"].GetStringSafe(), "a\"b/by_v/indexImplTable");
         NJson::ReadJsonTree(query.GetTransactions(2).GetPlan(), &plan, true);
         UNIT_ASSERT_VALUES_EQUAL(plan["name"].GetStringSafe(), "/Root/pool/a\"b");
+
+        NKqpProto::TKqpPhyQuery malformed;
+        malformed.SetQueryPlan("{");
+        UNIT_ASSERT(!TTableParameters::TryCreate(malformed, *bindings));
+        malformed.ClearQueryPlan();
+        malformed.AddTransactions()->SetPlan("[");
+        UNIT_ASSERT(!TTableParameters::TryCreate(malformed, *bindings));
     }
 
     Y_UNIT_TEST_TWIN(GenericPlanExecutionSettings, NewRbo) {

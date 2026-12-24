@@ -17,12 +17,14 @@ constexpr TStringBuf Placeholder = "null";
 
 } // namespace
 
-void TTableParameters::TJsonPlan::Prepare(TString& json, const TTableBindings& bindings, TMap<TValue, ui32>& values) {
+bool TTableParameters::TJsonPlan::Prepare(TString& json, const TTableBindings& bindings, TMap<TValue, ui32>& values) {
     if (json.empty()) {
-        return;
+        return true;
     }
     NJson::TJsonValue plan;
-    YQL_ENSURE(NJson::ReadJsonTree(json, &plan), "Invalid JSON in a physical query plan");
+    if (!NJson::ReadJsonTree(json, &plan)) {
+        return false;
+    }
 
     // Record offsets while writing. Searching the text would also match literals and aliases.
     json.clear();
@@ -78,6 +80,7 @@ void TTableParameters::TJsonPlan::Prepare(TString& json, const TTableBindings& b
         }
     };
     write(write, plan, {});
+    return true;
 }
 
 bool TTableParameters::TJsonPlan::Bind(TString& json, const TVector<TString>& values) const {
@@ -123,9 +126,10 @@ bool TTableParameters::BindPlans(NKqpProto::TKqpPhyQuery& query, const TTableBin
         NJsonWriter::TBuf(NJsonWriter::HEM_DONT_ESCAPE_HTML, &out).WriteString(path);
     }
 
+    const int txCount = query.GetTransactions().size();
     int index = 0;
     for (const auto& plan : TxPlans) {
-        if (index + plan.Copies > query.TransactionsSize()) {
+        if (plan.Copies > txCount - index) {
             return false;
         }
         auto& json = *query.MutableTransactions(index++)->MutablePlan();
@@ -136,42 +140,49 @@ bool TTableParameters::BindPlans(NKqpProto::TKqpPhyQuery& query, const TTableBin
             query.MutableTransactions(index++)->SetPlan(json);
         }
     }
-    return index == query.TransactionsSize() && QueryPlan.Bind(*query.MutableQueryPlan(), values);
+    return index == txCount && QueryPlan.Bind(*query.MutableQueryPlan(), values);
 }
 
-TTableParameters::TTableParameters(NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings) {
+std::optional<TTableParameters> TTableParameters::TryCreate(NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings) {
+    TTableParameters parameters;
     TMap<TJsonPlan::TValue, ui32> values;
     // New RBO attaches the same plan to every transaction. Prepare and bind each run once.
-    for (int i = 0; i < query.TransactionsSize();) {
-        auto& plan = TxPlans.emplace_back();
+    const int txCount = query.GetTransactions().size();
+    for (int i = 0; i < txCount;) {
+        auto& plan = parameters.TxPlans.emplace_back();
         auto& json = *query.MutableTransactions(i)->MutablePlan();
-        while (i + plan.Copies < query.TransactionsSize() && query.GetTransactions(i + plan.Copies).GetPlan() == json) {
+        while (i + plan.Copies < txCount && query.GetTransactions(i + plan.Copies).GetPlan() == json) {
             ++plan.Copies;
         }
-        plan.Prepare(json, bindings, values);
+        if (!plan.Prepare(json, bindings, values)) {
+            return std::nullopt;
+        }
         for (int copy = 1; copy < plan.Copies; ++copy) {
             query.MutableTransactions(i + copy)->SetPlan(json);
         }
         i += plan.Copies;
     }
-    QueryPlan.Prepare(*query.MutableQueryPlan(), bindings, values);
-    PlanValues.resize(values.size());
+    if (!parameters.QueryPlan.Prepare(*query.MutableQueryPlan(), bindings, values)) {
+        return std::nullopt;
+    }
+    parameters.PlanValues.resize(values.size());
     for (const auto& [value, index] : values) {
-        PlanValues[index] = value;
+        parameters.PlanValues[index] = value;
     }
 
     TVector<TField> path;
-    Collect(query, bindings, path);
+    parameters.Collect(query, bindings, path);
     for (int i = 0; i < query.GetTableOps().size(); ++i) {
         if (const auto name = bindings.ParameterName(query.GetTableOps(i).GetTable()); !name.empty()) {
-            TableOps.emplace_back(i, TString(name));
+            parameters.TableOps.emplace_back(i, TString(name));
         }
     }
     for (int i = 0; i < query.GetTableInfos().size(); ++i) {
         if (const auto name = bindings.ParameterName(query.GetTableInfos(i).GetTableName()); !name.empty()) {
-            TableInfos.emplace_back(i, TString(name));
+            parameters.TableInfos.emplace_back(i, TString(name));
         }
     }
+    return parameters;
 }
 
 // Discover references only once, while compiling. All native sources, sinks and indexes use

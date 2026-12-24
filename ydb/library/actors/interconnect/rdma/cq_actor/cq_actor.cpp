@@ -508,6 +508,7 @@ public:
         if (cqPtr) {
             it->second = TCtxData {
                 .Cq = cqPtr,
+                .AsyncEventDescriptor = ev->Get()->Socket,
                 .AsyncEventToken = ev->Get()->PollerToken,
             };
             for (auto p : waiters) {
@@ -528,16 +529,19 @@ public:
 
     void Handle(NActors::TEvPollerReady::TPtr& ev) {
         auto* desc = static_cast<TAsyncEventDesctiptor*>(ev->Get()->Socket.Get());
+        auto it = CqMap.find(desc->GetContext());
+        auto* data = it != CqMap.end() ? std::get_if<TCtxData>(&it->second) : nullptr;
+        // A queued notification can outlive the registration, even when the same fd is registered again.
+        if (!data || data->AsyncEventDescriptor != ev->Get()->Socket) {
+            return;
+        }
         for (;;) {
-            switch (ProcessIbvAsyncEvent(desc)) {
+            switch (ProcessIbvAsyncEvent(it)) {
                 case EProcessAsyncEventResult::Processed:
                     continue;
 
                 case EProcessAsyncEventResult::WouldBlock: {
-                    auto it = CqMap.find(desc->GetContext());
-                    Y_ABORT_UNLESS(it != CqMap.end());
-                    Y_ABORT_UNLESS(it->second.index() == 0);
-                    if (std::get<0>(it->second).AsyncEventToken->RequestReadNotificationAfterWouldBlock()) {
+                    if (data->AsyncEventToken->RequestReadNotificationAfterWouldBlock()) {
                         continue;
                     }
                     return;
@@ -650,8 +654,8 @@ private:
         ContextRemoved,
     };
 
-    EProcessAsyncEventResult ProcessIbvAsyncEvent(const TAsyncEventDesctiptor* desc) {
-        auto rdmaCtx = desc->GetContext();
+    EProcessAsyncEventResult ProcessIbvAsyncEvent(auto it) {
+        auto rdmaCtx = it->first;
         ibv_async_event async_event;
         for (;;) {
             if (!ibv_get_async_event(rdmaCtx->GetContext(), &async_event)) {
@@ -666,18 +670,16 @@ private:
             return EProcessAsyncEventResult::WouldBlock;
         }
 
-        auto it = CqMap.find(rdmaCtx);
-        Y_ABORT_UNLESS(it != CqMap.end());
-
         YDB_LOG_DEBUG("RDMA async event issued on ctx",
             {"logPrefix", LogPrefix},
             {"marker", "ICRDMA"},
             {"rdmaCtx", rdmaCtx->ToString().data()},
             {"eventDbg", GetAsyncEventDbg(rdmaCtx, async_event).data()});
 
-        switch (async_event.event_type) {
-            case IBV_EVENT_CQ_ERR:
-            case IBV_EVENT_SRQ_ERR:
+        // The context's async_fd can still contain errors for an invalidated CQ or SRQ.
+        const auto& cq = std::get<TCtxData>(it->second).Cq;
+        if ((async_event.event_type == IBV_EVENT_CQ_ERR && async_event.element.cq == cq->GetCq()) ||
+            (async_event.event_type == IBV_EVENT_SRQ_ERR && async_event.element.srq == cq->GetSrq())) {
             /*  Docs say:
                 All async events that ibv_get_async_event() returns must be
                 acknowledged using ibv_ack_async_event().  To avoid races,
@@ -688,12 +690,10 @@ private:
 
                 So, to avoid deadlock we need ack event before decrementing refcount
             */
-                ProcessCqErr(it);
-                ibv_ack_async_event(&async_event);
-                CqMap.erase(it);
-                return EProcessAsyncEventResult::ContextRemoved;
-            default:
-                break;
+            ProcessCqErr(it);
+            ibv_ack_async_event(&async_event);
+            CqMap.erase(it);
+            return EProcessAsyncEventResult::ContextRemoved;
         }
         ibv_ack_async_event(&async_event);
         return EProcessAsyncEventResult::Processed;
@@ -701,6 +701,7 @@ private:
 
     struct TCtxData {
         ICq::TPtr Cq;
+        TIntrusivePtr<TSharedDescriptor> AsyncEventDescriptor;
         NActors::TPollerToken::TPtr AsyncEventToken;
     };
     struct TWaitPollerReg {

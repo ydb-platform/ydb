@@ -21,6 +21,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.Recommis
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot unittest.[*/*] chunk
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot unittest.sole chunk
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeLocalLeases.RecoveredTakedownWaitsOutPileLease
+ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeMixedStorage.SharedDisconnectionPreservesOrdinaryQuorum
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRollback.RollbackAfterPileAddedAndRemoved
 ydb/core/blobstorage/ut_blobstorage/ut_cluster_balancing ClusterBalancing.PDiskLocationFilterExcludesUnreachableBalancingTargets
 ydb/core/blobstorage/ut_blobstorage/ut_cluster_balancing unittest.sole chunk

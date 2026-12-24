@@ -1265,6 +1265,29 @@ Y_UNIT_TEST(AllocatorPressureHostBudgetDoesNotCountFileRssTwice) {
     UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, 5_GB + 512_MB);
 }
 
+Y_UNIT_TEST(ResidentBudgetUsesRssWhenAllocatorStatsAreEmpty) {
+    TProcessMemoryInfo memory{};
+    memory.Rss = 560_MB;
+    const auto headroom = [&](ui64 inFlight) {
+        return GetResidentBudget(memory, 400_MB, inFlight, 1000_MB, false, false)
+            .MemTableGrowthHeadroom;
+    };
+    UNIT_ASSERT_VALUES_EQUAL(headroom(0), 390_MB);
+    UNIT_ASSERT_VALUES_EQUAL(headroom(32_MB), 358_MB);
+
+    memory.AllocatorCachesMemory = 1_MB;
+    UNIT_ASSERT_VALUES_EQUAL(headroom(0), 0);
+    memory.AllocatorCachesMemory = 0;
+    memory.AllocatedMemory = 300_MB;
+    UNIT_ASSERT_VALUES_EQUAL(headroom(0), 290_MB);
+
+    memory.AllocatedMemory = 0;
+    memory.Rss = 350_MB;
+    UNIT_ASSERT_VALUES_EQUAL(headroom(0), 550_MB);
+    memory.Rss.reset();
+    UNIT_ASSERT_VALUES_EQUAL(headroom(0), 550_MB);
+}
+
 Y_UNIT_TEST(AllocatorPressureHostBudgetUsesAllocatorFootprintWhenRssIsMissing) {
     TProcessMemoryInfo memory{};
     memory.AllocatedMemory = 7_GB;

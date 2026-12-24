@@ -988,8 +988,11 @@ TResidentBudget GetResidentBudget(
     const ui64 observedRss = hasMemTotalHardLimit ? anonRss : Max(info.Rss.value_or(0), anonRss);
     // Pending page bodies can still increase RSS after TBlockIO allocates their buffers.
     // Charge their full size against growth headroom even if it overlaps the allocator footprint.
+    // TFakeAllocState and LFAlloc without counters both report {0, 0}
+    const bool emptyAllocatorSample = !info.AllocatedMemory && !info.AllocatorCachesMemory;
+    const ui64 accountedBytes = emptyAllocatorSample ? observedRss : info.AllocatedMemory;
     const ui64 outstandingBytes =
-        Max(inFlightReadBytes, SafeDiff(consumersConsumption, info.AllocatedMemory));
+        Max(inFlightReadBytes, SafeDiff(consumersConsumption, accountedBytes));
     const auto getGrowthHeadroom = [&](ui64 limitBytes, ui64 residentBytes) {
         const ui64 processLimit = SafeDiff(limitBytes, budget.ExternalConsumption);
         return SafeDiff(SafeDiff(processLimit, residentBytes), outstandingBytes);

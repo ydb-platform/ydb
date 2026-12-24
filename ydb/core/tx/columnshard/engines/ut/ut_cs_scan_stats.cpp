@@ -74,7 +74,9 @@ std::shared_ptr<TReadContext> MakeReadContext(NActors::TTestActorRuntimeBase& ru
 
 constexpr ui32 ProbeColumnId = 1;
 constexpr ui32 ProbeValueColumnId = 2;
-constexpr ui32 ProbeRows = 10;
+constexpr ui32 ProbeChunkRows = 5;
+constexpr ui64 ProbeChunkBytes = ProbeChunkRows * sizeof(ui64);
+constexpr ui32 ProbeRows = 2 * ProbeChunkRows;
 
 void WaitForMonotonicTick() {
     const auto start = TMonotonic::Now();
@@ -156,12 +158,11 @@ std::shared_ptr<TSource> MakeProbeSource(
     const std::shared_ptr<TReadContext>& readContext, ui32 sourceId, ui32 blobBytes, ui32 columnId = ProbeColumnId, bool isConflicting = false) {
     auto portion = NTest::MakeTestCompactedPortion(TInternalPathId::FromRawValue(1), sourceId, 1, 2, ProbeRows, TSnapshot(1, 1), std::nullopt);
     // Both chunks contribute to a single column measurement.
-    constexpr ui32 chunkRows = ProbeRows / 2;
     const ui32 split = blobBytes / 2;
     using TBuilder = TColumnRecord::TTestInstanceBuilder;
     std::vector<TColumnRecord> records;
-    records.push_back(TBuilder::Build(columnId, 0, 0, split, chunkRows, chunkRows * sizeof(ui64)));
-    records.push_back(TBuilder::Build(columnId, 1, split, blobBytes - split, chunkRows, chunkRows * sizeof(ui64)));
+    records.push_back(TBuilder::Build(columnId, 0, 0, split, ProbeChunkRows, ProbeChunkBytes));
+    records.push_back(TBuilder::Build(columnId, 1, split, blobBytes - split, ProbeChunkRows, ProbeChunkBytes));
     for (auto& record : records) {
         record.RegisterBlobIdx(0);
     }
@@ -610,7 +611,7 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
             constexpr ui64 rawBytes = ProbeRows * sizeof(ui64);
             UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::SERIALIZED_DATA], blobBytes);
             UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::MATERIALIZED_DATA], Sequential ? 0 : rawBytes);
-            UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::SEQUENTIAL_MATERIALIZED_DATA], Sequential ? rawBytes : 0);
+            UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::SEQUENTIAL_MATERIALIZED_DATA], Sequential ? ProbeChunkBytes : 0);
 
             readContext->AddPendingStats(std::move(beforeResume));
             job->Start(std::make_unique<NCommon::TDataSourceLease>(source));

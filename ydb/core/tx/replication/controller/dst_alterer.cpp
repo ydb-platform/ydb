@@ -212,9 +212,6 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         case TReplication::ETargetKind::Topic:
             tx.CopyFrom(TopicTx);
             tx.SetInternal(true);
-            if (Switchover && DesiredState == TReplication::EState::Ready) {
-                ReplicationPathId.ToProto(tx.MutableExpectedReplicationOwnerPathId());
-            }
             break;
         case TReplication::ETargetKind::Transfer:
             break;

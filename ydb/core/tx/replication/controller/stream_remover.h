@@ -14,7 +14,6 @@ struct TStreamRemoverSettings {
     TRequired<TString> SrcPath;
     TRequired<TString> StreamName;
     TString SrcIdentity; // topics followed by schema sync: the creation the consumer was added to
-    bool WaitForCleanup = false;
 };
 
 IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TActorContext& ctx);

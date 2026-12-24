@@ -4,7 +4,6 @@
 
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/tablet/tablet_exception.h>
-#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/tablet_flat/flat_tier_predicate.h>
 
 #include <google/protobuf/util/message_differencer.h>
@@ -30,7 +29,7 @@ public:
 
 private:
     bool CheckSchemeTx(TActiveTransaction *activeTx);
-    bool IsDatabaseFreezeMetadataOnlyAlter(const NKikimrSchemeOp::TTableDescription& alter, bool attach) const;
+    bool IsDatabaseFreezeUnfreeze(const NKikimrSchemeOp::TTableDescription& alter) const;
     bool CheckCreate(TActiveTransaction *activeTx);
     bool CheckDrop(TActiveTransaction *activeTx);
     bool CheckTablePolicies(TActiveTransaction* activeTx, const NTable::TScheme& scheme);
@@ -80,37 +79,7 @@ bool TCheckSchemeTxUnit::IsReadyToExecute(TOperation::TPtr) const
     return true;
 }
 
-namespace {
-
-void NormalizePartitionConfigForFreeze(NKikimrSchemeOp::TPartitionConfig& config, ui32 keyColumnCount) {
-    // DataShard writes out the default family's name when applying an ALTER.
-    for (auto& family : *config.MutableColumnFamilies()) {
-        if (family.GetId() == 0 && family.GetName().empty()) {
-            family.SetName("default");
-        }
-    }
-
-    // DataShard also stores the implicit full-key bloom filter as a prefix entry.
-    bool hasFullKeyPrefix = false;
-    for (auto& prefix : *config.MutableByKeyFilterPrefixes()) {
-        hasFullKeyPrefix |= prefix.GetPrefixLength() == keyColumnCount;
-        if (!prefix.HasFalsePositiveProbability()) {
-            prefix.SetFalsePositiveProbability(NTable::DefaultBloomFilterFpp);
-        }
-    }
-
-    if (config.GetEnableFilterByKey() && !hasFullKeyPrefix) {
-        auto* prefix = config.AddByKeyFilterPrefixes();
-        prefix->SetPrefixLength(keyColumnCount);
-        prefix->SetFalsePositiveProbability(NTable::DefaultBloomFilterFpp);
-    }
-}
-
-} // namespace
-
-bool TCheckSchemeTxUnit::IsDatabaseFreezeMetadataOnlyAlter(
-    const NKikimrSchemeOp::TTableDescription& alter, bool attach) const
-{
+bool TCheckSchemeTxUnit::IsDatabaseFreezeUnfreeze(const NKikimrSchemeOp::TTableDescription& alter) const {
     const auto pathId = alter.HasPathId() ? TPathId::FromProto(alter.GetPathId())
         : TPathId(DataShard.GetPathOwnerId(), alter.GetId_Deprecated());
     if (pathId.OwnerId != DataShard.GetPathOwnerId()) {
@@ -128,31 +97,17 @@ bool TCheckSchemeTxUnit::IsDatabaseFreezeMetadataOnlyAlter(
     delta.ClearPathId();
     delta.ClearPath();
     delta.ClearTableSchemaVersion();
-    if (attach) {
-        const auto& config = delta.GetReplicationConfig();
-        using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
-        if (config.GetMode() != TConfig::REPLICATION_MODE_READ_ONLY
-            || config.GetImportState() != TConfig::IMPORTED || !config.HasOwnerPathId()
-            || delta.GetPartitionConfig().HasFreezeState())
-        {
-            return false;
-        }
-        delta.ClearReplicationConfig();
-    } else {
-        delta.MutablePartitionConfig()->ClearFreezeState();
-        current.MutablePartitionConfig()->ClearFreezeState();
-    }
+    delta.MutablePartitionConfig()->ClearFreezeState();
+    current.MutablePartitionConfig()->ClearFreezeState();
 
+    // SchemeShard repeats the full partition config, while DataShard expands
+    // default family settings. Only FreezeState may change during this unfreeze.
     if (delta.GetPartitionConfig().ByteSizeLong()) {
-        NormalizePartitionConfigForFreeze(*delta.MutablePartitionConfig(), table->KeyColumnIds.size());
-        NormalizePartitionConfigForFreeze(*current.MutablePartitionConfig(), table->KeyColumnIds.size());
-
         google::protobuf::util::MessageDifferencer configDiff;
         configDiff.set_message_field_comparison(google::protobuf::util::MessageDifferencer::EQUIVALENT);
         const auto* config = delta.GetPartitionConfig().GetDescriptor();
         configDiff.TreatAsSet(config->FindFieldByName("ColumnFamilies"));
         configDiff.TreatAsSet(config->FindFieldByName("StorageRooms"));
-        configDiff.TreatAsSet(config->FindFieldByName("ByKeyFilterPrefixes"));
         if (!configDiff.Compare(delta.GetPartitionConfig(), current.GetPartitionConfig())) {
             return false;
         }
@@ -199,16 +154,9 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
     // Finalization changes CDC metadata only. Its retries must also work after
     // DRAIN_CDC, when the shard is ready but SchemeShard may still await its ACK.
     const bool databaseFreezeUnfreeze = DataShard.IsDatabaseFrozen() && unfreezeTx
-        && IsDatabaseFreezeMetadataOnlyAlter(tx.GetAlterTable(), false);
-    // SchemeShard admits these requests only after every participant has drained.
-    const bool drained = DataShard.IsDatabaseFrozen() && DataShard.GetState() == TShardState::Ready
-        && !DataShard.CanReceiveChangeRecords();
-    const bool replicationMaintenance = drained && (
-        (tx.HasDropCdcStreamNotice() && tx.GetDropCdcStreamNotice().StreamPathIdSize() == 1
-            && !tx.GetDropCdcStreamNotice().HasDropSnapshot())
-        || (tx.HasAlterTable() && IsDatabaseFreezeMetadataOnlyAlter(tx.GetAlterTable(), true)));
+        && IsDatabaseFreezeUnfreeze(tx.GetAlterTable());
     if (!DataShard.IsStateActive() || (DataShard.IsStateFrozen() && !unfreezeTx)
-        || (DataShard.IsDatabaseFrozen() && !finishCdcScan && !databaseFreezeUnfreeze && !replicationMaintenance))
+        || (DataShard.IsDatabaseFrozen() && !finishCdcScan && !databaseFreezeUnfreeze))
     {
         TString error = TStringBuilder()
             << "Wrong shard state for scheme transaction at tablet "

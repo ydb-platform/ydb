@@ -23,8 +23,6 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/protobuf_printer/security_printer.h>
 
-#include <google/protobuf/util/message_differencer.h>
-
 #include <util/generic/algorithm.h>
 #include <util/string/builder.h>
 
@@ -282,179 +280,6 @@ bool IsAsyncReplicationOperation(const NKikimrSchemeOp::TModifyScheme& tx, TSche
     }
 }
 
-bool IsCompletedDatabaseFreeze(const TPath& path, const TSchemeShard& ss) {
-    if (!path.IsResolved() || path->Dropped()) {
-        return false;
-    }
-    const auto* freeze = ss.DatabaseFreezeStates.FindPtr(path.GetPathIdForDomain());
-    return freeze && freeze->GetFreeze() && freeze->GetReady()
-        && freeze->GetStatus() == Ydb::StatusIds::SUCCESS;
-}
-
-bool IsSwitchoverTarget(const TPath& path, const NKikimrProto::TPathID& owner, TSchemeShard& ss) {
-    const auto ownerPath = TPath::Init(TPathId::FromProto(owner), &ss);
-    if (!ownerPath.IsResolved() || ownerPath->Dropped() || ownerPath->PlannedToDrop()
-        || ownerPath.GetPathIdForDomain() != path.GetPathIdForDomain())
-    {
-        return false;
-    }
-
-    const auto* replication = ss.Replications.FindPtr(ownerPath->PathId);
-    if (!replication || (*replication)->Description.GetConfig().GetBootstrap()
-        != NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER)
-    {
-        return false;
-    }
-
-    const auto targetPath = path->IsTable() && path.IsInsideTableIndexPath() ? path.Parent().Parent() : path;
-    return AnyOf((*replication)->Description.GetConfig().GetSpecific().GetTargets(), [&](const auto& target) {
-        const auto mapping = TPath::Resolve(target.GetDstPath(), &ss);
-        if (!mapping.IsResolved() || mapping->Dropped() || mapping.GetPathIdForDomain() != path.GetPathIdForDomain()) {
-            return false;
-        }
-        // A mapping can name a single object or a directory containing several tables.
-        return mapping->PathId == targetPath->PathId
-            || ((mapping->IsDirectory() || mapping->IsDomainRoot())
-                && targetPath.PathString().StartsWith(mapping.PathString() + '/'));
-    });
-}
-
-bool IsReplicationConsumerRemoval(const NKikimrPQ::TPQTabletConfig& before, const NKikimrPQ::TPQTabletConfig& after) {
-    if (before.ConsumersSize() != after.ConsumersSize() + 1) {
-        return false;
-    }
-
-    auto expected = before;
-    const auto removed = FindIfPtr(before.GetConsumers(), [&](const auto& consumer) {
-        return !AnyOf(after.GetConsumers(), [&](const auto& remaining) {
-            return remaining.GetName() == consumer.GetName();
-        });
-    });
-    if (!removed || removed->GetType() != NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION) {
-        return false;
-    }
-
-    EraseIf(*expected.MutableConsumers(), [&](const auto& consumer) {
-        return consumer.GetName() == removed->GetName();
-    });
-    EraseIf(*expected.MutablePartitionConfig()->MutableReadQuota(), [&](const auto& quota) {
-        return quota.GetClientId() == removed->GetName();
-    });
-    // The topic RPC omits these unchanged partition keys from its alter.
-    expected.ClearPartitionKeySchema();
-    return google::protobuf::util::MessageDifferencer::Equals(expected, after);
-}
-
-bool IsSwitchoverAttachment(const TTxTransaction& tx) {
-    if (!tx.GetInternal()) {
-        return false;
-    }
-
-    switch (tx.GetOperationType()) {
-    case NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup:
-        return tx.HasExpectedReplicationOwnerPathId()
-            && tx.GetAlterPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom();
-    case NKikimrSchemeOp::ESchemeOpAlterTable: {
-        const auto& config = tx.GetAlterTable().GetReplicationConfig();
-        return tx.HasExpectedReplicationOwnerPathId()
-            && config.GetMode() == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY
-            && config.GetImportState() == NKikimrSchemeOp::TTableReplicationConfig::IMPORTED;
-    }
-    default:
-        return false;
-    }
-}
-
-bool TakeReplicationSourceCleanupMarker(TTxTransaction& tx, const TProposeContext& context) {
-    if (!tx.GetInternal() || !context.UserToken) {
-        return false;
-    }
-
-    switch (tx.GetOperationType()) {
-    case NKikimrSchemeOp::ESchemeOpDropCdcStream:
-        break;
-    case NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup:
-        // Import uses an internal ALTER on the topic under the changefeed.
-        if (tx.HasExpectedReplicationOwnerPathId() || TPath::Resolve(tx.GetWorkingDir(), context.SS).IsCdcStream()) {
-            return false;
-        }
-        break;
-    default:
-        return false;
-    }
-
-    // The RPC uses Internal to carry cleanup intent. The rest of SchemeShard
-    // must process this as an ordinary authenticated DDL request.
-    tx.ClearInternal();
-    return true;
-}
-
-bool CanRunReplicationOperationWhileFrozen(const TTxTransaction& tx, TProposeContext& context, bool sourceCleanup) {
-    auto& ss = *context.SS;
-    const auto workingDir = TPath::Resolve(tx.GetWorkingDir(), &ss);
-    const auto* appData = AppData(context.Ctx);
-    const bool clusterAdmin = context.UserToken && !appData->AdministrationAllowedSIDs.empty()
-        && IsAdministrator(appData, context.UserToken.Get());
-    const bool fromController = tx.GetInternal() && !context.UserToken;
-
-    switch (tx.GetOperationType()) {
-    case NKikimrSchemeOp::ESchemeOpCreateReplication:
-        return clusterAdmin && IsCompletedDatabaseFreeze(workingDir, ss)
-            && !tx.GetReplication().GetName().Contains('/')
-            && tx.GetReplication().GetConfig().GetBootstrap()
-                == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER;
-
-    case NKikimrSchemeOp::ESchemeOpDropCdcStream: {
-        const auto& drop = tx.GetDropCdcStream();
-        const auto table = workingDir.Child(drop.GetTableName());
-        return sourceCleanup && drop.StreamNameSize() == 1
-            && IsCompletedDatabaseFreeze(table, ss) && IsAsyncReplicationOperation(tx, &ss);
-    }
-
-    case NKikimrSchemeOp::ESchemeOpAlterTable: {
-        const auto& alter = tx.GetAlterTable();
-        if (!fromController || !alter.HasPathId() || !alter.HasReplicationConfig()) {
-            return false;
-        }
-        auto other = alter;
-        other.ClearPathId();
-        other.ClearReplicationConfig();
-        const auto table = TPath::Init(TPathId::FromProto(alter.GetPathId()), &ss);
-        const auto& config = alter.GetReplicationConfig();
-        using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
-        return other.ByteSizeLong() == 0 && IsCompletedDatabaseFreeze(table, ss) && table->IsTable()
-            && config.GetMode() == TConfig::REPLICATION_MODE_READ_ONLY
-            && config.GetImportState() == TConfig::IMPORTED && config.HasOwnerPathId()
-            && tx.HasExpectedReplicationOwnerPathId()
-            && TPathId::FromProto(config.GetOwnerPathId()) == TPathId::FromProto(tx.GetExpectedReplicationOwnerPathId())
-            && IsSwitchoverTarget(table, config.GetOwnerPathId(), ss);
-    }
-
-    case NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup: {
-        const auto& alter = tx.GetAlterPersQueueGroup();
-        const auto topic = alter.HasPathId()
-            ? TPath::Init(ss.MakeLocalId(alter.GetPathId()), &ss)
-            : workingDir.Child(alter.GetName());
-        if ((!sourceCleanup && !fromController) || !IsCompletedDatabaseFreeze(topic, ss)
-            || !topic->IsPQGroup() || topic.Parent().IsCdcStream())
-        {
-            return false;
-        }
-        const auto& config = alter.GetPQTabletConfig();
-        if (fromController && tx.HasExpectedReplicationOwnerPathId()) {
-            const auto& partition = config.GetPartitionConfig();
-            return partition.HasMirrorFrom() && !config.GetReplicationSourceConsumer().empty()
-                && partition.GetMirrorFrom().GetConsumer() == config.GetReplicationSourceConsumer()
-                && IsSwitchoverTarget(topic, tx.GetExpectedReplicationOwnerPathId(), ss);
-        }
-        return sourceCleanup && IsReplicationConsumerRemoval(ss.Topics.at(topic->PathId)->GetTabletConfig(), config);
-    }
-
-    default:
-        return false;
-    }
-}
-
 } // anonymous namespace
 
 THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOperation(TEvSchemeShard::TEvModifySchemeTransaction& request, TProposeContext& context) {
@@ -486,20 +311,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOp
 
     TOperation::TPtr operation = new TOperation(txId);
 
-    for (auto& transaction : *record.MutableTransaction()) {
-        const bool sourceCleanup = TakeReplicationSourceCleanupMarker(transaction, context);
-        const bool blocked = [&] {
-            if (IsSwitchoverAttachment(transaction)) {
-                // These are newly admitted operations, not continuations of a pre-freeze transaction.
-                auto proposal = transaction;
-                proposal.ClearInternal();
-                return IsDatabaseFreezeBlocking(proposal);
-            }
-            return IsDatabaseFreezeBlocking(transaction);
-        }();
-        if (blocked && !(record.TransactionSize() == 1
-            && CanRunReplicationOperationWhileFrozen(transaction, context, sourceCleanup)))
-        {
+    for (const auto& transaction : record.GetTransaction()) {
+        if (IsDatabaseFreezeBlocking(transaction)) {
             return MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
                 NKikimrScheme::StatusPreconditionFailed, ui64(txId), ui64(selfId), "Database is frozen for schema changes");
         }

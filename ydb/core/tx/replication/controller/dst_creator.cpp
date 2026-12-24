@@ -556,7 +556,6 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         // Demote the table the replication did not create: the same internal alter the controller
         // already uses to release a destination on DONE, in the opposite direction.
         AttachTx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
-        PathId.ToProto(AttachTx.MutableExpectedReplicationOwnerPathId());
         DstPathId.ToProto(AttachTx.MutableAlterTable()->MutablePathId());
         auto& config = *AttachTx.MutableAlterTable()->MutableReplicationConfig();
         FillReplicationConfig(config);
@@ -1476,7 +1475,7 @@ public:
             return Error(NKikimrScheme::StatusNotAvailable, "Destination create stopped by DONE");
         }
 
-        AssignOwner = Switchover || RequireOwnMark || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
+        AssignOwner = RequireOwnMark || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
         // An index implementation table inherits the base table's settings at the time its index is created.
         RestoreBloomPrefixes = Kind == TReplication::ETargetKind::Table
             && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();

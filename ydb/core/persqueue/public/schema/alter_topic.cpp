@@ -537,9 +537,8 @@ TResult ApplyChangesInt(
 }
 
 struct TAlterTopicStrategy: public IAlterTopicStrategy {
-    TAlterTopicStrategy(Ydb::Topic::AlterTopicRequest&& request, bool replicationCleanup)
+    TAlterTopicStrategy(Ydb::Topic::AlterTopicRequest&& request)
         : Request(std::move(request))
-        , ReplicationCleanup(replicationCleanup)
     {
     }
 
@@ -550,42 +549,16 @@ struct TAlterTopicStrategy: public IAlterTopicStrategy {
     TResult ApplyChanges(
         const TString& /*localCluster*/,
         const NDescriber::TTopicInfo& topicInfo,
-        NKikimrSchemeOp::TModifyScheme& modifyScheme,
+        NKikimrSchemeOp::TModifyScheme& /*modifyScheme*/,
         NKikimrSchemeOp::TPersQueueGroupDescription& targetConfig,
         const NKikimrSchemeOp::TPersQueueGroupDescription& sourceConfig
     ) override {
         CopyConfig(targetConfig, sourceConfig);
 
-        if (ReplicationCleanup && !topicInfo.CdcStream && Request.drop_consumers_size() == 1) {
-            auto other = Request;
-            other.clear_path();
-            other.clear_operation_params();
-            other.clear_drop_consumers();
-            if (other.ByteSizeLong() == 0) {
-                auto& config = *targetConfig.MutablePQTabletConfig();
-                const auto name = NPersQueue::ConvertNewConsumerName(Request.drop_consumers(0), AppData()->PQConfig);
-                const auto* consumer = NPQ::GetConsumer(config, name);
-                if (!consumer) {
-                    return {Ydb::StatusIds::NOT_FOUND, "Replication consumer is already absent"};
-                }
-                if (consumer->GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION) {
-                    EraseIf(*config.MutableConsumers(), [&](const auto& entry) {
-                        return entry.GetName() == name;
-                    });
-                    EraseIf(*config.MutablePartitionConfig()->MutableReadQuota(), [&](const auto& quota) {
-                        return quota.GetClientId() == name;
-                    });
-                    modifyScheme.SetInternal(true);
-                    return {};
-                }
-            }
-        }
-
         return ApplyChangesInt(Request, targetConfig, topicInfo.CdcStream);
     }
 
-    const Ydb::Topic::AlterTopicRequest Request;
-    const bool ReplicationCleanup;
+    Ydb::Topic::AlterTopicRequest Request;
 };
 
 } // namespace
@@ -595,7 +568,7 @@ NActors::IActor* CreateAlterTopicActor(const NActors::TActorId& parentId, TAlter
         .Database = std::move(settings.Database),
         .PeerName = std::move(settings.PeerName),
         .UserToken = std::move(settings.UserToken),
-        .Strategy = std::make_unique<TAlterTopicStrategy>(std::move(settings.Request), settings.ReplicationCleanup),
+        .Strategy = std::make_unique<TAlterTopicStrategy>(std::move(settings.Request)),
         .IfExists = settings.IfExists,
         .PrepareOnly = settings.PrepareOnly,
         .Cookie = settings.Cookie,

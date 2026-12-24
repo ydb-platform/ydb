@@ -16,15 +16,18 @@ from ydb.tests.functional.replication.migration_and_switchover.fixtures import (
     ADMIN,
     AUTH,
     DESTINATION,
-    FROZEN_WRITES,
     RPC_TIMEOUT,
     SOURCE,
     TIMEOUT,
+    WRITES_DISABLED,
     database,
     query,
+    replication_consumers,
     run_s3_operation,
-    set_data_read_only,
+    set_client_modifications,
     wait_for_cms_operation,
+    wait_for_replication_commits,
+    wait_for_write_policy,
 )
 from ydb.tests.library.common.wait_for import wait_for
 
@@ -44,7 +47,6 @@ POOL = ".metadata/workload_manager/pools/migration_pool"
 CLASSIFIER_QUERY = (
     'SELECT ResourcePool FROM `.sys/resource_pool_classifiers` WHERE Name = "migration_classifier"u;'
 )
-FROZEN_SCHEMA = "Database is frozen for schema changes"
 
 INDEX_READS = {
     "by_value": 'WHERE value = "record-1"',
@@ -413,12 +415,12 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch):
             keys = {tuple(json.loads(reader.receive_message(timeout=TIMEOUT).data)["key"]) for _ in range(2)}
             assert keys == {(1, 0), (2, 0)}
 
-        logger.info("Preparing IMPORT replication of the entire source database")
+        logger.info("Preparing backup replication of the entire source database")
         connection = json.dumps(f"grpc://{source_endpoint}/?database={SOURCE}")
         query(
             destination,
             f"CREATE ASYNC REPLICATION `{REPLICATION}` FOR `{SOURCE}` AS `{DESTINATION}` WITH ("
-            f'CONNECTION_STRING = {connection}, TOKEN = "{ADMIN}", CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "IMPORT");',
+            f'CONNECTION_STRING = {connection}, TOKEN = "{ADMIN}", CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = FALSE);',
         )
 
         def state():
@@ -483,7 +485,7 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch):
         # Importing ordinary topic schemas first causes an ownership conflict.
         run_s3_operation(
             destination_endpoint, DESTINATION, "import", bucket, [("snapshot", DESTINATION)],
-            extra_args=("--index-population-mode", "Import", "--exclude", "^snapshot/objects/(events|output)$"),
+            extra_args=("--index-population-mode", "Auto", "--exclude", "^snapshot/objects/(events|output)$"),
             check=state,
         )
         logger.info("Objects after import: %s", child_names(destination_driver, f"{DESTINATION}/objects"))
@@ -499,13 +501,16 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch):
         wait_for_rows(destination, SERIALS, serial_rows, replication_state=state)
         wait_for_rows(destination, LOCAL_COPY, serial_rows, replication_state=state)
 
-        logger.info("Freezing source database")
-        set_data_read_only(source_channel, True)
+        forward = state()
+        logger.info("Disabling client modifications on the source")
+        set_client_modifications(source_channel, SOURCE, enabled=False)
+        wait_for_write_policy(source, f"DELETE FROM `{RECORDS}` WHERE id = 0u;", enabled=False)
         assert rows(source, "objects/column_records") == [(10, "column data")]
-        with pytest.raises(ydb.Error, match=FROZEN_WRITES):
+        with pytest.raises(ydb.PreconditionFailed, match=WRITES_DISABLED):
             write_record(source, 4)
-        with pytest.raises(ydb.Error, match=FROZEN_SCHEMA):
-            query(source, "ALTER TABLE `objects/serials` ADD COLUMN blocked Uint64;")
+        wait_for_replication_commits(
+            source_driver, replication_consumers(forward.items, {f"{SOURCE}/{EVENTS}", f"{SOURCE}/{OUTPUT}"})
+        )
 
         record_rows = [(key, f"record-{key}") for key in (1, 2, 3)]
         wait_for_rows(destination, RECORDS, record_rows, replication_state=state)
@@ -514,8 +519,13 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch):
         assert_topic_messages(destination_driver, DESTINATION, OUTPUT, [b"output"])
 
         logger.info("Switching replication to DONE")
-        query(destination, f'ALTER ASYNC REPLICATION `{REPLICATION}` SET (STATE = "DONE");', timeout=TIMEOUT)
+        query(
+            destination, f'ALTER ASYNC REPLICATION `{REPLICATION}` SET (STATE = "DONE", FAILOVER_MODE = "FORCE");',
+            timeout=TIMEOUT,
+        )
         assert wait_for(lambda: state().WhichOneof("state") == "done", timeout_seconds=TIMEOUT)
+        query(destination, f"DROP ASYNC REPLICATION `{REPLICATION}` FORCE;", timeout=TIMEOUT)
+        assert "migration" not in child_names(destination_driver, DESTINATION)
         indexes = assert_indexes(destination, destination_channel, DESTINATION)
         for path in targets:
             if path.startswith(f"{SOURCE}/{RECORDS}/"):

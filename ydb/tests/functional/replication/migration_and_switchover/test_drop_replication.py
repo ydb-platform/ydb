@@ -11,15 +11,19 @@ from ydb.public.api.protos import ydb_table_pb2
 from ydb.tests.functional.replication.migration_and_switchover.fixtures import (
     AUTH,
     DESTINATION,
-    FROZEN_WRITES,
     RPC_TIMEOUT,
     SOURCE,
     TIMEOUT,
     TTL_RUN_INTERVAL,
+    WRITES_DISABLED,
     create_ttl_table,
     database,
+    describe_replication,
     query,
-    set_data_read_only,
+    replication_consumers,
+    set_client_modifications,
+    wait_for_replication_commits,
+    wait_for_write_policy,
 )
 from ydb.tests.library.common.wait_for import wait_for
 
@@ -29,11 +33,10 @@ TABLE = f"{SOURCE}/items"
 TOPIC = f"{SOURCE}/events"
 APP_CONSUMER = "app"
 MANUAL_FEED = "manual_feed"
-FROZEN_SCHEMA = "Database is frozen for schema changes"
 TTL_TABLE = "ttl_items"
 
 
-class TestDropReplicationWhileFrozen(unittest.TestCase):
+class TestDropReplication(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
@@ -107,13 +110,6 @@ class TestDropReplicationWhileFrozen(unittest.TestCase):
     def row_ids(self, pool, table):
         return [row.id for row in query(pool, f"SELECT id FROM `{table}` ORDER BY id;")[0].rows]
 
-    def assert_source_read_only(self):
-        with self.assertRaisesRegex(ydb.Error, FROZEN_WRITES):
-            query(self.source, "UPSERT INTO items (id) VALUES (2u);")
-        with self.assertRaisesRegex(ydb.Error, FROZEN_SCHEMA):
-            query(self.source, "ALTER TABLE items ADD COLUMN extra Uint64;")
-        self.assertEqual(self.row_ids(self.source, "items"), [1])
-
     def drop_replication(self, *, force=False):
         suffix = " FORCE" if force else ""
         query(self.destination, f"DROP ASYNC REPLICATION `{REPLICATION}`{suffix};", timeout=TIMEOUT)
@@ -122,56 +118,49 @@ class TestDropReplicationWhileFrozen(unittest.TestCase):
         )
         self.assertNotIn("replication", {child.name for child in listing.children})
 
-    def test_drop_cleans_source_while_frozen(self):
-        create_ttl_table(self.source_channel, SOURCE, TTL_TABLE)
-        create_ttl_table(self.destination_channel, DESTINATION, TTL_TABLE)
-        expires_at = int(time.time()) + 15
-        for pool in (self.source, self.destination):
-            query(pool, f"UPSERT INTO `{TTL_TABLE}` (id, expires_at) VALUES (1u, {expires_at}u);")
-            self.assertEqual(self.row_ids(pool, TTL_TABLE), [1])
+    def describe_replication(self):
+        return describe_replication(self.destination_channel, DESTINATION, REPLICATION)
 
-        set_data_read_only(self.source_channel, True)
-        with self.assertRaisesRegex(ydb.Error, FROZEN_SCHEMA):
-            query(self.source, f"ALTER TABLE items DROP CHANGEFEED `{self.replication_feed}`;")
-        with self.assertRaisesRegex(ydb.Error, FROZEN_SCHEMA):
-            query(self.source, f"ALTER TOPIC events DROP CONSUMER `{self.replication_consumer}`;")
-        with self.assertRaisesRegex(ydb.Error, FROZEN_SCHEMA):
-            query(
-                self.source,
-                f"ALTER TOPIC events DROP CONSUMER `{self.replication_consumer}`, "
-                f"DROP CONSUMER `{APP_CONSUMER}`, ADD CONSUMER blocked;",
-            )
-        self.assertEqual(self.source_changefeeds(), {MANUAL_FEED, self.replication_feed})
-        self.assertEqual(self.source_consumers(), {APP_CONSUMER, self.replication_consumer})
+    def complete_replication(self):
+        query(
+            self.destination,
+            f'ALTER ASYNC REPLICATION `{REPLICATION}` SET (STATE = "DONE", FAILOVER_MODE = "FORCE");',
+            timeout=TIMEOUT,
+        )
+        self.assertTrue(
+            wait_for(lambda: self.describe_replication().WhichOneof("state") == "done", timeout_seconds=TIMEOUT)
+        )
 
+    def test_drop_cleans_source_after_replication_completion(self):
+        self.complete_replication()
         self.drop_replication()
         self.assertEqual(self.source_changefeeds(), {MANUAL_FEED})
         with self.assertRaises((ydb.SchemeError, ydb.NotFound)):
             self.source_driver.topic_client.describe_topic(self.cdc_topic)
         self.assertEqual(self.source_consumers(), {APP_CONSUMER})
-        self.assert_source_read_only()
-
-        # The writable database has the same TTL settings and expiration time.
-        self.assertTrue(
-            wait_for(lambda: not self.row_ids(self.destination, TTL_TABLE), timeout_seconds=TIMEOUT),
-            "TTL did not erase the control row on the writable database",
-        )
-        self.assertEqual(self.row_ids(self.source, TTL_TABLE), [1])
-
-        set_data_read_only(self.source_channel, False)
         query(self.source, "UPSERT INTO items (id) VALUES (2u);")
-        query(self.source, "ALTER TABLE items ADD COLUMN extra Uint64;")
         self.assertEqual(self.row_ids(self.source, "items"), [1, 2])
-        self.assertTrue(
-            wait_for(lambda: not self.row_ids(self.source, TTL_TABLE), timeout_seconds=TIMEOUT),
-            "TTL did not erase the source row after thaw",
-        )
 
-    def test_force_drop_preserves_source_artifacts_while_frozen(self):
-        set_data_read_only(self.source_channel, True)
+    def test_switchover_force_drop_preserves_source_artifacts(self):
+        create_ttl_table(self.source_channel, SOURCE, TTL_TABLE)
+        expires_at = int(time.time()) + 20
+        query(self.source, f"UPSERT INTO `{TTL_TABLE}` (id, expires_at) VALUES (1u, {expires_at}u);")
+
+        forward = self.describe_replication()
+        set_client_modifications(self.source_channel, SOURCE, enabled=False)
+        wait_for_write_policy(self.source, "DELETE FROM items WHERE id = 0u;", enabled=False)
+        wait_for_replication_commits(self.source_driver, replication_consumers(forward.items, {TOPIC}))
+        self.complete_replication()
         self.drop_replication(force=True)
 
         self.assertEqual(self.source_changefeeds(), {MANUAL_FEED, self.replication_feed})
         self.source_driver.topic_client.describe_topic(self.cdc_topic)
         self.assertEqual(self.source_consumers(), {APP_CONSUMER, self.replication_consumer})
-        self.assert_source_read_only()
+        with self.assertRaisesRegex(ydb.PreconditionFailed, WRITES_DISABLED):
+            query(self.source, "UPSERT INTO items (id) VALUES (2u);")
+        self.assertEqual(self.row_ids(self.source, "items"), [1])
+        self.assertTrue(
+            wait_for(lambda: time.time() > expires_at + TTL_RUN_INTERVAL, timeout_seconds=TIMEOUT),
+            "TTL deadline did not pass while client modifications were disabled",
+        )
+        self.assertEqual(self.row_ids(self.source, TTL_TABLE), [1])

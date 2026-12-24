@@ -68,20 +68,13 @@ public:
                 {"issue", status.GetIssues().ToOneLineString()});
         }
 
-        if (!Ev->Get()->IsSuccess() && Replication->GetState() == TReplication::EState::Removing) {
-            // Ordinary DROP must keep the target until source cleanup is confirmed.
-            // FORCE already marks source cleanup as abandoned.
-            target->Shutdown(ctx);
-            return true;
-        }
-
         NIceDb::TNiceDb db(txc.DB);
         // A catalog-driven removal may join the same source table again: keep a stream that failed to drop
-        // for a later round, unless DONE without a source connection gives up on the source.
+        // for a later round, unless DROP or a DONE without a source connection gives up on the source.
         const bool abandoned = Replication->GetDesiredState() == TReplication::EState::Done
             && Ev->Get()->Status.GetStatus() == NYdb::EStatus::CLIENT_CANCELLED;
         auto* object = Self->FindSchemaObject(*Replication, *target);
-        if (!Ev->Get()->IsSuccess() && !abandoned && object) {
+        if (!Ev->Get()->IsSuccess() && !abandoned && Replication->GetState() != TReplication::EState::Removing && object) {
             if (object->State != ESchemaObjectState::Active) {
                 DelaySchemaObjectRemoval(*object, ctx.Now());
                 PersistSchemaObject(db, rid, *object);

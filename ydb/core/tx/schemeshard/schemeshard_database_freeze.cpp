@@ -524,6 +524,28 @@ struct TSchemeShard::TTxDatabaseFreeze : public TSchemeShard::TRwTxBase {
         const bool fixParticipants = (newEpoch || !it->second.GetParticipantsFixed())
             && !Self->HasDatabaseFreezeSchemaWork(PathId);
 
+        // Validate a new freeze before installing the schema fence. If earlier
+        // DDL is still running, validate again when it finishes, before fixing
+        // participants. Same-epoch polls with fixed participants need no scans.
+        if (request.GetFreeze() && (newEpoch || fixParticipants)) {
+            for (const auto& tablePathId : Self->ColumnTables.GetAllPathIds()) {
+                const auto path = Self->PathsById.find(tablePathId);
+                if (path != Self->PathsById.end() && !path->second->Dropped()
+                    && Self->ResolvePathIdForDomain(tablePathId) == PathId)
+                {
+                    return fail(Ydb::StatusIds::UNSUPPORTED, "Database freeze supports row tables only");
+                }
+            }
+            for (const auto& [_, shard] : Self->ShardInfos) {
+                if (shard.TabletType == TTabletTypes::ColumnShard
+                    && Self->PathsById.contains(shard.PathId)
+                    && Self->ResolvePathIdForDomain(shard.PathId) == PathId)
+                {
+                    return fail(Ydb::StatusIds::UNSUPPORTED, "Database freeze supports row tables only");
+                }
+            }
+        }
+
         NIceDb::TNiceDb db(txc.DB);
         auto& state = Self->DatabaseFreezeStates[PathId];
         bool changed = false;
@@ -540,7 +562,6 @@ struct TSchemeShard::TTxDatabaseFreeze : public TSchemeShard::TRwTxBase {
             // Retired split sources may still be present in ShardInfos. The
             // completed split protocol has drained their CDC and activated the
             // destinations before acknowledging partitioning changes.
-            // Only row tables participate in the DataShard freeze protocol.
             for (const auto& [tablePathId, table] : Self->Tables) {
                 if (!Self->PathsById.at(tablePathId)->Dropped()
                     && Self->ResolvePathIdForDomain(tablePathId) == PathId)

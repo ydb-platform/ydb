@@ -7,23 +7,22 @@ import grpc
 import ydb
 
 from ydb.core.protos import flat_scheme_op_pb2, grpc_pb2_grpc, msgbus_pb2
-from ydb.public.api.grpc import ydb_cms_v1_pb2_grpc
-from ydb.public.api.grpc.draft import ydb_replication_v1_pb2_grpc
-from ydb.public.api.protos import ydb_cms_pb2
-from ydb.public.api.protos.draft import ydb_replication_pb2
 from ydb.tests.functional.replication.migration_and_switchover.fixtures import (
     ADMIN,
-    AUTH,
     DESTINATION,
-    FROZEN_WRITES,
     RPC_TIMEOUT,
     SOURCE,
     TIMEOUT,
     TTL_RUN_INTERVAL,
+    WRITES_DISABLED,
     create_ttl_table,
     database,
+    describe_replication,
     query,
-    set_data_read_only,
+    replication_consumers,
+    set_client_modifications,
+    wait_for_replication_commits,
+    wait_for_write_policy,
 )
 from ydb.tests.library.common.msgbus_types import SchemeStatus
 from ydb.tests.library.common.wait_for import wait_for
@@ -35,7 +34,6 @@ CONSUMER = "app"
 TTL_TABLE = "ttl_items"
 FORWARD = f"{DESTINATION}/forward"
 REVERSE = f"{SOURCE}/reverse"
-FROZEN_SCHEMA = "Database is frozen for schema changes"
 REPLICATED_TABLE = "replicated table"
 TABLE_REPLICATION = flat_scheme_op_pb2.TTableReplicationConfig
 
@@ -66,19 +64,7 @@ def create_replication(pool, path, source_endpoint, source, destination, bootstr
 
 
 def replication_state(channel, database_path, path):
-    replica = ydb_replication_v1_pb2_grpc.ReplicationServiceStub(channel)
-    operation = replica.DescribeReplication(
-        ydb_replication_pb2.DescribeReplicationRequest(path=path),
-        metadata=AUTH + (("x-ydb-database", database_path),),
-        timeout=RPC_TIMEOUT,
-    ).operation
-    assert operation.ready, operation
-    ydb.issues._process_response(operation)
-    result = ydb_replication_pb2.DescribeReplicationResult()
-    assert operation.result.Unpack(result), operation
-    state = result.WhichOneof("state")
-    assert state != "error", result
-    return state
+    return describe_replication(channel, database_path, path).WhichOneof("state")
 
 
 def write_rows(pool, key):
@@ -96,7 +82,7 @@ def write_topic(driver, database_path, data):
         writer.write_with_ack(data, timeout=RPC_TIMEOUT)
 
 
-class TestRotateReplicationWhileFrozen(unittest.TestCase):
+class TestRotateReplication(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
@@ -119,18 +105,26 @@ class TestRotateReplicationWhileFrozen(unittest.TestCase):
         self.destination_driver.scheme_client.make_directory(f"{DESTINATION}/{TABLE_DIRECTORY}")
         for table in TABLES:
             query(self.source, f"CREATE TABLE `{table}` (id Uint64 NOT NULL, PRIMARY KEY (id));")
-        query(self.source, f"CREATE TOPIC `{TOPIC}` (CONSUMER `{CONSUMER}`);")
+        query(self.source, f"CREATE TOPIC `{TOPIC}` (CONSUMER `{CONSUMER}` WITH (REPLICATE_OFFSETS = TRUE));")
         create_ttl_table(self.source_channel, SOURCE, TTL_TABLE)
         create_ttl_table(self.destination_channel, DESTINATION, TTL_TABLE)
         self.source_path_ids = {
             name: path_id(describe_path(self.source_channel, f"{SOURCE}/{name}")) for name in (*TABLES, TOPIC)
         }
 
-    def assert_topic_messages(self, driver, database_path, payloads):
+    def assert_topic_messages(self, driver, database_path, payloads, *, first_offset=0):
         with driver.topic_client.reader(f"{database_path}/{TOPIC}", consumer=CONSUMER) as reader:
-            for offset, payload in enumerate(payloads):
+            for offset, payload in enumerate(payloads, start=first_offset):
                 message = reader.receive_message(timeout=TIMEOUT)
                 self.assertEqual((message.partition_id, message.offset, message.data), (0, offset, payload))
+
+    def application_offsets(self, driver, path):
+        consumer = driver.topic_client.describe_consumer(path, CONSUMER, include_stats=True)
+        return {
+            part.partition_id: part.partition_consumer_stats.committed_offset
+            for part in consumer.partitions
+            if part.partition_consumer_stats is not None
+        }
 
     def wait_for_rows(self, pool, expected):
         def caught_up():
@@ -168,25 +162,7 @@ class TestRotateReplicationWhileFrozen(unittest.TestCase):
             and config.ReplicationSourceConsumer == mirror.Consumer
         )
 
-    def assert_database_frozen(self):
-        with self.assertRaisesRegex(ydb.Error, FROZEN_WRITES):
-            query(self.source, f"UPSERT INTO `{TTL_TABLE}` (id, expires_at) VALUES (9u, 0u);")
-        with self.assertRaisesRegex(ydb.Error, FROZEN_SCHEMA):
-            query(self.source, f"ALTER TABLE `{TTL_TABLE}` ADD COLUMN blocked Uint64;")
-
-    def source_database_generation(self):
-        cms = ydb_cms_v1_pb2_grpc.CmsServiceStub(self.source_channel)
-        operation = cms.GetDatabaseStatus(
-            ydb_cms_pb2.GetDatabaseStatusRequest(path=SOURCE), metadata=AUTH, timeout=RPC_TIMEOUT
-        ).operation
-        self.assertTrue(operation.ready, operation)
-        ydb.issues._process_response(operation)
-        result = ydb_cms_pb2.GetDatabaseStatusResult()
-        self.assertTrue(operation.result.Unpack(result), operation)
-        self.assertGreater(result.generation, 0)
-        return result.generation
-
-    def test_rotate_attaches_reverse_replication_before_thaw(self):
+    def test_rotate_with_client_modifications_disabled(self):
         query(self.source, f"ALTER TABLE `{TABLES[0]}` SET (KEY_BLOOM_FILTER = ENABLED);")
         write_rows(self.source, 1)
         write_topic(self.source_driver, SOURCE, b"before-rotate")
@@ -200,18 +176,40 @@ class TestRotateReplicationWhileFrozen(unittest.TestCase):
             "Forward topic was not created",
         )
         self.assert_topic_messages(self.destination_driver, DESTINATION, [b"before-rotate"])
+        with self.source_driver.topic_client.reader(f"{SOURCE}/{TOPIC}", consumer=CONSUMER) as reader:
+            message = reader.receive_message(timeout=RPC_TIMEOUT)
+            self.assertEqual((message.partition_id, message.offset, message.data), (0, 0, b"before-rotate"))
+            reader.commit_with_ack(message, timeout=RPC_TIMEOUT)
 
-        expires_at = int(time.time()) + 15
+        expires_at = int(time.time()) + 30
         for pool in (self.source, self.destination):
             query(pool, f"UPSERT INTO `{TTL_TABLE}` (id, expires_at) VALUES (1u, {expires_at}u);")
             self.assertEqual(row_ids(pool, TTL_TABLE), [1])
-        set_data_read_only(self.source_channel, True)
-        frozen_generation = self.source_database_generation()
-        self.assert_database_frozen()
-        with self.assertRaisesRegex(ydb.Error, FROZEN_WRITES):
-            write_rows(self.source, 9)
+        probe = f"DELETE FROM `{TTL_TABLE}` WHERE id = 0u;"
+        set_client_modifications(self.destination_channel, DESTINATION, enabled=False)
+        wait_for_write_policy(self.destination, probe, enabled=False)
+        forward = describe_replication(self.destination_channel, DESTINATION, FORWARD)
+        self.assertEqual(forward.WhichOneof("state"), "running")
+        set_client_modifications(self.source_channel, SOURCE, enabled=False)
+        wait_for_write_policy(self.source, probe, enabled=False)
+        wait_for_replication_commits(
+            self.source_driver, replication_consumers(forward.items, {f"{SOURCE}/{TOPIC}"})
+        )
 
-        query(self.destination, f'ALTER ASYNC REPLICATION `{FORWARD}` SET (STATE = "DONE");')
+        offsets = self.application_offsets(self.source_driver, f"{SOURCE}/{TOPIC}")
+        self.assertEqual(offsets, {0: 1})
+        self.assertTrue(
+            wait_for(
+                lambda: self.application_offsets(self.destination_driver, f"{DESTINATION}/{TOPIC}") == offsets,
+                timeout_seconds=TIMEOUT,
+            ),
+            "Application consumer offsets did not reach the replica",
+        )
+        query(
+            self.destination,
+            f'ALTER ASYNC REPLICATION `{FORWARD}` SET (STATE = "DONE", FAILOVER_MODE = "CONSISTENT");',
+            timeout=TIMEOUT,
+        )
         self.assertTrue(
             wait_for(
                 lambda: replication_state(self.destination_channel, DESTINATION, FORWARD) == "done",
@@ -219,7 +217,6 @@ class TestRotateReplicationWhileFrozen(unittest.TestCase):
             ),
             "Forward replication did not reach DONE",
         )
-        self.assert_database_frozen()
 
         create_replication(self.source, REVERSE, self.destination_endpoint, DESTINATION, SOURCE, "SWITCHOVER")
         reverse = describe_path(self.source_channel, REVERSE)
@@ -227,30 +224,30 @@ class TestRotateReplicationWhileFrozen(unittest.TestCase):
         reverse_id = path_id(reverse)
         self.assertTrue(
             wait_for(lambda: self.reverse_targets_attached(reverse_id), timeout_seconds=TIMEOUT),
-            "Reverse replication did not attach existing tables and topic while the database was frozen",
+            "Reverse replication did not attach existing tables and topic while client modifications were disabled",
         )
-        self.assert_database_frozen()
-        with self.assertRaisesRegex(ydb.Error, FROZEN_SCHEMA):
-            query(self.source, f"ALTER TABLE `{TABLES[0]}` ADD COLUMN blocked Uint64;")
-        self.assertTrue(
-            wait_for(lambda: not row_ids(self.destination, TTL_TABLE), timeout_seconds=TIMEOUT),
-            "TTL did not erase the control row on the writable database",
-        )
+        with self.assertRaisesRegex(ydb.PreconditionFailed, WRITES_DISABLED):
+            query(self.source, probe)
         self.assertEqual(row_ids(self.source, TTL_TABLE), [1])
-        self.assert_database_frozen()
-        self.assertEqual(self.source_database_generation(), frozen_generation)
 
-        set_data_read_only(self.source_channel, False)
-        query(self.source, f"ALTER TABLE `{TTL_TABLE}` ADD COLUMN after_thaw Uint64;")
+        set_client_modifications(self.destination_channel, DESTINATION, enabled=True)
+        wait_for_write_policy(self.destination, probe, enabled=True)
+        set_client_modifications(self.source_channel, SOURCE, enabled=True)
+        wait_for_write_policy(self.source, probe, enabled=True)
         for table in TABLES:
             with self.assertRaisesRegex(ydb.Error, REPLICATED_TABLE):
                 query(self.source, f"UPSERT INTO `{table}` (id) VALUES (9u);")
+
+        query(self.destination, f"DROP ASYNC REPLICATION `{FORWARD}` FORCE;", timeout=TIMEOUT)
+        self.assertIsNone(describe_path(self.destination_channel, FORWARD))
+        (forward_topic,) = (item for item in forward.items if item.source_path == f"{SOURCE}/{TOPIC}")
+        query(self.source, f"ALTER TOPIC `{TOPIC}` DROP CONSUMER `{forward_topic.source_changefeed_name}`;")
         self.assertTrue(
             wait_for(lambda: not row_ids(self.source, TTL_TABLE), timeout_seconds=TIMEOUT),
-            "TTL did not resume after thaw",
+            "TTL did not resume after restoring the old source policy",
         )
 
         write_rows(self.destination, 2)
         write_topic(self.destination_driver, DESTINATION, b"after-rotate")
         self.wait_for_rows(self.source, [1, 2])
-        self.assert_topic_messages(self.source_driver, SOURCE, [b"before-rotate", b"after-rotate"])
+        self.assert_topic_messages(self.source_driver, SOURCE, [b"after-rotate"], first_offset=1)

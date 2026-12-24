@@ -5,7 +5,6 @@
 #include "util.h"
 
 #include <ydb/core/base/path.h>
-#include <ydb/core/base/replication_request.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -54,20 +53,18 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
     }
 
     void SendDrop() {
-        const auto* requestType = WaitForCleanup ? ReplicationSourceCleanupRequestType : "";
         switch (Kind) {
         case TReplication::ETargetKind::Table:
         case TReplication::ETargetKind::IndexTable:
             Send(YdbProxy, new TEvYdbProxy::TEvAlterTableRequest(SrcPath, NYdb::NTable::TAlterTableSettings()
-                .AppendDropChangefeeds(StreamName).RequestType(requestType)),
+                .AppendDropChangefeeds(StreamName)),
                 0,
                 ProxyGeneration);
             break;
         case TReplication::ETargetKind::CdcTopic:
         case TReplication::ETargetKind::Topic:
             Send(YdbProxy, new TEvYdbProxy::TEvAlterTopicRequest(SrcPath,
-                NYdb::NTopic::TAlterTopicSettings().AppendDropConsumers(StreamName).RequestType(requestType)),
-                0, ProxyGeneration);
+                NYdb::NTopic::TAlterTopicSettings().AppendDropConsumers(StreamName)), 0, ProxyGeneration);
             break;
         case TReplication::ETargetKind::Transfer:
             Y_ABORT("Unreachable");
@@ -283,9 +280,6 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
     }
 
     void Reply(NYdb::TStatus result) {
-        if (WaitForCleanup && !result.IsSuccess()) {
-            return Retry();
-        }
         Send(Parent, new TEvPrivate::TEvDropStreamResult(ReplicationId, TargetId, std::move(result)));
         PassAway();
     }
@@ -348,7 +342,6 @@ public:
         , SrcPath(settings.SrcPath)
         , StreamName(settings.StreamName)
         , SrcIdentity(settings.SrcIdentity)
-        , WaitForCleanup(settings.WaitForCleanup)
         , LogPrefix(CreateActorLogPrefix("StreamRemover", ReplicationId, TargetId))
     {
     }
@@ -385,7 +378,6 @@ private:
     const TString SrcPath;
     const TString StreamName;
     const TString SrcIdentity; // topics followed by schema sync: the creation the consumer was added to
-    const bool WaitForCleanup;
     TString ChildPath;
     bool Verifying = false; // listing the source before the drop
     std::optional<NYdb::TStatus> Failure; // a drop error waiting for the stream's absence to be checked
@@ -416,7 +408,6 @@ IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TAct
         .SrcPath = srcPath,
         .StreamName = target->GetStreamName(),
         .SrcIdentity = srcIdentity,
-        .WaitForCleanup = replication->GetState() == TReplication::EState::Removing,
     });
 }
 

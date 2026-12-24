@@ -19,6 +19,7 @@ INCLUDE(${ARCADIA_ROOT}/ydb/tests/tools/s3_recipe/recipe.inc)
 
 PEERDIR(
     contrib/python/boto3
+    contrib/python/PyYAML
     ydb/tests/library
     ydb/tests/oss/ydb_sdk_import
 )

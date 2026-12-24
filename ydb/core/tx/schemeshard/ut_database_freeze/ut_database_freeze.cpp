@@ -1552,48 +1552,17 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         UNIT_ASSERT(env.Request(2, false).GetIssue().empty());
     }
 
-    Y_UNIT_TEST(FreezeSkipsColumnTablesAndStores) {
+    Y_UNIT_TEST(UnsupportedColumnTableDoesNotFenceRowTables) {
         TFreezeEnv env;
         env.CreateTable();
-        env.Write();
         CreateTestTable(env.Runtime, ++env.TxId, env.Root, true);
         env.Env.TestWaitNotification(env.Runtime, env.TxId);
-        TestCreateOlapStore(env.Runtime, ++env.TxId, env.Root, R"(
-            Name: "ColumnStore"
-            ColumnShardCount: 1
-            SchemaPresets {
-                Name: "default"
-                Schema {
-                    Columns { Name: "id" Type: "Uint64" NotNull: true }
-                    Columns { Name: "data" Type: "Utf8" }
-                    KeyColumnNames: "id"
-                }
-            }
-        )");
-        env.Env.TestWaitNotification(env.Runtime, env.TxId);
-        const auto rowShards = env.Shards();
-        THashSet<ui64> participants;
-        auto observer = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreezeResult>([&](auto& ev) {
-            participants.insert(ev->Get()->Record.GetTabletId());
-        });
-        env.Wait(1, true);
-        UNIT_ASSERT_VALUES_EQUAL(participants.size(), rowShards.size());
-        for (const auto shard : rowShards) {
-            UNIT_ASSERT(participants.contains(shard));
-        }
-        env.Write("Table", false, 2);
-        UNIT_ASSERT_VALUES_EQUAL(CountRows(env.Runtime, env.Path("Table")), 1);
-        env.CheckSchemaBlocked();
-        participants.clear();
-        env.Wait(2, false);
-        UNIT_ASSERT_VALUES_EQUAL(participants.size(), rowShards.size());
-        for (const auto shard : rowShards) {
-            UNIT_ASSERT(participants.contains(shard));
-        }
-        env.AdvancePlanStep();
-        env.Write("Table", true, 2);
+        ui32 shardRequests = 0;
+        auto observer = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreeze>([&](auto&) { ++shardRequests; });
+        env.Wait(1, true, Ydb::StatusIds::UNSUPPORTED);
+        UNIT_ASSERT_VALUES_EQUAL(shardRequests, 0);
+        env.Write();
         env.CheckSchemaAvailable();
-        UNIT_ASSERT_VALUES_EQUAL(CountRows(env.Runtime, env.Path("Table")), 2);
     }
 
     Y_UNIT_TEST(SharedSchemeShardFreezesOnlyRequestedDatabase) {

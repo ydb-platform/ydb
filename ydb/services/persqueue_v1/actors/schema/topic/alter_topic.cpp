@@ -1,6 +1,5 @@
 #include "actors.h"
 
-#include <ydb/core/base/replication_request.h>
 #include <ydb/core/grpc_services/rpc_calls_topic.h>
 #include <ydb/core/persqueue/public/schema/schema.h>
 #include <ydb/services/persqueue_v1/actors/schema/common/grpc_proxy_actor.h>
@@ -48,15 +47,11 @@ public:
                 }
             }
         }
-        const auto token = GetUserToken();
-        const bool replicationCleanup = token
-            && Request_->GetRequestType().GetOrElse("") == ReplicationSourceCleanupRequestType;
         Register(NPQ::NSchema::CreateAlterTopicActor(SelfId(), {
             .Database = GetDatabase(),
             .PeerName = Request_->GetPeerName(),
             .Request = std::move(request),
-            .UserToken = token,
-            .ReplicationCleanup = replicationCleanup,
+            .UserToken = GetUserToken()
         }));
     }
 

@@ -10,21 +10,24 @@ import boto3
 import grpc
 import ydb
 
-from ydb.public.api.grpc.draft import ydb_replication_v1_pb2_grpc
-from ydb.public.api.protos import ydb_status_codes_pb2
-from ydb.public.api.protos.draft import ydb_replication_pb2
+from ydb.public.api.grpc import ydb_cms_v1_pb2_grpc
+from ydb.public.api.protos import ydb_cms_pb2, ydb_operation_pb2, ydb_status_codes_pb2
 from ydb.tests.functional.replication.migration_and_switchover.fixtures import (
     ADMIN,
     AUTH,
     DESTINATION,
-    FROZEN_WRITES,
     RPC_TIMEOUT,
     SOURCE,
     TIMEOUT,
+    WRITES_DISABLED,
     database,
+    describe_replication,
     query,
+    replication_consumers,
     run_s3_operation,
-    set_data_read_only,
+    set_client_modifications,
+    wait_for_cms_operation,
+    wait_for_replication_commits,
 )
 from ydb.tests.library.common.wait_for import wait_for
 
@@ -69,8 +72,7 @@ class TestDataReadOnlyReplication(unittest.TestCase):
         self.source = stack.enter_context(ydb.QuerySessionPool(self.source_driver))
         self.destination = stack.enter_context(ydb.QuerySessionPool(self.destination_driver))
         self.source_channel = stack.enter_context(grpc.insecure_channel(source_endpoint))
-        destination_channel = stack.enter_context(grpc.insecure_channel(destination_endpoint))
-        self.replication = ydb_replication_v1_pb2_grpc.ReplicationServiceStub(destination_channel)
+        self.destination_channel = stack.enter_context(grpc.insecure_channel(destination_endpoint))
 
         for table in TABLES:
             query(self.source, f"CREATE TABLE `{table}` (id Uint64 NOT NULL, value Uint64, PRIMARY KEY (id));")
@@ -80,9 +82,10 @@ class TestDataReadOnlyReplication(unittest.TestCase):
             writer.write_with_ack(b"initial", timeout=RPC_TIMEOUT)
 
         connection = json.dumps(f"grpc://{source_endpoint}/?database={SOURCE}")
+        targets = ", ".join(f"`{SOURCE}/{name}` AS `{DESTINATION}/{name}`" for name in (*TABLES, "events"))
         query(
             self.destination,
-            f"CREATE ASYNC REPLICATION `{REPLICATION}` FOR `{SOURCE}` AS `{DESTINATION}` WITH ("
+            f"CREATE ASYNC REPLICATION `{REPLICATION}` FOR {targets} WITH ("
             f'CONNECTION_STRING={connection}, TOKEN="{ADMIN}", CONSISTENCY_LEVEL="ROW", INITIAL_SCAN=FALSE);',
         )
         self.wait_for_state("paused", check=self.changefeeds_ready)
@@ -107,38 +110,28 @@ class TestDataReadOnlyReplication(unittest.TestCase):
         self.wait_for_rows(expected_rows([0, 1]))
 
     def changefeeds_ready(self, result):
-        changefeeds = {item.source_path: item for item in result.items if item.source_changefeed_name}
-        for table in TABLES:
-            item = changefeeds.get(f"{SOURCE}/{table}")
-            if item is None:
-                return False
+        paths = {item.source_path for item in result.items if item.source_changefeed_name}
+        if paths != {f"{SOURCE}/{name}" for name in (*TABLES, "events")}:
+            return False
+        for path, consumer in replication_consumers(result.items, {f"{SOURCE}/events"}):
             try:
-                topic = self.source_driver.topic_client.describe_topic(
-                    f"{item.source_path}/{item.source_changefeed_name}"
-                )
-                self.destination_driver.scheme_client.describe_path(item.destination_path)
+                topic = self.source_driver.topic_client.describe_topic(path)
             except (ydb.SchemeError, ydb.NotFound):
                 return False
-            if not any(consumer.name == "replicationConsumer" for consumer in topic.consumers):
+            if not any(item.name == consumer for item in topic.consumers):
                 return False
         return True
 
     def wait_for_state(self, expected, check=None):
-        result = ydb_replication_pb2.DescribeReplicationResult()
+        result = None
 
         def reached_state():
-            response = self.replication.DescribeReplication(
-                ydb_replication_pb2.DescribeReplicationRequest(path=REPLICATION),
-                metadata=AUTH + (("x-ydb-database", DESTINATION),),
-                timeout=RPC_TIMEOUT,
-            ).operation
-            assert response.ready and response.status == ydb_status_codes_pb2.StatusIds.SUCCESS, response
-            assert response.result.Unpack(result), response
-            state = result.WhichOneof("state")
-            assert state != "error", result
-            return state == expected and (check is None or check(result))
+            nonlocal result
+            result = describe_replication(self.destination_channel, DESTINATION, REPLICATION)
+            return result.WhichOneof("state") == expected and (check is None or check(result))
 
         assert wait_for(reached_state, timeout_seconds=TIMEOUT), result
+        return result
 
     def wait_for_rows(self, expected):
         def caught_up():
@@ -149,12 +142,12 @@ class TestDataReadOnlyReplication(unittest.TestCase):
 
         assert wait_for(caught_up, timeout_seconds=TIMEOUT), f"Expected {expected!r}, got {rows(self.destination)!r}"
 
-    def freeze_under_load(self, *, first_key, pending_key):
+    def disable_writes_under_load(self, *, first_key, pending_key):
         load_ready = Event()
         stop = Event()
         load_payloads = [f"load-{key}".encode() for key in range(first_key, first_key + MIN_COMMITTED_KEYS)]
 
-        def write_until_frozen():
+        def write_until_disabled():
             written = []
             for first in count(first_key, LOAD_BATCH_SIZE):
                 if stop.is_set():
@@ -163,7 +156,7 @@ class TestDataReadOnlyReplication(unittest.TestCase):
                 try:
                     write_rows(self.source, keys)
                 except ydb.Error as error:
-                    assert FROZEN_WRITES in str(error), error
+                    assert WRITES_DISABLED in str(error), error
                     return written
                 written.extend(keys)
                 if len(written) >= MIN_COMMITTED_KEYS:
@@ -171,14 +164,14 @@ class TestDataReadOnlyReplication(unittest.TestCase):
             raise AssertionError("The source never rejected table writes")
 
         with ThreadPoolExecutor(max_workers=1) as executor:
-            workload = executor.submit(write_until_frozen)
+            workload = executor.submit(write_until_disabled)
             try:
                 assert wait_for(
                     lambda: load_ready.is_set() or workload.done(),
                     timeout_seconds=TIMEOUT,
                     step_seconds=0.01,
                     max_step_seconds=0.05,
-                ), "The workload did not commit enough rows before the freeze"
+                ), "The workload did not commit enough rows before disabling writes"
                 if workload.done():
                     workload.result()
                 # Finish publishing while the source is writable and the table workload is active.
@@ -189,53 +182,73 @@ class TestDataReadOnlyReplication(unittest.TestCase):
                     settings = ydb.BaseRequestSettings().with_timeout(RPC_TIMEOUT)
                     pending.begin(settings=settings)
                     upsert_rows(pending, [pending_key], commit_tx=False)
-                    assert pending.tx_id, f"The transaction with key {pending_key} must be open before the freeze"
-                    assert not workload.done(), "The workload stopped before the freeze request"
+                    assert pending.tx_id, f"The transaction with key {pending_key} must be open before disabling writes"
+                    assert not workload.done(), "The workload stopped before the YAML update"
 
-                    set_data_read_only(self.source_channel, True)
-                    with self.assertRaisesRegex(ydb.Error, FROZEN_WRITES):
+                    set_client_modifications(self.source_channel, SOURCE, enabled=False)
+                    # ydbcp drains transactions that started before the policy was applied.
+                    try:
                         pending.commit(settings=settings)
+                    except ydb.PreconditionFailed as error:
+                        self.assertIn(WRITES_DISABLED, str(error))
+                        pending_committed = False
+                    else:
+                        pending_committed = True
                 written = workload.result(timeout=TIMEOUT)
             finally:
                 stop.set()
 
-        return written
+        return written, pending_committed
 
     def test_switchover_from_backup_under_load(self):
-        first_written = self.freeze_under_load(first_key=4, pending_key=2)
-        confirmed_keys = [0, 1, *first_written]
+        forward = self.wait_for_state("running")
+        written, pending_committed = self.disable_writes_under_load(first_key=3, pending_key=2)
+        confirmed_keys = [0, 1, *([2] if pending_committed else []), *written]
         expected = expected_rows(confirmed_keys)
         assert rows(self.source) == expected
         self.wait_for_rows(expected)
+        wait_for_replication_commits(
+            self.source_driver, replication_consumers(forward.items, {f"{SOURCE}/events"})
+        )
 
-        set_data_read_only(self.source_channel, False)
-        resumed_key = confirmed_keys[-1] + 1
-        write_rows(self.source, [resumed_key])
-        confirmed_keys.append(resumed_key)
-        self.wait_for_rows(expected_rows(confirmed_keys))
+        load_payloads = [f"load-{key}".encode() for key in written[:MIN_COMMITTED_KEYS]]
+        payloads = [b"initial", *load_payloads]
+        with self.destination_driver.topic_client.reader(f"{DESTINATION}/events", consumer="app") as reader:
+            for offset, payload in enumerate(payloads):
+                message = reader.receive_message(timeout=RPC_TIMEOUT)
+                assert (message.partition_id, message.offset, message.data) == (0, offset, payload)
 
-        second_written = self.freeze_under_load(first_key=resumed_key + 1, pending_key=3)
-        confirmed_keys.extend(second_written)
-        expected = expected_rows(confirmed_keys)
-        assert rows(self.source) == expected
-        self.wait_for_rows(expected)
-
-        query(self.destination, f'ALTER ASYNC REPLICATION `{REPLICATION}` SET (STATE="DONE");')
+        query(
+            self.destination,
+            f'ALTER ASYNC REPLICATION `{REPLICATION}` SET (STATE="DONE", FAILOVER_MODE="FORCE");',
+            timeout=TIMEOUT,
+        )
         self.wait_for_state("done")
+        query(self.destination, f"DROP ASYNC REPLICATION `{REPLICATION}` FORCE;", timeout=TIMEOUT)
+        listing = self.destination_driver.scheme_client.list_directory(
+            DESTINATION, settings=ydb.BaseRequestSettings().with_timeout(RPC_TIMEOUT)
+        )
+        self.assertNotIn("replication", {child.name for child in listing.children})
 
         last_key = confirmed_keys[-1] + 1
         write_rows(self.destination, [last_key])
-        assert rows(self.destination) == expected_rows([*confirmed_keys, last_key])
-        assert rows(self.source) == expected
-
-        load_payloads = [
-            f"load-{key}".encode()
-            for written in (first_written, second_written)
-            for key in written[:MIN_COMMITTED_KEYS]
-        ]
         with self.destination_driver.topic_client.writer(f"{DESTINATION}/events", partition_id=0) as writer:
             writer.write_with_ack(b"destination-promoted", timeout=RPC_TIMEOUT)
         with self.destination_driver.topic_client.reader(f"{DESTINATION}/events", consumer="app") as reader:
-            for offset, payload in enumerate([b"initial", *load_payloads, b"destination-promoted"]):
+            for offset, payload in enumerate([*payloads, b"destination-promoted"]):
                 message = reader.receive_message(timeout=RPC_TIMEOUT)
                 assert (message.partition_id, message.offset, message.data) == (0, offset, payload)
+
+        with self.assertRaisesRegex(ydb.PreconditionFailed, WRITES_DISABLED):
+            write_rows(self.source, [last_key])
+        assert rows(self.source) == expected
+        cms = ydb_cms_v1_pb2_grpc.CmsServiceStub(self.source_channel)
+        request = ydb_cms_pb2.RemoveDatabaseRequest(path=SOURCE)
+        request.operation_params.operation_mode = ydb_operation_pb2.OperationParams.ASYNC
+        operation = cms.RemoveDatabase(request, metadata=AUTH, timeout=RPC_TIMEOUT).operation
+        wait_for_cms_operation(self.source_channel, operation)
+        status = cms.GetDatabaseStatus(
+            ydb_cms_pb2.GetDatabaseStatusRequest(path=SOURCE), metadata=AUTH, timeout=RPC_TIMEOUT
+        ).operation
+        assert status.ready and status.status == ydb_status_codes_pb2.StatusIds.NOT_FOUND, status
+        assert rows(self.destination) == expected_rows([*confirmed_keys, last_key])

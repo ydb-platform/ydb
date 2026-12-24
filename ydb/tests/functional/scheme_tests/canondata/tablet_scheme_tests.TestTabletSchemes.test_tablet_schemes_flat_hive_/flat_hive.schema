@@ -211,6 +211,11 @@
                 "ColumnId": 129,
                 "ColumnName": "BackupPileAddedGeneration",
                 "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 130,
+                "ColumnName": "InitialBootPending",
+                "ColumnType": "Bool"
             }
         ],
         "ColumnsDropped": [],
@@ -246,7 +251,8 @@
                     126,
                     127,
                     128,
-                    129
+                    129,
+                    130
                 ],
                 "RoomID": 0,
                 "Codec": 0,

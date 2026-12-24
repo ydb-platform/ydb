@@ -150,7 +150,8 @@ class AutomaticBlameTest(HealthCase):
         result = self.build(c)
         piles = [i for i in result.issue_log if i.type.startswith("PILE_")]
         self.assertEqual(len(piles), 3)
-        self.assertEqual([i.type for i in piles], ["PILE_STATE_STORAGE", "PILE_SCHEME_BOARD", "PILE_BOARD"])
+        expected_types = ["PILE_STATE_STORAGE", "PILE_SCHEME_BOARD", "PILE_BOARD"]
+        self.assertEqual([i.type for i in piles], expected_types)
         for issue in piles:
             self.assertEqual((issue.status, issue.message, issue.location.compute.state_storage.pile.name),
                              (Flag.RED, "There is not enough functional rings", "pile2"))
@@ -166,6 +167,7 @@ class AutomaticBlameTest(HealthCase):
         await inst.heartbeat_once()
         result = self.build(c)
         piles = [i for i in result.issue_log if i.type.startswith("PILE_")]
+        self.assertCountEqual([i.type for i in piles], expected_types)
         self.assertEqual([(i.status, i.message, i.location.compute.state_storage.pile.name) for i in piles],
                          [(Flag.BLUE, "One ring has unavailable replicas", "pile2")] * 3)
         self.assertEqual(result.self_check_result, ydb_monitoring_pb2.SelfCheck.DEGRADED)

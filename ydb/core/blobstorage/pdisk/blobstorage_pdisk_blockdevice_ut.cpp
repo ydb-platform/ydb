@@ -200,6 +200,30 @@ Y_UNIT_TEST_SUITE(TBlockDeviceTest) {
                 "Error in device flags: Spdk cannot be used on top of shmem device");
     }
 
+    Y_UNIT_TEST(RejectedTrimReleasesCompletion) {
+        struct TTrimCompletion : TCompletionWorkerWithCounter {
+            using TCompletionWorkerWithCounter::TCompletionWorkerWithCounter;
+
+            void Exec(TActorSystem*) override {
+                UNIT_FAIL("Rejected trim reported success");
+            }
+        };
+
+        TPDiskMon mon(new ::NMonitoring::TDynamicCounters, 0, nullptr);
+        TActorSystemCreator creator;
+        TAtomic released = 0;
+        TIntrusivePtr<TSectorMap> sectorMap = new TSectorMap(4_MB, NSectorMap::DM_NONE);
+        THolder<IBlockDevice> device(CreateRealBlockDevice("", mon, 0, 0, 4, TDeviceMode::None, 8, 1, sectorMap));
+        device->TrimAsync(4096, 0, new TTrimCompletion(released), {});
+        UNIT_ASSERT_VALUES_EQUAL(AtomicGet(released), 1);
+
+        device->Initialize(std::make_shared<TPDiskCtx>(creator.GetActorSystem()));
+        UNIT_ASSERT(device->IsGood());
+        device->Stop();
+        device->TrimAsync(4096, 0, new TTrimCompletion(released), {});
+        UNIT_ASSERT_VALUES_EQUAL(AtomicGet(released), 2);
+    }
+
     Y_UNIT_TEST(TestDeviceWithSubmitGetThread) {
         const TIntrusivePtr<::NMonitoring::TDynamicCounters> counters = new ::NMonitoring::TDynamicCounters;
         THolder<TPDiskMon> mon(new TPDiskMon(counters, 0, nullptr));

@@ -1247,6 +1247,7 @@ protected:
     void TrimAsync(ui64 size, ui64 offset, TCompletionAction *completionAction, TReqId reqId) override {
         Y_VERIFY_S(completionAction, PCtx->PDiskLogPrefix);
         if (!IsInitialized || QuitCounter.IsBlocked()) {
+            completionAction->Release(PCtx ? PCtx->ActorSystem : nullptr);
             return;
         }
 

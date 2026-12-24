@@ -4238,7 +4238,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
         runtime.GetAppData().FeatureFlags.SetEnableSeparateDiskSpaceQuotas(false);
         runtime.GetAppData().FeatureFlags.SetEnablePeriodicKeyValueStats(true);
         ui64 keyValueReports = 0;
-        auto observer = runtime.AddObserver<TEvKeyValue::TEvPeriodicKeyValueStats>([&](auto&) {
+        const auto keyValueStatsObserver = runtime.AddObserver<TEvKeyValue::TEvPeriodicKeyValueStats>([&](auto&) {
             ++keyValueReports;
         });
 

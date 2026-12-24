@@ -42,6 +42,7 @@ class TWorker : public NActors::TActorWithExceptionHandler<TActorBootstrapped<TW
     }
 
     void Finish(THolder<TResult> result) {
+        result->SentDelete = Step == EStep::Delete && !Request;
         Send(Owner, result.Release());
         PassAway();
     }

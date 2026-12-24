@@ -117,7 +117,7 @@ def _init_stress_utils():
             'args': [
                 "--endpoint", "grpc://{node_host}:2135",
                 "--path", "testshard_{global_run_id}",
-                "--tsserver-port", "0",
+                "--tsserver-port", "31313",
                 "--tsserver-host", "{node_host}"
             ],
             'local_path': 'ydb/tests/stress/testshard_workload/workload_testshard',

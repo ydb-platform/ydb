@@ -14,8 +14,7 @@ if __name__ == '__main__':
     parser.add_argument('--count', default=1, type=lambda x: int(x), help='Number of tablets to create')
     parser.add_argument('--config', default=None, help='Path to custom testshard config file')
     parser.add_argument('--channels', default=None, help='Comma-separated list of storage pool kinds')
-    parser.add_argument('--tsserver-port', default=35000, type=int,
-                        help='Port for TestShard validation server (0 picks a free port with the default config)')
+    parser.add_argument('--tsserver-port', default=35000, type=lambda x: int(x), help='Port for TestShard validation server')
     parser.add_argument('--tsserver-host', default='localhost', help='Host of a TestShard validation server')
     parser.add_argument('--stats-interval', default=10, type=lambda x: int(x), help='Interval in seconds between stats output')
     parser.add_argument('--monitoring-port', default=8765, type=lambda x: int(x), help='YDB monitoring HTTP port for fetching tablet stats')

@@ -2,41 +2,27 @@
 
 #if defined(_linux_)
 
-#include <signal.h>
 #include <stdio.h>
 #include <sys/epoll.h>
-#include <sys/prctl.h>
-#include <unistd.h>
-#include <util/string/cast.h>
 #include <ydb/core/protos/test_shard.pb.h>
 #include "socket_context.h"
 
 int main(int argc, char *argv[]) {
-    TIntrusivePtr<NInterconnect::TStreamSocket> server;
-    if (argc == 4 && TStringBuf(argv[1]) == "--from-workload") {
-        const int fd = FromString<int>(argv[2]);
-        const pid_t parent = FromString<pid_t>(argv[3]);
-        if (prctl(PR_SET_PDEATHSIG, SIGTERM) == -1 || getppid() != parent) {
-            return 1;
-        }
-        server = MakeIntrusive<NInterconnect::TStreamSocket>(fd);
-    } else if (argc == 2) {
-        server = NInterconnect::TStreamSocket::Make(AF_INET6);
-        Y_ABORT_UNLESS(*server != -1, "failed to create server socket");
-        SetSockOpt(*server, SOL_SOCKET, SO_REUSEADDR, 1);
-        if (int res = server->Bind(NInterconnect::TAddress("::", atoi(argv[1])))) {
-            fprintf(stderr, "failed to bind server socket: %s\n", strerror(-res));
-            return 1;
-        }
-        if (int res = server->Listen(10)) {
-            fprintf(stderr, "failed to listen on server socket: %s\n", strerror(-res));
-            return 1;
-        }
-    } else {
-        printf("Usage: %s <port> | --from-workload <listen-fd> <parent-pid>\n", argv[0]);
+    if (argc != 2) {
+        printf("Usage: %s <port>\n", argv[0]);
         return 1;
     }
+
+    auto server = NInterconnect::TStreamSocket::Make(AF_INET6);
+    Y_ABORT_UNLESS(*server != -1, "failed to create server socket");
     SetNonBlock(*server);
+    SetSockOpt(*server, SOL_SOCKET, SO_REUSEADDR, 1);
+    SetSockOpt(*server, SOL_SOCKET, SO_REUSEPORT, 1);
+
+    int res = server->Bind(NInterconnect::TAddress("::", atoi(argv[1])));
+    Y_ABORT_UNLESS(!res, "failed to bind server socket: %s", strerror(-res));
+    res = server->Listen(10);
+    Y_ABORT_UNLESS(!res, "failed to listen on server socket: %s", strerror(-res));
 
     int epfd = epoll_create(1);
     if (epfd == -1) {

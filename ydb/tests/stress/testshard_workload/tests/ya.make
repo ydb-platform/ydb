@@ -12,7 +12,6 @@ SIZE(MEDIUM)
 
 DEPENDS(
     ydb/tests/stress/testshard_workload
-    ydb/tools/tsserver
 )
 
 PEERDIR(

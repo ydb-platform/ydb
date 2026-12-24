@@ -298,11 +298,14 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         const auto survivor = env.Survivor;
         const auto other = env.Other;
         ui32 order = 0;
-        while (env.Initial->GetActorId(order).NodeId() != node) {
-            ++order;
+        for (const auto& disk : env.Initial->GetVDisks()) {
+            if (env.Initial->GetActorId(disk.OrderNumber).NodeId() == node) {
+                order = disk.OrderNumber;
+                break;
+            }
         }
-        const auto service = env.Initial->GetActorId(order);
-        const auto [nodeId, pdisk, slot] = DecomposeVDiskServiceId(service);
+        const auto [nodeId, pdisk, slot] = DecomposeVDiskServiceId(env.Initial->GetActorId(order));
+        UNIT_ASSERT_VALUES_EQUAL(nodeId, node);
         auto restart = [&](const TBlobStorageGroupInfo& info) {
             env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(node), {},
                 NActors::NewEvent<TEv::TEvAskRestartVDisk>(pdisk, info.GetVDiskId(order))), node);
@@ -334,6 +337,12 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                         prior = true;
                     }
                 }
+            }
+            // The other realm could otherwise promote the group past PENDING
+            // while this disk is still surveying GUIDs.
+            if (hold && survey && type == TEv::EvPeerSyncedForGeneration && env.Realms.at(dst) == other
+                    && event->Get<TEvPeerSyncedForGeneration>()->Peer.GroupGeneration == generation) {
+                return false;
             }
             if (dst != node) {
                 return true;

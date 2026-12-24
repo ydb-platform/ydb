@@ -72,6 +72,34 @@ Y_UNIT_TEST_SUITE(Replication)
         LiteralDefaults("GLOBAL");
     }
 
+    Y_UNIT_TEST(ShouldKeepReplicatingDirectoryAfterRejectedTableDrop)
+    {
+        // given
+        MainTestCase testCase;
+        testCase.CreateDirectory(TStringBuilder() << "/" << GetEnv("YDB_DATABASE") << "/" << testCase.SourceTableName);
+        testCase.CreateSourceTable("CREATE TABLE `%s/orders` (Key Uint64 NOT NULL, PRIMARY KEY (Key));");
+        testCase.CreateSourceTable("CREATE TABLE `%s/daily` (Key Uint64 NOT NULL, PRIMARY KEY (Key));");
+        testCase.ExecuteSourceTableQuery("UPSERT INTO `%s/orders` (Key) VALUES (1ul);");
+        testCase.ExecuteSourceTableQuery("UPSERT INTO `%s/daily` (Key) VALUES (1ul), (2ul);");
+        testCase.ExecuteDDL(Sprintf(R"(
+            CREATE ASYNC REPLICATION `%s` FOR `%s` AS `%s`
+            WITH (CONNECTION_STRING = "grpc://%s", CONSISTENCY_LEVEL = "GLOBAL",
+                  COMMIT_INTERVAL = Interval("PT1S"), INITIAL_SCAN = TRUE);
+        )", testCase.ReplicationName.data(), testCase.SourceTableName.data(), testCase.TableName.data(),
+            testCase.ConnectionString.data()));
+        testCase.CheckResult(testCase.TableName + "/orders", {{_C("Key", ui64(1))}});
+        testCase.CheckResult(testCase.TableName + "/daily", {{_C("Key", ui64(1))}, {_C("Key", ui64(2))}});
+
+        // when
+        testCase.ExecuteDDL(Sprintf("DROP TABLE `%s/daily`;", testCase.SourceTableName.data()), true, "GLOBAL replication");
+        testCase.ExecuteSourceTableQuery("UPSERT INTO `%s/orders` (Key) VALUES (2ul);");
+
+        // then
+        testCase.CheckResult(testCase.TableName + "/orders", {{_C("Key", ui64(1))}, {_C("Key", ui64(2))}});
+        testCase.CheckReplicationState(TReplicationDescription::EState::Running);
+        testCase.DropReplication();
+    }
+
     Y_UNIT_TEST(Types)
     {
         MainTestCase testCase;

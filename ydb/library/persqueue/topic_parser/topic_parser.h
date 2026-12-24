@@ -215,6 +215,9 @@ public:
      * topic path relative to database for 1st class */
     const TString& GetClientsideName() const;
 
+    /** Topic path relative to the database. */
+    const TString& GetRelativePath() const;
+
     /** Same as clientside name, but without dc for federation ("account@dir--topic"). */
     const TString& GetShortClientsideName() const;
 
@@ -275,6 +278,7 @@ private:
 
 private:
     TString ClientsideName;
+    TString RelativePath;
     TString ShortClientsideName;
     TString Account;
     TString InternalName;

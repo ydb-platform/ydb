@@ -32,7 +32,7 @@ TString GetSelectSourceIdQueryFromPath(const TString& path, ESourceIdTableGenera
                    "DECLARE $Topic AS Utf8; "
                    "DECLARE $SourceId AS Utf8;\n"
                    "SELECT Partition, CreateTime, AccessTime, SeqNo FROM `"
-                   << NGRpcProxy::V1::TSrcIdMetaInitManager::GetInstant()->GetStorageTablePath()
+                   << path
                    << "` WHERE Hash == $Hash AND Topic == $Topic AND ProducerId == $SourceId;";
         default:
             AFL_ENSURE(false)("generation", static_cast<int>(generation));
@@ -75,7 +75,7 @@ TString GetUpdateSourceIdQueryFromPath(const TString& path, ESourceIdTableGenera
                    "DECLARE $CreateTime AS Uint64; "
                    "DECLARE $AccessTime AS Uint64; "
                    "DECLARE $SeqNo AS Uint64;\n"
-                   "UPSERT INTO `" << NGRpcProxy::V1::TSrcIdMetaInitManager::GetInstant()->GetStorageTablePath()
+                   "UPSERT INTO `" << path
                     << "` (Hash, Topic, ProducerId, CreateTime, AccessTime, Partition, SeqNo) VALUES "
                                               "($Hash, $Topic, $SourceId, $CreateTime, $AccessTime, $Partition, $SeqNo);";
         default:
@@ -83,7 +83,7 @@ TString GetUpdateSourceIdQueryFromPath(const TString& path, ESourceIdTableGenera
     }
 }
 
-TString GetUpdateAccessTimeQueryFromPath(const TString& path, ESourceIdTableGeneration generation) {
+TString GetUpdateAccessTimeQueryFromPath(const TString& path, ESourceIdTableGeneration generation, bool returnPartition) {
     switch (generation) {
         case ESourceIdTableGeneration::SrcIdMeta2:
             return TStringBuilder() << "--!syntax_v1\n"
@@ -95,7 +95,8 @@ TString GetUpdateAccessTimeQueryFromPath(const TString& path, ESourceIdTableGene
                    "DECLARE $AccessTime AS Uint64;\n"
                    "UPDATE `" << path << "` "
                    "SET AccessTime = $AccessTime "
-                   "WHERE Hash = $Hash AND Topic = $Topic AND SourceId = $SourceId AND Partition = $Partition;";
+                   "WHERE Hash = $Hash AND Topic = $Topic AND SourceId = $SourceId AND Partition = $Partition"
+                   << (returnPartition ? " RETURNING Partition;" : ";");
         case ESourceIdTableGeneration::PartitionMapping:
             return TStringBuilder() << "--!syntax_v1\n"
                    "DECLARE $SourceId AS Utf8; "
@@ -104,9 +105,10 @@ TString GetUpdateAccessTimeQueryFromPath(const TString& path, ESourceIdTableGene
                    "DECLARE $Partition AS Uint32; "
                    "DECLARE $CreateTime AS Uint64; "
                    "DECLARE $AccessTime AS Uint64;\n"
-                   "UPDATE `" << NGRpcProxy::V1::TSrcIdMetaInitManager::GetInstant()->GetStorageTablePath() << "` "
+                   "UPDATE `" << path << "` "
                    "SET AccessTime = $AccessTime "
-                   "WHERE Hash = $Hash AND Topic = $Topic AND ProducerId = $SourceId AND Partition = $Partition;";
+                   "WHERE Hash = $Hash AND Topic = $Topic AND ProducerId = $SourceId AND Partition = $Partition"
+                   << (returnPartition ? " RETURNING Partition;" : ";");
         default:
             AFL_ENSURE(false)("generation", static_cast<int>(generation));
     }

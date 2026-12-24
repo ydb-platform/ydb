@@ -16,6 +16,7 @@
 #include <ydb/core/base/blobstorage.h>
 #include <ydb/core/base/defs.h>
 #include <ydb/core/base/row_version.h>
+#include <ydb/core/control/lib/immediate_control_board_wrapper.h>
 #include <ydb/core/protos/counters_replication.pb.h>
 #include <ydb/core/tablet/tablet_counters.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
@@ -126,6 +127,11 @@ private:
 
         void Prepare(const std::pair<ui64, ui64>& key, TSchemaBarrier& barrier, ESchemaBarrierPhase phase, NIceDb::TNiceDb& db);
         void Send(TController& controller, const TActorContext& ctx) const;
+    };
+
+    struct TDoneWait {
+        TMonotonic Deadline;
+        bool Expired = false;
     };
 
     struct TChecksumCleanup {
@@ -358,7 +364,13 @@ private:
     void StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
     void StopSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
     bool HasActiveSchemaBarrier(ui64 replicationId) const;
+    bool HasWorkBeforeAlter(ui64 replicationId) const;
     bool HasPendingAlter(ui64 replicationId) const;
+    bool ShouldPauseTargetsUntilDone(const TReplication& replication) const;
+    void PauseAlteringTargets(NIceDb::TNiceDb& db, const TReplication& replication) const;
+    void UpdateDoneWait(ui64 replicationId, NIceDb::TNiceDb& db, const TActorContext& ctx);
+    bool CanProposeGlobalCommit(const TReplication& replication) const;
+    std::optional<TAssignedWriteTx> FindGlobalWriteTxToCommit(const TReplication& replication) const;
     bool IsReadingWorker(const TWorkerId& id) const;
     void AddReadingSchemaBarrierWorker(TSchemaBarrier& barrier, const TWorkerId& id, NIceDb::TNiceDb& db);
     void EraseSchemaBarrier(NIceDb::TNiceDb& db, const std::pair<ui64, ui64>& key);
@@ -455,6 +467,8 @@ private:
     bool ChecksumTimerScheduled = false;
 
     THashSet<ui64> DeferredAlters;
+    THashMap<ui64, TDoneWait> DoneWaits;
+    TControlWrapper DoneCommitTimeoutSeconds{30, 0, 86400};
     THashSet<TWorkerId> BootQueue;
     THashSet<std::pair<TWorkerId, ui32>> StopQueue;
     THashSet<TWorkerId> RemoveQueue;
@@ -495,6 +509,7 @@ private:
     bool PendingRecheck = false;
     bool ProcessHeartbeatsInFlight = false;
     ui64 CommittingTxId = 0;
+    bool CommitRetryScheduled = false;
     THashMap<ui64, TBackoff> WriteTxIdToCommitBackoff;
     static constexpr TDuration CommitRetryInitialDelay = TDuration::MilliSeconds(100);
     static constexpr TDuration CommitRetryMaxDelay = TDuration::Seconds(10);

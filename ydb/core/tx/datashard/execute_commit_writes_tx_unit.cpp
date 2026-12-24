@@ -40,6 +40,31 @@ public:
         const auto& tableInfo = *DataShard.GetUserTables().at(tableId.GetTableId());
         const ui64 writeTxId = commitTx.GetWriteTxId();
 
+        auto buildUnsuccessfulResult = [&](const TString& reason) {
+            op->SetAbortedFlag();
+            BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::EXEC_ERROR)->AddError(
+                NKikimrTxDataShard::TError::WRONG_SHARD_STATE, reason);
+            return EExecutionStatus::Executed;
+        };
+
+        if (!tableInfo.IsReplicated() && !tableInfo.IsIncrementalRestore()) {
+            return buildUnsuccessfulResult(
+                TStringBuilder()
+                    << "CommitWrites refers to table "
+                    << tableId.GetOwnerId() << ":" << tableId.GetTableId()
+                    << " that is not replicated at shard "
+                    << DataShard.TabletID());
+        }
+
+        if (txc.DB.HasRemovedTx(tableInfo.LocalTid, writeTxId)) {
+            return buildUnsuccessfulResult(
+                TStringBuilder()
+                    << "CommitWrites refers to WriteTxId " << writeTxId
+                    << " that is already removed from table "
+                    << tableId.GetOwnerId() << ":" << tableId.GetTableId()
+                    << " at shard " << DataShard.TabletID());
+        }
+
         const TTableId fullTableId(tableId.GetOwnerId(), tableId.GetTableId());
 
         // FIXME: temporary break all locks, but we want to be smarter about which locks we break
@@ -52,6 +77,12 @@ public:
                 txc.DB.RollbackChanges();
             }
             return EExecutionStatus::Continue;
+        }
+
+        if (DataShard.HasLockChangeRecords(writeTxId)) {
+            NIceDb::TNiceDb db(txc.DB);
+            const ui64 group = op->IsImmediate() ? DataShard.AllocateChangeRecordGroup(db) : 0;
+            DataShard.CommitLockChangeRecords(db, writeTxId, group, mvccVersion, op->ChangeRecords());
         }
 
         BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);

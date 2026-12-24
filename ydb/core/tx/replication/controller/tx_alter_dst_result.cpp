@@ -74,7 +74,7 @@ public:
                 {"rid", rid},
                 {"tid", tid});
 
-            if (!removing && Replication->CheckAlterDone()) {
+            if (!removing && !Self->ShouldPauseTargetsUntilDone(*Replication) && Replication->CheckAlterDone()) {
                 YDB_LOG_NOTICE_CTX(ctx, "Replication altered",
                     {"rid", rid},
                     {"state", Replication->GetDesiredState()});

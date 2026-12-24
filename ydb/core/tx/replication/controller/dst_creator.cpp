@@ -721,8 +721,16 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         return true;
     }
 
+    bool HasOwnMark(const NKikimrSchemeOp::TTableDescription& table) const {
+        const auto& config = table.GetReplicationConfig();
+        return config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == PathId;
+    }
+
     bool IsOwnedByThisReplication(const NKikimrSchemeOp::TTableDescription& table) const {
         const auto& config = table.GetReplicationConfig();
+        if (RequireOwnMark && Kind == TReplication::ETargetKind::Table) {
+            return HasOwnMark(table);
+        }
         // Tables without an owner keep the legacy behavior.
         return !config.HasOwnerPathId() || TPathId::FromProto(config.GetOwnerPathId()) == PathId;
     }
@@ -1018,7 +1026,56 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return Error(NKikimrScheme::StatusPreconditionFailed, "Index table is not owned by this replication");
         }
         DstPathId = ev->Get()->PathId;
+        if (Kind == TReplication::ETargetKind::IndexTable && NeedsIndexParentCheck(desc.GetPathDescription().GetTable())) {
+            return DescribeIndexParent();
+        }
         return Success();
+    }
+
+    bool NeedsIndexParentCheck(const NKikimrSchemeOp::TTableDescription& table) const {
+        return RequireOwnMark && Kind == TReplication::ETargetKind::IndexTable
+            && !table.GetReplicationConfig().HasOwnerPathId();
+    }
+
+    void DescribeIndexParent() {
+        if (!PipeCache) {
+            PipeCache = MakePipePerNodeCacheID(false);
+        }
+        const auto table = TString(ExtractParent(TString(ExtractParent(DstPath))));
+        Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvDescribeScheme(table), SchemeShardId));
+        Become(&TThis::StateDescribeIndexParent);
+    }
+
+    STATEFN(StateDescribeIndexParent) {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix,
+            {"actorState", "StateDescribeIndexParent"});
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvSchemeShard::TEvDescribeSchemeResult, HandleIndexParent);
+            hFunc(TEvents::TEvWakeup, Handle);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void HandleIndexParent(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        const auto& record = ev->Get()->GetRecord();
+        switch (record.GetStatus()) {
+        case NKikimrScheme::StatusSuccess:
+            if (record.GetPathDescription().HasTable() && HasOwnMark(record.GetPathDescription().GetTable())) {
+                return Success();
+            }
+            [[fallthrough]];
+        case NKikimrScheme::StatusPathDoesNotExist:
+        case NKikimrScheme::StatusSchemeError:
+        case NKikimrScheme::StatusAccessDenied:
+        case NKikimrScheme::StatusRedirectDomain:
+        case NKikimrScheme::StatusNameConflict:
+        case NKikimrScheme::StatusInvalidParameter:
+        case NKikimrScheme::StatusPreconditionFailed:
+            return Error(NKikimrScheme::StatusPreconditionFailed, "Index table is not owned by this replication");
+        default:
+            return Retry();
+        }
     }
 
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
@@ -1074,6 +1131,8 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             DescribeSrcPath();
         } else if (state == &TThis::StateDescribeDstPath) {
             DescribeDstPath();
+        } else if (state == &TThis::StateDescribeIndexParent) {
+            DescribeIndexParent();
         } else if (state == &TThis::StateExecuteSchemeTx) {
             if (SwitchoverTx.HasAlterTable()) {
                 // The demote may already have committed: its reply or completion notification can
@@ -1148,6 +1207,7 @@ public:
         , Mode(mode)
         , Consistency(consistency)
         , InitialScan(initialScan)
+        , RequireOwnMark(InitialScan && Consistency == EConsistencyLevel::Global)
         , Switchover(switchover)
         // A switchover destination already exists and holds its data: there is no placeholder to
         // create for it, paused or not.
@@ -1164,7 +1224,7 @@ public:
 
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
-        AssignOwner = AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
+        AssignOwner = RequireOwnMark || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
         switch (Kind) {
         case TReplication::ETargetKind::Table:
         case TReplication::ETargetKind::Topic:
@@ -1205,6 +1265,7 @@ private:
     const EReplicationMode Mode;
     const EConsistencyLevel Consistency;
     const bool InitialScan;
+    const bool RequireOwnMark;
     const bool Switchover;
     const bool CreatePlaceholder;
     const TReplication::EState DesiredState;

@@ -612,11 +612,15 @@ void ApplyChanges(
 TRowVersion CommitWrites(
         TTestActorRuntime& runtime,
         const TVector<TString>& tables,
-        ui64 writeTxId);
+        ui64 writeTxId,
+        TEvTxUserProxy::TEvProposeTransactionStatus::EStatus expected =
+            TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
 TRowVersion CommitWrites(
         Tests::TServer::TPtr server,
         const TVector<TString>& tables,
-        ui64 writeTxId);
+        ui64 writeTxId,
+        TEvTxUserProxy::TEvProposeTransactionStatus::EStatus expected =
+            TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
 
 ui64 AsyncDropTable(
         Tests::TServer::TPtr server,
@@ -644,6 +648,13 @@ ui64 AsyncSplitTable(
         const TString& path,
         ui64 sourceTablet,
         ui32 splitKey);
+
+ui64 AsyncSplitTableAtKeys(
+        Tests::TServer::TPtr server,
+        TActorId sender,
+        const TString& path,
+        ui64 sourceTablet,
+        const TVector<ui32>& splitKeys);
 
 ui64 AsyncMergeTable(
         Tests::TServer::TPtr server,

@@ -988,9 +988,8 @@ TResidentBudget GetResidentBudget(
     if (hasAllocatorRetentionStats) {
         static const float ResidentGrowthLimitPercent =
             NKikimrConfig::TMemoryControllerConfig().GetSoftLimitPercent();
-        constexpr ui64 RetainedRssCreditBytes = 512_MB;
         const ui64 residentBytes = observedRss
-            ? SafeDiff(observedRss, Min(RetainedRssCreditBytes, retainedBytes))
+            ? SafeDiff(observedRss, Min(DefaultTcMallocPageCacheTargetBytes, retainedBytes))
             : allocatorFootprint;
         budget.GrowthHeadroom = getGrowthHeadroom(
             GetPercent(ResidentGrowthLimitPercent, hardLimitBytes), residentBytes);

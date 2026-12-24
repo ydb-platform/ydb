@@ -515,7 +515,7 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
             NArrow::TColumnFilter priorFilter = NArrow::TColumnFilter::BuildAllowFilter();
             priorFilter.Add(false, 1);
             priorFilter.Add(true, ProbeRows - 1);
-            source->MutableStageData().AddFilter(priorFilter);
+            UNIT_ASSERT(source->MutableStageData().AddFilter(priorFilter).IsSuccess());
             auto result = cursor.Execute(*source);
             UNIT_ASSERT(result.IsSuccess());
             UNIT_ASSERT(!result->IsPending());

@@ -20,6 +20,8 @@
 
 #include <ydb/library/protobuf_printer/security_printer.h>
 
+#include <google/protobuf/util/message_differencer.h>
+
 #include <util/generic/algorithm.h>
 #include <util/string/builder.h>
 
@@ -204,6 +206,54 @@ bool IsAsyncReplicationFeed(const TPath& path) {
         && path.Base()->UserAttrs->Attrs.contains(ATTR_ASYNC_REPLICATION);
 }
 
+bool IsCdcConsumerRemoval(const TPath& path, const NKikimrSchemeOp::TPersQueueGroupDescription& alter, TSchemeShard* ss) {
+    if (!alter.HasPathId() || !path.IsResolved()) {
+        return false;
+    }
+
+    const auto parent = path.Parent();
+    if (!parent.IsResolved() || !parent.IsCdcStream()) {
+        return false;
+    }
+
+    const auto* topic = ss->Topics.FindPtr(path.Base()->PathId);
+    if (!topic || alter.GetPartitionPerTablet() != (*topic)->MaxPartsPerTablet) {
+        return false;
+    }
+
+    if (alter.HasTotalGroupCount() || alter.HasBootstrapConfig()) {
+        return false;
+    }
+
+    const bool repartition = alter.RootPartitionBoundariesSize() || alter.SplitSize() || alter.MergeSize();
+    if (repartition || alter.PartitionsToAddSize() || alter.PartitionsToDeleteSize()) {
+        return false;
+    }
+
+    auto expected = (*topic)->GetTabletConfig();
+    if (expected.ConsumersSize() != alter.GetPQTabletConfig().ConsumersSize() + 1) {
+        return false;
+    }
+
+    // Only the stored replication consumer and its quota may disappear during a freeze.
+    const auto* consumer = FindIfPtr(expected.GetConsumers(), [](const auto& item) {
+        return item.GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION;
+    });
+    if (!consumer) {
+        return false;
+    }
+
+    const auto name = consumer->GetName();
+    EraseIf(*expected.MutableConsumers(), [&](const auto& item) { return item.GetName() == name; });
+    EraseIf(*expected.MutablePartitionConfig()->MutableReadQuota(), [&](const auto& item) {
+        return item.GetClientId() == name;
+    });
+
+    // The public ALTER omits the partition key schema. TAlterPQ restores it from the stored config.
+    expected.ClearPartitionKeySchema();
+    return google::protobuf::util::MessageDifferencer::Equals(expected, alter.GetPQTabletConfig());
+}
+
 // The replication controller's own changefeed operations, which it issues over the public API
 // with the replication's credentials. The topic side exempts the same marker when reading and
 // committing, in TReadInitAndAuthActor.
@@ -233,7 +283,7 @@ bool IsAsyncReplicationOperation(const NKikimrSchemeOp::TModifyScheme& tx, TSche
         const auto topic = op.HasPathId()
             ? TPath::Init(ss->MakeLocalId(op.GetPathId()), ss)
             : workingDir.Child(op.GetName());
-        return IsAsyncReplicationFeed(topic.Parent());
+        return IsAsyncReplicationFeed(topic.Parent()) || IsCdcConsumerRemoval(topic, op, ss);
     }
     default:
         return false;

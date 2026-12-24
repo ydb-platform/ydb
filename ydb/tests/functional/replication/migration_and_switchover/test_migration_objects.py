@@ -39,6 +39,8 @@ LOCAL_COPY = "objects/local_copy"
 TRANSFER_OUTPUT = "objects/transfer_output"
 EVENTS = "objects/events"
 OUTPUT = "objects/output"
+COORDINATION_NODE = "objects/coordination"
+SEMAPHORE_DATA = b"coordination data"
 CDC = "audit_feed"
 CONSUMER = "app"
 REPLICATION = f"{DESTINATION}/migration"
@@ -64,7 +66,7 @@ NON_TARGET_OBJECTS = {
     "catalog_view",
     "column_records",  # Restored from the backup, not an async replication target.
     "column_store",  # KIKIMR-28302: ColumnStore definitions are not backed up.
-    "coordination",  # KIKIMR-25711, KIKIMR-27791: backup disabled by default.
+    "coordination",  # Restored from the S3 backup since PR #62737.
     "empty",  # KIKIMR-25712: empty directories are not backed up.
     # KIKIMR-27791: the legacy recursive CLI selection omits these objects.
     "external_records",
@@ -309,13 +311,13 @@ def create_external_objects(pool):
 
 
 def create_coordination_and_volume(driver, channel):
-    node = f"{SOURCE}/objects/coordination"
+    node = f"{SOURCE}/{COORDINATION_NODE}"
     driver.coordination_client.create_node(node)
     with driver.coordination_client.session(node) as session:
         semaphore = session.semaphore("seeded")
         semaphore.acquire(timeout=RPC_TIMEOUT)
-        semaphore.update(b"coordination data", timeout=RPC_TIMEOUT)
-        assert semaphore.describe(timeout=RPC_TIMEOUT).data == b"coordination data"
+        semaphore.update(SEMAPHORE_DATA, timeout=RPC_TIMEOUT)
+        assert semaphore.describe(timeout=RPC_TIMEOUT).data == SEMAPHORE_DATA
 
     volume = f"{SOURCE}/objects/kv"
     stub = ydb_keyvalue_v1_pb2_grpc.KeyValueServiceStub(channel)
@@ -496,6 +498,8 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch):
         assert rows(destination, SERIALS) == serial_rows
         assert rows(destination, LOCAL_COPY) == serial_rows
         assert rows(destination, TRANSFER_OUTPUT) == [(0, "input")]
+        with destination_driver.coordination_client.session(f"{DESTINATION}/{COORDINATION_NODE}") as session:
+            assert session.semaphore("seeded").describe(timeout=RPC_TIMEOUT).data == SEMAPHORE_DATA
         query(destination, f'ALTER ASYNC REPLICATION `{REPLICATION}` SET (STATE = "STANDBY");')
         assert wait_for(lambda: state().WhichOneof("state") == "running", timeout_seconds=TIMEOUT)
         wait_for_rows(destination, SERIALS, serial_rows, replication_state=state)
@@ -537,9 +541,9 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch):
         assert {consumer.name for consumer in cdc_topic.consumers} == {CONSUMER}
 
         destination_objects = child_names(destination_driver, f"{DESTINATION}/objects")
-        # The CLI backs up view/EDS definitions and standalone column tables independently
-        # of async replication. Secrets and external tables are omitted (KIKIMR-28302).
-        restored_objects = {"catalog_view", "object_storage", "column_records"}
+        # S3 backup restores these objects independently of async replication.
+        # Secrets and external tables are omitted (KIKIMR-28302).
+        restored_objects = {"catalog_view", "object_storage", "column_records", "coordination"}
         assert rows(destination, "objects/column_records") == [(10, "column data")]
         assert restored_objects <= destination_objects, restored_objects - destination_objects
         omitted_objects = destination_objects & (NON_TARGET_OBJECTS - restored_objects)

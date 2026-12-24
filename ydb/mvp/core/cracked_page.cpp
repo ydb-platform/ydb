@@ -18,21 +18,20 @@ bool HasExplicitPort(TStringBuf address) {
         return false;
     }
     const size_t lastColon = address.rfind(':');
+    if (firstColon == lastColon) {
+        return true; // hostname:port
+    }
+    // IPv6 colons belong to the hostname; a port follows the closing bracket.
     const size_t closingBracket = address.rfind(']');
-    return firstColon == lastColon || (closingBracket != TStringBuf::npos && closingBracket < lastColon);
+    return closingBracket != TStringBuf::npos && closingBracket < lastColon;
 }
 
 bool MatchesFullWildcard(TStringBuf value, TStringBuf pattern) {
-    if (pattern.find_first_of("*?") == TStringBuf::npos) {
-        return value == pattern;
-    }
-
+    // Treat everything literally except '*' (any sequence) and '?' (one character).
     std::string expression = RE2::QuoteMeta(re2::StringPiece(pattern.data(), pattern.size()));
     SubstGlobal(expression, "\\*", ".*");
     SubstGlobal(expression, "\\?", ".");
-    RE2::Options options;
-    options.set_log_errors(false);
-    const RE2 regex(expression, options);
+    const RE2 regex(expression);
     return RE2::FullMatch(re2::StringPiece(value.data(), value.size()), regex);
 }
 
@@ -109,9 +108,11 @@ bool TCrackedPage::IsHttpSchemeAllowed() const {
 }
 
 bool TCrackedPage::IsRequestedHostAllowed(const std::vector<TString>& allowedProxyHosts) const {
+    // A null byte would truncate the hostname passed to the resolver.
     if (!IsParsed() || Host.find('\0') != TString::npos) {
         return false;
     }
+    // Check the hostname parsed by the same function as in the HTTP resolver.
     TString hostname;
     ui16 port = 0;
     NHttp::CrackAddress(Host, hostname, port);
@@ -123,12 +124,14 @@ bool TCrackedPage::IsRequestedHostAllowed(const std::vector<TString>& allowedPro
         TString allowedHostname;
         ui16 allowedPort = 0;
         NHttp::CrackAddress(pattern, allowedHostname, allowedPort);
-        // Use the same hostname as the resolver; host-only rules allow any port.
-        if (MatchesFullWildcard(hostname, allowedHostname)
-            && (!HasExplicitPort(pattern) || MatchesFullWildcard(Host, pattern)))
-        {
-            return true;
+        if (!MatchesFullWildcard(hostname, allowedHostname)) {
+            continue;
         }
+        // Host-only rules allow any port. Rules with a port must also match it.
+        if (HasExplicitPort(pattern) && !MatchesFullWildcard(Host, pattern)) {
+            continue;
+        }
+        return true;
     }
     return false;
 }

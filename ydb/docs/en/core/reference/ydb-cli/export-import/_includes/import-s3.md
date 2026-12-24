@@ -43,6 +43,8 @@ The S3 import command requires specifying [S3 connection parameters](../auth-s3.
 
 On Linux and macOS, adding `--item src=app,dst=/Root/shop` to the `import s3` command imports the contents of the `app` prefix into `/Root/shop`. The table `app/orders` is created at `/Root/shop/orders`. This table path must be available.
 
+On Linux and macOS, `--item src=/,dst=/Root/shop` selects the entire bucket. Directory metadata stored at the bucket root applies to `/Root/shop`.
+
 On Windows, `--item` selects only the specified object. Selecting a directory imports the directory alone. To restore a directory and its contents from a backup with a schema mapping, use `--source-prefix` with the backup prefix and `--include` with the directory path in the source database.
 
 {% include [import-alternative-syntax-warning.md](./import-alternative-syntax-warning.md) %}

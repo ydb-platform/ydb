@@ -244,6 +244,11 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
         auto s3Client = CreateS3ClientWrapper(settings);
         for (auto item : Items) {
             std::optional<TString> token;
+            // The import RPC uses "/" for the bucket root. S3 lists that
+            // prefix as the empty string and stores metadata.json without a slash.
+            if (item.Source == "/") {
+                item.Source.clear();
+            }
             if (!item.Source.empty() && item.Source.back() != '/') {
                 item.Source += "/";
             }
@@ -282,16 +287,20 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                         auto& marker = objects[TString(key)];
                         marker.Scheme = true;
                         marker.Table = marker.Table || fileName == NDump::NFiles::TableScheme().FileName;
-                    } else if (fileName == "metadata.json" && key) {
+                    } else if (fileName == "metadata.json") {
                         objects[TString(key)].Metadata = true;
                     }
                 }
             } while (token);
 
+            const auto keyPrefix = [](const TString& key) {
+                return key ? key + "/" : TString{};
+            };
             using EMetadata = TS3BackupMetadata::EKind;
             const auto readMetadata = [&](const TString& key, TMarkers& marker) {
                 if (!marker.Contents) {
-                    marker.Contents = std::make_unique<TS3BackupMetadata>(s3Client->ReadBackupMetadata(key + "/metadata.json"));
+                    marker.Contents = std::make_unique<TS3BackupMetadata>(
+                        s3Client->ReadBackupMetadata(keyPrefix(key) + "metadata.json"));
                 }
                 return marker.Contents->Kind;
             };
@@ -303,7 +312,7 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                     // without deleting the former mapping or its root files.
                     auto* header = objects.FindPtr(root);
                     if (!header || !header->Metadata || readMetadata(root, *header) == EMetadata::Export) {
-                        it->second = s3Client->ReadBackupMapping(root ? root + "/" : TString{});
+                        it->second = s3Client->ReadBackupMapping(keyPrefix(root));
                     }
                 }
                 return it->second;
@@ -332,8 +341,9 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 return match;
             };
             const auto hasSelectedChildren = [&](const TString& key, const TString& ignore = {}, bool skipDirect = false) {
-                const TString prefix = key + "/";
-                for (auto child = objects.lower_bound(prefix); child != objects.end() && child->first.StartsWith(prefix); ++child) {
+                const TString prefix = keyPrefix(key);
+                auto child = prefix ? objects.lower_bound(prefix) : objects.upper_bound(key);
+                for (; child != objects.end() && child->first.StartsWith(prefix); ++child) {
                     if (skipDirect && child->first.find('/', prefix.size()) == TString::npos) {
                         continue;
                     }
@@ -391,16 +401,16 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
             // The sorted map puts each prefix before its descendants, so
             // parent and grandparent classifications are already available.
             for (auto& [key, marker] : objects) {
-                // Preserve the legacy <table>/<index>/<implementation> rule.
-                // A physical prefix can contain independent exports one level apart.
+                // A physical prefix can also contain independent exports.
+                // Only a table can own <index>/<implementation> objects.
                 TStringBuf parent(key);
                 const auto name = parent.RNextTok('/');
                 TStringBuf grandparent(parent);
                 grandparent.RNextTok('/');
-                const auto* ancestor = objects.FindPtr(TString(grandparent));
-                const bool underLeaf = ancestor && ancestor->Kind == EObjectKind::Leaf;
-                const auto* owner = objects.FindPtr(TString(parent));
-                const bool nestedDirectory = underLeaf && owner && owner->Kind == EObjectKind::Directory;
+                const auto* ancestor = parent ? objects.FindPtr(TString(grandparent)) : nullptr;
+                const bool underTable = ancestor && ancestor->Table && ancestor->Kind == EObjectKind::Leaf;
+                const auto* owner = key ? objects.FindPtr(TString(parent)) : nullptr;
+                const bool nestedDirectory = underTable && owner && owner->Kind == EObjectKind::Directory;
                 const auto& source = marker.MappedSource ? marker.MappedSource : key;
                 const bool excluded = IsExcluded(key.c_str(), ExclusionPatterns)
                     || (marker.MappedSource && IsExcluded(source.c_str(), ExclusionPatterns));
@@ -409,14 +419,14 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 // Ordinary leaf tables require no additional S3 reads.
                 // An excluded prefix only affects index classification if it
                 // can own a scheme or sits between a leaf and a possible index.
-                const bool belowLeaf = owner && owner->Kind == EObjectKind::Leaf;
+                const bool belowTable = owner && owner->Table && owner->Kind == EObjectKind::Leaf;
                 const bool indexName = marker.Table && NKikimr::NTableIndex::IsPersistentImplTable(name);
                 const bool possibleIndex = indexName && ancestor && ancestor->Table
                     && (ancestor->Kind == EObjectKind::Directory || ancestor->Kind == EObjectKind::Export || nestedDirectory)
                     && (!excluded || hasSelectedChildren(key));
-                const bool classify = (!excluded && (!marker.Scheme || possibleIndex || underLeaf || mappedRoots.contains(key)))
-                    || (marker.Metadata && (marker.Scheme || belowLeaf)
-                        && hasSelectedChildren(key, {}, /* skipDirect */ excluded && !belowLeaf));
+                const bool classify = (!excluded && (!marker.Scheme || possibleIndex || underTable || mappedRoots.contains(key)))
+                    || (marker.Metadata && (marker.Table || belowTable)
+                        && hasSelectedChildren(key, {}, /* skipDirect */ excluded && !belowTable));
                 const bool directory = marker.Kind == EObjectKind::Directory || marker.MappedSource
                     || (marker.Metadata && classify && readMetadata(key, marker) == EMetadata::Directory);
                 if (!directory && marker.Contents && marker.Contents->Kind == EMetadata::Export) {
@@ -425,8 +435,8 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                     marker.Kind = EObjectKind::Export;
                     continue;
                 }
-                if (underLeaf && ancestor->Contents && !excluded) {
-                    const TString suffix = key.substr(grandparent.size() + 1);
+                if (underTable && ancestor->Contents && !excluded) {
+                    const TString suffix = grandparent ? key.substr(grandparent.size() + 1) : key;
                     if (ancestor->Contents->IndexPrefixes.contains(suffix)) {
                         if (directory || matchMapping(key, grandparent) == EMappingMatch::Object) {
                             throw TMisuseException() << "Conflicting index and object metadata at " << key;
@@ -439,7 +449,7 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                     // A directory cannot be a private implementation table.
                     marker.Kind = EObjectKind::Directory;
                 } else if (marker.Scheme) {
-                    if (possibleIndex || (underLeaf && !nestedDirectory)) {
+                    if (possibleIndex || (indexName && underTable && !nestedDirectory)) {
                         const auto match = matchMapping(key, grandparent);
                         if (possibleIndex && match == EMappingMatch::Unknown) {
                             throw TMisuseException() << "Cannot distinguish an index from a table at " << key
@@ -459,7 +469,7 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 const TString destination = key.size() <= item.Source.size()
                     ? NormalizePath(item.Destination)
                     : item.Destination + key.substr(item.Source.size());
-                settings.AppendItem({source, destination});
+                settings.AppendItem({source.empty() ? TString("/") : source, destination});
             }
         }
     } catch (...) {

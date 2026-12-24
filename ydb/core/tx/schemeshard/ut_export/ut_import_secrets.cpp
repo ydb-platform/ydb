@@ -2,6 +2,7 @@
 
 #include <ydb/core/tx/schemeshard/ut_helpers/ut_backup_restore_common.h>
 #include <ydb/core/tx/tx_allocator_client/actor_client.h>
+#include <ydb/public/lib/value/value.h>
 
 using namespace NSecretBackupTests;
 
@@ -337,6 +338,53 @@ Y_UNIT_TEST_SUITE_F(TSchemaSecretsImport, TSecretBackupFixture) {
 
     Y_UNIT_TEST_QUAD(EncryptedBackupRestoresSecretAndPermissions, IsFs, InheritPermissions) {
         CheckRoundTrip(*Backup, /* isFs */ IsFs, /* encrypted */ true, InheritPermissions);
+    }
+
+    Y_UNIT_TEST(ParquetBackupRestoresTableAndSecret) {
+        auto& t = *Backup;
+        auto& flags = t.Runtime.GetAppData().FeatureFlags;
+        flags.SetEnableExportInParquet(true);
+        flags.SetEnableImportInParquet(true);
+
+        TestCreateTable(t.Runtime, ++t.TxId, "/MyRoot", R"(
+            Name: "table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        t.Env->TestWaitNotification(t.Runtime, t.TxId);
+        UpdateRow(t.Runtime, "table", 1, "value");
+        GrantPathAccess(t, "secret", EXPORTER_SID, NACLib::SelectRow);
+        const auto permissions = NKikimr::NDataShard::GenYdbPermissions(
+            DescribePath(t.Runtime, "/MyRoot/secret").GetPathDescription());
+        UNIT_ASSERT(permissions);
+
+        auto exportRequest = t.BuildExportRequest<false>(/* excludeSecrets */ false, /* encrypted */ false, "/MyRoot");
+        exportRequest.mutable_settings()->mutable_parquet();
+        const auto exported = t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {}, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL_C(exported.status(), Ydb::StatusIds::SUCCESS, exported.ShortDebugString());
+        t.Wait();
+        UNIT_ASSERT(t.Files<false>().contains("/backup/secret/table/data_00.parquet"));
+
+        auto importRequest = t.BuildImportRequest<false>(/* excludeSecrets */ false, /* encrypted */ false, "/MyRoot/restored");
+        const auto imported = t.Call(std::move(importRequest), OWNER_SID, /* groups */ {}, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL_C(imported.status(), Ydb::StatusIds::SUCCESS, imported.ShortDebugString());
+        t.WaitImport(Ydb::StatusIds::SUCCESS);
+
+        const auto table = DescribePath(t.Runtime, "/MyRoot/restored/table", true, false, true);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetStatus(), NKikimrScheme::StatusSuccess);
+        const auto& partitions = table.GetPathDescription().GetTablePartitions();
+        UNIT_ASSERT_VALUES_EQUAL(partitions.size(), 1);
+        const auto rowContent = ReadTable(t.Runtime, partitions[0].GetDatashardId(), "table", {"key"}, {"key", "value"});
+        const auto rows = NClient::TValue::Create(rowContent)["Result"]["List"];
+        UNIT_ASSERT_VALUES_EQUAL(rows.Size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[0]["key"]), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(TString(rows[0]["value"]), "value");
+
+        const auto secret = DescribeSecret(t, "/MyRoot/restored/secret");
+        UNIT_ASSERT_VALUES_EQUAL(secret.GetStatus(), NKikimrScheme::StatusSuccess);
+        UNIT_ASSERT_VALUES_EQUAL(secret.GetPathDescription().GetSecretDescription().GetValue(), SECRET_VALUE);
+        CheckImportedSecretPermissions(secret, *permissions, /* inheritPermissions */ false);
     }
 
     Y_UNIT_TEST_TWIN(RestoresSecretOwnerAccordingToTargetPolicy, AlwaysSetSystemOwner) {

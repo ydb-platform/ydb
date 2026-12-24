@@ -334,7 +334,7 @@ public:
 TClientCommandDebug::TClientCommandDebug()
     : TClientCommandTree("debug")
 {
-    AddCommand(std::make_unique<TInterconnect>());
+    AddHiddenCommand(std::make_unique<TInterconnect>());
 }
 
 }

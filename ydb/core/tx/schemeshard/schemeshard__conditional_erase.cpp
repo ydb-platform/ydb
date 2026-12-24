@@ -85,9 +85,6 @@ struct TSchemeShard::TTxRunConditionalErase: public TSchemeShard::TRwTxBase {
     }
 
     void DoExecuteOnTable(TTableInfo::TPtr tableInfo, const TPathId tablePathId, const TActorContext& ctx) {
-        if (Self->IsDatabaseFreezeBlocking(tablePathId)) {
-            return;
-        }
         if (!tableInfo->IsTTLEnabled()) {
             YDB_LOG_DEBUG_CTX(ctx, "TTL deletion is not enabled for table",
                 {"pathId", tablePathId},

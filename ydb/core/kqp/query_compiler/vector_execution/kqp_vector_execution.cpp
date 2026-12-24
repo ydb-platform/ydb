@@ -223,7 +223,19 @@ bool HasSupportedResultStage(const TKqpPhysicalTx& tx, const NKqpProto::TKqpPhyT
 void TryCompileVectorExecution(const NYql::NNodes::TKqpPhysicalTx& tx, NKqpProto::TKqpPhyTx& proto) {
     if (proto.GetType() != NKqpProto::TKqpPhyTx::TYPE_GENERIC || proto.GetHasEffects()
         || (proto.StagesSize() != 2 && proto.StagesSize() != 3)
-        || proto.ResultsSize() != 1 || !proto.GetResults(0).GetIsStream() || proto.GetResults(0).GetCanSkipChannel()
+        || proto.ResultsSize() != 1 || !proto.GetResults(0).GetIsStream() || proto.GetResults(0).GetCanSkipChannel()) {
+        return;
+    }
+    const auto& source = proto.GetStages(0);
+    const auto& stage = proto.GetStages(SearchStageIndex);
+    if (source.InputsSize() || stage.InputsSize() != 1
+        || !stage.GetInputs(0).HasVectorSearch() || stage.GetInputs(0).GetStageIndex() != 0
+        || stage.GetInputs(0).GetOutputIndex() != 0) {
+        return;
+    }
+    const auto& search = stage.GetInputs(0).GetVectorSearch();
+    if (search.GetHasPrefix() || !search.HasScoreColumnName()
+        || search.GetIndexSettings().vector_type() != Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT
         || !HasSupportedResultStage(tx, proto)) {
         return;
     }
@@ -235,18 +247,6 @@ void TryCompileVectorExecution(const NYql::NNodes::TKqpPhysicalTx& tx, NKqpProto
             || !stage.GetSecureParams().empty() || !stage.GetStageControlPlaneActors().empty()) {
             return;
         }
-    }
-    const auto& source = proto.GetStages(0);
-    const auto& stage = proto.GetStages(SearchStageIndex);
-    if (source.InputsSize() || stage.InputsSize() != 1
-        || !stage.GetInputs(0).HasVectorSearch() || stage.GetInputs(0).GetStageIndex() != 0
-        || stage.GetInputs(0).GetOutputIndex() != 0) {
-        return;
-    }
-    const auto& search = stage.GetInputs(0).GetVectorSearch();
-    if (search.GetHasPrefix() || !search.HasScoreColumnName()
-        || search.GetIndexSettings().vector_type() != Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT) {
-        return;
     }
     const auto sourceProgram = tx.Stages().Item(0).Program();
     const auto searchProgram = tx.Stages().Item(SearchStageIndex).Program();

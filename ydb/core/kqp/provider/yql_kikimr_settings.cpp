@@ -187,7 +187,6 @@ TKikimrConfiguration::TKikimrConfiguration() {
     });
     REGISTER_SETTING(*this, HNSWAdaptiveOneProbeEfSearch).Upper(NKikimr::NKMeans::MaxHnswEfSearch);
     REGISTER_SETTING(*this, HNSWFuseTopSort);
-    REGISTER_SETTING(*this, HNSWSpecializedExecution);
     REGISTER_SETTING(*this, HybridSearchFactor);
     REGISTER_SETTING(*this, HybridSearchK);
     REGISTER_SETTING(*this, DisableCheckpoints);

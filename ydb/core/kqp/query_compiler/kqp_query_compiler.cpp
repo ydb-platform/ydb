@@ -1407,7 +1407,7 @@ private:
         for (const auto& secretName : SecretNames) {
             txProto.AddSecretNames(secretName);
         }
-        if (SecretNames.empty() && Config->HNSWSpecializedExecution.Get().GetOrElse(false)) {
+        if (SecretNames.empty()) {
             TryCompileVectorExecution(tx, txProto);
         }
     }

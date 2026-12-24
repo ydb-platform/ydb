@@ -200,20 +200,18 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
                 << " limit=" << memoryLimit);
         };
         auto client = kikimr.GetQueryClient();
-        auto sql = [descending, metricFunction](bool specialized, const TString& projection, const TString& tail,
-                                                bool discard = false) {
-            return TStringBuilder() << "PRAGMA ydb.HNSWSpecializedExecution='" << (specialized ? "true" : "false") << "'; "
-                << "PRAGMA ydb.HNSWFuseTopSort='true'; "
+        auto sql = [descending, metricFunction](const TString& projection, const TString& tail, bool discard = false) {
+            return TStringBuilder() << "PRAGMA ydb.HNSWFuseTopSort='true'; "
                 << "DECLARE $key AS Uint64; DECLARE $limit AS Uint64; "
                 << "$q=(SELECT emb FROM Vectors WHERE id=$key); " << (discard ? "DISCARD SELECT " : "SELECT ") << projection
                 << " FROM Vectors VIEW idx " << tail << " ORDER BY " << metricFunction << "(emb,$q)"
                 << (descending ? " DESC" : " ASC") << " LIMIT $limit;";
         };
-        auto query = [&](bool specialized, ui64 key, ui64 limit, const TString& projection = "UNWRAP(CAST(id AS String)) AS id",
+        auto query = [&](ui64 key, ui64 limit, const TString& projection = "UNWRAP(CAST(id AS String)) AS id",
                          const TString& tail = "", bool stale = true,
                          NYdb::NQuery::EStatsMode statsMode = NYdb::NQuery::EStatsMode::None, ui32 chunkSize = 0,
                          bool discard = false) {
-            Cerr << "Vector execution case: specialized=" << specialized << " key=" << key
+            Cerr << "Vector execution case: statsMode=" << static_cast<int>(statsMode) << " key=" << key
                 << " limit=" << limit << " projection=" << projection << " tail=" << tail << Endl;
             auto params = NYdb::TParamsBuilder().AddParam("$key").Uint64(key).Build()
                 .AddParam("$limit").Uint64(limit).Build().Build();
@@ -221,26 +219,33 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
             if (chunkSize) {
                 executionSettings.OutputChunkMaxSize(chunkSize);
             }
-            auto result = kikimr.RunCall([&] { return client.ExecuteQuery(sql(specialized, projection, tail, discard),
+            auto result = kikimr.RunCall([&] { return client.ExecuteQuery(sql(projection, tail, discard),
                 NYdb::NQuery::TTxControl::BeginTx(stale ? NYdb::NQuery::TTxSettings::StaleRO()
                     : NYdb::NQuery::TTxSettings::SerializableRW()).CommitTx(), params,
                 executionSettings).ExtractValueSync(); });
             return result;
         };
-        UNIT_ASSERT(query(false, 1, 3).IsSuccess());
+        const auto queryDq = [&](ui64 key, ui64 limit, const TString& projection = "UNWRAP(CAST(id AS String)) AS id") {
+            // Full query statistics require DQ execution of the same SQL.
+            const auto before = started->Val();
+            auto result = query(key, limit, projection, "", true, NYdb::NQuery::EStatsMode::Full);
+            UNIT_ASSERT_VALUES_EQUAL(started->Val(), before);
+            return result;
+        };
+        UNIT_ASSERT(queryDq(1, 3).IsSuccess());
         waitForResources(0, true);
         const auto retainedMemory = group->GetCounter("RM/Memory", false)->Val();
         for (ui64 key : TVector<ui64>{1, 2, 99, 0, Max<ui64>()}) {
             for (ui64 limit : {0u, 1u, 3u, 1025u}) {
                 auto allocations = group->GetCounter("Rm/OnStartAllocs", true);
                 const auto genericBefore = allocations->Val();
-                const auto expected = query(false, key, limit);
+                const auto expected = queryDq(key, limit);
                 const auto genericAllocations = allocations->Val() - genericBefore;
                 const auto before = started->Val();
                 const auto nativeBefore = allocations->Val();
                 const auto growthBefore = group->GetCounter("RM/ExtraMemAllocs", true)->Val();
                 const auto memoryBefore = group->GetCounter("RM/Memory", false)->Val();
-                const auto actual = query(true, key, limit);
+                const auto actual = query(key, limit);
                 UNIT_ASSERT_C(expected.IsSuccess(), expected.GetIssues().ToString());
                 UNIT_ASSERT_C(actual.IsSuccess(), actual.GetIssues().ToString());
                 UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(actual.GetResultSet(0)),
@@ -261,21 +266,20 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
         }
         for (const TString projection : {"id"}) {
             const auto before = started->Val();
-            auto actual = query(true, 1, 3, projection);
-            auto expected = query(false, 1, 3, projection);
+            auto actual = query(1, 3, projection);
+            auto expected = queryDq(1, 3, projection);
             UNIT_ASSERT_C(actual.IsSuccess(), actual.GetIssues().ToString());
             UNIT_ASSERT_C(expected.IsSuccess(), expected.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(actual.GetResultSet(0)),
                 NYdb::FormatResultSetYson(expected.GetResultSet(0)));
             UNIT_ASSERT_VALUES_EQUAL(started->Val(), before + 1);
         }
-        // Non-total projections, filters and locking isolation must execute the
-        // original SQL program, even when the pragma is enabled.
+        // Non-total projections, filters and locking isolation still require DQ.
         for (const TString& projection : TVector<TString>{"id,emb", "id,payload", "id+1 AS id",
                 TStringBuilder() << "id, " << metricFunction << "(emb,$q) AS distance"}) {
             const auto before = started->Val();
-            auto actual = query(true, 1, 3, projection);
-            auto expected = query(false, 1, 3, projection);
+            auto actual = query(1, 3, projection);
+            auto expected = queryDq(1, 3, projection);
             UNIT_ASSERT_C(actual.IsSuccess(), actual.GetIssues().ToString());
             UNIT_ASSERT_C(expected.IsSuccess(), expected.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(actual.GetResultSet(0)),
@@ -283,13 +287,13 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
             UNIT_ASSERT_VALUES_EQUAL(started->Val(), before);
         }
         const auto before = started->Val();
-        UNIT_ASSERT(query(true, 1, 3, "UNWRAP(CAST(id AS String)) AS id", "WHERE id>1").IsSuccess());
-        UNIT_ASSERT(query(true, 1, 3, "UNWRAP(CAST(id AS String)) AS id", "", false).IsSuccess());
+        UNIT_ASSERT(query(1, 3, "UNWRAP(CAST(id AS String)) AS id", "WHERE id>1").IsSuccess());
+        UNIT_ASSERT(query(1, 3, "UNWRAP(CAST(id AS String)) AS id", "", false).IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(started->Val(), before);
         UNIT_ASSERT_VALUES_EQUAL(started->Val(), completed->Val());
         UNIT_ASSERT(fallback->Val() > 0);
 
-        const auto discarded = query(true, 1, 3, "id", "", true, NYdb::NQuery::EStatsMode::None, 0, true);
+        const auto discarded = query(1, 3, "id", "", true, NYdb::NQuery::EStatsMode::None, 0, true);
         UNIT_ASSERT_C(discarded.IsSuccess(), discarded.GetIssues().ToString());
         UNIT_ASSERT(discarded.GetResultSets().empty());
         UNIT_ASSERT_VALUES_EQUAL(started->Val(), before);
@@ -297,7 +301,7 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
         {
             // Pass the target directly so the vector transaction is first to request memory.
             const TString text = TStringBuilder()
-                << "PRAGMA ydb.HNSWSpecializedExecution='true'; PRAGMA ydb.HNSWFuseTopSort='true'; "
+                << "PRAGMA ydb.HNSWFuseTopSort='true'; "
                 << "DECLARE $q AS String; DECLARE $limit AS Uint64; "
                 << "SELECT id FROM Vectors VIEW idx ORDER BY " << metricFunction << "(emb,$q)"
                 << (descending ? " DESC" : " ASC") << " LIMIT $limit;";
@@ -370,18 +374,18 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
         }
 
         const auto basicBefore = started->Val();
-        const auto basic = query(true, 1, 3, "UNWRAP(CAST(id AS String)) AS id", "", true, NYdb::NQuery::EStatsMode::Basic);
+        const auto basic = query(1, 3, "UNWRAP(CAST(id AS String)) AS id", "", true, NYdb::NQuery::EStatsMode::Basic);
         UNIT_ASSERT_C(basic.IsSuccess(), basic.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(started->Val(), basicBefore + 1);
         UNIT_ASSERT(basic.GetStats());
-        const auto full = query(true, 1, 3, "UNWRAP(CAST(id AS String)) AS id", "", true, NYdb::NQuery::EStatsMode::Full);
+        const auto full = queryDq(1, 3);
         UNIT_ASSERT_C(full.IsSuccess(), full.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(started->Val(), basicBefore + 1);
         UNIT_ASSERT(full.GetStats());
         UNIT_ASSERT(full.GetStats()->GetPlan());
         UNIT_ASSERT_STRING_CONTAINS(*full.GetStats()->GetPlan(), "VectorExecutionCandidate");
         const auto chunkedBefore = started->Val();
-        const auto chunked = query(true, 1, 3, "UNWRAP(CAST(id AS String)) AS id", "", true,
+        const auto chunked = query(1, 3, "UNWRAP(CAST(id AS String)) AS id", "", true,
             NYdb::NQuery::EStatsMode::None, 1024);
         UNIT_ASSERT_C(chunked.IsSuccess(), chunked.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(started->Val(), chunkedBefore);
@@ -393,11 +397,11 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
                 projection << (i ? ", " : "") << "UNWRAP(CAST(id AS String)) AS id" << i;
             }
             const auto beforeWide = started->Val();
-            const auto wide = query(true, 1, 1024, projection, "", true, NYdb::NQuery::EStatsMode::None, 4_MB);
+            const auto wide = query(1, 1024, projection, "", true, NYdb::NQuery::EStatsMode::None, 4_MB);
             UNIT_ASSERT_C(wide.IsSuccess(), wide.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL(started->Val(), beforeWide + 1);
             const auto beforeDefault = fallback->Val();
-            const auto defaultChunked = query(true, 1, 1024, projection);
+            const auto defaultChunked = query(1, 1024, projection);
             UNIT_ASSERT_C(defaultChunked.IsSuccess(), defaultChunked.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL(fallback->Val(), beforeDefault + 1);
             UNIT_ASSERT_VALUES_EQUAL(started->Val(), beforeWide + 1);
@@ -408,7 +412,7 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
         const TVector<ui64> concurrentKeys{1, 2, 0, Max<ui64>()};
         TVector<TString> expectedConcurrent;
         for (ui64 key : concurrentKeys) {
-            auto result = query(false, key, 1);
+            auto result = queryDq(key, 1);
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             expectedConcurrent.push_back(NYdb::FormatResultSetYson(result.GetResultSet(0)));
         }
@@ -418,7 +422,7 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
             for (ui64 key : concurrentKeys) {
                 auto params = NYdb::TParamsBuilder().AddParam("$key").Uint64(key).Build()
                     .AddParam("$limit").Uint64(1).Build().Build();
-                futures.push_back(client.ExecuteQuery(sql(true, "UNWRAP(CAST(id AS String)) AS id", ""),
+                futures.push_back(client.ExecuteQuery(sql("UNWRAP(CAST(id AS String)) AS id", ""),
                     NYdb::NQuery::TTxControl::BeginTx(NYdb::NQuery::TTxSettings::StaleRO()).CommitTx(), params));
             }
             TVector<NYdb::NQuery::TExecuteQueryResult> results;
@@ -444,7 +448,7 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
             auto pending = kikimr.RunInThreadPool([&] {
                 auto params = NYdb::TParamsBuilder().AddParam("$key").Uint64(1).Build()
                     .AddParam("$limit").Uint64(3).Build().Build();
-                return querySession.ExecuteQuery(sql(true, "UNWRAP(CAST(id AS String)) AS id", ""),
+                return querySession.ExecuteQuery(sql("UNWRAP(CAST(id AS String)) AS id", ""),
                     NYdb::NQuery::TTxControl::BeginTx(NYdb::NQuery::TTxSettings::StaleRO()).CommitTx(), params,
                     NYdb::NQuery::TExecuteQuerySettings().ClientTimeout(TDuration::Minutes(5))).ExtractValueSync();
             });
@@ -476,7 +480,7 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
             });
             auto params = NYdb::TParamsBuilder().AddParam("$key").Uint64(1).Build()
                 .AddParam("$limit").Uint64(3).Build().Build();
-            auto stream = kikimr.RunCall([&] { return client.StreamExecuteQuery(sql(true, "UNWRAP(CAST(id AS String)) AS id", ""),
+            auto stream = kikimr.RunCall([&] { return client.StreamExecuteQuery(sql("UNWRAP(CAST(id AS String)) AS id", ""),
                 NYdb::NQuery::TTxControl::BeginTx(NYdb::NQuery::TTxSettings::StaleRO()).CommitTx(), params,
                 NYdb::NQuery::TExecuteQuerySettings().ClientTimeout(TDuration::Minutes(5))).ExtractValueSync(); });
             UNIT_ASSERT_C(stream.IsSuccess(), stream.GetIssues().ToString());
@@ -488,7 +492,7 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
             waitForResources(retainedMemory, true);
             blocked.Stop().Unblock();
         }
-        UNIT_ASSERT(query(true, 1, 3).IsSuccess());
+        UNIT_ASSERT(query(1, 3).IsSuccess());
         waitForResources(retainedMemory, true);
         UNIT_ASSERT_VALUES_EQUAL(group->GetCounter("IteratorReads/ReadActorCount", false)->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(group->GetCounter("RM/ComputeActors", false)->Val(), 0);
@@ -498,7 +502,7 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
         // rebuild the descriptor from the new schema rather than a stale route.
         scheme("ALTER TABLE Vectors ADD COLUMN extra Uint64;");
         const auto schemaBefore = started->Val();
-        UNIT_ASSERT(query(true, 1, 3).IsSuccess());
+        UNIT_ASSERT(query(1, 3).IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(started->Val(), schemaBefore + 1);
     }
 
@@ -596,9 +600,8 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
         });
 
         auto client = kikimr.GetQueryClient();
-        const auto sql = [&](bool specialized, ui64 limit, bool fuse, bool useIndex = true, bool nullTarget = false) {
+        const auto sql = [&](ui64 limit, bool fuse, bool useIndex = true, bool nullTarget = false) {
             return TStringBuilder()
-                << "PRAGMA ydb.HNSWSpecializedExecution='" << (specialized ? "true" : "false") << "'; "
                 << "PRAGMA ydb.HNSWFuseTopSort='" << (fuse ? "true" : "false") << "'; "
                 << "PRAGMA ydb.KMeansTreeSearchTopSize='8'; "
                 << "DECLARE $q AS " << (nullTarget ? "String?" : "String")
@@ -607,8 +610,8 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
                 << "(emb, $q)" << (descending ? " DESC" : " ASC") << " LIMIT " << limit << ";";
         };
         const std::string target("\x00\x00\x80\x3F\x00\x00\x80\x3E\x01", 9);
-        const auto searchWithTarget = [&](bool specialized, ui64 limit, const std::optional<std::string>& queryTarget,
-                                         bool useIndex = true) {
+        const auto searchWithTarget = [&](ui64 limit, const std::optional<std::string>& queryTarget, bool useIndex = true,
+                                         NYdb::NQuery::EStatsMode statsMode = NYdb::NQuery::EStatsMode::None) {
             NYdb::TParamsBuilder builder;
             if (queryTarget) {
                 builder.AddParam("$q").String(*queryTarget).Build();
@@ -617,17 +620,18 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
             }
             const auto params = builder.Build();
             auto result = kikimr.RunCall([&] {
-                return client.ExecuteQuery(sql(specialized, limit, true, useIndex, !queryTarget),
-                    NYdb::NQuery::TTxControl::BeginTx(NYdb::NQuery::TTxSettings::StaleRO()).CommitTx(), params).ExtractValueSync();
+                return client.ExecuteQuery(sql(limit, true, useIndex, !queryTarget),
+                    NYdb::NQuery::TTxControl::BeginTx(NYdb::NQuery::TTxSettings::StaleRO()).CommitTx(), params,
+                    NYdb::NQuery::TExecuteQuerySettings().StatsMode(statsMode)).ExtractValueSync();
             });
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             return result.GetResultSet(0);
         };
-        const auto search = [&](bool specialized, ui64 limit) { return searchWithTarget(specialized, limit, target); };
+        const auto search = [&](ui64 limit) { return searchWithTarget(limit, target); };
         const bool eligible = actorEnabled && scoreTransportEnabled && !prefixed;
         if (eligible && metric == "distance=euclidean") {
             const auto explain = [&](bool fuse) {
-                const TString text = sql(false, 6, fuse);
+                const TString text = sql(6, fuse);
                 std::shared_ptr<const TPreparedQueryHolder> prepared;
                 const auto compile = runtime->AddObserver<TEvKqp::TEvCompileResponse>([&](auto& ev) {
                     const auto& result = *ev->Get()->CompileResult;
@@ -653,7 +657,9 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
             UNIT_ASSERT_VALUES_EQUAL(fused, 2u);
             UNIT_ASSERT_VALUES_EQUAL(explain(false), fused + 1);
         }
-        const auto expected = search(false, 6);
+        const auto before = started->Val();
+        const auto expected = searchWithTarget(6, target, true, NYdb::NQuery::EStatsMode::Full);
+        UNIT_ASSERT_VALUES_EQUAL(started->Val(), before);
         UNIT_ASSERT_VALUES_EQUAL(expected.RowsCount(), 6u);
         TVector<ui64> ids;
         NYdb::TResultSetParser parser(expected);
@@ -662,45 +668,43 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
         }
         Sort(ids);
         UNIT_ASSERT_VALUES_EQUAL(ids, (TVector<ui64>{1, 2, 3, 4, 5, 6}));
-        const auto before = started->Val();
         const auto readsBefore = scoredReads;
-        UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(search(true, 6)), NYdb::FormatResultSetYson(expected));
+        UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(search(6)), NYdb::FormatResultSetYson(expected));
         UNIT_ASSERT_VALUES_EQUAL(started->Val(), before + eligible);
         UNIT_ASSERT_VALUES_EQUAL(completed->Val(), started->Val());
         UNIT_ASSERT_VALUES_EQUAL(scoredReads > readsBefore, eligible);
         if (eligible) {
             legacyShard = true;
-            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(search(true, 6)), NYdb::FormatResultSetYson(expected));
+            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(search(6)), NYdb::FormatResultSetYson(expected));
             UNIT_ASSERT_VALUES_EQUAL(started->Val(), before + 2);
             UNIT_ASSERT_VALUES_EQUAL(completed->Val(), started->Val());
         }
-        UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(search(true, 1025)), NYdb::FormatResultSetYson(expected));
+        UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(search(1025)), NYdb::FormatResultSetYson(expected));
         UNIT_ASSERT_VALUES_EQUAL(started->Val(), before + 2 * eligible);
         if (eligible && metric == "distance=euclidean") {
             legacyShard = false;
             const auto beforeEdges = started->Val();
-            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(searchWithTarget(true, 6, target, false)),
+            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(searchWithTarget(6, target, false)),
                 NYdb::FormatResultSetYson(expected));
             UNIT_ASSERT_VALUES_EQUAL(started->Val(), beforeEdges);
-            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(searchWithTarget(true, 6, std::nullopt)),
-                NYdb::FormatResultSetYson(searchWithTarget(false, 6, std::nullopt)));
+            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(searchWithTarget(6, std::nullopt)),
+                NYdb::FormatResultSetYson(searchWithTarget(6, std::nullopt, true, NYdb::NQuery::EStatsMode::Full)));
             // A zero target ties IDs 2 and 4 for the smallest distance.
             const std::string zero("\x00\x00\x00\x00\x00\x00\x00\x00\x01", 9);
             // The largest finite Float coordinate overflows the squared distance.
             const std::string largest("\xff\xff\x7f\x7f\x00\x00\x00\x00\x01", 9);
-            for (const bool native : {false, true}) {
-                auto result = searchWithTarget(native, 1, zero);
+            for (const auto statsMode : {NYdb::NQuery::EStatsMode::Full, NYdb::NQuery::EStatsMode::None}) {
+                auto result = searchWithTarget(1, zero, true, statsMode);
                 UNIT_ASSERT_VALUES_EQUAL(result.RowsCount(), 1u);
                 NYdb::TResultSetParser row(result);
                 UNIT_ASSERT(row.TryNextRow());
                 const auto id = row.ColumnParser("id").GetUint64();
                 UNIT_ASSERT(id == 2 || id == 4);
-                UNIT_ASSERT_VALUES_EQUAL(searchWithTarget(native, 6, largest).RowsCount(), 6u);
+                UNIT_ASSERT_VALUES_EQUAL(searchWithTarget(6, largest, true, statsMode).RowsCount(), 6u);
             }
             const auto beforeProjectedReads = scoredReads;
             const auto projected = kikimr.RunCall([&] {
                 return client.ExecuteQuery(R"(
-                    PRAGMA ydb.HNSWSpecializedExecution='true';
                     PRAGMA ydb.HNSWFuseTopSort='true';
                     PRAGMA ydb.KMeansTreeSearchTopSize='8';
                     $q = Knn::ToBinaryStringFloat([1.0f, 0.25f]);

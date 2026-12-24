@@ -156,7 +156,7 @@ protected:
 
     void ScheduleNextTimeoutChunk(TDuration remaining) {
         this->Schedule(Min(TimeoutChunkSize, remaining),
-            new NActors::TEvents::TEvWakeup(EEvWakeupTag::TimeoutTag));
+            NActors::NewEvent<NActors::TEvents::TEvWakeup>(EEvWakeupTag::TimeoutTag));
     }
 
 public:
@@ -190,7 +190,7 @@ public:
                 }
                 if (reportStatsSettings->MaxInterval) {
                     CA_LOG_D("Set periodic stats " << reportStatsSettings->MaxInterval << ", has checkpoints: " << (Checkpoints ? "true" : "false"));
-                    this->Schedule(reportStatsSettings->MaxInterval, new NActors::TEvents::TEvWakeup(EEvWakeupTag::PeriodicStatsTag));
+                    this->Schedule(reportStatsSettings->MaxInterval, NActors::NewEvent<NActors::TEvents::TEvWakeup>(EEvWakeupTag::PeriodicStatsTag));
                 }
             }
 
@@ -879,7 +879,7 @@ protected:
             Checkpoints // After finish graph should continue checkpoints distribution
         )) {
             ResumeEventScheduled = true;
-            this->Send(this->SelfId(), new TEvDqCompute::TEvResumeExecution{source});
+            this->Send(this->SelfId(), NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(source));
         }
     }
 
@@ -1369,7 +1369,7 @@ protected:
 
                     const auto statsInterval = RuntimeSettings.ReportStatsSettings->MaxInterval;
                     CA_LOG_T("Schedule next periodic stats " << statsInterval);
-                    this->Schedule(statsInterval, new NActors::TEvents::TEvWakeup(EEvWakeupTag::PeriodicStatsTag));
+                    this->Schedule(statsInterval, NActors::NewEvent<NActors::TEvents::TEvWakeup>(EEvWakeupTag::PeriodicStatsTag));
                 }
                 break;
             }
@@ -2032,7 +2032,7 @@ protected:
             DefaultMonitoringPage(str, cgi);
         }
 
-        this->Send(ev->Sender, new NActors::NMon::TEvHttpInfoRes(str.Str()));
+        this->Send(ev->Sender, NActors::NewEvent<NActors::NMon::TEvHttpInfoRes>(str.Str()));
     }
 
 protected:
@@ -2351,7 +2351,7 @@ protected:
 
         // Resources must be cleaned up from compute actor handler, so just schedule failure event
         CA_LOG_E("Sink[" << outputIndex << "] fatal error: " << issues.ToOneLineString());
-        this->Send(this->SelfId(), new TEvPrivate::TEvAsyncOutputError(fatalCode, issues));
+        this->Send(this->SelfId(), NActors::NewEvent<typename TEvPrivate::TEvAsyncOutputError>(fatalCode, issues));
         it->second.Failed = true;
     }
 
@@ -2365,7 +2365,7 @@ protected:
         }
 
         CA_LOG_E("OutputTransform[" << outputIndex << "] fatal error: " << issues.ToOneLineString());
-        this->Send(this->SelfId(), new TEvPrivate::TEvAsyncOutputError(fatalCode, issues));
+        this->Send(this->SelfId(), NActors::NewEvent<typename TEvPrivate::TEvAsyncOutputError>(fatalCode, issues));
         it->second.Failed = true;
     }
 
@@ -2416,13 +2416,13 @@ protected:
         }
         if (checkTime && WatermarksTracker.AddScheduledIdlenessCheck(*checkTime)) {
             CA_LOG_T("Schedule next idleness check at " << checkTime);
-            this->Schedule(*checkTime, new TEvPrivate::TEvCheckIdleness(*checkTime));
+            this->Schedule(*checkTime, NActors::NewEvent<typename TEvPrivate::TEvCheckIdleness>(*checkTime));
         }
     }
 
     void ScheduleSourceIdlenessCheck(TInstant checkTime) {
         CA_LOG_T("Schedule next source idleness check at " << checkTime);
-        this->Schedule(checkTime, new TEvPrivate::TEvCheckIdleness(checkTime));
+        this->Schedule(checkTime, NActors::NewEvent<typename TEvPrivate::TEvCheckIdleness>(checkTime));
     }
 
     bool AllAsyncOutputsFinished() const {

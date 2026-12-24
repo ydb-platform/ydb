@@ -734,12 +734,23 @@ Y_UNIT_TEST_SUITE(DstCreator) {
     using TReplicationConfig = NKikimrReplication::TReplicationConfig;
 
     TActorId StartBloomCreator(TEnv<>& env, const TActorId& proxy, TReplicationConfig::EBootstrapMode mode) {
-        return env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root"), proxy,
-            "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
-            "/Root/Source", "/Root/Dst", EReplicationMode::ReadOnly, EConsistencyLevel::Row,
-            mode == TReplicationConfig::BOOTSTRAP_MODE_SCAN, TReplication::EState::Ready,
-            mode == TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER));
+        return env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root"),
+            .Proxy = proxy,
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Source",
+            .DstPath = "/Root/Dst",
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Row,
+            .InitialScan = mode == TReplicationConfig::BOOTSTRAP_MODE_SCAN,
+            .DesiredState = TReplication::EState::Ready,
+            .Switchover = mode == TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER,
+        }));
     }
 
     TEvPrivate::TEvCreateDstResult::TPtr RunBloomCreator(TEnv<>& env, TReplicationConfig::EBootstrapMode mode) {

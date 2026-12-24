@@ -5090,6 +5090,53 @@ Y_UNIT_TEST(HasRetentionExpiredMessages) {
     UNIT_ASSERT(utils.Storage.begin() == utils.Storage.end());
 }
 
+Y_UNIT_TEST(GetMessageCountInQueueWithLockedHeadAndUnreadTail) {
+    constexpr size_t maxMessages = 64;
+    constexpr ui64 lockedOffset = 50;
+    constexpr ui64 unreadTail = 20;
+
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    TStorage storage(timeProvider, TStorage::TStorageSettings{
+        .MinMessages = 1,
+        .MaxMessages = maxMessages,
+        .KeepMessageOrder = false,
+    });
+    const TInstant now = timeProvider->Now();
+
+    ui64 nextOffset = 0;
+    auto addMessage = [&] {
+        UNIT_ASSERT(storage.AddMessage(nextOffset, false, 0, now));
+        ++nextOffset;
+    };
+
+    while (nextOffset <= lockedOffset) {
+        addMessage();
+    }
+    for (ui64 offset = 0; offset < lockedOffset; ++offset) {
+        UNIT_ASSERT(storage.Commit(offset) == EOperationResult::Success);
+    }
+
+    TStorage::TPosition position;
+    auto locked = storage.Next(now + TDuration::Hours(1), position);
+    UNIT_ASSERT(locked);
+    UNIT_ASSERT_VALUES_EQUAL(locked->Offset, lockedOffset);
+
+    const ui64 targetLastOffset = lockedOffset + maxMessages * 3;
+    while (storage.GetLastOffset() < targetLastOffset) {
+        addMessage();
+        UNIT_ASSERT(storage.Commit(nextOffset - 1) == EOperationResult::Success);
+    }
+
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetFirstUncommittedOffset(), lockedOffset);
+    UNIT_ASSERT_C(storage.GetMetrics().CommittedMessageCount < storage.GetLastOffset() - lockedOffset, "committed messages must leave inflight while the locked head remains");
+
+    const ui64 partitionEndOffset = storage.GetLastOffset() + unreadTail;
+    const auto& metrics = storage.GetMetrics();
+    const ui64 uncommitted = metrics.InflightMessageCount - metrics.CommittedMessageCount;
+    UNIT_ASSERT_VALUES_EQUAL(uncommitted, 1);
+    UNIT_ASSERT_VALUES_EQUAL(GetMessageCountInQueue(storage, partitionEndOffset), uncommitted + unreadTail);
+}
+
 }
 
 } // namespace NKikimr::NPQ::NMLP

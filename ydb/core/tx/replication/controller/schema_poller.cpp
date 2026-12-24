@@ -247,6 +247,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             if (identity) {
                 Result->SourceRootIdentities[req->SrcPath] = identity;
             }
+            if (!ScanChecksStarted && Request.SourceRootIdentities.contains(req->SrcPath)) {
+                StartScanChecks();
+            }
             switch (result.GetEntry().Type) {
             case NYdb::NScheme::ESchemeEntryType::SubDomain:
                 if (req->SrcPath != CanonizePath(Request.SourceDatabase)) {
@@ -584,7 +587,6 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return FailMismatch(TStringBuilder() << "Source database identity changed: "
                 << IdentityChange(Request.SourceDatabaseIdentity, identity));
         }
-        StartScanChecks();
         // A new identity is stored only after a walk that checked the stored roots.
         const bool newIdentity = identity && !Request.SourceDatabaseIdentity;
         const bool throttled = !Request.VersionWalkAllowed && Request.KnownVersion;
@@ -597,7 +599,12 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 {"knownVersion", *Request.KnownVersion});
             Result->Version = Request.KnownVersion;
             Checking = WalkSkipped = true;
+            StartScanChecks();
             return MaybeDone();
+        }
+        // A stored scope root alone fences the source: its scans wait for its describe.
+        if (identity || !AnyOf(Roots, [&](const auto& root) { return Request.SourceRootIdentities.contains(root.first); })) {
+            StartScanChecks();
         }
         StartWalk();
     }

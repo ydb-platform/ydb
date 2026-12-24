@@ -2459,6 +2459,43 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         }
     }
 
+    // With only a scope root stored, a scan answered before that root's describe confirms nothing.
+    Y_UNIT_TEST(ScanChecksStartAfterScopeRootIdentityCheck) {
+        auto changefeed = [](Ydb::Table::ChangefeedDescription::State state) {
+            auto desc = TableProto(false);
+            auto& cf = *desc.add_changefeeds();
+            cf.set_name("cf");
+            cf.set_state(state);
+            return desc;
+        };
+        for (const bool foreign : {true, false}) {
+            TFixture f;
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->Versions["/Root"] = 42;
+            f.State->CreatedAt["/Root"] = {0, 1};
+            f.State->CreatedAt["/Root/app"] = {100, 7};
+            if (foreign) {
+                f.State->Tables["/Root/app/t"] = changefeed(Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN);
+                f.State->TablesBefore["/Root/app/t"] = {"/Root/app", changefeed(Ydb::Table::ChangefeedDescription::STATE_ENABLED)};
+            } else {
+                f.State->Tables["/Root/app/t"] = changefeed(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
+            }
+            auto request = f.Request();
+            request.KnownVersion = 42;
+            request.WalkDue = true;
+            request.MaxInflight = 1;
+            request.SourceRootIdentities = {{"/Root/app", "100:7"}};
+            request.ScanChecks.push_back({1, "/Root/app/t", "cf"});
+            auto result = f.Run(std::move(request));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT(result->Walked);
+            UNIT_ASSERT(!result->SourceDatabaseIdentity);
+            UNIT_ASSERT_VALUES_EQUAL(result->ScanDone, foreign ? TVector<ui64>() : TVector<ui64>({1}));
+            UNIT_ASSERT_VALUES_EQUAL(result->LastScanCheck, 1);
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t"), 1);
+        }
+    }
+
     // A capped round checks the scans after the last one checked and wraps; confirmed targets leave the request.
     Y_UNIT_TEST(ScanChecksRotateUnderTheCap) {
         TFixture f;

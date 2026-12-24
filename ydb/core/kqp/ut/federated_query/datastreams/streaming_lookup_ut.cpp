@@ -7,6 +7,7 @@
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/events/stream.h>
 #include <ydb/core/kqp/ut/federated_query/common/common.h>
+#include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
 #include <ydb/library/yql/providers/s3/actors/yql_s3_actors_factory_impl.h>
 #include <ydb/services/metadata/abstract/events.h>
 
@@ -193,6 +194,65 @@ Y_UNIT_TEST_SUITE(KqpLocalStreamLookup) {
         UNIT_ASSERT_VALUES_EQUAL(test.Output, (std::vector<std::string>{"a:one", "a:two", "b:three"}));
         UNIT_ASSERT_VALUES_EQUAL(source->GetCounter("Reqs", true)->Val(), 2);
         UNIT_ASSERT_VALUES_EQUAL(inFlight->Val(), 0);
+        test.Exec("DROP STREAMING QUERY Enrich");
+    }
+
+    Y_UNIT_TEST_F(BlockedLookupRecovery, TStreamingTestFixture) {
+        const auto input = MakeExternalName("lookupInput");
+        const auto output = MakeExternalName("lookupOutput");
+        CreateScopedTopic(input);
+        CreateScopedTopic(output);
+        TLocalLookup test(*this, input, output);
+
+        WriteTopicMessage(input, "b");
+        test.WaitOutput("b:three");
+        test.WaitCheckpoints();
+
+        auto inFlight = test.SourceCounters()->FindCounter("InFlight");
+        UNIT_ASSERT(inFlight);
+        {
+            // Leave the local RPC unanswered until its execution is cancelled.
+            bool blocked = false;
+            auto block = test.Runtime.AddObserver<TEvKqp::TEvQueryRequest>([&](auto& ev) {
+                if (TLocalLookup::IsLookup(*ev->Get())) {
+                    blocked = true;
+                    ev.Reset();
+                }
+            });
+            WriteTopicMessage(input, "a");
+            test.Runtime.WaitFor("blocked local lookup", [&] { return blocked; }, TDuration::Seconds(60));
+
+            bool injected = false;
+            auto barrier = test.Runtime.AddObserver<NYql::NDq::TEvDqCompute::TEvInjectCheckpoint>([&](auto&) {
+                injected = true;
+            });
+            test.Runtime.WaitFor("checkpoint during lookup", [&] { return injected; }, TDuration::Seconds(60));
+            UNIT_ASSERT_VALUES_EQUAL(inFlight->Val(), 1);
+            test.Exec("ALTER STREAMING QUERY Enrich SET (RUN = FALSE)");
+            test.Runtime.WaitFor("lookup cancellation", [&] { return inFlight->Val() == 0; }, TDuration::Seconds(60));
+        }
+        test.Drain();
+        for (const auto& row : test.Output) {
+            UNIT_ASSERT_VALUES_EQUAL(row, "b:three");
+        }
+
+        bool restored = false;
+        auto restore = test.Runtime.AddObserver<NYql::NDq::TEvDqCompute::TEvRestoreFromCheckpoint>([&](auto&) {
+            restored = true;
+        });
+        test.Exec("ALTER STREAMING QUERY Enrich SET (RUN = TRUE)");
+        test.WaitOutput("a:one");
+        test.WaitOutput("a:two");
+        UNIT_ASSERT(restored);
+
+        WriteTopicMessage(input, "c");
+        test.WaitOutput("c:four");
+        test.WaitCheckpoints();
+        test.Drain();
+        // Topic delivery may replay valid rows across the restart.
+        SortUnique(test.Output);
+        UNIT_ASSERT_VALUES_EQUAL(test.Output, (std::vector<std::string>{"a:one", "a:two", "b:three", "c:four"}));
+        UNIT_ASSERT_VALUES_EQUAL(test.SourceCounters()->GetCounter("InFlight")->Val(), 0);
         test.Exec("DROP STREAMING QUERY Enrich");
     }
 }

@@ -18,58 +18,11 @@
 namespace NKikimr::NArrow::NSSA {
 namespace {
 
-<<<<<<< HEAD
     std::shared_ptr<arrow::Array> MakeUInt8Array(const std::vector<std::optional<ui8>>& values) {
         arrow::UInt8Builder builder;
         for (const auto& value : values) {
             if (value) {
                 UNIT_ASSERT(builder.Append(*value).ok());
-=======
-class TTestGetJsonPath: public TGetJsonPath {
-public:
-    using TGetJsonPath::ExtractArray;
-
-    std::shared_ptr<NAccessor::IChunkedArray> ExtractArray(
-        const std::shared_ptr<NAccessor::IChunkedArray>& input, const std::string_view path) const {
-        return TGetJsonPath::ExtractArray(input, NAccessor::NSubColumns::ParseJsonPathAsSubcolumn(path).DetachResult());
-    }
-};
-
-NAccessor::NSubColumns::TSettings BuildSettings(const double dictionaryFraction, const ui32 columnsLimit) {
-    NAccessor::NSubColumns::TSettings settings(
-        4, columnsLimit, 0, 0, NAccessor::NSubColumns::TDataAdapterContainer::GetDefault(), dictionaryFraction);
-    settings.SetEnableNativeColumns(true);
-    return settings;
-}
-
-std::shared_ptr<NAccessor::TSubColumnsArray> BuildSubColumns(
-    const std::vector<TString>& jsons, const NAccessor::NSubColumns::TSettings& settings) {
-    NAccessor::TTrivialArray::TPlainBuilder<arrow::BinaryType> builder;
-    ui32 index = 0;
-    for (const TString& json : jsons) {
-        if (json != "null") {
-            const auto value = NBinaryJson::SerializeToBinaryJson(json);
-            const auto* binaryJson = std::get_if<NBinaryJson::TBinaryJson>(&value);
-            UNIT_ASSERT(binaryJson);
-            builder.AddRecord(index, std::string_view(binaryJson->data(), binaryJson->size()));
-        }
-        ++index;
-    }
-    auto sourceJson = builder.Finish(index);
-    return NAccessor::TSubColumnsArray::Make(sourceJson, settings, sourceJson->GetDataType()).DetachResult();
-}
-
-TString ExtractJsonValue(const std::shared_ptr<NAccessor::TSubColumnsArray>& input, const std::string_view path) {
-    auto result = TTestGetJsonPath().ExtractArray(input, path);
-    UNIT_ASSERT_VALUES_EQUAL(result->GetRecordsCount(), input->GetRecordsCount());
-    TString values;
-    result->VisitValues([&](const std::shared_ptr<arrow::Array>& chunk) {
-        UNIT_ASSERT(chunk->type_id() == arrow::Type::STRING);
-        const auto* strings = static_cast<const arrow::StringArray*>(chunk.get());
-        for (i64 index = 0; index < strings->length(); ++index) {
-            if (strings->IsNull(index)) {
-                values.append("<null>");
->>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
             } else {
                 UNIT_ASSERT(builder.AppendNull().ok());
             }
@@ -85,7 +38,6 @@ TString ExtractJsonValue(const std::shared_ptr<NAccessor::TSubColumnsArray>& inp
         TExecutionNodeContext NodeContext;
         const ui32 OutputId;
 
-<<<<<<< HEAD
     public:
         TStreamLogicTest(const ui32 recordsCount, const std::initializer_list<ui32> inputIds, const ui32 outputId,
                             const NKikimr::NKernels::EOperation operation)
@@ -94,115 +46,6 @@ TString ExtractJsonValue(const std::shared_ptr<NAccessor::TSubColumnsArray>& inp
             , OutputId(outputId)
         {
         }
-=======
-    void AddArray(const ui32 inputId, const std::shared_ptr<arrow::Array>& array) {
-        AddAccessor(inputId, std::make_shared<NAccessor::TTrivialArray>(array));
-    }
-
-    void AddScalar(const ui32 inputId, const std::shared_ptr<arrow::Scalar>& scalar) {
-        Context.MutableResources().AddConstantVerified(inputId, scalar);
-    }
-
-    void AddInput(const ui32 inputId, const std::shared_ptr<arrow::Array>& array) {
-        AddArray(inputId, array);
-    }
-
-    void AddInput(const ui32 inputId, const std::shared_ptr<arrow::Scalar>& scalar) {
-        AddScalar(inputId, scalar);
-    }
-
-    bool ProcessInput(const ui32 inputId) {
-        const auto result = Processor.OnInputReady(inputId, Context, NodeContext);
-        UNIT_ASSERT(result.IsSuccess());
-        return *result;
-    }
-
-    const std::shared_ptr<NAccessor::IChunkedArray>& GetOutputAccessor() const {
-        return Context.GetResources().GetAccessorVerified(OutputId);
-    }
-
-    const std::shared_ptr<NAccessor::IChunkedArray>& GetInputAccessor(const ui32 inputId) const {
-        return Context.GetResources().GetAccessorVerified(inputId);
-    }
-
-    void AssertResult(const std::vector<std::optional<ui8>>& expected) const {
-        const auto actual = arrow::Concatenate(Context.GetResources().GetAccessorVerified(OutputId)->GetChunkedArray()->chunks()).ValueOrDie();
-        UNIT_ASSERT(actual->Equals(*NKikimr::NKernels::UInt8VecToArray(expected)));
-    }
-};
-
-void AssertFilteredRows(const std::shared_ptr<NAccessor::IChunkedArray>& predicate, const std::vector<std::optional<ui8>>& expected) {
-    TFailDataSource dataSource;
-    auto resources = std::make_unique<NAccessor::TAccessorsCollection>(predicate->GetRecordsCount());
-    resources->AddVerified(1, predicate, false);
-    TProcessorContext context(dataSource, std::move(resources), std::nullopt, false);
-    UNIT_ASSERT(TFilterProcessor(TColumnChainInfo(1)).Execute(context, TExecutionNodeContext()).IsSuccess());
-
-    std::vector<std::optional<ui8>> rows;
-    for (ui8 i = 0; i < predicate->GetRecordsCount(); ++i) {
-        rows.emplace_back(i);
-    }
-    auto filtered = context.GetResources().GetFilter().Apply(
-        std::make_shared<NAccessor::TTrivialArray>(NKikimr::NKernels::UInt8VecToArray(rows)));
-    UNIT_ASSERT(arrow::Concatenate(filtered->GetChunkedArray()->chunks()).ValueOrDie()->Equals(*NKikimr::NKernels::UInt8VecToArray(expected)));
-}
-
-void AssertAndResult(const std::shared_ptr<NAccessor::IChunkedArray>& predicate,
-                     const std::vector<std::optional<ui8>>& expected) {
-    TShortCircuitLogicTest test(predicate->GetRecordsCount(), {1, 2}, 3, NKikimr::NKernels::EOperation::And);
-    test.AddAccessor(1, predicate);
-    std::vector<std::optional<ui8>> allTrue(predicate->GetRecordsCount(), 1);
-    test.AddArray(2, NKikimr::NKernels::UInt8VecToArray(allTrue));
-    UNIT_ASSERT(!test.ProcessInput(1));
-    UNIT_ASSERT(!test.ProcessInput(2));
-    test.AssertResult(expected);
-}
-
-template <class TInput>
-void AssertNullConstantWithInput(const NKikimr::NKernels::EOperation operation, const std::shared_ptr<TInput>& input,
-                                 const std::vector<std::optional<ui8>>& expected, const bool nullFirst) {
-    TShortCircuitLogicTest test(expected.size(), {1, 2}, 3, operation);
-    test.AddScalar(1, arrow::MakeNullScalar(arrow::uint8()));
-    test.AddInput(2, input);
-    UNIT_ASSERT(!test.ProcessInput(nullFirst ? 1 : 2));
-    UNIT_ASSERT(!test.ProcessInput(nullFirst ? 2 : 1));
-    test.AssertResult(expected);
-}
-}
-
-Y_UNIT_TEST_SUITE(JsonValue) {
-    Y_UNIT_TEST(UsesNativeStringBuffers) {
-        auto input = BuildSubColumns({ R"({"s":"x"})", R"({"s":"yy"})", R"({"s":"zzz"})" }, BuildSettings(0, 1024));
-        auto accessor = input->GetPathAccessor(
-            NAccessor::NSubColumns::ParseJsonPathAsSubcolumn("$.s").DetachResult(), input->GetRecordsCount()).DetachResult();
-        const auto& source = accessor->GetChunkedArrayAccessor();
-        UNIT_ASSERT(source->GetType() == NAccessor::IChunkedArray::EType::Array);
-
-        auto result = TTestGetJsonPath().ExtractArray(input, "$.s");
-        UNIT_ASSERT(source->GetDataType()->id() == arrow::Type::STRING);
-        UNIT_ASSERT_VALUES_EQUAL(result.get(), source.get());
-    }
-
-    Y_UNIT_TEST(HandlesNestedAndAbsentPaths) {
-        auto input = BuildSubColumns({ R"({"object":{"s":"x"}})", "null", R"({"object":{"s":"yy"}})" }, BuildSettings(0, 1024));
-        UNIT_ASSERT_VALUES_EQUAL(ExtractJsonValue(input, "$.object.s"), "x;<null>;yy;");
-        UNIT_ASSERT_VALUES_EQUAL(ExtractJsonValue(input, "$.absent"), "<null>;<null>;<null>;");
-    }
-
-    Y_UNIT_TEST(UsesNativeStringDictionary) {
-        std::vector<TString> dictionaryDocs;
-        for (ui32 index = 0; index < 40; ++index) {
-            dictionaryDocs.emplace_back(TStringBuilder() << R"({"s":")" << (index % 2 ? "x" : "yy") << R"("})");
-        }
-        auto dictionaryInput = BuildSubColumns(dictionaryDocs, BuildSettings(1, 1024));
-        auto accessor = dictionaryInput->GetPathAccessor(
-            NAccessor::NSubColumns::ParseJsonPathAsSubcolumn("$.s").DetachResult(), dictionaryInput->GetRecordsCount()).DetachResult();
-        const auto& source = accessor->GetChunkedArrayAccessor();
-        UNIT_ASSERT(source->GetType() == NAccessor::IChunkedArray::EType::Dictionary);
-        UNIT_ASSERT(source->GetDataType()->id() == arrow::Type::STRING);
-        // Extract array provides the same instance as directly calling GetPathAccessor
-        UNIT_ASSERT_VALUES_EQUAL(TTestGetJsonPath().ExtractArray(dictionaryInput, "$.s").get(), source.get());
->>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
 
         void AddAccessor(const ui32 inputId, const std::shared_ptr<NAccessor::IChunkedArray>& accessor) {
             Context.MutableResources().AddVerified(inputId, accessor, false);

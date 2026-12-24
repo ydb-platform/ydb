@@ -447,16 +447,11 @@ std::optional<TResourceAddress> TGraph::GetOriginalAddress(TGraphNode* condNode)
         TString path;
         if (constProc->GetScalarConstant()->type->id() == arrow::utf8()->id() ||
             constProc->GetScalarConstant()->type->id() == arrow::binary()->id()) {
-<<<<<<< HEAD
-            path = NAccessor::NSubColumns::ToSubcolumnName(constProc->GetScalarConstant()->ToString());
-=======
-            const auto path = constProc->GetScalarConstant()->ToString();
-            if (!NAccessor::NSubColumns::IsValidSubcolumnPath(path)) {
+            const auto jsonPath = constProc->GetScalarConstant()->ToString();
+            if (!NAccessor::NSubColumns::IsValidSubcolumnPath(jsonPath)) {
                 return std::nullopt;
             }
-            return TResourceAddress(nodeData->GetProcessor()->GetOutput()[0].GetColumnId(),
-                NAccessor::NSubColumns::TCanonicalSubColumnName::Parse(path));
->>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
+            path = NAccessor::NSubColumns::ToSubcolumnName(jsonPath);
         } else {
             return std::nullopt;
         }

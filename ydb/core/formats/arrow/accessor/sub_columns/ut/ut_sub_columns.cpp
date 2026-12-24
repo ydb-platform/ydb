@@ -315,7 +315,6 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
 
     Y_UNIT_TEST(JsonRestorer) {
         NKikimr::NArrow::NAccessor::TJsonRestorer restorer;
-<<<<<<< HEAD
         restorer.SetValueByPath("a", "b");
         restorer.SetValueByPath(R"("b"."c")", "d");
         restorer.SetValueByPath("p.q", "r");
@@ -324,21 +323,6 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         restorer.SetValueByPath(R"(".".k)", "l");
         restorer.SetValueByPath(R"("\"")", "o");
         restorer.SetValueByPath(R"("\'")", "p");
-=======
-        const auto setValue = [&](const TStringBuf path, const NJson::TJsonValue& value) {
-            auto parsedResult = NSubColumns::ParseJsonPathAsSubcolumn(NSubColumns::ToJsonPath(path.empty() ? "\"\"" : path));
-            UNIT_ASSERT_C(parsedResult.IsSuccess(), parsedResult.GetErrorMessage());
-            restorer.SetValueByPath(parsedResult.DetachResult().Items, value);
-        };
-        setValue("a", "b");
-        setValue(R"("b"."c")", "d");
-        setValue("p.q", "r");
-        setValue(R"("d'".e)", "f");
-        setValue(R"("g.h.".i)", "j");
-        setValue(R"(".".k)", "l");
-        setValue(R"("\"")", "o");
-        setValue(R"("\'")", "p");
->>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
 
         NJson::TJsonValue expected;
         expected["a"] = "b";
@@ -363,11 +347,7 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         UNIT_ASSERT(invalidResult.GetErrorMessage().Contains("Unsupported path"));
     }
 
-<<<<<<< HEAD
     Y_UNIT_TEST(SplitJsonPath) {
-=======
-    Y_UNIT_TEST(ParseJsonPathAsSubcolumn) {
->>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
         TString path = R"($.a."b".'c'.'d"'."'"."\"".""."."[0,2].b[0].c[3][4].d[2 to 5].e[last])";
         TVector<TString> expectedItems = {"a", "b", "c", "d\"", "'", "\"", "", ".", "[0,2]", "b", "[0]", "c", "[3]", "[4]", "d", "[2 to 5]", "e", "[last]"};
         using enum NYql::NJsonPath::EJsonPathItemType;
@@ -375,11 +355,7 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
             MemberAccess, ArrayAccess, MemberAccess, ArrayAccess, ArrayAccess, MemberAccess, ArrayAccess, MemberAccess, ArrayAccess};
         TVector<NKikimr::NArrow::NAccessor::NSubColumns::TJsonPathBuf::size_type> expectedStartPositions = {1, 3, 7, 11, 16, 20, 25, 28, 32, 37, 39, 42, 44, 47, 50, 52, 60, 62};
 
-<<<<<<< HEAD
         auto result = NKikimr::NArrow::NAccessor::NSubColumns::SplitJsonPath(path, NSubColumns::TJsonPathSplitSettings{.FillTypes = true, .FillStartPositions = true});
-=======
-        auto result = NKikimr::NArrow::NAccessor::NSubColumns::ParseJsonPathAsSubcolumn(path);
->>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
         UNIT_ASSERT_C(result.IsSuccess(), result.GetErrorMessage());
         const auto [pathItems, pathTypes, startPositions] = result.DetachResult();
 
@@ -460,69 +436,11 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
             std::make_shared<arrow::BinaryScalar>(std::make_shared<arrow::Buffer>((const ui8*)binaryJson.data(), binaryJson.size()), arrow::binary())));
     }
 
-<<<<<<< HEAD
     void CheckValueByPath(const NKikimr::NArrow::NAccessor::NSubColumns::TJsonPathAccessorTrie& jsonPathAccessorTrie, TStringBuf path, std::optional<TStringBuf> expected) {
         auto jsonPathAccessorResult = jsonPathAccessorTrie.GetAccessor(path);
         UNIT_ASSERT_C(jsonPathAccessorResult.IsSuccess(), TString(path) + " error: " + jsonPathAccessorResult.GetErrorMessage());
         auto jsonPathAccessor = jsonPathAccessorResult.DetachResult();
         UNIT_ASSERT(jsonPathAccessor->IsValid());
-=======
-
-
-    Y_UNIT_TEST(JsonPathResolutionMatchesExactPath) {
-        auto stats = BuildStats({ { R"("a"."b")", NSubColumns::EValueType::String } });
-
-        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, "$.a.b"), (TResolvedPath{0, NSubColumns::EValueType::String, ""}));
-    }
-
-    Y_UNIT_TEST(JsonPathResolutionReturnsNoMatch) {
-        auto stats = BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson } });
-
-        CheckPathHasNoMatch(stats, "$.b");
-    }
-
-    Y_UNIT_TEST(JsonPathResolutionMatchesQuotedMember) {
-        auto stats = BuildStats({ { R"("a.b")", NSubColumns::EValueType::String } });
-
-        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, "$.\"a.b\".c"), (TResolvedPath{0, NSubColumns::EValueType::String, "strict $.c"}));
-    }
-
-    Y_UNIT_TEST(JsonPathResolutionRetainsArraySuffix) {
-        auto stats = BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson } });
-
-        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, "$.a[0].b"), (TResolvedPath{0, NSubColumns::EValueType::BinaryJson, "strict $[0].b"}));
-    }
-
-    Y_UNIT_TEST(JsonPathResolutionMatchesAncestorBeforeUnstoredDescendant) {
-        auto stats = BuildStats({ { R"("d")", NSubColumns::EValueType::BinaryJson }, { R"("d"."e"."f")", NSubColumns::EValueType::BinaryJson } });
-
-        // A descendant stored path does not prevent selecting the longest stored ancestor.
-        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, "$.d.e"), (TResolvedPath{0, NSubColumns::EValueType::BinaryJson, "strict $.e"}));
-    }
-
-    Y_UNIT_TEST(JsonPathResolutionRejectsInvalidPaths) {
-        auto stats = NSubColumns::TDictStats::BuildEmpty();
-
-        for (const auto& path : { "$.a.b.[2]", "$.b.", "$.c[]" }) {
-            UNIT_ASSERT(stats.ResolvePath(path).IsFail());
-        }
-    }
-
-    void CheckMostSpecificStoredPath(const std::initializer_list<std::pair<TStringBuf, TStringBuf>>& columns, const TStringBuf otherName,
-        const TStringBuf otherValue, const TStringBuf path, const TStringBuf expected) {
-        auto array = BuildArrayWithStoredPaths(columns, otherName, otherValue);
-        auto accessorResult = array->GetPathAccessor(NSubColumns::ParseJsonPathAsSubcolumn(path).DetachResult(), 1);
-        UNIT_ASSERT_C(accessorResult.IsSuccess(), accessorResult.GetErrorMessage());
-        accessorResult.DetachResult()->VisitValues([expected](const std::optional<TStringBuf>& value) {
-            UNIT_ASSERT_VALUES_EQUAL(value, expected);
-        });
-    }
-
-    void CheckValueByPath(const std::shared_ptr<IChunkedArray>& accessor, TStringBuf path, std::optional<TStringBuf> expected) {
-        static const auto stats = BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson } });
-        auto pathInfo = ResolvePathVerified(stats, path);
-        NSubColumns::TJsonPathAccessor jsonPathAccessor(accessor, std::move(pathInfo.RemainingPath), pathInfo.ValueType);
->>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
 
         int callsCount = 0;
         jsonPathAccessor->VisitValues([&](const std::optional<TStringBuf>& value) {
@@ -707,80 +625,11 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
             NKikimr::NArrow::NAccessor::TJsonRestorer restorer;
             NJson::TJsonValue expected;
 
-<<<<<<< HEAD
             restorer.SetValueByPath(NSubColumns::ToSubcolumnName(NSubColumns::QuoteJsonItem(str)), 1);
-=======
-            const auto path = NSubColumns::ToSubcolumnName(NSubColumns::QuoteJsonItem(str));
-            auto parsedResult = NSubColumns::ParseJsonPathAsSubcolumn(NSubColumns::ToJsonPath(path));
-            UNIT_ASSERT_C(parsedResult.IsSuccess(), parsedResult.GetErrorMessage());
-            restorer.SetValueByPath(parsedResult.DetachResult().Items, 1);
->>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
             expected[str] = 1;
             UNIT_ASSERT_VALUES_EQUAL(expected, restorer.GetResult());
         }
     }
-<<<<<<< HEAD
-=======
-
-    Y_UNIT_TEST(PartialJsonPathAccessorResolvesToAddedColumn) {
-        auto header = NSubColumns::TSubColumnsHeader(
-            BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson }, { R"("a"."b")", NSubColumns::EValueType::BinaryJson } }),
-            NSubColumns::TDictStats::BuildEmpty(), NKikimrArrowAccessorProto::TSubColumnsAccessor(), 0);
-        TSubColumnsPartialArray partial(std::move(header), 1, arrow::binary(), NSubColumns::TSettings());
-        partial.AddColumn(partial.GetHeader().GetColumnStats().GetExactKeyIndexVerified(R"("a")"), CreateTrivialArrayAccessor(R"({"b":{"c":"value"}})"));
-
-        auto parsedPath = NSubColumns::ParseJsonPathAsSubcolumn("$.a.b.c");
-        UNIT_ASSERT_C(parsedPath.IsSuccess(), parsedPath.GetErrorMessage());
-        auto accessorResult = partial.GetPathAccessor(parsedPath.GetResult(), 1);
-        UNIT_ASSERT_C(accessorResult.IsSuccess(), accessorResult.GetErrorMessage());
-        accessorResult.DetachResult()->VisitValues([](const std::optional<TStringBuf>& value) {
-            UNIT_ASSERT_VALUES_EQUAL(value, "value");
-        });
-    }
-
-    Y_UNIT_TEST(PartialArrayNeedsFetchForMoreSpecificOthersPath) {
-        auto header = NSubColumns::TSubColumnsHeader(
-            BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson }, { R"("a"."b"."c")", NSubColumns::EValueType::BinaryJson } }),
-            BuildStats({ { R"("a"."b")", NSubColumns::EValueType::BinaryJson } }), NKikimrArrowAccessorProto::TSubColumnsAccessor(), 0);
-        TSubColumnsPartialArray partial(std::move(header), 1, arrow::binary(), NSubColumns::TSettings());
-        partial.AddColumn(partial.GetHeader().GetColumnStats().GetExactKeyIndexVerified(R"("a")"), CreateTrivialArrayAccessor(R"({"b":"columns"})"));
-
-        UNIT_ASSERT(!partial.HasSubColumnData(R"("a"."b")"));
-    }
-
-    Y_UNIT_TEST(JsonPathAccessorReturnsNullForMissingPath) {
-        auto array = BuildArrayWithStoredPaths({ { R"("a")", R"("columns")" } }, R"("b")", R"("others")");
-        auto accessorResult = array->GetPathAccessor(NSubColumns::ParseJsonPathAsSubcolumn("$.missing").DetachResult(), 1);
-        UNIT_ASSERT_C(accessorResult.IsSuccess(), accessorResult.GetErrorMessage());
-        accessorResult.DetachResult()->VisitValues([](const std::optional<TStringBuf>& value) {
-            UNIT_ASSERT(!value);
-        });
-
-        auto header = NSubColumns::TSubColumnsHeader(
-            BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson } }), NSubColumns::TDictStats::BuildEmpty(),
-            NKikimrArrowAccessorProto::TSubColumnsAccessor(), 0);
-        TSubColumnsPartialArray partial(std::move(header), 1, arrow::binary(), NSubColumns::TSettings());
-        auto parsedPath = NSubColumns::ParseJsonPathAsSubcolumn("$.missing");
-        UNIT_ASSERT_C(parsedPath.IsSuccess(), parsedPath.GetErrorMessage());
-        accessorResult = partial.GetPathAccessor(parsedPath.GetResult(), 1);
-        UNIT_ASSERT_C(accessorResult.IsSuccess(), accessorResult.GetErrorMessage());
-        accessorResult.DetachResult()->VisitValues([](const std::optional<TStringBuf>& value) {
-            UNIT_ASSERT(!value);
-        });
-    }
-
-    Y_UNIT_TEST(JsonPathAccessorPreferBestMatchOthers) {
-        // Others have an exact match while separated only a prefix
-        CheckMostSpecificStoredPath({ { R"("a")", R"({"b":"columns"})" }, { R"("a"."b"."c")", R"("descendant")" } }, R"("a"."b")",
-            R"("others")", "$.a.b", "others");
-    }
-
-    // Others have an exact match while separated only a prefix
-    Y_UNIT_TEST(JsonPathAccessorPreferBestMatchSeparated) {
-        CheckMostSpecificStoredPath({ { R"("a"."b")", R"("columns")" } }, R"("a")", R"({"c":"others"})", "$.a.b", "columns");
-    }
-
->>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
 };
 
 Y_UNIT_TEST_SUITE(SubColumnsDictStats) {

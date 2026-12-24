@@ -30,6 +30,7 @@ PEERDIR(
     yt/yql/providers/yt/provider
     yt/yql/providers/yt/gateway/file
     yt/yql/providers/yt/codec/codegen
+    yt/yql/providers/yt/codec/format
     yt/yql/providers/yt/comp_nodes/llvm16
     yt/yql/providers/yt/lib/ut_common
     yql/essentials/ast

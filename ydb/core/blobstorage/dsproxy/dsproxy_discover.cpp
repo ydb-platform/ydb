@@ -303,8 +303,8 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
     }
 
     void ReplyAndDie(NKikimrProto::EReplyStatus status) override {
-        std::unique_ptr<TEvBlobStorage::TEvDiscoverResult> result(new TEvBlobStorage::TEvDiscoverResult(status, MinGeneration,
-                    BlockedGen));
+        auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscoverResult>(status, MinGeneration,
+                    BlockedGen);
         result->ErrorReason = ErrorReason;
         DSP_LOG_LOG_S(PriorityForStatusOutbound(status), "BSD01", "Result# " << result->Print(false));
         SendResult(result);
@@ -589,8 +589,8 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
                     // (?) do via proxy?
                     IsIterativeDone = true;
                     if (ReadBody) {
-                        std::unique_ptr<TEvBlobStorage::TEvGet> getRequest(new TEvBlobStorage::TEvGet(
-                                logoBlobId, 0, 0, Deadline, NKikimrBlobStorage::EGetHandleClass::Discover));
+                        auto getRequest = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(
+                                logoBlobId, 0, 0, Deadline, NKikimrBlobStorage::EGetHandleClass::Discover);
                         getRequest->MustRestoreFirst = true;
                         getRequest->IsVerboseNoDataEnabled = true;
                         getRequest->IsInternal = true;
@@ -604,14 +604,13 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
                         Become(&TBlobStorageGroupDiscoverRequest::StateWait);
                         return true;
                     } else if (IsGetBlockDone) {
-                        std::unique_ptr<TEvBlobStorage::TEvDiscoverResult> result(
-                            new TEvBlobStorage::TEvDiscoverResult(logoBlobId, MinGeneration, TString(), BlockedGen));
+                        auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscoverResult>(logoBlobId, MinGeneration, TString(), BlockedGen);
                         DSP_LOG_LOG_S(PriorityForStatusOutbound(result->Status), "BSD11", "Die. Result# "
                                 << result->Print(false));
                         SendResult(result);
                         return false;
                     } else {
-                        PendingResult.reset(new TEvBlobStorage::TEvDiscoverResult(
+                        PendingResult.reset(NActors::NewEvent<TEvBlobStorage::TEvDiscoverResult>(
                                     logoBlobId, MinGeneration, TString(), BlockedGen));
                         DSP_LOG_DEBUG_S("BSD12", "Pending result is set, Result# " << PendingResult->ToString());
                         Become(&TBlobStorageGroupDiscoverRequest::StateWait);
@@ -671,7 +670,7 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
                 }
                 IsGetDataDone = true;
                 IsIterativeDone = true;
-                PendingResult.reset(new TEvBlobStorage::TEvDiscoverResult(NKikimrProto::NODATA, MinGeneration,
+                PendingResult.reset(NActors::NewEvent<TEvBlobStorage::TEvDiscoverResult>(NKikimrProto::NODATA, MinGeneration,
                             BlockedGen));
                 DSP_LOG_DEBUG_S("BSD14", "isAllRead, setting pending result, response# " << PendingResult->ToString());
                 return true;
@@ -740,15 +739,14 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
                 case NKikimrProto::OK:
                     IsGetDataDone = true;
                     if (IsGetBlockDone) {
-                        std::unique_ptr<TEvBlobStorage::TEvDiscoverResult> result(
-                            new TEvBlobStorage::TEvDiscoverResult(
-                                response.Id, MinGeneration, response.Buffer.ConvertToString(), BlockedGen));
+                        auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscoverResult>(
+                                response.Id, MinGeneration, response.Buffer.ConvertToString(), BlockedGen);
                         DSP_LOG_DEBUG_S("BSD16", "Handle TEvGetResult status# OK Die. TEvDiscoverResult# "
                             << result->Print(false));
                         SendResult(result);
                         return;
                     }
-                    PendingResult.reset(new TEvBlobStorage::TEvDiscoverResult(response.Id, MinGeneration,
+                    PendingResult.reset(NActors::NewEvent<TEvBlobStorage::TEvDiscoverResult>(response.Id, MinGeneration,
                                 response.Buffer.ConvertToString(), BlockedGen));
                     DSP_LOG_DEBUG_S("BSD17", "Handle TEvGetResult status# OK"
                         << " Setting pending result# " << PendingResult->ToString());
@@ -800,7 +798,7 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
                         ReplyAndDie(NKikimrProto::ERROR);
                         return;
                     }
-                    PendingResult.reset(new TEvBlobStorage::TEvDiscoverResult(NKikimrProto::ERROR, MinGeneration,
+                    PendingResult.reset(NActors::NewEvent<TEvBlobStorage::TEvDiscoverResult>(NKikimrProto::ERROR, MinGeneration,
                                 BlockedGen));
                     DSP_LOG_ERROR_S("BSD20", "Handle TEvGetResult status# " << NKikimrProto::EReplyStatus_Name(status)
                         << " for tablet# " << TabletId << " response status# NODATA, set PendingResult to ERROR!");
@@ -843,7 +841,7 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartDiscover;
-        auto ev = std::make_unique<TEvBlobStorage::TEvDiscover>(TabletId, MinGeneration, ReadBody, DiscoverBlockedGeneration,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscover>(TabletId, MinGeneration, ReadBody, DiscoverBlockedGeneration,
             Deadline, ForceBlockedGeneration, FromLeader);
         ev->RestartCounter = counter;
         return ev;

@@ -62,7 +62,7 @@ namespace {
             if (TActivationContext::Now() >= Deadline) {
                 return HandleTimeout();
             }
-            auto recover = std::make_unique<TEvRecoverBlob>();
+            auto recover = NActors::MakeEventUnique<TEvRecoverBlob>();
             recover->Deadline = Deadline;
             recover->IgnoreConnectionQuorum = true;
             recover->Items.emplace_back(BlobId.FullID(),
@@ -90,7 +90,7 @@ namespace {
         }
 
         void PassAway() override {
-            Send(NotifyId, new TEvents::TEvGone);
+            Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
             TActorBootstrapped::PassAway();
         }
 
@@ -131,7 +131,7 @@ namespace {
             if (TActivationContext::Now() >= Deadline) {
                 return HandleTimeout();
             }
-            Schedule(Deadline, new TEvents::TEvWakeup);
+            Schedule(Deadline, NActors::NewEvent<TEvents::TEvWakeup>());
             Recover();
         }
 

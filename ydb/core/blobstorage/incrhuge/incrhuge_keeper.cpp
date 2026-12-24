@@ -31,7 +31,7 @@ namespace NKikimr {
             // send yard init message
             TVDiskID myVDiskId(TGroupId::FromValue(~0), ~0, 'H', 'I', 'K');
             // TODO(ydynnikov): revise SlotSizeInUnits=0 in TEvYardInit
-            ctx.Send(State.Settings.PDiskActorId, new NPDisk::TEvYardInit(State.Settings.InitOwnerRound, myVDiskId,
+            ctx.Send(State.Settings.PDiskActorId, NActors::NewEvent<NPDisk::TEvYardInit>(State.Settings.InitOwnerRound, myVDiskId,
                     State.Settings.PDiskGuid, ctx.SelfID));
             Become(&TKeeper::StateFunc);
         }

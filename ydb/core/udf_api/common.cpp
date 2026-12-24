@@ -9,6 +9,7 @@
 #include <ydb/public/lib/udf/manifest/manifest.h>
 #include <ydb/services/metadata/request/request_actor_cb.h>
 #include <ydb/services/udf_store/metadata_subscription/storage_paths.h>
+#include <ydb/services/udf_store/native_host_config.h>
 #include <ydb/services/udf_store/wasm/manifest.h>
 
 #include <google/protobuf/timestamp.pb.h>
@@ -191,7 +192,11 @@ Ydb::StatusIds::StatusCode ValidateUpload(const Ydb::Udf::UploadModuleParams& pa
             return Ydb::StatusIds::PRECONDITION_FAILED;
         }
         if (manifest.Type == NYdb::NUdfManifest::EModuleType::Module) {
-            NUdfStore::NWasm::ParseManifest(params.manifest_json());
+            const auto module = NUdfStore::NWasm::ParseManifest(params.manifest_json());
+            if (!module.RequiredNativeModules.empty() && !NUdfStore::AreWasmNativeHostImportsEnabled(AppData()->UdfStoreConfig)) {
+                error = "WASM native host imports are disabled on this cluster";
+                return Ydb::StatusIds::PRECONDITION_FAILED;
+            }
         }
         if (!Ydb::Udf::WriteMode_IsValid(params.write_mode())) {
             error = "Unknown write_mode";

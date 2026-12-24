@@ -42,7 +42,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         };
         auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         request->Record.MutableConvertToBridge();
-        env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(1), edge, request.release()), 1);
+        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), edge, request.release()), 1);
         WaitUntil(env, [&] { return bool(result); }, "capability refusal", TDuration::Seconds(1), 30);
         UNIT_ASSERT(!gathers.empty());
         const auto& response = result->Get<NStorage::TEvNodeConfigInvokeOnRootResult>()->Record;
@@ -292,7 +292,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         };
         const auto edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvRange(id.TabletID(), id, id, false, TInstant::Max()));
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvRange>(id.TabletID(), id, id, false, TInstant::Max()));
         });
         WaitUntil(env, [&] { return bool(held); }, "range body GET", TDuration::MilliSeconds(10), 100);
         const auto converted = ConvertToBridge(env);
@@ -314,7 +314,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
 
         // A client can set IsInternal on its own GET and still owns a logical operation.
         env.Runtime->WrapInActorContext(edge, [&] {
-            auto get = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead);
+            auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead);
             get->IsInternal = true;
             SendToBSProxy(edge, groupId, get.release());
         });
@@ -334,12 +334,12 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         const TString data = "buffered put";
         const TLogoBlobID id(100502, 1, 1, 0, data.size(), 0);
         env.Runtime->WrapInActorContext(edge, [&] {
-            auto put = std::make_unique<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
+            auto put = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
             put->ExecutionRelay = relay;
             SendToBSProxy(edge, groupId, put.release());
         });
         // Poison is already queued when the proxy handles the PUT and schedules its batch flush.
-        env.Runtime->Send(new IEventHandle(TEvents::TSystem::Poison, 0, proxy, {}, nullptr, 0), 1);
+        env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, proxy, {}, nullptr, 0), 1);
         const auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false,
             env.Runtime->GetClock() + TDuration::Seconds(5));
         UNIT_ASSERT_C(res, "physical proxy stopped without answering the buffered PUT");
@@ -387,7 +387,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         const TString data = "data of put restarted after conversion";
         const TLogoBlobID id(tabletId, 1, 1, 0, data.size(), 0);
         env.Runtime->WrapInActorContext(edge, [&] {
-            auto put = std::make_unique<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
+            auto put = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
             put->ExecutionRelay = relay;
             SendToBSProxy(edge, groupId, put.release());
         });
@@ -410,7 +410,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         UNIT_ASSERT(putRes->Get()->ExecutionRelay == relay);
 
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead));
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead));
         });
         auto getRes = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false);
         UNIT_ASSERT_VALUES_EQUAL_C(getRes->Get()->Status, NKikimrProto::OK, getRes->Get()->ToString());
@@ -467,7 +467,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         UNIT_ASSERT(env.Runtime->WrapInActorContext(edge, [&](IActor*) {
             for (const ui32 peer : nodes) {
                 if (peer != partitionedNodeId) {
-                    TActivationContext::Send(new IEventHandle(TEvInterconnect::EvDisconnect, 0,
+                    TActivationContext::Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0,
                         TActivationContext::InterconnectProxy(peer), {}, nullptr, 0));
                 }
             }
@@ -489,8 +489,8 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
             }
         }
         // the node's own configuration is checked, as distconf queries are answered by the root
-        env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(partitionedNodeId), edge,
-            new TEvNodeWardenQueryStorageConfig(true)), partitionedNodeId);
+        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(partitionedNodeId), edge,
+            NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true)), partitionedNodeId);
         const auto deadline = env.Runtime->GetClock() + TDuration::Minutes(1);
         for (;;) {
             const auto local = env.WaitForEdgeActorEvent<TEvNodeWardenStorageConfig>(edge, false, deadline);
@@ -500,7 +500,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
                 break;
             }
         }
-        env.Runtime->Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0,
+        env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0,
             MakeBlobStorageNodeWardenID(partitionedNodeId), edge, nullptr, 0), partitionedNodeId);
         checker.Write(groupId, partitionedNodeId);
         checker.CheckAll(partitionedNodeId);
@@ -534,7 +534,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         const TActorId edge = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
         const TString data = "data written through not prepared node";
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(TLogoBlobID(100501, 1, 1, 0, data.size(), 0), data,
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(TLogoBlobID(100501, 1, 1, 0, data.size(), 0), data,
                 TInstant::Max()));
         });
         auto putRes = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
@@ -655,7 +655,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         const TActorId edge = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
         const TInstant sent = env.Runtime->GetClock();
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, *groupId, new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(),
+            SendToBSProxy(edge, *groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
                 NKikimrBlobStorage::FastRead));
         });
         WaitUntil(env, [&] { return !heldInfo.empty(); }, "group info", TDuration::MilliSeconds(10), 300);
@@ -713,7 +713,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         const TLogoBlobID id(100501, 1, 1, 0, data.size(), 0);
         {
             auto relay = std::make_shared<TEvBlobStorage::TExecutionRelay>();
-            auto ev = std::make_unique<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
+            auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
             ev->ExecutionRelay = relay;
             send(ev.release());
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
@@ -722,7 +722,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         }
         {
             auto relay = std::make_shared<TEvBlobStorage::TExecutionRelay>();
-            auto ev = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead);
+            auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead);
             ev->ExecutionRelay = relay;
             send(ev.release());
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false);
@@ -737,7 +737,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         const auto checksBefore = checks->Val();
         {
             auto relay = std::make_shared<TEvBlobStorage::TExecutionRelay>();
-            auto ev = std::make_unique<TEvBlobStorage::TEvCheckIntegrity>(id, TInstant::Max(), NKikimrBlobStorage::FastRead);
+            auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvCheckIntegrity>(id, TInstant::Max(), NKikimrBlobStorage::FastRead);
             ev->ExecutionRelay = relay;
             send(ev.release());
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCheckIntegrityResult>(edge, false);
@@ -756,7 +756,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         const auto readBefore = reads->Val();
         const auto writtenBefore = writes->Val();
         {
-            auto ev = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::AsyncRead);
+            auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::AsyncRead);
             ev->PhantomCheck = true;
             ev->ForceGroupGeneration = generation;
             send(ev.release());
@@ -769,7 +769,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         const auto info = env.GetGroupInfo(groupId);
         for (bool fenced : {true, false}) {
             const TLogoBlobID part(id, 1);
-            auto ev = std::make_unique<TEvBlobStorage::TEvGet>(part, 0, 0, TInstant::Max(), NKikimrBlobStorage::AsyncRead);
+            auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(part, 0, 0, TInstant::Max(), NKikimrBlobStorage::AsyncRead);
             ev->ReplicationTarget = info->GetOrderNumber(info->GetVDiskInSubgroup(0, id.Hash()));
             if (fenced) {
                 ev->ForceGroupGeneration = generation;
@@ -786,7 +786,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         {
             TEvBlobStorage::TEvGet get(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::AsyncRead);
             get.ForceGroupGeneration = generation - 1;
-            send(new TEvBlobStorage::TEvGet(TEvBlobStorage::CloneEventPolicy, get));
+            send(NActors::NewEvent<TEvBlobStorage::TEvGet>(TEvBlobStorage::CloneEventPolicy, get));
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false);
             UNIT_ASSERT_VALUES_EQUAL_C(res->Get()->Status, NKikimrProto::RACE, res->Get()->ToString());
         }
@@ -794,7 +794,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
             const TString data = "data with stale generation";
             TEvBlobStorage::TEvPut put(TLogoBlobID(100501, 1, 2, 0, data.size(), 0), data, TInstant::Max());
             put.ForceGroupGeneration = generation - 1;
-            send(new TEvBlobStorage::TEvPut(TEvBlobStorage::CloneEventPolicy, put));
+            send(NActors::NewEvent<TEvBlobStorage::TEvPut>(TEvBlobStorage::CloneEventPolicy, put));
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
             UNIT_ASSERT_VALUES_EQUAL_C(res->Get()->Status, NKikimrProto::RACE, res->Get()->ToString());
         }
@@ -907,7 +907,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         auto result = std::make_unique<NStorage::TEvNodeConfigInvokeOnRootResult>();
         result->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::ERROR);
         result->Record.SetErrorReason("injected failure");
-        env.Runtime->Send(new IEventHandle(held->Sender, held->Recipient, result.release(), 0, held->Cookie),
+        env.Runtime->Send(IEventHandle::Create(held->Sender, held->Recipient, result.release(), 0, held->Cookie),
             held->Sender.NodeId());
 
         env.Sim(TDuration::Minutes(1));
@@ -1497,6 +1497,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
                 location.SetUnit(TStringBuilder() << "unit_" << nodeId);
                 return TNodeLocation(location);
             },
+            .TrackSharedQuotaInPDiskMock = true, // returning VDisks must report valid space before promotion
             .SelfManagementConfig = true,
             .AutomaticBootstrap = true,
         });

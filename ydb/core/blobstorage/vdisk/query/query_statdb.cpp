@@ -341,7 +341,7 @@ namespace NKikimr {
             ReleaseSnapshot();
 
             if (YieldedState) {
-                TThis::Schedule(YieldPolicy.DelayBetweenQuanta, new TEvents::TEvWakeup);
+                TThis::Schedule(YieldPolicy.DelayBetweenQuanta, NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 ReplyAndDie();
             }
@@ -355,7 +355,7 @@ namespace NKikimr {
         }
 
         void HandleWakeup() {
-            TThis::Send(ParentId, new TEvTakeHullSnapshot(true));
+            TThis::Send(ParentId, NActors::NewEvent<TEvTakeHullSnapshot>(true));
         }
 
         void Handle(TEvTakeHullSnapshotResult::TPtr& ev) {
@@ -374,7 +374,7 @@ namespace NKikimr {
 
         void PassAway() override {
             ReleaseSnapshot();
-            TThis::Send(ParentId, new TEvents::TEvGone);
+            TThis::Send(ParentId, NActors::NewEvent<TEvents::TEvGone>());
             TBase::PassAway();
         }
 
@@ -455,7 +455,7 @@ namespace NKikimr {
 
         void Bootstrap() {
             TThis::Become(&TThis::StateTraverse);
-            TThis::Schedule(AckTimeout, new TEvAckTimeout);
+            TThis::Schedule(AckTimeout, NActors::NewEvent<TEvAckTimeout>());
             ContinueTraversal();
         }
 
@@ -475,7 +475,7 @@ namespace NKikimr {
             } else if (Accumulator.IsBatchReady()) {
                 ReplyAndWaitForAck();
             } else {
-                TThis::Schedule(YieldPolicy.DelayBetweenQuanta, new TEvents::TEvWakeup);
+                TThis::Schedule(YieldPolicy.DelayBetweenQuanta, NActors::NewEvent<TEvents::TEvWakeup>());
             }
         }
 
@@ -487,7 +487,7 @@ namespace NKikimr {
         }
 
         void RequestSnapshot() {
-            TThis::Send(ParentId, new TEvTakeHullSnapshot(true));
+            TThis::Send(ParentId, NActors::NewEvent<TEvTakeHullSnapshot>(true));
         }
 
         void HandleWakeup() {
@@ -628,7 +628,7 @@ namespace NKikimr {
 
         void PassAway() override {
             ReleaseSnapshot();
-            TThis::Send(ParentId, new TEvents::TEvGone);
+            TThis::Send(ParentId, NActors::NewEvent<TEvents::TEvGone>());
             return TBase::PassAway();
         }
 

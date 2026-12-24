@@ -12,11 +12,13 @@
 #include <util/system/datetime.h>
 #include "dsproxy_get_impl.h"
 
+#include <ydb/library/actors/core/event_bundle.h>
+
 namespace NKikimr {
 
 LWTRACE_USING(BLOBSTORAGE_PROVIDER);
 
-struct TEvAccelerateGet : public TEventLocal<TEvAccelerateGet, TEvBlobStorage::EvAccelerateGet> {
+struct TEvAccelerateGet : TEventLocal<TEvAccelerateGet, TEvBlobStorage::EvAccelerateGet> {
     ui64 CauseIdx;
     TEvAccelerateGet(ui64 causeIdx)
         : CauseIdx(causeIdx)
@@ -56,15 +58,125 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
     TStackVec<TDiskCounters, TypicalDisksInGroup> DiskCounters;
 
     ui32 GetsAccelerated = 0;
-    bool IsGetAccelerateScheduled = false;
+    TSchedulerCookieHolder GetAccelerationCookie;
     ui32 PutsAccelerated = 0;
     bool IsPutAccelerateScheduled = false;
 
     TAccelerationParams AccelerationParams;
     TDuration LongRequestThreshold;
 
+    ui32 StatusMsgsSent = 0;
+    ui32 StatusResultMsgsReceived = 0;
+
+    struct TIncarnationRecord {
+        ui64 IncarnationGuid = 0;
+        TMonotonic ExpirationTimestamp = TMonotonic::Max();
+        TMonotonic StatusIssueTimestamp = TMonotonic::Zero(); // zero means no message in flight
+    };
+    std::vector<TIncarnationRecord> IncarnationRecords; // empty unless the blobs have to be restored
+
+    // A VDisk may lose its data and get back to work within the same group generation. Its replies can be relied on for
+    // VDiskCooldownTimeoutOnProxy, then it has to confirm that the incarnation is still the same, as TEvPut does.
+    void HandleIncarnation(TMonotonic timestamp, ui32 orderNumber, ui64 incarnationGuid) {
+        if (IncarnationRecords.empty()) {
+            return;
+        }
+
+        Y_ABORT_UNLESS(orderNumber < IncarnationRecords.size());
+        auto& record = IncarnationRecords[orderNumber];
+
+        if (record.ExpirationTimestamp == TMonotonic::Max()) { // empty record
+            record.ExpirationTimestamp = TMonotonic::Zero();
+        } else if (record.IncarnationGuid != incarnationGuid) {
+            GetImpl.InvalidatePartStates(orderNumber, TBlobState::ESituation::Lost);
+            ++*Mon->NodeMon->IncarnationChanges;
+        }
+
+        record.IncarnationGuid = incarnationGuid;
+        record.ExpirationTimestamp = Max(timestamp + VDiskCooldownTimeoutOnProxy, record.ExpirationTimestamp);
+    }
+
+    void UpdateExpiredVDiskSet() {
+        const TMonotonic now = TActivationContext::Monotonic();
+        TBlobStorageGroupInfo::TGroupVDisks expired(&Info->GetTopology());
+        for (ui32 i = 0; i < IncarnationRecords.size(); ++i) {
+            if (IncarnationRecords[i].ExpirationTimestamp < now) {
+                expired |= {&Info->GetTopology(), Info->GetVDiskId(i)};
+            }
+        }
+        GetImpl.SetExpiredVDiskSet(expired);
+    }
+
+    void IssueStatusForExpiredDisks() {
+        const TMonotonic now = TActivationContext::Monotonic();
+        for (ui32 i = 0; i < IncarnationRecords.size(); ++i) {
+            auto& record = IncarnationRecords[i];
+            if (now + TDuration::Seconds(5) < record.ExpirationTimestamp) {
+                continue; // not expired yet
+            }
+            if (record.StatusIssueTimestamp != TMonotonic::Zero()) {
+                continue; // TEvVStatus is already in flight
+            }
+
+            const TVDiskID vdiskId = Info->GetVDiskId(i);
+            DSP_LOG_INFO_S("BPG74", "sending TEvVStatus VDiskId# " << vdiskId);
+            SendToQueue(std::make_unique<TEvBlobStorage::TEvVStatus>(vdiskId), i);
+            ++StatusMsgsSent;
+            record.StatusIssueTimestamp = now;
+
+            ++*Mon->NodeMon->PutStatusQueries;
+        }
+    }
+
+    void Handle(TEvBlobStorage::TEvVStatusResult::TPtr &ev) {
+        DSP_LOG_INFO_S("BPG75", "received TEvVStatusResult " << ev->Get()->ToString());
+
+        ProcessReplyFromQueue(ev->Get());
+        ++StatusResultMsgsReceived;
+
+        const auto& record = ev->Get()->Record;
+        Y_ABORT_UNLESS(ev->Cookie < IncarnationRecords.size());
+        const ui32 orderNumber = static_cast<ui32>(ev->Cookie);
+        const TMonotonic issue = std::exchange(IncarnationRecords[orderNumber].StatusIssueTimestamp, TMonotonic::Zero());
+        Y_ABORT_UNLESS(issue != TMonotonic::Zero());
+
+        if (record.HasIncarnationGuid()) {
+            HandleIncarnation(issue, orderNumber, record.GetIncarnationGuid());
+        } else if (record.GetStatus() != NKikimrProto::OK) { // the VDisk can't confirm its parts, but it may still have them
+            IncarnationRecords[orderNumber] = {};
+            GetImpl.InvalidatePartStates(orderNumber, TBlobState::ESituation::Error);
+            ++*Mon->NodeMon->IncarnationChanges;
+        }
+        UpdateExpiredVDiskSet();
+
+        TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> vGets;
+        TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> vPuts;
+        TAutoPtr<TEvBlobStorage::TEvGetResult> getResult;
+        GetImpl.Step(LogCtx, vGets, vPuts, getResult);
+        SendVGetsAndVPuts(vGets, vPuts);
+        if (getResult) {
+            SendReplyAndDie(getResult);
+            return;
+        }
+
+        IssueStatusForExpiredDisks();
+        CheckRequestsInFlight();
+
+        if (IsPutStarted) {
+            TrySchedulePutAcceleration();
+        }
+        SanityCheck(); // May Die
+    }
+
+    void CheckRequestsInFlight() {
+        Y_ABORT_UNLESS(RequestsSent > ResponsesReceived || StatusMsgsSent > StatusResultMsgsReceived,
+            "RequestsSent# %" PRIu32 " ResponsesReceived# %" PRIu32 " StatusMsgsSent# %" PRIu32
+            " StatusResultMsgsReceived# %" PRIu32 " GetImpl.DumpFullState# %s", RequestsSent, ResponsesReceived,
+            StatusMsgsSent, StatusResultMsgsReceived, GetImpl.DumpFullState().c_str());
+    }
+
     void Handle(TEvAccelerateGet::TPtr &ev) {
-        IsGetAccelerateScheduled = false;
+        GetAccelerationCookie.Detach();
         RootCauseTrack.OnAccelerate(ev->Get()->CauseIdx);
         AccelerateGet();
     }
@@ -249,6 +361,10 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         TAutoPtr<TEvBlobStorage::TEvGetResult> getResult;
         ResponsesReceived++;
         TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> vPuts;
+        if (record.HasIncarnationGuid()) {
+            HandleIncarnation(TActivationContext::Monotonic(), orderNumber, record.GetIncarnationGuid());
+        }
+        UpdateExpiredVDiskSet();
         GetImpl.OnVGetResult(LogCtx, *ev->Get(), vGets, vPuts, getResult);
         SendVGetsAndVPuts(vGets, vPuts);
 
@@ -256,8 +372,8 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
             SendReplyAndDie(getResult);
             return;
         }
-        Y_ABORT_UNLESS(RequestsSent > ResponsesReceived, "RequestsSent# %" PRIu32 " ResponsesReceived# %" PRIu32
-                " GetImpl.DumpFullState# %s", RequestsSent, ResponsesReceived, GetImpl.DumpFullState().c_str());
+        IssueStatusForExpiredDisks();
+        CheckRequestsInFlight();
 
         TryScheduleGetAcceleration();
         if (IsPutStarted) {
@@ -334,6 +450,10 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         TAutoPtr<TEvBlobStorage::TEvGetResult> getResult;
         ResponsesReceived++;
 
+        if (record.HasIncarnationGuid()) {
+            HandleIncarnation(TActivationContext::Monotonic(), orderNumber, record.GetIncarnationGuid());
+        }
+        UpdateExpiredVDiskSet();
         GetImpl.OnVPutResult(LogCtx, *ev->Get(), vGets, vPuts, getResult);
         SendVGetsAndVPuts(vGets, vPuts);
         if (getResult) {
@@ -341,15 +461,15 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
             return;
         }
 
-        Y_ABORT_UNLESS(RequestsSent > ResponsesReceived, "RequestsSent# %" PRIu64 " ResponsesReceived# %" PRIu64,
-                ui64(RequestsSent), ui64(ResponsesReceived));
+        IssueStatusForExpiredDisks();
+        CheckRequestsInFlight();
 
         TrySchedulePutAcceleration();
         SanityCheck(); // May Die
     }
 
     void TryScheduleGetAcceleration() {
-        if (!IsGetAccelerateScheduled && GetsAccelerated < AccelerationParams.MaxNumOfSlowDisks) {
+        if (!GetAccelerationCookie.Get() && GetsAccelerated < AccelerationParams.MaxNumOfSlowDisks) {
             // Count VDisks with requests in flight, if there are <= the maximum number of slow VDisks, Accelerate
             if (CountDisksWithActiveRequests() <= AccelerationParams.MaxNumOfSlowDisks) {
                 ui64 timeToAccelerateUs = GetImpl.GetTimeToAccelerateGetNs(LogCtx) / 1000;
@@ -359,8 +479,10 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
                 LWTRACK(DSProxyScheduleAccelerate, Orbit, nextAcceleration > now ? (nextAcceleration - now).MicroSeconds() / 1000.0 : 0.0, "Get");
                 if (nextAcceleration > now) {
                     ui64 causeIdx = RootCauseTrack.RegisterAccelerate("Get");
-                    Schedule(nextAcceleration - now, new TEvAccelerateGet(causeIdx));
-                    IsGetAccelerateScheduled = true;
+                    auto timer = MakeBundledWithCookie<TEvAccelerateGet>({.Recipient = SelfId()}, causeIdx);
+                    TActivationContext::Schedule(nextAcceleration - now, std::move(timer.Event),
+                        timer.SchedulerCookie.Release());
+                    GetAccelerationCookie.Reset(timer.OwnerCookie.Release());
                 } else {
                     AccelerateGet();
                 }
@@ -379,7 +501,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
                 LWTRACK(DSProxyScheduleAccelerate, Orbit, nextAcceleration > now ? (nextAcceleration - now).MicroSeconds() / 1000.0 : 0.0, "Put");
                 if (nextAcceleration > now) {
                     ui64 causeIdx = RootCauseTrack.RegisterAccelerate("Put");
-                    Schedule(nextAcceleration - now, new TEvAcceleratePut(causeIdx));
+                    Schedule(nextAcceleration - now, NActors::NewEvent<TEvAcceleratePut>(causeIdx));
                     IsPutAccelerateScheduled = true;
                 } else {
                     AcceleratePut();
@@ -477,6 +599,9 @@ public:
     {
         if (GetImpl.ReplicationQueues) {
             ReplicationStat = std::make_shared<NRepl::TProxyStat>();
+        }
+        if (GetImpl.MustRestoreFirst) {
+            IncarnationRecords.resize(Info->GetTotalVDisksNum());
         }
         ReportBytes(sizeof(*this));
         MaxSaneRequests = params.Common.Event->QuerySize * Info->Type.TotalPartCount() *
@@ -578,6 +703,7 @@ public:
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvBlobStorage::TEvVGetResult, Handle);
             hFunc(TEvBlobStorage::TEvVPutResult, Handle);
+            hFunc(TEvBlobStorage::TEvVStatusResult, Handle);
             hFunc(TEvAccelerateGet, Handle);
             hFunc(TEvAcceleratePut, Handle);
             case TEvents::TSystem::Undelivered:

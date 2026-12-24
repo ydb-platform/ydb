@@ -27,6 +27,7 @@ public:
     TTableHelper(const NPersQueue::TTopicConverterPtr& fullConverter,
                   const NKikimrPQ::TPQTabletConfig::TTopicId* topicId = nullptr)
         : TopicName(fullConverter->GetClientsideName())
+        , RelativePath(fullConverter->GetRelativePath())
         , TopicHashName(fullConverter->GetTopicForSrcIdHash())
         , TopicId(topicId ? topicId->GetId() : 0)
         , IdTxStep(topicId ? topicId->GetTxStep() : 0)
@@ -50,7 +51,7 @@ public:
         const bool mappingByIdEnabled = TopicId != 0 && AppData(ctx)->FeatureFlags.GetEnableTopicSourceIdMappingById();
 
         const TString topicUniqueId = pqConfig.GetTopicsAreFirstClassCitizen()
-            ? TopicName + "+" + ToString(TopicId)
+            ? RelativePath + "+" + ToString(TopicId)
             : ToString(OwnerId) + "+" + ToString(TopicId);
         TopicKey = mappingByIdEnabled ? topicUniqueId : TopicName;
         // The fallback to the legacy name-based key is required only when the Id was
@@ -90,8 +91,12 @@ public:
     void UseLocalTable(const TString& database) {
         DatabaseOverride = database;
         LegacyKeySelectEnabled = false;
-        // T0 and T1 use the same topic identity but different hash algorithms.
+        // The local table uses the first-class topic key format.
         TableGeneration = ESourceIdTableGeneration::PartitionMapping;
+        if (TopicId) {
+            TopicKey = RelativePath + "+" + ToString(TopicId);
+        }
+
         EncodedSourceId = NSourceIdEncoding::EncodeSrcId(
             TopicId ? TopicKey : TopicHashName, EncodedSourceId.OriginalSourceId, TableGeneration);
         SetQueries(LocalPartitionMappingTablePath);
@@ -370,6 +375,7 @@ private:
     };
 
     const TString TopicName;
+    const TString RelativePath;
     const TString TopicHashName;
     const ui64 TopicId;
     const ui64 IdTxStep;

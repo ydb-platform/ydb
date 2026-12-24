@@ -31,7 +31,9 @@ from ydb.tests.stability.nemesis.internal.nemesis.command_transport import Agent
 from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.command_dispatcher import CommandDispatcher
 from ydb.tests.stability.nemesis.internal import config
 from ydb.tests.library.stability.healthcheck.healthcheck_reporter import HealthCheckReporter
-from flask import Flask, current_app, jsonify, request
+from flask import Flask, abort, current_app, jsonify, request, send_file
+from io import BytesIO
+from library.python import resource
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import requests
@@ -342,16 +344,7 @@ def require_failure_model_or_die(flask_app) -> None:
 def create_app():
     settings = get_settings()
 
-    # Configure static folder for orchestrator mode
-    static_folder = None
-    if settings.nemesis_type != "agent":
-        static_folder = settings.static_location
-        print(f"Static files configured. Location: {settings.static_location}")
-        print(f"Nemesis type: {settings.nemesis_type}")
-    else:
-        print(f"Static files NOT configured. Nemesis type: {settings.nemesis_type}")
-
-    app = Flask(__name__, static_folder=static_folder, static_url_path="/static")
+    app = Flask(__name__, static_folder=None)
     app.logger.setLevel(logging.DEBUG)
 
     atexit.register(cleanup_app)
@@ -366,6 +359,14 @@ def create_app():
         print("Running in AGENT mode")
     else:
         app.register_blueprint(orchestrator_blueprint)
+
+        @app.get("/static/<filename>")
+        def static(filename):
+            data = resource.resfs_read(f"ydb/tests/stability/nemesis/static/{filename}", builtin=True)
+            if data is None:
+                abort(404)
+            return send_file(BytesIO(data), download_name=filename)
+
         print("Running in ORCHESTRATOR mode (with agent endpoints)")
 
     @app.before_request

@@ -46,7 +46,7 @@ namespace NKikimr::NStorage {
                     return FinishWithError("failed to parse JSON");
                 }
                 if (ev->Record.HasChangeDataCenterState() && !IsAdministrator(AppData(), Event->Get()->UserToken)) {
-                    Send(Event->Sender, new NMon::TEvHttpInfoRes(NMonitoring::HTTPFORBIDDEN, Event->Get()->SubRequestId,
+                    Send(Event->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(NMonitoring::HTTPFORBIDDEN, Event->Get()->SubRequestId,
                         NMon::TEvHttpInfoRes::Custom), 0, Event->Cookie);
                     return PassAway();
                 }
@@ -56,9 +56,8 @@ namespace NKikimr::NStorage {
 
                 // send it to the actor
                 const TActorId nondeliveryId = SelfId();
-                auto handle = std::make_unique<IEventHandle>(parentId, SelfId(), ev.release(),
-                    IEventHandle::FlagForwardOnNondelivery, 0, &nondeliveryId);
-                TActivationContext::Send(handle.release());
+                TActivationContext::Send(IEventHandle::Create(parentId, SelfId(), ev.release(),
+                    IEventHandle::FlagForwardOnNondelivery, 0, &nondeliveryId));
             }
 
             void Handle(TEvNodeConfigInvokeOnRootResult::TPtr ev) {
@@ -72,13 +71,13 @@ namespace NKikimr::NStorage {
                 TStringStream s;
                 s << NMonitoring::HTTPOKJSON << data;
 
-                Send(Event->Sender, new NMon::TEvHttpInfoRes(s.Str(), Event->Get()->SubRequestId,
+                Send(Event->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(s.Str(), Event->Get()->SubRequestId,
                     NMon::TEvHttpInfoRes::Custom), 0, Event->Cookie);
                 PassAway();
             }
 
             void FinishWithError(TString error) {
-                Send(Event->Sender, new NMon::TEvHttpInfoRes(std::move(error), Event->Get()->SubRequestId,
+                Send(Event->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(std::move(error), Event->Get()->SubRequestId,
                     NMon::TEvHttpInfoRes::Html), 0, Event->Cookie);
                 PassAway();
             }
@@ -446,7 +445,7 @@ namespace NKikimr::NStorage {
             contentType = NMon::TEvHttpInfoRes::Html;
         }
 
-        Send(ev->Sender, new NMon::TEvHttpInfoRes(out.Str(), ev->Get()->SubRequestId, contentType), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(out.Str(), ev->Get()->SubRequestId, contentType), 0, ev->Cookie);
     }
 
 } // NKikimr::NStorage

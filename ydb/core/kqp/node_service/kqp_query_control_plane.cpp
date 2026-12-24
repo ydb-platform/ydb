@@ -881,18 +881,18 @@ public:
             ui64 Initial = 0;
             ui64 Elastic = 0;
         };
-        auto taskMemoryOf = [&](const NYql::NDqProto::TDqTask& dqTask) {
-            const ui64 initialLimit = !EnableSmallComputeMemoryAllocations && IsHeavyProgram(dqTask) ? heavyLimit : lightLimit;
+        auto taskMemoryOf = [&](const NYql::NDqProto::TProgram& program) {
+            const ui64 initialLimit = !EnableSmallComputeMemoryAllocations && IsHeavyProgram(program) ? heavyLimit : lightLimit;
             return TTaskMemory{
                 .Initial = initialLimit,
-                .Elastic = EstimateTaskElasticMemory(dqTask, initialLimit, lightLimit, heavyLimit),
+                .Elastic = EstimateTaskElasticMemory(program, initialLimit, lightLimit, heavyLimit),
             };
         };
 
         ui64 externalMemory = 0;
         ui64 elasticMemory = 0;
-        for (const auto& dqTask: msg.GetTasks()) {
-            const auto taskMemory = taskMemoryOf(dqTask);
+        for (const auto& dqTask : msg.GetTasks()) {
+            const auto taskMemory = taskMemoryOf(ev->Get()->GetTaskProgram(dqTask));
             externalMemory += taskMemory.Initial;
             elasticMemory += taskMemory.Elastic;
         }
@@ -960,7 +960,8 @@ public:
 
             const auto taskId = dqTask.GetId();
 
-            const auto taskMemory = taskMemoryOf(dqTask);
+            auto task = ev->Get()->GetTaskSettings(dqTask);
+            const auto taskMemory = taskMemoryOf(task.GetProgram());
             const auto initialMemoryLimit = taskMemory.Initial;
 
             NComputeActor::IKqpNodeComputeActorFactory::TCreateArgs createArgs{
@@ -969,13 +970,12 @@ public:
                 .LockTxId = lockTxId,
                 .LockNodeId = lockNodeId,
                 .LockMode = lockMode,
-                .Task = &dqTask,
+                .Task = std::move(task),
                 .TxInfo = QueryQuotaManager->GetTx(),
                 .TaskQuotaManager = CreateTaskQuotaManager(QueryQuotaManager, taskId, initialMemoryLimit),
                 .ChannelQuotaManager = ChannelQuotaManager,
                 .ReportStatsSettings = reportStatsSettings,
                 .TraceId = NWilson::TTraceId(ev->TraceId),
-                .Arena = ev->Get()->Arena,
                 .SerializedGUCSettings = serializedGUCSettings,
                 .NumberOfTasks = tasksCount,
                 .OutputChunkMaxSize = msg.GetOutputChunkMaxSize(),

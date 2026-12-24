@@ -49,7 +49,7 @@ std::unique_ptr<TGetBlockResult> ReadBlock(TEnvironmentSetup& env, ui32 groupId,
 void Block(TEnvironmentSetup& env, ui32 groupId, ui32 node, ui32 generation) {
     const auto edge = env.Runtime->AllocateEdgeActor(node, __FILE__, __LINE__);
     env.Runtime->WrapInActorContext(edge, [&] {
-        SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvBlock(TabletId, generation, TInstant::Max()));
+        SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvBlock>(TabletId, generation, TInstant::Max()));
     });
     const auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvBlockResult>(edge);
     UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ToString());
@@ -86,7 +86,7 @@ Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
         Block(env, group, 1, 10);
         // the block that has reached only one pile is seen only by the requests going there
         const auto partial = QueryPileGroup<TEvBlobStorage::TEvBlockResult>(env, parts[2], NodeOfPile(2),
-            new TEvBlobStorage::TEvBlock(TabletId, 11, TInstant::Max()));
+            NActors::NewEvent<TEvBlobStorage::TEvBlock>(TabletId, 11, TInstant::Max()));
         UNIT_ASSERT_VALUES_EQUAL(partial->Status, NKikimrProto::OK);
         for (ui32 pile = 0; pile < 3; ++pile) {
             check(pile, NBridge::MaxLocalLease, pile == 2 ? 11 : 10, true);
@@ -96,7 +96,7 @@ Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
 
         // A fenced local part sends the confirmation back through every pile, even if its own tablet block is older.
         const auto fence = QueryPileGroup<TEvBlobStorage::TEvBlockResult>(env, parts[1], NodeOfPile(1),
-            new TEvBlobStorage::TEvBlock(BridgeGroupFenceTabletId, GetGroupInfo(env, group).GetGroupGeneration(), TInstant::Max()));
+            NActors::NewEvent<TEvBlobStorage::TEvBlock>(BridgeGroupFenceTabletId, GetGroupInfo(env, group).GetGroupGeneration(), TInstant::Max()));
         UNIT_ASSERT_VALUES_EQUAL(fence->Status, NKikimrProto::OK);
         reads.Clear();
         const auto result = ReadBlock(env, group, NodeOfPile(1), NBridge::MaxLocalLease);
@@ -159,7 +159,7 @@ Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
             env.Runtime->WrapInActorContext(edge, [&] {
                 for (ui32 peer = 1; peer <= env.ConfiguredNodeCount; ++peer) {
                     if (peer != node) {
-                        TActivationContext::Send(new IEventHandle(TEvInterconnect::EvDisconnect, 0,
+                        TActivationContext::Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0,
                             TActivationContext::InterconnectProxy(peer), {}, nullptr, 0));
                     }
                 }
@@ -534,7 +534,7 @@ Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
         reads.Clear();
         if (stopProxy) {
             const auto proxy = env.Runtime->GetNode(node)->ActorSystem->LookupLocalService(MakeBlobStorageProxyID(group));
-            env.Runtime->Send(new IEventHandle(TEvents::TSystem::Poison, 0, proxy, {}, nullptr, 0), node);
+            env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, proxy, {}, nullptr, 0), node);
         } else {
             // The proxy can reply while the test is still waiting for Distconf.
             auto& reply = chain.AddHold([&](IEventHandle& ev) { return ev.Recipient == edge; });

@@ -690,5 +690,5 @@ message TTableServiceConfig {
     optional TColumnExpressionValidationConfig ColumnExpressionValidationConfig = 164;
 
     // Let the legacy optimizer execute ANY inside block and scalar hash joins.
-    optional bool EnableHashJoinAny = 165 [default = false, (InvalidateCompileCache) = true];
+    optional bool EnableHashJoinAny = 165 [default = true, (InvalidateCompileCache) = true];
 };

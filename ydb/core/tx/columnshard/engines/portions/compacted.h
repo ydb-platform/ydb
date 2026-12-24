@@ -1,17 +1,28 @@
 #pragma once
 #include "portion_info.h"
 
+#include <ydb/core/tx/columnshard/common/thread_safe_optional.h>
+
 namespace NKikimr::NOlap {
 
 class TCompactedPortionInfo: public TPortionInfo {
 private:
-    TSnapshot AppearanceSnapshot = TSnapshot::Zero();
+    TSnapshot AppearanceSnapshot;
+    TThreadSafeOptional<TSnapshot> RemoveSnapshot;
     using TBase = TPortionInfo;
     friend class TCompactedPortionInfoConstructor;
     virtual void DoSaveMetaToDatabase(const std::vector<TUnifiedBlobId>& blobIds, NIceDb::TNiceDb& db) const override;
 
-    virtual bool DoIsVisible(const TSnapshot& snapshot, const bool /*checkCommitSnapshot*/) const override {
-        return RecordSnapshotMin(std::nullopt) <= snapshot && AppearanceSnapshot <= snapshot;
+    size_t GetFixedSize() const override {
+        return sizeof(*this);
+    }
+
+    const TSnapshot* GetRemoveSnapshot() const override {
+        return RemoveSnapshot.Has() ? &RemoveSnapshot.Get() : nullptr;
+    }
+
+    bool DoIsVisible(const TSnapshot& snapshot) const override {
+        return AppearanceSnapshot <= snapshot && !IsRemovedFor(snapshot) && RecordSnapshotMin(std::nullopt) <= snapshot;
     }
 
     virtual EPortionType GetPortionType() const override {
@@ -31,7 +42,16 @@ private:
     }
 
 public:
-    using TBase::TBase;
+    explicit TCompactedPortionInfo(TPortionMeta&& meta, const TSnapshot& appearanceSnapshot = TSnapshot::Zero())
+        : TBase(std::move(meta))
+        , AppearanceSnapshot(appearanceSnapshot)
+    {
+    }
+
+    void SetRemoveSnapshot(const TSnapshot& snapshot) override {
+        YDB_LOG_ENSURE(!RemoveSnapshot.Has() && snapshot.Valid(), {"snapshot", snapshot});
+        RemoveSnapshot.Set(snapshot);
+    }
 
     virtual void FillDefaultColumn(
         NAssembling::TColumnAssemblingInfo& /*column*/, const std::optional<TSnapshot>& /*defaultSnapshot*/) const override {

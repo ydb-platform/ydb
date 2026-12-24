@@ -2,6 +2,8 @@
 
 #include "yql_mkql_input_stream.h"
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
+
 #include <yql/essentials/providers/common/codec/yql_codec.h>
 #include <yt/yql/providers/yt/codec/yt_codec_io.h>
 #include <yql/essentials/public/udf/udf_value.h>

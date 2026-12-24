@@ -30,7 +30,7 @@ namespace NKikimr {
                 RenderHtmlAndReply(ctx, TString());
             } else {
                 Become(&TThis::StateFunc);
-                ctx.Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+                ctx.Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
                 ctx.Send(AnubisId, Ev->Release().Release());
             }
         }
@@ -53,8 +53,8 @@ namespace NKikimr {
             }
             str << "\n";
 
-            ctx.Send(ReplyId, new NMon::TEvHttpInfoRes(str.Str(), TDbMon::SyncerInfoId));
-            ctx.Send(NotifyId, new TEvents::TEvGone());
+            ctx.Send(ReplyId, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), TDbMon::SyncerInfoId));
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
             Die(ctx);
         }
 
@@ -166,7 +166,7 @@ namespace NKikimr {
             ui64 randomNum = TAppData::RandomProvider->GenRand64();
             ui64 randomOffset = randomNum % rawVal;
             TDuration timeout = setting + TDuration::MicroSeconds(randomOffset);
-            ctx.Schedule(timeout, new TEvents::TEvWakeup());
+            ctx.Schedule(timeout, NActors::NewEvent<TEvents::TEvWakeup>());
             AnubisScheduled = true;
         }
 

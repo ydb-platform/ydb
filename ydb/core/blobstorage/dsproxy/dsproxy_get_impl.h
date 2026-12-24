@@ -34,6 +34,7 @@ class TGetImpl {
     const bool EnableChecksumCalcAndValidationOnDsProxy;
     std::optional<TEvBlobStorage::TEvGet::TForceBlockTabletData> ForceBlockTabletData;
     TBlobStorageGroupInfo::TGroupVDisks FailedReadDisks;
+    TBlobStorageGroupInfo::TGroupVDisks ExpiredVDiskSet; // replies of these VDisks are too old to rely on when restoring
 
     ui64 ReplyBytes = 0;
     i64 BytesToReport = 0;
@@ -89,6 +90,7 @@ public:
         , EnableChecksumCalcAndValidationOnDsProxy(enableChecksumCalcAndValidationOnDsProxy)
         , ForceBlockTabletData(ev->ForceBlockTabletData)
         , FailedReadDisks(&Info->GetTopology())
+        , ExpiredVDiskSet(&Info->GetTopology())
         , Blackboard(info, groupQueues, NKikimrBlobStorage::AsyncBlob, ev->GetHandleClass)
         , RequestPrefix(requestPrefix)
         , PhantomCheck(ev->PhantomCheck)
@@ -103,7 +105,7 @@ public:
     }
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) {
-        auto ev = std::make_unique<TEvBlobStorage::TEvGet>(Queries, QuerySize, Deadline, GetHandleClass(), MustRestoreFirst,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(Queries, QuerySize, Deadline, GetHandleClass(), MustRestoreFirst,
             false /*isIndexOnly*/, ForceBlockTabletData, IsInternal, IsVerboseNoDataEnabled, CollectDebugInfo,
             ReportDetailedPartMap);
         ev->RestartCounter = counter;
@@ -310,6 +312,20 @@ public:
     void PrepareReply(NKikimrProto::EReplyStatus status, TString errorReason, TLogContext &logCtx,
             TAutoPtr<TEvBlobStorage::TEvGetResult> &outGetResult);
 
+    void SetExpiredVDiskSet(const TBlobStorageGroupInfo::TGroupVDisks& expired) {
+        if (expired != ExpiredVDiskSet) {
+            ExpiredVDiskSet = expired;
+            Blackboard.ChangeAll();
+        }
+    }
+
+    // The parts the VDisk has confirmed before can't be relied on anymore: they are Lost when the VDisk doesn't have them,
+    // and in Error when this is not known. They can't become Unknown here, as it means that the VDisk is still going to
+    // answer the read request.
+    void InvalidatePartStates(ui32 orderNumber, TBlobState::ESituation situation) {
+        Blackboard.InvalidatePartStates(orderNumber, situation);
+    }
+
     void AccelerateGet(TLogContext &logCtx, ui32 slowDisksMask,
             TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets,
             TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> &outVPuts) {
@@ -350,6 +366,11 @@ protected:
     EStrategyOutcome RunMirror3dcStrategy(TLogContext &logCtx);
     EStrategyOutcome RunMirror3of4Strategy(TLogContext &logCtx);
     EStrategyOutcome RunStrategies(TLogContext &logCtx);
+
+    // Only the restoring Get reports the blob as the written one.
+    const TBlobStorageGroupInfo::TGroupVDisks *GetExpiredVDiskSet() const {
+        return MustRestoreFirst ? &ExpiredVDiskSet : nullptr;
+    }
 
     // Returns true if there are additional requests to send
     bool Step(TLogContext &logCtx, TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets,

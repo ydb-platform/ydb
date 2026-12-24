@@ -31,7 +31,7 @@ void BindExport(TQueryCompartmentHandle& handle, const TString& moduleName, cons
     if (handle.Exports.contains(key)) {
         return;
     }
-    auto* exportPtr = handle.Compartment->GetFunction(std::string(exportName));
+    auto* exportPtr = handle.Compartment->GetFunctionInLastModule(std::string(exportName));
     if (!exportPtr) {
         ythrow yexception() << "Missing WASM export '" << exportName << "' in module '" << moduleName << "'";
     }
@@ -55,7 +55,8 @@ TQueryCompartmentHandlePtr TWasmCompartmentManager::Acquire(const TVector<TStrin
 
     THashSet<TString> loadedLibraries;
     TVector<TNamedModuleBytecode> libraries;
-    for (const auto& artifact : artifacts) {
+    for (const auto& resolved : artifacts) {
+        const auto& artifact = resolved.Artifact;
         // Index catalog libraries by name, then emit them in RequiredLibraries
         // order so sdk (env) is always linked before the UDF module below.
         THashMap<TString, TNamedModuleBytecode> byName;
@@ -89,8 +90,8 @@ TQueryCompartmentHandlePtr TWasmCompartmentManager::Acquire(const TVector<TStrin
     handle->Compartment = CreateRegistryCompartment(libraries);
     handle->Resident = std::make_unique<TCompartmentResidentCache>(handle->Compartment.get());
 
-    for (const auto& artifact : artifacts) {
-        AddPrecompiledModule(handle->Compartment.get(), artifact->ModuleBytecode, artifact->ModuleName);
+    for (const auto& [artifact, nativeModules] : artifacts) {
+        handle->Compartment->AddPrecompiledModule(artifact->ModuleBytecode, artifact->ModuleName, nativeModules);
 
         for (const auto& function : artifact->Manifest.Functions) {
             if (function.Binding == EWasmUdfBinding::TypeConfigCallable) {

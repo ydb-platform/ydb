@@ -375,6 +375,13 @@ void CompareYson(const TString& expected, const TString& actual, const TString& 
 void CompareYsonUnordered(const TString& expected, const TString& actual, const TString& message = {});
 void CompareYson(const TString& expected, const NKikimrMiniKQL::TResult& actual, const TString& message = {});
 
+// The leading pragma of a query over bound tables, as ydb_fdw sends it: the remaining settings
+// follow on the same line. `__ydb_bind/<n>` names the n-th physical path.
+// An empty list gives an empty string, so a query over fixed tables only keeps its text.
+TString BindTables(const TVector<TString>& physicalPaths);
+// Backtick-quoted logical name of the n-th bound table.
+TString BoundTable(size_t n);
+
 void CreateLargeTable(TKikimrRunner& kikimr, ui32 rowsPerShard, ui32 keyTextSize,
     ui32 dataTextSize, ui32 batchSizeRows = 100, ui32 fillShardsCount = 8, ui32 largeTableKeysPerShard = 1000000);
 

@@ -224,6 +224,90 @@ Y_UNIT_TEST_SUITE(MatchPredicate) {
                 )pb")));
     }
 
+    Y_UNIT_TEST(TimestampNotEqual) {
+        const auto value = TInstant::MicroSeconds(2);
+        const auto before = TInstant::MicroSeconds(1);
+        const auto after = TInstant::MicroSeconds(3);
+        auto predicate = BuildPredicate(ComparisonPredicate("ts", "NE", "TIMESTAMP", "int64_value: 2"));
+        auto matches = [&](TInstant lo, TInstant hi) {
+            return MatchPredicate(TMap<TString, NYql::NGenericPushDown::TColumnStatistics>{ { "ts", BuildTimestampStats(lo, hi) } }, predicate);
+        };
+
+        for (bool reversed : { false, true }) {
+            if (reversed) {
+                auto* comparison = predicate.mutable_comparison();
+                comparison->mutable_left_value()->Swap(comparison->mutable_right_value());
+            }
+
+            UNIT_ASSERT(matches(value, after));
+            UNIT_ASSERT(matches(before, value));
+            UNIT_ASSERT(matches(before, after));
+            UNIT_ASSERT(matches(after, after));
+            UNIT_ASSERT(!matches(value, value));
+        }
+    }
+
+    Y_UNIT_TEST(NegatedComparisonKeepsMixedRange) {
+        const TMap<TString, NYql::NGenericPushDown::TColumnStatistics> columns{ { "ts",
+            BuildTimestampStats(TInstant::MicroSeconds(1), TInstant::MicroSeconds(3)) } };
+
+        for (const auto* operation : { "EQ", "NE", "L", "LE", "G", "GE" }) {
+            NYql::NConnector::NApi::TPredicate predicate;
+            *predicate.mutable_negation()->mutable_operand() =
+                BuildPredicate(ComparisonPredicate("ts", operation, "TIMESTAMP", "int64_value: 2"));
+            UNIT_ASSERT_C(MatchPredicate(columns, predicate), operation);
+        }
+    }
+
+    Y_UNIT_TEST(NegatedConjunction) {
+        NYql::NConnector::NApi::TPredicate predicate;
+        auto* conjunction = predicate.mutable_negation()->mutable_operand()->mutable_conjunction();
+        *conjunction->add_operands() = BuildPredicate(ComparisonPredicate("id1", "EQ", "UUID", "low_128: 1 high_128: 0"));
+        *conjunction->add_operands() = BuildPredicate(ComparisonPredicate("id2", "EQ", "UUID", "low_128: 2 high_128: 0"));
+
+        // In RFC 4122 order the low byte of the first UUID field is at offset 3.
+        TString a(16, '\0');
+        TString b(16, '\0');
+        a.begin()[3] = '\x01';
+        b.begin()[3] = '\x02';
+        TMap<TString, NYql::NGenericPushDown::TColumnStatistics> columns;
+        columns["id1"] = BuildUuidStats(a, a);
+        UNIT_ASSERT(MatchPredicate(columns, predicate));
+        columns["id2"] = BuildUuidStats(a, b);
+        UNIT_ASSERT(MatchPredicate(columns, predicate));
+        columns["id2"] = BuildUuidStats(b, b);
+        UNIT_ASSERT(!MatchPredicate(columns, predicate));
+    }
+
+    Y_UNIT_TEST(NegatedBetween) {
+        const auto predicate = BuildPredicate(R"pb(
+            negation {
+              operand {
+                between {
+                  value { column: "ts" }
+                  least {
+                    typed_value {
+                      type { type_id: TIMESTAMP }
+                      value { int64_value: 1 }
+                    }
+                  }
+                  greatest {
+                    typed_value {
+                      type { type_id: TIMESTAMP }
+                      value { int64_value: 2 }
+                    }
+                  }
+                }
+              }
+            }
+        )pb");
+        TMap<TString, NYql::NGenericPushDown::TColumnStatistics> columns;
+        columns["ts"] = BuildTimestampStats(TInstant::MicroSeconds(1), TInstant::MicroSeconds(3));
+        UNIT_ASSERT(MatchPredicate(columns, predicate));
+        columns["ts"] = BuildTimestampStats(TInstant::MicroSeconds(1), TInstant::MicroSeconds(2));
+        UNIT_ASSERT(!MatchPredicate(columns, predicate));
+    }
+
     Y_UNIT_TEST(UuidStatsComparators) {
         const TString lo = TString(16, '\x10');
         const TString hi = TString(16, '\x20');

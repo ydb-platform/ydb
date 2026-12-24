@@ -65,12 +65,18 @@ PY_SRCS(
     app.py
 )
 
+ALL_RESOURCE_FILES_FROM_DIRS(
+    PREFIX ydb/tests/stability/nemesis/
+    static
+)
+
 DEPENDS(
     ydb/tools/cfg/bin
     ydb/tests/tools/nemesis/driver
 )
 
 PEERDIR(
+    library/python/resource
     ydb/tests/tools/nemesis/library
     ydb/tests/library
     ydb/tests/library/stability

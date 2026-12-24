@@ -45,7 +45,7 @@ public:
             {"generation", Generation});
         NumWritesRemaining = 15 + RandomNumber<size_t>(10);
         MaxWritesInFlight = 1 + RandomNumber<size_t>(5);
-        SendToProxy(TDuration::MilliSeconds(100 + RandomNumber(100u)), new TEvBlobStorage::TEvStatus(TInstant::Max()));
+        SendToProxy(TDuration::MilliSeconds(100 + RandomNumber(100u)), NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max()));
     }
 
     void Handle(TEvBlobStorage::TEvStatusResult::TPtr ev) {
@@ -63,7 +63,7 @@ public:
         if (Generation == 1) {
             IssueDiscover();
         } else {
-            SendToProxy(TDuration::MilliSeconds(100), new TEvBlobStorage::TEvBlock(TabletId, Generation - 1, TInstant::Max()));
+            SendToProxy(TDuration::MilliSeconds(100), NActors::NewEvent<TEvBlobStorage::TEvBlock>(TabletId, Generation - 1, TInstant::Max()));
         }
     }
 
@@ -81,7 +81,7 @@ public:
     }
 
     void IssueDiscover() {
-        SendToProxy(TDuration::MilliSeconds(100), new TEvBlobStorage::TEvDiscover(TabletId, 0, false, false, TInstant::Max(), 0, true));
+        SendToProxy(TDuration::MilliSeconds(100), NActors::NewEvent<TEvBlobStorage::TEvDiscover>(TabletId, 0, false, false, TInstant::Max(), 0, true));
     }
 
     void Handle(TEvBlobStorage::TEvDiscoverResult::TPtr ev) {
@@ -100,7 +100,7 @@ public:
     void IssueRangeRead() {
         const TLogoBlobID from(TabletId, Generation - 1, 0, 0, 0, 0);
         const TLogoBlobID to(TabletId, Generation - 1, Max<ui32>(), 0, TLogoBlobID::MaxBlobSize, TLogoBlobID::MaxCookie);
-        auto msg = std::make_unique<TEvBlobStorage::TEvRange>(TabletId, from, to, true, TInstant::Max(), true);
+        auto msg = NActors::MakeEventUnique<TEvBlobStorage::TEvRange>(TabletId, from, to, true, TInstant::Max(), true);
         YDB_LOG_DEBUG_COMP(NActorsServices::TEST, "Sending",
             {"prefix", Prefix},
             {"TEvRange", msg->ToString()});
@@ -114,7 +114,7 @@ public:
         UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrProto::OK, ev->Get()->Print(false));
         TDuration timeout = TDuration::MilliSeconds(100);
         for (const auto& item : ev->Get()->Responses) {
-            SendToProxy(timeout, new TEvBlobStorage::TEvGet(item.Id, 0, 0, TInstant::Max(),
+            SendToProxy(timeout, NActors::NewEvent<TEvBlobStorage::TEvGet>(item.Id, 0, 0, TInstant::Max(),
                 NKikimrBlobStorage::EGetHandleClass::FastRead, true));
             timeout += TDuration::MilliSeconds(10);
             ++ReadsInFlight;
@@ -153,7 +153,7 @@ public:
         if (Generation == 1) {
             IssueWrites();
         } else {
-            auto msg = std::make_unique<TEvBlobStorage::TEvCollectGarbage>(TabletId, Generation, 1, 0, true,
+            auto msg = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(TabletId, Generation, 1, 0, true,
                 Generation - 1, Max<ui32>(), nullptr, nullptr, TInstant::Max(), false, TWriteSource::Unknown, false);
             YDB_LOG_DEBUG_COMP(NActorsServices::TEST, "Sending",
                 {"prefix", Prefix},
@@ -185,7 +185,7 @@ public:
             YDB_LOG_DEBUG_COMP(NActorsServices::TEST, "Sending TEvPut",
                 {"prefix", Prefix},
                 {"id", id});
-            SendToProxy(Quoter.Take(TActivationContext::Monotonic(), 1), new TEvBlobStorage::TEvPut(id, buffer, TInstant::Max()));
+            SendToProxy(Quoter.Take(TActivationContext::Monotonic(), 1), NActors::NewEvent<TEvBlobStorage::TEvPut>(id, buffer, TInstant::Max()));
             Inflight.emplace(id, std::move(buffer));
         }
         if (!NumWritesRemaining && Inflight.empty()) {
@@ -207,7 +207,7 @@ public:
     }
 
     void Handle(TEvents::TEvPoison::TPtr ev) {
-        TActivationContext::Send(new IEventHandle(EvFinished, 0, ev->Sender, SelfId(), {}, 0));
+        TActivationContext::Send(IEventHandle::Create(EvFinished, 0, ev->Sender, SelfId(), {}, 0));
         PassAway();
     }
 

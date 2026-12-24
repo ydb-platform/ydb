@@ -1,3 +1,4 @@
+#include <ydb/core/blobstorage/ut_blobstorage/lib/common.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/ut_helpers.h>
 #include <ydb/core/blobstorage/vdisk/hullop/blobstorage_hullactor.h>
 #include <ydb/core/blobstorage/vdisk/hullop/blobstorage_hullcompact.h>
@@ -42,6 +43,50 @@ namespace {
             << " p50_us=" << percentile(500)
             << " p99_us=" << percentile(990)
             << " p99.9_us=" << percentile(999) << Endl;
+    }
+
+    void RunVMultiPut() {
+        constexpr ui32 batchSize = 16;
+        static_assert(Prefill % batchSize == 0 && Writes % batchSize == 0);
+        TEnvironmentSetup env(true, GetErasureTypeByString("none"));
+        const auto test = InitTest(env);
+        const auto disk = test.Info->GetVDiskId(0);
+        const auto queue = env.CreateQueueActor(disk, NKikimrBlobStorage::PutTabletLog, 0);
+        const TString payload(PayloadBytes, 'x');
+        const auto put = [&](ui64 first) {
+            auto request = std::make_unique<TEvBlobStorage::TEvVMultiPut>(
+                disk, TInstant::Max(), NKikimrBlobStorage::TabletLog, false, &first);
+            for (ui32 i = 0; i < batchSize; ++i) {
+                const TLogoBlobID id(1000, 1, first + i + 1, 0, PayloadBytes, 0, 1);
+                request->AddVPut(id, TRcBuf(payload), nullptr, false, false, false, nullptr, {}, false);
+            }
+            env.Runtime->Send(IEventHandle::Create(queue, test.Edge, request.release()), queue.NodeId());
+            auto reply = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVMultiPutResult>(
+                test.Edge, false, env.Runtime->GetClock() + TDuration::Seconds(10));
+            Y_ABORT_UNLESS(reply);
+            const auto& record = reply->Get()->Record;
+            Y_ABORT_UNLESS(record.GetStatus() == NKikimrProto::OK && record.HasCookie()
+                && record.GetCookie() == first && record.ItemsSize() == batchSize, "%s", record.ShortDebugString().c_str());
+            for (const auto& item : record.GetItems()) {
+                Y_ABORT_UNLESS(item.GetStatus() == NKikimrProto::OK);
+            }
+        };
+        for (ui32 first = 0; first < Prefill; first += batchSize) {
+            put(first);
+        }
+
+        std::vector<double> samples;
+        samples.reserve(Writes / batchSize);
+        const auto start = TClock::now();
+        for (ui32 first = Prefill; first < Prefill + Writes; first += batchSize) {
+            const auto sent = TClock::now();
+            put(first);
+            samples.push_back(std::chrono::duration<double, std::micro>(TClock::now() - sent).count());
+        }
+        const auto seconds = std::chrono::duration<double>(TClock::now() - start).count();
+        Cout << "vmultiput batch_size=" << batchSize << " payload_bytes=" << PayloadBytes
+            << " writes=" << Writes << " items_per_sec=" << Writes / seconds << Endl;
+        ReportLatency("vmultiput", std::move(samples));
     }
 
     ui32 Run(bool enableBTree) {
@@ -123,7 +168,7 @@ namespace {
                 if (samples) {
                     sent[slot] = TClock::now();
                 }
-                runtime.Send(new IEventHandle(queue, edge, event.release()), queue.NodeId());
+                runtime.Send(IEventHandle::Create(queue, edge, event.release()), queue.NodeId());
             };
             const ui32 depth = Min(count, QueueDepth);
             for (ui32 slot = 0; slot < depth; ++slot) {
@@ -197,7 +242,11 @@ namespace {
     }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && TStringBuf(argv[1]) == "--vmultiput") {
+        RunVMultiPut();
+        return 0;
+    }
     const ui32 skipListRecords = Run(false);
     const ui32 btreeRecords = Run(true);
     Y_ABORT_UNLESS(skipListRecords == btreeRecords, "captured segments differ in size");

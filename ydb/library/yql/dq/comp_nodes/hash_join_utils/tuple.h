@@ -207,6 +207,31 @@ struct TTupleLayout {
         return mask;
     }
 
+    bool CanHaveNullKey() const {
+        if (!HasEqualNullsKeys) {
+            return KeyColumnsNum != 0;
+        }
+        for (ui32 col = 0; col < KeyColumnsNum; ++col) {
+            if (!EqualNullsKeyMask.Get(col)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool HasNullKey(const ui8* row) const {
+        const ui32 bytes = (KeyColumnsNum + 7) / 8;
+        for (ui32 byteN = 0; byteN < bytes; ++byteN) {
+            const ui32 rem = KeyColumnsNum - byteN * 8;
+            const ui8 mask = rem >= 8 ? 0xFFu : static_cast<ui8>((1u << rem) - 1);
+            const ui8 reqMask = HasEqualNullsKeys ? static_cast<ui8>(mask & ~GetEqualNullsMaskByte(byteN)) : mask;
+            if ((ReadUnaligned<ui8>(row + BitmaskOffset + byteN) & reqMask) != reqMask) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void NormalizeEqualNullsFixedKeys(ui8* res) const {
         if (Y_LIKELY(!HasEqualNullsKeys)) {
             return;

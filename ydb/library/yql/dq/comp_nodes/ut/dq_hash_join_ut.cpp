@@ -1655,6 +1655,59 @@ TJoinTestData InnerJoinEqualNullsAfterTupleKeyLeftIsBuildTestData() {
 }
 
 // Without EqualNullsKeys, NULL keys are allowed in the input but never match.
+TJoinTestData NarrowNullBuildKeysTestData(EJoinKind kind, NMiniKQL::EBuildSide buildSide, bool allNullBuild) {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+
+    TVector<std::optional<ui32>> leftKeys = {1, std::nullopt, 2, std::nullopt};
+    TVector<std::optional<ui32>> rightKeys = allNullBuild
+        ? TVector<std::optional<ui32>>{std::nullopt, std::nullopt}
+        : TVector<std::optional<ui32>>{std::nullopt, 1, std::nullopt, 3};
+
+    if (buildSide == NMiniKQL::EBuildSide::Left && allNullBuild) {
+        std::swap(leftKeys, rightKeys);
+    }
+
+    td.Left = ConvertVectorsToTuples(setup, leftKeys);
+    td.Right = ConvertVectorsToTuples(setup, rightKeys);
+    td.LeftKeyColmns = {0};
+    td.RightKeyColmns = {0};
+    td.Kind = kind;
+    td.JoinSettings.BuildSide = buildSide;
+
+    if (kind == EJoinKind::LeftSemi || kind == EJoinKind::LeftOnly) {
+        TVector<std::optional<ui32>> exp;
+        for (const auto& lk : leftKeys) {
+            bool matched = lk.has_value() && std::find(rightKeys.begin(), rightKeys.end(), lk) != rightKeys.end();
+            if ((kind == EJoinKind::LeftSemi) == matched) {
+                exp.push_back(lk);
+            }
+        }
+        td.Result = ConvertVectorsToTuples(setup, exp);
+        td.Renames = {{0, EJoinSide::kLeft}};
+    } else {
+        TVector<std::optional<ui32>> expL;
+        TVector<std::optional<ui32>> expR;
+        for (const auto& lk : leftKeys) {
+            bool matched = false;
+            for (const auto& rk : rightKeys) {
+                if (lk.has_value() && rk.has_value() && *lk == *rk) {
+                    expL.push_back(lk);
+                    expR.push_back(rk);
+                    matched = true;
+                }
+            }
+            if (!matched && kind == EJoinKind::Left) {
+                expL.push_back(lk);
+                expR.push_back(std::nullopt);
+            }
+        }
+        td.Result = ConvertVectorsToTuples(setup, expL, expR);
+        td.Renames = {{0, EJoinSide::kLeft}, {0, EJoinSide::kRight}};
+    }
+    return td;
+}
+
 TJoinTestData InnerJoinNullKeysDoNotMatchByDefaultTestData() {
     TJoinTestData td;
     auto& setup = *td.Setup;
@@ -3925,6 +3978,16 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
 
     Y_UNIT_TEST_TWIN(TestInnerJoinNullKeysDoNotMatchByDefault, BlockJoin) {
         Test(InnerJoinNullKeysDoNotMatchByDefaultTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestNarrowNullBuildKeysAllJoinKinds, BlockJoin) {
+        for (EJoinKind kind : {EJoinKind::Inner, EJoinKind::Left, EJoinKind::LeftSemi, EJoinKind::LeftOnly}) {
+            for (NMiniKQL::EBuildSide buildSide : {NMiniKQL::EBuildSide::Right, NMiniKQL::EBuildSide::Left}) {
+                for (bool allNullBuild : {false, true}) {
+                    Test(NarrowNullBuildKeysTestData(kind, buildSide, allNullBuild), BlockJoin);
+                }
+            }
+        }
     }
 
     Y_UNIT_TEST_TWIN(TestInnerJoinDoubleKeys, BlockJoin) {

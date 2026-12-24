@@ -445,8 +445,9 @@ template <TSpillerSettings Settings> class TAnyRows {
     };
 
   public:
-    TAnyRows(const TSides<const NPackedTuple::TTupleLayout*>& layouts, ESide side)
+    TAnyRows(const TSides<const NPackedTuple::TTupleLayout*>& layouts, ESide side, bool dropNullKeys = false)
         : Layout_(layouts.SelectSide(side))
+        , DropNullKeys_(dropNullKeys)
         , Filters_(Settings.Buckets)
     {
         if (side == ESide::Probe) {
@@ -473,6 +474,9 @@ template <TSpillerSettings Settings> class TAnyRows {
                 return false;
             case NYql::NUdf::EFetchStatus::Ok:
                 for (TSingleTuple row : GetPayload(page)) {
+                    if (DropNullKeys_ && Layout_->HasNullKey(row.PackedData)) {
+                        continue;
+                    }
                     AddRow(input, row, canSpill);
                 }
                 break;
@@ -521,6 +525,9 @@ template <TSpillerSettings Settings> class TAnyRows {
 
     void AddBuildPage(const TPackResult& page) {
         for (TSingleTuple row : page) {
+            if (DropNullKeys_ && Layout_->HasNullKey(row.PackedData)) {
+                continue;
+            }
             if (CanMatch(row)) {
                 auto& keys = Filters_[Settings.BucketIndex(row)].Keys;
                 if (!InsertKey(keys, Unique_, row)) {
@@ -642,6 +649,7 @@ template <TSpillerSettings Settings> class TAnyRows {
     }
 
     const NPackedTuple::TTupleLayout* Layout_;
+    const bool DropNullKeys_;
     TMKQLVector<TFilter> Filters_;
     THolder<NPackedTuple::TTupleLayout> KeyLayout_;
     TBucket Unique_;
@@ -901,6 +909,13 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
         return false;
     }
 
+    bool DropsNullKeyBuildRows() const {
+        if constexpr (PreservedRowsInBuildTable() || Join.Mark) {
+            return false;
+        }
+        return Layouts_.Build->CanHaveNullKey();
+    }
+
     void PrepareRows(TPackResult& pack, ESide side) {
         if constexpr (Join.Mark) {
             Mark_->Prepare(pack, side);
@@ -924,7 +939,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
             return state.Build.FetchRow();
         }
         if (!AnyRows_) {
-            AnyRows_.emplace(Layouts_, ESide::Build);
+            AnyRows_.emplace(Layouts_, ESide::Build, DropsNullKeyBuildRows());
         }
         if (!AnyRows_->Partition(state.Build, state.Spiller, !!Spiller_)) {
             return Yield{};
@@ -1102,7 +1117,11 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                     break;
                 }
                 }
+                const bool dropsNullKeyBuildRows = DropsNullKeyBuildRows();
                 for (TSingleTuple tuple: *state.Pack) { 
+                    if (dropsNullKeyBuildRows && Layouts_.Build->HasNullKey(tuple.PackedData)) {
+                        continue;
+                    }
                     state.Spiller.AddRow(tuple); 
                     if constexpr (Join.Mark) {
                         Mark_->AddBuildRow(tuple);
@@ -1348,7 +1367,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                         StartProbeReplay(pair, std::move(*pair.Buckets.ResidentBuild));
                     } else {
                         if (Any_.Build) {
-                            AnyRows_.emplace(Layouts_, ESide::Build);
+                            AnyRows_.emplace(Layouts_, ESide::Build, DropsNullKeyBuildRows());
                         }
                         StartBuildReads(std::get<TFutureTableData>(pair.Table), pair.Buckets.Build);
                     }

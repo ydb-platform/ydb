@@ -179,7 +179,7 @@ namespace NKikimr::NStorage {
                     return RecoverVotingExit();
                 }
                 if (Self->LocalCommittedStorageConfig) {
-                    InvokeOtherActor(*Self, &TDistributedConfigKeeper::FanOutReversePush, Self->LocalCommittedStorageConfig.get(), true);
+                    InvokeOtherActor(*Self, &TDistributedConfigKeeper::FanOutReversePush, Self->LocalCommittedStorageConfig.get(), true, std::nullopt);
                 }
                 if (std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
                     return RecoverVotingExit();
@@ -484,15 +484,19 @@ namespace NKikimr::NStorage {
                 throw TExError() << "Unhandled request";
             },
             [&](TCollectDisconnectedPileConfig& op) {
+                if (Self->CommittedStorageConfig && TStorageConfigMeta(*Self->CommittedStorageConfig) == op.Expected) {
+                    return PropagateDisconnectedPileConfig(Self->CommittedStorageConfig);
+                }
                 TEvScatter task;
-                task.MutableCollectConfigs();
+                task.MutableCollectConfigs()->MutableRequestedPublishedConfig()->CopyFrom(op.Expected);
                 IssueScatterTask(std::move(task), [this, &op](TEvGather *res) {
                     if (!res->HasCollectConfigs() || res->GetCollectConfigs().GetMetadataOnly()) {
                         throw TExError() << "Incorrect CollectConfigs response";
                     }
-                    // Metadata is a hint. Only a published copy can be relayed without quorum.
-                    NKikimrBlobStorage::TStorageConfig *committed = nullptr;
-                    for (auto& item : *res->MutableCollectConfigs()->MutableCommittedConfigs()) {
+                    op.Retry = false;
+                    auto *response = res->MutableCollectConfigs();
+                    auto *committed = response->HasPublishedConfig() ? response->MutablePublishedConfig() : nullptr;
+                    for (auto& item : *response->MutableCommittedConfigs()) {
                         const auto& config = item.GetConfig();
                         if (!item.DisksSize() || config.GetGeneration() < op.Expected.GetGeneration()) {
                             continue;
@@ -503,29 +507,22 @@ namespace NKikimr::NStorage {
                         committed = item.MutableConfig();
                     }
                     if (!committed) {
-                        // A child can report the new generation before its checkpoint write completes.
-                        if (op.Outdated || res->GetCollectConfigs().ErrorsSize()) {
-                            InvokeOtherActor(*Self, &TDistributedConfigKeeper::ScheduleConfigPropagationRetry);
+                        // Retry incomplete collections. Applied metadata alone cannot establish commitment.
+                        THashSet<TNodeIdentifier> reported;
+                        for (const auto& group : response->GetNodes()) {
+                            for (const auto& id : group.GetNodeIds()) {
+                                reported.emplace(id);
+                            }
+                        }
+                        for (const auto& [id, node] : Self->AllBoundNodes) {
+                            if (node.Configs.back() == op.Expected && !reported.contains(id)) {
+                                op.Retry = true;
+                                throw TExRace() << "Missing configuration report from node " << id.NodeId();
+                            }
                         }
                         return Finish(TResult::OK, std::nullopt);
                     }
-                    const auto& current = *Self->StorageConfig;
-                    if (!committed->HasClusterState() || !committed->GetSelfManagementConfig().GetEnabled()
-                            || committed->GetClusterUUID() != current.GetClusterUUID()
-                            || (current.GetGeneration() && committed->GetSelfAssemblyUUID() != current.GetSelfAssemblyUUID())
-                            || !Self->CheckFingerprint(*committed) || ValidateConfig(*committed)) {
-                        throw TExError() << "Invalid committed bridge configuration";
-                    }
-                    const ui32 level = GetRequiredBridgeFeatureLevel(*committed);
-                    auto finish = [this, config = std::move(*committed)] {
-                        InvokeOtherActor(*Self, &TDistributedConfigKeeper::CheckDisconnectedPileConfig, &config);
-                        Finish(TResult::OK, std::nullopt);
-                    };
-                    if (level > GetRequiredBridgeFeatureLevel(current)) {
-                        // A disconnected pile may have missed a feature upgrade.
-                        return RequireBridgeCapability(level, {}, {}, std::move(finish));
-                    }
-                    finish();
+                    PropagateDisconnectedPileConfig(std::make_shared<NKikimrBlobStorage::TStorageConfig>(std::move(*committed)));
                 });
             },
             [&](TCollectConfigsAndPropose&) {
@@ -587,6 +584,9 @@ namespace NKikimr::NStorage {
         Y_ABORT_UNLESS(inserted);
 
         task.SetTaskId(RandomNumber<ui64>());
+        if (auto *op = std::get_if<TCollectDisconnectedPileConfig>(&Query); op && task.HasCollectBridgeCapability()) {
+            op->CapabilityTaskId = task.GetTaskId();
+        }
         task.SetCookie(cookie);
         Self->IssueScatterTask(SelfId(), std::move(task), {}, gatherDeadline);
     }
@@ -654,13 +654,64 @@ namespace NKikimr::NStorage {
         Finish(TResult::OK, std::nullopt, {}, false);
     }
 
+    void TInvokeRequestHandlerActor::ValidatePublishedBridgeConfig(const NKikimrBlobStorage::TStorageConfig& config) const {
+        const auto& current = *Self->StorageConfig;
+        if (!config.HasClusterState() || !config.GetSelfManagementConfig().GetEnabled()) {
+            throw TExError() << "Not a self-managed bridge configuration";
+        } else if (config.GetClusterUUID() != current.GetClusterUUID()) {
+            throw TExError() << "Bridge cluster UUID mismatch";
+        } else if (current.GetGeneration() && config.GetSelfAssemblyUUID() != current.GetSelfAssemblyUUID()) {
+            throw TExError() << "Bridge self-assembly UUID mismatch";
+        } else if (!Self->CheckFingerprint(config)) {
+            throw TExError() << "Invalid committed bridge configuration fingerprint";
+        } else if (const auto error = ValidateConfig(config)) {
+            throw TExError() << "Invalid committed bridge configuration: " << *error;
+        }
+    }
+
+    void TInvokeRequestHandlerActor::PropagateDisconnectedPileConfig(TStorageConfigPtr config) {
+        auto& op = std::get<TCollectDisconnectedPileConfig>(Query);
+        op.Retry = false;
+        ValidatePublishedBridgeConfig(*config);
+        const ui32 level = GetBridgeConfigWireLevel(*config);
+        op.Retry = true;
+        // A parent with a current config may have stale children on pre-upgrade sessions.
+        RequireBridgeCapability(level, {}, {}, [this, &op, config = std::move(config)] {
+            if (Self->GetDisconnectedPileConfig() == TStorageConfigMeta(*config) &&
+                    Self->CanPropagateDisconnectedPileConfig(*config)) {
+                InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyDisconnectedPileConfig, *config, op.CapabilityTaskId);
+            }
+            Finish(TResult::OK, std::nullopt);
+        });
+    }
+
     void TInvokeRequestHandlerActor::DescendCommittedStorageConfig(const TQuery::TDescendCommittedStorageConfig& request) {
         if (!Self->BridgeInfo) {
             throw TExError() << "Not in bridge mode";
         } else {
             const auto& config = request.GetCommittedStorageConfig();
             if (!Self->CommittedStorageConfig || Self->CommittedStorageConfig->GetGeneration() < config.GetGeneration()) {
-                Self->ApplyCommittedStorageConfig(config);
+                if (!Self->Scepter && NBridge::GetPileState(config.GetClusterState(), Self->SelfNodeBridgePileId)
+                        == NKikimrBridge::TClusterState::DISCONNECTED) {
+                    // A handshake can supply the missing commit after the applied generation has already propagated.
+                    // Keep the copy locally and let recovery check the tree before sending it to children.
+                    ValidatePublishedBridgeConfig(config);
+                    const auto& current = *Self->StorageConfig;
+                    if (config.GetGeneration() < current.GetGeneration() ||
+                            (config.GetGeneration() == current.GetGeneration() && config.GetFingerprint() != current.GetFingerprint())) {
+                        throw TExRace() << "Stale or conflicting committed bridge configuration";
+                    }
+                    if (config.GetGeneration() > current.GetGeneration()) {
+                        if (!Self->CanPropagateDisconnectedPileConfig(config)) {
+                            throw TExRace() << "Bound nodes missing from committed bridge configuration";
+                        }
+                        InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyStorageConfig, config);
+                    }
+                    InvokeOtherActor(*Self, &TDistributedConfigKeeper::StoreCommittedStorageConfig, config);
+                    Self->BridgeConfigCheckPending = true;
+                } else {
+                    Self->ApplyCommittedStorageConfig(config);
+                }
             }
             Finish(TResult::OK, std::nullopt);
         }
@@ -1138,7 +1189,12 @@ namespace NKikimr::NStorage {
                     SendInvokeResult(std::move(response), op.SessionId);
                 }
             },
-            [&](TCollectDisconnectedPileConfig&) {},
+            [&](TCollectDisconnectedPileConfig& op) {
+                if (status != TResult::OK && op.Retry && InvokePipelineGeneration == Self->InvokePipelineGeneration &&
+                        Self->GetDisconnectedPileConfig() == op.Expected) {
+                    InvokeOtherActor(*Self, &TDistributedConfigKeeper::ScheduleConfigPropagationRetry);
+                }
+            },
             [&](TCollectConfigsAndPropose&) {
                 if (InvokePipelineGeneration == Self->InvokePipelineGeneration && status == TResult::OK) {
                     Self->ConfigRecoveryScheduled = false;

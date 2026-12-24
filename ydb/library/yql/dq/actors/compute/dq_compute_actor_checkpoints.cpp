@@ -10,38 +10,7 @@
 #include <algorithm>
 #include <utility>
 
-#define LOG_T(s) \
-    LOG_TRACE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, "[" << GraphId << "] Task: " << Task.GetId() << ". " << s)
-#define LOG_D(s) \
-    LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, "[" << GraphId << "] Task: " << Task.GetId() << ". " << s)
-#define LOG_I(s) \
-    LOG_INFO_S(*NActors::TlsActivationContext,  NKikimrServices::KQP_COMPUTE, "[" << GraphId << "] Task: " << Task.GetId() << ". " << s)
-#define LOG_W(s) \
-    LOG_WARN_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, "[" << GraphId << "] Task: " << Task.GetId() << ". " << s)
-#define LOG_E(s) \
-    LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, "[" << GraphId << "] Task: " << Task.GetId() << ". " << s)
-
-#define LOG_CP_T(сheckpoint, s) \
-    LOG_T("[Checkpoint " << MakeStringForLog(сheckpoint) << "] " << s)
-#define LOG_CP_D(сheckpoint, s) \
-    LOG_D("[Checkpoint " << MakeStringForLog(сheckpoint) << "] " << s)
-#define LOG_CP_I(сheckpoint, s) \
-    LOG_I("[Checkpoint " << MakeStringForLog(сheckpoint) << "] " << s)
-#define LOG_CP_W(сheckpoint, s) \
-    LOG_W("[Checkpoint " << MakeStringForLog(сheckpoint) << "] " << s)
-#define LOG_CP_E(сheckpoint, s) \
-    LOG_E("[Checkpoint " << MakeStringForLog(сheckpoint) << "] " << s)
-
-#define LOG_PCP_T(s) \
-    LOG_CP_T(*PendingSaveStateCheckpoint.Checkpoint, s)
-#define LOG_PCP_D(s) \
-    LOG_CP_D(*PendingSaveStateCheckpoint.Checkpoint, s)
-#define LOG_PCP_I(s) \
-    LOG_CP_I(*PendingSaveStateCheckpoint.Checkpoint, s)
-#define LOG_PCP_W(s) \
-    LOG_CP_W(*PendingSaveStateCheckpoint.Checkpoint, s)
-#define LOG_PCP_E(s) \
-    LOG_CP_E(*PendingSaveStateCheckpoint.Checkpoint, s)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
 namespace NYql::NDq {
 
@@ -353,8 +322,12 @@ bool TDqComputeActorCheckpoints::ShouldIgnoreOldCoordinator(const E& ev, bool ve
     Y_ABORT_UNLESS(!verifyOnGenerationFromFuture || !CheckpointCoordinator || generation <= CheckpointCoordinator->Generation,
         "Got incorrect checkpoint coordinator generation: %lu > %lu", generation, CheckpointCoordinator->Generation);
     if (CheckpointCoordinator && generation < CheckpointCoordinator->Generation) {
-        LOG_W("Ignoring event " << ev->Get()->ToStringHeader() << " from previous coordinator: "
-            << generation << " < " << CheckpointCoordinator->Generation);
+        YDB_LOG_WARN("Ignoring event from previous <",
+            {"graphId", GraphId},
+            {"task", Task.GetId()},
+            {"#_ev->Get()->ToStringHeader", ev->Get()->ToStringHeader()},
+            {"coordinator", generation},
+            {"#_CheckpointCoordinator->Generation", CheckpointCoordinator->Generation});
         return true;
     }
     return false;
@@ -365,7 +338,11 @@ void TDqComputeActorCheckpoints::Handle(TEvDqCompute::TEvNewCheckpointCoordinato
         return;
     }
     const ui64 newGeneration = ev->Get()->Record.GetGeneration();
-    LOG_D("Got TEvNewCheckpointCoordinator event: generation " << newGeneration << ", actorId: " << ev->Sender);
+    YDB_LOG_DEBUG("Got TEvNewCheckpointCoordinator event: generation",
+        {"graphId", GraphId},
+        {"task", Task.GetId()},
+        {"newGeneration", newGeneration},
+        {"actorId", ev->Sender});
 
     if (CheckpointCoordinator && CheckpointCoordinator->Generation == newGeneration) { // The same message. It was retry from coordinator.
         Y_ABORT_UNLESS(CheckpointCoordinator->ActorId == ev->Sender, "there shouldn't be two different checkpoint coordinators with the same generation");
@@ -374,9 +351,15 @@ void TDqComputeActorCheckpoints::Handle(TEvDqCompute::TEvNewCheckpointCoordinato
     }
 
     if (CheckpointCoordinator) {
-        LOG_T("Replace stale checkpoint coordinator (generation = " << CheckpointCoordinator->Generation << ") with a new one");
+        YDB_LOG_TRACE("Replace stale checkpoint coordinator (generation with a new one",
+            {"graphId", GraphId},
+            {"task", Task.GetId()},
+            {"#_CheckpointCoordinator->Generation", CheckpointCoordinator->Generation});
     } else {
-        LOG_T("Assign checkpoint coordinator (generation = " << newGeneration << ")");
+        YDB_LOG_TRACE("Assign checkpoint coordinator (generation",
+            {"graphId", GraphId},
+            {"task", Task.GetId()},
+            {"newGeneration", newGeneration});
     }
 
     CheckpointCoordinator = TCheckpointCoordinatorId(ev->Sender, newGeneration);
@@ -387,12 +370,18 @@ void TDqComputeActorCheckpoints::Handle(TEvDqCompute::TEvNewCheckpointCoordinato
     EventsQueue.Send(new TEvDqCompute::TEvNewCheckpointCoordinatorAck());
 
     if (PendingCommitCheckpoint) {
-        LOG_CP_W(*PendingCommitCheckpoint.Checkpoint, "Drop pending commit checkpoint since coordinator is stale");
+        YDB_LOG_WARN("[Checkpoint Drop pending commit checkpoint since coordinator is stale",
+            {"graphId", GraphId},
+            {"task", Task.GetId()},
+            {"#_MakeStringForLog(*PendingCommitCheckpoint.Checkpoint)", MakeStringForLog(*PendingCommitCheckpoint.Checkpoint)});
     }
 
     const bool resumeInputs = PendingSaveStateCheckpoint;
     if (resumeInputs) {
-        LOG_PCP_W("Drop pending save state checkpoint since coordinator is stale");
+        YDB_LOG_WARN("[Checkpoint Drop pending save state checkpoint since coordinator is stale",
+            {"graphId", GraphId},
+            {"task", Task.GetId()},
+            {"#_MakeStringForLog(*PendingSaveStateCheckpoint.Checkpoint)", MakeStringForLog(*PendingSaveStateCheckpoint.Checkpoint)});
     }
 
     PendingCommitCheckpoint.Clear();
@@ -418,7 +407,10 @@ void TDqComputeActorCheckpoints::Handle(TEvDqCompute::TEvInjectCheckpoint::TPtr&
     YQL_ENSURE(!PendingSaveStateCheckpoint);
 
     StartCheckpoint(ev->Get()->Record.GetCheckpoint());
-    LOG_PCP_D("TEvInjectCheckpoint");
+    YDB_LOG_DEBUG("[Checkpoint TEvInjectCheckpoint",
+        {"graphId", GraphId},
+        {"task", Task.GetId()},
+        {"#_MakeStringForLog(*PendingSaveStateCheckpoint.Checkpoint)", MakeStringForLog(*PendingSaveStateCheckpoint.Checkpoint)});
     ComputeActor->ResumeExecution(EResumeSource::CheckpointInject);
 }
 
@@ -445,7 +437,11 @@ void TDqComputeActorCheckpoints::Handle(TEvDqCompute::TEvRestoreFromCheckpoint::
     CheckpointContext->LastCommittedCheckpoint.Clear();
     StateLoadPlan = ev->Get()->Record.GetStateLoadPlan();
     const auto& checkpoint = ev->Get()->Record.GetCheckpoint();
-    LOG_CP_D(checkpoint, "TEvRestoreFromCheckpoint, StateLoadPlan = " << StateLoadPlan);
+    YDB_LOG_DEBUG("[Checkpoint TEvRestoreFromCheckpoint, StateLoadPlan",
+        {"graphId", GraphId},
+        {"task", Task.GetId()},
+        {"#_MakeStringForLog(checkpoint)", MakeStringForLog(checkpoint)},
+        {"stateLoadPlan", StateLoadPlan});
     switch (StateLoadPlan.GetStateType()) {
         case NDqProto::NDqStateLoadPlan::STATE_TYPE_EMPTY: {
             EventsQueue.Send(MakeHolder<TEvDqCompute::TEvRestoreFromCheckpointResult>(checkpoint, Task.GetId(), NDqProto::TEvRestoreFromCheckpointResult::OK, NYql::TIssues{}), ev->Cookie);
@@ -482,7 +478,11 @@ void TDqComputeActorCheckpoints::Handle(TEvDqCompute::TEvRestoreFromCheckpoint::
         default: {
             auto message = TStringBuilder() << "Unsupported state type: "
                   << NDqProto::NDqStateLoadPlan::EStateType_Name(StateLoadPlan.GetStateType()) << " (" << static_cast<int>(StateLoadPlan.GetStateType()) << ")";
-            LOG_CP_E(checkpoint, message);
+            YDB_LOG_ERROR("[Checkpoint",
+                {"graphId", GraphId},
+                {"task", Task.GetId()},
+                {"#_MakeStringForLog(checkpoint)", MakeStringForLog(checkpoint)},
+                {"message", message});
             NYql::TIssues issues;
             issues.AddIssue(message);
             EventsQueue.Send(MakeHolder<TEvDqCompute::TEvRestoreFromCheckpointResult>(checkpoint, Task.GetId(), NDqProto::TEvRestoreFromCheckpointResult::INTERNAL_ERROR, issues), ev->Cookie);
@@ -505,21 +505,32 @@ void TDqComputeActorCheckpoints::Handle(TEvDqCompute::TEvGetTaskStateResult::TPt
     }
 
     if (!ev->Get()->Issues.Empty()) {
-        LOG_CP_E(checkpoint, "TEvGetTaskStateResult error: " << ev->Get()->Issues.ToOneLineString());
+        YDB_LOG_ERROR("[Checkpoint TEvGetTaskStateResult",
+            {"graphId", GraphId},
+            {"task", Task.GetId()},
+            {"#_MakeStringForLog(checkpoint)", MakeStringForLog(checkpoint)},
+            {"error", ev->Get()->Issues.ToOneLineString()});
         EventsQueue.Send(MakeHolder<TEvDqCompute::TEvRestoreFromCheckpointResult>(checkpoint, Task.GetId(), NDqProto::TEvRestoreFromCheckpointResult::STORAGE_ERROR, ev->Get()->Issues), ev->Cookie);
         return;
     }
 
     if (ev->Get()->States.size() != taskIdsSize) {
         auto message = TStringBuilder() << "TEvGetTaskStateResult unexpected states count: " << ev->Get()->States.size() << ", expected: " << taskIdsSize;
-        LOG_CP_E(checkpoint, message);
+        YDB_LOG_ERROR("[Checkpoint",
+            {"graphId", GraphId},
+            {"task", Task.GetId()},
+            {"#_MakeStringForLog(checkpoint)", MakeStringForLog(checkpoint)},
+            {"message", message});
         NYql::TIssues issues;
         issues.AddIssue(message);
         EventsQueue.Send(MakeHolder<TEvDqCompute::TEvRestoreFromCheckpointResult>(checkpoint, Task.GetId(), NDqProto::TEvRestoreFromCheckpointResult::STORAGE_ERROR, issues), ev->Cookie);
         return;
     }
 
-    LOG_CP_D(checkpoint, "TEvGetTaskStateResult: restoring state");
+    YDB_LOG_DEBUG("[Checkpoint TEvGetTaskStateResult: restoring state",
+        {"graphId", GraphId},
+        {"task", Task.GetId()},
+        {"#_MakeStringForLog(checkpoint)", MakeStringForLog(checkpoint)});
     RestoringTaskRunnerForCheckpoint = checkpoint;
     RestoringTaskRunnerForEvent = ev->Cookie;
     if (StateLoadPlan.GetStateType() == NDqProto::NDqStateLoadPlan::STATE_TYPE_OWN) {
@@ -540,14 +551,21 @@ void TDqComputeActorCheckpoints::AfterStateLoading(const TMaybe<TString>& error)
     auto& checkpoint = RestoringTaskRunnerForCheckpoint;
     if (error.Defined()) {
         auto message = TStringBuilder() << "Failed to load state: " << error << ", ABORTED";
-        LOG_CP_E(checkpoint, message);
+        YDB_LOG_ERROR("[Checkpoint",
+            {"graphId", GraphId},
+            {"task", Task.GetId()},
+            {"#_MakeStringForLog(checkpoint)", MakeStringForLog(checkpoint)},
+            {"message", message});
         NYql::TIssues issues;
         issues.AddIssue(message);
         EventsQueue.Send(MakeHolder<TEvDqCompute::TEvRestoreFromCheckpointResult>(checkpoint, Task.GetId(), NDqProto::TEvRestoreFromCheckpointResult::INTERNAL_ERROR, issues), RestoringTaskRunnerForEvent);
         return;
     }
     EventsQueue.Send(MakeHolder<TEvDqCompute::TEvRestoreFromCheckpointResult>(checkpoint, Task.GetId(), NDqProto::TEvRestoreFromCheckpointResult::OK, NYql::TIssues{}), RestoringTaskRunnerForEvent);
-    LOG_CP_D(checkpoint, "Checkpoint state restored");
+    YDB_LOG_DEBUG("[Checkpoint Checkpoint state restored",
+        {"graphId", GraphId},
+        {"task", Task.GetId()},
+        {"#_MakeStringForLog(checkpoint)", MakeStringForLog(checkpoint)});
 }
 
 void TDqComputeActorCheckpoints::Handle(TEvDqCompute::TEvRun::TPtr& ev) {
@@ -567,7 +585,10 @@ void TDqComputeActorCheckpoints::Handle(TEvDqCompute::TEvCommitState::TPtr& ev) 
     PendingCommitCheckpoint = ev->Get()->Record.GetCheckpoint();
     PendingCommitCheckpoint.Cookie = ev->Cookie;
     StartSlowCheckpointsMonitoring();
-    LOG_CP_D(*PendingCommitCheckpoint.Checkpoint, "TEvCommitState");
+    YDB_LOG_DEBUG("[Checkpoint TEvCommitState",
+        {"graphId", GraphId},
+        {"task", Task.GetId()},
+        {"#_MakeStringForLog(*PendingCommitCheckpoint.Checkpoint)", MakeStringForLog(*PendingCommitCheckpoint.Checkpoint)});
 
     ComputeActor->CommitState(*PendingCommitCheckpoint.Checkpoint);
 
@@ -577,24 +598,37 @@ void TDqComputeActorCheckpoints::Handle(TEvDqCompute::TEvCommitState::TPtr& ev) 
 }
 
 void TDqComputeActorCheckpoints::Handle(NActors::TEvents::TEvPoison::TPtr&) {
-    LOG_I("Pass Away");
+    YDB_LOG_INFO("Pass Away",
+        {"graphId", GraphId},
+        {"task", Task.GetId()});
     PassAway();
 }
 
 void TDqComputeActorCheckpoints::Handle(NActors::TEvInterconnect::TEvNodeDisconnected::TPtr& ev) {
-    LOG_D("Handle disconnected node " << ev->Get()->NodeId);
+    YDB_LOG_DEBUG("Handle disconnected node",
+        {"graphId", GraphId},
+        {"task", Task.GetId()},
+        {"#_ev->Get()->NodeId", ev->Get()->NodeId});
     EventsQueue.HandleNodeDisconnected(ev->Get()->NodeId);
 }
 
 void TDqComputeActorCheckpoints::Handle(NActors::TEvInterconnect::TEvNodeConnected::TPtr& ev) {
-    LOG_D("Handle connected node " << ev->Get()->NodeId);
+    YDB_LOG_DEBUG("Handle connected node",
+        {"graphId", GraphId},
+        {"task", Task.GetId()},
+        {"#_ev->Get()->NodeId", ev->Get()->NodeId});
     EventsQueue.HandleNodeConnected(ev->Get()->NodeId);
 }
 
 void TDqComputeActorCheckpoints::Handle(NActors::TEvents::TEvUndelivered::TPtr& ev) {
-    LOG_D("Handle undelivered");
+    YDB_LOG_DEBUG("Handle undelivered",
+        {"graphId", GraphId},
+        {"task", Task.GetId()});
     if (EventsQueue.HandleUndelivered(ev) != NYql::NDq::TRetryEventsQueue::ESessionState::WrongSession) {
-        LOG_E("TEvUndelivered: " << ev->Get()->SourceType);
+        YDB_LOG_ERROR("",
+            {"graphId", GraphId},
+            {"task", Task.GetId()},
+            {"TEvUndelivered", ev->Get()->SourceType});
     }
 }
 
@@ -620,11 +654,17 @@ void TDqComputeActorCheckpoints::Handle(NActors::TEvents::TEvWakeup::TPtr&) {
     };
 
     if (const auto& diagnostics = buildDiagnostics(PendingSaveStateCheckpoint, "PendingSaveStateCheckpoint")) {
-        LOG_W(diagnostics);
+        YDB_LOG_WARN("",
+            {"graphId", GraphId},
+            {"task", Task.GetId()},
+            {"diagnostics", diagnostics});
     }
 
     if (const auto& diagnostics = buildDiagnostics(PendingCommitCheckpoint, "PendingCommitCheckpoint")) {
-        LOG_W(diagnostics);
+        YDB_LOG_WARN("",
+            {"graphId", GraphId},
+            {"task", Task.GetId()},
+            {"diagnostics", diagnostics});
     }
 
     Schedule(SLOW_CHECKPOINT_DURATION, new NActors::TEvents::TEvWakeup());
@@ -651,9 +691,15 @@ void TDqComputeActorCheckpoints::DoCheckpoint() {
     Y_ABORT_UNLESS(CheckpointCoordinator);
     Y_ABORT_UNLESS(PendingSaveStateCheckpoint);
 
-    LOG_PCP_D("Performing task checkpoint");
+    YDB_LOG_DEBUG("[Checkpoint Performing task checkpoint",
+        {"graphId", GraphId},
+        {"task", Task.GetId()},
+        {"#_MakeStringForLog(*PendingSaveStateCheckpoint.Checkpoint)", MakeStringForLog(*PendingSaveStateCheckpoint.Checkpoint)});
     if (SaveState()) {
-        LOG_PCP_I("Injecting checkpoint barrier to outputs");
+        YDB_LOG_INFO("[Checkpoint Injecting checkpoint barrier to outputs",
+            {"graphId", GraphId},
+            {"task", Task.GetId()},
+            {"#_MakeStringForLog(*PendingSaveStateCheckpoint.Checkpoint)", MakeStringForLog(*PendingSaveStateCheckpoint.Checkpoint)});
         ComputeActor->InjectBarrierToOutputs(*PendingSaveStateCheckpoint.Checkpoint);
         ComputeActor->ResumeInputsByCheckpoint();
         TryToSavePendingCheckpoint();
@@ -669,7 +715,11 @@ bool TDqComputeActorCheckpoints::SaveState() {
         PendingSaveStateCheckpoint.SavedComputeActorState = true;
         ComputeActor->SaveState(*PendingSaveStateCheckpoint.Checkpoint, PendingSaveStateCheckpoint.ComputeActorState);
     } catch (const std::exception& e) {
-        LOG_PCP_E("Failed to save state: " << e.what());
+        YDB_LOG_ERROR("[Checkpoint Failed to save",
+            {"graphId", GraphId},
+            {"task", Task.GetId()},
+            {"#_MakeStringForLog(*PendingSaveStateCheckpoint.Checkpoint)", MakeStringForLog(*PendingSaveStateCheckpoint.Checkpoint)},
+            {"state", e.what()});
 
         auto resultEv = MakeHolder<TEvDqCompute::TEvSaveTaskStateResult>();
         *resultEv->Record.MutableCheckpoint() = *PendingSaveStateCheckpoint.Checkpoint;
@@ -682,7 +732,10 @@ bool TDqComputeActorCheckpoints::SaveState() {
         return false;
     }
 
-    LOG_PCP_T("CA state saved");
+    YDB_LOG_TRACE("[Checkpoint CA state saved",
+        {"graphId", GraphId},
+        {"task", Task.GetId()},
+        {"#_MakeStringForLog(*PendingSaveStateCheckpoint.Checkpoint)", MakeStringForLog(*PendingSaveStateCheckpoint.Checkpoint)});
     return true;
 }
 
@@ -693,7 +746,11 @@ void TDqComputeActorCheckpoints::RegisterCheckpoint(const NDqProto::TCheckpoint&
         YQL_ENSURE(PendingSaveStateCheckpoint.Checkpoint->GetGeneration() == checkpoint.GetGeneration());
         YQL_ENSURE(PendingSaveStateCheckpoint.Checkpoint->GetId() == checkpoint.GetId());
     }
-    LOG_PCP_T("Got checkpoint barrier from channel " << channelId);
+    YDB_LOG_TRACE("[Checkpoint Got checkpoint barrier from channel",
+        {"graphId", GraphId},
+        {"task", Task.GetId()},
+        {"#_MakeStringForLog(*PendingSaveStateCheckpoint.Checkpoint)", MakeStringForLog(*PendingSaveStateCheckpoint.Checkpoint)},
+        {"channelId", channelId});
     ComputeActor->ResumeExecution(EResumeSource::CheckpointRegister);
 }
 
@@ -715,8 +772,12 @@ void TDqComputeActorCheckpoints::OnSinkStateSaved(TSinkState&& state, ui64 outpu
     Y_ABORT_UNLESS(CheckpointCoordinator);
     Y_ABORT_UNLESS(checkpoint.GetGeneration() <= CheckpointCoordinator->Generation);
     if (checkpoint.GetGeneration() < CheckpointCoordinator->Generation) {
-        LOG_W("Ignoring sink[" << outputIndex << "] state saved event from previous coordinator: "
-            << checkpoint.GetGeneration() << " < " << CheckpointCoordinator->Generation);
+        YDB_LOG_WARN("Ignoring sink[ state saved event from previous <",
+            {"graphId", GraphId},
+            {"task", Task.GetId()},
+            {"outputIndex", outputIndex},
+            {"coordinator", checkpoint.GetGeneration()},
+            {"#_CheckpointCoordinator->Generation", CheckpointCoordinator->Generation});
         return;
     }
 
@@ -731,7 +792,11 @@ void TDqComputeActorCheckpoints::OnSinkStateSaved(TSinkState&& state, ui64 outpu
     state.OutputIndex = outputIndex; // Set index explicitly to avoid errors
     PendingSaveStateCheckpoint.ComputeActorState.Sinks.emplace_back(std::move(state));
     ++PendingSaveStateCheckpoint.ProcessedSinksCount;
-    LOG_PCP_T("Sink[" << outputIndex << "] state saved");
+    YDB_LOG_TRACE("[Checkpoint Sink[ state saved",
+        {"graphId", GraphId},
+        {"task", Task.GetId()},
+        {"#_MakeStringForLog(*PendingSaveStateCheckpoint.Checkpoint)", MakeStringForLog(*PendingSaveStateCheckpoint.Checkpoint)},
+        {"outputIndex", outputIndex});
 
     TryToSavePendingCheckpoint();
 }
@@ -743,9 +808,17 @@ void TDqComputeActorCheckpoints::OnSinkStateCommitted(ui64 outputIndex, const ND
     if (!PendingCommitCheckpoint || checkpoint.GetGeneration() < PendingCommitCheckpoint.Checkpoint->GetGeneration()) {
         // Stale sink commit from previous coordinator
         Y_ABORT_UNLESS(checkpoint.GetGeneration() < CheckpointCoordinator->Generation);
-        LOG_W("Ignoring sink[" << outputIndex << "] commit state event from previous coordinator: "
-            << checkpoint.GetGeneration() << " < " << CheckpointCoordinator->Generation << " because pending checkpoint "
-            << (PendingCommitCheckpoint ? TStringBuilder() << "already has generation " << PendingCommitCheckpoint.Checkpoint->GetGeneration() : TStringBuilder() << "is not set"));
+        auto addLogParams = YDB_LOG_CREATE_MESSAGE({"pendingCommitCheckpoint", static_cast<bool>(PendingCommitCheckpoint)});
+        if (PendingCommitCheckpoint) {
+            YDB_LOG_UPDATE_MESSAGE(addLogParams, {"pendingCommitCheckpointGeneration", PendingCommitCheckpoint.Checkpoint->GetGeneration()});
+        }
+        YDB_LOG_WARN("Ignoring sink commit state event from previous < because pending checkpoint already has generation",
+            {"graphId", GraphId},
+            {"task", Task.GetId()},
+            {"outputIndex", outputIndex},
+            {"coordinator", checkpoint.GetGeneration()},
+            {"#_CheckpointCoordinator->Generation", CheckpointCoordinator->Generation},
+            addLogParams);
         return;
     }
 
@@ -756,7 +829,11 @@ void TDqComputeActorCheckpoints::OnSinkStateCommitted(ui64 outputIndex, const ND
     Y_ABORT_UNLESS(inserted, "Double commit sink[%lu] state", outputIndex);
 
     ++PendingCommitCheckpoint.ProcessedSinksCount;
-    LOG_CP_T(*PendingCommitCheckpoint.Checkpoint, "Sink[" << outputIndex << "] state committed");
+    YDB_LOG_TRACE("[Checkpoint Sink[ state committed",
+        {"graphId", GraphId},
+        {"task", Task.GetId()},
+        {"#_MakeStringForLog(*PendingCommitCheckpoint.Checkpoint)", MakeStringForLog(*PendingCommitCheckpoint.Checkpoint)},
+        {"outputIndex", outputIndex});
 
     TryToFinishPendingCommitCheckpoint();
 }
@@ -778,7 +855,10 @@ void TDqComputeActorCheckpoints::TryToSavePendingCheckpoint() {
         saveTaskStateRequest->State = std::move(PendingSaveStateCheckpoint.ComputeActorState);
         Send(CheckpointStorage, std::move(saveTaskStateRequest));
 
-        LOG_PCP_D("Task checkpoint is done. Send to storage");
+        YDB_LOG_DEBUG("[Checkpoint Task checkpoint is done. Send to storage",
+            {"graphId", GraphId},
+            {"task", Task.GetId()},
+            {"#_MakeStringForLog(*PendingSaveStateCheckpoint.Checkpoint)", MakeStringForLog(*PendingSaveStateCheckpoint.Checkpoint)});
         const auto startTime = PendingSaveStateCheckpoint.CheckpointStartTime;
         PendingSaveStateCheckpoint.Clear();
         CheckpointContext->PendingSaveCheckpoint.Clear();
@@ -799,7 +879,10 @@ void TDqComputeActorCheckpoints::TryToFinishPendingCommitCheckpoint() {
 
         EventsQueue.Send(new TEvDqCompute::TEvStateCommitted(checkpoint.GetId(), checkpoint.GetGeneration(), Task.GetId()), PendingCommitCheckpoint.Cookie);
 
-        LOG_CP_D(*PendingCommitCheckpoint.Checkpoint, "Task checkpoint commit done.");
+        YDB_LOG_DEBUG("[Checkpoint Task checkpoint commit done",
+            {"graphId", GraphId},
+            {"task", Task.GetId()},
+            {"#_MakeStringForLog(*PendingCommitCheckpoint.Checkpoint)", MakeStringForLog(*PendingCommitCheckpoint.Checkpoint)});
         PendingCommitCheckpoint.Clear();
 
         if (advanced) {

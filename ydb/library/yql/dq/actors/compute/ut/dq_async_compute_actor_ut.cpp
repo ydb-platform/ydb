@@ -32,6 +32,8 @@
 
 #include "mock_lookup_factory.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
+
 
 using namespace NActors;
 
@@ -40,8 +42,6 @@ namespace NYql::NDq {
 namespace {
 static const bool TESTS_VERBOSE = getenv("TESTS_VERBOSE") != nullptr;
 static const bool TESTS_LARGE = getenv("TESTS_LARGE") != nullptr;
-#define LOG_D(stream) LOG_DEBUG_S(*ActorSystem.SingleSys(), NKikimrServices::KQP_COMPUTE, LogPrefix << stream)
-#define LOG_E(stream) LOG_ERROR_S(*ActorSystem.SingleSys(), NKikimrServices::KQP_COMPUTE, LogPrefix << stream)
 struct TMockHttpRequest : NMonitoring::IMonHttpRequest {
     TStringStream Out;
     TCgiParameters Params;
@@ -415,7 +415,9 @@ struct TAsyncCATestFixture: public NUnitTest::TBaseFixture {
         // IsPersistent
         // EnableSpilling
         TLogFunc logFunc = [this](const TString& msg) {
-            LOG_D(msg);
+            YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "",
+                {"logPrefix", LogPrefix},
+                {"msg", msg});
         };
         // DqOutputChannel is used for simulating input on CA under the test
         TDqChannelSettings settings = {
@@ -530,7 +532,10 @@ struct TAsyncCATestFixture: public NUnitTest::TBaseFixture {
     }
 
     TUnboxedValueBatch CreateRow(ui32 value, ui64 ts) {
-        LOG_D("create " << value << " " << ts);
+        YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "Create",
+            {"logPrefix", LogPrefix},
+            {"value", value},
+            {"ts", ts});
         if (IsWide) {
             TUnboxedValueBatch result(WideRowType);
             result.PushRow([&](ui32 idx) {
@@ -563,7 +568,9 @@ struct TAsyncCATestFixture: public NUnitTest::TBaseFixture {
         if (!ev) {
             throw yexception() << "Failed";
         }
-        LOG_D("Got " << ev->Get()->Record.DebugString());
+        YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "Got",
+            {"logPrefix", LogPrefix},
+            {"#_ev->Get()->Record.DebugString", ev->Get()->Record.DebugString()});
         TDqSerializedBatch sbatch;
         auto& channelData = *ev->Get()->Record.MutableChannelData();
         sbatch.Proto = std::move(*channelData.MutableData());
@@ -579,7 +586,8 @@ struct TAsyncCATestFixture: public NUnitTest::TBaseFixture {
             UNIT_ASSERT_C(watermark.Empty(), "Got unexpected in-band watermark");
             if (IsWide) {
                 if (!batch.ForEachRowWide([this, cb, columns](const NUdf::TUnboxedValue row[], ui32 width) {
-                    LOG_D("WideRow:");
+                    YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "WideRow",
+                        {"logPrefix", LogPrefix});
                     if (row) {
                         UNIT_ASSERT_EQUAL(width, columns);
                         for (ui32 col = 0; col < width; ++col) {
@@ -589,7 +597,8 @@ struct TAsyncCATestFixture: public NUnitTest::TBaseFixture {
                             }
                         }
                     } else {
-                        LOG_D("null");
+                        YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "Null",
+                            {"logPrefix", LogPrefix});
                         UNIT_ASSERT(false);
                     }
                     return true;
@@ -598,7 +607,8 @@ struct TAsyncCATestFixture: public NUnitTest::TBaseFixture {
                 }
             } else {
                 if (!batch.ForEachRow([this, cb, columns](const NUdf::TUnboxedValue& row) {
-                    LOG_D("Row:");
+                    YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "Row",
+                        {"logPrefix", LogPrefix});
                     if (row) {
                         for (ui32 col = 0; col < columns; ++col) {
                             const auto& item = row.GetElement(col);
@@ -607,10 +617,12 @@ struct TAsyncCATestFixture: public NUnitTest::TBaseFixture {
                             }
                         }
                     } else {
-                        LOG_D("null");
+                        YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "Null",
+                            {"logPrefix", LogPrefix});
                         UNIT_ASSERT(false);
                     }
-                    LOG_D("/");
+                    YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "",
+                        {"logPrefix", LogPrefix});
                     return true;
                 })) {
                     return false;
@@ -635,12 +647,16 @@ struct TAsyncCATestFixture: public NUnitTest::TBaseFixture {
     void WaitForChannelDataAck(auto channelId, auto seqNo) {
         for (;;) {
             auto ev = ActorSystem.GrabEdgeEvent<TEvDqCompute::TEvChannelDataAck>(SrcEdgeActor[channelId]);
-            LOG_D("Got ack " << ev->Get()->Record);
+            YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "Got ack",
+                {"logPrefix", LogPrefix},
+                {"#_ev->Get()->Record", ev->Get()->Record});
             UNIT_ASSERT_EQUAL(ev->Get()->Record.GetChannelId(), channelId);
             if (ev->Get()->Record.GetSeqNo() == seqNo) {
                 break;
             }
-            LOG_D("...but waiting for " << seqNo);
+            YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "...but waiting",
+                {"logPrefix", LogPrefix},
+                {"seqNo", seqNo});
         }
     }
 
@@ -693,7 +709,11 @@ struct TAsyncCATestFixture: public NUnitTest::TBaseFixture {
                 noAck = false; // final packet must be acked
             }
             evInputChannelData->Record.SetNoAck(noAck);
-            LOG_D("Sending " << packet << "/" << packets << " "  << chData);
+            YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "Sending ",
+                {"logPrefix", LogPrefix},
+                {"packet", packet},
+                {"packets", packets},
+                {"chData", chData});
             ActorSystem.Send(asyncCA, SrcEdgeActor[channelId], evInputChannelData.Release());
             if ((dqOutputChannel->IsFinished() || waitIntermediateAcks) && !noAck) {
                 WaitForChannelDataAck(dqOutputChannel->GetChannelId(), *seqNo);
@@ -709,7 +729,9 @@ struct TAsyncCATestFixture: public NUnitTest::TBaseFixture {
         chData.SetChannelId(channelId);
         chData.SetFinished(true);
         evInputChannelData->Record.SetNoAck(false);
-        LOG_D("Sending FINISH " << chData);
+        YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "Sending FINISH",
+            {"logPrefix", LogPrefix},
+            {"chData", chData});
         ActorSystem.Send(asyncCA, SrcEdgeActor[channelId], evInputChannelData.Release());
         WaitForChannelDataAck(dqOutputChannel->GetChannelId(), *seqNo);
     }
@@ -771,7 +793,9 @@ struct TAsyncCATestFixture: public NUnitTest::TBaseFixture {
                         }
                         UNIT_ASSERT_EQUAL(RowType->GetMemberName(column), "id");
                         auto data = val.Get<i32>();
-                        LOG_D(data);
+                        YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "",
+                            {"logPrefix", LogPrefix},
+                            {"data", data});
                         ++receivedData[data];
                         return true;
                     },
@@ -780,14 +804,18 @@ struct TAsyncCATestFixture: public NUnitTest::TBaseFixture {
                             UNIT_ASSERT_STRING_CONTAINS(str, "<h3>Sources</h3>");
                             UNIT_ASSERT_STRING_CONTAINS(str, LogPrefix);
                             // TODO add validation
-                            LOG_D(str);
+                            YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "",
+                                {"logPrefix", LogPrefix},
+                                {"str", str});
                         });
                     },
                     dqInputChannel))
             {}
         } catch(...) {
             DumpMonPage(asyncCA, [this](auto&& str) {
-                LOG_D(str);
+                YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "",
+                    {"logPrefix", LogPrefix},
+                    {"str", str});
             });
             throw;
         }
@@ -880,14 +908,20 @@ struct TAsyncCATestFixture: public NUnitTest::TBaseFixture {
                     if (columnName == "e.id") {
                         UNIT_ASSERT(!!val);
                         UNIT_ASSERT(val.IsEmbedded());
-                        LOG_D(column << " id = " << val.Get<i32>());
+                        YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "Id",
+                            {"logPrefix", LogPrefix},
+                            {"column", column},
+                            {"#_val.Get<i32>", val.Get<i32>()});
                         col0 = val.Get<i32>();
                         ++receivedData[val.Get<i32>()];
                     } else if (columnName == "e.ts") {
                         UNIT_ASSERT(!!val);
                         UNIT_ASSERT(val.IsEmbedded());
                         auto ts = val.Get<ui64>();
-                        LOG_D(column << " ts = " << ts);
+                        YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "Ts",
+                            {"logPrefix", LogPrefix},
+                            {"column", column},
+                            {"ts", ts});
                     } else if (columnName == "u.key") {
                         if (col0 >= MinTransformedValue && col0 <= MaxTransformedValue) {
                             UNIT_ASSERT(!!val);
@@ -895,11 +929,16 @@ struct TAsyncCATestFixture: public NUnitTest::TBaseFixture {
                             UNIT_ASSERT(!!cval);
                             UNIT_ASSERT(cval.IsEmbedded());
                             auto data = cval.Get<i32>();
-                            LOG_D(column << " key = " << data);
+                            YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "Key",
+                                {"logPrefix", LogPrefix},
+                                {"column", column},
+                                {"data", data});
                             UNIT_ASSERT_EQUAL_C(data, col0, data << "!=" << col0);
                         } else {
                             UNIT_ASSERT_C(!val, "null (1) expected for " << col0);
-                            LOG_D(column << " key IS NULL");
+                            YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "Key IS NULL",
+                                {"logPrefix", LogPrefix},
+                                {"column", column});
                         }
                     } else if (columnName == "u.data") {
                         if (col0 >= MinTransformedValue && col0 <= MaxTransformedValue) {
@@ -907,11 +946,16 @@ struct TAsyncCATestFixture: public NUnitTest::TBaseFixture {
                             const auto cval = val.GetOptionalValue();
                             UNIT_ASSERT(!!cval);
                             auto ref = TString(cval.AsStringRef());
-                            LOG_D(column << " data = '" << ref << "'");
+                            YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "Data =",
+                                {"logPrefix", LogPrefix},
+                                {"column", column},
+                                {"ref", ref});
                             UNIT_ASSERT_EQUAL(ref, ToString(col0));
                         } else {
                             UNIT_ASSERT_C(!val, "null (2) expected for " << col0);
-                            LOG_D(column << " data IS NULL");
+                            YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "Data IS NULL",
+                                {"logPrefix", LogPrefix},
+                                {"column", column});
                         }
                     } else {
                         UNIT_ASSERT_C(false, "Unexpected column " << column << " name " << columnName);
@@ -923,7 +967,9 @@ struct TAsyncCATestFixture: public NUnitTest::TBaseFixture {
                         UNIT_ASSERT_STRING_CONTAINS(str, "<h3>Sources</h3>");
                         UNIT_ASSERT_STRING_CONTAINS(str, LogPrefix);
                         // TODO add validation
-                        LOG_D(str);
+                        YDB_LOG_DEBUG_CTX(*ActorSystem.SingleSys(), "",
+                            {"logPrefix", LogPrefix},
+                            {"str", str});
                     });
                 },
                 dqInputChannel))

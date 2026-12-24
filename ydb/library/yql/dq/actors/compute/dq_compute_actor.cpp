@@ -4,6 +4,8 @@
 
 #include <ydb/library/yql/dq/common/dq_common.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
+
 namespace NYql {
 namespace NDq {
 
@@ -53,8 +55,10 @@ public:
         TLogFunc logger;
         if (IsDebugLogEnabled(actorSystem)) {
             logger = [actorSystem, txId = this->GetTxId(), taskId = GetTask().GetId()] (const TString& message) {
-                LOG_DEBUG_S(*actorSystem, NKikimrServices::KQP_COMPUTE, "TxId: " << txId
-                    << ", task: " << taskId << ": " << message);
+                YDB_LOG_DEBUG_CTX(*actorSystem, "",
+                    {"txId", txId},
+                    {"task", taskId},
+                    {"message", message});
             };
         }
 

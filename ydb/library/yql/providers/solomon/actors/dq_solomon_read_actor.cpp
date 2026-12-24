@@ -36,14 +36,7 @@
 #include <yql/essentials/utils/url_builder.h>
 #include <yql/essentials/utils/yql_panic.h>
 
-#define SOURCE_LOG_T(s) LOG_TRACE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SOURCE_LOG_D(s) LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SOURCE_LOG_I(s) LOG_INFO_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SOURCE_LOG_W(s) LOG_WARN_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SOURCE_LOG_N(s) LOG_NOTICE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SOURCE_LOG_E(s) LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SOURCE_LOG_C(s) LOG_CRIT_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SOURCE_LOG(prio, s) LOG_LOG_S(*NActors::TlsActivationContext, prio, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
 namespace NYql::NDq {
 
@@ -100,7 +93,8 @@ public:
     {
         assert(MaxPointsPerOneRequest != 0);
         Y_UNUSED(counters);
-        SOURCE_LOG_D("Init");
+        YDB_LOG_DEBUG("Init",
+            {"logPrefix", LogPrefix});
         IngressStats.Level = statsLevel;
 
         RetryPolicy = IRetryPolicy<NSo::TGetDataResponse>::GetExponentialBackoffPolicy([](const NSo::TGetDataResponse& response) {
@@ -193,14 +187,16 @@ public:
         }
 
         if (!IsWaitingMetricsQueueResponse) {
-            SOURCE_LOG_W("HandleMetricsBatch: unexpected metrics batch received while not waiting, dropping");
+            YDB_LOG_WARN("HandleMetricsBatch: unexpected metrics batch received while not waiting, dropping",
+                {"logPrefix", LogPrefix});
             return;
         }
         IsWaitingMetricsQueueResponse = false;
         auto& batch = metricsBatch->Get()->Record;
         IsMetricsQueueEmpty = batch.GetNoMoreMetrics();
         if (IsMetricsQueueEmpty && !IsConfirmedMetricsQueueFinish) {
-            SOURCE_LOG_D("HandleMetricsBatch MetricsQueue empty, sending finish confirmation");
+            YDB_LOG_DEBUG("HandleMetricsBatch MetricsQueue empty, sending finish confirmation",
+                {"logPrefix", LogPrefix});
             RequestMetrics();
             IsConfirmedMetricsQueueFinish = true;
         }
@@ -210,7 +206,9 @@ public:
         IngressStats.Resume();
         auto& listedMetrics = batch.GetMetrics();
 
-        SOURCE_LOG_D("HandleMetricsBatch batch of size " << listedMetrics.size());
+        YDB_LOG_DEBUG("HandleMetricsBatch batch of size",
+            {"logPrefix", LogPrefix},
+            {"#_listedMetrics.size", listedMetrics.size()});
         for (const auto& metric : listedMetrics) {
             NSo::TSelectors selectors;
             NSo::ProtoToSelectors(metric.GetSelectors(), selectors);
@@ -235,13 +233,17 @@ public:
 
         IsMetricsQueueEmpty = true;
         if (!IsConfirmedMetricsQueueFinish) {
-            SOURCE_LOG_D("HandleMetricsReadError sending finish confirmation to MetricsQueue");
+            YDB_LOG_DEBUG("HandleMetricsReadError sending finish confirmation to MetricsQueue",
+                {"logPrefix", LogPrefix});
             RequestMetrics();
             IsConfirmedMetricsQueueFinish = true;
         }
 
         TIssues issues{ TIssue(metricsReadError->Get()->Record.GetIssues()) };
-        SOURCE_LOG_W("Got " << "error list metrics response[" << metricsReadError->Cookie << "] from solomon: " << issues.ToOneLineString());
+        YDB_LOG_WARN("Got error list metrics response[",
+            {"logPrefix", LogPrefix},
+            {"#_metricsReadError->Cookie", metricsReadError->Cookie},
+            {"solomon", issues.ToOneLineString()});
         Send(ComputeActorId, new TEvAsyncInputError(InputIndex, issues, NYql::NDqProto::StatusIds::BAD_REQUEST));
         return;
     }
@@ -254,7 +256,10 @@ public:
 
         if (batch.Response.Status != NSo::EStatus::STATUS_OK) {
             TIssues issues{ TIssue(batch.Response.Error) };
-            SOURCE_LOG_W("Got " << "error points count response[" << pointsCountBatch->Cookie << "] from solomon: " << issues.ToOneLineString());
+            YDB_LOG_WARN("Got error points count response[",
+                {"logPrefix", LogPrefix},
+                {"#_pointsCountBatch->Cookie", pointsCountBatch->Cookie},
+                {"solomon", issues.ToOneLineString()});
             Send(ComputeActorId, new TEvAsyncInputError(InputIndex, issues, NYql::NDqProto::StatusIds::BAD_REQUEST));
             return;
         }
@@ -311,22 +316,28 @@ public:
     }
 
     void Handle(const NYql::NDq::TEvRetryQueuePrivate::TEvRetry::TPtr&) {
-        SOURCE_LOG_D("Handle MetricsQueue retry");
+        YDB_LOG_DEBUG("Handle MetricsQueue retry",
+            {"logPrefix", LogPrefix});
         MetricsQueueEvents.Retry();
     }
 
     void Handle(NActors::TEvInterconnect::TEvNodeDisconnected::TPtr& ev) {
-        SOURCE_LOG_D("Handle MetricsQueue disconnected " << ev->Get()->NodeId);
+        YDB_LOG_DEBUG("Handle MetricsQueue disconnected",
+            {"logPrefix", LogPrefix},
+            {"#_ev->Get()->NodeId", ev->Get()->NodeId});
         MetricsQueueEvents.HandleNodeDisconnected(ev->Get()->NodeId);
     }
 
     void Handle(NActors::TEvInterconnect::TEvNodeConnected::TPtr& ev) {
-        SOURCE_LOG_D("Handle MetricsQueue connected " << ev->Get()->NodeId);
+        YDB_LOG_DEBUG("Handle MetricsQueue connected",
+            {"logPrefix", LogPrefix},
+            {"#_ev->Get()->NodeId", ev->Get()->NodeId});
         MetricsQueueEvents.HandleNodeConnected(ev->Get()->NodeId);
     }
 
     void Handle(NActors::TEvents::TEvUndelivered::TPtr& ev) {
-        SOURCE_LOG_D("Handle MetricsQueue undelivered");
+        YDB_LOG_DEBUG("Handle MetricsQueue undelivered",
+            {"logPrefix", LogPrefix});
         if (MetricsQueueEvents.HandleUndelivered(ev) != NYql::NDq::TRetryEventsQueue::ESessionState::SessionClosed) {
             return;
         }
@@ -348,7 +359,10 @@ public:
     i64 GetAsyncInputData(TUnboxedValueBatch& buffer, TMaybe<TInstant>&, bool& finished, i64) final {
         i64 total = 0;
         YQL_ENSURE(!buffer.IsWide(), "Wide stream is not supported");
-        SOURCE_LOG_D("GetAsyncInputData sending " << MetricsData.size() << " metrics, finished = " << LastMetricProcessed());
+        YDB_LOG_DEBUG("GetAsyncInputData sending metrics, finished",
+            {"logPrefix", LogPrefix},
+            {"#_MetricsData.size", MetricsData.size()},
+            {"lastMetricProcessed", LastMetricProcessed()});
 
         TInstant from = TInstant::Seconds(ReadParams.Source.GetFrom());
         TInstant to = TInstant::Seconds(ReadParams.Source.GetTo());
@@ -444,11 +458,15 @@ public:
 private:
     // IActor & IDqComputeActorAsyncInput
     void PassAway() override {   // Is called from Compute Actor
-        SOURCE_LOG_I("PassAway, processed " << CompletedMetricsCount << " metrics, " << CompletedTimeRanges << " time ranges.");
+        YDB_LOG_INFO("PassAway, processed metrics, time ranges",
+            {"logPrefix", LogPrefix},
+            {"completedMetricsCount", CompletedMetricsCount},
+            {"completedTimeRanges", CompletedTimeRanges});
         if (Bootstrapped) {
             if (UseMetricsQueue) {
                 if (!IsConfirmedMetricsQueueFinish) {
-                    SOURCE_LOG_D("PassAway sending consumer-finished notification to MetricsQueue");
+                    YDB_LOG_DEBUG("PassAway sending consumer-finished notification to MetricsQueue",
+                        {"logPrefix", LogPrefix});
                     MetricsQueueEvents.Send(new TEvSolomonProvider::TEvConsumerFinished());
                     IsConfirmedMetricsQueueFinish = true;
                 }
@@ -475,7 +493,8 @@ private:
     }
 
     void NotifyComputeActorWithData() const {
-        SOURCE_LOG_D("NotifyComputeActorWithData");
+        YDB_LOG_DEBUG("NotifyComputeActorWithData",
+            {"logPrefix", LogPrefix});
         Send(ComputeActorId, new TEvNewAsyncInputDataArrived(InputIndex));
     }
 
@@ -639,7 +658,9 @@ private:
         if (batch.Response.Status == NSo::EStatus::STATUS_RETRIABLE_ERROR) {
             if (auto retryIt = PendingDataRequests.find(request); retryIt != PendingDataRequests.end() && retryIt->second) {
                 if (auto delay = retryIt->second->GetNextRetryDelay(batch.Response)) {
-                    SOURCE_LOG_D("HandleNewDataBatch: retrying data request, delay: " << delay->MilliSeconds());
+                    YDB_LOG_DEBUG("HandleNewDataBatch: retrying data request",
+                        {"logPrefix", LogPrefix},
+                        {"delay", delay->MilliSeconds()});
                     Schedule(*delay, new TEvSolomonProvider::TEvRetryDataRequest(std::move(request)));
                     return false;
                 }
@@ -662,7 +683,10 @@ private:
 
         if (batch.Response.Status != NSo::EStatus::STATUS_OK) {
             TIssues issues{ TIssue(batch.Response.Error) };
-            SOURCE_LOG_W("Got " << "error data response[" << newDataBatch->Cookie << "] from solomon: " << issues.ToOneLineString());
+            YDB_LOG_WARN("Got error data response[",
+                {"logPrefix", LogPrefix},
+                {"#_newDataBatch->Cookie", newDataBatch->Cookie},
+                {"solomon", issues.ToOneLineString()});
             Send(ComputeActorId, new TEvAsyncInputError(InputIndex, issues, NYql::NDqProto::StatusIds::BAD_REQUEST));
             return false;
         }

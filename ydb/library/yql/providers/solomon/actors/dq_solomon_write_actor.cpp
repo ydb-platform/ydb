@@ -30,14 +30,7 @@
 #include <queue>
 #include <variant>
 
-#define SINK_LOG_T(s) LOG_TRACE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SINK_LOG_D(s) LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SINK_LOG_I(s) LOG_INFO_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SINK_LOG_W(s) LOG_WARN_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SINK_LOG_N(s) LOG_NOTICE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SINK_LOG_E(s) LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SINK_LOG_C(s) LOG_CRIT_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SINK_LOG(prio, s) LOG_LOG_S(*NActors::TlsActivationContext, prio, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
 namespace NYql::NDq {
 
@@ -116,7 +109,8 @@ public:
             "solomon.WriteMaxPointsPerRequest must be between 1 and " << NSo::NConstants::MaxWritePointsPerRequest);
         YQL_ENSURE(MaxPointsPerRequest >= static_cast<ui64>(WriteParams.Shard.GetScheme().SensorsSize()),
             "solomon.WriteMaxPointsPerRequest must be at least the number of sensors in a row");
-        SINK_LOG_D("Init");
+        YDB_LOG_DEBUG("Init",
+            {"logPrefix", LogPrefix});
         EgressStats.Level = statsLevel;
     }
 
@@ -136,9 +130,13 @@ public:
         }
 
         YQL_ENSURE(!batch.IsWide(), "Wide streams are not supported");
-        SINK_LOG_T("Got " << batch.RowCount() << " items to send. Checkpoint: " << checkpoint.Defined()
-                          << ". Send queue: " << SendingBuffer.size() << ". Inflight: " << InflightBuffer.size()
-                          << ". Checkpoint in progress: " << CheckpointInProgress.has_value());
+        YDB_LOG_TRACE("Got items to send. Send Checkpoint",
+            {"logPrefix", LogPrefix},
+            {"#_batch.RowCount", batch.RowCount()},
+            {"checkpoint", checkpoint.Defined()},
+            {"queue", SendingBuffer.size()},
+            {"inflight", InflightBuffer.size()},
+            {"progress", CheckpointInProgress.has_value()});
 
         if (finished) {
             Finished = true;
@@ -287,8 +285,11 @@ private:
             }
 
             TIssues issues{ TIssue(errorBuilder) };
-            SINK_LOG_W("Got " << (res->IsTerminal ? "terminal " : "") << "error response[" << ev->Cookie
-                              << "] from solomon: " << issues.ToOneLineString());
+            YDB_LOG_WARN("Got error response[",
+                {"logPrefix", LogPrefix},
+                {"#_num_0", (res->IsTerminal ? "terminal " : "")},
+                {"#_ev->Cookie", ev->Cookie},
+                {"solomon", issues.ToOneLineString()});
             Metrics.Errors->Inc();
 
             // Restore FreeSpace and remove the inflight entry so backpressure
@@ -444,7 +445,9 @@ private:
             if (InflightBuffer.size() >= MaxRequestsInflight) {
                 skipReason << "MaxRequestsInflight ";
             }
-            SINK_LOG_T(skipReason);
+            YDB_LOG_TRACE("",
+                {"logPrefix", LogPrefix},
+                {"skipReason", skipReason});
             return false;
         }
 
@@ -479,7 +482,10 @@ private:
             const TActorId httpSenderId = Register(CreateHttpSenderActor(SelfId(), HttpProxyId, RetryPolicy));
             Send(
                 httpSenderId, new NHttp::TEvHttpProxy::TEvHttpOutgoingRequest(*httpRequest, /*allowConnectionReuse=*/true), /*flags=*/0, Cookie);
-            SINK_LOG_T("Sent " << metricsToSend.MetricsCount << " metrics with size of " << metricsToSend.Data.size() << " bytes to solomon");
+            YDB_LOG_TRACE("Sent metrics with size of bytes to solomon",
+                {"logPrefix", LogPrefix},
+                {"#_metricsToSend.MetricsCount", metricsToSend.MetricsCount},
+                {"#_metricsToSend.Data.size", metricsToSend.Data.size()});
 
             *Metrics.SentMetrics += metricsToSend.MetricsCount;
             Y_VALIDATE(InflightBuffer.emplace(Cookie++, TMetricsInflight{ httpSenderId, metricsToSend.MetricsCount, bodySize }).second,
@@ -490,7 +496,9 @@ private:
         }
 
         if (std::holds_alternative<NDqProto::TCheckpoint>(SendingBuffer.front())) {
-            SINK_LOG_D("Process checkpoint. Inflight before checkpoint: " << InflightBuffer.size());
+            YDB_LOG_DEBUG("Process checkpoint. Inflight before",
+                {"logPrefix", LogPrefix},
+                {"checkpoint", InflightBuffer.size()});
             CheckpointInProgress = std::get<NDqProto::TCheckpoint>(std::move(SendingBuffer.front()));
             SendingBuffer.pop();
             if (InflightBuffer.empty()) {
@@ -504,13 +512,18 @@ private:
     }
 
     void HandleSuccessSolomonResponse(const NHttp::TEvHttpProxy::TEvHttpIncomingResponse& response, ui64 cookie) {
-        SINK_LOG_T("Solomon response[" << cookie << "]: " << response.Response->GetObfuscatedData());
+        YDB_LOG_TRACE("Solomon response[",
+            {"logPrefix", LogPrefix},
+            {"cookie", cookie},
+            {"#_]", response.Response->GetObfuscatedData()});
 
         // Look up the inflight entry first so we can always restore FreeSpace
         // before reporting an error — regardless of which parse step fails.
         auto ptr = InflightBuffer.find(cookie);
         if (ptr == InflightBuffer.end()) {
-            SINK_LOG_E("Solomon response[" << cookie << "] was not found in inflight");
+            YDB_LOG_ERROR("Solomon response[ was not found in inflight",
+                {"logPrefix", LogPrefix},
+                {"cookie", cookie});
             TIssues issues{ TIssue("Internal error in monitoring writer") };
             Callbacks->OnAsyncOutputError(OutputIndex, issues, NYql::NDqProto::StatusIds::EXTERNAL_ERROR);
             return;
@@ -540,14 +553,20 @@ private:
         TVector<TString> res;
         if (!parser.Parse(TString(response.Response->Body), &res)) {
             TIssues issues{ TIssue(TStringBuilder() << "Invalid monitoring response: " << response.Response->GetObfuscatedData()) };
-            SINK_LOG_E("Failed to parse response[" << cookie << "] from solomon: " << issues.ToOneLineString());
+            YDB_LOG_ERROR("Failed to parse response[",
+                {"logPrefix", LogPrefix},
+                {"cookie", cookie},
+                {"solomon", issues.ToOneLineString()});
             reportError(issues, NYql::NDqProto::StatusIds::EXTERNAL_ERROR);
             return;
         }
         if (res.size() != 2) {
             TIssues issues{ TIssue(TStringBuilder() << "Unexpected monitoring response format (fields=" << res.size()
                                                     << "): " << response.Response->GetObfuscatedData()) };
-            SINK_LOG_E("Unexpected response size[" << cookie << "] from solomon: " << issues.ToOneLineString());
+            YDB_LOG_ERROR("Unexpected response size[",
+                {"logPrefix", LogPrefix},
+                {"cookie", cookie},
+                {"solomon", issues.ToOneLineString()});
             reportError(issues, NYql::NDqProto::StatusIds::EXTERNAL_ERROR);
             return;
         }
@@ -557,7 +576,10 @@ private:
             writtenMetricsCount = std::stoull(res[0]);
         } catch (const std::exception& e) {
             TIssues issues{ TIssue(TStringBuilder() << "Failed to parse writtenMetricsCount from monitoring response: " << e.what()) };
-            SINK_LOG_E("Failed to parse writtenMetricsCount[" << cookie << "] from solomon: " << issues.ToOneLineString());
+            YDB_LOG_ERROR("Failed to parse writtenMetricsCount[",
+                {"logPrefix", LogPrefix},
+                {"cookie", cookie},
+                {"solomon", issues.ToOneLineString()});
             reportError(issues, NYql::NDqProto::StatusIds::EXTERNAL_ERROR);
             return;
         }
@@ -567,9 +589,11 @@ private:
             // TIssues issues { TIssue(TStringBuilder() << ToString(ptr->second.MetricsCount - writtenMetricsCount) << " metrics were not written: " << res[1]) };
             // Callbacks->OnAsyncOutputError(OutputIndex, issues, NYql::NDqProto::StatusIds::EXTERNAL_ERROR);
             // return;
-            SINK_LOG_W("Some metrics were not written. MetricsCount=" << ptr->second.MetricsCount
-                                                                      << " writtenMetricsCount=" << writtenMetricsCount
-                                                                      << " Solomon response: " << response.Response->GetObfuscatedData());
+            YDB_LOG_WARN("Some metrics were not written. Solomon",
+                {"logPrefix", LogPrefix},
+                {"metricsCount", ptr->second.MetricsCount},
+                {"writtenMetricsCount", writtenMetricsCount},
+                {"response", response.Response->GetObfuscatedData()});
         }
 
         FreeSpace += ptr->second.BodySize;

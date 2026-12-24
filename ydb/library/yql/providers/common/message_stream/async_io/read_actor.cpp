@@ -20,14 +20,7 @@
 #include <map>
 #include <set>
 
-#define SRC_LOG_T(s) LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_D(s) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_I(s) LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_W(s) LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_N(s) LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_E(s) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_C(s) LOG_CRIT_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG(prio, s) LOG_LOG_S(*TlsActivationContext, prio, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
 namespace NFq::NMessageStream {
 
@@ -439,7 +432,9 @@ private:
         if (ev.Get()->Cookie && !Clusters.empty()) {
             auto index = ev.Get()->Cookie - 1;
             auto& clusterState = Clusters[index];
-            SRC_LOG_T("SessionId: " << GetSessionId(index) << " Source data ready");
+            YDB_LOG_TRACE("Source data ready",
+                {"logPrefix", LogPrefix},
+                {"sessionId", GetSessionId(index)});
             clusterState.SubscribedOnEvent = false;
             Metrics.InFlySubscribe->Dec();
             if (clusterState.WaitEventStartedAt) {
@@ -469,8 +464,10 @@ private:
 
     void Handle(TEvPrivate::TEvReconnectSession::TPtr&) {
         for (auto& clusterState : Clusters) {
-            SRC_LOG_D("SessionId: " << GetSessionId(clusterState.Index)
-                                    << ", Reconnect epoch: " << (Metrics.ReconnectRate ? Metrics.ReconnectRate->Val() : 0));
+            YDB_LOG_DEBUG("Reconnect",
+                {"logPrefix", LogPrefix},
+                {"sessionId", GetSessionId(clusterState.Index)},
+                {"epoch", (Metrics.ReconnectRate ? Metrics.ReconnectRate->Val() : 0)});
         }
         CloseSessions();
         Reconnected = true;
@@ -521,7 +518,10 @@ private:
     void Handle(TEvPrivate::TEvRequestPartitionStatus::TPtr&) {
         StatusRequestScheduled = false;
         for (const auto& [key, session] : ActivePartitionSessions) {
-            SRC_LOG_D("RequestStatus for partition " << key.PartitionId << " cluster \"" << key.Cluster << "\"");
+            YDB_LOG_DEBUG("RequestStatus for partition cluster",
+                {"logPrefix", LogPrefix},
+                {"#_key.PartitionId", key.PartitionId},
+                {"#_key.Cluster", key.Cluster});
             session->RequestStatus();
         }
         ScheduleStatusRequest();
@@ -553,7 +553,10 @@ private:
 
         for (const auto& clusterState : Clusters) {
             if (const auto& readSession = clusterState.ReadSession) {
-                SRC_LOG_D("Check Read Session, cluster: " << clusterState.Config.Name << ", is ready: " << readSession->WaitEvent().IsReady());
+                YDB_LOG_DEBUG("Check Read Session, is",
+                    {"logPrefix", LogPrefix},
+                    {"cluster", clusterState.Config.Name},
+                    {"ready", readSession->WaitEvent().IsReady()});
             }
         }
     }
@@ -571,7 +574,10 @@ private:
             Metrics.InFlyAsyncInputData->Dec();
             CaNotified = false;
         }
-        SRC_LOG_T("SessionId: " << GetSessionId() << " GetAsyncInputData freeSpace = " << freeSpace);
+        YDB_LOG_TRACE("GetAsyncInputData freeSpace",
+            {"logPrefix", LogPrefix},
+            {"sessionId", GetSessionId()},
+            {"freeSpace", freeSpace});
         finished = FinishedByOffsets && ReadyBuffer.empty();
 
         const auto now = TInstant::Now();
@@ -638,7 +644,10 @@ private:
             const auto watermark = WatermarkTracker->HandleIdleness(now);
 
             if (watermark) {
-                SRC_LOG_T("SessionId: " << GetSessionId() << " Idleness watermark " << *watermark << " was produced");
+                YDB_LOG_TRACE("Idleness watermark was produced",
+                    {"logPrefix", LogPrefix},
+                    {"sessionId", GetSessionId()},
+                    {"#_*watermark", *watermark});
                 PushWatermarkToReady(*watermark);
                 recheckBatch = true;
             }
@@ -670,7 +679,9 @@ private:
         if (Partitions.size() != FinishedPartitions.size()) {
             return;
         }
-        SRC_LOG_I("SessionId: " << GetSessionId() << ", Finish by offsets");
+        YDB_LOG_INFO("Finish by offsets",
+            {"logPrefix", LogPrefix},
+            {"sessionId", GetSessionId()});
         FinishedByOffsets = true;
 
         // Keep the session alive for checkpoint acknowledgements. PassAway
@@ -857,15 +868,21 @@ private:
             Send(SelfId(), new TEvPrivate::TEvSourceDataReady());
         }
 
-        SRC_LOG_T("SessionId: " << GetSessionId() << " Return ready batch."
-                                << " DataCount = " << buffer.RowCount() << " Watermark = " << (watermark ? ToString(*watermark) : "none")
-                                << " Used space = " << usedSpace);
+        YDB_LOG_TRACE("Return ready batch. DataCount Watermark Used space",
+            {"logPrefix", LogPrefix},
+            {"sessionId", GetSessionId()},
+            {"#_buffer.RowCount", buffer.RowCount()},
+            {"#_num_0", (watermark ? ToString(*watermark) : "none")},
+            {"usedSpace", usedSpace});
         return true;
     }
 
     // must be called with bound allocator
     void PushWatermarkToReady(TInstant watermark) {
-        SRC_LOG_D("SessionId: " << GetSessionId() << " New watermark " << watermark << " was generated");
+        YDB_LOG_DEBUG("New watermark was generated",
+            {"logPrefix", LogPrefix},
+            {"sessionId", GetSessionId()},
+            {"watermark", watermark});
 
         if (Y_UNLIKELY(ReadyBuffer.empty() || ReadyBuffer.back().Watermark.Defined())) {
             ReadyBuffer.emplace_back(watermark, 0);
@@ -895,14 +912,20 @@ private:
 
         for (auto& clusterState : Clusters) {
             const auto checkTime = CheckPartitionCountPeriod * RandomNumber<double>();
-            SRC_LOG_T("Next partition count check in " << checkTime << " seconds (cluster \"" << clusterState.Config.Name << "\")");
+            YDB_LOG_TRACE("Next partition count check in seconds (cluster",
+                {"logPrefix", LogPrefix},
+                {"checkTime", checkTime},
+                {"#_clusterState.Config.Name", clusterState.Config.Name});
             Schedule(checkTime, new TEvPrivate::TEvCheckPartitionCount(clusterState.Index));
         }
     }
 
     void Handle(TEvPrivate::TEvCheckPartitionCount::TPtr& ev) {
         auto& clusterState = Clusters[ev->Get()->ClusterIndex];
-        SRC_LOG_T("Checking partition count for topic \"" << Settings.Stream << "\", cluster \"" << clusterState.Config.Name << "\"");
+        YDB_LOG_TRACE("Checking partition count for topic cluster",
+            {"logPrefix", LogPrefix},
+            {"#_Settings.Stream", Settings.Stream},
+            {"#_clusterState.Config.Name", clusterState.Config.Name});
 
         GetTopicClient(clusterState)
             .DescribeStream()
@@ -928,9 +951,11 @@ private:
         auto partitionsCount = ev->Get()->PartitionsCount;
 
         if (ev->Get()->Issues) {
-            SRC_LOG_W("Periodic DescribeTopic failed for topic \"" << Settings.Stream << "\""
-                                                                   << " on cluster index " << clusterIndex << ": "
-                                                                   << ev->Get()->Issues->ToOneLineString());
+            YDB_LOG_WARN("Periodic DescribeTopic failed for topic on cluster index",
+                {"logPrefix", LogPrefix},
+                {"#_Settings.Stream", Settings.Stream},
+                {"clusterIndex", clusterIndex},
+                {"#_ev->Get()->Issues->ToOneLineString", ev->Get()->Issues->ToOneLineString()});
             return;
         }
         if (clusterIndex < Clusters.size() && Clusters[clusterIndex].Config.PartitionsCount != partitionsCount) {
@@ -941,7 +966,9 @@ private:
             }
             message << " is changed from " << Clusters[clusterIndex].Config.PartitionsCount << " to " << partitionsCount
                     << ". You need to restart (alter with text or drop / create) query to read all partitions.";
-            SRC_LOG_E(message);
+            YDB_LOG_ERROR("",
+                {"logPrefix", LogPrefix},
+                {"message", message});
             Send(ComputeActorId, new TEvAsyncInputError(InputIndex, TIssues({ TIssue(message) }), NYql::NDqProto::StatusIds::SCHEME_ERROR));
             return;
         }
@@ -992,13 +1019,20 @@ private:
                 if (Self.Settings.TraceRecord) {
                     Self.Settings.TraceRecord(record);
                 }
-                SRC_LOG_T(
-                    "SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " Data received, offset " << record.Id.Offset);
+                YDB_LOG_TRACE("Data received, offset",
+                    {"logPrefix", LogPrefix},
+                    {"sessionId", Self.GetSessionId(Index)},
+                    {"key", partitionKey},
+                    {"#_record.Id.Offset", record.Id.Offset});
 
                 bool needSkip = false;
                 if (Self.Settings.StopAtCurrentEndOffsets && partitionInfo.EndOffset && *partitionInfo.EndOffset <= record.Id.Offset) {
-                    SRC_LOG_T("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " Skip data. Message offset: "
-                                            << record.Id.Offset << ", end offset: " << *partitionInfo.EndOffset << ")");
+                    YDB_LOG_TRACE("Skip data",
+                        {"logPrefix", LogPrefix},
+                        {"sessionId", Self.GetSessionId(Index)},
+                        {"key", partitionKey},
+                        {"messageOffset", record.Id.Offset},
+                        {"endOffset", *partitionInfo.EndOffset});
                     needSkip = true;
                 }
 
@@ -1008,8 +1042,12 @@ private:
                 }
                 const auto partitionTime = record.WriteTime.value_or(TInstant::Zero());
                 if (Self.Settings.StopAtCurrentEndOffsets && partitionInfo.EndWriteTime && *partitionInfo.EndWriteTime <= partitionTime) {
-                    SRC_LOG_T("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " Skip data. Message writetime: "
-                                            << partitionTime << ", end write time: " << *partitionInfo.EndWriteTime << ")");
+                    YDB_LOG_TRACE("Skip data. Message end write",
+                        {"logPrefix", LogPrefix},
+                        {"sessionId", Self.GetSessionId(Index)},
+                        {"key", partitionKey},
+                        {"writetime", partitionTime},
+                        {"time", *partitionInfo.EndWriteTime});
                     needSkip = true;
                 }
 
@@ -1018,8 +1056,12 @@ private:
                 }
 
                 if (partitionTime < Self.StartingMessageTimestamp) {
-                    SRC_LOG_T("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " Skip data. StartingMessageTimestamp: "
-                                            << Self.StartingMessageTimestamp << ". Write time: " << partitionTime);
+                    YDB_LOG_TRACE("Skip data. Write",
+                        {"logPrefix", LogPrefix},
+                        {"sessionId", Self.GetSessionId(Index)},
+                        {"key", partitionKey},
+                        {"startingMessageTimestamp", Self.StartingMessageTimestamp},
+                        {"time", partitionTime});
                     needSkip = true;
                 }
 
@@ -1052,14 +1094,21 @@ private:
                     continue;
                 }
                 activeBatch.Watermark = *maybeNewWatermark;
-                SRC_LOG_D("SessionId: " << Self.GetSessionId(Index) << " New watermark " << *maybeNewWatermark << " was generated");
+                YDB_LOG_DEBUG("New watermark was generated",
+                    {"logPrefix", LogPrefix},
+                    {"sessionId", Self.GetSessionId(Index)},
+                    {"#_*maybeNewWatermark", *maybeNewWatermark});
             }
         }
 
         void operator()(NFq::TMessageStreamSessionClosedEvent& ev) {
             TString message = (TStringBuilder() << "Read session to topic \"" << Self.Settings.Stream << "\""
                                                 << (Cluster ? (" [" + Cluster + ']') : "") << " was closed");
-            SRC_LOG_W("SessionId: " << Self.GetSessionId(Index) << " " << message << ": " << ev.Issues.ToOneLineString());
+            YDB_LOG_WARN("",
+                {"logPrefix", LogPrefix},
+                {"sessionId", Self.GetSessionId(Index)},
+                {"message", message},
+                {"#_ev.Issues.ToOneLineString", ev.Issues.ToOneLineString()});
 
             ClusterState.Available = false;
             Self.UpdateAvailableClustersMetric();
@@ -1086,7 +1135,9 @@ private:
                 TStringBuilder unavailableMessage;
                 unavailableMessage << "Failed to read topic \"" << Self.Settings.Stream << "\": " << unavailableClusters.size()
                                    << " clusters are unavailable simultaneously: " << JoinSeq(", ", unavailableClusters);
-                SRC_LOG_E(unavailableMessage);
+                YDB_LOG_ERROR("",
+                    {"logPrefix", LogPrefix},
+                    {"unavailableMessage", unavailableMessage});
                 Self.Send(Self.ComputeActorId,
                     new TEvAsyncInputError(Self.InputIndex, TIssues({ TIssue(unavailableMessage) }), NYql::NDqProto::StatusIds::UNAVAILABLE));
                 return;
@@ -1126,7 +1177,11 @@ private:
                 message << "Requested offsets do not exist in the topic \"" << Self.Settings.Stream << "\": offset " << *partitionInfo.Offset
                         << " for partition " << partitionKey.PartitionId << " exceeds the end offset " << endOffset
                         << ". The topic may have been recreated. Recreate or restart the streaming query.";
-                SRC_LOG_E("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " " << message);
+                YDB_LOG_ERROR("",
+                    {"logPrefix", LogPrefix},
+                    {"sessionId", Self.GetSessionId(Index)},
+                    {"key", partitionKey},
+                    {"message", message});
                 Self.Send(Self.ComputeActorId,
                     new TEvAsyncInputError(Self.InputIndex, TIssues({ TIssue(message) }), NYql::NDqProto::StatusIds::BAD_REQUEST));
                 return;
@@ -1136,8 +1191,11 @@ private:
                 partitionInfo.EndOffset = endOffset;
                 if (Self.EndOffset && *Self.EndOffset < *partitionInfo.EndOffset) {
                     *partitionInfo.EndOffset = *Self.EndOffset;
-                    SRC_LOG_D("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " End offset was changed to "
-                                            << *partitionInfo.EndOffset);
+                    YDB_LOG_DEBUG("End offset was changed",
+                        {"logPrefix", LogPrefix},
+                        {"sessionId", Self.GetSessionId(Index)},
+                        {"key", partitionKey},
+                        {"#_*partitionInfo.EndOffset", *partitionInfo.EndOffset});
                 }
 
                 if (Self.Settings.StopAtCurrentEndOffsets && partitionInfo.IsFinishedInTableMode()) {
@@ -1150,16 +1208,22 @@ private:
                 maxOffset = *partitionInfo.EndOffset - 1;
             }
 
-            SRC_LOG_D("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << "StartPartitionSessionEvent received (end offset "
-                                    << endOffset << "), confirm StartPartitionSession with start offset "
-                                    << (partitionInfo.Offset ? ToString(*partitionInfo.Offset) : "<null>") << ", max offset "
-                                    << (maxOffset ? ToString(*maxOffset) : "<null>"));
+            YDB_LOG_DEBUG("StartPartitionSessionEvent received (end offset confirm StartPartitionSession with start offset max offset",
+                {"logPrefix", LogPrefix},
+                {"sessionId", Self.GetSessionId(Index)},
+                {"key", partitionKey},
+                {"endOffset", endOffset},
+                {"#_num_0", (partitionInfo.Offset ? ToString(*partitionInfo.Offset) : "<null>")},
+                {"#_num_1", (maxOffset ? ToString(*maxOffset) : "<null>")});
             event.PartitionControl->ConfirmStart(partitionInfo.Offset, maxOffset);
         }
 
         void operator()(NFq::TMessageStreamPartitionStopRequestedEvent& event) {
             const auto partitionKey = MakePartitionKey(Cluster, event.PartitionControl);
-            SRC_LOG_D("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " StopPartitionSessionEvent received");
+            YDB_LOG_DEBUG("StopPartitionSessionEvent received",
+                {"logPrefix", LogPrefix},
+                {"sessionId", Self.GetSessionId(Index)},
+                {"key", partitionKey});
             auto it = Self.ActivePartitionSessions.find(partitionKey);
             if (it != Self.ActivePartitionSessions.end() && it->second == event.PartitionControl) {
                 Self.ActivePartitionSessions.erase(it);
@@ -1169,11 +1233,16 @@ private:
 
         void operator()(NFq::TMessageStreamPartitionExhaustedEvent& event) {
             const auto partitionKey = MakePartitionKey(Cluster, event.PartitionControl);
-            SRC_LOG_D("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " EndPartitionSessionEvent received");
+            YDB_LOG_DEBUG("EndPartitionSessionEvent received",
+                {"logPrefix", LogPrefix},
+                {"sessionId", Self.GetSessionId(Index)},
+                {"key", partitionKey});
             if (!Self.Settings.EnableStreamingAutopartitioning && !Self.Settings.StopAtCurrentEndOffsets) {
                 TStringBuilder message;
                 message << "Topic (" << Self.Settings.Stream << ") with auto partitioning is not supported.";
-                SRC_LOG_E(message);
+                YDB_LOG_ERROR("",
+                    {"logPrefix", LogPrefix},
+                    {"message", message});
                 Self.Send(Self.ComputeActorId,
                     new TEvAsyncInputError(Self.InputIndex, TIssues({ TIssue(message) }), NYql::NDqProto::StatusIds::SCHEME_ERROR));
             } else {
@@ -1188,11 +1257,14 @@ private:
             if (active == Self.ActivePartitionSessions.end() || active->second != event.PartitionControl) {
                 return;
             }
-            SRC_LOG_D("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " PartitionSessionStatusEvent:"
-                                    << " CommittedOffset=" << (event.CommittedOffset ? ToString(*event.CommittedOffset) : "<unknown>")
-                                    << " ReadOffset=" << (event.ReadOffset ? ToString(*event.ReadOffset) : "<unknown>") << " EndOffset="
-                                    << (event.EndOffset ? ToString(*event.EndOffset) : "<unknown>") << " WriteTimeHighWatermark="
-                                    << (event.WriteTimeHighWatermark ? ToString(*event.WriteTimeHighWatermark) : "<none>"));
+            YDB_LOG_DEBUG("PartitionSessionStatusEvent",
+                {"logPrefix", LogPrefix},
+                {"sessionId", Self.GetSessionId(Index)},
+                {"key", partitionKey},
+                {"committedOffset", (event.CommittedOffset ? ToString(*event.CommittedOffset) : "<unknown>")},
+                {"readOffset", (event.ReadOffset ? ToString(*event.ReadOffset) : "<unknown>")},
+                {"endOffset", (event.EndOffset ? ToString(*event.EndOffset) : "<unknown>")},
+                {"writeTimeHighWatermark", (event.WriteTimeHighWatermark ? ToString(*event.WriteTimeHighWatermark) : "<none>")});
 
             if (Self.Settings.StopAtCurrentEndOffsets) {
                 auto& partitionInfo = Self.Partitions[partitionKey];
@@ -1205,10 +1277,12 @@ private:
                 // still delivered to the CA, since CheckFinishedByOffsets only closes the read
                 // session but does not clear ReadyBuffer.
                 if (partitionInfo.EndOffset && event.ReadOffset && *event.ReadOffset >= *partitionInfo.EndOffset) {
-                    SRC_LOG_I("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey
-                                            << " Partition finished by status check: ReadOffset="
-                                            << (event.ReadOffset ? ToString(*event.ReadOffset) : "<unknown>")
-                                            << " EndOffset=" << *partitionInfo.EndOffset);
+                    YDB_LOG_INFO("Partition finished by status check",
+                        {"logPrefix", LogPrefix},
+                        {"sessionId", Self.GetSessionId(Index)},
+                        {"key", partitionKey},
+                        {"readOffset", (event.ReadOffset ? ToString(*event.ReadOffset) : "<unknown>")},
+                        {"endOffset", *partitionInfo.EndOffset});
                     Self.FinishedPartitions.insert(partitionKey);
                     Self.CheckFinishedByOffsets();
                 }
@@ -1217,7 +1291,10 @@ private:
 
         void operator()(NFq::TMessageStreamPartitionClosedEvent& event) {
             const auto partitionKey = MakePartitionKey(Cluster, event.PartitionControl);
-            SRC_LOG_D("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " PartitionSessionClosedEvent received");
+            YDB_LOG_DEBUG("PartitionSessionClosedEvent received",
+                {"logPrefix", LogPrefix},
+                {"sessionId", Self.GetSessionId(Index)},
+                {"key", partitionKey});
             auto it = Self.ActivePartitionSessions.find(partitionKey);
             if (it != Self.ActivePartitionSessions.end() && it->second == event.PartitionControl) {
                 Self.ActivePartitionSessions.erase(it);

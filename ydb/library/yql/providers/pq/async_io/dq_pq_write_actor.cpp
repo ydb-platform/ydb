@@ -35,13 +35,7 @@
 #include <queue>
 #include <variant>
 
-#define SINK_LOG_T(s) LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << s)
-#define SINK_LOG_D(s) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << s)
-#define SINK_LOG_I(s) LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << s)
-#define SINK_LOG_N(s) LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << s)
-#define SINK_LOG_W(s) LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << s)
-#define SINK_LOG_E(s) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << s)
-#define SINK_LOG_C(s) LOG_CRIT_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << s)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
 namespace NYql::NDq {
 
@@ -683,7 +677,9 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
         }
 
         bool operator()(NYdb::NTopic::TWriteSessionEvent::TReadyToAcceptEvent& ev) {
-            SINK_LOG_T("Received continuation token, buffer size: " << Self.Buffer.GetMessages().size());
+            YDB_LOG_TRACE("Received continuation token, buffer",
+                {"logPrefix", LogPrefix()},
+                {"size", Self.Buffer.GetMessages().size()});
             Self.Metrics.ReportFirstContinuationToken();
             Self.ContinuationToken = std::move(ev.ContinuationToken);
             return true;
@@ -691,12 +687,17 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
 
         bool operator()(const NYdb::NTopic::TWriteSessionEvent::TAcksEvent& ev) {
             const auto& acks = ev.Acks;
-            SINK_LOG_T("Got acks #" << acks.size());
+            YDB_LOG_TRACE("Got acks",
+                {"logPrefix", LogPrefix()},
+                {"#_acks.size", acks.size()});
 
             for (const auto& sdkAck : ev.Acks) {
                 const auto sdkAckSeqNo = sdkAck.SeqNo;
                 const auto state = sdkAck.State;
-                SINK_LOG_T("Ack seq no (from TAcksEvent) " << sdkAckSeqNo << ", state: " << state);
+                YDB_LOG_TRACE("Ack seq no (from TAcksEvent)",
+                    {"logPrefix", LogPrefix()},
+                    {"sdkAckSeqNo", sdkAckSeqNo},
+                    {"state", state});
 
                 if (state == NYdb::NTopic::TWriteSessionEvent::TWriteAck::EEventState::EES_DISCARDED) {
                     Self.Fail(TStringBuilder() << "Message with seqNo " << sdkAckSeqNo << " was discarded");
@@ -710,8 +711,11 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
                 Y_VALIDATE(!Self.Buffer.GetInflight().empty(), "Got unexpected ack with seq no: " << sdkAckSeqNo);
                 const auto& ackInfo = Self.Buffer.PopAck();
                 Self.FreeSpace += ackInfo.MessageSize;
-                SINK_LOG_T("Ack seq no (from inflight ack) " << ackInfo.SeqNo << ", message size: " << ackInfo.MessageSize
-                                                             << ", free space: " << Self.FreeSpace);
+                YDB_LOG_TRACE("Ack seq no (from inflight ack) message free",
+                    {"logPrefix", LogPrefix()},
+                    {"#_ackInfo.SeqNo", ackInfo.SeqNo},
+                    {"size", ackInfo.MessageSize},
+                    {"space", Self.FreeSpace});
             }
 
             return true;
@@ -807,7 +811,11 @@ private:
     }
 
     void SendData(TUnboxedValueBatch&& batch, const i64 dataSize, const TMaybe<NDqProto::TCheckpoint>& checkpoint, const bool finished) final {
-        SINK_LOG_T("SendData. Batch: " << batch.RowCount() << ". Has checkpoint: " << checkpoint.Defined() << ". Finished: " << finished);
+        YDB_LOG_TRACE("SendData. Has",
+            {"logPrefix", LogPrefix()},
+            {"batch", batch.RowCount()},
+            {"checkpoint", checkpoint.Defined()},
+            {"finished", finished});
         Y_UNUSED(dataSize);
 
         if (finished) {
@@ -832,7 +840,9 @@ private:
                 TString data(dataCol.AsStringRef());
 
                 LWPROBE(PqWriteDataToSend, ToString(TxId), SinkParams.GetTopicPath(), data);
-                SINK_LOG_T("Received data for sending: " << data);
+                YDB_LOG_TRACE("Received data",
+                    {"logPrefix", LogPrefix()},
+                    {"sending", data});
 
                 const auto messageSize = GetItemSize(data);
                 FreeSpace -= messageSize;
@@ -844,26 +854,39 @@ private:
 
         if (checkpoint) {
             const auto lastBufferedSeqNo = Buffer.GetLastBufferedSeqNo();
-            SINK_LOG_D(CheckpointLogString(*checkpoint) << " Register checkpoint for seq no: " << lastBufferedSeqNo);
+            YDB_LOG_DEBUG("Register checkpoint for seq",
+                {"logPrefix", LogPrefix()},
+                {"#_CheckpointLogString(*checkpoint)", CheckpointLogString(*checkpoint)},
+                {"no", lastBufferedSeqNo});
             CheckpointsState.PushCheckpoint(lastBufferedSeqNo, *checkpoint);
         }
 
         if (initialFreeSpace > 0 && FreeSpace <= 0) {
-            SINK_LOG_D("Sink paused by free space: " << initialFreeSpace << " -> " << FreeSpace);
+            YDB_LOG_DEBUG("Sink paused by free ->",
+                {"logPrefix", LogPrefix()},
+                {"space", initialFreeSpace},
+                {"freeSpace", FreeSpace});
         }
 
         Process();
     }
 
     void CommitState(const NDqProto::TCheckpoint& checkpoint) final {
-        SINK_LOG_D("Commit state: " << CheckpointLogString(checkpoint));
+        YDB_LOG_DEBUG("Commit",
+            {"logPrefix", LogPrefix()},
+            {"state", CheckpointLogString(checkpoint)});
 
         if (const auto& info = CheckpointsState.CommitCheckpoints(checkpoint); info && info->DeferredPublicationIntId) {
-            SINK_LOG_D("Commit deferred publication " << info->DeferredPublicationIntId << " on checkpoint " << CheckpointLogString(checkpoint));
+            YDB_LOG_DEBUG("Commit deferred publication on checkpoint",
+                {"logPrefix", LogPrefix()},
+                {"#_info->DeferredPublicationIntId", info->DeferredPublicationIntId},
+                {"#_CheckpointLogString(checkpoint)", CheckpointLogString(checkpoint)});
             DeferredPublishState.CommitPublication(
                 info->DeferredPublicationIntId, checkpoint, info->DataSizeUnderCheckpoint, GetDeferredPublishClient());
         } else {
-            SINK_LOG_D("Commit checkpoint immediately " << CheckpointLogString(checkpoint));
+            YDB_LOG_DEBUG("Commit checkpoint immediately",
+                {"logPrefix", LogPrefix()},
+                {"#_CheckpointLogString(checkpoint)", CheckpointLogString(checkpoint)});
             Callbacks->OnAsyncOutputStateCommitted(OutputIndex, checkpoint);
         }
 
@@ -876,7 +899,9 @@ private:
 
         NPq::NProto::TDqPqTopicSinkState stateProto;
         YQL_ENSURE(stateProto.ParseFromString(data.Blob), "Serialized state is corrupted");
-        SINK_LOG_D("Load state: " << stateProto);
+        YDB_LOG_DEBUG("Load",
+            {"logPrefix", LogPrefix()},
+            {"state", stateProto});
 
         SourceId = stateProto.GetSourceId();
         EgressStats.Bytes = stateProto.GetEgressBytes();
@@ -893,7 +918,8 @@ private:
     // Events
 
     void Handle(TEvPrivate::TEvPqEventsReady::TPtr&) {
-        SINK_LOG_T("New PQ write session events arrived");
+        YDB_LOG_TRACE("New PQ write session events arrived",
+            {"logPrefix", LogPrefix()});
         Process();
         SubscribeOnNextEvent();
     }
@@ -908,8 +934,10 @@ private:
         }
 
         const auto intPublicationId = result.GetIntPublicationId();
-        SINK_LOG_D("Publication created, internal id: " << intPublicationId
-                                                        << ", external id: " << result.GetPublication().ExtPublicationId.value_or("<null>"));
+        YDB_LOG_DEBUG("Publication created",
+            {"logPrefix", LogPrefix()},
+            {"internalId", intPublicationId},
+            {"externalId", result.GetPublication().ExtPublicationId.value_or("<null>")});
         DeferredPublishState.OnPublicationCreated(intPublicationId);
 
         Process();
@@ -948,7 +976,10 @@ private:
             return;
         }
 
-        SINK_LOG_D("Stale publication #" << publicationIntId << " canceled, status: " << result.GetStatus());
+        YDB_LOG_DEBUG("Stale publication canceled",
+            {"logPrefix", LogPrefix()},
+            {"publicationIntId", publicationIntId},
+            {"status", result.GetStatus()});
         if (result.IsSuccess()) {
             Metrics.CanceledPublications->Inc();
         }
@@ -966,9 +997,13 @@ private:
         }
 
         if (result.IsSuccess()) {
-            SINK_LOG_D("Publication #" << publicationIntId << " committed");
+            YDB_LOG_DEBUG("Publication committed",
+                {"logPrefix", LogPrefix()},
+                {"publicationIntId", publicationIntId});
         } else {
-            SINK_LOG_I("Publication #" << publicationIntId << " not found, considering as committed");
+            YDB_LOG_INFO("Publication not found, considering as committed",
+                {"logPrefix", LogPrefix()},
+                {"publicationIntId", publicationIntId});
         }
 
         if (const auto& info = DeferredPublishState.OnPublicationCommitted(); info.Checkpoint) {
@@ -981,11 +1016,15 @@ private:
     void Handle(TEvents::TEvWakeup::TPtr&) {
         if (const auto& diagnostics =
                 CheckpointsState.GetSlowCheckpointDiagnostics(Buffer.GetLastSentMessageSeqNo(), Buffer.GetConfirmedSeqNo())) {
-            SINK_LOG_W(diagnostics);
+            YDB_LOG_WARN("",
+                {"logPrefix", LogPrefix()},
+                {"diagnostics", diagnostics});
         }
 
         if (const auto& diagnostics = DeferredPublishState.GetSlowPublicationDiagnostics()) {
-            SINK_LOG_W(diagnostics);
+            YDB_LOG_WARN("",
+                {"logPrefix", LogPrefix()},
+                {"diagnostics", diagnostics});
         }
     }
 
@@ -1033,7 +1072,9 @@ private:
     const TString& GetSourceId() {   // Must be called after state loading
         if (!SourceId) {
             SourceId = CreateGuidAsString();   // Not loaded from state, so this is the first run.
-            SINK_LOG_D("Created new source id: " << SourceId);
+            YDB_LOG_DEBUG("Created new source",
+                {"logPrefix", LogPrefix()},
+                {"id", SourceId});
         }
 
         return SourceId;
@@ -1070,7 +1111,8 @@ private:
 
     void CreateSessionIfNotExists() {
         if (!WriteSession) {
-            SINK_LOG_D("Create new PQ write session");
+            YDB_LOG_DEBUG("Create new PQ write session",
+                {"logPrefix", LogPrefix()});
             WriteSession = GetFederatedTopicClient().CreateWriteSession(GetWriteSessionSettings());
             SubscribeOnNextEvent();
         }
@@ -1105,12 +1147,16 @@ private:
         }
 
         if (const auto& info = CheckpointsState.AdvanceConfirmedSeqNo(Buffer.GetConfirmedSeqNo())) {
-            SINK_LOG_D(CheckpointLogString(info->Checkpoint) << " Save state for deferred checkpoint with seq no: " << info->WaitConfirmedSeqNo);
+            YDB_LOG_DEBUG("Save state for deferred checkpoint with seq",
+                {"logPrefix", LogPrefix()},
+                {"#_CheckpointLogString(info->Checkpoint)", CheckpointLogString(info->Checkpoint)},
+                {"no", info->WaitConfirmedSeqNo});
             Callbacks->OnAsyncOutputStateSaved(BuildState(*info), OutputIndex, info->Checkpoint);
         }
 
         if (!Buffer.GetMessages().empty() && DeferredPublishState.NeedToCreatePublication()) {
-            SINK_LOG_D("Creating new deferred publication");
+            YDB_LOG_DEBUG("Creating new deferred publication",
+                {"logPrefix", LogPrefix()});
             DeferredPublishState.CreatePublication(GetDeferredPublishClient());
         }
 
@@ -1122,7 +1168,8 @@ private:
             return;
         }
 
-        SINK_LOG_T("Subscribe on next event");
+        YDB_LOG_TRACE("Subscribe on next event",
+            {"logPrefix", LogPrefix()});
         const auto* actorSystem = TActivationContext::ActorSystem();
         WriteSession->WaitEvent().Subscribe([actorSystem, selfId = SelfId()](const auto&) {
             actorSystem->Send(selfId, new TEvPrivate::TEvPqEventsReady());
@@ -1136,7 +1183,10 @@ private:
 
         auto events = WriteSession->GetEvents();
         const auto initialFreeSpace = FreeSpace;
-        SINK_LOG_T("Extracted #" << events.size() << " PQ write session events, free space: " << initialFreeSpace);
+        YDB_LOG_TRACE("Extracted PQ write session events, free",
+            {"logPrefix", LogPrefix()},
+            {"#_events.size", events.size()},
+            {"space", initialFreeSpace});
 
         for (auto& event : events) {
             if (!std::visit(TTopicEventProcessor{ *this }, event)) {
@@ -1145,7 +1195,10 @@ private:
         }
 
         if (initialFreeSpace <= 0 && FreeSpace > 0) {
-            SINK_LOG_D("Sink resumed by free space: " << initialFreeSpace << " -> " << FreeSpace);
+            YDB_LOG_DEBUG("Sink resumed by free ->",
+                {"logPrefix", LogPrefix()},
+                {"space", initialFreeSpace},
+                {"freeSpace", FreeSpace});
             Callbacks->ResumeExecution();
         }
 
@@ -1158,7 +1211,9 @@ private:
         }
 
         const auto& [seqNo, messageData] = Buffer.PopMessage();
-        SINK_LOG_T("Write message into PQ session: " << messageData);
+        YDB_LOG_TRACE("Write message into PQ",
+            {"logPrefix", LogPrefix()},
+            {"session", messageData});
 
         NYdb::NTopic::TWriteMessage message(messageData);
         message.SeqNo(seqNo);
@@ -1184,7 +1239,10 @@ private:
         auto& data = sinkState.Data;
         data.Version = STATE_VERSION;
         YQL_ENSURE(stateProto.SerializeToString(&data.Blob));
-        SINK_LOG_T("Save checkpoint " << info.Checkpoint << " state: " << stateProto);
+        YDB_LOG_TRACE("Save checkpoint",
+            {"logPrefix", LogPrefix()},
+            {"#_info.Checkpoint", info.Checkpoint},
+            {"state", stateProto});
 
         return sinkState;
     }
@@ -1196,19 +1254,23 @@ private:
 
         if (const auto publicationIntId = DeferredPublishState.GetDeferredPublicationIntId()) {
             if (HasCheckpoints) {
-                SINK_LOG_T("Waiting for one checkpoint after last write");
+                YDB_LOG_TRACE("Waiting for one checkpoint after last write",
+                    {"logPrefix", LogPrefix()});
                 return;
             }
 
             // In case of disabled checkpoints, publications should be committed once on finish
-            SINK_LOG_I("Commit publication " << publicationIntId << " after finish without checkpoints");
+            YDB_LOG_INFO("Commit publication after finish without checkpoints",
+                {"logPrefix", LogPrefix()},
+                {"publicationIntId", publicationIntId});
             DeferredPublishState.ResetCurrentPublication();
             DeferredPublishState.CommitPublication(publicationIntId, /* checkpoint */ std::nullopt,
                 EgressStats.Bytes - CheckpointsState.GetWrittenDataUnderCheckpoint(), GetDeferredPublishClient());
             return;
         }
 
-        SINK_LOG_D("Notify PQ sink finished");
+        YDB_LOG_DEBUG("Notify PQ sink finished",
+            {"logPrefix", LogPrefix()});
         Callbacks->OnAsyncOutputFinished(OutputIndex);
     }
 
@@ -1224,7 +1286,10 @@ private:
 
         Y_VALIDATE(!IsIn({ NDqProto::StatusIds::SUCCESS, NDqProto::StatusIds::UNSPECIFIED }, status),
             "Invalid fail status: " << NDqProto::StatusIds::StatusCode_Name(status));
-        SINK_LOG_W("Fail. Status: " << NDqProto::StatusIds::StatusCode_Name(status) << ". Issues: " << issues.ToOneLineString());
+        YDB_LOG_WARN("Fail",
+            {"logPrefix", LogPrefix()},
+            {"status", NDqProto::StatusIds::StatusCode_Name(status)},
+            {"issues", issues.ToOneLineString()});
         Callbacks->OnAsyncOutputError(OutputIndex, issues, status);
     }
 

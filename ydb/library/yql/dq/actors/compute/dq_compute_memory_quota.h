@@ -19,13 +19,25 @@
 namespace NYql::NDq {
 // ActorSystem is null in standalone unit tests
 #define CAMQ_LOG_T(s) \
-    do { if (ActorSystem) { LOG_TRACE_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, "TxId: " << TxId << ", task: " << TaskId << ". " << s); } } while (0)
+    do { if (ActorSystem) { YDB_LOG_TRACE_CTX_COMP(*ActorSystem, NKikimrServices::KQP_COMPUTE, "", \
+                                {"txId", TxId}, \
+                                {"task", TaskId}, \
+                                {"s", TStringBuilder() << s}); } } while (0)
 #define CAMQ_LOG_D(s) \
-    do { if (ActorSystem) { LOG_DEBUG_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, "TxId: " << TxId << ", task: " << TaskId << ". " << s); } } while (0)
+    do { if (ActorSystem) { YDB_LOG_DEBUG_CTX_COMP(*ActorSystem, NKikimrServices::KQP_COMPUTE, "", \
+                                {"txId", TxId}, \
+                                {"task", TaskId}, \
+                                {"s", TStringBuilder() << s}); } } while (0)
 #define CAMQ_LOG_I(s) \
-    do { if (ActorSystem) { LOG_INFO_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, "TxId: " << TxId << ", task: " << TaskId << ". " << s); } } while (0)
+    do { if (ActorSystem) { YDB_LOG_INFO_CTX_COMP(*ActorSystem, NKikimrServices::KQP_COMPUTE, "", \
+                                {"txId", TxId}, \
+                                {"task", TaskId}, \
+                                {"s", TStringBuilder() << s}); } } while (0)
 #define CAMQ_LOG_W(s) \
-    do { if (ActorSystem) { LOG_WARN_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, "TxId: " << TxId << ", task: " << TaskId << ". " << s); } } while (0)
+    do { if (ActorSystem) { YDB_LOG_WARN_CTX_COMP(*ActorSystem, NKikimrServices::KQP_COMPUTE, "", \
+                                {"txId", TxId}, \
+                                {"task", TaskId}, \
+                                {"s", TStringBuilder() << s}); } } while (0)
 
     class THardMemoryLimitException : public NKikimr::TMemoryLimitExceededException {
     };

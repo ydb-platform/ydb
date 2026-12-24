@@ -11,21 +11,7 @@
 
 #include <util/random/random.h>
 
-#if defined(NDEBUG)
-#define LOG_T(stream)
-#else
-#define LOG_T(stream) LOG_TRACE_S(*ActorSystem, NKikimrServices::KQP_CHANNELS, stream)
-#endif
-
-#define LOG_D(stream) LOG_DEBUG_S(*ActorSystem, NKikimrServices::KQP_CHANNELS, stream)
-#define LOG_I(stream) LOG_INFO_S(*ActorSystem, NKikimrServices::KQP_CHANNELS, stream)
-#define LOG_N(stream) LOG_NOTICE_S(*ActorSystem, NKikimrServices::KQP_CHANNELS, stream)
-#define LOG_W(stream) LOG_WARN_S(*ActorSystem, NKikimrServices::KQP_CHANNELS, stream)
-#define LOG_E(stream) LOG_ERROR_S(*ActorSystem, NKikimrServices::KQP_CHANNELS, stream)
-
-#define LOGA_D(stream) LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::KQP_CHANNELS, stream)
-#define LOGA_N(stream) LOG_NOTICE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_CHANNELS, stream)
-#define LOGA_E(stream) LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::KQP_CHANNELS, stream)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_CHANNELS
 
 namespace NYql::NDq {
 
@@ -535,9 +521,12 @@ void TOutputDescriptor::PushDataChunk(TDataChunk&& data, TNodeState* nodeState, 
                 : (SpilledBytes.load() > 0) || (PushBytes.load() >= RemotePopBytes.load() + maxInflightBytes);
             if (spill) {
                 if (SpilledChunks.empty()) {
-                    LOG_D("START SPILLING, ChannelId=" << Info.ChannelId << ", PushBytes=" << PushBytes.load()
-                        << ", PopBytes=" << RemotePopBytes.load() << ", SpilledBytes=" << SpilledBytes.load() << ", data.Bytes=" << data.Bytes
-                    );
+                    YDB_LOG_DEBUG_CTX(*ActorSystem, "START SPILLING",
+                        {"channelId", Info.ChannelId},
+                        {"pushBytes", PushBytes.load()},
+                        {"popBytes", RemotePopBytes.load()},
+                        {"spilledBytes", SpilledBytes.load()},
+                        {"#_data.Bytes", data.Bytes});
                 }
                 SpilledChunks.push_back({static_cast<ui32>(data.Bytes), finished || data.ConfirmFinish || data.Checkpoint.Defined()});
                 SpilledBytes += data.Bytes;
@@ -621,8 +610,12 @@ void TOutputDescriptor::DropSpilledData() {
         }
     }
     if (dropped) {
-        LOG_D("DROP SPILLED, ChannelId=" << Info.ChannelId << ", DroppedBytes=" << dropped << ", SpilledBytes=" << SpilledBytes.load()
-            << ", SpilledChunks=" << SpilledChunks.size() << ", Loading=" << LoadingQueue.size());
+        YDB_LOG_DEBUG_CTX(*ActorSystem, "DROP SPILLED",
+            {"channelId", Info.ChannelId},
+            {"droppedBytes", dropped},
+            {"spilledBytes", SpilledBytes.load()},
+            {"spilledChunks", SpilledChunks.size()},
+            {"loading", LoadingQueue.size()});
     }
 }
 
@@ -710,11 +703,16 @@ bool TOutputDescriptor::RecalcFillLevel() {
 }
 
 void TOutputDescriptor::UpdatePopBytes(ui64 bytes, TNodeState* nodeState, std::shared_ptr<TOutputDescriptor> self) {
-    LOG_T(nodeState->LogPrefix << "OD UPDATE POP, ChannelId=" << Info.ChannelId
-        << ", OA=" << Info.OutputActorId << ", IA=" << Info.InputActorId
-        << ", FinishPushed=" << FinishPushed.load()
-        << ", RemotePopBytes=" << bytes
-        << ", PushBytes=" << PushBytes.load());
+#if !defined(NDEBUG)
+    YDB_LOG_TRACE_CTX(*ActorSystem, "OD UPDATE POP",
+        {"#_nodeState->LogPrefix", nodeState->LogPrefix},
+        {"channelId", Info.ChannelId},
+        {"OA", Info.OutputActorId},
+        {"IA", Info.InputActorId},
+        {"finishPushed", FinishPushed.load()},
+        {"remotePopBytes", bytes},
+        {"pushBytes", PushBytes.load()});
+#endif
 
     if (bytes <= RemotePopBytes.load()) {
         return;
@@ -741,10 +739,15 @@ void TOutputDescriptor::UpdatePopBytes(ui64 bytes, TNodeState* nodeState, std::s
         const bool flushed = PushBytes.load() == RemotePopBytes.load();
         // what is still in the storage is a checkpoint after the finish, or the confirmation of the finish
         if (flushed && FinishPushed.load() && IsStorageEmpty()) {
-            LOG_T(nodeState->LogPrefix << "OD FINISH, ChannelId=" << Info.ChannelId
-                << ", OA=" << Info.OutputActorId << ", IA=" << Info.InputActorId
-                << ", RemotePopBytes=" << bytes
-                << ", PushBytes=" << PushBytes.load());
+#if !defined(NDEBUG)
+            YDB_LOG_TRACE_CTX(*ActorSystem, "OD FINISH",
+                {"#_nodeState->LogPrefix", nodeState->LogPrefix},
+                {"channelId", Info.ChannelId},
+                {"OA", Info.OutputActorId},
+                {"IA", Info.InputActorId},
+                {"remotePopBytes", bytes},
+                {"pushBytes", PushBytes.load()});
+#endif
             Finished.store(true);
             if (FinishEpoch) {
                 (*FinishEpoch)++;
@@ -762,7 +765,8 @@ void TOutputDescriptor::UpdatePopBytes(ui64 bytes, TNodeState* nodeState, std::s
 
 void TOutputDescriptor::AbortOnGenMajor(ui64 prevGenMajor, ui64 genMajor, TStringBuf message) {
     TString text = TStringBuilder() << "OD.G=" << prevGenMajor << " vs G=" << genMajor << ' ' << message;
-    LOG_W(text);
+    YDB_LOG_WARN_CTX(*ActorSystem, "",
+        {"text", text});
     AbortChannel(text);
 }
 
@@ -810,9 +814,14 @@ void TOutputDescriptor::UpdateMemoryPressure(bool memoryPressure, TNodeState* no
         return;
     }
 
-    LOG_D(nodeState->LogPrefix << "OD PRESSURE " << (memoryPressure ? "ON" : "OFF") << ", ChannelId=" << Info.ChannelId
-        << ", OA=" << Info.OutputActorId << ", IA=" << Info.InputActorId
-        << ", PushBytes=" << PushBytes.load() << ", RemotePopBytes=" << RemotePopBytes.load());
+    YDB_LOG_DEBUG_CTX(*ActorSystem, "OD PRESSURE",
+        {"#_nodeState->LogPrefix", nodeState->LogPrefix},
+        {"#_num_0", (memoryPressure ? "ON" : "OFF")},
+        {"channelId", Info.ChannelId},
+        {"OA", Info.OutputActorId},
+        {"IA", Info.InputActorId},
+        {"pushBytes", PushBytes.load()},
+        {"remotePopBytes", RemotePopBytes.load()});
 
     if (memoryPressure) {
         (*OutputBufferThrottledCount)++;
@@ -863,9 +872,14 @@ void TOutputDescriptor::HandleUpdate(bool earlyFinish, ui64 popBytes, bool finis
         // the age of the chunk orders it among the waiters, a zero one would be served first
         data.Timestamp = TInstant::Now();
         PushDataChunk(std::move(data), nodeState, self);
-        LOG_T(nodeState->LogPrefix << "SEND CONFIRM, ChannelId=" << Info.ChannelId
-            << ", OA=" << Info.OutputActorId << ", IA=" << Info.InputActorId
-            << ", EarlyFinished=" << EarlyFinished.load());
+#if !defined(NDEBUG)
+        YDB_LOG_TRACE_CTX(*ActorSystem, "SEND CONFIRM",
+            {"#_nodeState->LogPrefix", nodeState->LogPrefix},
+            {"channelId", Info.ChannelId},
+            {"OA", Info.OutputActorId},
+            {"IA", Info.InputActorId},
+            {"earlyFinished", EarlyFinished.load()});
+#endif
     }
     if (active && popBytes) {
         UpdatePopBytes(popBytes, nodeState, self);
@@ -1263,9 +1277,15 @@ void TLocalBufferRegistry::DeleteLocalBufferInfo(const TChannelInfo& info) {
 TNodeState::~TNodeState() {
     std::lock_guard lock(Mutex);
     if (InputDescriptors.empty() && OutputDescriptors.empty()) {
-        LOG_D(LogPrefix << "DESTROYED, NodeActorId=" << NodeActorId);
+        YDB_LOG_DEBUG_CTX(*ActorSystem, "DESTROYED",
+            {"logPrefix", LogPrefix},
+            {"nodeActorId", NodeActorId});
     } else {
-        LOG_E(LogPrefix << "DESTROYED, NodeActorId=" << NodeActorId << ", ID=" << InputDescriptors.size() << ", OD=" << OutputDescriptors.size());
+        YDB_LOG_ERROR_CTX(*ActorSystem, "DESTROYED",
+            {"logPrefix", LogPrefix},
+            {"nodeActorId", NodeActorId},
+            {"ID", InputDescriptors.size()},
+            {"OD", OutputDescriptors.size()});
         FailDescriptors("Node session destroyed with the channel still open");
     }
     *OutputBufferCount -= OutputDescriptors.size();
@@ -1468,9 +1488,18 @@ void TNodeState::SendDataEvent(THolder<TEvDqCompute::TEvChannelDataV2> ev, const
                 flags & ~NActors::IEventHandle::FlagSubscribeOnSession, item.SeqNo));
         }
 #endif
-        LOG_T(LogPrefix << "SEND DATA, G=" << GenMajor << '.' << GenMinor << ", SeqNo=" << item.SeqNo
-            << ", ChannelSeqNo=" << item.ChannelSeqNo << ", ChannelId=" << item.Descriptor->Info.ChannelId
-            << ", Leading=" << item.Leading << ", Finished=" << item.Data.Finished << ", Bytes=" << item.Data.Bytes);
+#if !defined(NDEBUG)
+        YDB_LOG_TRACE_CTX(*ActorSystem, "SEND DATA",
+            {"logPrefix", LogPrefix},
+            {"g", GenMajor},
+            {"genMinor", GenMinor},
+            {"seqNo", item.SeqNo},
+            {"channelSeqNo", item.ChannelSeqNo},
+            {"channelId", item.Descriptor->Info.ChannelId},
+            {"leading", item.Leading},
+            {"finished", item.Data.Finished},
+            {"bytes", item.Data.Bytes});
+#endif
         ActorSystem->Send(new NActors::IEventHandle(InputNodeActorId, NodeActorId, ev.Release(), flags, item.SeqNo));
 #if !defined(NDEBUG)
     }
@@ -1514,11 +1543,17 @@ void TNodeState::FailInputs(const NActors::TActorId& outputNodeActorId, ui64 out
                 message << ", Session=" << LogPrefix << ", Log=" << GetReconciliationLog();
                 descriptor->AbortChannel(message);
                 failedBuffers.push_back(info);
-                LOG_T(LogPrefix << "ID ERASE/FAIL, ChannelId=" << descriptor->Info.ChannelId
-                    << ", OA=" << descriptor->Info.OutputActorId << ", IA=" << descriptor->Info.InputActorId
-                    << ", EarlyFinished=" << descriptor->EarlyFinished.load() << ", PopBytes=" << descriptor->PopStats.Bytes.load()
-                    << ", Finishing=" << descriptor->Finishing.load() << ", Finished=" << descriptor->Finished.load()
-                );
+#if !defined(NDEBUG)
+                YDB_LOG_TRACE_CTX(*ActorSystem, "ID ERASE/FAIL",
+                    {"logPrefix", LogPrefix},
+                    {"channelId", descriptor->Info.ChannelId},
+                    {"OA", descriptor->Info.OutputActorId},
+                    {"IA", descriptor->Info.InputActorId},
+                    {"earlyFinished", descriptor->EarlyFinished.load()},
+                    {"popBytes", descriptor->PopStats.Bytes.load()},
+                    {"finishing", descriptor->Finishing.load()},
+                    {"finished", descriptor->Finished.load()});
+#endif
             }
         }
     }
@@ -1588,7 +1623,9 @@ void TNodeState::HandleChannelData(TEvDqCompute::TEvChannelDataV2::TPtr& ev) {
         << ", Bytes=" << record.GetBytes() << ", L=" << record.GetLeading()
         << ", F=" << record.GetFinished() << ", CF=" << record.GetConfirmFinish()
         << ", Log=" << GetReconciliationLog();
-        LOG_W(LogPrefix << errorMessage);
+        YDB_LOG_WARN_CTX(*ActorSystem, "",
+            {"logPrefix", LogPrefix},
+            {"errorMessage", errorMessage});
         if (record.GetConfirmFinish()) {
             // the consumer has let go of the channel already, nobody waits for the confirmation; it is
             // still confirmed, or the sender holds it in its queue
@@ -1611,7 +1648,11 @@ void TNodeState::HandleChannelData(TEvDqCompute::TEvChannelDataV2::TPtr& ev) {
                 << ", F=" << record.GetFinished() << ", CF=" << record.GetConfirmFinish()
                 << ", Log=" << GetReconciliationLog();
 
-            LOG_T(LogPrefix << "ID ERASE/GEN " << errorMessage);
+#if !defined(NDEBUG)
+            YDB_LOG_TRACE_CTX(*ActorSystem, "ID ERASE/GEN",
+                {"logPrefix", LogPrefix},
+                {"errorMessage", errorMessage});
+#endif
             {
                 std::lock_guard lock(Mutex);
                 // by identity, as TerminateInputDescriptor does: a Leading resend may have replaced it already
@@ -1648,18 +1689,26 @@ void TNodeState::HandleChannelData(TEvDqCompute::TEvChannelDataV2::TPtr& ev) {
     }
     if (record.GetConfirmFinish()) {
         data.ConfirmFinish = true;
-        LOG_T(LogPrefix << "CONFIRM FINISH, ChannelId=" << info.ChannelId
-            << ", OA=" << info.OutputActorId << ", IA=" << info.InputActorId);
+#if !defined(NDEBUG)
+        YDB_LOG_TRACE_CTX(*ActorSystem, "CONFIRM FINISH",
+            {"logPrefix", LogPrefix},
+            {"channelId", info.ChannelId},
+            {"OA", info.OutputActorId},
+            {"IA", info.InputActorId});
+#endif
     }
     auto correctSeqNo = true;
     if (auto channelSeqNo = record.GetChannelSeqNo()) {
         auto descriptorSeqNo = descriptor->SeqNo.load();
         if (channelSeqNo <= descriptorSeqNo) {
-            LOG_W(LogPrefix << "IGNORE CHANNEL SEQNO ID.SeqNo=" << descriptorSeqNo
-                << ", record.ChannelSeqNo=" << channelSeqNo
-                << ", ChannelId=" << info.ChannelId
-                << ", OA=" << info.OutputActorId << ", IA=" << info.InputActorId
-                << ", Log=" << GetReconciliationLog());
+            YDB_LOG_WARN_CTX(*ActorSystem, "IGNORE CHANNEL SEQNO",
+                {"logPrefix", LogPrefix},
+                {"#_ID.SeqNo", descriptorSeqNo},
+                {"#_record.ChannelSeqNo", channelSeqNo},
+                {"channelId", info.ChannelId},
+                {"OA", info.OutputActorId},
+                {"IA", info.InputActorId},
+                {"log", GetReconciliationLog()});
             correctSeqNo = false;
         } else if (channelSeqNo == descriptorSeqNo + 1) {
             descriptor->SeqNo++;
@@ -1671,7 +1720,9 @@ void TNodeState::HandleChannelData(TEvDqCompute::TEvChannelDataV2::TPtr& ev) {
                 << ", Bytes=" << record.GetBytes() << ", L=" << record.GetLeading()
                 << ", F=" << record.GetFinished() << ", CF=" << record.GetConfirmFinish()
                 << ", Log=" << GetReconciliationLog();
-            LOG_E(LogPrefix << "INCORRECT " << errorMessage);
+            YDB_LOG_ERROR_CTX(*ActorSystem, "INCORRECT",
+                {"logPrefix", LogPrefix},
+                {"errorMessage", errorMessage});
             descriptor->AbortChannel(errorMessage);
             correctSeqNo = false;
         }
@@ -1700,7 +1751,8 @@ void TNodeState::SendAckOk(const TChannelInfo& info, ui64 cookie) {
 }
 
 void TNodeState::HandleDisconnected(NActors::TEvInterconnect::TEvNodeDisconnected::TPtr&) {
-    LOG_W(LogPrefix << "DISCONNECTED");
+    YDB_LOG_WARN_CTX(*ActorSystem, "DISCONNECTED",
+        {"logPrefix", LogPrefix});
     std::lock_guard lock(Mutex);
     Subscribed.store(false);
     StartReconciliation(false, 'D');
@@ -1720,14 +1772,21 @@ void TNodeState::HandleUndelivered(NActors::TEvents::TEvUndelivered::TPtr& ev) {
                     // advance the generation under a live peer, which then fails the unfinished channels
                     // bound to the previous one.
                     if (ev->Sender != InputNodeActorId) {
-                        LOG_D(LogPrefix << "UNDELIVERED/STALE, InputNodeActorId " << InputNodeActorId << ", Sender=" << ev->Sender);
+                        YDB_LOG_DEBUG_CTX(*ActorSystem, "UNDELIVERED/STALE, InputNodeActorId",
+                            {"logPrefix", LogPrefix},
+                            {"inputNodeActorId", InputNodeActorId},
+                            {"sender", ev->Sender});
                     } else {
-                        LOG_W(LogPrefix << "UNDELIVERED/UNKNOWN, InputNodeActorId " << InputNodeActorId << ", Sender=" << ev->Sender);
+                        YDB_LOG_WARN_CTX(*ActorSystem, "UNDELIVERED/UNKNOWN, InputNodeActorId",
+                            {"logPrefix", LogPrefix},
+                            {"inputNodeActorId", InputNodeActorId},
+                            {"sender", ev->Sender});
                         StartReconciliation(true, 'U');
                     }
                 }
             } else {
-                LOG_W(LogPrefix << "UNDELIVERED/OTHER");
+                YDB_LOG_WARN_CTX(*ActorSystem, "UNDELIVERED/OTHER",
+                    {"logPrefix", LogPrefix});
                 StartReconciliation(false, 'O');
             }
             break;
@@ -1738,24 +1797,32 @@ void TNodeState::HandleUndelivered(NActors::TEvents::TEvUndelivered::TPtr& ev) {
             // every attempt in microseconds and destroy the session with all of its channels.
             std::lock_guard lock(Mutex);
             if (ev->Get()->Reason == NActors::TEvents::TEvUndelivered::ReasonActorUnknown) {
-                LOG_W(LogPrefix << "UNDELIVERED DISCOVERY/UNKNOWN, no channel service on the peer node, G="
-                    << GenMajor << '.' << GenMinor << ", Log=" << GetReconciliationLog());
+                YDB_LOG_WARN_CTX(*ActorSystem, "UNDELIVERED DISCOVERY/UNKNOWN, no channel service on the peer node",
+                    {"logPrefix", LogPrefix},
+                    {"g", GenMajor},
+                    {"genMinor", GenMinor},
+                    {"log", GetReconciliationLog()});
             } else {
                 // Subscribed mirrors the interconnect session: a dropped event carrying
                 // FlagSubscribeOnSession is answered with TEvNodeDisconnected, which clears the flag.
-                LOG_W(LogPrefix << "UNDELIVERED DISCOVERY/DISCONNECTED, G=" << GenMajor << '.' << GenMinor
-                    << ", Log=" << GetReconciliationLog());
+                YDB_LOG_WARN_CTX(*ActorSystem, "UNDELIVERED DISCOVERY/DISCONNECTED",
+                    {"logPrefix", LogPrefix},
+                    {"g", GenMajor},
+                    {"genMinor", GenMinor},
+                    {"log", GetReconciliationLog()});
             }
             break;
         }
         case TEvDqCompute::TEvChannelAckV2::EventType: {
             // Ack will be requested by peer with next reconciliation
-            LOG_W(LogPrefix << "UNDELIVERED ACK");
+            YDB_LOG_WARN_CTX(*ActorSystem, "UNDELIVERED ACK",
+                {"logPrefix", LogPrefix});
             break;
         }
         case TEvDqCompute::TEvChannelUpdateV2::EventType: {
             // Updates will be resend after next reconciliation
-            LOG_W(LogPrefix << "UNDELIVERED UPDATE");
+            YDB_LOG_WARN_CTX(*ActorSystem, "UNDELIVERED UPDATE",
+                {"logPrefix", LogPrefix});
             break;
         }
     }
@@ -1763,12 +1830,22 @@ void TNodeState::HandleUndelivered(NActors::TEvents::TEvUndelivered::TPtr& ev) {
 
 void TNodeState::ConnectSession(NActors::TActorId& sender, ui64 genMajor, ui64 genMinor) {
     if (OutputNodeActorId == sender && OutputNodeGenMajor.load() == genMajor) {
-        LOG_T(LogPrefix << "RECONNECTED, OutputNodeActorId=" << sender << ", PG=" << genMajor << '.' << genMinor);
+#if !defined(NDEBUG)
+        YDB_LOG_TRACE_CTX(*ActorSystem, "RECONNECTED",
+            {"logPrefix", LogPrefix},
+            {"outputNodeActorId", sender},
+            {"PG", genMajor},
+            {"genMinor", genMinor});
+#endif
     } else {
         OutputNodeActorId = sender;
         OutputNodeGenMajor.store(genMajor);
         ConfirmedSeqNo.store(0, std::memory_order_relaxed);
-        LOG_D(LogPrefix << "RECONNECTED, OutputNodeActorId=" << sender << ", PG=" << genMajor << '.' << genMinor);
+        YDB_LOG_DEBUG_CTX(*ActorSystem, "RECONNECTED",
+            {"logPrefix", LogPrefix},
+            {"outputNodeActorId", sender},
+            {"PG", genMajor},
+            {"genMinor", genMinor});
     }
     OutputNodeGenMinor.store(genMinor);
     PublishPeer();
@@ -1853,27 +1930,47 @@ void TNodeState::HandleData(TEvDqCompute::TEvChannelDataV2::TPtr& ev) {
     auto seqNo = record.GetSeqNo();
 
     if (OutputNodeActorId != ev->Sender || OutputNodeGenMajor.load() != genMajor || OutputNodeGenMinor.load() != genMinor) {
-        LOG_D(LogPrefix << "OBSOLETE DATA, OutputNodeActorId=" << OutputNodeActorId << ", G=" << OutputNodeGenMajor.load() << '.' << OutputNodeGenMinor.load()
-            << " vs Sender=" << ev->Sender << ", G=" << genMajor << '.' << genMinor
-            << ", SeqNo=" << seqNo);
+        YDB_LOG_DEBUG_CTX(*ActorSystem, "OBSOLETE DATA, vs",
+            {"logPrefix", LogPrefix},
+            {"outputNodeActorId", OutputNodeActorId},
+            {"#_,_G", OutputNodeGenMajor.load()},
+            {"#_OutputNodeGenMinor.load", OutputNodeGenMinor.load()},
+            {"sender", ev->Sender},
+            {"#_dup_,_G", genMajor},
+            {"genMinor", genMinor},
+            {"seqNo", seqNo});
         return;
     } else {
-        LOG_T(LogPrefix << "RECV DATA, G=" << genMajor << '.' << genMinor << ", SeqNo=" << seqNo
-            << ", ChannelSeqNo=" << record.GetChannelSeqNo() << ", ChannelId=" << record.GetChannelId()
-            << ", Leading=" << record.GetLeading() << ", Finished=" << record.GetFinished()
-            << ", Bytes=" << record.GetBytes());
+#if !defined(NDEBUG)
+        YDB_LOG_TRACE_CTX(*ActorSystem, "RECV DATA",
+            {"logPrefix", LogPrefix},
+            {"g", genMajor},
+            {"genMinor", genMinor},
+            {"seqNo", seqNo},
+            {"channelSeqNo", record.GetChannelSeqNo()},
+            {"channelId", record.GetChannelId()},
+            {"leading", record.GetLeading()},
+            {"finished", record.GetFinished()},
+            {"bytes", record.GetBytes()});
+#endif
     }
 
     auto confirmedSeqNo = ConfirmedSeqNo.load(std::memory_order_relaxed);
 
     if (seqNo <= confirmedSeqNo) {
-        LOG_W(LogPrefix << "DATA/IGNORED, SeqNo=" << seqNo << ", ConfirmedSeqNo=" << confirmedSeqNo);
+        YDB_LOG_WARN_CTX(*ActorSystem, "DATA/IGNORED",
+            {"logPrefix", LogPrefix},
+            {"seqNo", seqNo},
+            {"confirmedSeqNo", confirmedSeqNo});
         return;
     }
 
     if (seqNo - confirmedSeqNo > 1) {
         if (!ResendAsked.exchange(true)) {
-            LOG_W(LogPrefix << "DATA/RESEND, SeqNo=" << seqNo << ", ConfirmedSeqNo=" << confirmedSeqNo);
+            YDB_LOG_WARN_CTX(*ActorSystem, "DATA/RESEND",
+                {"logPrefix", LogPrefix},
+                {"seqNo", seqNo},
+                {"confirmedSeqNo", confirmedSeqNo});
 
             auto evAck = MakeHolder<TEvDqCompute::TEvChannelAckV2>();
 
@@ -2040,8 +2137,11 @@ ui64 TNodeState::ReleaseInflight(const TOutputItem& item) {
         LogPrefix.c_str(), InflightBytes.load(), item.Data.Bytes, item.SeqNo);
     auto released = std::min<ui64>(InflightBytes.load(), item.Data.Bytes);
     if (released != item.Data.Bytes) {
-        LOG_E(LogPrefix << "INFLIGHT UNDERFLOW, InflightBytes=" << InflightBytes.load()
-            << ", item.Bytes=" << item.Data.Bytes << ", item.SeqNo=" << item.SeqNo);
+        YDB_LOG_ERROR_CTX(*ActorSystem, "INFLIGHT UNDERFLOW",
+            {"logPrefix", LogPrefix},
+            {"inflightBytes", InflightBytes.load()},
+            {"#_item.Bytes", item.Data.Bytes},
+            {"#_item.SeqNo", item.SeqNo});
     }
     InflightBytes -= released;
     *OutputBufferInflightBytes -= released;
@@ -2076,7 +2176,13 @@ void TNodeState::HandleAck(TEvDqCompute::TEvChannelAckV2::TPtr& ev) {
         auto genMajor = record.GetGenMajor();
         auto genMinor = record.GetGenMinor();
         if (GenMajor != genMajor || GenMinor != genMinor) {
-            LOG_W(LogPrefix << "ACK/IGNORED, G=" << GenMajor << '.' << GenMinor << ", ack.G=" << genMajor << '.' << genMinor << ", Sender=" << ev->Sender);
+            YDB_LOG_WARN_CTX(*ActorSystem, "ACK/IGNORED",
+                {"logPrefix", LogPrefix},
+                {"g", GenMajor},
+                {"genMinor", GenMinor},
+                {"#_ack.G", genMajor},
+                {"genMinor", genMinor},
+                {"sender", ev->Sender});
             return;
         }
 
@@ -2084,18 +2190,27 @@ void TNodeState::HandleAck(TEvDqCompute::TEvChannelAckV2::TPtr& ev) {
         auto status = record.GetStatus();
 
         if (status == NYql::NDqProto::TEvChannelAckV2::FAIL) {
-            LOG_E(LogPrefix << "FAILED, SeqNo=" << SeqNo << ", ack.SeqNo=" << seqNo << ", Msg=" << record.GetMessage());
+            YDB_LOG_ERROR_CTX(*ActorSystem, "FAILED",
+                {"logPrefix", LogPrefix},
+                {"seqNo", SeqNo},
+                {"#_ack.SeqNo", seqNo},
+                {"msg", record.GetMessage()});
             StartReconciliation(true, 'F');
             return;
         }
 
         if (InputNodeActorId == NActors::TActorId{}) {
             InputNodeActorId = ev->Sender;
-            LOG_D(LogPrefix << "PEER/ACK, InputNodeActorId=" << ev->Sender);
+            YDB_LOG_DEBUG_CTX(*ActorSystem, "PEER/ACK",
+                {"logPrefix", LogPrefix},
+                {"inputNodeActorId", ev->Sender});
         }
 
         if (seqNo > SeqNo) {
-            LOG_W(LogPrefix << "SEQ/LARGE, SeqNo=" << SeqNo << ", ack.SeqNo=" << seqNo);
+            YDB_LOG_WARN_CTX(*ActorSystem, "SEQ/LARGE",
+                {"logPrefix", LogPrefix},
+                {"seqNo", SeqNo},
+                {"#_ack.SeqNo", seqNo});
             StartReconciliation(true, 'L');
             return;
         }
@@ -2116,7 +2231,10 @@ void TNodeState::HandleAck(TEvDqCompute::TEvChannelAckV2::TPtr& ev) {
 
         if (Queue.empty()) {
             if (status == NYql::NDqProto::TEvChannelAckV2::RESEND) {
-                LOG_W(LogPrefix << "SEQ/CANTRESEND, SeqNo=" << SeqNo << ", ack.SeqNo=" << seqNo);
+                YDB_LOG_WARN_CTX(*ActorSystem, "SEQ/CANTRESEND",
+                    {"logPrefix", LogPrefix},
+                    {"seqNo", SeqNo},
+                    {"#_ack.SeqNo", seqNo});
                 StartReconciliation(true, 'N');
                 return;
             }
@@ -2132,15 +2250,21 @@ void TNodeState::HandleAck(TEvDqCompute::TEvChannelAckV2::TPtr& ev) {
                     // discovery reply echoes the 0 of SendDiscovery and reports this item as the last one
                     // confirmed.
                     if (ev->Cookie != 0) {
-                        LOG_W(LogPrefix << "SEQ/RESEND, SeqNo=" << seqNo);
+                        YDB_LOG_WARN_CTX(*ActorSystem, "SEQ/RESEND",
+                            {"logPrefix", LogPrefix},
+                            {"seqNo", seqNo});
                         StartReconciliation(false, 'R');
                         return;
                     }
                     // a retried discovery is answered twice, the 2nd reply may come after the reconciliation
                     if (Reconciliation.load()) {
-                        LOG_D(LogPrefix << "SEQ/RESEND, SeqNo=" << seqNo << " confirmed by discovery");
+                        YDB_LOG_DEBUG_CTX(*ActorSystem, "SEQ/RESEND, confirmed by discovery",
+                            {"logPrefix", LogPrefix},
+                            {"seqNo", seqNo});
                     } else {
-                        LOG_W(LogPrefix << "SEQ/RESEND, SeqNo=" << seqNo << " confirmed by a late discovery reply");
+                        YDB_LOG_WARN_CTX(*ActorSystem, "SEQ/RESEND, confirmed by a late discovery reply",
+                            {"logPrefix", LogPrefix},
+                            {"seqNo", seqNo});
                     }
                 }
 
@@ -2163,7 +2287,13 @@ void TNodeState::HandleAck(TEvDqCompute::TEvChannelAckV2::TPtr& ev) {
             ReconciliationCount = 0;
             ReconSent.store(TInstant::Zero());
             LastQueueProgress.store(now);
-            LOG_I(LogPrefix << "RECONCILED, Q=" << (Queue.empty() ? "E" : ToString(Queue.front()->SeqNo)) << ':' << SeqNo << ", WQ=" << WaitersQueueSize.load() << ", InflightBytes=" << InflightBytes.load() << ", Released=" << deltaBytes);
+            YDB_LOG_INFO_CTX(*ActorSystem, "RECONCILED",
+                {"logPrefix", LogPrefix},
+                {"q", (Queue.empty() ? "E" : ToString(Queue.front()->SeqNo))},
+                {"seqNo", SeqNo},
+                {"WQ", WaitersQueueSize.load()},
+                {"inflightBytes", InflightBytes.load()},
+                {"released", deltaBytes});
             if (!Queue.empty()) {
                 for (auto& item : Queue) {
                     SendMessage(*item);
@@ -2191,7 +2321,11 @@ void TNodeState::HandleUpdate(TEvDqCompute::TEvChannelUpdateV2::TPtr& ev) {
     auto& record = ev->Get()->Record;
 
     if (record.GetGenMajor() != GenMajor) {
-        LOG_W(LogPrefix << "UPDATE IGNORED/GEN, G=" << GenMajor << '.' << GenMinor << ", update.GenMajor=" << record.GetGenMajor());
+        YDB_LOG_WARN_CTX(*ActorSystem, "UPDATE IGNORED/GEN",
+            {"logPrefix", LogPrefix},
+            {"g", GenMajor},
+            {"genMinor", GenMinor},
+            {"#_update.GenMajor", record.GetGenMajor()});
         return;
     }
 
@@ -2208,7 +2342,8 @@ void TNodeState::HandleUpdate(TEvDqCompute::TEvChannelUpdateV2::TPtr& ev) {
     // harmless: with popBytes == 0 the channel is at the cold window anyway (see IsCold), and the
     // release is delivered by the first update that does carry progress.
     if (!earlyFinished && popBytes == 0 && !record.HasMemoryPressure()) {
-        LOG_W(LogPrefix << "UPDATE IGNORED/VOID, EarlyFinished=false, PopBytes=0");
+        YDB_LOG_WARN_CTX(*ActorSystem, "UPDATE IGNORED/VOID, EarlyFinished=false, PopBytes=0",
+            {"logPrefix", LogPrefix});
         return;
     }
 
@@ -2222,22 +2357,37 @@ void TNodeState::HandleUpdate(TEvDqCompute::TEvChannelUpdateV2::TPtr& ev) {
         if (!finishing && (earlyFinished || popBytes)) // it's OK to miss update to confirm or to throttle
         {
             if (LastLostInfo != info) {
-                LOG_W(LogPrefix << "UPDATE IGNORED/LOST, ChannelId=" << info.ChannelId
-                    << ", OA=" << info.OutputActorId << ", IA=" << info.InputActorId
-                    << ", EF=" << earlyFinished << ", Pop=" << popBytes
-                    << ", Fi=" << finishing << ", Log=" << GetReconciliationLog());
+                YDB_LOG_WARN_CTX(*ActorSystem, "UPDATE IGNORED/LOST",
+                    {"logPrefix", LogPrefix},
+                    {"channelId", info.ChannelId},
+                    {"OA", info.OutputActorId},
+                    {"IA", info.InputActorId},
+                    {"EF", earlyFinished},
+                    {"pop", popBytes},
+                    {"fi", finishing},
+                    {"log", GetReconciliationLog()});
                 LastLostInfo = info;
             }
         }
         return;
     }
 
-    LOG_T(LogPrefix << "RECV UPDATE, ChannelId=" << info.ChannelId
-        << ", OA=" << info.OutputActorId << ", IA=" << info.InputActorId
-        << ", EF=" << earlyFinished << ", Pop=" << popBytes << ", Fi=" << finishing << ", MP=" << memoryPressure
-        << ", T:A=" << descriptor->Terminated.load() << ':' << descriptor->Aborted.load()
-        << ", G=" << descriptor->GenMajor.load() << ", update.G=" << GenMajor << ", Log=" << GetReconciliationLog()
-    );
+#if !defined(NDEBUG)
+    YDB_LOG_TRACE_CTX(*ActorSystem, "RECV UPDATE",
+        {"logPrefix", LogPrefix},
+        {"channelId", info.ChannelId},
+        {"OA", info.OutputActorId},
+        {"IA", info.InputActorId},
+        {"EF", earlyFinished},
+        {"pop", popBytes},
+        {"fi", finishing},
+        {"MP", memoryPressure},
+        {"#_T:A", descriptor->Terminated.load()},
+        {"#_descriptor->Aborted.load", descriptor->Aborted.load()},
+        {"g", descriptor->GenMajor.load()},
+        {"#_update.G", GenMajor},
+        {"log", GetReconciliationLog()});
+#endif
     if (!descriptor->IsTerminatedOrAborted() && descriptor->CheckGenMajor(GenMajor, [&]() {
             return TString(TStringBuilder() << LogPrefix << "Inconsistent GenMajor in HandleUpdate " << TInstant::Now());
         })) {
@@ -2306,10 +2456,17 @@ void TNodeState::SendUpdateProgress(std::shared_ptr<TInputDescriptor>& descripto
     }
     ui32 flags = subscribeLock.owns_lock() ? SendFlags(DqIcChannelControl) : TrackFlags(DqIcChannelControl);
 
-    LOG_T(LogPrefix << "SEND UPDATE, ChannelId=" << descriptor->Info.ChannelId
-        << ", OA=" << descriptor->Info.OutputActorId << ", IA=" << descriptor->Info.InputActorId
-        << ", EarlyFinished=" << descriptor->EarlyFinished.load() << ", PopBytes=" << descriptor->PopStats.Bytes.load()
-        << ", Finishing=" << descriptor->Finishing.load() << ", MemoryPressure=" << memoryPressure);
+#if !defined(NDEBUG)
+    YDB_LOG_TRACE_CTX(*ActorSystem, "SEND UPDATE",
+        {"logPrefix", LogPrefix},
+        {"channelId", descriptor->Info.ChannelId},
+        {"OA", descriptor->Info.OutputActorId},
+        {"IA", descriptor->Info.InputActorId},
+        {"earlyFinished", descriptor->EarlyFinished.load()},
+        {"popBytes", descriptor->PopStats.Bytes.load()},
+        {"finishing", descriptor->Finishing.load()},
+        {"memoryPressure", memoryPressure});
+#endif
 
     ActorSystem->Send(new NActors::IEventHandle(peer.ActorId, NodeActorId, evUpdate.Release(), flags));
 }
@@ -2331,9 +2488,14 @@ std::shared_ptr<TOutputDescriptor> TNodeState::GetOrCreateOutputDescriptor(const
     }
 
     if (!bound && !leading) {
-        LOG_T(LogPrefix << "OD NOT FOUND, ChannelId=" << info.ChannelId
-            << ", OA=" << info.OutputActorId << ", IA=" << info.InputActorId
-            << ", OD=" << OutputDescriptors.size());
+#if !defined(NDEBUG)
+        YDB_LOG_TRACE_CTX(*ActorSystem, "OD NOT FOUND",
+            {"logPrefix", LogPrefix},
+            {"channelId", info.ChannelId},
+            {"OA", info.OutputActorId},
+            {"IA", info.InputActorId},
+            {"OD", OutputDescriptors.size()});
+#endif
         return {};
     }
 
@@ -2346,9 +2508,13 @@ std::shared_ptr<TOutputDescriptor> TNodeState::GetOrCreateOutputDescriptor(const
     } else {
         UnboundOutputs.emplace(info, TInstant::Now() + Limits.UnboundWaitPeriod);
     }
-    LOG_T(LogPrefix << "OD CREATE, ChannelId=" << result->Info.ChannelId
-        << ", OA=" << result->Info.OutputActorId << ", IA=" << result->Info.InputActorId
-    );
+#if !defined(NDEBUG)
+    YDB_LOG_TRACE_CTX(*ActorSystem, "OD CREATE",
+        {"logPrefix", LogPrefix},
+        {"channelId", result->Info.ChannelId},
+        {"OA", result->Info.OutputActorId},
+        {"IA", result->Info.InputActorId});
+#endif
     return result;
 }
 
@@ -2377,9 +2543,13 @@ std::shared_ptr<TInputDescriptor> TNodeState::GetOrCreateInputDescriptor(const T
     }
 
     if (!bound && !leading) {
-        LOG_T(LogPrefix << "ID NOT FOUND, ChannelId=" << info.ChannelId
-            << ", OA=" << info.OutputActorId << ", IA=" << info.InputActorId
-        );
+#if !defined(NDEBUG)
+        YDB_LOG_TRACE_CTX(*ActorSystem, "ID NOT FOUND",
+            {"logPrefix", LogPrefix},
+            {"channelId", info.ChannelId},
+            {"OA", info.OutputActorId},
+            {"IA", info.InputActorId});
+#endif
         return {};
     }
 
@@ -2392,22 +2562,31 @@ std::shared_ptr<TInputDescriptor> TNodeState::GetOrCreateInputDescriptor(const T
     } else {
         UnboundInputs.emplace(info, TInstant::Now() + Limits.UnboundWaitPeriod);
     }
-    LOG_T(LogPrefix << "ID CREATE, ChannelId=" << result->Info.ChannelId
-        << ", OA=" << result->Info.OutputActorId << ", IA=" << result->Info.InputActorId
-    );
+#if !defined(NDEBUG)
+    YDB_LOG_TRACE_CTX(*ActorSystem, "ID CREATE",
+        {"logPrefix", LogPrefix},
+        {"channelId", result->Info.ChannelId},
+        {"OA", result->Info.OutputActorId},
+        {"IA", result->Info.InputActorId});
+#endif
     return result;
 }
 
 void TNodeState::TerminateOutputDescriptor(const std::shared_ptr<TOutputDescriptor>& descriptor) {
     descriptor->Terminate();
     std::lock_guard lock(Mutex);
-    LOG_T(LogPrefix << "OD ERASE/TERM, ChannelId=" << descriptor->Info.ChannelId
-        << ", OA=" << descriptor->Info.OutputActorId << ", IA=" << descriptor->Info.InputActorId
-        << ", EF=" << descriptor->EarlyFinished.load()
-        << ", FP=" << descriptor->FinishPushed.load() << ", F=" << descriptor->Finished.load()
-        << ", Push=" << descriptor->PushBytes.load()
-        << ", RPop=" << descriptor->RemotePopBytes.load()
-    );
+#if !defined(NDEBUG)
+    YDB_LOG_TRACE_CTX(*ActorSystem, "OD ERASE/TERM",
+        {"logPrefix", LogPrefix},
+        {"channelId", descriptor->Info.ChannelId},
+        {"OA", descriptor->Info.OutputActorId},
+        {"IA", descriptor->Info.InputActorId},
+        {"EF", descriptor->EarlyFinished.load()},
+        {"FP", descriptor->FinishPushed.load()},
+        {"f", descriptor->Finished.load()},
+        {"push", descriptor->PushBytes.load()},
+        {"RPop", descriptor->RemotePopBytes.load()});
+#endif
     // FailOutputs erases the descriptor of an aborted channel while its buffer lives on, and an update of
     // the peer reporting an early finish creates another under the same Info (HandleUpdate): erasing by
     // key would drop that live one and take the sensor down for a descriptor this call does not own.
@@ -2424,11 +2603,17 @@ void TNodeState::TerminateOutputDescriptor(const std::shared_ptr<TOutputDescript
 
 void TNodeState::TerminateInputDescriptor(const std::shared_ptr<TInputDescriptor>& descriptor) {
     std::lock_guard lock(Mutex);
-    LOG_T(LogPrefix << "ID ERASE/TERM, ChannelId=" << descriptor->Info.ChannelId
-        << ", OA=" << descriptor->Info.OutputActorId << ", IA=" << descriptor->Info.InputActorId
-        << ", EarlyFinished=" << descriptor->EarlyFinished.load() << ", PopBytes=" << descriptor->PopStats.Bytes.load()
-        << ", Finishing=" << descriptor->Finishing.load() << ", Finished=" << descriptor->Finished.load()
-    );
+#if !defined(NDEBUG)
+    YDB_LOG_TRACE_CTX(*ActorSystem, "ID ERASE/TERM",
+        {"logPrefix", LogPrefix},
+        {"channelId", descriptor->Info.ChannelId},
+        {"OA", descriptor->Info.OutputActorId},
+        {"IA", descriptor->Info.InputActorId},
+        {"earlyFinished", descriptor->EarlyFinished.load()},
+        {"popBytes", descriptor->PopStats.Bytes.load()},
+        {"finishing", descriptor->Finishing.load()},
+        {"finished", descriptor->Finished.load()});
+#endif
     // Erased by FailInputs or by the ID ERASE/GEN path, and matched by identity as for outputs above; here
     // it is the peer resending the leading message of the channel which creates another under the Info.
     if (auto it = InputDescriptors.find(descriptor->Info); it != InputDescriptors.end() && it->second == descriptor) {
@@ -2458,11 +2643,17 @@ void TNodeState::HandleCleanup() {
         }
         if (auto it = InputDescriptors.find(front.first); it != InputDescriptors.end()) {
             if (!it->second->IsBound) {
-                LOG_T(LogPrefix << "ID ERASE/UNBOUND, ChannelId=" << it->second->Info.ChannelId
-                    << ", OA=" << it->second->Info.OutputActorId << ", IA=" << it->second->Info.InputActorId
-                    << ", EarlyFinished=" << it->second->EarlyFinished.load() << ", PopBytes=" << it->second->PopStats.Bytes.load()
-                    << ", Finishing=" << it->second->Finishing.load() << ", Finished=" << it->second->Finished.load()
-                );
+#if !defined(NDEBUG)
+                YDB_LOG_TRACE_CTX(*ActorSystem, "ID ERASE/UNBOUND",
+                    {"logPrefix", LogPrefix},
+                    {"channelId", it->second->Info.ChannelId},
+                    {"OA", it->second->Info.OutputActorId},
+                    {"IA", it->second->Info.InputActorId},
+                    {"earlyFinished", it->second->EarlyFinished.load()},
+                    {"popBytes", it->second->PopStats.Bytes.load()},
+                    {"finishing", it->second->Finishing.load()},
+                    {"finished", it->second->Finished.load()});
+#endif
                 InputDescriptors.erase(it);
                 (*InputBufferCount)--;
             }
@@ -2573,12 +2764,18 @@ void TNodeState::DoReconciliation(char logSymbol) {
             // would fail its channels to this node for nothing, the probe goes on instead, its timeout
             // doubling as before up to MaxReconciliationTimeout.
             AddReconciliationLog('K');
-            LOG_W(LogPrefix << "RECONCILIATION x" << ReconciliationCount << " unanswered by a peer which is heard from, G="
-                << GenMajor << '.' << GenMinor << ", Log=" << GetReconciliationLog());
+            YDB_LOG_WARN_CTX(*ActorSystem, "RECONCILIATION x unanswered by a peer which is heard from",
+                {"logPrefix", LogPrefix},
+                {"reconciliationCount", ReconciliationCount},
+                {"g", GenMajor},
+                {"genMinor", GenMinor},
+                {"log", GetReconciliationLog()});
         } else {
             // give up and request destroy
             AddReconciliationLog('X');
-            LOG_E(LogPrefix << "RECONCILIATION FAILURE x" << ReconciliationCount);
+            YDB_LOG_ERROR_CTX(*ActorSystem, "RECONCILIATION FAILURE x",
+                {"logPrefix", LogPrefix},
+                {"reconciliationCount", ReconciliationCount});
             Terminating.store(true);
             FailDescriptors(TStringBuilder() << "Node session terminated, the peer has not answered "
                 << ReconciliationCount << " discoveries in a row");
@@ -2592,13 +2789,24 @@ void TNodeState::DoReconciliation(char logSymbol) {
     auto reconciliationTimeout = std::min(ReconciliationTimeout * (1ULL << std::min<ui64>(ReconciliationCount - 1, 20)), MaxReconciliationTimeout);
     auto reconciliationLog = GetReconciliationLog();
     if (ReconciliationCount > 1) {
-        LOG_W(LogPrefix << "RECONCILIATION x" << ReconciliationCount << ", G=" << GenMajor << '.' << GenMinor
-            << ", Q=" << (Queue.empty() ? "E" : ToString(Queue.front()->SeqNo)) << ':' << SeqNo
-            << ", WQ=" << WaitersQueueSize.load() << ", Log=" << reconciliationLog);
+        YDB_LOG_WARN_CTX(*ActorSystem, "RECONCILIATION x",
+            {"logPrefix", LogPrefix},
+            {"reconciliationCount", ReconciliationCount},
+            {"g", GenMajor},
+            {"genMinor", GenMinor},
+            {"q", (Queue.empty() ? "E" : ToString(Queue.front()->SeqNo))},
+            {"seqNo", SeqNo},
+            {"WQ", WaitersQueueSize.load()},
+            {"log", reconciliationLog});
     } else {
-        LOG_D(LogPrefix << "RECONCILIATION, G=" << GenMajor << '.' << GenMinor
-            << ", Q=" << (Queue.empty() ? "E" : ToString(Queue.front()->SeqNo)) << ':' << SeqNo
-            << ", WQ=" << WaitersQueueSize.load() << ", Log=" << reconciliationLog);
+        YDB_LOG_DEBUG_CTX(*ActorSystem, "RECONCILIATION",
+            {"logPrefix", LogPrefix},
+            {"g", GenMajor},
+            {"genMinor", GenMinor},
+            {"q", (Queue.empty() ? "E" : ToString(Queue.front()->SeqNo))},
+            {"seqNo", SeqNo},
+            {"WQ", WaitersQueueSize.load()},
+            {"log", reconciliationLog});
     }
 
     // rebuilt on the 1st attempt of a major reconciliation only: the queue is frozen between the attempts,
@@ -2612,11 +2820,14 @@ void TNodeState::DoReconciliation(char logSymbol) {
             if (item->Leading) {
                 auto prevGenMajor = item->Descriptor->GenMajor.exchange(GenMajor);
                 if (prevGenMajor != GenMajor) {
-                    LOG_W(LogPrefix << "CHANGE OD G=" << prevGenMajor << " to " << GenMajor << " by RECONCILIATION"
-                        << " Channel: " << item->Descriptor->Info.ChannelId
-                        << ", SrcStageId: " << item->Descriptor->Info.SrcStageId
-                        << ", DstStageId: " << item->Descriptor->Info.DstStageId
-                        << ", Log=" << reconciliationLog);
+                    YDB_LOG_WARN_CTX(*ActorSystem, "CHANGE OD to by RECONCILIATION",
+                        {"logPrefix", LogPrefix},
+                        {"g", prevGenMajor},
+                        {"genMajor", GenMajor},
+                        {"channel", item->Descriptor->Info.ChannelId},
+                        {"srcStageId", item->Descriptor->Info.SrcStageId},
+                        {"dstStageId", item->Descriptor->Info.DstStageId},
+                        {"log", reconciliationLog});
                 }
             }
 
@@ -2793,7 +3004,9 @@ std::shared_ptr<TNodeState> TDqChannelService::GetOrCreateNodeState(ui32 nodeId)
     nodeState->Self = nodeState;
     nodeState->LogPrefix = TStringBuilder() << '[' << nodeState->NodeActorId.NodeId() << "=>" << nodeId << "] ";
     NodeStates.emplace(nodeId, nodeState);
-    LOG_D(nodeState->LogPrefix << "CREATED, NodeActorId=" << nodeState->NodeActorId);
+    YDB_LOG_DEBUG_CTX(*ActorSystem, "CREATED",
+        {"#_nodeState->LogPrefix", nodeState->LogPrefix},
+        {"nodeActorId", nodeState->NodeActorId});
     ActorSystem->Send(new NActors::IEventHandle(nodeState->NodeActorId, nodeState->NodeActorId, new TEvPrivate::TEvReconciliation(nodeState->GenMajor, nodeState->GenMinor, nodeState->ReconciliationCount)));
     if (!CleanupScheduled.exchange(true)) { // we need no cleanup until very first node session
         ActorSystem->Schedule(Limits.CleanupPeriod, new NActors::IEventHandle(ServiceActorId, ServiceActorId, new TEvPrivate::TEvCleanup()));
@@ -2810,7 +3023,9 @@ std::shared_ptr<TDebugNodeState> TDqChannelService::CreateDebugNodeState(ui32 no
     nodeState->Self = nodeState;
     nodeState->LogPrefix = TStringBuilder() << '[' << nodeState->NodeActorId.NodeId() << "=>" << nodeId << "] ";
     NodeStates.emplace(nodeId, nodeState);
-    LOG_N(nodeState->LogPrefix << "CREATED/DEBUG, NodeActorId=" << nodeState->NodeActorId);
+    YDB_LOG_NOTICE_CTX(*ActorSystem, "CREATED/DEBUG",
+        {"#_nodeState->LogPrefix", nodeState->LogPrefix},
+        {"nodeActorId", nodeState->NodeActorId});
     // Discovering here would make the service of the peer create a session of its own, failing the
     // Y_ENSURE above for a test which means to register a debug session there too.
     if (!CleanupScheduled.exchange(true)) { // as GetOrCreateNodeState does, or this session gets no cleanup
@@ -2930,7 +3145,9 @@ IDqInputChannel::TPtr TDqChannelService::GetInputChannel(const TDqChannelSetting
 }
 
 void TDqChannelService::NotifyCleanup() {
-    LOG_T("CLEANUP");
+#if !defined(NDEBUG)
+    YDB_LOG_TRACE_CTX(*ActorSystem, "CLEANUP");
+#endif
     ActorSystem->Schedule(Limits.CleanupPeriod, new NActors::IEventHandle(ServiceActorId, ServiceActorId, new TEvPrivate::TEvCleanup()));
     std::lock_guard lock(Mutex);
     for (auto& [_, nodeState] : NodeStates) {
@@ -3444,13 +3661,15 @@ void TChannelServiceActor::Handle(NActors::NMon::TEvHttpInfo::TPtr& ev) {
 }
 
 void TNodeSessionActor::Handle(NActors::TEvents::TEvPoison::TPtr&) {
-    LOGA_D(NodeState->LogPrefix << "PASS AWAY");
+    YDB_LOG_DEBUG("PASS AWAY",
+        {"#_NodeState->LogPrefix", NodeState->LogPrefix});
     NodeState->HandlePoison();
     PassAway();
 }
 
 void TDebugNodeSessionActor::Handle(NActors::TEvents::TEvPoison::TPtr&) {
-    LOGA_D(NodeState->LogPrefix << "PASS AWAY/DEBUG");
+    YDB_LOG_DEBUG("PASS AWAY/DEBUG",
+        {"#_NodeState->LogPrefix", NodeState->LogPrefix});
     NodeState->HandlePoison();
     PassAway();
 }

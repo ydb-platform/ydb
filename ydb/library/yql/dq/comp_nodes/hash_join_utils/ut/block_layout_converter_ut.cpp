@@ -437,6 +437,56 @@ Y_UNIT_TEST_SUITE(TBlockLayoutConverterTest) {
         }
     }
 
+    Y_UNIT_TEST(TestOptionalTuple) {
+        TBlockLayoutConverterTestData data;
+
+        auto* optInt32 = data.PgmBuilder.NewDataType(NUdf::EDataSlot::Int32, true);
+        auto* tupleType = data.PgmBuilder.NewTupleType({optInt32, optInt32});
+        auto* optTupleType = data.PgmBuilder.NewOptionalType(tupleType);
+        TVector<NKikimr::NMiniKQL::TType*> types{optTupleType};
+        TVector<NPackedTuple::EColumnRole> roles{NPackedTuple::EColumnRole::Key};
+
+        size_t blockLen = NMiniKQL::CalcBlockLen(NMiniKQL::CalcMaxBlockItemSize(optTupleType));
+        auto builder = MakeArrayBuilder(NMiniKQL::TTypeInfoHelper(), optTupleType, *data.ArrowPool, blockLen, nullptr);
+        auto converter = MakeBlockLayoutConverter(NMiniKQL::TTypeInfoHelper(), types, roles, data.ArrowPool);
+
+        TBlockItem row0[2] = {TBlockItem(i32(10)), TBlockItem(i32(1))};
+        TBlockItem row1[2] = {TBlockItem(), TBlockItem(i32(2))};
+        builder->Add(TBlockItem(row0));
+        builder->Add(TBlockItem(row1));
+        builder->Add(TBlockItem());
+        auto datum = builder->Build(true);
+
+        TPackResult packRes;
+        converter->Pack({datum}, packRes);
+        UNIT_ASSERT_VALUES_EQUAL(packRes.NTuples, 3);
+
+        const auto* layout = converter->GetTupleLayout();
+        const ui8* r0 = packRes.PackedTuples.data() + 0 * layout->TotalRowSize;
+        const ui8* r1 = packRes.PackedTuples.data() + 1 * layout->TotalRowSize;
+        const ui8* r2 = packRes.PackedTuples.data() + 2 * layout->TotalRowSize;
+        UNIT_ASSERT(layout->KeysEqual(r0, packRes.Overflow.data(), r0, packRes.Overflow.data()));
+        UNIT_ASSERT(!layout->KeysEqual(r1, packRes.Overflow.data(), r1, packRes.Overflow.data()));
+        UNIT_ASSERT(!layout->KeysEqual(r2, packRes.Overflow.data(), r2, packRes.Overflow.data()));
+
+        TVector<arrow::Datum> unpacked;
+        converter->Unpack(packRes, unpacked);
+        auto reader = MakeBlockReader(NMiniKQL::TTypeInfoHelper(), optTupleType);
+
+        const auto item0 = reader->GetItem(*unpacked[0].array(), 0);
+        UNIT_ASSERT(bool(item0));
+        UNIT_ASSERT_VALUES_EQUAL(item0.GetElement(0).Get<i32>(), 10);
+        UNIT_ASSERT_VALUES_EQUAL(item0.GetElement(1).Get<i32>(), 1);
+
+        const auto item1 = reader->GetItem(*unpacked[0].array(), 1);
+        UNIT_ASSERT(bool(item1));
+        UNIT_ASSERT(!bool(item1.GetElement(0)));
+        UNIT_ASSERT_VALUES_EQUAL(item1.GetElement(1).Get<i32>(), 2);
+
+        const auto item2 = reader->GetItem(*unpacked[0].array(), 2);
+        UNIT_ASSERT(!bool(item2));
+    }
+
     Y_UNIT_TEST(TestTzDate) {
         TBlockLayoutConverterTestData data;
         using TDtLayout = NUdf::TDataType<TTzDatetime>::TLayout;

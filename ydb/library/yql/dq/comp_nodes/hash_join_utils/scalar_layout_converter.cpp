@@ -57,6 +57,8 @@ struct IColumnDataExtractor {
     virtual NPackedTuple::EColumnRole GetColumnRole(NPackedTuple::EColumnRole role) const {
         return role;
     }
+    virtual void SetEqualNulls(bool) {
+    }
     // Ugly interface, but I dont care
     virtual void AppendInnerExtractors(std::vector<IColumnDataExtractor*>& extractors) = 0;
 };
@@ -378,23 +380,128 @@ protected:
     TType* Type_;
 };
 
+bool CanContainNull(const TType* type) {
+    while (type->IsTagged()) {
+        type = static_cast<const TTaggedType*>(type)->GetBaseType();
+    }
+    switch (type->GetKind()) {
+        case TType::EKind::Null:
+        case TType::EKind::Optional:
+            return true;
+        case TType::EKind::Tuple: {
+            const auto* tuple = static_cast<const TTupleType*>(type);
+            for (ui32 i = 0; i < tuple->GetElementsCount(); ++i) {
+                if (CanContainNull(tuple->GetElementType(i))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case TType::EKind::Struct: {
+            const auto* st = static_cast<const TStructType*>(type);
+            for (ui32 i = 0; i < st->GetMembersCount(); ++i) {
+                if (CanContainNull(st->GetMemberType(i))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case TType::EKind::List:
+            return CanContainNull(static_cast<const TListType*>(type)->GetItemType());
+        case TType::EKind::Dict: {
+            const auto* dict = static_cast<const TDictType*>(type);
+            return CanContainNull(dict->GetKeyType()) || CanContainNull(dict->GetPayloadType());
+        }
+        case TType::EKind::Variant:
+            return CanContainNull(static_cast<const TVariantType*>(type)->GetUnderlyingType());
+        default:
+            return false;
+    }
+}
+
+bool HasNullValue(const TType* type, const NUdf::TUnboxedValuePod& value) {
+    while (type->IsTagged()) {
+        type = static_cast<const TTaggedType*>(type)->GetBaseType();
+    }
+    switch (type->GetKind()) {
+        case TType::EKind::Null:
+            return true;
+        case TType::EKind::Optional:
+            return !value || HasNullValue(static_cast<const TOptionalType*>(type)->GetItemType(), value.GetOptionalValue());
+        case TType::EKind::Tuple: {
+            const auto* tuple = static_cast<const TTupleType*>(type);
+            for (ui32 i = 0; i < tuple->GetElementsCount(); ++i) {
+                if (HasNullValue(tuple->GetElementType(i), value.GetElement(i))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case TType::EKind::Struct: {
+            const auto* st = static_cast<const TStructType*>(type);
+            for (ui32 i = 0; i < st->GetMembersCount(); ++i) {
+                if (HasNullValue(st->GetMemberType(i), value.GetElement(i))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case TType::EKind::List: {
+            const auto* itemType = static_cast<const TListType*>(type)->GetItemType();
+            const auto iter = value.GetListIterator();
+            for (NUdf::TUnboxedValue item; iter.Next(item);) {
+                if (HasNullValue(itemType, item)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case TType::EKind::Dict: {
+            const auto* dict = static_cast<const TDictType*>(type);
+            const auto iter = value.GetDictIterator();
+            for (NUdf::TUnboxedValue k, v; iter.NextPair(k, v);) {
+                if (HasNullValue(dict->GetKeyType(), k) || HasNullValue(dict->GetPayloadType(), v)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case TType::EKind::Variant: {
+            const auto* underlying = static_cast<const TVariantType*>(type)->GetUnderlyingType();
+            const ui32 idx = value.GetVariantIndex();
+            const auto* altType = underlying->IsTuple()
+                ? static_cast<const TTupleType*>(underlying)->GetElementType(idx)
+                : static_cast<const TStructType*>(underlying)->GetMemberType(idx);
+            return HasNullValue(altType, value.GetVariantItem());
+        }
+        default:
+            return false;
+    }
+}
+
 class TSerializedColumnDataExtractor : public TStringColumnDataExtractor<true> {
 public:
     TSerializedColumnDataExtractor(TType* type, bool key, TType* itemType, bool optional)
         : TStringColumnDataExtractor<true>(type)
         , Packer_(key, key && optional ? itemType : type)
         , Optional_(optional)
+        , CanHaveNull_(key && CanContainNull(type))
         , Original_(key ? std::make_unique<TSerializedColumnDataExtractor>(type, false, itemType, optional) : nullptr)
     {}
+
+    void SetEqualNulls(bool equalNulls) override {
+        EqualNulls_ = equalNulls;
+    }
 
     void ExtractForPackBatch(const NUdf::TUnboxedValue* values, ui32 count, ui32 stride,
                             TVector<const ui8*>& columnsData, TVector<const ui8*>& columnsNullBitmap,
                             TVector<TVector<ui8>>& tempStorage) override {
         TVector<NUdf::TUnboxedValue> serialized;
         serialized.reserve(count);
+        const bool checkInnerNulls = CanHaveNull_ && !EqualNulls_;
         for (ui32 row = 0; row < count; ++row) {
             const auto& value = values[row * stride];
-            if (Optional_ && !value) {
+            if ((Optional_ && !value) || (checkInnerNulls && HasNullValue(Type_, value))) {
                 serialized.emplace_back();
             } else {
                 const auto packed = Original_ && Optional_ ? Packer_.Pack(value.GetOptionalValue()) : Packer_.Pack(value);
@@ -435,7 +542,8 @@ public:
 private:
     TValuePacker Packer_;
     const bool Optional_;
-    // Stable key bytes normalize floats and dictionary order. Keep the original value for output.
+    const bool CanHaveNull_;
+    bool EqualNulls_ = false;
     std::unique_ptr<TSerializedColumnDataExtractor> Original_;
 };
 
@@ -774,9 +882,13 @@ public:
     }
 
     void ApplyEqualNulls(const TVector<ui32>& equalNullsJoinKeys) override {
+        for (auto& extractor : Extractors_) {
+            extractor->SetEqualNulls(false);
+        }
         TVector<ui32> flattened;
         for (ui32 inputColumn : equalNullsJoinKeys) {
             Y_ENSURE(inputColumn < InnerMapping_.size(), "EqualNulls column index is out of range");
+            Extractors_[inputColumn]->SetEqualNulls(true);
             const auto& mapping = InnerMapping_[inputColumn];
             flattened.insert(flattened.end(), mapping.begin(), mapping.end());
         }

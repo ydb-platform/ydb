@@ -1176,10 +1176,13 @@ public:
     void CollectSysViewUpdates(const TActorContext& ctx);
 
     void CollectLocalIndexMigrations(const TActorContext& ctx);
+    // Invalid index without impl tables: a prefix Bloom index whose prefix cannot be identified
+    bool IsUnresolvedLocalIndex(const TPathId& pathId) const;
 
     void StartIndexShadowDataRepair(const TActorContext& ctx, TVector<TPathId>&& paths);
 
     void StartOrphanedIndexesDrop(const TActorContext& ctx, TVector<TPathId>&& tables);
+    void CleanDroppedTable(const TPathId& tableId, const TActorContext& ctx);
 
     void ActivateAfterInitialization(const TActorContext& ctx, TActivationOpts&& opts);
 

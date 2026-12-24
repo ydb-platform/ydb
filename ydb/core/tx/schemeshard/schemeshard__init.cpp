@@ -185,24 +185,29 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             }
         }
 
-        TVector<TPathElement::TPtr> broken;
+        struct TBroken {
+            TPathElement::TPtr Index;
+            TPathElement::TPtr Parent;
+            bool Quarantined = false;
+            bool Busy = false;
+            bool HasChildren = false;
+            TTableIndexInfo::TPtr Bloom;
+        };
+
+        TVector<TBroken> broken;
         for (const auto& [pathId, path] : Self->PathsById) {
-            if (path->IsTableIndex() && !path->Dropped() && !Self->Indexes.contains(pathId)) {
-                broken.push_back(path);
+            if (!path->IsTableIndex() || path->Dropped() || Self->Indexes.contains(pathId)) {
+                continue;
             }
-        }
+            auto& item = broken.emplace_back();
+            item.Index = path;
+            item.Parent = Self->PathsById.at(path->ParentPathId);
+            item.Quarantined = Self->HasOrphanPlaceholders && IsUnderOrphanPlaceholder(path);
 
-        THashSet<TPathId> tablesToClean;
-        ParentsOfIndexesWithoutMetadata.clear();
-        for (const auto& index : broken) {
-            const auto parent = Self->PathsById.at(index->ParentPathId);
-            ParentsOfIndexesWithoutMetadata.insert(parent->PathId);
-            const bool quarantined = Self->HasOrphanPlaceholders && IsUnderOrphanPlaceholder(index);
-
-            TVector<TPathElement::TPtr> subtree = {index};
-            bool busy = underOperation.contains(parent->PathId);
+            TVector<TPathElement::TPtr> subtree = {path};
+            item.Busy = underOperation.contains(item.Parent->PathId);
             for (size_t i = 0; i < subtree.size(); ++i) {
-                busy |= underOperation.contains(subtree[i]->PathId);
+                item.Busy |= underOperation.contains(subtree[i]->PathId);
                 for (const auto& [_, childId] : subtree[i]->GetChildren()) {
                     const auto child = Self->PathsById.at(childId);
                     if (!child->Dropped()) {
@@ -210,29 +215,51 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     }
                 }
             }
+            item.HasChildren = subtree.size() > 1;
+        }
 
-            TTableIndexInfo::TPtr bloom;
-            if (!quarantined && !busy && !parent->Dropped() && subtree.size() == 1) {
-                bloom = RecoverPrefixBloomIndex(index, parent, recoveredVersion);
+        // A recovered prefix can make another one unambiguous; migrated indexes predate prefix Bloom
+        for (bool progress = true; progress;) {
+            progress = false;
+            for (auto& item : broken) {
+                if (item.Bloom || item.Quarantined || item.Busy || item.HasChildren
+                    || item.Parent->Dropped() || !Self->IsLocalId(item.Index->PathId))
+                {
+                    continue;
+                }
+                item.Bloom = RecoverPrefixBloomIndex(item.Index, item.Parent, recoveredVersion);
+                if (item.Bloom) {
+                    Self->Indexes.Set(item.Index->PathId, item.Bloom->AlterData);
+                    progress = true;
+                }
             }
+        }
 
-            if (bloom) {
-                Self->Indexes.Set(index->PathId, bloom);
+        THashSet<TPathId> tablesToClean;
+        ParentsOfIndexesWithoutMetadata.clear();
+        for (const auto& item : broken) {
+            const auto& index = item.Index;
+            const auto& parent = item.Parent;
+            ParentsOfIndexesWithoutMetadata.insert(parent->PathId);
+
+            if (item.Bloom) {
+                Self->Indexes.Set(index->PathId, item.Bloom);
                 Self->PersistTableIndex(db, index->PathId);
-                Self->Indexes.Set(index->PathId, bloom->AlterData);
+                Self->Indexes.Set(index->PathId, item.Bloom->AlterData);
             } else {
                 // Type, keys and state cannot be restored reliably: keep the index visible but Invalid
                 Self->Indexes.Set(index->PathId, new TTableIndexInfo(recoveredVersion,
                     NKikimrSchemeOp::EIndexTypeInvalid, NKikimrSchemeOp::EIndexStateInvalid, {}));
             }
 
-            if (!quarantined && !parent->Dropped()) {
+            if (!item.Quarantined && !parent->Dropped()) {
                 // Supersede the cached table description that lists the index as it was
                 ++parent->DirAlterVersion;
                 Self->PersistPathDirAlterVersion(db, parent);
             }
 
-            const bool cleanup = !quarantined && !busy && parent->Dropped() && parent->IsTable();
+            // A busy table is retried by the dropper once the conflicting operation completes
+            const bool cleanup = !item.Quarantined && parent->Dropped() && parent->IsTable();
             if (cleanup) {
                 tablesToClean.insert(parent->PathId);
             }
@@ -241,9 +268,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 {"pathId", index->PathId},
                 {"parentPathId", parent->PathId},
                 {"parentDropped", parent->Dropped()},
-                {"underOperation", busy},
-                {"quarantined", quarantined},
-                {"recovered", bloom ? "prefix bloom" : (cleanup ? "drop" : "invalid")},
+                {"underOperation", item.Busy},
+                {"quarantined", item.Quarantined},
+                {"recovered", item.Bloom ? "prefix bloom" : (cleanup ? "drop" : "invalid")},
                 {"schemeshard", Self->TabletID()},
             );
         }

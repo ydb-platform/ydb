@@ -62,6 +62,7 @@ private:
 
     void Process(const TActorContext& ctx) {
         while (!Pending.empty() && !HasOrphanedIndexes(SchemeShard, Pending.front())) {
+            SchemeShard->CleanDroppedTable(Pending.front(), ctx.MakeFor(SchemeShardId));
             Pending.pop_front();
             Backoff.Reset();
         }
@@ -85,12 +86,21 @@ private:
         tx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropTable);
         tx.SetInternal(true);
         tx.MutableDrop()->SetName(table.LeafName());
-        tx.MutableDrop()->SetId(table.Base()->PathId.LocalPathId);
+        table.Base()->PathId.ToProto(tx.MutableDrop()->MutablePathId());
 
         YDB_LOG_NOTICE_CTX(ctx, "OrphanedIndexesDropper: dropping indexes of a dropped table",
             {"pathId", table.Base()->PathId}, {"txId", txId});
         InFlight = txId;
         Send(SchemeShardId, request.Release());
+    }
+
+    void Skip(const TString& reason, const TActorContext& ctx) {
+        InFlight = InvalidTxId;
+        YDB_LOG_CRIT_CTX(ctx, "OrphanedIndexesDropper: giving up until restart",
+            {"pathId", Pending.front()}, {"reason", reason});
+        Pending.pop_front();
+        Backoff.Reset();
+        Process(ctx);
     }
 
     void Retry(const TString& reason, const TActorContext& ctx) {
@@ -121,7 +131,15 @@ private:
         if (!HasOrphanedIndexes(SchemeShard, Pending.front())) {
             return Completed(ctx);
         }
-        Retry(TStringBuilder() << NKikimrScheme::EStatus_Name(record.GetStatus()) << ": " << record.GetReason(), ctx);
+        const TString reason = TStringBuilder() << NKikimrScheme::EStatus_Name(record.GetStatus()) << ": " << record.GetReason();
+        switch (record.GetStatus()) {
+            case NKikimrScheme::StatusMultipleModifications: // another operation on these paths
+            case NKikimrScheme::StatusNotAvailable:
+            case NKikimrScheme::StatusResourceExhausted:
+                return Retry(reason, ctx);
+            default:
+                return Skip(reason, ctx);
+        }
     }
 
     void Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev, const TActorContext& ctx) {
@@ -132,6 +150,20 @@ private:
 };
 
 } // namespace
+
+// Deferred by init while its orphaned indexes were alive
+void TSchemeShard::CleanDroppedTable(const TPathId& tableId, const TActorContext& ctx) {
+    const auto* path = PathsById.FindPtr(tableId);
+    if (!path || !(*path)->Dropped() || !Tables.contains(tableId)) {
+        return;
+    }
+    for (const auto& [_, txState] : TxInFlight) {
+        if (txState.TargetPathId == tableId || txState.SourcePathId == tableId) {
+            return;
+        }
+    }
+    Execute(CreateTxCleanTables({tableId}), ctx);
+}
 
 void TSchemeShard::StartOrphanedIndexesDrop(const TActorContext& ctx, TVector<TPathId>&& tables) {
     if (!tables.empty()) {

@@ -49,6 +49,7 @@
 #include <yql/essentials/minikql/mkql_type_ops.h>
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>
 
+#include <util/generic/algorithm.h>
 #include <util/random/random.h>
 #include <util/system/byteorder.h>
 #include <util/system/unaligned_mem.h>
@@ -197,6 +198,17 @@ void TSchemeShard::CollectSysViewUpdates(const TActorContext& ctx) {
     }
 }
 
+bool TSchemeShard::IsUnresolvedLocalIndex(const TPathId& pathId) const {
+    const auto& path = PathsById.at(pathId);
+    const auto* index = Indexes.FindPtr(pathId);
+    if (!path->IsTableIndex() || path->Dropped() || !index || (*index)->Type != NKikimrSchemeOp::EIndexTypeInvalid) {
+        return false;
+    }
+    return AllOf(path->GetChildren(), [&](const auto& child) {
+        return PathsById.at(child.second)->Dropped();
+    });
+}
+
 void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
     if (!AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject()) {
         return;
@@ -289,6 +301,17 @@ void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
         }
 
         const TString workingDir = path.PathString();
+
+        // An index that lost its metadata may own any unclaimed prefix
+        const bool hasUnresolvedIndex = AnyOf(tablePath->GetChildren(), [&](const auto& child) {
+            return IsUnresolvedLocalIndex(child.second);
+        });
+        if (hasUnresolvedIndex) {
+            YDB_LOG_NOTICE_CTX(ctx, "CollectLocalIndexMigrations: skipping row bloom prefixes (table has an index without metadata)",
+                {"table", workingDir},
+            );
+            continue;
+        }
 
         for (const auto& prefix : partitionConfig.GetByKeyFilterPrefixes()) {
             const ui32 prefixLen = prefix.GetPrefixLength();

@@ -9,24 +9,6 @@
 
 namespace NMVP {
 
-namespace {
-
-bool HasExplicitPort(TStringBuf address) {
-    const size_t firstColon = address.find(':');
-    if (firstColon == TStringBuf::npos) {
-        return false;
-    }
-    const size_t lastColon = address.rfind(':');
-    if (firstColon == lastColon) {
-        return true; // hostname:port
-    }
-    // IPv6 colons belong to the hostname; a port follows the closing bracket.
-    const size_t closingBracket = address.rfind(']');
-    return closingBracket != TStringBuf::npos && closingBracket < lastColon;
-}
-
-} // namespace
-
 TCrackedPage::ESchemeKind TCrackedPage::ParseScheme(TStringBuf scheme) {
     const TString normalized = to_lower(TString(scheme));
     if (normalized.empty()) {
@@ -107,17 +89,9 @@ bool TCrackedPage::IsRequestedHostAllowed(const std::vector<TString>& allowedPro
     NHttp::CrackAddress(Host, hostname, port);
 
     for (const TString& pattern : allowedProxyHosts) {
-        TString allowedHostname;
-        ui16 allowedPort = 0;
-        NHttp::CrackAddress(pattern, allowedHostname, allowedPort);
-        if (!NKikimr::IsMatchesWildcard(hostname, allowedHostname, /*fullMatch*/ true)) {
-            continue;
+        if (NKikimr::IsMatchesWildcard(hostname, pattern, /*fullMatch*/ true)) {
+            return true;
         }
-        // Host-only rules allow any port. Rules with a port must also match it.
-        if (HasExplicitPort(pattern) && !NKikimr::IsMatchesWildcard(Host, pattern, /*fullMatch*/ true)) {
-            continue;
-        }
-        return true;
     }
     return false;
 }

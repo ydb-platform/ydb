@@ -178,7 +178,6 @@ Y_UNIT_TEST_SUITE(Mvp) {
         runtime.Initialize();
 
         auto settings = BuildBaseSettings(tp, NMvp::yandex_v2);
-        settings.AllowedProxyHosts = {ALLOWED_PROXY_HOST, ALLOWED_PROXY_HOST + ":1234"};
 
         const NActors::TActorId edge = runtime.AllocateEdgeActor();
         const NActors::TActorId target = runtime.Register(new TProtectedPageHandler(edge, settings));

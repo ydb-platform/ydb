@@ -87,21 +87,15 @@ Y_UNIT_TEST_SUITE(TCrackedPage) {
         }
     }
 
-    Y_UNIT_TEST(ExplicitPortRulesMatchWholePort) {
-        const std::vector<TString> allowedHosts = {"*.host.net:443"};
-        UNIT_ASSERT(TCrackedPage("https://service.host.net:443/api").IsRequestedHostAllowed(allowedHosts));
-        UNIT_ASSERT(!TCrackedPage("https://service.host.net:4430/api").IsRequestedHostAllowed(allowedHosts));
-        UNIT_ASSERT(!TCrackedPage("https://service.host.net:8765/api").IsRequestedHostAllowed(allowedHosts));
-        UNIT_ASSERT(!TCrackedPage("https://service.host.net/api").IsRequestedHostAllowed(allowedHosts));
-        UNIT_ASSERT(TCrackedPage("https://service.host.net:8765/api").IsRequestedHostAllowed({"*.host.net:*"}));
-        UNIT_ASSERT(TCrackedPage("https://service.host.net:8765/api").IsRequestedHostAllowed({"*.host.net:8???"}));
-        UNIT_ASSERT(!TCrackedPage("https://service.host.net/api").IsRequestedHostAllowed({"*.host.net:*"}));
+    Y_UNIT_TEST(AllowedPatternsMatchHostnameOnly) {
+        const TCrackedPage page("https://service.host.net:443/api");
+        UNIT_ASSERT(!page.IsRequestedHostAllowed({"service.host.net:443"}));
+        UNIT_ASSERT(!page.IsRequestedHostAllowed({"*.host.net:*"}));
     }
 
     Y_UNIT_TEST(HostWildcardsMatchRepeatedParts) {
         const TCrackedPage repeated("https://one.host.net.two.host.net:8765/api");
         UNIT_ASSERT(repeated.IsRequestedHostAllowed({"*.host.net"}));
-        UNIT_ASSERT(repeated.IsRequestedHostAllowed({"*.host.net:8765"}));
 
         const TCrackedPage page("https://service.host.net/api");
         UNIT_ASSERT(page.IsRequestedHostAllowed({"**.host.net"}));
@@ -116,16 +110,12 @@ Y_UNIT_TEST_SUITE(TCrackedPage) {
         UNIT_ASSERT(!TCrackedPage("https://service.otherhost.net/api").IsRequestedHostAllowed({"*.host.net"}));
     }
 
-    Y_UNIT_TEST(IPv6HostRulesPreservePorts) {
+    Y_UNIT_TEST(IPv6RulesMatchHostnameOnly) {
         const TCrackedPage page("https://[2001:db8::1]:8765/api");
-        UNIT_ASSERT(page.IsRequestedHostAllowed({"[2001:db8::1]"}));
-        UNIT_ASSERT(page.IsRequestedHostAllowed({"[2001:db8::1]:8765"}));
-        UNIT_ASSERT(page.IsRequestedHostAllowed({"[2001:db8::1]:*"}));
+        UNIT_ASSERT(page.IsRequestedHostAllowed({"2001:db8::1"}));
         UNIT_ASSERT(page.IsRequestedHostAllowed({"*"}));
-        UNIT_ASSERT(!page.IsRequestedHostAllowed({"[2001:db8::2]"}));
-        UNIT_ASSERT(!page.IsRequestedHostAllowed({"[2001:db8::1]:876"}));
-        UNIT_ASSERT(TCrackedPage("https://[2001:db8::1]/api").IsRequestedHostAllowed({"[2001:db8::1]"}));
-        UNIT_ASSERT(!TCrackedPage("https://[2001:db8::1]/api").IsRequestedHostAllowed({"[2001:db8::1]:*"}));
+        UNIT_ASSERT(!page.IsRequestedHostAllowed({"2001:db8::2"}));
+        UNIT_ASSERT(TCrackedPage("https://[2001:db8::1]/api").IsRequestedHostAllowed({"2001:db8::1"}));
     }
 
     Y_UNIT_TEST(HostMatchingUsesResolvedHostname) {

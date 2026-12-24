@@ -43,10 +43,16 @@ class TestYdbWorkload(StressFixture):
     @pytest.fixture(scope="function")
     def setup_common(self):
         yield from self.setup_cluster(
-            extra_feature_flags=self._feature_flags(),
+            extra_feature_flags=self._feature_flags() | {
+                "enable_default_from_expression": True,
+                "enable_generated_stored": True,
+                "enable_generated_virtual": True,
+                "enable_add_column_generated_virtual": True,
+            },
             table_service_config={
                 "enable_hybrid_search": True,
                 "enable_index_stream_write": True,
+                "enable_compile_time_defaults": True,
             },
         )
 
@@ -69,9 +75,37 @@ class TestYdbWorkload(StressFixture):
         try:
             config = WorkloadConfig(idx_test_path=idx_test_path)
             with WorkloadRunner(client, 'oltp_workload', 120, secondary_index_config=config) as runner:
-                runner.run(disabled_workloads={"tli"})
+                runner.run(disabled_workloads={"tli"}, include_expression_columns=True)
         finally:
             client.close()
+
+    @pytest.mark.parametrize(
+        "workloads",
+        [
+            pytest.param(
+                {"expression_defaults", "create_generated_stored", "create_generated_virtual", "add_generated_virtual"},
+                id="supported",
+            ),
+            pytest.param(
+                {"add_generated_stored"}, id="add-stored",
+                marks=pytest.mark.skip(reason="ADD COLUMN STORED is tracked in #56859"),
+            ),
+            pytest.param(
+                {"add_expression_default"}, id="add-default",
+                marks=pytest.mark.skip(reason="ADD COLUMN with an expression default is tracked in #64105"),
+            ),
+        ],
+    )
+    def test_expression_columns(self, setup_common, workloads):
+        client = InstrumentedYdbClient(self.endpoint, self.database, True)
+        try:
+            client.wait_connection()
+            with WorkloadRunner(client, "expression_columns", int(self.base_duration)) as runner:
+                runner.run(enabled_workloads=workloads)
+        finally:
+            client.close()
+
+        assert all(node.is_alive() for node in self.cluster.nodes.values())
 
     def test_secondary_indexes(self, setup_common, idx_test_path):
         client = InstrumentedYdbClient(self.endpoint, self.database, True)

@@ -1,13 +1,11 @@
 # -*- coding: utf-8 -*-
-from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 import traceback
 
 import pytest
 
-from ydb.tests.stress.common.instrumented_pools import InstrumentedQuerySessionPool
-from ydb.tests.stress.simple_queue.workload import Workload, exercise_expression_defaults
+from ydb.tests.stress.simple_queue.workload import Workload
 from ydb.tests.library.stress.fixtures import StressFixture
 
 
@@ -69,41 +67,3 @@ class TestYdbWorkload(StressFixture):
         if errors:
             problems.append("workload thread(s) failed:\n" + "\n\n".join(errors))
         assert not problems, "\n\n".join(problems)
-
-
-class TestExpressionDefaults(StressFixture):
-    @pytest.fixture(autouse=True)
-    def setup(self):
-        yield from self.setup_cluster(
-            extra_feature_flags=["enable_default_from_expression", "enable_set_drop_default_value"],
-            table_service_config={
-                "enable_index_stream_write": True,
-                "enable_compile_time_defaults": True,
-            },
-        )
-
-    @pytest.mark.parametrize(
-        "add_column",
-        [
-            pytest.param(False, id="set-default"),
-            pytest.param(
-                True, id="add-default",
-                marks=pytest.mark.skip(reason="ADD COLUMN with an expression default is tracked in #64105"),
-            ),
-        ],
-    )
-    def test_expression_defaults(self, add_column):
-        deadline = time.monotonic() + int(self.base_duration)
-
-        with InstrumentedQuerySessionPool(self.driver, size=4) as pool:
-            def run(worker):
-                iteration = 0
-                while iteration == 0 or time.monotonic() < deadline:
-                    table = f"`{self.database}/expression_defaults_{worker}_{iteration}`"
-                    exercise_expression_defaults(pool, table, add_column)
-                    iteration += 1
-
-            with ThreadPoolExecutor(max_workers=4) as workers:
-                list(workers.map(run, range(4)))
-
-        assert all(node.is_alive() for node in self.cluster.nodes.values())

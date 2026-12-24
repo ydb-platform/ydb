@@ -3,6 +3,7 @@ PY3_LIBRARY()
 PY_SRCS(
     bloom_filter_index.py
     fulltext_index.py
+    generated_columns.py
     vector_index.py
     json_index.py
     index_ttl.py

@@ -1163,6 +1163,61 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         ExpectEqualSecretDescription(describeResult, "test-secret", "test-value-new", 1);
     }
 
+    Y_UNIT_TEST_FLAG(CreateOrReplaceSecretWithoutValue, ExplicitMode) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "initial" InheritPermissions: false)");
+        env.TestWaitNotification(runtime, txId);
+        const auto created = DescribePathWithSecretValue(runtime, "/MyRoot/secret");
+        ExpectEqualSecretDescription(created, "secret", "initial", 0);
+        UNIT_ASSERT(NACLib::TACL(created.GetPathDescription().GetSelf().GetACL()).GetInterruptInheritance());
+
+        TestCreateSecretOrReplace(runtime, ++txId, "/MyRoot", ExplicitMode
+            ? R"(Name: "secret" Mode: READ_ONLY InheritPermissions: true)"
+            : R"(Name: "secret" InheritPermissions: true)");
+        env.TestWaitNotification(runtime, txId);
+        const auto replaced = DescribePathWithSecretValue(runtime, "/MyRoot/secret");
+        ExpectEqualSecretDescription(replaced, "secret", "", 1);
+        const auto& secret = replaced.GetPathDescription().GetSecretDescription();
+        UNIT_ASSERT(secret.HasValue());
+        UNIT_ASSERT(secret.HasMode());
+        UNIT_ASSERT(secret.GetMode() == (ExplicitMode
+            ? NKikimrSchemeOp::TSecretDescription::READ_ONLY
+            : NKikimrSchemeOp::TSecretDescription::NONE));
+        UNIT_ASSERT(replaced.GetPathDescription().GetSelf().GetACL().empty());
+    }
+
+    Y_UNIT_TEST(CreateOrReplaceSecretPreservesAcl) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "initial" InheritPermissions: false)");
+        env.TestWaitNotification(runtime, txId);
+
+        const NACLib::TUserToken reader("reader", {});
+        NACLib::TDiffACL acl;
+        acl.AddAccess(NACLib::EAccessType::Allow, NACLib::SelectRow, reader.GetUserSID());
+        TestModifyACL(runtime, ++txId, "/MyRoot", "secret", acl.SerializeAsString(), /* newOwner */ "");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto before = DescribePath(runtime, "/MyRoot/secret").GetPathDescription().GetSelf();
+        const TSecurityObject beforeSecurity(before.GetOwner(), before.GetACL(), false);
+        UNIT_ASSERT(beforeSecurity.CheckAccess(NACLib::SelectRow, reader));
+
+        TestCreateSecretOrReplace(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "replacement")");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto replaced = DescribePathWithSecretValue(runtime, "/MyRoot/secret");
+        ExpectEqualSecretDescription(replaced, "secret", "replacement", 1);
+        const auto& after = replaced.GetPathDescription().GetSelf();
+        UNIT_ASSERT_VALUES_EQUAL(after.GetACL(), before.GetACL());
+        const TSecurityObject afterSecurity(after.GetOwner(), after.GetEffectiveACL(), false);
+        UNIT_ASSERT(afterSecurity.CheckAccess(NACLib::SelectRow, reader));
+    }
+
     Y_UNIT_TEST(CreateOrReplaceSecretInheritPermissions) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

@@ -207,10 +207,11 @@ public:
         }
 
         auto alterData = secretInfo->CreateNextVersion();
-        if (alterSecretProto.HasMode()) {
+        // CREATE OR REPLACE uses the same defaults for Mode and Value as CREATE.
+        if (replaceExisting || alterSecretProto.HasMode()) {
             alterData->Description.SetMode(alterSecretProto.GetMode());
         }
-        if (alterSecretProto.HasValue()) {
+        if (replaceExisting || alterSecretProto.HasValue()) {
             alterData->Description.SetValue(alterSecretProto.GetValue());
         }
         alterData->Description.SetVersion(secretInfo->AlterVersion);

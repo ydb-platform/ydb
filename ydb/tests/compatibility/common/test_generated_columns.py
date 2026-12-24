@@ -1,3 +1,5 @@
+from itertools import count
+
 import pytest
 
 from ydb.tests.library.compatibility.fixtures import RestartToAnotherVersionFixture
@@ -51,11 +53,16 @@ class TestGeneratedColumns(RestartToAnotherVersionFixture):
         self.restart_and_check()
 
     def test_create_table_with_mixed_expressions(self):
-        self.query("""
+        literal_values = count(10, step=10)
+        expression_values = count(100, step=100)
+        literal_default = next(literal_values)
+        default_range = range(1_000, 2_000)
+
+        self.query(f"""
             CREATE TABLE mixed_generated_columns (
                 id Int32 NOT NULL,
-                literal_value Uint64 DEFAULT 7ul,
-                expression_value Uint64 DEFAULT RandomNumber(1) * 0ul + 42ul,
+                literal_value Uint64 DEFAULT {literal_default}ul,
+                expression_value Uint64 DEFAULT RandomNumber(1) % {len(default_range)}ul + {default_range.start}ul,
                 stored_literal Uint64 GENERATED ALWAYS AS (literal_value + 1ul) STORED,
                 virtual_literal Uint64 GENERATED ALWAYS AS (literal_value + 1ul) VIRTUAL,
                 stored_literal_copy Uint64 GENERATED ALWAYS AS (literal_value + 1ul) STORED,
@@ -72,25 +79,57 @@ class TestGeneratedColumns(RestartToAnotherVersionFixture):
             "stored_expression", "virtual_expression", "virtual_expression_copy",
         )
 
-        def check_mixed_rows(expected):
-            rows = self.query(f"SELECT {', '.join(columns)} FROM mixed_generated_columns ORDER BY id;")[0].rows
-            assert [tuple(row[column] for column in columns) for row in rows] == expected
+        def insert_with_defaults(row_id):
+            row, = self.query(f"""
+                INSERT INTO mixed_generated_columns (id) VALUES ({row_id})
+                RETURNING expression_value;
+            """)[0].rows
+            assert row.expression_value in default_range
+            return row.expression_value
 
-        self.query("INSERT INTO mixed_generated_columns (id) VALUES (1);")
-        self.query("INSERT INTO mixed_generated_columns (id, literal_value, expression_value) VALUES (2, 11ul, 13ul);")
-        original_rows = [(1, 7, 42, 8, 8, 8, 84, 84, 84), (2, 11, 13, 12, 12, 12, 26, 26, 26)]
-        check_mixed_rows(original_rows)
+        def check_mixed_rows(expected_sources):
+            rows = self.query(f"SELECT {', '.join(columns)} FROM mixed_generated_columns ORDER BY id;")[0].rows
+            expected_rows = []
+            for row_id, literal, expression in expected_sources:
+                from_literal = literal + 1
+                from_expression = expression * 2
+                expected_rows.append((
+                    row_id, literal, expression,
+                    from_literal, from_literal, from_literal,
+                    from_expression, from_expression, from_expression,
+                ))
+            assert [tuple(row[column] for column in columns) for row in rows] == expected_rows
+
+        defaulted_id, explicit_id, new_id = range(1, 4)
+        defaulted_expression = insert_with_defaults(defaulted_id)
+        explicit_literal = next(literal_values)
+        explicit_expression = next(expression_values)
+        self.query(f"""
+            INSERT INTO mixed_generated_columns (id, literal_value, expression_value)
+            VALUES ({explicit_id}, {explicit_literal}ul, {explicit_expression}ul);
+        """)
+        original_sources = [
+            (defaulted_id, literal_default, defaulted_expression),
+            (explicit_id, explicit_literal, explicit_expression),
+        ]
+        check_mixed_rows(original_sources)
 
         self.change_cluster_version()
 
-        check_mixed_rows(original_rows)
-        self.query("UPDATE mixed_generated_columns SET expression_value = 21ul WHERE id = 1;")
-        self.query("UPDATE mixed_generated_columns SET literal_value = 17ul WHERE id = 2;")
-        self.query("INSERT INTO mixed_generated_columns (id) VALUES (3);")
+        check_mixed_rows(original_sources)
+        updated_expression = next(expression_values)
+        updated_literal = next(literal_values)
+        self.query(f"""
+            UPDATE mixed_generated_columns SET expression_value = {updated_expression}ul WHERE id = {defaulted_id};
+        """)
+        self.query(f"""
+            UPDATE mixed_generated_columns SET literal_value = {updated_literal}ul WHERE id = {explicit_id};
+        """)
+        new_expression = insert_with_defaults(new_id)
         check_mixed_rows([
-            (1, 7, 21, 8, 8, 8, 42, 42, 42),
-            (2, 17, 13, 18, 18, 18, 26, 26, 26),
-            (3, 7, 42, 8, 8, 8, 84, 84, 84),
+            (defaulted_id, literal_default, updated_expression),
+            (explicit_id, updated_literal, explicit_expression),
+            (new_id, literal_default, new_expression),
         ])
 
     @pytest.mark.parametrize(

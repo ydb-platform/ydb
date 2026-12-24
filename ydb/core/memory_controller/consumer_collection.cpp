@@ -16,7 +16,7 @@ void TRegistrantConsumer::SetReport(TConsumerReport report) {
     MetadataBytes.store(report.MetadataBytes);
     ActivePagesReservationPercent.store(report.ActivePagesReservationPercent);
     LimitCap.store(report.LimitCap);
-    InFlightReadBytes.store(report.InFlightReadBytes);
+    IntentBytes.store(report.IntentBytes);
 }
 
 TConsumerReport TRegistrantConsumer::GetReport() const {
@@ -27,7 +27,7 @@ TConsumerReport TRegistrantConsumer::GetReport() const {
         .MetadataBytes = MetadataBytes.load(),
         .ActivePagesReservationPercent = ActivePagesReservationPercent.load(),
         .LimitCap = LimitCap.load(),
-        .InFlightReadBytes = InFlightReadBytes.load(),
+        .IntentBytes = IntentBytes.load(),
     };
     report.Demand = Max(report.Demand, report.Used);
     report.Reclaimable = Min(report.Reclaimable, report.Used);
@@ -78,7 +78,7 @@ TConsumerCollection::TReport TConsumerCollection::GetReport() const {
         collectionReport.Total.Demand += report.Demand;
         collectionReport.Total.Reclaimable += report.Reclaimable;
         collectionReport.Total.MetadataBytes += report.MetadataBytes;
-        collectionReport.Total.InFlightReadBytes += report.InFlightReadBytes;
+        collectionReport.Total.IntentBytes += report.IntentBytes;
         collectionReport.BootstrapConsumers += !consumer->DemandOnly;
         collectionReport.Entries.push_back({ registrant, report, consumer->DemandOnly, retiring });
     }

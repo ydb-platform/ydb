@@ -2385,7 +2385,7 @@ public:
                     .MetadataBytes = StatMetadataBytes,
                     .ActivePagesReservationPercent = Config.GetActivePagesReservationPercent(),
                     .LimitCap = Config.HasMemoryLimit() ? Config.GetMemoryLimit() : Max<ui64>(),
-                    .InFlightReadBytes = GetLoadInFlyBodyBytes(),
+                    .IntentBytes = GetLoadInFlyBodyBytes(),
                 });
         }
     }

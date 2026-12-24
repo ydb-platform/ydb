@@ -67,7 +67,7 @@ struct TConsumerState {
     const ui64 Consumption;
     const ui64 Demand;
     const ui64 Reclaimable;
-    const ui64 InFlightReadBytes;
+    const ui64 IntentBytes;
     ui64 MinBytes = 0;
     ui64 MaxBytes = 0;
     ui64 ResidentLimitBytes = Max<ui64>();
@@ -80,7 +80,7 @@ struct TConsumerState {
         , Consumption(report.Used)
         , Demand(Max(report.Demand, Consumption))
         , Reclaimable(Min(report.Reclaimable, Consumption))
-        , InFlightReadBytes(report.InFlightReadBytes)
+        , IntentBytes(report.IntentBytes)
     {
     }
 
@@ -395,10 +395,10 @@ private:
 
         TVector<TConsumerState> consumers(::Reserve(2 + Collections.size()));
         ui64 consumersConsumption = 0;
-        ui64 inFlightReadBytes = 0;
+        ui64 intentBytes = 0;
         const auto addConsumer = [&](TConsumerState consumer) {
             consumersConsumption += consumer.Consumption;
-            inFlightReadBytes += consumer.InFlightReadBytes;
+            intentBytes += consumer.IntentBytes;
             consumers.push_back(std::move(consumer));
         };
         addConsumer(BuildConsumerState(
@@ -417,7 +417,7 @@ private:
 
         const auto [externalConsumption, residentGrowthHeadroom, memTableResidentGrowthHeadroom] =
             GetResidentBudget(
-                processMemoryInfo, consumersConsumption, inFlightReadBytes, hardLimitBytes,
+                processMemoryInfo, consumersConsumption, intentBytes, hardLimitBytes,
                 hasMemTotalHardLimit, HasAllocatorRetentionStats);
 
         // targetConsumersConsumption + otherConsumption + externalConsumption = targetUtilizationBytes
@@ -965,7 +965,7 @@ private:
 TResidentBudget GetResidentBudget(
     const TProcessMemoryInfo& info,
     ui64 consumersConsumption,
-    ui64 inFlightReadBytes,
+    ui64 intentBytes,
     ui64 hardLimitBytes,
     bool hasMemTotalHardLimit,
     bool hasAllocatorRetentionStats)
@@ -986,13 +986,13 @@ TResidentBudget GetResidentBudget(
     const ui64 anonRss = info.AnonRss.value_or(0);
     // Host-wide accounting already includes non-anonymous pages in external consumption
     const ui64 observedRss = hasMemTotalHardLimit ? anonRss : Max(info.Rss.value_or(0), anonRss);
-    // Pending page bodies can still increase RSS after TBlockIO allocates their buffers.
+    // Pending buffers can still increase RSS after allocation.
     // Charge their full size against growth headroom even if it overlaps the allocator footprint.
     // TFakeAllocState and LFAlloc without counters both report {0, 0}
     const bool emptyAllocatorSample = !info.AllocatedMemory && !info.AllocatorCachesMemory;
     const ui64 accountedBytes = emptyAllocatorSample ? observedRss : info.AllocatedMemory;
     const ui64 outstandingBytes =
-        Max(inFlightReadBytes, SafeDiff(consumersConsumption, accountedBytes));
+        Max(intentBytes, SafeDiff(consumersConsumption, accountedBytes));
     const auto getGrowthHeadroom = [&](ui64 limitBytes, ui64 residentBytes) {
         const ui64 processLimit = SafeDiff(limitBytes, budget.ExternalConsumption);
         return SafeDiff(SafeDiff(processLimit, residentBytes), outstandingBytes);

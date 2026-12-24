@@ -1035,7 +1035,7 @@ Y_UNIT_TEST(AllocatorPressureCapsGrowthUntilResidentMemoryFalls) {
         {
             .Used = 6_GB,
             .Demand = 6_GB,
-            .InFlightReadBytes = 1_GB,
+            .IntentBytes = 1_GB,
         });
     checkGrant(0);
 
@@ -1083,7 +1083,7 @@ Y_UNIT_TEST(AllocatorPressureReservesMemTableGrowthBeforeSharedCache) {
 
     // Retained bytes can increase soft headroom. Pending reads still count against the MemTable ceiling.
     memory.AllocatorCachesMemory = 400_MB;
-    cache->SetReport({ .Used = 256_MB, .Demand = 256_MB, .InFlightReadBytes = 32_MB });
+    cache->SetReport({ .Used = 256_MB, .Demand = 256_MB, .IntentBytes = 32_MB });
     constexpr ui64 MemTableRssLimit = 2_GB * 95 / 100;
     checkGrants(MemTableRssLimit - 96_MB, 64_MB, 0);
     checkGrants(MemTableRssLimit, 0, 0);
@@ -1216,7 +1216,7 @@ Y_UNIT_TEST(AllocatorPressureCreditsMeasuredRssAndFallsBackToAllocatorFootprint)
         const ui64 hardLimit = GetHardLimitBytes(config, memory, hasMemTotalHardLimit);
         UNIT_ASSERT_VALUES_EQUAL(hardLimit, expectedHardLimit);
         const auto budget = GetResidentBudget(
-            memory, 6_GB, /* inFlightReadBytes */ 0, hardLimit, hasMemTotalHardLimit,
+            memory, 6_GB, /* intentBytes */ 0, hardLimit, hasMemTotalHardLimit,
             /* hasAllocatorRetentionStats */ true);
         UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, expectedHeadroom);
     };
@@ -1244,7 +1244,7 @@ Y_UNIT_TEST(AllocatorPressureIgnoresCumulativeFreesWithoutRetentionStats) {
     memory.MemTotal = 20_GB;
     memory.MemAvailable = 1_GB;
     const auto budget = GetResidentBudget(
-        memory, 6_GB, /* inFlightReadBytes */ 0, 20_GB, /* hasMemTotalHardLimit */ true,
+        memory, 6_GB, /* intentBytes */ 0, 20_GB, /* hasMemTotalHardLimit */ true,
         /* hasAllocatorRetentionStats */ false);
     UNIT_ASSERT_VALUES_EQUAL(budget.ExternalConsumption, 12_GB);
     UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, Max<ui64>());
@@ -1259,7 +1259,7 @@ Y_UNIT_TEST(AllocatorPressureHostBudgetDoesNotCountFileRssTwice) {
     memory.MemTotal = 20_GB;
     memory.MemAvailable = 10_GB;
     const auto budget = GetResidentBudget(
-        memory, 6_GB, /* inFlightReadBytes */ 0, 20_GB, /* hasMemTotalHardLimit */ true,
+        memory, 6_GB, /* intentBytes */ 0, 20_GB, /* hasMemTotalHardLimit */ true,
         /* hasAllocatorRetentionStats */ true);
     UNIT_ASSERT_VALUES_EQUAL(budget.ExternalConsumption, 256_MB);
     UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, 5_GB + 512_MB);
@@ -1295,7 +1295,7 @@ Y_UNIT_TEST(AllocatorPressureHostBudgetUsesAllocatorFootprintWhenRssIsMissing) {
     memory.MemTotal = 20_GB;
     memory.MemAvailable = 1_GB;
     const auto budget = GetResidentBudget(
-        memory, 6_GB, /* inFlightReadBytes */ 0, 20_GB, /* hasMemTotalHardLimit */ true,
+        memory, 6_GB, /* intentBytes */ 0, 20_GB, /* hasMemTotalHardLimit */ true,
         /* hasAllocatorRetentionStats */ true);
     UNIT_ASSERT_VALUES_EQUAL(budget.ExternalConsumption, 11_GB);
     UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, 0);
@@ -1307,9 +1307,9 @@ Y_UNIT_TEST(AllocatorGrowthAccountsForOutstandingConsumerUsage) {
     memory.AllocatorCachesMemory = 400_MB;
     memory.Rss = 650_MB;
 
-    const auto headroom = [&](ui64 consumersConsumption, ui64 inFlightReadBytes = 0) {
+    const auto headroom = [&](ui64 consumersConsumption, ui64 intentBytes = 0) {
         return GetResidentBudget(
-                   memory, consumersConsumption, inFlightReadBytes, 1000_MB,
+                   memory, consumersConsumption, intentBytes, 1000_MB,
                    /* hasMemTotalHardLimit */ false,
                    /* hasAllocatorRetentionStats */ true)
             .GrowthHeadroom;
@@ -1344,7 +1344,7 @@ Y_UNIT_TEST(AllocatorPressureGrowthLimitIsIndependentOfLiveSoftLimit) {
     const auto checkHeadroom = [&](ui64 rss, ui64 expected) {
         memory.Rss = rss;
         const auto budget = GetResidentBudget(
-            memory, 6_GB, /* inFlightReadBytes */ 0, hardLimit, hasMemTotalHardLimit,
+            memory, 6_GB, /* intentBytes */ 0, hardLimit, hasMemTotalHardLimit,
             /* hasAllocatorRetentionStats */ true);
         UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, expected);
     };

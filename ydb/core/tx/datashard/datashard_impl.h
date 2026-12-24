@@ -1711,6 +1711,7 @@ class TDataShard
 
     void DoPeriodicTasks(const TActorContext &ctx);
     void DoPeriodicTasks(TEvPrivate::TEvPeriodicWakeup::TPtr&, const TActorContext &ctx);
+    void SchedulePeriodicWakeup();
 
     // Reports the identity of this shard's primary user table to the node's tablet counters
     // aggregator, so detailed metrics can attribute the executor's counter deltas to a table.
@@ -2355,7 +2356,7 @@ public:
     void OnRedoUpdate(ui32 localTid, NTable::ERowOp, TArrayRef<const TRawTypeValue>,
         TArrayRef<const NTable::TUpdateOp>, TArrayRef<const NPageCollection::TMemGlob>,
         TRowVersion, ui64 txId, ui32) override;
-    void OnRedoCommit(ui32 localTid, ui64, TRowVersion) override;
+    void OnRedoCommit(ui32 localTid, ui64, TRowVersion, bool mayHaveRowUpdates) override;
     void OnRedoRemove(ui32, ui64) override {}
     void OnTruncate(ui32 localTid) override;
     ui64 GetMemoryUsage() const override;
@@ -3958,6 +3959,10 @@ protected:
     void StateInactive(TAutoPtr<NActors::IEventHandle> &ev) {
         TRACE_EVENT(NKikimrServices::TX_DATASHARD);
         switch (ev->GetTypeRewrite()) {
+            case TEvPrivate::TEvPeriodicWakeup::EventType:
+                // SwitchToWork will schedule the next tick after initialization.
+                PeriodicWakeupPending = false;
+                break;
             HFuncTraced(TEvMediatorTimecast::TEvRegisterTabletResult, Handle);
             HFuncTraced(TEvMediatorTimecast::TEvSubscribeReadStepResult, Handle);
             HFuncTraced(TEvMediatorTimecast::TEvNotifyPlanStep, Handle);

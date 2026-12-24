@@ -4252,6 +4252,14 @@ void TDataShard::SendTableInfoToCountersAggregator(const TActorContext &ctx) {
 }
 
 void TDataShard::DoPeriodicTasks(const TActorContext &ctx) {
+    if (IsFollower() && !AppData(ctx)->FeatureFlags.GetEnableFollowerStats()) {
+        if (!HnswIndexCache.empty()) {
+            PruneHnswIndexes();
+        }
+        SchedulePeriodicWakeup();
+        return;
+    }
+
     // Unrelated executor commits may update yellow-stop flags without notifying
     // the shard. Stop active direct imports on the next periodic check as well.
     AbortDirectImportsForSpace();
@@ -4264,7 +4272,7 @@ void TDataShard::DoPeriodicTasks(const TActorContext &ctx) {
     UpdateTableStats(ctx);
     SendPeriodicTableStats(ctx);
 
-    // Followers run periodic tasks only with EnableFollowerStats on. The sync
+    // Followers sync their scheme periodically only with EnableFollowerStats on. The sync
     // usually completes right away and is reported below, while a sync that
     // has to wait is reported on the next tick
     if (IsFollower() &&
@@ -4290,16 +4298,22 @@ void TDataShard::DoPeriodicTasks(const TActorContext &ctx) {
         SchedulableReadFactory->CleanupReadsCache();
     }
 
+    SchedulePeriodicWakeup();
+}
+
+void TDataShard::SchedulePeriodicWakeup() {
     if (!PeriodicWakeupPending) {
         PeriodicWakeupPending = true;
-        ctx.Schedule(TDuration::Seconds(5), NActors::NewEvent<TEvPrivate::TEvPeriodicWakeup>());
+        Schedule(TDuration::Seconds(5), NActors::NewEvent<TEvPrivate::TEvPeriodicWakeup>());
     }
 }
 
 void TDataShard::DoPeriodicTasks(TEvPrivate::TEvPeriodicWakeup::TPtr&, const TActorContext &ctx) {
     Y_ENSURE(PeriodicWakeupPending, "Unexpected TEvPeriodicWakeup message");
     PeriodicWakeupPending = false;
-    DoPeriodicTasks(ctx);
+    if (Executor()->GetStats().IsActive) {
+        DoPeriodicTasks(ctx);
+    }
 }
 
 void TDataShard::UpdateLagCounters(const TActorContext &ctx) {

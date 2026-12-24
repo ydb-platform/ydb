@@ -1396,6 +1396,8 @@ public:
             } else {
                 Counters->ReportOnlineRO(Settings.DbCounters);
             }
+        } else if (settings.tx_mode_case() == Ydb::Table::TransactionSettings::kSnapshotReadWrite) {
+            Counters->ReportSnapshotRW(Settings.DbCounters);
         }
 
         QueryState->TxCtx->SetIsolationLevel(settings);

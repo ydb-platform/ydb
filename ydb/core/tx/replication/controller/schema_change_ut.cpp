@@ -3041,6 +3041,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
 
     Y_UNIT_TEST(BinaryCdcWorkerWaitsForCompatibleService) {
         auto flags = MakeIndexReplicationFlags();
+        flags.FeatureFlags.SetEnableChangefeedBinaryFormat(true);
         flags.FeatureFlags.SetEnableAsyncReplicationBinaryCdc(true);
         TTestEnv env(flags);
         // The mock service's first status has no capabilities, like an older service.
@@ -3067,6 +3068,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
 
     Y_UNIT_TEST(BinaryCdcRejectsIncompleteSchemaReportAfterRestart) {
         auto flags = MakeIndexReplicationFlags();
+        flags.FeatureFlags.SetEnableChangefeedBinaryFormat(true);
         flags.FeatureFlags.SetEnableAsyncReplicationBinaryCdc(true);
         TTestEnv env(flags);
         const auto info = StartReplication(env);

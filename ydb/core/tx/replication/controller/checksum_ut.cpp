@@ -1837,6 +1837,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     void CheckCdcPublicationWithData(TPublicationSettings settings) {
         const auto [global, autoPartition, binary, compress] = settings;
         auto flags = ChecksumFlags();
+        flags.FeatureFlags.SetEnableChangefeedBinaryFormat(binary);
         flags.FeatureFlags.SetEnableAsyncReplicationBinaryCdc(binary);
         flags.FeatureFlags.SetEnableAsyncReplicationCdcCompression(compress);
         flags.FeatureFlags.SetEnableTopicAutopartitioningForReplication(autoPartition);

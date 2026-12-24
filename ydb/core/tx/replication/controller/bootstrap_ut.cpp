@@ -66,6 +66,7 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
 
     NTestHelpers::TFeatureFlags flags;
     flags.FeatureFlags.SetEnableChangefeedsOnIndexTables(true);
+    flags.FeatureFlags.SetEnableChangefeedBinaryFormat(binaryCdc);
     flags.FeatureFlags.SetEnableAsyncReplicationBinaryCdc(binaryCdc);
     flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(binaryCdc);
     flags.FeatureFlags.SetEnableIndexMaterialization(true);

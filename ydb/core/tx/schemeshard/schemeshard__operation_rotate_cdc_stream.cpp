@@ -264,9 +264,14 @@ public:
         }
 
         switch (newStreamDesc.GetFormat()) {
-        case NKikimrSchemeOp::ECdcStreamFormatBinary:
         case NKikimrSchemeOp::ECdcStreamFormatProto:
         case NKikimrSchemeOp::ECdcStreamFormatJson:
+            break;
+        case NKikimrSchemeOp::ECdcStreamFormatBinary:
+            if (!AppData()->FeatureFlags.GetEnableChangefeedBinaryFormat()) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed, "BINARY changefeed format is disabled");
+                return result;
+            }
             break;
         case NKikimrSchemeOp::ECdcStreamFormatDynamoDBStreamsJson:
             if (!AppData()->FeatureFlags.GetEnableChangefeedDynamoDBStreamsFormat()) {

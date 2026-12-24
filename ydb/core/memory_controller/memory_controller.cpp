@@ -402,6 +402,7 @@ private:
             intentBytes += consumer.IntentBytes;
             consumers.push_back(std::move(consumer));
         };
+        const auto memTableIndex = consumers.size();
         addConsumer(BuildConsumerState(
             EMemoryConsumerKind::MemTable, MemTables->GetReport(), hardLimitBytes));
         const ui64 portionsBytes =
@@ -432,7 +433,7 @@ private:
 
         const ui64 targetGrowthHeadroom =
             SafeDiff(targetConsumersConsumption, consumersConsumption);
-        auto& memTable = consumers.front();
+        auto& memTable = consumers[memTableIndex];
         // Budget only MemTable growth that the RSS ceiling allows us to grant
         if (memTable.MinBytes
             && residentBudget.MemTableGrowthHeadroom

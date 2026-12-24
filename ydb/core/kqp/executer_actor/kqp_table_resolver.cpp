@@ -238,7 +238,7 @@ private:
             message << " `" << *path << '`';
         }
         message << " by saved tableId " << tableId << ", status: " << status
-                << ". The table may have been dropped or recreated.";
+                << ". The table may have been dropped or recreated, or its schema may have changed.";
         return message;
     }
 

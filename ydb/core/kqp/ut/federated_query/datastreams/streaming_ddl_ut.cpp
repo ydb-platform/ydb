@@ -5810,10 +5810,10 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
 
         const TString expectedIssue = TStringBuilder()
                                       << "Failed to resolve table `" << outputTablePath << "` by saved tableId " << savedTableId << ", status: ";
+        constexpr char hint[] = "The table may have been dropped or recreated, or its schema may have changed.";
         WaitFor(TDuration::Minutes(2), "Wait for saved table resolution error", [&](TString& error) {
             error = GetStreamingQueryIssues(queryName);
-            return error.Contains(expectedIssue + "PathErrorNotExist. The table may have been dropped or recreated.") ||
-                   error.Contains(expectedIssue + "PathErrorUnknown. The table may have been dropped or recreated.");
+            return error.Contains(expectedIssue + "PathErrorNotExist. " + hint) || error.Contains(expectedIssue + "PathErrorUnknown. " + hint);
         });
     }
 

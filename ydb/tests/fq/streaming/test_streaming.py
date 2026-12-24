@@ -3614,7 +3614,7 @@ FROM `{table_name}`"""
                         "path does not exist",
                         "table does not exist",
                         "table not found",
-                        "the table may have been dropped or recreated",
+                        "the table may have been dropped or recreated, or its schema may have changed",
                     )
                     return (
                         last_state["RetryCount"] > before["RetryCount"]
@@ -3642,7 +3642,7 @@ FROM `{table_name}`"""
                     expected_issue = re.compile(
                         rf"Failed to resolve table `{re.escape(table_path)}` "
                         r"by saved tableId \[\d+:\d+:\d+\], status: PathError(?:NotExist|Unknown)\. "
-                        r"The table may have been dropped or recreated\."
+                        r"The table may have been dropped or recreated, or its schema may have changed\."
                     )
                     assert wait_for(
                         predicate=lambda: expected_issue.search(query_state()["Issues"]) is not None,

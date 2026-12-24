@@ -12,6 +12,7 @@
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/tx/datashard/export_data_format.h>
 #include <ydb/core/ydb_convert/table_description.h>
+#include <ydb/core/ydb_convert/ydb_convert.h>
 
 #include <ydb/public/api/protos/ydb_export.pb.h>
 #include <ydb/public/api/protos/ydb_issue_message.pb.h>
@@ -508,6 +509,14 @@ private:
                 if (!checks) {
                     explain = checks.GetError();
                     return false;
+                }
+
+                if constexpr (HasIncludeIndexData<TSettings>) {
+                    if (item.expected_type() != Ydb::Scheme::Entry::TYPE_UNSPECIFIED
+                        && item.expected_type() != ConvertDirectoryEntryType(path->PathType)) {
+                        explain = TStringBuilder() << "Object type changed during export: " << item.source_path();
+                        return false;
+                    }
                 }
 
                 // The gRPC layer drops omitted paths it expanded itself; an

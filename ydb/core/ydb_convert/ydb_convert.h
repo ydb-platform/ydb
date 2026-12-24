@@ -51,6 +51,7 @@ void RevokeYdbPermission(const TString& name, const TString& sid, NACLib::TDiffA
 TVector<TString> ConvertACLMaskToYdbPermissionNames(ui32);
 TString ConvertShortYdbPermissionNameToFullYdbPermissionName(const TString& name);
 
+Ydb::Scheme::Entry::Type ConvertDirectoryEntryType(NKikimrSchemeOp::EPathType type);
 void ConvertDirectoryEntry(const NKikimrSchemeOp::TDirEntry& from, Ydb::Scheme::Entry* to, bool processAcl);
 void ConvertDirectoryEntry(const NKikimrSchemeOp::TPathDescription& from, Ydb::Scheme::Entry* to, bool processAcl);
 

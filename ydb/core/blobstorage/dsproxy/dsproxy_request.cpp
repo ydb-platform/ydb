@@ -1055,15 +1055,17 @@ namespace NKikimr {
             CHECK(TEvVPutResult);
             CHECK(TEvVMultiPutResult);
             case TEvBlobStorage::EvVGetResult: {
-                const auto* msg = ev->Get<TEvBlobStorage::TEvVGetResult>();
-                for (const auto& item : msg->Record.GetResult()) {
+                auto* msg = ev->Get<TEvBlobStorage::TEvVGetResult>();
+                for (auto& item : *msg->Record.MutableResult()) {
                     if (item.HasPayloadId() && item.GetPayloadId() >= msg->GetPayloadCount()) {
-                        ErrorReason = "Invalid payload index in TEvVGetResult";
-                        ReplyAndDie(NKikimrProto::ERROR);
-                        return true;
+                        DSP_LOG_ERROR_S("BPG79", "Invalid payload index in TEvVGetResult from "
+                            << VDiskIDFromVDiskID(msg->Record.GetVDiskID())
+                            << " for " << LogoBlobIDFromLogoBlobID(item.GetBlobID()));
+                        item.ClearPayloadId();
+                        item.SetStatus(NKikimrProto::ERROR);
                     }
                 }
-                return processEventKind(ev->Get<TEvBlobStorage::TEvVGetResult>()->Record, type);
+                return processEventKind(msg->Record, type);
             }
             CHECK(TEvVBlockResult);
             CHECK(TEvVGetBlockResult);

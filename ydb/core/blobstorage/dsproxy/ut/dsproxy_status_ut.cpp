@@ -7,6 +7,7 @@ namespace NKikimr {
 
 Y_UNIT_TEST_SUITE(TDSProxyStatus) {
     Y_UNIT_TEST(MalformedQuorumReplies) {
+        THashMap<TActorId, std::pair<TActorId, ui64>> requesters; // queue -> sender and cookie of its last request
         TTestBasicRuntime runtime;
         SetupRuntime(runtime);
         TDSProxyEnv env;
@@ -14,20 +15,34 @@ Y_UNIT_TEST_SUITE(TDSProxyStatus) {
         TTestState state(runtime, env.Info);
         using BS = TEvBlobStorage;
         auto check = [&]<class TQuery, class TReply, class TResult>(auto makeRequest) {
-            auto send = [&](auto change) {
+            runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+                if (ev->GetTypeRewrite() == TQuery::EventType) {
+                    requesters[ev->GetRecipientRewrite()] = {ev->Sender, ev->Cookie};
+                }
+                return TTestActorRuntime::EEventAction::PROCESS;
+            });
+            constexpr bool hasMsgQoS = !std::is_same_v<TQuery, BS::TEvVStatus>;
+            auto send = [&](auto change, bool bypassQueue = false) {
                 runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, makeRequest()), 0);
                 auto request = state.GrabEventPtr<TQuery>();
                 auto reply = NActors::MakeEventUnique<TReply>();
                 auto& record = reply->Record;
                 record.SetStatus(NKikimrProto::OK);
                 *record.MutableVDiskID() = request->Get()->Record.GetVDiskID();
+                if constexpr (hasMsgQoS) {
+                    *record.MutableMsgQoS()->MutableMsgId() = request->Get()->Record.GetMsgQoS().GetMsgId();
+                }
                 change(record);
-                runtime.Send(IEventHandle::Create(request->Sender, request->Recipient, reply.release(), 0, request->Cookie));
+                const auto [recipient, cookie] = bypassQueue
+                    ? requesters.at(request->Sender)
+                    : std::make_pair(request->Sender, request->Cookie);
+                runtime.Send(IEventHandle::Create(recipient, request->Recipient, reply.release(), 0, cookie));
                 auto result = state.GrabEventPtr<TResult>();
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
                 UNIT_ASSERT(!result->Get()->ErrorReason.empty());
             };
-            send([](auto& r) { r.ClearStatus(); });
+            // BS_QUEUE itself rejects a reply without status when the reply carries MsgQoS
+            send([](auto& r) { r.ClearStatus(); }, hasMsgQoS);
             send([](auto& r) { r.ClearVDiskID(); });
             send([](auto& r) { r.SetStatus(NKikimrProto::NOT_YET); });
             send([](auto& r) { r.MutableVDiskID()->SetRing(1); });

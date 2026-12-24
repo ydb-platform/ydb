@@ -1,5 +1,6 @@
 #include "defs.h"
 #include "dsproxy_env_mock_ut.h"
+#include "dsproxy_test_state_ut.h"
 #include "dsproxy_vdisk_mock_ut.h"
 
 #include <ydb/core/testlib/basics/runtime.h>
@@ -93,6 +94,40 @@ Y_UNIT_TEST(MalformedGetReplies) {
             auto* item = r.MutableResult(0);
             LogoBlobIDFromLogoBlobID(TLogoBlobID(LogoBlobIDFromLogoBlobID(item->GetBlobID()), part), item->MutableBlobID());
         });
+    }
+}
+
+Y_UNIT_TEST(InvalidPayloadIndexCountsAsDiskError) {
+    TTestBasicRuntime runtime;
+    SetupRuntime(runtime);
+    TDSProxyEnv env;
+    env.Configure(runtime, TErasureType::Erasure4Plus2Block, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+    TTestState state(runtime, env.Info);
+    const TLogoBlobID id(123456, 1, 1, 0, state.BlobSize, 0);
+    state.GetGroupMock().Put(id, state.BlobData);
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+        state.CreateGetRequest({id}, false)->Release().Release()));
+    for (bool changed = false;;) {
+        TAutoPtr<IEventHandle> handle;
+        auto [vget, result] = runtime.GrabEdgeEventsRethrow<TEvBlobStorage::TEvVGet, TEvBlobStorage::TEvGetResult>(handle);
+        if (result) {
+            UNIT_ASSERT(changed);
+            UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Status, NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Buffer.ConvertToString(), state.BlobData);
+            break;
+        }
+        UNIT_ASSERT(vget);
+        TEvBlobStorage::TEvVGet::TPtr request(static_cast<TEventHandle<TEvBlobStorage::TEvVGet>*>(handle.Release()));
+        auto reply = state.CreateEventResultPtr(request, NKikimrProto::UNKNOWN);
+        state.GetGroupMock().OnVGet(*request->Get(), *reply->Get());
+        if (!std::exchange(changed, true)) {
+            auto* item = reply->Get()->Record.MutableResult(0);
+            UNIT_ASSERT_VALUES_EQUAL(item->GetStatus(), NKikimrProto::OK);
+            item->ClearBufferData();
+            item->SetPayloadId(reply->Get()->GetPayloadCount());
+        }
+        runtime.Send(reply.Release());
     }
 }
 

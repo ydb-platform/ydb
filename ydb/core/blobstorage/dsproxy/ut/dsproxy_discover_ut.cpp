@@ -35,7 +35,7 @@ Y_UNIT_TEST(MalformedDiscoverGetBlock) {
                 NActors::NewEvent<TEvBlobStorage::TEvDiscover>(tabletId, 1, false, true, TInstant::Max(), 0, true)), 0, true);
             auto request = state.GrabEventPtr<TEvBlobStorage::TEvVGetBlock>();
             auto reply = state.CreateEventResultPtr(request, status, tabletId);
-            UNIT_ASSERT(!reply->Get()->Record.HasGeneration());
+            reply->Get()->Record.ClearGeneration();
             runtime.Send(reply.Release());
 
             auto result = state.GrabEventPtr<TEvBlobStorage::TEvDiscoverResult>();

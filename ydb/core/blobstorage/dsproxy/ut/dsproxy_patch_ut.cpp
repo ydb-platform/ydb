@@ -509,7 +509,8 @@ void ConductFailedVPatch(TTestBasicRuntime &runtime, const TDSProxyEnv &env, con
 }
 
 
-void ConductVMovedPatch(TTestBasicRuntime &runtime, const TTestArgs &args, EMovedPatchCase movedCase) {
+void ConductVMovedPatch(TTestBasicRuntime &runtime, const TTestArgs &args, EMovedPatchCase movedCase,
+        TActorId patchActorId = {}) {
     CTEST << "ConductVMovedPatch: Start MovedPatchCase: " << ToString(movedCase) << Endl;
     NKikimrProto::EReplyStatus resultStatus = GetVMovedPatchResultStatus(movedCase);
     TAutoPtr<IEventHandle> handle;
@@ -534,18 +535,21 @@ void ConductVMovedPatch(TTestBasicRuntime &runtime, const TTestArgs &args, EMove
             TAppData::TimeProvider->Now(), 0, &vPatchRecord, nullptr, nullptr, nullptr, 0, TString());
 
     if (movedCase == EMovedPatchCase::MissingStatus) {
+        // BS_QUEUE rejects a reply without status, so it goes straight to the request actor
         vPatchResult->Record.ClearStatus();
+        runtime.Send(IEventHandle::Create(patchActorId, handle->Recipient, vPatchResult.release(), 0, expectedCookie));
+    } else {
+        SendByHandle(runtime, handle, std::move(vPatchResult));
     }
-    SendByHandle(runtime, handle, std::move(vPatchResult));
     CTEST << "ConductVMovedPatch: Finish\n";
 }
 
 void ConductMovedPatch(TTestBasicRuntime &runtime, const TDSProxyEnv &env, const TTestArgs &args,
-        EMovedPatchCase movedCase)
+        EMovedPatchCase movedCase, TActorId patchActorId)
 {
     CTEST << "ConductMovedPatch: Start MovedPatchCase: " << ToString(movedCase) << Endl;
     ConductFailedVPatch(runtime, env, args);
-    ConductVMovedPatch(runtime, args, movedCase);
+    ConductVMovedPatch(runtime, args, movedCase, patchActorId);
     NKikimrProto::EReplyStatus resultStatus = GetPatchResultStatus(movedCase);
     if (resultStatus == NKikimrProto::UNKNOWN) {
         ConductNaivePatch(runtime, args, ENaivePatchCase::Ok);
@@ -625,8 +629,8 @@ void RunMovedPatchTest(TTestBasicRuntime &runtime, const TTestArgs &args, EMoved
     env.Configure(runtime, args.GType, args.CurrentGroupId, 0, TBlobStorageGroupInfo::EEM_NONE);
     TEvBlobStorage::TEvPatch::TPtr patch = CreatePatch(runtime, env, args);
     std::unique_ptr<IActor> patchActor = env.CreatePatchRequestActor(patch, true, args.EnableVPatchForTesting);
-    runtime.Register(patchActor.release(), 0, 0, TMailboxType::Simple, 0, env.FakeProxyActorId);
-    ConductMovedPatch(runtime, env, args, movedCase);
+    const TActorId patchActorId = runtime.Register(patchActor.release(), 0, 0, TMailboxType::Simple, 0, env.FakeProxyActorId);
+    ConductMovedPatch(runtime, env, args, movedCase, patchActorId);
 }
 
 void RunVPatchTest(TTestBasicRuntime &runtime, const TTestArgs &args, EVPatchCase vpatchCase) {
@@ -671,6 +675,13 @@ class TMirror3dcVPatchActorTest {
     TDSProxyEnv Env;
     TActorId PatchActorId;
 
+    // BS_QUEUE rejects replies without status and drops duplicates, so malformed replies go straight to the request actor
+    template <typename TRequest, typename TReply>
+    void SendToPatchActor(const TRequest& request, std::unique_ptr<TReply> reply) {
+        Runtime.Send(IEventHandle::Create(PatchActorId, request->Recipient, reply.release(), 0,
+            request->Get()->Record.GetCookie()));
+    }
+
     void SendFoundParts(ui32 availableMask,
             std::function<void(NKikimrBlobStorage::TEvVPatchFoundParts&)> change = {}) {
         for (ui32 vdiskIdx = 0; vdiskIdx < Args.GType.BlobSubgroupSize(); ++vdiskIdx) {
@@ -691,8 +702,10 @@ class TMirror3dcVPatchActorTest {
             }
             if (change && !vdiskIdx) {
                 change(foundParts->Record);
+                SendToPatchActor(start, std::move(foundParts));
+            } else {
+                SendByHandle(Runtime, start, std::move(foundParts));
             }
-            SendByHandle(Runtime, start, std::move(foundParts));
         }
     }
 
@@ -727,8 +740,10 @@ class TMirror3dcVPatchActorTest {
         result->SetStatusFlagsAndFreeSpace(Args.StatusFlags, Args.ApproximateFreeSpaceShare);
         if (change) {
             change(result->Record);
+            SendToPatchActor(diff, std::move(result));
+        } else {
+            SendByHandle(Runtime, diff, std::move(result));
         }
-        SendByHandle(Runtime, diff, std::move(result));
     }
 
 public:
@@ -762,7 +777,7 @@ public:
     void CheckDuplicateDiff() {
         auto events = Start(0b111);
         SendResult(events.Selected.front(), NKikimrProto::OK);
-        SendResult(events.Selected.front(), NKikimrProto::OK);
+        SendResult(events.Selected.front(), NKikimrProto::OK, [](auto&) {});
         CompleteFallback();
     }
 

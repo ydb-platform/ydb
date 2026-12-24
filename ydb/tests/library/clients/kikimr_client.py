@@ -197,14 +197,8 @@ class KiKiMRMessageBusClient(object):
         domain_description.Name = domain_name
         for name, kind in spools.items():
             domain_description.StoragePools.add(Name=name, Kind=kind)
-        return self.ddl_exec_status(
-            FlatTxId.from_response(
-                self.invoke(
-                    request, 'SchemeOperation'
-                )
-            ),
-            token
-        )
+        # Return failed SchemeOperation as-is; do not poll with an empty FlatTxId.
+        return self.send_and_poll_request(request, 'SchemeOperation')
 
     def flat_transaction_status(self, tx_id, tablet_id, timeout=120, token=None):
         request = msgbus.TSchemeOperationStatus()

@@ -240,6 +240,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, OptCBOConstsMapJoinRightSidePow);
     REGISTER_SETTING(*this, OptCBOConstsMapJoinOutputMult);
     REGISTER_SETTING(*this, OptCBOConstsMapJoinOutputPow);
+    REGISTER_SETTING(*this, OptCBOConstsMapJoinMaxRightBytes);
 
     REGISTER_SETTING(*this, OptCBOConstsGraceJoinLeftSideMult);
     REGISTER_SETTING(*this, OptCBOConstsGraceJoinLeftSidePow);

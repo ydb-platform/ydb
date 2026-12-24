@@ -5808,6 +5808,34 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         });
     }
 
+    Y_UNIT_TEST(ConfigureSchedulerWeightLimitAcrossOwners) {
+        TActorTestContext testCtx{{}};
+        TVDiskMock first(&testCtx, true);
+        first.InitFull();
+        const auto owner = first.PDiskParams->Owner;
+        auto configure = [&](ui64 low, NKikimrProto::EReplyStatus expected) {
+            auto* ev = NActors::NewEvent<NPDisk::TEvConfigureScheduler>(owner, first.PDiskParams->OwnerRound);
+            ev->SchedulerCfg.LowReadWeight = low;
+            testCtx.TestResponse<NPDisk::TEvConfigureSchedulerResult>(ev, expected);
+        };
+        // The default gates other than GateLow contribute 240 per owner.
+        constexpr ui64 limit = Max<ui64>() / NPDisk::OwnerCount - 240;
+        configure(limit, NKikimrProto::OK);
+        configure(limit + 1, NKikimrProto::ERROR);
+
+        TVDiskMock second(&testCtx, true);
+        second.InitFull();
+        const auto other = second.PDiskParams->Owner;
+        UNIT_ASSERT(owner != other);
+        testCtx.SafeRunOnPDisk([&](NPDisk::TPDisk* pdisk) {
+            for (auto id : {owner, other}) {
+                auto* low = pdisk->ForsetiScheduler.GetCbs(id, NPDisk::GateLow);
+                UNIT_ASSERT(low);
+                UNIT_ASSERT_VALUES_EQUAL(low->Weight, limit);
+            }
+        });
+    }
+
     Y_UNIT_TEST(ConfigureSchedulerRejectsInvalidOverlay) {
         TPDiskSchedulerConfig cfg;
         NKikimrBlobStorage::TPDiskConfig drive;
@@ -5852,6 +5880,9 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         reject({.BytesSchedulerWeight = 1ull << 32, .LogWeight = 1ull << 32});
         reject({.SyncLogWeight = Max<ui64>()});
         reject({.LogWeight = Max<ui64>()});
+        reject({.LowReadWeight = Max<ui64>()});
+        // With the default weights, the remaining gates contribute 272 including system gates.
+        reject({.LowReadWeight = Max<ui64>() - 271});
 
         testCtx.SafeRunOnPDisk([&](NPDisk::TPDisk* pdisk) {
             pdisk->ConfigureCbs(owner, NPDisk::GateLow, 0);

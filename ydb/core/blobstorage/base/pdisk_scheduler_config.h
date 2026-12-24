@@ -8,7 +8,6 @@
 #include <util/stream/str.h>
 #include <util/string/builder.h>
 
-#include <algorithm>
 #include <optional>
 #include <utility>
 
@@ -75,12 +74,15 @@ struct TPDiskSchedulerConfig {
         if (LogWeight > Max<ui64>() - FreshWeight || LogWeight + FreshWeight > Max<ui64>() - CompWeight) {
             return "LogWeight + FreshWeight + CompWeight overflows";
         }
-        if (std::max({LogWeight, FreshWeight, CompWeight}) > Max<ui64>() / BytesSchedulerWeight) {
-            return "Scheduler weight overflow multiplying by BytesSchedulerWeight";
-        }
-        const ui64 maxWeight = Max<ui64>() / (LogWeight + FreshWeight + CompWeight);
-        if (std::max({FastReadWeight, OtherReadWeight, LoadWeight, HugeWeight, SyncLogWeight}) > maxWeight) {
-            return "Scheduler weight overflow multiplying by LogWeight + FreshWeight + CompWeight";
+        // Gates can be registered after a runtime weight change. Reserve room in
+        // Forseti's total for every possible ui8 owner.
+        constexpr ui64 maxOwnerWeight = Max<ui64>() / (Max<ui8>() + 1);
+        const ui64 bytesTotal = LogWeight + FreshWeight + CompWeight;
+        // GateHugeAsync and GateHugeUser each contribute HugeWeight * bytesTotal.
+        const unsigned __int128 scale = static_cast<unsigned __int128>(BytesSchedulerWeight)
+            + FastReadWeight + OtherReadWeight + LoadWeight + HugeWeight + HugeWeight + SyncLogWeight;
+        if (LowReadWeight > maxOwnerWeight || scale > (maxOwnerWeight - LowReadWeight) / bytesTotal) {
+            return TStringBuilder() << "Scheduler weight overflow, combined gate weight per owner exceeds " << maxOwnerWeight;
         }
         return {};
     }

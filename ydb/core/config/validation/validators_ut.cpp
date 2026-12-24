@@ -874,6 +874,11 @@ Y_UNIT_TEST_SUITE(StateStorageConfigValidation) {
         checkError("overflow");
         cfg->SetFastReadWeight(Max<ui64>());
         checkError("overflow");
+        cfg->SetLowReadWeight(Max<ui64>());
+        checkError("overflow");
+        // Both huge gates fit individually, but their sum exceeds the per-owner limit.
+        cfg->SetHugeWeight((Max<ui64>() / 256) / 15);
+        checkError("overflow");
 
         cfg->SetBytesSchedulerWeight(2);
         cfg->SetLowReadWeight(42);

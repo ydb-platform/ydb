@@ -1,3 +1,5 @@
+* Added `ExplicitItems(true)` to S3 and file system export settings. It exports the listed objects without enumerating directory contents and requires server support.
+
 * Fixed a deadlock when a session wait timed out and its callback called `GetSession` on the same `TQueryClient`.
 
 * Fixed `TCmsClient::RemoveDatabase` reporting `Unknown database` after successfully removing the database used for the connection.

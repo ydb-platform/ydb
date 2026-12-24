@@ -1,3 +1,5 @@
+* Federated Topic write sessions now select an available database by weight when `PreferredDatabase` is unset, regardless of the client location or `AllowFallback`.
+
 * Fixed a deadlock when a session wait timed out and its callback called `GetSession` on the same `TQueryClient`.
 
 * Fixed `TCmsClient::RemoveDatabase` reporting `Unknown database` after successfully removing the database used for the connection.

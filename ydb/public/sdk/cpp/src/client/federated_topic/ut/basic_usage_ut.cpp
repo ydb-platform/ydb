@@ -17,6 +17,7 @@
 #include <library/cpp/threading/future/async.h>
 
 #include <future>
+#include <tuple>
 
 namespace NYdb::NFederatedTopic::NTests {
 
@@ -1336,14 +1337,6 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         dbInfos.push_back(db);
     }
 
-    void EnableDatabase(std::vector<std::shared_ptr<TDbInfo>>& dbInfos, int id) {
-        dbInfos[id - 1]->set_status(Ydb::FederationDiscovery::DatabaseInfo_Status_AVAILABLE);
-    }
-
-    void DisableDatabase(std::vector<std::shared_ptr<TDbInfo>>& dbInfos, int id) {
-        dbInfos[id - 1]->set_status(Ydb::FederationDiscovery::DatabaseInfo_Status_UNAVAILABLE);
-    }
-
     Y_UNIT_TEST(SelectDatabaseByHash) {
         std::vector<std::shared_ptr<TDbInfo>> dbInfos;
         using Settings = TFederatedWriteSessionSettings;
@@ -1374,134 +1367,38 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
 
     Y_UNIT_TEST(SelectDatabase) {
         std::vector<std::shared_ptr<TDbInfo>> dbInfos;
-        for (int i = 1; i < 11; ++i) {
-            AddDatabase(dbInfos, i, 1000);
-        }
+        AddDatabase(dbInfos, 1, 0);
+        AddDatabase(dbInfos, 2, 100);
 
         using Settings = TFederatedWriteSessionSettings;
 
-        {
-            /*
-            | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-            |-------------+-----------------+-------------+---------------+-------------|
-            | set         | not found       | -           | any           | NOT_FOUND   |
-            */
-            for (bool allow : {false, true}) {
-                auto settings = Settings().PreferredDatabase("db0").AllowFallback(allow);
-                auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "dc1");
-                UNIT_ASSERT(!db);
-                UNIT_ASSERT_EQUAL(status, EStatus::NOT_FOUND);
-            }
-        }
-
-        {
-            /*
-            | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-            |-------------+-----------------+-------------+---------------+-------------|
-            | set         | available       | -           | any           | preferred   |
-            */
-            for (bool allow : {false, true}) {
-                auto settings = Settings().PreferredDatabase("db8").AllowFallback(allow);
-                auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "dc1");
-                UNIT_ASSERT(db);
-                UNIT_ASSERT_EQUAL(db->id(), "8");
-            }
-        }
-
-        {
-            /*
-            | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-            |-------------+-----------------+-------------+---------------+-------------|
-            | set         | unavailable     | -           | false         | UNAVAILABLE |
-            */
-            DisableDatabase(dbInfos, 8);
-            auto settings = Settings().PreferredDatabase("db8").AllowFallback(false);
-            auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "dc1");
-            UNIT_ASSERT(!db);
-            UNIT_ASSERT_EQUAL(status, EStatus::UNAVAILABLE);
-            EnableDatabase(dbInfos, 8);
-        }
-
-        {
-            /*
-            | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-            |-------------+-----------------+-------------+---------------+-------------|
-            | set         | unavailable     | -           | true          | by hash     |
-            */
-            DisableDatabase(dbInfos, 8);
-            auto settings = Settings().PreferredDatabase("db8").AllowFallback(true);
-            auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "dc1");
-            UNIT_ASSERT(db);
-            UNIT_ASSERT_UNEQUAL(db->id(), "8");
+        for (bool allow : {false, true}) {
+            auto settings = Settings().AllowFallback(allow);
+            auto [db, status] = SelectDatabaseImpl(settings, dbInfos);
             UNIT_ASSERT_EQUAL(status, EStatus::SUCCESS);
-            EnableDatabase(dbInfos, 8);
-        }
+            UNIT_ASSERT_EQUAL(db, dbInfos[1]);
 
-        {
-            /*
-            | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-            |-------------+-----------------+-------------+---------------+-------------|
-            | unset       | -               | not found   | false         | NOT_FOUND   |
-            */
-            auto settings = Settings().AllowFallback(false);
-            auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "dc0");
-            UNIT_ASSERT(!db);
+            settings.PreferredDatabase("db0");
+            std::tie(db, status) = SelectDatabaseImpl(settings, dbInfos);
             UNIT_ASSERT_EQUAL(status, EStatus::NOT_FOUND);
-        }
-        {
-            /*
-            | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-            |-------------+-----------------+-------------+---------------+-------------|
-            | unset       | -               | not found   | true          | by hash     |
-            */
-            auto settings = Settings().AllowFallback(true);
-            auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "dc0");
-            UNIT_ASSERT(db);
-            UNIT_ASSERT_EQUAL(status, EStatus::SUCCESS);
-        }
-
-        {
-            /*
-            | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-            |-------------+-----------------+-------------+---------------+-------------|
-            | unset       | -               | available   | any           | local       |
-            */
-            for (bool allow : {false, true}) {
-                auto settings = Settings().AllowFallback(allow);
-                auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "dc1");
-                UNIT_ASSERT(db);
-                UNIT_ASSERT_EQUAL(db->id(), "1");
-            }
-        }
-
-        {
-            /*
-            | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-            |-------------+-----------------+-------------+---------------+-------------|
-            | unset       | -               | unavailable | false         | UNAVAILABLE |
-            */
-            DisableDatabase(dbInfos, 1);
-            auto settings = Settings().AllowFallback(false);
-            auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "dc1");
             UNIT_ASSERT(!db);
-            UNIT_ASSERT_EQUAL(status, EStatus::UNAVAILABLE);
-            EnableDatabase(dbInfos, 1);
+
+            settings.PreferredDatabase("db1");
+            std::tie(db, status) = SelectDatabaseImpl(settings, dbInfos);
+            UNIT_ASSERT_EQUAL(status, EStatus::SUCCESS);
+            UNIT_ASSERT_EQUAL(db, dbInfos[0]);
         }
 
-        {
-            /*
-            | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-            |-------------+-----------------+-------------+---------------+-------------|
-            | unset       | -               | unavailable | true          | by hash     |
-            */
-            DisableDatabase(dbInfos, 1);
-            auto settings = Settings().AllowFallback(true);
-            auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "dc1");
-            UNIT_ASSERT(db);
-            UNIT_ASSERT_UNEQUAL(db->id(), "1");
-            UNIT_ASSERT_EQUAL(status, EStatus::SUCCESS);
-            EnableDatabase(dbInfos, 1);
-        }
+        dbInfos[0]->set_status(Ydb::FederationDiscovery::DatabaseInfo_Status_UNAVAILABLE);
+        auto settings = Settings().PreferredDatabase("db1").AllowFallback(false);
+        auto [db, status] = SelectDatabaseImpl(settings, dbInfos);
+        UNIT_ASSERT_EQUAL(status, EStatus::UNAVAILABLE);
+        UNIT_ASSERT(!db);
+
+        settings.AllowFallback(true);
+        std::tie(db, status) = SelectDatabaseImpl(settings, dbInfos);
+        UNIT_ASSERT_EQUAL(status, EStatus::SUCCESS);
+        UNIT_ASSERT_EQUAL(db, dbInfos[1]);
     }
 }
 

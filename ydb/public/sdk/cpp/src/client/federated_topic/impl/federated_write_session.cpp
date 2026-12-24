@@ -225,7 +225,7 @@ std::pair<std::shared_ptr<TDbInfo>, EStatus> SelectDatabaseByHashImpl(
     hashValue %= totalWeight;
 
     uint64_t borderWeight = 0;
-   for (auto const& db : available) {
+    for (auto const& db : available) {
         borderWeight += db->weight();
         if (hashValue < borderWeight) {
             return {db, EStatus::SUCCESS};
@@ -236,43 +236,20 @@ std::pair<std::shared_ptr<TDbInfo>, EStatus> SelectDatabaseByHashImpl(
 
 std::pair<std::shared_ptr<TDbInfo>, EStatus> SelectDatabaseImpl(
     NTopic::TFederatedWriteSessionSettings const& settings,
-    std::vector<std::shared_ptr<TDbInfo>> const& dbInfos, std::string const& selfLocation
+    std::vector<std::shared_ptr<TDbInfo>> const& dbInfos
 ) {
-    /* Logic of the function should follow this table:
-    | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-    |-------------+-----------------+-------------+---------------+-------------|
-    | set         | not found       | -           | any           | NOT_FOUND   |
-    | set         | available       | -           | any           | preferred   |
-    | set         | unavailable     | -           | false         | UNAVAILABLE |
-    | set         | unavailable     | -           | true          | by hash     |
-    | unset       | -               | not found   | false         | NOT_FOUND   |
-    | unset       | -               | not found   | true          | by hash     |
-    | unset       | -               | available   | any           | local       |
-    | unset       | -               | unavailable | false         | UNAVAILABLE |
-    | unset       | -               | unavailable | true          | by hash     |
-    */
-
-    decltype(begin(dbInfos)) it;
-    if (settings.PreferredDatabase_) {
-        it = std::find_if(begin(dbInfos), end(dbInfos), [&preferred = settings.PreferredDatabase_](auto const& db) {
-            return AsciiEqualsIgnoreCase(*preferred, db->name()) || AsciiEqualsIgnoreCase(*preferred, db->id());
-        });
-        if (it == end(dbInfos)) {
-            return {nullptr, EStatus::NOT_FOUND};
-        }
-    } else {
-        it = std::find_if(begin(dbInfos), end(dbInfos), [&selfLocation](auto const& db) {
-            return AsciiEqualsIgnoreCase(selfLocation, db->location());
-        });
-        if (it == end(dbInfos)) {
-            if (!settings.AllowFallback_) {
-                return {nullptr, EStatus::NOT_FOUND};
-            }
-            return SelectDatabaseByHashImpl(settings, dbInfos);
-        }
+    if (!settings.PreferredDatabase_) {
+        return SelectDatabaseByHashImpl(settings, dbInfos);
     }
 
-    auto db = *it;
+    const auto it = std::find_if(dbInfos.begin(), dbInfos.end(), [&preferred = *settings.PreferredDatabase_](const auto& db) {
+        return AsciiEqualsIgnoreCase(preferred, db->name()) || AsciiEqualsIgnoreCase(preferred, db->id());
+    });
+    if (it == dbInfos.end()) {
+        return {nullptr, EStatus::NOT_FOUND};
+    }
+
+    const auto& db = *it;
     if (db->status() == TDbInfo::Status::DatabaseInfo_Status_AVAILABLE) {
         return {db, EStatus::SUCCESS};
     }
@@ -293,7 +270,7 @@ std::shared_ptr<NTopic::IWriteSession> TFederatedWriteSessionImpl::OnFederationS
 
     Y_ABORT_UNLESS(!FederationState->DbInfos.empty());
 
-    auto [preferrableDb, status] = SelectDatabaseImpl(Settings, FederationState->DbInfos, FederationState->SelfLocation);
+    auto [preferrableDb, status] = SelectDatabaseImpl(Settings, FederationState->DbInfos);
 
     if (!preferrableDb) {
         if (!RetryState) {

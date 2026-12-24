@@ -595,7 +595,7 @@ Y_UNIT_TEST_SUITE(KqpRboOlapCompat) {
     // With channel spilling, which the test runner enables, the consumers of a subquery share its read. When no other
     // consumer reads the column, the new optimizer pushes the JSON_VALUE projection into the shared read, as into an
     // unshared one. The old optimizer computes it in the read stage, so only the rows are compared with it. Both branch
-    // orders, to push the projection through the first port and through another one, and a join of the two consumers.
+    // orders, to push the projection through the first output and through another one, and a join of the two consumers.
     Y_UNIT_TEST(JsonProjectionIntoSharedRead) {
         const auto prepare = [](TKikimrRunner& kikimr) {
             ExecuteSchemeQueries(kikimr, {CreateColumnTable, UseSubColumns});

@@ -70,7 +70,7 @@ namespace NKikimr::NTestShard {
         void Bootstrap(const TActorId& parentId) {
             ParentId = parentId;
             if (Settings.HasStorageServerHost()) {
-                Send(MakeStateServerInterfaceActorId(), new TEvStateServerConnect(Settings.GetStorageServerHost(),
+                Send(MakeStateServerInterfaceActorId(), NActors::NewEvent<TEvStateServerConnect>(Settings.GetStorageServerHost(),
                     Settings.GetStorageServerPort()));
             } else {
                 StateReadComplete = true;
@@ -84,7 +84,7 @@ namespace NKikimr::NTestShard {
 
         void PassAway() override {
             if (Settings.HasStorageServerHost()) {
-                Send(MakeStateServerInterfaceActorId(), new TEvStateServerDisconnect);
+                Send(MakeStateServerInterfaceActorId(), NActors::NewEvent<TEvStateServerDisconnect>());
             }
             TActorBootstrapped::PassAway();
         }
@@ -416,7 +416,7 @@ namespace NKikimr::NTestShard {
                         Y_ABORT_UNLESS(info.ConfirmedState == info.PendingState);
                         Y_ABORT_UNLESS(info.ConfirmedState == ::NTestShard::TStateServer::CONFIRMED);
                     }
-                    Send(ParentId, new TEvValidationFinished(std::move(Keys), InitialCheck));
+                    Send(ParentId, NActors::NewEvent<TEvValidationFinished>(std::move(Keys), InitialCheck));
                     PassAway();
                 }
             }
@@ -688,14 +688,14 @@ namespace NKikimr::NTestShard {
     };
 
     void TLoadActor::RunValidation(bool initialCheck) {
-        Send(TabletActorId, new TTestShard::TEvSwitchMode(TTestShard::EMode::READ_VALIDATE));
+        Send(TabletActorId, NActors::NewEvent<TTestShard::TEvSwitchMode>(TTestShard::EMode::READ_VALIDATE));
         Y_ABORT_UNLESS(!ValidationActorId);
         ValidationActorId = RegisterWithSameMailbox(new TValidationActor(*this, initialCheck));
         ValidationRunningCount++;
     }
 
     void TLoadActor::Handle(TEvValidationFinished::TPtr ev) {
-        Send(TabletActorId, new TTestShard::TEvSwitchMode(TTestShard::EMode::WRITE));
+        Send(TabletActorId, NActors::NewEvent<TTestShard::TEvSwitchMode>(TTestShard::EMode::WRITE));
         ValidationActorId = {};
         BytesProcessed = 0;
         ClearKeys();

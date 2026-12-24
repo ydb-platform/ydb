@@ -65,44 +65,44 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
         UNIT_ASSERT(filter->GetFilterExpression().GetRawInputIUs() == (TUnorderedIUs{wrapped, call}));
     }
 
-    Y_UNIT_TEST(TypeAnnotationAllowsSharingOnlyThroughDistinctReplicatePorts) {
+    Y_UNIT_TEST(TypeAnnotationAllowsSharingOnlyThroughDistinctReplicateOutputs) {
         // Extra local references are harmless. Reusing an ordinary subtree or
-        // one output port in two plan slots violates the binding invariant.
+        // one output in two plan slots violates the binding invariant.
         enum class EShape {
             SameSubtree,
-            DistinctPorts,
-            SamePort,
-            PortAndNakedSource,
-            PortsOfTwoReplicates,
-            NestedDistinctPorts,
+            DistinctReplicateOutputs,
+            SameReplicateOutput,
+            ReplicateOutputAndNakedSource,
+            OutputsOfTwoReplicates,
+            NestedDistinctReplicateOutputs,
         };
         for (const bool packed : {false, true}) {
-            for (const auto shape : {EShape::SameSubtree, EShape::DistinctPorts, EShape::SamePort,
-                     EShape::PortAndNakedSource, EShape::PortsOfTwoReplicates, EShape::NestedDistinctPorts}) {
+            for (const auto shape : {EShape::SameSubtree, EShape::DistinctReplicateOutputs, EShape::SameReplicateOutput,
+                     EShape::ReplicateOutputAndNakedSource, EShape::OutputsOfTwoReplicates, EShape::NestedDistinctReplicateOutputs}) {
                 NTests::TIdTestContext f;
                 auto source = MakeIntrusive<TOpEmptySource>(f.Pos);
                 auto hub = TReplicate::Create(source, f.Pos, f.Props.InfoUnitRegistry);
-                auto port = hub->AddOutput();
+                auto replicateOutput = hub->AddOutput();
                 TIntrusivePtr<IOperator> left = source, right = source;
                 switch (shape) {
                     case EShape::SameSubtree:
                         break;
-                    case EShape::DistinctPorts:
-                        left = port;
+                    case EShape::DistinctReplicateOutputs:
+                        left = replicateOutput;
                         right = hub->AddOutput();
                         break;
-                    case EShape::SamePort:
-                        left = right = port;
+                    case EShape::SameReplicateOutput:
+                        left = right = replicateOutput;
                         break;
-                    case EShape::PortAndNakedSource:
-                        left = port; // A naked use may not bypass the binding.
+                    case EShape::ReplicateOutputAndNakedSource:
+                        left = replicateOutput; // A naked use may not bypass the binding.
                         break;
-                    case EShape::PortsOfTwoReplicates:
-                        left = port;
+                    case EShape::OutputsOfTwoReplicates:
+                        left = replicateOutput;
                         right = TReplicate::Create(source, f.Pos, f.Props.InfoUnitRegistry)->AddOutput();
                         break;
-                    case EShape::NestedDistinctPorts: {
-                        auto nested = TReplicate::Create(port, f.Pos, f.Props.InfoUnitRegistry);
+                    case EShape::NestedDistinctReplicateOutputs: {
+                        auto nested = TReplicate::Create(replicateOutput, f.Pos, f.Props.InfoUnitRegistry);
                         left = nested->AddOutput();
                         right = nested->AddOutput();
                         break;
@@ -114,7 +114,7 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
                 }
                 auto root = f.Root(plan, {});
                 const auto status = root->ComputeTypes(f.RboCtx);
-                const bool valid = shape == EShape::DistinctPorts || shape == EShape::NestedDistinctPorts;
+                const bool valid = shape == EShape::DistinctReplicateOutputs || shape == EShape::NestedDistinctReplicateOutputs;
                 UNIT_ASSERT_C(status == (valid ? IGraphTransformer::TStatus::Ok : IGraphTransformer::TStatus::Error),
                     f.ExprCtx.IssueManager.GetIssues().ToString());
             }
@@ -135,7 +135,7 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
             }
             auto root = f.Root(plan, {});
             UNIT_ASSERT(root->ComputeTypes(f.RboCtx) == IGraphTransformer::TStatus::Error);
-            UNIT_ASSERT_C(f.ExprCtx.IssueManager.GetIssues().ToString().Contains("sharing requires distinct ports of the same Replicate"),
+            UNIT_ASSERT_C(f.ExprCtx.IssueManager.GetIssues().ToString().Contains("sharing requires distinct outputs of the same Replicate"),
                 f.ExprCtx.IssueManager.GetIssues().ToString());
         }
     }
@@ -216,12 +216,12 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
                     }
                 }
             }
-            auto& port = CastOperator<TOpReplicate>(*producer);
+            auto& replicateOutput = CastOperator<TOpReplicate>(*producer);
             if (shared) {
-                UNIT_ASSERT(shared == &port.GetReplicate());
-                UNIT_ASSERT(!port.IsPrimary());
+                UNIT_ASSERT(shared == &replicateOutput.GetReplicate());
+                UNIT_ASSERT(!replicateOutput.IsPrimary());
             } else {
-                shared = &port.GetReplicate();
+                shared = &replicateOutput.GetReplicate();
             }
             UNIT_ASSERT(entry.Plan->GetOutputIUs().Contains(*entry.ResultIU));
             ++calls;
@@ -260,7 +260,7 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
         UNIT_ASSERT(plan->GetChild(0)->GetChild(0)->Kind == EOperator::EmptySource);
     }
 
-    Y_UNIT_TEST(RepeatedPlanInputCreatesDisjointReplicatePorts) {
+    Y_UNIT_TEST(RepeatedPlanInputCreatesDisjointReplicateOutputs) {
         TExprContext ctx;
         TTypeAnnotationContext typeCtx;
         const TPositionHandle pos;
@@ -682,7 +682,7 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
         }
     }
 
-    Y_UNIT_TEST(ReplicateRebindsSparsePortsBeforeConnectionsAndLookupOnlyChangesItsBranch) {
+    Y_UNIT_TEST(ReplicateRebindsSparseOutputsBeforeConnectionsAndLookupOnlyChangesItsBranch) {
         TExprContext ctx;
         const TPositionHandle pos;
         TInfoUnitRegistry registry;
@@ -700,7 +700,7 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
         first->Props.Analysis.LiveOut = TUnorderedIUs{firstId};
         second->Props.Analysis.LiveOut = TUnorderedIUs{secondId};
         // Visit the secondary ordinal first; lowering still follows logical
-        // port order, not traversal order or reference counts.
+        // output order, not traversal order or reference counts.
         TOpRoot root(MakeIntrusive<TOpJoin>(second, first, pos, "Cross", TJoinIUs{}), pos, {});
         root.ComputeParents();
         const TPhysicalNames names(registry);
@@ -749,7 +749,7 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
         map->Props.StageId = 0;
 
         // Reachability changes the physical number without changing the
-        // logical port identity or updating any output properties.
+        // logical output identity or updating any output properties.
         root->GetInput() = tail;
         root->ComputeParents();
         UNIT_ASSERT_VALUES_EQUAL(right->GetIndex(), 2);
@@ -762,7 +762,7 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
             bool Scalar;
             bool Distinct;
             bool EliminateShuffle;
-            bool SinglePort = false;
+            bool SingleReplicateOutput = false;
         };
         for (const auto& testCase : TVector<TCase>{{true, false, false}, {false, false, false},
                 {false, true, false}, {false, false, true}, {false, false, false, true}}) {
@@ -795,15 +795,15 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
                     testCase.Scalar ? TOrderedIUs<>{} : TOrderedIUs<>{aggregateKey},
                     EOpPhase::Undefined, testCase.Distinct, f.Pos);
                 // Traverse physical output one before output zero, with both
-                // logical ordinals shifted by the discarded primary port.
-                auto root = testCase.SinglePort ? f.Root(aggregate, {{result, "result"}})
+                // logical ordinals shifted by the discarded primary output.
+                auto root = testCase.SingleReplicateOutput ? f.Root(aggregate, {{result, "result"}})
                     : f.Root(MakeIntrusive<TOpJoin>(aggregate, raw, f.Pos, "Cross", TJoinIUs{}),
                         {{result, "result"}, {rawValue, "raw"}});
                 TAssignStagesStage().RunStage(*root, f.RboCtx);
                 const auto producerStage = *read->Props.StageId;
                 const auto finalStage = *aggregate->Props.StageId;
-                const ui32 outputIndex = testCase.SinglePort ? 0 : 1;
-                auto& aggregateSlot = testCase.SinglePort ? root->GetInput()
+                const ui32 outputIndex = testCase.SingleReplicateOutput ? 0 : 1;
+                auto& aggregateSlot = testCase.SingleReplicateOutput ? root->GetInput()
                     : CastOperator<TOpJoin>(*root->GetInput()).GetLeftInput();
                 TPropagateAggregateThroughStageRule rule;
                 UNIT_ASSERT(rule.MatchAndApply(aggregateSlot, f.RboCtx, root->PlanProps));
@@ -848,7 +848,7 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
                 stage = NPhysicalConvertionUtils::BuildSwitch(stage, *hub, names, f.ExprCtx);
                 // A sibling consumer may have adapted its branch before this
                 // aggregate is visited in the normal postorder traversal.
-                if (!testCase.SinglePort) {
+                if (!testCase.SingleReplicateOutput) {
                     f.SetType(*raw);
                     TOpTableLookup rawLookup(raw, f.Pos, nullptr, {}, {{rawValue, "raw_storage_key"}});
                     stage = NLookupJoinBuilder::BuildLookupKeys(rawLookup, stage, f.ExprCtx, names).InputStage;
@@ -860,15 +860,15 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
                         .AsNarrow(f.ExprCtx);
                 }, GetReplicateOutputIndex(partial), f.ExprCtx);
                 const auto body = stage;
-                UNIT_ASSERT_VALUES_EQUAL(body->IsCallable("Switch"), !testCase.SinglePort);
-                if (!testCase.SinglePort) {
+                UNIT_ASSERT_VALUES_EQUAL(body->IsCallable("Switch"), !testCase.SingleReplicateOutput);
+                if (!testCase.SingleReplicateOutput) {
                     UNIT_ASSERT(body->HeadPtr() == before->HeadPtr());
                     UNIT_ASSERT(body->ChildPtr(3) == before->ChildPtr(3));
                     UNIT_ASSERT(!FindNode(body->ChildPtr(3), [](const auto& node) {
                         return node->IsCallable("DqPhyHashCombine");
                     }));
                 }
-                UNIT_ASSERT(FindNode(testCase.SinglePort ? body : body->ChildPtr(5), [](const auto& node) {
+                UNIT_ASSERT(FindNode(testCase.SingleReplicateOutput ? body : body->ChildPtr(5), [](const auto& node) {
                     return node->IsCallable("DqPhyHashCombine");
                 }));
 
@@ -877,13 +877,13 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
                 TOpTableLookup lookup(final.GetInput(), f.Pos, nullptr, {}, {{lookupKey, "storage_key"}});
                 const auto keys = NLookupJoinBuilder::BuildLookupKeys(lookup, stage, f.ExprCtx, names);
                 const auto lookupBody = keys.InputStage;
-                if (!testCase.SinglePort) {
+                if (!testCase.SingleReplicateOutput) {
                     UNIT_ASSERT(lookupBody->HeadPtr() == body->HeadPtr());
                     UNIT_ASSERT(lookupBody->ChildPtr(3) == body->ChildPtr(3));
                 }
-                const auto lookupBranch = testCase.SinglePort ? lookupBody : lookupBody->Child(5)->TailPtr();
+                const auto lookupBranch = testCase.SingleReplicateOutput ? lookupBody : lookupBody->Child(5)->TailPtr();
                 UNIT_ASSERT(lookupBranch->IsCallable("Map"));
-                UNIT_ASSERT(lookupBranch->HeadPtr() == (testCase.SinglePort ? body : body->Child(5)->TailPtr()));
+                UNIT_ASSERT(lookupBranch->HeadPtr() == (testCase.SingleReplicateOutput ? body : body->Child(5)->TailPtr()));
                 UNIT_ASSERT_VALUES_EQUAL(lookupBranch->Tail().Tail().Head().Head().Content(), "storage_key");
 
                 for (const auto& item : *root) {
@@ -953,32 +953,33 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
         auto discarded = hub->AddOutput();
         auto left = hub->AddOutput(), right = hub->AddOutput();
         discarded.Reset();
-        auto* leftPort = left.get();
-        auto* rightPort = right.get();
+        auto* leftReplicateOutput = left.get();
+        auto* rightReplicateOutput = right.get();
         const auto leftKey = *left->GetRebindings().Find(a);
         const auto rightKey = *right->GetRebindings().Find(b);
         auto root = f.Root(MakeIntrusive<TOpJoin>(std::move(left), std::move(right), f.Pos, "Inner",
             TPairedIUs{{leftKey, rightKey}}), {});
-        f.SetType(*leftPort, {leftKey});
-        f.SetType(*rightPort);
-        leftPort->Props.Metadata.emplace().ColumnsCount = leftPort->GetOutputIUs().Size();
-        rightPort->Props.Metadata.emplace().ColumnsCount = rightPort->GetOutputIUs().Size();
+        f.SetType(*leftReplicateOutput, {leftKey});
+        f.SetType(*rightReplicateOutput);
+        leftReplicateOutput->Props.Metadata.emplace().ColumnsCount = leftReplicateOutput->GetOutputIUs().Size();
+        rightReplicateOutput->Props.Metadata.emplace().ColumnsCount = rightReplicateOutput->GetOutputIUs().Size();
         root->GetInput()->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
         root->GetInput()->Props.UseBlockHashJoin = false;
         TAssignStagesStage().RunStage(*root, f.RboCtx);
-        UNIT_ASSERT_VALUES_EQUAL(GetReplicateOutputIndex(*leftPort).value(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(GetReplicateOutputIndex(*rightPort).value(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(GetReplicateOutputIndex(*leftReplicateOutput).value(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(GetReplicateOutputIndex(*rightReplicateOutput).value(), 1);
         UNIT_ASSERT_VALUES_EQUAL(root->PlanProps.StageGraph.Stages().size(), 2);
         ComputePlanLiveness(*root);
-        UNIT_ASSERT(GetLiveOut(leftPort) == TUnorderedIUs{leftKey});
-        UNIT_ASSERT(GetLiveOut(rightPort) == TUnorderedIUs{rightKey});
+        UNIT_ASSERT(GetLiveOut(leftReplicateOutput) == TUnorderedIUs{leftKey});
+        UNIT_ASSERT(GetLiveOut(rightReplicateOutput) == TUnorderedIUs{rightKey});
         UNIT_ASSERT(GetLiveOut(hub->GetInput().Get()) == (TUnorderedIUs{a, b}));
 
         for (const auto& item : *root) {
             item.Current->Props.Statistics.emplace();
             item.Current->Props.Cost = 0;
         }
-        const auto& connections = root->PlanProps.StageGraph.EdgesBetween(root->PlanProps.StageGraph.GetStage(*leftPort->Props.StageId), root->PlanProps.GetStage(*root->GetInput()));
+        const auto& connections = root->PlanProps.StageGraph.EdgesBetween(
+            root->PlanProps.StageGraph.GetStage(*leftReplicateOutput->Props.StageId), root->PlanProps.GetStage(*root->GetInput()));
         UNIT_ASSERT_VALUES_EQUAL(connections.size(), 2);
         for (const auto& connection : connections) {
             connection->SetShuffleHashFunction(NYql::NDq::EHashShuffleFuncType::HashV2);

@@ -11,6 +11,7 @@ class TCleanupPortionsColumnEngineChanges: public TColumnEngineChanges,
 private:
     using TBase = TColumnEngineChanges;
     std::vector<TPortionInfo::TConstPtr> PortionsToDrop;
+    std::vector<std::pair<TInternalPathId, TSnapshot>> TruncateMarkersToDrop;
     TRemovePortionsChange PortionsToRemove;
     THashSet<TInternalPathId> TablesToDrop;
     TSnapshot MinSnapshotForNewReads = TSnapshot::Zero();
@@ -73,6 +74,14 @@ public:
 
     void SetMinSnapshotForNewReads(const TSnapshot& snapshot) {
         MinSnapshotForNewReads = snapshot;
+    }
+
+    void SetTruncateMarkersToDrop(std::vector<std::pair<TInternalPathId, TSnapshot>> markers) {
+        TruncateMarkersToDrop = std::move(markers);
+    }
+
+    const std::vector<std::pair<TInternalPathId, TSnapshot>>& GetTruncateMarkersToDrop() const {
+        return TruncateMarkersToDrop;
     }
 
     void AddPortionToDrop(const TPortionInfo::TConstPtr& portion) {

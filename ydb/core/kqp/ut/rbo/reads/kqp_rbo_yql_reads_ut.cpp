@@ -1851,6 +1851,206 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         check("SELECT a FROM t ORDER BY a DESC LIMIT 2;", "[[3];[2]]", false);
     }
 
+    Y_UNIT_TEST_TWIN(SingleKeyRowRead, QueryService) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetDefaultCostBasedOptimizationLevel(0);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableSimpleProgramsSinglePartitionOptimization(false);
+        config->SetEnableSimpleProgramsSinglePartitionOptimizationBroadPrograms(false);
+        TKikimrRunner kikimr(appConfig);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+
+        const auto check = [&](const TString& query, const TString& expected, bool single, const TParams& params = TParamsBuilder().Build()) {
+            const auto verify = [&](const auto& result) {
+                UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+                CompareYsonUnordered(expected, FormatResultSetYson(result.GetResultSet(0)), query);
+                UNIT_ASSERT_C(result.GetStats() && result.GetStats()->GetAst(), query);
+                const auto ast = *result.GetStats()->GetAst();
+                if (single) {
+                    UNIT_ASSERT_STRING_CONTAINS(ast, R"("_partition_mode" '"single")");
+                    UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "DqPhyStage"), 1, query << ": " << ast);
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "DqCnUnionAll"), 1, query << ": " << ast);
+                }
+            };
+            if (QueryService) {
+                verify(kikimr.GetQueryClient().ExecuteQuery(query, NQuery::TTxControl::BeginTx().CommitTx(), params,
+                    NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).ExtractValueSync());
+            } else {
+                verify(session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), params,
+                    TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Full)).ExtractValueSync());
+            }
+        };
+        const auto params = TParamsBuilder().AddParam("$key").Uint64(102).Build().Build();
+        check("DECLARE $key AS Uint64; SELECT * FROM EightShard WHERE Key = $key;", R"([[[3];[102u];["Value2"]]])", true, params);
+        check("DECLARE $key AS Uint64; SELECT Key FROM EightShard WHERE Key BETWEEN $key AND $key;", "[[[102u]]]", true, params);
+        check("SELECT Key FROM EightShard WHERE Key >= 102ul AND Key <= 102ul;", "[[[102u]]]", true);
+        check("SELECT Value2 FROM Join2 WHERE Key1 = 105 AND Key2 = 'One';", R"([[["Value27"]]])", true);
+        check("SELECT Value2 FROM Join2 WHERE Key1 = 105 AND Key2 BETWEEN 'One' AND 'One';", R"([[["Value27"]]])", true);
+        check("SELECT Key FROM EightShard WHERE Key = 102 AND Data = 1;", "[]", true);
+        check("SELECT Key FROM EightShard WHERE Key = 102 LIMIT 1 OFFSET 1;", "[]", true);
+        check("SELECT Key FROM EightShard WHERE Key >= 102ul AND Key < 102ul;", "[]", false);
+        check("SELECT Key FROM EightShard WHERE Key > 102ul AND Key <= 102ul;", "[]", false);
+        check("SELECT Value2 FROM Join2 WHERE Key1 = 105;", R"([[["Value27"]];[["Value28"]]])", false);
+        check("SELECT Value2 FROM Join2 WHERE Key1 = 105 AND Key2 BETWEEN 'One' AND 'Two';", R"([[["Value27"]];[["Value28"]]])", false);
+        check("SELECT Key FROM EightShard WHERE Key BETWEEN 103 AND 201;", "[[[103u]];[[201u]]]", false);
+        check("SELECT Key FROM EightShard WHERE Key BETWEEN 103 AND 201 LIMIT 2 OFFSET 2;", "[]", false);
+        check("SELECT Key FROM EightShard WHERE Key IN (101u, 402u);", "[[[101u]];[[402u]]]", false);
+
+        // Two independent parameters can coincide on one execution and span shards on the next.
+        const TString range = "DECLARE $lo AS Uint64; DECLARE $hi AS Uint64; SELECT Key FROM EightShard WHERE Key BETWEEN $lo AND $hi;";
+        for (ui64 hi : {103u, 201u}) {
+            const auto bounds = TParamsBuilder().AddParam("$lo").Uint64(103).Build().AddParam("$hi").Uint64(hi).Build().Build();
+            check(range, hi == 103 ? "[[[103u]]]" : "[[[103u]];[[201u]]]", false, bounds);
+        }
+
+        // A nullable key needs computed ranges, but the explicit and implicit limits share one collector.
+        const TString optionalKey = "DECLARE $key AS Uint64?; SELECT Key FROM EightShard WHERE Key = $key LIMIT 1;";
+        check(optionalKey, "[[[102u]]]", false, TParamsBuilder().AddParam("$key").OptionalUint64(102).Build().Build());
+        check(optionalKey, "[]", false, TParamsBuilder().AddParam("$key").OptionalUint64(std::nullopt).Build().Build());
+    }
+
+    Y_UNIT_TEST_TWIN(DataQueryRowResultLimit, PhysicalStagePeephole) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetDefaultCostBasedOptimizationLevel(0);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableNewRBOPhysicalStagePeephole(PhysicalStagePeephole);
+        config->MutableQueryLimits()->SetResultRowsLimit(2);
+        TKikimrRunner kikimr(appConfig);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto execute = [&](const TString& query, const TParams& params = TParamsBuilder().Build()) {
+            auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), params,
+                TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Full)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            UNIT_ASSERT_C(result.GetStats() && result.GetStats()->GetAst() && result.GetStats()->GetPlan(), query);
+            return result;
+        };
+
+        // The extra row detects truncation. Both limits count matching rows, including on each shard.
+        const TString filtered = "DECLARE $limit AS Uint64; SELECT * FROM TwoShard VIEW PRIMARY KEY WHERE Value2 != 0 LIMIT $limit";
+        for (ui64 limit : {0u, 1u, 2u, 4u}) {
+            const auto params = TParamsBuilder().AddParam("$limit").Uint64(limit).Build().Build();
+            const auto result = execute(filtered + ";", params);
+            const auto rows = result.GetResultSet(0);
+            UNIT_ASSERT_VALUES_EQUAL(rows.RowsCount(), std::min<ui64>(limit, 2));
+            UNIT_ASSERT_VALUES_EQUAL(rows.Truncated(), limit > 2);
+            const TString ast{*result.GetStats()->GetAst()};
+            UNIT_ASSERT_C(!ast.Contains("ItemsLimit"), ast);
+            UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "DqCnUnionAll"), 1, ast);
+            const TString plan{*result.GetStats()->GetPlan()};
+            const auto simplified = GetSimplifiedPlan(plan);
+            for (const auto& phase : {"Intermediate", "Final"}) {
+                const auto* op = FindOperatorByStringField(simplified, "Phase", phase);
+                UNIT_ASSERT_C(op, plan);
+                UNIT_ASSERT_VALUES_EQUAL_C(GetStringField(*op, "Limit"), "Min(3,$limit)", plan);
+            }
+        }
+        const auto page = execute(filtered + " OFFSET 2;", TParamsBuilder().AddParam("$limit").Uint64(4).Build().Build());
+        UNIT_ASSERT_VALUES_EQUAL(page.GetResultSet(0).RowsCount(), 2);
+        UNIT_ASSERT(!page.GetResultSet(0).Truncated());
+
+        const auto checkEmpty = [&](const TString& query) {
+            const auto empty = execute(query);
+            UNIT_ASSERT_VALUES_EQUAL_C(empty.GetResultSet(0).RowsCount(), 0, query);
+            UNIT_ASSERT_C(!empty.GetResultSet(0).Truncated(), query);
+            // A broken wide iterator also invalidated the session for the next request.
+            const auto next = execute("SELECT Key FROM TwoShard WHERE Key = 1;");
+            CompareYson("[[[1u]]]", FormatResultSetYson(next.GetResultSet(0)));
+            return TString{*empty.GetStats()->GetAst()};
+        };
+        const auto emptyAst = checkEmpty("SELECT Key + 1u AS a FROM TwoShard WHERE Key = 1 AND Value2 != 0 "
+                                         "LIMIT 3 OFFSET 18446744073709551615ul;");
+        UNIT_ASSERT_C(!emptyAst.Contains("/Root/TwoShard"), emptyAst);
+
+        // These bounds simplify after the logical empty-result rule.
+        checkEmpty("SELECT Key + 1u AS a FROM TwoShard WHERE Key = 1 LIMIT IF(true, 0ul, 9ul);");
+        checkEmpty("SELECT Key + 1u AS a FROM TwoShard WHERE Value2 != 0 "
+                   "LIMIT 3 OFFSET IF(true, 18446744073709551615ul, 0ul);");
+
+        const auto emptyCount = execute(R"(
+            DECLARE $limit AS Uint64;
+            SELECT COUNT(*) FROM (SELECT Key FROM TwoShard WHERE Value2 != 0 LIMIT $limit OFFSET 18446744073709551615ul);
+        )", TParamsBuilder().AddParam("$limit").Uint64(3).Build().Build());
+        CompareYson("[[0u]]", FormatResultSetYson(emptyCount.GetResultSet(0)));
+
+        const auto foldedCount = execute(R"(
+            DECLARE $limit AS Uint64;
+            SELECT COUNT(*) FROM (SELECT Key FROM TwoShard WHERE Value2 != 0 LIMIT IF(false, $limit, 0ul));
+        )", TParamsBuilder().AddParam("$limit").Uint64(3).Build().Build());
+        CompareYson("[[0u]]", FormatResultSetYson(foldedCount.GetResultSet(0)));
+
+        const auto count = execute("SELECT COUNT(*) FROM TwoShard;");
+        CompareYson("[[6u]]", FormatResultSetYson(count.GetResultSet(0)));
+        const auto ast = *count.GetStats()->GetAst();
+        UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "DqPhyStage"), 2, ast);
+        UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "DqCnUnionAll"), 1, ast);
+
+        // The subquery limit stays below COUNT. The result cap can run with the final aggregate.
+        const auto pageCount = execute("SELECT COUNT(*) FROM (SELECT Key FROM TwoShard WHERE Value2 != 0 LIMIT 3 OFFSET 2);");
+        CompareYson("[[2u]]", FormatResultSetYson(pageCount.GetResultSet(0)));
+        const auto pageAst = *pageCount.GetStats()->GetAst();
+        UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(pageAst, "DqPhyStage"), 3, pageAst);
+        UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(pageAst, "DqCnUnionAll"), 2, pageAst);
+
+        // All four matches must reach COUNT even though the API requests only three rows.
+        const auto allMatches = execute("SELECT COUNT(*) FROM (SELECT Key FROM TwoShard WHERE Value2 != 0 LIMIT 4);");
+        CompareYson("[[4u]]", FormatResultSetYson(allMatches.GetResultSet(0)));
+        const auto skippedCount = execute("SELECT COUNT(*) FROM (SELECT Key FROM TwoShard WHERE Value2 != 0 LIMIT 4) LIMIT 1 OFFSET 1;");
+        CompareYson("[]", FormatResultSetYson(skippedCount.GetResultSet(0)));
+
+        const auto grouped = execute("SELECT Value2, COUNT(*) FROM TwoShard GROUP BY Value2;");
+        UNIT_ASSERT_VALUES_EQUAL(grouped.GetResultSet(0).RowsCount(), 2);
+        UNIT_ASSERT(grouped.GetResultSet(0).Truncated());
+
+        // Count before API truncation so a per-partition LIMIT cannot look like a global one.
+        const auto limitedGroups = execute("SELECT COUNT(*) FROM (SELECT Value2 FROM TwoShard GROUP BY Value2 LIMIT 1);");
+        CompareYson("[[1u]]", FormatResultSetYson(limitedGroups.GetResultSet(0)));
+    }
+
+    Y_UNIT_TEST(ComputedPointLookup) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetDefaultCostBasedOptimizationLevel(0);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(appConfig);
+        auto db = kikimr.GetTableClient();
+
+        const auto check = [&](const TString& query, const TParams& params, const TString& expected, bool lookup) {
+            auto stream = db.StreamExecuteScanQuery(query, params,
+                TStreamExecScanQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Full)).GetValueSync();
+            UNIT_ASSERT_C(stream.IsSuccess(), query << ": " << stream.GetIssues().ToString());
+            const auto result = CollectStreamResult(stream);
+            CompareYsonUnordered(expected, result.ResultSetYson, query);
+            UNIT_ASSERT_C(result.QueryStats && result.Ast, query);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.Ast->Contains("KqpCnStreamLookup"), lookup, query << ": " << *result.Ast);
+            if (lookup) {
+                UNIT_ASSERT_VALUES_EQUAL_C(result.QueryStats->query_phases_size(), 1, query);
+                UNIT_ASSERT_VALUES_EQUAL_C(result.QueryStats->query_phases(0).affected_shards(), 1, query);
+            }
+        };
+
+        const auto key = TParamsBuilder().AddParam("$key").Uint64(300).Build().Build();
+        check("DECLARE $key AS Uint64; SELECT * FROM EightShard WHERE Key = $key + 1;", key, R"([[[3];[301u];["Value1"]]])", true);
+        check("DECLARE $key AS Uint64; SELECT Key FROM EightShard WHERE Key = $key + 1ul AND Data = 1;", key, "[]", true);
+        check("DECLARE $key AS Uint64; SELECT Key FROM EightShard WHERE Key = $key + 4ul;", key, "[]", true);
+        check("DECLARE $key AS Uint64; SELECT Key FROM EightShard WHERE Key = $key;", key, "[]", false);
+        check("DECLARE $key AS Uint64; SELECT Key FROM EightShard WHERE Key IN ($key + 1ul, $key + 2ul);", key, "[[[301u]];[[302u]]]", false);
+        check("DECLARE $key AS Uint64?; SELECT Key FROM EightShard WHERE Key = $key + 1ul;",
+              TParamsBuilder().AddParam("$key").OptionalUint64(std::nullopt).Build().Build(), "[]", false);
+
+        const auto prefix = TParamsBuilder().AddParam("$key").Uint32(104).Build().Build();
+        check("DECLARE $key AS Uint32; SELECT Value2 FROM Join2 WHERE Key1 = $key + 1u AND Key2 = 'One';", prefix, R"([[["Value27"]]])", true);
+        check("DECLARE $key AS Uint32; SELECT Value2 FROM Join2 WHERE Key1 = $key + 1u;", prefix, R"([[["Value27"]];[["Value28"]]])", false);
+    }
+
     Y_UNIT_TEST(RowReadStageRunsFiltersAndMaps) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

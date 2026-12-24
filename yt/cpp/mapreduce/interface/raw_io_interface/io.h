@@ -3,6 +3,7 @@
 #include "abortable_stream.h"
 #include "fwd.h"
 #include "reader_impl_base.h"
+#include "table_reader_statistics.h"
 
 #include <util/generic/maybe.h>
 #include <util/generic/ptr.h>
@@ -44,6 +45,12 @@ public:
     /// In the case when it is `true` the `TRawTableReader` user is responsible
     /// to track active range index in order to pass it to Retry().
     virtual bool HasRangeIndices() const = 0;
+
+    /// Returns an owning snapshot across all attempts. The result is available after
+    /// the first RPC read attempt and freezes at EOF, terminal failure or abort.
+    /// An explicit retry starts a new attempt on the same logical reader.
+    /// Readers without timing support return Nothing().
+    virtual TMaybe<TTableReaderStatistics> GetStatistics() const;
 };
 
 /// @brief Low-level interface to write YT table.

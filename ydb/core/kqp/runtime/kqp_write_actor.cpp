@@ -804,7 +804,7 @@ public:
             {"nextAttemptDelay", CalculateNextAttemptDelay(MessageSettings, ResolveAttempts)});
         TlsActivationContext->Schedule(
             CalculateNextAttemptDelay(MessageSettings, ResolveAttempts),
-            new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvResolveRequestPlanned{}, 0, 0));
+            IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvResolveRequestPlanned>(), 0, 0));
     }
 
     void Handle(TEvPrivate::TEvResolveRequestPlanned::TPtr&) {
@@ -842,7 +842,7 @@ public:
         entry.ShowPrivatePath = true;
         request->ResultSet.emplace_back(entry);
 
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request), 0, 0, TableWriteActorSpan.GetTraceId());
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request), 0, 0, TableWriteActorSpan.GetTraceId());
     }
 
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
@@ -903,7 +903,7 @@ public:
         request->DatabaseName = Database;
         request->ResultSet.emplace_back(std::move(keyRange));
 
-        TAutoPtr<TEvTxProxySchemeCache::TEvResolveKeySet> resolveReq(new TEvTxProxySchemeCache::TEvResolveKeySet(request));
+        TAutoPtr<TEvTxProxySchemeCache::TEvResolveKeySet> resolveReq(NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request));
         Send(MakeSchemeCacheID(), resolveReq.Release(), 0, 0, TableWriteActorSpan.GetTraceId());
     }
 
@@ -1736,7 +1736,7 @@ public:
             {"delay", CalculateNextAttemptDelay(MessageSettings, metadata->SendAttempts)});
 
         Schedule(CalculateNextAttemptDelay(MessageSettings, metadata->SendAttempts),
-            new TEvPrivate::TEvShardRetry(shardId, metadata->Cookie));
+            NActors::NewEvent<TEvPrivate::TEvShardRetry>(shardId, metadata->Cookie));
     }
 
     void Handle(TEvPrivate::TEvShardRetry::TPtr& ev) {
@@ -1821,7 +1821,7 @@ public:
                 {"tabletId", ev->Get()->TabletId},
                 {"reattachDelay", reattachState.ReattachInfo.Delay});
 
-            Schedule(reattachState.ReattachInfo.Delay, new TEvPrivate::TEvReattachToShard(ev->Get()->TabletId));
+            Schedule(reattachState.ReattachInfo.Delay, NActors::NewEvent<TEvPrivate::TEvReattachToShard>(ev->Get()->TabletId));
         } else if (state == IKqpTransactionManager::EXECUTING && (!ev->Get()->NotDelivered || reattachState.Cookie != 0)) {
             TxManager->SetError(ev->Get()->TabletId);
             RuntimeError(
@@ -2077,7 +2077,7 @@ public:
 
     void Unlink() {
         if (LinkedPipeCache) {
-            Send(PipeCacheId, new TEvPipeCache::TEvUnlink(0));
+            Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
             LinkedPipeCache = false;
         }
     }
@@ -2952,9 +2952,18 @@ private:
                 auto collector = MakeUniqueKeyCollector(lookupInfo);
                 std::vector<TOwnedCellVec> extractedRows;
                 lookupInfo.Lookup->ExtractResult(Cookie, [&](TConstArrayRef<TCell> cells) {
+                    if (IsError()) {
+                        return;
+                    }
                     extractedRows.emplace_back(cells);
-                    YDB_LOG_ENSURE(collector.AddSecondaryTableRow(extractedRows.back()));
+                    // An online UNIQUE index can expose duplicate keys before validation finishes.
+                    if (!collector.AddSecondaryTableRow(extractedRows.back())) {
+                        Error = ConflictWithExistingKeyErrorText;
+                    }
                 });
+                if (IsError()) {
+                    return false;
+                }
 
                 for (const auto& write : Writes) {
                     for (const auto& row : GetRows(write.Batch)) {
@@ -4854,7 +4863,7 @@ public:
             NextSeqCookie++;
             SeqCookies[NextSeqCookie] = std::make_pair(cookie, pathId);
             Send(NSequenceProxy::MakeSequenceProxyServiceID(),
-                new NSequenceProxy::TEvSequenceProxy::TEvNextVal(task.GetDatabase(), seqPath),
+                NActors::NewEvent<NSequenceProxy::TEvSequenceProxy::TEvNextVal>(task.GetDatabase(), seqPath),
                 0, NextSeqCookie);
         }
     }
@@ -4911,7 +4920,7 @@ public:
                 if (auto& returning = writeTask.GetReturningInfo()) {
                     const bool isFinal = writeTask.IsFinished() && returning->ClosingAckSent;
                     if (isFinal || !returning->Rows.empty()) {
-                        auto result = std::make_unique<TEvBufferWriteResult>();
+                        auto result = NActors::MakeEventUnique<TEvBufferWriteResult>();
                         result->Token = {writeTask.GetPathId(), cookie};
                         result->IsFinal = isFinal;
                         result->Data.swap(returning->Rows);
@@ -4963,7 +4972,7 @@ public:
         }
         while (!AckQueue.empty()) {
             const auto& item = AckQueue.front();
-            auto result = std::make_unique<TEvBufferWriteResult>();
+            auto result = NActors::MakeEventUnique<TEvBufferWriteResult>();
             result->Token = item.Token;
             result->Ack = true;
             if (item.Close) {
@@ -5820,7 +5829,7 @@ public:
 
         Clear();
 
-        Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvUnlink(0));
+        Send(MakePipePerNodeCacheID(false), NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
         TActorBootstrapped<TKqpBufferWriteActor>::PassAway();
     }
 
@@ -6152,7 +6161,7 @@ public:
             {"tabletId", tabletId},
             {"reattachDelay", delay});
 
-        Schedule(delay, new TEvPrivate::TEvReattachToShard(tabletId));
+        Schedule(delay, NActors::NewEvent<TEvPrivate::TEvReattachToShard>(tabletId));
         return true;
     }
 
@@ -6845,10 +6854,10 @@ public:
         OnOperationFinished(Counters->BufferActorCommitLatencyHistogram);
         CommitPhase.End(Ydb::StatusIds::SUCCESS);
         EndQueryTraceSpan(BufferWriteActorStateSpan, Ydb::StatusIds::SUCCESS);
-        Send<ESendingType::Tail>(ExecuterActorId, new TEvKqpBuffer::TEvResult{
+        Send<ESendingType::Tail>(ExecuterActorId, NActors::NewEvent<TEvKqpBuffer::TEvResult>(
             BuildStats(),
             std::move(CommitTimestamp)
-        });
+        ));
         ExecuterActorId = {};
         YDB_LOG_ENSURE(GetTotalMemory() == 0);
         PassAway();
@@ -6866,9 +6875,9 @@ public:
             {"txId", TxId.value_or(0)});
         OnOperationFinished(Counters->BufferActorRollbackLatencyHistogram);
         EndQueryTraceSpan(BufferWriteActorStateSpan, Ydb::StatusIds::SUCCESS);
-        Send<ESendingType::Tail>(ExecuterActorId, new TEvKqpBuffer::TEvResult{
+        Send<ESendingType::Tail>(ExecuterActorId, NActors::NewEvent<TEvKqpBuffer::TEvResult>(
             BuildStats()
-        });
+        ));
         ExecuterActorId = {};
         PassAway();
     }
@@ -6942,9 +6951,9 @@ public:
         YDB_LOG_ENSURE(TasksPlanner.IsEmpty());
         Become(&TKqpBufferWriteActor::StateWrite);
 
-        Send<ESendingType::Tail>(ExecuterActorId, new TEvKqpBuffer::TEvResult{
+        Send<ESendingType::Tail>(ExecuterActorId, NActors::NewEvent<TEvKqpBuffer::TEvResult>(
             BuildStats(/*onlySinceLastFlush=*/true)
-        });
+        ));
         WritersSinceLastFlush = {};
         LockActorsSinceLastFlush = {};
         LookupActorsSinceLastFlush = {};
@@ -7188,11 +7197,11 @@ public:
         CancelProposal();
         Become(&TKqpBufferWriteActor::StateError);
 
-        Send<ESendingType::Tail>(SessionActorId, new TEvKqpBuffer::TEvError{
+        Send<ESendingType::Tail>(SessionActorId, NActors::NewEvent<TEvKqpBuffer::TEvError>(
             statusCode,
             std::move(issues),
             BuildStats()
-        });
+        ));
 
         Clear();
     }
@@ -7632,7 +7641,7 @@ private:
 
     void WriteToBuffer() {
         InFlight = true;
-        auto ev = std::make_unique<TEvBufferWrite>();
+        auto ev = NActors::MakeEventUnique<TEvBufferWrite>();
 
         ev->Data = Batcher->Build();
         ev->Data->DetachAlloc();

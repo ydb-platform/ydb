@@ -163,7 +163,7 @@ TReadResult MakeCustomBatchReadResult(ui64 offset, ui64 messagesCount) {
 }
 
 THolder<TEvPQ::TEvProxyResponse> MakeProxyResponse(TVector<TReadResult> results) {
-    auto event = MakeHolder<TEvPQ::TEvProxyResponse>(1, false);
+    auto event = THolder(NActors::NewEvent<TEvPQ::TEvProxyResponse>(1, false));
     auto* cmdRead = event->Response->MutablePartitionResponse()->MutableCmdReadResult();
     for (auto& result : results) {
         cmdRead->AddResult()->Swap(&result);
@@ -244,7 +244,7 @@ struct TEnv {
     }
 
     void Send(const TActorId& recipient, IEventBase* ev) {
-        Runtime.Send(new IEventHandle(recipient, Edge, ev), 0, true);
+        Runtime.Send(IEventHandle::Create(recipient, Edge, ev), 0, true);
     }
 
     void DispatchQuiet() {
@@ -269,7 +269,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         TEnv env;
         const auto actor = env.RegisterConsumer();
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(env.Edge, {
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(env.Edge, {
             MakePlainReadResult(10, "a"),
             MakePlainReadResult(11, "b"),
         })));
@@ -287,7 +287,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         TEnv env;
         const auto actor = env.RegisterConsumer();
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {MakeKafkaBatchReadResult(MakeKafkaBatchPayload())},
             "user",
@@ -307,7 +307,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         TEnv env;
         const auto actor = env.RegisterConsumer();
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {
                 MakePlainReadResult(9, "before"),
@@ -330,7 +330,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         TEnv env;
         const auto actor = env.RegisterConsumer();
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {
                 MakePlainReadResult(10, "first"),
@@ -351,7 +351,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         TEnv env;
         const auto actor = env.RegisterConsumer();
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {
                 MakePlainReadResult(10, "first"),
@@ -374,7 +374,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         TEnv env;
         const auto actor = env.RegisterConsumer();
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {
                 MakePlainReadResult(10, "a"),
@@ -393,7 +393,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         TEnv env;
         const auto actor = env.RegisterConsumer();
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {
                 MakeKafkaBatchReadResult(MakeKafkaBatchPayload()),
@@ -415,7 +415,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         TEnv env;
         const auto actor = env.RegisterConsumer();
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {
                 MakeKafkaBatchReadResult(MakeKafkaBatchPayload()),
@@ -436,7 +436,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         TEnv env;
         const auto actor = env.RegisterConsumer();
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {MakeKafkaBatchReadResult(MakeKafkaBatchPayload())},
             "user",
@@ -456,7 +456,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         const auto actor = env.RegisterConsumer();
 
         for (const ui64 offset : {0u, 2u}) {
-            env.Send(actor, new TEvProcessBatch(MakeReadContext(
+            env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
                 env.Edge,
                 {MakeCustomBatchReadResult(0, 5), MakePlainReadResult(5, "next")},
                 "user",
@@ -473,7 +473,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         }
 
         // A batch entirely before the requested offset does not prevent reading later messages.
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {MakeCustomBatchReadResult(0, 5), MakePlainReadResult(5, "next")},
             "user",
@@ -491,7 +491,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         TEnv env;
         const auto actor = env.RegisterConsumer();
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {MakeKafkaBatchReadResult(MakeKafkaBatchPayload())},
             "user",
@@ -515,7 +515,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
             7,
             11);
         context.SupportedBatchCodecs = {20001};
-        env.Send(actor, new TEvProcessBatch(std::move(context)));
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(std::move(context)));
 
         const auto ev = env.Grab<TEvProcessBatchResult>();
         const auto& results = GetCmdReadResult(ev->Get()->Context).GetResult();
@@ -533,7 +533,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         TEnv env(true);
         const auto actor = env.RegisterConsumer();
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {MakeCorruptKafkaBatchReadResult(10)},
             "user",
@@ -549,7 +549,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         env.AssertTabletDidNotRestart();
         env.AssertUserErrorLogged("Failed to cut kafka batch, keeping original result");
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(env.Edge, {MakePlainReadResult(11, "ok")})));
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(env.Edge, {MakePlainReadResult(11, "ok")})));
         UNIT_ASSERT_VALUES_EQUAL(GetCmdReadResult(env.Grab<TEvProcessBatchResult>()->Get()->Context).GetResult().size(), 1);
         UNIT_ASSERT(env.Runtime.FindActor(actor));
         env.AssertTabletDidNotRestart();
@@ -559,7 +559,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         TEnv env(true);
         const auto actor = env.RegisterConsumer();
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {MakeKafkaBatchReadResult(MakeKafkaBatchPayloadWithOffsetDeltas(-1, 1), 10)},
             "user",
@@ -580,7 +580,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         TEnv env;
         const auto actor = env.RegisterConsumer();
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {
                 MakeKafkaBatchReadResult(MakeKafkaBatchPayload(), 10),
@@ -619,7 +619,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
             MakeKafkaBatchReadResult(MakeKafkaBatchPayload(), 20),
         };
 
-        env.Send(actor, new TEvProcessBatchKeys(std::move(keys)));
+        env.Send(actor, NActors::NewEvent<TEvProcessBatchKeys>(std::move(keys)));
 
         const auto ev = env.Grab<TEvProcessBatchKeysResult>();
         const auto& offsetToKey = ev->Get()->OffsetToKey;
@@ -643,7 +643,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
             }
         });
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {MakeCorruptKafkaBatchReadResult()},
             "alice",
@@ -659,7 +659,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         env.AssertTabletDidNotRestart();
         env.AssertUserErrorLogged("Failed to cut kafka batch, keeping original result");
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {MakePlainReadResult(11, "ok")},
             "alice")));
@@ -691,7 +691,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
             MakeKafkaBatchReadResult(MakeKafkaBatchPayload()),
         };
 
-        env.Send(actor, new TEvProcessBatchKeys(std::move(keys)));
+        env.Send(actor, NActors::NewEvent<TEvProcessBatchKeys>(std::move(keys)));
 
         const auto ev = env.Grab<TEvProcessBatchKeysResult>();
         const auto& offsetToKey = ev->Get()->OffsetToKey;
@@ -710,7 +710,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
 
         env.Send(actor, new TEvents::TEvPing());
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(env.Edge, {MakePlainReadResult(1, "ok")})));
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(env.Edge, {MakePlainReadResult(1, "ok")})));
         const auto ev = env.Grab<TEvProcessBatchResult>();
         UNIT_ASSERT_VALUES_EQUAL(GetCmdReadResult(ev->Get()->Context).GetResult().size(), 1);
     }
@@ -719,7 +719,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         TEnv env;
         const auto actor = env.RegisterConsumer("metrics-user");
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {MakeKafkaBatchReadResult(MakeKafkaBatchPayload(NKafka::ECompressionType::GZIP, 32, 4096))},
             "metrics-user",
@@ -727,7 +727,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
             10)));
         env.Grab<TEvProcessBatchResult>();
 
-        env.Send(actor, new TEvents::TEvWakeup());
+        env.Send(actor, NActors::NewEvent<TEvents::TEvWakeup>());
         auto metrics = env.Runtime.GrabEdgeEvent<TEvPQ::TEvConsumerBatchProcessorMetrics>(env.Tablet, TDuration::Seconds(10));
         UNIT_ASSERT(metrics);
         UNIT_ASSERT_VALUES_EQUAL(metrics->Get()->GetPartitionId(), 9u);
@@ -739,7 +739,7 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         TEnv env;
         const auto actor = env.RegisterConsumer();
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {MakeKafkaBatchReadResult(MakeKafkaBatchPayload(NKafka::ECompressionType::ZSTD, 16, 2048))},
             "user",
@@ -758,20 +758,20 @@ Y_UNIT_TEST_SUITE(TBatchProcessorTest) {
         TEnv env;
         const auto actor = env.RegisterBatchProcessor();
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {MakePlainReadResult(10, "a")},
             "alice")));
         const auto first = env.Grab<TEvProcessBatchResult>();
         UNIT_ASSERT_VALUES_EQUAL(first->Get()->Context.User, "alice");
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {MakePlainReadResult(11, "b")},
             "alice")));
         UNIT_ASSERT_VALUES_EQUAL(env.Grab<TEvProcessBatchResult>()->Get()->Context.User, "alice");
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {MakePlainReadResult(12, "c")},
             "bob")));
@@ -789,7 +789,7 @@ Y_UNIT_TEST_SUITE(TBatchProcessorTest) {
             {TString{MESSAGE_ATTRIBUTE_KEY}, "ck"},
         })};
 
-        env.Send(actor, new TEvProcessBatchKeys(std::move(keys)));
+        env.Send(actor, NActors::NewEvent<TEvProcessBatchKeys>(std::move(keys)));
         const auto ev = env.Grab<TEvProcessBatchKeysResult>();
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->OffsetToKey.at(8u), "ck");
     }
@@ -798,7 +798,7 @@ Y_UNIT_TEST_SUITE(TBatchProcessorTest) {
         TEnv env;
         const auto actor = env.RegisterBatchProcessor();
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {MakePlainReadResult(1, "a")},
             "alice")));
@@ -810,14 +810,14 @@ Y_UNIT_TEST_SUITE(TBatchProcessorTest) {
         keys.Results = {MakePlainReadResult(2, "b", false, NKikimrPQClient::TDataChunk::REGULAR, {
             {TString{MESSAGE_ATTRIBUTE_KEY}, "k"},
         })};
-        env.Send(actor, new TEvProcessBatchKeys(std::move(keys)));
+        env.Send(actor, NActors::NewEvent<TEvProcessBatchKeys>(std::move(keys)));
         env.Grab<TEvProcessBatchKeysResult>();
 
-        env.Send(actor, new TEvPQ::TEvConsumerRemoved("nobody"));
+        env.Send(actor, NActors::NewEvent<TEvPQ::TEvConsumerRemoved>("nobody"));
 
-        env.Send(actor, new TEvPQ::TEvConsumerRemoved("alice"));
+        env.Send(actor, NActors::NewEvent<TEvPQ::TEvConsumerRemoved>("alice"));
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {MakePlainReadResult(3, "again")},
             "alice")));
@@ -828,7 +828,7 @@ Y_UNIT_TEST_SUITE(TBatchProcessorTest) {
         keysAgain.Results = {MakePlainReadResult(4, "still", false, NKikimrPQClient::TDataChunk::REGULAR, {
             {TString{MESSAGE_ATTRIBUTE_KEY}, "k2"},
         })};
-        env.Send(actor, new TEvProcessBatchKeys(std::move(keysAgain)));
+        env.Send(actor, NActors::NewEvent<TEvProcessBatchKeys>(std::move(keysAgain)));
         UNIT_ASSERT_VALUES_EQUAL(env.Grab<TEvProcessBatchKeysResult>()->Get()->OffsetToKey.at(4u), "k2");
     }
 
@@ -838,7 +838,7 @@ Y_UNIT_TEST_SUITE(TBatchProcessorTest) {
 
         env.Send(actor, new TEvents::TEvPing());
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(env.Edge, {MakePlainReadResult(1, "ok")}, "user")));
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(env.Edge, {MakePlainReadResult(1, "ok")}, "user")));
         UNIT_ASSERT_VALUES_EQUAL(GetCmdReadResult(env.Grab<TEvProcessBatchResult>()->Get()->Context).GetResult().size(), 1);
     }
 
@@ -846,7 +846,7 @@ Y_UNIT_TEST_SUITE(TBatchProcessorTest) {
         TEnv env;
         const auto actor = env.RegisterBatchProcessor();
 
-        env.Send(actor, new TEvProcessBatch(MakeReadContext(
+        env.Send(actor, NActors::NewEvent<TEvProcessBatch>(MakeReadContext(
             env.Edge,
             {MakePlainReadResult(1, "a")},
             "alice")));

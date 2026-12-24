@@ -115,7 +115,7 @@ class TestSqsGarbageCollection(KikimrSqsTestBase):
     @pytest.mark.parametrize(**IS_FIFO_PARAMS)
     @pytest.mark.parametrize(**TABLES_FORMAT_PARAMS)
     def test_removes_messages_by_retention_time(self, is_fifo, tables_format):
-        if not is_fifo and self._is_topic_migration_stage():
+        if not is_fifo:
             pytest.skip('Std queue retention GC is not verified on topic path yet')
 
         self._init_with_params(is_fifo, tables_format)

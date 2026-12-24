@@ -976,7 +976,9 @@ namespace NKikimr::NStorage {
 
         // update config if needed, or just fan-out binding changes
         if (record.HasCommittedStorageConfig()) {
-            if (DeferConfigRefill(record.GetCommittedStorageConfig())) {
+            if (record.HasRecoveryTaskId()) {
+                ApplyDisconnectedPileConfig(record.GetCommittedStorageConfig(), record.GetRecoveryTaskId());
+            } else if (DeferConfigRefill(record.GetCommittedStorageConfig())) {
                 FanOutReversePush(&*PendingConfigRefill);
             } else {
                 ApplyCommittedStorageConfig(record.GetCommittedStorageConfig());
@@ -1061,7 +1063,12 @@ namespace NKikimr::NStorage {
             }
         }
 
-        if (msg && prev != node.Configs.back()) { // update config for this node
+        const bool changed = prev != node.Configs.back();
+        if (IsBridged() && changed && (meta.GetGeneration() > StorageConfig->GetGeneration()
+                || BridgeInfo->SelfNodePile->State == NKikimrBridge::TClusterState::DISCONNECTED)) {
+            BridgeConfigCheckPending = true;
+        }
+        if (msg && changed) { // update config for this node
             auto *boundNode = msg->Record.AddBoundNodes();
             it->first.Serialize(boundNode->MutableNodeId());
             boundNode->MutableMeta()->CopyFrom(node.Configs.back());
@@ -1069,7 +1076,7 @@ namespace NKikimr::NStorage {
 
         if (Scepter && !IsBridged()) {
             const bool appliedConfigChanged = RememberAppliedConfig(meta);
-            if ((prev != node.Configs.back() || (refInserted && !meta.GetGeneration()))
+            if ((changed || (refInserted && !meta.GetGeneration()))
                 && (!meta.GetGeneration() || meta.GetGeneration() > StorageConfig->GetGeneration()
                     || (meta.GetGeneration() == StorageConfig->GetGeneration()
                         && meta != TStorageConfigMeta(*StorageConfig)))) {
@@ -1077,7 +1084,7 @@ namespace NKikimr::NStorage {
             }
         }
 
-        return prev != node.Configs.back();
+        return changed;
     }
 
     void TDistributedConfigKeeper::DeleteBound(ui32 refererNodeId, const TNodeIdentifier& nodeId, TEvNodeConfigPush *msg) {
@@ -1096,6 +1103,7 @@ namespace NKikimr::NStorage {
         const auto refIt = node.Refs.find(refererNodeId);
         node.Configs.erase(refIt->second);
         node.Refs.erase(refIt);
+        BridgeConfigCheckPending |= IsBridged();
 
         if (node.Refs.empty()) {
             AllBoundNodes.erase(it);
@@ -1272,9 +1280,17 @@ namespace NKikimr::NStorage {
         if (IsBridged() && record.GetRequestedCommittedConfigGeneration()) {
             const ui64 generation = record.GetRequestedCommittedConfigGeneration();
             if (CommittedStorageConfig && generation <= CommittedStorageConfig->GetGeneration()) {
-                auto response = std::make_unique<TEvNodeConfigReversePush>(GetRootNodeId());
-                response->Record.MutableCommittedStorageConfig()->CopyFrom(*CommittedStorageConfig);
-                SendEvent(senderNodeId, info, std::move(response));
+                // A refill also reaches descendants. Let the top check stale subtrees before sending a disconnect.
+                if (BridgeInfo->SelfNodePile->State == NKikimrBridge::TClusterState::DISCONNECTED &&
+                        std::ranges::any_of(info.BoundNodeIds, [&](const auto& id) {
+                            return *AllBoundNodes.at(id).Refs.at(senderNodeId) != TStorageConfigMeta(*CommittedStorageConfig);
+                        })) {
+                    BridgeConfigCheckPending = true;
+                } else {
+                    auto response = std::make_unique<TEvNodeConfigReversePush>(GetRootNodeId());
+                    response->Record.MutableCommittedStorageConfig()->CopyFrom(*CommittedStorageConfig);
+                    SendEvent(senderNodeId, info, std::move(response));
+                }
             } else if (auto *push = getPushEv()) {
                 push->Record.SetRequestedCommittedConfigGeneration(
                     Max(generation, push->Record.GetRequestedCommittedConfigGeneration()));

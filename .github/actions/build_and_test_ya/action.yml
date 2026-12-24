@@ -359,7 +359,6 @@ runs:
               --build "release" --sanitize="address"
             )
             DASHBOARD_SANITIZER="address"
-            IS_TEST_RESULT_IGNORED=1
             ;;
           release-tsan)
             params+=(

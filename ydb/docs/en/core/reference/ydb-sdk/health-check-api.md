@@ -353,7 +353,7 @@ The status (severity) of the current issue `issue_log.status`:
 
 **Description:** These issues depend solely on the underlying `SYSTEM_TABLET` layer.
 
-#### Some nodes are restarting too often
+#### Some nodes are reconnecting too often
 
 **Description:** These issues depend solely on the underlying `NODE_UPTIME` layer.
 
@@ -431,17 +431,19 @@ The number of cores is calculated by dividing the quota by the period $(quota / 
 
 ### NODE_UPTIME
 
-#### The number of node restarts has increased
+The [thresholds](../configuration/healthcheck_config.md) apply to a configurable observation window. The default window is one hour.
 
-**Description:** The number of node restarts has exceeded the threshold. By default, this is set to 10 restarts per hour.
+#### Frequent node reconnections
 
-**Actions:** Check the logs to determine the reasons for the process restarts.
+**Description:** The number of node reconnections within the observation window has reached the `YELLOW` threshold but is below the `ORANGE` threshold. The default `YELLOW` threshold is 10.
 
-#### Node is restarting too often
+**Actions:** Check the logs to determine the reasons for the process restarts or connection losses.
 
-**Description:** The number of node restarts has exceeded the threshold. By default, this is set to 30 restarts per hour.
+#### Node is reconnecting too often
 
-**Actions:** Check the logs to determine the reasons for the process restarts.
+**Description:** The number of node reconnections within the observation window has reached the `ORANGE` threshold. The default threshold is 30.
+
+**Actions:** Check the logs to determine the reasons for the process restarts or connection losses.
 
 ### NODES_TIME_DIFFERENCE
 

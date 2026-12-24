@@ -1045,7 +1045,12 @@ namespace NActors {
                     alignas(std::max_align_t) char credsBuffer[RdmaReadCredArenaSize];
                     google::protobuf::Arena arena(credsBuffer, sizeof(credsBuffer));
                     auto* creds = google::protobuf::Arena::CreateMessage<NActorsInterconnect::TRdmaCreds>(&arena);
-                    Y_ABORT_UNLESS(creds->ParseFromArray(ptr, credsSerializedSize));
+                    if (!creds->ParseFromArray(ptr, credsSerializedSize)) {
+                        YDB_LOG_CRIT("XDC command format error, malformed RDMA credentials",
+                            {"logPrefix", LogPrefix},
+                            {"marker", "ICRDMA"});
+                        throw TExDestroySession{TDisconnectReason::FormatError()};
+                    }
                     ptr += credsSerializedSize;
 
                     if (cmd == EXdcCommand::RDMA_READ && Params.ChecksumRdmaEvent) {

@@ -1,13 +1,28 @@
 # -*- coding: utf-8 -*-
+import json
+import os
+import signal
+import subprocess
+import threading
+import time
+from contextlib import suppress
+
 import pytest
+import yatest.common
 
 from ydb.tests.stress.oltp_workload.workload import WorkloadRunner
+from ydb.tests.stress.oltp_workload.workload.type.secondary_index import WorkloadConfig, WorkloadSecondaryIndex
+from ydb.tests.stress.oltp_workload.workload.type.secondary_index_schema import FIXED_SCHEMAS
 from ydb.tests.stress.common.instrumented_client import InstrumentedYdbClient
 from ydb.tests.library.stress.fixtures import StressFixture
 from ydb.tests.library.harness.util import LogLevels
 
 
 class TestYdbWorkload(StressFixture):
+    @pytest.fixture
+    def idx_test_path(self):
+        return yatest.common.binary_path("ydb/tests/tools/idx_test/idx_test")
+
     @staticmethod
     def _feature_flags():
         return {
@@ -48,12 +63,123 @@ class TestYdbWorkload(StressFixture):
             },
         )
 
-    def test(self, setup_common):
+    def test(self, setup_common, idx_test_path):
         client = InstrumentedYdbClient(self.endpoint, self.database, True)
         client.wait_connection()
         try:
-            with WorkloadRunner(client, 'oltp_workload', 120) as runner:
+            config = WorkloadConfig(idx_test_path=idx_test_path)
+            with WorkloadRunner(client, 'oltp_workload', 120, secondary_index_config=config) as runner:
                 runner.run(disabled_workloads={"tli"})
+        finally:
+            client.close()
+
+    def test_secondary_indexes(self, setup_common, idx_test_path):
+        client = InstrumentedYdbClient(self.endpoint, self.database, True)
+        client.wait_connection()
+        try:
+            config = WorkloadConfig(transactions_per_table=16, idx_test_path=idx_test_path)
+            with WorkloadRunner(client, "idx_integration", 0) as runner:
+                workload = WorkloadSecondaryIndex(client, runner.name, threading.Event(), config, seed=42)
+                # Exercise both CLI variants regardless of the random schema distribution.
+                for name, probability in (("test_online", 1.0), ("test_offline", 0.0)):
+                    config.online_probability = probability
+                    path = workload.run_for_table(name, idx_test_path)
+                    assert client.describe(path) is None
+                stats = workload.stats
+                assert stats["tables"] == 2
+                assert stats["committed"] + stats["key_conflicts"] == stats["attempts"] == 32
+                assert stats["committed"] > 0
+                assert stats["online_tables"] == 1
+                assert stats["built_indexes"] + stats["rejected_unique_builds"] == 2
+
+                # Exercise every fixed DDL with the real CLI even in short runs.
+                for schema in FIXED_SCHEMAS:
+                    name = f"fixed_{schema}"
+                    path = workload.run_for_table(name, idx_test_path, schema)
+                    assert client.describe(path) is None
+                assert workload.schema_runs == {"random": 2, **dict.fromkeys(FIXED_SCHEMAS, 1)}
+                assert stats["tables"] == 2 + len(FIXED_SCHEMAS)
+
+            # A launch failure in a table thread must reach the workload owner.
+            missing = WorkloadConfig(tables_inflight=1, idx_test_path=idx_test_path + ".missing")
+            with pytest.raises(FileNotFoundError):
+                with WorkloadRunner(client, "idx_failure", 30, secondary_index_config=missing) as runner:
+                    runner.run(enabled_workloads={"secondary_index"})
+        finally:
+            client.close()
+
+    def test_idx_test_checks_cover_after_stop(self, setup_common, idx_test_path, tmp_path):
+        client = InstrumentedYdbClient(self.endpoint, self.database, True)
+        try:
+            client.wait_connection()
+            with WorkloadRunner(client, "idx_stopped", 0) as runner:
+                path = f"{runner.tables_prefix}/t"
+                client.query(f"""
+                    CREATE TABLE `{path}` (
+                        k Int32 NOT NULL, v Int32, payload Int32,
+                        PRIMARY KEY (k),
+                        INDEX by_v GLOBAL SYNC ON (v) COVER (payload)
+                    );
+                """, is_ddl=True)
+                client.query(f"UPSERT INTO `{path}` (k, v, payload) VALUES (1, 2, 3);", is_ddl=False)
+
+                # Stop before the first transaction so the checker must read the pre-existing row.
+                stop_file = tmp_path / "stop"
+                stop_file.touch()
+                report = tmp_path / "report.json"
+                result = subprocess.run([
+                    idx_test_path, "-e", self.endpoint, "-d", self.database, "-p", runner.name, "-t", "t",
+                    "--infly", "1", "--stop-file", str(stop_file), "--json", str(report), "stress",
+                ], capture_output=True, text=True, timeout=60)
+                assert result.returncode == 0, result.stderr
+                counters = json.loads(report.read_text())
+                assert counters["stopped_early"] == 1
+                assert counters["attempts"] == counters["committed"] == counters["key_conflicts"] == 0
+                assert counters["aborted_attempts"] == counters["unknown_commit_attempts"] == 0
+                assert counters["dml"] == counters["successful_dml"] == 0
+                # The JSON is written before the checker, so it cannot prove the index was read.
+                _, index_read, progress = result.stderr.partition(f"Reading {path}/by_v/indexImplTable...")
+                assert index_read and "Done." in progress, result.stderr
+        finally:
+            client.close()
+
+    def test_bundled_idx_test_sigterm(self, setup_common, tmp_path):
+        prefix = "idx_bundled"
+        # A long batch cannot finish before SIGTERM reaches the parent. The
+        # child must stop issuing work and return a checked partial report.
+        command = [
+            yatest.common.binary_path("ydb/tests/stress/oltp_workload/oltp_workload"),
+            "--endpoint", self.endpoint, "--database", self.database, "--path", prefix,
+            "--only-secondary-index", "--idx-tables", "1", "--idx-transactions", "1000000", "--seed", "42",
+        ]
+        log = tmp_path / "workload.log"
+        with log.open("wb") as output:
+            process = subprocess.Popen(
+                command, cwd=tmp_path, env=dict(os.environ, LOG_LEVEL="INFO"),
+                stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 60
+                while "Started idx_test pid=" not in log.read_text(errors="replace"):
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        pytest.fail(f"Bundled idx_test did not start: {log.read_text(errors='replace')}")
+                    time.sleep(0.05)
+                # Signal only the parent. It must finish the checker and reap its child.
+                process.terminate()
+                assert process.wait(timeout=100) == 0, log.read_text(errors="replace")
+                with pytest.raises(ProcessLookupError):
+                    os.killpg(process.pid, 0)
+            finally:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+        output = log.read_text(errors="replace")
+        assert "'tables': 1" in output and "'stopped_early': 1" in output, output
+        assert not list(tmp_path.glob("secondary_index_*"))
+        client = InstrumentedYdbClient(self.endpoint, self.database, True)
+        try:
+            client.wait_connection()
+            assert client.describe(f"{self.database}/{prefix}") is None
         finally:
             client.close()
 

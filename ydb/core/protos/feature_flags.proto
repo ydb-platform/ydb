@@ -266,9 +266,9 @@ message TFeatureFlags {
     optional bool EnableBlobIdInSectorChecksum = 236 [default = false];
     optional bool TransferInternalDataDecompression = 237 [default = false];
     optional bool EnableJsonIndex = 238 [default = true];
-    optional bool EnableSQSMigrationTopicCreation = 239 [default = false];
-    optional bool EnableSQSMigrationCompatibility = 240 [default = false];
-    optional bool EnableSQSMigrationFinished = 241 [default = false];
+    reserved 239; // EnableSQSMigrationTopicCreation
+    reserved 240; // EnableSQSMigrationCompatibility
+    reserved 241; // EnableSQSMigrationFinished
     optional bool EnablePDiskSpaceColorOverride = 242 [default = false];
     optional bool EnableSkipConflictCheckForTopicsInTransaction = 243 [default = false];
     // Split protocol control.
@@ -373,7 +373,7 @@ message TFeatureFlags {
     // Offloads TEvDataShard::TEvPeriodicTableStats parsing to a dedicated aux actor to reduce
     // SchemeShard's single-threaded load.
     optional bool EnablePeriodicTableStatsParseOffload = 317 [default = false];
-    optional bool EnableTruncateColumnTable = 318 [default = false];
+    optional bool EnableTruncateColumnTable = 318 [default = true];
     optional bool EnableSuperLemmer = 319 [default = true];
     optional bool EnableImportInParquet = 320 [default = false];
     optional bool EnableS3Scheduling = 321 [default = false];
@@ -581,6 +581,11 @@ message TFeatureFlags {
     // Enable only after all KQP nodes understand TEvStartKqpTasksRequest.StagePrograms.
     // TODO(KIKIMR-27292): when all older readers get updated, remove the flag.
     optional bool EnableKqpStageProgramSharing = 444 [default = false];
+
+    // Enable only after the destination meets the EnableCdcHandoff rollout requirements.
+    optional bool EnableCdcReplication = 445 [default = false];
+    optional bool EnableFederationDiscoveryReturnEmptySelfLocation = 446 [default = false];
+
     // Enable only after all DataShards support retryable volatile commits.
-    optional bool EnableCommitRetry = 445 [default = false];
+    optional bool EnableCommitRetry = 447 [default = false];
 }

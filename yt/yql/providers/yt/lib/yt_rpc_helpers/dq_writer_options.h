@@ -1,13 +1,20 @@
 #pragma once
 
+#include <library/cpp/yson/node/node.h>
+
+#include <util/datetime/base.h>
+
+#include <util/generic/maybe.h>
 #include <util/generic/strbuf.h>
-#include <util/generic/string.h>
 
 namespace NYql::NDqs {
 
-    // Query-local transport selection. Launch/socket configuration is deliberately
-    // not part of this document and is never changed by parsing query options.
-    TString SerializeDqWriterOptions(bool useRpcWriter);
-    bool ParseDqWriterOptions(TStringBuf serialized);
+    // Launch and socket settings are not part of the query-local options.
+    NYT::TNode MakeDqWriterOptions(bool useRpcWriter, TMaybe<TDuration> writerTimeout = Nothing());
+    NYT::TNode ParseDqWriterOptions(TStringBuf serialized);
+
+    namespace NDetail {
+        NYT::TNode GetFullResultWriterOptions(const NYT::TNode& params);
+    } // namespace NDetail
 
 } // namespace NYql::NDqs

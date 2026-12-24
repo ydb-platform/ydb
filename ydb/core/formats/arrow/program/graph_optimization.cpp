@@ -630,8 +630,12 @@ std::optional<TResourceAddress> TGraph::GetOriginalAddress(TGraphNode* condNode)
         auto constProc = nodePath->GetProcessorAs<TConstProcessor>();
         if (constProc->GetScalarConstant()->type->id() == arrow::utf8()->id() ||
             constProc->GetScalarConstant()->type->id() == arrow::binary()->id()) {
+            const auto path = constProc->GetScalarConstant()->ToString();
+            if (!NAccessor::NSubColumns::IsValidSubcolumnPath(path)) {
+                return std::nullopt;
+            }
             return TResourceAddress(nodeData->GetProcessor()->GetOutput()[0].GetColumnId(),
-                NAccessor::NSubColumns::TCanonicalSubColumnName::Parse(constProc->GetScalarConstant()->ToString()));
+                NAccessor::NSubColumns::TCanonicalSubColumnName::Parse(path));
         } else {
             return std::nullopt;
         }

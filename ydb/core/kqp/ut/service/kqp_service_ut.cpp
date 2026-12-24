@@ -53,8 +53,8 @@ namespace {
         runtime.SetObserverFunc(grab);
 
         auto shutdownState = new TKqpShutdownState();
-        runtime.Send(new IEventHandle(NKqp::MakeKqpNodeServiceID(nodeId), {},
-                     new TEvKqp::TEvInitiateShutdownRequest(shutdownState)), nodeIndexToShutdown);
+        runtime.Send(IEventHandle::Create(NKqp::MakeKqpNodeServiceID(nodeId), {},
+                     NActors::NewEvent<TEvKqp::TEvInitiateShutdownRequest>(shutdownState)), nodeIndexToShutdown);
 
         auto future = kikimr.RunInThreadPool([&queryClient, &query](){
             return queryClient.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
@@ -129,9 +129,9 @@ Y_UNIT_TEST_SUITE(KqpService) {
         runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == NWorkloadManager::TEvContinueRequest::EventType && ++continueRequests == 1) {
                 const auto* msg = ev->Get<NWorkloadManager::TEvContinueRequest>();
-                auto copy = std::make_unique<NWorkloadManager::TEvContinueRequest>(
-                    msg->QueryId, msg->Status, msg->PoolId, msg->PoolConfig, msg->Issues);
-                runtime.Send(new IEventHandle(ev->Recipient, ev->Sender, copy.release(), ev->Flags, ev->Cookie));
+                runtime.Send(IEventHandle::Create(ev->Recipient, ev->Sender,
+                    NActors::NewEvent<NWorkloadManager::TEvContinueRequest>(
+                        msg->QueryId, msg->Status, msg->PoolId, msg->PoolConfig, msg->Issues), ev->Flags, ev->Cookie));
             }
             return TTestActorRuntime::EEventAction::PROCESS;
         });
@@ -490,7 +490,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
         // no RequestCtx (so the session uses the remote CancelationActor cancel path) and a
         // CancelationActor pointing at the already-dead gRPC request actor.
         auto edge = runtime->AllocateEdgeActor();
-        auto ev = std::make_unique<TEvKqp::TEvQueryRequest>();
+        auto ev = NActors::MakeEventUnique<TEvKqp::TEvQueryRequest>();
         ActorIdToProto(edge, ev->Record.MutableRequestActorId());
         ActorIdToProto(deadRpcActor, ev->Record.MutableCancelationActor());
         auto& req = *ev->Record.MutableRequest();
@@ -501,7 +501,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
         auto* txControl = req.MutableTxControl();
         txControl->mutable_begin_tx()->mutable_serializable_read_write();
         txControl->set_commit_tx(true);
-        runtime->Send(new IEventHandle(MakeKqpProxyID(runtime->GetNodeId(0)), edge, ev.release()));
+        runtime->Send(IEventHandle::Create(MakeKqpProxyID(runtime->GetNodeId(0)), edge, ev.release()));
 
         // Wait until the compute actors are up AND the session has issued its cancel
         // subscription (which we are holding).
@@ -1058,8 +1058,8 @@ struct TDictCase {
             if (ev->GetTypeRewrite() == TEvKqpNode::TEvStartKqpTasksRequest::EventType) {
                 if (nodeShuttingDownReceived && ev->Recipient.NodeId() != shuttingDownNodeId) {
                     retryStarted = true;
-                    auto disconnectEv = new TEvInterconnect::TEvNodeDisconnected(shuttingDownNodeId);
-                    runtime.Send(new IEventHandle(executerActorId, TActorId(), disconnectEv), 0, true);
+                    auto disconnectEv = NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(shuttingDownNodeId);
+                    runtime.Send(IEventHandle::Create(executerActorId, TActorId(), disconnectEv), 0, true);
                 }
             }
 
@@ -1069,8 +1069,8 @@ struct TDictCase {
         runtime.SetObserverFunc(observer);
 
         auto shutdownState = new TKqpShutdownState();
-        runtime.Send(new IEventHandle(NKqp::MakeKqpNodeServiceID(shuttingDownNodeId), {},
-                     new TEvKqp::TEvInitiateShutdownRequest(shutdownState)), nodeToShutdown);
+        runtime.Send(IEventHandle::Create(NKqp::MakeKqpNodeServiceID(shuttingDownNodeId), {},
+                     NActors::NewEvent<TEvKqp::TEvInitiateShutdownRequest>(shutdownState)), nodeToShutdown);
 
         auto result = kikimr.RunCall([&queryClient]() {
             return queryClient.ExecuteQuery(R"(

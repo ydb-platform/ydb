@@ -43,8 +43,8 @@ struct TTestBootstrap {
     {
         auto sender = Runtime.AllocateEdgeActor();
         auto req = NHttp::THttpOutgoingRequest::CreateRequestGet("124");
-        auto request = std::make_unique<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(req, allowConnectionReuse);
-        Runtime.Send(new IEventHandle(HttpSenderActorId, sender, request.release()));
+        Runtime.Send(IEventHandle::Create(HttpSenderActorId, sender,
+            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(req, allowConnectionReuse)));
     }
 
     template<typename T>
@@ -60,10 +60,10 @@ struct TTestBootstrap {
         UNIT_ASSERT(event);
         UNIT_ASSERT_VALUES_EQUAL(event->AllowConnectionReuse, allowConnectionReuse);
 
-        Runtime.Send(new IEventHandle(
+        Runtime.Send(IEventHandle::Create(
             HttpSenderActorId,
             HttpProxyActorId,
-            new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(event->Request, response.release())));
+            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(event->Request, NHttp::THttpIncomingResponsePtr(response.release()))));
     }
 
     void RaiseHttpProxySuccessResponse() {

@@ -12,11 +12,12 @@ from ydb.tests.stress.olap_workload.workload.type.encodings import WorkloadEncod
 
 
 class WorkloadRunner:
-    def __init__(self, client, path, duration, allow_nullables_in_pk):
+    def __init__(self, client, path, duration, allow_nullables_in_pk, enable_create_drop=False):
         self.client = client
         self.name = path
         self.tables_prefix = "/".join([self.client.database, self.name])
         self.duration = duration
+        self.enable_create_drop = enable_create_drop
         self.allow_nullables_in_pk = allow_nullables_in_pk
         ydb.interceptor.monkey_patch_event_handler()
 
@@ -35,10 +36,11 @@ class WorkloadRunner:
     def run(self):
         stop = threading.Event()
         workloads = [
-            WorkloadTablesCreateDrop(self.client, self.name, stop, self.allow_nullables_in_pk),
             WorkloadInsertDelete(self.client, self.name, stop),
             WorkloadTransactions(self.client, self.name, stop),
             WorkloadRenameTables(self.client, self.name, stop, 10),
             WorkloadEncodings(self.client, self.name, stop),
+            *([WorkloadTablesCreateDrop(self.client, self.name, stop, self.allow_nullables_in_pk)]
+              if self.enable_create_drop else []),
         ]
         run_thread_workloads(workloads, stop, self.duration)

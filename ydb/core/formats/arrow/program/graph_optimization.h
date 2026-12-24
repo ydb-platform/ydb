@@ -159,6 +159,8 @@ private:
         return it->second;
     }
     std::optional<TResourceAddress> GetOriginalAddress(TGraphNode* condNode) const;
+    bool IsNonNullableIndexPredicate(const TGraphNode* node) const;
+    bool CanUseIndexDenyAsFalse(const TGraphNode* node) const;
     TConclusion<bool> OptimizeForFetchSubColumns(TGraphNode* condNode);
     TConclusion<bool> OptimizeConditionsForHeadersCheck(TGraphNode* condNode);
 

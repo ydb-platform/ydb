@@ -55,6 +55,9 @@ public:
     }
 
     virtual bool IsBoolInResult() const = 0;
+    virtual bool IsResultNonNullableForNonNullableInputs() const {
+        return false;
+    }
     std::optional<TIndexCheckOperation> GetIndexCheckerOperation() const {
         return DoGetIndexCheckerOperation();
     }
@@ -243,6 +246,10 @@ public:
 
     virtual bool IsBoolInResult() const override {
         return !IsSimpleFunction;
+    }
+
+    bool IsResultNonNullableForNonNullableInputs() const override {
+        return true;
     }
 };
 

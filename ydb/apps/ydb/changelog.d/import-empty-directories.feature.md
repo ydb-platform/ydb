@@ -1,1 +1,1 @@
-`ydb import s3` and `ydb import nfs` now restore empty directories and directory attributes. This also works with `ydb import s3 --item` for unencrypted backups. Existing directories keep their owner, permissions, and attributes.
+`ydb import s3` and `ydb import nfs` now restore empty directories and directory attributes when directory import is enabled on the server. Existing directories keep their owner, permissions, and attributes. On Windows, use `--source-prefix` and `--include` for recursive S3 imports from backups with a schema mapping.

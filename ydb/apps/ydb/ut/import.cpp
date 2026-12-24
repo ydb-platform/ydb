@@ -602,6 +602,27 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         UNIT_ASSERT_STRING_CONTAINS(error, "Unsupported backup object type in archive/empty/metadata.json");
     }
 
+    Y_UNIT_TEST_F(StandaloneDirectoryNamedSchemaMapping, TImportFixture) {
+        const TString prefix = "/" + TEST_BUCKET + "/backup/";
+        PutS3Object(prefix + "SchemaMapping/mapping.json", R"({"exportedObjects":{"orders":{"exportPrefix":"orders"}}})");
+        const TString directory = R"({"object_type":"directory"})";
+        PutS3Object(prefix + "metadata.json", directory);
+        PutS3Object(prefix + "SchemaMapping/metadata.json", directory);
+        PutS3Object(prefix + "SchemaMapping/root/metadata.json", directory);
+        const auto endpoint = GetS3Endpoint();
+        Service<TImportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(endpoint)
+            .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
+            .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+            .ExpectDisableVirtualAddressing(true)
+            .ExpectItem("backup", "/test_database/restored")
+            .ExpectItem("backup/SchemaMapping", "/test_database/restored/SchemaMapping")
+            .ExpectItem("backup/SchemaMapping/root", "/test_database/restored/SchemaMapping/root");
+        RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "import", "s3",
+            "--bucket", TEST_BUCKET, "--s3-endpoint", endpoint, "--scheme", "http",
+            "--access-key", "test-key", "--secret-key", "test-access-key", "--use-virtual-addressing", "false",
+            "--item", "src=backup,dst=/test_database/restored"});
+    }
+
     Y_UNIT_TEST_F(StandaloneObjectReplacesMappedDirectory, TImportFixture) {
         const TString prefix = "/" + TEST_BUCKET + "/backup/";
         PutS3Object(prefix + "SchemaMapping/mapping.json", R"({"exportedObjects":{"":{"exportPrefix":"SchemaMapping/root"}}})");

@@ -47,7 +47,7 @@ TCommandImportBase::TCommandImportBase(const TString& name, const TString& descr
 {
     TItem::DefineFields({
         {"Source", {{"source", "src", "s"}, "Source path", true}},
-        {"Destination", {{"destination", "dst", "d"}, "Database path to a table to import to", true}},
+        {"Destination", {{"destination", "dst", "d"}, "Destination database path for the imported object", true}},
     });
 }
 
@@ -231,6 +231,8 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromFsSettings& 
 template <>
 void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& settings) const {
 #if defined(_win32_)
+    Cerr << "On Windows, --item imports only the specified object. To include a directory's contents "
+        << "from a backup with a schema mapping, use --source-prefix and --include." << Endl;
     ApplyItems(settings);
 #else
     InitAwsAPI();
@@ -334,6 +336,20 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 }
                 return false;
             };
+            // The mapping file can outlive the export. An ordinary directory
+            // named SchemaMapping owns its children, including a literal root.
+            for (auto it = mappedRoots.begin(); it != mappedRoots.end();) {
+                const TString folder(TStringBuf(it->second).RBefore('/'));
+                auto* marker = objects.FindPtr(folder);
+                if (marker && marker->Metadata
+                    && (!IsExcluded(folder.c_str(), ExclusionPatterns) || hasSelectedChildren(folder))
+                    && readMetadata(folder, *marker) == EMetadata::Directory) {
+                    it = mappedRoots.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+
             // Resolve mapped directory roots before walking their children.
             // A backup header (and possibly a stale scheme.pb) occupies the
             // logical prefix, while its directory object lives at SchemaMapping/root.
@@ -458,7 +474,7 @@ TCommandImportFromS3::TCommandImportFromS3()
 {
     TItemS3::DefineFields({
         {"Source", {{"source", "src", "s"}, "S3 object key prefix", true}},
-        {"Destination", {{"destination", "dst", "d"}, "Database path to a table to import to", true}},
+        {"Destination", {{"destination", "dst", "d"}, "Destination database path for the imported object", true}},
     });
 }
 
@@ -648,8 +664,8 @@ TCommandImportFromNfs::TCommandImportFromNfs()
     CompletionDescription = "Create import from a shared NFS directory";
 
     TItemNfs::DefineFields({
-        {"Source", {{"source", "src", "s"}, "Path to the exported object in file system (relative to fs-path)", true}},
-        {"Destination", {{"destination", "dst", "d"}, "Database path to a table to import to", true}},
+        {"Source", {{"source", "src", "s"}, "Single object path relative to --fs-path. Use --include to import a directory recursively", true}},
+        {"Destination", {{"destination", "dst", "d"}, "Destination database path for the imported object", true}},
     });
 }
 

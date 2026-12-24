@@ -37,7 +37,11 @@
 {% include [import-alternative-syntax.md](./import-alternative-syntax.md) %}
 
 - В параметре `source`, `src` или `s` укажите префикс ключа в S3 с загружаемой директорией или таблицей.
-- В параметре `destination`, `dst` или `d` укажите целевой путь в базе данных. Если вы загружаете директорию `app` в существующую директорию `/Root/shop`, таблица `app/orders` получит путь `/Root/shop/orders`. Для этого путь `/Root/shop/orders` должен быть свободен.
+- В параметре `destination`, `dst` или `d` укажите целевой путь в базе данных.
+
+В Linux и macOS команда `import s3 --item src=app,dst=/Root/shop` с параметрами подключения к S3 загружает содержимое префикса `app` в директорию `/Root/shop`. Таблица `app/orders` получит путь `/Root/shop/orders`. Для этого путь `/Root/shop/orders` должен быть свободен.
+
+В Windows параметр `--item` выбирает только указанный объект. Если указать директорию, её содержимое загружено не будет. Чтобы восстановить директорию вместе с содержимым из выгрузки с картой объектов, укажите `--source-prefix` с префиксом выгрузки и `--include` с путём к директории в исходной базе данных.
 
 {% include [import-alternative-syntax-warning.md](./import-alternative-syntax-warning.md) %}
 

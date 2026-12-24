@@ -39,7 +39,11 @@ The S3 import command requires specifying [S3 connection parameters](../auth-s3.
 {% include [import-alternative-syntax.md](./import-alternative-syntax.md) %}
 
 - Use `source`, `src`, or `s` to specify the S3 key prefix of the directory or table to import.
-- Use `destination`, `dst`, or `d` to specify the destination path in the database. For example, if you import the `app` directory into an existing directory named `/Root/shop`, the command creates the `app/orders` table at `/Root/shop/orders`. This table path must be available.
+- Use `destination`, `dst`, or `d` to specify the destination path in the database.
+
+On Linux and macOS, adding `--item src=app,dst=/Root/shop` to the `import s3` command imports the contents of the `app` prefix into `/Root/shop`. The table `app/orders` is created at `/Root/shop/orders`. This table path must be available.
+
+On Windows, `--item` selects only the specified object. Selecting a directory imports the directory alone. To restore a directory and its contents from a backup with a schema mapping, use `--source-prefix` with the backup prefix and `--include` with the directory path in the source database.
 
 {% include [import-alternative-syntax-warning.md](./import-alternative-syntax-warning.md) %}
 

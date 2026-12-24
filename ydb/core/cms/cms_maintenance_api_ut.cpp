@@ -4,10 +4,13 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <ydb/core/base/hive.h>
+#include <ydb/core/base/tabletid.h>
+#include <ydb/core/testlib/actors/block_events.h>
 
 #include <util/generic/algorithm.h>
 #include <util/random/fast.h>
 
+#include <initializer_list>
 #include <set>
 
 namespace NKikimr::NCmsTest {
@@ -25,6 +28,41 @@ Ydb::Maintenance::AvailabilityMode ToAvailabilityMode(EAvailabilityCase mode) {
         case EAvailabilityCase::Force:
             return Ydb::Maintenance::AVAILABILITY_MODE_FORCE;
     }
+}
+
+auto MakeEvictionTaskRequest(const TString& taskUid, std::initializer_list<ActionGroup> groups,
+        bool dryRun = false, ui32 maxInflightActions = 0)
+{
+    auto ev = std::make_unique<NCms::TEvCms::TEvCreateMaintenanceTaskRequest>();
+    ev->Record.SetUserSID("test-user");
+    auto* req = ev->Record.MutableRequest();
+    auto* options = req->mutable_task_options();
+    options->set_task_uid(taskUid);
+    options->set_availability_mode(AVAILABILITY_MODE_STRONG);
+    options->set_evict_vdisks(true);
+    options->set_dry_run(dryRun);
+    options->set_max_inflight_actions(maxInflightActions);
+    for (const auto& group : groups) {
+        *req->add_action_groups() = group;
+    }
+    return ev;
+}
+
+MaintenanceTaskResult CreateEvictionTask(TCmsTestEnv& env, const TString& taskUid,
+        std::initializer_list<ActionGroup> groups, Ydb::StatusIds::StatusCode expected = Ydb::StatusIds::SUCCESS,
+        bool dryRun = false, ui32 maxInflightActions = 0)
+{
+    env.SendToCms(MakeEvictionTaskRequest(taskUid, groups, dryRun, maxInflightActions).release());
+    auto reply = env.GrabEdgeEvent<NCms::TEvCms::TEvMaintenanceTaskResponse>();
+    UNIT_ASSERT_VALUES_EQUAL_C(reply->Record.GetStatus(), expected, reply->Record.ShortDebugString());
+    return reply->Record.GetResult();
+}
+
+void FinishVDiskEviction(TCmsTestEnv& env, const TTestEnvOpts& opts, ui32 nodeId) {
+    auto& node = TFakeNodeWhiteboardService::Info[nodeId];
+    node.VDisksMoved = true;
+    node.VDiskStateInfo.clear();
+    env.RegenerateBSConfig(TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig(), opts);
 }
 
 void RunRollingRestartSimulation(ui32 totalNodes, ui32 cap, EAvailabilityCase availabilityCase) {
@@ -118,6 +156,218 @@ void RunRollingRestartSimulation(ui32 totalNodes, ui32 cap, EAvailabilityCase av
 } // namespace
 
 Y_UNIT_TEST_SUITE(TMaintenanceApiTest) {
+    Y_UNIT_TEST(EvictVDisksAdvertisedByCms) {
+        TCmsTestEnv env(8);
+        bool supported = false;
+        auto observer = env.AddObserver<>([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvTabletPipe::EvClientConnected) {
+                const auto* msg = ev->Get<TEvTabletPipe::TEvClientConnected>();
+                if (msg->TabletId == MakeCmsID() && msg->Status == NKikimrProto::OK) {
+                    NKikimrCms::TVersionInfo version;
+                    supported = version.ParseFromString(msg->VersionInfo) && version.GetSupportMaintenanceEvictVDisks();
+                }
+            }
+        });
+        env.CheckMaintenanceTaskCreate("task", Ydb::StatusIds::SUCCESS,
+            MakeActionGroup(MakeLockAction(env.GetNodeId(0), TDuration::Minutes(10))));
+        UNIT_ASSERT(supported);
+    }
+
+    Y_UNIT_TEST(EvictVDisksBeforeLock) {
+        auto opts = TTestEnvOpts(8).WithSentinel();
+        TCmsTestEnv env(opts);
+        const auto nodeId = env.GetNodeId(0);
+        const auto group = MakeActionGroup(MakeLockAction(nodeId, TDuration::Minutes(10)));
+
+        auto checkPending = [&](const MaintenanceTaskResult& result) {
+            UNIT_ASSERT_VALUES_EQUAL(result.action_group_states_size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(result.action_group_states(0).action_states_size(), 1);
+            const auto& pending = result.action_group_states(0).action_states(0);
+            UNIT_ASSERT_VALUES_EQUAL(pending.status(), ActionState::ACTION_STATUS_PENDING);
+            UNIT_ASSERT_VALUES_EQUAL(pending.action().lock_action().scope().node_id(), nodeId);
+            UNIT_ASSERT_VALUES_EQUAL(pending.action().lock_action().duration().seconds(), 600);
+            UNIT_ASSERT_STRING_CONTAINS(pending.details(), "VDisks eviction");
+            UNIT_ASSERT(result.has_retry_after());
+            UNIT_ASSERT(result.retry_after().seconds() > static_cast<i64>(env.GetCurrentTime().Seconds()));
+        };
+        checkPending(CreateEvictionTask(env, "dry-run", {group}, Ydb::StatusIds::SUCCESS, true));
+        env.CheckMaintenanceTaskGet("dry-run", Ydb::StatusIds::BAD_REQUEST);
+
+        checkPending(CreateEvictionTask(env, "evict", {group}, Ydb::StatusIds::SUCCESS, false, 1));
+        env.CheckBSCUpdateRequests({nodeId}, NKikimrBlobStorage::FAULTY);
+        auto requests = env.CheckListRequests("test-user", 1);
+        env.CheckApproveRequest("test-user", requests.GetRequests(0).GetRequestId(), false, NKikimrCms::TStatus::WRONG_REQUEST);
+        env.RestartCms();
+        checkPending(env.CheckMaintenanceTaskRefresh("evict", Ydb::StatusIds::SUCCESS));
+        auto task = env.CheckMaintenanceTaskGet("evict", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(task.task_options().evict_vdisks());
+        UNIT_ASSERT_VALUES_EQUAL(task.action_group_states_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(task.action_group_states(0).action_states(0).status(), ActionState::ACTION_STATUS_PENDING);
+        CreateEvictionTask(env, "duplicate", {group}, Ydb::StatusIds::BAD_REQUEST);
+        auto alias = MakeLockAction(nodeId, TDuration::Minutes(10));
+        alias.mutable_lock_action()->mutable_scope()->set_host("00" + ToString(nodeId));
+        CreateEvictionTask(env, "alias", {MakeActionGroup(alias)}, Ydb::StatusIds::BAD_REQUEST);
+
+        FinishVDiskEviction(env, opts, nodeId);
+
+        auto refreshed = env.CheckMaintenanceTaskRefresh("evict", Ydb::StatusIds::SUCCESS);
+        const auto& granted = refreshed.action_group_states(0).action_states(0);
+        UNIT_ASSERT_VALUES_EQUAL(granted.status(), ActionState::ACTION_STATUS_PERFORMED);
+        UNIT_ASSERT(!refreshed.has_retry_after());
+        UNIT_ASSERT(env.CheckMaintenanceTaskGet("evict", Ydb::StatusIds::SUCCESS).task_options().evict_vdisks());
+        env.AdvanceCurrentTime(TDuration::Seconds(5));
+        auto again = env.CheckMaintenanceTaskRefresh("evict", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(!again.has_retry_after());
+        UNIT_ASSERT(again.last_refresh_time().seconds() > refreshed.last_refresh_time().seconds());
+        UNIT_ASSERT_VALUES_EQUAL(again.action_group_states(0).action_states(0).action_uid().action_id(),
+            granted.action_uid().action_id());
+        env.RestartCms();
+        auto persisted = env.CheckMaintenanceTaskGet("evict", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(persisted.last_refresh_time().seconds(), again.last_refresh_time().seconds());
+        UNIT_ASSERT_VALUES_EQUAL(persisted.last_refresh_time().nanos(), again.last_refresh_time().nanos());
+        UNIT_ASSERT_VALUES_EQUAL(persisted.action_group_states_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(persisted.action_group_states(0).action_states(0).status(), ActionState::ACTION_STATUS_PERFORMED);
+
+        auto other = env.CheckMaintenanceTaskCreate("other", Ydb::StatusIds::SUCCESS, AVAILABILITY_MODE_FORCE,
+            MakeActionGroup(MakeLockAction(env.GetNodeId(1), TDuration::Minutes(10))));
+        const auto& otherUid = other.action_group_states(0).action_states(0).action_uid();
+        auto mismatched = otherUid;
+        mismatched.set_task_uid("evict");
+        env.CheckCompleteAction(mismatched, Ydb::StatusIds::BAD_REQUEST);
+        env.CheckCompleteAction(otherUid, Ydb::StatusIds::SUCCESS);
+        env.CheckCompleteAction(granted.action_uid(), Ydb::StatusIds::SUCCESS);
+
+        auto immediate = CreateEvictionTask(env, "immediate", {group});
+        UNIT_ASSERT_VALUES_EQUAL(immediate.action_group_states(0).action_states(0).status(), ActionState::ACTION_STATUS_PERFORMED);
+        env.CheckMaintenanceTaskDrop("immediate", Ydb::StatusIds::SUCCESS);
+        CreateEvictionTask(env, "after-drop", {group});
+    }
+
+    Y_UNIT_TEST(EvictVDisksCancelPendingHostLock) {
+        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
+        auto lock = MakeLockAction(env.GetNodeId(0), TDuration::Minutes(10));
+        lock.mutable_lock_action()->mutable_scope()->set_host("::1");
+        auto group = MakeActionGroup(lock);
+        auto created = CreateEvictionTask(env, "evict", {group});
+        UNIT_ASSERT_VALUES_EQUAL(created.action_group_states(0).action_states(0).status(), ActionState::ACTION_STATUS_PENDING);
+        const auto node = MakeActionGroup(MakeLockAction(env.GetNodeId(1), TDuration::Minutes(10)));
+        CreateEvictionTask(env, "overlap", {node}, Ydb::StatusIds::BAD_REQUEST);
+        env.CheckMaintenanceTaskDrop("evict", Ydb::StatusIds::SUCCESS);
+        CreateEvictionTask(env, "overlap", {node});
+        CreateEvictionTask(env, "retry", {group}, Ydb::StatusIds::BAD_REQUEST);
+        env.CheckMaintenanceTaskDrop("overlap", Ydb::StatusIds::SUCCESS);
+        CreateEvictionTask(env, "retry", {group});
+    }
+
+    Y_UNIT_TEST(EvictVDisksConcurrentRefresh) {
+        auto opts = TTestEnvOpts(8).WithSentinel();
+        TCmsTestEnv env(opts);
+        const auto nodeId = env.GetNodeId(0);
+        CreateEvictionTask(env, "evict", {MakeActionGroup(MakeLockAction(nodeId, TDuration::Minutes(10)))});
+
+        NActors::TBlockEvents<NCms::TEvCms::TEvPermissionResponse> delayed(env);
+        auto first = std::make_unique<NCms::TEvCms::TEvRefreshMaintenanceTaskRequest>();
+        first->Record.MutableRequest()->set_task_uid("evict");
+        env.SendToCms(first.release());
+        env.WaitFor("pending eviction response", [&] { return !delayed.empty(); }, TDuration::Seconds(30));
+        delayed.Stop();
+        env.AdvanceCurrentTime(TDuration::Seconds(5));
+
+        FinishVDiskEviction(env, opts, nodeId);
+        auto second = env.CheckMaintenanceTaskRefresh("evict", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(second.action_group_states(0).action_states(0).status(), ActionState::ACTION_STATUS_PERFORMED);
+        UNIT_ASSERT(!second.has_retry_after());
+
+        delayed.Unblock();
+        auto reply = env.GrabEdgeEvent<NCms::TEvCms::TEvMaintenanceTaskResponse>();
+        UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        const auto& pending = reply->Record.GetResult();
+        UNIT_ASSERT_VALUES_EQUAL(pending.action_group_states_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(pending.action_group_states(0).action_states(0).status(), ActionState::ACTION_STATUS_PENDING);
+        UNIT_ASSERT(pending.has_retry_after());
+        UNIT_ASSERT(pending.last_refresh_time().seconds() < second.last_refresh_time().seconds());
+
+        NActors::TBlockEvents<NCms::TEvCms::TEvPermissionResponse> granted(env);
+        auto refresh = std::make_unique<NCms::TEvCms::TEvRefreshMaintenanceTaskRequest>();
+        refresh->Record.MutableRequest()->set_task_uid("evict");
+        env.SendToCms(refresh.release());
+        env.WaitFor("granted eviction response", [&] { return !granted.empty(); }, TDuration::Seconds(30));
+        granted.Stop();
+        env.CheckCompleteAction(second.action_group_states(0).action_states(0).action_uid(), Ydb::StatusIds::SUCCESS);
+        granted.Unblock();
+        auto completed = env.GrabEdgeEvent<NCms::TEvCms::TEvMaintenanceTaskResponse>();
+        UNIT_ASSERT_VALUES_EQUAL(completed->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST);
+    }
+
+    Y_UNIT_TEST(EvictVDisksDelayedDropDoesNotCancelReusedUid) {
+        auto opts = TTestEnvOpts(8).WithSentinel();
+        TCmsTestEnv env(opts);
+        const auto nodeId = env.GetNodeId(0);
+        const auto group = MakeActionGroup(MakeLockAction(nodeId, TDuration::Minutes(10)));
+        CreateEvictionTask(env, "evict", {group});
+
+        NActors::TBlockEvents<NCms::TEvCms::TEvManageRequestResponse> delayed(env);
+        auto drop = std::make_unique<NCms::TEvCms::TEvDropMaintenanceTaskRequest>();
+        drop->Record.MutableRequest()->set_task_uid("evict");
+        env.SendToCms(drop.release());
+        env.WaitFor("request removal", [&] { return !delayed.empty(); }, TDuration::Seconds(30));
+        delayed.Stop();
+        env.SimulateSleep(TDuration::Seconds(1));
+        env.CheckMaintenanceTaskGet("evict", Ydb::StatusIds::BAD_REQUEST);
+
+        FinishVDiskEviction(env, opts, nodeId);
+        const auto replacement = CreateEvictionTask(env, "evict", {group});
+        const auto& lock = replacement.action_group_states(0).action_states(0);
+        UNIT_ASSERT_VALUES_EQUAL(lock.status(), ActionState::ACTION_STATUS_PERFORMED);
+
+        delayed.Unblock();
+        auto reply = env.GrabEdgeEvent<NCms::TEvCms::TEvManageMaintenanceTaskResponse>();
+        UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        auto task = env.CheckMaintenanceTaskGet("evict", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(task.action_group_states(0).action_states(0).action_uid().action_id(), lock.action_uid().action_id());
+    }
+
+    Y_UNIT_TEST(EvictVDisksRequiresSingleHostOrNodeLock) {
+        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
+        const auto nodeId = env.GetNodeId(0);
+        const auto lock = MakeLockAction(nodeId, TDuration::Minutes(10));
+        const auto group = MakeActionGroup(lock);
+        auto pdisk = lock;
+        auto* id = pdisk.mutable_lock_action()->mutable_scope()->mutable_pdisk()->mutable_pdisk_id();
+        id->set_node_id(nodeId);
+        id->set_pdisk_id(env.PDiskId(0).DiskId);
+        CreateEvictionTask(env, "invalid", {MakeActionGroup(pdisk)}, Ydb::StatusIds::BAD_REQUEST);
+        CreateEvictionTask(env, "invalid", {MakeActionGroup(MakeDrainAction(nodeId))}, Ydb::StatusIds::BAD_REQUEST);
+        CreateEvictionTask(env, "invalid", {MakeActionGroup(MakeCordonAction(nodeId))}, Ydb::StatusIds::BAD_REQUEST);
+        CreateEvictionTask(env, "invalid", {group, group}, Ydb::StatusIds::BAD_REQUEST);
+        CreateEvictionTask(env, "invalid", {MakeActionGroup(lock, lock)}, Ydb::StatusIds::BAD_REQUEST);
+        env.CheckMaintenanceTaskGet("invalid", Ydb::StatusIds::BAD_REQUEST);
+    }
+
+    Y_UNIT_TEST(EvictVDisksRequiresSentinel) {
+        TCmsTestEnv env(TTestEnvOpts(8).WithoutSentinel());
+        auto group = MakeActionGroup(MakeLockAction(env.GetNodeId(0), TDuration::Minutes(10)));
+        CreateEvictionTask(env, "evict", {group}, Ydb::StatusIds::BAD_REQUEST);
+        env.CheckMaintenanceTaskGet("evict", Ydb::StatusIds::BAD_REQUEST);
+    }
+
+    Y_UNIT_TEST(DropAfterManualApproval) {
+        auto opts = TTestEnvOpts(8, 8).WithSentinel().WithDynamicGroups();
+        TCmsTestEnv env(opts);
+        for (ui32 i = 0; i < 3; ++i) {
+            TFakeNodeWhiteboardService::Info[env.GetNodeId(i)].Connected = false;
+        }
+        env.RegenerateBSConfig(TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig(), opts);
+
+        const auto group = MakeActionGroup(MakeLockAction(env.GetNodeId(0), TDuration::Minutes(10)));
+        env.CheckMaintenanceTaskCreate("manual", Ydb::StatusIds::SUCCESS, group);
+        auto requests = env.CheckListRequests("test-user", 1);
+        env.CheckApproveRequest("test-user", requests.GetRequests(0).GetRequestId());
+        env.CheckMaintenanceTaskDrop("manual", Ydb::StatusIds::SUCCESS);
+        env.CheckListRequests("test-user", 0);
+        env.CheckMaintenanceTaskCreate("manual", Ydb::StatusIds::SUCCESS, group);
+    }
+
     Y_UNIT_TEST(ManyActionGroupsWithSingleAction) {
         TCmsTestEnv env(8);
 
@@ -460,6 +710,25 @@ Y_UNIT_TEST_SUITE(TMaintenanceApiTest) {
         UNIT_ASSERT(status2 == ActionState::ACTION_STATUS_PERFORMED);
     }
 
+    Y_UNIT_TEST(DuplicateTaskUidRejectedBeforeCordon) {
+        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
+        NActors::TBlockEvents<NCms::TEvCms::TEvPermissionRequest> delayed(env);
+        const auto group = MakeActionGroup(MakeLockAction(env.GetNodeId(0), TDuration::Minutes(10)));
+        env.SendToCms(MakeEvictionTaskRequest("evict", {group}).release());
+        env.WaitFor("queued eviction", [&] { return !delayed.empty(); }, TDuration::Seconds(30));
+        delayed.Stop();
+
+        auto observer = env.AddObserver<TEvHive::TEvSetDown>([](auto&) {
+            UNIT_FAIL("A duplicate task must not send commands to Hive");
+        });
+        env.CheckMaintenanceTaskCreate("evict", Ydb::StatusIds::BAD_REQUEST,
+            MakeActionGroup(MakeCordonAction(env.GetNodeId(1))));
+
+        delayed.Unblock();
+        auto reply = env.GrabEdgeEvent<NCms::TEvCms::TEvMaintenanceTaskResponse>();
+        UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+    }
+
     Y_UNIT_TEST(TestCordonAction) {
         TCmsTestEnv env(8);
 
@@ -520,6 +789,8 @@ Y_UNIT_TEST_SUITE(TMaintenanceApiTest) {
         // A failed cordon must not create the task in CMS
         env.SimulateSleep(TDuration::Seconds(1));
         env.CheckMaintenanceTaskGet("task-1", Ydb::StatusIds::BAD_REQUEST);
+        env.CheckMaintenanceTaskCreate("task-1", Ydb::StatusIds::SUCCESS,
+            MakeActionGroup(MakeLockAction(env.GetNodeId(0), TDuration::Minutes(10))));
     }
 
     Y_UNIT_TEST(DropUndoesHiveActionsOfPendingActions) {

@@ -435,14 +435,34 @@ public:
         }
 
         auto cmsState = this->GetCmsState();
-        // performed actions: existing permissions
-        if (cmsState->MaintenanceTasks.contains(taskUid)) {
-            const auto& task = cmsState->MaintenanceTasks.at(taskUid);
+        auto task = cmsState->MaintenanceTasks.find(taskUid);
+        if (record.HasRequestId() && (task == cmsState->MaintenanceTasks.end() || task->second.RequestId != record.GetRequestId())) {
+            return this->Reply(Ydb::StatusIds::BAD_REQUEST, "Maintenance task no longer exists");
+        }
+        // A completed or expired eviction can lose its retained request
+        // before the separate transaction that removes the task itself.
+        if (record.HasMaintenanceLastRefreshTime() && !cmsState->ScheduledRequests.contains(record.GetRequestId())) {
+            return this->Reply(Ydb::StatusIds::BAD_REQUEST, "Task has no active actions");
+        }
+        if constexpr (std::same_as<TEvRequest, TEvCms::TEvCreateMaintenanceTaskRequest>) {
+            if (this->Request->Get()->Record.GetRequest().task_options().dry_run()) {
+                task = cmsState->MaintenanceTasks.end();
+            }
+        }
+        if (task != cmsState->MaintenanceTasks.end()) {
+            ConvertInstant(task->second.CreateTime, *result.mutable_create_time());
+            const auto refreshTime = record.HasMaintenanceLastRefreshTime()
+                ? TInstant::MicroSeconds(record.GetMaintenanceLastRefreshTime())
+                : task->second.LastRefreshTime;
+            ConvertInstant(refreshTime, *result.mutable_last_refresh_time());
+        }
 
-            ConvertInstant(task.CreateTime, *result.mutable_create_time());
-            ConvertInstant(task.LastRefreshTime, *result.mutable_last_refresh_time());
-
-            for (const auto& id : task.Permissions) {
+        // Eviction has exactly one action. A newer refresh may already have
+        // granted it by the time this pending response reaches the adapter.
+        if (record.HasPendingEviction()) {
+            ConvertAction(record.GetPendingEviction(), *GetActionGroupState(result)->add_action_states());
+        } else if (task != cmsState->MaintenanceTasks.end()) {
+            for (const auto& id : task->second.Permissions) {
                 if (!cmsState->Permissions.contains(id) || permissionsSeen.contains(id)) {
                     continue;
                 }
@@ -450,13 +470,10 @@ public:
                 ConvertPermission(taskUid, cmsState->Permissions.at(id),
                     *GetActionGroupState(result)->add_action_states());
             }
-        }
-
-        // pending actions
-        if (cmsState->ScheduledRequests.contains(record.GetRequestId())) {
-            const auto& request = cmsState->ScheduledRequests.at(record.GetRequestId());
-            for (const auto& action : request.Request.GetActions()) {
-                ConvertAction(action, *GetActionGroupState(result)->add_action_states());
+            if (auto it = cmsState->ScheduledRequests.find(record.GetRequestId()); it != cmsState->ScheduledRequests.end()) {
+                for (const auto& action : it->second.Request.GetActions()) {
+                    ConvertAction(action, *GetActionGroupState(result)->add_action_states());
+                }
             }
         }
 
@@ -544,6 +561,19 @@ class TCreateMaintenanceTask
         }
 
         const ui32 actionGroupCount = request.action_groups().size();
+        if (request.task_options().evict_vdisks()) {
+            if (actionGroupCount != 1 || request.action_groups(0).actions_size() != 1) {
+                Reply(Ydb::StatusIds::BAD_REQUEST, "evict_vdisks requires exactly one action");
+                return false;
+            }
+            const auto& action = request.action_groups(0).actions(0);
+            const auto& scope = action.lock_action().scope();
+            if (!action.has_lock_action() || (!scope.has_host() && !scope.has_node_id())) {
+                Reply(Ydb::StatusIds::BAD_REQUEST, "evict_vdisks requires a lock on a host or node");
+                return false;
+            }
+        }
+
         for (const auto& group : request.action_groups()) {
             const ui32 actionCount = group.actions().size();
             if (actionCount < 1) {
@@ -656,6 +686,7 @@ class TCreateMaintenanceTask
         cmsRequest.SetDryRun(opts.dry_run());
         cmsRequest.SetReason(opts.description());
         cmsRequest.SetAvailabilityMode(ConvertAvailabilityMode(opts.availability_mode()));
+        cmsRequest.SetEvictVDisks(opts.evict_vdisks());
         cmsRequest.SetSchedule(true);
 
         i32 priority = opts.priority();
@@ -746,6 +777,7 @@ class TCreateMaintenanceTask
 private:
     THolder<TEvCms::TEvPermissionRequest> CmsRequest = MakeHolder<TEvCms::TEvPermissionRequest>();
     std::unordered_set<int> PendingHiveActions;
+    bool TaskUidReserved = false;
 
 public:
     TCreateMaintenanceTask(TEvCms::TEvCreateMaintenanceTaskRequest::TPtr& ev, const TActorId& cmsActorId, TCmsStatePtr cmsState = nullptr)
@@ -762,6 +794,14 @@ public:
             return;
         }
 
+        // ConvertRequest may send commands to Hive. Reject a duplicate UID
+        // before any side effects, including while another create is queued.
+        auto state = GetCmsState();
+        if (state->MaintenanceTasks.contains(GetTaskUid()) || !state->PendingMaintenanceTasks.insert(GetTaskUid()).second) {
+            return Reply(Ydb::StatusIds::BAD_REQUEST, "Maintenance task already exists");
+        }
+        TaskUidReserved = true;
+
         ConvertRequest(user, request, CmsRequest->Record);
 
         Become(&TThis::StateWaitHive);
@@ -774,6 +814,9 @@ public:
     }
 
     void PassAway() override {
+        if (TaskUidReserved) {
+            GetCmsState()->PendingMaintenanceTasks.erase(GetTaskUid());
+        }
         THiveInteractor::Shutdown(TActivationContext::AsActorContext());
         TBase::PassAway();
     }
@@ -891,17 +934,27 @@ public:
         ConvertInstant(task.LastRefreshTime, *result.mutable_last_refresh_time());
         ConvertPermissions(task, result);
 
+        // Read pending actions and permissions in the same mailbox turn. A
+        // concurrent refresh can move the lock from one set to the other.
+        if (auto rit = cmsState->ScheduledRequests.find(task.RequestId); rit != cmsState->ScheduledRequests.end()) {
+            if (rit->second.Owner != task.Owner) {
+                return Reply(Ydb::StatusIds::BAD_REQUEST, "Request does not belong to the task owner");
+            }
+            const auto& request = rit->second.Request;
+            auto& opts = *result.mutable_task_options();
+            opts.set_description(request.GetReason());
+            opts.set_availability_mode(ConvertAvailabilityMode(request.GetAvailabilityMode()));
+            opts.set_priority(rit->second.Priority);
+            opts.set_evict_vdisks(request.GetEvictVDisks());
 
-        if (cmsState->ScheduledRequests.contains(task.RequestId)) {
-            auto cmsRequest = MakeHolder<TEvCms::TEvManageRequestRequest>();
-            cmsRequest->Record.SetUser(task.Owner);
-            cmsRequest->Record.SetRequestId(task.RequestId);
-            cmsRequest->Record.SetCommand(NKikimrCms::TManageRequestRequest::GET);
-
-            Send(CmsActorId, std::move(cmsRequest));
-            WaitingForCms = true;
+            for (const auto& action : request.GetActions()) {
+                ConvertAction(action, *GetActionGroupState(result)->add_action_states());
+            }
         }
 
+        if (result.action_group_states().empty()) {
+            return Reply(Ydb::StatusIds::BAD_REQUEST, "Task has no active actions");
+        }
         Become(&TThis::StateWork);
 
         MaybeReply();
@@ -934,7 +987,6 @@ public:
 
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            hFunc(TEvCms::TEvManageRequestResponse, Handle);
             hFunc(TEvHive::TEvResponseDrainInfo, Handle);
             hFunc(TEvTabletPipe::TEvClientConnected, Handle);
             hFunc(TEvTabletPipe::TEvClientDestroyed, Handle);
@@ -942,42 +994,9 @@ public:
     }
 
     void MaybeReply() {
-        if (PendingDrainActions.empty() && !WaitingForCms) {
+        if (PendingDrainActions.empty()) {
             Reply(std::move(Response));
         }
-    }
-
-    void Handle(TEvCms::TEvManageRequestResponse::TPtr& ev) {
-        WaitingForCms = false;
-        const auto& taskUid = GetTaskUid();
-        const auto& record = ev->Get()->Record;
-
-        switch (record.GetStatus().GetCode()) {
-        case NKikimrCms::TStatus::OK:
-            break;
-        case NKikimrCms::TStatus::WRONG_REQUEST:
-            return Reply(Ydb::StatusIds::BAD_REQUEST, record.GetStatus().GetReason());
-        default:
-            return Reply(Ydb::StatusIds::INTERNAL_ERROR, record.GetStatus().GetReason());
-        }
-
-        auto response = MakeHolder<TEvCms::TEvGetMaintenanceTaskResponse>();
-
-        auto& result = *Response->Record.MutableResult();
-        for (const auto& request : record.GetRequests()) {
-            auto& opts = *result.mutable_task_options();
-            opts.set_task_uid(taskUid);
-            opts.set_description(request.GetReason());
-            opts.set_availability_mode(ConvertAvailabilityMode(request.GetAvailabilityMode()));
-            opts.set_priority(request.GetPriority());
-
-            // pending actions
-            for (const auto& action : request.GetActions()) {
-                ConvertAction(action, *GetActionGroupState(result)->add_action_states());
-            }
-        }
-
-        MaybeReply();
     }
 
     void Handle(TEvHive::TEvResponseDrainInfo::TPtr& ev) {
@@ -1041,7 +1060,6 @@ public:
 private:
     THolder<TEvCms::TEvGetMaintenanceTaskResponse> Response = MakeHolder<TEvCms::TEvGetMaintenanceTaskResponse>();
     std::unordered_map<ui64, TActionIdx> PendingDrainActions;
-    bool WaitingForCms = false;
 
 }; // TGetMaintenanceTask
 
@@ -1098,21 +1116,30 @@ class TDropMaintenanceTask
         }
     }
 
+    bool ShouldDropRequest(const TTaskInfo& task) const {
+        const auto& requests = GetCmsState()->ScheduledRequests;
+        auto it = requests.find(task.RequestId);
+        // A granted eviction lock retains an empty request. Removing the
+        // permission clears both that request and the host marker.
+        return it != requests.end() && (!it->second.Request.GetEvictVDisks() || it->second.Request.ActionsSize());
+    }
+
     void MaybeContinueDrop() {
         if (Requests > 0) {
             return;
         }
 
-        // Re-read: the scheduled request could have been granted more permissions before it was rejected
+        // A refresh may have granted more permissions while we waited. The
+        // original task may also have been replaced with one using the same UID.
         auto cmsState = GetCmsState();
         auto it = cmsState->MaintenanceTasks.find(GetTaskUid());
-        if (it == cmsState->MaintenanceTasks.end()) {
+        if (it == cmsState->MaintenanceTasks.end() || it->second.RequestId != TaskRequestId) {
             return Reply(Ydb::StatusIds::SUCCESS);
         }
 
         if (DropScheduledRequest) {
             DropScheduledRequest = false;
-            if (cmsState->ScheduledRequests.contains(it->second.RequestId)) {
+            if (ShouldDropRequest(it->second)) {
                 DropRequest(it->second);
                 return;
             }
@@ -1123,7 +1150,7 @@ class TDropMaintenanceTask
         }
 
         auto cmsRequest = MakeHolder<TEvCms::TEvManagePermissionRequest>();
-        cmsRequest->Record.SetUser(User);
+        cmsRequest->Record.SetUser(it->second.Owner);
         cmsRequest->Record.SetCommand(NKikimrCms::TManagePermissionRequest::REJECT);
         for (const auto& id : it->second.Permissions) {
             cmsRequest->Record.AddPermissions(id);
@@ -1149,7 +1176,7 @@ public:
         }
 
         const auto& task = it->second;
-        User = task.Owner;
+        TaskRequestId = task.RequestId;
         for (const auto& id : task.Permissions) {
             UndoHiveAction(cmsState->Permissions.at(id).Action);
         }
@@ -1199,7 +1226,7 @@ public:
         if (status.GetCode() == NKikimrCms::TStatus::WRONG_REQUEST) {
             auto cmsState = GetCmsState();
             auto it = cmsState->MaintenanceTasks.find(GetTaskUid());
-            if (it == cmsState->MaintenanceTasks.end() || !cmsState->ScheduledRequests.contains(it->second.RequestId)) {
+            if (it == cmsState->MaintenanceTasks.end() || it->second.RequestId != TaskRequestId || !ShouldDropRequest(it->second)) {
                 MaybeContinueDrop();
                 return;
             }
@@ -1246,7 +1273,7 @@ public:
 private:
     i64 Requests = 0;
     bool DropScheduledRequest = false;
-    TString User;
+    TString TaskRequestId;
 
 }; // TDropMaintenanceTask
 
@@ -1270,10 +1297,8 @@ public:
             }
 
             const auto& task = it->second;
-            if (!cmsState->ScheduledRequests.contains(task.RequestId)) {
-                if (!task.Permissions.contains(actionUid.action_id())) {
-                    return Reply(Ydb::StatusIds::BAD_REQUEST, "Action not found");
-                }
+            if (!task.Permissions.contains(actionUid.action_id())) {
+                return Reply(Ydb::StatusIds::BAD_REQUEST, "Action not found");
             }
 
             if (cmsRequest->Record.HasUser() && cmsRequest->Record.GetUser() != task.Owner) {

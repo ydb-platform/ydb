@@ -59,6 +59,7 @@ struct TCmsState : public TAtomicRefCount<TCmsState> {
 
     THashMap<TString, TTaskInfo> MaintenanceTasks;
     THashMap<TString, TString> MaintenanceRequests;
+    THashSet<TString> PendingMaintenanceTasks;
 
     // Last successfully fetched Direct Block Group state, keyed by tablet id.
     THashMap<ui64, TCmsDDiskInfo> DDiskInfo;

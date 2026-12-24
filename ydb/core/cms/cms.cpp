@@ -385,7 +385,9 @@ bool TCms::CheckPermissionRequest(const TPermissionRequest &request,
         TStatus::UNKNOWN,
     });
     bool allowPartial = request.GetPartialPermissionAllowed();
-    bool schedule = (request.GetSchedule() || request.GetEvictVDisks()) && !request.GetDryRun();
+    const bool maintenanceEviction = request.GetEvictVDisks()
+        && (request.HasMaintenanceTaskId() || State->MaintenanceRequests.contains(requestId));
+    const bool schedule = (request.GetSchedule() || request.GetEvictVDisks()) && (!request.GetDryRun() || maintenanceEviction);
 
     if (request.GetEvictVDisks() && request.ActionsSize() > 1) {
         response.MutableStatus()->SetCode(TStatus::WRONG_REQUEST);
@@ -439,7 +441,9 @@ bool TCms::CheckPermissionRequest(const TPermissionRequest &request,
     auto point = ClusterInfo->PushRollbackPoint();
     size_t storedIssues = 0;
     size_t processedActions = 0;
-    const bool capEnabled = allowPartial && request.HasMaxPermissionCount();
+    // A granted eviction lock retains a request without actions. Refresh it
+    // even when the lock already consumes the entire quota.
+    const bool capEnabled = allowPartial && request.HasMaxPermissionCount() && request.ActionsSize();
     const ui32 maxPermissions = capEnabled ? request.GetMaxPermissionCount() : 0;
     bool capHit = capEnabled && maxPermissions == 0;
 
@@ -625,6 +629,10 @@ bool TCms::CheckPermissionRequest(const TPermissionRequest &request,
         }
     }
 
+    if (maintenanceEviction && scheduled.ActionsSize()) {
+        response.MutablePendingEviction()->CopyFrom(scheduled.GetActions(0));
+    }
+
     return response.GetStatus().GetCode() == TStatus::ALLOW
         || response.GetStatus().GetCode() == TStatus::ALLOW_PARTIAL;
 }
@@ -739,13 +747,16 @@ bool TCms::CheckEvictVDisks(const TAction &action, TErrorInfo &error) const {
             return false;
     }
 
+    const auto retryAt = TActivationContext::Now() + State->Config.DefaultRetryTime;
     for (const auto node : ClusterInfo->HostNodes(action.GetHost())) {
         if (!node->HasCompleteVDiskState()) {
+            error.Deadline = retryAt;
             error.Code = TStatus::DISALLOW_TEMP;
             error.Reason = TStringBuilder() << "Waiting for VDisk status from host " << action.GetHost() << " to confirm donor release";
             return false;
         }
         if (!node->DonorVDisks.empty()) {
+            error.Deadline = retryAt;
             error.Code = TStatus::DISALLOW_TEMP;
             error.Reason = TStringBuilder() << "Donor VDisks release from host " << action.GetHost() << " has not yet been completed";
             return false;
@@ -759,6 +770,7 @@ bool TCms::CheckEvictVDisks(const TAction &action, TErrorInfo &error) const {
             }
 
             error.Code = TStatus::DISALLOW_TEMP;
+            error.Deadline = retryAt;
             error.Reason = TStringBuilder() << "VDisks eviction from host " << action.GetHost() << " has not yet been completed";
             return false;
         }
@@ -1731,7 +1743,7 @@ void TCms::RemoveRequest(TEvCms::TEvManageRequestRequest::TPtr &ev, const TActor
 
     resp->Record.MutableStatus()->SetCode(TStatus::OK);
     auto it = State->ScheduledRequests.find(id);
-    if (it == State->ScheduledRequests.end()) {
+    if (it == State->ScheduledRequests.end() || it->second.State == TRequestInfo::EState::Creating) {
         resp->Record.MutableStatus()->SetCode(TStatus::WRONG_REQUEST);
         resp->Record.MutableStatus()->SetReason("Unknown request " + id);
     } else {
@@ -1821,9 +1833,14 @@ void TCms::ManuallyApproveRequest(TEvCms::TEvManageRequestRequest::TPtr &ev, con
 
     // Find the scheduled request by RequestId
     auto it = State->ScheduledRequests.find(requestId);
-    if (it == State->ScheduledRequests.end()) {
+    if (it == State->ScheduledRequests.end() || it->second.State != TRequestInfo::EState::Active) {
         return ReplyWithError<TEvCms::TEvManageRequestResponse>(
             ev, TStatus::WRONG_REQUEST, "Unknown request for manual approval", ctx);
+    }
+
+    if (it->second.Request.GetEvictVDisks() && State->MaintenanceRequests.contains(requestId)) {
+        return ReplyWithError<TEvCms::TEvManageRequestResponse>(
+            ev, TStatus::WRONG_REQUEST, "Use RefreshMaintenanceTask to check VDisk eviction before granting the lock", ctx);
     }
 
     THolder<TRequestInfo> copy = MakeHolder<TRequestInfo>(it->second);
@@ -2050,6 +2067,7 @@ void TCms::PersistNodeTenants(TTransactionContext& txc, const TActorContext& ctx
 }
 
 TVector<TCms::THostMarkers> TCms::SetHostMarker(const TString &host, NKikimrCms::EMarker marker, TTransactionContext &txc, const TActorContext &ctx) {
+    PendingEvictions.erase(host);
     if (State->HostMarkers.contains(host)) {
         return {};
     }
@@ -3087,13 +3105,27 @@ void TCms::Handle(TEvCms::TEvPermissionRequest::TPtr &ev,
     SortActionsBySysTabletPriority(rec);
 
     if (rec.GetEvictVDisks()) {
+        // Resolve both sides with the same rules, including numeric aliases
+        // in markers persisted by earlier CMS versions.
+        THashSet<ui32> evictingNodes;
+        auto addHost = [&](const TString &host) {
+            for (const auto *node : ClusterInfo->HostNodes(host)) {
+                evictingNodes.insert(node->NodeId);
+            }
+        };
+        for (const auto &entry : State->HostMarkers) {
+            addHost(entry.first);
+        }
+        for (const auto &host : PendingEvictions) {
+            addHost(host);
+        }
         for (const auto &action : rec.GetActions()) {
-            if (State->HostMarkers.contains(action.GetHost())) {
+            if (State->HostMarkers.contains(action.GetHost()) || PendingEvictions.contains(action.GetHost())) {
                 return ReplyWithError<TEvCms::TEvPermissionResponse>(
                     ev, TStatus::WRONG_REQUEST, TStringBuilder() << "VDisks of host '" << action.GetHost() << "' are being evicted", ctx);
             }
             for (const auto node : ClusterInfo->HostNodes(action.GetHost())) {
-                if (State->HostMarkers.contains(ToString(node->NodeId))) {
+                if (evictingNodes.contains(node->NodeId)) {
                     return ReplyWithError<TEvCms::TEvPermissionResponse>(
                         ev, TStatus::WRONG_REQUEST, TStringBuilder() << "VDisks of node '" << node->NodeId << "' are being evicted", ctx);
                 }
@@ -3126,8 +3158,9 @@ void TCms::Handle(TEvCms::TEvPermissionRequest::TPtr &ev,
         State->NextRequestId++;
         resp->Record.SetRequestId(reqId);
 
-        // Only pending actions or a granted permission need the eviction marker.
-        if (!scheduled.Request.ActionsSize() && !resp->Record.PermissionsSize()) {
+        // Only pending actions or granted permissions need an eviction marker or a maintenance task.
+        const bool hasActions = scheduled.Request.ActionsSize() || resp->Record.PermissionsSize();
+        if (!hasActions) {
             scheduled.Request.ClearEvictVDisks();
         }
 
@@ -3137,6 +3170,9 @@ void TCms::Handle(TEvCms::TEvPermissionRequest::TPtr &ev,
             scheduled.Order = State->NextRequestId - 1;
             scheduled.Priority = priority;
             scheduled.RequestId = reqId;
+            if (rec.HasMaintenanceTaskId()) {
+                scheduled.State = TRequestInfo::EState::Creating;
+            }
             ClusterInfo->ScheduleActions(scheduled, &ctx);
 
             copy = new TRequestInfo(scheduled);
@@ -3152,8 +3188,12 @@ void TCms::Handle(TEvCms::TEvPermissionRequest::TPtr &ev,
             AcceptPermissions(resp->Record, reqId, user, priority, ctx);
 
         TMaybe<TString> maintenanceTaskId;
-        if (rec.HasMaintenanceTaskId()) {
+        if (rec.HasMaintenanceTaskId() && hasActions) {
             maintenanceTaskId.ConstructInPlace(rec.GetMaintenanceTaskId());
+        }
+        if (rec.GetEvictVDisks() && hasActions) {
+            // CheckPermissionRequest only accepts single-action evictions.
+            PendingEvictions.insert(rec.GetActions(0).GetHost());
         }
 
         auto handle = new IEventHandle(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
@@ -3175,7 +3215,7 @@ void TCms::Handle(TEvCms::TEvCheckRequest::TPtr &ev, const TActorContext &ctx)
 
     // Have to check request existence again because it could be
     // deleted after previous event check.
-    if (it == State->ScheduledRequests.end()) {
+    if (it == State->ScheduledRequests.end() || it->second.State != TRequestInfo::EState::Active) {
         auto reason = Sprintf("Unknown request %s", rec.GetRequestId().data());
         return ReplyWithError<TEvCms::TEvPermissionResponse>(
             ev, TStatus::WRONG_REQUEST, reason, ctx);

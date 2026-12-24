@@ -515,6 +515,9 @@ private:
     TQueue<TRequestsQueueItem> Queue;
     TQueue<TRequestsQueueItem> NextQueue;
 
+    // Reserve hosts while a store transaction is waiting to execute.
+    THashSet<TString> PendingEvictions;
+
     static constexpr ui32 MaxDDiskInfoRequestsInFlight = 16;
     ui32 DDiskInfoRequestsInFlight = 0;
     TQueue<THolder<TEvBlobStorage::TEvControllerDDiskInfoGetTablet>> DDiskInfoRequestQueue;

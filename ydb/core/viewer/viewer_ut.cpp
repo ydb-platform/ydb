@@ -17,6 +17,7 @@
 #include <util/string/join.h>
 #include <ydb/core/viewer/protos/viewer.pb.h>
 #include <ydb/core/base/bridge.h>
+#include <ydb/core/base/ticket_parser.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/blobstorage/base/bridge_events.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
@@ -1092,7 +1093,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             UNIT_ASSERT_VALUES_EQUAL(httpClient.DoGet("/viewer/capabilities?database=/alias&direct=true", &caps,
                 authenticated ? headers : TKeepAliveHttpClient::THeaders{}), HTTP_OK);
             const auto result = NJson::ReadJsonTree(&caps, true);
-            UNIT_ASSERT(result["Capabilities"].Has("/viewer/tenantinfo"));
+            UNIT_ASSERT_VALUES_EQUAL(result["Capabilities"]["/viewer/tenantinfo"].GetUInteger(), 10);
             UNIT_ASSERT_VALUES_EQUAL(result["Settings"]["Database"].Has("BridgeModeEnabled"), authenticated);
         }
 
@@ -9558,6 +9559,24 @@ struct TSetup {
 } // namespace
 
 Y_UNIT_TEST_SUITE(ViewerTenantInfo) {
+    Y_UNIT_TEST(PostPreflight) {
+        TSetup setup;
+        const TKeepAliveHttpClient::THeaders headers{
+            {"Origin", "https://example.org"},
+            {"Access-Control-Request-Method", "POST"},
+            {"Access-Control-Request-Headers", "Authorization,X-YaCloud-SubjectToken"},
+        };
+        for (TStringBuf url : {"/viewer/tenantinfo", "/viewer/json/tenantinfo"}) {
+            THttpHeaders response;
+            const auto status = setup.Http.DoRequest("OPTIONS", url, "", nullptr, headers, &response);
+            UNIT_ASSERT_VALUES_EQUAL_C(status, HTTP_NO_CONTENT, url);
+            const auto* allowed = response.FindHeader("Access-Control-Allow-Headers");
+            UNIT_ASSERT_C(allowed, url);
+            UNIT_ASSERT_STRING_CONTAINS(allowed->Value(), "Authorization");
+            UNIT_ASSERT_STRING_CONTAINS(allowed->Value(), "X-YaCloud-SubjectToken");
+        }
+    }
+
     Y_UNIT_TEST(CallerAccess) {
         TSetup setup;
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", nullptr), HTTP_UNAUTHORIZED);
@@ -9677,6 +9696,31 @@ Y_UNIT_TEST_SUITE(ViewerTenantInfo) {
             UNIT_ASSERT_VALUES_EQUAL(setup.AccessService.Batches.front().iam_token(), "Bearer subject");
         }
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "timeout"), HTTP_BAD_GATEWAY);
+    }
+
+    Y_UNIT_TEST(BatchTimeoutWithoutTicketParserReply) {
+        TPortManager ports;
+        Tests::TServerSettings settings(ports.GetPort());
+        settings.SetNodeCount(1).SetUseRealThreads(false).SetDomainName("Root").SetUseSectorMap(true).InitKikimrRunConfig();
+        Tests::TServer server(settings);
+        auto& runtime = *server.GetRuntime();
+        TBlockEvents<TEvTicketParser::TEvBulkAuthorizeTicket> pending(runtime);
+
+        const auto sender = runtime.AllocateEdgeActor();
+        auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
+        NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
+            TStringBuilder() << "POST /viewer/tenantinfo HTTP/1.1\r\n"
+                "Content-Type: application/json\r\n"
+                "X-Forwarded-For: 127.0.0.1\r\n"
+                "X-YaCloud-SubjectToken: subject\r\n"
+                "Content-Length: " << Batch.size() << "\r\n\r\n" << Batch,
+            endpoint, {});
+        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+        auto reply = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(
+            sender, TEvTicketParser::TEvBulkAuthorizeTicket::Timeout + TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(pending.size(), 1);
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Response->Status, "504");
     }
 }
 

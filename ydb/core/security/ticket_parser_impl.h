@@ -1238,8 +1238,8 @@ private:
             const TEvTicketParser::TError error{.Message = message, .Retryable = false};
             Send(ev->Sender, new TEvTicketParser::TEvBulkAuthorizeTicketResult(ev->Get()->Ticket, error), 0, ev->Cookie);
         };
-        if (!AccessServiceEnabled()) {
-            return replyError("Access Service is disabled");
+        if (!AccessServiceValidator) {
+            return replyError("Bulk authorization is not supported");
         }
         if (ev->Get()->Ticket.empty() || ev->Get()->Entries.empty()) {
             return replyError("Ticket and entries are required");

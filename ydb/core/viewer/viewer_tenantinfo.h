@@ -1642,8 +1642,8 @@ public:
                 400: {description: Invalid batch or missing X-YaCloud-SubjectToken}
                 401: {description: Authentication required}
                 403: {description: Caller lacks viewer access or supplied invalid credentials}
-                502: {description: IAM authorization failed}
-                504: {description: IAM authorization timed out}
+                502: {description: Authorization failed or the authorization service reported a timeout}
+                504: {description: Viewer did not receive an authorization result within 10 seconds}
         )");
         return yaml;
     }

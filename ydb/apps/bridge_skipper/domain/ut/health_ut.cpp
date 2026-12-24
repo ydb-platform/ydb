@@ -1151,24 +1151,30 @@ Y_UNIT_TEST_SUITE(BridgeSkipperHealth) {
         AssertVerdict(s.Evaluate(), "a", EPileVerdict::Healthy);
     }
 
-    Y_UNIT_TEST(HostFallbackBeforeStageTwoInvalidatesCachedCleanReply) {
+    void CheckStageTwoWarmup(const TString& responder, TSelfCheckClassification conflict, bool fallbackOnly = false) {
         TScenario s;
         s.Params.BscWarmup = TDuration::Seconds(30);
         s.Params.EvidenceTtl = TDuration::Seconds(8);
         s.Cluster.Piles["b"] = EPileState::NotSynchronized;
+        s.Cluster.Piles["c"] = EPileState::Synchronized;
         s.AddConnectivity("a", true, false, false);
         UNIT_ASSERT(!s.Evaluate().Participating.contains("b"));
 
         s.Now = TMonotonic::Seconds(101);
-        s.AddSelfCheck("a", Classify("fallback_grey"));
-        s.Replies.Endpoints.back().Endpoint = "a2:2135";
-        s.Replies.SelfChecks.back().Endpoint = "a2:2135";
+        const auto cached = s.Replies.SelfChecks.front();
+        if (fallbackOnly) {
+            s.Replies.SelfChecks.clear();
+        }
+        s.AddSelfCheck(responder, std::move(conflict));
+        s.Replies.Endpoints.back().Endpoint = responder + "2:2135";
+        s.Replies.SelfChecks.back().Endpoint = s.Replies.Endpoints.back().Endpoint;
         UNIT_ASSERT(!s.Evaluate().Participating.contains("b"));
 
-        // Stage two starts without a role change. Only the pre-fallback BSC reply remains.
+        // Stage two starts without a role change. Only the pre-conflict BSC reply remains.
         s.Now = TMonotonic::Seconds(102);
         ++s.Cluster.Generation;
         s.Cluster.SentAt = s.Now;
+        s.Replies.SelfChecks = {cached};
         s.Replies.Endpoints.back().Current = false;
         s.Replies.Connectivity.clear();
         s.AddConnectivity("a", true, true);
@@ -1180,6 +1186,20 @@ Y_UNIT_TEST_SUITE(BridgeSkipperHealth) {
         }
         s.Refresh(136);
         AssertVerdict(s.Evaluate(), "b", EPileVerdict::Healthy);
+    }
+
+    Y_UNIT_TEST(HostFallbackBeforeStageTwoInvalidatesCachedCleanReply) {
+        CheckStageTwoWarmup("a", Classify("fallback_grey"));
+    }
+
+    Y_UNIT_TEST(TruncatedBscBeforeStageTwoInvalidatesCachedCleanReply) {
+        TSelfCheckClassification truncated;
+        truncated.Truncated = true;
+        CheckStageTwoWarmup("a", std::move(truncated));
+    }
+
+    Y_UNIT_TEST(FallbackOnlyBeforeStageTwoInvalidatesCachedCleanReply) {
+        CheckStageTwoWarmup("c", Classify("fallback_grey"), true);
     }
 
     Y_UNIT_TEST(ReplayedHostFallbackDoesNotMoveWarmupCutoff) {

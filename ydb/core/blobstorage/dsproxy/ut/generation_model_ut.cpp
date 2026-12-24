@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <bit>
 #include <iterator>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -186,15 +187,12 @@ void CheckAllPlacements(TState from, TState to) {
     UNIT_ASSERT_C(visited, G::EState_Name(from) << " -> " << G::EState_Name(to));
 }
 
-// The history tests use three domains in each of A, B and C. A checkpoint
-// remembers who could supply the last transition, even across a pool rename.
-// An intact disk can miss entire configurations. In that case it starts
-// recovery with a stale checkpoint and no trusted source mask.
+// An unfinished generation carries the mask of valid incremental sources.
+// A zero mask requires full snapshots, including after a missed configuration.
 struct TCheckpoint {
     TConfig Config;
     ui32 Generation;
-    TMask Sources;
-    ui32 MetadataGeneration;
+    std::optional<TMask> PendingSources;
     ui64 Incarnation = 123;
     ui32 Placement = 1;
     // A replacement cannot contribute the former disk's local snapshot.
@@ -203,7 +201,7 @@ struct TCheckpoint {
 
 TCheckpoint Seed(TState state) {
     const auto config = Configuration(state);
-    return {config, 10, Included(config), 10};
+    return {config, 10, std::nullopt};
 }
 
 struct TProgress {
@@ -247,9 +245,7 @@ public:
         if (generation != Disk.Generation + 1 || !IsAllowedMirror3dcGroupTransition(Disk.Config, next)) {
             return false;
         }
-        if (next != Disk.Config && Disk.Sources) {
-            Disk.Sources = SourcesForTransition(Disk.Config, next);
-        }
+        Disk.PendingSources = Disk.PendingSources ? 0u : SourcesForTransition(Disk.Config, next);
         Disk.Config = next;
         Disk.Generation = generation;
         SoftBarriersSuspended = true;
@@ -262,8 +258,7 @@ public:
         UNIT_ASSERT(std::has_single_bit(self) && (self & All));
         const bool intact = !wiped && !Disk.LostHull && incarnation && Disk.Incarnation == incarnation
             && Disk.Placement == placement;
-        const ui32 checkpoint = intact ? Disk.MetadataGeneration : 0;
-        Disk = {current, generation, 0, checkpoint, incarnation, placement, intact ? 0u : self};
+        Disk = {current, generation, 0u, incarnation, placement, intact ? 0u : self};
         SoftBarriersSuspended = true;
     }
 
@@ -273,21 +268,20 @@ public:
         }
         const auto info = Group(Disk.Config, Disk.Generation);
         bool synced;
-        if (Disk.LostHull || !Disk.MetadataGeneration) {
+        if (Disk.LostHull) {
             // Keep the separate lost-data recovery prerequisite. No self credit.
             const auto peers = progress.Completed() & ~Disk.LostHull;
             synced = info.CheckQuorumForConfiguredGroup(TDisks::CreateFromMask(&info.GetTopology(), peers));
         } else {
-            const bool incremental = Disk.Sources && Disk.MetadataGeneration >= Disk.Generation - 1
-                && CanSync(info, Disk.Sources, progress.Applied & ~progress.Invalidated);
+            const auto sources = Disk.PendingSources.value_or(Included(Disk.Config));
+            const bool incremental = sources && CanSync(info, sources, progress.Applied & ~progress.Invalidated);
             synced = incremental || CanRecoverIntact(Disk.Config, info, progress.Completed());
         }
         if (!synced) {
             return false;
         }
         Disk.LostHull = 0;
-        Disk.MetadataGeneration = Disk.Generation;
-        Disk.Sources = Included(Disk.Config);
+        Disk.PendingSources.reset();
         SoftBarriersSuspended = false;
         return true;
     }
@@ -332,7 +326,7 @@ void CheckHistory(const TScenario& scenario, const TGenerationModel& live, bool 
     // B cannot certify itself with logs alone before inheritance. Complete
     // snapshots must also work across settings-only generation changes.
     for (bool restart : {false, true}) {
-        if (!restart && live.Save().MetadataGeneration == g) {
+        if (!restart && !live.Save().PendingSources) {
             // Loss of peers does not revoke a completed sync in a running process.
             UNIT_ASSERT_C(live.Vote(g, true), trace);
             continue;
@@ -356,7 +350,7 @@ void CheckHistory(const TScenario& scenario, const TGenerationModel& live, bool 
         auto b = base;
         auto incremental = base;
         const bool allowLog = bIncluded && (!scenario.Rejoin || inherited)
-            && base.Save().MetadataGeneration >= g - 1;
+            && base.Save().PendingSources != 0u;
         UNIT_ASSERT_VALUES_EQUAL_C(incremental.Sync({g, B, 0}), allowLog, trace << " B log");
         UNIT_ASSERT_VALUES_EQUAL_C(b.Sync({g, B, B}), bIncluded, trace << " B snapshots");
         auto a = base;
@@ -512,7 +506,8 @@ Y_UNIT_TEST_SUITE(TMirror3dcGenerationModel) {
         // snapshot without B1 does not meet the local Read quorum.
         UNIT_ASSERT(b3.Accept(excluded, 12));
         const TProgress incremental{12, B, 0};
-        UNIT_ASSERT(CanSync(Group(excluded, 12), b3.Save().Sources, B));
+        UNIT_ASSERT(CanSync(Group(excluded, 12), Included(excluded), B));
+        UNIT_ASSERT(b3.Save().PendingSources == 0u);
         UNIT_ASSERT(!incremental.SeesKeep(writers, hull));
         UNIT_ASSERT(!b3.Sync(incremental));
         UNIT_ASSERT(!b3.Sync({12, B, B ^ b1}));
@@ -601,7 +596,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcGenerationModel) {
             UNIT_ASSERT(HasPromotionVotes(next, Group(next, g), live));
             prev = next;
         }
-        UNIT_ASSERT_VALUES_EQUAL(Included(prev), initial.Sources);
+        UNIT_ASSERT_VALUES_EQUAL(Included(prev), Included(initial.Config));
         constexpr TMask writers = A ^ a3;
         const auto solo = Group(Configuration(G::DC_SOLO_INV2), 11);
         UNIT_ASSERT(solo.CheckQuorumForConfiguredGroup(TDisks::CreateFromMask(&solo.GetTopology(), writers)));
@@ -663,8 +658,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcGenerationModel) {
                     UNIT_ASSERT(disk.Accept(state, i));
                 }
                 TGenerationModel restart(disk.Save());
-                UNIT_ASSERT_VALUES_EQUAL(restart.Save().MetadataGeneration, 10u);
-                UNIT_ASSERT_VALUES_EQUAL(restart.Save().Sources, 0u);
+                UNIT_ASSERT(restart.Save().PendingSources == 0u);
                 const TProgress incremental{gen, A, a3};
                 UNIT_ASSERT(!incremental.SeesKeep(writers, writers | a1 | a2));
                 UNIT_ASSERT(!restart.Sync(incremental));

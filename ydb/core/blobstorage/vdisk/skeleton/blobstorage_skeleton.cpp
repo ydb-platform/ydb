@@ -2275,8 +2275,7 @@ namespace NKikimr {
             // sync. Start FullSync even with an adjacent checkpoint. Keep the
             // incremental quorum restricted until snapshots actually arrive.
             const auto included = Mirror3dcIncludedRealms(GInfo->GetMirror3dcState().FailRealmStates);
-            return GenerationSync->RequireMetadataSnapshot ||
-                (GroupConfig.HasMetadataGeneration() && GroupConfig.GetMetadataSourceRealms() != included);
+            return GroupConfig.HasPendingMetadataSourceRealms() && GroupConfig.GetPendingMetadataSourceRealms() != included;
         }
 
         bool CoversInheritedMetadata() const {
@@ -2287,7 +2286,7 @@ namespace NKikimr {
             // already available. After a wipe, require independent snapshots until
             // the new incarnation has completed its first metadata generation.
             auto missing = ~GenerationSync->Peers;
-            if (*DbBirthLsn && !GroupConfig.HasMetadataGeneration()) {
+            if (*DbBirthLsn && !GroupConfig.GetIncarnationGuid()) {
                 missing |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), SelfVDiskId);
             }
             return !TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(config, missing)
@@ -2306,13 +2305,15 @@ namespace NKikimr {
                 const TBlobStorageGroupInfo::TGroupVDisks self(&GInfo->GetTopology(), SelfVDiskId);
                 GenerationSync->Peers |= self;
                 const auto included = Mirror3dcIncludedRealms(GInfo->GetMirror3dcState().FailRealmStates);
-                // The checkpoint is tied to this incarnation and placement.
-                // Keep log-only replies out of the full snapshot quorum.
-                const bool full = GroupConfig.HasMetadataGeneration()
+                // Only an intact Hull and full snapshots with applied tails
+                // can use the current Included realms without source history.
+                const bool full = GroupConfig.GetIncarnationGuid()
                     && GInfo->CheckMetadataQuorumForGroup(GenerationSync->Snapshots | self, included);
                 if (!full) {
-                    const bool quorum = GroupConfig.HasMetadataSourceRealms()
-                        ? GInfo->CheckMetadataQuorumForGroup(GenerationSync->Peers, GroupConfig.GetMetadataSourceRealms())
+                    const ui32 sources = GroupConfig.HasPendingMetadataSourceRealms()
+                        ? GroupConfig.GetPendingMetadataSourceRealms() : included;
+                    const bool quorum = PersistGroupConfig && sources
+                        ? GInfo->CheckMetadataQuorumForGroup(GenerationSync->Peers, sources)
                         : GInfo->CheckQuorumForConfiguredGroup(GenerationSync->Peers);
                     if (!quorum || (GenerationSync->RequireMetadataSnapshot && !CoversInheritedMetadata())) {
                         return;
@@ -2760,7 +2761,7 @@ namespace NKikimr {
                     // GUID publication. An existing LocalFinal needs a matching
                     // binding on disk, even if it predates the first metadata sync.
                     const auto& data = ev->Get()->SyncerData;
-                    if (entry.HasGroupConfig() || !data
+                    if (entry.HasGroupConfig() || GInfo->GroupGeneration != 1 || !data
                             || data->LocalSyncerState.State != NKikimrBlobStorage::TLocalGuidInfo::Empty) {
                         PrepareMetadataSync(entry.GetGroupConfig(), current);
                     }

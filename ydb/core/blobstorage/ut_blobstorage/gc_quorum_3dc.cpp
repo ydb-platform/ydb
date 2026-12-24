@@ -222,7 +222,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                 Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
                     if (dst != Settings.ControllerNodeId && event->GetTypeRewrite() == TEvBlobStorage::EvCommitVDiskMetadata) {
                         const auto& cfg = event->Get<TEvCommitVDiskMetadata>()->GroupConfig;
-                        if (cfg && cfg->HasMetadataGeneration()) {
+                        if (cfg && !cfg->HasPendingMetadataSourceRealms()) {
                             if (!*beforeFirstCheckpoint) {
                                 *beforeFirstCheckpoint = dst;
                             }
@@ -365,12 +365,11 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
             if (dst == node && type == TEv::EvCommitVDiskMetadata) {
                 const auto& cfg = event->Get<TEvCommitVDiskMetadata>()->GroupConfig;
                 if (cfg && cfg->GetCurrentGroup().GetGroupGeneration() == g) {
-                    if (cfg->GetMetadataGeneration() == g) {
+                    if (!cfg->HasPendingMetadataSourceRealms()) {
                         UNIT_ASSERT(release && intact);
                         ready = true;
                     } else {
-                        UNIT_ASSERT(!cfg->HasMetadataSourceRealms());
-                        UNIT_ASSERT_VALUES_EQUAL(cfg->GetMetadataGeneration(), env.Initial->GroupGeneration);
+                        UNIT_ASSERT(NeedsMetadataSnapshot(*cfg));
                     }
                 }
             } else if (dst == node && type == TEv::EvSyncGuidRecoveryDone) {
@@ -532,7 +531,8 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                 }
             } else if (type == TEv::EvCommitVDiskMetadata) {
                 const auto& cfg = event->Get<TEvCommitVDiskMetadata>()->GroupConfig;
-                committed |= cfg && cfg->GetMetadataGeneration() == generation;
+                committed |= cfg && cfg->GetCurrentGroup().GetGroupGeneration() == generation
+                    && !cfg->HasPendingMetadataSourceRealms();
             }
             return true;
         };
@@ -593,13 +593,19 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         std::set<ui32> finals, snapshots;
         bool intact = false;
         bool polled = false;
+        bool release = false;
+        bool voted = false;
+        std::vector<std::unique_ptr<IEventHandle>> delayed;
         Y_DEFER { env.Runtime->FilterFunction = {}; };
         env.Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
             const auto type = event->GetTypeRewrite();
             if (type == TEv::EvVStatusResult && event->Sender.NodeId() == node) {
                 const auto& status = event->Get<TEv::TEvVStatusResult>()->Record;
                 if (status.GetVDiskID().GetGroupGeneration() == generation) {
-                    UNIT_ASSERT(!status.GetDurabilityReplicated());
+                    if (status.GetDurabilityReplicated()) {
+                        UNIT_ASSERT(release);
+                        voted = true;
+                    }
                     polled |= intact;
                 }
             }
@@ -613,7 +619,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                 localFinal = state.Guid.Guid;
                 const auto& cfg = recovered->MetadataEntryPoint.GetGroupConfig();
                 UNIT_ASSERT_VALUES_EQUAL(cfg.GetCurrentGroup().GetGroupGeneration(), env.Initial->GroupGeneration);
-                UNIT_ASSERT(!cfg.HasMetadataGeneration());
+                UNIT_ASSERT(cfg.HasPendingMetadataSourceRealms());
             } else if (type == TEv::EvVDiskGuidObtained) {
                 const auto* reply = event->Get<TEvVDiskGuidObtained>();
                 if (reply->VDiskId.FailRealm != a || reply->VDiskId.GroupGeneration != generation) {
@@ -625,10 +631,12 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
             } else if (type == TEv::EvSyncGuidRecoveryDone) {
                 UNIT_ASSERT_VALUES_EQUAL(finals.size(), 3u);
                 intact = event->Get<TEvSyncGuidRecoveryDone>()->IntactRestart;
-            } else if (type == TEv::EvPeerSyncedForGeneration) {
+            } else if (!release && type == TEv::EvPeerSyncedForGeneration) {
                 const auto* report = event->Get<TEvPeerSyncedForGeneration>();
-                if (report->Peer.GroupGeneration == generation && report->Peer.FailRealm == a && report->HasSnapshot) {
+                if (report->Peer.GroupGeneration == generation && report->Peer.FailRealm == a && report->HasSnapshot
+                        && report->HasGenerationStartLsn) {
                     snapshots.insert(report->Peer.FailDomain);
+                    delayed.push_back(std::move(event));
                 }
                 return false; // GUID recovery alone must not grant durability.
             }
@@ -640,6 +648,13 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         UNIT_ASSERT(localFinal && intact && polled);
         UNIT_ASSERT_VALUES_EQUAL(snapshots.size(), 2u);
         UNIT_ASSERT_VALUES_EQUAL(env.CurrentGroup()->GroupGeneration, generation);
+        release = true;
+        for (auto& event : delayed) {
+            env.Runtime->Schedule(env.Runtime->GetClock(), event.release(), nullptr, node);
+        }
+        env.Sim(TDuration::Minutes(2));
+        UNIT_ASSERT(voted);
+        UNIT_ASSERT(env.CurrentGroup()->GetMirror3dcState().State == G::DC_SOLO_INV1);
     }
 
     enum class ERestartWindow {
@@ -805,8 +820,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
             if (dst == node && type == TEv::EvCommitVDiskMetadata) {
                 const auto& config = event->Get<TEvCommitVDiskMetadata>()->GroupConfig;
                 if (config && config->GetCurrentGroup().GetGroupGeneration() == pending) {
-                    if (config->GetMetadataGeneration() == pending) {
-                        UNIT_ASSERT_VALUES_EQUAL(config->GetMetadataSourceRealms(), 1u << env.Survivor);
+                    if (!config->HasPendingMetadataSourceRealms()) {
                         skeleton = event->Sender;
                         cookie = event->Cookie;
                     }
@@ -1105,15 +1119,16 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
             if (type == TEv::EvCommitVDiskMetadata && env.Realms.at(dst) == b) {
                 const auto& cfg = event->Get<TEvCommitVDiskMetadata>()->GroupConfig;
                 if (cfg && cfg->GetCurrentGroup().GetGroupGeneration() == finalGeneration) {
-                    if (cfg->GetMetadataGeneration() == joined - 1) {
+                    if (cfg->HasPendingMetadataSourceRealms()) {
+                        // B3 missed the rejoin, B1 and B2 missed its sync.
+                        // Both histories require full snapshots after the rename.
+                        UNIT_ASSERT_VALUES_EQUAL(cfg->GetPendingMetadataSourceRealms(), mixedHistory ? 0u : 1u << a);
                         if (mixedHistory && dst == lagging) {
-                            UNIT_ASSERT(!cfg->HasMetadataSourceRealms());
                             sawGap = true;
                         } else {
-                            UNIT_ASSERT_VALUES_EQUAL(cfg->GetMetadataSourceRealms(), 1u << a);
                             adjacent.insert(dst);
                         }
-                    } else if (cfg->GetMetadataGeneration() == finalGeneration) {
+                    } else {
                         UNIT_ASSERT(release);
                         ready.insert(dst);
                     }

@@ -38,9 +38,8 @@ TVDiskGroupConfig MakeVDiskGroupConfig(const TBlobStorageGroupInfo& info, ui64 i
             }
         }
     }
-    if (info.GroupGeneration == 1) {
-        config.SetMetadataSourceRealms(Mirror3dcIncludedRealms(info.GetMirror3dcState().FailRealmStates));
-    }
+    config.SetPendingMetadataSourceRealms(info.GroupGeneration == 1
+        ? Mirror3dcIncludedRealms(info.GetMirror3dcState().FailRealmStates) : 0);
     return config;
 }
 
@@ -91,46 +90,27 @@ void PrepareMetadataSync(const TVDiskGroupConfig& stored, TVDiskGroupConfig& cur
     const auto from = RealmConfiguration(before);
     const auto to = RealmConfiguration(after);
     const ui32 generation = after.GetGroupGeneration();
-    const bool restart = before.GetGroupGeneration() == generation;
-    // A gap invalidates the incremental sources, not a checkpoint of the
-    // same physical Hull. Carry its actual age across restarts until FullSync.
-    const ui32 synced = stored.GetMetadataGeneration();
-    const bool gap = generation > before.GetGroupGeneration() && generation - before.GetGroupGeneration() > 1;
-    if (synced && synced <= before.GetGroupGeneration() && (gap || !stored.HasMetadataSourceRealms())
-            && generation >= before.GetGroupGeneration() && generation - synced > 1) {
-        current.SetMetadataGeneration(synced);
-        return;
-    }
-    if ((restart && from != to) || (!restart && (!generation || before.GetGroupGeneration() != generation - 1))
-            || !IsAllowedMirror3dcGroupTransition(from, to)) {
-        return;
-    }
-
-    const ui32 included = Mirror3dcIncludedRealms(to.Realms);
-    if (from != to) {
-        // An incremental sync after a transition can only rely on the
-        // surviving Included realms. A complete snapshot has its own quorum.
-        current.SetMetadataSourceRealms(Mirror3dcIncludedRealms(from.Realms) & included);
-    } else if (stored.GetMetadataSourceRealms() && !(stored.GetMetadataSourceRealms() & ~included)) {
-        // Restarts and settings-only generation changes do not prove inheritance.
-        current.SetMetadataSourceRealms(stored.GetMetadataSourceRealms());
-    }
-    if (current.GetMetadataSourceRealms() && stored.GetMetadataGeneration()
-            && stored.GetMetadataGeneration() <= before.GetGroupGeneration()) {
-        current.SetMetadataGeneration(stored.GetMetadataGeneration());
+    if (before.GetGroupGeneration() == generation && from == to) {
+        // A restart preserves the exact restriction, including a required FullSync.
+        if (stored.HasPendingMetadataSourceRealms()) {
+            current.SetPendingMetadataSourceRealms(stored.GetPendingMetadataSourceRealms());
+        } else {
+            current.ClearPendingMetadataSourceRealms();
+        }
+    } else if (generation && before.GetGroupGeneration() == generation - 1
+            && !stored.HasPendingMetadataSourceRealms() && IsAllowedMirror3dcGroupTransition(from, to)) {
+        // Only a completed predecessor permits incremental sync. This also
+        // applies to settings changes with identical roles.
+        current.SetPendingMetadataSourceRealms(Mirror3dcIncludedRealms(from.Realms) & Mirror3dcIncludedRealms(to.Realms));
     }
 }
 
 void MarkMetadataSynced(TVDiskGroupConfig& config) {
-    const auto& group = config.GetCurrentGroup();
-    config.SetMetadataGeneration(group.GetGroupGeneration());
-    config.SetMetadataSourceRealms(Mirror3dcIncludedRealms(RealmConfiguration(group).Realms));
+    config.ClearPendingMetadataSourceRealms();
 }
 
 bool NeedsMetadataSnapshot(const TVDiskGroupConfig& config) {
-    const ui32 generation = config.GetCurrentGroup().GetGroupGeneration();
-    const ui32 synced = config.GetMetadataGeneration();
-    return generation > 1 && (synced != generation && synced != generation - 1);
+    return config.HasPendingMetadataSourceRealms() && !config.GetPendingMetadataSourceRealms();
 }
 
 bool CanConfirmLocalFinal(const TVDiskGroupConfig& config, ui32 selfRealm) {

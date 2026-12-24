@@ -138,8 +138,7 @@ Y_UNIT_TEST(OnlySurvivingSourcesUntilDurableSync) {
             auto next = ConfigFor(G::DC_FAILURE_INV1, generation);
             UNIT_ASSERT(CanStartWithGroupConfig(restored, next));
             PrepareMetadataSync(restored, next);
-            UNIT_ASSERT_VALUES_EQUAL(next.GetMetadataGeneration(), 10);
-            UNIT_ASSERT_VALUES_EQUAL(next.GetMetadataSourceRealms(), 0b001u);
+            UNIT_ASSERT_VALUES_EQUAL(next.GetPendingMetadataSourceRealms(), generation == 11 ? 0b001u : 0u);
             UNIT_ASSERT_VALUES_EQUAL(NeedsMetadataSnapshot(next), generation > 11);
             UNIT_ASSERT(CanConfirmLocalFinal(next, 0));
             // The rejoined realm may confirm its GUID before inheriting metadata.
@@ -149,8 +148,7 @@ Y_UNIT_TEST(OnlySurvivingSourcesUntilDurableSync) {
         MarkMetadataSynced(disk);
         auto restart = ConfigFor(G::DC_FAILURE_INV1, 13);
         PrepareMetadataSync(disk, restart);
-        UNIT_ASSERT_VALUES_EQUAL(restart.GetMetadataGeneration(), 13);
-        UNIT_ASSERT_VALUES_EQUAL(restart.GetMetadataSourceRealms(), 0b011u);
+        UNIT_ASSERT(!restart.HasPendingMetadataSourceRealms());
         UNIT_ASSERT(!NeedsMetadataSnapshot(restart));
         UNIT_ASSERT(CanConfirmLocalFinal(restart, 1));
         UNIT_ASSERT(!CanConfirmLocalFinal(restart, 2));
@@ -171,8 +169,10 @@ Y_UNIT_TEST(EveryTransitionUsesPhysicalIncludedIntersection) {
             }
         }
         UNIT_ASSERT(expected);
-        UNIT_ASSERT_VALUES_EQUAL(after.GetMetadataSourceRealms(), expected);
-        UNIT_ASSERT_VALUES_EQUAL(after.GetMetadataGeneration(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetPendingMetadataSourceRealms(), expected);
+        auto missed = ConfigFor(edge.To, 9);
+        PrepareMetadataSync(after, missed);
+        UNIT_ASSERT(NeedsMetadataSnapshot(missed));
     }
 }
 
@@ -182,8 +182,6 @@ Y_UNIT_TEST(IntactGapAllowsGuidConfirmationButStillRequiresSnapshot) {
     MarkMetadataSynced(before);
     auto check = [&](TVDiskGroupConfig next) {
         PrepareMetadataSync(before, next);
-        UNIT_ASSERT(!next.HasMetadataGeneration());
-        UNIT_ASSERT(!next.HasMetadataSourceRealms());
         UNIT_ASSERT(NeedsMetadataSnapshot(next));
         UNIT_ASSERT(!CanConfirmLocalFinal(next, 0));
         auto restart = next;
@@ -196,8 +194,6 @@ Y_UNIT_TEST(IntactGapAllowsGuidConfirmationButStillRequiresSnapshot) {
     for (ui32 generation : {12u, 13u}) {
         auto restarted = ConfigFor(G::DC_FAILURE_INV1, generation);
         PrepareMetadataSync(gap, restarted);
-        UNIT_ASSERT_VALUES_EQUAL(restarted.GetMetadataGeneration(), 10);
-        UNIT_ASSERT(!restarted.HasMetadataSourceRealms());
         UNIT_ASSERT(NeedsMetadataSnapshot(restarted));
         UNIT_ASSERT(CanConfirmLocalFinal(restarted, 0));
         gap = std::move(restarted);
@@ -217,7 +213,7 @@ Y_UNIT_TEST(IntactGapAllowsGuidConfirmationButStillRequiresSnapshot) {
     UNIT_ASSERT(!CanConfirmLocalFinal(wipe, 0));
     auto first = ConfigFor(G::NORMAL, 1);
     UNIT_ASSERT(!NeedsMetadataSnapshot(first));
-    UNIT_ASSERT_VALUES_EQUAL(first.GetMetadataSourceRealms(), 0b111u);
+    UNIT_ASSERT_VALUES_EQUAL(first.GetPendingMetadataSourceRealms(), 0b111u);
 }
 
 Y_UNIT_TEST(LocalFinalSurvivesGapBeforeFirstMetadataCheckpoint) {
@@ -226,7 +222,6 @@ Y_UNIT_TEST(LocalFinalSurvivesGapBeforeFirstMetadataCheckpoint) {
     for (ui32 generation : {3u, 3u, 4u}) {
         auto current = ConfigFor(G::DC_FAILURE_INV1, generation);
         PrepareMetadataSync(disk, current);
-        UNIT_ASSERT(!current.HasMetadataGeneration() && !current.HasMetadataSourceRealms());
         UNIT_ASSERT(NeedsMetadataSnapshot(current));
         UNIT_ASSERT(CanConfirmLocalFinal(current, 0));
         UNIT_ASSERT(!CanConfirmLocalFinal(current, 2));
@@ -246,8 +241,8 @@ Y_UNIT_TEST(ElectionCommitPreservesMetadataCheckpoint) {
     fixture.Send(sender, msg, 1);
     auto first = fixture.GrabLog();
     const auto pending = fixture.Decode(first).GetGroupConfig();
-    UNIT_ASSERT_VALUES_EQUAL(pending.GetMetadataSourceRealms(), 1);
-    UNIT_ASSERT_VALUES_EQUAL(pending.GetMetadataGeneration(), 10);
+    UNIT_ASSERT_VALUES_EQUAL(pending.GetPendingMetadataSourceRealms(), 1);
+    UNIT_ASSERT(pending.HasPendingMetadataSourceRealms());
 
     auto* synced = NActors::NewEvent<TEvCommitVDiskMetadata>();
     synced->GroupConfig = pending;
@@ -258,8 +253,7 @@ Y_UNIT_TEST(ElectionCommitPreservesMetadataCheckpoint) {
     UNIT_ASSERT_VALUES_EQUAL(fixture.GrabDone(sender)->Cookie, 1);
     auto second = fixture.GrabLog();
     const auto committed = fixture.Decode(second).GetGroupConfig();
-    UNIT_ASSERT_VALUES_EQUAL(committed.GetMetadataSourceRealms(), 3);
-    UNIT_ASSERT_VALUES_EQUAL(committed.GetMetadataGeneration(), 11);
+    UNIT_ASSERT(!committed.HasPendingMetadataSourceRealms());
     UNIT_ASSERT_VALUES_EQUAL(committed.GetIncarnationGuid(), 123);
     UNIT_ASSERT_VALUES_EQUAL(committed.GetCurrentGroup().GetGroupGeneration(), 11);
     fixture.Complete(second);

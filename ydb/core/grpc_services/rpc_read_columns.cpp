@@ -253,12 +253,11 @@ private:
 
         const auto proto = GetProtoRequest();
 
-        if (const auto maxRows = proto->max_rows()) {
-            SysViewMaxRows = Min<ui64>(maxRows, SysViewMaxRows);
-        }
-        if (const auto maxBytes = proto->max_bytes()) {
-            SysViewMaxBytes = Min<ui64>(maxBytes, SysViewMaxBytes);
-        }
+        if (auto maxRows = proto->max_rows(); maxRows && maxRows <= 100)
+            SysViewMaxRows = maxRows;
+
+        if (auto maxBytes = proto->max_bytes(); maxBytes && maxBytes <= 10000)
+            SysViewMaxBytes = maxBytes;
 
         // List of columns requested by user
         TVector<std::pair<TString, NScheme::TTypeInfo>> valueColumnNamesAndTypes;

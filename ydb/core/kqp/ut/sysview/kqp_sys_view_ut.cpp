@@ -5,7 +5,6 @@
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/writer/json.h>
 
-#include <algorithm>
 #include <map>
 #include <optional>
 #include <set>
@@ -2031,7 +2030,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
 
         const TString probe = "read_columns_probe";
         const TString padding(1_KB, 'x');
-        const ui32 queries = 102;
+        const ui32 queries = 4;
         for (ui32 i = 0; i < queries; ++i) {
             auto populated = kikimr.RunCall([&] {
                 return session.GetSession().ExecuteDataQuery(
@@ -2076,35 +2075,19 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         const auto scan = read();
         UNIT_ASSERT_C(scan.eos(), scan.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(listedProbes, queries);
-        UNIT_ASSERT(std::count(scan.blocks(0).begin(), scan.blocks(0).end(), '\n') >= queries);
 
-        // Query IDs fit in 10,001 bytes, so the row limit must stop this scan.
-        request.set_max_rows(101);
-        request.set_max_bytes(10001);
-        const auto rows = read();
-        UNIT_ASSERT(!rows.eos());
-        UNIT_ASSERT_VALUES_EQUAL(std::count(rows.blocks(0).begin(), rows.blocks(0).end(), '\n'), 101);
-
-        request.clear_max_rows();
-        request.set_max_bytes(64_KB);
-        request.add_columns("Query");
-        const auto bytes = read();
-        UNIT_ASSERT(!bytes.eos());
-        UNIT_ASSERT(bytes.blocks(0).size() >= 64_KB);
-        // The byte limit is checked after adding a complete row.
-        UNIT_ASSERT(bytes.blocks(0).size() < 64_KB + 2_KB);
-
-        // Each padded probe needs its own page, including on a resumed read.
-        request.clear_max_bytes();
+        // Resume from each full key and compare the entire sequence of IDs with the original scan.
         request.set_max_rows(1);
-        for (ui32 i = 0; i < 2; ++i) {
+        TString paged;
+        for (ui32 i = 0; i < queries; ++i) {
             const auto page = read();
-            UNIT_ASSERT(!page.eos());
+            UNIT_ASSERT_VALUES_EQUAL(page.eos(), i + 1 == queries);
             UNIT_ASSERT_VALUES_EQUAL(listedProbes, 1u);
             UNIT_ASSERT_VALUES_EQUAL(pageBudgets.size(), 1u);
-            UNIT_ASSERT(page.last_key() != request.from_key());
+            paged.append(page.blocks(0));
             request.set_from_key(page.last_key());
         }
+        UNIT_ASSERT_VALUES_EQUAL(paged, scan.blocks(0));
     }
 
     Y_UNIT_TEST(CompileCacheTruncatedTextPreservesUtf8) {

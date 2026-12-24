@@ -312,15 +312,55 @@ test('a rerun that fails to refresh its upload cannot republish the earlier rece
   ]);
 });
 
-test('rerunning only the publisher cannot restore an older report after a reused failed job', async t => {
-  const { args, writes, jobs, write } = await fixture(t);
-  args.suites = ['cli'];
-  args.attempt = 3;
-  jobs.push(coverageJob('CLI coverage', 'failure', earlier));
+test('rerunning only the publisher can recover LCOV saved before a failed upload', async t => {
+  const { args, writes, write } = await fixture(t);
+  args.suites = ['cli', 'cpp_sdk'];
+  args.attempt = 2;
+  const actions = args.github.rest.actions;
+  actions.getWorkflowRunAttempt = async ({ attempt_number }) =>
+    ({ data: { run_started_at: attempt_number === 1 ? earlier : cutoff } });
+  const requests = [];
+  actions.listJobsForWorkflowRunAttempt = async ({ attempt_number }) => {
+    requests.push(attempt_number);
+    return { data: { jobs: ['CLI coverage', 'SDK coverage'].map(name =>
+      ({ ...coverageJob(name, 'failure', earlier), run_attempt: attempt_number })) } };
+  };
   await write('cli', 'success', 'patch 100% (target 80%)', 'cli-456-1');
-  await assert.rejects(publish(args), /Missing or invalid patch coverage results: cli/);
-  assert.equal(writes[0].state, 'error');
-  assert.equal(writes[0].target_url, runUrl + '456/attempts/3');
+  await write('cpp_sdk', 'failure', 'patch 70% (target 80%)', 'cpp_sdk-456-1');
+  await publish(args);
+  assert.deepEqual(requests, [2, 1]);
+  assert.deepEqual(writes.map(({ state, target_url }) => [state, target_url]), [
+    ['success', runUrl + '456/attempts/1'], ['failure', runUrl + '456/attempts/1'],
+  ]);
+});
+
+test('a copied failure cannot revive an earlier or unverified LCOV report', async t => {
+  const job = coverageJob('CLI coverage', 'failure', earlier);
+  const stale = coverageJob('CLI coverage', 'failure', '2026-03-06T13:30:00Z');
+  for (const [source, copy] of [
+    [job, coverageJob('CLI coverage', 'failure', '2026-03-06T14:30:00Z')], // attempt 2 failed before saving LCOV
+    [stale, stale], // the receipt attempt did not execute this job either
+    [{ ...job, conclusion: 'success' }, job],
+    [job, { ...job, completed_at: '2026-03-06T14:30:00Z' }],
+    [{ ...job, started_at: null }, { ...job, started_at: null }],
+    [{ ...job, started_at: 0 }, { ...job, started_at: 0 }],
+    [null, job], // previous attempt unavailable
+  ]) {
+    const { args, writes, write } = await fixture(t);
+    args.suites = ['cli'];
+    args.attempt = 3;
+    const actions = args.github.rest.actions;
+    actions.getWorkflowRunAttempt = async ({ attempt_number }) =>
+      ({ data: { run_started_at: attempt_number === 1 ? earlier : cutoff } });
+    actions.listJobsForWorkflowRunAttempt = async ({ attempt_number }) => {
+      if (attempt_number === 1 && !source) throw new Error('Jobs API down');
+      return { data: { jobs: [attempt_number === 1 ? source : copy] } };
+    };
+    await write('cli', 'success', 'patch 100% (target 80%)', 'cli-456-1');
+    await assert.rejects(publish(args), /Missing or invalid patch coverage results: cli/);
+    assert.equal(writes[0].state, 'error');
+    assert.equal(writes[0].target_url, runUrl + '456/attempts/3');
+  }
 });
 
 test('an unverifiable stale receipt is not accepted when the jobs API is down', async t => {

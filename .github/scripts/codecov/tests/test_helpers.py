@@ -1137,12 +1137,11 @@ new AsyncFunction('github', 'context', 'core', input.script)(
                         encoding="utf-8",
                     )
                     fake_cli.chmod(0o755)
-                    # Replace only the network client; exercise the actual
-                    # staging helper, YAML shell and receipt writer together.
+                    # Keep both external services offline; the PR guard is tested separately.
                     script = upload["run"].replace(
                         "python3 .github/scripts/codecov/upload_coverage.py",
                         f"python3 .github/scripts/codecov/upload_coverage.py --cli {fake_cli}",
-                    )
+                    ).replace('--verify-pr "${PR_NUMBER}" "${COMMIT_SHA}"', '')
                     subprocess.run(["bash", "-c", pin["run"]], env=env, cwd=GITHUB_DIR.parent,
                                    text=True, capture_output=True, check=True)
                     receipt_path = Path(tmp) / f"codecov-upload-{suite}.json"
@@ -1165,6 +1164,7 @@ new AsyncFunction('github', 'context', 'core', input.script)(
                                                     text=True, capture_output=True, check=True)
                         args = invocation.stdout.splitlines()
                         self.assertEqual("--allow-transient-failure" in args[:args.index("--")], bool(pr))
+                        self.assertEqual("--verify-pr" in args[:args.index("--")], bool(pr))
                         self.assertEqual("--pull-request-number" in args, bool(pr))
                         expected = report_path if pr else Path(tmp) / "coverage.lcov"
                         self.assertEqual(args[args.index("--report") + 1], str(expected))

@@ -372,6 +372,7 @@ runs:
       shell: bash
       env:
         CODECOV_TOKEN: ${{ inputs.codecov_token }}
+        PR_CHECK_TOKEN: ${{ inputs.pr_number != '' && inputs.github_token || '' }}
         OUT: ${{ steps.ya.outputs.out_dir }}
         FLAG: ${{ steps.suite.outputs.flag }}
         SUITE: ${{ inputs.suite }}
@@ -407,7 +408,8 @@ runs:
         # Needed so Codecov attaches the upload to the PR (statuses / comment), not only the commit.
         if [ -n "${PR_NUMBER}" ]; then
           # Only PRs have an independent, verified local verdict. Keep main strict.
-          report_args=(--report "${RUNNER_TEMP}/codecov-upload-${SUITE}.lcov" --allow-transient-failure)
+          report_args=(--report "${RUNNER_TEMP}/codecov-upload-${SUITE}.lcov" --allow-transient-failure
+                       --verify-pr "${PR_NUMBER}" "${COMMIT_SHA}")
           upload_args+=(--pull-request-number "${PR_NUMBER}")
         fi
         python3 .github/scripts/codecov/upload_coverage.py \

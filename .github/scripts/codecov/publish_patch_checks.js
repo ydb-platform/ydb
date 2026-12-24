@@ -47,7 +47,7 @@ async function readResult(resultDir, suite, run) {
   const localTotal = Number.isSafeInteger(totals?.lines) && totals.lines > 0 &&
     Number.isSafeInteger(totals.hits) && totals.hits >= 0 && totals.hits <= totals.lines
     ? Math.round((totals.hits / totals.lines) * 10000) : null;
-  // Commit statuses have no neutral state. Test-only PRs still have an
+  // Commit statuses have no neutral state. Test-only PRs still have a
   // local report and can improve overall coverage without a patch score.
   return {
     state: conclusion === 'neutral' ? 'success' : conclusion,
@@ -142,24 +142,43 @@ module.exports = async function publishPatchChecks({
     }
   }));
 
-  let jobs = new Map();
-  if (results.some(({ result }) => result?.receiptAttempt !== attempt)) {
-    try {
-      jobs = await coverageJobsForAttempt(github, { owner, repo }, version);
-    } catch (error) {
-      core.warning(`Could not get coverage job details: ${error.message}`);
+  const attempts = new Map();
+  function jobsFor(number) {
+    if (!attempts.has(number)) {
+      attempts.set(number, coverageJobsForAttempt(github, { owner, repo }, { run, attempt: number })
+        .catch(error => {
+          core.warning(`Could not get coverage jobs for attempt ${number}: ${error.message}`);
+          return new Map();
+        }));
     }
+    return attempts.get(number);
   }
-  const pending = results.map(({ suite, result, error }) => {
-    const job = jobs.get(suite);
-    const reused = attempt > 1 && job?.executed === false;
-    if (result?.receiptAttempt === attempt || (reused && job.job.conclusion === 'success' &&
-        result?.receiptAttempt > 0 && result.receiptAttempt < attempt)) {
-      return { suite, result, reused };
+  const jobs = results.some(({ result }) => result?.receiptAttempt !== attempt)
+    ? await jobsFor(attempt) : new Map();
+  const pending = await Promise.all(results.map(async ({ suite, result, error }) => {
+    const entry = jobs.get(suite);
+    const reused = attempt > 1 && entry?.executed === false;
+    const receipt = result?.receiptAttempt;
+    if (receipt === attempt) return { suite, result, reused };
+    if (reused && receipt > 0 && receipt < attempt) {
+      const copy = entry.job;
+      if (copy.conclusion === 'success') return { suite, result, reused };
+      // Publication can fail after LCOV was saved. A later run may instead
+      // have failed before saving anything, leaving a stale artifact behind.
+      if (copy.conclusion === 'failure' && (copy.run_attempt == null || copy.run_attempt === attempt) &&
+          typeof copy.started_at === 'string' && typeof copy.completed_at === 'string' &&
+          Date.parse(copy.started_at) <= Date.parse(copy.completed_at)) {
+        const source = (await jobsFor(receipt)).get(suite);
+        if (source?.executed === true && source.job.conclusion === 'failure' &&
+            (source.job.run_attempt == null || source.job.run_attempt === receipt) &&
+            source.job.started_at === copy.started_at && source.job.completed_at === copy.completed_at) {
+          return { suite, result, reused };
+        }
+      }
     }
     return { suite, reused, error: error ?? new Error(
-      `No valid report receipt for workflow attempt ${attempt} (found ${result?.receiptAttempt ?? 'none'})`) };
-  });
+      `No valid report receipt for workflow attempt ${attempt} (found ${receipt ?? 'none'})`) };
+  }));
   const suffixes = owner === 'ydb-platform' && repo === 'ydb'
     ? await projectSuffixes(fetchImpl, base, head, pending.filter(item => item.result))
     : new Map();

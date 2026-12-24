@@ -61,6 +61,7 @@ class UploadCoverageTest(unittest.TestCase):
             "data = {'cwd': str(root), 'args': sys.argv[1:], 'files': files, "
             "'git_env': {k: v for k, v in os.environ.items() if k.startswith('GIT_')}, "
             "'token_available': bool(os.environ.get('CODECOV_TOKEN'))}\n"
+            "assert 'PR_CHECK_TOKEN' not in os.environ\n"
             "capture = pathlib.Path(os.environ['VALIDATION_CAPTURE_PATH'])\n"
             "previous = json.loads(capture.read_text()) if capture.exists() else {}\n"
             "attempt = previous.pop('attempt', 0) + 1\n"
@@ -77,7 +78,8 @@ class UploadCoverageTest(unittest.TestCase):
             "        subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
             "        sys.exit(0)\n"
             "    time.sleep(30)\n"
-            "print('Sending upload (1234 bytes) to storage')\n"
+            "if not os.environ.get('VALIDATION_FAIL_BEFORE_PUT'):\n"
+            "    print('Sending upload (1234 bytes) to storage')\n"
             "errors = json.loads(os.environ['VALIDATION_ERRORS'])\n"
             "if attempt <= len(errors):\n"
             "    print('https://storage.example/report?signature=secret-query ' "
@@ -118,12 +120,13 @@ class UploadCoverageTest(unittest.TestCase):
             "--name", "cli-123-2", "--pull-request-number", "456", *extra,
         ]
 
-    def invoke(self, *extra: str, errors=(), hang: str = "", allow_transient=False) -> tuple[int, str]:
+    def invoke(self, *extra: str, errors=(), hang: str = "", allow_transient=False, verify=False) -> tuple[int, str]:
         self.capture.unlink(missing_ok=True)
         env = {
             "VALIDATION_CAPTURE_PATH": str(self.capture),
             "GITHUB_STEP_SUMMARY": str(self.summary),
             "CODECOV_TOKEN": "secret-repository-token",
+            "PR_CHECK_TOKEN": "test-github-token", "GITHUB_REPOSITORY": "owner/repository",
             "GIT_DIR": str(self.root / ".git"),
             "GIT_WORK_TREE": str(self.root),
             "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.worktree",
@@ -133,6 +136,8 @@ class UploadCoverageTest(unittest.TestCase):
         }
         output = io.StringIO()
         flags = ["--allow-transient-failure"] if allow_transient else []
+        if verify:
+            flags.extend(["--verify-pr", "456", "a" * 40])
         with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(output), mock.patch("time.sleep"):
             code = upload_coverage.main(flags + self.arguments(*extra))
         return code, output.getvalue()
@@ -255,6 +260,47 @@ class UploadCoverageTest(unittest.TestCase):
         self.assertNotIn("::error", output)
         self.assertNotIn("secret-query", output)
         self.assertIn("Result: success", self.summary.read_text())
+
+    @mock.patch("upload_coverage.http.client.HTTPSConnection")
+    def test_verifies_pr_before_every_upload_and_stops_if_superseded(self, connect) -> None:
+        connection = connect.return_value
+        response = connection.getresponse.return_value
+        response.status = 200
+        current = {"state": "open", "base": {"ref": "main"}, "head": {"sha": "a" * 40}}
+        changed = dict(current, head={"sha": "b" * 40})
+        response.read.side_effect = [json.dumps(current), json.dumps(changed)]
+        code, output = self.invoke(errors=[EXPIRED], verify=True)
+        self.assertEqual(code, 0)
+        self.assertIn("Skipped", output)
+        self.assertEqual(connection.request.call_count, 2)
+        self.assertEqual(connection.request.call_args.args, ("GET", "/repos/owner/repository/pulls/456"))
+        self.assertEqual(json.loads(self.capture.read_text())["attempt"], 1)
+        self.assertNotIn("test-github-token", output)
+
+        response.read.side_effect = [json.dumps(dict(current, base={"ref": "other"}))]
+        code, output = self.invoke(verify=True)
+        self.assertEqual(code, 0)
+        self.assertFalse(self.capture.exists())
+        response.status = 403
+        code, output = self.invoke(verify=True, allow_transient=True)
+        self.assertEqual(code, 1)
+        self.assertIn("HTTP 403", output)
+        self.assertFalse(self.capture.exists())
+
+    def test_cli_exhausts_its_own_post_or_put_retries(self) -> None:
+        for before_put in (True, False):
+            with self.subTest(before_put=before_put), mock.patch.dict(
+                os.environ, VALIDATION_FAIL_BEFORE_PUT="1" if before_put else "",
+            ):
+                error = "Exception: Request failed after too many retries. URL: https://storage.example/file?sig=private"
+                code, output = self.invoke(errors=[error] * 3, allow_transient=True)
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(self.capture.read_text())["attempt"], 3)
+                self.assertIn("::warning title=Codecov publication::", output)
+                self.assertNotIn("sig=private", output + self.summary.read_text())
+                code, output = self.invoke(errors=[error, "401 Unauthorized"], allow_transient=True)
+                self.assertEqual(code, 7)
+                self.assertEqual(json.loads(self.capture.read_text())["attempt"], 2)
 
     def test_local_verdict_allows_exhausted_transient_failures_only(self) -> None:
         code, output = self.invoke(errors=[EXPIRED] * 3, allow_transient=True)

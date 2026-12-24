@@ -1,5 +1,6 @@
 #include "binary_change_record.h"
 
+#include <ydb/core/protos/base.pb.h>
 #include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>

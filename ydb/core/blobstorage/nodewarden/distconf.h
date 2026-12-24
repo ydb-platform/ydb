@@ -1050,6 +1050,7 @@ namespace NKikimr::NStorage {
 
         TBindQueue StaticBindQueue;
         THashMap<TActorId, TActorId> DynamicConfigSubscribers; // <session id> -> <actor id>
+        THashMap<ui32, TActorId> DisconnectConfigSessions; // last session sent the current DISCONNECTED config per dynamic node
         ui32 ConnectedToStaticNode = 0;
         TActorId StaticNodeSessionId;
         bool ReconnectScheduled = false;

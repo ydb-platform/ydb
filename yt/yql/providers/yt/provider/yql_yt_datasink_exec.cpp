@@ -883,7 +883,10 @@ private:
                 type = NCommon::TypeToYsonNode(rowSpec.GetExtendedType(ctx));
             }
 
-            const bool useRpcWriter = config->UseRPCWriterInDQ.Get(clusterStr).GetOrElse(DEFAULT_USE_RPC_WRITER_IN_DQ);
+            const auto dqWriterOptions = NDqs::MakeDqWriterOptions(
+                config->UseRPCWriterInDQ.Get(clusterStr).GetOrElse(DEFAULT_USE_RPC_WRITER_IN_DQ),
+                config->DQRPCWriterTimeout.Get(clusterStr));
+
             // These settings will be passed to YT peephole callback from DQ
             auto settings = Build<TCoNameValueTupleList>(ctx, delegatedNode->Pos())
                 .Add()
@@ -920,7 +923,7 @@ private:
                 .Build()
                 .Add()
                     .Name().Value("yt_dq_writer_options", TNodeFlags::Default).Build()
-                    .Value<TCoAtom>().Value(NDqs::SerializeDqWriterOptions(useRpcWriter)).Build()
+                    .Value<TCoAtom>().Value(NYT::NodeToYsonString(dqWriterOptions)).Build()
                 .Build()
                 .Done().Ptr();
 

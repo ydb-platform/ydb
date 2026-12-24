@@ -30,8 +30,8 @@ Y_UNIT_TEST_SUITE(LocalYdbProxy) {
         });
         auto settings = NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true)
             .Deadline(NYdb::TDeadline::AfterDuration(TDuration::Seconds(5)));
-        runtime.Send(new IEventHandle(proxy, env.GetSender(),
-            new TEvYdbProxy::TEvDescribeConsumerRequest("/Root/topic", "consumer", settings)), 0, /* viaActorSystem */ true);
+        runtime.Send(IEventHandle::Create(proxy, env.GetSender(),
+            NActors::NewEvent<TEvYdbProxy::TEvDescribeConsumerRequest>("/Root/topic", "consumer", settings)), 0, /* viaActorSystem */ true);
 
         const auto response = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeConsumerResponse>(
             env.GetSender(), TDuration::Seconds(10));
@@ -43,14 +43,14 @@ Y_UNIT_TEST_SUITE(LocalYdbProxy) {
     Y_UNIT_TEST(DescribeConsumer) {
         TEnv<> env;
         const auto created = env.Send<TEvYdbProxy::TEvCreateTopicResponse>(env.GetYdbProxy(),
-            new TEvYdbProxy::TEvCreateTopicRequest("/Root/topic",
+            NActors::NewEvent<TEvYdbProxy::TEvCreateTopicRequest>("/Root/topic",
                 NYdb::NTopic::TCreateTopicSettings().BeginAddConsumer().ConsumerName("consumer").EndAddConsumer()));
         UNIT_ASSERT(created->Get()->Result.IsSuccess());
 
         const auto local = env.GetRuntime().Register(CreateLocalYdbProxy("/Root"));
         auto describe = [&](const NYdb::NTopic::TDescribeConsumerSettings& settings) {
             return env.Send<TEvYdbProxy::TEvDescribeConsumerResponse>(local,
-                new TEvYdbProxy::TEvDescribeConsumerRequest("/Root/topic", "consumer", settings));
+                NActors::NewEvent<TEvYdbProxy::TEvDescribeConsumerRequest>("/Root/topic", "consumer", settings));
         };
         auto reply = describe({});
         UNIT_ASSERT(reply->Get()->Result.IsSuccess());

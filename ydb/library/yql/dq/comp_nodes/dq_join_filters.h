@@ -105,8 +105,6 @@ class TPackedTuplePairFilter {
             const auto& types = columnTypes.SelectSide(side);
             const size_t args = Filters_.Args.SelectSide(side).size();
             if (args == 0) {
-                MKQL_ENSURE(!Filters_.OneSide.SelectSide(side),
-                            "A join filter of the " << AsString(side) << " side has no arguments to bind a row to");
                 continue;
             }
             MKQL_ENSURE(args == types.size(), "Join filter takes " << args << " arguments but the "
@@ -172,14 +170,12 @@ class TPackedTuplePairFilter {
     };
 
     bool BindAndCheck(ESide side, TSingleTuple row) {
-        auto& decoder = Decoders_.SelectSide(side);
-        if (!decoder) {
-            return true;
-        }
-        const NUdf::TUnboxedValue* values = decoder->Decode(row);
-        const auto& args = Filters_.Args.SelectSide(side);
-        for (size_t i = 0; i < args.size(); ++i) {
-            args[i]->SetValue(*Ctx_, NUdf::TUnboxedValue(values[i]));
+        if (auto& decoder = Decoders_.SelectSide(side)) {
+            const NUdf::TUnboxedValue* values = decoder->Decode(row);
+            const auto& args = Filters_.Args.SelectSide(side);
+            for (size_t i = 0; i < args.size(); ++i) {
+                args[i]->SetValue(*Ctx_, NUdf::TUnboxedValue(values[i]));
+            }
         }
         IComputationNode* body = Filters_.OneSide.SelectSide(side);
         return !body || Eval(body);

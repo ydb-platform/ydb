@@ -106,16 +106,14 @@ struct TEvContinueRequest: public NActors::TEventLocal<TEvContinueRequest, TWork
     {
     }
 
-    bool IsDiskFull() const {
-        if (Issues.Empty() || Issues.Size() > 1) {
-            return false;
-        }
-
-        const auto& issue = *Issues.begin();
-
+    static bool IsDiskFullIssue(const NYql::TIssue& issue) {
         return issue.GetCode() == NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED ||
                issue.GetCode() == NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED ||
                issue.GetCode() == NYql::TIssuesIds::KIKIMR_DISK_GROUP_OUT_OF_SPACE;
+    }
+
+    bool IsDiskFull() const {
+        return Issues.Size() == 1 && IsDiskFullIssue(*Issues.begin());
     }
 
     enum class EAdmissionResult {

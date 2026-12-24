@@ -179,6 +179,7 @@ struct TSharedPageCacheMock {
         config.SetMemoryLimit(DefaultMemoryLimit);
         config.SetAsyncQueueInFlyLimit(19); // 2 in-fly pages
         config.SetInMemoryInFlyLimit(10 * PAGE_TOTAL_SIZE);
+        config.SetTryKeepInMemoryMaxRatio(1.0);
         return config;
     }
 
@@ -3158,7 +3159,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
     Y_UNIT_TEST(InMemory_MaxRatioPreservesRegularCapacity) {
         for (ui32 collectionPages : {1u, 4u}) {
             auto config = TSharedPageCacheMock::DefaultConfig();
-            config.SetTryKeepInMemoryMaxRatio(0.5);
+            config.ClearTryKeepInMemoryMaxRatio();
             TSharedPageCacheMock sharedCache(config);
             sharedCache.Collection1 = MakeIntrusiveConst<TPageCollectionMock>(1ul, collectionPages);
 
@@ -3332,7 +3333,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             config.SetTryKeepInMemoryMaxRatio(ratio);
             TSharedPageCacheMock sharedCache(config);
             sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1, ECacheMode::TryKeepInMemory);
-            sharedCache.CheckFetches({TFetch{40, sharedCache.Collection1, {_P(0), _P(1), _P(2), _P(3)}}});
+            sharedCache.CheckFetches({TFetch{20, sharedCache.Collection1, {_P(0), _P(1)}}});
         }
     }
 
@@ -3343,15 +3344,16 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             auto* config = bootstrap
                 ? appConfig.MutableBootstrapConfig()->MutableSharedCacheConfig()
                 : appConfig.MutableSharedCacheConfig();
-            config->SetTryKeepInMemoryMaxRatio(0.5);
+            config->SetMemoryLimit(2 * PAGE_TOTAL_SIZE);
+            config->SetTryKeepInMemoryMaxRatio(0.25);
             sharedCache.UpdateConfig(appConfig);
 
             config->SetTryKeepInMemoryMaxRatio(std::numeric_limits<double>::quiet_NaN());
-            config->SetMemoryLimit(2 * PAGE_TOTAL_SIZE);
+            config->SetMemoryLimit(4 * PAGE_TOTAL_SIZE);
             sharedCache.UpdateConfig(appConfig);
-            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActiveLimitBytes->Val(), 2 * PAGE_TOTAL_SIZE);
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActiveLimitBytes->Val(), 4 * PAGE_TOTAL_SIZE);
 
-            // The new two-page cache still uses the last valid ratio of 0.5.
+            // The new four-page cache still uses the last valid ratio of 0.25.
             sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1, ECacheMode::TryKeepInMemory);
             sharedCache.CheckFetches({TFetch{10, sharedCache.Collection1, {_P(0)}}});
             sharedCache.Provide(sharedCache.Collection1, {_P(0)}, TRY_KEEP_IN_MEMORY_PRELOAD_COOKIE);

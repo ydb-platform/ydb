@@ -243,9 +243,7 @@ std::pair<std::shared_ptr<TDbInfo>, EStatus> SelectDatabaseImpl(
     |-------------+-----------------+-------------+---------------+-------------|
     | set         | not found       | -           | any           | NOT_FOUND   |
     | set         | available       | -           | any           | preferred   |
-    | set         | unavailable     | -           | false         | UNAVAILABLE |
     | set         | unavailable     | -           | true          | by hash     |
-    | unset       | -               | not found   | false         | NOT_FOUND   |
     | unset       | -               | not found   | true          | by hash     |
     | unset       | -               | available   | any           | local       |
     | unset       | -               | unavailable | false         | UNAVAILABLE |

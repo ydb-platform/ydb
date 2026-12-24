@@ -64,8 +64,17 @@ TInfo Group(const TConfig& config, ui32 generation) {
 // Candidate rule. Use the new E, but count only disks in the intersection of
 // the old and new Included sets. A disk in a returning realm cannot count itself.
 bool CanSync(const TInfo& current, TMask sources, TMask synced) {
-    return current.CheckQuorumForGroup(TDisks::CreateFromMask(&current.GetTopology(), sources & synced),
-        TInfo::EQuorum::Read);
+    ui32 realms = 0;
+    for (ui32 i = 0; i < NumFailRealms; ++i) {
+        if (sources & Realm(i)) {
+            realms |= 1u << i;
+        }
+    }
+    const auto* top = &current.GetTopology();
+    const bool expected = current.CheckQuorumForGroup(TDisks::CreateFromMask(top, sources & synced), TInfo::EQuorum::Read);
+    const bool actual = current.CheckMetadataQuorumForGroup(TDisks::CreateFromMask(top, synced), realms);
+    UNIT_ASSERT_VALUES_EQUAL_C(actual, expected, "source mask=" << sources << " synced=" << synced);
+    return actual;
 }
 
 // Fresh promotion votes must both contain E and intersect every E.
@@ -107,12 +116,20 @@ void CheckTransition(const TConfig& before, const TConfig& after) {
     // on its ACK recipients. Older inherited Keeps may exist only in the Hull
     // of the disks which completed sync before the controller published 'after'.
     // For either set, its complement is the largest disjoint set of sync peers.
+    // After any number of missed configurations the disk has no source
+    // mask. A full snapshot quorum must intersect both the last generation's
+    // ACKs and the voters carrying Keep from all earlier generations.
+    auto canRecoverWithoutHistory = [&](TMask peers) {
+        return current.CheckQuorumForConfiguredGroup(TDisks::CreateFromMask(&current.GetTopology(), peers));
+    };
+    UNIT_ASSERT_C(canRecoverWithoutHistory(All), trace);
     bool sawAck = false;
     bool sawPromotion = false;
     for (TMask mask = 0; mask <= All; ++mask) {
         if (CanPromote(after, current, mask)) {
             sawPromotion = true;
             UNIT_ASSERT_C(!CanSync(current, sources, All ^ mask), trace << " disjoint votes=" << mask);
+            UNIT_ASSERT_C(!canRecoverWithoutHistory(All ^ mask), trace << " gap disjoint votes=" << mask);
         }
         if (mask & ~targets) {
             continue;
@@ -128,6 +145,7 @@ void CheckTransition(const TConfig& before, const TConfig& after) {
         if (tracker.CalculateStatus() == NKikimrProto::OK) {
             sawAck = true;
             UNIT_ASSERT_C(!CanSync(current, sources, All ^ mask), trace << " disjoint ACK=" << mask);
+            UNIT_ASSERT_C(!canRecoverWithoutHistory(All ^ mask), trace << " gap disjoint ACK=" << mask);
         }
     }
     UNIT_ASSERT_C(sawAck && sawPromotion, trace);
@@ -152,8 +170,8 @@ void CheckAllPlacements(TState from, TState to) {
 
 // The history tests use three domains in each of A, B and C. A checkpoint
 // remembers who could supply the last transition, even across a pool rename.
-// Model only the intact path. A gap in configs, reassignment or a wipe must
-// go through recovery before the disk may reuse this history.
+// An intact disk can miss entire configurations. In that case it starts
+// recovery with neither a trusted source mask nor a metadata checkpoint.
 struct TCheckpoint {
     TConfig Config;
     ui32 Generation;
@@ -212,6 +230,12 @@ public:
         return true;
     }
 
+    void ReturnAfterGap(const TConfig& current, ui32 generation) {
+        UNIT_ASSERT(generation > Disk.Generation + 1);
+        Disk = {current, generation, 0, 0, Disk.Incarnation, Disk.Placement};
+        Ready = false;
+    }
+
     bool Sync(const TProgress& progress) {
         if (progress.Generation != Disk.Generation) {
             return false;
@@ -221,7 +245,10 @@ public:
             peers &= progress.Snapshots;
         }
         const auto info = Group(Disk.Config, Disk.Generation);
-        if (!CanSync(info, Disk.Sources, peers)) {
+        const bool synced = Disk.Sources
+            ? CanSync(info, Disk.Sources, peers)
+            : info.CheckQuorumForConfiguredGroup(TDisks::CreateFromMask(&info.GetTopology(), peers));
+        if (!synced) {
             return false;
         }
         Disk.MetadataGeneration = Disk.Generation;
@@ -448,6 +475,45 @@ Y_UNIT_TEST_SUITE(TMirror3dcGenerationModel) {
         UNIT_ASSERT(full.SeesKeep(writers, hull));
         UNIT_ASSERT(b3.Sync(full));
         UNIT_ASSERT(b3.Vote(12, true));
+    }
+
+    Y_UNIT_TEST(OfflineAcrossSoloAndRejoinWithIdenticalEndpointRoles) {
+        // A3 goes offline in G10. G14 has two Included realms again, but
+        // B was excluded when Keep was written. Endpoints cannot prove history.
+        constexpr TMask a3 = 1u << 2;
+        constexpr TMask live = (A ^ a3) | B;
+        auto initial = Seed(G::DC_FAILURE_INV2);
+        TGenerationModel disk(initial);
+        auto prev = initial.Config;
+        ui32 g = initial.Generation;
+        for (auto state : {G::DC_SOLO_INV2, G::DC_SOLO_RECOVERY_INV2_PENDING,
+                G::DC_SOLO_RECOVERY_INV2, G::DC_FAILURE_INV1}) {
+            const auto next = Configuration(state);
+            UNIT_ASSERT(IsAllowedMirror3dcGroupTransition(prev, next));
+            ++g;
+            UNIT_ASSERT(CanPromote(next, Group(next, g), live));
+            prev = next;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(Included(prev), initial.Sources);
+        constexpr TMask writers = A ^ a3;
+        const auto solo = Group(Configuration(G::DC_SOLO_INV2), 11);
+        UNIT_ASSERT(solo.CheckQuorumForConfiguredGroup(TDisks::CreateFromMask(&solo.GetTopology(), writers)));
+        UNIT_ASSERT(!disk.Accept(prev, g));
+        disk.ReturnAfterGap(prev, g);
+        TGenerationModel restart(disk.Save());
+        UNIT_ASSERT(!restart.Vote(g, true));
+        UNIT_ASSERT(!restart.Sync({10, All, All}));
+        UNIT_ASSERT(!restart.Sync({g, All, a3}));
+        UNIT_ASSERT(!restart.Sync({g, B, B}));
+        UNIT_ASSERT(!restart.Sync({g, All, B}));
+        UNIT_ASSERT(!restart.Vote(g, true));
+        const TProgress full{g, live, live};
+        UNIT_ASSERT(full.SeesKeep(writers, writers));
+        UNIT_ASSERT(restart.Sync(full));
+        UNIT_ASSERT(restart.Vote(g, true));
+        TGenerationModel again(restart.Save());
+        UNIT_ASSERT(!again.Vote(g, true));
+        UNIT_ASSERT(again.Sync({g, B, 0}));
     }
 
     Y_UNIT_TEST(ActiveRecoveryCanSyncWithoutExpandingTheWriteQuorum) {

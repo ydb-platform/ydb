@@ -155,6 +155,30 @@ struct TMirror3dcGroupConfiguration {
     bool operator==(const TMirror3dcGroupConfiguration&) const = default;
 };
 
+// Source bits refer to physical FailRealm indices, independent of subgroup order.
+constexpr ui32 Mirror3dcIncludedRealms(const TMirror3dcFailRealmStates& roles) {
+    ui32 mask = 0;
+    for (unsigned i = 0; i < roles.size(); ++i) {
+        if (IsIncluded(roles[i])) {
+            mask |= 1u << i;
+        }
+    }
+    return mask;
+}
+
+constexpr bool ChangesMirror3dcInvariant(const TMirror3dcGroupConfiguration& before,
+        const TMirror3dcGroupConfiguration& after) {
+    if (GetMirror3dcReadLayout(before.State) != GetMirror3dcReadLayout(after.State)) {
+        return true;
+    }
+    for (unsigned realm = 0; realm < before.Realms.size(); ++realm) {
+        if (IsReadable(before.Realms[realm]) != IsReadable(after.Realms[realm])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct TMirror3dcTransition {
     EMirror3dcGroupState From;
     EMirror3dcGroupState To;

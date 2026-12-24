@@ -372,6 +372,23 @@ bool TBlobStorageGroupInfo::CheckQuorumForGroup(const TGroupVDisks& disks, EQuor
     return CheckFailureModelForGroup(~disks, quorum);
 }
 
+bool TBlobStorageGroupInfo::CheckMetadataQuorumForGroup(const TGroupVDisks& disks, ui32 sourceRealms) const {
+    if (!Topology->IsMirror3dc3x3() || disks.GetTopology() != Topology.get()) {
+        return false;
+    }
+    // A returning realm may receive metadata but cannot establish its own
+    // inheritance. Check the current E using only the surviving Included realms.
+    sourceRealms &= Mirror3dcIncludedRealms(GetMirror3dcState().FailRealmStates);
+    TGroupVDisks sources(Topology.get());
+    for (const auto& disk : GetVDisks()) {
+        const auto id = Topology->GetVDiskId(disk.OrderNumber);
+        if (disks[disk.OrderNumber] && (sourceRealms & (1u << id.FailRealm))) {
+            sources |= TGroupVDisks(Topology.get(), id);
+        }
+    }
+    return CheckQuorumForGroup(sources, EQuorum::Read);
+}
+
 bool TBlobStorageGroupInfo::CheckQuorumForConfiguredGroup(const TGroupVDisks& disks) const {
     return (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || Mirror3dcQuorum) && CheckQuorumForGroup(disks);
 }
@@ -464,6 +481,17 @@ TStackVec<std::array<ui32, 3>, 7> TBlobStorageGroupInfo::TBlobQuorum::GetWriteQu
         }
     }
     return result;
+}
+
+bool TBlobStorageGroupInfo::HasMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config,
+        const TGroupVDisks& unconfirmed) {
+    // Consider the least available three domains in each realm of any subgroup.
+    auto available = CountFailedDomainsByRealm(unconfirmed);
+    for (ui32& count : available) {
+        count = 3 - Min<ui32>(3, count);
+    }
+    const TBlobQuorum quorum(config.Realms, config.State, *GetMirror3dcGroupLayouts(config.State));
+    return quorum.CheckEnsuredLayout(available);
 }
 
 bool TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config,

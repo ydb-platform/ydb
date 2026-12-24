@@ -154,12 +154,27 @@ namespace NKikimr {
             pb->SetTabletId(key.TabletId);
             pb->SetChannel(key.Channel);
 
+            // During generation sync the raw index may already have quorum for a deferred
+            // soft barrier. Export the same cutoff that this snapshot uses to filter blobs.
+            const bool useAppliedSoft = Snap.HullCtx->WaitForMetadataOnStartup;
+            if (useAppliedSoft) {
+                TMaybe<NBarriers::TCurrentBarrier> soft, hard;
+                Snap.BarriersSnap.GetMemViewSnap().GetBarrier(key.TabletId, key.Channel, soft, hard);
+                if (soft && !(hard && hard->IsDead())) {
+                    auto* value = pb->MutableSoft();
+                    value->SetRecordGeneration(soft->Gen);
+                    value->SetPerGenerationCounter(soft->GenCounter);
+                    value->SetCollectGeneration(soft->CollectGen);
+                    value->SetCollectStep(soft->CollectStep);
+                }
+            }
+
             for (; iter; iter.Next()) {
                 const TKeyBarrier& next = iter;
                 const TMemRecBarrier& memRec = iter;
                 if (next.TabletId != key.TabletId || next.Channel != key.Channel) {
                     break;
-                } else if (memRec.Ingress.IsQuorum(Snap.HullCtx->IngressCache.Get())) {
+                } else if ((next.Hard || !useAppliedSoft) && memRec.Ingress.IsQuorum(Snap.HullCtx->IngressCache.Get())) {
                     const bool hadBefore = next.Hard ? pb->HasHard() : pb->HasSoft();
                     auto *value = next.Hard ? pb->MutableHard() : pb->MutableSoft();
                     if (IsForward || !hadBefore ||

@@ -284,7 +284,8 @@ namespace NKikimr {
         void ReportGenerationSync(const NKikimrBlobStorage::TEvVSyncResult& reply, const TSyncState& applied,
                 const TActorContext& ctx) {
             if (Task->MarkGenerationSynced(reply, applied)) {
-                ctx.Send(SyncerCtx->SkeletonId, NActors::NewEvent<TEvPeerSyncedForGeneration>(Task->VDiskId));
+                const bool hasSnapshot = Task->GetCurrent().HasSnapshot(Task->VDiskId.GroupGeneration, applied.Guid);
+                ctx.Send(SyncerCtx->SkeletonId, NActors::NewEvent<TEvPeerSyncedForGeneration>(Task->VDiskId, hasSnapshot));
             }
         }
 

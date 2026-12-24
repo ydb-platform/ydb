@@ -30,6 +30,18 @@ bool WaitForRecoveringVDiskStartup(EMirror3dcGroupState state) {
 }
 } // namespace
 
+bool ConfirmsTransition(const NKikimrBlobStorage::TEvVStatusResult& status, const TVDiskID& expected) {
+    return status.HasVDiskID() && VDiskIDFromVDiskID(status.GetVDiskID()) == expected
+        && status.GetStatus() == NKikimrProto::OK && status.GetJoinedGroup() && !status.GetIsReadOnly()
+        && status.GetReplicated() && status.GetDurabilityReplicated();
+}
+
+bool HasTransitionQuorum(const TMirror3dcGroupConfiguration& next,
+        const TBlobStorageGroupInfo::TGroupVDisks& unconfirmed) {
+    return TBlobStorageGroupInfo::HasMirror3dcEnsuredLayout(next, unconfirmed)
+        && !TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(next, unconfirmed);
+}
+
 class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
     const TActorId OwnerId;
     TGroupStateBarrierControls BarrierControls;
@@ -41,7 +53,6 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
         Repair,
         CheckPromotion,
         CheckStartup,
-        Propose,
     };
 
     struct TGroup {
@@ -159,14 +170,14 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
             TGroup& group = Groups[message.GroupId];
             group.Info = *message.Info;
             group.Next = *next;
-            if (message.Info->PolicyStep) {
-                group.Stage = EStage::Propose;
-                RepairGroups.insert(message.GroupId);
-                ProposeState(message.GroupId, &group);
-                return;
-            }
             group.ConfirmedDisks.resize(group.Info.VDisks.size());
             StatusPollGroups.insert(message.GroupId);
+            if (message.Info->PolicyStep) {
+                group.Stage = EStage::CheckPromotion;
+                if (ActiveGroups.size() < GroupsPerRound) {
+                    QueryStatus(message.GroupId, group);
+                }
+            }
         }
     }
 
@@ -184,8 +195,7 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
             }
         }
         if (group.Stage == EStage::CheckPromotion) {
-            // Every placement allowed by the next E must include at least one confirmed VDisk.
-            return !TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(group.Next, uncertain);
+            return HasTransitionQuorum(group.Next, uncertain);
         }
         TBlobStorageGroupInfo::TDynamicInfo dynamic(TGroupId::FromValue(groupId), group.Info.Generation);
         dynamic.Mirror3dcState = {*group.Info.GroupState, group.Info.States};
@@ -221,7 +231,7 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
         }
         Y_ABORT_UNLESS(IsAllowedMirror3dcGroupTransition(*group->Info.GroupState, group->Next.State));
         // Policy-driven proposals must still be able to cancel recovery.
-        if (group->Stage != EStage::Propose && !group->Barrier && BarrierControls.IsSelected(groupId)) {
+        if (!group->Info.PolicyStep && !group->Barrier && BarrierControls.IsSelected(groupId)) {
             group->Barrier = std::make_unique<TGroupStateBarrier>(groupId, SelfId(), BarrierControls);
         }
         if (group->Barrier && group->Barrier->ShouldHold(group->Info.Generation, *group->Info.GroupState, group->Next.State)) {
@@ -266,11 +276,34 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
             }
             ui32 groupId = *it++;
             TGroup& group = Groups.at(groupId);
-            if (group.Stage == EStage::Propose) {
-                ProposeState(groupId, &group);
-            } else if (!group.RepairCookie && !group.ProposalCookie && RunningRepairs.size() < MaxRunningRepairs) {
+            if (!group.RepairCookie && !group.ProposalCookie && RunningRepairs.size() < MaxRunningRepairs) {
                 StartRepair(groupId, &group);
                 LastStartedRepairGroup = groupId;
+            }
+        }
+    }
+
+    void QueryStatus(ui32 groupId, TGroup& group) {
+        const bool checkPromotion = group.Stage == EStage::CheckPromotion;
+        if (group.CanProposeAfterStatusRound()) {
+            // These transitions require a fresh set of replies, including on proposal retries.
+            group.ConfirmedDisks.assign(group.Info.VDisks.size(), false);
+        }
+        group.PendingSpaceChecks = 0;
+        ActiveGroups.push_back(groupId);
+        for (ui32 disk = 0; disk < group.Info.VDisks.size(); ++disk) {
+            const TGroupReplicationInfo::TVDisk& vdisk = group.Info.VDisks[disk];
+            ui32 realm = vdisk.Id.FailRealm;
+            const bool pollRealm = checkPromotion ? IsIncluded(group.Next.Realms[realm]) : !IsExcluded(group.Info.States[realm]);
+            if (pollRealm && !group.ConfirmedDisks[disk]) {
+                ui64 cookie = ++NextCookie;
+                Queries.emplace(cookie, TQuery{groupId, disk});
+                QueryCookiesByGroup[groupId].push_back(cookie);
+                ++group.Pending;
+                if (group.CanProposeAfterStatusRound() && IsRecovering(group.Info.States[realm])) {
+                    ++group.PendingSpaceChecks;
+                }
+                Send(vdisk.ActorId, new TEvBlobStorage::TEvVStatus(vdisk.Id), 0, cookie);
             }
         }
     }
@@ -302,28 +335,7 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
                 if (group.ProposalCookie) {
                     continue;
                 }
-                bool checkPromotion = group.Stage == EStage::CheckPromotion;
-                if (group.CanProposeAfterStatusRound()) {
-                    // These transitions require a fresh set of replies, including on proposal retries.
-                    group.ConfirmedDisks.assign(group.Info.VDisks.size(), false);
-                }
-                group.PendingSpaceChecks = 0;
-                ActiveGroups.push_back(groupId);
-                for (ui32 disk = 0; disk < group.Info.VDisks.size(); ++disk) {
-                    const TGroupReplicationInfo::TVDisk& vdisk = group.Info.VDisks[disk];
-                    ui32 realm = vdisk.Id.FailRealm;
-                    bool pollRealm = checkPromotion ? IsReadable(group.Next.Realms[realm]) : !IsExcluded(group.Info.States[realm]);
-                    if (pollRealm && !group.ConfirmedDisks[disk]) {
-                        ui64 cookie = ++NextCookie;
-                        Queries.emplace(cookie, TQuery{groupId, disk});
-                        QueryCookiesByGroup[groupId].push_back(cookie);
-                        ++group.Pending;
-                        if (group.CanProposeAfterStatusRound() && IsRecovering(group.Info.States[realm])) {
-                            ++group.PendingSpaceChecks;
-                        }
-                        Send(vdisk.ActorId, new TEvBlobStorage::TEvVStatus(vdisk.Id), 0, cookie);
-                    }
-                }
+                QueryStatus(groupId, group);
             }
             Cursor = it == StatusPollGroups.end() ? *StatusPollGroups.begin() : *it;
         }
@@ -357,7 +369,6 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
         EMirror3dcFailRealmState role = group.Info.States[expected.FailRealm];
         // Read-only VDisks can report both replication flags without syncing this generation.
         const bool canPropose = group.CanProposeAfterStatusRound();
-        const bool allowReadOnly = IsLeaving(role) && !canPropose;
         const bool valid = record.HasVDiskID() && reported == expected && record.GetStatus() == NKikimrProto::OK;
         if (canPropose && IsRecovering(role) && valid) {
             const auto color = StatusFlagToValidSpaceColor(record.GetStatusFlags());
@@ -365,9 +376,9 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
                 --group.PendingSpaceChecks;
             }
         }
-        group.ConfirmedDisks[query.Disk] = valid && record.GetJoinedGroup() && record.GetReplicated()
-            && (!canPropose || record.GetDurabilityReplicated())
-            && (!record.GetIsReadOnly() || allowReadOnly);
+        group.ConfirmedDisks[query.Disk] = canPropose
+            ? ConfirmsTransition(record, expected)
+            : valid && record.GetJoinedGroup() && record.GetReplicated() && (!record.GetIsReadOnly() || IsLeaving(role));
         if (!--group.Pending) {
             FinishStatusRound(query.GroupId, &group);
             RunRepairs();

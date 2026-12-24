@@ -491,19 +491,54 @@ namespace {
 
 namespace {
 
+    class TReadyPolicyVDisk : public TActor<TReadyPolicyVDisk> {
+    public:
+        TReadyPolicyVDisk() : TActor(&TThis::StateFunc) {}
+
+        STATEFN(StateFunc) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvVStatus) {
+                auto disk = VDiskIDFromVDiskID(ev->Get<TEvBlobStorage::TEvVStatus>()->Record.GetVDiskID());
+                auto reply = std::make_unique<TEvBlobStorage::TEvVStatusResult>(NKikimrProto::OK, disk, true, true, false, 1);
+                reply->Record.SetDurabilityReplicated(true);
+                Send(ev->Sender, reply.release(), 0, ev->Cookie);
+            }
+        }
+    };
+
     struct TDataCenterStatesEnv : TEnvironmentSetup {
         using TFailRealm = NKikimrBlobStorage::TDataCenterState;
         using TDataCenter = NKikimrBlobStorage::TDataCenterState;
         TMap<ui32, TString> NodeDataCenters;
 
-        TDataCenterStatesEnv(const std::function<void(TTestActorRuntime&)>& setup = {})
+        TSet<TActorId> RegisteredVDisks;
+
+        void RegisterVDisks(const NKikimrBlobStorage::TBaseConfig& config) {
+            for (const auto& slot : config.GetVSlot()) {
+                const auto& id = slot.GetVSlotId();
+                const auto service = MakeBlobStorageVDiskID(id.GetNodeId(), id.GetPDiskId(), id.GetVSlotId());
+                if (RegisteredVDisks.insert(service).second) {
+                    ui32 index = 0;
+                    while (index < Runtime->GetNodeCount() && Runtime->GetNodeId(index) != id.GetNodeId()) {
+                        ++index;
+                    }
+                    UNIT_ASSERT_LT(index, Runtime->GetNodeCount());
+                    Runtime->RegisterService(service, Runtime->Register(new TReadyPolicyVDisk, index), index);
+                }
+            }
+        }
+
+        explicit TDataCenterStatesEnv(bool mockVDisks = true)
             : TEnvironmentSetup(24, 3)
         {
             bool activeZone;
-            Prepare("", [&](TTestActorRuntime& runtime) {
-                if (setup) {
-                    setup(runtime);
-                }
+            Prepare("", [](TTestActorRuntime& runtime) {
+                runtime.SetRegistrationObserverFunc([](TTestActorRuntimeBase& runtime,
+                        const TActorId& parent, const TActorId& actor) {
+                    TTestActorRuntimeBase::DefaultRegistrationObserver(runtime, parent, actor);
+                    if (runtime.FindActorName(actor).EndsWith("::TGroupStateActor")) {
+                        runtime.EnableScheduleForActor(actor);
+                    }
+                });
             }, activeZone);
             DisableLogging();
             NKikimrBlobStorage::TConfigRequest request;
@@ -514,6 +549,11 @@ namespace {
             const auto response = Invoke(request);
             UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
             const auto config = FetchBaseConfig(this);
+            // These policy tests have no VDisk actors. The repair test installs
+            // its own services to control the replies.
+            if (mockVDisks) {
+                RegisterVDisks(config);
+            }
             for (const auto& node : config.GetNode()) {
                 NodeDataCenters[node.GetNodeId()] = node.GetLocation().GetDataCenter();
             }
@@ -1220,15 +1260,7 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
 
     Y_UNIT_TEST(GroupStateSatellitePromotesAndPersists) {
         using TFailRealm = TDataCenterStatesEnv::TFailRealm;
-        TDataCenterStatesEnv env([](TTestActorRuntime& runtime) {
-            runtime.SetRegistrationObserverFunc([](TTestActorRuntimeBase& runtime,
-                    const TActorId& parent, const TActorId& actor) {
-                TTestActorRuntimeBase::DefaultRegistrationObserver(runtime, parent, actor);
-                if (runtime.FindActorName(actor).EndsWith("::TGroupStateActor")) {
-                    runtime.EnableScheduleForActor(actor);
-                }
-            });
-        });
+        TDataCenterStatesEnv env(/*mockVDisks=*/false);
         ui32 groupId = 0;
         ui32 initialGeneration = 0;
         for (const auto& [id, group] : env.ReadGroups()) {
@@ -1338,7 +1370,7 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         UNIT_ASSERT_VALUES_EQUAL(ui32(promoted.GetRings(1).GetState()), ui32(TFailRealm::INCLUDED));
         UNIT_ASSERT_VALUES_EQUAL(ui32(promoted.GetRings(2).GetState()), ui32(TFailRealm::EXCLUDED));
         UNIT_ASSERT_VALUES_EQUAL(promoted.GetGroupGeneration(), initialGeneration + 3);
-        UNIT_ASSERT_VALUES_EQUAL(probes, 9 + 6 + 6 + 6);
+        UNIT_ASSERT_VALUES_EQUAL(probes, 9 + 6 + 6 + 6 + 6);
         UNIT_ASSERT_VALUES_EQUAL(repairs, 2);
         // A delayed proposal for the previous generation must not overwrite the new state.
         NKikimrBlobStorage::TConfigRequest stale = env.SetGroupStates(groupId, initial, NKikimrBlobStorage::TGroupState::DC_FAILURE);
@@ -1514,6 +1546,7 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         NKikimrBlobStorage::TConfigRequest grow;
         grow.AddCommand()->MutableDefineStoragePool()->CopyFrom(pool);
         UNIT_ASSERT(env.Invoke(grow).GetSuccess());
+        env.RegisterVDisks(FetchBaseConfig(&env));
         UNIT_ASSERT(env.ReadPool().GetSettings().GetTargetInvariant() == TGroupState::INVARIANT_2);
         const auto before = env.ReadGroups();
         ui32 targetGroup = 0;
@@ -1754,6 +1787,9 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         *allocate.AddCommand()->MutableDefineStoragePool() = pool;
         const auto response = env.Invoke(allocate);
         UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        // The first status requests to the newly allocated group had no recipients.
+        env.RegisterVDisks(FetchBaseConfig(&env));
+        env.Runtime->SimulateSleep(TDuration::Seconds(5));
         auto groups = env.ReadGroups();
         UNIT_ASSERT_VALUES_EQUAL(groups.size(), before.size() + 1);
         for (const auto& [id, group] : groups) {

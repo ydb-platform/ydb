@@ -10,6 +10,7 @@ class TTxDeleteTabletResult : public TTransactionBase<THive> {
     TEvTabletBase::TEvDeleteTabletResult::TPtr Result;
     TTabletId TabletId;
     TSideEffects SideEffects;
+    THive::TRemovedHistoryGroups DeletedGroups;
     bool Success;
 
 public:
@@ -34,16 +35,7 @@ public:
             if (msg->Status == NKikimrProto::OK) {
                 NIceDb::TNiceDb db(txc.DB);
                 db.Table<Schema::Metrics>().Key(tablet->Id, 0).Delete();
-                for (const TTabletChannelInfo& channelInfo : tablet->TabletStorageInfo->Channels) {
-                    auto& pool = Self->GetStoragePool(channelInfo.StoragePool);
-                    for (const TTabletChannelInfo::THistoryEntry& historyInfo : channelInfo.History) {
-                        if (pool.RemainingHistory.erase({TabletId, channelInfo.Channel, historyInfo.FromGeneration})) {
-                            Self->CheckRemainingHistory(pool);
-                        }
-                        db.Table<Schema::TabletChannelGen>().Key(tablet->Id, channelInfo.Channel, historyInfo.FromGeneration).Delete();
-                    }
-                    db.Table<Schema::TabletChannel>().Key(tablet->Id, channelInfo.Channel).Delete();
-                }
+                Self->RemoveTabletChannelHistory(*tablet, db, DeletedGroups);
                 for (TFollowerTabletInfo& follower : tablet->Followers) {
                     auto fullTabletId = follower.GetFullTabletId();
                     db.Table<Schema::TabletFollowerTablet>().Key(fullTabletId).Delete();
@@ -51,6 +43,11 @@ public:
                 }
                 for (TFollowerGroup& group : tablet->FollowerGroups) {
                     db.Table<Schema::TabletFollowerGroup>().Key(tablet->Id, group.Id).Delete();
+                }
+                if (tablet->ParentReleaseState == EParentReleaseState::AwaitingReply) {
+                    // Preserve the outstanding release when deleting its tablet row.
+                    Self->DeletedTabletsAwaitingParentRelease.insert(TabletId);
+                    db.Table<Schema::DeletedTabletsAwaitingParentRelease>().Key(TabletId).Update();
                 }
                 db.Table<Schema::Tablet>().Key(tablet->Id).Delete();
                 TVector<TActorId> storageInfoSubscribers;
@@ -65,7 +62,7 @@ public:
                     // Notify lock owner that lock has been lost
                     SideEffects.Send(unlockedFromActor, new TEvHive::TEvLockTabletExecutionLost(TabletId, NKikimrHive::LOCK_LOST_REASON_TABLET_DELETED));
                 }
-                Self->PendingCreateTablets.erase({tablet->Owner.first, tablet->Owner.second});
+                Self->RejectPendingCreates(tablet->Owner, NKikimrProto::ERROR, SideEffects);
                 Self->DeleteTablet(tablet->Id);
             } else {
                 Success = false;
@@ -98,6 +95,7 @@ public:
             Self->UpdateCounterDeleteTabletQueueSize();
             Self->UpdateCounterTabletsDeleting();
         }
+        Self->CompleteHistoryRemovals(DeletedGroups, SideEffects);
         SideEffects.Complete(ctx, Self->Requests);
     }
 };

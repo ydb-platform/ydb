@@ -22,6 +22,12 @@ struct TTabletCategoryInfo {
 
 struct TStoragePoolInfo;
 
+enum class EParentReleaseState : ui8 {
+    Released,
+    AwaitingReply,
+    Committing,
+};
+
 struct TLeaderTabletInfo : TTabletInfo {
 public:
     static TString DEFAULT_STORAGE_POOL_NAME;
@@ -53,19 +59,6 @@ public:
         }
     };
 
-    struct TChannelHistoryEntry {
-        ui32 Channel;
-        TTabletChannelInfo::THistoryEntry Entry;
-        ui32 DeletedAtGeneration;
-
-        TChannelHistoryEntry(ui32 channel, const TTabletChannelInfo::THistoryEntry& entry, ui32 deletedAtGeneration)
-            : Channel(channel)
-            , Entry(entry)
-            , DeletedAtGeneration(deletedAtGeneration)
-        {
-        }
-    };
-
     TTabletId Id;
     ETabletState State;
     TTabletTypes::EType Type;
@@ -75,8 +68,6 @@ public:
     TIntrusivePtr<TTabletStorageInfo> TabletStorageInfo;
     TChannelsBindings BoundChannels;
     std::bitset<MAX_TABLET_CHANNELS> ChannelProfileNewGroup;
-    std::queue<TChannelHistoryEntry> DeletedHistory;
-    bool WasAliveSinceCutHistory = true;
     NKikimrHive::TEvReassignTablet::EHiveReassignReason ChannelProfileReassignReason;
     ui32 KnownGeneration;
     ui32 ConfirmedStorageVersion;
@@ -93,7 +84,7 @@ public:
     bool IsMarkedForReassign = false;
 
     bool SeizedByChild = false; // transient state for migration - need to delete it later
-    bool NeedToReleaseFromParent = false; // transient state for migration - need to delete it later
+    EParentReleaseState ParentReleaseState = EParentReleaseState::Released;
 
     TLeaderTabletInfo(TTabletId id, THive& hive)
         : TTabletInfo(ETabletRole::Leader, hive)
@@ -109,12 +100,16 @@ public:
         , PendingUnlockSeqNo(0)
     {}
 
+    bool IsWaitingForParentRelease() const {
+        return ParentReleaseState != EParentReleaseState::Released;
+    }
+
     bool IsReadyToAssignGroups() const {
-        return !SeizedByChild && !NeedToReleaseFromParent && State == ETabletState::GroupAssignment && !BoundChannels.empty();
+        return !SeizedByChild && !IsWaitingForParentRelease() && State == ETabletState::GroupAssignment && !BoundChannels.empty();
     }
 
     bool IsReadyToWork() const {
-        return !NeedToReleaseFromParent
+        return !IsWaitingForParentRelease()
             && State == ETabletState::ReadyToWork
             && !HasUnconfirmedStorage()
             && !IsBootingSuppressed();
@@ -150,7 +145,7 @@ public:
     }
 
     bool IsReadyToReassignTablet() const {
-        return !SeizedByChild && State == ETabletState::ReadyToWork;
+        return !SeizedByChild && !IsWaitingForParentRelease() && State == ETabletState::ReadyToWork;
     }
 
     bool CanParticipateInReassign() const {
@@ -350,7 +345,6 @@ public:
     TString GetChannelStoragePoolName(ui32 channelId) const;
     TStoragePoolInfo& GetStoragePool(ui32 channelId) const;
     void NotifyTabletCreated(TTransactionContext& txc, TSideEffects& sideEffects);
-    void RestoreDeletedHistory(TTransactionContext& txc);
 
     void SetType(TTabletTypes::EType type);
 };

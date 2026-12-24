@@ -1697,6 +1697,86 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
                           Ydb::Cms::GetDatabaseStatusResult::RUNNING, {{"hdd", 1, 1}}, {});
     }
 
+    Y_UNIT_TEST(TestShrinkRetryAfterRootHiveRestart) {
+        using TEvShrinking = TTenantsManager::TEvPrivate::TEvPoolShrinking;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        CheckCreateTenant(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 2}});
+        RestartTenantPool(runtime);
+
+        CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
+                          Ydb::Cms::GetDatabaseStatusResult::RUNNING, {{"hdd", 2, 2}}, {});
+
+        TVector<NKikimrHive::TEvShrinkStoragePool> requests;
+        auto hive = runtime.AddObserver<TEvHive::TEvShrinkStoragePool>([&](auto&& ev) {
+            const auto& record = requests.emplace_back(ev->Get()->Record);
+            auto reply = std::make_unique<TEvHive::TEvShrinkStoragePoolReply>();
+            reply->Record.MutableSubDomain()->CopyFrom(record.GetSubDomain());
+            reply->Record.SetStoragePool(record.GetStoragePool());
+            reply->Record.SetVersion(record.GetVersion());
+            reply->Record.SetStatus(NKikimrProto::OK);
+            runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, reply.release(), 0, ev->Cookie));
+            ev.Reset(); // Hive accepted the request. Withhold Done.
+        });
+
+        TActorId manager;
+        TTenantsManager::TTenant::TPtr tenant;
+        TTenantsManager::TStoragePool::TPtr pool;
+        auto accepted = runtime.AddObserver<TEvShrinking>([&](auto&& ev) {
+            if (HasEventType<TEvShrinking>(ev)) {
+                manager = ev->GetRecipientRewrite();
+                runtime.EnableScheduleForActor(manager);
+                tenant = ev->Get()->Tenant;
+                pool = ev->Get()->Pool;
+            }
+        });
+        size_t hiveConnections = 0;
+        auto connected = runtime.AddObserver<TEvTabletPipe::TEvClientConnected>([&](auto&& ev) {
+            if (ev->GetRecipientRewrite() == manager && ev->Get()->TabletId == HIVE_ID && ev->Get()->Status == NKikimrProto::OK) {
+                ++hiveConnections;
+            }
+        });
+
+        CheckAlterTenantPools(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1, 2}}, false);
+        CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
+                          Ydb::Cms::GetDatabaseStatusResult::REMOVING_STORAGE_UNITS, {{"hdd", 1, 2}}, {});
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
+        UNIT_ASSERT(pool);
+        runtime.WaitFor("manager connected to Hive", [&] { return hiveConnections == 1; }, TDuration::Seconds(10));
+        UNIT_ASSERT(!pool->Worker);
+        runtime.AdvanceCurrentTime(TDuration::Hours(1));
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
+        CheckAlterTenantPools(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd-2", 1}});
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
+        UNIT_ASSERT_GT(tenant->Generation, requests.front().GetVersion());
+
+        RebootTablet(runtime, HIVE_ID, runtime.Sender);
+        runtime.WaitFor("manager reconnected after replay", [&] { return hiveConnections == 2; }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(requests.back().GetVersion(), tenant->Generation);
+        UNIT_ASSERT_VALUES_EQUAL(requests.back().GetNewSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(requests.back().GetStoragePool(), requests.front().GetStoragePool());
+        UNIT_ASSERT(!pool->Worker);
+
+        auto bsc = runtime.AddObserver<TEvBlobStorage::TEvControllerConfigRequest>([&](auto&& ev) {
+            if (ev->Get()->Record.GetRequest().GetCommand(0).HasDeleteSpecificGroups()) {
+                auto reply = std::make_unique<TEvBlobStorage::TEvControllerConfigResponse>();
+                auto* response = reply->Record.MutableResponse();
+                response->SetSuccess(true);
+                response->AddStatus()->SetSuccess(true);
+                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, reply.release(), 0, ev->Cookie));
+                ev.Reset();
+            }
+        });
+        auto done = std::make_unique<TEvHive::TEvShrinkStoragePoolDone>();
+        done->Record.SetStoragePool(requests.back().GetStoragePool());
+        done->Record.AddGroupsToRemove(0x30000);
+        runtime.SendToConsole(done.release());
+        runtime.WaitFor("Console decommitted the group", [&] { return pool->State == TTenantsManager::TStoragePool::ALLOCATED; }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(pool->AllocatedNumGroups, 1);
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), 2);
+    }
+
     void RunTestRemoveTenantDuringPoolShrinking(bool finishShrinking) {
         using TEvShrinking = TTenantsManager::TEvPrivate::TEvPoolShrinking;
         using TEvDecommitted = TTenantsManager::TEvPrivate::TEvGroupsDecommitted;

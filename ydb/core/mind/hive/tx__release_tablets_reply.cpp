@@ -60,6 +60,8 @@ public:
 
 class TTxReleaseTabletsReply : public TTransactionBase<THive> {
     THolder<TEvHive::TEvReleaseTabletsReply::THandle> Request;
+    TVector<TTabletId> ReleasedTablets;
+    size_t ReleasedDeletedTablets = 0;
 
 public:
     TTxReleaseTabletsReply(THolder<TEvHive::TEvReleaseTabletsReply::THandle> event, THive *hive)
@@ -76,28 +78,61 @@ public:
             {"request", request});
         NIceDb::TNiceDb db(txc.DB);
         for (const TTabletId tabletId : request.GetTabletIDs()) {
-            db.Table<Schema::Tablet>().Key(tabletId).Update<Schema::Tablet::NeedToReleaseFromParent>(false);
+            auto* tablet = Self->FindTabletEvenInDeleting(tabletId);
+            if (tablet && tablet->ParentReleaseState == EParentReleaseState::AwaitingReply) {
+                // Reject replayed snapshots now. Boot and channel operations wait for Complete.
+                tablet->ParentReleaseState = EParentReleaseState::Committing;
+                ReleasedTablets.push_back(tabletId);
+                db.Table<Schema::Tablet>().Key(tabletId).Update<Schema::Tablet::NeedToReleaseFromParent>(false);
+            } else if (Self->DeletedTabletsAwaitingParentRelease.erase(tabletId)) {
+                db.Table<Schema::DeletedTabletsAwaitingParentRelease>().Key(tabletId).Delete();
+                ++ReleasedDeletedTablets;
+            }
         }
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
-        const NKikimrHive::TEvReleaseTabletsReply& request(Request->Get()->Record);
         YDB_LOG_DEBUG("THive::TTxReleaseTabletsReply::Complete",
             {"logPrefix", GetLogPrefix()});
 
+        const auto releasedCount = ReleasedTablets.size() + ReleasedDeletedTablets;
+        if (releasedCount == 0) {
+            return;
+        }
+
         TActorId waitActorId;
         TReleaseTabletsWaitActor* waitActor = nullptr;
-        if (Self->MigrationFilter.GetWaitForTabletsToRise()) {
+        if (!ReleasedTablets.empty() && Self->MigrationFilter.GetWaitForTabletsToRise()) {
             waitActor = new TReleaseTabletsWaitActor(Self);
             waitActorId = ctx.RegisterWithSameMailbox(waitActor);
             Self->SubActors.emplace_back(waitActor);
         }
 
-        for (TTabletId tabletId : request.GetTabletIDs()) {
-            TLeaderTabletInfo* tablet = Self->FindTablet(tabletId);
-            if (tablet != nullptr) {
-                tablet->NeedToReleaseFromParent = false;
+        TCompleteNotifications pendingCreates;
+        THashMap<TString, TVector<TTabletId>> releasedByPool;
+        for (TTabletId tabletId : ReleasedTablets) {
+            auto* tablet = Self->FindTabletEvenInDeleting(tabletId);
+            if (!tablet) {
+                continue;
+            }
+            tablet->ParentReleaseState = EParentReleaseState::Released;
+            Self->RetryPendingCreates(tablet->Owner, pendingCreates);
+            if (!tablet->IsDeleting()) {
+                if (!Self->InactiveGroupPools.empty()) {
+                    for (const auto& channel : tablet->TabletStorageInfo->Channels) {
+                        for (const auto& entry : channel.History) {
+                            auto* pool = Self->FindInactiveGroupPool(entry.GroupID);
+                            if (!pool || !pool->ShrinkHistoryInitialized) {
+                                continue;
+                            }
+                            auto& ids = releasedByPool[pool->Name];
+                            if (ids.empty() || ids.back() != tabletId) {
+                                ids.push_back(tabletId);
+                            }
+                        }
+                    }
+                }
                 if (tablet->IsReadyToAssignGroups()) {
                     tablet->InitiateAssignTabletGroups();
                 } else if (tablet->IsBootingSuppressed()) {
@@ -115,7 +150,14 @@ public:
                 }
             }
         }
-        Self->MigrationProgress += request.TabletIDsSize();
+        pendingCreates.Send(ctx);
+        for (const auto& [name, ids] : releasedByPool) {
+            auto& pool = Self->GetStoragePool(name);
+            if (!Self->ReassignInactiveGroups(pool, ids)) {
+                Self->MoveDataInactiveGroups(pool, ids);
+            }
+        }
+        Self->MigrationProgress += releasedCount;
         // continue migration
         if (waitActor) {
             YDB_LOG_DEBUG("THive::TTxReleaseTabletsReply::Complete waiting for tablets to start",

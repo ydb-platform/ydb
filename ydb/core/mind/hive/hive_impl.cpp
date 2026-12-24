@@ -88,7 +88,7 @@ void THive::Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev) {
     if (msg->Status != NKikimrProto::OK) {
         for (auto& [_, domain] : Domains) {
             if (domain.HivePipeClient == msg->ClientId) {
-                domain.ClosePipeToHive(SelfId());
+                RetryTenantShrinks(domain);
                 return;
             }
         }
@@ -124,7 +124,7 @@ void THive::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev) {
     }
     for (auto& [_, domain] : Domains) {
         if (domain.HivePipeClient == msg->ClientId) {
-            domain.ClosePipeToHive(SelfId());
+            RetryTenantShrinks(domain);
             return;
         }
     }
@@ -548,7 +548,7 @@ static bool IsBackupPile(const TBridgeInfo::TPile& pile) {
     return !pile.IsFreeSlot && pile.Type == NKikimrBridge::BACKUP;
 }
 
-TVector<TTabletId> THive::UpdateStoragePool(TStoragePoolInfo& pool,
+std::unordered_set<TTabletId> THive::UpdateStoragePool(TStoragePoolInfo& pool,
         const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TGroupMetrics::TGroupParameters>& groups,
         ui64 replyRevision) {
     pool.RefreshRevision = replyRevision;
@@ -704,17 +704,19 @@ void THive::Handle(TEvPrivate::TEvBootTablets::TPtr&) {
         node->Ping();
     }
     ProcessNodePingQueue();
-    TVector<TTabletId> tabletsToReleaseFromParent;
+    TVector<TTabletId> tabletsToReleaseFromParent(DeletedTabletsAwaitingParentRelease.begin(), DeletedTabletsAwaitingParentRelease.end());
     TSideEffects sideEffects;
     sideEffects.Reset(SelfId());
     std::vector<TReassignOperation> reassigns;
     for (auto& tab : Tablets) {
         TLeaderTabletInfo& tablet = tab.second;
-        if (tablet.NeedToReleaseFromParent) {
-            YDB_LOG_DEBUG("Handle TEvPrivate::TEvBootTablets: need to release tablet from parent",
-                {"logPrefix", GetLogPrefix()},
-                {"tabletId", tablet.Id});
-            tabletsToReleaseFromParent.push_back(tablet.Id);
+        if (tablet.IsWaitingForParentRelease()) {
+            if (tablet.ParentReleaseState == EParentReleaseState::AwaitingReply) {
+                YDB_LOG_DEBUG("Handle TEvPrivate::TEvBootTablets: need to release tablet from parent",
+                    {"logPrefix", GetLogPrefix()},
+                    {"tabletId", tablet.Id});
+                tabletsToReleaseFromParent.push_back(tablet.Id);
+            }
         } else if (tablet.IsReadyToBoot()) {
             tablet.InitiateBoot();
         } else if (tablet.IsReadyToAssignGroups()) {
@@ -1451,30 +1453,17 @@ void THive::SendToBSControllerPipe(TEvBlobStorage::TEvControllerSelectGroups* re
     NTabletPipe::SendData(SelfId(), BSControllerPipeClient, request, cookie);
 }
 
-void THive::SendToRootHivePipe(IEventBase* payload, bool track) {
-    if (!RootHivePipeClient) {
-        NTabletPipe::TClientConfig pipeConfig;
-        pipeConfig.RetryPolicy = NTabletPipe::TClientRetryPolicy::WithRetries();
-        RootHivePipeClient = Register(NTabletPipe::CreateClient(SelfId(), RootHiveId, pipeConfig));
+TActorId THive::GetOrCreatePipe(TActorId& client, ui64 tabletId) {
+    if (!client) {
+        client = Register(NTabletPipe::CreateClient(SelfId(), tabletId, NTabletPipe::TClientRetryPolicy::WithRetries()));
     }
-    ui32 cookie = 0;
-    if (track) {
-        cookie = Requests.AddRequest(payload, RootHivePipeClient);
-    }
-    NTabletPipe::SendData(SelfId(), RootHivePipeClient, payload, cookie);
+    return client;
 }
 
-void THive::SendToConsolePipe(IEventBase* payload, bool track) {
-    if (!ConsolePipeClient) {
-        NTabletPipe::TClientConfig pipeConfig;
-        pipeConfig.RetryPolicy = NTabletPipe::TClientRetryPolicy::WithRetries();
-        ConsolePipeClient = Register(NTabletPipe::CreateClient(SelfId(), MakeConsoleID(), pipeConfig));
-    }
-    ui32 cookie = 0;
-    if (track) {
-        cookie = Requests.AddRequest(payload, ConsolePipeClient);
-    }
-    NTabletPipe::SendData(SelfId(), ConsolePipeClient, payload, cookie);
+void THive::SendToRootHivePipe(IEventBase* payload, bool track) {
+    const auto pipe = GetOrCreatePipe(RootHivePipeClient, RootHiveId);
+    const ui32 cookie = track ? Requests.AddRequest(payload, pipe) : 0;
+    NTabletPipe::SendData(SelfId(), pipe, payload, cookie);
 }
 
 void THive::RestartBSControllerPipe() {
@@ -2963,6 +2952,22 @@ void THive::Handle(TEvHive::TEvRequestHiveNodeStats::TPtr& ev) {
 void THive::Handle(TEvHive::TEvRequestHiveStorageStats::TPtr& ev) {
     THolder<TEvHive::TEvResponseHiveStorageStats> response = MakeHolder<TEvHive::TEvResponseHiveStorageStats>();
     auto& record = response->Record;
+    const auto& request = ev->Get()->Record;
+    if (request.HasConfirmShrinkPool()) {
+        auto* pool = FindStoragePool(request.GetConfirmShrinkPool());
+        record.SetShrinkReady(pool && pool->IsShrinkHistoryCommitted());
+        if (record.GetShrinkReady()) {
+            const auto& groups = request.GetGroupsToConfirm();
+            THashSet<ui32> requested(groups.begin(), groups.end());
+            for (auto group : pool->GroupsToRemove) {
+                if (requested.contains(group) && pool->InactiveGroups.contains(group)) {
+                    record.AddConfirmedGroups(group);
+                }
+            }
+        }
+        Send(ev->Sender, response.Release(), 0, ev->Cookie);
+        return;
+    }
     for (const auto& [name, pool] : StoragePools) {
         auto& pbPool = *record.AddPools();
         pbPool.SetName(name);
@@ -4463,6 +4468,8 @@ void THive::ProcessEvent(std::unique_ptr<IEventHandle> event) {
         hFunc(TEvHive::TEvRequestHiveDomainStats, Handle);
         hFunc(TEvHive::TEvRequestHiveNodeStats, Handle);
         hFunc(TEvHive::TEvRequestHiveStorageStats, Handle);
+        hFunc(TEvHive::TEvResponseHiveStorageStats, Handle);
+        hFunc(TEvPrivate::TEvRetryShrinkConfirmation, Handle);
         hFunc(TEvHive::TEvInvalidateStoragePools, Handle);
         hFunc(TEvHive::TEvReassignOnDecommitGroup, Handle);
         hFunc(TEvHive::TEvRequestTabletIdSequence, Handle);
@@ -4599,6 +4606,8 @@ STFUNC(THive::StateWork) {
         fFunc(TEvHive::TEvRequestHiveDomainStats::EventType, EnqueueIncomingEvent);
         fFunc(TEvHive::TEvRequestHiveNodeStats::EventType, EnqueueIncomingEvent);
         fFunc(TEvHive::TEvRequestHiveStorageStats::EventType, EnqueueIncomingEvent);
+        fFunc(TEvHive::TEvResponseHiveStorageStats::EventType, EnqueueIncomingEvent);
+        fFunc(TEvPrivate::TEvRetryShrinkConfirmation::EventType, EnqueueIncomingEvent);
         fFunc(TEvHive::TEvInvalidateStoragePools::EventType, EnqueueIncomingEvent);
         fFunc(TEvHive::TEvReassignOnDecommitGroup::EventType, EnqueueIncomingEvent);
         fFunc(TEvHive::TEvRequestTabletIdSequence::EventType, EnqueueIncomingEvent);
@@ -5122,13 +5131,20 @@ void THive::Handle(TEvHive::TEvShrinkStoragePool::TPtr& ev) {
             {"logPrefix", GetLogPrefix()});
         return;
     }
+    ShrinkConfirmations.erase(pool.ConfirmationCookie);
+    pool.ConfirmationCookie = 0;
+    pool.ShrinkRequestPending = true;
+    pool.PendingTenantDone.reset();
     if (AreWeRootHive()) {
-        ShrinkPoolInitiator = ev->Sender;
+        auto previous = ForwardedShrinks.find(pool.Name);
+        if (previous != ForwardedShrinks.end()) {
+            Requests.FinishRequest(previous->second.Cookie);
+            ForwardedShrinks.erase(previous);
+        }
         auto* domain = FindDomain(TSubDomainKey(record.GetSubDomain()));
-        if (auto tenantHive = GetPipeToTenantHive(domain)) {
-            pool.NeedShrinkFromTenant = true;
-            ui32 cookie = Requests.AddRequest(ev->Get(), *tenantHive);
-            return NTabletPipe::SendData(SelfId(), *tenantHive, ev->Release().Release(), cookie);
+        if (domain && domain->HiveId && domain->HiveId != TabletID()) {
+            Execute(CreateShrinkPool(std::move(ev), true));
+            return;
         }
     }
 
@@ -5142,13 +5158,61 @@ void THive::Handle(TEvHive::TEvShrinkStoragePool::TPtr& ev) {
     }
 }
 
+void THive::ForwardShrinkToTenant(TEvHive::TEvShrinkStoragePool::TPtr ev) {
+    const auto& record = ev->Get()->Record;
+    auto pipe = GetPipeToTenantHive(FindDomain(TSubDomainKey(record.GetSubDomain())));
+    if (!pipe) {
+        Handle(ev); // The domain may now be served locally.
+        return;
+    }
+    const ui32 cookie = Requests.AddRequest(ev->Get(), *pipe);
+    auto request = std::make_unique<TEvHive::TEvShrinkStoragePool>();
+    request->Record = record;
+    auto& pending = ForwardedShrinks[record.GetStoragePool()];
+    if (pending.Request) {
+        Requests.FinishRequest(pending.Cookie);
+    }
+    pending = {std::move(ev), *pipe, cookie};
+    NTabletPipe::SendData(SelfId(), *pipe, request.release(), cookie);
+}
+
+void THive::RetryTenantShrinks(TDomainInfo& domain) {
+    const auto lostPipe = domain.HivePipeClient;
+    domain.ClosePipeToHive(SelfId());
+    TVector<TEvHive::TEvShrinkStoragePool::TPtr> retry;
+    for (auto it = ForwardedShrinks.begin(); it != ForwardedShrinks.end();) {
+        if (it->second.Pipe == lostPipe) {
+            retry.push_back(std::move(it->second.Request));
+            ForwardedShrinks.erase(it++);
+        } else {
+            ++it;
+        }
+    }
+    for (auto& request : retry) {
+        ForwardShrinkToTenant(std::move(request));
+    }
+}
+
 void THive::Handle(TEvHive::TEvShrinkStoragePoolReply::TPtr& ev) {
+    const auto& record = ev->Get()->Record;
+    auto it = ForwardedShrinks.find(record.GetStoragePool());
+    if (it == ForwardedShrinks.end() || it->second.Cookie != ev->Cookie ||
+            it->second.Request->Get()->Record.GetVersion() != record.GetVersion()) {
+        return;
+    }
+    auto& request = it->second.Request;
+    const auto source = request->Sender;
+    const auto cookie = request->Cookie;
     Requests.FinishRequest(ev->Cookie);
-    Execute(CreateShrinkPoolReply(std::move(ev)));
+    ForwardedShrinks.erase(it);
+    Execute(CreateShrinkPoolReply(std::move(ev), source, cookie));
 }
 
 void THive::Handle(TEvPrivate::TEvReassignInactiveGroupsComplete::TPtr& ev) {
     auto& pool = GetStoragePool(ev->Get()->PoolName);
+    if (pool.ShrinkRevision != ev->Get()->Revision) {
+        return;
+    }
     if (!MoveDataInactiveGroups(pool)) {
         CheckRemainingHistory(pool);
     }
@@ -5156,6 +5220,9 @@ void THive::Handle(TEvPrivate::TEvReassignInactiveGroupsComplete::TPtr& ev) {
 
 void THive::Handle(TEvPrivate::TEvMoveDataComplete::TPtr& ev) {
     auto& pool = GetStoragePool(ev->Get()->PoolName);
+    if (pool.ShrinkRevision != ev->Get()->Revision) {
+        return;
+    }
     if (ev->Get()->Success) {
         CheckRemainingHistory(pool);
     } else {
@@ -5169,10 +5236,82 @@ void THive::Handle(TEvHive::TEvShrinkStoragePoolDone::TPtr& ev) {
     const auto& record = ev->Get()->Record;
     auto& pool = GetStoragePool(record.GetStoragePool());
     const auto& groups = record.GetGroupsToRemove();
-    const std::unordered_set<TStorageGroupId> tenantGroups(groups.begin(), groups.end());
-    std::erase_if(pool.GroupsToRemove, [&](TStorageGroupId id) { return !tenantGroups.contains(id); });
-    pool.NeedShrinkFromTenant = false;
-    CheckRemainingHistory(pool);
+    if (pool.ShrinkRequestPending) {
+        pool.PendingTenantDone.emplace(groups.begin(), groups.end());
+        return;
+    }
+    if (!pool.NeedShrinkFromTenant) {
+        return;
+    }
+    // Keep the hint for old tenants. A supporting tenant confirms the committed plan.
+    pool.TenantGroupsToRemove.emplace(groups.begin(), groups.end());
+    RequestShrinkConfirmation(pool);
+}
+
+void THive::ResumeShrinkAfterRejection(TStoragePoolInfo& pool) {
+    if (!pool.ShrinkRequestPending) {
+        return;
+    }
+    pool.ShrinkRequestPending = false;
+    if (pool.NeedShrinkFromTenant && pool.PendingTenantDone) {
+        pool.TenantGroupsToRemove = std::move(pool.PendingTenantDone);
+    }
+    pool.PendingTenantDone.reset();
+    if (pool.NeedShrinkFromTenant) {
+        RequestShrinkConfirmation(pool);
+    } else {
+        CheckRemainingHistory(pool);
+    }
+}
+
+void THive::RequestShrinkConfirmation(TStoragePoolInfo& pool) {
+    if (!pool.NeedShrinkFromTenant || !pool.IsShrinkHistoryCommitted()) {
+        return;
+    }
+    if (!pool.ConfirmationCookie) {
+        pool.ConfirmationCookie = ++NextShrinkConfirmationCookie;
+        ShrinkConfirmations.emplace(pool.ConfirmationCookie, pool.Name);
+        Schedule(TDuration::Seconds(30), new TEvPrivate::TEvRetryShrinkConfirmation(pool.ConfirmationCookie));
+    }
+    if (auto pipe = GetPipeToTenantHive(FindDomain(pool.ShrinkDomain))) {
+        auto request = std::make_unique<TEvHive::TEvRequestHiveStorageStats>();
+        request->Record.SetConfirmShrinkPool(pool.Name);
+        request->Record.MutableGroupsToConfirm()->Assign(pool.GroupsToRemove.begin(), pool.GroupsToRemove.end());
+        NTabletPipe::SendData(SelfId(), *pipe, request.release(), pool.ConfirmationCookie);
+    }
+}
+
+void THive::Handle(TEvPrivate::TEvRetryShrinkConfirmation::TPtr& ev) {
+    auto it = ShrinkConfirmations.find(ev->Get()->Cookie);
+    if (it != ShrinkConfirmations.end()) {
+        // Retry a lost notification or pipe response without invalidating a slow reply.
+        RequestShrinkConfirmation(GetStoragePool(it->second));
+        Schedule(TDuration::Seconds(30), new TEvPrivate::TEvRetryShrinkConfirmation(ev->Get()->Cookie));
+    }
+}
+
+void THive::Handle(TEvHive::TEvResponseHiveStorageStats::TPtr& ev) {
+    auto it = ShrinkConfirmations.find(ev->Cookie);
+    if (it == ShrinkConfirmations.end()) {
+        return;
+    }
+    auto& pool = GetStoragePool(it->second);
+    const auto& record = ev->Get()->Record;
+    if (record.HasShrinkReady()) {
+        if (!record.GetShrinkReady()) {
+            return; // A subsequent Done or the retry timer will check again.
+        }
+        const auto& groups = record.GetConfirmedGroups();
+        pool.TenantGroupsToRemove.emplace(groups.begin(), groups.end());
+    }
+    ShrinkConfirmations.erase(it);
+    pool.ConfirmationCookie = 0;
+    // Older tenants return ordinary storage stats without ShrinkReady. For those
+    // peers only, their separate Done supplies the group list and may arrive later.
+    if (pool.TenantGroupsToRemove) {
+        pool.NeedShrinkFromTenant = false;
+        CheckRemainingHistory(pool);
+    }
 }
 
 void THive::Handle(TEvPrivate::TEvLogHangingRequests::TPtr&) {
@@ -5341,9 +5480,18 @@ void THive::Handle(TEvHive::TEvRequestScaleRecommendation::TPtr& ev) {
     Send(ev->Sender, response.release());
 }
 
+void THive::StartShrinkPool(const TString& poolName, ui64 revision) {
+    if (auto* pool = FindStoragePool(poolName); pool && pool->ShrinkRevision == revision) {
+        StartShrinkPool(*pool);
+    }
+}
+
 void THive::StartShrinkPool(TStoragePoolInfo& pool) {
     pool.ResumeShrinkOnRefresh = false;
-    if (ReassignInactiveGroups(pool)) {
+    pool.RemainingHistory.clear();
+    const bool reassigning = ReassignInactiveGroups(pool);
+    pool.ShrinkHistoryInitialized = true;
+    if (reassigning) {
         return;
     }
     if (MoveDataInactiveGroups(pool)) {
@@ -5352,30 +5500,54 @@ void THive::StartShrinkPool(TStoragePoolInfo& pool) {
     CheckRemainingHistory(pool);
 }
 
-bool THive::ReassignInactiveGroups(TStoragePoolInfo& pool) {
+bool THive::ReassignInactiveGroups(TStoragePoolInfo& pool, TArrayRef<const TTabletId> tabletIds) {
+    if (pool.InactiveGroups.empty()) {
+        return false;
+    }
+
     struct TShrinkPoolReassignCallback : IReassignCallback {
         TString PoolName;
+        ui64 Revision;
 
         virtual IEventBase* MakeEvent(ui64) override {
-            return NActors::NewEvent<TEvPrivate::TEvReassignInactiveGroupsComplete>(PoolName);
+            return NActors::NewEvent<TEvPrivate::TEvReassignInactiveGroupsComplete>(PoolName, Revision);
         }
 
-        TShrinkPoolReassignCallback(const TString& poolName)
-            : PoolName(poolName)
+        TShrinkPoolReassignCallback(const TStoragePoolInfo& pool)
+            : PoolName(pool.Name)
+            , Revision(pool.ShrinkRevision)
         {}
     };
 
     std::vector<TReassignOperation> operations;
-    for (const auto& [tabletId, tablet] : Tablets) {
+    auto collect = [&](const TLeaderTabletInfo& tablet) {
         TVector<ui32> channels;
         for (const auto& channel : tablet.TabletStorageInfo->Channels) {
+            // Older entries can belong to this pool even after the channel is rebound.
+            // Tenant completion can arrive while reassignment is running.
+            for (const auto& entry : channel.History) {
+                if (pool.InactiveGroups.contains(entry.GroupID)) {
+                    pool.RemainingHistory.emplace(tablet.Id, channel.Channel, entry.FromGeneration);
+                }
+            }
             const auto* latest = channel.LatestEntry();
-            if (latest && tablet.GetChannelStoragePoolName(channel) == pool.Name && pool.InactiveGroups.contains(latest->GroupID)) {
+            if (!tablet.SeizedByChild && !tablet.IsWaitingForParentRelease() && latest && pool.InactiveGroups.contains(latest->GroupID)) {
                 channels.push_back(channel.Channel);
             }
         }
         if (!channels.empty()) {
-            operations.emplace_back(tabletId, channels);
+            operations.emplace_back(tablet.Id, channels);
+        }
+    };
+    if (tabletIds.empty()) {
+        for (const auto& [_, tablet] : Tablets) {
+            collect(tablet);
+        }
+    } else {
+        for (auto id : tabletIds) {
+            if (const auto* tablet = FindTablet(id)) {
+                collect(*tablet);
+            }
         }
     }
     if (operations.empty()) {
@@ -5384,21 +5556,27 @@ bool THive::ReassignInactiveGroups(TStoragePoolInfo& pool) {
         YDB_LOG_INFO("ShrinkPool: starting reassign for tablets",
             {"logPrefix", GetLogPrefix()},
             {"operationsCount", operations.size()});
-        StartReassignActor(std::move(operations), SelfId(), 1, TStringBuilder() << "shrink pool " << pool.Name, std::make_unique<TShrinkPoolReassignCallback>(pool.Name));
+        StartReassignActor(std::move(operations), SelfId(), 1, TStringBuilder() << "shrink pool " << pool.Name, std::make_unique<TShrinkPoolReassignCallback>(pool));
         return true;
     }
 }
 
-bool THive::MoveDataInactiveGroups(TStoragePoolInfo& pool) {
+bool THive::MoveDataInactiveGroups(TStoragePoolInfo& pool, TArrayRef<const TTabletId> tabletIds) {
+    if (pool.InactiveGroups.empty()) {
+        return false;
+    }
+
     struct TShrinkPoolMoveDataCallback : IMoveDataCallback {
         TString PoolName;
+        ui64 Revision;
 
         virtual IEventBase* MakeEvent(bool success, ui64) override {
-            return NActors::NewEvent<TEvPrivate::TEvMoveDataComplete>(PoolName, success);
+            return NActors::NewEvent<TEvPrivate::TEvMoveDataComplete>(PoolName, Revision, success);
         }
 
-        TShrinkPoolMoveDataCallback(const TString& poolName)
-            : PoolName(poolName)
+        TShrinkPoolMoveDataCallback(const TStoragePoolInfo& pool)
+            : PoolName(pool.Name)
+            , Revision(pool.ShrinkRevision)
         {}
     };
 
@@ -5407,9 +5585,6 @@ bool THive::MoveDataInactiveGroups(TStoragePoolInfo& pool) {
     auto collect = [&](const TLeaderTabletInfo& tablet) {
         bool foundHistory = false;
         for (const auto& channel : tablet.TabletStorageInfo->Channels) {
-            if (tablet.GetChannelStoragePoolName(channel) != pool.Name) {
-                continue;
-            }
             for (const auto& entry : channel.History) {
                 if (pool.InactiveGroups.contains(entry.GroupID)) {
                     pool.RemainingHistory.emplace(tablet.Id, channel.Channel, entry.FromGeneration);
@@ -5418,11 +5593,17 @@ bool THive::MoveDataInactiveGroups(TStoragePoolInfo& pool) {
                 }
             }
         }
-        if (foundHistory) {
+        if (foundHistory && !tablet.SeizedByChild && !tablet.IsWaitingForParentRelease()) {
             tabletsToMoveData.push_back(tablet.Id);
         }
     };
-    if (pool.RemainingHistory.empty()) {
+    if (!tabletIds.empty()) {
+        for (auto id : tabletIds) {
+            if (const auto* tablet = FindTablet(id)) {
+                collect(*tablet);
+            }
+        }
+    } else if (pool.RemainingHistory.empty()) {
         for (const auto& [_, tablet] : Tablets) {
             collect(tablet);
         }
@@ -5445,30 +5626,117 @@ bool THive::MoveDataInactiveGroups(TStoragePoolInfo& pool) {
             {"remainingHistoryCount", pool.RemainingHistory.size()});
         UpdateCounterShrinkRemainingHistory();
         const std::vector<TStorageGroupId> groups(groupsToMove.begin(), groupsToMove.end());
-        StartMoveDataActor(std::move(tabletsToMoveData), groups, SelfId(), 1, TStringBuilder() << "shrink pool " << pool.Name, std::make_unique<TShrinkPoolMoveDataCallback>(pool.Name), true);
+        StartMoveDataActor(std::move(tabletsToMoveData), groups, SelfId(), 1, TStringBuilder() << "shrink pool " << pool.Name, std::make_unique<TShrinkPoolMoveDataCallback>(pool), true);
         return true;
     }
 }
 
+bool THive::SetStorageGroupState(TStoragePoolInfo& pool, TStorageGroupId group, EGroupState state) {
+    if (state == EGroupState::Inactive) {
+        if (!pool.InactiveGroups.insert(group).second) {
+            return false;
+        }
+        InactiveGroupPools.emplace(group, pool.Name);
+        pool.NumPendingHistoryRemovals += PendingHistoryRemovals.Value(group, 0);
+    } else {
+        if (!pool.InactiveGroups.erase(group)) {
+            return false;
+        }
+        InactiveGroupPools.erase(group);
+        pool.NumPendingHistoryRemovals -= PendingHistoryRemovals.Value(group, 0);
+    }
+    return true;
+}
+
+TStoragePoolInfo* THive::FindInactiveGroupPool(TStorageGroupId group) {
+    const auto it = InactiveGroupPools.find(group);
+    return it != InactiveGroupPools.end() ? FindStoragePool(it->second) : nullptr;
+}
+
+void THive::BeginHistoryRemoval(const TStoragePoolInfo::THistoryEntry& entry, TStorageGroupId group, TRemovedHistoryGroups* batch) {
+    auto* pool = FindInactiveGroupPool(group);
+    if (pool) {
+        pool->RemainingHistory.erase(entry);
+    }
+    if (!batch || batch->insert(group).second) {
+        ++PendingHistoryRemovals[group];
+        if (pool) {
+            ++pool->NumPendingHistoryRemovals;
+        }
+    }
+}
+
+TStoragePoolInfo* THive::FinishHistoryRemoval(TStorageGroupId group) {
+    auto it = PendingHistoryRemovals.find(group);
+    Y_ABORT_UNLESS(it != PendingHistoryRemovals.end());
+    if (--it->second == 0) {
+        PendingHistoryRemovals.erase(it);
+    }
+    auto* pool = FindInactiveGroupPool(group);
+    if (pool && --pool->NumPendingHistoryRemovals == 0) {
+        return pool;
+    }
+    return nullptr;
+}
+
+void THive::RemoveTabletChannelHistory(TLeaderTabletInfo& tablet, NIceDb::TNiceDb& db, TRemovedHistoryGroups& removed) {
+    auto& histogram = TabletCounters->Percentile()[NHive::COUNTER_TABLET_CHANNEL_HISTORY_SIZE];
+    for (const TTabletChannelInfo& channelInfo : tablet.TabletStorageInfo->Channels) {
+        if (!channelInfo.History.empty()) {
+            histogram.DecrementFor(channelInfo.History.size());
+        }
+        for (const TTabletChannelInfo::THistoryEntry& historyInfo : channelInfo.History) {
+            const TStoragePoolInfo::THistoryEntry entry{tablet.Id, channelInfo.Channel, historyInfo.FromGeneration};
+            BeginHistoryRemoval(entry, historyInfo.GroupID, &removed);
+            db.Table<Schema::TabletChannelGen>().Key(tablet.Id, channelInfo.Channel, historyInfo.FromGeneration).Delete();
+        }
+        db.Table<Schema::TabletChannel>().Key(tablet.Id, channelInfo.Channel).Delete();
+    }
+}
+
+void THive::CompleteHistoryRemovals(const TRemovedHistoryGroups& removed, TSideEffects& sideEffects) {
+    for (auto group : removed) {
+        if (auto* pool = FinishHistoryRemoval(group)) {
+            CheckRemainingHistory(*pool, sideEffects);
+        }
+    }
+}
+
 void THive::CheckRemainingHistory(TStoragePoolInfo& pool) {
-    // Every erase from RemainingHistory reaches here, so this is the one place the gauges need refreshing.
+    TSideEffects sideEffects;
+    sideEffects.Reset(SelfId());
+    CheckRemainingHistory(pool, sideEffects);
+    sideEffects.Complete(TActivationContext::AsActorContext(), Requests);
+}
+
+void THive::CheckRemainingHistory(TStoragePoolInfo& pool, TSideEffects& sideEffects) {
     UpdateCounterShrinkRemainingHistory();
-    if (!pool.RemainingHistory.empty() || pool.NeedShrinkFromTenant || pool.ResumeShrinkOnRefresh) {
+    if (!pool.IsShrinkHistoryCommitted()) {
         YDB_LOG_DEBUG("ShrinkPool: history entries remaining",
             {"logPrefix", GetLogPrefix()},
             {"remainingHistoryCount", pool.RemainingHistory.size()});
+        return;
+    }
+    if (pool.NeedShrinkFromTenant) {
+        // The last local reference may have just moved to the tenant.
+        RequestShrinkConfirmation(pool);
         return;
     }
     YDB_LOG_DEBUG("ShrinkPool: done",
         {"logPrefix", GetLogPrefix()});
     auto ev = std::make_unique<TEvHive::TEvShrinkStoragePoolDone>();
     ev->Record.SetStoragePool(pool.Name);
-    ev->Record.MutableGroupsToRemove()->Assign(pool.GroupsToRemove.begin(), pool.GroupsToRemove.end());
-    if (AreWeRootHive()) {
-        SendToConsolePipe(ev.release(), false);
-    } else {
-        SendToRootHivePipe(ev.release(), false);
+    for (auto group : pool.GroupsToRemove) {
+        if (!pool.TenantGroupsToRemove || pool.TenantGroupsToRemove->contains(group)) {
+            ev->Record.AddGroupsToRemove(group);
+        }
     }
+    const auto pipe = AreWeRootHive()
+        ? GetOrCreatePipe(ConsolePipeClient, MakeConsoleID())
+        : GetOrCreatePipe(RootHivePipeClient, RootHiveId);
+    auto notification = MakeHolder<IEventHandle>(pipe, SelfId(), ev.release());
+    notification->Rewrite(TEvTabletPipe::EvSend, pipe);
+    sideEffects.Send(std::move(notification));
 }
 
 void THive::Handle(TEvPrivate::TEvGenerateTestData::TPtr&) {

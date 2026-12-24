@@ -7,51 +7,56 @@ namespace NKikimr {
 namespace NHive {
 
 class TTxCutTabletHistory : public TTransactionBase<THive> {
-    TEvHive::TEvCutTabletHistory::TPtr Event;
+    const TStoragePoolInfo::THistoryEntry Cut;
+    ui32 GroupId;
+    bool Removed = false;
+
 public:
     TTxCutTabletHistory(TEvHive::TEvCutTabletHistory::TPtr& ev, THive* hive)
         : TBase(hive)
-        , Event(ev)
+        , Cut{ev->Get()->Record.GetTabletID(), ev->Get()->Record.GetChannel(), ev->Get()->Record.GetFromGeneration()}
+        , GroupId(ev->Get()->Record.GetGroupID())
     {}
 
     TTxType GetTxType() const override { return NHive::TXTYPE_CUT_TABLET_HISTORY; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
-        TEvHive::TEvCutTabletHistory* msg = Event->Get();
-        auto tabletId = msg->Record.GetTabletID();
         YDB_LOG_DEBUG("THive::TTxCutTabletHistory::Execute cutting tablet channel history",
             {"logPrefix", GetLogPrefix()},
-            {"tabletId", tabletId});
-        TLeaderTabletInfo* tablet = Self->FindTabletEvenInDeleting(tabletId);
-        if (tablet != nullptr && tablet->IsReadyToReassignTablet() && Self->IsCutHistoryAllowed(tablet->Type)) {
-            auto channel = msg->Record.GetChannel();
-            Y_ABORT_UNLESS(channel < tablet->TabletStorageInfo->Channels.size());
-            TTabletChannelInfo& channelInfo = tablet->TabletStorageInfo->Channels[channel];
-            auto fromGeneration = msg->Record.GetFromGeneration();
-            auto groupId = msg->Record.GetGroupID();
-            auto it = std::find(
-                        channelInfo.History.begin(),
-                        channelInfo.History.end(),
-                        TTabletChannelInfo::THistoryEntry(fromGeneration, groupId));
-            if (it != channelInfo.History.end()) {
-                auto& histogram = Self->TabletCounters->Percentile()[NHive::COUNTER_TABLET_CHANNEL_HISTORY_SIZE];
-                histogram.DecrementFor(channelInfo.History.size());
-                Self->TabletCounters->Cumulative()[NHive::COUNTER_HISTORY_CUT].Increment(1);
-                tablet->DeletedHistory.emplace(channel, *it, tablet->KnownGeneration);
-                channelInfo.History.erase(it);
-                histogram.IncrementFor(channelInfo.History.size());
-                NIceDb::TNiceDb db(txc.DB);
-                db.Table<Schema::TabletChannelGen>().Key(tabletId, channel, fromGeneration).Update<Schema::TabletChannelGen::DeletedAtGeneration>(tablet->KnownGeneration);
-                auto& pool = Self->GetStoragePool(channelInfo.StoragePool);
-                if (pool.RemainingHistory.erase({tabletId, channel, fromGeneration})) {
-                    Self->CheckRemainingHistory(pool);
-                }
-            }
+            {"tabletId", Cut.Tablet});
+        auto* tablet = Self->FindTabletEvenInDeleting(Cut.Tablet);
+        if (!tablet || !tablet->IsReadyToReassignTablet() || !Self->IsCutHistoryAllowed(tablet->Type)) {
+            return true;
         }
+
+        Y_ABORT_UNLESS(Cut.Channel < tablet->TabletStorageInfo->Channels.size());
+        auto& channel = tablet->TabletStorageInfo->Channels[Cut.Channel];
+        const auto it = std::ranges::find(channel.History, TTabletChannelInfo::THistoryEntry(Cut.Generation, GroupId));
+        if (it == channel.History.end()) {
+            return true;
+        }
+
+        GroupId = it->GroupID; // Zero in the request matches any group at this generation.
+        Self->BeginHistoryRemoval(Cut, GroupId);
+        Removed = true;
+
+        NIceDb::TNiceDb db(txc.DB);
+        db.Table<Schema::TabletChannelGen>().Key(Cut.Tablet, Cut.Channel, Cut.Generation).Delete();
+        auto& histogram = Self->TabletCounters->Percentile()[NHive::COUNTER_TABLET_CHANNEL_HISTORY_SIZE];
+        histogram.DecrementFor(channel.History.size());
+        channel.History.erase(it);
+        histogram.IncrementFor(channel.History.size());
+        Self->TabletCounters->Cumulative()[NHive::COUNTER_HISTORY_CUT].Increment(1);
         return true;
     }
 
-    void Complete(const TActorContext&) override {}
+    void Complete(const TActorContext&) override {
+        if (Removed) {
+            if (auto* pool = Self->FinishHistoryRemoval(GroupId)) {
+                Self->CheckRemainingHistory(*pool);
+            }
+        }
+    }
 };
 
 ITransaction* THive::CreateCutTabletHistory(TEvHive::TEvCutTabletHistory::TPtr& ev) {

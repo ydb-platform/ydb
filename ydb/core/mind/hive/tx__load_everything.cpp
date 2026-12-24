@@ -51,11 +51,14 @@ public:
         Self->ObjectToTabletMetrics.clear();
         Self->TabletTypeToTabletMetrics.clear();
         Self->TabletTypeAllowedMetrics.clear();
+        Self->InactiveGroupPools.clear();
+        Self->PendingHistoryRemovals.clear();
         Self->StoragePools.clear();
         Self->Sequencer.Clear();
         Self->Keeper.Clear();
         Self->Domains.clear();
         Self->BlockedOwners.clear();
+        Self->DeletedTabletsAwaitingParentRelease.clear();
         Self->BridgePiles.clear();
         Self->RecentNodeEvents.Clear();
         Self->RecentTabletEvents.Clear();
@@ -85,6 +88,7 @@ public:
             auto stateRowset = db.Table<Schema::State>().Select();
             auto sequencesRowset = db.Table<Schema::Sequences>().Select();
             auto domainsRowset = db.Table<Schema::SubDomain>().Select();
+            auto deletedAwaitingRelease = db.Table<Schema::DeletedTabletsAwaitingParentRelease>().Select();
             auto blockedOwnersRowset = db.Table<Schema::BlockedOwner>().Select();
             auto tabletOwnersRowset = db.Table<Schema::TabletOwners>().Select();
             auto nodeRowset = db.Table<Schema::Node>().Select();
@@ -104,6 +108,7 @@ public:
                     || !stateRowset.IsReady()
                     || !sequencesRowset.IsReady()
                     || !domainsRowset.IsReady()
+                    || !deletedAwaitingRelease.IsReady()
                     || !blockedOwnersRowset.IsReady()
                     || !tabletOwnersRowset.IsReady()
                     || !nodeRowset.IsReady()
@@ -336,7 +341,8 @@ public:
                     domain.SetScaleRecommenderPolicies(domainRowset.GetValue<Schema::SubDomain::ScaleRecommenderPolicies>());
                 }
                 domain.Stopped = domainRowset.GetValueOrDefault<Schema::SubDomain::Stopped>();
-                domain.ParseShrinkingPools(domainRowset.GetValueOrDefault<Schema::SubDomain::ShrinkingStoragePools>());
+                domain.ParseShrinkingPools(domainRowset.GetValueOrDefault<Schema::SubDomain::ShrinkingStoragePools>(),
+                    domainRowset.GetValueOrDefault<Schema::SubDomain::PausedShrinkingStoragePools>());
 
                 if (!domainRowset.Next())
                     return false;
@@ -344,6 +350,19 @@ public:
             YDB_LOG_NOTICE("THive::TTxLoadEverything loaded subdomains",
                 {"logPrefix", GetLogPrefix()},
                 {"numSubDomains", numSubDomains});
+        }
+
+        {
+            auto rowset = db.Table<Schema::DeletedTabletsAwaitingParentRelease>().Select();
+            if (!rowset.IsReady()) {
+                return false;
+            }
+            while (!rowset.EndOfSet()) {
+                Self->DeletedTabletsAwaitingParentRelease.insert(rowset.GetKey());
+                if (!rowset.Next()) {
+                    return false;
+                }
+            }
         }
 
         {
@@ -569,7 +588,8 @@ public:
                 }
 
                 tablet.SeizedByChild = tabletRowset.GetValueOrDefault<Schema::Tablet::SeizedByChild>();
-                tablet.NeedToReleaseFromParent = tabletRowset.GetValueOrDefault<Schema::Tablet::NeedToReleaseFromParent>();
+                tablet.ParentReleaseState = tabletRowset.GetValueOrDefault<Schema::Tablet::NeedToReleaseFromParent>()
+                    ? EParentReleaseState::AwaitingReply : EParentReleaseState::Released;
                 tablet.ChannelProfileReassignReason = tabletRowset.GetValueOrDefault<Schema::Tablet::ReassignReason>();
                 tablet.Statistics = tabletRowset.GetValueOrDefault<Schema::Tablet::Statistics>();
                 tablet.StoppedByTenant = tabletRowset.GetValueOrDefault<Schema::Tablet::StoppedByTenant>();
@@ -666,10 +686,13 @@ public:
             while (!tabletChannelGenRowset.EndOfSet()) {
                 ++numTabletChannelHistories;
                 TTabletId tabletId = tabletChannelGenRowset.GetValue<Schema::TabletChannelGen::Tablet>();
+                ui32 channelId = tabletChannelGenRowset.GetValue<Schema::TabletChannelGen::Channel>();
+                ui32 generationId = tabletChannelGenRowset.GetValue<Schema::TabletChannelGen::Generation>();
                 TLeaderTabletInfo* tablet = Self->FindTabletEvenInDeleting(tabletId);
-                if (tablet) {
-                    ui32 channelId = tabletChannelGenRowset.GetValue<Schema::TabletChannelGen::Channel>();
-                    ui32 generationId = tabletChannelGenRowset.GetValue<Schema::TabletChannelGen::Generation>();
+                if (tabletChannelGenRowset.GetValueOrDefault<Schema::TabletChannelGen::DeletedAtGeneration>()) {
+                    // Older Hives left cut rows in the database until the next successful boot.
+                    db.Table<Schema::TabletChannelGen>().Key(tabletId, channelId, generationId).Delete();
+                } else if (tablet) {
                     ui32 groupId = tabletChannelGenRowset.GetValue<Schema::TabletChannelGen::Group>();
                     TInstant timestamp = TInstant::MilliSeconds(tabletChannelGenRowset.GetValueOrDefault<Schema::TabletChannelGen::Timestamp>());
                     while (tablet->TabletStorageInfo->Channels.size() <= channelId) {
@@ -678,13 +701,7 @@ public:
                     }
                     ui32 version = tabletChannelGenRowset.GetValueOrDefault<Schema::TabletChannelGen::Version>();
                     TTabletChannelInfo::THistoryEntry entry(generationId, groupId, timestamp, version);
-                    auto deletedAtGeneration = tabletChannelGenRowset.GetValueOrDefault<Schema::TabletChannelGen::DeletedAtGeneration>();
-                    if (deletedAtGeneration) {
-                        tablet->DeletedHistory.emplace(channelId, entry, deletedAtGeneration);
-                    } else {
-                        TTabletChannelInfo& channel = tablet->TabletStorageInfo->Channels[channelId];
-                        channel.History.push_back(entry);
-                    }
+                    tablet->TabletStorageInfo->Channels[channelId].History.push_back(entry);
                 } else {
                     ++numMissingTablets;
                 }
@@ -918,7 +935,7 @@ public:
                 TString storagePoolName = groupRowset.GetValue<Schema::Group::StoragePool>();
                 auto& storagePool = Self->GetStoragePool(storagePoolName);
                 if (groupRowset.GetValue<Schema::Group::Status>() == EGroupState::Inactive) {
-                    storagePool.InactiveGroups.insert(groupId);
+                    Self->SetStorageGroupState(storagePool, groupId, EGroupState::Inactive);
                 }
                 if (!groupRowset.Next()) {
                     return false;
@@ -1085,10 +1102,12 @@ public:
             Self->ScheduleUnlockTabletExecution(it->second, NKikimrHive::LOCK_LOST_REASON_HIVE_RESTART);
         }
 
-        for (const auto& [_, domainInfo] : Self->Domains) {
-            for (const auto& pool : domainInfo.ShrinkingStoragePools) {
+        for (const auto& [domainKey, domainInfo] : Self->Domains) {
+            auto resume = [&](const TString& pool, bool paused) {
                 auto& poolInfo = Self->GetStoragePool(pool);
-                if (domainInfo.HiveId && Self->AreWeRootHive()) {
+                poolInfo.ShrinkRequestPending = paused;
+                if (domainInfo.HiveId && domainInfo.HiveId != Self->TabletID() && Self->AreWeRootHive()) {
+                    poolInfo.ShrinkDomain = domainKey;
                     poolInfo.NeedShrinkFromTenant = true;
                 }
                 if (poolInfo.InactiveGroups.empty()) {
@@ -1096,6 +1115,15 @@ public:
                 } else {
                     poolInfo.GroupsToRemove.assign(poolInfo.InactiveGroups.begin(), poolInfo.InactiveGroups.end());
                     poolInfo.ResumeShrinkOnRefresh = true;
+                }
+            };
+            for (const auto& pool : domainInfo.ShrinkingStoragePools) {
+                resume(pool, false);
+            }
+            for (const auto& pool : domainInfo.PausedShrinkingStoragePools) {
+                // Older binaries update only the active list.
+                if (!IsIn(domainInfo.ShrinkingStoragePools, pool)) {
+                    resume(pool, true);
                 }
             }
         }

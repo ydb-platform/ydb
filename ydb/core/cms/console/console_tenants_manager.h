@@ -32,6 +32,8 @@
 
 #include <util/generic/set.h>
 
+#include <optional>
+
 namespace NKikimr::NConsole {
 
 using NTabletFlatExecutor::TTabletExecutedFlat;
@@ -357,7 +359,7 @@ public:
         TString Issue;
         TActorId Worker;
         size_t GroupFitErrors = 0;
-        TVector<ui32> GroupsToDecommit;
+        std::optional<TVector<ui32>> GroupsToDecommit;
     };
 
     struct TTenantSlotKind {
@@ -837,6 +839,8 @@ public:
     void OnSchemeShardPipeDestroyed(const TActorContext &ctx);
     void OpenTenantSlotBrokerPipe(const TActorContext &ctx);
     void OnTenantSlotBrokerPipeDestroyed(const TActorContext &ctx);
+    void WatchPoolShrink(TTenant::TPtr tenant, TStoragePool::TPtr pool, const TActorContext &ctx);
+    void RetryPoolShrinks(const TActorContext &ctx);
     void AllocateTenantPools(TTenant::TPtr tenant, const TActorContext &ctx);
     void DeleteTenantPools(TTenant::TPtr tenant, const TActorContext &ctx);
     void RequestTenantResources(TTenant::TPtr tenant, const TActorContext &ctx);
@@ -1068,6 +1072,8 @@ private:
     TConsole &Self;
     TDomainsInfo::TDomain::TPtr Domain;
     TActorId TenantSlotBrokerPipe;
+    TActorId ShrinkHivePipe;
+    THashMap<TStoragePool::TPtr, TTenant::TPtr> PoolsWaitingForShrinkDone;
     THashMap<TString, TTenant::TPtr> Tenants;
     THashMap<TDomainId, TString> TenantIdToName;
     THashMap<TString, TRemovedTenant> RemovedTenants;

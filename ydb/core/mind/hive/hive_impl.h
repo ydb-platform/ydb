@@ -392,8 +392,8 @@ protected:
     ITransaction* CreateUpdatePiles();
     ITransaction* CreateSetDown(TEvHive::TEvSetDown::TPtr& event);
     ITransaction* CreateProcessTabletMetrics();
-    ITransaction* CreateShrinkPool(TEvHive::TEvShrinkStoragePool::TPtr event);
-    ITransaction* CreateShrinkPoolReply(TEvHive::TEvShrinkStoragePoolReply::TPtr event);
+    ITransaction* CreateShrinkPool(TEvHive::TEvShrinkStoragePool::TPtr event, bool forward = false);
+    ITransaction* CreateShrinkPoolReply(TEvHive::TEvShrinkStoragePoolReply::TPtr event, TActorId source, ui64 cookie);
 
 public:
     TDomainsView DomainsView;
@@ -403,7 +403,14 @@ protected:
     THashSet<ISubActor*> DirectForcedReassigns;
     TActorId RootHivePipeClient;
     TActorId ConsolePipeClient;
-    TActorId ShrinkPoolInitiator;
+    struct TForwardedShrink {
+        TEvHive::TEvShrinkStoragePool::TPtr Request;
+        TActorId Pipe;
+        ui32 Cookie;
+    };
+    THashMap<TString, TForwardedShrink> ForwardedShrinks;
+    void ForwardShrinkToTenant(TEvHive::TEvShrinkStoragePool::TPtr ev);
+    void RetryTenantShrinks(TDomainInfo& domain);
     TTabletId RootHiveId;
     TTabletId HiveId;
     ui64 HiveGeneration;
@@ -430,6 +437,11 @@ protected:
     TNamedResourceRegistry NamedResourceRegistry; // configured from CurrentConfig
     size_t NextNamedResourceToCheck = 0; // round robin over named resources in balancer triggers
     std::unordered_map<TString, TStoragePoolInfo> StoragePools;
+    THashMap<TStorageGroupId, TString> InactiveGroupPools;
+    // A group can become inactive after a history removal executes and before it commits.
+    THashMap<TStorageGroupId, size_t> PendingHistoryRemovals;
+    ui64 NextShrinkConfirmationCookie = 0;
+    THashMap<ui64, TString> ShrinkConfirmations;
     struct TStoragePoolRequest {
         TVector<TString> Pools;
         ui64 BackupPileRevision = 0;
@@ -537,6 +549,7 @@ protected:
     std::unique_ptr<TBalanceCounters> BalanceCounters;
     NKikimrHive::EMigrationState MigrationState = NKikimrHive::EMigrationState::MIGRATION_UNKNOWN;
     i32 MigrationProgress = 0;
+    std::unordered_set<TTabletId> DeletedTabletsAwaitingParentRelease;
     NKikimrHive::TEvSeizeTablets MigrationFilter;
     TBridgeInfo::TPtr BridgeInfo;
 
@@ -593,7 +606,9 @@ protected:
         ui64 Cookie;
     };
 
-    std::unordered_map<std::pair<ui64, ui64>, TPendingCreateTablet> PendingCreateTablets;
+    std::unordered_map<TOwnerIdxType::TValueType, TVector<TPendingCreateTablet>> PendingCreateTablets;
+    void RetryPendingCreates(const TOwnerIdxType::TValueType& owner, TCompleteNotifications& notifications);
+    void RejectPendingCreates(const TOwnerIdxType::TValueType& owner, NKikimrProto::EReplyStatus status, TCompleteNotifications& notifications);
     std::deque<THolder<IEventHandle>> PendingOperations;
 
     ui64 UpdateTabletMetricsInProgress = 0;
@@ -731,6 +746,10 @@ protected:
     void Handle(TEvHive::TEvRequestHiveDomainStats::TPtr&);
     void Handle(TEvHive::TEvRequestHiveNodeStats::TPtr&);
     void Handle(TEvHive::TEvRequestHiveStorageStats::TPtr&);
+    void Handle(TEvHive::TEvResponseHiveStorageStats::TPtr& ev);
+    void Handle(TEvPrivate::TEvRetryShrinkConfirmation::TPtr& ev);
+    void RequestShrinkConfirmation(TStoragePoolInfo& pool);
+    void ResumeShrinkAfterRejection(TStoragePoolInfo& pool);
     void Handle(TEvHive::TEvInvalidateStoragePools::TPtr&);
     void Handle(TEvHive::TEvReassignOnDecommitGroup::TPtr&);
     void Handle(TEvHive::TEvRequestTabletIdSequence::TPtr&);
@@ -810,7 +829,7 @@ protected:
 
     void SendToBSControllerPipe(TEvBlobStorage::TEvControllerSelectGroups* request);
     void SendToRootHivePipe(IEventBase* payload, bool track);
-    void SendToConsolePipe(IEventBase* payload, bool track);
+    TActorId GetOrCreatePipe(TActorId& client, ui64 tabletId);
     void RestartBSControllerPipe();
     void RestartRootHivePipe();
 
@@ -1419,7 +1438,7 @@ protected:
             const TMetrics& after,
             const TTabletInfo* tablet);
     static void DivideMetrics(TMetrics& metrics, ui64 divider);
-    TVector<TTabletId> UpdateStoragePool(TStoragePoolInfo& pool,
+    std::unordered_set<TTabletId> UpdateStoragePool(TStoragePoolInfo& pool,
         const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TGroupMetrics::TGroupParameters>& groups,
         ui64 replyRevision);
     void InitDefaultChannelBind(TChannelBind& bind);
@@ -1438,9 +1457,18 @@ protected:
     void MakeScaleRecommendation();
 
     void StartShrinkPool(TStoragePoolInfo& pool);
-    bool ReassignInactiveGroups(TStoragePoolInfo& pool);
-    bool MoveDataInactiveGroups(TStoragePoolInfo& pool);
+    void StartShrinkPool(const TString& poolName, ui64 revision);
+    bool ReassignInactiveGroups(TStoragePoolInfo& pool, TArrayRef<const TTabletId> tabletIds = {});
+    bool MoveDataInactiveGroups(TStoragePoolInfo& pool, TArrayRef<const TTabletId> tabletIds = {});
+    bool SetStorageGroupState(TStoragePoolInfo& pool, TStorageGroupId group, EGroupState state);
+    TStoragePoolInfo* FindInactiveGroupPool(TStorageGroupId group);
+    using TRemovedHistoryGroups = THashSet<TStorageGroupId>;
+    void BeginHistoryRemoval(const TStoragePoolInfo::THistoryEntry& entry, TStorageGroupId group, TRemovedHistoryGroups* batch = nullptr);
+    TStoragePoolInfo* FinishHistoryRemoval(TStorageGroupId group);
+    void RemoveTabletChannelHistory(TLeaderTabletInfo& tablet, NIceDb::TNiceDb& db, TRemovedHistoryGroups& removed);
+    void CompleteHistoryRemovals(const TRemovedHistoryGroups& removed, TSideEffects& sideEffects);
     void CheckRemainingHistory(TStoragePoolInfo& pool);
+    void CheckRemainingHistory(TStoragePoolInfo& pool, TSideEffects& sideEffects);
 };
 
 } // NHive

@@ -186,8 +186,9 @@ TString TDomainInfo::ShrinkingPoolsString() const {
     return JoinStrings(ShrinkingStoragePools, ";");
 }
 
-void TDomainInfo::ParseShrinkingPools(const TString& str) {
-    ShrinkingStoragePools = SplitString(str, ";");
+void TDomainInfo::ParseShrinkingPools(const TString& active, const TString& paused) {
+    ShrinkingStoragePools = SplitString(active, ";");
+    PausedShrinkingStoragePools = SplitString(paused, ";");
 }
 
 } // NHive

@@ -10,6 +10,7 @@ class TTxBlockStorageResult : public TTransactionBase<THive> {
     TEvTabletBase::TEvBlockBlobStorageResult::TPtr Result;
     TTabletId TabletId;
     TSideEffects SideEffects;
+    THive::TRemovedHistoryGroups RemovedGroups;
 public:
     TTxBlockStorageResult(TEvTabletBase::TEvBlockBlobStorageResult::TPtr& ev, THive* hive)
         : TBase(hive)
@@ -84,6 +85,7 @@ public:
                 struct THistoryEntry {
                     ui32 Channel;
                     ui32 Generation;
+                    TStorageGroupId Group;
                 };
                 TVector<THistoryEntry> entries;
                 auto rowset = db.Table<Schema::TabletChannelGen>().Range(tablet->Id).Select();
@@ -101,6 +103,7 @@ public:
                             .Channel = static_cast<ui32>(
                                 rowset.GetValue<Schema::TabletChannelGen::Channel>()),
                             .Generation = generation,
+                            .Group = static_cast<TStorageGroupId>(rowset.GetValue<Schema::TabletChannelGen::Group>()),
                         });
                     }
                     if (!rowset.Next()) {
@@ -118,6 +121,7 @@ public:
                 for (const auto& entry : entries) {
                     db.Table<Schema::TabletChannelGen>().Key(
                         tablet->Id, entry.Channel, entry.Generation).Delete();
+                    Self->BeginHistoryRemoval({tablet->Id, entry.Channel, entry.Generation}, entry.Group, &RemovedGroups);
                     if (entry.Channel < tablet->TabletStorageInfo->Channels.size()) {
                         auto& history = tablet->TabletStorageInfo->Channels[entry.Channel].History;
                         auto& histogram =
@@ -183,6 +187,7 @@ public:
             {"logPrefix", GetLogPrefix()},
             {"tabletId", TabletId},
             {"replyStatus", NKikimrProto::EReplyStatus_Name(msg->Status)});
+        Self->CompleteHistoryRemovals(RemovedGroups, SideEffects);
         SideEffects.Complete(ctx, Self->Requests);
     }
 };

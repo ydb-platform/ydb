@@ -91,18 +91,6 @@ public:
             if (tablet->IsLeader()) {
                 TLeaderTabletInfo& leader = tablet->AsLeader();
                 if (leader.IsStartingOnNode(Local.NodeId()) || BootingSuppressed && External) {
-                    if (!leader.DeletedHistory.empty()) {
-                        if (!leader.WasAliveSinceCutHistory) {
-                            YDB_LOG_ERROR("THive::TTxStartTablet::Execute tablet failed to start after history cut, restoring history",
-                                {"logPrefix", GetLogPrefix()},
-                                {"tabletId", TabletId});
-                            Self->TabletCounters->Cumulative()[NHive::COUNTER_HISTORY_RESTORED].Increment(leader.DeletedHistory.size());
-                            Self->UpdateCounterTabletChannelHistorySize();
-                            leader.RestoreDeletedHistory(txc);
-                        } else {
-                            leader.WasAliveSinceCutHistory = false;
-                        }
-                    }
                     YDB_LOG_DEBUG("THive::TTxStartTablet::Execute sending boot tablet to node storage",
                         {"logPrefix", GetLogPrefix()},
                         {"tabletId", TabletId},

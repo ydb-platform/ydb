@@ -3,6 +3,7 @@
 #include "hive.h"
 #include "storage_group_info.h"
 
+#include <algorithm>
 #include <unordered_set>
 
 namespace NKikimr {
@@ -71,14 +72,33 @@ struct TStoragePoolInfo {
     TInstant LastUpdate;
     ui64 RefreshRevision = 0;
     ui64 BackupPileAddedGeneration = 0;
-    TVector<TTabletId> TabletsWaiting;
+    std::unordered_set<TTabletId> TabletsWaiting;
     ui32 ConfigurationGeneration = 0; // used to discard cache across configuration changes
     std::unordered_set<TStorageGroupId> InactiveGroups; // persisted shrink decisions
     TVector<TStorageGroupId> GroupsToRemove; // inactive groups confirmed in this pool
     bool ResumeShrinkOnRefresh = false;
     ui64 ConsoleVersion = 0;
+    TSubDomainKey ShrinkDomain;
+    ui64 ConfirmationCookie = 0;
+    size_t NumPendingHistoryRemovals = 0; // uncommitted removals touching the current inactive groups
     THashSet<THistoryEntry, THistoryHash> RemainingHistory;
+    bool ShrinkRequestPending = false;
     bool NeedShrinkFromTenant = false;
+    std::optional<std::unordered_set<TStorageGroupId>> PendingTenantDone;
+    std::optional<std::unordered_set<TStorageGroupId>> TenantGroupsToRemove;
+    ui64 ShrinkRevision = 0;
+    bool ShrinkHistoryInitialized = false;
+
+    bool IsShrinkHistoryCommitted() const {
+        return !ShrinkRequestPending && ShrinkHistoryInitialized && !ResumeShrinkOnRefresh
+            && RemainingHistory.empty() && NumPendingHistoryRemovals == 0;
+    }
+
+    ui64 BeginShrink() {
+        RemainingHistory.clear();
+        ShrinkHistoryInitialized = false;
+        return ++ShrinkRevision;
+    }
     TEvHive::TEvShrinkStoragePool::TPtr ShrinkRequest;
 
     TStoragePoolInfo(const TString& name, THiveSharedSettings* hive);
@@ -105,7 +125,7 @@ struct TStoragePoolInfo {
     THolder<TEvControllerSelectGroups::TGroupParameters> BuildRefreshRequest() const;
     bool AddTabletToWait(TTabletId tabletId);
     bool SetShrinkRequest(TEvHive::TEvShrinkStoragePool::TPtr ev);
-    TVector<TTabletId> PullWaitingTablets();
+    std::unordered_set<TTabletId> PullWaitingTablets();
     template <NKikimrConfig::THiveConfig::EHiveStorageSelectStrategy Strategy>
     size_t SelectGroup(const TVector<double>& groupCandidateUsages);
     TStats GetStats() const;

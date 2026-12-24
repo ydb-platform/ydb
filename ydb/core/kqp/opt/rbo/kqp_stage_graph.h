@@ -136,6 +136,20 @@ struct TSourceConnection: public TConnection {
     virtual NYql::TExprNode::TPtr BuildConnection(NYql::TExprNode::TPtr inputStage, NYql::TPositionHandle pos, NYql::TExprContext& ctx, const TPhysicalNames& names) const override;
 };
 
+// The producer is collected once in an earlier transaction. Each consumer starts from its own iterator.
+struct TMaterializeConnection final : public TSourceConnection {
+    explicit TMaterializeConnection(bool inlineProjection, ui32 outputIndex)
+        : InlineProjection(inlineProjection)
+    {
+        OutputIndex = outputIndex;
+        Type = InlineProjection ? "Inline" : "Materialize";
+    }
+    TIntrusivePtr<TConnection> Clone() const override { return MakeIntrusive<TMaterializeConnection>(*this); }
+
+    // Apply a repeatable map/filter to an existing binding in each consumer.
+    const bool InlineProjection;
+};
+
 // Look up table rows using keys supplied by the selected producer output.
 // Physical conversion supplies the key type and the columns needed by the consumer.
 struct TStreamLookupConnection: public TConnection {
@@ -186,6 +200,7 @@ bool IsConnection(const TConnection& connection) {
 // Stage IDs are unique within an allocator; graphs sharing an allocator therefore
 // have disjoint stage IDs. Edge IDs are local to one graph and are a distinct type.
 using TStageId = ui32;
+using TStageOutput = std::pair<TStageId, ui32>;
 enum class TStageEdgeId : ui32 {};
 
 class TStageGraph;
@@ -212,6 +227,7 @@ public:
 
     // Numeric identity allocated by the graph's TStageIdAllocator.
     TStageId Id() const { return Id_; }
+    size_t OutputCount() const { return Outputs_.size(); }
 
     // Persistent GUID assigned at creation, used when building physical stages.
     const TString& Guid() const { return Guid_; }

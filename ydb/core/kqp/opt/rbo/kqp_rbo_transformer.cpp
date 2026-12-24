@@ -1204,7 +1204,7 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     const bool materializeLookups = (KqpCtx.IsDataQuery() || KqpCtx.IsGenericQuery())
         && !KqpCtx.Config->GetEnableKqpDataQueryStreamIdxLookupJoin();
     if (allowChannelSpilling || materializeLookups) {
-        RBO.AddStage(std::make_unique<TShareRowReadsStage>(allowChannelSpilling));
+        RBO.AddStage(std::make_unique<TShareTableReadsStage>(allowChannelSpilling));
     }
 
     // Assign physical stages.

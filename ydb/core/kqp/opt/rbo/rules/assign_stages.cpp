@@ -300,7 +300,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
     } else if (input->Kind == EOperator::Filter || input->Kind == EOperator::Map) {
         auto& op = CastOperator<IUnaryOperator>(*input);
         const auto& child = *op.GetInput();
-        if (IsMaterializedReplicateOutput(child) || TShareRowReadsStage::CanFuseWithInput(op, ctx, props)) {
+        if (IsMaterializedReplicateOutput(child) || TShareTableReadsStage::CanFuseWithInput(op, ctx, props)) {
             op.Props.StageId = child.Props.StageId;
         } else {
             auto& newStage = props.StageGraph.AddStage();

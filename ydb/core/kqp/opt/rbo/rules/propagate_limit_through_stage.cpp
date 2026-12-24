@@ -138,7 +138,7 @@ TIntrusivePtr<IOperator> TPropagateLimitThroughStageRule::SimpleMatchAndApply(co
         const auto newLimit = MakeIntrusive<TOpLimit>(CastOperator<IUnaryOperator>(limitInput)->GetInput(), limit->Pos, limitProps, limit->GetLimitCond(),
                                                       limit->GetLimitPhase());
         return MakeIntrusive<TOpMap>(newLimit, map->Pos, mapProps, map->GetMapElements());
-    } else if (TShareRowReadsStage::CanFuseWithInput(*limit, ctx, props)) {
+    } else if (TShareTableReadsStage::CanFuseWithInput(*limit, ctx, props)) {
         // Each task in the input stage can stop at the intermediate limit.
         auto limitProps = limit->Props;
         limitProps.StageId = limitInput->Props.StageId;

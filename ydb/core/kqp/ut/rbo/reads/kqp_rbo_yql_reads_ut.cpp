@@ -644,54 +644,84 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
     }
 
-    Y_UNIT_TEST_TWIN(SharedReadsOnlyForRowTables, Spilling) {
+    Y_UNIT_TEST_TWIN(SharedColumnReads, Spilling) {
         TKikimrRunner kikimr(MakeSharedReadSettings(Spilling));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
         const auto schema = session.ExecuteSchemeQuery(R"(
-            CREATE TABLE ColumnKeys (Key Uint64 NOT NULL, PRIMARY KEY (Key))
+            CREATE TABLE ColumnKeys (Key Uint64 NOT NULL, Val Uint64 NOT NULL, PRIMARY KEY (Key))
             PARTITION BY HASH(Key) WITH (STORE = COLUMN);
         )").GetValueSync();
         UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
         NYdb::TValueBuilder rows;
-        rows.BeginList().AddListItem().BeginStruct().AddMember("Key").Uint64(3).EndStruct().EndList();
+        rows.BeginList().AddListItem().BeginStruct().AddMember("Key").Uint64(3).AddMember("Val").Uint64(4).EndStruct().EndList();
         const auto upsert = db.BulkUpsert("/Root/ColumnKeys", rows.Build()).GetValueSync();
         UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
 
         const auto before = GetNewRBOCompileCounters(kikimr);
+        size_t queries = 0;
         const auto check = [&](const TString& query, const TString& expected, ui32 rowScans, ui32 columnScans) {
+            ++queries;
             const auto result = RunSharedReadScan(db, query, expected);
             UNIT_ASSERT_C(result.PlanJson, query);
             NJson::TJsonValue plan;
             UNIT_ASSERT_C(NJson::ReadJsonTree(*result.PlanJson, &plan, true), *result.PlanJson);
             UNIT_ASSERT_VALUES_EQUAL_C(CountPlanNodesByKv(plan, "Path", "/Root/ColumnKeys"), columnScans, *result.PlanJson);
             UNIT_ASSERT_VALUES_EQUAL_C(CountPlanNodesByKv(plan, "Path", "/Root/KeyValue"), rowScans, *result.PlanJson);
-            return *result.PlanJson;
+            return result;
         };
 
-        // Independent column reads must stay separate, even when row reads share the same plan.
+        // The shared scan fetches both columns and keeps each branch's output bindings.
         check(R"(
-            SELECT Key FROM ColumnKeys UNION ALL SELECT Key FROM ColumnKeys;
-        )", "[[3u];[3u]]", 0, 2);
+            SELECT Key FROM ColumnKeys UNION ALL SELECT Val AS Key FROM ColumnKeys;
+        )", "[[3u];[4u]]", 0, Spilling ? 1 : 2);
         check(R"(
             SELECT COALESCE(Key, 0ul) AS Key FROM KeyValue
             UNION ALL SELECT Key FROM ColumnKeys
             UNION ALL SELECT COALESCE(Key, 0ul) AS Key FROM KeyValue
             UNION ALL SELECT Key FROM ColumnKeys;
-        )", "[[1u];[2u];[3u];[1u];[2u];[3u]]", Spilling ? 1 : 2, 2);
+        )", "[[1u];[2u];[3u];[1u];[2u];[3u]]", Spilling ? 1 : 2, Spilling ? 1 : 2);
 
-        // A named column input can already have several consumers. Keep their work outside its scan.
+        // Even identical column shard filters must stay separate.
+        const auto filtered = check(R"(
+            PRAGMA Kikimr.OptEnableOlapPushdown = "true";
+            SELECT Key FROM ColumnKeys WHERE Val = 4ul
+            UNION ALL SELECT Key FROM ColumnKeys WHERE Val = 4ul;
+        )", "[[3u];[3u]]", 0, 2);
+        UNIT_ASSERT_C(filtered.Ast && filtered.Ast->Contains("KqpOlapFilter"), *filtered.PlanJson);
+
+        // Only matching literal bounds can share, and only without a residual OLAP filter.
+        check(R"(
+            SELECT Val FROM ColumnKeys WHERE Key = 3ul
+            UNION ALL SELECT Val FROM ColumnKeys WHERE Key = 3ul;
+        )", "[[4u];[4u]]", 0, Spilling ? 1 : 2);
+        check(R"(
+            SELECT Val FROM ColumnKeys WHERE Key = 3ul
+            UNION ALL SELECT Val FROM ColumnKeys WHERE Key = 5ul;
+        )", "[[4u]]", 0, 2);
+        const auto residual = check(R"(
+            PRAGMA Kikimr.OptEnableOlapPushdown = "true";
+            SELECT Val FROM ColumnKeys WHERE Key = 3ul
+            UNION ALL SELECT Val FROM ColumnKeys WHERE Key = 3ul AND Val = 5ul;
+        )", "[[4u]]", 0, 2);
+        UNIT_ASSERT_C(residual.Ast && residual.Ast->Contains("KqpOlapFilter"), *residual.PlanJson);
+        check(R"(
+            SELECT Val FROM ColumnKeys WHERE Key IN (3ul, 5ul)
+            UNION ALL SELECT Val FROM ColumnKeys WHERE Key IN (3ul, 5ul);
+        )", "[[4u];[4u]]", 0, 2);
+
+        // A named input can already have several consumers. Only one branch takes the top row.
         const auto named = check(R"(
             $keys = SELECT Key FROM ColumnKeys;
             SELECT * FROM (SELECT Key FROM $keys ORDER BY Key DESC LIMIT 1)
             UNION ALL SELECT Key FROM $keys;
         )", "[[3u];[3u]]", 0, Spilling ? 1 : 2);
         if (Spilling) {
-            CheckReadStage(named, "/Root/ColumnKeys", "TopSort", 0);
+            CheckReadStage(*named.PlanJson, "/Root/ColumnKeys", "TopSort", 1);
         }
 
         const auto after = GetNewRBOCompileCounters(kikimr);
-        UNIT_ASSERT(after.first >= before.first + 3);
+        UNIT_ASSERT(after.first >= before.first + queries);
         UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
     }
 

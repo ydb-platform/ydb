@@ -16,6 +16,7 @@ SRCS(
     event_output_channel_ut.cpp
     interconnect_session_pool_mapping_ut.cpp
     interconnect_resolve_ut.cpp
+    interconnect_stream_ut.cpp
     interconnect_ut.cpp
     large.cpp
     outgoing_stream_ut.cpp
@@ -26,6 +27,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/openssl
     ydb/library/actors/core
     ydb/library/actors/interconnect
     ydb/library/actors/interconnect/ut/lib

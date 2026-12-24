@@ -142,6 +142,7 @@ KCo31N1GAW1wyHCibwsi8jKVLMwvenkpU7XwNiyz/kR2bWzG69Qve5bIzg==
     int fd = mkstemp(name);
     Y_ABORT_UNLESS(fd > 0);
     Y_ABORT_UNLESS(write(fd, ca.data(), ca.size()) == (ssize_t)ca.size());
+    Y_ABORT_UNLESS(close(fd) == 0);
     return TString(name);
 }
 

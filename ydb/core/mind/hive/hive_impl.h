@@ -608,6 +608,7 @@ protected:
 
     std::unordered_map<TOwnerIdxType::TValueType, TVector<TPendingCreateTablet>> PendingCreateTablets;
     void RetryPendingCreates(const TOwnerIdxType::TValueType& owner, TCompleteNotifications& notifications);
+    void RejectPendingCreates(const TOwnerIdxType::TValueType& owner, NKikimrProto::EReplyStatus status, TCompleteNotifications& notifications);
     std::deque<THolder<IEventHandle>> PendingOperations;
 
     ui64 UpdateTabletMetricsInProgress = 0;

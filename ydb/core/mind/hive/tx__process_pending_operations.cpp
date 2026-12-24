@@ -17,6 +17,16 @@ void THive::RetryPendingCreates(const TOwnerIdxType::TValueType& owner, TComplet
     }
 }
 
+void THive::RejectPendingCreates(const TOwnerIdxType::TValueType& owner, NKikimrProto::EReplyStatus status, TCompleteNotifications& notifications) {
+    auto pending = PendingCreateTablets.extract(owner);
+    if (!pending.empty()) {
+        for (const auto& request : pending.mapped()) {
+            auto* reply = new TEvHive::TEvCreateTabletReply(status, owner.first, owner.second, request.CreateTablet.GetTabletID(), TabletID());
+            notifications.Send(request.Sender, reply, 0, request.Cookie);
+        }
+    }
+}
+
 class TTxProcessPendingOperations : public TTransactionBase<THive> {
     TCompleteNotifications Notifications;
 

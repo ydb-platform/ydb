@@ -62,7 +62,7 @@ public:
                     // Notify lock owner that lock has been lost
                     SideEffects.Send(unlockedFromActor, new TEvHive::TEvLockTabletExecutionLost(TabletId, NKikimrHive::LOCK_LOST_REASON_TABLET_DELETED));
                 }
-                Self->PendingCreateTablets.erase({tablet->Owner.first, tablet->Owner.second});
+                Self->RejectPendingCreates(tablet->Owner, NKikimrProto::ERROR, SideEffects);
                 Self->DeleteTablet(tablet->Id);
             } else {
                 Success = false;

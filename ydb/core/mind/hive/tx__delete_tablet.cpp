@@ -17,7 +17,7 @@ public:
         : TBase(hive)
     {}
 
-    void DeleteTablet(TTabletId tabletId, NIceDb::TNiceDb& db) {
+    void DeleteTablet(TTabletId tabletId, NIceDb::TNiceDb& db, NKikimrProto::EReplyStatus pendingCreateStatus) {
         YDB_LOG_DEBUG("THive::TTxDeleteTablet::Execute deleting tablet",
             {"logPrefix", GetLogPrefix()},
             {"tabletId", tabletId});
@@ -29,7 +29,7 @@ public:
                     {"tabletId", tabletId});
                 return;
             }
-            Self->PendingCreateTablets.erase(tablet->Owner);
+            Self->RejectPendingCreates(tablet->Owner, pendingCreateStatus, SideEffects);
             if (tablet->State != ETabletState::Deleting) {
                 if (tablet->IsStarting()) {
                     Self->UpdateCounterTabletsStarting(-1);
@@ -149,11 +149,11 @@ public:
             }
         }
         for (ui64 idx : rec.GetShardLocalIdx()) {
-            Self->PendingCreateTablets.erase({owner, idx});
+            Self->RejectPendingCreates({owner, idx}, NKikimrProto::ERROR, SideEffects);
         }
         NIceDb::TNiceDb db(txc.DB);
         for (TTabletId tabletId : tablets) {
-            DeleteTablet(tabletId, db);
+            DeleteTablet(tabletId, db, NKikimrProto::ERROR);
         }
         RespondToSender(NKikimrProto::OK);
         return true;
@@ -215,7 +215,7 @@ public:
         }
         NIceDb::TNiceDb db(txc.DB);
         for (TTabletId tabletId : tablets) {
-            DeleteTablet(tabletId, db);
+            DeleteTablet(tabletId, db, NKikimrProto::BLOCKED);
         }
         db.Table<Schema::BlockedOwner>().Key(rec.GetOwner()).Update();
         Self->BlockedOwners.emplace(Event->Get()->Record.GetOwner());

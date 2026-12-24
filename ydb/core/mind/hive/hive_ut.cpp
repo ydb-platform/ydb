@@ -20458,6 +20458,63 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         CheckReleaseAfterMigratingTabletDeletion(true);
     }
 
+    void CheckDeleteRepliesToPendingAlters(bool deleteOwner) {
+        TShrinkHistoryTest test;
+        auto& runtime = test.Runtime;
+        const auto id = MakeTabletID(false, 100501);
+        const auto group = test.Hive->FindTablet(test.TabletId)->TabletStorageInfo->Channels.front().LatestEntry()->GroupID;
+        test.ImportTablet(id, 0, {{0, group}});
+        UNIT_ASSERT(test.Hive->FindTablet(id)->IsWaitingForParentRelease());
+
+        const auto firstSender = runtime.AllocateEdgeActor();
+        const auto secondSender = runtime.AllocateEdgeActor();
+        auto alter = [&](TActorId sender, ui64 cookie) {
+            auto request = MakeHolder<TEvHive::TEvCreateTablet>(test.Owner, 1, TTabletTypes::Dummy, TChannelsBindings(3, GetChannelBind("def2")));
+            runtime.Send(new IEventHandle(test.Hive->SelfId(), sender, request.Release(), 0, cookie));
+        };
+        alter(firstSender, 41);
+        alter(secondSender, 42);
+
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == test.Hive->ExecutorID();
+        });
+        if (deleteOwner) {
+            runtime.SendToPipe(test.HiveTablet, test.Sender, new TEvHive::TEvDeleteOwnerTablets(test.Owner, 1));
+        } else {
+            runtime.SendToPipe(test.HiveTablet, test.Sender, new TEvHive::TEvDeleteTablet(test.Owner, 1, 0));
+        }
+        runtime.WaitFor("delete awaiting commit", [&] {
+            auto* tablet = test.Hive->FindTabletEvenInDeleting(id);
+            return !commits.empty() && tablet && tablet->IsDeleting();
+        }, TDuration::Seconds(30));
+        for (auto sender : {firstSender, secondSender}) {
+            UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TEvHive::TEvCreateTabletReply>(sender, TDuration::MilliSeconds(100)));
+        }
+        commits.Stop().Unblock();
+
+        auto checkReply = [&](TActorId sender, ui64 cookie) {
+            auto reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvCreateTabletReply>(sender, TDuration::Seconds(30));
+            UNIT_ASSERT(reply);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, cookie);
+            const auto& record = reply->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), deleteOwner ? NKikimrProto::BLOCKED : NKikimrProto::ERROR);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetOwner(), test.Owner);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetOwnerIdx(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetTabletID(), id);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetOrigin(), test.HiveTablet);
+        };
+        checkReply(firstSender, 41);
+        checkReply(secondSender, 42);
+    }
+
+    Y_UNIT_TEST(TestMigrationDeleteRepliesToPendingAlters) {
+        CheckDeleteRepliesToPendingAlters(false);
+    }
+
+    Y_UNIT_TEST(TestMigrationDeleteOwnerRepliesToPendingAlters) {
+        CheckDeleteRepliesToPendingAlters(true);
+    }
+
     Y_UNIT_TEST(TestMigrationDeletionWhileReleaseCommits) {
         TShrinkHistoryTest test;
         auto& runtime = test.Runtime;

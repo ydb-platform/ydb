@@ -55,6 +55,8 @@
 
 - `--list`: Перечислить объекты в существующей выгрузке.
 
+Без карты объектов `--list` показывает объекты под указанным префиксом. Чтобы увидеть пустую директорию `backup/archive`, укажите `--source-prefix backup --list`. С префиксом `backup/archive` список будет пустым. Для восстановления самой директории используйте `--item src=backup/archive,dst=/Root/restored`.
+
 {% include [import-resource-broker-note.md](import-resource-broker-note.md) %}
 
 ## Выполнение загрузки {#exec}

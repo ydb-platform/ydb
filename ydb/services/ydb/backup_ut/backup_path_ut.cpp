@@ -3115,6 +3115,26 @@ Y_UNIT_TEST_SUITE_F(BackupPathTest, TBackupPathTestFixture) {
         UNIT_ASSERT(!GetS3Data().contains("/test_bucket/SchemaMapping/mapping.json"));
     }
 
+    Y_UNIT_TEST(DirectoryExportListAndRestoreWithoutMapping) {
+        auto& flags = Server().GetRuntime()->GetAppData().FeatureFlags;
+        flags.SetEnableDirectoryExport(true);
+        flags.SetEnableDirectoryImport(true);
+        auto settings = MakeExportSettings("", "");
+        settings.AppendItem({.Src = "/Root/RecursiveFolderProcessing/dir1/dir2/dir3", .Dst = "backup/archive"});
+        WaitOpSuccess(YdbExportClient().ExportToS3(settings).GetValueSync());
+
+        // Without a mapping, listing returns paths relative to the given prefix.
+        ValidateListObjectInS3Export({{"archive", "archive"}}, "backup");
+        ValidateListObjectInS3Export({}, "backup/archive");
+
+        auto restore = MakeImportSettings("", "");
+        restore.AppendItem({.Src = "backup/archive", .Dst = "/Root/restored"});
+        WaitOpSuccess(YdbImportClient().ImportFromS3(restore).GetValueSync());
+        const auto result = YdbSchemeClient().ListDirectory("/Root/restored").GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(result.GetChildren().empty());
+    }
+
     Y_UNIT_TEST(DirectoryExportRecursesAtBucketRoot) {
         Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableDirectoryExport(true);
         auto settings = MakeExportSettings("", "");

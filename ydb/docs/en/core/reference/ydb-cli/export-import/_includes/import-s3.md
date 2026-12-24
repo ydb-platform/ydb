@@ -62,6 +62,8 @@ On Windows, `--item` selects only the specified object. Selecting a directory im
 | `--list` | List objects in an existing export. |
 | `--format STRING` | Output format.<br/>Allowed values:<br/><ul><li>`pretty` — human-readable format (default);</li><li>`proto-json-base64` — [Protocol Buffers](https://en.wikipedia.org/wiki/Protocol_Buffers) in [JSON](https://en.wikipedia.org/wiki/JSON) format, binary strings encoded in [Base64](https://en.wikipedia.org/wiki/Base64).</li></ul> |
 
+Without a schema mapping, `--list` shows objects below the specified prefix. To see the empty directory `backup/archive`, use `--source-prefix backup --list`. Listing `backup/archive` returns an empty list. To restore the directory itself, use `--item src=backup/archive,dst=/Root/restored`.
+
 ## Running the import {#exec}
 
 {% include [server-import-workflow.md](server-import-workflow.md) %}

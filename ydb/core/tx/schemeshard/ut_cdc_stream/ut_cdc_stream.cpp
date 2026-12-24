@@ -1426,6 +1426,58 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         env.TestWaitNotification(runtime, txId);
     }
 
+    TString GetStreamTopicPartitionToBound(TTestBasicRuntime& runtime, ui32 partitionId) {
+        const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl");
+        for (const auto& partition : topic.GetPathDescription().GetPersQueueGroup().GetPartitions()) {
+            if (partition.GetPartitionId() == partitionId) {
+                return partition.GetKeyRange().GetToBound();
+            }
+        }
+        UNIT_FAIL("Unknown partition: " << partitionId);
+        return {};
+    }
+
+    Y_UNIT_TEST_FLAG(RestoreTopicBoundaryWithDifferentKeyLength, tooLong) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "name" Type: "Utf8" }
+            KeyColumnNames: ["key", "name"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TVector<TCell> boundary = {TCell::Make<ui32>(100)};
+        if (tooLong) {
+            boundary.resize(3);
+        }
+
+        auto* request = CreateCdcStreamRequest(++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+                Name: "Stream"
+                Mode: ECdcStreamModeUpdate
+                Format: ECdcStreamFormatJson
+            }
+            TopicPartitions: 2
+        )");
+        auto& stream = *request->Record.MutableTransaction(0)->MutableCreateCdcStream();
+        stream.AddTopicPartitionBoundaries(TSerializedCellVec::Serialize(boundary));
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(request));
+
+        if (tooLong) {
+            TestModificationResults(runtime, txId, {{NKikimrScheme::StatusInvalidParameter, "Invalid CDC topic partition boundary"}});
+            return;
+        }
+
+        TestModificationResult(runtime, txId);
+        env.TestWaitNotification(runtime, txId);
+        const TVector<TCell> expected = {TCell::Make<ui32>(100), TCell()};
+        UNIT_ASSERT_VALUES_EQUAL(GetStreamTopicPartitionToBound(runtime, 0), TSerializedCellVec::Serialize(expected));
+    }
+
     void Metering(bool serverless) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()

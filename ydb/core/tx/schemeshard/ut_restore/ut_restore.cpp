@@ -7115,6 +7115,21 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         )");
     }
 
+    Y_UNIT_TEST(ChangefeedWithInvalidPartitionBoundary) {
+        const auto addArchive = [](auto& bucket, const TString& pkType, const TString& table) {
+            auto feed = GenChangefeed();
+            feed.Changefeed.second.Changefeed.Topic = R"(
+                partitioning_settings { min_active_partitions: 2 }
+                partitions { partition_id: 0 active: true key_range { to_bound: "invalid" } }
+                partitions { partition_id: 1 active: true key_range { from_bound: "invalid" } }
+                retention_period { seconds: 86400 }
+            )";
+            bucket.emplace(feed.Changefeed);
+            return AddedScheme(bucket, pkType, table);
+        };
+        TestImportChangefeeds({{"Table", "UTF8", 0, addArchive, 3}}, false, "", Ydb::StatusIds::CANCELLED);
+    }
+
     Y_UNIT_TEST_FLAG(ChangefeedTopicWithInvalidKnownField, EnableDataShardDirectPartImport) {
         TestImportChangefeeds({{"Table", "UTF8", 1, AddedScheme, 3}}, EnableDataShardDirectPartImport, R"(
             partition_write_speed_messages_per_second: "invalid"

@@ -187,6 +187,7 @@ public:
         auto& record = status->Record;
         record.SetSupportsSourceOffsets(true);
         record.SetSupportsRowIndexHeartbeats(true);
+        record.SetSupportsBinaryCdc(true);
 
         for (const auto& [id, _] : Workers) {
             id.Serialize(*record.AddWorkers());

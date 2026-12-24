@@ -17,6 +17,7 @@ public:
     bool IsReady() const;
     bool SupportsSourceOffsets = false;
     bool SupportsRowIndexHeartbeats = false;
+    bool SupportsBinaryCdc = false;
 
     void AttachWorker(const TWorkerId& id);
     void DetachWorker(const TWorkerId& id);

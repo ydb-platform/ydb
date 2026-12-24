@@ -437,6 +437,7 @@ message TEvStatus {
     optional bool SupportsSourceOffsets = 2 [default = false];
     // Older writers take a ROW index-build heartbeat for a row and abort.
     optional bool SupportsRowIndexHeartbeats = 3 [default = false];
+    optional bool SupportsBinaryCdc = 4 [default = false];
 }
 
 message TEvSourceOffsetReport {

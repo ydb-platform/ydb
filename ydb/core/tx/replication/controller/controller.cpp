@@ -647,11 +647,13 @@ void TController::Handle(TEvService::TEvStatus::TPtr& ev, const TActorContext& c
     session.SetReady();
     session.SupportsSourceOffsets = ev->Get()->Record.GetSupportsSourceOffsets();
     session.SupportsRowIndexHeartbeats = ev->Get()->Record.GetSupportsRowIndexHeartbeats();
+    session.SupportsBinaryCdc = ev->Get()->Record.GetSupportsBinaryCdc();
 
     for (const auto& protoId : ev->Get()->Record.GetWorkers()) {
         const auto id = TWorkerId::Parse(protoId);
         // Storage rollback requires restarting destination processes.
         if (!IsValidWorker(id)
+            || (!session.SupportsBinaryCdc && Find(id.ReplicationId())->GetConfig().GetBinaryCdc())
             || (ProcessedSourceOffsets.contains(id) && !session.SupportsSourceOffsets)
             || (NeedsRowIndexHeartbeats(id) && !session.SupportsRowIndexHeartbeats))
         {
@@ -1080,6 +1082,11 @@ void TController::ProcessBootQueue(const TActorContext&) {
             continue;
         }
 
+        if (replication->GetConfig().GetBinaryCdc() && !Sessions[nodeId].SupportsBinaryCdc) {
+            BootSkipReasons[id] = "skipped: waiting for binary CDC support";
+            ++iter;
+            continue;
+        }
         if (TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id) && !Sessions[nodeId].SupportsSourceOffsets) {
             BootSkipReasons[id] = "skipped: waiting for source-offset support";
             ++iter;

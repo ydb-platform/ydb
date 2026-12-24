@@ -321,6 +321,7 @@ TStringBuf TController::GetMonitoringBootStatus(const TWorkerId& id) const {
     const bool needsSourceOffsets = TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id);
     const bool needsHeartbeats = NeedsRowIndexHeartbeats(id);
     bool hasReadySession = false;
+    bool hasCompatibleFormat = false;
     bool hasSourceOffsets = false;
     for (auto node : NodesManager.GetNodes(tenant)) {
         const auto session = Sessions.find(node);
@@ -328,6 +329,10 @@ TStringBuf TController::GetMonitoringBootStatus(const TWorkerId& id) const {
             continue;
         }
         hasReadySession = true;
+        if (replication->GetConfig().GetBinaryCdc() && !session->second.SupportsBinaryCdc) {
+            continue;
+        }
+        hasCompatibleFormat = true;
         if (needsSourceOffsets && !session->second.SupportsSourceOffsets) {
             continue;
         }
@@ -338,6 +343,9 @@ TStringBuf TController::GetMonitoringBootStatus(const TWorkerId& id) const {
     }
     if (!hasReadySession) {
         return "waiting for ready session";
+    }
+    if (!hasCompatibleFormat) {
+        return "waiting for binary CDC support";
     }
     return hasSourceOffsets ? "waiting for ROW index heartbeat support" : "waiting for source-offset support";
 }
@@ -441,10 +449,10 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
         }
     }
     {
-        auto table = makeTable("Sessions (all nodes)", {"Node", "Ready", "Supports source offsets", "Attached workers"});
+        auto table = makeTable("Sessions (all nodes)", {"Node", "Ready", "Supports source offsets", "Supports binary CDC", "Attached workers"});
         for (auto node : SortedKeys(Sessions)) {
             const auto& session = Sessions.at(node);
-            table.Row(node, session.IsReady(), session.SupportsSourceOffsets, session.GetWorkers().size());
+            table.Row(node, session.IsReady(), session.SupportsSourceOffsets, session.SupportsBinaryCdc, session.GetWorkers().size());
         }
     }
     {

@@ -1786,7 +1786,7 @@ namespace NKikimr {
             const TActorId aid = ctx.Register(CreateStatusRequestHandler(VCtx, Db->SkeletonID, Db->SyncerID, Db->SyncLogID,
                 IFaceMonGroup, SelfVDiskId, Db->GetVDiskIncarnationGuid(), GInfo, ev, ctx.SelfID, now,
                 ReplDone && !(soloRecovery && HasUnreadableBlobs), IsDurabilityReplicated(), Config->BaseInfo.ReadOnly,
-                soloRecovery && RestartedIntact && !HasUnreadableBlobs && !PendingGenerationChange
+                soloRecovery && !ReplDone && RestartedIntact && !HasUnreadableBlobs && !PendingGenerationChange
                     && !DurabilityCommits && CanCancelSoloRecovery(GroupConfig, SelfVDiskId.FailRealm)));
             ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
         }

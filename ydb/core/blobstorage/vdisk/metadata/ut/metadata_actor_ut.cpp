@@ -256,6 +256,12 @@ Y_UNIT_TEST(SoloRecoveryRestartProofIsBoundToIncarnationAndRole) {
         UNIT_ASSERT(!CanConfirmLocalFinal(prepare(valid, 456), 0));
         UNIT_ASSERT(!CanConfirmLocalFinal(prepare({}), 0));
         UNIT_ASSERT(!CanCancelSoloRecovery(valid, 1));
+        auto completed = valid;
+        completed.SetMetadataGeneration(11);
+        completed.SetDurabilityReplicatedGeneration(11);
+        UNIT_ASSERT(CanCancelSoloRecovery(prepare(completed), 0));
+        completed.SetDurabilityReplicatedGeneration(12);
+        UNIT_ASSERT(!CanCancelSoloRecovery(prepare(completed), 0));
         auto revoked = valid;
         revoked.ClearDurabilityReplicatedGeneration();
         UNIT_ASSERT(!CanCancelSoloRecovery(prepare(revoked), 0));
@@ -277,12 +283,16 @@ Y_UNIT_TEST(SoloRecoveryRestartProofIsBoundToIncarnationAndRole) {
 Y_UNIT_TEST(GroupConfigSurvivesElectionCommit) {
     TMetadataActorFixture fixture(true);
     const auto sender = fixture.Runtime.AllocateEdgeActor();
-    const TBlobStorageGroupInfo info(TBlobStorageGroupType::ErasureMirror3dc, 1, 3, 3);
+    using G = NKikimrBlobStorage::TGroupState;
+    auto previous = MirrorConfig(10, G::DC_SOLO_RECOVERY_INV1_PENDING);
+    previous.SetMetadataGeneration(10);
+    previous.SetDurabilityReplicatedGeneration(10);
     auto* config = NActors::NewEvent<TEvCommitVDiskMetadata>();
-    config->GroupConfig = MakeVDiskGroupConfig(info, 123);
+    config->GroupConfig = MirrorConfig(11, G::DC_SOLO_RECOVERY_INV1);
+    PrepareMetadataSync(previous, *config->GroupConfig);
     fixture.Send(sender, config, 1);
     auto first = fixture.GrabLog();
-    UNIT_ASSERT(!fixture.Decode(first).GetGroupConfig().HasMetadataGeneration());
+    UNIT_ASSERT(CanCancelSoloRecovery(fixture.Decode(first).GetGroupConfig(), 0));
     fixture.Send(sender, NActors::NewEvent<TEvCommitVDiskMetadata>(MakeElectionState(5, 100)), 2);
     fixture.Complete(first);
     UNIT_ASSERT_VALUES_EQUAL(fixture.GrabDone(sender)->Cookie, 1);
@@ -290,7 +300,11 @@ Y_UNIT_TEST(GroupConfigSurvivesElectionCommit) {
     const auto entry = fixture.Decode(second);
     UNIT_ASSERT_VALUES_EQUAL(entry.GetElection().GetCurrentTerm(), 5);
     UNIT_ASSERT_VALUES_EQUAL(entry.GetGroupConfig().GetIncarnationGuid(), 123);
-    UNIT_ASSERT_VALUES_EQUAL(entry.GetGroupConfig().GetCurrentGroup().RingsSize(), 3);
+    UNIT_ASSERT_VALUES_EQUAL(entry.GetGroupConfig().GetCurrentGroup().GetGroupGeneration(), 11);
+    UNIT_ASSERT_VALUES_EQUAL(entry.GetGroupConfig().GetPreviousGroup().GetGroupGeneration(), 10);
+    UNIT_ASSERT_VALUES_EQUAL(entry.GetGroupConfig().GetMetadataGeneration(), 10);
+    UNIT_ASSERT_VALUES_EQUAL(entry.GetGroupConfig().GetDurabilityReplicatedGeneration(), 10);
+    UNIT_ASSERT(CanCancelSoloRecovery(entry.GetGroupConfig(), 0));
     fixture.Complete(second);
     UNIT_ASSERT_VALUES_EQUAL(fixture.GrabDone(sender)->Cookie, 2);
 }

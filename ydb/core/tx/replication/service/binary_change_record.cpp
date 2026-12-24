@@ -4,6 +4,7 @@
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/io_formats/cell_maker/cell_maker.h>
 #include <ydb/core/protos/base.pb.h>
+#include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/core/protos/tx_datashard.pb.h>

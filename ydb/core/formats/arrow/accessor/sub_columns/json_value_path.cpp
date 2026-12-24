@@ -6,6 +6,7 @@
 #include <ydb/library/actors/core/log.h>
 #include <yql/essentials/minikql/jsonpath/jsonpath.h>
 #include <yql/essentials/types/binary_json/read.h>
+#include <util/charset/utf8.h>
 
 #include <algorithm>
 #include <ydb/library/conclusion/verify/verify.h>
@@ -84,7 +85,7 @@ TConclusion<TSplittedJsonPath> SplitJsonPath(TJsonPathBuf jsonPath, const TJsonP
     TSplittedJsonPath result;
 
     while (it->Type == NYql::NJsonPath::EJsonPathItemType::MemberAccess || it->Type == NYql::NJsonPath::EJsonPathItemType::ArrayAccess) {
-        auto currentPos = it->Pos.Column;
+        auto currentPos = SubstrUTF8(jsonPath, 0, it->Pos.Column).size();
         if (settings.FillTypes) {
             result.PathTypes.push_back(it->Type);
         }

@@ -1793,6 +1793,50 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         Variator::ToExecutor(Variator::SingleScript(__SCRIPT_CONTENT)).Execute();
     }
 
+    TString BuildNonAsciiJsonPathScript(const char* accessorClass) {
+        return Sprintf(R"(
+        STOP_COMPACTION
+        ------
+        SCHEMA:
+        CREATE TABLE `/Root/JsonTable` (
+            Col1 Uint64 NOT NULL,
+            Col2 JsonDocument,
+            PRIMARY KEY (Col1)
+        )
+        PARTITION BY HASH(Col1)
+        WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/JsonTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `SCAN_READER_POLICY_NAME`=`TRIVIAL`)
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/JsonTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2,
+            `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`%s`)
+        ------
+        DATA:
+        UPSERT INTO `/Root/JsonTable` (Col1, Col2) VALUES
+            (1u, JsonDocument('{"ключ":{"a":["v"]}}')),
+            (2u, JsonDocument('{"b":1}'));
+        ------
+        DATA:
+        UPSERT INTO `/Root/JsonTable` (Col1, Col2) VALUES
+            (3u, JsonDocument('{"ключ":{"a":["w"]}}'));
+        ------
+        ONE_COMPACTION
+        ------
+        READ: SELECT Col1, JSON_VALUE(Col2, "$.\"ключ\".a[0]") FROM `/Root/JsonTable` ORDER BY Col1;
+        EXPECTED: [[1u;["v"]];[2u;#];[3u;["w"]]]
+    )", accessorClass);
+    }
+
+    Y_UNIT_TEST(NonAsciiJsonPathPlainColumn) {
+        Variator::ToExecutor(Variator::SingleScript(BuildNonAsciiJsonPathScript("PLAIN"))).Execute();
+    }
+
+    Y_UNIT_TEST(NonAsciiJsonPathSubColumns) {
+        Variator::ToExecutor(Variator::SingleScript(BuildNonAsciiJsonPathScript("SUB_COLUMNS"))).Execute();
+    }
+
 }
 
 namespace {

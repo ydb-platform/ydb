@@ -393,20 +393,11 @@ private:
         }
         const auto buffer = std::static_pointer_cast<arrow::StringScalar>(jsonPathScalar)->value;
         std::string_view svPath((const char*)buffer->data(), buffer->size());
-<<<<<<< HEAD
-        if (const auto pathValidation = NAccessor::NSubColumns::ValidateJsonPath(svPath); pathValidation.IsFail()) {
-            return pathValidation;
-        }
-
-        return TDescription(resources.GetAccessorOptional(input.front().GetColumnId()), svPath);
-=======
-        auto parsedPath = NAccessor::NSubColumns::ParseJsonPathAsSubcolumn(svPath);
-        if (parsedPath.IsFail()) {
+        if (!NAccessor::NSubColumns::IsValidSubcolumnPath(svPath)) {
             return std::nullopt;
         }
 
-        return std::optional<TDescription>(std::in_place, resources.GetAccessorOptional(input.front().GetColumnId()), parsedPath.DetachResult());
->>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
+        return std::optional<TDescription>(std::in_place, resources.GetAccessorOptional(input.front().GetColumnId()), svPath);
     }
 
     virtual TString GetClassName() const override {

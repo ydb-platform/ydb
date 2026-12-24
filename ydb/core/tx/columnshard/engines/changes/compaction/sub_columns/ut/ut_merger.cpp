@@ -167,11 +167,7 @@ Y_UNIT_TEST_SUITE(SubColumnsCompaction) {
         const auto& stats = merged->GetColumnsData().GetStats();
         UNIT_ASSERT_VALUES_EQUAL(stats.GetAccessorType(0), IChunkedArray::EType::Dictionary);
 
-<<<<<<< HEAD
         auto path = merged->GetPathAccessor("$.a", docs.size()).DetachResult();
-=======
-        auto path = merged->GetPathAccessor(ParseJsonPathAsSubcolumn("$.a").DetachResult(), docs.size()).DetachResult();
->>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
         TStringBuilder values;
         path->VisitValues([&](const std::optional<TStringBuf>& value) {
             values << (value ? *value : TStringBuf("<null>")) << ';';

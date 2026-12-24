@@ -316,7 +316,7 @@ struct TResolvedPathMatch {
 
 inline TConclusion<std::optional<TResolvedPathMatch>> ResolveBestPath(
     const TDictStats& columnsStats, const TDictStats& othersStats, const TJsonPathBuf path) {
-    auto parsed = ParseJsonPath(path);
+    auto parsed = ParseJsonPathAsSubcolumn(path);
     if (parsed.IsFail()) {
         return TConclusionStatus::Fail(parsed.GetErrorMessage());
     }
@@ -336,16 +336,4 @@ inline TConclusion<std::optional<TResolvedPathMatch>> ResolveBestPath(
     return TResolvedPathMatch{ *othersPath, false };
 }
 
-<<<<<<< HEAD
-=======
-inline TConclusion<std::optional<TResolvedPathMatch>> ResolveBestPath(
-    const TDictStats& columnsStats, const TDictStats& othersStats, const TJsonPathBuf path) {
-    auto parsed = ParseJsonPathAsSubcolumn(path);
-    if (parsed.IsFail()) {
-        return TConclusionStatus::Fail(parsed.GetErrorMessage());
-    }
-    return ResolveBestPath(columnsStats, othersStats, parsed.GetResult());
-}
-
->>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
 }   // namespace NKikimr::NArrow::NAccessor::NSubColumns

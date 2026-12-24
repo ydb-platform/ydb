@@ -561,11 +561,7 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
     void CheckMostSpecificStoredPath(const std::initializer_list<std::pair<TStringBuf, TStringBuf>>& columns, const TStringBuf otherName,
         const TStringBuf otherValue, const TStringBuf path, const TStringBuf expected) {
         auto array = BuildArrayWithStoredPaths(columns, otherName, otherValue);
-<<<<<<< HEAD
         auto accessorResult = array->GetPathAccessor(path, 1);
-=======
-        auto accessorResult = array->GetPathAccessor(NSubColumns::ParseJsonPathAsSubcolumn(path).DetachResult(), 1);
->>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
         UNIT_ASSERT_C(accessorResult.IsSuccess(), accessorResult.GetErrorMessage());
         accessorResult.DetachResult()->VisitValues([expected](const std::optional<TStringBuf>& value) {
             UNIT_ASSERT_VALUES_EQUAL(value, expected);
@@ -777,13 +773,7 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         TSubColumnsPartialArray partial(std::move(header), 1, arrow::binary(), NSubColumns::TSettings());
         partial.AddColumn(partial.GetHeader().GetColumnStats().GetExactKeyIndexVerified(R"("a")"), CreateTrivialArrayAccessor(R"({"b":{"c":"value"}})"));
 
-<<<<<<< HEAD
         auto accessorResult = partial.GetPathAccessor("$.a.b.c", 1);
-=======
-        auto parsedPath = NSubColumns::ParseJsonPathAsSubcolumn("$.a.b.c");
-        UNIT_ASSERT_C(parsedPath.IsSuccess(), parsedPath.GetErrorMessage());
-        auto accessorResult = partial.GetPathAccessor(parsedPath.GetResult(), 1);
->>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
         UNIT_ASSERT_C(accessorResult.IsSuccess(), accessorResult.GetErrorMessage());
         accessorResult.DetachResult()->VisitValues([](const std::optional<TStringBuf>& value) {
             UNIT_ASSERT_VALUES_EQUAL(value, "value");
@@ -802,11 +792,7 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
 
     Y_UNIT_TEST(JsonPathAccessorReturnsNullForMissingPath) {
         auto array = BuildArrayWithStoredPaths({ { R"("a")", R"("columns")" } }, R"("b")", R"("others")");
-<<<<<<< HEAD
         auto accessorResult = array->GetPathAccessor("$.missing", 1);
-=======
-        auto accessorResult = array->GetPathAccessor(NSubColumns::ParseJsonPathAsSubcolumn("$.missing").DetachResult(), 1);
->>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
         UNIT_ASSERT_C(accessorResult.IsSuccess(), accessorResult.GetErrorMessage());
         accessorResult.DetachResult()->VisitValues([](const std::optional<TStringBuf>& value) {
             UNIT_ASSERT(!value);
@@ -816,13 +802,7 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
             BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson } }), NSubColumns::TDictStats::BuildEmpty(),
             NKikimrArrowAccessorProto::TSubColumnsAccessor(), 0);
         TSubColumnsPartialArray partial(std::move(header), 1, arrow::binary(), NSubColumns::TSettings());
-<<<<<<< HEAD
         accessorResult = partial.GetPathAccessor("$.missing", 1);
-=======
-        auto parsedPath = NSubColumns::ParseJsonPathAsSubcolumn("$.missing");
-        UNIT_ASSERT_C(parsedPath.IsSuccess(), parsedPath.GetErrorMessage());
-        accessorResult = partial.GetPathAccessor(parsedPath.GetResult(), 1);
->>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
         UNIT_ASSERT_C(accessorResult.IsSuccess(), accessorResult.GetErrorMessage());
         accessorResult.DetachResult()->VisitValues([](const std::optional<TStringBuf>& value) {
             UNIT_ASSERT(!value);

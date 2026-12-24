@@ -2,6 +2,9 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/vector.h>
+#include <util/string/subst.h>
+
 using namespace NKikimr::NSqsTopic;
 
 Y_UNIT_TEST_SUITE(SqsTopicQueueUrl) {
@@ -47,6 +50,79 @@ Y_UNIT_TEST_SUITE(SqsTopicQueueUrl) {
         UNIT_ASSERT_VALUES_EQUAL(UndoJavaSdkDoubleSlash(wire), packed);
         UNIT_ASSERT(*ParseQueueUrlPath(UndoJavaSdkDoubleSlash(wire)) == qu);
         UNIT_ASSERT_VALUES_EQUAL(UndoJavaSdkDoubleSlash(packed), packed);
+    }
+
+    Y_UNIT_TEST(CollapsedSlashesAreRestored) {
+        const TVector<TRichQueueUrl> urls{
+            {.Database = "/Root", .TopicPath = "q", .Consumer = "c"},
+            {.Database = "/Root/base_name", .TopicPath = "dir/topic", .Consumer = "ydb-sqs-consumer"},
+            {.Database = "/Root/base_name", .TopicPath = "topic.fifo", .Consumer = "consumer", .Fifo = true},
+            // Fields that look like a length of the next field.
+            {.Database = "/Root/12", .TopicPath = "7/8", .Consumer = "5/6"},
+            {.Database = "/1", .TopicPath = "1", .Consumer = "1"},
+            // GetQueueUrl keeps an absolute topic name, so there are two "//".
+            {.Database = "/Root", .TopicPath = "/Root/q", .Consumer = "c"},
+            {.Database = "/Root/12", .TopicPath = "/Root/12/3/4", .Consumer = "shared/consumer", .Fifo = true},
+            {.Database = "/Root", .TopicPath = "q", .Consumer = ""},
+        };
+        for (const auto& url : urls) {
+            const TString packed = PackQueueUrlPath(url);
+            TString collapsed = packed;
+            SubstGlobal(collapsed, "//", "/");
+            UNIT_ASSERT_VALUES_UNEQUAL(collapsed, packed);
+
+            UNIT_ASSERT_VALUES_EQUAL(RestoreCollapsedSlashes(collapsed), packed);
+            UNIT_ASSERT_VALUES_EQUAL(RestoreCollapsedSlashes(packed), packed);
+            // The strict parser never takes a collapsed path for another queue.
+            UNIT_ASSERT_C(!ParseQueueUrlPath(collapsed).has_value(), collapsed);
+
+            for (const TString& path : {packed, collapsed}) {
+                const auto parsed = ParseQueueUrl("https://sqs.example.net:8443" + path);
+                UNIT_ASSERT_C(parsed.has_value(), path << ": " << parsed.error());
+                UNIT_ASSERT_C(*parsed == url, path);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(PackDropsRedundantTopicSlashes) {
+        const auto pack = [](TString topicPath) {
+            return PackQueueUrlPath({.Database = "/Root", .TopicPath = std::move(topicPath), .Consumer = "c"});
+        };
+        UNIT_ASSERT_VALUES_EQUAL(pack("/Root//q"), "/v1/5//Root/7//Root/q/1/c");
+        UNIT_ASSERT_VALUES_EQUAL(pack("//Root///q//"), "/v1/5//Root/7//Root/q/1/c");
+        UNIT_ASSERT_VALUES_EQUAL(pack("dir//q/"), "/v1/5//Root/5/dir/q/1/c");
+
+        // A QueueUrl returned earlier is still read as is.
+        const auto parsed = ParseQueueUrl("https://sqs.example.net/v1/5//Root/8//Root//q/1/c");
+        UNIT_ASSERT_C(parsed.has_value(), parsed.error());
+        UNIT_ASSERT_VALUES_EQUAL(parsed->TopicPath, "/Root//q");
+    }
+
+    Y_UNIT_TEST(MalformedPathIsNotRestored) {
+        for (const TStringBuf path : {
+            "",
+            "/",
+            "/v1",
+            "/v1/",
+            "/v1/5",
+            "/v1/5/Root",
+            "/v1/5/Root/",
+            "/v1/5/Root/1",
+            "/v1/5/Root/1/q",
+            "/v1/0/Root/1/q/1/c",
+            "/v1/6/Root/1/q/1/c",
+            "/v1/7/Root/1/q/1/c",
+            "/v1/x/Root/1/q/1/c",
+            "/v1/5/Root/9/q/1/c",
+            "/v1/18446744073709551615/Root/1/q/1/c",
+            "/v1/18446744073709551616/Root/1/q/1/c",
+            "/v2/5/Root/1/q/1/c",
+        }) {
+            UNIT_ASSERT_VALUES_EQUAL(RestoreCollapsedSlashes(path), path);
+            UNIT_ASSERT_C(!ParseQueueUrl(TString::Join("https://sqs.example.net", path)).has_value(), path);
+        }
+        // The slashes are restored, but the consumer is still shorter than its length.
+        UNIT_ASSERT(!ParseQueueUrl("https://sqs.example.net/v1/5/Root/1/q/3/c").has_value());
     }
 
     Y_UNIT_TEST(MakeQueueUrlPrefersRequestEndpoint) {

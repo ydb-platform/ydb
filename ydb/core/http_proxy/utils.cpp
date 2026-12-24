@@ -155,17 +155,22 @@ TMaybe<TQueueRequestTarget> AcceptQueuePath(TString path) {
 }
 
 // Raw path first, so a literal percent in a field (consumer "c%31") keeps its length.
-// The SDK transport only rewrites "//" to "/%2F"; that is the other form we accept.
+// The Java SDK transport rewrites "//" to "/%2F", other SDKs collapse it to "/".
 TMaybe<TQueueRequestTarget> TryParseQueueRequestTarget(TStringBuf url) {
     const TString raw{url.Before('?')};
     if (auto parsed = AcceptQueuePath(raw)) {
         return parsed;
     }
-    TString restored = NSqsTopic::UndoJavaSdkDoubleSlash(raw);
-    if (restored == raw) {
-        return {};
+    if (TString restored = NSqsTopic::UndoJavaSdkDoubleSlash(raw); restored != raw) {
+        // A literal "/%2F" in a collapsed path is not the Java form, so keep trying.
+        if (auto parsed = AcceptQueuePath(std::move(restored))) {
+            return parsed;
+        }
     }
-    return AcceptQueuePath(std::move(restored));
+    if (TString restored = NSqsTopic::RestoreCollapsedSlashes(raw); restored != raw) {
+        return AcceptQueuePath(std::move(restored));
+    }
+    return {};
 }
 
 } // namespace

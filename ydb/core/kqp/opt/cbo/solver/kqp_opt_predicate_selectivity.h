@@ -59,6 +59,10 @@ protected:
 
     double ComputeLeafSelectivity(const TTreeNode& leaf);
 
+    // The selectivity of the And's children over the leading columns of a tuple equi-height histogram, estimated
+    // together. covered receives the children it accounts for.
+    TMaybe<double> ComputeTupleSelectivity(const TTreeNode& andNode, THashSet<const TTreeNode*>& covered);
+
     double ReComputeEstimation(
         const TString& attributeName,
         const TPredicateRange& mergedRange,

@@ -97,6 +97,11 @@ private:
     void CollectJoinKeysColumns(TOpJoin* join, const TColumnLineage& lineage);
     void CollectJoinKeysTuple(const TVector<const TColumnLineageEntry*>& joinKeys);
     std::optional<TVector<TString>> FindEqHeightHistogramTuple(const TString& tableName, const THashSet<TString>& columns) const;
+    struct TConstrainedColumns {
+        THashSet<TString> Points;
+        THashSet<TString> All;
+    };
+    std::optional<TVector<TString>> FindEqHeightHistogramPrefixTuple(const TString& tableName, const TConstrainedColumns& constrained) const;
     bool IsSuitableToCollectStatistics(IOperator* op) const;
     void ApplyColumnStatistics();
     void InitializeRBOOptimizationStages();

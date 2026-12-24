@@ -18,6 +18,7 @@ LIBRARY()
         ddisk_actor_read_write.cpp
         ddisk_actor_sync.cpp
         ddisk_actor_tablet_stats.cpp
+        monitoring_snapshot.h
         tablet_stats.h
         tablet_stats_actor.h
         tablet_stats_actor.cpp
@@ -27,6 +28,7 @@ LIBRARY()
         persistent_buffer_barriers_manager.cpp
         persistent_buffer_space_allocator.cpp
         persistent_buffer_mon.cpp
+        persistent_buffer_restore.cpp
         write_persistent_buffers_request_actor.cpp
     )
 

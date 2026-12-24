@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+__lazy_modules__ = {"warnings"}
+
 import warnings
 
 from . import __version__
@@ -12,6 +14,7 @@ def deprecate(
     *,
     action: str | None = None,
     plural: bool = False,
+    stacklevel: int = 3,
 ) -> None:
     """
     Deprecations helper.
@@ -45,10 +48,10 @@ def deprecate(
     elif when <= int(__version__.split(".")[0]):
         msg = f"{deprecated} {is_} deprecated and should be removed."
         raise RuntimeError(msg)
-    elif when == 11:
-        removed = "Pillow 11 (2024-10-15)"
-    elif when == 12:
-        removed = "Pillow 12 (2025-10-15)"
+    elif when == 14:
+        removed = "Pillow 14 (2027-10-15)"
+    elif when == 15:
+        removed = "Pillow 15 (2028-10-15)"
     else:
         msg = f"Unknown removal version: {when}. Update {__name__}?"
         raise ValueError(msg)
@@ -67,5 +70,5 @@ def deprecate(
     warnings.warn(
         f"{deprecated} {is_} deprecated and will be removed in {removed}{action}",
         DeprecationWarning,
-        stacklevel=3,
+        stacklevel=stacklevel,
     )

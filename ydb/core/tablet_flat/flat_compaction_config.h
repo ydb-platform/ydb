@@ -170,6 +170,10 @@ namespace NKikimr::NTabletFlatExecutor {
             if (NWriter::ApplyDescriptorChannel(output.Layout, output.Writer, descriptorChannel)) {
                 addChannel(descriptorChannel);
             }
+            // Legacy generations may refer to ordinary families, which keep metadata with their data.
+            if (tier && tier->IsNamedTier) {
+                output.Writer.PageTableChannel = descriptorChannel;
+            }
         }
     }
 

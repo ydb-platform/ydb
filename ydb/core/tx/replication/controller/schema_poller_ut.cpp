@@ -1,5 +1,7 @@
 #include "private_events.h"
 #include "schema_poller.h"
+#include "schema_sync.h"
+#include "topic_mirror.h"
 
 #include <ydb/core/testlib/actors/test_runtime.h>
 #include <ydb/core/testlib/basics/appdata.h>
@@ -45,14 +47,40 @@ Ydb::Table::DescribeTableResult TableProto(bool withIndex) {
     return desc;
 }
 
+Ydb::Topic::DescribeTopicResult TopicProto(ui32 partitions,
+        Ydb::Topic::AutoPartitioningStrategy strategy = Ydb::Topic::AUTO_PARTITIONING_STRATEGY_DISABLED)
+{
+    Ydb::Topic::DescribeTopicResult desc;
+    desc.mutable_partitioning_settings()->mutable_auto_partitioning_settings()->set_strategy(strategy);
+    for (ui32 i = 0; i < partitions; ++i) {
+        auto& partition = *desc.add_partitions();
+        partition.set_partition_id(i);
+        partition.set_active(true);
+    }
+    return desc;
+}
+
+Ydb::Topic::DescribeTopicResult SplitTopicProto() {
+    auto desc = TopicProto(3, Ydb::Topic::AUTO_PARTITIONING_STRATEGY_SCALE_UP);
+    desc.mutable_partitions(0)->set_active(false);
+    desc.mutable_partitions(0)->add_child_partition_ids(1);
+    desc.mutable_partitions(0)->add_child_partition_ids(2);
+    desc.mutable_partitions(1)->add_parent_partition_ids(0);
+    desc.mutable_partitions(2)->add_parent_partition_ids(0);
+    return desc;
+}
+
 struct TProxyState {
     THashMap<TString, EType> Paths;
     THashMap<TString, std::vector<NYdb::NScheme::TSchemeEntry>> Dirs;
     THashMap<TString, Ydb::Table::DescribeTableResult> Tables;
+    THashMap<TString, Ydb::Topic::DescribeTopicResult> Topics;
     THashMap<TString, ui64> Versions; // the database schema version in a path's entry
     THashMap<TString, TString> BumpOnList; // listing this dir moves the version of that database
     THashMap<TString, TDeque<NYdb::EStatus>> Errors; // "<op>:<path>", consumed one per request
     THashSet<TString> Silent; // "<op>:<path>"
+    THashSet<TString> ListedOnce; // full paths gone from their directory after its first listing
+    THashMap<TString, std::vector<NYdb::NScheme::TSchemeEntry>> Relisted; // a directory on its later listings
     THashMap<TString, ui32> Calls; // "<op>:<path>"
     THashMap<TString, TInstant> CallTimes; // "<op>:<path>", the last call
     TVector<TDuration> ClientTimeouts;
@@ -91,7 +119,7 @@ class TMockProxy: public TActor<TMockProxy> {
         }
         State->MaxHeld = Max(State->MaxHeld, ++State->Held);
         HeldReplies.push_back(std::move(reply));
-        Schedule(*State->ReplyDelay, new TEvents::TEvWakeup());
+        Schedule(*State->ReplyDelay, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void ReleaseOne() {
@@ -107,6 +135,7 @@ class TMockProxy: public TActor<TMockProxy> {
         const auto key = "path:" + path;
         State->CallTimes[key] = TActivationContext::Now();
         if (State->Silent.contains(key)) {
+            ++State->Calls[key];
             return;
         }
         auto status = State->Inject(key);
@@ -143,7 +172,13 @@ class TMockProxy: public TActor<TMockProxy> {
             return Reply<TEvYdbProxy::TEvListDirectoryResponse>(ev, TProxyState::Status(*status),
                 NYdb::NScheme::TSchemeEntry(), std::vector<NYdb::NScheme::TSchemeEntry>());
         }
-        auto children = State->Dirs.at(path);
+        auto children = State->Calls[key] > 1 && State->Relisted.contains(path)
+            ? State->Relisted.at(path) : State->Dirs.at(path);
+        if (State->Calls[key] > 1) {
+            EraseIf(children, [&](const auto& child) {
+                return State->ListedOnce.contains(TString(path) + "/" + TString(child.Name));
+            });
+        }
         Reply<TEvYdbProxy::TEvListDirectoryResponse>(ev, TProxyState::Status(NYdb::EStatus::SUCCESS),
             Entry(path, EType::Directory), std::move(children));
     }
@@ -154,6 +189,7 @@ class TMockProxy: public TActor<TMockProxy> {
         const auto key = "table:" + path;
         State->CallTimes[key] = TActivationContext::Now();
         if (State->Silent.contains(key)) {
+            ++State->Calls[key];
             return;
         }
         auto status = State->Inject(key);
@@ -164,6 +200,18 @@ class TMockProxy: public TActor<TMockProxy> {
         Reply<TEvYdbProxy::TEvDescribeTableResponse>(ev,
             TProxyState::Status(status.value_or(NYdb::EStatus::SUCCESS)), std::move(desc),
             NYdb::NTable::TDescribeTableSettings());
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribeTopicRequest::TPtr& ev) {
+        const auto& path = std::get<0>(ev->Get()->GetArgs());
+        State->ClientTimeouts.push_back(std::get<1>(ev->Get()->GetArgs()).ClientTimeout_);
+        auto status = State->Inject("topic:" + path);
+        if (!status && !State->Topics.contains(path)) {
+            status = NYdb::EStatus::SCHEME_ERROR;
+        }
+        auto desc = status ? Ydb::Topic::DescribeTopicResult() : State->Topics.at(path);
+        Reply<TEvYdbProxy::TEvDescribeTopicResponse>(ev,
+            TProxyState::Status(status.value_or(NYdb::EStatus::SUCCESS)), std::move(desc));
     }
 
 public:
@@ -178,6 +226,7 @@ public:
             hFunc(TEvYdbProxy::TEvDescribePathRequest, Handle);
             hFunc(TEvYdbProxy::TEvListDirectoryRequest, Handle);
             hFunc(TEvYdbProxy::TEvDescribeTableRequest, Handle);
+            hFunc(TEvYdbProxy::TEvDescribeTopicRequest, Handle);
             sFunc(TEvents::TEvWakeup, ReleaseOne);
         }
     }
@@ -215,6 +264,12 @@ struct TFixture {
         };
     }
 
+    TSchemaRoundRequest TopicRequest(TVector<TSchemaRoundRequest::TKnown> known = {}) const {
+        auto request = Request(std::move(known));
+        request.FollowTopics = true;
+        return request;
+    }
+
     TActorId Start(TSchemaRoundRequest request) {
         return Runtime.Register(CreateSchemaPoller(Parent, 1, 7, Proxy, std::move(request)));
     }
@@ -233,10 +288,20 @@ struct TFixture {
     }
 };
 
-const TResult::TSeenTable& FindTable(const TResult& result, const TString& path) {
-    const auto it = FindIf(result.Tables, [&](const auto& t) { return t.SrcPath == path; });
-    UNIT_ASSERT_C(it != result.Tables.end(), "table not seen: " << path);
+const TResult::TSeenObject& FindTable(const TResult& result, const TString& path) {
+    const auto it = FindIf(result.Objects, [&](const auto& t) { return t.SrcPath == path; });
+    UNIT_ASSERT_C(it != result.Objects.end(), "table not seen: " << path);
     return *it;
+}
+
+const TResult::TSeenObject* FindSeen(const TResult& result, const TString& path) {
+    const auto it = FindIf(result.Objects, [&](const auto& t) { return t.SrcPath == path; });
+    return it == result.Objects.end() ? nullptr : &*it;
+}
+
+TVector<TString> Sorted(TVector<TString> paths) {
+    Sort(paths);
+    return paths;
 }
 
 const TResult::TGoneCheck& FindAbsent(const TResult& result, const TString& path) {
@@ -281,7 +346,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(result->Walked);
         UNIT_ASSERT(!result->Version);
-        UNIT_ASSERT_VALUES_EQUAL(result->Tables.size(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 4);
 
         const auto& t1 = FindTable(*result, "/Root/app/t1");
         UNIT_ASSERT_VALUES_EQUAL(t1.DstPath, "/Dst/app/t1");
@@ -314,7 +379,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT(result->ListedDirs.contains("/Root/app/sub"));
         UNIT_ASSERT(result->ListedDirs.contains("/Root/app/sub/deeper"));
 
-        auto notReplicated = result->NotReplicated;
+        auto notReplicated = SrcPaths(result->NotReplicatedObjects);
         Sort(notReplicated);
         UNIT_ASSERT_VALUES_EQUAL(notReplicated, (TVector<TString>{"/Root/app/db2", "/Root/app/topic"}));
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app/db2"), 0);
@@ -349,7 +414,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(!result->Walked);
         UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 42);
-        UNIT_ASSERT(result->Tables.empty());
+        UNIT_ASSERT(result->Objects.empty());
         UNIT_ASSERT(result->Absent.empty());
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root"), 1);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app"), 0);
@@ -365,6 +430,36 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         request.WalkDue = false;
         auto result = f.Run(std::move(request));
         UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->Walked);
+        UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 43);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 1);
+    }
+
+    Y_UNIT_TEST(ThrottledVersionChangeSkipsTheWalk) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 43;
+        auto request = f.Request();
+        request.KnownVersion = 42;
+        request.WalkDue = false;
+        request.VersionWalkAllowed = false;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(!result->Walked);
+        // The new version is not reported, so the next allowed round still walks.
+        UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 42);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 0);
+    }
+
+    Y_UNIT_TEST(ThrottleDoesNotDelayDueWalk) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 43;
+        auto request = f.Request();
+        request.KnownVersion = 42;
+        request.WalkDue = true;
+        request.VersionWalkAllowed = false;
+        auto result = f.Run(std::move(request));
         UNIT_ASSERT(result->Walked);
         UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 43);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 1);
@@ -465,7 +560,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         TFixture f;
         auto result = f.Run(f.Request());
         UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT(result->Tables.empty());
+        UNIT_ASSERT(result->Objects.empty());
         UNIT_ASSERT(result->ListedDirs.contains("/Root/app"));
     }
 
@@ -544,6 +639,8 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             auto result = f.Run(f.Request({{"/Root/app/old", "4"}}));
             UNIT_ASSERT_C(result->Success, result->Error);
             UNIT_ASSERT(!FindAbsent(*result, "/Root/app/old").Gone);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Cannot check /Root/app/old");
+            UNIT_ASSERT(!result->VersionCoversScope);
         }
         {
             TFixture f;
@@ -552,6 +649,64 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             auto result = f.Run(f.Request({{"/Root/app/old", "4"}}));
             UNIT_ASSERT_C(result->Success, result->Error);
             UNIT_ASSERT(!FindAbsent(*result, "/Root/app/old").Gone);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Cannot check /Root/app/old");
+            UNIT_ASSERT(!result->VersionCoversScope);
+        }
+    }
+
+    Y_UNIT_TEST(CheckKnownErrorKeepsTheRoundUnderStrictPolicy) {
+        for (const auto& errors : {TDeque<NYdb::EStatus>{NYdb::EStatus::UNAUTHORIZED},
+                                   TDeque<NYdb::EStatus>(20, NYdb::EStatus::UNAVAILABLE)}) {
+            TFixture f;
+            f.Runtime.GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
+                NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->Versions["/Root"] = 42;
+            f.State->Paths["/Root/app/old"] = EType::Table;
+            f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 5)};
+            f.State->Tables["/Root/app/t"] = TableProto(false);
+            f.State->Errors["path:/Root/app/old"] = errors;
+
+            auto result = f.Run(f.Request({{"/Root/app/old", "4"}}));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT(!FindAbsent(*result, "/Root/app/old").Gone);
+            UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Targets.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(result->Error, "");
+            UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 42);
+        }
+    }
+
+    // The SDK's own deadline on the last check attempt is handled like the local timer.
+    Y_UNIT_TEST(CheckKnownDeadlineKeepsTheRoundPartial) {
+        for (const bool strict : {false, true}) {
+            TFixture f;
+            if (strict) {
+                f.Runtime.GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
+                    NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+            }
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->Versions["/Root"] = 42;
+            f.State->Paths["/Root/app/old"] = EType::Table;
+            f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 5)};
+            f.State->Tables["/Root/app/t"] = TableProto(false);
+            f.State->Errors["path:/Root/app/old"] = TDeque<NYdb::EStatus>(6, NYdb::EStatus::CLIENT_DEADLINE_EXCEEDED);
+
+            auto result = f.Run(f.Request({{"/Root/app/old", "4"}}));
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/old"), 6);
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT(!FindAbsent(*result, "/Root/app/old").Gone);
+            UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Targets.size(), 1);
+            if (strict) {
+                // As before the policy existed: the round stays a full walk.
+                UNIT_ASSERT_VALUES_EQUAL(result->Error, "");
+                UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 42);
+                continue;
+            }
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Cannot check /Root/app/old");
+            UNIT_ASSERT(!FindAbsent(*result, "/Root/app/old").Gone);
+            UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Targets.size(), 1);
+            UNIT_ASSERT(!result->Version);
+            UNIT_ASSERT(!result->VersionCoversScope);
         }
     }
 
@@ -579,7 +734,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             auto result = f.Run(f.Request({{"/Root/app/sub/old", "1"}}));
             UNIT_ASSERT(!result->Success);
             UNIT_ASSERT_STRING_CONTAINS(result->Error, "/Root/app/sub");
-            UNIT_ASSERT(result->Tables.empty());
+            UNIT_ASSERT(result->Objects.empty());
             UNIT_ASSERT(result->Absent.empty());
             UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/sub/old"), 0);
         }
@@ -594,15 +749,159 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
     }
 
     Y_UNIT_TEST(SilentProxyFailsRoundOnTimeout) {
-        for (const auto* key : {"path:/Root/app", "list:/Root/app", "table:/Root/app/t", "path:/Root/app/old"}) {
-            TFixture f;
-            f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 5)};
-            f.State->Tables["/Root/app/t"] = TableProto(false);
-            f.State->Silent.insert(key);
+        for (const auto* key : {"path:/Root/app", "list:/Root/app", "path:/Root/app/old"}) {
+            for (const bool strict : {false, true}) {
+                TFixture f;
+                if (strict) {
+                    f.Runtime.GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
+                        NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+                }
+                f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 5)};
+                f.State->Tables["/Root/app/t"] = TableProto(false);
+                f.State->Silent.insert(key);
 
-            auto result = f.Run(f.Request({{"/Root/app/old", "4"}}));
-            UNIT_ASSERT_C(!result->Success, key);
-            UNIT_ASSERT_STRING_CONTAINS(result->Error, "timeout");
+                auto result = f.Run(f.Request({{"/Root/app/old", "4"}}));
+                if (!strict && TStringBuf(key) == "path:/Root/app/old") {
+                    // A known object's check is per object: it stays, the round goes on.
+                    UNIT_ASSERT_C(result->Success, result->Error);
+                    UNIT_ASSERT(!FindAbsent(*result, "/Root/app/old").Gone);
+                    UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Targets.size(), 1);
+                    UNIT_ASSERT(!result->VersionCoversScope);
+                    continue;
+                }
+                UNIT_ASSERT_C(!result->Success, key);
+                UNIT_ASSERT_STRING_CONTAINS(result->Error, "timeout");
+            }
+        }
+    }
+
+    Y_UNIT_TEST(DescribeTimeoutOfOneTableKeepsTheOthers) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        f.State->Dirs["/Root/app"] = {
+            Entry("a", EType::Table, 1, 5), Entry("b", EType::Table, 1, 6), Entry("slow", EType::Table, 1, 7)};
+        for (const auto* name : {"a", "b", "slow"}) {
+            f.State->Tables[TString("/Root/app/") + name] = TableProto(false);
+        }
+        f.State->Silent.insert("table:/Root/app/slow");
+
+        auto result = f.Run(f.Request());
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/a").Targets.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/b").Targets.size(), 1);
+        UNIT_ASSERT(FindTable(*result, "/Root/app/slow").Targets.empty());
+        UNIT_ASSERT_STRING_CONTAINS(result->Error, "/Root/app/slow");
+        UNIT_ASSERT(!result->Version);
+        UNIT_ASSERT(!result->VersionCoversScope);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/slow"), 6); // the timeout is retried
+
+        f.State->Silent.clear();
+        auto complete = f.Run(f.Request());
+        UNIT_ASSERT_C(complete->Success, complete->Error);
+        UNIT_ASSERT(!complete->Error);
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*complete, "/Root/app/slow").Targets.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(complete->Version.value_or(0), 42);
+    }
+
+    Y_UNIT_TEST(ExhaustedDescribeRetriesKeepTheObject) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 5), Entry("topic", EType::Topic, 10, 20)};
+        f.State->Tables["/Root/app/t"] = TableProto(false);
+        f.State->Topics["/Root/app/topic"] = TopicProto(1);
+        f.State->Errors["table:/Root/app/t"] = TDeque<NYdb::EStatus>(20, NYdb::EStatus::OVERLOADED);
+        f.State->Errors["topic:/Root/app/topic"] = TDeque<NYdb::EStatus>(20, NYdb::EStatus::UNAVAILABLE);
+
+        auto result = f.Run(f.TopicRequest());
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(FindTable(*result, "/Root/app/t").Targets.empty());
+        const auto& topic = FindTable(*result, "/Root/app/topic");
+        UNIT_ASSERT(topic.Targets.empty());
+        UNIT_ASSERT(!topic.Issue);
+        UNIT_ASSERT(topic.Undescribed);
+        UNIT_ASSERT(!result->VersionCoversScope);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t"), 6);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 6);
+    }
+
+    // Only the listing reports a replacement of a known object and its describe never answers: nothing is decided.
+    Y_UNIT_TEST(UndescribedReplacementKeepsTheKnownObject) {
+        for (const bool topic : {false, true}) {
+            TFixture f;
+            const auto type = topic ? EType::Topic : EType::Table;
+            f.State->Paths["/Root/app/obj"] = type;
+            f.State->Dirs["/Root/app"] = {Entry("obj", type, 10, 40)};
+            if (topic) {
+                f.State->Errors["topic:/Root/app/obj"] = TDeque<NYdb::EStatus>(20, NYdb::EStatus::UNAVAILABLE);
+            } else {
+                f.State->Silent.insert("table:/Root/app/obj");
+            }
+
+            auto result = f.Run(f.TopicRequest({{"/Root/app/obj", "20",
+                topic ? TReplication::ETargetKind::Topic : TReplication::ETargetKind::Table}}));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "/Root/app/obj");
+            UNIT_ASSERT_C(!FindSeen(*result, "/Root/app/obj"), "the listed replacement is taken for confirmed");
+            UNIT_ASSERT(!FindAbsent(*result, "/Root/app/obj").Gone);
+            UNIT_ASSERT(!result->VersionCoversScope);
+        }
+    }
+
+    // Both the describe of the listed replacement and the check of the known object time out.
+    Y_UNIT_TEST(ReplacementCheckTimeoutKeepsTheRound) {
+        TFixture f;
+        f.State->Paths["/Root/app/obj"] = EType::Table;
+        f.State->Dirs["/Root/app"] = {Entry("obj", EType::Table, 10, 40), Entry("a", EType::Table, 1, 5)};
+        f.State->Tables["/Root/app/a"] = TableProto(false);
+        f.State->Silent.insert("table:/Root/app/obj");
+        f.State->Silent.insert("path:/Root/app/obj");
+
+        auto result = f.Run(f.Request({{"/Root/app/obj", "20"}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/a").Targets.size(), 1);
+        UNIT_ASSERT(!FindSeen(*result, "/Root/app/obj"));
+        UNIT_ASSERT(!FindAbsent(*result, "/Root/app/obj").Gone);
+        UNIT_ASSERT(!result->VersionCoversScope);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/obj"), 6); // the timeout is retried
+    }
+
+    Y_UNIT_TEST(DescribeTimeoutFailsRoundUnderStrictPolicy) {
+        TFixture f;
+        f.Runtime.GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
+            NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+        f.State->Dirs["/Root/app"] = {Entry("a", EType::Table, 1, 5), Entry("slow", EType::Table, 1, 7)};
+        for (const auto* name : {"a", "slow"}) {
+            f.State->Tables[TString("/Root/app/") + name] = TableProto(false);
+        }
+        f.State->Silent.insert("table:/Root/app/slow");
+
+        auto result = f.Run(f.Request());
+        UNIT_ASSERT(!result->Success);
+        UNIT_ASSERT_STRING_CONTAINS(result->Error, "Request timeout: /Root/app/slow");
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/slow"), 1);
+    }
+
+    Y_UNIT_TEST(ExhaustedDescribeRetriesFailRoundUnderStrictPolicy) {
+        for (const bool topic : {false, true}) {
+            TFixture f;
+            f.Runtime.GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
+                NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+            if (topic) {
+                f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+                f.State->Topics["/Root/app/topic"] = TopicProto(1);
+                f.State->Errors["topic:/Root/app/topic"] = TDeque<NYdb::EStatus>(20, NYdb::EStatus::UNAVAILABLE);
+            } else {
+                f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 5)};
+                f.State->Tables["/Root/app/t"] = TableProto(false);
+                f.State->Errors["table:/Root/app/t"] = TDeque<NYdb::EStatus>(20, NYdb::EStatus::OVERLOADED);
+            }
+
+            auto result = f.Run(f.TopicRequest());
+            UNIT_ASSERT(!result->Success);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, topic
+                ? "Cannot describe topic /Root/app/topic" : "Cannot describe table /Root/app/t");
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls(topic ? "topic:/Root/app/topic" : "table:/Root/app/t"), 6);
         }
     }
 
@@ -610,12 +909,12 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
     Y_UNIT_TEST(FailedRoundDrainsLiveCalls) {
         TFixture f;
         f.State->Dirs["/Root/app"] = {
-            Entry("t1", EType::Table, 1, 5), Entry("t2", EType::Table, 1, 6), Entry("t3", EType::Table, 1, 7)};
-        for (const auto* name : {"t1", "t2", "t3"}) {
+            Entry("sub", EType::Directory), Entry("t2", EType::Table, 1, 6), Entry("t3", EType::Table, 1, 7)};
+        for (const auto* name : {"t2", "t3"}) {
             f.State->Tables[TString("/Root/app/") + name] = TableProto(false);
         }
-        // t1 times out first; t3 goes out later, when t2's reply frees its slot.
-        f.State->Silent.insert("table:/Root/app/t1");
+        // The listing of sub times out first; t3 goes out later, when t2's reply frees its slot.
+        f.State->Silent.insert("list:/Root/app/sub");
         f.State->Silent.insert("table:/Root/app/t3");
         f.State->ReplyDelay = TDuration::Seconds(2);
         auto request = f.Request();
@@ -623,8 +922,8 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
 
         auto result = f.Run(std::move(request));
         UNIT_ASSERT(!result->Success);
-        UNIT_ASSERT_STRING_CONTAINS(result->Error, "/Root/app/t1");
-        const auto t1 = f.State->CallTimes.at("table:/Root/app/t1");
+        UNIT_ASSERT_STRING_CONTAINS(result->Error, "/Root/app/sub");
+        const auto t1 = f.State->CallTimes.at("list:/Root/app/sub");
         const auto t3 = f.State->CallTimes.at("table:/Root/app/t3");
         UNIT_ASSERT_C(t3 > t1, t1 << " " << t3);
         UNIT_ASSERT_C(f.Runtime.GetCurrentTime() >= t3 + TDuration::Seconds(5),
@@ -664,6 +963,35 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t"), 1);
     }
 
+    Y_UNIT_TEST(TableWithBuildingIndexWaits) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 9), Entry("u", EType::Table, 1, 10)};
+        f.State->Tables["/Root/app/t"] = TableProto(true);
+        f.State->Tables["/Root/app/t"].mutable_indexes(0)->set_status(Ydb::Table::TableIndexDescription::STATUS_BUILDING);
+        f.State->Tables["/Root/app/u"] = TableProto(true);
+        f.State->Tables["/Root/app/u"].mutable_indexes(0)->mutable_global_async_index();
+        f.State->Tables["/Root/app/u"].mutable_indexes(0)->set_status(Ydb::Table::TableIndexDescription::STATUS_BUILDING);
+
+        auto result = f.Run(f.Request());
+        UNIT_ASSERT_C(result->Success, result->Error);
+        const auto& building = FindTable(*result, "/Root/app/t");
+        UNIT_ASSERT(building.Targets.empty());
+        UNIT_ASSERT_STRING_CONTAINS(building.Issue, "by_value");
+        // The destination builds an async index itself.
+        const auto& async = FindTable(*result, "/Root/app/u");
+        UNIT_ASSERT_VALUES_EQUAL(async.Targets.size(), 1);
+        UNIT_ASSERT(async.Issue.empty());
+
+        // A followed table is not described again: a build started on it never reaches the round as an issue.
+        result = f.Run(f.Request({{"/Root/app/t", "9"}}));
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t"), 1);
+        UNIT_ASSERT(FindTable(*result, "/Root/app/t").Issue.empty());
+
+        f.State->Tables["/Root/app/t"].mutable_indexes(0)->set_status(Ydb::Table::TableIndexDescription::STATUS_READY);
+        result = f.Run(f.Request());
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Targets.size(), 2);
+    }
+
     Y_UNIT_TEST(TableDroppedBeforeDescribe) {
         {
             TFixture f;
@@ -672,7 +1000,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
 
             auto result = f.Run(f.Request());
             UNIT_ASSERT_C(result->Success, result->Error);
-            UNIT_ASSERT_VALUES_EQUAL(result->Tables.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
             UNIT_ASSERT(!FindTable(*result, "/Root/app/u").Targets.empty());
             UNIT_ASSERT(result->Absent.empty());
         }
@@ -682,7 +1010,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
 
             auto result = f.Run(f.Request({{"/Root/app/t", "4"}}));
             UNIT_ASSERT_C(result->Success, result->Error);
-            UNIT_ASSERT(result->Tables.empty());
+            UNIT_ASSERT(result->Objects.empty());
             UNIT_ASSERT(FindAbsent(*result, "/Root/app/t").Gone);
         }
         {
@@ -708,13 +1036,14 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         auto result = f.Run(std::move(request));
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(result->Walked);
-        UNIT_ASSERT_VALUES_EQUAL(result->Tables.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+        UNIT_ASSERT(result->Indeterminate == THashSet<TString>{"/Root/app/t"});
         UNIT_ASSERT(!result->Version);
         UNIT_ASSERT(!result->VersionCoversScope);
 
         f.State->Tables["/Root/app/t"] = TableProto(false);
         auto complete = f.Run(f.Request());
-        UNIT_ASSERT_VALUES_EQUAL(complete->Tables.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(complete->Objects.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(complete->Version.value_or(0), 42);
         UNIT_ASSERT(complete->VersionCoversScope);
     }
@@ -731,7 +1060,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         request.Roots = {{"/Root/app", "/D1"}, {"/Root/app/b", "/D2"}};
         auto result = f.Run(std::move(request));
         UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(result->Tables.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/x").DstPath, "/D1/x");
         UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/b/t").DstPath, "/D2/t");
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app/b"), 1);
@@ -754,12 +1083,496 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         request.MaxInflight = 4;
         auto result = f.Run(std::move(request));
         UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(result->Tables.size(), tables);
+        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), tables);
         UNIT_ASSERT_VALUES_EQUAL(result->Absent.size(), tables);
-        for (const auto& table : result->Tables) {
+        for (const auto& table : result->Objects) {
             UNIT_ASSERT(!table.Targets.empty());
         }
         UNIT_ASSERT_VALUES_EQUAL(f.State->MaxHeld, 4);
+    }
+
+    Y_UNIT_TEST(TopicsFollowed) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {
+            Entry("topic", EType::Topic, 10, 20),
+            Entry("pq", EType::PqGroup, 10, 21),
+            Entry("inflight", EType::Topic, 0, 22),
+            Entry("t", EType::Table, 10, 23),
+        };
+        f.State->Topics["/Root/app/topic"] = TopicProto(3);
+        f.State->Topics["/Root/app/pq"] = TopicProto(1);
+        f.State->Tables["/Root/app/t"] = TableProto(false);
+
+        auto result = f.Run(f.TopicRequest());
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->NotReplicatedObjects.empty());
+        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 4);
+
+        const auto& topic = FindTable(*result, "/Root/app/topic");
+        UNIT_ASSERT_VALUES_EQUAL(topic.Kind, TReplication::ETargetKind::Topic);
+        UNIT_ASSERT_VALUES_EQUAL(topic.DstPath, "/Dst/app/topic");
+        UNIT_ASSERT_VALUES_EQUAL(topic.Identity, "20");
+        UNIT_ASSERT(topic.Finished);
+        UNIT_ASSERT_VALUES_EQUAL(topic.PartitionCount, 3);
+        UNIT_ASSERT_VALUES_EQUAL(topic.Targets.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(topic.Targets.at(0).Kind, TReplication::ETargetKind::Topic);
+        UNIT_ASSERT_VALUES_EQUAL(topic.Targets.at(0).Config->GetSrcPath(), "/Root/app/topic");
+        UNIT_ASSERT_VALUES_EQUAL(topic.Targets.at(0).Config->GetDstPath(), "/Dst/app/topic");
+
+        const auto& pq = FindTable(*result, "/Root/app/pq");
+        UNIT_ASSERT_VALUES_EQUAL(pq.Kind, TReplication::ETargetKind::Topic);
+        UNIT_ASSERT_VALUES_EQUAL(pq.PartitionCount, 1);
+
+        const auto& inflight = FindTable(*result, "/Root/app/inflight");
+        UNIT_ASSERT_VALUES_EQUAL(inflight.Kind, TReplication::ETargetKind::Topic);
+        UNIT_ASSERT(!inflight.Finished);
+        UNIT_ASSERT(inflight.Targets.empty());
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/inflight"), 0);
+
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Kind, TReplication::ETargetKind::Table);
+    }
+
+    Y_UNIT_TEST(TopicReplicationConsumerMarker) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("federated", EType::Topic, 10, 20), Entry("plain", EType::Topic, 10, 21)};
+        auto federated = TopicProto(1);
+        federated.add_consumers()->set_name("shared/app");
+        federated.add_consumers()->set_name("shared/c1");
+        (*federated.mutable_attributes())["_ydb_replication_consumer"] = "shared/c1";
+        f.State->Topics["/Root/app/federated"] = federated;
+        auto plain = TopicProto(1);
+        plain.add_consumers()->set_name("shared/c1");
+        f.State->Topics["/Root/app/plain"] = plain;
+
+        auto result = f.Run(f.TopicRequest());
+        UNIT_ASSERT_C(result->Success, result->Error);
+        const auto& marked = FindTable(*result, "/Root/app/federated");
+        UNIT_ASSERT_VALUES_EQUAL(marked.ReplicationConsumer, "shared/c1");
+        UNIT_ASSERT(IsTopicConsumerListed(marked.Streams, marked.ReplicationConsumer, "c1"));
+        const auto& unmarked = FindTable(*result, "/Root/app/plain");
+        UNIT_ASSERT_VALUES_EQUAL(unmarked.ReplicationConsumer, "");
+        UNIT_ASSERT_VALUES_EQUAL(unmarked.Streams.size(), 1);
+        UNIT_ASSERT(!IsTopicConsumerListed(unmarked.Streams, unmarked.ReplicationConsumer, "c1"));
+    }
+
+    Y_UNIT_TEST(NamedConsumerIsCheckedOnlyForNewTopicIdentities) {
+        TFixture f;
+        const TString path = "/Root/app/topic";
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+        auto& topic = f.State->Topics[path];
+        topic = TopicProto(1);
+        topic.add_consumers()->set_name("reader");
+
+        auto request = f.TopicRequest({{path, "20", TReplication::ETargetKind::Topic}});
+        request.ConsumerName = "/shared/reader/";
+        auto result = f.Run(request);
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(FindTable(*result, path).Issue.empty());
+
+        // A legacy mirror needs the full description to adopt its existing consumer.
+        auto legacy = f.TopicRequest();
+        legacy.LegacyTopics.insert(path);
+        legacy.ConsumerName = request.ConsumerName;
+        (*topic.mutable_attributes())["_ydb_replication_consumer"] = "reader";
+        result = f.Run(legacy);
+        UNIT_ASSERT_C(result->Success, result->Error);
+        const auto& mirror = FindTable(*result, path);
+        UNIT_ASSERT(mirror.Issue.empty());
+        UNIT_ASSERT_VALUES_EQUAL(mirror.Targets.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(mirror.Streams, (TVector<TString>{"reader"}));
+        UNIT_ASSERT_VALUES_EQUAL(mirror.ReplicationConsumer, "reader");
+
+        // A topic recreated at the same path does not own the old target's consumer.
+        topic.clear_attributes();
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 21)};
+        result = f.Run(request);
+        UNIT_ASSERT_C(result->Success, result->Error);
+        const auto& replacement = FindTable(*result, path);
+        UNIT_ASSERT(replacement.Targets.empty());
+        UNIT_ASSERT_STRING_CONTAINS(replacement.Issue, "CONSUMER '/shared/reader/' already exists");
+
+        request.ConsumerName.clear();
+        result = f.Run(request);
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, path).Targets.size(), 1);
+    }
+
+    Y_UNIT_TEST(TopicsNotReplicatedWithoutFollowTopics) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20), Entry("pq", EType::PqGroup, 10, 21)};
+        f.State->Topics["/Root/app/topic"] = TopicProto(1);
+
+        auto request = f.TopicRequest();
+        request.FollowTopics = false;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->Objects.empty());
+        UNIT_ASSERT_VALUES_EQUAL(Sorted(SrcPaths(result->NotReplicatedObjects)), (TVector<TString>{"/Root/app/pq", "/Root/app/topic"}));
+        UNIT_ASSERT(AllOf(result->NotReplicatedObjects, [](const auto& e) { return e.Topic && e.Reason == "Topics are not followed"; }));
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 0);
+    }
+
+    Y_UNIT_TEST(IneligibleTopicNotReplicated) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {
+            Entry("auto", EType::Topic, 10, 20),
+            Entry("split", EType::Topic, 10, 21),
+            Entry("gap", EType::Topic, 10, 22),
+            Entry("ok", EType::Topic, 10, 23),
+        };
+        f.State->Topics["/Root/app/auto"] = TopicProto(2, Ydb::Topic::AUTO_PARTITIONING_STRATEGY_SCALE_UP);
+        f.State->Topics["/Root/app/split"] = SplitTopicProto();
+        auto gap = TopicProto(2);
+        gap.mutable_partitions(1)->set_partition_id(5);
+        f.State->Topics["/Root/app/gap"] = gap;
+        f.State->Topics["/Root/app/ok"] = TopicProto(1);
+
+        auto result = f.Run(f.TopicRequest());
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 3);
+        // The inactive parent is the only root. Neither active child is a new root.
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/split").PartitionCount, 1);
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/ok").PartitionCount, 1);
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/auto").PartitionCount, 2);
+        UNIT_ASSERT_VALUES_EQUAL(SrcPaths(result->NotReplicatedObjects), (TVector<TString>{"/Root/app/gap"}));
+        UNIT_ASSERT(result->Absent.empty());
+
+        auto global = f.TopicRequest();
+        global.RowConsistency = false;
+        auto refused = f.Run(std::move(global));
+        UNIT_ASSERT_C(refused->Success, refused->Error);
+        UNIT_ASSERT(refused->Objects.empty());
+        UNIT_ASSERT_VALUES_EQUAL(refused->NotReplicatedObjects.size(), 4);
+    }
+
+    // Connections a topic mirror cannot use; the round gets the reason from the replication.
+    Y_UNIT_TEST(TopicMirrorSettingsRefuseUnusableConnections) {
+        for (const auto* kind : {"static", "ca", "endpoint"}) {
+            NKikimrReplication::TConnectionParams params;
+            params.SetEndpoint("source:2135");
+            params.SetDatabase("/Root");
+            if (TStringBuf(kind) == "static") {
+                params.MutableStaticCredentials()->SetUser("user");
+                params.MutableStaticCredentials()->SetPassword("password");
+            } else if (TStringBuf(kind) == "ca") {
+                params.SetCaCert("cert");
+            } else {
+                params.ClearEndpoint();
+            }
+            UNIT_ASSERT_C(TTopicMirrorSettings(params, "/", "replication").Error, kind);
+        }
+        NKikimrReplication::TConnectionParams params;
+        params.SetEndpoint("source:2135");
+        params.SetDatabase("/Root");
+        params.MutableOAuthToken()->SetToken("token");
+        UNIT_ASSERT_VALUES_EQUAL(TTopicMirrorSettings(params, "/", "replication").Error, "");
+    }
+
+    Y_UNIT_TEST(TopicNotMirrorableIsNotReplicated) {
+        {
+            TFixture f;
+            f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20), Entry("t", EType::Table, 10, 21)};
+            f.State->Topics["/Root/app/topic"] = TopicProto(1);
+            f.State->Tables["/Root/app/t"] = TableProto(false);
+
+            auto request = f.TopicRequest();
+            request.TopicMirrorError = "cannot mirror";
+            auto result = f.Run(std::move(request));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_VALUES_EQUAL(result->NotReplicatedObjects, (TVector<TNotReplicatedObject>{{"/Root/app/topic", "cannot mirror", true}}));
+            UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Kind, TReplication::ETargetKind::Table);
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 0);
+        }
+
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+        f.State->Topics["/Root/app/topic"] = TopicProto(1);
+        auto result = f.Run(f.TopicRequest());
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->NotReplicatedObjects.empty());
+        UNIT_ASSERT(FindSeen(*result, "/Root/app/topic"));
+    }
+
+    // With EnableTopicReplication off, followed topics stay and new ones are not joined.
+    Y_UNIT_TEST(NewTopicNotJoinedWhenTopicReplicationIsOff) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("known", EType::Topic, 10, 20), Entry("fresh", EType::Topic, 10, 30)};
+        f.State->Topics["/Root/app/known"] = TopicProto(1);
+        f.State->Topics["/Root/app/fresh"] = TopicProto(1);
+        auto request = f.TopicRequest({{"/Root/app/known", "20", TReplication::ETargetKind::Topic}});
+        request.JoinNewTopics = false;
+
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(FindSeen(*result, "/Root/app/known"));
+        UNIT_ASSERT(!FindSeen(*result, "/Root/app/fresh"));
+        UNIT_ASSERT_VALUES_EQUAL(SrcPaths(result->NotReplicatedObjects), (TVector<TString>{"/Root/app/fresh"}));
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/fresh"), 0);
+    }
+
+    // With EnableTopicReplication off, a followed topic recreated at its path retires the old target.
+    Y_UNIT_TEST(ReplacedTopicRetiredWhenTopicReplicationIsOff) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 40)};
+        f.State->Topics["/Root/app/topic"] = TopicProto(1);
+        f.State->Paths["/Root/app/topic"] = EType::Topic; // a kind check alone would keep the old target
+        auto request = f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}});
+        request.JoinNewTopics = false;
+
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(!FindSeen(*result, "/Root/app/topic"));
+        UNIT_ASSERT_VALUES_EQUAL(SrcPaths(result->NotReplicatedObjects), (TVector<TString>{"/Root/app/topic"}));
+        UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 0);
+    }
+
+    Y_UNIT_TEST(KnownTopicIsDescribedEveryWalk) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+        f.State->Topics["/Root/app/topic"] = TopicProto(2);
+        const TVector<TSchemaRoundRequest::TKnown> known = {{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}};
+
+        auto result = f.Run(f.TopicRequest(known));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/topic").PartitionCount, 2);
+        UNIT_ASSERT(result->Absent.empty());
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 1);
+
+        f.State->Topics["/Root/app/topic"] = TopicProto(5);
+        result = f.Run(f.TopicRequest(known));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        const auto& topic = FindTable(*result, "/Root/app/topic");
+        UNIT_ASSERT_VALUES_EQUAL(topic.Identity, "20");
+        UNIT_ASSERT_VALUES_EQUAL(topic.PartitionCount, 5);
+        UNIT_ASSERT_VALUES_EQUAL(topic.Targets.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 2);
+    }
+
+    Y_UNIT_TEST(TopicDescribeErrors) {
+        {
+            TFixture f;
+            f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+            f.State->Topics["/Root/app/topic"] = TopicProto(1);
+            f.State->Errors["topic:/Root/app/topic"] = {NYdb::EStatus::UNAVAILABLE};
+
+            auto result = f.Run(f.TopicRequest());
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/topic").PartitionCount, 1);
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 2);
+        }
+        {
+            TFixture f;
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->Versions["/Root"] = 42;
+            f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+            f.State->ListedOnce.insert("/Root/app/topic"); // dropped right after the walk listed it
+
+            auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT(result->Objects.empty());
+            UNIT_ASSERT(!result->Version);
+            UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
+        }
+        {
+            TFixture f;
+            f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+            f.State->Errors["topic:/Root/app/topic"] = {NYdb::EStatus::UNAUTHORIZED};
+
+            auto result = f.Run(f.TopicRequest());
+            UNIT_ASSERT(!result->Success);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Cannot describe topic /Root/app/topic");
+        }
+    }
+
+    Y_UNIT_TEST(CheckKnownIsKindAware) {
+        using EKind = TReplication::ETargetKind;
+        struct TCase {
+            EType Type;
+            EKind Known;
+            bool Gone;
+        };
+        for (const auto& c : TVector<TCase>{
+            {EType::Topic, EKind::Topic, false},
+            {EType::PqGroup, EKind::Topic, false},
+            {EType::Table, EKind::Topic, true},
+            {EType::Directory, EKind::Topic, true},
+            {EType::Topic, EKind::Table, true},
+            {EType::Table, EKind::Table, false},
+        }) {
+            TFixture f;
+            f.State->Paths["/Root/app/old"] = c.Type;
+
+            auto result = f.Run(f.TopicRequest({{"/Root/app/old", "4", c.Known}}));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_VALUES_EQUAL_C(FindAbsent(*result, "/Root/app/old").Gone, c.Gone,
+                static_cast<int>(c.Type) << " " << c.Known);
+        }
+    }
+
+    Y_UNIT_TEST(KnownPathHoldingIneligibleTopicIsChecked) {
+        TFixture f;
+        f.Runtime.GetAppData().FeatureFlags.SetEnableMirroredTopicSplitMerge(false);
+        f.State->Paths["/Root/app/t"] = EType::Topic;
+        f.State->Paths["/Root/app/topic"] = EType::Topic;
+        f.State->Dirs["/Root/app"] = {Entry("t", EType::Topic, 10, 30), Entry("topic", EType::Topic, 10, 20)};
+        f.State->Topics["/Root/app/t"] = SplitTopicProto();
+        f.State->Topics["/Root/app/topic"] = SplitTopicProto();
+
+        auto result = f.Run(f.TopicRequest({
+            {"/Root/app/t", "5", TReplication::ETargetKind::Table},
+            {"/Root/app/topic", "20", TReplication::ETargetKind::Topic},
+        }));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(FindAbsent(*result, "/Root/app/t").Gone);
+        // The known topic is still seen, with the reason it can no longer be followed.
+        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+        const auto& topic = result->Objects.front();
+        UNIT_ASSERT_VALUES_EQUAL(topic.SrcPath, "/Root/app/topic");
+        UNIT_ASSERT(topic.Targets.empty());
+        UNIT_ASSERT_STRING_CONTAINS(topic.Issue, "split replay is disabled");
+        UNIT_ASSERT(!IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/topic"));
+        UNIT_ASSERT(!AnyOf(result->Absent, [](const auto& a) { return a.SrcPath == "/Root/app/topic"; }));
+    }
+
+    static Ydb::Topic::DescribeTopicResult CreatedAt(Ydb::Topic::DescribeTopicResult desc, ui64 txId) {
+        desc.mutable_self()->mutable_created_at()->set_plan_step(10);
+        desc.mutable_self()->mutable_created_at()->set_tx_id(txId);
+        return desc;
+    }
+
+    // Dropped, re-created and split between walks: the replacement is skipped and the known topic retires.
+    Y_UNIT_TEST(SkippedReplacementRetiresKnownTopic) {
+        TFixture f;
+        f.Runtime.GetAppData().FeatureFlags.SetEnableMirroredTopicSplitMerge(false);
+        f.State->Paths["/Root/app/topic"] = EType::Topic;
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 40)};
+        f.State->Topics["/Root/app/topic"] = CreatedAt(SplitTopicProto(), 40);
+
+        auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->Objects.empty());
+        UNIT_ASSERT(IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/topic"));
+        UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/topic"), 0);
+    }
+
+    // Listing and describe disagree on the topic at a path: neither side is trusted and the next poll walks again.
+    void CheckIdentityMismatch(const TString& listed, const TString& described) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        f.State->Paths["/Root/app/topic"] = EType::Topic;
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, FromString<ui64>(listed))};
+        f.State->Topics["/Root/app/topic"] = CreatedAt(SplitTopicProto(), FromString<ui64>(described));
+
+        auto request = f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}});
+        request.KnownVersion = 41;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_C(result->Objects.empty(), "neither topic is decided on this round");
+        UNIT_ASSERT(!result->Version);
+        UNIT_ASSERT(!result->VersionCoversScope);
+        UNIT_ASSERT(f.Calls("topic:/Root/app/topic") > 1);
+        UNIT_ASSERT(!FindAbsent(*result, "/Root/app/topic").Gone);
+    }
+
+    // A replacement created after the listing: its split is not the known topic's.
+    Y_UNIT_TEST(DescribeOfReplacementIsNotBlamedOnKnownTopic) {
+        CheckIdentityMismatch("20", "40");
+    }
+
+    // The scheme cache still describes the old topic after a re-create: the new one is not matched to the old target.
+    Y_UNIT_TEST(StaleDescribeIsNotTakenForTheListedTopic) {
+        CheckIdentityMismatch("40", "20");
+    }
+
+    Y_UNIT_TEST(MergeOfKnownTopicIsReportedEvenWithSplitReplay) {
+        TFixture f;
+        f.Runtime.GetAppData().FeatureFlags.SetEnableTopicSchemaReplication(true);
+        f.Runtime.GetAppData().FeatureFlags.SetEnableMirroredTopicSplitMerge(true);
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+        auto merged = TopicProto(3);
+        for (ui32 i : {0, 1}) {
+            merged.mutable_partitions(i)->set_active(false);
+            merged.mutable_partitions(i)->add_child_partition_ids(2);
+        }
+        merged.mutable_partitions(2)->add_parent_partition_ids(0);
+        merged.mutable_partitions(2)->add_parent_partition_ids(1);
+        f.State->Topics["/Root/app/topic"] = merged;
+
+        auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_STRING_CONTAINS(FindTable(*result, "/Root/app/topic").Issue, "merges");
+
+        f.State->Topics["/Root/app/topic"] = SplitTopicProto();
+        result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/topic").Issue, "");
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/topic").PartitionCount, 1);
+    }
+
+    // Listed but not describable: a known topic gets the error, a new one is not replicated; neither forces a walk.
+    Y_UNIT_TEST(InaccessibleTopicIsSurfaced) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        f.State->Dirs["/Root/app"] = {Entry("known", EType::Topic, 10, 20), Entry("fresh", EType::Topic, 10, 30)};
+        for (const auto* path : {"topic:/Root/app/known", "topic:/Root/app/fresh"}) {
+            f.State->Errors[path] = {NYdb::EStatus::SCHEME_ERROR};
+        }
+
+        auto request = f.TopicRequest({{"/Root/app/known", "20", TReplication::ETargetKind::Topic}});
+        request.KnownVersion = 41;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_STRING_CONTAINS(FindTable(*result, "/Root/app/known").Issue, "Cannot describe topic");
+        UNIT_ASSERT(IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/fresh"));
+        UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 42);
+    }
+
+    // Dropped before its describe and replaced before the confirmation: the error is not the followed topic's.
+    Y_UNIT_TEST(ReplacedBeforeConfirmationIsNotBlamed) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+        f.State->Relisted["/Root/app"] = {Entry("topic", EType::Topic, 10, 40)};
+        f.State->Errors["topic:/Root/app/topic"] = {NYdb::EStatus::SCHEME_ERROR};
+
+        auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->Objects.empty());
+        UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
+    }
+
+    // Both listings show a replacement this account cannot describe: the known object is retired.
+    Y_UNIT_TEST(InaccessibleReplacementRetiresKnownObject) {
+        TFixture f;
+        f.State->Paths["/Root/app/topic"] = EType::Topic;
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 40)};
+        f.State->Errors["topic:/Root/app/topic"] = {NYdb::EStatus::SCHEME_ERROR};
+        f.State->Errors["path:/Root/app/topic"] = {NYdb::EStatus::UNAUTHORIZED}; // a path check could not tell
+
+        auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->Objects.empty());
+        UNIT_ASSERT(IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/topic"));
+        UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/topic"), 0);
+    }
+
+    // Inaccessible topics of one directory are confirmed against a single fresh listing.
+    Y_UNIT_TEST(InaccessibleSiblingsShareOneListing) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {
+            Entry("a", EType::Topic, 10, 31), Entry("b", EType::Topic, 10, 32), Entry("c", EType::Topic, 10, 33)};
+        for (const auto* name : {"a", "b", "c"}) {
+            f.State->Errors[TString("topic:/Root/app/") + name] = {NYdb::EStatus::SCHEME_ERROR};
+        }
+
+        auto result = f.Run(f.TopicRequest());
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->NotReplicatedObjects.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 2);
     }
 
     Y_UNIT_TEST(PathScopedRoundIsRefused) {
@@ -820,8 +1633,83 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(table.Targets.size(), 1);
         UNIT_ASSERT(result.ListedDirs.contains("/Root"));
         UNIT_ASSERT(FindAbsent(result, "/Root/Missing").Gone);
-        UNIT_ASSERT(FindIf(result.Tables, [](const auto& t) { return t.SrcPath.StartsWith("/Root/.sys"); })
-            == result.Tables.end());
+        UNIT_ASSERT(FindIf(result.Objects, [](const auto& t) { return t.SrcPath.StartsWith("/Root/.sys"); })
+            == result.Objects.end());
+    }
+
+    // Scan checks that time out while holding every slot free them for the queued version request.
+    Y_UNIT_TEST(ScanCheckTimeoutsSendQueuedRequests) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        auto request = f.Request();
+        request.KnownVersion = 42;
+        request.WalkDue = false;
+        request.MaxInflight = 2;
+        for (ui32 i : {1, 2}) {
+            const TString path = TStringBuilder() << "/Root/app/t" << i;
+            f.State->Silent.insert("table:" + path);
+            request.ScanChecks.push_back({i, path, "cf"});
+        }
+
+        f.Start(std::move(request));
+        auto ev = f.Runtime.GrabEdgeEvent<TResult>(f.Parent, TDuration::Seconds(60));
+        UNIT_ASSERT_C(ev, "round stalled");
+        UNIT_ASSERT_C(ev->Get()->Success, ev->Get()->Error);
+        UNIT_ASSERT(ev->Get()->ScanDone.empty());
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root"), 1);
+    }
+
+    // A capped round checks the scans after the last one checked and wraps; confirmed targets leave the request.
+    Y_UNIT_TEST(ScanChecksRotateUnderTheCap) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        auto setScan = [&](ui32 i, bool done) {
+            auto desc = TableProto(false);
+            auto& cf = *desc.add_changefeeds();
+            cf.set_name("cf");
+            cf.set_state(done ? Ydb::Table::ChangefeedDescription::STATE_ENABLED
+                : Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN);
+            f.State->Tables[TStringBuilder() << "/Root/app/t" << i] = desc;
+        };
+        TVector<TSchemaRoundRequest::TScanCheck> pending;
+        for (ui32 i : {5, 3, 1, 4, 2}) {
+            setScan(i, i != 3);
+            pending.push_back({i, TStringBuilder() << "/Root/app/t" << i, "cf"});
+        }
+
+        ui64 cursor = 0;
+        auto round = [&] {
+            auto request = f.Request();
+            request.KnownVersion = 42;
+            request.WalkDue = false;
+            request.MaxScanChecks = 2;
+            request.ScanChecks = pending;
+            request.ScanCheckAfter = cursor;
+            auto* result = f.Run(std::move(request));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            cursor = result->LastScanCheck;
+            EraseIf(pending, [&](const auto& check) { return IsIn(result->ScanDone, check.TargetId); });
+            auto done = result->ScanDone;
+            Sort(done);
+            return done;
+        };
+
+        UNIT_ASSERT_VALUES_EQUAL(round(), TVector<ui64>({1, 2}));
+        UNIT_ASSERT_VALUES_EQUAL(cursor, 2);
+        UNIT_ASSERT_VALUES_EQUAL(round(), TVector<ui64>({4}));
+        UNIT_ASSERT_VALUES_EQUAL(cursor, 4);
+        // t3 still scans: the round takes t5 and wraps to t3.
+        UNIT_ASSERT_VALUES_EQUAL(round(), TVector<ui64>({5}));
+        UNIT_ASSERT_VALUES_EQUAL(cursor, 3);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t3"), 2);
+        setScan(3, true);
+        UNIT_ASSERT_VALUES_EQUAL(round(), TVector<ui64>({3}));
+        UNIT_ASSERT(pending.empty());
+        for (ui32 i : {1, 2, 4, 5}) {
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls(TStringBuilder() << "table:/Root/app/t" << i), 1);
+        }
     }
 }
 

@@ -55,7 +55,7 @@ namespace NOps {
             : TActorWithExceptionHandler(&TDriver::StateBoot)
             , NTable::TFeed(scan.Release(), *snapshot->Subset, snapshot->Snapshot)
             , Serial(serial)
-            , Args(args)
+            , Args(std::move(args))
             , Snapshot(std::move(snapshot))
             , MaxCyclesPerIteration(/* 10ms */ (NHPTimer::GetCyclesPerSecond() + 99) / 100)
             , ScanMemoryTag(NProfiling::MakeTag(TypeName(*Scan).c_str()))
@@ -145,12 +145,8 @@ namespace NOps {
             { }
 
             void Bootstrap() {
-                TVector<NTable::TPageCollectionComponents> components(Part->LargeGlobIds.size());
-                for (ui32 slot = 0; slot < Part->LargeGlobIds.size(); ++slot) {
-                    components[slot].LargeGlobId = Part->LargeGlobIds[slot];
-                }
                 NTable::TPartComponents parts{
-                    .PageCollectionComponents = std::move(components),
+                    .PageCollectionComponents = NTable::TPartComponents::MakePageCollections(Part->PageCollections),
                     .Legacy = Part->Legacy,
                     .Opaque = Part->Opaque,
                     .Epoch = Part->Epoch,
@@ -217,7 +213,7 @@ namespace NOps {
 
             void LoadRawMetadata(ui32 slot, const NPageCollection::TLargeGlobId& descriptor) {
                 if (PageCollectionLoaders.empty()) {
-                    PageCollectionLoaders.resize(Part->LargeGlobIds.size());
+                    PageCollectionLoaders.resize(Part->PageCollections.size());
                 }
                 Y_ENSURE(slot < PageCollectionLoaders.size());
                 auto& loader = PageCollectionLoaders[slot];
@@ -257,8 +253,9 @@ namespace NOps {
 
                 if (!ReadsLeft) {
                     TPartView partView = Loader->Result();
+                    Loader.reset();
                     Send(Owner, new TEvPrivate::TEvPartLoaded(std::move(partView)));
-                    return PassAway();
+                    // The parent releases this loader after acquiring its own collection ownership
                 }
             }
 
@@ -273,7 +270,11 @@ namespace NOps {
 
             void HandlePageCacheResult(TAutoPtr<NActors::IEventHandle>& ev) {
                 const ui32 etype = ev->GetTypeRewrite();
-                if (PageCacheProtocol.EventKind(etype) != EPageCacheEvent::Result) {
+                const auto kind = PageCacheProtocol.EventKind(etype);
+                if (kind == EPageCacheEvent::Updated) {
+                    return;
+                }
+                if (kind != EPageCacheEvent::Result) {
                     STFUNC_STRICT_UNHANDLED_MSG_HANDLER;
                     return;
                 }
@@ -343,6 +344,9 @@ namespace NOps {
 
             conf.Trace = Args.Trace;
             conf.Edge = Conf.LargeEdge;
+            if (!Args.ForceMaterializeGroups.empty()) {
+                conf.ForceMaterializeGroups = &Args.ForceMaterializeGroups;
+            }
             conf.Tablet = Args.Tablet;
 
             Cache = NTable::NFwd::MakeEnv(conf, Subset);
@@ -664,7 +668,6 @@ namespace NOps {
             auto* msg = ev->Get();
 
             const auto label = msg->Part->Label;
-            ColdPartLoaders.erase(label);
 
             auto& partView = ColdPartLoaded[label];
             partView = std::move(msg->Part);
@@ -673,6 +676,22 @@ namespace NOps {
             Y_ENSURE(partStore);
 
             Cache->AddCold(partView);
+
+            const auto retainMetadata = [&](const auto& collection) {
+                if (auto request =
+                        Cache->Protocol().MakeSharedMetadataRequest(Args.ReadPrio, { collection })) {
+                    Send(MakeSharedPageCacheId(), std::move(request));
+                }
+            };
+            for (ui32 slot : xrange(partStore->GetPageCollectionCount())) {
+                retainMetadata(partStore->GetPageCollectionRef(slot));
+            }
+            if (const auto& pseudo = partStore->GetPseudoPageCollectionRef()) {
+                retainMetadata(pseudo);
+            }
+            // Enqueue our ownership requests before the loader unregisters from the same local cache
+            Send(ev->Sender, new TEvents::TEvPoison());
+            ColdPartLoaders.erase(label);
 
             if (MayProgress()) {
                 Spent->Alter(true /* resource available again */);
@@ -703,6 +722,10 @@ namespace NOps {
             }
             auto& event = *ev->GetBase();
             const auto msg = Cache->Protocol().ReadResult(event);
+            if (msg.Kind == EPageCacheResultKind::SharedMetadata) {
+                Y_ENSURE(!msg.PageCount);
+                return;
+            }
 
             auto lvl = msg.Status ? ELnLev::Error : ELnLev::Debug;
 

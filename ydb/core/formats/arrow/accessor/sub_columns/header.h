@@ -2,6 +2,7 @@
 #include "stats.h"
 
 #include <ydb/core/formats/arrow/accessor/common/chunk_data.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
@@ -62,7 +63,7 @@ public:
     }
 
     TReadRange GetColumnReadRange(const ui32 idx) const {
-        YDB_LOG_VERIFY(idx < (ui32)AddressesProto.GetKeyColumns().size(),
+        YDB_LOG_VERIFY_OR_THROW(idx < (ui32)AddressesProto.GetKeyColumns().size(),
             {"count", AddressesProto.GetKeyColumns().size()},
             {"idx", idx});
         ui32 idxLocal = 0;
@@ -74,7 +75,7 @@ public:
             ++idxLocal;
             predShift += i.GetSize();
         }
-        YDB_LOG_VERIFY(false);
+        YDB_LOG_VERIFY_OR_THROW(false);
         return TReadRange(0, 0);
     }
 

@@ -1,4 +1,5 @@
 #include "query_plan.h"
+#include "table_label.h"
 
 #include <ydb/core/protos/kqp_stats.pb.h>
 #include <ydb/library/actors/core/log.h>
@@ -536,8 +537,7 @@ private:
             auto& map = op.GetMapSafe();
 
             if (map.contains("Table") && map.contains("Path")) {
-                TFsPath path = map.at("Path").GetString();
-                op["Table"] = path.GetName();
+                SimplifyTableLabel(map.at("Table"), map.at("Path").GetString());
                 map.erase("Path");
             }
 
@@ -1316,7 +1316,7 @@ TString AddExecStatsToTxPlan(const TString& txPlanJson, const NYql::NDqProto::TD
     }
 }
 
-TString SerializeAnalyzePlan(const NKqpProto::TKqpStatsQuery& queryStats, const TString& poolId) {
+TString SerializeAnalyzePlan(const NKqpProto::TKqpStatsQuery& queryStats, const TString& poolId, bool enableCompilerOptimizations) {
     TVector<const TString> txPlans;
     for (const auto& execStats: queryStats.GetExecutions()) {
         for (const auto& txPlan: execStats.GetTxPlansWithStats()) {
@@ -1338,7 +1338,7 @@ TString SerializeAnalyzePlan(const NKqpProto::TKqpStatsQuery& queryStats, const 
         // RBO transaction plans carry SimplifiedPlan; legacy plans acquire
         // it when the transaction plans are assembled into a query plan.
         if (plan.Has("SimplifiedPlan")) {
-            return SerializeRBOAnalyzePlan(txPlans, queryStats, poolId);
+            return SerializeRBOAnalyzePlan(txPlans, queryStats, poolId, enableCompilerOptimizations);
         }
     }
 

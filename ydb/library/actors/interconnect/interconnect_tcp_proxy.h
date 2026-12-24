@@ -55,6 +55,7 @@ namespace NActors {
             i64 ClockSkew = 0;
             TString Encryption;
             TString Compression;
+            EInterconnectSessionVersion SessionVersion = EInterconnectSessionVersion::None;
             enum XDCFlags {
                 NONE = 0,
                 MSG_ZERO_COPY_SEND = 1,
@@ -618,7 +619,7 @@ namespace NActors {
 
         void Handle(TEvGetSecureSocket::TPtr ev) {
             auto socket = MakeIntrusive<NInterconnect::TSecureSocket>(*ev->Get()->Socket, SecureContext);
-            Send(ev->Sender, new TEvSecureSocket(std::move(socket)));
+            Send(ev->Sender, NActors::NewEvent<TEvSecureSocket>(std::move(socket)));
         }
 
         TDeque<THolder<IEventHandle>> PendingIncomingHandshakeEvents;

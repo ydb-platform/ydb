@@ -1,6 +1,10 @@
 #include "bridge.h"
+#include "blobstorage.h"
+#include "tabletid.h"
 
+#include <ydb/core/protos/blobstorage.pb.h>
 #include <ydb/core/protos/blobstorage_base.pb.h>
+#include <ydb/core/protos/blobstorage_distributed_config.pb.h>
 #include <ydb/core/protos/config.pb.h>
 
 #include <google/protobuf/util/message_differencer.h>
@@ -40,13 +44,25 @@ namespace NKikimr {
         std::optional<size_t> ResolvePileIndex(const NKikimrConfig::TBridgeConfig& bridgeConfig,
                 const std::optional<TString>& pileName) {
             if (!pileName) {
-                return GetImplicitPileIndex(bridgeConfig.PilesSize());
+                return bridgeConfig.PilesSize() == 1 ? std::make_optional<size_t>(0) : std::nullopt;
             }
             const auto& piles = bridgeConfig.GetPiles();
             for (int i = 0; i < piles.size(); ++i) {
                 if (piles.Get(i).GetName() == *pileName) {
                     return i;
                 }
+            }
+            return std::nullopt;
+        }
+
+        std::optional<size_t> ResolveStartupPileIndex(const NKikimrConfig::TBridgeConfig& bridgeConfig,
+                const std::optional<TString>& pileName, bool isDynamicNode) {
+            if (const auto index = ResolvePileIndex(bridgeConfig, pileName)) {
+                return index;
+            } else if (!pileName && isDynamicNode && bridgeConfig.PilesSize()) {
+                // the only pile of the cluster being converted takes the first slot of the registry, see
+                // ConvertStorageConfigToBridge; its groups become inline piles in the same pile
+                return GetInlinePileId().GetPileIndex();
             }
             return std::nullopt;
         }
@@ -70,8 +86,8 @@ namespace NKikimr {
             for (const auto& pile : bridgeConfig.GetPiles()) {
                 registry.AddPiles()->SetName(pile.GetName());
             }
-            if (const auto index = GetImplicitPileIndex(bridgeConfig.PilesSize())) {
-                TBridgePileId::FromPileIndex(*index).CopyToProto(&registry,
+            if (bridgeConfig.PilesSize() == 1) {
+                TBridgePileId::FromPileIndex(0).CopyToProto(&registry,
                     &NKikimrBridge::TPileRegistry::SetImplicitPileId);
             }
             return registry;
@@ -236,6 +252,60 @@ namespace NKikimr {
             TBridgePileId::FromPileIndex(0).CopyToProto(&state, &NKikimrBridge::TClusterState::SetPrimaryPile);
             TBridgePileId::FromPileIndex(0).CopyToProto(&state, &NKikimrBridge::TClusterState::SetPromotedPile);
             return state;
+        }
+
+        const TLocalLeaseGrant *GetLocalLeaseGrant(const NKikimrBlobStorage::TStorageConfig& config, TBridgePileId pileId) {
+            const auto& grants = config.GetClusterStateDetails().GetLocalGetBlock().GetPiles();
+            if (!pileId || grants.size() <= static_cast<int>(pileId.GetPileIndex())) {
+                return nullptr;
+            }
+            const auto& grant = grants[pileId.GetPileIndex()];
+            return grant.GetEpoch() ? &grant : nullptr;
+        }
+
+        std::vector<TLocalLeaseGrant> MakeLocalLeaseGrants(const NKikimrBlobStorage::TStorageConfig& prev,
+                const NKikimrBlobStorage::TStorageConfig& config) {
+            const auto& details = config.GetClusterStateDetails();
+            if (!details.HasLocalGetBlock()) {
+                return {};
+            }
+            const auto& cluster = config.GetClusterState();
+            std::vector<TLocalLeaseGrant> res(cluster.PerPileStateSize());
+            // the proposition may carry the generation of its base until it is committed; blocks have 32-bit generations
+            const ui64 generation = Max(prev.GetGeneration() + 1, config.GetGeneration());
+            if (IsRollbackPending(details) || generation > Max<ui32>()) {
+                return res;
+            }
+            for (size_t i = 0; i < res.size(); ++i) {
+                const auto pileId = TBridgePileId::FromPileIndex(i);
+                if (cluster.GetPerPileState(i) != NKikimrBridge::TClusterState::SYNCHRONIZED) {
+                    continue;
+                }
+                if (const auto *prevGrant = GetLocalLeaseGrant(prev, pileId)) {
+                    res[i] = *prevGrant;
+                    continue;
+                }
+                res[i].SetEpoch(generation);
+                // BSC resets the parts of the pile entering data quorum, so the group states made since then hold its
+                // parts as they are; when that is not known (the confirmation gets enabled, starting a cluster state), BSC
+                // renews group states
+                ui64 since = cluster.GetGeneration();
+                for (const auto& pss : prev.GetClusterStateDetails().GetPileSyncState()) {
+                    if (TBridgePileId::FromProto(&pss, &NKikimrBridge::TClusterStateDetails::TPileSyncState::GetBridgePileId) == pileId) {
+                        since = pss.GetBecameUnsyncedGeneration();
+                    }
+                }
+                res[i].SetMinGroupClusterStateGeneration(since);
+            }
+            return res;
+        }
+
+        std::unique_ptr<IEventBase> MakeGroupFence(ui32 groupGeneration, ui32 partGeneration) {
+            auto ev = std::make_unique<TEvBlobStorage::TEvBlock>(BridgeGroupFenceTabletId, groupGeneration,
+                TActivationContext::Now() + TDuration::Seconds(30), TWriteSource::BridgeLocalLeaseFence);
+            ev->IsIdempotent = true; // repeated fences and the ones copied from other parts are taken for written
+            ev->ForceGroupGeneration = partGeneration;
+            return ev;
         }
 
         TBridgePileId GetAuthorityPileId(const NKikimrBridge::TGroupState& state) {

@@ -2,6 +2,7 @@
 #include "constructor.h"
 
 #include <ydb/core/formats/arrow/serializer/abstract.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSparsed {
 
@@ -24,7 +25,7 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoDeserializeFromStrin
             << " original data: " << Base64Encode(originalData));
     }
     auto rb = *rbParsed;
-    YDB_LOG_VERIFY(rb->num_columns() == 2,
+    YDB_LOG_VERIFY_OR_THROW(rb->num_columns() == 2,
         {"count", rb->num_columns()},
         {"schema", rb->schema()->ToString()});
     NArrow::NAccessor::TSparsedArray::TBuilder builder(externalInfo.GetDefaultValue(), externalInfo.GetColumnType());

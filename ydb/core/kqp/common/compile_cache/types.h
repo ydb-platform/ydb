@@ -1,31 +1,45 @@
 #pragma once
 
-#include <ydb/core/scheme/scheme_pathid.h>
-
 #include <util/generic/string.h>
 
 #include <memory>
 #include <unordered_map>
+#include <utility>
 
 namespace NKikimr::NKqp {
 
-struct TPreCboSnapshot {
-    virtual ~TPreCboSnapshot() = default;
-    virtual ui64 ByteSize() const = 0;
+// Identifies a published cache entry without extending its lifetime across publication, accounting or invalidation.
+using TQueryCacheEntryToken = std::weak_ptr<const void>;
 
-    std::unordered_map<TPathId, ui64> SchemaVersions;   // every table, index and view the snapshot is bound to
+struct TPreCboGraph {
+    explicit TPreCboGraph(TString serialized = {})
+        : Serialized(std::move(serialized))
+    {}
+
+    virtual ~TPreCboGraph() = default;
+    virtual ui64 ByteSize() const { return Serialized.size(); }
+
+    // RBO validates the table bindings and schema versions encoded in these bytes on restore.
+    const TString Serialized;
 };
 
+// A published fragment owns its data and supports concurrent reads after its compilation ends.
+// Materialize any TExprNode data needed from the originating expression context before publication.
 struct TPeepholeResult {
     virtual ~TPeepholeResult() = default;
     virtual ui64 ByteSize() const = 0;
 };
 
-using TPreCboSnapshotPtr = std::shared_ptr<const TPreCboSnapshot>;
+using TPreCboGraphPtr = std::shared_ptr<const TPreCboGraph>;
 using TPeepholeResultPtr = std::shared_ptr<const TPeepholeResult>;
 
-// Placeholder: an opaque string built by the optimizer. TString because that is what the optimizer builds.
+// All databases on a node share one cache. KQP resets it on path alias changes, on TableServiceConfig
+// changes that invalidate compiled queries, and when peephole caching is disabled or enabled.
+// The optimizer scopes keys to the database. Queries using the same key must be able to reuse
+// the same fragment, including when their execution settings differ.
+// For session-local dependencies such as a temp table, skip Find and omit the fragment from NewPeephole.
 using TPeepholeKey = TString;
+using TPeepholeResults = std::unordered_map<TPeepholeKey, TPeepholeResultPtr>;
 
 // Thread-safe. nullptr on miss; a returned result stays valid regardless of later eviction.
 struct IPeepholeLookup {
@@ -36,17 +50,23 @@ struct IPeepholeLookup {
 using IPeepholeLookupPtr = std::shared_ptr<IPeepholeLookup>;
 
 struct TOptimizerInput {
-    TPreCboSnapshotPtr CacheSnapshot;    // nullptr: no snapshot for this query
-    IPeepholeLookupPtr PeepholeLookup;   // nullptr: always miss
+    TPreCboGraphPtr PreCboGraph;       // nullptr: no pre-CBO graph for this query
+    IPeepholeLookupPtr PeepholeLookup; // nullptr: always miss
+    bool EnablePreCboCache = false;
 };
 
 struct TOptimizerCacheOutput {
-    // Set: KQP keeps the snapshot instead of the compiled plan. Null: as today.
-    TPreCboSnapshotPtr CacheSnapshot;
-    std::unordered_map<TPeepholeKey, TPeepholeResultPtr> NewPeephole;
+    // Return the pre-CBO graph for the next compilation, including an unchanged input graph.
+    // A null graph selects the final plan, including after a cold fallback.
+    TPreCboGraphPtr PreCboGraph;
+    TPeepholeResults NewPeephole;
+
+    // Set by the optimizer when it rejects the input graph, even if compilation subsequently fails.
+    bool ShouldInvalidateInputGraph = false;
 
     void Clear() {
-        CacheSnapshot.reset();
+        ShouldInvalidateInputGraph = false;
+        PreCboGraph.reset();
         NewPeephole.clear();
     }
 };

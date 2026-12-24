@@ -238,7 +238,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TieringConcurrency) {
             rules.Rules.front().TierId = deepTier;
             rules.Rules.back().Ranges.front().To = NTable::TTierRelativeBound{TDuration::Days(100)};
             txc.DB.Alter().SetRoom(TableId, ColdTier, 3, {3}, 3)
-                .AddFamily(TableId, deepTier, ArchiveTier)
+                .AddFamily(TableId, deepTier, ArchiveTier, /*isNamedTier=*/true)
                 .SetCompactionPolicy(TableId, *policy)
                 .SetTieringPolicy(TableId, rules);
             return true;

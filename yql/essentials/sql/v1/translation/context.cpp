@@ -107,6 +107,7 @@ THashMap<TStringBuf, TPragmaMaybeField> CTX_PRAGMA_MAYBE_FIELDS = {
 const THashSet<TStringBuf> KNOWN_SIMPLE_FLAGS = {
     "AutoYqlSelect",
     "ForceYqlSelect",
+    "DisableYqlSelectForTests",
     "AnsiOrderByLimitInUnionAll",
 };
 
@@ -152,6 +153,8 @@ TContext::TContext(TLexers lexers, TParsers parsers,
     , WarningPolicy(settings.IsReplay)
     , BlockEngineEnable(Settings.BlockDefaultAuto->Allow())
 {
+    StrictSqlPragmaArgsValidation = IsAvailable(NYql::NFeature::StrictSqlPragmaArgsValidation);
+
     if (IsAvailable(NYql::NFeature::GroupByExprAfterWhere)) {
         GroupByExprAfterWhere = true;
     }

@@ -1,0 +1,5 @@
+SELECT
+    Pickle(operand) AS result
+FROM
+    Input
+;

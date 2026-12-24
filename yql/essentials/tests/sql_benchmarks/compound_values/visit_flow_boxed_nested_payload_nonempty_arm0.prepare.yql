@@ -1,0 +1,5 @@
+SELECT
+    Variant(Variant(ListFromRange(index, index + 3), '0', Variant<List<Int64>, List<Int64>>), '0', Variant<Variant<List<Int64>, List<Int64>>, Variant<List<Int64>, List<Int64>>>) AS value
+FROM
+    Input
+;

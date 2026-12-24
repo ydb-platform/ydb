@@ -1282,8 +1282,14 @@ protected:
     }
 
     void HandleRetry(typename TEvPrivate::TEvRetry::TPtr& ev) {
-        if (Planner && Planner->SendStartKqpTasksRequest(ev->Get()->RequestId, ev->Get()->Target)) {
-            return;
+        if (Planner) {
+            auto [sent, error] = Planner->SendStartKqpTasksRequest(ev->Get()->RequestId, ev->Get()->Target);
+            if (sent) {
+                return;
+            }
+            if (error) {
+                return HandleAbortExecution(error->Record.GetStatusCode(), error->GetIssues(), false);
+            }
         }
         const ui32 nodeId = ev->Get()->Target.NodeId();
         InvalidateNode(nodeId);
@@ -1385,7 +1391,11 @@ protected:
                     auto localNode = MakeKqpNodeServiceID(SelfId().NodeId());
 
                     // changes requests nodeId when redirect tasks on local node: used to check on disconnected
-                    if (!Planner->SendStartKqpTasksRequest(requestId, localNode, true)) {
+                    auto [sent, error] = Planner->SendStartKqpTasksRequest(requestId, localNode, true);
+                    if (!sent) {
+                        if (error) {
+                            return HandleAbortExecution(error->Record.GetStatusCode(), error->GetIssues(), false);
+                        }
                         ReplyErrorAndDie(Ydb::StatusIds::UNAVAILABLE,
                             MakeIssue(NKikimrIssues::TIssuesIds::SHARD_NOT_AVAILABLE,
                                 "Compute node is unavailable"));

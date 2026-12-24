@@ -51,7 +51,7 @@ class TBlobStorageGroupGetBlockRequest : public TBlobStorageGroupRequestActor {
     }
 
     void ReplyAndDie(NKikimrProto::EReplyStatus status) override {
-        auto result = std::make_unique<TEvBlobStorage::TEvGetBlockResult>(status, TabletId, Generation);
+        auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvGetBlockResult>(status, TabletId, Generation);
         result->ErrorReason = ErrorReason;
         DSP_LOG_DEBUG_S("DSPGB02", "ReplyAndDie Result# " << result->Print(false));
         Mon->CountGetBlockResponseTime(Info->GetDeviceType(), TActivationContext::Monotonic() - RequestStartTime);
@@ -70,7 +70,7 @@ class TBlobStorageGroupGetBlockRequest : public TBlobStorageGroupRequestActor {
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartGetBlock;
-        auto ev = std::make_unique<TEvBlobStorage::TEvGetBlock>(TabletId, Deadline);
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGetBlock>(TabletId, Deadline);
         ev->RestartCounter = counter;
         return ev;
     }

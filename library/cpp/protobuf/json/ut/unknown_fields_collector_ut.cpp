@@ -46,6 +46,36 @@ struct TTestUnknownFieldsCollector : public IUnknownFieldsCollector {
 };
 
 Y_UNIT_TEST_SUITE(TUnknownFieldsCollectorTest) {
+    Y_UNIT_TEST(BorrowedKeyLivesThroughLeave) {
+        struct TCollector : TTestUnknownFieldsCollector {
+            const TString* Parent = nullptr;
+            size_t Seen = 0;
+
+            void OnEnterMapItem(const TString& key) override {
+                Parent = &key;
+            }
+
+            void OnUnknownField(const TString&, const google::protobuf::Descriptor&) override {
+                UNIT_ASSERT(Parent);
+                UNIT_ASSERT_VALUES_EQUAL(*Parent, "Part");
+                ++Seen;
+            }
+
+            void OnLeaveMapItem() override {
+                UNIT_ASSERT_VALUES_EQUAL(*Parent, "Part");
+                Parent = nullptr;
+            }
+        };
+
+        TSimpleSharedPtr<TCollector> collector = new TCollector;
+        TJson2ProtoConfig config;
+        config.SetUnknownFieldsCollector(collector);
+        TCompositeOptional proto;
+        Json2Proto(TStringBuf(R"({"Part":{"unknown":1}})"), proto, config);
+        UNIT_ASSERT_VALUES_EQUAL(collector->Seen, 1);
+        UNIT_ASSERT(!collector->Parent);
+    }
+
     Y_UNIT_TEST(TestFlatOptional) {
         TFlatOptional proto;
         TSimpleSharedPtr<TTestUnknownFieldsCollector> collector = new TTestUnknownFieldsCollector;

@@ -107,7 +107,7 @@ Both methods require reading the source data and writing it to the target. Their
 | Network transfer | Initial data is transferred from the source changefeeds to the target | Data is transferred from the source to S3 and then from S3 to the target; export compression can reduce the transfer volume |
 | Setup and operation | Synchronization starts automatically when replication is created | Requires S3 storage, separate backup and restore operations, checking their completion, and starting replication |
 
-An initial scan is simpler to set up and suits small datasets. For large datasets, backup and restore can reduce the cost of processing the initial data through CDC, but require additional storage and S3 operations. Actual costs and duration depend on data volume, the rate of changes, cluster resources, compression, and the terms of S3 usage.
+Learn more about [choosing an initial synchronization method](../recipes/async-replication/index.md#initial-sync).
 
 ### Change Data Replication {#replication-of-changes}
 
@@ -121,7 +121,11 @@ $$
 
 You can also get the replication lag from the [description](../reference/ydb-cli/commands/scheme-describe.md) of the asynchronous replication instance with the `--stats` option. If a consumer stops, loses its session, or does not report fresh statistics for 60 seconds, the lag value becomes unavailable. A missing value means that the lag is unknown, not zero.
 
-## Storing Changes in the Source {#availability-period}
+<!-- availability-period is linked from the CREATE reference and initial synchronization guide.
+changefeed-storage preserves the previous section address and is linked from the migration recipe resource checklist. -->
+## Storing Changes in the Source {#availability-period} {#changefeed-storage}
+
+Changefeeds can significantly increase storage consumption on the source database, especially during an initial scan or replication lag.
 
 The [AVAILABILITY_PERIOD](../yql/reference/syntax/create-async-replication.md#params) parameter determines how long changefeeds retain messages whose processing has not yet been acknowledged by replication. It is set when replication is created and cannot be changed using `ALTER ASYNC REPLICATION`.
 
@@ -140,18 +144,35 @@ The availability period applies to the age of messages, not the duration of the 
 
 With `'UNLIMITED'`, replication uses an [important consumer](datamodel/topic.md#important-consumer). With a finite period, it uses a consumer with a specified [message availability period](datamodel/topic.md#availability-period-consumer). This allows unacknowledged messages to be retained longer than the [topic message retention period](datamodel/topic.md#retention-time).
 
-## Restrictions {#restrictions}
+<!-- restrictions is linked from the initial synchronization guide.
+replication-scope preserves the original section address and is linked from the migration recipe prerequisites. -->
+## Restrictions {#restrictions} {#replication-scope}
 
 * The set of replicated objects is immutable and is generated when {{ ydb-short-name }} creates an asynchronous replication instance.
 * {{ ydb-short-name }} supports the following types of replicated objects:
 
-  * [row-based tables](datamodel/table.md#row-oriented-tables), including those with synchronous secondary indexes (unique indexes are supported; vector indexes are excluded)
-  * [directories](datamodel/dir.md)
+  * [Row-oriented tables](datamodel/table.md#row-oriented-tables), including tables with the following types of indexes:
 
-    {{ ydb-short-name }} will replicate all row-based tables that are located in the given directories and subdirectories at the time the asynchronous replication instance is created.
+    * [Synchronous secondary indexes](query_execution/secondary_indexes.md) (`GLOBAL SYNC`), including unique indexes (`GLOBAL UNIQUE`).
+    * [Asynchronous secondary indexes](query_execution/secondary_indexes.md) (`GLOBAL ASYNC`). By default, the destination creates the index and updates it from changes to the replica rows. If the destination omits the index, the replication instance description reports a warning for the table.
+    * [Vector indexes](../dev/vector-indexes.md) (`vector_kmeans_tree` and `hnsw`).
+    * [Full-text indexes](../dev/fulltext-indexes.md) (`fulltext_plain` and `fulltext_relevance`) and [JSON indexes](../dev/json-indexes.md) (`json`).
+    * [Local Bloom filters](../dev/bloom-skip-indexes.md) (`LOCAL USING bloom_filter`) on a primary key prefix.
+
+    For [initial synchronization through S3](../devops/async-replication-initial-sync.md), transfer vector, full-text, and JSON indexes together with their data. Replication cannot attach an index of these types if it was rebuilt during import.
+
+  * [User topics](datamodel/topic.md) under the following conditions:
+
+    * The [consistency level](#consistency-levels) is `ROW`.
+    * When replication creates a new destination topic, all source partitions must be active, have consecutive IDs starting at zero, and have no parent or child partitions.
+
+  * [Directories](datamodel/dir.md). Replication includes all row-oriented tables in the specified directories and their subdirectories at the time the replication instance is created.
 
 * During asynchronous replication, you cannot [add or delete columns](../yql/reference/syntax/alter_table/columns.md) in the source tables.
 * During asynchronous replication, replicas are available only for reading.
+
+* [Changefeeds](cdc.md) are not supported as independent replication source objects and are not created automatically along with tables in the destination. If changefeed definitions have been restored from a backup along with the destination tables, these tables can be connected to replication. Messages from the source changefeeds are not copied in this case.
+* Schema, permission, and owner changes made after replication starts are not transferred automatically. For permissions and owners, see [Initialization](#init).
 
 ## Error Handling During Asynchronous Replication {#error-handling}
 
@@ -162,14 +183,9 @@ Possible errors during asynchronous replication can be grouped into the followin
 
 {% note warning %}
 
-After fixing the cause of a critical error, you can resume asynchronous replication without dropping the instance. First pause it, then set its state to `STANDBY`:
+After fixing the cause of a critical error, you can resume asynchronous replication.
 
-```yql
-ALTER ASYNC REPLICATION my_replication SET (STATE = 'PAUSED');
-ALTER ASYNC REPLICATION my_replication SET (STATE = 'STANDBY');
-```
-
-Make sure the pause and processing of accumulated changes fit within the [record retention period](cdc.md#retention-period). For details, see [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md).
+[Error handling](../recipes/async-replication/migration.md#replication-overload).
 
 {% endnote %}
 
@@ -201,9 +217,9 @@ The change commit interval directly affects the barrier emission interval in the
 
 ## Asynchronous Replication Completion {#done}
 
-Completion of asynchronous replication might be an end goal of data migration from one database to another. In this case the client stops writing data to the source, waits for the zero replication lag, and completes replication. After the replication process is completed, replicas become available both for reading and writing. Then you can switch the load from the source database to the target database and complete data migration.
+After the replication process is completed, replicas become available both for reading and writing.
 
-Before completing replication, get an up-to-date lag value using `scheme describe --stats`. If the value is unavailable, wait for reporting to resume: a missing value or a previously displayed zero does not confirm that all changes have been transferred.
+[Verifying readiness for cutover](../recipes/async-replication/migration.md#readiness).
 
 {% note info %}
 
@@ -223,8 +239,8 @@ To complete asynchronous replication, use the [ALTER ASYNC REPLICATION](../yql/r
 
 When you drop an asynchronous replication instance:
 
-* Changefeeds are deleted in the source tables.
-* The source tables are unlocked, and you can add and delete columns again.
+* By default, the operation removes the changefeeds created for replication on the source tables. Once the changefeeds are removed, you can add and delete columns in the source tables again.
+* If you specify `FORCE`, the operation skips source cleanup. Manually remove any remaining changefeeds.
 * Optionally, all replicas are deleted.
 * Asynchronous replication instance is deleted.
 
@@ -234,4 +250,22 @@ If asynchronous replication is dropped without prior [completion](#done) and rep
 
 {% endnote %}
 
+{% note warning %}
+
+Before running `DROP ASYNC REPLICATION` with `FORCE`, [describe the replication instance](../reference/ydb-cli/commands/scheme-describe.md) in the target database. For example, run the following command for an instance named `my_replication`.
+
+```bash
+{{ ydb-cli }} scheme describe my_replication
+```
+
+In the `Items` section, record the source object path from the `Source` column and the changefeed name from the `Changefeed` column for each changefeed. Use these values to remove the changefeeds manually when the source becomes available again. As long as a changefeed exists, restrictions on schema changes still apply to its source table.
+
+{% endnote %}
+
 To drop an asynchronous replication instance, use the [DROP ASYNC REPLICATION](../yql/reference/syntax/drop-async-replication.md) YQL expression.
+
+## Practical Guides {#guides}
+
+- [Choosing a migration method](../recipes/async-replication/index.md).
+- [Migration using asynchronous replication](../recipes/async-replication/migration.md).
+- [Initial synchronization using a backup](../devops/async-replication-initial-sync.md).

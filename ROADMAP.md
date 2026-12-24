@@ -94,6 +94,9 @@ We use the following symbols as abbreviations:
 1. ✅ ㉖ **TRUNCATE TABLE**
 1. ✅ ㉖ **`SET NOT NULL` for existing table columns**
 1. ✅ ㉖ **`DISCARD SELECT`** (execute a statement without returning results, 26.2)
+1. ✅ ㉖ **Channels 2.0** (new task data exchange layer with better memory and flow control)
+1. ✅ ㉖ **Deadlock detection** (watchdog for log running queries that show no progress)
+1. ✅ ㉖ **Graphical query plan** (execution plan with runtime statistics visualization)
 1. ㉖ **Compilation cache warmup** on node startup (opt-in since 26.1; enabled by default in 26.4)
 1. 🚧 ㉕ **Graceful node shutdown** (finish in-flight queries, enabled by default in 26.2; notify SDKs before shutdown in 26.4)
 1. ㉔ **Query tracing** with configurable detail levels (compilation and execution spans, 26.4)
@@ -103,6 +106,7 @@ We use the following symbols as abbreviations:
 1. ㉗ **CHECKSUM TABLE** (verify data integrity)
 1. ㉗ **Functional (expression-based) secondary indexes** for row tables
 1. ㉗ **Query plan cache v2** (query re-optimization without full recompilation)
+1. 🚧 ㉖ **Memory management** (budgeting and preemptive redemption)
 
 ## Database Core (Tablets, etc)
 1. ✅ ㉔ **Exact Nearest Neighbor Vector Search**

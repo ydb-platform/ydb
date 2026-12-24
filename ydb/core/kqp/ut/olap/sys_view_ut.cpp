@@ -1,4 +1,5 @@
 #include "helpers/local.h"
+#include "helpers/plan_step.h"
 #include "helpers/query_executor.h"
 #include "helpers/typed_local.h"
 #include "helpers/writer.h"
@@ -7,6 +8,7 @@
 #include <library/cpp/lwtrace/all.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <ydb/core/tx/columnshard/engines/reader/tracing/data_source_probes.h>
+#include <ydb/core/tx/columnshard/blobs_action/common/const.h>
 #include <ydb/core/tx/columnshard/engines/scheme/abstract/index_info.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/test_helper/controllers.h>
@@ -16,6 +18,146 @@
 namespace NKikimr::NKqp {
 
 Y_UNIT_TEST_SUITE(KqpOlapSysView) {
+
+    Y_UNIT_TEST_TWIN(StatsSysViewAfterDropTable, Compacted) {
+        auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NOlap::TWaitCompactionController>();
+        // Keep the dropped table's portions until the store-wide scan has read them.
+        csController->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
+        if (!Compacted) {
+            csController->DisableBackground(NYDBTest::ICSController::EBackground::Compaction);
+        }
+
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+        TKikimrRunner kikimr(settings);
+        TLocalHelper helper(kikimr);
+        helper.CreateTestOlapTable("olapTable", "olapStore", 1, 1);
+        if (Compacted) {
+            helper.SetForcedCompaction();
+        }
+        const auto describe = kikimr.GetTestClient().Describe(kikimr.GetTestServer().GetRuntime(), "/Root/olapStore/olapTable");
+        const auto tablePathId = describe.GetPathId();
+        for (ui64 i = 0; i < (Compacted ? 10 : 1); ++i) {
+            WriteTestData(kikimr, "/Root/olapStore/olapTable", 0, 1000000 + i * 10000, Compacted ? 2000 : 1000);
+        }
+        if (Compacted) {
+            csController->WaitCompactions(TDuration::Seconds(10));
+            UNIT_ASSERT_GT(csController->GetCompactionFinishedCounter().Val(), 0);
+            csController->DisableBackground(NYDBTest::ICSController::EBackground::Compaction);
+            AdvancePlanStep(kikimr);
+        }
+
+        auto tableClient = kikimr.GetTableClient();
+        const TString query = R"(
+            SELECT * FROM `/Root/olapStore/.sys/store_primary_index_stats` WHERE Activity == 1
+        )";
+        const auto before = ExecuteScanQuery(tableClient, query);
+        UNIT_ASSERT(!before.empty());
+        for (const auto& row : before) {
+            UNIT_ASSERT_VALUES_EQUAL(GetUint64(row.at("PathId")), tablePathId);
+            UNIT_ASSERT_VALUES_EQUAL(GetUtf8(row.at("Kind")), Compacted ? "SPLIT_COMPACTED" : "INSERTED");
+        }
+
+        const auto dropResult = kikimr.GetQueryClient().ExecuteQuery(
+            "DROP TABLE `/Root/olapStore/olapTable`;", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(dropResult.IsSuccess(), dropResult.GetIssues().ToString());
+        const auto after = ExecuteScanQuery(tableClient, query);
+        UNIT_ASSERT_VALUES_EQUAL(after.size(), before.size());
+        for (const auto& row : after) {
+            UNIT_ASSERT_VALUES_EQUAL(GetUint64(row.at("PathId")), tablePathId);
+        }
+    }
+
+    Y_UNIT_TEST(StatsSysViewTierNameAfterIndexChanges) {
+        auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NOlap::TWaitCompactionController>();
+        csController->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
+        csController->DisableBackground(NYDBTest::ICSController::EBackground::TTL);
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalMinMaxIndex(true);
+        TKikimrRunner kikimr(settings);
+        const auto executeScheme = [&](const TString& query) {
+            const auto result = kikimr.GetQueryClient().ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        TLocalHelper helper(kikimr);
+        helper.CreateTestOlapTables({"oldTable", "newTable"}, "olapStore", 1, 1);
+        helper.SetForcedCompaction();
+        executeScheme(R"(
+            ALTER OBJECT `/Root/olapStore` (TYPE TABLESTORE) SET (
+                ACTION=UPSERT_INDEX, NAME=level_min_max, TYPE=MIN_MAX, FEATURES=`{"column_name":"level"}`
+            );
+        )");
+        for (ui64 i = 0; i < 10; ++i) {
+            WriteTestData(kikimr, "/Root/olapStore/oldTable", 0, 1000000 + i * 10000, 2000);
+        }
+        csController->WaitCompactions(TDuration::Seconds(10));
+        UNIT_ASSERT_GT(csController->GetCompactionFinishedCounter().Val(), 0);
+        AdvancePlanStep(kikimr);
+        csController->DisableBackground(NYDBTest::ICSController::EBackground::Compaction);
+
+        auto tableClient = kikimr.GetTableClient();
+        const auto checkTierNames = [&]() {
+            const auto chunks = ExecuteScanQuery(tableClient, R"(
+                SELECT PathId, EntityName, EntityType, InternalEntityId, TierName
+                FROM `/Root/olapStore/.sys/store_primary_index_stats` WHERE Activity == 1
+            )");
+            UNIT_ASSERT(!chunks.empty());
+            const auto tiers = ExecuteScanQuery(tableClient, R"(
+                SELECT COUNT(*) AS Chunks, TierName
+                FROM `/Root/olapStore/.sys/store_primary_index_stats` GROUP BY TierName
+            )");
+            ui64 totalChunks = 0;
+            for (const auto& row : tiers) {
+                UNIT_ASSERT(!GetUtf8(row.at("TierName")).empty());
+                totalChunks += GetUint64(row.at("Chunks"));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(totalChunks, chunks.size());
+            return chunks;
+        };
+        const auto before = checkTierNames();
+        bool hasIndex = false;
+        ui32 oldIndexId = 0;
+        for (const auto& row : before) {
+            if (GetUtf8(row.at("EntityType")) == "IDX" && GetUtf8(row.at("EntityName")) == "level_min_max") {
+                hasIndex = true;
+                oldIndexId = GetUint32(row.at("InternalEntityId"));
+            }
+        }
+        UNIT_ASSERT(hasIndex);
+
+        // Old compacted portions retain the index while the new table uses a schema without it.
+        executeScheme(R"(
+            ALTER OBJECT `/Root/olapStore` (TYPE TABLESTORE) SET (ACTION=DROP_INDEX, NAME=level_min_max);
+        )");
+        executeScheme("ALTER TABLESTORE `/Root/olapStore` ADD COLUMN extra Uint64;");
+        const auto batch = helper.TestArrowBatch(0, 2000000, 1000);
+        const auto extendedBatch = batch->AddColumn(batch->num_columns(), arrow::field("extra", arrow::uint64()),
+            batch->GetColumnByName("new_column1"));
+        UNIT_ASSERT_C(extendedBatch.ok(), extendedBatch.status().ToString());
+        helper.SendDataViaActorSystem("/Root/olapStore/newTable", extendedBatch.ValueOrDie());
+        const auto after = checkTierNames();
+        UNIT_ASSERT_GT(after.size(), before.size());
+        const auto newTablePathId = kikimr.GetTestClient().Describe(
+            kikimr.GetTestServer().GetRuntime(), "/Root/olapStore/newTable").GetPathId();
+        hasIndex = false;
+        bool hasExtraColumn = false;
+        bool hasWrittenUid = false;
+        for (const auto& row : after) {
+            if (GetUtf8(row.at("EntityType")) == "IDX" && GetUint32(row.at("InternalEntityId")) == oldIndexId) {
+                hasIndex = true;
+                UNIT_ASSERT_VALUES_EQUAL(GetUtf8(row.at("EntityName")), "level_min_max");
+            }
+            if (GetUtf8(row.at("EntityType")) == "COL" && GetUtf8(row.at("EntityName")) == "extra") {
+                hasExtraColumn = true;
+            }
+            if (GetUint64(row.at("PathId")) == newTablePathId && GetUtf8(row.at("EntityName")) == "uid") {
+                UNIT_ASSERT_VALUES_EQUAL(GetUtf8(row.at("TierName")), NOlap::NBlobOperations::TGlobal::DefaultStorageId);
+                hasWrittenUid = true;
+            }
+        }
+        UNIT_ASSERT(hasIndex);
+        UNIT_ASSERT(hasExtraColumn);
+        UNIT_ASSERT(hasWrittenUid);
+    }
 
 
     Y_UNIT_TEST(GranulePathId_Store) {

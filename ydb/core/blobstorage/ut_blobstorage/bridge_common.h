@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/core/base/counters.h>
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/blobstorage/base/bridge_events.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
@@ -113,9 +114,9 @@ namespace NBridgeTest {
         const TActorId forwardOnNondelivery = ev->GetForwardOnNondeliveryRecipient();
         const TActorId *forward = forwardOnNondelivery ? &forwardOnNondelivery : nullptr;
         env.Runtime->Send(ev->HasEvent()
-            ? new IEventHandle(ev->Recipient, ev->Sender, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie, forward)
+            ? IEventHandle::Create(ev->Recipient, ev->Sender, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie, forward)
             // events coming from other nodes are kept serialized, and some local ones have no event object
-            : new IEventHandle(ev->Type, ev->Flags, ev->Recipient, ev->Sender, ev->ReleaseChainBuffer(), ev->Cookie,
+            : IEventHandle::Create(ev->Type, ev->Flags, ev->Recipient, ev->Sender, ev->ReleaseChainBuffer(), ev->Cookie,
                 forward), nodeId);
     }
 
@@ -159,6 +160,88 @@ namespace NBridgeTest {
         }
     };
 
+    // runtime has the only filter function, this one combines several filters
+    class TFilterChain {
+        using TFilter = std::function<bool(ui32, std::unique_ptr<IEventHandle>&)>;
+
+        TEnvironmentSetup& Env;
+        std::deque<TFilter> Filters;
+        std::deque<TEventHold> Holds;
+
+    public:
+        TFilterChain(TEnvironmentSetup& env)
+            : Env(env)
+        {
+            Env.Runtime->FilterFunction = [this](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+                for (auto& filter : Filters) {
+                    if (!filter(nodeId, ev)) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+        }
+
+        ~TFilterChain() {
+            Env.Runtime->FilterFunction = {};
+        }
+
+        void Add(TFilter filter) {
+            Filters.push_back(std::move(filter));
+        }
+
+        TEventHold& AddHold(std::function<bool(IEventHandle&)> predicate) {
+            TEventHold& hold = Holds.emplace_back(Env, std::move(predicate));
+            Add([&hold](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) { return hold.Filter(nodeId, ev); });
+            return hold;
+        }
+    };
+
+    struct TBlockReads {
+        TSet<ui32> Tablet, GroupFence;
+
+        TBlockReads(TFilterChain& chain, ui64 tabletId) {
+            chain.Add([this, tabletId](ui32, std::unique_ptr<IEventHandle>& ev) {
+                if (ev->GetTypeRewrite() == TEvBlobStorage::EvVGetBlock) {
+                    const auto& record = ev->Get<TEvBlobStorage::TEvVGetBlock>()->Record;
+                    const ui32 groupId = record.GetVDiskID().GetGroupID();
+                    if (record.GetTabletId() == tabletId) {
+                        Tablet.insert(groupId);
+                    } else if (record.GetTabletId() == BridgeGroupFenceTabletId) {
+                        GroupFence.insert(groupId);
+                    }
+                }
+                return true;
+            });
+        }
+
+        void Clear() {
+            Tablet.clear();
+            GroupFence.clear();
+        }
+    };
+
+    // the tablet id and the group of the block written to a VDisk
+    inline std::optional<std::pair<ui64, ui32>> GetVBlock(IEventHandle& ev) {
+        if (ev.GetTypeRewrite() != TEvBlobStorage::EvVBlock) {
+            return std::nullopt;
+        }
+        const auto& record = ev.Get<TEvBlobStorage::TEvVBlock>()->Record;
+        return std::make_pair(record.GetTabletId(), record.GetVDiskID().GetGroupID());
+    }
+
+    // holds the group fence of the part heldPart, collecting every part getting it
+    inline TEventHold& HoldGroupFence(TFilterChain& chain, TSet<ui32>& fenced, ui32 heldPart) {
+        return chain.AddHold([&fenced, heldPart](IEventHandle& ev) {
+            const auto block = GetVBlock(ev);
+            if (!block || block->first != BridgeGroupFenceTabletId) {
+                return false;
+            }
+            fenced.insert(block->second);
+            return block->second == heldPart;
+        });
+    }
+
     // check that the read result contains exactly one blob with the expected data
     inline void CheckGetResult(const TEvBlobStorage::TEvGetResult& m, const TString& data) {
         UNIT_ASSERT_VALUES_EQUAL_C(m.Status, NKikimrProto::OK, m.ToString());
@@ -174,7 +257,7 @@ namespace NBridgeTest {
         TArrayHolder<TDiff> diffs(new TDiff[1]);
         diffs[0].Set(TString("X"), 0);
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, targetGroup, new TEvBlobStorage::TEvPatch(sourceGroup, originalId, patchedId, 0,
+            SendToBSProxy(edge, targetGroup, NActors::NewEvent<TEvBlobStorage::TEvPatch>(sourceGroup, originalId, patchedId, 0,
                 std::move(diffs), 1, env.Runtime->GetClock() + TDuration::Minutes(1)));
         });
         const auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPatchResult>(edge, false);
@@ -214,7 +297,7 @@ namespace NBridgeTest {
             const TString data = TStringBuilder() << "data for step " << Step;
             const TLogoBlobID id(100500, 1, Step++, 0, data.size(), 0);
             Env.Runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(id, data, TInstant::Max()));
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max()));
             });
             Written.emplace_back(groupId, id, data);
         }
@@ -227,7 +310,7 @@ namespace NBridgeTest {
             const TActorId edge = Env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
             for (const auto& [groupId, id, data] : Written) {
                 Env.Runtime->WrapInActorContext(edge, [&] {
-                    SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(),
+                    SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
                         NKikimrBlobStorage::FastRead));
                 });
                 CheckGetResult(*Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false)->Get(), data);
@@ -261,13 +344,19 @@ namespace NBridgeTest {
         }
     }
 
-    inline NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult InvokeDistconf(TEnvironmentSetup& env,
-            const std::function<void(NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot&)>& fill, ui32 nodeId = 1,
-            TInstant deadline = TInstant::Max()) {
+    inline TActorId SendDistconf(TEnvironmentSetup& env,
+            const std::function<void(NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot&)>& fill, ui32 nodeId = 1) {
         const TActorId edge = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
         auto ev = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         fill(ev->Record);
-        env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), edge, ev.release()), nodeId);
+        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), edge, ev.release()), nodeId);
+        return edge;
+    }
+
+    inline NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult InvokeDistconf(TEnvironmentSetup& env,
+            const std::function<void(NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot&)>& fill, ui32 nodeId = 1,
+            TInstant deadline = TInstant::Max()) {
+        const auto edge = SendDistconf(env, fill, nodeId);
         auto res = env.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(edge, false, deadline);
         UNIT_ASSERT_C(res, "Timed out waiting for a bridge configuration command");
         return res->Get()->Record;
@@ -295,12 +384,12 @@ namespace NBridgeTest {
     }
 
     inline void SwitchBridgePileState(TEnvironmentSetup& env, ui32 pileIndex,
-            NKikimrBridge::TClusterState::EPileState state) {
+            NKikimrBridge::TClusterState::EPileState state, ui32 nodeId = 1) {
         using TState = NKikimrBridge::TClusterState;
         const auto deadline = env.Runtime->GetClock() + TDuration::Seconds(30);
         std::optional<std::pair<ui64, TState::EPileState>> previous;
         for (;;) {
-            const auto config = QueryStorageConfig(env, 1, deadline);
+            const auto config = QueryStorageConfig(env, nodeId, deadline);
             const auto& current = config.GetClusterState();
             const auto currentState = current.GetPerPileState(pileIndex);
             const bool rejoining = previous && state == TState::NOT_SYNCHRONIZED_1
@@ -318,7 +407,7 @@ namespace NBridgeTest {
                 next->CopyFrom(config.GetClusterState());
                 next->SetPerPileState(pileIndex, state);
                 next->SetGeneration(next->GetGeneration() + 1);
-            }, 1, deadline);
+            }, nodeId, deadline);
             if (response.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK) {
                 return;
             }
@@ -677,7 +766,7 @@ namespace NBridgeTest {
     // current generation of the group as the node knows it
     inline ui32 GetNodeGroupGeneration(TEnvironmentSetup& env, ui32 groupId, ui32 nodeId) {
         const TActorId edge = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
-        env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), edge,
+        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), edge,
             new TEvNodeWardenQueryGroupInfo(groupId)), nodeId);
         auto info = env.WaitForEdgeActorEvent<TEvNodeWardenGroupInfo>(edge, false);
         UNIT_ASSERT_C(info->Get()->Record.HasGroup(), info->Get()->Record.DebugString());
@@ -700,7 +789,7 @@ namespace NBridgeTest {
     inline void PutToPileGroup(TEnvironmentSetup& env, ui32 pileGroupId, ui32 nodeId, const TLogoBlobID& id,
             const TString& data, bool issueKeepFlag = false) {
         auto res = QueryPileGroup<TEvBlobStorage::TEvPutResult>(env, pileGroupId, nodeId,
-            new TEvBlobStorage::TEvPut(TEvBlobStorage::TEvPut::TParameters{
+            NActors::NewEvent<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
                 .BlobId = id,
                 .Buffer = TRope(data),
                 .Deadline = TInstant::Max(),
@@ -713,7 +802,7 @@ namespace NBridgeTest {
     inline NKikimrProto::EReplyStatus ReadFromPileGroup(TEnvironmentSetup& env, ui32 pileGroupId, ui32 nodeId,
             const TLogoBlobID& id, const TString& data) {
         const auto res = QueryPileGroup<TEvBlobStorage::TEvGetResult>(env, pileGroupId, nodeId,
-            new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead));
+            NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead));
         UNIT_ASSERT_VALUES_EQUAL_C(res->Status, NKikimrProto::OK, res->ToString());
         UNIT_ASSERT_VALUES_EQUAL(res->ResponseSz, 1);
         if (res->Responses[0].Status == NKikimrProto::OK) {

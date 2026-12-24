@@ -9,8 +9,9 @@ TEpoch TPartComponents::GetEpoch() const {
         return Epoch;
     }
 
-    Y_ENSURE(PageCollectionComponents && PageCollectionComponents[0].RawMeta,
-        "PartComponents has neither a known epoch, nor raw meta data");
+    Y_ENSURE(
+        PageCollectionComponents && PageCollectionComponents[0].GetRawMeta(),
+        "PartComponents has neither a known epoch, nor metadata");
 
     return TLoader::GrabEpoch(*this);
 }

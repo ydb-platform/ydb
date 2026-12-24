@@ -770,6 +770,26 @@ private:
     std::unordered_map<std::string, std::shared_ptr<IHistogram>> HistogramWrappers_;
 };
 
+class TBufferedObservableMetricRegistry final : public TBufferedMetricRegistry,
+                                                public NMetrics::IObservableGaugeRegistry {
+public:
+    TBufferedObservableMetricRegistry(std::shared_ptr<TMetricBufferCore> core,
+                                      NMetrics::IObservableGaugeRegistry& underlying)
+        : TBufferedMetricRegistry(std::move(core))
+        , Underlying_(underlying) {}
+
+    // Observable callbacks are pulled by the collector; there is nothing to buffer.
+    std::shared_ptr<NMetrics::IObservableGauge> ObservableGauge(
+        const std::string& name, TObservableGaugeCallback callback, const TLabels& labels,
+        const std::string& description, const std::string& unit) override
+    {
+        return Underlying_.ObservableGauge(name, std::move(callback), labels, description, unit);
+    }
+
+private:
+    NMetrics::IObservableGaugeRegistry& Underlying_; // kept alive by the core
+};
+
 } // anonymous namespace
 
 std::shared_ptr<IMetricRegistry> CreateBufferedMetricRegistry(
@@ -779,9 +799,13 @@ std::shared_ptr<IMetricRegistry> CreateBufferedMetricRegistry(
     if (!underlying) {
         return nullptr;
     }
+    auto* observable = dynamic_cast<NMetrics::IObservableGaugeRegistry*>(underlying.get());
     auto core = std::make_shared<TMetricBufferCore>(std::move(underlying),
                                                     std::move(settings));
     core->Start();
+    if (observable) {
+        return std::make_shared<TBufferedObservableMetricRegistry>(std::move(core), *observable);
+    }
     return std::make_shared<TBufferedMetricRegistry>(std::move(core));
 }
 

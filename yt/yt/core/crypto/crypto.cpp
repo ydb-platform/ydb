@@ -2,6 +2,8 @@
 
 #include <yt/yt/core/misc/error.h>
 
+#include <library/cpp/yt/yson/consumer.h>
+
 #include <library/cpp/yt/string/string.h>
 
 #include <util/string/hex.h>
@@ -89,6 +91,14 @@ const TMD5State& TMD5Hasher::GetState() const
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+void Serialize(
+    const TMD5Hasher& hasher,
+    NYson::IYsonConsumer* consumer)
+{
+    const auto& state = hasher.GetState();
+    consumer->OnStringScalar(TStringBuf(state.data(), state.size()));
+}
 
 std::string GetMD5HexDigestUpperCase(TStringBuf data)
 {

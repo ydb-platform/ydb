@@ -24,6 +24,7 @@ extern "C" {
 
 namespace NYql {
 
+#ifndef YQL_PG_CODEC_ONLY
 extern "C" {
 Y_PRAGMA_DIAGNOSTIC_PUSH
 Y_PRAGMA("GCC diagnostic ignored \"-Wreturn-type-c-linkage\"")
@@ -392,6 +393,8 @@ TColumnConverter BuildPgColumnConverter(const std::shared_ptr<arrow::DataType>& 
     }
     return {};
 }
+
+#endif
 
 class IYsonBlockReaderForPg : public IYsonComplexTypeReader {
 public:

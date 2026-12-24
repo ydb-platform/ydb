@@ -1,0 +1,14 @@
+SELECT
+    COUNT(*) OVER (
+        ORDER BY
+            key
+        RANGE BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING
+    ) AS frame_size
+FROM (
+    SELECT
+        *
+    FROM
+        Input
+    ASSUME ORDER BY
+        key
+);

@@ -37,6 +37,20 @@ struct TFixture {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpNewYqlPragma) {
+    Y_UNIT_TEST(OrderedColumnsValueFormsKeepLegacyFlagSemantics) {
+        for (const TString suffix : {"", " = 'true'", "('true')", " = 'false'"}) {
+            TFixture f;
+            UNIT_ASSERT(f.Apply("PRAGMA OrderedColumns" + suffix + "; SELECT 1;"));
+            UNIT_ASSERT(f.Types.OrderedColumns);
+            UNIT_ASSERT(f.Apply("PRAGMA DisableOrderedColumns" + suffix + "; SELECT 1;"));
+            UNIT_ASSERT(!f.Types.OrderedColumns);
+        }
+        TFixture f;
+        UNIT_ASSERT(f.Apply("PRAGMA OrderedColumns='true'; PRAGMA DisableOrderedColumns; PRAGMA OrderedColumns; SELECT 1;"));
+        UNIT_ASSERT(f.Types.OrderedColumns);
+        UNIT_ASSERT_EXCEPTION(f.Apply("PRAGMA OrderedColumns=$missing; SELECT 1;"), TNewYqlParserFallback);
+    }
+
     Y_UNIT_TEST(ConfigFlagsAffectScalarTypes) {
         TFixture f;
         f.Types.UpdateDecimalConversionMode(EDecimalConversionMode::WithoutCommonTypeFixup);

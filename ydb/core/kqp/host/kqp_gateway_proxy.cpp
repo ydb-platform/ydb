@@ -6,6 +6,7 @@
 #include <ydb/core/formats/arrow/serializer/utils.h>
 #include <ydb/core/grpc_services/table_settings.h>
 #include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/metrics_config.pb.h>
 #include <ydb/core/protos/set_column_constraint.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -17,12 +18,16 @@
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/misc/misc.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/column_families.h>
+#include <ydb/core/ydb_convert/tiers.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
 #include <ydb/library/formats/arrow/protos/accessor.pb.h>
 #include <ydb/services/metadata/abstract/kqp_common.h>
 #include <ydb/services/metadata/manager/abstract.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/overloaded.h>
+
+#include <type_traits>
 
 namespace NKikimr::NKqp {
 
@@ -130,41 +135,68 @@ bool ConvertDataSlotToYdbTypedValue(NYql::EDataSlot fromType, const TString& fro
     return true;
 }
 
+template <typename TSettings, typename TProto>
+bool ConvertDataPlacementSettingsToProto(const TSettings& settings, TProto* proto, TStringBuf entity,
+    Ydb::StatusIds::StatusCode& code, TString& error)
+{
+    proto->set_name(settings.Name);
+    if (settings.Data) {
+        proto->mutable_data()->set_media(settings.Data.GetRef());
+    }
+    if (settings.Compression) {
+        const auto compression = to_lower(settings.Compression.GetRef());
+        if (compression == "off") {
+            proto->set_compression(TProto::COMPRESSION_NONE);
+        } else if (compression == "lz4") {
+            proto->set_compression(TProto::COMPRESSION_LZ4);
+        } else if (compression == "zstd") {
+            proto->set_compression(TProto::COMPRESSION_ZSTD);
+        } else {
+            code = Ydb::StatusIds::BAD_REQUEST;
+            error = TStringBuilder() << "Unknown compression '" << settings.Compression.GetRef() << "' for a " << entity;
+            return false;
+        }
+    }
+    if (settings.CompressionLevel) {
+        proto->set_compression_level(settings.CompressionLevel.GetRef());
+    }
+    if (settings.CacheMode) {
+        const auto cacheMode = to_lower(settings.CacheMode.GetRef());
+        if (cacheMode == "regular") {
+            proto->set_cache_mode(TProto::CACHE_MODE_REGULAR);
+        } else if (cacheMode == "in_memory") {
+            proto->set_cache_mode(TProto::CACHE_MODE_IN_MEMORY);
+        } else {
+            code = Ydb::StatusIds::BAD_REQUEST;
+            error = TStringBuilder() << "Unknown cache mode '" << settings.CacheMode.GetRef() << "' for a " << entity;
+            return false;
+        }
+    }
+    if constexpr (std::is_same_v<TSettings, NYql::TTier>) {
+        if (settings.KeyIndexInDescriptor.Defined()) {
+            proto->set_key_index_in_descriptor(settings.KeyIndexInDescriptor.GetRef());
+        }
+        if (settings.GroupIndexesInDescriptor.Defined()) {
+            proto->set_group_indexes_in_descriptor(settings.GroupIndexesInDescriptor.GetRef());
+        }
+    }
+    return true;
+}
+
 bool ConvertCreateTableSettingsToProto(NYql::TKikimrTableMetadataPtr metadata, Ydb::Table::CreateTableRequest& proto,
     Ydb::StatusIds::StatusCode& code, TString& error)
 {
     for (const auto& family : metadata->ColumnFamilies) {
         auto* familyProto = proto.add_column_families();
-        familyProto->set_name(family.Name);
-        if (family.Data) {
-            familyProto->mutable_data()->set_media(family.Data.GetRef());
+        if (!ConvertDataPlacementSettingsToProto(family, familyProto, "column family", code, error)) {
+            return false;
         }
-        if (family.Compression) {
-            if (to_lower(family.Compression.GetRef()) == "off") {
-                familyProto->set_compression(Ydb::Table::ColumnFamily::COMPRESSION_NONE);
-            } else if (to_lower(family.Compression.GetRef()) == "lz4") {
-                familyProto->set_compression(Ydb::Table::ColumnFamily::COMPRESSION_LZ4);
-            } else if (to_lower(family.Compression.GetRef()) == "zstd") {
-                familyProto->set_compression(Ydb::Table::ColumnFamily::COMPRESSION_ZSTD);
-            } else {
-                code = Ydb::StatusIds::BAD_REQUEST;
-                error = TStringBuilder() << "Unknown compression '" << family.Compression.GetRef() << "' for a column family";
-                return false;
-            }
-        }
-        if (family.CompressionLevel) {
-            familyProto->set_compression_level(family.CompressionLevel.GetRef());
-        }
-        if (family.CacheMode) {
-            if (to_lower(family.CacheMode.GetRef()) == "regular") {
-                familyProto->set_cache_mode(Ydb::Table::ColumnFamily::CACHE_MODE_REGULAR);
-            } else if (to_lower(family.CacheMode.GetRef()) == "in_memory") {
-                familyProto->set_cache_mode(Ydb::Table::ColumnFamily::CACHE_MODE_IN_MEMORY);
-            } else {
-                code = Ydb::StatusIds::BAD_REQUEST;
-                error = TStringBuilder() << "Unknown cache mode '" << family.CacheMode.GetRef() << "' for a column family";
-                return false;
-            }
+    }
+
+    for (const auto& tier : metadata->Tiers) {
+        auto* tierProto = proto.add_tiers();
+        if (!ConvertDataPlacementSettingsToProto(tier, tierProto, "tier", code, error)) {
+            return false;
         }
     }
 
@@ -436,6 +468,10 @@ bool FillCreateTableDesc(NYql::TKikimrTableMetadataPtr metadata, NKikimrSchemeOp
         return false;
     }
 
+    if (!ApplyCreateTableTierSettings(createTableProto, tableDesc.MutablePartitionConfig(), &code, &error)) {
+        return false;
+    }
+
     TColumnFamilyManager families(tableDesc.MutablePartitionConfig());
 
     for (const auto& familySettings : createTableProto.column_families()) {
@@ -552,6 +588,12 @@ bool FillColumnTableSchema(NKikimrSchemeOp::TColumnTableSchema& schema, const T&
     if (!metadata.ColumnFamilies.empty()) {
         code = Ydb::StatusIds::BAD_REQUEST;
         error = TStringBuilder() << "Column FAMILY is not supported for column tables";
+        return false;
+    }
+
+    if (!metadata.Tiers.empty()) {
+        code = Ydb::StatusIds::BAD_REQUEST;
+        error = "TIER is not supported for column tables";
         return false;
     }
 
@@ -897,7 +939,11 @@ TConnectionData GetDataFromConnectionString(const std::string& connectionString)
     } \
     return Gateway->name(__VA_ARGS__);
 
+// Check bindings before dispatch: ExecuteSchemeQuery can run DDL without preparing a physical query.
 #define CHECK_PREPARED_DDL(name) \
+    if (SessionCtx && SessionCtx->Tables().GetBindings()) { \
+        return MakeFuture(ResultFromError<TGenericResult>(#name " is not supported with PRAGMA ydb.TableBindings")); \
+    } \
     if (SessionCtx && SessionCtx->Query().SuppressDdlChecks) { \
         YQL_ENSURE(SessionCtx->Query().Type == EKikimrQueryType::YqlScript); \
         return PrepareSuccess<TGenericResult>(); \
@@ -1309,7 +1355,7 @@ public:
         return tablePromise.GetFuture();
     }
 
-    TFuture<TGenericResult> PrepareAlterTable(const TString&, NKikimrKqp::TKqpAlterTableRequest&& req,
+    TFuture<TGenericResult> PrepareAlterTable(const TString& cluster, NKikimrKqp::TKqpAlterTableRequest&& req,
         const TMaybe<TString>&, ui64 flags, NKikimrIndexBuilder::TIndexBuildSettings&& buildSettings)
     {
         YQL_ENSURE(SessionCtx->Query().PreparingQuery);
@@ -1425,10 +1471,22 @@ public:
             return tablePromise.GetFuture();
         }
 
+        TTableId generatedColumnTable;
+        if (AnyOf(req.add_columns(), [](const auto& column) {
+            return column.HasDefaultFromExpression() && !column.GetDefaultFromExpression().GetWritable();
+        })) {
+            const auto& table = *SessionCtx->Tables().GetTable(cluster, req.path()).Metadata;
+            if (!table.SchemaVersion) {
+                return MakeFuture(ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST,
+                    "Add a VIRTUAL GENERATED column in a separate query after creating the table.", {}));
+            }
+            generatedColumnTable = TTableId(table.PathId.OwnerId(), table.PathId.TableId(), table.SchemaVersion);
+        }
+
         auto profilesFuture = Gateway->GetTableProfiles();
         auto sessionCtx = SessionCtx;
         profilesFuture.Subscribe(
-            [tablePromise, sessionCtx, alterReq = std::move(req), buildSettings = std::move(buildSettings)](
+            [tablePromise, sessionCtx, generatedColumnTable, alterReq = std::move(req), buildSettings = std::move(buildSettings)](
                 const TFuture<IKqpGateway::TKqpTableProfilesResult> &future) mutable {
                 auto profilesResult = future.GetValue();
                 if (!profilesResult.Success()) {
@@ -1443,8 +1501,6 @@ public:
                 phyTx.SetType(NKqpProto::TKqpPhyTx::TYPE_SCHEME);
 
                 NKikimrSchemeOp::TModifyScheme modifyScheme;
-
-
                 const TPathId invalidPathId;
                 Ydb::StatusIds::StatusCode code;
                 TString error;
@@ -1454,6 +1510,10 @@ public:
                     errResult.SetStatus(NYql::YqlStatusFromYdbStatus(code));
                     tablePromise.SetValue(errResult);
                     return;
+                }
+
+                if (generatedColumnTable.SchemaVersion) {
+                    NSchemeHelpers::SetAlterTableVersionGuard(modifyScheme, generatedColumnTable.PathId, generatedColumnTable.SchemaVersion);
                 }
 
                 if (buildSettings.has_column_build_operation()) {
@@ -3221,6 +3281,9 @@ public:
             }
             if (const auto& initialScan = settings.Settings.InitialScan) {
                 config.SetInitialScan(*initialScan);
+            }
+            if (const auto& consumerName = settings.Settings.ConsumerName) {
+                config.SetConsumerName(*consumerName);
             }
             if (const auto& availabilityPeriod = settings.Settings.AvailabilityPeriod) {
                 config.MutableAvailabilityPeriod()->CopyFrom(*availabilityPeriod);

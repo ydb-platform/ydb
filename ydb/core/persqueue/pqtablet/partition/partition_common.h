@@ -14,6 +14,15 @@ std::function<void(bool, T& r)> TPartition::GetResultPostProcessor(const TString
             auto* node = PartitionGraph.GetPartition(partitionId);
             for (auto* child : node->DirectChildren) {
                 r.AddChildPartitionIds(child->Id);
+                if constexpr (std::is_same_v<T, NKikimrPQ::THasDataInfoResponse>) {
+                    auto* range = r.AddChildPartitionKeyRanges();
+                    if (!child->From.empty()) {
+                        range->SetFromBound(child->From);
+                    }
+                    if (!child->To.empty()) {
+                        range->SetToBound(child->To);
+                    }
+                }
 
                 for (auto* p : child->DirectParents) {
                     if (p->Id != partitionId) {

@@ -850,7 +850,9 @@ void FillOperationOptionsImpl(NYT::TOperationOptions& opOpts,
             opOpts.FileCacheMode(NYT::TOperationOptions::EFileCacheMode::CachelessRandomPathUpload);
         }
     }
-    if (auto ttl = settings->FileCacheTtl.Get().GetOrElse(TDuration::Days(7))) {
+    const auto& config = *NYT::TConfig::Get();
+    const auto& fileStorage = opOpts.FileStorage_.GetOrElse(config.RemoteTempFilesDirectory);
+    if (auto ttl = GetFileCacheTtl(*settings, NYT::AddPathPrefix(fileStorage, config.Prefix))) {
         opOpts.FileExpirationTimeout(ttl);
     }
 }

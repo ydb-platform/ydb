@@ -1,0 +1,5 @@
+SELECT
+    ListLast(ListReplicate(payload, 32UL)) AS value
+FROM
+    Input
+;

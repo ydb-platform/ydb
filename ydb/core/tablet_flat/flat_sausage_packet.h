@@ -5,8 +5,6 @@
 #include "flat_sausage_gut.h"
 #include "util_fmt_abort.h"
 
-#include <atomic>
-
 namespace NKikimr {
 namespace NPageCollection {
 
@@ -14,14 +12,23 @@ namespace NPageCollection {
     public:
         TPageCollection() = delete;
 
-        TPageCollection(TLargeGlobId largeGlobId, TSharedData raw)
-            : LargeGlobId(largeGlobId)
-            , Meta(std::move(raw), LargeGlobId.Group)
+        TPageCollection(const TPageCollectionId& id, TSharedData raw)
+            : LargeGlobId(id.LargeGlobId)
+            , Meta(std::move(raw), id.DataGroup)
             , SkippedInMeta(Meta.SkippedPages())
         {
-            if (!Meta.Raw || LargeGlobId.Bytes != Meta.Raw.size() || LargeGlobId.Group == TLargeGlobId::InvalidGroup) {
-                Y_TABLET_ERROR("Invalid TLargeGlobId of page collection meta blob");
+            if (!Meta.Raw
+                || LargeGlobId.Bytes != Meta.Raw.size()
+                || LargeGlobId.Group == TLargeGlobId::InvalidGroup
+                || id.DataGroup == TLargeGlobId::InvalidGroup)
+            {
+                Y_TABLET_ERROR("Invalid page collection id");
             }
+        }
+
+        TPageCollectionId GetId() const noexcept
+        {
+            return {LargeGlobId, Meta.Group};
         }
 
         const TLogoBlobID& Label() const noexcept override
@@ -106,16 +113,6 @@ namespace NPageCollection {
             return Meta.Raw;
         }
 
-        bool SkipBTreeIndexV1Shadow() const noexcept override
-        {
-            return SkipBTreeIndexV1Shadow_.load(std::memory_order_relaxed);
-        }
-
-        void SetSkipBTreeIndexV1Shadow(bool v) const noexcept override
-        {
-            SkipBTreeIndexV1Shadow_.store(v, std::memory_order_relaxed);
-        }
-
         template<typename TContainer>
         void SaveAllBlobIdsTo(TContainer &vec) const
         {
@@ -130,16 +127,12 @@ namespace NPageCollection {
         const TLargeGlobId LargeGlobId;
         const TMeta Meta;
         const ui32 SkippedInMeta;
-        // Set before the collection is handed to the shared cache; read afterwards by cache actors
-        mutable std::atomic<bool> SkipBTreeIndexV1Shadow_ = false;
     };
 
     /// Page-index TPageOffset to satisfy forward cache
     class TOuterPageCollection : public TPageCollection {
     public:
-        TOuterPageCollection(TLargeGlobId largeGlobId, TSharedData raw)
-            : TPageCollection(std::move(largeGlobId), std::move(raw))
-        {}
+        using TPageCollection::TPageCollection;
 
         NTable::NPage::TPageLocation GetLocation(ui32 pageId) const override
         {

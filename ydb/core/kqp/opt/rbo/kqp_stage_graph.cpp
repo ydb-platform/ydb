@@ -93,7 +93,7 @@ TExprNode::TPtr TSourceConnection::BuildConnection(TExprNode::TPtr inputStage, T
 }
 
 TExprNode::TPtr TStreamLookupConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprContext& ctx, const TPhysicalNames&) const {
-    Y_ENSURE(InputType, "Stream lookup input type has not been set");
+    Y_ENSURE(InputType && Columns, "Stream lookup schema has not been set");
     // clang-format off
     return Build<TKqpCnStreamLookup>(ctx, pos)
         .Output()
@@ -294,10 +294,11 @@ void TStageEdge::SetShuffleHashFunction(NDq::EHashShuffleFuncType type) {
     shuffle->HashFuncType = type;
 }
 
-void TStageEdge::SetStreamLookupInputType(TExprNode::TPtr type) {
+void TStageEdge::SetStreamLookupSchema(TExprNode::TPtr inputType, TExprNode::TPtr columns) {
     auto* lookup = dynamic_cast<TStreamLookupConnection*>(Connection_.Get());
     Y_ENSURE(lookup, "Edge is not a stream lookup");
-    lookup->SetInputType(std::move(type));
+    lookup->InputType = std::move(inputType);
+    lookup->Columns = std::move(columns);
 }
 
 TVector<const TStage*> TStageGraph::OrderAcyclicStages() const {

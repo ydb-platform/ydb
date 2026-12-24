@@ -3,9 +3,12 @@
 #include <ydb/core/kqp/opt/rbo/kqp_native_query.h>
 #include <ydb/library/yql/providers/ydb_external/common/provider_names.h>
 #include "kqp_host_impl.h"
+#include "lazy_provider/kqp_lazy_provider.h"
 #include "kqp_native_metadata.h"
+#include "kqp_table_parameters.h"
 
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
+#include <ydb/core/kqp/opt/kqp_generic_plan.h>
 #include "new_parser/kqp_new_parser.h"
 #include "new_parser/kqp_name_resolver.h"
 #include "new_parser/kqp_pragma.h"
@@ -51,7 +54,6 @@
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <yql/essentials/providers/common/udf_resolve/yql_simple_udf_resolver.h>
 #include <yql/essentials/providers/config/yql_config_provider.h>
-#include <yql/essentials/providers/pg/provider/yql_pg_provider_impl.h>
 #include <yql/essentials/providers/result/provider/yql_result_provider.h>
 
 #include <yt/yql/providers/yt/expr_nodes/yql_yt_expr_nodes.h>
@@ -61,12 +63,31 @@
 #include <library/cpp/random_provider/random_provider.h>
 #include <library/cpp/time_provider/time_provider.h>
 
+#include <utility>
+
 namespace NKikimr::NKqp {
 
 using namespace NYql;
 using namespace NYql::NCommon;
 using namespace NYql::NNodes;
 using namespace NThreading;
+
+void InitKqpCompilationContexts(TExprContext& expr, TTypeAnnotationContext& types,
+    const TKikimrConfiguration& config, const IModuleResolver::TPtr& modules,
+    const NMiniKQL::IFunctionRegistry* registry)
+{
+    expr.NodesAllocationLimit = config._KqpExprNodesAllocationLimit.Get().GetRef();
+    expr.StringsAllocationLimit = config._KqpExprStringsAllocationLimit.Get().GetRef();
+
+    types.LangVer = config.GetDefaultLangVer();
+    types.BackportMode = config.GetYqlBackportMode();
+    types.Modules = modules;
+    if (registry) {
+        types.UdfResolver = CreateSimpleUdfResolver(registry);
+    }
+    types.UserDataStorage = MakeIntrusive<TUserDataStorage>(nullptr, TUserDataTable{}, nullptr, nullptr);
+    types.JsonQueryReturnsJsonDocument = true;
+}
 
 namespace {
 
@@ -119,6 +140,32 @@ bool CheckIsBatch(const TExprNode::TPtr& root, TExprContext& exprCtx) {
     }
 
     return true;
+}
+
+// WITHOUT expands stars to three-argument YqlResultItems during type
+// annotation. Give explicit projections the optional settings list before
+// expansion so they remain distinguishable even if CSE shares their lambdas.
+IGraphTransformer::TStatus PreserveExplicitWithoutProjections(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
+    TOptimizeExprSettings settings(nullptr);
+    settings.VisitChanges = false;
+    return OptimizeExpr(input, output, [](const TExprNode::TPtr& node, TExprContext& ctx) {
+        if (!node->IsCallable("YqlSetItem") || !HasSetting(node->Tail(), "without")) {
+            return node;
+        }
+        const auto result = GetSetting(node->Tail(), "result");
+        if (!result) {
+            return node;
+        }
+
+        TNodeOnNodeOwnedMap replacements;
+        for (const auto& item : result->Tail().Children()) {
+            if (item->ChildrenSize() == 3 && item->Child(1)->IsCallable("Void") && item->Head().IsAtom() && !item->Head().Content().empty()) {
+                replacements[item.Get()] = ctx.ChangeChildren(*item, {
+                    item->HeadPtr(), item->ChildPtr(1), ctx.NewList(item->Pos(), {}), item->TailPtr()});
+            }
+        }
+        return ctx.ReplaceNodes(TExprNode::TPtr(node), replacements);
+    }, ctx, settings);
 }
 
 bool HasSamplingRead(const TExprNode::TPtr& root) {
@@ -376,7 +423,7 @@ public:
             auto result = SessionCtx->Query().Results.FindPtr(id);
             if (result) {
                 queryPlans.push_back(result->QueryPlan.empty()
-                    ? SerializeAnalyzePlan(result->QueryStats)
+                    ? SerializeAnalyzePlan(result->QueryStats, {}, SessionCtx->Config().GetEnableCompilerOptimizations())
                     : result->QueryPlan);
                 AddQueryStats(queryResult.QueryStats, std::move(result->QueryStats));
             }
@@ -419,6 +466,14 @@ public:
 
         YQL_ENSURE(ExecuteCtx.QueryResults.size() == 1);
         queryResult = std::move(ExecuteCtx.QueryResults[0]);
+        const auto& tables = SessionCtx->Tables();
+        if (tables.HasTableArguments()) {
+            auto& query = *queryResult.PreparingQuery->MutablePhysicalQuery();
+            const auto& bindings = *tables.GetBindings();
+            const TTableParameters parameters(query, bindings);
+            YQL_ENSURE(parameters.Bind(query, bindings, tables.GetTableArguments()),
+                "Cannot bind physical query table parameters");
+        }
         queryResult.QueryPlan = queryResult.PreparingQuery->GetPhysicalQuery().GetQueryPlan();
 
         FillColumnMeta(queryResult.PreparingQuery->GetPhysicalQuery(), queryResult);
@@ -456,7 +511,7 @@ public:
             }
             if (exprRoot) {
                 prepareResult.PreparingQuery = std::move(QueryCtx->PreparingQuery);
-                prepareResult.PreparingQuery->MutablePhysicalQuery()->SetQueryAst(KqpExprToPrettyString(*exprRoot, ExprCtx));
+                prepareResult.PreparingQuery->MutablePhysicalQuery()->SetQueryAst(KqpExprToPrettyString(*exprRoot, ExprCtx, TransformCtx && TransformCtx->Config->GetEnableCompilerOptimizations()));
             }
             return;
         }
@@ -464,6 +519,19 @@ public:
         YQL_ENSURE(QueryCtx->PrepareOnly);
         YQL_ENSURE(QueryCtx->PreparingQuery);
 
+        prepareResult.AllowCache = TransformCtx->FrontendKeepInCache.GetOrElse(KeepInCache);
+        prepareResult.CommandTagName = TransformCtx->FrontendKeepInCache ? TransformCtx->FrontendCommandTag : CommandTagName;
+        const auto& tables = *TransformCtx->Tables;
+        if (tables.HasTableArguments()) {
+            auto& query = *QueryCtx->PreparingQuery;
+            const auto& bindings = *tables.GetBindings();
+            const TTableParameters parameters(query.GetPhysicalQuery(), bindings);
+            if (const auto& planner = QueryCtx->GenericPlanner) {
+                planner->Capture(query, tables, parameters, prepareResult.AllowCache, prepareResult.CommandTagName);
+            }
+            YQL_ENSURE(parameters.Bind(*query.MutablePhysicalQuery(), bindings, tables.GetTableArguments()),
+                "Cannot bind physical query table parameters");
+        }
         FillColumnMeta(QueryCtx->PreparingQuery->GetPhysicalQuery(), prepareResult);
 
         // TODO: it's a const function, why do we move from class members?
@@ -479,8 +547,6 @@ public:
         }
 
         prepareResult.NeedToSplit = false;
-        prepareResult.AllowCache = TransformCtx->FrontendKeepInCache.GetOrElse(KeepInCache);
-        prepareResult.CommandTagName = TransformCtx->FrontendKeepInCache ? TransformCtx->FrontendCommandTag : CommandTagName;
     }
 
 private:
@@ -549,7 +615,7 @@ public:
             return;
         }
         for (const auto& resultPart : rewriteResults) {
-            YQL_CLOG(DEBUG, ProviderKqp) << "Splitted query part: " << KqpExprToPrettyString(*resultPart, *ExprCtxStorage);
+            YQL_CLOG(DEBUG, ProviderKqp) << "Splitted query part: " << KqpExprToPrettyString(*resultPart, *ExprCtxStorage, SessionCtx->Config().GetEnableCompilerOptimizations());
         }
 
         result.Ctx = ExprCtxStorage;
@@ -1313,6 +1379,14 @@ private:
 
 class TKqpHost : public IKqpHost {
 public:
+    bool HasTableBindings() const override {
+        return SessionCtx->Tables().GetBindings() != nullptr;
+    }
+
+    TOptimizerCacheOutput TakeOptimizerCacheOutput() override {
+        return TransformCtx ? std::exchange(TransformCtx->CacheOutput, {}) : TOptimizerCacheOutput{};
+    }
+
     struct TCompileExprResult {
         TExprNode::TPtr QueryExpr;
         bool KeepInCache = false;
@@ -1327,7 +1401,7 @@ public:
         TKqpTempTablesState::TConstPtr tempTablesState = nullptr, NActors::TActorSystem* actorSystem = nullptr,
         NYql::TExprContext* ctx = nullptr, const NKikimrConfig::TQueryServiceConfig& queryServiceConfig = NKikimrConfig::TQueryServiceConfig(),
         const TIntrusivePtr<TUserRequestContext>& userRequestContext = nullptr,
-        bool usePessimisticLocks = false)
+        bool usePessimisticLocks = false, TOptimizerInput optimizerInput = {})
         : Gateway(gateway)
         , Cluster(cluster)
         , GUCSettings(gUCSettings)
@@ -1346,6 +1420,7 @@ public:
         , ActorSystem(actorSystem ? actorSystem : NActors::TActivationContext::ActorSystem())
         , QueryServiceConfig(queryServiceConfig)
         , UsePessimisticLocks(usePessimisticLocks)
+        , OptimizerInput(std::move(optimizerInput))
     {
         if (funcRegistry) {
             FuncRegistry = funcRegistry;
@@ -1356,9 +1431,7 @@ public:
 
         SessionCtx = MakeIntrusive<TKikimrSessionContext>(FuncRegistry, config, TAppData::TimeProvider, TAppData::RandomProvider, userToken, nullptr, userRequestContext);
 
-        TypesCtx->LangVer = config->GetDefaultLangVer();
         TypesCtx->LayersRegistryFactory = NLayers::MakeLayersRegistry;
-        TypesCtx->BackportMode = config->GetYqlBackportMode();
         SessionCtx->SetDatabase(database);
         SessionCtx->SetDatabaseId(Gateway->GetDatabaseId());
         SessionCtx->SetCluster(cluster);
@@ -1597,6 +1670,7 @@ private:
                     }
                 }
                 NewParserSettings.Parameters = NewParserTypeSettings.Parameters;
+                NewParserSettings.ExtraSystemColumnPrefixes = translationSettings.ExtraSystemColumnPrefixes;
                 NewParserAst = std::move(parsed.Ast);
                 SessionCtx->Query().TranslationSettings = translationSettings;
                 YQL_CLOG(INFO, ProviderKqp) << "New YQL AST construction succeeded";
@@ -1609,6 +1683,9 @@ private:
                         LegacyFrontendRequested = true;
                         NativeFrontendActive = false;
                         auto result = CompileYqlQuery(TKqpQueryRef(text, parameters), true, context, version, builder);
+                        if (auto& planner = SessionCtx->Query().GenericPlanner) {
+                            planner->SetProgram(result.QueryExpr);
+                        }
                         TransformCtx->FrontendKeepInCache = result.KeepInCache;
                         TransformCtx->FrontendCommandTag = result.CommandTagName;
                         return result.QueryExpr;
@@ -1718,7 +1795,7 @@ private:
         if (!CompileExpr(*queryAst.Root, queryExpr, ctx, ModuleResolver.get(), nullptr)) {
             return result;
         }
-        YQL_CLOG(INFO, CoreDq) << "Compiled query:\n" << KqpExprToPrettyString(*queryExpr, ctx);
+        YQL_CLOG(INFO, CoreDq) << "Compiled query:\n" << KqpExprToPrettyString(*queryExpr, ctx, SessionCtx->Config().GetEnableCompilerOptimizations());
 
         if (!CheckIsBatch(queryExpr, ctx)) {
             return result;
@@ -1733,7 +1810,7 @@ private:
             TypesCtx->IgnoreExpandPg = false;
         }
 
-        YQL_CLOG(INFO, ProviderKqp) << "Compiled query:\n" << KqpExprToPrettyString(*queryExpr, ctx);
+        YQL_CLOG(INFO, ProviderKqp) << "Compiled query:\n" << KqpExprToPrettyString(*queryExpr, ctx, SessionCtx->Config().GetEnableCompilerOptimizations());
 
         result.NeedToSplit = Config->GetEnableCreateTableAs() && NeedToSplit(queryExpr, ctx);
         result.QueryExpr = queryExpr;
@@ -1792,7 +1869,7 @@ private:
             return nullptr;
         }
 
-        return MakeIntrusive<TAsyncExecuteYqlResult>(compileResult.QueryExpr.Get(), ctx, *YqlTransformer, Cluster, SessionCtx,
+        return MakeIntrusive<TAsyncExecuteYqlResult>(compileResult.QueryExpr.Get(), ctx, GetYqlTransformer(), Cluster, SessionCtx,
             *ResultProviderConfig, *PlanBuilder, sqlVersion, compileResult.KeepInCache, compileResult.CommandTagName, DataProvidersFinalizer);
     }
 
@@ -1906,7 +1983,7 @@ private:
         }
         YQL_ENSURE(!sqlVersion);
 
-        return MakeIntrusive<TAsyncExecuteKqlResult>(compileResult.QueryExpr.Get(), ctx, *DataQueryAstTransformer,
+        return MakeIntrusive<TAsyncExecuteKqlResult>(compileResult.QueryExpr.Get(), ctx, GetDataQueryAstTransformer(),
             SessionCtx, *ExecuteCtx, DataProvidersFinalizer);
     }
 
@@ -1954,6 +2031,7 @@ private:
                 .SetFromConfig(SessionCtx->Config())
                 .SetValidateViewStatement(!settings.IsInternalCall.GetOrElse(false))
                 .SetYqlSelect(GetYqlSelect(settings));
+            SessionCtx->Query().GenericPlanner = settings.GenericPlanner;
             auto compileResult = CompileYqlQuery(query, /* isSql */ true, ctx, sqlVersion, settingsBuilder);
 
             if (compileResult.NeedToSplit) {
@@ -1961,6 +2039,9 @@ private:
             } else {
                 if (!compileResult.QueryExpr) {
                     return nullptr;
+                }
+                if (auto& planner = SessionCtx->Query().GenericPlanner) {
+                    planner->SetProgram(compileResult.QueryExpr);
                 }
                 auto& yqlTransformer = NativeFrontendActive ? GetNativeFrontend()
             : GetYqlTransformer(SessionCtx->Config().GetEnableNewRBO());
@@ -2066,7 +2147,7 @@ private:
             return nullptr;
         }
 
-        return MakeIntrusive<TAsyncExecuteKqlResult>(compileResult.QueryExpr.Get(), ctx, *DataQueryAstTransformer,
+        return MakeIntrusive<TAsyncExecuteKqlResult>(compileResult.QueryExpr.Get(), ctx, GetDataQueryAstTransformer(),
             SessionCtx, *ExecuteCtx, DataProvidersFinalizer);
     }
 
@@ -2094,7 +2175,7 @@ private:
 
         (SessionCtx->Query().QueryData)->ParseParameters(parameters);
 
-        return MakeIntrusive<TAsyncExecuteYqlResult>(compileResult.QueryExpr.Get(), ctx, *YqlTransformer, Cluster, SessionCtx,
+        return MakeIntrusive<TAsyncExecuteYqlResult>(compileResult.QueryExpr.Get(), ctx, GetYqlTransformer(), Cluster, SessionCtx,
             *ResultProviderConfig, *PlanBuilder, sqlVersion, compileResult.KeepInCache, compileResult.CommandTagName, DataProvidersFinalizer);
     }
 
@@ -2124,7 +2205,7 @@ private:
 
         (SessionCtx->Query().QueryData)->ParseParameters(parameters);
 
-        return MakeIntrusive<TAsyncExecuteYqlResult>(compileResult.QueryExpr.Get(), ctx, *YqlTransformer, Cluster, SessionCtx,
+        return MakeIntrusive<TAsyncExecuteYqlResult>(compileResult.QueryExpr.Get(), ctx, GetYqlTransformer(), Cluster, SessionCtx,
             *ResultProviderConfig, *PlanBuilder, sqlVersion, compileResult.KeepInCache, compileResult.CommandTagName, DataProvidersFinalizer);
     }
 
@@ -2177,15 +2258,40 @@ private:
             return nullptr;
         }
 
+        GetYqlTransformer();
         return MakeIntrusive<TAsyncExplainYqlResult>(compileResult.QueryExpr.Get(), SessionCtx, ctx, YqlTransformer,
             *PlanBuilder, sqlVersion, compileResult.KeepInCache, compileResult.CommandTagName, DataProvidersFinalizer, true /* UseDqExplain */);
     }
 
-    void InitS3Provider(EKikimrQueryType queryType) {
-        if (!ExternalSourceFactory->IsAvailableProvider(TString(NYql::S3ProviderName))) {
+    static TDataProviderInfo MakeProviders(TIntrusivePtr<IDataProvider> source, TIntrusivePtr<IDataProvider> sink) {
+        TDataProviderInfo providers;
+        providers.Source = std::move(source);
+        providers.Sink = std::move(sink);
+        return providers;
+    }
+
+    void RegisterExternalProvider(TStringBuf name, TStringBuf callablePrefix,
+        std::function<TDataProviderInfo()> factory, bool hasLayers = false)
+    {
+        if (!SessionCtx->Config().GetEnableCompilerOptimizations()) {
+            auto providers = factory();
+            TypesCtx->AddDataSource(name, std::move(providers.Source));
+            TypesCtx->AddDataSink(name, std::move(providers.Sink));
             return;
         }
+        auto providers = CreateLazyProvider(name, callablePrefix, [this, name = TString(name), factory = std::move(factory)] {
+            TCompileTraceScope trace(SessionCtx->Query().CompileTrace.Get(), TCompileTraceLevels::Step,
+                TStringBuilder() << "Initialize " << name << " provider");
+            auto providers = factory();
+            YQL_ENSURE(providers.Source->Initialize(*ExprCtx));
+            YQL_ENSURE(providers.Sink->Initialize(*ExprCtx));
+            return providers;
+        }, hasLayers);
+        TypesCtx->AddDataSource(name, std::move(providers.Source));
+        TypesCtx->AddDataSink(name, std::move(providers.Sink));
+    }
 
+    TDataProviderInfo CreateS3Provider(EKikimrQueryType queryType) {
         auto state = MakeIntrusive<NYql::TS3State>(TypesCtx->StrictConfigValidation);
 
         auto& configuration = *state->Configuration;
@@ -2215,33 +2321,19 @@ private:
         auto dataSource = NYql::CreateS3DataSource(state);
         auto dataSink = NYql::CreateS3DataSink(state);
 
-        TypesCtx->AddDataSource(NYql::S3ProviderName, std::move(dataSource));
-        TypesCtx->AddDataSink(NYql::S3ProviderName, std::move(dataSink));
+        return MakeProviders(std::move(dataSource), std::move(dataSink));
     }
 
-    void InitYdbExternalProvider() {
-        if (!ExternalSourceFactory->IsAvailableProvider(TString(NYql::YdbExternalProviderName))) {
-            return;
-        }
-
+    TDataProviderInfo CreateYdbExternalProvider() {
         const auto& resources = FederatedQuerySetup->YdbExternalResources;
         YQL_ENSURE(resources, "Missing YdbExternal resources");
         auto provider = NYql::CreateYdbExternalDataProviders(
             TypesCtx.Get(), [resources] { return resources->GetMetadataClientCache(); },
             FederatedQuerySetup->CredentialsFactory);
-        TypesCtx->AddDataSource(NYql::YdbExternalProviderName, std::move(provider.Source));
-        TypesCtx->AddDataSink(NYql::YdbExternalProviderName, std::move(provider.Sink));
+        return MakeProviders(std::move(provider.Source), std::move(provider.Sink));
     }
 
-    void InitGenericProvider() {
-        if (!ExternalSourceFactory->IsAvailableProvider(TString(NYql::GenericProviderName))) {
-            return;
-        }
-
-        if (!FederatedQuerySetup->ConnectorClient) {
-            return;
-        }
-
+    TDataProviderInfo CreateGenericProvider() {
         auto state = MakeIntrusive<NYql::TGenericState>(
             TypesCtx.Get(),
             FuncRegistry,
@@ -2251,15 +2343,10 @@ private:
             FederatedQuerySetup->GenericGatewayConfig
         );
 
-        TypesCtx->AddDataSource(NYql::GenericProviderName, NYql::CreateGenericDataSource(state));
-        TypesCtx->AddDataSink(NYql::GenericProviderName, NYql::CreateGenericDataSink(state));
+        return MakeProviders(NYql::CreateGenericDataSource(state), NYql::CreateGenericDataSink(state));
     }
 
-    void InitYtProvider(TVector<std::function<TFuture<void>()>>& finalizers) {
-        if (!ExternalSourceFactory->IsAvailableProvider(TString(NYql::YtProviderName))) {
-            return;
-        }
-
+    TDataProviderInfo CreateYtProvider(TVector<std::function<TFuture<void>()>>& finalizers) {
         TString userName = CreateGuidAsString();
         if (SessionCtx->GetUserToken() && SessionCtx->GetUserToken()->GetUserSID()) {
             userName = SessionCtx->GetUserToken()->GetUserSID();
@@ -2283,27 +2370,14 @@ private:
             ytSource = NYql::WrapYtDataSourceWithMessageStreams(std::move(ytSource),
                 NYql::CreateYtMessageStreamIntegration(FederatedQuerySetup->CredentialsFactory));
         }
-        TypesCtx->AddDataSource(YtProviderName, std::move(ytSource));
-        TypesCtx->AddDataSink(YtProviderName, CreateYtDataSink(ytState));
 
         finalizers.emplace_back([ytGateway = FederatedQuerySetup->YtGateway, sessionId]() {
             return ytGateway->CloseSession(NYql::IYtGateway::TCloseSessionOptions(sessionId));
         });
+        return MakeProviders(std::move(ytSource), CreateYtDataSink(ytState));
     }
 
-    void InitPgProvider() {
-        auto state = MakeIntrusive<NYql::TPgState>();
-        state->Types = TypesCtx.Get();
-
-        TypesCtx->AddDataSource(NYql::PgProviderName, NYql::CreatePgDataSource(state));
-        TypesCtx->AddDataSink(NYql::PgProviderName, NYql::CreatePgDataSink(state));
-    }
-
-    void InitSolomonProvider() {
-        if (!ExternalSourceFactory->IsAvailableProvider(TString(NYql::SolomonProviderName))) {
-            return;
-        }
-
+    TDataProviderInfo CreateSolomonProvider() {
         auto solomonState = MakeIntrusive<TSolomonState>(TypesCtx->StrictConfigValidation);
 
         solomonState->WriteThroughDqIntegration = true;
@@ -2314,22 +2388,18 @@ private:
         solomonState->Configuration->Init(FederatedQuerySetup->SolomonGatewayConfig, TypesCtx);
         solomonState->ExecutorPoolId = AppData()->UserPoolId;
 
-        TypesCtx->AddDataSource(NYql::SolomonProviderName, NYql::CreateSolomonDataSource(solomonState));
-        TypesCtx->AddDataSink(NYql::SolomonProviderName, NYql::CreateSolomonDataSink(solomonState));
+        return MakeProviders(NYql::CreateSolomonDataSource(solomonState), NYql::CreateSolomonDataSink(solomonState));
     }
 
-    void InitPqProvider(TVector<std::function<TFuture<void>()>>& finalizers) {
-        if (!ExternalSourceFactory->IsAvailableProvider(TString(NYql::PqProviderName))
-            && !AppData()->FeatureFlags.GetEnableTopicsSqlIoOperations()) {
-            return;
-        }
-
+    TDataProviderInfo CreatePqProvider(TVector<std::function<TFuture<void>()>>& finalizers) {
         TString sessionId = CreateGuidAsString();
         auto state = MakeIntrusive<TPqState>(sessionId, TypesCtx->StrictConfigValidation);
         state->AddTransparentPrefixToTransparentSystemColumns = false;
         state->EnableSettingsValidation = true;
         state->EnableUserAttributesInTopicQuery = Config->FeatureFlags.GetEnableUserAttributesInTopicQuery();
         state->StreamingTopicsReadByDefault = false;
+        // CREATE/ALTER STREAMING QUERY validates the body before IsStreamingQuery is set.
+        state->EnableConsumerHint = Config->FeatureFlags.GetEnableStreamingQueryConsumerHint();
         state->EnableTopicsPredicatePushdown = Config->FeatureFlags.GetEnableTopicsPredicatePushdown();
         state->ForbidYqlSysColumnsAndSystemMetadata = QueryServiceConfig.GetStreamingQueries().GetForbidYqlSysColumnsAndSystemMetadata();
         state->EnablePqConstraintsTransformer = Config->_KqpYqlConstraintsTransformerEnabled.Get().GetOrElse(false);
@@ -2361,23 +2431,31 @@ private:
             state->WatermarkLateEventsPolicy = requestContext->WatermarkLateEventsPolicy;
         }
 
-        TypesCtx->AddDataSource(NYql::PqProviderName, NYql::CreatePqDataSource(state, state->Gateway));
-        TypesCtx->AddDataSink(NYql::PqProviderName, NYql::CreatePqDataSink(state, state->Gateway));
-
         finalizers.emplace_back([pqGateway = state->Gateway, sessionId]() {
             return pqGateway->CloseSession(sessionId);
         });
+        return MakeProviders(NYql::CreatePqDataSource(state, state->Gateway), NYql::CreatePqDataSink(state, state->Gateway));
     }
 
     void Init(EKikimrQueryType queryType) {
+        auto* trace = SessionCtx->Query().CompileTrace.Get();
+        TCompileTraceScope providersTrace(trace, TCompileTraceLevels::Step,
+            "Initialize compilation providers");
+        // A host can prepare more than one query. Retire the previous factories
+        // and registrations before creating this compilation's provider pairs.
+        TypesCtx->DataSources.clear();
+        TypesCtx->DataSinks.clear();
+        TypesCtx->DataSourceMap.clear();
+        TypesCtx->DataSinkMap.clear();
+        TypesCtx->LayersRegistry.Reset();
+        TypesCtx->InitializeResult.reset();
         TransformCtx = MakeIntrusive<TKqlTransformContext>(Config, SessionCtx->QueryPtr(), SessionCtx->TablesPtr());
         if (const auto& requestContext = SessionCtx->GetUserRequestContext()) {
             TransformCtx->RBOPlanObserver = requestContext->RBOPlanObserver;
         }
-        KqpRunner = CreateKqpRunner(Gateway, Cluster, TypesCtx, SessionCtx, TransformCtx, *FuncRegistry, ActorSystem, UsePessimisticLocks);
+        KqpRunner = CreateKqpRunner(Gateway, Cluster, TypesCtx, SessionCtx, TransformCtx, *FuncRegistry, ActorSystem, UsePessimisticLocks, OptimizerInput);
 
-        ExprCtx->NodesAllocationLimit = SessionCtx->Config()._KqpExprNodesAllocationLimit.Get().GetRef();
-        ExprCtx->StringsAllocationLimit = SessionCtx->Config()._KqpExprStringsAllocationLimit.Get().GetRef();
+        InitKqpCompilationContexts(*ExprCtx, *TypesCtx, SessionCtx->Config(), ModuleResolver, FuncRegistry);
 
         THashSet<TString> providerNames {
             TString(KikimrProviderName),
@@ -2414,44 +2492,48 @@ private:
         bool isSupportedQueryType = queryType == EKikimrQueryType::Script || queryType == EKikimrQueryType::Query
             || queryType == EKikimrQueryType::YqlScript || queryType == EKikimrQueryType::YqlScriptStreaming;
         if (isSupportedQueryType && FederatedQuerySetup) {
-            TVector<std::function<TFuture<void>()>> finalizers;
+            // Metadata may activate a provider after the async result has copied
+            // its finalizer. Share the list so every opened session is closed.
+            auto finalizers = std::make_shared<TVector<std::function<TFuture<void>()>>>();
+            const auto available = [this](TStringBuf name) {
+                return ExternalSourceFactory->IsAvailableProvider(TString(name));
+            };
             if (AppData()->FeatureFlags.GetEnableExternalDataSources()) {
-                InitS3Provider(queryType);
-                InitGenericProvider();
-                InitYdbExternalProvider();
-                InitSolomonProvider();
-
-                if (FederatedQuerySetup->YtGateway) {
-                    InitYtProvider(finalizers);
+                if (available(S3ProviderName)) {
+                    RegisterExternalProvider(S3ProviderName, "S3", [this, queryType] { return CreateS3Provider(queryType); });
+                }
+                if (available(GenericProviderName) && FederatedQuerySetup->ConnectorClient) {
+                    RegisterExternalProvider(GenericProviderName, "Generic", [this] { return CreateGenericProvider(); });
+                }
+                if (available(YdbExternalProviderName)) {
+                    RegisterExternalProvider(YdbExternalProviderName, "YdbExternal", [this] { return CreateYdbExternalProvider(); });
+                }
+                if (available(SolomonProviderName)) {
+                    RegisterExternalProvider(SolomonProviderName, "So", [this] { return CreateSolomonProvider(); });
+                }
+                if (available(YtProviderName) && FederatedQuerySetup->YtGateway) {
+                    RegisterExternalProvider(YtProviderName, "Yt", [this, finalizers] { return CreateYtProvider(*finalizers); }, true);
                 }
             }
+            const bool topicsEnabled = AppData()->FeatureFlags.GetEnableTopicsSqlIoOperations();
             if (FederatedQuerySetup->PqGatewayFactory
-                && (AppData()->FeatureFlags.GetEnableExternalDataSources() || AppData()->FeatureFlags.GetEnableTopicsSqlIoOperations())) {
-                InitPqProvider(finalizers);
+                && (AppData()->FeatureFlags.GetEnableExternalDataSources() || topicsEnabled)
+                && (available(PqProviderName) || topicsEnabled)) {
+                RegisterExternalProvider(PqProviderName, "Pq", [this, finalizers] { return CreatePqProvider(*finalizers); });
             }
-
-            if (!finalizers.empty()) {
-                DataProvidersFinalizer = [finalizers = std::move(finalizers)](const NYql::IGraphTransformer::TStatus&) {
-                    TVector<TFuture<void>> futures;
-                    for (const auto& f : finalizers) {
-                        futures.push_back(f());
-                    }
-                    return WaitAll(futures);
-                };
-            }
+            DataProvidersFinalizer = [finalizers](const NYql::IGraphTransformer::TStatus&) {
+                TVector<TFuture<void>> futures;
+                for (const auto& finalize : *finalizers) {
+                    futures.push_back(finalize());
+                }
+                finalizers->clear();
+                return WaitAll(futures);
+            };
             TypesCtx->StreamLookupJoin = Config->GetEnableDqSourceStreamLookupJoin();
         }
 
-        if (!Config->FeatureFlags.GetDisablePgCompatibility()) {
-            InitPgProvider();
-        }
-
-        TypesCtx->UdfResolver = CreateSimpleUdfResolver(FuncRegistry);
         TypesCtx->TimeProvider = TAppData::TimeProvider;
         TypesCtx->RandomProvider = TAppData::RandomProvider;
-        TypesCtx->Modules = ModuleResolver;
-        TypesCtx->UserDataStorage = MakeIntrusive<TUserDataStorage>(nullptr, TUserDataTable(), nullptr, nullptr);
-        TypesCtx->JsonQueryReturnsJsonDocument = true;
         TypesCtx->ArrowResolver = MakeSimpleArrowResolver(*FuncRegistry);
 
         // Result provider
@@ -2490,6 +2572,22 @@ private:
         TypesCtx->MatchRecognize = QueryServiceConfig.GetEnableMatchRecognize();
 
         YQL_ENSURE(TypesCtx->Initialize(*ExprCtx));
+        if (!SessionCtx->Config().GetEnableCompilerOptimizations()) {
+            GetYqlTransformer(false);
+            GetYqlTransformer(true);
+            GetDataQueryAstTransformer();
+        }
+    }
+
+    IGraphTransformer& GetYqlTransformer(bool newRbo = false) {
+        auto& transformer = newRbo ? YqlTransformerNewRBO : YqlTransformer;
+        if (transformer) {
+            return *transformer;
+        }
+        auto* trace = SessionCtx->Query().CompileTrace.Get();
+        TCompileTraceScope pipelinesTrace(trace, TCompileTraceLevels::Step,
+            newRbo ? "Create new RBO frontend pipeline" : "Create legacy frontend pipeline");
+        const auto queryType = SessionCtx->Query().Type;
 
         // Compilation spans of the pipeline phases. The logical phases run in a loop
         // that restarts until the query stops changing: a phase span covers the loop,
@@ -2511,32 +2609,42 @@ private:
             return CreateCompileTraceEnd(getTrace, name, &passes);
         };
 
-        YqlTransformer = TTransformationPipeline(TypesCtx, CreateKqpTypeAnnCallableFactory(*TypesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
-            .AddServiceTransformers()
-            .Add(TLogExprTransformer::Sync("YqlTransformer", NYql::NLog::EComponent::ProviderKqp,
-                NYql::NLog::ELevel::TRACE), "LogYqlTransform")
-            .Add(beginTrace("Prepare logical query"), "TraceBeginPrepareLogicalQuery")
-            .Add(beginPass("Annotate IO"), "TraceBeginIOAnnotation")
-            .AddPreTypeAnnotation()
-            .Add(TSecretValueExprTransformer::Sync(SessionCtx->QueryPtr()), "SecretValueExpr")
-            .AddExpressionEvaluation(*FuncRegistry)
-            .Add(new TFailExpressionEvaluation(queryType), "FailExpressionEvaluation")
-            .AddIOAnnotation(false)
-            .Add(endPass("Annotate IO"), "TraceEndIOAnnotation")
-            .Add(beginPass("Annotate types"), "TraceBeginTypeAnnotation")
-            .AddTypeAnnotation()
-            .Add(TCollectParametersTransformer::Sync(SessionCtx->QueryPtr()), "CollectParameters")
-            .AddPostTypeAnnotation()
-            .Add(endPass("Annotate types"), "TraceEndTypeAnnotation")
-            .Add(beginPass("Apply provider optimizations"), "TraceBeginProviderOptimization")
-            .AddOptimization(true, false)
-            .Add(GetDqIntegrationPeepholeTransformer(true, TypesCtx), "DqIntegrationPeephole")
-            .Add(endPass("Apply provider optimizations"), "TraceEndProviderOptimization")
-            .Add(TLogExprTransformer::Sync("Optimized expr"), "LogExpr")
-            .Add(beginTrace("Prepare physical query"), "TraceBeginPreparePhysicalQuery")
-            .AddRun(&NullProgressWriter)
-            .Add(endTrace("Prepare physical query"), "TraceEndPreparePhysicalQuery")
-            .Build();
+        const auto providerPeephole = [this] {
+            TCompileTraceScope trace(SessionCtx->Query().CompileTrace.Get(), TCompileTraceLevels::Step,
+                "Create provider peephole pipeline");
+            return GetDqIntegrationPeepholeTransformer(true, TypesCtx);
+        };
+
+        if (!newRbo) {
+            YqlTransformer = TTransformationPipeline(TypesCtx, CreateKqpTypeAnnCallableFactory(*TypesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
+                .AddServiceTransformers()
+                .Add(TLogExprTransformer::Sync("YqlTransformer", NYql::NLog::EComponent::ProviderKqp,
+                    NYql::NLog::ELevel::TRACE), "LogYqlTransform")
+                .Add(beginTrace("Prepare logical query"), "TraceBeginPrepareLogicalQuery")
+                .Add(beginPass("Annotate IO"), "TraceBeginIOAnnotation")
+                .AddPreTypeAnnotation()
+                .Add(TSecretValueExprTransformer::Sync(SessionCtx->QueryPtr()), "SecretValueExpr")
+                .AddExpressionEvaluation(*FuncRegistry)
+                .Add(new TFailExpressionEvaluation(queryType), "FailExpressionEvaluation")
+                .AddIOAnnotation(false)
+                .Add(endPass("Annotate IO"), "TraceEndIOAnnotation")
+                .Add(beginPass("Annotate types"), "TraceBeginTypeAnnotation")
+                .AddTypeAnnotation()
+                .Add(TCollectParametersTransformer::Sync(SessionCtx->QueryPtr()), "CollectParameters")
+                .AddPostTypeAnnotation()
+                .Add(endPass("Annotate types"), "TraceEndTypeAnnotation")
+                .Add(beginPass("Apply provider optimizations"), "TraceBeginProviderOptimization")
+                .AddOptimization(true, false)
+                .Add(SessionCtx->Config().GetEnableCompilerOptimizations() ? CreateLazyTransformer(providerPeephole) : providerPeephole(), "DqIntegrationPeephole")
+                .Add(endPass("Apply provider optimizations"), "TraceEndProviderOptimization")
+                .Add(TLogExprTransformer::Sync("Optimized expr"), "LogExpr")
+                .Add(beginTrace("Prepare physical query"), "TraceBeginPreparePhysicalQuery")
+                .AddRun(&NullProgressWriter)
+                .Add(endTrace("Prepare physical query"), "TraceEndPreparePhysicalQuery")
+                .Build();
+
+            return *YqlTransformer;
+        }
 
         auto typesCtx = TypesCtx;
         EYqlIssueCode issueCode = TIssuesIds::CORE_OPTIMIZATION;
@@ -2595,6 +2703,7 @@ private:
             .AddIOAnnotation(false)
             .Add(endPass("Annotate IO"), "TraceEndIOAnnotation")
             .Add(beginPass("Annotate types"), "TraceBeginTypeAnnotation")
+            .Add(CreateFunctorTransformer(&PreserveExplicitWithoutProjections), "PreserveExplicitWithoutProjections")
             .AddTypeAnnotation()
             .Add(TCollectParametersTransformer::Sync(SessionCtx->QueryPtr()), "CollectParameters")
             .AddPostTypeAnnotation()
@@ -2602,7 +2711,7 @@ private:
             .Add(beginPass("Apply provider optimizations"), "TraceBeginProviderOptimization")
             //.AddOptimization(true, false, TIssuesIds::CORE_OPTIMIZATION)
             .Add(RBOOptimizationTransformer.Release(), "RBOOptimizationTransformer")
-            .Add(GetDqIntegrationPeepholeTransformer(true, TypesCtx), "DqIntegrationPeephole")
+            .Add(SessionCtx->Config().GetEnableCompilerOptimizations() ? CreateLazyTransformer(providerPeephole) : providerPeephole(), "DqIntegrationPeephole")
             .Add(endPass("Apply provider optimizations"), "TraceEndProviderOptimization")
             .Add(TLogExprTransformer::Sync("Optimized expr"), "LogExpr")
             .Add(beginTrace("Prepare physical query"), "TraceBeginPreparePhysicalQuery")
@@ -2610,6 +2719,15 @@ private:
             .Add(endTrace("Prepare physical query"), "TraceEndPreparePhysicalQuery")
             .Build();
 
+        return *YqlTransformerNewRBO;
+    }
+
+    IGraphTransformer& GetDataQueryAstTransformer() {
+        if (DataQueryAstTransformer) {
+            return *DataQueryAstTransformer;
+        }
+        TCompileTraceScope trace(SessionCtx->Query().CompileTrace.Get(), TCompileTraceLevels::Step,
+            "Create data query AST pipeline");
         DataQueryAstTransformer = TTransformationPipeline(TypesCtx, CreateKqpTypeAnnCallableFactory(*TypesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
             .AddServiceTransformers()
             .AddIntentDeterminationTransformer()
@@ -2618,6 +2736,7 @@ private:
             .Add(new TPrepareDataQueryAstTransformer(Cluster, ExecuteCtx, SessionCtx->QueryPtr(), KqpRunner),
                 "PrepareDataQueryAst")
             .Build();
+        return *DataQueryAstTransformer;
     }
 
     void SetupSession(EKikimrQueryType queryType, TCompileTrace::TPtr trace = {}) {
@@ -2626,6 +2745,9 @@ private:
             TransformCtx->FrontendKeepInCache.Clear();
             TransformCtx->FrontendCommandTag.Clear();
         }
+        YqlTransformer.Destroy();
+        YqlTransformerNewRBO.Destroy();
+        DataQueryAstTransformer.Destroy();
         NativeFrontendTransformer.Destroy();
         NativeMetadataTransformer.Destroy();
         NativePrepareTransformer.Destroy();
@@ -2658,10 +2780,6 @@ private:
         std::get<0>(TypesCtx->CachedRandom).reset();
         std::get<1>(TypesCtx->CachedRandom).reset();
         std::get<2>(TypesCtx->CachedRandom).reset();
-    }
-
-    IGraphTransformer& GetYqlTransformer(bool newRbo = false) {
-        return newRbo ? *YqlTransformerNewRBO : *YqlTransformer;
     }
 
     bool BuildNativeQuery(TExprContext& ctx) {
@@ -2989,6 +3107,8 @@ private:
                 // Literal provider settings apply to the whole compilation.
                 // The legacy configuration pass replays them in source order,
                 // including any configuration emitted by SQL translation.
+                // Frontends report different positions. Loaded metadata still needs its table arguments.
+                SessionCtx->Tables().ResetBindingPosition();
                 input = LegacyCompile(ctx);
                 if (!input) { return {nullptr, false}; }
                 return {&GetYqlTransformer(SessionCtx->Config().GetEnableNewRBO()), false};
@@ -3000,9 +3120,10 @@ private:
     void SetupYqlTransformer(EKikimrQueryType queryType, TCompileTrace::TPtr trace = {}) {
         SetupSession(queryType, std::move(trace));
 
-        YqlTransformer->Rewind();
-        YqlTransformerNewRBO->Rewind();
-
+        if (!SessionCtx->Config().GetEnableCompilerOptimizations()) {
+            YqlTransformer->Rewind();
+            YqlTransformerNewRBO->Rewind();
+        }
         ResultProviderConfig->FillSettings = FillSettings;
         ResultProviderConfig->CommittedResults.clear();
     }
@@ -3011,8 +3132,9 @@ private:
         TCompileTrace::TPtr trace = {}) {
         SetupSession(queryType, std::move(trace));
 
-        DataQueryAstTransformer->Rewind();
-
+        if (!SessionCtx->Config().GetEnableCompilerOptimizations()) {
+            DataQueryAstTransformer->Rewind();
+        }
         ExecuteCtx->Reset(settings);
     }
 
@@ -3067,6 +3189,7 @@ private:
     NActors::TActorSystem* ActorSystem = nullptr;
     NKikimrConfig::TQueryServiceConfig QueryServiceConfig;
     bool UsePessimisticLocks = false;
+    TOptimizerInput OptimizerInput;
 };
 
 } // anonymous namespace
@@ -3089,10 +3212,11 @@ TIntrusivePtr<IKqpHost> CreateKqpHost(TIntrusivePtr<IKqpGateway> gateway, const 
     std::optional<TKqpFederatedQuerySetup> federatedQuerySetup, const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, const TGUCSettings::TPtr& gUCSettings,
     const NKikimrConfig::TQueryServiceConfig& queryServiceConfig, const TMaybe<TString>& applicationName, const NKikimr::NMiniKQL::IFunctionRegistry* funcRegistry, bool keepConfigChanges,
     bool isInternalCall, TKqpTempTablesState::TConstPtr tempTablesState, NActors::TActorSystem* actorSystem, NYql::TExprContext* ctx, const TIntrusivePtr<TUserRequestContext>& userRequestContext,
-    bool usePessimisticLocks)
+    bool usePessimisticLocks, TOptimizerInput optimizerInput)
 {
     return MakeIntrusive<TKqpHost>(gateway, cluster, database, gUCSettings, applicationName, config, moduleResolver, federatedQuerySetup, userToken, funcRegistry,
-                                   keepConfigChanges, isInternalCall, std::move(tempTablesState), actorSystem, ctx, queryServiceConfig, userRequestContext, usePessimisticLocks);
+                                   keepConfigChanges, isInternalCall, std::move(tempTablesState), actorSystem, ctx, queryServiceConfig, userRequestContext, usePessimisticLocks,
+                                   std::move(optimizerInput));
 }
 
 } // namespace NKikimr::NKqp

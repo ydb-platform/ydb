@@ -157,7 +157,7 @@ public:
             // Empty collections are valid, so the first calculation does not wait for them to be filled.
             if (InitialCalculation) {
                 InitialCalculation = false;
-                Schedule(StorageStatsUpdatePeriod, new TEvCalculateStorageStatsRequest());
+                Schedule(StorageStatsUpdatePeriod, NActors::NewEvent<TEvCalculateStorageStatsRequest>());
             }
             RunStorageStatsCalculator();
         }
@@ -280,7 +280,7 @@ public:
         // so RunStorageStatsCalculator() requests a rerun right after it. The request is a flag: however many
         // ticks and updates arrive meanwhile, there is at most one calculation running and one pending.
         RunStorageStatsCalculator();
-        Schedule(StorageStatsUpdatePeriod, new TEvCalculateStorageStatsRequest());
+        Schedule(StorageStatsUpdatePeriod, NActors::NewEvent<TEvCalculateStorageStatsRequest>());
     }
 
     void RunStorageStatsCalculator() {
@@ -552,9 +552,11 @@ void CopyInfo(NKikimrSysView::TStoragePoolInfo* info, const TBlobStorageControll
     }
 
     // StorageStats groups pools by the effective disk filter, including a dedicated pool's ownership constraint.
-    TSet<TBlobStorageController::TStoragePoolInfo::TPDiskFilter> dedicatedFilters;
+    using TPool = TBlobStorageController::TStoragePoolInfo;
+    TPool::TPlacementFilters filters = poolInfo.GetPlacementFilters();
     if (poolInfo.BackupPileName) {
-        for (auto filter : poolInfo.PDiskFilters) {
+        TPool::TPDiskFilters dedicatedFilters;
+        for (TPool::TPDiskFilter filter : filters.Configured) {
             NActorsInterconnect::TNodeLocation location;
             if (filter.RequiredLocation) {
                 filter.RequiredLocation->Serialize(&location, false);
@@ -563,13 +565,10 @@ void CopyInfo(NKikimrSysView::TStoragePoolInfo* info, const TBlobStorageControll
             filter.SetLocation(TNodeLocation(location).GetSerializedLocation());
             dedicatedFilters.insert(std::move(filter));
         }
+        filters.Configured.swap(dedicatedFilters);
     }
-    const auto& filters = poolInfo.BackupPileName ? dedicatedFilters : poolInfo.PDiskFilters;
-    info->SetPDiskFilter(TBlobStorageController::TStoragePoolInfo::TPDiskFilter::ToString(filters));
-
-    TStringStream pdiskFilterData;
-    Save(&pdiskFilterData, filters);
-    info->SetPDiskFilterData(pdiskFilterData.Str());
+    info->SetPDiskFilter(filters.ToString());
+    info->SetPDiskFilterData(filters.Serialize());
     info->SetDefaultGroupSizeInUnits(poolInfo.DefaultGroupSizeInUnits);
 }
 
@@ -629,7 +628,7 @@ void TBlobStorageController::UpdateSystemViews() {
 
     if (!SysViewChangedPDisks.empty() || !SysViewChangedVSlots.empty() || !SysViewChangedGroups.empty() ||
             !SysViewChangedStoragePools.empty() || SysViewChangedSettings) {
-        auto update = MakeHolder<TEvControllerUpdateSystemViews>();
+        auto update = NActors::MakeEventUnique<TEvControllerUpdateSystemViews>();
         update->HostRecords = HostRecords;
         update->GroupReserveMin = GroupReserveMin;
         update->GroupReservePart = GroupReservePart;
@@ -739,7 +738,8 @@ void TBlobStorageController::UpdateSystemViews() {
                     TGroupDiskInfo disk{nullptr, nullptr, 0, 0};
                     if (const auto it = StaticVSlots.find(vslotId); it != StaticVSlots.end()) {
                         disk.VDiskMetrics = it->second.VDiskMetrics ? &*it->second.VDiskMetrics : &zero;
-                        if (disk.VDiskMetrics->HasStatusFlags()) {
+                        if (disk.VDiskMetrics->HasStatusFlags() &&
+                                (info->IsInNormalState() || info->IsFailRealmIncluded(it->second.VDiskId.FailRealm))) {
                             statusFlags.Merge(disk.VDiskMetrics->GetStatusFlags());
                         }
                     }
@@ -852,10 +852,10 @@ void TBlobStorageController::UpdateSystemViews() {
         SysViewChangedStoragePools.clear();
         SysViewChangedSettings = false;
 
-        Send(SystemViewsCollectorId, update.Release());
+        Send(SystemViewsCollectorId, update.release());
     }
 
-    Schedule(UpdateSystemViewsPeriod, new TEvPrivate::TEvUpdateSystemViews);
+    Schedule(UpdateSystemViewsPeriod, NActors::NewEvent<TEvPrivate::TEvUpdateSystemViews>());
 }
 
 } // NKikimr::NBsController

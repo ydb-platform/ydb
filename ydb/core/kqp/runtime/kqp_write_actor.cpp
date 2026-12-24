@@ -1013,7 +1013,6 @@ public:
             Counters->WriteActorRemoteShardWrites->Inc();
         }
 
-        YDB_LOG_ENSURE(!TxId || !ev->Get()->Record.HasTxId() || ev->Get()->Record.GetTxId() == *TxId);
         if (!(Mode == EMode::COMMIT && ev->Get()->Record.GetTxId() == *TxId) // not commit response
                 && IsSupersededWriteResult(ev->Cookie, metadata)
                 && IsIgnorableSupersededStatus(ev->Get()->GetStatus())) {
@@ -1024,6 +1023,8 @@ public:
                 {"cookie", ev->Cookie});
             return;
         }
+        // A superseded WRITE can report its old transaction id after PREPARE starts.
+        YDB_LOG_ENSURE(!TxId || !ev->Get()->Record.HasTxId() || ev->Get()->Record.GetTxId() == *TxId);
 
         const bool handleOverload = ev->Get()->GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_DISK_GROUP_OUT_OF_SPACE
                     || ev->Get()->GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED;
@@ -1109,7 +1110,7 @@ public:
             } else if (AttachWriteSeqNum && Mode == EMode::WRITE) {
                 // TODO: Mode == EMode::WRITE can miss some cases in case of not Read Committed txs.
                 // Retries are bounded in RetryShard before the write re-resolves and then fails.
-                RetryShard(ev->Get()->Record.GetOrigin());
+                RetryShard(ev->Get()->Record.GetOrigin(), metadata);
             } else {
                 UpdateStats(ev->Get()->Record.GetTxStats());
                 TxManager->SetError(ev->Get()->Record.GetOrigin());
@@ -1137,8 +1138,10 @@ public:
                 getIssues());
             return;
         }
-        case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED: {
-            YDB_LOG_ERROR("Received EvWriteResult with database disk space quota exceeded status.",
+        case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED:
+        case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED: {
+            const auto statusInfo = NEvWrite::NErrorCodes::TOperator::GetStatusInfo(ev->Get()->GetStatus()).DetachResult();
+            YDB_LOG_ERROR("Received EvWriteResult with a database space error.",
                 {"logPrefix", this->LogPrefix},
                 {"tablePath", TablePath},
                 {"shardID", ev->Get()->Record.GetOrigin()},
@@ -1148,8 +1151,8 @@ public:
             TxManager->SetError(ev->Get()->Record.GetOrigin());
             RuntimeError(
                 NYql::NDqProto::StatusIds::UNAVAILABLE,
-                NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
-                TStringBuilder() << "Disk space exhausted. Table `"
+                statusInfo.GetIssueCode(),
+                TStringBuilder() << statusInfo.GetIssueGeneralText() << ". Table `"
                     << TablePath << "`.",
                 getIssues());
             return;
@@ -1171,29 +1174,25 @@ public:
                         << TablePath << "`.",
                     getIssues());
             } else {
-                RetryShard(ev->Get()->Record.GetOrigin());
+                RetryShard(ev->Get()->Record.GetOrigin(), metadata);
             }
             return;
         }
         case NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED: {
+            const auto& record = ev->Get()->Record;
             YDB_LOG_WARN("Received EvWriteResult with overloaded status.",
                 {"logPrefix", this->LogPrefix},
                 {"tablePath", TablePath},
-                {"shardID", ev->Get()->Record.GetOrigin()},
+                {"shardID", record.GetOrigin()},
                 {"sink", this->SelfId()},
                 {"issues", getIssues().ToOneLineString()});
-            if (!InconsistentTx) {
-                UpdateStats(ev->Get()->Record.GetTxStats());
-                TxManager->SetError(ev->Get()->Record.GetOrigin());
-                RuntimeError(
-                    NYql::NDqProto::StatusIds::OVERLOADED,
-                    NYql::TIssuesIds::KIKIMR_OVERLOADED,
-                    TStringBuilder() << "Kikimr cluster or one of its subsystems is overloaded."
-                        << " Tablet " << ev->Get()->Record.GetOrigin() << " is overloaded. Table `"
-                        << TablePath << "`.",
-                    getIssues());
+            if (AttachWriteSeqNum && Mode == EMode::WRITE) {
+                // Without a subscription, a sequenced write can safely retry the same batch.
+                RetryShard(record.GetOrigin(), metadata, &record);
+            } else if (InconsistentTx) {
+                RetryShard(record.GetOrigin(), metadata);
             } else {
-                RetryShard(ev->Get()->Record.GetOrigin());
+                ReportWriteOverload(record);
             }
             return;
         }
@@ -1494,7 +1493,7 @@ public:
                     TStringBuilder() << "Write attempt limit reached for shard " << shardId);
                 return false;
             }
-            RetryShard(shardId);
+            RetryShard(shardId, metadata);
             return false;
         }
 
@@ -1636,7 +1635,22 @@ public:
         return true;
     }
 
-    void RetryShard(const ui64 shardId) {
+    void ReportWriteOverload(const NKikimrDataEvents::TEvWriteResult& record) {
+        YDB_LOG_ENSURE(record.GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED);
+        NYql::TIssues issues;
+        NYql::IssuesFromMessage(record.GetIssues(), issues);
+        UpdateStats(record.GetTxStats());
+        TxManager->SetError(record.GetOrigin());
+        RuntimeError(
+            NYql::NDqProto::StatusIds::OVERLOADED,
+            NYql::TIssuesIds::KIKIMR_OVERLOADED,
+            TStringBuilder() << "Kikimr cluster or one of its subsystems is overloaded."
+                << " Tablet " << record.GetOrigin() << " is overloaded. Table `" << TablePath << "`.",
+            issues);
+    }
+
+    void RetryShard(ui64 shardId, const std::optional<IShardedWriteController::TMessageMetadata>& metadata,
+            const NKikimrDataEvents::TEvWriteResult* overloadResult = nullptr) {
         if (Mode != EMode::WRITE) {
             // At current time retries are only supported for WRITE mode.
             RuntimeError(
@@ -1649,7 +1663,6 @@ public:
         }
 
         YDB_LOG_ENSURE(InconsistentTx || AttachWriteSeqNum);
-        const auto metadata = ShardedWriteController->GetMessageMetadata(shardId);
         if (!metadata) {
             YDB_LOG_INFO("Shard retry skipped because there is no write in flight.",
                 {"logPrefix", this->LogPrefix},
@@ -1663,7 +1676,7 @@ public:
         if (metadata->SendAttempts >= MessageSettings.MaxWriteAttempts) {
             // The resend budget for this shard is exhausted. Re-resolve to pick up the new shard
             // map after a split/merge; do it at most MaxRetryResolvesPerShard consecutive times per
-            // shard, otherwise fail with UNAVAILABLE instead of looping or stalling forever.
+            // shard, then report a terminal failure.
             YDB_LOG_WARN("Shard write retry limit exceeded; re-resolving the table.",
                 {"logPrefix", this->LogPrefix},
                 {"shardID", shardId},
@@ -1677,14 +1690,20 @@ public:
                     {"shardID", shardId},
                     {"resolves", resolveCount},
                     {"tablePath", TablePath});
+                if (overloadResult) {
+                    // This attempt was rejected. Preserve the shard's issue and the
+                    // overload status that controls client backoff.
+                    ReportWriteOverload(*overloadResult);
+                    return;
+                }
                 TxManager->SetError(shardId);
                 RuntimeError(
                     NYql::NDqProto::StatusIds::UNAVAILABLE,
                     NYql::TIssuesIds::KIKIMR_TEMPORARILY_UNAVAILABLE,
                     TStringBuilder()
                         << "Failed to deliver write to shard " << shardId
-                        << " after " << MessageSettings.MaxWriteAttempts * MessageSettings.MaxRetryResolvesPerShard
-                        << " attempts. Table `" << TablePath << "`.");
+                        << " after " << resolveCount << " retry resolves and " << metadata->SendAttempts
+                        << " attempts in the last round. Table `" << TablePath << "`.");
                 return;
             }
             ++resolveCount;
@@ -1753,7 +1772,8 @@ public:
         }
 
         if (InconsistentTx) {
-            RetryShard(ev->Get()->TabletId);
+            const auto shardId = ev->Get()->TabletId;
+            RetryShard(shardId, ShardedWriteController->GetMessageMetadata(shardId));
             return;
         }
 
@@ -1765,7 +1785,13 @@ public:
         // tablet generation restores the writer chain and answers once.
         if (AttachWriteSeqNum && Mode == EMode::WRITE) {
             // TODO: Mode == EMode::WRITE can miss some cases in case of not Read Committed txs
-            RetryShard(ev->Get()->TabletId);
+            const auto shardId = ev->Get()->TabletId;
+            const auto metadata = ShardedWriteController->GetMessageMetadata(shardId);
+            // Retry only already-sent messages so a late delivery problem from an earlier
+            // attempt cannot trigger the first send of the next batch.
+            if (metadata && metadata->SendAttempts > 0) {
+                RetryShard(shardId, metadata);
+            }
             return;
         }
 
@@ -1773,8 +1799,8 @@ public:
 
         if ((state == IKqpTransactionManager::PREPARED
                     || state == IKqpTransactionManager::EXECUTING)
-                && TxManager->ShouldReattach(ev->Get()->TabletId, TlsActivationContext->Now())) {
-            // Disconnected while waiting for other shards to prepare
+                && TxId
+                && TxManager->ShouldReattach(ev->Get()->TabletId, TlsActivationContext->Now(), ev->Get()->NotDelivered)) {
             YDB_LOG_NOTICE("Shard delivery problem detected; scheduling reattach to shard.",
                 {"logPrefix", this->LogPrefix},
                 {"tabletId", ev->Get()->TabletId},
@@ -1858,7 +1884,7 @@ public:
         const ui64 tabletId = ev->Get()->TabletId;
 
         YDB_LOG_ENSURE(TxManager->HasShard(tabletId));
-        auto& state = TxManager->GetReattachState(tabletId);
+        const auto& state = TxManager->GetReattachState(tabletId);
 
         YDB_LOG_DEBUG("Reattach to shard",
             {"logPrefix", this->LogPrefix},
@@ -1867,7 +1893,7 @@ public:
         YQL_ENSURE(TxId);
         Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(
             new TEvDataShard::TEvProposeTransactionAttach(tabletId, *TxId),
-            tabletId, /* subscribe */ true), 0, ++state.Cookie, NWilson::TTraceId(ParentTraceId));
+            tabletId, /* subscribe */ true), 0, state.Cookie, NWilson::TTraceId(ParentTraceId));
     }
 
     // Callers may flush only after accepting the resolve. A retry defers
@@ -3244,7 +3270,7 @@ public:
         , Callbacks(args.Callback)
         , Counters(counters)
         , Alloc(args.Alloc)
-        , TxId(std::get<ui64>(args.TxId))
+        , EnableStreamingQueriesCounters(AppData()->FeatureFlags.GetEnableStreamingQueriesCounters())
         , TableId(
             Settings.GetTable().GetOwnerId(),
             Settings.GetTable().GetTableId(),
@@ -3253,6 +3279,19 @@ public:
         , UserCtx(userCtx)
     {
         EgressStats.Level = args.StatsLevel;
+
+        if (EnableStreamingQueriesCounters) {
+            SinkCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+            if (const auto it = args.TaskParams.find("query_path"); it != args.TaskParams.end() && !it->second.empty()) {
+                QueryPath = it->second;
+                SinkCounters = Counters->GetKqpCounters()
+                    ->GetSubgroup("subsystem", "DqSinkTracker")
+                    ->GetSubgroup("sink", "TableSink");
+            }
+            const auto queryCounters = QueryPath.empty() ? SinkCounters : SinkCounters->GetSubgroup("path", QueryPath);
+            InFlyCheckpoints = queryCounters->GetCounter("InFlyCheckpoints");
+            EgressDataRate = queryCounters->GetCounter("EgressDataRate", true);
+        }
 
         TVector<NKikimrKqp::TKqpColumnMetadataProto> columnsMetadata(
             Settings.GetColumns().begin(),
@@ -3348,6 +3387,9 @@ public:
 
 private:
     virtual ~TKqpDirectWriteActor() {
+        if (EnableStreamingQueriesCounters) {
+            SinkCounters->RemoveSubgroup("path", QueryPath);
+        }
     }
 
     void CommitState(const NYql::NDqProto::TCheckpoint& checkpoint) final {
@@ -3447,6 +3489,9 @@ private:
                     WriteTableActor->Write(WriteToken, std::move(data));
                 } else if (std::holds_alternative<NYql::NDqProto::TCheckpoint>(variant)) {
                     CheckpointInProgress = std::get<NYql::NDqProto::TCheckpoint>(std::move(variant));
+                    if (EnableStreamingQueriesCounters) {
+                        InFlyCheckpoints->Inc();
+                    }
                     WriteTableActor->FlushBuffers();
                     if (WriteTableActor->IsEmpty()) {
                         DoCheckpoint();
@@ -3537,6 +3582,12 @@ private:
     }
 
     void PassAway() override {
+        if (CheckpointInProgress) {
+            if (EnableStreamingQueriesCounters) {
+                InFlyCheckpoints->Dec();
+            }
+            CheckpointInProgress = std::nullopt;
+        }
         if (WriteTableActor) {
             WriteTableActor->Terminate();
         }
@@ -3564,6 +3615,9 @@ private:
 
     void OnMessageAcknowledged(TKqpTableWriteActor&, ui64,
             const IShardedWriteController::TMessageAcknowledgedResult& result) override {
+        if (EnableStreamingQueriesCounters) {
+            EgressDataRate->Add(result.DataSize);
+        }
         EgressStats.Bytes += result.DataSize;
         EgressStats.Chunks++;
         EgressStats.Splits++;
@@ -3591,6 +3645,9 @@ private:
         YQL_ENSURE(CheckpointInProgress);
         Callbacks->OnAsyncOutputStateSaved({}, OutputIndex, *CheckpointInProgress);
         CheckpointInProgress = std::nullopt;
+        if (EnableStreamingQueriesCounters) {
+            InFlyCheckpoints->Dec();
+        }
     }
 
     TString LogPrefix;
@@ -3603,7 +3660,11 @@ private:
     std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> Alloc;
     IDataBatcherPtr Batcher;
 
-    const ui64 TxId;
+    const bool EnableStreamingQueriesCounters;
+    NMonitoring::TDynamicCounterPtr SinkCounters;
+    TString QueryPath;
+    NMonitoring::TDynamicCounters::TCounterPtr InFlyCheckpoints;
+    NMonitoring::TDynamicCounters::TCounterPtr EgressDataRate;
     const TTableId TableId;
     TKqpTableWriteActor* WriteTableActor = nullptr;
     TActorId WriteTableActorId;
@@ -3993,13 +4054,16 @@ public:
     TKqpTableWriteActor* EnsureWriteActor(const TWriteSettings& settings, TWriteInfo& writeInfo,
             const TTableId& tableId, const TString& tablePath,
             const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> keyColumns) {
+        // A stream write creates index writers from the same sink settings as the user table.
+        const bool collectAffectedRows = settings.TransactionSettings.CollectAffectedRows
+            && tableId.PathId == settings.TableId.PathId && !settings.IsIndexImplTable;
         auto& actors = writeInfo.Actors;
         if (actors.contains(tableId.PathId)) {
             auto* actor = actors.at(tableId.PathId).WriteActor;
             if (!CheckSchemaVersion(actor, tableId, tablePath)) {
                 return nullptr;
             }
-            actor->SetCollectAffectedRows(settings.TransactionSettings.CollectAffectedRows);
+            actor->SetCollectAffectedRows(collectAffectedRows);
             actor->SetParentTraceId(BufferWriteActorStateSpan.GetTraceId());
             actor->SetCurrentQuerySpanId(settings.QuerySpanId);
             WritersSinceLastFlush.insert(actor);
@@ -4024,7 +4088,7 @@ public:
                 ? settings.TransactionSettings.MvccSnapshot
                 : std::nullopt),
             settings.TransactionSettings.LockMode,
-            settings.TransactionSettings.CollectAffectedRows,
+            collectAffectedRows,
             TxManager,
             payloadLimit,
             SessionActorId,
@@ -4606,6 +4670,8 @@ public:
 
         auto& writeInfo = WriteInfos[settings.TableId.PathId];
 
+        // The main table writer is always registered before its index writers.
+        YDB_LOG_ENSURE(writeInfo.Actors.empty() || writeInfo.Actors.contains(settings.TableId.PathId));
         if (!EnsureWriteActor(settings, writeInfo, settings.TableId, settings.TablePath, settings.KeyColumns)) {
             return std::nullopt;
         }
@@ -5701,7 +5767,7 @@ public:
         const ui64 tabletId = ev->Get()->TabletId;
 
         YDB_LOG_ENSURE(TxManager->HasShard(tabletId));
-        auto& state = TxManager->GetReattachState(tabletId);
+        const auto& state = TxManager->GetReattachState(tabletId);
 
         YDB_LOG_DEBUG("Reattach to shard",
             {"logPrefix", this->LogPrefix},
@@ -5710,7 +5776,7 @@ public:
         YQL_ENSURE(TxId);
         Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(
             new TEvDataShard::TEvProposeTransactionAttach(tabletId, *TxId),
-            tabletId, /* subscribe */ true), 0, ++state.Cookie, BufferWriteActorStateSpan.GetTraceId());
+            tabletId, /* subscribe */ true), 0, state.Cookie, BufferWriteActorStateSpan.GetTraceId());
     }
 
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
@@ -5726,20 +5792,28 @@ public:
             {});
     }
 
+    bool TryReattach(const TEvPipeCache::TEvDeliveryProblem& problem) {
+        const auto tabletId = problem.TabletId;
+        if (!TxId || IsImmediateCommit
+                || !TxManager->ShouldReattach(tabletId, TlsActivationContext->Now(), problem.NotDelivered)) {
+            return false;
+        }
+        const auto delay = TxManager->GetReattachState(tabletId).ReattachInfo.Delay;
+        YDB_LOG_NOTICE("Shard delivery problem detected; scheduling reattach to shard.",
+            {"logPrefix", this->LogPrefix},
+            {"tabletId", tabletId},
+            {"reattachDelay", delay});
+
+        Schedule(delay, new TEvPrivate::TEvReattachToShard(tabletId));
+        return true;
+    }
+
     void HandlePrepare(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
         YDB_LOG_WARN("TEvDeliveryProblem was received",
             {"logPrefix", this->LogPrefix},
             {"tablet", ev->Get()->TabletId});
 
-        const auto state = TxManager->GetState(ev->Get()->TabletId);
-        if (state == IKqpTransactionManager::PREPARED && TxManager->ShouldReattach(ev->Get()->TabletId, TlsActivationContext->Now())) {
-            const auto& reattachState = TxManager->GetReattachState(ev->Get()->TabletId);
-            YDB_LOG_NOTICE("Shard delivery problem detected; scheduling reattach to shard.",
-                {"logPrefix", this->LogPrefix},
-                {"tabletId", ev->Get()->TabletId},
-                {"reattachDelay", reattachState.ReattachInfo.Delay});
-
-            Schedule(reattachState.ReattachInfo.Delay, new TEvPrivate::TEvReattachToShard(ev->Get()->TabletId));
+        if (TxManager->GetState(ev->Get()->TabletId) == IKqpTransactionManager::PREPARED && TryReattach(*ev->Get())) {
             return;
         }
 
@@ -5786,14 +5860,10 @@ public:
         }
 
         const auto state = TxManager->GetState(ev->Get()->TabletId);
-        if (state == IKqpTransactionManager::EXECUTING && TxManager->ShouldReattach(ev->Get()->TabletId, TlsActivationContext->Now())) {
-            const auto& reattachState = TxManager->GetReattachState(ev->Get()->TabletId);
-            YDB_LOG_NOTICE("Shard delivery problem detected; scheduling reattach to shard.",
-                {"logPrefix", this->LogPrefix},
-                {"tabletId", ev->Get()->TabletId},
-                {"reattachDelay", reattachState.ReattachInfo.Delay});
-
-            Schedule(reattachState.ReattachInfo.Delay, new TEvPrivate::TEvReattachToShard(ev->Get()->TabletId));
+        if (state == IKqpTransactionManager::FINISHED || state == IKqpTransactionManager::ERROR) {
+            return;
+        }
+        if (state == IKqpTransactionManager::EXECUTING && TryReattach(*ev->Get())) {
             return;
         }
 
@@ -6060,8 +6130,10 @@ public:
                 getIssues());
             return;
         }
-        case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED: {
-            YDB_LOG_ERROR("Received external EvWriteResult with database disk space quota exceeded status.",
+        case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED:
+        case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED: {
+            const auto statusInfo = NEvWrite::NErrorCodes::TOperator::GetStatusInfo(ev->Get()->GetStatus()).DetachResult();
+            YDB_LOG_ERROR("Received external EvWriteResult with a database space error.",
                 {"logPrefix", this->LogPrefix},
                 {"shardID", ev->Get()->Record.GetOrigin()},
                 {"sink", this->SelfId()},
@@ -6069,8 +6141,8 @@ public:
             TxManager->SetError(ev->Get()->Record.GetOrigin());
             ReplyError(
                 NYql::NDqProto::StatusIds::UNAVAILABLE,
-                NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
-                TStringBuilder() << "Disk space exhausted. " << GetPathes(ev->Get()->Record.GetOrigin()) << ".",
+                statusInfo.GetIssueCode(),
+                TStringBuilder() << statusInfo.GetIssueGeneralText() << ". " << GetPathes(ev->Get()->Record.GetOrigin()) << ".",
                 getIssues());
             return;
         }

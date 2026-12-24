@@ -1,0 +1,8 @@
+<tmp_path>/program.sql:<main>: Error: Execution
+
+    <tmp_path>/program.sql:<main>:2:1: Error: Execution of node: Result
+    	SELECT DigestAggregate::AggregateFinalize(DigestAggregate::AggregateAddValue(
+	^
+        <tmp_path>/program.sql:<main>:2:60: Error: ydb/library/table_digest/aggregate.cpp:106: Invalid Digest hash byte length
+        	SELECT DigestAggregate::AggregateFinalize(DigestAggregate::AggregateAddValue(
+	                                                           ^

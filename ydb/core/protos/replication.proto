@@ -27,6 +27,12 @@ message TReplicationDefaults {
         optional bool EnableSsl = 5 [default = true];
     }
 
+    // What one schema-sync object's failure fails; read at decision time.
+    enum ESchemaSyncErrorPolicy {
+        SCHEMA_SYNC_ERROR_POLICY_FAIL_OBJECT = 0; // only that object, rounds go on
+        SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION = 1; // the whole replication or round
+    }
+
     optional int32 RetentionPeriodSeconds = 1 [default = 86400]; // Bootstrap retention, 1d
     optional TSchemeOperationLimits SchemeOperationLimits = 2;
     optional TIamServiceControl IamServiceControl = 3;
@@ -49,6 +55,9 @@ message TReplicationDefaults {
     optional uint32 SchemaSyncWalkIntervalSeconds = 12 [default = 600];
     // Completed checksum comparisons retained per target. Zero disables pruning.
     optional uint32 ChecksumHistoryLimit = 13 [default = 10];
+    // Schema sync: a source version change starts a walk at most this often; other triggers are not limited.
+    optional uint32 SchemaSyncMinVersionWalkIntervalSeconds = 14 [default = 60];
+    optional ESchemaSyncErrorPolicy SchemaSyncErrorPolicy = 15 [default = SCHEMA_SYNC_ERROR_POLICY_FAIL_OBJECT];
 }
 
 message TStaticCredentials {
@@ -193,8 +202,13 @@ message TReplicationConfig {
         // Topics under the roots follow too. Set with Enabled when EnableTopicReplication is on.
         optional bool FollowTopics = 2;
     }
-    // 14 and 15 are claimed by the seeded-bootstrap and link plans.
+    // 15 is claimed by the link plan.
     optional TSchemaSync SchemaSync = 16;
+
+    // Replication creates and owns this source consumer (in the source topic
+    // or a table's CDC stream). If omitted, use the target's default name.
+    // Immutable after CREATE.
+    optional string ConsumerName = 14;
 
     reserved 6; // InitialSync
 }
@@ -203,6 +217,7 @@ message TReplicationState {
     message TStandBy {
         optional uint32 LagMilliSeconds = 1;
         optional float InitialScanProgress = 2; // pencentage
+        repeated Ydb.Issue.IssueMessage Issues = 3; // warnings: running, but degraded
     }
 
     message TPaused {
@@ -364,12 +379,25 @@ message TSchemaSyncState {
         OBJECT_STATE_DROPPING = 4;
     }
 
+    enum EObjectKind {
+        OBJECT_KIND_UNSPECIFIED = 0;
+        OBJECT_KIND_TABLE = 1;
+        OBJECT_KIND_TOPIC = 2;
+    }
+
     message TObject {
         optional string SrcPath = 1;
         optional string DstPath = 2;
         optional EObjectState State = 3;
         optional uint64 TargetId = 4;
         optional string Issue = 5;
+        optional EObjectKind Kind = 6;
+    }
+
+    message TNotReplicatedObject {
+        optional string SrcPath = 1;
+        optional string Reason = 2;
+        optional bool Topic = 3; // the controller's local db only
     }
 
     optional bool Enabled = 1;
@@ -379,10 +407,10 @@ message TSchemaSyncState {
     optional uint64 Version = 5;
     optional string RoundIssue = 6;
     optional uint32 ObjectCount = 7;
-    // Objects that are not active, with their reasons.
+    // Objects (catalog rows) that are not active, and active ones kept at DONE, with their issues.
     repeated TObject Objects = 8;
-    // Paths seen in scope and not replicated: other kinds, nested databases, indexes of kinds not followed.
-    repeated string NotReplicated = 9;
+    // Objects in scope that are not replicated, identified by source path, with reasons: other kinds, nested databases, indexes of kinds not followed.
+    repeated TNotReplicatedObject NotReplicatedObjects = 10;
 }
 
 message TControllerIdentity {
@@ -406,6 +434,8 @@ message TEvHandshake {
 message TEvStatus {
     repeated TWorkerIdentity Workers = 1;
     optional bool SupportsSourceOffsets = 2 [default = false];
+    // Older writers take a ROW index-build heartbeat for a row and abort.
+    optional bool SupportsRowIndexHeartbeats = 3 [default = false];
 }
 
 message TEvSourceOffsetReport {

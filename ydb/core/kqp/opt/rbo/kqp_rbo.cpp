@@ -12,12 +12,28 @@ namespace NKqp {
 
 namespace {
 
+void ResolveMaterializedCtes(NJson::TJsonValue& plan, const THashMap<TString, TString>& names) {
+    for (const auto key : {"Subplan Name", "CTE Name"}) {
+        if (plan.Has(key)) {
+            auto& name = plan[key].GetStringSafe();
+            if (const auto* binding = names.FindPtr(name)) {
+                name = *binding;
+            }
+        }
+    }
+    if (plan.Has("Plans")) {
+        for (auto& child : plan["Plans"].GetArraySafe()) {
+            ResolveMaterializedCtes(child, names);
+        }
+    }
+}
+
 bool HasProperty(ui32 props, ui32 property) {
     return (props & property) == property;
 }
 
-std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrusivePtr<TOpRoot>>& roots) {
-    TExplainContext explain;
+std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrusivePtr<TOpRoot>>& roots, bool enableCompilerOptimizations) {
+    TExplainContext explain(enableCompilerOptimizations);
     ui64 counter = 0;
     ui32 operatorIdx = 0;
     THashMap<IOperator*, ui32> operatorIds;
@@ -30,7 +46,9 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
     }
 
     if (roots.size()==1) {
-        return std::make_pair(executionJsons[0], explainJsons[0]);
+        return std::make_pair(
+            enableCompilerOptimizations ? std::move(executionJsons[0]) : executionJsons[0],
+            enableCompilerOptimizations ? std::move(explainJsons[0]) : explainJsons[0]);
     } else {
         NJson::TJsonValue execResult;
         execResult["PlanNodeId"] = counter++;
@@ -39,9 +57,9 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
 
         auto execList = NJson::TJsonValue(NJson::EJsonValueType::JSON_ARRAY);
         for (auto & execJson : executionJsons) {
-            execList.AppendValue(execJson);
+            execList.AppendValue(enableCompilerOptimizations ? std::move(execJson) : execJson);
         }
-        execResult["Plans"] = execList;
+        execResult["Plans"] = enableCompilerOptimizations ? std::move(execList) : execList;
 
         NJson::TJsonValue explainResult;
         explainResult["PlanNodeId"] = counter++;
@@ -50,11 +68,13 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
 
         auto explainList = NJson::TJsonValue(NJson::EJsonValueType::JSON_ARRAY);
         for (auto & explainJson : explainJsons) {
-            explainList.AppendValue(explainJson);
+            explainList.AppendValue(enableCompilerOptimizations ? std::move(explainJson) : explainJson);
         }
-        explainResult["Plans"] = explainList;
+        explainResult["Plans"] = enableCompilerOptimizations ? std::move(explainList) : explainList;
 
-        return std::make_pair(execResult, explainResult);
+        return std::make_pair(
+            enableCompilerOptimizations ? std::move(execResult) : execResult,
+            enableCompilerOptimizations ? std::move(explainResult) : explainResult);
     }
 }
 } // namespace
@@ -301,12 +321,26 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& r
 
     {
         TCompileTraceScope traceScope(trace, TCompileTraceLevels::Step, "Build plan JSON");
-        auto [execJson, explainJson] = BuildPlans(roots);
-        rboCtx.ExecutionJson = execJson;
-        rboCtx.ExplainJson = explainJson;
+        const bool enableCompilerOptimizations = rboCtx.KqpCtx.Config->GetEnableCompilerOptimizations();
+        auto [execJson, explainJson] = BuildPlans(roots, enableCompilerOptimizations);
+        rboCtx.ExecutionJson = enableCompilerOptimizations ? std::move(execJson) : execJson;
+        rboCtx.ExplainJson = enableCompilerOptimizations ? std::move(explainJson) : explainJson;
     }
 
-    return ConvertToPhysical(roots, rboCtx);
+    // Render expressions before physical lowering changes them. Only the transaction result
+    // names of materialized CTEs depend on the physical query.
+    auto query = ConvertToPhysical(roots, rboCtx);
+    THashMap<TString, TString> names;
+    for (const auto& root : roots) {
+        for (const auto& [id, cte] : root->PlanProps.MaterializedCtes) {
+            names.emplace(cte.PlanName, cte.BindingName);
+            names.emplace("CTE " + cte.PlanName, "CTE " + cte.BindingName);
+        }
+    }
+    if (!names.empty()) {
+        ResolveMaterializedCtes(*rboCtx.ExecutionJson, names);
+    }
+    return query;
 }
 } // namespace NKqp
 } // namespace NKikimr

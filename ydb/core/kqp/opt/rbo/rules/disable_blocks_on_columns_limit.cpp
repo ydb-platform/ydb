@@ -5,41 +5,30 @@
 
 namespace NKikimr::NKqp {
 
-namespace {
-
-bool IsSuitableToDisableOlapBlocks(IOperator* input, TTypeAnnotationContext& typesCtx, ui32 columnsLimit) {
-    if (columnsLimit == 0 || input->GetKind() != EOperator::Limit || typesCtx.BlockEngineMode == NYql::EBlockEngineMode::Disable) {
-        return false;
-    }
-    return true;
-}
-
-} // anonymous namespace
-
 bool TDisableBlocksOnColumnsLimitRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
     return input->Kind == EOperator::Limit || input->Kind == EOperator::Window;
 }
 
-TIntrusivePtr<IOperator> TDisableBlocksOnColumnsLimitRule::SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input, TRBOContext& rboCtx, TPlanProps& props) {
+bool TDisableBlocksOnColumnsLimitRule::MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) {
     Y_UNUSED(props);
-    auto& typesCtx = rboCtx.TypeCtx;
-    if (input->GetKind() == EOperator::Window) {
-        if (rboCtx.KqpCtx.Config->GetWindowFunctionsV2()) {
-            typesCtx.BlockEngineMode = NYql::EBlockEngineMode::Disable;
+    if (!QuickMatch(input) || ctx.TypeCtx.BlockEngineMode == NYql::EBlockEngineMode::Disable) {
+        return false;
+    }
+
+    const auto& config = *ctx.KqpCtx.Config;
+    if (input->Kind == EOperator::Window) {
+        if (!config.GetWindowFunctionsV2()) {
+            return false;
         }
-        return input;
+    } else {
+        const auto limit = config.GetDisableOlapBlocksOnColumnsLimit();
+        if (!limit || input->GetOutputIUs().Size() < limit) {
+            return false;
+        }
     }
 
-    const ui32 columnsLimit = rboCtx.KqpCtx.Config->GetDisableOlapBlocksOnColumnsLimit();
-
-    if (!IsSuitableToDisableOlapBlocks(input.get(), typesCtx, columnsLimit)) {
-        return input;
-    }
-
-    if (input->GetOutputIUs().Size() >= static_cast<size_t>(columnsLimit)) {
-        typesCtx.BlockEngineMode = NYql::EBlockEngineMode::Disable;
-    }
-    return input;
+    ctx.TypeCtx.BlockEngineMode = NYql::EBlockEngineMode::Disable;
+    return true;
 }
 
 } // namespace NKikimr::NKqp

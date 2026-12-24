@@ -1,6 +1,7 @@
 #include "blob_depot_tablet.h"
 #include "data.h"
 
+#include <ydb/core/base/tablet_move_data.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BLOB_DEPOT
@@ -467,20 +468,10 @@ namespace NKikimr::NBlobDepot {
     }
 
     bool TBlobDepot::ValidateMoveDataGroups(const THashSet<ui32>& moveDataGroups, const TActorId& sender) const {
-        ui32 channelId = 0;
-        for (const auto& channel : Info()->Channels) {
-            if (moveDataGroups.contains(channel.LatestEntry()->GroupID)) {
-                TString errorReason = TStringBuilder()
-                    << "Group " << channel.LatestEntry()->GroupID
-                    << " is in latest history entry in channel " << channelId
-                    << " for tablet " << TabletID();
-                Send(sender, new TEvTablet::TEvMoveDataResponse(
-                    TabletID(),
-                    NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch,
-                    errorReason));
-                return false;
-            }
-            ++channelId;
+        if (auto error = NKikimr::ValidateMoveDataGroups(*Info(), moveDataGroups)) {
+            Send(sender, new TEvTablet::TEvMoveDataResponse(
+                TabletID(), NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch, *error));
+            return false;
         }
         return true;
     }
@@ -578,7 +569,7 @@ namespace NKikimr::NBlobDepot {
         switch (GetTrashStatus()) {
             case TMoveDataState::ETrashStatus::Finished:
                 MoveData.Phase = TMoveDataState::EPhase::Vacuum;
-                Executor()->StartMoveDataVacuumFromOwner();
+                Executor()->StartMoveDataVacuumFromOwner(MoveData.Groups);
                 break;
 
             case TMoveDataState::ETrashStatus::WaitingForGC:

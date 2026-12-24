@@ -74,9 +74,16 @@ namespace NKikimr::NBsController {
 
         void CheckS3RouteChange(const TS3Backend& previous, const TS3Backend& next, const TString& name, bool confirmed) {
             const auto& bucket = next.GetSettings().GetBucket();
-            if (!confirmed && !bucket.empty() && previous.GetSettings().GetBucket() == bucket &&
-                    NBlobDepot::MakeS3BasePath(previous.GetSettings(), name) == NBlobDepot::MakeS3BasePath(next.GetSettings(), name) &&
-                    !MessageDifferencer::Equals(NBlobDepot::GetS3Route(previous), NBlobDepot::GetS3Route(next))) {
+            if (bucket.empty() || previous.GetSettings().GetBucket().empty()) {
+                return;
+            }
+            if (previous.GetSettings().GetBucket() != bucket ||
+                    NBlobDepot::MakeS3BasePath(previous.GetSettings(), name) != NBlobDepot::MakeS3BasePath(next.GetSettings(), name)) {
+                throw TExError() << "Cannot change the S3 bucket or key prefix. To correct an unused destination, "
+                    "clear S3 settings and retry after BlobDepot verifies it is empty. "
+                    "Restore the original settings if S3 data, writes or cleanup remain";
+            }
+            if (!confirmed && !MessageDifferencer::Equals(NBlobDepot::GetS3Route(previous), NBlobDepot::GetS3Route(next))) {
                 throw TExError() << "Changing the configured S3 route requires ConfirmS3RouteChange to confirm that "
                     "the new route accesses the same objects, including in-flight writes";
             }
@@ -93,8 +100,15 @@ namespace NKikimr::NBsController {
                 }
             }
             if (next.GetSettings().GetBucket().empty()) {
+                if (config.HasS3BackendSettings()) {
+                    auto& route = *config.MutableDetachedS3Route();
+                    route = NBlobDepot::GetS3Route(previous);
+                    route.MutableSettings()->SetBucket(previous.GetSettings().GetBucket());
+                    route.MutableSettings()->SetObjectKeyPattern(previous.GetSettings().GetObjectKeyPattern());
+                }
                 config.ClearS3BackendSettings();
             } else {
+                config.ClearDetachedS3Route();
                 config.MutableS3BackendSettings()->CopyFrom(next);
             }
         }
@@ -303,6 +317,9 @@ namespace NKikimr::NBsController {
             NKikimrBlobDepot::TBlobDepotConfig config;
             config.SetVirtualGroupId(groupId);
             config.SetIsDecommittingGroup(true);
+            if (AppData()->FeatureFlags.GetEnableGroupRecommission()) {
+                config.SetRequireDecommitIdentity(true);
+            }
 
             auto *profiles = config.MutableChannelProfiles();
             profiles->CopyFrom(cmd.GetChannelProfiles());
@@ -435,7 +452,8 @@ namespace NKikimr::NBsController {
             replacement = &patched;
         }
         if (replacement) {
-            CheckS3RouteChange(previous, *replacement, config.GetName(), confirmRouteChange);
+            CheckS3RouteChange(config.HasS3BackendSettings() ? previous : config.GetDetachedS3Route(),
+                *replacement, config.GetName(), confirmRouteChange);
             SetS3BackendSettings(config, *replacement);
         }
 
@@ -509,66 +527,83 @@ namespace NKikimr::NBsController {
                 throw TExError() << "group is not dynamic one" << TErrorParams::GroupId(groupId);
             }
 
+            if (cmd.GetCancel() && group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::NONE) {
+                throw TExError() << "group already physical" << TErrorParams::GroupId(groupId);
+            }
             if (!group->VirtualGroupState) {
                 continue; // recommissioning is not required -- group has no virtual part in it
             }
 
-            if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING) {
-                continue; // recommissioning is already underway
+            using D = NKikimrBlobStorage::TGroupDecommitStatus;
+            using V = NKikimrBlobStorage::EVirtualGroupState;
+            if (group->DecommitStatus == D::NONE && group->VirtualGroupState == V::DELETING) {
+                continue;
             }
 
-            if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::NONE &&
-                    group->VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::DELETING) {
-                continue; // tablet is already being deleted
-            }
-
-            if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::PENDING &&
-                    (group->VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::NEW ||
-                     group->VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::CREATE_FAILED)) {
-                // the new tablet is in the process of creation, just cancel it
-                group->DecommitStatus = NKikimrBlobStorage::TGroupDecommitStatus::NONE;
-                group->VirtualGroupState = NKikimrBlobStorage::EVirtualGroupState::DELETING;
-            } else {
-                Y_DEBUG_ABORT_UNLESS(group->VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::WORKING);
-                if (group->VirtualGroupState != NKikimrBlobStorage::EVirtualGroupState::WORKING) {
-                    throw TExError() << "virtual group is not in WORKING state" << TErrorParams::GroupId(groupId);
+            if (group->DecommitStatus == D::PENDING &&
+                    (group->VirtualGroupState == V::NEW || group->VirtualGroupState == V::CREATE_FAILED)) {
+                if (cmd.GetCancel()) {
+                    throw TExError() << "group is being decommitted" << TErrorParams::GroupId(groupId);
                 }
-                // bridged group keeps its VDisks in its piles, and the one decommitted completely would get VDisks
-                // allocated outside of any pile
-                if (group->BridgeGroupInfo || (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::DONE &&
-                        StoragePools.Get().at(group->StoragePoolId).BridgeMode)) {
+                // The new tablet has never served the group.
+                group->DecommitStatus = D::NONE;
+                group->VirtualGroupState = V::DELETING;
+            } else {
+                const auto& pool = StoragePools.Get().at(group->StoragePoolId);
+                if (group->BridgeGroupInfo || (!cmd.GetCancel() && pool.BridgeMode)) {
                     throw TExError() << "recommissioning of groups in bridge mode is not supported"
                         << TErrorParams::GroupId(groupId);
                 }
-
-                switch (group->DecommitStatus) {
-                    case NKikimrBlobStorage::TGroupDecommitStatus::IN_PROGRESS:
-                        Y_DEBUG_ABORT_UNLESS(!group->VDisksInGroup.empty());
-                        if (!group->VDisksInGroup) {
-                            throw TExError() << "group contains no VDisks despite IN_PROGRESS decommission state"
-                                << TErrorParams::GroupId(groupId);
-                        }
-                        break;
-
-                    case NKikimrBlobStorage::TGroupDecommitStatus::DONE:
-                        Y_DEBUG_ABORT_UNLESS(group->VDisksInGroup.empty());
-                        if (group->VDisksInGroup) {
-                            throw TExError() << "group contains VDisks despite DONE decommission state"
-                                << TErrorParams::GroupId(groupId);
-                        }
-                        // kindly ask futher logic to allocate a group here
-                        Fit.PoolsAndGroups.emplace(group->StoragePoolId, group->ID);
-                        Fit.GroupsToAllocate.insert(group->ID);
-                        break;
-
-                    default:
-                        Y_DEBUG_ABORT("group is not in IN_PROGRESS/DONE decommission state");
-                        throw TExError() << "group is not in IN_PROGRESS/DONE decommission state"
-                            << TErrorParams::GroupId(groupId);
+                if (group->VirtualGroupState != V::WORKING || !group->BlobDepotId ||
+                        (group->DecommitStatus != D::DONE && group->DecommitStatus != D::RECOMMISSIONING)) {
+                    throw TExError() << "group is not fully decommitted" << TErrorParams::GroupId(groupId);
                 }
 
-                // switch group to recommissioning state, start machinery accordingly
-                group->DecommitStatus = NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING;
+                NKikimrBlobDepot::TBlobDepotConfig config;
+                if (!group->BlobDepotConfig || !config.ParseFromString(*group->BlobDepotConfig) ||
+                        !config.GetIsDecommittingGroup() || config.GetTabletId() != *group->BlobDepotId ||
+                        config.GetVirtualGroupId() != groupId) {
+                    throw TExError() << "invalid BlobDepot binding" << TErrorParams::GroupId(groupId);
+                }
+                if (group->DecommitStatus == D::RECOMMISSIONING &&
+                        (!config.GetRecommissionGeneration() || config.GetCancelRecommission() ||
+                         config.GetPrepareRecommission() || !group->VDisksInGroup)) {
+                    throw TExError() << "unknown recommission origin" << TErrorParams::GroupId(groupId);
+                }
+
+                if (cmd.GetCancel()) {
+                    if (group->DecommitStatus == D::DONE && !config.GetPrepareRecommission()) {
+                        continue;
+                    }
+                    // Only the fresh restore destination can be discarded. The depot still owns every write.
+                    for (const TVSlotInfo *slot : group->VDisksInGroup) {
+                        DestroyVSlot(slot->VSlotId);
+                    }
+                    group->VDisksInGroup.clear();
+                    group->Topology = std::make_shared<TBlobStorageGroupInfo::TTopology>(group->Topology->GType, 0, 0, 0);
+                    group->DecommitStatus = D::DONE;
+                    group->CalculateGroupStatus();
+                    config.ClearPrepareRecommission();
+                    config.SetCancelRecommission(true);
+                } else {
+                    if (group->DecommitStatus == D::RECOMMISSIONING || config.GetPrepareRecommission()) {
+                        continue;
+                    }
+                    if (!AppData()->FeatureFlags.GetEnableGroupRecommission()) {
+                        throw TExError() << "group recommission is disabled";
+                    }
+                    if (group->NeedAlter.GetOrElse(false) || group->VDisksInGroup || group->DDisk) {
+                        throw TExError() << "group is not ready for recommission" << TErrorParams::GroupId(groupId);
+                    }
+                    if (group->ErasureSpecies != pool.ErasureSpecies) {
+                        throw TExError() << "group erasure differs from storage pool" << TErrorParams::GroupId(groupId);
+                    }
+                    config.ClearCancelRecommission();
+                    config.SetPrepareRecommission(true);
+                }
+                config.SetRecommissionGeneration(group->Generation + 1);
+                group->BlobDepotConfig = config.SerializeAsString();
+                group->ErrorReason.Clear();
             }
 
             // update state with the agents
@@ -591,6 +626,9 @@ namespace NKikimr::NBsController {
         const TGroupId GroupId;
         const bool Deleting = false;
         bool HiveDeleteAcknowledged = false;
+        std::optional<ui32> LocalLeasesFenced; // generation of the decommitted group fenced (see NBridge::MaxLocalLease)
+        ui32 PendingFences = 0;
+        bool FenceFailed = false;
 
     private:
         class TTxUpdateGroup : public TTransactionBase<TBlobStorageController> {
@@ -623,7 +661,30 @@ namespace NKikimr::NBsController {
                 State.emplace(*Self, Self->HostRecords, TActivationContext::Now(), TActivationContext::Monotonic());
                 TGroupInfo *group = State->Groups.FindForUpdate(GroupId);
                 Y_ABORT_UNLESS(group);
+                TConfigTxFlags flags = TConfigTxFlags::SuppressAll();
                 if (Callback(*group, *State)) {
+                    if (State->Fit.GroupsToAllocate.contains(GroupId)) {
+                        // This transaction adds only an empty destination. All its VDisks start unready.
+                        flags = {.SuppressDisintegratedGroupsChecking = true};
+                        try {
+                            NKikimrBlobStorage::TConfigRequest request;
+                            request.SetSettleOnlyOnOperationalDisks(true);
+                            NKikimrBlobStorage::TConfigResponse::TStatus status;
+                            Self->FitGroupsForUserConfig(*State, AppData()->DomainsInfo->GetDomain()->DomainUid,
+                                request, {}, status, true);
+                        } catch (const TExError& error) {
+                            Self->RollbackConfigUpdate(State);
+                            State.emplace(*Self, Self->HostRecords, TActivationContext::Now(), TActivationContext::Monotonic());
+                            group = State->Groups.FindForUpdate(GroupId);
+                            auto config = GetConfig(group);
+                            config.ClearPrepareRecommission();
+                            config.SetCancelRecommission(true);
+                            config.SetRecommissionGeneration(group->Generation + 1);
+                            group->BlobDepotConfig = config.SerializeAsString();
+                            group->ErrorReason = TString(error.what());
+                            State->GroupContentChanged.insert(GroupId);
+                        }
+                    }
                     group->CalculateGroupStatus();
                     group->CalculateLayoutStatus(Self, [&] {
                         const auto& pools = State->StoragePools.Get();
@@ -637,7 +698,7 @@ namespace NKikimr::NBsController {
                 } else {
                     State->DeleteExistingGroup(GroupId); // group is freed here
                 }
-                if (auto error = Self->ValidateAndCommitConfigUpdate(State, TConfigTxFlags::SuppressAll(), txc)) {
+                if (auto error = Self->ValidateAndCommitConfigUpdate(State, flags, txc)) {
                     YDB_LOG_ERROR("Failed to commit update",
                         {"marker", "BSCVG08"},
                         {"virtualGroupId", GroupId},
@@ -727,11 +788,21 @@ namespace NKikimr::NBsController {
 
             switch (*group->VirtualGroupState) {
                 case NKikimrBlobStorage::EVirtualGroupState::NEW:
+                    if (NeedsLocalLeaseFence(*group)) {
+                        return FenceLocalLeases(*group);
+                    }
                     HiveCreate(group);
                     break;
 
                 case NKikimrBlobStorage::EVirtualGroupState::WORKING:
                     if (group->NeedAlter.GetOrElse(false)) {
+                        if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING) {
+                            // A restart may find the depot already sealed. Only a new close needs every slot ready.
+                            if (!group->CanPublishRecommissionTarget() ||
+                                    (RecommissionSealToken && !group->IsRecommissionTargetReady())) {
+                                return; // resumed by VSlotReadyUpdate
+                            }
+                        }
                         return ConfigureBlobDepot();
                     }
                     [[fallthrough]];
@@ -741,11 +812,46 @@ namespace NKikimr::NBsController {
                     break;
 
                 case NKikimrBlobStorage::EVirtualGroupState::DELETING:
-                    HiveDelete(group);
+                    if (!HivePipeId) {
+                        HiveDelete(group);
+                    }
                     break;
 
                 default:
                     Y_ABORT();
+            }
+        }
+
+        // parts of the decommitted bridged group stop getting tablet blocks, so local lease confirmations by them are
+        // retired first, while the group still takes writes
+        bool NeedsLocalLeaseFence(const TGroupInfo& group) const {
+            return group.DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::PENDING && group.BridgeGroupInfo &&
+                Self->StorageConfig && Self->StorageConfig->GetClusterStateDetails().HasLocalGetBlock() &&
+                LocalLeasesFenced != group.Generation;
+        }
+
+        void FenceLocalLeases(const TGroupInfo& group) {
+            if (PendingFences) {
+                return;
+            }
+            FenceFailed = false;
+            PendingFences = Self->SendLocalLeaseFence(SelfId(), group, group.Generation);
+            if (!PendingFences) {
+                LocalLeasesFenced = group.Generation;
+                Bootstrap();
+            }
+        }
+
+        void Handle(TEvBlobStorage::TEvBlockResult::TPtr ev) {
+            Y_ABORT_UNLESS(PendingFences);
+            FenceFailed |= ev->Get()->Status != NKikimrProto::OK;
+            if (--PendingFences) {
+                return;
+            } else if (FenceFailed) {
+                Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvBootstrap>());
+            } else {
+                LocalLeasesFenced = static_cast<ui32>(ev->Cookie);
+                Bootstrap();
             }
         }
 
@@ -776,6 +882,7 @@ namespace NKikimr::NBsController {
         TActorId TenantHivePipeId;
         TActorId BlobDepotPipeId;
         ui64 ApplyConfigTxId = 0;
+        ui64 RecommissionSealToken = 0;
         TString ConfigBeingApplied;
         ui64 RootHiveId = 0;
         bool TenantHiveInvalidated = false;
@@ -832,7 +939,7 @@ namespace NKikimr::NBsController {
             item.Path = NKikimr::SplitPath(database);
             item.RedirectRequired = false;
             item.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
-            Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(req));
+            Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(req));
         }
 
         void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr ev) {
@@ -1073,7 +1180,7 @@ namespace NKikimr::NBsController {
                     config.SetTabletId(tabletId);
                 });
             } else if (group->IsBackupPileMember() && record.GetStatus() == NKikimrProto::NOTREADY) {
-                Schedule(TDuration::Seconds(1), new TEvents::TEvBootstrap);
+                Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvBootstrap>());
             } else {
                 CreateFailed(TStringBuilder() << "failed to create BlobDepot tablet"
                     << " Reason# " << NKikimrHive::EErrorReason_Name(record.GetErrorReason())
@@ -1102,20 +1209,48 @@ namespace NKikimr::NBsController {
                 {"marker", "BSCVG13"},
                 {"groupId", GroupId.GetRawId()},
                 {"msg", ev->Get()->Record});
-            if (Deleting) {
-                if (HiveDeleteAcknowledged) {
+            if (HiveDeleteAcknowledged) {
+                return;
+            }
+            const auto& record = ev->Get()->Record;
+            if (!Deleting && record.GetStatus() == NKikimrProto::OK) {
+                const auto config = GetConfig(GetGroup());
+                if (config.HasRecommissionGeneration()) {
+                    // Hive has accepted deletion. Wait for storage cleanup to release the owner key
+                    // before another decommit can use the same group ID.
+                    NTabletPipe::SendData(SelfId(), HivePipeId, new TEvHive::TEvGetTabletStorageInfo(config.GetTabletId()));
                     return;
                 }
-                NTabletPipe::CloseAndForgetClient(SelfId(), HivePipeId);
-                if (ev->Get()->Record.GetStatus() == NKikimrProto::INVALID_OWNER && ev->Get()->Record.HasForwardRequest()) {
-                    HiveDelete(ev->Get()->Record.GetForwardRequest().GetHiveTabletId(), Self->BlobDepotDeleteQueue.at(GroupId).BlobDepotId);
-                } else if (ev->Get()->Record.GetStatus() == NKikimrProto::OK) {
-                    OnHiveDeletionComplete();
-                } else {
-                    Schedule(TDuration::Minutes(1), new TEvents::TEvBootstrap);
+            }
+            NTabletPipe::CloseAndForgetClient(SelfId(), HivePipeId);
+            if (record.GetStatus() == NKikimrProto::INVALID_OWNER && record.HasForwardRequest()) {
+                TMaybe<ui64> tabletId;
+                if (Deleting) {
+                    tabletId = Self->BlobDepotDeleteQueue.at(GroupId).BlobDepotId;
+                } else if (const auto config = GetConfig(GetGroup()); config.HasTabletId()) {
+                    tabletId = config.GetTabletId();
                 }
+                HiveDelete(record.GetForwardRequest().GetHiveTabletId(), tabletId);
+            } else if (record.GetStatus() != NKikimrProto::OK) {
+                Schedule(TDuration::Minutes(1), NActors::NewEvent<TEvents::TEvBootstrap>());
+            } else if (Deleting) {
+                OnHiveDeletionComplete();
             } else {
                 DeleteBlobDepot();
+            }
+        }
+
+        void Handle(TEvHive::TEvGetTabletStorageInfoResult::TPtr ev) {
+            const auto& record = ev->Get()->Record;
+            if (!HivePipeId || Deleting || record.GetTabletID() != GetConfig(GetGroup()).GetTabletId()) {
+                return;
+            }
+            NTabletPipe::CloseAndForgetClient(SelfId(), HivePipeId);
+            // After a successful delete, Hive subscribes us to deletion or reports the tablet absent.
+            if (record.GetStatus() == NKikimrProto::ERROR) {
+                DeleteBlobDepot();
+            } else {
+                Schedule(TDuration::Minutes(1), NActors::NewEvent<TEvents::TEvBootstrap>());
             }
         }
 
@@ -1134,11 +1269,15 @@ namespace NKikimr::NBsController {
             BlobDepotPipeId = Register(NTabletPipe::CreateClient(SelfId(), tabletId,
                 NTabletPipe::TClientRetryPolicy::WithRetries()));
             auto ev = std::make_unique<TEvBlobDepot::TEvApplyConfig>();
-            if (ConfigBeingApplied != *group->BlobDepotConfig || !ApplyConfigTxId) {
-                ConfigBeingApplied = *group->BlobDepotConfig;
-                ++ApplyConfigTxId;
+            ConfigBeingApplied = *group->BlobDepotConfig;
+            ev->Record.SetTxId(++ApplyConfigTxId);
+            if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING) {
+                ev->Record.SetRecommissionSealToken(std::exchange(RecommissionSealToken, 0));
             }
-            ev->Record.SetTxId(ApplyConfigTxId);
+            if (config.HasDetachedS3Route()) {
+                config.ClearDetachedS3Route();
+                ev->Record.SetCheckS3Empty(true);
+            }
             *ev->Record.MutableConfig() = std::move(config);
             NTabletPipe::SendData(SelfId(), BlobDepotPipeId, ev.release());
         }
@@ -1155,6 +1294,7 @@ namespace NKikimr::NBsController {
                     group.VirtualGroupName = {};
                     group.VirtualGroupState = {};
                     group.HiveId = {};
+                    group.Database = {};
                     group.BlobDepotConfig = {};
                     group.BlobDepotId = {};
                     group.ErrorReason = {};
@@ -1175,19 +1315,66 @@ namespace NKikimr::NBsController {
         }
 
         void Handle(TEvBlobDepot::TEvApplyConfigResult::TPtr ev) {
-            if (!BlobDepotPipeId || ev->Get()->Record.GetTxId() != ApplyConfigTxId) {
+            const auto& record = ev->Get()->Record;
+            if (!BlobDepotPipeId || record.GetTxId() != ApplyConfigTxId) {
                 return;
             }
             NTabletPipe::CloseAndForgetClient(SelfId(), BlobDepotPipeId);
 
-            Self->Execute(std::make_unique<TTxUpdateGroup>(this, [applied = std::move(ConfigBeingApplied)](TGroupInfo& group, TConfigState& state) {
+            NKikimrBlobDepot::TBlobDepotConfig appliedConfig;
+            Y_ABORT_UNLESS(appliedConfig.ParseFromString(ConfigBeingApplied));
+            if (record.GetRecommissionSealToken() && appliedConfig.GetRecommissionGeneration() &&
+                    !appliedConfig.GetPrepareRecommission() && !appliedConfig.GetCancelRecommission() &&
+                    appliedConfig.GetTabletId() == record.GetTabletId() && GetGroup()->BlobDepotConfig == ConfigBeingApplied) {
+                RecommissionSealToken = record.GetRecommissionSealToken();
+                return Bootstrap();
+            }
+            if (appliedConfig.GetRecommissionGeneration() &&
+                    (appliedConfig.GetTabletId() != record.GetTabletId() ||
+                     (appliedConfig.GetPrepareRecommission() ? !record.HasRecommissionBytes() :
+                        record.GetRecommissionedGeneration() != appliedConfig.GetRecommissionGeneration()))) {
+                // An older depot can acknowledge the config without confirming the restore. Retry after an upgrade.
+                Schedule(TDuration::Minutes(1), NActors::NewEvent<TEvents::TEvBootstrap>());
+                return;
+            }
+
+            Self->Execute(std::make_unique<TTxUpdateGroup>(this, [applied = std::move(ConfigBeingApplied),
+                    bytes = record.GetRecommissionBytes(), s3Empty = record.GetS3Empty()](TGroupInfo& group, TConfigState& state) {
                 // A later reconfiguration can commit before the tablet acknowledges this one.
                 // Bootstrap will send the newer configuration while NeedAlter is still set.
                 if (*group.BlobDepotConfig != applied) {
                     return true;
                 }
-                group.VirtualGroupState = NKikimrBlobStorage::EVirtualGroupState::WORKING;
                 auto config = GetConfig(&group);
+                if (config.GetPrepareRecommission()) {
+                    Y_ABORT_UNLESS(group.DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::DONE &&
+                        group.BlobDepotId == config.GetTabletId());
+                    config.ClearPrepareRecommission();
+                    group.BlobDepotConfig = config.SerializeAsString();
+                    group.DecommitStatus = NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING;
+                    state.Fit.PoolsAndGroups.emplace(group.StoragePoolId, group.ID);
+                    state.Fit.GroupsToAllocate.emplace(group.ID, bytes);
+                    return true;
+                }
+                if (config.GetRecommissionGeneration() && !config.GetCancelRecommission()) {
+                    // The depot has sealed this exact destination. Publication and retirement share a commit.
+                    if (group.DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING &&
+                            group.VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::WORKING &&
+                            group.BlobDepotId == config.GetTabletId() && group.Generation == config.GetRecommissionGeneration() &&
+                            group.CanPublishRecommissionTarget()) {
+                        group.DecommitStatus = NKikimrBlobStorage::TGroupDecommitStatus::NONE;
+                        group.VirtualGroupState = NKikimrBlobStorage::EVirtualGroupState::DELETING;
+                        group.BlobDepotId.Clear(); // HiveDelete uses the tablet ID retained in BlobDepotConfig
+                        group.GroupMetrics.reset();
+                        group.NeedAlter = true;
+                    }
+                    return true;
+                }
+                group.VirtualGroupState = NKikimrBlobStorage::EVirtualGroupState::WORKING;
+                if (config.HasDetachedS3Route() && s3Empty) {
+                    config.ClearDetachedS3Route();
+                    group.BlobDepotConfig = config.SerializeAsString();
+                }
                 Y_ABORT_UNLESS(config.HasTabletId());
                 group.BlobDepotId = config.GetTabletId();
                 group.NeedAlter = false;
@@ -1248,7 +1435,11 @@ namespace NKikimr::NBsController {
                 hFunc(TEvHive::TEvInvalidateStoragePoolsReply, Handle);
                 hFunc(TEvHive::TEvReassignOnDecommitGroupReply, Handle);
                 hFunc(TEvHive::TEvDeleteTabletReply, Handle);
+                case TEvHive::EvGetTabletStorageInfoRegistered:
+                    break;
+                hFunc(TEvHive::TEvGetTabletStorageInfoResult, Handle);
                 hFunc(TEvBlobDepot::TEvApplyConfigResult, Handle);
+                hFunc(TEvBlobStorage::TEvBlockResult, Handle);
 
                 default:
                     Y_DEBUG_ABORT("unexpected event Type# %08" PRIx32, type);
@@ -1395,10 +1586,13 @@ namespace NKikimr::NBsController {
                     });
                 }
             } else if (overlay->second->NeedAlter && *overlay->second->NeedAlter) {
-                // we need to terminate currently running machine only if we are *initiating* blob depot deletion
-                const bool restartNeeded = base &&
+                // A restore reply can be pending until the entire copy is complete. Supersede it on cancel or refit.
+                const bool restartNeeded = base && ((
                     base->second->VirtualGroupState != NKikimrBlobStorage::EVirtualGroupState::DELETING &&
-                    overlay->second->VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::DELETING;
+                    overlay->second->VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::DELETING) ||
+                    ((base->second->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING ||
+                      base->second->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::DONE) &&
+                     base->second->BlobDepotConfig != overlay->second->BlobDepotConfig));
 
                 startSetupMachine(restartNeeded);
             }
@@ -1454,6 +1648,8 @@ namespace NKikimr::NBsController {
                 State.emplace(*Self, Self->HostRecords, TActivationContext::Now(), TActivationContext::Monotonic());
                 Action(*State);
                 if (auto error = Self->ValidateAndCommitConfigUpdate(State, TConfigTxFlags::SuppressAll(), txc)) {
+                    Status = NKikimrProto::ERROR;
+                    ErrorReason = *error;
                     YDB_LOG_INFO("Failed to commit update",
                         {"marker", "BSCVG09"},
                         {"error", *error});
@@ -1462,10 +1658,21 @@ namespace NKikimr::NBsController {
             }
 
             void Action(TConfigState& state) {
-                const ui32 groupId = Ev->Get()->Record.GetGroupId();
+                const auto& record = Ev->Get()->Record;
+                const ui32 groupId = record.GetGroupId();
                 TGroupInfo *group = state.Groups.FindForUpdate(TGroupId::FromValue(groupId));
+                const auto matchesDepot = [&] {
+                    if (record.HasBlobDepotId()) {
+                        return group->BlobDepotId == record.GetBlobDepotId();
+                    }
+                    NKikimrBlobDepot::TBlobDepotConfig config;
+                    return group->BlobDepotConfig && config.ParseFromString(*group->BlobDepotConfig) &&
+                        !config.GetRequireDecommitIdentity();
+                };
                 if (!group) {
                     std::tie(Status, ErrorReason) = std::make_tuple(NKikimrProto::ERROR, "group not found");
+                } else if (!matchesDepot()) {
+                    std::tie(Status, ErrorReason) = std::make_tuple(NKikimrProto::ERROR, "stale BlobDepot notification");
                 } else if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::DONE) {
                     Status = NKikimrProto::ALREADY;
                 } else if (group->DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::IN_PROGRESS) {

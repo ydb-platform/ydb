@@ -1,5 +1,7 @@
 #include "datashard_user_table.h"
 
+#include <ydb/core/protos/generated_column.pb.h>
+
 #include <ydb/core/base/path.h>
 
 #include <util/generic/algorithm.h>
@@ -75,7 +77,7 @@ TUserTable::TUserTable(const TUserTable& table, const NKikimrSchemeOp::TTableDes
 {
     Y_ENSURE(Name == descr.GetName(), "Name: " << Name << " descr.Name: " << descr.GetName());
     ParseProto(descr);
-    AlterSchema();
+    AlterSchema(&descr);
 }
 
 void TUserTable::SetPath(const TString &path)
@@ -118,8 +120,11 @@ bool TUserTable::FinishColumnBuilding() {
     bool changed = false;
     for (auto& column : *schema.MutableColumns()) {
         if (column.GetIsBuildInProgress()) {
-            Columns.at(column.GetId()).IsBuildInProgress = false;
+            auto& userColumn = Columns.at(column.GetId());
+            userColumn.IsBuildInProgress = false;
+            userColumn.BuildIndexId = 0;
             column.SetIsBuildInProgress(false);
+            column.ClearBuildIndexId();
             changed = true;
         }
     }
@@ -358,11 +363,22 @@ void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
         if (col.HasIsBuildInProgress()) {
             column.IsBuildInProgress = col.GetIsBuildInProgress();
         }
+        if (!column.IsBuildInProgress) {
+            column.BuildIndexId = 0;
+        } else if (col.HasBuildIndexId()) {
+            column.BuildIndexId = col.GetBuildIndexId();
+        }
         switch (col.GetDefaultValueCase()) {
+            case NKikimrSchemeOp::TColumnDescription::kDefaultFromExpression:
+                column.IsStoredGenerated = col.GetDefaultFromExpression().GetStored()
+                    && !col.GetDefaultFromExpression().GetWritable();
+                break;
             case NKikimrSchemeOp::TColumnDescription::kDefaultFromSequence:
+                column.IsStoredGenerated = false;
                 column.DefaultFromSequence = col.GetDefaultFromSequence();
                 break;
             case NKikimrSchemeOp::TColumnDescription::kEmptyDefault:
+                column.IsStoredGenerated = false;
                 column.DefaultFromSequence.clear();
                 break;
             default:
@@ -467,7 +483,7 @@ void TUserTable::CheckSpecialColumns() {
     }
 }
 
-void TUserTable::AlterSchema() {
+void TUserTable::AlterSchema(const NKikimrSchemeOp::TTableDescription* delta) {
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
 
@@ -505,7 +521,23 @@ void TUserTable::AlterSchema() {
         columnFamily->SetRoom(family.GetRoomId());
     }
 
-    schema.ClearColumns();
+    // Keep stored generated metadata for the upload fence across alters,
+    // tablet restarts and partition movement.
+    google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription> oldColumns;
+    oldColumns.Swap(schema.MutableColumns());
+    THashMap<ui32, const NKikimrSchemeOp::TDefaultExpressionColumnDescription*> expressions;
+    for (const auto& column : oldColumns) {
+        if (column.HasDefaultFromExpression()) {
+            expressions.emplace(column.GetId(), &column.GetDefaultFromExpression());
+        }
+    }
+    if (delta) {
+        for (const auto& column : delta->GetColumns()) {
+            if (column.HasDefaultFromExpression()) {
+                expressions[column.GetId()] = &column.GetDefaultFromExpression();
+            }
+        }
+    }
     for (const auto& col : Columns) {
         const TUserColumn& column = col.second;
 
@@ -520,7 +552,12 @@ void TUserTable::AlterSchema() {
         descr->SetFamily(column.Family);
         descr->SetNotNull(column.NotNull);
         descr->SetIsBuildInProgress(column.IsBuildInProgress);
-        if (column.DefaultFromSequence) {
+        if (column.BuildIndexId) {
+            descr->SetBuildIndexId(column.BuildIndexId);
+        }
+        if (column.IsStoredGenerated) {
+            *descr->MutableDefaultFromExpression() = *expressions.at(col.first);
+        } else if (column.DefaultFromSequence) {
             descr->SetDefaultFromSequence(column.DefaultFromSequence);
         }
     }

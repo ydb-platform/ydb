@@ -140,7 +140,7 @@ namespace NKikimr::NBsController {
                         for (bool value : settings.GetEnableDonorMode()) {
                             Self->DonorMode = value;
                             db.Table<T>().Key(true).Update<T::DonorModeEnable>(Self->DonorMode);
-                            auto ev = std::make_unique<TEvControllerUpdateSelfHealInfo>();
+                            auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
                             ev->DonorMode = Self->DonorMode;
                             Self->Send(Self->SelfHealId, ev.release());
                         }
@@ -181,7 +181,7 @@ namespace NKikimr::NBsController {
                         for (bool value : settings.GetEnableGroupLayoutSanitizer()) {
                             Self->GroupLayoutSanitizerEnabled = value;
                             db.Table<T>().Key(true).Update<T::GroupLayoutSanitizer>(Self->GroupLayoutSanitizerEnabled);
-                            auto ev = std::make_unique<TEvControllerUpdateSelfHealInfo>();
+                            auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
                             ev->GroupLayoutSanitizerEnabled = Self->GroupLayoutSanitizerEnabled;
                             Self->Send(Self->SelfHealId, ev.release());
                         }
@@ -189,21 +189,21 @@ namespace NKikimr::NBsController {
                             GroupLayoutPolicyChanged |= Self->AllowMultipleRealmsOccupation != value;
                             Self->AllowMultipleRealmsOccupation = value;
                             db.Table<T>().Key(true).Update<T::AllowMultipleRealmsOccupation>(Self->AllowMultipleRealmsOccupation);
-                            auto ev = std::make_unique<TEvControllerUpdateSelfHealInfo>();
+                            auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
                             ev->AllowMultipleRealmsOccupation = Self->AllowMultipleRealmsOccupation;
                             Self->Send(Self->SelfHealId, ev.release());
                         }
                         for (bool value : settings.GetUseSelfHealLocalPolicy()) {
                             Self->UseSelfHealLocalPolicy = value;
                             db.Table<T>().Key(true).Update<T::UseSelfHealLocalPolicy>(Self->UseSelfHealLocalPolicy);
-                            auto ev = std::make_unique<TEvControllerUpdateSelfHealInfo>();
+                            auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
                             ev->UseSelfHealLocalPolicy = Self->UseSelfHealLocalPolicy;
                             Self->Send(Self->SelfHealId, ev.release());
                         }
                         for (bool value : settings.GetTryToRelocateBrokenDisksLocallyFirst()) {
                             Self->TryToRelocateBrokenDisksLocallyFirst = value;
                             db.Table<T>().Key(true).Update<T::TryToRelocateBrokenDisksLocallyFirst>(Self->TryToRelocateBrokenDisksLocallyFirst);
-                            auto ev = std::make_unique<TEvControllerUpdateSelfHealInfo>();
+                            auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
                             ev->TryToRelocateBrokenDisksLocallyFirst = Self->TryToRelocateBrokenDisksLocallyFirst;
                             Self->Send(Self->SelfHealId, ev.release());
                         }
@@ -211,10 +211,12 @@ namespace NKikimr::NBsController {
                             Self->BridgeSyncTotalRate = value;
                             db.Table<T>().Key(true).Update<T::BridgeSyncTotalRate>(Self->BridgeSyncTotalRate);
                             Self->BridgeSyncNodeRatesDirty = true;
+                            Self->ScheduleSyncers();
                         }
                         for (ui32 value : settings.GetBridgeSyncMaxSyncers()) {
                             Self->BridgeSyncMaxSyncers = value;
                             db.Table<T>().Key(true).Update<T::BridgeSyncMaxSyncers>(Self->BridgeSyncMaxSyncers);
+                            Self->ScheduleSyncers();
                         }
                         return;
                     }
@@ -461,6 +463,7 @@ namespace NKikimr::NBsController {
                     HANDLE_COMMAND(DefineDataCenterStates)
                     HANDLE_COMMAND(DefineGroupState)
                     HANDLE_COMMAND(ChangeStoragePoolBridgeMode)
+                    HANDLE_COMMAND(UpdateStoragePoolPDiskFilters)
 
                     default: break;
                 }
@@ -488,7 +491,7 @@ namespace NKikimr::NBsController {
                 }
                 *Ev->Record.MutableResponse()->MutableAppliedDataCenterStates() = SerializeDataCenterStates(Self->DataCenterStates);
                 if (NotifyId == Self->GroupStateActorId) {
-                    Self->Send(NotifyId, new NGroupSyncer::TEvGroupState::TEvProposalResult, 0, Cookie);
+                    Self->Send(NotifyId, NActors::NewEvent<NGroupSyncer::TEvGroupState::TEvProposalResult>(), 0, Cookie);
                 } else {
                     TActivationContext::Send(new IEventHandle(NotifyId, Self->SelfId(), Ev.Release(), 0, Cookie));
                 }

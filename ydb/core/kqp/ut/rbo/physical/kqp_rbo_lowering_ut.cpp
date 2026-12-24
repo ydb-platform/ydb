@@ -924,6 +924,25 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
         }
     }
 
+    Y_UNIT_TEST(StageAssignmentRejectsUncastShuffleKeys) {
+        NTests::TIdTestContext f;
+        const auto a = f.Id("a"), b = f.Id("b");
+        auto left = f.Read({a}), right = f.Read({b});
+        auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, "Inner", TJoinIUs{{a, b}});
+        auto root = f.Root(join, {});
+        join->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+        f.SetType(*left);
+        auto& ctx = f.ExprCtx;
+        const auto* field = ctx.MakeType<TItemExprType>(ctx.GetIndexAsString(b), ctx.MakeType<TDataExprType>(EDataSlot::Int64));
+        right->Type = ctx.MakeType<TListExprType>(ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{field}));
+        left->Props.Metadata.emplace().ColumnsCount = 1;
+        right->Props.Metadata.emplace().ColumnsCount = 1;
+        join->ComputeMetadata(f.RboCtx, root->PlanProps);
+
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TAssignStagesStage().RunStage(*root, f.RboCtx),
+            yexception, "Shuffle join keys must have the same value type");
+    }
+
     Y_UNIT_TEST(StageAssignmentAndLivenessDistinguishReplicateEdgesToOneJoin) {
         NTests::TIdTestContext f;
         f.Config->SetEnableQueryServiceSpilling(true);
@@ -940,6 +959,10 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
         const auto rightKey = *right->GetRebindings().Find(b);
         auto root = f.Root(MakeIntrusive<TOpJoin>(std::move(left), std::move(right), f.Pos, "Inner",
             TPairedIUs{{leftKey, rightKey}}), {});
+        f.SetType(*leftPort, {leftKey});
+        f.SetType(*rightPort);
+        leftPort->Props.Metadata.emplace().ColumnsCount = leftPort->GetOutputIUs().Size();
+        rightPort->Props.Metadata.emplace().ColumnsCount = rightPort->GetOutputIUs().Size();
         root->GetInput()->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
         root->GetInput()->Props.UseBlockHashJoin = false;
         TAssignStagesStage().RunStage(*root, f.RboCtx);

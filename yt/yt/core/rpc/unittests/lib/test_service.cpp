@@ -14,6 +14,8 @@
 
 #include <yt/yt/core/tracing/trace_context.h>
 
+#include <yt/yt/library/profiling/testing.h>
+
 #include <library/cpp/yt/memory/blob.h>
 
 #include <random>
@@ -258,6 +260,34 @@ public:
         }
     }
 
+    void HandleRequest(
+        std::unique_ptr<NProto::TRequestHeader> header,
+        TSharedRefArray message,
+        NBus::IBusPtr replyBus,
+        NBus::IDirectPlacementTransferPtr requestAttachmentsTransfer) override
+    {
+        if (RequestTimeoutDisabled_.load()) {
+            header->clear_timeout();
+        }
+        TServiceBase::HandleRequest(
+            std::move(header),
+            std::move(message),
+            std::move(replyBus),
+            std::move(requestAttachmentsTransfer));
+    }
+
+    void DisableRequestTimeout() override
+    {
+        RequestTimeoutDisabled_.store(true);
+    }
+
+    i64 GetErrorCodeCount(TStringBuf method, TErrorCode code) override
+    {
+        auto* methodInfo = GetMethodInfoOrThrow(method);
+        const auto* counter = methodInfo->BasePerformanceCounters->ErrorCodeCounters.GetCounter(code);
+        return NProfiling::TTesting::ReadCounter(*counter);
+    }
+
     TFuture<void> GetSlowCallCanceled() const override
     {
         return SlowCallCanceled_.ToFuture();
@@ -483,6 +513,8 @@ public:
 private:
     const bool Secure_;
     const TTestCreateChannelCallback CreateChannel_;
+
+    std::atomic<bool> RequestTimeoutDisabled_ = false;
 
     TPromise<void> SlowCallCanceled_ = NewPromise<void>();
     TPromise<void> ServerStreamsAborted_ = NewPromise<void>();

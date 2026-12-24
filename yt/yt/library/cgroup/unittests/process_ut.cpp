@@ -22,7 +22,6 @@ TEST(TParseProcessCGroupsTest, V1Typical)
     EXPECT_EQ(result["pids"], "/user.slice/session-1.scope");
     EXPECT_EQ(result["blkio"], "/user.slice/session-1.scope");
 
-    // name=systemd should be skipped.
     EXPECT_EQ(result.find("name=systemd"), result.end());
     EXPECT_EQ(result.find("systemd"), result.end());
 }

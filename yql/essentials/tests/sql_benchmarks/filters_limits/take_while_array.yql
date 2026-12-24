@@ -1,0 +1,5 @@
+SELECT
+    ListTakeWhile(values, ($item) -> ($item < 0L)) AS value
+FROM
+    Input
+;

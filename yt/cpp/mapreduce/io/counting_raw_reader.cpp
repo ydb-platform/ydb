@@ -23,6 +23,11 @@ bool TCountingRawTableReader::HasRangeIndices() const
     return Reader_->HasRangeIndices();
 }
 
+TMaybe<TTableReaderStatistics> TCountingRawTableReader::GetStatistics() const
+{
+    return Reader_->GetStatistics();
+}
+
 size_t TCountingRawTableReader::GetReadByteCount() const
 {
     return ReadByteCount_;

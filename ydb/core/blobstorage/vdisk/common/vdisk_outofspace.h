@@ -37,8 +37,8 @@ namespace NKikimr {
         void SetLocalChunkColorChangedCallback(TLocalChunkColorChangedCallback callback) {
             LocalChunkColorChangedCallback = std::move(callback);
         }
-        // update flags for vdisk with vdiskOrderNum
-        void Update(ui32 vdiskOrderNum, NPDisk::TStatusFlags flags);
+        void UpdateGroup(const TBlobStorageGroupInfo& info);
+        void UpdatePeer(ui32 vdiskOrderNum, ui32 generation, NPDisk::TStatusFlags flags);
 
         NKikimrWhiteboard::EFlag GlobalWhiteboardFlag() const {
             return ToWhiteboardFlag(GetGlobalColor());
@@ -128,7 +128,7 @@ namespace NKikimr {
         // Called when a CheckSpace poll is sent: hands back the generation to quote in the
         // response and starts a fresh record of what ordinary replies say while it is out.
         ui64 StartSpacePoll() {
-            TGuard<TSpinLock> gen(LocalFlagsLock);
+            TGuard<TSpinLock> gen(FlagsLock);
             TGuard<TSpinLock> hr(HeadroomLock);
             ObservedSincePoll = {};
             return static_cast<ui64>(AtomicGet(LocalSpaceObservationGeneration));
@@ -141,7 +141,7 @@ namespace NKikimr {
                 return;
             }
 
-            TGuard<TSpinLock> gen(LocalFlagsLock);
+            TGuard<TSpinLock> gen(FlagsLock);
             TGuard<TSpinLock> hr(HeadroomLock);
             const bool stale = expectedObservationGeneration
                 && *expectedObservationGeneration
@@ -168,7 +168,7 @@ namespace NKikimr {
                 return;
             }
 
-            TGuard<TSpinLock> gen(LocalFlagsLock);
+            TGuard<TSpinLock> gen(FlagsLock);
             TGuard<TSpinLock> hr(HeadroomLock);
             // Recorded whether or not it moves the cache: see ObservedSincePoll.
             TakeWorstHeadroom(ObservedSincePoll, headroom);
@@ -226,7 +226,7 @@ namespace NKikimr {
 
             std::optional<TChunkColorChange> change;
             {
-                TGuard<TSpinLock> guard(LocalFlagsLock);
+                TGuard<TSpinLock> guard(FlagsLock);
                 const auto current = static_cast<NPDisk::TStatusFlags>(AtomicGet(observed));
                 if (expectedObservationGeneration
                         && *expectedObservationGeneration
@@ -241,7 +241,7 @@ namespace NKikimr {
 
                 if (flags != current) {
                     AtomicSet(observed, flags);
-                    Update(SelfOrderNum, flags | AtomicGet(other));
+                    UpdateLocked(SelfOrderNum, flags | AtomicGet(other));
                     change = ChunkColorChanged(flags, current, observed);
                 }
             }
@@ -255,7 +255,7 @@ namespace NKikimr {
 
             std::optional<TChunkColorChange> change;
             {
-                TGuard<TSpinLock> guard(LocalFlagsLock);
+                TGuard<TSpinLock> guard(FlagsLock);
                 const auto current = static_cast<NPDisk::TStatusFlags>(AtomicGet(observed));
                 const auto newColor = StatusFlagToSpaceColor(flags);
                 const auto oldColor = StatusFlagToSpaceColor(current);
@@ -274,7 +274,7 @@ namespace NKikimr {
                         AtomicIncrement(LocalSpaceObservationGeneration);
                     }
                     AtomicSet(observed, flags);
-                    Update(SelfOrderNum, flags | AtomicGet(other));
+                    UpdateLocked(SelfOrderNum, flags | AtomicGet(other));
                     change = ChunkColorChanged(flags, current, observed);
                 }
             }
@@ -287,7 +287,7 @@ namespace NKikimr {
         };
 
         // Returns the change to report if these are chunk flags whose space color has changed (or the first valid ones).
-        // Must be called under LocalFlagsLock, so the sequence follows the order of changes.
+        // Must be called under FlagsLock, so the sequence follows the order of changes.
         std::optional<TChunkColorChange> ChunkColorChanged(NPDisk::TStatusFlags flags, NPDisk::TStatusFlags prev,
                 const TAtomic& observed) const {
             if (&observed == &ChunkFlags && (!(prev & NKikimrBlobStorage::StatusIsValid) ||
@@ -307,7 +307,12 @@ namespace NKikimr {
         static inline std::atomic<ui64> NextChunkColorChangeSequence = 0;
 
         TLocalChunkColorChangedCallback LocalChunkColorChangedCallback;
-        mutable TSpinLock LocalFlagsLock;
+        void UpdateLocked(ui32 order, NPDisk::TStatusFlags flags);
+        void MergeFlagsLocked();
+
+        mutable TSpinLock FlagsLock;
+        ui32 GroupGeneration = 0;
+        bool IgnoredPeers[MaxVDisksInGroup] = {};
         TAtomic LocalSpaceObservationGeneration = 0;
         mutable TSpinLock HeadroomLock;
         TSpaceHeadroom Headroom;

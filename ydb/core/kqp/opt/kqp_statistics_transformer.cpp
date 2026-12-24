@@ -140,8 +140,13 @@ void InferStatisticsForReadTable(const TExprNode::TPtr& input, TTypeAnnotationCo
         inputStats->ColumnStatistics,
         inputStats->StorageType
     );
-    stats->ShuffledByColumns = inputStats->ShuffledByColumns;
-    stats->LogicalOrderings = inputStats->LogicalOrderings;
+    // Do not carry a pruned partition key into a projection that can reuse its name.
+    if (inputStats->ShuffledByColumns && AllOf(inputStats->ShuffledByColumns->Data, [&](const auto& key) {
+        return AnyOf(*columns, [&](const auto& column) { return column.Value() == key.AttributeName; });
+    })) {
+        stats->ShuffledByColumns = inputStats->ShuffledByColumns;
+        stats->LogicalOrderings = inputStats->LogicalOrderings;
+    }
     stats->SortingOrderings = inputStats->SortingOrderings;
     stats->Aliases = inputStats->Aliases;
     stats->TableAliases = MakeIntrusive<TTableAliasMap>(std::move(tableAlias));
@@ -1588,6 +1593,17 @@ bool TKqpStatisticsTransformer::BeforeLambdas(const TExprNode::TPtr& input, TExp
     }
     else if (auto aggregateBase = TMaybeNode<TCoAggregateBase>(input.Get())) {
         InferStatisticsForAggregateBase(input, KqpStats);
+        // The grouping shuffle replaces the scan's partitioning. Keep its output
+        // names so a later projection can invalidate the shuffle when it casts a key.
+        if (auto stats = KqpStats->GetStats(input.Get()); stats && stats->LogicalOrderings.HasState()) {
+            const auto keys = aggregateBase.Cast().Keys();
+            TVector<TJoinColumn> columns;
+            columns.reserve(keys.Size());
+            for (const auto& key : keys) {
+                columns.emplace_back("", key.StringValue());
+            }
+            stats->ShuffledByColumns = MakeIntrusive<TOptimizerStatistics::TShuffledByColumns>(std::move(columns));
+        }
     }
     else if (TCoAggregateMergeFinalize::Match(input.Get())) {
         InferStatisticsForAggregateMergeFinalize(input, KqpStats);
@@ -1659,6 +1675,35 @@ bool TKqpStatisticsTransformer::BeforeLambdasUnmatched(const TExprNode::TPtr& in
     return true;
 }
 
+// A projection can drop a partition key or replace it with a cast under the
+// same name. Neither result can be used to route rows by the original hash.
+void InvalidateChangedShuffleKeys(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats) {
+    auto stats = kqpStats->GetStats(input.Get());
+    if (!stats || !stats->ShuffledByColumns) {
+        return;
+    }
+
+    const auto* before = GetSeqItemType(input->Head().GetTypeAnn());
+    const auto* after = GetSeqItemType(input->GetTypeAnn());
+    if (!before || before->GetKind() != ETypeAnnotationKind::Struct ||
+        !after || after->GetKind() != ETypeAnnotationKind::Struct)
+    {
+        return;
+    }
+
+    for (const auto& key : stats->ShuffledByColumns->Data) {
+        const auto* src = before->Cast<TStructExprType>()->FindItemType(key.AttributeName);
+        const auto* dst = after->Cast<TStructExprType>()->FindItemType(key.AttributeName);
+        if (!src || !dst || !IsSameAnnotation(*src, *dst)) {
+            auto projected = std::make_shared<TOptimizerStatistics>(*stats);
+            projected->ShuffledByColumns.Reset();
+            projected->LogicalOrderings.RemoveState();
+            kqpStats->SetStats(input.Get(), std::move(projected));
+            return;
+        }
+    }
+}
+
 bool TKqpStatisticsTransformer::AfterLambdas(const TExprNode::TPtr& input, TExprContext& ctx) {
     Y_UNUSED(ctx);
     bool matched = true;
@@ -1666,6 +1711,9 @@ bool TKqpStatisticsTransformer::AfterLambdas(const TExprNode::TPtr& input, TExpr
         InferStatisticsForStage(input, KqpStats);
     } else if (TCoFlatMapBase::Match(input.Get())) {
         InferStatisticsForFlatMap(input, KqpStats);
+        InvalidateChangedShuffleKeys(input, KqpStats);
+    } else if (input->IsCallable({"Map", "OrderedMap", "ExtractMembers"})) {
+        InvalidateChangedShuffleKeys(input, KqpStats);
     } else {
         matched = false;
     }

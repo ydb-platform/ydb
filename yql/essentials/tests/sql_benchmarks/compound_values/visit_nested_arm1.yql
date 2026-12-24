@@ -1,0 +1,5 @@
+SELECT
+    Visit(value, ($item) -> (-VariantItem($item)), ($item) -> (VariantItem($item))) AS result
+FROM
+    Input
+;

@@ -10,10 +10,8 @@ private:
     YDB_READONLY_DEF(TInternalPathId, PathId);
     TTxConflicts Conflicts;
 
-    virtual bool DoCheckInteraction(
-        const ui64 /*selfLockId*/, TInteractionsContext& /*context*/, TTxConflicts& conflicts, TTxConflicts& /*notifications*/) const override {
-        conflicts = Conflicts;
-        return true;
+    TTxConflicts GetConflicts(ui64, const TInteractionsContext&) const override {
+        return Conflicts;
     }
 
     virtual std::shared_ptr<ITxEvent> DoBuildEvent() override {

@@ -46,12 +46,12 @@ Y_UNIT_TEST_SUITE(VDiskMultiPut) {
                             held.push_back(std::move(ev));
                             return false;
                         }
-                        std::unique_ptr<NPDisk::TEvLogResult> tail = std::make_unique<NPDisk::TEvLogResult>(
+                        std::unique_ptr<NPDisk::TEvLogResult> tail = NActors::MakeEventUnique<NPDisk::TEvLogResult>(
                             log.Status, log.StatusFlags, log.ErrorReason, log.LogChunkCount);
                         tail->Headroom = log.Headroom;
                         std::move(it, log.Results.end(), std::back_inserter(tail->Results));
                         log.Results.erase(it, log.Results.end());
-                        held.emplace_back(new IEventHandle(ev->Recipient, ev->Sender, tail.release(), ev->Flags, ev->Cookie));
+                        held.emplace_back(IEventHandle::Create(ev->Recipient, ev->Sender, tail.release(), ev->Flags, ev->Cookie));
                         break;
                     }
                 }
@@ -61,7 +61,7 @@ Y_UNIT_TEST_SUITE(VDiskMultiPut) {
             return true;
         };
 
-        env.Runtime->Send(new IEventHandle(test.Info->GetActorId(0), test.Edge, request.release(), 0, 789), 1);
+        env.Runtime->Send(IEventHandle::Create(test.Info->GetActorId(0), test.Edge, request.release(), 0, 789), 1);
         TInstant deadline = env.Runtime->GetClock() + TDuration::Seconds(1);
         env.Runtime->Sim([&] { return held.empty() && env.Runtime->GetClock() < deadline; });
         UNIT_ASSERT(firstAck && !held.empty());
@@ -104,7 +104,7 @@ Y_UNIT_TEST_SUITE(VDiskMultiPut) {
         for (const TLogoBlobID& id : {invalid, valid}) {
             request->AddVPut(id, TRcBuf(data), nullptr, false, false, false, nullptr, {}, false);
         }
-        env.Runtime->Send(new IEventHandle(test.Info->GetActorId(0), test.Edge, request.release()), 1);
+        env.Runtime->Send(IEventHandle::Create(test.Info->GetActorId(0), test.Edge, request.release()), 1);
         TEvBlobStorage::TEvVMultiPutResult::TPtr result =
             env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVMultiPutResult>(test.Edge, false,
                 env.Runtime->GetClock() + TDuration::Seconds(1));

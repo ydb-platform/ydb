@@ -16,6 +16,8 @@ SRCS(
     sort_order.h
     time_order_recover.cpp
     time_order_recover.h
+    validate_args.cpp
+    validate_args.h
     window_direction.cpp
     window_direction.h
     window_frame_bounds.cpp

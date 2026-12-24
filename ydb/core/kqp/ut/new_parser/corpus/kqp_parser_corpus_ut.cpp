@@ -224,11 +224,13 @@ Y_UNIT_TEST_SUITE(KqpPreCboPlanIntegration) {
         const TVector<TString> queries = {
             "SELECT k, v FROM `/Root/t` WHERE k = 1;",
             "SELECT k, v FROM `/Root/t` ORDER BY k LIMIT 10;",
+            "SELECT v AS payload, k AS id FROM `/Root/t` ORDER BY id LIMIT 0 OFFSET 2;",
             "SELECT k + 1 AS next FROM `/Root/t` WHERE k > 0 ORDER BY v + 2 DESC LIMIT 5 OFFSET 1;",
             "SELECT k + 1 AS next FROM `/Root/t` ORDER BY v + 2, v + 3;",
             "SELECT CASE WHEN v > 2 THEN 1 WHEN v > 1 THEN 2 WHEN v > 0 THEN 3 ELSE 4 END FROM `/Root/t`;",
             "SELECT CASE v WHEN 1 THEN 10 WHEN 2 THEN 20 ELSE 30 END FROM `/Root/t`;",
             "SELECT k, SUM(v) AS total FROM `/Root/t` GROUP BY k;",
+            "SELECT k, v, a, z, COUNT(*) AS n FROM `/Root/t` GROUP BY v + 1 AS z, v, k + 1 AS a, k;",
             "SELECT * FROM `/Root/t`;",
             "SELECT DISTINCT k AS x FROM `/Root/t` INTERSECT SELECT UNWRAP(CAST(k AS Int32)) AS x FROM `/Root/t`;",
             "PRAGMA YqlSelectAllowUnnamedGroupByExpr; SELECT k, k - 1, k - 2, COUNT(*) AS c FROM `/Root/t` GROUP BY k, k - 1, k - 2 ORDER BY c DESC LIMIT 10;",

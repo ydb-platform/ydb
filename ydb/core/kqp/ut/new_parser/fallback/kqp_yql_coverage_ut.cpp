@@ -19,6 +19,11 @@ struct TCoverageFixture {
 
     TKikimrSettings Settings(bool native, bool optimizerFallback) {
         NKikimrConfig::TAppConfig app;
+        // The KQP proxy initializes YQL's filter during bootstrap, before the
+        // runner applies LogSettings to the actor logger. Configure both filters.
+        auto* yqlLog = app.MutableLogConfig()->AddEntry();
+        yqlLog->SetComponent("KQP_YQL");
+        yqlLog->SetLevel(NActors::NLog::PRI_INFO);
         auto* config = app.MutableTableServiceConfig();
         config->SetEnableNewYqlParser(native);
         config->SetEnableNewRBO(true);
@@ -56,8 +61,15 @@ struct TCoverageFixture {
         UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
         if (requireNative) {
             UNIT_ASSERT(Native);
-            const auto evidence = Logs.Snapshot().substr(start);
-            UNIT_ASSERT_C(evidence.Contains("New YQL native execution contract built"), evidence);
+            // The logger actor may flush the compilation record after the query response.
+            const auto deadline = TInstant::Now() + TDuration::Seconds(10);
+            TString evidence;
+            do {
+                evidence = Logs.Snapshot().substr(start);
+                if (evidence.Contains("New YQL native execution contract built")) { break; }
+                Sleep(TDuration::MilliSeconds(10));
+            } while (TInstant::Now() < deadline);
+            UNIT_ASSERT_C(evidence.Contains("New YQL native execution contract built"), sql << "\n" << evidence);
             UNIT_ASSERT_C(!evidence.Contains("Legacy YQL graph compilation started"), evidence);
         }
         return result;
@@ -73,6 +85,46 @@ struct TCoverageFixture {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
+    Y_UNIT_TEST_TWIN(BigSerialValuesAndReturning, Indexed) {
+        TCoverageFixture f(true);
+        f.Schema(TString("CREATE TABLE `/Root/t` (id BigSerial NOT NULL, value String, ")
+            + (Indexed ? "INDEX by_value GLOBAL ON (value), " : "") + "PRIMARY KEY(id));");
+        f.Check("INSERT INTO `/Root/t` (value) VALUES ('first') RETURNING id, value;", "[[1;[\"first\"]]]");
+        f.Check("INSERT INTO `/Root/t` (id, value) VALUES (100, 'explicit') RETURNING id;", "[[100]]");
+        f.Check("INSERT INTO `/Root/t` (value) SELECT value FROM `/Root/t` WHERE id < 0 RETURNING id;", "[]");
+        f.Check("INSERT INTO `/Root/t` (value) VALUES ('second') RETURNING id;", "[[2]]");
+        f.Run("INSERT INTO `/Root/t` (value) VALUES ('third'), ('fourth');", true);
+        f.Check("SELECT id FROM `/Root/t` ORDER BY id;", "[[1];[2];[3];[4];[100]]");
+        if (Indexed) {
+            // VIEW reads still use the legacy frontend; the writes above must be native.
+            const auto result = f.Run("SELECT id FROM `/Root/t` VIEW by_value WHERE value = 'second';");
+            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
+            CompareYson(FormatResultSetYson(result.GetResultSet(0)), "[[2]]");
+        }
+    }
+
+    Y_UNIT_TEST(BigSerialInsertSelectKeepsSemiJoinAtCbo4) {
+        TCoverageFixture f(true);
+        f.Schema(
+            "CREATE TABLE movements (id Int64 NOT NULL, emp String, amount Int32, PRIMARY KEY(id));"
+            "CREATE TABLE employees (emp String NOT NULL, dept String, PRIMARY KEY(emp));"
+            "CREATE TABLE rules (id Int64 NOT NULL, emp String, dept String, PRIMARY KEY(id));"
+            "CREATE TABLE totals (id BigSerial NOT NULL, emp String, total Int32, PRIMARY KEY(id));");
+        f.Run("UPSERT INTO movements (id, emp, amount) VALUES (1,'a1',10), (2,'a2',20), (3,'a3',30);", true);
+        f.Run("UPSERT INTO employees (emp, dept) VALUES ('a1','d1'), ('a2','d2'), ('a3','d3');", true);
+        f.Run("UPSERT INTO rules (id, emp, dept) VALUES (1,'a1','d1'), (2,'a2','df'), (3,'af','d2'), (4,'a3','d3');", true);
+        const auto before = GetNewRBOCompileCounters(f.Kikimr);
+        f.Run("PRAGMA ydb.CostBasedOptimizationLevel = '4'; "
+            "INSERT INTO totals (emp, total) SELECT m.emp AS emp, m.amount AS total "
+            "FROM movements AS m INNER JOIN employees AS e ON m.emp = e.emp "
+            "LEFT SEMI JOIN rules AS r ON e.emp = r.emp AND e.dept = r.dept;", true);
+        const auto after = GetNewRBOCompileCounters(f.Kikimr);
+        UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + 1);
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+        f.Check("SELECT emp, total FROM totals ORDER BY emp;", "[[[\"a1\"];[10]];[[\"a3\"];[30]]]");
+        f.Check("SELECT COUNT(DISTINCT id) FROM totals;", "[[2u]]");
+    }
+
     Y_UNIT_TEST(StoredRandomGeneratedSchemaUsesFallback) {
         NJson::TJsonValue fixtures;
         NJson::ReadJsonTree(TIFStream(SRC_("data/schema_fallback.json")).ReadAll(), &fixtures, true);
@@ -176,6 +228,58 @@ Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
             NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
         UNIT_ASSERT(!disabled.IsSuccess());
         UNIT_ASSERT_STRING_CONTAINS(disabled.GetIssues().ToString(), "Unknown column");
+    }
+
+    Y_UNIT_TEST(HiddenStarPreservesRowsWithoutColumns) {
+        TCoverageFixture f(true);
+        f.Check("WITH c AS (SELECT * FROM (SELECT 1 AS __ydb_row_id) AS s) SELECT 1 FROM c;", "[[1]]");
+
+        const TString named = "$q = SELECT * FROM (SELECT 1 AS __ydb_offset) AS s; ";
+        f.Check(named + "SELECT 1 FROM $q AS d;", "[[1]]");
+        f.Check(named + "SELECT 1 AS k FROM $q AS d UNION ALL SELECT 1 AS k FROM $q AS d;", "[[1];[1]]");
+    }
+
+    Y_UNIT_TEST(HiddenRowIdInStarProjection) {
+        TCoverageFixture f(true);
+        f.Schema("CREATE TABLE `/Root/docs` (k Uint64 NOT NULL, v Utf8 NOT NULL, __ydb_row_id Uint64, PRIMARY KEY(k));");
+        TValueBuilder rows;
+        rows.BeginList();
+        for (ui64 key : {1, 2}) {
+            rows.AddListItem().BeginStruct()
+                .AddMember("k").Uint64(key)
+                .AddMember("v").Utf8(key == 1 ? "a" : "b")
+                .AddMember("__ydb_row_id").OptionalUint64(30 - 10 * key)
+                .EndStruct();
+        }
+        const auto seed = f.Kikimr.GetTableClient().BulkUpsert("/Root/docs", rows.EndList().Build()).GetValueSync();
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+
+        f.Check("SELECT * FROM `/Root/docs` ORDER BY __ydb_row_id;", R"([[2u;"b"];[1u;"a"]])");
+        f.Check("SELECT d.* FROM `/Root/docs` AS d ORDER BY d.k;", R"([[1u;"a"];[2u;"b"]])");
+        f.Check("SELECT d.* FROM `/Root/docs` AS d (id, value) ORDER BY d.__ydb_row_id;", R"([[2u;"b"];[1u;"a"]])");
+        f.Check("SELECT d.aa, d.bb, d.rid FROM `/Root/docs` AS d (aa, bb, rid) ORDER BY aa;",
+            R"([[1u;"a";[20u]];[2u;"b";[10u]]])");
+        f.Check("PRAGMA kikimr.EnableSystemColumns = 'true'; SELECT d.* FROM `/Root/docs` AS d (aa, bb, rid) ORDER BY aa;",
+            R"([[1u;"a";[20u]];[2u;"b";[10u]]])");
+        f.Check("SELECT d.* FROM (SELECT __ydb_row_id FROM `/Root/docs`) AS d (rid) ORDER BY rid;",
+            "[[[10u]];[[20u]]]");
+        f.Check("SELECT * FROM (SELECT 1 AS k, 2 AS __ydb_offset) AS d;", "[[1]]");
+        f.Check("PRAGMA OrderedColumns; SELECT d.*, d.__ydb_row_id AS rid FROM `/Root/docs` AS d ORDER BY d.k;",
+            R"([[1u;"a";[20u]];[2u;"b";[10u]]])");
+        f.Check("SELECT k AS __ydb_row_id FROM `/Root/docs` ORDER BY k;", "[[1u];[2u]]");
+        f.Check("$d = SELECT k, __ydb_row_id FROM `/Root/docs`; SELECT __ydb_row_id FROM $d ORDER BY k;",
+            "[[[20u]];[[10u]]]");
+        f.Check("SELECT * FROM (SELECT * FROM `/Root/docs`) AS d ORDER BY k;", R"([[1u;"a"];[2u;"b"]])");
+        f.Check("SELECT * FROM (SELECT 1 AS k, 10 AS __ydb_row_id) AS a "
+            "UNION SELECT * FROM (SELECT 1 AS k, 20 AS __ydb_row_id) AS b;", "[[1]]");
+
+        f.Check("WITH c AS (SELECT * FROM (SELECT __ydb_row_id FROM `/Root/docs`) AS s) "
+            "SELECT 1 FROM c;", "[[1];[1]]");
+
+        const auto hidden = f.Session.ExecuteQuery("SELECT d.__ydb_row_id FROM (SELECT * FROM `/Root/docs`) AS d;",
+            NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT(!hidden.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(hidden.GetIssues().ToString(), "Unknown column");
     }
 
     Y_UNIT_TEST(SystemViewsUseNativeCatalogIdentity) {
@@ -288,8 +392,10 @@ Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
         }
     }
 
-    Y_UNIT_TEST(LegacyCompactMembershipPreservesNullSemantics) {
-        TCoverageFixture f(false);
+    Y_UNIT_TEST_TWIN(CompactMembershipPreservesNullSemantics, Native) {
+        // Legacy YqlSelect rejects COMPACT and needs the YQL optimizer retry.
+        // The native frontend must handle it with optimizer fallback disabled.
+        TCoverageFixture f(Native, /*optimizerFallback=*/!Native);
         f.Schema("CREATE TABLE `/Root/t` (k Int64 NOT NULL, v Int64, PRIMARY KEY(k));");
         f.Run("UPSERT INTO `/Root/t` (k, v) VALUES (1l, 10l), (2l, NULL), (3l, 30l);");
         for (const TString rhs : {"(10l, NULL)", "(SELECT v FROM `/Root/t` WHERE k <= 2l)",
@@ -297,8 +403,12 @@ Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
             for (const TString negation : {"", "NOT "}) {
                 const TString prefix = "SELECT k, v " + negation + "IN ";
                 const TString suffix = " AS member FROM `/Root/t` ORDER BY k;";
-                const auto baseline = f.Run(prefix + rhs + suffix);
-                const auto compact = f.Run(prefix + "COMPACT " + rhs + suffix);
+                const auto baseline = f.Run(prefix + rhs + suffix, Native);
+                const auto before = GetNewRBOCompileCounters(f.Kikimr);
+                const auto compact = f.Run(prefix + "COMPACT " + rhs + suffix, Native);
+                const auto after = GetNewRBOCompileCounters(f.Kikimr);
+                UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + (Native ? 1 : 0));
+                UNIT_ASSERT_VALUES_EQUAL(after.second, before.second + (Native ? 0 : 1));
                 CompareYson(FormatResultSetYson(compact.GetResultSet(0)), FormatResultSetYson(baseline.GetResultSet(0)));
             }
         }

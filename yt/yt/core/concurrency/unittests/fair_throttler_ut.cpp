@@ -1,7 +1,14 @@
 #include <yt/yt/core/test_framework/framework.h>
 
+#include <yt/yt/core/actions/bind.h>
+
+#include <yt/yt/core/concurrency/action_queue.h>
+#include <yt/yt/core/concurrency/delayed_executor.h>
 #include <yt/yt/core/concurrency/fair_throttler.h>
 #include <yt/yt/core/concurrency/fair_throttler_ipc.h>
+#include <yt/yt/core/concurrency/scheduler_api.h>
+
+#include <yt/yt/core/misc/finally.h>
 
 #include <library/cpp/testing/common/env.h>
 
@@ -62,6 +69,37 @@ TEST(TFairThrottlerDistributionTest, TwoBuckets)
         {0, 10},
         {{}, {5}}),
         (std::vector<i64>{0, 5}));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TFairThrottlerSchedulingTest, BlockedDelayedExecutorDoesNotBlockUpdates)
+{
+    auto updateQueue = New<TActionQueue>("FairThrottlerTest");
+    auto started = NewPromise<void>();
+    auto unblock = NewPromise<void>();
+    auto unblockGuard = Finally([&] {
+        unblock.Set();
+    });
+
+    TDelayedExecutor::Submit(
+        BIND([started, release = unblock.ToFuture()] {
+            started.Set();
+            release.BlockingWait();
+        }),
+        TDuration::Zero());
+
+    const auto timeout = TDuration::Seconds(5);
+    ASSERT_TRUE(started.ToFuture().BlockingWait(timeout));
+
+    auto config = New<TFairThrottlerConfig>();
+    config->TotalLimit = 100;
+    auto throttler = CreateFairThrottler(config, Logger, NProfiling::TProfiler{}, updateQueue->GetInvoker());
+    auto bucket = throttler->CreateBucketThrottler("main", New<TFairThrottlerBucketConfig>());
+
+    auto request = bucket->Throttle(1);
+    ASSERT_TRUE(request.BlockingWait(timeout));
+    EXPECT_TRUE(request.GetOrCrash().IsOK());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

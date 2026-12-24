@@ -57,6 +57,7 @@ PEERDIR(
     ydb/core/mind/bscontroller
     ydb/core/protos
     ydb/core/scheme
+    ydb/core/ydb_convert
     ydb/library/aclib
     ydb/library/folder_service/proto
     ydb/public/sdk/cpp/src/library/grpc/client
@@ -65,6 +66,7 @@ PEERDIR(
     ydb/public/api/grpc/draft
     ydb/public/lib/deprecated/client
     ydb/public/sdk/cpp/src/client/driver
+    ydb/public/lib/ydb_cli/commands
     ydb/public/lib/ydb_cli/commands/ydb_discovery
 )
 

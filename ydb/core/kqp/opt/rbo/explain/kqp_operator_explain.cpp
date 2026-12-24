@@ -81,13 +81,7 @@ static std::optional<TString> GetUint64Literal(const TExprNode::TPtr& node) {
     return std::nullopt;
 }
 
-NJson::TJsonValue TOpRead::ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain) {
-    auto res = IOperator::ToJson(explainFlags, registry, explain);
-
-    // Tables are usually named in a path-like fashion, like "/<path>/<name>".
-    // In such case we extract the name of a table from a path,
-    // fallback to the whole name otherwise.
-    auto path = TKqpTable(TableCallable).Path().StringValue();
+void SetRboReadTable(NJson::TJsonValue& res, const TString& path) {
     res["Path"] = path;
     auto slash = path.rfind('/');
     res["Table"] = (slash == TString::npos) ? path : path.substr(slash + 1);
@@ -100,7 +94,12 @@ NJson::TJsonValue TOpRead::ToJson(ui32 explainFlags, const TInfoUnitRegistry& re
             res["Index"] = path.substr(indexSlash + 1, slash - indexSlash - 1);
         }
     }
+}
 
+NJson::TJsonValue TOpRead::ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain) {
+    auto res = IOperator::ToJson(explainFlags, registry, explain);
+
+    SetRboReadTable(res, TKqpTable(TableCallable).Path().StringValue());
     res["Storage"] = StorageType == NYql::EStorageType::RowStorage ? "Row" : "Column";
     if (RequireSortedRead) {
         res["RequireSortedRead"] = true;
@@ -113,14 +112,15 @@ NJson::TJsonValue TOpRead::ToJson(ui32 explainFlags, const TInfoUnitRegistry& re
         res["Limit"] = *limit;
     }
 
-    if (OriginalPredicate && !RangeInfo) {
+    if (OriginalPredicate && !HasRanges()) {
         res["Predicate"] = OriginalPredicate->ToExplainString(registry);
     }
 
     // Build ReadColumns: for range scans, list ranged key columns first, then remaining columns.
+    const auto& sourceColumns = GetSourceColumns();
     NJson::TJsonValue readColumns(NJson::EJsonValueType::JSON_ARRAY);
     THashSet<TString> addedColumns;
-    if (RangeInfo) {
+    if (HasRanges()) {
         const size_t usedLen = Min(RangeInfo->UsedPrefixLen, RangeInfo->KeyColumns.size());
         TVector<TString> rangedKeys;
         rangedKeys.reserve(usedLen);
@@ -142,9 +142,14 @@ NJson::TJsonValue TOpRead::ToJson(ui32 explainFlags, const TInfoUnitRegistry& re
 
         NJson::TJsonValue rangeKeys(NJson::EJsonValueType::JSON_ARRAY);
         for (const auto& key : rangedKeys) {
-            addedColumns.insert(key);
-            readColumns.AppendValue(key);
             rangeKeys.AppendValue(key);
+            // Row sources can use a key as a bound without returning it.
+            if (StorageType != NYql::EStorageType::RowStorage || std::ranges::any_of(sourceColumns, [&](const auto id) {
+                    return registry.Get(id).GetColumnName() == key;
+                })) {
+                addedColumns.insert(key);
+                readColumns.AppendValue(key);
+            }
         }
         res["ReadRangesKeys"] = std::move(rangeKeys);
 
@@ -154,7 +159,7 @@ NJson::TJsonValue TOpRead::ToJson(ui32 explainFlags, const TInfoUnitRegistry& re
     }
     // Choose a deterministic presentation order, not a logical column order.
     const auto computedColumns = GetComputedColumns();
-    for (const auto id : Columns_) {
+    for (const auto id : sourceColumns) {
         if (computedColumns.Contains(id)) {
             continue;
         }
@@ -165,7 +170,7 @@ NJson::TJsonValue TOpRead::ToJson(ui32 explainFlags, const TInfoUnitRegistry& re
     }
     res["ReadColumns"] = std::move(readColumns);
     // ReadColumns names storage fields; Columns names the produced row.
-    res["Columns"] = MakeColumnsJson(Columns_, registry);
+    res["Columns"] = MakeColumnsJson(sourceColumns, registry);
 
     return res;
 }
@@ -189,7 +194,7 @@ TString TOpRead::ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, 
         }
         res << " OlapFilter: (" << PrintRBOExpression(NOpt::TOlapFilterInspector::RenameColumns(OlapFilterLambda, names, ctx), ctx) << ")";
     }
-    if (RangeInfo) {
+    if (HasRanges()) {
         const auto description = NOpt::DescribeReadRanges(RangeInfo->LiteralRange, RangeInfo->ComputeNode,
                                                           RangeInfo->KeyColumns, RangeInfo->ExpectedMaxRanges, explain);
         if (description.Ranges) {

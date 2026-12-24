@@ -40,6 +40,39 @@ class TDstRemover: public TActorBootstrapped<TDstRemover> {
 
         TxId = ev->Get()->TxId;
         PipeCache = ev->Get()->Services.LeaderPipeCache;
+        if (KeepUnmarked) {
+            Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvDescribeScheme(DstPathId), SchemeShardId, true));
+            return Become(&TThis::StateCheckMark);
+        }
+        DropDst();
+    }
+
+    STATEFN(StateCheckMark) {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix,
+            {"actorState", "StateCheckMark"});
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvSchemeShard::TEvDescribeSchemeResult, HandleMark);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    // An unmarked table may be shared with another replication: it is never removed automatically.
+    void HandleMark(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        const auto& record = ev->Get()->GetRecord();
+        switch (record.GetStatus()) {
+        case NKikimrScheme::StatusSuccess:
+            break;
+        case NKikimrScheme::StatusPathDoesNotExist:
+            return Success();
+        default:
+            return Retry();
+        }
+        const auto& config = record.GetPathDescription().GetTable().GetReplicationConfig();
+        if (!config.HasOwnerPathId() || TPathId::FromProto(config.GetOwnerPathId()) != ReplicationPathId) {
+            YDB_LOG_NOTICE("Destination without the owner mark is kept");
+            return Success();
+        }
         DropDst();
     }
 
@@ -53,6 +86,7 @@ class TDstRemover: public TActorBootstrapped<TDstRemover> {
         tx.MutableDrop()->SetId(DstPathId.LocalPathId);
 
         switch (Kind) {
+        case TReplication::ETargetKind::CdcTopic:
         case TReplication::ETargetKind::Topic:
             tx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropPersQueueGroup);
             break;
@@ -101,7 +135,7 @@ class TDstRemover: public TActorBootstrapped<TDstRemover> {
             }
             break;
         case NKikimrScheme::StatusNameConflict:
-            if (Kind == TReplication::ETargetKind::Topic || Kind == TReplication::ETargetKind::Table) {
+            if (IsTopicTarget(Kind) || Kind == TReplication::ETargetKind::Table) {
                 // A collected destination id also produces a name conflict (a retried drop).
                 DropError = record.GetReason();
                 Send(PipeCache, new TEvPipeCache::TEvForward(
@@ -206,23 +240,16 @@ public:
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_DST_REMOVER;
     }
 
-    explicit TDstRemover(
-            const TActorId& parent,
-            ui64 schemeShardId,
-            const TActorId& proxy,
-            ui64 rid,
-            ui64 tid,
-            TReplication::ETargetKind kind,
-            const TPathId& dstPathId,
-            const TPathId& replicationPathId)
-        : Parent(parent)
-        , SchemeShardId(schemeShardId)
-        , YdbProxy(proxy)
-        , ReplicationId(rid)
-        , TargetId(tid)
-        , Kind(kind)
-        , DstPathId(dstPathId)
-        , ReplicationPathId(replicationPathId)
+    explicit TDstRemover(const TDstRemoverSettings& settings)
+        : Parent(settings.Parent)
+        , SchemeShardId(settings.SchemeShardId)
+        , YdbProxy(settings.Proxy)
+        , ReplicationId(settings.ReplicationId)
+        , TargetId(settings.TargetId)
+        , Kind(settings.Kind)
+        , DstPathId(settings.DstPathId)
+        , ReplicationPathId(settings.ReplicationPathId)
+        , KeepUnmarked(settings.KeepUnmarked && Kind == TReplication::ETargetKind::Table && ReplicationPathId)
         , LogPrefix(CreateActorLogPrefix("DstRemover", ReplicationId, TargetId))
     {
     }
@@ -234,6 +261,7 @@ public:
         } else {
             switch (Kind) {
             case TReplication::ETargetKind::Table:
+            case TReplication::ETargetKind::CdcTopic:
             case TReplication::ETargetKind::Topic:
                 return AllocateTxId();
             case TReplication::ETargetKind::IndexTable:
@@ -264,6 +292,7 @@ private:
     const TReplication::ETargetKind Kind;
     const TPathId DstPathId;
     const TPathId ReplicationPathId;
+    const bool KeepUnmarked;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     ui64 TxId = 0;
@@ -276,15 +305,23 @@ private:
 IActor* CreateDstRemover(TReplication* replication, ui64 targetId, const TActorContext& ctx) {
     const auto* target = replication->FindTarget(targetId);
     Y_ABORT_UNLESS(target);
-    return CreateDstRemover(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
-        replication->GetId(), target->GetId(), target->GetKind(), target->GetDstPathId(), replication->GetPathId());
+    // Schema sync removes only what it created; a DROP of the replication keeps the legacy behavior.
+    const bool keepUnmarked = IsSchemaSync(replication->GetConfig()) && replication->GetState() != TReplication::EState::Removing;
+    return CreateDstRemover({
+        .Parent = ctx.SelfID,
+        .SchemeShardId = replication->GetSchemeShardId(),
+        .Proxy = replication->GetYdbProxy(),
+        .ReplicationId = replication->GetId(),
+        .TargetId = target->GetId(),
+        .Kind = target->GetKind(),
+        .DstPathId = target->GetDstPathId(),
+        .ReplicationPathId = replication->GetPathId(),
+        .KeepUnmarked = keepUnmarked,
+    });
 }
 
-IActor* CreateDstRemover(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,
-        ui64 rid, ui64 tid, TReplication::ETargetKind kind, const TPathId& dstPathId,
-        const TPathId& replicationPathId)
-{
-    return new TDstRemover(parent, schemeShardId, proxy, rid, tid, kind, dstPathId, replicationPathId);
+IActor* CreateDstRemover(TDstRemoverSettings s) {
+    return new TDstRemover(s);
 }
 
 }

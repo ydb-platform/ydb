@@ -40,12 +40,6 @@ public:
         NIceDb::TNiceDb db(txc.DB);
 
         if (Self->State == TShardState::Ready) {
-            // SchemeShard must stabilize topology before installing a database
-            // fence. TEvSplitAck has no rejection status, so fail closed on a
-            // protocol violation instead of acknowledging a split we did not do.
-            Y_ENSURE(!Self->IsDatabaseFrozen(),
-                "Cannot start split/merge while database is frozen"
-                << ": tabletId# " << Self->TabletID() << " opId# " << opId);
             Self->SrcAckSplitTo.insert(Ev->Sender);
             Self->SrcSplitOpId = opId;
             Self->SrcSplitDescription = std::make_shared<NKikimrTxDataShard::TSplitMergeDescription>(Ev->Get()->Record.GetSplitDescription());
@@ -437,9 +431,13 @@ public:
 
         Y_ENSURE(Self->State == TShardState::SplitSrcMakeSnapshot, "Datashard in unexpected state " << DatashardStateName(Self->State));
 
-        txc.Env.ClearSnapshot(*SnapContext);
-
         NIceDb::TNiceDb db(txc.DB);
+        ui64 uploadGeneration = 0;
+        if (!Self->SysGetUi64(db, Schema::Sys_IndexBuildUploadGeneration, uploadGeneration)) {
+            return false;
+        }
+
+        txc.Env.ClearSnapshot(*SnapContext);
 
         ui64 sourceOffsetsBytes = 0;
         for (const auto& kv : Self->ReplicatedTables) {
@@ -458,6 +456,11 @@ public:
             TAutoPtr<NKikimrTxDataShard::TEvSplitTransferSnapshot> snapshot = new NKikimrTxDataShard::TEvSplitTransferSnapshot;
             snapshot->SetSrcTabletId(Self->TabletID());
             snapshot->SetOperationCookie(opId);
+            if (uploadGeneration) {
+                auto* fence = snapshot->MutableIndexBuildUploadFence();
+                fence->SetSchemeShardId(Self->GetCurrentSchemeShardId());
+                fence->SetGeneration(uploadGeneration);
+            }
 
             // Fill user table scheme
             Y_ENSURE(Self->TableInfos.size() == 1, "Support for more than 1 user table in a datashard is not implemented here");
@@ -573,6 +576,9 @@ public:
 
                 if (sourceOffsetsBytes > 0) {
                     snapshot->SetReplicationSourceOffsetsBytes(sourceOffsetsBytes);
+                }
+                if (tableInfo.IsReplicated() && !Self->LockChangeRecords.empty()) {
+                    snapshot->SetTransferLockChangeRecords(true);
                 }
 
                 // Logical copies follow CreatedOnRange. Every other destination
@@ -711,6 +717,7 @@ public:
             AllDstAcksReceived = true;
             Self->State = TShardState::SplitSrcWaitForPartitioningChanged;
             Self->PersistSys(db, Schema::Sys_State, Self->State);
+            Self->SrcSplitDstTabletIdByLockChangeRecord.clear();
         }
 
         // Remove the row for acked snapshot

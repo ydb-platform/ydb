@@ -311,7 +311,7 @@ Y_UNIT_TEST_SUITE(GroupLayoutSanitizer) {
 
         const ui32 controllerNodeId = env->Settings.ControllerNodeId;
         const TActorId edge = env->Runtime->AllocateEdgeActor(controllerNodeId, __FILE__, __LINE__);
-        env->Runtime->Send(new IEventHandle(GetNameserviceActorId(), edge, new TEvInterconnect::TEvListNodes),
+        env->Runtime->Send(IEventHandle::Create(GetNameserviceActorId(), edge, NActors::NewEvent<TEvInterconnect::TEvListNodes>()),
             controllerNodeId);
         const TAutoPtr<TEventHandle<TEvInterconnect::TEvNodesInfo>> response =
             env->WaitForEdgeActorEvent<TEvInterconnect::TEvNodesInfo>(edge);
@@ -325,7 +325,7 @@ Y_UNIT_TEST_SUITE(GroupLayoutSanitizer) {
 
         const auto publishHosts = [&](const TNodes::TPtr& nodes) {
             const TActorId sender = env->Runtime->AllocateEdgeActor(controllerNodeId, __FILE__, __LINE__);
-            env->Runtime->SendToPipe(env->TabletId, sender, new TEvInterconnect::TEvNodesInfo(nodes),
+            env->Runtime->SendToPipe(env->TabletId, sender, NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes),
                 0, TTestActorSystem::GetPipeConfigWithRetries());
             env->WaitForEdgeActorEvent<TEvTabletPipe::TEvClientDestroyed>(sender);
         };

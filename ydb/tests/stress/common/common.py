@@ -3,12 +3,17 @@ import ydb
 import os
 import threading
 import multiprocessing
+import time
 import logging
 from typing import Optional
+
+from .instrumented_pools import worker_stop
 
 ydb.interceptor.monkey_patch_event_handler()
 
 logger = logging.getLogger(__name__)
+
+_WORKER_SHUTDOWN_TIMEOUT = 90
 
 
 class YdbClient:
@@ -89,6 +94,7 @@ class WorkloadBase:
         self.name = workload_name
         self.stop = stop
         self.workload_entities = []
+        self._thread_errors = None
         self.use_multiprocessing = False
 
     def name(self):
@@ -100,7 +106,8 @@ class WorkloadBase:
     def is_stop_requested(self):
         return self.stop.is_set()
 
-    def start(self, use_multiprocessing: bool = False):
+    def start(self, use_multiprocessing: bool = False, *, thread_errors=None):
+        self._thread_errors = thread_errors
         self.use_multiprocessing = use_multiprocessing
 
         if hasattr(self, '_pre_start'):
@@ -112,18 +119,24 @@ class WorkloadBase:
         entity_factory = multiprocessing.Process if self.use_multiprocessing else threading.Thread
         for f in funcs:
             p = entity_factory(target=lambda f=f: self.run_with_fatal_handler(f))
+            if thread_errors is not None and not use_multiprocessing:
+                p.daemon = True
             p.start()
             self.workload_entities.append(p)
 
         return True
 
-    @staticmethod
-    def run_with_fatal_handler(f):
+    def run_with_fatal_handler(self, f):
+        if self._thread_errors is not None:
+            worker_stop.set(self.stop)
         try:
             f()
         except Exception as e:
             logger.exception(f"FATAL: {e}")
-            os._exit(1)
+            if self._thread_errors is None:
+                os._exit(1)
+            self._thread_errors.append(e)
+            self.stop.set()
 
     def join(self, timeout: Optional[float] = None):
         for t in self.workload_entities:
@@ -144,3 +157,30 @@ class WorkloadBase:
             for p in self.workload_entities:
                 if p.is_alive():
                     p.terminate()
+
+
+def run_thread_workloads(workloads, stop, duration):
+    """Stop peers on the first worker error and let the owner clean its schema after they exit."""
+    errors = []
+    try:
+        for workload in workloads:
+            if stop.is_set():
+                break
+            workload.start(thread_errors=errors)
+        started = time.monotonic()
+        deadline = started + duration
+        while not stop.is_set() and (remaining := deadline - time.monotonic()) > 0:
+            print(f"Elapsed {int(time.monotonic() - started)} seconds, stat:")
+            for workload in workloads:
+                print(f"\t{workload.name}: {workload.get_stat()}")
+            stop.wait(min(remaining, 10))
+    finally:
+        stop.set()
+        shutdown_deadline = time.monotonic() + _WORKER_SHUTDOWN_TIMEOUT
+        for workload in workloads:
+            for thread in workload.workload_entities:
+                thread.join(max(0, shutdown_deadline - time.monotonic()))
+    if errors:
+        raise errors[0]
+    if any(workload.is_alive() for workload in workloads):
+        raise TimeoutError("Stress workers did not stop before the cleanup deadline")

@@ -7,11 +7,43 @@
 namespace NYdb::NConsoleClient {
     class TTopicReaderTests: public NUnitTest::TTestBase {
         using IReadSession = std::shared_ptr<NYdb::NTopic::IReadSession>;
+        using TEvent = NTopic::TReadSessionEvent;
+        using TClosed = TEvent::TPartitionSessionClosedEvent;
+
+        struct TPartition final : NTopic::TPartitionSessionControl {
+            explicit TPartition(uint64_t id) {
+                PartitionSessionId = id + 1;
+                PartitionId = id;
+            }
+
+            void RequestStatus() override {}
+            void Commit(uint64_t, uint64_t endOffset) override {
+                LastCommitOffset = endOffset;
+            }
+            void ConfirmCreate(std::optional<uint64_t>, std::optional<uint64_t>, std::optional<uint64_t>) override {}
+            void ConfirmDestroy() override {
+                ++StopConfirmations;
+            }
+            void ConfirmEnd(std::span<const uint32_t>) override {}
+
+            uint64_t LastCommitOffset = 0;
+            size_t StopConfirmations = 0;
+        };
+
+        static TEvent::TDataReceivedEvent Data(const NTopic::TPartitionSession::TPtr& partition, uint64_t offset, const std::string& body) {
+            using TData = TEvent::TDataReceivedEvent;
+            TData::TMessageInformation info(offset, "", 0, TInstant::Zero(), TInstant::Zero(), nullptr, nullptr, 0, "");
+            return TData({TData::TMessage(body, nullptr, info, partition)}, {}, partition);
+        }
 
     public:
         UNIT_TEST_SUITE(TTopicReaderTests)
         UNIT_TEST(TestRun_ReadOneMessage);
         UNIT_TEST(TestRun_ReadTwoMessages_With_Limit_1);
+        UNIT_TEST(TestCloseRequiresCommitAcknowledgement);
+        UNIT_TEST(TestConnectionLossFlushesJsonBeforeCommitError);
+        UNIT_TEST(TestPartitionStopWaitsForLastCommit);
+        UNIT_TEST(TestLimitSkipsQueuedDataBeforeCommitAcknowledgement);
         UNIT_TEST(TestRun_ReadMoreMessagesThanLimit_Without_Wait_NewlineDelimited);
         UNIT_TEST(TestRun_ReadMoreMessagesThanLimit_Without_Wait_NoDelimiter);
         UNIT_TEST(TestRun_ReadMessages_Output_Base64);
@@ -43,6 +75,104 @@ namespace NYdb::NConsoleClient {
                         "message1",
                     },
                     "", TTopicReaderSettings(1, false, false, {}, EMessagingFormat::SingleMessage, {}, ETransformBody::None, TDuration::Seconds(1)));
+        }
+
+        void TestCloseRequiresCommitAcknowledgement() {
+            TPersQueueV1TestServer server;
+            auto driver = server.Server->AnnoyingClient->GetDriver();
+            const TString topicPath = server.GetTopic();
+            WriteTestData(driver, topicPath, {"first", "second"});
+
+            auto settings = PrepareReadSessionSettings(topicPath);
+            // Consume acknowledgements outside the reader so it cannot observe a successful commit.
+            settings.EventHandlers_.CommitOffsetAcknowledgementHandler(
+                [](NTopic::TReadSessionEvent::TCommitOffsetAcknowledgementEvent&) {});
+            TTopicReader reader(CreateTopicReader(*driver, settings), TTopicReaderSettings(
+                1, true, false, {}, EMessagingFormat::SingleMessage, {}, ETransformBody::None, TDuration::Seconds(1)));
+            reader.Init();
+
+            TStringStream output;
+            UNIT_ASSERT_VALUES_EQUAL(reader.Run(output), EXIT_SUCCESS);
+            UNIT_ASSERT_EXCEPTION_CONTAINS(reader.Close(output, TDuration::MilliSeconds(100)), yexception,
+                                           "Timed out waiting for topic offset commit acknowledgements");
+            UNIT_ASSERT_VALUES_EQUAL(output.Str(), "first");
+        }
+
+        void TestConnectionLossFlushesJsonBeforeCommitError() {
+            const auto partition = MakeIntrusive<TPartition>(0u);
+            TTopicReader reader(nullptr, TTopicReaderSettings(
+                3, true, false, {}, EMessagingFormat::JsonArray, {ETopicMetadataField::Body}, ETransformBody::None, TDuration::Seconds(1)));
+            reader.Init();
+
+            TStringStream output;
+            auto handle = [&](TEvent::TEvent event) {
+                return reader.HandleEvent(event, output);
+            };
+
+            UNIT_ASSERT_VALUES_EQUAL(handle(TEvent::TStartPartitionSessionEvent(partition, 0, 2)), EXIT_SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(handle(Data(partition, 0, "first")), EXIT_SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(handle(TEvent::TCommitOffsetAcknowledgementEvent(partition, 1)), EXIT_SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(handle(Data(partition, 1, "second")), EXIT_SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(handle(TClosed(partition, TClosed::EReason::ConnectionLost)), EXIT_FAILURE);
+
+            UNIT_ASSERT_EXCEPTION_CONTAINS(reader.Close(output, TDuration::Zero()), yexception,
+                                           "Partition 0 closed before the commit of offset 2 was acknowledged");
+            UNIT_ASSERT_VALUES_EQUAL(output.Str(), "[{\"body\":\"first\"},{\"body\":\"second\"}]\n");
+        }
+
+        void TestPartitionStopWaitsForLastCommit() {
+            const auto active = MakeIntrusive<TPartition>(0u);
+            const auto idle = MakeIntrusive<TPartition>(1u);
+            TTopicReader reader(nullptr, TTopicReaderSettings(
+                Nothing(), true, false, {}, EMessagingFormat::NewlineDelimited, {}, ETransformBody::None, TDuration::Seconds(1)));
+            reader.Init();
+
+            TStringStream output;
+            auto handle = [&](TEvent::TEvent event) {
+                UNIT_ASSERT_VALUES_EQUAL(reader.HandleEvent(event, output), EXIT_SUCCESS);
+            };
+            handle(TEvent::TStartPartitionSessionEvent(active, 0, 3));
+            handle(TEvent::TStartPartitionSessionEvent(idle, 0, 0));
+            handle(Data(active, 0, "first"));
+            handle(Data(active, 1, "second"));
+            handle(TEvent::TStopPartitionSessionEvent(active, 0));
+            UNIT_ASSERT_VALUES_EQUAL(active->StopConfirmations, 0);
+
+            // The other partition can be released without waiting for this commit.
+            handle(TEvent::TStopPartitionSessionEvent(idle, 0));
+            UNIT_ASSERT_VALUES_EQUAL(idle->StopConfirmations, 1);
+            handle(TClosed(idle, TClosed::EReason::StopConfirmedByUser));
+
+            handle(Data(active, 2, "late"));
+            handle(TEvent::TCommitOffsetAcknowledgementEvent(active, 1));
+            UNIT_ASSERT_VALUES_EQUAL(active->StopConfirmations, 0);
+            UNIT_ASSERT_VALUES_EQUAL(active->LastCommitOffset, 2);
+            UNIT_ASSERT_VALUES_EQUAL(output.Str(), "first\nsecond\n");
+
+            handle(TEvent::TCommitOffsetAcknowledgementEvent(active, 2));
+            UNIT_ASSERT_VALUES_EQUAL(active->StopConfirmations, 1);
+            handle(TClosed(active, TClosed::EReason::StopConfirmedByUser));
+        }
+
+        void TestLimitSkipsQueuedDataBeforeCommitAcknowledgement() {
+            const auto partition = MakeIntrusive<TPartition>(0u);
+            TTopicReader reader(nullptr, TTopicReaderSettings(
+                1, true, false, {}, EMessagingFormat::SingleMessage, {}, ETransformBody::None, TDuration::Seconds(1)));
+            reader.Init();
+
+            TStringStream output;
+            auto handle = [&](TEvent::TEvent event) {
+                UNIT_ASSERT_VALUES_EQUAL(reader.HandleEvent(event, output), EXIT_SUCCESS);
+            };
+            handle(TEvent::TStartPartitionSessionEvent(partition, 0, 2));
+            handle(Data(partition, 0, "first"));
+            handle(Data(partition, 1, "second"));
+            handle(TEvent::TCommitOffsetAcknowledgementEvent(partition, 1));
+            handle(TEvent::TStopPartitionSessionEvent(partition, 1));
+
+            UNIT_ASSERT_VALUES_EQUAL(output.Str(), "first");
+            UNIT_ASSERT_VALUES_EQUAL(partition->LastCommitOffset, 1);
+            UNIT_ASSERT_VALUES_EQUAL(partition->StopConfirmations, 1);
         }
 
         void TestRun_ReadMoreMessagesThanLimit_Without_Wait_NewlineDelimited() {

@@ -19,7 +19,7 @@ namespace {
     NTable::TPartComponents Components(ui32 serial, i64 epoch = 20) {
         return {
             .PageCollectionComponents = {{
-                .LargeGlobId = NPageCollection::TLargeGlobId(11, Label(serial)),
+                .Id = NPageCollection::TLargeGlobId(11, Label(serial)),
             }},
             .Epoch = NTable::TEpoch::FromIndex(epoch),
         };

@@ -23,6 +23,15 @@ namespace NYql {
 
 namespace NNative {
 
+class TRetriableStartError {
+public:
+    void AppendAlert(TOperationProgress& progress, const TString& status = {});
+
+private:
+    TMutex Mutex_;
+    TString Message_;
+};
+
 THashMap<TString, i64> GetProgressDataStatistics(
     const NYT::TJobStatistics& operationStatistic,
     const NYT::TOperationAttributes& attributes,

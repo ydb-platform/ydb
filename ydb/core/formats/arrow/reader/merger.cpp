@@ -2,26 +2,27 @@
 #include "result_builder.h"
 #include <ydb/library/formats/arrow/permutations.h>
 #include <ydb/library/services/services.pb.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::ARROW_HELPER
 
 namespace NKikimr::NArrow::NMerger {
 
 void TMergePartialStream::PutControlPoint(const TSortableBatchPosition& point, const bool deepCopy) {
-    YDB_LOG_VERIFY(point.IsSameSortingSchema(*SortSchema),
+    YDB_LOG_VERIFY_OR_THROW(point.IsSameSortingSchema(*SortSchema),
         {"point", point.DebugJson()},
         {"schema", SortSchema->ToString()});
-    Y_ABORT_UNLESS(point.IsReverseSort() == Reverse);
-    Y_ABORT_UNLESS(++ControlPoints == 1);
+    YDB_ABORT_UNLESS_OR_THROW(point.IsReverseSort() == Reverse);
+    YDB_ABORT_UNLESS_OR_THROW(++ControlPoints == 1);
 
     SortHeap.Push(TBatchIterator(point.BuildRWPosition(false, deepCopy)));
 }
 
 void TMergePartialStream::RemoveControlPoint() {
-    Y_ABORT_UNLESS(ControlPoints == 1);
-    Y_ABORT_UNLESS(ControlPointEnriched());
-    Y_ABORT_UNLESS(--ControlPoints == 0);
-    Y_ABORT_UNLESS(SortHeap.Current().IsControlPoint());
+    YDB_ABORT_UNLESS_OR_THROW(ControlPoints == 1);
+    YDB_ABORT_UNLESS_OR_THROW(ControlPointEnriched());
+    YDB_ABORT_UNLESS_OR_THROW(--ControlPoints == 0);
+    YDB_ABORT_UNLESS_OR_THROW(SortHeap.Current().IsControlPoint());
     SortHeap.RemoveTop();
 }
 
@@ -31,7 +32,7 @@ void TMergePartialStream::CheckSequenceInDebug(const TRWSortableBatchPosition& n
         const bool linearExecutionCorrectness = nextKeyColumnsPosition.Compare(*CurrentKeyColumns) == std::partial_ordering::greater;
         if (!linearExecutionCorrectness) {
             const bool newSegmentScan = nextKeyColumnsPosition.GetPosition() == 0;
-            YDB_LOG_VERIFY(newSegmentScan && nextKeyColumnsPosition.Compare(*CurrentKeyColumns) == std::partial_ordering::less,
+            YDB_LOG_VERIFY_OR_THROW(newSegmentScan && nextKeyColumnsPosition.Compare(*CurrentKeyColumns) == std::partial_ordering::less,
                 {"mergeDebug", DebugJson()},
                 {"currentExt", nextKeyColumnsPosition.DebugJson()},
                 {"newSegmentScan", newSegmentScan});
@@ -43,20 +44,24 @@ void TMergePartialStream::CheckSequenceInDebug(const TRWSortableBatchPosition& n
 #endif
 }
 
-std::shared_ptr<arrow::Table> TMergePartialStream::SingleSourceDrain(const TSortableBatchPosition& readTo, const bool includeFinish, std::optional<TCursor>* lastResultPosition) {
+TConclusion<std::shared_ptr<arrow::Table>> TMergePartialStream::SingleSourceDrain(const TSortableBatchPosition& readTo, const bool includeFinish, std::optional<TCursor>* lastResultPosition) try {
     std::shared_ptr<arrow::Table> result;
     if (SortHeap.Empty()) {
         return result;
     }
     const ui32 startPos = SortHeap.Current().GetKeyColumns().GetPosition();
-    const TSortableBatchPosition::TFoundPosition pos = SortHeap.MutableCurrent().SkipToLower(readTo);
+    const auto posConclusion = SortHeap.MutableCurrent().SkipToLower(readTo);
+    if (posConclusion.IsFail()) {
+        return posConclusion.GetError();
+    }
+    const auto& pos = *posConclusion;
     bool finished = false;
     const i32 delta = Reverse ? startPos - pos.GetPosition() : pos.GetPosition() - startPos;
     if (delta == 0 && pos.IsGreater()) {
-        return nullptr;
+        return std::shared_ptr<arrow::Table>();
     }
     bool include = false;
-    YDB_LOG_VERIFY(delta >= 0);
+    YDB_LOG_VERIFY_OR_THROW(delta >= 0);
     if (pos.IsEqual()) {
         if (includeFinish) {
             finished = !SortHeap.MutableCurrent().Next();
@@ -96,7 +101,7 @@ std::shared_ptr<arrow::Table> TMergePartialStream::SingleSourceDrain(const TSort
         }
     }
 #ifndef NDEBUG
-    NArrow::TStatusValidator::Validate(result->ValidateFull());
+    NArrow::TStatusValidator::ValidateOrThrow(result->ValidateFull());
 #endif
 
     if (Reverse) {
@@ -118,6 +123,8 @@ std::shared_ptr<arrow::Table> TMergePartialStream::SingleSourceDrain(const TSort
             {"heap", SortHeap.Current().GetKeyColumns().DebugJson().GetStringRobust()});
     }
     return result;
+} catch (const NConclusion::TVerifyFailedException& e) {
+    return TConclusionStatus::Fail(e.what());
 }
 
 std::vector<std::shared_ptr<arrow::RecordBatch>> TMergePartialStream::DrainAllParts(const TIntervalPositions& positions,
@@ -144,9 +151,9 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> TMergePartialStream::DrainAllPa
     return result;
 }
 
-ui64 TMergePartialStream::SkipToBound(const TSortableBatchPosition& pos, const bool lower) {
+TConclusion<ui64> TMergePartialStream::SkipToBound(const TSortableBatchPosition& pos, const bool lower) try {
     if (SortHeap.Empty()) {
-        return 0;
+        return ui64(0);
     }
     YDB_LOG_DEBUG("",
         {"pos", pos.DebugJson().GetStringRobust()},
@@ -163,8 +170,12 @@ ui64 TMergePartialStream::SkipToBound(const TSortableBatchPosition& pos, const b
 
         const ui64 currentPosIndex = SortHeap.Current().GetPositionIndex();
         const ui64 sourceId = SortHeap.Current().GetSourceId();
-        const TSortableBatchPosition::TFoundPosition skipPos = SortHeap.MutableCurrent().SkipToLower(pos);
-        YDB_LOG_VERIFY(SortHeap.Current().GetSourceId() == sourceId);
+        const auto skipConclusion = SortHeap.MutableCurrent().SkipToLower(pos);
+        if (skipConclusion.IsFail()) {
+            return skipConclusion.GetError();
+        }
+        const auto& skipPos = *skipConclusion;
+        YDB_LOG_VERIFY_OR_THROW(SortHeap.Current().GetSourceId() == sourceId);
         recordsSkipped += SortHeap.Current().GetPositionIndex() - currentPosIndex;
         YDB_LOG_DEBUG("",
             {"pos", pos.DebugJson().GetStringRobust()},
@@ -189,5 +200,7 @@ ui64 TMergePartialStream::SkipToBound(const TSortableBatchPosition& pos, const b
         }
     }
     return recordsSkipped;
+} catch (const NConclusion::TVerifyFailedException& e) {
+    return TConclusionStatus::Fail(e.what());
 }
 }

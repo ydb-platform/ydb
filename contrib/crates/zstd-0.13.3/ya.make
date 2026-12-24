@@ -42,7 +42,7 @@ CRATE_INPUTS(
 CRATE_FLAGS(--cap-lints=allow)
 
 PEERDIR(
-    contrib/crates/zstd-safe-7.3.0
+    contrib/crates/zstd-safe-7.4.2
 )
 
 LICENSE("MIT")

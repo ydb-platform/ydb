@@ -1,0 +1,5 @@
+SELECT
+    'America/Argentina/ComodRivadavia' AS value
+FROM
+    Input
+;

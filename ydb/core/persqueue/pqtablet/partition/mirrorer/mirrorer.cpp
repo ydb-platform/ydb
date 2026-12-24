@@ -544,6 +544,20 @@ void TMirrorer::TryToSplitMerge(const TActorContext& ctx) {
     for (const auto& p : EndPartitionSessionEvent->GetChildPartitionIds()) {
         relation->AddChildPartitionIds(p);
     }
+    const auto& ranges = EndPartitionSessionEvent->GetChildPartitionKeyRanges();
+    if (relation->ChildPartitionIdsSize() == 2 && ranges.size() == 2) {
+        // SchemeShard assigns the first child ID to the lower range.
+        for (size_t left : {0u, 1u}) {
+            const auto& boundary = ranges[left].ToBound;
+            if (boundary && !boundary->empty() && boundary == ranges[1 - left].FromBound) {
+                request->Record.SetSplitBoundary(TString{*boundary});
+                if (left == 1) {
+                    relation->MutableChildPartitionIds()->SwapElements(0, 1);
+                }
+                break;
+            }
+        }
+    }
     Send(PartitionActor, std::move(request));
     EndPartitionSessionEvent = std::nullopt;
 }
@@ -828,6 +842,18 @@ void TMirrorer::AddMessagesToQueue(std::vector<TPersQueueReadEvent::TDataReceive
                 }
                 if (replicationData.HasConfig()) {
                     NewTabletConfig = std::move(*replicationData.MutableConfig());
+
+                    // A later config change replays cached offsets. Do not replay a dropped
+                    // consumer's progress if the source reuses its name.
+                    y_absl::flat_hash_set<TStringBuf> consumers;
+                    for (const auto& consumer : NewTabletConfig->GetConsumers()) {
+                        consumers.insert(consumer.GetName());
+                    }
+                    const auto dropped = [&](const auto& entry) {
+                        return !consumers.contains(entry.first);
+                    };
+                    y_absl::erase_if(OffsetsByConsumers, dropped);
+                    y_absl::erase_if(ReplicatedOffsetsByConsumers, dropped);
                 }
             } else {
                 LOG_E("Failed to parse replication service message", {"payloadSize", msg.GetData().size()});

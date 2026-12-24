@@ -216,6 +216,17 @@ void TSchemeShard::TIndexBuilder::TTxBase::Send(TActorId dst, THolder<IEventBase
 }
 
 void TSchemeShard::TIndexBuilder::TTxBase::AllocateTxId(TIndexBuildId buildId) {
+    if (const auto* buildInfoPtr = Self->IndexBuilds.FindPtr(buildId)) {
+        auto& buildInfo = *buildInfoPtr->get();
+        if (buildInfo.TxIdAllocationRequested) {
+            YDB_LOG_DEBUG(LogPrefix << "AllocateTxId already in flight",
+                {"buildId", buildId},
+            );
+            return;
+        }
+        buildInfo.TxIdAllocationRequested = true;
+    }
+
     YDB_LOG_DEBUG(LogPrefix << "AllocateTxId",
         {"buildId", buildId},
     );

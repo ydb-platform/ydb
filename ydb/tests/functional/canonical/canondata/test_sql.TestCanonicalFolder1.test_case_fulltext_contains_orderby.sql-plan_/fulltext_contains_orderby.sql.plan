@@ -24,12 +24,12 @@
                         "PlanNodeId": 4,
                         "Plans": [
                             {
-                                "Node Type": "Merge",
+                                "Node Type": "UnionAll",
                                 "PlanNodeId": 3,
                                 "PlanNodeType": "Connection",
                                 "Plans": [
                                     {
-                                        "Node Type": "TopSort",
+                                        "Node Type": "Limit",
                                         "Operators": [
                                             {
                                                 "Inputs": [
@@ -38,8 +38,7 @@
                                                     }
                                                 ],
                                                 "Limit": "1001",
-                                                "Name": "TopSort",
-                                                "TopSortBy": "row.Key"
+                                                "Name": "Limit"
                                             }
                                         ],
                                         "PlanNodeId": 2,
@@ -51,10 +50,12 @@
                                                         "Columns": "Key, Text",
                                                         "Index": "fulltext_idx",
                                                         "Inputs": [],
+                                                        "ItemsLimit": "\"1001\"",
                                                         "Name": "ReadFullTextIndex",
                                                         "Query": "\"cats\"",
                                                         "QueryColumns": "Text",
                                                         "SearchTerms": "cats",
+                                                        "Sorted": true,
                                                         "Table": "/local/base_fulltext_contains_orderby_sql_plan/FullTextTable"
                                                     }
                                                 ],
@@ -62,9 +63,6 @@
                                             }
                                         ]
                                     }
-                                ],
-                                "SortColumns": [
-                                    "Key (Asc)"
                                 ]
                             }
                         ]

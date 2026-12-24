@@ -642,10 +642,18 @@ Y_UNIT_TEST_SUITE(BridgeSkipperPolicy) {
         TConfirmations confirmations;
         std::map<TString, TPileVerdict> verdicts = {{"a", Verdict(EPileVerdict::Failed)}};
         confirmations.Update(ViewAt(7), verdicts, At(100));
-        verdicts["a"] = Verdict(EPileVerdict::Lost, 120);
+        verdicts["a"] = Verdict(EPileVerdict::Lost, 110);
         confirmations.Update(ViewAt(7), verdicts, At(110));
+        UNIT_ASSERT(!confirmations.IsConfirmed("a", TDuration::Seconds(20)));
+
+        verdicts["a"].NewestEvidenceSentAt = At(119);
+        confirmations.Update(ViewAt(7), verdicts, At(120));
+        UNIT_ASSERT(!confirmations.IsConfirmed("a", TDuration::Seconds(20)));
+
+        verdicts["a"].NewestEvidenceSentAt = At(120);
+        confirmations.Update(ViewAt(7), verdicts, At(121));
         UNIT_ASSERT(confirmations.IsConfirmed("a", TDuration::Seconds(20)));
-        ui64 now = 120;
+        ui64 now = 130;
         for (const auto nonDown : {EPileVerdict::Unknown, EPileVerdict::Healthy, EPileVerdict::Replicating}) {
             verdicts["a"].Verdict = nonDown;
             confirmations.Update(ViewAt(7), verdicts, At(now));
@@ -744,6 +752,9 @@ Y_UNIT_TEST_SUITE(BridgeSkipperPolicy) {
         AssertBlocked(input.DecideAt(), EBlockerReason::NoCandidate);
         input.Health.Piles["b"].OwnFallback = true;
         AssertUpdate(input.DecideAt(), {{"a", EPileState::Disconnected}, {"b", EPileState::Primary}});
+        input.Health.Piles["b"].SelfQuorum = false;
+        AssertBlocked(input.DecideAt(), EBlockerReason::NoCandidate);
+        input.Health.Piles["b"].SelfQuorum = true;
         input.Health.Piles["b"].FallbackRed = true;
         AssertBlocked(input.DecideAt(), EBlockerReason::NoCandidate);
         input.Health.Piles["b"].FallbackRed = false;
@@ -827,8 +838,7 @@ Y_UNIT_TEST_SUITE(BridgeSkipperPolicy) {
         input.Confirmations.Update(input.View, input.Health.Piles, At(120));
         auto decision = input.DecideAt();
         UNIT_ASSERT(decision.Kind == EDecisionKind::Confirming);
-        UNIT_ASSERT(decision.Reason.Contains("b"));
-        UNIT_ASSERT(decision.Reason.Contains("c"));
+        UNIT_ASSERT_VALUES_EQUAL(decision.Reason, "CONFIRMING: 'c'");
         UNIT_ASSERT(!decision.Plan);
         input.Health.Piles["c"].NewestEvidenceSentAt = At(121);
         input.Confirmations.Update(input.View, input.Health.Piles, At(140));
@@ -1310,8 +1320,11 @@ Y_UNIT_TEST_SUITE(TLifecyclePlanning) {
             c.Confirmations, stable, {}, c.Endpoints).Plan);
         selection.View->Pending.reset();
         selection.View->Piles["d"] = EPileState::NotSynchronized;
-        UNIT_ASSERT(!PlanLifecycle(EOperationKind::Rejoin, "d", selection, c.Health,
-            c.Confirmations, stable, {}, c.Endpoints).Plan);
+        c.Health.Piles["d"] = Verdict(EPileVerdict::Replicating);
+        const auto repeated = PlanLifecycle(EOperationKind::Rejoin, "d", selection, c.Health,
+            c.Confirmations, stable, {}, c.Endpoints);
+        UNIT_ASSERT(!repeated.Plan);
+        UNIT_ASSERT_VALUES_EQUAL(repeated.Reason, "Rejoin requires DISCONNECTED; repeating it resets synchronization");
     }
 }
 

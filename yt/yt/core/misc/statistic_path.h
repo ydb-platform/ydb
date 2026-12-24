@@ -65,8 +65,8 @@ TError CheckStatisticPath(const TStatisticPathType& path);
 //! and returns a `TStatisticPath` built from it if it is. Returns an error with explanation otherwise.
 TErrorOr<TStatisticPath> ParseStatisticPath(const TStatisticPathType& path);
 
-//! Replaces all `/` in `path` with `Delimiter` and calls ParseStatisticPath.
-TErrorOr<TStatisticPath> SlashedStatisticPath(const TStatisticPathType& path);
+//! Replaces all `/` in `path` with `Delimiter` and parses the resulting statistic path, throwing on error.
+TStatisticPath ParseSlashedStatisticPath(const TStatisticPathType& path);
 
 // TODO(pavook) constexpr when constexpr std::string arrives.
 class TStatisticPath

@@ -14,6 +14,7 @@
 #include <ydb/core/tx/columnshard/engines/reader/simple_reader/iterator/sys_view/portions/schema.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/meta.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/portions/extractor/default.h>
+#include <ydb/core/tx/columnshard/engines/storage/optimizer/abstract/optimizer.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/transactions/operators/backup.h>
 #include <ydb/core/tx/columnshard/transactions/operators/restore.h>
@@ -27,6 +28,7 @@
 
 #include <ydb/public/lib/value/value.h>
 
+#include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 namespace NKikimr::NTxUT {
@@ -89,6 +91,9 @@ void TTester::Setup(TTestActorRuntime& runtime, TVector<TIntrusivePtr<NFake::TPr
     app.AddDomain(domain.Release());
     const bool mockDisk = !dsProxies.empty();
     SetupTabletServices(runtime, &app, mockDisk, {}, nullptr, false, std::move(dsProxies));
+    if (!runtime.IsRealThreads()) {
+        SetFakeMediatorAutoAdvance(runtime, true);
+    }
 
     // No LongTxService actor is created in this basic test runtime, so install a stand-in registry with a
     // live OldestCollectionTime; otherwise TRegistryScanSnapshotGuard sees a frozen Zero freshness and
@@ -562,7 +567,14 @@ void TTestSchema::InitSchema(const std::vector<NArrow::NTest::TTestColumn>& colu
         auto* plannerConstructor = schema->MutableOptions()->MutableCompactionPlannerConstructor();
         plannerConstructor->SetClassName(*specials.CompactionPlanner);
         if (*specials.CompactionPlanner == "tiling++") {
-            plannerConstructor->MutableTiling()->SetJson("{}");
+            plannerConstructor->MutableTiling()->SetJson(specials.CompactionPlannerFeatures);
+        } else if (*specials.CompactionPlanner == "tiling-s") {
+            // Through the planner's own constructor, the way a DDL request stores the settings.
+            NJson::TJsonValue features;
+            UNIT_ASSERT(NJson::ReadJsonFastTree(specials.CompactionPlannerFeatures, &features));
+            const auto constructor = NOlap::NStorageOptimizer::IOptimizerPlannerConstructor::BuildDefault(*specials.CompactionPlanner);
+            constructor->DeserializeFromJson(features).Validate();
+            constructor->SerializeToProto(*plannerConstructor);
         } else if (*specials.CompactionPlanner == "lc-buckets") {
             plannerConstructor->MutableLCBuckets();   // the default levels
         } else {

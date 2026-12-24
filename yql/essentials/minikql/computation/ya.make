@@ -60,6 +60,11 @@ CFLAGS(
 
 ENDIF()
 
+PEERDIR_FROM_POLICY(
+    ALLOW
+    yt/spark/yql-udf-plugin/native$
+)
+
 END()
 
 RECURSE(
@@ -70,4 +75,5 @@ RECURSE(
 RECURSE_FOR_TESTS(
     llvm16/ut
     test_support
+    benchmark
 )

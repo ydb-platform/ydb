@@ -5,6 +5,10 @@
 #include <yql/essentials/core/services/yql_transform_pipeline.h>
 #include <yql/essentials/core/dq_integration/yql_dq_integration.h>
 
+#include <util/memory/pool.h>
+
+#include <optional>
+
 namespace NYql {
 
 using namespace NKikimr;
@@ -246,6 +250,8 @@ TKqpReadTableFullTextIndexSettings TKqpReadTableFullTextIndexSettings::Parse(con
         if (name == TKqpReadTableFullTextIndexSettings::ItemsLimitSettingName) {
             YQL_ENSURE(tuple.Value().IsValid());
             settings.ItemsLimit = tuple.Value().Cast().Ptr();
+        } else if (name == TKqpReadTableSettings::SortedSettingName) {
+            settings.SetSorting(ERequestSorting::ASC);
         } else if (name == TKqpReadTableFullTextIndexSettings::SkipLimitSettingName) {
             YQL_ENSURE(tuple.Value().IsValid());
             settings.SkipLimit = tuple.Value().Cast().Ptr();
@@ -283,7 +289,11 @@ TKqpReadTableFullTextIndexSettings TKqpReadTableFullTextIndexSettings::Parse(con
 
 NNodes::TCoNameValueTupleList TKqpReadTableFullTextIndexSettings::BuildNode(TExprContext& ctx, TPositionHandle pos) const {
     TVector<TCoNameValueTuple> settings;
-    settings.reserve(2);
+    settings.reserve(9 + PrefixColumns.size()); // Up to nine scalar settings and one tuple per prefix column.
+
+    if (IsSorted()) {
+        settings.emplace_back(Build<TCoNameValueTuple>(ctx, pos).Name().Build(TKqpReadTableSettings::SortedSettingName).Done());
+    }
 
     if (ItemsLimit) {
         settings.emplace_back(Build<TCoNameValueTuple>(ctx, pos)
@@ -761,9 +771,20 @@ TKqpReadTableExplainPrompt TKqpReadTableExplainPrompt::Parse(const NNodes::TCoNa
     return prompt;
 }
 
-TString KqpExprToPrettyString(const TExprNode& expr, TExprContext& ctx) {
+TString KqpExprToPrettyString(const TExprNode& expr, TExprContext& ctx, bool enableCompilerOptimizations) {
     try {
+        // Conversion tables and AST nodes live only until printing finishes.
+        // Release their allocations together; the expression owns atom text
+        // for the entire conversion and printing interval.
+        std::optional<TMemoryPool> pool;
+        std::optional<TMemoryPoolAllocator> allocator;
         TConvertToAstSettings settings;
+        if (enableCompilerOptimizations) {
+            pool.emplace(4096);
+            allocator.emplace(&*pool);
+            settings.Allocator = &*allocator;
+            settings.RefAtoms = true;
+        }
         settings.AllowFreeArgs = true;
         settings.NoInlineFunc = [] (const TExprNode& exprNode) {
             TExprBase node(&exprNode);
@@ -799,8 +820,8 @@ TString KqpExprToPrettyString(const TExprNode& expr, TExprContext& ctx) {
     }
 }
 
-TString KqpExprToPrettyString(const TExprBase& expr, TExprContext& ctx) {
-    return KqpExprToPrettyString(expr.Ref(), ctx);
+TString KqpExprToPrettyString(const TExprBase& expr, TExprContext& ctx, bool enableCompilerOptimizations) {
+    return KqpExprToPrettyString(expr.Ref(), ctx, enableCompilerOptimizations);
 }
 
 TString PrintKqpStageOnly(const TDqStageBase& stage, TExprContext& ctx) {

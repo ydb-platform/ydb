@@ -59,12 +59,7 @@ protected:
 
         LevelSegment->AssignedSstId = SstId;
 
-        auto ratio = MakeIntrusive<NHullComp::TSstRatio>();
-        ratio->IndexItemsTotal = ratio->IndexItemsKeep = info.Items;
-        ratio->IndexBytesTotal = ratio->IndexBytesKeep = info.IdxTotalSize;
-        ratio->InplacedDataTotal = ratio->InplacedDataKeep = 0;
-        ratio->HugeDataTotal = ratio->HugeDataKeep = 0;
-        LevelSegment->StorageRatio.Set(ratio, TInstant::Zero());
+        LevelSegment->ResetStorageRatio();
 
         TIdxDiskPlaceHolder placeHolder(SstId);
         placeHolder.Info = info;
@@ -125,7 +120,7 @@ public:
             return {};
         }
 
-        auto msg = std::make_unique<TEvAddFullSyncSsts>();
+        auto msg = NActors::MakeEventUnique<TEvAddFullSyncSsts>();
         msg->CommitChunks = std::move(Chunks);
         msg->LevelSegments = std::move(LevelSegments);
         msg->SstWriterId = sstWriterId;

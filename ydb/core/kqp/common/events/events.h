@@ -272,6 +272,7 @@ struct TEvKqp {
         virtual size_t Size() const = 0;
         virtual size_t Bytes() const = 0;
         virtual size_t MaxBytes() const = 0;
+        virtual bool IsEnabled() const = 0;
     };
 
     using IVectorIndexLevelsCachePtr = TIntrusivePtr<IVectorIndexLevelsCache>;

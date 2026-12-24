@@ -562,7 +562,7 @@ Y_UNIT_TEST_SUITE(TFetchRequestTests) {
 
     // ---- P2: flags / RL / consumer ----
 
-    Y_UNIT_TEST(ReadTimestampMsAndCanReadBatches) {
+    Y_UNIT_TEST(ReadTimestampMsAndSupportedBatchCodecs) {
         auto setup = std::make_shared<TTopicSdkTestSetup>(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
         EnableFetchLogs(*setup);
         auto& runtime = setup->GetRuntime();
@@ -574,7 +574,7 @@ Y_UNIT_TEST_SUITE(TFetchRequestTests) {
         const ui64 readTs = 123456;
         TPartitionFetchRequest part{"/Root/topic1", 0, 0, 10000, readTs};
         auto settings = MakeSettings({part});
-        settings.CanReadBatches = true;
+        settings.SupportedBatchCodecs = {Ydb::Topic::CODEC_BATCH_KAFKA};
 
         auto ev = Fetch(runtime, settings);
         UNIT_ASSERT_VALUES_EQUAL_C(ev->Status, Ydb::StatusIds::SUCCESS, ev->Message);

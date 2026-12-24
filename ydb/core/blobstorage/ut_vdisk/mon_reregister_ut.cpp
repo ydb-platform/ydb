@@ -49,7 +49,7 @@ Y_UNIT_TEST_SUITE(TMonitoring) {
             STR << "MyWorker Bootstrap: Incarnation: " << Incarnation << "\n";
 
             Become(&TThis::StateFunc);
-            ctx.Send(ParentId, new TEvents::TEvCompleted()); // notify parent about successfull start
+            ctx.Send(ParentId, NActors::NewEvent<TEvents::TEvCompleted>()); // notify parent about successfull start
         }
 
         void HandlePoison(const TActorContext &ctx) {
@@ -63,7 +63,7 @@ Y_UNIT_TEST_SUITE(TMonitoring) {
                 DIV_CLASS("alert alert-error") {str << "Incarnation: " << Incarnation;}
             }
 
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
 
         }
 

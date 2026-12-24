@@ -1,0 +1,5 @@
+SELECT
+    AsTuple(0l, Just(EvaluateExpr(Unwrap(ListConcat(ListReplicate('a', 128u))))), AsList(-1l, 0l, 1l)) AS operand
+FROM
+    Input
+;

@@ -13,7 +13,6 @@ PY_SRCS(
     package_manager.py
     platform.py
     timeit.py
-    utils.py
 )
 
 PEERDIR(

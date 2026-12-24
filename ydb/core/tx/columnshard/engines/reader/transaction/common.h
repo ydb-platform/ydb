@@ -5,6 +5,12 @@
 
 namespace NKikimr::NOlap::NReader {
 
+const TVersionedPresetSchemas& GetVersionedSchemas(NColumnShard::TColumnShard& shard);
+
+void RegisterScanReadRange(NColumnShard::TColumnShard& shard, ui64 lockId, const TScanTarget& target);
+bool IsScanLockActive(const NColumnShard::TColumnShard& shard, ui64 lockId, const std::shared_ptr<NColumnShard::TLockSharingInfo>& scanLock);
+void SendScanLockInvalidated(ui64 tabletId, const TActorId& recipient, ui32 scanGen, const TActorContext& ctx);
+
 // Tells the scan initiator that the scan could not be started. `problem` names the step that failed,
 // `details` explains why.
 void SendScanError(const ui64 tabletId, const TActorId& scanComputeActor, const ui32 scanGen, const TString& table, const TString& problem,

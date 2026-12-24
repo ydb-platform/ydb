@@ -31,15 +31,26 @@ function draw(){
  const labels=values=>(values||[]).map(label=>label.name+'='+label.value).join(', ');
  function entries(id,values){$(id).replaceChildren();for(const [label,value] of values)$(id).append(text('dt',label),text('dd',value===undefined?'Unavailable':String(value)));}
  function drawLines(){
-  if(!data)return;const needle=$('filter').value.toLowerCase();$('lines').replaceChildren();
-  for(const line of data.lines){if(selectedLine!==null&&String(line.id)!==String(selectedLine))continue;if(!(line.name+' '+line.fields.map(field=>field.name).join(' ')+' '+labels(line.labels)).toLowerCase().includes(needle))continue;const row=document.createElement('tr'),name=text('td',line.name),dot=text('span','');dot.className='ymc-dot';dot.style.background=allocation.getColor('line-'+line.id);name.prepend(dot);row.addEventListener('pointerenter',()=>allocation.highlight('line-'+line.id));row.addEventListener('pointerleave',()=>allocation.highlight(null));row.append(text('td',line.id),name);const metrics=document.createElement('td');for(const metric of new Set(line.fields.map(field=>field.name))){const link=text('a',metric);link.href='metrics?'+new URLSearchParams({metric});metrics.append(link);}row.append(metrics,text('td',line.fields.length),text('td',labels(line.labels)),text('td',line.frontend),text('td',line.chunks??'Unavailable'),text('td',(line.closed?'Closed':'Active')+(line.readable?'':' / Unsupported')));$('lines').append(row);}
+  if(!data)return;
+  const filter=$('filter'),truncated=data.lines.some(line=>line.fields_truncated);
+  let note=$('fields-note');
+  if(truncated&&!note){
+   note=text('p','Some series counts are incomplete. Metric-name search only covers the fields returned by the server.');
+   note.id='imo-fields-note';note.setAttribute('role','status');filter.after(note);
+  }
+  if(note)note.hidden=!truncated;
+  const needle=filter.value.toLowerCase();$('lines').replaceChildren();
+  for(const line of data.lines){if(selectedLine!==null&&String(line.id)!==String(selectedLine))continue;if(!(line.name+' '+line.fields.map(field=>field.name).join(' ')+' '+labels(line.labels)).toLowerCase().includes(needle))continue;const row=document.createElement('tr'),name=text('td',line.name),dot=text('span','');dot.className='ymc-dot';dot.style.background=allocation.getColor('line-'+line.id);name.prepend(dot);row.addEventListener('pointerenter',()=>allocation.highlight('line-'+line.id));row.addEventListener('pointerleave',()=>allocation.highlight(null));row.append(text('td',line.id),name);const metrics=document.createElement('td');for(const metric of new Set(line.fields.map(field=>field.name))){const link=text('a',metric);link.href='metrics?'+new URLSearchParams({metric});metrics.append(link);}row.append(metrics,text('td',line.fields_truncated?line.fields.length+'+':line.fields.length),text('td',labels(line.labels)),text('td',line.frontend),text('td',line.chunks??'Unavailable'),text('td',(line.closed?'Closed':'Active')+(line.readable?'':' / Unsupported')));$('lines').append(row);}
  }
 
 function drawRegistry(){
  const c=data.config,s=data.stats;$('summary').replaceChildren();
- allocation.setData({capacity:Math.floor(c.memory_bytes/c.chunk_size_bytes),free:s.free_chunks,segments:data.lines.map(line=>({key:'line-'+line.id,lineId:line.id,name:line.name,label:line.name+(labels(line.labels)?' · '+labels(line.labels):'')+' (#'+line.id+')',value:line.chunks}))});
+ // GetStats reports UsedChunks = ChunkCount - FreeChunks. Use the actual pool size.
+ const capacity=s.free_chunks+s.used_chunks;
+ const lineLimit=c.max_lines===0?Math.floor(capacity/2)+' (auto)':c.max_lines;
+ allocation.setData({capacity,free:s.free_chunks,segments:data.lines.map(line=>({key:'line-'+line.id,lineId:line.id,name:line.name,label:line.name+(labels(line.labels)?' · '+labels(line.labels):'')+' (#'+line.id+')',value:line.chunks}))});
    for(const value of ['Memory '+(s.memory_used_bytes/1048576).toFixed(2)+' / '+(c.memory_bytes/1048576).toFixed(2)+' MiB','Lines '+s.lines,'Closed lines '+s.closed_lines,'Append failures '+s.append_failures_total]){const item=text('div',value);item.className='imo-summary-item';$('summary').append(item);}
-   entries('config',[['Memory limit',c.memory_bytes+' bytes'],['Chunk size',c.chunk_size_bytes+' bytes'],['Line limit',c.max_lines],['Pending request limit',c.max_pending_requests],['Allowed prefixes',c.allowed_prefixes.join(', ')],['Common labels',labels(data.common_labels)]]);
+   entries('config',[['Memory limit',c.memory_bytes+' bytes'],['Chunk size',c.chunk_size_bytes+' bytes'],['Line limit',lineLimit],['Pending request limit',c.max_pending_requests],['Allowed prefixes',c.allowed_prefixes.join(', ')],['Common labels',labels(data.common_labels)]]);
    entries('storage',[['Committed bytes',s.committed_bytes],['Free chunks',s.free_chunks],['Used chunks',s.used_chunks],['Sealed chunks',s.sealed_chunks],['Writable chunks',s.writable_chunks],['Retiring chunks',s.retiring_chunks]]);drawLines();
 }
 async function refresh(){

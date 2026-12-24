@@ -78,11 +78,15 @@ public:
         const TIndexBuilds& indexBuilds,
         ui64 committingWriteTxId,
         const TRowVersion& alreadyCommittedVersion);
+    TWriteTxAssignment AssignSharedWriteTx(const TPendingWriteVersions& pendingVersions);
+    void JoinEarliestWriteTx(const TPendingWriteVersions& pendingVersions);
     std::optional<TAssignedWriteTx> AssignIndexWriteTx(
         const TRowVersion& version,
         const TRowVersion& joinVersion,
         ui64 committingWriteTxId);
     bool StartIndexJoin(const TRowVersion& joinVersion);
+    // Drops the join write tx and the ones opened after it for an abandoned index join.
+    void DropIndexJoin(const TRowVersion& joinVersion, ui64 committingWriteTxId);
 
     std::optional<TAssignedWriteTx> GetWriteTxToCommit() const;
     std::optional<TAssignedWriteTx> FindWriteTx(ui64 writeTxId) const;
@@ -96,6 +100,7 @@ private:
     std::optional<TAssignedWriteTx> FindOrOpenTableWriteTx(
         const TRowVersion& version,
         bool matchLaterWriteTx);
+    std::optional<TAssignedWriteTx> FindOrExtendSharedWriteTx(const TRowVersion& version);
     bool CoverOverflowVersions(
         const TRowVersion& lastOverflowVersion,
         const TIndexBuilds& indexBuilds,

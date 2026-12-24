@@ -11,7 +11,14 @@
 
 #include <library/cpp/yson/writer.h>
 
+#include <util/generic/buffer.h>
+#include <util/generic/size_literals.h>
+
 namespace NYT {
+
+////////////////////////////////////////////////////////////////////////////////
+
+constexpr size_t FragmentFlushThreshold = 64_KB;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -85,7 +92,7 @@ void TNodeTableWriter::Abort()
 
 TNodeTableFragmentWriter::TNodeTableFragmentWriter(std::unique_ptr<IOutputStreamWithResponse> output, ::NYson::EYsonFormat format)
     : Output_(std::move(output))
-    , Writer_(std::make_unique<::NYson::TYsonWriter>(Output_.get(), format, NYT::NYson::EYsonType::ListFragment))
+    , Writer_(std::make_unique<::NYson::TYsonWriter>(&Rows_, format, NYT::NYson::EYsonType::ListFragment))
 { }
 
 TWriteTableFragmentResult TNodeTableFragmentWriter::GetWriteFragmentResult() const
@@ -96,10 +103,24 @@ TWriteTableFragmentResult TNodeTableFragmentWriter::GetWriteFragmentResult() con
 void TNodeTableFragmentWriter::AddRow(const TNode& row)
 {
     WriteRow(Writer_.get(), row);
+    // The RPC proxy flushes its value consumer after each block, so a block must end at a row boundary.
+    if (Rows_.Buffer().Size() >= FragmentFlushThreshold) {
+        FlushRows();
+    }
+}
+
+void TNodeTableFragmentWriter::FlushRows()
+{
+    auto& buffer = Rows_.Buffer();
+    if (!buffer.Empty()) {
+        Output_->Write(buffer.Data(), buffer.Size());
+        buffer.Clear();
+    }
 }
 
 void TNodeTableFragmentWriter::Finish()
 {
+    FlushRows();
     Output_->Finish();
 }
 

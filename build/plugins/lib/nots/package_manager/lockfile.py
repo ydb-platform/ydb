@@ -13,6 +13,7 @@ except Exception:
 
 LOCKFILE_VERSION = "lockfileVersion"
 WS_PREFIX = "workspace:"
+LINK_REFERENCE = re.compile(r"^link:|(?:^|\()(?:@[^/()]+/)?[^@/():]+@link:")
 
 
 class LockfilePackageMetaInvalidError(RuntimeError):
@@ -65,33 +66,6 @@ class PnpmLockfileHelper:
 
         return package_id
 
-    @staticmethod
-    def package_name_from_package_id(package_id):
-        """
-        In v9 we have "packages" with keys like "@optional_scope/package_name@version".
-        e.g. '@babel/plugin-syntax-class-properties@7.12.13'
-        In v9 we have "dependencies" with keys like "@optional_scope/package_name".
-        e.g. '@babel/plugin-syntax-class-properties'
-        So we need to take only the part before last '@', and we can have one '@' for scope:
-
-        Args:
-            package_id (str): package_id from v9 lockfile.
-
-        Raises:
-            Exception: in case of invalid package_id
-
-        Returns:
-            str: package_name that can be used in v9 lockfile
-        """
-        package_specifier_elements = package_id.split("@", 3)
-        if len(package_specifier_elements) > 1:
-            package_specifier_elements.pop(-1)
-        package_name = "@".join(package_specifier_elements)
-        if not package_name:
-            raise Exception(f"Can't get package name from package id: '{package_id}'")
-
-        return package_name
-
 
 class Lockfile(object):
     @classmethod
@@ -126,6 +100,7 @@ class Lockfile(object):
         # Packages without dependencies may omit the lockfile or keep an empty one.
         self.data = {LOCKFILE_VERSION: "9.0"} if data is None or data == {} else data
         self._validate_version()
+        self._validate_no_link_protocol()
 
     def _validate_version(self):
         version = (
@@ -139,16 +114,23 @@ class Lockfile(object):
             )
         self.data[LOCKFILE_VERSION] = "9.0"
 
-    def write(self, path=None):
-        """
-        :param path: path to store lockfile, defaults to original path
-        :type path: str
-        """
-        if path is None:
-            path = self.path
+    def _validate_no_link_protocol(self):
+        # A link can appear as a specifier, a resolved version, or in a pnpm package or peer ID.
+        def find_link(value, location):
+            if isinstance(value, str) and LINK_REFERENCE.search(value):
+                raise ValueError(
+                    f"{self.path}: {location} uses unsupported protocol in {value!r}. "
+                    "Remove link: dependencies. If the project has no dependencies or overrides, "
+                    "remove the stale pnpm-lock.yaml. Otherwise, regenerate it with "
+                    "`ya tool nots install --lockfile-only`."
+                )
+            if isinstance(value, dict):
+                for key, entry in value.items():
+                    find_link(key, location)
+                    find_link(entry, f"{location}.{key}")
 
-        with open(path, "w") as f:
-            yaml.dump(self.data, f, Dumper=yaml.CSafeDumper)
+        for section in ("importers", "packages", "snapshots", "overrides", "catalogs"):
+            find_link(self.data.get(section), section)
 
     def get_packages_meta(self, platform=None, supported_architectures=None):
         """

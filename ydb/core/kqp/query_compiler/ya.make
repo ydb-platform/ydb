@@ -29,6 +29,7 @@ PEERDIR(
     yql/essentials/core/dq_integration
     yql/essentials/minikql
     yql/essentials/providers/common/mkql
+    yql/essentials/utils
 )
 
 YQL_LAST_ABI_VERSION()

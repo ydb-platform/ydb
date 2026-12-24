@@ -5,6 +5,7 @@
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/formats/arrow/accessor/sparsed/accessor.h>
 
+#include <ydb/library/conclusion/verify/verify.h>
 #include <ydb/library/formats/arrow/arrow_helpers.h>
 #include <ydb/library/formats/arrow/validation/validation.h>
 
@@ -17,11 +18,15 @@
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_SCAN
+
 namespace NKikimr::NArrow::NSSA {
 
 TConclusion<TExecutionResult> TShortCircuitLogicProcessor::DoExecute(
     const TProcessorContext& context, const TExecutionNodeContext& /*nodeContext*/) const {
-    YDB_LOG_VERIFY(context.GetResources().GetAccessorOptional(GetOutputColumnIdOnce()));
+    YDB_LOG_VERIFY_OR_FAIL(context.GetResources().GetAccessorOptional(GetOutputColumnIdOnce()),
+        {"event", "short_circuit_result_not_found"},
+        {"column_id", GetOutputColumnIdOnce()});
     return TExecutionResult::Done();
 }
 
@@ -57,7 +62,10 @@ TConclusion<bool> TShortCircuitLogicProcessor::CombineInput(const ui32 inputId, 
 
 TConclusion<bool> TShortCircuitLogicProcessor::OnInputReady(
     const ui32 inputId, const TProcessorContext& context, const TExecutionNodeContext& /*nodeContext*/) const {
-    YDB_LOG_VERIFY(!context.GetResources().HasMarker(FinishMarker));
+    YDB_LOG_VERIFY_OR_FAIL(!context.GetResources().HasMarker(FinishMarker),
+        {"event", "short_circuit_input_after_finish"},
+        {"column_id", GetOutputColumnIdOnce()},
+        {"input_id", inputId});
     const auto& accumulatedResult = context.GetResources().GetAccessorOptional(GetOutputColumnIdOnce());
     std::optional<bool> monoResult;
     if (accumulatedResult) {
@@ -81,11 +89,15 @@ TConclusion<bool> TShortCircuitLogicProcessor::OnInputReady(
             return HandleMonoValue(*isMonoInput.GetResult(), false, accumulatedResult, context);
         }
         if (!accumulatedResult) {
-            YDB_LOG_VERIFY(accessorInput->GetDataType()->id() == arrow::uint8()->id(),
+            YDB_LOG_VERIFY_OR_FAIL(accessorInput->GetDataType()->id() == arrow::uint8()->id(),
+                {"event", "short_circuit_input_type_unexpected"},
+                {"input_id", inputId},
                 {"type", accessorInput->GetDataType()->ToString()});
             context.MutableResources().AddVerified(GetOutputColumnIdOnce(), accessorInput, false);
         } else if (monoResult) {
-            YDB_LOG_VERIFY(accessorInput->GetDataType()->id() == arrow::uint8()->id(),
+            YDB_LOG_VERIFY_OR_FAIL(accessorInput->GetDataType()->id() == arrow::uint8()->id(),
+                {"event", "short_circuit_input_type_unexpected"},
+                {"input_id", inputId},
                 {"type", accessorInput->GetDataType()->ToString()});
             context.MutableResources().Upsert(GetOutputColumnIdOnce(), accessorInput, false);
             return IsFinishAccessor(accessorInput);
@@ -94,14 +106,23 @@ TConclusion<bool> TShortCircuitLogicProcessor::OnInputReady(
         }
         return IsFinishAccessor(accessorInput);
     } else {
-        const auto& scalarInput = context.GetResources().GetConstantScalarVerified(inputId);
+        const auto& scalarInput = context.GetResources().GetConstantScalarOptional(inputId);
+        YDB_LOG_VERIFY_OR_FAIL(!!scalarInput,
+            {"event", "short_circuit_input_not_found"},
+            {"input_id", inputId});
         if (!scalarInput->is_valid) {
-            YDB_LOG_VERIFY(scalarInput->type->id() == arrow::uint8()->id(),
+            YDB_LOG_VERIFY_OR_FAIL(scalarInput->type->id() == arrow::uint8()->id(),
+                {"event", "short_circuit_input_type_unexpected"},
+                {"input_id", inputId},
                 {"type", scalarInput->type->ToString()});
             if (!accumulatedResult) {
-                context.MutableResources().AddVerified(GetOutputColumnIdOnce(),
-                    std::make_shared<NAccessor::TTrivialArray>(TStatusValidator::GetValid(arrow::MakeArrayFromScalar(
-                        *scalarInput, context.GetResources().GetRecordsCountRobustVerified()))), false);
+                auto nullArray = arrow::MakeArrayFromScalar(*scalarInput, context.GetResources().GetRecordsCountRobustVerified());
+                YDB_LOG_VERIFY_OR_FAIL(nullArray.ok(),
+                    {"event", "short_circuit_null_array_build_failed"},
+                    {"input_id", inputId},
+                    {"status", nullArray.status().ToString()});
+                context.MutableResources().AddVerified(
+                    GetOutputColumnIdOnce(), std::make_shared<NAccessor::TTrivialArray>(*nullArray), false);
                 return false;
             }
             return CombineInput(inputId, context);
@@ -158,14 +179,14 @@ public:
         }
         auto s = b.Serialize();
         Kernels = NYql::LoadKernels(s, *Registry, Factory);
-        YDB_LOG_VERIFY(Kernels.size() == operations.size() * kernelsPerOperation);
+        YDB_LOG_VERIFY_OR_THROW(Kernels.size() == operations.size() * kernelsPerOperation);
 
         for (size_t operationIndex = 0; operationIndex < operations.size(); ++operationIndex) {
             const auto& firstKernel = Kernels[operationIndex * kernelsPerOperation];
             arrow::compute::Arity arity(firstKernel->signature->in_types().size(), firstKernel->signature->is_varargs());
             auto func = std::make_shared<arrow::compute::ScalarFunction>("local_function", arity, nullptr);
             for (size_t shapeIndex = 0; shapeIndex < kernelsPerOperation; ++shapeIndex) {
-                TStatusValidator::Validate(func->AddKernel(*Kernels[operationIndex * kernelsPerOperation + shapeIndex]));
+                TStatusValidator::ValidateOrThrow(func->AddKernel(*Kernels[operationIndex * kernelsPerOperation + shapeIndex]));
             }
             Functions.push_back(func);
         }
@@ -181,7 +202,7 @@ TShortCircuitLogicProcessor::TShortCircuitLogicProcessor(
     } else if (Operation == NKernels::EOperation::Or) {
         Function = std::make_shared<TKernelFunction>(Singleton<TSpecFunctionsOperator>()->GetORKernel());
     } else {
-        YDB_LOG_VERIFY(false);
+        YDB_LOG_VERIFY_OR_THROW(false);
     }
 }
 
@@ -193,7 +214,7 @@ NJson::TJsonValue TShortCircuitLogicProcessor::DoDebugJson() const {
 
 bool TShortCircuitLogicProcessor::IsFinishAccessor(const std::shared_ptr<IChunkedArray>& accessor) const {
     const auto arrChecker = [&](const arrow::Array& arr) {
-        YDB_LOG_VERIFY(arr.type()->id() == arrow::uint8()->id());
+        YDB_LOG_VERIFY_OR_THROW(arr.type()->id() == arrow::uint8()->id());
         const arrow::UInt8Array& ui8Arr = static_cast<const arrow::UInt8Array&>(arr);
         const ui8* values = ui8Arr.raw_values();
         if (Operation == NKernels::EOperation::And) {
@@ -209,7 +230,7 @@ bool TShortCircuitLogicProcessor::IsFinishAccessor(const std::shared_ptr<IChunke
                 }
             }
         } else {
-            YDB_LOG_VERIFY(false,
+            YDB_LOG_VERIFY_OR_THROW(false,
                 {"op", Operation});
         }
         return true;

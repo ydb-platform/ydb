@@ -23,6 +23,15 @@ static NKikimrConfig::TAppConfig GetAppConfig(bool scanSourceRead = false, bool 
     return app;
 }
 
+static NKikimrConfig::TAppConfig GetIndexLookupConfig(bool newRbo) {
+    auto app = GetAppConfig(true, false);
+    auto* config = app.MutableTableServiceConfig();
+    config->SetEnableNewRBO(newRbo);
+    config->SetEnableFallbackOnRowTables(false);
+    config->SetEnableFallbackToYqlOptimizer(false);
+    return app;
+}
+
 static NYdb::NTable::TExecDataQuerySettings GetDataQuerySettings() {
     NYdb::NTable::TExecDataQuerySettings execSettings;
     execSettings.CollectQueryStats(ECollectQueryStatsMode::Full);
@@ -111,8 +120,8 @@ Y_UNIT_TEST_SUITE(KqpCost) {
         //runtime->SetLogPriority(NKikimrServices::GRPC_SERVER, NActors::NLog::PRI_DEBUG);
     }
 
-    Y_UNIT_TEST(IndexLookup) {
-        TKikimrRunner kikimr(GetAppConfig(true, false));
+    Y_UNIT_TEST_TWIN(IndexLookup, NewRbo) {
+        TKikimrRunner kikimr(GetIndexLookupConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -174,6 +183,14 @@ Y_UNIT_TEST_SUITE(KqpCost) {
 
         UNIT_ASSERT_VALUES_EQUAL(readsByTable.at("/Root/SecondaryKeys/Index/indexImplTable").first, 1);
         UNIT_ASSERT_VALUES_EQUAL(readsByTable.at("/Root/SecondaryKeys/Index/indexImplTable").second, 8);
+
+        // Keep the index column when it is projected and the base column used only by the residual filter.
+        auto projected = session.ExecuteDataQuery(Q_(R"(
+            SELECT Fk, Value FROM `/Root/SecondaryKeys` VIEW Index
+            WHERE Fk BETWEEN 1 AND 2 AND ValueInt = 200;
+        )"), TTxControl::BeginTx().CommitTx(), GetDataQuerySettings()).ExtractValueSync();
+        UNIT_ASSERT_C(projected.IsSuccess(), projected.GetIssues().ToString());
+        CompareYson(R"([[[2];["Payload2"]]])", NYdb::FormatResultSetYson(projected.GetResultSet(0)));
     }
 
     Y_UNIT_TEST(IndexLookupAtLeast8BytesInStorage) {
@@ -242,8 +259,8 @@ Y_UNIT_TEST_SUITE(KqpCost) {
         UNIT_ASSERT_VALUES_EQUAL(readsByTable.at("/Root/SecondaryKeys/Index/indexImplTable").second, 8);
     }
 
-    Y_UNIT_TEST(IndexLookupAndTake) {
-        TKikimrRunner kikimr(GetAppConfig(true, false));
+    Y_UNIT_TEST_TWIN(IndexLookupAndTake, NewRbo) {
+        TKikimrRunner kikimr(GetIndexLookupConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 

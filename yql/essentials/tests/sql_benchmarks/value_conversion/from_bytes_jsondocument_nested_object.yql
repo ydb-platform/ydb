@@ -1,0 +1,5 @@
+SELECT
+    FromBytes(operand, JsonDocument) AS result
+FROM
+    Input
+;

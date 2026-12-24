@@ -42,7 +42,14 @@ Y_NO_INLINE TCapturedFrames CaptureFrames(int framesToSkip)
 Y_NO_INLINE TCapturedFrames CaptureAbslFrames(int framesToSkip)
 {
     TCapturedFrames result;
+#ifdef SYMBOLIZED_BUILD
+    // In DEBUG and PROFILE builds SetAbslStackUnwinder() preserves Abseil's
+    // default frame-pointer unwinder, which returns raw return addresses.
+    result.Caller = __builtin_return_address(0);
+#else
+    // The libunwind-based unwinder subtracts 1 from return addresses.
     result.Caller = static_cast<const char*>(__builtin_return_address(0)) - 1;
+#endif
     std::array<void*, 64> frames;
     result.Count = absl::GetStackTrace(frames.data(), std::ssize(frames), framesToSkip);
     std::copy_n(frames.begin(), result.Count, result.Frames.begin());

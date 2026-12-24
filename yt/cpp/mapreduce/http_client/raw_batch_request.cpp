@@ -157,6 +157,19 @@ public:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TLockResponseParser
+    : public TResponseParserBase<TRawLockResult>
+{
+public:
+    void SetResponse(TMaybe<TNode> node) override
+    {
+        EnsureSomething(node);
+        Result_.SetValue(ParseLockResponse(*node));
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TCanonizeYPathResponseParser
     : public TResponseParserBase<TRichYPath>
 {
@@ -487,13 +500,13 @@ TFuture<TNodeId> THttpRawBatchRequest::Link(
         Nothing());
 }
 
-TFuture<TLockId> THttpRawBatchRequest::Lock(
+TFuture<TRawLockResult> THttpRawBatchRequest::Lock(
     const TTransactionId& transaction,
     const TYPath& path,
     ELockMode mode,
     const TLockOptions& options)
 {
-    return AddRequest<TGuidResponseParser>(
+    return AddRequest<TLockResponseParser>(
         "lock",
         SerializeParamsForLock(transaction, Context_.Config->Prefix, path, mode, options),
         Nothing());
@@ -675,8 +688,7 @@ void THttpRawBatchRequest::ParseResponse(
     const IRequestRetryPolicyPtr& retryPolicy,
     TInstant now)
 {
-    EnsureType(node, TNode::List);
-    auto& responseList = node.AsList();
+    auto& responseList = node.IsMap() ? node.ChildAsList("results") : node.AsList();
     const auto size = responseList.size();
     Y_ENSURE(size <= BatchItemList_.size(),
         "Size of server response exceeds size of batch request;"

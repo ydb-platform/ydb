@@ -120,6 +120,21 @@ namespace NActors {
 
     Y_UNIT_TEST_SUITE(ServiceMap) {
 
+        Y_UNIT_TEST(DestroyNestedBranches) {
+            struct TIdentityHash {
+                ui64 operator()(ui64 key) const { return key; }
+            };
+            // One root and one entry per branch. Both children of the root
+            // have children of their own; LSan checks cleanup at destruction.
+            TServiceMap<ui64, ui64, TIdentityHash, 1, 1, 2> map;
+            for (ui64 key : {1, 2, 4, 3, 7}) {
+                map.Update(key, key);
+            }
+            for (ui64 key : {1, 2, 4, 3, 7}) {
+                UNIT_ASSERT_VALUES_EQUAL(map.Find(key), key);
+            }
+        }
+
         Y_UNIT_TEST(FindWhileServiceMovesBehindReader) {
             CheckReplacementDuringFind(1);
         }

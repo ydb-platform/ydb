@@ -15,6 +15,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/record_batch.h>
 #include <util/generic/string.h>
 #include <util/stream/output.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
@@ -57,7 +58,7 @@ public:
 
     ui32 GetExactKeyIndexVerified(const std::string_view keyName) const {
         const auto idx = GetExactKeyIndexOptional(keyName);
-        YDB_LOG_VERIFY(idx.has_value());
+        YDB_LOG_VERIFY_OR_THROW(idx.has_value());
         return *idx;
     }
 
@@ -88,8 +89,8 @@ public:
     template <class TColumnPredicate>
     TConclusion<std::optional<TResolvedPath>> ResolvePath(const TParsedJsonPath& jsonPath, const TColumnPredicate& isColumnAvailable) const {
         const auto& [pathItems, pathTypes, startPositions] = jsonPath.Items;
-        YDB_LOG_VERIFY(pathItems.size() == pathTypes.size());
-        YDB_LOG_VERIFY(pathItems.size() == startPositions.size());
+        YDB_LOG_VERIFY_OR_THROW(pathItems.size() == pathTypes.size());
+        YDB_LOG_VERIFY_OR_THROW(pathItems.size() == startPositions.size());
 
         TString columnName;
         columnName.reserve(EstimateSubcolumnNameSize(jsonPath.Source, pathItems.size()));
@@ -254,7 +255,7 @@ public:
     }
 
     std::shared_ptr<arrow::Field> GetField(const ui32 index) const {
-        YDB_LOG_VERIFY(index < DataNames->length());
+        YDB_LOG_VERIFY_OR_THROW(index < DataNames->length());
         auto name = DataNames->GetView(index);
         return std::make_shared<arrow::Field>(std::string(name.data(), name.size()), GetArrowTypeForValueType(GetValueType(index)));
     }

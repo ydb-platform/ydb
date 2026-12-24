@@ -10,6 +10,7 @@
 
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/subdomain.h>
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/core/tablet/tablet_exception.h>
@@ -533,7 +534,11 @@ void TPersQueueReadBalancer::RequestTabletIfNeeded(const ui64 tabletId, const TA
     TActorId pipeClient = GetPipeClient(tabletId, ctx);
 
     if (SchemeShardId != tabletId) {
-        NTabletPipe::SendData(ctx, pipeClient, new TEvPQ::TEvSubDomainStatus(SubDomainOutOfSpace));
+        // This message also establishes the read balancer's actor ID on the tablet.
+        auto status = SubDomainStatus.HasSubDomainDiskQuotaExceeded()
+            ? MakeHolder<TEvPQ::TEvSubDomainStatus>(SubDomainStatus)
+            : MakeHolder<TEvPQ::TEvSubDomainStatus>(false, false, /*spaceStatusKnown=*/false);
+        NTabletPipe::SendData(ctx, pipeClient, status.Release());
     }
 
     auto it = StatsRequestTracker.Cookies.find(tabletId);
@@ -666,7 +671,10 @@ TEvPersQueue::TEvPeriodicTopicStats* TPersQueueReadBalancer::GetStatsEvent() {
     rec.SetRound(++StatsReportRound);
     rec.SetDataSize(metrics.TotalDataSize);
     rec.SetUsedReserveSize(metrics.TotalUsedReserveSize);
-    rec.SetSubDomainOutOfSpace(SubDomainOutOfSpace);
+    rec.SetSubDomainDiskQuotaExceeded(SubDomainStatus.GetSubDomainDiskQuotaExceeded());
+    if (SubDomainStatus.HasSubDomainStorageSpaceExhausted()) {
+        rec.SetSubDomainStorageSpaceExhausted(SubDomainStatus.GetSubDomainStorageSpaceExhausted());
+    }
 
     return ev;
 }
@@ -797,20 +805,22 @@ void TPersQueueReadBalancer::Handle(TEvTxProxySchemeCache::TEvWatchNotifyUpdated
     TryApplyReplicationConfig(ctx);
 
     if (SubDomainPathId && msg->PathId == *SubDomainPathId) {
-        const bool outOfSpace = msg->Result->GetPathDescription()
-            .GetDomainDescription()
-            .GetDomainState()
-            .GetDiskQuotaExceeded();
+        const auto& state = msg->Result->GetPathDescription().GetDomainDescription().GetDomainState();
+        const auto [diskQuotaExceeded, storageSpaceExhausted] = GetDatabaseSpaceErrors(state);
+        SubDomainStatus.SetSubDomainDiskQuotaExceeded(diskQuotaExceeded);
+        if (state.GetStorageSpaceExhausted() && !state.GetSeparateStorageSpaceErrors()) {
+            SubDomainStatus.ClearSubDomainStorageSpaceExhausted();
+        } else {
+            SubDomainStatus.SetSubDomainStorageSpaceExhausted(storageSpaceExhausted);
+        }
 
         LOG_D("Discovered subdomain state, at RB", {"pathId", msg->PathId},
-            {"outOfSpace", outOfSpace});
-
-        SubDomainOutOfSpace = outOfSpace;
+            {"status", SubDomainStatus.ShortDebugString()});
 
         for (auto& p : PartitionsInfo) {
             const ui64& tabletId = p.second.TabletId;
             TActorId pipeClient = GetPipeClient(tabletId, ctx);
-            NTabletPipe::SendData(ctx, pipeClient, new TEvPQ::TEvSubDomainStatus(outOfSpace));
+            NTabletPipe::SendData(ctx, pipeClient, new TEvPQ::TEvSubDomainStatus(SubDomainStatus));
         }
     }
 }
@@ -1236,6 +1246,11 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
     Migrate(config);
     TConfig localConfig = TabletConfig;
 
+    // Keep the original mapping identity when replicating an already replicated topic.
+    if (!sourceConfig.HasReplicatedTopicId() && sourceConfig.HasId()) {
+        config.MutableReplicatedTopicId()->CopyFrom(sourceConfig.GetId());
+    }
+
     // Save the immediate source's settings before replacing them with local ones.
     // Rebuild this message to discard stale values and any source's own restoration metadata.
     auto* afterReplication = config.MutableAfterReplicationConfig();
@@ -1310,7 +1325,7 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
             preserveLocalFields(consumer, *local, {TConfig::TConsumer::kReplicateOffsetsFieldNumber});
         }
         const auto& dlq = consumer.GetDeadLetterQueue();
-        if (consumer.GetType() == TConfig::CONSUMER_TYPE_MLP && !dlq.empty()) {
+        if (consumer.GetType() == TConfig::CONSUMER_TYPE_MLP && !dlq.empty() && !dlq.StartsWith("sqs://")) {
             // Keep the DLQ's path within its database when moving the config to the replica.
             const auto sourceDatabase = CanonizePath(sourceConfig.GetYdbDatabasePath());
             const auto sourcePath = NormalizeDlqTopicPath(dlq, sourceDatabase);

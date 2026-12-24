@@ -11,11 +11,13 @@ PEERDIR(
 )
 
 SRCS(
+    create_topic_tx_ut.cpp
     infly_ut.cpp
     message_delay_stats_ut.cpp
     sha256_ut.cpp
     metering_ut.cpp
     source_address_ut.cpp
+    topic_created_before_configuration_ut.cpp
     topic_sqs_action_metrics_ut.cpp
 )
 

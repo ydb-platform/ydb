@@ -244,6 +244,10 @@ struct TKeyRangeMatch {
 
     // The part of the predicate the ranges enforce, null if none
     std::shared_ptr<TTreeNode> Consumed;
+    // The part of the predicate pinning the first len key columns, for len up to PointPrefixLen.
+    // Also null where the conjuncts would misstate the rows of the points: several conjuncts intersected on a column,
+    // or disjuncts sharing points.
+    TVector<std::shared_ptr<TTreeNode>> PointConsumed;
     // The ranges as tuples over the used key prefix when every bound is a literal
     std::optional<TVector<TVector<TPredicateRange>>> Tuples;
     // Points of the point prefix; an upper bound when disjuncts overlap
@@ -251,6 +255,8 @@ struct TKeyRangeMatch {
 };
 
 TKeyRangeMatch MatchKey(const std::shared_ptr<TTreeNode>& node, const TVector<TString>& keyColumns, const TMaybe<size_t>& maxRanges);
+
+std::shared_ptr<TTreeNode> PointPrefixConsumed(const TKeyRangeMatch& match, size_t len);
 
 TString RangesToString(const TKeyRangeMatch& match);
 

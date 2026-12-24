@@ -1,4 +1,5 @@
 #include "distconf.h"
+#include "distconf_quorum.h"
 #include "node_warden_impl.h"
 #include <ydb/core/base/nameservice.h>
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
@@ -25,6 +26,8 @@ namespace NKikimr::NStorage {
         YDB_LOG_DEBUG("Bootstrap",
             {"marker", "NWDC00"});
 
+        StartTimestamp = ConfigAppliedTimestamp = TActivationContext::Monotonic();
+
         auto ns = NNodeBroker::BuildNameserverTable(*Cfg->NameserviceConfig);
         auto nodes = MakeIntrusive<TIntrusiveVector<TEvInterconnect::TNodeInfo>>();
 
@@ -50,11 +53,10 @@ namespace NKikimr::NStorage {
             }
         }
 
-        auto ev = std::make_unique<TEvInterconnect::TEvNodesInfo>(nodes, std::move(pileMap));
-        Send(SelfId(), ev.release());
+        Send(SelfId(), NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes, std::move(pileMap)));
 
         // and subscribe for the node list too
-        Send(GetNameserviceActorId(), new TEvInterconnect::TEvListNodes(true));
+        Send(GetNameserviceActorId(), NActors::NewEvent<TEvInterconnect::TEvListNodes>(true));
 
         // generate initial drive set and query stored configuration
         if (IsSelfStatic) {
@@ -81,7 +83,7 @@ namespace NKikimr::NStorage {
         CancelConfigRefill();
         CancelBindingLiveness();
         for (const auto& item : InvokeQ) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, item.ActorId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, item.ActorId, SelfId(), nullptr, 0));
         }
         TActorBootstrapped::PassAway();
     }
@@ -93,7 +95,7 @@ namespace NKikimr::NStorage {
         YDB_LOG_CRIT("distconf halted, the node takes no part in it until restart",
             {"marker", "NWDC89"});
         // the fence is put up out of the current call, as its caller may go on using the state of the root
-        TActivationContext::Send(new IEventHandle(TEvPrivate::EvHalt, 0, SelfId(), {}, nullptr, 0));
+        TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvHalt, 0, SelfId(), {}, nullptr, 0));
     }
 
     void TDistributedConfigKeeper::HandleHalt() {
@@ -114,6 +116,13 @@ namespace NKikimr::NStorage {
     bool TDistributedConfigKeeper::ApplyStorageConfig(const NKikimrBlobStorage::TStorageConfig& config) {
         if (!StorageConfig || StorageConfig->GetGeneration() < config.GetGeneration() ||
                 (!IsSelfStatic && !config.GetGeneration() && !config.GetSelfManagementConfig().GetEnabled())) {
+            if (config.HasCompressedStorageYaml()) {
+                YDB_LOG_CRIT(UnsupportedStorageYaml,
+                    {"marker", "NWDC97"},
+                    {"generation", config.GetGeneration()});
+                Halt();
+                return false;
+            }
             if (!IsSelfStatic && Cfg->BridgeConfig) {
                 const auto registry = GetPileRegistry(config, Cfg->BridgeConfig.get());
                 const auto *nodeInfo = Cfg->DynamicNodeConfig && Cfg->DynamicNodeConfig->HasNodeInfo()
@@ -146,9 +155,6 @@ namespace NKikimr::NStorage {
                 // and _fetched_ config hash
                 MainConfigFetchYamlHash = NYaml::GetConfigHash(MainConfigFetchYaml);
             }
-
-            // now extract the additional storage section
-            StorageConfigYaml = GetStorageYaml(config);
 
             SelfManagementEnabled = (!IsSelfStatic || BaseConfig->GetSelfManagementConfig().GetEnabled()) &&
                 config.GetSelfManagementConfig().GetEnabled() &&
@@ -198,9 +204,15 @@ namespace NKikimr::NStorage {
                 UPDATE_PERMISSION(SchemeBoard)
 #undef UPDATE_PERMISSION
             }
+            const ui64 prevGeneration = StorageConfig ? StorageConfig->GetGeneration() : 0;
             StorageConfig = std::make_shared<NKikimrBlobStorage::TStorageConfig>(config);
+            if (IsSelfStatic && UsesConfigBallot(config) && config.GetGeneration() >= VotingLayout.GetGeneration()) {
+                VotingLayout = GetConfigVoters(config);
+            }
+            OnPileLeaseConfigApplied(prevGeneration);
 
             if (IsSelfStatic) {
+                DisconnectConfigSessions.clear();
                 ApplyConfigUpdateToDynamicNodes(false);
                 ConnectToConsole();
                 SendConfigProposeRequest();
@@ -246,6 +258,10 @@ namespace NKikimr::NStorage {
     }
 
     void TDistributedConfigKeeper::ApplyCommittedStorageConfig(const NKikimrBlobStorage::TStorageConfig& config) {
+        if (config.HasCompressedStorageYaml()) {
+            ApplyStorageConfig(config); // halt if the incompatible configuration supersedes ours
+            return;
+        }
         FanOutReversePush(&config); // send this configuration to all direct bound nodes (before they get possibly unbound)
         ApplyStorageConfig(config);
 
@@ -259,7 +275,11 @@ namespace NKikimr::NStorage {
             }
 
             // there can be cases when config has been edited manually and has greater version than provided by the leader
+            const bool advancesLocal = !LocalCommittedStorageConfig || LocalCommittedStorageConfig->GetGeneration() < config.GetGeneration();
             LocalCommittedStorageConfig = CommittedStorageConfig = std::make_shared<NKikimrBlobStorage::TStorageConfig>(config);
+            if (RecoveredLegacyBase && config.GetGeneration() >= RecoveredLegacyBase->GetGeneration()) {
+                RecoveredLegacyBase.reset();
+            }
 
             std::vector<TString> drives;
             EnumerateConfigDrives(config, SelfId().NodeId(), [&](auto& /*node*/, auto& drive) {
@@ -267,6 +287,10 @@ namespace NKikimr::NStorage {
                 if (NKikimrBlobStorage::TPDiskMetadataRecord& m = MetadataByPath[path]; !m.HasCommittedStorageConfig()) {
                     m.MutableCommittedStorageConfig()->CopyFrom(config);
                 } else if (const auto& committed = m.GetCommittedStorageConfig(); committed.GetGeneration() < config.GetGeneration()) {
+                    if (HasConfigBallot(m) && !IsVotingConfig(committed) && IsVotingConfig(config)) {
+                        // The cache can still contain a retired vote while the exit acknowledgement is in flight.
+                        m.Clear();
+                    }
                     m.MutableCommittedStorageConfig()->CopyFrom(config);
                 } else if (config.GetGeneration() < committed.GetGeneration()) {
                     // this is strange situation: one of disks contains newer config than a locally committed one
@@ -286,6 +310,9 @@ namespace NKikimr::NStorage {
             });
             if (!drives.empty()) {
                 PersistConfig({}, drives); // persist committed storage config
+            }
+            if (advancesLocal) {
+                PendingAcceptParents.clear();
             }
         } else if (CommittedStorageConfig->GetGeneration() == config.GetGeneration()) {
             Y_ABORT_UNLESS(CommittedStorageConfig->GetFingerprint() == config.GetFingerprint());
@@ -322,10 +349,10 @@ namespace NKikimr::NStorage {
 
     void TDistributedConfigKeeper::SendEvent(ui32 nodeId, ui64 cookie, TActorId sessionId, std::unique_ptr<IEventBase> ev) {
         Y_ABORT_UNLESS(nodeId != SelfId().NodeId());
-        auto handle = std::make_unique<IEventHandle>(MakeBlobStorageNodeWardenID(nodeId), SelfId(), ev.release(), 0, cookie);
+        auto handle = IEventHandle::CreateUnique(MakeBlobStorageNodeWardenID(nodeId), SelfId(), ev.release(), 0, cookie);
         Y_ABORT_UNLESS(sessionId);
         handle->Rewrite(TEvInterconnect::EvForward, sessionId);
-        TActivationContext::Send(handle.release());
+        TActivationContext::Send(std::move(handle));
     }
 
     void TDistributedConfigKeeper::SendEvent(const TBinding& binding, std::unique_ptr<IEventBase> ev) {
@@ -509,7 +536,7 @@ namespace NKikimr::NStorage {
             if (PendingEvents.empty()) {
                 Become(&TThis::StateFunc);
             } else {
-                TActivationContext::Send(new IEventHandle(TEvPrivate::EvProcessPendingEvent, 0, SelfId(), {}, nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvProcessPendingEvent, 0, SelfId(), {}, nullptr, 0));
             }
         };
 
@@ -560,10 +587,10 @@ namespace NKikimr::NStorage {
             CommittedStorageConfig);
         if (t != LastReportedStorageConfig) {
             Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), std::apply([&](auto&&... args) {
-                return new TEvNodeWardenStorageConfig(std::forward<decltype(args)>(args)...);
+                return NActors::NewEvent<TEvNodeWardenStorageConfig>(std::forward<decltype(args)>(args)...);
             }, t));
             if (StartupBridgeFailoverActor) {
-                Send(StartupBridgeFailoverActor, new TEvNodeWardenStorageConfig(StorageConfig, SelfManagementEnabled,
+                Send(StartupBridgeFailoverActor, NActors::NewEvent<TEvNodeWardenStorageConfig>(StorageConfig, SelfManagementEnabled,
                     BridgeInfo, CommittedStorageConfig));
             }
             LastReportedStorageConfig = std::move(t);
@@ -604,6 +631,10 @@ namespace NKikimr::NStorage {
             hFunc(TEvNodeConfigScatter, Handle);
             hFunc(TEvNodeConfigGather, Handle);
             hFunc(TEvNodeConfigInvokeOnRoot, HandleInvokeOnRoot);
+            hFunc(TEvNodeConfigBeat, Handle);
+            hFunc(TEvNodeConfigBeatAck, Handle);
+            cFunc(TEvPrivate::EvBeat, HandleBeat);
+            fFunc(TEvPrivate::EvPileLeaseGate, HandlePileLeaseGate);
             hFunc(NGroupSyncer::TEvGroupState::TEvPropose, Handle);
             hFunc(TEvNodeConfigInvokeOnRootResult, Handle);
             hFunc(TEvInterconnect::TEvNodesInfo, Handle);
@@ -612,6 +643,8 @@ namespace NKikimr::NStorage {
             cFunc(TEvPrivate::EvErrorTimeout, HandleErrorTimeout);
             hFunc(TEvPrivate::TEvStorageConfigLoaded, Handle);
             hFunc(TEvPrivate::TEvStorageConfigStored, Handle);
+            hFunc(TEvNodeWardenWriteMetadataResult, Handle);
+            hFunc(TEvPDiskRestarted, [&](auto& ev) { CheckVoterAfterRestart(ev->Get()->Path); });
             hFunc(TEvPrivate::TEvScatterTaskTimeout, Handle);
             fFunc(TEvBlobStorage::EvNodeWardenStorageConfigConfirm, HandleConfigConfirm);
             hFunc(TEvNodeWardenDynamicConfigSubscribe, Handle);
@@ -704,30 +737,19 @@ namespace NKikimr::NStorage {
         return std::nullopt;
     }
 
-    std::optional<TString> GetStorageYaml(const NKikimrBlobStorage::TStorageConfig& config) {
-        if (!config.HasCompressedStorageYaml()) {
-            return std::nullopt;
-        }
-        try {
-            TStringInput s(config.GetCompressedStorageYaml());
-            return TZstdDecompress(&s).ReadAll();
-        } catch (const std::exception& ex) {
-            Y_ABORT("CompressedStorageYaml format incorrect: %s", ex.what());
-        }
-    }
-
     TBridgeInfo::TPtr TDistributedConfigKeeper::GenerateBridgeInfo(const NKikimrBlobStorage::TStorageConfig& config) {
         Y_ABORT_UNLESS(Cfg);
-        return GenerateBridgeInfo(config, *Cfg, SelfNode.NodeId());
+        return GenerateBridgeInfo(config, *Cfg, SelfNode.NodeId(), PileLease);
     }
 
     TBridgeInfo::TPtr TDistributedConfigKeeper::GenerateBridgeInfo(const NKikimrBlobStorage::TStorageConfig& config,
-            const TNodeWardenConfig& cfg, ui32 selfNodeId) {
+            const TNodeWardenConfig& cfg, ui32 selfNodeId, std::shared_ptr<NBridge::TPileLease> pileLease) {
         const auto registry = GetPileRegistry(config, cfg.BridgeConfig.get());
         Y_ABORT_UNLESS(registry);
 
         // prepare structure with all the piles of the registry
         auto bridgeInfo = std::make_shared<TBridgeInfo>();
+        bridgeInfo->PileLease = std::move(pileLease);
         const size_t numPiles = registry->PilesSize();
         bridgeInfo->Piles.resize(numPiles);
         for (size_t i = 0; i < numPiles; ++i) {

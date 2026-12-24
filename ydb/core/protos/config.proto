@@ -607,6 +607,7 @@ message TInterconnectConfig {
     // Prefer the first address of this network interface that has a matching RDMA context.
     // RdmaAddress has priority. Falls back to the local TCP interconnect address when no match is found.
     optional string RdmaInterface = 74;
+    optional uint32 RdmaTrafficClass = 75 [default = 0];
 
     message TV2Config {
         // Enables negotiation of the v2 session during the handshake. This is the ONLY field of TV2Config
@@ -1648,6 +1649,17 @@ message TImmediateControlsConfig {
           MinValue: 0,
           MaxValue: 31536000, // 365 * 86400
           DefaultValue: 60 }];
+
+        optional uint64 ChangesQueueItemsLimit = 26 [(ControlOptions) = {
+            Description: "Override for the change queue items limit",
+            MinValue: 0,
+            MaxValue: 10000000,
+            DefaultValue: 0 }];
+        optional uint64 ChangesQueueBytesLimit = 27 [(ControlOptions) = {
+            Description: "Override for the change queue bytes limit",
+            MinValue: 0,
+            MaxValue: 17179869184,
+            DefaultValue: 0 }];
     }
 
     message TTxLimitControls {
@@ -1817,6 +1829,16 @@ message TImmediateControlsConfig {
             MinValue: 0,
             MaxValue: 1,
             DefaultValue: 1 }];
+        optional uint64 MaxShardsToMerge = 22 [(ControlOptions) = {
+            Description: "Bounds the auto-merge walk: at most this many shards are merged into one operation (the byte caps cannot bound a stretch of empty shards)",
+            MinValue: 2,
+            MaxValue: 100000,
+            DefaultValue: 64 }];
+        optional uint64 SplitMergeInFlightLimit = 23 [(ControlOptions) = {
+            Description: "Default in-flight limit for split/merge operations when not explicitly configured via InFlightCounterConfig",
+            MinValue: 1,
+            MaxValue: 100000,
+            DefaultValue: 500 }];
     }
 
     message TTCMallocControls {
@@ -2663,10 +2685,22 @@ message TImmediateControlsConfig {
                 Description: "Enable Kesus export",
                 MinValue: 0,
                 MaxValue: 1,
-                DefaultValue: 0 }];
+                DefaultValue: 1 }];
 
             optional uint64 EnableKesusImport = 12 [(ControlOptions) = {
                 Description: "Enable Kesus import",
+                MinValue: 0,
+                MaxValue: 1,
+                DefaultValue: 1 }];
+
+            optional uint64 EnableSecretsExport = 13 [(ControlOptions) = {
+                Description: "Enable secret export",
+                MinValue: 0,
+                MaxValue: 1,
+                DefaultValue: 0 }];
+
+            optional uint64 EnableSecretsImport = 14 [(ControlOptions) = {
+                Description: "Enable secret import",
                 MinValue: 0,
                 MaxValue: 1,
                 DefaultValue: 0 }];
@@ -2754,6 +2788,15 @@ message TImmediateControlsConfig {
             DefaultValue: 16 }];
     }
     optional TViewerControls ViewerControls = 24;
+
+    message TReplicationControls {
+        optional uint64 DoneCommitTimeoutSeconds = 1 [(ControlOptions) = {
+            Description: "Time a GLOBAL replication waits on DONE to commit the changes its workers received",
+            MinValue: 0,
+            MaxValue: 86400,
+            DefaultValue: 30 }];
+    }
+    optional TReplicationControls ReplicationControls = 25;
 };
 
 message TMeteringConfig {
@@ -3051,6 +3094,7 @@ message THiveConfig {
     optional double DataCenterImbalanceToBalance = 101 [default = 0.05, (ParamDescription) = "Threshold for data center imbalance: the difference between the largest and smallest per-node tablet counts of data centers, relative to the largest one. Above it, tablets are moved between data centers so that each data center runs a share of the tablets proportional to its number of nodes; tablets with data center preferences are not counted or moved. 1 disables the balancing."];
     optional uint64 MaxMovementsOnDataCenterBalancer = 102 [default = 10, (ParamDescription) = "Maximum number of tablet movements per data center balancing iteration. Zero means no limit."];
     optional bool ExcludeSharedCacheFromNodeMemoryUsage = 103 [default = false, (ParamDescription) = "Whether Locals subtract the shared cache consumption from the node memory usage they report. The shared cache is not attributed to tablets and shrinks under memory pressure."];
+    optional uint64 NodeRestartPenaltyCooldownSeconds = 104 [default = 600, (ParamDescription) = "Time after the most recent node restart during which the restart count can reduce placement priority, in seconds. Zero disables this penalty."];
 }
 
 message THealthCheckConfig {
@@ -3249,6 +3293,9 @@ message TColumnShardConfig {
 
     optional TDeferredPortionLoadingSettings DeferredPortionLoadingSettings = 80;
     optional uint32 SubColumnsHeaderPrefetchBytes = 81 [default = 4096];
+    // A write is rejected if a row it produces takes more uncompressed bytes than this, 0 means no limit.
+    // The default is under the 8 MiB blob limit: a serialized value takes more bytes than the value itself.
+    optional uint64 MaxRowSizeBytes = 82 [default = 8192000];
 }
 
 // Cluster config for the database-wide small-blobs quota. Per-database limits are derived from
@@ -3655,6 +3702,10 @@ message TBridgeConfig {
     repeated TPile Piles = 1;
     // Opt in to ordinary mirror-3-dc pools alongside bridged pools. Activation is irreversible.
     optional bool EnableNonUniformStorage = 2 [default = false];
+    // Let tablets in synchronized piles confirm their short leases within the local pile. Activation requires every node
+    // to support it from then on, even when disabled later. Taking a pile out of SYNCHRONIZED, and disabling, wait up to
+    // about 2 s for the pile lease to run out.
+    optional bool EnableLocalLeaseConfirmation = 3 [default = false];
 }
 
 message TLabel {
@@ -3807,6 +3858,10 @@ message TUdfStoreConfig {
     // When a node that stopped registering is forgotten, together with the
     // platform it was the last representative of.
     optional uint32 WasmCompileWorkerRetentionSeconds = 16 [default = 86400];
+
+    // Allow WASM modules to import functions from trusted NATIVE_UNSAFE libraries.
+    // Requires both EnableWasmUdf and EnableUnsafeNativeUdf.
+    optional bool EnableWasmNativeHostImports = 17 [default = false];
 }
 
 // Local path-prefix aliases. Rules are ordered and take effect on node restart.

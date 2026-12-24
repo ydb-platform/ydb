@@ -61,7 +61,6 @@ SRCS(
     datashard__init.cpp
     datashard_active_transaction.cpp
     datashard_change_sending.cpp
-    datashard_database_freeze.cpp
     datashard_outreadset.cpp
     datashard_s3_uploads.cpp
     datashard_snapshots.cpp
@@ -203,7 +202,9 @@ JOIN_SRCS(
 JOIN_SRCS(
     all_datashard_split.cpp
     datashard_split_dst.cpp
+    datashard_split_dst_lock_change_records.cpp
     datashard_split_src.cpp
+    datashard_split_src_lock_change_records.cpp
 )
 
 JOIN_SRCS(
@@ -500,6 +501,7 @@ PEERDIR(
     ydb/core/tx/locks
     ydb/core/tx/long_tx_service/public
     ydb/core/tx/sequenceproxy/public
+    ydb/core/tx/time_cast
     ydb/core/util
     ydb/core/wrappers
     ydb/core/ydb_convert
@@ -513,6 +515,7 @@ PEERDIR(
     ydb/library/protobuf_printer
     ydb/library/table_digest
     ydb/library/yql/dq/actors
+    ydb/library/generated_columns
     ydb/public/api/protos
     ydb/services/lib/sharding
     yql/essentials/core/minsketch
@@ -559,7 +562,6 @@ RECURSE_FOR_TESTS(
     ut_change_collector
     ut_change_exchange
     ut_compaction
-    ut_database_freeze
     ut_disk_quotas
     ut_direct_restore
     ut_erase_rows

@@ -1,6 +1,7 @@
 #include "tx_write_index.h"
 
 #include <ydb/core/tx/columnshard/blobs_action/blob_manager_db.h>
+#include <ydb/core/tx/columnshard/columnshard_schema.h>
 #include <ydb/core/tx/columnshard/engines/changes/abstract/abstract.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
@@ -38,6 +39,10 @@ bool TTxWriteIndex::Execute(TTransactionContext& txc, const TActorContext& ctx) 
             {"tabletId", Self->TabletID()});
         NOlap::TWriteIndexContext context(&txc.DB, dbWrap, Self->MutableIndexAs<NOlap::TColumnEngineForLogs>(), CommitSnapshot);
         changes->WriteIndexOnExecute(Self, context);
+        if (Self->SnapshotOrdering.AdvanceInternalCommitSnapshot(CommitSnapshot)) {
+            NIceDb::TNiceDb db(txc.DB);
+            Schema::SaveMaxInternalCommitSnapshot(db, CommitSnapshot);
+        }
 
         NOlap::TBlobManagerDb blobManagerDb(txc.DB);
         changes->MutableBlobsAction().OnExecuteTxAfterAction(*Self, blobManagerDb, true);

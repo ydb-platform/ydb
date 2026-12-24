@@ -42,7 +42,7 @@ namespace NKikimr::NStorage {
                     {"newPrimary", Options.NewPrimary},
                     {"expectedGeneration", Options.ExpectedGeneration});
                 TActivationContext::Schedule(TDuration::Minutes(2),
-                    new IEventHandle(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, TimeoutCookie));
+                    IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, TimeoutCookie));
             }
 
         private:
@@ -138,7 +138,7 @@ namespace NKikimr::NStorage {
                     case TResult::RACE:
                         LastError = result.GetErrorReason();
                         if (!CheckingOutcome || !CheckOutcome()) {
-                            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+                            Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
                         }
                         return;
 
@@ -193,7 +193,7 @@ namespace NKikimr::NStorage {
             }
 
             void PassAway() override {
-                Send(Keeper, new TEvents::TEvGone);
+                Send(Keeper, NActors::NewEvent<TEvents::TEvGone>());
                 TActorBootstrapped::PassAway();
             }
 
@@ -607,7 +607,8 @@ namespace NKikimr::NStorage {
         // compatible settings catch up through the config exchange, while the connectivity checker refuses the ones
         // running without BridgeConfig or of older versions until the admin restarts them properly
         const bool skipStoragePoolConversion = cmd.GetSkipStoragePoolConversion();
-        RequireBridgeCapability(BridgeFeatureLevelHotStandby, {}, {}, [this, skipStoragePoolConversion] {
+        RequireBridgeCapability(GetConversionBridgeFeatureLevel(*Self->Cfg->BridgeConfig), {}, {},
+                [this, skipStoragePoolConversion] {
             NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;
             if (auto error = ConvertStorageConfigToBridge(&config, *Self->Cfg->BridgeConfig,
                     skipStoragePoolConversion)) {
@@ -850,7 +851,7 @@ namespace NKikimr::NStorage {
         RequireConnectedNodesCapability(BridgeFeatureLevelPileOps, TBridgePileId(), [this, pileId] {
             // PDisks of the new pile are already known to BSC, static groups have to be allocated on the same ones
             BridgePileOpPileId = pileId;
-            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryBaseConfig);
+            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvNodeWardenQueryBaseConfig>());
         });
     }
 

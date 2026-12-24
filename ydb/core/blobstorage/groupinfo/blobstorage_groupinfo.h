@@ -198,7 +198,8 @@ public:
         bool CheckQuorumForLayout(const TSubgroupPartLayout& parts) const;
         bool CheckWriteQuorumForLayout(const TSubgroupPartLayout& parts) const;
         bool CheckEnsuredLayout(const TSubgroupPartLayout& parts, const TSubgroupVDisks& unknownDisks) const;
-        ui32 GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const;
+        ui32 GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup,
+            bool allowNormalOsiris22 = false) const;
         EBlobState GetBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const;
     };
 
@@ -381,6 +382,9 @@ public:
     static bool CheckGeometryQuorumForGroupDomains(const TGroupFailDomains& domains);
     static bool IsDegraded(const TGroupVDisks& failedDisks);
     static bool OneStepFromDegradedOrWorse(const TGroupVDisks& failedDisks);
+    // Number of additional worst-placed fail-domain failures needed to violate the active group failure model.
+    // Mirror-3-dc uses the generation-specific realm roles and layout; other erasures use the topology-only model.
+    ui32 GetReplTokenPriority(const TGroupVDisks& failedDisks) const;
     static EBlobState GetGeometryBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
 
     bool CheckFailureModelForGroup(const TGroupVDisks& failedDisks, EQuorum quorum = EQuorum::ReadWrite) const;
@@ -396,7 +400,8 @@ public:
             const TGroupVDisks* failedGroupDisks = nullptr) const;
     // Check recoverability using part presence without checking their placement.
     EBlobState GetGeometryBlobStateWithoutLayoutCheck(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const;
-    ui32 GetPartsToResurrect(ui32 blobHash, const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const;
+    ui32 GetPartsToResurrect(ui32 blobHash, const TSubgroupPartLayout& parts, ui32 idxInSubgroup,
+        bool allowNormalOsiris22 = false) const;
     // Prepare the realm roles in the blob's subgroup order for repeated checks.
     std::optional<TBlobQuorum> TryPrepareBlobQuorum(ui32 blobHash) const;
     static bool CanHideMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config, const TGroupVDisks& uncertainDisks);

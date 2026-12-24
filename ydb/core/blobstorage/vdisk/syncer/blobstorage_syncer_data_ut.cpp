@@ -59,4 +59,26 @@ Y_UNIT_TEST_SUITE(TSyncNeighborsTests) {
     Y_UNIT_TEST(SerDes3) {
         SerDes(TBlobStorageGroupType::Erasure4Plus2Block, 2U, 8U);
     }
+
+    Y_UNIT_TEST(ApplyChangesUsesIndependentClocks) {
+        auto info = MakeIntrusive<TBlobStorageGroupInfo>(TBlobStorageGroupType::Erasure4Plus2Block, 1U, 8U);
+        auto it = info->VDisksBegin();
+        ++it;
+        const TVDiskID peer = info->GetVDiskId(it->OrderNumber);
+        TSyncNeighbors neighbors("Prefix", TActorId(), peer, info->PickTopology());
+        NSyncer::TPeerSyncState state;
+
+        const TInstant wallNow = TInstant::Seconds(1'000'000);
+        const TMonotonic monotonicNow = TMonotonic::Seconds(2'000'000);
+        neighbors.ApplyChanges(peer, state, wallNow, monotonicNow, TDuration::Seconds(3));
+        const auto& changed = neighbors[peer].Get().PeerSyncState;
+        UNIT_ASSERT_VALUES_EQUAL(changed.SchTime, wallNow + TDuration::Seconds(3));
+        UNIT_ASSERT_VALUES_EQUAL(changed.SchTimeMonotonic, monotonicNow + TDuration::Seconds(3));
+
+        neighbors.ApplyChanges(peer, changed, wallNow + TDuration::Hours(1),
+            monotonicNow + TDuration::Seconds(3), TDuration::Zero());
+        const auto& immediate = neighbors[peer].Get().PeerSyncState;
+        UNIT_ASSERT_VALUES_EQUAL(immediate.SchTime, wallNow + TDuration::Hours(1));
+        UNIT_ASSERT_VALUES_EQUAL(immediate.SchTimeMonotonic, monotonicNow + TDuration::Seconds(3));
+    }
 }

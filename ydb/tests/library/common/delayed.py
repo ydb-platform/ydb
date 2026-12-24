@@ -110,7 +110,9 @@ def wait_tablets_are_active(client, tablet_ids=(), timeout_seconds=120, cluster=
     start_time = time.time()
     logger.info("Waiting tablets to become active")
 
-    def predicate(raise_error=False):
+    last_message = [None]
+
+    def predicate():
         inactive_tablets = collect_inactive_tablets(client, tablet_ids, active_states)
         if inactive_tablets:
             inactive_tablets_count = len(inactive_tablets)
@@ -137,19 +139,20 @@ def wait_tablets_are_active(client, tablet_ids=(), timeout_seconds=120, cluster=
                         ]
                     )
 
+            last_message[0] = message
             logger.error(message)
-            if raise_error:
-                raise AssertionError(
-                    "\n".join(
-                        ["", "#" * 30, message, "#" * 30]
-                    )
-                )
-
             return False
         return True
 
-    wait_for(predicate, timeout_seconds)
-    predicate(raise_error=True)
+    # Always sample once, including when timeout_seconds is zero.
+    active = predicate()
+    if not active:
+        remaining_seconds = timeout_seconds - (time.time() - start_time)
+        if remaining_seconds > 0:
+            active = wait_for(predicate, remaining_seconds)
+    if not active:
+        raise AssertionError("\n".join(["", "#" * 30, last_message[0], "#" * 30]))
+
     logger.info(
         "%d tablet(s) are active now." % len(
             tablet_ids

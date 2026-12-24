@@ -43,8 +43,6 @@ namespace TEvConfigsDispatcher {
         // Observability events
         EvGetStateRequest,
         EvGetStateResponse,
-        EvGetStorageYamlRequest,
-        EvGetStorageYamlResponse,
 
         EvEnd
     };
@@ -132,27 +130,6 @@ namespace TEvConfigsDispatcher {
         
         TEvGetStateResponse(TConfigsDispatcherState state)
             : State(std::move(state))
-        {}
-    };
-    
-    /**
-     * Request storage YAML config (if available).
-     * Only available if initialized from seed nodes.
-     * Response: TEvGetStorageYamlResponse
-     */
-    struct TEvGetStorageYamlRequest : public TEventLocal<TEvGetStorageYamlRequest, EvGetStorageYamlRequest> {
-        TEvGetStorageYamlRequest() = default;
-    };
-    
-    /**
-     * Response containing storage YAML config.
-     * StorageYaml will be empty if not initialized from seed nodes.
-     */
-    struct TEvGetStorageYamlResponse : public TEventLocal<TEvGetStorageYamlResponse, EvGetStorageYamlResponse> {
-        TString StorageYaml;
-        
-        TEvGetStorageYamlResponse(TString storageYaml)
-            : StorageYaml(std::move(storageYaml))
         {}
     };
 };

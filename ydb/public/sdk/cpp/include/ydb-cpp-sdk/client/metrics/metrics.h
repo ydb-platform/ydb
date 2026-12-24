@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -48,6 +50,12 @@ public:
     }
 };
 
+// Keeps an asynchronous gauge callback registered for the lifetime of the handle.
+class IObservableGauge {
+public:
+    virtual ~IObservableGauge() = default;
+};
+
 class IMetricRegistry {
 public:
     virtual ~IMetricRegistry() = default;
@@ -71,6 +79,26 @@ public:
         const std::string& description = {},
         const std::string& unit = {}
     ) = 0;
+};
+
+class IObservableGaugeRegistry {
+public:
+    using TObservableGaugeCallback = std::function<std::optional<double>()>;
+
+    virtual ~IObservableGaugeRegistry() = default;
+
+    // An empty result omits the point. The callback is not called after the handle is destroyed, and it
+    // is destroyed by the thread that destroys the handle. Destroying a handle waits for its callback if it
+    // is running; do not destroy it while holding a lock the callback takes, or from the callback.
+    // Callbacks must not add or remove registrations on the same provider during collection.
+    // Returns null when the registry cannot observe gauges; the SDK does not ask it again. Throws on a
+    // transient failure; the SDK retries it.
+    virtual std::shared_ptr<IObservableGauge> ObservableGauge(
+        const std::string& name,
+        TObservableGaugeCallback callback,
+        const TLabels& labels = {},
+        const std::string& description = {},
+        const std::string& unit = {}) = 0;
 };
 
 } // namespace NYdb::NMetrics

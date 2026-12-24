@@ -1,5 +1,7 @@
 #include "controller_impl.h"
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -74,11 +76,14 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        auto* object = Self->FindSchemaObject(*Replication, *target);
         // A replication DROP removes the target whatever happened to its destination, as without schema sync.
-        if (!Ev->Get()->IsSuccess() && Replication->GetState() != TReplication::EState::Removing
-            && Self->FindSchemaObject(*Replication, *target))
-        {
+        if (!Ev->Get()->IsSuccess() && Replication->GetState() != TReplication::EState::Removing && object) {
             // The destination may still be there: keep the target, and with it the path, for a later round to retry.
+            if (object->State != ESchemaObjectState::Active) {
+                DelaySchemaObjectRemoval(*object, ctx.Now());
+                PersistSchemaObject(db, rid, *object);
+            }
             target->SetDstState(TReplication::EDstState::Error);
             target->SetIssue(TStringBuilder() << "Drop dst error: "
                 << NKikimrScheme::EStatus_Name(Ev->Get()->Status) << ", " << Ev->Get()->Error);
@@ -107,11 +112,30 @@ public:
                 NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
             return true;
         }
+        // The backoff stays while another target of the object (its table or an index) has a failed or retried removal.
+        if (object && object->RemovalRetryDelay && Ev->Get()->IsSuccess()
+            && !AnyOf(Self->CollectSchemaObjectTargets(*Replication, *object), [&](ui64 id) {
+                const auto* other = Replication->FindTarget(id);
+                return id != tid && other && (IsFailedTargetRemoval(*other)
+                    || other->GetDstState() == TReplication::EDstState::Removing
+                    || other->GetStreamState() == TReplication::EStreamState::Removing);
+            }))
+        {
+            object->RemovalRetryDelay = {};
+            object->RemovalRetryAfter = {};
+            object->RemovalAttemptDelayed = false;
+            PersistSchemaObject(db, rid, *object);
+        }
         if (target->GetKind() == TReplication::ETargetKind::Topic
             && target->GetStreamState() != TReplication::EStreamState::Removed)
         {
+            // The destination is gone: a later removal must only drop the consumer.
             target->SetDstState(TReplication::EDstState::Done);
-            db.Table<Schema::Targets>().Key(rid, tid).Update<Schema::Targets::DstState>(target->GetDstState());
+            target->SetDstPathId({});
+            db.Table<Schema::Targets>().Key(rid, tid).Update(
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(InvalidOwnerId),
+                NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(InvalidLocalPathId));
         } else {
             Self->RemoveTarget(db, *Replication, tid);
         }
@@ -140,6 +164,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
     auto* removed = replication.FindTarget(targetId);
     // Members are rows of this target only; nothing else erases them once it is gone.
     EraseSchemaBarrier(db, {rid, targetId});
+    TargetsWithDeferredSchemaReport.erase({rid, targetId});
     const auto* removedObject = FindSchemaObject(replication, *removed);
     if (removedObject && removedObject->TargetId == targetId && replication.GetState() != TReplication::EState::Removing
         && HasIndexTargets(replication, *removed))
@@ -177,7 +202,18 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
         for (const auto& assigned : build->second.GetAssignments()) {
             WriteTxIdToCommitBackoff.erase(assigned.GetWriteTxId());
         }
+        // Without a GLOBAL replication nothing commits the write txs of a join left by an older controller.
+        if (build->second.GetPhase() == NKikimrReplication::TIndexBuildState::JOINING
+            && !AnyOf(Replications, [](const auto& item) { return item.second->GetConfig().GetConsistencySettings().HasGlobal(); }))
+        {
+            GlobalWriteTxs.DropIndexJoin(TRowVersion::FromProto(build->second.GetJoinVersion()), CommittingTxId);
+            SaveGlobalWriteTxs(db);
+        }
         IndexBuilds.erase(build);
+    }
+    if (const auto actor = IndexReadyActors.find(key); actor != IndexReadyActors.end()) {
+        Send(actor->second, new TEvents::TEvPoison());
+        IndexReadyActors.erase(actor);
     }
     for (auto it = IndexBuildProgress.begin(); it != IndexBuildProgress.end();) {
         if (it->first.ReplicationId() == rid && it->first.TargetId() == targetId) {
@@ -190,6 +226,10 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
     if (auto* object = FindSchemaObject(replication, *replication.FindTarget(targetId)); object && object->TargetId == targetId) {
         object->TargetId = 0;
         object->NotReplicatedIndexes.clear();
+        object->RemovalRetryAfter = {};
+        object->RemovalRetryDelay = {};
+        object->RemovalAttemptDelayed = false;
+        replication.GetSchemaSync().Identified.erase(targetId);
         if (object->State == ESchemaObjectState::Dropping) {
             EraseSchemaObject(db, rid, object->Id);
             replication.GetSchemaSync().Objects.erase(object->Id);
@@ -197,6 +237,10 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
             replication.RequestSchemaRound();
         } else {
             PersistSchemaObject(db, rid, *object);
+            if (object->State == ESchemaObjectState::Blocked) {
+                // Walks skipped it while it cleaned up and may have taken in a drop of its source.
+                replication.RequestSchemaRound();
+            }
         }
     }
     replication.RemoveTarget(targetId);

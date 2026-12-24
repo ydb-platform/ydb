@@ -2,6 +2,7 @@
 
 #include "transaction.h"
 #include "deferred_publication_ack_tracker.h"
+#include "writer_metrics.h"
 
 #include <ydb/public/sdk/cpp/src/client/topic/common/callback_context.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/common.h>
@@ -247,6 +248,9 @@ private:
         mutable std::vector<std::string_view> OriginalDataRefs;
         mutable std::vector<TInstant> CreatedAt;
         mutable std::vector<std::optional<std::string>> MessageKeys;
+        mutable std::vector<std::vector<std::pair<std::string, std::string>>> MessageMetadata;
+        mutable std::vector<uint64_t> MessageSeqNos;
+        mutable std::vector<std::string> PartitionKeysSample;
         mutable TBuffer Data;
         bool Compressed = false;
         mutable bool Valid = true;
@@ -266,6 +270,9 @@ private:
             OriginalDataRefs.swap(rhs.OriginalDataRefs);
             CreatedAt.swap(rhs.CreatedAt);
             MessageKeys.swap(rhs.MessageKeys);
+            MessageMetadata.swap(rhs.MessageMetadata);
+            MessageSeqNos.swap(rhs.MessageSeqNos);
+            PartitionKeysSample.swap(rhs.PartitionKeysSample);
             Data.Swap(rhs.Data);
             Compressed = rhs.Compressed;
 
@@ -273,6 +280,9 @@ private:
             rhs.OriginalDataRefs.clear();
             rhs.CreatedAt.clear();
             rhs.MessageKeys.clear();
+            rhs.MessageMetadata.clear();
+            rhs.MessageSeqNos.clear();
+            rhs.PartitionKeysSample.clear();
         }
     };
 
@@ -514,6 +524,9 @@ private:
     const bool CloseOnInactivePartition;
     std::shared_ptr<TTopicClient::TImpl> Client;
     std::shared_ptr<TGRpcConnectionsImpl> Connections;
+    // The lease refers to the registry in Connections and the name in Settings.
+    TWriterNameLease WriterNameLease;
+    std::shared_ptr<TWriterMetrics> WriterMetrics;
 
     std::shared_ptr<IWriteSessionConnectionProcessorFactory> ConnectionFactory;
     TDbDriverStatePtr DbDriverState;

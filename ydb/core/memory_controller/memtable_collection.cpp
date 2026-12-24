@@ -9,23 +9,48 @@ TMemTableMemoryConsumer::TMemTableMemoryConsumer(TActorId owner, ui32 table, std
 {}
 
 ui64 TMemTableMemoryConsumer::GetConsumption() const {
-    return Consumption;
+    const i64 consumption = Consumption.load(std::memory_order_relaxed);
+    return consumption == DetachedConsumption ? 0 : consumption;
 }
 
 void TMemTableMemoryConsumer::SetReport(TConsumerReport report) {
-    ui64 before = Consumption.exchange(report.Used);
-    if (auto t = Collection.lock()) {
-        t->ChangeTotalConsumption(report.Used - before);
+    if (auto collection = Collection.lock()) {
+        const i64 used = static_cast<i64>(Min<ui64>(report.Used, Max<i64>()));
+        i64 before = Consumption.load(std::memory_order_relaxed);
+        while (before != DetachedConsumption && before != used) {
+            const i64 delta = used - before;
+            // Charge growth before the release CAS publishes it to detach
+            if (delta > 0) {
+                collection->TotalConsumption.fetch_add(delta, std::memory_order_relaxed);
+            }
+            if (Consumption.compare_exchange_strong(
+                    before, used, std::memory_order_acq_rel, std::memory_order_relaxed))
+            {
+                if (delta < 0) {
+                    collection->TotalConsumption.fetch_sub(-delta, std::memory_order_relaxed);
+                }
+                return;
+            }
+            if (delta > 0) {
+                collection->TotalConsumption.fetch_sub(delta, std::memory_order_relaxed);
+            }
+        }
     }
 }
 
+ui64 TMemTableMemoryConsumer::Detach() {
+    return Max<i64>(0, Consumption.exchange(DetachedConsumption, std::memory_order_acquire));
+}
 
-TMemTableMemoryConsumersCollection::TMemTableMemoryConsumersCollection(TIntrusivePtr<::NMonitoring::TDynamicCounters> counters, TIntrusivePtr<NMemory::IMemoryConsumer> memoryConsumer)
+TMemTableMemoryConsumersCollection::TMemTableMemoryConsumersCollection(TIntrusivePtr<::NMonitoring::TDynamicCounters> counters)
     : MemTableTotalBytesCounter(counters->GetCounter("Consumer/MemTable/Total"))
     , MemTableCompactingBytesCounter(counters->GetCounter("Consumer/MemTable/Compacting"))
     , MemTableCompactedBytesCounter(counters->GetCounter("Consumer/MemTable/Compacted", true))
-    , MemoryConsumer(std::move(memoryConsumer))
 {}
+
+TMemTableMemoryConsumersCollection::~TMemTableMemoryConsumersCollection() {
+    MemTableTotalBytesCounter->Set(0);
+}
 
 TIntrusivePtr<TMemTableMemoryConsumer> TMemTableMemoryConsumersCollection::Register(TActorId owner, ui32 table) {
     auto &ptr = Consumers[{owner, table}];
@@ -41,7 +66,7 @@ void TMemTableMemoryConsumersCollection::Unregister(TActorId owner, ui32 table) 
     if (it != Consumers.end()) {
         auto& consumer = it->second;
         CompactionComplete(consumer);
-        consumer->SetConsumption(0);
+        TotalConsumption.fetch_sub(consumer->Detach(), std::memory_order_relaxed);
         Y_DEBUG_ABORT_UNLESS(NonCompacting.contains(consumer));
         NonCompacting.erase(consumer);
         Consumers.erase(it);
@@ -64,7 +89,8 @@ ui32 TMemTableMemoryConsumersCollection::CompactionComplete(TIntrusivePtr<TMemTa
 TVector<std::pair<TIntrusivePtr<TMemTableMemoryConsumer>, ui64>> TMemTableMemoryConsumersCollection::SelectForCompaction(ui64 limitBytes) {
     TVector<std::pair<TIntrusivePtr<TMemTableMemoryConsumer>, ui64>> result;
 
-    ui64 toCompact = TotalConsumption > limitBytes ? TotalConsumption -  limitBytes : 0;
+    const ui64 totalConsumption = TotalConsumption.load(std::memory_order_relaxed);
+    const ui64 toCompact = totalConsumption > limitBytes ? totalConsumption - limitBytes : 0;
     if (toCompact <= TotalCompacting) {
         // nothing to compact more
         return result;
@@ -95,18 +121,15 @@ TVector<std::pair<TIntrusivePtr<TMemTableMemoryConsumer>, ui64>> TMemTableMemory
     return result;
 }
 
-ui64 TMemTableMemoryConsumersCollection::GetTotalConsumption() const {
-    return TotalConsumption;
-}
-
-ui64 TMemTableMemoryConsumersCollection::GetTotalCompacting() const {
-    return TotalCompacting;
-}
-
-void TMemTableMemoryConsumersCollection::ChangeTotalConsumption(ui64 delta) {
-    ui64 consumption = TotalConsumption.fetch_add(delta) + delta;
-    MemoryConsumer->SetConsumption(consumption);
-    MemTableTotalBytesCounter->Set(consumption);
+TConsumerReport TMemTableMemoryConsumersCollection::GetReport() const {
+    const ui64 consumption = TotalConsumption.load(std::memory_order_relaxed);
+    // Publish the same snapshot to the legacy gauge
+    MemTableTotalBytesCounter->Set(Min<ui64>(consumption, Max<i64>()));
+    return {
+        .Used = consumption,
+        .Demand = consumption,
+        .Reclaimable = consumption,
+    };
 }
 
 void TMemTableMemoryConsumersCollection::ChangeTotalCompacting(ui64 delta) {

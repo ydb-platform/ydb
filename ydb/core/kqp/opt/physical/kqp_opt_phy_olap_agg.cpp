@@ -73,8 +73,13 @@ bool CanBePushedDown(const TExprBase& trait, TExprContext& ctx)
     auto aggName = aggApply.Name();
     const auto& aggType = aggApply.Extractor().Ptr()->GetTypeAnn();
     if (const auto& nakedType = RemoveOptionality(*aggType); nakedType.GetKind() == ETypeAnnotationKind::Data) {
-        if (GetDataTypeInfo(nakedType.Cast<TDataExprType>()->GetSlot()).Features & NUdf::EDataTypeFeatures::DecimalType)
+        const auto slot = nakedType.Cast<TDataExprType>()->GetSlot();
+        if (GetDataTypeInfo(slot).Features & NUdf::EDataTypeFeatures::DecimalType)
             return false;
+        // Uuid is stored as FixedSizeBinary, for which column shards only support COUNT.
+        if (slot == EDataSlot::Uuid && aggName != "count" && aggName != "count_all") {
+            return false;
+        }
     }
     if (SupportedAggFuncs.find(aggName.StringValue()) != SupportedAggFuncs.end()) {
         return true;

@@ -3,13 +3,14 @@
 
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/nameservice.h>
+#include <ydb/core/blobstorage/base/blobstorage_space_color.h>
 #include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_state.h>
 #include <ydb/core/protos/blob_depot_config.pb.h>
 
-#include <array>
 #include <algorithm>
+#include <array>
 
 namespace NKikimr::NBsController {
 
@@ -57,9 +58,13 @@ namespace NKikimr::NBsController {
             throw TExError() << "invalid ErasureSpecies in storage pool pile override";
         }
         result.SetGroupGeometry(effective.GetGeometry());
-        result.PDiskFilters.clear();
-        for (const auto& filter : effective.GetPDiskFilter()) {
-            result.PDiskFilters.insert(TStoragePoolInfo::TPDiskFilter::Parse(std::get<0>(id), std::get<1>(id), filter));
+        if (rule->HasPDiskFilters()) {
+            // Only the override's own filters are parsed here. The stored set stays as loaded: a branch that this
+            // binary keeps inactive would throw from Parse, and layout calculation runs this during startup.
+            result.PDiskFilters.clear();
+            for (const auto& filter : effective.GetPDiskFilter()) {
+                result.PDiskFilters.insert(TStoragePoolInfo::TPDiskFilter::Parse(std::get<0>(id), std::get<1>(id), filter));
+            }
         }
         return result;
     }
@@ -85,6 +90,10 @@ namespace NKikimr::NBsController {
     std::optional<TString> TBlobStorageController::ValidateStoragePoolPileOverrides(
             const NKikimrBlobStorage::TStorageConfig& config) const {
         if (auto error = NKikimr::ValidateStoragePoolPileOverrides(config.GetBlobStorageConfig())) {
+            return error;
+        }
+        if (auto error = NKikimr::ValidateProposedStoragePoolPileOverrides(config.GetBlobStorageConfig(),
+                StorageConfig ? &StorageConfig->GetBlobStorageConfig() : nullptr)) {
             return error;
         }
         // this is a preflight check only: groups may change before the config gets committed, so the overrides are
@@ -219,6 +228,12 @@ namespace NKikimr::NBsController {
         if (!TBlobStorageGroupType::ParseErasureName(storagePool.ErasureSpecies, erasureSpecies)) {
             throw TExError() << "invalid ErasureSpecies# " << erasureSpecies;
         }
+        if (existing) {
+            // A resize can replay the creation template after the system has updated these lists.
+            storagePool.SerializedAdditionalPDiskFilters = current->second.SerializedAdditionalPDiskFilters;
+        } else {
+            storagePool.UpdateAdditionalPDiskFilters(cmd.GetAdditionalPDiskFilters());
+        }
 
         // Resolve the default only at creation; updates preserve the stored mode.
         storagePool.BridgeMode = bridgeMode;
@@ -265,14 +280,14 @@ namespace NKikimr::NBsController {
             storagePool.UserIds.emplace(boxId, storagePoolId, userId);
         }
 
-        for (const auto &item : cmd.GetPDiskFilter()) {
-            auto filter = TStoragePoolInfo::TPDiskFilter::Parse(boxId, storagePoolId, item);
+        storagePool.PDiskFilters = TStoragePoolInfo::ParsePDiskFilters(boxId, storagePoolId, cmd.GetPDiskFilter(),
+            existing ? &current->second.PDiskFilters : nullptr);
+        for (const auto& filter : storagePool.PDiskFilters) {
             if (backupPileName && filter.RequiredLocation) {
                 if (const auto pile = filter.RequiredLocation->GetBridgePileName(); pile && *pile != *backupPileName) {
                     throw TExError() << "PDisk location selects a different pile than BackupPileName";
                 }
             }
-            storagePool.PDiskFilters.insert(std::move(filter));
         }
 
         if (cmd.HasExistingGroups()) {
@@ -484,6 +499,23 @@ namespace NKikimr::NBsController {
             ForEachStoragePoolGroup(id, [&](const TGroupInfo& group) {
                 GroupContentChanged.insert(group.ID);
             });
+        }
+    }
+
+    void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TUpdateStoragePoolPDiskFilters& cmd,
+            TStatus& /*status*/) {
+        const TBoxStoragePoolId id(cmd.GetBoxId(), cmd.GetStoragePoolId());
+        const auto it = StoragePools.Get().find(id);
+        if (it == StoragePools.Get().end()) {
+            throw TExError() << "StoragePoolId# " << id << " not found";
+        }
+        if (it->second.DDisk) {
+            throw TExError() << "additional PDisk filters apply only to VDisk pools";
+        }
+        const ui64 nextGeneration = CheckGeneration(cmd, StoragePools.Get(), id);
+        TStoragePoolInfo& pool = StoragePools.Unshare().at(id);
+        if (pool.UpdateAdditionalPDiskFilters(cmd.GetAdditionalPDiskFilters(), cmd.GetResetPurposes())) {
+            pool.Generation = nextGeneration;
         }
     }
 
@@ -1510,6 +1542,15 @@ namespace NKikimr::NBsController {
                 }
                 if (next != current) {
                     return std::unexpected<TString>("Group state proposal no longer matches the controller target");
+                }
+                // VStatus and pool metrics arrive independently. Retrying after the next poll
+                // keeps a lagging RED report from blocking database writes on promotion.
+                for (const TVSlotInfo* slot : group->VDisksInGroup) {
+                    if (IsRecovering(previous.Realms[slot->RingIdx]) && IsIncluded(current.Realms[slot->RingIdx])
+                            && StatusFlagToSpaceColor(slot->Metrics.GetStatusFlags()) >= NKikimrBlobStorage::TPDiskSpaceColor::RED) {
+                        return std::unexpected<TString>(TStringBuilder() << "Recovering VDisk still reports RED or worse: "
+                            << slot->GetVDiskId());
+                    }
                 }
             }
             if (previous.State != current.State) {

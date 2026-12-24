@@ -1,4 +1,5 @@
 #include "private_events.h"
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 
 #include <util/string/join.h>
 
@@ -63,12 +64,29 @@ TEvPrivate::TEvCreateDstResult::TEvCreateDstResult(ui64 rid, ui64 tid, const TPa
 {
 }
 
+TEvPrivate::TEvCreateDstResult::TEvCreateDstResult(ui64 rid, ui64 tid,
+        std::unique_ptr<NKikimrReplicationController::TCdcTarget> prepared)
+    : TBase(rid, tid, NKikimrScheme::StatusSuccess)
+    , CdcPrepared(std::move(prepared))
+{
+}
+
+TEvPrivate::TEvCreateDstResult::TEvCreateDstResult(ui64 rid, ui64 tid,
+        const TPathId& topicPathId, const TPathId& streamPathId)
+    : TBase(rid, tid, NKikimrScheme::StatusSuccess)
+    , DstPathId(topicPathId)
+    , CdcStreamPathId(streamPathId)
+{
+}
+
 TEvPrivate::TEvCreateDstResult::TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error,
         const TPathId& dstPathId)
     : TBase(rid, tid, status, error)
     , DstPathId(dstPathId)
 {
 }
+
+TEvPrivate::TEvCreateDstResult::~TEvCreateDstResult() = default;
 
 TString TEvPrivate::TEvCreateDstResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << " {" << ToStringBody()
@@ -138,6 +156,34 @@ TString TEvPrivate::TEvResolveSecretResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << TResolveValueResult::ToString();
 }
 
+TEvPrivate::TEvResolveSecretsResult::TEvResolveSecretsResult(ui64 rid, TVector<TString>&& values)
+    : ReplicationId(rid)
+    , Values(std::move(values))
+    , Success(true)
+{
+}
+
+TEvPrivate::TEvResolveSecretsResult::TEvResolveSecretsResult(ui64 rid, bool success, const TString& error)
+    : ReplicationId(rid)
+    , Success(success)
+    , Error(error)
+{
+    Y_ABORT_UNLESS(!success);
+}
+
+bool TEvPrivate::TEvResolveSecretsResult::IsSuccess() const {
+    return Success;
+}
+
+TString TEvPrivate::TEvResolveSecretsResult::ToString() const {
+    return TStringBuilder() << ToStringHeader() << " {"
+        << " ReplicationId: " << ReplicationId
+        << " Secrets: " << Values.size()
+        << " Success: " << Success
+        << " Error: " << Error
+    << " }";
+}
+
 TString TEvPrivate::TEvResolveResourceIdResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << TResolveValueResult::ToString();
 }
@@ -176,6 +222,8 @@ TString TEvPrivate::TEvSchemaChangeDstAlterTxId::ToString() const {
        << " ReplicationId: " << ReplicationId
        << " TargetId: " << TargetId
        << " TxId: " << TxId
+       << " ReplacedTxId: " << ReplacedTxId
+       << " BuildIndex: " << BuildIndex
     << " }";
 }
 
@@ -238,17 +286,28 @@ TString TEvPrivate::TEvRemoveWorker::ToString() const {
     << " }";
 }
 
-TEvPrivate::TEvDescribeTargetsResult::TEvDescribeTargetsResult(const TActorId& sender, ui64 rid, TResult&& result)
+TEvPrivate::TEvDescribeTargetsResult::TEvDescribeTargetsResult(const TActorId& sender, ui64 rid, ui64 revision,
+        std::optional<ui64> cursor, std::shared_ptr<const TResult> result, bool partial)
     : Sender(sender)
     , ReplicationId(rid)
+    , Revision(revision)
+    , Cursor(cursor)
     , Result(std::move(result))
+    , Partial(partial)
 {
 }
 
 TString TEvPrivate::TEvDescribeTargetsResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << " {"
         << " ReplicationId: " << ReplicationId
+        << " Partial: " << Partial
     << " }";
+}
+
+TEvPrivate::TEvJoinTargetDescriber::TEvJoinTargetDescriber(const TActorId& waiter, TInstant deadline)
+    : Waiter(waiter)
+    , Deadline(deadline)
+{
 }
 
 TEvPrivate::TEvSchemaRoundResult::TEvSchemaRoundResult(ui64 rid, ui64 roundId)
@@ -271,16 +330,10 @@ TString TEvPrivate::TEvSchemaRoundResult::ToString() const {
         << " RoundId: " << RoundId
         << " Success: " << Success
         << " Error: " << Error
-        << " Tables [";
-    for (const auto& t : Tables) {
-        out << " " << t.SrcPath << " (" << t.Identity << (t.Finished ? "" : ", unfinished")
-            << ", targets: " << t.Targets.size() << ")";
-    }
-    out << " ] ListedDirs: " << ListedDirs.size() << " Absent [";
-    for (const auto& a : Absent) {
-        out << " " << a.SrcPath << (a.Gone ? " (gone)" : "");
-    }
-    out << " ] NotReplicated [" << JoinSeq(",", NotReplicated) << "]"
+        << " Objects [" << JoinSeq(", ", Objects) << "]"
+        << " ListedDirs: " << ListedDirs.size()
+        << " Absent [" << JoinSeq(", ", Absent) << "]"
+        << " NotReplicatedObjects [" << JoinSeq(",", NotReplicatedObjects) << "]"
         << " Walked: " << Walked
     << " }";
     return out;
@@ -290,6 +343,15 @@ TString TEvPrivate::TEvSchemaRoundResult::ToString() const {
 
 Y_DECLARE_OUT_SPEC(, NKikimr::NReplication::NController::TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry, stream, value) {
     stream << value.Config->GetSrcPath() << " (" << value.Kind << ")";
+}
+
+Y_DECLARE_OUT_SPEC(, NKikimr::NReplication::NController::TEvPrivate::TEvSchemaRoundResult::TSeenObject, stream, value) {
+    stream << value.SrcPath << " (" << value.Kind << ", " << value.Identity << (value.Finished ? "" : ", unfinished")
+        << ", targets: " << value.Targets.size() << (value.Issue ? ", issue: " + value.Issue : TString()) << ")";
+}
+
+Y_DECLARE_OUT_SPEC(, NKikimr::NReplication::NController::TEvPrivate::TEvSchemaRoundResult::TGoneCheck, stream, value) {
+    stream << value.SrcPath << (value.Gone ? " (gone)" : "");
 }
 
 Y_DECLARE_OUT_SPEC(, NKikimr::NReplication::NController::TEvPrivate::TEvDiscoveryTargetsResult::TFailedEntry, stream, value) {

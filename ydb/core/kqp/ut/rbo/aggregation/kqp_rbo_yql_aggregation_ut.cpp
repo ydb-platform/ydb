@@ -427,6 +427,40 @@ void TestAggregation(bool columnStore) {
             FROM `/Root/t1` WHERE a IN (2, 3) GROUP BY b;
         )",
         R"(
+            SELECT COUNT(*) FROM (
+                SELECT DISTINCT t.b + SUM(t.a + 1) AS x
+                FROM `/Root/t1` AS t WHERE t.a IN (2, 3)
+                    AND EXISTS (SELECT 1 FROM `/Root/t2` AS u WHERE u.b = t.b)
+                GROUP BY t.b
+            ) AS q WHERE q.x = 5;
+        )",
+        // Both scopes expose t.x, so the two EXISTS predicates can share an expression node.
+        R"(
+            SELECT COUNT(*) FROM (
+                SELECT DISTINCT t.x + SUM(5 - t.x) AS x
+                FROM (SELECT b AS x FROM `/Root/t1` WHERE a IN (2, 3)) AS t
+                WHERE EXISTS (SELECT 1 FROM `/Root/t2` AS u WHERE u.b = 1)
+                GROUP BY t.x
+            ) AS t WHERE t.x = 5
+                AND EXISTS (SELECT 1 FROM `/Root/t2` AS u WHERE u.b = 1);
+        )",
+        R"(
+            $key = (SELECT MAX(b) FROM `/Root/t2`);
+            SELECT COUNT(*) FROM (
+                SELECT DISTINCT t.b + SUM(t.a + 1) AS x
+                FROM `/Root/t1` AS t WHERE t.a BETWEEN $key AND 3
+                GROUP BY t.b
+            ) AS q WHERE q.x = $key + 3;
+        )",
+        // ORDER BY can use the projected expression. Apply OFFSET after deduplication.
+        R"(
+            SELECT q.x FROM (
+                SELECT DISTINCT t.a % 3 AS x FROM `/Root/t1` AS t
+                WHERE EXISTS (SELECT 1 FROM `/Root/t2` AS u WHERE u.a = t.a)
+                GROUP BY t.a ORDER BY (t.a % 3) + 1 DESC LIMIT 2 OFFSET 1
+            ) AS q ORDER BY q.x;
+        )",
+        R"(
             SELECT DISTINCT b + SUM(a + 1) AS x, b
             FROM `/Root/t1` WHERE a IN (2, 3) GROUP BY b ORDER BY b;
         )",
@@ -456,11 +490,6 @@ void TestAggregation(bool columnStore) {
         R"(
             SELECT DISTINCT * WITHOUT a, b, c, d FROM `/Root/t1` AS t WHERE t.a < 0
             GROUP BY t.a, t.b, t.c, t.d;
-        )",
-        R"(
-            SELECT COUNT(*) FROM (
-                SELECT DISTINCT AsStruct(t.b AS v) AS s FROM `/Root/t1` AS t GROUP BY t.b
-            ) AS q;
         )",
     };
 
@@ -525,6 +554,10 @@ void TestAggregation(bool columnStore) {
                                         R"([[[1]];[[2]];[[3]]])",
                                         R"([["1:2:4"];["2:3:6"]])",
                                         R"([[[5]]])",
+                                        R"([[1u]])",
+                                        R"([[1u]])",
+                                        R"([[1u]])",
+                                        R"([[[0]];[[1]]])",
                                         R"([[[5];[1]];[[5];[2]]])",
                                         R"([[2;[2]];[3;[1]]])",
                                         R"([[[1]]])",
@@ -532,8 +565,7 @@ void TestAggregation(bool columnStore) {
                                         R"([[8]])",
                                         R"([[3;[1];[2];[0]];[2;[2];[2];[2]]])",
                                         R"([[]])",
-                                        R"([])",
-                                        R"([[2u]])"
+                                        R"([])"
                                     };
 
     for (ui32 i = 0; i < queries.size(); ++i) {
@@ -543,6 +575,19 @@ void TestAggregation(bool columnStore) {
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         //Cout << FormatResultSetYson(result.GetResultSet(0)) << Endl;
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), results[i]);
+    }
+
+    for (const auto* query : {
+             "SELECT DISTINCT t.b AS z, t.b AS a FROM `/Root/t1` AS t ORDER BY z;",
+             "SELECT DISTINCT t.b AS z, t.b AS a FROM `/Root/t1` AS t GROUP BY t.b ORDER BY z;",
+         }) {
+        auto result = session2.ExecuteDataQuery(TString("PRAGMA YqlSelect = 'force';\n") + query,
+            TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
+        const auto& rows = result.GetResultSet(0);
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(rows), "[[[1];[1]];[[2];[2]]]");
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta().at(0).Name, "z");
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta().at(1).Name, "a");
     }
 
     auto assertExplainFails = [&](const char* query, const char* expectedIssue) {
@@ -558,6 +603,13 @@ void TestAggregation(bool columnStore) {
         "SELECT DISTINCT t.a % 2 AS x FROM `/Root/t1` AS t GROUP BY t.a ORDER BY t.a",
         "SELECT DISTINCT t.b AS k FROM `/Root/t1` AS t GROUP BY t.a, t.b ORDER BY t.b + t.a",
         "SELECT DISTINCT * WITHOUT a FROM `/Root/t1` AS t GROUP BY t.a, t.b, t.c, t.d ORDER BY t.a",
+        // Rewriting a sublink must preserve the same DISTINCT sort checks inside a derived table.
+        "SELECT q.x FROM (SELECT DISTINCT SUM(t.c) AS x FROM `/Root/t1` AS t "
+        "WHERE EXISTS (SELECT 1 FROM `/Root/t2` AS u WHERE u.a = t.a) GROUP BY t.a ORDER BY t.a LIMIT 3) AS q",
+        "SELECT q.x FROM (SELECT DISTINCT SUM(t.c) AS x FROM `/Root/t1` AS t "
+        "WHERE EXISTS (SELECT 1 FROM `/Root/t2` AS u WHERE u.a = t.a) GROUP BY t.a ORDER BY x, t.a LIMIT 2) AS q",
+        "SELECT q.x FROM (SELECT DISTINCT t.b AS x FROM `/Root/t1` AS t "
+        "WHERE t.a IN (SELECT a FROM `/Root/t2`) GROUP BY t.a, t.b ORDER BY t.b + t.a LIMIT 3) AS q",
     }) {
         assertExplainFails(query, "for SELECT DISTINCT, ORDER BY expressions must appear in select list");
     }
@@ -565,6 +617,9 @@ void TestAggregation(bool columnStore) {
         "SELECT DISTINCT l.* FROM (SELECT c AS z, b AS x FROM `/Root/t1` WHERE a = 1) AS l "
         "GROUP BY l.z, l.x ORDER BY l.x",
         "New RBO supports only direct input columns in qualified star projections");
+    assertExplainFails(
+        "SELECT COUNT(*) FROM (SELECT DISTINCT AsStruct(t.b AS v) AS s FROM `/Root/t1` AS t GROUP BY t.b) AS q",
+        "New RBO cannot hash all projected columns for grouped SELECT DISTINCT");
 
     NYdb::TValueBuilder rowsTableT1More;
     rowsTableT1More.BeginList();

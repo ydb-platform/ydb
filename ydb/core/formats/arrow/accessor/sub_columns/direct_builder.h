@@ -15,6 +15,7 @@
 #include <optional>
 #include <yql/essentials/types/binary_json/format.h>
 #include <yql/essentials/types/binary_json/write.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 
 namespace NKikimr::NArrow::NAccessor {
@@ -33,7 +34,7 @@ private:
 
 public:
     const std::shared_ptr<IChunkedArray>& GetAccessorVerified() const {
-        YDB_LOG_VERIFY(!!Accessor);
+        YDB_LOG_VERIFY_OR_THROW(!!Accessor);
         return Accessor;
     }
 
@@ -47,7 +48,7 @@ public:
 
     void AddData(const NBinaryJson::TBinaryJson& sb, const ui32 index) {
         Values.emplace_back(sb);
-        YDB_LOG_VERIFY(RecordIndexes.empty() || RecordIndexes.back() < index);
+        YDB_LOG_VERIFY_OR_THROW(RecordIndexes.empty() || RecordIndexes.back() < index);
         RecordIndexes.emplace_back(index);
         DataSize += sb.size();
     }
@@ -106,7 +107,7 @@ public:
     static const NBinaryJson::TBinaryJson& GetNullBinaryJson() {
         const static auto res = NBinaryJson::SerializeToBinaryJson("null", false);
         const static auto nullBinaryJson = std::get_if<NBinaryJson::TBinaryJson>(&res);
-        YDB_LOG_VERIFY(nullBinaryJson);
+        YDB_LOG_VERIFY_OR_THROW(nullBinaryJson);
 
         return *nullBinaryJson;
     }
@@ -138,7 +139,7 @@ public:
         THeapElements(const TColumnElements* elements, const ui32 keyIndex)
             : Elements(elements)
             , KeyIndex(keyIndex) {
-            YDB_LOG_VERIFY(Elements);
+            YDB_LOG_VERIFY_OR_THROW(Elements);
         }
 
         ui32 GetRecordIndex() const {

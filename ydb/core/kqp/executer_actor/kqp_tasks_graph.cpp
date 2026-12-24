@@ -1224,7 +1224,8 @@ void TKqpTasksGraph::BuildVectorSearchChannels(const TStageInfo& stageInfo, ui32
     }
     settings->SetVectorColumnIndex(vectorSearch.GetVectorColumnIndex());
     settings->SetHasPrefix(vectorSearch.GetHasPrefix());
-    settings->SetFullRangeHnsw(vectorSearch.GetFullRangeHnsw());
+    settings->SetHnswAdaptiveProbeRatio(vectorSearch.GetHnswAdaptiveProbeRatio());
+    settings->SetHnswAdaptiveOneProbeEfSearch(vectorSearch.GetHnswAdaptiveOneProbeEfSearch());
 
     YQL_ENSURE(stageInfo.Meta.IndexMetas.size() == 2);
     const auto& levelTableInfo = stageInfo.Meta.IndexMetas[0].TableConstInfo;
@@ -1276,14 +1277,28 @@ void TKqpTasksGraph::BuildVectorSearchChannels(const TStageInfo& stageInfo, ui32
         fillColumnMeta(settings->AddMainTableKeyColumns(), keyColumn, mainTableInfo->Columns.at(keyColumn));
     }
     for (const auto& column : vectorSearch.GetColumns()) {
-        fillColumnMeta(settings->AddOutputColumns(), column, mainTableInfo->Columns.at(column));
+        if (vectorSearch.HasScoreColumnName() && column == vectorSearch.GetScoreColumnName()) {
+            settings->SetScoreColumnIndex(settings->OutputColumnsSize());
+            auto* meta = settings->AddOutputColumns();
+            meta->SetName(column);
+            meta->SetType(NScheme::NTypeIds::Float);
+        } else {
+            fillColumnMeta(settings->AddOutputColumns(), column, mainTableInfo->Columns.at(column));
+        }
+    }
+
+    if (vectorSearch.HasScoreColumnName()) {
+        fillColumnMeta(settings->MutableEmbeddingColumn(), vectorSearch.GetEmbeddingColumnName(),
+            mainTableInfo->Columns.at(vectorSearch.GetEmbeddingColumnName()));
+        settings->SetPostingEmbeddingColumnId(postingTableInfo->Columns.at(vectorSearch.GetEmbeddingColumnName()).Id);
     }
 
     // Covered index: if the posting table holds every output column, the actor
     // can build results straight from the posting scan and skip the main read.
     bool postingCovers = true;
     for (const auto& column : vectorSearch.GetColumns()) {
-        if (!postingTableInfo->Columns.contains(column)) {
+        if ((!vectorSearch.HasScoreColumnName() || column != vectorSearch.GetScoreColumnName())
+                && !postingTableInfo->Columns.contains(column)) {
             postingCovers = false;
             break;
         }
@@ -1291,7 +1306,8 @@ void TKqpTasksGraph::BuildVectorSearchChannels(const TStageInfo& stageInfo, ui32
     if (postingCovers) {
         settings->SetPostingCovers(true);
         for (const auto& column : vectorSearch.GetColumns()) {
-            settings->AddPostingOutputColumnIds(postingTableInfo->Columns.at(column).Id);
+            settings->AddPostingOutputColumnIds(vectorSearch.HasScoreColumnName() && column == vectorSearch.GetScoreColumnName()
+                ? 0 : postingTableInfo->Columns.at(column).Id);
         }
     } else {
         // Partially-covered index: the output is not fully in the posting table
@@ -1597,6 +1613,12 @@ void TKqpTasksGraph::BuildKqpStageChannels(TStageInfo& stageInfo, ui64 txId, boo
             }
 
             case NKqpProto::TKqpPhyConnection::kStreamLookup: {
+                // Stream lookup pairs tasks by index. Its table metadata belongs to the
+                // lookup table, but the shard mapping comes from the input.
+                if (enableShuffleElimination && stage.GetIsShuffleEliminated()) {
+                    const auto& inputMeta = inputStageInfo.Meta;
+                    columnShardHashV1Params = inputMeta.GetColumnShardHashV1Params(outputIdx);
+                }
                 BuildStreamLookupChannels(stageInfo, inputIdx, inputStageInfo, outputIdx,
                     input.GetStreamLookup(), enableSpilling, log);
                 break;
@@ -2016,7 +2038,8 @@ void TKqpTasksGraph::FillInputDesc(NYql::NDqProto::TTaskInput& inputDesc, const 
     }
 }
 
-void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDqTask* result, bool serializeAsyncIoSettings) const {
+void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDqTask* result, bool serializeAsyncIoSettings,
+    NYql::NDqProto::TDqTask* sharedProgram) const {
     const auto& stageInfo = GetStageInfo(task.StageId);
     ActorIdToProto(task.Meta.ExecuterId, result->MutableExecuter()->MutableActorId());
     result->SetId(task.Id);
@@ -2028,7 +2051,12 @@ void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDq
     }
     bool enableMetering = false;
 
+    const auto& stage = stageInfo.Meta.GetStage(stageInfo.Id);
     for (const auto& [paramName, paramValue] : task.Meta.TaskParams) {
+        // A task restored from a persisted graph can already contain the modules.
+        if (sharedProgram && stage.WasmUdfModulesSize() && paramName == NUdfStore::NWasm::WasmUdfModulesTaskParam) {
+            continue;
+        }
         (*result->MutableTaskParams())[paramName] = paramValue;
     }
 
@@ -2053,18 +2081,17 @@ void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDq
         FillOutputDesc(*result->AddOutputs(), output, outputIdx, enableSpilling, stageInfo);
     }
 
-    const NKqpProto::TKqpPhyStage& stage = stageInfo.Meta.GetStage(stageInfo.Id);
-    result->MutableProgram()->CopyFrom(stage.GetProgram());
-
-    if (stage.WasmUdfModulesSize() > 0) {
-        TVector<TString> modules = NUdfStore::NWasm::WasmUdfModulesFromRepeated(stage.GetWasmUdfModules());
-        (*result->MutableTaskParams())[TString(NUdfStore::NWasm::WasmUdfModulesTaskParam)] =
-            NUdfStore::NWasm::SerializeWasmUdfModulesTaskParam(modules);
-    }
-
-    for (const auto& paramName : stage.GetProgramParameters()) {
-        auto& dqParams = *result->MutableParameters();
-        dqParams[paramName] = stageInfo.Meta.Tx.Params->SerializeParamValue(paramName);
+    auto* program = sharedProgram ? sharedProgram : result;
+    if (!program->HasProgram()) {
+        program->MutableProgram()->CopyFrom(stage.GetProgram());
+        if (stage.WasmUdfModulesSize() > 0) {
+            TVector<TString> modules = NUdfStore::NWasm::WasmUdfModulesFromRepeated(stage.GetWasmUdfModules());
+            (*program->MutableTaskParams())[TString(NUdfStore::NWasm::WasmUdfModulesTaskParam)] =
+                NUdfStore::NWasm::SerializeWasmUdfModulesTaskParam(modules);
+        }
+        for (const auto& paramName : stage.GetProgramParameters()) {
+            (*program->MutableParameters())[paramName] = stageInfo.Meta.Tx.Params->SerializeParamValue(paramName);
+        }
     }
 
     for (const auto& [taskParam, actorId] : stageInfo.Meta.ControlPlaneActors) {
@@ -2086,9 +2113,10 @@ void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDq
     FillTaskMeta(stageInfo, task, *result);
 }
 
-NYql::NDqProto::TDqTask* TKqpTasksGraph::ArenaSerializeTaskToProto(const TTask& task, bool serializeAsyncIoSettings) {
+NYql::NDqProto::TDqTask* TKqpTasksGraph::ArenaSerializeTaskToProto(const TTask& task, bool serializeAsyncIoSettings,
+    NYql::NDqProto::TDqTask* sharedProgram) {
     auto* result = GetMeta().Allocate<NYql::NDqProto::TDqTask>();
-    SerializeTaskToProto(task, result, serializeAsyncIoSettings);
+    SerializeTaskToProto(task, result, serializeAsyncIoSettings, sharedProgram);
     return result;
 }
 
@@ -2950,6 +2978,8 @@ void TKqpTasksGraph::BuildFullTextScanTasksFromSource(TStageInfo& stageInfo, TQu
             settings->SetLimit(value.Get<ui64>());
         }
     }
+
+    settings->SetSorted(fullTextSource.GetSorted());
 
     if (fullTextSource.HasBFactor()) {
         if (const auto value = extractFloatingPointSetting(fullTextSource.GetBFactor())) {

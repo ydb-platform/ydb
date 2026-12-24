@@ -46,6 +46,30 @@ class TestPDiskLocationFilter(unittest.TestCase):
         self.pdisk.BoxId = 2
         self.assertFalse(self.matches())
 
+    def test_all_additional_lists_must_match(self):
+        locations = self.pool.AdditionalPDiskFilters.add()
+        for dc in ('dc1', 'dc2'):
+            locations.Filters.add().Property.add().Location.DataCenter = dc
+        properties = self.pool.AdditionalPDiskFilters.add(Purpose=42)  # A second purpose from a newer controller.
+        properties.Filters.add().Property.add(Kind=7)
+        properties.Filters.add().Property.add().Location.Rack = 'rack1'
+        self.assertFalse(common.pdisk_matches_storage_pool(self.pdisk, self.pool))
+        self.location.Rack = 'rack1'
+        self.assertFalse(self.matches())
+        for dc in ('dc1', 'dc2'):
+            self.location.DataCenter = dc
+            self.assertTrue(self.matches())
+        self.location.Rack = 'other'
+        self.assertFalse(self.matches())
+        self.pdisk.Kind = 7
+        self.assertTrue(self.matches())
+        self.location.DataCenter = 'dc3'
+        self.assertFalse(self.matches())
+        self.pool.ClearField('AdditionalPDiskFilters')
+        self.assertTrue(self.matches())
+        self.pool.AdditionalPDiskFilters.add()
+        self.assertFalse(self.matches())
+
     def test_usage_excludes_disks_outside_location(self):
         self.location.DataCenter = 'dc1'
         self.required.DataCenter = 'dc1'
@@ -56,3 +80,49 @@ class TestPDiskLocationFilter(unittest.TestCase):
         self.assertEqual(set(common.build_pdisk_usage_map(self.config)), {(1, 1), (2, 1)})
         self.required.DataCenter = 'missing'
         self.assertEqual(common.build_pdisk_usage_map(self.config, storage_pool=self.pool), {})
+
+    def test_unknown_constraints_do_not_match_or_hide_alternatives(self):
+        for variant in ('unknown_only', 'known_and_unknown', 'nested'):
+            with self.subTest(variant=variant):
+                self.setUp()
+                if variant == 'unknown_only':
+                    target = self.filter.Property.add()
+                elif variant == 'known_and_unknown':
+                    target = self.filter.Property[0]
+                else:
+                    target = self.required
+                target.MergeFromString(b'\xa0\x06\x07')  # Future field 100 = 7.
+                self.assertFalse(self.matches())
+                self.pool.PDiskFilter.add().Property.add(Type=common.EPDiskType.ROT)
+                self.assertTrue(self.matches())
+
+    def test_unknown_additional_filter_requires_a_known_alternative(self):
+        filters = self.pool.AdditionalPDiskFilters.add().Filters
+        filters.add().Property.add().MergeFromString(b'\xa0\x06\x07')
+        self.assertFalse(self.matches())
+        filters.add().Property.add(Kind=self.pdisk.Kind)
+        self.assertTrue(self.matches())
+
+    def test_invalid_branches_do_not_match_or_hide_alternatives(self):
+        for variant in ('missing_type', 'duplicate_property', 'legacy_location', 'unknown_type'):
+            with self.subTest(variant=variant):
+                self.setUp()
+                del self.pool.PDiskFilter[:]
+                invalid = self.pool.PDiskFilter.add()
+                if variant == 'missing_type':
+                    invalid.Property.add(Kind=self.pdisk.Kind)
+                elif variant == 'unknown_type':
+                    invalid.Property.add(Type=100)  # A newer version's device type, reported for the disk as well.
+                    self.pdisk.Type = 100
+                elif variant == 'duplicate_property':
+                    invalid.Property.add(Type=common.EPDiskType.ROT)
+                    invalid.Property.add(Type=common.EPDiskType.ROT)
+                else:
+                    invalid.Property.add(Type=common.EPDiskType.ROT)
+                    invalid.Property.add().Location.DataCenterNum = 1
+                    self.location.DataCenterNum = 1
+                self.assertFalse(self.matches())  # The controller keeps this branch inactive.
+                if variant == 'unknown_type':
+                    self.pdisk.Type = common.EPDiskType.ROT  # A valid sibling can only match a known type.
+                self.pool.PDiskFilter.add().Property.add(Type=common.EPDiskType.ROT)
+                self.assertTrue(self.matches())

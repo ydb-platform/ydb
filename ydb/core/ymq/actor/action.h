@@ -304,7 +304,8 @@ protected:
     }
 
     bool ShouldReportTopicActionMetricsToPqrb() const {
-        if (!IsTopicCreated()) {
+        if (!TopicCreated_.GetOrElse(false)) {
+            // methods like SendReplyAndDie may runs before status is known from the HandleConfiguration call
             return false;
         }
         if (!FeatureFlags_.EnableSQSMigrationCompatibility_ && !FeatureFlags_.EnableSQSMigrationFinished_) {

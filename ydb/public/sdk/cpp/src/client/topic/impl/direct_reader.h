@@ -9,6 +9,8 @@
 
 #include <util/thread/lfqueue.h>
 
+#include <chrono>
+
 
 namespace NYdb::inline Dev::NTopic {
 
@@ -38,12 +40,17 @@ using IDirectReadProcessor = IDirectReadProcessorFactory::IProcessor;
 class TDirectReadSession;
 using TDirectReadSessionContextPtr = std::shared_ptr<TCallbackContext<TDirectReadSession>>;
 
+struct TDirectReadResponse {
+    Ydb::Topic::StreamDirectReadMessage::DirectReadResponse Response;
+    std::chrono::steady_clock::time_point ReceivedAt; // when the subsession enqueued it; zero when metrics are off
+};
+
 struct IDirectReadSessionControlCallbacks {
     using TPtr = std::shared_ptr<IDirectReadSessionControlCallbacks>;
 
     virtual ~IDirectReadSessionControlCallbacks() {}
     // virtual void OnDirectReadDone(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&&, TDeferredActions<false>&) {}
-    virtual void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>) {}
+    virtual void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<TDirectReadResponse>>) {}
     virtual void AbortSession(TSessionClosedEvent&&) {}
     virtual void ScheduleCallback(TDuration, std::function<void()>) {}
     virtual void ScheduleCallback(TDuration, std::function<void()>, TDeferredActions<false>&) {}
@@ -56,7 +63,7 @@ public:
 
     TDirectReadSessionControlCallbacks(TSingleClusterReadSessionContextPtr contextPtr);
     // void OnDirectReadDone(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response, TDeferredActions<false>&) override;
-    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>) override;
+    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<TDirectReadResponse>>) override;
     void AbortSession(TSessionClosedEvent&& closeEvent) override;
     void ScheduleCallback(TDuration delay, std::function<void()> callback) override;
     void ScheduleCallback(TDuration delay, std::function<void()> callback, TDeferredActions<false>&) override;
@@ -204,7 +211,7 @@ private:
     const IDirectReadProcessorFactoryPtr ProcessorFactory;
     const TNodeId NodeId;
 
-    std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>> IncomingMessagesForControlSession;
+    std::shared_ptr<TLockFreeQueue<TDirectReadResponse>> IncomingMessagesForControlSession;
 
     IDirectReadSessionControlCallbacks::TPtr ControlCallbacks;
     IDirectReadProcessor::TPtr Processor;

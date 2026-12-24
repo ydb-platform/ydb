@@ -119,6 +119,7 @@ struct TWasmManifest {
     TString ModuleName;
     TString ModuleExtension;
     TVector<TString> RequiredLibraries;
+    TVector<TString> RequiredNativeModules;
     TVector<TWasmUdfDescriptor> Functions;
     TVector<TWasmObjectDescriptor> Objects;
     std::shared_ptr<const NYdb::NWasm::NServices::TServiceManifest> Services;

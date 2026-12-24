@@ -10,6 +10,8 @@
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/library/actors/core/actor.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr::NPQ {
 
 namespace {
@@ -355,8 +357,16 @@ void TTopicMetricsHandler::UpdateMetrics() {
     }
 
     TTopicMetricCollector collector(PartitionMetrics);
-    for (auto& [_, partitionStatus] : PartitionStatuses) {
+    for (auto& [partitionId, partitionStatus] : PartitionStatuses) {
         collector.Collect(partitionStatus);
+        if (SqsMetricsHandler_) {
+            const auto& consumers = partitionStatus.GetAggregatedCounters().GetMLPConsumerCounters();
+            if (const auto* consumer = FindIfPtr(consumers, [](const auto& c) { return c.GetConsumer() == SqsConsumerName; })) {
+                SqsMetricsHandler_->UpdatePartition(partitionId, *consumer);
+            } else {
+                SqsMetricsHandler_->AddUnreportedPartition(partitionId);
+            }
+        }
     }
     collector.Finish();
 
@@ -397,23 +407,16 @@ void TTopicMetricsHandler::UpdateMetrics() {
     if (SqsMetricsHandler_) {
         auto it = collector.Consumers.find(TString(SqsConsumerName));
         if (it != collector.Consumers.end()) {
-            SqsMetricsHandler_->Update(
-                it->second.ClientLabeledCounters.Aggregator,
-                it->second.MLPConsumerLabeledCounters.Aggregator,
-                it->second.MLPMessageLockAttemptsCounter.Values,
-                it->second.MLPMessageLockingDurationCounter.Values,
-                it->second.MLPWaitingLockingDurationCounter.Values,
-                it->second.DeletedByMovedToDLQ
-            );
+            SqsMetricsHandler_->Update(it->second.ClientLabeledCounters.Aggregator, it->second.MLPConsumerLabeledCounters.Aggregator);
         }
     }
 }
 
 void TTopicMetricsHandler::InitializeSqsQueueMetrics(const NKikimrPQ::TPQTabletConfig& tabletConfig, const NActors::TActorContext& ctx) {
-    if (TTopicSqsMetricsHandler::IsApplicable(tabletConfig)) {
-        SqsMetricsHandler_ = std::make_unique<TTopicSqsMetricsHandler>(tabletConfig, ctx);
-    } else {
+    if (!TTopicSqsMetricsHandler::IsApplicable(tabletConfig)) {
         SqsMetricsHandler_.reset();
+    } else if (!SqsMetricsHandler_ || SqsMetricsHandler_->NeedsRecreation(tabletConfig)) {
+        SqsMetricsHandler_ = std::make_unique<TTopicSqsMetricsHandler>(tabletConfig, ctx);
     }
 }
 

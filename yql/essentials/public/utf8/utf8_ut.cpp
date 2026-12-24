@@ -33,7 +33,13 @@ Y_UNIT_TEST(RoundingDown) {
         UNIT_ASSERT_VALUES_EQUAL(*res, out);
         UNIT_ASSERT(*res <= in);
     };
+    checkDown("", "");
+    checkDown(std::string_view("\x00", 1), std::string_view("\x00", 1));
     checkDown("привет", "привет");
+    checkDown("\xc2", "\x7f");
+    checkDown("\xe1", "\xe0\xbf\xbf");
+    checkDown("\xf0", "\xef\xbf\xbf");
+    checkDown("\xf4\x90\x80\x80", "\xf4\x8f\xbf\xbf");
     checkDown("тест\x80", "тест\x7f");
     checkDown("привет\xf5", "привет\xf4\x8f\xbf\xbf");
     checkDown("тест2\xee\x80\x7f", "тест2\xed\x9f\xbf");
@@ -50,6 +56,10 @@ Y_UNIT_TEST(RoundingUp) {
     };
 
     checkUp("", "");
+    checkUp(std::string_view("\x00", 1), std::string_view("\x00", 1));
+    checkUp("\xe0\x80\x80", "\xe0\xa0\x80");
+    checkUp("\xed\xa0\x80", "\xee\x80\x80");
+    checkUp("\xef\xc0", "\xf0\x90\x80\x80");
     checkUp("привет", "привет");
     checkUp("а\xf6", "б");
     checkUp("\xf4\x8f\xbf\xbfа\xf4\x8f\xbf\xbf\xf5", "\xf4\x8f\xbf\xbfб");
@@ -59,6 +69,40 @@ Y_UNIT_TEST(RoundingUp) {
     checkUp("тест\xdf", "тест\xdf\x80");
     checkUp("тест\xf0\x90\xff", "тест\xf0\x91\x80\x80");
     checkUp("ааа\xff", "ааб");
+}
+
+Y_UNIT_TEST(RoundingDownInvalidPrefix) {
+    const auto result = NYql::RoundToNearestValidUtf8("\x80\x81", /*roundDown=*/true);
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(*result, "\x7f");
+}
+
+Y_UNIT_TEST(RoundingUpInvalidPrefix) {
+    const auto result = NYql::RoundToNearestValidUtf8(std::string_view("\x80\x00", 2), /*roundDown=*/false);
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(*result, "\xc2\x80");
+}
+
+Y_UNIT_TEST(RoundingUpNextRange) {
+    const auto result = NYql::RoundToNearestValidUtf8("\xdf\xc0", /*roundDown=*/false);
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(*result, "\xe0\xa0\x80");
+}
+
+Y_UNIT_TEST(RoundingUpNextRangePreservesPrefix) {
+    const auto result = NYql::RoundToNearestValidUtf8(std::string_view("\x00\xdf\xc0", 3), /*roundDown=*/false);
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(*result, std::string_view("\x00\xe0\xa0\x80", 4));
+}
+
+Y_UNIT_TEST(RoundingUpPastUnicodeRange) {
+    UNIT_ASSERT(!NYql::RoundToNearestValidUtf8("\xf4\x9f\xbe", /*roundDown=*/false));
+}
+
+Y_UNIT_TEST(RoundingDownInvalidContinuation) {
+    const auto result = NYql::RoundToNearestValidUtf8("\xf0\x28\x81", /*roundDown=*/true);
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(*result, "\xef\xbf\xbf");
 }
 
 Y_UNIT_TEST(NextValid) {

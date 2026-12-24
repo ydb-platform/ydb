@@ -810,6 +810,7 @@ void TPDisk::WriteSysLogRestorePoint(TCompletionAction *action, TReqId reqId, NW
         if (chunkStateSize > i
                 && (ChunkState[i].CommitState == TChunkState::DATA_COMMITTED
                     || ChunkState[i].CommitState == TChunkState::DATA_COMMITTED_DELETE_IN_PROGRESS
+                    || ChunkState[i].CommitState == TChunkState::DATA_COMMITTED_DECOMMIT_IN_PROGRESS
                     || ChunkState[i].CommitState == TChunkState::DATA_COMMITTED_DELETE_ON_QUARANTINE)
                 && IsOwnerUser(ChunkState[i].OwnerId)) {
             info.OwnerId = ChunkState[i].OwnerId;
@@ -1119,12 +1120,11 @@ void TPDisk::LogWrite(TLogWrite &evLog, TVector<ui32> &logChunksToCommit) {
             << " Marker# BPD70";
         YDB_LOG_P_LOG(PRI_ERROR, str.Str(),
             {"marker", "BPD70"});
-        evLog.Result.Reset(new NPDisk::TEvLogResult(NKikimrProto::OUT_OF_SPACE,
+        evLog.Result.emplace(NKikimrProto::OUT_OF_SPACE,
             NotEnoughDiskSpaceStatusFlags(evLog.Owner, evLog.OwnerGroupType), str.Str(),
-            Keeper.GetLogChunkCount()));
-        Y_VERIFY_S(evLog.Result.Get(), PCtx->PDiskLogPrefix);
+            Keeper.GetLogChunkCount());
         evLog.Result->Headroom = Keeper.GetSpaceHeadroom(evLog.Owner);
-        evLog.Result->Results.push_back(NPDisk::TEvLogResult::TRecord(evLog.Lsn, evLog.Cookie));
+        evLog.Result->Results.emplace_back(evLog.Lsn, evLog.Cookie);
         return;
     }
     if (!CommonLogger->NextChunks.empty()) {
@@ -1189,11 +1189,10 @@ void TPDisk::LogWrite(TLogWrite &evLog, TVector<ui32> &logChunksToCommit) {
     }
     Y_VERIFY_S(CommonLogger->NextChunks.empty(), PCtx->PDiskLogPrefix);
 
-    evLog.Result.Reset(new NPDisk::TEvLogResult(NKikimrProto::OK,
-        GetStatusFlags(OwnerSystem, evLog.OwnerGroupType), "", Keeper.GetLogChunkCount()));
-    Y_VERIFY_S(evLog.Result.Get(), PCtx->PDiskLogPrefix);
+    evLog.Result.emplace(NKikimrProto::OK,
+        GetStatusFlags(OwnerSystem, evLog.OwnerGroupType), "", Keeper.GetLogChunkCount());
     evLog.Result->Headroom = Keeper.GetSpaceHeadroom(evLog.Owner);
-    evLog.Result->Results.push_back(NPDisk::TEvLogResult::TRecord(evLog.Lsn, evLog.Cookie));
+    evLog.Result->Results.emplace_back(evLog.Lsn, evLog.Cookie);
 }
 
 void TPDisk::LogFlush(TCompletionAction *action, TVector<ui32> *logChunksToCommit, TReqId reqId,
@@ -1561,15 +1560,15 @@ void TPDisk::OnLogCommitDone(TLogCommitDone &req) {
         if (ShredIsWaitingForCutLog) {
             isContinueShredScheduled = true;
         }
-        THolder<TCompletionEventSender> completion(isContinueShredScheduled ?
-            new TCompletionEventSender(this, PCtx->PDiskActor, new NPDisk::TEvContinueShred()) :
-            new TCompletionEventSender(this));
-        if (ReleaseUnusedLogChunks(completion.Get())) {
+        auto completion = isContinueShredScheduled
+            ? std::make_unique<TCompletionEventSender>(this, PCtx->PDiskActor, NActors::MakeEventUnique<NPDisk::TEvContinueShred>())
+            : std::make_unique<TCompletionEventSender>(this);
+        if (ReleaseUnusedLogChunks(completion.get())) {
             if (isContinueShredScheduled) {
                 ShredIsWaitingForCutLog = 0;
                 ContinueShredsInFlight++;
             }
-            WriteSysLogRestorePoint(completion.Release(), req.ReqId, {}); // FIXME: wilson
+            WriteSysLogRestorePoint(completion.release(), req.ReqId, {}); // FIXME: wilson
         } else {
             isContinueShredScheduled = false;
         }
@@ -1580,8 +1579,8 @@ void TPDisk::OnLogCommitDone(TLogCommitDone &req) {
             ShredIsWaitingForCutLog = 0;
             if (ContinueShredsInFlight == 0) {
                 ContinueShredsInFlight++;
-                PCtx->ActorSystem->Send(new IEventHandle(
-                    PCtx->PDiskActor, PCtx->PDiskActor, new TEvContinueShred(), 0, 0));
+                PCtx->ActorSystem->Send(IEventHandle::Create(
+                    PCtx->PDiskActor, PCtx->PDiskActor, NActors::NewEvent<TEvContinueShred>(), 0, 0));
             }
         }
     }
@@ -1598,9 +1597,8 @@ void TPDisk::MarkChunksAsReleased(TReleaseChunks& req) {
     }
 
     if (req.IsChunksFromLogSplice) {
-        auto *releaseReq = ReqCreator.CreateFromArgs<TReleaseChunks>(std::move(req.ChunksToRelease));
-
-        auto flushAction = MakeHolder<TCompletionEventSender>(this, THolder<TReleaseChunks>(releaseReq));
+        std::unique_ptr<TReleaseChunks> releaseReq(ReqCreator.CreateFromArgs<TReleaseChunks>(std::move(req.ChunksToRelease)));
+        auto flushAction = std::make_unique<TCompletionEventSender>(this, std::move(releaseReq));
 
         ui64 nonce = req.GapStart->LastNonce;
         ui32 desiredSectorIdx = UsableSectorsPerLogChunk();
@@ -1615,7 +1613,7 @@ void TPDisk::MarkChunksAsReleased(TReleaseChunks& req) {
         ui64 expectedNonce = req.GapEnd->DesiredPrevChunkLastNonce + 1;
 
         req.GapEnd->IsEndOfSplice = true;
-        writer.WriteNextChunkReference(req.GapEnd->ChunkIdx, expectedNonce, flushAction.Release(), {}, {});
+        writer.WriteNextChunkReference(req.GapEnd->ChunkIdx, expectedNonce, flushAction.release(), {}, {});
         YDB_LOG_P_LOG(PRI_INFO, "Write nextChunkReference",
             {"marker", "BPD81"},
             {"gapStartChunkIdx", req.GapStart->ChunkIdx},
@@ -1636,10 +1634,10 @@ void TPDisk::InitiateReadSysLog(const TActorId &pDiskActor) {
     Y_VERIFY_S(InitPhase == EInitPhase::Uninitialized, PCtx->PDiskLogPrefix
             << "expect InitPhase to be Uninitialized, but InitPhase# " << InitPhase.load());
     ui32 formatSectorsSize = FormatSectorSize * ReplicationFactor;
-    THolder<TEvReadFormatResult> evReadFormatResult(new TEvReadFormatResult(formatSectorsSize, UseHugePages));
+    auto evReadFormatResult = NActors::MakeEventUnique<TEvReadFormatResult>(formatSectorsSize, UseHugePages);
     ui8 *formatSectors = evReadFormatResult->FormatSectors.Get();
     BlockDevice->PreadAsync(formatSectors, formatSectorsSize, 0,
-        new TCompletionEventSender(this, pDiskActor, evReadFormatResult.Release()), TReqId(TReqId::InitialFormatRead, 0), {});
+        new TCompletionEventSender(this, pDiskActor, std::move(evReadFormatResult)), TReqId(TReqId::InitialFormatRead, 0), {});
     *Mon.PDiskState = NKikimrBlobStorage::TPDiskState::InitialFormatRead;
     *Mon.PDiskDetailedState = TPDiskMon::TPDisk::BootingFormatRead;
     InitPhase = EInitPhase::ReadingSysLog;
@@ -1670,7 +1668,7 @@ void TPDisk::ProcessReadLogResult(const NPDisk::TEvReadLogResult &evReadLogResul
 
         }
         errStr << "evReadLogResult# " << evReadLogResult.ToString() << " Marker# BPD88";
-        PCtx->ActorSystem->Send(pDiskActor, new TEvLogInitResult(false, errStr.Str()));
+        PCtx->ActorSystem->Send(pDiskActor, NActors::NewEvent<TEvLogInitResult>(false, errStr.Str()));
         return;
     }
 
@@ -1685,7 +1683,7 @@ void TPDisk::ProcessReadLogResult(const NPDisk::TEvReadLogResult &evReadLogResul
                 *Mon.PDiskState = NKikimrBlobStorage::TPDiskState::InitialSysLogParseError;
                 *Mon.PDiskBriefState = TPDiskMon::TPDisk::Error;
                 *Mon.PDiskDetailedState = TPDiskMon::TPDisk::ErrorInitialSysLogParse;
-                PCtx->ActorSystem->Send(pDiskActor, new TEvLogInitResult(false,
+                PCtx->ActorSystem->Send(pDiskActor, NActors::NewEvent<TEvLogInitResult>(false,
                     errorReason));
                 return;
             }
@@ -1703,7 +1701,7 @@ void TPDisk::ProcessReadLogResult(const NPDisk::TEvReadLogResult &evReadLogResul
                 *Mon.PDiskState = NKikimrBlobStorage::TPDiskState::InitialCommonLogParseError;
                 *Mon.PDiskBriefState = TPDiskMon::TPDisk::Error;
                 *Mon.PDiskDetailedState = TPDiskMon::TPDisk::ErrorInitialCommonLogParse;
-                PCtx->ActorSystem->Send(pDiskActor, new TEvLogInitResult(false,
+                PCtx->ActorSystem->Send(pDiskActor, NActors::NewEvent<TEvLogInitResult>(false,
                             "Error while parsing common log at booting state"));
                 return;
             }
@@ -1805,7 +1803,7 @@ void TPDisk::ProcessReadLogResult(const NPDisk::TEvReadLogResult &evReadLogResul
                     *Mon.PDiskState = NKikimrBlobStorage::TPDiskState::ChunkQuotaError;
                     *Mon.PDiskBriefState = TPDiskMon::TPDisk::Error;
                     *Mon.PDiskDetailedState = TPDiskMon::TPDisk::ErrorCalculatingChunkQuotas;
-                    PCtx->ActorSystem->Send(pDiskActor, new TEvLogInitResult(false, errorReason));
+                    PCtx->ActorSystem->Send(pDiskActor, NActors::NewEvent<TEvLogInitResult>(false, errorReason));
                     return;
                 }
             }
@@ -1839,7 +1837,7 @@ void TPDisk::ProcessReadLogResult(const NPDisk::TEvReadLogResult &evReadLogResul
                     *Mon.PDiskState = NKikimrBlobStorage::TPDiskState::CommonLoggerInitError;
                     *Mon.PDiskBriefState = TPDiskMon::TPDisk::Error;
                     *Mon.PDiskDetailedState = TPDiskMon::TPDisk::ErrorCommonLoggerInit;
-                    PCtx->ActorSystem->Send(pDiskActor, new TEvLogInitResult(false, "Error in common logger init"));
+                    PCtx->ActorSystem->Send(pDiskActor, NActors::NewEvent<TEvLogInitResult>(false, "Error in common logger init"));
                     return;
                 }
             }
@@ -1850,11 +1848,12 @@ void TPDisk::ProcessReadLogResult(const NPDisk::TEvReadLogResult &evReadLogResul
             *Mon.PDiskDetailedState = TPDiskMon::TPDisk::EverythingIsOk;
 
             if (Cfg->ReadOnly) {
-                PCtx->ActorSystem->Send(pDiskActor, new TEvLogInitResult(true, "OK"));
+                PCtx->ActorSystem->Send(pDiskActor, NActors::NewEvent<TEvLogInitResult>(true, "OK"));
             } else {
-                auto completion = MakeHolder<TCompletionEventSender>(this, pDiskActor, new TEvLogInitResult(true, "OK"));
-                ReleaseUnusedLogChunks(completion.Get());
-                WriteSysLogRestorePoint(completion.Release(), TReqId(TReqId::AfterInitCommonLoggerSysLog, 0), {});
+                auto completion = std::make_unique<TCompletionEventSender>(
+                    this, pDiskActor, NActors::MakeEventUnique<TEvLogInitResult>(true, "OK"));
+                ReleaseUnusedLogChunks(completion.get());
+                WriteSysLogRestorePoint(completion.release(), TReqId(TReqId::AfterInitCommonLoggerSysLog, 0), {});
             }
 
             // Start reading metadata.

@@ -1,0 +1,15 @@
+$roundtrip = ($value) -> (
+    Block(
+        ($parent) -> {
+            $dictionary = ToMutDict($value, $parent);
+            $dynamic = ToDynamicLinear($dictionary);
+            RETURN LinearDestroy(Void(), FromDynamicLinear($dynamic));
+        }
+    )
+);
+
+SELECT
+    $roundtrip(value) AS result
+FROM
+    Input
+;

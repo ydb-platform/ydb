@@ -3,7 +3,6 @@
     "ydb/core/fq",
     "ydb/core/grpc_services/local_grpc",
     "ydb/core/grpc_services/local_rpc",
-    "ydb/core/grpc_services/ydb_over_fq",
     "ydb/core/kqp/federated_query",
     "ydb/core/kqp/gateway/behaviour/external_data_source",
     "ydb/core/kqp/gateway/behaviour/streaming_query",

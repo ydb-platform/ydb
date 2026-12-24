@@ -1,17 +1,300 @@
-#include "schemeshard__tenant_shred_manager.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard__operation_states.h"
+#include "schemeshard__operation_copy_table.h"  // for TShardProposal and TShardProposalInputs
 #include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
 #include "schemeshard_tx_infly.h"
+#include "schemeshard__tenant_shred_manager.h"
 
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/mind/hive/hive.h>
 
 #include <util/generic/algorithm.h>
 
+#include <google/protobuf/io/coded_stream.h>
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
+
+// CopyTable ConfigureParts proposal building on plain-data TShardProposalInputs
+// (see schemeshard__operation_copy_table.h), so it runs without a live SchemeShard tablet.
+namespace NKikimr::NSchemeShard::NCopyTable {
+
+
+
+// Tablet-free wrapper over the shared fill pipeline
+// (schemeshard_table_description.h): computes the partition range and applies
+// the schema version.
+void FillTableDescription(
+    TTableInfo& tableInfo, ui32 partitionIdx, ui64 schemaVersion,
+    const TString& path, const TString& name, TPathId pathId,
+    NKikimrSchemeOp::TTableDescription* tableDescr,
+    const NKikimrSchemeOp::TTableDescription* descriptionPatch,
+    const NKikimrSchemeOp::TTableDescription* childrenTemplate
+) {
+    TString rangeBegin = (partitionIdx != 0)
+        ? tableInfo.GetPartitions()[partitionIdx-1]->EndOfRange
+        : TString();
+    TString rangeEnd = tableInfo.GetPartitions()[partitionIdx]->EndOfRange;
+
+    // For uniform partitioning we include range start and exclude range end
+    FillTableDescriptionForShardIdx(
+        {
+            .TableInfo = tableInfo,
+            .ShardIdx = tableInfo.GetPartitions()[partitionIdx]->ShardIdx,
+            .RangeBegin = std::move(rangeBegin),
+            .RangeEnd = std::move(rangeEnd),
+            .RangeBeginInclusive = true,
+            .RangeEndInclusive = false,
+            .DescriptionPatch = descriptionPatch,
+            .ChildrenTemplate = childrenTemplate,
+            .Path = path,
+            .Name = name,
+            .PathId = pathId,
+        },
+        tableDescr
+    );
+    tableDescr->SetTableSchemaVersion(schemaVersion);
+}
+
+// The event envelope: all Record fields except TxBody, filled by the
+// body-less TEvProposeTransaction constructor (datashard.h) and serialized
+// once per pass; every staged message references it by refcount.
+static TString BuildEnvelopeRecord(
+    ui64 selfTabletId,
+    const TActorId& selfId,
+    TTxId txId,
+    const NKikimrSubDomains::TProcessingParams& processingParams,
+    ui64 subDomainPathId
+) {
+    auto ev = MakeHolder<TEvDataShard::TEvProposeTransaction>(
+        NKikimrTxDataShard::TX_KIND_SCHEME, selfTabletId, selfId,
+        ui64(txId), processingParams
+    );
+    if (subDomainPathId) {
+        ev->Record.SetSubDomainPathId(subDomainPathId);
+    }
+    return ev->Record.SerializeAsString();
+}
+
+TRcBuf MakeTxBodyOpener(ui64 bodySize) {
+    TString buf;
+    {
+        google::protobuf::io::StringOutputStream stream(&buf);
+        google::protobuf::io::CodedOutputStream coded(&stream);
+        coded.WriteTag((NKikimrTxDataShard::TEvProposeTransaction::kTxBodyFieldNumber << 3) | 0x02);
+        coded.WriteVarint64(bodySize);
+    }
+    return MakePipeMessageFragment(std::move(buf));
+}
+
+namespace {
+
+// A "piece" is a serialized TFlatSchemeTransaction; concatenating pieces of the
+// common part and the per-partition delta inside the TxBody region merges them
+// on parse (repeated fields concatenate, scalars last-win, message fields
+// merge). The delta must contain no repeated fields present in the common
+// part, and PartitionConfig must live in the delta only (a duplicated message
+// field merges instead of overriding).
+void SerializePiece(TString& out, NKikimrTxDataShard::TFlatSchemeTransaction& t) {
+    out.clear();
+    Y_PROTOBUF_SUPPRESS_NODISCARD t.SerializeToString(&out);
+}
+
+// Shared body of the dst proposal: the CreateTable description minus the
+// per-partition fields (supplied by the delta), the ReceiveSnapshot table id
+// (the ReceiveFrom list is per-partition) and the SeqNo.
+TString BuildDstBodyCommon(const TShardProposalInputs& in) {
+    NKikimrTxDataShard::TFlatSchemeTransaction t;
+    auto* createTable = t.MutableCreateTable();
+    // Partition 0's full description minus the delta fields; PartitionConfig is
+    // emitted by the delta only (a duplicated message field merges on parse).
+    // The dst-specific enrichments (HNSW identity, children) are applied by the
+    // shared pipeline from the inputs.
+    FillTableDescription(
+        in.DstTable, 0, in.DstSchemaVersion, in.DstPath, in.DstName, in.TargetPathId, createTable,
+        &in.DstDescriptionPatch, &in.DstChildrenTemplate
+    );
+    createTable->ClearPartitionConfig();
+    createTable->ClearPartitionRangeBegin();
+    createTable->ClearPartitionRangeEnd();
+    createTable->ClearPartitionRangeBeginIsInclusive();
+    createTable->ClearPartitionRangeEndIsInclusive();
+    createTable->ClearTableSchemaVersion();
+
+    // The impl table of an async index must learn its role at creation
+    // (IsAsyncIndexImplTable): its datashards apply the collected index calls.
+    if (in.DstIsAsyncIndexImpl) {
+        t.MutableAsyncIndexInfo();
+    }
+
+    auto* snapshot = t.MutableReceiveSnapshot();
+    snapshot->SetTableId_Deprecated(in.TargetPathId.LocalPathId);
+    snapshot->MutableTableId()->SetOwnerId(in.TargetPathId.OwnerId);
+    snapshot->MutableTableId()->SetTableId(in.TargetPathId.LocalPathId);
+
+    TSchemeShard::FillSeqNo(t, in.SeqNo);
+
+    TString piece;
+    SerializePiece(piece, t);
+    return piece;
+}
+
+// Shared body of the src proposal: SendSnapshot + ReadOnly for a plain copy, or
+// CreateIncrementalBackupSrc with the drop/create notices for an incremental
+// backup (the SendTo shard is per-partition), plus the SeqNo.
+TString BuildSrcBodyCommon(const TShardProposalInputs& in) {
+    NKikimrTxDataShard::TFlatSchemeTransaction t;
+    if (in.UseIncrementalBackup) {
+        auto& combined = *t.MutableCreateIncrementalBackupSrc();
+        auto& snapshot = *combined.MutableSendSnapshot();
+        snapshot.SetTableId_Deprecated(in.SourcePathId.LocalPathId);
+        snapshot.MutableTableId()->SetOwnerId(in.SourcePathId.OwnerId);
+        snapshot.MutableTableId()->SetTableId(in.SourcePathId.LocalPathId);
+
+        const bool hasDrop = !in.StreamsToDrop.empty();
+        const bool hasCreate = (in.CdcPathId != InvalidPathId);
+
+        if (hasDrop) {
+            auto& dropNotice = *combined.MutableDropCdcStreamNotice();
+            in.SourcePathId.ToProto(dropNotice.MutablePathId());
+            dropNotice.SetTableSchemaVersion(in.CoordVersion);
+
+            for (const auto& id : in.StreamsToDrop) {
+                id.ToProto(dropNotice.AddStreamPathId());
+            }
+        }
+
+        if (hasCreate) {
+            *combined.MutableCreateCdcStreamNotice() = in.CreateCdcNotice;
+            combined.MutableCreateCdcStreamNotice()->SetTableSchemaVersion(in.CoordVersion);
+        }
+    } else {
+        auto& snapshot = *t.MutableSendSnapshot();
+        snapshot.SetTableId_Deprecated(in.SourcePathId.LocalPathId);
+        snapshot.MutableTableId()->SetOwnerId(in.SourcePathId.OwnerId);
+        snapshot.MutableTableId()->SetTableId(in.SourcePathId.LocalPathId);
+        t.SetReadOnly(true);
+    }
+
+    TSchemeShard::FillSeqNo(t, in.SeqNo);
+
+    TString piece;
+    SerializePiece(piece, t);
+    return piece;
+}
+
+// Per-partition dst CreateTable delta: the shard's range, schema version and
+// the full (possibly per-shard-patched) PartitionConfig.
+void BuildCreateTableDelta(const TShardProposalInputs& in, ui32 partitionIdx, NKikimrTxDataShard::TFlatSchemeTransaction& t) {
+    auto* delta = t.MutableCreateTable();
+
+    TString rangeBegin = (partitionIdx != 0)
+        ? in.DstTable.GetPartitions()[partitionIdx-1]->EndOfRange
+        : SerializeNullKey(in.DstTable.KeyColumnIds.size());
+    delta->SetPartitionRangeBegin(std::move(rangeBegin));
+    delta->SetPartitionRangeEnd(in.DstTable.GetPartitions()[partitionIdx]->EndOfRange);
+    delta->SetPartitionRangeBeginIsInclusive(true);
+    delta->SetPartitionRangeEndIsInclusive(false);
+    delta->SetTableSchemaVersion(in.DstSchemaVersion);
+
+    // Per-shard partition config for new-style shards. Emitted in the delta
+    // only: a duplicated message field would merge on parse.
+    if (const auto* patch = in.DstTable.PerShardPartitionConfig.FindPtr(in.DstTable.GetPartitions()[partitionIdx]->ShardIdx);
+        patch || in.DstTable.TableDescription.HasPartitionConfig())
+    {
+        // The delta carries the cache config: project the tier model into
+        // datashard-visible column families exactly like the member
+        // FillTableDescriptionForShardIdx does for the shipped description.
+        FillPartitionConfigFromCache(
+            delta->MutablePartitionConfig(),
+            in.DstTable,
+            in.DstTable.GetPartitions()[partitionIdx]->ShardIdx
+        );
+    }
+}
+
+}
+
+TVector<TShardProposal> BuildConfigurePartsProposals(const TShardProposalInputs& in) {
+    const auto& srcPartitions = in.SrcTable.GetPartitions();
+    const auto& dstPartitions = in.DstTable.GetPartitions();
+
+    TVector<TShardProposal> proposals;
+    if (dstPartitions.empty()) {
+        return proposals;
+    }
+    proposals.reserve(dstPartitions.size() * 2);
+
+    // Shared per-pass fragments: the event envelope (Record fields sans TxBody)
+    // and the body common part. Every staged message references them by
+    // refcount (see the lifecycle comment in schemeshard__pipe_messages.h).
+    //NOTE: SubDomainPathId is set on dst proposals only - inherited behavior of the
+    // pre-fragments code; src proposals never carry it.
+    const TRcBuf dstEnvelope = MakePipeMessageFragment(BuildEnvelopeRecord(
+        in.SelfTabletId, in.SelfId, in.TxId, in.DstProcessingParams, in.DstSubDomainPathId
+    ));
+    const TRcBuf srcEnvelope = MakePipeMessageFragment(BuildEnvelopeRecord(
+        in.SelfTabletId, in.SelfId, in.TxId, in.DstProcessingParams, 0
+    ));
+    const TRcBuf dstBodyCommon = MakePipeMessageFragment(BuildDstBodyCommon(in));
+    const TRcBuf srcBodyCommon = MakePipeMessageFragment(BuildSrcBodyCommon(in));
+
+    // Scratch message on a per-call arena: Clear() between partitions keeps the
+    // allocated string storage instead of freeing and reallocating it.
+    google::protobuf::Arena arena;
+    auto* scratchTx = google::protobuf::Arena::CreateMessage<NKikimrTxDataShard::TFlatSchemeTransaction>(&arena);
+    TString scratch;
+
+    for (ui32 i = 0; i < dstPartitions.size(); ++i) {
+        const TShardIdx srcShardIdx = srcPartitions[i]->ShardIdx;
+        const TTabletId srcDatashardId = in.ShardToTablet(srcShardIdx);
+        const TShardIdx dstShardIdx = dstPartitions[i]->ShardIdx;
+        const TTabletId dstDatashardId = in.ShardToTablet(dstShardIdx);
+
+        // Dst "CreateTable + ReceiveParts" proposal: envelope | TxBody opener |
+        // common body | delta (CreateTable delta + ReceiveFrom).
+        {
+            scratchTx->Clear();
+            BuildCreateTableDelta(in, i, *scratchTx);
+            scratchTx->MutableReceiveSnapshot()->AddReceiveFrom()->SetShard(ui64(srcDatashardId));
+            SerializePiece(scratch, *scratchTx);
+
+            TPipeMessageFragments fragments;
+            fragments.Items.reserve(4);
+            fragments.Items.push_back(dstEnvelope);
+            fragments.Items.push_back(MakeTxBodyOpener(dstBodyCommon.GetSize() + scratch.size()));
+            fragments.Items.push_back(dstBodyCommon);
+            fragments.Items.push_back(MakePipeMessageFragment(std::move(scratch)));
+            proposals.push_back({dstDatashardId, dstShardIdx, std::move(fragments)});
+        }
+
+        // Src "SendParts" / incremental-backup proposal: envelope | TxBody
+        // opener | common body | delta (SendTo).
+        {
+            scratchTx->Clear();
+            if (in.UseIncrementalBackup) {
+                scratchTx->MutableCreateIncrementalBackupSrc()->MutableSendSnapshot()->AddSendTo()->SetShard(ui64(dstDatashardId));
+            } else {
+                scratchTx->MutableSendSnapshot()->AddSendTo()->SetShard(ui64(dstDatashardId));
+            }
+            SerializePiece(scratch, *scratchTx);
+
+            TPipeMessageFragments fragments;
+            fragments.Items.reserve(4);
+            fragments.Items.push_back(srcEnvelope);
+            fragments.Items.push_back(MakeTxBodyOpener(srcBodyCommon.GetSize() + scratch.size()));
+            fragments.Items.push_back(srcBodyCommon);
+            fragments.Items.push_back(MakePipeMessageFragment(std::move(scratch)));
+            proposals.push_back({srcDatashardId, srcShardIdx, std::move(fragments)});
+        }
+    }
+
+    return proposals;
+}
+
+}
 
 namespace {
 
@@ -50,13 +333,6 @@ void PrepareScheme(NKikimrSchemeOp::TTableDescription* schema, const TString& na
     schema->SetSystemColumnNamesAllowed(true);
 }
 
-void FillSrcSnapshot(const TTxState* const txState, ui64 dstDatashardId, NKikimrTxDataShard::TSendSnapshot& snapshot) {
-    snapshot.SetTableId_Deprecated(txState->SourcePathId.LocalPathId);
-    snapshot.MutableTableId()->SetOwnerId(txState->SourcePathId.OwnerId);
-    snapshot.MutableTableId()->SetTableId(txState->SourcePathId.LocalPathId);
-    snapshot.AddSendTo()->SetShard(dstDatashardId);
-}
-
 class TConfigureParts: public TSubOperationState {
     virtual const char* Name() const override final { return "TConfigureParts"; }
 
@@ -93,96 +369,119 @@ public:
 
         Y_ABORT_UNLESS(srcTableInfo->GetPartitions().size() == dstTableInfo->GetPartitions().size(),
                  "CopyTable partition counts don't match");
-        const ui64 dstSchemaVersion = NEW_TABLE_ALTER_VERSION;
+        // CDC streams dropped by this operation; the same for all partitions.
+        TVector<TPathId> streamsToDrop;
 
-        for (ui32 i = 0; i < dstTableInfo->GetPartitions().size(); ++i) {
-            TShardIdx srcShardIdx = srcTableInfo->GetPartitions()[i]->ShardIdx;
-            TTabletId srcDatashardId = context.SS->ShardInfos[srcShardIdx].TabletID;
+        TPath srcPath = TPath::Init(txState->SourcePathId, context.SS);
+        for (const auto& [name, id] : srcPath.Base()->GetChildren()) {
+            if (context.SS->PathsById.contains(id)) {
+                auto childPath = context.SS->PathsById.at(id);
+                if (childPath->IsCdcStream() &&
+                    childPath->PathState == TPathElement::EPathState::EPathStateDrop &&
+                    childPath->DropTxId == OperationId.GetTxId()) {
+                    streamsToDrop.push_back(id);
+                }
+            }
+        }
 
-            TShardIdx dstShardIdx = dstTableInfo->GetPartitions()[i]->ShardIdx;
-            TTabletId dstDatashardId = context.SS->ShardInfos[dstShardIdx].TabletID;
+        const bool hasDrop = !streamsToDrop.empty();
+        const bool hasCreate = (txState->CdcPathId != InvalidPathId);
+        const bool useIncrementalBackup = hasDrop || hasCreate;
 
-            auto seqNo = context.SS->StartRound(*txState);
+        // Coordinated version and AlterData persistence stay here:
+        // proposal building must stay free of DB/mem changes.
+        ui64 coordVersion = 0;
+        NKikimrTxDataShard::TCreateCdcStreamNotice createCdcNotice;
+        if (useIncrementalBackup) {
+            auto srcTable = context.SS->Tables.at(txState->SourcePathId);
+            srcTable->InitAlterData(OperationId);
+            coordVersion = srcTable->AlterData->CoordinatedSchemaVersion.GetOrElse(srcTable->AlterVersion + 1);
 
-            YDB_LOG_DEBUG_CTX(context.Ctx, "Propose modify scheme on dstDatashard",
-                {"dstDatashard", dstDatashardId},
-                {"dstShardIdx", dstShardIdx},
-                {"srcDatashard", srcDatashardId},
-                {"srcShardIdx", srcShardIdx},
+            NIceDb::TNiceDb db(context.GetDB());
+            context.SS->PersistAddAlterTable(db, txState->SourcePathId, srcTable->AlterData);
+
+            if (hasCreate) {
+                NCdcStreamAtTable::FillNotice(txState->CdcPathId, context, createCdcNotice);
+            }
+        }
+
+        TPath dstPath = TPath::Init(txState->TargetPathId, context.SS);
+        const TString dstPathString = context.SS->PathToString(dstPath.Base());
+        const TString dstName = dstPath.Base()->Name;
+
+        // Dst-specific description enrichment: for posting tables of
+        // KMeans/HNSW indexes, LocalHnswIndex is derived from the destination
+        // parent index (a copied posting table must not retain the source
+        // graph identity).
+        NKikimrSchemeOp::TTableDescription dstDescriptionPatch;
+        FillHnswPostingTableDescription(*context.SS, txState->TargetPathId, true, &dstDescriptionPatch);
+
+        auto shardToTablet = [&context](TShardIdx idx) -> TTabletId {
+            return context.SS->ShardInfos[idx].TabletID;
+        };
+
+        // Child descriptions for the dst CreateTable. The copy-table op
+        // creates dst child suboperations for the source table's indexes
+        // (CreateNewTableIndex), and their Propose registers the children
+        // before this phase runs - the datashard must see them in the
+        // CreateTable transaction, or it creates the table without them (a
+        // copied async index would silently miss subsequent writes).
+        NKikimrSchemeOp::TTableDescription childrenTemplate;
+        if (!AppData()->DisableRichTableDescriptionForTest) {
+            context.SS->FillChildrenDescriptionTemplate(
+                txState->TargetPathId, dstPath.Base(), true, &childrenTemplate);
+        }
+
+        // The impl table of an async index must learn its role at creation
+        // (the dst tx body sets AsyncIndexInfo): its datashards apply the
+        // collected index calls.
+        const bool dstIsAsyncIndexImpl = context.SS->IsAsyncIndexImplTable(txState->TargetPathId);
+
+        // StartRound returns one seqNo for all partitions in this call.
+        const auto seqNo = context.SS->StartRound(*txState);
+
+        const ui64 dstSubDomainPathId = context.SS->ResolvePathIdForDomain(txState->TargetPathId).LocalPathId;
+        const NKikimrSubDomains::TProcessingParams& dstProcessingParams =
+            context.SS->SelectProcessingParams(txState->TargetPathId);
+
+        const NCopyTable::TShardProposalInputs inputs = {
+            .SrcTable = *srcTableInfo,
+            .DstTable = *dstTableInfo,
+            .ShardToTablet = shardToTablet,
+            .SourcePathId = txState->SourcePathId,
+            .TargetPathId = txState->TargetPathId,
+            .CdcPathId = txState->CdcPathId,
+            .DstSubDomainPathId = dstSubDomainPathId,
+            .DstProcessingParams = dstProcessingParams,
+            .SelfTabletId = ui64(context.SS->SelfTabletId()),
+            .SelfId = context.Ctx.SelfID,
+            .SeqNo = seqNo,
+            .DstSchemaVersion = NEW_TABLE_ALTER_VERSION,
+            .TxId = OperationId.GetTxId(),
+            .DstPath = dstPathString,
+            .DstName = dstName,
+            .DstChildrenTemplate = childrenTemplate,
+            .DstDescriptionPatch = dstDescriptionPatch,
+            .DstIsAsyncIndexImpl = dstIsAsyncIndexImpl,
+            .UseIncrementalBackup = useIncrementalBackup,
+            .StreamsToDrop = streamsToDrop,
+            .CoordVersion = coordVersion,
+            .CreateCdcNotice = createCdcNotice,
+        };
+
+        auto proposals = NCopyTable::BuildConfigurePartsProposals(inputs);
+
+        for (auto& p : proposals) {
+            YDB_LOG_DEBUG_CTX(context.Ctx, "Propose modify scheme on datashard",
+                {"datashard", p.TabletId},
+                {"shardIdx", p.ShardIdx},
+                {"operationId", OperationId},
                 {"seqNo", seqNo},
             );
 
-            // Send "CreateTable + ReceiveParts" transaction to destination datashard
-            NKikimrTxDataShard::TFlatSchemeTransaction newShardTx;
-            context.SS->FillSeqNo(newShardTx, seqNo);
-            context.SS->FillTableDescription(txState->TargetPathId, i, dstSchemaVersion, newShardTx.MutableCreateTable());
-            newShardTx.MutableReceiveSnapshot()->SetTableId_Deprecated(txState->TargetPathId.LocalPathId);
-            newShardTx.MutableReceiveSnapshot()->MutableTableId()->SetOwnerId(txState->TargetPathId.OwnerId);
-            newShardTx.MutableReceiveSnapshot()->MutableTableId()->SetTableId(txState->TargetPathId.LocalPathId);
-            newShardTx.MutableReceiveSnapshot()->AddReceiveFrom()->SetShard(ui64(srcDatashardId));
-
-            auto dstEvent = context.SS->MakeDataShardProposal(txState->TargetPathId, OperationId, newShardTx.SerializeAsString(), context.Ctx);
-            if (const ui64 subDomainPathId = context.SS->ResolvePathIdForDomain(txState->TargetPathId).LocalPathId) {
-                dstEvent->Record.SetSubDomainPathId(subDomainPathId);
-            }
-            context.OnComplete.BindMsgToPipe(OperationId, dstDatashardId, dstShardIdx, dstEvent.Release());
-
-            // Send "SendParts" transaction to source datashard
-            NKikimrTxDataShard::TFlatSchemeTransaction oldShardTx;
-            context.SS->FillSeqNo(oldShardTx, seqNo);
-
-            TVector<TPathId> streamsToDrop;
-            TPath srcPath = TPath::Init(txState->SourcePathId, context.SS);
-            for (const auto& [name, id] : srcPath.Base()->GetChildren()) {
-                if (context.SS->PathsById.contains(id)) {
-                    auto childPath = context.SS->PathsById.at(id);
-                    if (childPath->IsCdcStream() &&
-                        childPath->PathState == TPathElement::EPathState::EPathStateDrop &&
-                        childPath->DropTxId == OperationId.GetTxId()) {
-                        streamsToDrop.push_back(id);
-                    }
-                }
-            }
-
-            bool hasDrop = !streamsToDrop.empty();
-            bool hasCreate = (txState->CdcPathId != InvalidPathId);
-
-            if (hasDrop || hasCreate) {
-                auto& combined = *oldShardTx.MutableCreateIncrementalBackupSrc();
-                FillSrcSnapshot(txState, ui64(dstDatashardId), *combined.MutableSendSnapshot());
-
-                // Get coordinated version from source table's AlterData (shared across both drop and create)
-                // NOTE: no MemChanges.GrabTable here: this runs in the progress/reply transaction,
-                // where TMemoryChanges::UnDo is never invoked, so a Grab would be inert.
-                auto srcTable = context.SS->Tables.at(txState->SourcePathId);
-                srcTable->InitAlterData(OperationId);
-                ui64 coordVersion = srcTable->AlterData->CoordinatedSchemaVersion.GetOrElse(srcTable->AlterVersion + 1);
-
-                NIceDb::TNiceDb db(context.GetDB());
-                context.SS->PersistAddAlterTable(db, txState->SourcePathId, srcTable->AlterData);
-
-                if (hasDrop) {
-                    auto& dropNotice = *combined.MutableDropCdcStreamNotice();
-                    txState->SourcePathId.ToProto(dropNotice.MutablePathId());
-                    dropNotice.SetTableSchemaVersion(coordVersion);
-
-                    for (const auto& id : streamsToDrop) {
-                        id.ToProto(dropNotice.AddStreamPathId());
-                    }
-                }
-
-                if (hasCreate) {
-                    NCdcStreamAtTable::FillNotice(txState->CdcPathId, context, *combined.MutableCreateCdcStreamNotice());
-                    combined.MutableCreateCdcStreamNotice()->SetTableSchemaVersion(coordVersion);
-                }
-
-            } else {
-                FillSrcSnapshot(txState, ui64(dstDatashardId), *oldShardTx.MutableSendSnapshot());
-                oldShardTx.SetReadOnly(true);
-            }
-
-            auto srcEvent = context.SS->MakeDataShardProposal(txState->TargetPathId, OperationId, oldShardTx.SerializeAsString(), context.Ctx);
-            context.OnComplete.BindMsgToPipe(OperationId, srcDatashardId, srcShardIdx, srcEvent.Release());
+            context.OnComplete.BindMsgToPipe(OperationId, p.TabletId, p.ShardIdx,
+                TEvDataShard::TEvProposeTransaction::EventType, std::move(p.Fragments)
+            );
         }
 
         txState->UpdateShardsInProgress();

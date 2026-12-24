@@ -143,8 +143,14 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
         command = [str(self.node), yatest.common.source_path(SOURCE + "/browser.cjs")]
         # Blocking subprocess.run belongs to a Python worker; keep mock gRPC and
         # peer listeners on the asyncio thread alive for the real-server cases.
-        result = await asyncio.to_thread(subprocess.run, command, env=env, text=True,
-                                         capture_output=True, timeout=70)
+        try:
+            result = await asyncio.to_thread(subprocess.run, command, env=env, text=True,
+                                             capture_output=True, timeout=70)
+        except subprocess.TimeoutExpired as error:
+            # TimeoutExpired carries raw bytes even in text mode on Linux and macOS.
+            (self.environment.root / (scenario + ".stdout")).write_bytes(error.stdout or b"")
+            (self.environment.root / (scenario + ".stderr")).write_bytes(error.stderr or b"")
+            raise
         (self.environment.root / (scenario + ".stdout")).write_text(result.stdout)
         (self.environment.root / (scenario + ".stderr")).write_text(result.stderr)
         self.assertEqual(result.returncode, 0, result.stderr + "\n" + result.stdout)
@@ -161,10 +167,10 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_real_server_auto_and_off_prevent_future_dispatch(self):
         e = await self.make()
-        browser_task = asyncio.create_task(self.run_browser("auto_off"))
+        # Report browser failures before polling for the resulting mode revision.
+        await self.run_browser("auto_off")
         await e.controller.until(lambda state: state["mode"] == "observe" and int(state["mode_revision"]) >= 3,
                                  "browser Auto then Off acknowledgement")
-        await browser_task
         await e.blame("b")
         await e.controller.until(lambda state: state["decision"]["kind"] == "READY", "Off still evaluates policy")
         await e.quiet(1)

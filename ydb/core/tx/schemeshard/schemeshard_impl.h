@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dedicated_pipe_pool.h"
+#include "schemeshard_table_description.h"
 
 #include <ydb/core/persqueue/public/constants.h>
 #include "olap/manager/manager.h"
@@ -105,6 +106,14 @@ struct TIncrementalRestoreState;
 struct TIndexBuildInfo;
 struct TSetColumnConstraintOperationInfo;
 struct TIndexBuildShardStatus;
+
+// Dst-specific description enrichment for posting tables of KMeans/HNSW
+// indexes: clears the build-transient fields and derives `LocalHnswIndex`
+// from the owning (destination) index. No-op for other tables.
+void FillHnswPostingTableDescription(
+    const TSchemeShard& ss, TPathId tableId, bool pendingIndex,
+    NKikimrSchemeOp::TTableDescription* tableDescr
+);
 
 class TSchemeShard
     : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TSchemeShard>>
@@ -351,19 +360,6 @@ public:
     THashMap<TTxId, TOperation::TPtr> Operations;
     THashMap<TTxId, TPublicationInfo> Publications;
     THashMap<TOperationId, TTxState> TxInFlight;
-    // One entry per database domain path; a SchemeShard may serve multiple databases.
-    THashMap<TPathId, NKikimrScheme::TDatabaseFreezeState> DatabaseFreezeStates;
-    THashMap<TPathId, TActorId> DatabaseFreezeWorkers;
-    // Pending progress is rebuilt by the worker after a restart, unlike the
-    // durable result in DatabaseFreezeStates.
-    THashMap<TPathId, TString> DatabaseFreezeProgress;
-    bool IsDatabaseFreezeBlocking(const NKikimrSchemeOp::TModifyScheme& transaction);
-    bool IsDatabaseFreezeBlocking(const TPathId& pathId) const;
-    bool HasDatabaseFreezeSchemaWork(const TPathId& domainId) const;
-    void Handle(TEvSchemeShard::TEvDatabaseFreeze::TPtr& ev, const TActorContext& ctx);
-    void Handle(TEvSchemeShard::TEvDatabaseFreezeResult::TPtr& ev, const TActorContext& ctx);
-    struct TTxDatabaseFreeze;
-    struct TTxDatabaseFreezeDone;
     THashMap<TPathId, TPathDbRef> OwnDbRefs; // path's own type info record ref
     THashMap<TOperationId, NKikimrSchemeOp::TLongIncrementalRestoreOp> LongIncrementalRestoreOps;
     // Inventory of durable rows, independent of active restore bookkeeping.
@@ -492,6 +488,10 @@ public:
     ui32 MaxRestoreBuildIndexShardsInFlight = 0;
     ui32 MaxBuildIndexShardsInFlight = 0;
     ui32 MaxStoredIndexBuilds = 0;
+    ui32 BuildIndexMaxBatchRows = 0;
+    ui64 BuildIndexMaxBatchBytes = 0;
+    ui32 BuildColumnsMaxBatchRows = 0;
+    ui64 BuildColumnsMaxBatchBytes = 0;
 
     TDuration StatsMaxExecuteTime;
     TDuration StatsBatchTimeout;
@@ -650,6 +650,7 @@ public:
     void ConfigureStatsOperations(
         const NKikimrConfig::TSchemeShardConfig& config,
         const TActorContext &ctx);
+
 
     void ConfigureCompactionQueues(
         const NKikimrConfig::TCompactionConfig& config,
@@ -1428,14 +1429,17 @@ public:
     void PublishToSchemeBoard(THashMap<TTxId, TDeque<TPathId>>&& paths, const TActorContext& ctx);
     void PublishToSchemeBoard(TTxId txId, TDeque<TPathId>&& paths, const TActorContext& ctx);
 
-    void ApplyPartitionConfigStoragePatch(
-        NKikimrSchemeOp::TPartitionConfig& config,
-        const NKikimrSchemeOp::TPartitionConfig& patch) const;
     void FillTableDescriptionForShardIdx(
         TPathId tableId, TShardIdx shardIdx, NKikimrSchemeOp::TTableDescription* tableDescr,
         TString rangeBegin, TString rangeEnd,
         bool rangeBeginInclusive, bool rangeEndInclusive,
         bool newTable = false);
+    // Pre-resolves the rich child descriptions (indexes/cdc streams/sequences)
+    // into a template for FillTableDescriptionForShardIdx.
+    void FillChildrenDescriptionTemplate(
+        TPathId tableId, const TPathElement::TPtr& pinfo, bool newTable,
+        NKikimrSchemeOp::TTableDescription* children
+    );
     void FillTableDescription(TPathId tableId, ui32 partitionIdx, ui64 schemaVersion, NKikimrSchemeOp::TTableDescription* tableDescr);
     static bool FillUniformPartitioning(TVector<TString>& rangeEnds, ui32 keySize, NScheme::TTypeInfo firstKeyColType,
                                         ui32 partitionCount, const NScheme::TTypeRegistry* typeRegistry, TString& errStr);
@@ -1449,6 +1453,7 @@ public:
     static void FillSeqNo(NKikimrTxDataShard::TFlatSchemeTransaction &tx, TMessageSeqNo seqNo);
     static void FillSeqNo(NKikimrTxColumnShard::TSchemaTxBody &tx, TMessageSeqNo seqNo);
 
+    bool IsAsyncIndexImplTable(const TPathId& tableId);
     void FillAsyncIndexInfo(const TPathId& tableId, NKikimrTxDataShard::TFlatSchemeTransaction& tx);
 
     void DescribeTable(const TTableInfo& tableInfo, const NScheme::TTypeRegistry* typeRegistry,
@@ -1816,7 +1821,7 @@ public:
 
     static void PersistCreateImport(NIceDb::TNiceDb& db, const TImportInfo& importInfo);
     static void PersistNewImportItem(NIceDb::TNiceDb& db, const TImportInfo& importInfo, ui32 itemIdx);
-    static void PersistSchemaMappingImportFields(NIceDb::TNiceDb& db, const TImportInfo& importInfo, ui32 itemsSizeBefore);
+    static void PersistSchemaMappingImportFields(NIceDb::TNiceDb& db, const TImportInfo& importInfo, const TVector<TImportInfo::TItem>& resolvedItems);
     void PersistRemoveImport(NIceDb::TNiceDb& db, const TImportInfo& importInfo);
     static void PersistImportState(NIceDb::TNiceDb& db, const TImportInfo& importInfo);
     static void PersistImportSettings(NIceDb::TNiceDb& db, const TImportInfo& importInfo);
@@ -1988,6 +1993,9 @@ public:
     void AddIndexBuild(const std::shared_ptr<TIndexBuildInfo>& indexInfo);
 
     void PersistCreateBuildIndex(NIceDb::TNiceDb& db, const TIndexBuildInfo& indexInfo);
+
+    NKikimrIndexBuilder::TIndexBuildScanSettings ResolveIndexBuildScanSettings(
+        const NKikimrIndexBuilder::TIndexBuildScanSettings& requested, bool isColumnBuild) const;
     void PersistBuildIndexSpecializedDescription(NIceDb::TNiceDb& db, const TIndexBuildInfo& info);
     void PersistBuildIndexState(NIceDb::TNiceDb& db, const TIndexBuildInfo& indexInfo);
     void PersistBuildIndexAddIssue(NIceDb::TNiceDb& db, TIndexBuildInfo& indexInfo, const TString& issue);

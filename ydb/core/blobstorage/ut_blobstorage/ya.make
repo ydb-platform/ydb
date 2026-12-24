@@ -44,6 +44,7 @@ SRCS(
     monitoring.cpp
     multiget.cpp
     node_warden_cache.cpp
+    node_warden_latency.cpp
     patch.cpp
     recovery.cpp
     sanitize_groups.cpp

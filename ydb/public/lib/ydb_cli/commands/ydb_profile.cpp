@@ -38,6 +38,18 @@ TCommandProfile::TCommandProfile()
 }
 
 namespace {
+    int ReportMissingProfile(const TClientCommand::TConfig& config, const TString& name) {
+        Cerr << "No existing profile \"" << name << "\". Run \"" << config.ParentCommands.front().Name
+             << " config profile list\" without arguments to see existing profiles" << Endl;
+        return EXIT_FAILURE;
+    }
+
+    int ReportNoProfiles(const TClientCommand::TConfig& config) {
+        Cerr << "You have no existing profiles yet. Run \"" << config.ParentCommands.front().Name
+             << " init\" to create one." << Endl;
+        return EXIT_FAILURE;
+    }
+
     std::string ReplaceWithAsterisks(const std::string& in) {
         return std::string(in.length(), '*');
     }
@@ -890,9 +902,7 @@ int TCommandDeleteProfile::Run(TConfig& config) {
             if (Force) {
                 return EXIT_SUCCESS;
             }
-            Cerr << "No existing profile \"" << ProfileName << "\". "
-                << "Run \"ydb config profile list\" without arguments to see existing profiles" << Endl;
-            return EXIT_FAILURE;
+            return ReportMissingProfile(config, ProfileName);
         }
     }
     if (!ProfileName) {
@@ -965,9 +975,7 @@ int TCommandActivateProfile::Run(TConfig& config) {
     const auto profileNames = profileManager->ListProfiles();
     if (ProfileName) {
         if (find(profileNames.begin(), profileNames.end(), ProfileName) == profileNames.end()) {
-            Cerr << "No existing profile \"" << ProfileName << "\". "
-                << "Run \"ydb config profile list\" without arguments to see existing profiles" << Endl;
-            return EXIT_FAILURE;
+            return ReportMissingProfile(config, ProfileName);
         }
     }
     TString currentActiveProfileName = profileManager->GetActiveProfileName();
@@ -1008,8 +1016,7 @@ int TCommandActivateProfile::Run(TConfig& config) {
 
             ProfileName = profileNames[*selectedIdx - optionOffset];
         } else {
-            Cerr << "You have no existing profiles yet. Run \"ydb init\" to create one." << Endl;
-            return EXIT_FAILURE;
+            return ReportNoProfiles(config);
         }
     }
     if (currentActiveProfileName != ProfileName) {
@@ -1100,9 +1107,7 @@ int TCommandGetProfile::Run(TConfig& config) {
     const auto profileNames = profileManager->ListProfiles();
     if (ProfileName) {
         if (find(profileNames.begin(), profileNames.end(), ProfileName) == profileNames.end()) {
-            Cerr << "No existing profile \"" << ProfileName << "\". "
-                << "Run \"ydb config profile list\" without arguments to see existing profiles" << Endl;
-            return EXIT_FAILURE;
+            return ReportMissingProfile(config, ProfileName);
         }
     }
     if (!ProfileName) {
@@ -1128,8 +1133,7 @@ int TCommandGetProfile::Run(TConfig& config) {
 
             ProfileName = profileNames[*selectedIdx];
         } else {
-            Cerr << "You have no existing profiles yet. Run \"ydb init\" to create one" << Endl;
-            return EXIT_FAILURE;
+            return ReportNoProfiles(config);
         }
     }
     PrintProfileContent(profileManager->GetProfile(ProfileName));
@@ -1230,9 +1234,7 @@ void TCommandUpdateProfile::Parse(TConfig& config) {
 int TCommandUpdateProfile::Run(TConfig& config) {
     auto profileManager = CreateProfileManager(config.ProfileFile);
     if (!profileManager->HasProfile(ProfileName)) {
-        Cerr << "No existing profile \"" << ProfileName << "\". "
-             << "Run \"ydb config profile list\" without arguments to see existing profiles" << Endl;
-        return EXIT_FAILURE;
+        return ReportMissingProfile(config, ProfileName);
     }
     DropNoOptions(profileManager->GetProfile(ProfileName));
     if (profileManager->GetProfile(ProfileName)->IsEmpty()) {

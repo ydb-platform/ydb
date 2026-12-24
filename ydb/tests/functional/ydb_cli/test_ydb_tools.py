@@ -1,9 +1,33 @@
 # -*- coding: utf-8 -*-
 
-from ydb.tests.functional.ydb_cli.ydb_cli_helpers import BaseCliTestWithDatabase
+from ydb.tests.functional.ydb_cli.ydb_cli_helpers import BaseCliTestWithDatabase, ydb_bin
 from ydb.tests.oss.ydb_sdk_import import ydb
 
 import os
+
+import yatest
+
+
+def test_convert_pg_dump_from_file_and_stdin(tmp_path):
+    dump = tmp_path / "orders.sql"
+    dump.write_text(
+        "CREATE TABLE public.orders (id integer PRIMARY KEY, amount numeric(12, 2));\n"
+        "INSERT INTO public.orders VALUES (1, 25.50);\n"
+    )
+    convert = [ydb_bin(), "tools", "pg-convert"]
+    result = yatest.common.execute(convert + ["--input", str(dump)])
+    assert result.std_out.decode() == (
+        "CREATE TABLE orders (id integer PRIMARY KEY, amount numeric(12, 2));\n"
+        "INSERT INTO orders VALUES (1, 25.50);\n"
+    )
+
+    # A dump piped from pg_dump may contain PostgreSQL-specific ownership statements.
+    owner = "ALTER TABLE public.orders OWNER TO shop;\n"
+    with dump.open("a") as out:
+        out.write(owner)
+    with dump.open("rb") as stream:
+        piped = yatest.common.execute(convert + ["--ignore-unsupported"], stdin=stream)
+    assert piped.std_out == result.std_out + ("-- " + owner).encode()
 
 
 class TestToolsTableOperations(BaseCliTestWithDatabase):
@@ -84,9 +108,15 @@ class TestToolsTableOperations(BaseCliTestWithDatabase):
         self.create_table_with_indexes_and_data(customers, customer_rows)
         self.create_table_with_indexes_and_data(events, event_rows)
 
-        self.execute_ydb_cli_command([
-            'tools', 'copy',
-            '--item', f'source={customers},destination={tmp_path.name}/customers_copy',
+        # A directory accidentally selected as a source must not leave the first copy behind.
+        copy = ['tools', 'copy', '--item', f'source={customers},destination={tmp_path.name}/customers_copy']
+        rejected = self.execute_ydb_cli_command(
+            copy + ['--item', f'source={directory},destination={events_copy}'], check_exit_code=False,
+        )
+        assert rejected.exit_code != 0
+        assert directory in rejected.stderr and 'Only row tables' in rejected.stderr
+        self.verify_table_names(directory, {'customers', 'events'})
+        self.execute_ydb_cli_command(copy + [
             '--item', f'source={tmp_path.name}/events,destination={events_copy},omit-indexes=true',
         ])
 

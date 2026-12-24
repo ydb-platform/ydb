@@ -18,12 +18,13 @@
 #include <yql/essentials/minikql/jsonpath/parser/parser.h>
 #include <yql/essentials/types/binary_json/format.h>
 #include <yql/essentials/types/binary_json/write.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 
 TConclusion<std::shared_ptr<TSubColumnsArray>> TSubColumnsArray::Make(
     const std::shared_ptr<IChunkedArray>& sourceArray, const NSubColumns::TSettings& settings, const std::shared_ptr<arrow::DataType>& columnType) {
-    YDB_LOG_VERIFY(sourceArray);
+    YDB_LOG_VERIFY_OR_THROW(sourceArray);
     NSubColumns::TDataBuilder builder(columnType, settings);
     IChunkedArray::TReader reader(sourceArray);
     for (ui32 i = 0; i < reader.GetRecordsCount();) {
@@ -33,7 +34,7 @@ TConclusion<std::shared_ptr<TSubColumnsArray>> TSubColumnsArray::Make(
             return conclusion;
         }
         i += address.GetArray()->length();
-        YDB_LOG_VERIFY(i <= reader.GetRecordsCount());
+        YDB_LOG_VERIFY_OR_THROW(i <= reader.GetRecordsCount());
     }
     return builder.Finish();
 }
@@ -43,7 +44,7 @@ TSubColumnsArray::TSubColumnsArray(const std::shared_ptr<arrow::DataType>& type,
     , ColumnsData(NSubColumns::TColumnsData::BuildEmpty(recordsCount))
     , OthersData(NSubColumns::TOthersData::BuildEmpty())
     , Settings(settings) {
-    YDB_LOG_VERIFY(type->id() == arrow::binary()->id(),
+    YDB_LOG_VERIFY_OR_THROW(type->id() == arrow::binary()->id(),
         {"type", type->ToString()},
         {"error", "currently supported JsonDocument only"});
 }
@@ -54,7 +55,7 @@ TSubColumnsArray::TSubColumnsArray(NSubColumns::TColumnsData&& columns, NSubColu
     , ColumnsData(std::move(columns))
     , OthersData(std::move(others))
     , Settings(settings) {
-    YDB_LOG_VERIFY(type->id() == arrow::binary()->id(),
+    YDB_LOG_VERIFY_OR_THROW(type->id() == arrow::binary()->id(),
         {"type", type->ToString()},
         {"error", "currently supported JsonDocument only"});
 }
@@ -147,7 +148,7 @@ std::vector<NSubColumns::TSplittedJsonPath> BuildResolvedPathsByIndex(const NSub
     for (ui32 index = 0; index < stats.GetColumnsCount(); ++index) {
         const auto path = stats.GetColumnName(index);
         auto parsedResult = NSubColumns::ParseJsonPath(NSubColumns::ToJsonPath(path.empty() ? "\"\"" : path));
-        YDB_LOG_VERIFY(parsedResult.IsSuccess(),
+        YDB_LOG_VERIFY_OR_THROW(parsedResult.IsSuccess(),
             {"error", parsedResult.GetErrorMessage()},
             {"path", path});
         result.emplace_back(std::move(parsedResult.DetachResult().Items));
@@ -175,13 +176,13 @@ std::shared_ptr<arrow::Array> TSubColumnsArray::BuildBJsonArray(const TColumnCon
         it.SkipRecordTo(recordIndex);
         TJsonRestorer value;
         auto onStartRecord = [&](const ui32 index) {
-            YDB_LOG_VERIFY(recordIndex == index,
+            YDB_LOG_VERIFY_OR_THROW(recordIndex == index,
                 {"count", recordIndex},
                 {"index", index});
         };
         auto onFinishRecord = [&]() {
             if (value.IsNull()) {
-                TStatusValidator::Validate(builder->AppendNull());
+                TStatusValidator::ValidateOrThrow(builder->AppendNull());
             } else {
                 const TConclusion<NBinaryJson::TBinaryJson> bJson = ToBinaryJson(value);
                 NArrow::Append<arrow::BinaryType>(*builder, arrow::util::string_view(bJson->data(), bJson->size()));
@@ -229,11 +230,11 @@ const NJson::TJsonValue& TJsonRestorer::GetResult() const {
 void TJsonRestorer::SetValueByPath(const NSubColumns::TSplittedJsonPath& path, const NJson::TJsonValue& jsonValue) {
     const auto& pathItems = path.PathItems;
     const auto& pathTypes = path.PathTypes;
-    YDB_LOG_VERIFY(pathItems.size() > 0);
-    YDB_LOG_VERIFY(pathItems.size() == pathTypes.size());
+    YDB_LOG_VERIFY_OR_THROW(pathItems.size() > 0);
+    YDB_LOG_VERIFY_OR_THROW(pathItems.size() == pathTypes.size());
     NJson::TJsonValue* current = &Result;
     for (decltype(path.PathItems)::size_type i = 0; i < pathItems.size() - 1; ++i) {
-        YDB_LOG_VERIFY(pathTypes[i] == NYql::NJsonPath::EJsonPathItemType::MemberAccess);
+        YDB_LOG_VERIFY_OR_THROW(pathTypes[i] == NYql::NJsonPath::EJsonPathItemType::MemberAccess);
         NJson::TJsonValue* currentNext = nullptr;
         if (current->GetValuePointer(pathItems[i], &currentNext)) {
             current = currentNext;

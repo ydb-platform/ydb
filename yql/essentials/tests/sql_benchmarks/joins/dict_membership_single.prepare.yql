@@ -1,0 +1,6 @@
+SELECT
+    AsDict(AsTuple(index, index), AsTuple(index + 1L, index + 2L)) AS lhs,
+    AsSet(index + 1L) AS rhs
+FROM
+    Input
+;

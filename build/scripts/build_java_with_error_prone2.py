@@ -36,6 +36,22 @@ def parse_args(argv):
     return parsed + [argv[i + 1 :]]
 
 
+def read_classpath(path):
+    if not path.startswith('@'):
+        return path
+    try:
+        with open(path[1:]) as classpath_file:
+            classpath = classpath_file.read().strip()
+    except FileNotFoundError as error:
+        raise ValueError(
+            'Error Prone classpath file not found: {}. '
+            'The contrib must be declared as JAVA_CONTRIB_ANNOTATION_PROCESSOR.'.format(path[1:])
+        ) from error
+    if not classpath:
+        raise ValueError('Empty Error Prone classpath: {}'.format(path[1:]))
+    return classpath
+
+
 def add_error_prone_to_cmd(error_prone_tool, cmd, plugin_paths):
     if not error_prone_tool:
         return cmd
@@ -48,7 +64,7 @@ def add_error_prone_to_cmd(error_prone_tool, cmd, plugin_paths):
             cmd_wo_epf.append(f)
     cmd = cmd_wo_epf
     # Error Prone plugins (NullAway and friends) live next to error_prone.jar on the processorpath.
-    processorpath = os.pathsep.join([error_prone_tool] + [p for p in plugin_paths if p])
+    processorpath = os.pathsep.join(read_classpath(p) for p in [error_prone_tool] + plugin_paths if p)
     if '-processor' in cmd:
         classpath = get_classpath(cmd)
         if classpath:

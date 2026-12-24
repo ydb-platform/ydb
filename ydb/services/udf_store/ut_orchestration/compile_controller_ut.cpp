@@ -548,6 +548,35 @@ Y_UNIT_TEST_SUITE(WasmCompileController) {
         UNIT_ASSERT_VALUES_EQUAL_C(env.Assignments().size(), 4, "the poison pill of a module that no longer exists was kept");
     }
 
+    Y_UNIT_TEST(StaleCompileYieldsToOtherUploads) {
+        TTestEnv env(1);
+        env.RegisterWorker(0, CpuSpecX86, /*capacity=*/1);
+        env.SetArtifacts(CpuSpecX86, {});
+        env.SetSnapshot({
+            { .Name = "m1", .Uid = "u1" },
+            { .Name = "m2", .Uid = "u2" },
+        });
+        env.Settle();
+        auto assignments = env.Assignments();
+        UNIT_ASSERT_VALUES_EQUAL(assignments.size(), 1);
+        const auto first = assignments.front();
+        env.ReportFailed(first, /*stale=*/true);
+        env.Settle(TDuration::MilliSeconds(100));
+        assignments = env.Assignments();
+        UNIT_ASSERT_VALUES_EQUAL(assignments.size(), 2);
+        UNIT_ASSERT_VALUES_UNEQUAL(assignments.back().Name(), first.Name());
+        env.ReportDone(assignments.back());
+        env.Settle(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_VALUES_EQUAL(env.Assignments().size(), 2);
+
+        // A replacement with the same name can use the slot immediately.
+        env.SetSnapshot({ { .Name = first.Name(), .Uid = "u3" } });
+        env.Settle(TDuration::MilliSeconds(100));
+        assignments = env.Assignments();
+        UNIT_ASSERT_VALUES_EQUAL(assignments.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(assignments.back().Uid(), "u3");
+    }
+
     Y_UNIT_TEST(StaleFailureDoesNotPoison) {
         TTestEnv env(1);
         env.RegisterWorker(0, CpuSpecX86);
@@ -561,7 +590,7 @@ Y_UNIT_TEST_SUITE(WasmCompileController) {
             const auto assignments = env.Assignments();
             UNIT_ASSERT_VALUES_EQUAL(assignments.size(), attempt + 1);
             env.ReportFailed(assignments.back(), /*stale=*/true);
-            env.Settle();
+            env.Settle(TDuration::Seconds(6));   // Wait for the next controller tick.
         }
 
         UNIT_ASSERT_VALUES_EQUAL_C(env.Assignments().size(), 4, "a stale report was counted against the retry budget");

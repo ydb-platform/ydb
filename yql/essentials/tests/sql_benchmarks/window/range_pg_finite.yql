@@ -1,0 +1,14 @@
+SELECT
+    COUNT(*) OVER (
+        ORDER BY
+            key
+        RANGE BETWEEN pgint4('2') PRECEDING AND pgint4('2') FOLLOWING
+    ) AS frame_size
+FROM (
+    SELECT
+        *
+    FROM
+        Input
+    ASSUME ORDER BY
+        key
+);

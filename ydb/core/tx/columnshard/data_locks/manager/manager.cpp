@@ -8,7 +8,7 @@ namespace NKikimr::NOlap::NDataLocks {
 
 std::shared_ptr<TManager::TGuard> TManager::RegisterLock(const std::shared_ptr<ILock>& lock) {
     YDB_LOG_VERIFY(lock);
-    YDB_LOG_VERIFY(ProcessLocks.emplace(lock->GetLockName(), lock).second,
+    YDB_LOG_ENSURE(ProcessLocks.emplace(lock->GetLockName(), lock).second,
         {"processId", lock->GetLockName()});
     YDB_LOG_DEBUG("",
         {"event", "lock"},

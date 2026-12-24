@@ -3,7 +3,6 @@
 #include <yql/essentials/core/project_settings/proto/project_settings.pb.h>
 #include <yql/essentials/utils/yql_panic.h>
 
-#include <library/cpp/json/yson/json2yson.h>
 #include <library/cpp/yson/node/node_io.h>
 
 #include <util/generic/yexception.h>
@@ -11,24 +10,21 @@
 #include <utility>
 
 namespace NYql {
-TProjectSettings ProjectSettingsFromJson(TStringBuf json) {
-    NYT::TNode node;
-    try {
-        node = NYT::NodeFromJsonString(json);
-    } catch (const std::exception& error) {
-        ythrow yexception() << "Failed to parse project settings JSON: " << error.what();
-    }
-    return ProjectSettingsFromYson(node);
-}
 
 TProjectSettings ProjectSettingsFromProto(const NProto::TProjectSettings& proto) {
     auto node = NYT::TNode()("DefaultCluster", proto.GetDefaultCluster());
-    if (proto.HasAttributes()) {
+    const auto readMap = [&](const TString& field, const TString& value) {
         try {
-            node["Attributes"] = NYT::NodeFromYsonString(proto.GetAttributes());
+            node[field] = NYT::NodeFromYsonString(value);
         } catch (const std::exception& error) {
-            ythrow yexception() << "Failed to parse project settings protobuf Attributes: " << error.what();
+            ythrow yexception() << "Failed to parse project settings protobuf " << field << ": " << error.what();
         }
+    };
+    if (proto.HasAttributes()) {
+        readMap("Attributes", proto.GetAttributes());
+    }
+    if (proto.HasParameters()) {
+        readMap("Parameters", proto.GetParameters());
     }
     auto settings = ProjectSettingsFromYson(node);
     for (const auto& file : proto.GetFiles()) {
@@ -40,10 +36,6 @@ TProjectSettings ProjectSettingsFromProto(const NProto::TProjectSettings& proto)
         settings.AddPragma(pragma.GetName(), TVector<TString>(pragma.GetValue().begin(), pragma.GetValue().end()));
     }
     return settings;
-}
-
-TString ProjectSettingsToJson(const TProjectSettings& settings) {
-    return NJson2Yson::ConvertYson2Json(NYT::NodeToYsonString(ProjectSettingsToYson(settings)));
 }
 
 TProjectSettings ProjectSettingsFromYson(const NYT::TNode& settings) {
@@ -59,6 +51,11 @@ TProjectSettings ProjectSettingsFromYson(const NYT::TNode& settings) {
         if (settings.HasKey("Attributes")) {
             YQL_ENSURE(settings["Attributes"].IsMap(), "Project attributes must be a map");
             projectSettings.Attributes = settings["Attributes"];
+        }
+        field = "Parameters";
+        if (settings.HasKey("Parameters")) {
+            projectSettings.Parameters = settings["Parameters"];
+            projectSettings.ValidateParameters();
         }
         field = "Pragmas";
         if (settings.HasKey("Pragmas")) {
@@ -99,6 +96,9 @@ NYT::TNode ProjectSettingsToYson(const TProjectSettings& settings) {
         pragmas.Add(NYT::TNode()("Name", pragma.Name)("Value", values));
     }
     auto node = NYT::TNode()("Pragmas", pragmas)("DefaultCluster", settings.DefaultCluster)("Attributes", settings.Attributes);
+    if (!settings.Parameters.AsMap().empty()) {
+        node["Parameters"] = settings.Parameters;
+    }
     if (!settings.Files.empty()) {
         auto files = NYT::TNode::CreateList();
         for (const auto& file : settings.Files) {

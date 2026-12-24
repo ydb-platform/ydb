@@ -16,6 +16,7 @@
 #include <ydb/public/lib/ydb_cli/commands/interactive/common/json_utils.h>
 
 #include <fmt/format.h>
+#include <util/system/sanitizers.h>
 
 #include <random>
 
@@ -3465,7 +3466,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
                 /* some comment */
                 {text}
             END DO;)", "query_name"_a = info.QueryName, "text"_a = info.QueryText), EStatus::NOT_FOUND,
-            "Resource pool unknown_pool not found or you don't have access permissions");
+            R"(Resource pool "unknown_pool" does not exist or you do not have permission to describe it.)");
 
         Sleep(TDuration::Seconds(1));
         WriteTopicMessage(info.InputTopicName, R"({"time": "2025-08-25T00:00:00.000000Z", "event": "B"})");
@@ -3686,16 +3687,19 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         }
     }
 
-    void CheckTable(TStreamingTestFixture & self, const std::string& tableName, const std::map<std::string, std::string>& rows) {
-        const auto results = self.ExecQuery(fmt::format("SELECT * FROM `{table}` ORDER BY Key", "table"_a = tableName));
-        UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
-
+    void CheckTableRows(TStreamingTestFixture & self, const TResultSet& result, const std::map<std::string, std::string>& rows) {
         auto it = rows.begin();
-        self.CheckScriptResult(results[0], 2, rows.size(), [&](TResultSetParser& parser) {
+        self.CheckScriptResult(result, 2, rows.size(), [&](TResultSetParser& parser) {
             UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Key").GetString(), it->first);
             UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Value").GetString(), it->second);
             ++it;
         });
+    }
+
+    void CheckTable(TStreamingTestFixture & self, const std::string& tableName, const std::map<std::string, std::string>& rows) {
+        const auto results = self.ExecQuery(fmt::format("SELECT * FROM `{table}` ORDER BY Key", "table"_a = tableName));
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
+        CheckTableRows(self, results[0], rows);
     }
 
     Y_UNIT_TEST_F(WritingInLocalYdbTablesWithCheckpoints, TStreamingTestFixture) {
@@ -3912,9 +3916,13 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
     }
 
     Y_UNIT_TEST_F(CreateStreamingQueryUnderTimeout, TStreamingWithSchemaSecretsTestFixture) {
+        // CREATE uses the ordinary query timeout. Give it time to start the stream under sanitizers,
+        // then check that the stream outlives both defaults.
+        constexpr ui32 timeoutSeconds = NSan::PlainOrUnderSanitizer(3u, 15u);
+        constexpr auto observationPeriod = TDuration::Seconds(timeoutSeconds + 2);
         auto& config = *SetupAppConfig().MutableQueryServiceConfig();
-        config.SetQueryTimeoutDefaultSeconds(3);
-        config.SetScriptOperationTimeoutDefaultSeconds(3);
+        config.SetQueryTimeoutDefaultSeconds(timeoutSeconds);
+        config.SetScriptOperationTimeoutDefaultSeconds(timeoutSeconds);
 
         constexpr char inputTopicName[] = "createStreamingQueryUnderTimeoutInputTopic";
         constexpr char outputTopicName[] = "createStreamingQueryUnderTimeoutOutputTopic";
@@ -3933,11 +3941,11 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
             END DO;)", "query_name"_a = queryName, "pq_source"_a = pqSourceName, "input_topic"_a = inputTopicName,
             "output_topic"_a = outputTopicName));
         CheckScriptExecutionsCount(1, 1);
-        Sleep(TDuration::Seconds(5));
+        Sleep(observationPeriod);
 
         WriteTopicMessage(inputTopicName, "data1");
         ReadTopicMessage(outputTopicName, "data1");
-        Sleep(TDuration::Seconds(5));
+        Sleep(observationPeriod);
 
         ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
         const auto& result = ExecQuery("SELECT RetryCount FROM `.sys/streaming_queries`");
@@ -3979,11 +3987,12 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
             DropTopic(OutputTopic);
         }
 
-        void InitConsumerRewind(bool sharedReading, bool enableReadFrom = true) {
+        void InitConsumerRewind(bool sharedReading, bool enableReadFrom = true, bool enableConsumerHint = false) {
             UsesSharedReading = sharedReading;
             auto* featureFlags = SetupAppConfig().MutableFeatureFlags();
             featureFlags->SetEnableStreamingQueryDisposition(true);
             featureFlags->SetEnableStreamingQueryReadFrom(enableReadFrom);
+            featureFlags->SetEnableStreamingQueryConsumerHint(enableConsumerHint);
             featureFlags->SetEnableSharedReadingInStreamingQueries(true);
             ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
             CreateTopic(InputTopic);
@@ -3998,9 +4007,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
                 );)", "endpoint"_a = YDB_ENDPOINT, "database"_a = YDB_DATABASE, "shared_reading"_a = sharedReading ? "true" : "false"));
         }
 
-        NYdb::NTopic::TPartitionConsumerStats GetConsumerStats() {
+        NYdb::NTopic::TPartitionConsumerStats GetConsumerStats(const std::string& consumer = "test_consumer") {
             const auto result = GetTopicClient()
-                                    ->DescribeConsumer(InputTopic, "test_consumer", NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true))
+                                    ->DescribeConsumer(InputTopic, consumer, NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true))
                                     .GetValue(TEST_OPERATION_TIMEOUT);
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             const auto& partitions = result.GetConsumerDescription().GetPartitions();
@@ -4027,6 +4036,12 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
                 const auto session = GetConsumerStats().GetReadSessionId();
                 error = TStringBuilder() << "Read session: " << session << ", expected running: " << running;
                 return !session.empty() == running;
+            });
+        }
+
+        void WaitForBothConsumerSessions() {
+            WaitFor(TDuration::Seconds(30), "Both consumers have active read sessions", [&]() {
+                return !GetConsumerStats().GetReadSessionId().empty() && !GetConsumerStats("second_consumer").GetReadSessionId().empty();
             });
         }
 
@@ -4079,6 +4094,109 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
     private:
         bool UsesSharedReading = false;
     };
+
+    Y_UNIT_TEST_TWIN_F(StreamingQueryConsumerHint, SharedReading, TConsumerRewindFixture) {
+        InitConsumerRewind(SharedReading, /* enableReadFrom */ true, /* enableConsumerHint */ true);
+        Y_DEFER {
+            DropTopics();
+        };
+
+        ExecQuery(fmt::format(R"(
+            CREATE STREAMING QUERY rewindQuery AS DO BEGIN
+                PRAGMA pq.Consumer = "missing_default";
+                INSERT INTO rewindSource.`{output_topic}`
+                SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "test_consumer");
+            END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic));
+        CheckReadingMode(SharedReading);
+        WriteTopicMessage(InputTopic, "live");
+        ReadTopicMessages(OutputTopic, { "live" });
+        StopConsumerQuery();
+    }
+
+    Y_UNIT_TEST_F(StreamingQueryConsumerHintSeparateSessions, TConsumerRewindFixture) {
+        InitConsumerRewind(true, /* enableReadFrom */ true, /* enableConsumerHint */ true);
+        Y_DEFER {
+            DropTopics();
+        };
+        ExecExternalQuery(fmt::format("ALTER TOPIC `{}` ADD CONSUMER second_consumer;", InputTopic));
+        CreateConsumerQuery("FRESH");
+        CheckReadingMode(true);
+
+        ExecQuery(fmt::format(R"(
+            CREATE STREAMING QUERY secondQuery AS DO BEGIN
+                INSERT INTO rewindSource.`{output_topic}`
+                SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "second_consumer");
+            END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic));
+        WaitForBothConsumerSessions();
+        WriteTopicMessage(InputTopic, "live");
+        ReadTopicMessages(OutputTopic, { "live", "live" });
+        ExecQuery("ALTER STREAMING QUERY secondQuery SET (RUN = FALSE);");
+        StopConsumerQuery();
+    }
+
+    Y_UNIT_TEST_TWIN_F(StreamingQueryConsumerHintUnionAll, SecondConsumerExists, TConsumerRewindFixture) {
+        InitConsumerRewind(false, /* enableReadFrom */ true, /* enableConsumerHint */ true);
+        Y_DEFER {
+            DropTopics();
+        };
+        if constexpr (SecondConsumerExists) {
+            ExecExternalQuery(fmt::format("ALTER TOPIC `{}` ADD CONSUMER second_consumer;", InputTopic));
+        }
+
+        const auto query = fmt::format(R"(
+            CREATE STREAMING QUERY rewindQuery AS DO BEGIN
+                INSERT INTO rewindSource.`{output_topic}`
+                SELECT Data || "_first" AS Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "test_consumer")
+                UNION ALL
+                SELECT Data || "_second" AS Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "second_consumer");
+            END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic);
+
+        if constexpr (SecondConsumerExists) {
+            ExecQuery(query);
+            WaitForBothConsumerSessions();
+            const auto disposition = TInstant::Now();
+            WriteTopicMessage(InputTopic, "live");
+            ReadTopicMessages(OutputTopic, { "live_first", "live_second" }, disposition, /* sort */ true);
+            StopConsumerQuery();
+        } else {
+            ExecQuery(query, EStatus::GENERIC_ERROR, "Consumer `second_consumer` does not exist in topic");
+        }
+    }
+
+    Y_UNIT_TEST_F(StreamingQueryConsumerHintValidation, TConsumerRewindFixture) {
+        InitConsumerRewind(false, /* enableReadFrom */ true, /* enableConsumerHint */ true);
+        Y_DEFER {
+            DropTopics();
+        };
+
+        const auto checkError = [&](const std::string& consumer, const std::string& issue) {
+            ExecQuery(fmt::format(R"(
+                CREATE STREAMING QUERY rewindQuery AS DO BEGIN
+                    PRAGMA pq.Consumer = "test_consumer";
+                    INSERT INTO rewindSource.`{output_topic}`
+                    SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "{consumer}");
+                END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic, "consumer"_a = consumer), EStatus::GENERIC_ERROR,
+                issue);
+        };
+        checkError("", "CONSUMER must not be empty");
+        checkError("missing", "Consumer `missing` does not exist in topic");
+
+        ExecQuery(fmt::format(R"(SELECT Data FROM rewindSource.`{}` WITH (CONSUMER = "test_consumer"))", InputTopic), EStatus::GENERIC_ERROR,
+            "CONSUMER hint is only supported in streaming queries");
+    }
+
+    Y_UNIT_TEST_F(StreamingQueryConsumerHintDisabled, TConsumerRewindFixture) {
+        InitConsumerRewind(false);
+        Y_DEFER {
+            DropTopics();
+        };
+
+        ExecQuery(fmt::format(R"(
+            CREATE STREAMING QUERY rewindQuery AS DO BEGIN
+                INSERT INTO rewindSource.`{output_topic}`
+                SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "test_consumer");
+            END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic), EStatus::GENERIC_ERROR, "CONSUMER hint is not supported");
+    }
 
     Y_UNIT_TEST_TWIN_F(StreamingQueryConsumerRewindDisabled, SharedReading, TConsumerRewindFixture) {
         InitConsumerRewind(SharedReading, /* enableReadFrom */ false);
@@ -4747,26 +4865,43 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         constexpr char queryName[] = "streamingQuery";
         CreateMultiOutputQuery(*this, queryName, pqSource, inputTopic, outputTopic1, outputTopic2, rowTable, columnTable);
         CheckScriptExecutionsCount(1, 1);
-        Sleep(TDuration::Seconds(1));
+
+        using TRows = std::map<std::string, std::string>;
+        const auto checkOutputs = [&](const TString& firstMessage, const TString& secondMessage, const TRows& rowData, const TRows& columnData) {
+            const auto firstWriter = pqGateway->WaitWriteSession(outputTopic1);
+            const auto secondWriter = pqGateway->WaitWriteSession(outputTopic2);
+            firstWriter->ExpectMessage(firstMessage);
+            secondWriter->ExpectMessage(secondMessage);
+
+            // Topic writes can arrive before the checkpoint makes both table writes visible.
+            WaitFor(TDuration::Seconds(30), "streaming query table writes", [&](TString& error) {
+                const auto results = ExecQuery(fmt::format(R"(
+                    SELECT * FROM `{row_table}` ORDER BY Key;
+                    SELECT * FROM `{column_table}` ORDER BY Key;)", "row_table"_a = rowTable, "column_table"_a = columnTable));
+                UNIT_ASSERT_VALUES_EQUAL(results.size(), 2);
+                if (results[0].RowsCount() < rowData.size() || results[1].RowsCount() < columnData.size()) {
+                    error = TStringBuilder() << rowTable << " rows " << results[0].RowsCount() << "/" << rowData.size() << ", " << columnTable
+                                             << " rows " << results[1].RowsCount() << "/" << columnData.size();
+                    return false;
+                }
+                CheckTableRows(*this, results[0], rowData);
+                CheckTableRows(*this, results[1], columnData);
+                return true;
+            });
+            firstWriter->EnsureEmpty();
+            secondWriter->EnsureEmpty();
+        };
 
         const auto readSession = pqGateway->WaitReadSession(inputTopic);
         readSession->AddDataReceivedEvent(0, R"({"Key": "k1", "Value": "m1"})");
-        pqGateway->WaitWriteSession(outputTopic1)->ExpectMessage("m1-t1");
-        pqGateway->WaitWriteSession(outputTopic2)->ExpectMessage("m1-t2");
-        Sleep(TDuration::Seconds(1));   // wait for checkpoint commit
-        CheckTable(*this, rowTable, { { "k1", "m1-r" } });
-        CheckTable(*this, columnTable, { { "k1", "m1-c" } });
+        checkOutputs("m1-t1", "m1-t2", { { "k1", "m1-r" } }, { { "k1", "m1-c" } });
 
         // Automatic restart via read session failure
         readSession->AddCloseSessionEvent(EStatus::UNAVAILABLE, { NIssue::TIssue("Test pq session failure") });
         pqGateway->WaitReadSession(inputTopic)->AddDataReceivedEvent(1, R"({"Key": "k2", "Value": "m2"})");
 
         // All outputs stay consistent after restart: exactly the second message, no re-delivery of the first
-        pqGateway->WaitWriteSession(outputTopic1)->ExpectMessage("m2-t1");
-        pqGateway->WaitWriteSession(outputTopic2)->ExpectMessage("m2-t2");
-        Sleep(TDuration::Seconds(1));
-        CheckTable(*this, rowTable, { { "k1", "m1-r" }, { "k2", "m2-r" } });
-        CheckTable(*this, columnTable, { { "k1", "m1-c" }, { "k2", "m2-c" } });
+        checkOutputs("m2-t1", "m2-t2", { { "k1", "m1-r" }, { "k2", "m2-r" } }, { { "k1", "m1-c" }, { "k2", "m2-c" } });
     }
 
     Y_UNIT_TEST_F(StreamingQueryMultiOutputInvalidConfigurations, TStreamingTestFixture) {
@@ -5441,6 +5576,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
 
     Y_UNIT_TEST_TWIN_F(StreamingQueryWithProcess, EnableKqpConstraintsTransformer, TStreamingTestFixture) {
         SetupAppConfig().MutableFeatureFlags()->SetEnableKqpConstraintsTransformer(EnableKqpConstraintsTransformer);
+        ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
 
         const auto inputTopicName = MakeExternalName("streamingQueryWithProcessInputTopic");
         const auto outputTopicName = MakeExternalName("streamingQueryWithProcessOutputTopic");
@@ -5476,7 +5612,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         WriteTopicMessage(inputTopicName, "X");
         ReadTopicMessage(outputTopicName, "{\"D1\":\"X-1\",\"D2\":\"X-2\"}\n");
 
-        Sleep(TDuration::Seconds(1));
+        WaitStreamingQueryStatus(queryName, "COMPLETED");
         CheckScriptExecutionsCount(1, 0);
     }
 

@@ -934,13 +934,6 @@ void TCreateQueueSchemaActorV2::CommitNewVersion() {
     bool isCloudEventsEnabled = Cfg().HasCloudEventsConfig() && Cfg().GetCloudEventsConfig().GetEnableCloudEvents();
     Become(&TCreateQueueSchemaActorV2::FinalizeAndCommit);
 
-    TString queuePath;
-    if (TablesFormat_ == 0) {
-        queuePath = Join("/", QueuePath_.GetUserPath(), QueuePath_.QueueName, VersionName_);
-    } else {
-        queuePath = Join("/", Cfg().GetRoot(), IsFifo_ ? FIFO_TABLES_DIR : STD_TABLES_DIR);
-    }
-
     TString query = GenerateCommitQueueParamsQuery();
 
     Y_ABORT_UNLESS(TablesFormat_ == 1 || LeaderTabletId_ != 0);
@@ -1384,11 +1377,6 @@ void TDeleteQueueSchemaActorV2::NextAction() {
 
     switch (DeletionStep_) {
         case EDeleting::EraseQueueRecord: {
-            TString queueStateDir = QueuePath_.GetVersionedQueuePath();
-            if (TablesFormat_ == 1) {
-                queueStateDir = Join("/", Cfg().GetRoot(), IsFifo_ ? FIFO_TABLES_DIR : STD_TABLES_DIR);
-            }
-
             auto nowMs = TInstant::Now().MilliSeconds();
             TExecutorBuilder builder(SelfId(), RequestId_);
             builder

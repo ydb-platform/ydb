@@ -119,7 +119,7 @@ public:
         Commit
     };
 private:
-    static TString GenerateCommitQueueParamsQuery();
+    TString GenerateCommitQueueParamsQuery();
 
 private:
     const TString AccountName_;
@@ -206,7 +206,7 @@ public:
     }
 
 private:
-    static TString GenerateEraseQueueRecordQuery();
+    TString GenerateEraseQueueRecordQuery();
 
     void PrepareCleanupPlan(const bool isFifo, const ui64 shardCount);
 

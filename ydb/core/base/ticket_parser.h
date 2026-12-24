@@ -36,7 +36,8 @@ namespace NKikimr {
                 TTraceContext(TString peerName, TString requestId)
                     : PeerName(std::move(peerName))
                     , RequestId(std::move(requestId))
-                {}
+                {
+                }
             };
 
             // TODO(vlad-serikov): Move TPermission, TEntry and the permission helpers to TEvTicketParser together.
@@ -67,18 +68,20 @@ namespace NKikimr {
             }
 
             struct TEntry {
-                TStackVec<TPermission, 2> Permissions;
-                TStackVec<std::pair<TString, TString>, 2> Attributes;
+                TStackVec<TPermission> Permissions;
+                TStackVec<std::pair<TString, TString>> Attributes;
 
                 TEntry(const TVector<TString>& permissions, const TVector<std::pair<TString, TString>>& attributes)
                     : Permissions(ToPermissions(permissions))
                     , Attributes(attributes)
-                {}
+                {
+                }
 
                 TEntry(const TVector<TPermission>& permissions, const TVector<std::pair<TString, TString>>& attributes)
                     : Permissions(permissions)
                     , Attributes(attributes)
-                {}
+                {
+                }
             };
 
             const TString Database;
@@ -142,7 +145,8 @@ namespace NKikimr {
             TEvBulkAuthorizeTicket(TString ticket, TEvAuthorizeTicket::TTraceContext traceContext)
                 : Ticket(std::move(ticket))
                 , TraceContext(std::move(traceContext))
-            {}
+            {
+            }
         };
 
         struct TError {
@@ -179,6 +183,7 @@ namespace NKikimr {
         };
 
         struct TAuthorizeTicketResultBase {
+            TString Ticket;
             TError Error;
             bool IsSuccess = true;
 
@@ -192,48 +197,57 @@ namespace NKikimr {
             }
 
         protected:
-            TAuthorizeTicketResultBase() = default;
+            explicit TAuthorizeTicketResultBase(const TString& ticket)
+                : Ticket(ticket)
+            {
+            }
 
-            explicit TAuthorizeTicketResultBase(const TError& error)
-                : Error(error)
+            TAuthorizeTicketResultBase(const TString& ticket, const TError& error)
+                : Ticket(ticket)
+                , Error(error)
                 , IsSuccess(false)
-            {}
+            {
+            }
         };
 
         struct TEvAuthorizeTicketResult
             : TEventLocal<TEvAuthorizeTicketResult, EvAuthorizeTicketResult>
             , TAuthorizeTicketResultBase
         {
-            TString Ticket;
             TIntrusiveConstPtr<NACLib::TUserToken> Token;
             const TString SerializedToken;
 
             TEvAuthorizeTicketResult(const TString& ticket, const TIntrusiveConstPtr<NACLib::TUserToken>& token)
-                : Ticket(ticket)
+                : TAuthorizeTicketResultBase(ticket)
                 , Token(token)
                 , SerializedToken(token ? token->GetSerializedToken() : "")
-            {}
+            {
+            }
 
             TEvAuthorizeTicketResult(const TString& ticket, const TError& error)
-                : TAuthorizeTicketResultBase(error)
-                , Ticket(ticket)
-            {}
+                : TAuthorizeTicketResultBase(ticket, error)
+            {
+            }
         };
 
         struct TEvBulkAuthorizeTicketResult
             : TEventLocal<TEvBulkAuthorizeTicketResult, EvBulkAuthorizeTicketResult>
             , TAuthorizeTicketResultBase
         {
-            // On success, Allowed[i] requires at least one grant and all required permissions in Entries[i].
-            std::vector<bool> Allowed;
+            // Keep only granted permissions in request order.
+            // Omit entries with no grants or any denied required permission.
+            std::vector<TEvAuthorizeTicket::TEntry> GrantedEntries;
 
-            explicit TEvBulkAuthorizeTicketResult(std::vector<bool> allowed)
-                : Allowed(std::move(allowed))
-            {}
+            TEvBulkAuthorizeTicketResult(const TString& ticket, std::vector<TEvAuthorizeTicket::TEntry> grantedEntries)
+                : TAuthorizeTicketResultBase(ticket)
+                , GrantedEntries(std::move(grantedEntries))
+            {
+            }
 
-            explicit TEvBulkAuthorizeTicketResult(const TError& error)
-                : TAuthorizeTicketResultBase(error)
-            {}
+            TEvBulkAuthorizeTicketResult(const TString& ticket, const TError& error)
+                : TAuthorizeTicketResultBase(ticket, error)
+            {
+            }
         };
 
         struct TEvRefreshTicket : TEventLocal<TEvRefreshTicket, EvRefreshTicket> {
@@ -241,7 +255,8 @@ namespace NKikimr {
 
             TEvRefreshTicket(const TString& ticket)
                 : Ticket(ticket)
-            {}
+            {
+            }
         };
 
         struct TEvDiscardTicket : TEventLocal<TEvDiscardTicket, EvDiscardTicket> {
@@ -249,7 +264,8 @@ namespace NKikimr {
 
             TEvDiscardTicket(const TString& ticket)
                 : Ticket(ticket)
-            {}
+            {
+            }
         };
 
         struct TEvUpdateLoginSecurityState : TEventLocal<TEvUpdateLoginSecurityState, EvUpdateLoginSecurityState> {

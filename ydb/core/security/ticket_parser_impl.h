@@ -481,12 +481,6 @@ private:
         resourcePath->set_type(type);
     }
 
-    // The batch key starts with the permission, followed by each resource's type and ID.
-    static void AddResourcePath(std::vector<TString>* key, const TString& id, const TString& type) {
-        key->push_back(type);
-        key->push_back(id);
-    }
-
     template <typename TPathsContainerPtr>
     static void AddResourcePaths(TArrayRef<const std::pair<TString, TString>> attributes, TPathsContainerPtr pathsContainer) {
         if (const auto databaseId = GetAttributeValue(attributes, "database_id"); databaseId) {
@@ -506,6 +500,15 @@ private:
         if (const TString gizmoId = GetAttributeValue(attributes, "gizmo_id"); gizmoId) {
             AddResourcePath(pathsContainer, gizmoId, "iam.gizmo");
         }
+    }
+
+    static std::vector<TString> GetPermissionKey(const yandex::cloud::priv::accessservice::v2::BulkAuthorizeRequest::Action& action) {
+        std::vector<TString> key{action.permission()};
+        for (const auto& resource : action.resource_path()) {
+            key.push_back(resource.type());
+            key.push_back(resource.id());
+        }
+        return key;
     }
 
     static void AddNebiusResourcePath(nebius::iam::v1::AuthorizeCheck* pathsContainer, const TString& id) {
@@ -1087,7 +1090,7 @@ private:
     }
 
     TEvTicketParser::TError CheckTraceContext(const TEvTicketParser::TEvAuthorizeTicket::TTraceContext& traceContext,
-            const TString& ticket, const TString& database = {}) const {
+            const TString& ticket, const TString& database) const {
         if (!NSecurity::IsGoodPeernameFormat(traceContext.PeerName)) {
             CounterWrongPeernameFormat->Inc();
             YDB_LOG_WARN_COMP(NKikimrServices::TICKET_PARSER, "Ticket has invalid peer name format",
@@ -1225,14 +1228,14 @@ private:
     }
 
     void Handle(TEvTicketParser::TEvBulkAuthorizeTicket::TPtr& ev) {
-        if (const auto error = CheckTraceContext(ev->Get()->TraceContext, ev->Get()->Ticket)) {
-            Send(ev->Sender, new TEvTicketParser::TEvBulkAuthorizeTicketResult(error), 0, ev->Cookie);
+        if (const auto error = CheckTraceContext(ev->Get()->TraceContext, ev->Get()->Ticket, {})) {
+            Send(ev->Sender, new TEvTicketParser::TEvBulkAuthorizeTicketResult(ev->Get()->Ticket, error), 0, ev->Cookie);
             return;
         }
 
         const auto replyError = [&](const TString& message) {
             const TEvTicketParser::TError error{.Message = message, .Retryable = false};
-            Send(ev->Sender, new TEvTicketParser::TEvBulkAuthorizeTicketResult(error), 0, ev->Cookie);
+            Send(ev->Sender, new TEvTicketParser::TEvBulkAuthorizeTicketResult(ev->Get()->Ticket, error), 0, ev->Cookie);
         };
         if (!AccessServiceEnabled()) {
             return replyError("Access Service is disabled");
@@ -1261,11 +1264,7 @@ private:
                 if (permission.Permission.empty() || static_cast<size_t>(action->resource_path_size()) != entry.Attributes.size()) {
                     return replyError("Invalid permission or resource attributes");
                 }
-                std::vector<TString> key{permission.Permission};
-                for (const auto& resource : action->resource_path()) {
-                    AddResourcePath(&key, resource.id(), resource.type());
-                }
-                if (!uniqueActions.insert(std::move(key)).second) {
+                if (!uniqueActions.insert(GetPermissionKey(*action)).second) {
                     actions->mutable_items()->RemoveLast();
                 }
             }
@@ -1671,90 +1670,86 @@ private:
         }
     }
 
-    void HandleBulkAuthorizeTicketResult(const TEvTicketParser::TEvBulkAuthorizeTicket::TPtr& originalRequest,
+    void HandleBulkAuthorizeTicketResult(const TEvAccessServiceBulkAuthorizeRequest& request,
             const NCloud::TEvAccessService::TEvBulkAuthorizeResponse& result) {
-        const auto replyError = [&](const TEvTicketParser::TError& error) {
-            Send(originalRequest->Sender, new TEvTicketParser::TEvBulkAuthorizeTicketResult(error), 0, originalRequest->Cookie);
+        const auto& originalRequest = request.OriginalRequest;
+        const auto& ticket = originalRequest->Get()->Ticket;
+        const auto replyError = [&](const TString& message, const TString& logMessage, bool retryable) {
+            const TEvTicketParser::TError error{.Message = message, .LogMessage = logMessage, .Retryable = retryable};
+            Send(originalRequest->Sender, new TEvTicketParser::TEvBulkAuthorizeTicketResult(ticket, error), 0, originalRequest->Cookie);
         };
         if (!result.Status.Ok()) {
-            return replyError({
-                .Message = "IAM authorization failed",
-                .LogMessage = TString{result.Status.Msg},
-                .Retryable = IsRetryableBulkAuthorizeError(result.Status),
-            });
+            return replyError("IAM authorization failed", TString{result.Status.Msg}, IsRetryableBulkAuthorizeError(result.Status));
         }
         const auto& response = result.Response;
         if (response.has_unauthenticated_error()) {
-            return replyError({
-                .Message = "IAM authentication failed",
-                .LogMessage = response.unauthenticated_error().message(),
-                .Retryable = false,
-            });
+            return replyError("IAM authentication failed", response.unauthenticated_error().message(), false);
         }
 
-        const auto& entries = originalRequest->Get()->Entries;
+        auto& entries = originalRequest->Get()->Entries;
         const auto& denials = response.results().items();
-        std::map<std::vector<TString>, std::vector<size_t>> permissionIndices;
-        std::vector<bool> granted;
-        for (const auto& entry : entries) {
-            for (const auto& permission : entry.Permissions) {
-                if (!denials.empty()) {
-                    std::vector<TString> key{permission.Permission};
-                    AddResourcePaths(entry.Attributes, &key);
-                    permissionIndices[std::move(key)].push_back(granted.size());
+        if (!denials.empty()) {
+            std::map<std::vector<TString>, std::vector<size_t>> permissionIndices;
+            std::vector<bool> deniedPermissions;
+            for (const auto& entry : entries) {
+                yandex::cloud::priv::accessservice::v2::BulkAuthorizeRequest::Action action;
+                AddResourcePaths(entry.Attributes, &action);
+                for (const auto& permission : entry.Permissions) {
+                    action.set_permission(permission.Permission);
+                    permissionIndices[GetPermissionKey(action)].push_back(deniedPermissions.size());
+                    deniedPermissions.push_back(false);
                 }
-                granted.push_back(true);
             }
-        }
 
-        // ALL_FAILED contains only denials, in arbitrary order. IAM may append parent resources.
-        for (const auto& denial : denials) {
-            std::vector<TString> key{denial.permission()};
-            const std::vector<size_t>* indices = nullptr;
-            for (const auto& resource : denial.resource_path()) {
-                AddResourcePath(&key, resource.id(), resource.type());
-                if (auto it = permissionIndices.find(key); it != permissionIndices.end()) {
-                    if (indices) {
-                        return replyError({.Message = "Invalid permission denial in the IAM response", .Retryable = false});
+            // ALL_FAILED contains only denials, in arbitrary order. IAM may append parent resources.
+            for (const auto& denial : denials) {
+                std::vector<TString> key{denial.permission()};
+                const std::vector<size_t>* indices = nullptr;
+                for (const auto& resource : denial.resource_path()) {
+                    key.push_back(resource.type());
+                    key.push_back(resource.id());
+                    if (auto it = permissionIndices.find(key); it != permissionIndices.end()) {
+                        if (indices) {
+                            return replyError("Invalid permission denial in the IAM response", {}, false);
+                        }
+                        indices = &it->second;
                     }
-                    indices = &it->second;
+                }
+                if (!denial.has_permission_denied_error() || !indices || deniedPermissions[indices->front()]) {
+                    return replyError("Invalid permission denial in the IAM response", {}, false);
+                }
+                for (size_t index : *indices) {
+                    deniedPermissions[index] = true;
                 }
             }
-            if (!denial.has_permission_denied_error() || !indices || !granted[indices->front()]) {
-                return replyError({.Message = "Invalid permission denial in the IAM response", .Retryable = false});
-            }
-            for (size_t index : *indices) {
-                granted[index] = false;
-            }
-        }
-        if (response.subject().user_account().id().empty() && response.subject().service_account().id().empty()
-                && std::find(granted.begin(), granted.end(), true) != granted.end()) {
-            return replyError({.Message = "Missing subject in the IAM response", .Retryable = false});
-        }
 
-        std::vector<bool> allowed;
-        allowed.reserve(entries.size());
-        size_t index = 0;
-        for (const auto& entry : entries) {
-            bool anyGranted = false;
-            bool requiredDenied = false;
-            for (const auto& permission : entry.Permissions) {
-                if (granted[index++]) {
-                    anyGranted = true;
-                } else if (permission.Required) {
-                    requiredDenied = true;
+            size_t index = 0;
+            for (auto& entry : entries) {
+                size_t kept = 0;
+                bool requiredDenied = false;
+                for (const auto& permission : entry.Permissions) {
+                    if (deniedPermissions[index++]) {
+                        requiredDenied |= permission.Required;
+                    } else {
+                        entry.Permissions[kept++] = permission;
+                    }
                 }
+                entry.Permissions.resize(requiredDenied ? 0 : kept);
             }
-            allowed.push_back(anyGranted && !requiredDenied);
+            std::erase_if(entries, [](const auto& entry) { return entry.Permissions.empty(); });
         }
-        Send(originalRequest->Sender, new TEvTicketParser::TEvBulkAuthorizeTicketResult(std::move(allowed)), 0, originalRequest->Cookie);
+        if (denials.size() < request.Request.actions().items_size()
+                && response.subject().user_account().id().empty() && response.subject().service_account().id().empty()) {
+            return replyError("Missing subject in the IAM response", {}, false);
+        }
+        Send(originalRequest->Sender, new TEvTicketParser::TEvBulkAuthorizeTicketResult(ticket, std::move(entries)), 0, originalRequest->Cookie);
     }
 
     void Handle(NCloud::TEvAccessService::TEvBulkAuthorizeResponse::TPtr& ev) {
         NCloud::TEvAccessService::TEvBulkAuthorizeResponse* response = ev->Get();
         TEvAccessServiceBulkAuthorizeRequest* request = response->Request->Get<TEvAccessServiceBulkAuthorizeRequest>();
         if (request->OriginalRequest) {
-            return HandleBulkAuthorizeTicketResult(request->OriginalRequest, *response);
+            return HandleBulkAuthorizeTicketResult(*request, *response);
         }
         const TString& key(request->Key);
         auto& userTokens = GetDerived()->GetUserTokens();

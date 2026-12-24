@@ -27,6 +27,7 @@
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
+#include <algorithm>
 #include <chrono>
 
 namespace NKikimr {
@@ -2447,7 +2448,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         UNIT_ASSERT(result.HasError());
         UNIT_ASSERT(!result.Error.Retryable);
 
-        const TEvTicketParser::TEvBulkAuthorizeTicketResult bulkResult(error);
+        const TEvTicketParser::TEvBulkAuthorizeTicketResult bulkResult("ticket", error);
         UNIT_ASSERT(bulkResult.HasError());
         UNIT_ASSERT(!bulkResult.Error.Retryable);
     }
@@ -2508,65 +2509,85 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
             auto request = MakeHolder<TBatch>(ticket, TEvAuthorizeTicket::TTraceContext{PEER_NAME, REQUEST_ID});
             request->Entries = std::move(entries);
             runtime->Send(new IEventHandle(MakeTicketParserID(), sender, request.Release(), 0, 42));
-            return runtime->GrabEdgeEvent<TResult>(handle);
+            auto* result = runtime->GrabEdgeEvent<TResult>(handle);
+            UNIT_ASSERT_VALUES_EQUAL(result->Ticket, ticket);
+            return result;
         };
 
         const TVector<std::pair<TString, TString>> folder1 = {{"database_id", "db"}, {"folder_id", "folder-1"}};
         const TVector<std::pair<TString, TString>> folder2 = {{"database_id", "db"}, {"folder_id", "folder-2"}};
         const auto read = TEvAuthorizeTicket::Optional("something.read");
         const auto write = TEvAuthorizeTicket::Optional("something.write");
+        const auto view = TEvAuthorizeTicket::Optional("monitoring.view");
+        const auto requiredRead = TEvAuthorizeTicket::Required("something.read");
         const std::vector<TEvAuthorizeTicket::TEntry> entries = {
             {{read}, folder1},
             {{read}, folder2},
             {{write}, folder2},
             {{read}, folder1},
-            {TPermissions{read, write}, folder2},
-            {TPermissions{TEvAuthorizeTicket::Required("something.read"), write}, folder2},
+            {TPermissions{read, write, view}, folder2},
+            {TPermissions{requiredRead, write}, folder2},
             {TPermissions{read, TEvAuthorizeTicket::Required("something.write")}, folder2},
+            {{read}, folder2},
         };
         auto* result = authorize("user1", entries);
         UNIT_ASSERT_VALUES_EQUAL(handle->Cookie, 42);
         UNIT_ASSERT_C(!result->HasError(), result->Error);
-        UNIT_ASSERT((result->Allowed == std::vector<bool>{false, true, false, false, true, true, false}));
+        const std::vector<TPermissions> expected = {{read}, {read, view}, {requiredRead}, {read}};
+        UNIT_ASSERT_VALUES_EQUAL(result->GrantedEntries.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            const auto& entry = result->GrantedEntries[i];
+            UNIT_ASSERT(std::equal(entry.Attributes.begin(), entry.Attributes.end(), folder2.begin(), folder2.end()));
+            UNIT_ASSERT_VALUES_EQUAL(entry.Permissions.size(), expected[i].size());
+            for (size_t j = 0; j < expected[i].size(); ++j) {
+                UNIT_ASSERT_VALUES_EQUAL(entry.Permissions[j].Permission, expected[i][j].Permission);
+                UNIT_ASSERT_VALUES_EQUAL(entry.Permissions[j].Required, expected[i][j].Required);
+            }
+        }
         UNIT_ASSERT_VALUES_EQUAL(accessServiceMock.AuthorizeCount.load(), 1);
         with_lock (accessServiceMock.MetadataMutex) {
             UNIT_ASSERT_VALUES_EQUAL(accessServiceMock.CapturedXUserIP, PEER_NAME);
             UNIT_ASSERT_VALUES_EQUAL(accessServiceMock.CapturedRequestId, REQUEST_ID);
         }
 
+        result = authorize("user1", {{TPermissions{requiredRead, view}, folder2}});
+        UNIT_ASSERT_C(!result->HasError(), result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->GrantedEntries.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result->GrantedEntries.front().Permissions.size(), 2);
+
         result = authorize("denied", entries);
         UNIT_ASSERT_C(!result->HasError(), result->Error);
-        UNIT_ASSERT(result->Allowed == std::vector<bool>(entries.size(), false));
+        UNIT_ASSERT(result->GrantedEntries.empty());
 
         result = authorize("unavailable", entries);
         UNIT_ASSERT(result->HasError());
         UNIT_ASSERT(result->Error.Retryable);
         UNIT_ASSERT(result->Error.HasMessage());
-        UNIT_ASSERT(result->Allowed.empty());
+        UNIT_ASSERT(result->GrantedEntries.empty());
 
         result = authorize("timeout", entries);
         UNIT_ASSERT(result->HasError());
         UNIT_ASSERT(result->Error.Retryable);
         UNIT_ASSERT_VALUES_EQUAL(result->Error.Message, "IAM authorization failed");
-        UNIT_ASSERT(result->Allowed.empty());
+        UNIT_ASSERT(result->GrantedEntries.empty());
 
         result = authorize("expired", entries);
         UNIT_ASSERT(result->HasError());
         UNIT_ASSERT(!result->Error.Retryable);
         UNIT_ASSERT_VALUES_EQUAL(result->Error.LogMessage, "Expired token");
-        UNIT_ASSERT(result->Allowed.empty());
+        UNIT_ASSERT(result->GrantedEntries.empty());
 
         const auto callsBeforeValidation = accessServiceMock.AuthorizeCount.load();
         const TVector<TString> permissions(TBatch::MaxPermissions / 2 + 1, "something.read");
         result = authorize("user1", {{permissions, folder1}, {permissions, folder2}});
         UNIT_ASSERT(result->HasError());
         UNIT_ASSERT(!result->Error.Retryable);
-        UNIT_ASSERT(result->Allowed.empty());
+        UNIT_ASSERT(result->GrantedEntries.empty());
 
         result = authorize("user1", {{TPermissions{}, folder1}, {{read}, folder2}});
         UNIT_ASSERT(result->HasError());
         UNIT_ASSERT(!result->Error.Retryable);
-        UNIT_ASSERT(result->Allowed.empty());
+        UNIT_ASSERT(result->GrantedEntries.empty());
         UNIT_ASSERT_VALUES_EQUAL(accessServiceMock.AuthorizeCount.load(), callsBeforeValidation);
     }
 

@@ -1231,8 +1231,8 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         {
             auto& batchEv = blockExportBatch.front();
             const TActorId exportActorId = batchEv->GetRecipientRewrite();
-            runtime.Send(
-                IEventHandle::Create(exportActorId, sender, NActors::NewEvent<TEvPrivate::TEvBackupExportError>("injected export error for scan-abort repro")));
+            runtime.Send(IEventHandle::Create(
+                exportActorId, sender, NActors::NewEvent<TEvPrivate::TEvBackupExportError>("injected export error for scan-abort repro")));
         }
 
         TestWaitCondition(runtime, "export_finished_after_error", [&]() {

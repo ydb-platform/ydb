@@ -2197,8 +2197,9 @@ Y_UNIT_TEST_SUITE(TColumnShardInit) {
                     userActors.insert(msg->UserTabletActor);
                     if (!injected) {
                         injected = true;
-                        runtime.Send(IEventHandle::Create(msg->UserTabletActor, TActorId(),
-                                         NActors::NewEvent<TEvTxProxySchemeCache::TEvWatchNotifyUnavailable>(0, "/Root", TPathId(1, 1))), 0, true);
+                        runtime.Send(
+                            IEventHandle::Create(msg->UserTabletActor, TActorId(),
+                                NActors::NewEvent<TEvTxProxySchemeCache::TEvWatchNotifyUnavailable>(0, "/Root", TPathId(1, 1))), 0, true);
                     }
                 }
             }
@@ -4252,7 +4253,8 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
             ui64 sumInsertedRows = 0;
             while (true) {
                 ui32 resultLimit = 1024 * 1024;
-                runtime.Send(IEventHandle::Create(scanActorId, sender, NActors::NewEvent<NKqp::TEvKqpCompute::TEvScanDataAck>(resultLimit, 0, 1)));
+                runtime.Send(
+                    IEventHandle::Create(scanActorId, sender, NActors::NewEvent<NKqp::TEvKqpCompute::TEvScanDataAck>(resultLimit, 0, 1)));
                 auto scan = runtime.GrabEdgeEvent<NKqp::TEvKqpCompute::TEvScanData>(handle);
                 if (scan->Finished) {
                     YDB_LOG_VERIFY(!scan->ArrowBatch || !scan->ArrowBatch->num_rows());
@@ -4615,10 +4617,7 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         for (ui32 i = 0; i < numWrites; ++i, ++writeId, ++txId) {
             writeAndCommit(triggerData);
         }
-        {
-            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender,
-                NActors::NewEvent<NColumnShard::TEvPrivate::TEvPingSnapshotsUsage>());
-        }
+        { ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<NColumnShard::TEvPrivate::TEvPingSnapshotsUsage>()); }
 
         Cerr << "Compactions happened: " << csDefaultControllerGuard->GetCompactionStartedCounter().Val() << Endl;
         Cerr << "Cleanups happened: " << csDefaultControllerGuard->GetCleaningStartedCounter().Val() << Endl;
@@ -4638,28 +4637,22 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         blockReadFinished = false;
         UNIT_ASSERT_VALUES_EQUAL(inFlightReads.size(), 1);
         {
-            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender,
-                NActors::NewEvent<NColumnShard::TEvPrivate::TEvReadFinished>(*inFlightReads.begin()));
+            ForwardToTablet(
+                runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<NColumnShard::TEvPrivate::TEvReadFinished>(*inFlightReads.begin()));
         }
 
         // Advance the time and trigger some more cleanups withno compactions
         csDefaultControllerGuard->SetOverrideUsedSnapshotLivetime(
             csDefaultControllerGuard->GetMaxReadStalenessInMem() - TDuration::MilliSeconds(1));
         csDefaultControllerGuard->DisableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
-        {
-            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender,
-                NActors::NewEvent<NColumnShard::TEvPrivate::TEvPingSnapshotsUsage>());
-        }
+        { ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<NColumnShard::TEvPrivate::TEvPingSnapshotsUsage>()); }
         for (ui32 i = 0; i < numWrites; ++i, ++writeId, ++txId) {
             writeAndCommit(triggerData);
         }
         //        UNIT_ASSERT_EQUAL(cleanupsHappened, 0);
         csDefaultControllerGuard->SetOverrideStalenessLivetimePing(TDuration::Zero());
         csDefaultControllerGuard->SetOverrideUsedSnapshotLivetime(TDuration::Zero());
-        {
-            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender,
-                NActors::NewEvent<NColumnShard::TEvPrivate::TEvPingSnapshotsUsage>());
-        }
+        { ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<NColumnShard::TEvPrivate::TEvPingSnapshotsUsage>()); }
         for (ui32 i = 0; i < numWrites; ++i, ++writeId, ++txId) {
             writeAndCommit(triggerData);
         }

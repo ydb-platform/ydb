@@ -52,7 +52,8 @@ public:
     }
 
     TEvBlobCache::TEvReadBlobRangeResult::TPtr ReadRange(const TBlobRange& range, const bool cacheAfterRead = true) {
-        auto ev = NActors::NewEvent<TEvBlobCache::TEvReadBlobRange>(range, TReadBlobRangeOptions{ .CacheAfterRead = cacheAfterRead, .IsBackgroud = false });
+        auto ev = NActors::NewEvent<TEvBlobCache::TEvReadBlobRange>(
+            range, TReadBlobRangeOptions{ .CacheAfterRead = cacheAfterRead, .IsBackgroud = false });
         Runtime.Send(IEventHandle::Create(ActorId, Sender, ev), 0, true);
         return Runtime.GrabEdgeEvent<TEvBlobCache::TEvReadBlobRangeResult>(Sender, TDuration::Seconds(5));
     }
@@ -62,7 +63,8 @@ public:
     void ExpectMiss(const TBlobRange& range) {
         const i64 missesBefore = Counter("Misses", true);
         const i64 hitsBefore = Counter("Hits", true);
-        auto ev = NActors::NewEvent<TEvBlobCache::TEvReadBlobRange>(range, TReadBlobRangeOptions{ .CacheAfterRead = false, .IsBackgroud = false });
+        auto ev =
+            NActors::NewEvent<TEvBlobCache::TEvReadBlobRange>(range, TReadBlobRangeOptions{ .CacheAfterRead = false, .IsBackgroud = false });
         Runtime.Send(IEventHandle::Create(ActorId, Sender, ev), 0, true);
         Runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(50));
         UNIT_ASSERT_VALUES_EQUAL_C(Counter("Misses", true), missesBefore + 1, range.ToString());

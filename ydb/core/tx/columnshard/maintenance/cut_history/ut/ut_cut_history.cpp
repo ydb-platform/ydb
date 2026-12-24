@@ -317,8 +317,8 @@ public:
     }
 
     NKikimrProto::EReplyStatus ReadBlobStatus(const TLogoBlobID& blob, ui32 group = OldGroup) {
-        Runtime.Send(IEventHandle::Create(
-            MakeBlobStorageProxyID(group), Sender, NActors::NewEvent<TEvBlobStorage::TEvGet>(blob, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead)));
+        Runtime.Send(IEventHandle::Create(MakeBlobStorageProxyID(group), Sender,
+            NActors::NewEvent<TEvBlobStorage::TEvGet>(blob, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead)));
         const auto result = Runtime.GrabEdgeEvent<TEvBlobStorage::TEvGetResult>(Sender);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
         return result->Get()->Responses[0].Status;

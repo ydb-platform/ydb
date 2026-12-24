@@ -90,7 +90,8 @@ Y_UNIT_TEST_SUITE(TColumnShardScanActorTests) {
             NKikimrDataEvents::FORMAT_ARROW, NColumnShard::TScanCounters(), NConveyorComposite::TCPULimitsConfig(),
             std::make_shared<NLWTrace::TOrbit>()));
         runtime.GrabEdgeEvent<NKqp::TEvKqpCompute::TEvScanInitActor>(compute);
-        runtime.Send(IEventHandle::Create(scan, compute, NActors::NewEvent<NKqp::TEvKqpCompute::TEvScanDataAck>(1024, /*generation*/ 1, /*maxChunksCount*/ 1)));
+        runtime.Send(IEventHandle::Create(
+            scan, compute, NActors::NewEvent<NKqp::TEvKqpCompute::TEvScanDataAck>(1024, /*generation*/ 1, /*maxChunksCount*/ 1)));
 
         const auto timeout = TDuration::Seconds(5);
         const auto error = runtime.GrabEdgeEvent<NKqp::TEvKqpCompute::TEvScanError>(compute, timeout);

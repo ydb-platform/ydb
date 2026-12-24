@@ -267,8 +267,10 @@ Y_UNIT_TEST_SUITE(AsyncJobs) {
 
         TAutoPtr<IEventHandle> handle;
         runtime->DispatchEvents({}, TDuration::Seconds(1));
-        runtime->Send(IEventHandle::Create(exporter, edge, NActors::NewEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatch>(TestRecordBatch(), false)));
-        runtime->Send(IEventHandle::Create(exporter, edge, NActors::NewEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatch>(TestRecordBatch(), true)));
+        runtime->Send(IEventHandle::Create(
+            exporter, edge, NActors::NewEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatch>(TestRecordBatch(), false)));
+        runtime->Send(IEventHandle::Create(
+            exporter, edge, NActors::NewEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatch>(TestRecordBatch(), true)));
         auto event1 = runtime->GrabEdgeEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatchResult>(handle);
         UNIT_ASSERT(!event1->IsFinish);
         auto event2 = runtime->GrabEdgeEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatchResult>(handle);
@@ -346,7 +348,8 @@ Y_UNIT_TEST_SUITE(AsyncJobs) {
 
         TAutoPtr<IEventHandle> handle;
         runtime->DispatchEvents({}, TDuration::Seconds(1));
-        runtime->Send(IEventHandle::Create(exporter, edge, NActors::NewEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatch>(TestRecordBatch3Cols(), true)));
+        runtime->Send(IEventHandle::Create(
+            exporter, edge, NActors::NewEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatch>(TestRecordBatch3Cols(), true)));
         auto exportEvent = runtime->GrabEdgeEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatchResult>(handle);
         UNIT_ASSERT(exportEvent->IsFinish);
 
@@ -420,7 +423,8 @@ Y_UNIT_TEST_SUITE(AsyncJobs) {
 
         TAutoPtr<IEventHandle> handle;
         runtime->DispatchEvents({}, TDuration::Seconds(1));
-        runtime->Send(IEventHandle::Create(exporter, edge, NActors::NewEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatch>(TestRecordBatch(), true)));
+        runtime->Send(IEventHandle::Create(
+            exporter, edge, NActors::NewEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatch>(TestRecordBatch(), true)));
         auto exported = runtime->GrabEdgeEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatchResult>(handle);
         UNIT_ASSERT(exported->IsFinish);
         runtime->DispatchEvents({}, TDuration::Seconds(5));

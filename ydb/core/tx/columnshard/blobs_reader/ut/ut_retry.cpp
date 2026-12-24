@@ -116,21 +116,21 @@ struct TTestSetup {
     }
 
     void SendRetriableError() {
-        Runtime->Send(IEventHandle::Create(ActorId, Sender,
-            NActors::NewEvent<NBlobCache::TEvBlobCache::TEvReadBlobRangeResult>(BlobRange, NKikimrProto::EReplyStatus::ERROR,
-                "503 Please reduce your request rate.", "SlowDown, Please reduce your request rate.", false, StorageId, true)));
+        Runtime->Send(IEventHandle::Create(
+            ActorId, Sender, NActors::NewEvent<NBlobCache::TEvBlobCache::TEvReadBlobRangeResult>(BlobRange, NKikimrProto::EReplyStatus::ERROR,
+                                 "503 Please reduce your request rate.", "SlowDown, Please reduce your request rate.", false, StorageId, true)));
     }
 
     void SendNonRetriableError() {
-        Runtime->Send(IEventHandle::Create(ActorId, Sender,
-            NActors::NewEvent<NBlobCache::TEvBlobCache::TEvReadBlobRangeResult>(
-                BlobRange, NKikimrProto::EReplyStatus::ERROR, "access denied", "AccessDenied, Access Denied", false, StorageId, false)));
+        Runtime->Send(IEventHandle::Create(
+            ActorId, Sender, NActors::NewEvent<NBlobCache::TEvBlobCache::TEvReadBlobRangeResult>(BlobRange, NKikimrProto::EReplyStatus::ERROR,
+                                 "access denied", "AccessDenied, Access Denied", false, StorageId, false)));
     }
 
     void SendSuccess() {
-        Runtime->Send(IEventHandle::Create(ActorId, Sender,
-            NActors::NewEvent<NBlobCache::TEvBlobCache::TEvReadBlobRangeResult>(
-                BlobRange, NKikimrProto::EReplyStatus::OK, TString(100, 'x'), TString{}, false, StorageId, false)));
+        Runtime->Send(
+            IEventHandle::Create(ActorId, Sender, NActors::NewEvent<NBlobCache::TEvBlobCache::TEvReadBlobRangeResult>(BlobRange,
+                                                      NKikimrProto::EReplyStatus::OK, TString(100, 'x'), TString{}, false, StorageId, false)));
     }
 
     void WaitFor(TDuration d) {

@@ -40,7 +40,7 @@ TVector<TQueryStringSetting> GetSecretSettings(const TString& query);
 
 bool RewriteExternalObjectName(TString& query, std::string_view pattern, const std::string& dbPath, NYql::TIssues& issues);
 
-// Locate string assignments in external object dumps and retain their byte ranges.
+// Locate string literals in WITH clauses and retain their byte ranges.
 TVector<TQueryStringSetting> GetQueryStringSettings(
     const TString& query,
     const TVector<TString>& names,

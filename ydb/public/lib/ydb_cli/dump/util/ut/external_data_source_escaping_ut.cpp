@@ -180,6 +180,12 @@ WITH (
         UNIT_ASSERT_VALUES_EQUAL(ReadSetting(tableQuery, "DATA_SOURCE"), "/New/a\"b");
     }
 
+    Y_UNIT_TEST(IgnoreAssignmentsOutsideWithClause) {
+        const TString query = R"(SELECT PASSWORD_SECRET_NAME = 'other' FROM `t`;
+CREATE EXTERNAL DATA SOURCE `s` WITH (PASSWORD_SECRET_NAME = 'actual');)";
+        UNIT_ASSERT_VALUES_EQUAL(ReadSetting(query, "PASSWORD_SECRET_NAME"), "actual");
+    }
+
     Y_UNIT_TEST(OnlyRewriteSettingsInWithClause) {
         TString query = R"(-- database: "/Root"
 CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `source` WITH (

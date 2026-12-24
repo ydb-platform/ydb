@@ -270,50 +270,82 @@ bool IsObjectReference(TStringBuf name) {
     return name == "DATA_SOURCE" || name.EndsWith("_SECRET_NAME") || name.EndsWith("_SECRET_PATH");
 }
 
+void ReadSetting(const NProtoBuf::Message& entry, const TString& query, const TVector<TString>& names,
+    TVector<TQueryStringSetting>& settings, NYql::TIssues& issues)
+{
+    TVector<const TToken*> tokens;
+    VisitAllFields(entry, [&](const NProtoBuf::Message& field) {
+        if (const auto* token = dynamic_cast<const TToken*>(&field)) {
+            tokens.push_back(token);
+        }
+        return true;
+    });
+
+    if (tokens.empty() || !IsIn(names, tokens.front()->GetValue())) {
+        return;
+    }
+    const auto& name = tokens.front()->GetValue();
+    const auto& token = *tokens.back();
+    const TStringBuf literal = token.GetValue();
+    if (tokens.size() != 3 || (!literal.StartsWith('\'') && !literal.StartsWith('"'))) {
+        issues.AddIssue(TStringBuilder() << "Expected a string literal for " << name);
+        return;
+    }
+
+    TStringStream decoded;
+    size_t readBytes = 0;
+    const auto status = NYql::UnescapeArbitraryAtom(literal.SubStr(1), literal.front(), &decoded, &readBytes);
+    if (status != NYql::EUnescapeResult::OK || readBytes + 1 != literal.size()) {
+        issues.AddIssue(TStringBuilder() << "Invalid string literal for " << name);
+        return;
+    }
+    // ANTLR counts Unicode code points within a line. TString::replace takes byte offsets.
+    TStringBuf line = query;
+    line.SkipPrefix("\xEF\xBB\xBF");
+    for (size_t i = 1; i < token.GetLine(); ++i) {
+        line.NextTok('\n');
+    }
+    const size_t offset = query.size() - line.size() + SubstrUTF8(line, 0, token.GetColumn()).size();
+    if (TStringBuf(query).SubStr(offset, literal.size()) != literal) {
+        issues.AddIssue(TStringBuilder() << "Cannot locate the string literal for " << name);
+        return;
+    }
+    settings.push_back({name, decoded.Str(), offset, literal.size()});
+}
+
 } // namespace
 
-// The lexer keeps multiline values together, so text inside a literal cannot match a setting.
 TVector<TQueryStringSetting> GetQueryStringSettings(
     const TString& query,
     const TVector<TString>& names,
     NYql::TIssues& issues)
 {
-    TVector<TQueryStringSetting> settings;
-    auto lexer = NSQLTranslationV1::MakeAntlr4LexerFactory()->MakeLexer();
-    TString name;
-    TString previous;
-    bool expectSeparator = false;
-    size_t offset = 0;
-    auto onToken = [&](NSQLTranslation::TParsedToken&& token) {
-        const auto start = offset;
-        offset += token.Content.size();
-        if (token.Name == "WS" || token.Name == "COMMENT") {
-            return;
-        }
-        if (expectSeparator && token.Content != "," && token.Content != ")") {
-            issues.AddIssue("Expected a comma or closing parenthesis after the setting");
-            return;
-        }
-        expectSeparator = previous == "=" && IsIn(names, name);
-        if (expectSeparator) {
-            const TStringBuf literal = token.Content;
-            TStringStream decoded;
-            size_t bytes = 0;
-            if ((!literal.StartsWith('\'') && !literal.StartsWith('"'))
-                || NYql::UnescapeArbitraryAtom(literal.SubStr(1), literal.front(), &decoded, &bytes) != NYql::EUnescapeResult::OK
-                || bytes + 1 != literal.size() || TStringBuf(query).SubStr(start, literal.size()) != literal)
-            {
-                issues.AddIssue(TStringBuilder() << "Invalid string literal for " << name);
-                return;
-            }
-            settings.push_back({name, decoded.Str(), start, literal.size()});
-        }
-        name = std::move(previous);
-        previous = std::move(token.Content);
-    };
-    if (!lexer->Tokenize(query, "query", onToken, issues, NSQLTranslation::SQL_MAX_PARSER_ERRORS) || !issues.Empty()) {
+    TRule_sql_query ast;
+    if (!SqlToProtoAst(query, ast, issues)) {
         return {};
     }
+
+    TVector<TQueryStringSetting> settings;
+    VisitAllFields(ast, [&](const NProtoBuf::Message& stmt) {
+        if (!dynamic_cast<const TRule_create_external_data_source_stmt*>(&stmt)
+            && !dynamic_cast<const TRule_create_table_stmt*>(&stmt))
+        {
+            return true;
+        }
+
+        VisitAllFields(stmt, [&](const NProtoBuf::Message& field) {
+            if (dynamic_cast<const TRule_table_settings_entry*>(&field)) {
+                ReadSetting(field, query, names, settings, issues);
+                return false;
+            }
+            return true;
+        });
+        return false;
+    });
+    if (!issues.Empty()) {
+        return {};
+    }
+    SortBy(settings, [](const auto& setting) { return setting.Offset; });
     return settings;
 }
 

@@ -430,7 +430,9 @@ def local_vars(
     return '\n'.join(['%s="%s"' % (cur_var[0], cur_var[1]) for cur_var in cur_vars])
 
 
-def node_broker_arguments(addresses, grpc_client_cert_params=None):
+def node_broker_arguments(addresses=None, grpc_client_cert_params=None):
+    if not addresses:
+        return NODE_BROKER_ARGUMENT
     args = ["--node-broker %s" % address for address in addresses]
     args += ["--grpc-%s %s" % (name, path) for name, path in zip(('ca', 'cert', 'key'), grpc_client_cert_params or []) if path]
     return 'kikimr_arg="${kikimr_arg} %s"\n' % " ".join(args)
@@ -746,6 +748,8 @@ def kikimr_cfg_for_dynamic_node(
     fq_txt_enabled=False,
     use_auth_token_file=False,
     grpc_port=2135,
+    node_broker_addresses=None,
+    grpc_client_cert_params=None,
 ):
     return "\n".join(
         [
@@ -772,7 +776,7 @@ def kikimr_cfg_for_dynamic_node(
             ),
             CUSTOM_CONFIG_INJECTOR,
             DEFAULT_ARGUMENTS_SET,
-            NODE_BROKER_ARGUMENT,
+            node_broker_arguments(node_broker_addresses, grpc_client_cert_params),
             tenant_argument(tenant),
             sqs_arguments(sqs_enable),
         ]
@@ -799,6 +803,7 @@ def kikimr_cfg_for_dynamic_node_new_style(
     grpcs_port=None,
     node_broker_use_tls=False,
     grpc_client_cert_params=None,
+    node_broker_addresses=None,
 ):
     dynamic_node = dynamic_node or {}
     ic_port = dynamic_node.get("ic_port", ic_port)
@@ -825,11 +830,11 @@ def kikimr_cfg_for_dynamic_node_new_style(
                 new_style_kikimr_cfg=True,
                 use_auth_token_file=use_auth_token_file,
             ),
-            'kikimr_node_broker_use_tls="true"' if node_broker_use_tls else "",
+            'kikimr_node_broker_use_tls="true"' if node_broker_use_tls and not node_broker_addresses else "",
             '\n'.join(['kikimr_grpc_%s="%s"' % (name, path) for name, path in zip(('ca', 'cert', 'key'), grpc_client_cert_params or []) if path]),
             CUSTOM_CONFIG_INJECTOR,
             NEW_STYLE_DYNAMIC_NODE_CONFIG,
-            NODE_BROKER_ARGUMENT,
+            node_broker_arguments(node_broker_addresses),
             NODE_BROKER_TLS_ARGUMENT,
             GRPC_SSL_ARGUMENTS,
             tenant_argument(tenant),

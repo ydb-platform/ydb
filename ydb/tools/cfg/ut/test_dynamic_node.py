@@ -11,6 +11,7 @@ DATABASE = '/Root/db1'
 CFG_HOME = '/Berkanavt/kikimr_db1'
 GRPC = {'ca': '/certs/ca.crt', 'cert': '/certs/cert.pem', 'key': '/certs/key.pem'}
 GRPC_ARGS = ['--grpc-ca', '/certs/ca.crt', '--grpc-cert', '/certs/cert.pem', '--grpc-key', '/certs/key.pem']
+BROKERS = ['storage-02.example.net', 'storage-01.example.net']
 V1_FORMATS = pytest.mark.parametrize('v1_format', [{}, {'use_new_style_kikimr_cfg': True}], ids=['old', 'new'])
 
 
@@ -69,6 +70,7 @@ def test_v2_arguments(tmp_path):
         node_broker_port=2136,
         database_configs={
             'use_config_v2': True,
+            'node_broker_hosts': BROKERS,
             'dynamic_node': {'ic_port': 19003, 'mon_port': 8767, 'grpc_port': 2137, 'grpcs_port': 2138},
         },
     )
@@ -77,16 +79,16 @@ def test_v2_arguments(tmp_path):
         'server', '--tenant', DATABASE, '--mon-port', '8767', '--mon-address', '::1',
         '--grpc-port', '2137', '--grpcs-port', '2138', '--ic-port', '19003',
         '--auth-token-file', CFG_HOME + '/token/kikimr.token', '--ca=/ic/ca', '--cert=/ic/cert', '--key=/ic/key',
-        '--node-broker', 'grpcs://node0.example.net:2136',
-        '--node-broker', 'grpcs://node1.example.net:2136',
-        '--node-broker', 'grpcs://node2.example.net:2136',
+        '--node-broker', 'grpcs://storage-02.example.net:2136',
+        '--node-broker', 'grpcs://storage-01.example.net:2136',
         *GRPC_ARGS,
     ]
 
 
 @pytest.mark.parametrize('host_count', [1, 8, 10])
-def test_v2_default_brokers(tmp_path, host_count):
-    configs = generate(host_count=host_count, use_config_v2=True, use_new_style_config_yaml=True)
+@pytest.mark.parametrize('settings', [{}, {'node_broker_hosts': []}], ids=['absent', 'empty'])
+def test_v2_default_brokers(tmp_path, host_count, settings):
+    configs = generate(host_count=host_count, use_config_v2=True, use_new_style_config_yaml=True, **settings)
     assert list(configs) == ['kikimr.cfg']
     brokers = get_brokers(get_args(configs['kikimr.cfg'], tmp_path))
     assert brokers == ['grpc://node%d.example.net:2135' % i for i in range(min(host_count, 8))]
@@ -102,16 +104,43 @@ def test_v2_default_broker_host_and_port(tmp_path, settings, port):
 
 
 @V1_FORMATS
+@pytest.mark.parametrize('use_tls', [False, True])
+def test_v1_node(tmp_path, v1_format, use_tls):
+    settings = dict(v1_format, grpc=GRPC, node_broker_use_tls=use_tls)
+    hosts = ['broker%d' % i for i in range(10)]
+    expected = generate(**settings)
+    actual = generate(database_configs={'node_broker_hosts': hosts}, **settings)
+
+    args = get_args(actual.pop('kikimr.cfg'), tmp_path)
+    assert get_brokers(args) == ['%s://%s:2135' % ('grpcs' if use_tls else 'grpc', host) for host in hosts]
+    assert [arg for arg in args if arg in GRPC_ARGS] == (GRPC_ARGS if use_tls else [])
+    assert '--node-broker-port' in get_args(expected.pop('kikimr.cfg'), tmp_path)
+    assert actual == expected
+
+
+@V1_FORMATS
 def test_static_node_and_slots_are_not_affected(v1_format):
-    assert generate(database=None, use_config_v2=True, **v1_format) == generate(database=None, **v1_format)
+    assert generate(database=None, use_config_v2=True, node_broker_hosts=BROKERS, **v1_format) == generate(database=None, **v1_format)
 
 
 def test_database_overrides():
-    settings = {'use_config_v2': True, 'database_configs': {'use_config_v2': False}}
+    settings = {
+        'use_config_v2': True,
+        'node_broker_hosts': BROKERS,
+        'database_configs': {'use_config_v2': False, 'node_broker_hosts': []},
+    }
     assert list(generate(database='/Root/db2', **settings)) == ['kikimr.cfg']
     assert generate(**settings) == generate()
 
 
-def test_invalid_type():
+@pytest.mark.parametrize('host', ['', 'host:2135', 'grpcs://host', '$(id)', '`id`', 'a b', 'host\n', '-host', 'a"b', 'a;b'])
+@pytest.mark.parametrize('use_config_v2', [False, True])
+def test_invalid_host(host, use_config_v2):
+    with pytest.raises(RuntimeError, match='Invalid Node Broker host'):
+        generate(use_config_v2=use_config_v2, node_broker_hosts=[host])
+
+
+@pytest.mark.parametrize('settings', [{'use_config_v2': 'true'}, {'node_broker_hosts': 'host'}, {'node_broker_hosts': [1]}])
+def test_invalid_type(settings):
     with pytest.raises(ValidationError):
-        generate(use_config_v2='true')
+        generate(**settings)

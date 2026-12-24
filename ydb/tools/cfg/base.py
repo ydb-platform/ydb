@@ -4,6 +4,7 @@ import base64
 import collections
 import copy
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 
 from ydb.tools.cfg import types, validation, walle, utils
@@ -822,17 +823,26 @@ class ClusterDetailsProvider(object):
     def use_config_v2(self):
         return self.__cluster_description.get("use_config_v2", False)
 
+    @property
+    def node_broker_hosts(self):
+        return self.__cluster_description.get("node_broker_hosts", [])
+
     def node_broker_addresses(self, default_port):
-        hosts = [
-            host.get("name", host.get("host", ""))
-            for host in self.__cluster_description.get("hosts")[:DEFAULT_NODE_BROKERS]
-        ]
+        hosts = self.node_broker_hosts
+        if not hosts:
+            hosts = [
+                host.get("name", host.get("host", ""))
+                for host in self.__cluster_description.get("hosts")[:DEFAULT_NODE_BROKERS]
+            ]
+        for host in hosts:
+            # the value gets into kikimr.cfg, which is executed by bash
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", host):
+                raise RuntimeError("Invalid Node Broker host %r: expected FQDN without scheme and port" % host)
         scheme = "grpcs" if self.node_broker_use_tls else "grpc"
         return ["%s://%s:%s" % (scheme, host, self.node_broker_port or default_port) for host in hosts]
 
     @property
     def grpc_client_cert_params(self):
-        # TODO: When explicit --node-broker endpoints are supported, also check for the grpcs:// scheme.
         if not self.node_broker_use_tls:
             return None
         # The bootstrap client needs CLI settings separately from the server's GRpcConfig.

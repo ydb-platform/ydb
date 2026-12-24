@@ -586,9 +586,14 @@ class StaticConfigGenerator(object):
     @property
     def kikimr_cfg(self):
         if self.__is_dynamic_node:
+            node_broker_addresses = None
+            # V1 nodes without explicit hosts use --node-broker-port and the local topology
+            if self.__cluster_details.use_config_v2 or self.__cluster_details.node_broker_hosts:
+                node_broker_addresses = self.__cluster_details.node_broker_addresses(self.__node_broker_port)
+
             if self.__cluster_details.use_config_v2:
                 return kikimr_cfg_for_dynamic_node_v2(
-                    self.__cluster_details.node_broker_addresses(self.__node_broker_port),
+                    node_broker_addresses,
                     self._database,
                     ic_port=self.__ic_port,
                     grpc_port=self.__grpc_port,
@@ -621,6 +626,7 @@ class StaticConfigGenerator(object):
                     grpcs_port=self.__grpcs_port,
                     node_broker_use_tls=self.__cluster_details.node_broker_use_tls,
                     grpc_client_cert_params=self.__cluster_details.grpc_client_cert_params,
+                    node_broker_addresses=node_broker_addresses,
                 )
 
             return kikimr_cfg_for_dynamic_node(
@@ -641,6 +647,8 @@ class StaticConfigGenerator(object):
                 fq_txt_enabled=self.fq_txt_enabled,
                 use_auth_token_file=self._use_auth_token_file,
                 grpc_port=self.__grpc_port,
+                node_broker_addresses=node_broker_addresses,
+                grpc_client_cert_params=self.__cluster_details.grpc_client_cert_params,
             )
 
         if self.__cluster_details.use_new_style_kikimr_cfg:

@@ -12,6 +12,7 @@ PEERDIR(
     ydb/public/sdk/python
     ydb/public/api/grpc/draft
     ydb/public/api/protos
+    ydb/tests/library
 )
 
 END()

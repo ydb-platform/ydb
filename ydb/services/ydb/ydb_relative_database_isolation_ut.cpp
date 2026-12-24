@@ -64,7 +64,7 @@ struct TFixture {
     std::unique_ptr<TTable> Table;
 
     explicit TFixture(bool enableRelativePaths)
-        : Server(IsolationConfig(enableRelativePaths), {}, {}, false, nullptr,
+        : Server(IsolationConfig(enableRelativePaths), {}, {}, nullptr,
             [](Tests::TServerSettings& settings) {
                 settings.StoragePoolTypes.clear();
                 settings.AddStoragePool("hdd");

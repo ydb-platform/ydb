@@ -565,7 +565,7 @@ void THttpProxyTestMock::InitKikimr(const TInitParameters& initParameters) {
     }
 
     NYdb::TKikimrWithGrpcAndRootSchema* server =
-        new NYdb::TKikimrWithGrpcAndRootSchema(std::move(appConfig), {}, {}, false, nullptr,
+        new NYdb::TKikimrWithGrpcAndRootSchema(std::move(appConfig), {}, {}, nullptr,
             [this, initParameters](NYdb::TServerSettings& settings) -> void {
                 settings.SetDataStreamsAuthFactory(AuthFactory);
                 settings.CreateTicketParser = CreateTicketParser;

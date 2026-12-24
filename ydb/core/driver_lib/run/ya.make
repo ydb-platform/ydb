@@ -58,16 +58,12 @@ PEERDIR(
     ydb/core/counters_info
     ydb/core/driver_lib/cli_config_base
     ydb/core/driver_lib/cli_utils
-    ydb/core/driver_lib/federated_query
-    ydb/core/driver_lib/federated_query/grpc
-    ydb/core/driver_lib/federated_query/init
     ydb/core/driver_lib/http_proxy/init
     ydb/core/driver_lib/kqp/init
     ydb/core/driver_lib/service_initializer
     ydb/core/driver_lib/version
     ydb/core/driver_lib/workload_manager/init
     ydb/core/formats
-    ydb/core/fq/libs/config/protos
     ydb/core/fq/libs/logs
     ydb/core/graph/service
     ydb/core/graph/shard
@@ -170,7 +166,6 @@ PEERDIR(
     ydb/library/security
     ydb/library/slide_limiter/service
     ydb/library/slide_limiter/usage
-    ydb/library/yql/providers/pq/cm_client
     ydb/public/lib/base
     ydb/public/lib/deprecated/client
     ydb/public/sdk/cpp/src/library/grpc/client

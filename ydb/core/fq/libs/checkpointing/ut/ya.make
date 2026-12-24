@@ -9,6 +9,7 @@ PEERDIR(
     ydb/core/fq/libs/checkpointing
     ydb/core/testlib/actors
     ydb/core/testlib/basics/default
+    ydb/library/yql/providers/dq/common
 )
 
 SIZE(MEDIUM)

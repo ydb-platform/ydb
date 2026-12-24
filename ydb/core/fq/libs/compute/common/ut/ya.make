@@ -5,7 +5,6 @@ IF (SANITIZER_TYPE)
 ENDIF()
 
 SRCS(
-    config_ut.cpp
     utils_ut.cpp
 )
 

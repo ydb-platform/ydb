@@ -37,6 +37,7 @@ PEERDIR(
     library/cpp/json
     library/cpp/string_utils/base64
     ydb/public/sdk/cpp/src/client/import
+    ydb/public/sdk/cpp/src/client/operation
     yql/essentials/types/binary_json
     library/cpp/threading/local_executor
     ydb/core/kqp

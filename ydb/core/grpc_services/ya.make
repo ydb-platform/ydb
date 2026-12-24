@@ -45,8 +45,6 @@ SRCS(
     rpc_explain_data_query.cpp
     rpc_explain_yql_script.cpp
     rpc_export.cpp
-    rpc_fq.cpp
-    rpc_fq_internal.cpp
     rpc_keep_alive.cpp
     rpc_keyvalue.cpp
     rpc_kh_describe.cpp
@@ -198,8 +196,6 @@ PEERDIR(
     ydb/core/discovery
     ydb/core/engine
     ydb/core/formats
-    ydb/core/fq/libs/audit
-    ydb/core/fq/libs/control_plane_proxy/events
     ydb/core/fq/libs/events
     ydb/core/grpc_services/base
     ydb/core/grpc_services/cancelation
@@ -244,7 +240,6 @@ PEERDIR(
     ydb/library/yaml_json
     ydb/public/api/grpc/draft
     ydb/public/api/protos
-    ydb/public/lib/fq
     ydb/public/sdk/cpp/src/client/resources
     ydb/public/sdk/cpp/src/library/operation_id
     yql/essentials/parser/pg_wrapper/interface

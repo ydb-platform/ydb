@@ -11,7 +11,6 @@ RECURSE(
     discovery
     distributed_storage
     dynamic_config
-    fq
     kesus
     keyvalue
     lib

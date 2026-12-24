@@ -1,6 +1,5 @@
 #pragma once
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_util_devicemode.h>
-#include <ydb/core/driver_lib/federated_query/federated_query.h>
 #include <ydb/core/driver_lib/service_initializer/factory.h>
 #include <ydb/core/mon/mon.h>
 #include <ydb/core/tx/datashard/export_iface.h>
@@ -16,10 +15,8 @@
 #include <ydb/library/folder_service/folder_service.h>
 #include <ydb/library/folder_service/proto/config.pb.h>
 #include <ydb/library/pdisk_io/aio.h>
-#include <ydb/core/fq/libs/config/protos/audit.pb.h>
 
 #include <yql/essentials/minikql/computation/mkql_computation_node.h>
-#include <ydb/library/yql/providers/pq/cm_client/client.h>
 
 #include <ydb/library/yaml_config/yaml_config.h>
 
@@ -56,7 +53,6 @@ struct TModuleFactories {
     //
     std::shared_ptr<NMsgBusProxy::IPersQueueGetReadSessionsInfoWorkerFactory> PQReadSessionsInfoWorkerFactory;
     // Can be nullptr. In that case there would be no ability to work with internal configuration manager.
-    NPq::NConfigurationManager::IConnections::TPtr PqCmConnections;
     // Export implementation for Data Shards
     std::shared_ptr<NDataShard::IExportFactory> DataShardExportFactory;
     // Factory for Simple queue services implementation details
@@ -70,7 +66,6 @@ struct TModuleFactories {
     IActor*(*FolderServiceFactory)(const NKikimrProto::NFolderService::TFolderServiceConfig&);
     IActor*(*CreateTokenManager)(const TTokenManagerSettings&);
 
-    std::shared_ptr<const IFederatedQueryGrpcServicesFactory> FederatedQueryGrpcServicesFactory;
 
     // Initializers are created after the runner configuration is available.
     // An empty list temporarily selects the legacy defaults for existing entry points.
@@ -89,7 +84,6 @@ struct TModuleFactories {
     std::shared_ptr<NSQS::IAuthFactory> SqsAuthFactory;
 
     std::shared_ptr<NHttpProxy::IAuthFactory> DataStreamsAuthFactory;
-    std::vector<NKikimr::NMiniKQL::TComputationNodeFactory> AdditionalComputationNodeFactories;
 
     std::unique_ptr<NWilson::IGrpcSigner>(*WilsonGrpcSignerFactory)(const NKikimrConfig::TTracingConfig::TBackendConfig::TAuthConfig&);
 

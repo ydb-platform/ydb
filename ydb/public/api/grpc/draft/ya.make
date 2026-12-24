@@ -7,7 +7,6 @@ GRPC()
 
 SRCS(
     dummy.proto
-    fq_v1.proto
     ydb_backup_v1.proto
     ydb_bridge_v1.proto
     ydb_clickhouse_internal_v1.proto

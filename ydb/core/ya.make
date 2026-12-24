@@ -47,7 +47,6 @@ RECURSE(
     node_whiteboard
     path_aliasing
     persqueue
-    public_http
     quoter
     raw_socket
     resource_pools

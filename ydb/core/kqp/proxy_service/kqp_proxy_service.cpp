@@ -2393,7 +2393,6 @@ private:
             *FederatedQuerySetup->Driver,
             AppData()->Mon,
             Counters->GetRootCounters(),
-            {},
             FeatureFlags.GetEnableStreamingQueriesCounters());
 
         RowDispatcherService = TActivationContext::Register(rowDispatcher.release());

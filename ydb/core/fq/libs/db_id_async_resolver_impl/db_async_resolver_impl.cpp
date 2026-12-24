@@ -4,6 +4,8 @@
 
 #include <ydb/library/actors/core/actorsystem.h>
 
+#include <yql/essentials/utils/yql_panic.h>
+
 namespace NFq {
 using namespace NThreading;
 

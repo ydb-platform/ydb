@@ -25,6 +25,7 @@ PEERDIR(
     ydb/library/yql/udfs/common/knn
     yql/essentials/sql/pg_dummy
     ydb/public/sdk/cpp/adapters/issue
+    ydb/public/sdk/cpp/src/client/operation
 )
 
 YQL_LAST_ABI_VERSION()

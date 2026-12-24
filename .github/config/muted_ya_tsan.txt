@@ -10,7 +10,6 @@ ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs unittest.[*/*] chunk
 ydb/core/blobstorage/ut_vdisk/ut_selector_coro SelectorEquivalence.OverlappingKeepFlagsAfterYield
 ydb/core/driver_lib/run/ut XdsBootstrapConfigInitializer.CanSetGrpcXdsBootstrapConfigEnvWithSomeNumberOfXdsServers
 ydb/core/driver_lib/run/ut unittest.[*/*] chunk
-ydb/core/fq/libs/control_plane_proxy/ut unittest.sole chunk
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.CustomQuery01
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.SamplingBudgetAcrossNodes
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.SamplingBudgetAllowsSplitChildren

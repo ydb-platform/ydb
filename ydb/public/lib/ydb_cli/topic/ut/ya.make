@@ -25,7 +25,6 @@ SRCS(
 PEERDIR(
     library/cpp/histogram/hdr
     library/cpp/threading/local_executor
-    ydb/core/fq/libs/private_client
     ydb/public/sdk/cpp/src/client/persqueue_public
     ydb/public/lib/experimental
     ydb/public/lib/ydb_cli/commands

@@ -1,6 +1,7 @@
 #include <ydb/core/fq/libs/compute/common/utils.h>
 
 #include <google/protobuf/text_format.h>
+#include <library/cpp/resource/resource.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
 

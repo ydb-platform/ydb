@@ -22,7 +22,7 @@ std::unique_ptr<NActors::IActor> NewRowDispatcherService(const TRowDispatcherSet
     const NKikimr::TYdbCredentialsProviderFactory& credentialsProviderFactory, NYql::IStructuredTokenCredentialsFactory::TPtr credentialsFactory,
     const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry, const TString& tenant, const ::NMonitoring::TDynamicCounterPtr& counters,
     const NYql::IPqStaticGateway::TPtr& pqGateway, NYdb::TDriver driver, NActors::TMon* monitoring = nullptr,
-    ::NMonitoring::TDynamicCounterPtr countersRoot = MakeIntrusive<::NMonitoring::TDynamicCounters>(), NActors::TActorId nodesManagerId = {},
+    ::NMonitoring::TDynamicCounterPtr countersRoot = MakeIntrusive<::NMonitoring::TDynamicCounters>(),
     bool enableStreamingQueriesCounters = false);
 
 }   // namespace NFq

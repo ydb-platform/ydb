@@ -12,10 +12,10 @@ std::unique_ptr<NActors::IActor> NewRowDispatcherService(const TRowDispatcherSet
     const NKikimr::TYdbCredentialsProviderFactory& credentialsProviderFactory, NYql::IStructuredTokenCredentialsFactory::TPtr credentialsFactory,
     const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry, const TString& tenant, const ::NMonitoring::TDynamicCounterPtr& counters,
     const NYql::IPqStaticGateway::TPtr& pqGateway, NYdb::TDriver driver, NActors::TMon* monitoring,
-    ::NMonitoring::TDynamicCounterPtr countersRoot, NActors::TActorId nodesManagerId, bool enableStreamingQueriesCounters)
+    ::NMonitoring::TDynamicCounterPtr countersRoot, bool enableStreamingQueriesCounters)
 {
     return NewRowDispatcher(config, credentialsProviderFactory, credentialsFactory, tenant, NFq::NRowDispatcher::CreateActorFactory(),
-        functionRegistry, counters, countersRoot, pqGateway, driver, monitoring, nodesManagerId, enableStreamingQueriesCounters);
+        functionRegistry, counters, countersRoot, pqGateway, driver, monitoring, enableStreamingQueriesCounters);
 }
 
 }   // namespace NFq

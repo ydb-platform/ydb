@@ -1,5 +1,5 @@
 #include "kqp_vector_executer.h"
-#include "kqp_executer_stats.h"
+#include "../kqp_executer_stats.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/kmeans_clusters.h>

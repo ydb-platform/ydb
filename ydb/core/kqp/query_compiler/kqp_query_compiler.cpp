@@ -1,6 +1,6 @@
 #include "kqp_query_compiler.h"
-#include "kqp_vector_execution.h"
 #include "remote_embedder/secrets.h"
+#include "vector_execution/kqp_vector_execution.h"
 
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/table_index.h>

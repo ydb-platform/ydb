@@ -2,7 +2,6 @@ LIBRARY()
 
 SRCS(
     kqp_data_executer.cpp
-    kqp_vector_executer.cpp
     kqp_executer_impl.cpp
     kqp_executer_stats.cpp
     kqp_literal_executer.cpp
@@ -21,6 +20,7 @@ SRCS(
     kqp_unsafe_truncate_executer.cpp
     max_tasks_graph.cpp
     shard_key_ranges.cpp
+    vector_execution/kqp_vector_executer.cpp
 )
 
 PEERDIR(

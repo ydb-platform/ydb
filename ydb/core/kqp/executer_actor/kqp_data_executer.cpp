@@ -1,9 +1,9 @@
 #include "kqp_executer.h"
-#include "kqp_vector_executer.h"
 #include "kqp_executer_impl.h"
 #include "kqp_planner.h"
 #include "kqp_streaming_helper.h"
 #include "kqp_tasks_validate.h"
+#include "vector_execution/kqp_vector_executer.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet_pipecache.h>

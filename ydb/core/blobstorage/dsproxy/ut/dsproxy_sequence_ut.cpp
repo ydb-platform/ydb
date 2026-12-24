@@ -763,6 +763,42 @@ void CheckOldGenerationRaceResult(TTestBasicRuntime& runtime, const TActorId& ac
         [](const TEvGenerationRaceProbeResult&) {});
 }
 
+Y_UNIT_TEST(InvalidAssimilationPageIsDiscarded) {
+    for (bool reverse : {false, true}) {
+        for (auto erasure : {TErasureType::ErasureNone, TErasureType::Erasure4Plus2Block}) {
+            TTestBasicRuntime runtime;
+            SetupRuntime(runtime);
+            TDSProxyEnv env;
+            env.Configure(runtime, erasure, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+            TTestState state(runtime, env.Info);
+            runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+                NActors::NewEvent<TEvBlobStorage::TEvAssimilate>(std::nullopt, std::nullopt, std::nullopt, true, reverse)));
+
+            for (ui32 i = 0; i < env.Info->GetTotalVDisksNum(); ++i) {
+                auto request = state.GrabEventPtr<TEvBlobStorage::TEvVAssimilate>();
+                auto reply = NActors::MakeEventUnique<TEvBlobStorage::TEvVAssimilateResult>(NKikimrProto::OK,
+                    TString(), VDiskIDFromVDiskID(request->Get()->Record.GetVDiskID()));
+                if (!i) {
+                    for (ui64 tablet : {2, reverse ? 3 : 1}) {
+                        auto* block = reply->Record.AddBlocks();
+                        block->SetTabletId(tablet);
+                        block->SetBlockedGeneration(1);
+                    }
+                }
+                runtime.Send(IEventHandle::Create(request->Sender, request->Recipient, reply.release(), 0, request->Cookie));
+            }
+            auto reply = state.GrabEventPtr<TEvBlobStorage::TEvAssimilateResult>();
+            UNIT_ASSERT(reply->Get()->Blocks.empty());
+            if (erasure == TErasureType::ErasureNone) {
+                UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::ERROR);
+                UNIT_ASSERT_STRING_CONTAINS(reply->Get()->ErrorReason, "out-of-order");
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::OK);
+            }
+        }
+    }
+}
+
 Y_UNIT_TEST(TestOldVDiskGenerationRaceIsHandledForAllCommonResultTypes) {
     TBlobStorageGroupType type = {TErasureType::Erasure4Plus2Block};
     TTestBasicRuntime runtime(1, false);

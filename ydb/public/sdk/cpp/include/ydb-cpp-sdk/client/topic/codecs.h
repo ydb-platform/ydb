@@ -11,8 +11,10 @@
 #include <util/system/types.h>
 
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <unordered_map>
@@ -25,10 +27,19 @@ enum class ECodec : uint32_t {
     GZIP = 2,
     LZOP = 3,
     ZSTD = 4,
-    KAFKA_BATCH = 5,
+    KAFKA_BATCH = 20000,
     CUSTOM = 10000,
 };
 
+inline constexpr uint32_t MinBatchCodecId = 20000;
+inline constexpr uint32_t MaxBatchCodecId = 29999;
+
+inline constexpr bool IsBatchCodec(ECodec codec) {
+    const auto codecId = static_cast<uint32_t>(codec);
+    return codecId >= MinBatchCodecId && codecId <= MaxBatchCodecId;
+}
+
+//! Returns the legacy one-byte ID for RAW, GZIP, LZOP, or ZSTD.
 inline const std::string& GetCodecId(const ECodec codec) {
     static std::unordered_map<ECodec, std::string> idByCodec{
         {ECodec::RAW, std::string(1, '\0')},
@@ -51,6 +62,10 @@ struct TWriteBlockCompression {
     i64 BaseSequence = 0;
     std::optional<ECodec> BatchInnerCodec;
     int CompressionLevel = 0;
+    //! Application metadata for each payload, in payload order.
+    std::span<const std::vector<std::pair<std::string, std::string>>> MessageMetadata = {};
+    //! Original Topic sequence numbers, in payload order.
+    std::span<const uint64_t> MessageSeqNos = {};
 };
 
 //! Per-record metadata extracted from codec payload (e.g. Kafka record batch).
@@ -64,6 +79,7 @@ struct TDecompressedMessageMeta {
 struct TDecompressedMessage {
     std::string Data;
     std::optional<TDecompressedMessageMeta> Meta;
+    std::vector<std::pair<std::string, std::string>> MessageMeta = {};
 };
 
 struct TDecompressionResult {
@@ -134,6 +150,17 @@ public:
         }
     }
 
+    std::vector<uint32_t> GetRegisteredCodecIds() const {
+        with_lock(Lock) {
+            std::vector<uint32_t> codecs;
+            codecs.reserve(Codecs.size());
+            for (const auto& [codecId, _] : Codecs) {
+                codecs.push_back(codecId);
+            }
+            return codecs;
+        }
+    }
+
 
     TCodecMap(const TCodecMap&) = delete;
     TCodecMap(TCodecMap&&) = delete;
@@ -145,7 +172,7 @@ private:
 
 private:
     std::unordered_map<uint32_t, std::unique_ptr<ICodec>> Codecs;
-    TAdaptiveLock Lock;
+    mutable TAdaptiveLock Lock;
 };
 
 inline std::string TakeFirstDecompressedMessage(TDecompressionResult&& result) {

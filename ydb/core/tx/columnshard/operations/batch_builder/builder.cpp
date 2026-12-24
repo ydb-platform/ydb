@@ -2,6 +2,8 @@
 #include "merger.h"
 #include "restore.h"
 
+#include <ydb/core/base/appdata.h>
+#include <ydb/core/protos/config.pb.h>
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
 #include <ydb/core/tx/columnshard/engines/writer/buffer/events.h>
 #include <ydb/core/tx/columnshard/engines/writer/indexed_blob_constructor.h>
@@ -11,8 +13,49 @@
 #include <ydb/core/tx/data_events/common/modification_type.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
+#include <ydb/library/formats/arrow/size_calcer.h>
 
 namespace NKikimr::NOlap {
+
+ui64 GetMaxRowSizeBytes() {
+    if (!HasAppData()) {
+        return NKikimrConfig::TColumnShardConfig::default_instance().GetMaxRowSizeBytes();
+    }
+    return AppDataVerified().ColumnShardConfig.GetMaxRowSizeBytes();
+}
+
+TConclusionStatus CheckRowsSize(const std::shared_ptr<arrow::RecordBatch>& batch, const ui64 limit) {
+    // a row is not bigger than its batch
+    if (!limit || NArrow::GetBatchDataSize(batch) <= limit) {
+        return TConclusionStatus::Success();
+    }
+    ui64 fixedSize = 0;
+    std::vector<const arrow::BinaryArray*> binaryColumns;
+    std::vector<std::shared_ptr<arrow::Array>> otherColumns;
+    for (auto&& column : batch->columns()) {
+        if (const auto* fixedType = dynamic_cast<const arrow::FixedWidthType*>(column->type().get())) {
+            fixedSize += (fixedType->bit_width() + 7) / 8;
+        } else if (column->type_id() == arrow::Type::BINARY || column->type_id() == arrow::Type::STRING) {
+            binaryColumns.emplace_back(static_cast<const arrow::BinaryArray*>(column.get()));
+        } else {
+            otherColumns.emplace_back(column);
+        }
+    }
+    for (i64 row = 0; row < batch->num_rows(); ++row) {
+        ui64 rowSize = fixedSize;
+        for (auto&& column : binaryColumns) {
+            // the bytes a NULL holds in the buffer are counted as well: they are written to the blob as they are
+            rowSize += column->value_length(row);
+        }
+        for (auto&& column : otherColumns) {
+            rowSize += NArrow::GetArrayDataSize(column->Slice(row, 1));
+        }
+        if (rowSize > limit) {
+            return TConclusionStatus::Fail(TStringBuilder() << "row size of " << rowSize << " bytes exceeds the limit of " << limit << " bytes");
+        }
+    }
+    return TConclusionStatus::Success();
+}
 
 void TBuildBatchesTask::ReplyError(const TString& message, const NColumnShard::TEvPrivate::TEvWriteBlobsResult::EErrorClass errorClass) {
     YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD, "",
@@ -58,6 +101,15 @@ void TBuildBatchesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) {
         return;
     }
     auto batch = preparedConclusion.DetachResult();
+    const TConclusionStatus sizeConclusion = CheckRowsSize(batch.GetContainer(), GetMaxRowSizeBytes());
+    if (sizeConclusion.IsFail()) {
+        YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
+            {"event", "abort_on_row_size"},
+            {"reason", sizeConclusion.GetErrorMessage()});
+        ReplyError("cannot write incoming batch: " + sizeConclusion.GetErrorMessage(),
+            NColumnShard::TEvPrivate::TEvWriteBlobsResult::EErrorClass::Request);
+        return;
+    }
 
     std::shared_ptr<IMerger> merger;
     bool readOnlyConflicts = false;

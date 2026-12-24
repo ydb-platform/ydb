@@ -18,6 +18,19 @@ namespace NKikimr::NOlap::NTest {
 namespace {
 
 constexpr ui32 ValueColumnId = 2;
+constexpr ui32 NgramIndexId = 1001;
+constexpr double FalsePositiveProbability = 0.01;
+
+std::shared_ptr<NIndexes::NBloomNGramm::TIndexMeta> MakeBloom(const ui32 indexId, const TString& name, const ui32 ngramSize,
+    const bool caseSensitive, const double falsePositiveProbability = FalsePositiveProbability) {
+    NLocalIndex::NBloom::TRequestSettings request;
+    request.NGrammSize = ngramSize;
+    request.CaseSensitive = caseSensitive;
+    request.FalsePositiveProbability = falsePositiveProbability;
+    return std::make_shared<NIndexes::NBloomNGramm::TIndexMeta>(indexId, name, IStoragesManager::DefaultStorageId, false, ValueColumnId,
+        NIndexes::TReadDataExtractorContainer(std::make_shared<NIndexes::TDefaultDataExtractor>()),
+        NIndexes::IBitsStorageConstructor::GetDefault(), request);
+}
 
 ISnapshotSchema::TPtr MakeSchema() {
     NKikimrSchemeOp::TColumnTableSchema proto;
@@ -76,6 +89,24 @@ Y_UNIT_TEST_SUITE(BloomNgramSize) {
         const auto suffix = std::make_shared<arrow::StringScalar>("abb");
         const NArrow::NSSA::TIndexCheckOperation endsWith(NArrow::NSSA::TIndexCheckOperation::EOperation::EndsWith, true);
         UNIT_ASSERT(index.CheckValue(result->front()->GetData(), std::nullopt, suffix, endsWith, schema->GetIndexInfo()));
+    }
+}
+
+Y_UNIT_TEST_SUITE(BloomNgramReuseCompatibility) {
+    Y_UNIT_TEST(HashSemantics) {
+        const auto current = MakeBloom(NgramIndexId, "ngram", 3, true, 0.1);
+        const auto sameSemantics = MakeBloom(NgramIndexId, "ngram", 3, true, 0.09);
+        const auto differentCase = MakeBloom(NgramIndexId, "ngram", 3, false, 0.1);
+        const auto differentSize = MakeBloom(NgramIndexId, "ngram", 4, true, 0.1);
+        const auto differentHashes = MakeBloom(NgramIndexId, "ngram", 3, true, 0.01);
+        UNIT_ASSERT(current->CheckModificationCompatibility(sameSemantics).Ok());
+        UNIT_ASSERT(current->CheckModificationCompatibility(differentCase).Ok());
+        UNIT_ASSERT(current->CheckModificationCompatibility(differentSize).Ok());
+        UNIT_ASSERT(current->CheckModificationCompatibility(differentHashes).Ok());
+        UNIT_ASSERT(current->CheckReuseCompatibility(sameSemantics).Ok());
+        UNIT_ASSERT(current->CheckReuseCompatibility(differentCase).IsFail());
+        UNIT_ASSERT(current->CheckReuseCompatibility(differentSize).IsFail());
+        UNIT_ASSERT(current->CheckReuseCompatibility(differentHashes).IsFail());
     }
 }
 

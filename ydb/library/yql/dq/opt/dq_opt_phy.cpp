@@ -3222,27 +3222,7 @@ TMaybeNode<TDqJoin> DqFlipJoin(const TDqJoin& join, TExprContext& ctx) {
         return {};
     }
 
-    auto joinKeysBuilder = Build<TDqJoinKeyTupleList>(ctx, join.Pos());
-    for (const auto& keys : join.JoinKeys()) {
-        joinKeysBuilder.Add<TDqJoinKeyTuple>()
-            .LeftLabel(keys.RightLabel())
-            .LeftColumn(keys.RightColumn())
-            .RightLabel(keys.LeftLabel())
-            .RightColumn(keys.LeftColumn())
-            .Build();
-    }
-
-    return Build<TDqJoin>(ctx, join.Pos())
-        .LeftInput(join.RightInput())
-        .LeftLabel(join.RightLabel())
-        .RightInput(join.LeftInput())
-        .RightLabel(join.LeftLabel())
-        .JoinType().Build(joinType)
-        .JoinKeys(joinKeysBuilder.Done())
-        .LeftJoinKeyNames(join.RightJoinKeyNames())
-        .RightJoinKeyNames(join.LeftJoinKeyNames())
-        .JoinAlgo(join.JoinAlgo())
-        .Done();
+    return DqFlipJoin(join, joinType, ctx);
 }
 
 TExprBase DqBuildJoin(
@@ -3261,7 +3241,8 @@ TExprBase DqBuildJoin(
     bool shuffleEliminationWithMap,
     bool buildCollectStage,
     bool blockHashJoinBuildSideLeft,
-    bool useScalarHashJoinForMap
+    bool useScalarHashJoinForMap,
+    bool enableHashJoinAny
 ) {
     if (!node.Maybe<TDqJoin>()) {
         return node;
@@ -3310,6 +3291,12 @@ TExprBase DqBuildJoin(
         return node;
     }
 
+    if (!enableHashJoinAny && DqJoinHasAny(join)) {
+        // GraceJoinCore consumes the original ANY flags. Never drop them on a block join.
+        useBlockHashJoin = false;
+        useScalarHashJoinForMap = false;
+    }
+
     if (useHashJoin && (hashJoin == EHashJoinMode::GraceAndSelf || hashJoin == EHashJoinMode::Grace || shuffleMapJoin)) {
         return DqBuildHashJoin(
             join,
@@ -3331,7 +3318,6 @@ TExprBase DqBuildJoin(
     // separate stage to receive data from both sides of join.
     // TODO: We can push MapJoin to existing stage for data query, if it doesn't have table reads. This
     //       requires some additional knowledge, probably with use of constraints.
-    useScalarHashJoinForMap = useScalarHashJoinForMap && DqCanUseScalarHashJoinForMap(join, ctx);
     return DqBuildPhyJoin(join, pushLeftStage, ctx, optCtx, useGraceCoreForMap, buildCollectStage, useScalarHashJoinForMap);
 }
 

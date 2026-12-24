@@ -11,6 +11,7 @@
 #include <ydb/core/jaeger_tracing/request_discriminator.h>
 #include <ydb/core/kqp/common/kqp.h>
 #include <ydb/core/persqueue/common/actor.h>
+#include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/public/pq_rl_helpers.h>
@@ -100,12 +101,14 @@ private:
             HFunc(NGRpcService::TGRpcRequestProxy::TEvRefreshTokenResponse, Handle);
 
             HFunc(TEvPQProxy::TEvDieCommand, HandlePoison)
+            HFunc(TEvPQProxy::TEvDieIfAccountDisabled, Handle)
             HFunc(TEvWriteInit,  Handle)
             HFunc(TEvWrite, Handle)
             HFunc(TEvUpdateToken, Handle)
             HFunc(TEvPQProxy::TEvDone, Handle)
 
             HFunc(TEvDescribeTopicsResponse, Handle)
+            HFunc(NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse, Handle)
 
             HFunc(NPQ::TEvPartitionWriter::TEvInitResult, Handle);
             HFunc(NPQ::TEvPartitionWriter::TEvWriteAccepted, Handle);
@@ -157,10 +160,13 @@ private:
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev, const NActors::TActorContext& ctx);
 
     void DiscoverPartition(const NActors::TActorContext& ctx);
+    void CheckAccountWriteAccess(const NActors::TActorContext& ctx);
+    void Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(NPQ::TEvPartitionChooser::TEvChooseResult::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(NPQ::TEvPartitionChooser::TEvChooseError::TPtr& ev, const NActors::TActorContext& ctx);
 
     void HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const NActors::TActorContext& ctx);
+    void Handle(TEvPQProxy::TEvDieIfAccountDisabled::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx);
 
     void CloseSession(const TString& errorReason, const PersQueue::ErrorCode::ErrorCode errorCode, const NActors::TActorContext& ctx,
@@ -214,6 +220,7 @@ private:
     TActorId SchemeCache;
 
     TString PeerName;
+    TString Authority;
     ui64 Cookie;
 
     NPersQueue::TTopicsListController TopicsController;
@@ -281,6 +288,7 @@ private:
     TInstant LogSessionDeadline;
 
     TIntrusiveConstPtr<NSchemeCache::TSchemeCacheNavigate::TPQGroupInfo> PQGroupInfo;
+    bool IsServerless = false;
     // PQ tablet configuration that we get at the time of session initialization
     NKikimrPQ::TPQTabletConfig InitialPQTabletConfig;
     std::shared_ptr<NPQ::IPartitionChooser> Chooser;

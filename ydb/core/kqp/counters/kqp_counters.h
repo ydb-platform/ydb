@@ -92,6 +92,7 @@ protected:
     void ReportTxAborted(ui32 abortedCount);
     void ReportOnlineRO();
     void ReportOnlineROWithInconsistentReads();
+    void ReportSnapshotRW();
 
     void ReportQueryCacheHit(bool hit);
     void ReportCompileStart();
@@ -195,6 +196,7 @@ protected:
     ::NMonitoring::TDynamicCounters::TCounterPtr TxEvicted;
     ::NMonitoring::TDynamicCounters::TCounterPtr OnlineRORequests;
     ::NMonitoring::TDynamicCounters::TCounterPtr OnlineROWithInconsistentReadsRequests;
+    ::NMonitoring::TDynamicCounters::TCounterPtr SnapshotRWRequests;
     NMonitoring::THistogramPtr TxActivePerSession;
     NMonitoring::THistogramPtr TxAbortedPerSession;
     THashMap<TKqpTransactionInfo::EKind, TYdbTxByKindCounters> YdbTxByKind;
@@ -329,6 +331,7 @@ public:
     void ReportTxAborted(TKqpDbCountersPtr dbCounters, ui32 abortedCount);
     void ReportOnlineRO(TKqpDbCountersPtr dbCounters);
     void ReportOnlineROWithInconsistentReads(TKqpDbCountersPtr dbCounters);
+    void ReportSnapshotRW(TKqpDbCountersPtr dbCounters);
 
     void ReportQueryCacheHit(TKqpDbCountersPtr dbCounters, bool hit);
     void ReportCompileStart(TKqpDbCountersPtr dbCounters);

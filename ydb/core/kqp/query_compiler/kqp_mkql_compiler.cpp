@@ -234,6 +234,32 @@ TVector<ui32> ExtractJoinColumnIndices(const TExprNode& tupleNode) {
     return indices;
 }
 
+ui32 ParseHashJoinKeyIndex(const TExprNode& value, TStringBuf name, size_t keyCount) {
+    YQL_ENSURE(value.IsCallable("Uint32"), "Setting " << name << " value must be Uint32");
+    const ui32 keyIndex = FromString<ui32>(value.Head().Content());
+    YQL_ENSURE(keyIndex < keyCount, "Setting " << name << " key index is out of range");
+    return keyIndex;
+}
+
+NMiniKQL::TBlockHashJoinSettings ParseHashJoinSettings(const TExprNode& settingsNode, size_t keyCount) {
+    NMiniKQL::TBlockHashJoinSettings settings;
+    for (const auto& setting : settingsNode.Children()) {
+        const auto name = setting->Child(0)->Content();
+        if (name == "BuildSide") {
+            if (setting->Child(1)->Content() == "Left") {
+                settings.BuildSide = NMiniKQL::EBuildSide::Left;
+            }
+        } else if (name == "LeftAny") {
+            NMiniKQL::AddAnyJoinSide(settings.Any, NMiniKQL::EAnyJoinSettings::Left);
+        } else if (name == "RightAny") {
+            NMiniKQL::AddAnyJoinSide(settings.Any, NMiniKQL::EAnyJoinSettings::Right);
+        } else if (name == NMiniKQL::EqualNullsSettingName) {
+            settings.EqualNullsKeys.push_back(ParseHashJoinKeyIndex(*setting->Child(1), name, keyCount));
+        }
+    }
+    return settings;
+}
+
 TGraceJoinRenames MakeHashJoinRenames(int leftWidth, int rightWidth, NMiniKQL::EJoinKind joinKind) {
     TDqUserRenames renames{};
     for (int index = 0; index < leftWidth; ++index) {
@@ -414,22 +440,7 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
             auto graceJoinRenames = MakeHashJoinRenames(
                 wideStreamComponentsSize(leftInput) - 1, wideStreamComponentsSize(rightInput) - 1, joinKind);
 
-
-            NMiniKQL::TBlockHashJoinSettings settings;
-            for (const auto& setting : node.Child(7)->Children()) {
-                const auto name = setting->Child(0)->Content();
-                if (name == "BuildSide") {
-                    if (setting->Child(1)->Content() == "Left") {
-                        settings.BuildSide = NMiniKQL::EBuildSide::Left;
-                    }
-                } else if (name == NMiniKQL::EqualNullsSettingName) {
-                    const auto& value = *setting->Child(1);
-                    YQL_ENSURE(value.IsCallable("Uint32"), "EqualNulls setting value must be Uint32");
-                    const ui32 keyIndex = FromString<ui32>(value.Head().Content());
-                    YQL_ENSURE(keyIndex < leftKeyColumns.size(), "EqualNulls key index is out of range");
-                    settings.EqualNullsKeys.push_back(keyIndex);
-                }
-            }
+            const auto settings = ParseHashJoinSettings(*node.Child(7), leftKeyColumns.size());
 
             auto IsEmptyLambda = [](const TExprNode::TPtr input) -> bool {
                 auto lambda = TCoLambda(input);
@@ -482,8 +493,11 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
             const auto renames = MakeHashJoinRenames(
                 wideFlowComponentsSize(leftInput), wideFlowComponentsSize(rightInput), joinKind);
 
+            const auto any = join.Settings()
+                ? ParseHashJoinSettings(join.Settings().Cast().Ref(), leftKeyColumns.size()).Any
+                : NMiniKQL::EAnyJoinSettings::None;
             return ctx.PgmBuilder().DqScalarHashJoin(leftInput, rightInput, joinKind, leftKeyColumns, rightKeyColumns,
-                                                     renames.Left, renames.Right, returnType);
+                                                     renames.Left, renames.Right, returnType, {}, {}, {}, any);
         });
 
     compiler->AddCallable(TDqPhyHashCombine::CallableName(), [&ctx](const TExprNode& node, TMkqlBuildContext& buildCtx) {

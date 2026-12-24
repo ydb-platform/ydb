@@ -18,6 +18,7 @@
 
 #include <library/cpp/containers/disjoint_interval_tree/disjoint_interval_tree.h>
 
+#include <util/generic/hash_set.h>
 
 namespace NKikimr::NGRpcProxy::V1 {
 
@@ -78,7 +79,7 @@ public:
                      const ui64 tabletID, const TTopicCounters& counters,
                      const TString& clientDC, bool rangesMode, const NPersQueue::TTopicConverterPtr& topic, const TString& database, bool directRead,
                      EProtocol protocol, ui32 maxTimeLagMs, ui64 readTimestampMs, const TTopicHolder::TPtr& topicHolder,
-                     const std::unordered_set<ui64>& notCommitedToFinishParents, ui64 partitionMaxInFlightBytes, bool canReadBatches);
+                     const std::unordered_set<ui64>& notCommitedToFinishParents, ui64 partitionMaxInFlightBytes, const THashSet<i32>& supportedBatchCodecs);
     ~TPartitionActor();
 
     void Bootstrap(const NActors::TActorContext& ctx);
@@ -268,7 +269,7 @@ private:
     TString Database;
 
     bool DirectRead = false;
-    bool CanReadBatches = false;
+    const THashSet<i32> SupportedBatchCodecs;
 
     ui64 DirectReadId = 1;
     std::map<ui64, NKikimrClient::TPersQueuePartitionResponse::TCmdPrepareDirectReadResult> DirectReadResults;

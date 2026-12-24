@@ -103,7 +103,8 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
     FLUENT_SETTING_DEFAULT(ECodec, Codec, ECodec::GZIP);
     FLUENT_SETTING_DEFAULT(int32_t, CompressionLevel, 4);
 
-    //! Inner compression for Kafka record batch payload when Codec is KAFKA_BATCH.
+    //! Inner compression for batch payloads when Codec is a batch codec.
+    //! Also used as the message codec when a block contains a single message.
     //! Allowed values: not set (no inner compression), GZIP, ZSTD.
     FLUENT_SETTING_OPTIONAL(ECodec, BatchInnerCodec);
 
@@ -136,7 +137,7 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
     FLUENT_SETTING_OPTIONAL(uint64_t, BatchFlushSizeBytes);
 
     //! Max number of logical messages packed into a single write block.
-    //! Values greater than 1 are sent as a single batch block.
+    //! Values greater than 1 require a batch codec and are sent as a single batch block.
     FLUENT_SETTING_DEFAULT(uint32_t, BatchFlushMessageCount, 1);
 
     FLUENT_SETTING_DEFAULT(TDuration, ConnectTimeout, TDuration::Seconds(30));
@@ -351,7 +352,7 @@ public:
         , Data(*DataHolder)
     {}
 
-    //! A message that is already compressed by codec. Codec from WriteSessionSettings does not apply to this message.
+    //! A message that is already compressed by a single-message codec. Codec from WriteSessionSettings does not apply to this message.
     //! Compression will not be performed in SDK for such messages.
     static TWriteMessage CompressedMessage(const std::string_view& data, ECodec codec, uint32_t originalSize) {
         TWriteMessage result{data};

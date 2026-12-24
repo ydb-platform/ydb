@@ -14,6 +14,11 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/hash.h>
+
+#include <functional>
+#include <optional>
+
 namespace NKikimr::NPQ {
 
 namespace {
@@ -110,9 +115,121 @@ ui64 HistogramTotal(const NMonitoring::THistogramPtr& histogram) {
     return total;
 }
 
+struct TExportedMetrics : NMonitoring::ICountableConsumer {
+    THashMap<TString, ui64> Counters;
+    size_t Histograms = 0;
+
+    void OnCounter(const TString&, const TString& name, const NMonitoring::TCounterForPtr* counter) override {
+        Counters[name] = counter->Val();
+    }
+
+    void OnHistogram(const TString&, const TString&, NMonitoring::IHistogramSnapshotPtr, bool) override {
+        ++Histograms;
+    }
+
+    void OnGroupBegin(const TString&, const TString&, const NMonitoring::TDynamicCounters*) override {}
+    void OnGroupEnd(const TString&, const TString&, const NMonitoring::TDynamicCounters*) override {}
+};
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(TPqrbMetrics) {
+
+Y_UNIT_TEST_TWIN(DisableMonitoringMetrics, initiallyDisabled) {
+    NActors::TTestBasicRuntime runtime(1, false);
+    runtime.Initialize(TAppPrepare().Unwrap());
+    runtime.GetAppData().Counters = new NMonitoring::TDynamicCounters();
+    const auto edge = runtime.AllocateEdgeActor();
+    runtime.Register(new TRunMetricsTest(edge, [&](const TActorContext& ctx) {
+        auto root = AppData(ctx)->Counters;
+        auto exportMetrics = [&] {
+            TExportedMetrics exported;
+            // GetServiceCounters also registers utils/CounterLookups, which is not a topic metric.
+            for (const auto* service : {"topics", "topics_serverless", "sqs", "ymq_public"}) {
+                if (auto group = root->FindSubgroup("counters", service)) {
+                    group->Accept("counters", service, exported);
+                }
+            }
+            return exported;
+        };
+        TDatabaseInfo database;
+        database.DatabasePath = "/Root";
+        const TString topicPath = "/Root/topic";
+        NKikimrPQ::TPQTabletConfig config;
+        UNIT_ASSERT(!config.HasMetricsLevel());
+        if (initiallyDisabled) {
+            config.SetMetricsLevel(METRICS_LEVEL_DISABLED);
+        }
+        config.SetEnableCompactification(true);
+        config.SetSqsExportMetrics(true);
+        config.SetSqsAccountName("account");
+        config.SetSqsQueueName("queue");
+        config.AddAllPartitions()->SetPartitionId(0);
+        auto* consumer = config.AddConsumers();
+        consumer->SetName("ydb-sqs-consumer");
+        consumer->SetType(NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_MLP);
+
+        TTopicMetricsHandler handler;
+        // Config is loaded before SchemeCache provides the database path and labels.
+        database.DatabasePath.clear();
+        handler.UpdateConfig(config, database, topicPath, ctx);
+        UNIT_ASSERT(!root->FindSubgroup("counters", "topics"));
+        UNIT_ASSERT(!root->FindSubgroup("counters", "topics_serverless"));
+
+        database.DatabasePath = "/Root";
+        handler.Initialize(config, database, topicPath, ctx);
+        const auto initial = exportMetrics();
+        UNIT_ASSERT_VALUES_EQUAL(initial.Counters.empty(), initiallyDisabled);
+        UNIT_ASSERT_VALUES_EQUAL(initial.Histograms == 0, initiallyDisabled);
+
+        ui64 round = 0;
+        const std::optional<ui32> levels[] = {
+            initiallyDisabled ? std::optional<ui32>(METRICS_LEVEL_DISABLED) : std::nullopt,
+            METRICS_LEVEL_OBJECT, METRICS_LEVEL_DISABLED, METRICS_LEVEL_DISABLED,
+            std::nullopt, METRICS_LEVEL_DISABLED, METRICS_LEVEL_DETAILED, METRICS_LEVEL_DATABASE
+        };
+        for (const auto level : levels) {
+            ++round;
+            const bool disabled = level.has_value() && *level == METRICS_LEVEL_DISABLED;
+            if (level) {
+                config.SetMetricsLevel(*level);
+            } else {
+                config.ClearMetricsLevel();
+            }
+            handler.UpdateConfig(config, database, topicPath, ctx);
+
+            handler.Handle(MakeSqsPartitionStatus(round));
+            handler.UpdateMetrics();
+
+            NKikimrPQ::TEvTopicSqsActionMetrics action;
+            action.MutableSendMessage()->SetSendMessageCount(1);
+            handler.AddSqsActionMetrics(action);
+
+            // Statistics used by SchemeShard must advance even when nothing is exported.
+            UNIT_ASSERT_VALUES_EQUAL(handler.GetTopicMetrics().TotalDataSize, round * 100);
+            UNIT_ASSERT_VALUES_EQUAL(handler.GetTopicMetrics().TotalUsedReserveSize, round * 10);
+            UNIT_ASSERT_VALUES_EQUAL(handler.GetTopicMetrics().TotalAvgWriteSpeedPerSec, round);
+            UNIT_ASSERT_VALUES_EQUAL(handler.GetPartitionMetrics().at(0).DataSize, round * 100);
+            UNIT_ASSERT_VALUES_EQUAL(handler.GetPartitionMetrics().at(0).UsedReserveSize, round * 10);
+
+            // Accept uses the same traversal (including expiration) as monitoring encoders.
+            const auto exported = exportMetrics();
+            if (disabled) {
+                UNIT_ASSERT_C(exported.Counters.empty(), "Disabled metrics are still exported");
+                UNIT_ASSERT_VALUES_EQUAL(exported.Histograms, 0);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(exported.Counters.at("topic.storage_bytes"), round * 100);
+                UNIT_ASSERT_VALUES_EQUAL(exported.Counters.at("topic.committed_lag_messages"), round * 2);
+                UNIT_ASSERT_VALUES_EQUAL(exported.Counters.at("topic.partition.active_count"), 1);
+                UNIT_ASSERT_VALUES_EQUAL(exported.Counters.at("MessagesCount"), round * 3);
+                UNIT_ASSERT(exported.Counters.at("SendMessage_Count") > 0);
+                UNIT_ASSERT(exported.Histograms > 0);
+            }
+        }
+    }));
+    auto done = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge, TDuration::Seconds(5));
+    UNIT_ASSERT(done);
+}
 
 Y_UNIT_TEST(SqsMetricsApplicableRequiresExportFlagAndQueueName) {
     NKikimrPQ::TPQTabletConfig config;

@@ -29,6 +29,7 @@ TSysViewProcessor::TSysViewProcessor(const NActors::TActorId& tablet, TTabletSto
     , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
     , TotalInterval(TDuration::Seconds(processorMode == EProcessorMode::FAST ? 5 : 60))
     , CollectInterval(TotalInterval / 2)
+    , ProcessLabeledCountersInterval(TotalInterval)
     , ExternalGroup(new ::NMonitoring::TDynamicCounters)
     , LabeledGroup(new ::NMonitoring::TDynamicCounters)
     , DetailedGroup(CreateDetailedCounterGroup())

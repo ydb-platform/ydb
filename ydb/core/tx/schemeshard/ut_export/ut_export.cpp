@@ -14,8 +14,10 @@
 #include <ydb/core/grpc_services/rpc_export_base.h>
 #include <ydb/core/kesus/tablet/events.h>
 #include <ydb/core/metering/metering.h>
+#include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tablet_flat/bloom_filter_defaults.h>
 #include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/audit_helpers/audit_helper.h>
@@ -1470,6 +1472,46 @@ namespace {
                 UNIT_ASSERT_VALUES_EQUAL(semaphore.limit(), 2);
                 UNIT_ASSERT_VALUES_EQUAL(semaphore.data(), "data");
             }
+        }
+
+        void TestTopicWriteModeExportImport(NKikimrPQ::TPQTabletConfig::EWriteMode mode) {
+            Env();
+            ui64 txId = 100;
+            const auto topic = NDescUT::TSimpleTopic(0, 0);
+            auto description = topic.GetPrivateProto();
+            description.MutablePQTabletConfig()->SetWriteMode(mode);
+
+            TestCreatePQGroup(Runtime(), ++txId, "/MyRoot", description.DebugString());
+            Env().TestWaitNotification(Runtime(), txId);
+            TestExport(Runtime(), ++txId, "/MyRoot", topic.GetExportRequest(S3Port()));
+            Env().TestWaitNotification(Runtime(), txId);
+            TestGetExport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+            Ydb::Topic::CreateTopicRequest exported;
+            const auto content = GetS3FileContent(topic.GetPath());
+            UNIT_ASSERT_C(google::protobuf::TextFormat::ParseFromString(content, &exported), content);
+            const auto value = mode == NKikimrPQ::TPQTabletConfig::WRITE_UNAVAILABLE ? "unavailable"
+                : mode == NKikimrPQ::TPQTabletConfig::WRITE_PROHIBITED ? "prohibited" : "available";
+            UNIT_ASSERT(exported.attributes().contains("_write_mode"));
+            UNIT_ASSERT_VALUES_EQUAL(exported.attributes().at("_write_mode"), value);
+
+            TestImport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+                ImportFromS3Settings {
+                    endpoint: "localhost:%d"
+                    scheme: HTTP
+                    items {
+                        source_prefix: "Topic_0"
+                        destination_path: "/MyRoot/RestoredTopic"
+                    }
+                }
+            )", S3Port()));
+            Env().TestWaitNotification(Runtime(), txId);
+            TestGetImport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+            const auto restored = DescribePath(Runtime(), "/MyRoot/RestoredTopic");
+            const auto& config = restored.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+            UNIT_ASSERT(config.HasWriteMode());
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(config.GetWriteMode()), static_cast<int>(mode));
         }
 
         void TestTopic(bool enablePermissions = false, ui64 topicsCount = 1, ui64 consumersCount = 0) {
@@ -4769,6 +4811,35 @@ partitioning_settings {
         }
     }
 
+    Y_UNIT_TEST(ExportDefaultBloomFilterProbability) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        Run(Runtime(), Env(), TVector<TString>{R"(
+            Name: "Table"
+            Columns { Name: "k1" Type: "Uint32" }
+            Columns { Name: "k2" Type: "Uint32" }
+            KeyColumnNames: ["k1", "k2"]
+            PartitionConfig {
+                ByKeyFilterPrefixes { PrefixLength: 1 }
+            }
+        )"}, Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_path: "/MyRoot/Table" destination_prefix: "" }
+            }
+        )", S3Port()));
+
+        const auto* scheme = S3Mock().GetData().FindPtr("/scheme.pb");
+        UNIT_ASSERT(scheme);
+        Ydb::Table::CreateTableRequest exported;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(*scheme, &exported));
+        UNIT_ASSERT_VALUES_EQUAL(exported.indexes_size(), 1);
+        const auto& bloom = exported.indexes(0).local_bloom_filter_index();
+        UNIT_ASSERT(bloom.has_false_positive_probability());
+        UNIT_ASSERT_VALUES_EQUAL(bloom.false_positive_probability(), NKikimr::NTable::DefaultBloomFilterFpp);
+    }
+
     Y_UNIT_TEST(ExportPartitioningSettings) {
         Run(Runtime(), Env(), TVector<TString>{
                 R"(
@@ -5215,6 +5286,119 @@ state: STATE_ENABLED
         }, request, Ydb::StatusIds::SUCCESS, "/MyRoot", false, "", "", gen.GetChangefeeds());
 
         gen.Check();
+    }
+
+    Y_UNIT_TEST_TWIN(RestoreStaticChangefeedPartitionCount, utf8Key) {
+        Env();
+        auto& flags = Runtime().GetAppData().FeatureFlags;
+        flags.SetEnableChangefeedsExport(true);
+        flags.SetEnableChangefeedsImport(true);
+
+        ui64 txId = 100;
+        TStringBuilder table;
+        table << Sprintf(R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "%s" }
+            KeyColumnNames: ["key"]
+            PartitionConfig {
+                PartitioningPolicy { MinPartitionsCount: 5 }
+            }
+        )", utf8Key ? "Utf8" : "Int64");
+        for (ui32 i = 1; i < 15; ++i) {
+            table << Sprintf(R"(SplitBoundary { KeyPrefix { Tuple { Optional { %s } } } })",
+                (utf8Key ? Sprintf(R"(Text: "%02u")", i) : Sprintf("Int64: %u", i)).c_str());
+        }
+        TestCreateTable(Runtime(), ++txId, "/MyRoot", table);
+        Env().TestWaitNotification(Runtime(), txId);
+        TestCreateCdcStream(Runtime(), ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+                Name: "feed"
+                Mode: ECdcStreamModeUpdate
+                Format: ECdcStreamFormatJson
+                State: ECdcStreamStateReady
+            }
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        const auto shards = GetTableShards(Runtime(), TTestTxConfig::SchemeShard, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 15);
+        NKikimrSchemeOp::TSplitMergeTablePartitions merge;
+        for (ui32 i = 0; i < 11; ++i) {
+            merge.AddSourceTabletId(shards[i]);
+        }
+        TestSplitTable(Runtime(), ++txId, "/MyRoot/Table", merge.DebugString());
+        Env().TestWaitNotification(Runtime(), txId);
+        UNIT_ASSERT_VALUES_EQUAL(GetTableShards(Runtime(), TTestTxConfig::SchemeShard, "/MyRoot/Table").size(), 5);
+
+        const auto source = DescribePrivatePath(Runtime(), "/MyRoot/Table/feed/streamImpl", true);
+        const auto& original = source.GetPathDescription().GetPersQueueGroup();
+        UNIT_ASSERT_VALUES_EQUAL(original.PartitionsSize(), 15);
+
+        TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_path: "/MyRoot/Table" destination_prefix: "Backup" }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetExport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        Ydb::Topic::DescribeTopicResult exportedTopic;
+        const auto content = GetS3FileContent("/Backup/feed/topic_description.pb");
+        UNIT_ASSERT_C(google::protobuf::TextFormat::ParseFromString(content, &exportedTopic), content);
+        const auto& partitioning = exportedTopic.partitioning_settings();
+        UNIT_ASSERT_VALUES_EQUAL(partitioning.min_active_partitions(), 15);
+        UNIT_ASSERT_VALUES_EQUAL(partitioning.auto_partitioning_settings().strategy(),
+            Ydb::Topic::AUTO_PARTITIONING_STRATEGY_DISABLED);
+
+        UNIT_ASSERT_VALUES_EQUAL(exportedTopic.partitions_size(), original.PartitionsSize());
+        for (int i = 0; i < exportedTopic.partitions_size(); ++i) {
+            const auto& saved = exportedTopic.partitions(i);
+            const auto& partition = original.GetPartitions(i);
+            UNIT_ASSERT_VALUES_EQUAL(saved.partition_id(), partition.GetPartitionId());
+            UNIT_ASSERT_VALUES_EQUAL(saved.key_range().from_bound(), partition.GetKeyRange().GetFromBound());
+            UNIT_ASSERT_VALUES_EQUAL(saved.key_range().to_bound(), partition.GetKeyRange().GetToBound());
+        }
+
+        TestImport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_prefix: "Backup" destination_path: "/MyRoot/Restored" }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetImport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        UNIT_ASSERT_VALUES_EQUAL(GetTableShards(Runtime(), TTestTxConfig::SchemeShard, "/MyRoot/Restored").size(), 5);
+        const auto restored = DescribePrivatePath(Runtime(), "/MyRoot/Restored/feed/streamImpl", true);
+        const auto& topic = restored.GetPathDescription().GetPersQueueGroup();
+        UNIT_ASSERT_VALUES_EQUAL(topic.GetTotalGroupCount(), 15);
+        UNIT_ASSERT_VALUES_EQUAL(topic.GetPartitions().size(), 15);
+        const auto& config = topic.GetPQTabletConfig();
+        UNIT_ASSERT(!config.HasPartitionStrategy());
+        UNIT_ASSERT_VALUES_EQUAL(config.PartitionKeySchemaSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionKeySchema(0).SerializeAsString(),
+            original.GetPQTabletConfig().GetPartitionKeySchema(0).SerializeAsString());
+        for (size_t i = 0; i < topic.PartitionsSize(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(topic.GetPartitions(i).GetKeyRange().SerializeAsString(),
+                original.GetPartitions(i).GetKeyRange().SerializeAsString());
+        }
+
+        bool delivered = false;
+        auto observer = Runtime().template AddObserver<NPQ::TEvPartitionWriter::TEvWriteResponse>([&](auto& ev) {
+            const auto& response = *ev->Get();
+            if (response.IsSuccess() && response.Record.GetPartitionResponse().CmdWriteResultSize() == 1) {
+                delivered = true;
+            }
+        });
+        const i64 numericKey = 0;
+        const TCell key = utf8Key ? TCell("00", 2) : TCell::Make(numericKey);
+        WriteOp(Runtime(), TTestTxConfig::SchemeShard, ++txId, "/MyRoot/Restored", 0,
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT, {1}, TSerializedCellMatrix({key}, 1, 1), true);
+        Runtime().WaitFor("CDC write to the restored topic", [&] { return delivered; }, TDuration::Seconds(30));
     }
 
     Y_UNIT_TEST(SchemaMapping) {
@@ -5954,6 +6138,18 @@ state: STATE_ENABLED
         UNIT_ASSERT_VALUES_EQUAL(replicationConsumers, replication ? 1 : 0);
     }
 
+    Y_UNIT_TEST(TopicWriteAvailableExportImport) {
+        TestTopicWriteModeExportImport(NKikimrPQ::TPQTabletConfig::WRITE_AVAILABLE);
+    }
+
+    Y_UNIT_TEST(TopicWriteUnavailableExportImport) {
+        TestTopicWriteModeExportImport(NKikimrPQ::TPQTabletConfig::WRITE_UNAVAILABLE);
+    }
+
+    Y_UNIT_TEST(TopicWriteProhibitedExportImport) {
+        TestTopicWriteModeExportImport(NKikimrPQ::TPQTabletConfig::WRITE_PROHIBITED);
+    }
+
     Y_UNIT_TEST(TopicWithPermissionsExport) {
       TestTopic(true);
     }
@@ -6342,7 +6538,8 @@ state: STATE_ENABLED
         )");
     }
 
-    void AsyncIndexExport(TTestEnv& env, TTestBasicRuntime& runtime, TS3Mock& s3Mock, ui16 port, bool encrypted, bool syncIndex) {
+    void AsyncIndexExport(TTestEnv& env, TTestBasicRuntime& runtime, TS3Mock& s3Mock, ui16 port,
+            bool encrypted, bool syncIndex, bool legacyBloom = false) {
         ui64 txId = 100;
         runtime.GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
         const TString syncIndexDesc = syncIndex ? R"(
@@ -6352,7 +6549,16 @@ state: STATE_ENABLED
               Type: EIndexTypeGlobal
             }
         )" : "";
-        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+        const TString legacyBloomDesc = legacyBloom ? R"(
+            IndexDescription {
+              Name: "idx_bloom_1"
+              KeyColumnNames: ["key"]
+              Type: EIndexTypeLocalBloomFilter
+              State: EIndexStateReady
+              BloomFilterDescription { FalsePositiveProbability: 0.05 }
+            }
+        )" : "";
+        const auto schema = Sprintf(R"(
             TableDescription {
               Name: "Table"
               Columns { Name: "key" Type: "Uint64" }
@@ -6365,7 +6571,15 @@ state: STATE_ENABLED
               Type: EIndexTypeGlobalAsync
             }
             %s
-        )", syncIndexDesc.c_str()));
+            %s
+        )", legacyBloomDesc.c_str(), syncIndexDesc.c_str());
+        if (legacyBloom) {
+            runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(CreateIndexedTableRequest(++txId, "/MyRoot", schema)));
+            TestModificationResult(runtime, txId);
+        } else {
+            TestCreateIndexedTable(runtime, ++txId, "/MyRoot", schema);
+        }
         env.TestWaitNotification(runtime, txId);
 
         const TString encryptionSettings = encrypted ? R"(
@@ -6453,6 +6667,17 @@ state: STATE_ENABLED
     Y_UNIT_TEST(IndexMaterializationAsyncEncrypted) {
         EnvOptions().EnableIndexMaterialization(true);
         AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(), true, false);
+    }
+
+    Y_UNIT_TEST(IndexMaterializationMixedEncrypted) {
+        EnvOptions().EnableIndexMaterialization(true);
+        AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(), true, true);
+    }
+
+    Y_UNIT_TEST_TWIN(IndexMaterializationWithLegacyBloom, Encrypted) {
+        EnvOptions().EnableIndexMaterialization(true);
+        AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(),
+            Encrypted, true /* syncIndex */, true /* legacyBloom */);
     }
 
     Y_UNIT_TEST(IndexMaterializationGlobalVectorKmeansTree) {
@@ -6871,6 +7096,7 @@ WITH (
             PQTabletConfig {
                 RequireAuthRead: false
                 RequireAuthWrite: false
+                WriteMode: WRITE_PROHIBITED
                 AbcId: 123
                 AbcSlug: "abc_slug"
                 FederationAccount: "federation_account"
@@ -7042,6 +7268,9 @@ WITH (
         // RequireAuthWrite: false -> _allow_unauthenticated_write: true
         UNIT_ASSERT(attrs.contains("_allow_unauthenticated_write"));
         UNIT_ASSERT_VALUES_EQUAL(attrs.at("_allow_unauthenticated_write"), "true");
+
+        UNIT_ASSERT(attrs.contains("_write_mode"));
+        UNIT_ASSERT_VALUES_EQUAL(attrs.at("_write_mode"), "prohibited");
 
         UNIT_ASSERT(attrs.contains("_abc_id"));
         UNIT_ASSERT_VALUES_EQUAL(attrs.at("_abc_id"), "123");

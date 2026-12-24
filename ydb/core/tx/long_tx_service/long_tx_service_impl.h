@@ -174,6 +174,7 @@ namespace NLongTxService {
             TActorId Sender;
             ui64 Cookie;
             TVector<::NKikimr::TTableId> TableIds;
+            TString SessionId;
             NLWTrace::TOrbit Orbit;
         };
 

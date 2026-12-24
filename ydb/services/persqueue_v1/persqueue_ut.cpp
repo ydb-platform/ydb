@@ -13,6 +13,7 @@
 #include <ydb/core/mon/mon.h>
 #include <ydb/core/testlib/test_pq_client.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
+#include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
@@ -2254,6 +2255,62 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             }
 
             context.TryCancel();
+        }
+    }
+
+    Y_UNIT_TEST(TopicServiceRejectsInvalidWriteRequestFormat) {
+        auto settings = PQSettings();
+        settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
+        settings.PQConfig.SetUseSrcIdMetaMappingInFirstClass(false);
+
+        NPersQueue::TTestServer server(settings);
+        const TString topic = "/Root/PQ/mixed-write-request";
+        server.AnnoyingClient->CreateTopicNoLegacy(topic, 1);
+        auto channel = grpc::CreateChannel("localhost:" + ToString(server.GrpcPort), grpc::InsecureChannelCredentials());
+        auto stub = Ydb::Topic::V1::TopicService::NewStub(channel);
+
+        for (const auto& [codec, mixed] : std::initializer_list<std::pair<i32, bool>>{
+                 {Ydb::Topic::CODEC_RAW, true},
+                 {Ydb::Topic::CODEC_BATCH_KAFKA, true},
+                 {Ydb::Topic::CODEC_BATCH_KAFKA, false},
+                 {20001, false}}) {
+            grpc::ClientContext context;
+            context.AddMetadata("x-ydb-database", "/Root");
+            context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(30));
+            auto stream = stub->StreamWrite(&context);
+
+            Ydb::Topic::StreamWriteMessage::FromClient request;
+            Ydb::Topic::StreamWriteMessage::FromServer response;
+            auto* init = request.mutable_init_request();
+            init->set_path(topic);
+            init->set_producer_id(TStringBuilder() << codec << "-" << mixed);
+            init->set_partition_id(0);
+
+            UNIT_ASSERT(stream->Write(request));
+            UNIT_ASSERT(stream->Read(&response));
+            UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::SUCCESS, response.ShortDebugString());
+
+            request.Clear();
+            auto* write = request.mutable_write_request();
+            write->set_codec(codec);
+            auto* message = write->add_messages();
+            message->set_seq_no(1);
+            message->set_data("ordinary message");
+            if (mixed) {
+                auto* batch = write->add_encoded_batch();
+                batch->set_min_seq_no(2);
+                batch->set_max_seq_no(3);
+                batch->set_messages_count(2);
+                batch->set_data("encoded batch");
+            }
+
+            UNIT_ASSERT(stream->Write(request));
+            UNIT_ASSERT(stream->Read(&response));
+            UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::BAD_REQUEST, response.ShortDebugString());
+            UNIT_ASSERT_STRING_CONTAINS(response.ShortDebugString(), mixed
+                ? "Write request contains both messages and encoded batches"
+                : "requires encoded_batch instead of messages");
+            UNIT_ASSERT(!stream->Read(&response));
         }
     }
 

@@ -34,6 +34,7 @@
 
 #include <util/generic/hash_set.h>
 #include <util/generic/hash.h>
+#include <util/string/cast.h>
 
 namespace NKikimr {
 
@@ -1969,17 +1970,12 @@ void FillGlobalIndexSettings(Ydb::Table::GlobalIndexSettings& settings,
 }
 
 void FillLocalBloomFilterIndexSettings(Ydb::Table::LocalBloomFilterIndex& settings,
-    const NKikimrSchemeOp::TIndexDescription& tableIndex
+    const auto& description, bool physicalBloomOnly
 ) {
-    if (tableIndex.HasBloomFilterDescription()) {
-        const auto& desc = tableIndex.GetBloomFilterDescription();
-        // The scheme object always stores a resolved FPP, but a default value is an implementation
-        // detail: suppress it so DescribeTable / SHOW CREATE only surface an explicitly chosen FPP
-        // (matching the synthesized "idx_bloom_<N>" path below).
-        if (desc.HasFalsePositiveProbability()
-            && desc.GetFalsePositiveProbability() != NTable::DefaultBloomFilterFpp) {
-            settings.set_false_positive_probability(desc.GetFalsePositiveProbability());
-        }
+    // Persist the effective FPP in snapshots even if the destination has a different default.
+    const double fpp = NTable::GetBloomFilterFpp(description);
+    if (fpp != NTable::DefaultBloomFilterFpp || physicalBloomOnly) {
+        settings.set_false_positive_probability(fpp);
     }
 }
 
@@ -2000,10 +1996,54 @@ void FillLocalBloomNgramFilterIndexSettings(Ydb::Table::LocalBloomNgramFilterInd
     }
 }
 
-template <typename TYdbProto>
-void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescription& in) {
+bool HasCompleteIndexImplTableDescriptions(const NKikimrSchemeOp::TIndexDescription& index, TString* error) {
+    switch (index.GetType()) {
+    case NKikimrSchemeOp::EIndexTypeLocalBloomFilter:
+    case NKikimrSchemeOp::EIndexTypeLocalBloomNgramFilter:
+    case NKikimrSchemeOp::EIndexTypeLocalMinMax:
+    case NKikimrSchemeOp::EIndexTypeLocalCountMinSketch:
+    case NKikimrSchemeOp::EIndexTypeInvalid:
+        return true;
+    default:
+        break;
+    }
 
+    const TVector<TString> keys(index.GetKeyColumnNames().begin(), index.GetKeyColumnNames().end());
+    const auto expected = NTableIndex::GetImplTables(index.GetType(), keys).size();
+    if (static_cast<size_t>(index.IndexImplTableDescriptionsSize()) >= expected) {
+        return true;
+    }
+    if (error) {
+        *error = TStringBuilder() << "Incomplete description of index '" << index.GetName()
+            << "': expected at least " << expected << " implementation table descriptions, got "
+            << index.IndexImplTableDescriptionsSize();
+    }
+    return false;
+}
+
+static TString BloomIndexName(ui32 prefixLength) {
+    return TStringBuilder() << "idx_bloom_" << prefixLength;
+}
+
+// Old snapshots mix named objects with physical filters. Recognize only the names
+// generated for this prefix, optionally followed by a positive collision counter.
+static bool IsGeneratedBloomIndexName(TStringBuf name, ui32 prefixLength) {
+    if (!name.SkipPrefix(BloomIndexName(prefixLength))) {
+        return false;
+    }
+    if (name.empty()) {
+        return true;
+    }
+    ui32 suffix;
+    return name.SkipPrefix("_") && TryFromString(name, suffix) && suffix > 0 && name == ToString(suffix);
+}
+
+template <typename TYdbProto>
+void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly) {
     for (const auto& tableIndex : in.GetTableIndexes()) {
+        if (physicalBloomOnly && tableIndex.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+            continue;
+        }
         auto index = out.add_indexes();
 
         index->set_name(tableIndex.GetName());
@@ -2018,26 +2058,28 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
             tableIndex.GetDataColumnNames().end()
         };
 
+        const auto fillSingleTableSettings = [&](auto* indexType) {
+            if (tableIndex.IndexImplTableDescriptionsSize() > 0) {
+                FillGlobalIndexSettings(*indexType->mutable_settings(), tableIndex.GetIndexImplTableDescriptions(0));
+            }
+        };
         switch (tableIndex.GetType()) {
-        case NKikimrSchemeOp::EIndexType::EIndexTypeGlobal:
-            FillGlobalIndexSettings(
-                *index->mutable_global_index()->mutable_settings(),
-                tableIndex.GetIndexImplTableDescriptions(0)
-            );
+        case NKikimrSchemeOp::EIndexTypeGlobal:
+            fillSingleTableSettings(index->mutable_global_index());
             break;
-        case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalAsync:
-            FillGlobalIndexSettings(
-                *index->mutable_global_async_index()->mutable_settings(),
-                tableIndex.GetIndexImplTableDescriptions(0)
-            );
+        case NKikimrSchemeOp::EIndexTypeGlobalAsync:
+            fillSingleTableSettings(index->mutable_global_async_index());
             break;
-        case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalUnique:
-            FillGlobalIndexSettings(
-                *index->mutable_global_unique_index()->mutable_settings(),
-                tableIndex.GetIndexImplTableDescriptions(0)
-            );
+        case NKikimrSchemeOp::EIndexTypeGlobalUnique:
+            fillSingleTableSettings(index->mutable_global_unique_index());
             break;
-        case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalVectorKmeansTree: {
+        case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree: {
+            *index->mutable_global_vector_kmeans_tree_index()->mutable_vector_settings() = tableIndex.GetVectorIndexKmeansTreeDescription().GetSettings();
+
+            // The entries are positional. A missing table can shift every following entry.
+            if (!HasCompleteIndexImplTableDescriptions(tableIndex)) {
+                break;
+            }
             FillGlobalIndexSettings(
                 *index->mutable_global_vector_kmeans_tree_index()->mutable_level_table_settings(),
                 tableIndex.GetIndexImplTableDescriptions(NTableIndex::NKMeans::LevelTablePosition)
@@ -2046,75 +2088,58 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
                 *index->mutable_global_vector_kmeans_tree_index()->mutable_posting_table_settings(),
                 tableIndex.GetIndexImplTableDescriptions(NTableIndex::NKMeans::PostingTablePosition)
             );
-            const bool prefixVectorIndex = tableIndex.GetKeyColumnNames().size() > 1;
-            if (prefixVectorIndex) {
+            if (tableIndex.KeyColumnNamesSize() > 1) {
                 FillGlobalIndexSettings(
                     *index->mutable_global_vector_kmeans_tree_index()->mutable_prefix_table_settings(),
                     tableIndex.GetIndexImplTableDescriptions(NTableIndex::NKMeans::PrefixTablePosition)
                 );
             }
-
-            *index->mutable_global_vector_kmeans_tree_index()->mutable_vector_settings() = tableIndex.GetVectorIndexKmeansTreeDescription().GetSettings();
-
             break;
         }
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
-            FillGlobalIndexSettings(
-                *index->mutable_global_fulltext_plain_index()->mutable_settings(),
-                tableIndex.GetIndexImplTableDescriptions(0)
-            );
-
-            *index->mutable_global_fulltext_plain_index()->mutable_fulltext_settings() = tableIndex.GetFulltextIndexDescription().GetSettings();
-
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact: {
+            auto* fulltext = index->mutable_global_fulltext_plain_index();
+            *fulltext->mutable_fulltext_settings() = tableIndex.GetFulltextIndexDescription().GetSettings();
+            fillSingleTableSettings(fulltext);
             break;
+        }
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
-            FillGlobalIndexSettings(
-                *index->mutable_global_fulltext_relevance_index()->mutable_dict_table_settings(),
-                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::DictTablePosition)
-            );
-            FillGlobalIndexSettings(
-                *index->mutable_global_fulltext_relevance_index()->mutable_docs_table_settings(),
-                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::DocsTablePosition)
-            );
-            FillGlobalIndexSettings(
-                *index->mutable_global_fulltext_relevance_index()->mutable_stats_table_settings(),
-                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::StatsTablePosition)
-            );
-            FillGlobalIndexSettings(
-                *index->mutable_global_fulltext_relevance_index()->mutable_posting_table_settings(),
-                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::PostingTablePosition)
-            );
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance: {
+            auto* fulltext = index->mutable_global_fulltext_relevance_index();
+            *fulltext->mutable_fulltext_settings() = tableIndex.GetFulltextIndexDescription().GetSettings();
+            if (!HasCompleteIndexImplTableDescriptions(tableIndex)) {
+                break;
+            }
 
-            *index->mutable_global_fulltext_relevance_index()->mutable_fulltext_settings() = tableIndex.GetFulltextIndexDescription().GetSettings();
-
+            const bool compact = tableIndex.GetType() == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance;
+            if (!compact) {
+                FillGlobalIndexSettings(
+                    *fulltext->mutable_dict_table_settings(),
+                    tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::DictTablePosition)
+                );
+            }
+            // Compact relevance has no dictionary, so the remaining tables start one slot earlier.
+            const int offset = compact ? 1 : 0;
+            FillGlobalIndexSettings(
+                *fulltext->mutable_docs_table_settings(),
+                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::DocsTablePosition - offset)
+            );
+            FillGlobalIndexSettings(
+                *fulltext->mutable_stats_table_settings(),
+                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::StatsTablePosition - offset)
+            );
+            FillGlobalIndexSettings(
+                *fulltext->mutable_posting_table_settings(),
+                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::PostingTablePosition - offset)
+            );
             break;
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance:
-            FillGlobalIndexSettings(
-                *index->mutable_global_fulltext_relevance_index()->mutable_docs_table_settings(),
-                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::DocsTablePosition - 1)
-            );
-            FillGlobalIndexSettings(
-                *index->mutable_global_fulltext_relevance_index()->mutable_stats_table_settings(),
-                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::StatsTablePosition - 1)
-            );
-            FillGlobalIndexSettings(
-                *index->mutable_global_fulltext_relevance_index()->mutable_posting_table_settings(),
-                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::PostingTablePosition - 1)
-            );
-
-            *index->mutable_global_fulltext_relevance_index()->mutable_fulltext_settings() = tableIndex.GetFulltextIndexDescription().GetSettings();
-
-            break;
-        case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalJson:
-        case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalJsonCompact:
-            FillGlobalIndexSettings(
-                *index->mutable_global_json_index()->mutable_settings(),
-                tableIndex.GetIndexImplTableDescriptions(0)
-            );
+        }
+        case NKikimrSchemeOp::EIndexTypeGlobalJson:
+        case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
+            fillSingleTableSettings(index->mutable_global_json_index());
             break;
         case NKikimrSchemeOp::EIndexTypeLocalBloomFilter:
-            FillLocalBloomFilterIndexSettings(*index->mutable_local_bloom_filter_index(), tableIndex);
+            FillLocalBloomFilterIndexSettings(*index->mutable_local_bloom_filter_index(), tableIndex.GetBloomFilterDescription(), physicalBloomOnly);
             break;
         case NKikimrSchemeOp::EIndexTypeLocalBloomNgramFilter:
             FillLocalBloomNgramFilterIndexSettings(*index->mutable_local_bloom_ngram_filter_index(), tableIndex);
@@ -2141,43 +2166,42 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
         }
     }
 
-    // Synthesize LocalBloomFilter index entries for DataShard tables.
-    // ByKeyFilterPrefixes stores prefix lengths (not index names), so names are generated
-    // as "idx_bloom_<prefixLen>". When the bloom filter is already registered as a named
-    // TTableIndex scheme object (EnableLocalIndexAsSchemeObject), it was rendered above from
-    // GetTableIndexes(); skip those prefix lengths here to avoid double-listing.
-    if (in.HasPartitionConfig() && in.GetPartitionConfig().ByKeyFilterPrefixesSize() > 0) {
+    // Reserve real index and sequence names before naming the physical filters.
+    if (in.GetPartitionConfig().ByKeyFilterPrefixesSize()) {
         const auto& pkCols = in.GetKeyColumnNames();
-        // Dedup by prefix length (column count), not column identity. This is exact only because a
-        // bloom filter's columns must be a left prefix of the PK, so a given length maps to exactly
-        // one valid column set. If that invariant is ever relaxed (arbitrary column subsets), this
-        // would need to key on the column set itself.
-        THashSet<ui32> prefixesWithSchemeObject;
-        for (const auto& tableIndex : in.GetTableIndexes()) {
-            if (tableIndex.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
-                prefixesWithSchemeObject.insert(tableIndex.GetKeyColumnNames().size());
+        THashSet<ui32> listedPrefixes;
+        THashSet<TString> usedNames;
+        for (const auto& index : out.indexes()) {
+            usedNames.insert(index.name());
+            if (index.has_local_bloom_filter_index()) {
+                listedPrefixes.insert(index.index_columns_size());
             }
         }
+        for (const auto& sequence : in.GetSequences()) {
+            usedNames.insert(sequence.GetName());
+        }
+
         for (auto&& filterPrefix : in.GetPartitionConfig().GetByKeyFilterPrefixes()) {
             const ui32 prefixLen = filterPrefix.GetPrefixLength();
-            if (prefixLen == 0 || static_cast<int>(prefixLen) > pkCols.size()) {
+            if (prefixLen == 0 || prefixLen > static_cast<ui32>(pkCols.size())) {
                 continue;
             }
-            if (prefixesWithSchemeObject.contains(prefixLen)) {
+            if (!listedPrefixes.insert(prefixLen).second) {
                 continue;
             }
 
+            const TString baseName = BloomIndexName(prefixLen);
+            TString name = baseName;
+            for (ui32 suffix = 1; !usedNames.insert(name).second; ++suffix) {
+                name = TStringBuilder() << baseName << '_' << suffix;
+            }
             auto index = out.add_indexes();
-            index->set_name(TStringBuilder() << "idx_bloom_" << prefixLen);
+            index->set_name(name);
             for (ui32 i = 0; i < prefixLen; ++i) {
                 index->add_index_columns(pkCols[i]);
             }
 
-            auto* bloom = index->mutable_local_bloom_filter_index();
-            if (filterPrefix.HasFalsePositiveProbability() &&
-                filterPrefix.GetFalsePositiveProbability() != NTable::DefaultBloomFilterFpp) {
-                bloom->set_false_positive_probability(filterPrefix.GetFalsePositiveProbability());
-            }
+            FillLocalBloomFilterIndexSettings(*index->mutable_local_bloom_filter_index(), filterPrefix, physicalBloomOnly);
 
             if constexpr (std::is_same<TYdbProto, Ydb::Table::DescribeTableResult>::value) {
                 index->set_status(Ydb::Table::TableIndexDescription::STATUS_READY);
@@ -2187,13 +2211,13 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
 }
 
 void FillIndexDescription(Ydb::Table::DescribeTableResult& out,
-        const NKikimrSchemeOp::TTableDescription& in) {
-    FillIndexDescriptionImpl(out, in);
+        const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly) {
+    FillIndexDescriptionImpl(out, in, physicalBloomOnly);
 }
 
 void FillIndexDescription(Ydb::Table::CreateTableRequest& out,
-        const NKikimrSchemeOp::TTableDescription& in) {
-    FillIndexDescriptionImpl(out, in);
+        const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly) {
+    FillIndexDescriptionImpl(out, in, physicalBloomOnly);
 }
 
 template <typename TYdbProto>
@@ -2288,7 +2312,8 @@ bool IsSingleIntegerPrimaryKey(const Ydb::Table::CreateTableRequest& in) {
 } // anonymous
 
 bool FillIndexDescription(NKikimrSchemeOp::TIndexedTableCreationConfig& out,
-    const Ydb::Table::CreateTableRequest& in, bool enableCompactFulltext, Ydb::StatusIds::StatusCode& status, TString& error) {
+    const Ydb::Table::CreateTableRequest& in, bool enableCompactFulltext, Ydb::StatusIds::StatusCode& status, TString& error,
+    bool physicalBloomOnly) {
 
     auto returnError = [&status, &error](Ydb::StatusIds::StatusCode code, const TString& msg) -> bool {
         status = code;
@@ -2303,6 +2328,9 @@ bool FillIndexDescription(NKikimrSchemeOp::TIndexedTableCreationConfig& out,
     const bool rowIdMode = !IsSingleIntegerPrimaryKey(in);
 
     for (const auto& index : in.indexes()) {
+        if (physicalBloomOnly && index.has_local_bloom_filter_index()) {
+            continue;
+        }
         auto indexDesc = out.MutableIndexDescription()->Add();
 
         if (index.name().empty()) {
@@ -3059,6 +3087,47 @@ bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
     }
 
     return true;
+}
+
+void RestoreRowTableBloomFilterSettings(NKikimrSchemeOp::TTableDescription& out,
+        const Ydb::Table::CreateTableRequest& in)
+{
+    TMap<ui32, std::optional<double>> prefixes;
+    for (const auto& index : in.indexes()) {
+        if (!index.has_local_bloom_filter_index()) {
+            continue;
+        }
+        // Old Describe hid a physical prefix whenever a named Bloom index had the same
+        // column count. Multiple entries of one length must therefore be named objects.
+        const ui32 prefixLength = index.index_columns_size();
+        const auto [it, inserted] = prefixes.try_emplace(prefixLength);
+        if (!inserted) {
+            it->second.reset();
+            continue;
+        }
+        if (!index.data_columns().empty() || !NTable::IsBloomFilterKeyPrefix(index.index_columns(), in.primary_key())
+                || !IsGeneratedBloomIndexName(index.name(), prefixLength)) {
+            continue;
+        }
+        const auto& bloom = index.local_bloom_filter_index();
+        const double fpp = bloom.has_false_positive_probability() ? bloom.false_positive_probability() : NTable::DefaultBloomFilterFpp;
+        if (NTable::IsValidBloomFilterFpp(fpp)) {
+            it->second = fpp;
+        }
+    }
+    std::erase_if(prefixes, [](const auto& item) { return !item.second; });
+
+    if (prefixes.empty()) {
+        return;
+    }
+
+    auto& config = *out.MutablePartitionConfig();
+    config.ClearByKeyFilterPrefixes();
+    for (const auto& [length, fpp] : prefixes) {
+        auto* prefix = config.AddByKeyFilterPrefixes();
+        prefix->SetPrefixLength(length);
+        prefix->SetFalsePositiveProbability(*fpp);
+    }
 }
 
 bool FillColumnTableDescription(NKikimrSchemeOp::TModifyScheme& out,

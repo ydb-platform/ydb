@@ -219,7 +219,7 @@ THolder<IComputationGraph> ConstructJoinGraphStream(EJoinKind joinKind, ETestedJ
             if (rename.Side == EJoinSide::kLeft) {
                 auto* resType = descr.LeftSource.ColumnTypes[rename.Index];
                 arr.push_back([&] {
-                    if (ForceLeftOptional(joinKind) && !resType->IsOptional()) {
+                    if (ForceLeftOptional(joinKind) && !resType->IsOptional() && !resType->IsNull()) {
                         return pb.NewOptionalType(resType);
                     } else {
                         return resType;
@@ -228,7 +228,7 @@ THolder<IComputationGraph> ConstructJoinGraphStream(EJoinKind joinKind, ETestedJ
             } else {
                 auto* resType = descr.RightSource.ColumnTypes[rename.Index];
                 arr.push_back([&] {
-                    if (ForceRightOptional(joinKind) && !resType->IsOptional()) {
+                    if (ForceRightOptional(joinKind) && !resType->IsOptional() && !resType->IsNull()) {
                         return pb.NewOptionalType(resType);
                     } else {
                         return resType;
@@ -386,7 +386,7 @@ THolder<IComputationGraph> ConstructJoinGraphStream(EJoinKind joinKind, ETestedJ
             return pb.FromFlow(dqPb.DqScalarHashJoin(
                 ToWideFlow(pb, args.Left), ToWideFlow(pb, args.Right), joinKind, descr.LeftSource.KeyColumnIndexes,
                 descr.RightSource.KeyColumnIndexes, renames.Left, renames.Right, pb.NewFlowType(multiResultType),
-                descr.LeftFilter, descr.RightFilter, descr.CommonFilter));
+                descr.LeftFilter, descr.RightFilter, descr.CommonFilter, joinSettings.Any));
         }
         default:
             Y_ABORT("unreachable");

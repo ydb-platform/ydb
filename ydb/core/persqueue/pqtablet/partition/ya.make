@@ -24,6 +24,7 @@ SRCS(
     sourceid.cpp
     subscriber.cpp
     user_info.cpp
+    working_time_counter.cpp
 )
 
 
@@ -44,6 +45,7 @@ PEERDIR(
     ydb/core/persqueue/pqtablet/partition/mlp
     ydb/core/persqueue/pqtablet/quota
     ydb/core/persqueue/public
+    ydb/core/persqueue/public/metrics
     ydb/core/persqueue/public/counters
     ydb/core/persqueue/public/write_meta
     ydb/core/persqueue/public/write_sessions_quoter

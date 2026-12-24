@@ -89,6 +89,7 @@ public:
     TS3ConfSettingOptional<ui64> FileQueuePrefetchSize;
     TS3ConfSettingDefault<bool, false> AsyncDecoding;                 // Parse and decode input data at separate mailbox/thread of TaskRunner
     TS3ConfSettingDefault<bool, false> UsePredicatePushdown;
+    TS3ConfSettingDefault<bool, false> UseUuidPredicatePushdown;
     TS3ConfSettingDefault<bool, false> AsyncDecompressing;            // Decompression and parsing input data in different mailbox/thread
     TS3ConfSettingOptional<TDuration> OutputKeyFlushTimeout;
 };

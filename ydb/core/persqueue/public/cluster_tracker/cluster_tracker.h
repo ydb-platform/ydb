@@ -28,6 +28,7 @@ struct TClustersList : public TAtomicRefCount<TClustersList>, TNonCopyable {
         TString Datacenter; // is equal to cluster name at the moment
         TString Balancer;
         bool IsEnabled = false;
+        bool IsAvailable = true;
         bool IsLocal = false;
         bool IsFnx = false;
         ui64 Weight = 1000;
@@ -54,6 +55,9 @@ struct TClustersList : public TAtomicRefCount<TClustersList>, TNonCopyable {
         // Cluster name -> KB/s from the account rolling write quota (Account.writeWeights).
         // Empty when the Account table has no writeWeights column.
         absl::flat_hash_map<TString, ui64> WriteWeights;
+        // Cluster name -> explicit client write override: true allows, false denies.
+        // An absent entry leaves the cluster's global setting in effect.
+        absl::flat_hash_map<TString, bool> ClusterClientWriteOverrides;
         // From PQ/Config/V2/Account.version. Independent of every other account.
         i64 Version = 0;
 

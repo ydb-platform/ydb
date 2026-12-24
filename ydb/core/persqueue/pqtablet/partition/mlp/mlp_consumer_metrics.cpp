@@ -1,24 +1,13 @@
 #include "mlp_consumer.h"
 #include "mlp_storage.h"
 
-#include <ydb/core/base/appdata.h>
 #include <ydb/core/persqueue/common/percentiles.h>
+#include <ydb/core/persqueue/public/metrics/metrics.h>
 #include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
-#include <ydb/library/persqueue/topic_parser/topic_parser.h>
 
 
 namespace NKikimr::NPQ::NMLP {
-
-static ui64 SaturatedDiff(ui64 a, ui64 b) {
-    return a >= b ? a - b : 0;
-}
-
-static ui64 GetMessageCountInQueue(const TMetrics& metrics, const TStorage& storage, ui64 partitionEndOffset) {
-    ui64 uncommited = SaturatedDiff(metrics.InflightMessageCount, metrics.CommittedMessageCount);
-    ui64 unreaded = SaturatedDiff(partitionEndOffset, storage.GetLastOffset());
-    return uncommited + unreaded;
-}
 
 void TConsumerActor::UpdateMetrics() {
     auto& metrics = Storage->GetMetrics();
@@ -36,7 +25,7 @@ void TConsumerActor::UpdateMetrics() {
     values->Set(EMLPConsumerLabeledCounters::METRIC_INFLIGHT_SCHEDULED_TO_DLQ_COUNT, metrics.DLQMessageCount);
     values->Set(EMLPConsumerLabeledCounters::METRIC_COMMITTED_COUNT, metrics.TotalCommittedMessageCount);
     values->Set(EMLPConsumerLabeledCounters::METRIC_PURGED_COUNT, metrics.TotalPurgedMessageCount);
-    values->Set(EMLPConsumerLabeledCounters::METRIC_MESSAGE_COUNT, GetMessageCountInQueue(metrics, *Storage, PartitionEndOffset));
+    values->Set(EMLPConsumerLabeledCounters::METRIC_MESSAGE_COUNT, GetMessageCountInQueue(*Storage, PartitionEndOffset));
 
     for (size_t i = 0; i < metrics.MessageLocks.GetRangeCount(); ++i) {
         counters.AddMessageLocksValues(metrics.MessageLocks.GetRangeValue(i));
@@ -67,7 +56,7 @@ void TConsumerActor::UpdateMetrics() {
 TDetailedMetrics::TDetailedMetrics(const NKikimrPQ::TPQTabletConfig::TConsumer& consumerConfig, ::NMonitoring::TDynamicCounterPtr& root) {
     auto consumerGroup = root->GetSubgroup(
         "consumer",
-        NPersQueue::ConvertOldConsumerName(consumerConfig.GetName(), AppData()->PQConfig));
+        MetricsConsumerName(consumerConfig));
 
     InflightCommittedCount = consumerGroup->GetExpiringNamedCounter("name", "topic.partition.inflight.committed_messages", false);
     InflightLockedCount = consumerGroup->GetExpiringNamedCounter("name", "topic.partition.inflight.locked_messages", false);

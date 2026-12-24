@@ -455,6 +455,7 @@ message TFeatureFlags {
     optional bool ReportPhantomsOnlyVDisksAsReady = 380 [default = false];
     optional bool EnableSourceTopicMutateRestricted = 376 [default = false];
     optional bool EnableDstTopicReplicationDisabled = 377 [default = false];
+    optional bool EnableMLPConsumerInFlightMutateDisabled = 378 [default = false];
     optional bool EnableAsyncReplicationTableOwnership = 389 [default = false, (RequireRestart) = true];
     optional bool EnableCsDefaultValues = 390 [default = false];
     optional bool EnableTopicWriteSessionsInitQuoting = 391 [default = false];
@@ -472,6 +473,10 @@ message TFeatureFlags {
     optional bool EnableCdcKeyRangePartitioning = 407 [default = false];
     optional bool EnableDiscoveryLongPolling = 408 [default = false];
     optional bool EnableVectorIndexTtl = 410 [default = false];
+    // ChooseProxy and ListEndpoints prefix hostnames with "tmp-" for authorities in
+    // PQConfig.TemporaryBalancers, no prefix for GoodBalancers, and "bad-" otherwise.
+    // TemporaryBalancers takes precedence. All node IDs remain available.
+    optional bool EnableBalancerNodeSplit = 411 [default = false];
     // Enable before CDC enrollment, once all eligible destination SchemeShard and DataShard
     // hosts have been upgraded and rollback to a version without CDC handoff is ruled out.
     // A DataShard restarted on an older binary after PREPARED can detach the table
@@ -485,9 +490,17 @@ message TFeatureFlags {
     // exist before the node starts, otherwise the node fails. Only the session directory is created inside it.
     // When disabled, a missing root is created.
     optional bool EnableStrictSpillingRoot = 429 [default = false, (RequireRestart) = true];
+    // Check cluster/account write policy through cluster tracker during federated write-session init.
+    optional bool EnablePQWriteSessionClusterTrackerCheck = 421 [default = false];
+    // Skip topics with restricted write mode when starting a read session with eligible topics.
+    optional bool EnableSkipReadTopicsWithRestrictedWriteMode = 437 [default = false];
     // Enables configuring column-table TTL on DyNumber, Date32, Datetime64 and Timestamp64.
     // Existing TTL settings continue to execute when the flag is disabled.
     optional bool EnableColumnShardExtendedTtlTypes = 366 [default = false];
+    optional bool EnablePartitionMappingTableMigrationPhase1 = 432 [default = false];
+    optional bool EnablePartitionMappingTableMigrationPhase2 = 436 [default = false];
     // PersQueue cluster discovery returns only the local cluster.
     optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
+    optional bool EnableGlobalReplicationAsyncIndexCommit = 439 [default = false, (RequireRestart) = true];
+    optional bool EnableFederationDiscoveryReturnEmptySelfLocation = 446 [default = false];
 }

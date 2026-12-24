@@ -30,4 +30,11 @@ public:
         WriteData.MutableWriteMeta().OnStage(NEvWrite::EWriteStage::BuildBatch);
     }
 };
+
+// MaxRowSizeBytes of the column shard config
+ui64 GetMaxRowSizeBytes();
+
+// Fails if the values of a row take more than limit bytes: the width of a fixed size type, the length of a string. No limit if 0.
+TConclusionStatus CheckRowsSize(const std::shared_ptr<arrow::RecordBatch>& batch, const ui64 limit);
+
 }   // namespace NKikimr::NOlap

@@ -196,8 +196,13 @@ namespace NLongTxService {
                 Orbit = std::move(orbit);
             }
 
+            void SetOptionalArg(TString sessionId) {
+                SessionId = std::move(sessionId);
+            }
+
             TString DatabaseName;
             TVector<NKikimr::TTableId> TableIds;
+            TString SessionId;
             NLWTrace::TOrbit Orbit;
         };
 

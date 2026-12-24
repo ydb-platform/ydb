@@ -111,6 +111,7 @@ bool TReadInitAndAuthActor::ProcessTopicSchemeCacheResponse(
     topicsIter->second.DbId = pqDescr.GetPQTabletConfig().GetYdbDatabaseId();
     topicsIter->second.FolderId = pqDescr.GetPQTabletConfig().GetYcFolderId();
     topicsIter->second.MeteringMode = pqDescr.GetPQTabletConfig().GetMeteringMode();
+    topicsIter->second.WriteMode = pqDescr.GetPQTabletConfig().GetWriteMode();
     topicsIter->second.DbPath = pqDescr.GetPQTabletConfig().GetYdbDatabasePath();
     topicsIter->second.IsServerless = entry.DomainInfo->IsServerless();
     topicsIter->second.SetPartitionGraph(entry.PQGroupInfo->PartitionGraph);
@@ -151,7 +152,12 @@ void TReadInitAndAuthActor::HandleTopicsDescribeResponse(TEvDescribeTopicsRespon
         AFL_ENSURE(it != Topics.end());
 
         if (entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindCdcStream) {
-            AFL_ENSURE(entry.ListNodeEntry->Children.size() == 1);
+            if (!entry.ListNodeEntry || entry.ListNodeEntry->Children.size() != 1) {
+                return CloseSession(
+                    TStringBuilder() << "CDC stream '" << JoinPath(entry.Path)
+                        << "' describe error, reason: could not retrieve child topic description",
+                    PersQueue::ErrorCode::ERROR, ctx);
+            }
             const auto& topic = entry.ListNodeEntry->Children.at(0);
 
             // primary path used to re-describe
@@ -299,7 +305,8 @@ void TReadInitAndAuthActor::FinishInitialization(const TActorContext& ctx) {
             holder.Partitions,
             holder.GetPartitionGraph(),
             holder.IsAsyncReplication,
-            holder.IsReplicationConsumer
+            holder.IsReplicationConsumer,
+            holder.WriteMode
         }));
     }
     ctx.Send(ParentId, new TEvPQProxy::TEvAuthResultOk(std::move(res)));

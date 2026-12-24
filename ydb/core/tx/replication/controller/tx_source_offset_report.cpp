@@ -16,6 +16,9 @@ bool TController::TracksSourceOffsets(const TWorkerId& id) const {
 }
 
 void TController::SetReplicationError(TReplication& replication, const TReplication::ITarget& target) const {
+    if (DoneWaits.contains(replication.GetId())) {
+        return;
+    }
     if (replication.GetState() == TReplication::EState::Error
         && ReplicationsWithSourceOffsetMismatch.contains(replication.GetId()))
     {

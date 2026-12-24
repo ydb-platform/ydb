@@ -1,5 +1,6 @@
 #include "schemeshard__operation_create_cdc_stream.h"
 
+#include "common/validation.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard_cdc_stream_common.h"
@@ -7,6 +8,8 @@
 
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+
+#include <util/generic/algorithm.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -978,7 +981,49 @@ ISubOperation::TPtr RejectOnTablePathChecks(const TOperationContext& context, co
     return nullptr;
 }
 
+bool FillSavedTopicBoundaries(const TTableInfo& table, const NKikimrSchemeOp::TCreateCdcStream& op,
+    TVector<TString>& boundaries, TString& errStr)
+{
+    TVector<NScheme::TTypeInfo> keyTypes;
+    for (const auto id : table.KeyColumnIds) {
+        keyTypes.push_back(table.Columns.at(id).PType);
+    }
+
+    TVector<TCell> previous(keyTypes.size());
+    TVector<TCell> key;
+    for (const auto& bound : op.GetTopicPartitionBoundaries()) {
+        if (!TSerializedCellVec::TryParseCells(bound, key)) {
+            errStr = TStringBuilder() << "Cannot decode CDC topic partition boundary at position " << boundaries.size();
+            return false;
+        }
+
+        // The table key may have gained columns since the static topic was created.
+        if (key.size() < keyTypes.size()) {
+            key.resize(keyTypes.size());
+        }
+
+        if (!NValidation::IsValidTableKey(key, keyTypes)) {
+            errStr = TStringBuilder() << "Invalid CDC topic partition boundary at position " << boundaries.size();
+            return false;
+        }
+
+        if (CompareTypedCellVectors(previous.data(), key.data(), keyTypes.data(), keyTypes.size()) >= 0) {
+            errStr = TStringBuilder() << "CDC topic partition boundaries must increase at position " << boundaries.size();
+            return false;
+        }
+
+        previous.swap(key);
+        boundaries.push_back(bound);
+    }
+
+    return true;
+}
+
 bool FillBoundaries(const TTableInfo& table, const NKikimrSchemeOp::TCreateCdcStream& op, TVector<TString>& boundaries, TString& errStr) {
+    if (op.TopicPartitionBoundariesSize()) {
+        return FillSavedTopicBoundaries(table, op, boundaries, errStr);
+    }
+
     if (op.HasTopicPartitions()) {
         const auto& keyColumns = table.KeyColumnIds;
         const auto& columns = table.Columns;
@@ -1125,6 +1170,26 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
 
     if (op.HasTopicPartitions() && op.GetTopicPartitions() <= 0) {
         return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter, "Topic partitions count must be greater than 0")};
+    }
+
+    if (op.TopicPartitionBoundariesSize()) {
+        const bool isAsyncReplication = AnyOf(streamDesc.GetUserAttributes(), [](const auto& attribute) {
+            return attribute.GetKey() == ATTR_ASYNC_REPLICATION;
+        });
+        if (!tx.GetInternal() || isAsyncReplication) {
+            return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter,
+                "Explicit CDC topic boundaries require an internal request without async replication")};
+        }
+
+        if (op.GetTopicAutoPartitioning() || streamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatProto) {
+            return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter,
+                "Explicit CDC topic boundaries require a static JSON topic")};
+        }
+
+        if (op.GetTopicPartitions() != op.TopicPartitionBoundariesSize() + 1) {
+            return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter,
+                "CDC topic partition count must exceed the number of boundaries by one")};
+        }
     }
 
     TVector<ISubOperation::TPtr> result;

@@ -5,6 +5,7 @@
 #include <ydb/core/persqueue/pqtablet/partition/mirrorer/mirrorer_factory.h>
 #include <ydb/core/kqp/common/events/script_executions.h>
 #include <ydb/core/protos/counters_pq.pb.h>
+#include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/services/scheme_secret/service.h>
@@ -755,6 +756,31 @@ Y_UNIT_TEST(DecodesProducerIdAndKafkaBatch) {
     UNIT_ASSERT_VALUES_EQUAL(nextOffset, 1u);
 }
 
+Y_UNIT_TEST(MirrorsYdbRecordHeadersUnchanged) {
+    auto batch = NKafka::ReadKafkaRecordBatch(MakeKafkaBatchPayload(2, 42, std::nullopt, 1));
+    const std::vector<ui64> seqNos = {4294967297ull, 4294967305ull};
+    for (size_t i = 0; i < batch.Records.size(); ++i) {
+        auto& record = batch.Records[i];
+        record.AddHeader(TString{NKafka::YDB_SEQ_NO_HEADER}, ToString(seqNos[i]));
+        record.Length = record.Size(2)
+            - NKafka::NPrivate::SizeOfVarint<NKafka::TKafkaRecord::LengthMeta::Type>(record.Length);
+    }
+    const auto payload = NKafka::WriteKafkaRecordBatch(batch);
+    auto message = MakeCompressed(MakePartition(), 0, payload, ECodec::KAFKA_BATCH);
+    NKikimrClient::TPersQueuePartitionRequest request;
+    bool incorrect = false;
+    ui64 nextOffset = 0;
+    UNIT_ASSERT(AppendToWriteRequest(request, message, incorrect, nextOffset));
+    UNIT_ASSERT_VALUES_EQUAL(nextOffset, seqNos.size());
+    UNIT_ASSERT_VALUES_EQUAL(request.GetCmdWriteOffset(), 0u);
+    UNIT_ASSERT(request.GetCmdWrite(0).GetDisableDeduplication());
+    UNIT_ASSERT_VALUES_EQUAL(request.GetCmdWrite(0).GetSeqNo(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(request.GetCmdWrite(0).GetMaxSeqNo(), 2u);
+    NKikimrPQClient::TDataChunk chunk;
+    UNIT_ASSERT(chunk.ParseFromString(request.GetCmdWrite(0).GetData()));
+    UNIT_ASSERT_VALUES_EQUAL(chunk.GetData(), payload);
+}
+
 } // Y_UNIT_TEST_SUITE(TAppendToWriteRequest)
 
 Y_UNIT_TEST_SUITE(TMirrorerActor) {
@@ -769,6 +795,7 @@ Y_UNIT_TEST(WritesAndAcksAlreadyWritten) {
     env.Factory.Session(0).PushEvent(MakeDataEvent(env.Factory.Session(0).Partition, 0));
     env.Dispatch();
     UNIT_ASSERT_VALUES_EQUAL(env.CountRequests(1), 1u);
+    UNIT_ASSERT(env.FindRequest(1)->FromMirrorer);
 
     env.AckWrite(0, /*alreadyWritten=*/ true);
     UNIT_ASSERT(env.ErrorCount > 0);
@@ -793,6 +820,11 @@ Y_UNIT_TEST(RetriesFailedWriteAndUnexpectedResponses) {
     ), 0, true);
     env.Advance(TDuration::MilliSeconds(5));
     UNIT_ASSERT(env.CountRequests(1) >= 2);
+    for (const auto& request : env.CapturedRequests) {
+        if (request->Record.GetPartitionRequest().CmdWriteSize()) {
+            UNIT_ASSERT(request->FromMirrorer);
+        }
+    }
 
     auto unexpected = MakeHolder<TEvPersQueue::TEvResponse>();
     unexpected->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);

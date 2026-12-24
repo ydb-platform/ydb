@@ -1241,6 +1241,23 @@ Y_UNIT_TEST(TestBasicWriteReadOverrun) {
     });
 }
 
+Y_UNIT_TEST(TestBasicWriteReadOverrunLimitBeyondRequest) {
+    TTestContext tc;
+    RunTestWithReboots(tc.TabletIds, [&]() {
+        return tc.InitialEventsFilter.Prepare();
+    }, [&](const TString &dispatchName, std::function<void(TTestActorRuntime&)> setup, bool &activeZone) {
+        TFinalizer finalizer(tc);
+        tc.Prepare(dispatchName, setup, activeZone);
+        ExecuteWrite(tc, {{"key", "value"}, {"empty", ""}}, 0, 2, NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
+        // the limit covers the read result metadata and the requested data, but not the error message reservation
+        constexpr ui64 limitBytes = 64;
+        ExecuteRead<NKikimrKeyValue::Statuses::RSTATUS_OVERRUN>(tc, "key", "value", 0, 0, 0, limitBytes);
+        ExecuteRead<NKikimrKeyValue::Statuses::RSTATUS_OVERRUN>(tc, "key", "va", 0, 2, 0, limitBytes);
+        ExecuteRead<NKikimrKeyValue::Statuses::RSTATUS_OVERRUN>(tc, "empty", "", 0, 0, 0, limitBytes);
+        ExecuteRead(tc, "key", "value", 0, 0, 0);
+    });
+}
+
 Y_UNIT_TEST(TestWriteReadDeleteWithRestartsThenResponseOk) {
     TTestContext tc;
     RunTestWithReboots(tc.TabletIds, [&]() {

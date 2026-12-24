@@ -1418,7 +1418,9 @@ void BeginCmdRead(const TPQCmdReadSettings& settings, TTestContext& tc)
     read->SetCount(settings.Count);
     read->SetBytes(settings.Size);
     read->SetReadToBlobEnd(settings.ReadToBlobEnd);
-    read->SetCanReadBatches(settings.CanReadBatches);
+    for (const auto codec : settings.SupportedBatchCodecs) {
+        read->AddSupportedBatchCodecs(codec);
+    }
     if (settings.MaxTimeLagMs > 0) {
         read->SetMaxTimeLagMs(settings.MaxTimeLagMs);
     }

@@ -419,6 +419,7 @@ void TLongTxServiceActor::Handle(TEvLongTxService::TEvAcquireReadSnapshot::TPtr&
         req.Sender = ev->Sender;
         req.Cookie = ev->Cookie;
         req.TableIds = std::move(msg->TableIds);
+        req.SessionId = std::move(msg->SessionId);
         req.Orbit = std::move(msg->Orbit);
     }
 
@@ -474,7 +475,7 @@ void TLongTxServiceActor::Handle(TEvPrivate::TEvAcquireSnapshotFinished::TPtr& e
         for (auto& userReq : req->UserRequests) {
             auto snapshotHandle = [&]() {
                 if (AppData()->FeatureFlags.GetEnableSnapshotsLocking()) {
-                    TLocalSnapshotInfo snapshotInfo(msg->Snapshot, userReq.Sender, std::move(userReq.TableIds));
+                    TLocalSnapshotInfo snapshotInfo(msg->Snapshot, userReq.Sender, std::move(userReq.TableIds), std::move(userReq.SessionId));
                     NKqp::TSnapshotHandle snapshotHandle(snapshotInfo.AliveFlag);
                     LocalSnapshotsStorage->Insert(std::move(snapshotInfo));
 

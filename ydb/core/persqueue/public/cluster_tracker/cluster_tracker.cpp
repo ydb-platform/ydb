@@ -419,6 +419,10 @@ private:
             if (parser.ColumnIndex("fnx") >= 0) {
                 cluster.IsFnx = parser.ColumnParser("fnx").GetOptionalBool().value_or(false);
             }
+            // Absent on not-yet-migrated schema; NULL -> available (LOGBROKER-10701)
+            if (parser.ColumnIndex("available") >= 0) {
+                cluster.IsAvailable = parser.ColumnParser("available").GetOptionalBool().value_or(true);
+            }
 
             ++i;
         } while (parser.TryNextRow());
@@ -485,8 +489,10 @@ private:
             account.Write = parseNames(parser.ColumnParser("writeClusters").GetOptionalUtf8().value_or(""));
             account.Version = parser.ColumnParser("version").GetOptionalInt64().value_or(0);
             if (hasWriteWeights) {
-                account.WriteWeights = ParseClusterWeightsCsv(
+                auto [writeWeights, clusterClientWriteOverrides] = ParseClusterWeightsCsv(
                     parser.ColumnParser("writeWeights").GetOptionalUtf8().value_or(""));
+                account.WriteWeights = std::move(writeWeights);
+                account.ClusterClientWriteOverrides = std::move(clusterClientWriteOverrides);
             }
         }
 

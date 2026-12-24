@@ -1991,6 +1991,75 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         f.CheckDropped();
     }
 
+    Y_UNIT_TEST(AlterDuringRetryableScriptFinalization) {
+        TContinuationTest f(/* initializeMetadata */ false);
+        f.Exec(f.CreateQuery());
+
+        TActorId session;
+        const auto proxy = f.Runtime.GetLocalServiceId(MakeKqpProxyID(f.Runtime.GetNodeId()));
+        auto sessionObserver = f.Runtime.AddObserver<TEvKqp::TEvQueryRequest>([&](const auto& ev) {
+            const auto context = ev->Get()->GetUserRequestContext();
+            if (ev->Sender == proxy && context && context->StreamingQueryPath == TContinuationTest::QueryPath) {
+                session = ev->GetRecipientRewrite();
+            }
+        });
+        f.Exec("ALTER STREAMING QUERY ContinuedQuery SET (RUN = TRUE)");
+        sessionObserver.Remove();
+        UNIT_ASSERT(session);
+
+        const auto initial = f.CheckRow();
+        UNIT_ASSERT_C(initial.GetStatus() == NKikimrKqp::TStreamingQueryState::STATUS_RUNNING, initial.DebugString());
+        const auto executionId = initial.GetCurrentExecutionId();
+        UNIT_ASSERT(executionId);
+
+        TBlockEvents<TEvScriptFinalizeRequest> finalization(f.Runtime, [&](const auto& ev) {
+            return ev->Get()->Description.ExecutionId == executionId;
+        });
+        f.Runtime.Send(new IEventHandle(session, f.Runtime.AllocateEdgeActor(),
+            new TEvKqp::TEvAbortExecution(NYql::NDqProto::StatusIds::OVERLOADED, "Injected memory limit error")));
+        f.WaitFor("retryable script finalization requested", [&] {
+            return !finalization.empty();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(finalization.front()->Get()->Description.OperationStatus, Ydb::StatusIds::OVERLOADED);
+        UNIT_ASSERT(!finalization.front()->Get()->Description.CancelledByUser);
+        const auto runScriptActor = finalization.front()->Sender;
+
+        TBlockEvents<TEvKqp::TEvCancelScriptExecutionRequest> cancellation(f.Runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == runScriptActor;
+        });
+        auto alter = f.Start(TStringBuilder() << "ALTER STREAMING QUERY ContinuedQuery SET (FORCE = TRUE) AS DO BEGIN "
+                                                 "INSERT INTO Source.`"
+                                              << f.OutputTopic << "` SELECT value || '!' FROM Source.`" << f.InputTopic
+                                              << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;");
+        f.WaitFor("ALTER submitted cancellation to the finalizing script", [&] {
+            return !cancellation.empty();
+        });
+        cancellation.Stop().Unblock();
+
+        // Wait until the old runner has processed the cancel before releasing its original finalization request.
+        const auto edge = f.Runtime.AllocateEdgeActor();
+        f.Runtime.Send(new IEventHandle(runScriptActor, edge, new TEvCheckAliveRequest()));
+        UNIT_ASSERT(f.Runtime.GrabEdgeEvent<TEvCheckAliveResponse>(edge, TDuration::Seconds(10)));
+        finalization.Stop().Unblock();
+
+        const auto result = f.Runtime.WaitFuture(alter, TDuration::Seconds(60));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        const auto updated = f.CheckRow();
+        UNIT_ASSERT_C(updated.GetStatus() == NKikimrKqp::TStreamingQueryState::STATUS_RUNNING, updated.DebugString());
+        UNIT_ASSERT(updated.GetCurrentExecutionId());
+        UNIT_ASSERT_VALUES_UNEQUAL(updated.GetCurrentExecutionId(), executionId);
+        UNIT_ASSERT_VALUES_EQUAL(updated.PreviousExecutionIdsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetPreviousExecutionIds(0), executionId);
+
+        const auto leases = f.ExecMetadata("SELECT execution_id FROM `.metadata/script_execution_leases`;");
+        TResultSetParser rows(leases.GetResultSet(0));
+        while (rows.TryNextRow()) {
+            UNIT_ASSERT_VALUES_UNEQUAL_C(rows.ColumnParser("execution_id").GetOptionalUtf8().value(), executionId,
+                "Previous execution still has a lease after successful ALTER");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(rows.RowsCount(), 1);
+    }
+
     Y_UNIT_TEST(StopsExistingStreamingQueryDuringSecureScriptMigration) {
         TContinuationTest f(/* initializeMetadata */ false);
         const auto setSecure = [&](bool secure) {

@@ -172,27 +172,8 @@ Y_UNIT_TEST_SUITE(TLocalTopicReadSession) {
         const auto altered = TopicClient->AlterTopic(topicPath, TAlterTopicSettings()
             .SetSupportedCodecs({ECodec::KAFKA_BATCH})).GetValue(TEST_TIMEOUT);
         UNIT_ASSERT_VALUES_EQUAL_C(altered.GetStatus(), EStatus::SUCCESS, altered.GetIssues().ToString());
-        NKafka::TKafkaRecordBatch batch;
-        batch.Magic = 2;
-        batch.ProducerId = 42;
-        batch.ProducerEpoch = 0;
-        batch.BaseSequence = 1;
-        batch.LastOffsetDelta = 1;
-        for (i32 i = 0; i < 2; ++i) {
-            NKafka::TKafkaRecord record;
-            record.OffsetDelta = i;
-            record.SetValue(i == 0 ? "committed" : "remaining");
-            record.Length = record.Size(2) - NKafka::NPrivate::SizeOfVarint<NKafka::TKafkaRecord::LengthMeta::Type>(0);
-            batch.Records.push_back(std::move(record));
-        }
-        const TString bytes = NKafka::WriteKafkaRecordBatch(batch);
-        auto writeSession = TopicClient->CreateWriteSession(WriteSettings(topicPath).Codec(ECodec::KAFKA_BATCH));
-        TTestWriter writer(writeSession);
-        auto message = TWriteMessage::CompressedMessage(
-            std::string_view(bytes.data(), bytes.size()), ECodec::KAFKA_BATCH, 18);
-        message.SeqNo(1);
-        AssertAck(writer.Write(std::move(message), true), 1, 0);
-        UNIT_ASSERT(writeSession->Close(TEST_TIMEOUT));
+        WriteTopicMessages({ "committed", "remaining" },
+            WriteSettings(topicPath).Codec(ECodec::KAFKA_BATCH).BatchFlushMessageCount(2).BatchFlushInterval(TDuration::Hours(1)));
         AssertTopicEndOffset(2, topicPath);
         const auto committed = TopicClient->CommitOffset(topicPath, 0, CONSUMER, 1).GetValue(TEST_TIMEOUT);
         UNIT_ASSERT_VALUES_EQUAL_C(committed.GetStatus(), EStatus::SUCCESS, committed.GetIssues().ToString());

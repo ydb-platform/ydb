@@ -10,10 +10,6 @@ namespace NGRpcService {
 
 void TGRpcYdbExportService::SetupIncomingRequests(NYdbGrpc::TLoggerPtr logger) {
     using namespace Ydb::Export;
-    using ExportItemsToS3Request = ExportToS3Request;
-    using ExportItemsToS3Response = ExportToS3Response;
-    using ExportItemsToFsRequest = ExportToFsRequest;
-    using ExportItemsToFsResponse = ExportToFsResponse;
     auto getCounterBlock = CreateCounterCb(Counters_, ActorSystem_);
 
 #ifdef SETUP_EXPORT_METHOD
@@ -25,9 +21,7 @@ void TGRpcYdbExportService::SetupIncomingRequests(NYdbGrpc::TLoggerPtr logger) {
 
     SETUP_EXPORT_METHOD(ExportToYt, DoExportToYtRequest, RLMODE(Off), UNSPECIFIED, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ExportImport));
     SETUP_EXPORT_METHOD(ExportToS3, DoExportToS3Request, RLMODE(Off), UNSPECIFIED, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ExportImport));
-    SETUP_EXPORT_METHOD(ExportItemsToS3, DoExportItemsToS3Request, RLMODE(Off), UNSPECIFIED, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ExportImport));
     SETUP_EXPORT_METHOD(ExportToFs, DoExportToFsRequest, RLMODE(Off), UNSPECIFIED, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ExportImport));
-    SETUP_EXPORT_METHOD(ExportItemsToFs, DoExportItemsToFsRequest, RLMODE(Off), UNSPECIFIED, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ExportImport));
 
 #undef SETUP_EXPORT_METHOD
 }

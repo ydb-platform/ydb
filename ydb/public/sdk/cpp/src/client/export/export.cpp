@@ -2,7 +2,6 @@
 
 #define INCLUDE_YDB_INTERNAL_H
 #include <ydb/public/sdk/cpp/src/client/impl/internal/make_request/make.h>
-#include <ydb/public/sdk/cpp/src/client/impl/internal/scheme_helpers/helpers.h>
 #undef INCLUDE_YDB_INTERNAL_H
 
 #include <ydb/public/api/grpc/ydb_discovery_v1.grpc.pb.h>
@@ -96,15 +95,11 @@ TExportToS3Response::TExportToS3Response(TStatus&& status, Ydb::Operations::Oper
 
     for (const auto& item : metadata.settings().items()) {
         Metadata_.Settings.AppendItem({item.source_path(), item.destination_prefix()});
-        if (item.expected_type() != Ydb::Scheme::Entry::TYPE_UNSPECIFIED) {
-            Metadata_.Settings.ExpectedTypes_.emplace(item.source_path(), NScheme::ConvertProtoEntryType(item.expected_type()));
-        }
     }
 
     Metadata_.Settings.Description(metadata.settings().description());
     Metadata_.Settings.NumberOfRetries(metadata.settings().number_of_retries());
     Metadata_.Settings.IncludeIndexData(metadata.settings().include_index_data());
-    Metadata_.Settings.ExplicitItems(metadata.settings().explicit_items());
 
     if (!metadata.settings().compression().empty()) {
         Metadata_.Settings.Compression(metadata.settings().compression());
@@ -141,15 +136,11 @@ TExportToFsResponse::TExportToFsResponse(TStatus&& status, Ydb::Operations::Oper
 
     for (const auto& item : metadata.settings().items()) {
         Metadata_.Settings.AppendItem({item.source_path(), item.destination_path()});
-        if (item.expected_type() != Ydb::Scheme::Entry::TYPE_UNSPECIFIED) {
-            Metadata_.Settings.ExpectedTypes_.emplace(item.source_path(), NScheme::ConvertProtoEntryType(item.expected_type()));
-        }
     }
 
     Metadata_.Settings.Description(metadata.settings().description());
     Metadata_.Settings.NumberOfRetries(metadata.settings().number_of_retries());
     Metadata_.Settings.IncludeIndexData(metadata.settings().include_index_data());
-    Metadata_.Settings.ExplicitItems(metadata.settings().explicit_items());
 
     if (!metadata.settings().compression().empty()) {
         Metadata_.Settings.Compression(metadata.settings().compression());
@@ -187,7 +178,7 @@ public:
     {
         return RunOperation<V1::ExportService, ExportToS3Request, ExportToS3Response, TExportToS3Response>(
             std::move(request),
-            settings.ExplicitItems_ ? &V1::ExportService::Stub::AsyncExportItemsToS3 : &V1::ExportService::Stub::AsyncExportToS3,
+            &V1::ExportService::Stub::AsyncExportToS3,
             TRpcRequestSettings::Make(settings));
     }
 
@@ -196,7 +187,7 @@ public:
     {
         return RunOperation<V1::ExportService, ExportToFsRequest, ExportToFsResponse, TExportToFsResponse>(
             std::move(request),
-            settings.ExplicitItems_ ? &V1::ExportService::Stub::AsyncExportItemsToFs : &V1::ExportService::Stub::AsyncExportToFs,
+            &V1::ExportService::Stub::AsyncExportToFs,
             TRpcRequestSettings::Make(settings));
     }
 
@@ -260,15 +251,10 @@ TFuture<TExportToS3Response> TExportClient::ExportToS3(const TExportToS3Settings
         }
     }, settings.Format_);
 
-    for (const auto& [src, dst] : settings.Item_) {
+    for (const auto& item : settings.Item_) {
         auto& protoItem = *request.mutable_settings()->mutable_items()->Add();
-        protoItem.set_source_path(TStringType{src});
-        protoItem.set_destination_prefix(TStringType{dst});
-        if (settings.ExplicitItems_) {
-            if (const auto it = settings.ExpectedTypes_.find(src); it != settings.ExpectedTypes_.end()) {
-                protoItem.set_expected_type(NScheme::SchemeEntryTypeToProto(it->second));
-            }
-        }
+        protoItem.set_source_path(TStringType{item.Src});
+        protoItem.set_destination_prefix(TStringType{item.Dst});
     }
 
     if (settings.Description_) {
@@ -315,15 +301,10 @@ TFuture<TExportToFsResponse> TExportClient::ExportToFs(const TExportToFsSettings
 
     request.mutable_settings()->set_base_path(TStringType{settings.BasePath_});
 
-    for (const auto& [src, dst] : settings.Item_) {
+    for (const auto& item : settings.Item_) {
         auto& protoItem = *request.mutable_settings()->mutable_items()->Add();
-        protoItem.set_source_path(TStringType{src});
-        protoItem.set_destination_path(TStringType{dst});
-        if (settings.ExplicitItems_) {
-            if (const auto it = settings.ExpectedTypes_.find(src); it != settings.ExpectedTypes_.end()) {
-                protoItem.set_expected_type(NScheme::SchemeEntryTypeToProto(it->second));
-            }
-        }
+        protoItem.set_source_path(TStringType{item.Src});
+        protoItem.set_destination_path(TStringType{item.Dst});
     }
 
     if (settings.Description_) {

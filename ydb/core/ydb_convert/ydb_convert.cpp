@@ -1040,21 +1040,21 @@ TString ConvertShortYdbPermissionNameToFullYdbPermissionName(const TString& name
     return it != shortPermissionNames.cend() ? it->second : name;
 }
 
-Ydb::Scheme::Entry::Type ConvertDirectoryEntryType(NKikimrSchemeOp::EPathType type) {
-    switch (type) {
-    case NKikimrSchemeOp::EPathTypeExtSubDomain:
-        return Ydb::Scheme::Entry::DATABASE;
-    case NKikimrSchemeOp::EPathTypePersQueueGroup:
-        return Ydb::Scheme::Entry::TOPIC;
-    default:
-        return static_cast<Ydb::Scheme::Entry::Type>(type);
-    }
-}
-
 void ConvertDirectoryEntry(const NKikimrSchemeOp::TDirEntry& from, Ydb::Scheme::Entry* to, bool processAcl) {
     to->set_name(from.GetName());
     to->set_owner(from.GetOwner());
-    to->set_type(ConvertDirectoryEntryType(from.GetPathType()));
+
+    switch (from.GetPathType()) {
+    case NKikimrSchemeOp::EPathTypeExtSubDomain:
+        to->set_type(static_cast<Ydb::Scheme::Entry::Type>(NKikimrSchemeOp::EPathTypeSubDomain));
+        break;
+    case NKikimrSchemeOp::EPathTypePersQueueGroup:
+        to->set_type(Ydb::Scheme::Entry::TOPIC);
+        break;
+
+    default:
+        to->set_type(static_cast<Ydb::Scheme::Entry::Type>(from.GetPathType()));
+    }
 
     auto& timestamp = *to->mutable_created_at();
     timestamp.set_plan_step(from.GetCreateStep());

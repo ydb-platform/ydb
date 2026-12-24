@@ -24,8 +24,9 @@ namespace NKikimr::NGroupSyncer {
     }
 
     void TSyncerActor::Bootstrap() {
-        PayloadBytesWritten = GetServiceCounters(AppData()->Counters, "bridge|nodewarden")
-            ->GetSubgroup("mode", Reconcile ? "reconcile" : "sync")->GetCounter("SyncPayloadBytesWritten", true);
+        const auto counters = GetServiceCounters(AppData()->Counters, "bridge|nodewarden")
+            ->GetSubgroup("mode", Reconcile ? "reconcile" : "sync");
+        PayloadBytesWritten = counters->GetCounter("SyncPayloadBytesWritten", true);
         LogId = TStringBuilder() << SelfId() << Info->GroupID << '{' << SourceGroupId << "->" << TargetGroupId << '}';
 
         const auto& state = Info->Group->GetBridgeGroupState();
@@ -45,6 +46,18 @@ namespace NKikimr::NGroupSyncer {
         Stage = target->GetStage();
         if (Stage == NKikimrBridge::TGroupState::SYNCED && !Reconcile) {
             return Terminate(std::nullopt); // everything is already synced
+        }
+
+        const auto stageCounters = counters->GetSubgroup("stage", NKikimrBridge::TGroupState::EStage_Name(Stage));
+        QuotaWaitMicrosec = stageCounters->GetCounter("SyncQuotaWaitMicrosec", true);
+        for (const bool toTargetGroup : {false, true}) {
+            const auto side = stageCounters->GetSubgroup("side", toTargetGroup ? "target" : "source");
+            ScanCounters[toTargetGroup] = {
+                .Pages = side->GetCounter("SyncScanPages", true),
+                .Items = side->GetCounter("SyncScanItems", true),
+                .ReplyBytes = side->GetCounter("SyncScanReplyBytes", true),
+                .Microsec = side->GetCounter("SyncScanMicrosec", true),
+            };
         }
 
         LogId = TStringBuilder() << SelfId() << Info->GroupID << '{' << SourceGroupId << "->" << TargetGroupId << '#'
@@ -118,6 +131,9 @@ namespace NKikimr::NGroupSyncer {
         YDB_LOG_DEBUG("PassAway",
             {"marker", "BRSS15"},
             {"logId", LogId});
+        if (WaitingForQuota) {
+            FinishQuotaWait();
+        }
         TActorBootstrapped::PassAway();
     }
 
@@ -572,6 +588,8 @@ namespace NKikimr::NGroupSyncer {
             if (gc.Keep) {
                 kept = *gc.Keep;
             }
+        } else if (handle->GetTypeRewrite() == TEvBlobStorage::EvAssimilate) {
+            Payloads.at(handle->Cookie).ScanStarted = TActivationContext::Monotonic();
         }
         if (!kept.empty()) {
             const auto& state = Info->Group->GetBridgeGroupState();
@@ -587,9 +605,11 @@ namespace NKikimr::NGroupSyncer {
         // keep their in-flight slots here, and a stopped syncer doesn't send them.
         while (!WaitingForQuota && !QuotaQueue.empty()) {
             auto& [handle, quoterBytes] = QuotaQueue.front();
-            const TDuration timeout = SyncRateQuoter->Take(TActivationContext::Monotonic(), quoterBytes);
+            const TMonotonic now = TActivationContext::Monotonic();
+            const TDuration timeout = SyncRateQuoter->Take(now, quoterBytes);
             if (timeout != TDuration::Zero()) {
                 WaitingForQuota = true;
+                QuotaWaitStarted = now;
                 Schedule(timeout, NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 DispatchQuery(std::move(handle));
@@ -598,9 +618,14 @@ namespace NKikimr::NGroupSyncer {
         }
     }
 
+    void TSyncerActor::FinishQuotaWait() {
+        WaitingForQuota = false;
+        *QuotaWaitMicrosec += (TActivationContext::Monotonic() - QuotaWaitStarted).MicroSeconds();
+    }
+
     void TSyncerActor::Handle(TEvents::TEvWakeup::TPtr) {
         Y_ABORT_UNLESS(WaitingForQuota && !QuotaQueue.empty());
-        WaitingForQuota = false;
+        FinishQuotaWait();
         auto& [handle, quoterBytes] = QuotaQueue.front();
         DispatchQuery(std::move(handle));
         QuotaQueue.pop_front();
@@ -865,6 +890,13 @@ namespace NKikimr::NGroupSyncer {
         TQueryPayload payload = OnQueryFinished(ev->Cookie, true);
         TAssimilateState& state = GroupAssimilateState[payload.ToTargetGroup];
 
+        const TDuration scanTime = TActivationContext::Monotonic() - payload.ScanStarted;
+        const auto& counters = ScanCounters[payload.ToTargetGroup];
+        ++*counters.Pages;
+        *counters.Items += msg.Blocks.size() + msg.Barriers.size() + msg.Blobs.size();
+        *counters.ReplyBytes += msg.ReplyBytes;
+        *counters.Microsec += scanTime.MicroSeconds();
+
         YDB_LOG_DEBUG("Got assimilate result",
             {"marker", "BRSS14"},
             {"logId", LogId},
@@ -872,6 +904,8 @@ namespace NKikimr::NGroupSyncer {
             {"blocksSize", msg.Blocks.size()},
             {"barriersSize", msg.Barriers.size()},
             {"blobsSize", msg.Blobs.size()},
+            {"replyBytes", msg.ReplyBytes},
+            {"scanTime", scanTime},
             {"toTargetGroup", payload.ToTargetGroup});
 
         Y_ABORT_UNLESS(state.RequestInFlight);

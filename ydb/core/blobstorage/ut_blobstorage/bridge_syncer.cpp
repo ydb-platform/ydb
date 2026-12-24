@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <map>
+#include <numeric>
 #include <set>
 
 using NBridgeTest::GetBridgedLocation;
@@ -29,6 +30,21 @@ i64 ReadWorkerGauge(const ::NMonitoring::TDynamicCounterPtr& counters, const TSt
     const auto gauge = group->FindCounter(name);
     UNIT_ASSERT_C(gauge, mode << "/" << name);
     return gauge->Val();
+}
+
+// a counter of the syncers copying data, for one side of the scan or for the whole stage
+ui64 ReadDataStageCounter(TEnvironmentSetup& env, ui32 nodeId, const TString& name, const TString& side = {}) {
+    auto counters = GetSyncNodeCounters(env, nodeId)->FindSubgroup("mode", "sync");
+    UNIT_ASSERT(counters);
+    counters = counters->FindSubgroup("stage", "WRITE_KEEP_BARRIER_DONOTKEEP_DATA");
+    UNIT_ASSERT(counters);
+    if (side) {
+        counters = counters->FindSubgroup("side", side);
+        UNIT_ASSERT_C(counters, side);
+    }
+    const auto counter = counters->FindCounter(name);
+    UNIT_ASSERT_C(counter, name);
+    return counter->Val();
 }
 
 enum class ECompletionRace {
@@ -291,7 +307,18 @@ void TestSyncerQuotaDelay(EDelayedCopy outcome) {
     std::unique_ptr<IEventHandle> completion;
     const auto payload = GetSyncNodeCounters(env, 1)->GetSubgroup("mode", "sync")->GetCounter("SyncPayloadBytesWritten", true);
     const auto before = payload->Val();
-    env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+    constexpr TDuration scanDelay = TDuration::Seconds(1); // of every request scanning the source
+    const TActorId sourceProxy = MakeBlobStorageProxyID(source->GroupID.GetRawId());
+    std::set<const void*> delayedScans; // on their way through the filter again, not to be delayed twice
+    env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+        if (ev->Sender == syncer && ev->GetTypeRewrite() == TEvBlobStorage::EvAssimilate && ev->Recipient == sourceProxy) {
+            const auto *msg = ev->Get<TEvBlobStorage::TEvAssimilate>();
+            if (!delayedScans.erase(msg)) {
+                delayedScans.insert(msg);
+                env.Runtime->Schedule(scanDelay, ev.release(), nullptr, nodeId);
+                return false;
+            }
+        }
         if (ev->Sender == syncer && ev->GetTypeRewrite() == TEvBlobStorage::EvGet) {
             if (ev->Get<TEvBlobStorage::TEvGet>()->IsIndexOnly) {
                 targetChecked = true;
@@ -336,6 +363,17 @@ void TestSyncerQuotaDelay(EDelayedCopy outcome) {
     }
     UNIT_ASSERT_VALUES_EQUAL(payload->Val() - before, outcome == EDelayedCopy::Copy ? data.size() : 0);
     env.Runtime->FilterFunction = {};
+
+    // the syncer has waited until the reserved quota was over, or until it was stopped, and this isn't counted as scan time
+    const TDuration expected = TDuration::Minutes(outcome == EDelayedCopy::Stop ? 6 : 10);
+    const TDuration quotaWait = TDuration::MicroSeconds(ReadDataStageCounter(env, 1, "SyncQuotaWaitMicrosec"));
+    UNIT_ASSERT_C(expected * 0.9 <= quotaWait && quotaWait <= expected * 1.1, quotaWait);
+    const ui64 sourcePages = ReadDataStageCounter(env, 1, "SyncScanPages", "source");
+    UNIT_ASSERT_VALUES_EQUAL(sourcePages, outcome == EDelayedCopy::Stop ? 1 : 2); // the second one is empty
+    UNIT_ASSERT_VALUES_EQUAL(ReadDataStageCounter(env, 1, "SyncScanMicrosec", "source"), sourcePages * scanDelay.MicroSeconds());
+    UNIT_ASSERT_LT(ReadDataStageCounter(env, 1, "SyncScanMicrosec", "target"), scanDelay.MicroSeconds());
+    UNIT_ASSERT_VALUES_EQUAL(ReadDataStageCounter(env, 1, "SyncScanItems", "source"), 1);
+    UNIT_ASSERT_VALUES_EQUAL(ReadDataStageCounter(env, 1, "SyncScanItems", "target"), 0);
 }
 
 void SetBridgeSyncTotalRate(TEnvironmentSetup& env, ui64 total) {
@@ -782,6 +820,13 @@ Y_UNIT_TEST_SUITE(BridgeSyncerQuota) {
             charged += sourcePageBytes[i];
         }
         UNIT_ASSERT_GT(charged, numBlobs);
+
+        UNIT_ASSERT_VALUES_EQUAL(ReadDataStageCounter(env, 1, "SyncScanPages", "source"), sourcePageBytes.size());
+        UNIT_ASSERT_VALUES_EQUAL(ReadDataStageCounter(env, 1, "SyncScanReplyBytes", "source"),
+            std::accumulate(sourcePageBytes.begin(), sourcePageBytes.end(), ui64(0)));
+        for (const char *side : {"source", "target"}) {
+            UNIT_ASSERT_VALUES_EQUAL_C(ReadDataStageCounter(env, 1, "SyncScanItems", side), numBlobs, side);
+        }
 
         // a request doesn't wait for its own charge, so what is left to wait is the charge minus the unused capacity and
         // the time passed since the last request

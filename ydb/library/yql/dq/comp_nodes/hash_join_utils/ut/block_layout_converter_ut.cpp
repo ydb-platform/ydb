@@ -2,6 +2,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <arrow/util/bit_util.h>
+
 #include <yql/essentials/public/udf/arrow/block_builder.h>
 #include <yql/essentials/public/udf/arrow/block_reader.h>
 #include <yql/essentials/public/udf/arrow/memory_pool.h>
@@ -487,6 +489,50 @@ Y_UNIT_TEST_SUITE(TBlockLayoutConverterTest) {
         UNIT_ASSERT(!bool(item2));
     }
 
+    Y_UNIT_TEST(TestEqualNullsIgnoresHiddenTupleFields) {
+        TBlockLayoutConverterTestData data;
+        auto& pb = data.PgmBuilder;
+        auto* tuple = pb.NewTupleType({pb.NewDataType(NUdf::EDataSlot::Int32),
+                                       pb.NewDataType(NUdf::EDataSlot::String, true)});
+        auto* optionalTuple = pb.NewOptionalType(tuple);
+        auto* nestedTuple = pb.NewOptionalType(optionalTuple);
+        TBlockItem firstFields[] = {TBlockItem(i32(10)), TBlockItem()};
+        TBlockItem secondFields[] = {TBlockItem(i32(42)), TBlockItem(TStringRef("hidden", 6))};
+        for (auto* type : {optionalTuple, nestedTuple}) {
+            auto builder = MakeArrayBuilder(NMiniKQL::TTypeInfoHelper(), type, *data.ArrowPool, 16, nullptr);
+            builder->Add(TBlockItem()); // Sliced away.
+            builder->Add(TBlockItem(firstFields));
+            builder->Add(TBlockItem(secondFields));
+            builder->Add(TBlockItem(secondFields));
+            if (type == nestedTuple) {
+                builder->Add(TBlockItem().MakeOptional());
+            }
+            auto datum = builder->Build(true);
+            // Hide different child values and validity bits under two outer NULLs.
+            auto& array = *datum.array();
+            arrow::BitUtil::ClearBit(array.buffers[0]->mutable_data(), 1);
+            arrow::BitUtil::ClearBit(array.buffers[0]->mutable_data(), 2);
+            array.SetNullCount(arrow::kUnknownNullCount);
+            auto slice = arrow::Datum(DeepSlice(array, 1, array.length - 1));
+            auto converter = MakeBlockLayoutConverter(NMiniKQL::TTypeInfoHelper(), {type},
+                                                       {NPackedTuple::EColumnRole::Key}, data.ArrowPool);
+            converter->ApplyEqualNulls({0});
+            TPackResult packed;
+            converter->Pack({slice}, packed);
+            const auto* layout = converter->GetTupleLayout();
+            const auto* first = packed.PackedTuples.data();
+            const auto* overflow = packed.Overflow.data();
+            const auto* second = first + layout->TotalRowSize;
+            UNIT_ASSERT_VALUES_EQUAL(ReadUnaligned<ui32>(first), ReadUnaligned<ui32>(second));
+            UNIT_ASSERT(layout->KeysEqual(first, overflow, second, overflow));
+            UNIT_ASSERT(!layout->KeysEqual(first, overflow, first + 2 * layout->TotalRowSize, overflow));
+            if (type == nestedTuple) {
+                // Nothing and Just(Nothing) are distinct even with EqualNulls.
+                UNIT_ASSERT(!layout->KeysEqual(first, overflow, first + 3 * layout->TotalRowSize, overflow));
+            }
+        }
+    }
+
     Y_UNIT_TEST(TestNestedOptional) {
         TBlockLayoutConverterTestData data;
 
@@ -518,62 +564,64 @@ Y_UNIT_TEST_SUITE(TBlockLayoutConverterTest) {
         for (const auto& test : cases) {
             for (bool slice : {false, true}) {
                 for (bool asKey : {true, false}) {
-                TVector<NKikimr::NMiniKQL::TType*> types{test.Type};
-                TVector<NPackedTuple::EColumnRole> roles{asKey ? NPackedTuple::EColumnRole::Key : NPackedTuple::EColumnRole::Payload};
-                size_t blockLen = NMiniKQL::CalcBlockLen(NMiniKQL::CalcMaxBlockItemSize(test.Type));
-                auto builder = MakeArrayBuilder(NMiniKQL::TTypeInfoHelper(), test.Type, *data.ArrowPool, blockLen, nullptr);
-                for (const auto& item : test.Items) {
-                    builder->Add(item);
-                }
-                auto datum = builder->Build(true);
-                if (slice) {
-                    datum = arrow::Datum(DeepSlice(*datum.array(), 1, test.Items.size() - 2));
-                }
-                const size_t count = datum.array()->length;
-                const size_t shift = slice ? 1 : 0;
+                    TVector<NKikimr::NMiniKQL::TType*> types{test.Type};
+                    TVector<NPackedTuple::EColumnRole> roles{asKey ? NPackedTuple::EColumnRole::Key : NPackedTuple::EColumnRole::Payload};
+                    size_t blockLen = NMiniKQL::CalcBlockLen(NMiniKQL::CalcMaxBlockItemSize(test.Type));
+                    auto builder = MakeArrayBuilder(NMiniKQL::TTypeInfoHelper(), test.Type, *data.ArrowPool, blockLen, nullptr);
+                    for (const auto& item : test.Items) {
+                        builder->Add(item);
+                    }
+                    auto datum = builder->Build(true);
+                    if (slice) {
+                        datum = arrow::Datum(DeepSlice(*datum.array(), 1, test.Items.size() - 2));
+                    }
+                    const size_t count = datum.array()->length;
+                    const size_t shift = slice ? 1 : 0;
 
-                auto converter = MakeBlockLayoutConverter(NMiniKQL::TTypeInfoHelper(), types, roles, data.ArrowPool);
-                TPackResult packRes;
-                converter->Pack({datum}, packRes);
-                UNIT_ASSERT_VALUES_EQUAL(packRes.NTuples, count);
+                    auto converter = MakeBlockLayoutConverter(NMiniKQL::TTypeInfoHelper(), types, roles, data.ArrowPool);
+                    TPackResult packRes;
+                    converter->Pack({datum}, packRes);
+                    UNIT_ASSERT_VALUES_EQUAL(packRes.NTuples, count);
 
-                if (asKey) {
-                    const auto* layout = converter->GetTupleLayout();
+                    if (asKey) {
+                        const auto* layout = converter->GetTupleLayout();
+                        for (size_t i = 0; i < count; ++i) {
+                            const ui8* row = packRes.PackedTuples.data() + i * layout->TotalRowSize;
+                            UNIT_ASSERT_VALUES_EQUAL_C(layout->KeysEqual(row, packRes.Overflow.data(), row, packRes.Overflow.data()),
+                                                       test.SelfMatch[i + shift], "row " << i);
+                        }
+                    }
+
+                    TVector<arrow::Datum> unpacked;
+                    converter->Unpack(packRes, unpacked);
+                    UNIT_ASSERT_VALUES_EQUAL(unpacked.size(), 1);
+                    // Each tuple reader reuses its own storage for the returned fields.
+                    auto expectedReader = MakeBlockReader(NMiniKQL::TTypeInfoHelper(), test.Type);
+                    auto actualReader = MakeBlockReader(NMiniKQL::TTypeInfoHelper(), test.Type);
                     for (size_t i = 0; i < count; ++i) {
-                        const ui8* row = packRes.PackedTuples.data() + i * layout->TotalRowSize;
-                        UNIT_ASSERT_VALUES_EQUAL_C(layout->KeysEqual(row, packRes.Overflow.data(), row, packRes.Overflow.data()),
-                                                   test.SelfMatch[i + shift], "row " << i);
-                    }
-                }
-
-                TVector<arrow::Datum> unpacked;
-                converter->Unpack(packRes, unpacked);
-                UNIT_ASSERT_VALUES_EQUAL(unpacked.size(), 1);
-                auto reader = MakeBlockReader(NMiniKQL::TTypeInfoHelper(), test.Type);
-                for (size_t i = 0; i < count; ++i) {
-                    const auto expected = reader->GetItem(*datum.array(), i);
-                    const auto actual = reader->GetItem(*unpacked[0].array(), i);
-                    UNIT_ASSERT_VALUES_EQUAL_C(bool(expected), bool(actual), "row " << i);
-                    if (!expected) {
-                        continue;
-                    }
-                    const auto expectedInner = expected.GetOptionalValue();
-                    const auto actualInner = actual.GetOptionalValue();
-                    UNIT_ASSERT_VALUES_EQUAL_C(bool(expectedInner), bool(actualInner), "row " << i);
-                    if (!expectedInner) {
-                        continue;
-                    }
-                    if (test.Type == nestedIntType) {
-                        UNIT_ASSERT_VALUES_EQUAL(expectedInner.Get<i32>(), actualInner.Get<i32>());
-                    } else {
-                        for (ui32 e = 0; e < 2; ++e) {
-                            UNIT_ASSERT_VALUES_EQUAL_C(bool(expectedInner.GetElement(e)), bool(actualInner.GetElement(e)), "row " << i);
-                            if (expectedInner.GetElement(e)) {
-                                UNIT_ASSERT_VALUES_EQUAL(expectedInner.GetElement(e).Get<i32>(), actualInner.GetElement(e).Get<i32>());
+                        const auto expected = expectedReader->GetItem(*datum.array(), i);
+                        const auto actual = actualReader->GetItem(*unpacked[0].array(), i);
+                        UNIT_ASSERT_VALUES_EQUAL_C(bool(expected), bool(actual), "row " << i);
+                        if (!expected) {
+                            continue;
+                        }
+                        const auto expectedInner = expected.GetOptionalValue();
+                        const auto actualInner = actual.GetOptionalValue();
+                        UNIT_ASSERT_VALUES_EQUAL_C(bool(expectedInner), bool(actualInner), "row " << i);
+                        if (!expectedInner) {
+                            continue;
+                        }
+                        if (test.Type == nestedIntType) {
+                            UNIT_ASSERT_VALUES_EQUAL(expectedInner.Get<i32>(), actualInner.Get<i32>());
+                        } else {
+                            for (ui32 e = 0; e < 2; ++e) {
+                                UNIT_ASSERT_VALUES_EQUAL_C(bool(expectedInner.GetElement(e)), bool(actualInner.GetElement(e)), "row " << i);
+                                if (expectedInner.GetElement(e)) {
+                                    UNIT_ASSERT_VALUES_EQUAL(expectedInner.GetElement(e).Get<i32>(), actualInner.GetElement(e).Get<i32>());
+                                }
                             }
                         }
                     }
-                }
                 }
             }
         }

@@ -6,6 +6,44 @@
 namespace NKikimr {
 
 Y_UNIT_TEST_SUITE(TDSProxyStatus) {
+    Y_UNIT_TEST(MalformedQuorumReplies) {
+        TTestBasicRuntime runtime;
+        SetupRuntime(runtime);
+        TDSProxyEnv env;
+        env.Configure(runtime, TBlobStorageGroupType::ErasureNone, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+        TTestState state(runtime, env.Info);
+        using BS = TEvBlobStorage;
+        auto check = [&]<class TQuery, class TReply, class TResult>(auto makeRequest) {
+            auto send = [&](auto change) {
+                runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, makeRequest()), 0);
+                auto request = state.GrabEventPtr<TQuery>();
+                auto reply = NActors::MakeEventUnique<TReply>();
+                auto& record = reply->Record;
+                record.SetStatus(NKikimrProto::OK);
+                *record.MutableVDiskID() = request->Get()->Record.GetVDiskID();
+                change(record);
+                runtime.Send(IEventHandle::Create(request->Sender, request->Recipient, reply.release(), 0, request->Cookie));
+                auto result = state.GrabEventPtr<TResult>();
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
+                UNIT_ASSERT(!result->Get()->ErrorReason.empty());
+            };
+            send([](auto& r) { r.ClearStatus(); });
+            send([](auto& r) { r.ClearVDiskID(); });
+            send([](auto& r) { r.SetStatus(NKikimrProto::NOT_YET); });
+            send([](auto& r) { r.MutableVDiskID()->SetRing(1); });
+            send([](auto& r) { r.MutableVDiskID()->SetDomain(1); });
+            send([](auto& r) { r.MutableVDiskID()->SetVDisk(256); });
+        };
+        check.operator()<BS::TEvVBlock, BS::TEvVBlockResult, BS::TEvBlockResult>(
+            [] { return NActors::NewEvent<BS::TEvBlock>(123456, 1, TInstant::Max()); });
+        check.operator()<BS::TEvVCollectGarbage, BS::TEvVCollectGarbageResult, BS::TEvCollectGarbageResult>(
+            [] { return NActors::NewEvent<BS::TEvCollectGarbage>(123456, 1, 1, 0, true, 1, 1, nullptr, nullptr, TInstant::Max(), false); });
+        check.operator()<BS::TEvVGetBlock, BS::TEvVGetBlockResult, BS::TEvGetBlockResult>(
+            [] { return NActors::NewEvent<BS::TEvGetBlock>(123456, TInstant::Max()); });
+        check.operator()<BS::TEvVStatus, BS::TEvVStatusResult, BS::TEvStatusResult>(
+            [] { return NActors::NewEvent<BS::TEvStatus>(TInstant::Max()); });
+    }
+
     Y_UNIT_TEST(SpaceForNewWritesUsesCurrentRealmRoles) {
         using G = NKikimrBlobStorage::TGroupState;
         using DC = NKikimrBlobStorage::TDataCenterState;

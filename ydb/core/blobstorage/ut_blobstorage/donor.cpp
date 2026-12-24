@@ -481,7 +481,7 @@ Y_UNIT_TEST_SUITE(Donor) {
         UNIT_ASSERT_C(requestedFromPeers, "The acceptor must recover from peers through DSProxy after donor failures");
     }
 
-    Y_UNIT_TEST(DeadlineDoesNotDropDonor) {
+    void CheckDonorRetry(std::optional<ui32> invalidPart) {
         TEnvironmentSetup env{{
             .NodeCount = 8,
             .VDiskReplPausedAtStart = true,
@@ -536,7 +536,7 @@ Y_UNIT_TEST_SUITE(Donor) {
                 if (VDiskIDFromVDiskID(msg->Record.GetVDiskID()) == donor && sender &&
                         sender->GetActivityType() == NKikimrServices::TActivity::BS_VDISK_REPL_PROXY) {
                     ++donorRequests;
-                    if (donorRequests == 1) {
+                    if (donorRequests == 1 && !invalidPart) {
                         auto reply = std::make_unique<TEvBlobStorage::TEvVGetResult>();
                         reply->MakeError(NKikimrProto::DEADLINE, "donor read timeout", msg->Record);
                         runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), reply.release(), 0,
@@ -544,6 +544,18 @@ Y_UNIT_TEST_SUITE(Donor) {
                         return false;
                     }
                     UNIT_ASSERT_VALUES_EQUAL(dropRequests, 0);
+                }
+            } else if (invalidPart && ev->GetTypeRewrite() == TEvBlobStorage::EvVGetResult) {
+                const auto* actor = runtime.GetActor(ev->GetRecipientRewrite());
+                if (actor && actor->GetActivityType() == NKikimrServices::TActivity::BS_VDISK_REPL_PROXY) {
+                    auto* msg = ev->Get<TEvBlobStorage::TEvVGetResult>();
+                    UNIT_ASSERT_VALUES_EQUAL(msg->Record.ResultSize(), 1);
+                    auto* item = msg->Record.MutableResult(0);
+                    UNIT_ASSERT_VALUES_EQUAL(item->GetStatus(), NKikimrProto::OK);
+                    UNIT_ASSERT_VALUES_EQUAL(LogoBlobIDFromLogoBlobID(item->GetBlobID()), part);
+                    UNIT_ASSERT_VALUES_EQUAL(msg->GetBlobSize(*item), info->Type.PartSize(part));
+                    LogoBlobIDFromLogoBlobID(TLogoBlobID(blob, *invalidPart), item->MutableBlobID());
+                    invalidPart.reset();
                 }
             }
             return true;
@@ -559,6 +571,7 @@ Y_UNIT_TEST_SUITE(Donor) {
         runtime.Send(IEventHandle::Create(TEvBlobStorage::EvCommenceRepl, 0, acceptorActor, {}, nullptr, 0),
             acceptorActor.NodeId());
         waitUntil([&] { return peerRead != nullptr; }, "peer fallback was not requested");
+        UNIT_ASSERT(!invalidPart);
         UNIT_ASSERT_VALUES_EQUAL(dropRequests, 0);
         CheckHasDonor(env, donorActor, donor);
 
@@ -577,6 +590,15 @@ Y_UNIT_TEST_SUITE(Donor) {
         newInfo->Type.SplitData(TErasureType::CrcModeNone, data, parts);
         env.CheckBlob(acceptorActor, acceptor, part, parts.Parts[partIdx].OwnedString.ConvertToString());
         UNIT_ASSERT_VALUES_EQUAL(donorRequests, 2);
+    }
+
+    Y_UNIT_TEST(DeadlineDoesNotDropDonor) {
+        CheckDonorRetry(std::nullopt);
+    }
+
+    Y_UNIT_TEST(InvalidPartDoesNotDropDonor) {
+        CheckDonorRetry(0);
+        CheckDonorRetry(TBlobStorageGroupType(TErasureType::Erasure4Plus2Block).TotalPartCount() + 1);
     }
 
     Y_UNIT_TEST(ContinueWithFaultyDonor) {
@@ -1031,9 +1053,10 @@ Y_UNIT_TEST_SUITE(Donor) {
         // Model the acceptor knowing the Keep was released while the donor still has the old Keep.
         const auto acceptor = env.GetGroupInfo(groupId)->GetVDiskId(TVDiskIdShort(vdiskId));
         env.WithQueueId(acceptor, NKikimrBlobStorage::GetFastRead, [&](TActorId queueId) {
-            for (bool indexOnly : {false, true}) {
+            auto checkRead = [&](bool indexOnly, bool invalidCookies) {
                 const TLogoBlobID id = indexOnly ? logoBlobId : vdiskLogoBlobId;
                 bool sawNotYet = false;
+                bool changedReply = false;
                 env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
                     if (ev->GetTypeRewrite() == TEvBlobStorage::EvEnrichNotYet) {
                         auto& enrich = *ev->Get<TEvBlobStorage::TEvEnrichNotYet>();
@@ -1046,6 +1069,27 @@ Y_UNIT_TEST_SUITE(Donor) {
                             item.ClearKeep();
                             item.SetDoNotKeep(true);
                             sawNotYet = true;
+                        }
+                    } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvVGetResult) {
+                        auto* actor = runtime->GetActor(ev->GetRecipientRewrite());
+                        if (actor && TypeName(*actor).EndsWith("::TDonorQueryActor")) {
+                            auto& record = ev->Get<TEvBlobStorage::TEvVGetResult>()->Record;
+                            UNIT_ASSERT_VALUES_EQUAL(record.ResultSize(), 1);
+                            UNIT_ASSERT_VALUES_EQUAL(record.GetResult(0).GetStatus(), NKikimrProto::OK);
+                            UNIT_ASSERT_VALUES_EQUAL(record.GetResult(0).GetCookie(), 0);
+                            if (invalidCookies) {
+                                record.MutableResult(0)->SetCookie(1);
+                                record.AddResult()->CopyFrom(record.GetResult(0));
+                                record.MutableResult(1)->SetCookie(Max<ui64>());
+                                record.AddResult()->CopyFrom(record.GetResult(0));
+                                record.MutableResult(2)->ClearCookie();
+                            } else {
+                                // A second reply for an already resolved item must not overwrite it.
+                                auto* duplicate = record.AddResult();
+                                duplicate->SetStatus(NKikimrProto::OK);
+                                duplicate->SetCookie(0);
+                            }
+                            changedReply = true;
                         }
                     }
                     return true;
@@ -1061,22 +1105,27 @@ Y_UNIT_TEST_SUITE(Donor) {
                 const auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(readEdge);
                 env.Runtime->FilterFunction = {};
 
-                UNIT_ASSERT(sawNotYet);
+                UNIT_ASSERT(sawNotYet && changedReply);
                 UNIT_ASSERT_VALUES_EQUAL(res->Get()->Record.GetStatus(), NKikimrProto::OK);
                 UNIT_ASSERT_VALUES_EQUAL(res->Get()->Record.ResultSize(), 1);
                 const auto& item = res->Get()->Record.GetResult(0);
-                UNIT_ASSERT_VALUES_EQUAL(item.GetStatus(), NKikimrProto::OK);
+                UNIT_ASSERT_VALUES_EQUAL(item.GetStatus(), invalidCookies ? NKikimrProto::NOT_YET : NKikimrProto::OK);
                 UNIT_ASSERT_VALUES_EQUAL(item.GetCookie(), cookie);
                 UNIT_ASSERT_VALUES_EQUAL(LogoBlobIDFromLogoBlobID(item.GetBlobID()), id);
                 UNIT_ASSERT(item.GetDoNotKeep() && !item.GetKeep());
-                if (indexOnly) {
+                if (invalidCookies) {
+                    UNIT_ASSERT(!res->Get()->HasBlob(item));
+                } else if (indexOnly) {
                     UNIT_ASSERT(!res->Get()->HasBlob(item));
                     UNIT_ASSERT_VALUES_EQUAL(item.PartsSize(), 1);
                     UNIT_ASSERT_VALUES_EQUAL(item.GetParts(0), vdiskLogoBlobId.PartId());
                 } else {
                     UNIT_ASSERT_VALUES_EQUAL(res->Get()->GetBlobSize(item), info->Type.PartSize(vdiskLogoBlobId));
                 }
-            }
+            };
+            checkRead(false, true);
+            checkRead(false, false);
+            checkRead(true, false);
         });
 
         // Check disk request AsyncRead from donor for replication

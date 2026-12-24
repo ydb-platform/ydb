@@ -93,7 +93,9 @@ namespace NKikimr {
             auto& result = Result->Record;
             for (const auto& item : ev->Get()->Record.GetResult()) {
                 const ui64 index = item.GetCookie();
-                Y_DEBUG_ABORT_UNLESS(UnresolvedItems[index]);
+                if (!item.HasCookie() || index >= result.ResultSize() || !UnresolvedItems.Get(index)) {
+                    continue;
+                }
 
                 auto *res = result.MutableResult(index);
 

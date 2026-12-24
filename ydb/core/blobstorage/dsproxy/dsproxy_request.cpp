@@ -1012,8 +1012,13 @@ namespace NKikimr {
 
     bool TBlobStorageGroupRequestActor::ProcessEvent(TAutoPtr<IEventHandle>& ev, bool suppressCommonErrors) {
         auto processEventKind = [&](auto& record, ui32 type) {
-            if (!record.HasStatus() || !record.HasVDiskID()) { // some mandatory fields are missing
-                return false;
+            const auto& id = record.GetVDiskID();
+            if (!record.HasStatus() || !record.HasVDiskID() || id.GetRing() > Max<ui8>() ||
+                    id.GetDomain() > Max<ui8>() || id.GetVDisk() > Max<ui8>() ||
+                    !Info->IsValidId(VDiskIDFromVDiskID(id))) {
+                ErrorReason = TStringBuilder() << "Invalid status or VDiskID in " << record.GetTypeName();
+                ReplyAndDie(NKikimrProto::ERROR);
+                return true;
             }
             bool setErrorAndPostpone = false;
             bool setRaceToError = false;
@@ -1049,7 +1054,17 @@ namespace NKikimr {
 #define CHECK(T) case TEvBlobStorage::T::EventType: return processEventKind(ev->Get<TEvBlobStorage::T>()->Record, type);
             CHECK(TEvVPutResult);
             CHECK(TEvVMultiPutResult);
-            CHECK(TEvVGetResult);
+            case TEvBlobStorage::EvVGetResult: {
+                const auto* msg = ev->Get<TEvBlobStorage::TEvVGetResult>();
+                for (const auto& item : msg->Record.GetResult()) {
+                    if (item.HasPayloadId() && item.GetPayloadId() >= msg->GetPayloadCount()) {
+                        ErrorReason = "Invalid payload index in TEvVGetResult";
+                        ReplyAndDie(NKikimrProto::ERROR);
+                        return true;
+                    }
+                }
+                return processEventKind(ev->Get<TEvBlobStorage::TEvVGetResult>()->Record, type);
+            }
             CHECK(TEvVBlockResult);
             CHECK(TEvVGetBlockResult);
             CHECK(TEvVCollectGarbageResult);

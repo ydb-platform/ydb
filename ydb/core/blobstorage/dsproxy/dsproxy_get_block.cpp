@@ -19,10 +19,14 @@ class TBlobStorageGroupGetBlockRequest : public TBlobStorageGroupRequestActor {
     void Handle(TEvBlobStorage::TEvVGetBlockResult::TPtr &ev) {
         ProcessReplyFromQueue(ev->Get());
         const NKikimrBlobStorage::TEvVGetBlockResult &record = ev->Get()->Record;
-        Y_ABORT_UNLESS(record.HasStatus());
         NKikimrProto::EReplyStatus status = record.GetStatus();
-        Y_ABORT_UNLESS(record.HasVDiskID());
         const TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
+        if (ev->Cookie != TVDiskIdShort(vdisk).GetRaw() ||
+                (status == NKikimrProto::OK && !record.HasGeneration()) ||
+                (status != NKikimrProto::NODATA && !TGroupQuorumTracker::IsValidStatus(status))) {
+            ErrorReason = "Invalid TEvVGetBlockResult";
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
 
         DSP_LOG_LOG_S(PriorityForStatusInbound(status), "DSPGB01", "Handle TEvVGetBlockResult"
             << " status# " << NKikimrProto::EReplyStatus_Name(status)
@@ -65,7 +69,7 @@ class TBlobStorageGroupGetBlockRequest : public TBlobStorageGroupRequestActor {
             << " node# " << Info->GetActorId(vdiskId).NodeId());
 
         auto msg = std::make_unique<TEvBlobStorage::TEvVGetBlock>(TabletId, vdiskId, Deadline);
-        SendToQueue(std::move(msg), 0);
+        SendToQueue(std::move(msg), TVDiskIdShort(vdiskId).GetRaw());
     }
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {

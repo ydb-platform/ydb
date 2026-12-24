@@ -397,7 +397,7 @@ public:
             pickCursor(SkipBlocksUpTo, info.LastProcessedBlock),
             pickCursor(SkipBarriersUpTo, info.LastProcessedBarrier),
             pickCursor(SkipBlobsUpTo, info.LastProcessedBlob),
-            IgnoreDecommitState, Reverse), 0);
+            IgnoreDecommitState, Reverse), orderNumber);
 
         DSP_LOG_DEBUG_S("BPA03", "Request orderNumber# " << orderNumber << " VDiskId# " << Info->GetVDiskId(orderNumber));
 
@@ -411,7 +411,10 @@ public:
         Result->ReplyBytes += record.ByteSizeLong();
         const TVDiskID vdiskId = VDiskIDFromVDiskID(record.GetVDiskID());
         const ui32 orderNumber = Info->GetTopology().GetOrderNumber(vdiskId);
-        Y_ABORT_UNLESS(orderNumber < PerVDiskInfo.size());
+        if (orderNumber != ev->Cookie) {
+            ErrorReason = "Unexpected VDisk in TEvVAssimilateResult";
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
 
         DSP_LOG_DEBUG_S("BPA02", "Handle TEvVAssimilateResult"
                 << " Status# " << NKikimrProto::EReplyStatus_Name(record.GetStatus())

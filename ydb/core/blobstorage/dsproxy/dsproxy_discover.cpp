@@ -24,7 +24,7 @@ struct TEntryInfo {
     TEntryInfo()
     {}
 
-    void RegisterBlob(const TIngress &ingress, const TBlobStorageGroupInfo *info, const TVDiskID &vdisk,
+    bool RegisterBlob(const TIngress &ingress, const TBlobStorageGroupInfo *info, const TVDiskID &vdisk,
             const TLogoBlobID &fullid) {
         AddIngress(ingress);
         NMatrix::TVectorType localParts = ingress.LocalParts(info->Type);
@@ -33,21 +33,19 @@ struct TEntryInfo {
             for (ui32 partIdx = 0; partIdx < totalPartCount; ++partIdx) {
                 if (localParts.Get(partIdx)) {  // VDisk has local part# partIdx
                     TLogoBlobID blobPartId(fullid, partIdx + 1);
-                    AddPart(info, vdisk, blobPartId);
+                    const auto partIngress = TIngress::CreateIngressWithLocal(&info->GetTopology(), vdisk, blobPartId);
+                    if (!partIngress) {
+                        return false;
+                    }
+                    Present.Merge(*partIngress);
                 }
             }
         }
+        return true;
     }
 
     void AddIngress(const TIngress &ingress) {
         Seen.Merge(ingress);
-    }
-
-    void AddPart(const TBlobStorageGroupInfo *info, const TVDiskID &vdisk, const TLogoBlobID &id) {
-        ui32 partIdx = id.PartId() - 1;
-        Y_ABORT_UNLESS(partIdx < info->Type.TotalPartCount());
-        TIngress partIngress = *TIngress::CreateIngressWithLocal(&info->GetTopology(), vdisk, id);
-        Present.Merge(partIngress);
     }
 };
 
@@ -315,14 +313,14 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
 
         TotalRecieved++;
         NKikimrBlobStorage::TEvVGetBlockResult &record = ev->Get()->Record;
-        Y_ABORT_UNLESS(record.HasStatus());
         const NKikimrProto::EReplyStatus status = record.GetStatus();
 
-        Y_ABORT_UNLESS(record.HasVDiskID());
         const TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
 
-        Y_ABORT_UNLESS(status == NKikimrProto::OK || status == NKikimrProto::NODATA || status == NKikimrProto::ERROR
-            || status == NKikimrProto::VDISK_ERROR_STATE, "status# %" PRIu32, ui32(status));
+        if (ev->Cookie != TVDiskIdShort(vdisk).GetRaw() || (status == NKikimrProto::OK && !record.HasGeneration())) {
+            ErrorReason = "Invalid TEvVGetBlockResult in discover";
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
 
         DSP_LOG_LOG_S(PriorityForStatusInbound(status), "BSD03",
             "Status# " << NKikimrProto::EReplyStatus_Name(status)
@@ -333,12 +331,12 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
         if (status == NKikimrProto::NODATA) {
             // nothing
         } else if (status == NKikimrProto::OK) {
-            Y_ABORT_UNLESS(record.HasGeneration());
             BlockedGen = Max(BlockedGen, record.GetGeneration());
         } else if (status == NKikimrProto::ERROR || status == NKikimrProto::VDISK_ERROR_STATE) {
             ++GetBlockErrors;
         } else {
-            Y_ABORT("status: %s" , NKikimrProto::EReplyStatus_Name(status).data());
+            ErrorReason = "Unexpected TEvVGetBlockResult status in discover";
+            return ReplyAndDie(NKikimrProto::ERROR);
         }
 
         // Not Minimal Restorable, but minimal needed for write to succseed
@@ -358,7 +356,6 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
 
         TotalRecieved++;
         NKikimrBlobStorage::TEvVGetResult &record = ev->Get()->Record;
-        Y_ABORT_UNLESS(record.HasStatus());
         const NKikimrProto::EReplyStatus status = record.GetStatus();
 
         DSP_LOG_DEBUG_S("BSD29", "Handle TEvVGetResult Ignore"
@@ -374,14 +371,15 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
 
         TotalRecieved++;
         NKikimrBlobStorage::TEvVGetResult &record = ev->Get()->Record;
-        Y_ABORT_UNLESS(record.HasStatus());
         const NKikimrProto::EReplyStatus status = record.GetStatus();
 
-        Y_ABORT_UNLESS(record.HasVDiskID());
         const TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
-        Y_ABORT_UNLESS(Info->GetTopology().IsValidId(vdisk), "incorrect VDiskId# %s", vdisk.ToString().data());
-
-        Y_ABORT_UNLESS(status == NKikimrProto::OK || status == NKikimrProto::ERROR || status == NKikimrProto::VDISK_ERROR_STATE);
+        auto it = VDiskInfo.find(ev->Cookie);
+        if (it == VDiskInfo.end() || !it->second.IsMoreRequested || ev->Cookie != TVDiskIdShort(vdisk).GetRaw() ||
+                (status != NKikimrProto::OK && status != NKikimrProto::ERROR && status != NKikimrProto::VDISK_ERROR_STATE)) {
+            ErrorReason = "Unexpected TEvVGetResult in discover";
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
         if (IsIterativeDone) {
             Y_ABORT_UNLESS(TotalRecieved < TotalSent);
             return;
@@ -391,7 +389,7 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
         // todo: reconfigurable channels
         VGetBlockedGen = Max(VGetBlockedGen, record.GetBlockedGeneration());
 
-        TVDiskInfo &vDiskData = VDiskInfo.at(TVDiskIdShort(vdisk).GetRaw());
+        TVDiskInfo &vDiskData = it->second;
 
         DSP_LOG_LOG_S(PriorityForStatusInbound(status), "BSD07", "Handle TEvVGetResult"
             << " Status# " << NKikimrProto::EReplyStatus_Name(status)
@@ -414,22 +412,35 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
         }
         for (ui32 i = 0, e = (ui32)record.ResultSize(); i != e; ++i) {
             const NKikimrBlobStorage::TQueryResult &result = record.GetResult(i);
-            Y_ABORT_UNLESS(result.HasStatus());
+            if (!result.HasStatus()) {
+                ErrorReason = "Missing item status in discover TEvVGetResult";
+                return ReplyAndDie(NKikimrProto::ERROR);
+            }
             NKikimrProto::EReplyStatus recordStatus = result.GetStatus();
             if (recordStatus == NKikimrProto::ERROR || recordStatus == NKikimrProto::VDISK_ERROR_STATE) {
                 replyStatus = NKikimrProto::ERROR;
                 vDiskData.IsError = true;
                 break;
             } else if (recordStatus == NKikimrProto::NOT_YET || recordStatus == NKikimrProto::OK) {
-                Y_ABORT_UNLESS(result.HasBlobID());
-                TLogoBlobID id = LogoBlobIDFromLogoBlobID(result.GetBlobID());
-                Y_ABORT_UNLESS(result.HasIngress());
+                if (!result.HasBlobID() || !result.HasIngress()) {
+                    ErrorReason = "Missing blob id or ingress in discover TEvVGetResult";
+                    return ReplyAndDie(NKikimrProto::ERROR);
+                }
+                const TLogoBlobID id = LogoBlobIDFromLogoBlobID(result.GetBlobID());
+                if (!id || !id.BlobSize() || id.PartId() || !TErasureType::IsCrcModeValid(id.CrcMode()) ||
+                        id > vDiskData.nextLogoBlobId ||
+                        id < TLogoBlobID(TabletId, MinGeneration, 0, 0, 0, 0) ||
+                        (!vDiskData.Blobs.empty() && id >= vDiskData.Blobs.back().Id)) {
+                    ErrorReason = "Invalid blob id or order in discover TEvVGetResult";
+                    return ReplyAndDie(NKikimrProto::ERROR);
+                }
                 TIngress ingress(result.GetIngress());
                 vDiskData.Blobs.emplace_back(id, ingress);
             } else if (recordStatus == NKikimrProto::NODATA) {
                 vDiskData.IsAllRead = true;
             } else {
-                Y_ABORT("status: %s" , NKikimrProto::EReplyStatus_Name(recordStatus).data());
+                ErrorReason = "Unexpected item status in discover TEvVGetResult";
+                return ReplyAndDie(NKikimrProto::ERROR);
             }
         }
         if (record.ResultSize() < vDiskData.LastRequestSize && !vDiskData.IsError && !record.GetIsRangeOverflow()) {
@@ -533,7 +544,11 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
                             TVDiskID vDiskId(Info->CreateVDiskID(vId));
                             TIngress ingress = curVDisk.Blobs[blobIdx].Ingress;
                             TEntryInfo &entry = GroupResponseTracker.EntryInfo[fullid];
-                            entry.RegisterBlob(ingress, Info.Get(), vDiskId, fullid);
+                            if (!entry.RegisterBlob(ingress, Info.Get(), vDiskId, fullid)) {
+                                ErrorReason = "Invalid local parts in discover TEvVGetResult";
+                                ReplyAndDie(NKikimrProto::ERROR);
+                                return false;
+                            }
                         } else {
                             break;
                         }

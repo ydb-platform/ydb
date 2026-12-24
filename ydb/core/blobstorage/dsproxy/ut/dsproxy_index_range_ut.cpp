@@ -190,6 +190,84 @@ void CheckPut(const TMirror3dcGroupState& realms, const TCounts& failures, NKiki
 } // namespace
 
 Y_UNIT_TEST_SUITE(TDSProxyIndexRestoreGet) {
+    Y_UNIT_TEST(MalformedIndexReplies) {
+        TTestBasicRuntime runtime;
+        SetupRuntime(runtime);
+        TDSProxyEnv env;
+        env.Configure(runtime, TBlobStorageGroupType::ErasureNone, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+        TTestState state(runtime, env.Info);
+        const TLogoBlobID first(123456, 1, 1, 0, 8, 1);
+        const TLogoBlobID last(123456, 1, 1, 0, 8, 2);
+        for (auto operation : {ERead::Range, ERead::Index, ERead::VerifyKeep}) {
+            const bool range = operation == ERead::Range;
+            auto check = [&](const std::function<void(NKikimrBlobStorage::TEvVGetResult&)>& corrupt, bool reverse = false) {
+                if (range) {
+                    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+                        NActors::NewEvent<TEvBlobStorage::TEvRange>(first.TabletID(), reverse ? last : first,
+                            reverse ? first : last, false, TInstant::Max(), true)));
+                } else {
+                    using TGet = TEvBlobStorage::TEvGet;
+                    TArrayHolder<TGet::TQuery> queries(new TGet::TQuery[2]);
+                    queries[0].Set(first);
+                    queries[1].Set(last);
+                    auto get = NActors::MakeEventUnique<TGet>(queries, 2, TInstant::Max(), NKikimrBlobStorage::FastRead, true, true);
+                    get->VerifyKeepFlags = operation == ERead::VerifyKeep;
+                    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, get.release()));
+                }
+                auto request = state.GrabEventPtr<TEvBlobStorage::TEvVGet>();
+                auto reply = state.CreateEventResultPtr(request, NKikimrProto::OK);
+                auto& record = reply->Get()->Record;
+                if (range) {
+                    reply->Get()->AddResult(NKikimrProto::OK, reverse ? last : first);
+                    reply->Get()->AddResult(NKikimrProto::OK, reverse ? first : last);
+                } else {
+                    record.SetCookie(request->Get()->Record.GetCookie());
+                    for (const auto& query : request->Get()->Record.GetExtremeQueries()) {
+                        const ui64 cookie = query.GetCookie();
+                        reply->Get()->AddResult(NKikimrProto::NODATA, LogoBlobIDFromLogoBlobID(query.GetId()), &cookie);
+                    }
+                }
+                UNIT_ASSERT_VALUES_EQUAL(record.ResultSize(), 2);
+                corrupt(record);
+                runtime.Send(reply.Release());
+                if (range) {
+                    auto result = state.GrabEventPtr<TEvBlobStorage::TEvRangeResult>();
+                    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
+                    UNIT_ASSERT(!result->Get()->ErrorReason.empty());
+                    UNIT_ASSERT(result->Get()->Responses.empty());
+                } else {
+                    auto result = state.GrabEventPtr<TEvBlobStorage::TEvGetResult>();
+                    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
+                    UNIT_ASSERT(!result->Get()->ErrorReason.empty());
+                    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Responses[0].Status, NKikimrProto::ERROR);
+                    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Responses[1].Status, NKikimrProto::ERROR);
+                }
+            };
+            check([](auto& r) { r.SetStatus(NKikimrProto::NOT_YET); });
+            check([](auto& r) { r.MutableResult(1)->ClearStatus(); });
+            check([](auto& r) { r.MutableResult(1)->SetStatus(NKikimrProto::ALREADY); });
+            check([](auto& r) { r.MutableResult(1)->ClearBlobID(); });
+            check([&](auto& r) { LogoBlobIDFromLogoBlobID(TLogoBlobID(last, 1), r.MutableResult(1)->MutableBlobID()); });
+            check([](auto& r) { r.MutableResult(1)->AddParts(0); });
+            check([](auto& r) { r.MutableResult(1)->AddParts(2); });
+            if (range) {
+                for (bool reverse : {false, true}) {
+                    check([](auto& r) { r.MutableResult()->SwapElements(0, 1); }, reverse);
+                }
+            } else {
+                check([](auto& r) { r.ClearCookie(); });
+                check([](auto& r) { r.SetCookie(0); });
+                check([](auto& r) { r.SetCookie(2); });
+                check([](auto& r) { r.MutableResult(0)->ClearCookie(); });
+                check([](auto& r) { r.MutableResult(1)->SetCookie(2); });
+                check([](auto& r) { r.MutableResult(0)->SetCookie(ui64(1) << 32); });
+                check([&](auto& r) { LogoBlobIDFromLogoBlobID(first, r.MutableResult(1)->MutableBlobID()); });
+                check([](auto& r) { *r.MutableResult(1) = r.GetResult(0); });
+                check([](auto& r) { r.MutableResult()->RemoveLast(); });
+            }
+        }
+    }
+
     Y_UNIT_TEST(DoNotKeepOverridesKeepAcrossDisks) {
         const TMirror3dcGroupState normal{NKikimrBlobStorage::TGroupState::NORMAL,
             {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}};

@@ -405,12 +405,22 @@ namespace NKikimr {
                         Y_VERIFY_S(cookie == CurPosIdx || (CurPosIdx && cookie == CurPosIdx - 1), ReplCtx->VCtx->VDiskLogPrefix
                                << "i# " << i << " cookie# " << cookie << " CurPosIdx " << CurPosIdx);
 
-                        // ensure we received correctly ordered LogoBlob ID
                         const TLogoBlobID id = LogoBlobIDFromLogoBlobID(q.GetBlobID());
-                        const TLogoBlobID genId = Ids[cookie].Id.PartId() ? id : TLogoBlobID(id, 0);
-                        Y_VERIFY_S(genId == Ids[cookie].Id, ReplCtx->VCtx->VDiskLogPrefix);
+                        const TLogoBlobID& requested = Ids[cookie].Id;
                         if (CurPosIdx == cookie)
                             ++CurPosIdx;
+
+                        if ((requested.PartId() ? id : id.FullID()) != requested ||
+                                (q.GetStatus() == NKikimrProto::OK && (!id.PartId() || id.PartId() > GType.TotalPartCount()))) {
+                            YDB_LOG_ERROR(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "Invalid blob part in replication reply"),
+                                {"marker", "BSVR44"},
+                                {"blobId", id},
+                                {"requested", requested});
+                            HasTransientErrors = true;
+                            ++Stat.LogoBlobNotOK;
+                            portion.DataPortion.AddError(requested, NKikimrProto::ERROR);
+                            continue;
+                        }
 
                         if (q.GetStatus() == NKikimrProto::OK) {
                             Y_VERIFY_DEBUG_S(msg->HasBlob(q), ReplCtx->VCtx->VDiskLogPrefix);

@@ -56,12 +56,16 @@ namespace NKikimr {
             return str.Str();
         }
 
+        static bool IsValidStatus(NKikimrProto::EReplyStatus status) {
+            return status == NKikimrProto::OK || status == NKikimrProto::ERROR ||
+                status == NKikimrProto::VDISK_ERROR_STATE || status == NKikimrProto::OUT_OF_SPACE;
+        }
+
         NKikimrProto::EReplyStatus ProcessReply(const TVDiskID& from, NKikimrProto::EReplyStatus status) {
             // should be handled in CheckForTermErrors
             Y_ABORT_UNLESS(status != NKikimrProto::RACE && status != NKikimrProto::BLOCKED && status != NKikimrProto::DEADLINE);
 
-            Y_ABORT_UNLESS(status == NKikimrProto::OK || status == NKikimrProto::ERROR ||
-                status == NKikimrProto::VDISK_ERROR_STATE || status == NKikimrProto::OUT_OF_SPACE,
+            Y_ABORT_UNLESS(IsValidStatus(status),
                 "unexpected status# %s", NKikimrProto::EReplyStatus_Name(status).data());
 
             const auto& mask = TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), from);

@@ -22,6 +22,70 @@ void SendDiscover(TTestBasicRuntime& runtime, const TDSProxyEnv& env, const TTes
             tabletId, 1, true, false, TInstant::Max(), 0, true)), 0, true);
 }
 
+Y_UNIT_TEST(MalformedDiscoverGetBlock) {
+    for (auto erasure : {TErasureType::Erasure4Plus2Block, TErasureType::ErasureMirror3dc}) {
+        for (auto status : {NKikimrProto::OK, NKikimrProto::NOT_YET}) {
+            TTestBasicRuntime runtime;
+            SetupRuntime(runtime);
+            TDSProxyEnv env;
+            env.Configure(runtime, TBlobStorageGroupType(erasure), 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+            TTestState state(runtime, env.Info);
+            const ui64 tabletId = 123456;
+            runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+                NActors::NewEvent<TEvBlobStorage::TEvDiscover>(tabletId, 1, false, true, TInstant::Max(), 0, true)), 0, true);
+            auto request = state.GrabEventPtr<TEvBlobStorage::TEvVGetBlock>();
+            auto reply = state.CreateEventResultPtr(request, status, tabletId);
+            UNIT_ASSERT(!reply->Get()->Record.HasGeneration());
+            runtime.Send(reply.Release());
+
+            auto result = state.GrabEventPtr<TEvBlobStorage::TEvDiscoverResult>();
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
+            UNIT_ASSERT(result->Get()->ErrorReason);
+        }
+    }
+}
+
+Y_UNIT_TEST(MalformedDiscoverIndex) {
+    for (auto erasure : {TErasureType::Erasure4Plus2Block, TErasureType::ErasureMirror3dc, TErasureType::ErasureMirror3of4}) {
+        const TBlobStorageGroupType type(erasure);
+        const TLogoBlobID id(123456, 1, 2, 0, 16, 0);
+        const auto check = [&](const std::function<void(NKikimrBlobStorage::TEvVGetResult&)>& corrupt) {
+            TTestBasicRuntime runtime;
+            SetupRuntime(runtime);
+            TDSProxyEnv env;
+            env.Configure(runtime, type, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+            TTestState state(runtime, env.Info);
+            SendDiscover(runtime, env, state, id.TabletID());
+
+            auto request = state.GrabEventPtr<TEvBlobStorage::TEvVGet>();
+            auto reply = state.CreateEventResultPtr(request, NKikimrProto::OK);
+            const ui64 ingress = 0;
+            reply->Get()->AddResult(NKikimrProto::OK, id, nullptr, &ingress);
+            corrupt(reply->Get()->Record);
+            runtime.Send(reply.Release());
+
+            auto result = state.GrabEventPtr<TEvBlobStorage::TEvDiscoverResult>();
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
+            UNIT_ASSERT(result->Get()->ErrorReason);
+        };
+
+        check([](auto& r) { r.MutableVDiskID()->SetRing(9); });
+        check([](auto& r) { r.MutableVDiskID()->SetDomain(!r.GetVDiskID().GetDomain()); });
+        check([](auto& r) { r.SetStatus(NKikimrProto::NOT_YET); });
+        check([](auto& r) { r.MutableResult(0)->ClearStatus(); });
+        check([](auto& r) { r.MutableResult(0)->SetStatus(NKikimrProto::ALREADY); });
+        check([](auto& r) { r.MutableResult(0)->ClearBlobID(); });
+        check([&](auto& r) { LogoBlobIDFromLogoBlobID(TLogoBlobID(id, 1), r.MutableResult(0)->MutableBlobID()); });
+        check([](auto& r) { r.AddResult()->CopyFrom(r.GetResult(0)); });
+        if (erasure == TErasureType::ErasureMirror3of4) {
+            check([](auto& r) { r.MutableResult(0)->AddParts(0); });
+            check([&](auto& r) { r.MutableResult(0)->AddParts(type.TotalPartCount() + 1); });
+        } else {
+            check([](auto& r) { r.MutableResult(0)->ClearIngress(); });
+        }
+    }
+}
+
 void CheckMirror3of4PendingPages(NKikimrProto::EReplyStatus firstPageStatus, bool trailingFailures = true) {
     TBlobStorageGroupType type(TErasureType::ErasureMirror3of4);
     TTestBasicRuntime runtime;

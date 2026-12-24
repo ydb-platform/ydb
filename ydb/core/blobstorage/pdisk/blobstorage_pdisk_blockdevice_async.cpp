@@ -999,9 +999,7 @@ protected:
         FlightControl.Initialize(PCtx->PDiskLogPrefix);
 
         TString errStr = TDeviceMode::Validate(Flags);
-        if (errStr) {
-            Y_FAIL_S(IoContext->GetPDiskInfo() << " Error in device flags: " << errStr);
-        }
+        Y_ENSURE(!errStr, PCtx->PDiskLogPrefix << " Error in device flags: " << errStr);
 
         Y_VERIFY_S(PCtx->ActorSystem->AppData<TAppData>(), PCtx->PDiskLogPrefix);
         Y_VERIFY_S(PCtx->ActorSystem->AppData<TAppData>()->IoContextFactory, PCtx->PDiskLogPrefix);
@@ -1650,10 +1648,10 @@ IBlockDevice* CreateRealBlockDeviceWithDefaults(const TString &path, TPDiskMon &
         TIntrusivePtr<TSectorMap> sectorMap, TActorSystem *actorSystem,
         TPDisk * const pdisk, bool readOnly, bool useBytesFlightControl,
         std::optional<TCpuMask> threadAffinity) {
-    IBlockDevice *device = CreateRealBlockDevice(path, mon, 0, 0, 4, flags, 8, 1, sectorMap, 512ull << 10,
-            pdisk, readOnly, useBytesFlightControl, std::move(threadAffinity));
+    THolder<IBlockDevice> device(CreateRealBlockDevice(path, mon, 0, 0, 4, flags, 8, 1, sectorMap, 512ull << 10,
+            pdisk, readOnly, useBytesFlightControl, std::move(threadAffinity)));
     device->Initialize(std::make_shared<TPDiskCtx>(actorSystem));
-    return device;
+    return device.Release();
 }
 
 } // NPDisk

@@ -188,6 +188,18 @@ void RunWriteTestWithSectorMap(NSectorMap::EDiskMode diskMode, ui64 diskSize, ui
 
 Y_UNIT_TEST_SUITE(TBlockDeviceTest) {
 
+    Y_UNIT_TEST(InvalidDeviceFlags) {
+        TPDiskMon mon(new ::NMonitoring::TDynamicCounters, 0, nullptr);
+        TActorSystemCreator creator;
+        auto create = [&](TDeviceMode::TFlags flags) {
+            return THolder<IBlockDevice>(CreateRealBlockDeviceWithDefaults("", mon, flags, nullptr, creator.GetActorSystem()));
+        };
+        UNIT_ASSERT_EXCEPTION_CONTAINS(create(TDeviceMode::UseShmem), yexception,
+                "Error in device flags: PDisk on shared memory is not supported now");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(create(TDeviceMode::UseSpdk | TDeviceMode::UseShmem), yexception,
+                "Error in device flags: Spdk cannot be used on top of shmem device");
+    }
+
     Y_UNIT_TEST(TestDeviceWithSubmitGetThread) {
         const TIntrusivePtr<::NMonitoring::TDynamicCounters> counters = new ::NMonitoring::TDynamicCounters;
         THolder<TPDiskMon> mon(new TPDiskMon(counters, 0, nullptr));

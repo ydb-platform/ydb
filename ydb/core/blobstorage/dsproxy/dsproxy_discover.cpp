@@ -569,18 +569,24 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
                         << " partCount# " << partCount
                         << " seenPartCount# " << seenPartCount);
 
+                // the failed disks may have parts of the blob the other ones don't know about
+                TSubgroupPartLayout possibleLayout = TSubgroupPartLayout::CreateFromIngress(entryInfo.Seen, Info->Type);
                 ui32 errorDomains = 0;
-                if (partCount >= minimalRestorableParts) {
-                    TBlobStorageGroupInfo::TServiceIds vDisksSvc;
-                    TBlobStorageGroupInfo::TVDiskIds vDisksId;
-                    Info->PickSubgroup(logoBlobId.Hash(), &vDisksId, &vDisksSvc);
-                    for (ui32 idx = 0; idx < subgroupSize; ++idx) {
-                        const TVDiskID &id = vDisksId[idx];
-                        if (VDiskInfo.at(TVDiskIdShort(id).GetRaw()).IsError) {
-                            errorDomains++;
+                TBlobStorageGroupInfo::TServiceIds vDisksSvc;
+                TBlobStorageGroupInfo::TVDiskIds vDisksId;
+                Info->PickSubgroup(logoBlobId.Hash(), &vDisksId, &vDisksSvc);
+                for (ui32 idx = 0; idx < subgroupSize; ++idx) {
+                    const TVDiskID &id = vDisksId[idx];
+                    if (VDiskInfo.at(TVDiskIdShort(id).GetRaw()).IsError) {
+                        errorDomains++;
+                        for (ui32 partIdx = 0; partIdx < totalPartCount; ++partIdx) {
+                            if (Info->Type.PartFits(partIdx + 1, idx)) {
+                                possibleLayout.AddItem(idx, partIdx, Info->Type);
+                            }
                         }
                     }
                 }
+                const ui32 possiblePartCount = possibleLayout.CountEffectiveReplicas(Info->Type);
 
                 TBlobStorageGroupInfo::EBlobState blobState = Info->BlobState(partCount, errorDomains);
 
@@ -640,14 +646,16 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
                     // TIMEOUT also may mean that no definite answer can be obtained
                     return true;
                 }
-                if (seenPartCount == totalPartCount) {
-                    // A valid set of parts was seen, so, the blob must be considered present.
+                if (possiblePartCount == totalPartCount) {
+                    // A valid set of parts was seen, except for the ones the failed disks may have, so, the blob must be
+                    // considered present.
                     // We must restore the blob.
                     // Since we got here, restoring the lob is impossible and we are about to move on to the next one.
                     // Reply with error to celebrate the impossible state we are in.
                     TStringStream str;
                     str << "It's currently impossible to restore the blob, logoBlobId# " << logoBlobId
                         << " seenPartCount# " << seenPartCount
+                        << " possiblePartCount# " << possiblePartCount
                         << " partCount# " << partCount
                         << " unknownCount# " << unknownCount
                         << " minimalRestorableParts# " << minimalRestorableParts

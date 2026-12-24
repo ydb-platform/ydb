@@ -4566,16 +4566,16 @@ partitioning_settings {
             }
         };
 
-        request(NActors::NewEvent<TEvDataShard::TEvStoreS3UploadId>(sender, uploadTxId, uploadId));
+        request(new TEvDataShard::TEvStoreS3UploadId(sender, uploadTxId, uploadId));
 
         auto replaceParts = [&](EStatus status, TVector<TString> parts, bool reboot = true) {
-            const auto upload = request(NActors::NewEvent<TEvDataShard::TEvChangeS3UploadStatus>(
+            const auto upload = request(new TEvDataShard::TEvChangeS3UploadStatus(
                 sender, uploadTxId, status, TVector<TString>(parts)));
             checkUpload(upload, status, parts);
 
             if (reboot) {
                 RebootTablet(Runtime(), shardId, Runtime().AllocateEdgeActor());
-                checkUpload(request(NActors::NewEvent<TEvDataShard::TEvGetS3Upload>(sender, uploadTxId)), status, parts);
+                checkUpload(request(new TEvDataShard::TEvGetS3Upload(sender, uploadTxId)), status, parts);
             }
         };
 
@@ -4588,11 +4588,11 @@ partitioning_settings {
         replaceParts(EStatus::UploadParts, {}, false);
         replaceParts(EStatus::Complete, {"retry-1"});
 
-        request(NActors::NewEvent<TEvDataShard::TEvChangeS3UploadStatus>(sender, uploadTxId, EStatus::Abort, "old-error"));
+        request(new TEvDataShard::TEvChangeS3UploadStatus(sender, uploadTxId, EStatus::Abort, "old-error"));
         uploadId = "replacement-upload";
-        checkUpload(request(NActors::NewEvent<TEvDataShard::TEvStoreS3UploadId>(sender, uploadTxId, uploadId)), EStatus::UploadParts, {});
+        checkUpload(request(new TEvDataShard::TEvStoreS3UploadId(sender, uploadTxId, uploadId)), EStatus::UploadParts, {});
         RebootTablet(Runtime(), shardId, Runtime().AllocateEdgeActor());
-        checkUpload(request(NActors::NewEvent<TEvDataShard::TEvGetS3Upload>(sender, uploadTxId)), EStatus::UploadParts, {});
+        checkUpload(request(new TEvDataShard::TEvGetS3Upload(sender, uploadTxId)), EStatus::UploadParts, {});
     }
 
     enum class EMultipartRestartReboot {

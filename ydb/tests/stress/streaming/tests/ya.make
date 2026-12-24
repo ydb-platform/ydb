@@ -13,9 +13,14 @@ ENV(YDB_USE_IN_MEMORY_PDISKS=true)
 ENV(YDB_TEST_PATH="ydb/tests/stress/streaming/streaming")
 
 TEST_SRCS(
+    test_exactly_once.py
     test_read_from.py
     test_streamlookup.py
     test_workload.py
+)
+
+PY_SRCS(
+    fixtures.py
 )
 
 REQUIREMENTS(

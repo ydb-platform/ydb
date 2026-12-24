@@ -30,10 +30,10 @@ On Ubuntu and Windows, download the package from [release 3.31.0](https://github
 
 - macOS 26 or later (Apple Silicon)
 
-  [Homebrew](https://brew.sh/) builds the driver from `main` and installs iODBC.
+  [Homebrew](https://brew.sh/) installs the prebuilt driver and iODBC.
 
   ```bash
-  brew tap ydb-platform/ydb-cpp-sdk https://github.com/ydb-platform/ydb-cpp-sdk.git && brew install --HEAD ydb-platform/ydb-cpp-sdk/ydb-odbc
+  brew tap ydb-platform/ydb-cpp-sdk https://github.com/ydb-platform/ydb-cpp-sdk.git && brew install ydb-platform/ydb-cpp-sdk/ydb-odbc
   ```
 
 {% endlist %}

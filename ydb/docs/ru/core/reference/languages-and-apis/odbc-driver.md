@@ -30,10 +30,10 @@
 
 - macOS 26 и новее (Apple Silicon)
 
-  [Homebrew](https://brew.sh/) соберёт драйвер из ветки `main` и установит iODBC.
+  [Homebrew](https://brew.sh/) установит готовый драйвер и iODBC.
 
   ```bash
-  brew tap ydb-platform/ydb-cpp-sdk https://github.com/ydb-platform/ydb-cpp-sdk.git && brew install --HEAD ydb-platform/ydb-cpp-sdk/ydb-odbc
+  brew tap ydb-platform/ydb-cpp-sdk https://github.com/ydb-platform/ydb-cpp-sdk.git && brew install ydb-platform/ydb-cpp-sdk/ydb-odbc
   ```
 
 {% endlist %}

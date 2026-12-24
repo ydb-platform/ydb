@@ -116,7 +116,6 @@ private:
             // Only Map/Read protect metadata keys.
             // Seed before propagation so retained definitions keep their inputs.
             if (!PruneKeyColumns && (op.Kind == EOperator::Map || op.Kind == EOperator::Source)) {
-                Y_ENSURE(op.Props.Metadata, "Key-preserving liveness requires metadata");
                 live = op.Props.Metadata->KeyColumns.Unordered();
             }
         }

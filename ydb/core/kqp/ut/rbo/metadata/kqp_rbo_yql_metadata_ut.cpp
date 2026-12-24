@@ -558,7 +558,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto read = f.Read({id, payload});
         read->Props.Metadata.emplace();
         read->Props.Metadata->KeyColumns = {id};
-        read->Props.Metadata->ShuffledByColumns = {id};
+        read->Props.Metadata->ShuffledByColumns = TOrderedIUs<>{id};
         auto map = f.Copies(std::move(read), {{alias, id}});
         map->ComputeMetadata(f.RboCtx, f.Props);
         UNIT_ASSERT(map->Props.Metadata);
@@ -566,22 +566,275 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT(map->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{id});
     }
 
+    Y_UNIT_TEST(ReadShuffleMetadata) {
+        NTests::TIdTestContext f;
+        auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+        table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+        table.Metadata->DoesExist = true;
+        table.Metadata->PartitionedByColumns = {"b", "a"};
+        const auto a = f.Id("a"), b = f.Id("b");
+        const auto check = [&](EKikimrTableKind kind, NYql::EStorageType storage, TUnorderedIUs columns,
+                               std::optional<TOrderedIUs<>> expected) {
+            table.Metadata->Kind = kind;
+            auto read = f.Read(std::move(columns));
+            read->StorageType = storage;
+            read->Props.StageId = f.Props.StageGraph.AddSourceStage(storage).Id();
+            f.Props.ColumnLineage.Clear();
+            read->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT(read->Props.Metadata->ShuffledByColumns == expected);
+        };
+        check(EKikimrTableKind::Datashard, NYql::EStorageType::RowStorage, {a, b}, std::nullopt);
+        check(EKikimrTableKind::Olap, NYql::EStorageType::ColumnStorage, {a, b}, TOrderedIUs<>{b, a});
+        check(EKikimrTableKind::Olap, NYql::EStorageType::ColumnStorage, {a}, std::nullopt);
+        table.Metadata->PartitionedByColumns.clear();
+        check(EKikimrTableKind::Olap, NYql::EStorageType::ColumnStorage, {a}, TOrderedIUs<>{});
+    }
+
+    Y_UNIT_TEST(MapAndStreamLookupPreserveInputShuffle) {
+        NTests::TIdTestContext f;
+        auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+        table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+        table.Metadata->DoesExist = true;
+        table.Metadata->KeyColumnNames = {"key"};
+        const auto key = f.Id("key"), other = f.Id("other");
+        auto input = f.Read({key, other});
+        input->Props.Metadata.emplace();
+        auto filter = MakeIntrusive<TOpFilter>(input, f.Pos, f.Constant());
+        auto lookup = MakeIntrusive<TOpTableLookup>(filter, f.Pos, input->TableCallable,
+            TUnorderedIUs{}, TOpTableLookup::TLookupKeys{{key, "key"}}, "Inner", std::nullopt);
+        auto& graph = f.Props.StageGraph;
+        const auto& producer = graph.AddStage();
+        const auto& middle = graph.AddStage();
+        const auto& consumer = graph.AddStage();
+        input->Props.StageId = producer.Id();
+        filter->Props.StageId = middle.Id();
+        lookup->Props.StageId = consumer.Id();
+        f.Props.BindStageInput(*filter, 0, graph.Connect(producer, middle, MakeIntrusive<TMapConnection>(0)));
+        f.Props.BindStageInput(*lookup, 0, graph.Connect(middle, consumer,
+            MakeIntrusive<TStreamLookupConnection>(0, input->TableCallable, TExprNode::TPtr{})));
+        const auto check = [&](std::optional<TOrderedIUs<>> shuffle) {
+            input->Props.Metadata->ShuffledByColumns = shuffle;
+            filter->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT(filter->Props.Metadata->ShuffledByColumns == shuffle);
+            lookup->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT(lookup->Props.Metadata->ShuffledByColumns == shuffle);
+        };
+        check(std::nullopt);
+        check(TOrderedIUs<>{});
+        check(TOrderedIUs<>{other, key});
+    }
+
+    Y_UNIT_TEST(UnionAllShuffleDependsOnParallelConnections) {
+        NTests::TIdTestContext f;
+        const auto a = f.Id(), b = f.Id(), output = f.Id();
+        auto left = f.Read({a}), right = f.Read({b});
+        left->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{a};
+        right->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{b};
+        auto op = f.Union(left, right, {{output, a, b}});
+        const auto check = [&](std::optional<TOrderedIUs<>> expected) {
+            op->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT(op->Props.Metadata->ShuffledByColumns == expected);
+        };
+        f.Config->SetEnableParallelUnionAllConnectionsForExtend(false);
+        check(TOrderedIUs<>{});
+        f.Config->SetEnableParallelUnionAllConnectionsForExtend(true);
+        check(std::nullopt);
+
+        // Physical connections take precedence over the configuration.
+        auto& graph = f.Props.StageGraph;
+        const auto& lhs = graph.AddStage();
+        const auto& rhs = graph.AddStage();
+        const auto& consumer = graph.AddStage();
+        left->Props.StageId = lhs.Id();
+        right->Props.StageId = rhs.Id();
+        op->Props.StageId = consumer.Id();
+        auto& first = graph.Connect(lhs, consumer, MakeIntrusive<TUnionAllConnection>(0));
+        auto& second = graph.Connect(rhs, consumer, MakeIntrusive<TUnionAllConnection>(0));
+        f.Props.BindStageInput(*op, 0, first);
+        f.Props.BindStageInput(*op, 1, second);
+        check(TOrderedIUs<>{});
+        second.ReplaceConnection(MakeIntrusive<TUnionAllConnection>(0, true));
+        check(std::nullopt);
+        first.ReplaceConnection(MakeIntrusive<TUnionAllConnection>(0, true));
+        check(std::nullopt);
+    }
+
     Y_UNIT_TEST(SharedReadGatherClearsPartitioning) {
         NTests::TIdTestContext f;
         const auto id = f.Id("id");
         auto read = f.Read({id});
-        read->Props.Metadata.emplace().ShuffledByColumns = {id};
+        read->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{id};
         auto hub = TReplicate::Create(read, f.Pos, f.Props.InfoUnitRegistry);
-        auto replicateOutput = hub->AddOutput();
-        replicateOutput->ComputeMetadata(f.RboCtx, f.Props);
-        UNIT_ASSERT(replicateOutput->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{id});
+        auto first = hub->AddOutput(), second = hub->AddOutput();
+        first->ComputeMetadata(f.RboCtx, f.Props);
+        second->ComputeMetadata(f.RboCtx, f.Props);
+        const auto secondId = second->GetRebindings().At(id);
 
-        auto map = f.Copies(replicateOutput, {{f.Id(), id}});
-        auto filter = MakeIntrusive<TOpFilter>(replicateOutput, f.Pos, f.Constant());
+        auto map = f.Copies(first, {{f.Id(), id}});
+        auto filter = MakeIntrusive<TOpFilter>(second, f.Pos, f.Constant());
+        const auto check = [&](TOrderedIUs<> mapKeys, TOrderedIUs<> filterKeys) {
+            map->ComputeMetadata(f.RboCtx, f.Props);
+            filter->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT(map->Props.Metadata->ShuffledByColumns == mapKeys);
+            UNIT_ASSERT(filter->Props.Metadata->ShuffledByColumns == filterKeys);
+            UNIT_ASSERT(first->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{id});
+            UNIT_ASSERT(second->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{secondId});
+        };
+        check({id}, {secondId});
+
+        auto& graph = f.Props.StageGraph;
+        const auto& producer = graph.AddStage();
+        read->Props.StageId = first->Props.StageId = second->Props.StageId = producer.Id();
+        map->Props.StageId = filter->Props.StageId = producer.Id();
+        check({id}, {secondId});
+
+        const auto& consumer = graph.AddStage();
+        map->Props.StageId = filter->Props.StageId = consumer.Id();
+        auto& mapEdge = graph.Connect(producer, consumer, MakeIntrusive<TUnionAllConnection>(0));
+        auto& filterEdge = graph.Connect(producer, consumer, MakeIntrusive<TUnionAllConnection>(1));
+        f.Props.BindStageInput(*map, 0, mapEdge);
+        f.Props.BindStageInput(*filter, 0, filterEdge);
+        check({}, {});
+
+        mapEdge.ReplaceConnection(MakeIntrusive<TUnionAllConnection>(0, true));
         map->ComputeMetadata(f.RboCtx, f.Props);
+        UNIT_ASSERT(!map->Props.Metadata->ShuffledByColumns);
+        mapEdge.ReplaceConnection(MakeIntrusive<TMapConnection>(0));
+        check({id}, {});
+        filterEdge.ReplaceConnection(MakeIntrusive<TMapConnection>(1));
+        mapEdge.ReplaceConnection(MakeIntrusive<TBroadcastConnection>(0));
+        check({}, {secondId});
+        filterEdge.ReplaceConnection(MakeIntrusive<TMergeConnection>(TSortIUs{{secondId, {true, true}}}, 1));
+        check({}, {});
+        mapEdge.ReplaceConnection(MakeIntrusive<TMaterializeConnection>(false, 0));
+        map->ComputeMetadata(f.RboCtx, f.Props);
+        UNIT_ASSERT(!map->Props.Metadata->ShuffledByColumns);
+    }
+
+    Y_UNIT_TEST(JoinMetadataUsesBoundInputShuffle) {
+        NTests::TIdTestContext f;
+        const auto a = f.Id(), b = f.Id(), x = f.Id(), y = f.Id();
+        auto left = f.Read({a, b}), right = f.Read({x, y});
+        left->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{a};
+        right->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{x};
+        auto& graph = f.Props.StageGraph;
+        const auto& producer = graph.AddStage();
+        const auto& consumer = graph.AddStage();
+        left->Props.StageId = right->Props.StageId = producer.Id();
+        // Parallel edges are bound by child index, independent of insertion order.
+        const auto& rhs = graph.Connect(producer, consumer, MakeIntrusive<TShuffleConnection>(TOrderedIUs<>{y, x}, 1));
+        const auto& lhs = graph.Connect(producer, consumer, MakeIntrusive<TShuffleConnection>(TOrderedIUs<>{b, a}, 0));
+        const auto check = [&](const TString& kind, std::optional<TOrderedIUs<>> expected) {
+            auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, kind, TJoinIUs{{a, x}, {b, y}});
+            join->Props.StageId = consumer.Id();
+            f.Props.BindStageInput(*join, 0, lhs);
+            f.Props.BindStageInput(*join, 1, rhs);
+            join->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT_C(join->Props.Metadata->ShuffledByColumns == expected, kind);
+        };
+        check("Left", TOrderedIUs<>{b, a});
+        check("Right", TOrderedIUs<>{y, x});
+        check("Full", std::nullopt);
+    }
+
+    Y_UNIT_TEST(MultipleMapConnectionsRequireMatchingShuffles) {
+        NTests::TIdTestContext f;
+        const auto a = f.Id(), b = f.Id(), x = f.Id(), y = f.Id();
+        auto left = f.Read({a, b}), right = f.Read({x, y});
+        left->Props.Metadata.emplace();
+        right->Props.Metadata.emplace();
+        auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, "Inner", TJoinIUs{{a, x}, {b, y}});
+        auto& graph = f.Props.StageGraph;
+        const auto& producer = graph.AddStage();
+        const auto& consumer = graph.AddStage();
+        left->Props.StageId = right->Props.StageId = producer.Id();
+        join->Props.StageId = consumer.Id();
+        auto& rhs = graph.Connect(producer, consumer, MakeIntrusive<TMapConnection>(1));
+        auto& lhs = graph.Connect(producer, consumer, MakeIntrusive<TMapConnection>(0));
+        f.Props.BindStageInput(*join, 0, lhs);
+        f.Props.BindStageInput(*join, 1, rhs);
+
+        using TShuffle = std::optional<TOrderedIUs<>>;
+        const auto check = [&](TShuffle l, TShuffle r, TShuffle expected) {
+            left->Props.Metadata->ShuffledByColumns = l;
+            right->Props.Metadata->ShuffledByColumns = r;
+            join->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT(join->Props.Metadata->ShuffledByColumns == expected);
+            UNIT_ASSERT(left->Props.Metadata->ShuffledByColumns == l);
+            UNIT_ASSERT(right->Props.Metadata->ShuffledByColumns == r);
+        };
+        const TOrderedIUs<> keys{a, b}, empty;
+        check(keys, keys, keys);
+        check(keys, TOrderedIUs<>{b, a}, std::nullopt);
+        check(keys, TOrderedIUs<>{x, y}, std::nullopt);
+        check(empty, empty, empty);
+        check(empty, std::nullopt, std::nullopt);
+        check(std::nullopt, std::nullopt, std::nullopt);
+
+        // A broadcast does not participate in the comparison.
+        rhs.ReplaceConnection(MakeIntrusive<TBroadcastConnection>(1));
+        check(keys, TOrderedIUs<>{x, y}, keys);
+    }
+
+    Y_UNIT_TEST(MapConnectionsThroughSameStageOperators) {
+        NTests::TIdTestContext f;
+        const auto a = f.Id(), b = f.Id(), c = f.Id(), output = f.Id();
+        auto left = f.Read({a}), right = f.Read({b}), third = f.Read({c});
+        left->Props.Metadata.emplace().ShuffledByColumns.emplace();
+        right->Props.Metadata.emplace().ShuffledByColumns.emplace();
+        third->Props.Metadata.emplace().ShuffledByColumns.emplace();
+        auto filter = MakeIntrusive<TOpFilter>(left, f.Pos, f.Constant());
+        TUnionAllIUs columns(TUnionInputPolicy{3});
+        columns.Add(output, TUnionInputRow{{a, b, c}});
+        auto op = MakeIntrusive<TOpUnionAll>(TVector<TIntrusivePtr<IOperator>>{filter, right, third},
+            f.Pos, std::move(columns));
+        auto& graph = f.Props.StageGraph;
+        const auto& consumer = graph.AddStage();
+        filter->Props.StageId = op->Props.StageId = consumer.Id();
+        const auto connect = [&](IOperator& parent, ui32 index) {
+            const auto& source = graph.AddStage();
+            parent.GetChild(index)->Props.StageId = source.Id();
+            f.Props.BindStageInput(parent, index, graph.Connect(source, consumer, MakeIntrusive<TMapConnection>(0)));
+        };
+        connect(*filter, 0);
+        connect(*op, 1);
+        connect(*op, 2);
         filter->ComputeMetadata(f.RboCtx, f.Props);
-        UNIT_ASSERT(map->Props.Metadata->ShuffledByColumns.Items().empty());
-        UNIT_ASSERT(filter->Props.Metadata->ShuffledByColumns.Items().empty());
+        op->ComputeMetadata(f.RboCtx, f.Props);
+        UNIT_ASSERT(op->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{});
+        left->Props.Metadata->ShuffledByColumns.reset();
+        filter->ComputeMetadata(f.RboCtx, f.Props);
+        op->ComputeMetadata(f.RboCtx, f.Props);
+        UNIT_ASSERT(!op->Props.Metadata->ShuffledByColumns);
+    }
+
+    Y_UNIT_TEST(DistinctMetadataFollowsStageConnection) {
+        NTests::TIdTestContext f;
+        f.Config->OptShuffleElimination = false;
+        const auto a = f.Id(), b = f.Id(), x = f.Id(), y = f.Id();
+        auto read = f.Read({a, b});
+        read->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{a};
+        TAggregationIUs traits;
+        traits.Add(x, TOpAggregationTraits{a, "distinct"});
+        traits.Add(y, TOpAggregationTraits{b, "distinct"});
+        auto aggregate = MakeIntrusive<TOpAggregate>(read, std::move(traits), TOrderedIUs<>{a, b}, EOpPhase::Final, true, f.Pos);
+        auto& graph = f.Props.StageGraph;
+        const auto& producer = graph.AddStage();
+        const auto& consumer = graph.AddStage();
+        read->Props.StageId = producer.Id();
+        aggregate->Props.StageId = consumer.Id();
+        auto& edge = graph.Connect(producer, consumer, MakeIntrusive<TShuffleConnection>(TOrderedIUs<>{b, a}, 0));
+        f.Props.BindStageInput(*aggregate, 0, edge);
+        const auto check = [&](TOrderedIUs<> expected) {
+            f.Props.ColumnLineage.Clear();
+            aggregate->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT(aggregate->Props.Metadata->ShuffledByColumns == expected);
+        };
+        check({y, x});
+        edge.ReplaceConnection(MakeIntrusive<TMapConnection>(0));
+        check({x});
+        edge.ReplaceConnection(MakeIntrusive<TUnionAllConnection>(0));
+        check({});
     }
 
     Y_UNIT_TEST(ReverseBlockJoinPreservesRequestedShuffleOrder) {
@@ -600,7 +853,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
         // A parent join may rely on the requested order even if the scan offers the reverse.
         auto join = CastOperator<TOpJoin>(ConvertOptimizedTree(plan, {}, f.Pos, f.ExprCtx, f.Props));
-        join->GetLeftInput()->Props.Metadata.emplace().ShuffledByColumns = {b, a};
+        join->GetLeftInput()->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{b, a};
         join->GetRightInput()->Props.Metadata.emplace();
         const auto [left, right] = GetInputPartitioning(*join, true);
         UNIT_ASSERT((left == TOrderedIUs<>{a, b}));
@@ -691,7 +944,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             UNIT_ASSERT_VALUES_EQUAL(lhs->Items().empty(), reuse);
             root->ComputePlanMetadata(f.RboCtx);
             UNIT_ASSERT(join->LeftShuffleBy == lhs && join->RightShuffleBy == rhs);
-            UNIT_ASSERT(join->Props.Metadata->ShuffledByColumns == (reuse ? left->Props.Metadata->ShuffledByColumns : *lhs));
+            UNIT_ASSERT(join->Props.Metadata->ShuffledByColumns == (reuse ? left->Props.Metadata->ShuffledByColumns : lhs));
         };
         // Casting the right input preserves the left hash only on an exact match.
         check({"a", "b"}, true);
@@ -872,13 +1125,32 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT(f.Constant().IsLiteralOne());
         const auto maxCount = MakeConstant("Uint64", "18446744073709551615", f.Pos, &f.ExprCtx);
         UNIT_ASSERT_VALUES_EQUAL(*maxCount.GetUnsignedLiteral(), Max<ui64>());
-        auto input = f.Read({});
-        TOpLimit limit(input, f.Pos, f.Constant(), EOpPhase::Undefined);
-        TOpSort top(input, f.Pos, TSortIUs{}, f.Constant());
-        limit.ComputeMetadata(f.RboCtx, f.Props);
-        top.ComputeMetadata(f.RboCtx, f.Props);
-        UNIT_ASSERT(!limit.Props.Metadata);
-        UNIT_ASSERT(!top.Props.Metadata);
+    }
+
+    Y_UNIT_TEST(CtasReadPropagatesMetadataWithoutTableStatistics) {
+        NTests::TIdTestContext f;
+        const auto key = f.Id("key");
+        auto read = f.Read({key});
+        read->TableCallable = NNodes::Build<NNodes::TKqpTable>(f.ExprCtx, f.Pos)
+            .Path().Build("/Root/pending").PathId().Build("")
+            .SysView().Build("").Version().Build("0").Done().Ptr();
+        // Recomputing must discard facts from a previous pass.
+        read->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{key};
+        read->Props.Statistics.emplace();
+        read->Props.Cost = 1.0;
+        auto limit = MakeIntrusive<TOpLimit>(read, f.Pos, f.Constant(), EOpPhase::Undefined);
+        auto top = MakeIntrusive<TOpSort>(limit, f.Pos, TSortIUs{}, f.Constant());
+        auto root = f.Root(top, {{key, "key"}});
+
+        root->ComputePlanMetadata(f.RboCtx);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Metadata->ColumnsCount, 1);
+        UNIT_ASSERT(!read->Props.Metadata->ShuffledByColumns);
+        UNIT_ASSERT(limit->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{});
+        UNIT_ASSERT(top->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{});
+
+        root->ComputePlanStatistics(f.RboCtx);
+        UNIT_ASSERT(!top->Props.Statistics);
+        UNIT_ASSERT(!top->Props.Cost);
     }
 
     Y_UNIT_TEST(LogicalCardinalityLimitBoundsContainConcreteResults) {

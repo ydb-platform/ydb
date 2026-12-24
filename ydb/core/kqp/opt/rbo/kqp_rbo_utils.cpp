@@ -188,10 +188,12 @@ std::pair<TOrderedIUs<>, TOrderedIUs<>> GetInputPartitioning(const TOpJoin& join
     const bool requestLeft = join.LeftShuffleBy && !join.LeftShuffleBy->Items().empty();
     const bool requestRight = join.RightShuffleBy && !join.RightShuffleBy->Items().empty();
     const TOrderedIUs<> empty;
-    const auto& leftInput = allowReuse ? join.GetLeftInput()->Props.Metadata->ShuffledByColumns : empty;
-    const auto& rightInput = allowReuse ? join.GetRightInput()->Props.Metadata->ShuffledByColumns : empty;
-    const auto& left = requestLeft ? *join.LeftShuffleBy : leftInput;
-    const auto& right = requestRight ? *join.RightShuffleBy : rightInput;
+    const auto inputKeys = [&](const IOperator& input) -> const TOrderedIUs<>& {
+        const auto& shuffle = input.Props.Metadata->ShuffledByColumns;
+        return allowReuse && shuffle ? *shuffle : empty;
+    };
+    const auto& left = requestLeft ? *join.LeftShuffleBy : inputKeys(*join.GetLeftInput());
+    const auto& right = requestRight ? *join.RightShuffleBy : inputKeys(*join.GetRightInput());
 
     // CBO can match an equivalent column through an alias. With no requested
     // order on either side, derive the pair from the current join keys below.
@@ -287,27 +289,33 @@ TOrderedIUs<> GetAggregateOutputShuffle(const TOpAggregate& aggregate) {
     return result;
 }
 
-TOrderedIUs<> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const TRBOContext& ctx) {
+std::optional<TOrderedIUs<>> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const TRBOContext& ctx) {
     if (aggregate.GetKeyColumns().Items().empty()) {
-        return {};
+        return std::nullopt;
     }
 
     const bool enableShuffleElimination = ctx.KqpCtx.Config->OptShuffleElimination.Get()
         .GetOrElse(ctx.KqpCtx.Config->GetDefaultEnableShuffleElimination());
     if (!enableShuffleElimination) {
-        return {};
+        return std::nullopt;
     }
 
-    const auto& input = *aggregate.GetInput();
-    if (!input.Props.Metadata || input.Props.Metadata->ShuffledByColumns.Items().empty()) {
-        return {};
+    const auto& shuffle = aggregate.GetInput()->Props.Metadata->ShuffledByColumns;
+    if (!shuffle || shuffle->Items().empty()) {
+        return std::nullopt;
     }
 
+    return GetAggregatePreservedShuffling(aggregate, shuffle);
+}
+
+std::optional<TOrderedIUs<>> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const std::optional<TOrderedIUs<>>& shuffledBy) {
+    if (!shuffledBy) {
+        return std::nullopt;
+    }
     // Example: input partitioned by {id} needs no reshuffle for GROUP BY {id, date},
     // because every group has a single id and is already colocated.
-    const auto& shuffledBy = input.Props.Metadata->ShuffledByColumns;
-    if (!shuffledBy.Unordered().IsSubsetOf(aggregate.GetKeyColumns().Unordered())) {
-        return {};
+    if (!shuffledBy->Unordered().IsSubsetOf(aggregate.GetKeyColumns().Unordered())) {
+        return std::nullopt;
     }
 
     if (!aggregate.IsDistinctAll()) {
@@ -317,7 +325,7 @@ TOrderedIUs<> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, cons
     // DISTINCT returns the trait results, not the grouping keys. Preserve the
     // hash key order while translating through the intermediate/final aliases.
     TOrderedIUs<> result;
-    for (const auto key : shuffledBy.Items()) {
+    for (const auto key : shuffledBy->Items()) {
         bool found = false;
         for (const auto& [output, trait] : aggregate.GetAggregationTraits().Items()) {
             if (trait.Input == key && trait.AggFunction == "distinct") {
@@ -327,14 +335,14 @@ TOrderedIUs<> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, cons
             }
         }
         if (!found) {
-            return {};
+            return std::nullopt;
         }
     }
     return result;
 }
 
 bool CanEliminateAggregateShuffle(const TOpAggregate& aggregate, const TRBOContext& ctx) {
-    return !GetAggregatePreservedShuffling(aggregate, ctx).Items().empty();
+    return GetAggregatePreservedShuffling(aggregate, ctx).has_value();
 }
 
 const TIndexDescription* FindIndexByImplTable(const TKikimrTableMetadata& mainMeta, const TString& indexTable) {

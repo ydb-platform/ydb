@@ -685,8 +685,8 @@ optimizer_trace::Node BuildPlanNode(
             AddInfoUnitField(node, "KeyColumns", "Key columns", meta.KeyColumns.Items(), registry, op);
         }
 
-        if (!meta.ShuffledByColumns.Items().empty()) {
-            AddInfoUnitField(node, "ShuffledBy", "Shuffled by", meta.ShuffledByColumns.Items(), registry, op);
+        if (meta.ShuffledByColumns) {
+            AddInfoUnitField(node, "ShuffledBy", "Shuffled by", meta.ShuffledByColumns->Items(), registry, op);
         }
 
         node.field("Type", FormatStatisticsType(meta.Type));

@@ -5779,7 +5779,7 @@ Y_UNIT_TEST(TestLegacyRetentionIdlePartitionSubDomainOutOfSpace) {
     TestLegacyRetentionIdlePartition(true);
 }
 
-Y_UNIT_TEST(TestLegacyFalseDoesNotPersistTopicQuotaClear) {
+Y_UNIT_TEST_TWIN(TestLegacyFalseDoesNotPersistTopicQuotaClear, storageOnly) {
     TTestContext tc;
     TFinalizer finalizer(tc);
     tc.Prepare();
@@ -5790,8 +5790,7 @@ Y_UNIT_TEST(TestLegacyFalseDoesNotPersistTopicQuotaClear) {
     appData.PQConfig.MutableQuotingConfig()->SetQuotaWaitDurationMs(50);
 
     PQTabletPrepare({.deleteTime = 1000, .partitions = 1,
-        .meteringMode = NKikimrPQ::TPQTabletConfig::METERING_MODE_REQUEST_UNITS,
-        .AddDefaultConsumer = false}, {}, tc);
+        .meteringMode = NKikimrPQ::TPQTabletConfig::METERING_MODE_REQUEST_UNITS}, {}, tc);
     CmdWrite(0, "producer", {{1, "first"}}, tc);
 
     const auto sendStatus = [&](THolder<TEvPQ::TEvSubDomainStatus> status) {
@@ -5806,28 +5805,12 @@ Y_UNIT_TEST(TestLegacyFalseDoesNotPersistTopicQuotaClear) {
         status->Record.SetSubDomainDiskQuotaExceeded(outOfSpace);
         sendStatus(std::move(status));
     };
-    const auto readPersistedQuota = [&] {
+    const auto readLegacyBlock = [&] {
+        static_assert(NKikimrPQ::TPartitionMeta::kSubDomainOutOfSpaceFieldNumber == 3);
         NKikimrPQ::TPartitionMeta meta;
         UNIT_ASSERT(meta.ParseFromString(ReadTabletValue(tc, TKeyPrefix(TKeyPrefix::TypeMeta, TPartitionId(0)))));
-        return meta.GetSubDomainDiskQuotaExceeded();
+        return meta.GetSubDomainOutOfSpace();
     };
-
-    sendStatus(MakeHolder<TEvPQ::TEvSubDomainStatus>(true, false));
-    UNIT_ASSERT(readPersistedQuota());
-
-    // A reconnect must reach the partition even before the first domain watch update.
-    runtime.SendToPipe(tc.TabletId, runtime.AllocateEdgeActor(),
-        new TEvPQ::TEvSubDomainStatus(false, false, /*spaceStatusKnown=*/false), 0, GetPipeConfigWithRetries());
-    TDispatchOptions options;
-    options.FinalEvents.emplace_back(TEvPQ::EvReadBalancerChanged);
-    UNIT_ASSERT(runtime.DispatchEvents(options, TDuration::Seconds(5)));
-    UNIT_ASSERT(readPersistedQuota());
-
-    // An old balancer sends false on connection before its domain watch responds.
-    sendLegacyStatus(false);
-    PQTabletRestart(tc);
-    PQGetPartInfo(0, 1, tc);
-
     const auto checkBlockedWrite = [&](TStringBuf reason) {
         auto request = MakeHolder<TEvPersQueue::TEvRequest>();
         auto* partition = request->Record.MutablePartitionRequest();
@@ -5840,15 +5823,41 @@ Y_UNIT_TEST(TestLegacyFalseDoesNotPersistTopicQuotaClear) {
         const auto response = runtime.GrabEdgeEvent<TEvPersQueue::TEvResponse>(TDuration::Seconds(5));
         UNIT_ASSERT(response);
         UNIT_ASSERT_EQUAL(response->Record.GetErrorCode(), NPersQueue::NErrorCode::OVERLOAD);
-        UNIT_ASSERT_STRING_CONTAINS(response->Record.GetErrorReason(), reason);
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetErrorReason(), reason);
     };
-    checkBlockedWrite("database disk space quota exceeded");
+
+    const TStringBuf expectedReason = storageOnly ? "database storage space exhausted" : "database disk space quota exceeded";
+    sendStatus(MakeHolder<TEvPQ::TEvSubDomainStatus>(!storageOnly, storageOnly));
+    UNIT_ASSERT(readLegacyBlock());
+
+    // A reconnect must reach the partition even before the first domain watch update.
+    runtime.SendToPipe(tc.TabletId, runtime.AllocateEdgeActor(),
+        new TEvPQ::TEvSubDomainStatus(false, false, /*spaceStatusKnown=*/false), 0, GetPipeConfigWithRetries());
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back(TEvPQ::EvReadBalancerChanged);
+    UNIT_ASSERT(runtime.DispatchEvents(options, TDuration::Seconds(5)));
+    UNIT_ASSERT(readLegacyBlock());
+    checkBlockedWrite(expectedReason);
+
+    // An old balancer sends false on connection before its domain watch responds.
+    sendLegacyStatus(false);
+    CmdSetOffset(0, "user", 1, false, tc);
+    UNIT_ASSERT(readLegacyBlock());
+    PQTabletRestart(tc);
+    PQGetPartInfo(0, 1, tc);
+    CmdGetOffset(0, "user", 1, tc);
+    checkBlockedWrite(expectedReason);
+
     sendLegacyStatus(true);
+    PQTabletRestart(tc);
+    PQGetPartInfo(0, 1, tc);
     checkBlockedWrite("database size exceeded");
 
     sendLegacyStatus(false);
+    CmdWrite(0, "producer", {{2, "second"}}, tc);
+    UNIT_ASSERT(readLegacyBlock());
     sendStatus(MakeHolder<TEvPQ::TEvSubDomainStatus>(false, false));
-    UNIT_ASSERT(!readPersistedQuota());
+    UNIT_ASSERT(!readLegacyBlock());
 }
 
 Y_UNIT_TEST(TestRetentionDeletesLastBlobInFwz) {

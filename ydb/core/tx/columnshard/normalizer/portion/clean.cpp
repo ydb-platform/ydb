@@ -69,7 +69,8 @@ public:
     }
 };
 
-bool TCleanPortionsNormalizer::CheckPortion(const NColumnShard::TTablesManager& tablesManager, const TPortionDataAccessor& portionInfo) const {
+bool TCleanPortionsNormalizer::ShouldSkipPortion(
+    const NColumnShard::TTablesManager& tablesManager, const TPortionDataAccessor& portionInfo) const {
     return tablesManager.HasTable(portionInfo.GetPortionInfo().GetAddress().GetPathId(), true);
 }
 

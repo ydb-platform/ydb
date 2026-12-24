@@ -332,7 +332,7 @@ namespace {
                 LWPROBE(LoadPending, SelfId().ToString(), seq, attempts);
             }
             if (!Finished) {
-                Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+                Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
             }
         }
 
@@ -365,7 +365,7 @@ namespace {
     private:
         void Connect() {
             if (!Resolved) {
-                Send(TActivationContext::ActorSystem()->InterconnectProxy(PeerNodeId), new TEvInterconnect::TEvConnectNode);
+                Send(TActivationContext::ActorSystem()->InterconnectProxy(PeerNodeId), NActors::NewEvent<TEvInterconnect::TEvConnectNode>());
             }
         }
 
@@ -385,7 +385,7 @@ namespace {
         void HandleDisconnected() {
             if (!Resolved) {
                 // The failed handshake consumed our request; retry within the original deadline.
-                Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup);
+                Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvents::TEvWakeup>());
             }
         }
 
@@ -1166,7 +1166,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         AssertV2InUse(*cluster, 1, 2);
 
         // forcibly tear the session down
-        cluster->GetNode(1)->Send(cluster->InterconnectProxy(2, 1), new TEvInterconnect::TEvPoisonSession);
+        cluster->GetNode(1)->Send(cluster->InterconnectProxy(2, 1), NActors::NewEvent<TEvInterconnect::TEvPoisonSession>());
 
         // phase 2: a fresh session must be established transparently and carry the load
         runLoad(2000, "load after forced teardown stalled -- reconnect broken");
@@ -1202,7 +1202,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
 
         // Initial connection attempts may already have produced disconnect notifications.
         const size_t disconnectsBeforeClose = monitor->Disconnects();
-        cluster->GetNode(1)->Send(cluster->InterconnectProxy(2, 1), new TEvInterconnect::TEvClosePeerSocket);
+        cluster->GetNode(1)->Send(cluster->InterconnectProxy(2, 1), NActors::NewEvent<TEvInterconnect::TEvClosePeerSocket>());
         WaitFor(TDuration::Seconds(20), [&] { return monitor->Disconnects() > disconnectsBeforeClose; },
             "disconnect observed after ClosePeerSocket");
 
@@ -1231,7 +1231,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
                     new IEventHandle(echoId, collectorId, new TEvTest(i)));
             }
             Sleep(TDuration::MilliSeconds(15));
-            cluster->GetNode(1)->Send(cluster->InterconnectProxy(2, 1), new TEvInterconnect::TEvPoisonSession);
+            cluster->GetNode(1)->Send(cluster->InterconnectProxy(2, 1), NActors::NewEvent<TEvInterconnect::TEvPoisonSession>());
         }
 
         // recovery: after all the churn a clean load must complete fully over a freshly established session
@@ -1475,7 +1475,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
 
         // Drop the session so the peers have to handshake again, then wait until traffic flows.
         auto reconnect = [&](ui64 seqNo) {
-            cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), new TEvInterconnect::TEvPoisonSession);
+            cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), NActors::NewEvent<TEvInterconnect::TEvPoisonSession>());
             roundTrip(seqNo);
         };
 

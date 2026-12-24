@@ -303,6 +303,7 @@ public:
     NCommon::TConfSetting<bool, Dynamic> PassOptLLVMToDqCodecs;
     NCommon::TConfSetting<size_t, Dynamic> DQRPCReaderInflight;
     NCommon::TConfSetting<TDuration, Dynamic> DQRPCReaderTimeout;
+    NCommon::TConfSetting<TDuration, Dynamic> DQRPCWriterTimeout;
     NCommon::TConfSetting<TSet<TString>, Dynamic> BlockReaderSupportedTypes;
     NCommon::TConfSetting<TSet<NUdf::EDataSlot>, Dynamic> BlockReaderSupportedDataTypes;
     NCommon::TConfSetting<TString, Dynamic> _BinaryCacheFolder;

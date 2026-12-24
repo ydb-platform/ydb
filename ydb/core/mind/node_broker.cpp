@@ -490,9 +490,9 @@ void TNodeBroker::ScheduleEpochUpdate(const TActorContext &ctx)
 {
     auto now = ctx.Now();
     if (now >= Committed.Epoch.End) {
-        ctx.Schedule(TDuration::Zero(), new TEvPrivate::TEvUpdateEpoch);
+        ctx.Schedule(TDuration::Zero(), NActors::NewEvent<TEvPrivate::TEvUpdateEpoch>());
     } else {
-        auto *ev = new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvUpdateEpoch);
+        auto *ev = IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvUpdateEpoch>());
         EpochTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
         CreateLongTimer(ctx, Committed.Epoch.End - now, ev, AppData(ctx)->SystemPoolId,
                         EpochTimerCookieHolder.Get());
@@ -505,7 +505,7 @@ void TNodeBroker::ScheduleEpochUpdate(const TActorContext &ctx)
 void TNodeBroker::ScheduleProcessSubscribersQueue(const TActorContext &ctx)
 {
     if (!ScheduledProcessSubscribersQueue && !SubscribersQueue.Empty()) {
-        ctx.Schedule(TDuration::MilliSeconds(1), new TEvPrivate::TEvProcessSubscribersQueue);
+        ctx.Schedule(TDuration::MilliSeconds(1), NActors::NewEvent<TEvPrivate::TEvProcessSubscribersQueue>());
         ScheduledProcessSubscribersQueue = true;
     }
 }
@@ -1675,7 +1675,7 @@ void TNodeBroker::Handle(TEvNodeBroker::TEvRegistrationRequest::TPtr &ev,
             if (AppData()->BridgeModeEnabled) {
                 // pile names are resolved against pile registry of the cluster, which comes from the storage config
                 Become(&TThis::StateWaitStorageConfig);
-                Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryStorageConfig(false),
+                Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(false),
                     IEventHandle::FlagTrackDelivery);
             } else {
                 // a pile name without bridge mode is refused when registering, unless the node has it already (the
@@ -1728,7 +1728,7 @@ void TNodeBroker::Handle(TEvNodeBroker::TEvRegistrationRequest::TPtr &ev,
                 item.Path = NKikimr::SplitPath(record.GetPath());
                 item.RedirectRequired = false;
                 item.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
-                ctx.Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(req), IEventHandle::FlagTrackDelivery, 0);
+                ctx.Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(req), IEventHandle::FlagTrackDelivery, 0);
             } else {
                 Finish(ctx);
             }
@@ -1769,7 +1769,7 @@ void TNodeBroker::Handle(TEvNodeBroker::TEvRegistrationRequest::TPtr &ev,
                 {"scopeId", ScopeIdToString(ScopeId)},
                 {"servicedSubDomain", ServicedSubDomain});
 
-            Send(ReplyTo, new TEvPrivate::TEvResolvedRegistrationRequest(Ev, ScopeId, ServicedSubDomain, std::move(Error),
+            Send(ReplyTo, NActors::NewEvent<TEvPrivate::TEvResolvedRegistrationRequest>(Ev, ScopeId, ServicedSubDomain, std::move(Error),
                 std::move(BridgeInfo)));
             Die(ctx);
         }

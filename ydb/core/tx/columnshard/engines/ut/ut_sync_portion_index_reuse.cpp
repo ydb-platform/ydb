@@ -117,7 +117,7 @@ THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>> BuildColumnChunk
 
 TWritePortionInfoWithBlobsResult BuildTestPortion(const ISnapshotSchema::TPtr& schema, const std::shared_ptr<arrow::RecordBatch>& batch,
     const THashMap<ui32, TString>& indexMarkers, const std::shared_ptr<NColumnShard::TSplitterCounters>& splitterCounters,
-    const TString& tier = IStoragesManager::DefaultStorageId) {
+    const EPortionType type = EPortionType::Written) {
     auto storages = TTestStoragesManager::GetInstance();
     const auto entityChunks = BuildColumnChunks(schema, batch);
 
@@ -135,17 +135,19 @@ TWritePortionInfoWithBlobsResult BuildTestPortion(const ISnapshotSchema::TPtr& s
     }
 
     std::vector<TSplittedBlob> blobs;
-    UNIT_ASSERT(slice.GroupBlobs(blobs, groups));
+    UNIT_ASSERT(slice.GroupBlobs(blobs, groups).IsSuccess());
 
     auto constructor = TWritePortionInfoWithBlobsConstructor::BuildByBlobs(std::move(blobs), inplaceChunks, TInternalPathId::FromRawValue(1),
-        schema->GetVersion(), schema->GetSnapshot(), storages, EPortionType::Written, schema->GetIndexInfo());
+        schema->GetVersion(), schema->GetSnapshot(), storages, type, schema->GetIndexInfo());
 
     NArrow::TFirstLastSpecialKeys primaryKeys(slice.GetFirstLastPKBatch(schema->GetIndexInfo().GetReplaceKey()));
     auto& portionCtor = constructor.GetPortionConstructor().MutablePortionConstructor();
-    static_cast<TWrittenPortionInfoConstructor&>(portionCtor).SetInsertWriteId(TInsertWriteId(1));
+    if (type == EPortionType::Written) {
+        static_cast<TWrittenPortionInfoConstructor&>(portionCtor).SetInsertWriteId(TInsertWriteId(1));
+    }
     portionCtor.SetPortionId(1);
     portionCtor.AddMetadata(*schema, 0, primaryKeys, std::nullopt);
-    portionCtor.MutableMeta().SetTierName(tier);
+    portionCtor.MutableMeta().SetTierName(IStoragesManager::DefaultStorageId);
     portionCtor.MutableMeta().SetCompactionLevel(0);
 
     return TWritePortionInfoWithBlobsResult(std::move(constructor));
@@ -187,9 +189,9 @@ std::shared_ptr<NColumnShard::TSplitterCounters> MakeSplitterCounters() {
     return std::make_shared<NColumnShard::TIndexationCounters>("test")->SplitterCounters;
 }
 
-void FinalizeWritePortion(TWritePortionInfoWithBlobsResult& portion) {
+void FinalizeWritePortion(TWritePortionInfoWithBlobsResult& portion, const TSnapshot& snapshot = TSnapshot(1, 1)) {
     portion.RegisterFakeBlobIds();
-    portion.FinalizePortionConstructor(TSnapshot(1, 1));
+    portion.FinalizePortionConstructor(snapshot);
 }
 
 std::optional<TWritePortionInfoWithBlobsResult> RunSyncPortion(TWritePortionInfoWithBlobsResult& writePortion,
@@ -311,6 +313,25 @@ Y_UNIT_TEST_SUITE(TReuseIndexChunksTests) {
         UNIT_ASSERT_EQUAL(inplace.size(), 1u);
         UNIT_ASSERT(inplace.contains(MinMaxIndexId));
         UNIT_ASSERT_VALUES_EQUAL(inplace.at(MinMaxIndexId)->GetData(), marker);
+    }
+}
+
+Y_UNIT_TEST_SUITE(TSyncPortion) {
+    Y_UNIT_TEST(CompactedPortionBecomesVisibleAtRewriteCommit) {
+        const auto from = MakeTestSchema(1, {});
+        const auto to = MakeTestSchema(2, {});
+        const auto counters = MakeSplitterCounters();
+        auto source = BuildTestPortion(from, MakeTestBatch(), {}, counters, EPortionType::Compacted);
+        FinalizeWritePortion(source);
+
+        auto replacement = RunSyncPortion(source, from, to, IStoragesManager::DefaultStorageId, counters);
+        UNIT_ASSERT(replacement);
+        replacement->GetPortionConstructor().MutablePortionConstructor().SetPortionId(2);
+        FinalizeWritePortion(*replacement, TSnapshot(1, 3));
+
+        const auto& portion = replacement->GetPortionResult().GetPortionInfo();
+        UNIT_ASSERT(!portion.IsVisible(TSnapshot(1, 2)));
+        UNIT_ASSERT(portion.IsVisible(TSnapshot(1, 3)));
     }
 }
 

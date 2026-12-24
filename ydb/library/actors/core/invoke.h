@@ -98,7 +98,7 @@ namespace NActors {
             auto process = [complete = std::move(Complete)](TEvents::TEvInvokeResult& res, const TActorContext& ctx) {
                 complete([&] { return res.GetResult<TCallback>(); }, ctx);
             };
-            ctx.Send(parentId, new TEvents::TEvInvokeResult(std::move(process), std::move(Callback), ctx));
+            ctx.Send(parentId, NActors::NewEvent<TEvents::TEvInvokeResult>(std::move(process), std::move(Callback), ctx));
             TActorBootstrapped<TInvokeActor>::Die(ctx);
         }
     };

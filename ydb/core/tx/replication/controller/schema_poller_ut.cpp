@@ -119,7 +119,7 @@ class TMockProxy: public TActor<TMockProxy> {
         }
         State->MaxHeld = Max(State->MaxHeld, ++State->Held);
         HeldReplies.push_back(std::move(reply));
-        Schedule(*State->ReplyDelay, new TEvents::TEvWakeup());
+        Schedule(*State->ReplyDelay, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void ReleaseOne() {

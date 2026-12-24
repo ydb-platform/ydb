@@ -1,6 +1,9 @@
 #include <ydb/core/protos/tx_columnshard.pb.h>
+#include <ydb/core/tx/columnshard/blob_cache.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
+#include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
+#include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/operations/write_data.h>
@@ -93,12 +96,6 @@ public:
         for (auto&& key : portions) {
             db.Table<Schema::IndexPortions>().Key(key.GetPathId().GetRawValue(), key.GetPortionId()).Delete();
         }
-    }
-};
-
-class TInsertedPortionsCleaner: public NYDBTest::ILocalDBModifier {
-public:
-    virtual void Apply(NTabletFlatExecutor::TTransactionContext&) const override {
     }
 };
 
@@ -367,6 +364,43 @@ Y_UNIT_TEST_SUITE(Normalizers) {
         }
     }
 
+    Y_UNIT_TEST(BrokenBlobsRepairSkipsPendingTransaction) {
+        auto controller = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+        controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
+        TTestBasicRuntime runtime;
+        TTester::Setup(runtime);
+        const std::vector<NArrow::NTest::TTestColumn> schema = { NArrow::NTest::TTestColumn("key", TTypeInfo(NTypeIds::Uint64)) };
+        Y_UNUSED(PrepareTablet(runtime, SchemeShardPathId, schema));
+
+        TShardWriter writer(runtime, TTestTxConfig::TxTablet0, SchemeShardPathId, 222);
+        const auto prepareWrite = [&](ui64 txId, ui64 key) {
+            auto batch = MakeTestBatch<arrow::UInt64Type>({ "key" }, std::vector<ui64>{ key });
+            UNIT_ASSERT_VALUES_EQUAL(writer.Write(batch, { 1 }, txId), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+            return NOlap::TSnapshot(writer.StartCommit(txId), txId);
+        };
+        PlanWriteTx(runtime, writer.GetSender(), prepareWrite(111, 1));
+        Y_UNUSED(prepareWrite(112, 2));
+
+        auto* repair = runtime.GetAppData().ColumnShardConfig.MutableRepairs()->Add();
+        repair->SetClassName("BROKEN_BLOBS");
+        repair->SetDescription("Remove committed portions while a write is prepared");
+        const auto observer = runtime.AddObserver<NBlobCache::TEvBlobCache::TEvReadBlobRangeResult>([](auto& ev) {
+            ev->Get()->Status = NKikimrProto::NODATA;
+            ev->Get()->Data.clear();
+        });
+        RebootTablet(runtime, TTestTxConfig::TxTablet0, writer.GetSender());
+
+        const auto& tables = controller->GetTheOnlyShard()->GetIndexAs<NOlap::TColumnEngineForLogs>().GetTables();
+        UNIT_ASSERT_VALUES_EQUAL(tables.size(), 1);
+        const auto& granule = *tables.begin()->second;
+        const auto& committed = granule.GetPortions();
+        const auto& pending = granule.GetInsertedPortions();
+        UNIT_ASSERT_VALUES_EQUAL(committed.size(), 1);
+        UNIT_ASSERT(committed.begin()->second->HasRemoveSnapshot());
+        UNIT_ASSERT_VALUES_EQUAL(pending.size(), 1);
+        UNIT_ASSERT(!pending.begin()->second->HasRemoveSnapshot());
+    }
+
     Y_UNIT_TEST(PortionsNormalizer) {
         class TLocalNormalizerChecker: public TNormalizerChecker {
         public:
@@ -393,28 +427,6 @@ Y_UNIT_TEST_SUITE(Normalizers) {
         };
 
         TestNormalizerImpl<TPortionsCleaner>(TLocalNormalizerChecker());
-    }
-
-    Y_UNIT_TEST(InsertedPortionsCleanerNormalizer) {
-        class TLocalNormalizerChecker: public TNormalizerChecker {
-        public:
-            virtual ui64 RowCountAfterReboot() const override {
-                return 0;
-            }
-
-            virtual void CorrectFeatureFlagsOnStart(TFeatureFlags& /* featuresFlags */) const override {
-            }
-
-            virtual void CorrectConfigurationOnStart(NKikimrConfig::TColumnShardConfig& columnShardConfig) const override {
-                {
-                    auto* repair = columnShardConfig.MutableRepairs()->Add();
-                    repair->SetClassName("CleanInsertedPortions");
-                    repair->SetDescription("Removing inserted portions");
-                }
-            }
-        };
-
-        TestNormalizerImpl<TInsertedPortionsCleaner>(TLocalNormalizerChecker());
     }
 
     Y_UNIT_TEST(CleanEmptyPortionsNormalizer) {

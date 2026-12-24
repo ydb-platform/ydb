@@ -577,8 +577,6 @@ message TFeatureFlags {
     optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
     // Enable periodic storage usage reports from KeyValue tablets to SchemeShard for disk quota accounting.
     optional bool EnablePeriodicKeyValueStats = 442 [default = false];
-    // Selected at CREATE ASYNC REPLICATION. Requires binary CDC support on both clusters.
-    optional bool EnableAsyncReplicationBinaryCdc = 447 [default = false];
     optional bool EnableStreamingQueryConsumerHint = 443 [default = false];
     // Enable only after all KQP nodes understand TEvStartKqpTasksRequest.StagePrograms.
     // TODO(KIKIMR-27292): when all older readers get updated, remove the flag.
@@ -587,4 +585,6 @@ message TFeatureFlags {
     // Enable only after the destination meets the EnableCdcHandoff rollout requirements.
     optional bool EnableCdcReplication = 445 [default = false];
     optional bool EnableFederationDiscoveryReturnEmptySelfLocation = 446 [default = false];
+    // Selected at CREATE ASYNC REPLICATION. Requires binary CDC support on both clusters.
+    optional bool EnableAsyncReplicationBinaryCdc = 447 [default = false];
 }

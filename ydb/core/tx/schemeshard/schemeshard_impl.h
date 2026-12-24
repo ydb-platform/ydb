@@ -1,6 +1,8 @@
 #pragma once
 
 #include "dedicated_pipe_pool.h"
+#include "schemeshard_table_description.h"
+
 #include "olap/manager/manager.h"
 #include "operation_queue_timer.h"
 #include "schemeshard.h"
@@ -1407,14 +1409,17 @@ public:
     void PublishToSchemeBoard(THashMap<TTxId, TDeque<TPathId>>&& paths, const TActorContext& ctx);
     void PublishToSchemeBoard(TTxId txId, TDeque<TPathId>&& paths, const TActorContext& ctx);
 
-    void ApplyPartitionConfigStoragePatch(
-        NKikimrSchemeOp::TPartitionConfig& config,
-        const NKikimrSchemeOp::TPartitionConfig& patch) const;
     void FillTableDescriptionForShardIdx(
         TPathId tableId, TShardIdx shardIdx, NKikimrSchemeOp::TTableDescription* tableDescr,
         TString rangeBegin, TString rangeEnd,
         bool rangeBeginInclusive, bool rangeEndInclusive,
         bool newTable = false);
+    // Pre-resolves the rich child descriptions (indexes/cdc streams/sequences)
+    // into a template for FillTableDescriptionForShardIdx.
+    void FillChildrenDescriptionTemplate(
+        TPathId tableId, const TPathElement::TPtr& pinfo, bool newTable,
+        NKikimrSchemeOp::TTableDescription* children
+    );
     void FillTableDescription(TPathId tableId, ui32 partitionIdx, ui64 schemaVersion, NKikimrSchemeOp::TTableDescription* tableDescr);
     static bool FillUniformPartitioning(TVector<TString>& rangeEnds, ui32 keySize, NScheme::TTypeInfo firstKeyColType,
                                         ui32 partitionCount, const NScheme::TTypeRegistry* typeRegistry, TString& errStr);
@@ -1428,6 +1433,7 @@ public:
     static void FillSeqNo(NKikimrTxDataShard::TFlatSchemeTransaction &tx, TMessageSeqNo seqNo);
     static void FillSeqNo(NKikimrTxColumnShard::TSchemaTxBody &tx, TMessageSeqNo seqNo);
 
+    bool IsAsyncIndexImplTable(const TPathId& tableId);
     void FillAsyncIndexInfo(const TPathId& tableId, NKikimrTxDataShard::TFlatSchemeTransaction& tx);
 
     void DescribeTable(const TTableInfo& tableInfo, const NScheme::TTypeRegistry* typeRegistry,

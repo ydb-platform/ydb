@@ -20,6 +20,7 @@ RECURSE_FOR_TESTS(
     ut_consistent_copy_tables
     ut_continuous_backup
     ut_continuous_backup_reboots
+    ut_copy_table_bench
     ut_shred
     ut_shred_reboots
     ut_export
@@ -333,6 +334,8 @@ SRCS(
     schemeshard_subop_state_types.cpp
     schemeshard_subop_state_types.h
     schemeshard_subop_types.cpp
+    schemeshard_table_description.cpp
+    schemeshard_table_description.h
     schemeshard_subop_types.h
     schemeshard_svp_migration.cpp
     schemeshard_svp_migration.h

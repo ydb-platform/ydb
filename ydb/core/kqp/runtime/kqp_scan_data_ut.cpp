@@ -445,7 +445,7 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
         NScheme::ProtoFromTypeInfo(TTypeInfo(NScheme::TDecimalType(22, 9)), {}, *column->MutableTypeInfo());
 
         TScopedAlloc alloc(__LOCATION__);
-        TMemoryUsageHolder memInfo("");
+        TMemoryUsageInfo memInfo("");
         THolderFactory factory(alloc.Ref(), memInfo);
         TKqpScanComputeContext::TScanData scanData(meta, NYql::NDqProto::DQ_STATS_MODE_BASIC);
         scanData.AddData(batch, {}, factory, 0, 0, 0, false);

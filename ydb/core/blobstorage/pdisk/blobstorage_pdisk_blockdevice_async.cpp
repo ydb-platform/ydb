@@ -821,12 +821,12 @@ class TRealBlockDevice : public IBlockDevice {
                 // Get events
                 do {
                     i64 ret = Device.IoContext->GetEvents(0, MaxEvents, events, TDuration::MilliSeconds(WaitTimeoutMs));
-                    // TODO Stop working here in case of error
                     if (ret < 0) {
                         Device.BecomeErrorState(TStringBuilder() << " error in IoContext->GetEvents, reason# "
                                 << (EIoResult)-ret);
+                    } else {
+                        inFlight -= ret;
                     }
-                    inFlight -= ret;
                     Y_VERIFY_S(inFlight >= 0, PCtx->PDiskLogPrefix << "Error in inFlight# " << inFlight);
                 } while (inFlight == (i64)Device.DeviceInFlight || isExiting && inFlight > 0);
             }

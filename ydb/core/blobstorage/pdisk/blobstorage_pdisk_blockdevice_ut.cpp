@@ -188,6 +188,82 @@ void RunWriteTestWithSectorMap(NSectorMap::EDiskMode diskMode, ui64 diskSize, ui
 
 Y_UNIT_TEST_SUITE(TBlockDeviceTest) {
 
+    // UseSubmitGetThread serializes Submit and GetEvents on the same thread.
+    struct TTestIoFactory : TIoContextFactoryOSS {
+        struct TContext : IAsyncIoContext {
+            std::unique_ptr<IAsyncIoContext> Inner;
+            const TTestIoFactory& Factory;
+            ui32 Submitted = 0;
+
+            TContext(std::unique_ptr<IAsyncIoContext> inner, const TTestIoFactory& factory)
+                : Inner(std::move(inner))
+                , Factory(factory)
+            {}
+
+            EIoResult Submit(IAsyncIoOperation* op, ICallback* callback) override {
+                const auto result = Inner->Submit(op, callback);
+                if (result == EIoResult::Ok) {
+                    ++Submitted;
+                }
+                return result;
+            }
+
+            i64 GetEvents(ui64 min, ui64 max, TAsyncIoOperationResult* events, TDuration timeout) override {
+                if (Submitted && !Factory.ErrorInjected) {
+                    Factory.ErrorInjected = true;
+                    return -static_cast<i64>(EIoResult::IOError);
+                }
+                return Inner->GetEvents(min, max, events, timeout);
+            }
+
+            IAsyncIoOperation* CreateAsyncIoOperation(void* cookie, TReqId id, NWilson::TTraceId* trace) override {
+                return Inner->CreateAsyncIoOperation(cookie, id, trace);
+            }
+            void DestroyAsyncIoOperation(IAsyncIoOperation* op) override { Inner->DestroyAsyncIoOperation(op); }
+            void PreparePRead(IAsyncIoOperation* op, void* data, size_t size, size_t offset) override {
+                Inner->PreparePRead(op, data, size, offset);
+            }
+            void PreparePWrite(IAsyncIoOperation* op, const void* data, size_t size, size_t offset) override {
+                Inner->PreparePWrite(op, data, size, offset);
+            }
+            void PreparePTrim(IAsyncIoOperation* op, ui64 size, ui64 offset) override { Inner->PreparePTrim(op, size, offset); }
+            bool DoTrim(IAsyncIoOperation* op) override { return Inner->DoTrim(op); }
+            EIoResult Setup(ui64 max, bool lock) override { return Inner->Setup(max, lock); }
+            EIoResult Destroy() override { return Inner->Destroy(); }
+            void InitializeMonitoring(TPDiskMon& mon) override { Inner->InitializeMonitoring(mon); }
+            void SetActorSystem(TActorSystem* sys) override { Inner->SetActorSystem(sys); }
+            int GetLastErrno() override { return Inner->GetLastErrno(); }
+            TString GetPDiskInfo() override { return Inner->GetPDiskInfo(); }
+            TFileHandle* GetFileHandle() override { return Inner->GetFileHandle(); }
+            void OnAsyncIoOperationCompletion(IAsyncIoOperation* op) override { Inner->OnAsyncIoOperationCompletion(op); }
+        };
+
+        mutable bool ErrorInjected = false;
+
+        std::unique_ptr<IAsyncIoContext> CreateAsyncIoContext(const TString& path, ui32 id,
+                TDeviceMode::TFlags flags, TIntrusivePtr<TSectorMap> map) const override {
+            return std::make_unique<TContext>(TIoContextFactoryOSS::CreateAsyncIoContext(path, id, flags, map), *this);
+        }
+    };
+
+    Y_UNIT_TEST(GetEventsErrorDoesNotPreventShutdown) {
+        TPDiskMon mon(new ::NMonitoring::TDynamicCounters, 0, nullptr);
+        TTestIoFactory factory;
+        TActorSystemCreator creator;
+        creator.GetActorSystem()->AppData<TAppData>()->IoContextFactory = &factory;
+        TIntrusivePtr<TSectorMap> map = new TSectorMap(4_MB, NSectorMap::DM_NONE);
+        TAlignedData data(4096);
+        memset(data.Get(), 0, data.Size());
+        TAtomic completed = 0;
+        THolder<IBlockDevice> device(CreateRealBlockDeviceWithDefaults("", mon, TDeviceMode::UseSubmitGetThread,
+                map, creator.GetActorSystem()));
+        device->PwriteAsync(data.Get(), data.Size(), 0, new TCompletionWorkerWithCounter(completed), {}, nullptr);
+        WaitForValue(&completed, TDuration::Seconds(10), 1);
+        device.Destroy();
+        UNIT_ASSERT(factory.ErrorInjected);
+        UNIT_ASSERT_VALUES_EQUAL(AtomicGet(completed), 1);
+    }
+
     Y_UNIT_TEST(InvalidDeviceFlags) {
         TPDiskMon mon(new ::NMonitoring::TDynamicCounters, 0, nullptr);
         TActorSystemCreator creator;

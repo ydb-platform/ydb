@@ -19,6 +19,7 @@ struct TInput {
     EInputPriority Priority = External;
     TSet<TString> UsedExternalColumns;
     bool CaseSensitive = false;
+    bool AllowSystemColumns = false;
 
     TMaybe<ui32> FindColumn(TStringBuf name, bool* isVirtual = nullptr) const;
 };

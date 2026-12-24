@@ -40,8 +40,26 @@ TVector<TString> TWasmModuleCatalog::ListModuleNames() const {
     return result;
 }
 
-TVector<TWasmModuleArtifactPtr> TWasmModuleCatalog::ResolveModules(const TVector<TString>& moduleNames) const {
-    TVector<TWasmModuleArtifactPtr> result;
+void TWasmModuleCatalog::RegisterNative(NYdb::NWasm::TNativeHostModulePtr module) {
+    Y_ENSURE(module && !module->Name.empty());
+    // Drop the previous generation outside the lock: dlclose runs destructors.
+    with_lock(Mutex_) {
+        NativeModules_[module->Name].swap(module);
+    }
+}
+
+void TWasmModuleCatalog::UnregisterNative(const TString& name) {
+    NYdb::NWasm::TNativeHostModulePtr retired;
+    with_lock(Mutex_) {
+        if (auto* slot = NativeModules_.FindPtr(name)) {
+            retired.swap(*slot);
+            NativeModules_.erase(name);
+        }
+    }
+}
+
+TVector<TWasmModuleCatalog::TResolvedModule> TWasmModuleCatalog::ResolveModules(const TVector<TString>& moduleNames) const {
+    TVector<TResolvedModule> result;
     result.reserve(moduleNames.size());
     with_lock(Mutex_) {
         for (const auto& name : moduleNames) {
@@ -49,7 +67,13 @@ TVector<TWasmModuleArtifactPtr> TWasmModuleCatalog::ResolveModules(const TVector
             if (it == ByModuleName_.end()) {
                 ythrow yexception() << "WASM UDF module is not loaded: " << name;
             }
-            result.push_back(it->second);
+            auto& resolved = result.emplace_back();
+            resolved.Artifact = it->second;
+            for (const auto& required : it->second->Manifest.RequiredNativeModules) {
+                const auto* provider = NativeModules_.FindPtr(required);
+                Y_ENSURE(provider, "WASM UDF '" << name << "' requires native host module '" << required << "' which is not loaded");
+                resolved.NativeModules.push_back(*provider);
+            }
         }
     }
     return result;

@@ -47,8 +47,16 @@ namespace {
 
 std::unique_ptr<TEvKqp::TEvAbortExecution> CheckRequestSize(ui64 TxId, const TIntrusivePtr<TUserRequestContext>& UserRequestContext,
         ui64 nodeId, const TEvKqpNode::TEvStartKqpTasksRequest& request) {
+    // Count the shared program for each logical task, but only once in the wire size below.
+    THashMap<ui32, size_t> programSizes;
+    for (const auto& [stageId, program] : request.Record.GetStagePrograms()) {
+        programSizes.emplace(stageId, program.ByteSizeLong());
+    }
     for (const auto& task : request.Record.GetTasks()) {
-        const auto size = task.ByteSizeLong();
+        size_t size = task.ByteSizeLong();
+        if (auto it = programSizes.find(task.GetStageId()); it != programSizes.end()) {
+            size += it->second;
+        }
         if (size > GetMaxTaskSize()) {
             YDB_LOG_ERROR("Abort execution: task size exceeds limit",
                 {"txId", TxId},
@@ -313,9 +321,23 @@ std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> TKqpPlanner::SerializeReque
         request.MutableRuntimeSettings()->SetTimeoutMs(timeout.MilliSeconds());
     }
 
+    // Only share within this request: a stage can have a single task on one node
+    // and many on another. Retries build their own self-contained dictionary.
+    // TODO(KIKIMR-27292): After rollout, drop the flag check. Singletons still use inline programs.
+    if (requestData.TaskIds.size() > 1 && AppData()->FeatureFlags.GetEnableKqpStageProgramSharing()) {
+        THashSet<ui32> seen;
+        for (ui64 taskId : requestData.TaskIds) {
+            const ui32 stageId = TasksGraph.GetTask(taskId).StageId.StageId;
+            if (!seen.insert(stageId).second) {
+                (*request.MutableStagePrograms())[stageId];
+            }
+        }
+    }
+    auto& programs = *request.MutableStagePrograms();
     for (ui64 taskId : requestData.TaskIds) {
         const auto& task = TasksGraph.GetTask(taskId);
-        auto* serializedTask = SerializeTaskForExecution(task);
+        auto it = programs.find(task.StageId.StageId);
+        auto* serializedTask = SerializeTaskForExecution(task, it == programs.end() ? nullptr : &it->second);
         if (ArrayBufferMinFillPercentage) {
             serializedTask->SetArrayBufferMinFillPercentage(*ArrayBufferMinFillPercentage);
         }
@@ -615,8 +637,8 @@ const IKqpGateway::TKqpSnapshot& TKqpPlanner::GetSnapshot() const {
     return TasksGraph.GetMeta().Snapshot;
 }
 
-NYql::NDqProto::TDqTask* TKqpPlanner::SerializeTaskForExecution(const TTask& task) {
-    auto* result = TasksGraph.ArenaSerializeTaskToProto(task, true);
+NYql::NDqProto::TDqTask* TKqpPlanner::SerializeTaskForExecution(const TTask& task, NYql::NDqProto::TDqTask* sharedProgram) {
+    auto* result = TasksGraph.ArenaSerializeTaskToProto(task, true, sharedProgram);
     if (Trace) {
         Trace->AnnotateTask({task.StageId.TxId, task.StageId.StageId}, *result);
     }
@@ -682,13 +704,12 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
             .LockTxId = TasksGraph.GetMeta().LockTxId,
             .LockNodeId = TasksGraph.GetMeta().LockNodeId,
             .LockMode = TasksGraph.GetMeta().LockMode,
-            .Task = taskDesc,
+            .Task = NDq::TDqTaskSettings(taskDesc, TasksGraph.GetMeta().GetArenaIntrusivePtr()),
             .TxInfo = QueryQuotaManager->GetTx(),
             .TaskQuotaManager = CreateTaskQuotaManager(QueryQuotaManager, taskId, initialMemoryLimit),
             .ChannelQuotaManager = nullptr,
             .ReportStatsSettings = StatsReportingSettings.LocalReportStatsSettings,
             .TraceId = NWilson::TTraceId(ExecuterSpan.GetTraceId()),
-            .Arena = TasksGraph.GetMeta().GetArenaIntrusivePtr(),
             .SerializedGUCSettings = SerializedGUCSettings,
             .NumberOfTasks = computeTasksSize,
             .OutputChunkMaxSize = OutputChunkMaxSize,

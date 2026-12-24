@@ -1549,6 +1549,9 @@ public:
         auto res = NActors::MakeEventUnique<NPDisk::TEvCheckSpaceResult>(NKikimrProto::OK, GetStatusFlags(),
             Impl.GetNumFreeChunks(), Impl.TotalChunks, Impl.TotalChunks - Impl.GetNumFreeChunks(),
             Impl.Owners.size(), 0u, Impl.ExpectedSlotCount, TString());
+        // TEvLogResult uses the same space flags as chunk operations in this mock.
+        // The authoritative poll must also be able to clear a previously observed log RED.
+        res->LogStatusFlags = res->StatusFlags;
         res->NormalizedOccupancy = GetOccupancy();
         res->Headroom = GetSpaceHeadroom();
         Impl.FindOwner(msg, res); // to ensure correct owner/round

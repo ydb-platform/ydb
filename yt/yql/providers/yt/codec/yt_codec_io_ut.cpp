@@ -1,8 +1,12 @@
 #include "yt_codec_io.h"
 #include "yt_codec_io_ut_helpers.h"
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/errors.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
+
 #include <yt/yql/providers/yt/lib/yson_helpers/yson_helpers.h>
 #include <yql/essentials/providers/common/codec/yql_codec.h>
+#include <yql/essentials/providers/common/codec/yql_codec_type_flags.h>
 #include <yql/essentials/minikql/aligned_page_pool.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/minikql/mkql_alloc.h>
@@ -13,6 +17,7 @@
 #include <yql/essentials/minikql/mkql_string_util.h>
 #include <yql/essentials/public/decimal/yql_decimal.h>
 
+#include <library/cpp/streams/brotli/brotli.h>
 #include <library/cpp/yson/node/node_visitor.h>
 #include <library/cpp/yson/public.h>
 
@@ -411,6 +416,110 @@ struct TRawWriterFixture: public TSkiffCodecFixture {
 } // unnamed
 
 Y_UNIT_TEST_SUITE(TMkqlCodec) {
+    Y_UNIT_TEST(NativeDecimalYsonAndSkiff) {
+        struct TWriter final: NCommon::IBlockWriter {
+            char Block[32];
+            TString Data;
+
+            void SetRecordBoundaryCallback(std::function<void()>) override {
+            }
+
+            void Finish() override {
+            }
+
+            std::pair<char*, char*> NextEmptyBlock() override {
+                return {Block, Block + sizeof(Block)};
+            }
+
+            void ReturnBlock(size_t size, std::optional<size_t>) override {
+                Data.append(Block, size);
+            }
+        };
+
+        TMkqlCodecFixture fixture;
+        for (const auto precision : {1, 9, 10, 18, 19, 35}) {
+            auto* type = TDataDecimalType::Create(precision, 0, fixture.Env);
+            const size_t width = precision <= 9 ? 4 : precision <= 18 ? 8 : 16;
+            auto check = [&](NDecimal::TInt128 value, TString payload) {
+                TString expected = "\x01";
+                expected += static_cast<char>(2 * width);
+                expected += payload;
+
+                TWriter writer;
+                NCommon::TOutputBuf buffer(writer, nullptr);
+                WriteYsonValueInTableFormat(buffer, type, NTCF_DECIMAL, NUdf::TUnboxedValuePod(value), true);
+                buffer.Flush();
+                UNIT_ASSERT_VALUES_EQUAL(writer.Data, expected);
+
+                TStringStream error;
+                auto decoded = ParseYsonValueInTableFormat(fixture.HolderFactory, expected, type, NTCF_DECIMAL, &error);
+                UNIT_ASSERT_C(decoded, error.Str());
+                UNIT_ASSERT(decoded->GetInt128() == value);
+
+                TWriter skiff;
+                NCommon::TOutputBuf output(skiff, nullptr);
+                WriteSkiffData(type, NTCF_DECIMAL, NUdf::TUnboxedValuePod(value), output);
+                output.Flush();
+                UNIT_ASSERT_VALUES_EQUAL(skiff.Data.size(), width);
+
+                TMkqlInput input(MakeStringInput(skiff.Data + skiff.Data, false));
+                auto reader = MakeBlockReader(input, 1, 32);
+                NCommon::TInputBuf source(*reader, nullptr);
+                SkipSkiffData(type, NTCF_DECIMAL, source);
+                UNIT_ASSERT(ReadSkiffData(type, NTCF_DECIMAL, source).GetInt128() == value);
+            };
+
+            check(0, TString("\x80") + TString(width - 1, '\0'));
+            check(1, TString("\x80") + TString(width - 2, '\0') + "\x01");
+            check(-1, TString("\x7f") + TString(width - 1, '\xff'));
+            check(NDecimal::Inf(), TString(width - 1, '\xff') + "\xfe");
+            check(-NDecimal::Inf(), TString(width - 1, '\0') + "\x02");
+            check(NDecimal::Nan(), TString(width, '\xff'));
+            if (precision == 35) {
+                check((NDecimal::TInt128(1) << 96) + 1, TString("\x80\0\0\x01", 4) + TString(11, '\0') + "\x01");
+            }
+
+            for (size_t size : {size_t(0), width - 1, width + 1}) {
+                TString malformed = "\x01";
+                malformed += static_cast<char>(2 * size);
+                malformed += TString(size, '\0');
+                UNIT_ASSERT(!ParseYsonValueInTableFormat(fixture.HolderFactory, malformed, type, NTCF_DECIMAL, nullptr));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(MkqlInputReadsStream) {
+        TMkqlInput empty(MakeStringInput("", false));
+        UNIT_ASSERT(empty.ReadAll().empty());
+
+        TMkqlInput input(MakeStringInput("abc", false));
+        UNIT_ASSERT(!input.HasRangeIndices());
+        UNIT_ASSERT(!input.Retry(Nothing(), Nothing(), {}));
+        input.ResetRetries();
+        char ch;
+        UNIT_ASSERT_VALUES_EQUAL(input.Read(&ch, 1), 1);
+        UNIT_ASSERT_VALUES_EQUAL(ch, 'a');
+        UNIT_ASSERT_VALUES_EQUAL(input.ReadAll(), "bc");
+        UNIT_ASSERT_VALUES_EQUAL(input.Read(&ch, 1), 0);
+    }
+
+    Y_UNIT_TEST(MkqlInputCompressedString) {
+        TStringStream compressed;
+        TBrotliCompress compressor(&compressed, 8);
+        compressor.Write("abc");
+        compressor.Finish();
+        TMkqlInput input(MakeStringInput(TString(compressed.Str()), true));
+        UNIT_ASSERT_VALUES_EQUAL(input.ReadAll(), "abc");
+    }
+
+    Y_UNIT_TEST(MkqlInputAbort) {
+        TMkqlInput input(MakeStringInput("abc", false));
+        UNIT_ASSERT(!input.IsAborted());
+        input.Abort();
+        UNIT_ASSERT(input.IsAborted());
+        UNIT_ASSERT_EXCEPTION(input.ReadAll(), NYT::TInputStreamAbortedError);
+    }
+
 
     void TestRead(size_t blockCount) {
         TMkqlCodecFixture fixture;

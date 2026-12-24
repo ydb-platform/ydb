@@ -58,10 +58,14 @@ TManifest Parse(TStringBuf json) {
         ythrow yexception() << "module_kind must be wasm or native";
     }
 
-    for (const auto field : { "functions", "objects", "required_libraries", "service_methods", "service_abi_version" }) {
+    for (const auto field :
+        { "functions", "objects", "required_libraries", "required_native_modules", "service_methods", "service_abi_version" }) {
         if (root.Has(field) && (result.Type != EModuleType::Module || result.Kind != EModuleKind::Wasm)) {
             ythrow yexception() << field << " is only applicable to WASM modules";
         }
+    }
+    if (root.Has("host_exports") && (result.Type != EModuleType::Library || result.Kind != EModuleKind::Native)) {
+        ythrow yexception() << "host_exports is only applicable to native libraries";
     }
     if (root.Has("module_extension")) {
         if (result.Kind != EModuleKind::Wasm) {

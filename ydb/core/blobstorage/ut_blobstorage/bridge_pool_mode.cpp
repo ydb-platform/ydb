@@ -25,7 +25,8 @@ namespace {
     }
 
     // piles of 9 nodes, each pile being a datacenter of its own; non-uniform storage is enabled
-    TEnvironmentSetup::TSettings MakePileSettings(ui32 numPiles, bool enableDeepScrubbing = false) {
+    TEnvironmentSetup::TSettings MakePileSettings(ui32 numPiles, bool enableDeepScrubbing = false,
+            const TFeatureFlags& flags = {}) {
         return {
             .NodeCount = 9 * numPiles,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
@@ -41,6 +42,7 @@ namespace {
                 location.SetUnit(TStringBuilder() << "unit_" << nodeId);
                 return TNodeLocation(location);
             },
+            .FeatureFlags = flags,
             .SelfManagementConfig = true,
             .EnableDeepScrubbing = enableDeepScrubbing,
             .NumPiles = numPiles,
@@ -1361,6 +1363,65 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         WaitUntil(env, [&] { return IsFullyBridged(GetGroupInfo(env, groupId)); }, "group fully bridged");
         checker.Write(groupId);
         checker.CheckAll();
+        for (ui32 pileIndex : {0, 1}) {
+            CheckPileData(env, checker, pileIndex, FirstNodeOfPile[pileIndex]);
+        }
+    }
+
+    // the original part shares its id with the bridged group; while it is being synced, PATCH has to take the blob it
+    // lacks from the other part
+    Y_UNIT_TEST(PatchWhileOriginalPartIsBeingSynced) {
+        TFeatureFlags flags;
+        flags.SetEnableVPatch(false); // DS proxy of every part reads the blob itself, as it does for encrypted groups
+        TEnvironmentSetup env(MakePileSettings(2, false, flags));
+        env.CreatePool();
+        CreateOrdinaryPool(env, 2, 1, 1);
+        const auto groups = GetLogicalPoolGroups(env, 2);
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 1);
+        const ui32 groupId = groups.front();
+        MakeLocatedPoolBridged(env, 2, groups);
+        WaitUntil(env, [&] { return IsFullyBridged(GetGroupInfo(env, groupId)); }, "group fully bridged");
+        const auto pileGroups = GetPileGroups(env, groupId);
+        UNIT_ASSERT_VALUES_EQUAL(pileGroups.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(pileGroups[1], groupId);
+
+        // the blob is written while the pile of the original part is out
+        SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
+        WaitForLocalPileState(env, 1, 1, NKikimrBridge::TClusterState::DISCONNECTED);
+        TDataChecker checker(env);
+        checker.Write(groupId);
+        const auto [_, originalId, data] = checker.GetWritten().front();
+
+        // the pile gets back, and the original part gets every write, but the syncer doesn't copy the blob there yet
+        TFilterChain chain(env);
+        auto& copies = chain.AddHold([id = originalId](IEventHandle& ev) {
+            if (ev.GetTypeRewrite() != TEvBlobStorage::EvPut) {
+                return false;
+            }
+            const auto& put = *ev.Get<TEvBlobStorage::TEvPut>();
+            return put.WriteSource == TWriteSource::SyncerMergePut && put.Id == id;
+        });
+        SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
+        copies.WaitForHeld();
+        const auto info = GetGroupInfo(env, groupId);
+        UNIT_ASSERT_EQUAL_C(info.GetBridgeGroupState().GetPile(1).GetStage(),
+            NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP_DATA, info.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromPileGroup(env, groupId, FirstNodeOfPile[1], originalId, data),
+            NKikimrProto::NODATA);
+
+        const auto edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
+        CheckCrossGroupPatch(env, edge, groupId, groupId, originalId);
+
+        // both parts have got the patched blob
+        const TLogoBlobID patchedId(originalId.TabletID(), 2, 1, 0, originalId.BlobSize(), 0);
+        const TString patched = "X" + data.substr(1);
+        for (ui32 pileIndex : {0, 1}) {
+            UNIT_ASSERT_VALUES_EQUAL(ReadFromPileGroup(env, pileGroups[pileIndex], FirstNodeOfPile[pileIndex], patchedId,
+                patched), NKikimrProto::OK);
+        }
+
+        copies.Release();
+        WaitForPileState(env, 1, NKikimrBridge::TClusterState::SYNCHRONIZED);
         for (ui32 pileIndex : {0, 1}) {
             CheckPileData(env, checker, pileIndex, FirstNodeOfPile[pileIndex]);
         }

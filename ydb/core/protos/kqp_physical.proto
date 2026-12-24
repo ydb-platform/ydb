@@ -390,6 +390,8 @@ message TKqpPhyCnVectorSearch {
     // relative gap between the scores, scaled by their larger absolute value.
     double HnswAdaptiveProbeRatio = 17;
     uint32 HnswAdaptiveOneProbeEfSearch = 18;
+    optional string ScoreColumnName = 21;
+    optional string EmbeddingColumnName = 22;
 }
 
 message TKqpPhyCnSequencer {

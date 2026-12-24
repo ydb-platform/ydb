@@ -66,6 +66,11 @@ public:
                     tablet->InitiateAssignTabletGroups();
                 }
             } else {
+                if (!tablet->CanParticipateInReassign()
+                        && Find(tablet->ActorsToNotifyOnRestart, Sender) != tablet->ActorsToNotifyOnRestart.end())
+                {
+                    SideEffects.Send(Sender, new TEvPrivate::TEvRestartCancelled(tablet->GetFullTabletId()));
+                }
                 YDB_LOG_WARN("THive::TTxReassignGroups::Execute tablet not ready for group reassignment",
                     {"logPrefix", GetLogPrefix()},
                     {"tabletId", tablet->Id});

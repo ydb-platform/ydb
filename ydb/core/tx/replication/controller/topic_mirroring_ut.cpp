@@ -141,14 +141,11 @@ public:
             UNIT_ASSERT_VALUES_EQUAL(Source.CreateTopic("/Root/src", *topic), NMsgBusProxy::MSTATUS_OK);
         });
 
-        auto& runtime = Destination.GetRuntime();
-        auto& appData = runtime.GetAppData(0);
         if (mirrorReaderFactory) {
+            auto& runtime = Destination.GetRuntime();
+            auto& appData = runtime.GetAppData(0);
+            mirrorReaderFactory->Initialize(runtime.GetActorSystem(0), appData.PQConfig.GetMirrorConfig().GetPQLibSettings());
             appData.PersQueueMirrorReaderFactory = mirrorReaderFactory;
-        }
-        if (runtime.IsRealThreads()) {
-            appData.PersQueueMirrorReaderFactory->Initialize(
-                runtime.GetActorSystem(0), appData.PQConfig.GetMirrorConfig().GetPQLibSettings());
         }
 
         if (!sourceWriteMode.empty()) {
@@ -454,11 +451,6 @@ public:
     }
 
     void CheckReverseSwitchover() {
-        auto& runtime = Source.GetRuntime();
-        auto& appData = runtime.GetAppData(0);
-        appData.PersQueueMirrorReaderFactory->Initialize(
-            runtime.GetActorSystem(0), appData.PQConfig.GetMirrorConfig().GetPQLibSettings());
-
         const auto pathId = Source.GetPathId(SourceTopic);
         Source.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(false);
         Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE');");

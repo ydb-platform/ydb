@@ -169,7 +169,9 @@ void CheckKeyRangesSelect(
         const NOlap::TPKRangesFilter& filter = *built;
         UNIT_ASSERT_VALUES_EQUAL_C(filter.Size(), testCase.Ranges.size(), testCase.Name);
 
-        const std::vector<bool> mask = filter.BuildFilter(container).BuildSimpleFilter();
+        const auto rowsFilter = filter.BuildFilter(container);
+        UNIT_ASSERT_C(rowsFilter.IsSuccess(), testCase.Name << ": " << rowsFilter.GetErrorMessage());
+        const std::vector<bool> mask = rowsFilter->BuildSimpleFilter();
         UNIT_ASSERT_VALUES_EQUAL_C(mask.size(), rows.size(), testCase.Name);
         for (ui32 i = 0; i < rows.size(); ++i) {
             const TString row = TStringBuilder() << testCase.Name << ", row " << i << ", filter " << filter.DebugString();

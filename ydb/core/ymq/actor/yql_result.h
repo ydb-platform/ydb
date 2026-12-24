@@ -35,4 +35,21 @@ inline bool YqlHasRows(const NKikimrKqp::TEvQueryResponse& record, size_t index 
     return NYdb::TResultSet(response.GetYdbResults(index)).RowsCount() > 0;
 }
 
+inline size_t YqlLastResultIndex(const NKikimrKqp::TEvQueryResponse& record) {
+    const auto size = record.GetResponse().YdbResultsSize();
+    return size ? size - 1 : 0;
+}
+
+inline bool YqlResultTruncated(const NKikimrKqp::TEvQueryResponse& record, size_t index = 0) {
+    const auto& response = record.GetResponse();
+    if (index >= response.YdbResultsSize()) {
+        return false;
+    }
+    return response.GetYdbResults(index).truncated();
+}
+
+inline ui64 YqlReadBatchSize(ui64 batchSize) {
+    return batchSize ? batchSize : 1000;
+}
+
 } // namespace NKikimr::NSQS

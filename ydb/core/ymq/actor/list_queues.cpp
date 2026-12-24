@@ -39,6 +39,7 @@ private:
             .Params()
                 .Utf8("FOLDERID", FolderId_)
                 .Utf8("USER_NAME", UserName_)
+                .Utf8("FROM_QUEUE", FromQueue_)
             .ParentBuilder().Start();
     }
 
@@ -74,10 +75,14 @@ private:
         if (ev->Get()->IsOk()) {
             auto parser = YqlResultSet(ev->Get()->Record);
             const TString prefix = Request().GetQueueNamePrefix();
+            TString lastQueue;
+            size_t rows = 0;
 
             while (parser.TryNextRow()) {
+                ++rows;
                 const TString name = parser.ColumnParser("QueueName").GetOptionalUtf8().value_or("");
                 const TString customQueueName = parser.ColumnParser("CustomQueueName").GetOptionalUtf8().value_or("");
+                lastQueue = name;
 
                 if (prefix.empty() || AsciiHasPrefix((IsCloud() ? customQueueName : name), prefix)) {
                     auto* item = result->AddQueues();
@@ -87,6 +92,17 @@ private:
                     } else {
                         item->SetQueueUrl(MakeQueueUrl(name));
                     }
+                }
+            }
+
+            if (YqlResultTruncated(ev->Get()->Record)) {
+                if (rows == 0 || lastQueue == FromQueue_) {
+                    RLOG_SQS_WARN("List queues scan cursor did not advance");
+                    MakeError(result, NErrors::INTERNAL_FAILURE);
+                } else {
+                    FromQueue_ = lastQueue;
+                    DiscoverQueues();
+                    return;
                 }
             }
         } else {
@@ -100,6 +116,8 @@ private:
     const TListQueuesRequest& Request() const {
         return SourceSqsRequest_.GetListQueues();
     }
+
+    TString FromQueue_;
 };
 
 IActor* CreateListQueuesActor(const NKikimrClient::TSqsRequest& sourceSqsRequest, THolder<IReplyCallback> cb) {

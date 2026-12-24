@@ -138,8 +138,12 @@ private:
         auto* result = Response_.MutableTagQueue();
 
         if (ev->Get()->IsOk()) {
-            auto parser = YqlResultSet(record);
-            const bool updated = parser.TryNextRow() && parser.ColumnParser("updated").GetOptionalBool().value_or(false);
+            const size_t resultIndex = YqlLastResultIndex(record);
+            bool updated = false;
+            if (YqlHasRows(record, resultIndex)) {
+                auto parser = YqlResultSet(record, resultIndex);
+                updated = parser.TryNextRow() && parser.ColumnParser("updated").GetBool();
+            }
             if (updated) {
                 RLOG_SQS_DEBUG("Sending clear attributes cache event for queue [" << UserName_ << "/" << GetQueueName() << "]");
                 Send(QueueLeader_, MakeHolder<TSqsEvents::TEvClearQueueAttributesCache>());

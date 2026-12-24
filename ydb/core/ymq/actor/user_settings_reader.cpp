@@ -54,7 +54,7 @@ void TUserSettingsReader::NextRequest() {
         .Params()
             .Utf8("FROM_USER", CurrentUser)
             .Utf8("FROM_NAME", CurrentName)
-            .Uint64("BATCH_SIZE", Cfg().GetUserSettingsReadBatchSize())
+            .Uint64("BATCH_SIZE", YqlReadBatchSize(Cfg().GetUserSettingsReadBatchSize()))
         .ParentBuilder().Start();
 }
 
@@ -79,10 +79,15 @@ void TUserSettingsReader::OnUserSettingsRead(const NKikimrKqp::TEvQueryResponse&
             settings->emplace(std::move(name), std::move(value));
         }
 
-        const bool truncated = rows == Cfg().GetUserSettingsReadBatchSize();
-        const bool scanCompleted = !truncated || rows == 0;
-        if (scanCompleted) {
+        const ui64 batchSize = YqlReadBatchSize(Cfg().GetUserSettingsReadBatchSize());
+        const bool truncated = YqlResultTruncated(record) || rows == batchSize;
+        if (!truncated) {
             FinishScan();
+            ScheduleNextUpdate();
+        } else if (rows == 0 || (lastUser == CurrentUser && lastName == CurrentName)) {
+            LOG_SQS_ERROR("User settings scan cursor did not advance");
+            CurrentSettings = OldSettings;
+            OldSettings = nullptr;
             ScheduleNextUpdate();
         } else {
             CurrentUser = lastUser;

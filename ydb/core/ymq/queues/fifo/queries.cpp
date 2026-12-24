@@ -140,6 +140,7 @@ SELECT
     $CLOUD_EVENT_PEERNAME AS PeerName,
     $CLOUD_EVENT_REQUEST_ID AS RequestId,
     $TAGS AS Labels
+FROM $current
 WHERE $updated;
 )__";
     }
@@ -155,6 +156,7 @@ const char* const ListQueuesQuery = R"__(
 --!syntax_v1
 DECLARE $FOLDERID AS Utf8;
 DECLARE $USER_NAME AS Utf8;
+DECLARE $FROM_QUEUE AS Utf8;
 
 SELECT
     QueueName,
@@ -170,14 +172,17 @@ SELECT
     TablesFormat
 FROM `%1$s/.Queues`
 WHERE Account = $USER_NAME
+  AND QueueName > $FROM_QUEUE
   AND (QueueState = 1 OR QueueState = 3)
-  AND ($FOLDERID = CAST("" AS Utf8) OR FolderId = $FOLDERID);
+  AND ($FOLDERID = CAST("" AS Utf8) OR FolderId = $FOLDERID)
+ORDER BY QueueName;
 )__";
 
 const char* const ListDeadLetterSourceQueuesQuery = R"__(
 --!syntax_v1
 DECLARE $FOLDERID AS Utf8;
 DECLARE $USER_NAME AS Utf8;
+DECLARE $FROM_QUEUE AS Utf8;
 
 $dlq = (
     SELECT QueueName, CustomQueueName
@@ -188,8 +193,8 @@ $dlq = (
 
 $dlqName = IF(
     $FOLDERID = CAST("" AS Utf8),
-    COALESCE((SELECT QueueName FROM $dlq), CAST("" AS Utf8)),
-    COALESCE((SELECT CustomQueueName FROM $dlq), CAST("" AS Utf8))
+    (SELECT QueueName FROM $dlq),
+    (SELECT CustomQueueName FROM $dlq)
 );
 
 SELECT
@@ -197,9 +202,13 @@ SELECT
     CustomQueueName
 FROM `%1$s/.Queues`
 WHERE Account = $USER_NAME
+  AND QueueName > $FROM_QUEUE
   AND (QueueState = 1 OR QueueState = 3)
   AND ($FOLDERID = CAST("" AS Utf8) OR FolderId = $FOLDERID)
-  AND DlqName = $dlqName;
+  AND $dlqName IS NOT NULL
+  AND $dlqName != CAST("" AS Utf8)
+  AND DlqName = $dlqName
+ORDER BY QueueName;
 )__";
 
 } // namespace

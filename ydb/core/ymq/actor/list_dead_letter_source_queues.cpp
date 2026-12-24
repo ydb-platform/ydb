@@ -63,7 +63,8 @@ private:
             .RetryOnTimeout()
             .Params()
                 .Utf8("USER_NAME", UserName_)
-                .Utf8("FOLDERID", FolderId_);
+                .Utf8("FOLDERID", FolderId_)
+                .Utf8("FROM_QUEUE", FromQueue_);
 
         builder.Start();
     }
@@ -73,10 +74,14 @@ private:
 
         if (ev->Get()->IsOk()) {
             auto parser = YqlResultSet(ev->Get()->Record);
+            TString lastQueue;
+            size_t rows = 0;
 
             while (parser.TryNextRow()) {
+                ++rows;
                 const TString name = parser.ColumnParser("QueueName").GetOptionalUtf8().value_or("");
                 const TString customQueueName = parser.ColumnParser("CustomQueueName").GetOptionalUtf8().value_or("");
+                lastQueue = name;
 
                 auto* item = result->AddQueues();
                 item->SetQueueName(name);
@@ -84,6 +89,17 @@ private:
                     item->SetQueueUrl(MakeQueueUrl(TString::Join(name, '/', customQueueName)));
                 } else {
                     item->SetQueueUrl(MakeQueueUrl(name));
+                }
+            }
+
+            if (YqlResultTruncated(ev->Get()->Record)) {
+                if (rows == 0 || lastQueue == FromQueue_) {
+                    RLOG_SQS_WARN("List dead letter source queues scan cursor did not advance");
+                    MakeError(result, NErrors::INTERNAL_FAILURE);
+                } else {
+                    FromQueue_ = lastQueue;
+                    DoAction();
+                    return;
                 }
             }
         } else {
@@ -97,6 +113,8 @@ private:
     const TListDeadLetterSourceQueuesRequest& Request() const {
         return SourceSqsRequest_.GetListDeadLetterSourceQueues();
     }
+
+    TString FromQueue_;
 };
 
 IActor* CreateListDeadLetterSourceQueuesActor(const NKikimrClient::TSqsRequest& sourceSqsRequest, THolder<IReplyCallback> cb) {

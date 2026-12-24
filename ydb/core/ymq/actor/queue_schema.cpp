@@ -171,8 +171,9 @@ DECLARE $FOLDERID AS Utf8;
 DECLARE $DEFAULT_MAX_QUEUES_COUNT AS Uint64;
 DECLARE $USER_NAME AS Utf8;
 
-$maxQueuesCount = COALESCE(
-    CAST((SELECT Value FROM `%1$s/.Settings` WHERE Account = $USER_NAME AND Name = CAST("MaxQueuesCount" AS Utf8)) AS Uint64),
+$maxQueuesCount = IF(
+    EXISTS(SELECT * FROM `%1$s/.Settings` WHERE Account = $USER_NAME AND Name = CAST("MaxQueuesCount" AS Utf8)),
+    COALESCE(CAST((SELECT Value FROM `%1$s/.Settings` WHERE Account = $USER_NAME AND Name = CAST("MaxQueuesCount" AS Utf8)) AS Uint64), 0UL),
     $DEFAULT_MAX_QUEUES_COUNT
 );
 $queuesCount = SELECT COUNT(*) FROM `%1$s/.Queues` WHERE Account = $USER_NAME;
@@ -198,8 +199,9 @@ DECLARE $NAME AS Utf8;
 DECLARE $DEFAULT_MAX_QUEUES_COUNT AS Uint64;
 DECLARE $USER_NAME AS Utf8;
 
-$maxQueuesCount = COALESCE(
-    CAST((SELECT Value FROM `%1$s/.Settings` WHERE Account = $USER_NAME AND Name = CAST("MaxQueuesCount" AS Utf8)) AS Uint64),
+$maxQueuesCount = IF(
+    EXISTS(SELECT * FROM `%1$s/.Settings` WHERE Account = $USER_NAME AND Name = CAST("MaxQueuesCount" AS Utf8)),
+    COALESCE(CAST((SELECT Value FROM `%1$s/.Settings` WHERE Account = $USER_NAME AND Name = CAST("MaxQueuesCount" AS Utf8)) AS Uint64), 0UL),
     $DEFAULT_MAX_QUEUES_COUNT
 );
 $queuesCount = SELECT COUNT(*) FROM `%1$s/.Queues` WHERE Account = $USER_NAME;
@@ -283,16 +285,16 @@ void TCreateQueueSchemaActorV2::OnReadQueueParams(TSqsEvents::TEvYqlExecuted::TP
     if (ev->Get()->IsOk() && YqlHasRows(record)) {
         auto parser = YqlResultSet(record);
         Y_ABORT_UNLESS(parser.TryNextRow());
-        if (parser.ColumnParser("exists").GetOptionalBool().value_or(false)) {
+        if (parser.ColumnParser("exists").GetBool()) {
             if (IsCloudMode_) {
-                ExistingQueueResourceId_ = parser.ColumnParser("resourceId").GetOptionalUtf8().value_or("");
+                ExistingQueueResourceId_ = parser.ColumnParser("resourceId").GetUtf8();
             }
-            const ui64 currentVersion = parser.ColumnParser("version").GetOptionalUint64().value_or(0);
-            const ui32 currentTablesFormat = parser.ColumnParser("tablesFormat").GetOptionalUint32().value_or(0);
+            const ui64 currentVersion = parser.ColumnParser("version").GetUint64();
+            const ui32 currentTablesFormat = parser.ColumnParser("tablesFormat").GetUint32();
             MatchQueueAttributes(currentVersion, currentTablesFormat);
             return;
         } else {
-            if (parser.ColumnParser("overLimit").GetOptionalBool().value_or(false)) {
+            if (parser.ColumnParser("overLimit").GetBool()) {
                 resp = MakeErrorResponse(NErrors::OVER_LIMIT);
                 resp->Error = "Too many queues.";
             } else {
@@ -379,9 +381,21 @@ static const char* const GetTablesFormatQuery = R"__(
 DECLARE $DEFAULT_TABLES_FORMAT AS Uint32;
 DECLARE $USER_NAME AS Utf8;
 
-SELECT COALESCE(
-    CAST((SELECT Value FROM `%1$s/.Settings` WHERE Account = $USER_NAME AND Name = CAST("CreateQueuesWithTabletFormat" AS Utf8)) AS Uint32),
-    $DEFAULT_TABLES_FORMAT
+$hasSetting = EXISTS(
+    SELECT * FROM `%1$s/.Settings`
+    WHERE Account = $USER_NAME
+      AND Name = CAST("CreateQueuesWithTabletFormat" AS Utf8)
+);
+$settingValue = (
+    SELECT Value FROM `%1$s/.Settings`
+    WHERE Account = $USER_NAME
+      AND Name = CAST("CreateQueuesWithTabletFormat" AS Utf8)
+);
+
+SELECT IF(
+    $hasSetting,
+    CAST($settingValue AS Uint32?),
+    CAST($DEFAULT_TABLES_FORMAT AS Uint32?)
 ) AS tablesFormat;
 )__";
 
@@ -781,7 +795,7 @@ DECLARE $CLOUD_EVENT_REQUEST_ID AS Utf8;
 )__";
     }
 
-    result << TStringBuilder() << "$maxQueuesCount = COALESCE(CAST((SELECT Value FROM `" << Cfg().GetRoot() << "/.Settings` WHERE Account = $USER_NAME AND Name = CAST(\"MaxQueuesCount\" AS Utf8)) AS Uint64), $DEFAULT_MAX_QUEUES_COUNT);\n";
+    result << TStringBuilder() << "$maxQueuesCount = IF(EXISTS(SELECT * FROM `" << Cfg().GetRoot() << "/.Settings` WHERE Account = $USER_NAME AND Name = CAST(\"MaxQueuesCount\" AS Utf8)), COALESCE(CAST((SELECT Value FROM `" << Cfg().GetRoot() << "/.Settings` WHERE Account = $USER_NAME AND Name = CAST(\"MaxQueuesCount\" AS Utf8)) AS Uint64), 0UL), $DEFAULT_MAX_QUEUES_COUNT);\n";
     result << TStringBuilder() << "$queuesCount = SELECT COUNT(*) FROM `" << Cfg().GetRoot() << "/.Queues` WHERE Account = $USER_NAME;\n";
     result << TStringBuilder() << "$queue = (SELECT QueueState, QueueId, FifoQueue, Shards, Partitions, Version, TablesFormat FROM `" << Cfg().GetRoot() << "/.Queues` WHERE Account = $USER_NAME AND QueueName = $NAME);\n";
     result << TStringBuilder() << "$existingSame = (SELECT QueueName, Version, TablesFormat FROM `" << Cfg().GetRoot() << "/.Queues` WHERE Account = $USER_NAME AND $CUSTOMNAME != CAST(\"\" AS Utf8) AND CustomQueueName = $CUSTOMNAME AND FolderId = $FOLDERID);\n";
@@ -814,6 +828,7 @@ SELECT
     $TABLES_FORMAT AS TablesFormat,
     $TAGS AS Tags,
     $TOPIC_CREATED AS TopicCreated
+FROM (SELECT 1 AS seed) AS s
 WHERE $willCommit;
 )__";
 
@@ -827,6 +842,7 @@ SELECT
     $NOW AS EventTimestamp,
     $FOLDERID AS FolderId,
     $TAGS AS Labels
+FROM (SELECT 1 AS seed) AS s
 WHERE $willCommit;
 )__";
 
@@ -847,6 +863,7 @@ SELECT
     $DLQ_TARGET_NAME AS DlqName,
     $VISIBILITY AS VisibilityTimeout,
     $TOPIC_CREATED AS TopicCreated
+FROM (SELECT 1 AS seed) AS s
 WHERE $willCommit;
 )__";
     } else {
@@ -864,6 +881,7 @@ SELECT
     $DLQ_TARGET_NAME AS DlqName,
     $VISIBILITY AS VisibilityTimeout,
     $TOPIC_CREATED AS TopicCreated
+FROM (SELECT 1 AS seed) AS s
 WHERE $willCommit;
 )__";
     }
@@ -893,6 +911,7 @@ SELECT
     0UL AS ReadOffset,
     0UL AS WriteOffset,
     0UL AS CleanupVersion
+FROM (SELECT 1 AS seed) AS s
 WHERE $willCommit;
 )__";
     }
@@ -914,6 +933,7 @@ SELECT
     $CLOUD_EVENT_PEERNAME AS PeerName,
     $CLOUD_EVENT_REQUEST_ID AS RequestId,
     $TAGS AS Labels
+FROM (SELECT 1 AS seed) AS s
 WHERE $willCommit;
 )__";
     }
@@ -942,7 +962,6 @@ void TCreateQueueSchemaActorV2::CommitNewVersion() {
     builder
         .User(QueuePath_.UserName)
         .Queue(QueuePath_.QueueName)
-        .RetryOnTimeout()
         .Counters(UserCounters_)
         .CreateExecutorActor(true)
         .Text(query);
@@ -1028,25 +1047,26 @@ void TCreateQueueSchemaActorV2::OnCommit(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
 
     auto resp = MakeErrorResponse(NErrors::INTERNAL_FAILURE);
 
-    if (ev->Get()->IsOk() && YqlHasRows(record)) {
-        auto parser = YqlResultSet(record);
+    const size_t resultIndex = YqlLastResultIndex(record);
+    if (ev->Get()->IsOk() && YqlHasRows(record, resultIndex)) {
+        auto parser = YqlResultSet(record, resultIndex);
         Y_ABORT_UNLESS(parser.TryNextRow());
-        if (parser.ColumnParser("commited").GetOptionalBool().value_or(false)) {
+        if (parser.ColumnParser("commited").GetBool()) {
             // a new born queue is here!
             resp->QueueId = GeneratedQueueId_;
             resp->Success = true;
             resp->ErrorClass = nullptr;
         } else {
             // something is off
-            if (parser.ColumnParser("overLimit").GetOptionalBool().value_or(false)) {
+            if (parser.ColumnParser("overLimit").GetBool()) {
                 resp->ErrorClass = &NErrors::OVER_LIMIT;
                 resp->Error = "Too many queues.";
-             } else if (parser.ColumnParser("exists").GetOptionalBool().value_or(false)) {
+             } else if (parser.ColumnParser("exists").GetBool()) {
                 if (IsCloudMode_) {
-                    ExistingQueueResourceId_ = parser.ColumnParser("resourceId").GetOptionalUtf8().value_or("");
+                    ExistingQueueResourceId_ = parser.ColumnParser("resourceId").GetUtf8();
                 }
-                const ui64 currentVersion = parser.ColumnParser("version").GetOptionalUint64().value_or(0);
-                const ui32 currentTablesFormat = parser.ColumnParser("tablesFormat").GetOptionalUint32().value_or(0);
+                const ui64 currentVersion = parser.ColumnParser("version").GetUint64();
+                const ui32 currentTablesFormat = parser.ColumnParser("tablesFormat").GetUint32();
                 MatchQueueAttributes(currentVersion, currentTablesFormat);
                 return;
              } else {
@@ -1123,15 +1143,15 @@ void TCreateQueueSchemaActorV2::OnAttributesMatch(TSqsEvents::TEvYqlExecuted::TP
     if (ev->Get()->IsOk() && YqlHasRows(record)) {
         auto parser = YqlResultSet(record);
         Y_ABORT_UNLESS(parser.TryNextRow());
-        if (parser.ColumnParser("exists").GetOptionalBool().value_or(false)) {
+        if (parser.ColumnParser("exists").GetBool()) {
             resp->AlreadyExists = true;
             resp->ErrorClass = nullptr;
             resp->ExistingQueueResourceId = IsCloudMode_ ? ExistingQueueResourceId_ : QueuePath_.QueueName;
-            const bool isSame = parser.ColumnParser("isSame").GetOptionalBool().value_or(false);
+            const bool isSame = parser.ColumnParser("isSame").GetBool();
             if (isSame || !EnableQueueAttributesValidation_) {
                 resp->Success = true;
                 resp->ErrorClass = nullptr;
-                resp->QueueId = parser.ColumnParser("id").GetOptionalString().value_or("");
+                resp->QueueId = parser.ColumnParser("id").GetString();
 
                 if (!isSame) {
                     RLOG_SQS_WARN("Queue attributes do not match for account " << QueuePath_.UserName << " and queue name " << QueuePath_.QueueName);
@@ -1318,6 +1338,7 @@ SELECT
     $customName AS CustomQueueName,
     $folderId AS FolderId,
     $tablesFormat AS TablesFormat
+FROM (SELECT 1 AS seed) AS s
 WHERE $queueExists;
 )__";
 
@@ -1331,6 +1352,7 @@ SELECT
     $eventTs AS EventTimestamp,
     $folderId AS FolderId,
     $queueTags AS Labels
+FROM (SELECT 1 AS seed) AS s
 WHERE $queueExists;
 )__";
 
@@ -1351,6 +1373,7 @@ SELECT
     $CLOUD_EVENT_PEERNAME AS PeerName,
     $CLOUD_EVENT_REQUEST_ID AS RequestId,
     $CLOUD_EVENT_LABELS AS Labels
+FROM (SELECT 1 AS seed) AS s
 WHERE $queueExists;
 )__";
     }
@@ -1382,7 +1405,6 @@ void TDeleteQueueSchemaActorV2::NextAction() {
             builder
                 .User(QueuePath_.UserName)
                 .Queue(QueuePath_.QueueName)
-                .RetryOnTimeout()
                 .Counters(UserCounters_)
                 .CreateExecutorActor(true)
                 .Text(GenerateEraseQueueRecordQuery());
@@ -1520,19 +1542,20 @@ void TDeleteQueueSchemaActorV2::DoSuccessOperation() {
 
 void TDeleteQueueSchemaActorV2::HandleYqlExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
     const auto& record = ev->Get()->Record;
-    if (ev->Get()->IsOk() && YqlHasRows(record)) {
-        auto parser = YqlResultSet(record);
+    const size_t resultIndex = YqlLastResultIndex(record);
+    if (ev->Get()->IsOk() && YqlHasRows(record, resultIndex)) {
+        auto parser = YqlResultSet(record, resultIndex);
         Y_ABORT_UNLESS(parser.TryNextRow());
-        if (!parser.ColumnParser("exists").GetOptionalBool().value_or(false)) {
+        if (!parser.ColumnParser("exists").GetBool()) {
             Send(Sender_,
                 MakeHolder<TSqsEvents::TEvQueueDeleted>(QueuePath_, false, "Queue does not exist."));
             PassAway();
             return;
         }
-        Version_ = parser.ColumnParser("version").GetOptionalUint64().value_or(0);
+        Version_ = parser.ColumnParser("version").GetUint64();
         PrepareCleanupPlan(
-            parser.ColumnParser("FifoQueue").GetOptionalBool().value_or(false),
-            parser.ColumnParser("Shards").GetOptionalUint64().value_or(0));
+            parser.ColumnParser("FifoQueue").GetBool(),
+            parser.ColumnParser("Shards").GetUint64());
         DoSuccessOperation();
     } else {
         RLOG_SQS_WARN("request execution error: " << record);

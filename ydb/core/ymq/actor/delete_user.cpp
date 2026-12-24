@@ -8,6 +8,7 @@
 #include <ydb/core/ymq/base/helpers.h>
 
 #include <util/generic/set.h>
+#include <util/generic/vector.h>
 
 namespace NKikimr::NSQS {
 
@@ -41,15 +42,7 @@ private:
     void DoAction() override {
         Become(&TThis::StateFunc);
 
-        TExecutorBuilder(SelfId(), RequestId_)
-            .User(Request().GetUserName())
-            .QueryId(LIST_QUEUES_ID)
-            .Counters(QueueCounters_)
-            .RetryOnTimeout()
-            .Params()
-                .Utf8("FOLDERID", "")
-                .Utf8("USER_NAME", UserName_)
-            .ParentBuilder().Start();
+        DiscoverQueues();
     }
 
     TString DoGetQueueName() const override {
@@ -72,7 +65,32 @@ private:
 
         if (ev->Get()->IsOk()) {
             auto parser = YqlResultSet(record);
-            if (!YqlHasRows(record)) {
+            TString lastQueue;
+            size_t rows = 0;
+
+            while (parser.TryNextRow()) {
+                ++rows;
+                TQueueToDelete queue;
+                queue.Name = parser.ColumnParser("QueueName").GetOptionalUtf8().value_or("");
+                queue.Version = parser.ColumnParser("Version").GetOptionalUint64().value_or(0);
+                queue.IsFifo = parser.ColumnParser("FifoQueue").GetOptionalBool().value_or(false);
+                queue.TablesFormat = parser.ColumnParser("TablesFormat").GetOptionalUint32().value_or(0);
+                lastQueue = queue.Name;
+                QueuesToDelete_.push_back(std::move(queue));
+            }
+
+            if (YqlResultTruncated(record)) {
+                if (rows == 0 || lastQueue == FromQueue_) {
+                    MakeError(result, NErrors::INTERNAL_FAILURE);
+                    SendReplyAndDie();
+                    return;
+                }
+                FromQueue_ = lastQueue;
+                DiscoverQueues();
+                return;
+            }
+
+            if (QueuesToDelete_.empty()) {
                 Register(
                     new TDeleteUserSchemaActor(
                         Cfg().GetRoot(), Request().GetUserName(), SelfId(), RequestId_, UserCounters_)
@@ -80,23 +98,17 @@ private:
                 return;
             }
 
-            while (parser.TryNextRow()) {
-                const TString name = parser.ColumnParser("QueueName").GetOptionalUtf8().value_or("");
-                const ui64 version = parser.ColumnParser("Version").GetOptionalUint64().value_or(0);
-                const bool isFifo = parser.ColumnParser("FifoQueue").GetOptionalBool().value_or(false);
-                const ui32 tablesFormat = parser.ColumnParser("TablesFormat").GetOptionalUint32().value_or(0);
-
-                Queues_.insert(name);
-                TString tagsJson = "";
-                if (QueueTags_.Defined()) {
-                    tagsJson = TagsToJson(*QueueTags_);
-                }
-
+            TString tagsJson = "";
+            if (QueueTags_.Defined()) {
+                tagsJson = TagsToJson(*QueueTags_);
+            }
+            for (const auto& queue : QueuesToDelete_) {
+                Queues_.insert(queue.Name);
                 Register(
                     new TDeleteQueueSchemaActorV2(
-                        TQueuePath(Cfg().GetRoot(), Request().GetUserName(), name, version),
-                        isFifo,
-                        tablesFormat,
+                        TQueuePath(Cfg().GetRoot(), Request().GetUserName(), queue.Name, queue.Version),
+                        queue.IsFifo,
+                        queue.TablesFormat,
                         SelfId(),
                         RequestId_,
                         UserCounters_,
@@ -151,8 +163,30 @@ private:
         return SourceSqsRequest_.GetDeleteUser();
     }
 
+    void DiscoverQueues() {
+        TExecutorBuilder(SelfId(), RequestId_)
+            .User(Request().GetUserName())
+            .QueryId(LIST_QUEUES_ID)
+            .Counters(QueueCounters_)
+            .RetryOnTimeout()
+            .Params()
+                .Utf8("FOLDERID", "")
+                .Utf8("USER_NAME", UserName_)
+                .Utf8("FROM_QUEUE", FromQueue_)
+            .ParentBuilder().Start();
+    }
+
 private:
+    struct TQueueToDelete {
+        TString Name;
+        ui64 Version = 0;
+        bool IsFifo = false;
+        ui32 TablesFormat = 0;
+    };
+
     TSet<TString> Queues_;
+    TVector<TQueueToDelete> QueuesToDelete_;
+    TString FromQueue_;
 };
 
 IActor* CreateDeleteUserActor(const NKikimrClient::TSqsRequest& sourceSqsRequest, THolder<IReplyCallback> cb) {

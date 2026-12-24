@@ -49,7 +49,7 @@ void TQueuesListReader::NextRequest() {
         .Params()
             .Utf8("FROM_USER", CurrentUser)
             .Utf8("FROM_QUEUE", CurrentQueue)
-            .Uint64("BATCH_SIZE", Cfg().GetQueuesListReadBatchSize())
+            .Uint64("BATCH_SIZE", YqlReadBatchSize(Cfg().GetQueuesListReadBatchSize()))
         .ParentBuilder().Start();
 }
 
@@ -58,20 +58,15 @@ void TQueuesListReader::OnQueuesList(const NKikimrKqp::TEvQueryResponse& record)
     if (record.GetYdbStatus() == Ydb::StatusIds::SUCCESS) {
         auto parser = YqlResultSet(record);
         const bool cloudMode = Cfg().GetYandexCloudMode();
-        std::tuple<TString, TString> maxUserQueue;
+        TString lastUser;
+        TString lastQueue;
         size_t rows = 0;
         while (parser.TryNextRow()) {
             ++rows;
             TString user = parser.ColumnParser("Account").GetOptionalUtf8().value_or("");
             TString queue = parser.ColumnParser("QueueName").GetOptionalUtf8().value_or("");
-            if (user == CurrentUser && queue == CurrentQueue) {
-                continue;
-            }
-
-            if (std::tie(user, queue) > maxUserQueue) {
-                std::get<0>(maxUserQueue) = user;
-                std::get<1>(maxUserQueue) = queue;
-            }
+            lastUser = user;
+            lastQueue = queue;
 
             const ui64 state = parser.ColumnParser("QueueState").GetOptionalUint64().value_or(0);
             if (state != 1 && state != 3) { // not finished queue creation
@@ -111,10 +106,16 @@ void TQueuesListReader::OnQueuesList(const NKikimrKqp::TEvQueryResponse& record)
             }
         }
 
-        const bool truncated = rows == Cfg().GetQueuesListReadBatchSize();
+        const ui64 batchSize = YqlReadBatchSize(Cfg().GetQueuesListReadBatchSize());
+        const bool truncated = YqlResultTruncated(record) || rows == batchSize;
         if (truncated) {
-            CurrentUser = std::get<0>(maxUserQueue);
-            CurrentQueue = std::get<1>(maxUserQueue);
+            if (rows == 0 || (lastUser == CurrentUser && lastQueue == CurrentQueue)) {
+                LOG_SQS_ERROR("Queues list scan cursor did not advance");
+                Fail();
+                return;
+            }
+            CurrentUser = lastUser;
+            CurrentQueue = lastQueue;
             NextRequest();
         } else {
             std::sort(Result->SortedQueues.begin(), Result->SortedQueues.end()); // If .Queues table consists of many shards, result is possibly not sorted.

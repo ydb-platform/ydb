@@ -136,6 +136,7 @@ void TYqlExecutionActor::Execute() {
     request->SetQuery(Query_);
     request->SetUsePublicResponseDataFormat(true);
     request->SetDatabase(YqlDatabase());
+    request->SetTimeoutMs(3 * Cfg().GetTransactionTimeoutMs());
     request->MutableQueryCachePolicy()->set_keep_in_cache(true);
 
     request->MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();

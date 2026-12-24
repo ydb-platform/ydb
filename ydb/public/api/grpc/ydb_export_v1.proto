@@ -18,4 +18,10 @@ service ExportService {
     // Exports data to file system.
     // Method starts an asynchronous operation that can be cancelled while it is in progress.
     rpc ExportToFs(Export.ExportToFsRequest) returns (Export.ExportToFsResponse);
+
+    // Export only the listed objects. A directory denotes its own metadata.
+    // These methods require nonempty items and apply exclude_regexps as usual.
+    // Separate RPCs prevent an older server from expanding the list recursively.
+    rpc ExportItemsToS3(Export.ExportToS3Request) returns (Export.ExportToS3Response);
+    rpc ExportItemsToFs(Export.ExportToFsRequest) returns (Export.ExportToFsResponse);
 }

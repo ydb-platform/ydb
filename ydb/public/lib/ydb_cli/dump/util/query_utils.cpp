@@ -328,13 +328,18 @@ TVector<TQueryStringSetting> GetQueryStringSettings(
     TVector<TQueryStringSetting> settings;
     VisitAllFields(ast, [&](const NProtoBuf::Message& stmt) {
         if (!dynamic_cast<const TRule_create_external_data_source_stmt*>(&stmt)
-            && !dynamic_cast<const TRule_create_table_stmt*>(&stmt))
+            && !dynamic_cast<const TRule_create_table_stmt*>(&stmt)
+            && !dynamic_cast<const TRule_create_replication_stmt*>(&stmt)
+            && !dynamic_cast<const TRule_create_transfer_stmt*>(&stmt))
         {
             return true;
         }
 
         VisitAllFields(stmt, [&](const NProtoBuf::Message& field) {
-            if (dynamic_cast<const TRule_table_settings_entry*>(&field)) {
+            if (dynamic_cast<const TRule_table_settings_entry*>(&field)
+                || dynamic_cast<const TRule_replication_settings_entry*>(&field)
+                || dynamic_cast<const TRule_transfer_settings_entry*>(&field))
+            {
                 ReadSetting(field, query, names, settings, issues);
                 return false;
             }
@@ -349,7 +354,7 @@ TVector<TQueryStringSetting> GetQueryStringSettings(
     return settings;
 }
 
-const TVector<TString>& GetSecretSettingNames() {
+TVector<TQueryStringSetting> GetSecretSettings(const TString& query, NYql::TIssues* issues) {
     static const TVector<TString> SECRET_SETTING_NAMES = [] {
         static const TVector<TString> settings = {
             "TOKEN_SECRET",
@@ -367,26 +372,8 @@ const TVector<TString>& GetSecretSettingNames() {
         return result;
     }();
 
-    return SECRET_SETTING_NAMES;
-}
-
-TVector<TQueryStringSetting> GetSecretSettings(const TString& query) {
-    TVector<TQueryStringSetting> result;
-    for (const auto& settingName : GetSecretSettingNames()) {
-        auto secretSettingValue = GetToken(query, settingName + " = '");
-        if (!secretSettingValue) {
-            continue;
-        }
-        if (secretSettingValue.EndsWith("'")) {
-            secretSettingValue.resize(secretSettingValue.size() - 1);
-        }
-        result.push_back(TQueryStringSetting{
-            .Name = settingName,
-            .Value = secretSettingValue,
-        });
-    }
-
-    return result;
+    NYql::TIssues localIssues;
+    return GetQueryStringSettings(query, SECRET_SETTING_NAMES, issues ? *issues : localIssues);
 }
 
 bool SqlToProtoAst(const TString& queryStr, TRule_sql_query& queryProto, NYql::TIssues& issues) {
@@ -469,21 +456,18 @@ bool RewriteObjectRefs(TString& query, TStringBuf restoreRoot, NYql::TIssues& is
 }
 
 bool RewriteCreateQuery(TString& query, std::string_view pattern, const std::string& dbPath, NYql::TIssues& issues) {
-    const auto searchPattern = std::vformat(pattern, std::make_format_args("\\S+"));
-    if (re2::RE2::Replace(&query, searchPattern, std::vformat(pattern, std::make_format_args(dbPath)))) {
+    const auto searchPattern = std::vformat(pattern, std::make_format_args("(\\S+)"));
+    const re2::StringPiece sql(query.c_str(), query.size());
+    re2::StringPiece name;
+    if (re2::RE2::PartialMatch(sql, searchPattern, &name)) {
+        // Replace the identifier including its backticks, without interpreting SQL escapes as RE2 substitutions.
+        const auto offset = name.data() - sql.data();
+        query.replace(offset - 1, name.size() + 2, NKikimr::QuoteYqlIdentifier(dbPath));
         return true;
     }
 
     issues.AddIssue(TStringBuilder() << "Pattern: \"" << pattern << "\" was not found: " << query.Quote());
     return false;
-}
-
-bool RewriteExternalObjectName(TString& query, std::string_view pattern, const std::string& dbPath, NYql::TIssues& issues) {
-    // The pattern already supplies backticks. Escape the replacement for RE2 as well.
-    const auto identifier = NKikimr::QuoteYqlIdentifier(dbPath);
-    auto replacement = identifier.substr(1, identifier.size() - 2);
-    SubstGlobal(replacement, "\\", "\\\\");
-    return RewriteCreateQuery(query, pattern, std::string(replacement), issues);
 }
 
 TString EscapeSqlString(TStringBuf value) {
@@ -544,28 +528,17 @@ bool RewriteQuerySettings(
     return true;
 }
 
-bool RewriteQuerySecrets(
-    TString& query,
-    TVector<TQueryStringSetting>& secretSettings,
-    NYql::TIssues issues)
-{
-    for (auto& secretSetting : secretSettings) {
-        if (!RewriteCreateQuery(query, secretSetting.Name + " = '{}'", secretSetting.Value, issues)) {
-           return false;
-        }
-    }
-
-    return true;
-}
-
 bool RewriteQuerySecretsNoCheck(
     TString& query,
     const TString& dbRestoreRoot,
     NYql::TIssues& issues)
 {
-    auto secretSettings = GetSecretSettings(query);
+    auto secretSettings = GetSecretSettings(query, &issues);
+    if (!issues.Empty()) {
+        return false;
+    }
     RewriteSecretSettings(secretSettings, GetDatabase(query), dbRestoreRoot);
-    if (!RewriteQuerySecrets(query, secretSettings, issues)) {
+    if (!RewriteQuerySettings(query, secretSettings, issues)) {
         return false;
     }
 

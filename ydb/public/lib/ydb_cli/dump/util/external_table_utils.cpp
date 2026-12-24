@@ -100,7 +100,7 @@ bool RewriteCreateExternalTableQuery(
     NYql::TIssues& issues)
 {
     // Older dumps may contain an unescaped backtick in the original name.
-    return RewriteExternalObjectName(query, "CREATE EXTERNAL TABLE IF NOT EXISTS `{}`", dbPath, issues)
+    return RewriteCreateQuery(query, "CREATE EXTERNAL TABLE IF NOT EXISTS `{}`", dbPath, issues)
         && RewriteDataSourcePath(query, dbRestoreRoot, issues);
 }
 

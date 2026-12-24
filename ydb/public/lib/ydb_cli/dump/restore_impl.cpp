@@ -1551,15 +1551,18 @@ TRestoreResult TRestoreClient::CheckSecretExistence(const TString& secretName, c
 TRestoreResult TRestoreClient::CheckSecretsAndRewriteTheirPathsIfNeeded(TString& query, const TString& dbRestoreRoot,
     const TFsPath& fsPath, const TLog* log, NQuery::TQueryClient& queryClient)
 {
-    auto secretSettings = GetSecretSettings(query);
+    NYql::TIssues issues;
+    auto secretSettings = GetSecretSettings(query, &issues);
+    if (!issues.Empty()) {
+        return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
+    }
     RewriteSecretSettings(secretSettings, GetDatabase(query), dbRestoreRoot);
     for (const auto& secretSetting : secretSettings) {
         if (auto result = CheckSecretExistence(secretSetting.Value, log, queryClient); !result.IsSuccess()) {
             return Result<TRestoreResult>(fsPath.GetPath(), std::move(result));
         }
     }
-    NYql::TIssues issues;
-    if (!RewriteQuerySecrets(query, secretSettings, issues)) {
+    if (!RewriteQuerySettings(query, secretSettings, issues)) {
         return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
     }
 
@@ -1743,14 +1746,12 @@ TRestoreResult TRestoreClient::RestoreExternalDataSource(
 
     TString query = ReadExternalDataSourceQuery(fsPath, Log.get());
     NYql::TIssues issues;
-    TVector<TString> secrets;
-    if (!RewriteCreateExternalDataSourceQuery(query, dbRestoreRoot, dbPath, issues, &secrets)) {
+    if (!RewriteCreateExternalDataSourceQueryNoSecrets(query, dbPath, issues)) {
         return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
     }
-    for (const auto& secret : secrets) {
-        if (auto result = CheckSecretExistence(secret, Log.get(), QueryClient); !result.IsSuccess()) {
-            return Result<TRestoreResult>(fsPath.GetPath(), std::move(result));
-        }
+
+    if (const auto result = CheckSecretsAndRewriteTheirPathsIfNeeded(query, dbRestoreRoot, fsPath,  Log.get(), QueryClient); !result.IsSuccess()) {
+        return result;
     }
 
     auto result = QueryClient.RetryQuerySync([&](NQuery::TSession session) {

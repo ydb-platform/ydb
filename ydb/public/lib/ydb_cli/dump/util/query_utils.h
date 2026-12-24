@@ -35,12 +35,10 @@ bool RewriteCreateQuery(TString& query, std::string_view pattern, const std::str
 
 TString GetBackupRoot(const TString& query);
 TString GetDatabase(const TString& query);
-const TVector<TString>& GetSecretSettingNames();
-TVector<TQueryStringSetting> GetSecretSettings(const TString& query);
+// On malformed literals, return no settings and report errors when issues is supplied.
+TVector<TQueryStringSetting> GetSecretSettings(const TString& query, NYql::TIssues* issues = nullptr);
 
-bool RewriteExternalObjectName(TString& query, std::string_view pattern, const std::string& dbPath, NYql::TIssues& issues);
-
-// Locate string literals in WITH clauses and retain their byte ranges.
+// Locate string literals in WITH clauses, retaining their byte ranges in the original SQL.
 TVector<TQueryStringSetting> GetQueryStringSettings(
     const TString& query,
     const TVector<TString>& names,
@@ -62,11 +60,6 @@ bool RewriteQuerySettings(
     TString& query,
     const TVector<TQueryStringSetting>& settings,
     NYql::TIssues& issues);
-
-bool RewriteQuerySecrets(
-    TString& query,
-    TVector<TQueryStringSetting>& secretSettings,
-    NYql::TIssues issues);
 
 bool RewriteQuerySecretsNoCheck(
     TString& query,

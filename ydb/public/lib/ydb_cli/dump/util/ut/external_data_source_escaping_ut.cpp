@@ -86,7 +86,7 @@ Y_UNIT_TEST_SUITE(ExternalDataSourceDumpEscaping) {
                     auto query = BuildCreateExternalDataSourceQuery(description, "/Root");
                     AssertValidSql(query);
                     NYql::TIssues issues;
-                    auto secrets = GetQueryStringSettings(query, GetSecretSettingNames(), issues);
+                    auto secrets = GetSecretSettings(query, &issues);
                     UNIT_ASSERT_C(issues.Empty(), issues.ToString());
                     UNIT_ASSERT_VALUES_EQUAL(secrets.size(), 1);
                     UNIT_ASSERT_VALUES_EQUAL(secrets.front().Value, secret);
@@ -96,7 +96,7 @@ Y_UNIT_TEST_SUITE(ExternalDataSourceDumpEscaping) {
                     const TString expected = schemaSecret ? root + "/" + name : TString(name);
                     UNIT_ASSERT_VALUES_EQUAL(ReadSetting(query, setting), expected);
                     UNIT_ASSERT_VALUES_EQUAL(ReadSetting(query, "LOGIN"), "login");
-                    secrets = GetQueryStringSettings(query, GetSecretSettingNames(), issues);
+                    secrets = GetSecretSettings(query, &issues);
                     UNIT_ASSERT_C(issues.Empty(), issues.ToString());
                     UNIT_ASSERT_VALUES_EQUAL(secrets.size(), 1);
                     UNIT_ASSERT_VALUES_EQUAL(secrets.front().Value, expected);
@@ -222,7 +222,7 @@ database',
         for (const TStringBuf literal : {R"('\1Z')", R"('\xZZ')", "'unterminated", "'token' garbage"}) {
             TString query = TString("CREATE EXTERNAL DATA SOURCE `s` WITH (PASSWORD_SECRET_NAME = ") + literal + ");";
             NYql::TIssues issues;
-            UNIT_ASSERT(GetQueryStringSettings(query, GetSecretSettingNames(), issues).empty());
+            UNIT_ASSERT(!RewriteQuerySecretsNoCheck(query, "/New", issues));
             UNIT_ASSERT(!issues.Empty());
         }
     }

@@ -25,7 +25,6 @@ bool RewriteCreateExternalDataSourceQuery(
     TString& query,
     const TString& dbRestoreRoot,
     const TString& dbPath,
-    NYql::TIssues& issues,
-    TVector<TString>* secrets = nullptr);
+    NYql::TIssues& issues);
 
 } // namespace NYdb::NDump

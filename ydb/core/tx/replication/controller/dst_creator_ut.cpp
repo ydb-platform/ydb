@@ -11,7 +11,7 @@
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
-#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
+#include <ydb/core/tablet_flat/bloom_filter_defaults.h>
 #include <ydb/core/testlib/actors/test_runtime.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -30,12 +30,8 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
-<<<<<<< HEAD
-=======
-#include <contrib/libs/zstd/include/zstd.h>
 #include <google/protobuf/text_format.h>
 
->>>>>>> 0486366f5e6 (Fix local Bloom filters in CreateTable, restore and async replication (#63466))
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/algorithm.h>
@@ -649,78 +645,19 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         Basic("/Root/Replicated");
     }
 
-<<<<<<< HEAD
-=======
-    Y_UNIT_TEST(RejectsExpressionDefaultBootstrap) {
-        TFeatureFlags flags;
-        flags.FeatureFlags.SetEnableDefaultFromExpression(true);
-        TEnv env(flags);
-        auto source = MakeTableDescription(TTestTableDescription{
-            .Name = "Table",
-            .KeyColumns = {"key"},
-            .Columns = {{.Name = "key", .Type = "Uint32"}, {.Name = "value", .Type = "Uint64"}},
-            .ReplicationConfig = Nothing(),
-        });
-        auto* expression = source->MutableColumns(1)->MutableDefaultFromExpression();
-        expression->SetExprText("RandomNumber(1)");
-        expression->SetExprTextVersion(1);
-        expression->SetStored(true);
-        expression->SetWritable(true);
-        env.CreateTable("/Root", *source);
-
-        env.GetRuntime().Register(CreateDstCreator({
-            .Parent = env.GetSender(),
-            .SchemeShardId = env.GetSchemeshardId("/Root/Table"),
-            .Proxy = env.GetYdbProxy(),
-            .Database = "/Root",
-            .PathId = env.GetPathId("/Root"),
-            .ReplicationId = 1 /* rid */,
-            .TargetId = 1 /* tid */,
-            .Kind = TReplication::ETargetKind::Table,
-            .SrcPath = "/Root/Table",
-            .DstPath = "/Root/Replica",
-            .Mode = EReplicationMode::ReadOnly,
-            .Consistency = EConsistencyLevel::Row,
-        }));
-        auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
-        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusInvalidParameter, result->Get()->Error);
-        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "replicating tables with DEFAULT expressions is not supported");
-        const auto replica = env.GetDescription("/Root/Replica");
-        UNIT_ASSERT_VALUES_EQUAL_C(replica.GetSchemeStatus(), NKikimrScheme::StatusPathDoesNotExist, replica.ShortDebugString());
-        const auto describe = env.GetDescription("/Root/Table");
-        UNIT_ASSERT_VALUES_EQUAL(describe.GetPathDescription().GetTable().GetColumns(1)
-            .GetDefaultFromExpression().SerializeAsString(), expression->SerializeAsString());
-    }
-
     using TReplicationConfig = NKikimrReplication::TReplicationConfig;
 
-    TActorId StartBloomCreator(TEnv<>& env, const TActorId& proxy, TReplicationConfig::EBootstrapMode mode,
-            const TString& streamName = {})
-    {
-        const auto pathId = env.GetPathId("/Root");
-        return env.GetRuntime().Register(CreateDstCreator({
-            .Parent = env.GetSender(),
-            .SchemeShardId = pathId.OwnerId,
-            .Proxy = proxy,
-            .Database = "/Root",
-            .PathId = pathId,
-            .ReplicationId = 1,
-            .TargetId = 1,
-            .Kind = TReplication::ETargetKind::Table,
-            .SrcPath = "/Root/Source",
-            .DstPath = "/Root/Dst",
-            .Mode = EReplicationMode::ReadOnly,
-            .Consistency = EConsistencyLevel::Row,
-            .InitialScan = mode == TReplicationConfig::BOOTSTRAP_MODE_SCAN,
-            .Switchover = mode == TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER,
-            .StreamName = streamName,
-        }));
+    TActorId StartBloomCreator(TEnv<>& env, const TActorId& proxy, TReplicationConfig::EBootstrapMode mode) {
+        return env.GetRuntime().Register(CreateDstCreator(
+            env.GetSender(), env.GetSchemeshardId("/Root"), proxy,
+            "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
+            "/Root/Source", "/Root/Dst", EReplicationMode::ReadOnly, EConsistencyLevel::Row,
+            mode == TReplicationConfig::BOOTSTRAP_MODE_SCAN, TReplication::EState::Ready,
+            mode == TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER));
     }
 
-    TEvPrivate::TEvCreateDstResult::TPtr RunBloomCreator(TEnv<>& env,
-            TReplicationConfig::EBootstrapMode mode, const TString& streamName = {})
-    {
-        StartBloomCreator(env, env.GetYdbProxy(), mode, streamName);
+    TEvPrivate::TEvCreateDstResult::TPtr RunBloomCreator(TEnv<>& env, TReplicationConfig::EBootstrapMode mode) {
+        StartBloomCreator(env, env.GetYdbProxy(), mode);
         return env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
     }
 
@@ -915,9 +852,8 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         source->MutablePartitionConfig()->SetEnableFilterByKey(false);
         source->MutablePartitionConfig()->AddByKeyFilterPrefixes()->SetPrefixLength(1);
         env.CreateTable("/Root", *source);
-        AddFeed(env, "/Root/Source", "ours");
         CreateLegacyBloomTable(env, *MakeTableDescription(PlainTable("Dst")), "idx_bloom_1", "key");
-        const auto attached = RunBloomCreator(env, TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER, "ours");
+        const auto attached = RunBloomCreator(env, TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER);
         UNIT_ASSERT_VALUES_EQUAL_C(attached->Get()->Status, NKikimrScheme::StatusSuccess, attached->Get()->Error);
         const auto dst = env.GetDescription("/Root/Dst");
         const auto& table = dst.GetPathDescription().GetTable();
@@ -929,7 +865,6 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT_VALUES_EQUAL(table.GetTableIndexes(0).GetName(), "idx_bloom_1");
     }
 
->>>>>>> 0486366f5e6 (Fix local Bloom filters in CreateTable, restore and async replication (#63466))
     Y_UNIT_TEST(CreateTableWithLiteralDefaults) {
         TEnv env;
         auto source = MakeTableDescription(TTestTableDescription{

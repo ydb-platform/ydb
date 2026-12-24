@@ -161,43 +161,15 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
             return nullptr;
         }
 
-<<<<<<< HEAD
+        if (physicalBloomOnly) {
+            RestoreRowTableBloomFilterSettings(tableDesc, *item.Table);
+        }
+
         // Async indexes are omitted from materialized data and must be built after restore.
         auto* indexes = indexedTable.MutableIndexDescription();
         for (int i = 0; i < indexes->size();) {
             if (indexes->Get(i).GetType() == NKikimrSchemeOp::EIndexTypeGlobalAsync) {
                 indexes->DeleteSubrange(i, 1);
-=======
-        if (physicalBloomOnly) {
-            RestoreRowTableBloomFilterSettings(tableDesc, *item.Table);
-        }
-
-        // Indexes whose materialized data in the backup does not fit the layout created in this
-        // database (e.g. a compact fulltext index restored with EnableCompactFulltextIndex off) are
-        // not created materialized here. Instead they are left out of the create request and built
-        // from the restored table data afterwards (see PrepareNextBuildableIndex).
-        if (indexedTable.IndexDescriptionSize()) {
-            const auto& baseTable = indexedTable.GetTableDescription();
-
-            // An index is materialized if the backup has impl tables for it. Before the impl-table
-            // items are created this is known from the downloaded schemes; afterwards (and after a
-            // restart) - from the already created impl-table child items.
-            THashSet<TString> materializedIndexes;
-            if (item.MaterializedIndexes.empty()) {
-                const TString prefix = TStringBuilder() << item.DstPathName << "/";
-                for (ui32 childIdx : item.ChildItems) {
-                    if (childIdx >= importInfo.Items.size()) {
-                        continue;
-                    }
-                    const TString& childPath = importInfo.Items[childIdx].DstPathName;
-                    if (!childPath.StartsWith(prefix)) {
-                        continue;
-                    }
-                    const auto start = prefix.size();
-                    const auto end = childPath.find('/', start);
-                    materializedIndexes.insert(childPath.substr(start, end == TString::npos ? end : end - start));
-                }
->>>>>>> 0486366f5e6 (Fix local Bloom filters in CreateTable, restore and async replication (#63466))
             } else {
                 ++i;
             }
@@ -261,19 +233,6 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     return propose;
 }
 
-<<<<<<< HEAD
-THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
-    TSchemeShard* ss,
-    TTxId txId,
-    const TImportInfo& importInfo,
-    ui32 itemIdx
-) {
-    TString unused;
-    return CreateTablePropose(ss, txId, importInfo, itemIdx, unused);
-}
-
-=======
->>>>>>> 0486366f5e6 (Fix local Bloom filters in CreateTable, restore and async replication (#63466))
 template <typename TPath>
 static auto GetDescription(TSchemeShard* ss, const TPath& path) {
     NKikimrSchemeOp::TDescribeOptions opts;

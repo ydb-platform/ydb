@@ -225,6 +225,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             } else {
                 Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(SrcPath, NYdb::NTable::TDescribeTableSettings()
                     .WithSetVal(true)
+                    .RequestType("replication")
                     .WithKeyShardBoundary(true)),
                     0,
                     RetryGeneration);
@@ -1232,68 +1233,10 @@ public:
 
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
-<<<<<<< HEAD
         AssignOwner = RequireOwnMark || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
-=======
-        if (!Database) {
-            return Error(NKikimrScheme::StatusSchemeError, "Database name must not be empty");
-        }
-        if (ProbeOnly) {
-            // Only whether a create committed before a restart left our destination; the source is not needed.
-            return Error(NKikimrScheme::StatusNotAvailable, "Destination create stopped by DONE");
-        }
-
-        AssignOwner = StrictOwnership || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
         // An index implementation table inherits the base table's settings at the time its index is created.
         RestoreBloomPrefixes = Kind == TReplication::ETargetKind::Table
             && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
-        if (AppData()->FeatureFlags.GetEnableAsyncReplicationSnapshotProvenance()
-            && !InitialScan && !Switchover && StreamName && StreamPath
-            && (Kind == TReplication::ETargetKind::Table || Kind == TReplication::ETargetKind::IndexTable))
-        {
-            return DescribeStream();
-        }
-        Start();
-    }
-
-    void DescribeStream() {
-        Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(StreamPath, {}), 0, RetryGeneration);
-        Become(&TThis::StateDescribeStream);
-    }
-
-    STATEFN(StateDescribeStream) {
-        YDB_LOG_CREATE_CONTEXT(LogPrefix,
-            {"actorState", "StateDescribeStream"});
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvYdbProxy::TEvDescribePathResponse, Handle);
-            hFunc(TEvents::TEvWakeup, Handle);
-        default:
-            return StateBase(ev);
-        }
-    }
-
-    void Handle(TEvYdbProxy::TEvDescribePathResponse::TPtr& ev) {
-        if (ev->Cookie != RetryGeneration) {
-            return;
-        }
-
-        const auto& result = ev->Get()->Result;
-        if (result.IsSuccess()) {
-            const auto& createdAt = result.GetEntry().CreatedAt;
-            StreamCreated.emplace(createdAt.PlanStep, createdAt.TxId);
-        } else if (IsRetryableError(result)) {
-            return Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup(RetryGeneration));
-        } else {
-            // Left unset: the check refuses rather than guesses.
-            YDB_LOG_WARN("Cannot describe changefeed",
-                {"path", StreamPath},
-                {"issues", result.GetIssues().ToOneLineString()});
-        }
-        Start();
-    }
-
-    void Start() {
->>>>>>> 0486366f5e6 (Fix local Bloom filters in CreateTable, restore and async replication (#63466))
         switch (Kind) {
         case TReplication::ETargetKind::Table:
         case TReplication::ETargetKind::Topic:
@@ -1358,13 +1301,7 @@ private:
     std::optional<TRefusal> SwitchoverRefusal;
     bool NeedToCheck = false;
     bool AssignOwner = false;
-<<<<<<< HEAD
-=======
-    const bool StrictOwnership;
-    const bool ProbeOnly;
-    const std::optional<THashSet<TString>> IndexTargets;
     bool RestoreBloomPrefixes = false;
->>>>>>> 0486366f5e6 (Fix local Bloom filters in CreateTable, restore and async replication (#63466))
     ui64 RetryGeneration = 0;
     TPathId DstPathId;
     TActorId Subscriber;

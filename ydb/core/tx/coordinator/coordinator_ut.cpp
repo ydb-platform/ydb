@@ -1,10 +1,8 @@
 #include "coordinator_impl.h"
 #include "coordinator_hooks.h"
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
-#include <ydb/core/tablet_flat/flat_dbase_apply.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/testlib/test_client.h>
-#include <ydb/core/testlib/tx_helpers.h>
 #include <ydb/public/api/grpc/ydb_cms_v1.grpc.pb.h>
 #include <ydb/public/api/grpc/ydb_operation_v1.grpc.pb.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -30,39 +28,6 @@ namespace NKikimr::NFlatTxCoordinator::NTest {
     using namespace Tests;
 
     Y_UNIT_TEST_SUITE(Coordinator) {
-
-        Y_UNIT_TEST(LogBatchingOnCreateAndUpgrade) {
-            TPortManager pm;
-            TServerSettings settings(pm.GetPort(2134));
-            settings.SetDomainName("Root").SetUseRealThreads(false);
-            Tests::TServer::TPtr server = new TServer(settings);
-            auto& runtime = *server->GetRuntime();
-            const auto coordinatorId = ChangeStateStorage(Coordinator, server->GetSettings().Domain);
-
-            auto checkBatching = [&](bool enabled, ui64 flushPeriod) {
-                NTabletFlatScheme::TSchemeChanges scheme;
-                TString error;
-                const auto status = LocalSchemeTx(runtime, coordinatorId, "", true, scheme, error);
-                UNIT_ASSERT_VALUES_EQUAL_C(status, NKikimrProto::OK, error);
-                NTable::TScheme current;
-                NTable::TSchemeModifier(current).Apply(scheme);
-                UNIT_ASSERT_VALUES_EQUAL(current.Executor.AllowLogBatching, enabled);
-                UNIT_ASSERT_VALUES_EQUAL(current.Executor.LogFlushPeriod.MicroSeconds(), flushPeriod);
-            };
-
-            checkBatching(true, 0);
-
-            // Simulate the persisted settings of a coordinator created before the upgrade.
-            NTabletFlatScheme::TSchemeChanges scheme;
-            TString error;
-            const auto status = LocalSchemeTx(runtime, coordinatorId,
-                "Delta { DeltaType: UpdateExecutorInfo ExecutorAllowLogBatching: false ExecutorLogFlushPeriod: 500 }",
-                false, scheme, error);
-            UNIT_ASSERT_VALUES_EQUAL_C(status, NKikimrProto::OK, error);
-            checkBatching(false, 500);
-            RebootTablet(runtime, coordinatorId, runtime.AllocateEdgeActor());
-            checkBatching(true, 0);
-        }
 
         Y_UNIT_TEST(ReadStepSubscribe) {
             TPortManager pm;

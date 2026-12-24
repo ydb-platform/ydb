@@ -114,19 +114,10 @@ namespace TEvSchemeShard {
         EvShredInfoResponse,
         EvShredManualStartupRequest,
 
-        EvDatabaseFreeze,
-        EvDatabaseFreezeResult,
-
         EvEnd
     };
 
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_FLAT_TX_SCHEMESHARD), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_FLAT_TX_SCHEMESHARD)");
-
-    struct TEvDatabaseFreeze : public TEventPB<TEvDatabaseFreeze,
-        NKikimrScheme::TEvDatabaseFreeze, EvDatabaseFreeze> {};
-
-    struct TEvDatabaseFreezeResult : public TEventPB<TEvDatabaseFreezeResult,
-        NKikimrScheme::TEvDatabaseFreezeResult, EvDatabaseFreezeResult> {};
 
     struct TEvProcessingResponse: public TEventPB<TEvProcessingResponse,
         NKikimrScheme::TEvProcessingResponse, EvProcessingResponse> {
@@ -371,14 +362,7 @@ namespace TEvSchemeShard {
         // That could be expensive for NKikimrScheme::TEvDescribeSchemeResult (e.g.
         // table with huge number of partitions).
         // Override ToString() to avoid unintentional message reconstruction.
-        TString ToString() const override {
-            TStringStream str;
-            str << ToStringHeader()
-                << " PreSerializedData size# " << PreSerializedData.size()
-                << " Record# " << Record.ShortDebugString()
-            ;
-            return str.Str();
-        }
+        TString ToString() const override;
     };
 
     struct TEvDescribeSchemeResultBuilder : TEvDescribeSchemeResult {

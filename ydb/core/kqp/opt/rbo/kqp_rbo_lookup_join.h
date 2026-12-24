@@ -20,8 +20,11 @@ struct TLookupJoinTarget {
 double EstimateRowsPerKeyPrefix(const NYql::TKikimrTableMetadata& meta, size_t prefixLen, double rows, const TString& statsTable,
                                 const NYql::TTypeAnnotationContext* typeCtx);
 
+// lookupsPerLeftRow: the lookups one left row makes, one per point of the point prefix (a IN (3, 7) makes 2)
+// pointPrefixSelectivity: the share of the target's rows under its point prefix of pointPrefixLen columns, if estimated
 double EstimateLookupCostPerLeftRow(const NYql::TKikimrTableMetadata& target, const NYql::TKikimrTableMetadata& mainTableMeta,
-                                    bool covering, size_t lookupPrefixLen, double points, const NYql::TTypeAnnotationContext* typeCtx);
+                                    bool covering, size_t lookupPrefixLen, double lookupsPerLeftRow, const NYql::TTypeAnnotationContext* typeCtx,
+                                    size_t pointPrefixLen = 0, TMaybe<double> pointPrefixSelectivity = Nothing());
 
 // A lookup key goes to storage as a value of its key column, so a join key of another type is cast to the column type.
 // Only casts which keep equality are allowed: an integer to another integer and Utf8 to String. A value out of the range
@@ -46,7 +49,7 @@ std::optional<THashSet<TString>> GetLookupJoinKeyColumns(const TOpRead& read, co
                                                          const TInfoUnitRegistry& registry);
 
 // Chooses a table to probe for the read: the one whose key has the longest prefix of point prefix columns
-// followed by join keys. A non-covering index of the read table can be chosen for an inner join only.
+// followed by join keys. A non-covering index can serve inner and left joins via a second lookup.
 // CBO and the rewrite rule both use it, so the rule can rewrite every lookup join the CBO chose.
 // readColumns are the physical columns the read produces; callers name them from whatever they have
 // at hand - the unit registry in the rewrite rule, the column lineage in the CBO.
@@ -67,7 +70,7 @@ struct TLookupPointsContext {
 // With pointsCtx, the points of the winner's prefix are built before it is taken. A prediction which does not hold, for
 // example more points than the limit, drops the winner and the next best target is taken instead.
 std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, const TVector<TString>& readColumns,
-                                                        const THashSet<TString>& joinKeyColumns, bool innerJoin,
+                                                        const THashSet<TString>& joinKeyColumns, EJoinKind joinKind,
                                                         const NOpt::TKqpOptimizeContext& kqpCtx,
                                                         const NYql::TTypeAnnotationContext* typeCtx,
                                                         const TLookupPointsContext* pointsCtx = nullptr);

@@ -21,6 +21,7 @@ TTieringProcessContext::TTieringProcessContext(const ui64 memoryUsageLimit, cons
 
 TTieringProcessContext::EAddPortionResult TTieringProcessContext::AddPortion(
     const std::shared_ptr<const TPortionInfo>& info, TPortionEvictionFeatures&& features, const std::optional<TDuration> dWait) {
+    YDB_LOG_ENSURE(!info->HasRemoveSnapshot());
     if (!UsedPortions.emplace(info->GetAddress()).second) {
         return EAddPortionResult::PORTION_LOCKED;
     }
@@ -47,7 +48,9 @@ TTieringProcessContext::EAddPortionResult TTieringProcessContext::AddPortion(
         } else {
             return EAddPortionResult::TASK_LIMIT_EXCEEDED;
         }
-        features.OnSkipPortionWithProcessMemory(Counters, *dWait);
+        if (dWait) {
+            features.OnSkipPortionWithProcessMemory(Counters, *dWait);
+        }
     }
     if (features.NeedRewrite()) {
         if (MemoryUsageLimit <= it->second.back().GetMemoryUsage()) {
@@ -56,7 +59,9 @@ TTieringProcessContext::EAddPortionResult TTieringProcessContext::AddPortion(
             } else {
                 return EAddPortionResult::TASK_LIMIT_EXCEEDED;
             }
-            features.OnSkipPortionWithTxLimit(Counters, *dWait);
+            if (dWait) {
+                features.OnSkipPortionWithTxLimit(Counters, *dWait);
+            }
         }
         it->second.back().MutableMemoryUsage() = it->second.back().GetMemoryPredictor()->AddPortion(info);
     }

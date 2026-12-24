@@ -6,6 +6,7 @@
 
 #include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
 #include <ydb/core/driver_lib/federated_query/init/initializers.h>
+#include <ydb/core/driver_lib/http_proxy/init/initializers.h>
 #include <ydb/core/driver_lib/kqp/init/initializers.h>
 #include <ydb/core/driver_lib/workload_manager/init/initializers.h>
 #include <ydb/core/kqp/common/warmup/warmup.h>
@@ -344,12 +345,12 @@ public:
 
     void Bootstrap() {
         Become(&TThis::StateFunc);
-        Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryStorageConfig(true));
+        Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true));
 
         if (!WarmupTimeout) {
             Start();
         } else {
-            Schedule(WarmupTimeout, new TEvWarmupTimeout());
+            Schedule(WarmupTimeout, NActors::NewEvent<TEvWarmupTimeout>());
         }
     }
 
@@ -429,7 +430,7 @@ public:
             endpoint += Sprintf(":%d", server->GetPort());
 
             Send(NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId()),
-                new NNodeWhiteboard::TEvWhiteboard::TEvSystemStateAddEndpoint(name, endpoint));
+                NActors::NewEvent<NNodeWhiteboard::TEvWhiteboard::TEvSystemStateAddEndpoint>(name, endpoint));
 
             if (ProcessMemoryInfoProvider) {
                 auto memInfo = ProcessMemoryInfoProvider->Get();
@@ -469,7 +470,7 @@ public:
     void ScheduleRetiredServersCheck() {
         if (!RetiredServersCheckScheduled) {
             RetiredServersCheckScheduled = true;
-            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+            Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 
@@ -1282,8 +1283,6 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
             const TFederatedQueryGrpcConfig fqConfig{
                 .Public = hasYandexQuery,
                 .Private = hasYandexQueryPrivate,
-                .Table = hasTableService,
-                .Scheme = hasSchemeService,
             };
             for (const auto& service : ModuleFactories->FederatedQueryGrpcServicesFactory->CreateGrpcServices(
                 fqConfig, ActorSystem.Get(), Counters, grpcRequestProxies[0]))
@@ -2356,6 +2355,7 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
             CreateWorkloadManagerServiceInitializer,
             CreateFederatedQueryServiceInitializerFactory(std::move(fqDependencies)),
             CreateKqpServiceInitializer,
+            CreateHttpProxyServiceInitializer,
         };
     }
 
@@ -2407,10 +2407,6 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
 
     if (serviceMask.EnableSqs) {
         sil->AddServiceInitializer(new TSqsServiceInitializer(runConfig, ModuleFactories));
-    }
-
-    if (serviceMask.EnableHttpProxy) {
-        sil->AddServiceInitializer(new THttpProxyServiceInitializer(runConfig, ModuleFactories));
     }
 
     if (serviceMask.EnableConfigsDispatcher) {
@@ -2570,7 +2566,7 @@ void TKikimrRunner::KikimrStop(bool graceful) {
     if (AppData->FeatureFlags.GetEnableDrainOnShutdown() && GracefulShutdownSupported && ActorSystem) {
         drainProgress = new TDrainProgress();
         drainProgress->OnSend();
-        ActorSystem->Send(new IEventHandle(MakeTenantPoolRootID(), {}, new TEvLocal::TEvLocalDrainNode(drainProgress)));
+        ActorSystem->Send(IEventHandle::Create(MakeTenantPoolRootID(), {}, NActors::NewEvent<TEvLocal::TEvLocalDrainNode>(drainProgress)));
     }
 
     if (KqpShutdownController) {
@@ -2613,7 +2609,7 @@ void TKikimrRunner::KikimrStop(bool graceful) {
 
     if (ActorSystem) {
         ActorSystem->BroadcastToProxies([](const TActorId& proxyId) {
-            return new IEventHandle(proxyId, {}, new TEvInterconnect::TEvTerminate);
+            return IEventHandle::Create(proxyId, {}, NActors::NewEvent<TEvInterconnect::TEvTerminate>());
         });
         ActorSystem->Send(new IEventHandle(MakeInterconnectListenerActorId(false), {}, new TEvents::TEvPoisonPill));
         ActorSystem->Send(new IEventHandle(MakeInterconnectListenerActorId(true), {}, new TEvents::TEvPoisonPill));

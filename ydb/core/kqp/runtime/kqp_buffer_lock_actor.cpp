@@ -135,7 +135,7 @@ public:
             return;
         }
         ShardToState = {};
-        Send(PipeCacheId, new TEvPipeCache::TEvUnlink(0));
+        Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
     }
 
     STFUNC(StateFunc) {
@@ -569,7 +569,7 @@ public:
             DoRetryLockRequest(failedRequestId, lockState, failedRequest);
         } else {
             TlsActivationContext->Schedule(
-                delay, new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvRetryLock(failedRequestId))
+                delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvRetryLock>(failedRequestId))
             );
         }
 
@@ -633,7 +633,7 @@ public:
 
         Settings.Counters->IteratorsShardResolve->Inc();
 
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvResolveKeySet(request), 0, 0, span.GetTraceId());
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request), 0, 0, span.GetTraceId());
         return true;
     }
 

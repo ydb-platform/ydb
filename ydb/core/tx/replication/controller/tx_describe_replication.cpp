@@ -1,6 +1,7 @@
 #include "controller_impl.h"
 #include "logging.h"
 #include "private_events.h"
+#include "schema_sync.h"
 #include "target_base.h"
 #include "util.h"
 
@@ -476,10 +477,12 @@ public:
             }
         }
 
+        THashMap<ui64, TString> topicIssues;
         if (IsSchemaSync(replication->GetConfig())) {
             auto& schemaSync = *reply->Record.MutableSchemaSync();
             schemaSync.SetEnabled(true);
             replication->GetSchemaSync().Serialize(schemaSync);
+            topicIssues = replication->GetSchemaSync().CollectTopicIssues();
         }
 
         std::optional<TInitialScanProgress> totalScanProgress(std::in_place);
@@ -555,15 +558,21 @@ public:
             if (const auto lag = target->GetLag()) {
                 item.SetLagMilliSeconds(lag->MilliSeconds());
             }
-            if (target->GetIssue()) {
+            const auto addIssue = [&](const TString& message) {
                 auto& issue = *item.AddIssues();
                 issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Error));
-                issue.set_message(target->GetIssue());
+                issue.set_message(message);
+            };
+            if (target->GetIssue()) {
+                addIssue(target->GetIssue());
             } else if (const auto* heldError = replication->GetHeldError(tid)) {
                 auto& issue = *item.AddIssues();
                 issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Warning));
                 TString message = TStringBuilder() << "Worker stopped, waiting for a schema sync round: " << *heldError;
                 issue.set_message(TruncatedIssue(message));
+            }
+            if (const auto* issue = topicIssues.FindPtr(tid); issue && *issue != target->GetIssue()) {
+                addIssue(*issue);
             }
             for (const auto& index : target->GetNotReplicatedIndexes()) {
                 auto& issue = *item.AddIssues();
@@ -603,6 +612,19 @@ public:
             }
             if (hasTableTarget && totalScanProgress) {
                 state.MutableStandBy()->SetInitialScanProgress(totalScanProgress->GetProgress());
+            }
+            if (IsSchemaSync(replication->GetConfig())) {
+                auto addWarning = [&](const TString& message) {
+                    auto& issue = *state.MutableStandBy()->AddIssues();
+                    issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Warning));
+                    issue.set_message(message);
+                };
+                if (const auto failed = CountFailedTargets(*replication)) {
+                    addWarning(TStringBuilder() << "Schema sync degraded: " << failed << " target(s) failed");
+                }
+                if (const auto& issue = replication->GetSchemaSync().RoundIssue) {
+                    addWarning(TStringBuilder() << "Schema sync round failed: " << issue);
+                }
             }
             break;
         case TReplication::EState::Done:

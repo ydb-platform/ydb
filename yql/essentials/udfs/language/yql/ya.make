@@ -22,9 +22,10 @@ PEERDIR(
     yql/essentials/sql/v1/lexer/antlr4_ansi
     yql/essentials/sql/v1/proto_parser/antlr4
     yql/essentials/sql/v1/proto_parser/antlr4_ansi
-    yql/essentials/sql/pg_dummy
+    yql/essentials/sql/pg
     yql/essentials/sql/v1/format
     yql/essentials/sql/v1/reflect
+    yql/essentials/parser/pg_wrapper
     yql/essentials/parser/pg_wrapper/interface
     yql/essentials/providers/common/provider
     yql/essentials/providers/common/proto

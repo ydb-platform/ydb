@@ -642,6 +642,9 @@ struct Schema : NIceDb::Schema {
         struct NeedToBill : Column<10, NScheme::NTypeIds::Bool> {};
         struct EnableChecksums : Column<11, NScheme::NTypeIds::Bool> {};
         struct EnablePermissions : Column<12, NScheme::NTypeIds::Bool> {};
+        struct EncryptionSettings : Column<15, NScheme::NTypeIds::String, false, true> {}; // Sensitive column: contains the key
+        struct Compression : Column<16, NScheme::NTypeIds::String> {};
+        struct IndexExportPrefixes : Column<17, NScheme::NTypeIds::String> {};
         // deprecated
         struct CreateDestinationFlag : Column<4, NScheme::NTypeIds::Bool> {};
         struct EraseOldDataFlag : Column<5, NScheme::NTypeIds::Bool> {};
@@ -661,7 +664,10 @@ struct Schema : NIceDb::Schema {
             EnableChecksums,
             EnablePermissions,
             ChangefeedUnderlyingTopics,
-            FSSettings
+            FSSettings,
+            EncryptionSettings,
+            Compression,
+            IndexExportPrefixes
         >;
     };
 
@@ -680,6 +686,9 @@ struct Schema : NIceDb::Schema {
         struct NeedToBill : Column<11, NScheme::NTypeIds::Bool> {};
         struct EnableChecksums : Column<12, NScheme::NTypeIds::Bool> {};
         struct EnablePermissions : Column<13, NScheme::NTypeIds::Bool> {};
+        struct EncryptionSettings : Column<16, NScheme::NTypeIds::String, false, true> {}; // Sensitive column: contains the key
+        struct Compression : Column<17, NScheme::NTypeIds::String> {};
+        struct IndexExportPrefixes : Column<18, NScheme::NTypeIds::String> {};
         // deprecated
         struct CreateDestinationFlag : Column<5, NScheme::NTypeIds::Bool> {};
         struct EraseOldDataFlag : Column<6, NScheme::NTypeIds::Bool> {};
@@ -700,7 +709,10 @@ struct Schema : NIceDb::Schema {
             EnableChecksums,
             EnablePermissions,
             ChangefeedUnderlyingTopics,
-            FSSettings
+            FSSettings,
+            EncryptionSettings,
+            Compression,
+            IndexExportPrefixes
         >;
     };
 
@@ -854,6 +866,7 @@ struct Schema : NIceDb::Schema {
         struct TablesMetricsLevel : Column<34, NScheme::NTypeIds::Uint32> { using Type = ETablesMetricsLevel; };
         struct StorageSpaceExhausted : Column<35, NScheme::NTypeIds::Bool> {};
         struct TiersLimit : Column<36, NScheme::NTypeIds::Uint64> {};
+        struct SeparateStorageSpaceErrors : Column<37, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<PathId>;
         using TColumns = TableColumns<
@@ -892,7 +905,8 @@ struct Schema : NIceDb::Schema {
             SmallBlobsQuotaExceeded,
             TablesMetricsLevel,
             StorageSpaceExhausted,
-            TiersLimit
+            TiersLimit,
+            SeparateStorageSpaceErrors
         >;
     };
 
@@ -1819,6 +1833,7 @@ struct Schema : NIceDb::Schema {
         struct EncryptionIV : Column<18, NScheme::NTypeIds::String> {};
         struct SrcPath : Column<19, NScheme::NTypeIds::Utf8> {};
         struct ParentIndex : Column<21, NScheme::NTypeIds::Uint32> {};
+        struct IndexIVs : Column<25, NScheme::NTypeIds::String> { using Type = NKikimrSchemeOp::TExportIndexIVs; };
 
         using TKey = TableKey<ImportId, Index>;
         using TColumns = TableColumns<
@@ -1845,7 +1860,8 @@ struct Schema : NIceDb::Schema {
             ParentIndex,
             SysView,
             ReplicationConfig,
-            Kesus
+            Kesus,
+            IndexIVs
         >;
     };
 
@@ -2770,13 +2786,6 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<PathId, AlterVersion, TestShards, CmdInitialize>;
     };
 
-    struct DatabaseFreezes : Table<141> {
-        struct PathId : Column<1, NScheme::NTypeIds::Uint64> {};
-        struct State : Column<2, NScheme::NTypeIds::String> {};
-        using TKey = TableKey<PathId>;
-        using TColumns = TableColumns<PathId, State>;
-    };
-
     struct KMeansFilterBorders : Table<142> {
         struct Id : Column<1, NScheme::NTypeIds::Uint64> { using Type = TIndexBuildId; };
         struct Level : Column<2, NScheme::NTypeIds::Uint32> {};
@@ -2791,7 +2800,6 @@ struct Schema : NIceDb::Schema {
     };
 
     using TTables = SchemaTables<
-        DatabaseFreezes,
         Paths,
         TxInFlight,
         TxDependencies,

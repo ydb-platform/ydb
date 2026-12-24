@@ -1,0 +1,5 @@
+SELECT
+    ListReverse(items) AS value
+FROM
+    Input
+;

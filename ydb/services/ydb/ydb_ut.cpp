@@ -41,6 +41,7 @@
 
 #include "ydb_common_ut.h"
 
+#include <util/generic/algorithm.h>
 #include <util/generic/ymath.h>
 
 namespace NYdb {
@@ -4303,6 +4304,110 @@ void CreateTableComplexKey(TKikimrWithGrpcAndRootSchema &server,
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TTableProfileTests) {
+    Y_UNIT_TEST(CreateTableWithPhysicalBloomFilter) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(false);
+        TKikimrWithGrpcAndRootSchema server(config);
+        InitConfigs(server);
+
+        constexpr double fpp = 0.05;
+        Ydb::Table::CreateTableRequest request;
+        auto* index = request.add_indexes();
+        index->set_name("by_key");
+        index->add_index_columns("key1");
+        index->add_index_columns("key2");
+        index->mutable_local_bloom_filter_index()->set_false_positive_probability(fpp);
+
+        TClient client(*server.ServerSettings);
+        for (const bool explicitDisable : {false, true}) {
+            // Inherit DISABLED from execution2 or explicitly override ENABLED from execution1.
+            request.mutable_profile()->mutable_execution_policy()->set_preset_name(explicitDisable ? "execution1" : "execution2");
+            if (explicitDisable) {
+                request.set_key_bloom_filter(Ydb::FeatureFlag::DISABLED);
+            }
+            const TString path = explicitDisable ? "/Root/explicit" : "/Root/inherited";
+            CreateTableComplexKey(server, path, request);
+
+            const auto schema = client.Ls(path);
+            const auto& table = schema->Record.GetPathDescription().GetTable();
+            UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), 0);
+            const auto& partition = table.GetPartitionConfig();
+            UNIT_ASSERT(partition.HasEnableFilterByKey() && !partition.GetEnableFilterByKey());
+            UNIT_ASSERT_VALUES_EQUAL(partition.ByKeyFilterPrefixesSize(), 1);
+            const auto& prefix = partition.GetByKeyFilterPrefixes(0);
+            UNIT_ASSERT_VALUES_EQUAL(prefix.GetPrefixLength(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(prefix.GetFalsePositiveProbability(), fpp);
+        }
+
+        auto twoIndexes = request;
+        auto* second = twoIndexes.add_indexes();
+        second->set_name(index->name());
+        second->add_index_columns("key1");
+        second->mutable_local_bloom_filter_index()->set_false_positive_probability(0.001);
+        CreateTableComplexKey(server, "/Root/duplicate_name", twoIndexes, Ydb::StatusIds::BAD_REQUEST);
+        second->set_name("by_key_again");
+        second->add_index_columns("key2");
+        CreateTableComplexKey(server, "/Root/duplicate_prefix", twoIndexes, Ydb::StatusIds::BAD_REQUEST);
+
+        for (double invalidFpp : {0.0, 1.0, 1e-50, 0.999999999}) {
+            index->mutable_local_bloom_filter_index()->set_false_positive_probability(invalidFpp);
+            CreateTableComplexKey(server, "/Root/invalid_fpp", request, Ydb::StatusIds::BAD_REQUEST);
+        }
+        index->mutable_local_bloom_filter_index()->set_false_positive_probability(fpp);
+        index->set_index_columns(1, "key3");
+        CreateTableComplexKey(server, "/Root/invalid_prefix", request, Ydb::StatusIds::BAD_REQUEST);
+    }
+
+    Y_UNIT_TEST(CreateTableWithConflictingBloomFilterName) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(false);
+        TKikimrWithGrpcAndRootSchema server(config);
+        auto driver = TDriver(TDriverConfig().SetEndpoint(TStringBuilder() << "localhost:" << server.GetPort()));
+        TTableClient client(driver);
+        auto session = client.CreateSession().ExtractValueSync().GetSession();
+
+        const std::vector<std::string> key = {"k1", "k2", "k3"};
+        const std::vector<std::string> prefix = {"k1", "k2"};
+        auto builder = client.GetTableBuilder();
+        for (const auto& column : key) {
+            builder.AddNullableColumn(column, EPrimitiveType::Uint64);
+        }
+        builder.SetPrimaryKeyColumns(key)
+            .AddNullableColumn("v", EPrimitiveType::Uint64)
+            .AddSyncSecondaryIndex("idx_bloom_2", "v")
+            .AddSecondaryIndex(TIndexDescription("by_two", EIndexType::LocalBloomFilter, prefix,
+                {}, {}, TLocalBloomFilterSettings{.FalsePositiveProbability = 0.05}))
+            .AddSecondaryIndex(TIndexDescription("by_three", EIndexType::LocalBloomFilter, key));
+        auto created = session.CreateTable("/Root/source", builder.Build()).ExtractValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
+        auto describe = [&](const std::string& path) {
+            const auto result = session.DescribeTable(path).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const auto indexes = result.GetTableDescription().GetIndexDescriptions();
+            UNIT_ASSERT_VALUES_EQUAL(indexes.size(), 3);
+            auto check = [&](const std::string& name, EIndexType type, const std::vector<std::string>& columns) {
+                const auto* index = FindIfPtr(indexes, [&](const auto& i) { return i.GetIndexName() == name; });
+                UNIT_ASSERT_C(index, name);
+                UNIT_ASSERT_VALUES_EQUAL(index->GetIndexType(), type);
+                UNIT_ASSERT_VALUES_EQUAL(index->GetIndexColumns(), columns);
+                return index;
+            };
+            check("idx_bloom_2", EIndexType::GlobalSync, {"v"});
+            check("idx_bloom_3", EIndexType::LocalBloomFilter, key);
+            const auto* bloom = check("idx_bloom_2_1", EIndexType::LocalBloomFilter, prefix);
+            const auto& settings = std::get<TLocalBloomFilterSettings>(bloom->GetIndexSettings());
+            UNIT_ASSERT(settings.FalsePositiveProbability);
+            UNIT_ASSERT_VALUES_EQUAL(*settings.FalsePositiveProbability, 0.05);
+            return result.GetTableDescription();
+        };
+        const auto copy = session.CreateTable("/Root/copy", describe("/Root/source")).ExtractValueSync();
+        UNIT_ASSERT_C(copy.IsSuccess(), copy.GetIssues().ToString());
+        const auto drop = session.AlterTable("/Root/copy", TAlterTableSettings().AppendDropIndexes("idx_bloom_2_1")).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(drop.GetStatus(), EStatus::SCHEME_ERROR, drop.GetIssues().ToString());
+        describe("/Root/copy");
+    }
+
     Y_UNIT_TEST(UseDefaultProfile) {
         TKikimrWithGrpcAndRootSchema server;
         //server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::CMS_CONFIGS, NLog::PRI_TRACE);

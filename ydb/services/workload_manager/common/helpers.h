@@ -15,6 +15,14 @@
 
 namespace NKikimr::NWorkloadManager {
 
+inline TString ResourcePoolNotFoundMessage(const TString& poolId) {
+    return TStringBuilder() << "Resource pool \"" << poolId << "\" does not exist or you do not have permission to describe it.";
+}
+
+inline TString ResourcePoolAccessDeniedMessage(const TString& poolId) {
+    return TStringBuilder() << "You do not have permission to use resource pool \"" << poolId << "\".";
+}
+
 inline TString GetPoolKey(const TString& databaseId, const TString& poolId) {
     return CanonizePath(TStringBuilder() << databaseId << "/" << poolId);
 }

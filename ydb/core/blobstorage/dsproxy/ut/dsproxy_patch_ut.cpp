@@ -334,8 +334,7 @@ NKikimrProto::EReplyStatus GetVMovedPatchResultStatus(EMovedPatchCase movedCase)
 
 template <typename THandle, typename TEventHolder>
 void SendByHandle(TTestBasicRuntime &runtime, const THandle &oldHandle, TEventHolder &&ev) {
-    auto handle = std::make_unique<IEventHandle>(oldHandle->Sender, oldHandle->Recipient, ev.release(), oldHandle->Flags, oldHandle->Cookie);
-    runtime.Send(handle.release());
+    runtime.Send(IEventHandle::Create(oldHandle->Sender, oldHandle->Recipient, ev.release(), oldHandle->Flags, oldHandle->Cookie));
 }
 
 void ReceivePatchResult(TTestBasicRuntime &runtime, const TTestArgs &args, NKikimrProto::EReplyStatus status) {
@@ -362,7 +361,7 @@ void ConductGet(TTestBasicRuntime &runtime, const TTestArgs &args, ENaivePatchCa
 
     std::unique_ptr<TEvBlobStorage::TEvGetResult> getResult;
     if (resultStatus == NKikimrProto::OK) {
-        getResult = std::make_unique<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, 1, TGroupId::FromValue(args.CurrentGroupId));
+        getResult = NActors::MakeEventUnique<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, 1, TGroupId::FromValue(args.CurrentGroupId));
         if (naiveCase == ENaivePatchCase::ErrorOnGetItem) {
             getResult->Responses[0].Id = args.OriginalId;
             getResult->Responses[0].Status = NKikimrProto::ERROR;
@@ -372,7 +371,7 @@ void ConductGet(TTestBasicRuntime &runtime, const TTestArgs &args, ENaivePatchCa
             getResult->Responses[0].Status = NKikimrProto::OK;
         }
     } else {
-        getResult = std::make_unique<TEvBlobStorage::TEvGetResult>(NKikimrProto::ERROR, 0, TGroupId::FromValue(args.CurrentGroupId));
+        getResult = NActors::MakeEventUnique<TEvBlobStorage::TEvGetResult>(NKikimrProto::ERROR, 0, TGroupId::FromValue(args.CurrentGroupId));
     }
 
     SendByHandle(runtime, handle, std::move(getResult));
@@ -402,7 +401,7 @@ void ConductPut(TTestBasicRuntime &runtime, const TTestArgs &args, ENaivePatchCa
     TString patchedBuffer = MakePatchedBuffer(args);
     UNIT_ASSERT_VALUES_EQUAL(put->Buffer.ExtractUnderlyingContainerOrCopy<TString>(), patchedBuffer);
 
-    std::unique_ptr<TEvBlobStorage::TEvPutResult> putResult = std::make_unique<TEvBlobStorage::TEvPutResult>(
+    std::unique_ptr<TEvBlobStorage::TEvPutResult> putResult = NActors::MakeEventUnique<TEvBlobStorage::TEvPutResult>(
             resultStatus, args.PatchedId, args.StatusFlags, TGroupId::FromValue(args.CurrentGroupId), args.ApproximateFreeSpaceShare);
     SendByHandle(runtime, handle, std::move(putResult));
     CTEST << "ConductPut: Finish\n";
@@ -597,11 +596,11 @@ TEvBlobStorage::TEvPatch::TPtr CreatePatch(TTestBasicRuntime &runtime, const TDS
         diffs[diffIdx].Buffer = diff.Buffer;
     }
     TInstant deadline = runtime.GetCurrentTime() + TDuration::Seconds(5);
-    std::unique_ptr<TEvBlobStorage::TEvPatch> patch = std::make_unique<TEvBlobStorage::TEvPatch>(
+    std::unique_ptr<TEvBlobStorage::TEvPatch> patch = NActors::MakeEventUnique<TEvBlobStorage::TEvPatch>(
             args.OriginalGroupId, args.OriginalId, args.PatchedId, args.MaskForCookieBruteForcing, std::move(diffs),
             args.Diffs.size(), deadline);
     TEvBlobStorage::TEvPatch::TPtr ev(static_cast<TEventHandle<TEvBlobStorage::TEvPatch>*>(
-            new IEventHandle(env.FakeProxyActorId, env.FakeProxyActorId, patch.release())));
+            IEventHandle::Create(env.FakeProxyActorId, env.FakeProxyActorId, patch.release())));
     return ev;
 }
 

@@ -80,7 +80,7 @@ class YdbLogWorkload(WorkloadBase):
     def clean(self):
         self.cmd_run(self.get_command_prefix(subcmds=['clean']))
 
-    def __loop(self):
+    def run(self):
         writers = ('bulk-upsert', 'upsert', 'insert')
         seconds = max(1, self.duration // 4)
         with ThreadPoolExecutor() as executor:
@@ -101,5 +101,4 @@ class YdbLogWorkload(WorkloadBase):
             reader.result()
 
     def get_workload_thread_funcs(self):
-        r = [self.__loop]
-        return r
+        return [self.run]

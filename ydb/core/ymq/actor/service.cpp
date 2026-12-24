@@ -120,7 +120,7 @@ struct TSqsService::TQueueInfo : public TAtomicRefCount<TQueueInfo> {
 
     void LocalLeaderWayMoved() const {
         if (LocalLeader_) {
-            TActivationContext::Send(new IEventHandle(LocalLeader_, SelfId(), new TSqsEvents::TEvForceReloadState()));
+            TActivationContext::Send(new IEventHandle(LocalLeader_, SelfId(), new TSqsEvents::TEvClearQueueAttributesCache()));
         }
     }
 
@@ -352,7 +352,6 @@ struct TSqsService::TUserInfo : public TAtomicRefCount<TUserInfo> {
     }
 
     TString UserName_;
-    TSqsEvents::TUserSettings Settings_;
     TIntrusivePtr<TUserCounters> Counters_;
     std::map<TString, TSqsService::TQueueInfoPtr> Queues_;
     std::map<TString, TIntrusivePtr<TFolderCounters>> FolderCounters_;
@@ -474,7 +473,6 @@ STATEFN(TSqsService::StateFunc) {
         hFunc(TSqsEvents::TEvDeferredTopicCreationResult, HandleDeferredTopicCreationResult);
         hFunc(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult, HandleDescribeSchemeResult);
         hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
-        hFunc(TSqsEvents::TEvReloadStateRequest, HandleReloadStateRequest);
         hFunc(TSqsEvents::TEvNodeTrackerSubscriptionStatus, HandleNodeTrackingSubscriptionStatus);
         hFunc(TSqsEvents::TEvGetConfiguration, HandleGetConfiguration);
         hFunc(TSqsEvents::TEvSqsRequest, HandleSqsRequest);
@@ -646,9 +644,6 @@ void TSqsService::AnswerNotExists(TSqsEvents::TEvGetConfiguration::TPtr& ev, con
     auto answer = MakeHolder<TSqsEvents::TEvConfiguration>();
     answer->UserExists = userInfo != nullptr;
     answer->QueueExists = false;
-    if (userInfo) {
-        answer->Settings = userInfo->Settings_;
-    }
     answer->RootUrl = RootUrl_;
     answer->SqsCoreCounters = SqsCoreCounters_;
     answer->UserCounters = userInfo ? userInfo->Counters_ : nullptr;
@@ -756,7 +751,6 @@ void TSqsService::AnswerLeaderlessConfiguration(TSqsEvents::TEvGetConfiguration:
     auto answer = MakeHolder<TSqsEvents::TEvConfiguration>();
     answer->UserExists = true;
     answer->QueueExists = true;
-    answer->Settings = userInfo->Settings_;
     answer->RootUrl = RootUrl_;
     answer->SqsCoreCounters = SqsCoreCounters_;
     answer->QueueName = queueInfo->QueueName_;
@@ -778,7 +772,6 @@ void TSqsService::ProcessConfigurationRequestForQueue(TSqsEvents::TEvGetConfigur
         IncLocalLeaderRef(ev->Sender, queueInfo, LEADER_CREATE_REASON_USER_REQUEST);
         RLOG_SQS_REQ_DEBUG(ev->Get()->RequestId, "Forward configuration request to queue [" << queueInfo->UserName_ << "/" << queueInfo->QueueName_ << "] leader");
         if (queueInfo->LocalLeader_) {
-            ev->Get()->Settings = userInfo->Settings_;
             TActivationContext::Send(ev->Forward(queueInfo->LocalLeader_));
         } else {
             queueInfo->GetConfigurationRequests_.emplace_back(std::move(ev));
@@ -936,19 +929,6 @@ TSqsService::TUserInfoPtr TSqsService::GetUserOrWait(TAutoPtr<TEvent>& ev) {
     return userIt->second;
 }
 
-void TSqsService::HandleReloadStateRequest(TSqsEvents::TEvReloadStateRequest::TPtr& ev) {
-    const auto userIt = Users_.find(ev->Get()->Record.GetTarget().GetUserName());
-    if (userIt != Users_.end()) {
-        auto queueIt = userIt->second->Queues_.find(ev->Get()->Record.GetTarget().GetQueueName());
-        if (queueIt != userIt->second->Queues_.end()) {
-            if (queueIt->second->LocalLeader_) {
-                Send(ev->Forward(queueIt->second->LocalLeader_));
-                return;
-            }
-        }
-    }
-}
-
 void TSqsService::HandleNodeTrackingSubscriptionStatus(TSqsEvents::TEvNodeTrackerSubscriptionStatus::TPtr& ev) {
     ui64 subscriptionId = ev->Get()->SubscriptionId;
     auto it = QueuePerNodeTrackingSubscription.find(subscriptionId);
@@ -1070,36 +1050,9 @@ void TSqsService::HandleQueuesList(TSqsEvents::TEvQueuesList::TPtr& ev) {
             }
         }
 
-        NotifyLocalDeadLetterQueuesLeaders(ev->Get()->SortedQueues);
     } else {
         for (const auto& [userName, user] : Users_) {
             AnswerErrorToRequests(user);
-        }
-    }
-}
-
-void TSqsService::NotifyLocalDeadLetterQueuesLeaders(const std::vector<TSqsEvents::TEvQueuesList::TQueueRecord>& sortedQueues) const {
-    using TKnownDeadLetterQueues = THashMap<TString, THashSet<std::pair<TString, TString>>>;
-
-    TKnownDeadLetterQueues knownDlqs;
-    for (const auto& queueRecord : sortedQueues) {
-        if (queueRecord.DlqName) {
-            knownDlqs[queueRecord.UserName].insert(std::make_pair(queueRecord.DlqName, queueRecord.FolderId)); // account -> custom name + folder id pair
-        }
-    }
-
-    for (const auto& [account, dlqs] : knownDlqs) {
-        auto accountIt = Users_.find(account);
-        if (accountIt != Users_.end()) {
-            for (const auto& customNameAndFolderPair : dlqs) {
-                auto queueInfoIt = accountIt->second->QueueByNameAndFolder_.find(customNameAndFolderPair);
-                if (queueInfoIt != accountIt->second->QueueByNameAndFolder_.end()) {
-                    const auto& queueInfo = *queueInfoIt->second;
-                    if (queueInfo.LocalLeader_) {
-                        Send(queueInfo.LocalLeader_, new TSqsEvents::TEvDeadLetterQueueNotification);
-                    }
-                }
-            }
         }
     }
 }
@@ -1154,20 +1107,6 @@ void TSqsService::HandleUserSettingsChanged(TSqsEvents::TEvUserSettingsChanged::
         for (auto queue : user->Queues_) {
             queue.second->UseLeaderCPUOptimization = use;
         }
-    }
-
-    if (IsIn(*diff, USER_SETTING_MIGRATION_COMPATIBILITY)) {
-        const auto it = newSettings->find(USER_SETTING_MIGRATION_COMPATIBILITY);
-        Y_ABORT_UNLESS(it != newSettings->end());
-        const bool value = FromStringWithDefault(it->second, false);
-        user->Settings_.MigrationCompatibility = value;
-    }
-
-    if (IsIn(*diff, USER_SETTING_MIGRATION_FINISHED)) {
-        const auto it = newSettings->find(USER_SETTING_MIGRATION_FINISHED);
-        Y_ABORT_UNLESS(it != newSettings->end());
-        const bool value = FromStringWithDefault(it->second, false);
-        user->Settings_.MigrationFinished = value;
     }
 }
 
@@ -1460,11 +1399,6 @@ TString TSqsService::MakeDeferredTopicCreationKey(const TString& userName, const
 
 void TSqsService::HandlePeriodicCreateTopic(TSqsEvents::TEvPeriodicCreateTopic::TPtr&) {
     LOG_SQS_DEBUG("HandlePeriodicCreateTopic");
-    if (!AppData()->FeatureFlags.GetEnableSQSMigrationTopicCreation()) {
-        SchedulePeriodicCreateTopic();
-        return;
-    }
-
     for (const auto& user : Users_) {
         for (const auto& queue : user.second->Queues_) {
             const TQueueInfoPtr& q = queue.second;

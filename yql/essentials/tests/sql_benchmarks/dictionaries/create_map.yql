@@ -1,0 +1,9 @@
+$run = ($input_dependency) -> (
+    Block(($parent) -> (LinearDestroy($input_dependency, MutDictCreate(Int64, Int64, $parent, $input_dependency))))
+);
+
+SELECT
+    $run(index) AS value
+FROM
+    Input
+;

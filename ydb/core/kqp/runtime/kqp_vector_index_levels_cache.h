@@ -110,12 +110,26 @@ public:
         return BytesTotal_;
     }
 
+    bool HasPut() const { return HasPut_.load(); }
+
+    void ResetHasPut() {
+        HasPut_.store(false);
+    }
+
+    bool IsEnabled() const override { return Enabled_.load(); }
+
+    void SetEnabled(bool enabled) {
+        Enabled_.store(enabled);
+    }
+
     // Counters argument: a parent group under which the cache exposes its
     // metrics. Pass nullptr in tests / contexts without a counters tree — the
     // cache attaches to a private group and metric updates become no-op-ish.
     // maxCacheBytes caps total cached bytes (rows + metadata)
     explicit TVectorIndexLevelsCache(::NMonitoring::TDynamicCounterPtr counters = nullptr)
         : MaxCacheBytes_(0)
+        , HasPut_(false)
+        , Enabled_(false)
         , Cache_(MaxCacheEntries_)
     {
         auto group = counters
@@ -144,6 +158,8 @@ private:
     }
 
     std::atomic<ui64> MaxCacheBytes_;
+    std::atomic<bool> HasPut_;
+    std::atomic<bool> Enabled_;
     size_t BytesTotal_ = 0;
 
     mutable TRWMutex Lock_;

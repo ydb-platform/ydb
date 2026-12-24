@@ -12,6 +12,11 @@
 #include <ydb/public/api/grpc/ydb_discovery_v1.grpc.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 
+// Inspect the SDK's effective TLS settings without opening a network connection.
+#define INCLUDE_YDB_INTERNAL_H
+#include <ydb/public/sdk/cpp/src/client/impl/internal/grpc_connections/grpc_connections.h>
+#undef INCLUDE_YDB_INTERNAL_H
+
 #include <grpcpp/server.h>
 #include <grpcpp/server_builder.h>
 
@@ -231,6 +236,28 @@ std::unique_ptr<NConfig::IEnv> GetEnvMock(const TString& hostName = "localhost",
 } // namespace
 
 Y_UNIT_TEST_SUITE(InitStructuredErrors) {
+    Y_UNIT_TEST(RejectDedicatedStorageConfig) {
+        TTempDir configDir;
+        const auto main = (configDir.Path() / CONFIG_NAME).GetPath();
+        const auto storage = (configDir.Path() / STORAGE_CONFIG_NAME).GetPath();
+        const TString mainYaml = "metadata: {kind: MainConfig, cluster: test, version: 1}\nconfig: {}\n";
+        const TString storageYaml = "metadata: {kind: StorageConfig, cluster: test, version: 1}\nconfig: {}\n";
+        TFileOutput(main).Write(mainYaml);
+        TFileOutput(storage).Write(storageYaml);
+
+        try {
+            Y_UNUSED(TransformConfig({"server", "--node", "static", "--config-dir", configDir.Name()}, GetEnvMock()));
+            UNIT_FAIL("Expected an error for a split configuration");
+        } catch (const TInitializationException& e) {
+            UNIT_ASSERT(e.HasErrorCode());
+            UNIT_ASSERT_VALUES_EQUAL(*e.GetErrorCode(), "YDBE-10027");
+            UNIT_ASSERT_STRING_CONTAINS(e.what(), "storage.yaml");
+            UNIT_ASSERT_STRING_CONTAINS(e.what(), "single config.yaml");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(TFileInput(main).ReadAll(), mainYaml);
+        UNIT_ASSERT_VALUES_EQUAL(TFileInput(storage).ReadAll(), storageYaml);
+    }
+
     Y_UNIT_TEST(ParseSeedNodesReportsMissingFileError) {
         TTempFileHandle configFile = CreateConfigFile("this content is never parsed");
         const TString missingSeedNodesPath = configFile.Name() + ".missing";
@@ -251,6 +278,16 @@ Y_UNIT_TEST_SUITE(InitStructuredErrors) {
 }
 
 Y_UNIT_TEST_SUITE(SeedNodeBootstrap) {
+    Y_UNIT_TEST(GrpcsUsesTlsWithoutExplicitCa) {
+        TEnvMock env;
+        auto config = CreateDriverConfig({}, "grpcs://localhost:2135", env, {}, "node@builtin");
+        config.SetDiscoveryMode(NYdb::EDiscoveryMode::Off);
+        NYdb::TDriver driver(config);
+        const auto state = CreateInternalInterface(driver)->GetDriverState({}, {}, {}, {}, {});
+        UNIT_ASSERT(state->SslCredentials.IsEnabled);
+        UNIT_ASSERT(state->SslCredentials.CaCert.empty());
+    }
+
     struct TDiscoveryService : Ydb::Discovery::V1::DiscoveryService::Service {
         int Port = 0;
 
@@ -400,7 +437,7 @@ Y_UNIT_TEST_SUITE(DynamicNodeNameservice) {
         const TString& GetDatabaseYamlConfig() const override { return Default<TString>(); }
     };
 
-    Y_UNIT_TEST(StorageYamlBridgeUsesRegisteredNodesAtStartup) {
+    Y_UNIT_TEST(BridgeUsesRegisteredNodesAtStartup) {
         auto registration = std::make_shared<TRegistrationResult>();
         UNIT_ASSERT(ParsePBFromString(R"(
             Node { NodeId: 1 InterconnectHost: "static-1" Port: 19001 Location { BridgePileName: "original" } }
@@ -421,9 +458,8 @@ config: {}
         console.SavedResult = response;
 
         TTempDir configDir;
-        TFileOutput((configDir.Path() / CONFIG_NAME).GetPath()).Write(*response->MainYaml);
-        TFileOutput((configDir.Path() / STORAGE_CONFIG_NAME).GetPath()).Write(R"(
-metadata: {kind: StorageConfig, cluster: test, version: 1}
+        TFileOutput((configDir.Path() / CONFIG_NAME).GetPath()).Write(R"(
+metadata: {kind: MainConfig, cluster: test, version: 1}
 config:
   bridge_config:
     piles: [{name: original}, {name: added}]

@@ -78,7 +78,7 @@ namespace NMonotonic {
 template <>
 void Out<NMonotonic::TMonotonic>(
     IOutputStream& o,
-    NMonotonic::TMonotonic t)
+    TTypeTraits<NMonotonic::TMonotonic>::TFuncParam t)
 {
     o << t - NMonotonic::TMonotonic::Zero();
 }

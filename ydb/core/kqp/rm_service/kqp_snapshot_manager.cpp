@@ -63,7 +63,8 @@ private:
         if (MvccSnapshot) {
             YDB_LOG_ENSURE(ev->Get()->Tables.empty());
             auto longTxService = NLongTxService::MakeLongTxServiceID(SelfId().NodeId());
-            Send(longTxService, new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(Database, std::move(ev->Get()->TableIds), std::move(Orbit)),
+            Send(longTxService, NActors::NewEvent<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
+                Database, std::move(ev->Get()->TableIds), std::move(Orbit), std::move(ev->Get()->SessionId)),
                 0, 0, std::move(ev->TraceId));
 
             Become(&TThis::StateAwaitAcquireResult);
@@ -124,8 +125,7 @@ private:
             YDB_LOG_DEBUG("KqpSnapshotManager: acquired",
                 {"snapshot", Snapshot});
 
-            Send(ClientActorId, new TEvKqpSnapshot::TEvCreateSnapshotResponse(
-                    Snapshot, std::move(ev->Get()->SnapshotHandle), NKikimrIssues::TStatusIds::SUCCESS, /* issues */ {}, std::move(Orbit)),
+            Send(ClientActorId, NActors::NewEvent<TEvKqpSnapshot::TEvCreateSnapshotResponse>(Snapshot, std::move(ev->Get()->SnapshotHandle), NKikimrIssues::TStatusIds::SUCCESS, /* issues */ NYql::TIssues{}, std::move(Orbit)),
                     0, Cookie);
 
             PassAway();
@@ -160,7 +160,7 @@ private:
         NYql::IssuesFromMessage(msg->Record.GetIssues(), issues);
         issues.AddIssue("stale propose TEvProposeTransactionStatus in cleanup state");
 
-        Send(ClientActorId, new TEvKqpSnapshot::TEvCreateSnapshotResponse(
+        Send(ClientActorId, NActors::NewEvent<TEvKqpSnapshot::TEvCreateSnapshotResponse>(
             IKqpGateway::TKqpSnapshot::InvalidSnapshot, TSnapshotHandle(), NKikimrIssues::TStatusIds::TIMEOUT, std::move(issues), std::move(Orbit)),
             0, Cookie);
 
@@ -182,8 +182,7 @@ private:
                 {"snapshotStep", Snapshot.Step},
                 {"snapshotTxId", Snapshot.TxId});
 
-            Send(ClientActorId, new TEvKqpSnapshot::TEvCreateSnapshotResponse(
-                Snapshot, TSnapshotHandle(), NKikimrIssues::TStatusIds::SUCCESS, /* issues */ {}, std::move(Orbit)),
+            Send(ClientActorId, NActors::NewEvent<TEvKqpSnapshot::TEvCreateSnapshotResponse>(Snapshot, TSnapshotHandle(), NKikimrIssues::TStatusIds::SUCCESS, /* issues */ NYql::TIssues{}, std::move(Orbit)),
                 0, Cookie);
 
             Become(&TThis::StateRefreshing);
@@ -286,7 +285,7 @@ private:
     }
 
     void ScheduleRefresh() {
-        Schedule(RefreshInterval, new TEvents::TEvWakeup());
+        Schedule(RefreshInterval, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void HandleUnexpectedEvent(const TString& state, ui32 eventType) {
@@ -298,7 +297,7 @@ private:
 
     void ReplyErrorAndDie(NKikimrIssues::TStatusIds::EStatusCode status, NYql::TIssues&& issues) {
         if (CurrentStateFunc() == &TThis::StateAwaitCreation || CurrentStateFunc() == &TThis::StateAwaitAcquireResult) {
-            Send(ClientActorId, new TEvKqpSnapshot::TEvCreateSnapshotResponse(
+            Send(ClientActorId, NActors::NewEvent<TEvKqpSnapshot::TEvCreateSnapshotResponse>(
                 IKqpGateway::TKqpSnapshot::InvalidSnapshot, TSnapshotHandle(), status, std::move(issues), std::move(Orbit)),
                 0, Cookie);
         } else {

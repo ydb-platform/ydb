@@ -1,0 +1,10 @@
+$step = ($item, $state) -> {
+    $sum = $state + $item;
+    RETURN ($sum, $sum);
+};
+
+SELECT
+    ListFold1Map(items, ($item) -> (($item, $item)), $step) AS value
+FROM
+    Input
+;

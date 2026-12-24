@@ -1,4 +1,5 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/kqp/ut/rbo/effects/kqp_effects_helpers.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/core/kqp/runtime/kqp_read_iterator_common.h>
@@ -1660,11 +1661,15 @@ Y_UNIT_TEST_SUITE(KqpJoin) {
         }
     }
 
-    Y_UNIT_TEST(AllowJoinsForComplexPredicates) {
+    Y_UNIT_TEST_TWIN(AllowJoinsForComplexPredicates, NewRbo) {
         TKikimrSettings appsettings;
         appsettings.AppConfig.MutableTableServiceConfig()->SetIdxLookupJoinPointsLimit(10);
 
+        appsettings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
         TKikimrRunner kikimr(appsettings);
+        if (NewRbo) {
+            EnableNewRbo(kikimr);
+        }
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 

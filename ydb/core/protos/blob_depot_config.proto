@@ -90,4 +90,9 @@ message TBlobDepotConfig {
     optional uint64 BackupConfigRevision = 14;
     // BSC retains the destination and route without credentials until the detached tablet confirms it is empty.
     optional TS3BackendSettings DetachedS3Route = 17;
+    // The target generation also orders retries and cancellation for this depot.
+    optional uint32 RecommissionGeneration = 18;
+    optional bool CancelRecommission = 19;
+    optional bool PrepareRecommission = 20;
+    optional bool RequireDecommitIdentity = 21;
 }

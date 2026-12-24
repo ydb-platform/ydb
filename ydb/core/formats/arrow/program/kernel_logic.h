@@ -10,6 +10,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/function.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/kernel.h>
 #include <yql/essentials/core/arrow_kernels/request/request.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 
@@ -63,6 +64,9 @@ public:
     }
 
     virtual bool IsBoolInResult() const = 0;
+    virtual bool IsResultNonNullableForNonNullableInputs() const {
+        return false;
+    }
     std::optional<TIndexCheckOperation> GetIndexCheckerOperation() const {
         return DoGetIndexCheckerOperation();
     }
@@ -317,7 +321,7 @@ public:
             {
                 using enum TIndexCheckOperation::EOperation;
 
-                YDB_LOG_VERIFY(op == Less || op == LessOrEqual ||
+                YDB_LOG_VERIFY_OR_THROW(op == Less || op == LessOrEqual ||
                     op == Greater || op == GreaterOrEqual || op == Equals);
             }
 
@@ -333,7 +337,7 @@ public:
                 case TIndexCheckOperation::EOperation::GreaterOrEqual:
                     return (ui32)NYql::TKernelRequestBuilder::EBinaryOp::GreaterOrEqual;
                 default:
-                    YDB_LOG_VERIFY(false);
+                    YDB_LOG_VERIFY_OR_THROW(false);
             }
         }()),
           IsSimpleFunction(isSimpleFunction)
@@ -346,6 +350,10 @@ public:
 
     virtual bool IsBoolInResult() const override {
         return !IsSimpleFunction;
+    }
+
+    bool IsResultNonNullableForNonNullableInputs() const override {
+        return true;
     }
 };
 
@@ -385,7 +393,8 @@ private:
         }
     };
 
-    TConclusion<TDescription> BuildDescription(const std::vector<TColumnChainInfo>& input, const TAccessorsCollection& resources) const {
+    TConclusion<std::optional<TDescription>> BuildDescription(
+        const std::vector<TColumnChainInfo>& input, const TAccessorsCollection& resources) const {
         if (input.size() != 2) {
             return TConclusionStatus::Fail("incorrect parameters count (2 expected) for json path extraction");
         }
@@ -398,12 +407,12 @@ private:
         }
         const auto buffer = std::static_pointer_cast<arrow::StringScalar>(jsonPathScalar)->value;
         std::string_view svPath((const char*)buffer->data(), buffer->size());
-        auto parsedPath = NAccessor::NSubColumns::ParseJsonPath(svPath);
+        auto parsedPath = NAccessor::NSubColumns::ParseJsonPathAsSubcolumn(svPath);
         if (parsedPath.IsFail()) {
-            return TConclusionStatus::Fail(parsedPath.GetErrorMessage());
+            return std::nullopt;
         }
 
-        return TDescription(resources.GetAccessorOptional(input.front().GetColumnId()), parsedPath.DetachResult());
+        return std::optional<TDescription>(std::in_place, resources.GetAccessorOptional(input.front().GetColumnId()), parsedPath.DetachResult());
     }
 
     virtual TString GetClassName() const override {

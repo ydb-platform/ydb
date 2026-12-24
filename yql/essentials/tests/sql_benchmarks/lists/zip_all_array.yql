@@ -1,0 +1,5 @@
+SELECT
+    ListZipAll(items, more) AS value
+FROM
+    Input
+;

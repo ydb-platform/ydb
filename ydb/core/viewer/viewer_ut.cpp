@@ -3253,6 +3253,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         UNIT_ASSERT_C(domainState.IsMap(), tenant.GetStringRobust());
         UNIT_ASSERT_VALUES_EQUAL(domainState["DiskQuotaExceeded"].GetBoolean(), true);
         UNIT_ASSERT_VALUES_EQUAL(domainState["StorageSpaceExhausted"].GetBoolean(), true);
+        UNIT_ASSERT(!domainState.Has("SeparateStorageSpaceErrors"));
         UNIT_ASSERT_C(!domainState.Has("SmallBlobsQuotaExceeded"), domainState.GetStringRobust());
         const auto& quotaUsage = tenant["DiskSpaceQuotaUsage"];
         UNIT_ASSERT_C(quotaUsage.IsMap(), tenant.GetStringRobust());
@@ -3268,6 +3269,32 @@ Y_UNIT_TEST_SUITE(Viewer) {
         UNIT_ASSERT_VALUES_EQUAL(tenant["TablesStorage"].GetArray().size(), 2);
         CheckTablesStorage(tenant, "SSD", 130, 0, 1000);
         CheckTablesStorage(tenant, "HDD", 50, 0, 0);
+    }
+
+    Y_UNIT_TEST_QUAD(TenantInfoDomainStateWithSeparateStorageErrors, quota, storage)
+    {
+        const auto tenant = GetTenantInfoWithDomainDescription([=](NKikimrSubDomains::TDomainDescription& domain) {
+            if (quota) {
+                domain.MutableDomainState()->SetDiskQuotaExceeded(true);
+            }
+            if (storage) {
+                domain.MutableDomainState()->SetStorageSpaceExhausted(true);
+                domain.MutableDomainState()->SetSeparateStorageSpaceErrors(true);
+            }
+        });
+
+        UNIT_ASSERT_VALUES_EQUAL(tenant.Has("DomainState"), quota || storage);
+        const auto& state = tenant["DomainState"];
+        UNIT_ASSERT_VALUES_EQUAL(state.Has("DiskQuotaExceeded"), quota);
+        UNIT_ASSERT_VALUES_EQUAL(state.Has("StorageSpaceExhausted"), storage);
+        UNIT_ASSERT_VALUES_EQUAL(state.Has("SeparateStorageSpaceErrors"), storage);
+        if (quota) {
+            UNIT_ASSERT(state["DiskQuotaExceeded"].GetBoolean());
+        }
+        if (storage) {
+            UNIT_ASSERT(state["StorageSpaceExhausted"].GetBoolean());
+            UNIT_ASSERT(state["SeparateStorageSpaceErrors"].GetBoolean());
+        }
     }
 
     Y_UNIT_TEST(TenantInfoWithoutDomainStateAndDiskSpaceQuotaUsage)
@@ -8603,6 +8630,79 @@ Y_UNIT_TEST_SUITE(Viewer) {
         UNIT_ASSERT(ticketParser);
         UNIT_ASSERT_VALUES_EQUAL_C(ticketParser->AuthorizeTicketRequests, 1, response);
         UNIT_ASSERT_VALUES_EQUAL_C(ticketParser->AuthorizeTicketSuccesses, 1, response);
+    }
+
+    Y_UNIT_TEST(AutocompleteRequiresDescribeSchema) {
+        TPortManager tp;
+        const ui16 grpcPort = tp.GetPort(2135);
+        const ui16 monPort = tp.GetPort(8765);
+        auto settings = TServerSettings(tp.GetPort(2134));
+        settings.InitKikimrRunConfig()
+                .SetNodeCount(1)
+                .SetUseRealThreads(true)
+                .SetDomainName("Root")
+                .SetUseSectorMap(true)
+                .SetMonitoringPortOffset(monPort, true);
+        settings.FeatureFlags.SetEnableExtraSidsControlForHttpViewer(true);
+        settings.FeatureFlags.SetEnableDatabaseAccessCheckForHttpMonitoring(true);
+        auto& securityConfig = *settings.AppConfig->MutableDomainsConfig()->MutableSecurityConfig();
+        securityConfig.SetEnforceUserTokenCheckRequirement(true);
+        securityConfig.AddDatabaseAllowedSIDs("username");
+        settings.CreateTicketParser = CreateFakeTicketParser;
+
+        TServer server(settings);
+        server.EnableGRpc(grpcPort);
+        TClient client(settings);
+        client.InitRootScheme();
+        CreateUser(client);
+        client.TestGrantConnect("username");
+
+        // Database resolution requires DescribeSchema on /Root. Do not inherit it so that
+        // autocomplete reaches its own access check for /Root/dir without access to that path.
+        NACLib::TDiffACL rootAccess;
+        rootAccess.AddAccess(
+            NACLib::EAccessType::Allow,
+            NACLib::DescribeSchema,
+            "username",
+            NACLib::EInheritanceType::InheritNone);
+        client.TestModifyACL("/", "Root", rootAccess.SerializeAsString());
+        client.TestMkDir("/Root", "dir");
+        client.TestMkDir("/Root/dir", "dir2");
+
+        TKeepAliveHttpClient httpClient("localhost", monPort);
+        WaitForHttpReady(httpClient);
+
+        TKeepAliveHttpClient::THeaders headers;
+        headers["Authorization"] = VALID_TOKEN;
+        const auto requestAutocomplete = [&] {
+            TStringStream responseStream;
+            const auto statusCode = httpClient.DoGet(
+                "/viewer/autocomplete?database=%2FRoot&prefix=dir%2F",
+                &responseStream,
+                headers);
+            const TString response = responseStream.ReadAll();
+            UNIT_ASSERT_VALUES_EQUAL_C(statusCode, HTTP_OK, response);
+
+            NJson::TJsonValue json;
+            NJson::ReadJsonTree(response, &json, /* throwOnError = */ true);
+            return std::pair(std::move(json), response);
+        };
+
+        auto [denied, deniedResponse] = requestAutocomplete();
+        UNIT_ASSERT_C(!denied["Success"].GetBoolean(), deniedResponse);
+        UNIT_ASSERT_C(!denied.Has("Result") || !denied["Result"].Has("Entities"), deniedResponse);
+
+        NACLib::TDiffACL grant;
+        grant.AddAccess(NACLib::EAccessType::Allow, NACLib::DescribeSchema, "username");
+        client.TestModifyACL("/Root", "dir", grant.SerializeAsString());
+
+        auto [allowed, allowedResponse] = requestAutocomplete();
+        UNIT_ASSERT_C(allowed["Success"].GetBoolean(), allowedResponse);
+        UNIT_ASSERT_VALUES_EQUAL_C(allowed["Result"]["Total"].GetUInteger(), 1, allowedResponse);
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            allowed["Result"]["Entities"][0]["Name"].GetString(),
+            "dir2",
+            allowedResponse);
     }
 
     Y_UNIT_TEST(SimpleFeatureFlags) {

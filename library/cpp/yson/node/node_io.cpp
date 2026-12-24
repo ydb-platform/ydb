@@ -15,7 +15,6 @@
 #include <util/stream/input.h>
 #include <util/stream/output.h>
 #include <util/stream/str.h>
-#include <util/stream/mem.h>
 
 namespace NYT {
 
@@ -107,8 +106,11 @@ static TNode NodeFromYsonStream(IInputStream* input, ::NYson::EYsonType type, bo
 
 TNode NodeFromYsonString(const TStringBuf input, ::NYson::EYsonType type)
 {
-    TMemoryInput stream(input);
-    return NodeFromYsonStream(&stream, type);
+    TNode result = CreateEmptyNodeByType(type);
+    TNodeBuilder builder(&result);
+    ::NYson::TStatelessYsonParser parser(&builder);
+    parser.Parse(input, type);
+    return result;
 }
 
 TString NodeToYsonString(const TNode& node, NYson::EYsonFormat format)
@@ -153,33 +155,28 @@ void NodeToCanonicalYsonStream(const TNode& node, IOutputStream* output, NYson::
 
 bool TryNodeFromJsonString(const TStringBuf input, TNode& dst)
 {
-    TMemoryInput stream(input);
     TNodeBuilder builder(&dst);
     TYson2JsonCallbacksAdapter callbacks(&builder, /*throwException*/ false);
     NJson::TJsonReaderConfig config;
     config.DontValidateUtf8 = true;
-    NJson::ReadJson(&stream, &config, &callbacks);
+    NJson::ReadJson(input, &config, &callbacks);
     return !callbacks.GetHaveErrors();
 }
 
 TNode NodeFromJsonString(const TStringBuf input)
 {
-    TMemoryInput stream(input);
-
     TNode result;
 
     TNodeBuilder builder(&result);
     TYson2JsonCallbacksAdapter callbacks(&builder, /*throwException*/ true);
     NJson::TJsonReaderConfig config;
     config.DontValidateUtf8 = true;
-    NJson::ReadJson(&stream, &config, &callbacks);
+    NJson::ReadJson(input, &config, &callbacks);
     return result;
 }
 
 TNode NodeFromJsonStringIterative(const TStringBuf input, ui64 maxDepth)
 {
-    TMemoryInput stream(input);
-
     TNode result;
 
     TNodeBuilder builder(&result);
@@ -188,7 +185,7 @@ TNode NodeFromJsonStringIterative(const TStringBuf input, ui64 maxDepth)
     config.DontValidateUtf8 = true;
     config.UseIterativeParser = true;
     config.MaxDepth = maxDepth;
-    NJson::ReadJson(&stream, &config, &callbacks);
+    NJson::ReadJson(input, &config, &callbacks);
     return result;
 }
 

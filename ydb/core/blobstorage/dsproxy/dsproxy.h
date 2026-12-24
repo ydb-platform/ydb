@@ -303,7 +303,8 @@ public:
         bool& setErrorAndPostpone, bool& setRaceToError);
     bool ProcessEvent(TAutoPtr<IEventHandle>& ev, bool suppressCommonErrors = false);
 
-    void SendToQueue(std::unique_ptr<IEventBase> event, ui64 cookie, bool timeStatsEnabled = false);
+    void SendToQueue(std::unique_ptr<IEventBase> event, ui64 cookie, bool timeStatsEnabled = false,
+        const TReplicationQueues* replicationQueues = nullptr);
 
     void ProcessReplyFromQueue(IEventBase *ev);
 
@@ -415,6 +416,11 @@ struct TBlobStorageGroupRangeParameters {
 };
 IActor* CreateBlobStorageGroupRangeRequest(TBlobStorageGroupRangeParameters params);
 
+struct TMirror3dcPutOptions {
+    bool EnableRequestMod3x3ForMinLatency = false;
+    bool Enable3Plus3ForMinLatency = false;
+};
+
 struct TBlobStorageGroupPutParameters {
     TBlobStorageGroupRequestActor::TCommonParameters<TEvBlobStorage::TEvPut> Common;
     TBlobStorageGroupRequestActor::TTypeSpecificParameters TypeSpecific = {
@@ -424,7 +430,7 @@ struct TBlobStorageGroupPutParameters {
     };
     bool TimeStatsEnabled;
     TDiskResponsivenessTracker::TPerDiskStatsPtr Stats;
-    bool EnableRequestMod3x3ForMinLatency;
+    TMirror3dcPutOptions Mirror3dcPutOptions;
     TAccelerationParams AccelerationParams;
     TDuration LongRequestThreshold;
     TDuration MaxTimeout = TDuration::Seconds(60);
@@ -444,7 +450,7 @@ struct TBlobStorageGroupMultiPutParameters {
     TDiskResponsivenessTracker::TPerDiskStatsPtr Stats;
     NKikimrBlobStorage::EPutHandleClass HandleClass;
     TEvBlobStorage::TEvPut::ETactic Tactic;
-    bool EnableRequestMod3x3ForMinLatency;
+    TMirror3dcPutOptions Mirror3dcPutOptions;
     TAccelerationParams AccelerationParams;
     TDuration LongRequestThreshold;
     TDuration MaxTimeout = TDuration::Seconds(60);

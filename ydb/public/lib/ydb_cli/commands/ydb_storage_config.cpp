@@ -49,10 +49,6 @@ TCommandStorageConfigFetch::TCommandStorageConfigFetch()
 
 void TCommandStorageConfigFetch::Config(TConfig& config) {
     TYdbCommand::Config(config);
-    config.Opts->AddLongOption("dedicated-storage-section", "Fetch dedicated storage section")
-        .StoreTrue(&DedicatedStorageSection);
-    config.Opts->AddLongOption("dedicated-cluster-section", "Fetch dedicated cluster section")
-        .StoreTrue(&DedicatedClusterSection);
     config.SetFreeArgsNum(0);
 }
 
@@ -64,49 +60,18 @@ int TCommandStorageConfigFetch::Run(TConfig& config) {
     auto driver = CreateDriver(config);
     auto client = NYdb::NConfig::TConfigClient(driver);
 
-    NYdb::NConfig::TFetchAllConfigsSettings settings;
-
-    auto result = client.FetchAllConfigs(settings).GetValueSync();
+    auto result = client.FetchAllConfigs().GetValueSync();
     NStatusHelpers::ThrowOnError(result);
 
-    TString clusterConfig;
-    TString storageConfig;
-
     for (const auto& entry : result.GetConfigs()) {
-        std::visit([&](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, NYdb::NConfig::TMainConfigIdentity>) {
-                if (DedicatedClusterSection || !DedicatedStorageSection) {
-                    clusterConfig = entry.Config;
-                }
-            } else if constexpr (std::is_same_v<T, NYdb::NConfig::TStorageConfigIdentity>) {
-                if (DedicatedStorageSection || !DedicatedClusterSection) {
-                    storageConfig = entry.Config;
-                }
-            }
-        }, entry.Identity);
-    }
-
-    if (!clusterConfig.empty()) {
-        if (!storageConfig.empty() || DedicatedStorageSection) {
-            Cerr << "cluster config: " << Endl;
+        if (std::holds_alternative<NYdb::NConfig::TMainConfigIdentity>(entry.Identity) && !entry.Config.empty()) {
+            Cout << WrapYaml(TString(entry.Config));
+            return EXIT_SUCCESS;
         }
-        Cout << WrapYaml(TString(clusterConfig));
     }
 
-    if (!storageConfig.empty()) {
-        if (!clusterConfig.empty() || DedicatedClusterSection) {
-            Cerr << "storage config:" << Endl;
-        }
-        Cout << WrapYaml(TString(storageConfig));
-    }
-
-    if (clusterConfig.empty() && storageConfig.empty()) {
-        Cerr << "No config returned." << Endl;
-        return EXIT_FAILURE;
-    }
-
-    return EXIT_SUCCESS;
+    Cerr << "No config returned." << Endl;
+    return EXIT_FAILURE;
 }
 
 TCommandStorageConfigReplace::TCommandStorageConfigReplace()
@@ -116,63 +81,21 @@ TCommandStorageConfigReplace::TCommandStorageConfigReplace()
 
 void TCommandStorageConfigReplace::Config(TConfig& config) {
     TYdbCommand::Config(config);
-    config.Opts->AddLongOption('f', "filename", "Path to the file containing whole configuration in single-config mode")
-        .RequiredArgument("[config.yaml]").StoreResult(&Filename);
-    config.Opts->AddLongOption("dedicated-cluster-yaml", "Path to dedicated cluster section of configuration")
-        .RequiredArgument("[cluster.yaml]").StoreResult(&ClusterYamlPath);
-    config.Opts->AddLongOption("dedicated-storage-yaml", "Path to dedicated storage section of configuration")
-        .RequiredArgument("[storage.yaml]").StoreResult(&StorageYamlPath);
-    config.Opts->AddLongOption("enable-dedicated-storage-section", "Turn on dedicated storage section in stored configuration")
-        .StoreTrue(&EnableDedicatedStorageSection);
-    config.Opts->AddLongOption("disable-dedicated-storage-section", "Turn off dedicated storage section in stored configuration")
-        .StoreTrue(&DisableDedicatedStorageSection);
+    config.Opts->AddLongOption('f', "filename", "Path to the configuration file")
+        .Required().RequiredArgument("[config.yaml]").StoreResult(&Filename);
     config.SetFreeArgsNum(0);
 }
 
 void TCommandStorageConfigReplace::Parse(TConfig& config) {
     TClientCommand::Parse(config);
-
-    if (EnableDedicatedStorageSection && DisableDedicatedStorageSection) {
-        ythrow yexception() << "Can't provide both --enable-dedicated-storage-section and --disable-dedicated-storage-section";
-    } else if (Filename && (ClusterYamlPath || StorageYamlPath)) {
-        ythrow yexception() << "Can't provide -f (--filename) with either --cluster-yaml or --storage-yaml";
-    }
-
-    if (ClusterYamlPath) {
-        ClusterYaml.emplace(ClusterYamlPath == "-" ? Cin.ReadAll() : TFileInput(ClusterYamlPath).ReadAll());
-        DedicatedConfigMode = true;
-    }
-    if (StorageYamlPath) {
-        StorageYaml.emplace(StorageYamlPath == "-" ? Cin.ReadAll() : TFileInput(StorageYamlPath).ReadAll());
-        DedicatedConfigMode = true;
-    }
-    if (Filename && !DedicatedConfigMode) {
-        ClusterYaml.emplace(Filename == "-" ? Cin.ReadAll() : TFileInput(Filename).ReadAll());
-    }
-
-    if (EnableDedicatedStorageSection) {
-        SwitchDedicatedStorageSection.emplace(true);
-    } else if (DisableDedicatedStorageSection) {
-        SwitchDedicatedStorageSection.emplace(false);
-    }
+    ClusterYaml = Filename == "-" ? Cin.ReadAll() : TFileInput(Filename).ReadAll();
 }
 
 int TCommandStorageConfigReplace::Run(TConfig& config) {
     auto driver = CreateDriver(config);
     auto client = NYdb::NConfig::TConfigClient(driver);
 
-    auto status = [&]() {
-        if (SwitchDedicatedStorageSection && !*SwitchDedicatedStorageSection) {
-            return client.ReplaceConfigDisableDedicatedStorageSection(ClusterYaml.value()).GetValueSync();
-        } else if (SwitchDedicatedStorageSection && *SwitchDedicatedStorageSection) {
-            return client.ReplaceConfigEnableDedicatedStorageSection(ClusterYaml.value(), StorageYaml.value()).GetValueSync();
-        } else if (DedicatedConfigMode) {
-            return client.ReplaceConfig(ClusterYaml.value(), StorageYaml.value()).GetValueSync();
-        } else {
-            return client.ReplaceConfig(ClusterYaml.value()).GetValueSync();
-        }
-    }();
-
+    auto status = client.ReplaceConfig(ClusterYaml).GetValueSync();
     NStatusHelpers::ThrowOnError(status);
 
     if (!status.GetIssues()) {

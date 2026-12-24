@@ -169,6 +169,8 @@ namespace NPageCollection {
             return LargeGlobId.Lead;
         }
 
+        bool operator==(const TPageCollectionId&) const noexcept = default;
+
         TLargeGlobId LargeGlobId;
         ui32 DataGroup = TLargeGlobId::InvalidGroup;
     };

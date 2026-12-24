@@ -2,6 +2,7 @@
 
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/testlib/basics/appdata.h>
+#include <ydb/core/tx/replication/ut_helpers/test_topic.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
 #include <ydb/library/aws_init/aws.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/export/export.h>
@@ -41,16 +42,16 @@ Y_UNIT_TEST_SUITE(SchemaSyncImport) {
         {
             auto& runtime = Env.GetRuntime();
             Edge = runtime.AllocateEdgeActor();
-            runtime.Send(new IEventHandle(MakeResourceBrokerID(), Edge, new TEvResourceBroker::TEvConfigRequest(queueName)));
+            runtime.Send(IEventHandle::Create(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>(queueName)));
             const auto queue = runtime.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(Edge)->Get()->QueueConfig;
             UNIT_ASSERT(queue && queue->GetLimit().HasCpu());
-            runtime.Send(new IEventHandle(MakeResourceBrokerID(), Edge, new TEvResourceBroker::TEvSubmitTask(
-                "hold", {{queue->GetLimit().GetCpu(), 0}}, taskType, 0, nullptr)));
+            runtime.Send(IEventHandle::Create(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(
+                "hold", NKikimr::NResourceBroker::TResourceValues{{queue->GetLimit().GetCpu(), 0}}, taskType, 0, nullptr)));
             TaskId = runtime.GrabEdgeEvent<TEvResourceBroker::TEvResourceAllocated>(Edge)->Get()->TaskId;
         }
 
         void Release() {
-            Env.GetRuntime().Send(new IEventHandle(MakeResourceBrokerID(), Edge, new TEvResourceBroker::TEvFinishTask(TaskId)));
+            Env.GetRuntime().Send(IEventHandle::Create(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvFinishTask>(TaskId)));
         }
     };
 
@@ -110,6 +111,22 @@ Y_UNIT_TEST_SUITE(SchemaSyncImport) {
         }, what, TDuration::Seconds(120));
     }
 
+    void ExportToS3(TSchemaSyncEnv& env, ui16 port, const TString& sourcePath) {
+        NYdb::NOperation::TOperationClient operations(env.Source.GetDriver());
+        NYdb::NExport::TExportClient exportClient(env.Source.GetDriver());
+        auto exportSettings = NYdb::NExport::TExportToS3Settings()
+            .Endpoint(Sprintf("localhost:%u", port)).Scheme(NYdb::ES3Scheme::HTTP)
+            .Bucket("bucket").AccessKey("key").SecretKey("secret");
+        exportSettings.AppendItem({.Src = sourcePath, .Dst = "snap"});
+        const auto exported = exportClient.ExportToS3(exportSettings).GetValueSync();
+        UNIT_ASSERT_C(exported.Status().IsSuccess(), exported.Status().GetIssues().ToString());
+        env.WaitFor([&] {
+            const auto result = operations.Get<NYdb::NExport::TExportToS3Response>(exported.Id()).GetValueSync();
+            UNIT_ASSERT_C(result.Status().IsSuccess(), "export: " << result.Status().GetIssues().ToString());
+            return result.Ready();
+        }, "export");
+    }
+
     void Run(EJoin join, ui32 tables = 1) {
         InitAwsAPI();
         Y_DEFER { ShutdownAwsAPI(); };
@@ -132,19 +149,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncImport) {
             UPSERT INTO `/Root/orig` SELECT * FROM AS_TABLE($rows);)", Rows));
         UNIT_ASSERT_VALUES_EQUAL(Count(env.Source, "`/Root/orig` VIEW by_v"), (i64)Rows);
 
-        NYdb::NOperation::TOperationClient operations(env.Source.GetDriver());
-        NYdb::NExport::TExportClient exportClient(env.Source.GetDriver());
-        auto exportSettings = NYdb::NExport::TExportToS3Settings()
-            .Endpoint(Sprintf("localhost:%u", port)).Scheme(NYdb::ES3Scheme::HTTP)
-            .Bucket("bucket").AccessKey("key").SecretKey("secret");
-        exportSettings.AppendItem({.Src = "/Root/orig", .Dst = "snap"});
-        const auto exported = exportClient.ExportToS3(exportSettings).GetValueSync();
-        UNIT_ASSERT_C(exported.Status().IsSuccess(), exported.Status().GetIssues().ToString());
-        env.WaitFor([&] {
-            const auto result = operations.Get<NYdb::NExport::TExportToS3Response>(exported.Id()).GetValueSync();
-            UNIT_ASSERT_C(result.Status().IsSuccess(), "export: " << result.Status().GetIssues().ToString());
-            return result.Ready();
-        }, "export");
+        ExportToS3(env, port, "/Root/orig");
 
         if (join != EJoin::Concurrent) {
             Alter(env, "STATE = 'PAUSED'");
@@ -194,6 +199,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncImport) {
             hold->Release();
         }
 
+        NYdb::NOperation::TOperationClient operations(env.Source.GetDriver());
         WaitForOperation(env, operations, imported.Id(), "import");
         const auto importResult = operations.Get<NYdb::NImport::TImportFromS3Response>(imported.Id()).GetValueSync();
         UNIT_ASSERT_C(importResult.Status().IsSuccess(), importResult.Status().GetIssues().ToString());
@@ -226,6 +232,114 @@ Y_UNIT_TEST_SUITE(SchemaSyncImport) {
             }
         }
         UNIT_ASSERT_C(ok, "destination short: " << state << " describe: " << env.Describe().ShortDebugString());
+    }
+
+    const TString SrcTopic = "/Root/src/topic";
+    const TString DstTopic = "/Root/dst/topic";
+
+    struct TTopicImportEnv: TSchemaSyncEnv {
+        TTopicImportEnv()
+            : TSchemaSyncEnv(false, TopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"},
+                "/Root/src", {}, "[::1]", "root@builtin", 0, 1,
+                NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_IMPORT)
+        {
+            WaitFor([&] { return Describe().GetState().HasPaused(); }, "paused");
+        }
+
+        void StartAndWaitForStandby() {
+            Alter(*this, "STATE = 'STANDBY'");
+            WaitFor([&] {
+                const auto replication = Describe();
+                UNIT_ASSERT_C(!replication.GetState().HasError(), replication.ShortDebugString());
+                return replication.GetState().HasStandBy();
+            }, "standby");
+        }
+
+        void StartAndExpectError(const TString& reason) {
+            Alter(*this, "STATE = 'STANDBY'");
+            WaitFor([&] { return Describe().GetState().HasError(); }, "topic import error");
+            UNIT_ASSERT_STRING_CONTAINS(Describe().GetState().GetError().ShortDebugString(), reason);
+        }
+    };
+
+    Y_UNIT_TEST(BootstrapImportAttachesRestoredTopic) {
+        InitAwsAPI();
+        Y_DEFER { ShutdownAwsAPI(); };
+        TPortManager ports;
+        const auto port = ports.GetPort();
+        NWrappers::NTestHelpers::TS3Mock s3({}, NWrappers::NTestHelpers::TS3Mock::TSettings(port));
+        UNIT_ASSERT_C(s3.Start(), s3.GetError());
+
+        TMirrorReaderFactory mirrorReader;
+        TTopicImportEnv env;
+        env.SetMirrorReaderFactory(mirrorReader);
+        env.WriteTopic(env.Source, SrcTopic, {"before backup"});
+        ExportToS3(env, port, SrcTopic);
+
+        NYdb::NImport::TImportClient importClient(env.Destination.GetDriver());
+        const auto imported = importClient.ImportFromS3(NYdb::NImport::TImportFromS3Settings()
+            .Endpoint(Sprintf("localhost:%u", port)).Scheme(NYdb::ES3Scheme::HTTP)
+            .Bucket("bucket").AccessKey("key").SecretKey("secret")
+            .AppendItem({.Src = "snap", .Dst = DstTopic})).GetValueSync();
+        UNIT_ASSERT_C(imported.Status().IsSuccess(), imported.Status().GetIssues().ToString());
+        NYdb::NOperation::TOperationClient destinationOperations(env.Destination.GetDriver());
+        WaitForOperation(env, destinationOperations, imported.Id(), "topic import");
+        const auto importedPath = env.Destination.GetPathId(DstTopic);
+        const auto restored = env.Destination.GetDescription(DstTopic);
+        UNIT_ASSERT(restored.GetPathDescription().HasPersQueueGroup());
+        UNIT_ASSERT(!restored.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().HasReplicationSourceConsumer());
+
+        env.StartAndWaitForStandby();
+        env.WriteTopic(env.Source, SrcTopic, {"after standby"});
+        const TVector<TString> expected{"before backup", "after standby"};
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, expected.size()), expected);
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), importedPath);
+    }
+
+    Y_UNIT_TEST(BootstrapImportCreatesMissingTopic) {
+        TMirrorReaderFactory mirrorReader;
+        TTopicImportEnv env;
+        env.SetMirrorReaderFactory(mirrorReader);
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetDescription(DstTopic).GetSchemeStatus(),
+            NKikimrScheme::StatusPathDoesNotExist);
+
+        env.StartAndWaitForStandby();
+        const TVector<TString> payloads{"without topic schema"};
+        env.WriteTopic(env.Source, SrcTopic, payloads);
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, payloads.size()), payloads);
+    }
+
+    Y_UNIT_TEST(BootstrapImportRejectsIncompatibleTopic) {
+        TTopicImportEnv env;
+        env.CreateTopic(env.Destination, DstTopic, 2);
+        const auto originalPath = env.Destination.GetPathId(DstTopic);
+
+        env.StartAndExpectError("unexpected destination partition");
+
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), originalPath);
+        const auto desc = env.Destination.GetDescription(DstTopic);
+        const auto& config = desc.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT(!config.HasReplicationSourceConsumer());
+        UNIT_ASSERT(!config.GetPartitionConfig().HasMirrorFrom());
+    }
+
+    Y_UNIT_TEST(BootstrapImportPreservesForeignTopicOnCascade) {
+        TTopicImportEnv env;
+        env.Destination.RunCall([&] {
+            auto topic = NTestHelpers::MakeTopicDescription({.Name = "dst/topic"});
+            topic->MutablePQTabletConfig()->SetReplicationSourceConsumer("other-replication");
+            UNIT_ASSERT_VALUES_EQUAL(env.Destination.CreateTopic("/Root", *topic), NMsgBusProxy::MSTATUS_OK);
+        });
+        const auto originalPath = env.Destination.GetPathId(DstTopic);
+
+        env.StartAndExpectError("not created by this replication");
+        env.Exec(env.Destination, "DROP ASYNC REPLICATION `/Root/replication` CASCADE;");
+
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), originalPath);
+        const auto desc = env.Destination.GetDescription(DstTopic);
+        const auto& config = desc.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.GetReplicationSourceConsumer(), "other-replication");
+        UNIT_ASSERT(!config.GetPartitionConfig().HasMirrorFrom());
     }
 
     Y_UNIT_TEST(Concurrent) {

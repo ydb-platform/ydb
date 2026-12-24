@@ -584,8 +584,7 @@ private:
                 } else {
                     result = UnderlyingStream_->Close();
                 }
-                auto mayWriteResult = result.TryGet();
-                if (!mayWriteResult || !mayWriteResult->IsOK()) {
+                if (!result.IsSetOK()) {
                     result.Subscribe(
                         BIND(&TZeroCopyOutputStreamAdapter::OnWritten, MakeStrong(this)));
                     break;

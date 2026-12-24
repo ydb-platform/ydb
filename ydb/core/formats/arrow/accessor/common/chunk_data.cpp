@@ -1,6 +1,7 @@
 #include "chunk_data.h"
 
 #include <ydb/library/actors/core/log.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 
@@ -13,16 +14,16 @@ TChunkConstructionData::TChunkConstructionData(const ui32 recordsCount, const st
     , ColumnType(columnType)
     , DefaultSerializer(defaultSerializer)
     , AdditionalAccessorData(std::move(additionalAccessorData)) {
-    YDB_LOG_VERIFY(ColumnType);
-    YDB_LOG_VERIFY(RecordsCount);
-    YDB_LOG_VERIFY(!NotNullRecordsCount || *NotNullRecordsCount <= RecordsCount,
+    YDB_LOG_VERIFY_OR_THROW(ColumnType);
+    YDB_LOG_VERIFY_OR_THROW(RecordsCount);
+    YDB_LOG_VERIFY_OR_THROW(!NotNullRecordsCount || *NotNullRecordsCount <= RecordsCount,
         {"records", RecordsCount},
         {"notNull", NotNullRecordsCount});
-    YDB_LOG_VERIFY(!!DefaultSerializer);
+    YDB_LOG_VERIFY_OR_THROW(!!DefaultSerializer);
 }
 
 TChunkConstructionData TChunkConstructionData::GetSubset(const ui32 recordsCount, const std::optional<ui32>& notNullRecordsCount) const {
-    YDB_LOG_VERIFY(recordsCount <= RecordsCount,
+    YDB_LOG_VERIFY_OR_THROW(recordsCount <= RecordsCount,
         {"sub", recordsCount},
         {"global", RecordsCount});
     return TChunkConstructionData(recordsCount, DefaultValue, ColumnType, DefaultSerializer, notNullRecordsCount, AdditionalAccessorData);
@@ -33,7 +34,7 @@ TChunkConstructionData TChunkConstructionData::WithAdditionalAccessorData(std::s
 }
 
 ui32 TChunkConstructionData::GetNullRecordsCountVerified() const {
-    YDB_LOG_VERIFY(NotNullRecordsCount);
+    YDB_LOG_VERIFY_OR_THROW(NotNullRecordsCount);
     return RecordsCount - *NotNullRecordsCount;
 }
 

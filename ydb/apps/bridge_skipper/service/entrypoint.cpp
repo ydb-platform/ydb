@@ -91,6 +91,7 @@ int Run(
     seed->EvidenceTtl = config.Timing.EvidenceTtl;
     seed->PersistentState = stateFile->GetState();
     seed->GenerationHighWater = seed->PersistentState.GenerationHighWater;
+    seed->MayApplyElsewhere = seed->PersistentState.PendingMutation.has_value();
     seed->Selection.Blocker = EBlockerReason::NoView;
     seed->Decision.Kind = EDecisionKind::Blocked;
     seed->Decision.Blocker = EBlockerReason::NoView;

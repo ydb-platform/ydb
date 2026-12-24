@@ -4,6 +4,8 @@
 
 #include <yt/yt/library/decimal/decimal.h>
 
+#include <yt/yt/library/skiff_ext/schema_match.h>
+
 #include <yt/yt/core/yson/pull_parser.h>
 #include <yt/yt/core/yson/parser.h>
 #include <yt/yt/core/yson/token_writer.h>
@@ -239,19 +241,13 @@ std::vector<TErrorAttribute> SkiffYsonErrorAttributes(const TComplexTypeFieldDes
     };
 }
 
-std::shared_ptr<TSkiffSchema> GetOptionalChild(const std::shared_ptr<TSkiffSchema>& skiffSchema)
+TSkiffSchemaPtr GetOptionalChild(const TSkiffSchemaPtr& skiffSchema)
 {
-    if (skiffSchema->GetWireType() != EWireType::Variant8) {
+    auto [strippedSchema, optionalKind] = StripOptional(skiffSchema);
+    if (optionalKind != EOptionalKind::Variant8) {
         return nullptr;
     }
-    auto children = skiffSchema->GetChildren();
-    if (children.size() != 2) {
-        return nullptr;
-    }
-    if (children[0]->GetWireType() != EWireType::Nothing) {
-        return nullptr;
-    }
-    return children[1];
+    return strippedSchema;
 }
 
 struct TSkiffStructField
@@ -319,6 +315,18 @@ template <typename... TArgs>
     ThrowYsonToSkiffConversionError(descriptor, "Bad yson token type, expected %v actual: %Qlv",
         FormatExpectedTypes(expected),
         actual);
+}
+
+void ConsumeYsonToken(
+    TYsonPullParserCursor* cursor,
+    EYsonItemType expected,
+    const TComplexTypeFieldDescriptor& descriptor)
+{
+    auto actual = cursor->GetCurrent().GetType();
+    if (actual != expected) {
+        ThrowBadYsonToken(descriptor, {expected}, actual);
+    }
+    cursor->Next();
 }
 
 template <typename... TArgs>
@@ -430,7 +438,11 @@ TOptionalTypesMatch MatchOptionalTypes(
             YT_VERIFY(innerSkiffSchema);
         }
 
-        return {{std::move(innerDescriptor), innerSkiffSchema}, logicalNestingStrict, skiffNestingStrict};
+        return {
+            .InnerTypes = {std::move(innerDescriptor), std::move(innerSkiffSchema)},
+            .LogicalNesting = logicalNestingStrict,
+            .SkiffNesting = skiffNestingStrict,
+        };
     } catch (const std::exception& ex) {
         RethrowCannotMatchField(descriptor, skiffSchema, ex);
     }
@@ -485,7 +497,7 @@ std::vector<std::optional<TTypePair>> MatchStructTypes(
         }
 
         std::vector<std::optional<TTypePair>> result;
-        auto addEmptyResult = [&result, &skiffFields, allowUnknownSkiffFields] (int index) {
+        auto addUnknownSkiffField = [&result, &skiffFields, allowUnknownSkiffFields] (int index) {
             if (!allowUnknownSkiffFields) {
                 THROW_ERROR_EXCEPTION("Skiff %Qv child %Qv is not found in logical type",
                     EWireType::Tuple,
@@ -515,7 +527,7 @@ std::vector<std::optional<TTypePair>> MatchStructTypes(
             }
 
             for (; nextSkiffFieldIndex < skiffFieldIndex; ++nextSkiffFieldIndex) {
-                addEmptyResult(nextSkiffFieldIndex);
+                addUnknownSkiffField(nextSkiffFieldIndex);
             }
             auto skiffFieldSchema = skiffFields[nextSkiffFieldIndex].Type;
             ++nextSkiffFieldIndex;
@@ -524,7 +536,7 @@ std::vector<std::optional<TTypePair>> MatchStructTypes(
         }
 
         for (; nextSkiffFieldIndex < std::ssize(skiffFields); ++nextSkiffFieldIndex) {
-            addEmptyResult(nextSkiffFieldIndex);
+            addUnknownSkiffField(nextSkiffFieldIndex);
         }
 
         return result;
@@ -769,7 +781,7 @@ public:
         , InnerOptionalTranslate_(skiffOptionalLevel > 0)
     { }
 
-    void operator()(TYsonPullParserCursor* cursor, TCheckedInDebugSkiffWriter* writer)
+    void operator()(TYsonPullParserCursor* cursor, TCheckedInDebugSkiffWriter* writer) const
     {
         auto throwValueExpectedToBeNonempty = [&] {
             ThrowYsonToSkiffConversionError(Descriptor_, "\"#\" found while value expected to be nonempty");
@@ -821,16 +833,13 @@ public:
 
 skip_end_list_tokens:
         for (int i = 0; i < outerOptionalsFound; ++i) {
-            if (cursor->GetCurrent().GetType() != EYsonItemType::EndList) {
-                ThrowBadYsonToken(Descriptor_, {EYsonItemType::EndList}, cursor->GetCurrent().GetType());
-            }
-            cursor->Next();
+            ConsumeYsonToken(cursor, EYsonItemType::EndList, Descriptor_);
         }
     }
 
 private:
-    const TYsonToSkiffConverter InnerConverter_;
-    const TComplexTypeFieldDescriptor Descriptor_;
+    TYsonToSkiffConverter InnerConverter_;
+    TComplexTypeFieldDescriptor Descriptor_;
 
     // Max level of outer yson optional we expect to be filled.
     const int OuterExpectFilledLevel_;
@@ -890,20 +899,11 @@ public:
             }
         }
 
-        if (cursor->GetCurrent().GetType() != EYsonItemType::EntityValue) {
-            ThrowBadYsonToken(
-                Descriptor_,
-                {EYsonItemType::EntityValue},
-                cursor->GetCurrent().GetType());
-        }
-        cursor->Next();
+        ConsumeYsonToken(cursor, EYsonItemType::EntityValue, Descriptor_);
 
 skip_end_list_tokens:
         for (int i = 0; i < outerOptionalsFound; ++i) {
-            if (cursor->GetCurrent().GetType() != EYsonItemType::EndList) {
-                ThrowBadYsonToken(Descriptor_, {EYsonItemType::EndList}, cursor->GetCurrent().GetType());
-            }
-            cursor->Next();
+            ConsumeYsonToken(cursor, EYsonItemType::EndList, Descriptor_);
         }
     }
 
@@ -941,7 +941,7 @@ TYsonToSkiffConverter CreateOptionalYsonToSkiffConverter(
             config);
 
         return TOptionalYsonToSkiffConverterImpl(
-            innerConverter,
+            std::move(innerConverter),
             std::move(descriptor),
             match.LogicalNesting,
             match.SkiffNesting);
@@ -961,10 +961,7 @@ public:
 
     void operator()(TYsonPullParserCursor* cursor, TCheckedInDebugSkiffWriter* writer) const
     {
-        if (cursor->GetCurrent().GetType() != EYsonItemType::BeginList) {
-            ThrowBadYsonToken(Descriptor_, {EYsonItemType::BeginList}, cursor->GetCurrent().GetType());
-        }
-        cursor->Next();
+        ConsumeYsonToken(cursor, EYsonItemType::BeginList, Descriptor_);
 
         while (cursor->GetCurrent().GetType() != EYsonItemType::EndList) {
             if constexpr (WireType == EWireType::RepeatedVariant8) {
@@ -1076,24 +1073,24 @@ TYsonToSkiffConverter CreateStructYsonToSkiffConverter(
     std::vector<TYsonToSkiffConverter> converterList;
     for (const auto& match : fieldMatchList) {
         if (match) {
-            auto [fieldDescriptor, fieldSkiffSchema] = *match;
+            const auto& [fieldDescriptor, fieldSkiffSchema] = *match;
             if (fieldSkiffSchema) {
-                auto converter = CreateYsonToSkiffConverterImpl(fieldDescriptor, fieldSkiffSchema, context, config);
-                converterList.emplace_back(converter);
+                converterList.push_back(CreateYsonToSkiffConverterImpl(
+                    fieldDescriptor,
+                    fieldSkiffSchema,
+                    context,
+                    config));
             } else {
-                converterList.emplace_back(skipYsonValue);
+                converterList.push_back(skipYsonValue);
             }
         } else {
-            converterList.emplace_back(writeNullUnknownField);
+            converterList.push_back(writeNullUnknownField);
         }
     }
 
     return [converterList = std::move(converterList), descriptor = std::move(descriptor)]
         (TYsonPullParserCursor* cursor, TCheckedInDebugSkiffWriter* writer) {
-        if (cursor->GetCurrent().GetType() != EYsonItemType::BeginList) {
-            ThrowBadYsonToken(descriptor, {EYsonItemType::BeginList}, cursor->GetCurrent().GetType());
-        }
-        cursor->Next();
+        ConsumeYsonToken(cursor, EYsonItemType::BeginList, descriptor);
         for (auto it = converterList.begin(), end = converterList.end(); it != end; ++it) {
             if (cursor->GetCurrent().GetType() == EYsonItemType::EndList) {
                 TInfiniteEntity infiniteEntity;
@@ -1109,10 +1106,7 @@ TYsonToSkiffConverter CreateStructYsonToSkiffConverter(
             converter(cursor, writer);
         }
 
-        if (cursor->GetCurrent().GetType() != EYsonItemType::EndList) {
-            ThrowBadYsonToken(descriptor, {EYsonItemType::EndList}, cursor->GetCurrent().GetType());
-        }
-        cursor->Next();
+        ConsumeYsonToken(cursor, EYsonItemType::EndList, descriptor);
     };
 }
 
@@ -1126,18 +1120,12 @@ public:
 
     void operator()(TYsonPullParserCursor* cursor, TCheckedInDebugSkiffWriter* writer) const
     {
-        if (cursor->GetCurrent().GetType() != EYsonItemType::BeginList) {
-            ThrowBadYsonToken(Descriptor_, {EYsonItemType::BeginList}, cursor->GetCurrent().GetType());
-        }
-        cursor->Next();
+        ConsumeYsonToken(cursor, EYsonItemType::BeginList, Descriptor_);
         for (const auto& converter : ConverterList_) {
             converter(cursor, writer);
         }
 
-        if (cursor->GetCurrent().GetType() != EYsonItemType::EndList) {
-            ThrowBadYsonToken(Descriptor_, {EYsonItemType::EndList}, cursor->GetCurrent().GetType());
-        }
-        cursor->Next();
+        ConsumeYsonToken(cursor, EYsonItemType::EndList, Descriptor_);
     }
 
 private:
@@ -1189,10 +1177,7 @@ public:
 
     void operator()(TYsonPullParserCursor* cursor, TCheckedInDebugSkiffWriter* writer) const
     {
-        if (cursor->GetCurrent().GetType() != EYsonItemType::BeginList) {
-            ThrowBadYsonToken(Descriptor_, {EYsonItemType::BeginList}, cursor->GetCurrent().GetType());
-        }
-        cursor->Next();
+        ConsumeYsonToken(cursor, EYsonItemType::BeginList, Descriptor_);
         if (cursor->GetCurrent().GetType() != EYsonItemType::Int64Value) {
             ThrowBadYsonToken(Descriptor_, {EYsonItemType::Int64Value}, cursor->GetCurrent().GetType());
         }
@@ -1212,10 +1197,7 @@ public:
             writer->WriteVariantVarTag(tag);
         }
         ConverterList_[tag] (cursor, writer);
-        if (cursor->GetCurrent().GetType() != EYsonItemType::EndList) {
-            ThrowBadYsonToken(Descriptor_, {EYsonItemType::EndList}, cursor->GetCurrent().GetType());
-        }
-        cursor->Next();
+        ConsumeYsonToken(cursor, EYsonItemType::EndList, Descriptor_);
     }
 
 private:
@@ -1405,7 +1387,7 @@ public:
         YT_VERIFY(ysonNesting <= skiffNesting + 1);
     }
 
-    void operator()(TCheckedInDebugSkiffParser* parser, TCheckedInDebugYsonTokenWriter* writer)
+    void operator()(TCheckedInDebugSkiffParser* parser, TCheckedInDebugYsonTokenWriter* writer) const
     {
         for (int i = 0; i < OuterFill_; ++i) {
             writer->WriteBeginList();
@@ -1453,8 +1435,8 @@ private:
     }
 
 private:
-    const TSkiffToYsonConverter InnerConverter_;
-    const TComplexTypeFieldDescriptor Descriptor_;
+    TSkiffToYsonConverter InnerConverter_;
+    TComplexTypeFieldDescriptor Descriptor_;
 
     // How many levels of yson optional we set unconditionally.
     const int OuterFill_;
@@ -1538,11 +1520,6 @@ TSkiffToYsonConverter CreateOptionalSkiffToYsonConverter(
 {
     const bool allowOmitOptional = config.AllowOmitTopLevelOptional && context.NestingLevel == 0;
     auto match = MatchOptionalTypes(descriptor, skiffSchema, allowOmitOptional);
-    if (match.LogicalNesting != match.SkiffNesting) {
-        if (!config.AllowOmitTopLevelOptional || context.NestingLevel > 0) {
-            RethrowCannotMatchField(descriptor, skiffSchema, TError("Optional nesting mismatch"));
-        }
-    }
 
     if (match.InnerTypes.first.GetType()->IsNullable()) {
         return TOptionalNullSkiffToYsonConverterImpl(std::move(descriptor), match.LogicalNesting, match.SkiffNesting);
@@ -1553,7 +1530,10 @@ TSkiffToYsonConverter CreateOptionalSkiffToYsonConverter(
             context,
             config);
         return TOptionalSkiffToYsonConverterImpl(
-            innerConverter, std::move(descriptor), match.LogicalNesting, match.SkiffNesting);
+            std::move(innerConverter),
+            std::move(descriptor),
+            match.LogicalNesting,
+            match.SkiffNesting);
     }
 }
 

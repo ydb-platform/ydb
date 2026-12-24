@@ -2,8 +2,6 @@
 
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
-#include <ranges>
-
 namespace NKikimr::NHive {
 
 TTxReassignTablets::TTxReassignTablets(const TActorId& source, THive* hive, TString user)
@@ -67,12 +65,11 @@ TInstant TTxReassignTablets::GetMaxTimestamp(const TReassignOperation& operation
 }
 
 std::vector<TReassignOperation> TTxReassignTablets::SelectOperations() const {
-    auto tablets = Self->Tablets
-        | std::views::transform([](auto&& p) -> TLeaderTabletInfo* { return &p.second; })
-        | std::views::filter(TabletFilter);
-
     std::vector<TReassignOperation> operations;
-    for (TLeaderTabletInfo* tablet : tablets) {
+    auto selectTablet = [&](TLeaderTabletInfo* tablet) {
+        if (!TabletFilter(tablet)) {
+            return;
+        }
         TVector<ui32> channels;
         TVector<ui32> forcedGroupIds;
         for (const auto& channel : tablet->TabletStorageInfo->Channels) {
@@ -93,13 +90,25 @@ std::vector<TReassignOperation> TTxReassignTablets::SelectOperations() const {
             }
         }
         if (channels.empty()) {
-            continue;
+            return;
         }
         if (!ForcedGroupIds.empty() && !GroupId && !StoragePool) {
             // Checked assignment preserves the legacy forced-group ordering for unfiltered requests.
             operations.emplace_back(tablet->Id, TabletChannels, ForcedGroupIds, Async);
         } else {
             operations.emplace_back(tablet->Id, channels, forcedGroupIds, Async);
+            operations.back().SourceGroupId = GroupId;
+            operations.back().SourceStoragePool = StoragePool;
+        }
+    };
+
+    if (const auto* tabletId = std::get_if<TTabletId>(&TabletFilter.TabletId)) {
+        if (auto* tablet = Self->FindTablet(*tabletId)) {
+            selectTablet(tablet);
+        }
+    } else {
+        for (auto& [tabletId, tablet] : Self->Tablets) {
+            selectTablet(&tablet);
         }
     }
 
@@ -168,6 +177,34 @@ bool TTxReassignTablets::Execute(TTransactionContext& txc, const TActorContext&)
     jsonOperation["TabletsCount"] = operations.size();
     jsonOperation["MaxInFlight"] = MaxInFlight;
     jsonOperation["Async"] = Async;
+    if (const auto* tabletId = std::get_if<TTabletId>(&TabletFilter.TabletId)) {
+        jsonOperation["Tablet"] = *tabletId;
+    } else {
+        jsonOperation["Tablet"] = "all";
+    }
+    jsonOperation["TabletType"] = TabletFilter.TabletType == TTabletTypes::TypeInvalid
+        ? "all" : TTabletTypes::EType_Name(TabletFilter.TabletType);
+    if (GroupId) {
+        jsonOperation["SourceGroup"] = GroupId;
+    } else {
+        jsonOperation["SourceGroup"] = "all";
+    }
+    jsonOperation["StoragePool"] = StoragePool;
+    jsonOperation["Percent"] = TabletPercent;
+    if (TabletChannels.empty()) {
+        jsonOperation["Channels"] = "all";
+    } else {
+        for (ui32 channel : TabletChannels) {
+            jsonOperation["Channels"].AppendValue(channel);
+        }
+    }
+    jsonOperation["ForcedGroups"].SetType(NJson::JSON_ARRAY);
+    for (size_t i = 0; i < ForcedGroupIds.size(); ++i) {
+        NJson::TJsonValue target;
+        target["Channel"] = TabletChannels[i];
+        target["GroupId"] = ForcedGroupIds[i];
+        jsonOperation["ForcedGroups"].AppendValue(std::move(target));
+    }
     WriteOperation(db, jsonOperation, LogDescription);
 
     SelectedTablets = operations.size();

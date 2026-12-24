@@ -161,7 +161,7 @@ class TChaoticManyPutsActor : public NActors::TActorBootstrapped<TChaoticManyPut
             BadSteps.push_back(badSteps);
         }
 
-        ctx.Schedule(WorkingTime, new TEvents::TEvWakeup());
+        ctx.Schedule(WorkingTime, NActors::NewEvent<TEvents::TEvWakeup>());
         Become(&TThis::StateFunc);
     }
 

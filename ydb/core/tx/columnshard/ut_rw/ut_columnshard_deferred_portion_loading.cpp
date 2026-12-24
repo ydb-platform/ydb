@@ -1,3 +1,5 @@
+#include "shard_with_portions.h"
+
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/tablet.h>
 #include <ydb/core/protos/table_stats.pb.h>
@@ -11,6 +13,7 @@
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_reader.h>
+#include <ydb/core/tx/columnshard/test_helper/test_combinator.h>
 #include <ydb/core/tx/columnshard/transactions/operators/ev_write/sync.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/data_events/payload_helper.h>
@@ -25,6 +28,7 @@ namespace NKikimr {
 
 using namespace NColumnShard;
 using namespace NTxUT;
+using namespace NTxUT::NPortionTests;
 
 namespace {
 
@@ -56,99 +60,14 @@ TString EscapeMiniKQLString(TStringBuf value) {
     return escaped.Str();
 }
 
-const ui64 TableId = 1;
 const ui64 LockId = 7;
 const TDuration NoAnswerWait = TDuration::Seconds(1);
 
-struct TShardOptions {
-    ui32 TableCount = 1;
-    bool InMemMetadata = false;
-    TString CompactionPreset = "tiling++";
-    TString TilingJson;
-    bool DeferredLoading = true;
-    bool DecimalKey = false;
-};
-
-TestTableDescription MakeTable(const TShardOptions& shardOptions) {
-    TestTableDescription table;
-    if (shardOptions.DecimalKey) {
-        const NArrow::NTest::TTestColumn column("decimal", NScheme::TTypeInfo(NScheme::TDecimalType::Default()));
-        table.Schema.push_back(column);
-        table.Pk.push_back(column);
-    }
-    return table;
-}
-
-// Every table gets three committed portions, one per write: rows 0..99, 200..299, 400..499; batches of one portion each after a reboot,
-// the newest first: after one batch the keys from 499 are loaded, after two from 299, after three everything
-class TShardWithPortions {
+class TShardWithPortions: public TShardWithPortionsBase<TDefaultTestsController> {
     static constexpr ui64 PeerTabletId = TTestTxConfig::TxTablet0 + 1;
 
 public:
-    NKikimr::NYDBTest::TControllers::TGuard<TDefaultTestsController> Controller =
-        NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
-    TTestBasicRuntime Runtime;
-    TActorId Sender;
-    NOlap::TSnapshot Snapshot = NOlap::TSnapshot::Zero();
-    ui64 TxId = 100;
-    const TestTableDescription Table;
-
-    explicit TShardWithPortions(const TShardOptions& shardOptions = {})
-        : Table(MakeTable(shardOptions))
-    {
-        Controller->DisableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
-        TTester::Setup(Runtime);
-        Runtime.GetAppData().ColumnShardConfig.SetDefaultCompactionPreset(shardOptions.CompactionPreset);
-        Runtime.GetAppData().ColumnShardConfig.MutableDeferredPortionLoadingSettings()->SetEnabled(shardOptions.DeferredLoading);
-        Runtime.GetAppData().ColumnShardConfig.MutableDeferredPortionLoadingSettings()->SetPortionsPerBatch(1);
-        Sender = Runtime.AllocateEdgeActor();
-        CreateTestBootstrapper(Runtime, CreateTestTabletInfo(TTestTxConfig::TxTablet0, TTabletTypes::ColumnShard), &CreateColumnShard);
-        TDispatchOptions options;
-        options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot));
-        Runtime.DispatchEvents(options);
-        CreateTables(shardOptions);
-        for (ui32 i = 0; i < shardOptions.TableCount; ++i) {
-            for (ui64 from = 0; from < 600; from += 200) {
-                WriteAndCommit(TableId + i, { from, from + 100 });
-            }
-        }
-    }
-
-    void CreateTables(const TShardOptions& shardOptions) {
-        NKikimrTxColumnShard::TSchemaTxBody tx;
-        auto* init = tx.MutableInitShard();
-        init->SetOwnerPath("/Root/olap");
-        init->SetOwnerPathId(TableId);
-        for (ui32 i = 0; i < shardOptions.TableCount; ++i) {
-            auto* table = init->AddTables();
-            TSchemeShardLocalPathId::FromRawValue(TableId + i).ToProto(*table);
-            TTestSchema::InitSchema(Table.Schema, Table.Pk, {}, table->MutableSchema());
-            if (shardOptions.InMemMetadata) {
-                table->MutableSchema()->MutableOptions()->MutableMetadataManagerConstructor()->SetClassName("in_mem");
-            }
-            if (shardOptions.TilingJson) {
-                auto* planner = table->MutableSchema()->MutableOptions()->MutableCompactionPlannerConstructor();
-                planner->SetClassName("tiling++");
-                planner->MutableTiling()->SetJson(shardOptions.TilingJson);
-            }
-        }
-        Y_UNUSED(SetupSchema(Runtime, Sender, tx.SerializeAsString(), 10));
-    }
-
-    void WriteAndCommit(const ui64 tableId, const std::pair<ui64, ui64> rows,
-        const NEvWrite::EModificationType modificationType = NEvWrite::EModificationType::Upsert) {
-        std::vector<ui64> writeIds;
-        UNIT_ASSERT(
-            WriteData(Runtime, Sender, TxId, tableId, MakeTestBlob(rows, Table.Schema), Table.Schema, true, &writeIds, modificationType));
-        const TPlanStep planStep = ProposeCommit(Runtime, Sender, TxId, writeIds);
-        PlanCommit(Runtime, Sender, planStep, TxId);
-        Snapshot = NOlap::TSnapshot(planStep, Max<ui64>());
-        ++TxId;
-    }
-
-    void Reboot() {
-        RebootTablet(Runtime, TTestTxConfig::TxTablet0, Sender);
-    }
+    using TShardWithPortionsBase::TShardWithPortionsBase;
 
     // Persist the local commit vote before reboot, but keep the portions uncommitted
     // until the peer replies. A simple commit would abort on the restored broken lock.
@@ -227,31 +146,6 @@ public:
         }, TDuration::Seconds(10));
     }
 
-    void AllowBatches(const std::optional<ui32> limit) {
-        Controller->SetPortionBatchesLimit(limit);
-        ForwardToTablet(Runtime, TTestTxConfig::TxTablet0, Sender, new TEvPrivate::TEvPeriodicWakeup(true));
-    }
-
-    void WaitBatchesLoaded(const ui32 count) {
-        Runtime.WaitFor("batches loaded", [&] {
-            return Controller->GetPortionBatchesLoaded() >= count;
-        }, TDuration::Seconds(30));
-    }
-
-    const NOlap::TColumnEngineForLogs& Engine() {
-        return Controller->GetTheOnlyShard()->GetIndexAs<NOlap::TColumnEngineForLogs>();
-    }
-
-    NKikimrTableStats::TTableStats GetTableStats() {
-        return GetTableStats(Engine().GetTables().begin()->first);
-    }
-
-    NKikimrTableStats::TTableStats GetTableStats(const TInternalPathId pathId) {
-        NKikimrTableStats::TTableStats stats;
-        Engine().GetDataStats()->FillTableEssentials(pathId, stats);
-        return stats;
-    }
-
     // what the rows must hold: the stats of the portions in memory
     NKikimrTableStats::TTableStats RecountTableStats() {
         const auto& granule = Engine().GetDataStats()->GetGranuleStats(Engine().GetTables().begin()->first);
@@ -261,21 +155,6 @@ public:
         stats.SetSmallBlobsVolumeBytes(granule.GetSmallBlobs().VolumeBytes);
         stats.SetSmallBlobsCount(granule.GetSmallBlobs().Count);
         return stats;
-    }
-
-    std::unique_ptr<TShardReader> StartScan(const std::pair<ui64, ui64> rows) {
-        auto reader = std::make_unique<TShardReader>(Runtime, TTestTxConfig::TxTablet0, TableId, Snapshot);
-        reader->SetReplyColumnIds(Table.GetColumnIds({ "timestamp" }));
-        reader->AddRange(MakeTestRange(rows, true, true, Table.Pk));
-        reader->StartScanner();
-        return reader;
-    }
-
-    ui64 ReadRows(TShardReader& reader) {
-        reader.Ack();
-        const auto rows = reader.ContinueReadAll();
-        UNIT_ASSERT(reader.IsCorrectlyFinished());
-        return rows ? rows->num_rows() : 0;
     }
 
     void StartWrite(const std::pair<ui64, ui64> rows, const NEvWrite::EModificationType modificationType = NEvWrite::EModificationType::Upsert,
@@ -346,10 +225,6 @@ public:
         UNIT_ASSERT(tx.ParseFromString(TTestSchema::AlterTableTxBody(TableId, true, version, Table.Schema, Table.Pk, {})));
         tx.MutableAlterTable()->MutableSchema()->SetVersion(version);
         Y_UNUSED(SetupSchema(Runtime, Sender, tx.SerializeAsString(), 200 + version));
-    }
-
-    void SendPeriodicWakeup() {
-        ForwardToTablet(Runtime, TTestTxConfig::TxTablet0, Sender, new TEvPrivate::TEvPeriodicWakeup(true));
     }
 };
 
@@ -443,6 +318,65 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
         auto reader = shard.StartScan({ 0, 499 });
         UNIT_ASSERT(reader->WaitScannerAnswer());
         UNIT_ASSERT_VALUES_EQUAL(shard.ReadRows(*reader), 300);
+    }
+
+    Y_UNIT_TEST_DUO(NoTxCommitSurvivesRebootWhilePeerVoteIsPending, DeferredLoading) {
+        TShardWithPortions shard({ .DeferredLoading = DeferredLoading });
+        const auto writeValue = [&](ui32 value, ui64 lockId) {
+            TTestBlobOptions options;
+            options.SameValueColumns.insert("message");
+            options.SameValue = value;
+            UNIT_ASSERT(WriteData(shard.Runtime, shard.Sender, shard.TxId++, TableId, MakeTestBlob({ 1000, 1001 }, shard.Table.Schema, options),
+                shard.Table.Schema, true, nullptr, NEvWrite::EModificationType::Upsert, lockId));
+        };
+        writeValue(1, LockId);
+        const auto txId = shard.TxId++;
+        const auto step = shard.StartDistributedCommit(txId, LockId);
+        writeValue(2, /*lockId=*/0);
+
+        shard.Reboot();
+        shard.FinishDistributedCommit(txId, step);
+        const auto readValue = [&](ui64 id) {
+            TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, TableId, { step, id });
+            reader.SetReplyColumnIds(shard.Table.GetColumnIds({ "timestamp", "message" }));
+            reader.AddRange(MakeTestRange({ 1000, 1000 }, true, true, shard.Table.Pk));
+            const auto rows = reader.ReadAll();
+            UNIT_ASSERT(reader.IsCorrectlyFinished());
+            UNIT_ASSERT(rows);
+            UNIT_ASSERT_VALUES_EQUAL(rows->num_rows(), 1);
+            return std::static_pointer_cast<arrow::StringArray>(rows->GetColumnByName("message"))->GetString(0);
+        };
+        UNIT_ASSERT_VALUES_EQUAL(readValue(txId), "1");
+        UNIT_ASSERT_VALUES_EQUAL(readValue(txId + 1), "2");
+    }
+
+    Y_UNIT_TEST(CompactionFollowsNoTxCommit) {
+        TShardWithPortions shard({ .TilingJson = R"({"accumulator_portion_size_limit":1,"last_level_candidate_portions_overload":10})" });
+        shard.Runtime.GetAppData().FeatureFlags.SetEnableCompactionOverloadDetection(false);
+        for (ui32 i = 0; i < 12; ++i) {
+            shard.WriteAndCommit(TableId, { 600, 610 });
+        }
+        shard.StartWrite({ 600, 610 });
+        UNIT_ASSERT_VALUES_EQUAL(shard.WaitWriteStatus(), (ui32)NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        const auto txId = shard.TxId++;
+        const auto step = shard.StartDistributedCommit(txId);
+        shard.StartWrite({ 600, 610 }, NEvWrite::EModificationType::Upsert, /*lockId=*/0);
+        UNIT_ASSERT_VALUES_EQUAL(shard.WaitWriteStatus(), (ui32)NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        const auto& portions = shard.Engine().GetTables().begin()->second->GetPortions();
+        const auto it = std::find_if(portions.begin(), portions.end(), [&](const auto& entry) {
+            return entry.second->RecordSnapshotMax() == NOlap::TSnapshot(step, txId + 1);
+        });
+        UNIT_ASSERT(it != portions.end());
+        const auto written = it->second;
+
+        shard.Controller->EnableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
+        shard.SendPeriodicWakeup();
+        shard.Runtime.WaitFor("NoTx portion compacted", [&] {
+            return written->HasRemoveSnapshot();
+        }, TDuration::Seconds(60));
+        UNIT_ASSERT(written->GetRemoveSnapshotVerified() > written->RecordSnapshotMax());
+        UNIT_ASSERT(!written->IsAborted());
+        shard.FinishDistributedCommit(txId, step);
     }
 
     // a prepared transaction's portion is loaded in TTxInit and met again in a batch

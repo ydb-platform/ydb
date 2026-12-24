@@ -53,7 +53,7 @@ public:
                 if (!Committed->Chunks.empty()) {
                     DropAllChunks();
                 } else {
-                    Send(Ctx.LogCtx->LogCutterId, new TEvVDiskCutLog(TEvVDiskCutLog::ChunkKeeper, Max<ui64>()));
+                    Send(Ctx.LogCtx->LogCutterId, NActors::NewEvent<TEvVDiskCutLog>(TEvVDiskCutLog::ChunkKeeper, Max<ui64>()));
                 }
             }
             Become(&TThis::StateError);
@@ -135,7 +135,7 @@ private:
                 YDB_LOG_ERROR(VDISKP(Ctx.LogCtx->VCtx, "Bad allocation request"),
                     {"marker", "BSCK04"},
                     {"errorReason", errorReason});
-                Send(ev->Sender, new TEvChunkKeeperAllocateResult(std::nullopt, NKikimrProto::ERROR, errorReason));
+                Send(ev->Sender, NActors::NewEvent<TEvChunkKeeperAllocateResult>(std::nullopt, NKikimrProto::ERROR, errorReason));
                 return;
             }
         }
@@ -159,7 +159,7 @@ private:
                 YDB_LOG_ERROR(VDISKP(Ctx.LogCtx->VCtx, "Bad deallocation request"),
                     {"marker", "BSCK04"},
                     {"errorReason", errorReason});
-                Send(ev->Sender, new TEvChunkKeeperFreeResult(chunkIdx, NKikimrProto::ERROR, errorReason));
+                Send(ev->Sender, NActors::NewEvent<TEvChunkKeeperFreeResult>(chunkIdx, NKikimrProto::ERROR, errorReason));
                 return;
             }
             auto it = Committed->Chunks.find(ev->Get()->ChunkIdx);
@@ -168,7 +168,7 @@ private:
                 YDB_LOG_ERROR(VDISKP(Ctx.LogCtx->VCtx, "Bad deallocation request"),
                     {"marker", "BSCK04"},
                     {"errorReason", errorReason});
-                Send(ev->Sender, new TEvChunkKeeperFreeResult(chunkIdx, NKikimrProto::ERROR, errorReason));
+                Send(ev->Sender, NActors::NewEvent<TEvChunkKeeperFreeResult>(chunkIdx, NKikimrProto::ERROR, errorReason));
                 return;
             }
             if (it->second.Subsystem != subsystem) {
@@ -178,7 +178,7 @@ private:
                 YDB_LOG_ERROR(VDISKP(Ctx.LogCtx->VCtx, "Bad deallocation request"),
                     {"marker", "BSCK05"},
                     {"errorReason", errorReason});
-                Send(ev->Sender, new TEvChunkKeeperFreeResult(chunkIdx, NKikimrProto::ERROR, errorReason));
+                Send(ev->Sender, NActors::NewEvent<TEvChunkKeeperFreeResult>(chunkIdx, NKikimrProto::ERROR, errorReason));
                 return;
             }
 
@@ -196,7 +196,7 @@ private:
         auto it = Committed->ChunksBySubsystem.find(subsystem);
         ui32 discoveredChunks = 0;
         if (it == Committed->ChunksBySubsystem.end()) {
-            Send(ev->Sender, new TEvChunkKeeperDiscoverResult({}, NKikimrProto::OK));
+            Send(ev->Sender, NActors::NewEvent<TEvChunkKeeperDiscoverResult>(std::vector<TEvChunkKeeperDiscoverResult::TChunkInfo>{}, NKikimrProto::OK));
         } else {
             discoveredChunks = it->second.size();
             std::vector<TEvChunkKeeperDiscoverResult::TChunkInfo> res;
@@ -209,7 +209,7 @@ private:
                     .ShredRequested = it->second.ShredRequested,
                 };
             });
-            Send(ev->Sender, new TEvChunkKeeperDiscoverResult(std::move(res), NKikimrProto::OK));
+            Send(ev->Sender, NActors::NewEvent<TEvChunkKeeperDiscoverResult>(std::move(res), NKikimrProto::OK));
         }
         YDB_LOG_DEBUG(VDISKP(Ctx.LogCtx->VCtx, "Handle TEvChunkKeeperDiscover"),
             {"marker", "BSCK06"},
@@ -218,7 +218,7 @@ private:
     }
 
     void Handle(const TEvChunkKeeperSpaceStat::TPtr& ev) {
-        auto result = std::make_unique<TEvChunkKeeperSpaceStatResult>();
+        auto result = NActors::MakeEventUnique<TEvChunkKeeperSpaceStatResult>();
         std::map<ui32, TEvChunkKeeperSpaceStatResult::TSubsystemStat> bySubsystem;
 
         for (const auto& [subsystem, chunks] : Committed->ChunksBySubsystem) {
@@ -236,7 +236,7 @@ private:
     }
 
     void HandleTerminating(const TEvChunkKeeperSpaceStat::TPtr& ev) {
-        Send(ev->Sender, new TEvChunkKeeperSpaceStatResult(NKikimrProto::ERROR,
+        Send(ev->Sender, NActors::NewEvent<TEvChunkKeeperSpaceStatResult>(NKikimrProto::ERROR,
             "ChunkKeeper is terminating"), 0, ev->Cookie);
     }
 
@@ -297,10 +297,9 @@ private:
             {"subsystem", request.Subsystem});
         Become(&TThis::StateProcessing);
         // VDisk metadata every write depends on, SYSTEM ones included: it may spend the system reserve.
-        auto msg = std::make_unique<NPDisk::TEvChunkReserve>(Ctx.LogCtx->PDiskCtx->Dsk->Owner,
+        Send(Ctx.LogCtx->PDiskCtx->PDiskId, NActors::NewEvent<NPDisk::TEvChunkReserve>(Ctx.LogCtx->PDiskCtx->Dsk->Owner,
                 Ctx.LogCtx->PDiskCtx->Dsk->OwnerRound, 1, false, NKikimrBlobStorage::TPDiskSpaceColor::BLACK,
-                NPDisk::EAllocationPurpose::System);
-        Send(Ctx.LogCtx->PDiskCtx->PDiskId, msg.release());
+                NPDisk::EAllocationPurpose::System));
     }
 
     void Handle(const NPDisk::TEvChunkReserveResult::TPtr& ev) {
@@ -342,7 +341,7 @@ private:
             YDB_LOG_WARN(VDISKP(Ctx.LogCtx->VCtx, "Unsuccessful ChunkReserve request"),
                 {"marker", "BSCK21"},
                 {"errorReason", ev->Get()->ErrorReason});
-            Send(request->Sender, new TEvChunkKeeperAllocateResult({}, NKikimrProto::ERROR, ev->Get()->ErrorReason));
+            Send(request->Sender, NActors::NewEvent<TEvChunkKeeperAllocateResult>(std::nullopt, NKikimrProto::ERROR, ev->Get()->ErrorReason));
             ActiveRequest.reset();
             ProcessRequestQueue();
             return;
@@ -384,14 +383,14 @@ private:
 
             CurEntryPointLsn = ev->Get()->Results[0].Lsn;
             SendCutLog();
-            Send(sender, new TEvChunkKeeperAllocateResult(chunkIdx, NKikimrProto::OK));
+            Send(sender, NActors::NewEvent<TEvChunkKeeperAllocateResult>(chunkIdx, NKikimrProto::OK));
             break;
         }
         default:
             YDB_LOG_WARN(VDISKP(Ctx.LogCtx->VCtx, "Unsuccessful Log request"),
                 {"marker", "BSCK22"},
                 {"errorReason", ev->Get()->ErrorReason});
-            Send(sender, new TEvChunkKeeperAllocateResult(chunkIdx, NKikimrProto::ERROR, ev->Get()->ErrorReason));
+            Send(sender, NActors::NewEvent<TEvChunkKeeperAllocateResult>(chunkIdx, NKikimrProto::ERROR, ev->Get()->ErrorReason));
             break;
         }
         ProcessRequestQueue();
@@ -409,7 +408,7 @@ private:
             YDB_LOG_ERROR(VDISKP(Ctx.LogCtx->VCtx, "Race occurred"),
                 {"marker", "BSCK12"},
                 {"errorReason", errorReason});
-            Send(request.Sender, new TEvChunkKeeperFreeResult(request.ChunkIdx, NKikimrProto::ERROR, errorReason));
+            Send(request.Sender, NActors::NewEvent<TEvChunkKeeperFreeResult>(request.ChunkIdx, NKikimrProto::ERROR, errorReason));
             ActiveRequest.reset();
             ProcessRequestQueue();
         } else {
@@ -462,15 +461,15 @@ private:
 
             CurEntryPointLsn = ev->Get()->Results[0].Lsn;
             SendCutLog();
-            Send(sender, new TEvChunkKeeperFreeResult(chunkIdx, NKikimrProto::OK));
-            Send(Ctx.SkeletonId, new TEvNotifyChunksDeleted(LastAllocatedLsn, {chunkIdx}));
+            Send(sender, NActors::NewEvent<TEvChunkKeeperFreeResult>(chunkIdx, NKikimrProto::OK));
+            Send(Ctx.SkeletonId, NActors::NewEvent<TEvNotifyChunksDeleted>(LastAllocatedLsn, std::vector<TChunkIdx>{chunkIdx}));
             break;
         }
         default:
             YDB_LOG_WARN(VDISKP(Ctx.LogCtx->VCtx, "Unsuccessful Log request"),
                 {"marker", "BSCK23"},
                 {"errorReason", ev->Get()->ErrorReason});
-            Send(sender, new TEvChunkKeeperFreeResult(chunkIdx, NKikimrProto::ERROR, ev->Get()->ErrorReason));
+            Send(sender, NActors::NewEvent<TEvChunkKeeperFreeResult>(chunkIdx, NKikimrProto::ERROR, ev->Get()->ErrorReason));
             break;
         }
         ProcessRequestQueue();
@@ -511,7 +510,7 @@ private:
         TLsnSeg seg = Ctx.LogCtx->LsnMngr->AllocLsnForLocalUse();
         LastAllocatedLsn = seg.Last;
 
-        auto commitMsg = std::make_unique<NPDisk::TEvLog>(Ctx.LogCtx->PDiskCtx->Dsk->Owner,
+        auto commitMsg = NActors::MakeEventUnique<NPDisk::TEvLog>(Ctx.LogCtx->PDiskCtx->Dsk->Owner,
                 Ctx.LogCtx->PDiskCtx->Dsk->OwnerRound, TLogSignature::SignatureChunkKeeper,
                 std::move(commitRecord), SerializeEntryPoint(), seg, nullptr, TWriteSource::ChunkKeeperCommit,
                 NPDisk::TEvLog::TCallback());
@@ -526,7 +525,7 @@ private:
         YDB_LOG_DEBUG(VDISKP(Ctx.LogCtx->VCtx, "Sending TEvVDiskCutLog"),
             {"marker", "BSCK19"},
             {"curEntryPointLsn", CurEntryPointLsn});
-        Send(Ctx.LogCtx->LogCutterId, new TEvVDiskCutLog(TEvVDiskCutLog::ChunkKeeper, CurEntryPointLsn));
+        Send(Ctx.LogCtx->LogCutterId, NActors::NewEvent<TEvVDiskCutLog>(TEvVDiskCutLog::ChunkKeeper, CurEntryPointLsn));
     }
 
     TRcBuf SerializeEntryPoint() {
@@ -575,7 +574,7 @@ private:
     }
 
     void Handle(const TEvListChunks::TPtr& ev) {
-        std::unique_ptr<TEvListChunksResult> res = std::make_unique<TEvListChunksResult>();
+        std::unique_ptr<TEvListChunksResult> res = NActors::MakeEventUnique<TEvListChunksResult>();
 
         auto processList = [&](auto& list) {
             for (auto& [chunkIdx, chunk] : list) {
@@ -609,7 +608,7 @@ private:
         YDB_LOG_NOTICE(VDISKP(Ctx.LogCtx->VCtx, "Handle TEvChunkKeeperAllocate in ErrorState"),
             {"marker", "BSCK02"},
             {"subsystem", subsystem});
-        Send(ev->Sender, new TEvChunkKeeperAllocateResult(std::nullopt, NKikimrProto::ERROR, "ChunkKeeper is disabled"));
+        Send(ev->Sender, NActors::NewEvent<TEvChunkKeeperAllocateResult>(std::nullopt, NKikimrProto::ERROR, "ChunkKeeper is disabled"));
     }
 
     void HandleError(const TEvChunkKeeperFree::TPtr& ev) {
@@ -619,7 +618,7 @@ private:
             {"marker", "BSCK02"},
             {"chunkIdx", chunkIdx},
             {"subsystem", subsystem});
-        Send(ev->Sender, new TEvChunkKeeperFreeResult(chunkIdx, NKikimrProto::ERROR, "ChunkKeeper is disabled"));
+        Send(ev->Sender, NActors::NewEvent<TEvChunkKeeperFreeResult>(chunkIdx, NKikimrProto::ERROR, "ChunkKeeper is disabled"));
     }
 
     void HandleError(const TEvChunkKeeperDiscover::TPtr& ev) {
@@ -627,11 +626,11 @@ private:
         YDB_LOG_NOTICE(VDISKP(Ctx.LogCtx->VCtx, "Handle TEvChunkKeeperDiscover in ErrorState"),
             {"marker", "BSCK02"},
             {"subsystem", subsystem});
-        Send(ev->Sender, new TEvChunkKeeperDiscoverResult({}, NKikimrProto::ERROR, "ChunkKeeper is disabled"));
+        Send(ev->Sender, NActors::NewEvent<TEvChunkKeeperDiscoverResult>(std::vector<TEvChunkKeeperDiscoverResult::TChunkInfo>{}, NKikimrProto::ERROR, "ChunkKeeper is disabled"));
     }
 
     void HandleError(const TEvChunkKeeperSpaceStat::TPtr& ev) {
-        Send(ev->Sender, new TEvChunkKeeperSpaceStatResult(NKikimrProto::ERROR,
+        Send(ev->Sender, NActors::NewEvent<TEvChunkKeeperSpaceStatResult>(NKikimrProto::ERROR,
             "ChunkKeeper is disabled"), 0, ev->Cookie);
     }
 
@@ -640,7 +639,7 @@ private:
             {"marker", "BSCK02"},
             {"ev", ev->Get()->ToString()});
         CHECK_PDISK_RESPONSE(Ctx.LogCtx->VCtx, ev, TActivationContext::AsActorContext());
-        Send(Ctx.LogCtx->LogCutterId, new TEvVDiskCutLog(TEvVDiskCutLog::ChunkKeeper, Max<ui64>()));
+        Send(Ctx.LogCtx->LogCutterId, NActors::NewEvent<TEvVDiskCutLog>(TEvVDiskCutLog::ChunkKeeper, Max<ui64>()));
         DeletionsInFlight.clear();
         Committed.reset();  // ensure it won't be used
     }
@@ -649,7 +648,7 @@ private:
     void HandleError(const TEvListChunks::TPtr& ev) {
         // If ChunkKeeper is disabled, all chunks are deallocated on start when VDisk is not ReadOnly
         // If VDisk is ReadOnly, shredding doesn't work at all
-        Send(ev->Sender, new TEvListChunksResult);
+        Send(ev->Sender, NActors::NewEvent<TEvListChunksResult>());
     }
 
 private:

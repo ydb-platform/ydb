@@ -1,0 +1,8 @@
+$padding = EvaluateExpr(Unwrap(ListConcat(ListReplicate('a', 128u))));
+
+SELECT
+    IF(index % 2 == 0, Just(CAST(index AS String) || $padding), Nothing(String?)) AS left_value,
+    CAST(index + 1L AS String) || $padding AS right_value
+FROM
+    Input
+;

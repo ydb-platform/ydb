@@ -6,6 +6,7 @@
 #include <ydb/core/tablet_flat/flat_fwd_sieve.h>
 #include <ydb/core/tablet_flat/flat_part_index_iter_iface.h>
 #include <ydb/core/tablet_flat/flat_part_iter.h>
+#include <ydb/core/tablet_flat/flat_sausage_record.h>
 #include <ydb/core/tablet_flat/flat_writer_blocks.h>
 #include <ydb/core/tablet_flat/shared_cache_pages.h>
 #include <ydb/core/tablet_flat/test/libs/table/test_writer.h>
@@ -281,7 +282,6 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
     }
 
     Y_UNIT_TEST(LoaderEnvironmentKeepsRestartOwnersAcrossMetadataIO) {
-        TReadFixture f;
         THolder<TPrivatePageCache> cache;
         TPrivatePageCacheBackend backend(cache);
         IExecutorPageCache& pageCache = backend;
@@ -290,29 +290,51 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
         UNIT_ASSERT_VALUES_EQUAL(empty->GetCollectionCount(), 0);
         UNIT_ASSERT(!cache);
 
-        auto regular = f.Load(f.Locations[0]);
-        const ui32 slot = f.Part->DataSlot({});
-        const auto& collection = f.Part->PageCollections[slot];
+        const TStringBuf bytes = "0123456789";
+        auto body = TSharedData::Copy(bytes.data(), bytes.size());
+        NPageCollection::TRecord record(3);
+        record.Push(TLogoBlobID(1, 1, 1, 1, bytes.size(), 0));
+        record.Push(ui32(NTable::NPage::EPage::DataPage), body.Slice());
+        auto raw = record.Finish();
+        const NPageCollection::TPageCollectionId id{
+            { 1, TLogoBlobID(1, 1, 2, 1, raw.size(), 0), raw.size() },
+            3,
+        };
+        auto descriptor = MakeIntrusiveConst<NPageCollection::TPageCollection>(id, std::move(raw));
+        auto collection = MakeIntrusive<TPrivatePageCache::TPageCollection>(descriptor);
+        const auto location = descriptor->GetLocation(0);
+        UNIT_ASSERT(collection->AddPage(
+            location.Offset, location.Size, TSharedPageRef::MakePrivate(std::move(body))));
         cache = MakeHolder<TPrivatePageCache>();
         cache->AddPageCollection(collection);
         pageCache.CaptureForRestart(captured.PageCollections);
-        TVector<NPageCollection::TPageCollectionId> ids(2);
-        ids[0].LargeGlobId.Lead = collection->Id;
-        ids[1].LargeGlobId.Lead = TLogoBlobID(collection->Id.TabletID() + 1, 0, 0, 0, 0, 0);
+        const auto& metaId = id.LargeGlobId;
+        const TLogoBlobID otherLabel(2, 1, 2, 1, metaId.Bytes, 0);
+        const TVector<NPageCollection::TPageCollectionId> ids{
+            id,
+            { { metaId.Group + 1, metaId.Lead, metaId.Bytes }, id.DataGroup },
+            { { metaId.Group, metaId.Lead, metaId.Bytes + 1 }, id.DataGroup },
+            { { metaId.Group, otherLabel, metaId.Bytes }, id.DataGroup },
+            { metaId, id.DataGroup + 1 },
+        };
         auto environment = pageCache.MakeLoaderEnvironment(ids, captured.PageCollections.Get());
-        UNIT_ASSERT_VALUES_EQUAL(environment->GetCollectionCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(environment->GetCollectionCount(), ids.size());
         UNIT_ASSERT(environment->HasCollection(0));
         UNIT_ASSERT(!environment->HasCollection(1));
-        UNIT_ASSERT(environment->GetCollection(0).Get() == collection->PageCollection.Get());
+        UNIT_ASSERT(!environment->HasCollection(2));
+        UNIT_ASSERT(!environment->HasCollection(3));
+        UNIT_ASSERT(!environment->HasCollection(4));
+        UNIT_ASSERT(environment->GetCollection(0).Get() == descriptor.Get());
 
         captured.PageCollections.Reset();
+        cache->DropPageCollection(collection.Get());
         cache.Reset();
-        f.Cache.DropPageCollection(collection.Get());
-        regular.Drop();
+        collection.Reset();
+        descriptor.Reset();
         environment->Initialize(NTable::TPartSlots(1));
-        const auto* page = environment->TryGetSlotPage(0, f.Locations[0]);
+        const auto* page = environment->TryGetSlotPage(0, location);
         UNIT_ASSERT(page);
-        UNIT_ASSERT_VALUES_EQUAL(page->size(), f.Locations[0].Size);
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(page->data(), page->size()), bytes);
     }
 
     Y_UNIT_TEST(BackendMergesBootOwnersWithoutConsumingThem) {

@@ -387,7 +387,7 @@ void Deserialize(NStatisticPath::TStatisticPath& value, INodePtr node)
 
     // Try to parse slashed paths.
     if (!path.empty() && path.starts_with('/')) {
-        value = NStatisticPath::SlashedStatisticPath(path).ValueOrThrow();
+        value = NStatisticPath::ParseSlashedStatisticPath(path);
     } else {
         value = NStatisticPath::ParseStatisticPath(path).ValueOrThrow();
     }

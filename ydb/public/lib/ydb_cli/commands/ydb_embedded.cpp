@@ -14,6 +14,7 @@ TClientCommand::TConfig TEmbeddedYdbClientCommand::MakeConfig(const TConfig& par
     // Interactive sessions replay the original argv, not the combined name used for help.
     config.InitialArgC = parent.InitialArgC;
     config.InitialArgV = parent.InitialArgV;
+    config.IsEmbeddedClient = true;
     return config;
 }
 

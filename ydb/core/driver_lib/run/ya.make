@@ -61,6 +61,7 @@ PEERDIR(
     ydb/core/driver_lib/federated_query
     ydb/core/driver_lib/federated_query/grpc
     ydb/core/driver_lib/federated_query/init
+    ydb/core/driver_lib/http_proxy/init
     ydb/core/driver_lib/kqp/init
     ydb/core/driver_lib/service_initializer
     ydb/core/driver_lib/version
@@ -73,7 +74,6 @@ PEERDIR(
     ydb/core/grpc_services
     ydb/core/grpc_services/base
     ydb/core/health_check
-    ydb/core/http_proxy
     ydb/core/jaeger_tracing
     ydb/core/kafka_proxy
     ydb/core/kesus/proxy

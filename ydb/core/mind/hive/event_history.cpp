@@ -111,6 +111,7 @@ TStringBuf EHiveEventTypeName(EHiveEventType value) {
     case EHiveEventType::Unlocked: return "Unlocked";
     case EHiveEventType::StopRequested: return "StopRequested";
     case EHiveEventType::Resumed: return "Resumed";
+    case EHiveEventType::MoveRequested: return "MoveRequested";
     case EHiveEventType::MAX: break;
     }
     return "Unknown";

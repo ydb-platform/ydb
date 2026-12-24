@@ -973,13 +973,8 @@ namespace {
             ::memcpy(ptr, &header, sizeof(header));
             ::memcpy(ptr + sizeof(header), data.data(), data.size());
 
-            auto cb = [actorId = SelfActorId, sendBuf = *sendBuf](NActors::TActorSystem* as, TEvRdmaIoDone* ev) mutable {
-                as->Send(actorId, ev);
-                Y_UNUSED(sendBuf);
-            };
-
             auto builder = CreateIbVerbsBuilder(1);
-            if (!builder->AddSendVerb(*sendBuf, std::move(cb))) {
+            if (!builder->AddSendVerb(*sendBuf, MakeSendCallback(SelfActorId, Qp, *sendBuf))) {
                 error = TString("unable to build send WR");
                 return ReportRdmaSendError(error);
             }

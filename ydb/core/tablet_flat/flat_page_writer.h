@@ -338,7 +338,7 @@ namespace NPage {
             return DataPageBuilder.BytesUsed();
         }
 
-        TSizeInfo CalcSize(TCellsRef key, const TRowState& row, bool finalRow, TRowVersion minVersion, TRowVersion maxVersion, ui64 txId, ELockMode lockMode = ELockMode::None, ui64 lockTxId = 0, ui32 savepointSeqNum = 0) const
+        TSizeInfo CalcSize(TCellsRef key, const TRowState& row, const ISaver& saver, bool finalRow, TRowVersion minVersion, TRowVersion maxVersion, ui64 txId, ELockMode lockMode = ELockMode::None, ui64 lockTxId = 0, ui32 savepointSeqNum = 0) const
         {
             Y_ENSURE(key.size() == GroupInfo.KeyTypes.size());
 
@@ -371,9 +371,13 @@ namespace NPage {
                 } else if (row.GetCellOp(pin.To) != ELargeObj::Inline) {
                     /* External blob occupies only fixed technical field */
                     ++ret.ReusedLargeRefs;
-                } else if (!isDelta && IsLargeSize(row.Get(pin.To).Size())) {
-                    ret.LargeSize += row.Get(pin.To).Size();
-                    ++ret.NewLargeRefs;
+                } else if (!isDelta && IsLargeValue(row, pin.To)) {
+                    if (const auto* source = row.GetBlobSource(pin.To); source && saver.HasRelocatedBlob(pin.To, source->Id)) {
+                        ++ret.ReusedLargeRefs;
+                    } else {
+                        ret.LargeSize += row.Get(pin.To).Size();
+                        ++ret.NewLargeRefs;
+                    }
                 } else if (!isDelta && IsSmallSize(row.Get(pin.To).Size())) {
                     ret.SmallSize += row.Get(pin.To).Size();
                     ++ret.NewSmallRefs;
@@ -518,7 +522,7 @@ namespace NPage {
                         Y_ENSURE(cellOp == ELargeObj::Inline, "Got fixed non-inlined");
 
                         DataPageBuilder.AddValue(info, cell, rec)->Flg = *cellOp;
-                    } else if (auto lob = SaveBlob(cellOp, pin.To, cell, saver, isDelta)) {
+                    } else if (auto lob = SaveBlob(row, pin.To, cell, saver, isDelta)) {
                         auto *item = rec.GetItem(info);
 
                         WriteUnaligned<ui64>(rec.template GetFixed<void>(item), lob.Ref);
@@ -533,24 +537,33 @@ namespace NPage {
             LastRecord = isDelta ? nullptr : &rec;
         }
 
-        TLargeObj SaveBlob(TCellOp cellOp, ui32 pin, const TCell &cell, ISaver &saver, bool isDelta)
+        TLargeObj SaveBlob(const TRowState& row, ui32 pin, const TCell &cell, ISaver &saver, bool isDelta)
         {
+            auto cellOp = row.GetCellOp(pin);
             if (cellOp == ELargeObj::GlobId) {
                 return saver.Save(BlobRowId, pin, cell.AsValue<NPageCollection::TGlobId>());
             } else if (cellOp != ELargeObj::Inline) {
                 Y_TABLET_ERROR("Got an unexpected ELargeObj ref type " << int(ELargeObj(cellOp)));
-            } else if (!isDelta && (IsLargeSize(cell.Size()) || IsSmallSize(cell.Size()))) {
+            } else if (!isDelta) {
                 // FIXME: we cannot handle blob references during scans, so we
                 //        avoid creating large objects when they are in deltas
-                return saver.Save(BlobRowId, pin, { cell.Data(), cell.Size() });
+                if (IsLargeValue(row, pin)) {
+                    const auto* source = row.GetBlobSource(pin);
+                    return saver.SaveLarge(BlobRowId, pin, { cell.Data(), cell.Size() }, source ? &source->Id : nullptr);
+                }
+                if (IsSmallSize(cell.Size())) {
+                    return saver.SaveSmall(BlobRowId, pin, { cell.Data(), cell.Size() });
+                }
             }
 
             return { };
         }
 
     private:
-        bool IsLargeSize(TPgSize size) const noexcept {
-            return size >= LargeEdge && size <= MaxLargeBlob;
+        bool IsLargeValue(const TRowState& row, TPos pos) const noexcept {
+            const auto size = row.Get(pos).Size();
+            const auto* source = row.GetBlobSource(pos);
+            return size <= MaxLargeBlob && (size >= LargeEdge || (source && source->Relocation == EBlobRelocation::KeepExternal));
         }
 
         bool IsSmallSize(TPgSize size) const noexcept {

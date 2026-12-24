@@ -114,11 +114,10 @@ additional **direct** writes, first to eligible handoffs and then, when
 needed, to desired hosts. Requested/completed/failed masks prevent counting
 one destination twice. The request timeout bounds the client operation.
 
-Late responses still matter after the client reply. A success while the
-record is still in the dirty map confirms the host, and the erase is sent
-then. A failure leaves the host unconfirmed, and the restore barrier finishes
-the record. A success for a record that already left the dirty map goes to
-the belated erase queue. `MaybeReplyOrNotifyBelated`,
+Late responses still matter after the client reply, even when the quorum was
+never reached. A success while the record is still in the dirty map confirms
+the host, and the erase is sent then. A failure leaves the host unconfirmed,
+and the restore barrier finishes the record. `MaybeReplyOrNotifyBelated`,
 `TVChunk::OnBelatedWriteBlocksResponse`, and `TBlocksDirtyMap::OnBelatedWrite`
 implement that path. Changes to timeout handling must preserve it.
 
@@ -139,7 +138,7 @@ from [TInflightInfo::ReadMask](../dirty_map/inflight_info.cpp):
 | `PBufferPendingWrite` | Does not introduce a PB source; the unacknowledged write is invisible |
 | `PBufferIncompleteWrite` | Wait for its quorum-ready future and recompute hints |
 | `PBufferWritten`, `PBufferFlushing` | A PB that confirmed the record, using its original key |
-| `PBufferFlushed`, `PBufferErased` | DDisk |
+| `PBufferFlushed`, `PBufferDiscarded`, `PBufferErased` | DDisk |
 | No visible PB overlap | DDisk |
 
 Pending writes preserve the pre-write view: an older visible PB record can

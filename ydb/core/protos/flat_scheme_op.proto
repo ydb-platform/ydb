@@ -6,6 +6,7 @@ import "ydb/core/protos/compaction.proto";
 import "ydb/core/protos/filestore_config.proto";
 import "ydb/core/protos/follower_group.proto";
 import "ydb/core/protos/fs_settings.proto";
+import "ydb/core/protos/generated_column.proto";
 import "ydb/core/protos/index_builder.proto";
 import "ydb/core/protos/pqconfig.proto";
 import "ydb/core/protos/replication.proto";
@@ -100,14 +101,6 @@ enum EMvccState {
 message TColumnCompression {
     optional string Algorithm = 1;
     optional int64 Level = 2;
-}
-
-message TDefaultExpressionColumnDescription {
-    optional string ExprText = 1;
-    repeated string DependencyColumnNames = 2;
-    optional bool Stored = 3 [default = false];
-    optional bool Writable = 4 [default = false];
-    optional uint32 ExprTextVersion = 5 [default = 1];
 }
 
 message TColumnDescription {
@@ -813,11 +806,43 @@ message TCompactionPlannerConstructorContainer {
         optional string Json = 1;
     }
 
+    // The settings of the tiling-s planner, NSnapshotTiling::TSnapshotTilingSettings; an absent field means the default.
+    // Every field is 64 bits wide: the JSON converter does not check the range of a narrower one, the planner does.
+    message TSnapshotTilingOptimizer {
+        optional uint64 AccumulatorPortionSizeLimit = 1;
+        optional uint64 WidthThreshold = 2;
+        optional uint64 TreeLevelsCount = 3;
+        optional uint64 TriggerHeight = 4;
+        optional uint64 OverloadHeight = 5;
+        optional uint64 AccumulatorTriggerPortions = 6;
+        optional uint64 AccumulatorOverloadPortions = 7;
+        optional uint64 AccumulatorTaskBytes = 8;
+        optional uint64 LevelTaskBytes = 9;
+        optional uint64 SnapshotTaskBytes = 10;
+        optional uint64 AccumulatorTaskPortions = 11;
+        optional uint64 LevelTaskPortions = 12;
+        optional uint64 SnapshotTaskPortions = 13;
+        // Shorthands of a request: one value for the three budgets of its kind above. The stored settings do not have them.
+        optional uint64 TaskBytes = 14;
+        optional uint64 TaskPortions = 15;
+        optional uint64 IdealSweepBudgets = 16;
+        optional uint64 PortionExpectedSize = 17;
+        optional uint64 MinTaskPortionsFactor = 18;
+        optional uint64 SettleTimeSeconds = 19;
+        // Zero: the delay is not set.
+        optional uint64 DelayTriggerSeconds = 20;
+        optional uint64 DelayOverloadSeconds = 21;
+        optional uint64 StallRetrySeconds = 22;
+        optional uint64 CompactionThreads = 23;
+        optional uint64 MaxPriorityGap = 24;
+    }
+
     oneof Implementation {
         TLOptimizer LBuckets = 20;
         TSOptimizer SBuckets = 21;
         TLCOptimizer LCBuckets = 22;
         TTilingOptimizer Tiling = 23;
+        TSnapshotTilingOptimizer SnapshotTiling = 24;
     }
 }
 
@@ -1312,6 +1337,9 @@ message TCreateCdcStream {
     // Topic autopartitioning settings
     optional bool TopicAutoPartitioning = 5 [default = false]; // we always can split and merge of topic partitions
     optional uint32 MaxPartitionCount = 6;
+
+    // Exclusive upper bounds of static topic partitions, serialized as TSerializedCellVec.
+    repeated bytes TopicPartitionBoundaries = 7;
 }
 
 message TAlterCdcStream {
@@ -1657,6 +1685,16 @@ message TTaskCleaner {
     optional string TieringId = 3;
 }
 
+// Export prefixes of separate index impl-table items inside the table prefix
+message TIndexExportPrefixes {
+    message TIndex {
+        optional string ImplTablePrefix = 1; // relative path: <index name>/<impl table name>
+        optional string ExportPrefix = 2;
+    }
+
+    repeated TIndex Indexes = 1;
+}
+
 message TBackupTask {
     optional string TableName = 1;
     optional uint64 TableId = 2;
@@ -1718,6 +1756,10 @@ message TBackupTask {
 
     optional TEncryptionSettings EncryptionSettings = 19;
     optional bool ComputeTableChecksum = 25;
+
+    // Index impl tables to list in the table metadata. Set by SchemeShard for encrypted
+    // exports with index data. If not set, DataShard computes the list itself.
+    optional TIndexExportPrefixes IndexExportPrefixes = 26;
 }
 
 message TRestoreTask {
@@ -2766,6 +2808,13 @@ message TChangefeedUnderlyingTopics {
     repeated TPathDescription ChangefeedUnderlyingTopics = 1;
 }
 
+message TExportIndexIVs {
+    // Relative index impl-table path -> IV of its separate backup item.
+    map<string, bytes> IVs = 1;
+    // Physical directories from the authenticated schema mapping, persisted on import.
+    map<string, string> ExportPrefixes = 2;
+}
+
 message TExportMetadata {
     message TSchemaMappingItem {
         optional string SourcePath = 1;
@@ -2773,6 +2822,9 @@ message TExportMetadata {
 
         // encryption details
         optional bytes IV = 3;
+        optional TExportIndexIVs IndexIVs = 4;
+        // Fixed once per export, the same list is sent to DataShard
+        optional TIndexExportPrefixes IndexExportPrefixes = 5;
     }
 
     repeated TSchemaMappingItem SchemaMapping = 1;
@@ -2814,9 +2866,15 @@ message TIncrementalRestoreLockTargets {
 }
 
 message TSecretDescription {
+    enum EMode {
+        NONE = 0;
+        READ_ONLY = 1;
+    }
+
     optional string Name = 1;
     optional string Value = 2 [(Ydb.sensitive) = true]; // original, unencrypted value
     optional uint64 Version = 3;
+    optional EMode Mode = 4;
 }
 
 message TSecretSchemaOp {
@@ -2827,6 +2885,8 @@ message TSecretSchemaOp {
     // However, this field is supposed to be resolved at KQP to the actual value and be cleared.
     // Schemeshard always uses secret's value from the Value field and asserts that the ValueParamName field is empty.
     optional string ValueParamName = 4;
+    // Internal setting for replication to switch a secret between NONE and READ_ONLY.
+    optional TSecretDescription.EMode Mode = 5;
 }
 
 message TStreamingQueryProperties {

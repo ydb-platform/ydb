@@ -178,7 +178,7 @@ struct TEnvironmentSetup {
 
     TVector<std::tuple<TString, i32, ui32>> GetNodes() {
         const TActorId edge = Runtime->AllocateEdgeActor();
-        Runtime->Send(new IEventHandle(GetNameserviceActorId(), edge, new TEvInterconnect::TEvListNodes));
+        Runtime->Send(IEventHandle::Create(GetNameserviceActorId(), edge, NActors::NewEvent<TEvInterconnect::TEvListNodes>()));
         auto response = Runtime->GrabEdgeEventRethrow<TEvInterconnect::TEvNodesInfo>(edge);
         TVector<std::tuple<TString, i32, ui32>> res;
         for (const auto& nodeInfo : response->Get()->Nodes) {
@@ -292,7 +292,7 @@ struct TEnvironmentSetup {
             {}
 
             void Handle(TEvNodeWardenQueryStorageConfig::TPtr ev) {
-                Send(ev->Sender, new TEvNodeWardenStorageConfig(std::make_shared<NKikimrBlobStorage::TStorageConfig>(),
+                Send(ev->Sender, NActors::NewEvent<TEvNodeWardenStorageConfig>(std::make_shared<NKikimrBlobStorage::TStorageConfig>(),
                     false, nullptr));
             }
 
@@ -947,6 +947,56 @@ Y_UNIT_TEST_SUITE(BsControllerNodeReports) {
 }
 
 Y_UNIT_TEST_SUITE(BsControllerConfig) {
+    Y_UNIT_TEST(RejectSeparateStorageYamlOnMigration) {
+        TEnvironmentSetup env(1, 1);
+        bool activeZone;
+        env.Prepare("", [](TTestActorRuntime&) {}, activeZone);
+
+        // Switching back to one file clears the YAML but retains the expected version.
+        const auto yaml = CompressYamlConfig({"metadata: {kind: MainConfig, version: 1}\nconfig: {}", 1,
+            "metadata: {kind: MainConfig, version: 2}\nconfig: {}"});
+        RunLocalMkql(env, TStringBuilder() << "((return (AsList (UpdateRow 'State '('('FixedKey (Bool 'true))) "
+            << "'('('YamlConfig (String '\"" << QuoteBytes(yaml) << "\")) '('ExpectedStorageYamlConfigVersion (Uint64 '1)))))))");
+        RebootTablet(*env.Runtime, env.TabletId, env.Runtime->AllocateEdgeActor());
+        FetchBaseConfig(&env);
+
+        const auto storageYaml = NYamlConfig::CompressYamlString("metadata: {kind: StorageConfig, version: 0}\nconfig: {}");
+        RunLocalMkql(env, TStringBuilder() << "((return (AsList (UpdateRow 'State '('('FixedKey (Bool 'true))) "
+            << "'('('StorageYamlConfig (String '\"" << QuoteBytes(storageYaml) << "\")))))))");
+
+        TActorId controller;
+        bool rejected = false;
+        auto observer = env.Runtime->AddObserver([&](IEventHandle::TPtr& ev) {
+            if (ev->GetTypeRewrite() == TEvNodeWardenQueryStorageConfig::EventType) {
+                controller = ev->Sender;
+            } else if (controller && ev->Recipient == controller && ev->GetTypeRewrite() == TEvents::TSystem::Poison) {
+                rejected = true;
+            }
+        });
+        ForwardToTablet(*env.Runtime, env.TabletId, env.Runtime->AllocateEdgeActor(), new TEvents::TEvPoisonPill());
+        env.Runtime->WaitFor("controller to reject separate storage.yaml", [&] { return rejected; }, env.Timeout);
+    }
+
+    Y_UNIT_TEST(RejectSeparateStorageYamlOnDistconfDisable) {
+        TEnvironmentSetup env(1, 1);
+        bool activeZone;
+        env.Prepare("", [](TTestActorRuntime&) {}, activeZone);
+        auto request = MakeHolder<TEvBlobStorage::TEvControllerDistconfRequest>();
+        request->Record.SetOperation(NKikimrBlobStorage::TEvControllerDistconfRequest::DisableDistconf);
+        request->Record.SetDryRun(true);
+        request->Record.SetDedicatedConfigMode(true);
+        request->Record.SetCompressedMainConfig(NYamlConfig::CompressYamlString(
+            "metadata: {kind: MainConfig, version: 1}\nconfig: {}"));
+        request->Record.SetCompressedStorageConfig(NYamlConfig::CompressYamlString(
+            "metadata: {kind: StorageConfig, version: 0}\nconfig: {}"));
+        const auto edge = env.Runtime->AllocateEdgeActor();
+        env.Runtime->SendToPipe(env.TabletId, edge, request.Release(), env.NodeId, GetPipeConfigWithRetries());
+        const auto response = env.Runtime->GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerDistconfResponse>(edge);
+        const auto& result = response->Get()->Record;
+        UNIT_ASSERT_C(result.GetStatus() == NKikimrBlobStorage::TEvControllerDistconfResponse::Error, result.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetErrorReason(), "storage.yaml");
+    }
+
     Y_UNIT_TEST(InternalTablesPagination) {
         TEnvironmentSetup env(2, 1);
         bool activeZone;

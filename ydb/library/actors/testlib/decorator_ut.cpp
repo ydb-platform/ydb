@@ -236,7 +236,7 @@ Y_UNIT_TEST_SUITE(TesTTestDecorator) {
             THolder<IActor> decoratedActor = MakeHolder<TDyingChecker>(std::move(actor), SelfId());
             SlaveId = Register(decoratedActor.Release());
             for (ui64 idx = 1; idx <= 30; ++idx) {
-                THolder<TEvWords> ev = MakeHolder<TEvWords>();
+                THolder<TEvWords> ev = THolder(NActors::NewEvent<TEvWords>());
                 if (idx % 3 == 0) {
                     ev->Words.push_back("Fizz");
                 }

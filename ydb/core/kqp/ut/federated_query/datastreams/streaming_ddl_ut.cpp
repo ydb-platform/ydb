@@ -3466,7 +3466,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
                 /* some comment */
                 {text}
             END DO;)", "query_name"_a = info.QueryName, "text"_a = info.QueryText), EStatus::NOT_FOUND,
-            "Resource pool unknown_pool not found or you don't have access permissions");
+            R"(Resource pool "unknown_pool" does not exist or you do not have permission to describe it.)");
 
         Sleep(TDuration::Seconds(1));
         WriteTopicMessage(info.InputTopicName, R"({"time": "2025-08-25T00:00:00.000000Z", "event": "B"})");
@@ -3987,11 +3987,12 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
             DropTopic(OutputTopic);
         }
 
-        void InitConsumerRewind(bool sharedReading, bool enableReadFrom = true) {
+        void InitConsumerRewind(bool sharedReading, bool enableReadFrom = true, bool enableConsumerHint = false) {
             UsesSharedReading = sharedReading;
             auto* featureFlags = SetupAppConfig().MutableFeatureFlags();
             featureFlags->SetEnableStreamingQueryDisposition(true);
             featureFlags->SetEnableStreamingQueryReadFrom(enableReadFrom);
+            featureFlags->SetEnableStreamingQueryConsumerHint(enableConsumerHint);
             featureFlags->SetEnableSharedReadingInStreamingQueries(true);
             ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
             CreateTopic(InputTopic);
@@ -4006,19 +4007,23 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
                 );)", "endpoint"_a = YDB_ENDPOINT, "database"_a = YDB_DATABASE, "shared_reading"_a = sharedReading ? "true" : "false"));
         }
 
-        NYdb::NTopic::TPartitionConsumerStats GetConsumerStats() {
+        std::vector<NTopic::TPartitionInfo> GetConsumerPartitions(const std::string& consumer = "test_consumer") {
             const auto result = GetTopicClient()
-                                    ->DescribeConsumer(InputTopic, "test_consumer", NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true))
+                                    ->DescribeConsumer(InputTopic, consumer, NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true))
                                     .GetValue(TEST_OPERATION_TIMEOUT);
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            const auto& partitions = result.GetConsumerDescription().GetPartitions();
+            return result.GetConsumerDescription().GetPartitions();
+        }
+
+        NYdb::NTopic::TPartitionConsumerStats GetConsumerStats(const std::string& consumer = "test_consumer") {
+            const auto partitions = GetConsumerPartitions(consumer);
             UNIT_ASSERT_VALUES_EQUAL(partitions.size(), 1);
             UNIT_ASSERT(partitions.front().GetPartitionConsumerStats());
             return *partitions.front().GetPartitionConsumerStats();
         }
 
-        void CommitConsumer(ui64 offset) {
-            const auto result = GetTopicClient()->CommitOffset(InputTopic, 0, "test_consumer", offset).GetValue(TEST_OPERATION_TIMEOUT);
+        void CommitConsumer(ui64 offset, ui64 partition = 0, const std::string& consumer = "test_consumer") {
+            const auto result = GetTopicClient()->CommitOffset(InputTopic, partition, consumer, offset).GetValue(TEST_OPERATION_TIMEOUT);
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
 
@@ -4032,9 +4037,27 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
 
         void WaitConsumerSession(bool running) {
             WaitFor(TDuration::Seconds(30), "consumer read session", [&](TString& error) {
-                const auto session = GetConsumerStats().GetReadSessionId();
-                error = TStringBuilder() << "Read session: " << session << ", expected running: " << running;
-                return !session.empty() == running;
+                const auto partitions = GetConsumerPartitions();
+                UNIT_ASSERT(!partitions.empty());
+
+                for (const auto& partition : partitions) {
+                    UNIT_ASSERT(partition.GetPartitionConsumerStats());
+                    const auto session = partition.GetPartitionConsumerStats()->GetReadSessionId();
+                    const bool active = !session.empty();
+                    if (active != running) {
+                        error = TStringBuilder() << "Partition " << partition.GetPartitionId() << ", read session: " << session
+                                                 << ", expected running: " << running;
+                        return false;
+                    }
+                }
+
+                return true;
+            });
+        }
+
+        void WaitForBothConsumerSessions() {
+            WaitFor(TDuration::Seconds(30), "Both consumers have active read sessions", [&]() {
+                return !GetConsumerStats().GetReadSessionId().empty() && !GetConsumerStats("second_consumer").GetReadSessionId().empty();
             });
         }
 
@@ -4045,12 +4068,16 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
             UNIT_ASSERT_VALUES_EQUAL(bool(filters && filters->Val()), sharedReading);
         }
 
-        void CreateConsumerQuery(const std::string& disposition) {
+        void CreateConsumerQueryWithSettings(const std::string& settings) {
             ExecQuery(fmt::format(R"(
-                CREATE STREAMING QUERY rewindQuery WITH (STREAMING_DISPOSITION = {disposition}) AS DO BEGIN
+                CREATE STREAMING QUERY rewindQuery WITH ({settings}) AS DO BEGIN
                     PRAGMA pq.Consumer = "test_consumer";
                     INSERT INTO rewindSource.`{output_topic}` SELECT Data FROM rewindSource.`{input_topic}`;
-                END DO;)", "disposition"_a = disposition, "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic));
+                END DO;)", "settings"_a = settings, "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic));
+        }
+
+        void CreateConsumerQuery(const std::string& disposition) {
+            CreateConsumerQueryWithSettings("STREAMING_DISPOSITION = " + disposition);
         }
 
         void StopConsumerQuery() {
@@ -4087,6 +4114,109 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
     private:
         bool UsesSharedReading = false;
     };
+
+    Y_UNIT_TEST_TWIN_F(StreamingQueryConsumerHint, SharedReading, TConsumerRewindFixture) {
+        InitConsumerRewind(SharedReading, /* enableReadFrom */ true, /* enableConsumerHint */ true);
+        Y_DEFER {
+            DropTopics();
+        };
+
+        ExecQuery(fmt::format(R"(
+            CREATE STREAMING QUERY rewindQuery AS DO BEGIN
+                PRAGMA pq.Consumer = "missing_default";
+                INSERT INTO rewindSource.`{output_topic}`
+                SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "test_consumer");
+            END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic));
+        CheckReadingMode(SharedReading);
+        WriteTopicMessage(InputTopic, "live");
+        ReadTopicMessages(OutputTopic, { "live" });
+        StopConsumerQuery();
+    }
+
+    Y_UNIT_TEST_F(StreamingQueryConsumerHintSeparateSessions, TConsumerRewindFixture) {
+        InitConsumerRewind(true, /* enableReadFrom */ true, /* enableConsumerHint */ true);
+        Y_DEFER {
+            DropTopics();
+        };
+        ExecExternalQuery(fmt::format("ALTER TOPIC `{}` ADD CONSUMER second_consumer;", InputTopic));
+        CreateConsumerQuery("FRESH");
+        CheckReadingMode(true);
+
+        ExecQuery(fmt::format(R"(
+            CREATE STREAMING QUERY secondQuery AS DO BEGIN
+                INSERT INTO rewindSource.`{output_topic}`
+                SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "second_consumer");
+            END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic));
+        WaitForBothConsumerSessions();
+        WriteTopicMessage(InputTopic, "live");
+        ReadTopicMessages(OutputTopic, { "live", "live" });
+        ExecQuery("ALTER STREAMING QUERY secondQuery SET (RUN = FALSE);");
+        StopConsumerQuery();
+    }
+
+    Y_UNIT_TEST_TWIN_F(StreamingQueryConsumerHintUnionAll, SecondConsumerExists, TConsumerRewindFixture) {
+        InitConsumerRewind(false, /* enableReadFrom */ true, /* enableConsumerHint */ true);
+        Y_DEFER {
+            DropTopics();
+        };
+        if constexpr (SecondConsumerExists) {
+            ExecExternalQuery(fmt::format("ALTER TOPIC `{}` ADD CONSUMER second_consumer;", InputTopic));
+        }
+
+        const auto query = fmt::format(R"(
+            CREATE STREAMING QUERY rewindQuery AS DO BEGIN
+                INSERT INTO rewindSource.`{output_topic}`
+                SELECT Data || "_first" AS Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "test_consumer")
+                UNION ALL
+                SELECT Data || "_second" AS Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "second_consumer");
+            END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic);
+
+        if constexpr (SecondConsumerExists) {
+            ExecQuery(query);
+            WaitForBothConsumerSessions();
+            const auto disposition = TInstant::Now();
+            WriteTopicMessage(InputTopic, "live");
+            ReadTopicMessages(OutputTopic, { "live_first", "live_second" }, disposition, /* sort */ true);
+            StopConsumerQuery();
+        } else {
+            ExecQuery(query, EStatus::GENERIC_ERROR, "Consumer `second_consumer` does not exist in topic");
+        }
+    }
+
+    Y_UNIT_TEST_F(StreamingQueryConsumerHintValidation, TConsumerRewindFixture) {
+        InitConsumerRewind(false, /* enableReadFrom */ true, /* enableConsumerHint */ true);
+        Y_DEFER {
+            DropTopics();
+        };
+
+        const auto checkError = [&](const std::string& consumer, const std::string& issue) {
+            ExecQuery(fmt::format(R"(
+                CREATE STREAMING QUERY rewindQuery AS DO BEGIN
+                    PRAGMA pq.Consumer = "test_consumer";
+                    INSERT INTO rewindSource.`{output_topic}`
+                    SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "{consumer}");
+                END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic, "consumer"_a = consumer), EStatus::GENERIC_ERROR,
+                issue);
+        };
+        checkError("", "CONSUMER must not be empty");
+        checkError("missing", "Consumer `missing` does not exist in topic");
+
+        ExecQuery(fmt::format(R"(SELECT Data FROM rewindSource.`{}` WITH (CONSUMER = "test_consumer"))", InputTopic), EStatus::GENERIC_ERROR,
+            "CONSUMER hint is only supported in streaming queries");
+    }
+
+    Y_UNIT_TEST_F(StreamingQueryConsumerHintDisabled, TConsumerRewindFixture) {
+        InitConsumerRewind(false);
+        Y_DEFER {
+            DropTopics();
+        };
+
+        ExecQuery(fmt::format(R"(
+            CREATE STREAMING QUERY rewindQuery AS DO BEGIN
+                INSERT INTO rewindSource.`{output_topic}`
+                SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "test_consumer");
+            END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic), EStatus::GENERIC_ERROR, "CONSUMER hint is not supported");
+    }
 
     Y_UNIT_TEST_TWIN_F(StreamingQueryConsumerRewindDisabled, SharedReading, TConsumerRewindFixture) {
         InitConsumerRewind(SharedReading, /* enableReadFrom */ false);
@@ -4243,11 +4373,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
             if (alter) {
                 ExecQuery(fmt::format("ALTER STREAMING QUERY rewindQuery SET (RUN = TRUE, READ_FROM = {});", readFrom));
             } else {
-                ExecQuery(fmt::format(R"(
-                    CREATE STREAMING QUERY rewindQuery WITH (READ_FROM = {read_from}) AS DO BEGIN
-                        PRAGMA pq.Consumer = "test_consumer";
-                        INSERT INTO rewindSource.`{output_topic}` SELECT Data FROM rewindSource.`{input_topic}`;
-                    END DO;)", "read_from"_a = readFrom, "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic));
+                CreateConsumerQueryWithSettings("READ_FROM = " + readFrom);
             }
 
             CheckReadingMode(SharedReading);
@@ -4258,6 +4384,188 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
             StopConsumerQuery();
             EnsureTopicEndOffset(OutputTopic, expected.size());
         }
+    }
+
+    Y_UNIT_TEST_TWIN_F(StreamingQueryReadFromPartitionOffsets, SharedReading, TConsumerRewindFixture) {
+        CheckpointPeriod = TDuration::Hours(1);
+        InitConsumerRewind(SharedReading, /* enableReadFrom */ true, /* enableConsumerHint */ true);
+        Y_DEFER {
+            DropTopics();
+        };
+
+        constexpr ui64 partitionCount = 3;
+        NTopic::TAlterTopicSettings settings;
+        settings.AlterPartitioningSettings(partitionCount, partitionCount).BeginAddConsumer("second_consumer");
+        AlterTopic(InputTopic, settings);
+        WriteTopicMessages(InputTopic, { "p0-first", "p0-second" }, /* partition */ 0);
+        WriteTopicMessages(InputTopic, { "p1-first", "p1-second" }, /* partition */ 1);
+        WriteTopicMessage(InputTopic, "p2-first", /* partition */ 2);
+
+        const auto checkOffsets = [&](const std::string& consumer, const std::vector<ui64>& expected) {
+            const auto partitions = GetConsumerPartitions(consumer);
+            UNIT_ASSERT_VALUES_EQUAL(partitions.size(), expected.size());
+
+            for (const auto& partition : partitions) {
+                const auto& stats = partition.GetPartitionConsumerStats();
+                UNIT_ASSERT(stats);
+                UNIT_ASSERT_VALUES_EQUAL_C(stats->GetCommittedOffset(), expected.at(partition.GetPartitionId()),
+                    "Consumer " << consumer << ", partition " << partition.GetPartitionId());
+            }
+        };
+
+        CommitConsumer(/* offset */ 2, /* partition */ 0);
+        CommitConsumer(/* offset */ 1, /* partition */ 1);
+
+        for (ui64 partition = 0; partition < partitionCount; ++partition) {
+            CommitConsumer(/* offset */ 1, partition, "second_consumer");
+        }
+
+        checkOffsets("test_consumer", { 2, 1, 0 });
+        checkOffsets("second_consumer", { 1, 1, 1 });
+
+        ExecQuery(fmt::format(R"(
+            CREATE STREAMING QUERY rewindQuery WITH (READ_FROM = EARLIEST) AS DO BEGIN
+                PRAGMA ydb.MaxTasksPerStage = "1";
+                PRAGMA pq.Consumer = "second_consumer";
+                INSERT INTO rewindSource.`{output_topic}`
+                SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "test_consumer");
+            END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic));
+        CheckReadingMode(SharedReading);
+        const std::vector<std::string> expected = { "p0-first", "p0-second", "p1-first", "p1-second", "p2-first" };
+        ReadTopicMessages(OutputTopic, expected, TInstant::Zero(), /* sort */ true);
+        checkOffsets("test_consumer", { 0, 0, 0 });
+        checkOffsets("second_consumer", { 1, 1, 1 });
+        StopConsumerQuery();
+        EnsureTopicEndOffset(OutputTopic, expected.size());
+    }
+
+    Y_UNIT_TEST_TWIN_F(StreamingQueryReadFromTimestampBoundary, SharedReading, TConsumerRewindFixture) {
+        InitConsumerRewind(SharedReading);
+        Y_DEFER {
+            DropTopics();
+        };
+
+        WriteTopicMessage(InputTopic, "before");
+        Sleep(TDuration::MilliSeconds(50));
+        WriteTopicMessages(InputTopic, { "at-boundary", "uncommitted" });
+        const auto input = ReadTopicMessages(InputTopic, { "before", "at-boundary", "uncommitted" }, TInstant::Zero());
+        const auto cutoff = input.at(1).second;
+        UNIT_ASSERT_LT(input.front().second, cutoff);
+        CommitConsumer(/* offset */ 2);
+
+        CreateConsumerQueryWithSettings("READ_FROM = LATEST");
+        CheckReadingMode(SharedReading);
+        WriteTopicMessage(InputTopic, "live");
+        ReadTopicMessages(OutputTopic, { "live" }, TInstant::Zero());
+        CheckpointAndStopConsumerQuery(/* committedOffset */ 4);
+
+        ExecQuery(fmt::format(R"(
+            ALTER STREAMING QUERY rewindQuery SET (RUN = TRUE, READ_FROM = Timestamp("{cutoff}"));
+        )", "cutoff"_a = cutoff.ToString()));
+        CheckReadingMode(SharedReading);
+        ReadTopicMessages(OutputTopic, { "live", "at-boundary", "uncommitted", "live" }, TInstant::Zero());
+        CheckpointAndStopConsumerQuery(/* committedOffset */ 4);
+
+        WriteTopicMessage(InputTopic, "while-stopped");
+        ResumeConsumerQuery();
+        CheckReadingMode(SharedReading);
+        const std::vector<std::string> expected = { "live", "at-boundary", "uncommitted", "live", "while-stopped" };
+        ReadTopicMessages(OutputTopic, expected, TInstant::Zero());
+        CheckpointAndStopConsumerQuery(/* committedOffset */ 5);
+        EnsureTopicEndOffset(OutputTopic, expected.size());
+    }
+
+    Y_UNIT_TEST_F(StreamingQueryReadFromRejectedAlterPreservesPosition, TConsumerRewindFixture) {
+        InitConsumerRewind(/* sharedReading */ false);
+        Y_DEFER {
+            DropTopics();
+        };
+
+        WriteTopicMessage(InputTopic, "committed");
+        CommitConsumer(/* offset */ 1);
+        CreateConsumerQueryWithSettings(R"(READ_FROM = CurrentUtcTimestamp() + Interval("PT1H"))");
+        CheckReadingMode(/* sharedReading */ false);
+        const auto session = GetConsumerStats().GetReadSessionId();
+        WriteTopicMessage(InputTopic, "before-rejection");
+        WaitConsumerCheckpoint();
+        UNIT_ASSERT_VALUES_EQUAL(GetConsumerStats().GetCommittedOffset(), 1);
+        EnsureTopicEndOffset(OutputTopic, /* endOffset */ 0);
+
+        ExecQuery("ALTER STREAMING QUERY rewindQuery SET (READ_FROM = EARLIEST, STREAMING_DISPOSITION = OLDEST);", EStatus::GENERIC_ERROR,
+            "READ_FROM and STREAMING_DISPOSITION are mutually exclusive");
+        WriteTopicMessage(InputTopic, "after-rejection");
+        WaitConsumerCheckpoint();
+        const auto stats = GetConsumerStats();
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetReadSessionId(), session);
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetCommittedOffset(), 1);
+        EnsureTopicEndOffset(OutputTopic, /* endOffset */ 0);
+
+        ExecQuery("ALTER STREAMING QUERY rewindQuery SET (READ_FROM = EARLIEST);");
+        ReadTopicMessages(OutputTopic, { "committed", "before-rejection", "after-rejection" }, TInstant::Zero());
+        CheckpointAndStopConsumerQuery(/* committedOffset */ 3);
+        EnsureTopicEndOffset(OutputTopic, /* endOffset */ 3);
+    }
+
+    Y_UNIT_TEST_F(StreamingQueryReadFromEarliestAfterRetention, TConsumerRewindFixture) {
+        CheckpointPeriod = TDuration::Hours(1);
+        InitConsumerRewind(/* sharedReading */ false);
+        Y_DEFER {
+            DropTopics();
+        };
+
+        NTopic::TAlterTopicSettings settings;
+        settings.SetRetentionStorageMb(4);
+        settings.SetPartitionWriteSpeedBytesPerSecond(16_MB).SetPartitionWriteBurstBytes(16_MB);
+        AlterTopic(InputTopic, settings);
+        auto writer = GetTopicClient()->CreateSimpleBlockingWriteSession(
+            NTopic::TWriteSessionSettings().Path(InputTopic).PartitionId(0).Codec(NTopic::ECodec::RAW));
+
+        // Fill several storage blobs, but only forward the two-byte message IDs to the sink.
+        constexpr ui64 messageCount = 24;
+        const std::string padding(/* count */ 1_MB - 2, /* ch */ 'x');
+        std::vector<std::string> expected;
+        expected.reserve(messageCount + 1);
+        for (ui64 offset = 0; offset < messageCount; ++offset) {
+            expected.push_back(fmt::format("{offset:02}", "offset"_a = offset));
+            const auto payload = expected.back() + padding;
+            UNIT_ASSERT(writer->Write(NTopic::TWriteMessage(payload), /* tx */ nullptr, TEST_OPERATION_TIMEOUT));
+        }
+
+        UNIT_ASSERT(writer->Close(TDuration::Seconds(30)));
+        const auto partitionStats = [&]() {
+            const auto partitions = GetConsumerPartitions();
+            UNIT_ASSERT_VALUES_EQUAL(partitions.size(), 1);
+            UNIT_ASSERT(partitions.front().GetPartitionStats());
+            return *partitions.front().GetPartitionStats();
+        };
+        WaitFor(TDuration::Seconds(30), "retention to remove the oldest messages", [&](TString& error) {
+            const auto stats = partitionStats();
+            error = TStringBuilder() << "Start offset: " << stats.GetStartOffset() << ", end offset: " << stats.GetEndOffset();
+            return stats.GetStartOffset() > 0 && stats.GetEndOffset() == messageCount;
+        });
+
+        // Freeze the retained range before taking the snapshot used to check the replay.
+        AlterTopic(InputTopic, NTopic::TAlterTopicSettings().SetRetentionStorageMb(0));
+        WriteTopicMessage(InputTopic, "ZZ");
+        expected.push_back("ZZ");
+        const auto stats = partitionStats();
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetEndOffset(), expected.size());
+        UNIT_ASSERT_GT(stats.GetStartOffset(), 0);
+        UNIT_ASSERT_LT(stats.GetStartOffset(), messageCount);
+        expected.erase(expected.begin(), expected.begin() + stats.GetStartOffset());
+        CommitConsumer(stats.GetEndOffset());
+        WaitConsumerOffset(stats.GetEndOffset());
+
+        ExecQuery(fmt::format(R"(
+            CREATE STREAMING QUERY rewindQuery WITH (READ_FROM = EARLIEST) AS DO BEGIN
+                PRAGMA pq.Consumer = "test_consumer";
+                INSERT INTO rewindSource.`{output_topic}`
+                SELECT SUBSTRING(Data, 0, 2) AS Data FROM rewindSource.`{input_topic}`;
+            END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic));
+        WaitConsumerOffset(stats.GetStartOffset());
+        ReadTopicMessages(OutputTopic, expected, TInstant::Zero());
+        StopConsumerQuery();
+        EnsureTopicEndOffset(OutputTopic, expected.size());
     }
 
     Y_UNIT_TEST_F(StreamingQueryReadFromDisabled, TStreamingWithSchemaSecretsTestFixture) {

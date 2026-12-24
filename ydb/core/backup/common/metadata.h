@@ -61,7 +61,8 @@ using TAsyncReplicationFeeds = std::optional<std::vector<TAsyncReplicationFeedMe
 struct TIndexMetadata {
     TString ExportPrefix;
     TString ImplTablePrefix;
-    TAsyncReplicationFeeds AsyncReplicationFeeds;
+    TAsyncReplicationFeeds AsyncReplicationFeeds = std::nullopt;
+    TMaybe<TEncryptionIV> IV = Nothing();
 };
 
 struct TRateLimiterResourceMetadata {
@@ -161,6 +162,8 @@ private:
 TString NormalizeItemPath(const TString& path);
 TString NormalizeItemPrefix(TString prefix);
 TString NormalizeExportPrefix(TString prefix);
+// Normalizes a user-given object prefix as export item prefixes are; false with an error if unsafe.
+bool TryNormalizeObjectPrefix(const TString& prefix, TString& normalized, TString& error);
 
 class TSchemaMapping {
 public:
@@ -168,6 +171,8 @@ public:
         TString ExportPrefix;
         TString ObjectPath;
         TMaybe<NBackup::TEncryptionIV> IV;
+        TMap<TString, TEncryptionIV> IndexIVs = {};
+        TMap<TString, TString> IndexExportPrefixes = {};
     };
 
     TSchemaMapping() = default;

@@ -206,7 +206,7 @@ Y_UNIT_TEST_SUITE(KqpBatchPEA) {
         using TEvTestResolve = TEvTxProxySchemeCache::TEvResolveKeySetResult;
         const auto observer = runtime.AddObserver<TEvTestResolve>([&](TEvTestResolve::TPtr& ev) {
             if (runtime.FindActorName(ev->GetRecipientRewrite()) == "KQP_PARTITIONED_EXECUTER") {
-                runtime.Send(new IEventHandle(ev->Recipient, ev->Sender, new TEvents::TEvWakeup()));
+                runtime.Send(IEventHandle::Create(ev->Recipient, ev->Sender, NActors::NewEvent<TEvents::TEvWakeup>()));
 
                 // Drop the event to stay in the PrepareState and get the unknown event
                 ev.Reset();
@@ -944,7 +944,7 @@ Y_UNIT_TEST_SUITE(KqpBatchPEA) {
 
                 // Send unknown event to the PartitionedExecuterActor
                 if (!eventSent) {
-                    runtime.Send(new IEventHandle(*partitionedId, ev->Sender, new TEvents::TEvWakeup()));
+                    runtime.Send(IEventHandle::Create(*partitionedId, ev->Sender, NActors::NewEvent<TEvents::TEvWakeup>()));
                     eventSent = true;
                 }
 
@@ -1246,7 +1246,7 @@ Y_UNIT_TEST_SUITE(KqpBatchPEA) {
 
         // Send some unknown event to the PartitionedExecuterActor while it is in the AbortState
         // It should be ignored and the actor must continue aborting the execution, but not die
-        runtime.Send(new IEventHandle(*partitionedId, MakeSchemeCacheID(), new TEvents::TEvWakeup()));
+        runtime.Send(IEventHandle::Create(*partitionedId, MakeSchemeCacheID(), NActors::NewEvent<TEvents::TEvWakeup>()));
 
         // Disable capture and send abort events
         enableCapture = false;

@@ -1,0 +1,5 @@
+SELECT
+    value.0 + value.1 AS result
+FROM
+    Input
+;

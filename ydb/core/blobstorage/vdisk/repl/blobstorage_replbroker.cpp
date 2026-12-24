@@ -76,7 +76,7 @@ namespace NKikimr {
             if (queue.Holder && !queue.YieldRequested && !queue.Waiting.empty()
                     && queue.Waiting.begin()->first < queue.HolderPriority) {
                 queue.YieldRequested = true;
-                Send(queue.Holder, new TEvYieldReplToken);
+                Send(queue.Holder, NActors::NewEvent<TEvYieldReplToken>());
             }
         }
 
@@ -103,7 +103,7 @@ namespace NKikimr {
                 queue.Holder = sender;
                 queue.HolderPriority = requestIt->second.Priority;
                 queue.YieldRequested = false;
-                Send(sender, new TEvReplToken);
+                Send(sender, NActors::NewEvent<TEvReplToken>());
             } else {
                 const auto holderIt = Requests.find(queue.Holder);
                 Y_ABORT_UNLESS(holderIt != Requests.end());
@@ -219,7 +219,7 @@ namespace NKikimr {
                 const TReplMemTokenId token = NextMemToken++;
 
                 // send response
-                Send(item.Sender, new TEvReplMemToken(token), 0, item.Cookie);
+                Send(item.Sender, NActors::NewEvent<TEvReplMemToken>(token), 0, item.Cookie);
 
                 // register token
                 MemTokens.emplace(token, TMemToken(item.Sender, item.Bytes));

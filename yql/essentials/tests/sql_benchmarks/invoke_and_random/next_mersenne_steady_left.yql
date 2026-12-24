@@ -1,0 +1,8 @@
+$left = YQL::NewMTRand(0ul);
+$right = YQL::NewMTRand(1ul);
+
+SELECT
+    YQL::NextMTRand(IF(predicate, $left, $right)).0 AS value
+FROM
+    Input
+;

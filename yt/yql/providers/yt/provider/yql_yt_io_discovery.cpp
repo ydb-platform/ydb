@@ -6,6 +6,8 @@
 #include "yql_yt_io_discovery_partitions.h"
 #include "yql_yt_io_discovery_walk_folders.h"
 
+#include <yt/cpp/mapreduce/interface/config.h>
+
 #include <yt/yql/providers/yt/expr_nodes/yql_yt_expr_nodes.h>
 #include <yt/yql/providers/yt/common/yql_names.h>
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>

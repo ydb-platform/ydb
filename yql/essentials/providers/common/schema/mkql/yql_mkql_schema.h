@@ -12,7 +12,7 @@ namespace NKikimr::NMiniKQL {
 
 class TType;
 class TStructType;
-class TProgramBuilder;
+class TTypeBuilder;
 
 } // namespace NKikimr::NMiniKQL
 
@@ -24,8 +24,8 @@ void WriteTypeToYson(NYson::TYsonConsumerBase& writer, const NKikimr::NMiniKQL::
 NYT::TNode TypeToYsonNode(const NKikimr::NMiniKQL::TType* type);
 TString WriteTypeToYson(const NKikimr::NMiniKQL::TType* type, NYT::NYson::EYsonFormat format = NYT::NYson::EYsonFormat::Binary);
 
-NKikimr::NMiniKQL::TType* ParseTypeFromYson(TStringBuf yson, NKikimr::NMiniKQL::TProgramBuilder& builder, IOutputStream& err);
-NKikimr::NMiniKQL::TType* ParseTypeFromYson(const NYT::TNode& node, NKikimr::NMiniKQL::TProgramBuilder& builder, IOutputStream& err);
+NKikimr::NMiniKQL::TType* ParseTypeFromYson(TStringBuf yson, NKikimr::NMiniKQL::TTypeBuilder& builder, IOutputStream& err);
+NKikimr::NMiniKQL::TType* ParseTypeFromYson(const NYT::TNode& node, NKikimr::NMiniKQL::TTypeBuilder& builder, IOutputStream& err);
 NKikimr::NMiniKQL::TType* ParseOrderAwareTypeFromYson(const NYT::TNode& node, TCodecContext& ctx, IOutputStream& err);
 
 } // namespace NYql::NCommon

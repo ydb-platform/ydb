@@ -660,8 +660,7 @@ Y_UNIT_TEST_SUITE(ResourcePoolsDdl) {
         });
 
         auto result = ydb->ExecuteQuery(TSampleQueries::TSelect42::Query, settings);
-        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::NOT_FOUND, result.GetIssues().ToString());
-        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), TStringBuilder() << "Resource pool " << poolId << " not found");
+        TSampleQueries::CheckNotFound(result, poolId);
     }
 
     Y_UNIT_TEST(TestResourcePoolAcl) {
@@ -680,8 +679,9 @@ Y_UNIT_TEST_SUITE(ResourcePoolsDdl) {
         auto settings = TQueryRunnerSettings().PoolId(poolId).UserSID(userSID);
         auto result = ydb->ExecuteQuery(TSampleQueries::TSelect42::Query, settings);
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::UNAUTHORIZED, result.GetIssues().ToString());
-        UNIT_ASSERT_STRING_CONTAINS(
-            result.GetIssues().ToString(), TStringBuilder() << "You don't have access permissions for resource pool " << poolId);
+        const auto& issues = result.GetIssues();
+        UNIT_ASSERT_VALUES_EQUAL_C(issues.Size(), 1, issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(issues.begin()->GetMessage(), R"(You do not have permission to use resource pool "my_pool".)");
 
         ydb->ExecuteSchemeQuery(TStringBuilder() << R"(
             GRANT SELECT ROW ON `/Root/.metadata/workload_manager/pools/)"
@@ -2707,10 +2707,7 @@ Y_UNIT_TEST_SUITE(WorkloadManagerResourcePool) {
 
             const TString query = "SELECT Key, Value2 FROM TwoShard WHERE Value2 > 0 ORDER BY Key";
             auto result = db.ExecuteQuery(query, TTxControl::BeginTx().CommitTx(), settings).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::NOT_FOUND, result.GetIssues().ToOneLineString());
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Resource pool another_pool_id not found");
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Failed to resolve pool id another_pool");
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Query failed during adding/waiting in workload pool");
+            TSampleQueries::CheckNotFound(result, "another_pool_id");
         }
     }
 
@@ -2780,10 +2777,7 @@ Y_UNIT_TEST_SUITE(WorkloadManagerResourcePool) {
 
             auto readyOp = WaitScriptExecutionOperation(scripOp.Id(), kikimr.GetDriver());
             UNIT_ASSERT_EQUAL_C(readyOp.Metadata().ExecStatus, EExecStatus::Failed, readyOp.Status().GetIssues().ToOneLineString());
-            UNIT_ASSERT_EQUAL_C(readyOp.Status().GetStatus(), EStatus::NOT_FOUND, readyOp.Status().GetIssues().ToOneLineString());
-            UNIT_ASSERT_STRING_CONTAINS(readyOp.Status().GetIssues().ToString(), "Resource pool another_pool_id not found");
-            UNIT_ASSERT_STRING_CONTAINS(readyOp.Status().GetIssues().ToString(), "Failed to resolve pool id another_pool");
-            UNIT_ASSERT_STRING_CONTAINS(readyOp.Status().GetIssues().ToString(), "Query failed during adding/waiting in workload pool");
+            TSampleQueries::CheckNotFound(readyOp.Status(), "another_pool_id");
         }
     }
 }

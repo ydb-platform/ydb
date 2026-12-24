@@ -1,0 +1,5 @@
+SELECT
+    ListLast(ListZip(ListFromRange(first, after_last), more)) AS value
+FROM
+    Input
+;

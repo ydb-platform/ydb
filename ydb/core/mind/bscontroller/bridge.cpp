@@ -53,11 +53,14 @@ public:
                         groupInfo.IsBridgePartDropped(unsyncedBridgePileId, it->second.BridgeMode)) {
                     return; // the part is going away, there is nothing to sync
                 }
-                TGroupInfo *info = State->Groups.FindForUpdate(groupId);
-                auto *state = info->BridgeGroupInfo->MutableBridgeGroupState();
-                if (auto *pile = NBridge::GetGroupPile(state, unsyncedBridgePileId)) {
-                    const auto targetGroupId = TGroupId::FromProto(pile, &NKikimrBridge::TGroupState::TPile::GetGroupId);
-                    if (pile->GetBecameUnsyncedGeneration() < pss.GetBecameUnsyncedGeneration()) {
+                if (const auto *part = NBridge::GetGroupPile(groupState, unsyncedBridgePileId)) {
+                    const auto targetGroupId = TGroupId::FromProto(part, &NKikimrBridge::TGroupState::TPile::GetGroupId);
+                    if (part->GetBecameUnsyncedGeneration() < pss.GetBecameUnsyncedGeneration()) {
+                        // BSC rewrites the rows of every group obtained for update, so only the ones being reset are
+                        TGroupInfo *info = State->Groups.FindForUpdate(groupId);
+                        auto *state = info->BridgeGroupInfo->MutableBridgeGroupState();
+                        auto *pile = NBridge::GetGroupPile(state, unsyncedBridgePileId);
+                        somethingUnsynced = true; // whatever the stage has been, the part is to be synced again
                         const auto pileState = Config.GetClusterState().GetPerPileState(
                             unsyncedBridgePileId.GetPileIndex());
                         const bool promotion = pileState == NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2 &&
@@ -96,7 +99,7 @@ public:
                         syncerState.StandbySealFlushing = false;
                         syncerState.StandbySealExcludedNodes.clear();
                     }
-                    if (pile->GetStage() != NKikimrBridge::TGroupState::SYNCED) {
+                    if (part->GetStage() != NKikimrBridge::TGroupState::SYNCED) {
                         somethingUnsynced = true;
                     }
                 }
@@ -118,8 +121,6 @@ public:
             State->ApplyConfigUpdates();
         }
 
-        Y_ABORT_UNLESS(Self->CheckingUnsyncedBridgePiles);
-        Self->CheckingUnsyncedBridgePiles = !SyncedPiles.empty();
         Self->NotifyBridgeSyncFinishedErrors = false;
         Self->NumPendingBridgeSyncFinishedResponses = SyncedPiles.size();
 
@@ -136,18 +137,13 @@ public:
                 }
                 Y_ABORT_UNLESS(self->NumPendingBridgeSyncFinishedResponses);
                 if (!--self->NumPendingBridgeSyncFinishedResponses) {
-                    Y_ABORT_UNLESS(self->CheckingUnsyncedBridgePiles);
-                    self->CheckingUnsyncedBridgePiles = false;
-                    // the check requested while the notifications were in flight didn't run, so it runs now
-                    if (self->NotifyBridgeSyncFinishedErrors || self->RecheckUnsyncedBridgePiles) {
-                        self->CheckUnsyncedBridgePiles();
-                    }
+                    self->OnUnsyncedBridgePilesStepDone(self->NotifyBridgeSyncFinishedErrors);
                 }
             });
         }
 
-        if (Self->RecheckUnsyncedBridgePiles) {
-            Self->CheckUnsyncedBridgePiles();
+        if (SyncedPiles.empty()) {
+            Self->OnUnsyncedBridgePilesStepDone(false);
         }
 
         Self->ScheduleSyncers();
@@ -203,18 +199,18 @@ public:
             if (TGroupInfo *group = Self->FindGroup(syncerState.BridgeProxyGroupId); group && group->BridgeGroupInfo) {
                 if (const auto *pile = NBridge::FindGroupPileByGroupId(group->BridgeGroupInfo->GetBridgeGroupState(),
                         TargetGroupId); pile && pile->GetStage() == NKikimrBridge::TGroupState::SYNCED) {
-                    Self->RecheckUnsyncedBridgePiles = true;
                     for (TNodeId nodeId : syncerState.NodeIds | std::views::keys) {
                         const size_t numErased = Self->NodeToSyncerState.erase({nodeId, &syncerState});
                         Self->BridgeSyncNodeRatesDirty = true;
                         Y_ABORT_UNLESS(numErased == 1);
                     }
                     Self->TargetGroupToSyncerState.erase(it);
+                    // a target finishing any other stage can't make its pile synced
+                    Self->CheckUnsyncedBridgePiles();
                 }
             }
         }
 
-        Self->CheckUnsyncedBridgePiles();
         Self->ScheduleSyncers();
     }
 };
@@ -1249,18 +1245,29 @@ void TBlobStorageController::HandleCheckBridgeGroupModes() {
 }
 
 void TBlobStorageController::CheckUnsyncedBridgePiles() {
-    if (!StorageConfig->HasClusterStateDetails() || CheckingUnsyncedBridgePiles) {
+    if (!StorageConfig->HasClusterStateDetails()) {
         return; // no bridge mode cluster state details available
     }
     const auto& details = StorageConfig->GetClusterStateDetails();
     for (const auto& pss : details.GetPileSyncState()) {
         if (pss.GetUnsyncedBSC()) {
-            CheckingUnsyncedBridgePiles = true;
-            RecheckUnsyncedBridgePiles = false;
-            Execute(std::make_unique<TTxCheckUnsynced>(this, *StorageConfig));
+            if (StartRetriableStep(UnsyncedBridgePilesStep)) {
+                Execute(std::make_unique<TTxCheckUnsynced>(this, *StorageConfig));
+            }
             break;
         }
     }
+}
+
+void TBlobStorageController::OnUnsyncedBridgePilesStepDone(bool failed) {
+    if (FinishRetriableStep(UnsyncedBridgePilesStep, failed)) {
+        CheckUnsyncedBridgePiles();
+    }
+}
+
+void TBlobStorageController::HandleRetryUnsyncedBridgePiles() {
+    OnRetriableStepRetry(UnsyncedBridgePilesStep);
+    CheckUnsyncedBridgePiles();
 }
 
 void TBlobStorageController::UpdateBridgeSyncCounters() {
@@ -1940,7 +1947,6 @@ void TBlobStorageController::OnBackupPileMemberReady(TGroupId groupId, TBridgePi
     const auto members = BackupPileConfigs.find(pileId);
     if (members != BackupPileConfigs.end() && members->second.AllReady()) {
         if (const auto* sync = FindPileSyncState(pileId); sync && sync->GetUnsyncedBSC()) {
-            RecheckUnsyncedBridgePiles = true;
             CheckUnsyncedBridgePiles();
         }
     }
@@ -2885,7 +2891,6 @@ void TBlobStorageController::CommitSyncerUpdates(TConfigState& state, TTransacti
     if (!targetGroupIds.empty()) {
         // the pile may have been waiting only for the dropped targets to get synced
         state.Callbacks.push_back([this] {
-            RecheckUnsyncedBridgePiles = true;
             CheckUnsyncedBridgePiles();
             ScheduleSyncers();
         });

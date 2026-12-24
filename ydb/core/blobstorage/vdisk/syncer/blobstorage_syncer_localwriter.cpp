@@ -189,7 +189,7 @@ namespace NKikimr {
                 {"dataSize", Ev->Data.size()},
                 {"duration", (finishTime - startTime)});
 
-            ctx.Send(new IEventHandle(TargetId, ParentId, Ev.release()));
+            ctx.Send(IEventHandle::Create(TargetId, ParentId, Ev.release()));
             PassAway();
         }
 
@@ -275,7 +275,7 @@ namespace NKikimr {
         }
 
         void Finish(const NKikimrProto::EReplyStatus& status) {
-            Send(ParentId, new TEvLocalSyncDataResult(status, TAppData::TimeProvider->Now(), nullptr, nullptr));
+            Send(ParentId, NActors::NewEvent<TEvLocalSyncDataResult>(status, TAppData::TimeProvider->Now(), nullptr, nullptr));
             PassAway();
         }
 
@@ -305,7 +305,7 @@ namespace NKikimr {
                     break;
                 }
                 const TSyncState& syncState = isLastChunk ? Ev->SyncState : OldSyncState;
-                Send(SkeletonId, new TEvLocalSyncData(Ev->VDiskID, syncState, std::move(Chunks.front())));
+                Send(SkeletonId, NActors::NewEvent<TEvLocalSyncData>(Ev->VDiskID, syncState, std::move(Chunks.front())));
                 Chunks.pop_front();
                 ++ChunksInFlight;
             }

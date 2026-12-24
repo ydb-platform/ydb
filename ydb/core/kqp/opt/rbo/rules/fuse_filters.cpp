@@ -8,21 +8,14 @@ bool TFuseFiltersRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
         input->GetChildren().front()->Kind == EOperator::Filter;
 }
 
-// Match two consequtive filters and fuse them into a single conjunction
-
 TIntrusivePtr<IOperator> TFuseFiltersRule::SimpleMatchAndApply(const TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
     Y_UNUSED(ctx);
     Y_UNUSED(props);
-
-    if (input->Kind != EOperator::Filter) {
+    if (!QuickMatch(input)) {
         return input;
     }
 
     auto topFilter = CastOperator<TOpFilter>(input);
-    if (topFilter->GetInput()->Kind != Filter) {
-        return input;
-    }
-
     auto bottomFilter = CastOperator<TOpFilter>(topFilter->GetInput());
 
     auto conjunctions = topFilter->GetFilterExpression().SplitConjunct();
@@ -30,10 +23,8 @@ TIntrusivePtr<IOperator> TFuseFiltersRule::SimpleMatchAndApply(const TIntrusiveP
 
     conjunctions.insert(conjunctions.end(), bottomConjunctions.begin(), bottomConjunctions.end());
 
-    topFilter->SetFilterExpression(MakeConjunction(conjunctions));
-    topFilter->ReplaceChild(bottomFilter, bottomFilter->GetInput());
-
-    return topFilter;
+    return MakeIntrusive<TOpFilter>(bottomFilter->GetInput(), topFilter->Pos, topFilter->Props,
+                                    MakeConjunction(conjunctions), topFilter->PartiallyPushedDown);
 }
 }
 }

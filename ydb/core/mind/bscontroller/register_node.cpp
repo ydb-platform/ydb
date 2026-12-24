@@ -385,27 +385,6 @@ public:
             // TODO(alexvru): report?
         }
 
-        if (Self->StorageYamlConfig) {
-            const ui64 configVersion = Self->StorageYamlConfigVersion;
-            auto *yamlConfig = Response->Record.MutableYamlConfig();
-            yamlConfig->SetStorageConfigVersion(Self->StorageYamlConfigVersion);
-            Y_DEBUG_ABORT_UNLESS(yamlConfig->HasMainConfigVersion()); // no storage config without main one
-
-            if (!record.HasStorageConfigVersion() || record.GetStorageConfigVersion() < configVersion) {
-                yamlConfig->SetCompressedStorageConfig(CompressStorageYamlConfig(*Self->StorageYamlConfig));
-            } else if (configVersion < record.GetStorageConfigVersion()) {
-                YDB_LOG_ALERT("Storage config version on node is greater than one known to BSC",
-                    {"marker", "BSCTXRN10"},
-                    {"nodeId", record.GetNodeID()},
-                    {"nodeVersion", record.GetMainConfigVersion()},
-                    {"storedVersion", configVersion});
-            } else if (record.GetStorageConfigHash() != Self->StorageYamlConfigHash) {
-                YDB_LOG_ALERT("Node storage config hash mismatch",
-                    {"marker", "BSCTXRN12"},
-                    {"nodeId", record.GetNodeID()});
-            }
-        }
-
         return true;
     }
 
@@ -706,7 +685,7 @@ void TBlobStorageController::OnWardenDisconnected(TNodeId nodeId, TActorId serve
         SysViewChangedVSlots.insert(it->first);
     }
     if (!updates.empty()) {
-        Send(SelfHealId, new TEvControllerUpdateSelfHealInfo(std::move(updates)));
+        Send(SelfHealId, NActors::NewEvent<TEvControllerUpdateSelfHealInfo>(std::move(updates)));
     }
     ScrubState.OnNodeDisconnected(nodeId);
     EraseKnownDrivesOnDisconnected(&node);

@@ -177,6 +177,8 @@ TDataShard::TDataShard(const TActorId &tablet, TTabletStorageInfo *info)
     , MinLeaderLeaseDurationUs(250000, 1000, 5000000)
     , ChangeRecordDebugPrint(0, 0, 1)
     , ReadIteratorKeysExtBlobsPrecharge(0, 0, 1)
+    , ChangesQueueItemsLimit(0, 0, 10000000)
+    , ChangesQueueBytesLimit(0, 0, 17179869184)
     , DataShardSysTables(InitDataShardSysTables(this))
     , ChangeSenderActivator(info->TabletID)
     , ChangeExchangeSplitter(this)
@@ -383,6 +385,9 @@ void TDataShard::InitControls() {
 
         TControlBoard::RegisterSharedControl(CdcInitialScanReadAheadLo, icb.DataShardControls.CdcInitialScanReadAheadLo);
         TControlBoard::RegisterSharedControl(CdcInitialScanReadAheadHi, icb.DataShardControls.CdcInitialScanReadAheadHi);
+
+        TControlBoard::RegisterSharedControl(ChangesQueueItemsLimit, icb.DataShardControls.ChangesQueueItemsLimit);
+        TControlBoard::RegisterSharedControl(ChangesQueueBytesLimit, icb.DataShardControls.ChangesQueueBytesLimit);
 
         IcbRegistered = true;
     }
@@ -1292,7 +1297,6 @@ void TDataShard::EnqueueChangeRecords(TVector<IDataShardChangeCollector::TChange
 
         forward.emplace_back(record.Order, record.PathId, record.BodySize);
 
-        it->second.PathId = record.PathId;
         it->second.EnqueuedAt = now;
         it->second.ReservationCookie = cookie;
         ChangesList.PushBack(&it->second);
@@ -1311,7 +1315,7 @@ void TDataShard::EnqueueChangeRecords(TVector<IDataShardChangeCollector::TChange
 }
 
 ui32 TDataShard::GetFreeChangeQueueCapacity(ui64 cookie) const {
-    const ui64 sizeLimit = AppData()->DataShardConfig.GetChangesQueueItemsLimit();
+    const ui64 sizeLimit = GetChangesQueueItemsLimit();
     if (sizeLimit < ChangesQueue.size()) {
         return 0;
     }
@@ -1331,7 +1335,7 @@ ui32 TDataShard::GetFreeChangeQueueCapacity(ui64 cookie) const {
 }
 
 ui64 TDataShard::ReserveChangeQueueCapacity(ui32 capacity) {
-    const ui64 sizeLimit = AppData()->DataShardConfig.GetChangesQueueItemsLimit();
+    const ui64 sizeLimit = GetChangesQueueItemsLimit();
     if (Max<ui64>(sizeLimit / 2, 1) < ChangeQueueReservedCapacity) {
         return 0;
     }
@@ -1604,7 +1608,11 @@ void TDataShard::ScheduleRemoveLockChanges(ui64 lockId) {
     }
 }
 
-void TDataShard::ScheduleRemoveAbandonedLockChanges() {
+bool TDataShard::ShouldKeepStagedIndexChanges(const NTable::TDatabase& db, const TUserTable& table, ui64 writeTxId) const {
+    return table.IsReplicated() && (State == TShardState::SplitDstReceivingSnapshot || db.HasOpenTx(table.LocalTid, writeTxId));
+}
+
+void TDataShard::ScheduleRemoveAbandonedLockChanges(const NTable::TDatabase& db) {
     bool wasEmpty = PendingLockChangeRecordsToRemove.empty();
 
     for (const auto& pr : LockChangeRecords) {
@@ -1624,6 +1632,13 @@ void TDataShard::ScheduleRemoveAbandonedLockChanges() {
         if (VolatileTxManager.FindByCommitTxId(lockId)) {
             // Skip lock changes attached to volatile transactions
             continue;
+        }
+
+        if (!pr.second.Changes.empty()) {
+            const auto table = FindUserTable(pr.second.Changes.front().TableId);
+            if (table && ShouldKeepStagedIndexChanges(db, *table, lockId)) {
+                continue;
+            }
         }
 
         PendingLockChangeRecordsToRemove.push_back(lockId);
@@ -3319,7 +3334,13 @@ bool TDataShard::CheckDataTxRejectAndReply(const NEvents::TDataEvents::TEvWrite:
                 status = NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED;
                 break;
             case NKikimrTxDataShard::TEvProposeTransactionResult::ERROR:
-                if ((rejectReasons & ERejectReasons::WrongState) != ERejectReasons::None) {
+                // A shard that is in the process of being dropped (e.g. the old
+                // impl table of an index being atomically replaced) is a transient
+                // wrong-shard-state condition: the client must re-resolve and retry,
+                // exactly like the pre/offline case above. Reporting it as a fatal
+                // STATUS_INTERNAL_ERROR makes it non-retryable and surfaces spurious
+                // 500s to concurrent writers during the swap.
+                if ((rejectReasons & (ERejectReasons::WrongState | ERejectReasons::Dropping)) != ERejectReasons::None) {
                     status = NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE;
                 } else {
                     status = NKikimrDataEvents::TEvWriteResult::STATUS_INTERNAL_ERROR;
@@ -3440,8 +3461,9 @@ void TDataShard::Handle(TEvDataShard::TEvProposeTransactionAttach::TPtr &ev, con
         op = Pipeline.FindCompletingOp(txId);
     }
 
-    if (op && op->GetTarget() == ev->Sender && !op->IsImmediate() && op->HasStoredFlag() && !op->HasResultSentFlag()) {
-        // This transaction is expected to send reply eventually
+    // A volatile prepare may send PREPARED before its completion callback sets Stored.
+    if (op && op->GetTarget() == ev->Sender && !op->IsImmediate()
+            && (op->HasStoredFlag() || op->HasVolatilePrepareFlag()) && !op->HasResultSentFlag()) {
         status = NKikimrProto::OK;
     }
 
@@ -4151,9 +4173,8 @@ bool TDataShard::CheckTxNeedWait(const NEvents::TDataEvents::TEvWrite::TPtr& ev)
 }
 
 bool TDataShard::CheckChangesQueueOverflow(ui64 cookie) const {
-    const auto* appData = AppData();
-    const auto sizeLimit = appData->DataShardConfig.GetChangesQueueItemsLimit();
-    const auto bytesLimit = appData->DataShardConfig.GetChangesQueueBytesLimit();
+    const auto sizeLimit = GetChangesQueueItemsLimit();
+    const auto bytesLimit = GetChangesQueueBytesLimit();
 
     ui32 reserved = ChangeQueueReservedCapacity;
     if (auto it = ChangeQueueReservations.find(cookie); it != ChangeQueueReservations.end()) {
@@ -4165,9 +4186,8 @@ bool TDataShard::CheckChangesQueueOverflow(ui64 cookie) const {
 
 void TDataShard::CheckChangesQueueNoOverflow(ui64 cookie) {
     if (OverloadSubscribersByReason[RejectReasonIndex(ERejectReason::ChangesQueueOverflow)]) {
-        const auto* appData = AppData();
-        const auto sizeLimit = appData->DataShardConfig.GetChangesQueueItemsLimit();
-        const auto bytesLimit = appData->DataShardConfig.GetChangesQueueBytesLimit();
+        const auto sizeLimit = GetChangesQueueItemsLimit();
+        const auto bytesLimit = GetChangesQueueBytesLimit();
 
         ui32 reserved = ChangeQueueReservedCapacity;
         if (auto it = ChangeQueueReservations.find(cookie); it != ChangeQueueReservations.end()) {
@@ -4178,6 +4198,22 @@ void TDataShard::CheckChangesQueueNoOverflow(ui64 cookie) {
             NotifyOverloadSubscribers(ERejectReason::ChangesQueueOverflow);
         }
     }
+}
+
+ui64 TDataShard::GetChangesQueueItemsLimit() const {
+    if (const ui64 limitOverride = ChangesQueueItemsLimit; limitOverride > 0) {
+        return limitOverride;
+    }
+
+    return AppData()->DataShardConfig.GetChangesQueueItemsLimit();
+}
+
+ui64 TDataShard::GetChangesQueueBytesLimit() const {
+    if (const ui64 limitOverride = ChangesQueueBytesLimit; limitOverride > 0) {
+        return limitOverride;
+    }
+
+    return AppData()->DataShardConfig.GetChangesQueueBytesLimit();
 }
 
 void TDataShard::SendTableInfoToCountersAggregator(const TActorContext &ctx) {
@@ -4220,6 +4256,7 @@ void TDataShard::DoPeriodicTasks(const TActorContext &ctx) {
     UpdateLagCounters(ctx);
     SetCounter(COUNTER_LOCKS_TRACKING_ONLY, SysLocks.TrackingOnlyLocksCount());
     UpdateChangeExchangeLag(ctx.Now());
+    CheckChangesQueueNoOverflow();
     UpdateTableStats(ctx);
     SendPeriodicTableStats(ctx);
 

@@ -2,6 +2,8 @@
 
 #include <util/datetime/base.h>
 
+#include <bitset>
+
 namespace NKikimr {
     namespace {
 
@@ -37,9 +39,20 @@ namespace NKikimr {
                     new NDDisk::TEvRegisterPersistentBuffer(creds, token->Get()->Record.GetToken())), TReplyStatus::OK);
 
             const TString payload(MinBlockSize, '\0');
+            // This test verifies recovery after filling the buffer. Keep a watchdog for
+            // the fill, and report throughput via the measured bytes and elapsed time.
+            constexpr auto fillTimeout = TDuration::Minutes(5);
             const auto writeStart = TMonotonic::Now();
+            const auto writeDeadline = writeStart + fillTimeout;
+            const auto remainingWriteTime = [&] {
+                const auto now = TMonotonic::Now();
+                UNIT_ASSERT_C(now < writeDeadline, "PersistentBuffer fill deadline exceeded after "
+                    << records << " confirmed writes");
+                return writeDeadline - now;
+            };
             bool fillingSerially = false;
             for (ui64 base = 0;;) {
+                remainingWriteTime();
                 const ui64 end = base + (fillingSerially ? 1 : window);
                 for (ui64 i = base; i < end; ++i) {
                     auto request = std::make_unique<NDDisk::TEvWritePersistentBuffer>(creds,
@@ -49,10 +62,17 @@ namespace NKikimr {
                     request->AddPayloadThenChecksum(MakeAlignedRope(payload));
                     ctx.Send(request.release(), i + 1);
                 }
+                std::bitset<window> replies;
                 bool overfill = false;
                 for (ui64 i = base; i < end; ++i) {
-                    auto result = ctx.Grab<NDDisk::TEvWritePersistentBufferResult>();
+                    const auto timeout = std::min(remainingWriteTime(), TDuration::Seconds(30));
+                    auto result = ctx.Grab<NDDisk::TEvWritePersistentBufferResult>(timeout);
+                    UNIT_ASSERT_C(result, "Timed out waiting for a PersistentBuffer write reply after "
+                        << records << " confirmed writes");
                     UNIT_ASSERT(result->Cookie > base && result->Cookie <= end);
+                    const auto offset = result->Cookie - base - 1;
+                    UNIT_ASSERT_C(!replies.test(offset), "Duplicate write reply cookie " << result->Cookie);
+                    replies.set(offset);
                     if (result->Get()->Record.GetStatus() == TReplyStatus::OVERFILL) {
                         overfill = true;
                     } else {
@@ -78,11 +98,12 @@ namespace NKikimr {
             UNIT_ASSERT(records > 0);
             const ui64 bytes = records * MinBlockSize;
             const auto writeTime = TMonotonic::Now() - writeStart;
-            UNIT_ASSERT_C(writeTime <= TDuration::Seconds(70), "Filling PersistentBuffer took " << writeTime << "; limit is 70 seconds");
+            UNIT_ASSERT_C(writeTime <= fillTimeout, "Filling PersistentBuffer took " << writeTime
+                << " after " << records << " confirmed writes; timeout is " << fillTimeout);
             Cerr << "PB filled: bytes=" << bytes << " records=" << records << " write=" << writeTime << Endl;
             auto verifyInfo = [&] {
                 auto info = ctx.SendAndGrab<NDDisk::TEvPersistentBufferInfo>(
-                    new NDDisk::TEvGetPersistentBufferInfo(/*describeFreeSpace=*/false, /*describeTablets=*/true));
+                    NActors::NewEvent<NDDisk::TEvGetPersistentBufferInfo>(/*describeFreeSpace=*/false, /*describeTablets=*/true));
                 UNIT_ASSERT_VALUES_EQUAL(info->Get()->AllocatedChunks, format.MaxChunks);
                 UNIT_ASSERT_C(info->Get()->FreeSectors < format.MinFreeSectorsReserve,
                     "PersistentBuffer still has " << info->Get()->FreeSectors

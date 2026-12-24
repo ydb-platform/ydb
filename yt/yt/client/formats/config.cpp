@@ -365,7 +365,8 @@ void TArrowFormatConfig::Register(TRegistrar registrar)
 
     registrar.Postprocessor([] (TThis* config) {
         if (config->UseColumnarBatch && config->EnableComplexTypes) {
-            THROW_ERROR_EXCEPTION("Arrow format options \"use_columnar_batch\" and "
+            THROW_ERROR_EXCEPTION(
+                "Arrow format options \"use_columnar_batch\" and "
                 "\"enable_complex_types\" cannot be combined");
         }
     });

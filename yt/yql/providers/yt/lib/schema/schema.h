@@ -1,6 +1,6 @@
 #pragma once
 
-#include <yql/essentials/providers/common/codec/yql_codec_type_flags.h>
+#include <yql/essentials/providers/common/codec/type_flags/yql_codec_type_flags.h>
 
 #include <yt/cpp/mapreduce/interface/common.h>
 
@@ -13,8 +13,6 @@
 #include <utility>
 
 namespace NYql {
-
-class TTypeAnnotationNode;
 
 struct TYTSortInfo {
     TVector<std::pair<TString, int>> Keys;
@@ -30,7 +28,7 @@ bool ValidateTableSchema(const TString& tableName, const NYT::TNode& attributes,
 void MergeInferredSchemeWithSort(NYT::TNode& schema, TYTSortInfo& sortInfo);
 NYT::TTableSchema RowSpecToYTSchema(const NYT::TNode& rowSpec, ui64 nativeTypeCompatibility, const NYT::TNode& columnGroupsSpec = {});
 NYT::TSortColumns ToYTSortColumns(const TVector<std::pair<TString, bool>>& sortColumns);
-TString GetTypeV3String(const TTypeAnnotationNode& type, ui64 nativeTypeCompatibility = NTCF_ALL);
+NYT::TNode RowSpecYqlTypeToYtComplexType(const NYT::TNode& rowSpecType, ui64 nativeYtTypeFlags);
 TString GetColumnGroupSpecFromSchema(const NYT::TNode& schema);
 TMap<TString, TString> GetExpressionColumnsFromSchema(const NYT::TNode& schema);
 

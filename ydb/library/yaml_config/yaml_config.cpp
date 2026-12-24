@@ -168,10 +168,6 @@ public:
     bool VerifyMainConfig(const TString&) const override {
         return true;
     };
-
-    bool VerifyStorageConfig(const TString&) const override {
-        return true;
-    }
 };
 
 

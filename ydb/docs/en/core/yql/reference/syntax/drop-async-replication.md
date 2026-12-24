@@ -1,20 +1,23 @@
 # DROP ASYNC REPLICATION
 
-The `DROP ASYNC REPLICATION` statement deletes an [asynchronous replication](../../../concepts/async-replication.md) instance. When an asynchronous replication instance is [deleted](../../../concepts/async-replication.md#drop), the following objects are also deleted:
+The `DROP ASYNC REPLICATION` statement deletes an [asynchronous replication](../../../concepts/async-replication.md) instance. When an asynchronous replication instance is [deleted](../../../concepts/async-replication.md#drop), the following objects may also be deleted:
 
-* automatically created [streams of changes](../../../concepts/glossary.md#changefeed)
+* automatically created [changefeeds](../../../concepts/glossary.md#changefeed) (by default)
 * [replicas](../../../concepts/glossary.md#replica-object) (optionally)
 
 ## Syntax {#syntax}
 
 ```yql
-DROP ASYNC REPLICATION <name> [CASCADE]
+DROP ASYNC REPLICATION <name> [CASCADE] [FORCE];
 ```
 
 ### Parameters
 
 * `name` — the name of the asynchronous replication instance.
 * `CASCADE` — cascaded deletion of the replicas that were created for a given asynchronous replication instance.
+* `FORCE` — skips the removal of changefeeds on the source. Use `FORCE` if the source is unavailable. When you regain access, manually remove any remaining changefeeds created for this replication instance.
+
+If a `DROP ASYNC REPLICATION` statement is already waiting for the source to respond, run the same statement again with `FORCE` appended. If the original statement included `CASCADE`, keep it before `FORCE`.
 
 ## Examples {#examples}
 
@@ -39,6 +42,18 @@ The following statement drops an asynchronous replication instance, the automati
 
 ```yql
 DROP ASYNC REPLICATION my_replication CASCADE;
+```
+
+The following statement drops `my_replication` when the source is unavailable and preserves the `replica_table` table.
+
+```yql
+DROP ASYNC REPLICATION my_replication FORCE;
+```
+
+The following statement drops both `my_replication` and the `replica_table` table when the source is unavailable.
+
+```yql
+DROP ASYNC REPLICATION my_replication CASCADE FORCE;
 ```
 
 ## See also

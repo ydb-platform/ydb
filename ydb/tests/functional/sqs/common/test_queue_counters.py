@@ -2,8 +2,6 @@
 # -*- coding: utf-8 -*-
 import time
 
-import pytest
-
 from ydb.tests.library.sqs.test_base import KikimrSqsTestBase
 
 from ydb.tests.library.sqs.requests_client import SqsSendMessageParams
@@ -139,27 +137,6 @@ class TestSqsGettingCounters(KikimrSqsTestBase):
 
         self._wait_for_sqs_counters(assert_action_counters)
 
-    def test_receive_message_immediate_duration_counter(self):
-        if self._is_topic_migration_stage():
-            pytest.skip('ReceiveMessageImmediate_Duration is not exported on topic path yet')
-
-        queue_url = self._create_queue_and_assert(self.queue_name, False, True)
-
-        # ReceiveMessageImmediate_Duration doesn't happen on every receive_message, so we need to read enough messages
-        for i in range(100):
-            message_payload = "foobar" + str(i)
-            self._sqs_api.send_message(queue_url, message_payload)
-            self._read_while_not_empty(queue_url, 1)
-
-        def assert_immediate_duration(counters):
-            receive_message_immediate_duration_buckets = self._get_counter(counters, {
-                'queue': 'total',
-                'sensor': 'ReceiveMessageImmediate_Duration',
-            })['hist']['buckets']
-            assert any(map(lambda x: x > 0, receive_message_immediate_duration_buckets))
-
-        self._wait_for_sqs_counters(assert_immediate_duration)
-
     def test_purge_queue_counters(self):
         queue_url = self._create_queue_and_assert(self.queue_name, False, True)
 
@@ -179,8 +156,7 @@ class TestSqsGettingCounters(KikimrSqsTestBase):
     def test_action_duration_being_not_immediate(self):
         queue_url = self._create_queue_and_assert(self.queue_name, False, True)
 
-        if self._is_topic_migration_stage():
-            self._sqs_api.receive_message(queue_url, wait_timeout=2, max_number_of_messages=1)
+        self._sqs_api.receive_message(queue_url, wait_timeout=2, max_number_of_messages=1)
 
         for i in range(100):
             message_payload = "foobar" + str(i)

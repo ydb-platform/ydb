@@ -223,7 +223,7 @@ public:
                 {"bufferActorId", BufferActorId},
                 {"traceId", TraceId()});
 
-            auto event = std::make_unique<NKikimr::NKqp::TEvKqpBuffer::TEvCommit>();
+            auto event = NActors::MakeEventUnique<NKikimr::NKqp::TEvKqpBuffer::TEvCommit>();
             event->ExecuterActorId = SelfId();
             event->TxId = TxId;
             Send<ESendingType::Tail>(
@@ -243,7 +243,7 @@ public:
                 {"bufferActorId", BufferActorId},
                 {"traceId", TraceId()});
 
-            auto event = std::make_unique<NKikimr::NKqp::TEvKqpBuffer::TEvRollback>();
+            auto event = NActors::MakeEventUnique<NKikimr::NKqp::TEvKqpBuffer::TEvRollback>();
             event->ExecuterActorId = SelfId();
             Send<ESendingType::Tail>(
                 BufferActorId,
@@ -262,7 +262,7 @@ public:
                 {"bufferActorId", BufferActorId},
                 {"traceId", TraceId()});
 
-            auto event = std::make_unique<NKikimr::NKqp::TEvKqpBuffer::TEvFlush>();
+            auto event = NActors::MakeEventUnique<NKikimr::NKqp::TEvKqpBuffer::TEvFlush>();
             event->ExecuterActorId = SelfId();
             Send<ESendingType::Tail>(
                 BufferActorId,
@@ -602,7 +602,7 @@ private:
         const auto& requestContext = GetUserRequestContext();
         CreateStreamingQueryController();
 
-        auto scriptExternalEffect = std::make_unique<TEvSaveScriptExternalEffectRequest>(requestContext->CustomerSuppliedId);
+        auto scriptExternalEffect = NActors::MakeEventUnique<TEvSaveScriptExternalEffectRequest>(requestContext->CustomerSuppliedId);
         for (const auto& transaction : Request.Transactions) {
             for (const auto& secretName : transaction.Body->GetSecretNames()) {
                 SecretSnapshotRequired = true;
@@ -850,7 +850,7 @@ private:
 
         const auto runScriptActorId = GetUserRequestContext()->RunScriptActorId;
         Y_ENSURE(runScriptActorId);
-        this->Send(runScriptActorId, new TEvSaveScriptPhysicalGraphRequest(*Request.QueryPhysicalGraph));
+        this->Send(runScriptActorId, NActors::NewEvent<TEvSaveScriptPhysicalGraphRequest>(*Request.QueryPhysicalGraph));
         Become(&TKqpDataExecuter::WaitResolveState);
     }
 
@@ -930,7 +930,8 @@ private:
                     .PeerActorType = "TLongTxService",
                 });
             auto longTxService = NLongTxService::MakeLongTxServiceID(SelfId().NodeId());
-            Send(longTxService, new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(Database, TableIdsForSnapshot),
+            Send(longTxService, NActors::NewEvent<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
+                Database, TableIdsForSnapshot, GetUserRequestContext()->SessionId),
                 0, 0, ExecuterStateSpan.GetTraceId());
 
             YDB_LOG_TRACE("Create temporary mvcc snapshot, become WaitSnapshotState",
@@ -1116,10 +1117,10 @@ private:
         Counters->TxProxyMon->TxTotalTimeHgram->Collect(totalTime.MilliSeconds());
         Counters->TxProxyMon->TxExecuteTimeHgram->Collect(totalTime.MilliSeconds());
 
-        Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvUnlink(0));
+        Send(MakePipePerNodeCacheID(false), NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
 
         if (GetUseFollowers()) {
-            Send(MakePipePerNodeCacheID(true), new TEvPipeCache::TEvUnlink(0));
+            Send(MakePipePerNodeCacheID(true), NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
         }
 
         TBase::PassAway();

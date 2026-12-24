@@ -2,6 +2,7 @@
 
 #include <ydb/library/workload/benchmark_base/workload.h_serialized.h>
 #include <ydb/public/lib/scheme_types/scheme_type_id.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/library/workload/abstract/colors.h>
 
 #include <library/cpp/resource/resource.h>
@@ -28,29 +29,44 @@ TTpcBaseWorkloadParams::EFloatMode TTpcBaseWorkloadGenerator::DetectFloatMode() 
     if (!session.IsSuccess()) {
         ythrow yexception() << "Cannot create session: " << session.GetIssues().ToString() << Endl;
     }
-    const auto tableDescr = session.GetSession().DescribeTable(Params.GetFullTableName(table.c_str())).ExtractValueSync();
+    const auto path = Params.GetFullTableName(table.c_str());
+    const auto tableDescr = session.GetSession().DescribeTable(path).ExtractValueSync();
     if (!tableDescr.IsSuccess()) {
-        auto issues = tableDescr.GetIssues();
-        ythrow yexception() << "Cannot descibe table " << table << ": " << tableDescr.GetIssues().ToString() << Endl;
+        ythrow yexception() << "Cannot describe table " << path << ": " << tableDescr.GetIssues().ToString();
     }
-    for (const auto& col:tableDescr.GetTableDescription().GetTableColumns()) {
-        if (col.Name != column) {
-            continue;
-        }
-        NYdb::TTypeParser type(col.Type);
+
+    const auto floatMode = [&column](const NYdb::TType& columnType) {
+        NYdb::TTypeParser type(columnType);
         if (type.GetKind() == NYdb::TTypeParser::ETypeKind::Optional) {
             type.OpenOptional();
         }
-        switch (type.GetKind()) {
-        case NYdb::TTypeParser::ETypeKind::Decimal: {
+        if (type.GetKind() == NYdb::TTypeParser::ETypeKind::Decimal) {
             return TTpcBaseWorkloadParams::EFloatMode::DECIMAL;
         }
-        case NYdb::TTypeParser::ETypeKind::Primitive:
-            if (type.GetPrimitive() == NYdb::EPrimitiveType::Double || type.GetPrimitive() == NYdb::EPrimitiveType::Float) {
-                return TTpcBaseWorkloadParams::EFloatMode::DOUBLE;
+        if (type.GetKind() == NYdb::TTypeParser::ETypeKind::Primitive &&
+            (type.GetPrimitive() == NYdb::EPrimitiveType::Double || type.GetPrimitive() == NYdb::EPrimitiveType::Float)) {
+            return TTpcBaseWorkloadParams::EFloatMode::DOUBLE;
+        }
+        ythrow yexception() << "Invalid column " << column << " type: " << columnType.ToString();
+    };
+
+    // DescribeTable returns the scheme entry but no columns for external tables.
+    if (tableDescr.GetEntry().Type == NYdb::NScheme::ESchemeEntryType::ExternalTable) {
+        const auto result = session.GetSession().DescribeExternalTable(path).ExtractValueSync();
+        if (!result.IsSuccess()) {
+            ythrow yexception() << "Cannot describe external table " << path << ": " << result.GetIssues().ToString();
+        }
+        const auto description = result.GetExternalTableDescription();
+        for (const auto& col : NYdb::TProtoAccessor::GetProto(description).columns()) {
+            if (col.name() == column) {
+                return floatMode(NYdb::TType(col.type()));
             }
-        default:
-            ythrow yexception() << "Invalid column " << column << " type: " << col.Type.ToString();
+        }
+    } else {
+        for (const auto& col : tableDescr.GetTableDescription().GetTableColumns()) {
+            if (col.Name == column) {
+                return floatMode(col.Type);
+            }
         }
     }
     ythrow yexception() << "There is no column " << column << " in table " << table;

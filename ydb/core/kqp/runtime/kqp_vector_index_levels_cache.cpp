@@ -104,22 +104,22 @@ public:
 
     void UpdateCacheSize() {
         i64 maxCurrentSizeBytes = Cache_->MaxBytes();
-        i64 leftBytes = static_cast<i64>(maxCurrentSizeBytes) - static_cast<i64>(Cache_->Bytes());
+        ui64 maxAllowedSizeBytes = RmConfig.GetKqpLevelCacheMaxSizeBytes();
         ui64 increaseBatchSize = RmConfig.GetKqpLevelCacheIncreaseBatchSizeBytes();
 
-        ui64 maxAllowedSizeBytes = RmConfig.GetKqpLevelCacheMaxSizeBytes();
+        Cache_->SetEnabled(maxAllowedSizeBytes > 0);
 
-        if ((maxCurrentSizeBytes == 0 || leftBytes < static_cast<i64>(increaseBatchSize))
-            && static_cast<ui64>(maxCurrentSizeBytes) + increaseBatchSize <= maxAllowedSizeBytes) {
-
-            auto res = ResourceManager->AllocateResources(*Tx, 1, NRm::TKqpResourcesRequest{.Memory=increaseBatchSize});
+        if (Cache_->HasPut() && static_cast<ui64>(maxCurrentSizeBytes) < maxAllowedSizeBytes) {
+            ui64 maxIncrease = maxAllowedSizeBytes - static_cast<ui64>(maxCurrentSizeBytes);
+            increaseBatchSize = increaseBatchSize < maxIncrease ? increaseBatchSize : maxIncrease;
+            auto res = ResourceManager->AllocateResources(*Tx, 1, NRm::TKqpResourcesRequest{.Memory = increaseBatchSize});
             if (res) {
                 Cache_->SetMaxBytes(maxCurrentSizeBytes + increaseBatchSize);
+                Cache_->ResetHasPut();
                 YDB_LOG_NOTICE("Vector index levels cache max size increased",
                     {"newMaxSize", HumanReadableSize(maxCurrentSizeBytes + increaseBatchSize, ESizeFormat::SF_BYTES)},
                     {"previousMaxSize", HumanReadableSize(maxCurrentSizeBytes, ESizeFormat::SF_BYTES)});
             }
-
         } else if (maxAllowedSizeBytes < static_cast<ui64>(maxCurrentSizeBytes)) {
             ui64 deficit = static_cast<ui64>(maxCurrentSizeBytes) - maxAllowedSizeBytes;
             ui64 change = std::min(increaseBatchSize, deficit);
@@ -174,20 +174,11 @@ void TVectorIndexLevelsCache::Put(const TPathId& tableId, const TString& seriali
         lastClusterId = clusterId;
     }
     if (!sorted) {
-        // Sort them
-        TVector<size_t> indexes;
-        indexes.reserve(data->BatchRows.Size());
-        for (size_t i = 0; i < data->BatchRows.Size(); i++) {
-            indexes.push_back(i);
-        }
-        std::sort(indexes.begin(), indexes.end(), [&](size_t a, size_t b) -> bool {
-            return data->BatchRows[a][0].AsValue<ui64>() < data->BatchRows[b][0].AsValue<ui64>();
-        });
-        TOwnedCellVecBatch sorted;
-        for (size_t i: indexes) {
-            sorted.Append(data->BatchRows[i]);
-        }
-        data->BatchRows = std::move(sorted);
+        // Reorder only row references; cell data stays in the original pool.
+        std::sort(data->BatchRows.begin(), data->BatchRows.end(),
+            [](TConstArrayRef<TCell> a, TConstArrayRef<TCell> b) {
+                return a[0].AsValue<ui64>() < b[0].AsValue<ui64>();
+            });
     }
 
     TWriteGuard guard(Lock_);
@@ -199,6 +190,10 @@ void TVectorIndexLevelsCache::Put(const TPathId& tableId, const TString& seriali
     }
 
     const size_t bytes = EstimateCachedDataBytes(*data);
+    HasPut_.store(true);
+    if (bytes > MaxCacheBytes_.load()) {
+        return;
+    }
     Evict(bytes);
     Cache_.Insert(key, TLevelTableCacheEntry(std::move(data), bytes));
     BytesTotal_ += bytes;

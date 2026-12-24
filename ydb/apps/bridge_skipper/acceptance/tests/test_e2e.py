@@ -38,6 +38,16 @@ def metric(text, name, **labels):
     return values[0]
 
 
+class MutationAssertionTest(unittest.TestCase):
+    def test_rejects_duplicate_pile_update(self):
+        event = {
+            "method": BRIDGE_UPDATE,
+            "summary": "updates=[b=PRIMARY, b=DISCONNECTED] quorum=[] expected_generation=42",
+        }
+        with self.assertRaisesRegex(AssertionError, "duplicate pile update"):
+            assert_mutation(event, 42, {"b": "DISCONNECTED"})
+
+
 class ExecutableCase(unittest.IsolatedAsyncioTestCase):
     async def make(self, start=True, **options):
         output_root = yatest.common.output_ram_drive_path() or yatest.common.output_path()
@@ -61,6 +71,19 @@ class ExecutableTest(ExecutableCase):
         e.controller.config_path.write_text(json.dumps(e.controller.config))
         await e.controller.start()
         await self.scrape(e)
+
+        # The listener can serve requests before the controller finishes starting.
+        def startup_logged():
+            with e.controller.log_path.open("rb") as log:
+                for line in log:
+                    if not line.endswith(b"\n"):
+                        return False
+                    record = json.loads(line)
+                    if record.get("component") == "BRIDGE_SKIPPER" and record.get("event") == "startup":
+                        return True
+            return False
+
+        await wait(startup_logged, "Bridge Skipper startup log record", timeout=15)
         await e.controller.stop()
         self.assertEqual(e.controller.process.returncode, 0, e.controller.log_path.read_text())
         records = [json.loads(line) for line in e.controller.log_path.read_text().splitlines()]
@@ -83,6 +106,7 @@ class ExecutableTest(ExecutableCase):
             status, _, headers = await asyncio.to_thread(http_request, e.controller.url + "/?mode=auto", method)
             self.assertEqual(status, 200)
             self.assertEqual(headers.get("Cache-Control"), "no-store")
+            self.assertEqual(headers.get("cache-control"), "no-store")
             observed = await e.controller.state()
             self.assertEqual((observed["mode"], observed["mode_revision"]), ("observe", mode_revision))
         status, exported, headers = await asyncio.to_thread(
@@ -137,9 +161,14 @@ class ExecutableTest(ExecutableCase):
         state = await e.healthy()
         body = {"mode": "manual", "expected_boot_id": state["controller_boot_id"],
                 "expected_mode_revision": state["mode_revision"], "request_id": uuid.uuid4().hex}
+        # Let both requests finish before an error can trigger environment cleanup.
         results = await asyncio.gather(
             e.controller.raw_post("/api/mode", body),
-            e.controller.raw_post("/api/mode", dict(body, request_id=uuid.uuid4().hex)))
+            e.controller.raw_post("/api/mode", dict(body, request_id=uuid.uuid4().hex)),
+            return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
         self.assertEqual(sorted(status for status, _, _ in results), [200, 409])
         await e.controller.stop()
         await e.controller.start()
@@ -233,7 +262,15 @@ class ExecutableTest(ExecutableCase):
         await e.control("a", "/failpoints", all=True, method=BRIDGE_UPDATE,
                         stage="after_commit", action="unavailable", once=True)
         await e.blame("b")
-        await e.mutation(generation, {"b": "DISCONNECTED"})
+        mutations = await e.mutation(generation, {"b": "DISCONNECTED"})
+        await wait(lambda: any(
+            event["kind"] == "failpoint.hit"
+            and event["rpc_id"] == mutations[0]["rpc_id"]
+            and event["method"] == BRIDGE_UPDATE
+            and event["stage"] == "after_commit"
+            and event["action"] == "unavailable"
+            for event in e.events()
+        ), "lost UpdateClusterState reply after commit")
         state = await e.controller.until(
             lambda state: state["pending_mutation"] is None
             and state["view"] and int(state["view"]["generation"]) > generation, "pending cleared at G+1")
@@ -307,10 +344,12 @@ class ExecutableTest(ExecutableCase):
         await e.cluster.kill("b")
         await e.control("a", "/followups", release=["suspend"])
         await e.controller.start()
-        state = await e.controller.until(lambda state: state["decision"]["blocker"] == "SUSPENDED_PILE_LOST",
-                                         "suspended maintenance dead end")
+        await e.controller.until(lambda state: state["decision"]["blocker"] == "SUSPENDED_PILE_LOST",
+                                 "suspended maintenance dead end")
         before = e.mutations()
         await e.controller.set_mode("auto")
+        state = await e.controller.until(lambda state: state["mode"] == "auto", "snapshot in Auto")
+        self.assertEqual(state["decision"]["blocker"], "SUSPENDED_PILE_LOST")
         self.assertEqual(state["view"]["piles"], [
             {"name": "a", "state": "PRIMARY"}, {"name": "b", "state": "SUSPENDED"}])
         await e.quiet(4)

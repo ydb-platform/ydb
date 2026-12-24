@@ -164,6 +164,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
     auto* removed = replication.FindTarget(targetId);
     // Members are rows of this target only; nothing else erases them once it is gone.
     EraseSchemaBarrier(db, {rid, targetId});
+    TargetsWithDeferredSchemaReport.erase({rid, targetId});
     const auto* removedObject = FindSchemaObject(replication, *removed);
     if (removedObject && removedObject->TargetId == targetId && replication.GetState() != TReplication::EState::Removing
         && HasIndexTargets(replication, *removed))
@@ -210,6 +211,10 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
         }
         IndexBuilds.erase(build);
     }
+    if (const auto actor = IndexReadyActors.find(key); actor != IndexReadyActors.end()) {
+        Send(actor->second, new TEvents::TEvPoison());
+        IndexReadyActors.erase(actor);
+    }
     for (auto it = IndexBuildProgress.begin(); it != IndexBuildProgress.end();) {
         if (it->first.ReplicationId() == rid && it->first.TargetId() == targetId) {
             db.Table<Schema::IndexBuildWorkers>().Key(rid, targetId, it->first.WorkerId()).Delete();
@@ -224,6 +229,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
         object->RemovalRetryAfter = {};
         object->RemovalRetryDelay = {};
         object->RemovalAttemptDelayed = false;
+        replication.GetSchemaSync().Identified.erase(targetId);
         if (object->State == ESchemaObjectState::Dropping) {
             EraseSchemaObject(db, rid, object->Id);
             replication.GetSchemaSync().Objects.erase(object->Id);

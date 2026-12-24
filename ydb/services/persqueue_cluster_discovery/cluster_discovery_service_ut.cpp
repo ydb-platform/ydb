@@ -1446,6 +1446,64 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
             WriteSessionClusters::CLIENT_PREFERENCE);
     }
 
+    Y_UNIT_TEST(TestLocalClusterOnly) {
+        TPQCDServer server;
+        server.SetNetDataViaFile("::1/128\tfancy_datacenter");
+        server.MutableSettings().FeatureFlags.SetEnablePQClusterDiscoveryLocalOnly(true);
+        server.Run();
+
+        server.PQClient().InitRoot();
+        server.PQClient().InitDCs(NPersQueueTests::DEFAULT_CLUSTERS_LIST, "dc1");
+        server.WaitUntilHealthy();
+
+        TFancyGRpcWrapper wrapper(server.GrpcPort());
+        wrapper.WaitForExactClustersDataVersion(1);
+
+        ClusterInfo c1Info;
+        c1Info.set_name("dc1");
+        c1Info.set_endpoint("localhost");
+        c1Info.set_available(true);
+
+        {
+            DiscoverClustersRequest request;
+            request.add_read_sessions()->mutable_all_original();
+            auto* writeSessionParams = request.add_write_sessions();
+            writeSessionParams->set_topic("topic12");
+            writeSessionParams->set_source_id("topic1.log");
+            writeSessionParams->set_partition_group(42);
+
+            DiscoverClustersResult result;
+            CallPQCDAndAssert(wrapper, request, result, 1, 1, 1);
+
+            const auto& writeSessionClusters = result.write_sessions_clusters(0);
+            UNIT_ASSERT_VALUES_EQUAL(writeSessionClusters.clusters_size(), 1);
+            VerifyEqualClusterInfo(writeSessionClusters.clusters(0), c1Info);
+
+            const auto& readSessionClusters = result.read_sessions_clusters(0);
+            UNIT_ASSERT_VALUES_EQUAL(readSessionClusters.clusters_size(), 1);
+            VerifyEqualClusterInfo(readSessionClusters.clusters(0), c1Info);
+        }
+        {
+            DiscoverClustersRequest request;
+            auto* writeSessionParams = request.add_write_sessions();
+            writeSessionParams->set_topic("topic");
+            writeSessionParams->set_source_id("topic1.log");
+            writeSessionParams->set_preferred_cluster_name("dc2");
+
+            DiscoverClustersResult result;
+            UNIT_ASSERT_VALUES_EQUAL(wrapper.PerformRpc(request, result), Ydb::StatusIds::BAD_REQUEST);
+        }
+        {
+            DiscoverClustersRequest request;
+            auto* readSessionParams = request.add_read_sessions();
+            readSessionParams->set_mirror_to_cluster("dc2");
+            readSessionParams->set_topic("megatopic");
+
+            DiscoverClustersResult result;
+            UNIT_ASSERT_VALUES_EQUAL(wrapper.PerformRpc(request, result), Ydb::StatusIds::BAD_REQUEST);
+        }
+    }
+
     Y_UNIT_TEST(TestHealthAndPingPages) {
         TPQCDServer server;
         server.SetNetDataViaFile("::1/128\tdc1");

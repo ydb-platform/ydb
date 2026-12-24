@@ -36,10 +36,21 @@ public:
     //! Names of all modules currently registered in the catalog.
     TVector<TString> ListModuleNames() const;
 
-    TVector<TWasmModuleArtifactPtr> ResolveModules(const TVector<TString>& moduleNames) const;
+    void RegisterNative(NYdb::NWasm::TNativeHostModulePtr module);
+    void UnregisterNative(const TString& name);
+
+    struct TResolvedModule {
+        TWasmModuleArtifactPtr Artifact;
+        TVector<NYdb::NWasm::TNativeHostModulePtr> NativeModules;
+    };
+
+    //! Resolve every guest and its providers under one lock. Native imports
+    //! are late-bound, so a provider change does not invalidate AOT code.
+    TVector<TResolvedModule> ResolveModules(const TVector<TString>& moduleNames) const;
 
 private:
     mutable TMutex Mutex_;
+    THashMap<TString, NYdb::NWasm::TNativeHostModulePtr> NativeModules_;
     THashMap<TString, TWasmModuleArtifactPtr> ByModuleName_;
 };
 

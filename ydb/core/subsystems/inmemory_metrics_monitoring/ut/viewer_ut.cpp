@@ -83,7 +83,7 @@ struct TViewerRuntime {
     }
 
     void SendRequest(ui64 cookie) {
-        Runtime.SendAsync(new IEventHandle(Viewer, Client, new NMon::TEvHttpInfo(Request), 0, cookie));
+        Runtime.SendAsync(IEventHandle::Create(Viewer, Client, NActors::NewEvent<NMon::TEvHttpInfo>(Request), 0, cookie));
     }
 
     void CheckReply(ui64 cookie, TStringBuf status) {
@@ -167,17 +167,20 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
     }
 
     Y_UNIT_TEST(SubsystemStartsAndStopsWithRuntime) {
+        constexpr ui32 BatchPoolId = 3;
         for (ui32 i = 0; i < 2; ++i) {
             TActorId endpoint;
             TTestActorRuntimeBase runtime(1, true);
             runtime.SetupNodeSubSystems = [&](ui32, TActorSystemSetup* setup) {
                 setup->RegisterSubSystem(MakeInMemoryMetricsRegistry({.MemoryBytes = 64 * 1024, .MaxLines = 8}));
                 TConfig config;
+                config.ExecutorPool = BatchPoolId;
                 config.RegisterPage = [&](TActorSystem&, const TActorId& actor) { endpoint = actor; };
                 setup->RegisterSubSystem(MakeInMemoryMetricsMonitoring(std::move(config)));
             };
             runtime.Initialize();
             UNIT_ASSERT(endpoint);
+            UNIT_ASSERT_VALUES_EQUAL(endpoint.PoolID(), BatchPoolId);
             UNIT_ASSERT(runtime.GetActorSystem(0)->GetSubSystem<TInMemoryMetricsMonitoring>());
         }
     }

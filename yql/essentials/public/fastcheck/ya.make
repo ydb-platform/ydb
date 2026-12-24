@@ -20,6 +20,7 @@ END()
 
 RECURSE(
     abi
+    metadata
 )
 
 RECURSE_FOR_TESTS(

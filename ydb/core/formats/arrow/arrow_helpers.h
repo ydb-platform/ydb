@@ -8,6 +8,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/util/compression.h>
 #include <ydb/library/accessor/accessor.h>
 #include <ydb/library/formats/arrow/arrow_helpers.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 
@@ -29,8 +30,8 @@ std::optional<ui32> FindUpperOrEqualPosition(const TArray& arr, const TValue val
     ui32 idxRight = arr.length() - 1;
     while (idxRight - idxLeft > 1) {
         const ui32 idxMiddle = 0.5 * (idxRight + idxLeft);
-        Y_ABORT_UNLESS(idxMiddle != idxRight);
-        Y_ABORT_UNLESS(idxMiddle != idxLeft);
+        YDB_ABORT_UNLESS_OR_THROW(idxMiddle != idxRight);
+        YDB_ABORT_UNLESS_OR_THROW(idxMiddle != idxLeft);
         const TValue middle = arr.Value(idxMiddle);
         if (middle < val) {
             idxLeft = idxMiddle;

@@ -1,0 +1,12 @@
+$result = YQL::ListJoinCore(
+    YQL::Iterator(YQL::Self(AsAtom('0'))), Int64,
+    ($row) -> ($row.value), Struct<value:Int64>,
+    ($row) -> ($row.value), Struct<value:Int64>,
+    ($key, $left, $right) -> (YQL::Iterator(AsList(AsStruct(AsTuple(ListLength($left), ListLength($right)) AS value))))
+);
+
+SELECT
+    *
+FROM
+    AS_TABLE(YQL::ForwardList($result))
+;

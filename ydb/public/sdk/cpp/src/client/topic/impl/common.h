@@ -6,6 +6,7 @@
 #include <ydb/public/sdk/cpp/src/client/topic/impl/transaction.h>
 
 #include <util/generic/size_literals.h>
+#include <util/random/random.h>
 #include <util/thread/pool.h>
 #include <util/system/types.h>
 #include <util/datetime/base.h>
@@ -20,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -38,6 +40,20 @@ std::string IssuesSingleLineString(const NYdb::NIssue::TIssues& issues);
 namespace NWriteSessionGrpc {
 
 inline constexpr std::string_view PARTITION_KEY_META_KEY = "__partition_key";
+inline constexpr size_t MAX_PARTITION_KEYS_SAMPLE_SIZE = 16;
+
+inline void AddPartitionKeySample(std::vector<std::string>& sample, size_t& seenKeys, const std::string& partitionKey) {
+    ++seenKeys;
+    if (sample.size() < MAX_PARTITION_KEYS_SAMPLE_SIZE) {
+        sample.push_back(partitionKey);
+    } else {
+        // Every seen key has the same probability of being included in the reservoir.
+        const auto index = RandomNumber<size_t>(seenKeys);
+        if (index < MAX_PARTITION_KEYS_SAMPLE_SIZE) {
+            sample[index] = partitionKey;
+        }
+    }
+}
 
 inline size_t GetMaxGrpcMessageSize(const TGRpcConnectionsImpl& connections) {
     // Keep the existing batching cap, but never exceed the driver's send limit.
@@ -209,24 +225,17 @@ size_t EstimateTopicWriteRequestBlockSize(
         size += ProtoWriteRequestContextFieldSize(originalMessages.front());
     }
 
-    if (block.MessageCount > 1) {
-        size_t metadataSize = 0;
-        auto message = originalMessages.begin();
-        const TInstant firstMessageCreatedAt = message->CreatedAt;
-        for (const auto& item : message->MessageMeta) {
-            metadataSize += ProtoMetadataItemFieldSize(7, item);
+    if (IsBatchCodec(static_cast<ECodec>(block.CodecID))) {
+        size_t encodedBatchSize = ProtoInt64FieldSize(1, block.OriginalSize)
+            + ProtoBytesFieldSize(2, block.Data.size())
+            + ProtoInt64FieldSize(3, block.MessageCount)
+            + ProtoInt64FieldSizeUpperBound(4)
+            + ProtoInt64FieldSizeUpperBound(5)
+            + ProtoTimestampFieldSize(7, originalMessages.front().CreatedAt);
+        for (const auto& key : block.PartitionKeysSample) {
+            encodedBatchSize += ProtoMessageFieldSize(6, key.size());
         }
-        ++message;
-        for (size_t i = 1; i < block.MessageCount; ++i) {
-            Y_ABORT_UNLESS(message != originalMessages.end());
-            for (const auto& item : message->MessageMeta) {
-                if (item.first == PARTITION_KEY_META_KEY) {
-                    metadataSize += ProtoMetadataItemFieldSize(7, item);
-                }
-            }
-            ++message;
-        }
-        return size + ProtoTopicMessageDataFieldSize(firstMessageCreatedAt, block.Data.size(), block.OriginalSize, metadataSize);
+        return size + ProtoMessageFieldSize(11, encodedBatchSize);
     }
 
     const auto& message = originalMessages.front();
@@ -461,6 +470,7 @@ struct TBaseEventInfo {
     }
 
     template <class T>
+        requires std::is_constructible_v<TEvent, T&&>
     TBaseEventInfo(T&& event)
         : Event(std::forward<T>(event))
     {}

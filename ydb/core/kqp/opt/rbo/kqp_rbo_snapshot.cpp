@@ -358,6 +358,9 @@ private:
         if (prefix.ExpectedMaxPoints) {
             proto.SetExpectedMaxPoints(*prefix.ExpectedMaxPoints);
         }
+        if (prefix.Selectivity) {
+            proto.SetSelectivity(*prefix.Selectivity);
+        }
     }
 
     void WriteRead(TOpRead& read, NKikimrKqpRbo::TRead& proto) {
@@ -481,8 +484,8 @@ private:
     void AddOperator(IOperator& op) {
         const auto& props = op.Props;
         // Physical decisions are made at CBO or later.
-        Y_ENSURE(!props.StageId && props.StageInputEdges.empty() && !props.Algorithm && !props.OrderEnforcer && !props.JoinAlgo && !props.UseBlockHashJoin
-            && !props.LeftShuffleBy && !props.RightShuffleBy, op.GetExplainName() << " has physical properties before CBO");
+        Y_ENSURE(!props.StageId && props.StageInputEdges.empty() && !props.Algorithm && !props.OrderEnforcer && !props.JoinAlgo && !props.UseBlockHashJoin,
+            op.GetExplainName() << " has physical properties before CBO");
 
         NKikimrKqpRbo::TOperator proto;
         WritePosition(op.Pos, Ctx, *proto.MutablePos());
@@ -519,6 +522,7 @@ private:
             }
             case EOperator::Join: {
                 auto& join = CastOperator<TOpJoin>(op);
+                Y_ENSURE(!join.HasShuffleRequests(), "Join has shuffle requests before CBO");
                 auto& joinProto = *proto.MutableJoin();
                 joinProto.SetKind(join.JoinKind);
                 WriteJoinKeys(join.JoinKeys, *joinProto.MutableKeys());
@@ -915,6 +919,9 @@ private:
         prefix.Columns.assign(proto.GetColumns().begin(), proto.GetColumns().end());
         if (proto.HasExpectedMaxPoints()) {
             prefix.ExpectedMaxPoints = proto.GetExpectedMaxPoints();
+        }
+        if (proto.HasSelectivity()) {
+            prefix.Selectivity = proto.GetSelectivity();
         }
         return prefix;
     }

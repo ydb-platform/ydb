@@ -1,4 +1,5 @@
 #include "yql_co.h"
+#include "yql_co_ifpresent.h"
 
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
@@ -1517,6 +1518,14 @@ bool IsOptimizerToFlowOverIteratorWithDependsAllowed(const TTypeAnnotationContex
 
 void RegisterCoFlowCallables1(TCallableOptimizerMap& map) {
     using namespace std::placeholders;
+
+    map["IfPresent"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
+        if (!IsIfPresentFixMultiusageEnabled(optCtx.Types)) {
+            return node;
+        }
+
+        return OptimizeIfPresent<EIfPresentFinalRewrite::ConvertToFlatMap>(node, ctx, *optCtx.Types, &optCtx);
+    };
 
     map["PruneKeys"] = map["PruneAdjacentKeys"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
         if (!optCtx.IsSingleUsage(node->Head())) {

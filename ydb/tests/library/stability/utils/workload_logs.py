@@ -38,13 +38,6 @@ out=__STDOUT__
 err=__STDERR__
 ( __COMMAND__ ) >"$out" 2>"$err"
 rc=$?
-if [ "$rc" -ne 0 ] && [ __INCLUDE_FAILURE_TAIL__ = yes ]; then
-    for log in "$out" "$err"; do
-        echo "Last 8192 bytes of $log:" >&2
-        tail -c 8192 "$log" >&2
-        echo >&2
-    done
-fi
 echo "STABILITY_RC=$rc"
 echo "STABILITY_STDOUT_PATH=$out"
 echo "STABILITY_STDERR_PATH=$err"
@@ -59,6 +52,13 @@ elif [ "$stderr_bytes" -gt 0 ] && grep -a -E -v __GREP_ARGS__ "$err" | grep -q .
 nonempty=1
 fi
 echo "STABILITY_STDERR_NONEMPTY=$nonempty"
+if { [ "$rc" -ne 0 ] || [ "$nonempty" -eq 1 ]; } && [ __INCLUDE_FAILURE_TAIL__ = yes ]; then
+    for log in "$out" "$err"; do
+        echo "Last 8192 bytes of $log:" >&2
+        tail -c 8192 "$log" >&2
+        echo >&2
+    done
+fi
 if [ "$rc" -ne 0 ] || [ "$nonempty" -eq 1 ]; then
 echo STABILITY_LOGS_KEPT=1
 else
@@ -123,6 +123,14 @@ def _shell_log_paths(log_id: str, log_dir: Optional[str]) -> tuple[str, str, str
         stdout_path,
         stderr_path,
     )
+
+
+def build_workload_tail_command(log_id: str) -> str:
+    """Read only the runner-generated paths, even when the workload trailer is missing."""
+    if not _LOG_ID_RE.fullmatch(log_id):
+        raise ValueError(f"unsafe workload log id: {log_id!r}")
+    _, out, err, _, _ = _shell_log_paths(log_id, None)
+    return f"tail -v -c 8192 -- {out} {err}"
 
 
 def build_redirected_workload_command(

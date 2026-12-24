@@ -37,9 +37,20 @@ BELONGS ya.make
         Score           : 100.00
         Match type      : COPYRIGHT
     Files with this license:
-        PIL/ImageCms.py [37:39]
+        PIL/ImageCms.py [48:50]
         _imagingcms.c [4:10]
         _imagingcms.c [24:26]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 0a8aad7bdc7f01818dce2c782338c759
+BELONGS ya.make
+    License text:
+            Copyright © 2010 by Jeffrey 'Alex' Clark and contributors
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        LICENSE [8:8]
 
 KEEP     COPYRIGHT_SERVICE_LABEL 0b1a6cefd95d29e4bd258234012d9858
 BELONGS ya.make
@@ -66,17 +77,6 @@ BELONGS ya.make
     Files with this license:
         libImaging/GifEncode.c [15:16]
 
-KEEP     COPYRIGHT_SERVICE_LABEL 4828843946d1d783a46638c1d8bf2a7d
-BELONGS ya.make
-    License text:
-            Copyright © 2010-2024 by Jeffrey A. Clark (Alex) and contributors.
-    Scancode info:
-        Original SPDX id: COPYRIGHT_SERVICE_LABEL
-        Score           : 100.00
-        Match type      : COPYRIGHT
-    Files with this license:
-        LICENSE [8:8]
-
 KEEP     COPYRIGHT_SERVICE_LABEL 611ade7a20f093456feab39481a50365
 BELONGS ya.make
     License text:
@@ -88,6 +88,17 @@ BELONGS ya.make
         Match type      : COPYRIGHT
     Files with this license:
         outline.c [14:15]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 68c05cf2020ff4f280a3ef9b0831074c
+BELONGS ya.make
+    License text:
+        // Copyright 2016-2026 The Apache Software Foundation
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        libImaging/Arrow.h [19:19]
 
 KEEP     COPYRIGHT_SERVICE_LABEL 81b5c5834de84baed9e970e836634b1d
 BELONGS ya.make
@@ -109,6 +120,18 @@ BELONGS ya.make
     Files with this license:
         _imagingcms.c [4:10]
 
+KEEP     COPYRIGHT_SERVICE_LABEL 89363b19c9c55f5b729746aa7ec75748
+BELONGS ya.make
+    License text:
+        \# Copyright (c) Secret Labs AB 1997.
+        \# Copyright (c) Fredrik Lundh 1996.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        PIL/IcoImagePlugin.py [10:11]
+
 KEEP     COPYRIGHT_SERVICE_LABEL 8a0ac79681d44363d42698a89e07ccbc
 BELONGS ya.make
     License text:
@@ -118,20 +141,8 @@ BELONGS ya.make
         Score           : 100.00
         Match type      : COPYRIGHT
     Files with this license:
-        PIL/ImageCms.py [43:43]
+        PIL/ImageCms.py [54:54]
         _imagingcms.c [14:14]
-
-KEEP     COPYRIGHT_SERVICE_LABEL 8b582f434288a4b11aa579f75588fc8f
-BELONGS ya.make
-    License text:
-            Copyright © 1997-2011 by Secret Labs AB
-            Copyright © 1995-2011 by Fredrik Lundh
-    Scancode info:
-        Original SPDX id: COPYRIGHT_SERVICE_LABEL
-        Score           : 100.00
-        Match type      : COPYRIGHT
-    Files with this license:
-        LICENSE [3:4]
 
 KEEP     COPYRIGHT_SERVICE_LABEL 9143257f4a8be04059315005d5b3b5a8
 BELONGS ya.make
@@ -155,7 +166,7 @@ BELONGS ya.make
         Score           : 100.00
         Match type      : COPYRIGHT
     Files with this license:
-        PIL/ImageCms.py [11:13]
+        PIL/ImageCms.py [14:16]
 
 KEEP     COPYRIGHT_SERVICE_LABEL 9b5ffe40da4a5e7a0e520acb112c05ad
 BELONGS ya.make
@@ -179,13 +190,13 @@ BELONGS ya.make
         Score           : 100.00
         Match type      : COPYRIGHT
     Files with this license:
-        PIL/ImageCms.py [11:13]
+        PIL/ImageCms.py [14:16]
 
 KEEP     COPYRIGHT_SERVICE_LABEL ae9182ec370d280b645cb17712e97e78
 BELONGS ya.make
     License text:
             Copyright © 1997-2011 by Secret Labs AB
-            Copyright © 1995-2011 by Fredrik Lundh
+            Copyright © 1995-2011 by Fredrik Lundh and contributors
     Scancode info:
         Original SPDX id: COPYRIGHT_SERVICE_LABEL
         Score           : 100.00
@@ -205,6 +216,29 @@ BELONGS ya.make
         Match type      : COPYRIGHT
     Files with this license:
         PIL/MspImagePlugin.py [13:15]
+
+KEEP     COPYRIGHT_SERVICE_LABEL b9e5ed4320fdad86087226f5567db8b9
+BELONGS ya.make
+    License text:
+        \# Copyright 2008 Bryan Davis
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        PIL/IcoImagePlugin.py [20:20]
+
+KEEP     COPYRIGHT_SERVICE_LABEL bc9253d8e6e9eebb4d7e7400649598f3
+BELONGS ya.make
+    License text:
+            Copyright © 1997-2011 by Secret Labs AB
+            Copyright © 1995-2011 by Fredrik Lundh and contributors
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        LICENSE [3:4]
 
 KEEP     COPYRIGHT_SERVICE_LABEL c7c2cf605371e2305d70b37c7cbf4532
 BELONGS ya.make
@@ -254,17 +288,17 @@ BELONGS ya.make
         Score           : 100.00
         Match type      : COPYRIGHT
     Files with this license:
-        PIL/ImageCms.py [11:13]
+        PIL/ImageCms.py [14:16]
 
 KEEP     COPYRIGHT_SERVICE_LABEL f5950a93a874137b9ec0e95805934d3b
 BELONGS ya.make
     License text:
         \# Copyright (c) Secret Labs AB 1997.
-        \# Copyright (c) Fredrik Lundh 1995-97.
-        \# Copyright (c) Eric Soroos 2017.
+        \# Copyright (c) Fredrik Lundh 1996.
     Scancode info:
         Original SPDX id: COPYRIGHT_SERVICE_LABEL
         Score           : 100.00
         Match type      : COPYRIGHT
     Files with this license:
+        PIL/IcoImagePlugin.py [10:11]
         PIL/MspImagePlugin.py [13:15]

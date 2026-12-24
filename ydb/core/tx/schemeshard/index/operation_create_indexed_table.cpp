@@ -6,6 +6,7 @@
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -120,11 +121,19 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
         return {reject};
     }
 
-    const NKikimrSchemeOp::TTableDescription& baseTableDescription = indexedTable.GetTableDescription();
+    auto& baseTableDescription = *indexedTable.MutableTableDescription();
 
+    const bool usePhysicalBloomFilters = !tx.GetInternal() && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+    const auto isPhysicalBloom = [usePhysicalBloomFilters](const auto& index) {
+        return usePhysicalBloomFilters && GetIndexType(index) == NKikimrSchemeOp::EIndexTypeLocalBloomFilter;
+    };
     TIndexObjectCounts totalCounts;
-    ui32 indexCount = indexedTable.IndexDescriptionSize();
+    ui32 indexCount = 0;
     for (const auto& indexDesc : indexedTable.GetIndexDescription()) {
+        if (isPhysicalBloom(indexDesc)) {
+            continue;
+        }
+        ++indexCount;
         auto counts = GetIndexObjectCounts(indexDesc);
         totalCounts.IndexTableCount += counts.IndexTableCount;
         totalCounts.SequenceCount += counts.SequenceCount;
@@ -210,6 +219,7 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
     }
 
     THashMap<TString, TTableColumns> indexes;
+    THashSet<ui32> bloomPrefixes;
 
     TTableColumns baseTableColumns = ExtractInfo(baseTableDescription);
     for (auto& indexDescription: *indexedTable.MutableIndexDescription()) {
@@ -217,9 +227,7 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
         const auto indexType = GetIndexType(indexDescription);
 
         if (TTableIndexInfo::IsLocalIndex(indexType)) {
-            // Row-table local indexes (prefix bloom filters) have no impl table. Full column
-            // validation is done in KQP; here we enforce a valid, unique name and a non-empty
-            // primary-key prefix - drop logic later treats IndexKeys.size() as the prefix length.
+            // Row-table local indexes have no impl table. Their key count is the physical prefix length.
             if (indexType != NKikimrSchemeOp::EIndexTypeLocalBloomFilter || indexDescription.KeyColumnNamesSize() == 0) {
                 return {CreateReject(nextId, NKikimrScheme::EStatus::StatusInvalidParameter,
                     TStringBuilder() << "Local index '" << indexName
@@ -233,6 +241,24 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
             if (indexes.contains(indexName)) {
                 return {CreateReject(nextId, NKikimrScheme::EStatus::StatusInvalidParameter,
                     TStringBuilder() << "Can't create indexes with not unique names for table, for example: " << indexName)};
+            }
+            const double fpp = NTable::GetBloomFilterFpp(indexDescription.GetBloomFilterDescription());
+            if (isPhysicalBloom(indexDescription)) {
+                if (indexDescription.DataColumnNamesSize() ||
+                    !NTable::IsBloomFilterKeyPrefix(indexDescription.GetKeyColumnNames(), baseTableDescription.GetKeyColumnNames())) {
+                    return {CreateReject(nextId, NKikimrScheme::StatusInvalidParameter,
+                        "A row bloom filter must cover a primary key prefix and have no data columns")};
+                }
+                const auto prefixLength = indexDescription.KeyColumnNamesSize();
+                if (!bloomPrefixes.insert(prefixLength).second) {
+                    return {CreateReject(nextId, NKikimrScheme::StatusInvalidParameter, "Duplicate Bloom filter prefix")};
+                }
+                auto* prefix = baseTableDescription.MutablePartitionConfig()->AddByKeyFilterPrefixes();
+                prefix->SetPrefixLength(prefixLength);
+                prefix->SetFalsePositiveProbability(fpp);
+            } else {
+                // Older replication controllers can omit the default FPP. A named index must serialize to a nonempty description.
+                indexDescription.MutableBloomFilterDescription()->SetFalsePositiveProbability(fpp);
             }
             indexes.emplace(indexName, TTableColumns{});
             continue;
@@ -412,6 +438,9 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
     }
 
     for (auto& indexDescription: indexedTable.GetIndexDescription()) {
+        if (isPhysicalBloom(indexDescription)) {
+            continue;
+        }
         {
             auto scheme = TransactionTemplate(
                 tx.GetWorkingDir() + "/" + baseTableDescription.GetName(),

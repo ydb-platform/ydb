@@ -31,6 +31,36 @@ using namespace NKikimr::NKqp;
 
 namespace NKikimr::NKqp {
 
+namespace {
+
+NPhysicalConvertionUtils::TStageBody BuildLimit(TOpLimit& limit, const NPhysicalConvertionUtils::TStageBody& input,
+                                               const TPhysicalNames& names, TExprContext& ctx) {
+    // Take/Skip are generic over the sequence, so keep the body wide through the limit
+    // and express the projection as a wide map instead of ExtractMembers over structs.
+    const auto limitInputs = NPhysicalConvertionUtils::GetFullNames(NPhysicalConvertionUtils::GetLiveInputIUs(limit, 0), names);
+    auto limitBody = input.AsWide(limitInputs, ctx, names);
+    if (limit.HasOffset()) {
+        // clang-format off
+        limitBody = Build<TCoSkip>(ctx, limit.Pos)
+            .Input(limitBody)
+            .Count(limit.GetOffsetCond()->GetExpressionBody())
+        .Done().Ptr();
+        // clang-format on
+    }
+
+    // clang-format off
+    limitBody = Build<TCoTake>(ctx, limit.Pos)
+        .Input(limitBody)
+        .Count(limit.LimitCond.GetExpressionBody())
+    .Done().Ptr();
+    // clang-format on
+
+    return NPhysicalConvertionUtils::BuildLiveWideBody(limitBody, limitInputs,
+        NPhysicalConvertionUtils::BuildNameSet(NPhysicalConvertionUtils::GetLiveOutputIUs(limit), names), ctx);
+}
+
+} // anonymous namespace
+
 TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, TRBOContext& rboCtx) {
     TExprContext& ctx = rboCtx.ExprCtx;
     ui32 stageInputCounter = 0;
@@ -169,8 +199,29 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
                 currentStageBody = stageBodies.at(opStageId);
             }
 
+            // On a shared read, transform just this port before sending its rows over the channel.
+            const auto transformOutput = [&](auto&& transform) {
+                if (!currentStageBody) {
+                    currentStageBody = NPhysicalConvertionUtils::TStageBody::Narrow(makeStageInput(*op));
+                }
+                stageBodies[opStageId] = NPhysicalConvertionUtils::TransformStageOutput(
+                    currentStageBody, transform, GetReplicateOutputIndex(*op), ctx);
+                stagePos[opStageId] = op->Pos;
+                YQL_CLOG(TRACE, CoreDq) << "Converted " << op->GetExplainName() << " " << opStageId;
+            };
+
             if (op->Kind == EOperator::Replicate) {
-                auto& replicate = CastOperator<TOpReplicate>(*op).GetReplicate();
+                auto& port = CastOperator<TOpReplicate>(*op);
+                auto& replicate = port.GetReplicate();
+                if (IsMaterializedPort(port)) {
+                    if (opStageId == *port.GetInput()->Props.StageId) {
+                        continue;
+                    }
+                    stageBodies[opStageId] = NPhysicalConvertionUtils::TStageBody::Narrow(
+                        NPhysicalConvertionUtils::BuildReplicateOutput(makeStageInput(port), port, names, ctx));
+                    stagePos[opStageId] = op->Pos;
+                    continue;
+                }
                 if (!builtReplicates.insert(&replicate).second) {
                     continue;
                 }
@@ -217,75 +268,24 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
                 YQL_CLOG(TRACE, CoreDq) << "Converted Read " << opStageId;
             } else if (op->Kind == EOperator::Filter) {
                 auto& filter = CastOperator<TOpFilter>(*op);
-
-                if (!currentStageBody) {
-                    const auto stageInput = makeStageInput(*op);
-                    currentStageBody = NPhysicalConvertionUtils::TStageBody::Narrow(stageInput);
-                }
-
-                currentStageBody = Build<TPhysicalFilterBuilder>(filter, ctx, op->Pos, names, currentStageBody);
-
-                stageBodies[opStageId] = currentStageBody;
-                stagePos[opStageId] = op->Pos;
-                YQL_CLOG(TRACE, CoreDq) << "Converted Filter " << opStageId;
+                transformOutput([&](const auto& body) {
+                    return Build<TPhysicalFilterBuilder>(filter, ctx, op->Pos, names, body);
+                });
             } else if (op->Kind == EOperator::Map) {
                 auto& map = CastOperator<TOpMap>(*op);
-
-                if (!currentStageBody) {
-                    const auto stageInput = makeStageInput(*op);
-                    currentStageBody = NPhysicalConvertionUtils::TStageBody::Narrow(stageInput);
-                }
-
-                currentStageBody = Build<TPhysicalMapBuilder>(map, ctx, op->Pos, names, currentStageBody);
-
-                stageBodies[opStageId] = currentStageBody;
-                stagePos[opStageId] = op->Pos;
-                YQL_CLOG(TRACE, CoreDq) << "Converted Map " << opStageId;
+                transformOutput([&](const auto& body) {
+                    return Build<TPhysicalMapBuilder>(map, ctx, op->Pos, names, body);
+                });
             } else if (op->Kind == EOperator::Limit) {
-                if (!currentStageBody) {
-                    const auto stageInput = makeStageInput(*op);
-                    currentStageBody = NPhysicalConvertionUtils::TStageBody::Narrow(stageInput);
-                }
-
                 auto& limit = CastOperator<TOpLimit>(*op);
-
-                // Take/Skip are generic over the sequence, so keep the body wide through the limit
-                // and express the projection as a wide map instead of ExtractMembers over structs.
-                const auto limitInputs = NPhysicalConvertionUtils::GetFullNames(NPhysicalConvertionUtils::GetLiveInputIUs(limit, 0), names);
-                auto limitBody = currentStageBody.AsWide(limitInputs, ctx, names);
-                if (limit.HasOffset()) {
-                    // clang-format off
-                    limitBody = Build<TCoSkip>(ctx, op->Pos)
-                        .Input(limitBody)
-                        .Count(limit.GetOffsetCond()->GetExpressionBody())
-                    .Done().Ptr();
-                    // clang-format on
-                }
-
-                // clang-format off
-                limitBody = Build<TCoTake>(ctx, op->Pos)
-                    .Input(limitBody)
-                    .Count(limit.LimitCond.GetExpressionBody())
-                .Done().Ptr();
-                // clang-format on
-
-                currentStageBody = NPhysicalConvertionUtils::BuildLiveWideBody(limitBody, limitInputs,
-                    NPhysicalConvertionUtils::BuildNameSet(NPhysicalConvertionUtils::GetLiveOutputIUs(limit), names), ctx);
-
-                stageBodies[opStageId] = currentStageBody;
-                stagePos[opStageId] = op->Pos;
-                YQL_CLOG(TRACE, CoreDq) << "Converted Limit " << opStageId;
+                transformOutput([&](const auto& body) {
+                    return BuildLimit(limit, body, names, ctx);
+                });
             } else if (op->Kind == EOperator::Sort) {
                 auto& sort = CastOperator<TOpSort>(*op);
-                if (!currentStageBody) {
-                    const auto stageInput = makeStageInput(*op);
-                    currentStageBody = NPhysicalConvertionUtils::TStageBody::Narrow(stageInput);
-                }
-                currentStageBody = TPhysicalSortBuilder(sort, ctx, op->Pos, names, rboCtx.TypeCtx).BuildPhysicalOp(currentStageBody);
-
-                stageBodies[opStageId] = currentStageBody;
-                stagePos[opStageId] = op->Pos;
-                YQL_CLOG(TRACE, CoreDq) << "Converted Sort " << opStageId;
+                transformOutput([&](const auto& body) {
+                    return TPhysicalSortBuilder(sort, ctx, op->Pos, names, rboCtx.TypeCtx).BuildPhysicalOp(body);
+                });
             } else if (op->Kind == EOperator::Window) {
                 auto& window = CastOperator<TOpWindow>(*op);
                 if (!currentStageBody) {
@@ -301,8 +301,16 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
                 auto& join = CastOperator<TOpJoin>(*op);
                 Y_ENSURE(join.Props.UseBlockHashJoin.has_value(), "Physical join implementation has not been selected");
 
-                const auto leftInput = makeStageInput(*op);
-                const auto rightInput = makeStageInput(*op, 1);
+                auto leftInput = join.GetLeftInput()->Props.StageId == opStageId
+                    ? currentStageBody.AsNarrow(ctx) : makeStageInput(*op);
+                if (IsMaterializedPort(*join.GetLeftInput())) {
+                    auto& port = CastOperator<TOpReplicate>(*join.GetLeftInput());
+                    if (!port.IsPrimary()) {
+                        leftInput = NPhysicalConvertionUtils::BuildReplicateOutput(leftInput, port, names, ctx);
+                    }
+                }
+                const auto rightInput = join.GetRightInput()->Props.StageId == opStageId
+                    ? currentStageBody.AsNarrow(ctx) : makeStageInput(*op, 1);
                 currentStageBody = Build<TPhysicalJoinBuilder>(join, ctx, op->Pos, names, leftInput, rightInput, *join.Props.UseBlockHashJoin, rboCtx.TypeCtx);
 
                 stageBodies[opStageId] = currentStageBody;
@@ -350,7 +358,8 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
                 const bool pruneUnusedOutputs = !rboCtx.KqpCtx.Config->GetEnableNewRBOPhysicalStagePeephole();
                 currentStageBody = NPhysicalConvertionUtils::TransformStageOutput(currentStageBody, [&](const NPhysicalConvertionUtils::TStageBody& body) {
                     return TPhysicalAggregationBuilder(aggregate, ctx, op->Pos, names, pruneUnusedOutputs,
-                        rboCtx.KqpCtx.Config->GetDqHashOperatorsUseBlocks()).BuildPhysicalOp(body, memLimit);
+                        rboCtx.KqpCtx.Config->GetDqHashOperatorsUseBlocks(),
+                        rboCtx.KqpCtx.Config->GetDqHashAggregationDescriptorVersion()).BuildPhysicalOp(body, memLimit);
                 }, GetReplicateOutputIndex(aggregate), ctx);
 
                 stageBodies[opStageId] = currentStageBody;

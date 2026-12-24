@@ -1015,4 +1015,92 @@ Y_UNIT_TEST(History_PickCacheFastPath) {
     UNIT_ASSERT_EQUAL(tableState.CachedPickShardIdx, TShardIdx(1, 2));
 }
 
+// --- Merge walk width cap ---
+
+// A table of `numPartitions` empty, ready shards: the substrate for the
+// near-empty-stretch merge walk (the post-restore merge-wave OOM shape - the
+// byte caps cannot bound it, only the width cap can).
+static TTableInfo::TPtr MakeEmptyMergeTable(ui32 numPartitions) {
+    auto info = MakeTable();
+    auto shards = MakeShards(numPartitions);
+    info->SetPartitioning(TVector<TTableShardInfo>(shards));
+    // Make merge-by-size eligible: an explicit size to split and a non-zero
+    // minimum partitions count.
+    info->TableDescription.MutablePartitionConfig()->MutablePartitioningPolicy()->SetSizeToSplit(100 * 1000 * 1000);
+    info->TableDescription.MutablePartitionConfig()->MutablePartitioningPolicy()->SetMinPartitionsCount(1);
+    TDiskSpaceUsageDelta delta;
+    for (const auto& shard : shards) {
+        TPartitionStats stats;
+        stats.SeqNo = TMessageSeqNo{1, 0}; // must advance over SetPartitioning's empty stats
+        stats.ShardState = NKikimrTxDataShard::Ready;
+        stats.PartOwners.insert(TTabletId(10000 + ui64(shard.ShardIdx.GetLocalId())));
+        info->UpdateShardStats(&delta, shard.ShardIdx, stats, TInstant::Zero());
+    }
+    return info;
+}
+
+Y_UNIT_TEST(MergeWalkStopsAtWidthCap) {
+    auto table = MakeEmptyMergeTable(100);
+    const TForceShardSplitSettings forceSettings{
+        .ForceShardSplitDataSize = 4 * ui64(1000 * 1000 * 1000),
+        .DisableForceShardSplit = false,
+        .MergeBySizeEnabled = true,
+    };
+    const TSplitSettings splitSettings;
+
+    const TTabletId middleTabletId(10000 + 50);
+    const TShardIdx middleShard = table->GetPartitions()[50]->ShardIdx;
+    TVector<TShardIdx> shardsToMerge;
+    TString reason;
+    bool mergeByLoad = false;
+    const bool canMerge = table->CheckCanMergePartitions(
+        splitSettings,
+        forceSettings,
+        middleShard,
+        middleTabletId,
+        shardsToMerge,
+        /*mainTableForIndex=*/nullptr,
+        TInstant::Zero(),
+        reason,
+        mergeByLoad
+    );
+
+    UNIT_ASSERT_C(canMerge, reason);
+    UNIT_ASSERT_VALUES_EQUAL(shardsToMerge.size(), 64);
+    // The truncation is observable: the reason must tell the cap from the
+    // byte bound.
+    UNIT_ASSERT(reason.Contains("width-capped"));
+}
+
+Y_UNIT_TEST(MergeWalkWidthCapConfigurable) {
+    auto table = MakeEmptyMergeTable(100);
+    const TForceShardSplitSettings forceSettings{
+        .ForceShardSplitDataSize = 4 * ui64(1000 * 1000 * 1000),
+        .DisableForceShardSplit = false,
+        .MergeBySizeEnabled = true,
+    };
+    TSplitSettings splitSettings;
+    splitSettings.MaxShardsToMerge = 8;
+
+    const TTabletId middleTabletId(10000 + 50);
+    const TShardIdx middleShard = table->GetPartitions()[50]->ShardIdx;
+    TVector<TShardIdx> shardsToMerge;
+    TString reason;
+    bool mergeByLoad = false;
+    const bool canMerge = table->CheckCanMergePartitions(
+        splitSettings,
+        forceSettings,
+        middleShard,
+        middleTabletId,
+        shardsToMerge,
+        /*mainTableForIndex=*/nullptr,
+        TInstant::Zero(),
+        reason,
+        mergeByLoad
+    );
+
+    UNIT_ASSERT_C(canMerge, reason);
+    UNIT_ASSERT_VALUES_EQUAL(shardsToMerge.size(), 8);
+}
+
 }

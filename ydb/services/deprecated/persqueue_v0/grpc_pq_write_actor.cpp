@@ -236,6 +236,7 @@ void TWriteSessionActor::Handle(TEvPQProxy::TEvWriteInit::TPtr& ev, const TActor
         return;
     }
     PeerName = event->PeerName;
+    Authority = event->Authority;
     RequestId = event->RequestId;
     if (!event->Database.empty()) {
         Database = CanonizePath(event->Database);
@@ -254,7 +255,6 @@ void TWriteSessionActor::Handle(TEvPQProxy::TEvWriteInit::TPtr& ev, const TActor
         {"database", Database},
         {"peerName", PeerName});
     UserAgent = init.GetVersion();
-    LogSession(ctx);
 
     auto* request = new TEvDescribeTopicsRequest({DiscoveryConverter});
     //TODO: GetNode for /Root/PQ then describe from balancer
@@ -387,6 +387,7 @@ void TWriteSessionActor::Handle(TEvDescribeTopicsResponse::TPtr& ev, const TActo
         return;
     }
     PQInfo = entry.PQGroupInfo;
+    IsServerless = entry.DomainInfo && entry.DomainInfo->IsServerless();
     Y_ABORT_UNLESS(PQInfo->PartitionChooser);
     Y_ABORT_UNLESS(PQInfo->PartitionGraph);
     Config = std::move(PQInfo->Description);
@@ -415,7 +416,7 @@ void TWriteSessionActor::Handle(TEvDescribeTopicsResponse::TPtr& ev, const TActo
     if (AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()) {
         const auto& tabletConfig = Config.GetPQTabletConfig();
         SetupCounters(tabletConfig.GetYcCloudId(), tabletConfig.GetYdbDatabaseId(),
-                      tabletConfig.GetYdbDatabasePath(), entry.DomainInfo->IsServerless(),
+                      tabletConfig.GetYdbDatabasePath(), IsServerless,
                       tabletConfig.GetYcFolderId());
     } else {
         SetupCounters();
@@ -537,7 +538,7 @@ void TWriteSessionActor::DiscoverPartition(const NActors::TActorContext& ctx) {
     }
 
     std::optional<ui32> preferedPartition = PreferedPartition == Max<ui32>() ? std::nullopt : std::optional(PreferedPartition);
-    PartitionChooser = ctx.RegisterWithSameMailbox(NPQ::CreatePartitionChooserActor(ctx.SelfID, Config, PQInfo->PartitionChooser, PQInfo->PartitionGraph, FullConverter, SourceId, preferedPartition, {}));
+    PartitionChooser = ctx.RegisterWithSameMailbox(NPQ::CreatePartitionChooserActor(ctx.SelfID, Config, PQInfo->PartitionChooser, PQInfo->PartitionGraph, FullConverter, SourceId, preferedPartition, IsServerless, {}));
 }
 
 void TWriteSessionActor::Handle(NPQ::TEvPartitionChooser::TEvChooseResult::TPtr& ev, const NActors::TActorContext& ctx) {
@@ -655,11 +656,7 @@ void TWriteSessionActor::Handle(NPQ::TEvPartitionWriter::TEvInitResult::TPtr& ev
     Y_ABORT_UNLESS(FullConverter);
     init->SetTopic(FullConverter->GetClientsideName());
 
-    YDB_LOG_INFO_CTX(ctx, "Session inited",
-        {"cookie", Cookie},
-        {"partition", Partition},
-        {"maxSeqNo", maxSeqNo},
-        {"sessionId", OwnerCookie});
+    LogSession(ctx);
 
     Handler->Reply(std::move(response));
 
@@ -992,8 +989,14 @@ void TWriteSessionActor::LogSession(const TActorContext& ctx) {
         {"proto", "v0"},
         {"sessionId", OwnerCookie},
         {"userAgent", UserAgent},
-        {"ip", PeerName},
+        {"ipaddress", PeerName},
         {"topic", DiscoveryConverter->GetPrintableString()},
+        {"accountName", FullConverter->GetAccount()},
+        {"database", Database},
+        {"topicPath", FullConverter->GetPrimaryPath()},
+        {"nodeId", ctx.SelfID.NodeId()},
+        {"authority", Authority},
+        {"partition", Partition},
         {"durationSec", (ctx.Now() - StartTime).Seconds()});
 
     LogSessionDeadline = ctx.Now() + TDuration::Hours(1) + TDuration::Seconds(rand() % 60);

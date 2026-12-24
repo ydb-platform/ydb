@@ -10,6 +10,7 @@
 #include "dsproxy_strategy_get_bold.h"
 #include "dsproxy_strategy_get_min_iops_block.h"
 #include "dsproxy_strategy_get_min_iops_mirror.h"
+#include "dsproxy_strategy_get_replication.h"
 
 #include <ydb/core/blobstorage/base/blobstorage_checksum.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
@@ -39,7 +40,7 @@ bool ValidateVDiskGetResponseChecksum(NKikimrProto::EReplyStatus replyStatus,
 
 void TGetImpl::PrepareReply(NKikimrProto::EReplyStatus status, TString errorReason, TLogContext &logCtx,
         TAutoPtr<TEvBlobStorage::TEvGetResult> &outGetResult) {
-    outGetResult.Reset(new TEvBlobStorage::TEvGetResult(status, QuerySize, Info->GroupID));
+    outGetResult.Reset(NActors::NewEvent<TEvBlobStorage::TEvGetResult>(status, QuerySize, Info->GroupID));
     ReplyBytes = 0;
     outGetResult->BlockedGeneration = BlockedGeneration;
     outGetResult->ErrorReason = errorReason;
@@ -65,6 +66,17 @@ void TGetImpl::PrepareReply(NKikimrProto::EReplyStatus status, TString errorReas
             const TBlobState &blobState = Blackboard.GetState(query.Id, 0xff, "PrepareReply");
             outResponse.Id = query.Id;
             outResponse.PartMap = blobState.PartMap;
+            if (ReplicationTarget) {
+                const auto& data = blobState.Parts[query.Id.PartId() - 1].Data;
+                outResponse.Shift = query.Shift;
+                outResponse.RequestedSize = query.Size;
+                outResponse.Status = data ? NKikimrProto::OK : NKikimrProto::ERROR;
+                if (data) {
+                    outResponse.Buffer = data.Read(0, Info->Type.PartSize(query.Id));
+                    ReplyBytes += outResponse.Buffer.size();
+                }
+                continue;
+            }
             outResponse.LooksLikePhantom = PhantomCheck
                 ? std::make_optional(blobState.LooksLikePhantom.value_or(
                     blobState.WholeSituation == TBlobState::ESituation::Absent))
@@ -249,7 +261,8 @@ TString TGetImpl::DumpFullState() const {
     return str.Str();
 }
 
-void TGetImpl::GenerateInitialRequests(TLogContext &logCtx, TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets) {
+TAutoPtr<TEvBlobStorage::TEvGetResult> TGetImpl::GenerateInitialRequests(TLogContext &logCtx,
+        TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets) {
     Y_ABORT_UNLESS(QuerySize != 0, "internal consistency error");
 
     // TODO(cthulhu): query politics
@@ -262,15 +275,19 @@ void TGetImpl::GenerateInitialRequests(TLogContext &logCtx, TDeque<std::unique_p
         DSP_LOG_DEBUG_SX(logCtx, "BPG56", "query.Id# " << query.Id.ToString()
             << " shift# " << query.Shift
             << " size# " << query.Size);
-        Blackboard.AddNeeded(query.Id, query.Shift, query.Size);
+        if (ReplicationTarget) {
+            Blackboard[query.Id.FullID()].NeededPartsMask |= 1u << (query.Id.PartId() - 1);
+        } else {
+            Blackboard.AddNeeded(query.Id, query.Shift, query.Size);
+        }
     }
 
     TAutoPtr<TEvBlobStorage::TEvGetResult> getResult;
     TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> outVPuts;
     bool workDone = Step(logCtx, outVGets, outVPuts, getResult);
     Y_ABORT_UNLESS(outVPuts.empty());
-    Y_ABORT_UNLESS(getResult.Get() == nullptr);
-    Y_ABORT_UNLESS(workDone);
+    Y_ABORT_UNLESS(workDone || (ReplicationTarget && getResult));
+    return getResult;
 }
 
 void TGetImpl::PrepareRequests(TLogContext &logCtx, TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets) {
@@ -345,7 +362,8 @@ EStrategyOutcome TGetImpl::RunBoldStrategy(TLogContext &logCtx) {
     if (MustRestoreFirst) {
         strategies.push_back(&s2);
     }
-    return Blackboard.RunStrategies(logCtx, strategies, AccelerationParams);
+    return Blackboard.RunStrategies(logCtx, strategies, AccelerationParams, nullptr, GetExpiredVDiskSet(),
+        TBlobStorageGroupInfo::EQuorum::Read);
 }
 
 EStrategyOutcome TGetImpl::RunMirror3dcStrategy(TLogContext &logCtx) {
@@ -353,7 +371,8 @@ EStrategyOutcome TGetImpl::RunMirror3dcStrategy(TLogContext &logCtx) {
         return EStrategyOutcome::Error("Mirror-3-dc read exceeds the group failure model");
     }
     return Blackboard.RunStrategy(logCtx,
-        TMirror3dcGetStrategy(NodeLayout, PhantomCheck, MustRestoreFirst, false), AccelerationParams);
+        TMirror3dcGetStrategy(NodeLayout, PhantomCheck, MustRestoreFirst, false), AccelerationParams, nullptr,
+        GetExpiredVDiskSet(), TBlobStorageGroupInfo::EQuorum::Read);
 }
 
 EStrategyOutcome TGetImpl::RunMirror3of4Strategy(TLogContext &logCtx) {
@@ -364,10 +383,14 @@ EStrategyOutcome TGetImpl::RunMirror3of4Strategy(TLogContext &logCtx) {
     if (MustRestoreFirst) {
         strategies.push_back(&s2);
     }
-    return Blackboard.RunStrategies(logCtx, strategies, AccelerationParams);
+    return Blackboard.RunStrategies(logCtx, strategies, AccelerationParams, nullptr, GetExpiredVDiskSet(),
+        TBlobStorageGroupInfo::EQuorum::Read);
 }
 
 EStrategyOutcome TGetImpl::RunStrategies(TLogContext &logCtx) {
+    if (ReplicationTarget) {
+        return Blackboard.RunStrategy(logCtx, TReplicationGetStrategy(*ReplicationTarget), AccelerationParams);
+    }
     if (Info->Type.GetErasure() == TErasureType::ErasureMirror3dc) {
         return RunMirror3dcStrategy(logCtx);
     } else if (Info->Type.GetErasure() == TErasureType::ErasureMirror3of4) {

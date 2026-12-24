@@ -144,7 +144,7 @@ Y_UNIT_TEST_SUITE(CachingDnsResolver) {
         void Handle(TEvDns::TEvGetHostByName::TPtr& ev) {
             auto reply = Callback(ev->Get()->Name, ev->Get()->Family);
             if (reply.Delay) {
-                Schedule(reply.Delay, new TEvPrivate::TEvScheduled(ev->Sender, ev->Cookie, std::move(reply)));
+                Schedule(reply.Delay, NActors::NewEvent<TEvPrivate::TEvScheduled>(ev->Sender, ev->Cookie, std::move(reply)));
             } else {
                 SendReply(ev->Sender, ev->Cookie, std::move(reply));
             }
@@ -156,7 +156,7 @@ Y_UNIT_TEST_SUITE(CachingDnsResolver) {
 
     private:
         void SendReply(const TActorId& sender, ui64 cookie, TMockReply&& reply) {
-            auto res = MakeHolder<TEvDns::TEvGetHostByNameResult>();
+            auto res = THolder(NActors::NewEvent<TEvDns::TEvGetHostByNameResult>());
             res->Status = reply.Status;
             if (res->Status != 0) {
                 res->ErrorText = ares_strerror(res->Status);
@@ -256,7 +256,7 @@ Y_UNIT_TEST_SUITE(CachingDnsResolver) {
         }
 
         void Sleep(TDuration duration) {
-            Schedule(new IEventHandle(Sleeper, Sleeper, new TEvents::TEvWakeup), duration);
+            Schedule(IEventHandle::Create(Sleeper, Sleeper, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
             GrabEdgeEventRethrow<TEvents::TEvWakeup>(Sleeper);
         }
 
@@ -272,11 +272,11 @@ Y_UNIT_TEST_SUITE(CachingDnsResolver) {
         }
 
         void SendGetHostByName(const TActorId& sender, const TString& name, int family = AF_UNSPEC) {
-            Send(new IEventHandle(Resolver, sender, new TEvDns::TEvGetHostByName(name, family)), 0, true);
+            Send(IEventHandle::Create(Resolver, sender, NActors::NewEvent<TEvDns::TEvGetHostByName>(name, family)), 0, true);
         }
 
         void SendGetAddr(const TActorId& sender, const TString& name, int family = AF_UNSPEC) {
-            Send(new IEventHandle(Resolver, sender, new TEvDns::TEvGetAddr(name, family)), 0, true);
+            Send(IEventHandle::Create(Resolver, sender, NActors::NewEvent<TEvDns::TEvGetAddr>(name, family)), 0, true);
         }
 
         TEvDns::TEvGetHostByNameResult::TPtr WaitGetHostByName(const TActorId& sender) {

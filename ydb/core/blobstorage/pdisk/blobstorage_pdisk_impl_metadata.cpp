@@ -148,7 +148,7 @@ namespace NKikimr::NPDisk {
             }
 
             void Release(TActorSystem *actorSystem) override {
-                actorSystem->Send(Sender, new TEvWriteMetadataResult(EPDiskMetadataOutcome::ERROR, std::nullopt));
+                actorSystem->Send(Sender, NActors::NewEvent<TEvWriteMetadataResult>(EPDiskMetadataOutcome::ERROR, std::nullopt));
                 delete this;
             }
         };
@@ -204,7 +204,7 @@ namespace NKikimr::NPDisk {
                     }
                 }
                 if (WantEvent) {
-                    actorSystem->Send(PDisk->PCtx->PDiskActor, new TEvPDiskMetadataLoaded(req->ErrorReason ? std::nullopt :
+                    actorSystem->Send(PDisk->PCtx->PDiskActor, NActors::NewEvent<TEvPDiskMetadataLoaded>(req->ErrorReason ? std::nullopt :
                         std::make_optional(req->Payload), req->ErrorReason));
                 }
                 PDisk->InputRequest(req.release());
@@ -283,7 +283,7 @@ namespace NKikimr::NPDisk {
             }
 
             void Release(TActorSystem *actorSystem) override {
-                actorSystem->Send(Sender, new TEvWriteMetadataResult(EPDiskMetadataOutcome::ERROR, std::nullopt));
+                actorSystem->Send(Sender, NActors::NewEvent<TEvWriteMetadataResult>(EPDiskMetadataOutcome::ERROR, std::nullopt));
                 delete this;
             }
 
@@ -531,7 +531,7 @@ namespace NKikimr::NPDisk {
             Meta.StoredMetadata.emplace<NMeta::TNoMetadata>();
             ProcessMetadataRequestQueue();
             if (request.WantEvent) {
-                PCtx->ActorSystem->Send(PCtx->PDiskActor, new TEvPDiskMetadataLoaded(std::nullopt));
+                PCtx->ActorSystem->Send(PCtx->PDiskActor, NActors::NewEvent<TEvPDiskMetadataLoaded>(std::nullopt));
             }
         }
     }
@@ -597,9 +597,9 @@ namespace NKikimr::NPDisk {
             {"storedMetadata", NMeta::ToString(&Meta.StoredMetadata)});
         auto *response = std::visit<TEvReadMetadataResult*>(TOverloaded{
             [](NMeta::TScanInProgress) -> std::nullptr_t { Y_ABORT("incorrect case"); },
-            [&](NMeta::TNoMetadata&) { return new TEvReadMetadataResult(EPDiskMetadataOutcome::NO_METADATA, guid); },
-            [&](NMeta::TError&) { return new TEvReadMetadataResult(EPDiskMetadataOutcome::ERROR, guid); },
-            [&](TRcBuf& buffer) { return new TEvReadMetadataResult(TRcBuf(buffer), guid); },
+            [&](NMeta::TNoMetadata&) { return NActors::NewEvent<TEvReadMetadataResult>(EPDiskMetadataOutcome::NO_METADATA, guid); },
+            [&](NMeta::TError&) { return NActors::NewEvent<TEvReadMetadataResult>(EPDiskMetadataOutcome::ERROR, guid); },
+            [&](TRcBuf& buffer) { return NActors::NewEvent<TEvReadMetadataResult>(TRcBuf(buffer), guid); },
         }, Meta.StoredMetadata);
         response->Uncertain = Meta.IsUncertain();
         PCtx->ActorSystem->Send(front->Sender, response);
@@ -624,7 +624,7 @@ namespace NKikimr::NPDisk {
             if (!known || !CanWriteMetadata(actual, write.ExpectedMetadata, write.Guard)) {
                 const auto guid = std::holds_alternative<NMeta::TFormatted>(Meta.State)
                     ? std::make_optional(Format.Guid) : std::nullopt;
-                PCtx->ActorSystem->Send(write.Sender, new TEvWriteMetadataResult(EPDiskMetadataOutcome::ERROR, guid,
+                PCtx->ActorSystem->Send(write.Sender, NActors::NewEvent<TEvWriteMetadataResult>(EPDiskMetadataOutcome::ERROR, guid,
                     /*conditionFailed=*/known));
                 Meta.Requests.pop_front();
                 return;
@@ -632,7 +632,7 @@ namespace NKikimr::NPDisk {
         }
 
         const auto rejectUnlessAlreadyStored = [&](std::optional<ui64> guid) {
-            auto reply = std::make_unique<TEvWriteMetadataResult>(EPDiskMetadataOutcome::ERROR, guid);
+            auto reply = NActors::MakeEventUnique<TEvWriteMetadataResult>(EPDiskMetadataOutcome::ERROR, guid);
             if (write.ExpectedMetadata || write.Guard) {
                 const auto* current = std::get_if<TRcBuf>(&Meta.StoredMetadata);
                 if (current && MetadataMatches(write.Metadata, current)) {
@@ -805,7 +805,7 @@ namespace NKikimr::NPDisk {
             Meta.UnconfirmedSequence = Meta.NextSequenceNumber - 1;
         }
 
-        PCtx->ActorSystem->Send(write.Sender, new TEvWriteMetadataResult(request.Success ? EPDiskMetadataOutcome::OK :
+        PCtx->ActorSystem->Send(write.Sender, NActors::NewEvent<TEvWriteMetadataResult>(request.Success ? EPDiskMetadataOutcome::OK :
             EPDiskMetadataOutcome::ERROR, guid));
 
         Meta.Requests.pop_front();

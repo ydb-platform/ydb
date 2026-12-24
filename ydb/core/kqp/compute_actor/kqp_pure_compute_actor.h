@@ -28,10 +28,10 @@ public:
         return NKikimrServices::TActivity::KQP_COMPUTE_ACTOR;
     }
 
-    TKqpComputeActor(const TActorId& executerId, ui64 txId, NDqProto::TDqTask* task,
+    TKqpComputeActor(const TActorId& executerId, ui64 txId, TDqTaskSettings&& task,
         IDqAsyncIoFactory::TPtr asyncIoFactory,
         const TComputeRuntimeSettings& settings, const TComputeMemoryLimits& memoryLimits,
-        NWilson::TTraceId traceId, TIntrusivePtr<NActors::TProtoArenaHolder> arena,
+        NWilson::TTraceId traceId,
         const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup, const TGUCSettings::TPtr& GUCSettings,
         NScheduler::TSchedulableOptions schedulableOptions,
         NKikimrConfig::TTableServiceConfig::EBlockTrackingMode mode,

@@ -491,10 +491,12 @@ void TestConstantFolding(bool columnTables) {
     }
 }
 
-void TestUdfConstantFolding(bool columnStore, const TString& query, size_t resultCount = 1, bool newRbo = true) {
+std::string TestUdfConstantFolding(bool columnStore, const TString& query, size_t resultCount = 1,
+                                   bool newRbo = true, bool foldUdfs = true) {
     NKikimrConfig::TAppConfig appConfig;
     auto* config = appConfig.MutableTableServiceConfig();
     config->SetEnableNewRBO(newRbo);
+    config->SetEnableFoldUdfs(foldUdfs);
     config->SetEnableFallbackToYqlOptimizer(false);
     config->SetEnableFallbackOnRowTables(false);
     config->SetDefaultCostBasedOptimizationLevel(4);
@@ -512,6 +514,7 @@ void TestUdfConstantFolding(bool columnStore, const TString& query, size_t resul
     auto explained = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
         NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
     UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+    UNIT_ASSERT_C(explained.GetStats() && explained.GetStats()->GetAst(), "Missing final AST");
 
     auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).GetValueSync();
     UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -519,6 +522,7 @@ void TestUdfConstantFolding(bool columnStore, const TString& query, size_t resul
     for (const auto& resultSet : result.GetResultSets()) {
         UNIT_ASSERT_VALUES_EQUAL(resultSet.RowsCount(), 0);
     }
+    return *explained.GetStats()->GetAst();
 }
 
 void TestQueryClient(bool columnTables) {
@@ -1099,9 +1103,45 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     }
 
     Y_UNIT_TEST_TWIN(UdfConstantFoldDateTime, ColumnStore) {
-        TestUdfConstantFolding(ColumnStore, R"(
+        const auto ast = TestUdfConstantFolding(ColumnStore, R"(
             SELECT * FROM `/Root/R` AS R WHERE R.ts = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d')("2023-10-20"));
         )");
+        UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "Udf"), 0, ast);
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldDateTimeFromColumn, ColumnStore) {
+        const auto ast = TestUdfConstantFolding(ColumnStore, R"(
+            SELECT * FROM `/Root/R` AS R
+            WHERE R.ts = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d')(COALESCE(R.payload1, "")));
+        )");
+        UNIT_ASSERT_STRING_CONTAINS(ast, "DateTime2.Parse");
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldDateTimeWithRowDependentShift, ColumnStore) {
+        const auto ast = TestUdfConstantFolding(ColumnStore, R"(
+            $date = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d')("2023-10-20"));
+            SELECT DateTime::MakeDate(DateTime::ShiftYears($date, id)) AS shifted FROM `/Root/R`;
+        )");
+        UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "DateTime2.Parse"), 0, ast);
+        UNIT_ASSERT_STRING_CONTAINS(ast, "DateTime2.ShiftYears");
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldDateTimeWithRandom, ColumnStore) {
+        const auto ast = TestUdfConstantFolding(ColumnStore, R"(
+            $date = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d')("2023-10-20"));
+            SELECT Yql::Map($date, ($d) -> (RandomNumber($d))) AS value FROM `/Root/R`;
+        )");
+        UNIT_ASSERT_STRING_CONTAINS(ast, "RandomNumber");
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldDisabled, ColumnStore) {
+        const auto ast = TestUdfConstantFolding(ColumnStore, R"(
+            SELECT * FROM `/Root/R` AS R
+            WHERE R.ts = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d')("2023-10-20"))
+                AND R.payload1 = String::HexDecode("54");
+        )", 1, /*newRbo=*/true, /*foldUdfs=*/false);
+        UNIT_ASSERT_STRING_CONTAINS(ast, "DateTime2.Parse");
+        UNIT_ASSERT_STRING_CONTAINS(ast, "String.HexDecode");
     }
 
     Y_UNIT_TEST_TWIN(UdfConstantFoldDateTimeLegacyOptimizer, ColumnStore) {

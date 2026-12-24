@@ -232,7 +232,7 @@ struct THarness {
     // The runtime and its logger are destroyed before their captured records.
     std::vector<TString> Records;
     NActors::TTestActorRuntimeBase Runtime;
-    TTempDir Directory;
+    std::shared_ptr<TTempDir> Directory;
     std::shared_ptr<TStateFile> File;
     std::shared_ptr<TFakeClients> Clients = std::make_shared<TFakeClients>();
     std::shared_ptr<TSnapshotStore> Store = std::make_shared<TSnapshotStore>();
@@ -280,6 +280,17 @@ struct THarness {
         size_t survivorEndpoints = 1,
         const TString& timing = FastRounds,
         size_t healthEndpointsPerPile = 2)
+        : THarness(std::make_shared<TTempDir>(), mode, survivorEndpoints, timing, healthEndpointsPerPile, std::move(restored))
+    {}
+
+    explicit THarness(
+        std::shared_ptr<TTempDir> directory,
+        std::optional<EMode> mode = {},
+        size_t survivorEndpoints = 1,
+        const TString& timing = FastRounds,
+        size_t healthEndpointsPerPile = 2,
+        std::optional<TPersistentState> restored = {})
+        : Directory(std::move(directory))
     {
         Runtime.SetLogBackend(new TRecordLogBackend(Records));
         Runtime.Initialize();
@@ -292,15 +303,17 @@ struct THarness {
         settings->Format = NActors::NLog::TSettings::JSON_FORMAT;
         settings->SetEnableStructuredLogInJson(true);
         Runtime.SetLogPriority(SkipperLogComponent, NActors::NLog::PRI_DEBUG);
-        File = TStateFile::Open(Directory.Name(), "test");
+        File = TStateFile::Open(Directory->Name(), "test");
         if (restored) {
             UNIT_ASSERT_VALUES_EQUAL(File->Write(*restored), "");
         }
         Config = ParseConfig(TString("cluster_id: test\nendpoints: {a: [grpc://a:1], b: [grpc://b:1]}\ntiming: ") + timing + "\n");
         Config.HealthEndpointsPerPile = healthEndpointsPerPile;
-        auto state = File->GetState();
-        state.Mode = mode;
-        UNIT_ASSERT_VALUES_EQUAL(File->Write(state), "");
+        if (mode) {
+            auto state = File->GetState();
+            state.Mode = *mode;
+            UNIT_ASSERT_VALUES_EQUAL(File->Write(state), "");
+        }
         for (const auto& extra : {A2, A3}) {
             if (Config.Endpoints["a"].size() < survivorEndpoints) {
                 Config.Endpoints["a"].push_back(ParseEndpoint(extra));
@@ -332,7 +345,7 @@ struct THarness {
     }
 
     TCommandResult Command(TControllerCommand command) {
-        Runtime.SendAsync(new NActors::IEventHandle(Actor, Edge, new TEvSkipper::TEvCommand(std::move(command)), 0, 917));
+        Runtime.SendAsync(NActors::IEventHandle::Create(Actor, Edge, NActors::NewEvent<TEvSkipper::TEvCommand>(std::move(command)), 0, 917));
         auto reply = Runtime.GrabEdgeEvent<TEvSkipper::TEvCommandResult>(Edge);
         UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, 917);
         return reply->Get()->Result;
@@ -374,7 +387,7 @@ struct THarness {
         execute.PlanId = plan;
         execute.AcknowledgeDatabaseRisk = acknowledge;
         Clients->HoldRecheck = true;
-        Runtime.SendAsync(new NActors::IEventHandle(Actor, Edge, new TEvSkipper::TEvCommand(execute), 0, DeferredExecuteCookie));
+        Runtime.SendAsync(NActors::IEventHandle::Create(Actor, Edge, NActors::NewEvent<TEvSkipper::TEvCommand>(execute), 0, DeferredExecuteCookie));
         Tick();
         UNIT_ASSERT(Clients->RecheckReply);
     }
@@ -387,17 +400,17 @@ struct THarness {
     }
 
     void Tick() {
-        Runtime.SendAsync(new NActors::IEventHandle(Actor, Edge, new TEvSkipper::TEvTick()));
+        Runtime.SendAsync(NActors::IEventHandle::Create(Actor, Edge, NActors::NewEvent<TEvSkipper::TEvTick>()));
         Runtime.GrabEdgeEvent<TEvSkipper::TEvTickComplete>(Edge);
     }
 
     // A directory in place of the temporary file fails every state write.
     void BreakWrites() {
-        UNIT_ASSERT_VALUES_EQUAL(mkdir((Directory.Name() + "/state.json.tmp").c_str(), 0700), 0);
+        UNIT_ASSERT_VALUES_EQUAL(mkdir((Directory->Name() + "/state.json.tmp").c_str(), 0700), 0);
     }
 
     void RestoreWrites() {
-        UNIT_ASSERT_VALUES_EQUAL(rmdir((Directory.Name() + "/state.json.tmp").c_str()), 0);
+        UNIT_ASSERT_VALUES_EQUAL(rmdir((Directory->Name() + "/state.json.tmp").c_str()), 0);
     }
 
     TRpcResult Rpc(const TRpcRequest& request, EYdbMethod method, TMonotonic sentAt) {
@@ -1053,7 +1066,8 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         h.Clients->Inventory.push_back({ParseEndpoint(replacement), "c", 3});
         h.Run(50);
         UNIT_ASSERT(h.Endpoint(replacement).Identity == EEndpointIdentity::Verified);
-        UNIT_ASSERT(!h.Clients->Removed.empty());
+        UNIT_ASSERT_VALUES_EQUAL(h.Clients->Removed.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(h.Clients->Removed.front(), C);
     }
 
     Y_UNIT_TEST(DiscoveryReverifiesChangedNodeAtTheSameLearnedAddress) {
@@ -3110,57 +3124,71 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         ambiguous.Run(5);
         UNIT_ASSERT_VALUES_EQUAL(ambiguous.Clients->Updates.size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(ambiguous.Store->Read()->LastMutation->AmbiguousResends, 2);
-        THarness rejected;
-        rejected.Run(22);
-        rejected.Outcome(0, NYdb::EStatus::BAD_REQUEST);
-        rejected.Run(40);
-        UNIT_ASSERT_VALUES_EQUAL(rejected.Clients->Updates.size(), 1);
-        THarness restart(EMode::Auto, rejected.File->GetState());
+        const auto directory = std::make_shared<TTempDir>();
+        {
+            THarness rejected(directory, EMode::Auto);
+            rejected.Run(22);
+            rejected.Outcome(0, NYdb::EStatus::BAD_REQUEST);
+            rejected.Run(40);
+            UNIT_ASSERT_VALUES_EQUAL(rejected.Clients->Updates.size(), 1);
+        }
+        THarness restart(directory);
+        UNIT_ASSERT(restart.Store->Read()->Mode == EMode::Auto);
         restart.Run(22);
         UNIT_ASSERT_VALUES_EQUAL(restart.Clients->Updates.size(), 1);
     }
 
     Y_UNIT_TEST(RejectedRetryCannotForgetAmbiguousAttemptAcrossRestart) {
-        THarness fixture;
-        fixture.Run(22);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 1);
-        const auto original = fixture.Clients->Updates.front().Plan.Update;
-        fixture.Outcome(0, NYdb::EStatus::TIMEOUT);
-        fixture.Run(30);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 2);
-        UNIT_ASSERT(fixture.Clients->Updates.back().Plan.Update == original);
-        fixture.Outcome(1, NYdb::EStatus::UNAUTHORIZED);
-        fixture.Run(5);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 2);
+        const auto directory = std::make_shared<TTempDir>();
+        const auto original = [&] {
+            THarness fixture(directory, EMode::Auto);
+            fixture.Run(22);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 1);
+            fixture.Outcome(0, NYdb::EStatus::TIMEOUT);
+            fixture.Run(30);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 2);
+            UNIT_ASSERT(fixture.Clients->Updates.back().Plan.Update == fixture.Clients->Updates.front().Plan.Update);
+            fixture.Outcome(1, NYdb::EStatus::UNAUTHORIZED);
+            fixture.Run(5);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 2);
+            return fixture.Clients->Updates.front().Plan.Update;
+        }();
 
         // The first invocation can still commit after its client timed out.
         // Restart with observations that would instead promote b at the same G.
-        THarness restart(EMode::Auto, fixture.File->GetState());
+        THarness restart(directory);
+        UNIT_ASSERT(restart.Store->Read()->Mode == EMode::Auto);
         restart.Failed = {"a"};
         restart.Run(25);
         UNIT_ASSERT(restart.Clients->Updates.empty());
         UNIT_ASSERT(restart.Store->Read()->Decision.Blocker == EBlockerReason::PendingMutation);
+        UNIT_ASSERT(restart.File->GetState().PendingMutation);
         UNIT_ASSERT(restart.File->GetState().PendingMutation->Update == original);
     }
 
     Y_UNIT_TEST(RejectedSupersetCannotForgetOutstandingAttemptAcrossRestart) {
-        THarness fixture(EMode::Auto, {}, 2);
-        fixture.Piles["c"] = EPileState::Synchronized;
-        fixture.Run(22);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 1);
-        fixture.Failed.insert("c");
-        fixture.Run(5);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 2);
-        UNIT_ASSERT(!fixture.Clients->Updates.front().Done);
-        const auto superset = fixture.Clients->Updates.back().Plan.Update;
-        fixture.Outcome(1, NYdb::EStatus::BAD_REQUEST);
+        const auto directory = std::make_shared<TTempDir>();
+        const auto superset = [&] {
+            THarness fixture(directory, EMode::Auto, 2);
+            fixture.Piles["c"] = EPileState::Synchronized;
+            fixture.Run(22);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 1);
+            fixture.Failed.insert("c");
+            fixture.Run(5);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 2);
+            UNIT_ASSERT(!fixture.Clients->Updates.front().Done);
+            fixture.Outcome(1, NYdb::EStatus::BAD_REQUEST);
+            return fixture.Clients->Updates.back().Plan.Update;
+        }();
 
-        THarness restart(EMode::Auto, fixture.File->GetState());
+        THarness restart(directory);
+        UNIT_ASSERT(restart.Store->Read()->Mode == EMode::Auto);
         restart.Piles["c"] = EPileState::Synchronized;
         restart.Failed = {"a"};
         restart.Run(25);
         UNIT_ASSERT(restart.Clients->Updates.empty());
         UNIT_ASSERT(restart.Store->Read()->Decision.Blocker == EBlockerReason::PendingMutation);
+        UNIT_ASSERT(restart.File->GetState().PendingMutation);
         UNIT_ASSERT(restart.File->GetState().PendingMutation->Update == superset);
     }
 
@@ -3511,7 +3539,7 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
     Y_UNIT_TEST(StopAcknowledgesBeforeLateCompletionsAndPreventsNewCalls) {
         THarness fixture;
         const auto count = fixture.Clients->States.size() + fixture.Clients->Health.size();
-        fixture.Runtime.SendAsync(new NActors::IEventHandle(fixture.Actor, fixture.Edge, new TEvSkipper::TEvStop()));
+        fixture.Runtime.SendAsync(NActors::IEventHandle::Create(fixture.Actor, fixture.Edge, NActors::NewEvent<TEvSkipper::TEvStop>()));
         fixture.Runtime.GrabEdgeEvent<TEvSkipper::TEvStopped>(fixture.Edge);
         fixture.ReplyReads();
         fixture.Run(5);

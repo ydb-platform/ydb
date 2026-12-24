@@ -47,6 +47,7 @@ void TController::OnActivateExecutor(const TActorContext& ctx) {
     YDB_LOG_CREATE_CONTEXT(LogPrefix);
     YDB_LOG_TRACE_CTX(ctx, "OnActivateExecutor");
     Executor()->RegisterExternalTabletCounters(TabletCountersPtr.Release());
+    TControlBoard::RegisterSharedControl(DoneCommitTimeoutSeconds, AppData(ctx)->Icb->ReplicationControls.DoneCommitTimeoutSeconds);
     RunTxInitSchema(ctx);
 }
 
@@ -121,6 +122,7 @@ STFUNC(TController::StateWork) {
 void TController::Cleanup(const TActorContext& ctx) {
     for (auto& [_, replication] : Replications) {
         replication->SetLagChangedCallback({});
+        replication->SetProgressCallback({});
         replication->Shutdown(ctx);
     }
 
@@ -202,24 +204,30 @@ void TController::Reset() {
     ReplicationsWithSourceOffsetMismatch.clear();
     for (auto& [_, replication] : Replications) {
         replication->SetLagChangedCallback({});
+        replication->SetProgressCallback({});
     }
     Replications.clear();
     ReplicationsByPathId.clear();
     UpdateLagCounters();
+    SchemaSyncCounts.clear();
+    UpdateSchemaSyncCounters();
     GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, AllocatedTxIds);
     CommittedVersions.clear();
+    ReplicationsWithProposedFirstCommit.clear();
     Workers.clear();
     SplitMergeTransitions.Clear();
     LagExpiryQueue.Clear();
     LagExpiryScheduled = false;
     StoppingWorkers.clear();
     TargetsWithStoppedIndexedTable.clear();
+    TargetsWithDeferredSchemaReport.clear();
     WorkersWithHeartbeat.clear();
     WorkersByHeartbeat.clear();
     CompleteWorkerSets.clear();
     SchemaBarriers.clear();
     ChecksumStates.clear();
     DeferredAlters.clear();
+    DoneWaits.clear();
     WriteTxIdToCommitBackoff.clear();
     IndexBuilds.clear();
     IndexBuildProgress.clear();
@@ -237,9 +245,16 @@ bool TController::HasActiveSchemaBarrier(ui64 replicationId) const {
     });
 }
 
-bool TController::HasPendingAlter(ui64 replicationId) const {
+bool TController::HasWorkBeforeAlter(ui64 replicationId) const {
     if (HasActiveSchemaBarrier(replicationId) || AnyOf(ChecksumStates, [this, replicationId](const auto& item) {
         return item.first.first == replicationId && HasChecksumReads(item.first);
+    }) || AnyOf(TargetsWithDeferredSchemaReport, [this, replicationId](const auto& key) {
+        if (key.first != replicationId) {
+            return false;
+        }
+        const auto replication = Find(replicationId);
+        const auto* target = replication ? replication->FindTarget(key.second) : nullptr;
+        return target && target->GetDstState() != TReplication::EDstState::Error;
     })) {
         return true;
     }
@@ -260,6 +275,93 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
     return AnyOf(replication->GetTargets(), [&](const auto* target) {
         return IsSchemaSyncRemoval(*replication, *target) && !IsFailedSchemaSyncRemoval(*replication, *target);
     });
+}
+
+bool TController::HasPendingAlter(ui64 replicationId) const {
+    if (HasWorkBeforeAlter(replicationId)) {
+        return true;
+    }
+
+    const auto replication = GetSingle();
+    if (!replication || replication->GetId() != replicationId
+        || replication->GetDesiredState() != TReplication::EState::Done
+        || !replication->GetConfig().GetConsistencySettings().HasGlobal())
+    {
+        return false;
+    }
+
+    const auto* wait = DoneWaits.FindPtr(replicationId);
+    if (!wait && DeferredAlters.contains(replicationId)) {
+        return false;
+    }
+    if (CommittingTxId && !CommitRetryScheduled) {
+        return true;
+    }
+    if ((wait && wait->Expired) || ReplicationsWithSourceOffsetMismatch.contains(replicationId)) {
+        return false;
+    }
+
+    return FindGlobalWriteTxToCommit(*replication).has_value()
+        || (!GlobalWriteTxs.GetAssignedTxIds().empty() && CountHeartbeatParticipants() != WorkersWithHeartbeat.size());
+}
+
+bool TController::ShouldPauseTargetsUntilDone(const TReplication& replication) const {
+    return replication.GetDesiredState() == TReplication::EState::Done
+        && DeferredAlters.contains(replication.GetId())
+        && !HasActiveSchemaBarrier(replication.GetId())
+        && !IsSchemaSync(replication.GetConfig());
+}
+
+void TController::PauseAlteringTargets(NIceDb::TNiceDb& db, const TReplication& replication) const {
+    for (auto* target : replication.GetTargets()) {
+        if (target->GetDstState() != TReplication::EDstState::Alter || target->HasDstCreator()) {
+            continue;
+        }
+
+        target->SetDstState(TReplication::EDstState::Paused);
+        db.Table<Schema::Targets>().Key(replication.GetId(), target->GetId()).Update(
+            NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
+    }
+}
+
+void TController::UpdateDoneWait(ui64 replicationId, NIceDb::TNiceDb& db, const TActorContext& ctx) {
+    const auto replication = Find(replicationId);
+    if (!replication || !DeferredAlters.contains(replicationId)
+        || replication->GetDesiredState() != TReplication::EState::Done
+        || !replication->GetConfig().GetConsistencySettings().HasGlobal()
+        || HasWorkBeforeAlter(replicationId))
+    {
+        DoneWaits.erase(replicationId);
+        return;
+    }
+
+    auto [it, started] = DoneWaits.try_emplace(replicationId);
+    auto& wait = it->second;
+    if (started) {
+        PauseAlteringTargets(db, *replication);
+        const auto timeout = TDuration::Seconds(DoneCommitTimeoutSeconds);
+        wait.Deadline = ctx.Monotonic() + timeout;
+        ctx.Schedule(timeout, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
+        return;
+    }
+    if (wait.Expired || ctx.Monotonic() < wait.Deadline) {
+        return;
+    }
+
+    wait.Expired = true;
+    YDB_LOG_WARN_CTX(ctx, "Stop waiting for GLOBAL commits before DONE on timeout",
+        {"rid", replicationId},
+        {"committingTxId", CommittingTxId},
+        {"committed", CommittedVersions.Value(replicationId, TRowVersion::Min())});
+}
+
+bool TController::CanProposeGlobalCommit(const TReplication& replication) const {
+    if (replication.GetDesiredState() != TReplication::EState::Done) {
+        return true;
+    }
+
+    const auto* wait = DoneWaits.FindPtr(replication.GetId());
+    return DeferredAlters.contains(replication.GetId()) && (!wait || !wait->Expired);
 }
 
 void TController::MaybeResumeDeferredAlter(ui64 replicationId, const TActorContext& ctx) {
@@ -827,20 +929,20 @@ void TController::RemoveParentsWithReadyChildren(const TActorContext& ctx) {
     }
 }
 
-bool TController::IsValidWorker(const TWorkerId& id) const {
-    auto replication = Find(id.ReplicationId());
+bool TController::CanRunTargetWorkers(ui64 replicationId, ui64 targetId) const {
+    auto replication = Find(replicationId);
     if (!replication) {
         return false;
     }
 
-    if (ReplicationsWithSourceOffsetMismatch.contains(id.ReplicationId())
+    if (ReplicationsWithSourceOffsetMismatch.contains(replicationId)
         || replication->GetState() != TReplication::EState::Ready)
     {
         return false;
     }
 
-    auto* target = replication->FindTarget(id.TargetId());
-    if (!target || replication->IsTargetHeld(id.TargetId())) {
+    auto* target = replication->FindTarget(targetId);
+    if (!target || replication->IsTargetHeld(targetId)) {
         return false;
     }
 
@@ -849,6 +951,14 @@ bool TController::IsValidWorker(const TWorkerId& id) const {
     }
 
     if (target->GetStreamState() != TReplication::EStreamState::Ready) {
+        return false;
+    }
+
+    return true;
+}
+
+bool TController::IsValidWorker(const TWorkerId& id) const {
+    if (!CanRunTargetWorkers(id.ReplicationId(), id.TargetId())) {
         return false;
     }
 
@@ -1325,10 +1435,15 @@ void TController::Remove(ui64 id) {
     }
 
     ReplicationsWithSourceOffsetMismatch.erase(id);
+    ReplicationsWithProposedFirstCommit.erase(id);
+    DoneWaits.erase(id);
     it->second->SetLagChangedCallback({});
+    it->second->SetProgressCallback({});
     ReplicationsByPathId.erase(it->second->GetPathId());
     Replications.erase(it);
     UpdateLagCounters();
+    SchemaSyncCounts.erase(id);
+    UpdateSchemaSyncCounters();
 }
 
 } // NController

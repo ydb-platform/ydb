@@ -371,7 +371,9 @@ Y_UNIT_TEST_SUITE(TVectorResolveActor) {
         // maintainer that normally does that only allocates it over time.
         auto cache = env.GetLevelsCache();
         UNIT_ASSERT(cache);
-        static_cast<NKqp::TVectorIndexLevelsCache*>(cache.Get())->SetMaxBytes(1 << 20);
+        auto* levelsCache = static_cast<NKqp::TVectorIndexLevelsCache*>(cache.Get());
+        levelsCache->SetEnabled(true);
+        levelsCache->SetMaxBytes(1 << 20);
 
         const TVector<TString> vectors = {
             "\x18\x01\x02", // close to A

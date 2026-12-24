@@ -60,6 +60,13 @@ public:
         LastKey = TSerializedCellVec{originalKey};
     }
 
+    void AddRow(TSerializedCellVec&& rowKey, TString&& rowValue, ui64 rowCellBytes) {
+        RowCellBytes += rowCellBytes;
+        Rows->emplace_back(std::move(rowKey), std::move(rowValue));
+        BufferBytes += Rows->back().first.GetBuffer().size() + Rows->back().second.size();
+        LastKey = Rows->back().first;
+    }
+
     bool HasReachedLimits(const TIndexBuildScanSettings& scanSettings) const {
         return Rows->size() > scanSettings.GetMaxBatchRows() || BufferBytes > scanSettings.GetMaxBatchBytes();
     }

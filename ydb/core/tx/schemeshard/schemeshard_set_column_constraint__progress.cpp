@@ -160,6 +160,7 @@ public:
 struct TTxReplyModify : public TSchemeShard::TIndexBuilder::TTxBase {
 private:
     TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr ModifyResult;
+    THolder<TEvSchemeShard::TEvModifySchemeTransaction> DelayedPropose;
 
 public:
     explicit TTxReplyModify(
@@ -249,7 +250,10 @@ public:
             }
 
             auto it = Self->PathsById.find(operationInfo.TablePathId);
-            if (it == Self->PathsById.end() || it->second->PathState != NKikimrSchemeOp::EPathStateCopying) {
+            if (it == Self->PathsById.end()
+                || Self->TxIdToSetColumnConstraintOperations.contains(it->second->LastTxId)
+                || !Self->Operations.contains(it->second->LastTxId))
+            {
                 return false;
             }
 
@@ -258,11 +262,15 @@ public:
                 {"txId", copyTxId},
                 {"buildId", BuildId},
             );
+            Self->TxIdToSetColumnConstraintOperations.erase(txId);
             operationInfo.DependencyTxIds.insert(copyTxId);
             Self->TxIdToDependentSetColumnConstraint[copyTxId].insert(BuildId);
             Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(copyTxId)));
             return true;
         };
+
+        const bool shouldRetryLater = record.GetStatus() == NKikimrScheme::StatusResourceExhausted
+            || record.GetStatus() == NKikimrScheme::StatusMultipleModifications;
 
         switch (operationInfo.OperationState) {
             case TSetColumnConstraintOperationInfo::EOperationState::Locking: {
@@ -278,9 +286,16 @@ public:
                     operationInfo.LockNullWritesTxId = InvalidTxId;
                     Self->PersistSetColumnConstraintResetSubState(db, operationInfo);
                     waitingForDependency = true;
-                } else {
+                } else if (shouldRetryLater) {
+                    DelayedPropose = NSetColumnConstraint::AlterMainTableLockNullWritesPropose(Self, operationInfo);
+                } else if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
                     operationInfo.LockNullWritesTxStatus = record.GetStatus();
                     Self->PersistSetColumnConstraintLockNullWritesTxStatus(db, operationInfo);
+                } else {
+                    Self->TxIdToSetColumnConstraintOperations.erase(txId);
+                    operationInfo.MarkAsCancelled(TString(record.GetReason()));
+                    Self->PersistSetColumnConstraintCancellation(db, operationInfo);
+                    ChangeState(BuildId, TSetColumnConstraintOperationInfo::EOperationState::Unlocking);
                 }
 
                 break;
@@ -291,6 +306,8 @@ public:
                     operationInfo.UnlockNullWritesTxId = InvalidTxId;
                     Self->PersistSetColumnConstraintResetSubState(db, operationInfo);
                     waitingForDependency = true;
+                } else if (shouldRetryLater) {
+                    DelayedPropose = NSetColumnConstraint::AlterMainTableUnlockNullWritesPropose(Self, operationInfo);
                 } else {
                     operationInfo.UnlockNullWritesTxStatus = record.GetStatus();
                     Self->PersistSetColumnConstraintUnlockNullWritesTxStatus(db, operationInfo);
@@ -304,6 +321,8 @@ public:
                     operationInfo.UnlockTxId = InvalidTxId;
                     Self->PersistSetColumnConstraintResetSubState(db, operationInfo);
                     waitingForDependency = true;
+                } else if (shouldRetryLater) {
+                    DelayedPropose = UnlockPropose(Self, operationInfo);
                 } else {
                     operationInfo.UnlockTxStatus = record.GetStatus();
                     Self->PersistSetColumnConstraintUnlockTxStatus(db, operationInfo);
@@ -318,7 +337,7 @@ public:
             }
         }
 
-        if (!waitingForDependency) {
+        if (!waitingForDependency && !DelayedPropose) {
             Progress(BuildId);
         }
 
@@ -329,7 +348,12 @@ public:
         return true;
     }
 
-    void DoComplete(const TActorContext& /*ctx*/) override {}
+    void DoComplete(const TActorContext& ctx) override {
+        if (DelayedPropose) {
+            ctx.TActivationContext::Schedule(TDuration::Seconds(5),
+                new IEventHandle(Self->SelfId(), Self->SelfId(), DelayedPropose.Release(), 0, ui64(BuildId)));
+        }
+    }
 
     void OnUnhandledException(TTransactionContext& /*txc*/, const TActorContext& /*ctx*/,
         TIndexBuildInfo* /*operationInfo*/, const std::exception& exc) override
@@ -792,6 +816,7 @@ public:
         auto& operationInfo = *operationInfoPtr->get();
 
         if (operationInfo.IsBroken) {
+            SendNotificationsIfFinished(operationInfo);
             return true;
         }
 

@@ -106,6 +106,7 @@ class StandaloneTest(unittest.TestCase):
         skipper_binary = yatest.common.binary_path("ydb/apps/bridge_skipper/bridge_skipper")
         env = dict(os.environ)
         env.pop("Y_PYTHON_ENTRY_POINT", None)
+        env["YDBD_MOCK_EXE"] = mock_binary
         command = [mock_binary, "cluster", "--run-dir", run]
         controller = None
         try:
@@ -123,6 +124,9 @@ class StandaloneTest(unittest.TestCase):
                         self.fail("controller exited: " + log.read())
                     try:
                         status, state, _ = http_request("http://127.0.0.1:%d/api/state" % port)
+                    except OSError:
+                        pass
+                    else:
                         if status == 200 and state["view"] is not None:
                             self.assertEqual(state["mode"], "observe")
                             config = json.loads(next(Path(run).glob("bridge_skipper/*/config.json")).read_text())
@@ -131,16 +135,16 @@ class StandaloneTest(unittest.TestCase):
                             self.assertEqual({endpoint["uri"] for endpoint in state["endpoints"]},
                                              {"grpc://" + node.endpoint for node in topology.all_nodes()})
                             return
-                    except OSError:
-                        pass
                     time.sleep(0.1)
                 self.fail("controller did not observe the standalone mock cluster")
         finally:
-            if controller is not None and controller.poll() is None:
-                controller.terminate()
-                try:
-                    controller.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    controller.kill()
-                    controller.wait(timeout=5)
-            subprocess.run(command + ["down"], env=env, check=True, capture_output=True, timeout=30)
+            try:
+                if controller is not None and controller.poll() is None:
+                    controller.terminate()
+                    try:
+                        controller.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        controller.kill()
+                        controller.wait(timeout=5)
+            finally:
+                subprocess.run(command + ["down"], env=env, check=True, capture_output=True, timeout=30)

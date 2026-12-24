@@ -17,6 +17,8 @@ TCommandListEndpoints::TCommandListEndpoints()
 void TCommandListEndpoints::Config(TConfig& config) {
     TYdbSimpleCommand::Config(config);
     config.Opts->AddLongOption('p', "piles", "Output piles info").StoreTrue(&OutputPilesInfo).DefaultValue(false).Hidden();
+    config.Opts->AddLongOption("show-discovery-location", "Show the location of the node that handled the discovery request")
+        .StoreTrue(&ShowDiscoveryLocation);
     config.SetFreeArgsNum(0);
 }
 
@@ -32,6 +34,11 @@ int TCommandListEndpoints::Run(TConfig& config) {
 }
 
 void TCommandListEndpoints::PrintResponse(NDiscovery::TListEndpointsResult& result) {
+    if (ShowDiscoveryLocation) {
+        const TStringBuf location = result.GetSelfLocation();
+        Cout << "Discovery location: [" << (location.empty() ? "unknown" : location) << "]" << Endl;
+    }
+
     const std::vector<NDiscovery::TEndpointInfo>& endpoints = result.GetEndpointsInfo();
     if (endpoints.size()) {
         for (auto& endpoint : endpoints) {

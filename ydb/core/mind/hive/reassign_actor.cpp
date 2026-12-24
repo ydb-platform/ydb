@@ -46,6 +46,7 @@ public:
     std::shared_ptr<THive::TForcedReassignSnapshot> ForcedSnapshot;
     const bool DirectNotifyOnRestart = false;
     THashMap<TTabletId, std::shared_ptr<THive::TForcedReassignSnapshot>> CheckedInFlight;
+    THashSet<TTabletId> RestartSubscriptions;
 
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
         return NKikimrServices::TActivity::HIVE_MON_REQUEST;
@@ -84,6 +85,11 @@ public:
     }
 
     void PassAway() override {
+        if (!Finished && Source && Callback) {
+            if (auto* event = Callback->MakeCancelledEvent(TabletsDone)) {
+                Send(Source, event);
+            }
+        }
         CloseGroupSelectionPipe();
         if (DirectRequest) {
             Hive->DirectForcedReassigns.erase(this);
@@ -95,6 +101,11 @@ public:
                 if (snapshot) {
                     snapshot->Cancelled = true;
                 }
+                if (auto* tablet = Hive->FindTablet(id)) {
+                    std::erase(tablet->ActorsToNotifyOnRestart, SelfId());
+                }
+            }
+            for (const auto id : RestartSubscriptions) {
                 if (auto* tablet = Hive->FindTablet(id)) {
                     std::erase(tablet->ActorsToNotifyOnRestart, SelfId());
                 }
@@ -114,7 +125,8 @@ public:
     TString GetDescription() const override {
         double progress = 0;
         if (!Operations.empty()) {
-            progress = 100.0 * (NextReassign - Operations.begin()) / Operations.size();
+            const auto completed = (NextReassign - Operations.begin()) - ReassignInFlight;
+            progress = 100.0 * completed / Operations.size();
         }
         return TStringBuilder() << "Reassign(" << Description << "): " << Sprintf("%.2f", progress) << "%";
     }
@@ -158,6 +170,7 @@ public:
     void ValidateQueuedReassign(TLeaderTabletInfo& tablet, const std::shared_ptr<THive::TForcedReassignSnapshot>& snapshot) {
         // Subscribe to the restart only after the checked update changes storage.
         std::erase(tablet.ActorsToNotifyOnRestart, SelfId());
+        RestartSubscriptions.erase(tablet.Id);
         CheckedInFlight.emplace(tablet.Id, snapshot);
     }
 
@@ -280,9 +293,19 @@ public:
 
     void ReassignNextTablet() {
         while (CanReassignNextTablet()) {
-            const auto& operation = *NextReassign;
+            auto operation = *NextReassign;
             TTabletId tabletId = operation.TabletId;
             TLeaderTabletInfo* tablet = Hive->FindTablet(tabletId);
+            // A tablet can become ineligible while waiting for an inflight slot.
+            if (tablet && !tablet->CanParticipateInReassign()) {
+                ++NextReassign;
+                continue;
+            }
+            // A queued tablet may have moved since the initial selection.
+            if (tablet && !operation.FilterChannels(*tablet->TabletStorageInfo)) {
+                ++NextReassign;
+                continue;
+            }
             if (tablet && !ForcedSnapshot && !operation.ForcedGroups.empty()) {
                 if (Hive->HasBackupPile()) {
                     if (ReassignInFlight != 0) {
@@ -318,6 +341,7 @@ public:
             } else {
                 Send(Hive->SelfId(), operation.ToEvent());
             }
+            RestartSubscriptions.insert(tabletId);
             ++ReassignInFlight;
         }
     }
@@ -327,8 +351,9 @@ public:
         if (ForcedSnapshot && !checked) {
             return;
         }
+        RestartSubscriptions.erase(ev->Get()->TabletId.first);
         --ReassignInFlight;
-        if (!checked || ev->Get()->Status != TEvPrivate::TEvRestartComplete::TabletDeleted) {
+        if (ev->Get()->Status != TEvPrivate::TEvRestartComplete::TabletDeleted) {
             ++TabletsDone;
         }
         ReassignNextTablet();
@@ -347,6 +372,7 @@ public:
         if ((ForcedSnapshot || message.CheckedBatch) && !checked) {
             return;
         }
+        RestartSubscriptions.erase(message.TabletId.first);
         --ReassignInFlight;
         ReassignNextTablet();
         return CheckCompletion();

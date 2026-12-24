@@ -174,7 +174,7 @@ bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& no
         pointsCtx.emplace(TLookupPointsContext{ctx.ExprCtx, *ctx.TypeCtx});
     }
 
-    const auto target = ChooseLookupJoinTarget(*read, columns, rightJoinKeys, joinKind == EJoinKind::InnerJoin, ctx.KqpCtx, ctx.TypeCtx,
+    const auto target = ChooseLookupJoinTarget(*read, columns, rightJoinKeys, joinKind, ctx.KqpCtx, ctx.TypeCtx,
                                                pointsCtx ? &*pointsCtx : nullptr);
     if (target) {
         if (IsCostBasedLookupJoinSelectionEnabled(ctx.KqpCtx)) {
@@ -335,7 +335,7 @@ bool TRBOProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerN
         }
         */
         case EJoinAlgoType::MapJoin: {
-            bool result = joinKind != EJoinKind::OuterJoin && joinKind != EJoinKind::Exclusion && right->Stats.ByteSize < 1e6;
+            bool result = joinKind != EJoinKind::OuterJoin && joinKind != EJoinKind::Exclusion && right->Stats.ByteSize < CONSTS_MAPJOIN_MAX_RIGHT_BYTES;
             return result;
         } case EJoinAlgoType::GraceJoin: {
             return true;

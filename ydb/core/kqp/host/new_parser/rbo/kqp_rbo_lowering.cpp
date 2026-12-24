@@ -156,14 +156,13 @@ public:
         for (TColumnId id = 0; id < names.Columns.size(); ++id) {
             if (const auto* source = names.Columns[id].Source) { SourceColumns[source].push_back(id); }
         }
-        for (const auto& [query, outputs] : names.QueryOutputs) {
-            for (const auto id : outputs) { OutputQueries[id] = query; }
-        }
         for (const auto& [name, query] : names.NamedQueries) {
             Y_UNUSED(name);
             NamedQueries.insert(query);
         }
         for (const auto& [source, query] : names.NamedSources) {
+            // A star may hide every column, but the alias still has a schema.
+            SourceColumns.try_emplace(source);
             if (source->Alias) { ++SharedSourceUses[query][SourceSharingKey(*source)]; }
         }
     }
@@ -209,7 +208,9 @@ public:
                 Y_UNUSED(id);
                 columnHints.push_back(name);
             }
-        } else if (const auto* set = std::get_if<TSetOperation>(&query.Body)) {
+        } else if (const auto* set = std::get_if<TSetOperation>(&query.Body); set && query.OrderBy.empty()) {
+            // Legacy wraps a name-based set with an outer ORDER BY in SELECT *,
+            // so YqlSelectWriteOptions omits its presentation hints as well.
             columnHints = NamedSetColumnHints(*set);
         }
         auto root = MakeIntrusive<TOpRoot>(std::move(plan.Op), Pos(query.Range), std::move(columns), std::move(columnHints));
@@ -613,6 +614,12 @@ private:
         return s;
     }
 
+    bool HasRowTable() const {
+        return std::ranges::any_of(Names.Tables, [](const auto& entry) {
+            return entry.second->Kind == ETableKind::Row;
+        });
+    }
+
     // Lower one AST scalar expression in the supplied SQL column scope.
     // Its precomputed annotation supplies the rewritten lambda and ordered
     // input column IDs; AnnotatedExpression replaces those inputs with IU
@@ -642,6 +649,11 @@ private:
         TNodeSet used;
         VisitExpr(annotated.Lambda->TailPtr(), [&](const TExprNode::TPtr& node) {
             if (node->IsArgument()) { used.insert(node.Get()); }
+            // Native lowering bypasses RewriteSelect. Let it decide whether
+            // these expressions require the YQL optimizer for their sources.
+            if (node->IsCallable("HybridRank") || (NNodes::TCoJsonQueryBase::Match(node.Get()) && HasRowTable())) {
+                Unsupported(range, "hybrid search or row-table JSON functions");
+            }
             return true;
         });
         for (size_t i = 0; i < annotated.Inputs.size(); ++i) {
@@ -788,16 +800,6 @@ private:
         if (const auto* found = columnMappings.FindPtr(id)) { return *found; }
         Y_ENSURE(Names.Columns[id].Input, "Missing resolved input column " << id);
         return Input(*Names.Columns[id].Input, columnMappings);
-    }
-
-    // Recover the query that produces a resolved derived-source column.
-    // OutputQueries identifies query outputs; Input links bridge intervening
-    // renames and aliases. This follows resolved provenance rather than table
-    // spelling, and requires the chain to end at a known query output.
-    const TQuery& Producer(TColumnId id) const {
-        if (const auto* query = OutputQueries.FindPtr(id)) { return **query; }
-        Y_ENSURE(Names.Columns[id].Input, "Missing derived query output " << id);
-        return Producer(*Names.Columns[id].Input);
     }
 
     // Lower or reuse a derived/named query producer and return one consumer port.
@@ -1052,13 +1054,12 @@ private:
                 result.ColumnMappings[id] = iu;
             }
             result.Op = MakeIntrusive<TOpEmptySource>(pos, annotated.Lambda->TailPtr(), std::move(ius));
+        } else if (const auto* derived = std::get_if<TDerivedTable>(&source.Value)) {
+            result = Reference(*derived->Query);
+        } else if (const auto* named = Names.NamedSources.FindPtr(&source)) {
+            result = Reference(**named);
         } else {
-            const auto* derived = std::get_if<TDerivedTable>(&source.Value);
-            const auto* named = Names.NamedSources.FindPtr(&source);
-            // Named preamble queries share the same producer/port machinery as
-            // WITH CTEs. The source-to-query link was fixed at definition/use
-            // resolution, so later redefinitions cannot retarget this read.
-            result = Reference(named ? **named : derived ? *derived->Query : Producer(columns.front()));
+            result = Reference(*Names.CteSources.at(&source));
         }
         TColumnMappings visible;
         for (const auto id : columns) { visible[id] = Input(id, result.ColumnMappings); }
@@ -1133,7 +1134,13 @@ private:
             definitions.Add(id, std::move(expression));
             return id;
         };
-        for (const auto& [column, expression] : grouping->Keys) {
+        // FIXME: SQL does not require a specific aggregate key order. For now, match
+        // the legacy parser by emitting unnamed keys before aliases, each in source order.
+        auto orderedKeys = grouping->Keys;
+        std::ranges::sort(orderedKeys, {}, [&](const auto& key) {
+            return std::pair{Names.GroupAliases.contains(key.second), key.second->Range.Begin};
+        });
+        for (const auto& [column, expression] : orderedKeys) {
             const auto id = map(Expression(*expression, input.ColumnMappings), "group_key");
             keys.Append(id); outputs[column] = id;
         }
@@ -1400,6 +1407,14 @@ private:
         return result;
     }
 
+    bool IsVectorSortKey(const TExpression& key) const {
+        // Resolve an ORDER BY alias to its projection before checking the metric.
+        const auto* column = Names.ColumnReferences.FindPtr(&key);
+        const auto* expression = column ? Names.Columns[*column].Expression : &key;
+        const auto* annotated = Annotations.Expressions.FindPtr(expression);
+        return annotated && FindNode(annotated->Lambda, IsVectorSearchMetric);
+    }
+
     // Lower ORDER BY expressions in the supplied scope, which can still contain
     // unprojected inputs retained by Query. Direct column keys reuse their IUs;
     // computed keys get hidden definitions in a map immediately below Sort.
@@ -1407,7 +1422,7 @@ private:
     // mappings remain valid and generated keys are not exposed through them,
     // so return only the new operator, or input.Op for an empty ORDER BY.
     TIntrusivePtr<IOperator> Sort(const TVector<TSortSpecification>& orderBy, TPositionHandle pos,
-        const TOperatorWithColumnMappings& input)
+        const TOperatorWithColumnMappings& input, bool hasLimit)
     {
         auto op = input.Op;
         if (!orderBy.empty()) {
@@ -1417,6 +1432,9 @@ private:
             TMapIUs sortDefinitions;
             TSortIUs keys;
             for (const auto& sort : orderBy) {
+                if (hasLimit && IsVectorSortKey(*sort.Expression) && HasRowTable()) {
+                    Unsupported(sort.Expression->Range, "vector search on row tables");
+                }
                 auto expression = Expression(*sort.Expression, input.ColumnMappings);
                 TInfoUnitId id;
                 if (expression.IsColumnAccess()) { id = *expression.GetRawInputIUs().begin(); }
@@ -1535,7 +1553,7 @@ private:
             });
             result = Distinct(distinctColumns, pos, result);
         }
-        if (orderedResult || query.Limit || query.Offset) { result.Op = Sort(query.OrderBy, pos, result); }
+        if (orderedResult || query.Limit || query.Offset) { result.Op = Sort(query.OrderBy, pos, result, bool(query.Limit)); }
         result.Op = Limit(query, result.Op);
         AssertOutputScope(result.ColumnMappings, outputIds);
         return result;
@@ -1736,7 +1754,7 @@ private:
         }
         // A subquery's order is not an output contract. Retain it only when
         // it determines which rows the same query's LIMIT/OFFSET selects.
-        if (orderedResult || query.Limit || query.Offset) { plan.Op = Sort(select->OrderBy, pos, plan); }
+        if (orderedResult || query.Limit || query.Offset) { plan.Op = Sort(select->OrderBy, pos, plan, bool(query.Limit)); }
         plan.Op = Limit(query, plan.Op);
         plan.ColumnMappings = std::move(outputs);
         AssertOutputScope(plan.ColumnMappings, outputIds);
@@ -1751,7 +1769,6 @@ private:
     TCompileTrace* const Trace;
     TPlanProps Props;
     THashMap<const TSource*, TVector<TColumnId>> SourceColumns;
-    THashMap<TColumnId, const TQuery*> OutputQueries;
     TProducerSharing Sharing;
     THashMap<const TQuery*, THashMap<TString, size_t>> SharedSourceUses;
     THashSet<const TQuery*> NamedQueries;

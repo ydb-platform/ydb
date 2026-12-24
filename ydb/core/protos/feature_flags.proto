@@ -266,9 +266,9 @@ message TFeatureFlags {
     optional bool EnableBlobIdInSectorChecksum = 236 [default = false];
     optional bool TransferInternalDataDecompression = 237 [default = false];
     optional bool EnableJsonIndex = 238 [default = true];
-    optional bool EnableSQSMigrationTopicCreation = 239 [default = false];
-    optional bool EnableSQSMigrationCompatibility = 240 [default = false];
-    optional bool EnableSQSMigrationFinished = 241 [default = false];
+    reserved 239; // EnableSQSMigrationTopicCreation
+    reserved 240; // EnableSQSMigrationCompatibility
+    reserved 241; // EnableSQSMigrationFinished
     optional bool EnablePDiskSpaceColorOverride = 242 [default = false];
     optional bool EnableSkipConflictCheckForTopicsInTransaction = 243 [default = false];
     // Split protocol control.
@@ -584,4 +584,5 @@ message TFeatureFlags {
 
     // Enable only after the destination meets the EnableCdcHandoff rollout requirements.
     optional bool EnableCdcReplication = 445 [default = false];
+    optional bool EnableFederationDiscoveryReturnEmptySelfLocation = 446 [default = false];
 }

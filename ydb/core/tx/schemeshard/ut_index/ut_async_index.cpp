@@ -577,7 +577,7 @@ Y_UNIT_TEST_SUITE(TAsyncIndexTests) {
         // index.
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
-        TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::CHANGE_EXCHANGE, NActors::NLog::PRI_DEBUG);
+        runtime.SetLogPriority(NKikimrServices::CHANGE_EXCHANGE, NActors::NLog::PRI_DEBUG);
         ui64 txId = 100;
 
         TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(

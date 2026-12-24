@@ -495,7 +495,7 @@ void TGRpcRequestProxyImpl::CheckRequestWithoutSchemeBoard(TAutoPtr<TEventHandle
     schemeData.SetPath(databaseName);
     TIntrusivePtr<TSecurityObject> securityObject = nullptr;
     static const bool skipCheckConnectRights = true;
-    static const TVector<std::pair<TString, TString>> rootAttributes = {};
+    static const TVector<std::pair<TString, TString>> rootAttributes = {}; // Empty rootAttributes
     Register(CreateGrpcRequestCheckActor<TEvent>(SelfId(),
         schemeData,
         securityObject,

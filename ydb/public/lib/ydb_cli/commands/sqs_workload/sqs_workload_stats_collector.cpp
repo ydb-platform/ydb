@@ -9,7 +9,7 @@ using namespace NYdb::NConsoleClient;
 TSqsWorkloadStatsCollector::TSqsWorkloadStatsCollector(
     size_t writerCount, size_t readerCount, bool quiet, bool printTimestamp,
     ui32 windowDurationSec, ui32 totalDurationSec, ui32 warmupSec,
-    double percentile, std::shared_ptr<std::atomic_bool> errorFlag)
+    double percentile, std::shared_ptr<std::atomic_bool> errorFlag, IOutputStream& output)
     : WriterCount(writerCount),
     ReaderCount(readerCount),
     Quiet(quiet),
@@ -19,6 +19,7 @@ TSqsWorkloadStatsCollector::TSqsWorkloadStatsCollector(
     WarmupSec(warmupSec),
     Percentile(percentile),
     ErrorFlag(errorFlag),
+    Output(output),
     WindowStats(MakeHolder<TSqsWorkloadStats>())
 {
     ValidateWorkloadWindow(windowDurationSec);
@@ -119,29 +120,30 @@ void TSqsWorkloadStatsCollector::PrintHeader(bool total) const {
         header << "\n";
     }
 
-    Cout << header << Flush;
+    Output << header << Flush;
 }
 
 void TSqsWorkloadStatsCollector::PrintWindowStatsLoop(
-    TInstant startTime, TInstant stopTime, TManualEvent& finished) {
+    TInstant startTime, TInstant stopTime, TFunctionRef<bool(TInstant)> waitForCompletion) {
     PrintHeader();
     WarmupTime = startTime + TDuration::Seconds(WarmupSec);
     const auto windowDuration = TDuration::Seconds(WindowSec);
     const auto lastWindow = RunWorkloadStatsLoop(startTime, stopTime, windowDuration,
         [this](ui32 window) { PrintWindowStats(window); },
-        [&finished](TInstant deadline) { return finished.WaitD(deadline); }, ErrorFlag.get());
+        waitForCompletion, ErrorFlag.get());
 
     // Requests issued before the deadline can still enqueue events after it.
-    finished.WaitI();
+    waitForCompletion(TInstant::Max());
     CollectEvents();
-    if (!*ErrorFlag && startTime + lastWindow * windowDuration == stopTime && Now() >= stopTime) {
-        PrintStats(lastWindow);
+    if (!*ErrorFlag && Now() >= stopTime) {
+        const auto windowStart = startTime + (lastWindow - 1) * windowDuration;
+        PrintStats(lastWindow, (stopTime - windowStart).SecondsFloat());
     }
 }
 
 void TSqsWorkloadStatsCollector::PrintWindowStats(ui32 windowIt) {
     CollectEvents();
-    PrintStats(windowIt);
+    PrintStats(windowIt, WindowSec);
 
     auto messagesInFlight = WindowStats->MessagesInFlight;
     auto asyncRequestTasks = WindowStats->AsyncRequestTasks;
@@ -153,16 +155,15 @@ void TSqsWorkloadStatsCollector::PrintWindowStats(ui32 windowIt) {
 
 void TSqsWorkloadStatsCollector::PrintTotalStats() const {
     PrintHeader(true);
-    PrintStats({});
+    PrintStats({}, TotalSec - WarmupSec);
 }
 
-void TSqsWorkloadStatsCollector::PrintStats(TMaybe<ui32> windowIt) const {
-    if (Quiet && windowIt.Defined()) {
+void TSqsWorkloadStatsCollector::PrintStats(TMaybe<ui32> windowIt, double seconds) const {
+    if (seconds <= 0 || (Quiet && windowIt.Defined())) {
         return;
     }
 
     const auto& stats = windowIt.Empty() ? TotalStats : *WindowStats;
-    double seconds = windowIt.Empty() ? TotalSec - WarmupSec : WindowSec;
     TString totalIt =
         windowIt.Empty() ? "Total" : std::to_string(windowIt.GetRef());
 
@@ -174,14 +175,14 @@ void TSqsWorkloadStatsCollector::PrintStats(TMaybe<ui32> windowIt) const {
             (i64)stats.SendRequestTimeHist.GetValueAtPercentile(Percentile);
         const auto mbStr = fmt::format("{:.3f}", writeMbPerSec);
 
-        Cout << fmt::format("{:<6} {:>10} {:>10} {:>8} {:>10} {:>10} {:>12}",
-                            totalIt, writeSpeed, mbStr, sendMs,
-                            stats.SendRequestErrors, stats.SendRequestsSuccess,
-                            stats.AsyncRequestTasks);
+        Output << fmt::format("{:<6} {:>10} {:>10} {:>8} {:>10} {:>10} {:>12}",
+                              totalIt, writeSpeed, mbStr, sendMs,
+                              stats.SendRequestErrors, stats.SendRequestsSuccess,
+                              stats.AsyncRequestTasks);
         if (PrintTimestamp) {
-            Cout << " " << Now().ToStringUpToSeconds();
+            Output << " " << Now().ToStringUpToSeconds();
         }
-        Cout << Endl;
+        Output << Endl;
         return;
     }
 
@@ -200,7 +201,7 @@ void TSqsWorkloadStatsCollector::PrintStats(TMaybe<ui32> windowIt) const {
         const auto delSpeed = (int)(stats.DeleteMessages / seconds);
         const auto mbStr = fmt::format("{:.3f}", readMbPerSec);
 
-        Cout << fmt::format(
+        Output << fmt::format(
             "{:<6} {:>10} {:>10} {:>10} {:>8} {:>8} {:>10} {:>10} {:>10} "
             "{:>10} "
             "{:>10} {:>10} {:>10} {:>12}", totalIt, readSpeed, mbStr, e2eMs, recvMs,
@@ -208,9 +209,9 @@ void TSqsWorkloadStatsCollector::PrintStats(TMaybe<ui32> windowIt) const {
             stats.DeleteRequestErrors, stats.DeleteRequestsSuccess, delSpeed,
             inFlight, stats.ErrorsWhileProcessingMessages, stats.AsyncRequestTasks);
         if (PrintTimestamp) {
-            Cout << " " << Now().ToStringUpToSeconds();
+            Output << " " << Now().ToStringUpToSeconds();
         }
-        Cout << Endl;
+        Output << Endl;
         return;
     }
 }

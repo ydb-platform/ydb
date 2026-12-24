@@ -13,8 +13,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
-#include <chrono>
-#include <future>
+#include <util/stream/str.h>
+#include <util/string/split.h>
 
 TVector<NYdb::NTopic::ECodec> NYdb::NConsoleClient::InitAllowedCodecs() {
     return {
@@ -181,26 +181,35 @@ namespace NYdb::NConsoleClient {
         }
 
         Y_UNIT_TEST(StatsIncludeRequestsCompletedAfterDeadline) {
-            TSqsWorkloadScenario scenario;
-            scenario.Quiet = true;
-            scenario.WindowSec = TDuration::Minutes(1);
-            scenario.TotalSec = TDuration::Seconds(1);
-            scenario.InitStatsCollector(1, 0);
-            auto& collector = *scenario.StatsCollector;
-            collector.AddPushAsyncRequestTaskToQueueEvent({});
+            for (ui32 seconds : {0u, 1u, 2u}) {
+                TStringStream output;
+                TSqsWorkloadStatsCollector collector(1, 0, false, false, /*windowDurationSec=*/2,
+                    seconds, /*warmupSec=*/0, 80.0, std::make_shared<std::atomic_bool>(false), output);
+                collector.AddPushAsyncRequestTaskToQueueEvent({});
 
-            TManualEvent finished;
-            auto stats = std::async(std::launch::async, [&] {
-                const auto stop = Now();
-                collector.PrintWindowStatsLoop(stop - scenario.TotalSec, stop, finished);
-            });
-            const auto status = stats.wait_for(std::chrono::milliseconds(20));
-            collector.AddSentMessagesEvent({900, 3});
-            finished.Signal();
-            stats.get();
+                const auto stop = TInstant::Seconds(10);
+                collector.PrintWindowStatsLoop(stop - TDuration::Seconds(seconds), stop, [&](TInstant deadline) {
+                    // Complete the request only when the collector waits for outstanding work.
+                    UNIT_ASSERT(deadline == TInstant::Max());
+                    collector.AddSentMessagesEvent({6 * 1024 * 1024, 6});
+                    return true;
+                });
 
-            UNIT_ASSERT(status == std::future_status::timeout);
-            UNIT_ASSERT_VALUES_EQUAL(collector.GetTotalWriteMessages(), 3);
+                UNIT_ASSERT_VALUES_EQUAL(collector.GetTotalWriteMessages(), 6);
+                const auto lines = StringSplitter(output.Str()).Split('\n').SkipEmpty().ToList<TStringBuf>();
+                if (seconds == 0) {
+                    UNIT_ASSERT_VALUES_EQUAL(lines.size(), 2);
+                    continue;
+                }
+                UNIT_ASSERT_VALUES_EQUAL(lines.size(), 3); // Two header lines and exactly one window.
+                const auto row = StringSplitter(lines.back()).Split(' ').SkipEmpty().ToList<TStringBuf>();
+                UNIT_ASSERT_VALUES_EQUAL(row.size(), 7);
+                UNIT_ASSERT_VALUES_EQUAL(row[0], "1");
+                UNIT_ASSERT_VALUES_EQUAL(row[1], seconds == 1 ? "6" : "3");
+                UNIT_ASSERT_VALUES_EQUAL(row[2], seconds == 1 ? "6.000" : "3.000");
+                UNIT_ASSERT_VALUES_EQUAL(row[5], "6");
+                UNIT_ASSERT_VALUES_EQUAL(row[6], "0");
+            }
         }
 
         Y_UNIT_TEST(InitStatsCollectorUsesDefaultPrintTimestampAndPercentile) {
@@ -367,10 +376,8 @@ namespace NYdb::NConsoleClient {
             const auto empty = scenario.SqsClient->ReceiveMessage(receive);
             UNIT_ASSERT(empty.IsSuccess() && empty.GetResult().GetMessages().empty());
             // Drain the collected events synchronously. An empty poll must not count as a delivery.
-            TManualEvent finished;
-            finished.Signal();
             const auto start = Now();
-            scenario.StatsCollector->PrintWindowStatsLoop(start, start + scenario.TotalSec, finished);
+            scenario.StatsCollector->PrintWindowStatsLoop(start, start + scenario.TotalSec, [](TInstant) { return true; });
             UNIT_ASSERT_VALUES_EQUAL(scenario.StatsCollector->GetTotalReadMessages(), 1);
 
             http.Reply = R"({"Messages":[{"MessageId":"m0","ReceiptHandle":"receipt-0","Body":"1_old",

@@ -22,7 +22,8 @@ namespace NYdb::NConsoleClient {
         const auto stopTime = startTime + params.TotalSec;
         TManualEvent finished;
         auto stats = std::async(std::launch::async, [&] {
-            params.StatsCollector->PrintWindowStatsLoop(startTime, stopTime, finished);
+            params.StatsCollector->PrintWindowStatsLoop(startTime, stopTime,
+                [&finished](TInstant deadline) { return finished.WaitD(deadline); });
         });
 
         {

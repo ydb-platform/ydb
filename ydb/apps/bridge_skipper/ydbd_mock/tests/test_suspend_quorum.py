@@ -37,8 +37,10 @@ class SuspendQuorumTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.operation.status, model.BAD_REQUEST,
                          "the public API cannot recover a failed SUSPENDED pile")
         await c.procs["pile2"].set_node_down(0, False)
-        await wait_until(lambda: c.inst("pile1").state.stored(1) == model.Stored.DISCONNECTED,
-                         message="suspension finishes after node quorum returns")
+        await wait_until(
+            lambda: all(c.inst(p).state.stored(1) == model.Stored.DISCONNECTED
+                        and c.inst(p).state.generation == 3 for p in c.topo.pile_names),
+            message="both piles see suspension complete at generation 3 after node quorum returns")
 
     async def test_suspend_admission_requires_a_live_prepare_despite_cached_quorum(self):
         c = LiveCluster(timings=tiny_timings(suspend_delay=60, heartbeat_interval=60))

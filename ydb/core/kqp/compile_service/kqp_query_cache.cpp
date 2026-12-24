@@ -4,6 +4,7 @@
 #include "kqp_compile_service.h"
 
 #include <ydb/core/kqp/common/compile_cache/kqp_cache.h>
+#include <ydb/library/security/util.h>
 
 #include <atomic>
 #include <map>
@@ -106,6 +107,13 @@ public:
         };
         const auto& value = replace ? replace->Value : insert->Value;
         const auto& content = value.Content;
+        // Text-only entries are visible through the compile cache view and warmup.
+        if (std::holds_alternative<TCacheQuery>(content) && IsQueryWithSensitiveInfo(result->Query->Text())) {
+            if (replace) {
+                EraseIfCurrent(result->Uid, replace->Revision);
+            }
+            return {};
+        }
         const auto* graph = std::get_if<TCacheGraph>(&content);
         Y_ENSURE(!graph || graph->Graph);
         if (graph && replace) {
@@ -141,6 +149,10 @@ public:
             return {.Outcome = missed};
         }
         if (entry && entry->Signature != fresh.Signature) {
+            if (IsQueryWithSensitiveInfo(entry->Record.GetQuery().Text())) {
+                EraseLocked(result->Uid, dropped);
+                return {.Outcome = ECachePublication::Incompatible};
+            }
             // Discard the incompatible plan, keeping the original UID, query and signature.
             // A subsequent compilation from text must pass the same check.
             // The new result may also have different metadata. Keep the original query's metadata.

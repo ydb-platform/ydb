@@ -544,18 +544,19 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
         }
 
         TPlanDeliveries deliveries;
-        // A PREPARE and an EXECUTE kept in cache return the UID to the client; warmup fills the cache too.
         bool explicitPrepare = false;
-        bool clientGetsUid = false;
+        bool returnExecutionId = false;
         bool wantsInsert = false;
         const auto collect = [&](const TKqpCompileRequest& request) {
             if (!request.IsRecompile && !request.CompileSettings.IsWarmupCompilation) {
                 ++deliveries.Count;
                 deliveries.RefreshTtl |= request.CompileSettings.KeepInCache;
+                // Query Service sets keep_in_cache even for DDL. Only Table API
+                // ExecuteDataQuery exposes a prepared ID for this flag.
+                returnExecutionId |= request.CompileSettings.KeepInCache
+                    && request.Query.Settings().QueryType == NKikimrKqp::QUERY_TYPE_SQL_DML;
             }
             explicitPrepare |= request.IsClientPrepare();
-            clientGetsUid |= request.IsClientPrepare()
-                || (request.CompileSettings.KeepInCache && !request.CompileSettings.IsWarmupCompilation);
             wantsInsert |= request.IsClientPrepare() || request.CompileSettings.KeepInCache;
         };
         // Only requests still waiting for the result decide how its UID is inserted.
@@ -597,8 +598,8 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
 
         TCacheValue value{.Deliveries = deliveries};
         if (uncacheable) {
-            // Retain the query for a rejected entry or a new UID returned to a client.
-            if (bound ? !rejected : !clientGetsUid) {
+            // Preserve a rejected UID or one the client can actually execute.
+            if (bound ? !rejected : !(explicitPrepare || returnExecutionId)) {
                 return rule;
             }
             value.Content = TCacheQuery{};
@@ -1826,8 +1827,7 @@ private:
     }
 
     void ScheduleTtlSweep() {
-        // Only V2 reconfigures its sweep timer when TTL changes.
-        if (const auto ttl = TableServiceConfig.GetCompileQueryCacheTTLSec(); !CompileCacheV2 || ttl) {
+        if (const auto ttl = TableServiceConfig.GetCompileQueryCacheTTLSec()) {
             Schedule(TDuration::Seconds(ttl), new TEvents::TEvWakeup(TtlSchedule));
         }
     }

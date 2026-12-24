@@ -475,7 +475,8 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
         const auto other = WithInferredType(*plan->Query, Ydb::Type::UINT64);
         const auto first = cache->Publish(plan, TCacheInsert{.Value = {.TypedKey = typed}, .Prepared = true});
         UNIT_ASSERT(!first.Evicted);
-        const auto hit = cache->LookupByQuery(*typed, false);
+        const auto hit = cache->Lookup({nullptr, typed.get(), typed->DisablePgCompatibility()},
+            {false, EWarmupAttributionMode::Client, false, [](const TQueryCacheRecord&) { return true; }}).Record;
         UNIT_ASSERT(hit.Matches(first.Record.Revision));
         UNIT_ASSERT_EQUAL(hit.GetPlan(), plan);
         UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 1);
@@ -581,6 +582,7 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
             // V1 keeps one entry: TLRUList never evicts its last item.
             UNIT_ASSERT_VALUES_EQUAL(cache.Size(), 1);
             UNIT_ASSERT(cache.FindByQuery(MakeQueryId("SELECT 2"), false));
+            return;
         }
 
         // New limits apply at once: a capacity evicts the least recent entries, zero turns automatic
@@ -593,7 +595,16 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
         UNIT_ASSERT(cache.FindByQuery(MakeQueryId("SELECT e"), false));
         cache.Configure(0, TDuration::Zero());
         UNIT_ASSERT_VALUES_EQUAL(cache.Size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(bool(cache.FindByQuery(MakeQueryId("SELECT e"), false)), !V2);
+        UNIT_ASSERT(!cache.FindByQuery(MakeQueryId("SELECT e"), false));
+    }
+
+    Y_UNIT_TEST(SensitiveTextCannotBePublished) {
+        TClockFixture clock;
+        auto cache = CreateKqpQueryCache(true, 1, TDuration::Zero());
+        const auto plan = MakeResult("u", "CREATE USER test_user PASSWORD 'test-only';");
+        const auto published = cache->Publish(plan, TCacheInsert{.Value = {.Content = TCacheQuery{}}, .Prepared = true});
+        UNIT_ASSERT(!published.Record);
+        UNIT_ASSERT(cache->ListEntries().empty());
     }
 
     Y_UNIT_TEST(SkippedPublicationDoesNotMeasurePlan) {

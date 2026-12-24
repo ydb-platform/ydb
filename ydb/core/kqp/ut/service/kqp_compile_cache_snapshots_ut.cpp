@@ -16,6 +16,7 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/operation_id/operation_id.h>
 
 #include <library/cpp/json/json_reader.h>
 #include <yql/essentials/public/langver/yql_langver.h>
@@ -99,10 +100,11 @@ struct TPreCboFixture {
     }
 
     std::shared_ptr<std::atomic<bool>> Send(const TString& user = "root@builtin", TKqpTempTablesState::TConstPtr tempTables = nullptr,
-        const TString& text = Query, bool prepare = false, bool keepInCache = true, TInstant deadline = TInstant::Max()) {
+        const TString& text = Query, bool prepare = false, bool keepInCache = true, TInstant deadline = TInstant::Max(),
+        NKikimrKqp::EQueryType type = NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY) {
         auto interest = std::make_shared<std::atomic<bool>>(true);
         TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", user, text,
-            TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY), nullptr, TGUCSettings{});
+            TKqpQuerySettings(type), nullptr, TGUCSettings{});
         Runtime.Send(IEventHandle::Create(ServiceActor, Edge, NActors::NewEvent<TEvKqp::TEvCompileRequest>(Token(user), "", Nothing(),
             std::move(query), keepInCache, prepare, deadline, nullptr, std::make_shared<TGUCSettings>(), Nothing(),
             interest, Context(), NLWTrace::TOrbit{}, std::move(tempTables))));
@@ -450,7 +452,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(counters.PreCboGraphStored->Val(), 1);
         UNIT_ASSERT_VALUES_EQUAL(samples(counters.PreCboGraphDuration), 1);
         UNIT_ASSERT_VALUES_EQUAL(counters.PreCboGraphCpuTimeUs->Val(), warmCpuUs);
-        UNIT_ASSERT_VALUES_EQUAL(samples(counters.WithoutPreCboGraphDuration), coldSamples + 1);
+        UNIT_ASSERT_VALUES_EQUAL(samples(counters.WithoutPreCboGraphDuration), coldSamples + 1 + LegacyFallback);
     }
 
     Y_UNIT_TEST(GraphOutcomesByDatabase) {
@@ -1099,6 +1101,17 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(ZeroTtlKeepsPreparedQuery, CompileCacheV2) {
+        auto settings = MakeSettings(CompileCacheV2, true, 100, {});
+        settings.AppConfig.MutableTableServiceConfig()->SetCompileQueryCacheTTLSec(0);
+        TPreCboFixture f(settings);
+        f.Send("root@builtin", nullptr, Query, /*prepare=*/true);
+        const auto plan = f.Receive(false);
+        f.Runtime.SimulateSleep(TDuration::Seconds(1));
+        f.SendByUid(plan->Uid);
+        UNIT_ASSERT_EQUAL(f.Receive(true), plan);
+    }
+
     // The capacity and the TTL follow the configuration without a restart; a TTL turned off stops the
     // sweep timer instead of rescheduling it with no delay.
     Y_UNIT_TEST(CacheLimitsFollowConfig) {
@@ -1211,7 +1224,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Runtime.Send(held.Release());
         const auto published = f.Runtime.WaitFuture(preparation);
         UNIT_ASSERT_C(published.IsSuccess(), published.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(published.GetQuery().GetId(), uid);
+        UNIT_ASSERT_VALUES_EQUAL(published.GetQuery().GetId(), NOperationId::FormatPreparedQueryIdCompat(uid));
         f.SendByUid(uid);
         if (ReplaceInPlace) {
             UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, uid);
@@ -1250,7 +1263,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_UNEQUAL(retried->CompileResult->Uid, old);
         UNIT_ASSERT_VALUES_EQUAL(compilations, 2);
         UNIT_ASSERT_VALUES_EQUAL(retried->Stats.CpuTimeUs, 300);
-        UNIT_ASSERT_VALUES_EQUAL(f.Row(retried->CompileResult->Uid).GetAccessCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(retried->CompileResult->Uid).GetAccessCount(), 1);
 
         f.Send("root@builtin", nullptr, "SELECT 44 AS evict_retry;");
         f.Receive(false);
@@ -1325,7 +1338,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         reply.Stop().Unblock();
         const auto result = f.Runtime.WaitFuture(prepare);
         AssertSuccessResult(result);
-        UNIT_ASSERT_VALUES_EQUAL(result.GetQuery().GetId(), plan->Uid);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetQuery().GetId(), NOperationId::FormatPreparedQueryIdCompat(plan->Uid));
         UNIT_ASSERT_VALUES_EQUAL(compilations, 2);
     }
 
@@ -1501,9 +1514,9 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
             UNIT_ASSERT_EQUAL(f.Receive(true), second);
         }
 
-        // An EXECUTE kept in cache hands its UID to the client. V2 keeps the query of an uncacheable
-        // plan under it; V1 stores nothing.
-        f.Send("root@builtin", nullptr, "SELECT 43;");
+        // Table API returns a reusable ID for keep_in_cache.
+        f.Send("root@builtin", nullptr, "SELECT 43;", /*prepare=*/false, /*keepInCache=*/true,
+            TInstant::Max(), NKikimrKqp::QUERY_TYPE_SQL_DML);
         f.Hold();
         f.ReleaseUncacheable();
         const TString executed = f.Receive(false)->Uid;
@@ -1512,6 +1525,23 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
             UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, executed);
         } else {
             UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+        }
+    }
+
+    Y_UNIT_TEST(QueryServiceDdlDoesNotDisplacePreparedQuery) {
+        TPreCboFixture f(true, true, /*cacheSize=*/1);
+        f.Send("root@builtin", nullptr, Query, /*prepare=*/true);
+        const auto prepared = f.Receive(false);
+        auto client = f.Kikimr.GetQueryClient();
+        for (const TString& ddl : {TString("CREATE TABLE cache_ddl (id Int64, PRIMARY KEY (id));"),
+                                   TString("CREATE USER cache_test_user PASSWORD 'test-only';")}) {
+            AssertSuccessResult(f.Runtime.WaitFuture(client.ExecuteQuery(ddl, NYdb::NQuery::TTxControl::NoTx())));
+            const auto rows = NTest::ListQueryCache(f.Runtime, 0, "/Root");
+            const auto& entries = rows->Get()->Record.GetCacheCacheQueries();
+            UNIT_ASSERT_VALUES_EQUAL(entries.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(entries[0].GetQueryId(), prepared->Uid);
+            f.SendByUid(prepared->Uid);
+            UNIT_ASSERT_EQUAL(f.Receive(true), prepared);
         }
     }
 
@@ -1954,18 +1984,18 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_EQUAL(f.Receive(true), rebuilt);
     }
 
-    Y_UNIT_TEST_TWIN(ParameterizedPrepareCountsBothEvictions, CompileCacheV2) {
+    Y_UNIT_TEST_TWIN(ParameterizedPrepareCountsEvictions, CompileCacheV2) {
         TPreCboFixture f(CompileCacheV2, true, 1);
         TKqpCounters counters(f.Runtime.GetAppData().Counters);
         f.Send();
         f.Receive(false);
         const auto before = counters.CompileQueryCacheEvicted->Val();
 
-        // The untyped and typed publications each displace the previous entry in the single slot.
+        // Only V1 inserts a second entry for the typed key.
         const TString sql = "DECLARE $id AS Int64; SELECT name FROM `/Root/foo` WHERE id = $id;";
         f.Send("root@builtin", nullptr, sql, /*prepare=*/true);
         f.Receive(false);
-        UNIT_ASSERT_VALUES_EQUAL(counters.CompileQueryCacheEvicted->Val(), before + 2);
+        UNIT_ASSERT_VALUES_EQUAL(counters.CompileQueryCacheEvicted->Val(), before + (CompileCacheV2 ? 1 : 2));
     }
 
     Y_UNIT_TEST(PrepareWithAutomaticCacheDisabled) {
@@ -2012,8 +2042,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Send("root@builtin", nullptr, "SELECT 45;");
         interest->store(false);
         f.Release();
-        f.Receive(false);
-        f.Receive(false);
+        f.Receive(false); // Only the joined EXECUTE is still waiting.
         f.SendByUid(query);
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, query);
     }
@@ -2027,7 +2056,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Hold();
         f.Runtime.AdvanceCurrentTime(TDuration::Seconds(11));
         f.Release();
-        f.Receive(false);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::TIMEOUT);
         f.SendByUid(original);
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, original);
     }

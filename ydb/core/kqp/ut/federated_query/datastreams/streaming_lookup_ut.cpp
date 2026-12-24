@@ -14,25 +14,25 @@
 #include <ydb/library/yql/providers/s3/actors/yql_s3_actors_factory_impl.h>
 #include <ydb/services/metadata/abstract/events.h>
 
+#include <fmt/format.h>
+
 namespace NKikimr::NKqp {
 namespace {
 
 using namespace NYdb;
 using namespace NYdb::NQuery;
+using namespace fmt::literals;
 
 TString LookupQuery(const TString& input, const TString& output, const TString& options) {
-    return TStringBuilder() << R"(
+    return fmt::format(R"(
         CREATE STREAMING QUERY Enrich AS DO BEGIN
             PRAGMA ydb.MaxTasksPerStage = "2";
-            INSERT INTO Source.`)"
-                            << output << R"(`
+            INSERT INTO Source.`{output}`
             SELECT s.Data || ':' || (r.v ?? 'missing')
-            FROM Source.`)" << input
-                            << R"(` AS s
-            LEFT JOIN /*+ streamlookup()"
-                            << options << R"() */ SljLookup AS r
+            FROM Source.`{input}` AS s
+            LEFT JOIN /*+ streamlookup({options}) */ SljLookup AS r
                 ON s.Data = r.k;
-        END DO;)";
+        END DO;)", "input"_a = input, "output"_a = output, "options"_a = options);
 }
 
 struct TLookupFeatures {
@@ -83,8 +83,13 @@ struct TLocalLookup {
         });
         Reader = fixture.GetTopicClient()->CreateReadSession(settings);
 
-        Exec(TStringBuilder() << "CREATE EXTERNAL DATA SOURCE Source WITH (SOURCE_TYPE = 'Ydb', LOCATION = '" << fixture.YDB_ENDPOINT
-                              << "', DATABASE_NAME = '" << fixture.YDB_DATABASE << "', AUTH_METHOD = 'NONE')");
+        Exec(fmt::format(R"(
+            CREATE EXTERNAL DATA SOURCE Source WITH (
+                SOURCE_TYPE = 'Ydb',
+                LOCATION = '{endpoint}',
+                DATABASE_NAME = '{database_name}',
+                AUTH_METHOD = 'NONE'
+            );)", "endpoint"_a = fixture.YDB_ENDPOINT, "database_name"_a = fixture.YDB_DATABASE));
         Exec("CREATE TABLE SljLookup (id Int32 NOT NULL, k String NOT NULL, v String NOT NULL, PRIMARY KEY (id))");
         Exec("UPSERT INTO SljLookup (id, k, v) VALUES (1, 'a', 'one'), (2, 'a', 'two'), (3, 'b', 'three'), (4, 'c', 'four')");
     }

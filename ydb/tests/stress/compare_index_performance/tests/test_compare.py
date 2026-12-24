@@ -255,6 +255,7 @@ class TestCompareIndexPerformance:
         self.threads = yatest.common.get_param('compare_threads', default='10')
         self.targets = yatest.common.get_param('compare_targets', default='1000')
         self.index_type = yatest.common.get_param('compare_index_type', default='')
+        self.vector_distance = yatest.common.get_param('compare_vector_distance', default='cosine')
         # Vector index structure params; None → server auto-detects
         _clusters = yatest.common.get_param('compare_vector_clusters', default='')
         _levels = yatest.common.get_param('compare_vector_levels', default='')
@@ -708,7 +709,7 @@ class TestCompareIndexPerformance:
         main_values = []
         current_values = []
 
-        vector_index_args = []
+        vector_index_args = ["--distance", self.vector_distance]
         if self.index_type:
             vector_index_args += ["--index-type", self.index_type]
         if self.vector_clusters is not None:
@@ -787,7 +788,10 @@ class TestCompareIndexPerformance:
                 if self.flamegraph:
                     self._flamegraph_diff("vector", i)
 
-        workload_name = "vector select (HNSW)" if self.index_type.lower() == "hnsw" else "vector select"
+        workload_labels = ["HNSW"] if self.index_type.lower() == "hnsw" else []
+        if self.vector_distance != "cosine":
+            workload_labels.append(self.vector_distance)
+        workload_name = f"vector select ({', '.join(workload_labels)})" if workload_labels else "vector select"
         self._report("vector", workload_name, self._summarize(main_values, current_values))
 
     def test_fulltext(self):

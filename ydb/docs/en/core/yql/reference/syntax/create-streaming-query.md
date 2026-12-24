@@ -21,7 +21,7 @@ END DO
 
 ### Parameters
 
-* `OR REPLACE` — if a streaming query with this name already exists, it will be replaced with a new query while preserving the read offsets from the topic.
+* `OR REPLACE` — if a streaming query with this name already exists, it will be replaced with a new query. Read offsets from the topic are preserved unless `READ_FROM` is specified.
 * `IF NOT EXISTS` — do not output an error if a streaming query with this name already exists; in this case, the existing query will remain unchanged.
 * `query_name` — the name of the streaming query to create.
 * `WITH (<key> = <value>)` — a list of settings for the new streaming query, optional.
@@ -32,6 +32,7 @@ Settings `OR REPLACE` and `IF NOT EXISTS` cannot be used simultaneously.
 Available parameters of the `WITH` block:
 
 * `RUN = (TRUE|FALSE)` — start the query after creation, default `TRUE`.
+* `READ_FROM = (EARLIEST|LATEST|<timestamp>)` — the [starting position in the topic](../../../dev/streaming-query/read-from.md). By default, a new query reads only new messages.
 * `RESOURCE_POOL = <resource_pool_name>` — the name of the [resource pool](../../../concepts/glossary.md#resource-pool) in which the query will run.
 
 See [below](#examples) for examples of creating a streaming query.

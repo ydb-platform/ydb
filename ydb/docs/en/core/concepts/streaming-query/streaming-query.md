@@ -42,7 +42,7 @@ Under normal operation, streaming queries provide an [at-least-once](https://en.
 
 However, it is important to consider the limitations of the current implementation:
 
-- **Offset reset on query recreation:** changing the query text via [DROP](../../yql/reference/syntax/drop-streaming-query.md) + [CREATE](../../yql/reference/syntax/create-streaming-query.md) results in the checkpoint being deleted. The new query starts reading from the end of the topic, skipping events that arrived between the deletion of the old version and the start of the new one.
+- **Offset reset on query recreation:** changing the query text via [DROP](../../yql/reference/syntax/drop-streaming-query.md) + [CREATE](../../yql/reference/syntax/create-streaming-query.md) results in the checkpoint being deleted. Without [`READ_FROM`](../../dev/streaming-query/read-from.md), the new query starts reading from the end of the topic, skipping events that arrived between the deletion of the old version and the start of the new one.
 - **Incomplete aggregates due to lack of watermarks:** due to the absence of a [watermarks](https://en.wikipedia.org/wiki/Watermark_(data_synchronization)) mechanism, time windows are closed based on system time (wall-clock). Events that arrive late (for example, due to slow partitions or network lags) are not included in the aggregates of already closed windows.
 
 A detailed description of guarantees, anomalies, and ways to minimize them is in the [{#T}](../../dev/streaming-query/guarantees.md) section.

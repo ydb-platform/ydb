@@ -58,6 +58,7 @@ ALTER STREAMING QUERY [IF EXISTS] <query_name> SET (<key> = <value>)
 Available parameters:
 
 * `RUN = (TRUE|FALSE)` — start or stop the query.
+* `READ_FROM = (EARLIEST|LATEST|<timestamp>)` — change the [starting position in the topic](../../../dev/streaming-query/read-from.md). Read offsets and aggregation state from the previous checkpoint are not restored.
 * `RESOURCE_POOL = <resource_pool_name>` — name of the [resource pool](../../../concepts/glossary.md#resource-pool) where the query runs.
 
 {% if alter_streaming_query == true %}
@@ -66,7 +67,7 @@ Available parameters:
 
 {% endif %}
 
-When you run `SET (RUN = TRUE)`, read offsets from topics and aggregation state are restored from a [checkpoint](../../../dev/streaming-query/checkpoints.md). If there is no checkpoint, reading starts from the latest data.
+When you run `SET (RUN = TRUE)` without specifying `READ_FROM`, read offsets from topics and aggregation state are restored from a [checkpoint](../../../dev/streaming-query/checkpoints.md). If there is no checkpoint, reading starts from the latest data.
 
 Examples of changing settings are [below](#parameters-changing-examples).
 

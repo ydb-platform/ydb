@@ -1,6 +1,8 @@
 items:
 - name: Типичные шаблоны
   href: patterns.md
+- name: Начало чтения из топика
+  href: read-from.md
 - name: Запись в таблицы
   href: table-writing.md
 - name: Обогащение данных

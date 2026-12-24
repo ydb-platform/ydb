@@ -14,7 +14,7 @@ We are constantly working on developing streaming processing mechanisms. In futu
 
 **Anomalies when modifying queries (control plane)**:
 
-- [Event loss when recreating a query](#incomplete-windows-restart) — when recreating a query via DROP + CREATE, some events that arrived between deletion and creation will be skipped.
+- [Event loss when recreating a query](#incomplete-windows-restart) — when recreating a query via DROP + CREATE without specifying [`READ_FROM`](read-from.md), some events that arrived between deletion and creation will be skipped.
 - [Partial first aggregation window](#partial-first-window) — when a query starts, the first aggregation window contains incomplete data.
 
 ## Checkpoints and recovery {#checkpoints}
@@ -89,7 +89,7 @@ This is expected behavior on the first start — all subsequent windows will rec
 
 ### Event loss when recreating a query {#incomplete-windows-restart}
 
-To change the query text, the combination of commands [DROP](../../yql/reference/syntax/drop-streaming-query.md) + [CREATE](../../yql/reference/syntax/create-streaming-query.md) is used. When `DROP`, the checkpoint is deleted along with the query, since {{ ydb-short-name }} uses internal storage of read offsets from the source, these offsets are deleted along with the query. The new query does not have a saved position and starts reading from the end of the topic. All events that arrived in the topic between the deletion of the old query and the start of the new one will not be read.
+To change the query text, the combination of commands [DROP](../../yql/reference/syntax/drop-streaming-query.md) + [CREATE](../../yql/reference/syntax/create-streaming-query.md) is used. When `DROP`, the checkpoint is deleted along with the query, since {{ ydb-short-name }} uses internal storage of read offsets from the source, these offsets are deleted along with the query. The new query does not have a saved position and by default starts reading from the end of the topic. All events that arrived in the topic between the deletion of the old query and the start of the new one will not be read.
 
 A similar situation occurs if the data pointed to by the offset in the checkpoint has already been deleted from the topic by [TTL](../../concepts/datamodel/topic.md#retention-time).
 

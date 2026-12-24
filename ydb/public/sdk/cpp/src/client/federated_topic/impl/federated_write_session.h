@@ -14,7 +14,7 @@ std::pair<std::shared_ptr<TDbInfo>, EStatus> SelectDatabaseByHashImpl(
 
 std::pair<std::shared_ptr<TDbInfo>, EStatus> SelectDatabaseImpl(
     NTopic::TFederatedWriteSessionSettings const& settings,
-    std::vector<std::shared_ptr<TDbInfo>> const& dbInfos);
+    std::vector<std::shared_ptr<TDbInfo>> const& dbInfos, std::string const& selfLocation);
 
 class TFederatedWriteSessionImpl : public NTopic::TContinuationTokenIssuer,
                                    public NTopic::TEnableSelfContext<TFederatedWriteSessionImpl> {

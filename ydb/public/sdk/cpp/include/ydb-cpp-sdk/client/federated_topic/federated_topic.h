@@ -254,11 +254,12 @@ std::string DebugString(const TReadSessionEvent::TEvent& event);
 struct TFederatedWriteSessionSettings : public NTopic::TWriteSessionSettings {
     using TSelf = TFederatedWriteSessionSettings;
 
-    //! Preferred database by name or ID.
-    //! If unset, the session selects an available database by weight using the topic path and producer ID.
+    //! Preferred database
+    //! If specified database is unavailable, session will write to other database.
     FLUENT_SETTING_OPTIONAL(std::string, PreferredDatabase);
 
-    //! Use weighted selection if the preferred database is unavailable.
+    //! Write to other databases if there are problems with connection
+    //! to the preferred one.
     FLUENT_SETTING_DEFAULT(bool, AllowFallback, true);
 
     TFederatedWriteSessionSettings() = default;

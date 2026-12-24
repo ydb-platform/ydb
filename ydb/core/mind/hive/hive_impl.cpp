@@ -704,7 +704,7 @@ void THive::Handle(TEvPrivate::TEvBootTablets::TPtr&) {
         node->Ping();
     }
     ProcessNodePingQueue();
-    TVector<TTabletId> tabletsToReleaseFromParent;
+    TVector<TTabletId> tabletsToReleaseFromParent(DeletedTabletsAwaitingParentRelease.begin(), DeletedTabletsAwaitingParentRelease.end());
     TSideEffects sideEffects;
     sideEffects.Reset(SelfId());
     std::vector<TReassignOperation> reassigns;

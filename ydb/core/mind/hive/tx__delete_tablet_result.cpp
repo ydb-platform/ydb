@@ -44,6 +44,11 @@ public:
                 for (TFollowerGroup& group : tablet->FollowerGroups) {
                     db.Table<Schema::TabletFollowerGroup>().Key(tablet->Id, group.Id).Delete();
                 }
+                if (tablet->ParentReleaseState == EParentReleaseState::AwaitingReply) {
+                    // Preserve the outstanding release when deleting its tablet row.
+                    Self->DeletedTabletsAwaitingParentRelease.insert(TabletId);
+                    db.Table<Schema::DeletedTabletsAwaitingParentRelease>().Key(TabletId).Update();
+                }
                 db.Table<Schema::Tablet>().Key(tablet->Id).Delete();
                 TVector<TActorId> storageInfoSubscribers;
                 storageInfoSubscribers.swap(tablet->StorageInfoSubscribers);

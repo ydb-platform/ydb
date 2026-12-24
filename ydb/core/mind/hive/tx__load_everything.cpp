@@ -58,6 +58,7 @@ public:
         Self->Keeper.Clear();
         Self->Domains.clear();
         Self->BlockedOwners.clear();
+        Self->DeletedTabletsAwaitingParentRelease.clear();
         Self->BridgePiles.clear();
         Self->RecentNodeEvents.Clear();
         Self->RecentTabletEvents.Clear();
@@ -87,6 +88,7 @@ public:
             auto stateRowset = db.Table<Schema::State>().Select();
             auto sequencesRowset = db.Table<Schema::Sequences>().Select();
             auto domainsRowset = db.Table<Schema::SubDomain>().Select();
+            auto deletedAwaitingRelease = db.Table<Schema::DeletedTabletsAwaitingParentRelease>().Select();
             auto blockedOwnersRowset = db.Table<Schema::BlockedOwner>().Select();
             auto tabletOwnersRowset = db.Table<Schema::TabletOwners>().Select();
             auto nodeRowset = db.Table<Schema::Node>().Select();
@@ -106,6 +108,7 @@ public:
                     || !stateRowset.IsReady()
                     || !sequencesRowset.IsReady()
                     || !domainsRowset.IsReady()
+                    || !deletedAwaitingRelease.IsReady()
                     || !blockedOwnersRowset.IsReady()
                     || !tabletOwnersRowset.IsReady()
                     || !nodeRowset.IsReady()
@@ -347,6 +350,19 @@ public:
             YDB_LOG_NOTICE("THive::TTxLoadEverything loaded subdomains",
                 {"logPrefix", GetLogPrefix()},
                 {"numSubDomains", numSubDomains});
+        }
+
+        {
+            auto rowset = db.Table<Schema::DeletedTabletsAwaitingParentRelease>().Select();
+            if (!rowset.IsReady()) {
+                return false;
+            }
+            while (!rowset.EndOfSet()) {
+                Self->DeletedTabletsAwaitingParentRelease.insert(rowset.GetKey());
+                if (!rowset.Next()) {
+                    return false;
+                }
+            }
         }
 
         {

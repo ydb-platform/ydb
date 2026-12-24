@@ -20165,6 +20165,12 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             UNIT_ASSERT(Hive);
         }
 
+        void ReleaseTablet(ui64 id) {
+            auto reply = MakeHolder<TEvHive::TEvReleaseTabletsReply>();
+            reply->Record.AddTabletIDs(id);
+            Runtime.SendToPipe(HiveTablet, Sender, reply.Release(), 0, GetPipeConfigWithRetries());
+        }
+
         void ImportTablet(ui64 id, ui32 knownGeneration, std::initializer_list<std::pair<ui32, ui32>> history,
                           NKikimrHive::ETabletBootMode bootMode = NKikimrHive::TABLET_BOOT_MODE_DEFAULT) {
             auto snapshot = MakeHolder<TEvHive::TEvSeizeTabletsReply>();
@@ -20399,6 +20405,116 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         confirmed->Record.AddConfirmedGroups(group);
         test.Runtime.Send(new IEventHandle(root, test.Sender, confirmed.Release(), 0, confirmation));
         test.Runtime.WaitFor("root reported completion", [&] { return done; }, TDuration::Seconds(30));
+    }
+
+    void CheckReleaseAfterMigratingTabletDeletion(bool rebootBeforeReply) {
+        TShrinkHistoryTest test;
+        auto& runtime = test.Runtime;
+        const auto id = MakeTabletID(false, 100501);
+        const auto group = test.Hive->FindTablet(test.TabletId)->TabletStorageInfo->Channels.front().LatestEntry()->GroupID;
+        test.ImportTablet(id, 0, {{0, group}});
+
+        TBlockEvents<TEvHive::TEvSeizeTablets> nextBatch(runtime);
+        SendDeleteTestTablet(runtime, test.HiveTablet, MakeHolder<TEvHive::TEvDeleteTablet>(test.Owner, 1, 0));
+        runtime.WaitFor("imported tablet removed", [&] {
+            return !test.Hive->FindTabletEvenInDeleting(id);
+        }, TDuration::Seconds(30));
+        // The tablet disappears in Execute. Fence its commit before rebooting.
+        runtime.SendToPipe(test.HiveTablet, test.Sender, new TEvHive::TEvSetDown(Max<ui32>(), false));
+        UNIT_ASSERT(runtime.GrabEdgeEventRethrow<TEvHive::TEvSetDownReply>(test.Sender, TDuration::Seconds(30)));
+        UNIT_ASSERT(nextBatch.empty());
+
+        if (rebootBeforeReply) {
+            TBlockEvents<TEvHive::TEvReleaseTablets> retry(runtime);
+            RebootTablet(runtime, test.HiveTablet, test.Sender);
+            runtime.WaitFor("release retried for deleted tablet", [&] { return !retry.empty(); }, TDuration::Seconds(30));
+            const auto& request = retry.front()->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(request.TabletIDsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(request.GetTabletIDs(0), id);
+            retry.Stop().Unblock();
+        } else {
+            test.ReleaseTablet(id);
+        }
+
+        runtime.WaitFor("deleted tablet release advanced migration", [&] { return !nextBatch.empty(); }, TDuration::Seconds(30));
+        test.ReleaseTablet(id);
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_VALUES_EQUAL(nextBatch.size(), 1);
+
+        TBlockEvents<TEvHive::TEvReleaseTablets> recoveryRelease(runtime);
+        RebootTablet(runtime, test.HiveTablet, test.Sender);
+        MakeSureTabletIsUp(runtime, test.HiveTablet, 0);
+        test.ReleaseTablet(id);
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(recoveryRelease.empty());
+        UNIT_ASSERT_VALUES_EQUAL(nextBatch.size(), 1);
+    }
+
+    Y_UNIT_TEST(TestMigrationReleaseAfterTabletDeletion) {
+        CheckReleaseAfterMigratingTabletDeletion(false);
+    }
+
+    Y_UNIT_TEST(TestMigrationReleaseAfterTabletDeletionAndReboot) {
+        CheckReleaseAfterMigratingTabletDeletion(true);
+    }
+
+    Y_UNIT_TEST(TestMigrationDeletionWhileReleaseCommits) {
+        TShrinkHistoryTest test;
+        auto& runtime = test.Runtime;
+        const auto id = MakeTabletID(false, 100501);
+        const auto group = test.Hive->FindTablet(test.TabletId)->TabletStorageInfo->Channels.front().LatestEntry()->GroupID;
+        test.ImportTablet(id, 0, {{0, group}});
+
+        TBlockEvents<TEvHive::TEvSeizeTablets> nextBatch(runtime);
+        TBlockEvents<TEvTabletBase::TEvDeleteTabletResult> deletion(runtime, [&](const auto& ev) {
+            return ev->Get()->TabletId == id;
+        });
+        SendDeleteTestTablet(runtime, test.HiveTablet, MakeHolder<TEvHive::TEvDeleteTablet>(test.Owner, 1, 0));
+        runtime.WaitFor("delete result held", [&] { return !deletion.empty(); }, TDuration::Seconds(30));
+
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == test.Hive->ExecutorID();
+        });
+        test.ReleaseTablet(id);
+        runtime.WaitFor("release awaiting commit", [&] {
+            return !commits.empty() && test.Hive->FindTabletEvenInDeleting(id)->ParentReleaseState == NHive::EParentReleaseState::Committing;
+        }, TDuration::Seconds(30));
+        deletion.Stop().Unblock();
+        runtime.WaitFor("tablet removed before release commit", [&] {
+            return !test.Hive->FindTabletEvenInDeleting(id);
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT(nextBatch.empty());
+
+        commits.Stop().Unblock();
+        runtime.WaitFor("release committed", [&] { return !nextBatch.empty(); }, TDuration::Seconds(30));
+        test.ReleaseTablet(id);
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_VALUES_EQUAL(nextBatch.size(), 1);
+    }
+
+    Y_UNIT_TEST(TestDuplicateReleaseReplyDuringMigrationRestart) {
+        TShrinkHistoryTest test;
+        auto& runtime = test.Runtime;
+        const auto id = MakeTabletID(false, 100501);
+        const auto group = test.Hive->FindTablet(test.TabletId)->TabletStorageInfo->Channels.front().LatestEntry()->GroupID;
+        test.ImportTablet(id, 0, {{0, group}});
+
+        TBlockEvents<TEvHive::TEvSeizeTablets> nextBatch(runtime);
+        TBlockEvents<NHive::TEvPrivate::TEvRestartComplete> restart(runtime, [&](const auto& ev) {
+            return ev->Get()->TabletId.first == id;
+        });
+
+        test.ReleaseTablet(id);
+        runtime.WaitFor("restart notification held", [&] { return !restart.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT(nextBatch.empty());
+
+        test.ReleaseTablet(id);
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_C(nextBatch.empty(), "duplicate release advanced migration while restart was pending");
+
+        restart.Stop().Unblock();
+        runtime.WaitFor("next batch requested after restart", [&] { return !nextBatch.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(nextBatch.size(), 1);
     }
 
     Y_UNIT_TEST(TestDuplicateSeizeWhileParentReleaseCommits) {

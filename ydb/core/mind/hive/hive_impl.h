@@ -549,6 +549,7 @@ protected:
     std::unique_ptr<TBalanceCounters> BalanceCounters;
     NKikimrHive::EMigrationState MigrationState = NKikimrHive::EMigrationState::MIGRATION_UNKNOWN;
     i32 MigrationProgress = 0;
+    std::unordered_set<TTabletId> DeletedTabletsAwaitingParentRelease;
     NKikimrHive::TEvSeizeTablets MigrationFilter;
     TBridgeInfo::TPtr BridgeInfo;
 

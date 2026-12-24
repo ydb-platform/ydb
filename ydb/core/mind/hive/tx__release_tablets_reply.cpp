@@ -61,6 +61,7 @@ public:
 class TTxReleaseTabletsReply : public TTransactionBase<THive> {
     THolder<TEvHive::TEvReleaseTabletsReply::THandle> Request;
     TVector<TTabletId> ReleasedTablets;
+    size_t ReleasedDeletedTablets = 0;
 
 public:
     TTxReleaseTabletsReply(THolder<TEvHive::TEvReleaseTabletsReply::THandle> event, THive *hive)
@@ -83,6 +84,9 @@ public:
                 tablet->ParentReleaseState = EParentReleaseState::Committing;
                 ReleasedTablets.push_back(tabletId);
                 db.Table<Schema::Tablet>().Key(tabletId).Update<Schema::Tablet::NeedToReleaseFromParent>(false);
+            } else if (Self->DeletedTabletsAwaitingParentRelease.erase(tabletId)) {
+                db.Table<Schema::DeletedTabletsAwaitingParentRelease>().Key(tabletId).Delete();
+                ++ReleasedDeletedTablets;
             }
         }
         return true;
@@ -92,9 +96,14 @@ public:
         YDB_LOG_DEBUG("THive::TTxReleaseTabletsReply::Complete",
             {"logPrefix", GetLogPrefix()});
 
+        const auto releasedCount = ReleasedTablets.size() + ReleasedDeletedTablets;
+        if (releasedCount == 0) {
+            return;
+        }
+
         TActorId waitActorId;
         TReleaseTabletsWaitActor* waitActor = nullptr;
-        if (Self->MigrationFilter.GetWaitForTabletsToRise()) {
+        if (!ReleasedTablets.empty() && Self->MigrationFilter.GetWaitForTabletsToRise()) {
             waitActor = new TReleaseTabletsWaitActor(Self);
             waitActorId = ctx.RegisterWithSameMailbox(waitActor);
             Self->SubActors.emplace_back(waitActor);
@@ -148,7 +157,7 @@ public:
                 Self->MoveDataInactiveGroups(pool, ids);
             }
         }
-        Self->MigrationProgress += ReleasedTablets.size();
+        Self->MigrationProgress += releasedCount;
         // continue migration
         if (waitActor) {
             YDB_LOG_DEBUG("THive::TTxReleaseTabletsReply::Complete waiting for tablets to start",

@@ -359,6 +359,13 @@ struct Schema : NIceDb::Schema {
     };
 
     // Table id 24 was used for shrink versions.
+    struct DeletedTabletsAwaitingParentRelease : Table<25> {
+        struct TabletId : Column<1, NScheme::NTypeIds::Uint64> {};
+
+        using TKey = TableKey<TabletId>;
+        using TColumns = TableColumns<TabletId>;
+    };
+
     using TTables = SchemaTables<
                                 State,
                                 Tablet,
@@ -377,7 +384,8 @@ struct Schema : NIceDb::Schema {
                                 TabletAvailabilityRestrictions,
                                 OperationsLog,
                                 BridgePile,
-                                Group
+                                Group,
+                                DeletedTabletsAwaitingParentRelease
                                 >;
     using TSettings = SchemaSettings<
                                     ExecutorLogBatching<true>,

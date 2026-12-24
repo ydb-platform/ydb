@@ -42,6 +42,60 @@ Y_UNIT_TEST(CloneKeepsIndexRestoreMissingBlobReportingFlag) {
     }
 }
 
+Y_UNIT_TEST(MalformedGetReplies) {
+    auto check = [](const std::function<void(NKikimrBlobStorage::TEvVGetResult&)>& change) {
+        for (auto erasure : {TErasureType::ErasureNone, TErasureType::Erasure4Plus2Block}) {
+            TActorSystemStub actorSystemStub;
+            TGroupMock group(0, erasure, 1, TBlobStorageGroupType(erasure).BlobSubgroupSize(), 1);
+            const TString data(128, 'x');
+            const TLogoBlobID id(123456, 1, 1, 0, data.size(), 0);
+            group.Put(id, data);
+            TEvBlobStorage::TEvGet request(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead);
+            request.ReportDetailedPartMap = true;
+            TGetImpl impl(group.GetInfo(), group.MakeGroupQueues(), &request, nullptr, TAccelerationParams{});
+            TLogContext logCtx(NKikimrServices::BS_PROXY_GET, false);
+            logCtx.LogAcc.IsLogEnabled = false;
+            TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> gets;
+            TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> puts;
+            auto result = impl.GenerateInitialRequests(logCtx, gets);
+            bool changed = false;
+            while (!result) {
+                UNIT_ASSERT(!gets.empty());
+                auto get = std::move(gets.front());
+                gets.pop_front();
+                TEvBlobStorage::TEvVGetResult reply;
+                group.OnVGet(*get, reply);
+                if (!changed && reply.Record.GetResult(0).GetStatus() == NKikimrProto::OK) {
+                    change(reply.Record);
+                    changed = true;
+                }
+                impl.OnVGetResult(logCtx, reply, gets, puts, result);
+            }
+            UNIT_ASSERT(changed);
+            if (erasure == TErasureType::ErasureNone) {
+                UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Status, NKikimrProto::ERROR);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Status, NKikimrProto::OK);
+                UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Buffer.ConvertToString(), data);
+            }
+        }
+    };
+    check([](auto& r) { r.ClearResult(); });
+    check([](auto& r) { r.MutableResult(0)->ClearStatus(); });
+    check([](auto& r) { r.MutableResult(0)->ClearBlobID(); });
+    check([](auto& r) { r.MutableResult(0)->SetStatus(NKikimrProto::ALREADY); });
+    check([](auto& r) { r.MutableResult(0)->SetShift(ui64(1) << 32); });
+    check([](auto& r) { r.MutableResult(0)->SetCookie(Max<ui64>()); });
+    check([](auto& r) { r.MutableResult(0)->SetBufferData(""); });
+    check([](auto& r) { r.MutableResult(0)->SetBufferData(TString(129, 'x')); });
+    for (ui32 part : {0, 7}) {
+        check([&](auto& r) {
+            auto* item = r.MutableResult(0);
+            LogoBlobIDFromLogoBlobID(TLogoBlobID(LogoBlobIDFromLogoBlobID(item->GetBlobID()), part), item->MutableBlobID());
+        });
+    }
+}
+
 Y_UNIT_TEST(Mirror3dcBatchGetKeepsPerBlobErrors) {
     for (bool mustRestore : {false, true}) {
         for (const auto [phantomCheck, errorMask] : {std::pair{false, 1u}, {false, 7u}, {true, 1u}, {true, 7u}}) {

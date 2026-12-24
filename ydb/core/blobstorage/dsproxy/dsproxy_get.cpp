@@ -275,15 +275,13 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
                 true
             );
         }
+        auto cookie = GetImpl.History.AddAllWaiting();
         for (auto& ev : vGets) {
-            const ui64 cookie = ev->Record.GetCookie();
-            SendToQueue(std::move(ev), cookie, false, GetImpl.ReplicationQueues.get());
+            SendToQueue(std::move(ev), cookie++, false, GetImpl.ReplicationQueues.get());
         }
         for (auto& ev : vPuts) {
-            const ui64 cookie = ev->Record.GetCookie();
-            SendToQueue(std::move(ev), cookie);
+            SendToQueue(std::move(ev), cookie++);
         }
-        GetImpl.History.AddAllWaiting();
     }
 
     ui32 CountDisksWithActiveRequests() {
@@ -312,7 +310,12 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         const ui64 cyclesPerUs = NHPTimer::GetCyclesPerSecond() / 1000000;
         ev->Get()->Record.MutableTimestamps()->SetReceivedByDSProxyUs(GetCycleCountFast() / cyclesPerUs);
         const NKikimrBlobStorage::TEvVGetResult &record = ev->Get()->Record;
-        Y_ABORT_UNLESS(record.HasStatus());
+        const auto* request = GetImpl.History.TakeRequest<THistory::TVGetEntry>(
+            VDiskIDFromVDiskID(record.GetVDiskID()), ev->Cookie);
+        if (!request) {
+            ErrorReason = "Unexpected TEvVGetResult";
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
 
         ui64 totalSize = 0;
         ui64 tabletId = 0;
@@ -365,7 +368,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
             HandleIncarnation(TActivationContext::Monotonic(), orderNumber, record.GetIncarnationGuid());
         }
         UpdateExpiredVDiskSet();
-        GetImpl.OnVGetResult(LogCtx, *ev->Get(), vGets, vPuts, getResult);
+        GetImpl.OnVGetResult(LogCtx, *ev->Get(), vGets, vPuts, getResult, request);
         SendVGetsAndVPuts(vGets, vPuts);
 
         if (getResult) {
@@ -409,8 +412,12 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
     }
 
     void HandleVPutResult(TEvBlobStorage::TEvVPutResult::TPtr &ev) {
-        Y_ABORT_UNLESS(ev->Get()->Record.HasStatus());
-
+        const auto* request = GetImpl.History.TakeRequest<THistory::TVPutEntry>(
+            VDiskIDFromVDiskID(ev->Get()->Record.GetVDiskID()), ev->Cookie);
+        if (!request) {
+            ErrorReason = "Unexpected TEvVPutResult";
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
         const ui64 cyclesPerUs = NHPTimer::GetCyclesPerSecond() / 1000000;
         ev->Get()->Record.MutableTimestamps()->SetReceivedByDSProxyUs(GetCycleCountFast() / cyclesPerUs);
         const auto &record = ev->Get()->Record;
@@ -454,7 +461,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
             HandleIncarnation(TActivationContext::Monotonic(), orderNumber, record.GetIncarnationGuid());
         }
         UpdateExpiredVDiskSet();
-        GetImpl.OnVPutResult(LogCtx, *ev->Get(), vGets, vPuts, getResult);
+        GetImpl.OnVPutResult(LogCtx, *ev->Get(), vGets, vPuts, getResult, request);
         SendVGetsAndVPuts(vGets, vPuts);
         if (getResult) {
             SendReplyAndDie(getResult);
@@ -684,7 +691,9 @@ public:
             switch (result.GetStatus()) {
                 case NKikimrProto::OK:
                     ++stat.LogoBlobGotIt;
-                    stat.LogoBlobDataSize += msg.GetBlobSize(result);
+                    if (!result.HasPayloadId() || result.GetPayloadId() < msg.GetPayloadCount()) {
+                        stat.LogoBlobDataSize += msg.GetBlobSize(result);
+                    }
                     break;
                 case NKikimrProto::OVERRUN: ++stat.OverflowedMsgs; break;
                 case NKikimrProto::NODATA:  ++stat.LogoBlobNoData; break;

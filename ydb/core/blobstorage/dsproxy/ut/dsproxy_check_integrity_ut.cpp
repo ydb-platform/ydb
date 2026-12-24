@@ -225,6 +225,33 @@ Y_UNIT_TEST(PlacementOkHandoffsUsed) {
         TEvCheckIntegrityResult::DS_OK);
 }
 
+Y_UNIT_TEST(MalformedIntegrityReplyCountsAsDiskError) {
+    for (ui32 errors : {1, 3}) {
+        TFixture fx(TBlobStorageGroupType::Erasure4Plus2Block);
+        const auto id = fx.MakeBlobId(200002);
+        auto& group = fx.TestState->GetGroupMock();
+        group.Put(id, fx.TestState->BlobData);
+        fx.SendCheckIntegrity(id);
+        for (ui32 i = 0; i < fx.SubgroupSize(); ++i) {
+            auto req = fx.TestState->GrabEventPtr<TEvBlobStorage::TEvVGet>();
+            auto reply = fx.TestState->CreateEventResultPtr(req, NKikimrProto::UNKNOWN);
+            group.OnVGet(*req->Get(), *reply->Get());
+            const auto disk = VDiskIDFromVDiskID(req->Get()->Record.GetVDiskID());
+            if (fx.Env.Info->GetIdxInSubgroup(disk, id.Hash()) >= fx.SubgroupSize() - errors) {
+                reply->Get()->AddResult(NKikimrProto::OK, TLogoBlobID(id, fx.TotalParts() + 1));
+            }
+            fx.Runtime.Send(reply.Release());
+        }
+        TAutoPtr<IEventHandle> handle;
+        auto* result = fx.GrabResult(handle);
+        if (errors == 1) {
+            AssertResultOk(result, id, TEvCheckIntegrityResult::PS_OK, TEvCheckIntegrityResult::DS_OK);
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::ERROR);
+        }
+    }
+}
+
 Y_UNIT_TEST(PlacementOkOneErrorOnHandoff) {
     // All 6 parts present on primary slots; one handoff disk is errored.
     // Failure model tolerates 1 errored disk -> still EBS_FULL.

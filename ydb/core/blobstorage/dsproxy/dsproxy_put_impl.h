@@ -317,7 +317,67 @@ public:
         return events;
     }
 
-    void ProcessResponse(TEvBlobStorage::TEvVPutResult& msg) {
+    static bool IsValidPutStatus(NKikimrProto::EReplyStatus status) {
+        return status == NKikimrProto::OK || status == NKikimrProto::ALREADY || status == NKikimrProto::ERROR ||
+            status == NKikimrProto::VDISK_ERROR_STATE || status == NKikimrProto::OUT_OF_SPACE;
+    }
+
+    template<class TRecord>
+    bool ValidateResponse(TRecord& record, std::optional<ui64> cookie) {
+        const auto disk = VDiskIDFromVDiskID(record.GetVDiskID());
+        const auto* request = History.TakeRequest<THistory::TVPutEntry>(disk, cookie);
+        if (!request) {
+            return false;
+        }
+        const auto& queries = request->Subrequests;
+        auto validate = [&](auto& item, ui32 idx) {
+            const auto& id = queries[idx].BlobId;
+            const auto status = item.GetStatus();
+            if (!item.HasStatus() || !item.HasBlobID() || LogoBlobIDFromLogoBlobID(item.GetBlobID()) != id ||
+                    (!IsValidPutStatus(status) && (!cookie || (status != NKikimrProto::BLOCKED && status != NKikimrProto::DEADLINE)))) {
+                if (cookie) {
+                    YDB_LOG_ERROR_COMP(NKikimrServices::BS_PROXY_PUT, "Invalid VDisk put reply",
+                        {"vdisk", disk}, {"item", idx}, {"expected", id});
+                }
+                item.SetStatus(NKikimrProto::ERROR);
+                item.SetErrorReason("Invalid VDisk put reply");
+                LogoBlobIDFromLogoBlobID(id, item.MutableBlobID());
+            }
+        };
+        if constexpr (std::is_same_v<TRecord, NKikimrBlobStorage::TEvVPutResult>) {
+            if (queries.size() != 1) {
+                return false;
+            }
+            validate(record, 0);
+        } else {
+            if (queries.size() < 2) {
+                return false;
+            }
+            if (!record.HasStatus() || record.ItemsSize() != queries.size() ||
+                    (!IsValidPutStatus(record.GetStatus()) && record.GetStatus() != NKikimrProto::BLOCKED &&
+                    record.GetStatus() != NKikimrProto::DEADLINE)) {
+                record.SetStatus(NKikimrProto::ERROR);
+                record.ClearItems();
+                for (size_t i = 0; i < queries.size(); ++i) {
+                    record.AddItems();
+                }
+            }
+            for (ui32 i = 0; i < queries.size(); ++i) {
+                validate(*record.MutableItems(i), i);
+            }
+        }
+        return true;
+    }
+
+    template<class T>
+    void ProcessResponse(T& msg) {
+        if (ValidateResponse(msg.Record, std::nullopt)) {
+            ProcessValidatedResponse(msg);
+        }
+    }
+
+private:
+    void ProcessValidatedResponse(TEvBlobStorage::TEvVPutResult& msg) {
         ++VPutResponses;
         const TVDiskID disk = VDiskIDFromVDiskID(msg.Record.GetVDiskID());
         ui32 orderNumber = GetOrderNumber(disk);
@@ -326,7 +386,7 @@ public:
         History.AddVPutResult(orderNumber, msg.Record.GetStatus(), msg.Record.GetErrorReason());
     }
 
-    void ProcessResponse(TEvBlobStorage::TEvVMultiPutResult& msg) {
+    void ProcessValidatedResponse(TEvBlobStorage::TEvVMultiPutResult& msg) {
         ++VMultiPutResponses;
         const TVDiskID disk = VDiskIDFromVDiskID(msg.Record.GetVDiskID());
         ui32 orderNumber = GetOrderNumber(disk);

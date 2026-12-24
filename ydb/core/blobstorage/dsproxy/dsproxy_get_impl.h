@@ -190,17 +190,18 @@ public:
     void OnVGetResult(TLogContext &logCtx, TEvBlobStorage::TEvVGetResult &ev,
             TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets,
             TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> &outVPuts,
-            TAutoPtr<TEvBlobStorage::TEvGetResult> &outGetResult) {
-        const NKikimrBlobStorage::TEvVGetResult &record = ev.Record;
-        Y_ABORT_UNLESS(record.HasStatus());
-        const NKikimrProto::EReplyStatus status = record.GetStatus();
-        Y_ABORT_UNLESS(status != NKikimrProto::RACE && status != NKikimrProto::BLOCKED && status != NKikimrProto::DEADLINE);
-        DSP_LOG_DEBUG_SX(logCtx, "BPG57", "handle result# " << ev.ToString());
-
-        Y_ABORT_UNLESS(record.HasVDiskID());
-        TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
-        TVDiskIdShort shortId(vdisk);
-        ui32 orderNumber = GetOrderNumber(shortId);
+            TAutoPtr<TEvBlobStorage::TEvGetResult> &outGetResult, const THistory::TVGetEntry* request = nullptr) {
+        const auto& record = ev.Record;
+        const auto vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
+        if (!request) {
+            request = History.TakeRequest<THistory::TVGetEntry>(vdisk, std::nullopt);
+        }
+        if (!request) {
+            return PrepareReply(NKikimrProto::ERROR, "Unexpected TEvVGetResult", logCtx, outGetResult);
+        }
+        const ui32 orderNumber = request->OrderNumber;
+        ValidateVGetResult(logCtx, ev, *request);
+        const auto status = record.GetStatus();
         {
             NActors::NLog::EPriority priority = PriorityForStatusInbound(record.GetStatus());
             DSP_LOG_LOG_SX(logCtx, priority, "BPG12", "Handle TEvVGetResult"
@@ -268,7 +269,6 @@ public:
             }
 
             if (replyStatus == NKikimrProto::OK) {
-                // TODO(cthulhu): Verify shift and response size, and cookie
                 DSP_LOG_DEBUG_SX(logCtx, "BPG58", "Got# OK orderNumber# " << orderNumber << " vDiskId# " << vdisk.ToString());
                 if (resultBuffer.GetOccupiedMemorySize() > resultBuffer.size() * 2) {
                     resultBuffer.Compact();
@@ -307,7 +307,9 @@ public:
     void OnVPutResult(TLogContext &logCtx, TEvBlobStorage::TEvVPutResult &ev,
             TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets,
             TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> &outVPuts,
-            TAutoPtr<TEvBlobStorage::TEvGetResult> &outGetResult);
+            TAutoPtr<TEvBlobStorage::TEvGetResult> &outGetResult, const THistory::TVPutEntry* request = nullptr);
+
+    void ValidateVGetResult(TLogContext& logCtx, TEvBlobStorage::TEvVGetResult& ev, const THistory::TVGetEntry& request);
 
     void PrepareReply(NKikimrProto::EReplyStatus status, TString errorReason, TLogContext &logCtx,
             TAutoPtr<TEvBlobStorage::TEvGetResult> &outGetResult);

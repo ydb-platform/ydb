@@ -190,7 +190,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         UNIT_ASSERT(cleared.GetPathDescription().GetSecretDescription().GetMode() == NKikimrSchemeOp::TSecretDescription::READ_ONLY);
     }
 
-    Y_UNIT_TEST_FLAG(AlterSecretChangesModeAndValue, ExplicitEmptyValue) {
+    Y_UNIT_TEST(AlterSecretChangesModeAndValue) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         ui64 txId = 100;
@@ -224,9 +224,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         UNIT_ASSERT_VALUES_EQUAL(secret.GetVersion(), 2);
         UNIT_ASSERT(path.GetSelf().GetACL().empty());
 
-        TestAlterSecret(runtime, ++txId, "/MyRoot", ExplicitEmptyValue
-            ? R"(Name: "secret" Value: "" InheritPermissions: false)"
-            : R"(Name: "secret" InheritPermissions: false)");
+        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "" InheritPermissions: false)");
         env.TestWaitNotification(runtime, txId);
         const auto updatedPath = DescribePathWithSecretValue(runtime, "/MyRoot/secret").GetPathDescription();
         const auto& updated = updatedPath.GetSecretDescription();
@@ -234,6 +232,27 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         UNIT_ASSERT_VALUES_EQUAL(updated.GetValue(), "");
         UNIT_ASSERT_VALUES_EQUAL(updated.GetVersion(), 3);
         UNIT_ASSERT(NACLib::TACL(updatedPath.GetSelf().GetACL()).GetInterruptInheritance());
+    }
+
+    Y_UNIT_TEST(AlterSecretInheritPermissionsPreservesValue) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "initial" InheritPermissions: true)");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" InheritPermissions: false)");
+        env.TestWaitNotification(runtime, txId);
+        const auto interrupted = DescribePathWithSecretValue(runtime, "/MyRoot/secret");
+        ExpectEqualSecretDescription(interrupted, "secret", "initial", 1);
+        UNIT_ASSERT(NACLib::TACL(interrupted.GetPathDescription().GetSelf().GetACL()).GetInterruptInheritance());
+
+        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" InheritPermissions: true)");
+        env.TestWaitNotification(runtime, txId);
+        const auto restored = DescribePathWithSecretValue(runtime, "/MyRoot/secret");
+        ExpectEqualSecretDescription(restored, "secret", "initial", 2);
+        UNIT_ASSERT(restored.GetPathDescription().GetSelf().GetACL().empty());
     }
 
     Y_UNIT_TEST(RejectInvalidSecretMode) {

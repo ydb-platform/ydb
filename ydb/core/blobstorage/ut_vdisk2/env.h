@@ -76,8 +76,10 @@ namespace NKikimr {
         };
 
     public:
+        enum class EStartMode { WaitForQueues, BeforeRecovery };
+
         TTestEnv(TIntrusivePtr<TPDiskMockState> state = nullptr, bool enableHeapAllocator = false,
-                ui32 maxResponseSize = 0)
+                ui32 maxResponseSize = 0, EStartMode startMode = EStartMode::WaitForQueues)
             : Runtime(std::make_unique<TTestActorSystem>(
                 1, NLog::PRI_ERROR, nullptr, MakeFeatureFlags(enableHeapAllocator)))
             , Counters(new ::NMonitoring::TDynamicCounters)
@@ -91,7 +93,9 @@ namespace NKikimr {
             CreatePDisk();
             CreateConfigDispatcher();
             CreateVDisk();
-            CreateQueues();
+            if (startMode == EStartMode::WaitForQueues) {
+                CreateQueues();
+            }
         }
 
         ~TTestEnv() {

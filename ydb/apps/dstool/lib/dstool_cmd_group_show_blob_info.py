@@ -40,6 +40,11 @@ def process_vslot(vslot, node_mon_map, blob_id):
     }
     data = common.fetch(page, params, fmt='raw').decode('utf-8')
     data = json.loads(data)
+    if data.get('error_msg'):
+        slot = vslot.VSlotId
+        print(f"VSlot {slot.NodeId}:{slot.PDiskId}:{slot.VSlotId}: {data['error_msg']}", file=sys.stderr)
+        return None
+
     res = []
     if 'logoblobs' in data:
         for blob in data['logoblobs']:
@@ -73,10 +78,18 @@ def do(args):
         node_mon_map = common.fetch_node_mon_map()
 
         rows = []
+        failed = False
+        succeeded = False
         for vslot in common.vslots_of_group(group, vslot_map):
             res = process_vslot(vslot, node_mon_map, blob_id)
+            if res is None:
+                failed = True
+                continue
+            succeeded = True
             rows.extend(res)
 
+        if failed and not succeeded:
+            raise RuntimeError('All VSlots failed to return blob information')
         if rows:
             table_output.dump(rows, args)
     except Exception as e:

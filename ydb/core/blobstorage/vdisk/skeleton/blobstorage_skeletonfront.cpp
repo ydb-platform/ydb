@@ -1917,6 +1917,21 @@ namespace NKikimr {
             TActivationContext::Send(ev.Release());
         }
 
+        void ReplyGetLogoBlobError(TEvGetLogoBlobRequest::TPtr& ev, const char* error) {
+            auto response = std::make_unique<TEvGetLogoBlobResponse>();
+            response->Record.set_error_msg(error);
+            Send(ev->Sender, response.release(), 0, ev->Cookie);
+        }
+
+        void HandleGetLogoBlobNotReady(TEvGetLogoBlobRequest::TPtr& ev) {
+            ReplyGetLogoBlobError(ev, "VDisk is not ready");
+        }
+
+        void HandleGetLogoBlobError(TEvGetLogoBlobRequest::TPtr& ev) {
+            ReplyGetLogoBlobError(ev, GInfo->IsFailRealmExcluded(SelfVDiskId.FailRealm)
+                ? "VDisk fail realm is excluded" : "VDisk is in error state");
+        }
+
         void Handle(TEvGetLogoBlobRequest::TPtr &ev) {
             auto aid = Register(CreateFrontSkeletonGetLogoBlobRequestHandler(SelfVDiskId, SelfId(), SkeletonId,
                 Config, Top, ev));
@@ -2170,7 +2185,7 @@ namespace NKikimr {
             HFunc(TEvPDiskErrorStateChange, Handle)
             HFunc(NMon::TEvHttpInfo, Handle)
             hFunc(TEvVDiskStatRequest, Handle)
-            hFunc(TEvGetLogoBlobRequest, Handle)
+            hFunc(TEvGetLogoBlobRequest, HandleGetLogoBlobNotReady)
             HFunc(TEvVRestorePart, HandleVRestorePartNotReady)
             HFunc(TEvFrontRecoveryStatus, Handle)
             HFunc(TEvVDiskRequestCompleted, Handle)
@@ -2225,7 +2240,7 @@ namespace NKikimr {
             HFunc(TEvPDiskErrorStateChange, Handle)
             HFunc(NMon::TEvHttpInfo, Handle)
             hFunc(TEvVDiskStatRequest, Handle)
-            hFunc(TEvGetLogoBlobRequest, Handle)
+            hFunc(TEvGetLogoBlobRequest, HandleGetLogoBlobNotReady)
             HFunc(TEvVRestorePart, HandleVRestorePartNotReady)
             HFunc(TEvFrontRecoveryStatus, Handle)
             HFunc(TEvVDiskRequestCompleted, Handle)
@@ -2281,7 +2296,7 @@ namespace NKikimr {
             HFunc(TEvPDiskErrorStateChange, Handle)
             HFunc(NMon::TEvHttpInfo, Handle)
             hFunc(TEvVDiskStatRequest, Handle)
-            hFunc(TEvGetLogoBlobRequest, Handle)
+            hFunc(TEvGetLogoBlobRequest, HandleGetLogoBlobError)
             HFunc(TEvVRestorePart, HandleVRestorePartNotReady)
             CFunc(TEvBlobStorage::EvTimeToUpdateStats, UpdateStats)
             cFunc(NActors::TEvents::TSystem::PoisonPill, PassAway)

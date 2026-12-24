@@ -8,6 +8,21 @@ namespace {
 
     constexpr ui64 RequestCookie = 42;
 
+    std::unique_ptr<TEvGetLogoBlobRequest> MakeGetBlobRequest(const TLogoBlobID& id, bool needData) {
+        auto request = std::make_unique<TEvGetLogoBlobRequest>();
+        if (needData) {
+            request->Record.set_need_data(true);
+        }
+        auto* range = request->Record.mutable_range();
+        auto* from = range->mutable_from();
+        const ui64* raw = id.GetRaw();
+        from->set_raw_x1(raw[0]);
+        from->set_raw_x2(raw[1]);
+        from->set_raw_x3(raw[2]);
+        range->mutable_to()->CopyFrom(*from);
+        return request;
+    }
+
     void SendRequest(TTestEnv& env, const TActorId& edge) {
         auto request = std::make_unique<TEvGetLogoBlobIndexStatRequest>();
         request->Record.set_stream(true);
@@ -26,6 +41,19 @@ namespace {
 
 Y_UNIT_TEST_SUITE(VDiskBlobStatTests) {
 
+    Y_UNIT_TEST(GetLogoBlobBeforeRecoveryReturnsError) {
+        TTestEnv env(nullptr, false, 0, TTestEnv::EStartMode::BeforeRecovery);
+        auto* runtime = env.GetRuntime();
+        const TActorId edge = runtime->AllocateEdgeActor(1);
+        auto request = MakeGetBlobRequest(TLogoBlobID(1, 1, 1, 0, 1, 0, 0), false);
+        runtime->Send(new IEventHandle(
+            env.GetVDiskServiceId(), edge, request.release(), 0, RequestCookie), 1);
+        auto response = runtime->WaitForEdgeActorEvent<TEvGetLogoBlobResponse>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(response->Cookie, RequestCookie);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.error_msg(), "VDisk is not ready");
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.logoblobs_size(), 0);
+    }
+
     Y_UNIT_TEST(GetLogoBlobExactMetadataOmitsData) {
         TTestEnv env(nullptr, false, 1);
         const TString data = "x";
@@ -34,17 +62,7 @@ Y_UNIT_TEST_SUITE(VDiskBlobStatTests) {
 
         auto getBlob = [&](const TLogoBlobID& id, bool needData) {
             const TActorId edge = env.GetRuntime()->AllocateEdgeActor(1);
-            auto request = std::make_unique<TEvGetLogoBlobRequest>();
-            if (needData) {
-                request->Record.set_need_data(true);
-            }
-            auto* range = request->Record.mutable_range();
-            auto* from = range->mutable_from();
-            const ui64* raw = id.GetRaw();
-            from->set_raw_x1(raw[0]);
-            from->set_raw_x2(raw[1]);
-            from->set_raw_x3(raw[2]);
-            range->mutable_to()->CopyFrom(*from);
+            auto request = MakeGetBlobRequest(id, needData);
             env.GetRuntime()->Send(new IEventHandle(
                 env.GetVDiskServiceId(), edge, request.release()), 1);
             auto response = env.GetRuntime()->WaitForEdgeActorEvent<TEvGetLogoBlobResponse>(edge);

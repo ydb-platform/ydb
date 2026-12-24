@@ -24,12 +24,15 @@ using TChange = NKikimrTxDataShard::TEvApplyReplicationChanges::TChange;
 struct TFixture {
     NDataShard::TUserTable::TPtr Source = MakeIntrusive<NDataShard::TUserTable>();
     TLightweightSchema Destination;
-    THolder<NDataShard::IChangeRecordSerializer> Serializer{NDataShard::CreateChangeRecordSerializer({
-        .StreamFormat = NKikimrSchemeOp::ECdcStreamFormatBinary,
-        .StreamMode = NKikimrSchemeOp::ECdcStreamModeUpdate,
-    })};
+    THolder<NDataShard::IChangeRecordSerializer> Serializer;
 
-    TFixture() {
+    explicit TFixture(bool virtualTimestamps = false)
+        : Serializer(NDataShard::CreateChangeRecordSerializer({
+            .StreamFormat = NKikimrSchemeOp::ECdcStreamFormatBinary,
+            .StreamMode = NKikimrSchemeOp::ECdcStreamModeUpdate,
+            .VirtualTimestamps = virtualTimestamps,
+        }))
+    {
         const NScheme::TTypeInfo key(NScheme::NTypeIds::Uint32);
         const NScheme::TTypeInfo value(NScheme::NTypeIds::String);
         Source->KeyColumnIds = {2};
@@ -58,8 +61,8 @@ struct TFixture {
         return chunk.GetData();
     }
 
-    bool Accepts(TString bytes) const {
-        TBinaryChangeRecord record("source", 1, std::move(bytes), Destination);
+    bool Accepts(TString bytes, bool requireVirtualTimestamps = false) const {
+        TBinaryChangeRecord record("source", 1, std::move(bytes), Destination, requireVirtualTimestamps);
         NKikimrReplication::TSchemaChange schema;
         TString error;
         return record.Validate(Destination, schema, error);
@@ -81,10 +84,10 @@ struct TFixture {
 
 Y_UNIT_TEST_SUITE(BinaryCdc) {
     Y_UNIT_TEST(NativeCellsRoundTrip) {
-        TFixture f;
+        TFixture f(true);
         for (bool reset : {false, true}) {
             auto row = f.MakeRow(reset);
-            TBinaryChangeRecord record("source", 17, f.Encode(EKind::CdcDataChange, row.SerializeAsString()), f.Destination);
+            TBinaryChangeRecord record("source", 17, f.Encode(EKind::CdcDataChange, row.SerializeAsString()), f.Destination, true);
             NKikimrReplication::TSchemaChange schema;
             TString error;
             UNIT_ASSERT_C(record.Validate(f.Destination, schema, error), error);
@@ -108,6 +111,24 @@ Y_UNIT_TEST_SUITE(BinaryCdc) {
         UNIT_ASSERT(f.Accepts(f.Encode(EKind::CdcDataChange, row.SerializeAsString())));
     }
 
+    Y_UNIT_TEST_TWIN(RowVirtualTimestamps, Enabled) {
+        TFixture f(Enabled);
+        const auto bytes = f.Encode(EKind::CdcDataChange, f.MakeRow().SerializeAsString());
+        Ydb::Cdc::ChangeRecord record;
+        UNIT_ASSERT(record.ParseFromString(bytes));
+        UNIT_ASSERT_VALUES_EQUAL(record.has_step(), Enabled);
+        UNIT_ASSERT_VALUES_EQUAL(record.has_tx_id(), Enabled);
+        UNIT_ASSERT(f.Accepts(bytes));
+        UNIT_ASSERT_VALUES_EQUAL(f.Accepts(bytes, true), Enabled);
+
+        record.set_step(10);
+        record.clear_tx_id();
+        UNIT_ASSERT(!f.Accepts(record.SerializeAsString()));
+        record.clear_step();
+        record.set_tx_id(0);
+        UNIT_ASSERT(!f.Accepts(record.SerializeAsString()));
+    }
+
     Y_UNIT_TEST(HeartbeatRequiresBothTimestampFields) {
         TFixture f;
         Ydb::Cdc::ChangeRecord record;
@@ -122,6 +143,8 @@ Y_UNIT_TEST_SUITE(BinaryCdc) {
         record.set_tx_id(0);
         record.clear_step();
         UNIT_ASSERT(!f.Accepts(record.SerializeAsString()));
+        record.clear_tx_id();
+        UNIT_ASSERT(!f.Accepts(record.SerializeAsString()));
     }
 
     Y_UNIT_TEST(TableChecksumUsesCheckpointVersion) {
@@ -133,7 +156,7 @@ Y_UNIT_TEST_SUITE(BinaryCdc) {
         meta->SetAlgorithm("CityHash64");
         meta->SetAlgorithmVersion(1);
         const auto decode = [&](EKind kind, const auto& body) {
-            TBinaryChangeRecord record("source", 1, f.Encode(kind, body.SerializeAsString()), f.Destination);
+            TBinaryChangeRecord record("source", 1, f.Encode(kind, body.SerializeAsString()), f.Destination, false);
             NKikimrReplication::TSchemaChange schema;
             TString error;
             UNIT_ASSERT_C(record.Validate(f.Destination, schema, error), error);
@@ -217,7 +240,7 @@ Y_UNIT_TEST_SUITE(BinaryCdc) {
     }
 
     Y_UNIT_TEST(RejectsInvalidPlanStep) {
-        TFixture f;
+        TFixture f(true);
         Ydb::Cdc::ChangeRecord record;
         UNIT_ASSERT(record.ParseFromString(f.Encode(EKind::CdcDataChange, f.MakeRow().SerializeAsString())));
         record.set_step(Max<ui64>());
@@ -241,7 +264,7 @@ Y_UNIT_TEST_SUITE(BinaryCdc) {
         f.Source->Columns.erase(5);
         f.Source->SetSchema({});
         const auto bytes = f.Encode(EKind::CdcSchemaChange);
-        TBinaryChangeRecord record("source", 23, TString(bytes), f.Destination);
+        TBinaryChangeRecord record("source", 23, TString(bytes), f.Destination, false);
         NKikimrReplication::TSchemaChange schema;
         TString error;
         UNIT_ASSERT_C(record.Validate(f.Destination, schema, error), error);

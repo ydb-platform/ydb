@@ -94,12 +94,13 @@ bool CheckCells(const Ydb::Cdc::SerializedCells& input, const TLightweightSchema
 } // namespace
 
 TBinaryChangeRecord::TBinaryChangeRecord(const TString& source, ui64 offset, TString&& body,
-        const TLightweightSchema& schema)
+        const TLightweightSchema& schema, bool requireVirtualTimestamps)
 {
     SourceId = source;
     Order = offset;
     Body = std::move(body);
-    if (!Record.ParseFromString(Body) || !Record.has_step() || !Record.has_tx_id()
+    if (!Record.ParseFromString(Body) || Record.has_step() != Record.has_tx_id()
+            || (!Record.has_step() && (requireVirtualTimestamps || !Record.has_data_change()))
             || Record.step() > TInstant::Max().MilliSeconds()
             || Record.kind_case() == Ydb::Cdc::ChangeRecord::KIND_NOT_SET
             || Record.ByteSizeLong() != Body.size() || offset > Max<i64>()) {

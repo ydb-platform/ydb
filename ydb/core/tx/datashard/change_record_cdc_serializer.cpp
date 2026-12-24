@@ -273,8 +273,10 @@ class TBinarySerializer final: public TBaseSerializer {
 
     void FillDataChunk(NKikimrPQClient::TDataChunk& data, const TChangeRecord& record) override {
         Ydb::Cdc::ChangeRecord out;
-        out.set_step(record.GetStep());
-        out.set_tx_id(record.GetTxId());
+        if (Opts.VirtualTimestamps || record.GetKind() != TChangeRecord::EKind::CdcDataChange) {
+            out.set_step(record.GetStep());
+            out.set_tx_id(record.GetTxId());
+        }
         switch (record.GetKind()) {
             case TChangeRecord::EKind::CdcDataChange: {
                 auto& row = *out.mutable_data_change();

@@ -64,9 +64,9 @@ message ChecksumResult {
 }
 
 message ChangeRecord {
-    // Virtual timestamp on changes, resolved timestamp on heartbeats.
+    // Data changes include both fields only when virtual timestamps are enabled.
+    // Control records always include both fields, even when tx_id is zero.
     // Both CHECKSUM TABLE records refer to the same snapshot timestamp.
-    // Both fields must be present, including when tx_id is zero.
     optional uint64 step = 3;
     optional uint64 tx_id = 4;
     oneof kind {

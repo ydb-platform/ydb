@@ -13,10 +13,12 @@ namespace NKikimr::NReplication::NService {
 class TParser: public IChangeRecordParser {
     TLightweightSchema::TCPtr Schema;
     const bool Binary;
+    const bool RequireVirtualTimestamps;
 
 public:
-    explicit TParser(bool binary)
-        : Binary(binary)
+    TParser(EWriteMode mode, const NKikimrReplication::TLocalTableWriterSettings* settings)
+        : Binary(settings && settings->GetBinaryCdc())
+        , RequireVirtualTimestamps(mode == EWriteMode::Consistent || (settings && settings->GetIndexBuild()))
     {}
 
     void SetSchema(TLightweightSchema::TCPtr schema) override {
@@ -25,7 +27,7 @@ public:
 
     TChangeRecord::TPtr Parse(const TString& source, ui64 id, TString&& body) override {
         if (Binary) {
-            return MakeIntrusive<TBinaryChangeRecord>(source, id, std::move(body), *Schema);
+            return MakeIntrusive<TBinaryChangeRecord>(source, id, std::move(body), *Schema, RequireVirtualTimestamps);
         }
         return TChangeRecordBuilder()
             .WithSourceId(source)
@@ -140,7 +142,7 @@ IActor* CreateLocalTableWriter(const TString& database, const TPathId& tablePath
         return new TPartitionResolver(keyDesc);
     };
 
-    return CreateLocalTableWriter(database, tablePathId, MakeHolder<TParser>(settings && settings->GetBinaryCdc()), MakeHolder<TSerializer>(), createResolverFn, mode, settings);
+    return CreateLocalTableWriter(database, tablePathId, MakeHolder<TParser>(mode, settings), MakeHolder<TSerializer>(), createResolverFn, mode, settings);
 }
 
 } // namespace NKikimr::NReplication::NService

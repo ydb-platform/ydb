@@ -18,7 +18,8 @@ namespace NKikimr::NReplication::NService {
 
 class TBinaryChangeRecord final: public NChangeExchange::TChangeRecordBase {
 public:
-    TBinaryChangeRecord(const TString& source, ui64 offset, TString&& body, const TLightweightSchema& schema);
+    TBinaryChangeRecord(const TString& source, ui64 offset, TString&& body, const TLightweightSchema& schema,
+        bool requireVirtualTimestamps);
 
     ui64 GetGroup() const override { return 0; }
     ui64 GetStep() const override { return Record.step(); }

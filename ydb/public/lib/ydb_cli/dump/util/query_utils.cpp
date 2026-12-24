@@ -106,7 +106,9 @@ protected:
         auto [relativePath, unmatchedParts] = AbsolutePathToRelative(pathSplit, BackupRootSplit);
         if (unmatchedParts > RestoreRootSplit.size()) {
             unmatchedParts -= RestoreRootSplit.size();
-            Warn(TStringBuilder() << "Path " << path.Quote() << " resolves outside restore database" << RestoreDatabase.Quote() << (RestoreRootSplit.empty() ? " " : " from restore folder " + RestoreRootSplit.Reconstruct()) << ", skipped " << unmatchedParts << " path segments");
+            Warn(TStringBuilder() << "Path " << path.Quote() << " resolves outside restore database " << RestoreDatabase.Quote()
+                                  << " from restore folder " << JoinPathWithDatabase(RestoreDatabase, RestoreRootSplit).Quote()
+                                  << ", skipped " << unmatchedParts << (unmatchedParts == 1 ? " path segment" : " path segments"));
         } else {
             unmatchedParts = 0;
         }
@@ -188,20 +190,36 @@ public:
     }
 
     TString CommonTablePrefix(const TVector<TTableReference>& tables) const {
-        TStringBuf common;
+        TStringBuf relativePrefix;
         for (const auto& table : tables) {
-            if (table.Path.StartsWith('/')) {
+            if (table.Path.StartsWith('/') || table.Path == table.RelocatedPath) {
                 continue;
             }
 
             TStringBuf prefix(table.RelocatedPath);
-            if (!prefix.ChopSuffix(table.Path) || !prefix.ChopSuffix("/") || prefix.empty() || (common && prefix != common)) {
-                return {};
+            const TPathSplitUnix path(table.Path);
+            if (!path.empty() && prefix.ChopSuffix(path.Reconstruct()) && prefix.ChopSuffix("/") && prefix) {
+                relativePrefix = prefix;
+                // A leading ".." leaves the prefix ambiguous until we see a path below it.
+                if (path.front() != "..") {
+                    break;
+                }
             }
-            common = prefix;
         }
 
-        return common ? TPathSplitUnix(RestorePathPrefixSplit).ParsePart(common).Reconstruct() : TString{};
+        if (!relativePrefix) {
+            return {};
+        }
+
+        const auto common = TPathSplitUnix(RestorePathPrefixSplit).ParsePart(relativePrefix);
+        for (const auto& table : tables) {
+            if (!table.Path.StartsWith('/') &&
+                TPathSplitUnix(common).ParsePart(table.Path) != TPathSplitUnix(RestorePathPrefixSplit).ParsePart(table.RelocatedPath)) {
+                return {};
+            }
+        }
+
+        return common.Reconstruct();
     }
 
 private:

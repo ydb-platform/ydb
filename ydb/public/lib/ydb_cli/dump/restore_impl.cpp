@@ -1658,6 +1658,10 @@ TRestoreResult TRestoreClient::RestoreReplication(
         return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
     }
 
+    if (!issues.Empty()) {
+        LOG_W(issues.ToString());
+    }
+
     auto result = QueryClient.RetryQuerySync([&](NQuery::TSession session) {
         return session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
     });
@@ -1699,6 +1703,10 @@ TRestoreResult TRestoreClient::RestoreTransfer(
     NYql::TIssues issues;
     if (!RewriteCreateTransferQueryNoSecrets(query, restoreDatabase, dbRestoreRoot, dbPath, issues)) {
         return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
+    }
+
+    if (!issues.Empty()) {
+        LOG_W(issues.ToString());
     }
 
     auto result = QueryClient.RetryQuerySync([&](NQuery::TSession session) {

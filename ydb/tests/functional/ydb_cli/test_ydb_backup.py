@@ -2593,14 +2593,16 @@ class TestStreamingQueryPathRestore(BaseCliTestWithDatabase):
         self.driver.scheme_client.make_directory(destination)
         with ydb.QuerySessionPool(self.driver, size=1) as pool:
             for directory, key in (("/Root", 1), (destination, 2)):
-                pool.execute_with_retries(f"CREATE TABLE `{directory}/t` (k Uint32, PRIMARY KEY (k));")
-                pool.execute_with_retries(f"UPSERT INTO `{directory}/t` (k) VALUES ({key}u);")
+                for table in ("t", "r"):
+                    pool.execute_with_retries(query=f"CREATE TABLE `{directory}/{table}` (k Uint32, PRIMARY KEY (k));")
+                    pool.execute_with_retries(query=f"UPSERT INTO `{directory}/{table}` (k) VALUES ({key}u);")
 
             for scope in ("", "db", "kikimr"):
                 name = f"v_alias_{scope}" if scope else "v_alias"
                 pragma = f"PRAGMA TablePathPrefix('{scope}', '');" if scope else ""
                 pool.execute_with_retries(
-                    query=f"{pragma} CREATE VIEW {name} WITH security_invoker = TRUE AS SELECT t.k FROM t;"
+                    query=f"{pragma} CREATE VIEW {name} WITH security_invoker = TRUE AS "
+                    "SELECT t.k AS k FROM t JOIN `./r` AS b ON t.k = b.k;"
                 )
                 archive = tmp_path / name
                 self.dump(database_path=f"/Root/{name}", directory=archive)

@@ -2,11 +2,12 @@
 
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/metadata.h>
-#include <ydb/core/fq/libs/checkpoint_storage/events/events.h>
 #include <ydb/core/formats/arrow/serializer/abstract.h>
+#include <ydb/core/fq/libs/checkpoint_storage/events/events.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/events/stream.h>
 #include <ydb/core/kqp/ut/federated_query/common/common.h>
+
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
 #include <ydb/library/yql/providers/s3/actors/yql_s3_actors_factory_impl.h>
 #include <ydb/services/metadata/abstract/events.h>
@@ -30,7 +31,7 @@ struct TLocalLookup {
         flags.SetEnableDqSourceStreamLookupJoinLocalLookups(true);
         flags.SetEnableSecureScriptExecutions(false);
         return NFederatedQueryTest::MakeKikimrRunner(false, nullptr, nullptr, config, NYql::NDq::CreateS3ActorsFactory(),
-            {.EnableScriptExecutionBackgroundChecks = false, .UseLocalCheckpointsInStreamingQueries = true, .UseRealThreads = false});
+            { .EnableScriptExecutionBackgroundChecks = false, .UseLocalCheckpointsInStreamingQueries = true, .UseRealThreads = false });
     }
 
     std::shared_ptr<TKikimrRunner> Runner = CreateRunner();
@@ -43,23 +44,26 @@ struct TLocalLookup {
         Runtime.SetRegistrationObserverFunc([](auto& runtime, const TActorId&, const TActorId& actor) {
             runtime.EnableScheduleForActor(actor);
         });
-        Runtime.EnableScheduleForActor(
-            Runtime.GetActorSystem(0)->LookupLocalService(NMetadata::NProvider::MakeServiceId(Runtime.GetNodeId(0))));
+        Runtime.EnableScheduleForActor(Runtime.GetActorSystem(0)->LookupLocalService(NMetadata::NProvider::MakeServiceId(Runtime.GetNodeId(0))));
 
         NTopic::TReadSessionSettings settings;
         settings.WithoutConsumer().AppendTopics(NTopic::TTopicReadSettings(output).AppendPartitionIds(0));
-        settings.EventHandlers_.StartPartitionSessionHandler([](auto& event) { event.Confirm(0); });
+        settings.EventHandlers_.StartPartitionSessionHandler([](auto& event) {
+            event.Confirm(0);
+        });
         Reader = fixture.GetTopicClient()->CreateReadSession(settings);
 
-        Exec(TStringBuilder() << "CREATE EXTERNAL DATA SOURCE Source WITH (SOURCE_TYPE = 'Ydb', LOCATION = '"
-                              << fixture.YDB_ENDPOINT << "', DATABASE_NAME = '" << fixture.YDB_DATABASE << "', AUTH_METHOD = 'NONE')");
+        Exec(TStringBuilder() << "CREATE EXTERNAL DATA SOURCE Source WITH (SOURCE_TYPE = 'Ydb', LOCATION = '" << fixture.YDB_ENDPOINT
+                              << "', DATABASE_NAME = '" << fixture.YDB_DATABASE << "', AUTH_METHOD = 'NONE')");
         Exec("CREATE TABLE SljLookup (id Int32 NOT NULL, k String NOT NULL, v String NOT NULL, PRIMARY KEY (id))");
         Exec("UPSERT INTO SljLookup (id, k, v) VALUES (1, 'a', 'one'), (2, 'a', 'two'), (3, 'b', 'three'), (4, 'c', 'four')");
         Exec(TStringBuilder() << R"(
             CREATE STREAMING QUERY Enrich AS DO BEGIN
-                INSERT INTO Source.`)" << output << R"(`
+                INSERT INTO Source.`)"
+                              << output << R"(`
                 SELECT s.Data || ':' || (r.v ?? 'missing')
-                FROM Source.`)" << input << R"(` AS s
+                FROM Source.`)"
+                              << input << R"(` AS s
                 LEFT JOIN /*+ streamlookup(FullscanLimit 0 MaxCachedRows 0) */ SljLookup AS r
                     ON s.Data = r.k;
             END DO;)");
@@ -88,7 +92,9 @@ struct TLocalLookup {
                 ++completed;
             }
         });
-        Runtime.WaitFor("two streaming checkpoints", [&] { return completed >= 2; }, TDuration::Seconds(60));
+        Runtime.WaitFor("two streaming checkpoints", [&] {
+            return completed >= 2;
+        }, TDuration::Seconds(60));
     }
 
     void Drain() {
@@ -127,9 +133,8 @@ struct TLocalLookup {
 
     void SendPart(TActorId rpc, TActorId sender, ui64 seqNo, const std::string& value) {
         using namespace NYql::NConnector::NTest;
-        auto batch = MakeRecordBatch(
-            MakeArray<arrow::BinaryBuilder>("k", std::vector<std::string>{"a"}, arrow::binary()),
-            MakeArray<arrow::BinaryBuilder>("v", std::vector<std::string>{value}, arrow::binary()));
+        auto batch = MakeRecordBatch(MakeArray<arrow::BinaryBuilder>("k", std::vector<std::string>{ "a" }, arrow::binary()),
+            MakeArray<arrow::BinaryBuilder>("v", std::vector<std::string>{ value }, arrow::binary()));
         auto part = MakeHolder<TEvKqpExecuterStreamData>();
         part->Record.SetSeqNo(seqNo);
         auto& result = *part->Record.MutableResultSet();
@@ -139,7 +144,7 @@ struct TLocalLookup {
     }
 };
 
-} // namespace
+}   // namespace
 
 Y_UNIT_TEST_SUITE(KqpLocalStreamLookup) {
     Y_UNIT_TEST_F(PartialResultRetry, TStreamingTestFixture) {
@@ -189,7 +194,7 @@ Y_UNIT_TEST_SUITE(KqpLocalStreamLookup) {
         test.WaitCheckpoints();
         test.Drain();
         Sort(test.Output);
-        UNIT_ASSERT_VALUES_EQUAL(test.Output, (std::vector<std::string>{"a:one", "a:two", "b:three"}));
+        UNIT_ASSERT_VALUES_EQUAL(test.Output, (std::vector<std::string>{ "a:one", "a:two", "b:three" }));
         UNIT_ASSERT_VALUES_EQUAL(source->GetCounter("Reqs", true)->Val(), 2);
         UNIT_ASSERT_VALUES_EQUAL(inFlight->Val(), 0);
         test.Exec("DROP STREAMING QUERY Enrich");
@@ -218,16 +223,22 @@ Y_UNIT_TEST_SUITE(KqpLocalStreamLookup) {
                 }
             });
             WriteTopicMessage(input, "a");
-            test.Runtime.WaitFor("blocked local lookup", [&] { return blocked; }, TDuration::Seconds(60));
+            test.Runtime.WaitFor("blocked local lookup", [&] {
+                return blocked;
+            }, TDuration::Seconds(60));
 
             bool injected = false;
             auto barrier = test.Runtime.AddObserver<NYql::NDq::TEvDqCompute::TEvInjectCheckpoint>([&](auto&) {
                 injected = true;
             });
-            test.Runtime.WaitFor("checkpoint during lookup", [&] { return injected; }, TDuration::Seconds(60));
+            test.Runtime.WaitFor("checkpoint during lookup", [&] {
+                return injected;
+            }, TDuration::Seconds(60));
             UNIT_ASSERT_VALUES_EQUAL(inFlight->Val(), 1);
             test.Exec("ALTER STREAMING QUERY Enrich SET (RUN = FALSE)");
-            test.Runtime.WaitFor("lookup cancellation", [&] { return inFlight->Val() == 0; }, TDuration::Seconds(60));
+            test.Runtime.WaitFor("lookup cancellation", [&] {
+                return inFlight->Val() == 0;
+            }, TDuration::Seconds(60));
         }
         test.Drain();
         for (const auto& row : test.Output) {
@@ -249,10 +260,10 @@ Y_UNIT_TEST_SUITE(KqpLocalStreamLookup) {
         test.Drain();
         // Topic delivery may replay valid rows across the restart.
         SortUnique(test.Output);
-        UNIT_ASSERT_VALUES_EQUAL(test.Output, (std::vector<std::string>{"a:one", "a:two", "b:three", "c:four"}));
+        UNIT_ASSERT_VALUES_EQUAL(test.Output, (std::vector<std::string>{ "a:one", "a:two", "b:three", "c:four" }));
         UNIT_ASSERT_VALUES_EQUAL(test.SourceCounters()->GetCounter("InFlight")->Val(), 0);
         test.Exec("DROP STREAMING QUERY Enrich");
     }
 }
 
-} // namespace NKikimr::NKqp
+}   // namespace NKikimr::NKqp

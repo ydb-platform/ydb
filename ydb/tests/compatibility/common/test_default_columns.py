@@ -338,6 +338,10 @@ class TestDefaultFromExpression(RestartToAnotherVersionFixture):
         rows = self.query("SELECT id, value FROM expression_defaults ORDER BY id;")[0].rows
         assert [(row.id, row.value) for row in rows] == expected
 
+    def check_default_expression(self):
+        row, = self.query("SHOW CREATE TABLE expression_defaults;")[0].rows
+        assert f"DEFAULT {self.default_expr}" in row.CreateQuery
+
     def test_create_table(self):
         self.query(f"""
             CREATE TABLE expression_defaults (
@@ -352,6 +356,7 @@ class TestDefaultFromExpression(RestartToAnotherVersionFixture):
 
         self.change_cluster_version()
 
+        self.check_default_expression()
         self.check_rows([(1, 42), (2, 7)])
         self.query("INSERT INTO expression_defaults (id) VALUES (3);")
         self.check_rows([(1, 42), (2, 7), (3, 42)])
@@ -371,6 +376,7 @@ class TestDefaultFromExpression(RestartToAnotherVersionFixture):
 
         self.change_cluster_version()
 
+        self.check_default_expression()
         self.check_rows([(1, None), (2, 42)])
         self.query("INSERT INTO expression_defaults (id) VALUES (3);")
         self.check_rows([(1, None), (2, 42), (3, 42)])
@@ -385,6 +391,7 @@ class TestDefaultFromExpression(RestartToAnotherVersionFixture):
 
         self.change_cluster_version()
 
+        self.check_default_expression()
         self.check_rows([(1, 42), (2, 42)])
         self.query("INSERT INTO expression_defaults (id) VALUES (3);")
         self.check_rows([(1, 42), (2, 42), (3, 42)])

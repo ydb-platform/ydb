@@ -83,6 +83,9 @@ void PrepareMetadataSync(const TVDiskGroupConfig& stored, TVDiskGroupConfig& cur
     const auto& after = current.GetCurrentGroup();
     if (!stored.GetIncarnationGuid() || stored.GetIncarnationGuid() != current.GetIncarnationGuid()
             || before.RingsSize() != 3 || after.RingsSize() != 3 || !SamePlacement(before, after)) {
+        // Persist the loss of the binding. Merely restarting with the new
+        // placement a second time must not authorize the old LocalFinal.
+        current.ClearIncarnationGuid();
         return;
     }
     const auto from = RealmConfiguration(before);
@@ -131,14 +134,11 @@ bool NeedsMetadataSnapshot(const TVDiskGroupConfig& config) {
 }
 
 bool CanConfirmLocalFinal(const TVDiskGroupConfig& config, ui32 selfRealm) {
-    // PrepareMetadataSync retains a checkpoint only for the same incarnation
-    // and placement. Its age and incremental source mask do not constrain a
-    // read of LocalFinal. The survey still needs matching Final replies from
-    // a local read quorum. GenerationSync independently gates durability.
+    // LocalFinal is bound to the disk, independently of GenerationSync.
+    // The survey still requires matching Final replies from a local read quorum.
     const auto& group = config.GetCurrentGroup();
     return selfRealm < 3 && group.RingsSize() == 3 && IsIncluded(group.GetRings(selfRealm).GetState())
-        && config.GetIncarnationGuid() && config.GetMetadataGeneration()
-        && config.GetMetadataGeneration() <= group.GetGroupGeneration();
+        && config.GetIncarnationGuid();
 }
 
 class TMetadataActor : public TActor<TMetadataActor> {

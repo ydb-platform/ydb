@@ -1,6 +1,7 @@
 #include <ydb/core/blobstorage/dsproxy/dsproxy.h>
 #include <ydb/core/blobstorage/syncer/syncer.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
+#include <ydb/core/blobstorage/vdisk/localrecovery/localrecovery_public.h>
 #include <ydb/core/blobstorage/vdisk/metadata/metadata_actor.h>
 #include <ydb/core/blobstorage/vdisk/scrub/scrub_actor.h>
 #include <ydb/core/blobstorage/vdisk/syncer/blobstorage_syncer_data.h>
@@ -214,9 +215,24 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                 .FeatureFlags = flags, .TrackSharedQuotaInPDiskMock = true};
         }
 
-        TSoloRecoveryEnv()
+        explicit TSoloRecoveryEnv(ui32* beforeFirstCheckpoint = nullptr)
             : TEnvironmentSetup(MakeSettings())
         {
+            if (beforeFirstCheckpoint) {
+                Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
+                    if (dst != Settings.ControllerNodeId && event->GetTypeRewrite() == TEvBlobStorage::EvCommitVDiskMetadata) {
+                        const auto& cfg = event->Get<TEvCommitVDiskMetadata>()->GroupConfig;
+                        if (cfg && cfg->HasMetadataGeneration()) {
+                            if (!*beforeFirstCheckpoint) {
+                                *beforeFirstCheckpoint = dst;
+                            }
+                            return dst != *beforeFirstCheckpoint;
+                        }
+                    }
+                    return true;
+                };
+            }
+            Y_DEFER { Runtime->FilterFunction = {}; };
             CreateBoxAndPool(1, 1);
             Sim(TDuration::Seconds(30));
             GroupId = GetGroups().front();
@@ -547,6 +563,83 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         const auto solo = env.CurrentGroup();
         UNIT_ASSERT_VALUES_EQUAL(ui32(solo->GetMirror3dcState().State), ui32(G::DC_SOLO_INV1));
         UNIT_ASSERT(HasKeep(env, client, solo->GetVDiskId(order), id));
+    }
+
+    Y_UNIT_TEST(OfflineBeforeFirstCheckpointConfirmsLocalFinalWithoutRemoteRealm) {
+        using G = NKikimrBlobStorage::TGroupState;
+        using TEv = TEvBlobStorage;
+        ui32 node = 0;
+        TSoloRecoveryEnv env(&node);
+        UNIT_ASSERT(node);
+        const ui32 a = env.Realms.at(node);
+        ui32 b = (a + 1) % 3;
+        if (b == env.Survivor) {
+            b = (a + 2) % 3; // Keep the controller up when B is lost.
+        }
+        env.StopNode(node);
+        env.SetPolicy({a, b});
+        env.Sim(TDuration::Minutes(2));
+        const auto group = env.CurrentGroup();
+        const auto generation = group->GroupGeneration;
+        UNIT_ASSERT(group->GetMirror3dcState().State == G::DC_FAILURE_INV1);
+        UNIT_ASSERT_VALUES_EQUAL(generation, env.Initial->GroupGeneration + 2);
+        for (const auto& [peer, realm] : env.Realms) {
+            if (realm == b) {
+                env.StopNode(peer);
+            }
+        }
+
+        ui64 localFinal = 0;
+        std::set<ui32> finals, snapshots;
+        bool intact = false;
+        bool polled = false;
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
+            const auto type = event->GetTypeRewrite();
+            if (type == TEv::EvVStatusResult && event->Sender.NodeId() == node) {
+                const auto& status = event->Get<TEv::TEvVStatusResult>()->Record;
+                if (status.GetVDiskID().GetGroupGeneration() == generation) {
+                    UNIT_ASSERT(!status.GetDurabilityReplicated());
+                    polled |= intact;
+                }
+            }
+            if (dst != node) {
+                return true;
+            }
+            if (type == TEv::EvLocalRecoveryDone) {
+                const auto* recovered = event->Get<TEv::TEvLocalRecoveryDone>();
+                const auto& state = recovered->SyncerData->LocalSyncerState;
+                UNIT_ASSERT(state.State == NKikimrBlobStorage::TLocalGuidInfo::Final);
+                localFinal = state.Guid.Guid;
+                const auto& cfg = recovered->MetadataEntryPoint.GetGroupConfig();
+                UNIT_ASSERT_VALUES_EQUAL(cfg.GetCurrentGroup().GetGroupGeneration(), env.Initial->GroupGeneration);
+                UNIT_ASSERT(!cfg.HasMetadataGeneration());
+            } else if (type == TEv::EvVDiskGuidObtained) {
+                const auto* reply = event->Get<TEvVDiskGuidObtained>();
+                if (reply->VDiskId.FailRealm != a || reply->VDiskId.GroupGeneration != generation) {
+                    return false;
+                }
+                UNIT_ASSERT(reply->State == NKikimrBlobStorage::TSyncGuidInfo::Final);
+                UNIT_ASSERT_VALUES_EQUAL(reply->Guid.Guid, localFinal);
+                finals.insert(reply->VDiskId.FailDomain);
+            } else if (type == TEv::EvSyncGuidRecoveryDone) {
+                UNIT_ASSERT_VALUES_EQUAL(finals.size(), 3u);
+                intact = event->Get<TEvSyncGuidRecoveryDone>()->IntactRestart;
+            } else if (type == TEv::EvPeerSyncedForGeneration) {
+                const auto* report = event->Get<TEvPeerSyncedForGeneration>();
+                if (report->Peer.GroupGeneration == generation && report->Peer.FailRealm == a && report->HasSnapshot) {
+                    snapshots.insert(report->Peer.FailDomain);
+                }
+                return false; // GUID recovery alone must not grant durability.
+            }
+            return true;
+        };
+        env.StartNode(node);
+        env.SetPolicy({a});
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(localFinal && intact && polled);
+        UNIT_ASSERT_VALUES_EQUAL(snapshots.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(env.CurrentGroup()->GroupGeneration, generation);
     }
 
     enum class ERestartWindow {

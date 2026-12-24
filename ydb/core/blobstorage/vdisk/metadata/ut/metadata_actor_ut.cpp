@@ -186,6 +186,10 @@ Y_UNIT_TEST(IntactGapAllowsGuidConfirmationButStillRequiresSnapshot) {
         UNIT_ASSERT(!next.HasMetadataSourceRealms());
         UNIT_ASSERT(NeedsMetadataSnapshot(next));
         UNIT_ASSERT(!CanConfirmLocalFinal(next, 0));
+        auto restart = next;
+        restart.SetIncarnationGuid(123);
+        PrepareMetadataSync(next, restart);
+        UNIT_ASSERT(!CanConfirmLocalFinal(restart, 0));
     };
     auto gap = ConfigFor(G::DC_FAILURE_INV1, 12);
     PrepareMetadataSync(before, gap);
@@ -214,6 +218,20 @@ Y_UNIT_TEST(IntactGapAllowsGuidConfirmationButStillRequiresSnapshot) {
     auto first = ConfigFor(G::NORMAL, 1);
     UNIT_ASSERT(!NeedsMetadataSnapshot(first));
     UNIT_ASSERT_VALUES_EQUAL(first.GetMetadataSourceRealms(), 0b111u);
+}
+
+Y_UNIT_TEST(LocalFinalSurvivesGapBeforeFirstMetadataCheckpoint) {
+    using G = NKikimrBlobStorage::TGroupState;
+    auto disk = ConfigFor(G::NORMAL, 1);
+    for (ui32 generation : {3u, 3u, 4u}) {
+        auto current = ConfigFor(G::DC_FAILURE_INV1, generation);
+        PrepareMetadataSync(disk, current);
+        UNIT_ASSERT(!current.HasMetadataGeneration() && !current.HasMetadataSourceRealms());
+        UNIT_ASSERT(NeedsMetadataSnapshot(current));
+        UNIT_ASSERT(CanConfirmLocalFinal(current, 0));
+        UNIT_ASSERT(!CanConfirmLocalFinal(current, 2));
+        disk = std::move(current);
+    }
 }
 
 Y_UNIT_TEST(ElectionCommitPreservesMetadataCheckpoint) {

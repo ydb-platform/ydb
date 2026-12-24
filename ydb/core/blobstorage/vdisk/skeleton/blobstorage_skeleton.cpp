@@ -2321,6 +2321,9 @@ namespace NKikimr {
                 if (PersistGroupConfig) {
                     // MetadataActor writes snapshots in FIFO order. Later writes must
                     // include this progress even if its acknowledgement is still queued.
+                    // A disk with a changed identity has now passed ordinary
+                    // GUID recovery and synchronized the new placement.
+                    GroupConfig.SetIncarnationGuid(Db->GetVDiskIncarnationGuid().Guid);
                     MarkMetadataSynced(GroupConfig);
                     GenerationSync->CommitPending = true;
                     CommitGroupConfig(MetadataReadyCookie | SelfVDiskId.GroupGeneration, ctx);
@@ -2753,7 +2756,14 @@ namespace NKikimr {
                     }
                 }
                 if (PersistGroupConfig) {
-                    PrepareMetadataSync(entry.GetGroupConfig(), current);
+                    // On a fresh disk this binding is committed before the first
+                    // GUID publication. An existing LocalFinal needs a matching
+                    // binding on disk, even if it predates the first metadata sync.
+                    const auto& data = ev->Get()->SyncerData;
+                    if (entry.HasGroupConfig() || !data
+                            || data->LocalSyncerState.State != NKikimrBlobStorage::TLocalGuidInfo::Empty) {
+                        PrepareMetadataSync(entry.GetGroupConfig(), current);
+                    }
                     HasUnreadableBlobs = ev->Get()->ScrubEntrypoint.UnreadableBlobsSize() != 0;
                     GroupConfig = std::move(current);
                     *entry.MutableGroupConfig() = GroupConfig;

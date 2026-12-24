@@ -23,6 +23,29 @@ using namespace NYql;
 using namespace NYql::NNodes;
 using namespace NYql::NDq;
 
+// The same producer can reach different inputs through different connections.
+// Only apply the exchange to the consumer's view of the partitioning.
+const TOrderedIUs<>& GetInputShuffling(const IOperator& op, const TPlanProps& props, ui32 childIndex = 0) {
+    if (const auto* edge = props.GetStageInputEdge(op, childIndex)) {
+        const auto& connection = edge->Connection();
+        if (const auto* shuffle = dynamic_cast<const TShuffleConnection*>(&connection)) {
+            return shuffle->Keys;
+        }
+        if (!IsConnection<TMapConnection>(connection)) {
+            static const TOrderedIUs<> empty;
+            return empty;
+        }
+    }
+    return op.GetChild(childIndex)->Props.Metadata->ShuffledByColumns;
+}
+
+void InheritInputMetadata(IUnaryOperator& op, const TPlanProps& props) {
+    op.Props.Metadata = op.GetInput()->Props.Metadata;
+    if (op.Props.Metadata && op.Props.StageId) {
+        op.Props.Metadata->ShuffledByColumns = GetInputShuffling(op, props);
+    }
+}
+
 // Known limitation: only the left input's aliases are collected; the right
 // side contributes none.
 void ComputeAlisesForJoin(IOperator* left, const TColumnLineage& lineage, TVector<TString>& leftAliases,
@@ -233,8 +256,7 @@ TOptimizerStatistics BuildLookupTableStatistics(const TOpTableLookup& lookup, co
  */
 void IUnaryOperator::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
-    Y_UNUSED(planProps);
-    Props.Metadata = GetInput()->Props.Metadata;
+    InheritInputMetadata(*this, planProps);
     if (Props.Metadata) {
         Props.Metadata->SourceStatsColumns.IntersectWith(GetOutputIUs());
         Props.Metadata->HintRelations.RetainKeys(GetOutputIUs());
@@ -273,8 +295,9 @@ void TOpTableEffect::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 
 void TOpReplicate::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
-    Props.Metadata = GetInput()->Props.Metadata;
-    if (IsReplicatedRead(*GetInput())) {
+    InheritInputMetadata(*this, planProps);
+    // Before assignment, anticipate the gather for materialized and nested reads.
+    if (!Props.StageId && Props.Metadata && (IsMaterializedReplicateOutput(*this) || IsReplicatedRead(*GetInput()))) {
         Props.Metadata->ShuffledByColumns = {};
     }
     if (IsPrimary() || !Props.Metadata) {
@@ -341,7 +364,7 @@ void TOpTableLookup::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 
     Props.Metadata = TRBOMetadata();
     if (IsJoin() && GetInput()->Props.Metadata.has_value()) {
-        Props.Metadata = GetInput()->Props.Metadata;
+        InheritInputMetadata(*this, planProps);
     }
     Props.Metadata->ColumnsCount += GetColumns().Size();
     Props.Metadata->StorageType = EStorageType::RowStorage;
@@ -610,14 +633,9 @@ void TOpRead::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
  */
 void TOpFilter::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
-    Y_UNUSED(planProps);
-    if (!GetInput()->Props.Metadata.has_value()) {
+    InheritInputMetadata(*this, planProps);
+    if (!Props.Metadata) {
         return;
-    }
-
-    Props.Metadata = GetInput()->Props.Metadata;
-    if (IsReplicatedRead(*GetInput())) {
-        Props.Metadata->ShuffledByColumns = {};
     }
 
     auto newCard = Props.Metadata->LogicalCard;
@@ -678,12 +696,9 @@ void TOpMap::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Props.Metadata->LogicalCard = inputMetadata.LogicalCard;
     Props.Metadata->StorageType = inputMetadata.StorageType;
     Props.Metadata->ColumnsCount = GetOutputIUs().Size();
-    // A Map appends columns. The input distribution survives unless the
-    // consumer gathers a shared read into a separate stage.
+    // A Map appends columns and preserves the input partitioning.
     Props.Metadata->KeyColumns = inputMetadata.KeyColumns;
-    if (!IsReplicatedRead(*GetInput())) {
-        Props.Metadata->ShuffledByColumns = inputMetadata.ShuffledByColumns;
-    }
+    Props.Metadata->ShuffledByColumns = GetInputShuffling(*this, planProps);
     Props.Metadata->SourceStatsColumns = inputMetadata.SourceStatsColumns;
     Props.Metadata->HintRelations = inputMetadata.HintRelations;
 
@@ -770,12 +785,14 @@ void TOpAggregate::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Props.Metadata->ColumnsCount = outputIUs.Size();
 
     auto& shuffledBy = Props.Metadata->ShuffledByColumns;
-    shuffledBy = GetAggregatePreservedShuffling(*this, ctx);
-    if (shuffledBy.Items().empty() && GetAggregationPhase() != EOpPhase::Intermediate && !KeyColumns.Items().empty()) {
-        // Stage assignment will shuffle a complete aggregation by its grouping
-        // keys even when shuffle elimination is disabled. Advertise that output
-        // distribution; eliminating this aggregation's shuffle still uses input metadata.
-        shuffledBy = GetAggregateOutputShuffle(*this);
+    if (Props.StageId) {
+        shuffledBy = GetAggregatePreservedShuffling(*this, GetInputShuffling(*this, planProps));
+    } else {
+        shuffledBy = GetAggregatePreservedShuffling(*this, ctx);
+        if (shuffledBy.Items().empty() && GetAggregationPhase() != EOpPhase::Intermediate && !KeyColumns.Items().empty()) {
+            // Stage assignment will shuffle a complete aggregation by its grouping keys.
+            shuffledBy = GetAggregateOutputShuffle(*this);
+        }
     }
 
     // Aggregate acts like a source for the columns it computes. Grouping keys
@@ -793,14 +810,15 @@ void TOpAggregate::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 
 void TOpWindow::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     IUnaryOperator::ComputeMetadata(ctx, planProps);
-    // Match the ordered shuffle keys used by window stage assignment.
-    // Without partition keys, the stage gathers its input instead.
-    Props.Metadata->ShuffledByColumns = GetPartitionKeys();
+    if (!Props.StageId && Props.Metadata) {
+        // Stage assignment shuffles by the partition keys or gathers a single partition.
+        Props.Metadata->ShuffledByColumns = GetPartitionKeys();
+    }
 }
 
 void TOpGroupingSets::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
-    Props.Metadata = GetInput()->Props.Metadata;
+    InheritInputMetadata(*this, planProps);
     if (!Props.Metadata) {
         return;
     }
@@ -956,8 +974,13 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
         return;
     }
 
-    const auto joinAlgo = GetPhysicalJoinAlgo(*this, ctx);
     const bool rightSided = JoinKind == "Right" || JoinKind == "RightSemi" || JoinKind == "RightOnly";
+    if (Props.StageId) {
+        Props.Metadata->ShuffledByColumns = GetInputShuffling(*this, planProps, rightSided ? 1 : 0);
+        return;
+    }
+
+    const auto joinAlgo = GetPhysicalJoinAlgo(*this, ctx);
     if (joinAlgo == EJoinAlgoType::MapJoin || JoinKind == "Cross" ||
         (JoinKeys.Items().empty() && (IsMarkJoin() || CanUseBlockHashJoin(*this, ctx)))) {
         // The broadcast right side cannot provide an output partitioning.
@@ -1111,8 +1134,8 @@ void TOpUnionAll::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
 void TOpLimit::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     IUnaryOperator::ComputeMetadata(ctx, planProps);
     if (Props.Metadata) {
-        // Only a local limit preserves partitioning. The global limit gathers its input.
-        if (GetLimitPhase() != EOpPhase::Intermediate) {
+        // Expect a gather for a global limit until its physical input is known.
+        if (!Props.StageId && GetLimitPhase() != EOpPhase::Intermediate) {
             Props.Metadata->ShuffledByColumns = {};
         }
         Props.Metadata->LogicalCard = LimitCardinality(Props.Metadata->LogicalCard, GetLimitCond(), GetOffsetCond(), GetLimitPhase());
@@ -1122,7 +1145,7 @@ void TOpLimit::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 void TOpSort::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     IUnaryOperator::ComputeMetadata(ctx, planProps);
     if (Props.Metadata) {
-        if (GetSortPhase() != EOpPhase::Intermediate) {
+        if (!Props.StageId && GetSortPhase() != EOpPhase::Intermediate) {
             Props.Metadata->ShuffledByColumns = {};
         }
         if (LimitCond) {

@@ -257,9 +257,12 @@ TOrderedIUs<> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, cons
         return {};
     }
 
+    return GetAggregatePreservedShuffling(aggregate, input.Props.Metadata->ShuffledByColumns);
+}
+
+TOrderedIUs<> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const TOrderedIUs<>& shuffledBy) {
     // Example: input partitioned by {id} needs no reshuffle for GROUP BY {id, date},
     // because every group has a single id and is already colocated.
-    const auto& shuffledBy = input.Props.Metadata->ShuffledByColumns;
     if (!shuffledBy.Unordered().IsSubsetOf(aggregate.GetKeyColumns().Unordered())) {
         return {};
     }

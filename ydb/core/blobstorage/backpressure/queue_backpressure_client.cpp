@@ -840,37 +840,42 @@ private:
     };
 
     TDeque<TStatusRequestItem> StatusRequests;
+    size_t NumStatusRequestsInFlight = 0; // how many of the first StatusRequests are answered by the pending request
     ui64 StatusRequestCookie = 0; // 0 means there are no pending requests
     ui64 NextStatusRequestCookie = 1;
 
     void Handle(TEvBlobStorage::TEvVStatus::TPtr& ev, const TActorContext& ctx) {
         TStatusRequestItem request{GetQueueRequestVDiskId(ev->Get()->Record), ev->Sender, ev->Cookie};
         if (IsReady()) {
-            if (!StatusRequests) {
-                StatusRequestCookie = NextStatusRequestCookie++;
-                SendStatusRequest(StatusRequestCookie, ctx);
-            }
             StatusRequests.push_back(request);
+            if (!StatusRequestCookie) {
+                SendStatusRequest(ctx);
+            }
         } else {
             SendStatusErrorResponse(request, NKikimrProto::NOTREADY, ctx);
         }
     }
 
-    void SendStatusRequest(ui64 cookie, const TActorContext& ctx) {
+    // The sender expects the status to be obtained after its request. The VDisk may have already answered the pending request, so
+    // the ones received in the meantime wait for the next one.
+    void SendStatusRequest(const TActorContext& ctx) {
+        StatusRequestCookie = NextStatusRequestCookie++;
+        NumStatusRequestsInFlight = StatusRequests.size();
         YDB_LOG_DEBUG_CTX(ctx, "Dump logPrefix, func, remoteVDisk, VDiskId, cookie, marker",
             {"logPrefix", LogPrefix},
             {"func", __func__},
             {"remoteVDisk", RemoteVDisk},
             {"VDiskId", VDiskId},
-            {"cookie", cookie},
+            {"cookie", StatusRequestCookie},
             {"marker", "BSQ33"});
-        SendToVDisk(ctx, std::make_unique<TEvBlobStorage::TEvVStatus>(VDiskId), cookie);
+        SendToVDisk(ctx, std::make_unique<TEvBlobStorage::TEvVStatus>(VDiskId), StatusRequestCookie);
     }
 
     void DrainStatus(NKikimrProto::EReplyStatus status, const TActorContext& ctx) {
         for (auto& request : std::exchange(StatusRequests, {})) {
             SendStatusErrorResponse(request, status, ctx);
         }
+        NumStatusRequestsInFlight = 0;
         StatusRequestCookie = 0;
     }
 
@@ -882,12 +887,17 @@ private:
             // It's a response for an already replied request, just ignore it
             return;
         }
-        for (auto& request : std::exchange(StatusRequests, {})) {
+        for (; NumStatusRequestsInFlight; --NumStatusRequestsInFlight) {
+            const TStatusRequestItem& request = StatusRequests.front();
             auto response = std::make_unique<TEvBlobStorage::TEvVStatusResult>();
             response->Record = ev->Get()->Record;
             ctx.Send(request.Sender, response.release(), 0, request.Cookie);
+            StatusRequests.pop_front();
         }
         StatusRequestCookie = 0;
+        if (StatusRequests) {
+            SendStatusRequest(ctx);
+        }
 
         ResetWatchdogTimer(ctx.Monotonic());
         Pump(ctx);

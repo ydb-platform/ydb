@@ -113,8 +113,10 @@ Y_UNIT_TEST_SUITE(Get) {
     }
 
     // The restoring Get reads a part from a VDisk (requestType is EvVGet), or writes it there (EvVPut), and then this VDisk
-    // is wiped. The other requests of this type reach their VDisks only after that.
-    void TestRestoreWithSlowVDisks(TBlobStorageGroupType type, ui32 requestType, ui32 numPartsWritten, bool wipe) {
+    // is wiped. The other requests of this type reach their VDisks only after that. The Get may receive the reply of the wiped
+    // VDisk only after that too (lateReply).
+    void TestRestoreWithSlowVDisks(TBlobStorageGroupType type, ui32 requestType, ui32 numPartsWritten, bool wipe,
+            bool lateReply) {
         TEnvironmentSetup env({
             .NodeCount = type.BlobSubgroupSize(),
             .VDiskReplPausedAtStart = true, // the wiped VDisk must not obtain the part through the replication
@@ -136,12 +138,21 @@ Y_UNIT_TEST_SUITE(Get) {
         bool hold = true;
         TVDiskID confirmed = TVDiskID::InvalidId;
         std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> held;
+        auto isGetRequest = [&](const TActorId& actorId) {
+            const IActor *actor = env.Runtime->GetActor(actorId);
+            return actor && TypeName(*actor).Contains("TBlobStorageGroupGetRequest");
+        };
         env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (hold && lateReply && confirmed != TVDiskID::InvalidId && isGetRequest(ev->GetRecipientRewrite()) &&
+                    ev->GetTypeRewrite() == (requestType == TEvBlobStorage::EvVPut ? TEvBlobStorage::EvVPutResult
+                        : TEvBlobStorage::EvVGetResult)) {
+                held.emplace(held.begin(), nodeId, std::move(ev)); // the only VDisk to reply is the confirmed one
+                return false;
+            }
             if (!hold || ev->GetTypeRewrite() != requestType) {
                 return true;
             }
-            const IActor *sender = env.Runtime->GetActor(ev->Sender);
-            if (!sender || !TypeName(*sender).Contains("TBlobStorageGroupGetRequest")) {
+            if (!isGetRequest(ev->Sender)) {
                 return true;
             }
             const TVDiskID vdiskId = VDiskIDFromVDiskID(requestType == TEvBlobStorage::EvVPut
@@ -210,7 +221,9 @@ Y_UNIT_TEST_SUITE(Get) {
 
     void TestRestoreWithSlowVDisks(TBlobStorageGroupType type, ui32 requestType, ui32 numPartsWritten) {
         for (bool wipe : {false, true}) {
-            TestRestoreWithSlowVDisks(type, requestType, numPartsWritten, wipe);
+            for (bool lateReply : {false, true}) {
+                TestRestoreWithSlowVDisks(type, requestType, numPartsWritten, wipe, lateReply);
+            }
         }
     }
 

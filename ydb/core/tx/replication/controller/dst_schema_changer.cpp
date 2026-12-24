@@ -271,7 +271,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             return false;
         }
 
-        if (current.GetReplicationConfig().GetBinaryCdc() && !IsValidSchemaChange(DesiredSchema, true)) {
+        if (BinaryCdc && !IsValidSchemaChange(DesiredSchema, true)) {
             error = "invalid binary CDC schema change";
             return false;
         }
@@ -800,6 +800,7 @@ public:
         , StopBeforeTableChange(settings.StopBeforeTableChange)
         , GlobalConsistency(settings.GlobalConsistency)
         , SchemaSync(settings.SchemaSync)
+        , BinaryCdc(settings.BinaryCdc)
         , ReadyIndex(settings.IndexName)
         , SnapshotTxId(settings.SnapshotTxId)
         , CancelIndex(settings.CancelIndex)
@@ -840,6 +841,7 @@ private:
     const bool StopBeforeTableChange;
     const bool GlobalConsistency;
     const bool SchemaSync;
+    const bool BinaryCdc;
     const TString ReadyIndex;
     const ui64 SnapshotTxId;
     const bool CancelIndex;

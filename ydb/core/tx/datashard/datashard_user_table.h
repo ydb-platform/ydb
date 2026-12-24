@@ -449,7 +449,6 @@ struct TUserTable : public TThrRefBase {
         NKikimrSchemeOp::TTableReplicationConfig::EReplicationMode Mode;
         NKikimrSchemeOp::TTableReplicationConfig::EConsistencyLevel ConsistencyLevel;
         NKikimrSchemeOp::TTableReplicationConfig::EImportState ImportState;
-        bool BinaryCdc = false;
 
         TReplicationConfig()
             : Mode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE)
@@ -462,7 +461,6 @@ struct TUserTable : public TThrRefBase {
             : Mode(config.GetMode())
             , ConsistencyLevel(config.GetConsistencyLevel())
             , ImportState(config.GetImportState())
-            , BinaryCdc(config.GetBinaryCdc())
         {
         }
 
@@ -478,9 +476,6 @@ struct TUserTable : public TThrRefBase {
             proto.SetMode(Mode);
             proto.SetConsistencyLevel(ConsistencyLevel);
             proto.SetImportState(ImportState);
-            if (BinaryCdc) {
-                proto.SetBinaryCdc(true);
-            }
         }
     };
 

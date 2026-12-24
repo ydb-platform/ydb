@@ -339,10 +339,6 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
 
         if (item.ReplicationConfig) {
             auto config = *item.ReplicationConfig;
-            if (config.GetBinaryCdc() && !tableDesc.HasNextColumnId()) {
-                error = "Missing next column id in the backup of a binary CDC replica";
-                return nullptr;
-            }
             config.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::IMPORTING);
             StampSnapshotProvenance(config, item.Metadata);
             *tableDesc.MutableReplicationConfig() = config;

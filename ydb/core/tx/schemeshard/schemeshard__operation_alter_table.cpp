@@ -330,9 +330,9 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
             return nullptr;
         }
 
-        if (isInternal && table->IsAsyncReplica() && table->ReplicationConfig().GetBinaryCdc() && !altersExistingColumn) {
+        if (isInternal && table->IsAsyncReplica() && !altersExistingColumn && col.HasId()) {
             // Dropped ids are permanently retired, even when the name is reused.
-            if (!col.HasId() || col.GetId() < table->NextColumnId || col.GetId() >= TKeyDesc::EColumnIdSystemStart) {
+            if (col.GetId() < table->NextColumnId || col.GetId() >= TKeyDesc::EColumnIdSystemStart) {
                 errStr = TStringBuilder() << "Invalid or reused replica column id " << col.GetId();
                 status = NKikimrScheme::StatusInvalidParameter;
                 return nullptr;

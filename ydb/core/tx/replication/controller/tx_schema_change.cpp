@@ -962,6 +962,7 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
             && it->second.WriteTxIdsBeforeSchemaChange.empty(),
         .GlobalConsistency = global,
         .SchemaSync = IsSchemaSync(replication->GetConfig()),
+        .BinaryCdc = replication->GetConfig().GetBinaryCdc(),
         .CancelledIndexes = std::move(cancelledIndexes),
         .NotReplicatedIndexes = {target->GetNotReplicatedIndexes().begin(), target->GetNotReplicatedIndexes().end()},
         .RecoveredBuildIndex = it->second.DstAlterBuildIndex,

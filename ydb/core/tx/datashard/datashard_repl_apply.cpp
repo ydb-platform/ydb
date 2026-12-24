@@ -294,9 +294,9 @@ public:
         TReplicationSourceOffsetsDb rdb(txc);
         auto& source = replicatedTable->EnsureSource(rdb, msg.GetSource());
 
-        if (userTable.HasAsyncIndexes() || userTable.ReplicationConfig.BinaryCdc) {
-            // An index read may fault or binary validation may reject the batch.
-            // Roll back the in-memory source state together with the database.
+        if (userTable.HasAsyncIndexes()) {
+            // Index collection may fault while reading the old row. Restore the
+            // in-memory source state together with the database transaction.
             const ui64 sourceId = source.Id;
             const TString sourceName = source.Name;
             auto savedOffsets = source.OffsetBySplitKeyId;
@@ -348,10 +348,6 @@ public:
             for (const auto& change : msg.GetChanges()) {
                 if (!ApplyChange(txc, fullTableId, userTable, source, change, userDb, collector.Get(), deferAsyncIndex)) {
                     Y_ENSURE(Result);
-                    if (userTable.ReplicationConfig.BinaryCdc) {
-                        txc.DB.RollbackChanges();
-                        return true;
-                    }
                     break;
                 }
             }

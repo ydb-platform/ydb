@@ -543,9 +543,6 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
     void FillReplicationConfig(NKikimrSchemeOp::TTableReplicationConfig& replicationConfig) const {
         NController::FillReplicationConfig(replicationConfig, Mode, Consistency);
-        if (BinaryCdc) {
-            replicationConfig.SetBinaryCdc(true);
-        }
         if (CreatePlaceholder) {
             replicationConfig.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::WAITING_IMPORT);
         }
@@ -920,10 +917,6 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                 return false;
             }
 
-            if (got.GetReplicationConfig().GetBinaryCdc() != BinaryCdc) {
-                error = "Destination replication format differs from the source changefeed";
-                return false;
-            }
             if (!CheckReplicationConfig(got.GetReplicationConfig(), Mode, Consistency, error)) {
                 return false;
             }

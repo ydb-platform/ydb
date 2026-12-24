@@ -2474,12 +2474,16 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableMemoryControllerConfig()->SetSharedCacheMinBytes(64_MB);
         appConfig.MutableMemoryControllerConfig()->SetSharedCacheMaxBytes(64_MB);
-        TKikimrRunner kikimr{TKikimrSettings(appConfig).SetEnableHnswIndex(true)
-            .SetNeedsStatsCollectors(true).SetUseRealThreads(false).SetLogCapture(log)};
-        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        // The part-count gate reads the schemeshard's resolved snapshot,
+        // which is baked at boot: force the split rejection through the
+        // settings before the runner starts.
+        NKikimrConfig::TImmediateControlsConfig controls;
         if (!LegacyShard) {
-            SetSplitMergePartCountLimit(&runtime, 0);
+            controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(0);
         }
+        TKikimrRunner kikimr{TKikimrSettings(appConfig).SetEnableHnswIndex(true)
+            .SetNeedsStatsCollectors(true).SetUseRealThreads(false).SetLogCapture(log).SetControls(controls)};
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
         auto db = kikimr.RunCall([&] { return kikimr.GetTableClient(); });
         auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
         const auto create = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(R"(

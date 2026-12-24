@@ -148,6 +148,11 @@ static_assert(sizeof(TSplitMergeICBControls) == 14 * sizeof(NKikimr::TControlWra
 // a snapshot of the node-level TSplitMergeICBControls merged with
 // database-level overrides.
 struct TSplitMergeSettings {
+    // Pass-through of the node-level part-count control: -1 (no limit) is
+    // materialized as Max<ui64>(). Not database-overridable; the proposal
+    // gates read it, so a node-level change takes effect on the next
+    // recompute trigger.
+    ui64 SplitMergePartCountLimit = 0;
     ui64 FastSplitSizeThreshold = 0;
     ui64 FastSplitRowCountThreshold = 0;
     ui64 FastSplitCpuPercentageThreshold = 0;
@@ -166,7 +171,10 @@ struct TSplitMergeSettings {
 
     TSplitMergeSettings() = default;
     explicit TSplitMergeSettings(const TSplitMergeICBControls& node)
-        : FastSplitSizeThreshold(ui64(node.FastSplitSizeThreshold))
+        : SplitMergePartCountLimit(i64(node.SplitMergePartCountLimit) == -1
+            ? Max<ui64>()
+            : ui64(node.SplitMergePartCountLimit))
+        , FastSplitSizeThreshold(ui64(node.FastSplitSizeThreshold))
         , FastSplitRowCountThreshold(ui64(node.FastSplitRowCountThreshold))
         , FastSplitCpuPercentageThreshold(ui64(node.FastSplitCpuPercentageThreshold))
         , SplitByLoadEnabled(node.SplitByLoadEnabled != 0)
@@ -181,7 +189,8 @@ struct TSplitMergeSettings {
     {}
 
     friend bool operator==(const TSplitMergeSettings& a, const TSplitMergeSettings& b) {
-        return a.FastSplitSizeThreshold == b.FastSplitSizeThreshold
+        return a.SplitMergePartCountLimit == b.SplitMergePartCountLimit
+            && a.FastSplitSizeThreshold == b.FastSplitSizeThreshold
             && a.FastSplitRowCountThreshold == b.FastSplitRowCountThreshold
             && a.FastSplitCpuPercentageThreshold == b.FastSplitCpuPercentageThreshold
             && a.SplitByLoadEnabled == b.SplitByLoadEnabled

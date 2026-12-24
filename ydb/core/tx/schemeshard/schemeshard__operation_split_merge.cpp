@@ -1169,10 +1169,7 @@ public:
                 return result;
             }
 
-            // Read from the live node-level control (not the drift-delayed
-            // snapshot): -1 means "no part-count limit and no Ready-state
-            // requirement", and tests set it right before proposing.
-            if (i64(context.SS->SplitSettingsICBControls.SplitMergePartCountLimit) != -1) {
+            if (context.SS->GetSplitMergeSettings().SplitMergePartCountLimit != Max<ui64>()) {
                 const auto* stats = tableInfo->GetStats().PartitionStats.FindPtr(srcShardIdx);
                 if (!stats || stats->ShardState != NKikimrTxDataShard::Ready) {
                     TString errMsg = TStringBuilder() << "Src TabletId " << srcTabletId << " is not in Ready state";
@@ -1188,8 +1185,8 @@ public:
             srcPartitionIdxs.push_back(pi);
         }
 
-        if (i64(context.SS->SplitSettingsICBControls.SplitMergePartCountLimit) != -1 &&
-            totalSrcPartCount >= ui64(context.SS->SplitSettingsICBControls.SplitMergePartCountLimit))
+        if (context.SS->GetSplitMergeSettings().SplitMergePartCountLimit != Max<ui64>() &&
+            ui64(totalSrcPartCount) >= context.SS->GetSplitMergeSettings().SplitMergePartCountLimit)
         {
             setResultError(NKikimrScheme::StatusNotAvailable,
                              Sprintf("Split/Merge operation involves too many parts: %" PRIu64, totalSrcPartCount));

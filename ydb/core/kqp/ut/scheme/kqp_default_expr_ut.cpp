@@ -4464,7 +4464,12 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     }
 
     Y_UNIT_TEST(ShardOperationsPreserveStoredDefaults) {
-        TTestFixture fixture(TKikimrSettings(DefaultExprAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
+        // The part-count gate reads the schemeshard's resolved snapshot,
+        // which is baked at boot: the control is set through the settings
+        // before the runner starts.
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+        TTestFixture fixture(TKikimrSettings(DefaultExprAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false).SetControls(controls));
         fixture.Exec(TStringBuilder() << R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
@@ -4495,7 +4500,6 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         auto& runtime = *server.GetRuntime();
         const auto sender = runtime.AllocateEdgeActor();
         const TString tablePath = "/Root/TestTable";
-        SetSplitMergePartCountLimit(&runtime, -1);
 
         const auto description = DescribeTable(&server, sender, tablePath);
         const auto& self = description.GetPathDescription().GetSelf();

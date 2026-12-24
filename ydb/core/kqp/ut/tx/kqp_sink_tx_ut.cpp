@@ -1161,6 +1161,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
 
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             if (!UsePragma) {
                 settings.AppConfig.MutableTableServiceConfig()->SetDefaultTxMode([&]() {
                     if (Isolation == "SerializableRW") {
@@ -1274,6 +1275,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TDisableOnlineRO : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             settings.AppConfig.MutableFeatureFlags()->SetDisableOnlineRO(true);
         }
 
@@ -1315,6 +1317,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         YDB_ACCESSOR(TString, Table, "/Root/KV");
 
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             settings.AppConfig.MutableFeatureFlags()->SetEnableDataShardUncommittedWriteSeqNum(Enabled);
         }
 
@@ -1396,6 +1399,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TUncommittedWriteSeqNumAnsweredTwice : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             settings.AppConfig.MutableFeatureFlags()->SetEnableDataShardUncommittedWriteSeqNum(true);
         }
 
@@ -1472,6 +1476,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TUncommittedWriteSeqNumRegression : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             settings.AppConfig.MutableFeatureFlags()->SetEnableDataShardUncommittedWriteSeqNum(true);
         }
 
@@ -1541,6 +1546,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TUncommittedWriteSeqNumRebootBetweenFlushes : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             settings.AppConfig.MutableFeatureFlags()->SetEnableDataShardUncommittedWriteSeqNum(true);
             // Shorten the paced retries so the delivery problem after the reboot is
             // handled in a bounded, fast way instead of a full default backoff.
@@ -1652,6 +1658,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TUncommittedWriteSeqNumPersistentWrongShardState : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             settings.AppConfig.MutableFeatureFlags()->SetEnableDataShardUncommittedWriteSeqNum(true);
             // Shrink the shard-retry backoff so the paced retries (1s,2s,4s,... by default)
             // don't dominate the test wall-clock time. With 100ms..1s delays a full retry
@@ -1819,8 +1826,11 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         tester.Execute();
     }
 
-    static void SetSplitMergePartCountLimit(TTestActorRuntime* runtime, i64 val) {
-        TControlBoard::SetValue(val, runtime->GetAppData().Icb->SchemeShardControls.SplitMergePartCountLimit);
+    // The part-count gate reads the schemeshard's resolved snapshot, which
+    // is baked at boot: the value must reach the settings before the runner
+    // starts, not mid-test.
+    static void SetSplitMergePartCountLimit(TKikimrSettings& settings, i64 val) {
+        settings.Controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(val);
     }
 
     static ui64 AsyncSplitTable(
@@ -2227,6 +2237,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TInconsistentWritePartitioningChangeRoutesOnlyDeletedShards : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             // The split re-route relies on paced retries against the removed shard;
             // keep the backoff short so the re-resolve rounds stay fast.
             auto& writeActorSettings = *settings.AppConfig.MutableTableServiceConfig()->MutableWriteActorSettings();
@@ -2339,7 +2350,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
 
             // Disable the readiness gate that would otherwise reject a split of a
             // freshly created table whose shards have not reported stats yet.
-            SetSplitMergePartCountLimit(&runtime, -1);
 
             // Split the shard that owns the small keys: it is replaced by two new
             // shards, while the big-key shard (tablet id) survives untouched.
@@ -2408,6 +2418,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TInconsistentWriteLateEventsForRemovedShard : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             // The split re-route relies on paced retries against the removed shard;
             // keep the backoff short so the re-resolve rounds stay fast.
             auto& writeActorSettings = *settings.AppConfig.MutableTableServiceConfig()->MutableWriteActorSettings();
@@ -2483,7 +2494,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
 
             // Disable the readiness gate that would otherwise reject a split of a
             // freshly created table whose shards have not reported stats yet.
-            SetSplitMergePartCountLimit(&runtime, -1);
 
             // Quiet split: the removed shard is replaced by two new shards.
             const ui64 splitTxId = AsyncSplitTable(Kikimr->GetTestServer(), edgeActor, "/Root/SplitKVInconsistentLate", splitShard, 10u);
@@ -2578,6 +2588,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TUncommittedWriteSeqNumPartitioningChangeReroutesOnlyDeletedShards : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             SetupUncommittedWriteSeqNum(settings);
         }
 
@@ -2642,7 +2653,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
 
             // Disable the readiness gate that would otherwise reject a split of a
             // freshly created table whose shards have not reported stats yet.
-            SetSplitMergePartCountLimit(&runtime, -1);
 
             // Split the shard that owns the small keys: it is replaced by two new
             // shards, while the big-key shard (tablet id) survives untouched. The split
@@ -2785,6 +2795,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TUncommittedWriteSeqNumSplitAfterFirstWrite : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             SetupUncommittedWriteSeqNum(settings);
         }
 
@@ -2839,7 +2850,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
 
             // Disable the readiness gate that would otherwise reject a split of a
             // freshly created table whose shards have not reported stats yet.
-            SetSplitMergePartCountLimit(&runtime, -1);
 
             // Split the shard that owns the small keys after its write has already been
             // acknowledged: the removed shard's lock and uncommitted chain move to the
@@ -3011,6 +3021,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TUncommittedWriteSeqNumQuietSplitBeforeReadCommittedCommit : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             SetupUncommittedWriteSeqNum(settings);
         }
 
@@ -3059,7 +3070,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
 
             // Disable the readiness gate that would otherwise reject a split of a
             // freshly created table whose shards have not reported stats yet.
-            SetSplitMergePartCountLimit(&runtime, -1);
 
             // Quiet split: all writes are already acknowledged, nothing is in flight.
             const ui64 splitTxId = AsyncSplitTable(Kikimr->GetTestServer(), edgeActor, "/Root/SplitKVRound", splitShard, 10u);
@@ -3129,6 +3139,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TQuietSplitAfterIndexedDeleteLookup : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             auto& featureFlags = *settings.AppConfig.MutableFeatureFlags();
             featureFlags.SetEnableDataShardUncommittedWriteSeqNum(EnableLockTransfer);
             featureFlags.SetEnableDataShardLocksTransferOnSplit(EnableLockTransfer);
@@ -3206,7 +3217,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
 
             // The first shard only looked up the missing key. Split it after
             // the statement finishes so the writer resolves fresh partitioning at commit.
-            SetSplitMergePartCountLimit(&runtime, -1);
             WaitTxNotification(server, edge, AsyncSplitTable(server, edge, "/Root/IndexedDelete", lookupShard, 10u));
             const auto commit = Kikimr->RunCall([&] { return tx->Commit().ExtractValueSync(); });
             const THashSet<ui64> expected{writeShard, indexShard};
@@ -3232,6 +3242,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TQuietSplitWithEmptyLockCopy : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             SetupUncommittedWriteSeqNum(settings);
         }
 
@@ -3304,7 +3315,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             });
             UNIT_ASSERT_VALUES_EQUAL_C(write.GetStatus(), EStatus::SUCCESS, write.GetIssues().ToString());
             UNIT_ASSERT(lockId);
-            SetSplitMergePartCountLimit(&runtime, -1);
             const auto split = AsyncSplitTable(Kikimr->GetTestServer(), edge, "/Root/QuietEmptyCopy", before[0], 100u);
             WaitTxNotification(Kikimr->GetTestServer(), edge, split);
             auto after = GetTableShards(&Kikimr->GetTestServer(), edge, "/Root/QuietEmptyCopy");
@@ -3369,6 +3379,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TSplitDuringTwoTableResolve : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             SetupUncommittedWriteSeqNum(settings);
         }
 
@@ -3446,7 +3457,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             runtime.SimulateSleep(TDuration::MilliSeconds(1));
             UNIT_ASSERT(prepareTargets.empty() && !commit.IsReady());
 
-            SetSplitMergePartCountLimit(&runtime, -1);
             WaitTxNotification(server, edge, AsyncSplitTable(server, edge, pathA, shardA, 100u));
             const auto children = GetTableShards(&server, edge, pathA);
             UNIT_ASSERT_VALUES_EQUAL(children.size(), 2);
@@ -3489,6 +3499,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TUncommittedWriteSeqNumLockOnlyShardJoinsCommit : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             SetupUncommittedWriteSeqNum(settings);
         }
 
@@ -3546,7 +3557,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
 
             // Disable the readiness gate that would otherwise reject a split of a
             // freshly created table whose shards have not reported stats yet.
-            SetSplitMergePartCountLimit(&runtime, -1);
 
             // Split high: every written key is below the boundary, so all rows land in
             // the left new shard and the right one receives no rows (lock-only).
@@ -3646,6 +3656,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TFinishAfterWriteReroute : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             SetupUncommittedWriteSeqNum(settings);
         }
 
@@ -3733,7 +3744,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                 return originalApplied || write.IsReady();
             }, TDuration::Seconds(30));
             UNIT_ASSERT(originalApplied && !write.IsReady());
-            SetSplitMergePartCountLimit(&runtime, -1);
             ui64 damagedShard = 0;
             if constexpr (Conflict) {
                 damagedShard = SplitWithModifiedRightSnapshot(server, edge, path, source, 100u, [&](auto& record) {
@@ -3829,6 +3839,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TUncommittedWriteSeqNumMergeReroutesBothShards : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             SetupUncommittedWriteSeqNum(settings);
         }
 
@@ -3900,7 +3911,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
 
             // Disable the readiness gate that would otherwise reject a merge of a
             // freshly created table whose shards have not reported stats yet.
-            SetSplitMergePartCountLimit(&runtime, -1);
 
             // Merge the two shards holding the pending writes: both are removed,
             // replaced by a single new shard that receives the transferred locks (two
@@ -4001,6 +4011,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
 
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             SetupUncommittedWriteSeqNum(settings);
             settings.AppConfig.MutableFeatureFlags()->SetEnableDataShardInMemoryStateMigration(false);
         }
@@ -4133,7 +4144,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             runtime.WaitFor("write blocked on original shard", [&] { return heldOriginal || future.IsReady(); }, TDuration::Seconds(30));
             checkWriteResultIfReady();
             UNIT_ASSERT(heldOriginal);
-            SetSplitMergePartCountLimit(&runtime, -1);
             WaitTxNotification(server, edge, AsyncSplitTable(server, edge, path, source, 100u));
             const auto children = GetTableShards(&server, edge, path);
             UNIT_ASSERT_VALUES_EQUAL(children.size(), 2);
@@ -4329,6 +4339,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TMergeCreatesWideAncestorLock : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             SetupUncommittedWriteSeqNum(settings);
         }
 
@@ -4419,7 +4430,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                 UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
             }
             UNIT_ASSERT(held);
-            SetSplitMergePartCountLimit(&runtime, -1);
             WaitTxNotification(server, edge, AsyncMergeTable(server, edge, path, sources));
             const auto merged = GetTableShards(&server, edge, path);
             UNIT_ASSERT_VALUES_EQUAL(merged.size(), 1);
@@ -4470,6 +4480,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TUncommittedWriteSeqNumSplitWithEmptyTargetJoinsCommit : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             SetupUncommittedWriteSeqNum(settings);
         }
 
@@ -4522,7 +4533,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                 UNIT_ASSERT_C(wire.SuppressedAckCompleted.load() >= 1, "the split shard's write was not applied");
             }
 
-            SetSplitMergePartCountLimit(&runtime, -1);
 
             // Split high: every written key is below the boundary, so all rows land in
             // the left new shard and the right one receives nothing (the empty target).
@@ -4620,6 +4630,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TUncommittedWriteSeqNumInsertSplitDuringFlushSurvives : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             SetupUncommittedWriteSeqNum(settings);
         }
 
@@ -4676,7 +4687,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                 UNIT_ASSERT_C(wire.SuppressedAckCompleted.load() >= 1, "the split shard's insert was not applied");
             }
 
-            SetSplitMergePartCountLimit(&runtime, -1);
 
             const ui64 splitTxId = AsyncSplitTable(Kikimr->GetTestServer(), edgeActor, "/Root/SplitKVInsert", splitShard, 10u);
             WaitTxNotification(Kikimr->GetTestServer(), edgeActor, splitTxId);
@@ -4721,6 +4731,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TUncommittedWriteSeqNumSingleShardQuietSplitSurvives : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             SetupUncommittedWriteSeqNum(settings);
         }
 
@@ -4772,7 +4783,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                 )"), TTxControl::Tx(tx)).ExtractValueSync(); });
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 
-            SetSplitMergePartCountLimit(&runtime, -1);
 
             const ui64 splitTxId = AsyncSplitTable(Kikimr->GetTestServer(), edgeActor, "/Root/SplitKVSingleShard", splitShard, 10u);
             WaitTxNotification(Kikimr->GetTestServer(), edgeActor, splitTxId);
@@ -4836,6 +4846,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TUncommittedWriteSeqNumMultiHopReroute : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             SetupUncommittedWriteSeqNum(settings);
         }
 
@@ -4898,7 +4909,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
 
             // Disable the readiness gate that would otherwise reject a split of a
             // freshly created table whose shards have not reported stats yet.
-            SetSplitMergePartCountLimit(&runtime, -1);
 
             // Split #1: the removed shard is replaced by two new shards.
             const ui64 splitTxId1 = AsyncSplitTable(Kikimr->GetTestServer(), edgeActor, "/Root/SplitKVMultiHop", splitShard, 10u);
@@ -5088,6 +5098,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TUncommittedWriteSeqNumLateEventsForRemovedShard : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             SetupUncommittedWriteSeqNum(settings);
         }
 
@@ -5138,7 +5149,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
 
             // Disable the readiness gate that would otherwise reject a split of a
             // freshly created table whose shards have not reported stats yet.
-            SetSplitMergePartCountLimit(&runtime, -1);
 
             // Quiet split: the removed shard is replaced by two new shards.
             const ui64 splitTxId = AsyncSplitTable(Kikimr->GetTestServer(), edgeActor, "/Root/SplitKVLateEvents", splitShard, 10u);
@@ -5240,6 +5250,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TUncommittedWriteSeqNumReadFromSplittingShardStillTransfers : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             SetupUncommittedWriteSeqNum(settings);
         }
 
@@ -5295,7 +5306,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
 
             // Disable the readiness gate that would otherwise reject a split of a
             // freshly created table whose shards have not reported stats yet.
-            SetSplitMergePartCountLimit(&runtime, -1);
 
             const ui64 splitTxId = AsyncSplitTable(Kikimr->GetTestServer(), edgeActor, "/Root/SplitKVReadBreak", splitShard, 10u);
             WaitTxNotification(Kikimr->GetTestServer(), edgeActor, splitTxId);
@@ -5339,6 +5349,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     class TUncommittedWriteSeqNumQuietSplitNonReadCommittedCommitFails : public TTableDataModificationTester {
     protected:
         void Setup(TKikimrSettings& settings) override {
+            SetSplitMergePartCountLimit(settings, -1);
             SetupUncommittedWriteSeqNum(settings);
         }
 
@@ -5388,7 +5399,6 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
 
             // Disable the readiness gate that would otherwise reject a split of a
             // freshly created table whose shards have not reported stats yet.
-            SetSplitMergePartCountLimit(&runtime, -1);
 
             // Quiet split of the shard that owns the small keys.
             const ui64 splitTxId = AsyncSplitTable(Kikimr->GetTestServer(), edgeActor, "/Root/SplitKVNonRC", splitShard, 10u);

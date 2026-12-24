@@ -99,6 +99,8 @@ struct TContinuationTest {
     explicit TContinuationTest(bool initializeMetadata = true, ui32 nodeCount = 1)
         : Runner(CreateRunner(Gateway, nodeCount))
     {
+        // Give the SDK and compiler time to reply before simulated deadlines, including during warmup.
+        Runtime.SetFastSimulatedTime(false);
         Runtime.SetRegistrationObserverFunc([](auto& runtime, const TActorId&, const TActorId& actor) {
             runtime.EnableScheduleForActor(actor);
         });
@@ -2071,7 +2073,6 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
 
     Y_UNIT_TEST(RecoversAfterLosingAccessToStreamingScriptExecution) {
         TContinuationTest f(/* initializeMetadata */ false);
-        f.Runtime.SetFastSimulatedTime(false);
         f.Exec(f.CreateQuery());
         auto denied = f.Runtime.AddObserver<TEvGetScriptExecutionOperation>([&](auto& ev) {
             f.Runtime.Send(IEventHandle::Create(
@@ -2098,7 +2099,6 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
 
     Y_UNIT_TEST(ClearsMissingStreamingScriptExecution) {
         TContinuationTest f(/* initializeMetadata */ false);
-        f.Runtime.SetFastSimulatedTime(false);
         f.Exec(f.CreateQuery());
         auto acknowledgeWithoutCreating = f.Runtime.AddObserver<TEvKqp::TEvScriptRequest>([&](auto& ev) {
             const auto& id = ev->Get()->ExecutionId.value();
@@ -2121,7 +2121,6 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
 
     Y_UNIT_TEST(AlterDuringRetryableScriptFinalization) {
         TContinuationTest f(/* initializeMetadata */ false);
-        f.Runtime.SetFastSimulatedTime(false);
         f.Exec(f.CreateQuery());
 
         TActorId session;
@@ -2190,7 +2189,6 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
 
     Y_UNIT_TEST(StopsExistingStreamingQueryDuringSecureScriptMigration) {
         TContinuationTest f(/* initializeMetadata */ false);
-        f.Runtime.SetFastSimulatedTime(false);
         const auto setSecure = [&](bool secure) {
             f.Runtime.GetAppData().FeatureFlags.SetEnableSecureScriptExecutions(secure);
             f.Runtime.Send(MakeKqpProxyID(f.Runtime.GetNodeId()), f.Runtime.AllocateEdgeActor(), new TEvFeatureFlags::TEvChanged());

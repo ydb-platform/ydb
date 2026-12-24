@@ -697,6 +697,21 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
                 UNIT_ASSERT(id == 2 || id == 4);
                 UNIT_ASSERT_VALUES_EQUAL(searchWithTarget(native, 6, largest).RowsCount(), 6u);
             }
+            const auto beforeProjectedReads = scoredReads;
+            const auto projected = kikimr.RunCall([&] {
+                return client.ExecuteQuery(R"(
+                    PRAGMA ydb.HNSWSpecializedExecution='true';
+                    PRAGMA ydb.HNSWFuseTopSort='true';
+                    PRAGMA ydb.KMeansTreeSearchTopSize='8';
+                    $q = Knn::ToBinaryStringFloat([1.0f, 0.25f]);
+                    $far = Untag(Knn::ToBinaryStringFloat([100.0f, 0.0f]), "FloatVector");
+                    SELECT id FROM (SELECT id, IF(id = 1u, $far, emb) AS emb FROM Vectors VIEW idx)
+                    ORDER BY Knn::EuclideanDistance(emb, $q) LIMIT 6;
+                )", NYdb::NQuery::TTxControl::BeginTx(NYdb::NQuery::TTxSettings::StaleRO()).CommitTx()).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(projected.IsSuccess(), projected.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(projected.GetResultSet(0)), "[[2u];[6u];[4u];[3u];[5u];[1u]]");
+            UNIT_ASSERT_VALUES_EQUAL(scoredReads, beforeProjectedReads);
             UNIT_ASSERT_VALUES_EQUAL(started->Val(), beforeEdges + 3);
             UNIT_ASSERT_VALUES_EQUAL(completed->Val(), started->Val());
         }

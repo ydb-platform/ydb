@@ -1249,7 +1249,7 @@ TMaybeNode<TExprBase> TryRewriteVectorTopSortWithScores(
 TExprBase DoRewriteTopSortOverKMeansTreeToVectorSearch(
     const TReadMatch& match, const TMaybeNode<TCoFlatMap>& flatMap, const TExprBase& lambdaArgs, const TExprBase& lambdaBody, const TCoTopBase& top,
     TExprContext& ctx, const TKqpOptimizeContext& kqpCtx, const TIndexDescription& indexDesc,
-    const TKikimrTableMetadata* postingTable)
+    const TKikimrTableMetadata* postingTableForScores)
 {
     YQL_ENSURE(TIndexDescription::IsVectorIndex(indexDesc.Type), "expected a distributed vector index");
 
@@ -1284,7 +1284,7 @@ TExprBase DoRewriteTopSortOverKMeansTreeToVectorSearch(
         .TargetVector(TExprBase{targetVector})
         .Done();
     if (const auto ranked = TryRewriteVectorTopSortWithScores(search, flatMap,
-            lambdaArgs, lambdaBody, top, indexDesc, postingTable, kqpCtx, ctx)) {
+            lambdaArgs, lambdaBody, top, indexDesc, postingTableForScores, kqpCtx, ctx)) {
         return ranked.Cast();
     }
 
@@ -4050,8 +4050,11 @@ TMaybeNode<TExprBase> KqpRewriteTopSortOverIndexRead(const TExprBase& node, TExp
         // Unprefixed HNSW uses the actor's all-partition search;
         // the legacy lookup chain only implements k-means cluster traversal.
         if (useVectorSearchActor) {
+            // Posting scores use the stored embedding. Keep the SQL sort key
+            // if the projection changes the embedding used for ordering.
+            const auto* postingTableForScores = usesOriginalEmbedding ? posting->Metadata.Get() : nullptr;
             return DoRewriteTopSortOverKMeansTreeToVectorSearch(readTableIndex, maybeFlatMap, lambdaArgs, lambdaBody, topBase,
-                                                                ctx, kqpCtx, *indexDesc, posting ? posting->Metadata.Get() : nullptr);
+                                                                ctx, kqpCtx, *indexDesc, postingTableForScores);
         }
         return DoRewriteTopSortOverKMeansTree(readTableIndex, maybeFlatMap, lambdaArgs, lambdaBody, topBase,
                                               ctx, kqpCtx, tableDesc, *indexDesc, *implTable);

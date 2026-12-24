@@ -9,6 +9,9 @@ from contextlib import ExitStack
 class PartitionGrowthTraffic:
     """Keep acknowledged input and distinct output IDs across query restarts."""
 
+    BATCH_SIZE = 16
+    BATCH_INTERVAL = BATCH_SIZE / 1000
+
     def __init__(self, topic_client, input_topic, output_topics, consumer, partitions_count=1):
         self.topic_client = topic_client
         self.input_topic = input_topic
@@ -19,6 +22,7 @@ class PartitionGrowthTraffic:
         self.stop_producer = threading.Event()
         self.stop_readers = threading.Event()
         self.expected = set()
+        self.last_ack_time = None
         self.received = {topic: {} for topic in output_topics}
         self.partitions_seen = {topic: set() for topic in output_topics}
         self.duplicates = {topic: 0 for topic in output_topics}
@@ -37,7 +41,7 @@ class PartitionGrowthTraffic:
     def _write(self):
         writers = {}
         sequence = 0
-        batch_size = 16
+        batch_size = self.BATCH_SIZE
         with ExitStack() as cleanup:
             while not self.stop_producer.is_set():
                 with self.lock:
@@ -55,9 +59,10 @@ class PartitionGrowthTraffic:
                 writers[partition].write_with_ack(messages, timeout=30)
                 with self.lock:
                     self.expected.update(range(sequence, sequence + batch_size))
+                    self.last_ack_time = time.time()
                 sequence += batch_size
                 # Bound input and memory while keeping the same offered load in each phase.
-                self.stop_producer.wait(batch_size / 1000)
+                self.stop_producer.wait(self.BATCH_INTERVAL)
 
     def _read(self, topic):
         reader = self.topic_client.reader(topic, consumer=self.consumer)

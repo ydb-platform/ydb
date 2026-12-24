@@ -139,7 +139,7 @@ TWritePortionInfoWithBlobsResult BuildTestPortion(const ISnapshotSchema::TPtr& s
     }
 
     std::vector<TSplittedBlob> blobs;
-    UNIT_ASSERT(slice.GroupBlobs(blobs, groups));
+    UNIT_ASSERT(slice.GroupBlobs(blobs, groups).IsSuccess());
 
     auto constructor = TWritePortionInfoWithBlobsConstructor::BuildByBlobs(std::move(blobs), inplaceChunks, TInternalPathId::FromRawValue(1),
         schema->GetVersion(), schema->GetSnapshot(), storages, EPortionType::Written, schema->GetIndexInfo());

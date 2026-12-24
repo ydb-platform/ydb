@@ -123,7 +123,7 @@ Y_UNIT_TEST_SUITE(TPortionBlobValidation) {
         const NSplitter::TEntityGroups groups(
             NYDBTest::TControllers::GetColumnShardController()->GetBlobSplitSettings(), NBlobOperations::TGlobal::DefaultStorageId);
         std::vector<TSplittedBlob> blobs;
-        UNIT_ASSERT(slice.GroupBlobs(blobs, groups));
+        UNIT_ASSERT(slice.GroupBlobs(blobs, groups).IsSuccess());
         UNIT_ASSERT(!blobs.empty());
 
         auto constructor = TWritePortionInfoWithBlobsConstructor::BuildByBlobs(std::move(blobs), secondaryData.GetSecondaryInplaceData(),

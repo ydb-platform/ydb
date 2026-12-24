@@ -387,11 +387,15 @@ TConclusion<TWritePortionInfoWithBlobsResult> ISnapshotSchema::PrepareForWrite(c
         auto secondaryResult = dataWithSecondaryConclusion.DetachResult();
         inplaceChunks = secondaryResult.DetachSecondaryInplaceData();
         TGeneralSerializedSlice sliceWithIndexes(secondaryResult.GetExternalData(), schemaDetails, splitterCounters);
-        if (!sliceWithIndexes.GroupBlobs(blobs, groups)) {
-            return TConclusionStatus::Fail("cannot split data for appropriate blobs size");
+        const TConclusionStatus grouped = sliceWithIndexes.GroupBlobs(blobs, groups);
+        if (grouped.IsFail()) {
+            return TConclusionStatus::Fail("cannot split data for appropriate blobs size: " + grouped.GetErrorMessage());
         }
-    } else if (!slice.GroupBlobs(blobs, groups)) {
-        return TConclusionStatus::Fail("cannot split data for appropriate blobs size");
+    } else {
+        const TConclusionStatus grouped = slice.GroupBlobs(blobs, groups);
+        if (grouped.IsFail()) {
+            return TConclusionStatus::Fail("cannot split data for appropriate blobs size: " + grouped.GetErrorMessage());
+        }
     }
     auto constructor = TWritePortionInfoWithBlobsConstructor::BuildByBlobs(
         std::move(blobs), std::move(inplaceChunks), pathId, GetVersion(), GetSnapshot(), storagesManager, EPortionType::Written, GetIndexInfo());

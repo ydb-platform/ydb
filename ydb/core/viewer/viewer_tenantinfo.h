@@ -203,18 +203,15 @@ private:
         if (result.HasError()) {
             return ReplyAccessError();
         }
-        const auto& databases = PostData["databases"].GetArray();
-        if (result.Allowed.size() != databases.size()) {
-            return ReplyAccessError();
-        }
         NJson::TJsonValue json;
         auto& allowed = json["allowed_database_ids"];
         allowed.SetType(NJson::JSON_ARRAY);
         THashSet<TString> emitted;
-        for (size_t i = 0; i < databases.size(); ++i) {
-            const auto& id = databases[i]["database_id"].GetString();
-            if (result.Allowed[i] && emitted.insert(id).second) {
-                allowed.AppendValue(id);
+        for (const auto& entry : result.GrantedEntries) {
+            for (const auto& [name, value] : entry.Attributes) {
+                if (name == "database_id" && emitted.insert(value).second) {
+                    allowed.AppendValue(value);
+                }
             }
         }
         ReplyAndPassAway(GetHTTPOKJSON(json));

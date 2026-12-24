@@ -11,6 +11,7 @@
 #include <set>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace NKikimr {
 namespace {
@@ -62,8 +63,8 @@ TInfo Group(const TConfig& config, ui32 generation) {
         std::move(dynamic), "");
 }
 
-// Candidate rule. Use the new E, but count only disks in the intersection of
-// the old and new Included sets. A disk in a returning realm cannot count itself.
+// Source selection is independent of the current Read predicate. An
+// incremental sync after a transition uses only surviving Included realms.
 bool CanSync(const TInfo& current, TMask sources, TMask synced) {
     ui32 realms = 0;
     for (ui32 i = 0; i < NumFailRealms; ++i) {
@@ -76,6 +77,12 @@ bool CanSync(const TInfo& current, TMask sources, TMask synced) {
     const bool actual = current.CheckMetadataQuorumForGroup(TDisks::CreateFromMask(top, synced), realms);
     UNIT_ASSERT_VALUES_EQUAL_C(actual, expected, "source mask=" << sources << " synced=" << synced);
     return actual;
+}
+
+// Hypothesis for a disk that missed configurations but retained its Hull.
+// Only completed snapshots with applied tails count. Peer M is not an input.
+bool CanRecoverIntact(const TConfig& config, const TInfo& current, TMask snapshots) {
+    return CanSync(current, Included(config), snapshots);
 }
 
 // Fresh promotion votes must both contain E and intersect every E.
@@ -91,6 +98,23 @@ TString Describe(const TConfig& config) {
     return TStringBuilder() << G::EState_Name(config.State) << " included=" << Included(config);
 }
 
+bool IsMetadataAck(const TInfo& info, TMask replies) {
+    TGroupQuorumTracker tracker(&info);
+    for (const auto& disk : info.GetVDisks()) {
+        const auto id = info.GetVDiskId(disk.OrderNumber);
+        const bool ok = replies & (1u << disk.OrderNumber);
+        if (!info.IsWriteTargetRealm(id.FailRealm)) {
+            if (ok) {
+                return false;
+            }
+            tracker.ExcludeDisk(id);
+        } else {
+            tracker.ProcessReply(id, ok ? NKikimrProto::OK : NKikimrProto::ERROR);
+        }
+    }
+    return tracker.CalculateStatus() == NKikimrProto::OK;
+}
+
 void CheckTransition(const TConfig& before, const TConfig& after) {
     const auto previous = Group(before, 10);
     const auto current = Group(after, 11);
@@ -102,17 +126,6 @@ void CheckTransition(const TConfig& before, const TConfig& after) {
     UNIT_ASSERT_C(CanSync(current, sources, All), trace);
     UNIT_ASSERT_C(!CanSync(current, sources, All ^ sources), trace);
 
-    TGroupQuorumTracker initial(&previous);
-    TMask targets = 0;
-    for (const auto& disk : previous.GetVDisks()) {
-        const auto id = previous.GetVDiskId(disk.OrderNumber);
-        if (previous.IsWriteTargetRealm(id.FailRealm)) {
-            targets |= 1u << disk.OrderNumber;
-        } else {
-            initial.ExcludeDisk(id);
-        }
-    }
-
     // A Keep written during the last generation is available through SyncLog
     // on its ACK recipients. Older inherited Keeps may exist only in the Hull
     // of the disks which completed sync before the controller published 'after'.
@@ -120,33 +133,28 @@ void CheckTransition(const TConfig& before, const TConfig& after) {
     // After any number of missed configurations the disk has no source
     // mask. A full snapshot quorum must intersect both the last generation's
     // ACKs and the voters carrying Keep from all earlier generations.
-    auto canRecoverWithoutHistory = [&](TMask peers) {
-        return current.CheckQuorumForConfiguredGroup(TDisks::CreateFromMask(&current.GetTopology(), peers));
+    // This is an induction over state changes: a fresh vote requires a
+    // completed sync through the preceding boundary. A settings-only bump
+    // creates no new voters and preserves both the carriers and Read predicate.
+    auto checkCarriers = [&](TMask carriers, const char* kind) {
+        const TMask missing = All ^ carriers;
+        const TString context = TStringBuilder() << trace << " disjoint " << kind << "=" << carriers;
+        UNIT_ASSERT_C(!CanSync(current, sources, missing), context << " adjacent");
+        UNIT_ASSERT_C(!current.CheckQuorumForConfiguredGroup(TDisks::CreateFromMask(&current.GetTopology(), missing)),
+            context << " ReadWrite");
+        UNIT_ASSERT_C(!CanRecoverIntact(after, current, missing), context << " FullSync Read");
     };
-    UNIT_ASSERT_C(canRecoverWithoutHistory(All), trace);
+    UNIT_ASSERT_C(CanRecoverIntact(after, current, All), trace);
     bool sawAck = false;
     bool sawPromotion = false;
     for (TMask mask = 0; mask <= All; ++mask) {
         if (HasPromotionVotes(after, current, mask)) {
             sawPromotion = true;
-            UNIT_ASSERT_C(!CanSync(current, sources, All ^ mask), trace << " disjoint votes=" << mask);
-            UNIT_ASSERT_C(!canRecoverWithoutHistory(All ^ mask), trace << " gap disjoint votes=" << mask);
+            checkCarriers(mask & Included(after), "votes");
         }
-        if (mask & ~targets) {
-            continue;
-        }
-        auto tracker = initial;
-        for (const auto& disk : previous.GetVDisks()) {
-            const TMask bit = 1u << disk.OrderNumber;
-            if (targets & bit) {
-                tracker.ProcessReply(previous.GetVDiskId(disk.OrderNumber),
-                    (mask & bit) ? NKikimrProto::OK : NKikimrProto::ERROR);
-            }
-        }
-        if (tracker.CalculateStatus() == NKikimrProto::OK) {
+        if (IsMetadataAck(previous, mask)) {
             sawAck = true;
-            UNIT_ASSERT_C(!CanSync(current, sources, All ^ mask), trace << " disjoint ACK=" << mask);
-            UNIT_ASSERT_C(!canRecoverWithoutHistory(All ^ mask), trace << " gap disjoint ACK=" << mask);
+            checkCarriers(mask, "ACK");
         }
     }
     UNIT_ASSERT_C(sawAck && sawPromotion, trace);
@@ -180,6 +188,8 @@ struct TCheckpoint {
     ui32 MetadataGeneration;
     ui64 Incarnation = 123;
     ui32 Placement = 1;
+    // A replacement cannot contribute the former disk's local snapshot.
+    TMask LostHull = 0;
 };
 
 TCheckpoint Seed(TState state) {
@@ -192,16 +202,22 @@ struct TProgress {
     TMask Applied; // Local data or a peer's SyncLog applied through GenerationStartLsn.
     TMask Snapshots; // Intact local Hull or FullSync from the same peer incarnation and generation.
 
+    TMask Invalidated = 0; // Snapshot or tail belongs to an obsolete peer incarnation.
+
+    TMask Completed() const {
+        return Applied & Snapshots & ~Invalidated;
+    }
+
     // Independent data oracle for a single Keep. Receiving a record through
     // sync updates Hull but does not make the receiver a SyncLog writer.
     bool SeesKeep(TMask writers, TMask hull) const {
-        return Applied & (writers | (Snapshots & hull));
+        return (Applied & ~Invalidated & writers) || (Completed() & hull);
     }
 };
 
 class TGenerationModel {
     TCheckpoint Disk;
-    bool Ready = false;
+    bool SoftBarriersSuspended = true;
 
 public:
     explicit TGenerationModel(const TCheckpoint& disk)
@@ -227,41 +243,55 @@ public:
         }
         Disk.Config = next;
         Disk.Generation = generation;
-        Ready = false;
+        SoftBarriersSuspended = true;
         return true;
     }
 
-    void ReturnAfterGap(const TConfig& current, ui32 generation) {
+    void ReturnAfterGap(const TConfig& current, ui32 generation, TMask self,
+            ui64 incarnation = 123, ui32 placement = 1, bool wiped = false) {
         UNIT_ASSERT(generation > Disk.Generation + 1);
-        Disk = {current, generation, 0, 0, Disk.Incarnation, Disk.Placement};
-        Ready = false;
+        UNIT_ASSERT(std::has_single_bit(self) && (self & All));
+        const bool intact = !wiped && !Disk.LostHull && incarnation && Disk.Incarnation == incarnation
+            && Disk.Placement == placement;
+        Disk = {current, generation, 0, 0, incarnation, placement, intact ? 0u : self};
+        SoftBarriersSuspended = true;
     }
 
     bool Sync(const TProgress& progress) {
         if (progress.Generation != Disk.Generation) {
             return false;
         }
-        auto peers = progress.Applied;
-        if (!Disk.MetadataGeneration || Disk.MetadataGeneration < Disk.Generation - 1) {
-            peers &= progress.Snapshots;
-        }
         const auto info = Group(Disk.Config, Disk.Generation);
-        const bool synced = Disk.Sources
-            ? CanSync(info, Disk.Sources, peers)
-            : info.CheckQuorumForConfiguredGroup(TDisks::CreateFromMask(&info.GetTopology(), peers));
+        bool synced;
+        if (Disk.LostHull) {
+            // Keep the separate lost-data recovery prerequisite. No self credit.
+            const auto peers = progress.Completed() & ~Disk.LostHull;
+            synced = info.CheckQuorumForConfiguredGroup(TDisks::CreateFromMask(&info.GetTopology(), peers));
+        } else if (!Disk.Sources) {
+            synced = CanRecoverIntact(Disk.Config, info, progress.Completed());
+        } else {
+            const bool snapshot = !Disk.MetadataGeneration || Disk.MetadataGeneration < Disk.Generation - 1;
+            const auto peers = snapshot ? progress.Completed() : progress.Applied & ~progress.Invalidated;
+            synced = CanSync(info, Disk.Sources, peers);
+        }
         if (!synced) {
             return false;
         }
+        Disk.LostHull = 0;
         Disk.MetadataGeneration = Disk.Generation;
         Disk.Sources = Included(Disk.Config);
-        Ready = true;
+        SoftBarriersSuspended = false;
         return true;
     }
 
-    // Only the metadata condition is being changed. A fresh replication
-    // result remains an independent input, including during cancellation.
-    bool Vote(ui32 generation, bool replicated, bool writable = true) const {
-        return generation == Disk.Generation && Ready && replicated && writable;
+    bool CanApplySoftBarrier() const {
+        return !SoftBarriersSuspended;
+    }
+
+    // Only the metadata condition is being changed. Replication, durability
+    // and eligibility are fresh external inputs, including during cancellation.
+    bool Vote(ui32 generation, bool replicated, bool writable = true, bool durabilityReplicated = true) const {
+        return generation == Disk.Generation && CanApplySoftBarrier() && replicated && writable && durabilityReplicated;
     }
 };
 
@@ -346,6 +376,7 @@ void Explore(const TScenario& scenario, TGenerationModel disk, ui32 generation, 
 
 Y_UNIT_TEST_SUITE(TMirror3dcGenerationModel) {
     Y_UNIT_TEST(EveryTransitionIntersectsAcknowledgedAndInheritedMetadata) {
+        static_assert(std::size(Mirror3dcAllowedGroupTransitions) == 26);
         for (const auto& edge : Mirror3dcAllowedGroupTransitions) {
             CheckAllPlacements(edge.From, edge.To);
         }
@@ -513,20 +544,27 @@ Y_UNIT_TEST_SUITE(TMirror3dcGenerationModel) {
         };
         // B+C satisfy the old write quorum. A1,A2 and B can supply votes,
         // but the scan cannot complete a required restore on offline A3.
-        UNIT_ASSERT(HasPromotionVotes(target, next, (A ^ primary) | B));
+        const TMask live = (A ^ primary) | B;
+        auto canAdvance = [&] {
+            return !requiredRepairs() && HasPromotionVotes(target, next, live);
+        };
+        UNIT_ASSERT(HasPromotionVotes(target, next, live));
         UNIT_ASSERT_VALUES_EQUAL(requiredRepairs(), primary);
+        UNIT_ASSERT(!canAdvance());
         // With an existing copy in A the same failure permits promotion.
         parts.AddItem(handoff, handoff % 3, failure.Type);
         UNIT_ASSERT_VALUES_EQUAL(requiredRepairs(), 0u);
+        UNIT_ASSERT(canAdvance());
 
-        // A3 restarts after missing G11. Even assuming GUID recovery has
-        // succeeded, a full snapshot of A alone cannot replace the lost history.
+        // Assuming successful GUID recovery, only the candidate FullSync
+        // rule can use A alone after the configuration gap.
         TGenerationModel disk(Seed(G::NORMAL));
-        disk.ReturnAfterGap(target, 12);
-        UNIT_ASSERT(!disk.Sync({12, A, A}));
+        disk.ReturnAfterGap(target, 12, primary);
+        UNIT_ASSERT(!next.CheckQuorumForConfiguredGroup(TDisks::CreateFromMask(&next.GetTopology(), A)));
+        UNIT_ASSERT(!disk.Sync({12, A, primary}));
         UNIT_ASSERT(!disk.Vote(12, true));
         UNIT_ASSERT(!HasPromotionVotes(solo, Group(solo, 13), A ^ primary));
-        UNIT_ASSERT(disk.Sync({12, A | B, A | B}));
+        UNIT_ASSERT(disk.Sync({12, A, A}));
         UNIT_ASSERT(disk.Vote(12, true));
         UNIT_ASSERT(HasPromotionVotes(solo, Group(solo, 13), A));
     }
@@ -553,21 +591,247 @@ Y_UNIT_TEST_SUITE(TMirror3dcGenerationModel) {
         const auto solo = Group(Configuration(G::DC_SOLO_INV2), 11);
         UNIT_ASSERT(solo.CheckQuorumForConfiguredGroup(TDisks::CreateFromMask(&solo.GetTopology(), writers)));
         UNIT_ASSERT(!disk.Accept(prev, g));
-        disk.ReturnAfterGap(prev, g);
+        disk.ReturnAfterGap(prev, g, a3);
         TGenerationModel restart(disk.Save());
         UNIT_ASSERT(!restart.Vote(g, true));
         UNIT_ASSERT(!restart.Sync({10, All, All}));
         UNIT_ASSERT(!restart.Sync({g, All, a3}));
-        UNIT_ASSERT(!restart.Sync({g, B, B}));
-        UNIT_ASSERT(!restart.Sync({g, All, B}));
+        UNIT_ASSERT(!restart.Sync({g, B, 0}));
+        UNIT_ASSERT(!restart.Sync({g, All, B ^ (1u << 3)}));
         UNIT_ASSERT(!restart.Vote(g, true));
-        const TProgress full{g, live, live};
-        UNIT_ASSERT(full.SeesKeep(writers, writers));
+        // The last promotion had to include B. Even the lower bound of
+        // one B voter suffices. No original writer is reachable.
+        constexpr TMask b1 = 1u << 3;
+        const TProgress full{g, B | a3, B | a3};
+        UNIT_ASSERT(!full.SeesKeep(writers, writers));
+        UNIT_ASSERT(full.SeesKeep(writers, writers | b1));
         UNIT_ASSERT(restart.Sync(full));
         UNIT_ASSERT(restart.Vote(g, true));
         TGenerationModel again(restart.Save());
         UNIT_ASSERT(!again.Vote(g, true));
         UNIT_ASSERT(again.Sync({g, B, 0}));
+    }
+
+    Y_UNIT_TEST(FullSyncAfterGapCoversInheritedAndRecentKeeps) {
+        const auto failure = Configuration(G::DC_FAILURE);
+        const auto inv1 = Configuration(G::DC_FAILURE_INV1);
+        constexpr TMask a1 = 1, a2 = 2, a3 = 4;
+        constexpr TMask writers = B | C;
+        constexpr TMask live = a1 | a2 | B;
+        UNIT_ASSERT(IsMetadataAck(Group(Configuration(G::NORMAL), 10), writers));
+        UNIT_ASSERT(IsMetadataAck(Group(failure, 11), live));
+        UNIT_ASSERT(IsMetadataAck(Group(inv1, 12), live));
+
+        // Only A1 among the A disks is known to have inherited the G10
+        // Keep when the controller publishes G12 after successful repair.
+        TGenerationModel first(Seed(G::NORMAL));
+        UNIT_ASSERT(first.Accept(failure, 11));
+        const TProgress inherit{11, live, 0};
+        UNIT_ASSERT(inherit.SeesKeep(writers, writers));
+        UNIT_ASSERT(first.Sync(inherit) && first.Vote(11, true));
+        UNIT_ASSERT(HasPromotionVotes(inv1, Group(inv1, 12), a1 | B));
+        for (bool pending : {false, true}) {
+            const auto state = pending ? Configuration(G::DC_FAILURE_INV2_PENDING) : inv1;
+            const auto solo = Configuration(pending ? G::DC_SOLO_INV2_PENDING : G::DC_SOLO_INV1);
+            if (pending) {
+                UNIT_ASSERT(IsAllowedMirror3dcGroupTransition(inv1, state));
+                UNIT_ASSERT(first.Accept(inv1, 12) && first.Sync({12, live, 0}));
+                UNIT_ASSERT(first.Vote(12, true));
+                UNIT_ASSERT(HasPromotionVotes(state, Group(state, 13), a1 | B));
+            }
+            const ui32 g = pending ? 13 : 12;
+            // Lose B, then return A3. Interleave a restart and a later
+            // settings-only generation: neither event supplies new votes.
+            for (ui32 rename : {0u, 1u, 3u}) {
+                TGenerationModel disk(Seed(G::NORMAL));
+                disk.ReturnAfterGap(state, g, a3);
+                const ui32 gen = g + rename;
+                for (ui32 i = g + 1; i <= gen; ++i) {
+                    UNIT_ASSERT(disk.Accept(state, i));
+                }
+                TGenerationModel restart(disk.Save());
+                const TProgress incremental{gen, A, a3};
+                UNIT_ASSERT(!incremental.SeesKeep(writers, writers | a1));
+                UNIT_ASSERT(!restart.Sync(incremental));
+                UNIT_ASSERT(!restart.Sync({gen, A, A ^ a1}));
+                UNIT_ASSERT(!restart.Sync({gen, A ^ a1, A}));
+                UNIT_ASSERT(!restart.Sync({gen, A, A, a1}));
+                UNIT_ASSERT(!restart.CanApplySoftBarrier() && !restart.Vote(gen, true));
+
+                const TProgress full{gen, A, A};
+                UNIT_ASSERT(full.SeesKeep(writers, writers | a1)); // inherited via Hull
+                UNIT_ASSERT(full.SeesKeep(live, live)); // G11/G12 writers
+                UNIT_ASSERT(restart.Sync(full) && restart.CanApplySoftBarrier());
+                UNIT_ASSERT(!restart.Vote(gen, true, true, false));
+                UNIT_ASSERT(!restart.Vote(gen, true, false));
+                UNIT_ASSERT(!restart.Vote(gen - 1, true));
+                UNIT_ASSERT(restart.Vote(gen, true));
+                // A2 saw the configurations but missed M11. Both A1 and A2
+                // still need fresh results after the last generation change.
+                auto one = first;
+                TGenerationModel two(Seed(G::NORMAL));
+                UNIT_ASSERT(two.Accept(failure, 11) && two.Accept(inv1, 12));
+                for (auto* peer : {&one, &two}) {
+                    for (ui32 i = peer->Save().Generation + 1; i <= gen; ++i) {
+                        UNIT_ASSERT(peer->Accept(state, i));
+                    }
+                    UNIT_ASSERT(!peer->Vote(gen, true));
+                    UNIT_ASSERT(peer->Sync(full) && peer->Vote(gen, true));
+                }
+                UNIT_ASSERT(HasPromotionVotes(solo, Group(solo, gen + 1), A));
+
+                // With a current checkpoint the disk must still resync
+                // after a second outage. A lone peer cannot replace A1.
+                TGenerationModel again(restart.Save());
+                UNIT_ASSERT(!again.Vote(gen, true));
+                UNIT_ASSERT(!again.Sync({gen, a2 | a3, 0}));
+                UNIT_ASSERT(again.Sync({gen, A, 0}));
+            }
+        }
+    }
+
+    // Continue the all-gap branch after promotion to Solo, raise D, then
+    // lose the sole original carrier in B. None of the writers survive.
+    void CheckRepeatedLoss(std::vector<TGenerationModel> disks, TMask carrier, TMask writers, TMask inherited) {
+        auto inB = [](TState state) {
+            auto config = Configuration(state);
+            std::swap(config.Realms[0], config.Realms[1]);
+            return config;
+        };
+        const auto solo = inB(G::DC_SOLO_INV1);
+        const auto raising = inB(G::DC_SOLO_INV2_PENDING);
+        const auto stable = inB(G::DC_SOLO_INV2);
+        for (auto& disk : disks) {
+            UNIT_ASSERT(disk.Accept(solo, 16) && disk.Sync({16, B, 0}));
+            UNIT_ASSERT(disk.Vote(16, true));
+        }
+        UNIT_ASSERT(HasPromotionVotes(raising, Group(raising, 17), B));
+        for (auto& disk : disks) {
+            UNIT_ASSERT(disk.Accept(raising, 17) && disk.Sync({17, B, 0}));
+            UNIT_ASSERT(!disk.Vote(17, true, true, false));
+            UNIT_ASSERT(disk.Vote(17, true));
+        }
+        UNIT_ASSERT(IsAllowedMirror3dcGroupTransition(raising, stable));
+        UNIT_ASSERT(HasPromotionVotes(stable, Group(stable, 18), B));
+        const TMask remaining = B ^ carrier;
+        for (ui32 i = 0; i < 3; ++i) {
+            const TMask self = 1u << (i + 3);
+            if (self & remaining) {
+                // Both miss G18 and return after a settings-only bump.
+                auto& disk = disks.at(i);
+                disk.ReturnAfterGap(stable, 19, self);
+                const TProgress repeat{19, remaining, remaining};
+                UNIT_ASSERT(!repeat.SeesKeep(writers, writers | carrier));
+                UNIT_ASSERT(repeat.SeesKeep(writers, inherited));
+                UNIT_ASSERT(disk.Sync(repeat) && disk.Vote(19, true));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(ReturningRealmCannotBootstrapKeepFromEmptySnapshots) {
+        const auto joined = Configuration(G::DC_FAILURE_INV1);
+        auto soloB = Configuration(G::DC_SOLO_INV1);
+        std::swap(soloB.Realms[0], soloB.Realms[1]);
+        const auto next = Group(soloB, 16);
+        for (const auto& [pending, active] : {std::pair{G::DC_SOLO_RECOVERY_INV1_PENDING, G::DC_SOLO_RECOVERY_INV1},
+                std::pair{G::DC_SOLO_RECOVERY_INV2_PENDING, G::DC_SOLO_RECOVERY_INV2}}) {
+            // Keep after the pending generation's sync is ACKed only on A.
+            // Active recovery must inherit it before a fresh vote for rejoin.
+            const bool inv1 = pending == G::DC_SOLO_RECOVERY_INV1_PENDING;
+            const TMask writers = inv1 ? A : 0b011;
+            const auto prior = Group(Configuration(pending), 10);
+            UNIT_ASSERT_VALUES_EQUAL(IsMetadataAck(prior, 0b011), !inv1);
+            UNIT_ASSERT(IsMetadataAck(prior, writers));
+            const auto recovery = Configuration(active);
+            UNIT_ASSERT(!IsMetadataAck(Group(recovery, 11), writers));
+            const TProgress inherit{11, A, 0};
+            UNIT_ASSERT(inherit.SeesKeep(writers, writers));
+            const auto current = Group(joined, 12);
+            UNIT_ASSERT(!HasPromotionVotes(joined, current, A));
+            for (TMask carrier = 1u << 3; carrier & B; carrier <<= 1) {
+                TGenerationModel voter(Seed(pending));
+                UNIT_ASSERT(voter.Accept(recovery, 11) && voter.Sync(inherit));
+                UNIT_ASSERT(voter.Vote(11, true));
+                UNIT_ASSERT(HasPromotionVotes(joined, current, A | carrier));
+                // After successful repair and the vote, A is lost before
+                // any B disk has synced G12. G13..15 are settings changes.
+                // All B snapshots are taken BEFORE any of these disks syncs.
+                const TMask hull = writers | carrier;
+                TMask votes = 0;
+                TMask inherited = 0;
+                std::vector<TGenerationModel> disks;
+                for (TMask self = 1u << 3; self & B; self <<= 1) {
+                    TGenerationModel disk(Seed(pending));
+                    UNIT_ASSERT(disk.Accept(recovery, 11)); // All returning disks observed G11.
+                    if (self == carrier) {
+                        disk = voter;
+                    }
+                    disk.ReturnAfterGap(joined, 14, self);
+                    UNIT_ASSERT(disk.Accept(joined, 15));
+                    UNIT_ASSERT(!disk.Sync({14, B, B}));
+                    for (TMask subset = 0; subset <= A; ++subset) {
+                        auto attempt = disk;
+                        const TMask snapshots = (subset << 3) | self;
+                        const TProgress full{15, B, snapshots};
+                        const bool success = attempt.Sync(full);
+                        UNIT_ASSERT_VALUES_EQUAL(success, snapshots == B);
+                        UNIT_ASSERT(!success || full.SeesKeep(writers, hull));
+                        UNIT_ASSERT_VALUES_EQUAL(attempt.CanApplySoftBarrier(), success);
+                    }
+                    UNIT_ASSERT(!disk.Sync({15, B, B, carrier}));
+                    UNIT_ASSERT(!disk.Vote(15, true));
+                    const TProgress full{15, B, B};
+                    if (full.SeesKeep(writers, hull)) {
+                        inherited |= self;
+                    }
+                    UNIT_ASSERT(disk.Sync(full) && disk.Vote(15, true));
+                    disks.push_back(disk);
+                    votes |= self;
+                }
+                UNIT_ASSERT_VALUES_EQUAL(inherited, B);
+                UNIT_ASSERT(HasPromotionVotes(soloB, next, votes));
+
+                // Mixed history: the original carrier got every configuration
+                // but never finished G12. The gap-only rule cannot help it.
+                auto adjacent = voter;
+                for (ui32 i = 12; i <= 15; ++i) {
+                    UNIT_ASSERT(adjacent.Accept(joined, i));
+                }
+                UNIT_ASSERT(!adjacent.Sync({15, B, B}));
+                UNIT_ASSERT(!adjacent.Vote(15, true));
+                UNIT_ASSERT(!HasPromotionVotes(soloB, next, votes ^ carrier));
+
+                CheckRepeatedLoss(std::move(disks), carrier, writers, inherited);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(WipeAndReassignmentMustExcludeThePreviousHull) {
+        const auto target = Configuration(G::DC_FAILURE_INV1);
+        constexpr TMask a1 = 1;
+        // A1 was the sole voter in A. Counting its empty replacement would
+        // make A look complete even though no snapshot can supply the Keep.
+        UNIT_ASSERT(HasPromotionVotes(target, Group(target, 12), a1 | B));
+        const TProgress stale{13, A, A};
+        UNIT_ASSERT(!stale.SeesKeep(B | C, B | C));
+        UNIT_ASSERT(CanRecoverIntact(target, Group(target, 13), A));
+        for (const auto& [guid, placement, wipe] : {std::tuple{123u, 1u, true},
+                std::tuple{456u, 1u, false}, std::tuple{123u, 2u, false}}) {
+            // The former A1 voted in G11, missed G12 and was replaced
+            // before a settings-only G13. A restart cannot undo the loss.
+            TGenerationModel lost(Seed(G::DC_FAILURE));
+            UNIT_ASSERT(lost.Accept(Configuration(G::DC_FAILURE), 11));
+            UNIT_ASSERT(lost.Sync({11, A | B, 0}) && lost.Vote(11, true));
+            lost.ReturnAfterGap(target, 13, a1, guid, placement, wipe);
+            TGenerationModel restart(lost.Save());
+            UNIT_ASSERT(!restart.Sync(stale));
+            // Even a regular quorum must exclude the former local Hull.
+            UNIT_ASSERT(!restart.Sync({13, A | (B & (B >> 1)), A | B}));
+            UNIT_ASSERT(!restart.CanApplySoftBarrier() && !restart.Vote(13, true));
+            const TProgress recovered{13, (A ^ a1) | B, (A ^ a1) | B};
+            UNIT_ASSERT(recovered.SeesKeep(B | C, B | C));
+            UNIT_ASSERT(restart.Sync(recovered));
+        }
     }
 
     Y_UNIT_TEST(ActiveRecoveryCanSyncWithoutExpandingTheWriteQuorum) {

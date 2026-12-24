@@ -261,6 +261,7 @@ TVector<TSecretSetting> GetSecretSettings(const TString& query) {
     static const TVector<TString> SECRET_SETTING_NAMES = [] {
         static const TVector<TString> settings = {
             "TOKEN_SECRET",
+            "INITIAL_TOKEN_SECRET",
             "PASSWORD_SECRET",
             "SERVICE_ACCOUNT_SECRET",
             "AWS_ACCESS_KEY_ID_SECRET",

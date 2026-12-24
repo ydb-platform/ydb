@@ -18,11 +18,13 @@
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
 #include <ydb/core/backup/common/encryption.h>
+#include <ydb/core/backup/common/export_layout.h>
 #include <ydb/core/backup/common/feature_flags.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
 #include <ydb/core/backup/common/metadata.h>
 #include <ydb/core/base/path.h>
 
+#include <util/folder/pathsplit.h>
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
@@ -30,6 +32,7 @@
 #include <util/generic/ptr.h>
 #include <util/generic/xrange.h>
 #include <util/string/builder.h>
+#include <util/string/printf.h>
 
 #include <utility>
 
@@ -51,6 +54,7 @@ bool IsPathTypeTransferrable(const NKikimr::NSchemeShard::TExportInfo::TItem& it
 
 bool IsPathTypeSchemeObject(const NKikimr::NSchemeShard::TExportInfo::TItem& item) {
     switch (item.SourcePathType) {
+    case NKikimrSchemeOp::EPathTypeDir:
     case NKikimrSchemeOp::EPathTypeView:
     case NKikimrSchemeOp::EPathTypePersQueueGroup:
     case NKikimrSchemeOp::EPathTypeKesus:
@@ -83,17 +87,28 @@ namespace NSchemeShard {
 
 using namespace NTabletFlatExecutor;
 using namespace NBackup::NFieldsWrappers;
+
 namespace {
 
-TString GetExportObjectPath(TString sourcePath, const TString& sourceRoot) {
-    if (sourcePath.StartsWith(sourceRoot + '/')) {
-        sourcePath = sourcePath.substr(sourceRoot.size() + 1);
+TString RelativeExportPath(const TString& sourcePath, const TString& root) {
+    const TString path = CanonizePath(sourcePath);
+    if (path == root) {
+        return {};
     }
-    return NBackup::NormalizeItemPath(sourcePath);
+    TStringBuf relative(path);
+    if (relative.SkipPrefix(root) && relative.SkipPrefix("/")) {
+        return TString(relative);
+    }
+    return NBackup::NormalizeItemPath(path);
 }
 
 template <typename TSettings>
-bool ValidateExportSourcePaths(const TSettings& settings, const TString& databaseRoot, TString& issues) {
+TString DefaultItemPrefix(const TSettings& settings, ui32 index, const TString& relativePath) {
+    return settings.has_encryption_settings() ? Sprintf("%03u", index + 1) : relativePath;
+}
+
+template <typename TSettings>
+bool ValidateExportSourcePaths(const TSettings& settings, const TString& databaseRoot, TString& issues, const TExportInfo& exportInfo) {
     if (GetCommonDestination(settings).empty()) {
         return true;
     }
@@ -101,15 +116,19 @@ bool ValidateExportSourcePaths(const TSettings& settings, const TString& databas
         ? databaseRoot
         : CanonizePath(settings.source_path());
     THashMap<TString, TString> sourcesByObjectPath;
-    for (const auto& item : settings.items()) {
+    for (ui32 i : xrange(settings.items().size())) {
+        const auto& item = settings.items(i);
         const TString sourcePath = CanonizePath(item.source_path());
         if (sourcePath == sourceRoot) {
+            if (i < exportInfo.Items.size() && exportInfo.Items[i].SourcePathType == NKikimrSchemeOp::EPathTypeDir) {
+                continue;
+            }
             issues = TStringBuilder() << "Cannot export object " << sourceRoot.Quote()
                 << " because its path equals the export source_path. "
                 << "Set source_path to the object's parent directory and select the object in items.";
             return false;
         }
-        const TString objectPath = GetExportObjectPath(sourcePath, sourceRoot);
+        const TString objectPath = RelativeExportPath(sourcePath, sourceRoot);
         const auto [it, inserted] = sourcesByObjectPath.emplace(objectPath, sourcePath);
         if (!inserted) {
             issues = TStringBuilder() << "Cannot export objects " << it->second.Quote()
@@ -275,12 +294,6 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
                     }
                 }
             }
-            if constexpr (!std::is_same_v<TSettings, Ydb::Export::ExportToYtSettings>) {
-                TString issues;
-                if (!ValidateExportSourcePaths(settings, CanonizePath(Self->RootPathElements), issues)) {
-                    return Reply(std::move(response), Ydb::StatusIds::BAD_REQUEST, issues);
-                }
-            }
             exportInfo = new TExportInfo(id, uid, kind, settings, domainPath.Base()->PathId, request.GetPeerName());
             if constexpr (HasIncludeIndexData<TSettings>) {
                 exportInfo->IncludeIndexData = settings.include_index_data();
@@ -292,7 +305,8 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
                 exportInfo->EnablePermissions = AppData()->FeatureFlags.GetEnablePermissionsExport();
             }
             TString explain;
-            if (!FillItems(*exportInfo, settings, explain)) {
+            const bool allowDirectories = enableFeatureFlags && AppData()->FeatureFlags.GetEnableDirectoryExport();
+            if (!FillItems(*exportInfo, settings, allowDirectories, explain)) {
                 return Reply(
                     std::move(response),
                     Ydb::StatusIds::BAD_REQUEST,
@@ -302,6 +316,26 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
             if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToS3Settings>
                     || std::is_same_v<TSettings, Ydb::Export::ExportToFsSettings>)
             {
+                const TString databaseRoot = CanonizePath(Self->RootPathElements);
+                if (!ValidateExportSourcePaths(settings, databaseRoot, explain, *exportInfo)) {
+                    return Reply(std::move(response), Ydb::StatusIds::BAD_REQUEST, explain);
+                }
+                const NBackup::TExportLayout layout{
+                    .WriteSchemaMapping = NBackup::IsExportFilteringEnabled(*AppData()) && !GetCommonDestination(settings).empty(),
+                    .Encrypted = settings.has_encryption_settings(),
+                    .Permissions = exportInfo->EnablePermissions,
+                    .Checksums = exportInfo->EnableChecksums,
+                    .IsS3 = std::is_same_v<TSettings, Ydb::Export::ExportToS3Settings>,
+                };
+                exportInfo->ExportMetadata.SetWriteSchemaMapping(layout.WriteSchemaMapping);
+                if (layout.Encrypted && !layout.WriteSchemaMapping) {
+                    return Reply(std::move(response), Ydb::StatusIds::BAD_REQUEST, "Encrypted export requires a schema mapping");
+                }
+                // Preserve legacy destination handling until the feature is enabled.
+                // With it enabled, validate the same layout for every set of object types.
+                if (allowDirectories && !BuildExportPlan(*exportInfo, settings, databaseRoot, layout, explain)) {
+                    return Reply(std::move(response), Ydb::StatusIds::BAD_REQUEST, explain);
+                }
                 for (const auto& item : exportInfo->Items) {
                     const auto table = Self->Tables.find(item.SourcePathId);
                     if (table != Self->Tables.end()
@@ -408,16 +442,53 @@ private:
         return true;
     }
 
-    TString GetCommonSourcePath(const Ydb::Export::ExportToS3Settings& settings) {
-        return settings.source_path();
-    }
-
-    TString GetCommonSourcePath(const Ydb::Export::ExportToYtSettings&) {
-        return {};
+    template <typename TSettings>
+    bool BuildExportPlan(TExportInfo& exportInfo, TSettings& settings, const TString& databaseRoot,
+            const NBackup::TExportLayout& layout, TString& explain) {
+        const bool rawS3Prefixes = layout.IsS3 && GetCommonDestination(settings).empty();
+        const TString root = settings.source_path().empty() ? databaseRoot : CanonizePath(settings.source_path());
+        TVector<NBackup::TExportObjectPrefix> prefixes;
+        prefixes.reserve(settings.items_size());
+        // Materialized index items use their table's prefix, not a settings item of their own.
+        for (ui32 i : xrange(settings.items().size())) {
+            const auto& item = settings.items(i);
+            const auto& destination = GetItemDestination(item);
+            const bool directory = exportInfo.Items[i].SourcePathType == NKikimrSchemeOp::EPathTypeDir;
+            if (rawS3Prefixes) {
+                // Without a common prefix, item destinations already refer to the
+                // bucket. Validate their effective keys but preserve the SDK paths.
+                prefixes.push_back({item.source_path(), destination, directory});
+                continue;
+            }
+            TString prefix = destination.empty()
+                ? DefaultItemPrefix(settings, i, RelativeExportPath(item.source_path(), root))
+                : NBackup::NormalizeItemPrefix(destination);
+            if (directory && destination.empty() && prefix.empty() && layout.WriteSchemaMapping) {
+                // The selected root has an empty logical path. Its own metadata
+                // lives in the reserved mapping tree, separate from backup metadata.
+                MutableItemDestination(*settings.mutable_items(i)) = "SchemaMapping/root";
+                continue;
+            }
+            if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToFsSettings>) {
+                if (prefix) {
+                    prefix = NBackup::NormalizeItemPrefix(TPathSplit(prefix).Reconstruct());
+                }
+                if (prefix == ".") {
+                    prefix.clear();
+                }
+            }
+            MutableItemDestination(*settings.mutable_items(i)) = prefix;
+            prefixes.push_back({item.source_path(), std::move(prefix), directory});
+        }
+        if (!NBackup::ValidateExportPrefixes(prefixes, layout, explain)) {
+            return false;
+        }
+        exportInfo.Settings = settings.SerializeAsString();
+        return true;
     }
 
     template <typename TSettings>
-    bool FillItems(TExportInfo& exportInfo, const TSettings& settings, TString& explain) {
+    bool FillItems(TExportInfo& exportInfo, const TSettings& settings, bool allowDirectories, TString& explain) {
         TVector<TExportInfo::TItem> indexItems;
 
         exportInfo.Items.reserve(settings.items().size());
@@ -430,7 +501,7 @@ private:
                     .IsResolved()
                     .NotDeleted()
                     .NotUnderDeleting()
-                    .IsSupportedInExports()
+                    .IsSupportedInExports(allowDirectories)
                     .NotAsyncReplicaTable()
                     .FailOnRestrictedCreateInTempZone();
 
@@ -449,6 +520,10 @@ private:
             }
 
             if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToYtSettings>) {
+                if (path.Base()->IsDirectory()) {
+                    explain = "Directory export to YT is not supported";
+                    return false;
+                }
                 if (path.Base()->IsSecret()) {
                     explain = "Schema secret export to YT is not supported";
                     return false;
@@ -751,7 +826,7 @@ private:
         }
 
         // Also validate operations persisted before this check was introduced.
-        if (!ValidateExportSourcePaths(exportSettings, CanonizePath(Self->RootPathElements), issues)) {
+        if (!ValidateExportSourcePaths(exportSettings, CanonizePath(Self->RootPathElements), issues, exportInfo)) {
             return false;
         }
 
@@ -763,6 +838,7 @@ private:
         }
 
         NKikimrSchemeOp::TExportMetadata metadata;
+        metadata.SetWriteSchemaMapping(true);
         TMaybe<NBackup::TEncryptionIV> iv;
         if (exportSettings.has_encryption_settings()) {
             iv = NBackup::TEncryptionIV::Generate();
@@ -780,7 +856,7 @@ private:
             auto& exportItem = *exportSettings.mutable_items(itemIndex - 1);
             NKikimrSchemeOp::TExportMetadata::TSchemaMappingItem& schemaMappingItem = *metadata.AddSchemaMapping();
 
-            const TString exportPath = GetExportObjectPath(CanonizePath(exportItem.source_path()), sourcePathRoot);
+            const TString exportPath = RelativeExportPath(exportItem.source_path(), sourcePathRoot);
             schemaMappingItem.SetSourcePath(exportPath);
 
             TString destinationPrefix;
@@ -788,14 +864,7 @@ private:
                 TString& itemPrefix = MutableItemDestination(exportItem);
                 destinationPrefix = itemPrefix = NBackup::NormalizeItemPrefix(itemPrefix);
             } else {
-                std::stringstream itemPrefix;
-                if (exportSettings.has_encryption_settings()) {
-                    // Anonymize object name in export
-                    itemPrefix << std::setfill('0') << std::setw(3) << std::right << itemIndex;
-                } else {
-                    itemPrefix << exportPath;
-                }
-                destinationPrefix = itemPrefix.str();
+                destinationPrefix = DefaultItemPrefix(exportSettings, itemIndex - 1, exportPath);
             }
             schemaMappingItem.SetDestinationPrefix(destinationPrefix);
             if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToFsSettings>) {
@@ -1929,11 +1998,13 @@ private:
         case EState::CreateExportDir: {
             exportInfo->WaitTxId = InvalidTxId;
 
-            const bool supportExportFiltering = NBackup::IsExportFilteringEnabled(*AppData());
+            const bool writeSchemaMapping = exportInfo->ExportMetadata.HasWriteSchemaMapping()
+                ? exportInfo->ExportMetadata.GetWriteSchemaMapping()
+                : NBackup::IsExportFilteringEnabled(*AppData()); // Operations accepted by an older SchemeShard.
             // Leave the same 1 MiB margin as IsCommitRedoSizeOverLimit for the remaining writes.
             const ui64 limit = (ui64(Self->MaxCommitRedoMB) - 1) << 20;
             const ui64 metadataBudget = limit - Min<ui64>(limit, txc.DB.GetCommitRedoBytes());
-            if (TString issues; supportExportFiltering && !FillExportMetadata(*exportInfo, metadataBudget, issues)) {
+            if (TString issues; writeSchemaMapping && !FillExportMetadata(*exportInfo, metadataBudget, issues)) {
                 exportInfo->State = EState::Cancelled;
                 exportInfo->EndTime = TAppData::TimeProvider->Now();
                 exportInfo->Issue = issues;
@@ -1941,7 +2012,7 @@ private:
                 break;
             }
 
-            if (supportExportFiltering && UploadExportMetadata(*exportInfo, ctx)) {
+            if (writeSchemaMapping && UploadExportMetadata(*exportInfo, ctx)) {
                 exportInfo->State = EState::UploadExportMetadata;
 
                 // Persist modified metadata and new settings

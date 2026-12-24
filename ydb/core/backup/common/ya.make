@@ -3,6 +3,7 @@ LIBRARY()
 SRCS(
     checksum.cpp
     encryption.cpp
+    export_layout.cpp
     feature_flags.cpp
     fields_wrappers.cpp
     index_metadata.cpp

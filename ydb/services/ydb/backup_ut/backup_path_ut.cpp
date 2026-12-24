@@ -612,6 +612,64 @@ void OnlyOneEmptyDirectoryImpl(TBackupTestFixture& f, bool /*isOlap*/) {
 }
 
 template <typename TExportSettings, typename TBackupTestFixture>
+void ExportEmptyDirectoriesImpl(TBackupTestFixture& f) {
+    using namespace NKikimr;
+    TBackupTraits<TExportSettings> traits;
+    auto& flags = f.Server().GetRuntime()->GetAppData().FeatureFlags;
+    flags.SetEnableFsBackups(true);
+    flags.SetEnableDirectoryExport(true);
+    const TString parent = "/Root/RecursiveFolderProcessing/dir1/dir2";
+    Tests::TClient client(*f.Server().ServerSettings);
+    UNIT_ASSERT_VALUES_EQUAL(client.AlterUserAttributes(parent, "dir3", {{"team", "billing"}}), NMsgBusProxy::MSTATUS_OK);
+    auto status = f.YdbSchemeClient().MakeDirectory(parent + "/dir3/archive").GetValueSync();
+    UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+
+    auto settings = traits.MakeExportSettings(f, parent + "/dir3");
+    f.WaitOpSuccess(traits.Export(f, settings));
+    const auto read = [&](const TString& name) -> TString {
+        const TString path = traits.FilePrefix() + name;
+        if constexpr (std::is_same_v<TExportSettings, NExport::TExportToS3Settings>) {
+            const auto& data = f.GetS3Data();
+            UNIT_ASSERT_C(data.contains(path), path);
+            return data.at(path);
+        } else {
+            return TFileInput(TFsPath(f.GetTempDir().Path()) / path).ReadAll();
+        }
+    };
+    NKikimr::NBackup::TSchemaMapping mapping;
+    TString error;
+    UNIT_ASSERT_C(mapping.Deserialize(read("SchemaMapping/mapping.json"), error), error);
+    UNIT_ASSERT_VALUES_EQUAL(mapping.Items.size(), 2);
+    THashSet<TString> names;
+    for (const auto& entry : mapping.Items) {
+        names.insert(entry.ObjectPath);
+        const TString prefix = NKikimr::NBackup::NormalizeItemPrefix(entry.ExportPrefix) + "/";
+        const auto metadata = NKikimr::NBackup::TMetadata::Deserialize(read(prefix + "metadata.json"));
+        UNIT_ASSERT(metadata.IsDirectory());
+        if (entry.ObjectPath.empty()) {
+            UNIT_ASSERT_VALUES_EQUAL(prefix, "SchemaMapping/root/");
+            UNIT_ASSERT_VALUES_EQUAL(metadata.GetDirectory().UserAttributes.at("team"), "billing");
+        } else {
+            UNIT_ASSERT(metadata.GetDirectory().UserAttributes.empty());
+        }
+        read(prefix + "permissions.pb");
+        read(prefix + "metadata.json.sha256");
+    }
+    UNIT_ASSERT(names.contains(""));
+    UNIT_ASSERT(names.contains("archive"));
+
+    status = f.YdbSchemeClient().MakeDirectory(parent + "/dir3/metadata.json").GetValueSync();
+    UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+    auto inherited = traits.MakeExportSettingsCustomDest(f, parent, "inherited");
+    inherited.AppendItem(typename TExportSettings::TItem{.Src = "dir3", .Dst = "archive"});
+    f.WaitOpStatus(traits.Export(f, inherited), EStatus::BAD_REQUEST);
+    auto explicitCollision = traits.MakeExportSettingsCustomDest(f, parent, "conflict");
+    explicitCollision.AppendItem(typename TExportSettings::TItem{.Src = "dir3", .Dst = "archive"});
+    explicitCollision.AppendItem(typename TExportSettings::TItem{.Src = "dir3/metadata.json", .Dst = "archive/metadata.json"});
+    f.WaitOpStatus(traits.Export(f, explicitCollision), EStatus::BAD_REQUEST);
+}
+
+template <typename TExportSettings, typename TBackupTestFixture>
 void ExportWholeDatabaseImpl(TBackupTestFixture& f, bool isOlap) {
     TBackupTraits<TExportSettings> traits;
     const TString prefix = traits.FilePrefix();
@@ -2457,6 +2515,33 @@ Y_UNIT_TEST_SUITE_F(BackupPathTestFs, TBackupPathTestFixtureFs) {
         ExportKesusIcbImpl<NExport::TExportToFsSettings>(*this, ThroughDirectory);
     }
 
+    Y_UNIT_TEST(RejectDirectoryAtBackupRoot) {
+        auto& flags = Server().GetRuntime()->GetAppData().FeatureFlags;
+        flags.SetEnableFsBackups(true);
+        flags.SetEnableDirectoryExport(true);
+        for (const auto* destination : {"./", ".//", "dir/.."}) {
+            auto settings = MakeExportSettings("");
+            settings.AppendItem({"/Root/RecursiveFolderProcessing/dir1/dir2/dir3", destination});
+            WaitOpStatus(YdbExportClient().ExportToFs(settings).GetValueSync(), EStatus::BAD_REQUEST);
+        }
+        UNIT_ASSERT(!(TFsPath(GetTempDir().Path()) / "metadata.json").Exists());
+    }
+
+    Y_UNIT_TEST(DoNotRelocateWithoutSchemaMapping) {
+        auto& flags = Server().GetRuntime()->GetAppData().FeatureFlags;
+        flags.SetEnableFsBackups(true);
+        flags.SetEnableDirectoryExport(true);
+        flags.SetEnableExportFiltering(false);
+        flags.SetEnableEncryptedExport(false);
+        const TString root = "/Root/RecursiveFolderProcessing/dir1/dir2/dir3";
+        auto status = YdbSchemeClient().MakeDirectory(root + "/metadata.json").GetValueSync();
+        UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+        auto settings = MakeExportSettings("");
+        settings.AppendItem({root, "archive"});
+        WaitOpStatus(YdbExportClient().ExportToFs(settings).GetValueSync(), EStatus::BAD_REQUEST);
+        UNIT_ASSERT(!(TFsPath(GetTempDir().Path()) / "archive").Exists());
+    }
+
     Y_UNIT_TEST(ImportFilterByYdbObjectPath) {
         ImportFilterByYdbObjectPathImpl<NExport::TExportToFsSettings, TFsBackupTestFixture>(*this, false);
     }
@@ -2474,6 +2559,9 @@ Y_UNIT_TEST_SUITE_F(BackupPathTestFs, TBackupPathTestFixtureFs) {
     }
     Y_UNIT_TEST(OnlyOneEmptyDirectory) {
         OnlyOneEmptyDirectoryImpl<NExport::TExportToFsSettings, TFsBackupTestFixture>(*this, false);
+    }
+    Y_UNIT_TEST(ExportEmptyDirectories) {
+        ExportEmptyDirectoriesImpl<NExport::TExportToFsSettings>(*this);
     }
     Y_UNIT_TEST(ExportWholeDatabase) {
         ExportWholeDatabaseImpl<NExport::TExportToFsSettings, TFsBackupTestFixture>(*this, false);
@@ -2741,6 +2829,83 @@ Y_UNIT_TEST_SUITE_F(BackupPathTest, TBackupPathTestFixture) {
 
     Y_UNIT_TEST_TWIN(OnlyOneEmptyDirectory, IsOlap) {
         OnlyOneEmptyDirectoryImpl<NExport::TExportToS3Settings, TS3BackupTestFixture>(*this, IsOlap);
+    }
+    Y_UNIT_TEST(ExportEmptyDirectories) {
+        ExportEmptyDirectoriesImpl<NExport::TExportToS3Settings>(*this);
+    }
+    Y_UNIT_TEST(DirectoryExportKeepsTablesUnderNestedExportPrefix) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableDirectoryExport(true);
+        const auto created = YdbQueryClient().ExecuteQuery(
+            "CREATE TABLE `/Root/app/export-reports/annual/orders` (key Uint32, PRIMARY KEY (key))",
+            NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        auto settings = MakeExportSettings("/Root/app", "Prefix");
+        WaitOpSuccess(YdbExportClient().ExportToS3(settings).GetValueSync());
+        UNIT_ASSERT(!GetS3Data().contains("/test_bucket/Prefix/export-reports/annual/metadata.json"));
+        UNIT_ASSERT(GetS3Data().contains("/test_bucket/Prefix/export-reports/annual/orders/scheme.pb"));
+    }
+
+    Y_UNIT_TEST(ConflictingTableDestinationsWithoutDirectories) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableDirectoryExport(true);
+        auto settings = MakeExportSettings("/Root/RecursiveFolderProcessing", "Prefix");
+        settings.AppendItem({.Src = "Table0", .Dst = "archive/orders"});
+        settings.AppendItem({.Src = "dir1/Table1", .Dst = "archive//orders"});
+        WaitOpStatus(YdbExportClient().ExportToS3(settings).GetValueSync(), EStatus::BAD_REQUEST);
+        ValidateS3FileList({});
+    }
+
+    Y_UNIT_TEST(DirectoryExportPreservesStandaloneTableAtBucketRoot) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableDirectoryExport(true);
+        auto settings = MakeExportSettings("", "");
+        settings.AppendItem({.Src = "/Root/RecursiveFolderProcessing/Table0", .Dst = "/"});
+        WaitOpSuccess(YdbExportClient().ExportToS3(settings).GetValueSync());
+        UNIT_ASSERT(GetS3Data().contains("/test_bucket/scheme.pb"));
+        UNIT_ASSERT(GetS3Data().contains("/test_bucket/metadata.json"));
+        UNIT_ASSERT(!GetS3Data().contains("/test_bucket/SchemaMapping/mapping.json"));
+    }
+
+    Y_UNIT_TEST(DirectoryExportRecursesAtBucketRoot) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableDirectoryExport(true);
+        auto settings = MakeExportSettings("", "");
+        settings.AppendItem({.Src = "/Root/RecursiveFolderProcessing/dir1", .Dst = "/"});
+        WaitOpSuccess(YdbExportClient().ExportToS3(settings).GetValueSync());
+        const auto& data = GetS3Data();
+        UNIT_ASSERT(NKikimr::NBackup::TMetadata::Deserialize(data.at("/test_bucket/metadata.json")).IsDirectory());
+        UNIT_ASSERT(data.contains("/test_bucket/Table1/scheme.pb"));
+        UNIT_ASSERT(data.contains("/test_bucket/dir2/Table2/scheme.pb"));
+        UNIT_ASSERT(!data.contains("/test_bucket/SchemaMapping/mapping.json"));
+    }
+
+    Y_UNIT_TEST(DirectoryExportUsesEffectiveS3Keys) {
+        using namespace NKikimr;
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableDirectoryExport(true);
+        const TString root = "/Root/RecursiveFolderProcessing/dir1/dir2";
+        const auto mkdir = YdbSchemeClient().MakeDirectory(root + "/archive").GetValueSync();
+        UNIT_ASSERT_C(mkdir.IsSuccess(), mkdir.GetIssues().ToString());
+        Tests::TClient client(*Server().ServerSettings);
+        UNIT_ASSERT_VALUES_EQUAL(client.AlterUserAttributes(root, "dir3", {{"team", "billing"}}), NMsgBusProxy::MSTATUS_OK);
+        UNIT_ASSERT_VALUES_EQUAL(client.AlterUserAttributes(root, "archive", {{"team", "audit"}}), NMsgBusProxy::MSTATUS_OK);
+
+        auto settings = MakeExportSettings(root, "Prefix");
+        settings.AppendItem({.Src = "dir3", .Dst = "archive/a"});
+        auto collision = settings;
+        collision.AppendItem({.Src = "archive", .Dst = "archive//a"});
+        const auto failed = WaitOpStatus(YdbExportClient().ExportToS3(collision).GetValueSync(), EStatus::BAD_REQUEST);
+        const auto issues = failed->Status().GetIssues().ToString();
+        UNIT_ASSERT_STRING_CONTAINS(issues, root + "/dir3");
+        UNIT_ASSERT_STRING_CONTAINS(issues, root + "/archive");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "archive/a/");
+        ValidateS3FileList({});
+
+        settings.AppendItem({.Src = "archive", .Dst = "archive/b"});
+        WaitOpSuccess(YdbExportClient().ExportToS3(settings).GetValueSync());
+        const auto& data = GetS3Data();
+        for (const auto& [key, team] : {std::pair{"a", "billing"}, {"b", "audit"}}) {
+            const auto metadata = NKikimr::NBackup::TMetadata::Deserialize(data.at(TStringBuilder()
+                << "/test_bucket/Prefix/archive/" << key << "/metadata.json"));
+            UNIT_ASSERT(metadata.IsDirectory());
+            UNIT_ASSERT_VALUES_EQUAL(metadata.GetDirectory().UserAttributes.at("team"), team);
+        }
     }
 
     Y_UNIT_TEST_TWIN(ExportRecursiveWithoutDestinationPrefix, IsOlap) {

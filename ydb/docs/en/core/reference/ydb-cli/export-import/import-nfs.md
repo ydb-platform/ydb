@@ -12,7 +12,7 @@ The `import nfs` command starts a server-side import process from the network fi
 
 {% include [limitation](_includes/limitation-restore-column-tables.md) %}
 
-Unlike the [`tools restore` command](./tools-restore.md), the `import nfs` command always creates objects entirely, so for it to succeed, none of the imported objects (neither directories nor tables) must exist.
+The `import nfs` command creates each table from scratch, so the destination path for each table must be available. When directory import is enabled on the server (`EnableDirectoryImport`), the command creates missing directories, including empty ones. If the destination directory already exists, the command reuses it and preserves its current owner, permissions, and user attributes.
 
 If you need to load additional data into existing tables, use the [`tools restore` command](./tools-restore.md) directly on the mounted NFS directory.
 
@@ -34,8 +34,8 @@ The import from NFS command requires specifying a mounted directory (or subdirec
 
 {% include [import-alternative-syntax.md](_includes/import-alternative-syntax.md) %}
 
-- `source`, `src`, or `s` — path in NFS (relative to `fs-path`) with the imported directory or table.
-- `destination`, `dst`, or `d` — the path in the database for placing the imported directory or table. The final path element must not exist. All directories on the path will be created if they do not exist.
+- Use `source`, `src`, or `s` to specify the object path relative to `--fs-path`. The `--item` option selects one object by its physical path in the backup. To restore a directory and its contents, use `--include` with the path in the source database.
+- Use `destination`, `dst`, or `d` to specify the destination path in the database. The command creates missing parent directories.
 
 {% include [import-alternative-syntax-warning.md](_includes/import-alternative-syntax-warning.md) %}
 

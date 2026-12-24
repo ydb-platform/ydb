@@ -6,6 +6,7 @@
 #include <ydb/core/blobstorage/syncer/syncer.h>
 #include <ydb/core/blobstorage/nodewarden/distconf.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
+#include <ydb/core/protos/tablet_counters.pb.h>
 #include <ydb/library/testlib/helpers.h>
 
 #include <util/system/type_name.h>
@@ -1316,6 +1317,65 @@ Y_UNIT_TEST_SUITE(BridgeSyncerLimit) {
             targets.insert(test.Tracker.Started[i].second);
         }
         UNIT_ASSERT_VALUES_EQUAL(targets.size(), numGroups);
+    }
+
+    // A group finishing a stage other than the last one can't make the pile synced, so BSC doesn't scan the groups then.
+    // The scans made as groups get synced find nothing to reset, so they write nothing.
+    Y_UNIT_TEST(PileIsCheckedWhenGroupsGetSynced) {
+        TLimitedSyncersEnv test(1);
+        auto& env = test.Env;
+        auto& tracker = test.Tracker;
+
+        struct TPileChecks {
+            ui64 ReadOnly = 0;
+            ui64 ReadWrite = 0;
+        };
+        auto getPileChecks = [&] {
+            const TActorId edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
+            env.Runtime->SendToPipe(env.TabletId, edge, new TEvTablet::TEvGetCounters, 0,
+                TTestActorSystem::GetPipeConfigWithRetries());
+            const auto ev = env.WaitForEdgeActorEvent<TEvTablet::TEvGetCountersResponse>(edge);
+            TPileChecks res;
+            ui32 numFound = 0;
+            for (const auto& counter : ev->Get()->Record.GetTabletCounters().GetAppCounters().GetCumulativeCounters()) {
+                if (counter.GetName() == "BSController/TTxCheckUnsynced/RoCompleted") {
+                    res.ReadOnly = counter.GetValue();
+                    ++numFound;
+                } else if (counter.GetName() == "BSController/TTxCheckUnsynced/RwCompleted") {
+                    res.ReadWrite = counter.GetValue();
+                    ++numFound;
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(numFound, 2);
+            return res;
+        };
+        auto waitForHeld = [&] {
+            NBridgeTest::WaitUntil(env, [&] { return !tracker.Held.empty(); }, "syncer finished", TDuration::Seconds(1));
+        };
+
+        const TPileChecks start = getPileChecks();
+        UNIT_ASSERT_GT(start.ReadWrite, 0); // the parts of the pile getting back have been reset
+
+        // groups take turns, so all of them get to the last stage before any one finishes it
+        for (ui32 i = 0; i < 3 * TLimitedSyncersEnv::NumGroups; ++i) {
+            waitForHeld();
+            tracker.ReleaseOne(env);
+        }
+        waitForHeld();
+        for (ui32 groupId : env.GetGroups()) {
+            UNIT_ASSERT_EQUAL(NBridgeTest::GetGroupInfo(env, groupId).GetBridgeGroupState().GetPile(1).GetStage(),
+                NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP_DATA);
+        }
+        const TPileChecks lastStage = getPileChecks();
+        UNIT_ASSERT_VALUES_EQUAL(lastStage.ReadOnly, start.ReadOnly);
+        UNIT_ASSERT_VALUES_EQUAL(lastStage.ReadWrite, start.ReadWrite);
+
+        tracker.RunUntil(env, 1, "pile synchronized", [&] {
+            return NBridgeTest::GetPileState(env, 1) == NKikimrBridge::TClusterState::SYNCHRONIZED;
+        });
+        const TPileChecks finish = getPileChecks();
+        UNIT_ASSERT_GT(finish.ReadOnly, lastStage.ReadOnly);
+        UNIT_ASSERT_VALUES_EQUAL(finish.ReadWrite, lastStage.ReadWrite);
     }
 
     Y_UNIT_TEST(GetGroupDoesNotRetryBlockedSyncers) {

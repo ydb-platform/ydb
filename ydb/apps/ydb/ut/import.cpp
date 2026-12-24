@@ -515,6 +515,32 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         );
     }
 
+    Y_UNIT_TEST_F(ImportTableFromBucketRoot, TImportFixture) {
+        PutS3Object("/" + TEST_BUCKET + "/scheme.pb");
+        const TString s3Endpoint = GetS3Endpoint();
+
+        Service<TImportImpl>()
+            .ExpectBucket(TEST_BUCKET)
+            .ExpectS3Endpoint(s3Endpoint)
+            .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
+            .ExpectS3AccessKey("test-key")
+            .ExpectS3SecretKey("test-access-key")
+            .ExpectDisableVirtualAddressing(true)
+            .ExpectItem("", "/test_database/restored");
+
+        RunCli({
+            "-e", GetEndpoint(), "-d", GetDatabase(),
+            "import", "s3",
+            "--bucket", TEST_BUCKET,
+            "--s3-endpoint", s3Endpoint,
+            "--scheme", "http",
+            "--access-key", "test-key",
+            "--secret-key", "test-access-key",
+            "--use-virtual-addressing", "false",
+            "--item", "src=,dst=/test_database/restored",
+        });
+    }
+
     Y_UNIT_TEST_F(ApplyExcludeClientFilter, TImportFixture) {
         PutS3TableExport("source/prefix/keep");
         PutS3TableExport("source/prefix/keep/by_customer/indexImplTable");
@@ -531,6 +557,12 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/table/create_external_table.sql");
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/table/create_external_table.sql.sha256");
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/skip_table/create_external_table.sql");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/old_scheme.pb");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/old_create_view.sql");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/old_create_topic.pb");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/old_create_coordination_node.pb");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/old_create_external_data_source.sql");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/old_create_external_table.sql");
 
         const TString s3Endpoint = GetS3Endpoint();
 

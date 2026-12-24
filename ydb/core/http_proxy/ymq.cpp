@@ -246,7 +246,7 @@ namespace NKikimr::NHttpProxy {
             void LogHttpRequestResponse(const TActorContext& ctx, int httpCode, TStringBuf errorText) {
                 const bool isServerError = IsServerError(httpCode);
                 auto priority = isServerError ? NActors::NLog::PRI_WARN : NActors::NLog::PRI_INFO;
-                YDB_LOG_CTX_COMP_SAMPLED_BY(ctx, priority, NKikimrServices::HTTP_PROXY, NSqsTopic::SampleIdFromRequestId(HttpContext.RequestId),
+                YDB_LOG_CTX_COMP_SAMPLED_BY(ctx, priority, NKikimrServices::SQS, NSqsTopic::SampleIdFromRequestId(HttpContext.RequestId),
                     LogHttpRequestResponseCommonInfoString(HttpContext, StartTime, "Ymq", ResourceId, Method, UserSid, httpCode, errorText),
                     {"requestId", HttpContext.RequestId});
             }

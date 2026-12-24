@@ -14,6 +14,7 @@
 #include <ydb/core/tx/long_tx_service/public/events.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 
@@ -815,6 +816,11 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
             // Exactly one specialized vector search node, no legacy lookup chain.
             UNIT_ASSERT_VALUES_EQUAL_C(vectorSearchNodes, 1, result.GetPlan());
             UNIT_ASSERT_VALUES_EQUAL_C(tableLookupNodes, 0, result.GetPlan());
+            // The final sort runs in the task that merges the vector search results.
+            UNIT_ASSERT_VALUES_EQUAL_C(CountPlanNodesByKv(plan, "Name", "Top"), 0u, result.GetPlan());
+            const auto merge = FindPlanNodeByKv(plan, "Node Type", "Merge");
+            UNIT_ASSERT_C(!merge.IsDefined() || CountPlanNodesByKv(merge, "Node Type", "VectorSearch") == 0,
+                result.GetPlan());
             // Covering index is served entirely from the posting table: no main-table read.
             // Non-covering index still needs the main table for the `data` column.
             if (flags & F_COVERING) {
@@ -864,6 +870,79 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
 
     Y_UNIT_TEST_TWIN(VectorIndexPlanShapeCovered, EnableVectorSearchActor) {
         DoTestVectorIndexPlanShape(F_COVERING, EnableVectorSearchActor);
+    }
+
+    Y_UNIT_TEST(VectorIndexPrecisePostingRouting) {
+        auto settings = TKikimrSettings().SetUseRealThreads(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(true);
+        TKikimrRunner kikimr(settings);
+        auto& server = kikimr.GetTestServer();
+        auto& runtime = *server.GetRuntime();
+        auto db = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return DoCreateTableForVectorIndex(db, F_NON_PARTITIONED); });
+        const auto created = kikimr.RunCall([&] {
+            return session.ExecuteSchemeQuery(R"(
+                ALTER TABLE `/Root/TestTable` ADD INDEX index1 GLOBAL USING vector_kmeans_tree
+                ON (emb) COVER (emb)
+                WITH (similarity=cosine, vector_type="uint8", vector_dimension=2, levels=1, clusters=2);
+            )").ExtractValueSync();
+        });
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
+        const TString posting = "/Root/TestTable/index1/indexImplPostingTable";
+        const auto selectedParent = kikimr.RunCall([&] { return ExecuteDataQuery(session, R"(
+            SELECT __ydb_parent FROM `/Root/TestTable/index1/indexImplPostingTable`
+            ORDER BY __ydb_parent DESC LIMIT 1;
+        )"); });
+        UNIT_ASSERT_C(selectedParent.IsSuccess(), selectedParent.GetIssues().ToString());
+        TResultSetParser parser(selectedParent.GetResultSet(0));
+        UNIT_ASSERT(parser.TryNextRow());
+        const ui64 parent = parser.ColumnParser(0).GetUint64();
+        const auto centroid = kikimr.RunCall([&] {
+            return ExecuteDataQuery(session, TStringBuilder()
+                << "SELECT UNWRAP(__ydb_centroid) FROM `/Root/TestTable/index1/indexImplLevelTable` "
+                << "WHERE __ydb_parent = 0u AND __ydb_id = " << parent << "ul;");
+        });
+        UNIT_ASSERT_C(centroid.IsSuccess(), centroid.GetIssues().ToString());
+        TResultSetParser centroidParser(centroid.GetResultSet(0));
+        UNIT_ASSERT(centroidParser.TryNextRow());
+        const auto params = db.GetParamsBuilder().AddParam("$target").String(centroidParser.ColumnParser(0).GetString())
+            .Build().Build();
+        const auto runSearch = [&] {
+            return kikimr.RunCall([&] {
+                return session.ExecuteDataQuery(R"(
+                    PRAGMA ydb.KMeansTreeSearchTopSize = "1";
+                    DECLARE $target AS String;
+                    SELECT pk FROM `/Root/TestTable` VIEW index1
+                    ORDER BY Knn::CosineSimilarity(emb, $target) DESC LIMIT 1;
+                )", TTxControl::BeginTx(TTxSettings::SnapshotRO()).CommitTx(), params).ExtractValueSync();
+            });
+        };
+        const auto before = runSearch();
+        UNIT_ASSERT_C(before.IsSuccess(), before.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(before.GetResultSet(0).RowsCount(), 1u);
+
+        const auto sender = runtime.AllocateEdgeActor();
+        const auto shards = GetTableShards(&server, sender, posting);
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+        SetSplitMergePartCountLimit(&runtime, -1);
+        const auto status = kikimr.RunCall([&] { return kikimr.GetTestClient().SplitTable(posting, shards.front(), parent); });
+        UNIT_ASSERT_VALUES_EQUAL(status, NMsgBusProxy::MSTATUS_OK);
+        const auto splitShards = GetTableShards(&server, sender, posting);
+        UNIT_ASSERT_VALUES_EQUAL(splitShards.size(), 2u);
+
+        THashSet<ui64> readShards;
+        auto observer = runtime.AddObserver<TEvPipeCache::TEvForward>([&](const auto& ev) {
+            const auto* forward = ev->Get();
+            if (IsIn(splitShards, forward->TabletId) && forward->Ev->Type() == TEvDataShard::TEvRead::EventType) {
+                readShards.insert(forward->TabletId);
+            }
+        });
+        const auto after = runSearch();
+        UNIT_ASSERT_C(after.IsSuccess(), after.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(after.GetResultSet(0)), FormatResultSetYson(before.GetResultSet(0)));
+        UNIT_ASSERT_VALUES_EQUAL(readShards.size(), 1u);
+        UNIT_ASSERT(readShards.contains(splitShards.back()));
     }
 
     void DoTestBadFormat(bool onBuild, bool streamWrite) {

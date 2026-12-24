@@ -584,8 +584,7 @@ namespace NKikimr::NKqp {
                 }
 
                 // The read actor matches ranges against partitions in lockstep, so ranges (and
-                // the pre-parsed point lookups) must be globally sorted ascending. Each range
-                // must also be the (parent - 1, parent] shape that selects one parent's rows.
+                // the pre-parsed point lookups) must be globally sorted ascending.
                 TMaybe<ui64> previousParent;
                 for (const auto& keyRange : settings.GetRanges().GetKeyRanges()) {
                     TSerializedTableRange range(keyRange);
@@ -598,18 +597,17 @@ namespace NKikimr::NKqp {
                     Require(!previousParent || *previousParent < parent, "parent ranges are not sorted");
                     previousParent = parent;
 
-                    Require(!range.FromInclusive && range.ToInclusive,
-                            TStringBuilder() << "parent range " << parent << " is not (parent - 1, parent]");
+                    Require(range.FromInclusive && range.ToInclusive, "parent range boundaries must be inclusive");
                     const auto fromCells = range.From.GetCells();
-                    Require(fromCells.size() == 1, "parent range lower bound must be a single cell");
-                    if (fromCells.size() == 1) {
-                        if (parent == 0) {
-                            Require(fromCells[0].IsNull(), "parent range 0 must open at null (-inf)");
-                        } else {
-                            Require(!fromCells[0].IsNull() && fromCells[0].AsValue<ui64>() == parent - 1,
-                                    TStringBuilder() << "parent range " << parent << " does not open at " << (parent - 1));
-                        }
+                    Require(fromCells.size() == settings.KeyColumnTypesSize() && !fromCells.empty(),
+                            "parent range lower bound must have all the key columns");
+                    if (fromCells.empty()) {
+                        continue;
                     }
+                    Require(!fromCells.front().IsNull() && fromCells.front().AsValue<ui64>() == parent,
+                            "parent range lower bound must start with the parent id");
+                    Require(AllOf(fromCells.subspan(1), [](const TCell& cell) { return cell.IsNull(); }),
+                            "parent range lower bound must have a null suffix");
                 }
                 for (size_t i = 1; i < Observation->KeyPoints.size(); ++i) {
                     const int cmp = CompareTypedCellVectors(
@@ -1949,6 +1947,7 @@ namespace NKikimr::NKqp {
             TSearchEnv env(TSettingsBuilder().Covered().Overlap(3).Build());
             RunSingleLevel(env);
 
+            UNIT_ASSERT_VALUES_EQUAL(env.ObservedRead(EReadKind::Posting)->Settings.GetVectorTopK().DistinctColumnsSize(), 1u);
             auto& posting = env.Read(EReadKind::Posting);
             posting.Push({{ui64(7), NearVec}, {ui64(7), NearVec}, {ui64(8), FarVec}}, /* finished */ true);
             env.Wake(posting);
@@ -1961,6 +1960,7 @@ namespace NKikimr::NKqp {
             TSearchEnv env(TSettingsBuilder().Covered().TopK(2).Build());
             RunSingleLevel(env);
 
+            UNIT_ASSERT_VALUES_EQUAL(env.ObservedRead(EReadKind::Posting)->Settings.GetVectorTopK().DistinctColumnsSize(), 0u);
             auto& posting = env.Read(EReadKind::Posting);
             posting.Push({{ui64(1), FarVec},
                           {ui64(2), NearVec},

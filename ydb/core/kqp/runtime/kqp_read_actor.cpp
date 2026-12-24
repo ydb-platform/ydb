@@ -709,20 +709,9 @@ public:
         const bool routeHnswShards = state->IsFake && ExpandToFullShards;
         TVector<TSerializedTableRange> hnswRoutingRanges;
         if (routeHnswShards) {
+            hnswRoutingRanges.reserve(Settings->GetRanges().KeyRangesSize());
             for (const auto& range : Settings->GetRanges().GetKeyRanges()) {
-                const TSerializedTableRange clusterRange(range);
-                const auto parent = clusterRange.To.GetCells();
-                YQL_ENSURE(parent.size() == 1 && !parent.front().IsNull()
-                    && clusterRange.ToInclusive && KeyColumnTypes.size() > 1);
-                // The scan's (parent-1, parent] prefix range is correct for
-                // rows, but its empty gap before (parent, NULL, ...) also
-                // intersects the preceding partition's conservative bounds.
-                // Start at the selected parent's actual minimum key when
-                // choosing complete graphs. NULL is the minimum of every
-                // suffix key type, including nullable and composite keys.
-                TVector<TCell> from(KeyColumnTypes.size());
-                from.front() = parent.front();
-                hnswRoutingRanges.emplace_back(from, true, parent, true);
+                hnswRoutingRanges.emplace_back(range);
             }
         }
 

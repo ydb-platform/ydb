@@ -458,23 +458,21 @@ Y_UNIT_TEST_SUITE(TBlockLayoutConverterTest) {
         auto converter = MakeBlockLayoutConverter(NMiniKQL::TTypeInfoHelper(), types, roles, data.ArrowPool);
 
         std::string testString(testSize, '\0');
-        std::vector<TBlockItem*> allocated;
         for (size_t i = 0; i < testSize; i++) {
             testString[i] = static_cast<char>(i);
 
-            auto* innerItems = new TBlockItem[2];
-            auto* nestedItems = new TBlockItem[2];
-            auto* outerItems = new TBlockItem[2];
-            allocated.push_back(innerItems);
-            allocated.push_back(nestedItems);
-            allocated.push_back(outerItems);
-
-            innerItems[0] = TBlockItem(static_cast<i64>(i));
-            innerItems[1] = TBlockItem(TStringRef(testString.data(), i + 1));
-            nestedItems[0] = TBlockItem(innerItems);
-            nestedItems[1] = i % 2 ? TBlockItem(static_cast<i64>(i * 3)) : TBlockItem();
-            outerItems[0] = TBlockItem(nestedItems);
-            outerItems[1] = TBlockItem(static_cast<i64>(i + 7));
+            TBlockItem innerItems[2] = {
+                TBlockItem(static_cast<i64>(i)),
+                TBlockItem(TStringRef(testString.data(), i + 1)),
+            };
+            TBlockItem nestedItems[2] = {
+                TBlockItem(innerItems),
+                i % 2 ? TBlockItem(static_cast<i64>(i * 3)) : TBlockItem(),
+            };
+            TBlockItem outerItems[2] = {
+                TBlockItem(nestedItems),
+                TBlockItem(static_cast<i64>(i + 7)),
+            };
             builder->Add(TBlockItem(outerItems));
         }
 
@@ -509,10 +507,6 @@ Y_UNIT_TEST_SUITE(TBlockLayoutConverterTest) {
             }
             UNIT_ASSERT_VALUES_EQUAL(lhs.GetElement(1).Get<i64>(), rhs.GetElement(1).Get<i64>());
         }
-
-        for (auto* items : allocated) {
-            delete[] items;
-        }
     }
 
     Y_UNIT_TEST(TestNestedStruct) {
@@ -536,23 +530,21 @@ Y_UNIT_TEST_SUITE(TBlockLayoutConverterTest) {
         auto converter = MakeBlockLayoutConverter(NMiniKQL::TTypeInfoHelper(), types, roles, data.ArrowPool);
 
         std::string testString(testSize, '\0');
-        std::vector<TBlockItem*> allocated;
         for (size_t i = 0; i < testSize; i++) {
             testString[i] = static_cast<char>(i);
 
-            auto* innerItems = new TBlockItem[2];
-            auto* nestedItems = new TBlockItem[2];
-            auto* outerItems = new TBlockItem[2];
-            allocated.push_back(innerItems);
-            allocated.push_back(nestedItems);
-            allocated.push_back(outerItems);
-
-            innerItems[0] = TBlockItem(static_cast<i64>(i));
-            innerItems[1] = TBlockItem(TStringRef(testString.data(), i + 1));
-            nestedItems[0] = TBlockItem(innerItems);
-            nestedItems[1] = i % 2 ? TBlockItem(static_cast<i64>(i * 3)) : TBlockItem();
-            outerItems[0] = TBlockItem(nestedItems);
-            outerItems[1] = TBlockItem(static_cast<i64>(i + 7));
+            TBlockItem innerItems[2] = {
+                TBlockItem(static_cast<i64>(i)),
+                TBlockItem(TStringRef(testString.data(), i + 1)),
+            };
+            TBlockItem nestedItems[2] = {
+                TBlockItem(innerItems),
+                i % 2 ? TBlockItem(static_cast<i64>(i * 3)) : TBlockItem(),
+            };
+            TBlockItem outerItems[2] = {
+                TBlockItem(nestedItems),
+                TBlockItem(static_cast<i64>(i + 7)),
+            };
             builder->Add(TBlockItem(outerItems));
         }
 
@@ -586,10 +578,6 @@ Y_UNIT_TEST_SUITE(TBlockLayoutConverterTest) {
                 UNIT_ASSERT_VALUES_EQUAL(lhsNested.GetElement(1).Get<i64>(), rhsNested.GetElement(1).Get<i64>());
             }
             UNIT_ASSERT_VALUES_EQUAL(lhs.GetElement(1).Get<i64>(), rhs.GetElement(1).Get<i64>());
-        }
-
-        for (auto* items : allocated) {
-            delete[] items;
         }
     }
 

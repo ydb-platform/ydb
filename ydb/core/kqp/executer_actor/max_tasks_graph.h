@@ -34,7 +34,8 @@ public:
         ANY,   // any number of tasks
     };
 
-    explicit TMaxTasksGraph(size_t maxChannelsCount, TTaskResourceEstimationParams estimationParams = {});
+    explicit TMaxTasksGraph(size_t maxChannelsCount, TTaskResourceEstimationParams estimationParams = {},
+        bool enableRemoteColumnShardReadsForMap = true);
 
     void AddNodes(const TVector<NKikimrKqp::TKqpNodeResources>& resourcesSnapshot);
     void AddNode(TNodeId node); // TODO: it's workaround. remove later.
@@ -42,6 +43,9 @@ public:
     void AddStage(TStageInfo& stageInfo, EStageType type, const std::list<TStageId>& inputs, std::optional<TStageId> copyInput = std::nullopt);
 
     void AddTask(const TTask& task, std::optional<TNodeId> node);
+
+    void DeferPlacementGroups();
+    void ResolveMapInputs(TKqpTasksGraph& graph);
 
     void EstimateTasksResources();
 
@@ -149,6 +153,7 @@ private:
 private:
     const size_t MaxChannelsCount;
     const TTaskResourceEstimationParams EstimationParams;
+    const bool EnableRemoteColumnShardReadsForMap;
 
     THashMap<TNodeId, TNodeIdx> NodeIds;          // TNodeId -> TNodeIdx
     std::vector<TNodeId> NodeIdByIdx;             // TNodeIdx -> TNodeId (reverse of NodeIds)
@@ -157,6 +162,19 @@ private:
     THashMap<TStageId, TStageIdx> StageIds; // TStageId -> TStageIdx
     std::vector<TStage> Stages;             // TStageIdx -> TStage
     std::vector<TGroup> Groups;             // TGroupIdx -> TGroup
+
+    struct TStageDraft {
+        TStageInfo* Info;
+        EStageType Type;
+        std::list<TStageId> Inputs;
+        std::optional<TStageId> CopyInput;
+        std::vector<std::pair<ui64, std::optional<TNodeId>>> Tasks;
+    };
+
+    bool DeferGroups = false;
+    bool ResolvedMapInputs = false;
+    THashMap<TStageId, TStageIdx> DraftIds;
+    std::vector<TStageDraft> Drafts;
 
     mutable std::vector<TColumnsPerNode> LastFeasible; // last feasible per-group column distribution found by Shrink.
 };

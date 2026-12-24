@@ -691,4 +691,7 @@ message TTableServiceConfig {
 
     // Let the legacy optimizer execute ANY inside block and scalar hash joins.
     optional bool EnableHashJoinAny = 165 [default = true, (InvalidateCompileCache) = true];
+
+    // Prefer a remote ColumnShard read when it keeps a scan and its mapped consumer together.
+    optional bool EnableRemoteColumnShardReadsForMap = 166 [default = true];
 };

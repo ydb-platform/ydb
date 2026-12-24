@@ -31,8 +31,25 @@ TExprNode::TPtr TBroadcastConnection::BuildConnection(TExprNode::TPtr inputStage
     return BuildConnectionImpl<TDqCnBroadcast>(inputStage, pos, ctx);
 }
 
-TExprNode::TPtr TMapConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprContext& ctx, const TPhysicalNames&) const {
-    return BuildConnectionImpl<TDqCnMap>(inputStage, pos, ctx);
+TExprNode::TPtr TMapConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprContext& ctx, const TPhysicalNames& names) const {
+    if (RepartitionKeys.Items().empty()) {
+        return BuildConnectionImpl<TDqCnMap>(inputStage, pos, ctx);
+    }
+
+    TVector<TCoAtom> keys;
+    for (const auto key : RepartitionKeys.Items()) {
+        keys.emplace_back(Build<TCoAtom>(ctx, pos).Value(names.Get(key)).Done());
+    }
+    auto map = Build<TDqCnMap>(ctx, pos)
+        .Output()
+            .Stage(inputStage)
+            .Index().Build(ToString(OutputIndex))
+        .Build()
+        .RepartitionKeys().Add(keys).Build();
+    if (AlignScanToExistingMap) {
+        map.AlignScanToExistingMap().Build("true");
+    }
+    return map.Done().Ptr();
 }
 
 TExprNode::TPtr TUnionAllConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprContext& ctx, const TPhysicalNames&) const {

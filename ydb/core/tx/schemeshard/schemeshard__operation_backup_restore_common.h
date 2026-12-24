@@ -167,6 +167,27 @@ public:
             new NMetering::TEvMetering::TEvWriteMeteringJson(std::move(billRecord)));
     }
 
+private:
+    static void ValidateShardDigest(
+        TTxState::TShardStatus& status,
+        TStringBuf algorithm,
+        bool validateRowCount)
+    {
+        if (status.DataDigest.empty()) {
+            status.Success = false;
+            status.Error = "shard did not provide a table digest";
+            return;
+        }
+
+        try {
+            status.GetValidatedDataDigest(algorithm, validateRowCount);
+        } catch (const std::exception& e) {
+            status.Success = false;
+            status.Error = e.what();
+        }
+    }
+
+public:
     static void CollectStats(TOperationId operationId, const TEvDataShard::TEvSchemaChanged::TPtr& ev, TOperationContext& context) {
         const auto& evRecord = ev->Get()->Record;
 
@@ -181,24 +202,31 @@ public:
         auto shardIdx = context.SS->MustGetShardIdx(tabletId);
         Y_ABORT_UNLESS(context.SS->ShardInfos.contains(shardIdx));
 
-        if (!txState.SchemeChangeNotificationReceived.contains(shardIdx)) {
-            return;
-        }
-
-        ui32 generation = evRecord.GetGeneration();
-        if (txState.SchemeChangeNotificationReceived[shardIdx].second != generation) {
+        const auto* notification = txState.SchemeChangeNotificationReceived.FindPtr(shardIdx);
+        if (!notification || notification->second != evRecord.GetGeneration()) {
             return;
         }
 
         NIceDb::TNiceDb db(context.GetDB());
         const auto& result = evRecord.GetOpResult();
 
-        if (!txState.ShardStatuses.contains(shardIdx)) {
-            auto& shardStatus = txState.ShardStatuses[shardIdx];
+        auto [status, inserted] = txState.ShardStatuses.try_emplace(shardIdx);
+        if (inserted) {
+            auto& shardStatus = status->second;
             shardStatus.Success = result.GetSuccess();
             shardStatus.Error = result.GetExplain();
             shardStatus.BytesProcessed = result.GetBytesProcessed();
             shardStatus.RowsProcessed = result.GetRowsProcessed();
+
+            if (shardStatus.Success) {
+                shardStatus.DataDigest = result.GetDataDigest();
+                if (const auto algorithm =
+                        TKind::GetExpectedDigestAlgorithm(operationId, txState, context.SS))
+                {
+                    ValidateShardDigest(
+                        shardStatus, *algorithm, txState.TxType == TTxState::TxRestore);
+                }
+            }
             context.SS->PersistTxShardStatus(db, operationId, shardIdx, shardStatus);
 
             const ui64 ru = TKind::RequestUnits(shardStatus.BytesProcessed, shardStatus.RowsProcessed);
@@ -448,6 +476,15 @@ public:
         return false;
     }
 
+    // ColumnShard can report completion before this schemeshard has applied the plan step.
+    bool HandleReply(TEvColumnShard::TEvNotifyTxCompletionResult::TPtr& ev, TOperationContext& context) override {
+        YDB_LOG_INFO_CTX(context.Ctx, "");
+
+        NTableState::CollectSchemaChanged(OperationId, ev, context);
+        TProposedWaitParts<TKind>::CollectStats(OperationId, ev, context);
+        return false;
+    }
+
     bool HandleReply(TEvPrivate::TEvOperationPlan::TPtr& ev, TOperationContext& context) override {
         auto step = TStepId(ev->Get()->StepId);
 
@@ -660,6 +697,37 @@ public:
         context.OnComplete.ActivateTx(OperationId);
     }
 
+    bool CheckChecksumBackupProposal(
+        const TPath& path,
+        bool internal,
+        TProposeResponse& result,
+        TProposeContext& context)
+    {
+        const auto& backup = Transaction.GetBackup();
+        if (!backup.GetComputeTableChecksum()) {
+            return true;
+        }
+        if (!internal || !path->IsTable() || (!backup.HasS3Settings() && !backup.HasFSSettings())) {
+            result.SetError(
+                NKikimrScheme::StatusInvalidParameter,
+                "Table checksum requires an internal row-table export to S3 or filesystem");
+            return false;
+        }
+        const auto route = context.SS->TxIdToExport.find(OperationId.GetTxId());
+        const auto exportInfo = route != context.SS->TxIdToExport.end()
+            ? context.SS->Exports.Value(route->second.first, nullptr)
+            : nullptr;
+        if (exportInfo && exportInfo->IsWorking() && exportInfo->ShouldComputeTableChecksum(route->second.second)) {
+            return true;
+        }
+        if (route != context.SS->TxIdToExport.end() && (!exportInfo || !exportInfo->IsCancelling())) {
+            // Forget can start before the rejected proposal's reply arrives
+            context.SS->TxIdToExport.erase(route);
+        }
+        result.SetError(NKikimrScheme::StatusPreconditionFailed, "Export is no longer transferring");
+        return false;
+    }
+
     THolder<TProposeResponse> Propose(const TString&, TProposeContext& context) override {
         const TTabletId ssId = context.SS->SelfTabletId();
 
@@ -703,8 +771,11 @@ public:
                 .IsResolved()
                 .Or(&TPath::TChecker::IsTable, &TPath::TChecker::IsColumnTable)
                 .NotDeleted()
-                .NotAsyncReplicaTable()
                 .NotUnderOperation();
+
+            if (checks && (!internal || !Transaction.HasRestore() || !path.IsImportingReplica())) {
+                checks.NotAsyncReplicaTable();
+            }
 
             if (!internal) {
                 checks
@@ -718,12 +789,17 @@ public:
             }
         }
 
+        if (TxType == TTxState::TxBackup && !CheckChecksumBackupProposal(path, internal, *result, context)) {
+            return result;
+        }
+
         if (TxType == TTxState::TxBackup && context.SS->Tables.contains(path.Base()->PathId)) {
             TTableInfo::TPtr table = context.SS->Tables.at(path.Base()->PathId);
             for (const auto& [_, column] : table->Columns) {
                 if (column.DefaultKind == ETableColumnDefaultKind::FromExpression && !column.IsDropped()) {
-                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                        TStringBuilder() << "Cannot backup table with generated column '" << column.Name << "'");
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                        << "Cannot backup table with " << (column.IsGenerated() ? "generated" : "DEFAULT expression")
+                        << " column '" << column.Name << "'");
                     return result;
                 }
             }

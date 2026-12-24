@@ -9,7 +9,11 @@
 
 #include <yt/yt/library/skiff_ext/schema_match.h>
 
+#include <yt/yt/library/tz_types/tz_types.h>
+
 #include <library/cpp/skiff/skiff.h>
+
+#include <array>
 
 namespace NYT::NFormats {
 
@@ -72,20 +76,21 @@ struct TDirectWriteFunction
 
 ////////////////////////////////////////////////////////////////////////////////
 
-template <NSkiff::EWireType internalWireType>
+template <NSkiff::EWireType TimeValueWireType>
 class TTzTupleParseFunction
 {
 public:
-    TTzTupleParseFunction();
     Y_FORCE_INLINE TStringBuf operator()(NSkiff::TCheckedInDebugSkiffParser* parser);
 
 private:
-    std::string Buffer_;
+    using TTraits = TDirectSkiffTypeTraits<TimeValueWireType>;
+
+    std::array<char, NTzTypes::GetTzStringSize<typename TTraits::TWire>()> Buffer_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
 
-template <NSkiff::EWireType internalWireType>
+template <NSkiff::EWireType TimeValueWireType>
 struct TTzTupleWriteFunction
 {
     Y_FORCE_INLINE void operator()(TStringBuf value, NSkiff::TCheckedInDebugSkiffWriter* writer) const;
@@ -140,6 +145,32 @@ public:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TStringFixedParseFunction
+{
+public:
+    Y_FORCE_INLINE explicit TStringFixedParseFunction(i64 size);
+
+    Y_FORCE_INLINE TStringBuf operator()(NSkiff::TCheckedInDebugSkiffParser* parser) const;
+
+private:
+    const i64 Size_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TStringFixedWriteFunction
+{
+public:
+    Y_FORCE_INLINE explicit TStringFixedWriteFunction(i64 size);
+
+    Y_FORCE_INLINE void operator()(TStringBuf value, NSkiff::TCheckedInDebugSkiffWriter* writer) const;
+
+private:
+    const i64 Size_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TParseFunctions
 {
     using TUuidFunction = TUuidParseFunction;
@@ -149,6 +180,8 @@ struct TParseFunctions
 
     template <NSkiff::EWireType WireType>
     using TDirectFunction = TDirectParseFunction<WireType>;
+
+    using TStringFixedFunction = TStringFixedParseFunction;
 
     template <NSkiff::EWireType WireType>
     using TDecimalFunction = TDecimalParseFunction<WireType>;
@@ -163,6 +196,8 @@ struct TWriteFunctions
 
     template <NSkiff::EWireType WireType>
     using TDirectFunction = TDirectWriteFunction<WireType>;
+
+    using TStringFixedFunction = TStringFixedWriteFunction;
 
     template <NSkiff::EWireType WireType>
     using TDecimalFunction = TDecimalWriteFunction<WireType>;
@@ -210,9 +245,6 @@ void ValidateMatchesSimpleType(
     NTableClient::ESimpleLogicalValueType simpleType);
 void ValidateSkiffWireTypeForDecimal(int precision, NSkiff::EWireType wireType);
 void ValidateWireTypeIsOneOf(NSkiff::EWireType wireType, const std::initializer_list<NSkiff::EWireType>& expected);
-
-template <typename TWire, typename TValue>
-Y_FORCE_INLINE bool IsInRange(TValue value);
 
 template <typename TContainer>
 std::string FormatExpectedTypes(const TContainer& expected);

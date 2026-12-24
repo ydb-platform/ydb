@@ -3,7 +3,6 @@
 #include "defs.h"
 #include "blobstorage_syncer_localwriter.h"
 #include <ydb/core/blobstorage/vdisk/hulldb/generic/blobstorage_hullwriteindexsst.h>
-#include <ydb/core/util/stlog.h>
 
 namespace NKikimr {
 
@@ -64,12 +63,11 @@ class TIndexSstWriterActor :
         YDB_LOG_DEBUG_COMP(BS_SYNCER, VDISKP(VCtx->VDiskLogPrefix, "TIndexSstWriterActor: SendLocalSyncDataResponse"),
             {"marker", "BSFS02"});
 
-        auto msg = std::make_unique<TEvLocalSyncDataResult>(
+        Send(SyncerJobActorId, NActors::NewEvent<TEvLocalSyncDataResult>(
             NKikimrProto::OK,
             TAppData::TimeProvider->Now(),
             nullptr,
-            nullptr);
-        Send(SyncerJobActorId, msg.release());
+            nullptr));
     }
 
     void ReserveChunk(EWriterType type) {
@@ -77,11 +75,10 @@ class TIndexSstWriterActor :
             {"marker", "BSFS03"},
             {"type", (ui64)type});
 
-        auto msg = std::make_unique<NPDisk::TEvChunkReserve>(
+        Send(PDiskCtx->PDiskId, NActors::NewEvent<NPDisk::TEvChunkReserve>(
             PDiskCtx->Dsk->Owner,
             PDiskCtx->Dsk->OwnerRound,
-            1);
-        Send(PDiskCtx->PDiskId, msg.release(), 0, (ui64)type);
+            1), 0, (ui64)type);
         ++ReservesInFlight;
     }
 
@@ -114,7 +111,7 @@ class TIndexSstWriterActor :
         YDB_LOG_DEBUG_COMP(BS_SYNCER, VDISKP(VCtx->VDiskLogPrefix, "TIndexSstWriterActor: Finish"),
             {"marker", "BSFS06"});
 
-        Send(SyncerJobActorId, new TEvFullSyncFinished);
+        Send(SyncerJobActorId, NActors::NewEvent<TEvFullSyncFinished>());
         PassAway();
     }
 

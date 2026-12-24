@@ -23,6 +23,18 @@ TInfoUnitId ResolveBinding(const TExpression::TBindings& bindings, TStringBuf na
     return it->second;
 }
 
+// A select with ORDER BY builds its LIMIT right on its sort or on the ordered projection that follows the sort.
+bool LimitsOwnSort(const TExprBase& input) {
+    if (input.Maybe<TKqpOpSort>()) {
+        return true;
+    }
+    if (const auto map = input.Maybe<TKqpOpMap>()) {
+        const auto ordered = map.Cast().Ordered();
+        return ordered && ordered.Cast().Value() == "True";
+    }
+    return false;
+}
+
 TOrderedIUs<> RebindProjection(const TOrderedIUs<>& projection, const TSubstitutions& substitutions) {
     TOrderedIUs<> result;
     for (const auto id : projection.Items()) {
@@ -198,12 +210,16 @@ TExpression PlanConverter::ConvertExpression(TExprNode::TPtr lambda, const TExpr
         ESubplanType type;
         TOrderedIUs<> tuple;
         std::optional<TInfoUnitId> resultIU;
+        bool optionalResult = false;
         if (TKqpExprSublink::Match(node.Get())) {
             type = ESubplanType::EXPR;
         } else if (TKqpExistsSublink::Match(node.Get())) {
             type = ESubplanType::EXISTS;
         } else {
             type = ESubplanType::IN_SUBPLAN;
+            // The sublink keeps the type the query gave the IN, see AnnotateSublinkBase.
+            Y_ENSURE(node->GetTypeAnn(), "IN sublink is not type annotated");
+            optionalResult = node->GetTypeAnn()->IsOptionalOrNull();
             const auto& inLambda = node->Child(TKqpInSublink::idx_InLambda);
             Y_ENSURE(inLambda->IsLambda());
             const auto& comparison = inLambda->Child(1);
@@ -229,7 +245,7 @@ TExpression PlanConverter::ConvertExpression(TExprNode::TPtr lambda, const TExpr
             resultIU = ResolveBinding(*subplanBindings, row->GetItems().front()->GetName());
         }
         const auto id = PlanProps.InfoUnitRegistry.AddGenerated("subquery");
-        PlanProps.Subplans.Add(id, std::move(subplan), type, std::move(tuple), resultIU);
+        PlanProps.Subplans.Add(id, std::move(subplan), type, std::move(tuple), resultIU, optionalResult);
         // clang-format off
         auto member = Build<TCoMember>(Ctx, node->Pos())
             .Struct(lambda->Head().HeadPtr())
@@ -648,13 +664,10 @@ TIntrusivePtr<IOperator> PlanConverter::ConvertTKqpOpSetOp(TExprNode::TPtr node)
     const auto rightFields = fields(rightNode);
     Y_ENSURE(outputFields.size() == leftFields.size() && outputFields.size() == rightFields.size());
     // Widen on this edge only; never mutate a memoized producer's source AST.
-    // Only a direct Map input is widened, as if its elements were forced
-    // optional; other producers keep their types.
-    const auto widen = [&](TIntrusivePtr<IOperator> child, const TExprNode::TPtr& sourceNode, const auto& fields,
+    // Nested unions and other producers need the same conversion as direct
+    // projections when this set operation introduces nullable output fields.
+    const auto widen = [&](TIntrusivePtr<IOperator> child, const auto& fields,
                            TExpression::TBindings& bindings) -> TIntrusivePtr<IOperator> {
-        if (!TKqpOpMap::Match(sourceNode.Get())) {
-            return child;
-        }
         TMapIUs definitions;
         for (size_t i = 0; i < fields.size(); ++i) {
             if (outputFields[i]->GetItemType()->IsOptionalOrNull() && !fields[i]->GetItemType()->IsOptionalOrNull()) {
@@ -669,8 +682,8 @@ TIntrusivePtr<IOperator> PlanConverter::ConvertTKqpOpSetOp(TExprNode::TPtr node)
         }
         return MakeIntrusive<TOpMap>(std::move(child), node->Pos(), std::move(definitions));
     };
-    left = widen(std::move(left), leftNode, leftFields, leftBindings);
-    right = widen(std::move(right), rightNode, rightFields, rightBindings);
+    left = widen(std::move(left), leftFields, leftBindings);
+    right = widen(std::move(right), rightFields, rightBindings);
     const auto kind = source.SetOp().StringValue();
     auto output = std::make_shared<TExpression::TBindings>();
     TIntrusivePtr<IOperator> result;
@@ -754,7 +767,9 @@ TIntrusivePtr<IOperator> PlanConverter::ConvertTKqpOpLimit(TExprNode::TPtr node)
     }
     OutputBindings[TImportKey{node.Get(), BindingContext}] = bindings;
     PropagateProjection(source.Input().Ptr(), node);
-    return MakeIntrusive<TOpLimit>(std::move(input), node->Pos(), TPhysicalOpProps{}, count, std::move(offset), EOpPhase::Undefined);
+    auto limit = MakeIntrusive<TOpLimit>(std::move(input), node->Pos(), TPhysicalOpProps{}, count, std::move(offset), EOpPhase::Undefined);
+    limit->OrderedInput = LimitsOwnSort(source.Input());
+    return limit;
 }
 
 TIntrusivePtr<IOperator> PlanConverter::ConvertTKqpOpProject(TExprNode::TPtr node) {

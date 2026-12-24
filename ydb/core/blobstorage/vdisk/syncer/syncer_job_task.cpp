@@ -143,8 +143,11 @@ namespace NKikimr {
             auto now = TAppData::TimeProvider->Now();
             Current.LastSyncStatus = status;
             Current.LastTry = now;
-            if (NSyncer::TPeerSyncState::Good(status))
+            if (NSyncer::TPeerSyncState::Good(status)) {
                 Current.LastGood = now;
+            } else if (IsFullRecoveryTask() && status != TSyncStatusVal::FullRecover) {
+                Current.SyncState = OldSyncState;
+            }
 
             // log
             Ctx->SyncerCtx->VCtx->Logger(NActors::NLog::PRI_DEBUG, BS_SYNCER,
@@ -181,9 +184,6 @@ namespace NKikimr {
                     FullRecoverInfo->VSyncFullMsgsReceived, FullRecoverInfo->Stage,
                     FullRecoverInfo->LogoBlobFrom.LogoBlobID(), ReadUnaligned<ui64>(&FullRecoverInfo->BlockTabletFrom.TabletId),
                     FullRecoverInfo->BarrierFrom, FullRecoverInfo->Protocol);
-                Ctx->SyncerCtx->MonGroup.SyncerVSyncFullBytesSent() += msg->GetCachedByteSize();
-                ++Ctx->SyncerCtx->MonGroup.SyncerVSyncFullMessagesSent();
-
                 bool full = EnterFullRecovery;
                 EnterFullRecovery = false;
                 return TSjOutcome::Event(ServiceId, std::move(msg), full);
@@ -206,32 +206,14 @@ namespace NKikimr {
                 return ReplyAndDie(TSyncStatusVal::ProtocolError);
             }
 
-            const TSyncState oldSyncState = GetCurrent().SyncState;
-            SetSyncState(newSyncState);
             EndOfStream = record.GetFinished();
 
             if (!data.empty()) {
                 Phase = EWaitLocal;
+                PendingSyncState = newSyncState;
                 const TVDiskID vdisk(VDiskIDFromVDiskID(record.GetVDiskID()));
-                auto syncState = GetCurrent().SyncState;
-                auto msg = std::make_unique<TEvLocalSyncData>(vdisk, syncState, data);
-
-                if (Ctx->SyncerCtx->Config->EnableLocalSyncLogDataCutting) {
-                    std::unique_ptr<IActor> actor(CreateLocalSyncDataCutter(Ctx->SyncerCtx->Config,
-                            Ctx->SyncerCtx->VCtx, Ctx->SyncerCtx->SkeletonId, parentId, std::move(msg),
-                            oldSyncState));
-                    return TSjOutcome::Actor(std::move(actor), true);
-                } else {
-
-#ifdef UNPACK_LOCALSYNCDATA
-                    std::unique_ptr<IActor> actor(CreateLocalSyncDataExtractor(Ctx->SyncerCtx->VCtx, Ctx->SyncerCtx->SkeletonId,
-                            parentId, std::move(msg)));
-                    return TSjOutcome::Actor(actor.Release(), true);
-#else
-                    Y_UNUSED(parentId);
-                    return TSjOutcome::Event(Ctx->SyncerCtx->SkeletonId, std::move(msg));
-#endif
-                }
+                return WriteLocalData(vdisk, data, GetCurrent().SyncState, newSyncState, parentId,
+                        Ctx->SyncerCtx->Config->MaxSyncLogChunksInFlight);
             } else {
                 if (!EndOfStream) {
                     Ctx->SyncerCtx->VCtx->Logger(NActors::NLog::PRI_ERROR, BS_SYNCER,
@@ -240,34 +222,58 @@ namespace NKikimr {
                                   "data.empty() && !EndOfStream"));
                     return ReplyAndDie(TSyncStatusVal::ProtocolError);
                 } else {
+                    SetSyncState(newSyncState);
                     return ReplyAndDie(TSyncStatusVal::SyncDone);
                 }
             }
 
         }
 
-        TSjOutcome TSyncerJobTask::HandleRestart(const TSyncState &newSyncState) {
-            SetSyncState(newSyncState);
-            EndOfStream = false;
-            Phase = EStart;
-            Y_VERIFY_S(Type == EJustSync, Ctx->SyncerCtx->VCtx->VDiskLogPrefix);
-
-            Sublog.Log() << "HandleRestart: newSyncState# " << newSyncState << "\n";
-            return NextRequest();
+        TSjOutcome TSyncerJobTask::WriteLocalData(const TVDiskID& vdisk, TString data, const TSyncState& previous,
+                const TSyncState& next, const TActorId& parentId, ui32 maxChunksInFlight) {
+            auto msg = NActors::MakeEventUnique<TEvLocalSyncData>(vdisk, next, std::move(data));
+            auto& sc = *Ctx->SyncerCtx;
+            if (sc.Config->EnableLocalSyncLogDataCutting) {
+                return TSjOutcome::Actor(std::unique_ptr<IActor>(CreateLocalSyncDataCutter(sc.Config, sc.VCtx,
+                        sc.SkeletonId, parentId, std::move(msg), previous, maxChunksInFlight)), true);
+            }
+#ifdef UNPACK_LOCALSYNCDATA
+            return TSjOutcome::Actor(std::unique_ptr<IActor>(CreateLocalSyncDataExtractor(sc.VCtx, sc.SkeletonId,
+                    parentId, std::move(msg))), true);
+#else
+            return TSjOutcome::Event(sc.SkeletonId, std::move(msg));
+#endif
         }
 
-        void TSyncerJobTask::HandleStatusFlags(const NKikimrBlobStorage::TEvVSyncResult &record) {
-            Y_VERIFY_DEBUG_S(record.GetStatus() == NKikimrProto::OK ||
-                record.GetStatus() == NKikimrProto::ALREADY ||
-                record.GetStatus() == NKikimrProto::NODATA ||
-                record.GetStatus() == NKikimrProto::RESTART,
-                Ctx->SyncerCtx->VCtx->VDiskLogPrefix);
-            if (record.HasStatusFlags()) {
-                auto flags = static_cast<NPDisk::TStatusFlags>(record.GetStatusFlags());
-                TVDiskID fromVDisk = VDiskIDFromVDiskID(record.GetVDiskID());
-                auto vdiskOrderNum = Ctx->SyncerCtx->VCtx->Top->GetOrderNumber(fromVDisk);
-                Ctx->SyncerCtx->VCtx->GetOutOfSpaceState().Update(vdiskOrderNum, flags);
+        bool TSyncerJobTask::MarkGenerationSynced(const NKikimrBlobStorage::TEvVSyncResult& reply, const TSyncState& applied) {
+            if (Current.ReportedGeneration != VDiskId.GroupGeneration
+                    && Ctx->SyncerCtx->VCtx->Top->GType.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
+                    && (reply.GetStatus() == NKikimrProto::OK || reply.GetStatus() == NKikimrProto::ALREADY)
+                    && VDiskIDFromVDiskID(reply.GetVDiskID()) == VDiskId
+                    && SyncStateFromSyncState(reply.GetNewSyncState()).Guid == applied.Guid
+                    // Legacy peers do not advertise a SyncLog boundary during a rolling upgrade.
+                    && (!reply.HasGenerationStartLsn() || applied.SyncedLsn >= reply.GetGenerationStartLsn())) {
+                Current.ReportedGeneration = VDiskId.GroupGeneration;
+                return true;
             }
+            return false;
+        }
+
+        void TSyncerJobTask::ConfirmTailCheckpoint(const TSyncState& checkpoint) {
+            TailCheckpoint = checkpoint;
+            SetSyncState(checkpoint);
+        }
+
+        TSjOutcome TSyncerJobTask::FinishTail(ESyncStatus status, const TSyncState& completed) {
+            auto outcome = ReplyAndDie(status);
+            SetSyncState(completed);
+            return outcome;
+        }
+
+        void TSyncerJobTask::UpdatePeerStatusFlags(const TVDiskID& peer, ui32 flags) {
+            const auto& vctx = Ctx->SyncerCtx->VCtx;
+            vctx->GetOutOfSpaceState().UpdatePeer(vctx->Top->GetOrderNumber(peer), peer.GroupGeneration,
+                static_cast<NPDisk::TStatusFlags>(flags));
         }
 
         TSjOutcome TSyncerJobTask::Handle(TEvBlobStorage::TEvVSyncResult::TPtr &ev, const TActorId &parentId) {
@@ -306,6 +312,7 @@ namespace NKikimr {
                     HandleStatusFlags(record);
                     SetSyncState(newSyncState);
                     return ReplyAndDie(TSyncStatusVal::DisksSynced);
+                case NKikimrProto::RESTART:
                 case NKikimrProto::NODATA:
                     HandleStatusFlags(record);
                     PrepareToFullRecovery(newSyncState);
@@ -314,9 +321,6 @@ namespace NKikimr {
                     return ReplyAndDie(TSyncStatusVal::NotReady);
                 case NKikimrProto::BLOCKED:
                     return ReplyAndDie(TSyncStatusVal::Locked);
-                case NKikimrProto::RESTART:
-                    HandleStatusFlags(record);
-                    return HandleRestart(newSyncState);
                 default: {
                     Ctx->SyncerCtx->VCtx->Logger(NActors::NLog::PRI_ERROR, BS_SYNCER,
                            VDISKP(Ctx->SyncerCtx->VCtx->VDiskLogPrefix,
@@ -373,24 +377,8 @@ namespace NKikimr {
                 // by lsn, so we need to get them all at once and finally write the correct
                 // SyncState position.
                 Phase = EWaitLocal;
-                auto msg = std::make_unique<TEvLocalSyncData>(vdisk, OldSyncState, data);
-
-                if (Ctx->SyncerCtx->Config->EnableLocalSyncLogDataCutting) {
-                    std::unique_ptr<IActor> actor(CreateLocalSyncDataCutter(Ctx->SyncerCtx->Config,
-                            Ctx->SyncerCtx->VCtx, Ctx->SyncerCtx->SkeletonId, parentId, std::move(msg),
-                            OldSyncState));
-                    return TSjOutcome::Actor(std::move(actor), true);
-                } else {
-                    auto msg = std::make_unique<TEvLocalSyncData>(vdisk, OldSyncState, data);
-#ifdef UNPACK_LOCALSYNCDATA
-                    std::unique_ptr<IActor> actor(CreateLocalSyncDataExtractor(Ctx->SyncerCtx->VCtx, Ctx->SyncerCtx->SkeletonId,
-                            parentId, std::move(msg)));
-                    return TSjOutcome::Actor(actor.Release(), true);
-#else
-                    Y_UNUSED(parentId);
-                    return TSjOutcome::Event(Ctx->SyncerCtx->SkeletonId, std::move(msg));
-#endif
-                }
+                return WriteLocalData(vdisk, data, OldSyncState, OldSyncState, parentId,
+                        Ctx->SyncerCtx->Config->MaxSyncLogChunksInFlight);
             } else {
                 if (!EndOfStream) {
                     Ctx->SyncerCtx->VCtx->Logger(NActors::NLog::PRI_ERROR, BS_SYNCER,
@@ -411,9 +399,7 @@ namespace NKikimr {
 
             Sublog.Log() << "Handle(TEvVSyncFullResult): " << ev->Get()->ToString() << "\n";
 
-            size_t bytesReceived = ev->Get()->GetCachedByteSize();
-            Ctx->SyncerCtx->MonGroup.SyncerVSyncFullBytesReceived() += bytesReceived;
-            BytesReceived += bytesReceived;
+            BytesReceived += ev->Get()->GetCachedByteSize();
 
             const NKikimrBlobStorage::TEvVSyncFullResult &record = ev->Get()->Record;
             Y_VERIFY_S(record.GetCookie() == FullRecoverInfo->VSyncFullMsgsReceived,
@@ -436,12 +422,14 @@ namespace NKikimr {
             NKikimrProto::EReplyStatus status = record.GetStatus();
             switch (status) {
                 case NKikimrProto::OK:
+                    HandleStatusFlags(record);
                     return HandleOK(ev, syncState, parentId);
                 case NKikimrProto::RACE:
                     return ReplyAndDie(TSyncStatusVal::Race);
                 case NKikimrProto::ERROR:
                     return ReplyAndDie(TSyncStatusVal::Error);
                 case NKikimrProto::NODATA:
+                    HandleStatusFlags(record);
                     // Disk guid changed (again?) and we need to start from the beginning
                     PrepareToFullRecovery(syncState);
                     return ContinueInFullRecoveryMode();
@@ -474,17 +462,15 @@ namespace NKikimr {
                 Ctx->SyncerCtx->VCtx->VDiskLogPrefix << "msg# " << ev->Get()->ToString() <<
                 "Phase# " << EPhaseToStr(Phase) << " Log# " << Sublog.Get());
 
-            if (EndOfStream) {
-                return ReplyAndDie(TSyncStatusVal::SyncDone);
-            } else {
-                if (Phase == ETerminated) {
-                    // job timed out
-                    return ReplyAndDie(Current.LastSyncStatus);
-                } else {
-                    // continue sending requests
-                    return NextRequest();
-                }
+            if (PendingSyncState) {
+                SetSyncState(*PendingSyncState);
+                PendingSyncState.Clear();
             }
+
+            if (Phase == ETerminated) {
+                return ReplyAndDie(Current.LastSyncStatus);
+            }
+            return NextRequest();
         }
 
         TSjOutcome TSyncerJobTask::Handle(TEvFullSyncFinished::TPtr& /*ev*/) {
@@ -497,13 +483,12 @@ namespace NKikimr {
                 "Phase# " << EPhaseToStr(Phase) << " Log# " << Sublog.Get());
 
             Sublog.Log() << "Terminate: status# " << status << "\n";
-            Phase = ETerminated;
             Current.LastSyncStatus = status;
 
             // we can get job timeout or session disconnect during local write;
             // we have to wait until this write is finished (to avoid generating infinite writes)
             if (Phase == EWaitLocal) {
-                // do nothing, wait for TEvLocalSyncDataResult
+                Phase = ETerminated;
                 return TSjOutcome::Nothing();
             } else {
                 return ReplyAndDie(status);

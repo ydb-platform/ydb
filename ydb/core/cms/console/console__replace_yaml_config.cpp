@@ -7,6 +7,7 @@
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/library/yaml_config/yaml_config.h>
 #include <yql/essentials/public/issue/protos/issue_severity.pb.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 #include <ydb/core/base/appdata.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CMS_CONFIGS
@@ -178,8 +179,9 @@ public:
                 Error = true;
                 auto ev = MakeHolder<TEvConsole::TEvGenericError>();
                 ev->Record.SetYdbStatus(Ydb::StatusIds::BAD_REQUEST);
-                ErrorReason = "Unknown keys in config.";
                 Response = FillResponse(opCtx, ev, NYql::TSeverityIds::S_ERROR, ctx);
+                ErrorReason = NYql::IssuesFromMessageAsString(
+                    Response->Get<TEvConsole::TEvGenericError>()->Record.GetIssues());
             } else if (!Force) {
                 auto ev = MakeHolder<TEvConsole::TEvReplaceYamlConfigResponse>();
                 Response = FillResponse(opCtx, ev, NYql::TSeverityIds::S_WARNING, ctx);
@@ -220,8 +222,8 @@ public:
 
             Self->VolatileYamlConfigs.clear();
 
-            auto resp = MakeHolder<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(Self->MainYamlConfig, Self->DatabaseYamlConfigs);
-            ctx.Send(Self->ConfigsProvider, resp.Release());
+            ctx.Send(Self->ConfigsProvider,
+                NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(Self->MainYamlConfig, Self->DatabaseYamlConfigs));
         } else if (Error && !DryRun) {
             if (!SkipAuditLog) {
                 AuditLogReplaceConfigTransaction(
@@ -342,8 +344,9 @@ public:
                 Error = true;
                 auto ev = MakeHolder<TEvConsole::TEvGenericError>();
                 ev->Record.SetYdbStatus(Ydb::StatusIds::BAD_REQUEST);
-                ErrorReason = "Unknown keys in config.";
                 Response = FillResponse(opCtx, ev, NYql::TSeverityIds::S_ERROR, ctx);
+                ErrorReason = NYql::IssuesFromMessageAsString(
+                    Response->Get<TEvConsole::TEvGenericError>()->Record.GetIssues());
             } else if (!Force) {
                 auto ev = MakeHolder<TEvConsole::TEvReplaceYamlConfigResponse>();
                 Response = FillResponse(opCtx, ev, NYql::TSeverityIds::S_WARNING, ctx);
@@ -411,13 +414,13 @@ public:
                 .Version = Version + 1,
             };
 
-            auto resp = MakeHolder<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(
+            auto resp = NActors::MakeEventUnique<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(
                 Self->MainYamlConfig,
                 Self->DatabaseYamlConfigs,
                 Self->VolatileYamlConfigs,
                 TargetDatabase);
 
-            ctx.Send(Self->ConfigsProvider, resp.Release());
+            ctx.Send(Self->ConfigsProvider, resp.release());
         } else if (Error && !DryRun) {
             if (!SkipAuditLog) {
                 AuditLogReplaceDatabaseConfigTransaction(

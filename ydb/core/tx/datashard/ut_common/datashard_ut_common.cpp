@@ -1217,6 +1217,7 @@ std::tuple<TVector<ui64>, TTableId> CreateShardedTable(
         if (family.Name) fam->SetName(family.Name);
         if (family.Id) fam->SetId(*family.Id);
         if (family.ColumnCodec) fam->SetColumnCodec(*family.ColumnCodec);
+        if (family.ColumnCodecLevel) fam->SetColumnCodecLevel(*family.ColumnCodecLevel);
         if (family.ColumnCacheMode) fam->SetColumnCacheMode(*family.ColumnCacheMode);
         if (family.LogPoolKind) fam->MutableStorageConfig()->MutableLog()->SetPreferredPoolKind(family.LogPoolKind);
         if (family.SysLogPoolKind) fam->MutableStorageConfig()->MutableSysLog()->SetPreferredPoolKind(family.SysLogPoolKind);
@@ -1564,7 +1565,8 @@ void ApplyChanges(
 TRowVersion CommitWrites(
         TTestActorRuntime& runtime,
         const TVector<TString>& tables,
-        ui64 writeTxId)
+        ui64 writeTxId,
+        TEvTxUserProxy::TEvProposeTransactionStatus::EStatus expected)
 {
     TActorId sender = runtime.AllocateEdgeActor();
 
@@ -1581,8 +1583,8 @@ TRowVersion CommitWrites(
     auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
     const auto& record = ev->Get()->Record;
     auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(record.GetStatus());
-    Y_ENSURE(status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete,
-        "Unexpected status " << status);
+    Y_ENSURE(status == expected,
+        "Unexpected status " << status << ", expected " << expected);
 
     auto step = record.GetStep();
     auto txId = record.GetTxId();
@@ -1595,9 +1597,10 @@ TRowVersion CommitWrites(
 TRowVersion CommitWrites(
         Tests::TServer::TPtr server,
         const TVector<TString>& tables,
-        ui64 writeTxId)
+        ui64 writeTxId,
+        TEvTxUserProxy::TEvProposeTransactionStatus::EStatus expected)
 {
-    return CommitWrites(*server->GetRuntime(), tables, writeTxId);
+    return CommitWrites(*server->GetRuntime(), tables, writeTxId, expected);
 }
 
 ui64 AsyncDropTable(
@@ -1658,6 +1661,24 @@ ui64 AsyncSplitTable(
     NKikimrMiniKQL::TValue protoKey;
     protoKey.SetUint32(splitKey);
     return AsyncSplitTable(server, sender, path, sourceTablet, std::move(protoKey));
+}
+
+ui64 AsyncSplitTableAtKeys(
+        Tests::TServer::TPtr server,
+        TActorId sender,
+        const TString& path,
+        ui64 sourceTablet,
+        const TVector<ui32>& splitKeys)
+{
+    auto request = SchemeTxTemplate(NKikimrSchemeOp::ESchemeOpSplitMergeTablePartitions);
+    auto& desc = *request->Record.MutableTransaction()->MutableModifyScheme()->MutableSplitMergeTablePartitions();
+    desc.SetTablePath(path);
+    desc.AddSourceTabletId(sourceTablet);
+    for (ui32 splitKey : splitKeys) {
+        desc.AddSplitBoundary()->MutableKeyPrefix()->AddTuple()->MutableOptional()->SetUint32(splitKey);
+    }
+
+    return RunSchemeTx(*server->GetRuntime(), std::move(request), sender, true);
 }
 
 ui64 AsyncMergeTable(
@@ -1764,6 +1785,7 @@ ui64 AsyncSetColumnFamily(
     auto fam = desc.MutablePartitionConfig()->AddColumnFamilies();
     if (family.Name) fam->SetName(family.Name);
     if (family.ColumnCodec) fam->SetColumnCodec(*family.ColumnCodec);
+    if (family.ColumnCodecLevel) fam->SetColumnCodecLevel(*family.ColumnCodecLevel);
     if (family.ColumnCacheMode) fam->SetColumnCacheMode(*family.ColumnCacheMode);
     if (family.LogPoolKind) fam->MutableStorageConfig()->MutableLog()->SetPreferredPoolKind(family.LogPoolKind);
     if (family.SysLogPoolKind) fam->MutableStorageConfig()->MutableSysLog()->SetPreferredPoolKind(family.SysLogPoolKind);
@@ -1789,6 +1811,7 @@ ui64 AsyncAlterColumnFamily(
     if (family.Name) fam->SetName(family.Name);
     if (family.Id) fam->SetId(*family.Id);
     if (family.ColumnCodec) fam->SetColumnCodec(*family.ColumnCodec);
+    if (family.ColumnCodecLevel) fam->SetColumnCodecLevel(*family.ColumnCodecLevel);
     if (family.ColumnCacheMode) fam->SetColumnCacheMode(*family.ColumnCacheMode);
     if (family.DataPoolKind) {
         auto* data = fam->MutableStorageConfig()->MutableData();
@@ -1942,6 +1965,13 @@ ui64 AsyncAlterAddStream(
     desc.MutableStreamDescription()->SetSchemaChanges(streamDesc.SchemaChanges);
     desc.MutableStreamDescription()->SetUserSIDs(streamDesc.UserSIDs);
     desc.MutableStreamDescription()->SetTraceIds(streamDesc.TraceIds);
+    desc.MutableStreamDescription()->SetCompression(streamDesc.Compression);
+    if (streamDesc.CompressionLevel) {
+        desc.MutableStreamDescription()->SetCompressionLevel(streamDesc.CompressionLevel);
+    }
+    if (streamDesc.TopicPartitions) {
+        desc.SetTopicPartitions(streamDesc.TopicPartitions);
+    }
     if (streamDesc.ResolvedTimestamps) {
         desc.MutableStreamDescription()->SetResolvedTimestampsIntervalMs(streamDesc.ResolvedTimestamps->MilliSeconds());
     }
@@ -2734,8 +2764,10 @@ namespace {
                     break
 
             switch (parser.GetPrimitiveType()) {
+            PRINT_PRIMITIVE(Uint16);
             PRINT_PRIMITIVE(Uint32);
             PRINT_PRIMITIVE(Uint64);
+            PRINT_PRIMITIVE(Int16);
             PRINT_PRIMITIVE(Int32);
             PRINT_PRIMITIVE(Int64);
             PRINT_PRIMITIVE(Date);

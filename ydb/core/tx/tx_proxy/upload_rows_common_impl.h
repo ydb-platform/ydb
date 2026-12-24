@@ -1,5 +1,7 @@
 #pragma once
 
+#include "upload_rows.h"
+
 #include <ydb/core/actorlib_impl/long_timer.h>
 
 #include <ydb/core/tx/long_tx_service/public/events.h>
@@ -14,11 +16,14 @@
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+#include "upload_workload_manager.h"
+#include <ydb/core/tx/data_events/common/error_codes.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_proxy/upload_rows_counters.h>
 #include <ydb/core/util/backoff.h>
 #include <ydb/core/formats/arrow/accessor/abstract/constructor.h>
+#include <ydb/core/tx/columnshard/engines/scheme/defaults/protos/data.pb.h>
 #include <ydb/core/formats/arrow/size_calcer.h>
 
 #include <library/cpp/monlib/dynamic_counters/counters.h>
@@ -27,10 +32,13 @@
 
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 #include <ydb/public/api/protos/ydb_value.pb.h>
+#include <ydb/services/workload_manager/events.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 
 #include <boost/container_hash/hash_fwd.hpp>
 #include <util/generic/size_literals.h>
@@ -106,7 +114,8 @@ void DoLongTxWriteSameMailbox(const TActorContext& ctx, const TActorId& replyTo,
     std::shared_ptr<const NSchemeCache::TSchemeCacheNavigate> navigateResult, std::shared_ptr<arrow::RecordBatch> batch,
     std::shared_ptr<NYql::TIssues> issues,
     TIntrusivePtr<NACLib::TUserContext> userCtx, bool forceNoFlowControl = false,
-    TInstant deadline = TInstant::Max(), TDuration operationTimeout = TDuration::Seconds(5 * 60));
+    TInstant deadline = TInstant::Max(), TDuration operationTimeout = TDuration::Seconds(5 * 60),
+    const TWorkloadManagerContext& workloadManagerContext = {});
 
 template <NKikimrServices::TActivity::EType DerivedActivityType>
 class TUploadRowsBase : public TActorBootstrapped<TUploadRowsBase<DerivedActivityType>> {
@@ -132,6 +141,7 @@ private:
     };
 
     TIntrusivePtr<NACLib::TUserContext> UserCtx;
+    TUploadWorkloadManager WorkloadManager;
     TActorId SchemeCache;
     TActorId LeaderPipeCache;
     TDuration Timeout;
@@ -188,10 +198,13 @@ protected:
     THashMap<TString, NScheme::TTypeInfo> ColumnsToConvertInplace;
 
     bool WriteToTableShadow = false;
+    std::optional<TColumnBuildTarget> ColumnBuild;
+    NKikimrTxDataShard::TIndexBuildUploadFence IndexBuildUploadFence;
     bool AllowWriteToPrivateTable = false;
     bool AllowWriteToIndexImplTable = false;
     bool DisableChangeCollection = false;
     bool DiskQuotaExceeded = false;
+    std::optional<bool> StorageSpaceExhausted;
     bool UpsertIfExists = false;
 
     TBackoff Backoff = TBackoff(5, TDuration::Seconds(1), TDuration::Seconds(15));
@@ -217,6 +230,7 @@ public:
                              TIntrusivePtr<NACLib::TUserContext> userCtx,
                              TDuration timeout = TDuration::Max(),
                              bool diskQuotaExceeded = false,
+                             std::optional<bool> storageSpaceExhausted = std::nullopt,
                              NWilson::TSpan span = {})
         : TBase()
         , UserCtx(userCtx)
@@ -226,6 +240,7 @@ public:
         , Status(Ydb::StatusIds::SUCCESS)
         , UploadCountersGuard(UploadCounters.BuildGuard(TMonotonic::Now()))
         , DiskQuotaExceeded(diskQuotaExceeded)
+        , StorageSpaceExhausted(storageSpaceExhausted)
         , Rows(std::move(rows))
         , Span(std::move(span))
     {}
@@ -233,10 +248,14 @@ public:
     void Bootstrap(const NActors::TActorContext& ctx) {
         StartTime = TAppData::TimeProvider->Now();
         OnBeforeStart(ctx);
+        AuditContextStart();
+        TimeoutTimerActorId = CreateLongTimer(ctx, Timeout,
+            new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup(static_cast<ui64>(EWakeupTags::Timeout))));
         ResolveTable(GetTable(), ctx);
     }
 
     void Die(const NActors::TActorContext& ctx) override {
+        WorkloadManager.Cleanup(ctx, TAppData::TimeProvider->Now() - StartTime, TDuration::Seconds(this->GetElapsedTicksAsSeconds()));
         for (auto& pr : ShardUploadRetryStates) {
             if (pr.second.SentOverloadSeqNo) {
                 auto* msg = new TEvDataShard::TEvOverloadUnsubscribe(pr.second.SentOverloadSeqNo);
@@ -294,6 +313,9 @@ private:
 
     virtual const TString& GetDatabase() const = 0;
     virtual const TString& GetTable() const = 0;
+    virtual std::optional<NWorkloadManager::TBulkUpsertContext> GetBulkUpsertContext() const {
+        return std::nullopt;
+    }
     virtual bool CheckAccess(TString& errorMessage) = 0;
     virtual TConclusion<TVector<std::pair<TString, Ydb::Type>>> GetRequestColumns() const = 0;
     virtual bool ExtractRows(TString& errorMessage) = 0;
@@ -336,6 +358,15 @@ private:
 
             default:
                 break;
+        }
+    }
+
+    STFUNC(StateWaitWorkloadManagerAdmission) {
+        switch (ev->GetTypeRewrite()) {
+            HFunc(NWorkloadManager::TEvContinueRequest, Handle);
+            HFunc(TEvents::TEvUndelivered, HandleWorkloadManagerUndelivered);
+            CFunc(TEvents::TSystem::Wakeup, HandleTimeout);
+            HFunc(TEvents::TEvPoison, Handle);
         }
     }
 
@@ -386,10 +417,9 @@ private:
         return TConclusionStatus::Success();
     }
 
-    [[nodiscard]] TConclusionStatus BuildSchema(const NActors::TActorContext& ctx, bool makeYqbSchema, bool isColumnTable) {
-        Y_UNUSED(ctx);
+    [[nodiscard]] TConclusionStatus BuildSchema(const NActors::TActorContext& ctx, bool makeYqbSchema, bool isColumnTable, Ydb::StatusIds::StatusCode& errorStatus) {
         Y_ABORT_UNLESS(ResolveNamesResult);
-        AFL_VERIFY(ResolveNamesResult->ResultSet.size() == 1);
+        YDB_LOG_VERIFY(ResolveNamesResult->ResultSet.size() == 1);
 
         auto& entry = ResolveNamesResult->ResultSet.front();
 
@@ -403,6 +433,8 @@ private:
         SrcColumns.reserve(entry.Columns.size());
         THashSet<TString> HasInternalConversion;
 
+        const bool disablePgCompatibility = DerivedActivityType == NKikimrServices::TActivity::GRPC_REQ
+            && AppData(ctx)->FeatureFlags.GetDisablePgCompatibility();
         const bool fillBuildInProgressColumns = AllowWriteToPrivateTable && AllowWriteToIndexImplTable && !IsIndexImplTable;
         const bool isPublicBulkUpsert = !AllowWriteToPrivateTable && !AllowWriteToIndexImplTable;
 
@@ -435,10 +467,14 @@ private:
                 defaultColumnsLeft.insert(name);
             }
 
-            if (colInfo.IsDefaultFromExpression() && colInfo.DefaultExpression->Stored && isPublicBulkUpsert) {
-                return TConclusionStatus::Fail(TStringBuilder()
-                    << "Bulk upsert is not supported for tables with STORED generated columns: column "
-                    << name);
+            if (colInfo.IsDefaultFromExpression()) {
+                if (isPublicBulkUpsert && colInfo.DefaultExpression->IsGenerated() && colInfo.DefaultExpression->Stored) {
+                    return TConclusionStatus::Fail(TStringBuilder()
+                        << "Bulk upsert is not supported for tables with STORED generated columns: column "
+                        << name);
+                } else if (colInfo.DefaultExpression->Writable) {
+                    defaultColumnsLeft.insert(name);
+                }
             }
         }
 
@@ -453,6 +489,9 @@ private:
                     if (accessor->HasInternalConversion()) {
                         HasInternalConversion.emplace(name);
                     }
+                }
+                if (colInfo.HasDefaultValue() && colInfo.GetDefaultValue().HasScalar()) {
+                    defaultColumnsLeft.insert(name);
                 }
             }
         }
@@ -490,9 +529,13 @@ private:
                     << "Column " << name << " is a virtual generated column and its value cannot be set explicitly");
             }
 
-            TString columnTypeName = NScheme::TypeName(ci.PType, ci.PTypeMod);
-
             const Ydb::Type& typeInProto = (*reqColumns)[pos].second;
+            if (disablePgCompatibility && (typeInProto.has_pg_type() || ci.PType.GetTypeId() == NScheme::NTypeIds::Pg)) {
+                errorStatus = Ydb::StatusIds::BAD_REQUEST;
+                return TConclusionStatus::Fail(TStringBuilder() << "PostgreSQL compatibility is disabled for column '" << name << "'");
+            }
+
+            TString columnTypeName = NScheme::TypeName(ci.PType, ci.PTypeMod);
 
             TString parseProtoError;
             NScheme::TTypeInfoMod inTypeInfoMod;
@@ -568,6 +611,14 @@ private:
                 ValueColumnPositions.emplace_back(TFieldDescription{ci.Id, ci.Name, (ui32)pos, ci.PType, pgTypeMod, notNull, ci.SetNotNullInProgress});
                 ValueColumnNames.emplace_back(ci.Name);
                 ValueColumnTypes.emplace_back(ci.PType);
+            }
+        }
+
+        if (ColumnBuild) {
+            const bool matchesValueColumns = ValueColumnPositions.size() == 1
+                && ValueColumnPositions.front().ColId == ColumnBuild->ColumnId;
+            if (!ColumnBuild->BuildId || !ColumnBuild->ColumnId || isColumnTable || !matchesValueColumns) {
+                return TConclusionStatus::Fail("Generated-column build target changed");
             }
         }
 
@@ -693,8 +744,6 @@ private:
 
         Span && Span.Event("ResolveTable", {{"table", table}});
 
-        AuditContextStart();
-
         TAutoPtr<NSchemeCache::TSchemeCacheNavigate> request(new NSchemeCache::TSchemeCacheNavigate());
         request->DatabaseName = GetDatabase();
 
@@ -709,9 +758,6 @@ private:
         entry.ShowPrivatePath = AllowWriteToPrivateTable;
         request->ResultSet.emplace_back(entry);
         ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySet(request), 0, 0, Span.GetTraceId());
-
-        TimeoutTimerActorId = CreateLongTimer(ctx, Timeout,
-            new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup(static_cast<ui64>(EWakeupTags::Timeout))));
 
         TBase::Become(&TThis::StateWaitResolveTable);
     }
@@ -749,7 +795,6 @@ private:
     }
 
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev, const TActorContext& ctx) {
-        Span && Span.Event("DataSerialization");
         const NSchemeCache::TSchemeCacheNavigate& request = *ev->Get()->Request;
 
         Y_ABORT_UNLESS(request.ResultSet.size() == 1);
@@ -759,8 +804,17 @@ private:
             return ReplyWithError(entry.Status, ctx);
         }
 
+        if (IndexBuildUploadFence.HasTargetTableId() &&
+                entry.TableId.PathId != TPathId::FromProto(IndexBuildUploadFence.GetTargetTableId())) {
+            return ReplyWithError(Ydb::StatusIds::PRECONDITION_FAILED, "Index build upload destination table changed", ctx);
+        }
+
+        // Admission resumed. The prepared upload schema belongs to the original table version.
+        if (WorkloadManager.IsAdmitted() && entry.TableId != ResolveNamesResult->ResultSet.front().TableId) {
+            return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, "Table changed during workload manager admission", ctx);
+        }
+
         TableKind = entry.Kind;
-        const bool isColumnTable = (TableKind == NSchemeCache::TSchemeCacheNavigate::KindColumnTable);
         IsIndexImplTable = (entry.TableKind != NSchemeCache::ETableKind::KindRegularTable);
 
         if (entry.TableId.IsSystemView() || entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindSysView) {
@@ -768,32 +822,87 @@ private:
         }
 
         // TODO: fast fail for all tables?
-        if (isColumnTable && HasAppData() && !AppDataVerified().ColumnShardConfig.GetProxyWritingEnabled()) {
+        if (IsColumnTable() && HasAppData() && !AppDataVerified().ColumnShardConfig.GetProxyWritingEnabled()) {
             return ReplyWithError(TUploadStatus(Ydb::StatusIds::UNAVAILABLE, TUploadStatus::ECustomSubcode::DELIVERY_PROBLEM,
                                       "cannot perform writes: disabled by config"),
                 ctx);
         }
-        if (isColumnTable && DiskQuotaExceeded) {
-            return ReplyWithError(TUploadStatus(Ydb::StatusIds::UNAVAILABLE, TUploadStatus::ECustomSubcode::DISK_QUOTA_EXCEEDED,
-                                      "cannot perform writes: database is out of disk space"),
-                ctx);
+        if (IsColumnTable() && (DiskQuotaExceeded || StorageSpaceExhausted.value_or(false))) {
+            if (!StorageSpaceExhausted.has_value()) {
+                return ReplyWithError(TUploadStatus(Ydb::StatusIds::UNAVAILABLE, TUploadStatus::ECustomSubcode::DISK_QUOTA_EXCEEDED,
+                    "cannot perform writes: database is out of disk space"), ctx);
+            }
+            namespace NError = NEvWrite::NErrorCodes;
+            const auto subcode = DiskQuotaExceeded ? TUploadStatus::ECustomSubcode::DISK_QUOTA_EXCEEDED
+                                                   : TUploadStatus::ECustomSubcode::STORAGE_SPACE_EXHAUSTED;
+            const TUploadStatus status(Ydb::StatusIds::UNAVAILABLE, subcode,
+                NError::DatabaseSpaceErrorMessage(DiskQuotaExceeded, *StorageSpaceExhausted));
+            return ReplyWithError(status, ctx, NError::DatabaseSpaceIssues(DiskQuotaExceeded, *StorageSpaceExhausted));
         }
 
-        ResolveNamesResult.reset(ev->Get()->Request.Release());
-
         TString errorMessage;
+        ResolveNamesResult.reset(ev->Get()->Request.Release());
+        if (!CheckAccess(errorMessage)) {
+            return ReplyWithError(Ydb::StatusIds::UNAUTHORIZED, errorMessage, ctx);
+        }
+        if (WorkloadManager.IsAdmitted()) {
+            return ContinueAfterResolve(ctx);
+        }
+
         if (!ValidateTable(errorMessage)) {
             return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, errorMessage, ctx);
         }
 
-        bool makeYdbSchema = isColumnTable || (GetSourceType() != EUploadSource::ProtoValues);
+        bool makeYdbSchema = IsColumnTable() || (GetSourceType() != EUploadSource::ProtoValues);
         {
-            auto conclusion = BuildSchema(ctx, makeYdbSchema, isColumnTable);
+            auto errorStatus = Ydb::StatusIds::SCHEME_ERROR;
+            auto conclusion = BuildSchema(ctx, makeYdbSchema, IsColumnTable(), errorStatus);
             if (conclusion.IsFail()) {
-                return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, conclusion.GetErrorMessage(), ctx);
+                return ReplyWithError(errorStatus, conclusion.GetErrorMessage(), ctx);
             }
         }
 
+        auto error = WorkloadManager.StartBulkUpsert(ctx, {
+            .Database = GetDatabase(),
+            .Domain = entry.DomainInfo.Get(),
+            .GetBulkUpsertContext = [this] { return GetBulkUpsertContext(); },
+            .Span = Span,
+        });
+        if (error) {
+            return ReplyWithError(*error, ctx);
+        }
+        if (WorkloadManager.IsWaiting()) {
+            TBase::Become(&TThis::StateWaitWorkloadManagerAdmission);
+            return;
+        }
+        ContinueAfterResolve(ctx);
+    }
+
+    bool IsColumnTable() const {
+        return TableKind == NSchemeCache::TSchemeCacheNavigate::KindColumnTable;
+    }
+
+    void Handle(NWorkloadManager::TEvContinueRequest::TPtr& ev, const TActorContext& ctx) {
+        const auto& response = *ev->Get();
+        if (!WorkloadManager.OnReply(response)) {
+            for (const auto& issue : response.Issues) {
+                RaiseIssue(issue);
+            }
+            return ReplyWithResult(response.Status, ctx);
+        }
+
+        ResolveTable(GetTable(), ctx);
+    }
+
+    void HandleWorkloadManagerUndelivered(TEvents::TEvUndelivered::TPtr& ev, const TActorContext& ctx) {
+        if (WorkloadManager.OnUndelivered(*ev->Get(), ctx)) {
+            ResolveTable(GetTable(), ctx);
+        }
+    }
+
+    void ContinueAfterResolve(const TActorContext& ctx) {
+        Span && Span.Event("DataSerialization");
+        TString errorMessage;
         switch (GetSourceType()) {
             case EUploadSource::ProtoValues:
             {
@@ -801,7 +910,7 @@ private:
                     return ReplyWithError(Ydb::StatusIds::BAD_REQUEST, errorMessage, ctx);
                 }
 
-                if (isColumnTable) {
+                if (IsColumnTable()) {
                     // TUploadRowsRPCPublic::ExtractBatch() - converted JsonDocument, DynNumbers, ...
                     if (!ExtractBatch(errorMessage)) {
                         return ReplyWithError(Ydb::StatusIds::BAD_REQUEST, errorMessage, ctx);
@@ -822,7 +931,7 @@ private:
             case EUploadSource::ArrowBatch:
             case EUploadSource::CSV:
             {
-                if (isColumnTable) {
+                if (IsColumnTable()) {
                     // TUploadColumnsRPCPublic::ExtractBatch() - NOT converted JsonDocument, DynNumbers, ...
                     if (!ExtractBatch(errorMessage)) {
                         return ReplyWithError(Ydb::StatusIds::BAD_REQUEST, errorMessage, ctx);
@@ -880,7 +989,7 @@ private:
 
         if (TableKind == NSchemeCache::TSchemeCacheNavigate::KindTable) {
             ResolveShards(ctx);
-        } else if (isColumnTable) {
+        } else if (IsColumnTable()) {
             // Batch is already converted
             WriteToColumnTable(ctx);
         } else {
@@ -890,10 +999,6 @@ private:
 
     void WriteToColumnTable(const NActors::TActorContext& ctx) {
         UploadCountersGuard.OnWritingStarted();
-        TString accessCheckError;
-        if (!CheckAccess(accessCheckError)) {
-            return ReplyWithError(Ydb::StatusIds::UNAUTHORIZED, accessCheckError, ctx);
-        }
         if (IsIndexImplTable && !AllowWriteToIndexImplTable) {
             return ReplyWithError(
                 Ydb::StatusIds::BAD_REQUEST,
@@ -1020,7 +1125,7 @@ private:
         TString dedupId = ToString(batchNo);
         DoLongTxWriteSameMailbox(
             ctx, ctx.SelfID, LongTxId, dedupId, GetDatabase(), GetTable(), ResolveNamesResult, Batch, Issues, UserCtx, false,
-            Deadline(), Timeout);
+            Deadline(), Timeout, WorkloadManager.GetContext());
     }
 
     void RollbackLongTx(const TActorContext& ctx) {
@@ -1166,15 +1271,18 @@ private:
             return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, "unknown table", ctx);
         }
 
-        TString accessCheckError;
-        if (!CheckAccess(accessCheckError)) {
-            return ReplyWithError(Ydb::StatusIds::UNAUTHORIZED, accessCheckError, ctx);
-        }
         if (IsIndexImplTable && !AllowWriteToIndexImplTable) {
             return ReplyWithError(
                 Ydb::StatusIds::BAD_REQUEST,
                 "Writing to index implementation tables is not allowed.",
                 ctx);
+        }
+
+        const auto& partitions = GetKeyRange()->GetPartitions();
+        if (ColumnBuild && ColumnBuild->SourceTabletId &&
+            (partitions.size() != 1 || partitions.front().ShardId != ColumnBuild->SourceTabletId))
+        {
+            return ReplyWithError(Ydb::StatusIds::UNAVAILABLE, "Generated-column build source partition changed", ctx);
         }
 
         auto getShardsString = [] (const TVector<TKeyDesc::TPartitionInfo>& partitions) {
@@ -1193,6 +1301,12 @@ private:
         MakeShardRequests(ctx);
     }
 
+    static void AddUploadRow(NKikimrTxDataShard::TEvUploadRowsRequest& record, const TSerializedCellVec& key, const TString& value) {
+        auto* row = record.HasFencedRows() ? record.MutableFencedRows()->AddRows() : record.AddRows();
+        row->SetKeyColumns(key.GetBuffer());
+        row->SetValueColumns(value);
+    }
+
     void RetryShardRequest(ui64 shardId, TShardUploadRetryState* state, const TActorContext& ctx) {
         Y_ABORT_UNLESS(ShardRepliesLeft.contains(shardId));
 
@@ -1202,9 +1316,7 @@ private:
             UserCtx->SerializeToEvent(ev->Record);
         }
         for (const auto& pr : state->Rows) {
-            auto* row = ev->Record.AddRows();
-            row->SetKeyColumns(pr.first.GetBuffer());
-            row->SetValueColumns(pr.second);
+            AddUploadRow(ev->Record, pr.first, pr.second);
         }
 
         // Mark our request as supporting overload subscriptions
@@ -1268,8 +1380,17 @@ private:
                 if (UpsertIfExists) {
                     ev->Record.SetUpsertIfExists(true);
                 }
+                if (ColumnBuild) {
+                    auto& target = *ev->Record.MutableFillIfUnset();
+                    target.SetBuildIndexId(ColumnBuild->BuildId);
+                    target.SetColumnId(ColumnBuild->ColumnId);
+                }
                 if (DisableChangeCollection) {
                     ev->Record.SetDisableChangeCollection(true);
+                }
+                WorkloadManager.ApplyToShardRequest(ev->Record);
+                if (IndexBuildUploadFence.HasGeneration()) {
+                    ev->Record.MutableFencedRows()->MutableFence()->CopyFrom(IndexBuildUploadFence);
                 }
                 // Copy protobuf settings without rows
                 retryState->Headers = ev->Record;
@@ -1278,9 +1399,7 @@ private:
             auto keyColumns = keyValue.first;
             auto valueColumns = keyValue.second;
 
-            auto* row = ev->Record.AddRows();
-            row->SetKeyColumns(keyColumns.GetBuffer());
-            row->SetValueColumns(valueColumns);
+            AddUploadRow(ev->Record, keyColumns, valueColumns);
 
             // We expect to keep a reference to existing key and value data here
             uploadRetryStates[shardIdx]->Rows.emplace_back(std::move(keyColumns), std::move(valueColumns));
@@ -1375,6 +1494,11 @@ private:
             {"error", shardResponse.GetErrorDescription()});
 
         if (shardResponse.GetStatus() == NKikimrTxDataShard::TError::OK) {
+            if (IndexBuildUploadFence.HasGeneration() && !shardResponse.GetFencedRowsApplied()) {
+                return ReplyWithError(
+                    TUploadStatus(Ydb::StatusIds::UNAVAILABLE, "Destination DataShard does not support fenced index uploads"),
+                    ctx, NYql::TIssuesIds::KIKIMR_UNSUPPORTED);
+            }
             ShardUploadRetryStates.erase(shardId);
         } else {
             if (auto* state = ShardUploadRetryStates.FindPtr(shardId)) {
@@ -1390,9 +1514,17 @@ private:
             }
 
             if (!ev->Get()->IsRetriableError() || !Backoff.HasMore()) {
-                return ReplyWithError(
-                    TUploadStatus(static_cast<NKikimrTxDataShard::TError::EKind>(shardResponse.GetStatus()),
-                    shardResponse.GetErrorDescription()), ctx);
+                const auto kind = static_cast<NKikimrTxDataShard::TError::EKind>(shardResponse.GetStatus());
+                const TUploadStatus status(kind, shardResponse.GetErrorDescription());
+                if (shardResponse.IssuesSize()) {
+                    NYql::TIssues issues;
+                    NYql::IssuesFromMessage(shardResponse.GetIssues(), issues);
+                    return ReplyWithError(status, ctx, issues);
+                }
+                if (kind == NKikimrTxDataShard::TError::DATABASE_STORAGE_SPACE_EXHAUSTED) {
+                    return ReplyWithError(status, ctx, NEvWrite::NErrorCodes::DatabaseSpaceIssues(false, true));
+                }
+                return ReplyWithError(status, ctx);
             }
 
             ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(GetKeyRange()->TableId, TActorId()), 0, 0, Span.GetTraceId());
@@ -1496,12 +1628,21 @@ private:
         return ReplyWithError(TUploadStatus(code, errorMessage), ctx);
     }
 
-    void ReplyWithError(const TUploadStatus& status, const TActorContext& ctx) {
-        AFL_VERIFY(status.GetCode() != Ydb::StatusIds::SUCCESS);
+    void ReplyWithError(const TUploadStatus& status, const TActorContext& ctx,
+                        NYql::TIssueCode issueCode = NYql::TIssuesIds::DEFAULT_ERROR) {
+        NYql::TIssue issue(LogPrefix() << status.GetErrorMessage());
+        issue.SetCode(issueCode, NYql::TSeverityIds::S_ERROR);
+        ReplyWithError(status, ctx, {issue});
+    }
+
+    void ReplyWithError(const TUploadStatus& status, const TActorContext& ctx, const NYql::TIssues& issues) {
+        YDB_LOG_VERIFY(status.GetCode() != Ydb::StatusIds::SUCCESS);
         YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Error",
             {"logPrefix", LogPrefix()},
             {"error", status.GetErrorMessage()});
-        RaiseIssue(NYql::TIssue(LogPrefix() << status.GetErrorMessage()));
+        for (const auto& issue : issues) {
+            RaiseIssue(issue);
+        }
         ReplyWithResult(status, ctx);
     }
 

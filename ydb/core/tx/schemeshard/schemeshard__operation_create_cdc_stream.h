@@ -2,10 +2,13 @@
 
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+
+#include <optional>
 
 namespace NKikimr::NSchemeShard::NCdc {
 
@@ -21,7 +24,8 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     const TString& tableName,
     const TString& streamName,
     bool acceptExisted,
-    bool restore = false);
+    const TCdcStreamAccess& access = {},
+    bool isAsyncReplication = false);
 
 void DoCreateStreamImpl(
     TVector<ISubOperation::TPtr>& result,
@@ -29,7 +33,8 @@ void DoCreateStreamImpl(
     const TOperationId& opId,
     const TPath& tablePath,
     const bool acceptExisted,
-    const bool initialScan);
+    const bool initialScan,
+    const TCdcStreamAccess& access = {});
 
 void DoCreateStream(
     TVector<ISubOperation::TPtr>& result,
@@ -38,20 +43,30 @@ void DoCreateStream(
     const TPath& workingDirPath,
     const TPath& tablePath,
     const bool acceptExisted,
-    const bool initialScan);
+    const bool initialScan,
+    const TCdcStreamAccess& access = {});
+
+std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> ChoosePartitioningMode(
+    const NKikimrSchemeOp::TCreateCdcStream& op,
+    const TFeatureFlags& featureFlags);
 
 struct TCdcPqPartParams {
     ui32 TotalGroupCount = 0;
     ui32 PartitionPerTablet = 2;
     bool ReplicationAutoPartitioning = false;
+    bool KeyRangeAutoPartitioning = false;
     ui32 MinPartitionCount = 0;
     ui32 MaxPartitionCount = 0;
+
+    // PQ tablets and the PQ balancer
+    ui64 ShardsToCreate() const;
 };
 
 // Decides the changefeed topic shape from the source table size.
 // Replication autopartitioning caps max at maxShardsInPath and min at that limit / 4.
 // An explicit TopicPartitions stays the initial count and the strategy minimum, capped by that max.
-TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op, ui64 tablePartitionCount, ui64 maxShardsInPath);
+TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op, ui64 tablePartitionCount,
+    ui64 maxShardsInPath, const TFeatureFlags& featureFlags);
 
 void DoCreatePqPart(
     TVector<ISubOperation::TPtr>& result,

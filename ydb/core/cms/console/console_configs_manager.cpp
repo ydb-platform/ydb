@@ -34,7 +34,7 @@ void TConfigsManager::ClearState()
 void TConfigsManager::SetConfig(const NKikimrConsole::TConfigsConfig &config)
 {
     Config.Parse(config);
-    Send(ConfigsProvider, new TConfigsProvider::TEvPrivate::TEvSetConfig(Config));
+    Send(ConfigsProvider, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvSetConfig>(Config));
 }
 
 bool TConfigsManager::CheckConfig(const NKikimrConsole::TConfigsConfig &config,
@@ -340,7 +340,7 @@ void TConfigsManager::Bootstrap(const TActorContext &ctx)
 
     ui32 item = (ui32)NKikimrConsole::TConfigItem::AllowEditYamlInUiItem;
     ctx.Send(MakeConfigsDispatcherID(SelfId().NodeId()),
-             new TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest(item));
+             NActors::NewEvent<TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(item));
 }
 
 void TConfigsManager::Handle(TEvConsole::TEvConfigNotificationRequest::TPtr &ev,
@@ -382,8 +382,8 @@ void TConfigsManager::ApplyPendingConfigModifications(const TActorContext &ctx,
     PendingConfigModifications.ApplyTo(ConfigIndex);
 
     YDB_LOG_TRACE_CTX(ctx, "Send configs update to configs provider");
-    auto req = MakeHolder<TConfigsProvider::TEvPrivate::TEvUpdateConfigs>(PendingConfigModifications, ev);
-    ctx.Send(ConfigsProvider, req.Release());
+    ctx.Send(ConfigsProvider,
+        NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateConfigs>(PendingConfigModifications, ev));
 
     PendingConfigModifications.Clear();
 }
@@ -417,8 +417,8 @@ void TConfigsManager::ApplyPendingSubscriptionModifications(const TActorContext 
     }
 
     YDB_LOG_TRACE_CTX(ctx, "Send subscriptions update to configs provider");
-    auto req = MakeHolder<TConfigsProvider::TEvPrivate::TEvUpdateSubscriptions>(PendingSubscriptionModifications, ev);
-    ctx.Send(ConfigsProvider, req.Release());
+    ctx.Send(ConfigsProvider,
+        NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateSubscriptions>(PendingSubscriptionModifications, ev));
 
     PendingSubscriptionModifications.Clear();
 }
@@ -1228,10 +1228,9 @@ void TConfigsManager::Handle(TEvConsole::TEvAddVolatileConfigRequest::TPtr &ev, 
 
             VolatileYamlConfigs.try_emplace(id, cfg);
 
-            auto resp = MakeHolder<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(
+            ctx.Send(ConfigsProvider, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(
                 MainYamlConfig,
-                VolatileYamlConfigs);
-            ctx.Send(ConfigsProvider, resp.Release());
+                VolatileYamlConfigs));
         } else if (auto it = VolatileYamlConfigs.find(id); it == VolatileYamlConfigs.end() || it->second != cfg) {
             ythrow yexception() << "Config already exists";
         }
@@ -1282,10 +1281,9 @@ void TConfigsManager::Handle(TEvConsole::TEvRemoveVolatileConfigRequest::TPtr &e
             ythrow yexception() << "Incorrect id('s)";
         }
 
-        auto resp = MakeHolder<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(
+        ctx.Send(ConfigsProvider, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(
             MainYamlConfig,
-            VolatileYamlConfigs);
-        ctx.Send(ConfigsProvider, resp.Release());
+            VolatileYamlConfigs));
 
         auto response = MakeHolder<TEvConsole::TEvRemoveVolatileConfigResponse>();
         ctx.Send(ev->Sender, response.Release());
@@ -1306,18 +1304,18 @@ void TConfigsManager::Handle(TEvInterconnect::TEvNodesInfo::TPtr &ev, const TAct
 
 void TConfigsManager::Handle(TEvPrivate::TEvStateLoaded::TPtr &/*ev*/, const TActorContext &ctx)
 {
-    ctx.Send(ConfigsProvider, new TConfigsProvider::TEvPrivate::TEvSetConfigs(ConfigIndex.GetConfigItems()));
-    ctx.Send(ConfigsProvider, new TConfigsProvider::TEvPrivate::TEvSetSubscriptions(SubscriptionIndex.GetSubscriptions()));
-    ctx.Send(GetNameserviceActorId(), new TEvInterconnect::TEvListNodes());
+    ctx.Send(ConfigsProvider, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvSetConfigs>(ConfigIndex.GetConfigItems()));
+    ctx.Send(ConfigsProvider, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvSetSubscriptions>(SubscriptionIndex.GetSubscriptions()));
+    ctx.Send(GetNameserviceActorId(), NActors::NewEvent<TEvInterconnect::TEvListNodes>());
     if (!MainYamlConfig.empty()) {
-        ctx.Send(ConfigsProvider, new TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig(MainYamlConfig, DatabaseYamlConfigs, VolatileYamlConfigs));
+        ctx.Send(ConfigsProvider, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(MainYamlConfig, DatabaseYamlConfigs, VolatileYamlConfigs));
     }
     ScheduleLogCleanup(ctx);
 }
 
 void TConfigsManager::Handle(TEvPrivate::TEvCleanupSubscriptions::TPtr &/*ev*/, const TActorContext &ctx)
 {
-    ctx.Send(GetNameserviceActorId(), new TEvInterconnect::TEvListNodes());
+    ctx.Send(GetNameserviceActorId(), NActors::NewEvent<TEvInterconnect::TEvListNodes>());
 }
 
 void TConfigsManager::ForwardToConfigsProvider(TAutoPtr<IEventHandle> &ev, const TActorContext &ctx)
@@ -1327,10 +1325,10 @@ void TConfigsManager::ForwardToConfigsProvider(TAutoPtr<IEventHandle> &ev, const
 
 void TConfigsManager::ScheduleSubscriptionsCleanup(const TActorContext &ctx)
 {
-    auto *event = new TConfigsManager::TEvPrivate::TEvCleanupSubscriptions;
+    auto *event = NActors::NewEvent<TConfigsManager::TEvPrivate::TEvCleanupSubscriptions>();
     SubscriptionsCleanupTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
     CreateLongTimer(ctx, TDuration::Minutes(5),
-                    new IEventHandle(SelfId(), SelfId(), event),
+                    IEventHandle::Create(SelfId(), SelfId(), event),
                     AppData(ctx)->SystemPoolId,
                     SubscriptionsCleanupTimerCookieHolder.Get());
 }
@@ -1344,7 +1342,7 @@ void TConfigsManager::ScheduleLogCleanup(const TActorContext &ctx)
 {
     LogCleanupTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
     CreateLongTimer(ctx, TDuration::Minutes(15),
-                    new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvCleanupLog),
+                    IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvCleanupLog>()),
                     AppData(ctx)->SystemPoolId,
                     LogCleanupTimerCookieHolder.Get());
 }

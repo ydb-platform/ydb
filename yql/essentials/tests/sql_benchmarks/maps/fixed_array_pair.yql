@@ -1,0 +1,5 @@
+SELECT
+    ListFlatMap(values, ($item) -> (AsList($item, $item))) AS value
+FROM
+    Input
+;

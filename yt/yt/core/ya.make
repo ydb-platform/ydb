@@ -148,11 +148,13 @@ SRCS(
     misc/histogram.cpp
     misc/adjusted_exponential_moving_average.cpp
     misc/duration_moving_average.cpp
+    misc/ema_counter.cpp
     misc/id_generator.cpp
     misc/inotify.cpp
     misc/fair_share_hierarchical_queue.cpp
     misc/jitter.cpp
     misc/linear_probe.cpp
+    misc/mex_set.cpp
     misc/relaxed_mpsc_queue.cpp
     misc/parser_helpers.cpp
     misc/pattern_formatter.cpp
@@ -360,6 +362,7 @@ PEERDIR(
     contrib/libs/lz4
     contrib/libs/openssl
 
+    library/cpp/containers/absl
     library/cpp/openssl/init
     library/cpp/openssl/io
     library/cpp/threading/thread_local

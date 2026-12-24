@@ -44,10 +44,12 @@ SRCS(
     monitoring.cpp
     multiget.cpp
     node_warden_cache.cpp
+    node_warden_latency.cpp
     patch.cpp
     recovery.cpp
     sanitize_groups.cpp
     scrub_fast.cpp
+    sector_preparation.cpp
     select_groups.cpp
     self_heal.cpp
     shred.cpp
@@ -66,6 +68,7 @@ SRCS(
 
 PEERDIR(
     ydb/core/base
+    ydb/core/blobstorage/syncer
     ydb/core/blobstorage/dsproxy
     ydb/core/blobstorage/groupinfo
     ydb/core/blobstorage/ut_blobstorage/lib
@@ -78,6 +81,7 @@ PEERDIR(
 END()
 
 RECURSE_FOR_TESTS(
+    bench_fresh_logo_blob
     ut_balancing
     ut_blob_depot
     ut_blob_depot_fat
@@ -104,6 +108,7 @@ RECURSE_FOR_TESTS(
     ut_cluster_balancing
     ut_move_pdisk
     ut_vdisk_internals
+    ut_vdisk_leader
     ut_checksumming
     ut_oos
 )

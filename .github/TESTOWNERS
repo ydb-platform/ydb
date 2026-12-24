@@ -85,6 +85,9 @@
 /ydb/core/engine @ydb-platform/qp
 /ydb/core/kqp @ydb-platform/qp
 /ydb/core/memory_controller/ut @ydb-platform/qp
+/ydb/core/tx/schemeshard/ut_column_build @ydb-platform/qp
+/ydb/core/tx/schemeshard/ut_column_build_reboots @ydb-platform/qp
+/ydb/core/tx/schemeshard/ut_generated_columns @ydb-platform/qp
 /ydb/tests/sql @slonn @ydb-platform/qp
 #YDB Query Optimizer Team @pavelvelikhov TEAM:@ydb-platform/qp
 /ydb/tests/functional/canonical @ydb-platform/qp
@@ -92,6 +95,8 @@
 /ydb/tests/functional/kqp @ydb-platform/qp
 /ydb/tests/functional/query_cache @ydb-platform/qp
 /ydb/tests/functional/suite_tests @ydb-platform/qp
+/ydb/tools/query_replay @ydb-platform/qp
+/ydb/tools/query_replay_yt @ydb-platform/qp
 
 #YDB Application Team @asmyasnikov TEAM:@ydb-platform/appteam
 /ydb/apps/ydb @ydb-platform/appteam
@@ -115,6 +120,7 @@
 /ydb/tests/example @ydb-platform/engineering
 /ydb/tests/functional/benchmarks_init @ydb-platform/engineering
 /ydb/tests/functional/minidumps @ydb-platform/engineering
+/ydb/tests/functional/tpc/medium @ydb-platform/engineering
 /ydb/tests/functional/wardens @ydb-platform/engineering
 /ydb/tests/library @ydb-platform/engineering
 /ydb/tests/stability @ydb-platform/engineering
@@ -244,6 +250,7 @@
 /ydb/core/public_http/ @ydb-platform/fq
 /ydb/core/resource_pools @ydb-platform/fq
 /ydb/library/query_actor @ydb-platform/fq
+/ydb/library/sql_identifier @ydb-platform/fq
 /ydb/library/wasm @ydb-platform/fq
 /ydb/library/yql/providers/common/db_id_async_resolver @ydb-platform/fq
 /ydb/library/yql/providers/common/http_gateway @ydb-platform/fq

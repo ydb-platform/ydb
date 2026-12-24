@@ -66,7 +66,7 @@
 
 Также не поддерживаются в текущей версии:
 
-- Признак [важного читателя](../datamodel/topic.md#important-consumer) для потребителей, используемых потоковыми запросами.
+- Создание [важного читателя](../datamodel/topic.md#important-consumer) в тексте потокового запроса. Чтобы использовать важного читателя, создайте его в источнике заранее и укажите в прагме `PRAGMA pq.Consumer` — пример в [CREATE STREAMING QUERY](../../yql/reference/syntax/create-streaming-query.md#example-consumer).
 - [Автопартиционирование](../datamodel/topic.md#autopartitioning) (split/merge партиций) топиков, используемых потоковыми запросами. При увеличении числа партиций в топике, из которого читает работающий потоковый запрос, новые партиции не будут обрабатываться.
 - Изменение текста работающего запроса. Чтобы изменить запрос, его нужно пересоздать — удалить с помощью [DROP STREAMING QUERY](../../yql/reference/syntax/drop-streaming-query.md) и создать заново с помощью [CREATE STREAMING QUERY](../../yql/reference/syntax/create-streaming-query.md).
 
@@ -78,6 +78,7 @@
 - [ALTER STREAMING QUERY](../../yql/reference/syntax/alter-streaming-query.md) — изменение и управление состоянием;
 - [DROP STREAMING QUERY](../../yql/reference/syntax/drop-streaming-query.md) — удаление.
 
+{% if feature_federated_queries %}Чтобы посмотреть текущее определение запроса, используйте [SHOW CREATE STREAMING QUERY](../../yql/reference/syntax/show_create.md#streaming-queries).{% endif %}
 Состояние запросов доступно в системной таблице [`.sys/streaming_queries`](../../dev/system-views.md#streaming).
 
 ## Язык запросов {#syntax}

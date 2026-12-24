@@ -1,0 +1,6 @@
+SELECT
+    AsList(AsTuple(AsTuple(0, Just(10L), 0, Just(30L), -1), AsTuple(0, Just(10L), 0, Just(30L), 1)), AsTuple(AsTuple(0, Just(10L), 0, Just(40L), -1), AsTuple(0, Just(10L), 0, Just(40L), 1)), AsTuple(AsTuple(0, Just(20L), 0, Just(30L), -1), AsTuple(0, Just(20L), 0, Just(30L), 1)), AsTuple(AsTuple(0, Just(20L), 0, Just(40L), -1), AsTuple(0, Just(20L), 0, Just(40L), 1))) AS prefix_ranges,
+    AsList(AsTuple(AsTuple(0, Just(50L), -1), AsTuple(0, Just(50L), 1)), AsTuple(AsTuple(0, Just(60L), -1), AsTuple(0, Just(60L), 1))) AS suffix_ranges
+FROM
+    Input
+;

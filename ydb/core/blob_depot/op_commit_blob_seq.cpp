@@ -14,6 +14,7 @@ namespace NKikimr::NBlobDepot {
             const ui64 AgentInstanceId;
             std::unique_ptr<TEvBlobDepot::TEvCommitBlobSeq::THandle> Request;
             std::unique_ptr<IEventHandle> Response;
+            ui64 RefillBytes = 0;
             std::vector<TBlobSeqId> BlobSeqIds;
             std::set<TBlobSeqId> FailedBlobSeqIds;
             std::set<TBlobSeqId> CanBeCollectedBlobSeqIds;
@@ -82,20 +83,56 @@ namespace NKikimr::NBlobDepot {
                 const ui32 generation = Self->Executor()->Generation();
 
                 for (const auto& item : Request->Get()->Record.GetItems()) {
+                    // Older agents cannot report whether an earlier SDK attempt may still arrive.
+                    const bool s3PutMayArriveLate = !item.HasS3PutMayArriveLate() || item.GetS3PutMayArriveLate();
                     auto *responseItem = responseRecord->AddItems();
+                    ui64 hotWriteCharge = 0;
+                    Y_DEFER {
+                        if (hotWriteCharge) {
+                            agent.HotWriteCreditBytes -= hotWriteCharge;
+                            Self->ReleaseHotWriteCredits(hotWriteCharge);
+                        }
+                    };
 
                     auto finishWithError = [&](NKikimrProto::EReplyStatus status, const TString& errorReason) {
                         responseItem->SetStatus(status);
                         responseItem->SetErrorReason(errorReason);
                         if (item.HasS3Locator()) {
                             const auto& locator = TS3Locator::FromProto(item.GetS3Locator());
-                            const size_t numErased = agent.S3WritesInFlight.erase(locator);
-                            Y_ABORT_UNLESS(numErased);
-                            Self->S3Manager->AddTrashToCollect(locator);
-                            Self->S3Manager->OnS3WriteInFlightRemoved(/*success=*/false);
+                            if (agent.S3WritesInFlight.erase(locator)) {
+                                const TInstant retireAt = s3PutMayArriveLate
+                                    ? Self->S3Manager->GetPutWatchRetireAt() : TInstant();
+                                Self->Data->AddToS3Trash(locator, txc, this, retireAt);
+                                Self->S3Manager->OnS3WriteInFlightRemoved(/*success=*/false);
+                            }
                         }
                     };
 
+                    if (Self->IsHotWriteAdmissionEnabled() && !item.GetCommitNotify()) {
+                        const auto& locator = item.GetBlobLocator();
+                        const ui64 dataBytes = locator.GetTotalDataLen();
+                        const ui64 footerBytes = locator.GetFooterLen();
+                        if (!item.HasBlobLocator() || item.HasS3Locator() || !dataBytes || dataBytes > MaxBlobSize ||
+                                footerBytes > sizeof(TVirtualGroupBlobFooter) ||
+                                item.GetHotWriteCreditEpoch() != agent.LastConnectionSequence ||
+                                dataBytes + footerBytes > agent.HotWriteCreditBytes) {
+                            finishWithError(NKikimrProto::ERROR, "invalid hot write credit");
+                            continue;
+                        }
+                        // The agent has transferred these bytes to this commit. Even a rejected commit consumes
+                        // its credit. A successful commit transfers the credit to the live-byte count.
+                        hotWriteCharge = dataBytes + footerBytes;
+                    }
+
+                    if (Self->RecommissionClosing) {
+                        finishWithError(NKikimrProto::ERROR, "group is switching to physical service");
+                        continue;
+                    }
+                    if (!Self->CheckBridgeGeneration(Request->Get()->Record.GetBridgeGroupGeneration())) {
+                        responseRecord->SetBridgeGroupGeneration(Self->Config.GetBridgeGroupGeneration());
+                        finishWithError(NKikimrProto::RACE, "bridge group generation changed");
+                        continue;
+                    }
                     if (!TData::TValue::Validate(item)) {
                         finishWithError(NKikimrProto::ERROR, "TEvCommitBlobSeq item protobuf is not valid");
                         continue;
@@ -161,7 +198,7 @@ namespace NKikimr::NBlobDepot {
                         continue;
                     }
 
-                    if (auto error = Self->Data->CheckKeyAgainstBarrier(key)) {
+                    if (auto error = Self->Data->CheckKeyAgainstBarrier(key, item.GetIssueKeepFlag())) {
                         finishWithError(NKikimrProto::ERROR, TStringBuilder() << "BlobId# " << key.ToString()
                             << " is being put beyond the barrier: " << *error);
                         continue;
@@ -192,7 +229,9 @@ namespace NKikimr::NBlobDepot {
                         if (item.HasS3Locator()) {
                             auto locator = TS3Locator::FromProto(item.GetS3Locator());
 
-                            // remove written item from the trash
+                            if (s3PutMayArriveLate) {
+                                Self->Data->FinishS3Put(locator, TData::ES3PutOutcome::MayArriveLate, true, txc, this);
+                            }
                             NIceDb::TNiceDb(txc.DB).Table<Schema::TrashS3>().Key(locator.Generation, locator.KeyId).Delete();
 
                             // remove item from agent's inflight
@@ -205,6 +244,9 @@ namespace NKikimr::NBlobDepot {
                             Self->S3Manager->OnS3WriteInFlightRemoved(/*success=*/true);
                         }
                         Self->Data->UpdateKey(key, item, txc, this);
+                        if (Request->Get()->Record.GetRefillHotWriteCredit()) {
+                            RefillBytes = Max(RefillBytes, hotWriteCharge);
+                        }
                     }
                 }
 
@@ -225,6 +267,12 @@ namespace NKikimr::NBlobDepot {
                     Self->Data->EndCommittingBlobSeqId(agent, blobSeqId);
                 }
                 Self->Data->CommitTrash(this);
+                // Charge the grant only when sending it, on the same connection that committed the PUT.
+                if (RefillBytes && agent.Connection && agent.Connection->PipeServerId == Request->Recipient) {
+                    if (const ui64 granted = Self->RefillHotWriteCredits(agent, RefillBytes)) {
+                        Response->Get<TEvBlobDepot::TEvCommitBlobSeqResult>()->Record.SetGrantedHotWriteBytes(granted);
+                    }
+                }
                 TActivationContext::Send(Response.release());
             }
         };
@@ -290,15 +338,20 @@ namespace NKikimr::NBlobDepot {
             }
         }
 
+        std::vector<TS3Locator> abandoned;
         for (const auto& item : record.GetS3Locators()) {
-            const auto& locator = TS3Locator::FromProto(item);
-            const size_t numErased = agent.S3WritesInFlight.erase(locator);
-            Y_ABORT_UNLESS(numErased == 1);
-            if (!record.GetS3SlowDown()) { // in case of SlowDown these items never had the chance of being written
-                S3Manager->AddTrashToCollect(locator);
+            const auto locator = TS3Locator::FromProto(item);
+            if (agent.S3WritesInFlight.erase(locator)) {
+                abandoned.push_back(locator);
+                S3Manager->OnS3WriteInFlightRemoved(/*success=*/false);
             }
-            S3Manager->OnS3WriteInFlightRemoved(/*success=*/false);
         }
+        // An older agent cannot tell us whether an earlier SDK attempt is still outstanding.
+        auto outcome = TData::ES3PutOutcome::MayArriveLate;
+        if (record.HasS3PutMayArriveLate() && !record.GetS3PutMayArriveLate()) {
+            outcome = record.GetS3SlowDown() ? TData::ES3PutOutcome::NotStored : TData::ES3PutOutcome::Stored;
+        }
+        Data->DiscardAgentS3Puts(std::move(abandoned), outcome);
     }
 
 } // NKikimr::NBlobDepot

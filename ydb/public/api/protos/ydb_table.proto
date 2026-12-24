@@ -96,6 +96,18 @@ message VectorIndexSettings {
     optional VectorType vector_type = 2;
 
     optional uint32 vector_dimension = 3;
+
+    // HNSW is used only for partitions with at least this many rows. Smaller
+    // partitions are searched by brute force. The default is 10000 rows.
+    optional uint64 min_rows = 4;
+
+    // Graph construction parameters. Defaults: M=16, ef_construction=200.
+    optional uint32 m = 5;
+    optional uint32 ef_construction = 6;
+    // Rebuild when the number of distinct rows with committed vector changes
+    // since the graph snapshot exceeds this absolute count. The default is 10000.
+    // Zero requests rebuilding after any changed row.
+    optional uint64 delta_rows = 7;
 }
 
 message KMeansTreeSettings {
@@ -419,6 +431,9 @@ message TableIndex {
        LocalBloomNgramFilterIndex local_bloom_ngram_filter_index = 11;
        GlobalJsonIndex global_json_index = 12;
        LocalMinMaxIndex local_min_max_index = 14;
+       // Intentionally reuses the k-means message for the preparatory HNSW API.
+       // Its level/posting/prefix table settings are placeholders for HNSW impl tables.
+       GlobalVectorKMeansTreeIndex global_hnsw_index = 15;
     }
     // list of columns content to be copied in to index table
     repeated string data_columns = 5;
@@ -451,6 +466,9 @@ message TableIndexDescription {
        LocalBloomNgramFilterIndex local_bloom_ngram_filter_index = 13;
        GlobalJsonIndex global_json_index = 14;
        LocalMinMaxIndex local_min_max_index = 15;
+       // Intentionally mirrors TableIndex.global_hnsw_index, including its
+       // placeholder level/posting/prefix table settings for HNSW impl tables.
+       GlobalVectorKMeansTreeIndex global_hnsw_index = 16;
     }
     Status status = 4;
     // list of columns content to be copied in to index table
@@ -563,6 +581,18 @@ message ChangefeedFormat {
     }
 }
 
+message ChangefeedCompression {
+    message Zstd {
+        // ZSTD compression level. If unspecified, level 3 is used.
+        optional int32 level = 1 [(Ydb.value) = "[1; 22]"];
+    }
+
+    oneof codec {
+        google.protobuf.Empty none = 1;
+        Zstd zstd = 2;
+    }
+}
+
 message Changefeed {
     // Name of the feed
     string name = 1;
@@ -590,6 +620,8 @@ message Changefeed {
     bool user_sids = 12;
     // Emit user trace identifier (trace_id) or not.
     bool trace_ids = 13;
+    // Compression applied to change records. Resolved timestamp messages remain uncompressed.
+    ChangefeedCompression compression = 14;
 }
 
 message ChangefeedDescription {
@@ -637,6 +669,8 @@ message ChangefeedDescription {
     bool user_sids = 11;
     // State of emitting of user trace identifier (trace_id) or not.
     bool trace_ids = 12;
+    // Compression applied to change records. Resolved timestamp messages remain uncompressed.
+    ChangefeedCompression compression = 13;
 }
 
 message StoragePool {
@@ -819,6 +853,31 @@ message ColumnEncoding {
     }
 }
 
+// Expression used to calculate a default column value.
+message DefaultExpression {
+    // YQL expression without SELECT.
+    string expression = 1;
+}
+
+// Expression used to calculate a generated column value.
+message GeneratedExpression {
+    enum Mode {
+        MODE_UNSPECIFIED = 0;
+
+        // Generated values are stored with table rows.
+        MODE_STORED = 1;
+
+        // Generated values are calculated when table rows are read.
+        MODE_VIRTUAL = 2;
+    }
+
+    // YQL expression without SELECT.
+    string expression = 1;
+
+    // Determines whether generated values are stored or calculated on read.
+    Mode mode = 2;
+}
+
 message ColumnMeta {
     // Name of column
     string name = 1;
@@ -833,6 +892,8 @@ message ColumnMeta {
         TypedValue from_literal = 5;
         SequenceDescription from_sequence = 6;
         google.protobuf.NullValue empty_default = 7;
+        DefaultExpression default_from_expression = 10;
+        GeneratedExpression generated_from_expression = 11;
     }
     optional ColumnCompression compression = 8;
     repeated ColumnEncoding encoding = 9;
@@ -980,6 +1041,39 @@ message ColumnFamily {
     CacheMode cache_mode = 6;
 }
 
+message Tier {
+    enum Compression {
+        COMPRESSION_UNSPECIFIED = 0;
+        COMPRESSION_NONE = 1;
+        COMPRESSION_LZ4 = 2;
+        COMPRESSION_ZSTD = 3;
+    }
+
+    enum CacheMode {
+        CACHE_MODE_UNSPECIFIED = 0;
+        CACHE_MODE_REGULAR = 1;
+        CACHE_MODE_IN_MEMORY = 2;
+    }
+
+    // Name of the tier. Use "default" for the tier containing ordinary column families.
+    string name = 1;
+    // For named tiers, sets the same storage pool for page collections and external blobs.
+    // For "default", sets only the data pool of the default column family and leaves
+    // its external blob pool unchanged.
+    StoragePool data = 2;
+    Compression compression = 3;
+    // Only supported for ZSTD compression. Valid levels range from 0 to 22 inclusive.
+    optional int32 compression_level = 4;
+    CacheMode cache_mode = 5;
+
+    // Index placement defaults to true for a new cold tier. Omitted flags preserve
+    // their current values on ALTER. Both flags must be false for the default tier.
+    // Store the primary key index in the descriptor instead of the tier's data channel.
+    optional bool key_index_in_descriptor = 6;
+    // Store group indexes in the descriptor instead of their data channels.
+    optional bool group_indexes_in_descriptor = 7;
+}
+
 message PartitioningSettings {
     // List of columns to partition by
     repeated string partition_by = 1;
@@ -1119,6 +1213,8 @@ message CreateTableRequest {
     optional MetricsSettings metrics_settings = 21;
     // List of multi-column table statistics
     repeated TableMultiColumnStatistics statistics = 22;
+    // Named storage tiers for a row table.
+    repeated Tier tiers = 23;
 }
 
 message CreateTableResponse {
@@ -1259,6 +1355,12 @@ message AlterTableRequest {
     repeated TableMultiColumnStatistics add_statistics = 28;
     // Remove multi-column table statistics (by its names)
     repeated string drop_statistics = 29;
+    // Upsert row table tiers by name. If a tier already exists, update only the
+    // specified settings. Otherwise, create it.
+    repeated Tier add_tiers = 30;
+    // Upsert row table tiers by name after applying add_tiers. If a tier is missing,
+    // create it. Otherwise, update only the specified settings.
+    repeated Tier alter_tiers = 31;
 }
 
 message AlterTableResponse {
@@ -1795,6 +1897,9 @@ message BulkUpsertRequest {
         Ydb.Formats.ArrowBatchSettings arrow_batch_settings = 7;
         Ydb.Formats.CsvSettings csv_settings = 8;
     }
+
+    // Workload manager pool id
+    string pool_id = 9;
 
     // It's last in the definition to help with sidecar patterns
     bytes data = 1000;

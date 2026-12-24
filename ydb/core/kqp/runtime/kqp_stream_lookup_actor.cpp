@@ -45,9 +45,9 @@ TKqpStreamLockSettings BuildStreamLockSettings(
     const TString& database,
     ui64 querySpanId)
 {
-    AFL_ENSURE(isolationLevel == NKqpProto::EIsolationLevel::ISOLATION_LEVEL_READ_COMMITTED_RW);
-    AFL_ENSURE(lockMode);
-    AFL_ENSURE(*lockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_NONE);
+    YDB_LOG_ENSURE(isolationLevel == NKqpProto::EIsolationLevel::ISOLATION_LEVEL_READ_COMMITTED_RW);
+    YDB_LOG_ENSURE(lockMode);
+    YDB_LOG_ENSURE(*lockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_NONE);
 
     TKqpStreamLockSettings lockSettings(holderFactory);
     lockSettings.Table = settings.GetTable();
@@ -116,7 +116,7 @@ public:
         , Counters(counters)
         , CollectShardMetas(
             // The only consumer of the registered partitioning metadata is the
-            // split/merge handling (MoveShardTo), enabled only under the WriteSeqNum
+            // split/merge handling, enabled only under the WriteSeqNum
             // protocol (pessimistic ReadCommitted locks only): reuse the same
             // feature flag as the write actor's AttachWriteSeqNum.
             LockMode && *LockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_NONE
@@ -578,9 +578,8 @@ private:
     TMaybe<google::protobuf::Any> ExtraData() override {
         auto info = LockInfo.GetExtraData();
         for (const auto& [shardId, meta] : ShardMetas) {
-            if (meta.IsKnown()) {
-                FillShardPartitioningInfo(*info.AddShardPartitioningInfo(), shardId, meta);
-            }
+            // The borders identify the lock's creation range even when the scheme cache supplies version zero.
+            FillShardPartitioningInfo(*info.AddShardPartitioningInfo(), shardId, meta, StreamLookupWorker->GetTableId().SchemaVersion);
         }
         google::protobuf::Any result;
         result.PackFrom(info);
@@ -718,7 +717,9 @@ private:
         };
 
         auto replyError = [&](auto message, auto status) {
-            return RuntimeError(message, status, getIssues());
+            const auto issueCode = record.GetStatus().GetCode() == Ydb::StatusIds::PRECONDITION_FAILED
+                ? NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED : 0;
+            return RuntimeError(message, status, getIssues(), issueCode);
         };
 
         switch (record.GetStatus().GetCode()) {
@@ -940,7 +941,7 @@ private:
         i64 bytesBefore = allocState->GetAllocated();
         while ((LastFetchStatus = Input.Fetch(row)) == NUdf::EFetchStatus::Ok) {
             if (StreamLockWorker) {
-                AFL_ENSURE(LockMode && (*LockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_EXCLUSIVE
+                YDB_LOG_ENSURE(LockMode && (*LockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_EXCLUSIVE
                     || *LockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_NONE));
                 StreamLockWorker->AddInputRow(std::move(row));
             } else {
@@ -977,11 +978,23 @@ private:
         }
 
         if (StreamLockWorker) {
-            AFL_ENSURE(LockMode
+            YDB_LOG_ENSURE(LockMode
                 && *LockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_NONE
                 && IsolationLevel == NKqpProto::EIsolationLevel::ISOLATION_LEVEL_READ_COMMITTED_RW);
 
-            StreamLockWorker->BuildLockRequests(Partitioning.GetPartitioning(), OperationId);
+            const auto shardIds = StreamLockWorker->BuildLockRequests(Partitioning.GetPartitioning(), OperationId);
+            if (CollectShardMetas) {
+                // A queued request may first be sent during a re-resolve. Use the partitioning that routed it.
+                for (const ui64 shardId : shardIds) {
+                    if (ShardMetas.contains(shardId)) {
+                        continue;
+                    }
+                    auto meta = MakeShardMeta(StreamLookupWorker->GetTableId().PathId, Partitioning, shardId,
+                        StreamLookupWorker->GetKeyColumnTypes().size());
+                    YDB_LOG_ENSURE(!meta.Borders.From.empty(), {"shardId", shardId});
+                    ShardMetas.emplace(shardId, std::move(meta));
+                }
+            }
             DrainPendingLocks();
         }
     }
@@ -1017,25 +1030,6 @@ private:
             {"logPrefix", this->LogPrefix},
             {"shard", shardId});
         Counters->SentLocks->Inc();
-
-        // Remember the partitioning metadata of every shard that received a lock
-        // request: it is shipped to the executer together with the collected locks.
-        // Note: only pessimistic (ReadCommitted) lock requests carry metas here.
-        // Optimistic locks ride inside EvRead requests and their shards are registered
-        // by the executer without metas, so repartitioning during an optimistic tx is
-        // not verified (not currently supported).
-        // The only consumer of the registered metadata is the split/merge handling
-        // (MoveShardTo), enabled only under the WriteSeqNum protocol, so it is
-        // collected only then.
-        // During a re-resolve Partitioning is reset until the scheme cache replies: a
-        // scheduled lock retry may fire here and compute a version-less (unknown) meta
-        // against the empty partitioning, clobbering the meta remembered at send time.
-        // Keep the first (correct) one — same pattern as the buffer lock actor.
-        if (CollectShardMetas && !ShardMetas.contains(shardId)) {
-            ShardMetas.emplace(shardId, MakeShardMeta(
-                StreamLookupWorker->GetTableId(), Partitioning, shardId,
-                StreamLookupWorker->GetKeyColumnTypes().size()));
-        }
 
         ui64 requestId = request->Record.GetRequestId();
 
@@ -1160,7 +1154,7 @@ private:
         Counters->LockedRowsCount->Add(record.LockedKeysSize());
 
         for (const auto& lock : record.GetLocks()) {
-            AFL_ENSURE(lock.GetCounter() != NKikimr::TSysTables::TLocksTable::TLock::ErrorAlreadyBroken
+            YDB_LOG_ENSURE(lock.GetCounter() != NKikimr::TSysTables::TLocksTable::TLock::ErrorAlreadyBroken
                     && lock.GetCounter() != NKikimr::TSysTables::TLocksTable::TLock::ErrorBroken);
             LockInfo.Locks.push_back(lock);
         }
@@ -1186,7 +1180,7 @@ private:
                         hasUnmodifiedRows = true;
                     } else {
                         // skipped absent row
-                        AFL_ENSURE(!modified);
+                        YDB_LOG_ENSURE(!modified);
                         hasSkippedRows = true;
                     }
                 });
@@ -1429,8 +1423,11 @@ private:
         return TypeEnv.BindAllocator();
     }
 
-    void RuntimeError(const TString& message, NYql::NDqProto::StatusIds::StatusCode statusCode, const NYql::TIssues& subIssues = {}) {
+    void RuntimeError(const TString& message, NYql::NDqProto::StatusIds::StatusCode statusCode, const NYql::TIssues& subIssues = {},
+        NYql::TIssueCode issueCode = 0)
+    {
         NYql::TIssue issue(message);
+        issue.SetCode(issueCode, NYql::TSeverityIds::S_ERROR);
         for (const auto& i : subIssues) {
             issue.AddSubIssue(MakeIntrusive<NYql::TIssue>(i));
         }
@@ -1474,7 +1471,7 @@ private:
     const TDuration SchemeCacheRequestTimeout;
     NActors::TActorId SchemeCacheRequestTimeoutTimer;
     TReadLockInfo LockInfo;
-    // Partitioning metadata of every shard that received a pessimistic (ReadCommitted)
+    // Partitioning metadata of every shard selected for a pessimistic (ReadCommitted)
     // lock request, shipped to the executer together with the collected locks via
     // ExtraData(). Optimistic locks ride inside EvRead requests and are registered
     // without metas: repartitioning is not verified for optimistic transactions

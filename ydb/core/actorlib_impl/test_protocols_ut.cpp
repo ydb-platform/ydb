@@ -367,6 +367,9 @@ Y_UNIT_TEST_SUITE(TestProtocols) {
 
         TAutoPtr<IEventHandle> handle;
         runtime.GrabEdgeEvent<TEvents::TEvWakeup>(handle);
+
+        UNIT_ASSERT_VALUES_EQUAL(tester->Error, "");
+        UNIT_ASSERT_C(tester->Data.StartsWith("HTTP/1.1 200 Ok\r\n"), "Expected the test server's HTTP 200 response");
     }
 
 

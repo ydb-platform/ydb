@@ -1,0 +1,5 @@
+SELECT
+    EvaluateExpr(Unwrap(ListConcat(ListReplicate('a'u, 120u))) || '\xf4\x8f\xbf\xbf\xf4\x8f\xbf\xbf'u) AS value
+FROM
+    Input
+;

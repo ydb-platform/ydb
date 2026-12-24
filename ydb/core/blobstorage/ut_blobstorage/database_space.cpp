@@ -1,6 +1,9 @@
+#include "bridge_common.h"
+
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/base/blobstorage_database_space_events.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_util_space_color.h>
+#include <ydb/core/protos/blob_depot_config.pb.h>
 
 Y_UNIT_TEST_SUITE(DatabaseSpace) {
 
@@ -48,13 +51,25 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
     struct TTestContext {
         TEnvironmentSetup Env;
 
-        explicit TTestContext(ui32 nodeCount = 8)
-            : Env(TEnvironmentSetup::TSettings{
+        static TEnvironmentSetup::TSettings MakeSettings(ui32 nodeCount) {
+            return {
                 .NodeCount = nodeCount,
                 .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
-            })
+            };
+        }
+
+        explicit TTestContext(ui32 nodeCount = 8)
+            : TTestContext(MakeSettings(nodeCount))
+        {}
+
+        explicit TTestContext(TEnvironmentSetup::TSettings settings, ui32 groupCount = 2)
+            : Env(std::move(settings))
         {
-            Env.CreateBoxAndPool(1, 2);
+            if (Env.Settings.NumPiles) {
+                Env.CreatePool(1);
+            } else {
+                Env.CreateBoxAndPool(1, groupCount);
+            }
             Env.Sim(TDuration::Seconds(30));
             BindPoolToDatabase();
         }
@@ -106,6 +121,17 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
             return subscriber.States->back();
         }
 
+        // restart BS_CONTROLLER and check that the database stays blocked all the time
+        void RestartControllerKeepingBlocked(const TSubscriber& subscriber, const char *what) {
+            const size_t numStates = subscriber.States->size();
+            Env.RestartNode(Env.Settings.ControllerNodeId);
+            WaitState(subscriber, true, TDuration::Seconds(60), numStates);
+            Env.Sim(TDuration::Seconds(20));
+            for (size_t i = numStates; i < subscriber.States->size(); ++i) {
+                UNIT_ASSERT_C((*subscriber.States)[i].GetExhausted(), "database got unblocked after " << what);
+            }
+        }
+
         // sequence numbers of injected VDisk reports, above the ones real VDisks of the test use
         ui64 LastSpaceSequence = 1'000'000'000;
 
@@ -125,7 +151,7 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
         }
 
         void SendToNodeWarden(std::unique_ptr<TEvBlobStorage::TEvControllerUpdateDiskStatus> ev, ui32 nodeId) {
-            Env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), TActorId(), ev.release()), nodeId);
+            Env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), TActorId(), ev.release()), nodeId);
         }
 
         // report VDisk's space color through its NodeWarden the way VDisk does
@@ -191,6 +217,87 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
         ctx.SetThresholds(TColor::GREEN, TColor::GREEN);
         for (const auto& subscriber : subscribers) {
             ctx.WaitState(subscriber, false, TDuration::Seconds(10));
+        }
+    }
+
+    Y_UNIT_TEST(Mirror3dcRecoveringRedDoesNotBlockWritesOrAllowPromotion) {
+        using R = NKikimrBlobStorage::TDataCenterState;
+        using S = NKikimrBlobStorage::TGroupState;
+        TTestContext ctx(TEnvironmentSetup::TSettings{
+            .NodeCount = 9,
+            .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+        }, /*groupCount=*/1);
+        auto& env = ctx.Env;
+        ctx.SetThresholds(TColor::RED, TColor::RED);
+        const auto subscriber = ctx.Subscribe(1);
+        ctx.WaitState(subscriber, false, TDuration::Seconds(10));
+        const ui32 groupId = env.GetGroups().front();
+        const auto info = env.GetGroupInfo(groupId);
+        // A mock without quota tracking starts with unknown space on every disk.
+        for (ui32 i = 0; i < info->GetTotalVDisksNum(); ++i) {
+            const auto [node, pdisk, slot] = DecomposeVDiskServiceId(info->GetActorId(i));
+            env.SetPDiskStatusFlags(node, pdisk, i == 6 ? TColor::RED : TColor::GREEN);
+        }
+        ctx.WaitState(subscriber, true, TDuration::Seconds(10));
+        auto groupRed = [&] {
+            const TActorId edge = env.Runtime->AllocateEdgeActor(1);
+            env.Runtime->WrapInActorContext(edge, [&] {
+                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvStatus(TInstant::Max()));
+            });
+            auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvStatusResult>(edge);
+            UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
+            return bool(res->Get()->StatusFlags.Raw & NKikimrBlobStorage::StatusDiskSpaceRed);
+        };
+        env.Sim(TDuration::Seconds(15));
+        UNIT_ASSERT(groupRed());
+        const auto included = env.SyncQuery<TEvBlobStorage::TEvVStatusResult, TEvBlobStorage::TEvVStatus>(
+            info->GetActorId(0), info->GetVDiskId(0));
+        UNIT_ASSERT(included->Record.GetStatusFlags() & NKikimrBlobStorage::StatusDiskSpaceRed);
+
+        NKikimrBlobStorage::TConfigRequest request;
+        request.SetIgnoreGroupFailModelChecks(true);
+        auto* definition = request.AddCommand()->MutableDefineGroupState()->AddGroups();
+        definition->SetGroupId(groupId);
+        definition->SetGroupState(S::DC_FAILURE_INV1);
+        for (auto role : {R::INCLUDED, R::INCLUDED, R::EXCLUDED}) {
+            definition->AddFailRealmStates(role);
+        }
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        // The excluded disk cannot send an improved report. Recompute on the role change itself.
+        ctx.WaitState(subscriber, false, TDuration::Seconds(10));
+        const size_t unblocked = subscriber.States->size();
+        env.Sim(TDuration::Seconds(15));
+        UNIT_ASSERT(!groupRed());
+
+        definition->SetGroupState(S::DC_RECOVERY_INV1);
+        definition->MutableFailRealmStates()->Set(2, R::RECOVERING);
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        const auto recovering = env.GetGroupInfo(groupId);
+        const ui32 recoveringGeneration = recovering->GroupGeneration;
+        env.Sim(TDuration::Seconds(60));
+        const auto returning = env.SyncQuery<TEvBlobStorage::TEvVStatusResult, TEvBlobStorage::TEvVStatus>(
+            recovering->GetActorId(6), recovering->GetVDiskId(6));
+        UNIT_ASSERT(returning->Record.GetStatusFlags() & NKikimrBlobStorage::StatusDiskSpaceRed);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetGroupInfo(groupId)->GroupGeneration, recoveringGeneration);
+        UNIT_ASSERT(!groupRed());
+        const TActorId edge = env.Runtime->AllocateEdgeActor(1);
+        env.Runtime->WrapInActorContext(edge, [&] {
+            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(
+                TLogoBlobID(1, 1, 1, 0, 16, 0), TString(16, 'S'), TInstant::Max()));
+        });
+        auto put = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(put->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT(!(put->Get()->StatusFlags.Raw & NKikimrBlobStorage::StatusDiskSpaceRed));
+        UNIT_ASSERT(!subscriber.States->back().GetExhausted());
+
+        const auto [node, pdisk, slot] = DecomposeVDiskServiceId(info->GetActorId(6));
+        env.SetPDiskStatusFlags(node, pdisk, TColor::GREEN);
+        env.Sim(TDuration::Seconds(60));
+        UNIT_ASSERT_VALUES_EQUAL(env.GetGroupInfo(groupId)->GroupGeneration, recoveringGeneration + 1);
+        UNIT_ASSERT(!groupRed());
+        // A stale metric must not transiently block the database when the realm rejoins.
+        for (size_t i = unblocked; i < subscriber.States->size(); ++i) {
+            UNIT_ASSERT(!subscriber.States->at(i).GetExhausted());
         }
     }
 
@@ -299,13 +406,7 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
         UNIT_ASSERT(subscriber.States->back().GetExhausted());
 
         // the latch must survive BS_CONTROLLER restart: the database stays blocked all the time
-        const size_t numStates = subscriber.States->size();
-        ctx.Env.RestartNode(ctx.Env.Settings.ControllerNodeId);
-        ctx.WaitState(subscriber, true, TDuration::Seconds(60), numStates);
-        ctx.Env.Sim(TDuration::Seconds(20));
-        for (size_t i = numStates; i < subscriber.States->size(); ++i) {
-            UNIT_ASSERT_C((*subscriber.States)[i].GetExhausted(), "database got unblocked after BS_CONTROLLER restart");
-        }
+        ctx.RestartControllerKeepingBlocked(subscriber, "BS_CONTROLLER restart");
     }
 
     Y_UNIT_TEST(HysteresisSurvivesReassignmentAndRestart) {
@@ -360,16 +461,9 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
         const auto response = ctx.Env.Invoke(request);
         UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
 
-        const size_t numStates = subscriber.States->size();
-        ctx.Env.RestartNode(controllerNodeId);
-
         // the latch must be kept while colors are unknown or partially reported (CYAN VDisks may report before the
         // worst one), and after they are refreshed within the hysteresis band
-        ctx.WaitState(subscriber, true, TDuration::Seconds(60), numStates);
-        ctx.Env.Sim(TDuration::Seconds(20));
-        for (size_t i = numStates; i < subscriber.States->size(); ++i) {
-            UNIT_ASSERT_C((*subscriber.States)[i].GetExhausted(), "database got unblocked after reassignment and restart");
-        }
+        ctx.RestartControllerKeepingBlocked(subscriber, "reassignment and restart");
     }
 
     Y_UNIT_TEST(ResubscribeAfterControllerRestart) {
@@ -393,6 +487,191 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
         // and the restored subscription gets notified about changes
         ctx.SetThresholds(TColor::GREEN, TColor::GREEN);
         ctx.WaitState(subscriber, false, TDuration::Seconds(10));
+    }
+
+    Y_UNIT_TEST(DelayedRegistrationReplyAfterReconnect) {
+        TTestContext ctx;
+        auto& env = ctx.Env;
+        const ui32 controller = env.Settings.ControllerNodeId;
+        const ui32 node = controller + 1;
+        const auto subscriber = ctx.Subscribe(node);
+        ctx.WaitState(subscriber, false, TDuration::Seconds(10));
+        const size_t numStates = subscriber.States->size();
+
+        TActorId pipe;
+        std::unique_ptr<IEventHandle> reply;
+        bool holdReply = true;
+        ui32 subscriptions = 0;
+        ui32 reports = 0;
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (nodeId != node) {
+                return true;
+            }
+            if (ev->GetTypeRewrite() == TEvTabletPipe::EvSend) {
+                if (ev->Type == TEvBlobStorage::EvControllerRegisterNode) {
+                    pipe = ev->Recipient;
+                }
+                subscriptions += ev->Type == TEvBlobStorage::EvControllerSubscribeDatabaseSpace;
+                reports += ev->Type == TEvBlobStorage::EvControllerUpdateGroupStat;
+            } else if (holdReply && ev->GetTypeRewrite() == TEvBlobStorage::EvControllerNodeServiceSetUpdate &&
+                    ev->Get<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>()->Record.GetComprehensive()) {
+                UNIT_ASSERT(!reply);
+                reply = std::move(ev);
+                return false;
+            }
+            return true;
+        };
+
+        // Keep the registration reply in flight until the pipe that requested it is gone.
+        env.RestartNode(controller);
+        env.Sim(TDuration::Seconds(20));
+        UNIT_ASSERT(pipe && reply);
+        const auto oldPipe = pipe;
+        env.StopNode(controller);
+        env.Sim(TDuration::Seconds(5));
+        UNIT_ASSERT(pipe != oldPipe);
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions, 0);
+
+        reports = 0;
+        holdReply = false;
+        env.Runtime->Send(reply.release(), node);
+        env.Sim(TDuration::Seconds(15));
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions, 0);
+        UNIT_ASSERT_VALUES_EQUAL(reports, 0);
+
+        // Even a connected pipe must wait for its own registration reply.
+        holdReply = true;
+        env.StartNode(controller);
+        env.Sim(TDuration::Seconds(20));
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions, 0);
+        UNIT_ASSERT_VALUES_EQUAL(reports, 0);
+
+        holdReply = false;
+        env.Runtime->Send(reply.release(), node);
+        ctx.WaitState(subscriber, false, TDuration::Seconds(10), numStates);
+        env.Sim(TDuration::Seconds(11));
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions, 1);
+        UNIT_ASSERT(reports > 0);
+    }
+
+    Y_UNIT_TEST(BridgedGroupUsesDataQuorumParts) {
+        TTestContext ctx(TEnvironmentSetup::TSettings{
+            .NodeCount = 16,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .LocationGenerator = NBridgeTest::GetBridgedLocation,
+            .SelfManagementConfig = true,
+            .NumPiles = 2,
+            .AutomaticBootstrap = true,
+        });
+        ctx.SetThresholds(TColor::YELLOW, TColor::LIGHT_YELLOW);
+        const TSubscriber subscriber = ctx.Subscribe(ctx.Env.Settings.ControllerNodeId + 1);
+        ctx.WaitState(subscriber, false, TDuration::Seconds(10));
+
+        const auto groups = ctx.Env.GetGroups();
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 1);
+        const auto parts = NBridgeTest::GetPileGroups(ctx.Env, groups.front());
+        UNIT_ASSERT_VALUES_EQUAL(parts.size(), 2);
+        const auto baseConfig = ctx.Env.FetchBaseConfig();
+        auto reportPart = [&](ui32 groupId, TColor::E color) {
+            for (const auto& vslot : baseConfig.GetVSlot()) {
+                if (vslot.GetGroupId() == groupId) {
+                    ctx.ReportColor(vslot, color);
+                }
+            }
+        };
+
+        reportPart(parts[0], TColor::GREEN);
+        ctx.Env.Sim(TDuration::Seconds(20));
+        reportPart(parts[1], TColor::YELLOW);
+        ctx.WaitState(subscriber, true, TDuration::Seconds(9));
+
+        // The part gets between the unblock and block colors, so it is only the latch that keeps the pool exhausted:
+        // the colors stored wouldn't make it exhausted anew.
+        reportPart(parts[1], TColor::LIGHT_YELLOW);
+        ctx.Env.Sim(TDuration::Seconds(20)); // let BSC persist the colors
+        UNIT_ASSERT(subscriber.States->back().GetExhausted());
+
+        // The exhaustion latch must survive a controller restart.
+        ctx.RestartControllerKeepingBlocked(subscriber, "BS_CONTROLLER restart");
+
+        // Removing the full part from the data quorum unblocks the pool without waiting for new metrics.
+        const size_t numStates = subscriber.States->size();
+        NBridgeTest::SwitchPileState(ctx.Env, 1, NKikimrBridge::TClusterState::SUSPENDED);
+        ctx.WaitState(subscriber, false, TDuration::Seconds(10), numStates);
+
+        // A healthy part outside the data quorum must not keep the remaining full part unblocked.
+        reportPart(parts[1], TColor::GREEN);
+        ctx.Env.Sim(TDuration::Seconds(20));
+        reportPart(parts[0], TColor::YELLOW);
+        ctx.WaitState(subscriber, true, TDuration::Seconds(9), numStates + 1);
+    }
+
+    // The group to be decommitted keeps taking writes into its VDisks until it is switched to BlobDepot, so it is still
+    // counted; the test environment has no SchemeCache, so the decommission never goes beyond PENDING state.
+    void CheckPendingDecommitKeepsDatabaseBlocked(TTestContext& ctx) {
+        ctx.SetThresholds(TColor::YELLOW, TColor::YELLOW);
+        const TSubscriber subscriber = ctx.Subscribe(ctx.Env.Settings.ControllerNodeId + 1);
+        ctx.WaitState(subscriber, false, TDuration::Seconds(10));
+
+        const auto baseConfig = ctx.Env.FetchBaseConfig();
+        for (const auto& vslot : baseConfig.GetVSlot()) {
+            ctx.ReportColor(vslot, TColor::YELLOW);
+        }
+        ctx.WaitState(subscriber, true, TDuration::Seconds(9));
+
+        const auto groups = ctx.Env.GetGroups();
+        UNIT_ASSERT(!groups.empty());
+        NKikimrBlobStorage::TConfigRequest request;
+        auto *cmd = request.AddCommand()->MutableDecommitGroups();
+        for (const ui32 groupId : groups) {
+            cmd->AddGroupIds(groupId);
+        }
+        cmd->SetDatabase(TStringBuilder() << '/' << ctx.Env.Runtime->GetDomainsInfo()->GetDomain()->Name);
+        for (auto kind : {NKikimrBlobDepot::TChannelKind::System, NKikimrBlobDepot::TChannelKind::Data}) {
+            auto *prof = cmd->AddChannelProfiles();
+            prof->SetStoragePoolName(ctx.Env.StoragePoolName);
+            prof->SetChannelKind(kind);
+            prof->SetCount(2);
+        }
+        const auto response = ctx.Env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+
+        const size_t numStates = subscriber.States->size();
+        ctx.Env.Sim(TDuration::Seconds(20));
+        size_t numPending = 0;
+        const auto decommitConfig = ctx.Env.FetchBaseConfig();
+        for (const auto& group : decommitConfig.GetGroup()) {
+            if (Find(groups, group.GetGroupId()) != groups.end()) {
+                const auto status = group.GetVirtualGroupInfo().GetDecommitStatus();
+                UNIT_ASSERT_C(status == NKikimrBlobStorage::TGroupDecommitStatus::PENDING,
+                    NKikimrBlobStorage::TGroupDecommitStatus::E_Name(status));
+                ++numPending;
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(numPending, groups.size());
+        for (size_t i = numStates; i < subscriber.States->size(); ++i) {
+            UNIT_ASSERT_C((*subscriber.States)[i].GetExhausted(), "database got unblocked by pending decommission");
+        }
+        UNIT_ASSERT(subscriber.States->back().GetExhausted());
+    }
+
+    Y_UNIT_TEST(PendingDecommitKeepsDatabaseBlocked) {
+        TTestContext ctx;
+        CheckPendingDecommitKeepsDatabaseBlocked(ctx);
+    }
+
+    Y_UNIT_TEST(PendingDecommitKeepsDatabaseBlockedBridged) {
+        TTestContext ctx(TEnvironmentSetup::TSettings{
+            .NodeCount = 16,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .LocationGenerator = NBridgeTest::GetBridgedLocation,
+            .SelfManagementConfig = true,
+            .NumPiles = 2,
+            .AutomaticBootstrap = true,
+        });
+        CheckPendingDecommitKeepsDatabaseBlocked(ctx);
     }
 
 }

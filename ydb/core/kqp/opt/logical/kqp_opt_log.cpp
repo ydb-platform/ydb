@@ -1,7 +1,7 @@
 #include "kqp_opt_cbo.h"
 #include "kqp_opt_log_rules.h"
 
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/opt/cbo/solver/kqp_opt_join.h>
 #include <ydb/core/kqp/opt/cbo/solver/kqp_opt_join_cost_based.h>
@@ -71,6 +71,7 @@ public:
         AddHandler(0, &TKqpReadOlapTableRangesBase::Match, HNDL(ApplyExtractMembersToReadOlapTable<false>));
         AddHandler(0, &TKqlLookupTableBase::Match, HNDL(ApplyExtractMembersToReadTable<false>));
         AddHandler(0, &TKqlReadTableFullTextIndex::Match, HNDL(ApplyExtractMembersToReadTable<false>));
+        AddHandler(0, &TKqlReadTableVectorIndex::Match, HNDL(ApplyExtractMembersToReadTable<false>));
         AddHandler(0, &TCoTop::Match, HNDL(TopSortOverExtend));
         AddHandler(0, &TCoTopSort::Match, HNDL(TopSortOverExtend));
         AddHandler(0, &TCoUnorderedBase::Match, HNDL(UnorderedOverDqReadWrap));
@@ -103,6 +104,7 @@ public:
         AddHandler(4, &TKqlLookupTableBase::Match, HNDL(RewriteLookupTable));
 
         AddHandler(5, &TKqlReadTableFullTextIndex::Match, HNDL(ApplyExtractMembersToReadTable<true>));
+        AddHandler(5, &TKqlReadTableVectorIndex::Match, HNDL(ApplyExtractMembersToReadTable<true>));
         AddHandler(5, &TKqlReadTableBase::Match, HNDL(ApplyExtractMembersToReadTable<true>));
         AddHandler(5, &TKqlReadTableRangesBase::Match, HNDL(ApplyExtractMembersToReadTable<true>));
         AddHandler(5, &TKqpReadOlapTableRangesBase::Match, HNDL(ApplyExtractMembersToReadOlapTable<true>));
@@ -218,9 +220,7 @@ protected:
             if (!IsSingleConsumerConnection(maybeInputConnection.Cast(), *getParents())) {
                 return aggregate;
             }
-        } else if (!IsDqCompletePureExpr(aggregateInput, /* isPrecomputePure */ false)
-            || !IsPureIsolatedLambda(aggregateInput.Ref())
-            || !IsKqpPureExpr(aggregateInput, /* checkDqSources */ true, /* checkIndexReads */ true)) {
+        } else if (!IsKqpCompletePureExpr(aggregateInput)) {
             return aggregate;
         }
 
@@ -379,8 +379,8 @@ protected:
         TTableAliasMap* tableAliases = stats? stats->TableAliases.Get(): nullptr;
         auto opt = std::unique_ptr<IOptimizerNew>(MakeNativeOptimizerNew(providerCtx, settings, ctx, enableShuffleElimination, KqpCtx.KqpStats.ShufflingsFSM, tableAliases));
         TExprBase output = KqpOptimizeEquiJoinWithCosts(node, ctx, TypesCtx, KqpCtx.KqpStats, optLevel,
-            *opt, [](auto& rels, auto label, auto node, auto stat) {
-                rels.emplace_back(std::make_shared<TKqpRelOptimizerNode>(TString(label), *stat, node));
+            *opt, [](TStringBuf label, const auto& input, const auto& inputStats) {
+                return std::make_shared<TKqpRelOptimizerNode>(TString(label), inputStats, input);
             },
             KqpCtx.EquiJoinsCount,
             KqpCtx.GetOptimizerHints(),
@@ -399,7 +399,9 @@ protected:
 
     TMaybeNode<TExprBase> RewriteEquiJoin(TExprBase node, TExprContext& ctx) {
         bool useCBO = Config->CostBasedOptimizationLevel.Get().GetOrElse(Config->GetDefaultCostBasedOptimizationLevel()) >= 2;
-        TMaybeNode<TExprBase> output = NKikimr::NKqp::KqpRewriteEquiJoin(node, KqpCtx.Config->GetHashJoinMode(), useCBO, ctx, TypesCtx, KqpCtx.KqpStats, KqpCtx.JoinsCount, KqpCtx.GetOptimizerHints());
+        TMaybeNode<TExprBase> output = NKikimr::NKqp::KqpRewriteEquiJoin(node, KqpCtx.Config->GetHashJoinMode(),
+            useCBO, ctx, TypesCtx, KqpCtx.KqpStats, KqpCtx.JoinsCount, KqpCtx.GetOptimizerHints(),
+            KqpCtx.Config->GetEnableHashJoinAny() && KqpCtx.Config->GetUseScalarHashJoinForMap());
         if (output) {
             DumpAppliedRule("RewriteEquiJoin", node.Ptr(), output.Cast().Ptr(), ctx);
         }
@@ -426,7 +428,7 @@ protected:
     }
 
     TMaybeNode<TExprBase> PushLimitOverFullText(TExprBase node, TExprContext& ctx) {
-        auto output = KqpPushLimitOverFullText(node, ctx);
+        auto output = KqpPushLimitOverFullText(node, ctx, KqpCtx);
         if (!output.IsValid()) {
             return {};
         }
@@ -436,7 +438,7 @@ protected:
     }
 
     TMaybeNode<TExprBase> RewriteFlatMapOverFullTextMatch(TExprBase node, TExprContext& ctx) {
-        auto output = KqpRewriteFlatMapOverFullTextMatch(node, ctx, KqpCtx);
+        auto output = KqpRewriteFlatMapOverFullTextMatch(node, ctx, KqpCtx, TypesCtx);
         if (!output.IsValid()) {
             return {};
         }
@@ -466,8 +468,10 @@ protected:
     }
 
     TMaybeNode<TExprBase> RewriteTopSortOverIndexRead(TExprBase node, TExprContext& ctx, const TGetParents& getParents) {
-        TExprBase output = KqpRewriteTopSortOverIndexRead(node, ctx, TypesCtx, KqpCtx, *getParents());
-        DumpAppliedRule("RewriteTopSortOverIndexRead", node.Ptr(), output.Ptr(), ctx);
+        auto output = KqpRewriteTopSortOverIndexRead(node, ctx, TypesCtx, KqpCtx, *getParents());
+        if (output) {
+            DumpAppliedRule("RewriteTopSortOverIndexRead", node.Ptr(), output.Cast().Ptr(), ctx);
+        }
         return output;
     }
 

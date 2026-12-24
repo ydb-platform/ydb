@@ -6,6 +6,7 @@ ADDINCL(
 
 SRCS(
     benchmark_utils.cpp
+    parameters.cpp
     topic_operations_scenario.cpp
     topic_read_scenario.cpp
     topic_write_scenario.cpp
@@ -13,14 +14,20 @@ SRCS(
     ydb_admin.cpp
     ydb_benchmark.cpp
     ydb_bridge.cpp
+    ydb_bridge_list.cpp
     ydb_cluster.cpp
+    ydb_database.cpp
     ydb_database_attribute.cpp
+    ydb_database_config.cpp
     ydb_config.cpp
     ydb_debug.cpp
     ydb_diagnostics.cpp
     ydb_diagnostics.h
+    ydb_default_codecs.cpp
     ydb_dynamic_config.cpp
+    ydb_embedded.cpp
     ydb_latency.cpp
+    ydb_maintenance.cpp
     ydb_node_config.cpp
     ydb_ping.cpp
     ydb_profile.cpp
@@ -36,6 +43,7 @@ SRCS(
     ydb_service_table.cpp
     ydb_sql.cpp
     ydb_storage_config.cpp
+    ydb_tablet.cpp
     ydb_tools_infer.cpp
     ydb_tools.cpp
     ydb_workload.cpp
@@ -51,13 +59,16 @@ PEERDIR(
     library/cpp/histogram/hdr
     library/cpp/protobuf/json
     library/cpp/regex/pcre
+    library/cpp/retry
     library/cpp/threading/local_executor
     ydb/library/arrow_inference
     ydb/library/backup
     ydb/library/formats/arrow/csv/table
+    ydb/library/sql_identifier
     ydb/library/workload
     ydb/library/yaml_config/public
     ydb/library/yverify_stream
+    ydb/public/lib/json_value
     ydb/public/lib/stat_visualization
     ydb/public/lib/ydb_cli/commands/command_base
     ydb/public/lib/ydb_cli/commands/interactive
@@ -65,6 +76,7 @@ PEERDIR(
     ydb/public/lib/ydb_cli/commands/topic_workload
     ydb/public/lib/ydb_cli/commands/transfer_workload
     ydb/public/lib/ydb_cli/commands/ydb_discovery
+    ydb/public/lib/ydb_cli/commands/yql_parser
     ydb/public/lib/ydb_cli/common
     ydb/public/lib/ydb_cli/dump
     ydb/public/lib/ydb_cli/dump/files
@@ -76,6 +88,7 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/debug
     ydb/public/sdk/cpp/src/client/draft
     ydb/public/sdk/cpp/src/client/export
+    ydb/public/sdk/cpp/src/client/iam
     ydb/public/sdk/cpp/src/client/import
     ydb/public/sdk/cpp/src/client/monitoring
     ydb/public/sdk/cpp/src/client/operation
@@ -97,6 +110,7 @@ PEERDIR(
 )
 ENDIF()
 
+GENERATE_ENUM_SERIALIZATION(parameters.h)
 GENERATE_ENUM_SERIALIZATION(tx_mode.h)
 GENERATE_ENUM_SERIALIZATION(ydb_ping.h)
 GENERATE_ENUM_SERIALIZATION(ydb_latency.h)
@@ -110,6 +124,7 @@ RECURSE(
     topic_workload
     transfer_workload
     ydb_discovery
+    yql_parser
 )
 
 IF (NOT OS_WINDOWS)

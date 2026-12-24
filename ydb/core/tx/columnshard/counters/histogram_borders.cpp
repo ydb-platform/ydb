@@ -1,12 +1,9 @@
 #include "histogram_borders.h"
 
+#include <util/generic/size_literals.h>
 #include <util/string/cast.h>
 
 namespace NKikimr::NColumnShard {
-const std::map<i64, TString> THistorgamBorders::BlobSizeBorders = { { 0, "0" }, { 512 * 1024, "512kb" }, { 1024 * 1024, "1Mb" },
-    { 2 * 1024 * 1024, "2Mb" }, { 4 * 1024 * 1024, "4Mb" }, { 5 * 1024 * 1024, "5Mb" }, { 6 * 1024 * 1024, "6Mb" }, { 7 * 1024 * 1024, "7Mb" },
-    { 8 * 1024 * 1024, "8Mb" } };
-
 const std::map<i64, TString> THistorgamBorders::BytesBorders = [] {
     std::map<i64, TString> map;
     map[0] = "0";
@@ -50,5 +47,29 @@ const std::set<i64> THistorgamBorders::PortionWidthBorders = [] {
     }
     return result;
 }();
+
+NMonitoring::IHistogramCollectorPtr THistorgamBorders::TaskCountHistogram() {
+    NMonitoring::TBucketBounds bounds;
+    for (ui32 i = 1; i <= 8; ++i) {
+        bounds.push_back(i);
+    }
+    // Every base is a power of two, so its 1.25 and 1.5 are whole numbers too.
+    for (ui64 base = 8; base < 16384; base *= 2) {
+        bounds.push_back(double(base + base / 4));
+        bounds.push_back(double(base + base / 2));
+        bounds.push_back(double(base * 2));
+    }
+    return NMonitoring::ExplicitHistogram(bounds);
+}
+
+NMonitoring::IHistogramCollectorPtr THistorgamBorders::TaskBytesHistogram() {
+    NMonitoring::TBucketBounds bounds;
+    for (ui64 base = 1_MB; base <= 32_GB; base *= 2) {
+        bounds.push_back(double(base));
+        bounds.push_back(double(base + base / 4));
+        bounds.push_back(double(base + base / 2));
+    }
+    return NMonitoring::ExplicitHistogram(bounds);
+}
 
 }   // namespace NKikimr::NColumnShard

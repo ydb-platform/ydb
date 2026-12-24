@@ -51,10 +51,14 @@ Additional pages are presented below the table:
 * **Nodes**: A list of nodes.
 * **Storage**: A list of storage group pools.
 * **Groups**: A list of storage groups for each tablet.
-* **Settings**: The Hive configuration page. {#settings}
+* [**Settings**](#settings): The Hive configuration page.
 * **Reassign Groups**: The page for reassigning storage groups across tablets.
 
 You can also view what tablets use a particular group and, vice versa, what groups are used on a particular tablet.
+
+## Settings {#settings}
+
+The **Settings** page shows the current value (**Current**), cluster configuration value (**CMS**), and built-in default (**Default**) for each editable [Hive parameter](../configuration/hive_config.md). A bold parameter name indicates a local override. The override takes precedence for this Hive without changing the cluster configuration.
 
 ## Reassign Groups {#reassign_groups}
 

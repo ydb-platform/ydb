@@ -163,16 +163,16 @@ public:
             , NextTierName(nextTierName)
             , NextTierWaiting(nextTierDuration)
         {
-            AFL_VERIFY(!nextTierName == !nextTierDuration);
+            YDB_LOG_VERIFY(!nextTierName == !nextTierDuration);
         }
 
         TString GetNextTierNameVerified() const {
-            AFL_VERIFY(NextTierName);
+            YDB_LOG_VERIFY(NextTierName);
             return *NextTierName;
         }
 
         TDuration GetNextTierWaitingVerified() const {
-            AFL_VERIFY(NextTierWaiting);
+            YDB_LOG_VERIFY(NextTierWaiting);
             return *NextTierWaiting;
         }
     };
@@ -189,7 +189,7 @@ public:
     }
 
     [[nodiscard]] bool Add(const std::shared_ptr<TTierInfo>& tier) {
-        AFL_VERIFY(tier);
+        YDB_LOG_VERIFY(tier);
         if (!TTLColumnName) {
             if (tier->GetEvictColumnName().empty()) {
                 YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD, "",
@@ -232,6 +232,8 @@ public:
             }
             std::shared_ptr<TTierInfo> tierInfo;
             switch (tier.GetActionCase()) {
+                case NKikimrSchemeOp::TTTLSettings_TTier::kMoveToTier:
+                    return TConclusionStatus::Fail("MoveToTier is supported only for row tables");
                 case NKikimrSchemeOp::TTTLSettings_TTier::kDelete:
                     tierInfo = TTierInfo::MakeTtl(TDuration::Seconds(tier.GetApplyAfterSeconds()), ttlColumnName, unitsInSecond);
                     break;
@@ -250,7 +252,7 @@ public:
     }
 
     const TString& GetEvictColumnName() const {
-        AFL_VERIFY(TTLColumnName);
+        YDB_LOG_VERIFY(TTLColumnName);
         return *TTLColumnName;
     }
 

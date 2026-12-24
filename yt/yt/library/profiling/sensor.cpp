@@ -19,7 +19,8 @@ TSummaryPolicyConflicts GetSummaryPolicyConflicts(ESummaryPolicy policy)
     int specifiedAggregateCount = static_cast<int>(Any(policy & ESummaryPolicy::Sum)) +
         static_cast<int>(Any(policy & ESummaryPolicy::Min)) +
         static_cast<int>(Any(policy & ESummaryPolicy::Max)) +
-        static_cast<int>(Any(policy & ESummaryPolicy::Avg));
+        static_cast<int>(Any(policy & ESummaryPolicy::Avg)) +
+        static_cast<int>(Any(policy & ESummaryPolicy::Count));
 
     return {
         .AllPolicyWithSpecifiedAggregates = isAllPolicy && specifiedAggregateCount > 0,
@@ -107,6 +108,20 @@ void TSummary::Record(double value) const
     }
 
     Summary_->Record(value);
+}
+
+void TSummary::RecordBatch(i64 count, double sum, double min, double max, double last) const
+{
+    if (!Summary_) {
+        return;
+    }
+
+    YT_VERIFY(count >= 0);
+    if (count == 0) {
+        return;
+    }
+
+    Summary_->RecordBatch(count, sum, min, max, last);
 }
 
 TSummary::operator bool() const

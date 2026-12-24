@@ -1,4 +1,5 @@
 #include "kqp_operator.h"
+#include <ydb/core/kqp/opt/rbo/kqp_rbo_lookup_join.h>
 
 #include <ydb/core/kqp/opt/cbo/cbo_optimizer_hints.h>
 #include <ydb/core/kqp/opt/cbo/cbo_optimizer_new.h>
@@ -114,6 +115,117 @@ TJoinColumn StatisticsColumn(const TColumnLineage& lineage, TInfoUnitId id) {
     return TJoinColumn(entry ? entry->GetRawAlias() : TString{}, ToString(id));
 }
 
+// Bounds describe the entire operator result, not an individual partition.
+struct TCardinalityBounds {
+    ui64 Lower = 0;
+    std::optional<ui64> Upper;
+
+    static TCardinalityBounds From(ELogicalCardinality cardinality) {
+        switch (cardinality) {
+            case ELogicalCardinality::Zero: return {0, 0};
+            case ELogicalCardinality::ZeroOrOne: return {0, 1};
+            case ELogicalCardinality::One: return {1, 1};
+            case ELogicalCardinality::OneOrMore: return {1, std::nullopt};
+            case ELogicalCardinality::ZeroOrMore: return {};
+        }
+        Y_UNREACHABLE();
+    }
+
+    ELogicalCardinality ToCardinality() const {
+        if (Upper == std::optional<ui64>{0}) {
+            return ELogicalCardinality::Zero;
+        }
+        if (Upper == std::optional<ui64>{1}) {
+            return Lower ? ELogicalCardinality::One : ELogicalCardinality::ZeroOrOne;
+        }
+        return Lower ? ELogicalCardinality::OneOrMore : ELogicalCardinality::ZeroOrMore;
+    }
+};
+
+ELogicalCardinality LimitCardinality(ELogicalCardinality input, const TExpression& limit,
+    const std::optional<TExpression>& offset, EOpPhase phase)
+{
+    auto bounds = TCardinalityBounds::From(input);
+    const auto count = limit.GetUnsignedLiteral();
+    const auto skip = offset ? offset->GetUnsignedLiteral() : std::optional<ui64>{0};
+    // Complete execution returns min(max(rows - offset, 0), limit).
+    bounds.Lower = skip && bounds.Lower > *skip ? bounds.Lower - *skip : 0;
+    if (bounds.Upper && skip) {
+        bounds.Upper = *bounds.Upper > *skip ? *bounds.Upper - *skip : 0;
+    }
+    bounds.Lower = count ? Min(bounds.Lower, *count) : 0;
+    // A positive partition-local limit does not cap the global row count.
+    // Zero still empties every partition. Subtracting a known offset above
+    // remains a safe upper bound even when each partition applies that offset.
+    if (count && (phase != EOpPhase::Intermediate || *count == 0)) {
+        bounds.Upper = bounds.Upper ? Min(*bounds.Upper, *count) : *count;
+    }
+    return bounds.ToCardinality();
+}
+
+const NYql::TKikimrTableMetadata& GetLookupTableMeta(const TOpTableLookup& lookup, TRBOContext& ctx) {
+    const auto& desc = ctx.KqpCtx.Tables->ExistingTable(ctx.KqpCtx.Cluster, TKqpTable(lookup.Table).Path().Value());
+    Y_ENSURE(desc.Metadata);
+    return *desc.Metadata;
+}
+
+// The main table of an index implementation table, "<main table>/<index>/indexImplTable"
+const NYql::TKikimrTableMetadata& GetMainTableMeta(const NYql::TKikimrTableMetadata& meta, TRBOContext& ctx) {
+    if (!meta.IsIndexImplTable) {
+        return meta;
+    }
+    const TStringBuf path = TStringBuf(meta.Name).RBefore('/').RBefore('/');
+    const auto& desc = ctx.KqpCtx.Tables->ExistingTable(ctx.KqpCtx.Cluster, path);
+    Y_ENSURE(desc.Metadata);
+    return *desc.Metadata;
+}
+
+// Statistics of the rows a lookup fetches, as of a read of its table: rows and bytes of the table, the column statistics
+// and key of the columns the lookup outputs, and the selectivity of the filter it applies to the fetched rows.
+TOptimizerStatistics BuildLookupTableStatistics(const TOpTableLookup& lookup, const NYql::TKikimrTableMetadata& meta,
+                                                TRBOContext& ctx, const TColumnLineage& lineage) {
+    THashMap<TString, TInfoUnitId> idByColumn;
+    for (const auto id : lookup.GetColumns()) {
+        if (const auto* entry = lineage.Find(id)) {
+            idByColumn.emplace(entry->ColumnName, id);
+        }
+    }
+
+    auto columnStats = MakeIntrusive<TOptimizerStatistics::TColumnStatMap>();
+    if (const auto it = ctx.TypeCtx.ColumnStatisticsByTableName.find(meta.Name); it != ctx.TypeCtx.ColumnStatisticsByTableName.end() && it->second) {
+        for (const auto& [column, id] : idByColumn) {
+            if (const auto stats = it->second->Data.find(column); stats != it->second->Data.end()) {
+                columnStats->Data.emplace(ToString(id), stats->second);
+            }
+        }
+    }
+
+    // The key only describes the output when the lookup outputs all of it
+    TVector<TString> keyColumns;
+    for (const auto& column : meta.KeyColumnNames) {
+        const auto it = idByColumn.find(column);
+        if (it == idByColumn.end()) {
+            keyColumns.clear();
+            break;
+        }
+        keyColumns.push_back(ToString(it->second));
+    }
+
+    const double rows = static_cast<double>(meta.RecordsCount);
+    const double columnShare = meta.Columns.empty() ? 1.0
+        : std::min(1.0, static_cast<double>(lookup.GetColumns().Size()) / static_cast<double>(meta.Columns.size()));
+    TOptimizerStatistics stats(EStatisticsType::BaseTable, rows, lookup.GetColumns().Size(), meta.DataSize * columnShare, 0.0,
+                               MakeIntrusive<TOptimizerStatistics::TKeyColumns>(keyColumns), columnStats, EStorageType::RowStorage);
+    if (lookup.FetchedRowFilter) {
+        auto filterStats = std::make_shared<TOptimizerStatistics>(stats);
+        const double selectivity = TPredicateSelectivityComputer(filterStats).Compute(TCoLambda(lookup.FetchedRowFilter->GetLambda()).Body());
+        stats.Nrows *= selectivity;
+        stats.ByteSize *= selectivity;
+        stats.Selectivity = selectivity;
+    }
+    return stats;
+}
+
 } // anonymous namespace
 
 /**
@@ -162,6 +274,9 @@ void TOpTableEffect::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 void TOpReplicate::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
     Props.Metadata = GetInput()->Props.Metadata;
+    if (IsReplicatedRead(*GetInput())) {
+        Props.Metadata->ShuffledByColumns = {};
+    }
     if (IsPrimary() || !Props.Metadata) {
         return;
     }
@@ -239,6 +354,10 @@ void TOpTableLookup::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 
     if (IsJoin()) {
         Props.Metadata->KeyColumns = {};
+        // Prefix lookups may fan out, so the raw stream (including unmatched-row
+        // sentinels) must not inherit singleton guarantees from the input.
+        Props.Metadata->LogicalCard = Props.Metadata->LogicalCard == ELogicalCardinality::Zero
+            ? ELogicalCardinality::Zero : ELogicalCardinality::ZeroOrMore;
         return;
     }
 
@@ -251,6 +370,107 @@ void TOpTableLookup::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Props.Metadata->KeyColumns = std::move(keyColumns);
 }
 
+void TOpIndexLookupJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
+    IUnaryOperator::ComputeMetadata(ctx, planProps);
+    if (Props.Metadata) {
+        Props.Metadata->LogicalCard = ELogicalCardinality::ZeroOrMore;
+    }
+}
+
+/***
+ * Statistics of an index lookup join: the join of the left rows with the rows of the table the chain of lookups fetches,
+ * by the same formula the CBO joins them with, and the cost of the lookups of every left row the CBO chose it by.
+ */
+void TOpIndexLookupJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
+    // A lookup join without keys only drops the left rows the lookup below it found nothing for. The lookup join above
+    // it, which owns the join keys, has the statistics of the join.
+    if (JoinKeys.Items().empty()) {
+        IUnaryOperator::ComputeStatistics(ctx, planProps);
+        return;
+    }
+
+    // From the last hop, which fetches the rows of the right side, to the first, which probes by the join keys
+    TVector<TIntrusivePtr<TOpTableLookup>> lookups;
+    TIntrusivePtr<IOperator> left = GetInput();
+    while (true) {
+        if (left->Kind == EOperator::TableLookup && CastOperator<TOpTableLookup>(left)->IsJoin()) {
+            lookups.push_back(CastOperator<TOpTableLookup>(left));
+            left = lookups.back()->GetInput();
+        } else if (left->Kind == EOperator::IndexLookupJoin && CastOperator<TOpIndexLookupJoin>(left)->JoinKeys.Items().empty()) {
+            left = CastOperator<TOpIndexLookupJoin>(left)->GetInput();
+        } else {
+            break;
+        }
+    }
+    if (lookups.empty() || !left->Props.Statistics.has_value() || !left->Props.Metadata.has_value()) {
+        IUnaryOperator::ComputeStatistics(ctx, planProps);
+        return;
+    }
+
+    const auto& lineage = planProps.ColumnLineage;
+    const auto& rightLookup = *lookups.front();
+    const auto& probe = *lookups.back();
+    const auto& rightMeta = GetLookupTableMeta(rightLookup, ctx);
+    const auto& probeMeta = GetLookupTableMeta(probe, ctx);
+
+    auto leftStats = std::make_shared<TOptimizerStatistics>(BuildOptimizerStatistics(*left, lineage, true, ctx.TypeCtx));
+    auto rightStats = std::make_shared<TOptimizerStatistics>(BuildLookupTableStatistics(rightLookup, rightMeta, ctx, lineage));
+
+    TVector<TJoinColumn> leftJoinKeys;
+    TVector<TJoinColumn> rightJoinKeys;
+    for (const auto& [leftKey, rightKey, equalNulls] : JoinKeys.Items()) {
+        leftJoinKeys.push_back(StatisticsColumn(lineage, leftKey));
+        rightJoinKeys.push_back(StatisticsColumn(lineage, rightKey));
+        leftJoinKeys.back().EqualNulls = rightJoinKeys.back().EqualNulls = equalNulls;
+    }
+
+    TVector<TString> leftAliases;
+    TVector<TString> rightAliases;
+    TVector<TString> unionOfAliases;
+    ComputeAlisesForJoin(left.Get(), lineage, leftAliases, rightAliases, unionOfAliases);
+
+    auto hints = ctx.KqpCtx.GetOptimizerHints();
+    leftStats = ApplyRowsHints(leftStats, leftAliases, *hints.CardinalityHints);
+    rightStats = ApplyRowsHints(rightStats, rightAliases, *hints.CardinalityHints);
+    leftStats = ApplyBytesHints(leftStats, leftAliases, *hints.BytesHints);
+    rightStats = ApplyBytesHints(rightStats, rightAliases, *hints.BytesHints);
+
+    auto CBOStats = ctx.CBOCtx.ComputeJoinStatsV2(*leftStats,
+        *rightStats,
+        leftJoinKeys,
+        rightJoinKeys,
+        EJoinAlgoType::LookupJoin,
+        ConvertToJoinKind(JoinKind),
+        FindCardHint(unionOfAliases, *hints.CardinalityHints),
+        false,
+        false,
+        FindCardHint(unionOfAliases, *hints.BytesHints));
+
+    Props.Statistics = TRBOStatistics();
+    Props.Statistics->EBytes = CBOStats.ByteSize;
+    Props.Statistics->ERows = CBOStats.Nrows;
+    Props.Statistics->Selectivity = CBOStats.Selectivity;
+    Props.Cost = CBOStats.Cost;
+
+    // The join estimate is bounded by left * right rows, so an empty right side would give 0, but a left join emits
+    // every left row, and a left only join emits all of them when nothing matches
+    if (JoinKind == "Left" || (JoinKind == "LeftOnly" && rightStats->Nrows == 0)) {
+        Props.Statistics->ERows = std::max(Props.Statistics->ERows, leftStats->Nrows);
+        Props.Statistics->EBytes = std::max(Props.Statistics->EBytes, leftStats->ByteSize);
+    }
+
+    // As in the CBO, a cost-based lookup join costs the lookups of its left rows instead of reading the right side
+    if (IsCostBasedLookupJoinSelectionEnabled(ctx.KqpCtx)) {
+        const size_t prefixLen = probe.LookupKeys.Items().size() + (probe.Prefix ? probe.Prefix->Columns.size() : 0);
+        const double lookupsPerLeftRow = probe.Prefix && probe.Prefix->ExpectedMaxPoints ? static_cast<double>(*probe.Prefix->ExpectedMaxPoints) : 1.0;
+        const double costPerLeftRow = EstimateLookupCostPerLeftRow(probeMeta, GetMainTableMeta(probeMeta, ctx), lookups.size() == 1,
+                                                                   prefixLen, lookupsPerLeftRow, &ctx.TypeCtx,
+                                                                   probe.Prefix ? probe.Prefix->Columns.size() : 0,
+                                                                   probe.Prefix ? probe.Prefix->Selectivity : Nothing());
+        Props.Cost = EstimateLookupJoinCost(ctx.CBOCtx, *leftStats, *rightStats, CBOStats.Nrows, CBOStats.ByteSize, costPerLeftRow);
+    }
+}
+
 /***
  * Compute metadata for empty source
  */
@@ -258,7 +478,12 @@ void TOpEmptySource::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
     Y_UNUSED(planProps);
     Props.Metadata = TRBOMetadata();
-    Props.Metadata->LogicalCard = Input ? ELogicalCardinality::ZeroOrMore : ELogicalCardinality::One;
+    // No input supplies one empty struct. A typed List with only its type supplies no rows.
+    if (!Input) {
+        Props.Metadata->LogicalCard = ELogicalCardinality::One;
+    } else if (Input->IsCallable("List") && Input->ChildrenSize() == 1) {
+        Props.Metadata->LogicalCard = ELogicalCardinality::Zero;
+    }
 }
 
 /***
@@ -269,9 +494,10 @@ void TOpEmptySource::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) 
     Y_UNUSED(planProps);
     Y_ENSURE(Props.Metadata.has_value());
     Props.Statistics = TRBOStatistics();
-    Props.Statistics->ERows = 1;
-    Props.Statistics->EBytes = 1;
-    Props.Cost = 0;
+    const bool empty = Props.Metadata->LogicalCard == ELogicalCardinality::Zero;
+    Props.Statistics->ERows = empty ? 0.0 : 1.0;
+    Props.Statistics->EBytes = empty ? 0.0 : 1.0;
+    Props.Cost = 0.0;
 }
 
 /***
@@ -329,7 +555,11 @@ void TOpRead::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     Props.Statistics = TRBOStatistics();
     Props.Statistics->ERows = tableData.Metadata->RecordsCount;
     Props.Statistics->EBytes = tableData.Metadata->DataSize;
-    Props.Cost = 0;
+    if (Props.Statistics->ERows == 0 || Props.Statistics->EBytes == 0) {
+        Props.Statistics->ERows = 1000;
+        Props.Statistics->EBytes = 100000;
+    }
+    Props.Cost = 0.0; // Cost remains zero regardless of read type
 
     auto overrideStats = ctx.KqpCtx.GetOverrideStatistics();
     if (overrideStats) {
@@ -357,7 +587,10 @@ void TOpRead::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     const auto totalColumns = tableData.Metadata->Columns.size();
     const auto readColumns = GetColumns().Size();
     if (totalColumns > 0 && readColumns < totalColumns) {
-        Props.Statistics->EBytes *= static_cast<double>(readColumns) / static_cast<double>(totalColumns);
+        // A read of no columns still returns a row per record, e.g. for COUNT(*)
+        Props.Statistics->EBytes = readColumns == 0
+            ? Props.Statistics->ERows * 8.0
+            : Props.Statistics->EBytes * static_cast<double>(readColumns) / static_cast<double>(totalColumns);
     }
 
     // Overwrite with selectivity for successfully pushed-down filters within the read operator.
@@ -366,10 +599,9 @@ void TOpRead::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
         auto lambda = TCoLambda(OriginalPredicate->Node);
         double selectivity = TPredicateSelectivityComputer(inputStats).Compute(lambda.Body());
 
-        double filterSelectivity = selectivity * Props.Statistics->Selectivity;
-        Props.Statistics->EBytes = filterSelectivity * Props.Statistics->EBytes;
-        Props.Statistics->ERows = filterSelectivity * Props.Statistics->ERows;
-        Props.Statistics->Selectivity = filterSelectivity;
+        Props.Statistics->EBytes *= selectivity;
+        Props.Statistics->ERows *= selectivity;
+        Props.Statistics->Selectivity *= selectivity;
     }
 }
 
@@ -384,6 +616,9 @@ void TOpFilter::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     }
 
     Props.Metadata = GetInput()->Props.Metadata;
+    if (IsReplicatedRead(*GetInput())) {
+        Props.Metadata->ShuffledByColumns = {};
+    }
 
     auto newCard = Props.Metadata->LogicalCard;
 
@@ -422,10 +657,10 @@ void TOpFilter::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     auto lambda = TCoLambda(FilterExpr.Node);
     double selectivity = TPredicateSelectivityComputer(inputStats).Compute(lambda.Body());
 
-    double filterSelectivity = selectivity * Props.Statistics->Selectivity;
-    Props.Statistics->EBytes = filterSelectivity * Props.Statistics->EBytes;
-    Props.Statistics->ERows = filterSelectivity * Props.Statistics->ERows;
-    Props.Statistics->Selectivity = filterSelectivity;
+    // Cost is not changed in the case of separate Filter over Join
+    Props.Statistics->EBytes *= selectivity;
+    Props.Statistics->ERows *= selectivity;
+    Props.Statistics->Selectivity *= selectivity;
 }
 
 /**
@@ -440,11 +675,15 @@ void TOpMap::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Props.Metadata = TRBOMetadata();
 
     Props.Metadata->Type = inputMetadata.Type;
+    Props.Metadata->LogicalCard = inputMetadata.LogicalCard;
     Props.Metadata->StorageType = inputMetadata.StorageType;
     Props.Metadata->ColumnsCount = GetOutputIUs().Size();
-    // A Map only appends: the input rows, their keys and distribution survive.
+    // A Map appends columns. The input distribution survives unless the
+    // consumer gathers a shared read into a separate stage.
     Props.Metadata->KeyColumns = inputMetadata.KeyColumns;
-    Props.Metadata->ShuffledByColumns = inputMetadata.ShuffledByColumns;
+    if (!IsReplicatedRead(*GetInput())) {
+        Props.Metadata->ShuffledByColumns = inputMetadata.ShuffledByColumns;
+    }
     Props.Metadata->SourceStatsColumns = inputMetadata.SourceStatsColumns;
     Props.Metadata->HintRelations = inputMetadata.HintRelations;
 
@@ -483,7 +722,7 @@ void TOpMap::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     const auto inputColumnsCount = GetInput()->Props.Metadata->ColumnsCount;
     if (Props.Metadata->ColumnsCount != inputColumnsCount) {
         double inputDataSize = Props.Statistics->EBytes;
-        if (inputColumnsCount!=0) {
+        if (inputColumnsCount != 0) {
             Props.Statistics->EBytes = inputDataSize * Props.Metadata->ColumnsCount / (double)inputColumnsCount;
         }
         // Input may have 0 columns (e.g. EmptySource), in such case the data size depends on the number of records
@@ -507,9 +746,11 @@ void TOpAggregate::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Props.Metadata = TRBOMetadata();
 
     Props.Metadata->StorageType = inputMetadata.StorageType;
-    // Compute logical cardinality info. Its the same as input cardinality, except in the case
-    // where the group-by list is empty, then we always produce a single tuple
-    Props.Metadata->LogicalCard = KeyColumns.Items().empty() ? ELogicalCardinality::One : inputMetadata.LogicalCard;
+    // Only a complete scalar aggregate emits a default row on empty input.
+    // Intermediate aggregation may emit partial states on several partitions;
+    // like grouped aggregation it preserves emptiness and singleton bounds.
+    Props.Metadata->LogicalCard = KeyColumns.Items().empty() && GetAggregationPhase() != EOpPhase::Intermediate
+        ? ELogicalCardinality::One : inputMetadata.LogicalCard;
     Props.Metadata->Type = EStatisticsType::BaseTable;
 
     const auto& outputIUs = GetOutputIUs();
@@ -564,6 +805,20 @@ void TOpGroupingSets::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
         return;
     }
     auto& metadata = *Props.Metadata;
+    // The child aggregate defines the branches; its output is not the input
+    // stream consumed by those branches. Sum their bounds over the source.
+    const auto& aggregate = CastOperator<TOpAggregate>(*GetInput());
+    const auto& sourceMetadata = aggregate.GetInput()->Props.Metadata;
+    const auto sourceCard = sourceMetadata ? sourceMetadata->LogicalCard : ELogicalCardinality::ZeroOrMore;
+    TCardinalityBounds bounds{0, 0};
+    for (const auto& keys : GetGroupingSets()) {
+        const auto branch = TCardinalityBounds::From(keys.Empty() && aggregate.GetAggregationPhase() != EOpPhase::Intermediate
+            ? ELogicalCardinality::One : sourceCard);
+        bounds.Lower = Max(bounds.Lower, branch.Lower);
+        bounds.Upper = bounds.Upper && branch.Upper
+            ? std::optional<ui64>{*bounds.Upper + *branch.Upper} : std::nullopt;
+    }
+    metadata.LogicalCard = bounds.ToCardinality();
     TMappedIUs<TInfoUnitId> outputs;
     for (const auto output : Columns.Keys()) {
         const auto input = *Columns.Find(output);
@@ -600,7 +855,7 @@ void TOpGroupingSets::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 
 /**
  * Compute cost and statistics for aggregate
- * TODO: Need real cardinality and cost here
+ * TODO: Estimate grouped cardinality and aggregation cost.
  */
 void TOpAggregate::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
@@ -612,19 +867,33 @@ void TOpAggregate::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     Props.Statistics = GetInput()->Props.Statistics;
     Props.Cost = GetInput()->Props.Cost;
 
-    const auto inputColumnsCount = GetInput()->Props.Metadata->ColumnsCount;
-    if (Props.Metadata->ColumnsCount != inputColumnsCount) {
-        double inputDataSize = Props.Statistics->EBytes;
-        Props.Statistics->EBytes = inputDataSize * Props.Metadata->ColumnsCount / (double)inputColumnsCount;
+    switch (Props.Metadata->LogicalCard) {
+        case ELogicalCardinality::Zero:
+            Props.Statistics->ERows = 0;
+            break;
+        case ELogicalCardinality::ZeroOrOne:
+            Props.Statistics->ERows = Min(Props.Statistics->ERows, 1.0);
+            break;
+        case ELogicalCardinality::One:
+            Props.Statistics->ERows = 1;
+            break;
+        default:
+            break;
     }
+
+    const auto& inputStats = *GetInput()->Props.Statistics;
+    const auto inputColumnsCount = GetInput()->Props.Metadata->ColumnsCount;
+    // Estimate output width from the input, as before. Empty or zero-column
+    // inputs have no usable average width, but a global aggregate still emits
+    // a row; use the same eight-byte-per-column fallback as Map.
+    double outputRowSize = Props.Metadata->ColumnsCount * 8.0;
+    if (inputStats.ERows > 0 && inputColumnsCount > 0) {
+        outputRowSize = inputStats.EBytes / inputStats.ERows * Props.Metadata->ColumnsCount / inputColumnsCount;
+    }
+    Props.Statistics->EBytes = outputRowSize * Props.Statistics->ERows;
 }
 
-/**
- * Compute metadata for join operator
- * Currently we make use of current CBO method that computes statistics for joins
- */
 void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
-    Y_UNUSED(ctx);
     if (!GetLeftInput()->Props.Metadata.has_value() || !GetRightInput()->Props.Metadata.has_value()) {
         return;
     }
@@ -640,7 +909,7 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     TVector<TJoinColumn> leftJoinKeys;
     TVector<TJoinColumn> rightJoinKeys;
 
-    for (const auto& [leftKey, rightKey, equalNulls] : JoinKeys.Items()) {
+    for (const auto& [leftKey, rightKey, equalNulls] : GetAllKeys()) {
         leftJoinKeys.push_back(StatisticsColumn(planProps.ColumnLineage, leftKey));
         rightJoinKeys.push_back(StatisticsColumn(planProps.ColumnLineage, rightKey));
         leftJoinKeys.back().EqualNulls = rightJoinKeys.back().EqualNulls = equalNulls;
@@ -651,21 +920,21 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     TVector<TString> unionOfAliases;
     ComputeAlisesForJoin(GetLeftInput().Get(), planProps.ColumnLineage, leftAliases, rightAliases, unionOfAliases);
     
-    NKqp::EJoinAlgoType joinAlgo = Props.JoinAlgo.has_value() ? *Props.JoinAlgo : NKqp::EJoinAlgoType::Undefined;
-
     auto hints = ctx.KqpCtx.GetOptimizerHints();
     auto CBOStats = ctx.CBOCtx.ComputeJoinStatsV2(*leftStats, 
         *rightStats, 
         leftJoinKeys, 
         rightJoinKeys,
-        joinAlgo,
-        ConvertToJoinKind(JoinKind),
+        Props.JoinAlgo.value_or(EJoinAlgoType::Undefined),
+        IsMarkJoin() ? EJoinKind::LeftSemi : ConvertToJoinKind(JoinKind),
         FindCardHint(unionOfAliases, *hints.CardinalityHints),
         false,
         false,
         FindCardHint(unionOfAliases, *hints.BytesHints));
 
-    Props.Metadata->ColumnsCount = GetLeftInput()->Props.Metadata->ColumnsCount + GetRightInput()->Props.Metadata->ColumnsCount;
+    // A mark join adds only the mark to the left columns.
+    Props.Metadata->ColumnsCount = GetLeftInput()->Props.Metadata->ColumnsCount
+        + (IsMarkJoin() ? 1 : GetRightInput()->Props.Metadata->ColumnsCount);
     Props.Metadata->StorageType = CBOStats.StorageType;
     Props.Metadata->Type = CBOStats.Type;
 
@@ -681,68 +950,39 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     }
     Props.Metadata->SourceStatsColumns.IntersectWith(outputs);
 
-    NKqp::EJoinAlgoType algo = Props.JoinAlgo.has_value() ? *Props.JoinAlgo : NKqp::EJoinAlgoType::Undefined;
-    if (algo == NKqp::EJoinAlgoType::MapJoin) {
-        // Build side is always right (broadcast), so left-family output keeps the left distribution.
-        // For right-family joins be conservative: output rows are right-side rows, so left-side
-        // shuffling is not a valid distribution claim for the result.
-        const bool rightSided = (JoinKind == "Right" || JoinKind == "RightSemi" || JoinKind == "RightOnly");
+    // Unmatched rows from different tasks can all have NULLs in the opposite
+    // side's keys. Neither side alone partitions a full or exclusion join.
+    if (JoinKind == "Full" || JoinKind == "Exclusion") {
+        return;
+    }
+
+    const auto joinAlgo = GetPhysicalJoinAlgo(*this, ctx);
+    const bool rightSided = JoinKind == "Right" || JoinKind == "RightSemi" || JoinKind == "RightOnly";
+    if (joinAlgo == EJoinAlgoType::MapJoin || JoinKind == "Cross" ||
+        (JoinKeys.Items().empty() && (IsMarkJoin() || CanUseBlockHashJoin(*this, ctx)))) {
+        // The broadcast right side cannot provide an output partitioning.
         if (!rightSided) {
             Props.Metadata->ShuffledByColumns = GetLeftInput()->Props.Metadata->ShuffledByColumns;
         }
-    } else if (algo == NKqp::EJoinAlgoType::GraceJoin) {
-        // Both sides will be partitioned by their respective join keys,
-        // but the columns by which they are shuffled may not survive after the join.
-
-        // For example, if you do a right semi join, the columns from the right
-        // table won't be available.
-
-        // For consistency, we'll take join keys from the right table for the "right"
-        // family of joins (including ones like a simple right join in which
-        // we can probably take either) and columns from the left keys otherwise.
-
-        // TODO: Later down the line, we should store ordering id instead of a column
-        // list. This will allow us to not discard compatible joins, when one of
-        // the equal columns is dropped by a projection later.
-
-        bool rightSided = (JoinKind == "Right" || JoinKind == "RightSemi" || JoinKind == "RightOnly");
-        // Describe the shuffle stage assignment performs: CBO's key order when it
-        // chose one (join key pairs have no order), the input's own distribution
-        // when that side's shuffle was eliminated.
-        const auto& shuffleBy = rightSided ? Props.RightShuffleBy : Props.LeftShuffleBy;
-        if (shuffleBy && shuffleBy->Items().empty()) {
-            Props.Metadata->ShuffledByColumns = (rightSided ? (*GetRightInput()) : (*GetLeftInput())).Props.Metadata->ShuffledByColumns;
-        } else if (shuffleBy) {
-            Props.Metadata->ShuffledByColumns = *shuffleBy;
-        } else {
-            for (const auto& [leftKey, rightKey, equalNulls] : JoinKeys.Items()) {
-                Props.Metadata->ShuffledByColumns.Append(rightSided ? rightKey : leftKey);
-            }
-        }
+        return;
     }
-    // Currently there are no other algos.
-    // If any other are added, leave ShuffledByColumns empty (unknown distribution) - the safest default.
+    if (JoinKeys.Items().empty() || (joinAlgo != EJoinAlgoType::GraceJoin && joinAlgo != EJoinAlgoType::ReverseBlockJoin)) {
+        return;
+    }
+
+    // Use keys from a side whose rows are never NULL-padded.
+    // TODO: Store an ordering ID to retain equivalent keys after a projection.
+    auto [left, right] = GetInputPartitioning(*this, ctx.KqpCtx.Config->GetEnableShuffleElimination());
+    Props.Metadata->ShuffledByColumns = std::move(rightSided ? right : left);
 }
 
 void TOpJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
-    Y_UNUSED(ctx);
     if (!GetLeftInput()->Props.Statistics.has_value() || !GetRightInput()->Props.Statistics.has_value()) {
         return;
     }
 
-    Props.Statistics = TRBOStatistics();
-    
     auto leftStats = std::make_shared<TOptimizerStatistics>(BuildOptimizerStatistics((*GetLeftInput()), planProps.ColumnLineage, true, ctx.TypeCtx));
     auto rightStats = std::make_shared<TOptimizerStatistics>(BuildOptimizerStatistics((*GetRightInput()), planProps.ColumnLineage, true, ctx.TypeCtx));
-
-    TVector<TJoinColumn> leftJoinKeys;
-    TVector<TJoinColumn> rightJoinKeys;
-
-    for (const auto& [leftKey, rightKey, equalNulls] : JoinKeys.Items()) {
-        leftJoinKeys.push_back(StatisticsColumn(planProps.ColumnLineage, leftKey));
-        rightJoinKeys.push_back(StatisticsColumn(planProps.ColumnLineage, rightKey));
-        leftJoinKeys.back().EqualNulls = rightJoinKeys.back().EqualNulls = equalNulls;
-    }
 
     TVector<TString> leftAliases;
     TVector<TString> rightAliases;
@@ -757,6 +997,26 @@ void TOpJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     leftStats = ApplyBytesHints(leftStats, leftAliases, *hints.BytesHints);
     rightStats = ApplyBytesHints(rightStats, rightAliases, *hints.BytesHints);
 
+    Props.Cost.reset();
+    if (IsMarkJoin()) {
+        // Every left row comes out once, with one more byte for the mark.
+        Props.Statistics = GetLeftInput()->Props.Statistics;
+        Props.Statistics->EBytes += Props.Statistics->ERows;
+        if (Props.JoinAlgo) {
+            Props.Cost = ctx.CBOCtx.ComputeTotalJoinCost(*leftStats, *rightStats,
+                Props.Statistics->ERows, Props.Statistics->EBytes, *Props.JoinAlgo);
+        }
+        return;
+    }
+
+    TVector<TJoinColumn> leftJoinKeys;
+    TVector<TJoinColumn> rightJoinKeys;
+    for (const auto& [leftKey, rightKey, equalNulls] : GetAllKeys()) {
+        leftJoinKeys.push_back(StatisticsColumn(planProps.ColumnLineage, leftKey));
+        rightJoinKeys.push_back(StatisticsColumn(planProps.ColumnLineage, rightKey));
+        leftJoinKeys.back().EqualNulls = rightJoinKeys.back().EqualNulls = equalNulls;
+    }
+
     auto CBOStats = ctx.CBOCtx.ComputeJoinStatsV2(*leftStats, 
         *rightStats, 
         leftJoinKeys, 
@@ -768,14 +1028,13 @@ void TOpJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
         false,
         FindCardHint(unionOfAliases, *hints.BytesHints));
 
+    Props.Statistics.emplace();
     Props.Statistics->EBytes = CBOStats.ByteSize;
     Props.Statistics->ERows = CBOStats.Nrows;
     Props.Statistics->Selectivity = CBOStats.Selectivity;
 
     if (Props.JoinAlgo.has_value()) {
         Props.Cost = CBOStats.Cost;
-    } else {
-        Props.Cost = std::nullopt;
     }
 }
 
@@ -851,17 +1110,23 @@ void TOpUnionAll::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
 
 void TOpLimit::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     IUnaryOperator::ComputeMetadata(ctx, planProps);
-    if (!HasOffset() && GetLimitCond().IsLiteralOne()) {
-        switch(Props.Metadata->LogicalCard) {
-            case ELogicalCardinality::OneOrMore:
-            case ELogicalCardinality::One:
-                Props.Metadata->LogicalCard = ELogicalCardinality::One;
-                break;
-            case ELogicalCardinality::Zero:
-                break;
-            default:
-                Props.Metadata->LogicalCard = ELogicalCardinality::ZeroOrOne;
-                break;
+    if (Props.Metadata) {
+        // Only a local limit preserves partitioning. The global limit gathers its input.
+        if (GetLimitPhase() != EOpPhase::Intermediate) {
+            Props.Metadata->ShuffledByColumns = {};
+        }
+        Props.Metadata->LogicalCard = LimitCardinality(Props.Metadata->LogicalCard, GetLimitCond(), GetOffsetCond(), GetLimitPhase());
+    }
+}
+
+void TOpSort::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
+    IUnaryOperator::ComputeMetadata(ctx, planProps);
+    if (Props.Metadata) {
+        if (GetSortPhase() != EOpPhase::Intermediate) {
+            Props.Metadata->ShuffledByColumns = {};
+        }
+        if (LimitCond) {
+            Props.Metadata->LogicalCard = LimitCardinality(Props.Metadata->LogicalCard, *LimitCond, std::nullopt, GetSortPhase());
         }
     }
 }

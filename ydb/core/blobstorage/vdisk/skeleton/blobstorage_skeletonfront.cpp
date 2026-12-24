@@ -3,6 +3,7 @@
 #include "blobstorage_skeletonerr.h"
 #include "blobstorage_skeleton.h"
 #include "skeleton_vrestore_part.h"
+#include <ydb/core/base/feature_flags.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/blobstorage/base/utility.h>
 #include <ydb/core/blobstorage/base/html.h>
@@ -14,6 +15,8 @@
 #include <ydb/core/blobstorage/vdisk/common/vdisk_mongroups.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_pdisk_error.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_pdiskctx.h>
+#include <ydb/core/blobstorage/vdisk/leader/vdisk_leader_events.h>
+#include <ydb/core/blobstorage/vdisk/leader/vdisk_leader_quorum.h>
 #include <ydb/core/blobstorage/vdisk/skeleton/skeleton_events.h>
 #include <ydb/core/blobstorage/vdisk/scrub/scrub_actor.h>
 #include <ydb/core/blobstorage/vdisk/repl/blobstorage_repl.h>
@@ -24,7 +27,6 @@
 #include <ydb/core/util/light.h>
 #include <ydb/core/util/max_tracker.h>
 #include <ydb/core/util/queue_inplace.h>
-#include <ydb/core/util/stlog.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/blobstorage_common.h>
 #include <ydb/library/wilson_ids/wilson.h>
@@ -213,7 +215,7 @@ namespace NKikimr {
                     const TString &name,
                     ui64 maxInFlightCount,
                     ui64 maxInFlightCost,
-                    TIntrusivePtr<::NMonitoring::TDynamicCounters> skeletonFrontGroup)
+                    NMonGroup::TCounterGroups skeletonFrontGroup)
                 : VDiskLogPrefix(logPrefix)
                 , InFlightCount(0)
                 , InFlightCost(0)
@@ -234,14 +236,16 @@ namespace NKikimr {
                 , SkeletonFrontCostProcessed(MakeCounter(skeletonFrontGroup, "CostProcessed", true, true))
             {
                 SkeletonFrontMaxInFlightCount.Init(MakeCounter(skeletonFrontGroup, "MaxInFlightCount", false, false));
-                IdleLight.Initialize(skeletonFrontGroup, TLightCounterConfig::Create().WithGreenMs("SkeletonFront/" + Name + "/" + "BusyTimeMsPerSec"));
+                IdleLight.Initialize(skeletonFrontGroup.Regular, TLightCounterConfig::Create().WithGreenMs("SkeletonFront/" + Name + "/" + "BusyTimeMsPerSec"));
             }
 
-            ::NMonitoring::TDynamicCounters::TCounterPtr MakeCounter(TIntrusivePtr<::NMonitoring::TDynamicCounters> skeletonFrontGroup, const TString& sensorType, bool derivative, bool reportOnlyIfExtendedSensors) {
-                if (reportOnlyIfExtendedSensors && !NMonGroup::IsExtendedVDiskCounters()) {
-                    return skeletonFrontGroup->GetCounter("SkeletonFront/" + Name + "/" + sensorType, derivative, NMonitoring::TCountableBase::EVisibility::Private);
+            ::NMonitoring::TDynamicCounters::TCounterPtr MakeCounter(const NMonGroup::TCounterGroups& groups,
+                    const TString& sensorType, bool derivative, bool extended) {
+                const TString sensor = "SkeletonFront/" + Name + "/" + sensorType;
+                if (extended) {
+                    return groups.Extended->GetCounter(sensor, derivative, NMonGroup::GetVDiskCounterVisibility());
                 }
-                return skeletonFrontGroup->GetCounter("SkeletonFront/" + Name + "/" + sensorType, derivative);
+                return groups.Regular->GetCounter(sensor, derivative);
             }
 
             ui64 GetSize() const {
@@ -719,17 +723,16 @@ namespace NKikimr {
         TPDiskErrorState PDiskErrorState;
         TIntrusivePtr<TVDiskConfig> Config;
         TIntrusivePtr<TBlobStorageGroupInfo> GInfo;
+        bool SawPoolOverride;
         std::shared_ptr<TBlobStorageGroupInfo::TTopology> Top;
         TVDiskID SelfVDiskId;
         TActorId SkeletonId;
         std::vector<std::pair<TString, TString>> CountersChain;
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskCountersBase;
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskCounters;
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskAsyncCountersBase;
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskAsyncCounters;
+        NMonGroup::TCounterGroups VDiskCountersBase;
+        NMonGroup::TCounterGroups VDiskCounters;
         TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskSpaceReportCountersBase;
         TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskSpaceReportCounters;
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> SkeletonFrontGroup;
+        NMonGroup::TCounterGroups SkeletonFrontGroup;
         ::NMonitoring::TDynamicCounters::TCounterPtr AccessDeniedMessages;
         std::unique_ptr<TIntQueueClass> IntQueueAsyncGets;
         std::unique_ptr<TIntQueueClass> IntQueueFastGets;
@@ -753,6 +756,9 @@ namespace NKikimr {
         NMonGroup::TCounterGroup CounterGroup;
         TVDiskIncarnationGuid VDiskIncarnationGuid;
         bool HasUnreadableBlobs = false;
+        NKikimrBlobStorage::EVDiskStatus CurrentVDiskStatus = NKikimrBlobStorage::INIT_PENDING;
+        bool LeaderElectionStarted = false;
+        bool OnlyPhantomsRemain = false; // as reported by Skeleton along with the VDisk status
         TInstant LastSanitizeTime = TInstant::Zero();
         TInstant LastSanitizeWithErrorTime = TInstant::Zero();
         ui64 NextUniqueMessageId = 1;
@@ -809,10 +815,10 @@ namespace NKikimr {
 
         void Bootstrap(const TActorContext &ctx) {
             const auto& baseInfo = Config->BaseInfo;
-            VCtx = MakeIntrusive<TVDiskContext>(ctx.SelfID, GInfo->PickTopology(), VDiskCounters, SelfVDiskId,
+            VCtx = MakeIntrusive<TVDiskContext>(ctx.SelfID, GInfo->PickTopology(), VDiskCounters.Regular, SelfVDiskId,
                         TActivationContext::ActorSystem(), baseInfo.DeviceType, baseInfo.PDiskId, baseInfo.DonorMode,
                         baseInfo.ReplPDiskReadQuoter, baseInfo.ReplPDiskWriteQuoter, baseInfo.ReplNodeRequestQuoter,
-                        baseInfo.ReplNodeResponseQuoter, VDiskSpaceReportCounters, VDiskAsyncCounters);
+                        baseInfo.ReplNodeResponseQuoter, VDiskSpaceReportCounters, VDiskCounters.Extended);
 
             // report every change of local chunk space color to the NodeWarden right away (it forwards the report to
             // BS_CONTROLLER); from then on NodeWarden takes this VDisk's color from these reports only
@@ -894,7 +900,7 @@ namespace NKikimr {
             StartTimestamp = TActivationContext::Monotonic();
             TimerGroup.SkeletonFrontUptimeSeconds() = 0;
             CounterGroup.VDiskCount() = 1;
-            Become(GInfo->IsFailedFailRealm(SelfVDiskId.FailRealm)
+            Become(GInfo->IsFailRealmExcluded(SelfVDiskId.FailRealm)
                 ? &TThis::StateDatabaseError : &TThis::StateLocalRecoveryInProgress);
         }
 
@@ -933,6 +939,7 @@ namespace NKikimr {
                 switch (msg->Phase) {
                     case TEvFrontRecoveryStatus::LocalRecoveryDone:
                     {
+                        LeaderElectionStarted = msg->LeaderElectionStarted;
                         Become(&TThis::StateSyncGuidRecoveryInProgress);
                         TBlobStorageGroupType type = (GInfo ? GInfo->Type : TErasureType::ErasureNone);
                         VCtx->UpdateCostModel(std::make_unique<TCostModel>(msg->Dsk->SeekTimeUs, msg->Dsk->ReadSpeedBps,
@@ -1197,7 +1204,7 @@ namespace NKikimr {
                 queue->UpdateCounters();
             }
 
-            ctx.Schedule(Config->StatsUpdateInterval, new TEvTimeToUpdateStats);
+            ctx.Schedule(Config->StatsUpdateInterval, NActors::NewEvent<TEvTimeToUpdateStats>());
         }
 
         ////////////////////////////////////////////////////////////////////////
@@ -1225,7 +1232,10 @@ namespace NKikimr {
             NKikimrWhiteboard::TVDiskDetailedReplicationStatus::E replicationStatus =
                     NKikimrWhiteboard::TVDiskDetailedReplicationStatus::Replicated;
             if (!replicated) {
-                if (!ReplMonGroup.ReplIsHoldingToken()) {
+                if (OnlyPhantomsRemain) {
+                    // the last replication pass has finished with only phantom-like blobs unreplicated
+                    replicationStatus = NKikimrWhiteboard::TVDiskDetailedReplicationStatus::PhantomsOnly;
+                } else if (!ReplMonGroup.ReplIsHoldingToken()) {
                     replicationStatus = NKikimrWhiteboard::TVDiskDetailedReplicationStatus::WaitingForToken;
                 } else if (!unreplicatedNonPhantoms && unreplicatedPhantoms) {
                     replicationStatus = NKikimrWhiteboard::TVDiskDetailedReplicationStatus::PhantomsOnly;
@@ -1233,9 +1243,14 @@ namespace NKikimr {
                     replicationStatus = NKikimrWhiteboard::TVDiskDetailedReplicationStatus::InProgress;
                 }
             }
+            // the VDisk may be shown as replicated one when only phantom-like blobs remain, but NodeWarden is always
+            // told the truth
+            const bool reportReplicated = replicated ||
+                (OnlyPhantomsRemain && AppData()->FeatureFlags.GetReportPhantomsOnlyVDisksAsReady());
             // send a message to Whiteboard
             auto ev = std::make_unique<NNodeWhiteboard::TEvWhiteboard::TEvVDiskStateUpdate>(state, outOfSpaceFlags,
-                replicated, unreplicatedPhantoms, unreplicatedNonPhantoms, replicationStatus, unsyncedVDisks, light, HasUnreadableBlobs);
+                reportReplicated, unreplicatedPhantoms, unreplicatedNonPhantoms, replicationStatus, unsyncedVDisks, light,
+                HasUnreadableBlobs);
             if (ReplMonGroup.ReplUnreplicatedVDisks()) {
                 const i64 a = ReplMonGroup.ReplWorkUnitsDone();
                 const i64 b = ReplMonGroup.ReplWorkUnitsRemaining();
@@ -1288,7 +1303,7 @@ namespace NKikimr {
             SetReceivedTime(ev);
             TInstant now = TAppData::TimeProvider->Now();
             FillInCostSettingsAndTimestampIfApplicable(ev->Get()->Record, now);
-            if (GInfo->IsFailedFailRealm(SelfVDiskId.FailRealm)) {
+            if (GInfo->IsFailRealmExcluded(SelfVDiskId.FailRealm)) {
                 const NKikimrBlobStorage::TVDiskID* targetId = nullptr;
                 if constexpr (requires { ev->Get()->Record.GetVDiskID(); }) {
                     targetId = &ev->Get()->Record.GetVDiskID();
@@ -1319,11 +1334,11 @@ namespace NKikimr {
         }
 
         void DatabaseErrorHandle(TEvBlobStorage::TEvMonStreamQuery::TPtr& ev, const TActorContext& ctx) {
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes("ERROR"), 0, ev->Cookie);
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>("ERROR"), 0, ev->Cookie);
         }
 
         void DatabaseErrorHandle(TEvBlobStorage::TEvVCheckReadiness::TPtr& ev, const TActorContext& ctx) {
-            if (GInfo->IsFailedFailRealm(SelfVDiskId.FailRealm)) {
+            if (GInfo->IsFailRealmExcluded(SelfVDiskId.FailRealm)) {
                 HandleCheckReadiness(ev, ctx);
             } else {
                 Reply(ev, ctx, NKikimrProto::VDISK_ERROR_STATE, "VDisk is in error state", TAppData::TimeProvider->Now());
@@ -1331,7 +1346,7 @@ namespace NKikimr {
         }
 
         void DatabaseNotReadyHandle(TEvBlobStorage::TEvMonStreamQuery::TPtr& ev, const TActorContext& ctx) {
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes("NOT_READY"), 0, ev->Cookie);
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>("NOT_READY"), 0, ev->Cookie);
         }
 
         template <class TEventPtr>
@@ -1372,10 +1387,17 @@ namespace NKikimr {
             }
         }
 
+        void FillInCostSettings(NKikimrBlobStorage::TVDiskCostSettings& settings) const {
+            VCtx->CostModel->FillInSettings(settings);
+            if (SawPoolOverride || AppData()->FeatureFlags.GetEnablePerPoolHugeBlobSize()) {
+                settings.SetUsesPerPoolHugeBlobSize(true);
+            }
+        }
+
         void FillInCostSettingsAndTimestampIfRequired(NKikimrBlobStorage::TMsgQoS *qos, TInstant now) const {
             qos->MutableExecTimeStats()->SetReceivedTimestamp(now.GetValue());
             if (qos->GetSendMeCostSettings() && VCtx->CostModel) {
-                VCtx->CostModel->FillInSettings(*qos->MutableCostSettings());
+                FillInCostSettings(*qos->MutableCostSettings());
             }
         }
 
@@ -1425,8 +1447,10 @@ namespace NKikimr {
 
             TExtQueueClass &extQueue = GetExtQueue(extQueueId);
             NBackpressure::TQueueClientId clientId(msgQoS);
-            std::unique_ptr<IEventHandle> event = extQueue.Enqueue(ctx, std::unique_ptr<IEventHandle>(
-                ev->Forward(SkeletonId).Release()), msgId, cost, *this, clientId);
+            // the same handle goes on to Skeleton
+            ev->Rewrite(ev->Type, SkeletonId);
+            std::unique_ptr<IEventHandle> event = extQueue.Enqueue(ctx, std::unique_ptr<IEventHandle>(ev.Release()),
+                msgId, cost, *this, clientId);
             if (event) {
                 std::shared_ptr<TVDiskSkeletonTrace> trace;
 #if VDISK_SKELETON_TRACE
@@ -1711,6 +1735,13 @@ namespace NKikimr {
             ctx.Send(ev->Forward(SkeletonId));
         }
 
+        template<typename TEvent>
+        void HandleVDiskLeaderElection(TAutoPtr<TEventHandle<TEvent>>& ev, const TActorContext& ctx) {
+            if (SkeletonId && GInfo->CheckScope(TKikimrScopeId(ev->OriginScopeId), ctx, true)) {
+                ctx.Send(ev->Forward(SkeletonId));
+            }
+        }
+
         void HandleCheckReadiness(TEvBlobStorage::TEvVCheckReadiness::TPtr& ev, const TActorContext& ctx) {
             if (GInfo->CheckScope(TKikimrScopeId(ev->OriginScopeId), ctx, true)) {
                 const auto& record = ev->Get()->Record;
@@ -1732,8 +1763,8 @@ namespace NKikimr {
                             Y_VERIFY_S(vdiskId == SelfVDiskId, VCtx->VDiskLogPrefix);
                             const TGroupId groupId = newInfo->GroupID;
                             const ui32 generation = newInfo->GroupGeneration;
-                            auto ev = std::make_unique<TEvBlobStorage::TEvUpdateGroupInfo>(groupId, generation, *newInfo->Group);
-                            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), ev.release());
+                            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()),
+                                NActors::NewEvent<TEvBlobStorage::TEvUpdateGroupInfo>(groupId, generation, *newInfo->Group));
                         } else {
                             return Reply(ev, ctx, NKikimrProto::RACE, "group generation mismatch", TAppData::TimeProvider->Now());
                         }
@@ -1804,20 +1835,19 @@ namespace NKikimr {
                 NKikimrProto::EReplyStatus status, const TString& /*errorReason*/, TInstant /*now*/,
                 const std::optional<NBackpressure::TMessageId>& expectedMsgId = std::nullopt) {
             const ui32 flags = IEventHandle::MakeFlags(ev->GetChannel(), 0);
+            const bool leaderElectionUsable = status == NKikimrProto::OK && LeaderElectionStarted
+                && IsVDiskLeaderElectionEligible(*GInfo, SelfVDiskId, CurrentVDiskStatus);
             auto res = std::make_unique<TEvBlobStorage::TEvVCheckReadinessResult>(status,
-                Config->BlobHeaderMode == EBlobHeaderMode::XXH3_64BIT_HEADER);
+                Config->BlobHeaderMode == EBlobHeaderMode::XXH3_64BIT_HEADER,
+                leaderElectionUsable ? VDiskLeaderElectionProtocolVersion : 0);
             auto& record = res->Record;
             SetRacingGroupInfo(ev->Get()->Record, record, GInfo);
             if (expectedMsgId) {
                 expectedMsgId->Serialize(*record.MutableExpectedMsgId());
             }
             if (VCtx->CostModel && status == NKikimrProto::OK) {
-                VCtx->CostModel->FillInSettings(*record.MutableCostSettings());
-                ui32 minHugeBlobInBytes = record.MutableCostSettings()->GetMinHugeBlobInBytes();
-                // We account header size here, since DSProxy doesn't know about it
-                // and can try to send smaller blobs (which VDisk would consider huge) in a MultiPut request.
-                ui32 onVDiskMinHugeBlobInBytes = minHugeBlobInBytes > TDiskBlob::MaxHeaderSize ? (minHugeBlobInBytes - TDiskBlob::MaxHeaderSize) : 0;
-                record.MutableCostSettings()->SetMinHugeBlobInBytes(onVDiskMinHugeBlobInBytes);
+                FillInCostSettings(*record.MutableCostSettings());
+                record.MutableCostSettings()->SetMinHugeBlobInBytes(VCtx->CostModel->GetMinHugeBlobPayloadSize());
             }
             ctx.Send(ev->Sender, res.release(), flags, ev->Cookie);
         }
@@ -1897,7 +1927,7 @@ namespace NKikimr {
             if (!GInfo->CheckScope(TKikimrScopeId(ev->OriginScopeId), ctx, true)) {
                 return DatabaseAccessDeniedHandle(ev, ctx);
             }
-            auto aid = Register(CreateVRestorePartActor(SelfVDiskId, SelfId(), SkeletonId, Config, Top, ev));
+            auto aid = Register(CreateVRestorePartActor(SelfVDiskId, SelfId(), SkeletonId, Config, GInfo, ev));
             ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
         }
 
@@ -1913,9 +1943,6 @@ namespace NKikimr {
             extQueue.Completed(ctx, msgCtx, event);
             TIntQueueClass &intQueue = GetIntQueue(msgCtx.IntQueueId);
             intQueue.Completed(ctx, msgCtx, *this);
-            if (VCtx->CostTracker) {
-                VCtx->CostTracker->CountPDiskResponse();
-            }
             if (!ev->Get()->DoNotResend) {
                 TActivationContext::Send(event.release());
             }
@@ -1952,19 +1979,29 @@ namespace NKikimr {
 
             // update GroupInfo-related fields
             GInfo = info;
+            SawPoolOverride |= GInfo->GetPoolMinHugeBlobInBytes() != 0;
             const auto& prevVDiskId = std::exchange(SelfVDiskId, vdiskId);
 
             // forward message to Skeleton
-            ctx.Send(SkeletonId, new TEvVGenerationChange(vdiskId, info));
+            ctx.Send(SkeletonId, NActors::NewEvent<TEvVGenerationChange>(vdiskId, info));
 
             // notify whiteboard
             Send(NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId()),
-                new NNodeWhiteboard::TEvWhiteboard::TEvVDiskStateGenerationChange(prevVDiskId,
+                NActors::NewEvent<NNodeWhiteboard::TEvWhiteboard::TEvVDiskStateGenerationChange>(prevVDiskId,
                 SelfVDiskId.GroupGeneration, Config->BaseInfo.WhiteboardInstanceGuid));
         }
 
         void Handle(TEvVGenerationChange::TPtr &ev, const TActorContext &ctx) {
             auto *msg = ev->Get();
+            // Donors keep their identity while the controller updates their size.
+            if (Config->BaseInfo.DonorMode && msg->NewVDiskId == SelfVDiskId &&
+                    msg->NewInfo->GroupGeneration == GInfo->GroupGeneration) {
+                GInfo = msg->NewInfo;
+                if (SkeletonId) {
+                    ctx.Send(ev->Forward(SkeletonId));
+                }
+                return;
+            }
             ChangeGeneration(msg->NewVDiskId, msg->NewInfo, ctx);
         }
 
@@ -1979,7 +2016,6 @@ namespace NKikimr {
                 {"marker", "BSVSF03"});
 
             // switch skeleton state to PDiskError
-            SkeletonFrontGroup->ResetCounters();
             VDiskMonGroup.VDiskState(NKikimrWhiteboard::EVDiskState::PDiskError);
             // send poison pill to Skeleton to shutdown it
             ctx.Send(SkeletonId, new TEvents::TEvPoisonPill());
@@ -1989,13 +2025,16 @@ namespace NKikimr {
             // update status in NodeWarden
             const TActorId& warden = MakeBlobStorageNodeWardenID(SelfId().NodeId());
             const auto& base = Config->BaseInfo;
-            ctx.Send(warden, new TEvStatusUpdate(ctx.SelfID.NodeId(), base.PDiskId, base.VDiskSlotId,
+            ctx.Send(warden, NActors::NewEvent<TEvStatusUpdate>(ctx.SelfID.NodeId(), base.PDiskId, base.VDiskSlotId,
                 NKikimrBlobStorage::EVDiskStatus::ERROR, false));
             // drop messages in internal queues
             for (auto *q : {&IntQueueAsyncGets, &IntQueueFastGets, &IntQueueDiscover, &IntQueueLowGets, &IntQueueLogPuts,
                     &IntQueueHugePutsForeground, &IntQueueHugePutsBackground}) {
                 (*q)->DropWithError(ctx, *this);
             }
+            // Draining the queues decrements gauges on both roots, so reset only afterwards.
+            SkeletonFrontGroup.Regular->ResetCounters();
+            SkeletonFrontGroup.Extended->ResetCounters();
             // drop external queues
             DisconnectClients(ctx);
         }
@@ -2073,11 +2112,17 @@ namespace NKikimr {
         }
 
         void HandleCommenceRepl(const TActorContext& /*ctx*/) {
-            TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvCommenceRepl, 0, SkeletonId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvCommenceRepl, 0, SkeletonId, SelfId(), nullptr, 0));
         }
 
         void Handle(TEvReportScrubStatus::TPtr ev, const TActorContext& ctx) {
             HasUnreadableBlobs = ev->Get()->HasUnreadableBlobs;
+            UpdateWhiteboard(ctx);
+        }
+
+        void Handle(TEvStatusUpdate::TPtr ev, const TActorContext& ctx) {
+            CurrentVDiskStatus = ev->Get()->Status;
+            OnlyPhantomsRemain = ev->Get()->OnlyPhantomsRemain;
             UpdateWhiteboard(ctx);
         }
 
@@ -2117,6 +2162,11 @@ namespace NKikimr {
             HFunc(TEvBlobStorage::TEvVTakeSnapshot, DatabaseNotReadyHandle)
             HFunc(TEvBlobStorage::TEvVReleaseSnapshot, DatabaseNotReadyHandle)
             HFunc(TEvVGenerationChange, Handle)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHello, HandleVDiskLeaderElection)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVote, HandleVDiskLeaderElection)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeat, HandleVDiskLeaderElection)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionLeaderRemoved, HandleVDiskLeaderElection)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionStateReport, HandleVDiskLeaderElection)
             HFunc(TEvPDiskErrorStateChange, Handle)
             HFunc(NMon::TEvHttpInfo, Handle)
             hFunc(TEvVDiskStatRequest, Handle)
@@ -2137,6 +2187,7 @@ namespace NKikimr {
 
         // while recovering sync guid we use this state function to handle requests
         STRICT_STFUNC(StateSyncGuidRecoveryInProgress,
+            hFunc(TEvMinHugeBlobSizeUpdate, Handle)
             HFunc(TEvBlobStorage::TEvVMovedPatch, DatabaseNotReadyHandle)
             HFunc(TEvBlobStorage::TEvVPatchStart, DatabaseNotReadyHandle)
             HFunc(TEvBlobStorage::TEvVPatchDiff, DatabaseNotReadyHandle)
@@ -2166,6 +2217,11 @@ namespace NKikimr {
             HFunc(TEvBlobStorage::TEvVTakeSnapshot, DatabaseNotReadyHandle)
             HFunc(TEvBlobStorage::TEvVReleaseSnapshot, DatabaseNotReadyHandle)
             HFunc(TEvVGenerationChange, Handle)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHello, HandleVDiskLeaderElection)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVote, HandleVDiskLeaderElection)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeat, HandleVDiskLeaderElection)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionLeaderRemoved, HandleVDiskLeaderElection)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionStateReport, HandleVDiskLeaderElection)
             HFunc(TEvPDiskErrorStateChange, Handle)
             HFunc(NMon::TEvHttpInfo, Handle)
             hFunc(TEvVDiskStatRequest, Handle)
@@ -2182,11 +2238,13 @@ namespace NKikimr {
             fFunc(TEvBlobStorage::EvCaptureVDiskLayout, ForwardToSkeleton)
             fFunc(TEvBlobStorage::EvCompactVDisk, ForwardToSkeleton)
             HFunc(TEvReportScrubStatus, Handle)
+            HFunc(TEvStatusUpdate, Handle)
             HFunc(NNodeWhiteboard::TEvWhiteboard::TEvVDiskStateUpdate, Handle)
             fFunc(TEvBlobStorage::EvForwardToSkeleton, HandleForwardToSkeleton)
         )
 
         STRICT_STFUNC(StateDatabaseError,
+            IgnoreFunc(TEvMinHugeBlobSizeUpdate)
             IgnoreFunc(TEvFrontRecoveryStatus)
             HFunc(TEvBlobStorage::TEvVMovedPatch, DatabaseErrorHandle)
             HFunc(TEvBlobStorage::TEvVPatchStart, DatabaseErrorHandle)
@@ -2215,6 +2273,11 @@ namespace NKikimr {
             HFunc(TEvBlobStorage::TEvVTakeSnapshot, DatabaseErrorHandle)
             HFunc(TEvBlobStorage::TEvVReleaseSnapshot, DatabaseErrorHandle)
             HFunc(TEvVGenerationChange, Handle)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHello, HandleVDiskLeaderElection)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVote, HandleVDiskLeaderElection)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeat, HandleVDiskLeaderElection)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionLeaderRemoved, HandleVDiskLeaderElection)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionStateReport, HandleVDiskLeaderElection)
             HFunc(TEvPDiskErrorStateChange, Handle)
             HFunc(NMon::TEvHttpInfo, Handle)
             hFunc(TEvVDiskStatRequest, Handle)
@@ -2229,6 +2292,7 @@ namespace NKikimr {
             fFunc(TEvBlobStorage::EvCaptureVDiskLayout, ForwardToSkeleton)
             fFunc(TEvBlobStorage::EvCompactVDisk, ForwardToSkeleton)
             HFunc(TEvReportScrubStatus, Handle)
+            HFunc(TEvStatusUpdate, Handle)
             IgnoreFunc(TEvVDiskRequestCompleted)
             HFunc(NNodeWhiteboard::TEvWhiteboard::TEvVDiskStateUpdate, Handle)
             fFunc(TEvBlobStorage::EvForwardToSkeleton, HandleForwardToSkeleton)
@@ -2270,6 +2334,13 @@ namespace NKikimr {
             std::is_same_v<TEv, TEvBlobStorage::TEvVSync> ||
             std::is_same_v<TEv, TEvBlobStorage::TEvVSyncFull>
         );
+
+        template <typename TEv>
+        static constexpr bool IsClientWrite = std::is_same_v<TEv, TEvBlobStorage::TEvVPut>
+            || std::is_same_v<TEv, TEvBlobStorage::TEvVMultiPut>
+            || std::is_same_v<TEv, TEvBlobStorage::TEvVBlock>
+            || std::is_same_v<TEv, TEvBlobStorage::TEvVCollectGarbage>
+            || IsPatchEvent<TEv>;
 
         template<typename TEventType>
         void CheckExecute(TAutoPtr<TEventHandle<TEventType>>& ev, const TActorContext& ctx) {
@@ -2314,6 +2385,8 @@ namespace NKikimr {
             }
             if (!GInfo->CheckScope(TKikimrScopeId(ev->OriginScopeId), ctx, true)) {
                 DatabaseAccessDeniedHandle(ev, ctx);
+            } else if (IsClientWrite<TEventType> && !GInfo->IsWriteTargetRealm(SelfVDiskId.FailRealm)) {
+                return Reply(ev, ctx, NKikimrProto::ERROR, "realm is not a write target", ctx.Now());
             } else if (Config->BaseInfo.ReadOnly && !IsReadOnlyCompatible<TEventType>) {
                 YDB_LOG_INFO_CTX_COMP(ctx, BS_SKELETON, "Blocking request incompatible with",
                     {"VDiskLogPrefix", VCtx->VDiskLogPrefix},
@@ -2357,12 +2430,12 @@ namespace NKikimr {
                         {"queueName", queue->Name},
                         {"marker", "BSVSF08"});
                     TActorId wardenId = MakeBlobStorageNodeWardenID(SelfId().NodeId());
-                    ctx.Send(wardenId, new TEvBlobStorage::TEvAskRestartVDisk(
+                    ctx.Send(wardenId, NActors::NewEvent<TEvBlobStorage::TEvAskRestartVDisk>(
                             Config->BaseInfo.PDiskId, SelfVDiskId));
                     return;
                 }
             }
-            Schedule(StuckQueueCheckPeriod, new TEvents::TEvWakeup);
+            Schedule(StuckQueueCheckPeriod, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         STRICT_STFUNC(StateFunc,
@@ -2384,7 +2457,7 @@ namespace NKikimr {
             HFunc(TEvGetVDiskSpaceReportRequest, Check)
             HFunc(TEvBlobStorage::TEvMonStreamQuery, HandleRequestWithoutQoS)
             HFunc(TEvBlobStorage::TEvVSync, HandleRequestWithoutQoS)
-            HFunc(TEvBlobStorage::TEvVSyncFull, HandleRequestWithoutQoS)
+            fFunc(TEvBlobStorage::EvVSyncFull, HandleForwardToSkeleton)
             HFunc(TEvBlobStorage::TEvVSyncGuid, HandleRequestWithoutQoS)
             HFunc(TEvBlobStorage::TEvVCheckReadiness, HandleCheckReadiness)
             HFunc(TEvBlobStorage::TEvVCompact, Check)
@@ -2393,6 +2466,11 @@ namespace NKikimr {
             HFunc(TEvBlobStorage::TEvVTakeSnapshot, Check)
             HFunc(TEvBlobStorage::TEvVReleaseSnapshot, Check)
             HFunc(TEvVGenerationChange, Handle)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHello, HandleVDiskLeaderElection)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVote, HandleVDiskLeaderElection)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeat, HandleVDiskLeaderElection)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionLeaderRemoved, HandleVDiskLeaderElection)
+            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionStateReport, HandleVDiskLeaderElection)
             HFunc(TEvPDiskErrorStateChange, Handle)
             HFunc(NMon::TEvHttpInfo, Handle)
             hFunc(TEvVDiskStatRequest, Handle)
@@ -2409,6 +2487,7 @@ namespace NKikimr {
             fFunc(TEvBlobStorage::EvCaptureVDiskLayout, ForwardToSkeleton)
             fFunc(TEvBlobStorage::EvCompactVDisk, ForwardToSkeleton)
             HFunc(TEvReportScrubStatus, Handle)
+            HFunc(TEvStatusUpdate, Handle)
             HFunc(NNodeWhiteboard::TEvWhiteboard::TEvVDiskStateUpdate, Handle)
             fFunc(TEvBlobStorage::EvForwardToSkeleton, HandleForwardToSkeleton)
             hFunc(TEvMinHugeBlobSizeUpdate, Handle)
@@ -2490,73 +2569,73 @@ namespace NKikimr {
             , VCtx()
             , Config(cfg)
             , GInfo(info)
+            , SawPoolOverride(info->GetPoolMinHugeBlobInBytes() != 0)
             , Top(GInfo->PickTopology())
             , SelfVDiskId(GInfo->GetVDiskId(Config->BaseInfo.VDiskIdShort))
             , SkeletonId()
             , CountersChain(CreateCountersChain(Config, GInfo))
-            , VDiskCountersBase(GetServiceCounters(counters, "vdisks"))
-            , VDiskCounters(CreateVDiskCounters(VDiskCountersBase, CountersChain))
-            , VDiskAsyncCountersBase(GetServiceCounters(counters, "vdisks_async"))
-            , VDiskAsyncCounters(CreateVDiskCounters(VDiskAsyncCountersBase, CountersChain))
+            , VDiskCountersBase{GetServiceCounters(counters, "vdisks"), GetServiceCounters(counters, "vdisks_extended")}
+            , VDiskCounters{CreateVDiskCounters(VDiskCountersBase.Regular, CountersChain),
+                    CreateVDiskCounters(VDiskCountersBase.Extended, CountersChain)}
             , VDiskSpaceReportCountersBase(GetServiceCounters(counters, "vdisk_space_report"))
             , VDiskSpaceReportCounters(CreateVDiskCounters(VDiskSpaceReportCountersBase, CountersChain))
-            , SkeletonFrontGroup(VDiskCounters->GetSubgroup("subsystem", "skeletonfront"))
-            , AccessDeniedMessages(SkeletonFrontGroup->GetCounter("AccessDeniedMessages", true))
+            , SkeletonFrontGroup(VDiskCounters.GetSubgroup("subsystem", "skeletonfront"))
+            , AccessDeniedMessages(SkeletonFrontGroup.Regular->GetCounter("AccessDeniedMessages", true))
 
             , ExtQueueAsyncGets(NKikimrBlobStorage::EVDiskQueueId::GetAsyncRead,
                                 "AsyncGet",
                                 Config->SkeletonFrontExtGetAsync_TotalCost,
                                 Config->SkeletonFrontQueueBackpressureCheckMsgId,
-                                SkeletonFrontGroup,
+                                SkeletonFrontGroup.Regular,
                                 cfg)
             , ExtQueueFastGets(NKikimrBlobStorage::EVDiskQueueId::GetFastRead,
                                "FastGet",
                                Config->SkeletonFrontExtGetFast_TotalCost,
                                Config->SkeletonFrontQueueBackpressureCheckMsgId,
-                               SkeletonFrontGroup,
+                               SkeletonFrontGroup.Regular,
                                cfg)
             , ExtQueueDiscoverGets(NKikimrBlobStorage::EVDiskQueueId::GetDiscover,
                                "DiscoverGet",
                                Config->SkeletonFrontExtGetDiscover_TotalCost,
                                Config->SkeletonFrontQueueBackpressureCheckMsgId,
-                               SkeletonFrontGroup,
+                               SkeletonFrontGroup.Regular,
                                cfg)
             , ExtQueueLowGets(NKikimrBlobStorage::EVDiskQueueId::GetLowRead,
                                "LowGet",
                                Config->SkeletonFrontExtGetLow_TotalCost,
                                Config->SkeletonFrontQueueBackpressureCheckMsgId,
-                               SkeletonFrontGroup,
+                               SkeletonFrontGroup.Regular,
                                cfg)
             , ExtQueueTabletLogPuts(NKikimrBlobStorage::EVDiskQueueId::PutTabletLog,
                                     "PutTabletLog",
                                     Config->SkeletonFrontExtPutTabletLog_TotalCost,
                                     Config->SkeletonFrontQueueBackpressureCheckMsgId,
-                                    SkeletonFrontGroup,
+                                    SkeletonFrontGroup.Regular,
                                     cfg)
             , ExtQueueAsyncBlobPuts(NKikimrBlobStorage::EVDiskQueueId::PutAsyncBlob,
                                     "PutAsyncBlob",
                                     Config->SkeletonFrontExtPutAsyncBlob_TotalCost,
                                     Config->SkeletonFrontQueueBackpressureCheckMsgId,
-                                    SkeletonFrontGroup,
+                                    SkeletonFrontGroup.Regular,
                                     cfg)
             , ExtQueueUserDataPuts(NKikimrBlobStorage::EVDiskQueueId::PutUserData,
                                    "PutUserData",
                                    Config->SkeletonFrontExtPutUserData_TotalCost,
                                    Config->SkeletonFrontQueueBackpressureCheckMsgId,
-                                   SkeletonFrontGroup,
+                                   SkeletonFrontGroup.Regular,
                                    cfg)
             , ReplMonGroup(VDiskCounters, "subsystem", "repl")
             , SyncerMonGroup(VDiskCounters, "subsystem", "syncer")
             , VDiskMonGroup(VDiskCounters, "subsystem", "state")
-            , TimerGroup(VDiskCounters, "subsystem", "timer")
-            , CounterGroup(VDiskCounters, "subsystem", "counter")
+            , TimerGroup(VDiskCounters.Regular, "subsystem", "timer")
+            , CounterGroup(VDiskCounters.Regular, "subsystem", "counter")
         {
             ReplMonGroup.ReplUnreplicatedVDisks() = 1;
             VDiskMonGroup.VDiskState(NKikimrWhiteboard::EVDiskState::Initial);
             // Donors stay at zero, so the gauges count the disks that serve the group. A donor never touches them:
             // its counter chain may coincide with the acceptor's when both live on the same PDisk.
             if (!Config->BaseInfo.DonorMode) {
-                VDiskMonGroup.SetHeapAllocatorStripe(Config->UseHeapAllocator);
+                VDiskMonGroup.SetIndexAndAllocatorModes(Config->UseFreshLogoBlobBTree, Config->UseHeapAllocator);
             }
         }
 
@@ -2566,12 +2645,12 @@ namespace NKikimr {
             ActiveActors.KillAndClear(ctx);
             // Zero before the unlink so a scrape during teardown does not keep a stale 1.
             if (!Config->BaseInfo.DonorMode) {
-                VDiskMonGroup.ClearHeapAllocatorMode();
+                VDiskMonGroup.ClearIndexAndAllocatorModes();
             }
-            VDiskCountersBase->RemoveSubgroupChain(CountersChain);
-            VDiskAsyncCountersBase->RemoveSubgroupChain(CountersChain);
+            VDiskCountersBase.Regular->RemoveSubgroupChain(CountersChain);
+            VDiskCountersBase.Extended->RemoveSubgroupChain(CountersChain);
             VDiskSpaceReportCountersBase->RemoveSubgroupChain(CountersChain);
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Gone, 0,
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Gone, 0,
                 MakeBlobStorageNodeWardenID(SelfId().NodeId()), SelfId(), nullptr, 0));
             TActorBootstrapped::PassAway();
         }

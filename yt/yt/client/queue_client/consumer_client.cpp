@@ -159,12 +159,11 @@ public:
             rowBuilder.AddValue(MakeUnversionedUint64Value(partitionIndex, PartitionIndexColumnId_));
             keyRowsBuilder.AddRow(rowBuilder.GetRow());
 
-            TVersionedLookupRowsOptions options;
-            options.RetentionConfig = New<TRetentionConfig>();
-            options.RetentionConfig->MaxDataVersions = 1;
+            TLookupRowsOptions options;
+            options.ColumnFilter = TColumnFilter({OffsetColumnId_});
             options.ReplicaConsistency = EReplicaConsistency::Sync;
 
-            auto partitionRowset = WaitFor(consumerTransaction->VersionedLookupRows(ConsumerPath_, ConsumerNameTable_, keyRowsBuilder.Build(), options))
+            auto partitionRowset = WaitFor(consumerTransaction->LookupRows(ConsumerPath_, ConsumerNameTable_, keyRowsBuilder.Build(), options))
                 .ValueOrThrow()
                 .Rowset;
             const auto& rows = partitionRowset->GetRows();
@@ -179,12 +178,10 @@ public:
                 partitionIndex);
 
             i64 currentOffset = 0;
-            auto offsetTimestamp = NullTimestamp;
             // If the key doesn't exist, or the offset value is null, the offset is -1 in BigRT terms and 0 in ours.
             if (!rows.empty()) {
-                const auto& offsetValue = rows[0].Values()[0];
+                const auto& offsetValue = rows[0][0];
                 YT_VERIFY(offsetValue.Id == offsetRowsetColumnId);
-                offsetTimestamp = offsetValue.Timestamp;
                 if (offsetValue.Type != EValueType::Null) {
                     currentOffset = FromUnversionedValue<i64>(offsetValue);
                     if (DecrementOffset_) {
@@ -196,8 +193,7 @@ public:
                 YT_TLOG_DEBUG("Read current offset")
                     .With("Consumer", ConsumerPath_)
                     .With("PartitionIndex", partitionIndex)
-                    .With("Offset", currentOffset)
-                    .With("Timestamp", offsetTimestamp);
+                    .With("Offset", currentOffset);
             }
 
             if (currentOffset != *oldOffset) {
@@ -211,8 +207,7 @@ public:
                         .With("partition", partitionIndex)
                         .With("consumer", ConsumerPath_)
                         .With("expected_offset", *oldOffset)
-                        .With("current_offset", currentOffset)
-                        .With("current_offset_timestamp", offsetTimestamp);
+                        .With("current_offset", currentOffset);
             }
         }
 
@@ -666,14 +661,14 @@ void ValidateMultiConsumerSchema(const TTableSchema& schema)
         THROW_ERROR_EXCEPTION("Invalid queue multi consumer schema")
             .With("reason", reason)
             .With("actual_schema", schema)
-            .With("expected_schema", *YTMultiConsumerTableSchema);
+            .With("expected_schema", *GetMultiConsumerSchema());
     };
 
     if (!schema.IsStrict() || !schema.IsUniqueKeys()) {
         throwInvalid("schema must be strict and have unique keys");
     }
 
-    const auto& expectedColumns = YTMultiConsumerTableSchema->Columns();
+    const auto& expectedColumns = GetMultiConsumerSchema()->Columns();
     const auto& actualColumns = schema.Columns();
     if (actualColumns.empty()) {
         throwInvalid("empty schema");
@@ -699,6 +694,17 @@ void ValidateMultiConsumerSchema(const TTableSchema& schema)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void ValidateConsumerSchema(const TTableSchema& schema)
+{
+    if (schema.FindColumn(YTMultiConsumerNameColumnName)) {
+        ValidateMultiConsumerSchema(schema);
+    } else if (schema != *GetConsumerSchema() && schema != *YTConsumerWithoutMetaTableSchema) {
+        THROW_ERROR_EXCEPTION("Table schema is not recognized as a valid consumer schema")
+            .With("actual_schema", schema)
+            .With("expected_schema", *GetConsumerSchema());
+    }
+}
+
 IConsumerClientPtr CreateConsumerClient(
     const IClientPtr& consumerClusterClient,
     TYPath consumerPath,
@@ -719,8 +725,8 @@ IConsumerClientPtr CreateConsumerClient(
     const TRichYPath& consumerPath,
     const TTableSchema& consumerSchema)
 {
+    ValidateConsumerSchema(consumerSchema);
     if (consumerSchema.FindColumn(YTMultiConsumerNameColumnName)) {
-        ValidateMultiConsumerSchema(consumerSchema);
         if (!consumerPath.GetQueueConsumerName()) {
             THROW_ERROR_EXCEPTION("Queue consumer name is required for multi-consumer schema")
                 .With("consumer_schema", consumerSchema)
@@ -729,21 +735,13 @@ IConsumerClientPtr CreateConsumerClient(
         return New<TYTConsumerClient>(consumerClusterClient, consumerPath.GetPath(), consumerPath.GetQueueConsumerName(), New<TTableSchema>(consumerSchema));
     }
 
-    bool isConsumerSchemaWithMeta = consumerSchema == *YTConsumerTableSchema;
-    bool isConsumerSchemaWithoutMeta = consumerSchema == *YTConsumerWithoutMetaTableSchema;
-    if (!isConsumerSchemaWithMeta && !isConsumerSchemaWithoutMeta) {
-        THROW_ERROR_EXCEPTION("Table schema is not recognized as a valid consumer schema")
-            .With("actual_schema", consumerSchema)
-            .With("consumer_path", consumerPath);
-    }
-
     if (consumerPath.GetQueueConsumerName()) {
         THROW_ERROR_EXCEPTION("Queue consumer name is not supported for consumer schema")
             .With("consumer_schema", consumerSchema)
             .With("consumer_path", consumerPath);
     }
 
-    return New<TYTConsumerClient>(consumerClusterClient, consumerPath.GetPath(), std::nullopt, isConsumerSchemaWithMeta ? YTConsumerTableSchema : YTConsumerWithoutMetaTableSchema);
+    return New<TYTConsumerClient>(consumerClusterClient, consumerPath.GetPath(), /*queueConsumerName*/ std::nullopt, consumerSchema == *YTConsumerTableSchema ? YTConsumerTableSchema : YTConsumerWithoutMetaTableSchema);
 }
 
 IConsumerClientPtr CreateConsumerClient(

@@ -37,8 +37,8 @@ struct TKqpEvents {
         EvCancelScriptExecutionResponse,
         EvCancelQueryRequest,
         EvCancelQueryResponse,
-        EvParseRequest,
-        EvParseResponse,
+        EvUnusedParseRequest, // reserved slot, formerly EvParseRequest; do not reuse
+        EvUnusedParseResponse, // reserved slot, formerly EvParseResponse; do not reuse
         EvSplitResponse,
         EvListSessionsRequest,
         EvListSessionsResponse,
@@ -59,6 +59,8 @@ struct TKqpEvents {
         EvKillSessionResponse,
         EvGetVectorIndexLevelsCacheRequest,
         EvGetVectorIndexLevelsCacheResponse,
+        EvValidateColumnExpressionsRequest,
+        EvValidateColumnExpressionsResponse,
     };
 
     static_assert (EvCompileInvalidateRequest + 1 == EvAbortExecution);
@@ -76,7 +78,7 @@ struct TKqpExecuterEvents {
         EvTableResolveStatus,
         EvShardsResolveStatus,
         EvDelayedExecution,
-        EvPqTopicResolveStatus,
+        EvStreamingQueryPrepared,
         EvCurrentExecutionStats,
     };
 };
@@ -188,6 +190,8 @@ struct TKqpScriptExecutionEvents {
         EvResetScriptExecutionRetriesResponse,
         EvGetScriptExecutionPhysicalGraph,
         EvDescribeResourceIdResponse,
+        EvFetchScriptResultsRequest,
+        EvEnsureScriptExecutionTables,
     };
 };
 

@@ -7,9 +7,9 @@
 
 namespace NKikimr::NOlap {
 
-bool TGeneralSerializedSlice::GroupBlobsImpl(const NSplitter::TGroupFeatures& features, std::vector<TSplittedBlob>& blobs) {
-    AFL_VERIFY(features.GetSplitSettings().GetMaxBlobSize() >= 2 * features.GetSplitSettings().GetMinBlobSize())(
-                                                                   "event", "we need be sure that 2 * small < big");
+TConclusionStatus TGeneralSerializedSlice::GroupBlobsImpl(const NSplitter::TGroupFeatures& features, std::vector<TSplittedBlob>& blobs) {
+    YDB_LOG_VERIFY(features.GetSplitSettings().GetMaxBlobSize() >= 2 * features.GetSplitSettings().GetMinBlobSize(),
+        {"event", "we need be sure that 2 * small < big"});
     const auto pred = [](const TSplittedEntity* l, const TSplittedEntity* r) {
         return r->GetSize() < l->GetSize();
     };
@@ -30,7 +30,10 @@ bool TGeneralSerializedSlice::GroupBlobsImpl(const NSplitter::TGroupFeatures& fe
             InternalSplitsCount);
         normalizedChunks.Reserve(i->GetChunks().size() * 2);
         auto chunksInit = i->BuildBlobChunks(features.GetSplitSettings().GetMaxBlobSize(), Schema, Counters, InternalSplitsCount);
-        for (auto&& c : chunksInit) {
+        if (chunksInit.IsFail()) {
+            return chunksInit.GetError();
+        }
+        for (auto&& c : chunksInit.MutableResult()) {
             normalizedChunks.AddChunk(std::move(c));
         }
         chunksPreparation.emplace(i->GetEntityId(), normalizedChunks.Normalize());
@@ -44,7 +47,7 @@ bool TGeneralSerializedSlice::GroupBlobsImpl(const NSplitter::TGroupFeatures& fe
     result = result.Normalize();
     result.ForceMergeSmall();
     blobs = result.Finish(features.GetName());
-    return true;
+    return TConclusionStatus::Success();
 }
 
 TGeneralSerializedSlice::TGeneralSerializedSlice(const THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>>& data,
@@ -60,8 +63,10 @@ TGeneralSerializedSlice::TGeneralSerializedSlice(const THashMap<ui32, std::vecto
             if (!recordsCount) {
                 recordsCount = entity.GetRecordsCount();
             } else {
-                AFL_VERIFY(*recordsCount == entity.GetRecordsCount())("records_count", *recordsCount)("column", entity.GetRecordsCount())(
-                                              "chunks", chunks.size());
+                YDB_LOG_VERIFY(*recordsCount == entity.GetRecordsCount(),
+                    {"recordsCount", *recordsCount},
+                    {"column", entity.GetRecordsCount()},
+                    {"chunks", chunks.size()});
             }
         }
         Size += entity.GetSize();
@@ -88,20 +93,21 @@ void TGeneralSerializedSlice::MergeSlice(TGeneralSerializedSlice&& slice) {
     }
 }
 
-bool TGeneralSerializedSlice::GroupBlobs(std::vector<TSplittedBlob>& blobs, const NSplitter::TEntityGroups& groups) {
+TConclusionStatus TGeneralSerializedSlice::GroupBlobs(std::vector<TSplittedBlob>& blobs, const NSplitter::TEntityGroups& groups) {
     if (groups.IsEmpty()) {
         return GroupBlobsImpl(groups.GetDefaultGroupFeatures(), blobs);
     } else {
         std::vector<TSplittedBlob> result;
         for (auto&& i : groups) {
             std::vector<TSplittedBlob> blobsLocal;
-            if (!GroupBlobsImpl(i.second, blobsLocal)) {
-                return false;
+            const TConclusionStatus status = GroupBlobsImpl(i.second, blobsLocal);
+            if (status.IsFail()) {
+                return status;
             }
             result.insert(result.end(), blobsLocal.begin(), blobsLocal.end());
         }
         std::swap(result, blobs);
-        return true;
+        return TConclusionStatus::Success();
     }
 }
 

@@ -37,6 +37,8 @@
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 #include <util/stream/str.h>
 
+#include <optional>
+
 namespace NKikimrScheme {
     class TEvDescribeSchemeResult;
 }
@@ -324,6 +326,7 @@ namespace NRuntimeEvents {
 enum class EType {
     COMMON,
     BOOTSTRAP_CLUSTER,
+    TRIGGER_REDISCOVERY,
 };
 
 } // NRuntimeEvents
@@ -360,12 +363,17 @@ public:
     virtual void ReplyWithYdbStatus(Ydb::StatusIds::StatusCode status) = 0;
     // Reply using "transport error code"
     virtual void ReplyWithRpcStatus(grpc::StatusCode code, const TString& msg = "", const TString& details = "") = 0;
+    virtual void ReplyWithRpcError(grpc::StatusCode code, const TString& msg, const NYdbGrpc::TGrpcErrorDetails&) {
+        ReplyWithRpcStatus(code, msg);
+    }
     // Auth property from connection
     virtual TVector<TStringBuf> FindClientCert() const = 0;
     // Raise issue on the context
     virtual void RaiseIssue(const NYql::TIssue& issue) = 0;
     virtual void RaiseIssues(const NYql::TIssues& issues) = 0;
     virtual bool GetDiskQuotaExceeded() const = 0;
+    // Absent when a quota flag may also represent storage exhaustion.
+    virtual std::optional<bool> GetStorageSpaceExhausted() const { return std::nullopt; }
 
 };
 
@@ -551,6 +559,7 @@ public:
     }
     virtual void SetAuditLogHook(TAuditLogHook&& hook) = 0;
     virtual void SetDiskQuotaExceeded(bool disk) = 0;
+    virtual void SetStorageSpaceExhausted(bool) {}
 
     virtual EEmptyDatabaseMode GetEmptyDatabaseMode() const {
         return EEmptyDatabaseMode::EmptyDatabaseForbidden;
@@ -1065,6 +1074,10 @@ public:
         return Ctx_->GetPeerName();
     }
 
+    TString GetAuthority() const override {
+        return Ctx_->GetAuthority();
+    }
+
     bool Validate(TString&) override {
         return true;
     }
@@ -1166,7 +1179,7 @@ public:
     // IRequestCtxBase
     //
     void AddAuditLogPart(const TStringBuf& name, const TString& value) override {
-        AuditLogParts.emplace_back(name, value);
+        AuditLogParts[name] = value;
     }
     const TAuditLogParts& GetAuditLogParts() const override {
         return AuditLogParts;
@@ -1347,6 +1360,11 @@ public:
         Ctx_->ReplyError(code, reason, details);
     }
 
+    void ReplyWithRpcError(grpc::StatusCode code, const TString& reason, const NYdbGrpc::TGrpcErrorDetails& details) override {
+        FinishSpan();
+        Ctx_->ReplyWithRpcError(code, reason, details);
+    }
+
     void ReplyUnauthenticated(const TString& in) override {
         FinishSpan(Ydb::StatusIds::UNAUTHORIZED);
         Ctx_->ReplyUnauthenticated(MakeAuthError(in, IssueManager));
@@ -1398,6 +1416,14 @@ public:
 
     bool GetDiskQuotaExceeded() const override {
         return QuotaExceeded ? QuotaExceeded->disk() : false;
+    }
+
+    void SetStorageSpaceExhausted(bool exhausted) override {
+        StorageSpaceExhausted = exhausted;
+    }
+
+    std::optional<bool> GetStorageSpaceExhausted() const override {
+        return StorageSpaceExhausted;
     }
 
     bool Validate(TString&) override {
@@ -1603,7 +1629,7 @@ public:
     // IRequestCtxBase
     //
     void AddAuditLogPart(const TStringBuf& name, const TString& value) override {
-        AuditLogParts.emplace_back(name, value);
+        AuditLogParts[name] = value;
     }
     const TAuditLogParts& GetAuditLogParts() const override {
         return AuditLogParts;
@@ -1694,6 +1720,7 @@ private:
     NYql::TIssueManager IssueManager;
     Ydb::CostInfo* CostInfo = nullptr;
     Ydb::QuotaExceeded* QuotaExceeded = nullptr;
+    std::optional<bool> StorageSpaceExhausted;
     ui64 Ru = 0;
     TRespHook RespHook;
     TMaybe<NRpcService::TRlPath> RlPath;
@@ -2101,7 +2128,7 @@ public:
     }
 
     void AddAuditLogPart(const TStringBuf& name, const TString& value) override {
-        AuditLogParts.emplace_back(name, value);
+        AuditLogParts[name] = value;
     }
 
     const TAuditLogParts& GetAuditLogParts() const override {

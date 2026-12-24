@@ -15,6 +15,7 @@
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_data.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_util_space_color.h>
 #include <ydb/core/blobstorage/pdisk/drivedata_serializer.h>
+#include <ydb/core/blobstorage/syncer/group_state_barrier.h>
 #include <ydb/core/blobstorage/vdisk/hullop/blobstorage_hullcompactbroker.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_operation_broker.h>
 #include <ydb/core/blobstorage/vdisk/repl/blobstorage_replbroker.h>
@@ -33,6 +34,16 @@
 
 using namespace NKikimr;
 using namespace NStorage;
+
+namespace {
+
+    constexpr ui64 DefaultReplTotalRequestBytesPerSecond = 500'000'000;
+    constexpr ui64 DefaultReplTotalResponseBytesPerSecond = 500'000'000;
+    constexpr ui64 DefaultReplPDiskBytesPerSecondHDD = 100'000'000;
+    constexpr ui64 DefaultReplPDiskBytesPerSecondSSD = 200'000'000;
+    constexpr ui64 DefaultReplPDiskBytesPerSecondNVME = 300'000'000;
+
+} // anonymous namespace
 
 TNodeWardenConfig::TNodeWardenConfig()
     : BlobStorageConfig(std::make_unique<NKikimrConfig::TBlobStorageConfig>())
@@ -95,6 +106,7 @@ TNodeWarden::TNodeWarden(const TIntrusivePtr<TNodeWardenConfig> &cfg)
     , VolatilePhantomFlagStorageBlobSizeLimitBytes(1'000'000, 1, 10'000'000)
     , EnableChecksumReadValidationOnVDisk(0, 0, 1)
     , EnableChecksumWriteValidationOnVDisk(0, 0, 1)
+    , EnableVDiskSectorPreparation(0, 0, 1)
     , EnableChunkKeeper(0, 0, 1)
     , SpaceReportPeriodSeconds(0, 0, 86400)
     , MaxCommonLogChunksHDD(NPDisk::MaxCommonLogChunks, 1, 1'000'000)
@@ -224,6 +236,8 @@ STATEFN(TNodeWarden::StateOnline) {
         fFunc(TEvBlobStorage::EvNodeConfigScatter, ForwardToDistributedConfigKeeper);
         fFunc(TEvBlobStorage::EvNodeConfigGather, ForwardToDistributedConfigKeeper);
         fFunc(TEvBlobStorage::EvNodeConfigInvokeOnRoot, ForwardToDistributedConfigKeeper);
+        fFunc(TEvBlobStorage::EvNodeConfigBeat, ForwardToDistributedConfigKeeper);
+        fFunc(TEvBlobStorage::EvNodeConfigBeatAck, ForwardToDistributedConfigKeeper);
         fFunc(TEvBlobStorage::EvNodeWardenDynamicConfigSubscribe, ForwardToDistributedConfigKeeper);
         fFunc(TEvBlobStorage::EvNodeWardenDynamicConfigPush, ForwardToDistributedConfigKeeper);
         fFunc(TEvBlobStorage::EvNodeWardenUpdateCache, ForwardToDistributedConfigKeeper);
@@ -246,6 +260,11 @@ STATEFN(TNodeWarden::StateOnline) {
         hFunc(TEvNodeWardenQueryCacheResult, Handle);
 
         hFunc(TEvNodeWardenNotifySyncerFinished, Handle);
+        hFunc(NGroupSyncer::TEvRunMirror3dcRepair, Handle);
+        hFunc(NGroupSyncer::TEvMirror3dcRepairScanResult, Handle);
+        hFunc(TEvNodeWardenStandbyDirty, Handle);
+        hFunc(TEvNodeWardenRegisterBridgeProxy, Handle);
+        hFunc(TEvNodeWardenStandbySealed, Handle);
 
         hFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse, Handle);
         hFunc(NConsole::TEvConfigsDispatcher::TEvRemoveConfigSubscriptionResponse, Handle);
@@ -404,7 +423,7 @@ void TNodeWarden::StopInvalidGroupProxy() {
     YDB_LOG_DEBUG_COMP(BS_NODE, "StopInvalidGroupProxy",
         {"marker", "NW15"},
         {"groupId", groupId});
-    TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, MakeBlobStorageProxyID(groupId), {}, nullptr, 0));
+    TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, MakeBlobStorageProxyID(groupId), {}, nullptr, 0));
 }
 
 void TNodeWarden::StartRequestReportingThrottler() {
@@ -418,29 +437,91 @@ void TNodeWarden::PassAway() {
         {"marker", "NW25"});
 
     Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
-        new NConsole::TEvConfigsDispatcher::TEvRemoveConfigSubscriptionRequest(SelfId()));
+        NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvRemoveConfigSubscriptionRequest>(SelfId()));
 
     NTabletPipe::CloseClient(SelfId(), PipeClientId);
+    WorkingSyncers.clear();
+    UpdateSyncerCounters();
+    if (BridgeSyncNodeCounters) {
+        BridgeSyncNodeCounters->RateLimit->Set(0);
+    }
     StopInvalidGroupProxy();
     TerminateBlobDepotS3Routers();
-    TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, DsProxyNodeMonActor, {}, nullptr, 0));
+    TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, DsProxyNodeMonActor, {}, nullptr, 0));
     return TActorBootstrapped::PassAway();
+}
+
+void TNodeWarden::ApplyReplBrokerConfig(
+        const NKikimrBlobStorage::TNodeWardenServiceSet::TReplBrokerConfig& config) {
+    ReplTotalRequestBytesPerSecond = DefaultReplTotalRequestBytesPerSecond;
+    if (config.HasTotalRequestBytesPerSecond()) {
+        ReplTotalRequestBytesPerSecond = config.GetTotalRequestBytesPerSecond();
+    } else if (config.HasRateBytesPerSecond()) {
+        ReplTotalRequestBytesPerSecond = config.GetRateBytesPerSecond();
+    }
+
+    ReplTotalResponseBytesPerSecond = config.HasTotalResponseBytesPerSecond()
+        ? config.GetTotalResponseBytesPerSecond()
+        : DefaultReplTotalResponseBytesPerSecond;
+
+    ReplPDiskRates.clear();
+    ReplPDiskRates.emplace(NPDisk::DEVICE_TYPE_ROT,
+        TReplPDiskRate{DefaultReplPDiskBytesPerSecondHDD, DefaultReplPDiskBytesPerSecondHDD});
+    ReplPDiskRates.emplace(NPDisk::DEVICE_TYPE_SSD,
+        TReplPDiskRate{DefaultReplPDiskBytesPerSecondSSD, DefaultReplPDiskBytesPerSecondSSD});
+    ReplPDiskRates.emplace(NPDisk::DEVICE_TYPE_NVME,
+        TReplPDiskRate{DefaultReplPDiskBytesPerSecondNVME, DefaultReplPDiskBytesPerSecondNVME});
+
+    for (const auto& item : config.GetMediaTypeQuota()) {
+        const auto it = ReplPDiskRates.find(PDiskTypeToPDiskType(item.GetType()));
+        if (it == ReplPDiskRates.end()) {
+            continue;
+        }
+        if (item.HasReadBytesPerSecond()) {
+            it->second.ReadBytesPerSecond = item.GetReadBytesPerSecond();
+        }
+        if (item.HasWriteBytesPerSecond()) {
+            it->second.WriteBytesPerSecond = item.GetWriteBytesPerSecond();
+        }
+    }
+
+    if (ReplNodeRequestQuoter) {
+        ReplNodeRequestQuoter->UpdateBytesPerSecond(ReplTotalRequestBytesPerSecond);
+    }
+    if (ReplNodeResponseQuoter) {
+        ReplNodeResponseQuoter->UpdateBytesPerSecond(ReplTotalResponseBytesPerSecond);
+    }
+
+    for (auto& [_, pdisk] : LocalPDisks) {
+        const TPDiskCategory category(pdisk.Record.GetPDiskCategory());
+        const auto it = ReplPDiskRates.find(category.Type());
+        if (it == ReplPDiskRates.end()) {
+            continue;
+        }
+        if (pdisk.ReplPDiskReadQuoter) {
+            pdisk.ReplPDiskReadQuoter->UpdateBytesPerSecond(it->second.ReadBytesPerSecond);
+        }
+        if (pdisk.ReplPDiskWriteQuoter) {
+            pdisk.ReplPDiskWriteQuoter->UpdateBytesPerSecond(it->second.WriteBytesPerSecond);
+        }
+    }
 }
 
 void TNodeWarden::Bootstrap() {
     YDB_LOG_DEBUG_COMP(BS_NODE, "Bootstrap",
         {"marker", "NW26"});
 
+    NGroupSyncer::RegisterGroupStateBarrierControls();
     LocalNodeId = SelfId().NodeId();
     WhiteboardId = NNodeWhiteboard::MakeNodeWhiteboardServiceId(LocalNodeId);
 
-    Become(&TThis::StateOnline, TDuration::Seconds(10), new TEvPrivate::TEvSendDiskMetrics());
+    Become(&TThis::StateOnline, TDuration::Seconds(10), NActors::NewEvent<TEvPrivate::TEvSendDiskMetrics>());
 
     const auto& dyn = AppData()->DynamicNameserviceConfig;
     ui32 maxStaticNodeId = dyn ? dyn->MaxStaticNodeId : Max<ui32>();
     bool checkNodeDrives = (LocalNodeId <= maxStaticNodeId);
     if (checkNodeDrives) {
-        Schedule(TDuration::Seconds(10), new TEvPrivate::TEvUpdateNodeDrives());
+        Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvPrivate::TEvUpdateNodeDrives>());
     }
 
     NLwTraceMonPage::ProbeRegistry().AddProbesList(LWTRACE_GET_PROBES(BLOBSTORAGE_PROVIDER));
@@ -462,7 +543,10 @@ void TNodeWarden::Bootstrap() {
     CacheFileWriteError = GetServiceCounters(AppData()->Counters, "config")->GetCounter("CacheFileWriteError");
     CacheFileWriteError->Set(0);
 
-    Schedule(TDuration::Seconds(1), new TEvPrivate::TEvUpdateStats);
+    Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvPrivate::TEvUpdateStats>());
+
+    const auto& replBrokerConfig = Cfg->BlobStorageConfig->GetServiceSet().GetReplBrokerConfig();
+    ApplyReplBrokerConfig(replBrokerConfig);
 
     if (actorSystem && actorSystem->AppData<TAppData>() && actorSystem->AppData<TAppData>()->Icb) {
         const TIntrusivePtr<NKikimr::TControlBoard>& icb = actorSystem->AppData<TAppData>()->Icb;
@@ -512,6 +596,7 @@ void TNodeWarden::Bootstrap() {
                 icb->VDiskControls.VolatilePhantomFlagStorageBlobSizeLimitBytes);
         TControlBoard::RegisterSharedControl(EnableChecksumReadValidationOnVDisk, icb->VDiskControls.EnableChecksumReadValidationOnVDisk);
         TControlBoard::RegisterSharedControl(EnableChecksumWriteValidationOnVDisk, icb->VDiskControls.EnableChecksumWriteValidationOnVDisk);
+        TControlBoard::RegisterSharedControl(EnableVDiskSectorPreparation, icb->VDiskControls.EnableVDiskSectorPreparation);
         TControlBoard::RegisterSharedControl(EnableChunkKeeper, icb->VDiskControls.EnableChunkKeeper);
         TControlBoard::RegisterSharedControl(SpaceReportPeriodSeconds, icb->VDiskControls.SpaceReportPeriodSeconds);
 
@@ -571,21 +656,8 @@ void TNodeWarden::Bootstrap() {
     }
 
     // start replication broker
-    const auto& replBrokerConfig = Cfg->BlobStorageConfig->GetServiceSet().GetReplBrokerConfig();
-
-    ui64 requestBytesPerSecond = 500000000; // 500 MB/s by default
-    if (replBrokerConfig.HasTotalRequestBytesPerSecond()) {
-        requestBytesPerSecond = replBrokerConfig.GetTotalRequestBytesPerSecond();
-    } else if (replBrokerConfig.HasRateBytesPerSecond()) { // compatibility option
-        requestBytesPerSecond = replBrokerConfig.GetRateBytesPerSecond();
-    }
-    ReplNodeRequestQuoter = std::make_shared<TReplQuoter>(requestBytesPerSecond);
-
-    ui64 responseBytesPerSecond = 500000000; // the same as for request
-    if (replBrokerConfig.HasTotalResponseBytesPerSecond()) {
-        responseBytesPerSecond = replBrokerConfig.GetTotalResponseBytesPerSecond();
-    }
-    ReplNodeResponseQuoter = std::make_shared<TReplQuoter>(responseBytesPerSecond);
+    ReplNodeRequestQuoter = std::make_shared<TReplQuoter>(ReplTotalRequestBytesPerSecond);
+    ReplNodeResponseQuoter = std::make_shared<TReplQuoter>(ReplTotalResponseBytesPerSecond);
 
     const ui64 maxBytes = replBrokerConfig.GetMaxInFlightReadBytes();
     actorSystem->RegisterLocalService(MakeBlobStorageReplBrokerID(), Register(CreateReplBrokerActor(maxBytes)));
@@ -600,7 +672,9 @@ void TNodeWarden::Bootstrap() {
         CreateSyncBrokerActor(MaxInProgressSyncCount)));
 
     // create bridge syncer rate quoter
-    SyncRateQuoter = std::make_shared<TReplQuoter>(Cfg->BlobStorageConfig->GetBridgeSyncRateBytesPerSecond());
+    SyncRateConfigLimit = Cfg->BlobStorageConfig->GetBridgeSyncRateBytesPerSecond();
+    SyncRateQuoter = std::make_shared<TReplQuoter>(SyncRateConfigLimit);
+    UpdateSyncerCounters();
 
     // start compaction broker
     actorSystem->RegisterLocalService(MakeBlobStorageCompBrokerID(), Register(
@@ -634,26 +708,27 @@ void TNodeWarden::Bootstrap() {
 
     InferPDiskSlotCountSettings.CopyFrom(Cfg->BlobStorageConfig->GetInferPDiskSlotCountSettings());
     VDiskHeapAllocatorNumLeadingDisks = Cfg->BlobStorageConfig->GetVDiskHeapAllocatorNumLeadingDisks();
+    VDiskFreshLogoBlobBTreeNumLeadingDisks = Cfg->BlobStorageConfig->GetVDiskFreshLogoBlobBTreeNumLeadingDisks();
     ui32 blobStorageConfigItem = NKikimrConsole::TConfigItem::BlobStorageConfigItem;
     Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
-        new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest(blobStorageConfigItem));
+        NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(blobStorageConfigItem));
 
     // Start a statically configured set
     if (Cfg->BlobStorageConfig->HasServiceSet()) {
         const auto& serviceSet = Cfg->BlobStorageConfig->GetServiceSet();
         if (serviceSet.GroupsSize()) {
-            ApplyServiceSet(Cfg->BlobStorageConfig->GetServiceSet(), true, false, false, "initial");
+            ApplyServiceSet(Cfg->BlobStorageConfig->GetServiceSet(), true, false, "initial");
         } else {
             Groups.try_emplace(0); // group is gonna be configured soon by DistributedConfigKeeper
         }
     }
     EstablishPipe();
 
-    Send(GetNameserviceActorId(), new TEvInterconnect::TEvGetNode(LocalNodeId));
-    Send(GetNameserviceActorId(), new TEvInterconnect::TEvListNodes(true));
+    Send(GetNameserviceActorId(), NActors::NewEvent<TEvInterconnect::TEvGetNode>(LocalNodeId));
+    Send(GetNameserviceActorId(), NActors::NewEvent<TEvInterconnect::TEvListNodes>(true));
 
     if (Cfg->IsCacheEnabled()) {
-        TActivationContext::Schedule(TDuration::Seconds(5), new IEventHandle(TEvPrivate::EvReadCache, 0, SelfId(), {}, nullptr, 0));
+        TActivationContext::Schedule(TDuration::Seconds(5), IEventHandle::Create(TEvPrivate::EvReadCache, 0, SelfId(), {}, nullptr, 0));
     }
 
     StartInvalidGroupProxy();
@@ -687,7 +762,7 @@ void TNodeWarden::HandleReadCache() {
 
                 if (ex) {
                     std::rethrow_exception(ex);
-                } else if (!google::protobuf::TextFormat::ParseFromString(data, &proto)) {
+                } else if (!ParseCache(data, proto)) {
                     throw yexception() << "failed to parse node warden cache protobuf";
                 }
 
@@ -705,7 +780,7 @@ void TNodeWarden::HandleReadCache() {
                     InstanceId.emplace(proto.GetInstanceId());
                 }
 
-                ApplyServiceSet(proto.GetServiceSet(), false, false, false, "cache");
+                ApplyCachedServiceSet(proto.GetServiceSet());
             } catch (...) {
                 YDB_LOG_INFO_COMP(BS_NODE, "Bootstrap failed to fetch cache",
                     {"marker", "NW16"},
@@ -731,9 +806,14 @@ void TNodeWarden::Handle(TEvInterconnect::TEvNodesInfo::TPtr ev) {
         if (group.Info && group.Info->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
             group.NodeLayoutInfo = MakeIntrusive<TNodeLayoutInfo>(NodeLocationMap[LocalNodeId], group.Info, NodeLocationMap);
             if (group.ProxyId) {
-                Send(group.ProxyId, new TEvBlobStorage::TEvConfigureProxy(group.Info, group.NodeLayoutInfo));
+                Send(group.ProxyId, NActors::NewEvent<TEvBlobStorage::TEvConfigureProxy>(group.Info, group.NodeLayoutInfo));
             }
+        } else {
+            group.NodeLayoutInfo.Reset();
         }
+    }
+    for (const auto& [groupId, _] : BridgeProxies) {
+        SendBridgeReadLayouts(groupId);
     }
 }
 
@@ -754,7 +834,7 @@ void TNodeWarden::Handle(NPDisk::TEvSlayResult::TPtr ev) {
             // IssueSlay. Both carry the current round, so whichever retry issues a new request first
             // makes the other timer stale.
             Schedule(TDuration::Seconds(1),
-                new TEvPrivate::TEvRetrySlay(vslotId.NodeId, vslotId.PDiskId, vslotId.VDiskSlotId, it->second.Round,
+                NActors::NewEvent<TEvPrivate::TEvRetrySlay>(vslotId.NodeId, vslotId.PDiskId, vslotId.VDiskSlotId, it->second.Round,
                     TEvPrivate::TEvRetrySlay::EReason::NOTREADY));
             break;
         }
@@ -883,8 +963,7 @@ void TNodeWarden::ProcessShredStatus(ui64 cookie, ui64 generation, std::optional
     }
 }
 
-void TNodeWarden::PersistConfig(std::optional<TString> mainYaml, ui64 mainYamlVersion, std::optional<TString> storageYaml,
-        std::optional<ui64> storageYamlVersion) {
+void TNodeWarden::PersistConfig(TString mainYaml, ui64 mainYamlVersion) {
     if (!Cfg->ConfigDirPath) {
         // no storage directory specified
         return;
@@ -894,141 +973,62 @@ void TNodeWarden::PersistConfig(std::optional<TString> mainYaml, ui64 mainYamlVe
         return;
     }
 
-    auto escape = [&](auto& value) { return value ? std::make_optional('"' + EscapeC(*value) + '"') : std::nullopt; };
-
-    YDB_LOG_DEBUG_COMP(BS_NODE, "Persisting new configurations",
-        {"marker", "NW63"},
-        {"mainYaml", escape(mainYaml)},
-        {"mainYamlVersion", mainYamlVersion},
-        {"storageYaml", escape(storageYaml)},
-        {"storageYamlVersion", storageYamlVersion},
-        {"yamlConfig", YamlConfig});
-
-    const bool updateMain = mainYaml && (!YamlConfig || !YamlConfig->HasMainConfigVersion() ||
-        YamlConfig->GetMainConfigVersion() < mainYamlVersion);
-
-    const bool updateStorage = !storageYamlVersion || // delete storage config file in single-config mode
-        storageYaml && (!YamlConfig || !YamlConfig->HasStorageConfigVersion() ||
-        YamlConfig->GetStorageConfigVersion() < storageYamlVersion);
-
-    if (!updateMain && !updateStorage) {
-        return; // nothing to do
+    if (YamlConfig && YamlConfig->HasMainConfigVersion() && YamlConfig->GetMainConfigVersion() >= mainYamlVersion) {
+        return;
     }
 
-    struct TSaveContext {
-        TString ConfigDirPath;
-        std::optional<TString> MainYaml;
-        ui64 MainYamlVersion;
-        std::optional<TString> StorageYaml;
-        std::optional<ui64> StorageYamlVersion;
-        bool UpdateMain;
-        bool UpdateStorage;
-        bool DeleteStorage;
-    };
+    YDB_LOG_DEBUG_COMP(BS_NODE, "Persisting new configuration",
+        {"marker", "NW63"},
+        {"mainYaml", EscapeC(mainYaml)},
+        {"mainYamlVersion", mainYamlVersion},
+        {"yamlConfig", YamlConfig});
 
-    auto saveCtx = std::make_shared<TSaveContext>(TSaveContext{
-        .ConfigDirPath = Cfg->ConfigDirPath,
-        .MainYaml = std::move(mainYaml),
-        .MainYamlVersion = mainYamlVersion,
-        .StorageYaml = std::move(storageYaml),
-        .StorageYamlVersion = storageYamlVersion,
-        .UpdateMain = updateMain,
-        .UpdateStorage = updateStorage,
-        .DeleteStorage = !storageYamlVersion,
-    });
-
-    EnqueueSyncOp([this, saveCtx](const TActorContext&) {
-        bool success = true;
+    EnqueueSyncOp([this, dir = Cfg->ConfigDirPath, mainYaml = std::move(mainYaml), mainYamlVersion](const TActorContext&) mutable {
+        bool success = false;
         try {
-            MakePathIfNotExist(saveCtx->ConfigDirPath.c_str());
-        } catch (const yexception& e) {
-            YDB_LOG_ERROR_COMP(BS_NODE, "Failed to create config store path",
-                {"marker", "NW91"},
-                {"error", e.what()});
-            success = false;
-        }
-
-        auto saveConfig = [&](const TString& yaml, const TString& configFileName) -> bool {
-            try {
-                TString tempPath = TStringBuilder() << saveCtx->ConfigDirPath << "/temp_" << configFileName;
-                TString configPath = TStringBuilder() << saveCtx->ConfigDirPath << "/" << configFileName;
-
-                {
-                    TFileOutput tempFile(tempPath);
-                    tempFile << yaml;
-                    tempFile.Flush();
-                    if (Chmod(tempPath.c_str(), S_IRUSR | S_IRGRP | S_IROTH) != 0) {
-                        YDB_LOG_ERROR_COMP(BS_NODE, "Failed to set permissions for temporary file",
-                            {"marker", "NW92"},
-                            {"error", LastSystemErrorText()});
-                        success = false;
-                        return false;
-                    }
-                }
-
-                if (!NFs::Rename(tempPath, configPath)) {
-                    YDB_LOG_ERROR_COMP(BS_NODE, "Failed to rename temporary file",
-                        {"marker", "NW53"},
-                        {"error", LastSystemErrorText()});
-                    success = false;
-                    return false;
-                }
-                return true;
-            } catch (const std::exception& e) {
-                YDB_LOG_ERROR_COMP(BS_NODE, "Failed to save config file",
-                    {"marker", "NW93"},
-                    {"error", e.what()});
-                success = false;
-                return false;
+            MakePathIfNotExist(dir.c_str());
+            const TString tempPath = TStringBuilder() << dir << "/temp_" << YamlConfigFileName;
+            const TString configPath = TStringBuilder() << dir << "/" << YamlConfigFileName;
+            {
+                TFileOutput tempFile(tempPath);
+                tempFile << mainYaml;
+                tempFile.Flush();
             }
-        };
-
-        if (success && saveCtx->UpdateMain) {
-            success = saveConfig(*saveCtx->MainYaml, YamlConfigFileName);
-            if (success) {
+            if (Chmod(tempPath.c_str(), S_IRUSR | S_IRGRP | S_IROTH) != 0) {
+                YDB_LOG_ERROR_COMP(BS_NODE, "Failed to set permissions for temporary file",
+                    {"marker", "NW92"},
+                    {"error", LastSystemErrorText()});
+            } else if (!NFs::Rename(tempPath, configPath)) {
+                YDB_LOG_ERROR_COMP(BS_NODE, "Failed to rename temporary file",
+                    {"marker", "NW53"},
+                    {"error", LastSystemErrorText()});
+            } else {
+                success = true;
                 YDB_LOG_INFO_COMP(BS_NODE, "Yaml config saved",
                     {"marker", "NW94"});
             }
+        } catch (const std::exception& e) {
+            YDB_LOG_ERROR_COMP(BS_NODE, "Failed to save config file",
+                {"marker", "NW93"},
+                {"error", e.what()});
         }
 
-        if (saveCtx->DeleteStorage) {
-            std::filesystem::remove(std::filesystem::path(saveCtx->ConfigDirPath.c_str()) / StorageConfigFileName);
-        } else if (success && saveCtx->UpdateStorage) {
-            success = saveConfig(*saveCtx->StorageYaml, StorageConfigFileName);
+        return [this, mainYaml = std::move(mainYaml), mainYamlVersion, success]() mutable {
             if (success) {
-                YDB_LOG_INFO_COMP(BS_NODE, "Storage config saved",
-                    {"marker", "NW95"});
-            }
-        }
-
-        return [this, saveCtx, success]() {
-            if (success) {
-                if (!YamlConfig) {
-                    YamlConfig.emplace();
-                }
-                if (saveCtx->UpdateMain) {
-                    YamlConfig->SetMainConfig(*saveCtx->MainYaml);
-                    YamlConfig->SetMainConfigVersion(saveCtx->MainYamlVersion);
-                }
-                if (saveCtx->DeleteStorage) {
-                    YamlConfig->ClearStorageConfig();
-                    YamlConfig->ClearStorageConfigVersion();
-                } else if (saveCtx->UpdateStorage) {
-                    YamlConfig->SetStorageConfig(*saveCtx->StorageYaml);
-                    YamlConfig->SetStorageConfigVersion(*saveCtx->StorageYamlVersion);
-                }
+                YamlConfig.emplace();
+                YamlConfig->SetMainConfig(std::move(mainYaml));
+                YamlConfig->SetMainConfigVersion(mainYamlVersion);
                 ConfigSaveTimer.Reset();
             } else {
-                TActivationContext::Schedule(ConfigSaveTimer.Next(), new IEventHandle(
-                    SelfId(), {}, new TEvPrivate::TEvRetrySaveConfig(std::move(saveCtx->MainYaml), saveCtx->MainYamlVersion,
-                    std::move(saveCtx->StorageYaml), saveCtx->StorageYamlVersion), 0, ExpectedSaveConfigCookie));
+                TActivationContext::Schedule(ConfigSaveTimer.Next(), IEventHandle::Create(SelfId(), {},
+                    NActors::NewEvent<TEvPrivate::TEvRetrySaveConfig>(std::move(mainYaml), mainYamlVersion), 0, ExpectedSaveConfigCookie));
             }
         };
     });
 }
 
 void TNodeWarden::Handle(TEvRegisterPDiskLoadActor::TPtr ev) {
-    Send(ev.Get()->Sender, new TEvRegisterPDiskLoadActorResult(NextLocalPDiskInitOwnerRound()));
+    Send(ev.Get()->Sender, NActors::NewEvent<TEvRegisterPDiskLoadActorResult>(NextLocalPDiskInitOwnerRound()));
 }
 
 void TNodeWarden::Handle(TEvBlobStorage::TEvControllerNodeServiceSetUpdate::TPtr ev) {
@@ -1037,6 +1037,12 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvControllerNodeServiceSetUpdate::TPtr
     YDB_LOG_DEBUG_COMP(BS_NODE, "TEvControllerNodeServiceSetUpdate",
         {"marker", "NW52"},
         {"record", record});
+
+    // BSC replies directly to NodeWarden. A snapshot from an old pipe can replace newer disk services.
+    const bool comprehensive = record.GetComprehensive();
+    if (comprehensive && ev->Cookie != RegisterNodeCookie) {
+        return;
+    }
 
     if (record.HasAvailDomain() && record.GetAvailDomain() != AvailDomainId) {
         // AvailDomain may arrive unset
@@ -1057,25 +1063,28 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvControllerNodeServiceSetUpdate::TPtr
         InstanceId.emplace(record.GetInstanceId());
     }
 
-    if (record.GetComprehensive() && !RegisteredAtController) { // this is the response to RegisterNode
+    if (comprehensive && !RegisteredAtController) {
         OnRegisteredAtController();
     }
 
-    if (record.HasServiceSet()) {
-        const bool comprehensive = record.GetComprehensive();
+    if (record.HasServiceSet() || comprehensive) {
         IgnoreCache |= comprehensive;
         YDB_LOG_DEBUG_COMP(BS_NODE, "Handle(TEvBlobStorage::TEvControllerNodeServiceSetUpdate)",
             {"marker", "NW17"},
             {"msg", record});
-        ApplyServiceSet(record.GetServiceSet(), false, comprehensive, true, "controller");
+        ApplyControllerServiceSet(record.GetServiceSet(), comprehensive);
     }
 
+    bool syncersChanged = false;
     for (const auto& item : record.GetGroupMetadata()) {
         const ui32 groupId = item.GetGroupId();
         const ui32 generation = item.GetCurrentGeneration();
         if (const auto it = Groups.find(groupId); it != Groups.end() && it->second.MaxKnownGeneration < generation) {
-            ApplyGroupInfo(groupId, generation, nullptr, false, false);
+            syncersChanged |= ApplyGroupInfo(groupId, generation, nullptr, false, false);
         }
+    }
+    if (syncersChanged) {
+        UpdateSyncerCounters();
     }
 
     if (record.HasShredRequest()) {
@@ -1092,9 +1101,8 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvControllerNodeServiceSetUpdate::TPtr
                     pdisk.ShredCookies.emplace(cookie, generation);
 
                     const TActorId actorId = SelfId();
-                    auto ev = std::make_unique<NPDisk::TEvShredPDisk>(generation);
-                    TActivationContext::Send(new IEventHandle(MakeBlobStoragePDiskID(LocalNodeId, pdiskId), SelfId(),
-                        ev.release(), IEventHandle::FlagForwardOnNondelivery, cookie, &actorId));
+                    TActivationContext::Send(IEventHandle::Create(MakeBlobStoragePDiskID(LocalNodeId, pdiskId), SelfId(),
+                        NActors::NewEvent<NPDisk::TEvShredPDisk>(generation), IEventHandle::FlagForwardOnNondelivery, cookie, &actorId));
                     pdisk.ShredGenerationIssued.emplace(generation);
 
                     YDB_LOG_DEBUG_COMP(BS_SHRED, "Sending shred query to PDisk",
@@ -1130,31 +1138,43 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvControllerNodeServiceSetUpdate::TPtr
     }
 
     if (record.HasYamlConfig()) {
-        auto& yaml = *record.MutableYamlConfig();
-
-        if (yaml.HasCompressedMainConfig()) {
+        const auto& yaml = record.GetYamlConfig();
+        if (yaml.HasStorageConfigVersion() || yaml.HasStorageConfig() || yaml.HasCompressedStorageConfig()) {
+            YDB_LOG_ERROR_COMP(BS_NODE, "Refusing to persist a dedicated storage configuration. "
+                "Switch to a single config.yaml with the previous version before upgrading.",
+                {"marker", "NW128"});
+        } else if (yaml.HasCompressedMainConfig()) {
             Y_DEBUG_ABORT_UNLESS(!yaml.HasMainConfig());
-            yaml.SetMainConfig(NYamlConfig::DecompressYamlString(yaml.GetCompressedMainConfig()));
-            yaml.ClearCompressedMainConfig();
+            PersistConfig(NYamlConfig::DecompressYamlString(yaml.GetCompressedMainConfig()), yaml.GetMainConfigVersion());
+        } else if (yaml.HasMainConfig()) {
+            PersistConfig(yaml.GetMainConfig(), yaml.GetMainConfigVersion());
         }
-
-        if (yaml.HasCompressedStorageConfig()) {
-            Y_DEBUG_ABORT_UNLESS(!yaml.HasStorageConfig());
-            yaml.SetStorageConfig(NYamlConfig::DecompressYamlString(yaml.GetCompressedStorageConfig()));
-            yaml.ClearCompressedStorageConfig();
-        }
-
-        PersistConfig(yaml.HasMainConfig() ? std::make_optional(yaml.GetMainConfig()) : std::nullopt,
-            yaml.GetMainConfigVersion(),
-            yaml.HasStorageConfig() ? std::make_optional(yaml.GetStorageConfig()) : std::nullopt,
-            yaml.HasStorageConfigVersion() ? std::make_optional(yaml.GetStorageConfigVersion()) : std::nullopt);
-
         ExpectedSaveConfigCookie++;
+    }
+
+    if (record.HasControllerGeneration() && record.GetControllerGeneration() < ControllerGeneration) {
+        // the current BSC doesn't know about this and wouldn't correct the node until something changes for it
+        YDB_LOG_INFO_COMP(BS_NODE, "ignoring syncers and share from a previous BS_CONTROLLER instance",
+            {"marker", "NW106"},
+            {"generation", record.GetControllerGeneration()},
+            {"currentGeneration", ControllerGeneration});
+        return;
+    }
+    ControllerGeneration = Max(ControllerGeneration, record.GetControllerGeneration());
+
+    if (record.HasBridgeSyncNodeRateBytesPerSecond()) {
+        SyncRateControllerLimit = record.GetBridgeSyncNodeRateBytesPerSecond();
+        UpdateSyncRateQuoter();
+    } else if (comprehensive && !record.GetKeepBridgeSyncNodeRate() && SyncRateControllerLimit) {
+        // this BSC doesn't support shares and won't ever update the one got from a newer instance
+        SyncRateControllerLimit = 0;
+        UpdateSyncRateQuoter();
     }
 
     if (record.GetUpdateSyncers()) {
         ApplyWorkingSyncers(record);
     }
+    ApplyStandbySeals(record);
 }
 
 void TNodeWarden::SendDropDonorQuery(ui32 nodeId, ui32 pdiskId, ui32 vslotId, const TVDiskID& vdiskId, TDuration backoff) {
@@ -1175,7 +1195,7 @@ void TNodeWarden::SendDropDonorQuery(ui32 nodeId, ui32 pdiskId, ui32 vslotId, co
         slot->SetVSlotId(vslotId);
         const ui64 cookie = NextInvokeCookie++;
         if (backoff != TDuration::Zero()) {
-            TActivationContext::Schedule(backoff, new IEventHandle(DistributedConfigKeeperId, SelfId(), ev.release(), 0, cookie));
+            TActivationContext::Schedule(backoff, IEventHandle::Create(DistributedConfigKeeperId, SelfId(), ev.release(), 0, cookie));
         } else {
             Send(DistributedConfigKeeperId, ev.release(), 0, cookie);
         }
@@ -1228,7 +1248,7 @@ void TNodeWarden::SendVDiskReport(TVSlotId vslotId, const TVDiskID &vDiskId,
         slot->SetVSlotId(vslotId.VDiskSlotId);
         const ui64 cookie = NextInvokeCookie++;
         if (backoff != TDuration::Zero()) {
-            TActivationContext::Schedule(backoff, new IEventHandle(DistributedConfigKeeperId, SelfId(), ev.release(), 0, cookie));
+            TActivationContext::Schedule(backoff, IEventHandle::Create(DistributedConfigKeeperId, SelfId(), ev.release(), 0, cookie));
         } else {
             Send(DistributedConfigKeeperId, ev.release(), 0, cookie);
         }
@@ -1275,7 +1295,7 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvAskWardenRestartPDisk::TPtr ev) {
             const TActorId actorId = MakeBlobStoragePDiskID(LocalNodeId, pdiskId);
 
             Cfg->PDiskKey.Initialize();
-            Send(actorId, new TEvBlobStorage::TEvAskWardenRestartPDiskResult(pdiskId, Cfg->PDiskKey, false, nullptr, "Restart already requested"));
+            Send(actorId, NActors::NewEvent<TEvBlobStorage::TEvAskWardenRestartPDiskResult>(pdiskId, Cfg->PDiskKey, false, nullptr, "Restart already requested"));
 
             return;
         }
@@ -1419,7 +1439,7 @@ void TNodeWarden::Handle(TEvPrivate::TEvSendDiskMetrics::TPtr&) {
     SendDiskMetrics(true);
     ReportLatencies();
     NotifySyncersProgress();
-    Schedule(TDuration::Seconds(10), new TEvPrivate::TEvSendDiskMetrics());
+    Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvPrivate::TEvSendDiskMetrics>());
 }
 
 void TNodeWarden::Handle(TEvPrivate::TEvUpdateNodeDrives::TPtr&) {
@@ -1435,7 +1455,7 @@ void TNodeWarden::Handle(TEvPrivate::TEvUpdateNodeDrives::TPtr&) {
             }
         };
     });
-    Schedule(TDuration::Seconds(10), new TEvPrivate::TEvUpdateNodeDrives());
+    Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvPrivate::TEvUpdateNodeDrives>());
 }
 
 void TNodeWarden::Handle(TEvPrivate::TEvRetrySaveConfig::TPtr& ev) {
@@ -1443,19 +1463,20 @@ void TNodeWarden::Handle(TEvPrivate::TEvRetrySaveConfig::TPtr& ev) {
         {"marker", "NW97"});
     if (ev->Cookie == ExpectedSaveConfigCookie) {
         auto *msg = ev->Get();
-        PersistConfig(std::move(msg->MainYaml), msg->MainYamlVersion, std::move(msg->StorageYaml), msg->StorageYamlVersion);
+        PersistConfig(std::move(msg->MainYaml), msg->MainYamlVersion);
         ExpectedSaveConfigCookie++;
     }
 }
 
 void TNodeWarden::Handle(TEvPrivate::TEvUpdateStats::TPtr&) {
+    ExpireS3EndpointHandoffs();
     const bool useFixedVDiskSlotSize = UseFixedVDiskSlotSize;
     if (useFixedVDiskSlotSize != UseFixedVDiskSlotSizeCached) {
         UseFixedVDiskSlotSizeCached = useFixedVDiskSlotSize;
         UpdatePDiskSettings();
     }
     DsProxyPerPoolCounters->UpdateAll();
-    Schedule(TDuration::Seconds(1), new TEvPrivate::TEvUpdateStats());
+    Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvPrivate::TEvUpdateStats>());
 }
 
 void TNodeWarden::SetCurrentVDiskId(const TVDiskRecord& vdisk, NKikimrBlobStorage::TVDiskMetrics *metrics) {
@@ -1513,7 +1534,7 @@ void TNodeWarden::UpdatePDiskSettings() {
                 {"expectedSlotSize", newExpectedSlotSize});
 
             const TActorId pdiskActorId = MakeBlobStoragePDiskID(LocalNodeId, key.PDiskId);
-            Send(pdiskActorId, new NPDisk::TEvChangeExpectedSlotCount(
+            Send(pdiskActorId, NActors::NewEvent<NPDisk::TEvChangeExpectedSlotCount>(
                 newExpectedSlotCount, newSlotSizeInUnits, newExpectedSlotSize));
 
             localPDisk.ExpectedSlotCount = newExpectedSlotCount;
@@ -1536,7 +1557,7 @@ void TNodeWarden::Handle(TEvStatusUpdate::TPtr ev) {
         VDiskStatusChanged = true;
 
         if (msg->Status == NKikimrBlobStorage::EVDiskStatus::READY && vdisk.WhiteboardVDiskId) {
-            Send(WhiteboardId, new NNodeWhiteboard::TEvWhiteboard::TEvVDiskDropDonors(*vdisk.WhiteboardVDiskId,
+            Send(WhiteboardId, NActors::NewEvent<NNodeWhiteboard::TEvWhiteboard::TEvVDiskDropDonors>(*vdisk.WhiteboardVDiskId,
                 vdisk.WhiteboardInstanceGuid, NNodeWhiteboard::TEvWhiteboard::TEvVDiskDropDonors::TDropAllDonors()));
         }
 
@@ -1569,7 +1590,9 @@ void TNodeWarden::Handle(NConsole::TEvConsole::TEvConfigNotificationRequest::TPt
     auto& record = ev->Get()->Record;
     if (record.HasConfig() && record.GetConfig().HasBlobStorageConfig()) {
         const auto& bsConfig = record.GetConfig().GetBlobStorageConfig();
+        ApplyReplBrokerConfig(bsConfig.GetServiceSet().GetReplBrokerConfig());
         VDiskHeapAllocatorNumLeadingDisks = bsConfig.GetVDiskHeapAllocatorNumLeadingDisks();
+        VDiskFreshLogoBlobBTreeNumLeadingDisks = bsConfig.GetVDiskFreshLogoBlobBTreeNumLeadingDisks();
         const auto& inferSettings = bsConfig.GetInferPDiskSlotCountSettings();
         auto equals = ::google::protobuf::util::MessageDifferencer::Equals;
         if (!equals(InferPDiskSlotCountSettings, inferSettings)) {
@@ -1767,8 +1790,32 @@ static void CleanupRemovedNodeEntries(NKikimrBlobStorage::TStorageConfig& config
     }
 }
 
+// Compare declarations by value for settings whose consumers use protobuf defaults.
+// Keep presence for fields such as BridgePileId and fields forbidden on nested rings.
+static NKikimrConfig::TStateStorageConfig NormalizeStateStorageDeclaration(NKikimrConfig::TStateStorageConfig config) {
+    config.SetSSId(config.GetSSId());
+    config.SetStateStorageVersion(config.GetStateStorageVersion());
+    const auto normalizeGroup = [](auto& group) {
+        group.SetWriteOnly(group.GetWriteOnly());
+        group.SetRingGroupActorIdOffset(group.GetRingGroupActorIdOffset());
+        group.SetUseRingIndexForNodeSelection(group.GetUseRingIndexForNodeSelection());
+        for (auto& ring : *group.MutableRing()) {
+            ring.SetIsDisabled(ring.GetIsDisabled());
+            ring.SetUseSingleNodeActorId(ring.GetUseSingleNodeActorId());
+            ring.SetUseRingSpecificNodeSelection(ring.GetUseRingSpecificNodeSelection());
+        }
+    };
+    if (config.HasRing()) {
+        normalizeGroup(*config.MutableRing());
+    }
+    for (auto& group : *config.MutableRingGroups()) {
+        normalizeGroup(group);
+    }
+    return config;
+}
+
 bool NKikimr::NStorage::DeriveStorageConfig(const NKikimrConfig::TAppConfig& appConfig,
-        NKikimrBlobStorage::TStorageConfig *config, TString *errorReason) {
+        NKikimrBlobStorage::TStorageConfig *config, TString *errorReason, const NKikimrConfig::TDomainsConfig *previousDomains) {
     // copy blob storage config
     if (!appConfig.HasBlobStorageConfig()) {
         *errorReason = "original config missing mandatory BlobStorageConfig section";
@@ -1984,6 +2031,10 @@ bool NKikimr::NStorage::DeriveStorageConfig(const NKikimrConfig::TAppConfig& app
     if (appConfig.HasBridgeConfig()) {
         const auto& p = appConfig.GetBridgeConfig().GetPiles();
         for (int i = 0; i < p.size(); ++i) {
+            if (const auto error = NStorage::ValidateBackupPileConfig(p[i].GetType(), p[i].HasBackup() ? &p[i].GetBackup() : nullptr)) {
+                *errorReason = TStringBuilder() << "pile '" << p[i].GetName() << "': " << *error;
+                return false;
+            }
             if (!p[i].HasName()) {
                 *errorReason = "missing pile name";
                 return false;
@@ -2041,52 +2092,61 @@ bool NKikimr::NStorage::DeriveStorageConfig(const NKikimrConfig::TAppConfig& app
     if (appConfig.HasDomainsConfig()) {
         const auto& domains = appConfig.GetDomainsConfig();
 
-        // we expect strictly one domain
-        if (domains.DomainSize() == 1) {
-            const auto& domain = domains.GetDomain(0);
-
-            auto updateConfig = [&](bool needMerge, auto *to, const auto& from, const char *entity) {
-                if (needMerge) {
-                    *errorReason = NKikimr::NConfig::ValidateStateStorageConfig(entity, *to, from);
-                    if (!errorReason->empty()) {
-                        return false;
+        using TDomains = NKikimrConfig::TDomainsConfig;
+        using TConfig = NKikimrConfig::TStateStorageConfig;
+        const auto findShared = [](const TDomains& domains) -> const TConfig* {
+            if (domains.DomainSize() == 1) {
+                const auto& domain = domains.GetDomain(0);
+                for (const auto& ss : domains.GetStateStorage()) {
+                    if (!domain.SSIdSize() || (domain.SSIdSize() == 1 && ss.GetSSId() == domain.GetSSId(0))) {
+                        return &ss;
                     }
-                }
-
-                to->CopyFrom(from);
-                return true;
-            };
-
-            // find state storage setup for that domain
-            for (const auto& ss : domains.GetStateStorage()) {
-                if (domain.SSIdSize() == 0 || (domain.SSIdSize() == 1 && ss.GetSSId() == domain.GetSSId(0))) {
-                    const bool hadStateStorageConfig = config->HasStateStorageConfig();
-                    const bool hadStateStorageBoardConfig = config->HasStateStorageBoardConfig();
-                    const bool hadSchemeBoardConfig = config->HasSchemeBoardConfig();
-                    if (!updateConfig(hadStateStorageConfig, config->MutableStateStorageConfig(), ss, "StateStorage") ||
-                            !updateConfig(hadStateStorageBoardConfig, config->MutableStateStorageBoardConfig(), ss, "StateStorageBoard") ||
-                            !updateConfig(hadSchemeBoardConfig, config->MutableSchemeBoardConfig(), ss, "SchemeBoard")) {
-                        return false;
-                    }
-                    break;
                 }
             }
-        }
+            return nullptr;
+        };
+        const auto *shared = findShared(domains);
+        const auto *previousShared = previousDomains ? findShared(*previousDomains) : nullptr;
+        const auto update = [&](const char *name, bool hasCurrent, auto mutableConfig,
+                auto hasExplicit, auto getExplicit) {
+            const auto getDeclared = [&](const TDomains& source, const TConfig *fallback) {
+                return (source.*hasExplicit)() ? &(source.*getExplicit)() : fallback;
+            };
+            const TConfig *declared = getDeclared(domains, shared);
+            if (!declared) {
+                return true;
+            }
+            if (previousDomains && hasCurrent) {
+                const TConfig *previous = getDeclared(*previousDomains, previousShared);
+                using NProtoBuf::util::MessageDifferencer;
+                if (previous && (MessageDifferencer::Equals(*previous, *declared) ||
+                        MessageDifferencer::Equals(NormalizeStateStorageDeclaration(*previous),
+                            NormalizeStateStorageDeclaration(*declared)))) {
+                    // SelfHeal may have replaced this layout since the operator last edited it.
+                    return true;
+                }
+            }
 
-#define UPDATE_EXPLICIT_CONFIG(NAME) \
-        if (domains.HasExplicit##NAME##Config()) { \
-            if (config->Has##NAME##Config()) { \
-                *errorReason = NKikimr::NConfig::ValidateStateStorageConfig(#NAME, config->Get##NAME##Config(), domains.GetExplicit##NAME##Config()); \
-                if (!errorReason->empty()) { \
-                    return false; \
-                } \
-            } \
-            config->Mutable##NAME##Config()->CopyFrom(domains.GetExplicit##NAME##Config()); \
-        }
+            auto *current = (config->*mutableConfig)();
+            *errorReason = hasCurrent ? NConfig::ValidateStateStorageConfig(name, *current, *declared)
+                : NConfig::ValidateStateStorageConfigLayout(name, *declared);
+            if (!errorReason->empty()) {
+                return false;
+            }
+            current->CopyFrom(*declared);
+            return true;
+        };
 
-        UPDATE_EXPLICIT_CONFIG(StateStorage)
-        UPDATE_EXPLICIT_CONFIG(StateStorageBoard)
-        UPDATE_EXPLICIT_CONFIG(SchemeBoard)
+#define UPDATE_STATE_STORAGE(NAME) \
+        update(#NAME, config->Has##NAME##Config(), \
+            &NKikimrBlobStorage::TStorageConfig::Mutable##NAME##Config, \
+            &TDomains::HasExplicit##NAME##Config, &TDomains::GetExplicit##NAME##Config)
+
+        if (!UPDATE_STATE_STORAGE(StateStorage) || !UPDATE_STATE_STORAGE(StateStorageBoard) ||
+                !UPDATE_STATE_STORAGE(SchemeBoard)) {
+            return false;
+        }
+#undef UPDATE_STATE_STORAGE
     }
 
     return true;

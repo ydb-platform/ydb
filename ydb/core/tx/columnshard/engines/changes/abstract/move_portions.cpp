@@ -9,20 +9,19 @@ namespace NKikimr::NOlap {
 std::shared_ptr<NDataLocks::ILock> TMovePortionsChange::DoBuildDataLock(const TString& id, const NDataLocks::ELockCategory lockCategory) const {
     THashSet<TPortionAddress> portions;
     for (auto&& i : Portions) {
-        AFL_VERIFY(portions.emplace(i.first).second);
+        YDB_LOG_VERIFY(portions.emplace(i.first).second);
     }
     return std::make_shared<NDataLocks::TListPortionsLock>(id, portions, lockCategory);
 }
 
 void TMovePortionsChange::DoApplyOnExecute(
     NColumnShard::TColumnShard* /* self */, TWriteIndexContext& context, const TDataAccessorsResult& fetchedDataAccessor) {
-    auto schemaPtr = context.EngineLogs.GetVersionedIndex().GetLastSchema();
     for (auto&& [_, i] : Portions) {
         const auto pred = [&](TPortionInfo& portionCopy) {
             portionCopy.MutableMeta().ResetCompactionLevel(TargetCompactionLevel.value_or(0));
         };
         context.EngineLogs.GetGranuleVerified(i->GetPathId()).ModifyPortionOnExecute(context.DBWrapper,
-            fetchedDataAccessor.GetPortionAccessorVerified(i->GetPortionId()), pred, schemaPtr->GetIndexInfo().GetPKFirstColumnId());
+            fetchedDataAccessor.GetPortionAccessorVerified(i->GetPortionId()), pred);
     }
 }
 

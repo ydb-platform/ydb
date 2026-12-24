@@ -159,7 +159,8 @@ void TCommandImportBase::ExtractParams(TConfig& config) {
     TClientCommand::ExtractParams(config);
     for (auto& item : Items) {
         if (item.Destination) {
-            if (CommonDestinationPath && item.Destination[0] != '/') {
+            if (CommonDestinationPath && item.Destination[0] != '/'
+                && (config.Database.empty() || config.Database.StartsWith('/'))) {
                 item.Destination = CommonDestinationPath + "/" + item.Destination;
             }
             NConsoleClient::AdjustPath(item.Destination, config);
@@ -191,7 +192,9 @@ void TCommandImportBase::FillCommonImportSettings(TSettings& settings) {
 bool IsSupportedObject(TStringBuf& key) {
     return key.ChopSuffix(NDump::NFiles::TableScheme().FileName)
         || key.ChopSuffix(NDump::NFiles::CreateView().FileName)
-        || key.ChopSuffix(NDump::NFiles::CreateTopic().FileName);
+        || key.ChopSuffix(NDump::NFiles::CreateTopic().FileName)
+        || key.ChopSuffix(NDump::NFiles::CreateCoordinationNode().FileName)
+        || key.ChopSuffix(NDump::NFiles::CreateExternalDataSource().FileName);
 }
 
 template <typename TSettings>
@@ -203,7 +206,7 @@ void TCommandImportBase::FillItems(TSettings& settings) const {
     }
 
     const bool hadItemsSpecified = !Items.empty() || !IncludePaths.empty(); // Two ways of setting items explicitly
-    ExcludeItems(settings, ExclusionPatterns);
+    ExcludeItems(settings, ExclusionPatterns, /* relativeRoot */ "");
 
     if (hadItemsSpecified && settings.Item_.empty()) {
         throw TMisuseException() << "No objects to import: the list of objects is empty after applying all filters";
@@ -235,7 +238,7 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
             if (!item.Source.empty() && item.Source.back() != '/') {
                 item.Source += "/";
             }
-            if (!item.Destination.empty() && item.Destination.back() == '.') {
+            if (item.Destination.StartsWith('/') && item.Destination.EndsWith("/.")) {
                 item.Destination.pop_back();
             }
             if (item.Destination.empty() || item.Destination.back() != '/') {

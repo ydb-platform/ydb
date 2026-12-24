@@ -24,7 +24,8 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
     const bool Decommission;
 
     TMap<TLogoBlobID, TBlobStatusTracker> BlobStatus;
-    TBlobStorageGroupInfo::TGroupVDisks FailedDisks;
+    TBlobStorageGroupInfo::TGroupVDisks IncompleteScanDisks;
+    TBlobStorageGroupInfo::TGroupVDisks FailedVDisks;
 
     ui32 NumVGetsPending = 0;
 
@@ -38,12 +39,6 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
         {}
     };
     TVector<TBlobQueryItem> BlobsToGet;
-
-    bool CheckFailModel() const {
-        return Info->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
-            ? TMirror3dcWriteQuorumChecker::CheckFailModelForGroup(*Info, FailedDisks)
-            : Info->GetQuorumChecker().CheckFailModelForGroup(FailedDisks);
-    }
 
     void SendReply(std::unique_ptr<TEvBlobStorage::TEvRangeResult> reply) {
         Mon->CountRangeResponseTime(TActivationContext::Monotonic() - RequestStartTime);
@@ -87,11 +82,6 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
         switch (status) {
             case NKikimrProto::ERROR:
             case NKikimrProto::VDISK_ERROR_STATE:
-                FailedDisks |= TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), vdisk);
-                if (!CheckFailModel()) {
-                    ErrorReason = "Failed disks check fails on non-OK event status";
-                    return ReplyAndDie(NKikimrProto::ERROR);
-                }
                 break;
 
             case NKikimrProto::OK:
@@ -99,11 +89,6 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
                     isOk = false;
                     DSP_LOG_CRIT_S("DSR09", "Don't know how to interpret an empty range with IsRangeOverflow set." <<
                             " TEvVGetResult# " << ev->Get()->ToString());
-                    FailedDisks |= TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), vdisk);
-                    if (!CheckFailModel()) {
-                        ErrorReason = "Failed disks check fails on OK event status";
-                        return ReplyAndDie(NKikimrProto::ERROR);
-                    }
                 }
                 break;
 
@@ -111,7 +96,18 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
                 Y_ABORT("unexpected queryStatus# %s", NKikimrProto::EReplyStatus_Name(status).data());
         }
 
-        if (isOk) {
+        if (!isOk) {
+            const TBlobStorageGroupInfo::TGroupVDisks disk(&Info->GetTopology(), vdisk);
+            IncompleteScanDisks |= disk;
+            if (status != NKikimrProto::OK || ForceBlockedGeneration) {
+                FailedVDisks |= disk;
+            }
+            if (!Info->CheckFailureModelForGroup(FailedVDisks, IncompleteScanDisks)) {
+                ErrorReason = status == NKikimrProto::OK ? "Failed disks check fails on OK event status"
+                    : "Failed disks check fails on non-OK event status";
+                return ReplyAndDie(NKikimrProto::ERROR);
+            }
+        } else {
             TLogoBlobID lastBlobId = From;
             for (const NKikimrBlobStorage::TQueryResult& blob : record.GetResult()) {
                 Y_ABORT_UNLESS(blob.HasBlobID());
@@ -186,13 +182,13 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
         if (!NumVGetsPending) {
             std::unique_ptr<TEvBlobStorage::TEvRangeResult> result;
             if (IsIndexOnly && !MustRestoreFirst) {
-                result.reset(new TEvBlobStorage::TEvRangeResult(NKikimrProto::OK, From, To, Info->GroupID));
+                result.reset(NActors::NewEvent<TEvBlobStorage::TEvRangeResult>(NKikimrProto::OK, From, To, Info->GroupID));
             }
 
             for (const auto& [blobId, tracker] : BlobStatus) {
                 bool lostByIngress = false;
                 bool requiredToBePresent = false;
-                switch (tracker.GetBlobState(Info.Get(), &lostByIngress, &FailedDisks)) {
+                switch (tracker.GetBlobState(Info.Get(), &lostByIngress, &IncompleteScanDisks)) {
                     case TBlobStorageGroupInfo::EBS_DISINTEGRATED:
                         DSP_LOG_ERROR_S("DSR02", "disintegrated");
                         ErrorReason = "BS disintegrated";
@@ -255,7 +251,7 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
         Y_ABORT_UNLESS(query == queries.Get() + queryCount);
 
         // register query in wilson and send it to DS proxy
-        auto get = std::make_unique<TEvBlobStorage::TEvGet>(queries, queryCount, Deadline,
+        auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(queries, queryCount, Deadline,
                 NKikimrBlobStorage::EGetHandleClass::FastRead, MustRestoreFirst, IsIndexOnly,
                 TEvBlobStorage::TEvGet::TForceBlockTabletData(TabletId, ForceBlockedGeneration));
         get->IsInternal = true;
@@ -290,7 +286,7 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
             return;
         }
 
-        std::unique_ptr<TEvBlobStorage::TEvRangeResult> result(new TEvBlobStorage::TEvRangeResult(status, From, To, Info->GroupID));
+        auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvRangeResult>(status, From, To, Info->GroupID);
         result->Responses.reserve(getResult.ResponseSz);
         Y_ABORT_UNLESS(getResult.ResponseSz == BlobsToGet.size());
         for (ui32 i = 0; i < getResult.ResponseSz; ++i) {
@@ -320,8 +316,8 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
     }
 
     void ReplyAndDie(NKikimrProto::EReplyStatus status) override {
-        std::unique_ptr<TEvBlobStorage::TEvRangeResult> result(new TEvBlobStorage::TEvRangeResult(
-                    status, From, To, Info->GroupID));
+        auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvRangeResult>(
+                    status, From, To, Info->GroupID);
         result->ErrorReason = ErrorReason;
         DSP_LOG_LOG_S(NLog::PRI_NOTICE, "DSR06", "Result# " << result->Print(false));
         SendReply(std::move(result));
@@ -329,7 +325,7 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartRange;
-        auto ev = std::make_unique<TEvBlobStorage::TEvRange>(TabletId, From, To, MustRestoreFirst, Deadline, IsIndexOnly,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvRange>(TabletId, From, To, MustRestoreFirst, Deadline, IsIndexOnly,
             ForceBlockedGeneration);
         ev->RestartCounter = counter;
         ev->Decommission = Decommission;
@@ -355,7 +351,8 @@ public:
         , IsIndexOnly(params.Common.Event->IsIndexOnly)
         , ForceBlockedGeneration(params.Common.Event->ForceBlockedGeneration)
         , Decommission(params.Common.Event->Decommission)
-        , FailedDisks(&Info->GetTopology())
+        , IncompleteScanDisks(&Info->GetTopology())
+        , FailedVDisks(&Info->GetTopology())
     {}
 
     void Bootstrap() override {
@@ -374,7 +371,7 @@ public:
         Y_ABORT_UNLESS(TabletId == From.TabletID());
         Y_ABORT_UNLESS(TabletId == To.TabletID());
 
-        if (!CheckFailModel()) {
+        if (!Info->CheckFailureModelForGroup(FailedVDisks)) {
             ErrorReason = "Group state cannot establish range completeness";
             return ReplyAndDie(NKikimrProto::ERROR);
         }
@@ -382,7 +379,7 @@ public:
         // issue queries to all VDisks
         for (const auto& vdisk : Info->GetVDisks()) {
             const auto id = Info->GetVDiskId(vdisk.OrderNumber);
-            if (Info->GetFailRealmState(id.FailRealm) == NKikimrBlobStorage::TGroupInfo::TFailRealm::F) {
+            if (!Info->IsFailRealmReadable(id.FailRealm)) {
                 continue;
             }
             SendQueryToVDisk(id, From, To);

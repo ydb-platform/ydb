@@ -7,9 +7,12 @@
 
 namespace NYdb::NConsoleClient::NCluster {
 
+void ValidateClusterDatabase(const TClientCommand::TConfig& config);
+
 class TCommandCluster : public TClientCommandTree {
 public:
     TCommandCluster();
+    void Validate(TConfig& config) override;
 };
 
 class TCommandClusterBootstrap : public TYdbCommand {

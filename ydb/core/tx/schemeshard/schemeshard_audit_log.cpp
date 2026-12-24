@@ -108,6 +108,15 @@ void AuditLogModifySchemeOperation(const NKikimrSchemeOp::TModifyScheme& operati
                                    NKikimrScheme::EStatus status, const TString& reason, TSchemeShard* SS,
                                    const TString& peerName, const TString& userSID, const TString& sanitizedToken,
                                    ui64 txId, const TParts& additionalParts) {
+    const auto generalStatus = GeneralStatus(status);
+    if (generalStatus == "ERROR" && reason.empty()) {
+        YDB_LOG_CRIT("Scheme operation failed without a reason",
+            {"operation", NKikimrSchemeOp::EOperationType_Name(operation.GetOperationType())},
+            {"status", NKikimrScheme::EStatus_Name(status)},
+            {"txId", txId},
+        );
+    }
+
     auto logEntry = MakeAuditLogFragment(operation);
 
     TPath databasePath = DatabasePathFromModifySchemeOperation(SS, operation);
@@ -123,7 +132,7 @@ void AuditLogModifySchemeOperation(const NKikimrSchemeOp::TModifyScheme& operati
         AUDIT_PART("database", (!databasePath.IsEmpty() ? databasePath.GetDomainPathString() : EmptyValue))
         AUDIT_PART("operation", logEntry.Operation)
         AUDIT_PART("paths", RenderList(logEntry.Paths), !logEntry.Paths.empty())
-        AUDIT_PART("status", GeneralStatus(status))
+        AUDIT_PART("status", generalStatus)
         AUDIT_PART("detailed_status", NKikimrScheme::EStatus_Name(status))
         AUDIT_PART("reason", reason, !reason.empty())
 
@@ -173,7 +182,9 @@ void AuditLogModifySchemeTransaction(const NKikimrScheme::TEvModifySchemeTransac
     const auto reason = response.HasReason() ? response.GetReason() : TString();
     for (const auto& operation : request.GetTransaction()) {
         const auto type = operation.GetOperationType();
-        if (NKikimrSchemeOp::EOperationType::ESchemeOpAlterLogin == type) {
+        if (NKikimrSchemeOp::EOperationType::ESchemeOpAlterLogin == type
+            || (type == NKikimrSchemeOp::ESchemeOpRepairIndexShadowData && operation.GetInternal()))
+        {
             continue;
         }
         AuditLogModifySchemeOperation(operation, status, reason, SS, peerName, userSID, sanitizedToken, txId, TParts());
@@ -186,6 +197,9 @@ void AuditLogModifySchemeTransactionDeprecated(const NKikimrScheme::TEvModifySch
     // Each TEvModifySchemeTransaction.Transaction is a self sufficient operation and should be logged independently
     // (even if it was packed into a single TxProxy transaction with some other operations).
     for (const auto& operation : request.GetTransaction()) {
+        if (operation.GetOperationType() == NKikimrSchemeOp::ESchemeOpRepairIndexShadowData && operation.GetInternal()) {
+            continue;
+        }
         auto logEntry = MakeAuditLogFragment(operation);
 
         TPath databasePath = DatabasePathFromModifySchemeOperation(SS, operation);
@@ -394,6 +408,26 @@ void _AuditLogXxportStart(const Request& request, const Response& response, cons
 
 void AuditLogExportStart(const NKikimrExport::TEvCreateExportRequest& request, const NKikimrExport::TEvCreateExportResponse& response, TSchemeShard* SS) {
     _AuditLogXxportStart(request, response, "EXPORT START", ExportKindSpecificParts(request.GetRequest()), SS);
+}
+
+void AuditLogExportSecret(const TExportInfo& info, const TString& path, TSchemeShard* SS) {
+    const auto databasePath = TPath::Init(info.DomainPathId, SS);
+    auto [cloudId, folderId, databaseId] = GetDatabaseCloudIds(databasePath);
+    AuditLogXxport({
+        .OperationName = "EXPORT SECRET",
+        .Id = info.Id,
+        .Uid = info.Uid,
+        .RemoteAddress = NAddressClassifier::ExtractAddress(info.PeerName),
+        .UserSID = info.UserSID.GetOrElse(EmptyValue),
+        .SanitizedToken = info.SanitizedToken,
+        .DatabasePath = databasePath.PathString(),
+        .Status = "IN-PROCESS",
+        .DetailedStatus = Ydb::StatusIds::SUCCESS,
+        .AdditionalParts = {{"path", path}},
+        .CloudId = cloudId,
+        .FolderId = folderId,
+        .ResourceId = databaseId,
+    });
 }
 
 void AuditLogImportStart(const NKikimrImport::TEvCreateImportRequest& request, const NKikimrImport::TEvCreateImportResponse& response, TSchemeShard* SS) {

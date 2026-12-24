@@ -2,6 +2,7 @@
 
 #include <ydb/library/formats/arrow/switch/switch_type.h>
 #include <ydb/library/formats/arrow/validation/validation.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 
@@ -20,9 +21,9 @@ TColumnLoader::TColumnLoader(const NSerialization::TSerializerContainer& seriali
     , ResultField(resultField)
     , DefaultValue(defaultValue)
     , ColumnId(columnId) {
-    AFL_VERIFY(!!AccessorConstructor);
-    AFL_VERIFY(ResultField);
-    AFL_VERIFY(Serializer);
+    YDB_LOG_VERIFY_OR_THROW(!!AccessorConstructor);
+    YDB_LOG_VERIFY_OR_THROW(ResultField);
+    YDB_LOG_VERIFY_OR_THROW(Serializer);
 }
 
 const std::shared_ptr<arrow::Field>& TColumnLoader::GetField() const {

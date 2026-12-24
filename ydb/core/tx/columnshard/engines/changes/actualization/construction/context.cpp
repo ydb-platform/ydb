@@ -25,6 +25,7 @@ TTieringProcessContext::EAddPortionResult TTieringProcessContext::AddPortion(
         return EAddPortionResult::PORTION_LOCKED;
     }
     if (DataLocksManager->IsLocked(*info, NDataLocks::ELockCategory::Actualization)) {
+        Counters.OnActualizationSkipRWProgress();
         return EAddPortionResult::PORTION_LOCKED;
     }
 
@@ -46,7 +47,9 @@ TTieringProcessContext::EAddPortionResult TTieringProcessContext::AddPortion(
         } else {
             return EAddPortionResult::TASK_LIMIT_EXCEEDED;
         }
-        features.OnSkipPortionWithProcessMemory(Counters, *dWait);
+        if (dWait) {
+            features.OnSkipPortionWithProcessMemory(Counters, *dWait);
+        }
     }
     if (features.NeedRewrite()) {
         if (MemoryUsageLimit <= it->second.back().GetMemoryUsage()) {
@@ -55,26 +58,30 @@ TTieringProcessContext::EAddPortionResult TTieringProcessContext::AddPortion(
             } else {
                 return EAddPortionResult::TASK_LIMIT_EXCEEDED;
             }
-            features.OnSkipPortionWithTxLimit(Counters, *dWait);
+            if (dWait) {
+                features.OnSkipPortionWithTxLimit(Counters, *dWait);
+            }
         }
         it->second.back().MutableMemoryUsage() = it->second.back().GetMemoryPredictor()->AddPortion(info);
     }
     it->second.back().TakePortionInTx(info, VersionedIndex);
     if (features.GetTargetTierName() == NTiering::NCommon::DeleteTierName) {
-        AFL_VERIFY(dWait);
+        YDB_LOG_VERIFY(dWait);
         Counters.OnPortionToDrop(info->GetTotalBlobBytes(), *dWait);
         it->second.back().GetTask()->AddPortionToRemove(info);
-        AFL_VERIFY(!it->second.back().GetTask()->GetPortionsToEvictCount())("rw", features.GetRWAddress().DebugString())(
-            "f", it->first.DebugString());
+        YDB_LOG_VERIFY(!it->second.back().GetTask()->GetPortionsToEvictCount(),
+            {"rw", features.GetRWAddress().DebugString()},
+            {"f", it->first.DebugString()});
     } else {
         if (!dWait) {
-            AFL_VERIFY(features.GetCurrentScheme()->GetVersion() < features.GetTargetScheme()->GetVersion());
+            YDB_LOG_VERIFY(features.GetPortionSchemaVersion() < features.GetTargetScheme()->GetVersion());
         } else {
             Counters.OnPortionToEvict(info->GetTotalBlobBytes(), *dWait);
         }
         it->second.back().GetTask()->AddPortionToEvict(info, std::move(features));
-        AFL_VERIFY(!it->second.back().GetTask()->GetPortionsToRemove().HasPortions())("rw", features.GetRWAddress().DebugString())(
-            "f", it->first.DebugString());
+        YDB_LOG_VERIFY(!it->second.back().GetTask()->GetPortionsToRemove().HasPortions(),
+            {"rw", features.GetRWAddress().DebugString()},
+            {"f", it->first.DebugString()});
     }
     return EAddPortionResult::SUCCESS;
 }

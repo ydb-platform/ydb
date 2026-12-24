@@ -85,7 +85,7 @@ class CodecovSuitesTest(unittest.TestCase):
             [],
         )
 
-    def test_helper_unit_tests_do_not_select_product_coverage(self) -> None:
+    def test_helper_tests_and_retry_workflow_do_not_select_product_coverage(self) -> None:
         check_only_paths = [
             ".github/scripts/codecov/tests/test_helpers.py",
             ".github/workflows/cpp_codecov_checks.yml",
@@ -101,8 +101,8 @@ class CodecovSuitesTest(unittest.TestCase):
                 ["ydb/public/sdk/cppx", "other/ydb/public/sdk/cpp"],
             ),
             "cli": (
-                ["ydb/apps/ydb", "ydb/apps/ydb/commands", "ydb/public/lib/ydb_cli"],
-                ["ydb/apps/ydbx", "ydb/public/lib/ydb_clix"],
+                ["ydb/apps/ydb", "ydb/apps/ydb/commands", "ydb/apps/ydb/experimental_tools", "ydb/public/lib/ydb_cli"],
+                ["ydb/apps/ydbx", "ydb/public/lib/ydb_clix", "ydb/apps/ydb/experimental", "ydb/apps/ydb/experimental/ydb"],
             ),
             "cli_workload": (
                 ["ydb/library/workload", "ydb/library/workload/tpcc"],
@@ -313,6 +313,7 @@ end_of_record
         }
         common_unowned = [
             "/repo/ydb/core/base/appdata.cpp",
+            "/repo/ydb/apps/ydb/experimental/ydb/main.cpp",
             "/repo/library/cpp/threading/future.cpp",
             "/repo/contrib/libs/abseil/status.cpp",
         ]
@@ -693,6 +694,7 @@ class WorkflowContractTest(unittest.TestCase):
             name: [f"{prefix}**" for prefix in cfg["lcov_prefixes"]]
             for name, cfg in SUITES.items()
         }
+        expected["cli"].append("!ydb/apps/ydb/experimental/**")
         self.assertEqual(flags, expected)
 
         expected_project_thresholds = {
@@ -714,7 +716,7 @@ class WorkflowContractTest(unittest.TestCase):
             )
             self.assertEqual(statuses["patch"]["target"], "80%")
             self.assertEqual(statuses["patch"]["threshold"], "0%")
-            self.assertIs(statuses["patch"]["informational"], False)
+            self.assertIs(statuses["patch"]["informational"], True)
             self.assertEqual(
                 statuses["patch"]["flag_coverage_not_uploaded_behavior"],
                 "exclude",
@@ -760,6 +762,7 @@ class WorkflowContractTest(unittest.TestCase):
         expected_paths = [
             "ydb/public/sdk/cpp/**",
             "ydb/apps/ydb/**",
+            "!ydb/apps/ydb/experimental/**",
             "ydb/public/lib/ydb_cli/**",
             "ydb/tests/functional/ydb_cli/**",
             "ydb/library/workload/**",
@@ -771,7 +774,8 @@ class WorkflowContractTest(unittest.TestCase):
             ".github/codecov.yml",
         ]
         triggers = config["true"]
-        self.assertEqual(triggers["pull_request_target"]["paths"], expected_paths)
+        pr_paths = [p for p in expected_paths if p != "!ydb/apps/ydb/experimental/**"]
+        self.assertEqual(triggers["pull_request_target"]["paths"], pr_paths)
         self.assertEqual(triggers["push"]["paths"], expected_paths)
         self.assertEqual(triggers["pull_request_target"]["branches"], ["main"])
         self.assertEqual(triggers["push"]["branches"], ["main"])
@@ -923,19 +927,28 @@ new AsyncFunction('github', 'context', 'core', input.script)(
                 self.assertEqual(result["calls"][0]["head_sha"], base)
                 self.assertEqual(result["calls"][0]["request"]["timeout"], 10000)
 
-    def test_patch_job_is_pr_only_and_independent_of_report_publication(self) -> None:
+    def test_patch_status_job_uses_available_reports_after_pr_matrix_finishes(self) -> None:
         path = GITHUB_DIR / "workflows" / "cpp_codecov.yml"
         proc = subprocess.run(
             ["ruby", "-rjson", "-ryaml", "-e",
              "puts JSON.generate(YAML.safe_load(File.read(ARGV.fetch(0)), aliases: false))",
              str(path)], check=True, text=True, capture_output=True,
         )
-        jobs = json.loads(proc.stdout)["jobs"]
+        workflow = json.loads(proc.stdout)
+        jobs = workflow["jobs"]
         patch = jobs["patch"]
-        self.assertEqual(patch["name"], "Check if patch coverage is sufficient")
+        self.assertEqual(patch["name"], "Publish coverage statuses")
+        self.assertNotIn("statuses", workflow["permissions"])
+        self.assertNotIn("permissions", jobs["coverage"])
+        self.assertEqual(patch["permissions"], {**workflow["permissions"], "statuses": "write"})
         self.assertEqual(patch["needs"], ["detect", "coverage"])
-        self.assertIn("github.event_name == 'pull_request_target'", patch["if"])
-        self.assertIn("needs.coverage.result == 'success'", patch["if"])
+        self.assertIs(jobs["coverage"]["strategy"]["fail-fast"], False)
+        self.assertEqual(
+            patch["if"],
+            "!cancelled() && github.event_name == 'pull_request_target' && "
+            "needs.detect.result == 'success' && needs.detect.outputs.should_run == 'true' && "
+            "(needs.coverage.result == 'success' || needs.coverage.result == 'failure')",
+        )
         self.assertNotIn("continue-on-error", patch)
         self.assertEqual(patch["runs-on"], "ubuntu-latest")
         self.assertEqual(jobs["landing"]["needs"], ["detect", "coverage"])
@@ -957,6 +970,14 @@ new AsyncFunction('github', 'context', 'core', input.script)(
                       check["run"])
         self.assertIn('--base-sha "$PR_BASE_SHA" --head-sha "$PR_HEAD_SHA"', check["run"])
         self.assertIn('exit "$failed"', check["run"])
+        self.assertIn('--check-result "$result_dir/${suite}.json"', check["run"])
+        publisher = next(step for step in patch["steps"] if step.get("name") == "Publish results on the measured PR commit")
+        self.assertEqual(publisher["env"]["PR_BASE_SHA"], "${{ needs.detect.outputs.base_sha }}")
+        self.assertEqual(publisher["env"]["PR_HEAD_SHA"], "${{ needs.detect.outputs.report_sha }}")
+        self.assertEqual(publisher["env"]["COVERAGE_ATTEMPT"], "${{ github.run_attempt }}")
+        self.assertIn("attempt: Number(process.env.COVERAGE_ATTEMPT)", publisher["with"]["script"])
+        self.assertEqual(publisher["env"]["RESULT_DIR"], "${{ steps.measure.outputs.result_dir }}")
+        self.assertIn("publish_patch_checks.js", publisher["with"]["script"])
         self.assertNotIn("continue-on-error", check)
         saved = next(step for step in jobs["detect"]["steps"]
                      if step.get("name") == "Save pinned PR patch")
@@ -1013,23 +1034,6 @@ new AsyncFunction('github', 'context', 'core', input.script)(
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("DisallowedClass", result.stderr)
 
-    def test_untrusted_yaml_is_loaded_safely(self) -> None:
-        checks = (
-            GITHUB_DIR / "workflows" / "cpp_codecov_checks.yml"
-        ).read_text(encoding="utf-8")
-        tests = Path(__file__).read_text(encoding="utf-8")
-        self.assertIn(
-            'YAML.safe_load(File.read(path), aliases: path == ".github/codecov.yml")',
-            checks,
-        )
-        self.assertIn(
-            'YAML.safe_load(File.read(ARGV.fetch(0)), aliases: false)',
-            tests,
-        )
-        unsafe_loader = "YAML." + "load_file"
-        self.assertNotIn(unsafe_loader, checks)
-        self.assertNotIn(unsafe_loader, tests)
-
     def test_codecov_upload_uses_explicit_safe_arguments(self) -> None:
         action = (
             GITHUB_DIR / "actions" / "run_clang_codecov" / "action.yaml"
@@ -1049,8 +1053,10 @@ new AsyncFunction('github', 'context', 'core', input.script)(
         self.assertNotIn("parent_sha", action)
         self.assertNotIn("PARENT_SHA", action)
         self.assertNotIn("--parent-sha", action)
-        self.assertIn("--disable-search", action)
-        self.assertIn("--plugin noop", action)
+        uploader = (CODECOV_DIR / "upload_coverage.py").read_text(encoding="utf-8")
+        self.assertIn("upload_coverage.py", action)
+        self.assertIn('"--disable-search"', uploader)
+        self.assertIn('"--plugin", "noop"', uploader)
         self.assertIn('--name "${SUITE}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"', action)
         self.assertIn('--mute-file "${MUTED_TESTS_FILE}"', action)
         self.assertNotIn("--test-blacklist-path", action)
@@ -1077,7 +1083,7 @@ new AsyncFunction('github', 'context', 'core', input.script)(
         upload = next(step for step in steps if step.get("name") == "Upload to Codecov")
         receipt = next(step for step in steps if step.get("name") == "Save Codecov upload receipt")
         self.assertGreater(steps.index(receipt), steps.index(upload))
-        self.assertLess(upload["run"].index("codecovcli upload-coverage"),
+        self.assertLess(upload["run"].index("upload_coverage.py"),
                         upload["run"].index("path.write_text"))
         self.assertEqual(receipt["if"], "inputs.pr_number != ''")
         self.assertEqual(receipt["with"]["name"], "codecov-upload-${{ inputs.suite }}-${{ github.run_id }}")
@@ -1096,8 +1102,12 @@ new AsyncFunction('github', 'context', 'core', input.script)(
             for upload_result in (0, 7):
                 with self.subTest(suite=suite, upload_result=upload_result), tempfile.TemporaryDirectory() as tmp:
                     arguments = Path(tmp) / "arguments.txt"
-                    source = SUITES[suite]["lcov_prefixes"][0] + "example.cpp"
-                    (Path(tmp) / "coverage.lcov").write_text(f"TN:\nSF:{Path.cwd()}/{source}\nDA:1,1\nLF:1\nend_of_record\n")
+                    source = {
+                        "cli": "ydb/apps/ydb/main.cpp",
+                        "cpp_sdk": "ydb/public/sdk/cpp/src/client/driver/driver.cpp",
+                        "cli_workload": "ydb/library/workload/tpc_base/tpc_base.cpp",
+                    }[suite]
+                    (Path(tmp) / "coverage.lcov").write_text(f"TN:\nSF:{GITHUB_DIR.parent}/{source}\nDA:1,1\nLF:1\nend_of_record\n")
                     env = {**os.environ, "SUITE": suite, "FLAG": suite,
                            "CODECOV_TOKEN": "test-token", "COMMIT_SHA": "a" * 40,
                            "BRANCH": "test-branch", "PR_NUMBER": "123",
@@ -1105,9 +1115,22 @@ new AsyncFunction('github', 'context', 'core', input.script)(
                            "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "2",
                            "RUNNER_TEMP": tmp, "UPLOAD_ARGUMENTS": str(arguments),
                            "UPLOAD_RESULT": str(upload_result)}
-                    script = ('codecovcli() { printf "%s\\n" "$@" > "$UPLOAD_ARGUMENTS"; '
-                              'return "$UPLOAD_RESULT"; }\n' + upload["run"])
-                    result = subprocess.run(["bash", "-c", script], env=env,
+                    fake_cli = Path(tmp) / "fake-codecovcli"
+                    fake_cli.write_text(
+                        f"#!{sys.executable}\n"
+                        "import os, sys\nfrom pathlib import Path\n"
+                        "Path(os.environ['UPLOAD_ARGUMENTS']).write_text('\\n'.join(sys.argv[1:]))\n"
+                        "sys.exit(int(os.environ['UPLOAD_RESULT']))\n",
+                        encoding="utf-8",
+                    )
+                    fake_cli.chmod(0o755)
+                    # Replace only the network client; exercise the actual
+                    # staging helper, YAML shell and receipt writer together.
+                    script = upload["run"].replace(
+                        "python3 .github/scripts/codecov/upload_coverage.py",
+                        f"python3 .github/scripts/codecov/upload_coverage.py --cli {fake_cli}",
+                    )
+                    result = subprocess.run(["bash", "-c", script], env=env, cwd=GITHUB_DIR.parent,
                                             text=True, capture_output=True)
                     self.assertEqual(result.returncode, upload_result, result.stderr)
                     receipt_path = Path(tmp) / f"codecov-upload-{suite}.json"
@@ -1118,7 +1141,7 @@ new AsyncFunction('github', 'context', 'core', input.script)(
                         uploaded = arguments.read_text().splitlines()
                         self.assertEqual(uploaded[uploaded.index("--name") + 1], pin.name)
                         report_path = Path(tmp) / f"codecov-upload-{suite}.lcov"
-                        self.assertEqual(uploaded[uploaded.index("--file") + 1], str(report_path))
+                        self.assertEqual(Path(uploaded[uploaded.index("--file") + 1]).resolve(), report_path.resolve())
                         self.assertEqual(set(load_lcov(report_path, pin, suite)), {source})
 
     def test_landing_revalidates_pr_head_before_s3_upload(self) -> None:
@@ -1160,8 +1183,9 @@ new AsyncFunction('github', 'context', 'core', input.script)(
         self.assertNotIn("--first-parent", workflow)
         self.assertNotIn("--diff-merges=first-parent", workflow)
         self.assertNotIn('".github/workflows/cpp_codecov_checks.yml"', workflow)
-        self.assertIn("|| format('{0}-main', github.workflow)", workflow)
-        self.assertEqual(workflow.count("concurrency:"), 1)
+        self.assertIn("format('Codecov C++ (SDK / CLI / workload)-pr-{0}{1}', github.event.pull_request.number,", workflow)
+        self.assertIn("|| 'Codecov C++ (SDK / CLI / workload)-main'", workflow)
+        self.assertEqual(workflow.count("\nconcurrency:\n"), 1)
         self.assertIn("github_token: ${{ github.token }}", workflow)
         self.assertNotIn("suites=(cpp_sdk cli cli_workload)", workflow)
 

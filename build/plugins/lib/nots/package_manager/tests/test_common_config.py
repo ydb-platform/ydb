@@ -191,17 +191,14 @@ def test_scalar_types_come_from_shared_policy(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("relative", ["./replacement", "./unused/../replacement", "replacement"])
 def test_common_file_overrides_are_rebased_for_injected_dependencies(tmp_path, relative):
-    from build.plugins.lib.nots.package_manager.common_config import (
-        rebase_pnpm_settings,
-        workspace_settings_paths,
-    )
+    from build.plugins.lib.nots.package_manager.common_config import rebase_pnpm_settings
 
     pj, config = fixture(
         tmp_path, "catalogs: {project/common: {colors: 1.4.0}}\noverrides: {colors: 'file:" + relative + "'}"
     )
     _, _, settings = load_common_config(pj, str(tmp_path), include_settings=True)
-    peers = rebase_pnpm_settings(settings, str(config.parent), str(Path(pj.path).parent))
-    assert workspace_settings_paths(peers) == ["../replacement"]
+    rebased = rebase_pnpm_settings(settings, str(config.parent), str(Path(pj.path).parent))
+    assert rebased["overrides"] == {"colors": "file:../replacement"}
     generated = rebase_pnpm_settings(settings, "/build/project", "/build/project/pkg")
     assert generated["overrides"] == {"colors": "file:../replacement"}
     assert settings["overrides"] == {"colors": "file:" + relative}
@@ -225,26 +222,27 @@ def test_common_file_override_in_current_directory():
     }
 
 
-@pytest.mark.parametrize("local", [False, True])
-def test_override_only_peers_are_available_without_dependencies(tmp_path, local):
+@pytest.mark.parametrize("overrides", [False, True])
+def test_workspace_peers_require_dependencies_or_effective_overrides(tmp_path, overrides):
+    from build.plugins.lib.nots.package_manager.common_config import load_effective_pnpm_config
     from build.plugins.lib.nots.package_manager.package_manager import PackageManager
 
-    pj, _ = fixture(tmp_path, "overrides: {foo: 'file:./replacement'}")
-    pj.data.pop("dependencies")
-    if local:
-        pj.data["pnpm"] = {"overrides": {"foo": "file:../local"}}
-    pj.write()
-    for peer_name in ("replacement", "local"):
-        peer = tmp_path / "project" / peer_name
-        peer.mkdir()
-        (peer / "ya.make").write_text("TS_PACKAGE()\nEND()")
-    pm = PackageManager(
-        str(tmp_path / "build"),
-        str(tmp_path / "build/project/pkg"),
-        str(Path(pj.path).parent),
-        sources_root=str(tmp_path),
+    project = tmp_path / "app"
+    project.mkdir()
+    (project / "package.json").write_text("{}")
+    (project / "pnpm-lock.yaml").write_text(
+        "lockfileVersion: '9.0'\nimporters: {'.': {}}\npackages:\n"
+        "  peer@file:../peer:\n    resolution: {type: directory, directory: ../peer}\n"
     )
-    assert pm.get_local_peers_from_package_json() == ["project/local" if local else "project/replacement"]
+    if overrides:
+        (project / "nots.yaml").write_text("overrides: {peer: 'file:../peer'}\n")
+
+    pm = PackageManager(str(project), module_path="app", sources_root=str(tmp_path))
+    pj = pm.load_package_json_from_dir(pm.sources_path)
+    _, _, settings = load_effective_pnpm_config(pj, pm.sources_root)
+    expected = ["peer"] if overrides else []
+    assert pm.get_local_peers() == expected
+    assert pm.get_local_peers(pj, settings) == expected
 
 
 @pytest.mark.parametrize("common", [False, True])
@@ -273,80 +271,6 @@ def test_local_override_replaces_common_workspace_override(tmp_path):
     pj.data["dependencies"] = {"colors": "workspace:../replacement"}
     pj.data["pnpm"] = {"overrides": {"colors": "file:../replacement"}}
     load_common_config(pj, str(tmp_path))
-
-
-@pytest.mark.parametrize("section", ["dependencies", "devDependencies", "optionalDependencies"])
-def test_file_dependencies_add_tier0_peers(tmp_path, section):
-    from build.plugins.lib.nots.package_manager.package_manager import PackageManager
-
-    pj, _ = fixture(tmp_path, "catalogs: {}")
-    pj.data.pop("dependencies")
-    pj.data[section] = {
-        "replacement": "file:../replacement",
-        "archive": "file:../archive.tgz",
-        "plain": "file:../plain",
-    }
-    pj.write()
-    peer = tmp_path / "project/replacement"
-    peer.mkdir()
-    (peer / "ya.make").write_text("TS_PACKAGE()\nEND()")
-    plain = tmp_path / "project/plain"
-    plain.mkdir()
-    (plain / "package.json").write_text('{"name":"plain"}')
-    pm = PackageManager(
-        str(tmp_path / "build"),
-        str(tmp_path / "build/project/pkg"),
-        str(Path(pj.path).parent),
-        sources_root=str(tmp_path),
-    )
-    assert pm.get_local_peers_from_package_json() == ["project/replacement"]
-
-
-@pytest.mark.parametrize("section", ["dependencies", "devDependencies", "optionalDependencies", "overrides"])
-def test_absolute_file_dependency_is_not_a_build_peer(tmp_path, section):
-    from types import SimpleNamespace
-    from build.plugins.lib.nots.package_manager.package_manager import PackageManager
-
-    pj, _ = fixture(tmp_path)
-    peer = tmp_path / "project/peer"
-    peer.mkdir()
-    (peer / "ya.make").write_text("TS_PACKAGE()\nEND()")
-    (peer / "pnpm-workspace.yaml").write_text("packages: []\n")
-    dependencies = {"peer": "file:" + str(peer)}
-    if section == "overrides":
-        pj.data["pnpm"] = {"overrides": dependencies}
-    else:
-        pj.data[section] = dependencies
-    pm = SimpleNamespace(
-        sources_path=str(tmp_path / "project/pkg"),
-        sources_root=str(tmp_path),
-        build_path=str(tmp_path / "build/project/pkg"),
-        module_path="project/pkg",
-        load_package_json_from_dir=lambda _: pj,
-    )
-    assert PackageManager.get_local_peers_from_package_json(pm) == []
-
-
-@pytest.mark.parametrize("selector", ["foo@^1", "foo>bar@^1", "@scope/foo@^1>@scope/bar@^2"])
-def test_file_override_selector_is_not_a_peer_name(tmp_path, selector):
-    from types import SimpleNamespace
-    from build.plugins.lib.nots.package_manager.package_manager import PackageManager
-
-    pj, _ = fixture(tmp_path)
-    pj.data["pnpm"] = {"overrides": {selector: "file:../replacement"}}
-    peer = tmp_path / "project/replacement"
-    peer.mkdir()
-    (peer / "package.json").write_text(json.dumps({"name": "replacement"}))
-    (peer / "ya.make").write_text("TS_PACKAGE()\nEND()")
-    pm = SimpleNamespace(
-        sources_path=str(tmp_path / "project/pkg"),
-        sources_root=str(tmp_path),
-        build_path=str(tmp_path / "build/project/pkg"),
-        module_path="project/pkg",
-        load_package_json_from_dir=lambda _: pj,
-    )
-    assert PackageManager.get_local_peers_from_package_json(pm) == ["project/replacement"]
-    assert pj.data["pnpm"]["overrides"] == {selector: "file:../replacement"}
 
 
 def test_supported_architectures_and_deprecation_exceptions(tmp_path):
@@ -397,3 +321,135 @@ def test_tier0_policy_is_read_from_selected_sources_root(tmp_path, monkeypatch):
         policy.write_text("pnpm:\n  defaults:\n    registry: " + registry + "\n")
         monkeypatch.setattr(common_config, "_tier0_sources_root", str(root))
         assert common_config.load_tier0_settings()["pnpm"]["defaults"]["registry"] == registry
+
+
+@pytest.mark.parametrize("external_target", [False, True])
+def test_effective_config_rebases_common_and_local_before_merge(tmp_path, external_target):
+    from build.plugins.lib.nots.package_manager.common_config import load_effective_pnpm_config
+
+    pj, _ = fixture(
+        tmp_path,
+        "overrides: {common: 'file:./common-peer', winning: 'file:./old'}\npatchedDependencies: {common: patches/common.patch}",
+    )
+    pj.data["pnpm"] = {
+        "overrides": {"local": "workspace:../local-peer", "winning": "file:./new"},
+        "patchedDependencies": {"local": "patches/local.patch"},
+    }
+    target = tmp_path / "build" if external_target else Path(pj.path).parent
+    original = json.loads(json.dumps(pj.data))
+    filename, catalogs, settings = load_effective_pnpm_config(pj, str(tmp_path), str(target))
+    assert filename == "project/common.yaml"
+    assert catalogs == {}
+    if external_target:
+        assert settings["overrides"] == {
+            "common": "file:../project/common-peer",
+            "winning": "file:../project/pkg/new",
+            "local": "workspace:../project/local-peer",
+        }
+        assert settings["patchedDependencies"] == {
+            "common": "../project/patches/common.patch",
+            "local": "../project/pkg/patches/local.patch",
+        }
+    else:
+        assert settings["overrides"] == {
+            "common": "file:../common-peer",
+            "winning": "file:./new",
+            "local": "workspace:../local-peer",
+        }
+        assert settings["patchedDependencies"] == {"common": "../patches/common.patch", "local": "patches/local.patch"}
+    assert pj.data == original
+
+
+@pytest.mark.parametrize("legacy_section", ["pnpm", "nots"])
+def test_nots_yaml_rejects_mixed_configuration(tmp_path, legacy_section):
+    from build.plugins.lib.nots.package_manager.common_config import common_config_inputs
+
+    pj, _ = fixture(tmp_path)
+    pj.data = {legacy_section: {}}
+    (Path(pj.path).parent / "nots.yaml").write_text("overrides: {colors: '2'}")
+    with pytest.raises(ValueError, match="move package.json#pnpm and package.json#nots settings to nots.yaml"):
+        common_config_inputs(pj, str(tmp_path))
+
+
+def test_nots_yaml_tracks_local_shared_configs_and_effective_patches(tmp_path):
+    from build.plugins.lib.nots.package_manager.common_config import common_config_inputs, load_local_config
+
+    pj, config = fixture(tmp_path, "overrides: {shared: '1'}\npatchedDependencies: {colors: old.patch}\n")
+    pj.data.pop("nots")
+    local = Path(pj.path).parent / "nots.yaml"
+    local.write_text(
+        "nots: {commonConfigPath: ../common.yaml}\n"
+        "overrides: {colors: '2'}\n"
+        "patchedDependencies: {colors: patches/colors.patch}\n"
+    )
+    assert load_common_config(pj, str(tmp_path), include_settings=True)[2]["overrides"] == {"shared": "1"}
+    assert load_local_config(pj)["overrides"] == {"colors": "2"}
+    assert common_config_inputs(pj, str(tmp_path)) == [
+        "project/common.yaml",
+        "project/pkg/nots.yaml",
+        "project/pkg/patches/colors.patch",
+    ]
+
+
+@pytest.mark.parametrize("content", ["", "[]", "nots: []", "overrides: ["])
+def test_nots_yaml_does_not_fall_back_on_invalid_yaml(tmp_path, content):
+    from build.plugins.lib.nots.package_manager.common_config import load_local_config
+
+    pj, _ = fixture(tmp_path)
+    pj.data = {}
+    (Path(pj.path).parent / "nots.yaml").write_text(content)
+    with pytest.raises(Exception):
+        load_local_config(pj)
+
+
+@pytest.mark.parametrize("catalogs", ["catalogs: {}", "catalogs: null", "catalogs: {project/common: {colors: 1.4.0}}"])
+def test_local_nots_yaml_rejects_catalogs(tmp_path, catalogs):
+    pj, _ = fixture(tmp_path)
+    pj.data.pop("nots")
+    (Path(pj.path).parent / "nots.yaml").write_text("nots: {commonConfigPath: ../common.yaml}\n" + catalogs)
+    with pytest.raises(ValueError, match="catalogs are only allowed in a common config"):
+        load_common_config(pj, str(tmp_path))
+
+
+@pytest.mark.parametrize("metadata", ["nots: {}", "nots: {commonConfigPath: other.yaml}", "nots: null"])
+def test_common_config_rejects_nots_metadata(tmp_path, metadata):
+    pj, _ = fixture(tmp_path, metadata + "\ncatalogs: {}")
+    with pytest.raises(ValueError, match="nots is only allowed in the module nots.yaml"):
+        load_common_config(pj, str(tmp_path))
+
+
+@pytest.mark.parametrize("local_yaml", [False, True])
+def test_pnpmfile_array_rebase_and_graph_inputs(tmp_path, local_yaml):
+    from build.plugins.lib.nots.package_manager.common_config import common_config_inputs, load_effective_pnpm_config
+
+    pj, _ = fixture(
+        tmp_path,
+        "pnpmfile: [hooks/shared.cjs]\npatchedDependencies: {shared: patches/shared.patch}\n",
+    )
+    local = {
+        "pnpmfile": ["hooks/local.mjs", "../hooks/shared.cjs"],
+        "patchedDependencies": {"local": "patches/local.patch"},
+    }
+    if local_yaml:
+        pj.data = {}
+        (Path(pj.path).parent / "nots.yaml").write_text(
+            json.dumps({"nots": {"commonConfigPath": "../common.yaml"}, **local})
+        )
+    else:
+        pj.data["pnpm"] = local
+    effective = load_effective_pnpm_config(pj, str(tmp_path))
+    assert effective[2]["pnpmfile"] == ["../hooks/shared.cjs", "hooks/local.mjs"]
+    assert effective[2]["patchedDependencies"] == {
+        "shared": "../patches/shared.patch",
+        "local": "patches/local.patch",
+    }
+    expected = [
+        "project/common.yaml",
+        "project/hooks/shared.cjs",
+        "project/patches/shared.patch",
+        "project/pkg/hooks/local.mjs",
+        "project/pkg/patches/local.patch",
+    ]
+    if local_yaml:
+        expected.append("project/pkg/nots.yaml")
+    assert common_config_inputs(pj, str(tmp_path), effective) == sorted(expected)

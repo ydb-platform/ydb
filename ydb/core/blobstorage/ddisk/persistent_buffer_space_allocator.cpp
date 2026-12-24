@@ -1,6 +1,5 @@
 #include "persistent_buffer_space_allocator.h"
 
-#include <ydb/core/util/stlog.h>
 
 #include <algorithm>
 
@@ -104,6 +103,8 @@ namespace NKikimr::NDDisk {
             }
             resIdx++;
         }
+        // This diagnostic already walks all free ranges. Keep the full recount
+        // off the per-record allocation, release, and recovery paths.
         Y_DEBUG_ABORT_UNLESS(FreeSpace == VerifyFreeSpace());
         return res;
     }
@@ -159,7 +160,7 @@ namespace NKikimr::NDDisk {
         };
 
         ui32 needSpace = sectorsCount - result.size();
-        TSpaceRange searchSpace{0, needSpace};
+        TSpaceRange searchSpace{0, needSpace - 1};
         if (auto it = FreeSectorsPriorityQueue.lower_bound(searchSpace); it != FreeSectorsPriorityQueue.end() && it->Size() == needSpace) {
             process(it);
             Y_ABORT_UNLESS(result.size() == sectorsCount);
@@ -238,7 +239,6 @@ namespace NKikimr::NDDisk {
         }
         Y_ABORT_UNLESS(result.size() == sectorsCount);
         FreeSpace -= sectorsCount;
-        Y_DEBUG_ABORT_UNLESS(FreeSpace == VerifyFreeSpace());
         return result;
     }
 
@@ -283,7 +283,6 @@ namespace NKikimr::NDDisk {
                 startLoc = i;
             }
         }
-        Y_DEBUG_ABORT_UNLESS(FreeSpace == VerifyFreeSpace());
     }
 
     void TPersistentBufferSpaceAllocator::AddNewChunk(ui32 chunkIdx) {
@@ -310,7 +309,6 @@ namespace NKikimr::NDDisk {
                 startLoc = i;
             }
         }
-        Y_DEBUG_ABORT_UNLESS(FreeSpace == VerifyFreeSpace());
     }
 
     ui32 TPersistentBufferSpaceAllocator::TChunkSpaceOccupation::VerifyFreeSpace() {

@@ -32,8 +32,8 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
 
         TActorId sender = runtime->AllocateEdgeActor();
         {
-            runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-                new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {
+            runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+                NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{
                     TEvQuota::TResourceLeaf(TEvQuota::TResourceLeaf::QuoterSystem, TEvQuota::TResourceLeaf::ResourceForbid, 1)
                     }, TDuration::Max())));
 
@@ -41,8 +41,8 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
             UNIT_ASSERT(reply->Result == TEvQuota::TEvClearance::EResult::Deadline);
         }
         {
-            runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-                new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {
+            runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+                NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{
                     TEvQuota::TResourceLeaf(TEvQuota::TResourceLeaf::QuoterSystem, TEvQuota::TResourceLeaf::ResourceNocheck, 1)
                     }, TDuration::Max())));
 
@@ -51,8 +51,8 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
         }
 
         {
-            runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-                new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {
+            runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+                NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{
                     TEvQuota::TResourceLeaf(TEvQuota::TResourceLeaf::QuoterSystem, TEvQuota::TResourceLeaf::MakeTaggedRateRes(1, 1000), 1)
                     }, TDuration::Max())));
 
@@ -64,8 +64,8 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
             // test static quter queues processing
             size_t cnt = 100;
             for (size_t i = 0; i < cnt; ++i) {
-                runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-                    new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {
+                runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+                    NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{
                         TEvQuota::TResourceLeaf(TEvQuota::TResourceLeaf::QuoterSystem, TEvQuota::TResourceLeaf::MakeTaggedRateRes(2, 50), 1)
                         }, TDuration::Max()), 0, 300 + i));
             }
@@ -81,32 +81,32 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
         {
             auto resId = TEvQuota::TResourceLeaf::MakeTaggedRateRes(1, 1);
 
-            runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-                new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {
+            runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+                NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{
                     TEvQuota::TResourceLeaf(TEvQuota::TResourceLeaf::QuoterSystem, resId, 1)
                     }, TDuration::Max())));
 
             THolder<TEvQuota::TEvClearance> reply = runtime->GrabEdgeEvent<TEvQuota::TEvClearance>();
             UNIT_ASSERT(reply->Result == TEvQuota::TEvClearance::EResult::Success);
 
-            runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-                new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {
+            runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+                NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{
                     TEvQuota::TResourceLeaf(TEvQuota::TResourceLeaf::QuoterSystem, resId, 1000, true)
                     }, TDuration::Seconds(1))));
 
             reply = runtime->GrabEdgeEvent<TEvQuota::TEvClearance>();
             UNIT_ASSERT(reply->Result == TEvQuota::TEvClearance::EResult::Success);
 
-            runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-                new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {
+            runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+                NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{
                     TEvQuota::TResourceLeaf(TEvQuota::TResourceLeaf::QuoterSystem, resId, 1000)
                     }, TDuration::Seconds(1))));
 
             reply = runtime->GrabEdgeEvent<TEvQuota::TEvClearance>();
             UNIT_ASSERT(reply->Result == TEvQuota::TEvClearance::EResult::Deadline);
 
-            runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-                new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {
+            runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+                NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{
                     TEvQuota::TResourceLeaf(TEvQuota::TResourceLeaf::QuoterSystem, resId, 1000, true)
                     }, TDuration::Seconds(1))));
 
@@ -166,8 +166,8 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
         entry.Path = SplitPath(TStringBuilder() << "/" << Tests::TestDomainName << "/KesusQuoter");
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
 
-        runtime->Send(new IEventHandle(MakeSchemeCacheID(), sender,
-            new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release())));
+        runtime->Send(IEventHandle::Create(MakeSchemeCacheID(), sender,
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request))));
 
         TAutoPtr<IEventHandle> handle;
         runtime->GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(handle);
@@ -273,8 +273,8 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
             size_t sent = 0;
             for (size_t s = 0; s < numSteps; ++s) {
                 for (size_t i = 0; i < requestsPerStep; ++i) {
-                    runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-                        new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, { resLeaf }, waitDuration), 0, 0));
+                    runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+                        NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{ resLeaf }, waitDuration), 0, 0));
                     ++sent;
                 }
                 // Advance simulated time and process quoter ticks, Kesus allocations, etc.
@@ -336,8 +336,8 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
 
         TActorId sender = runtime->AllocateEdgeActor();
         {
-            runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-                new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {
+            runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+                NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{
                     TEvQuota::TResourceLeaf(TEvQuota::TResourceLeaf::QuoterSystem, TEvQuota::TResourceLeaf::ResourceForbid, 1),
                     TEvQuota::TResourceLeaf(TEvQuota::TResourceLeaf::QuoterSystem, TEvQuota::TResourceLeaf::ResourceNocheck, 1),
                     }, TDuration::Max())));
@@ -346,8 +346,8 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
             UNIT_ASSERT(reply->Result == TEvQuota::TEvClearance::EResult::Deadline);
         }
         {
-            runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-                new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {
+            runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+                NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{
                     TEvQuota::TResourceLeaf(TEvQuota::TResourceLeaf::QuoterSystem, TEvQuota::TResourceLeaf::ResourceNocheck, 1),
                     TEvQuota::TResourceLeaf(TEvQuota::TResourceLeaf::QuoterSystem, TEvQuota::TResourceLeaf::ResourceNocheck, 1),
                     }, TDuration::Max())));
@@ -357,8 +357,8 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
         }
 
         {
-            runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-                new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {
+            runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+                NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{
                     TEvQuota::TResourceLeaf(TEvQuota::TResourceLeaf::QuoterSystem, TEvQuota::TResourceLeaf::MakeTaggedRateRes(1, 1000), 1),
                     TEvQuota::TResourceLeaf(TEvQuota::TResourceLeaf::QuoterSystem, TEvQuota::TResourceLeaf::ResourceNocheck, 1),
                     }, TDuration::Max())));
@@ -379,18 +379,18 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
 
         TActorId sender = runtime->AllocateEdgeActor();
         {
-            runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-                new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {
+            runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+                NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{
                     TEvQuota::TResourceLeaf(TEvQuota::TResourceLeaf::QuoterSystem, TEvQuota::TResourceLeaf::MakeTaggedRateRes(1, 10), 20)
                     }, TDuration::Seconds(3))));
 
-            runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-                new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {
+            runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+                NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{
                     TEvQuota::TResourceLeaf(TEvQuota::TResourceLeaf::QuoterSystem, TEvQuota::TResourceLeaf::MakeTaggedRateRes(1, 10), 20)
                     }, TDuration::Seconds(3))));
 
-            runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-                new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {
+            runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+                NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{
                     TEvQuota::TResourceLeaf(TEvQuota::TResourceLeaf::QuoterSystem, TEvQuota::TResourceLeaf::MakeTaggedRateRes(1, 10), 20)
                     }, TDuration::Seconds(3))));
 
@@ -451,10 +451,10 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
 
         auto requestQuota = [&] {
             const ui64 cookie = requestCookie++;
-            runtime->Send(new IEventHandle(
+            runtime->Send(IEventHandle::Create(
                 MakeQuoterServiceID(),
                 sender,
-                new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {resLeaf}, TDuration::Max()),
+                NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{resLeaf}, TDuration::Max()),
                 0,
                 cookie));
             runtime->AdvanceCurrentTime(TDuration::Seconds(10));
@@ -527,10 +527,10 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
 
         auto requestQuota = [&] {
             const ui64 cookie = requestCookie++;
-            runtime->Send(new IEventHandle(
+            runtime->Send(IEventHandle::Create(
                 MakeQuoterServiceID(),
                 sender,
-                new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {resLeaf}, TDuration::Max()),
+                NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{resLeaf}, TDuration::Max()),
                 0,
                 cookie));
             runtime->AdvanceCurrentTime(TDuration::Seconds(10));
@@ -617,8 +617,8 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
             });
 
         // Request with a 1ms deadline that has to start a new session.
-        runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-            new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {resLeaf},
+        runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+            NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{resLeaf},
                 TDuration::MilliSeconds(1)), 0, 1));
 
         // Let the session be established and the initial quota update be produced
@@ -684,8 +684,8 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
                 }
             });
 
-        runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-            new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {resLeaf},
+        runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+            NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{resLeaf},
                 TDuration::Max()), 0, 1));
 
         // The quoter resolve is now hung.
@@ -708,8 +708,8 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
 
         // The dropped quoter was fully cleaned up, so a new request must
         // re-resolve it from scratch and succeed.
-        runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-            new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {resLeaf},
+        runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+            NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{resLeaf},
                 TDuration::Max()), 0, 2));
         {
             auto event = runtime->GrabEdgeEventIf<TEvQuota::TEvClearance>(
@@ -752,9 +752,9 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
         // Establish "Res" first so the quoter stays alive after the hung "Res2"
         // resolve is cancelled (this is what lets us exercise the late-session
         // path with the quoter still present).
-        runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-            new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And,
-                {TEvQuota::TResourceLeaf(database, quoter, "Res", 1)}, TDuration::Max()), 0, 1));
+        runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+            NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And,
+                TVector<TEvQuota::TResourceLeaf>{TEvQuota::TResourceLeaf(database, quoter, "Res", 1)}, TDuration::Max()), 0, 1));
         {
             auto event = runtime->GrabEdgeEventIf<TEvQuota::TEvClearance>(
                 {sender}, [](const TEvQuota::TEvClearance::TPtr& ev) { return ev->Cookie == 1; });
@@ -770,9 +770,9 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
                 }
             });
 
-        runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-            new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And,
-                {TEvQuota::TResourceLeaf(database, quoter, "Res2", 1)}, TDuration::Max()), 0, 2));
+        runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+            NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And,
+                TVector<TEvQuota::TResourceLeaf>{TEvQuota::TResourceLeaf(database, quoter, "Res2", 1)}, TDuration::Max()), 0, 2));
 
         // The "Res2" resource resolve is now hung.
         runtime->WaitFor("intercepted resource resolve", [&] { return (bool)heldSession; });
@@ -796,9 +796,9 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
         dispatch();
 
         // Sanity: the quoter still serves requests for the established resource.
-        runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-            new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And,
-                {TEvQuota::TResourceLeaf(database, quoter, "Res", 1)}, TDuration::Max()), 0, 3));
+        runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+            NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And,
+                TVector<TEvQuota::TResourceLeaf>{TEvQuota::TResourceLeaf(database, quoter, "Res", 1)}, TDuration::Max()), 0, 3));
         {
             auto event = runtime->GrabEdgeEventIf<TEvQuota::TEvClearance>(
                 {sender}, [](const TEvQuota::TEvClearance::TPtr& ev) { return ev->Cookie == 3; });
@@ -807,12 +807,88 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
 
         // A new request for "Res2" must succeed via the resource registered from
         // the late session.
-        runtime->Send(new IEventHandle(MakeQuoterServiceID(), sender,
-            new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And,
-                {TEvQuota::TResourceLeaf(database, quoter, "Res2", 1)}, TDuration::Max()), 0, 4));
+        runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+            NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And,
+                TVector<TEvQuota::TResourceLeaf>{TEvQuota::TResourceLeaf(database, quoter, "Res2", 1)}, TDuration::Max()), 0, 4));
         {
             auto event = runtime->GrabEdgeEventIf<TEvQuota::TEvClearance>(
                 {sender}, [](const TEvQuota::TEvClearance::TPtr& ev) { return ev->Cookie == 4; });
+            UNIT_ASSERT_VALUES_EQUAL(event->Get()->Result, TEvQuota::TEvClearance::EResult::Success);
+        }
+    }
+
+    // SchemeShard publishes the Kesus path before the Kesus tablet is configured,
+    // so the quoter path may resolve without a tablet id. Such a request must be
+    // declined instead of crashing the quoter proxy.
+    Y_UNIT_TEST(KesusBeingCreated) {
+        TPortManager portManager;
+        TServerSettings serverSettings(portManager.GetPort());
+        serverSettings.SetUseRealThreads(false);
+        TServer server = TServer(serverSettings, true);
+        TTestActorRuntime* runtime = server.GetRuntime();
+
+        const TActorId serviceId = MakeQuoterServiceID();
+        const TActorId serviceActorId = runtime->Register(CreateQuoterService());
+        runtime->RegisterService(serviceId, serviceActorId);
+
+        InitRootSchemeAsync(runtime);
+
+        // Holding the config keeps the CreateKesus operation in ConfigureParts.
+        TVector<THolder<IEventHandle>> heldSetConfig;
+        auto observer = runtime->AddObserver<NKesus::TEvKesus::TEvSetConfig>(
+            [&](NKesus::TEvKesus::TEvSetConfig::TPtr& ev) {
+                heldSetConfig.emplace_back(ev.Release());
+            });
+
+        CreateKesusAsync(runtime);
+        runtime->WaitFor("held kesus config", [&] { return !heldSetConfig.empty(); });
+
+        const TActorId sender = runtime->AllocateEdgeActor();
+        const TEvQuota::TResourceLeaf resLeaf(
+            TStringBuilder() << "/" << Tests::TestDomainName,
+            TStringBuilder() << "/" << Tests::TestDomainName << "/KesusQuoter",
+            "Res",
+            1);
+
+        bool resolvedWithoutTablet = false;
+        auto navigateObserver = runtime->AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(
+            [&](TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+                if (ev->Recipient != serviceActorId) {
+                    return;
+                }
+                const auto& entry = ev->Get()->Request->ResultSet.at(0);
+                resolvedWithoutTablet = entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindKesus
+                    && entry.KesusInfo
+                    && !entry.KesusInfo->Description.GetKesusTabletId();
+            });
+
+        runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+            NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{resLeaf},
+                TDuration::Max()), 0, 1));
+        {
+            auto event = runtime->GrabEdgeEventIf<TEvQuota::TEvClearance>(
+                {sender}, [](const TEvQuota::TEvClearance::TPtr& ev) { return ev->Cookie == 1; });
+            UNIT_ASSERT_VALUES_EQUAL(event->Get()->Result, TEvQuota::TEvClearance::EResult::UnknownResource);
+        }
+        UNIT_ASSERT(resolvedWithoutTablet);
+        navigateObserver.Remove();
+
+        observer.Remove();
+        for (auto& ev : heldSetConfig) {
+            runtime->Send(ev.Release());
+        }
+        heldSetConfig.clear();
+        runtime->SimulateSleep(TDuration::MilliSeconds(500));
+
+        CreateKesusResourceAsync(runtime, 1000.0);
+
+        // The broken quoter was dropped, so a new request resolves it again.
+        runtime->Send(IEventHandle::Create(MakeQuoterServiceID(), sender,
+            NActors::NewEvent<TEvQuota::TEvRequest>(TEvQuota::EResourceOperator::And, TVector<TEvQuota::TResourceLeaf>{resLeaf},
+                TDuration::Max()), 0, 2));
+        {
+            auto event = runtime->GrabEdgeEventIf<TEvQuota::TEvClearance>(
+                {sender}, [](const TEvQuota::TEvClearance::TPtr& ev) { return ev->Cookie == 2; });
             UNIT_ASSERT_VALUES_EQUAL(event->Get()->Result, TEvQuota::TEvClearance::EResult::Success);
         }
     }

@@ -14,6 +14,7 @@ SRCDIR(ydb/apps/ydb/ut)
 
 SRCS(
     bridge.cpp
+    discovery.cpp
     mock_env.cpp
     oidc.cpp
     oidc_interactive.cpp
@@ -25,6 +26,7 @@ PEERDIR(
     contrib/libs/fmt
     contrib/libs/grpc
     contrib/libs/jwt-cpp
+    library/cpp/json
     library/cpp/json/writer
     library/cpp/string_utils/base64
     ydb/core/security/certificate_check/test_utils

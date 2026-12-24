@@ -2,6 +2,7 @@
 #include "cdc_schema_change.h"
 #include "datashard_locks_db.h"
 #include "datashard_pipeline.h"
+#include "datashard_repl_offsets.h"
 #include "execution_unit_ctors.h"
 
 #include <utility>
@@ -12,6 +13,8 @@ namespace NKikimr {
 namespace NDataShard {
 
 namespace {
+
+constexpr size_t MaxRemovedOpenTxs = 1000;
 
 using TFamilyKey = std::pair<TString, ui32>;
 
@@ -28,6 +31,7 @@ TFamilyKey FamilyKey(const TUserTable& table, ui32 id) {
 
 struct TFamilySettings {
     NTable::NPage::ECodec Codec = NTable::NPage::ECodec::Plain;
+    ui32 CodecLevel = 1;
     NTable::NPage::ECacheMode CacheMode = NTable::NPage::ECacheMode::Regular;
     TString DataPoolKind;
 
@@ -43,6 +47,7 @@ TMap<TFamilyKey, TFamilySettings> FamilySettings(const TUserTable& table) {
         const auto& data = family.StorageConfig.GetData();
         const TFamilySettings settings{
             .Codec = family.Codec,
+            .CodecLevel = family.Codec == NTable::NPage::ECodec::ZSTD ? family.GetCodecLevel() : 1,
             .CacheMode = family.CacheMode,
             .DataPoolKind = data.GetAllowOtherKinds() ? TString{} : data.GetPreferredPoolKind(),
         };
@@ -64,11 +69,22 @@ bool FamilySchemaChanged(const TUserTable& oldTable, const TUserTable& newTable)
 
     for (const auto& [id, column] : newTable.Columns) {
         auto it = oldTable.Columns.find(id);
-        if (it == oldTable.Columns.end()) {
+        if (column.IsBuildInProgress || it == oldTable.Columns.end() || it->second.IsBuildInProgress) {
             continue;
         }
 
         if (FamilyKey(oldTable, it->second.Family) != FamilyKey(newTable, column.Family)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool HasNewVisibleColumns(const TUserTable& oldTable, const TUserTable& newTable) {
+    for (const auto& [tag, column] : newTable.Columns) {
+        const auto it = oldTable.Columns.find(tag);
+        if (!column.IsBuildInProgress && (it == oldTable.Columns.end() || it->second.IsBuildInProgress)) {
             return true;
         }
     }
@@ -188,11 +204,18 @@ public:
                   const TActorContext &ctx) override;
 
 private:
+    struct TCleanupContext {
+        ui64 TxId = 0;
+        TReplicationSourceOffsetsDb::TCleanupCursor Cursor;
+        bool RemoveOpenTxs = false;
+    };
+
+    TCleanupContext Cleanup;
 };
 
 TAlterTableUnit::TAlterTableUnit(TDataShard &dataShard,
                                  TPipeline &pipeline)
-    : TExecutionUnit(EExecutionUnitKind::AlterTable, false, dataShard, pipeline)
+    : TExecutionUnit(EExecutionUnitKind::AlterTable, true, dataShard, pipeline)
 {
 }
 
@@ -233,26 +256,104 @@ EExecutionStatus TAlterTableUnit::Execute(TOperation::TPtr op,
     }
 
     auto oldInfo = DataShard.FindUserTable(tableId);
+    using TReplicationConfig = NKikimrSchemeOp::TTableReplicationConfig;
+    if (alterTableTx.HasReplicationConfig()
+        && (alterTableTx.GetReplicationConfig().GetMode() == TReplicationConfig::REPLICATION_MODE_NONE
+            || !oldInfo->IsReplicated())
+        && !oldInfo->IsIncrementalRestore()) {
+        if (oldInfo->IsReplicated()) {
+            // Persist NONE before deleting offsets, so delayed replication writes
+            // cannot recreate them. CDC activation must commit at this same boundary.
+            TUserTable::TPtr stopped = new TUserTable(*oldInfo);
+            stopped->ReplicationConfig.Mode = TReplicationConfig::REPLICATION_MODE_NONE;
+            if (alterTableTx.ActivateCdcStreamsSize()) {
+                stopped->SetTableSchemaVersion(version);
+                // SchemeShard checks that each stream is Disabled before proposing the ALTER.
+                // The table ALTER excludes concurrent stream changes until all shards finish.
+                for (const auto& id : alterTableTx.GetActivateCdcStreams()) {
+                    const auto streamId = TPathId::FromProto(id);
+                    const auto* stream = stopped->CdcStreams.FindPtr(streamId);
+                    Y_ENSURE(stream);
+                    Y_ENSURE(stream->State == NKikimrSchemeOp::ECdcStreamStateDisabled);
+                    stopped->SwitchCdcStreamState(streamId, NKikimrSchemeOp::ECdcStreamStateReady);
+                }
+            }
+            NKikimrSchemeOp::TTableDescription schema;
+            stopped->GetSchema(schema);
+            stopped->ReplicationConfig.Serialize(*schema.MutableReplicationConfig());
+            stopped->SetSchema(schema);
+            NIceDb::TNiceDb db(txc.DB);
+            DataShard.PersistUserTable(db, tableId.LocalPathId, *stopped);
+            TDataShardLocksDb locksDb(DataShard, txc);
+            DataShard.ReplaceUserTable(tableId, stopped, locksDb);
+            DataShard.ReplicatedTables.erase(tableId);
+            if (alterTableTx.ActivateCdcStreamsSize()) {
+                DataShard.AddSchemaSnapshot(tableId, version, op->GetStep(), op->GetTxId(), txc, ctx);
+            }
+            Cleanup = {.TxId = op->GetTxId(), .RemoveOpenTxs = true};
+            return EExecutionStatus::Reschedule;
+        }
+
+        if (Cleanup.TxId == op->GetTxId() && Cleanup.RemoveOpenTxs) {
+            TVector<ui64> txIds;
+            for (ui64 txId : txc.DB.GetOpenTxs(oldInfo->LocalTid)) {
+                if (txIds.size() == MaxRemovedOpenTxs) {
+                    break;
+                }
+                if (!DataShard.SysLocksTable().GetLocks().contains(txId)
+                    && !DataShard.GetMultiTxIdManager().FindMultiTxId(txId)
+                    && !DataShard.GetVolatileTxManager().FindByCommitTxId(txId))
+                {
+                    txIds.push_back(txId);
+                }
+            }
+
+            for (ui64 txId : txIds) {
+                txc.DB.RemoveTx(oldInfo->LocalTid, txId);
+                DataShard.AbortHnswIndexChanges(oldInfo->LocalTid, txId, txc.DB);
+                DataShard.GetConflictsCache().GetTableCache(oldInfo->LocalTid).RemoveUncommittedWrites(txId, txc.DB);
+                DataShard.ScheduleRemoveLockChanges(txId);
+            }
+            if (!txIds.empty()) {
+                YDB_LOG_NOTICE_CTX(ctx, "TAlterTableUnit::Execute: removed uncommitted replication writes",
+                    {"tabletId", DataShard.TabletID()},
+                    {"tableId", tableId},
+                    {"removedCount", txIds.size()});
+                return EExecutionStatus::Reschedule;
+            }
+            Cleanup.RemoveOpenTxs = false;
+        }
+
+        // Clean offsets left by older versions before enabling replication.
+        if (Cleanup.TxId != op->GetTxId()) {
+            Cleanup = {.TxId = op->GetTxId()};
+        }
+
+        DataShard.ReplicatedTables.erase(tableId);
+        TReplicationSourceOffsetsDb rdb(txc);
+        switch (rdb.RemoveTableBatch(tableId, Cleanup.Cursor)) {
+        case TReplicationSourceOffsetsDb::ECleanupStatus::NotReady:
+            return EExecutionStatus::Restart;
+        case TReplicationSourceOffsetsDb::ECleanupStatus::More:
+            return EExecutionStatus::Reschedule;
+        case TReplicationSourceOffsetsDb::ECleanupStatus::Done:
+            Cleanup = {};
+            break;
+        }
+    }
     auto newInfo = DataShard.AlterUserTable(ctx, txc, alterTableTx);
     TDataShardLocksDb locksDb(DataShard, txc);
     DataShard.ReplaceUserTable(tableId, newInfo, locksDb);
 
-    if (newInfo->NeedSchemaSnapshots()) {
+    if (newInfo->NeedSchemaSnapshots()
+        && !DataShard.GetSchemaSnapshotManager().FindSnapshot(TSchemaSnapshotKey(tableId, version)))
+    {
         DataShard.AddSchemaSnapshot(tableId, version, op->GetStep(), op->GetTxId(), txc, ctx);
     }
 
-    bool schemaChanged = FamilySchemaChanged(*oldInfo, *newInfo);
-    if (alterTableTx.DropColumnsSize()) {
-        schemaChanged = true;
-    } else {
-        for (const auto& [tag, column] : newInfo->Columns) {
-            if (!oldInfo->Columns.contains(tag)) {
-                schemaChanged = true;
-                break;
-            }
-        }
-    }
-
+    const bool schemaChanged = FamilySchemaChanged(*oldInfo, *newInfo)
+        || HasNewVisibleColumns(*oldInfo, *newInfo)
+        || HasNewVisibleColumns(*newInfo, *oldInfo);
     if (schemaChanged) {
         PersistCdcSchemaChange(DataShard, txc, op, tableId, *newInfo);
     }

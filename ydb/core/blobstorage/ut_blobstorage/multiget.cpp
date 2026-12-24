@@ -10,7 +10,7 @@ Y_UNIT_TEST_SUITE(MultiGet) {
 
         const TActorId& edge = runtime->AllocateEdgeActor(1);
         runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvStatus(TInstant::Max()));
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max()));
         });
         {
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvStatusResult>(edge, false);
@@ -25,7 +25,7 @@ Y_UNIT_TEST_SUITE(MultiGet) {
             const TString buffer = "A SMALL BLOB 16b";
             const TLogoBlobID id(1, 1, i, 0, buffer.size(), 0);
             runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(id, buffer, TInstant::Max()));
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, buffer, TInstant::Max()));
             });
             ++numInFlight;
         }
@@ -40,7 +40,7 @@ Y_UNIT_TEST_SUITE(MultiGet) {
         Cerr << "rssOnBegin# " << rssOnBegin << Endl;
 
         runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvRange(1, TLogoBlobID(1, 0, 0, 0, 0, 0),
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvRange>(1, TLogoBlobID(1, 0, 0, 0, 0, 0),
                 TLogoBlobID(1, Max<ui32>(), Max<ui32>(), TLogoBlobID::MaxChannel, TLogoBlobID::MaxBlobSize,
                 TLogoBlobID::MaxCookie), false, TInstant::Max()));
         });

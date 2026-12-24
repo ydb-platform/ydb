@@ -44,6 +44,7 @@ namespace NSchemeShardUT_Private {
         OPTION(bool, EnableFulltextIndexPrefix, true);
         OPTION(bool, EnableFulltextIndexRowId, true);
         OPTION(std::optional<bool>, EnableCompactFulltextIndex, std::nullopt);
+        OPTION(std::optional<bool>, EnableFulltextIndexTtl, std::nullopt);
         OPTION(bool, EnableSuperLemmer, false);
         OPTION(std::optional<bool>, EnablePersistentQueryStats, std::nullopt);
         OPTION(std::optional<bool>, EnablePersistentPartitionStats, std::nullopt);
@@ -57,7 +58,9 @@ namespace NSchemeShardUT_Private {
         OPTION(std::optional<bool>, DisableStatsBatching, std::nullopt);
         OPTION(THashSet<TString>, SystemBackupSIDs, {});
         OPTION(std::optional<bool>, EnableMoveIndex, std::nullopt);
+        OPTION(std::optional<bool>, EnableRebuildIndex, std::nullopt);
         OPTION(std::optional<bool>, EnableChangefeedInitialScan, std::nullopt);
+        OPTION(std::optional<bool>, EnableCdcKeyRangePartitioning, std::nullopt);
         OPTION(std::optional<bool>, EnableNotNullDataColumns, std::nullopt);
         OPTION(std::optional<bool>, EnableAlterDatabaseCreateHiveFirst, std::nullopt);
         OPTION(std::optional<bool>, EnableTopicDiskSubDomainQuota, std::nullopt);
@@ -65,8 +68,10 @@ namespace NSchemeShardUT_Private {
         OPTION(std::optional<bool>, EnableChangefeedDynamoDBStreamsFormat, std::nullopt);
         OPTION(std::optional<bool>, EnableChangefeedDebeziumJsonFormat, std::nullopt);
         OPTION(std::optional<bool>, EnableTablePgTypes, std::nullopt);
+        OPTION(std::optional<bool>, DisablePgCompatibility, std::nullopt);
         OPTION(std::optional<bool>, EnableServerlessExclusiveDynamicNodes, std::nullopt);
         OPTION(std::optional<bool>, EnableAddColumsWithDefaults, std::nullopt);
+        OPTION(std::optional<bool>, EnableCsDefaultValues, std::nullopt);
         OPTION(std::optional<bool>, EnableReplaceIfExistsForExternalEntities, std::nullopt);
         OPTION(std::optional<TString>, GraphBackendType, std::nullopt);
         OPTION(std::optional<bool>, EnableChangefeedsOnIndexTables, std::nullopt);
@@ -94,6 +99,10 @@ namespace NSchemeShardUT_Private {
         OPTION(std::optional<ui32>, CondEraseResponseBatchMaxTimeMs, std::nullopt);
         OPTION(std::optional<ui32>, MaxBuildIndexShardsInFlight, std::nullopt);
         OPTION(std::optional<ui32>, MaxStoredIndexBuilds, std::nullopt);
+        OPTION(std::optional<ui32>, BuildIndexMaxBatchRows, std::nullopt);
+        OPTION(std::optional<ui64>, BuildIndexMaxBatchBytes, std::nullopt);
+        OPTION(std::optional<ui32>, BuildColumnsMaxBatchRows, std::nullopt);
+        OPTION(std::optional<ui64>, BuildColumnsMaxBatchBytes, std::nullopt);
         OPTION(bool, EnableDataShardSplitHistogramSorting, false);
         OPTION(bool, EnableDataShardSplitKeySelection, false);
         OPTION(bool, EnableDataShardSplitHistogramOmission, false);
@@ -223,6 +232,7 @@ namespace NSchemeShardUT_Private {
         const bool KillOnCommit;
         ui32 TotalBuckets = 0;
         ui32 Bucket = 0;
+        bool CreateDefaultDirectory = true;
 
         explicit TTestWithReboots(bool killOnCommit = false, TTestEnv::TSchemeShardFactory ssFactory = &CreateFlatTxSchemeShard);
         virtual ~TTestWithReboots() = default;

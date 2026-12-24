@@ -2,12 +2,14 @@
 
 #include <ydb/core/base/location.h>
 #include <ydb/core/base/domain.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/base/statestorage.h>
-#include <ydb/core/cms/console/configs_dispatcher.h>
-#include <ydb/core/cms/console/console.h>
+#include <ydb/core/cms/console/events/configs_dispatcher.h>
+#include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/kqp/common/kqp.h>
 #include <ydb/core/mind/tenant_pool.h>
 #include <ydb/core/kqp/common/kqp_event_ids.h>
+#include <ydb/core/kqp/common/simple/services.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/interconnect/interconnect.h>
@@ -142,10 +144,6 @@ private:
             retrySetting.MaxDelayMs = TDuration::MilliSeconds(settings.GetMaxDelayMs());
         }
         return ret;
-    }
-
-    static TString MakeKqpInfoExchangerBoardPath(TStringBuf database) {
-        return TStringBuilder() << "kqpexch+" << database;
     }
 
     void CreateSubscriber() {
@@ -431,7 +429,7 @@ private:
         }
 
         BoardState.Tenant = tenant;
-        BoardState.Path = MakeKqpInfoExchangerBoardPath(tenant);
+        BoardState.Path = MakeKqpResourceExchangeBoardPath(tenant);
 
         if (auto *domain = AppData()->DomainsInfo->GetDomain(); domain->Name != ExtractDomain(tenant)) {
             YDB_LOG_ERROR("Cannot find default state storage group for database",

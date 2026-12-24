@@ -528,6 +528,11 @@ namespace NKikimr {
                 return Pages.back()->GetLastLsn();
             }
 
+            ui64 GetLastPageFirstLsn() const {
+                Y_DEBUG_ABORT_UNLESS(!Empty());
+                return Pages.back()->GetFirstLsn();
+            }
+
             TPageIterator PageItBegin() {
                 return Pages.begin();
             }

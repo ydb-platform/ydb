@@ -36,6 +36,7 @@ public:
         bool allowEmptyDatabase);
     void Config(TConfig& config) override;
     void Parse(TConfig& config) override;
+    bool Prompt(TConfig& config) override;
     int Run(TConfig& config) override;
 
 private:
@@ -63,8 +64,6 @@ private:
     bool StripMetadata = false;
     TString OutDir;
     bool AllowEmptyDatabase = false;
-    bool DedicatedStorageSection = false;
-    bool DedicatedClusterSection = false;
     bool FetchInternalState = false;
     bool FetchExplicitSections = false;
 };

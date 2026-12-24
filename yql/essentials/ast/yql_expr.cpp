@@ -3,7 +3,6 @@
 #include "yql_gc_nodes.h"
 
 #include <yql/essentials/utils/utf8.h>
-#include <yql/essentials/utils/fetch/fetch.h>
 #include <yql/essentials/utils/log/log.h>
 #include <yql/essentials/utils/std_allocator.h>
 #include <yql/essentials/core/issue/yql_issue.h>
@@ -3551,6 +3550,8 @@ void TExprContext::UnFreeze() {
 void TExprContext::Reset() {
     YQL_ENSURE(!Frozen);
 
+    LazyBindings.clear();
+    LazyBindingClones.clear();
     IssueManager.Reset();
     Step.Reset();
     RepeatTransformCounter = 0;

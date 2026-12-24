@@ -1,0 +1,5 @@
+SELECT
+    'P123DT12H34M56.123456S' AS operand
+FROM
+    Input
+;

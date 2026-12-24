@@ -26,7 +26,7 @@ static inline unsigned char* ConstCast(typename TBlobType::const_iterator blobIt
 template <int DataPartCount, int ParityPartCount, class TCodecTraits, class TBlobType = typename TCodecTraits::TBlobType, class TMutableBlobType = typename TCodecTraits::TMutableBlobType>
 std::vector<TBlobType> ISAErasureEncode(
     const std::vector<unsigned char>& encodeGFTables,
-    const std::vector<TBlobType>& dataBlocks)
+    TConstArrayRef<TBlobType> dataBlocks)
 {
     YT_VERIFY(dataBlocks.size() == DataPartCount);
 

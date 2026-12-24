@@ -1,0 +1,5 @@
+SELECT
+    Unwrap(CAST(EvaluateExpr('"' || Unwrap(ListConcat(ListReplicate('a', 128u))) || '"') AS JsonDocument)) AS operand
+FROM
+    Input
+;

@@ -1,20 +1,51 @@
 #include "fulltext.h"
 #include "fulltext_query.h"
+#include "fulltext_regex.h"
 #include "superlemmer.h"
 #include "table_index.h"
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/resource/resource.h>
 #include <library/cpp/testing/unittest/registar.h>
+#include <re2/re2.h>
+#include <util/charset/utf8.h>
+#include <util/generic/algorithm.h>
+#include <util/generic/hash.h>
+#include <util/generic/is_in.h>
 #include <util/generic/xrange.h>
+
+#include <utility>
 
 namespace NKikimr::NFulltext {
 
     namespace {
 
+        TVector<TString> BuildLikeSearchTerms(TStringBuf query, const Ydb::Table::FulltextIndexSettings::Analyzers& settings,
+            std::optional<char> escape)
+        {
+            return BuildStringMatchTerms(query, "LIKE", escape, settings);
+        }
+
+        TString EscapeLikePattern(TStringBuf text, char escape, bool startsWithAny = false, bool endsWithAny = false) {
+            TString result;
+            if (startsWithAny) {
+                result.push_back('%');
+            }
+            for (const char c : text) {
+                if (c == escape || c == '%' || c == '_') {
+                    result.push_back(escape);
+                }
+                result.push_back(c);
+            }
+            if (endsWithAny) {
+                result.push_back('%');
+            }
+            return result;
+        }
+
         struct TDeltaItem {
             ui64 DocId;
-            ui32 Freq;
+            i64 Freq;
         };
 
         struct TGeneration {
@@ -31,7 +62,7 @@ namespace NKikimr::NFulltext {
             return TVector<ui8>(writer.GetBuf().begin(), writer.GetBuf().end());
         }
 
-        TVector<TDeltaItem> Merge(const TVector<TGeneration>& generations, bool withFreq = true) {
+        TVector<TDeltaItem> MergeImpl(const TVector<TGeneration>& generations, bool withFreq, bool positiveOnly) {
             TVector<TVector<ui8>> encoded;
             encoded.reserve(generations.size());
 
@@ -45,11 +76,28 @@ namespace NKikimr::NFulltext {
 
             TVector<TDeltaItem> result;
             ui64 docId = 0;
-            ui32 freq = 0;
-            while (reader.Read(docId, freq)) {
-                result.push_back({docId, freq});
+            if (positiveOnly) {
+                ui32 freq = 0;
+                while (reader.ReadPositive(docId, freq)) {
+                    result.push_back({docId, freq});
+                }
+            } else {
+                i64 freq = 0;
+                while (reader.Read(docId, freq)) {
+                    result.push_back({docId, freq});
+                }
             }
             return result;
+        }
+
+        // Signed merge: negatives are nets canceled by deletes, not postings.
+        TVector<TDeltaItem> Merge(const TVector<TGeneration>& generations, bool withFreq = true) {
+            return MergeImpl(generations, withFreq, false);
+        }
+
+        // The path used by compaction and KQP: only positive frequencies become postings.
+        TVector<TDeltaItem> MergePositive(const TVector<TGeneration>& generations, bool withFreq = true) {
+            return MergeImpl(generations, withFreq, true);
         }
 
         TVector<TDeltaItem> RoundTrip(const TVector<TDeltaItem>& items, bool withFreq, bool sign = false) {
@@ -146,7 +194,7 @@ namespace NKikimr::NFulltext {
             rdr.Add(false, wr2.GetBuf());
             rdr.Start();
             ui64 docId;
-            ui32 freq;
+            i64 freq;
             for (ui64 i = 1; i <= 100; i++) {
                 if (i >= 5 && i <= 25 && !((i - 5) % 2)) {
                     continue;
@@ -271,7 +319,7 @@ namespace NKikimr::NFulltext {
 
             TVector<TDeltaItem> actual;
             ui64 docId = 0;
-            ui32 freq = 0;
+            i64 freq = 0;
             while (reader.Read(docId, freq)) {
                 actual.push_back({docId, freq});
             }
@@ -302,8 +350,8 @@ namespace NKikimr::NFulltext {
                     // Mix a dense head with a sparse tail. Repeated ids occur across generations, while
                     // every individual segment remains strictly sorted as required by TDeltaWriter.
                     const ui64 docId = (nextRandom() & 1)
-                                           ? nextRandom() % 128
-                                           : (nextRandom() % 128) * (1ULL << (nextRandom() % 40));
+                        ? nextRandom() % 128
+                        : (nextRandom() % 128) * (1ULL << (nextRandom() % 40));
                     uniqueItems[docId] = 1 + nextRandom() % 31;
                 }
                 for (const auto& [docId, freq] : uniqueItems) {
@@ -315,21 +363,31 @@ namespace NKikimr::NFulltext {
 
             TVector<TDeltaItem> expected;
             for (const auto& [docId, freq] : reference) {
-                if (freq > 0) {
-                    expected.push_back({docId, static_cast<ui32>(freq)});
+                if (freq != 0) {
+                    expected.push_back({docId, freq});
                 }
             }
             const auto compacted = Merge(generations);
             AssertDeltaItemsEqual(compacted, expected);
 
+            // Compaction writes only positive frequencies, so the canonical segment drops the
+            // negative nets that the signed merge reports.
+            TVector<TDeltaItem> canonical;
+            for (const auto& item : compacted) {
+                if (item.Freq > 0) {
+                    canonical.push_back(item);
+                }
+            }
+            AssertDeltaItemsEqual(MergePositive(generations), canonical);
+
             // Compacting the canonical single add segment again is byte-for-byte and logically idempotent.
-            const auto compactedAgain = Merge({TGeneration{.Added = true, .Items = compacted}});
-            AssertDeltaItemsEqual(compactedAgain, compacted);
-            UNIT_ASSERT(Encode(compactedAgain) == Encode(compacted));
+            const auto compactedAgain = Merge({TGeneration{.Added = true, .Items = canonical}});
+            AssertDeltaItemsEqual(compactedAgain, canonical);
+            UNIT_ASSERT(Encode(compactedAgain) == Encode(canonical));
         }
 
         Y_UNIT_TEST(MultiDeltaReaderAddDeleteAddFrequencyExtremes) {
-            const ui32 maxFreq = Max<ui32>();
+            const ui32 maxFreq = Max<i32>();
             const TVector<TGeneration> generations = {
                 {true, {{0, maxFreq}, {1, 7}, {64, 100}, {Max<ui64>(), 3}}},
                 {false, {{0, maxFreq}, {1, 7}, {64, 40}, {Max<ui64>(), 3}}},
@@ -415,12 +473,16 @@ namespace NKikimr::NFulltext {
         Y_UNIT_TEST(MultiDeltaReaderRejectsFrequencyOverflow) {
             const ui32 maxFreq = Max<ui32>();
             UNIT_ASSERT_EXCEPTION_CONTAINS(
-                Merge({
+                MergePositive({
                     {true, {{1, maxFreq}}},
                     {true, {{1, 1}}},
                 }),
                 yexception,
                 "exceeds ui32");
+            // The signed merge keeps the i64 sum; the ui32 boundary is enforced on conversion
+            // to a posting frequency.
+            AssertDeltaItemsEqual(Merge({{true, {{1, maxFreq}}}, {true, {{1, 1}}}}),
+                {{1, static_cast<i64>(maxFreq) + 1}});
         }
 
         Y_UNIT_TEST(MultiDeltaReader2) {
@@ -434,7 +496,7 @@ namespace NKikimr::NFulltext {
             rdr.Add(true, TConstArrayRef<ui8>((const ui8*)"dd\x01\x02", 4));
             rdr.Start();
             ui64 docId;
-            ui32 freq;
+            i64 freq;
             auto check = [&](ui64 expectedDoc) {
                 UNIT_ASSERT(rdr.Read(docId, freq));
                 Cerr << "Read: " << docId << " == " << expectedDoc << "\n";
@@ -472,7 +534,7 @@ namespace NKikimr::NFulltext {
             rdr.Add(false, wr2.GetBuf());
             rdr.Start();
             ui64 docId;
-            ui32 freq;
+            i64 freq;
             for (i64 i = -50; i <= 50; i++) {
                 if (i >= -25 && i <= 25 && !((i + 25) % 2)) {
                     continue;
@@ -593,9 +655,12 @@ namespace NKikimr::NFulltext {
             UNIT_ASSERT_VALUES_EQUAL(error, "");
 
             columnAnalyzers->set_language("english");
-            columnAnalyzers->set_use_filter_ngram(true);
-            UNIT_ASSERT_C(!ValidateSettings(settings, error), error);
-            UNIT_ASSERT_VALUES_EQUAL(error, "cannot set use_filter_snowball with use_filter_ngram or use_filter_edge_ngram at the same time");
+            for (bool edge : {false, true}) {
+                columnAnalyzers->set_use_filter_ngram(!edge);
+                columnAnalyzers->set_use_filter_edge_ngram(edge);
+                UNIT_ASSERT_C(!ValidateSettings(settings, error), error);
+                UNIT_ASSERT_VALUES_EQUAL(error, "cannot set use_filter_snowball with use_filter_ngram or use_filter_edge_ngram at the same time");
+            }
 
             columnSettings = settings.add_columns();
             columnSettings->set_column("text2");
@@ -1015,6 +1080,669 @@ namespace NKikimr::NFulltext {
                 BuildNgrams("👨‍👩‍👧‍👦🇦🇨", 2, 2, false, ngrams);
                 UNIT_ASSERT_VALUES_EQUAL(ngrams, (TVector<TString>{"👨\u200D", "\u200D👩", "👩\u200D", "\u200D👧", "👧\u200D", "\u200D👦", "👦🇦", "🇦🇨"}));
             }
+        }
+
+        Y_UNIT_TEST(BuildSearchTermsLikeEscape) {
+            Ydb::Table::FulltextIndexSettings::Analyzers analyzers;
+            analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+            analyzers.set_use_filter_lowercase(true);
+            analyzers.set_use_filter_ngram(true);
+            analyzers.set_filter_ngram_min_length(3);
+            analyzers.set_filter_ngram_max_length(3);
+
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("ab!_cd", analyzers, '!'),
+                                     (TVector<TString>{"ab_", "b_c", "_cd"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%ab!%cd%", analyzers, '!'),
+                                     (TVector<TString>{"ab%", "b%c", "%cd"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("ab!!cd", analyzers, '!'),
+                                     (TVector<TString>{"ab!", "b!c", "!cd"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("ab!Xcd", analyzers, '!'),
+                                     (TVector<TString>{"abx", "bxc", "xcd"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("ab?_cd", analyzers, '?'),
+                                     (TVector<TString>{"ab_", "b_c", "_cd"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("Ма!_Ша", analyzers, '!'),
+                                     (TVector<TString>{"ма_", "а_ш", "_ша"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("ab!!!%cd", analyzers, '!'),
+                                     (TVector<TString>{"ab!", "b!%", "!%c", "%cd"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("abc!", analyzers, '!'),
+                                     (TVector<TString>{"abc"}));
+
+            analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::STANDARD);
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("abc!%def", analyzers, '!'),
+                                     (TVector<TString>{"abc", "def"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("ab!_cd", analyzers, '!'),
+                                     (TVector<TString>{"ab_", "b_c", "_cd"}));
+
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%!_abc%", analyzers, '!'),
+                                     (TVector<TString>{"abc"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%\u0301!_abc%", analyzers, '!'),
+                                     (TVector<TString>{"abc"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%カタカナ%", analyzers, std::nullopt),
+                                     (TVector<TString>{"タカナ"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%가나다라%", analyzers, std::nullopt),
+                                     (TVector<TString>{"나다라"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%カ_タabc%", analyzers, std::nullopt),
+                                     (TVector<TString>{"abc"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%カ\u3000タ%", analyzers, std::nullopt),
+                                     (TVector<TString>{}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%#\u200Dカタカナ%", analyzers, std::nullopt),
+                                     (TVector<TString>{"タカナ"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%カ\u200Dタ\u200Dカタカナ%", analyzers, std::nullopt),
+                                     (TVector<TString>{"タカナ"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%foo's%", analyzers, std::nullopt),
+                                     (TVector<TString>{"foo", "oo'", "o's"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%א'ב'%", analyzers, std::nullopt),
+                                     (TVector<TString>{}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%א\"ב%", analyzers, std::nullopt),
+                                     (TVector<TString>{}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%\"א\"ב def%", analyzers, std::nullopt),
+                                     (TVector<TString>{"def"}));
+
+            analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+            analyzers.set_use_filter_stopwords(true);
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%the% cats", analyzers, '!'),
+                                     (TVector<TString>{"cat", "ats"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("the cats", analyzers, '!'),
+                                     (TVector<TString>{"cat", "ats"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("foo !_%the cats", analyzers, '!'),
+                                     (TVector<TString>{"foo", "cat", "ats"}));
+
+            analyzers.set_use_filter_stopwords(false);
+            analyzers.set_use_filter_ngram(false);
+            analyzers.set_use_filter_edge_ngram(true);
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("!%Abc%", analyzers, '!'),
+                                     (TVector<TString>{"%ab"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("!_Abc%", analyzers, '!'),
+                                     (TVector<TString>{"_ab"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("!!Abc%", analyzers, '!'),
+                                     (TVector<TString>{"!ab"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("ab%longword", analyzers, '!'),
+                                     (TVector<TString>{}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("% ab!c% def", analyzers, '!'),
+                                     (TVector<TString>{"abc", "def"}));
+            analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::STANDARD);
+            UNIT_ASSERT_VALUES_EQUAL(Analyze("_\u3000abc", analyzers),
+                                     (TVector<TString>{"_\u3000a"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%\u3000abc", analyzers, '!'),
+                                     (TVector<TString>{}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%\u3000abc def", analyzers, '!'),
+                                     (TVector<TString>{"def"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("% abc", analyzers, '!'),
+                                     (TVector<TString>{"abc"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%abc", analyzers, '!'),
+                                     (TVector<TString>{}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%x.abc", analyzers, '!'),
+                                     (TVector<TString>{}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%12.345", analyzers, '!'),
+                                     (TVector<TString>{}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%.ab!c def", analyzers, '!'),
+                                     (TVector<TString>{"def"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("a%#abc!%def", analyzers, '!'),
+                                     (TVector<TString>{"def"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("a%#abc!_def", analyzers, '!'),
+                                     (TVector<TString>{}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("a%\u200D!%def ghi", analyzers, '!'),
+                                     (TVector<TString>{"ghi"}));
+
+            analyzers.set_use_filter_edge_ngram(false);
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("ABC!_def", analyzers, '!'),
+                                     (TVector<TString>{"abc_def"}));
+        }
+
+        Y_UNIT_TEST(BuildSearchTermsLikeWithoutNgrams) {
+            Ydb::Table::FulltextIndexSettings::Analyzers analyzers;
+            analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::STANDARD);
+            analyzers.set_use_filter_lowercase(true);
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%abc def", analyzers, std::nullopt),
+                                     (TVector<TString>{"def"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("abc def%", analyzers, std::nullopt),
+                                     (TVector<TString>{"abc"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%abc def%", analyzers, std::nullopt),
+                                     (TVector<TString>{}));
+            analyzers.set_use_filter_snowball(true);
+            analyzers.set_language("english");
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%cars driving", analyzers, std::nullopt),
+                                     (TVector<TString>{"drive"}));
+
+            analyzers.set_use_filter_snowball(false);
+            analyzers.clear_language();
+            analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::KEYWORD);
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("abc%", analyzers, std::nullopt),
+                                     (TVector<TString>{}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%abc", analyzers, std::nullopt),
+                                     (TVector<TString>{}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%", analyzers, std::nullopt),
+                                     (TVector<TString>{}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("", analyzers, std::nullopt),
+                                     (TVector<TString>{""}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("abc!%def", analyzers, '!'),
+                                     (TVector<TString>{"abc%def"}));
+        }
+
+        Y_UNIT_TEST(BuildSearchTermsLikeFilteredTokens) {
+            Ydb::Table::FulltextIndexSettings::Analyzers analyzers;
+            analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+            analyzers.set_use_filter_ngram(true);
+            analyzers.set_filter_ngram_min_length(3);
+            analyzers.set_filter_ngram_max_length(3);
+            analyzers.set_use_filter_stopwords(true);
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%her%", analyzers, std::nullopt),
+                                     (TVector<TString>{}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%learn%", analyzers, std::nullopt),
+                                     (TVector<TString>{}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%her% food", analyzers, std::nullopt),
+                                     (TVector<TString>{"foo", "ood"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("foo there", analyzers, std::nullopt),
+                                     (TVector<TString>{"foo"}));
+
+            analyzers.set_use_filter_stopwords(false);
+            analyzers.set_use_filter_length(true);
+            analyzers.set_filter_length_min(4);
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("cat food", analyzers, std::nullopt),
+                                     (TVector<TString>{"foo", "ood"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("cat%", analyzers, std::nullopt),
+                                     (TVector<TString>{}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("cat% food", analyzers, std::nullopt),
+                                     (TVector<TString>{"foo", "ood"}));
+            analyzers.clear_filter_length_min();
+            analyzers.set_filter_length_max(4);
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("cats other", analyzers, std::nullopt),
+                                     (TVector<TString>{"cat", "ats"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%oth% cats", analyzers, std::nullopt),
+                                     (TVector<TString>{"cat", "ats"}));
+        }
+
+        Y_UNIT_TEST(BuildSearchTermsLikeSyntax) {
+            Ydb::Table::FulltextIndexSettings::Analyzers analyzers;
+            analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+            analyzers.set_use_filter_ngram(true);
+            analyzers.set_filter_ngram_min_length(3);
+            analyzers.set_filter_ngram_max_length(3);
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("abc!", analyzers, '!'),
+                                     (TVector<TString>{"abc"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("abc!!", analyzers, '!'),
+                                     (TVector<TString>{"abc", "bc!"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("abc!!!", analyzers, '!'),
+                                     (TVector<TString>{"abc", "bc!"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("abc!", analyzers, std::nullopt),
+                                     (TVector<TString>{"abc", "bc!"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("ab_cd", "EXACT", std::nullopt, analyzers),
+                                     (TVector<TString>{"ab_", "b_c", "_cd"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("ab_cd", "LIKE", std::nullopt, analyzers),
+                                     (TVector<TString>{}));
+        }
+
+        Y_UNIT_TEST(BuildStringMatchTermsLegacyEscape) {
+            Ydb::Table::FulltextIndexSettings::Analyzers analyzers;
+            analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::KEYWORD);
+            analyzers.set_use_filter_lowercase(true);
+            const TString nul("abc\0def", 7);
+            const TString backslash = "abc\\def";
+            for (const auto* mode : {"LIKE", "ILIKE"}) {
+                for (const char escape : {'x', '0'}) {
+                    UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(nul, mode, escape, analyzers), (TVector<TString>{}));
+                }
+                for (const auto& [pattern, expected] : {
+                         std::pair{R"(abc!!\def)", R"(abc!\def)"},
+                         std::pair{R"(abc!\def)", R"(abc\def)"},
+                         std::pair{R"(abc!!!\def)", R"(abc!\def)"},
+                         std::pair{R"(abc!\!def)", R"(abc\!def)"},
+                         std::pair{R"(abc!\%def)", R"(abc\%def)"},
+                         std::pair{R"(abc!\_def)", R"(abc\_def)"},
+                         std::pair{R"(abc!\\_def)", R"(abc\\_def)"},
+                         std::pair{R"(abc!\)", R"(abc\)"}}) {
+                    UNIT_ASSERT_VALUES_EQUAL_C(BuildStringMatchTerms(pattern, mode, '!', analyzers),
+                                               (TVector<TString>{expected}), mode << " " << pattern);
+                }
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(backslash, mode, '!', analyzers), (TVector<TString>{backslash}));
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(backslash, mode, std::nullopt, analyzers), (TVector<TString>{backslash}));
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(nul, mode, '!', analyzers), (TVector<TString>{nul}));
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(nul, mode, std::nullopt, analyzers), (TVector<TString>{nul}));
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(TString("abc!\0def", 8), mode, '!', analyzers), (TVector<TString>{nul}));
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(nul, mode, '\0', analyzers), (TVector<TString>{nul}));
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(backslash, mode, '\\', analyzers), (TVector<TString>{backslash}));
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("abc\\\\def", mode, '\\', analyzers), (TVector<TString>{"abc\\\\def"}));
+            }
+
+            analyzers.set_use_filter_ngram(true);
+            analyzers.set_filter_ngram_min_length(3);
+            analyzers.set_filter_ngram_max_length(3);
+            for (const auto* mode : {"LIKE", "ILIKE"}) {
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(R"(%releases!!\yt%)", mode, '!', analyzers),
+                                         Analyze(R"(releases!\yt)", analyzers));
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(R"(%releases??\yt%)", mode, '?', analyzers),
+                                         Analyze(R"(releases?\yt)", analyzers));
+                for (const char escape : {'%', '_'}) {
+                    const TString pattern = TString("abc") + escape + "def";
+                    const auto terms = BuildStringMatchTerms(pattern, mode, escape, analyzers);
+                    // Cross-wildcard grams could exclude the matching row abcXdef.
+                    UNIT_ASSERT_VALUES_EQUAL(terms, (TVector<TString>{"abc", "def"}));
+                }
+            }
+            for (const auto* mode : {"EXACT", "STARTS_WITH", "ENDS_WITH", "CONTAINS"}) {
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("abc!\\!def", mode, '!', analyzers), Analyze("abc!\\!def", analyzers));
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(nul, mode, 'x', analyzers), Analyze(nul, analyzers));
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(nul, mode, '0', analyzers), Analyze(nul, analyzers));
+                for (const char escape : {'\0', '%', '_', '\\'}) {
+                    const TString literal = TString("abc") + escape + "def";
+                    UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(literal, mode, escape, analyzers), Analyze(literal, analyzers));
+                }
+            }
+        }
+
+        Y_UNIT_TEST(BuildStringMatchTermsLowercase) {
+            Ydb::Table::FulltextIndexSettings::Analyzers analyzers;
+            analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+            analyzers.set_use_filter_lowercase(true);
+            analyzers.set_use_filter_ngram(true);
+            analyzers.set_filter_ngram_min_length(3);
+            analyzers.set_filter_ngram_max_length(3);
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("%ΛΟΓΟΣ%", "ILIKE", std::nullopt, analyzers),
+                                     (TVector<TString>{"λογ", "ογο", "γοσ"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("%STONE%", "ILIKE", std::nullopt, analyzers),
+                                     (TVector<TString>{"sto", "ton", "one"}));
+            // RE2-only fold equivalents keep distinct lowercase index terms.
+            UNIT_ASSERT_VALUES_EQUAL(Analyze("λογος", analyzers), (TVector<TString>{"λογ", "ογο", "γος"}));
+            UNIT_ASSERT_VALUES_EQUAL(Analyze("ſtone", analyzers), (TVector<TString>{"ſto", "ton", "one"}));
+
+            analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::STANDARD);
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("%ДОСТОЕВСКИЙ%", "ILIKE", std::nullopt, analyzers),
+                                     (TVector<TString>{"дос", "ост", "сто", "тое", "оев", "евс", "вск", "ски", "кий"}));
+            analyzers.set_use_filter_ngram(false);
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("Достоевский Толстой", "ILIKE", std::nullopt, analyzers),
+                                     (TVector<TString>{"достоевский", "толстой"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("Новости спорта", "ILIKE", std::nullopt, analyzers),
+                                     (TVector<TString>{"новости", "спорта"}));
+        }
+
+        Y_UNIT_TEST(BuildSearchTermsLikeBoundaryContexts) {
+            TVector<TString> literals = {"_abc", "\u0301_abc", "\u200D_abc", "abc_", "abc_\u0301",
+                                         "カ_abc", "abc_カ", "カ_タabc", "カ\u3000タ", "カタカナ", "가나다라", "กขคง",
+                                         "カ\u200D가나다", "カ\u200D\u200Dタ\u3000ナ", "#\u200Dカタカナ", "🙂\u200Dカタカナ",
+                                         "א\"ב", "\"א\"ב", "א\"ב def", "カ\"א\"ב", "カ\"א\"ב def", "א'ב'", "א'ב' def", "foo's"};
+            const TVector<TString> symbols = {"a", "1", "א", "カ", "_", "\"", "'", ".", "\u200D", "\u0301", "\u3000"};
+            for (const auto& first : symbols) {
+                for (const auto& second : symbols) {
+                    literals.push_back(first + second);
+                    literals.push_back(first + second + "b");
+                }
+            }
+            for (const auto tokenizer : {Ydb::Table::FulltextIndexSettings::STANDARD, Ydb::Table::FulltextIndexSettings::WHITESPACE,
+                                         Ydb::Table::FulltextIndexSettings::ALPHANUMERIC, Ydb::Table::FulltextIndexSettings::KEYWORD}) {
+                for (ui32 gram : {1u, 2u, 3u}) {
+                    for (ui32 mode : {0u, 1u, 2u}) {
+                        if (mode == 0 && gram != 1) {
+                            continue;
+                        }
+                        for (ui32 filter : {0u, 1u, 2u, 3u}) {
+                            Ydb::Table::FulltextIndexSettings::Analyzers analyzers;
+                            analyzers.set_tokenizer(tokenizer);
+                            analyzers.set_use_filter_ngram(mode == 1);
+                            analyzers.set_use_filter_edge_ngram(mode == 2);
+                            analyzers.set_use_filter_stopwords(filter == 1);
+                            analyzers.set_use_filter_length(filter >= 2);
+                            if (filter == 2) {
+                                analyzers.set_filter_length_min(4);
+                            } else if (filter == 3) {
+                                analyzers.set_filter_length_max(4);
+                            }
+                            if (mode != 0) {
+                                analyzers.set_filter_ngram_min_length(gram);
+                                analyzers.set_filter_ngram_max_length(gram);
+                            }
+                            for (const auto& literal : literals) {
+                                THashMap<TString, THashSet<TString>> indexedByDocument;
+                                for (bool anchoredStart : {false, true}) {
+                                    for (bool anchoredEnd : {false, true}) {
+                                        const TString pattern = (anchoredStart ? "" : "%") + EscapeLikePattern(literal, '!') + (anchoredEnd ? "" : "%");
+                                        const auto terms = BuildLikeSearchTerms(pattern, analyzers, '!');
+                                        const char* matchMode = anchoredStart
+                                            ? (anchoredEnd ? "EXACT" : "STARTS_WITH")
+                                            : (anchoredEnd ? "ENDS_WITH" : "CONTAINS");
+                                        const auto literalTerms = BuildStringMatchTerms(literal, matchMode, std::nullopt, analyzers);
+                                        UNIT_ASSERT_VALUES_EQUAL(literalTerms, terms);
+                                        if (terms.empty()) {
+                                            continue;
+                                        }
+                                        for (const TString prefix : {"", "x", "9", "ג", "ג\"", "カ", "、", "x\u200D", "ג\u200D", "a.", "1,"}) {
+                                            if (anchoredStart && !prefix.empty()) {
+                                                continue;
+                                            }
+                                            for (const TString suffix : {"", "x", "9", "א", "カ", "、", "_", "'", "\"", "\u0301"}) {
+                                                if (anchoredEnd && !suffix.empty()) {
+                                                    continue;
+                                                }
+                                                const TString document = prefix + literal + suffix;
+                                                auto [it, inserted] = indexedByDocument.try_emplace(document);
+                                                if (inserted) {
+                                                    const auto tokens = Analyze(document, analyzers);
+                                                    it->second.insert(tokens.begin(), tokens.end());
+                                                }
+                                                const auto& indexed = it->second;
+                                                for (const auto& term : terms) {
+                                                    UNIT_ASSERT_C(indexed.contains(term), "tokenizer=" << static_cast<ui32>(tokenizer) << " gram=" << gram << " mode=" << mode << " filter=" << filter
+                                                        << " literal=" << literal << " pattern=" << pattern << " term=" << term << " document=" << document);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Y_UNIT_TEST(RegexAlternationNodeBudgetAndRedundantBranches) {
+            Ydb::Table::FulltextIndexSettings::Analyzers settings;
+            settings.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+            settings.set_use_filter_ngram(true);
+            settings.set_filter_ngram_min_length(3);
+            settings.set_filter_ngram_max_length(3);
+            auto extract = [&](const TString& pattern) { return BuildRegexCandidates(pattern, settings); };
+
+            const TString longArm = "foo" + TString(260, '.');
+            for (const TString sibling : {"timeout", "(bar.*end)"}) {
+                const auto expected = extract("foo.{260}|" + sibling);
+                UNIT_ASSERT(expected.Op == ERegexCandidateOp::Or);
+                for (const auto& pattern : {longArm + "|" + sibling, sibling + "|" + longArm}) {
+                    const auto candidates = extract(pattern);
+                    UNIT_ASSERT(candidates.Op == ERegexCandidateOp::Or);
+                    UNIT_ASSERT_VALUES_EQUAL(candidates.UniqueTerms(), expected.UniqueTerms());
+                }
+            }
+            UNIT_ASSERT(extract(longArm + "|x").Op == ERegexCandidateOp::Any);
+            // All nodes fit: a large first branch can reach its final literal.
+            UNIT_ASSERT(extract(TString(200, '.') + "foo|bar.*end").Op == ERegexCandidateOp::Or);
+
+            const auto simple = extract("gDetailsStr");
+            for (const TString pattern : {"gDetailsStr|xgDetailsStr", "xgDetailsStr|gDetailsStr"}) {
+                const auto candidates = extract(pattern);
+                UNIT_ASSERT(candidates.Op == ERegexCandidateOp::And);
+                UNIT_ASSERT_VALUES_EQUAL(candidates.UniqueTerms(), simple.UniqueTerms());
+            }
+            UNIT_ASSERT(extract("abc|xabc").Op == ERegexCandidateOp::Term);
+            const auto shared = extract("abcd|xbcd");
+            UNIT_ASSERT(shared.Op == ERegexCandidateOp::Or);
+            UNIT_ASSERT(!shared.Matches([](const auto& term) { return term == "bcd"; }));
+            const auto nested = extract("bar|foo.*(?:bar|baz)");
+            UNIT_ASSERT(nested.Matches([](const auto& gram) { return gram == "foo" || gram == "baz"; }));
+        }
+
+        Y_UNIT_TEST(RegexAlternationTermBudget) {
+            Ydb::Table::FulltextIndexSettings::Analyzers settings;
+            settings.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+            settings.set_use_filter_ngram(true);
+            settings.set_filter_ngram_min_length(3);
+            settings.set_filter_ngram_max_length(3);
+
+            TString digits;
+            for (unsigned i = 0; i < 200; ++i) {
+                digits.push_back('0' + i / 100);
+                digits.push_back('0' + i / 10 % 10);
+                digits.push_back('0' + i % 10);
+            }
+            auto check = [&](const TString& left, const TString& right, const TVector<TString>& matches) {
+                const auto forward = BuildRegexCandidates(left + "|" + right, settings);
+                const auto reverse = BuildRegexCandidates(right + "|" + left, settings);
+                UNIT_ASSERT(forward.Op == ERegexCandidateOp::Or);
+                UNIT_ASSERT(reverse.Op == ERegexCandidateOp::Or);
+                UNIT_ASSERT_VALUES_EQUAL(forward.UniqueTerms(), reverse.UniqueTerms());
+                UNIT_ASSERT_VALUES_EQUAL(forward.UniqueTerms().size(), 256u);
+                UNIT_ASSERT(!forward.Matches([](const auto&) { return false; }));
+                for (const TString& match : matches) {
+                    const auto postings = Analyze(match, settings);
+                    const auto hasPosting = [&](const auto& term) { return IsIn(postings, term); };
+                    UNIT_ASSERT(forward.Matches(hasPosting));
+                    UNIT_ASSERT(reverse.Matches(hasPosting));
+                }
+            };
+            check(digits, "timeout", {digits, "timeout"});
+            check(digits + ".*end", "timeout.*(?:http|sock)", {digits + "end", "timeout http", "timeout sock"});
+            UNIT_ASSERT(BuildRegexCandidates(digits + "|x", settings).Op == ERegexCandidateOp::Any);
+            UNIT_ASSERT(BuildRegexCandidates("x|" + digits, settings).Op == ERegexCandidateOp::Any);
+
+            // Seventeen groups of sixteen alternatives exceed 256 literal leaves.
+            // One group on the left and one gram on the right can still drive the OR.
+            TString manyGroups, witness;
+            for (char first = 'a'; first <= 'q'; ++first) {
+                manyGroups += first;
+                manyGroups += "[A-P]z.*";
+                witness += first;
+                witness += "Az";
+            }
+            for (const auto& pattern : {manyGroups + "|timeout", "timeout|" + manyGroups}) {
+                const auto candidates = BuildRegexCandidates(pattern, settings);
+                UNIT_ASSERT(candidates.Op == ERegexCandidateOp::Or);
+                UNIT_ASSERT(candidates.UniqueTerms().size() <= 256);
+                for (const auto& match : {witness, TString("timeout")}) {
+                    const auto postings = Analyze(match, settings);
+                    UNIT_ASSERT(candidates.Matches([&](const auto& gram) { return IsIn(postings, gram); }));
+                }
+                UNIT_ASSERT(!candidates.Matches([](const auto&) { return false; }));
+            }
+        }
+
+        Y_UNIT_TEST(RegexCandidates) {
+            using EOp = TRegexCandidates::EOp;
+            Ydb::Table::FulltextIndexSettings::Analyzers settings;
+            settings.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+            settings.set_use_filter_ngram(true);
+            settings.set_filter_ngram_min_length(3);
+            settings.set_filter_ngram_max_length(3);
+
+            const auto either = BuildRegexCandidates("timeout|refused", settings);
+            UNIT_ASSERT(either.Op == EOp::Or);
+            for (const TString text : {"timeout", "refused", "timeout refused"}) {
+                const auto indexed = Analyze(text, settings);
+                UNIT_ASSERT(either.Matches([&](const auto& term) { return IsIn(indexed, term); }));
+            }
+            UNIT_ASSERT(!either.Matches([](const auto& term) { return term != "tim" && term != "ref"; }));
+            const auto factored = BuildRegexCandidates("cat|car", settings);
+            UNIT_ASSERT(factored.Op == EOp::Or);
+            UNIT_ASSERT(factored.Matches([](const auto& term) { return term == "cat"; }));
+            UNIT_ASSERT(factored.Matches([](const auto& term) { return term == "car"; }));
+            UNIT_ASSERT(!factored.Matches([](const auto&) { return false; }));
+            for (const TString pattern : {"of{2}", "off"}) {
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(pattern, "REGEX", {}, settings), (TVector<TString>{"off"}));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("abx{0}c", "REGEX", {}, settings), (TVector<TString>{"abc"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("(?:abc){1000}", "REGEX", {}, settings), (TVector<TString>{"abc"}));
+            for (const TString pattern : {"foo+", "fo{2,4}", "fo{2,}"}) {
+                UNIT_ASSERT_VALUES_EQUAL(BuildRegexCandidates(pattern, settings).UniqueTerms(), (TVector<TString>{"foo"}));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(BuildRegexCandidates("o+of", settings).UniqueTerms(), (TVector<TString>{"oof"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildRegexCandidates("x(?:ab)+y", settings).UniqueTerms(),
+                (TVector<TString>{"aby", "xab"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildRegexCandidates("x(?:abc){500,600}y", settings).UniqueTerms(),
+                (TVector<TString>{"abc"}));
+            for (const TString pattern : {"ab+c", "fo{0,4}o", "x[ab]+y"}) {
+                UNIT_ASSERT_C(BuildRegexCandidates(pattern, settings).Op == EOp::Any, pattern);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(TString(300, 'a') + "|xyz", "REGEX", {}, settings),
+                (TVector<TString>{"aaa", "xyz"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("abcX|abcY", "REGEX", {}, settings),
+                (TVector<TString>{"abc", "bcX", "bcY"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("\\xFFabc", "REGEX", {}, settings), (TVector<TString>{"abc"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("abc\\xC3\\xA9def", "REGEX", {}, settings),
+                (TVector<TString>{"abc", "def"}));
+
+            for (const TString pattern : {"timeout|x", "(timeout)?", "[", "(?i:fo)", "ab\\xA9c", ""}) {
+                UNIT_ASSERT_C(BuildRegexCandidates(pattern, settings).Op == EOp::Any, pattern);
+                UNIT_ASSERT(BuildStringMatchTerms(pattern, "REGEX", {}, settings).empty());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("(timeout|x).*socket", "REGEX", {}, settings),
+                (TVector<TString>{"cke", "ket", "ock", "soc"}));
+
+            settings.set_use_filter_lowercase(true);
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("(?i)HTTP", "REGEX", {}, settings), (TVector<TString>{"htt", "ttp"}));
+            // The UTF-8 pattern also matches long s, which the lowercase analyzer leaves as ſ.
+            const TString foldedPattern = "(?i)SOW猫";
+            const auto folded = BuildRegexCandidates(foldedPattern, settings);
+            UNIT_ASSERT(folded.Op != EOp::Any);
+            const re2::RE2 foldedRe(foldedPattern);
+            for (const TString text : {"sOw猫", "ſOW猫"}) {
+                UNIT_ASSERT(re2::RE2::PartialMatch({text.data(), text.size()}, foldedRe));
+                const auto indexed = Analyze(text, settings);
+                UNIT_ASSERT(folded.Matches([&](const auto& term) { return IsIn(indexed, term); }));
+            }
+
+            settings.set_tokenizer(Ydb::Table::FulltextIndexSettings::STANDARD);
+            UNIT_ASSERT(Analyze("ก๑ab", settings).empty());
+            UNIT_ASSERT(BuildRegexCandidates("๑ab", settings).Op == EOp::Any);
+            auto checkBoundary = [&](const TString& pattern, const TString& prefix, const TString& absentGram) {
+                const TString text = prefix + pattern;
+                const re2::RE2 re(pattern);
+                UNIT_ASSERT(re2::RE2::PartialMatch({text.data(), text.size()}, re));
+                const auto indexed = Analyze(text, settings);
+                UNIT_ASSERT(!IsIn(indexed, absentGram));
+                auto hasPosting = [&](const auto& term) { return IsIn(indexed, term); };
+                UNIT_ASSERT(BuildRegexCandidates(pattern, settings).Matches(hasPosting));
+                UNIT_ASSERT(AllOf(BuildStringMatchTerms(pattern, "CONTAINS", {}, settings), hasPosting));
+                UNIT_ASSERT(AllOf(BuildStringMatchTerms("%" + pattern + "%", "LIKE", {}, settings), hasPosting));
+            };
+            // After a connector, U+3000 can continue a token and ZWJ can absorb the first Thai letter.
+            checkBoundary("\u3000\u200Dกกก", "_", "กกก");
+            // After a Hebrew letter, a double quote can absorb Hebrew punctuation (maqaf, U+05BE).
+            settings.set_use_filter_ngram(false);
+            settings.set_use_filter_edge_ngram(true);
+            checkBoundary("\"\u05BEabc", "א", "abc");
+        }
+
+        Y_UNIT_TEST(RegexCandidatesContainEveryMatch) {
+            using TSettings = Ydb::Table::FulltextIndexSettings;
+            for (const TString pattern : {"cat|car", "foo.*bar|baz", "(foo)?bar", "^cat$", "(?i:cat)|bar",
+                    "of{2}", "of{1,2}e", "of{0,2}e", "ab+c", "fo{2,4}", "x(?:ab)+y", "(?:a+|x)bc", "x猫+y",
+                    "(?:tile|car)+", " the .* cat ", "猫咪|кошка", "abc\\xC3\\xA9def", "([ab]c){2}", "a[xy][xy][xy][xy][xy]z",
+                    "fo-?o", "x[猫a]{2}y", "(?i:a12)3", "1(?i:23a)", "a(?:(?i:b12)|x)3", "foo|xfoo|bar",
+                    "z[qx]{2,4}u", "fo-{0,2}o", "(?i)foo", "(?i)ſoo", "(?i)Koo"}) {
+                re2::RE2::Options options;
+                options.set_encoding(UTF8Detect(pattern) == UTF8 ? re2::RE2::Options::EncodingUTF8 : re2::RE2::Options::EncodingLatin1);
+                re2::RE2 re({pattern.data(), pattern.size()}, options);
+                UNIT_ASSERT(re.ok());
+                for (auto tokenizer : {TSettings::WHITESPACE, TSettings::KEYWORD, TSettings::STANDARD, TSettings::ALPHANUMERIC}) {
+                    for (bool edge : {false, true}) {
+                        for (bool filter : {false, true}) {
+                            TSettings::Analyzers settings;
+                            settings.set_tokenizer(tokenizer);
+                            settings.set_use_filter_ngram(!edge);
+                            settings.set_use_filter_edge_ngram(edge);
+                            settings.set_filter_ngram_min_length(2);
+                            settings.set_filter_ngram_max_length(3);
+                            settings.set_use_filter_lowercase(filter);
+                            settings.set_use_filter_stopwords(filter);
+                            settings.set_use_filter_length(filter);
+                            settings.set_filter_length_min(3);
+                            settings.set_filter_length_max(5);
+                            const auto candidates = BuildRegexCandidates(pattern, settings);
+                            for (const TString text : {"", "cat", "scar", "Cat", "catcar", "foo bar", "foobar", "baz", "bar",
+                                    "off", "coffee", "ofe", "oe", "abbc", "foooo", "xababy", "xbc", "x猫猫y",
+                                    "tilecar", " the hungry cat ", "一猫咪来", "кошка", "abcédef", "acbcz", "axyxyxz",
+                                    "fo-o", "x猫ay", "A123", "123A", "aB123", "ax3", "xfoo",
+                                    "zqqxxu", "zqxu", "fo--o", "FOO", "fOo", "sOO", "ſOo", "koo", "KoO"}) {
+                                if (re2::RE2::PartialMatch({text.data(), text.size()}, re)) {
+                                    const auto indexed = Analyze(text, settings);
+                                    UNIT_ASSERT_C(candidates.Matches([&](const auto& term) { return IsIn(indexed, term); }),
+                                        pattern << " matched " << text << " with tokenizer " << static_cast<ui32>(tokenizer)
+                                            << ", edge " << edge << ", filters " << filter);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Y_UNIT_TEST(RegexCaseInvariantRunsAndZeroWidthAssertions) {
+            Ydb::Table::FulltextIndexSettings::Analyzers settings;
+            settings.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+            settings.set_use_filter_ngram(true);
+            settings.set_filter_ngram_min_length(3);
+            settings.set_filter_ngram_max_length(3);
+            for (const TString pattern : {"(?i)12345", "(?i)err12345", "(?i:err)12345"}) {
+                UNIT_ASSERT_VALUES_EQUAL_C(BuildRegexCandidates(pattern, settings).UniqueTerms(),
+                    (TVector<TString>{"123", "234", "345"}), pattern);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(BuildRegexCandidates("(?i)123a456", settings).UniqueTerms(),
+                (TVector<TString>{"123", "456"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildRegexCandidates("(?i)猫猫猫", settings).UniqueTerms(), (TVector<TString>{"猫猫猫"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildRegexCandidates("(?i)12a34", settings).UniqueTerms(),
+                (TVector<TString>{"12A", "12a", "2A3", "2a3", "A34", "a34"}));
+
+            for (const TString pattern : {R"(f\Boo)", R"(f\boo)", "f(?:)oo", R"(f\Aoo)", R"(f\zoo)", "(?m)f^oo", "(?m)f$oo"}) {
+                UNIT_ASSERT_VALUES_EQUAL_C(BuildRegexCandidates(pattern, settings).UniqueTerms(), (TVector<TString>{"foo"}), pattern);
+            }
+            UNIT_ASSERT(re2::RE2::PartialMatch("foo", R"(f\Boo)"));
+            UNIT_ASSERT(!re2::RE2::PartialMatch("foo", R"(f\boo)"));
+        }
+
+        Y_UNIT_TEST(RegexFiniteRepeatsAndFoldedBoundaries) {
+            Ydb::Table::FulltextIndexSettings::Analyzers settings;
+            settings.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+            settings.set_use_filter_ngram(true);
+            settings.set_filter_ngram_min_length(3);
+            settings.set_filter_ngram_max_length(3);
+
+            auto check = [&](const TString& pattern, const TVector<TString>& terms, const TVector<TString>& matches) {
+                const auto candidates = BuildRegexCandidates(pattern, settings);
+                UNIT_ASSERT_VALUES_EQUAL_C(candidates.UniqueTerms(), terms, pattern);
+                for (const auto& text : matches) {
+                    const auto indexed = Analyze(text, settings);
+                    UNIT_ASSERT_C(candidates.Matches([&](const auto& term) { return IsIn(indexed, term); }), pattern << " on " << text);
+                }
+            };
+            check("fo-?o", {"fo-", "foo", "o-o"}, {"foo", "fo-o"});
+            check("fo-{0,1}o", {"fo-", "foo", "o-o"}, {"foo", "fo-o"});
+            const TVector<TString> triples = {"qqq", "qqx", "qxq", "qxx", "xqq", "xqx", "xxq", "xxx"};
+            check("[qx]{3}", triples, triples);
+            check("(?i:a12)3", {"123"}, {"a123", "A123"});
+            check("1(?i:23a45)6", {"123", "456"}, {"123a456", "123A456"});
+            check("((?i:a1)2)3", {"123"}, {"A123"});
+            check("(?i:a猫咪)兔", {"猫咪兔"}, {"A猫咪兔"});
+            check("a(?i:1b2)c", {"1B2", "1b2", "B2c", "a1B", "a1b", "b2c"}, {"a1B2c", "a1b2c"});
+            check("(?:fo-?)?o", {}, {"o", "foo", "fo-o"});
+            check("[qx]{5}", {}, {"qxqxq"}); // 32 possible strings exceed the alternative limit.
+
+            const TString longTail(260, 'z');
+            // Four two-copy spellings exceed the byte budget. One copy still supplies required grams.
+            check("(?:[qx]" + longTail + "){2}", {"qzz", "xzz", "zzz"}, {"q" + longTail + "x" + longTail});
+
+            check("fo-{0,2}o", {"--o", "fo-", "foo", "o--", "o-o"}, {"foo", "fo-o", "fo--o"});
+            check("z[qx]{2,4}", {"zqq", "zqx", "zxq", "zxx"}, {"zqq", "zxq", "zxxq", "zqqxx"});
+            check("z[qx]{2,4}u", {"qqu", "qxu", "xqu", "xxu", "zqq", "zqx", "zxq", "zxx"},
+                {"zqqu", "zxqxu", "zqqxxu"});
+
+            // Expanding the optional arm would leave only 23 bytes for the eight required triples.
+            const auto budget = BuildRegexCandidates("alpha(?:abcdefghijk){0,13}|[qw]{3}", settings);
+            UNIT_ASSERT(budget.Op == ERegexCandidateOp::Or);
+            for (const TString text : {"alpha", "qqq", "qwq", "www"}) {
+                const auto indexed = Analyze(text, settings);
+                UNIT_ASSERT(budget.Matches([&](const auto& term) { return IsIn(indexed, term); }));
+            }
+
+            const TVector<TString> spellings = {"FOO", "FOo", "FoO", "Foo", "fOO", "fOo", "foO", "foo"};
+            check("(?i)foo", spellings, spellings);
+            for (const auto& prefix : {TVector<TString>{"S", "s", "ſ"}, TVector<TString>{"K", "k", "K"}}) {
+                TVector<TString> folded;
+                for (const auto& p : prefix) {
+                    for (const TString suffix : {"OO", "Oo", "oO", "oo"}) {
+                        folded.push_back(p + suffix);
+                    }
+                }
+                check("(?i)" + prefix.back() + "oo", folded, folded);
+            }
+        }
+
+        Y_UNIT_TEST(BuildSearchTermsLegacyNgramKeywords) {
+            Ydb::Table::FulltextIndexSettings::Analyzers analyzers;
+            analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+            analyzers.set_use_filter_ngram(true);
+            analyzers.set_filter_ngram_min_length(3);
+            analyzers.set_filter_ngram_max_length(3);
+            UNIT_ASSERT_VALUES_EQUAL(BuildSearchTerms("%abc%", analyzers), (TVector<TString>{"abc"}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildSearchTermsStructured("+%abc% def", analyzers),
+                                     (TVector<TSearchTerm>{{"abc", true}, {"def", false}}));
         }
 
         Y_UNIT_TEST(BuildSearchTermsStructured) {

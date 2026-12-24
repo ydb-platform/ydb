@@ -66,12 +66,15 @@ RECURSE(
     host
     node_service
     opt
+    predictor
     provider
     proxy_service
+    query_plan
     rm_service
     runtime
     script_executions
     session_actor
+    sql
     tests
 )
 

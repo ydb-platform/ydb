@@ -1,0 +1,7 @@
+SELECT
+    Coalesce(index % 2 == 0, FALSE) AS predicate,
+    AsTuple(index) AS left_value,
+    AsTuple(index + 1L) AS right_value
+FROM
+    Input
+;

@@ -1,7 +1,7 @@
 UNITTEST_FOR(ydb/core/kqp)
 
 FORK_SUBTESTS()
-SPLIT_FACTOR(50)
+SPLIT_FACTOR(40)
 
 REQUIREMENTS(cpu:1)
 SIZE(MEDIUM)
@@ -15,6 +15,8 @@ PEERDIR(
     library/cpp/threading/local_executor
     ydb/core/kqp
     ydb/core/kqp/ut/common
+    ydb/library/workload/kv
+    ydb/library/workload/stock
     yql/essentials/sql/pg_dummy
 )
 

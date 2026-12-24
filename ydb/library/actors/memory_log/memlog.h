@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <utility>
 
 #ifdef _win_
 #include <util/system/winint.h>
@@ -101,6 +102,8 @@ private:
         return (TGrain*)((char*)GetGlobalBuffer() + GrainSize * grainIndex);
     }
 
+    friend struct TMemoryLogMappingTestAccess;
+
     class TMMapArea {
     public:
         TMMapArea(size_t amount) Y_COLD {
@@ -110,20 +113,15 @@ private:
         TMMapArea(const TMMapArea&) = delete;
         TMMapArea& operator=(const TMMapArea& copy) = delete;
 
-        TMMapArea(TMMapArea&& move) Y_COLD {
-            BufPtr = move.BufPtr;
-            Size = move.Size;
-
-            move.BufPtr = nullptr;
-            move.Size = 0;
+        TMMapArea(TMMapArea&& other) noexcept Y_COLD {
+            TakeFrom(other);
         }
 
-        TMMapArea& operator=(TMMapArea&& move) Y_COLD {
-            BufPtr = move.BufPtr;
-            Size = move.Size;
-
-            move.BufPtr = nullptr;
-            move.Size = 0;
+        TMMapArea& operator=(TMMapArea&& other) noexcept Y_COLD {
+            if (this != &other) {
+                MUnmap();
+                TakeFrom(other);
+            }
             return *this;
         }
 
@@ -145,10 +143,20 @@ private:
         }
 
     private:
-        void* BufPtr;
-        size_t Size;
+        void TakeFrom(TMMapArea& other) noexcept {
+            BufPtr = std::exchange(other.BufPtr, nullptr);
+            Size = std::exchange(other.Size, 0);
 #ifdef _win_
-        HANDLE Mapping;
+            Mapping = std::exchange(other.Mapping, nullptr);
+#endif
+        }
+
+        void* BufPtr = nullptr;
+        size_t Size = 0;
+#ifdef _win_
+        friend struct TMemoryLogMappingTestAccess;
+        static void* MapViewOrClose(HANDLE mapping, size_t amount);
+        HANDLE Mapping = nullptr;
 #endif
 
         void MMap(size_t amount);

@@ -950,10 +950,9 @@ private:
                 for (auto& column: columns) {
                     columnSet.insert(column);
                 }
-                if (mergeOut.RowSpec->HasAuxColumns()) {
-                    for (auto item: mergeOut.RowSpec->GetAuxColumns()) {
-                        columnSet.insert(item.first);
-                    }
+                const auto auxColumns = mergeOut.RowSpec->GetAuxColumns();
+                for (const auto& item : auxColumns) {
+                    columnSet.insert(item.first);
                 }
 
                 newOp = Build<TYtMerge>(ctx, merge.Pos())
@@ -984,10 +983,9 @@ private:
                 for (auto& column: columns) {
                     columnSet.insert(column);
                 }
-                if (mergeOut.RowSpec->HasAuxColumns()) {
-                    for (auto item: mergeOut.RowSpec->GetAuxColumns()) {
-                        columnSet.insert(item.first);
-                    }
+                const auto auxColumns = mergeOut.RowSpec->GetAuxColumns();
+                for (const auto& item : auxColumns) {
+                    columnSet.insert(item.first);
                 }
 
                 auto persistInput = Build<TYtPath>(ctx, persist.Pos())

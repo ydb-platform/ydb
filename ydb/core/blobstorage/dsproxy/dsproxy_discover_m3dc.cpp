@@ -15,15 +15,6 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
 // DISCOVER request
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-static bool HasZeroEnsuredLayout(const TBlobStorageGroupInfo& info) {
-    if (info.GetTopology().GetTotalFailRealmsNum() != 3) {
-        return false;
-    }
-    const std::optional<EMirror3dcGroupState> state = GetMirror3dcGroupState(
-        info.GetFailRealmState(0), info.GetFailRealmState(1), info.GetFailRealmState(2));
-    return state && GetMirror3dcGroupLayouts(*state)->Ensured == EMirror3dcLayout::LAYOUT_0;
-}
-
 class TDiscoverVDiskWorker {
     static constexpr ui32 BlobsAtOnce = 100;
 
@@ -269,7 +260,6 @@ public:
 
 private:
     const TIntrusivePtr<TBlobStorageGroupInfo> Info;
-    const bool ProbeSurvivingBlobs;
     TVector<TDiscoverVDiskWorker> VDiskWorkers;
     ui32 NumReadyWorkers = 0;
     TQueue<TDiscoveryState> StateQ;
@@ -278,13 +268,13 @@ public:
     TDiscoverWorker(TIntrusivePtr<TBlobStorageGroupInfo> info, ui64 tabletId, ui32 minGeneration,
             ui32 forceBlockedGeneration)
         : Info(std::move(info))
-        , ProbeSurvivingBlobs(HasZeroEnsuredLayout(*Info))
     {
+        Y_ABORT_UNLESS(Info->GetTopology().GetTotalFailRealmsNum() == 3);
         const ui32 numDisks = Info->GetTotalVDisksNum();
         VDiskWorkers.reserve(numDisks);
         for (ui32 i = 0; i < numDisks; ++i) {
-            const TVDiskID vdiskId = Info->GetVDiskId(i);
-            const bool active = !Info->IsFailedFailRealm(vdiskId.FailRealm);
+            TVDiskID vdiskId = Info->GetVDiskId(i);
+            bool active = Info->IsFailRealmReadable(vdiskId.FailRealm);
             VDiskWorkers.emplace_back(vdiskId, tabletId, minGeneration, forceBlockedGeneration, active);
             NumReadyWorkers += !active;
         }
@@ -296,10 +286,6 @@ public:
                 msgs.push_back(std::move(query));
             }
         }
-    }
-
-    bool RequiresDataProbe() const {
-        return ProbeSurvivingBlobs;
     }
 
     bool Apply(TEvBlobStorage::TEvVGetResult *ev) {
@@ -341,14 +327,10 @@ private:
         TBlobStorageGroupInfo::TGroupVDisks failedGroupDisks(&Info->GetTopology());
         for (const TDiscoverVDiskWorker& worker : VDiskWorkers) {
             if (worker.IsErroneous()) {
-                if (ProbeSurvivingBlobs) {
-                    return false; // Any unavailable active index can hide the latest surviving blob.
-                }
                 failedGroupDisks += TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), worker.GetVDiskId());
             }
         }
-        const auto& checker = Info->GetQuorumChecker();
-        return ProbeSurvivingBlobs || checker.CheckFailModelForGroup(failedGroupDisks);
+        return Info->CheckFailureModelForGroup(failedGroupDisks);
     }
 
     bool ProcessDiscovery() {
@@ -398,40 +380,23 @@ private:
                 NKikimrProto::EReplyStatus status;
                 TIngress ingress;
                 if (!worker.PopBlob(maxId, &status, &ingress)) {
-                    status = NKikimrProto::NODATA; // this disk haven't synced this blob yet, so mark it as NODATA
+                    status = worker.IsErroneous() ? NKikimrProto::ERROR : NKikimrProto::NODATA;
                 }
                 perDiskStatus.push_back(status);
                 mergedIngress.Merge(ingress);
                 NumReadyWorkers -= !worker.IsReady();
             }
 
-            if (ProbeSurvivingBlobs) {
-                bool candidate = false;
-                for (NKikimrProto::EReplyStatus status : perDiskStatus) {
-                    if (status != NKikimrProto::OK && status != NKikimrProto::NODATA) {
-                        return false;
-                    }
-                    candidate |= status == NKikimrProto::OK;
-                }
-                if (candidate) {
-                    // With E=0, ingress cannot prove existence. Verify actual bytes through Get.
-                    StateQ.push(TDiscoveryState{maxId, false});
-                }
-                continue;
-            }
-
-            // check for failure model; if number of reported errors exceeds failure model, return error in discovery
             TBlobStorageGroupInfo::TSubgroupVDisks failedSubgroupDisks(&Info->GetTopology());
-            if (!CheckSubgroupFailModel(perDiskStatus.data(), perDiskStatus.size(), failedSubgroupDisks)) {
+            CollectFailedDisks(perDiskStatus.data(), perDiskStatus.size(), failedSubgroupDisks);
+            auto layout = TSubgroupPartLayout::CreateFromIngress(mergedIngress, Info->Type);
+            const auto quorum = Info->TryPrepareBlobQuorum(maxId.Hash());
+            if (!quorum || !quorum->CheckFailModelForSubgroup(failedSubgroupDisks)) {
                 return false;
             }
-
-            // TODO(alexvru): get rid of ingress here
-            auto layout = TSubgroupPartLayout::CreateFromIngress(mergedIngress, Info->Type);
-            const auto& checker = Info->GetQuorumChecker();
-            auto state = checker.GetBlobState(layout, failedSubgroupDisks);
-            if (state & (TBlobStorageGroupInfo::EBSF_FULL | TBlobStorageGroupInfo::EBSF_RECOVERABLE)) {
-                const bool mustExist = state & TBlobStorageGroupInfo::EBSF_FULL;
+            const TBlobStorageGroupInfo::TSubgroupVDisks none(&Info->GetTopology());
+            const bool mustExist = quorum->CheckEnsuredLayout(layout, none);
+            if (mustExist || quorum->CheckEnsuredLayout(layout, failedSubgroupDisks)) {
                 StateQ.push(TDiscoveryState{maxId, mustExist});
             }
         }
@@ -439,7 +404,7 @@ private:
         return true;
     }
 
-    bool CheckSubgroupFailModel(NKikimrProto::EReplyStatus *perDiskStatus, ui32 count,
+    void CollectFailedDisks(const NKikimrProto::EReplyStatus *perDiskStatus, ui32 count,
             TBlobStorageGroupInfo::TSubgroupVDisks& failedSubgroupDisks) {
         for (ui32 i = 0; i < count; ++i) {
             switch (NKikimrProto::EReplyStatus status = perDiskStatus[i]) {
@@ -455,9 +420,6 @@ private:
                     Y_ABORT("unexpected status# %s", NKikimrProto::EReplyStatus_Name(status).data());
             }
         }
-
-        const auto& checker = Info->GetQuorumChecker();
-        return checker.CheckFailModelForSubgroup(failedSubgroupDisks);
     }
 };
 
@@ -482,7 +444,6 @@ class TBlobStorageGroupMirror3dcDiscoverRequest : public TBlobStorageGroupReques
     // quorum tracker for EvVGetBlock queries
     TGroupQuorumTracker GetBlockTracker;
     bool GetBlockFinished = false;
-    ui32 GetBlockRepliesRemaining = 0;
 
     // number of in flight requests of all kind
     ui32 RequestsInFlight = 0;
@@ -511,7 +472,7 @@ public:
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartDiscover;
-        auto ev = std::make_unique<TEvBlobStorage::TEvDiscover>(TabletId, MinGeneration, ReadBody, DiscoverBlockedGeneration,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscover>(TabletId, MinGeneration, ReadBody, DiscoverBlockedGeneration,
             Deadline, ForceBlockedGeneration, FromLeader);
         ev->RestartCounter = counter;
         return ev;
@@ -534,15 +495,14 @@ public:
 
         // generate GetBlock queries if we need 'em
         if (DiscoverBlockedGeneration) {
-            for (const auto& vdisk : Info->GetVDisks()) {
-                auto vd = Info->GetVDiskId(vdisk.OrderNumber);
-                if (Info->IsFailedFailRealm(vd.FailRealm)) {
+            for (const TBlobStorageGroupInfo::TVDiskInfo& vdisk : Info->GetVDisks()) {
+                TVDiskID vd = Info->GetVDiskId(vdisk.OrderNumber);
+                if (Info->IsFailRealmExcluded(vd.FailRealm)) {
                     continue;
                 }
-                auto query = std::make_unique<TEvBlobStorage::TEvVGetBlock>(TabletId, vd, Deadline);
+                std::unique_ptr<TEvBlobStorage::TEvVGetBlock> query = std::make_unique<TEvBlobStorage::TEvVGetBlock>(TabletId, vd, Deadline);
 
                 DSP_LOG_DEBUG_S("DSPDM06", "sending TEvVGetBlock# " << query->ToString());
-                ++GetBlockRepliesRemaining;
 
                 SendToQueue(std::move(query), 0);
                 ++RequestsInFlight;
@@ -606,8 +566,8 @@ public:
             if (ResultBlobId) {
                 GetInFlight = true;
                 Y_ABORT_UNLESS(ResultBlobId.PartId() == 0);
-                auto query = std::make_unique<TEvBlobStorage::TEvGet>(ResultBlobId, 0U, 0U, Deadline,
-                        NKikimrBlobStorage::Discover, true, !ReadBody && !Worker->RequiresDataProbe(),
+                auto query = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(ResultBlobId, 0U, 0U, Deadline,
+                        NKikimrBlobStorage::Discover, true, !ReadBody,
                         TEvBlobStorage::TEvGet::TForceBlockTabletData(TabletId, ForceBlockedGeneration));
                 query->IsInternal = true;
 
@@ -690,10 +650,10 @@ public:
         if (GetFinished && GetBlockFinished) {
             std::unique_ptr<TEvBlobStorage::TEvDiscoverResult> response;
             if (ResultBlobId) {
-                response.reset(new TEvBlobStorage::TEvDiscoverResult(ResultBlobId, MinGeneration,
+                response.reset(NActors::NewEvent<TEvBlobStorage::TEvDiscoverResult>(ResultBlobId, MinGeneration,
                         ReadBody ? Buffer : TString(), BlockedGeneration));
             } else {
-                response.reset(new TEvBlobStorage::TEvDiscoverResult(NKikimrProto::NODATA, MinGeneration,
+                response.reset(NActors::NewEvent<TEvBlobStorage::TEvDiscoverResult>(NKikimrProto::NODATA, MinGeneration,
                             BlockedGeneration));
             }
 
@@ -716,8 +676,8 @@ public:
         const TDuration duration = TActivationContext::Monotonic() - RequestStartTime;
         LWPROBE(DSProxyRequestDuration, TEvBlobStorage::EvDiscover, 0, duration.SecondsFloat() * 1000.0,
                 TabletId, Info->GroupID.GetRawId(), TLogoBlobID::MaxChannel, "", false);
-        std::unique_ptr<TEvBlobStorage::TEvDiscoverResult> response(new TEvBlobStorage::TEvDiscoverResult(
-                    status, MinGeneration, 0U));
+        auto response = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscoverResult>(
+                    status, MinGeneration, 0U);
         response->ErrorReason = ErrorReason;
         SendResponseAndDie(std::move(response));
         Responded = true;
@@ -745,19 +705,6 @@ public:
             BlockedGeneration = Max(BlockedGeneration, record.GetGeneration());
         } else if (status == NKikimrProto::NODATA) {
             status = NKikimrProto::OK; // assume OK for quorum tracker
-        }
-
-        if (Worker->RequiresDataProbe()) {
-            // E=0 cannot provide an ensured-layout quorum. Collect every active disk instead.
-            if (status != NKikimrProto::OK) {
-                return ReplyAndDie(NKikimrProto::ERROR);
-            }
-            Y_ABORT_UNLESS(GetBlockRepliesRemaining);
-            if (!--GetBlockRepliesRemaining) {
-                GetBlockFinished = true;
-                TryToSatisfyRequest();
-            }
-            return;
         }
 
         switch (NKikimrProto::EReplyStatus quorumStatus = GetBlockTracker.ProcessReply(vdisk, status)) {

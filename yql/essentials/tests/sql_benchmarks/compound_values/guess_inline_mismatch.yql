@@ -1,0 +1,5 @@
+SELECT
+    VisitOrDefault(value, Nothing(Int64?), ($item) -> (Just($item))) AS result
+FROM
+    Input
+;

@@ -4,7 +4,7 @@
 
 #include <memory>
 
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 
@@ -358,7 +358,7 @@ struct TTaskInputMeta {
 };
 
 struct TTaskOutputMeta {
-    NKikimrKqp::TKqpTableSinkSettings* SinkSettings = nullptr;
+    bool SinkUsesBufferActor = false;
     THashMap<ui64, const TKeyDesc::TPartitionInfo*> ShardPartitions;
 };
 
@@ -400,6 +400,7 @@ struct TTaskMeta {
             Blocks
         };
         ui64 ItemsLimit = 0;
+        bool RequireSortedRead = false;
         EReadType ReadType = EReadType::Rows;
         TKqpOlapProgram OlapProgram;
         TVector<NScheme::TTypeInfo> ResultColumnsTypes;
@@ -441,7 +442,8 @@ public:
     size_t BuildAllTasks(std::optional<TLlvmSettings> llvmSettings, const TVector<NKikimrKqp::TKqpNodeResources>& resourcesSnapshot, TQueryExecutionStats* stats, const TPlacementParams& placementParams = {});
     void BuildLiteralTasks();
 
-    NYql::NDqProto::TDqTask* ArenaSerializeTaskToProto(const TTask& task, bool serializeAsyncIoSettings);
+    NYql::NDqProto::TDqTask* ArenaSerializeTaskToProto(const TTask& task, bool serializeAsyncIoSettings,
+        NYql::NDqProto::TDqTask* sharedProgram = nullptr);
     void PersistTasksGraphInfo(NKikimrKqp::TQueryPhysicalGraph& result) const;
     void RestoreTasksGraphInfo(const TVector<NKikimrKqp::TKqpNodeResources>& resourcesSnapshot, const NKikimrKqp::TQueryPhysicalGraph& graphInfo);
 
@@ -525,7 +527,8 @@ private:
     void FillInputDesc(NYql::NDqProto::TTaskInput& inputDesc, const TTaskInput& input,
         bool serializeAsyncIoSettings, bool& enableMetering) const;
 
-    void SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDqTask* result, bool serializeAsyncIoSettings) const;
+    void SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDqTask* result, bool serializeAsyncIoSettings,
+        NYql::NDqProto::TDqTask* sharedProgram = nullptr) const;
 
     std::pair<ui32, TKqpTasksGraph::TTaskType::ECreateReason> GetMaxTasksAggregation(const TStageInfo& stageInfo, ui32 previousTasksCount, ui32 nodesCount);
     std::pair<ui32, TKqpTasksGraph::TTaskType::ECreateReason> GetScanTasksPerNode(const TStageInfo& stageInfo, bool isOlapScan, ui64 nodeId, bool enableShuffleElimination = false) const;
@@ -554,6 +557,5 @@ private:
     std::unique_ptr<TMaxTasksGraph> MaxTasksGraph;
     const bool UseKqpTasksGraphV2;
 };
-
 
 } // namespace NKikimr::NKqp

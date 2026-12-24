@@ -5,15 +5,23 @@
 #include <ydb/core/base/services/blobstorage_service_id.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_params.h>
+#include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_ut_http_request.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_config.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_histograms.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_pdisk_error.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
+#include <ydb/library/testlib/helpers.h>
 
-#include <library/cpp/monlib/dynamic_counters/counters.h>
+#include <library/cpp/monlib/consumers/collecting_consumer.h>
+#include <library/cpp/monlib/dynamic_counters/page.h>
+#include <library/cpp/monlib/encode/spack/spack_v1.h>
 #include <library/cpp/testing/unittest/registar.h>
+
+#include <util/generic/hash_set.h>
+#include <util/stream/mem.h>
+#include <util/stream/str.h>
 
 namespace NKikimr {
     namespace {
@@ -102,10 +110,23 @@ namespace NKikimr {
             IEventBase* event,
             ui32 eventType) {
             const ui64 before = runtime.GetCounter(eventType);
-            runtime.Send(new IEventHandle(skeletonFrontId, edgeActor, event));
+            runtime.Send(IEventHandle::Create(skeletonFrontId, edgeActor, event));
             if (runtime.GetCounter(eventType) == before) {
                 DispatchUntil(runtime, skeletonFrontId, eventType);
             }
+        }
+
+        TIntrusivePtr<NMonitoring::TDynamicCounters> GetVDiskGroup(
+            const TIntrusivePtr<NMonitoring::TDynamicCounters>& counters,
+            const TIntrusivePtr<TVDiskConfig>& config,
+            const TIntrusivePtr<TBlobStorageGroupInfo>& info,
+            const TString& service) {
+            auto group = FindSubgroup(counters, "counters", service);
+            group = FindSubgroup(group, "storagePool", config->BaseInfo.StoragePoolName);
+            group = FindSubgroup(group, "group", Sprintf("%09" PRIu32, info->GroupID.GetRawId()));
+            group = FindSubgroup(group, "orderNumber", Sprintf("%02" PRIu32, info->GetOrderNumber(config->BaseInfo.VDiskIdShort)));
+            group = FindSubgroup(group, "pdisk", Sprintf("%09" PRIu32, config->BaseInfo.PDiskId));
+            return FindSubgroup(group, "media", "rot");
         }
 
         TIntrusivePtr<NMonitoring::TDynamicCounters> GetLatencyGroup(
@@ -114,12 +135,7 @@ namespace NKikimr {
             const TIntrusivePtr<TBlobStorageGroupInfo>& info,
             const TString& handleClass) {
             const bool async = NVDiskMon::THistograms::IsAsyncHandleClass(handleClass);
-            auto group = GetServiceCounters(counters, async ? "vdisks_async" : "vdisks");
-            group = FindSubgroup(group, "storagePool", config->BaseInfo.StoragePoolName);
-            group = FindSubgroup(group, "group", Sprintf("%09" PRIu32, info->GroupID.GetRawId()));
-            group = FindSubgroup(group, "orderNumber", Sprintf("%02" PRIu32, info->GetOrderNumber(config->BaseInfo.VDiskIdShort)));
-            group = FindSubgroup(group, "pdisk", Sprintf("%09" PRIu32, config->BaseInfo.PDiskId));
-            group = FindSubgroup(group, "media", "rot");
+            auto group = GetVDiskGroup(counters, config, info, async ? "vdisks_extended" : "vdisks");
             group = FindSubgroup(group, "handleclass", handleClass);
             return FindSubgroup(group, "subsystem", "latency_histo");
         }
@@ -134,14 +150,40 @@ namespace NKikimr {
         TIntrusivePtr<NMonitoring::TDynamicCounters> GetSkeletonFrontGroup(
             const TIntrusivePtr<NMonitoring::TDynamicCounters>& counters,
             const TIntrusivePtr<TVDiskConfig>& config,
-            const TIntrusivePtr<TBlobStorageGroupInfo>& info) {
-            auto group = GetServiceCounters(counters, "vdisks");
-            group = FindSubgroup(group, "storagePool", config->BaseInfo.StoragePoolName);
-            group = FindSubgroup(group, "group", Sprintf("%09" PRIu32, info->GroupID.GetRawId()));
-            group = FindSubgroup(group, "orderNumber", Sprintf("%02" PRIu32, info->GetOrderNumber(config->BaseInfo.VDiskIdShort)));
-            group = FindSubgroup(group, "pdisk", Sprintf("%09" PRIu32, config->BaseInfo.PDiskId));
-            group = FindSubgroup(group, "media", "rot");
+            const TIntrusivePtr<TBlobStorageGroupInfo>& info,
+            const TString& service = "vdisks") {
+            auto group = GetVDiskGroup(counters, config, info, service);
             return FindSubgroup(group, "subsystem", "skeletonfront");
+        }
+
+        THashSet<TString> ScrapeSensors(const NMonitoring::TDynamicCounterPtr& counters, const TString& service) {
+            NMonitoring::TDynamicCountersPage page("counters", "Counters", counters);
+            THttpRequestMock http;
+            TStringStream output;
+            NMonitoring::TMonService2HttpRequest request(&output, &http, nullptr, &page,
+                "/counters=" + service + "/spack", nullptr);
+            page.Output(request);
+            TStringBuf body(output.Str());
+            UNIT_ASSERT_C(body.SkipPrefix(NMonitoring::HTTPOKSPACK), service);
+            TMemoryInput input(body.data(), body.size());
+            NMonitoring::TCollectingConsumer consumer;
+            NMonitoring::DecodeSpackV1(&input, &consumer, "sensor");
+            THashSet<TString> sensors;
+            for (const auto& metric : consumer.Metrics) {
+                const auto sensor = metric.Labels.Find("sensor");
+                UNIT_ASSERT(sensor);
+                if (sensor->Value() == "LatencyCompletedCount") {
+                    for (const auto& [name, expected] : std::initializer_list<std::pair<TStringBuf, TStringBuf>>{
+                            {"storagePool", StoragePoolName}, {"group", "000000000"}, {"orderNumber", "00"},
+                            {"pdisk", "000000001"}, {"media", "rot"}}) {
+                        const auto label = metric.Labels.Find(name);
+                        UNIT_ASSERT_C(label, name);
+                        UNIT_ASSERT_VALUES_EQUAL_C(label->Value(), expected, name);
+                    }
+                }
+                sensors.emplace(sensor->Value());
+            }
+            return sensors;
         }
 
         void SendRecoveryStatus(
@@ -153,7 +195,7 @@ namespace NKikimr {
                 runtime,
                 skeletonFrontId,
                 edgeActor,
-                new TEvFrontRecoveryStatus(
+                NActors::NewEvent<TEvFrontRecoveryStatus>(
                     phase,
                     NKikimrProto::OK,
                     MakePDiskParams(),
@@ -167,7 +209,7 @@ namespace NKikimr {
                 runtime,
                 skeletonFrontId,
                 edgeActor,
-                new TEvTimeToUpdateStats,
+                NActors::NewEvent<TEvTimeToUpdateStats>(),
                 TEvBlobStorage::EvTimeToUpdateStats);
         }
 
@@ -198,7 +240,7 @@ namespace NKikimr {
             TActorId SkeletonFrontId;
             TActorId SkeletonId;
 
-            explicit TTestEnv(ui64 maxHugePutsInFlight)
+            explicit TTestEnv(ui64 maxHugePutsInFlight, bool extended = true)
                 : Config(MakeConfig(maxHugePutsInFlight))
                 , Runtime(NodeId, false)
             {
@@ -206,6 +248,7 @@ namespace NKikimr {
 
                 TAppPrepare app;
                 app.ClearDomainsAndHive();
+                app.FeatureFlags.SetExtendedVDiskCounters(extended);
                 Runtime.Initialize(app.Unwrap());
 
                 EdgeActor = Runtime.AllocateEdgeActor(NodeId - 1);
@@ -278,7 +321,7 @@ namespace NKikimr {
                 put->GetBufferBytes(),
                 1,
                 status == NKikimrProto::OK ? TString() : TString("test error"));
-            std::unique_ptr<IEventHandle> resultHandle = std::make_unique<IEventHandle>(
+            std::unique_ptr<IEventHandle> resultHandle = IEventHandle::CreateUnique(
                 putHandle->Sender,
                 env.SkeletonId,
                 result.release());
@@ -287,7 +330,7 @@ namespace NKikimr {
                 env.Runtime,
                 env.SkeletonFrontId,
                 env.SkeletonId,
-                new TEvVDiskRequestCompleted(msgCtx, std::move(resultHandle)),
+                NActors::NewEvent<TEvVDiskRequestCompleted>(msgCtx, std::move(resultHandle)),
                 TEvBlobStorage::EvVDiskRequestCompleted);
 
             auto completed = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVPutResult>(
@@ -347,21 +390,34 @@ namespace NKikimr {
 
     Y_UNIT_TEST_SUITE(TSkeletonFrontLatency) {
 
-        Y_UNIT_TEST(AsyncCountersAreRemovedWhenSkeletonFrontStops) {
+        Y_UNIT_TEST_TWIN(ExtendedCountersHaveTheirOwnSpackPage, Enabled) {
+            TTestEnv env(0, Enabled);
+            const auto regular = ScrapeSensors(env.Counters, "vdisks");
+            const auto extended = ScrapeSensors(env.Counters, "vdisks_extended");
+            UNIT_ASSERT(regular.contains("LatencyMs"));
+            // Background handle classes share the extended root, and their histogram is ungated.
+            UNIT_ASSERT(extended.contains("LatencyMs"));
+            UNIT_ASSERT(!regular.contains("LatencyCompletedCount"));
+            UNIT_ASSERT_VALUES_EQUAL(extended.contains("LatencyCompletedCount"), Enabled);
+            UNIT_ASSERT(!regular.contains("SkeletonFront/HugePutsForeground/DelayedCount"));
+            UNIT_ASSERT_VALUES_EQUAL(extended.contains("SkeletonFront/HugePutsForeground/DelayedCount"), Enabled);
+        }
+
+        Y_UNIT_TEST(CountersAreRemovedWhenSkeletonFrontStops) {
             TTestEnv env(0);
             for (const TString& handleClass : {"GetAsync", "GetDiscover", "GetLow", "PutAsyncBlob",
                     "GetFast", "PutTabletLog", "PutUserData"}) {
                 UNIT_ASSERT(GetLatencyGroup(env.Counters, env.Config, env.GroupInfo, handleClass));
             }
             auto counters = env.Counters->FindSubgroup("counters", "vdisks");
-            auto asyncCounters = env.Counters->FindSubgroup("counters", "vdisks_async");
+            auto extendedCounters = FindSubgroup(env.Counters, "counters", "vdisks_extended");
+            UNIT_ASSERT(extendedCounters->FindSubgroup("storagePool", StoragePoolName));
             UNIT_ASSERT(counters);
-            UNIT_ASSERT(asyncCounters);
             SendToSkeletonFront(env.Runtime, env.SkeletonFrontId, env.EdgeActor,
                 new TEvents::TEvPoisonPill(), TEvents::TSystem::PoisonPill);
             UNIT_ASSERT(!env.Runtime.FindActor(env.SkeletonFrontId, NodeId - 1));
             UNIT_ASSERT(!counters->FindSubgroup("storagePool", StoragePoolName));
-            UNIT_ASSERT(!asyncCounters->FindSubgroup("storagePool", StoragePoolName));
+            UNIT_ASSERT(!extendedCounters->FindSubgroup("storagePool", StoragePoolName));
         }
 
         Y_UNIT_TEST(DroppedDelayedPutUserDataRemovesInFlightLatency) {
@@ -382,7 +438,8 @@ namespace NKikimr {
             auto inFlightLatencyUsSum = FindCounter(latencyGroup, "InFlightLatencyUsSum");
             auto maxLatencyUs = FindCounter(latencyGroup, "LatencyUsMax");
             auto skeletonFrontGroup = GetSkeletonFrontGroup(env.Counters, env.Config, env.GroupInfo);
-            auto hugePutsForegroundDelayedCount = FindCounter(skeletonFrontGroup, "SkeletonFront/HugePutsForeground/DelayedCount");
+            auto extendedFrontGroup = GetSkeletonFrontGroup(env.Counters, env.Config, env.GroupInfo, "vdisks_extended");
+            auto hugePutsForegroundDelayedCount = FindCounter(extendedFrontGroup, "SkeletonFront/HugePutsForeground/DelayedCount");
             auto hugePutsForegroundInFlightCount = FindCounter(skeletonFrontGroup, "SkeletonFront/HugePutsForeground/InFlightCount");
 
             env.Runtime.AdvanceCurrentTime(TDuration::MilliSeconds(10));
@@ -400,7 +457,7 @@ namespace NKikimr {
                 env.Runtime,
                 env.SkeletonFrontId,
                 env.EdgeActor,
-                new TEvPDiskErrorStateChange(NKikimrProto::CORRUPTED, 0, "test error"),
+                NActors::NewEvent<TEvPDiskErrorStateChange>(NKikimrProto::CORRUPTED, 0, "test error"),
                 TEvBlobStorage::EvPDiskErrorStateChange);
 
             auto result = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVPutResult>(env.EdgeActor, TDuration::Seconds(1));
@@ -412,6 +469,7 @@ namespace NKikimr {
             UNIT_ASSERT_VALUES_EQUAL(inFlightCount->Val(), 0);
             UNIT_ASSERT_VALUES_EQUAL(inFlightLatencyUsSum->Val(), 0);
             UNIT_ASSERT_VALUES_EQUAL(maxLatencyUs->Val(), maxLatencyUsBeforeError);
+            UNIT_ASSERT_VALUES_EQUAL(hugePutsForegroundDelayedCount->Val(), 0);
         }
 
         Y_UNIT_TEST(CompletedDelayedPutUserDataRemovesInFlightLatency) {
@@ -442,7 +500,8 @@ namespace NKikimr {
             auto inFlightLatencyUsSum = FindCounter(latencyGroup, "InFlightLatencyUsSum");
             auto maxLatencyUs = FindCounter(latencyGroup, "LatencyUsMax");
             auto skeletonFrontGroup = GetSkeletonFrontGroup(env.Counters, env.Config, env.GroupInfo);
-            auto hugePutsForegroundDelayedCount = FindCounter(skeletonFrontGroup, "SkeletonFront/HugePutsForeground/DelayedCount");
+            auto extendedFrontGroup = GetSkeletonFrontGroup(env.Counters, env.Config, env.GroupInfo, "vdisks_extended");
+            auto hugePutsForegroundDelayedCount = FindCounter(extendedFrontGroup, "SkeletonFront/HugePutsForeground/DelayedCount");
             auto hugePutsForegroundInFlightCount = FindCounter(skeletonFrontGroup, "SkeletonFront/HugePutsForeground/InFlightCount");
 
             env.Runtime.AdvanceCurrentTime(TDuration::MilliSeconds(10));

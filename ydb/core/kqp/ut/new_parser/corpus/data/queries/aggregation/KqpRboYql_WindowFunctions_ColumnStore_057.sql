@@ -1,0 +1,6 @@
+PRAGMA YqlSelect = "force";
+
+SELECT a, e,
+    Sum(e) OVER (ORDER BY a ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS suffix_sum
+FROM `/Root/t1`
+ORDER BY a;

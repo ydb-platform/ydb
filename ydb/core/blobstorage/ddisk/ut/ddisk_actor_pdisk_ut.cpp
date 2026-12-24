@@ -10,7 +10,7 @@ namespace {
 void WaitNativeGate(TTestContext& ctx, size_t count = 1) {
     const auto deadline = TInstant::Now() + TDuration::Seconds(30);
     for (;;) {
-        auto state = ctx.SendAndGrab<TEvGateState>(new TEvControlGate());
+        auto state = ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>());
         if (state->Get()->Held >= count) {
             return;
         }
@@ -137,6 +137,74 @@ void TestDevNullWriteAndRead(bool checksums) {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
+    Y_UNIT_TEST(PersistentBufferCutoffSurvivesRestart) {
+        using namespace NDDisk;
+        constexpr ui64 tabletId = 1201;
+        constexpr ui32 generation = 2;
+        constexpr ui64 lsn = 17;
+        const TBlockSelector selector(7, 3 * MinBlockSize, MinBlockSize);
+        const TString payload = MakeData('P', selector.Size);
+
+        TPersistentBufferFormat format;
+        format.EnableWritesBatching = false;
+        TTestContext ctx({.ForcePDiskFallback = true}, NLog::PRI_ERROR, 1, ChunkSize,
+            false, false, MakeIntrusive<NPDisk::TSectorMap>(64_GB), format);
+        const auto connect = [&] {
+            Connect(ctx, tabletId, generation);
+            ctx.DDiskServiceId = MakeBlobStoragePersistentBufferId(ctx.NodeId, PDiskId, SlotId);
+            auto creds = TQueryCredentials::ToPersistentBuffer(tabletId, generation, std::nullopt, 0);
+            auto result = ctx.SendAndGrab<TEvConnectResult>(new TEvConnect(creds));
+            AssertStatus<TEvConnectResult>(result, TReplyStatus::OK);
+            creds.DDiskInstanceGuid = result->Get()->Record.GetDDiskInstanceGuid();
+            creds.ConnectionToken.emplace(result->Get()->Record.GetConnectionToken());
+            return creds;
+        };
+        auto creds = connect();
+        const auto token = ctx.SendAndGrab<TEvGetPersistentBufferRegistrationTokenResult>(
+            new TEvGetPersistentBufferRegistrationToken(creds));
+        AssertStatus<TEvGetPersistentBufferRegistrationTokenResult>(token, TReplyStatus::OK);
+        AssertStatus<TEvRegisterPersistentBufferResult>(ctx.SendAndGrab<TEvRegisterPersistentBufferResult>(
+            new TEvRegisterPersistentBuffer(creds, token->Get()->Record.GetToken())), TReplyStatus::OK);
+
+        auto write = std::make_unique<TEvWritePersistentBuffer>(creds, selector, lsn, TWriteInstruction(0));
+        write->AddPayloadThenChecksum(MakeAlignedRope(payload));
+        AssertStatus<TEvWritePersistentBufferResult>(
+            ctx.SendAndGrab<TEvWritePersistentBufferResult>(write.release()), TReplyStatus::OK);
+
+        const auto list = [&] {
+            auto result = ctx.SendAndGrab<TEvListPersistentBufferResult>(new TEvListPersistentBuffer(creds));
+            AssertStatus<TEvListPersistentBufferResult>(result, TReplyStatus::OK);
+            return result;
+        };
+        const auto read = [&] {
+            return ctx.SendAndGrab<TEvReadPersistentBufferResult>(
+                new TEvReadPersistentBuffer(creds, selector, lsn, generation, {true}));
+        };
+
+        ctx.RestartDDisk(0);
+        creds = connect();
+        const auto retained = list();
+        UNIT_ASSERT_VALUES_EQUAL(retained->Get()->Record.RecordsSize(), 1);
+        const auto& record = retained->Get()->Record.GetRecords(0);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetGeneration(), generation);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetLsn(), lsn);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetVChunkIndex(), selector.VChunkIndex);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetOffsetInBytes(), selector.OffsetInBytes);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetSize(), selector.Size);
+        const auto data = read();
+        AssertStatus<TEvReadPersistentBufferResult>(data, TReplyStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(data->Get()->GetPayload(0).ConvertToString(), payload);
+
+        AssertStatus<TEvErasePersistentBufferResult>(ctx.SendAndGrab<TEvErasePersistentBufferResult>(
+            new TEvErasePersistentBuffer(creds, lsn)), TReplyStatus::OK);
+        ctx.RestartDDisk(0);
+        creds = connect();
+        const auto erased = list();
+        UNIT_ASSERT_VALUES_EQUAL(erased->Get()->Record.GetBarrierLsn(), lsn);
+        UNIT_ASSERT_VALUES_EQUAL(erased->Get()->Record.RecordsSize(), 0);
+        AssertStatus<TEvReadPersistentBufferResult>(read(), TReplyStatus::MISSING_RECORD);
+    }
+
     Y_UNIT_TEST(SectorMapRejectsMultiplePDisks) {
         auto sectors = MakeIntrusive<NPDisk::TSectorMap>(64_GB);
         UNIT_ASSERT_EXCEPTION_CONTAINS(
@@ -190,7 +258,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
             write(creds, 0, 500);
             AssertStatus<NDDisk::TEvWriteResult>(ctx.Grab<NDDisk::TEvWriteResult>(), TReplyStatus::OK);
             ctx.WaitForReservationsSettled();
-            auto initial = ctx.SendAndGrab<TEvGateState>(new TEvControlGate(NPDisk::TEvChunkReserveResult::EventType));
+            auto initial = ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>(NPDisk::TEvChunkReserveResult::EventType));
             const auto reserved = initial->Get()->Reserved;
             UNIT_ASSERT(reserved > 0);
             for (size_t i = 0; i < reserved; ++i) {
@@ -198,7 +266,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
                 AssertStatus<NDDisk::TEvWriteResult>(ctx.Grab<NDDisk::TEvWriteResult>(), TReplyStatus::OK);
             }
             WaitNativeGate(ctx);
-            auto empty = ctx.SendAndGrab<TEvGateState>(new TEvControlGate());
+            auto empty = ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>());
             UNIT_ASSERT_VALUES_EQUAL(empty->Get()->Reserved, 0);
             write(creds, 100, 501);
             // The write parks until a reserve arrives; the read of its unpublished chunk
@@ -216,14 +284,14 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
             fresh.DDiskInstanceGuid = connected->Get()->Record.GetDDiskInstanceGuid();
             fresh.ConnectionToken.emplace(connected->Get()->Record.GetConnectionToken());
             write(fresh, 100, 503, 3);
-            ctx.SendAndGrab<TEvGateState>(new TEvControlGate(0, true));
+            ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>(0, true));
             std::set<ui64> cookies;
             for (ui32 i = 0; i < 2; ++i) {
                 auto result = ctx.Grab<NDDisk::TEvWriteResult>();
                 UNIT_ASSERT(cookies.insert(result->Cookie).second);
                 AssertStatus<NDDisk::TEvWriteResult>(result, result->Cookie == 501 ? TReplyStatus::SESSION_MISMATCH : TReplyStatus::OK);
             }
-            auto completed = ctx.SendAndGrab<TEvGateState>(new TEvControlGate());
+            auto completed = ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>());
             UNIT_ASSERT(completed->Get()->Router);
             UNIT_ASSERT_VALUES_EQUAL(completed->Get()->Held, 0);
             // Batches that complete inline emit no mailbox event. Verify the revoked
@@ -254,7 +322,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
         write(creds, 0, 'I', 500);
         AssertStatus<NDDisk::TEvWriteResult>(ctx.Grab<NDDisk::TEvWriteResult>(), TReplyStatus::OK);
         ctx.WaitForReservationsSettled();
-        ctx.SendAndGrab<TEvGateState>(new TEvControlGate(TEvents::TEvResumeRunnable::EventType));
+        ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>(TEvents::TEvResumeRunnable::EventType));
         write(creds, 1, 'A', 501);
         WaitNativeGate(ctx);
         write(creds, 2, 'S', 502);
@@ -263,10 +331,10 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
         auto fresh = Connect(ctx, 991, 2);
         write(fresh, 3, 'B', 503);
         write(fresh, 4, 'C', 504);
-        const auto held = ctx.SendAndGrab<TEvGateState>(new TEvControlGate());
+        const auto held = ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>());
         UNIT_ASSERT(held->Get()->Held >= 1);
         UNIT_ASSERT(held->Get()->Router);
-        ctx.SendAndGrab<TEvGateState>(new TEvControlGate(0, true));
+        ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>(0, true));
         // The writer which was parked before admission sees the replaced session; the
         // accepted writer and both writers on the fresh connection complete.
         std::set<ui64> cookies;
@@ -277,7 +345,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
                 result->Cookie == 502 ? TReplyStatus::SESSION_MISMATCH : TReplyStatus::OK);
         }
         UNIT_ASSERT(cookies == (std::set<ui64>{501, 502, 503, 504}));
-        const auto state = ctx.SendAndGrab<TEvGateState>(new TEvControlGate());
+        const auto state = ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>());
         UNIT_ASSERT_VALUES_EQUAL(state->Get()->Held, 0);
         UNIT_ASSERT(state->Get()->IoCompletions >= 4);
         for (const auto& [block, value] : std::array<std::pair<ui32, char>, 4>{{
@@ -301,25 +369,25 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
             write->AddPayloadThenChecksum(MakeAlignedRope(MakeData('A', MinBlockSize)));
             AssertStatus<NDDisk::TEvWriteResult>(ctx.SendAndGrab<NDDisk::TEvWriteResult>(write.release()), TReplyStatus::OK);
             ctx.WaitForReservationsSettled();
-            auto before = ctx.SendAndGrab<TEvGateState>(new TEvControlGate(NPDisk::TEvLogResult::EventType));
+            auto before = ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>(NPDisk::TEvLogResult::EventType));
             UNIT_ASSERT(before->Get()->Router && before->Get()->IoCompletions > 0);
             ctx.Send(new NDDisk::TEvDeleteTabletChunks(creds), 501);
             WaitNativeGate(ctx);
             if (phase == 2) {
                 // Release phase one and arm phase two in the same activation.
-                ctx.SendAndGrab<TEvGateState>(new TEvControlGate(NPDisk::TEvLogResult::EventType, true));
+                ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>(NPDisk::TEvLogResult::EventType, true));
                 WaitNativeGate(ctx);
             }
             if (broken) {
-                ctx.SendAndGrab<TEvGateState>(new TEvControlGate(0, false, true));
+                ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>(0, false, true));
             }
             else {
-                ctx.Send(new NPDisk::TEvLogResult(NKikimrProto::INVALID_ROUND, 0, "native session loss", 0));
+                ctx.Send(NActors::NewEvent<NPDisk::TEvLogResult>(NKikimrProto::INVALID_ROUND, 0, "native session loss", 0));
             }
             auto reply = ctx.Grab<NDDisk::TEvDeleteTabletChunksResult>();
             AssertStatus<NDDisk::TEvDeleteTabletChunksResult>(reply, broken ? TReplyStatus::ERROR : TReplyStatus::SESSION_MISMATCH);
             UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, 501);
-            ctx.SendAndGrab<TEvGateState>(new TEvControlGate(0, true));
+            ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>(0, true));
             // A same-type reply barrier catches a duplicate completion without a timed quiet window.
             ctx.Send(new NDDisk::TEvDeleteTabletChunks(creds), 502);
             auto barrier = ctx.Grab<NDDisk::TEvDeleteTabletChunksResult>();
@@ -343,9 +411,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
                 NDDisk::TBlockSelector(0, 0, payload.size()), NDDisk::TWriteInstruction(0));
             write->AddPayloadThenChecksum(MakeAlignedRope(payload));
             AssertStatus<NDDisk::TEvWriteResult>(ctx.SendToAndGrab<NDDisk::TEvWriteResult>(1, write.release()), TReplyStatus::OK);
-            auto sourceState = ctx.SendToAndGrab<TEvGateState>(1, new TEvControlGate());
+            auto sourceState = ctx.SendToAndGrab<TEvGateState>(1, NActors::NewEvent<TEvControlGate>());
             UNIT_ASSERT(sourceState->Get()->Router && sourceState->Get()->IoCompletions > 0);
-            ctx.SendAndGrab<TEvGateState>(new TEvControlGate(NDDisk::TEvReadResult::EventType));
+            ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>(NDDisk::TEvReadResult::EventType));
 
             auto sync = [&](ui32 offset, ui32 size, ui64 cookie) {
                 auto request = std::make_unique<NDDisk::TEvSync>(creds);
@@ -363,7 +431,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
             AssertStatus<NDDisk::TEvWriteResult>(ctx.SendToAndGrab<NDDisk::TEvWriteResult>(1, overwrite.release()), TReplyStatus::OK);
             sync(3 * MinBlockSize, secondSize, 502);
             WaitNativeGate(ctx, 2);
-            ctx.SendAndGrab<TEvGateState>(new TEvControlGate(0, true));
+            ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>(0, true));
             std::set<ui64> cookies;
             for (ui32 i = 0; i < 2; ++i) {
                 auto result = ctx.Grab<NDDisk::TEvSyncResult>();
@@ -374,7 +442,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
             AssertReadResult(ctx.SendAndGrab<NDDisk::TEvReadResult>(
                 new NDDisk::TEvRead(creds, {0, 0, static_cast<ui32>(payload.size() + newer.size())}, {true})),
                 payload + newer, checksums);
-            auto state = ctx.SendAndGrab<TEvGateState>(new TEvControlGate());
+            auto state = ctx.SendAndGrab<TEvGateState>(NActors::NewEvent<TEvControlGate>());
             UNIT_ASSERT(state->Get()->Router && state->Get()->IoCompletions > 0);
             UNIT_ASSERT_VALUES_EQUAL(state->Get()->Held, 0);
             ctx.StopDDisk(0);
@@ -560,6 +628,10 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
 
     Y_UNIT_TEST(ConnectionTokenAcrossRestart) {
         TestConnectionTokenAcrossRestart();
+    }
+
+    Y_UNIT_TEST(ConnectionTokenCollisionAcrossRestart) {
+        TestConnectionTokenCollisionAcrossRestart();
     }
 
     Y_UNIT_TEST(RestartAfterCutLog_Uring) {

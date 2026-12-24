@@ -48,7 +48,7 @@ using namespace NKMeans;
  *   - The row and any specified data columns are written to the output table
  */
 
-class TReshuffleKMeansScan: public TActor<TReshuffleKMeansScan>, public IActorExceptionHandler, public NTable::IScan {
+class TReshuffleKMeansScan: public NActors::TActorWithExceptionHandler<TActor<TReshuffleKMeansScan>>, public NTable::IScan {
 protected:
     using EState = NKikimrTxDataShard::EKMeansState;
 
@@ -75,8 +75,6 @@ protected:
 
     TBatchRowsUploader Uploader;
 
-    TBufferData* OutputBuf = nullptr;
-
     const ui32 Dimensions = 0;
     NTable::TPos EmbeddingPos = 0;
     NTable::TPos DataPos = 1;
@@ -100,7 +98,7 @@ protected:
     bool IsExhausted = false;
 
     std::unique_ptr<IClusters> Clusters;
-    std::vector<std::pair<ui32, double>> TmpClusters;
+    TPostingWriter PostingWriter{Uploader, ScanSettings};
     std::vector<bool> EmptyClusters;
 
 public:
@@ -113,7 +111,7 @@ public:
         const NKikimrTxDataShard::TEvReshuffleKMeansRequest& request,
         const TActorId& responseActorId, TAutoPtr<TEvDataShard::TEvReshuffleKMeansResponse>&& response,
         std::unique_ptr<IClusters>&& clusters)
-        : TActor(&TThis::StateWork)
+        : TActorWithExceptionHandler(&TThis::StateWork)
         , Parent(request.GetParent())
         , Child(request.GetChild())
         , UploadState(request.GetUpload())
@@ -151,10 +149,11 @@ public:
         OutForeign = OverlapClusters > 1 && request.GetOverlapOutForeign();
 
         const auto& embedding = request.GetEmbeddingColumn();
-        const auto& data = request.GetDataColumns();
+        const auto data = MakeUploadDataColumns(table, embedding, request.GetDataColumns(), request.GetIndexType());
         ScanTags = MakeScanTags(table, embedding, data, toBuild, EmbeddingPos, DataPos, InForeign ? &IsForeignPos : nullptr);
         Lead.SetTags(ScanTags);
-        OutputBuf = Uploader.AddDestination(request.GetOutputName(), MakeOutputTypes(table, UploadState, embedding, data, {}, OutForeign));
+        PostingWriter.SetOutput(Uploader.AddDestination(request.GetOutputName(),
+            MakeOutputTypes(table, UploadState, embedding, data, {}, OutForeign)));
 
         EmptyClusters.resize(Clusters->GetClusters().size(), true);
     }
@@ -269,6 +268,11 @@ public:
             return EScan::Final;
         }
 
+        if (PostingWriter.HasPending()) {
+            return EScan::Sleep;
+        }
+        // A batch started during Feed may contain only some postings for this row.
+        Uploader.SetCurrentSourceKey(LastProcessedKey);
         return Uploader.ShouldWaitUpload() ? EScan::Sleep : EScan::Feed;
     }
 
@@ -318,11 +322,11 @@ protected:
         bool batchUploaded = Uploader.Handle(ev);
 
         if (Uploader.GetUploadStatus().IsSuccess()) {
-            if (batchUploaded && !IsExhausted && LastProcessedKey.GetBuffer()
-                && LastProcessedKey.GetBuffer() != LastAckedKey.GetBuffer() && Uploader.AllFlushed()
-                && Uploader.GetUploadBytes() >= NextCheckpointAtBytes) {
+            if (auto flushedKey = Uploader.GetMinFlushedKey();
+                batchUploaded && !IsExhausted && Uploader.GetUploadBytes() >= NextCheckpointAtBytes
+                && flushedKey && flushedKey->GetBuffer() && flushedKey->GetBuffer() != LastAckedKey.GetBuffer()) {
                 NextCheckpointAtBytes = Uploader.GetUploadBytes() + ScanSettings.GetMaxCheckpointBytes();
-                LastAckedKey = LastProcessedKey;
+                LastAckedKey = std::move(*flushedKey);
 
                 auto progress = MakeHolder<TEvDataShard::TEvReshuffleKMeansResponse>();
                 auto& record = progress->Record;
@@ -338,6 +342,12 @@ protected:
                     }
                 }
                 Send(ResponseActorId, progress.Release());
+            }
+            if (PostingWriter.HasPending()) {
+                if (!PostingWriter.Resume()) {
+                    return;
+                }
+                Uploader.SetCurrentSourceKey(LastProcessedKey);
             }
             Driver->Touch(EScan::Feed);
             return;
@@ -400,23 +410,16 @@ protected:
             }
             return;
         }
-        Clusters->FindClusters(row.at(EmbeddingPos).AsBuf(), TmpClusters, OverlapClusters, OverlapRatio);
-        if (OutForeign) {
-            bool foreign = false;
-            if (InForeign) {
-                foreign = row.at(IsForeignPos).AsValue<bool>();
-            }
-            for (auto& [pos, distance]: TmpClusters) {
-                EmptyClusters[pos] = false;
-                AddRowToDataWithForeign(*OutputBuf, Child + pos, sourcePk, dataColumns, origKey, foreign, distance, isPostingLevel);
-                foreign = true;
-            }
-        } else {
-            for (auto& [pos, _]: TmpClusters) {
-                EmptyClusters[pos] = false;
-                AddRowToData(*OutputBuf, Child + pos, sourcePk, dataColumns, origKey, isPostingLevel);
-            }
+        auto& matches = PostingWriter.GetMatches();
+        Clusters->FindClusters(row.at(EmbeddingPos).AsBuf(), matches, OverlapClusters, OverlapRatio);
+        for (const auto& [pos, _] : matches) {
+            EmptyClusters[pos] = false;
         }
+        std::optional<bool> firstForeign;
+        if (OutForeign) {
+            firstForeign = InForeign && row.at(IsForeignPos).AsValue<bool>();
+        }
+        PostingWriter.WriteRow(Child, sourcePk, dataColumns, origKey, isPostingLevel, firstForeign);
     }
 
     void FeedMainToBuild(TArrayRef<const TCell> key, TArrayRef<const TCell> row)
@@ -447,6 +450,8 @@ public:
         , Ev(std::move(ev))
     {
     }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext&, const TActorContext& ctx) final
     {
@@ -582,7 +587,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvReshuffleKMeansRequest::TPtr& ev, c
 
         // 3. Validating vector index settings
         TString error;
-        auto clusters = NKikimr::NKMeans::CreateClusters(request.GetSettings(), 0, error);
+        auto clusters = NKikimr::NKMeans::CreateClusters(request.GetSettings(), 0, error, NKikimr::NKMeans::EClustersMode::AssignOnly);
         if (!clusters) {
             badRequest(error);
         } else if (request.ClustersSize() < 1) {
@@ -609,4 +614,3 @@ void TDataShard::HandleSafe(TEvDataShard::TEvReshuffleKMeansRequest::TPtr& ev, c
 
 
 #undef YDB_LOG_THIS_FILE_COMPONENT
-

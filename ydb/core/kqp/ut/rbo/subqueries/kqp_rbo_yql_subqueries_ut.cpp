@@ -21,7 +21,7 @@
 #include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 #include <ydb/library/aclib/aclib.h>
 #include <yql/essentials/core/pg_settings/guc_settings.h>
@@ -64,15 +64,22 @@ using namespace NYdb::NTable;
 using namespace NYql::NNodes;
 using namespace NStat;
 
-void TestDecorrelation(bool columnTables, bool equalNullsJoinKeys = false) {
+NKikimrConfig::TAppConfig MakeSubqueryAppConfig(bool equalNullsJoinKeys = false, bool markJoin = true) {
     NKikimrConfig::TAppConfig appConfig;
+    // Without the mark join the decorrelation emulates it.
+    appConfig.MutableTableServiceConfig()->SetEnableBlockHashJoinMark(markJoin);
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
     appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
     appConfig.MutableTableServiceConfig()->SetEnableBlockHashJoinEqualNulls(equalNullsJoinKeys);
-    TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+    return appConfig;
+}
+
+// Creates and fills t1, t2 and t3, see the layout below.
+void CreateSubqueryTables(TKikimrRunner& kikimr, bool columnTables) {
     auto db = kikimr.GetTableClient();
     auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -130,6 +137,11 @@ void TestDecorrelation(bool columnTables, bool equalNullsJoinKeys = false) {
     fill("/Root/t1", 12, [](i64 a) { return a % 4; }, [](i64 a) { return 10 * a; }, [&](i64 a) { return group(a % 3); });
     fill("/Root/t2", 12, [](i64 a) { return a % 3; }, [](i64 a) { return a * a; }, [&](i64 a) { return group(a % 4); });
     fill("/Root/t3", 6, [](i64 a) { return a % 2; }, [](i64 a) { return a; }, [&](i64 a) { return group(a % 2); });
+}
+
+void TestDecorrelation(bool columnTables, bool equalNullsJoinKeys = false, bool markJoin = true) {
+    TKikimrRunner kikimr(NKqp::TKikimrSettings(MakeSubqueryAppConfig(equalNullsJoinKeys, markJoin)).SetWithSampleTables(false));
+    CreateSubqueryTables(kikimr, columnTables);
 
     auto queryClient = kikimr.GetQueryClient();
 
@@ -656,6 +668,16 @@ void TestDecorrelation(bool columnTables, bool equalNullsJoinKeys = false) {
             ORDER BY t1.a;
          )",
          R"([[4];[5];[6];[8];[9];[10];[12]])"},
+
+        // The self-join and the IN subquery consume the same filtered source.
+        {R"(
+            $filtered = SELECT t.a FROM `/Root/t1` AS t
+                WHERE EXISTS (SELECT 1 FROM `/Root/t3` AS u WHERE u.a = t.a);
+            SELECT l.a FROM $filtered AS l JOIN $filtered AS r ON l.a = r.a
+            WHERE l.a IN (SELECT a FROM $filtered WHERE a < 4)
+            ORDER BY l.a;
+         )",
+         R"([[1];[2];[3]])"},
     };
 
     for (ui32 i = 0; i < cases.size(); ++i) {
@@ -723,6 +745,209 @@ void TestDecorrelation(bool columnTables, bool equalNullsJoinKeys = false) {
     }
 }
 
+// IN and EXISTS subqueries in the projection: the result is a column, so NULL must stay NULL.
+void TestSubqueryInProjection(bool columnTables, bool markJoin) {
+    TKikimrRunner kikimr(NKqp::TKikimrSettings(MakeSubqueryAppConfig(false, markJoin)).SetWithSampleTables(false));
+    CreateSubqueryTables(kikimr, columnTables);
+
+    const std::string NonNullLookupInNullableSet = R"(
+        SELECT t1.a, t1.b IN (SELECT t3.e FROM `/Root/t3` as t3 WHERE t3.a < 3) AS result
+        FROM `/Root/t1` as t1
+        ORDER BY t1.a;
+    )";
+    const std::string CorrelatedNullableIn = R"(
+        SELECT t1.a, t1.e IN (SELECT t2.e FROM `/Root/t2` as t2 WHERE t1.b = t2.b) AS result
+        FROM `/Root/t1` as t1
+        ORDER BY t1.a;
+    )";
+
+    // The lookup is 1.00 and the only value in its group is 1234.00.
+    const std::string DecimalNarrowingIn = R"(
+        SELECT l.x IN (
+            SELECT CAST(r.c + 1230 AS Decimal(8, 2))
+            FROM `/Root/t2` AS r
+            WHERE r.b = l.b AND r.a = 2
+        ) AS result
+        FROM (
+            SELECT b, CAST(e - 1 AS Decimal(5, 2)) AS x
+            FROM `/Root/t1`
+            WHERE a = 2
+        ) AS l;
+    )";
+
+    // For each t1.b the correlated sets are
+    //   t2.e for t2.b == t1.b: 0 -> {3, 2, 1, 0}, 1 -> {NULL, 0, 3, 2}, 2 -> {2, 1, 0, 3}, 3 -> {}
+    //   t3.e for t3.a < 3: {NULL, 2}, for t3.a > 3: {0, 1, 2}
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        // Correlated IN over non-null columns: t1.a IN {t2.a | t2.b == t1.b} holds iff a % 3 == a % 4.
+        {R"(
+            SELECT t1.c, t1.a IN (SELECT t2.a FROM `/Root/t2` as t2 WHERE t1.b = t2.b) AS result
+            FROM `/Root/t1` as t1
+            ORDER BY t1.c;
+         )",
+         R"([[10;%true];[20;%true];[30;%false];[40;%false];[50;%false];[60;%false];[70;%false];[80;%false];[90;%false];[100;%false];[110;%false];[120;%true]])"},
+
+        // Correlated nullable IN: NULL in the set (t1.b == 1), an empty set (t1.b == 3), a NULL lookup (t1.a == 1).
+        {CorrelatedNullableIn,
+         R"([[1;#];[2;[%true]];[3;[%false]];[4;[%true]];[5;#];[6;[%true]];[7;[%false]];[8;[%true]];[9;#];[10;[%true]];[11;[%false]];[12;[%true]]])"},
+
+        // The subquery reads the lookup too. The two rows share b, but only
+        // the non-null lookup sees the inner NULL row.
+        {R"(
+            SELECT t1.a, t1.e IN (
+                SELECT t2.e FROM `/Root/t2` AS t2
+                WHERE t2.b = t1.b AND t1.e IS NOT NULL AND t2.e IS NULL
+            ) AS result
+            FROM `/Root/t1` AS t1
+            WHERE t1.a IN (1, 5)
+            ORDER BY t1.a;
+         )",
+         R"([[1;[%false]];[5;#]])"},
+
+        {R"(
+            SELECT t1.a, t1.e NOT IN (SELECT t2.e FROM `/Root/t2` as t2 WHERE t1.b = t2.b) AS result
+            FROM `/Root/t1` as t1
+            ORDER BY t1.a;
+         )",
+         R"([[1;#];[2;[%false]];[3;[%true]];[4;[%false]];[5;#];[6;[%false]];[7;[%true]];[8;[%false]];[9;#];[10;[%false]];[11;[%true]];[12;[%false]]])"},
+
+        // A correlation on a nullable column: the row with t1.e NULL reads an empty set, so its IN is false.
+        {R"(
+            SELECT t1.a, t1.b IN (SELECT t2.e FROM `/Root/t2` as t2 WHERE t2.b == t1.e) AS result
+            FROM `/Root/t1` as t1
+            ORDER BY t1.a;
+         )",
+         R"([[1;[%false]];[2;[%true]];[3;[%false]];[4;[%true]];[5;#];[6;[%true]];[7;[%false]];[8;[%true]];[9;#];[10;[%true]];[11;[%false]];[12;[%true]]])"},
+
+        // An empty set makes IN false and NOT IN true, also for a NULL lookup.
+        {R"(
+            SELECT t1.a,
+                t1.e IN (SELECT t3.e FROM `/Root/t3` as t3 WHERE t3.a > 100) AS x,
+                t1.e NOT IN (SELECT t3.e FROM `/Root/t3` as t3 WHERE t3.a > 100) AS y
+            FROM `/Root/t1` as t1
+            WHERE t1.a <= 3
+            ORDER BY t1.a;
+         )",
+         R"([[1;[%false];[%true]];[2;[%false];[%true]];[3;[%false];[%true]]])"},
+
+        {DecimalNarrowingIn, R"([[[%false]]])"},
+
+        // The NULL results reach a filter above the projection.
+        {R"(
+            SELECT q.a FROM (
+                SELECT t1.a AS a, t1.e IN (SELECT t2.e FROM `/Root/t2` as t2 WHERE t1.b = t2.b) AS r
+                FROM `/Root/t1` as t1
+            ) AS q
+            WHERE q.r IS NULL
+            ORDER BY q.a;
+         )",
+         R"([[1];[5];[9]])"},
+
+        // Uncorrelated nullable IN, two subqueries in one projection.
+        {R"(
+            SELECT t1.a,
+                t1.e IN (SELECT t3.e FROM `/Root/t3` as t3 WHERE t3.a < 3) AS x,
+                t1.e IN (SELECT t3.e FROM `/Root/t3` as t3 WHERE t3.a > 3) AS y
+            FROM `/Root/t1` as t1
+            ORDER BY t1.a;
+         )",
+         R"([[1;#;#];[2;[%true];[%true]];[3;#;[%false]];[4;#;[%true]];[5;#;[%true]];[6;[%true];[%true]];[7;#;[%false]];[8;#;[%true]];[9;#;[%true]];[10;[%true];[%true]];[11;#;[%false]];[12;#;[%true]]])"},
+
+        // A non-null lookup with NULL in the set. The query service enables ANSI IN, so an unmatched result is NULL.
+        {NonNullLookupInNullableSet,
+         R"([[1;#];[2;[%true]];[3;#];[4;#];[5;#];[6;[%true]];[7;#];[8;#];[9;#];[10;[%true]];[11;#];[12;#]])"},
+
+        // A correlated IN inside an expression next to an uncorrelated IN.
+        {R"(
+            SELECT t1.a,
+                (t1.a IN (SELECT t2.a FROM `/Root/t2` as t2 WHERE t2.b == t1.b)) AND t1.c > 50 AS x,
+                t1.b IN (SELECT t3.b FROM `/Root/t3` as t3) AS y
+            FROM `/Root/t1` as t1
+            ORDER BY t1.a;
+         )",
+         R"([[1;%false;%true];[2;%false;%false];[3;%false;%false];[4;%false;%true];[5;%false;%true];[6;%false;%false];[7;%false;%false];[8;%false;%true];[9;%false;%true];[10;%false;%false];[11;%false;%false];[12;%true;%true]])"},
+
+        // Correlated EXISTS with a correlation the dependent join domain cannot eliminate.
+        {R"(
+            SELECT t1.a, EXISTS (SELECT t2.a FROM `/Root/t2` as t2 WHERE t2.b == t1.b AND t2.a > t1.a) AS result
+            FROM `/Root/t1` as t1
+            ORDER BY t1.a;
+         )",
+         R"([[1;%true];[2;%true];[3;%false];[4;%true];[5;%true];[6;%true];[7;%false];[8;%true];[9;%true];[10;%true];[11;%false];[12;%false]])"},
+
+        {R"(
+            SELECT t1.a, NOT EXISTS (SELECT t2.a FROM `/Root/t2` as t2 WHERE t2.b == t1.b AND t2.a > t1.a) AS result
+            FROM `/Root/t1` as t1
+            ORDER BY t1.a;
+         )",
+         R"([[1;%false];[2;%false];[3;%true];[4;%false];[5;%false];[6;%false];[7;%true];[8;%false];[9;%false];[10;%false];[11;%true];[12;%true]])"},
+
+        // Uncorrelated EXISTS.
+        {R"(
+            SELECT t1.a,
+                EXISTS (SELECT t3.a FROM `/Root/t3` as t3 WHERE t3.a > 5) AS x,
+                EXISTS (SELECT t3.a FROM `/Root/t3` as t3 WHERE t3.a > 6) AS y
+            FROM `/Root/t1` as t1
+            WHERE t1.a <= 2
+            ORDER BY t1.a;
+         )",
+         R"([[1;%true;%false];[2;%true;%false]])"},
+    };
+
+    auto queryClient = kikimr.GetQueryClient();
+    TStringBuilder failures;
+    for (ui32 i = 0; i < cases.size(); ++i) {
+        const auto& [query, expected] = cases[i];
+        // The client takes a fresh session when a failed query closed the previous one.
+        auto result = queryClient.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        if (!result.IsSuccess()) {
+            failures << "query " << i << ": " << result.GetIssues().ToString() << "\n";
+            continue;
+        }
+        const auto actual = FormatResultSetYson(result.GetResultSet(0));
+        if (actual != expected) {
+            failures << "query " << i << ": expected " << expected << ", got " << actual << "\n";
+        }
+    }
+
+    // Uncorrelated IN and correlated IN with a potentially failing cast use the fallback.
+    for (const auto& [query, expectMarkJoin] : {
+             std::pair{CorrelatedNullableIn, markJoin},
+             std::pair{NonNullLookupInNullableSet, false},
+             std::pair{DecimalNarrowingIn, false},
+         }) {
+        auto explain = queryClient.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+            NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+        if (!explain.IsSuccess()) {
+            failures << "explain: " << explain.GetIssues().ToString() << "\n";
+            continue;
+        }
+        const auto ast = TString{*explain.GetStats()->GetAst()};
+        // The mark join groups only by b here, and b is non-nullable.
+        if (expectMarkJoin && query == CorrelatedNullableIn && ast.Contains("null_safe_key")) {
+            failures << "unexpected nullable correlation key for the IN lookup, ast:\n" << ast << "\n";
+        }
+        if (ast.Contains("MarkKeys") != expectMarkJoin) {
+            failures << "expected " << (expectMarkJoin ? "a" : "no") << " mark join, ast:\n" << ast << "\n";
+        }
+    }
+
+    // A data query does not enable ANSI IN: the frontend types IN over a non-null lookup as Bool, and the NULL in
+    // the set does not make the result NULL.
+    auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+    auto result = session.ExecuteDataQuery(NonNullLookupInNullableSet, NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+    if (!result.IsSuccess()) {
+        failures << "data query: " << result.GetIssues().ToString() << "\n";
+    } else {
+        const TString expected = R"([[1;%false];[2;%true];[3;%false];[4;%false];[5;%false];[6;%true];[7;%false];[8;%false];[9;%false];[10;%true];[11;%false];[12;%false]])";
+        const auto actual = FormatResultSetYson(result.GetResultSet(0));
+        if (actual != expected) {
+            failures << "data query: expected " << expected << ", got " << actual << "\n";
+        }
+    }
+    UNIT_ASSERT_C(failures.empty(), failures);
+}
+
 } // namespace
 
 using namespace NYdb;
@@ -730,9 +955,39 @@ using namespace NYdb::NTable;
 
 Y_UNIT_TEST_SUITE(KqpRboYql) {
 
+    Y_UNIT_TEST_TWIN(ScalarSubqueryPreservesOptionalType, NativeParser) {
+        auto appConfig = MakeSubqueryAppConfig();
+        appConfig.MutableTableServiceConfig()->SetEnableNewYqlParser(NativeParser);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        CreateSubqueryTables(kikimr, /*columnTables=*/false);
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+
+        const auto check = [&](const TString& sql, const TString& type, const TString& expected) {
+            const auto result = session.ExecuteQuery(sql, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), sql << " " << result.GetIssues().ToString());
+            const auto& rows = result.GetResultSet(0);
+            UNIT_ASSERT_VALUES_EQUAL_C(rows.GetColumnsMeta().at(0).Type.ToString(), type, sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(rows), expected, sql);
+        };
+
+        check("SELECT COUNT(*) FROM `/Root/t1`;", "Uint64", "[[12u]]");
+        check("$n = SELECT COUNT(*) FROM `/Root/t1`; SELECT $n;", "Uint64?", "[[[12u]]]");
+        check("SELECT (SELECT 123ul);", "Uint64?", "[[[123u]]]");
+        check("SELECT (SELECT MAX(a) FROM `/Root/t1`);", "Int64?", "[[[12]]]");
+
+        // On empty input a global count returns one row, while a grouped count returns none.
+        check("SELECT (SELECT COUNT(*) FROM `/Root/t1` WHERE a < 0);", "Uint64?", "[[[0u]]]");
+        check("SELECT (SELECT COUNT(*) FROM `/Root/t1` WHERE a < 0 GROUP BY b);", "Uint64?", "[[#]]");
+        check(R"(
+            SELECT (SELECT COUNT(*) FROM `/Root/t2` AS t2 WHERE t2.a < t1.a)
+            FROM `/Root/t1` AS t1 WHERE t1.a = 1;
+        )", "Uint64?", "[[[0u]]]");
+    }
+
     Y_UNIT_TEST(CorrelatedScalarAggregateReuseDoesNotDuplicateVisibleColumns) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -787,6 +1042,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST_TWIN(DecorrelationEqualNullsJoinKeys, EqualNullsJoinKeys) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -857,6 +1113,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST_TWIN(PushFilterBeforeInlining, InlineJoinFilters) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableInlineJoinFiltersAfterCBO(InlineJoinFilters);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
@@ -988,6 +1245,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(CorrelatedScalarSubqueryCBO4KeepsOuterJoinKey) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -1116,6 +1374,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(ExpressionSubquery) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -1217,6 +1476,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(CorrelatedSubquery) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -1330,8 +1590,16 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    Y_UNIT_TEST_QUAD(SubqueryInProjection, ColumnStore, MarkJoin) {
+        TestSubqueryInProjection(ColumnStore, MarkJoin);
+    }
+
     Y_UNIT_TEST_QUAD(Decorrelation, ColumnStore, EqualNullsJoinKeys) {
         TestDecorrelation(ColumnStore, EqualNullsJoinKeys);
+    }
+
+    Y_UNIT_TEST_TWIN(DecorrelationWithoutMarkJoin, ColumnStore) {
+        TestDecorrelation(ColumnStore, /*equalNullsJoinKeys=*/false, /*markJoin=*/false);
     }
 
 }

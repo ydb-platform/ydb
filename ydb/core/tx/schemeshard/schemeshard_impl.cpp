@@ -1,4 +1,5 @@
 #include "schemeshard_impl.h"
+#include "index/index_build_info.h"
 #include "schemeshard_generated_column_utils.h"
 #include "schemeshard__local_index_migration.h"
 #include "schemeshard_svp_migration.h"
@@ -13,6 +14,7 @@
 #include "schemeshard_svp_migration.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/logoblob.h>
 #include <ydb/core/base/metadata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tx_processing.h>
@@ -30,10 +32,10 @@
 #include <ydb/core/statistics/service/service.h>
 #include <ydb/core/sys_view/common/path.h>
 #include <ydb/core/sys_view/common/resolver.h>
-#include <ydb/core/sys_view/partition_stats/partition_stats.h>
+#include <ydb/core/sys_view/partition_stats/collector/collector.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
-#include <ydb/core/tablet_flat/bloom_filter_defaults.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/test_tablet/events.h>
 #include <ydb/core/tx/columnshard/bg_tasks/events/events.h>
@@ -98,6 +100,7 @@ struct TDirectoryEntry {
     TString Owner;
     TMaybe<NKikimrSysView::ESysViewType> SysViewType;
 };
+
 
 }   // anonymous namespace
 
@@ -235,9 +238,6 @@ void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
                 }
             }
 
-            if (indexProto.GetImplementationCase() == NKikimrSchemeOp::TOlapIndexDescription::kMaxIndex) {
-                continue;
-            }
 
             NKikimrSchemeOp::TIndexCreationConfig indexConfig;
             if (!NOlap::ConvertOlapIndexToCreationConfig(indexProto, columnIdToName, indexConfig)) {
@@ -432,6 +432,8 @@ void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActiva
         LocalIndexMigrationStarted = true;
         CollectLocalIndexMigrations(ctx);
     }
+
+    StartIndexShadowDataRepair(ctx, std::move(opts.TablesWithShadowData));
 
     InitializeStatistics(ctx);
 
@@ -1056,9 +1058,10 @@ void TSchemeShard::ClearDescribePathCaches(const TPathElement::TPtr node, bool f
     } else if (node->PathType == NKikimrSchemeOp::EPathType::EPathTypeTable) {
         Y_ABORT_UNLESS(Tables.contains(node->PathId));
         TTableInfo::TPtr tabletInfo = Tables.at(node->PathId);
-        tabletInfo->PreserializedTablePartitions.clear();
-        tabletInfo->PreserializedTablePartitionsNoKeys.clear();
-        tabletInfo->PreserializedTableSplitBoundaries.clear();
+        tabletInfo->PreserializedTablePartitionsChunks.clear();
+        tabletInfo->PreserializedTablePartitionsNoKeysChunks.clear();
+        tabletInfo->PreserializedTableSplitBoundariesChunks.clear();
+        tabletInfo->PreserializedTablePartitionStatsElems.clear();
     }
 }
 
@@ -1134,18 +1137,11 @@ bool TSchemeShard::GetBindingsRooms(
 
     THashMap<ChannelsKey, ui32, decltype(keyHasher)> roomByChannels;
 
-    for (const auto& family : partitionConfig.GetColumnFamilies()) {
-        if (family.GetId() == 0) {
-            continue; // already handled
-        }
-        if (!family.HasStorageConfig()) {
-            continue; // will use the default room
-        }
-
+    auto bindRoom = [&](ui32 familyId, const NKikimrSchemeOp::TStorageConfig& storage) {
         TStorageRoom newRoom(rooms.size());
         if (!ApplyStorageConfig(
                 storagePools,
-                family.GetStorageConfig(),
+                storage,
                 channelsBinding,
                 reverseBinding,
                 newRoom,
@@ -1157,15 +1153,15 @@ bool TSchemeShard::GetBindingsRooms(
         ui32 dataChannel = newRoom.GetChannel(NKikimrStorageSettings::TChannelPurpose::Data, primaryData);
         TSet<ui32> externalChannels = newRoom.GetExternalChannels(0);
         if (dataChannel == primaryData && externalChannels == primaryExternals) {
-            continue; // will use the default room
+            return true; // will use the default room
         }
 
         ChannelsKey cookie = { externalChannels, dataChannel };
 
         auto it = roomByChannels.find(cookie);
         if (it != roomByChannels.end()) {
-            familyRooms[family.GetId()] = it->second;
-            continue;
+            familyRooms[familyId] = it->second;
+            return true;
         }
 
         auto& room = rooms.emplace_back(rooms.size());
@@ -1178,7 +1174,27 @@ bool TSchemeShard::GetBindingsRooms(
             }
         }
         roomByChannels[cookie] = room.GetId();
-        familyRooms[family.GetId()] = room.GetId();
+        familyRooms[familyId] = room.GetId();
+        return true;
+    };
+
+    for (const auto& family : partitionConfig.GetColumnFamilies()) {
+        if (family.GetId() != 0 && family.HasStorageConfig() &&
+            !bindRoom(family.GetId(), family.GetStorageConfig())) {
+            return false;
+        }
+    }
+    for (const auto& tier : partitionConfig.GetTiers()) {
+        const auto& family = tier.GetFamily();
+        if (family.HasStorageConfig() && !bindRoom(family.GetId(), family.GetStorageConfig())) {
+            return false;
+        }
+    }
+    // Channel 255 is reserved by the local DB cookie allocator.
+    if (channelsBinding.size() > TLogoBlobID::MaxChannel) {
+        errorMsg = TStringBuilder() << "Table storage requires " << channelsBinding.size()
+            << " channels, maximum is " << TLogoBlobID::MaxChannel;
+        return false;
     }
 
     return true;
@@ -1691,9 +1707,15 @@ bool TSchemeShard::CheckApplyIf(const NKikimrSchemeOp::TModifyScheme& scheme, TS
     const auto& conditions = scheme.GetApplyIf();
 
     for (const auto& item: conditions) {
+        if (item.HasPathOwnerId() && !item.HasPathId()) {
+            errStr = "fail user constraint in ApplyIf section: PathOwnerId requires PathId";
+            return false;
+        }
+
         if (item.HasPathId()) {
-            TLocalPathId localPathId = item.GetPathId();
-            const auto pathId = TPathId(TabletID(), localPathId);
+            const auto ownerId = item.HasPathOwnerId() ? item.GetPathOwnerId() : TabletID();
+            const TLocalPathId localPathId = item.GetPathId();
+            const TPathId pathId(ownerId, localPathId);
 
             if (!PathsById.contains(pathId)) {
                 errStr = TStringBuilder()
@@ -1926,13 +1948,14 @@ bool TSchemeShard::CheckInFlightLimit(NKikimrSchemeOp::EOperationType opType, TS
     return true;
 }
 
-bool TSchemeShard::CanCreateSnapshot(const TPathId& tablePathId, TTxId txId, NKikimrScheme::EStatus& status, TString& errStr) const {
+bool TSchemeShard::CanCreateSingleSnapshot(const TPathId& tablePathId, TTxId txId, NKikimrScheme::EStatus& status, TString& errStr) const {
     auto it = TablesWithSnapshots.find(tablePathId);
-    if (it == TablesWithSnapshots.end()) {
+    if (it == TablesWithSnapshots.end() || it->second.empty()) {
         return true;
     }
 
-    const auto& snapshotTxId = it->second;
+    const auto& snapshots = it->second;
+    TTxId snapshotTxId = snapshots.contains(txId) ? txId : *snapshots.begin();
     TStepId snapshotStepId;
 
     if (auto sit = SnapshotsStepIds.find(snapshotTxId); sit != SnapshotsStepIds.end()) {
@@ -1942,15 +1965,14 @@ bool TSchemeShard::CanCreateSnapshot(const TPathId& tablePathId, TTxId txId, NKi
     if (txId == snapshotTxId) {
         status = NKikimrScheme::StatusAlreadyExists;
         errStr = TStringBuilder()
-            << "Snapshot with the same txId already presents for table"
+            << "Snapshot with the same txId already present for table"
             << ", tableId:" << tablePathId
-            << ", txId: " << txId
-            << ", snapshotTxId: " << snapshotTxId
+            << ", snapshotTxId: " << txId
             << ", snapshotStepId: " << snapshotStepId;
     } else {
         status = NKikimrScheme::StatusSchemeError;
         errStr = TStringBuilder()
-            << "Snapshot with another txId already presents for table, only one snapshot is allowed for table for now"
+            << "Snapshot with another txId already present for table, only one snapshot is allowed for table for now"
             << ", tableId:" << tablePathId
             << ", txId: " << txId
             << ", snapshotTxId: " << snapshotTxId
@@ -1958,6 +1980,47 @@ bool TSchemeShard::CanCreateSnapshot(const TPathId& tablePathId, TTxId txId, NKi
     }
 
     return false;
+}
+
+bool TSchemeShard::HasTableSnapshot(const TPathId& tablePathId) const {
+    auto it = TablesWithSnapshots.find(tablePathId);
+    return it != TablesWithSnapshots.end() && !it->second.empty();
+}
+
+bool TSchemeShard::HasTableSnapshot(const TPathId& tablePathId, TTxId txId) const {
+    auto it = TablesWithSnapshots.find(tablePathId);
+    return it != TablesWithSnapshots.end() && it->second.find(txId) != it->second.end();
+}
+
+TTxId TSchemeShard::GetSingleTableSnapshot(const TPathId& tablePathId) const {
+    auto it = TablesWithSnapshots.find(tablePathId);
+    Y_ABORT_UNLESS(it != TablesWithSnapshots.end() && it->second.size() == 1,
+        "Table %s should have exactly 1 snapshot", tablePathId.ToString().data());
+    return *it->second.begin();
+}
+
+void TSchemeShard::AddTableSnapshot(const TPathId& tablePathId, TTxId txId) {
+    TablesWithSnapshots[tablePathId].insert(txId);
+    SnapshotTables[txId].insert(tablePathId);
+}
+
+void TSchemeShard::RemoveTableSnapshot(const TPathId& tablePathId, TTxId txId) {
+    if (auto it = TablesWithSnapshots.find(tablePathId); it != TablesWithSnapshots.end()) {
+        it->second.erase(txId);
+        if (it->second.empty()) {
+            TablesWithSnapshots.erase(it);
+        }
+    }
+
+    if (auto it = SnapshotTables.find(txId); it != SnapshotTables.end()) {
+        it->second.erase(tablePathId);
+        if (it->second.empty()) {
+            SnapshotTables.erase(it);
+            SnapshotsStepIds.erase(txId);
+        }
+    } else {
+        SnapshotsStepIds.erase(txId);
+    }
 }
 
 TShardIdx TSchemeShard::ReserveShardIdxs(ui64 count) {
@@ -2065,6 +2128,7 @@ TPathElement::EPathState TSchemeShard::CalcPathState(TTxState::ETxType txType, T
     case TTxState::TxAlterUserAttributes:
     case TTxState::TxInitializeBuildIndex:
     case TTxState::TxPrepareIndexValidation:
+    case TTxState::TxPrepareVectorIndex:
     case TTxState::TxFinalizeBuildIndex:
     case TTxState::TxCreateLock:
     case TTxState::TxDropLock:
@@ -2316,7 +2380,10 @@ void TSchemeShard::PersistCdcStream(NIceDb::TNiceDb& db, const TPathId& pathId) 
         NIceDb::TUpdate<Schema::CdcStream::AwsRegion>(alterData->AwsRegion),
         NIceDb::TUpdate<Schema::CdcStream::State>(alterData->State),
         NIceDb::TUpdate<Schema::CdcStream::UserSIDs>(alterData->UserSIDs),
-        NIceDb::TUpdate<Schema::CdcStream::TraceIds>(alterData->TraceIds)
+        NIceDb::TUpdate<Schema::CdcStream::TraceIds>(alterData->TraceIds),
+        NIceDb::TUpdate<Schema::CdcStream::Compression>(alterData->Compression),
+        NIceDb::TUpdate<Schema::CdcStream::CompressionLevel>(alterData->CompressionLevel),
+        NIceDb::TUpdate<Schema::CdcStream::PartitioningMode>(alterData->PartitioningMode)
     );
 
     db.Table<Schema::CdcStreamAlterData>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
@@ -2345,7 +2412,10 @@ void TSchemeShard::PersistCdcStreamAlterData(NIceDb::TNiceDb& db, const TPathId&
         NIceDb::TUpdate<Schema::CdcStreamAlterData::AwsRegion>(alterData->AwsRegion),
         NIceDb::TUpdate<Schema::CdcStreamAlterData::State>(alterData->State),
         NIceDb::TUpdate<Schema::CdcStreamAlterData::UserSIDs>(alterData->UserSIDs),
-        NIceDb::TUpdate<Schema::CdcStreamAlterData::TraceIds>(alterData->TraceIds)
+        NIceDb::TUpdate<Schema::CdcStreamAlterData::TraceIds>(alterData->TraceIds),
+        NIceDb::TUpdate<Schema::CdcStreamAlterData::Compression>(alterData->Compression),
+        NIceDb::TUpdate<Schema::CdcStreamAlterData::CompressionLevel>(alterData->CompressionLevel),
+        NIceDb::TUpdate<Schema::CdcStreamAlterData::PartitioningMode>(alterData->PartitioningMode)
     );
 }
 
@@ -2598,7 +2668,8 @@ void PersistSchemeLimitsImpl(NIceDb::TNiceDb& db, const TPathId& pathId, const T
         NIceDb::TUpdate<typename PersistentTable::TableCdcStreamsLimit>(limits.MaxTableCdcStreams),
         NIceDb::TUpdate<typename PersistentTable::ExportsLimit>(limits.MaxExports),
         NIceDb::TUpdate<typename PersistentTable::ImportsLimit>(limits.MaxImports),
-        NIceDb::TUpdate<typename PersistentTable::ColumnTableColumnsLimit>(limits.MaxColumnTableColumns)
+        NIceDb::TUpdate<typename PersistentTable::ColumnTableColumnsLimit>(limits.MaxColumnTableColumns),
+        NIceDb::TUpdate<typename PersistentTable::TiersLimit>(limits.MaxTiers)
     );
 }
 
@@ -2790,7 +2861,8 @@ void TSchemeShard::PersistSubDomainState(NIceDb::TNiceDb& db, const TPathId& pat
             NIceDb::TUpdate<Schema::SubDomains::StateVersion>(subDomain.GetDomainStateVersion()),
             NIceDb::TUpdate<Schema::SubDomains::DiskQuotaExceeded>(subDomain.GetDiskQuotaExceeded()),
             NIceDb::TUpdate<Schema::SubDomains::SmallBlobsQuotaExceeded>(subDomain.GetSmallBlobsQuotaExceeded()),
-            NIceDb::TUpdate<Schema::SubDomains::StorageSpaceExhausted>(subDomain.GetStorageSpaceExhausted()));
+            NIceDb::TUpdate<Schema::SubDomains::StorageSpaceExhausted>(subDomain.GetStorageSpaceExhausted()),
+            NIceDb::TUpdate<Schema::SubDomains::SeparateStorageSpaceErrors>(subDomain.GetSeparateStorageSpaceErrors()));
 }
 
 void TSchemeShard::PersistSubDomainSchemeQuotas(NIceDb::TNiceDb& db, const TPathId& pathId, const TSubDomainInfo& subDomain) {
@@ -2847,7 +2919,7 @@ void TSchemeShard::PersistRemoveSubDomain(NIceDb::TNiceDb& db, const TPathId& pa
             db.Table<Schema::WaitingShredTenants>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
         }
 
-        subDomain->ApplyStorageSpaceExhausted(false, this); // keep the counter right, as nothing will clear it now
+        subDomain->ApplyStorageSpaceState(false, false, this); // keep the counter right, as nothing will clear it now
 
         db.Table<Schema::SubDomains>().Key(pathId.LocalPathId).Delete();
         SubDomains.erase(pathId);
@@ -3746,8 +3818,7 @@ void TSchemeShard::PersistAddPersQueueGroupAlter(NIceDb::TNiceDb& db, TPathId pa
         NIceDb::TUpdate<Schema::PersQueueGroupAlters::MaxPQPerShard>(alterData->MaxPartsPerTablet),
         NIceDb::TUpdate<Schema::PersQueueGroupAlters::AlterVersion>(alterData->AlterVersion),
         NIceDb::TUpdate<Schema::PersQueueGroupAlters::TotalGroupCount>(alterData->TotalGroupCount),
-        NIceDb::TUpdate<Schema::PersQueueGroupAlters::NextPartitionId>(alterData->NextPartitionId),
-        NIceDb::TUpdate<Schema::PersQueueGroupAlters::BootstrapConfig>(alterData->BootstrapConfig));
+        NIceDb::TUpdate<Schema::PersQueueGroupAlters::NextPartitionId>(alterData->NextPartitionId));
 }
 
 void TSchemeShard::PersistRemovePersQueueGroupAlter(NIceDb::TNiceDb& db, TPathId pathId) {
@@ -4359,6 +4430,12 @@ void TSchemeShard::PersistUpdateNextShardIdx(NIceDb::TNiceDb& db) const {
                 NIceDb::TUpdate<Schema::SysParams::Value>(ToString(NextLocalShardIdx)));
 }
 
+void TSchemeShard::BumpDatabaseSchemaVersion(NIceDb::TNiceDb& db) {
+    ++DatabaseSchemaVersion;
+    db.Table<Schema::SysParams>().Key(Schema::SysParam_DatabaseSchemaVersion).Update(
+        NIceDb::TUpdate<Schema::SysParams::Value>(ToString(DatabaseSchemaVersion)));
+}
+
 void TSchemeShard::PersistParentDomain(NIceDb::TNiceDb& db, TPathId parentDomain) const {
     db.Table<Schema::SysParams>().Key(Schema::SysParam_ParentDomainSchemeShard).Update(
         NIceDb::TUpdate<Schema::SysParams::Value>(ToString(parentDomain.OwnerId)));
@@ -4496,7 +4573,8 @@ void TSchemeShard::PersistTxShardStatus(NIceDb::TNiceDb& db, TOperationId opId, 
             NIceDb::TUpdate<Schema::TxShardStatus::Success>(status.Success),
             NIceDb::TUpdate<Schema::TxShardStatus::Error>(status.Error),
             NIceDb::TUpdate<Schema::TxShardStatus::BytesProcessed>(status.BytesProcessed),
-            NIceDb::TUpdate<Schema::TxShardStatus::RowsProcessed>(status.RowsProcessed)
+            NIceDb::TUpdate<Schema::TxShardStatus::RowsProcessed>(status.RowsProcessed),
+            NIceDb::TUpdate<Schema::TxShardStatus::DataDigest>(status.DataDigest)
         );
 }
 
@@ -4510,11 +4588,25 @@ NKikimrSchemeOp::TChangefeedUnderlyingTopics ConvertChangefeedUnderlyingTopics(
     return result;
 }
 
+static TString SerializeIfPresent(bool present, const google::protobuf::Message& message) {
+    return present ? message.SerializeAsString() : TString();
+}
+
 void TSchemeShard::PersistBackupSettings(
         NIceDb::TNiceDb& db,
         TPathId pathId,
         const NKikimrSchemeOp::TBackupTask& settings)
 {
+    // NULL means that the DataShard chooses prefixes. An explicitly empty plan
+    // means that the backup must list no materialized indexes, including after reboot.
+    const TString prefixBytes = settings.GetIndexExportPrefixes().SerializeAsString();
+    const auto prefixUpdate = [&]<class TColumn>() -> NIceDb::TUpdateOp {
+        if (settings.HasIndexExportPrefixes()) {
+            return NIceDb::TUpdate<TColumn>(prefixBytes);
+        }
+        return NIceDb::TNull<TColumn>();
+    };
+
 #define PERSIST_BACKUP_SETTINGS(Kind) \
     if (settings.Has##Kind()) { \
         if (IsLocalId(pathId)) { \
@@ -4527,7 +4619,10 @@ void TSchemeShard::PersistBackupSettings(
                 NIceDb::TUpdate<Schema::BackupSettings::ChangefeedUnderlyingTopics>(ConvertChangefeedUnderlyingTopics(settings.GetChangefeedUnderlyingTopics()).SerializeAsString()), \
                 NIceDb::TUpdate<Schema::BackupSettings::NumberOfRetries>(settings.GetNumberOfRetries()), \
                 NIceDb::TUpdate<Schema::BackupSettings::EnableChecksums>(settings.GetEnableChecksums()), \
-                NIceDb::TUpdate<Schema::BackupSettings::EnablePermissions>(settings.GetEnablePermissions())); \
+                NIceDb::TUpdate<Schema::BackupSettings::EnablePermissions>(settings.GetEnablePermissions()), \
+                NIceDb::TUpdate<Schema::BackupSettings::EncryptionSettings>(SerializeIfPresent(settings.HasEncryptionSettings(), settings.GetEncryptionSettings())), \
+                NIceDb::TUpdate<Schema::BackupSettings::Compression>(SerializeIfPresent(settings.HasCompression(), settings.GetCompression())), \
+                prefixUpdate.operator()<Schema::BackupSettings::IndexExportPrefixes>()); \
         } else { \
             db.Table<Schema::MigratedBackupSettings>().Key(pathId.OwnerId, pathId.LocalPathId).Update( \
                 NIceDb::TUpdate<Schema::MigratedBackupSettings::TableName>(settings.GetTableName()), \
@@ -4538,7 +4633,10 @@ void TSchemeShard::PersistBackupSettings(
                 NIceDb::TUpdate<Schema::MigratedBackupSettings::ChangefeedUnderlyingTopics>(ConvertChangefeedUnderlyingTopics(settings.GetChangefeedUnderlyingTopics()).SerializeAsString()), \
                 NIceDb::TUpdate<Schema::MigratedBackupSettings::NumberOfRetries>(settings.GetNumberOfRetries()), \
                 NIceDb::TUpdate<Schema::MigratedBackupSettings::EnableChecksums>(settings.GetEnableChecksums()), \
-                NIceDb::TUpdate<Schema::MigratedBackupSettings::EnablePermissions>(settings.GetEnablePermissions())); \
+                NIceDb::TUpdate<Schema::MigratedBackupSettings::EnablePermissions>(settings.GetEnablePermissions()), \
+                NIceDb::TUpdate<Schema::MigratedBackupSettings::EncryptionSettings>(SerializeIfPresent(settings.HasEncryptionSettings(), settings.GetEncryptionSettings())), \
+                NIceDb::TUpdate<Schema::MigratedBackupSettings::Compression>(SerializeIfPresent(settings.HasCompression(), settings.GetCompression())), \
+                prefixUpdate.operator()<Schema::MigratedBackupSettings::IndexExportPrefixes>()); \
         } \
     }
 
@@ -4553,22 +4651,31 @@ void TSchemeShard::PersistCompletedBackupRestore(NIceDb::TNiceDb& db, TTxId txId
     TPathId pathId = txState.TargetPathId;
 
     if (IsLocalId(pathId)) {
-        db.Table<Schema::CompletedBackups>().Key(pathId.LocalPathId, txId, info.CompletionDateTime).Update(
+        auto row = db.Table<Schema::CompletedBackups>().Key(
+            pathId.LocalPathId, txId, info.CompletionDateTime);
+        row.Update(
             NIceDb::TUpdate<Schema::CompletedBackups::TotalShardCount>(info.TotalShardCount),
             NIceDb::TUpdate<Schema::CompletedBackups::SuccessShardCount>(info.SuccessShardCount),
             NIceDb::TUpdate<Schema::CompletedBackups::StartTime>(info.StartDateTime),
             NIceDb::TUpdate<Schema::CompletedBackups::DataTotalSize>(txState.DataTotalSize),
             NIceDb::TUpdate<Schema::CompletedBackups::Kind>(static_cast<ui8>(kind)));
+        if (info.TableDigest) {
+            row.Update<Schema::CompletedBackups::TableDigest>(info.TableDigest);
+        }
     } else {
-        db.Table<Schema::MigratedCompletedBackups>()
-            .Key(pathId.OwnerId, pathId.LocalPathId,
-                 txId,
-                 info.CompletionDateTime)
-            .Update(NIceDb::TUpdate<Schema::MigratedCompletedBackups::TotalShardCount>(info.TotalShardCount),
-                    NIceDb::TUpdate<Schema::MigratedCompletedBackups::SuccessShardCount>(info.SuccessShardCount),
-                    NIceDb::TUpdate<Schema::MigratedCompletedBackups::StartTime>(info.StartDateTime),
-                    NIceDb::TUpdate<Schema::MigratedCompletedBackups::DataTotalSize>(txState.DataTotalSize),
-                    NIceDb::TUpdate<Schema::MigratedCompletedBackups::Kind>(static_cast<ui8>(kind)));
+        auto row = db.Table<Schema::MigratedCompletedBackups>().Key(
+            pathId.OwnerId, pathId.LocalPathId, txId, info.CompletionDateTime);
+        row.Update(
+            NIceDb::TUpdate<Schema::MigratedCompletedBackups::TotalShardCount>(
+                info.TotalShardCount),
+            NIceDb::TUpdate<Schema::MigratedCompletedBackups::SuccessShardCount>(
+                info.SuccessShardCount),
+            NIceDb::TUpdate<Schema::MigratedCompletedBackups::StartTime>(info.StartDateTime),
+            NIceDb::TUpdate<Schema::MigratedCompletedBackups::DataTotalSize>(txState.DataTotalSize),
+            NIceDb::TUpdate<Schema::MigratedCompletedBackups::Kind>(static_cast<ui8>(kind)));
+        if (info.TableDigest) {
+            row.Update<Schema::MigratedCompletedBackups::TableDigest>(info.TableDigest);
+        }
     }
 }
 
@@ -5234,16 +5341,12 @@ void TSchemeShard::PersistRemoveTable(NIceDb::TNiceDb& db, TPathId pathId, const
         TabletCounters->Simple()[COUNTER_FORMAT_POSITION_TABLE_COUNT].Sub(1);
     }
 
-    if (TablesWithSnapshots.contains(pathId)) {
-        const TTxId snapshotId = TablesWithSnapshots.at(pathId);
-        PersistDropSnapshot(db, snapshotId, pathId);
-
-        TablesWithSnapshots.erase(pathId);
-        SnapshotTables.at(snapshotId).erase(pathId);
-        if (SnapshotTables.at(snapshotId).empty()) {
-            SnapshotTables.erase(snapshotId);
+    if (auto it = TablesWithSnapshots.find(pathId); it != TablesWithSnapshots.end()) {
+        const TVector<TTxId> snapshotIds(it->second.begin(), it->second.end());
+        for (const TTxId snapshotId : snapshotIds) {
+            PersistDropSnapshot(db, snapshotId, pathId);
+            RemoveTableSnapshot(pathId, snapshotId);
         }
-        SnapshotsStepIds.erase(snapshotId);
     }
 
     if (!tableInfo->IsBackup && !tableInfo->IsShardsStatsDetached()) {
@@ -5350,6 +5453,13 @@ void TSchemeShard::PersistLongIncrementalRestoreOp(NIceDb::TNiceDb& db, const NK
         .Key(op.GetTxId())
         .Update(
             NIceDb::TUpdate<Schema::IncrementalRestoreOperations::Operation>(data));
+    PersistedIncrementalRestoreOps[op.GetTxId()] = TPathId(
+        op.GetBackupCollectionPathId().GetOwnerId(), op.GetBackupCollectionPathId().GetLocalId());
+}
+
+void TSchemeShard::PersistRemoveLongIncrementalRestoreOp(NIceDb::TNiceDb& db, ui64 operationId) {
+    db.Table<Schema::IncrementalRestoreOperations>().Key(operationId).Delete();
+    PersistedIncrementalRestoreOps.erase(operationId);
 }
 
 TTabletId TSchemeShard::GetGlobalHive() const {
@@ -5726,7 +5836,7 @@ TSchemeShard::~TSchemeShard() {
 }
 
 TSchemeShard::TSchemeShard(const TActorId &tablet, TTabletStorageInfo *info)
-    : TActor(&TThis::StateInit)
+    : TTabletActor(&TThis::StateInit)
     , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
     , AllowConditionalEraseOperations(1, 0, 1)
     , AllowServerlessStorageBilling(0, 0, 1)
@@ -5834,6 +5944,9 @@ void TSchemeShard::Die(const TActorContext &ctx) {
     if (LocalIndexMigratorId) {
         ctx.Send(LocalIndexMigratorId, new TEvents::TEvPoisonPill());
     }
+    if (IndexShadowDataRepairerId) {
+        ctx.Send(IndexShadowDataRepairerId, new TEvents::TEvPoisonPill());
+    }
     for (TActorId schemeUploader : RunningExportSchemeUploaders) {
         ctx.Send(schemeUploader, new TEvents::TEvPoisonPill());
     }
@@ -5842,6 +5955,9 @@ void TSchemeShard::Die(const TActorContext &ctx) {
     }
     for (TActorId schemeQueryExecutor : RunningImportSchemeQueryExecutors) {
         ctx.Send(schemeQueryExecutor, new TEvents::TEvPoisonPill());
+    }
+    for (TActorId restorer : RunningImportKesusRestorers) {
+        ctx.Send(restorer, new TEvents::TEvPoisonPill());
     }
     for (TActorId continuousBackupCleaner : RunningContinuousBackupCleaners) {
         ctx.Send(continuousBackupCleaner, new TEvents::TEvPoisonPill());
@@ -5904,6 +6020,7 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     EnableBackgroundCompactionServerless = appData->FeatureFlags.GetEnableBackgroundCompactionServerless();
     EnableBorrowedSplitCompaction = appData->FeatureFlags.GetEnableBorrowedSplitCompaction();
     EnableMoveIndex = appData->FeatureFlags.GetEnableMoveIndex();
+    EnableRebuildIndex = appData->FeatureFlags.GetEnableRebuildIndex();
     EnableAlterDatabaseCreateHiveFirst = appData->FeatureFlags.GetEnableAlterDatabaseCreateHiveFirst();
     EnableStatistics = appData->FeatureFlags.GetEnableStatistics();
     EnableWasmCompileController = appData->FeatureFlags.GetEnableWasmCompileController();
@@ -5914,6 +6031,8 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     EnableInitialUniqueIndex = appData->FeatureFlags.GetEnableUniqConstraint();
     EnableAddUniqueIndex = appData->FeatureFlags.GetEnableAddUniqueIndex();
     EnableOnlineAddUniqueIndex = appData->FeatureFlags.GetEnableOnlineAddUniqueIndex();
+    EnableConsistentVectorIndexBuild = appData->FeatureFlags.GetEnableConsistentVectorIndexBuild();
+    EnableHnswIndex = appData->FeatureFlags.GetEnableHnswIndex();
     EnableFulltextIndex = appData->FeatureFlags.GetEnableFulltextIndex();
     EnableCompactFulltextIndex = appData->FeatureFlags.GetEnableCompactFulltextIndex();
     EnableJsonIndex = appData->FeatureFlags.GetEnableJsonIndex();
@@ -5921,6 +6040,9 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     EnableExternalDataSourcesOnServerless = appData->FeatureFlags.GetEnableExternalDataSourcesOnServerless();
     EnableShred = appData->FeatureFlags.GetEnableDataErasure();
     EnableExternalSourceSchemaInference = appData->FeatureFlags.GetEnableExternalSourceSchemaInference();
+    EnableVectorIndexTtl = appData->FeatureFlags.GetEnableVectorIndexTtl();
+
+    SplitSettings.Register(appData->Icb);
 
     ConfigureCompactionQueues(appData->CompactionConfig, ctx);
     ConfigureStatsBatching(appData->SchemeShardConfig, ctx);
@@ -5929,6 +6051,10 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     MaxRestoreBuildIndexShardsInFlight = appData->SchemeShardConfig.GetMaxRestoreBuildIndexShardsInFlight();
     MaxBuildIndexShardsInFlight = appData->SchemeShardConfig.GetMaxBuildIndexShardsInFlight();
     MaxStoredIndexBuilds = appData->SchemeShardConfig.GetMaxStoredIndexBuilds();
+    BuildIndexMaxBatchRows = appData->SchemeShardConfig.GetBuildIndexMaxBatchRows();
+    BuildIndexMaxBatchBytes = appData->SchemeShardConfig.GetBuildIndexMaxBatchBytes();
+    BuildColumnsMaxBatchRows = appData->SchemeShardConfig.GetBuildColumnsMaxBatchRows();
+    BuildColumnsMaxBatchBytes = appData->SchemeShardConfig.GetBuildColumnsMaxBatchBytes();
     ConfigureCondErase(appData->SchemeShardConfig, ctx);
 
     SendStatsIntervalSecondsDedicated = appData->StatisticsConfig.GetBaseStatsSendIntervalSecondsDedicated();
@@ -5965,8 +6091,6 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     SysPartitionStatsCollector = Register(NSysView::CreatePartitionStatsCollector().Release());
 
     StatsParserActorId = Register(CreateStatsParserActor(SelfId()));
-
-    SplitSettings.Register(appData->Icb);
 
     BackupSettings.Register(appData->Icb);
 
@@ -6186,6 +6310,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvPrivate::TEvImportSchemeReady, Handle);
         HFuncTraced(TEvPrivate::TEvImportSchemaMappingReady, Handle);
         HFuncTraced(TEvPrivate::TEvImportSchemeQueryResult, Handle);
+        HFuncTraced(TEvPrivate::TEvImportKesusResult, Handle);
         // } // NImport
 
         // namespace NBackup {
@@ -6220,16 +6345,19 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvDataShard::TEvValidateRowConditionResponse, Handle);
         HFuncTraced(TEvIndexBuilder::TEvCreateRequest, Handle);
         HFuncTraced(TEvIndexBuilder::TEvGetRequest, Handle);
+        HFuncTraced(TEvIndexBuilder::TEvCheckHnswBuildGate, Handle);
         HFuncTraced(TEvIndexBuilder::TEvCancelRequest, Handle);
         HFuncTraced(TEvIndexBuilder::TEvForgetRequest, Handle);
         HFuncTraced(TEvIndexBuilder::TEvListRequest, Handle);
         HFuncTraced(TEvDataShard::TEvBuildIndexProgressResponse, Handle);
         HFuncTraced(TEvPrivate::TEvIndexBuildingMakeABill, Handle);
+        HFuncTraced(TEvPrivate::TEvProgressHnswIndexBuild, Handle);
         HFuncTraced(TEvDataShard::TEvSampleKResponse, Handle);
         HFuncTraced(TEvDataShard::TEvReshuffleKMeansResponse, Handle);
         HFuncTraced(TEvDataShard::TEvRecomputeKMeansResponse, Handle);
         HFuncTraced(TEvDataShard::TEvFilterKMeansResponse, Handle);
         HFuncTraced(TEvDataShard::TEvLocalKMeansResponse, Handle);
+        HFuncTraced(TEvDataShard::TEvDeltaKMeansResponse, Handle);
         HFuncTraced(TEvDataShard::TEvPrefixKMeansResponse, Handle);
         HFuncTraced(TEvIndexBuilder::TEvUploadSampleKResponse, Handle);
         HFuncTraced(TEvDataShard::TEvValidateUniqueIndexResponse, Handle);
@@ -6935,7 +7063,7 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvInitRootShard::TPtr& ev, const TAct
 
 void TSchemeShard::Handle(NKikimr::NOlap::NBackground::TEvRemoveSession::TPtr& ev, const TActorContext& ctx) {
     auto txRemove = BackgroundSessionsManager->TxRemove(ev->Get()->GetClassName(), ev->Get()->GetIdentifier());
-    AFL_VERIFY(!!txRemove);
+    YDB_LOG_VERIFY(!!txRemove);
     Execute(txRemove.release(), ctx);
 }
 
@@ -7941,7 +8069,8 @@ void TSchemeShard::RestartPipeTx(TTabletId tabletId, const TActorContext& ctx) {
                 {"schemeshard", TabletID()},
             );
 
-            PipeClientCache->Send(ctx, ui64(tabletId),  msg.Type, msg.Data, msgCookie.second);
+            // msg.Materialize() is idempotent
+            PipeClientCache->Send(ctx, ui64(tabletId),  msg.Type, msg.Materialize(), msgCookie.second);
         }
     }
 }
@@ -8353,6 +8482,74 @@ void TSchemeShard::FillSeqNo(NKikimrTxColumnShard::TSchemaTxBody& tx, TMessageSe
     tx.MutableSeqNo()->SetRound(seqNo.Round);
 }
 
+// The owning index is the source of truth for posting-table settings and the
+// embedding column. Use the assigned table column id, including during creation.
+void FillHnswPostingTableDescription(
+    const TSchemeShard& ss, TPathId tableId, bool pendingIndex,
+    NKikimrSchemeOp::TTableDescription* tableDescr
+) {
+    const auto& path = ss.PathsById.at(tableId);
+    if (path->Name != NTableIndex::NKMeans::PostingTable) {
+        return;
+    }
+    const auto indexIt = ss.Indexes.find(path->ParentPathId);
+    if (indexIt == ss.Indexes.end()) {
+        return;
+    }
+    // This metadata is derived from the owning index. In particular, a copied
+    // posting table must not retain a graph identity from the source table.
+    tableDescr->ClearLocalHnswIndex();
+    tableDescr->ClearHnswInitialBuildId();
+    tableDescr->ClearHnswInitialBuildDeadlineUs();
+    const auto index = pendingIndex && indexIt->second->AlterData
+        ? indexIt->second->AlterData : indexIt->second;
+    if (index->Type != NKikimrSchemeOp::EIndexTypeGlobalHnsw || index->IndexKeys.empty()) {
+        return;
+    }
+    const auto* hnsw = std::get_if<NKikimrSchemeOp::THnswIndexDescription>(
+        &index->SpecializedIndexDescription);
+    if (!hnsw) {
+        return;
+    }
+    const auto& table = ss.Tables.at(tableId);
+    for (const auto& [columnId, column] : table->Columns) {
+        if (column.Name != index->IndexKeys.back() || column.IsDropped()) {
+            continue;
+        }
+        auto* description = tableDescr->MutableLocalHnswIndex();
+        path->ParentPathId.ToProto(description->MutableIndexId());
+        description->SetSchemaVersion(index->AlterVersion);
+        *description->MutableHnswIndexDescription() = *hnsw;
+        description->MutableHnswIndexDescription()->SetEmbeddingColumnId(columnId);
+        break;
+    }
+
+    if (!tableDescr->HasLocalHnswIndex() || !AppData()->FeatureFlags.GetEnableHnswIndex()
+            || hnsw->GetSettings().settings().vector_type() != Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT) {
+        return;
+    }
+    const auto& indexPath = ss.PathsById.at(path->ParentPathId);
+    for (const auto& [buildId, build] : ss.IndexBuilds) {
+        if (build->IndexType != NKikimrSchemeOp::EIndexTypeGlobalHnsw
+                || build->State != TIndexBuildInfo::EState::Applying
+                || !build->HnswWaitStartedAt || build->TablePathId != indexPath->ParentPathId) {
+            continue;
+        }
+        const bool replaced = build->SubState == TIndexBuildInfo::ESubState::RebuildReplacing
+            && build->ApplyTxDone && build->IndexName == indexPath->Name;
+        if (build->GetBuildIndexName() != indexPath->Name && !replaced) {
+            continue;
+        }
+        const auto timeout = TDuration::Seconds(AppData()->SchemeShardConfig.GetHnswIndexBuildWaitTimeoutSeconds());
+        const auto deadline = build->HnswWaitStartedAt + timeout;
+        if (timeout && AppData()->TimeProvider->Now() < deadline) {
+            tableDescr->SetHnswInitialBuildId(ui64(buildId));
+            tableDescr->SetHnswInitialBuildDeadlineUs(deadline.MicroSeconds());
+        }
+        break;
+    }
+}
+
 TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, TMessageSeqNo seqNo) const {
     Y_VERIFY_S(Tables.contains(pathId), "Unknown table " << pathId);
     Y_VERIFY_S(PathsById.contains(pathId), "Unknown path " << pathId);
@@ -8365,7 +8562,7 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
 
     NKikimrTxDataShard::TFlatSchemeTransaction tx;
     FillSeqNo(tx, seqNo);
-    auto proto = tx.MutableAlterTable();
+    auto* proto = tx.MutableAlterTable();
     FillTableSchemaVersion(alterData->AlterVersion, proto);
     proto->SetName(path->Name);
 
@@ -8400,6 +8597,10 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
             descr->SetFamily(colInfo.Family);
             descr->SetNotNull(colInfo.NotNull);
             descr->SetSetNotNullInProgress(colInfo.SetNotNullInProgress);
+            descr->SetIsBuildInProgress(colInfo.IsBuildInProgress);
+            if (colInfo.DefaultKind == ETableColumnDefaultKind::FromSequence) {
+                descr->SetDefaultFromSequence(colInfo.DefaultValue);
+            }
         }
     }
 
@@ -8408,11 +8609,16 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
     }
 
     proto->MutablePartitionConfig()->CopyFrom(alterData->PartitionConfigCompatible());
+    ProjectTierFamilies(*proto->MutablePartitionConfig());
 
     if (auto* patch = tableInfo->PerShardPartitionConfig.FindPtr(shardIdx)) {
         ApplyPartitionConfigStoragePatch(
             *proto->MutablePartitionConfig(),
             *patch);
+    }
+
+    if (alterData->TableDescriptionFull.Defined()) {
+        *proto->MutableActivateCdcStreams() = alterData->TableDescriptionFull->GetActivateCdcStreams();
     }
 
     if (alterData->TableDescriptionFull.Defined() && alterData->TableDescriptionFull->HasReplicationConfig()) {
@@ -8436,6 +8642,9 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
     } else if (tableInfo->HasDetailedMetricsSettings()) {
         proto->MutableDetailedMetricsSettings()->MutableConfigured()->CopyFrom(tableInfo->GetDetailedMetricsSettings());
     }
+
+    // Refresh derived metadata when index settings have been resolved or changed.
+    FillHnswPostingTableDescription(*this, pathId, true, proto);
 
     TString txBody;
     Y_PROTOBUF_SUPPRESS_NODISCARD tx.SerializeToString(&txBody);
@@ -8464,33 +8673,6 @@ bool TSchemeShard::FillSplitPartitioning(TVector<TString>& rangeEnds, const TCon
     return true;
 }
 
-void TSchemeShard::ApplyPartitionConfigStoragePatch(
-        NKikimrSchemeOp::TPartitionConfig& config,
-        const NKikimrSchemeOp::TPartitionConfig& patch) const
-{
-    THashMap<ui32, ui32> familyRooms;
-    for (const auto& family : patch.GetColumnFamilies()) {
-        familyRooms[family.GetId()] = family.GetRoom();
-    }
-
-    // Patch column families
-    for (size_t i = 0; i < config.ColumnFamiliesSize(); ++i) {
-        auto& family = *config.MutableColumnFamilies(i);
-        auto it = familyRooms.find(family.GetId());
-        if (it != familyRooms.end()) {
-            family.SetRoom(it->second);
-        } else {
-            family.ClearRoom();
-        }
-    }
-
-    // Copy storage rooms as is
-    config.ClearStorageRooms();
-    if (patch.StorageRoomsSize()) {
-        config.MutableStorageRooms()->CopyFrom(patch.GetStorageRooms());
-    }
-}
-
 std::optional<TTempDirInfo> TSchemeShard::ResolveTempDirInfo(const TPathId& pathId) {
     auto path = TPath::Init(pathId, this);
     if (!path) {
@@ -8513,59 +8695,10 @@ std::optional<TTempDirInfo> TSchemeShard::ResolveTempDirInfo(const TPathId& path
 }
 
 // Fills CreateTable transaction for datashard with the specified range
-void TSchemeShard::FillTableDescriptionForShardIdx(
-        TPathId tableId, TShardIdx shardIdx, NKikimrSchemeOp::TTableDescription* tableDescr,
-        TString rangeBegin, TString rangeEnd,
-        bool rangeBeginInclusive, bool rangeEndInclusive, bool newTable)
-{
-    Y_VERIFY_S(Tables.contains(tableId), "Unknown table id " << tableId);
-    const TTableInfo::TPtr tinfo = Tables.at(tableId);
-    TPathElement::TPtr pinfo = *PathsById.FindPtr(tableId);
-
-    TVector<ui32> keyColumnIds = tinfo->FillDescriptionCache(pinfo);
-    if (!tinfo->TableDescription.HasPath()) {
-        tinfo->TableDescription.SetPath(PathToString(pinfo));
-    }
-    tableDescr->CopyFrom(tinfo->TableDescription);
-
-    if (rangeBegin.empty()) {
-        // First partition starts with <NULL, NULL, ..., NULL> key
-        TVector<TCell> nullKey(keyColumnIds.size());
-        rangeBegin = TSerializedCellVec::Serialize(nullKey);
-    }
-
-    tableDescr->SetPartitionRangeBegin(std::move(rangeBegin));
-    tableDescr->SetPartitionRangeEnd(std::move(rangeEnd));
-    tableDescr->SetPartitionRangeBeginIsInclusive(rangeBeginInclusive);
-    tableDescr->SetPartitionRangeEndIsInclusive(rangeEndInclusive);
-
-    // Patch partition config for new-style shards
-    if (const auto* patch = tinfo->PerShardPartitionConfig.FindPtr(shardIdx)) {
-        ApplyPartitionConfigStoragePatch(
-            *tableDescr->MutablePartitionConfig(),
-            *patch);
-    }
-
-    if (tinfo->IsBackup) {
-        tableDescr->SetIsBackup(true);
-    }
-
-    if (tinfo->IsRestore) {
-        tableDescr->SetIsRestore(true);
-    }
-
-    if (tinfo->HasReplicationConfig()) {
-        tableDescr->MutableReplicationConfig()->CopyFrom(tinfo->ReplicationConfig());
-    }
-
-    if (tinfo->HasIncrementalBackupConfig()) {
-        tableDescr->MutableIncrementalBackupConfig()->CopyFrom(tinfo->IncrementalBackupConfig());
-    }
-
-    if (AppData()->DisableRichTableDescriptionForTest) {
-        return;
-    }
-
+void TSchemeShard::FillChildrenDescriptionTemplate(
+    TPathId tableId, const TPathElement::TPtr& pinfo, bool newTable,
+    NKikimrSchemeOp::TTableDescription* children
+) {
     // Fill indexes & cdc streams (if any)
     for (const auto& child : pinfo->GetChildren()) {
         const auto& childName = child.first;
@@ -8583,17 +8716,20 @@ void TSchemeShard::FillTableDescriptionForShardIdx(
                 Y_ABORT_UNLESS(Indexes.contains(childPathId));
                 auto info = Indexes.at(childPathId);
                 DescribeTableIndex(childPathId, childName, newTable ? info->AlterData : info, false, false,
-                    *tableDescr->MutableTableIndexes()->Add()
+                    *children->MutableTableIndexes()->Add()
                 );
                 break;
             }
 
             case NKikimrSchemeOp::EPathTypeCdcStream: {
+                if (!newTable && !childPath->IsCreateFinished()) {
+                    continue;
+                }
                 Y_VERIFY_S(CdcStreams.contains(childPathId), "Cdc stream not found"
                     << ": pathId# " << childPathId
                     << ", name# " << childName);
                 auto info = CdcStreams.at(childPathId);
-                DescribeCdcStream(childPathId, childName, info, *tableDescr->MutableCdcStreams()->Add());
+                DescribeCdcStream(childPathId, childName, info, *children->MutableCdcStreams()->Add());
                 break;
             }
 
@@ -8602,7 +8738,7 @@ void TSchemeShard::FillTableDescriptionForShardIdx(
                     << ": path#d# " << childPathId
                     << ", name# " << childName);
                 auto info = Sequences.at(childPathId);
-                DescribeSequence(childPathId, childName, info, *tableDescr->MutableSequences()->Add());
+                DescribeSequence(childPathId, childName, info, *children->MutableSequences()->Add());
                 break;
             }
 
@@ -8619,6 +8755,49 @@ void TSchemeShard::FillTableDescriptionForShardIdx(
                     << ", childType# " << static_cast<ui32>(childPath->PathType));
         }
     }
+}
+
+void TSchemeShard::FillTableDescriptionForShardIdx(
+    TPathId tableId, TShardIdx shardIdx, NKikimrSchemeOp::TTableDescription* tableDescr,
+    TString rangeBegin, TString rangeEnd,
+    bool rangeBeginInclusive, bool rangeEndInclusive, bool newTable
+) {
+    Y_VERIFY_S(Tables.contains(tableId), "Unknown table id " << tableId);
+    const TTableInfo::TPtr tinfo = Tables.at(tableId);
+    TPathElement::TPtr pinfo = *PathsById.FindPtr(tableId);
+
+    // Destination-specific enrichments, computed against the live context and
+    // shipped to the shared fill pipeline as plain data.
+    NKikimrSchemeOp::TTableDescription descriptionPatch;
+    FillHnswPostingTableDescription(*this, tableId, newTable, &descriptionPatch);
+
+    NKikimrSchemeOp::TTableDescription childrenTemplate;
+    if (!AppData()->DisableRichTableDescriptionForTest) {
+        FillChildrenDescriptionTemplate(tableId, pinfo, newTable, &childrenTemplate);
+    }
+
+    // The path is needed only to prime a cold description cache.
+    TString path;
+    if (!tinfo->TableDescription.HasPath()) {
+        path = PathToString(pinfo);
+    }
+
+    NSchemeShard::FillTableDescriptionForShardIdx(
+        {
+            .TableInfo = *tinfo,
+            .ShardIdx = shardIdx,
+            .RangeBegin = std::move(rangeBegin),
+            .RangeEnd = std::move(rangeEnd),
+            .RangeBeginInclusive = rangeBeginInclusive,
+            .RangeEndInclusive = rangeEndInclusive,
+            .DescriptionPatch = &descriptionPatch,
+            .ChildrenTemplate = &childrenTemplate,
+            .Path = std::move(path),
+            .Name = pinfo->Name,
+            .PathId = tableId,
+        },
+        tableDescr
+    );
 }
 
 // Fills CreateTable transaction that is sent to datashards
@@ -8843,20 +9022,24 @@ void TSchemeShard::OnShardRemoved(const TShardIdx& shardIdx) {
     RemoveShardMetrics(shardIdx);
 }
 
-void TSchemeShard::FillAsyncIndexInfo(const TPathId& tableId, NKikimrTxDataShard::TFlatSchemeTransaction& tx) {
+bool TSchemeShard::IsAsyncIndexImplTable(const TPathId& tableId) {
     Y_ABORT_UNLESS(PathsById.contains(tableId));
 
     auto parent = TPath::Init(tableId, this).Parent();
     Y_ABORT_UNLESS(parent.IsResolved());
 
     if (!parent.Base()->IsTableIndex()) {
-        return;
+        return false;
     }
 
     Y_ABORT_UNLESS(Indexes.contains(parent.Base()->PathId));
     auto index = Indexes.at(parent.Base()->PathId);
 
-    if (index->Type == TTableIndexInfo::EType::EIndexTypeGlobalAsync) {
+    return index->Type == TTableIndexInfo::EType::EIndexTypeGlobalAsync;
+}
+
+void TSchemeShard::FillAsyncIndexInfo(const TPathId& tableId, NKikimrTxDataShard::TFlatSchemeTransaction& tx) {
+    if (IsAsyncIndexImplTable(tableId)) {
         tx.MutableAsyncIndexInfo();
     }
 }
@@ -8953,7 +9136,17 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TAppConfig& appConfi
         MaxRestoreBuildIndexShardsInFlight = schemeShardConfig.GetMaxRestoreBuildIndexShardsInFlight();
         MaxBuildIndexShardsInFlight = schemeShardConfig.GetMaxBuildIndexShardsInFlight();
         MaxStoredIndexBuilds = schemeShardConfig.GetMaxStoredIndexBuilds();
+        BuildIndexMaxBatchRows = schemeShardConfig.GetBuildIndexMaxBatchRows();
+        BuildIndexMaxBatchBytes = schemeShardConfig.GetBuildIndexMaxBatchBytes();
+        BuildColumnsMaxBatchRows = schemeShardConfig.GetBuildColumnsMaxBatchRows();
+        BuildColumnsMaxBatchBytes = schemeShardConfig.GetBuildColumnsMaxBatchBytes();
         ConfigureCondErase(schemeShardConfig, ctx);
+    } else {
+        // The notification dropped the whole section: rebuild the split/merge
+        // entries with an empty config, so a removed override still releases
+        // the types back to the default. Other in-flight limits keep the
+        // pre-existing stickiness.
+        ConfigureStatsOperations(NKikimrConfig::TSchemeShardConfig(), ctx);
     }
 
     if (appConfig.HasTableProfilesConfig()) {
@@ -8995,6 +9188,7 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TFeatureFlags& featu
     EnableBackgroundCompactionServerless = featureFlags.GetEnableBackgroundCompactionServerless();
     EnableBorrowedSplitCompaction = featureFlags.GetEnableBorrowedSplitCompaction();
     EnableMoveIndex = featureFlags.GetEnableMoveIndex();
+    EnableRebuildIndex = featureFlags.GetEnableRebuildIndex();
     EnableAlterDatabaseCreateHiveFirst = featureFlags.GetEnableAlterDatabaseCreateHiveFirst();
     EnableStatistics = featureFlags.GetEnableStatistics();
     EnableWasmCompileController = featureFlags.GetEnableWasmCompileController();
@@ -9005,12 +9199,15 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TFeatureFlags& featu
     EnableResourcePoolsOnServerless = featureFlags.GetEnableResourcePoolsOnServerless();
     EnableInitialUniqueIndex = featureFlags.GetEnableUniqConstraint();
     EnableAddUniqueIndex = featureFlags.GetEnableAddUniqueIndex();
+    EnableConsistentVectorIndexBuild = featureFlags.GetEnableConsistentVectorIndexBuild();
+    EnableHnswIndex = featureFlags.GetEnableHnswIndex();
     EnableFulltextIndex = featureFlags.GetEnableFulltextIndex();
     EnableCompactFulltextIndex = featureFlags.GetEnableCompactFulltextIndex();
     EnableJsonIndex = featureFlags.GetEnableJsonIndex();
     EnableExternalDataSourcesOnServerless = featureFlags.GetEnableExternalDataSourcesOnServerless();
     EnableShred = featureFlags.GetEnableDataErasure();
     EnableExternalSourceSchemaInference = featureFlags.GetEnableExternalSourceSchemaInference();
+    EnableVectorIndexTtl = featureFlags.GetEnableVectorIndexTtl();
 }
 
 void TSchemeShard::ConfigureStatsBatching(const NKikimrConfig::TSchemeShardConfig& config, const TActorContext& ctx) {
@@ -9024,20 +9221,39 @@ void TSchemeShard::ConfigureStatsBatching(const NKikimrConfig::TSchemeShardConfi
     );
 }
 
+void ApplySplitMergeInFlightDefaults(
+    absl::flat_hash_map<TTxState::ETxType, ui32>& limits,
+    ui32 splitMergeDefault)
+{
+    for (TTxState::ETxType txType : {
+             TTxState::ETxType::TxSplitTablePartition,
+             TTxState::ETxType::TxMergeTablePartition,
+         })
+    {
+        if (!limits.contains(txType)) {
+            limits[txType] = splitMergeDefault;
+        }
+    }
+}
+
 void TSchemeShard::ConfigureStatsOperations(const NKikimrConfig::TSchemeShardConfig& config, const TActorContext& ctx) {
+    // The incoming config is the authoritative override set for the split/merge
+    // tx types: rebuild their entries on every reload, so an override removed
+    // on reload releases the type back to the default instead of sticking
+    // forever. Other tx types keep the pre-existing accumulate semantics.
+    InFlightLimits.erase(TTxState::ETxType::TxSplitTablePartition);
+    InFlightLimits.erase(TTxState::ETxType::TxMergeTablePartition);
+
     for (const auto& operationConfig: config.GetInFlightCounterConfig()) {
         ui32 limit = operationConfig.GetInFlightLimit();
         auto txState = ConvertToTxType(operationConfig.GetType());
         InFlightLimits[txState] = limit;
     }
 
-    if (InFlightLimits.empty()) {
-        NKikimrConfig::TSchemeShardConfig_TInFlightCounterConfig inFlightCounterConfig;
-        auto defaultInFlightLimit = inFlightCounterConfig.GetInFlightLimit();
-        InFlightLimits[TTxState::ETxType::TxSplitTablePartition] = defaultInFlightLimit;
-        InFlightLimits[TTxState::ETxType::TxMergeTablePartition] = defaultInFlightLimit;
-        YDB_LOG_NOTICE_CTX(ctx, "OperationsProcessing config, using default configuration");
-    }
+    // The split/merge types the config omits fall back to the
+    // `SplitMergeInFlightLimit` ICB control - a partial config must not leave
+    // them with the unbounded generic proto default (10000).
+    ApplySplitMergeInFlightDefaults(InFlightLimits, SplitSettings.SplitMergeInFlightLimit);
 
     for (auto it = InFlightLimits.begin(); it != InFlightLimits.end(); ++it) {
         YDB_LOG_NOTICE_CTX(ctx, "OperationsProcessing config, in-flight limit for tx type",

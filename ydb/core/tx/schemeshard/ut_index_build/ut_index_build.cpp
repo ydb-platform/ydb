@@ -8,7 +8,9 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/scheme_board/events.h>
+#include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
+#include <ydb/core/tx/tx_allocator_client/actor_client.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 
 using namespace NKikimr;
@@ -254,6 +256,28 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         }
     }
 
+    Y_UNIT_TEST(BillingTxType) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key"   Type: "Uint32" }
+            Columns { Name: "index" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // with no progress from the shard the build stays in Filling and is billed every ReBillPeriod (10s)
+        TBlockEvents<TEvDataShard::TEvBuildIndexProgressResponse> progressBlocker(runtime);
+        TestBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table",
+            TBuildIndexConfig{"index1", NKikimrSchemeOp::EIndexTypeGlobal, {"index"}, {}, {}});
+        env.SimulateSleep(runtime, TDuration::Seconds(15));
+
+        UNIT_ASSERT_GT(GetTabletTxCompleted(runtime, TTestTxConfig::SchemeShard, "SchemeShard/TxBillingIndexBuild"), 0);
+    }
+
     void BaseCase(NKikimrSchemeOp::EIndexType indexType) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -461,6 +485,53 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
 
     Y_UNIT_TEST(BaseCaseUniq) {
         BaseCase(NKikimrSchemeOp::EIndexType::EIndexTypeGlobalUnique);
+    }
+
+    Y_UNIT_TEST(AllocateTxIdIsNotDuplicatedWhileInFlight) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              Columns { Name: "key"   Type: "Uint32" }
+              Columns { Name: "index" Type: "Uint32" }
+              Columns { Name: "value" Type: "Utf8"   }
+              KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        WriteRows(runtime, TTestTxConfig::FakeHiveTablets, 1, 100);
+
+        const ui64 buildIndexId = ++txId;
+
+        TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> allocateBlocker(runtime,
+            [buildIndexId](const auto& ev) {
+                return ev->Cookie == buildIndexId;
+            });
+
+        // Cannot use TestBuildIndex here: TEvCreateResponse is sent only after Locking completes.
+        AsyncBuildIndex(runtime, buildIndexId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table",
+            TBuildIndexConfig{"index1", NKikimrSchemeOp::EIndexTypeGlobal, {"index"}, {}, {}});
+
+        runtime.WaitFor("locking allocate result", [&] {
+            return allocateBlocker.size() >= 1;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(allocateBlocker.size(), 1u);
+
+        // This calls Progress in Locking while the allocate request is still in flight.
+        auto duplicateStats = MakeHolder<TEvIndexBuilder::TEvGetIndexStatsResponse>();
+        duplicateStats->BuildId = buildIndexId;
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(), duplicateStats.Release());
+        env.SimulateSleep(runtime, TDuration::Seconds(1));
+
+        UNIT_ASSERT_VALUES_EQUAL_C(allocateBlocker.size(), 1u,
+            "Duplicate TEvAllocateResult arrived while previous allocation request is in flight");
+
+        allocateBlocker.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildIndexId);
+
+        auto descr = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildIndexId);
+        UNIT_ASSERT_VALUES_EQUAL(descr.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
     }
 
     void CancellationNotEnoughRetries(NKikimrSchemeOp::EIndexType indexType) {
@@ -1174,6 +1245,64 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         IndexPartitioningIsPersisted(NKikimrSchemeOp::EIndexType::EIndexTypeGlobalUnique, AlwaysSetSystemOwner);
     }
 
+    // The index impl table is created with ShadowData and KeepEraseMarkers for the build.
+    // Both must stay turned off after the build is done, including after a SchemeShard restart.
+    void ShadowDataClearedAfterReboot(NKikimrSchemeOp::EIndexType indexType) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key"   Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        WriteRow(runtime, ++txId, "/MyRoot/Table", 0, 1, "value1");
+
+        const ui64 buildIndexTx = ++txId;
+        TestBuildIndex(runtime, buildIndexTx, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table",
+            TBuildIndexConfig{"Index", indexType, {"value"}, {}, {}});
+        env.TestWaitNotification(runtime, buildIndexTx);
+
+        auto buildIndexOperation = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildIndexTx);
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            buildIndexOperation.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE,
+            buildIndexOperation.DebugString()
+        );
+
+        const auto checkIndex = [&](const TString& stage) {
+            TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Index"), {
+                NLs::PathExist,
+                NLs::IndexType(indexType),
+                NLs::IndexState(NKikimrSchemeOp::EIndexStateReady)
+            });
+
+            const auto desc = DescribePrivatePath(runtime, "/MyRoot/Table/Index/indexImplTable", true);
+            TestDescribeResult(desc, {NLs::IsTable});
+            UNIT_ASSERT_C(desc.GetPathDescription().GetTable().HasPartitionConfig(), stage);
+            const auto& config = desc.GetPathDescription().GetTable().GetPartitionConfig();
+            UNIT_ASSERT_C(!config.HasShadowData(),
+                "ShadowData is present " << stage << ": " << config.ShortDebugString());
+            UNIT_ASSERT_C(!config.GetCompactionPolicy().GetKeepEraseMarkers(),
+                "KeepEraseMarkers is set " << stage << ": " << config.ShortDebugString());
+        };
+
+        checkIndex("before SchemeShard reboot");
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        checkIndex("after SchemeShard reboot");
+    }
+
+    Y_UNIT_TEST(ShadowDataClearedAfterReboot) {
+        ShadowDataClearedAfterReboot(NKikimrSchemeOp::EIndexType::EIndexTypeGlobal);
+    }
+
+    Y_UNIT_TEST(ShadowDataClearedAfterRebootUniq) {
+        ShadowDataClearedAfterReboot(NKikimrSchemeOp::EIndexType::EIndexTypeGlobalUnique);
+    }
+
     void DropIndex(NKikimrSchemeOp::EIndexType indexType) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -1831,6 +1960,59 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         // Check that the oldest request is forgotten
         listing = TestListBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL(listing.EntriesSize(), 2);
+    }
+
+    Y_UNIT_TEST(ScanSettingsDefaultsFromConfig) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .BuildIndexMaxBatchRows(123)
+            .BuildIndexMaxBatchBytes(456));
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              Columns { Name: "key"   Type: "Uint32" }
+              Columns { Name: "index" Type: "Uint32" }
+              KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TVector<std::pair<ui32, ui64>> observed;
+        auto observer = runtime.AddObserver<TEvDataShard::TEvBuildIndexCreateRequest>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetColumnBuildSettings().columnSize() == 0) {
+                observed.emplace_back(
+                    record.GetScanSettings().GetMaxBatchRows(),
+                    record.GetScanSettings().GetMaxBatchBytes());
+            }
+        });
+
+        auto buildIndex = [&](const TString& name, std::optional<std::pair<ui32, ui64>> scanSettings) {
+            NKikimrIndexBuilder::TIndexBuildSettings settings;
+            settings.set_source_path("/MyRoot/Table");
+            settings.set_max_shards_in_flight(1);
+            auto& index = *settings.mutable_index();
+            index.set_name(name);
+            index.add_index_columns("index");
+            index.mutable_global_index();
+            if (scanSettings) {
+                settings.MutableScanSettings()->SetMaxBatchRows(scanSettings->first);
+                settings.MutableScanSettings()->SetMaxBatchBytes(scanSettings->second);
+            }
+            auto sender = runtime.AllocateEdgeActor();
+            auto request = new TEvIndexBuilder::TEvCreateRequest(++txId, "/MyRoot", std::move(settings));
+            ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, request);
+            env.TestWaitNotification(runtime, txId);
+        };
+
+        buildIndex("index1", std::nullopt);
+        buildIndex("index2", std::make_pair(5u, 6u));
+
+        UNIT_ASSERT_VALUES_EQUAL(observed.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(observed[0].first, 123u);
+        UNIT_ASSERT_VALUES_EQUAL(observed[0].second, 456u);
+        UNIT_ASSERT_VALUES_EQUAL(observed[1].first, 5u);
+        UNIT_ASSERT_VALUES_EQUAL(observed[1].second, 6u);
     }
 }
 

@@ -104,7 +104,7 @@ class TBlobStorageGroupBlockRequest : public TBlobStorageGroupRequestActor {
     }
 
     void ReplyAndDie(NKikimrProto::EReplyStatus status) override {
-        std::unique_ptr<TEvBlobStorage::TEvBlockResult> result(new TEvBlobStorage::TEvBlockResult(status));
+        auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvBlockResult>(status);
         result->ErrorReason = ErrorReason;
         result->IsTabletStorageInfoVersionObsolete = status != NKikimrProto::OK && SeenObsoleteVersion;
         result->ActualGeneration = ActualGeneration;
@@ -128,7 +128,7 @@ class TBlobStorageGroupBlockRequest : public TBlobStorageGroupRequestActor {
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartBlock;
-        auto ev = std::make_unique<TEvBlobStorage::TEvBlock>(TabletId, Generation, Deadline, IssuerGuid, WriteSource,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvBlock>(TabletId, Generation, Deadline, IssuerGuid, WriteSource,
             Version);
         ev->IsIdempotent = IsIdempotent;
         ev->RestartCounter = counter;
@@ -168,7 +168,8 @@ public:
 
         for (const auto& vdisk : Info->GetVDisks()) {
             const auto vd = Info->GetVDiskId(vdisk.OrderNumber);
-            if (Info->GetFailRealmState(vd.FailRealm) == NKikimrBlobStorage::TGroupInfo::TFailRealm::F) {
+            if (!Info->IsWriteTargetRealm(vd.FailRealm)) {
+                QuorumTracker.ExcludeDisk(vd);
                 continue;
             }
             SendBlockRequest(vd);

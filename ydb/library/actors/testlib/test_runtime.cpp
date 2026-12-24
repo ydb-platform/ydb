@@ -199,6 +199,18 @@ namespace NActors {
         evList.clear();
     }
 
+    void TEventMailBox::AdjustDeadlines(TInstant oldTime, TInstant newTime) {
+        // Schedule filters and selectors expose wall timestamps. Preserve the remaining delays.
+        InactiveUntil = newTime + (InactiveUntil - oldTime);
+        TScheduledEventsList adjusted;
+        while (!Scheduled.empty()) {
+            auto item = Scheduled.extract(Scheduled.begin());
+            item.value().Deadline = newTime + (item.value().Deadline - oldTime);
+            adjusted.insert(adjusted.end(), std::move(item));
+        }
+        Scheduled.swap(adjusted);
+    }
+
     bool TEventMailBox::IsActive(const TInstant& currentTime) const {
         return currentTime >= InactiveUntil;
     }
@@ -332,7 +344,7 @@ namespace NActors {
         }
 
         void Schedule(TMonotonic deadline, TAutoPtr<IEventHandle> ev, ISchedulerCookie *cookie, TWorkerId workerId) override {
-            DoSchedule(TInstant::FromValue(deadline.GetValue()), ev, cookie, workerId);
+            Schedule(deadline - Runtime->GetCurrentMonotonicTime(), ev, cookie, workerId);
         }
 
         void Schedule(TDuration delay, TAutoPtr<IEventHandle> ev, ISchedulerCookie *cookie, TWorkerId workerId) override {
@@ -871,7 +883,7 @@ namespace NActors {
     TMonotonic TTestActorRuntimeBase::GetCurrentMonotonicTime() const {
         TGuard<TMutex> guard(Mutex);
         Y_ABORT_UNLESS(!UseRealThreads);
-        return TMonotonic::MicroSeconds(CurrentTimestamp);
+        return CurrentMonotonicTime;
     }
 
     void TTestActorRuntimeBase::UpdateCurrentTime(TInstant newTime, bool rewind) {
@@ -883,11 +895,40 @@ namespace NActors {
         TGuard<TMutex> guard(Mutex);
         Y_ABORT_UNLESS(!UseRealThreads);
         if (rewind || newTime.MicroSeconds() > CurrentTimestamp) {
+            const auto elapsed = newTime - TInstant::MicroSeconds(CurrentTimestamp);
+            CurrentMonotonicTime = rewind ? TMonotonic::MicroSeconds(newTime.MicroSeconds()) : CurrentMonotonicTime + elapsed;
             CurrentTimestamp = newTime.MicroSeconds();
             for (auto& kv : Nodes) {
                 AtomicStore(kv.second->ActorSystemTimestamp, CurrentTimestamp);
-                AtomicStore(kv.second->ActorSystemMonotonic, CurrentTimestamp);
+                AtomicStore(kv.second->ActorSystemMonotonic, CurrentMonotonicTime.MicroSeconds());
             }
+        }
+    }
+
+    void TTestActorRuntimeBase::UpdateCurrentWallTime(TInstant newTime) {
+        TGuard<TMutex> guard(Mutex);
+        Y_ABORT_UNLESS(!UseRealThreads);
+        for (auto& [_, mailbox] : Mailboxes) {
+            mailbox->AdjustDeadlines(TInstant::MicroSeconds(CurrentTimestamp), newTime);
+        }
+        CurrentTimestamp = newTime.MicroSeconds();
+        for (auto& kv : Nodes) {
+            AtomicStore(kv.second->ActorSystemTimestamp, CurrentTimestamp);
+        }
+    }
+
+    void TTestActorRuntimeBase::UpdateCurrentMonotonicTime(TMonotonic newTime) {
+        TGuard<TMutex> guard(Mutex);
+        Y_ABORT_UNLESS(!UseRealThreads);
+        Y_ABORT_UNLESS(newTime >= CurrentMonotonicTime);
+        const auto now = TInstant::MicroSeconds(CurrentTimestamp);
+        const auto elapsed = newTime - CurrentMonotonicTime;
+        for (auto& [_, mailbox] : Mailboxes) {
+            mailbox->AdjustDeadlines(now + elapsed, now);
+        }
+        CurrentMonotonicTime = newTime;
+        for (auto& kv : Nodes) {
+            AtomicStore(kv.second->ActorSystemMonotonic, CurrentMonotonicTime.MicroSeconds());
         }
     }
 
@@ -1755,6 +1796,10 @@ namespace NActors {
     }
 
     IActor* TTestActorRuntimeBase::FindActor(const TActorId& actorId, TNodeDataBase* node) const {
+        if (actorId.IsService()) {
+            const auto it = node->LocalServicesActors.find(actorId);
+            return it != node->LocalServicesActors.end() ? it->second : nullptr;
+        }
         ui32 mailboxHint = actorId.Hint();
         ui64 localId = actorId.LocalId();
         TMailbox* mailbox = node->MailboxTable->Get(mailboxHint);
@@ -1819,6 +1864,10 @@ namespace NActors {
 
         const auto& interconnectCounters = GetCountersForComponent(node->DynamicCounters, "interconnect");
 
+        for (const auto& service : setup->LocalServices) {
+            Y_ABORT_UNLESS(!service.first || !node->LocalServicesActors.contains(service.first),
+                "setup service conflicts with a runtime local service");
+        }
         for (const auto& cmd : node->LocalServices) {
             setup->LocalServices.emplace_back(cmd.first, TActorSetupCmd(cmd.second.Actor, cmd.second.MailboxType, cmd.second.PoolId));
         }
@@ -1884,6 +1933,12 @@ namespace NActors {
             setup->LocalServices.push_back(std::move(loggerActorPair));
         }
 
+        for (const auto& service : setup->LocalServices) {
+            if (service.first) {
+                node->LocalServicesActors[service.first] = service.second.Actor.get();
+            }
+        }
+
         auto actorSystem = THolder<TActorSystem>(new TActorSystem(setup, node->GetAppData(), node->LogSettings));
 
         if (node->ExecutorPools.empty()) {
@@ -1904,7 +1959,7 @@ namespace NActors {
         node->ActorSystem->Start();
 
         if (!UseRealThreads) {
-            for (const auto& cmd : node->LocalServices) {
+            for (const auto& cmd : node->LocalServicesActors) {
                 auto it = ScheduleWhiteList.find(cmd.first);
                 if (it != ScheduleWhiteList.end()) {
                     if (TActorId actorId = node->ActorSystem->LookupLocalService(cmd.first)) {

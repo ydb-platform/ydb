@@ -6,6 +6,7 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/library/conclusion/verify
     ydb/core/formats/arrow
     ydb/core/formats/arrow/accessor/sub_columns
     ydb/library/actors/core

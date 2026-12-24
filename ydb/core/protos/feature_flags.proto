@@ -137,8 +137,7 @@ message TFeatureFlags {
     reserved 111; // UseVDisksBalancing
     optional bool EnableViews = 112 [default = true];
     optional bool EnableServerlessExclusiveDynamicNodes = 113 [default = false];
-    reserved 114; // EnableAccessServiceBulkAuthorization
-    reserved "EnableAccessServiceBulkAuthorization";
+    optional bool EnableAccessServiceBulkAuthorization = 114 [default = true]; // deprecated: always true
     optional bool EnableAddColumsWithDefaults = 115 [default = true];
     optional bool EnableReplaceIfExistsForExternalEntities = 116 [ default = true];
     optional bool EnableCMSRequestPriorities = 117 [default = true];
@@ -237,7 +236,7 @@ message TFeatureFlags {
     optional bool EnableTinyDisks = 207 [default = true];
     optional bool EnableMetricsLevel = 208 [default = true];
     optional bool EnableCompileCacheView = 209 [default = true];
-    optional bool EnableSecureScriptExecutions = 210 [default = false];
+    optional bool EnableSecureScriptExecutions = 210 [default = true];
     optional bool EnableColumnshardBool = 211 [default = true];
     optional bool EnableTopicMessageLevelParallelism = 212 [default = true];
     optional bool EnableOlapRejectProbability = 213 [default = true];
@@ -255,7 +254,7 @@ message TFeatureFlags {
     optional bool EnableResourcePoolsScheduler = 224 [default = true]; // works only with EnableResourcePools = true
     reserved 225; // EnableTruncateTable
     optional bool EnableTopicsSqlIoOperations = 226 [default = true];
-    optional bool EnableSysViewPermissionsExport = 227 [default = false];
+    reserved 227; // EnableSysViewPermissionsExport
     optional bool EnableCmsSmartAvailabilityMode = 228 [default = true];
     optional bool EnableConditionalEraseResponseBatching = 229 [default = true];
     optional bool EnablePDiskDataEncryption = 230 [default = true];
@@ -289,14 +288,14 @@ message TFeatureFlags {
     optional bool EnableOnlineAddUniqueIndex = 247 [default = true];
     optional bool EnableSharedReadingInStreamingQueries = 248 [default = false];
     optional bool EnableCsDictionaryEncoding = 249 [default = true];
-    optional bool EnableTopicPartitionSplitBasedOnKllSketch = 250 [default = false];
+    optional bool EnableTopicPartitionSplitBasedOnKllSketch = 250 [default = true];
     reserved 251; // EnableOltpSinkForTopicOnlyTx
     optional bool EnableExternalDataSourceAuthMethodIam = 252 [default = false];
     optional bool EnableInterpileTrafficOptimization = 253 [default = false];
     optional bool EnableSnapshotsLocking = 254 [default = true];
     optional bool EnableTicketParserErrorBasedOnPeernameFormat = 255 [default = false];
     optional bool UseRealUserIpForBlackbox = 256 [default = false];
-    optional bool EnableNodeShutdownHints = 257 [default = false];
+    optional bool EnableNodeShutdownHints = 257 [default = true];
     optional bool EnableTopicPartitionSplitBasedOnMessages = 258 [default = false];
     reserved 259; // ForbidDiscoveryInnerDbPaths
     optional bool EnableStreamingQueryDisposition = 260 [default = true];
@@ -326,7 +325,7 @@ message TFeatureFlags {
     optional bool EnableCompactFulltextIndex = 280 [default = true];
     optional bool EnableVDiskWaitForRecoveryLogCutOnLocalSyncDataReplay = 281 [default = false];
     optional bool EnableFulltextIndexPrefix = 282 [default = true];
-    reserved 283; reserved "EnableAccessServiceV2Interface";
+    optional bool EnableAccessServiceV2Interface = 283 [default = true, (RequireRestart) = true]; // deprecated: always true
     optional bool EnableAnalyzeLongRunningOperation = 284 [default = true];
     optional bool EnableTopicRetentionDeleteLastBlob = 285 [default = false];
     optional bool EnableTopicDeferredPublish = 286 [default = false];
@@ -338,7 +337,7 @@ message TFeatureFlags {
     optional bool EnableFulltextIndexRowId = 289 [default = true];
     optional bool EnableForcedColumnCompactions = 290 [default = true];
     optional bool EnableExportFiltering = 291 [default = false];
-    optional bool EnableNodeBrokerLongLease = 292 [default = false];
+    optional bool EnableNodeBrokerLongLease = 292 [default = true];
     optional bool EnableExportInParquet = 293 [default = false];
     optional bool EnableCutHistory = 294 [default = false];
     optional bool DisableOldSecretCreation = 295 [default = true];
@@ -358,7 +357,7 @@ message TFeatureFlags {
     optional bool EnableHasPredicatesInResourcePoolClassifiers = 303 [default = true];
     optional bool EnableRejectActionInResourcePoolClassifiers = 304 [default = true];
     optional bool EnableMoveWithColumnTableReplace = 305 [default = true];
-    optional bool DisableOldSecrets = 306 [default = false];
+    optional bool DisableOldSecrets = 306 [default = true];
     optional bool EnableKafkaServerlessTransactions = 307 [default = false];
     optional bool EnableGeneratedStored = 308 [default = false];
     optional bool EnableGeneratedVirtual = 309 [default = false];
@@ -402,7 +401,7 @@ message TFeatureFlags {
     // Applied at PDisk start (Keeper.Reset). ICB PDisk_<id>_ChunkBaseLimitPerMille
     // still overrides the cyan permille; floors stay on while this flag is on.
     optional bool EnableTightPDiskSpaceColors = 333 [default = false, (RequireRestart) = true];
-    optional bool CollectHourMetric = 334 [default = false];
+    optional bool CollectHourMetric = 334 [default = true];
     optional bool EnableStreamingQueryReadFrom = 335 [default = false];
     optional bool EnableIamDelegationSecrets = 336 [default = false]; // YDBFEATURES-144
     optional bool EnableStreamingQueryStateRecompute = 337 [default = false];
@@ -411,12 +410,10 @@ message TFeatureFlags {
     optional bool EnableAsyncReplicationSchemaChanges = 338 [default = false];
     optional bool EnableColumnshardMoveData = 339 [default = false];
     optional bool EnableColumnshardCutHistory = 340 [default = false];
-    // Treats a block with generation Max<ui32>() (the complete tablet deletion tombstone written by
-    // Hive) as enough to drop all the tablet's data and barrier records in VDisk and BlobDepot,
-    // without waiting for the hard barrier that follows it. Turning it off after it has been on is
-    // safe, but may leave some garbage of already deleted tablets until it is turned on again.
+    // Allows VDisk and BlobDepot to discard barrier records for tablets with a Max<ui32>() generation
+    // block. The block always marks the tablet's blobs as deleted, including after a restart.
     optional bool EnableCollectByCompleteDeletionBlock = 341 [default = true, (RequireRestart) = true];
-    optional bool EnableKqpRuntimeStats = 342 [default = false];
+    optional bool EnableKqpRuntimeStats = 342 [default = true];
     // Under space pressure, lets PDisk choose which level compaction runs on the disk: one at a time, the one
     // that frees the most chunks, which then reserves exactly the chunks it will write before writing any.
     optional bool EnableVDiskPlannedCompaction = 343 [default = true, (RequireRestart) = true];
@@ -427,15 +424,15 @@ message TFeatureFlags {
     optional bool EnableBackgroundAnalyzeChangeRatio = 347 [default = true];
     optional bool EnableAnalyzeSampling = 348 [default = true];
     // Applies to new processes; existing processes keep their scheduling mode.
-    optional bool EnableCompositeConveyorScheduling = 349 [default = false];
+    optional bool EnableCompositeConveyorScheduling = 349 [default = true];
     optional bool EnableCsIndexReadMemoryTracking = 350 [default = false];
     // Creates asynchronous indexes on newly created asynchronous replication destinations.
-    optional bool EnableAsyncIndexReplication = 351 [default = false];
+    optional bool EnableAsyncIndexReplication = 351 [default = true];
     optional bool EnableDatabaseAccessCheckForHttpMonitoring = 352 [default = false];
     optional bool EnableLocalDBBtreeIndexV2 = 353 [default = false];
     // Only a leading '/' makes a client path absolute. Otherwise prepend the
     // cluster root for database names, or the database for schema-object paths.
-    optional bool EnableRelativePaths = 354 [default = false];
+    optional bool EnableRelativePaths = 354 [default = true];
     optional bool EnableKillSession = 355 [default = false];
     // Enables SAVEPOINT, ROLLBACK TO SAVEPOINT and RELEASE SAVEPOINT in interactive transactions.
     optional bool EnableSavepoints = 356 [default = false];
@@ -456,7 +453,8 @@ message TFeatureFlags {
     optional bool EnableColumnShardSetNotNull = 367 [default = false];
     // Allows client data writes and schema modifications.
     optional bool EnableClientModifications = 368 [default = true];
-    optional bool EnableCompileCacheV2 = 369 [default = false];
+    // Selects the KQP query cache that can store pre-CBO graphs.
+    optional bool EnableCompileCacheV2 = 369 [default = false, (RequireRestart) = true];
     optional bool EnableComputeSchedulerMemory = 370 [default = true, (RequireRestart) = true];
     optional bool EnableAddColumnGeneratedVirtual = 371 [default = false];
     optional bool EnableAddColumnGeneratedStored = 372 [default = false];
@@ -469,4 +467,118 @@ message TFeatureFlags {
     optional bool EnableDstTopicReplicationDisabled = 377 [default = false];
     optional bool EnableMLPConsumerInFlightMutateDisabled = 378 [default = false];
     optional bool EnableCoroutineCompactionSelector = 379 [default = false];
+    // Show REPLICATING VDisks with only phantom-like blobs remaining as READY ones in node whiteboard and system views
+    // (and thus in health check, viewer and CMS); BS_CONTROLLER logic still treats them as replicating ones
+    optional bool ReportPhantomsOnlyVDisksAsReady = 380 [default = false];
+    optional bool EnableCsPortionsCacheAcrossRestarts = 381 [default = false];
+    optional bool EnableCsGeneralCacheConsumerWeights = 382 [default = false];
+
+    // Enables policy-driven data tiering for row-oriented tables.
+    // When disabled, no new migrations to colder tiers are scheduled.
+    // Existing data in all tiers remains readable.
+    optional bool EnableDataTiering = 383 [default = false];
+    // Gate for HNSW creation and acceleration once the implementation is included.
+    optional bool EnableHnswIndex = 384 [default = false];
+    optional bool EnableColumnshardCutHistorySending = 385 [default = false];
+    optional bool EnableCdcAggregator = 386 [default = false]; // deprecated: no effect
+    // Requires EnableSnapshotsLocking to publish the registry consumed by DataShard.
+    optional bool EnableDataShardSnapshotLocking = 387 [default = false];
+    optional bool EnableRowTableZstdCompression = 388 [default = false];
+    optional bool EnableAsyncReplicationTableOwnership = 389 [default = false, (RequireRestart) = true];
+    optional bool EnableCsDefaultValues = 390 [default = false];
+    optional bool EnableTopicWriteSessionsInitQuoting = 391 [default = false];
+    optional bool EnableAsyncReplicationChecksumCheck = 392 [default = false];
+    optional bool EnableIndexShadowDataRepair = 393 [default = false];
+    optional bool EnablePQWriteQuotaAccountingFix = 394 [default = true, deprecated = true]; // deprecated: always true
+    optional bool EnableColumnShardStats = 395 [default = false];
+    optional bool EnableTopicReplication = 396 [default = false];
+    optional bool EnableRebuildIndex = 397 [default = false];
+    optional bool EnableDefaultFromExpression = 398 [default = false];
+    optional bool ShareShardedMkqlProgram = 399 [default = false];
+    // Disables client access to built-in PostgreSQL compatibility in YDB.
+    optional bool DisablePgCompatibility = 400 [default = true];
+    optional bool EnableBridgeProxyLocalPileFirstGet = 401 [default = true];
+    optional bool EnableChecksumTable = 402 [default = false];
+    // Enable after all nodes support packed S3 mappings and the rollback window has closed.
+    optional bool EnableBlobDepotDataCooling = 403 [default = false];
+    optional bool EnableAsyncReplicationSnapshotProvenance = 404 [default = false];
+    optional bool EnableConsistentVectorIndexBuild = 405 [default = true];
+    optional bool EnableReadSecretRpcHandler = 406 [default = false];
+    optional bool EnableCdcKeyRangePartitioning = 407 [default = false];
+    optional bool EnableDiscoveryLongPolling = 408 [default = false];
+    // Preparation only: unused until the lock-free page cache is integrated.
+    optional bool EnableLockFreePageCache = 409 [default = false, (RequireRestart) = true];
+    optional bool EnableVectorIndexTtl = 410 [default = true];
+    // ChooseProxy and ListEndpoints prefix hostnames with "tmp-" for authorities in
+    // PQConfig.TemporaryBalancers, no prefix for GoodBalancers, and "bad-" otherwise.
+    // TemporaryBalancers takes precedence. All node IDs remain available.
+    optional bool EnableBalancerNodeSplit = 411 [default = false];
+    // Enable before CDC enrollment, once all eligible destination SchemeShard and DataShard
+    // hosts have been upgraded and rollback to a version without CDC handoff is ruled out.
+    // A DataShard restarted on an older binary after PREPARED can detach the table
+    // while ignoring ActivateCdcStreams.
+    optional bool EnableCdcHandoff = 412 [default = false];
+    // Decided at CREATE ASYNC REPLICATION; existing replications keep their mode.
+    optional bool EnableAsyncReplicationSchemaSync = 413 [default = false];
+     // Allow PQ tablets to forward mirrored topic configs to PQRB for schema replication.
+    optional bool EnableTopicSchemaReplication = 414 [default = false];
+    optional bool EnableVDiskLeaderElection = 415 [default = false, (RequireRestart) = true];
+    optional bool EnableCsDeduplicationInSsa = 416 [default = true];
+    // Prioritizes replication-token requests by the number of additional VDisk failures needed to violate the group
+    // failure model. Existing FIFO token scheduling is preserved while the flag is disabled.
+    optional bool EnableReplTokenPriority = 417 [default = false];
+    // Enables TTL for compact fulltext and JSON indexes (postings are deleted
+    // with negative delta segments written by the distributed erase transaction).
+    optional bool EnableFulltextIndexTtl = 418 [default = true];
+    // Logical table checksums for server-side S3 and FS export/import
+    optional bool EnableBackupTableChecksum = 419 [default = false];
+    // Enable after all static and dynamic nodes support UseRingIndexForNodeSelection.
+    // For rollback, disable adoption and automatic management for the affected subsystems.
+    // Wait for in-flight SelfHeal steps to finish, then migrate every affected group back to legacy selection
+    // before starting older binaries. A write-only group can already carry the new policy.
+    optional bool EnableStateStorageSelfHealRingIndexSelection = 420 [default = false];
+    // Check cluster/account write policy through cluster tracker during federated write-session init.
+    optional bool EnablePQWriteSessionClusterTrackerCheck = 421 [default = false];
+    optional bool EnableFdwTempTableCache = 422 [default = false];
+    // Enable after all nodes support per-pool thresholds and rollback to older binaries is ruled out.
+    // Disabling the flag stops new overrides. Existing overrides stay in effect and can be reset.
+    optional bool EnablePerPoolHugeBlobSize = 423 [default = false];
+    optional bool EnableResourcePoolsForBulkUpsert = 424 [default = false];
+    // Include resource pools and classifiers in server-side S3 and FS backup/restore.
+    optional bool EnableWorkloadManagerBackupRestore = 425 [default = true];
+    optional bool DisableScriptExecutionApi = 426 [default = false];
+    optional bool EnableRebuildGlobalSyncIndexes = 427 [default = false];
+    optional bool EnableFulltextRegex = 428 [default = false];
+    // When enabled, the spilling service does not create a missing spilling root recursively: the root must
+    // exist before the node starts, otherwise the node fails. Only the session directory is created inside it.
+    // When disabled, a missing root is created on Linux; on other platforms the root must always exist.
+    optional bool EnableStrictSpillingRoot = 429 [default = false, (RequireRestart) = true];
+    // Allow creating INTEROPERABLE_JSON changefeeds. Existing streams keep their format.
+    optional bool EnableChangefeedInteroperableJsonFormat = 430 [default = false];
+    // Request INTEROPERABLE_JSON for new replication changefeeds on the source cluster.
+    optional bool EnableAsyncReplicationInteroperableJson = 431 [default = false];
+    optional bool EnablePartitionMappingTableMigrationPhase1 = 432 [default = false];
+    optional bool EnableKqpPeepholeCache = 433 [default = false];
+    // Replicate ADD SYNC INDEX under ROW consistency; enable once every controller supports it.
+    optional bool EnableAsyncReplicationRowSyncIndex = 434 [default = false];
+    // When a NORMAL group loses one DC, expand MinLatency writes from 2+2 to 3+3
+    // where possible. This leaves the initial 2+2+2 plan and the 2+2 quorum unchanged.
+    optional bool Enable3Plus3RequestsForMirror3DCMinLatencyPut = 435 [default = false];
+    optional bool EnablePartitionMappingTableMigrationPhase2 = 436 [default = false];
+     // Skip topics with restricted write mode when starting a read session with eligible topics.
+    optional bool EnableSkipReadTopicsWithRestrictedWriteMode = 437 [default = false];
+    // In NORMAL mirror-3-dc groups, let Osiris accept 2+2 as well as 1+1+1.
+    // Until either layout is complete, handoffs can also restore a missing copy.
+    optional bool EnableMirror3DCNormalOsirisLayout111Or22 = 438 [default = false];
+    optional bool EnableGlobalReplicationAsyncIndexCommit = 439 [default = false, (RequireRestart) = true];
+    // Enable only after all nodes support restoring a decommitted group to physical storage.
+    optional bool EnableGroupRecommission = 440 [default = false];
+    // PersQueue cluster discovery returns only the local cluster.
+    optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
+    // Enable periodic storage usage reports from KeyValue tablets to SchemeShard for disk quota accounting.
+    optional bool EnablePeriodicKeyValueStats = 442 [default = false];
+    optional bool EnableStreamingQueryConsumerHint = 443 [default = false];
+    // Enable only after all KQP nodes understand TEvStartKqpTasksRequest.StagePrograms.
+    // TODO(KIKIMR-27292): when all older readers get updated, remove the flag.
+    optional bool EnableKqpStageProgramSharing = 444 [default = false];
 }

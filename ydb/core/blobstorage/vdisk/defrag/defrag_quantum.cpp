@@ -8,7 +8,6 @@
 #include <ydb/core/blobstorage/vdisk/common/vdisk_private_events.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all_snap.h>
 #include <ydb/core/blobstorage/vdisk/skeleton/blobstorage_takedbsnap.h>
-#include <ydb/core/util/stlog.h>
 #include <ydb/library/actors/core/actor_coroutine.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_VDISK_DEFRAG
@@ -82,7 +81,7 @@ namespace NKikimr {
                             {"VDiskLogPrefix", DCtx->VCtx->VDiskLogPrefix},
                             {"actorId", SelfActorId},
                             {"stat", stat});
-                        return (void)Send(ParentActorId, new TEvDefragQuantumResult(std::move(stat)));
+                        return (void)Send(ParentActorId, NActors::NewEvent<TEvDefragQuantumResult>(std::move(stat)));
                     }
                     Yield();
                 }
@@ -143,7 +142,7 @@ namespace NKikimr {
                             {"VDiskLogPrefix", DCtx->VCtx->VDiskLogPrefix},
                             {"actorId", SelfActorId},
                             {"stat", stat});
-                        Send(ParentActorId, new TEvDefragQuantumResult(std::move(stat)));
+                        Send(ParentActorId, NActors::NewEvent<TEvDefragQuantumResult>(std::move(stat)));
                         return;
                     }
                 }
@@ -201,7 +200,7 @@ namespace NKikimr {
                     try {
                         ev = WaitForSpecificEvent<TEvDefragRewritten>(&TDefragQuantum::ProcessUnexpectedEvent);
                     } catch (const TExPoison&) {
-                        Send(new IEventHandle(TEvents::TSystem::Poison, 0, rewriterActorId, {}, nullptr, 0));
+                        Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, rewriterActorId, {}, nullptr, 0));
                         throw;
                     }
                     stat.RewrittenRecs = ev->Get()->RewrittenRecs;
@@ -243,34 +242,34 @@ namespace NKikimr {
                 {"actorId", SelfActorId},
                 {"stat", stat});
 
-            Send(ParentActorId, new TEvDefragQuantumResult(std::move(stat)));
+            Send(ParentActorId, NActors::NewEvent<TEvDefragQuantumResult>(std::move(stat)));
         }
 
         THullDsSnap GetSnapshot() {
-            Send(DCtx->SkeletonId, new TEvTakeHullSnapshot(false));
+            Send(DCtx->SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(false));
             return std::move(WaitForSpecificEvent<TEvTakeHullSnapshotResult>(&TDefragQuantum::ProcessUnexpectedEvent)->Get()->Snap);
         }
 
         void Yield() {
-            Send(new IEventHandle(EvResume, 0, SelfActorId, {}, nullptr, 0));
+            Send(IEventHandle::Create(EvResume, 0, SelfActorId, {}, nullptr, 0));
             WaitForSpecificEvent([](IEventHandle& ev) { return ev.Type == EvResume; }, &TDefragQuantum::ProcessUnexpectedEvent);
         }
 
         TDefragChunks LockChunks(const TChunksToDefrag& chunks) {
-            Send(DCtx->HugeKeeperId, new TEvHugeLockChunks(chunks.Chunks));
+            Send(DCtx->HugeKeeperId, NActors::NewEvent<TEvHugeLockChunks>(chunks.Chunks));
             auto res = WaitForSpecificEvent<TEvHugeLockChunksResult>(&TDefragQuantum::ProcessUnexpectedEvent);
             return res->Get()->LockedChunks;
         }
 
         THashSet<TChunkIdx> GetForbiddenChunks() {
-            TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvHugeQueryForbiddenChunks, 0, DCtx->HugeKeeperId,
+            TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvHugeQueryForbiddenChunks, 0, DCtx->HugeKeeperId,
                 SelfActorId, nullptr, 0));
             auto res = WaitForSpecificEvent<TEvHugeForbiddenChunks>(&TDefragQuantum::ProcessUnexpectedEvent);
             return res->Get()->ForbiddenChunks;
         }
 
         THashSet<TChunkIdx> GetStripeChunks() {
-            TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvHugeQueryStripeChunks, 0, DCtx->HugeKeeperId,
+            TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvHugeQueryStripeChunks, 0, DCtx->HugeKeeperId,
                 SelfActorId, nullptr, 0));
             auto res = WaitForSpecificEvent<TEvHugeStripeChunks>(&TDefragQuantum::ProcessUnexpectedEvent);
             return res->Get()->StripeChunks;

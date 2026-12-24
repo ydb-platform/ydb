@@ -2,7 +2,18 @@
 
 #include "node.h"
 
+#include <variant>
+
 namespace NSQLTranslationV1 {
+
+struct TFlattenByArg {
+    TNodePtr Column;
+    TNodePtr Expression;
+};
+
+struct TFlattenByArgs {
+    TVector<TFlattenByArg> Arguments;
+};
 
 struct TYqlColumnRef {
     TPosition Position;
@@ -25,6 +36,7 @@ struct TYqlSourceAlias {
 struct TYqlSource {
     TNodePtr Node;
     TMaybe<TYqlSourceAlias> Alias;
+    TNodePtr Flatten;
 };
 
 enum class EYqlJoinKind {
@@ -36,8 +48,10 @@ enum class EYqlJoinKind {
 };
 
 struct TYqlJoinConstraint {
+    using TUsingColumns = TVector<TDeferredAtom>;
+
     EYqlJoinKind Kind;
-    TNullable<TNodePtr> Condition;
+    std::variant<std::monostate, TNonNull<TNodePtr>, TUsingColumns> Condition;
 };
 
 struct TYqlJoin {
@@ -45,11 +59,7 @@ struct TYqlJoin {
     TVector<TYqlJoinConstraint> Constraints;
 };
 
-struct TPlainAsterisk {};
-
-using TProjection = std::variant<
-    TVector<TNodePtr>,
-    TPlainAsterisk>;
+using TProjection = TVector<TNodePtr>;
 
 struct TYqlWithout {
     struct TColumn {
@@ -149,11 +159,20 @@ TSourcePtr ToTableExpression(TYqlSource source);
 
 TNodePtr ToTableExpression(TNodePtr source);
 
+bool HasUnprojectedOrderByColumn(const TNodePtr& source);
+
 TYqlSelectArgs DestructYqlSelect(TNodePtr node);
 
 TNodePtr BuildYqlTableRef(TPosition position, TYqlTableRefArgs&& args);
 
 TNodePtr BuildYqlSelf(TPosition position);
+
+TNodePtr BuildYqlFlattenColumns(TPosition position);
+
+TNodePtr BuildYqlFlattenBy(
+    TPosition position,
+    TString mode,
+    TFlattenByArgs&& args);
 
 TSourcePtr BuildYqlValues(TPosition position, TYqlValuesArgs&& args);
 
@@ -166,6 +185,8 @@ TNodePtr BuildYqlScalarSubquery(TNodePtr node);
 TNodePtr BuildYqlExistsSubquery(TNodePtr node);
 
 TNodePtr BuildYqlInSubquery(TNodePtr node, TNodePtr expression);
+
+TNodePtr BuildYqlStar(TPosition position, TMaybe<TString> source = Nothing());
 
 TNodePtr BuildYqlStatement(TNodePtr node);
 

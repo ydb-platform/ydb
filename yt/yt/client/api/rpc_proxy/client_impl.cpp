@@ -8,8 +8,8 @@
 #include "request_tags.h"
 #include "row_batch_reader.h"
 #include "row_batch_writer.h"
-#include "row_stream.h"
 #include "table_mount_cache.h"
+#include "table_reader.h"
 #include "table_writer.h"
 #include "target_cluster_injecting_channel.h"
 #include "timestamp_provider.h"
@@ -49,11 +49,10 @@
 #include <yt/yt/core/rpc/stream.h>
 
 #include <yt/yt/core/ytree/convert.h>
+#include <yt/yt/core/ytree/fluent.h>
 
 #include <yt/yt/core/misc/protobuf_helpers.h>
 #include <yt/yt/core/yson/protobuf_helpers.h>
-
-#include <library/cpp/yt/system/spin_lock.h>
 
 namespace NYT::NApi::NRpcProxy {
 
@@ -202,6 +201,12 @@ ITransactionPtr TClient::AttachTransaction(
 {
     auto connection = GetRpcProxyConnection();
     auto client = GetRpcProxyClient();
+
+    if (options.ValidateStickyAddress && options.StickyAddress && !Connection_->IsKnownProxyAddress(*options.StickyAddress)) {
+        THROW_ERROR_EXCEPTION("Sticky transaction address %Qv does not belong to this RPC proxy connection",
+            *options.StickyAddress)
+            .With(TErrorAttribute("sticky_address", *options.StickyAddress));
+    }
 
     auto channel = options.StickyAddress
         ? WrapStickyChannelIntoRetrying(CreateNonRetryingChannelByAddress(*options.StickyAddress))
@@ -2246,60 +2251,6 @@ TFuture<ITablePartitionReaderPtr> TClient::CreateTablePartitionReader(
         }));
 }
 
-class TDeserializingRowStream
-    : public IFormattedTableReader
-{
-public:
-    TDeserializingRowStream(
-        IAsyncZeroCopyInputStreamPtr stream,
-        const NProfiling::TWallTimer& totalTimer,
-        bool isStreamWithStatistics)
-        : Underlying_(std::move(stream))
-        , TotalTimer_(totalTimer)
-        , IsStreamWithStatistics_(isStreamWithStatistics)
-    { }
-
-    TFuture<TSharedRef> Read() override
-    {
-        return Underlying_->Read().Apply(BIND([this, this_ = MakeStrong(this)] (const TSharedRef& block) {
-            if (block.Empty()) {
-                return TSharedRef();
-            }
-
-            NProto::TRowsetDescriptor descriptor;
-            NProto::TRowsetStatistics statistics;
-            auto payloadRef = DeserializeRowStreamBlockEnvelope(block, &descriptor, IsStreamWithStatistics_ ? &statistics : nullptr);
-            if (statistics.has_timing_statistics()) {
-                auto guard = Guard(StatisticsLock_);
-                RemoteTimingStatistics_ = FromProto<TRemoteTableReaderTimingStatistics>(statistics.timing_statistics());
-            }
-            return payloadRef;
-        }));
-    }
-
-    TTableReaderTimingStatistics GetTimingStatistics() const override
-    {
-        // The client does not parse rows here, so only the total time and the proxy-side part are meaningful.
-        TTableReaderTimingStatistics statistics{
-            .TotalTime = TotalTimer_.GetElapsedTime(),
-        };
-
-        auto guard = Guard(StatisticsLock_);
-        statistics.Remote = RemoteTimingStatistics_;
-        return statistics;
-    }
-
-private:
-    const IAsyncZeroCopyInputStreamPtr Underlying_;
-    const NProfiling::TWallTimer TotalTimer_;
-    const bool IsStreamWithStatistics_;
-
-    YT_DECLARE_SPIN_LOCK(mutable TSpinLock, StatisticsLock_);
-    std::optional<TRemoteTableReaderTimingStatistics> RemoteTimingStatistics_;
-};
-
-DEFINE_REFCOUNTED_TYPE(TDeserializingRowStream);
-
 TFuture<IFormattedTableReaderPtr> TClient::CreateFormattedTableReader(
     const TRichYPath& path,
     const TYsonString& format,
@@ -2325,7 +2276,10 @@ TFuture<IFormattedTableReaderPtr> TClient::CreateFormattedTableReader(
                     THROW_ERROR_EXCEPTION("Failed to deserialize table reader meta information");
                 }
 
-                return New<TDeserializingRowStream>(std::move(inputStream), totalTimer, /*isStreamWithStatistics*/ true);
+                return NRpcProxy::CreateFormattedTableReader(
+                    inputStream,
+                    totalTimer,
+                    /*isStreamWithStatistics*/ true);
             }));
         }));
 }
@@ -2357,7 +2311,10 @@ TFuture<IFormattedTableReaderPtr> TClient::CreateFormattedTablePartitionReader(
                     THROW_ERROR_EXCEPTION("Failed to deserialize partition table reader meta information");
                 }
 
-                return New<TDeserializingRowStream>(std::move(inputStream), totalTimer, /*isStreamWithStatistics*/ false);
+                return NRpcProxy::CreateFormattedTableReader(
+                    inputStream,
+                    totalTimer,
+                    /*isStreamWithStatistics*/ false);
             }));
         }));
 }
@@ -2606,6 +2563,8 @@ NProto::EMaintenanceComponent ConvertMaintenanceComponentToProto(EMaintenanceCom
             return NProto::EMaintenanceComponent::MC_RPC_PROXY;
         case EMaintenanceComponent::Host:
             return NProto::EMaintenanceComponent::MC_HOST;
+        case EMaintenanceComponent::ChunkLocation:
+            return NProto::EMaintenanceComponent::MC_CHUNK_LOCATION;
         default:
             THROW_ERROR_EXCEPTION("Invalid maintenance component %Qlv", component);
     }
@@ -2955,6 +2914,7 @@ TFuture<TQueryResult> TClient::GetQueryResult(
     auto req = proxy.GetQueryResult();
     SetTimeoutOptions(*req, options);
 
+    req->set_use_raw_result(options.UseRawResult);
     req->set_query_tracker_stage(options.QueryTrackerStage);
     ToProto(req->mutable_query_id(), queryId);
     req->set_result_index(resultIndex);
@@ -2982,6 +2942,7 @@ TFuture<IUnversionedRowsetPtr> TClient::ReadQueryResult(
     auto req = proxy.ReadQueryResult();
     SetTimeoutOptions(*req, options);
 
+    req->set_use_raw_result(options.UseRawResult);
     req->set_query_tracker_stage(options.QueryTrackerStage);
     ToProto(req->mutable_query_id(), queryId);
     req->set_result_index(resultIndex);
@@ -3024,11 +2985,8 @@ TFuture<TQuery> TClient::GetQuery(
     if (options.Timestamp) {
         req->set_timestamp(ToProto(options.Timestamp));
     }
-
-    ToProto(req->mutable_progress_parts(), options.ProgressParts);
-
-    if (options.MinProgressRevision) {
-        req->set_min_progress_revision(*options.MinProgressRevision);
+    if (options.ProgressOptions) {
+        req->set_progress_options(ToProto(ConvertToYsonString(options.ProgressOptions)));
     }
 
     return req->Invoke().Apply(BIND([] (const TApiServiceProxy::TRspGetQueryPtr& rsp) {
@@ -3269,19 +3227,7 @@ TFuture<TGetPipelineDynamicSpecResult> TClient::GetPipelineDynamicSpec(
     const NYPath::TYPath& pipelinePath,
     const TGetPipelineDynamicSpecOptions& options)
 {
-    auto proxy = CreateApiServiceProxy();
-
-    auto req = proxy.GetPipelineDynamicSpec();
-    SetTimeoutOptions(*req, options);
-
-    req->set_pipeline_path(pipelinePath);
-
-    return req->Invoke().Apply(BIND([] (const TApiServiceProxy::TRspGetPipelineDynamicSpecPtr& rsp) {
-        return TGetPipelineDynamicSpecResult{
-            .Version = FromProto<NFlow::TVersion>(rsp->version()),
-            .Spec = TYsonString(rsp->spec()),
-        };
-    }));
+    return IFlowClient::GetPipelineDynamicSpec(pipelinePath, options);
 }
 
 TFuture<TSetPipelineDynamicSpecResult> TClient::SetPipelineDynamicSpec(

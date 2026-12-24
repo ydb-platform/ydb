@@ -93,7 +93,7 @@ Snapshot Read-Only mode instead.
 #### Поведение для разных видов инструкций
 
 - **Инструкции [Data Definition Language](https://en.wikipedia.org/wiki/Data_definition_language) (DDL)**
-  DDL-инструкции (такие как [CREATE TABLE](../../yql/reference/syntax/create_table/index.md), [DROP TABLE](../../yql/reference/syntax/drop_table.md) и т.д.) выполняются вне транзакции. Запрос может состоять только из DDL-инструкций. При возникновении ошибки изменения, внесённые предыдущими инструкциями запроса, не откатываются.
+  DDL-инструкции (такие как [CREATE TABLE](../../yql/reference/syntax/create_table/index.md), [DROP TABLE](../../yql/reference/syntax/drop_table.md) и т.д.) выполняются вне транзакции. Запрос может состоять только из DDL-инструкций. Если ошибка возникает после начала выполнения, изменения от уже выполненных инструкций сохраняются. Если скрипт отклонён до начала выполнения, схема остаётся прежней. Пример с конфликтом имён приведён в разделе [{#T}](../../reference/ydb-cli/sql.md#schema-scripts).
 
 - **Инструкции [Data Manipulation Language](https://en.wikipedia.org/wiki/Data_manipulation_language) (DML)**
   DML-инструкции (такие как [UPSERT](../../yql/reference/syntax/upsert_into.md), [SELECT](../../yql/reference/syntax/select/index.md), [UPDATE](../../yql/reference/syntax/update.md) и т.д.) оборачиваются в транзакцию с режимом *Serializable*. Запрос может состоять только из DML-инструкций. При успешном выполнении изменения коммитятся (фиксируются), а при возникновении ошибки — откатываются.
@@ -105,7 +105,7 @@ Snapshot Read-Only mode instead.
 
 | Тип инструкции | Обработка неявной транзакции                      | Поддержка нескольких инструкций | Откат при ошибке      |
 |----------------|---------------------------------------------------|---------------------------------|-----------------------|
-| DDL            | Вне транзакции                                    | Да (только DDL)                 | Нет                   |
+| DDL            | Вне транзакции                                    | Да (только DDL)                 | Выполненные инструкции не откатываются |
 | DML            | Автоматическая транзакция (Serializable)          | Да (только DML)                 | Да                    |
 | Инструкции пакетного изменения | Вне транзакции                    | Нет                             | Нет                   |
 

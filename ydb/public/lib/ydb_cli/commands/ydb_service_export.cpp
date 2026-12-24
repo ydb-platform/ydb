@@ -20,6 +20,8 @@ static const TString AppendPrefix = "<append=true>";
 
 namespace {
 
+    constexpr ui32 MaxParquetRowGroupSize = 10000000;
+
     const char slashC = '/';
     const TStringBuf slash(&slashC, 1);
 
@@ -35,24 +37,36 @@ namespace {
             NScheme::ESchemeEntryType::ColumnTable,
             NScheme::ESchemeEntryType::View,
             NScheme::ESchemeEntryType::Topic,
+            NScheme::ESchemeEntryType::CoordinationNode,
+            NScheme::ESchemeEntryType::ExternalDataSource,
         }, entry.Type);
     }
 
-    TStatus FilterAsyncReplicaTables(NTable::TSession& session, TVector<NScheme::TSchemeEntry>& entries) {
-        auto isAsyncReplicaTable = [&session](const NScheme::TSchemeEntry& entry) {
-            if (entry.Type != NScheme::ESchemeEntryType::Table) {
+    // The legacy replica-table rule is independent of __omit_backup.
+    TStatus FilterNotExportableTables(NTable::TSession& session, TVector<NScheme::TSchemeEntry>& entries) {
+        auto isNotExportable = [&session](const NScheme::TSchemeEntry& entry) {
+            if (entry.Type != NScheme::ESchemeEntryType::Table
+                && entry.Type != NScheme::ESchemeEntryType::ColumnTable)
+            {
+                // Other objects are filtered by the export service, which can
+                // read their scheme attributes without extending the public API.
                 return false;
             }
             auto describeResult = session.DescribeTable(entry.Name).ExtractValueSync();
             NStatusHelpers::ThrowOnErrorOrPrintIssues(describeResult);
 
             const auto& attributes = describeResult.GetTableDescription().GetAttributes();
-            auto it = attributes.find("__async_replica");
-            return it != attributes.end() && it->second == "true";
+            for (const auto* name : {"__async_replica", "__omit_backup"}) {
+                auto it = attributes.find(name);
+                if (it != attributes.end() && it->second == "true") {
+                    return true;
+                }
+            }
+            return false;
         };
 
         try {
-            std::erase_if(entries, isAsyncReplicaTable);
+            std::erase_if(entries, isNotExportable);
         } catch (NStatusHelpers::TYdbErrorException& e) {
             return e.ExtractStatus();
         }
@@ -73,9 +87,10 @@ namespace {
         auto ret = RecursiveList(schemeClient, TString{srcPath}, TRecursiveListSettings().Filter(filter));
         NStatusHelpers::ThrowOnErrorOrPrintIssues(ret.Status);
 
-        tableClient.RetryOperationSync([&ret](NTable::TSession session) {
-            return FilterAsyncReplicaTables(session, ret.Entries);
+        const auto status = tableClient.RetryOperationSync([&ret](NTable::TSession session) {
+            return FilterNotExportableTables(session, ret.Entries);
         });
+        NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
 
         if (ret.Entries.size() == 1 && srcPath == ret.Entries[0].Name) {
             return {{TString{srcPath}, TString{dstPath}}};
@@ -85,7 +100,8 @@ namespace {
         for (const auto& table : ret.Entries) {
             TStringBuilder dstPathBuilder;
             if (dstPath) { // It is not recommended to use this path for encrypted exports, because it shows real database structure in S3
-                dstPathBuilder << dstPath << TStringBuf(table.Name).RNextTok(srcPath);
+                Y_ENSURE(TStringBuf(table.Name).StartsWith(srcPath));
+                dstPathBuilder << dstPath << TStringBuf(table.Name).SubStr(srcPath.size());
             }
             result.emplace_back(table.Name, dstPathBuilder);
         }
@@ -94,21 +110,21 @@ namespace {
     }
 
     template <typename TSettings>
-    void ExpandItems(
+    void AppendExpandedItems(
         NScheme::TSchemeClient& schemeClient,
         NTable::TTableClient tableClient,
         TSettings& settings,
+        const TExportItem& item,
         const TVector<TRegExMatch>& exclusionPatterns,
-        const TFilterOp& filter = FilterTables)
+        const TFilterOp& filter,
+        TStringBuf exportRoot)
     {
-        auto items(std::move(settings.Item_));
-        for (const auto& item : items) {
-            for (const auto& [src, dst] : ExpandItem(schemeClient, tableClient, item.Src, item.Dst, filter)) {
-                settings.AppendItem({src, dst});
+        for (const auto& [src, dst] : ExpandItem(schemeClient, tableClient, item.Source, item.Destination, filter)) {
+            typename TSettings::TItem expanded{src, dst};
+            if (!IsItemExcluded(expanded, exclusionPatterns, exportRoot)) {
+                settings.AppendItem(std::move(expanded));
             }
         }
-
-        ExcludeItems(settings, exclusionPatterns);
     }
 
 } // anonymous namespace
@@ -140,7 +156,8 @@ void TCommandExportToYt::Config(TConfig& config) {
     TYdbOperationCommand::Config(config);
 
     TStringBuilder proxyHelp;
-    proxyHelp << "YT proxy to connect to" << Endl
+    proxyHelp << "YT proxy to connect to: [http://|https://]HOST[:PORT]" << Endl
+        << "  HTTPS uses port 443 by default; other proxies use port 80" << Endl
         << "  Search order:" << Endl
         << "    1. This option" << Endl
         << "    2. \"YT_PROXY\" environment variable";
@@ -217,10 +234,6 @@ int TCommandExportToYt::Run(TConfig& config) {
     settings.Port(YtPort);
     settings.Token(YtToken);
 
-    for (const auto& item : Items) {
-        settings.AppendItem({item.Source, item.Destination});
-    }
-
     if (Description) {
         settings.Description(Description);
     }
@@ -232,7 +245,9 @@ int TCommandExportToYt::Run(TConfig& config) {
 
     TSchemeClient schemeClient(driver);
     TTableClient tableClient(driver);
-    ExpandItems(schemeClient, tableClient, settings, ExclusionPatterns);
+    for (const auto& item : Items) {
+        AppendExpandedItems(schemeClient, tableClient, settings, item, ExclusionPatterns, FilterTables, /* exportRoot */ "");
+    }
 
     TExportClient client(driver);
     TExportToYtResponse response = client.ExportToYt(std::move(settings)).GetValueSync();
@@ -255,18 +270,23 @@ void TCommandExportBase::Config(TConfig& config) {
     TYdbOperationCommand::Config(config);
     auto colors = NConsoleClient::AutoColors(Cout);
 
-    config.Opts->AddLongOption("root-path", "Root directory in database for the objects being exported, database root if not provided")
+    config.Opts->AddLongOption("root-path", "Export root directory, absolute or relative to the database. Defaults to the database root")
         .RequiredArgument("PATH").StoreResult(&CommonSourcePath);
 
-    config.Opts->AddLongOption("include", "Schema objects to be included in the export. Directories are traversed recursively. The option can be used multiple times")
+    config.Opts->AddLongOption("include", "Schema object path, absolute or relative to the export root directory. "
+        "Directories are traversed recursively. The option can be used multiple times")
         .RequiredArgument("PATH").Handler([this](const TString& arg) {
             TItem item;
             item.Source = arg;
             Items.emplace_back(std::move(item));
         });
 
-    config.Opts->AddLongOption("exclude", "Pattern (PCRE) for paths excluded from export operation")
+    config.Opts->AddLongOption("exclude", "Pattern (PCRE) to exclude paths relative to the export root directory, "
+        "including objects selected with --include and --item. Paths outside the root are matched in full")
         .RequiredArgument("STRING").Handler([this](const TString& arg) {
+            if (arg.empty()) {
+                throw TMisuseException() << "--exclude requires a non-empty pattern";
+            }
             ExclusionPatterns.emplace_back(TRegExMatch(arg));
         });
 
@@ -334,8 +354,9 @@ void TCommandExportBase::Config(TConfig& config) {
 }
 
 void TCommandExportBase::ParseItems(TConfig& config, const TString& optionName) {
-    auto items = TItem::Parse(config, "item");
-    Items.insert(Items.end(), items.begin(), items.end());
+    for (auto& item : TItem::Parse(config, "item")) {
+        Items.emplace_back(std::move(item));
+    }
     if (Items.empty() && !CommonDestinationPrefix) {
         throw TMisuseException() << "No " << optionName << " was provided";
     }
@@ -346,11 +367,32 @@ void TCommandExportBase::Parse(TConfig& config) {
     ParseOutputFormats();
 }
 
+bool TCommandExportBase::ShouldExpandItems() const {
+    // A common destination lets the server expand directories when the CLI has no exclusions to apply.
+    return !CommonDestinationPrefix || !ExclusionPatterns.empty();
+}
+
 void TCommandExportBase::ExtractParams(TConfig& config) {
     TClientCommand::ExtractParams(config);
 
+    const bool expandItems = ShouldExpandItems();
+    const bool relativeDatabase = !config.Database.empty() && !config.Database.StartsWith('/');
+    // Normalize the root for directory listing when the CLI can resolve it against the database path.
+    if (CommonSourcePath && expandItems && !relativeDatabase) {
+        if (CommonSourcePath.StartsWith('/')) {
+            CommonSourcePath = NormalizePath(CommonSourcePath);
+        } else {
+            NConsoleClient::AdjustPath(CommonSourcePath, config);
+        }
+        if (CommonSourcePath.empty()) {
+            throw TMisuseException() << "Export root directory must be a path in the database. "
+                << "Omit --root-path to use the database root.";
+        }
+    }
+
     for (auto& item : Items) {
-        if (CommonSourcePath && item.Source && item.Source[0] != '/') {
+        if (CommonSourcePath && item.Source && item.Source[0] != '/'
+            && (!relativeDatabase || expandItems)) {
             item.Source = CommonSourcePath + "/" + item.Source;
         }
         NConsoleClient::AdjustPath(item.Source, config);
@@ -403,10 +445,6 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
         return EXIT_FAILURE;
     }
 
-    for (const auto& item : Items) {
-        settings.AppendItem({item.Source, item.Destination});
-    }
-
     if (Description) {
         settings.Description(Description);
     }
@@ -428,14 +466,9 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
 
     settings.IncludeIndexData(IncludeIndexData);
 
-    // YDB supported recursive directories handling along with --destination-prefix option.
-    // So if we use it, then we can suppose that YDB already supports expanding of items.
-    const bool expandItems = (!CommonDestinationPrefix || !ExclusionPatterns.empty());
-    if (expandItems && settings.Item_.empty()) {
-        constexpr bool isFs = std::is_same_v<TSettings, NExport::TExportToFsSettings>;
-        settings.AppendItem(typename TSettings::TItem{.Src = CommonSourcePath ? CommonSourcePath : config.Database, .Dst = !encryption && !isFs ? CommonDestinationPrefix : TString{}});
-    }
-
+    const bool relativeDatabase = !config.Database.empty() && !config.Database.StartsWith('/');
+    const TString sourceRoot = CommonSourcePath ? CommonSourcePath
+        : (relativeDatabase ? TString(".") : NormalizePath(config.Database));
     const auto driver = CreateDriver(config);
 
     using namespace NExport;
@@ -446,9 +479,51 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     TExportClient client(driver);
     TTableClient tableClient(driver);
 
-    auto originalItems = settings.Item_;
-    if (expandItems) {
-        ExpandItems(schemeClient, tableClient, settings, ExclusionPatterns, FilterAllSupportedSchemeObjects);
+    if (ShouldExpandItems()) {
+        const TStringBuf exportRootForExclusions = relativeDatabase || ExclusionPatterns.empty() ? TStringBuf{} : TStringBuf(sourceRoot);
+        static const TVector<TRegExMatch> noExclusions;
+        const auto& exclusionPatterns = relativeDatabase ? noExclusions : ExclusionPatterns;
+        if (Items.empty()) {
+            constexpr bool isFs = std::is_same_v<TSettings, NExport::TExportToFsSettings>;
+            const TExportItem defaultRoot{
+                .Source = sourceRoot,
+                .Destination = !encryption && !isFs ? CommonDestinationPrefix : TString{},
+            };
+            AppendExpandedItems(schemeClient, tableClient, settings, defaultRoot, exclusionPatterns,
+                FilterAllSupportedSchemeObjects, exportRootForExclusions);
+        } else {
+            for (const auto& item : Items) {
+                AppendExpandedItems(schemeClient, tableClient, settings, item, exclusionPatterns,
+                    FilterAllSupportedSchemeObjects, exportRootForExclusions);
+            }
+        }
+        if (relativeDatabase) {
+            TStringBuf sourcePrefix(sourceRoot);
+            while (sourcePrefix.ChopSuffix("/")) {
+            }
+            for (auto& item : settings.Item_) {
+                TStringBuf source(item.Src);
+                if (source.SkipPrefix(sourcePrefix) && (source.empty() || source.StartsWith('/'))) {
+                    while (source.SkipPrefix("/")) {
+                    }
+                    item.Src = source.empty() ? TString(".") : TString(source);
+                }
+                if (!TStringBuf(item.Src).StartsWith('/')) {
+                    const TString normalizedSource = NormalizePath("/" + TString(item.Src));
+                    item.Src = normalizedSource.empty() ? TString(".") : normalizedSource.substr(1);
+                }
+            }
+            // Only the server knows how aliases resolve relative to the export root.
+            for (const auto& pattern : ExclusionPatterns) {
+                settings.AppendExcludeRegexp(pattern.GetRegExpr().c_str());
+            }
+            if (ExclusionPatterns.size() > 1) {
+                // Older servers join the patterns as (?:a)|(?:b), changing backreferences
+                // and control verbs. This never matches; its start-only option makes those
+                // servers fall back to matching the original expressions independently.
+                settings.AppendExcludeRegexp("(*NO_START_OPT)(?!)");
+            }
+        }
         if (settings.Item_.empty()) {
             if (!ExclusionPatterns.empty()) {
                 Cerr << "No items to export after applying exclude filters" << Endl;
@@ -457,16 +532,16 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
             }
             return EXIT_FAILURE;
         }
+    } else {
+        for (const auto& item : Items) {
+            settings.AppendItem({item.Source, item.Destination});
+        }
     }
 
-    TResponse response = CallExport<TResponse>(client, settings).ExtractValueSync();
-    if (expandItems && response.Status().GetStatus() == EStatus::BAD_REQUEST) {
-        // Retry the export operation limiting the scope to tables only.
-        // This approach ensures compatibility with servers running an older version of YDB.
-        settings.Item_ = std::move(originalItems);
-        ExpandItems(schemeClient, tableClient, settings, ExclusionPatterns, FilterTables);
-        response = CallExport<TResponse>(client, settings).ExtractValueSync();
-    }
+    // BAD_REQUEST does not identify an old server: it can also mean that all
+    // requested objects were excluded. Retrying with fewer items could turn an
+    // empty selection into a request to export the entire source directory.
+    const TResponse response = CallExport<TResponse>(client, settings).ExtractValueSync();
     ThrowOnError(response);
     PrintOperation(response, OutputFormat);
 
@@ -546,6 +621,18 @@ void TCommandExportToS3::Config(TConfig& config) {
     config.Opts->AddLongOption("destination-prefix", "Destination prefix for export in bucket")
         .RequiredArgument("PREFIX").StoreResult(&CommonDestinationPrefix);
 
+    config.Opts->AddLongOption("file-format",
+            "Format of table data files. Supported values are csv (YDB backup CSV with URL-encoded strings) and parquet."
+            " Parquet requires the EnableExportInParquet server feature flag.")
+        .RequiredArgument("FORMAT").StoreResult(&FileFormat).DefaultValue(FileFormat)
+        .ChoicesWithCompletion({{"csv", "YDB backup CSV"}, {"parquet", "Apache Parquet"}});
+
+    config.Opts->AddLongOption("parquet-row-group-size", TStringBuilder()
+            << "Number of rows per Parquet row group. Requires --file-format parquet."
+            << " Allowed range is 1 to " << MaxParquetRowGroupSize
+            << " (default: " << NExport::TParquetFormat{}.RowGroupSize_ << ").")
+        .RequiredArgument("ROWS").StoreResult(&ParquetRowGroupSize);
+
     config.Opts->AddLongOption("item", TItemS3::FormatHelp("Item specification", config.HelpCommandVerbosityLevel, 2))
         .RequiredArgument("PROPERTY=VALUE,...");
 
@@ -560,6 +647,18 @@ void TCommandExportToS3::Config(TConfig& config) {
 
 void TCommandExportToS3::Parse(TConfig& config) {
     TCommandExportBase::Parse(config);
+
+    if (ParquetRowGroupSize) {
+        if (FileFormat != "parquet") {
+            throw TMisuseException() << "--parquet-row-group-size requires --file-format parquet";
+        }
+        if (*ParquetRowGroupSize == 0 || *ParquetRowGroupSize > MaxParquetRowGroupSize) {
+            throw TMisuseException() << "--parquet-row-group-size must be between 1 and " << MaxParquetRowGroupSize;
+        }
+    }
+    if (FileFormat == "parquet" && (EncryptionAlgorithm || EncryptionKey)) {
+        throw TMisuseException() << "--file-format parquet is incompatible with YDB backup encryption";
+    }
 
     ParseAwsProfile(config, "aws-profile");
     ParseAwsAccessKey(config, "access-key");
@@ -589,6 +688,14 @@ int TCommandExportToS3::Run(TConfig& config) {
 
     if (CommonDestinationPrefix) {
         settings.DestinationPrefix(CommonDestinationPrefix);
+    }
+
+    if (FileFormat == "parquet") {
+        TParquetFormat format;
+        if (ParquetRowGroupSize) {
+            format.RowGroupSize(*ParquetRowGroupSize);
+        }
+        settings.Format(format);
     }
 
     const bool encryption = EncryptionAlgorithm && EncryptionKey;

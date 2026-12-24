@@ -4,7 +4,13 @@
 
 #include <yt/yt/core/logging/log.h>
 
+#include <util/generic/size_literals.h>
+
 namespace NYT::NFormats {
+
+////////////////////////////////////////////////////////////////////////////////
+
+inline constexpr i64 RowBufferFlushThreshold = 7 * 128_KBs;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -79,6 +85,7 @@ DECLARE_REFCOUNTED_STRUCT(TProtobufFormatConfig)
 DECLARE_REFCOUNTED_STRUCT(TWebJsonFormatConfig)
 DECLARE_REFCOUNTED_STRUCT(TSkiffFormatConfig)
 DECLARE_REFCOUNTED_STRUCT(TArrowFormatConfig)
+DECLARE_REFCOUNTED_STRUCT(TArrowWriterStatistics)
 DECLARE_REFCOUNTED_STRUCT(TBlobFormatConfig)
 
 DECLARE_REFCOUNTED_STRUCT(IYamrConsumer)

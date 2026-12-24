@@ -443,7 +443,7 @@ namespace NKikimr {
 
             // issue log record
             TLsnSeg seg(item.Lsn, item.Lsn);
-            ctx.Send(Keeper.State.Settings.PDiskActorId, new NPDisk::TEvLog(Keeper.State.PDiskParams->Owner,
+            ctx.Send(Keeper.State.Settings.PDiskActorId, NActors::NewEvent<NPDisk::TEvLog>(Keeper.State.PDiskParams->Owner,
                     Keeper.State.PDiskParams->OwnerRound, TLogSignature::SignatureIncrHugeChunks, commit, data,
                     seg, Keeper.RegisterYardCallback(MakeCallback(std::move(callback))), TWriteSource::HugeKeeperProcessChunkQueue));
 
@@ -679,7 +679,7 @@ namespace NKikimr {
 
             // send record to logger
             TLsnSeg seg(item.Lsn, item.Lsn);
-            ctx.Send(Keeper.State.Settings.PDiskActorId, new NPDisk::TEvLog(Keeper.State.PDiskParams->Owner,
+            ctx.Send(Keeper.State.Settings.PDiskActorId, NActors::NewEvent<NPDisk::TEvLog>(Keeper.State.PDiskParams->Owner,
                     Keeper.State.PDiskParams->OwnerRound, TLogSignature::SignatureIncrHugeDeletes, commit, data,
                     seg, Keeper.RegisterYardCallback(MakeCallback(std::move(callback))), TWriteSource::HugeKeeperProcessDeleteChunkQueueItem));
         }

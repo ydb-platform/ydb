@@ -251,12 +251,12 @@ namespace {
         void RequestSources() {
             AwaitedSources = 1;
             TThis::Send(PDiskCtx->PDiskId,
-                new NPDisk::TEvCheckSpace(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound));
+                NActors::NewEvent<NPDisk::TEvCheckSpace>(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound));
 
             if (HugeKeeperId) {
                 AwaitedSources += 2;
-                TThis::Send(HugeKeeperId, new TEvHugeSpaceStat);
-                TActivationContext::Send(new IEventHandle(
+                TThis::Send(HugeKeeperId, NActors::NewEvent<TEvHugeSpaceStat>());
+                TActivationContext::Send(IEventHandle::Create(
                     TEvBlobStorage::EvHugeQueryStripeChunks,
                     0,
                     HugeKeeperId,
@@ -268,18 +268,18 @@ namespace {
             }
             if (SyncLogId) {
                 ++AwaitedSources;
-                TThis::Send(SyncLogId, new NSyncLog::TEvSyncLogSpaceStat);
+                TThis::Send(SyncLogId, NActors::NewEvent<NSyncLog::TEvSyncLogSpaceStat>());
             } else {
                 SourceErrors.emplace_back("SyncLog is unavailable");
             }
             if (ChunkKeeperId) {
                 ++AwaitedSources;
-                TThis::Send(ChunkKeeperId, new TEvChunkKeeperSpaceStat);
+                TThis::Send(ChunkKeeperId, NActors::NewEvent<TEvChunkKeeperSpaceStat>());
             } else {
                 SourceErrors.emplace_back("ChunkKeeper is unavailable");
             }
 
-            TThis::Schedule(SourceTimeout, new TEvSourceTimeout);
+            TThis::Schedule(SourceTimeout, NActors::NewEvent<TEvSourceTimeout>());
         }
 
         void SourceReceived() {
@@ -312,7 +312,7 @@ namespace {
         void RequestSnapshot() {
             Y_ABORT_UNLESS(ScanStarted && Phase != EPhase::Done && !SnapshotRequested);
             SnapshotRequested = true;
-            TThis::Send(SnapshotProviderId, new TEvTakeHullSnapshot(true));
+            TThis::Send(SnapshotProviderId, NActors::NewEvent<TEvTakeHullSnapshot>(true));
         }
 
         void AddHugeBlob(const TClassifiedHugeBlob& blob) {
@@ -644,10 +644,10 @@ namespace {
 
         void CompleteAndDie(std::unique_ptr<TEvGetVDiskSpaceReportResponse> response) {
             const TMonotonic completed = TActivationContext::Monotonic();
-            TThis::Send(OwnerId, new TEvScanComplete(
+            TThis::Send(OwnerId, NActors::NewEvent<TEvScanComplete>(
                 AttemptId,
                 std::move(response),
-                {
+                TScanMetrics{
                     .Duration = completed - CollectionStartedMonotonic,
                     .CpuTimeUs = ScanCpuTimeUs,
                     .Quanta = ScanQuanta,
@@ -774,7 +774,7 @@ namespace {
             if (Phase == EPhase::Done) {
                 FinalizeAndComplete();
             } else {
-                TThis::Schedule(YieldPolicy.DelayBetweenQuanta, new TEvents::TEvWakeup);
+                TThis::Schedule(YieldPolicy.DelayBetweenQuanta, NActors::NewEvent<TEvents::TEvWakeup>());
             }
         }
 
@@ -785,7 +785,7 @@ namespace {
         }
 
         void PassAway() override {
-            TThis::Send(OwnerId, new TEvents::TEvGone);
+            TThis::Send(OwnerId, NActors::NewEvent<TEvents::TEvGone>());
             TBase::PassAway();
         }
 
@@ -1044,14 +1044,14 @@ namespace {
             const ui64 generation = ++ScheduleGeneration;
             const ui64 periodSeconds = GetPeriodSeconds();
             if (!periodSeconds) {
-                TThis::Schedule(DisabledControlPollPeriod, new TEvPeriodicTick(generation, true));
+                TThis::Schedule(DisabledControlPollPeriod, NActors::NewEvent<TEvPeriodicTick>(generation, true));
                 return;
             }
 
             const TDuration delay = initial
                 ? CalculateInitialDelay(periodSeconds)
                 : CalculateRecurringDelay(periodSeconds);
-            TThis::Schedule(delay, new TEvPeriodicTick(generation, false));
+            TThis::Schedule(delay, NActors::NewEvent<TEvPeriodicTick>(generation, false));
         }
 
         void StartRefresh() {
@@ -1075,7 +1075,7 @@ namespace {
                 ActiveAttemptId);
             ActiveWorkerId = RunInBatchPool(TActivationContext::AsActorContext(), worker);
             RefreshInProgress->Set(1);
-            TThis::Schedule(WatchdogTimeout, new TEvWatchdog(ActiveAttemptId));
+            TThis::Schedule(WatchdogTimeout, NActors::NewEvent<TEvWatchdog>(ActiveAttemptId));
         }
 
         void ReplyForcedRequests(const NKikimrVDisk::TGetVDiskSpaceReportResponse& record) {
@@ -1328,7 +1328,7 @@ namespace {
         }
 
         void PassAway() override {
-            TThis::Send(SkeletonId, new TEvents::TEvGone);
+            TThis::Send(SkeletonId, NActors::NewEvent<TEvents::TEvGone>());
             TBase::PassAway();
         }
 

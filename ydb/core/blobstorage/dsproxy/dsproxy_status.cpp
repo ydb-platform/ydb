@@ -32,10 +32,12 @@ class TBlobStorageGroupStatusRequest : public TBlobStorageGroupRequestActor {
             << " StatusFlags# " << (record.HasStatusFlags() ? Sprintf("%" PRIx32, record.GetStatusFlags()).data() : "NA")
             << " NodeId# " << Info->GetActorId(vdisk).NodeId());
 
-        if (record.HasStatusFlags()) {
+        // A recovering realm can already take writes before it contributes to the group color.
+        const bool normal = Info->IsInNormalState();
+        if (record.HasStatusFlags() && (normal || Info->IsFailRealmIncluded(vdisk.FailRealm))) {
             StatusFlags.Merge(record.GetStatusFlags());
         }
-        if (record.HasApproximateFreeSpaceShare()) {
+        if (record.HasApproximateFreeSpaceShare() && (normal || Info->IsWriteTargetRealm(vdisk.FailRealm))) {
             const float value = record.GetApproximateFreeSpaceShare();
             ApproximateFreeSpaceShare = Min(ApproximateFreeSpaceShare.value_or(value), value);
         }
@@ -58,7 +60,7 @@ class TBlobStorageGroupStatusRequest : public TBlobStorageGroupRequestActor {
     }
 
     void ReplyAndDie(NKikimrProto::EReplyStatus status) override {
-        auto result = std::make_unique<TEvBlobStorage::TEvStatusResult>(status, StatusFlags.Raw);
+        auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvStatusResult>(status, StatusFlags.Raw);
         if (ApproximateFreeSpaceShare) {
             result->ApproximateFreeSpaceShare = *ApproximateFreeSpaceShare;
         }
@@ -69,7 +71,7 @@ class TBlobStorageGroupStatusRequest : public TBlobStorageGroupRequestActor {
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartStatus;
-        auto ev = std::make_unique<TEvBlobStorage::TEvStatus>(Deadline);
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvStatus>(Deadline);
         ev->RestartCounter = counter;
         return ev;
     }
@@ -102,7 +104,7 @@ public:
             const ui64 cookie = TVDiskIdShort(Info->GetVDiskId(vdisk.OrderNumber)).GetRaw();
 
             auto vd = Info->GetVDiskId(vdisk.OrderNumber);
-            if (Info->GetFailRealmState(vd.FailRealm) == NKikimrBlobStorage::TGroupInfo::TFailRealm::F) {
+            if (Info->IsFailRealmExcluded(vd.FailRealm)) {
                 continue;
             }
             DSP_LOG_DEBUG_S("DSPS04", "Sending TEvVStatus"

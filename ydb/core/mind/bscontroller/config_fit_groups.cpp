@@ -25,6 +25,7 @@ namespace NKikimr {
             TGroupGeometryInfo Geometry;
             const TBoxStoragePoolId StoragePoolId;
             TStoragePoolInfo StoragePool;
+            std::set<TBridgePileId>& ValidatedBackupPiles;
             TBridgePileId CurrentPileId;
             std::map<TBridgePileId, std::unique_ptr<TGroupMapper>> Mappers;
             TGroupMapper *Mapper = nullptr;
@@ -36,7 +37,8 @@ namespace NKikimr {
                     std::deque<ui64>& expectedSlotSize, const TVector<TGroupId>& groupsToProcess,
                     ui32 pdiskSpaceMarginPromille,
                     const TBoxStoragePoolId& storagePoolId, const TStoragePoolInfo& storagePool,
-                    NKikimrBlobStorage::TConfigResponse::TStatus& status, TVSlotReadyTimestampQ& vslotReadyTimestampQ, bool requireCorrectLayout)
+                    NKikimrBlobStorage::TConfigResponse::TStatus& status, TVSlotReadyTimestampQ& vslotReadyTimestampQ,
+                    bool requireCorrectLayout, std::set<TBridgePileId>& validatedBackupPiles)
                 : State(state)
                 , AvailabilityDomainId(availabilityDomainId)
                 , IgnoreGroupSanityChecks(cmd.GetIgnoreGroupSanityChecks())
@@ -53,6 +55,7 @@ namespace NKikimr {
                 , Geometry(TGroupGeometryInfo::FromStoragePool(TBlobStorageGroupType(storagePool.ErasureSpecies), storagePool))
                 , StoragePoolId(storagePoolId)
                 , StoragePool(storagePool)
+                , ValidatedBackupPiles(validatedBackupPiles)
                 , Status(status)
                 , VSlotReadyTimestampQ(vslotReadyTimestampQ)
             {
@@ -81,6 +84,17 @@ namespace NKikimr {
                 }
             }
 
+            bool CanAllocatePart(const TBridgeInfo::TPile& pile) const {
+                // Add-pile allocates missing parts itself using the resources checked by its dry run.
+                return pile.State != NKikimrBridge::TClusterState::INACTIVE &&
+                    !State.Self.IsBridgePileBeingRemoved(pile.BridgePileId) && !State.Self.IsBridgePileAwaitingParts(pile.BridgePileId);
+            }
+
+            bool CanAllocatePhysicalPart(TBridgePileId pileId) const {
+                const auto& pile = *State.BridgeInfo->GetPile(pileId);
+                return pile.Type != NKikimrBridge::BACKUP && CanAllocatePart(pile);
+            }
+
             void CheckReserve(ui32 total, ui32 min, ui32 part) {
                 auto check = [&](TBridgePileId pileId) {
                     SelectPile(pileId);
@@ -97,9 +111,7 @@ namespace NKikimr {
                 };
                 if (StoragePool.BridgeMode && State.BridgeInfo) {
                     State.BridgeInfo->ForEachPile([&](TBridgePileId pileId) {
-                        if (State.BridgeInfo->GetPile(pileId)->State != NKikimrBridge::TClusterState::INACTIVE
-                                && !State.Self.IsBridgePileBeingRemoved(pileId)
-                                && !State.Self.IsBridgePileAwaitingParts(pileId)) {
+                        if (CanAllocatePhysicalPart(pileId)) {
                             check(pileId);
                         }
                     });
@@ -133,8 +145,22 @@ namespace NKikimr {
                 return groupId;
             }
 
+            // The pile new bridged groups are inline piles in: the implicit one, which is the original pile of the cluster
+            // converted from ordinary one. Such group keeps the id of its physical group in this pile whatever piles are
+            // added and removed later, like the groups converted along with the cluster do, so it can become ordinary
+            // one again when the original pile is the only one left. Groups of the cluster bridged from the very
+            // beginning with several piles have no implicit pile, and get separate bridge proxy groups.
+            TBridgePileId GetInlinePileIdForNewGroup() const {
+                const auto pileId = NBridge::GetImplicitPileId(State.BridgeInfo.get());
+                return pileId && CanAllocatePhysicalPart(pileId) ? pileId : TBridgePileId();
+            }
+
             void CreateGroup() {
-                if (StoragePool.BridgeMode) {
+                if (!StoragePool.BridgeMode) {
+                    CreateGroup(TBridgePileId(), std::nullopt); // regular single group
+                } else if (const TBridgePileId inlinePileId = GetInlinePileIdForNewGroup()) {
+                    CreateInlinePileGroup(inlinePileId);
+                } else {
                     const TGroupId mainGroupId = AllocateGroupId();
 
                     TGroupInfo *groupInfo = State.Groups.ConstructInplaceNewEntry(
@@ -168,52 +194,65 @@ namespace NKikimr {
                     auto& index = State.IndexGroupSpeciesToGroup.Unshare();
                     index[species].push_back(mainGroupId);
 
-                    NKikimrBlobStorage::TGroupInfo& mainGroup = groupInfo->BridgeGroupInfo.emplace();
-                    NKikimrBridge::TGroupState *mainGroupState = mainGroup.MutableBridgeGroupState();
-                    const auto& bridgeInfo = State.BridgeInfo;
-                    Y_ABORT_UNLESS(bridgeInfo);
-                    if (State.StorageConfig) {
-                        // New groups bypass GroupContentChanged, but their initial SYNCED parts already depend on
-                        // this cluster state: a proxy with an older view must not acknowledge writes skipping a part.
-                        mainGroupState->SetClusterStateGeneration(State.StorageConfig->GetClusterState().GetGeneration());
+                    // bridge proxy group without VDisks of its own, all of its parts are separate groups
+                    FillNewBridgeGroupParts(mainGroupId, groupInfo->BridgeGroupInfo.emplace().MutableBridgeGroupState(),
+                        TBridgePileId());
+                }
+            }
+
+            // new bridged group is the physical group in the designated pile, serving as its own bridge proxy group, with
+            // separate parts in other piles; it is created this way at once, never being an ordinary group
+            void CreateInlinePileGroup(TBridgePileId inlinePileId) {
+                const TGroupId mainGroupId = CreateGroup(inlinePileId, std::nullopt);
+                TGroupInfo *groupInfo = State.Groups.FindForUpdate(mainGroupId);
+                Y_ABORT_UNLESS(groupInfo);
+                groupInfo->BridgeProxyGroupId = mainGroupId;
+                Y_ABORT_UNLESS(groupInfo->IsInlinePile() && groupInfo->BridgePileId == inlinePileId);
+                FillNewBridgeGroupParts(mainGroupId, groupInfo->BridgeGroupInfo.emplace().MutableBridgeGroupState(),
+                    inlinePileId);
+            }
+
+            // fill in the state of new bridged group, creating its parts in every pile having resources; the part in the
+            // pile of the inline pile group (if set) is the group itself, which has its VDisks already
+            void FillNewBridgeGroupParts(TGroupId mainGroupId, NKikimrBridge::TGroupState *mainGroupState,
+                    TBridgePileId inlinePileId) {
+                const auto& bridgeInfo = State.BridgeInfo;
+                Y_ABORT_UNLESS(bridgeInfo);
+                if (State.StorageConfig) {
+                    // New groups bypass GroupContentChanged, but their initial SYNCED parts already depend on
+                    // this cluster state: a proxy with an older view must not acknowledge writes skipping a part.
+                    mainGroupState->SetClusterStateGeneration(State.StorageConfig->GetClusterState().GetGeneration());
+                }
+                bridgeInfo->ForEachPile([&](TBridgePileId bridgePileId) {
+                    NKikimrBridge::TGroupState::TPile *pile = mainGroupState->AddPile();
+                    if (bridgePileId != inlinePileId && !CanAllocatePart(*bridgeInfo->GetPile(bridgePileId))) {
+                        pile->SetAbsent(true);
+                        return;
                     }
-                    bridgeInfo->ForEachPile([&](TBridgePileId bridgePileId) {
-                        NKikimrBridge::TGroupState::TPile *pile = mainGroupState->AddPile();
-                        if (bridgeInfo->GetPile(bridgePileId)->State == NKikimrBridge::TClusterState::INACTIVE ||
-                                State.Self.IsBridgePileBeingRemoved(bridgePileId)) {
-                            pile->SetAbsent(true); // there are no resources in this pile (or they are going away)
-                            return;
-                        } else if (State.Self.IsBridgePileAwaitingParts(bridgePileId)) {
-                            // the addition of the pile places parts of every group lacking them, so this group doesn't
-                            // take the resources the dry run of the addition has counted on
-                            pile->SetAbsent(true);
-                            return;
-                        }
-                        const TGroupId groupId = CreateGroup(bridgePileId, mainGroupId);
-                        groupId.CopyToProto(pile, &NKikimrBridge::TGroupState::TPile::SetGroupId);
-                        pile->SetGroupGeneration(1);
-                        // the part belongs to the current sync of the pile, if there is one going
-                        if (const auto *pss = State.Self.FindPileSyncState(bridgePileId)) {
-                            pile->SetBecameUnsyncedGeneration(pss->GetBecameUnsyncedGeneration());
-                        }
-                        if (NBridge::PileStateTraits(bridgeInfo->GetPile(bridgePileId)->State).RequiresDataQuorum) {
-                            pile->SetStage(NKikimrBridge::TGroupState::SYNCED); // gets every write from the very beginning
-                        } else {
-                            // writes skip the pile, so its part is to be synced when the pile gets back
-                            State.Callbacks.push_back([&self = State.Self, mainGroupId, groupId] {
-                                const auto [it, inserted] = self.TargetGroupToSyncerState.try_emplace(groupId,
-                                    mainGroupId, groupId);
-                                if (inserted) {
-                                    self.SyncersRequiringAction.PushBack(&it->second);
-                                }
-                            });
-                        }
-                    });
-                    while (mainGroupState->PileSize() && mainGroupState->GetPile(mainGroupState->PileSize() - 1).GetAbsent()) {
-                        mainGroupState->MutablePile()->RemoveLast(); // absent piles at the end are not stored
+                    const TGroupId groupId = bridgePileId == inlinePileId
+                        ? mainGroupId
+                        : CreateGroup(bridgePileId, mainGroupId);
+                    groupId.CopyToProto(pile, &NKikimrBridge::TGroupState::TPile::SetGroupId);
+                    pile->SetGroupGeneration(1); // the same as the one of the group, the inline pile one included
+                    // the part belongs to the current sync of the pile, if there is one going
+                    if (const auto *pss = State.Self.FindPileSyncState(bridgePileId)) {
+                        pile->SetBecameUnsyncedGeneration(pss->GetBecameUnsyncedGeneration());
                     }
-                } else {
-                    CreateGroup(TBridgePileId(), std::nullopt); // regular single group
+                    if (NBridge::PileStateTraits(bridgeInfo->GetPile(bridgePileId)->State).RequiresDataQuorum) {
+                        pile->SetStage(NKikimrBridge::TGroupState::SYNCED); // gets every write from the very beginning
+                    } else {
+                        // writes skip the pile, so its part is to be synced when the pile gets back
+                        State.Callbacks.push_back([&self = State.Self, mainGroupId, groupId] {
+                            const auto [it, inserted] = self.TargetGroupToSyncerState.try_emplace(groupId,
+                                mainGroupId, groupId);
+                            if (inserted) {
+                                self.EnqueueSyncer(it->second);
+                            }
+                        });
+                    }
+                });
+                while (mainGroupState->PileSize() && mainGroupState->GetPile(mainGroupState->PileSize() - 1).GetAbsent()) {
+                    mainGroupState->MutablePile()->RemoveLast(); // absent piles at the end are not stored
                 }
             }
 
@@ -251,6 +290,20 @@ namespace NKikimr {
 
             TGroupId CreateGroup(TBridgePileId bridgePileId, std::optional<TGroupId> bridgeProxyGroupId,
                     std::optional<ui32> groupSizeInUnitsOverride = std::nullopt) {
+                if (bridgeProxyGroupId) {
+                    const auto *pile = State.BridgeInfo->GetPile(bridgePileId);
+                    if (pile->Type == NKikimrBridge::BACKUP) {
+                        if (ValidatedBackupPiles.insert(bridgePileId).second) {
+                            State.ValidateBackupPileInfrastructure(*pile);
+                        }
+                        NKikimrBlobStorage::TAllocateVirtualGroup cmd;
+                        cmd.SetHiveId(AppData()->DomainsInfo->GetHive());
+                        cmd.MutableChannelProfiles()->CopyFrom(pile->Backup.GetChannelProfiles());
+                        *cmd.MutableS3BackendSettings() = State.GetBackupPileS3Backend(*pile);
+                        return State.CreateVirtualGroup(cmd, StoragePoolId, bridgePileId, bridgeProxyGroupId,
+                            groupSizeInUnitsOverride.value_or(StoragePool.DefaultGroupSizeInUnits));
+                    }
+                }
                 SelectPile(bridgePileId);
                 ////////////////////////////////////////////////////////////////////////////////////////////
                 // ALLOCATE GROUP ID FOR THE NEW GROUP
@@ -335,29 +388,46 @@ namespace NKikimr {
                 if (allocate) {
                     TGroupInfo *groupInfo = State.Groups.FindForUpdate(groupId);
                     Y_ABORT_UNLESS(groupInfo);
+                    if (groupInfo->VDisksInGroup || StoragePool.BridgeMode || DDisk ||
+                            Geometry.GetErasure() != groupInfo->ErasureSpecies) {
+                        throw TExFitGroupError() << "incompatible storage pool for recommission of GroupId# " << groupId;
+                    }
                     groupInfo->Topology = Geometry.CreateTopology();
                     groupInfo->Topology->FinalizeConstruction();
                     groupInfo->VDisksInGroup.resize(groupInfo->Topology->GetTotalVDisksNum());
 
-                    // TODO(alexvru): calculate required space
+                    // PDisk identifies the owner without its group generation. An old slay must never hit a new VDisk.
+                    TGroupMapper::TForbiddenPDisks forbidden;
+                    for (const TVSlotId& id : groupInfo->VSlotsBeingDeleted) {
+                        forbidden.insert(id.ComprisingPDiskId());
+                    }
+                    // Reverse ScaleGroupResource, rounding up. The mapper also enforces its configured space margin.
+                    const auto type = Geometry.GetType();
+                    const auto bytes = static_cast<unsigned __int128>(State.Fit.GroupsToAllocate.at(groupId)) * type.TotalPartCount();
+                    const ui64 divisor = groupInfo->VDisksInGroup.size() * type.DataParts();
+                    const auto space = (bytes + divisor - 1) / divisor;
+                    if (space > Max<i64>()) {
+                        throw TExFitGroupError() << "recommission data size exceeds VDisk capacity";
+                    }
                     TGroupMapper::TGroupDefinition group;
-                    Geometry.ResizeGroup(group);
-                    AllocateNewGroup(groupId, group, groupInfo->GroupSizeInUnits, Min<i64>(), groupInfo->BridgePileId);
+                    AllocateNewGroup(groupId, group, groupInfo->GroupSizeInUnits, static_cast<i64>(space),
+                        groupInfo->BridgePileId, std::move(forbidden));
                     CreateVSlotsForGroup(groupInfo, group, {});
                     return;
+                }
+
+                const bool layoutRepairRequested = State.SanitizingRequests.contains(groupId);
+                if (layoutRepairRequested && groupInfo->VDisksInGroup.empty()) {
+                    throw TExFitGroupError() << "Group has no VDisks to sanitize";
                 }
 
                 auto reassignment = PrepareGroupReassignment(*groupInfo);
                 if (!reassignment.ReplacedSlots.empty()) {
                     CheckBridgedPartReassignment(*groupInfo, reassignment); // before looking for the place for it
                 }
-                const bool layoutRepairRequested = State.SanitizingRequests.contains(groupId);
                 if (layoutRepairRequested) {
-                    if (groupInfo->Topology->QuorumChecker->OneStepFromDegradedOrWorse(reassignment.NonOperationalVDisks)) {
+                    if (TBlobStorageGroupInfo::OneStepFromDegradedOrWorse(reassignment.NonOperationalVDisks)) {
                         throw TExFitGroupError() << "Sanitizing requst was blocked, group is one step from DEGRADED or worse";
-                    }
-                    if (groupInfo->VDisksInGroup.empty()) {
-                        throw TExFitGroupError() << "Group has been decommitted and cannot be sanitized";
                     }
                 }
 
@@ -427,6 +497,10 @@ namespace NKikimr {
                                                && it != State.ExplicitReconfigureMap.end(),
                         };
                     } else if (IgnoreGroupSanityChecks) {
+                        if (const auto* owner = StoragePool.GetBackupPile(State.BridgeInfo.get());
+                                owner && owner != State.BridgeInfo->GetPileForNode(targetPDiskId.NodeId)) {
+                            throw TExFitGroupError() << "cannot force a backup infrastructure VDisk outside its pile";
+                        }
                         disk.Reassignment = TGroupMapper::TForceVDiskOnPDisk{targetPDiskId};
                     } else {
                         disk.Reassignment = TGroupMapper::TReplaceVDiskOnPDisk{targetPDiskId};
@@ -450,8 +524,10 @@ namespace NKikimr {
                     }
                 }
                 for (const TVSlotId& id : groupInfo.VSlotsBeingDeleted) {
-                    const TVSlotInfo *vslot = State.VSlots.Find(id);
-                    if (needsPlacement(vslot->GetShortVDiskId())) {
+                    // A previous physical layout may have had a different geometry.
+                    const auto disk = State.VSlots.Find(id)->GetShortVDiskId();
+                    if (disk.FailRealm >= group.size() || disk.FailDomain >= group[disk.FailRealm].size() ||
+                            disk.VDisk >= group[disk.FailRealm][disk.FailDomain].size() || needsPlacement(disk)) {
                         forbidden.insert(id.ComprisingPDiskId());
                     }
                 }
@@ -634,10 +710,9 @@ namespace NKikimr {
                     throw TExGroupLayoutIncorrect(groupInfo.ID.GetRawId());
                 }
                 if (!IgnoreGroupFailModelChecks) {
-                    const auto& checker = *groupInfo.Topology->QuorumChecker;
-                    if (!checker.CheckFailModelForGroup(nonOperationalVDisks)) {
+                    if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(nonOperationalVDisks)) {
                         throw TExMayLoseData(groupInfo.ID.GetRawId());
-                    } else if (!IgnoreDegradedGroupsChecks && checker.IsDegraded(nonOperationalVDisks)) {
+                    } else if (!IgnoreDegradedGroupsChecks && TBlobStorageGroupInfo::IsDegraded(nonOperationalVDisks)) {
                         throw TExMayGetDegraded(groupInfo.ID.GetRawId());
                     }
                 }
@@ -730,11 +805,14 @@ namespace NKikimr {
             bool UsesCrossPilePlacement() const {
                 // Activation requires completed BSC conversion. Until then legacy ordinary pools
                 // must remain confined to the implicit pile.
-                return !StoragePool.BridgeMode && !DDisk && State.Self.StorageConfig
+                return !StoragePool.BridgeMode && !StoragePool.BackupPileName && !DDisk && State.Self.StorageConfig
                     && State.Self.StorageConfig->GetClusterStateDetails().GetNonUniformStorageEnabled();
             }
 
             TGroupMapper::TPileScope GetPlacementScope(TBridgePileId groupPileId) const {
+                if (const auto* pile = StoragePool.GetBackupPile(State.BridgeInfo.get())) {
+                    return pile->BridgePileId;
+                }
                 if (UsesCrossPilePlacement() && !groupPileId) {
                     return TGroupMapper::TPileScope::AcrossPiles();
                 }
@@ -743,10 +821,10 @@ namespace NKikimr {
             }
 
             void AllocateNewGroup(TGroupId groupId, TGroupMapper::TGroupDefinition& group, ui32 groupSizeInUnits,
-                                  i64 requiredSpace, TBridgePileId bridgePileId) {
+                                  i64 requiredSpace, TBridgePileId bridgePileId, TGroupMapper::TForbiddenPDisks forbidden = {}) {
                 EnsureGroupMapper();
                 TGroupMapper::TGroupConstraintsDefinition constraints;
-                Geometry.AllocateGroup(*Mapper, groupId, group, constraints, {}, {}, groupSizeInUnits, requiredSpace,
+                Geometry.AllocateGroup(*Mapper, groupId, group, constraints, {}, std::move(forbidden), groupSizeInUnits, requiredSpace,
                     GetPlacementScope(bridgePileId));
             }
 
@@ -766,16 +844,11 @@ namespace NKikimr {
                     builder.SetPrecomputedReplicationTracker(std::move(tracker));
                 }
 
+                const TStoragePoolInfo::TPlacementFilters filters = StoragePool.GetPlacementFilters();
                 State.PDisks.ForEach([&](const TPDiskId& id, const TPDiskInfo& info) {
                     bool usable = info.BoxId == boxId && !State.PDisksToRemove.contains(id);
                     if (usable) {
-                        usable = false;
-                        for (const auto& filter : StoragePool.PDiskFilters) {
-                            if (filter.MatchPDisk(info, State.HostRecords->GetLocation(id.NodeId))) {
-                                usable = true;
-                                break;
-                            }
-                        }
+                        usable = filters.Matches(info.Kind, info.SharedWithOs, info.ReadCentric, State.HostRecords->GetLocation(id.NodeId));
                     }
                     if (!usable && !RequiredPDisks.contains(id)) {
                         return;
@@ -922,7 +995,7 @@ namespace NKikimr {
 
                 groupInfo->FinishVDisksInGroup();
                 groupInfo->CalculateGroupStatus();
-                groupInfo->CalculateLayoutStatus(&State.Self, groupInfo->Topology.get(), [&] {
+                groupInfo->CalculateLayoutStatus(&State.Self, [&] {
                     const auto& pools = State.StoragePools.Get();
                     if (const auto it = pools.find(groupInfo->StoragePoolId); it != pools.end()) {
                         return TGroupGeometryInfo::FromStoragePool(groupInfo->Topology->GType,
@@ -975,17 +1048,42 @@ namespace NKikimr {
 
             std::unordered_map<TString, std::pair<ui32, TBoxStoragePoolId>> filterMap;
             std::unordered_set<TString> changedFilters;
+            std::set<TBridgePileId> validatedBackupPiles;
 
-            // scan through all storage pools and fit the number of groups to desired one
-            auto processSingleStoragePool = [&](TBoxStoragePoolId storagePoolId, const TStoragePoolInfo& storagePool,
-                    bool createNewGroups, const auto& enumerateGroups) {
+            for (auto it = poolsAndGroups.begin(); it != poolsAndGroups.end(); ) {
+                const auto& [storagePoolId, firstGroupId] = *it;
+                const auto& storagePool = state.StoragePools.Get().at(storagePoolId);
+                const bool createNewGroups = !firstGroupId; // the whole-pool request sorts first
                 TVector<TGroupId> groupIds;
-                enumerateGroups([&](TGroupId groupId) {
-                    groupIds.push_back(groupId);
-                });
+                do {
+                    if (!createNewGroups) {
+                        groupIds.push_back(*std::get<1>(*it));
+                    }
+                    ++it;
+                } while (it != poolsAndGroups.end() && std::get<0>(*it) == storagePoolId);
+
+                if (storagePool.BackupPileName) {
+                    const auto *pile = storagePool.GetBackupPile(state.BridgeInfo.get());
+                    if (!pile || !storagePool.ProvidesBackupChannels(*pile) || !state.StorageConfig ||
+                            NBridge::GetPileState(state.StorageConfig->GetClusterState(), pile->BridgePileId) ==
+                                NKikimrBridge::TClusterState::INACTIVE ||
+                            state.Self.IsBridgePileBeingRemoved(pile->BridgePileId)) {
+                        if (!createNewGroups) {
+                            throw TExError() << "cannot fit individual groups in dormant backup storage pool " << storagePool.Name;
+                        }
+                        continue; // allocate capacity when the provisioned pile needs this pool for its channels
+                    }
+                }
+                if (createNewGroups) {
+                    const auto& groups = state.StoragePoolGroups.Get();
+                    for (auto group = groups.lower_bound({storagePoolId, Min<TGroupId>()});
+                            group != groups.end() && group->first == storagePoolId; ++group) {
+                        groupIds.push_back(group->second);
+                    }
+                }
 
                 TGroupFitter fitter(state, availabilityDomainId, cmd, expectedSlotSize, groupIds, PDiskSpaceMarginPromille,
-                    storagePoolId, storagePool, status, VSlotReadyTimestampQ, requireCorrectLayout);
+                    storagePoolId, storagePool, status, VSlotReadyTimestampQ, requireCorrectLayout, validatedBackupPiles);
 
                 ui32 numActualGroups = 0;
 
@@ -993,24 +1091,23 @@ namespace NKikimr {
                     TStringBuilder identifier;
                     identifier << "Kind# " << storagePool.Kind.size() << ":" << storagePool.Kind
                         << " Erasure# " << storagePool.ErasureSpecies
-                        << " BridgeMode# " << storagePool.BridgeMode
+                        << " BackupPile# " << storagePool.BackupPileName << " BridgeMode# " << storagePool.BridgeMode
                         << " Geometry# " << storagePool.RealmLevelBegin << "," << storagePool.RealmLevelEnd
                         << "," << storagePool.DomainLevelBegin << "," << storagePool.DomainLevelEnd
                         << "," << storagePool.NumFailRealms << "," << storagePool.NumFailDomainsPerFailRealm
                         << "," << storagePool.NumVDisksPerFailDomain;
-                    for (const auto& filter : storagePool.PDiskFilters) {
-                        identifier << " Filter# " << filter.Type << "," << filter.SharedWithOs
-                            << "," << filter.ReadCentric << "," << filter.Kind;
-                        if (filter.Location) {
-                            identifier << " Location# " << filter.Location->size() << ":" << *filter.Location;
-                        }
-                    }
+                    const TString filterData = storagePool.GetPlacementFilters().Serialize();
+                    identifier << " Filters# " << filterData.size() << ":" << filterData;
                     auto& [numGroups, id] = filterMap[identifier];
                     numGroups += storagePool.NumGroups;
                     id = storagePoolId;
 
                     for (const TGroupId groupId : groupIds) {
-                        fitter.FitExistingGroup(groupId, state.Fit.GroupsToAllocate.contains(groupId));
+                        const bool allocate = state.Fit.GroupsToAllocate.contains(groupId);
+                        fitter.FitExistingGroup(groupId, allocate);
+                        if (allocate) {
+                            changedFilters.insert(identifier);
+                        }
                         if (const TGroupInfo *group = state.Groups.Find(groupId); group && !group->IsBridgePileOnly()) {
                             ++numActualGroups;
                         }
@@ -1041,32 +1138,6 @@ namespace NKikimr {
                         << " StoragePoolId# " << std::get<1>(storagePoolId)
                         << " impossible to reduce number of groups";
                 }
-            };
-
-            const auto& storagePools = state.StoragePools.Get();
-            for (auto it = poolsAndGroups.begin(); it != poolsAndGroups.end(); ) {
-                const auto& [storagePoolId, groupId] = *it;
-                const auto spIt = storagePools.find(storagePoolId);
-                Y_ABORT_UNLESS(spIt != storagePools.end());
-                if (!groupId) {
-                    // process all groups in this pool and skip the rest
-                    processSingleStoragePool(spIt->first, spIt->second, true, [&](const auto& callback) {
-                        const auto& storagePoolGroups = state.StoragePoolGroups.Get();
-                        for (auto it = storagePoolGroups.lower_bound({spIt->first, Min<TGroupId>()});
-                                it != storagePoolGroups.end() && it->first == spIt->first; ++it) {
-                            callback(it->second);
-                        }
-                    });
-                    for (; it != poolsAndGroups.end() && std::get<0>(*it) == storagePoolId; ++it)
-                    {}
-                } else {
-                    // process explicit group set
-                    processSingleStoragePool(spIt->first, spIt->second, false, [&](const auto& callback) {
-                        for (; it != poolsAndGroups.end() && std::get<0>(*it) == spIt->first; ++it) {
-                            callback(*std::get<1>(*it));
-                        }
-                    });
-                }
             }
 
             if (!cmd.GetIgnoreGroupReserve()) {
@@ -1074,7 +1145,7 @@ namespace NKikimr {
                     auto& [numGroups, storagePoolId] = filterMap.at(identifier);
                     const auto& storagePool = state.StoragePools.Get().at(storagePoolId);
                     TGroupFitter fitter(state, availabilityDomainId, cmd, expectedSlotSize, {}, PDiskSpaceMarginPromille,
-                        storagePoolId, storagePool, status, VSlotReadyTimestampQ, requireCorrectLayout);
+                        storagePoolId, storagePool, status, VSlotReadyTimestampQ, requireCorrectLayout, validatedBackupPiles);
                     fitter.CheckReserve(numGroups, GroupReserveMin, GroupReservePart);
                 }
             }
@@ -1084,6 +1155,20 @@ namespace NKikimr {
 
         void TBlobStorageController::AddBridgePileGroups(TConfigState& state, TBridgePileId pileId,
                 ui64 becameUnsyncedGeneration, std::vector<std::tuple<TGroupId, TGroupId>> *added) {
+            std::set<TBridgePileId> validatedBackupPiles;
+            if (const auto* pile = state.BridgeInfo->GetPile(pileId); pile->Type == NKikimrBridge::BACKUP) {
+                state.ValidateBackupPileInfrastructure(*pile);
+                validatedBackupPiles.insert(pileId);
+                for (const auto& [id, pool] : state.StoragePools.Get()) {
+                    if (pool.BackupPileName && *pool.BackupPileName == pile->Name) {
+                        state.Fit.PoolsAndGroups.emplace(id, std::nullopt);
+                    }
+                }
+                NKikimrBlobStorage::TConfigResponse::TStatus status;
+                const ui32 domain = AppData()->DomainsInfo->GetDomain()->DomainUid;
+                FitGroupsForUserConfig(state, domain, {}, {}, status, true);
+            }
+
             // bridged groups of bridged pools lacking their part in the pile; the ones of ordinary pools are going to
             // lose their parts but the authority one
             std::vector<TBridgeGroupPart> parts;
@@ -1098,11 +1183,12 @@ namespace NKikimr {
                 }
                 parts.push_back({groupId, pileId, becameUnsyncedGeneration});
             });
-            AddBridgeGroupParts(state, parts, added);
+            AddBridgeGroupParts(state, parts, added, std::move(validatedBackupPiles));
         }
 
         void TBlobStorageController::AddBridgeGroupParts(TConfigState& state,
-                const std::vector<TBridgeGroupPart>& parts, std::vector<std::tuple<TGroupId, TGroupId>> *added) {
+                const std::vector<TBridgeGroupPart>& parts, std::vector<std::tuple<TGroupId, TGroupId>> *added,
+                std::set<TBridgePileId> validatedBackupPiles) {
             // parts to add by storage pool of their groups
             std::map<TBoxStoragePoolId, std::vector<const TBridgeGroupPart*>> partsByPool;
             for (const auto& part : parts) {
@@ -1124,7 +1210,7 @@ namespace NKikimr {
                 NKikimrBlobStorage::TConfigResponse::TStatus status;
                 std::deque<ui64> expectedSlotSize;
                 TGroupFitter fitter(state, availabilityDomainId, cmd, expectedSlotSize, {}, PDiskSpaceMarginPromille, storagePoolId,
-                    it->second, status, VSlotReadyTimestampQ, false);
+                    it->second, status, VSlotReadyTimestampQ, false, validatedBackupPiles);
                 for (const TBridgeGroupPart *part : poolParts) {
                     try {
                         added->emplace_back(part->ProxyGroupId, fitter.AddPileToGroup(part->ProxyGroupId, part->PileId,

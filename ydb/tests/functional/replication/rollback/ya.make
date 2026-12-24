@@ -1,5 +1,7 @@
 PY3TEST()
 
+FORK_SUBTESTS()
+
 TEST_SRCS(
     test_destination_rollback.py
 )
@@ -15,6 +17,5 @@ PEERDIR(
 
 SIZE(MEDIUM)
 REQUIREMENTS(ram:8 cpu:1)
-FORK_SUBTESTS()
 
 END()

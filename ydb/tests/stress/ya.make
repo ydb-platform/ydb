@@ -20,6 +20,7 @@ RECURSE(
     oltp_workload
     reconfig_state_storage_workload
     remove_storage_groups
+    replication_checksum
     result_set_format
     s3_backups
     scheme_board

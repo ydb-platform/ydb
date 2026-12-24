@@ -25,6 +25,8 @@ using namespace NYdb;
 using namespace NYdb::NScheme;
 using namespace NYdb::NTable;
 using namespace NYdb::NTopic;
+using namespace NYdb::NExport;
+using namespace NYdb::NOperation;
 
 void TEvYdbProxy::TReadTopicResult::Out(IOutputStream& out) const {
     out << "{"
@@ -104,7 +106,7 @@ private:
             std::lock_guard<std::mutex> lock(RWActorSystem);
 
             if (ActorSystem) {
-                ActorSystem->Send(new IEventHandle(recipient, Self, ev, 0, cookie));
+                ActorSystem->Send(IEventHandle::Create(recipient, Self, ev, 0, cookie));
             }
         }
 
@@ -156,7 +158,7 @@ protected:
     template <typename TEvResponse>
     static void Complete(std::weak_ptr<TRequest> request, const typename TEvResponse::TResult& result) {
         if (auto r = request.lock()) {
-            r->Complete(new TEvResponse(result));
+            r->Complete(NActors::NewEvent<TEvResponse>(result));
         }
     }
 
@@ -194,6 +196,22 @@ class TTopicReader: public TBaseProxyActor<TTopicReader> {
         }
     }
 
+    void ScheduleStatusRequest() {
+        if (CheckStatusForDataLoss && PartitionSession && !StatusRequestScheduled) {
+            StatusRequestScheduled = true;
+            Schedule(StatusInterval, NActors::NewEvent<TEvents::TEvWakeup>());
+        }
+    }
+
+    void Handle(TEvents::TEvWakeup::TPtr&) {
+        StatusRequestScheduled = false;
+        if (CheckStatusForDataLoss && PartitionSession && !StatusRequestPending) {
+            StatusRequestPending = true;
+            // Keep events in the SDK until the client requests the next batch.
+            PartitionSession->RequestStatus();
+        }
+    }
+
     void Handle(TEvYdbProxy::TEvCommitOffsetRequest::TPtr& ev) {
         auto [path, partitionId, consumerName, offset, settings]  = std::move(ev->Get()->GetArgs());
 
@@ -202,7 +220,7 @@ class TTopicReader: public TBaseProxyActor<TTopicReader> {
         Y_UNUSED(consumerName);
         Y_UNUSED(settings);
 
-        PartitionEndWatcher.SetCommittedOffset(offset - 1, Client);
+        PartitionEndWatcher.SetCommittedOffset(offset, Client);
     }
 
     void WaitEvent() {
@@ -212,7 +230,7 @@ class TTopicReader: public TBaseProxyActor<TTopicReader> {
         auto request = MakeRequest(SelfId());
         auto cb = [request](const NThreading::TFuture<void>&) {
             if (auto r = request.lock()) {
-                r->Complete(new TEvPrivate::TEvTopicEventReady());
+                r->Complete(NActors::NewEvent<TEvPrivate::TEvTopicEventReady>());
             }
         };
 
@@ -220,7 +238,7 @@ class TTopicReader: public TBaseProxyActor<TTopicReader> {
     }
 
     void ContinueWaiting() {
-        if (!SessionStarted || ReadRequest) {
+        if (!WaitingEvent && (!SessionStarted || ReadRequest)) {
             WaitEvent();
         }
     }
@@ -235,12 +253,16 @@ class TTopicReader: public TBaseProxyActor<TTopicReader> {
         if (auto* x = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
             PartitionEndWatcher.Clear(x->GetCommittedOffset());
             x->Confirm();
-            Send(Client, new TEvYdbProxy::TEvStartTopicReadingSession(*x));
+            PartitionSession = x->GetPartitionSession();
+            Send(Client, NActors::NewEvent<TEvYdbProxy::TEvStartTopicReadingSession>(*x));
             SessionStarted = true;
+            ScheduleStatusRequest();
             return ContinueWaiting();
         } else if (auto* x = std::get_if<TReadSessionEvent::TStopPartitionSessionEvent>(&*event)) {
             x->Confirm();
             SessionStarted = false;
+            PartitionSession.Reset();
+            StatusRequestPending = false;
             return ContinueWaiting();
         } else if (auto* x = std::get_if<TReadSessionEvent::TEndPartitionSessionEvent>(&*event)) {
             PartitionEndWatcher.SetEvent(std::move(*x), Client);
@@ -248,7 +270,7 @@ class TTopicReader: public TBaseProxyActor<TTopicReader> {
         } else if (auto* x = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&*event)) {
             THolder<TEvYdbProxy::TEvReadTopicResponse> response;
             try {
-                response = MakeHolder<TEvYdbProxy::TEvReadTopicResponse>(*x);
+                response = THolder(NActors::NewEvent<TEvYdbProxy::TEvReadTopicResponse>(*x));
             } catch (...) {
                 // Locate the SDK decompression failure only on the error path, before
                 // updating pending offsets or adding this batch to DeferredCommit.
@@ -272,7 +294,7 @@ class TTopicReader: public TBaseProxyActor<TTopicReader> {
                 auto status = TStatus(EStatus::EXTERNAL_ERROR, NYdb::NIssue::TIssues{NYdb::NIssue::TIssue(TStringBuilder() << "Unexpected exception: " << CurrentExceptionMessage())});
                 return Leave(Client, std::move(status));
             }
-            PartitionEndWatcher.UpdatePendingCommittedOffset(*x);
+            PartitionEndWatcher.UpdatePendingCommittedOffset(response->Result.Messages);
             if (AutoCommit) {
                 DeferredCommit.Add(*x);
             }
@@ -281,9 +303,15 @@ class TTopicReader: public TBaseProxyActor<TTopicReader> {
             ReadRequest.reset();
             return (void)Send(sender, response.Release(), 0, cookie);
         } else if (auto* x = std::get_if<TReadSessionEvent::TCommitOffsetAcknowledgementEvent>(&*event)) {
-            PartitionEndWatcher.SetCommittedOffset(x->GetCommittedOffset() - 1, Client);
+            PartitionEndWatcher.SetCommittedOffset(x->GetCommittedOffset(), Client);
             return ContinueWaiting();
-        } else if (std::get_if<TReadSessionEvent::TPartitionSessionStatusEvent>(&*event)) {
+        } else if (auto* x = std::get_if<TReadSessionEvent::TPartitionSessionStatusEvent>(&*event)) {
+            if (StatusRequestPending && PartitionSession == x->GetPartitionSession()) {
+                Send(Client, NActors::NewEvent<TEvYdbProxy::TEvTopicReaderStatus>(TEvYdbProxy::TTopicReaderStatusResult{
+                    TString(PartitionSession->GetReadSessionId()), x->GetReadOffset()}));
+                StatusRequestPending = false;
+                ScheduleStatusRequest();
+            }
             return ContinueWaiting();
         } else if (auto* x = std::get_if<TReadSessionEvent::TPartitionSessionClosedEvent>(&*event)) {
             auto status = TStatus(EStatus::UNAVAILABLE, NYdb::NIssue::TIssues{NYdb::NIssue::TIssue(x->DebugString())});
@@ -298,7 +326,7 @@ class TTopicReader: public TBaseProxyActor<TTopicReader> {
     void Leave(const TActorId& client, TStatus&& status,
         TEvYdbProxy::TEvTopicReaderGone::EFailureKind kind = TEvYdbProxy::TEvTopicReaderGone::EFailureKind::Unspecified)
     {
-        Send(client, new TEvYdbProxy::TEvTopicReaderGone(std::move(status), kind));
+        Send(client, NActors::NewEvent<TEvYdbProxy::TEvTopicReaderGone>(std::move(status), kind));
         PassAway();
     }
 
@@ -308,11 +336,12 @@ class TTopicReader: public TBaseProxyActor<TTopicReader> {
     }
 
 public:
-    TTopicReader(const TActorId& client, const std::shared_ptr<IReadSession>& session, bool autoCommit)
+    TTopicReader(const TActorId& client, const std::shared_ptr<IReadSession>& session, bool autoCommit, bool checkStatusForDataLoss)
         : TBaseProxyActor(&TThis::StateWork)
         , Client(client)
         , Session(session)
         , AutoCommit(autoCommit)
+        , CheckStatusForDataLoss(checkStatusForDataLoss)
         , PartitionEndWatcher(this)
     {
     }
@@ -323,6 +352,7 @@ public:
             hFunc(TEvYdbProxy::TEvReadTopicRequest, Handle);
             hFunc(TEvPrivate::TEvTopicEventReady, Handle);
             hFunc(TEvYdbProxy::TEvCommitOffsetRequest, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
 
         default:
             return StateBase(ev);
@@ -333,12 +363,17 @@ private:
     const TActorId Client;
     std::shared_ptr<IReadSession> Session;
     const bool AutoCommit;
+    const bool CheckStatusForDataLoss;
+    const TDuration StatusInterval = TDuration::Seconds(10);
 
     TDeferredCommit DeferredCommit;
     TPartitionEndWatcher PartitionEndWatcher;
+    TPartitionSession::TPtr PartitionSession;
     std::optional<std::pair<TActorId, ui64>> ReadRequest;
     bool WaitingEvent = false;
     bool SessionStarted = false;
+    bool StatusRequestScheduled = false;
+    bool StatusRequestPending = false;
 
 }; // TTopicReader
 
@@ -387,6 +422,10 @@ class TYdbProxy: public TBaseProxyActor<TYdbProxy> {
             return EnsureClient<TClient, TClientSettings>(TableClient);
         } else if constexpr (std::is_same_v<TClient, TTopicClient>) {
             return EnsureClient<TClient, TTopicClientSettings>(TopicClient);
+        } else if constexpr (std::is_same_v<TClient, TExportClient>) {
+            return EnsureClient<TClient, TCommonClientSettings>(ExportClient);
+        } else if constexpr (std::is_same_v<TClient, TOperationClient>) {
+            return EnsureClient<TClient, TCommonClientSettings>(OperationClient);
         } else {
             Y_ABORT("unreachable");
         }
@@ -501,13 +540,42 @@ class TYdbProxy: public TBaseProxyActor<TYdbProxy> {
         auto args = std::move(ev->Get()->GetArgs());
         const auto& settings = std::get<TEvYdbProxy::TTopicReaderSettings>(args);
         auto session = std::invoke(&TTopicClient::CreateReadSession, client, settings.GetBase());
-        auto reader = RegisterWithSameMailbox(new TTopicReader(ev->Sender, session, settings.AutoCommit_));
-        Send(reader, new TEvents::TEvBootstrap());
-        Send(ev->Sender, new TEvYdbProxy::TEvCreateTopicReaderResponse(reader));
+        auto reader = RegisterWithSameMailbox(new TTopicReader(ev->Sender, session, settings.AutoCommit_,
+            settings.FailOnDataLoss_ && settings.CheckStatusForDataLoss_));
+        Send(reader, NActors::NewEvent<TEvents::TEvBootstrap>());
+        Send(ev->Sender, NActors::NewEvent<TEvYdbProxy::TEvCreateTopicReaderResponse>(reader));
     }
 
     void Handle(TEvYdbProxy::TEvCommitOffsetRequest::TPtr& ev) {
         Call<TEvYdbProxy::TEvCommitOffsetResponse>(ev, &TTopicClient::CommitOffset);
+    }
+
+    void Handle(TEvYdbProxy::TEvExportToS3Request::TPtr& ev) {
+        const auto& settings = std::get<NYdb::NExport::TExportToS3Settings>(ev->Get()->GetArgs());
+        if (settings.EncryptionAlgorithm_.empty() != settings.SymmetricKey_.empty()) {
+            // The SDK throws on a half-set pair instead of returning a future.
+            auto status = TStatus(EStatus::BAD_REQUEST, NYdb::NIssue::TIssues{NYdb::NIssue::TIssue(
+                "Encryption algorithm and symmetric key must be set together")});
+            return (void)Send(ev->Sender, NActors::NewEvent<TEvYdbProxy::TEvExportToS3Response>(
+                NYdb::NExport::TExportToS3Response(std::move(status))), 0, ev->Cookie);
+        }
+        Call<TEvYdbProxy::TEvExportToS3Response>(ev, &TExportClient::ExportToS3);
+    }
+
+    void Handle(TEvYdbProxy::TEvGetExportToS3OperationRequest::TPtr& ev) {
+        // Get() is overloaded on settings, so the member pointer needs disambiguating.
+        using TGet = NThreading::TFuture<TExportToS3Response> (TOperationClient::*)(
+            const NYdb::TOperation::TOperationId&);
+        Call<TEvYdbProxy::TEvGetExportToS3OperationResponse>(ev,
+            static_cast<TGet>(&TOperationClient::Get<TExportToS3Response>));
+    }
+
+    void Handle(TEvYdbProxy::TEvCancelOperationRequest::TPtr& ev) {
+        Call<TEvYdbProxy::TEvCancelOperationResponse>(ev, &TOperationClient::Cancel);
+    }
+
+    void Handle(TEvYdbProxy::TEvForgetOperationRequest::TPtr& ev) {
+        Call<TEvYdbProxy::TEvForgetOperationResponse>(ev, &TOperationClient::Forget);
     }
 
     static TCommonClientSettings BaseSettings(const TString& endpoint, const TString& database, bool ssl, const TString& caCert) {
@@ -580,6 +648,10 @@ public:
             hFunc(TEvYdbProxy::TEvDescribeConsumerRequest, Handle);
             hFunc(TEvYdbProxy::TEvCreateTopicReaderRequest, Handle);
             hFunc(TEvYdbProxy::TEvCommitOffsetRequest, Handle);
+            hFunc(TEvYdbProxy::TEvExportToS3Request, Handle);
+            hFunc(TEvYdbProxy::TEvGetExportToS3OperationRequest, Handle);
+            hFunc(TEvYdbProxy::TEvCancelOperationRequest, Handle);
+            hFunc(TEvYdbProxy::TEvForgetOperationRequest, Handle);
 
         default:
             return StateBase(ev);
@@ -591,6 +663,8 @@ private:
     THolder<TSchemeClient> SchemeClient;
     THolder<TTableClient> TableClient;
     THolder<TTopicClient> TopicClient;
+    THolder<TExportClient> ExportClient;
+    THolder<TOperationClient> OperationClient;
 
 }; // TYdbProxy
 

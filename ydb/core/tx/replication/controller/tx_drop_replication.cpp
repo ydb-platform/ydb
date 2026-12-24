@@ -1,6 +1,6 @@
 #include "controller_impl.h"
 
-#include <ydb/core/base/path.h>
+#include <util/generic/algorithm.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -82,6 +82,9 @@ public:
         NIceDb::TNiceDb db(txc.DB);
 
         Self->DeferredAlters.erase(Replication->GetId());
+        EraseNodesIf(Self->TargetsWithDeferredSchemaReport, [rid = Replication->GetId()](const auto& key) {
+            return key.first == rid;
+        });
         for (auto it = Self->SchemaBarriers.begin(); it != Self->SchemaBarriers.end();) {
             if (it->first.first != Replication->GetId()) {
                 ++it;
@@ -92,7 +95,6 @@ public:
                 db.Table<Schema::SchemaBarrierWorkers>()
                     .Key(workerId.ReplicationId(), workerId.TargetId(), workerId.WorkerId()).Delete();
             }
-            Self->StopSchemaChangeTargetFlush(key);
             if (Self->SchemaChangeDstAlterers.contains(key)) {
                 AlterersToStop.push_back(key);
             }
@@ -101,6 +103,7 @@ public:
                     NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(0),
                     NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(TString()),
                     NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+                    NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(TString()),
                     NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));
             }
             it = Self->SchemaBarriers.erase(it);
@@ -112,22 +115,6 @@ public:
             NIceDb::TUpdate<Schema::Replications::DeferredAlter>(false)
         );
 
-        THashSet<TString> retainedTables;
-        for (const auto* target : Replication->GetTargets()) {
-            if (target->GetKind() != TReplication::ETargetKind::Table) {
-                continue;
-            }
-
-            const bool cascadeWithoutDestination = record.GetCascade() && !target->GetDstPathId();
-            const bool pendingAttachment = target->GetPendingDstPathId()
-                && (record.GetCascade() || target->GetDstState() == TReplication::EDstState::Attaching);
-            if (!cascadeWithoutDestination && !pendingAttachment) {
-                continue;
-            }
-
-            retainedTables.insert(CanonizePath(target->GetDstPath()));
-        }
-
         for (ui64 tid = 0; tid < Replication->GetNextTargetId(); ++tid) {
             auto* target = Replication->FindTarget(tid);
             if (!target) {
@@ -138,29 +125,7 @@ public:
             db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
                 NIceDb::TUpdate<Schema::Targets::WorkerSetComplete>(false));
 
-            bool detachIndex = false;
-            if (target->GetKind() == TReplication::ETargetKind::IndexTable) {
-                const TString indexPath(ExtractParent(target->GetDstPath()));
-                const auto basePath = CanonizePath(TString(ExtractParent(indexPath)));
-                if (retainedTables.contains(basePath)) {
-                    // A base without a confirmed destination or with a pending
-                    // attachment is preserved. Persist index cleanup ownership
-                    // before the base target can disappear, including on restart.
-                    if (target->GetDstPathId() && !target->GetPendingDstPathId()) {
-                        target->SetPendingDstPathId(target->GetDstPathId());
-                        db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
-                            NIceDb::TUpdate<Schema::Targets::PendingDstPathOwnerId>(target->GetPendingDstPathId().OwnerId),
-                            NIceDb::TUpdate<Schema::Targets::PendingDstPathLocalId>(target->GetPendingDstPathId().LocalPathId)
-                        );
-                    }
-                    detachIndex = bool(target->GetPendingDstPathId());
-                }
-            }
-
-            const bool attaching = target->GetDstState() == TReplication::EDstState::Attaching;
-            if (!attaching) {
-                target->Shutdown(ctx);
-            }
+            target->Shutdown(ctx);
 
             target->SetStreamState(record.GetSourceCleanup() == NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON
                 ? TReplication::EStreamState::Removed
@@ -169,13 +134,17 @@ public:
                 NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState())
             );
 
-            // Keep the creator until its submitted ALTER has finished; the imported table is detached afterwards.
-            if (!attaching && (record.GetCascade() || detachIndex)) {
-                target->SetDstState(TReplication::EDstState::Removing);
-                db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
-                    NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
-                );
+            const bool topic = target->GetKind() == TReplication::ETargetKind::Topic;
+            if (!record.GetCascade() && !topic) {
+                continue;
             }
+
+            // Preserve a topic that existed before switchover attached it.
+            const bool detachTopic = topic && (!record.GetCascade() || IsSwitchover(Replication->GetConfig()));
+            target->SetDstState(detachTopic ? TReplication::EDstState::Alter : TReplication::EDstState::Removing);
+            db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
+            );
         }
 
         YDB_LOG_NOTICE_CTX(ctx, "Drop replication",
@@ -208,6 +177,7 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
         db.Table<Schema::Replications>().Key(rid).Delete();
+        EraseSchemaSync(db, rid, Replication->GetSchemaSync());
 
         if (const auto& op = Replication->GetDropOp()) {
             auto ev = MakeHolder<TEvController::TEvDropReplicationResult>();

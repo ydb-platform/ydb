@@ -5,6 +5,7 @@
 #include "dsproxy_test_helpers.h"
 
 #include <ydb/core/blobstorage/base/utility.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 
 namespace NKikimr {
 
@@ -229,8 +230,39 @@ class TBlobStorageGroupProxy : public TActorBootstrapped<TBlobStorageGroupProxy>
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // Put to init queue
 
+    // The request was sent to the group's service id before the bridge proxy of the inline pile was put in front of us
+    // (requests of the bridge proxy have ForceGroupGeneration set); it has to be routed by the actor in front of the
+    // group whatever state we are in, as the inline pile may stay unreachable while other piles serve the group. It is
+    // sent to the service id again, not to the bridge proxy: the BlobDepot agent of the group being decommitted is in
+    // front of the bridge proxy then, and the bridge proxy may be gone already (e.g. the group is being deleted), so that
+    // node warden answers the request.
+    template<typename TPtr>
+    bool ResendToGroupService(TPtr& ev) {
+        // Public requests can have reached us before node warden installed the agent. Its private requests
+        // are addressed directly to the proxy, including unpinned reads during forward decommission.
+        // PUT restarts arrive as a bunch with no recipient on the individual requests.
+        const bool publicRequest = IsBlobDepotProxy && (!ev->Recipient || ev->Recipient.IsService());
+        if ((!InlinePileBridgeProxyId && !publicRequest) || ev->Get()->ForceGroupGeneration) {
+            return false;
+        }
+        const TActorId serviceId = MakeBlobStorageProxyID(GroupId);
+        if (TActivationContext::ActorSystem()->LookupLocalService(serviceId) == SelfId()) {
+            Y_DEBUG_ABORT("Inner DS proxy still owns the service id of GroupId# %" PRIu32, GroupId.GetRawId());
+            return false; // it would come back to us
+        }
+        const TActorId sender = ev->Sender;
+        const ui64 cookie = ev->Cookie;
+        NWilson::TTraceId traceId = std::move(ev->TraceId);
+        TActivationContext::Send(CreateEventForBSProxy(sender, serviceId, ev->Release().Release(), cookie,
+            std::move(traceId)));
+        return true;
+    }
+
     template<typename TEvent>
     void HandleEnqueue(TAutoPtr<TEventHandle<TEvent>> ev) {
+        if (ResendToGroupService(ev)) {
+            return;
+        }
         YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PROXY, "Dump group, handleEnqueue, marker",
             {"group", GroupId},
             {"handleEnqueue", ev->Get()->Print(false)},
@@ -336,12 +368,20 @@ class TBlobStorageGroupProxy : public TActorBootstrapped<TBlobStorageGroupProxy>
 
     template<typename TEvent>
     void HandleError(TAutoPtr<TEventHandle<TEvent>> ev) {
+        if (ResendToGroupService(ev)) {
+            return; // other piles may serve it
+        }
         bool full = false;
         if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvBlock> || std::is_same_v<TEvent, TEvBlobStorage::TEvCollectGarbage>) {
             full = ev->Get()->IsMonitored;
         }
         EnsureMonitoring(full);
         IncMonEvent(ev->Get());
+        SendErrorResponse(ev);
+    }
+
+    template<typename TEvent>
+    void SendErrorResponse(const TAutoPtr<TEventHandle<TEvent>>& ev) {
         const NKikimrProto::EReplyStatus status = (!IsEjected || HasInvalidGroupId())
             ? NKikimrProto::ERROR
             : NKikimrProto::NO_GROUP;
@@ -458,9 +498,26 @@ public:
         }
     }
 
+    template<bool Timeout, typename TPtr>
+    void HandleEstablishingSessions(TPtr& ev) {
+        if constexpr (std::is_same_v<TPtr, TEvBlobStorage::TEvGet::TPtr>) {
+            // A physical part can be reconstructed without a quorum of ordinary DSProxy queues.
+            // The scheduler admits the read on its own queues. We still need a configured group and a cost model.
+            if (ev->Get()->ReplicationQueues && Info && Sessions && Sessions->GroupQueues->CostModel &&
+                    Info->CheckQuorumForConfiguredGroup(~TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology()))) {
+                return HandleWork(ev);
+            }
+        }
+        if constexpr (Timeout) {
+            HandleError(ev);
+        } else {
+            HandleEnqueue(ev);
+        }
+    }
+
     STFUNC(StateEstablishingSessions) {
         switch (ev->GetTypeRewrite()) {
-            HANDLE_EVENTS(HandleEnqueue);
+            HANDLE_EVENTS(HandleEstablishingSessions<false>);
             hFunc(TEvEstablishingSessionTimeout, WakeupEstablishingSessions);
             default: return StateCommon(ev);
         }
@@ -468,18 +525,22 @@ public:
 
     STFUNC(StateEstablishingSessionsTimeout) {
         switch (ev->GetTypeRewrite()) {
-            HANDLE_EVENTS(HandleError);
+            HANDLE_EVENTS(HandleEstablishingSessions<true>);
             default: return StateEstablishingSessions(ev);
         }
     }
 
     template<typename TPtr>
     void HandleWork(TPtr& ev) {
-        if (InlinePileBridgeProxyId && !ev->Get()->ForceGroupGeneration) {
-            // this request was sent to the group's service id before the bridge proxy was put in front of us; route it
-            // through the bridge proxy now
-            TActivationContext::Send(ev->Forward(InlinePileBridgeProxyId));
+        if (ResendToGroupService(ev)) {
             return;
+        }
+        if constexpr (requires { ev->Get()->WriteSource; }) {
+            if (const auto& msg = *ev->Get(); msg.WriteSource == TWriteSource::BlobDepotRestore &&
+                    (!msg.ForceGroupGeneration || Info->DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING)) {
+                ErrorDescription = "restore requires a pinned recommissioning group";
+                return HandleError(ev);
+            }
         }
         HandleNormal(ev);
     }

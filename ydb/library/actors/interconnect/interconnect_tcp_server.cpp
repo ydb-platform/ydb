@@ -11,7 +11,9 @@
 namespace NActors {
     TInterconnectListenerTCP::TInterconnectListenerTCP(const TString& address, ui16 port, TInterconnectProxyCommon::TPtr common, const TMaybe<SOCKET>& socket)
         : TActor(&TThis::Initial)
-        , TInterconnectLoggingBase(Sprintf("ICListener: %s", SelfId().ToString().data()))
+        , TInterconnectLoggingBase(YDB_LOG_CREATE_MESSAGE(
+            {"selfActorKind", "ICListener"},
+            {"selfActorId", SelfId()}))
         , Address(address)
         , Port(port)
         , Listener(
@@ -27,11 +29,12 @@ namespace NActors {
     }
 
     TAutoPtr<IEventHandle> TInterconnectListenerTCP::AfterRegister(const TActorId& self, const TActorId& parentId) {
-        return new IEventHandle(self, parentId, new TEvents::TEvBootstrap, 0);
+        return IEventHandle::Create(self, parentId, NActors::NewEvent<TEvents::TEvBootstrap>(), 0);
     }
 
     void TInterconnectListenerTCP::Die(const TActorContext& ctx) {
         YDB_LOG_DEBUG("Dying",
+            {"logPrefix", LogPrefix},
             {"marker", "ICL08"});
         TActor::Die(ctx);
     }
@@ -81,19 +84,20 @@ namespace NActors {
         if (!Listener) {
             if (const int err = Bind()) {
                 YDB_LOG_ERROR("Bind",
+                    {"logPrefix", LogPrefix},
                     {"marker", "ICL01"},
                     {"failed", strerror(err)},
                     {"address", Address.data()},
                     {"port", Port});
                 Listener.Reset();
-                Become(&TThis::Initial, TDuration::Seconds(1), new TEvents::TEvBootstrap);
+                Become(&TThis::Initial, TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvBootstrap>());
                 return;
             }
         }
         if (const auto& callback = ProxyCommonCtx->InitWhiteboard) {
             callback(Port, TActivationContext::ActorSystem());
         }
-        const bool success = ctx.Send(MakePollerActorId(), new TEvPollerRegister(Listener, SelfId(), {}));
+        const bool success = ctx.Send(MakePollerActorId(), NActors::NewEvent<TEvPollerRegister>(Listener, SelfId(), TActorId{}));
         Y_ABORT_UNLESS(success);
         Become(&TThis::Listen);
     }
@@ -109,6 +113,7 @@ namespace NActors {
             const int r = Listener->Accept(address);
             if (r >= 0) {
                 YDB_LOG_DEBUG("Accepted",
+                    {"logPrefix", LogPrefix},
                     {"marker", "ICL04"},
                     {"from", address});
                 auto socket = MakeIntrusive<NInterconnect::TStreamSocket>(static_cast<SOCKET>(r));
@@ -117,13 +122,14 @@ namespace NActors {
             } else if (-r != EAGAIN && -r != EWOULDBLOCK) {
                 Y_ABORT_UNLESS(-r != ENFILE && -r != EMFILE && !ExternalSocket);
                 YDB_LOG_ERROR("Listen",
+                    {"logPrefix", LogPrefix},
                     {"marker", "ICL06"},
                     {"failed", strerror(-r)},
                     {"address", Address.data()},
                     {"port", Port});
                 Listener.Reset();
                 PollerToken.Reset();
-                Become(&TThis::Initial, TDuration::Seconds(1), new TEvents::TEvBootstrap);
+                Become(&TThis::Initial, TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvBootstrap>());
             } else if (PollerToken && PollerToken->RequestReadNotificationAfterWouldBlock()) {
                 continue;
             }

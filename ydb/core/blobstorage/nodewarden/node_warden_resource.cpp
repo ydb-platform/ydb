@@ -7,13 +7,35 @@
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/library/pdisk_io/file_params.h>
 #include <ydb/library/pdisk_io/wcache.h>
-#include <library/cpp/streams/zstd/zstd.h>
 #include <util/string/split.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
 
+
 using namespace NKikimr;
 using namespace NStorage;
+
+namespace {
+    std::set<TPDiskKey> FindPDiskConflicts(const NKikimrBlobStorage::TNodeWardenServiceSet& cached,
+            const NKikimrBlobStorage::TNodeWardenServiceSet& current) {
+        std::map<std::pair<ui32, TString>, ui32> idsByPath;
+        std::map<TPDiskKey, ui64> guidsById;
+        for (const auto& pdisk : current.GetPDisks()) {
+            idsByPath.emplace(std::make_pair(pdisk.GetNodeID(), pdisk.GetPath()), pdisk.GetPDiskID());
+            guidsById.emplace(TPDiskKey(pdisk), pdisk.GetPDiskGuid());
+        }
+        std::set<TPDiskKey> conflicts;
+        for (const auto& pdisk : cached.GetPDisks()) {
+            const auto it = idsByPath.find({pdisk.GetNodeID(), pdisk.GetPath()});
+            const auto guid = guidsById.find(TPDiskKey(pdisk));
+            if ((it != idsByPath.end() && it->second != pdisk.GetPDiskID())
+                    || (guid != guidsById.end() && guid->second != pdisk.GetPDiskGuid())) {
+                conflicts.emplace(pdisk);
+            }
+        }
+        return conflicts;
+    }
+}
 
 void TNodeWarden::RegisterPendingActor(const TActorId& actorId) {
     const bool inserted = PendingMessageQ.emplace(actorId, std::deque<std::unique_ptr<IEventHandle>>()).second;
@@ -40,21 +62,44 @@ void TNodeWarden::IssuePendingMessages(const TActorId& actorId) {
     PendingMessageQ.erase(it);
 }
 
-void TNodeWarden::ApplyServiceSet(const NKikimrBlobStorage::TNodeWardenServiceSet &serviceSet, bool isStatic,
-        bool comprehensive, bool updateCache, const char *origin) {
-    if (Cfg->IsCacheEnabled() && updateCache) {
-        Y_ABORT_UNLESS(!isStatic);
-        return EnqueueSyncOp(WrapCacheOp(UpdateServiceSet(serviceSet, comprehensive, [=, this] {
-            ApplyServiceSet(serviceSet, false, comprehensive, false, origin);
-        })));
+void TNodeWarden::ApplyControllerServiceSet(const NKikimrBlobStorage::TNodeWardenServiceSet &serviceSet, bool comprehensive) {
+    const ui64 generation = ControllerServiceSetGeneration;
+    auto apply = [=, this] {
+        if (generation == ControllerServiceSetGeneration && CanConnectToController()) {
+            ApplyServiceSet(serviceSet, false, comprehensive, "controller");
+            if (comprehensive) {
+                LastConfirmedControllerServiceSetGeneration = generation;
+            }
+        } else if (comprehensive && generation >= LastConfirmedControllerServiceSetGeneration) {
+            // Keep recovery possible if the first response's cache write outlives its pipe, but filter
+            // identities superseded by static configuration, like a replay of the cache itself.
+            // An incremental update may omit the PDisk needed to validate its VDisks.
+            ApplyCachedServiceSet(serviceSet);
+        } else if (generation == ControllerServiceSetGeneration) {
+            // A disconnected pile can still receive updates over an existing BSC pipe.
+            // Keep its group generations current without recreating disk services:
+            // otherwise a local proxy can race with VDisks that already know the newer generation.
+            ApplyGroupInfoFromServiceSet(serviceSet, false, false);
+        }
+    };
+    if (Cfg->IsCacheEnabled()) {
+        return EnqueueSyncOp(WrapCacheOp(UpdateServiceSet(serviceSet, comprehensive, std::move(apply))));
     }
+    return apply();
+}
 
+void TNodeWarden::ApplyServiceSet(const NKikimrBlobStorage::TNodeWardenServiceSet &serviceSet, bool isStatic,
+        bool comprehensive, const char *origin) {
     YDB_LOG_DEBUG("ApplyServiceSet",
         {"marker", "NW18"},
         {"isStatic", isStatic},
         {"comprehensive", comprehensive},
         {"origin", origin},
         {"serviceSet", serviceSet});
+
+    if (comprehensive) {
+        PruneLocalVDisks(serviceSet, isStatic);
+    }
 
     for (const auto& incomingGroup : serviceSet.GetGroups()) {
         const ui32 groupId = incomingGroup.GetGroupID();
@@ -69,15 +114,16 @@ void TNodeWarden::ApplyServiceSet(const NKikimrBlobStorage::TNodeWardenServiceSe
             const bool firstInvalidEncryptionMode = !storedHasEncryptionMode && !incomingEncryptionModeIsKnown;
             const bool encryptionModeChanged = storedHasEncryptionMode && storedEncryptionMode != incomingEncryptionMode;
             if (firstInvalidEncryptionMode || encryptionModeChanged) {
-                STLOG(PRI_ERROR, BS_NODE, NW114, "ApplyServiceSet group EncryptionMode diagnostics",
-                    (Origin, origin),
-                    (GroupId, groupId),
-                    (IncomingGeneration, incomingGroup.GetGroupGeneration()),
-                    (StoredHasEncryptionMode, storedHasEncryptionMode),
-                    (StoredEncryptionModeRaw, storedEncryptionMode),
-                    (IncomingEncryptionModeRaw, incomingEncryptionMode),
-                    (StoredLifeCyclePhase, storedLifeCyclePhase),
-                    (IncomingLifeCyclePhase, incomingGroup.GetLifeCyclePhase()));
+                YDB_LOG_ERROR("ApplyServiceSet group EncryptionMode diagnostics",
+                    {"marker", "NW114"},
+                    {"origin", origin},
+                    {"groupId", groupId},
+                    {"incomingGeneration", incomingGroup.GetGroupGeneration()},
+                    {"storedHasEncryptionMode", storedHasEncryptionMode},
+                    {"storedEncryptionModeRaw", storedEncryptionMode},
+                    {"incomingEncryptionModeRaw", incomingEncryptionMode},
+                    {"storedLifeCyclePhase", storedLifeCyclePhase},
+                    {"incomingLifeCyclePhase", incomingGroup.GetLifeCyclePhase()});
                 break;
             }
         }
@@ -94,16 +140,25 @@ void TNodeWarden::ApplyServiceSet(const NKikimrBlobStorage::TNodeWardenServiceSe
         to->Clear();
     }
     MergeServiceSetPDisks(to, serviceSet.GetPDisks(), pdisksToRestart);
+    RetireConflictingDynamicPDisks(isStatic);
 
     UpdateBlobStorageExecutorPoolMapping();
     for (const TServiceSetPDisk& pdisk : pdisksToRestart) {
-        DoRestartLocalPDisk(pdisk);
+        // Reconciliation can reject a disk after the merge has already queued its restart.
+        // Check the surviving configuration, rather than the running actor: MovePDisk can change its GUID.
+        const bool configured = std::ranges::any_of(target->GetPDisks(), [&](const auto& current) {
+            return TPDiskKey(current) == TPDiskKey(pdisk)
+                && current.GetPDiskGuid() == pdisk.GetPDiskGuid() && current.GetPath() == pdisk.GetPath();
+        });
+        if (configured) {
+            DoRestartLocalPDisk(pdisk);
+        }
     }
 
     if (!EnableProxyMock) {
         // in mock mode we don't need PDisk/VDisk instances
         ApplyServiceSetPDisks();
-        ApplyServiceSetVDisks(serviceSet);
+        ApplyServiceSetVDisks(serviceSet, isStatic);
     }
 
     for (auto& [vslotId, vdisk] : LocalVDisks) {
@@ -117,6 +172,73 @@ void TNodeWarden::ApplyServiceSet(const NKikimrBlobStorage::TNodeWardenServiceSe
     }
 }
 
+void TNodeWarden::ApplyCachedServiceSet(NKikimrBlobStorage::TNodeWardenServiceSet serviceSet) {
+    // Cache recovery may run after distconf has already installed a replacement on the same path.
+    // Never let that delayed replay resurrect the superseded PDisk or its VDisks.
+    auto conflicts = FindPDiskConflicts(serviceSet, StaticServices);
+    conflicts.merge(FindPDiskConflicts(serviceSet, DynamicServices));
+    EraseIf(*serviceSet.MutablePDisks(), [&](const auto& pdisk) {
+        const bool conflicting = conflicts.contains(TPDiskKey(pdisk));
+        if (conflicting) {
+            YDB_LOG_NOTICE("Ignoring cached PDisk conflicting with current configuration",
+                {"marker", "NW123"}, {"pdisk", pdisk});
+        }
+        return conflicting;
+    });
+    EraseIf(*serviceSet.MutableVDisks(), [&](const auto& vdisk) {
+        const auto& loc = vdisk.GetVDiskLocation();
+        return conflicts.contains({loc.GetNodeID(), loc.GetPDiskID()});
+    });
+
+    ApplyServiceSet(serviceSet, false, false, "cache");
+}
+
+bool TNodeWarden::CanConnectToController() const {
+    return !BridgeInfo || !BridgeInfo->SelfNodePile
+        || NBridge::PileStateTraits(BridgeInfo->SelfNodePile->State).AllowsConnection;
+}
+
+template<typename TPredicate>
+void TNodeWarden::RetireLocalVDisksIf(TPredicate&& predicate) {
+    for (auto it = LocalVDisks.begin(); it != LocalVDisks.end(); ) {
+        TVDiskRecord& vdisk = it->second;
+        const bool staticVDisk = TGroupID(vdisk.GetGroupId()).ConfigurationType() == EGroupConfigurationType::Static;
+        if (predicate(it->first, vdisk, staticVDisk)) {
+            YDB_LOG_NOTICE("Retiring superseded local VDisk",
+                {"marker", "NW122"},
+                {"VSlotId", vdisk.GetVSlotId()},
+                {"VDiskId", vdisk.GetVDiskId()});
+            PoisonLocalVDisk(vdisk);
+            DestroyLocalVDisk(vdisk);
+            it = LocalVDisks.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void TNodeWarden::RetireConflictingDynamicPDisks(bool isStatic) {
+    const auto conflicts = FindPDiskConflicts(DynamicServices, StaticServices);
+    if (conflicts.empty()) {
+        return;
+    }
+    // Static identities are authoritative when the two configurations disagree. Retire conflicting
+    // dynamic actors without slaying or clearing media, including delayed updates on a live BSC pipe.
+    // A controller update losing to a static configuration may just be ahead of it: restore it after a catch-up.
+    ControllerServicesDropped |= !isStatic;
+    EraseIf(*DynamicServices.MutablePDisks(), [&](const auto& pdisk) {
+        const bool conflicting = conflicts.contains(TPDiskKey(pdisk));
+        if (conflicting) {
+            YDB_LOG_NOTICE("Retiring PDisk superseded by static configuration",
+                {"marker", "NW124"}, {"pdisk", pdisk});
+        }
+        return conflicting;
+    });
+    RetireLocalVDisksIf([&](const TVSlotId& slot, const TVDiskRecord&, bool staticVDisk) {
+        return conflicts.contains({slot.NodeId, slot.PDiskId}) && (isStatic || !staticVDisk);
+    });
+}
+
 void TNodeWarden::Handle(TEvNodeWardenQueryStorageConfig::TPtr ev) {
     if (AppData()->BridgeModeEnabled && !BridgeInfo) {
         // block until bridge information is filled in by distconf after bootstrapping
@@ -124,7 +246,7 @@ void TNodeWarden::Handle(TEvNodeWardenQueryStorageConfig::TPtr ev) {
         return;
     }
 
-    Send(ev->Sender, new TEvNodeWardenStorageConfig(StorageConfig, SelfManagementEnabled, BridgeInfo));
+    Send(ev->Sender, NActors::NewEvent<TEvNodeWardenStorageConfig>(StorageConfig, SelfManagementEnabled, BridgeInfo));
     if (ev->Get()->Subscribe) {
         StorageConfigSubscribers.insert(ev->Sender);
     }
@@ -135,14 +257,34 @@ void TNodeWarden::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
     StorageConfig = std::move(msg->Config);
     CommittedStorageConfig = std::move(msg->CommittedConfig);
     SelfManagementEnabled = msg->SelfManagementEnabled;
+    const bool couldConnect = CanConnectToController();
     BridgeInfo = std::move(msg->BridgeInfo);
+    const bool canConnect = CanConnectToController();
+    if (!canConnect || !couldConnect) {
+        // A rejected handshake can deliver this config before the old BSC pipe reports failure.
+        // Fence controller updates still waiting for their cache writes before applying replacements.
+        ++ControllerServiceSetGeneration;
+    }
+    // Disk services received while the pile was disallowed to connect were ignored.
+    ControllerServicesDropped |= !couldConnect && canConnect;
 
     if (StorageConfig->HasBlobStorageConfig()) {
         const auto& bsConfig = StorageConfig->GetBlobStorageConfig();
         if (bsConfig.HasServiceSet()) {
-            ApplyStorageConfig(bsConfig.GetServiceSet());
+            // Without self-management distconf reports the startup config, which was applied during bootstrap.
+            // It says nothing about the running services: after self-management has been turned off it is stale,
+            // and in a v2 cluster it has no static groups at all. They keep running until the node restarts.
+            if (SelfManagementEnabled) {
+                ApplyStorageConfig(bsConfig.GetServiceSet());
+            }
+            if (ControllerServicesDropped && PipeClientId && canConnect) {
+                // BSC sends full state only in reply to registration; the destroyed pipe gets reestablished.
+                ControllerServicesDropped = false;
+                NTabletPipe::CloseClient(SelfId(), PipeClientId);
+            }
         }
-        SyncRateQuoter->UpdateBytesPerSecond(bsConfig.GetBridgeSyncRateBytesPerSecond());
+        SyncRateConfigLimit = bsConfig.GetBridgeSyncRateBytesPerSecond();
+        UpdateSyncRateQuoter();
     }
 
     if (StorageConfig->HasStateStorageConfig() && StorageConfig->HasStateStorageBoardConfig() && StorageConfig->HasSchemeBoardConfig()) {
@@ -153,7 +295,7 @@ void TNodeWarden::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
     }
 
     for (const TActorId& subscriber : StorageConfigSubscribers) {
-        Send(subscriber, new TEvNodeWardenStorageConfig(StorageConfig, SelfManagementEnabled, BridgeInfo, CommittedStorageConfig));
+        Send(subscriber, NActors::NewEvent<TEvNodeWardenStorageConfig>(StorageConfig, SelfManagementEnabled, BridgeInfo, CommittedStorageConfig));
     }
 
     if (StorageConfig->HasConfigComposite()) {
@@ -165,20 +307,12 @@ void TNodeWarden::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
                 {"marker", "NW49"},
                 {"Error", error});
         } else if (mainConfigYaml) {
-            std::optional<TString> storageConfigYaml = GetStorageYaml(*StorageConfig);
-            std::optional<ui64> storageConfigYamlVersion = storageConfigYaml
-                ? std::make_optional(NYamlConfig::GetStorageMetadata(*storageConfigYaml).Version.value_or(0))
-                : std::nullopt;
-
             // TODO(alexvru): make this blocker for confirmation?
-            PersistConfig(std::move(mainConfigYaml), mainConfigYamlVersion, std::move(storageConfigYaml),
-                storageConfigYamlVersion);
+            PersistConfig(std::move(mainConfigYaml), mainConfigYamlVersion);
         }
-    } else {
-        Y_DEBUG_ABORT_UNLESS(!StorageConfig->HasCompressedStorageYaml());
     }
 
-    TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvNodeWardenStorageConfigConfirm, 0, ev->Sender, SelfId(),
+    TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvNodeWardenStorageConfigConfirm, 0, ev->Sender, SelfId(),
         nullptr, ev->Cookie));
 
     if (BridgeInfo) {
@@ -211,6 +345,22 @@ void TNodeWarden::ApplyStateStorageConfig() {
     FETCH_CONFIG(board, StateStorageBoard)
     FETCH_CONFIG(schemeBoard, SchemeBoard)
 
+    // Previously committed SUSPENDED configurations can still describe these rings as SYNCHRONIZED.
+    // Apply the current pile state to the runtime infos without changing the persisted config or its fingerprint.
+    const auto excludeSuspendedPiles = [this](TStateStorageInfo& info) {
+        if (BridgeInfo) {
+            for (auto& group : info.RingGroups) {
+                const auto* pile = BridgeInfo->FindPile(group.BridgePileId);
+                if (pile && pile->State == NKikimrBridge::TClusterState::SUSPENDED) {
+                    group.State = ERingGroupState::DISCONNECTED;
+                }
+            }
+        }
+    };
+    excludeSuspendedPiles(*stateStorageInfo);
+    excludeSuspendedPiles(*boardInfo);
+    excludeSuspendedPiles(*schemeBoardInfo);
+
     YDB_LOG_DEBUG("ApplyStateStorageConfig",
         {"marker", "NW55"},
         {"stateStorageConfig", StorageConfig->GetStateStorageConfig()},
@@ -225,20 +375,7 @@ void TNodeWarden::ApplyStateStorageConfig() {
 
     auto changed = [](const TStateStorageInfo& prev, const TStateStorageInfo& cur) {
 
-        auto equalGroup = [](const auto& g1, const auto& g2) {
-            auto equalRing = [](const auto& r1, const auto& r2) {
-                return r1.IsDisabled == r2.IsDisabled
-                    && r1.UseRingSpecificNodeSelection == r2.UseRingSpecificNodeSelection
-                    && r1.Replicas == r2.Replicas;
-            };
-            return g1.Rings.size() == g2.Rings.size()
-                && g1.NToSelect == g2.NToSelect
-                && g1.WriteOnly == g2.WriteOnly
-                && g1.State == g2.State
-                && std::equal(g1.Rings.begin(), g1.Rings.end(), g2.Rings.begin(), equalRing);
-        };
-        return prev.RingGroups.size() != cur.RingGroups.size()
-            || !std::equal(prev.RingGroups.begin(), prev.RingGroups.end(), cur.RingGroups.begin(), equalGroup)
+        return prev.RingGroups != cur.RingGroups
             || prev.StateStorageVersion != cur.StateStorageVersion
             || prev.ClusterStateGeneration != cur.ClusterStateGeneration
             || prev.ClusterStateGuid != cur.ClusterStateGuid
@@ -296,11 +433,11 @@ void TNodeWarden::ApplyStateStorageConfig() {
                             as->RegisterLocalService(replicaId, as->Register(factory(info, index), TMailboxType::ReadAsFilled,
                                 AppData()->SystemPoolId));
                         } else if (which == &StateStorageInfo && !newActorIds.contains(replicaId)) {
-                            Send(replicaId, new TEvStateStorage::TEvUpdateGroupConfig(info, nullptr, nullptr));
+                            Send(replicaId, NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(info, nullptr, nullptr));
                         } else if (which == &BoardInfo && !newActorIds.contains(replicaId)) {
-                            Send(replicaId, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, info, nullptr));
+                            Send(replicaId, NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(nullptr, info, nullptr));
                         } else if (which == &SchemeBoardInfo && !newActorIds.contains(replicaId)) {
-                            Send(replicaId, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info));
+                            Send(replicaId, NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(nullptr, nullptr, info));
                         }
                         newActorIds.insert(replicaId);
                     }
@@ -324,13 +461,13 @@ void TNodeWarden::ApplyStateStorageConfig() {
     YDB_LOG_INFO("Updating state storage proxy configuration",
         {"marker", "NW50"});
     if (StateStorageProxyConfigured) {
-        Send(MakeStateStorageProxyID(), new TEvStateStorage::TEvUpdateGroupConfig(StateStorageInfo, BoardInfo,
+        Send(MakeStateStorageProxyID(), NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(StateStorageInfo, BoardInfo,
             SchemeBoardInfo));
     } else {
         const TActorId newInstance = as->Register(CreateStateStorageProxy(StateStorageInfo, BoardInfo, SchemeBoardInfo),
             TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
         const TActorId stubInstance = as->RegisterLocalService(MakeStateStorageProxyID(), newInstance);
-        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, stubInstance, newInstance, nullptr, 0));
+        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, stubInstance, newInstance, nullptr, 0));
         StateStorageProxyConfigured = true;
     }
 
@@ -341,13 +478,29 @@ void TNodeWarden::ApplyStateStorageConfig() {
                 {"marker", "NW43"},
                 {"replicaId", replicaId});
             const TActorId actorId = as->RegisterLocalService(replicaId, TActorId());
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
         }
     }
 }
 
+void TNodeWarden::PruneLocalVDisks(const NKikimrBlobStorage::TNodeWardenServiceSet& ss, bool isStatic) {
+    // A node recovering from old disk metadata or BSC cache may have missed the DESTROY records.
+    // Omitted slots must not keep obsolete PDisks occupying device paths after a comprehensive update.
+    std::map<TVSlotId, ui64> slots;
+    for (const auto& vdisk : ss.GetVDisks()) {
+        if (vdisk.GetVDiskLocation().GetNodeID() == LocalNodeId) {
+            slots.emplace(TVSlotId(vdisk.GetVDiskLocation()), vdisk.GetVDiskLocation().GetPDiskGuid());
+        }
+    }
+    RetireLocalVDisksIf([&](const TVSlotId& slot, const TVDiskRecord& vdisk, bool staticVDisk) {
+        const auto expected = slots.find(slot);
+        return staticVDisk == isStatic && (expected == slots.end()
+            || expected->second != vdisk.Config.GetVDiskLocation().GetPDiskGuid());
+    });
+}
+
 void TNodeWarden::ApplyStaticServiceSet(const NKikimrBlobStorage::TNodeWardenServiceSet& ss) {
-    ApplyServiceSet(ss, true /*isStatic*/, true /*comprehensive*/, false /*updateCache*/, "distconf");
+    ApplyServiceSet(ss, true /*isStatic*/, true /*comprehensive*/, "distconf");
 }
 
 void TNodeWarden::HandleIncrHugeInit(NIncrHuge::TEvIncrHugeInit::TPtr ev) {
@@ -402,7 +555,7 @@ void TNodeWarden::Handle(TEvNodeWardenQueryBaseConfig::TPtr ev) {
     SendToController(std::move(request), cookie);
 
     ConfigInFlight.emplace(cookie, [this, sender = ev->Sender, cookie = ev->Cookie](TEvBlobStorage::TEvControllerConfigResponse *ev) {
-        auto response = std::make_unique<TEvNodeWardenBaseConfig>();
+        auto response = NActors::MakeEventUnique<TEvNodeWardenBaseConfig>();
         if (!ev) {
             response->ErrorReason = "pipe to BSC disconnected";
         } else if (auto *record = ev->Record.MutableResponse(); record->GetSuccess() && record->StatusSize() == 1) {
@@ -415,7 +568,7 @@ void TNodeWarden::Handle(TEvNodeWardenQueryBaseConfig::TPtr ev) {
 }
 
 void TNodeWarden::Handle(TEvNodeWardenListLocalDDisks::TPtr ev) {
-    auto res = std::make_unique<TEvNodeWardenListLocalDDisksResult>();
+    auto res = NActors::MakeEventUnique<TEvNodeWardenListLocalDDisksResult>();
     for (auto& [k, v] : LocalVDisks) {
         if (v.RuntimeData && v.RuntimeData->DDisk) {
             auto vdId = v.GetVSlotId().GetVDiskServiceId();

@@ -119,7 +119,8 @@ TMaybe<TColumnOrder> InferOrderForUnionAll(
 
 IGraphTransformer::TStatus OrderForSqlSetItem(const TExprNode::TPtr& node, TExprNode::TPtr& output, TExtContext& ctx) {
     Y_UNUSED(output);
-    if (node->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Unit) {
+    if (node->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Unit ||
+        node->GetTypeAnn()->GetKind() == ETypeAnnotationKind::EmptyList) {
         return IGraphTransformer::TStatus::Ok;
     }
 
@@ -127,11 +128,12 @@ IGraphTransformer::TStatus OrderForSqlSetItem(const TExprNode::TPtr& node, TExpr
     auto result = GetSetting(node->Tail(), "result");
     auto emitPgStar = GetSetting(node->Tail(), "emit_pg_star");
     if (result) {
+        const bool allowEmptyNames = HasSetting(node->Tail(), "allow_empty_column_names");
         for (size_t i = 0; i < result->Tail().ChildrenSize(); i++) {
             auto col = result->Tail().Child(i);
             if (col->Head().IsAtom()) {
                 auto alias = TString(col->Head().Content());
-                YQL_ENSURE(!alias.empty());
+                YQL_ENSURE(allowEmptyNames || !alias.empty());
                 if (!emitPgStar) {
                     columnOrder.AddColumn(alias);
                 }
@@ -139,11 +141,11 @@ IGraphTransformer::TStatus OrderForSqlSetItem(const TExprNode::TPtr& node, TExpr
                 YQL_ENSURE(col->Head().IsList());
                 for (const auto& x : col->Head().Children()) {
                     if (x->IsList()) {
-                        YQL_ENSURE(!x->Head().Content().empty());
+                        YQL_ENSURE(allowEmptyNames || !x->Head().Content().empty());
                         columnOrder.AddColumn(TString(x->Head().Content()));
                     } else {
                         auto alias = TString(x->Content());
-                        YQL_ENSURE(!alias.empty());
+                        YQL_ENSURE(allowEmptyNames || !alias.empty());
                         columnOrder.AddColumn(alias);
                     }
                 }

@@ -106,6 +106,40 @@ Y_UNIT_TEST_SUITE(TestRuntimeFastTime) {
         }
     }
 
+    Y_UNIT_TEST(WallClockStepsPreserveTimerDelays) {
+        for (const auto wall : {TInstant::Hours(1), TInstant::Hours(3)}) {
+            TTestActorRuntimeBase runtime;
+            EnableTimers(runtime);
+            runtime.Initialize();
+            runtime.UpdateCurrentTime(TInstant::Hours(2));
+            const auto start = runtime.GetCurrentMonotonicTime();
+            const auto edge = runtime.AllocateEdgeActor();
+            const auto actor = runtime.Register(new TReceiver([&](ui64) {
+                UNIT_ASSERT_VALUES_EQUAL(TActivationContext::Monotonic(), start + TDuration::Seconds(3));
+                TActivationContext::Schedule(TActivationContext::Monotonic() + TDuration::Seconds(2),
+                    new IEventHandle(edge, {}, new TEvValue(2)));
+            }));
+            runtime.Schedule(new IEventHandle(actor, {}, new TEvValue(1)), TDuration::Seconds(3));
+            runtime.UpdateCurrentWallTime(wall);
+            runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+            UNIT_ASSERT_VALUES_EQUAL(runtime.GetCurrentMonotonicTime(), start + TDuration::Seconds(1));
+            runtime.GrabEdgeEventRethrow<TEvValue>(edge);
+            UNIT_ASSERT_VALUES_EQUAL(runtime.GetCurrentMonotonicTime(), start + TDuration::Seconds(5));
+            UNIT_ASSERT_VALUES_EQUAL(runtime.GetCurrentTime(), wall + TDuration::Seconds(5));
+        }
+    }
+
+    Y_UNIT_TEST(MonotonicStepShortensPendingDelay) {
+        TTestActorRuntimeBase runtime;
+        runtime.Initialize();
+        const auto edge = runtime.AllocateEdgeActor();
+        runtime.Schedule(new IEventHandle(edge, {}, new TEvValue(1)), TDuration::Seconds(3));
+        runtime.UpdateCurrentMonotonicTime(TMonotonic::Seconds(2));
+        runtime.GrabEdgeEventRethrow<TEvValue>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(runtime.GetCurrentMonotonicTime(), TMonotonic::Seconds(3));
+        UNIT_ASSERT_VALUES_EQUAL(runtime.GetCurrentTime(), TInstant::Seconds(1));
+    }
+
     Y_UNIT_TEST(QuietDoesNotConsumeTimers) {
         TTestActorRuntimeBase runtime;
         EnableTimers(runtime);

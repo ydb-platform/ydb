@@ -17,6 +17,7 @@ class TUserToken;
 namespace NKikimr::NSchemeShard {
 
 class TSchemeShard;
+struct TCdcStreamAccess;
 
 class TPath {
     TSchemeShard* SS;
@@ -73,6 +74,7 @@ public:
         const TChecker& IsTable(EStatus status = EStatus::StatusNameConflict) const;
         const TChecker& NotBackupTable(EStatus status = EStatus::StatusSchemeError) const;
         const TChecker& NotReadOnlyColumnTable(EStatus status = EStatus::StatusSchemeError) const;
+        const TChecker& CanCreateCdcStream(const TCdcStreamAccess& access) const;
         const TChecker& NotAsyncReplicaTable(EStatus status = EStatus::StatusSchemeError) const;
         const TChecker& IsBlockStoreVolume(EStatus status = EStatus::StatusNameConflict) const;
         const TChecker& IsFileStore(EStatus status = EStatus::StatusNameConflict) const;
@@ -190,6 +192,8 @@ public:
     bool IsBackupTable() const;
     bool IsReadOnlyColumnTable() const;
     bool IsAsyncReplicaTable() const;
+    bool IsWaitingImportReplica() const;
+    bool IsImportingReplica() const;
     bool IsCdcStream() const;
     bool IsSequence() const;
     bool IsReplication() const;

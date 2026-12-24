@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dq_block_hash_join_settings.h"
+#include "dq_native_aggregation.h"
 
 #include <yql/essentials/minikql/mkql_program_builder.h>
 
@@ -18,10 +19,10 @@ class TDqProgramBuilder : public TProgramBuilder {
 
     TRuntimeNode DqHashCombine(TRuntimeNode flow, ui64 memLimit, const TWideLambda& keyExtractor,
                                const TBinaryWideLambda& init, const TTernaryWideLambda& update,
-                               const TBinaryWideLambda& finish);
+                               const TBinaryWideLambda& finish, const TDqNativeAggregationParams& native = {});
     TRuntimeNode DqHashAggregate(TRuntimeNode flow, const bool spilling, const TWideLambda& keyExtractor,
                                  const TBinaryWideLambda& init, const TTernaryWideLambda& update,
-                                 const TBinaryWideLambda& finish);
+                                 const TBinaryWideLambda& finish, const TDqNativeAggregationParams& native = {});
 
     TRuntimeNode DqBlockHashJoin(TRuntimeNode leftStream, TRuntimeNode rightStream, EJoinKind joinKind,
                                  const TArrayRef<const ui32>& leftKeyColumns,
@@ -55,6 +56,8 @@ class TDqProgramBuilder : public TProgramBuilder {
 
   protected:
     TRuntimeNode::TList MakeRowArgs(TRuntimeNode input, bool forceOptional);
+
+    TRuntimeNode MakeHashJoinSettings(const TBlockHashJoinSettings& settings);
 
     void AddJoinFilters(TCallableBuilder& callableBuilder, TRuntimeNode leftInput, TRuntimeNode rightInput,
                         EJoinKind joinKind, const TJoinFilterLambda& leftFilter,

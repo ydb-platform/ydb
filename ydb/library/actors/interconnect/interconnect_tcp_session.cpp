@@ -8,6 +8,7 @@
 #include <ydb/library/actors/core/probes.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/actors/core/interconnect.h>
+#include <ydb/library/actors/struct_log/text_writer.h>
 #include <ydb/library/actors/util/datetime.h>
 #include <ydb/library/actors/protos/services_common.pb.h>
 #include <library/cpp/html/pcdata/pcdata.h>
@@ -210,7 +211,7 @@ namespace NActors {
             OutOfBandStream = NInterconnect::TOutgoingStream(Proxy->Common->RdmaMemPool);
         }
         Proxy->Metrics->SetPeerScopeId(Params.PeerScopeId);
-        Proxy->Metrics->SetConnected(0);
+        Proxy->Metrics->SetConnected(0, EInterconnectSessionVersion::V1);
         DirectSession = std::make_shared<TDirectSessionV1>(TActivationContext::ActorSystem(), SelfId(), Proxy->PeerNodeId);
         ReceiveContext->DirectSession = DirectSession;
         auto destroyCallback = [as = TActivationContext::ActorSystem(), id = Proxy->Common->DestructorId](THolder<IEventBase> event) {
@@ -221,12 +222,16 @@ namespace NActors {
             Proxy->Common->Settings.MaxSerializedEventSize, Params, Proxy->Common->RdmaMemPool);
         if (const TDuration interval = Proxy->Common->Settings.SubscriberLivenessCheckInterval;
                 interval != TDuration::Zero()) {
-            Schedule(interval, new TEvCheckSubscriberLiveness);
+            Schedule(interval, NActors::NewEvent<TEvCheckSubscriberLiveness>());
         }
 
+        SetPrefix(YDB_LOG_CREATE_MESSAGE(
+            {"selfActorKind", "Session"},
+            {"selfActorId", SelfId()},
+            {"nodeId", Proxy->PeerNodeId}));
         YDB_LOG_INFO_CTX_COMP(*TlsActivationContext, NActorsServices::INTERCONNECT_STATUS, "Session created",
+            {"logPrefix", LogPrefix},
             {"peerNodeId", Proxy->PeerNodeId});
-        SetPrefix(Sprintf("Session %s [node %" PRIu32 "]", SelfId().ToString().data(), Proxy->PeerNodeId));
         SendUpdateToWhiteboard();
     }
 
@@ -258,7 +263,7 @@ namespace NActors {
     }
 
     void TInterconnectSessionTCP::CloseInputSession() {
-        Send(ReceiverId, new TEvInterconnect::TEvCloseInputSession);
+        Send(ReceiverId, NActors::NewEvent<TEvInterconnect::TEvCloseInputSession>());
     }
 
     IInterconnectSession::ERdmaState TInterconnectSessionTCP::GetRdmaState() const {
@@ -285,6 +290,7 @@ namespace NActors {
 
     void TInterconnectSessionTCP::Terminate(TDisconnectReason reason) {
         YDB_LOG_INFO_COMP(::NActorsServices::INTERCONNECT_SESSION, "Terminate socket",
+            {"logPrefix", LogPrefix},
             {"marker", "ICS01"},
             {"socket", (Socket ? i64(*Socket) : -1)},
             {"reason", reason});
@@ -303,7 +309,7 @@ namespace NActors {
 
         ReceiveContext->Terminated = true; // prevent further message generation by receiving actor
         for (const auto& kv : Subscribers) {
-            Send(kv.first, new TEvInterconnect::TEvNodeDisconnected(Proxy->PeerNodeId), 0, kv.second.Cookie);
+            Send(kv.first, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Proxy->PeerNodeId), 0, kv.second.Cookie);
             Proxy->Metrics->AddSubscribersByActivity(kv.second.ActivityIndex, -1);
         }
         Proxy->Metrics->SubSubscribersCount(Subscribers.size());
@@ -336,6 +342,7 @@ namespace NActors {
         Proxy->Metrics->SubInflightRdmaDataAmount(RdmaInflightDataAmount);
 
         YDB_LOG_INFO_CTX_COMP(*TlsActivationContext, NActorsServices::INTERCONNECT_STATUS, "Session destroyed",
+            {"logPrefix", LogPrefix},
             {"peerNodeId", Proxy->PeerNodeId});
 
         guard->Terminate(std::move(Pool), XdcSocket, TlsActivationContext->AsActorContext());
@@ -353,6 +360,7 @@ namespace NActors {
         Proxy->ValidateEvent(ev, "Enqueue");
 
         YDB_LOG_DEBUG_COMP(::NActorsServices::INTERCONNECT_SESSION, "Send event",
+            {"logPrefix", LogPrefix},
             {"marker", "ICS02"},
             {"from", ev->Sender},
             {"to", ev->Recipient});
@@ -388,6 +396,7 @@ namespace NActors {
         ui64 sendBufferDieLimit = Proxy->Common->Settings.SendBufferDieLimitInMB * ui64(1 << 20);
         if (sendBufferDieLimit != 0 && TotalOutputQueueSize > sendBufferDieLimit) {
             YDB_LOG_ERROR_COMP(::NActorsServices::INTERCONNECT_SESSION, "Output queue is overloaded, actual bytes, limit is",
+                {"logPrefix", LogPrefix},
                 {"marker", "ICS03"},
                 {"socket", Socket ? i64(*Socket) : -1},
                 {"totalOutputQueueSize", TotalOutputQueueSize},
@@ -398,6 +407,7 @@ namespace NActors {
         ui64 outputBuffersTotalSizeLimit = Proxy->Common->Settings.OutputBuffersTotalSizeLimitInMB * ui64(1 << 20);
         if (outputBuffersTotalSizeLimit != 0 && static_cast<ui64>(Proxy->Metrics->GetOutputBuffersTotalSize()) > outputBuffersTotalSizeLimit) {
             YDB_LOG_ERROR_COMP(::NActorsServices::INTERCONNECT_SESSION, "Exceeded total limit on output buffers size",
+                {"logPrefix", LogPrefix},
                 {"marker", "ICS77"});
             if (AtomicTryLock(&Proxy->Common->StartedSessionKiller)) {
                 CreateSessionKillingActor(Proxy->Common);
@@ -424,11 +434,12 @@ namespace NActors {
         Y_ABORT_UNLESS(msg->Event);
 
         YDB_LOG_DEBUG_COMP(::NActorsServices::INTERCONNECT_SESSION, "Subscribe for session state",
+            {"logPrefix", LogPrefix},
             {"marker", "ICS12"},
             {"sender", msg->Event->Sender});
         UpdateSubscriber(msg->Event->Sender, msg->Event->Cookie, msg->ActivityIndex, std::move(msg->EventTypeName),
             std::move(msg->StackTrace));
-        Send(msg->Event->Sender, new TEvInterconnect::TEvNodeConnected(Proxy->PeerNodeId, DirectSession), 0, msg->Event->Cookie);
+        Send(msg->Event->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeConnected>(Proxy->PeerNodeId, DirectSession), 0, msg->Event->Cookie);
 
         EnqueueForward(TAutoPtr<IEventHandle>(msg->Event.Release()));
     }
@@ -444,7 +455,7 @@ namespace NActors {
                 // Reparent event to the delay span
                 d.Event->TraceId = d.Span.GetTraceId();
             }
-            Schedule(Proxy->Common->Settings.EventDelay, new TEvInterconnect::TEvForwardDelayed);
+            Schedule(Proxy->Common->Settings.EventDelay, NActors::NewEvent<TEvInterconnect::TEvForwardDelayed>());
         } else {
             Enqueue(ev);
         }
@@ -460,14 +471,16 @@ namespace NActors {
 
     void TInterconnectSessionTCP::Subscribe(STATEFN_SIG) {
         YDB_LOG_DEBUG_COMP(::NActorsServices::INTERCONNECT_SESSION, "Subscribe for session state",
+            {"logPrefix", LogPrefix},
             {"marker", "ICS04"},
             {"sender", ev->Sender});
         UpdateSubscriber(ev->Sender, ev->Cookie);
-        Send(ev->Sender, new TEvInterconnect::TEvNodeConnected(Proxy->PeerNodeId, DirectSession), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeConnected>(Proxy->PeerNodeId, DirectSession), 0, ev->Cookie);
     }
 
     void TInterconnectSessionTCP::Unsubscribe(STATEFN_SIG) {
         YDB_LOG_DEBUG_COMP(::NActorsServices::INTERCONNECT_SESSION, "Unsubscribe for session state",
+            {"logPrefix", LogPrefix},
             {"marker", "ICS05"},
             {"sender", ev->Sender});
         if (const auto it = Subscribers.find(ev->Sender); it != Subscribers.end()) {
@@ -484,7 +497,7 @@ namespace NActors {
         }
 
         RegisterSubscriberLivenessChecker(SelfId(), Subscribers);
-        Schedule(interval, new TEvCheckSubscriberLiveness);
+        Schedule(interval, NActors::NewEvent<TEvCheckSubscriberLiveness>());
     }
 
     void TInterconnectSessionTCP::UpdateSubscriber(const TActorId& actorId, ui64 cookie, ui32 activityIndex, TString eventTypeName,
@@ -524,13 +537,14 @@ namespace NActors {
         const ui64 lastInputSerial = ReceiveContext->LockLastPacketSerialToConfirm();
 
         YDB_LOG_INFO_COMP(::NActorsServices::INTERCONNECT_SESSION, "Incoming handshake",
+            {"logPrefix", LogPrefix},
             {"marker", "ICS08"},
             {"self", msg->Self},
             {"peer", msg->Peer},
             {"counter", msg->Counter},
             {"lastInputSerial", lastInputSerial});
 
-        return MakeHolder<TEvHandshakeAck>(msg->Peer, lastInputSerial, Params);
+        return THolder<TEvHandshakeAck>(NActors::NewEvent<TEvHandshakeAck>(msg->Peer, lastInputSerial, Params));
     }
 
     void TInterconnectSessionTCP::SetNewConnection(TEvHandshakeDone::TPtr& ev) {
@@ -541,6 +555,7 @@ namespace NActors {
         }
 
         YDB_LOG_INFO_COMP(::NActorsServices::INTERCONNECT_SESSION, "Handshake done socket",
+            {"logPrefix", LogPrefix},
             {"marker", "ICS09"},
             {"sender", ev->Sender},
             {"self", ev->Get()->Self},
@@ -580,6 +595,7 @@ namespace NActors {
         ClockSkewPingTimestamp = TMonotonic::Max();
 
         YDB_LOG_INFO_COMP(::NActorsServices::INTERCONNECT_SESSION, "Traffic start",
+            {"logPrefix", LogPrefix},
             {"marker", "ICS10"});
 
         // reset parameters to initial values
@@ -609,21 +625,24 @@ namespace NActors {
 
         // register our socket in poller actor
         YDB_LOG_DEBUG_COMP(::NActorsServices::INTERCONNECT_SESSION, "Registering socket in PollerActor",
+            {"logPrefix", LogPrefix},
             {"marker", "ICS11"});
-        const bool success = Send(MakePollerActorId(), new TEvPollerRegister(Socket, ReceiverId, SelfId()));
+        const bool success = Send(MakePollerActorId(), NActors::NewEvent<TEvPollerRegister>(Socket, ReceiverId, SelfId()));
         Y_ABORT_UNLESS(success);
         if (XdcSocket) {
-            const bool success = Send(MakePollerActorId(), new TEvPollerRegister(XdcSocket, ReceiverId, SelfId()));
+            const bool success = Send(MakePollerActorId(), NActors::NewEvent<TEvPollerRegister>(XdcSocket, ReceiverId, SelfId()));
             Y_ABORT_UNLESS(success);
         }
 
         LostConnectionWatchdog.Disarm();
         Proxy->Metrics->SetPeerScopeId(Params.PeerScopeId);
-        Proxy->Metrics->SetConnected(1);
+        Proxy->Metrics->SetConnected(1, EInterconnectSessionVersion::V1);
         YDB_LOG_INFO_CTX_COMP(*TlsActivationContext, NActorsServices::INTERCONNECT_STATUS, "Connected",
+            {"logPrefix", LogPrefix},
             {"peerNodeId", Proxy->PeerNodeId});
         if (Proxy->Common->Settings.MergePerHostCounters) {
             YDB_LOG_INFO_COMP(::NActorsServices::INTERCONNECT_SESSION, "Peer-level connect",
+                {"logPrefix", LogPrefix},
                 {"marker", "ICS80"},
                 {"peerNodeId", Proxy->PeerNodeId},
                 {"peer", Proxy->Metrics->GetHumanFriendlyPeerHostName().data()},
@@ -656,9 +675,14 @@ namespace NActors {
         OutgoingIndex = 0;
         ForcedWriteLength = 0;
 
+        TStringBuilder stringPrefix;
+        NActors::NStructuredLog::TTextWriter TextWriter;
+        TextWriter.Write(stringPrefix, LogPrefix);
+
         const ui64 serial = OutputCounter - SendQueue.size() + 1;
-        Y_ABORT_UNLESS(serial > LastConfirmed, "%s serial# %" PRIu64 " LastConfirmed# %" PRIu64, LogPrefix.data(), serial, LastConfirmed);
+        Y_ABORT_UNLESS(serial > LastConfirmed, "%s serial# %" PRIu64 " LastConfirmed# %" PRIu64, stringPrefix.data(), serial, LastConfirmed);
         YDB_LOG_DEBUG_COMP(::NActorsServices::INTERCONNECT_SESSION, "Rewind SendQueue",
+            {"logPrefix", LogPrefix},
             {"marker", "ICS06"},
             {"size", SendQueue.size()},
             {"lastConfirmed", LastConfirmed},
@@ -715,7 +739,7 @@ namespace NActors {
             Y_ABORT_UNLESS(ReceiveContext->UpdateInFlight);
             ReceiveContext->UpdateInFlight = false;
             if (ReceiveContext->NextUpdatePending) {
-                Send(ev->Sender, new TEvConfirmUpdate);
+                Send(ev->Sender, NActors::NewEvent<TEvConfirmUpdate>());
             }
         }
     }
@@ -723,9 +747,9 @@ namespace NActors {
     void TInterconnectSessionTCP::IssueRam(bool batching) {
         const auto& batchPeriod = Proxy->Common->Settings.BatchPeriod;
         if (!RamInQueue || (!batching && RamInQueue->Batching && batchPeriod != TDuration())) {
-            auto ev = std::make_unique<TEvRam>(batching);
+            auto ev = NActors::MakeEventUnique<TEvRam>(batching);
             RamInQueue = ev.get();
-            auto handle = std::make_unique<IEventHandle>(SelfId(), SelfId(), ev.release());
+            auto handle = IEventHandle::CreateUnique(SelfId(), SelfId(), ev.release());
             if (batching && batchPeriod != TDuration()) {
                 TActivationContext::Schedule(batchPeriod, handle.release());
             } else {
@@ -840,6 +864,7 @@ namespace NActors {
             } catch (const TExSerializedEventTooLarge& ex) {
                 // terminate session if the event can't be serialized properly
                 YDB_LOG_CRIT_COMP(::NActorsServices::INTERCONNECT, "Serialized event is too large",
+                    {"logPrefix", LogPrefix},
                     {"marker", "ICS31"},
                     {"exType", ex.Type});
                 return Terminate(TDisconnectReason::EventTooLarge());
@@ -849,9 +874,11 @@ namespace NActors {
 
     void TInterconnectSessionTCP::StartHandshake() {
         YDB_LOG_INFO("Start handshake",
+            {"logPrefix", LogPrefix},
             {"marker", "ICS15"});
         if (GetRdmaState() != ERdmaState::None) {
             YDB_LOG_NOTICE("Start initial handshake instead of graceful reconnect for RDMA session",
+                {"logPrefix", LogPrefix},
                 {"marker", "ICRDMA"});
             IActor::InvokeOtherActor(*Proxy, &TInterconnectProxyTCP::StartInitialHandshake);
             return;
@@ -867,6 +894,7 @@ namespace NActors {
             TDisconnectReason reason) {
         if (Socket) {
             YDB_LOG_INFO_COMP(::NActorsServices::INTERCONNECT_SESSION, "Reestablish connection",
+                {"logPrefix", LogPrefix},
                 {"marker", "ICS13"});
             ShutdownSocket(std::move(reason)); // stop sending/receiving on socket
             PendingHandshakeDoneEvent = std::move(ev);
@@ -885,6 +913,7 @@ namespace NActors {
 
             const bool wasConnected(Socket);
             YDB_LOG_INFO_COMP(::NActorsServices::INTERCONNECT_SESSION, "Socket disconnect",
+                {"logPrefix", LogPrefix},
                 {"marker", "ICS07"},
                 {"socket", Socket ? i64(*Socket) : -1},
                 {"reason", ev->Get()->Reason});
@@ -907,6 +936,7 @@ namespace NActors {
             }
 
             YDB_LOG_INFO_COMP(::NActorsServices::INTERCONNECT_SESSION, "Shutdown socket",
+                {"logPrefix", LogPrefix},
                 {"marker", "ICS25"},
                 {"reason", reason});
             Proxy->UpdateErrorStateLog(TActivationContext::Now(), "close_socket", reason.ToString().data());
@@ -915,13 +945,15 @@ namespace NActors {
             Proxy->Metrics->IncDisconnections();
             CloseOnIdleWatchdog.Disarm();
             LostConnectionWatchdog.Rearm(SelfId());
-            Proxy->Metrics->SetConnected(0);
+            Proxy->Metrics->SetConnected(0, EInterconnectSessionVersion::V1);
             Proxy->RegisterDisconnect();
             SetOutputStuckFlag(false);
             YDB_LOG_INFO_CTX_COMP(*TlsActivationContext, NActorsServices::INTERCONNECT_STATUS, "Disconnected",
+                {"logPrefix", LogPrefix},
                 {"peerNodeId", Proxy->PeerNodeId});
             if (Proxy->Common->Settings.MergePerHostCounters) {
                 YDB_LOG_NOTICE_COMP(::NActorsServices::INTERCONNECT_SESSION, "Peer-level disconnect",
+                    {"logPrefix", LogPrefix},
                     {"marker", "ICS81"},
                     {"peerNodeId", Proxy->PeerNodeId},
                     {"peer", Proxy->Metrics->GetHumanFriendlyPeerHostName().data()},
@@ -950,6 +982,7 @@ namespace NActors {
 
     void TInterconnectSessionTCP::Handle(TEvPollerReady::TPtr& ev) {
         YDB_LOG_DEBUG_COMP(::NActorsServices::INTERCONNECT_SESSION, "HandleReadyWrite",
+            {"logPrefix", LogPrefix},
             {"marker", "ICS29"},
             {"writeBlockedByFullSendBuffer", WriteBlockedByFullSendBuffer ? "true" : "false"});
 
@@ -991,7 +1024,7 @@ namespace NActors {
         }
 
         if (sendPollerReady) {
-            Send(SelfId(), new TEvPollerReady(msg->Socket, false, true));
+            Send(SelfId(), NActors::NewEvent<TEvPollerReady>(msg->Socket, false, true));
         }
     }
 
@@ -1065,6 +1098,7 @@ namespace NActors {
                 TString err = ZcProcessor.ExtractErrText();
                 if (err) {
                     YDB_LOG_WARN_COMP(::NActorsServices::INTERCONNECT_SESSION, "ZeroCopy op was non",
+                        {"logPrefix", LogPrefix},
                         {"marker", "ICS26"},
                         {"success", err.data()});
 
@@ -1092,6 +1126,7 @@ namespace NActors {
         if (WriteBlockedByFullSendBuffer < writeBlockedByFullSendBuffer) { // became blocked
             WriteBlockedCycles = GetCycleCountFast();
             YDB_LOG_DEBUG_COMP(::NActorsServices::INTERCONNECT_SESSION, "Hit send buffer limit",
+                {"logPrefix", LogPrefix},
                 {"marker", "ICS18"});
         } else if (writeBlockedByFullSendBuffer < WriteBlockedByFullSendBuffer) { // became unblocked
             WriteBlockedTotal += TDuration::Seconds(NHPTimer::GetSeconds(GetCycleCountFast() - WriteBlockedCycles));
@@ -1103,6 +1138,7 @@ namespace NActors {
         ++RdmaSendWrCompleted;
         if (!ev->Get()->IsSuccess()) {
             YDB_LOG_NOTICE("RDMA send failed",
+                {"logPrefix", LogPrefix},
                 {"marker", "ICRDMA"},
                 {"source", ev->Get()->GetErrSource().data()},
                 {"errCode", ev->Get()->GetErrCode()});
@@ -1120,6 +1156,7 @@ namespace NActors {
                 : Sprintf("socket: %s", strerror(-r));
 
             YDB_LOG_NOTICE_COMP(::NActorsServices::INTERCONNECT_NETWORK, message,
+                {"logPrefix", LogPrefix},
                 {"selfNodeId", ::NActors::TActivationContext::AsActorContext().SelfID.NodeId()},
                 {"peerNodeId", Proxy->PeerNodeId});
 
@@ -1211,7 +1248,7 @@ namespace NActors {
             ? Min(ForcePacketTimestamp, ClockSkewPingTimestamp)
             : ForcePacketTimestamp;
         if (nextFlushTimestamp != TMonotonic::Max() && (FlushSchedule.empty() || nextFlushTimestamp < FlushSchedule.top())) {
-            Schedule(nextFlushTimestamp, new TEvFlush);
+            Schedule(nextFlushTimestamp, NActors::NewEvent<TEvFlush>());
             FlushSchedule.push(nextFlushTimestamp);
             MaxFlushSchedule = Max(MaxFlushSchedule, FlushSchedule.size());
             ++FlushEventsScheduled;
@@ -1276,6 +1313,7 @@ namespace NActors {
             Proxy->Metrics->IncRdmaSendBufferAllocationFails();
 
             YDB_LOG_NOTICE("RDMA send buffer preallocation failed",
+                {"logPrefix", LogPrefix},
                 {"marker", "ICRDMA"},
                 {"data", data},
                 {"queuedEvents", NumEventsInQueue},
@@ -1347,6 +1385,7 @@ namespace NActors {
         }
 
         YDB_LOG_DEBUG_COMP(::NActorsServices::INTERCONNECT_SESSION, "Outgoing packet",
+            {"logPrefix", LogPrefix},
             {"marker", "ICS22"},
             {"serial", serial},
             {"confirm", lastInputSerial},
@@ -1365,12 +1404,20 @@ namespace NActors {
 
     void TInterconnectSessionTCP::DropConfirmed(ui64 confirm) {
         YDB_LOG_DEBUG_COMP(::NActorsServices::INTERCONNECT_SESSION, "Confirm",
+            {"logPrefix", LogPrefix},
             {"marker", "ICS23"},
             {"count", confirm});
 
-        Y_ABORT_UNLESS(LastConfirmed <= confirm && confirm <= OutputCounter,
+        bool checkResult = (LastConfirmed <= confirm && confirm <= OutputCounter);
+        TStringBuilder stringPrefix;
+        if (Y_UNLIKELY(!(checkResult))) {
+            NActors::NStructuredLog::TTextWriter TextWriter;
+            TextWriter.Write(stringPrefix, LogPrefix);
+        }
+
+        Y_ABORT_UNLESS(checkResult,
             "%s confirm# %" PRIu64 " LastConfirmed# %" PRIu64 " OutputCounter# %" PRIu64,
-            LogPrefix.data(), confirm, LastConfirmed, OutputCounter);
+            stringPrefix.data(), confirm, LastConfirmed, OutputCounter);
         LastConfirmed = confirm;
 
         std::optional<ui64> lastDroppedSerial;
@@ -1421,6 +1468,7 @@ namespace NActors {
         LWPROBE(DropConfirmed, Proxy->PeerNodeId, droppedDataAmount, InflightDataAmount);
 
         YDB_LOG_DEBUG_COMP(::NActorsServices::INTERCONNECT_SESSION, "Exit bytes bytes bytes dropped rdma bytes dropped packets",
+            {"logPrefix", LogPrefix},
             {"marker", "ICS24"},
             {"inflightDataAmount", InflightDataAmount},
             {"rdmaInflightDataAmount", RdmaInflightDataAmount},
@@ -1544,7 +1592,7 @@ namespace NActors {
         }
 
         if (connected && reschedule) {
-            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+            Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 
@@ -1614,6 +1662,7 @@ namespace NActors {
         const TMonotonic now = TActivationContext::Monotonic();
         if (now >= LastPingTimestamp + period) {
             YDB_LOG_DEBUG_COMP(::NActorsServices::INTERCONNECT_SESSION, "Issuing ping request",
+                {"logPrefix", LogPrefix},
                 {"marker", "ICS00"});
             LastPingTimestamp = now;
             if (Socket) {
@@ -1993,7 +2042,7 @@ namespace NActors {
             renderSubscriberGroups("Subscription history", SubscriberHistory, SubscriberHistoryOverflow);
         }
 
-        auto h = std::make_unique<IEventHandle>(ev->Recipient, ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+        auto h = IEventHandle::CreateUnique(ev->Recipient, ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
         if (ReceiverId) {
             h->Rewrite(h->Type, ReceiverId);
         }
@@ -2003,8 +2052,8 @@ namespace NActors {
     void TInterconnectSessionKiller::Bootstrap() {
         auto sender = SelfId();
         const auto eventFabric = [&sender](const TActorId& recp) -> IEventHandle* {
-            auto ev = new TEvSessionBufferSizeRequest();
-            return new IEventHandle(recp, sender, ev, IEventHandle::FlagTrackDelivery);
+            auto ev = NActors::NewEvent<TEvSessionBufferSizeRequest>();
+            return IEventHandle::Create(recp, sender, ev, IEventHandle::FlagTrackDelivery);
         };
         RepliesNumber = TActivationContext::ActorSystem()->BroadcastToProxies(eventFabric);
         Become(&TInterconnectSessionKiller::StateFunc);

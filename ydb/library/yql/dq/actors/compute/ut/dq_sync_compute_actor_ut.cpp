@@ -164,10 +164,13 @@ struct TMockSinkState: public TThrRefBase {
     using TPtr = TIntrusivePtr<TMockSinkState>;
 
     std::atomic<ui64> SendDataCalls = 0;
+    std::atomic<ui64> FreeRows = std::numeric_limits<ui64>::max();
+    std::atomic<bool> RowLimitReached = false;
     std::atomic<ui64> Rows = 0;
     std::atomic<bool> Finished = false;
 
     // Checkpointing.
+    std::atomic<ui64> ReceivedCheckpointId = 0;
     std::atomic<bool> DeferCommit = false;
     std::atomic<ui64> CommitStateCalls = 0;
 
@@ -226,6 +229,14 @@ private:
         return 1_MB;
     }
 
+    ui64 GetFreeRows() const override {
+        const auto rows = State->FreeRows.load();
+        if (!rows) {
+            State->RowLimitReached = true;
+        }
+        return rows;
+    }
+
     const TDqAsyncStats& GetEgressStats() const override {
         return EgressStats;
     }
@@ -233,12 +244,16 @@ private:
     void SendData(
         TUnboxedValueBatch&& batch,
         i64 /* dataSize */,
-        const TMaybe<NDqProto::TCheckpoint>& /* checkpoint */,
+        const TMaybe<NDqProto::TCheckpoint>& checkpoint,
         bool finished
     ) override {
         ++State->SendDataCalls;
         State->Rows += batch.RowCount();
+        State->FreeRows -= batch.RowCount();
         batch.clear();
+        if (checkpoint) {
+            State->ReceivedCheckpointId = checkpoint->GetId();
+        }
         if (finished) {
             State->Finished = true;
             Callbacks->OnAsyncOutputFinished(OutputIndex);
@@ -369,7 +384,7 @@ struct TSyncComputeActorTestFixture: public NUnitTest::TBaseFixture {
 
     TScopedAlloc Alloc;
     TTypeEnvironment TypeEnv;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     TIntrusivePtr<IFunctionRegistry> FunctionRegistry;
     THolderFactory HolderFactory;
     TDefaultValueBuilder Vb;
@@ -1776,6 +1791,54 @@ Y_UNIT_TEST_SUITE(TSyncComputeActorTest) {
         UNIT_ASSERT_EQUAL_C(SinkState->SendDataCalls.load(), 1, "unexpected number of sends: " << SinkState->SendDataCalls.load());
     }
 
+    Y_UNIT_TEST_F(WatermarkWithZeroFreeRows, TSyncComputeActorTestFixture) {
+        SinkState->FreeRows = 0;
+        NDqProto::TDqTask task;
+        auto syncCA = StartCAForCheckpointing(task, /* withSink */ true);
+
+        ui32 seqNo = 0;
+        SendWatermark(syncCA, InputChannelId, TInstant::Seconds(1), /* finish */ true, &seqNo);
+
+        // Consuming the watermark must resume the task so it can observe end of input.
+        WaitForSinkFinished();
+        UNIT_ASSERT(SinkState->RowLimitReached.load());
+        UNIT_ASSERT_VALUES_EQUAL(SinkState->Rows.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(SinkState->SendDataCalls.load(), 1);
+    }
+
+    Y_UNIT_TEST_F(SinkRowLimitPausesAndResumesWithFreeBytes, TSyncComputeActorTestFixture) {
+        SinkState->FreeRows = 1;
+        NDqProto::TDqTask task;
+        GenerateSquareProgram(task, [](TExprContext& ctx) {
+            return ctx.MakeType<TDataExprType>(EDataSlot::Int32);
+        });
+        auto channel = AddDummyInputChannel(task, InputChannelId);
+        AddMockSinkOutput(task);
+        auto syncCA = CreateTestSyncComputeActor(task);
+        ActorSystem.EnableScheduleForActor(syncCA, true);
+        ActorSystem.GrabEdgeEvent<TEvDqCompute::TEvState>(EdgeActor);
+
+        ui32 seqNo = 0;
+        SendData([&](ui32 packet, bool) {
+            for (ui32 row = 1; row <= 3; ++row) {
+                PushRow(CreateRow(row, packet), channel);
+            }
+            return std::pair{channel, &seqNo};
+        }, syncCA, 1, true);
+
+        WaitFor([&] { return SinkState->RowLimitReached.load() || SinkState->Finished.load(); },
+            "compute actor did not recheck the row limit");
+        UNIT_ASSERT_VALUES_EQUAL(SinkState->Rows.load(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(SinkState->SendDataCalls.load(), 1);
+        UNIT_ASSERT(!SinkState->Finished.load());
+
+        SinkState->FreeRows = 2;
+        ActorSystem.Send(syncCA, EdgeActor, new TEvDqCompute::TEvResumeExecution());
+        WaitForSinkFinished();
+        UNIT_ASSERT_VALUES_EQUAL(SinkState->Rows.load(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(SinkState->SendDataCalls.load(), 2);
+    }
+
     Y_UNIT_TEST_F(DataWithWatermarkToSink, TSyncComputeActorTestFixture) {
         LogPrefix = "Data with watermark to sink test: ";
         NDqProto::TDqTask task;
@@ -1871,6 +1934,30 @@ Y_UNIT_TEST_SUITE(TSyncComputeActorCheckpointsTest) {
 
     Y_UNIT_TEST_F(ForeignRestoreEmptyProgramAndExplicitSource, TSyncComputeActorRestoreFixture) {
         CheckForeignRestore(ESourceRestore::Explicit, 5, false);
+    }
+
+    Y_UNIT_TEST_F(CheckpointWithZeroFreeRows, TSyncComputeActorTestFixture) {
+        SinkState->FreeRows = 0;
+        NDqProto::TDqTask task;
+        auto syncCA = StartCAForCheckpointing(task, /* withSink */ true);
+        RegisterCheckpointCoordinator(syncCA, CoordinatorGeneration);
+
+        auto event = MakeHolder<TEvDqCompute::TEvChannelData>();
+        event->Record.SetSeqNo(1);
+        auto& data = *event->Record.MutableChannelData();
+        data.SetChannelId(InputChannelId);
+        auto& checkpoint = *data.MutableCheckpoint();
+        checkpoint.SetGeneration(CoordinatorGeneration);
+        checkpoint.SetId(CheckpointId);
+        checkpoint.SetType(NDqProto::CHECKPOINT_TYPE_SNAPSHOT);
+        ActorSystem.Send(syncCA, SrcEdgeActor.at(InputChannelId), event.Release());
+
+        WaitFor([&] { return SinkState->ReceivedCheckpointId.load() == CheckpointId; },
+            "checkpoint did not reach the sink with zero free rows");
+        UNIT_ASSERT(SinkState->RowLimitReached.load());
+        UNIT_ASSERT(!SinkState->Finished.load());
+        UNIT_ASSERT_VALUES_EQUAL(SinkState->Rows.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(SinkState->SendDataCalls.load(), 1);
     }
 
     Y_UNIT_TEST_F(CheckpointCommitAcknowledgedBySink, TSyncComputeActorTestFixture) {

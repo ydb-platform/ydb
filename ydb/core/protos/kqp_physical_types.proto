@@ -1,0 +1,22 @@
+syntax = "proto3";
+option cc_enable_arenas = true;
+
+package NKqpProto;
+option java_package = "ru.yandex.kikimr.proto";
+
+message TKqpPhyTableId {
+    string Path = 1;
+    uint64 OwnerId = 2;
+    uint64 TableId = 3;
+    string SysView = 4;
+    uint64 Version = 5;
+}
+
+enum EKqpFullTextIndexType {
+    EKqpFullTextPlain = 0;
+    EKqpFullTextRelevance = 1;
+    EKqpFullTextJson = 2;
+    EKqpFullTextCompact = 3;
+    EKqpFullTextCompactRelevance = 4;
+    EKqpFullTextJsonCompact = 5;
+}

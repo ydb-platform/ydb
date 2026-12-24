@@ -8,6 +8,9 @@
 #include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/ydb_coordination.pb.h>
 
+#include <contrib/libs/zstd/include/zstd.h>
+
+#include <util/generic/algorithm.h>
 #include <util/generic/size_literals.h>
 #include <util/string/cast.h>
 #include <util/string/printf.h>
@@ -2903,7 +2906,18 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
     Y_UNIT_TEST(CreateAlterTableWithCodec) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
+        auto& featureFlags = runtime.GetAppData().FeatureFlags;
+        UNIT_ASSERT(!featureFlags.GetEnableRowTableZstdCompression());
         ui64 txId = 123;
+        NKikimrSchemeOp::TDescribeOptions describeOptions;
+        describeOptions.SetReturnPartitionConfig(true);
+        describeOptions.SetReturnPartitioningInfo(false);
+        const auto describeTable = [&](const TString& path) {
+            auto result = DescribePath(runtime, path, describeOptions);
+            UNIT_ASSERT_VALUES_EQUAL(
+                result.GetPathDescription().GetTable().GetPartitionConfig().ColumnFamiliesSize(), 1);
+            return result;
+        };
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"_(
                         Name: "Table1"
@@ -2921,14 +2935,34 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
                         })_");
         env.TestWaitNotification(runtime, txId);
 
-        auto t1 = DescribePath(runtime, "/MyRoot/Table1");
+        auto t1 = describeTable("/MyRoot/Table1");
 
         TActorId sender = runtime.AllocateEdgeActor();
         RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
 
-        auto t2 = DescribePath(runtime, "/MyRoot/Table1");
+        auto t2 = describeTable("/MyRoot/Table1");
 
         UNIT_ASSERT_VALUES_EQUAL(t1.DebugString(), t2.DebugString());
+
+        for (const auto* family : {"Id: 0", "Name: \"archive\""}) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"_(
+                Name: "DisabledZstd"
+                Columns { Name: "key" Type: "Uint32" }
+                KeyColumnNames: ["key"]
+                PartitionConfig { ColumnFamilies { )_" << family << R"_( ColumnCodec: ColumnCodecZSTD } }
+            )_", {NKikimrScheme::StatusInvalidParameter});
+            TestAlterTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"_(
+                Name: "Table1"
+                PartitionConfig { ColumnFamilies { )_" << family << R"_( ColumnCodec: ColumnCodecZSTD } }
+            )_", {NKikimrScheme::StatusInvalidParameter});
+            TestCreateTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"_(
+                Name: "DisabledZstdCopy"
+                CopyFromTable: "/MyRoot/Table1"
+                PartitionConfig { ColumnFamilies { )_" << family << R"_( ColumnCodec: ColumnCodecZSTD } }
+            )_", {NKikimrScheme::StatusInvalidParameter});
+        }
+        UNIT_ASSERT_VALUES_EQUAL(t2.DebugString(), describeTable("/MyRoot/Table1").DebugString());
+        featureFlags.SetEnableRowTableZstdCompression(true);
 
         TestAlterTable(runtime, ++txId, "/MyRoot", R"_(
                         Name: "Table1"
@@ -2936,9 +2970,50 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
                             ColumnFamilies {
                                 Id: 0
                                 ColumnCodec: ColumnCodecZSTD
+                                ColumnCodecLevel: 7
                                 ColumnCache: ColumnCacheNone
                             }
-                        })_", {NKikimrScheme::StatusInvalidParameter});
+                        })_");
+        env.TestWaitNotification(runtime, txId);
+
+        auto compressed = describeTable("/MyRoot/Table1");
+        const auto& compressedFamily =
+            compressed.GetPathDescription().GetTable().GetPartitionConfig().GetColumnFamilies(0);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(compressedFamily.GetColumnCodec()),
+            static_cast<int>(NKikimrSchemeOp::ColumnCodecZSTD));
+        UNIT_ASSERT_VALUES_EQUAL(compressedFamily.GetColumnCodecLevel(), 7);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        UNIT_ASSERT_VALUES_EQUAL(compressed.DebugString(), describeTable("/MyRoot/Table1").DebugString());
+
+        const auto maxLevel = ZSTD_maxCLevel();
+        for (const i32 level : {0, maxLevel}) {
+            TestAlterTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"_(
+                Name: "Table1"
+                PartitionConfig { ColumnFamilies { Id: 0 ColumnCodecLevel: )_" << level << " } }");
+            env.TestWaitNotification(runtime, txId);
+            const auto described = describeTable("/MyRoot/Table1");
+            const auto& family = described.GetPathDescription().GetTable().GetPartitionConfig().GetColumnFamilies(0);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(family.GetColumnCodec()),
+                static_cast<int>(NKikimrSchemeOp::ColumnCodecZSTD));
+            UNIT_ASSERT(family.HasColumnCodecLevel());
+            UNIT_ASSERT_VALUES_EQUAL(family.GetColumnCodecLevel(), level);
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+            UNIT_ASSERT_VALUES_EQUAL(described.DebugString(), describeTable("/MyRoot/Table1").DebugString());
+        }
+        for (const i32 level : {-1, maxLevel + 1}) {
+            TestAlterTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"_(
+                Name: "Table1"
+                PartitionConfig { ColumnFamilies { Id: 0 ColumnCodecLevel: )_" << level << " } }",
+                {NKikimrScheme::StatusInvalidParameter});
+        }
+
+        const auto beforeDisable = describeTable("/MyRoot/Table1");
+        featureFlags.SetEnableRowTableZstdCompression(false);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"_(
+            Name: "Table1"
+            PartitionConfig { ColumnFamilies { Id: 0 ColumnCodecLevel: 0 } }
+        )_", {NKikimrScheme::StatusInvalidParameter});
+        UNIT_ASSERT_VALUES_EQUAL(beforeDisable.DebugString(), describeTable("/MyRoot/Table1").DebugString());
 
         TestAlterTable(runtime, ++txId, "/MyRoot", R"_(
                         Name: "Table1"
@@ -2951,12 +3026,24 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
                         })_");
         env.TestWaitNotification(runtime, txId);
 
-        auto t3 = DescribePath(runtime, "/MyRoot/Table1");
+        auto t3 = describeTable("/MyRoot/Table1");
         UNIT_ASSERT(t2.DebugString() != t3.DebugString());
+        UNIT_ASSERT(
+            !t3.GetPathDescription().GetTable().GetPartitionConfig().GetColumnFamilies(0).HasColumnCodecLevel());
+
+        featureFlags.SetEnableRowTableZstdCompression(true);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"_(
+            Name: "Table1"
+            PartitionConfig { ColumnFamilies { Id: 0 ColumnCodecLevel: 5 } }
+        )_", {NKikimrScheme::StatusInvalidParameter});
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"_(
+            Name: "Table1"
+            PartitionConfig { ColumnFamilies { Name: "archive" ColumnCodecLevel: 5 } }
+        )_", {NKikimrScheme::StatusInvalidParameter});
 
         RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
 
-        auto t4 = DescribePath(runtime, "/MyRoot/Table1");
+        auto t4 = describeTable("/MyRoot/Table1");
         UNIT_ASSERT_VALUES_EQUAL(t3.DebugString(), t4.DebugString());
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"_(
@@ -2972,7 +3059,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
                                 ColumnCodec: ColumnCodecZSTD
                                 ColumnCache: ColumnCacheNone
                             }
-                        })_", {NKikimrScheme::StatusInvalidParameter});
+                        })_");
+        env.TestWaitNotification(runtime, txId);
+        auto created = describeTable("/MyRoot/Table2");
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(created.GetPathDescription().GetTable().GetPartitionConfig()
+            .GetColumnFamilies(0).GetColumnCodec()), static_cast<int>(NKikimrSchemeOp::ColumnCodecZSTD));
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        UNIT_ASSERT_VALUES_EQUAL(created.DebugString(), describeTable("/MyRoot/Table2").DebugString());
     }
 
     Y_UNIT_TEST(CreateAlterTableWithCacheMode) {
@@ -4988,6 +5081,29 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             Name: "StatsTable"
             DropMultiColumnStatistics: "nope"
         )", {NKikimrScheme::StatusInvalidParameter});
+
+        // A newly declared statistic must resolve against the resulting columns.
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "StatsTable"
+            DropColumns { Name: "a" }
+            MultiColumnStatistics { Name: "orphan" ColumnNames: "a" }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Undefined column: a"}});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/StatsTable"),
+            {NLs::CheckColumns("StatsTable", {"key", "a", "b"}, {}, {"key"}, true), checkMultiColumnStatistics({"s1"})});
+
+        // The old definition of s1 disappears with a. Its name is free for a new definition.
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "StatsTable"
+            DropColumns { Name: "a" }
+            MultiColumnStatistics { Name: "s1" ColumnNames: "b" Types: COUNT_MIN_SKETCH }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/StatsTable"), {
+            NLs::CheckColumns("StatsTable", {"key", "a", "b"}, {"a"}, {"key"}, true),
+            checkMultiColumnStatistics({"s1"}),
+            NLs::CheckMultiColumnStatistics("s1", {"b"}, {NKikimrSchemeOp::COUNT_MIN_SKETCH}),
+        });
     }
 
     Y_UNIT_TEST(MultiColumnStatisticsWithoutTypesMeansAllTypes) {
@@ -5419,6 +5535,350 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
         TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"),
                            {NLs::IsTable,
                             NLs::PathVersionEqual(11)});
+    }
+
+    Y_UNIT_TEST(NamedTiersSurviveAlterAndReboot) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableDataTiering(true);
+        flags.SetEnableRowTableZstdCompression(true);
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "value" Type: "Utf8" FamilyName: "archive" }
+            KeyColumnNames: ["key"]
+            PartitionConfig {
+                ColumnFamilies { Id: 0 StorageConfig {
+                    SysLog { PreferredPoolKind: "pool-kind-1" }
+                    Log { PreferredPoolKind: "pool-kind-1" }
+                    Data { PreferredPoolKind: "pool-kind-1" }
+                } }
+                ColumnFamilies { Name: "archive" }
+                Tiers { Family { Name: "default" ColumnCodec: ColumnCodecLZ4 } }
+                Tiers {
+                    Family {
+                        Name: "archive" ColumnCodec: ColumnCodecZSTD ColumnCodecLevel: 4
+                        ColumnCacheMode: ColumnCacheModeTryKeepInMemory
+                        StorageConfig {
+                            Data { PreferredPoolKind: "pool-kind-2" AllowOtherKinds: false }
+                            External { PreferredPoolKind: "pool-kind-2" AllowOtherKinds: false }
+                        }
+                        KeyIndexInDescriptor: true GroupIndexesInDescriptor: false
+                    }
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto created = DescribePath(runtime, "/MyRoot/Table", true);
+        const auto& config = created.GetPathDescription().GetTable().GetPartitionConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.TiersSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(0).GetFamily().GetName(), "archive");
+        const ui32 archiveId = config.GetTiers(0).GetFamily().GetId();
+        UNIT_ASSERT_UNEQUAL(archiveId, 0u);
+        const auto shards = GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1);
+        const auto hotPolicy = runtime.GetAppData().DomainsInfo->GetDefaultUserTablePolicy();
+
+        const auto check = [&](i32 level, size_t expectedFamilies) {
+            const auto described = DescribePath(runtime, "/MyRoot/Table", true);
+            const auto& current = described.GetPathDescription().GetTable().GetPartitionConfig();
+            UNIT_ASSERT_VALUES_EQUAL(current.TiersSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(current.ColumnFamiliesSize(), expectedFamilies);
+            const auto& tier = current.GetTiers(0).GetFamily();
+            UNIT_ASSERT(tier.GetIsNamedTier());
+            UNIT_ASSERT_VALUES_EQUAL(tier.GetId(), archiveId);
+            UNIT_ASSERT_VALUES_EQUAL(tier.GetName(), "archive");
+            UNIT_ASSERT_EQUAL(tier.GetColumnCodec(), NKikimrSchemeOp::ColumnCodecZSTD);
+            UNIT_ASSERT_VALUES_EQUAL(tier.GetColumnCodecLevel(), level);
+            UNIT_ASSERT_EQUAL(tier.GetColumnCacheMode(), NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
+            UNIT_ASSERT_VALUES_EQUAL(tier.GetStorageConfig().GetData().GetPreferredPoolKind(), "pool-kind-2");
+            UNIT_ASSERT(!tier.GetStorageConfig().GetData().GetAllowOtherKinds());
+            UNIT_ASSERT_VALUES_EQUAL(tier.GetStorageConfig().GetExternal().GetPreferredPoolKind(), "pool-kind-2");
+            UNIT_ASSERT(!tier.GetStorageConfig().GetExternal().GetAllowOtherKinds());
+            UNIT_ASSERT(!tier.GetGroupIndexesInDescriptor());
+            for (const auto& family : current.GetColumnFamilies()) {
+                UNIT_ASSERT_UNEQUAL(family.GetId(), archiveId);
+                UNIT_ASSERT(!family.GetKeyIndexInDescriptor());
+                UNIT_ASSERT(!family.GetGroupIndexesInDescriptor());
+                if (family.GetId() == 0) {
+                    UNIT_ASSERT_EQUAL(family.GetColumnCodec(), NKikimrSchemeOp::ColumnCodecLZ4);
+                }
+            }
+
+            const NLocalDb::TCompactionPolicy policy(current.GetCompactionPolicy());
+            UNIT_ASSERT_VALUES_EQUAL(policy.Generations.size(), hotPolicy->Generations.size() + 1);
+            for (size_t i = 0; i < hotPolicy->Generations.size(); ++i) {
+                UNIT_ASSERT(policy.Generations[i] == hotPolicy->Generations[i]);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(policy.Generations.back().TierId.value_or(0), archiveId);
+            const auto localPolicy = GetCompactionPolicy(runtime, shards.front(), 1001);
+            UNIT_ASSERT(localPolicy->Generations == policy.Generations);
+
+            const auto local = GetDatashardSchema(runtime, shards.front(), described.GetPathId());
+            const auto& families = local.GetPartitionConfig().GetColumnFamilies();
+            const auto* primary = FindIfPtr(families, [](const auto& family) { return family.GetId() == 0; });
+            const auto* archive = FindIfPtr(families, [=](const auto& family) { return family.GetId() == archiveId; });
+            UNIT_ASSERT(primary && archive);
+            UNIT_ASSERT(archive->GetIsNamedTier());
+            const auto* ordinary = FindIfPtr(families, [](const auto& family) { return family.GetName() == "archive"; });
+            UNIT_ASSERT(ordinary && !ordinary->GetIsNamedTier());
+            UNIT_ASSERT_UNEQUAL(ordinary->GetId(), archiveId);
+            UNIT_ASSERT_EQUAL(primary->GetColumnCodec(), NKikimrSchemeOp::ColumnCodecLZ4);
+            for (const auto& family : families) {
+                if (family.GetId() != archiveId) {
+                    UNIT_ASSERT(!family.GetKeyIndexInDescriptor());
+                    UNIT_ASSERT(!family.GetGroupIndexesInDescriptor());
+                }
+            }
+            UNIT_ASSERT_UNEQUAL(archive->GetRoom(), primary->GetRoom());
+            UNIT_ASSERT_EQUAL(archive->GetColumnCodec(), NKikimrSchemeOp::ColumnCodecZSTD);
+            UNIT_ASSERT_VALUES_EQUAL(archive->GetColumnCodecLevel(), level);
+            UNIT_ASSERT_EQUAL(archive->GetColumnCacheMode(), NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
+            UNIT_ASSERT(archive->GetKeyIndexInDescriptor());
+            UNIT_ASSERT(!archive->GetGroupIndexesInDescriptor());
+            for (const auto& column : local.GetColumns()) {
+                UNIT_ASSERT_UNEQUAL(column.GetFamily(), archiveId);
+            }
+        };
+        check(4, 2);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            PartitionConfig {
+                Tiers { Family { Name: "archive" ColumnCodecLevel: 7 } }
+                Tiers { Family { Id: 0 KeyIndexInDescriptor: false GroupIndexesInDescriptor: false } }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        check(7, 2);
+
+        TestAlterTable(runtime, ++txId, "/MyRoot",
+            TStringBuilder() << R"(Name: "Table" Columns { Name: "invalid" Type: "Utf8" Family: )" << archiveId << " }",
+            {NKikimrScheme::StatusInvalidParameter});
+
+        flags.SetEnableDataTiering(false);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "extra" Type: "Utf8" FamilyName: "extra_family" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto sender = runtime.AllocateEdgeActor();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        RebootTablet(runtime, shards.front(), sender);
+        check(7, 3);
+    }
+
+    Y_UNIT_TEST(DefaultTierRejectsIndexesInDescriptor) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableDataTiering(true);
+        ui64 txId = 100;
+        const TStringBuf schema = R"(Columns { Name: "key" Type: "Uint64" } KeyColumnNames: ["key"])";
+        TestCreateTable(runtime, ++txId, "/MyRoot",
+            TStringBuilder() << R"(Name: "Table" )" << schema << R"( PartitionConfig {
+                ColumnFamilies { Id: 0 KeyIndexInDescriptor: false GroupIndexesInDescriptor: false
+                    StorageConfig {
+                        SysLog { PreferredPoolKind: "pool-kind-1" }
+                        Log { PreferredPoolKind: "pool-kind-1" }
+                        Data { PreferredPoolKind: "pool-kind-1" }
+                    }
+                }
+                ColumnFamilies { Id: 7 Name: "payload" KeyIndexInDescriptor: false GroupIndexesInDescriptor: false }
+            })");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto reject = [&](const TString& createSetting, const TString& alterSetting) {
+            TestCreateTable(runtime, ++txId, "/MyRoot",
+                TStringBuilder() << R"(Name: "Invalid" )" << schema << " PartitionConfig { " << createSetting << " }",
+                {{NKikimrScheme::StatusInvalidParameter, "must be false for the default tier"}});
+            TestAlterTable(runtime, ++txId, "/MyRoot",
+                TStringBuilder() << R"(Name: "Table" PartitionConfig { )" << alterSetting << " }",
+                {{NKikimrScheme::StatusInvalidParameter, "must be false for the default tier"}});
+        };
+        for (const char* setting : {"KeyIndexInDescriptor: true", "GroupIndexesInDescriptor: true"}) {
+            const TString family = TStringBuilder() << "ColumnFamilies { Id: 0 " << setting << " }";
+            reject(family, family);
+            const TString payload = TStringBuilder() << R"(ColumnFamilies { Name: "payload" )" << setting << " }";
+            reject(TStringBuilder() << "ColumnFamilies { Id: 0 StorageConfig {} } " << payload, payload);
+            reject(TStringBuilder() << R"(Tiers { Family { Name: "default" )" << setting << " } }",
+                TStringBuilder() << "Tiers { Family { Id: 0 " << setting << " } }");
+        }
+    }
+
+    Y_UNIT_TEST(NamedTiersShareStorageWithoutSharingGenerations) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableDataTiering(true);
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+            PartitionConfig {
+                ColumnFamilies { Id: 0 StorageConfig {
+                    SysLog { PreferredPoolKind: "pool-kind-1" }
+                    Log { PreferredPoolKind: "pool-kind-1" }
+                    Data { PreferredPoolKind: "pool-kind-1" }
+                } }
+                Tiers {
+                    Family {
+                        Name: "warm" Id: 42
+                        StorageConfig {
+                            Data { PreferredPoolKind: "pool-kind-2" }
+                            External { PreferredPoolKind: "pool-kind-2" }
+                        }
+                    }
+                }
+                CompactionPolicy {
+                    Generation {
+                        GenerationId: 0
+                        SizeToCompact: 16777216 ForceSizeToCompact: 268435456
+                    }
+                    Generation {
+                        GenerationId: 1 TierId: 42 CountToCompact: 9
+                        SizeToCompact: 16777216 ForceSizeToCompact: 268435456
+                    }
+                    Generation {
+                        GenerationId: 2 TierId: 42 CountToCompact: 13
+                        SizeToCompact: 16777216 ForceSizeToCompact: 268435456
+                    }
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto shards = GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1);
+        const auto initial = GetCompactionPolicy(runtime, shards.front(), 1001);
+        UNIT_ASSERT_VALUES_EQUAL(initial->Generations.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(initial->Generations[0].TierId.value_or(0), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(initial->Generations[1].TierId.value_or(0), 42u);
+        UNIT_ASSERT_VALUES_EQUAL(initial->Generations[1].CountToCompact, 9u);
+        UNIT_ASSERT_VALUES_EQUAL(initial->Generations[2].TierId.value_or(0), 42u);
+        UNIT_ASSERT_VALUES_EQUAL(initial->Generations[2].CountToCompact, 13u);
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table" PartitionConfig {
+                Tiers {
+                    Family {
+                        Name: "cold" Id: 7
+                        StorageConfig {
+                            Data { PreferredPoolKind: "pool-kind-2" }
+                            External { PreferredPoolKind: "pool-kind-2" }
+                        }
+                        KeyIndexInDescriptor: false GroupIndexesInDescriptor: false
+                    }
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto policy = GetCompactionPolicy(runtime, shards.front(), 1001);
+        UNIT_ASSERT_VALUES_EQUAL(policy->Generations.size(), 4);
+        for (size_t i = 0; i < initial->Generations.size(); ++i) {
+            UNIT_ASSERT(policy->Generations[i] == initial->Generations[i]);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(policy->Generations.back().TierId.value_or(0), 7u);
+        UNIT_ASSERT_VALUES_EQUAL(policy->Generations.back().CountToCompact, 13u);
+
+        const auto path = DescribePath(runtime, "/MyRoot/Table");
+        const auto local = GetDatashardSchema(runtime, shards.front(), path.GetPathId());
+        const auto& config = local.GetPartitionConfig();
+        const auto* warm = FindIfPtr(config.GetColumnFamilies(), [](const auto& f) { return f.GetId() == 42; });
+        const auto* cold = FindIfPtr(config.GetColumnFamilies(), [](const auto& f) { return f.GetId() == 7; });
+        UNIT_ASSERT(warm && cold);
+        UNIT_ASSERT_UNEQUAL(warm->GetRoom(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(warm->GetRoom(), cold->GetRoom());
+        UNIT_ASSERT_VALUES_EQUAL(config.StorageRoomsSize(), 2);
+        UNIT_ASSERT(warm->GetKeyIndexInDescriptor() && warm->GetGroupIndexesInDescriptor());
+        UNIT_ASSERT(!cold->GetKeyIndexInDescriptor() && !cold->GetGroupIndexesInDescriptor());
+    }
+
+    Y_UNIT_TEST(NamedTiersAddOrUpdateByNameAndId) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        ui64 txId = 100;
+        const TString table = R"(
+            Name: "Table" Columns { Name: "key" Type: "Uint64" } KeyColumnNames: ["key"]
+            PartitionConfig { Tiers { Family { Name: "archive" Id: 42 } } }
+        )";
+        flags.SetEnableDataTiering(false);
+        TestCreateTable(runtime, ++txId, "/MyRoot", table, {NKikimrScheme::StatusInvalidParameter});
+        flags.SetEnableDataTiering(true);
+        TestCreateTable(runtime, ++txId, "/MyRoot", table);
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table" PartitionConfig {
+                Tiers { Family { Name: "archive" ColumnCodec: ColumnCodecLZ4 GroupIndexesInDescriptor: false } }
+                Tiers { Family { Name: "cold" Id: 7 } }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table" PartitionConfig {
+                Tiers { Family { Id: 42 ColumnCodec: ColumnCodecPlain } }
+                Tiers { Family { Name: "cold" Id: 7 ColumnCodec: ColumnCodecLZ4 } }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        flags.SetEnableRowTableZstdCompression(true);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            PartitionConfig {
+                ColumnFamilies { Id: 0 ColumnCodecLevel: 4 }
+                Tiers { Family { Id: 0 ColumnCodec: ColumnCodecZSTD } }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto described = DescribePath(runtime, "/MyRoot/Table", true);
+        const auto& config = described.GetPathDescription().GetTable().GetPartitionConfig();
+        const auto& families = config.GetColumnFamilies();
+        UNIT_ASSERT_VALUES_EQUAL(config.TiersSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(0).GetFamily().GetName(), "archive");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(0).GetFamily().GetId(), 42u);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(config.GetTiers(0).GetFamily().GetColumnCodec()),
+            static_cast<int>(NKikimrSchemeOp::ColumnCodecPlain));
+        UNIT_ASSERT(!config.GetTiers(0).GetFamily().GetGroupIndexesInDescriptor());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(1).GetFamily().GetName(), "cold");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(1).GetFamily().GetId(), 7u);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(config.GetTiers(1).GetFamily().GetColumnCodec()),
+            static_cast<int>(NKikimrSchemeOp::ColumnCodecLZ4));
+        const auto* primary = FindIfPtr(families, [](const auto& family) { return family.GetId() == 0; });
+        UNIT_ASSERT(primary);
+        UNIT_ASSERT_EQUAL(primary->GetColumnCodec(), NKikimrSchemeOp::ColumnCodecZSTD);
+        UNIT_ASSERT_VALUES_EQUAL(primary->GetColumnCodecLevel(), 4);
+
+        const auto reject = [&](TStringBuf settings) {
+            TestAlterTable(runtime, ++txId, "/MyRoot",
+                TStringBuilder() << "Name: \"Table\" PartitionConfig { " << settings << " }",
+                {NKikimrScheme::StatusInvalidParameter});
+        };
+        reject(R"(Tiers { Family { Id: 43 } })");
+        reject(R"(Tiers { Family { Name: "another" Id: 42 } })");
+        reject(R"(ColumnFamilies { Name: "ordinary" Id: 42 })");
+        reject(R"(Tiers { Family { Name: "archive" Id: 43 } })");
+        reject(R"(Tiers { Family { Name: "archive" Id: 7 } })");
+        reject(R"(Tiers { Family { Name: "archive" } } Tiers { Family { Id: 42 } })");
+        reject(R"(Tiers { Family { Name: "default" } } Tiers { Family { Id: 0 } })");
+        reject(R"(ColumnFamilies { Id: 0 ColumnCodec: ColumnCodecPlain }
+                  Tiers { Family { Name: "default" ColumnCodec: ColumnCodecLZ4 } })");
+        reject(R"(Tiers { Family { Name: "archive" ColumnCodecLevel: 7 } })");
+        reject(R"(CompactionPolicy {
+            Generation { GenerationId: 0 }
+            Generation { GenerationId: 1 }
+            Generation { GenerationId: 2 }
+            Generation { GenerationId: 3 TierId: 42 }
+            Generation { GenerationId: 4 TierId: 7 }
+            Generation { GenerationId: 5 TierId: 999 }
+        })");
+        flags.SetEnableTableCacheModes(false);
+        reject(R"(Tiers { Family { Name: "archive" ColumnCacheMode: ColumnCacheModeTryKeepInMemory } })");
+        flags.SetEnableDataTiering(false);
+        reject(R"(Tiers { Family { Name: "new" } })");
+        reject(R"(Tiers { Family { Name: "archive" ColumnCodec: ColumnCodecLZ4 } })");
     }
 
     Y_UNIT_TEST(ConfigColumnFamily) {
@@ -7230,9 +7690,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
 
     }
 
-    Y_UNIT_TEST(CreateTableWithBloomFilterPrefixes) {
+    Y_UNIT_TEST_TWIN(CreateTableWithBloomFilterPrefixes, SchemeObjects) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(SchemeObjects);
         ui64 txId = 100;
 
         auto getPartitionConfig = [&]() {
@@ -7240,20 +7701,28 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
                 .GetPathDescription().GetTable().GetPartitionConfig();
         };
 
-        // Create table with bloom filter prefix and custom FPP from the start
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+        constexpr char schema[] = R"(
             Name: "Table"
             Columns { Name: "Key1" Type: "Uint64"}
             Columns { Name: "Key2" Type: "Uint64"}
             Columns { Name: "Value" Type: "Utf8"}
             KeyColumnNames: ["Key1", "Key2"]
             PartitionConfig {
-                ByKeyFilterPrefixes { PrefixLength: 1 FalsePositiveProbability: 0.02 }
+                %s
+                ByKeyFilterPrefixes { PrefixLength: %u FalsePositiveProbability: 0.02 }
             }
-        )");
+        )";
+        // Physical prefixes can coexist with a disabled full-key filter on CREATE.
+        if (!SchemeObjects) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(schema, "", 3u), {NKikimrScheme::StatusInvalidParameter});
+        }
+        TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(schema, SchemeObjects ? "" : "EnableFilterByKey: false", 1u));
         env.TestWaitNotification(runtime, txId);
         {
             auto cfg = getPartitionConfig();
+            if (!SchemeObjects) {
+                UNIT_ASSERT(cfg.HasEnableFilterByKey() && !cfg.GetEnableFilterByKey());
+            }
             UNIT_ASSERT_VALUES_EQUAL(cfg.ByKeyFilterPrefixesSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(cfg.GetByKeyFilterPrefixes(0).GetPrefixLength(), 1);
             UNIT_ASSERT_DOUBLES_EQUAL(cfg.GetByKeyFilterPrefixes(0).GetFalsePositiveProbability(), 0.02, 1e-9);
@@ -7720,6 +8189,60 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
                         "TotalGroupCount: 4 "
                         "PartitionPerTablet: 2 ",
                          {NKikimrScheme::StatusInvalidParameter});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot",
+                        "Name: \"PQGroup\""
+                        "PartitionPerTablet: 1001 ",
+                         {{NKikimrScheme::StatusInvalidParameter, "Invalid partition per tablet count"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot",
+                        "Name: \"PQGroup\""
+                        "TotalGroupCount: 0 ",
+                         {{NKikimrScheme::StatusInvalidParameter, "Invalid total groups count specified: 0"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot",
+                        "Name: \"PQGroup\""
+                        "PartitionPerTablet: 0 ",
+                         {{NKikimrScheme::StatusInvalidParameter, "Invalid partition per tablet count specified: 0"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 0 } }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid retention period"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 2678401 } }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid retention period"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            PQTabletConfig {}
+        )", {{NKikimrScheme::StatusInvalidParameter, "no PartitionConfig"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            PartitionsToDelete: 1
+        )", {{NKikimrScheme::StatusInvalidParameter, "deletion of partitions is not supported yet"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            TotalGroupCount: 5
+            PartitionsToAdd { PartitionId: 8 GroupId: 5 }
+        )", {{NKikimrScheme::StatusInvalidParameter, "providing TotalGroupCount and PartitionsToAdd"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            PartitionsToAdd { PartitionId: 8 GroupId: 5 }
+            PartitionsToAdd { PartitionId: 8 GroupId: 5 }
+        )", {{NKikimrScheme::StatusInvalidParameter, "several times in PartitionsToAdd"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            PartitionsToAdd { PartitionId: 8 GroupId: 0 }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid partition group id 0"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            PartitionsToAdd { PartitionId: 8 GroupId: 5 }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid partition group id 5"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            PartitionsToAdd { PartitionId: 0 GroupId: 1 }
+        )", {{NKikimrScheme::StatusSchemeError, "Partition already exists: 0"}});
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            BootstrapConfig {}
+        )", {{NKikimrScheme::StatusInvalidParameter, "Bootstrap config can be passed only upon creation"}});
 
         // TODO: describe + alter by PathId
 
@@ -8080,6 +8603,157 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
                 PartitionKeySchema { Name: "key2" TypeId: 2 }
             }
         )", {NKikimrScheme::StatusInvalidParameter});
+    }
+
+    Y_UNIT_TEST(CreatePersQueueGroupWithInvalidPartitionParams) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig {
+                PartitionConfig { LifetimeSeconds: 10 }
+                PartitionStrategy {
+                    MinPartitionCount: 5
+                    MaxPartitionCount: 1
+                    PartitionStrategyType: CAN_SPLIT_AND_MERGE
+                }
+            }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid min and max partition count"}});
+
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "PQGroup"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig {
+                PartitionConfig { LifetimeSeconds: 10 }
+            }
+            PartitionsToAdd { PartitionId: 1 GroupId: 1 }
+        )", {NKikimrScheme::StatusSchemeError});
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/PQGroup"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(CreatePersQueueGroupValidationBoundaries) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "DeleteOnCreate"
+            TotalGroupCount: 1
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 10 } }
+            PartitionsToDelete: 1
+        )", {{NKikimrScheme::StatusSchemeError, "trying to delete partitions from not created PQGroup"}});
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "ZeroCount"
+            TotalGroupCount: 0
+            PartitionPerTablet: 1
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 10 } }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid total partition count specified: 0"}});
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "MissingTabletConfig"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+        )", {{NKikimrScheme::StatusSchemeError, "No PQTabletConfig specified"}});
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "MissingPartitionConfig"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig {}
+        )", {{NKikimrScheme::StatusSchemeError, "no PartitionConfig"}});
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "ZeroRetention"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 0 } }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid retention period"}});
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "NegativeRetention"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: -1 } }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid retention period"}});
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "TooLongRetention"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 2678401 } }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid retention period"}});
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "ZeroPartsPerTablet"
+            TotalGroupCount: 1
+            PartitionPerTablet: 0
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 10 } }
+        )", {{NKikimrScheme::StatusSchemeError, "Invalid partition per tablet count specified: 0"}});
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "TooManyPartsPerTablet"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1001
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 10 } }
+        )", {{NKikimrScheme::StatusSchemeError, "Invalid partition per tablet count specified: 1001"}});
+
+        TString tooManyChannels = R"(
+            Name: "TooManyChannels"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 10
+        )";
+        // Hive supports at most 256 tablet channels.
+        for (ui32 i = 0; i <= 256; ++i) {
+            tooManyChannels += " ExplicitChannelProfiles { PoolKind: \"pool-kind-1\" }";
+        }
+        tooManyChannels += "} }";
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", tooManyChannels,
+                          {{NKikimrScheme::StatusInvalidParameter, "ExplicitChannelProfiles"}});
+
+        for (const auto& name : {"DeleteOnCreate", "ZeroCount", "MissingTabletConfig", "MissingPartitionConfig", "ZeroRetention",
+                                 "NegativeRetention", "TooLongRetention", "ZeroPartsPerTablet", "TooManyPartsPerTablet",
+                                 "TooManyChannels"}) {
+            TestDescribeResult(DescribePath(runtime, TStringBuilder() << "/MyRoot/" << name), {NLs::PathNotExist});
+        }
+    }
+
+    Y_UNIT_TEST(PersQueueGroupWriteSpeedLimit) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        constexpr ui64 excessiveWriteSpeed = (ui64(1) << 32) + 50 * 1024 * 1024;
+        const TString writeSpeed = ToString(excessiveWriteSpeed);
+
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
+            Name: "CreateTooFast"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig {
+                PartitionConfig {
+                    LifetimeSeconds: 3600
+                    WriteSpeedInBytesPerSecond: )" << writeSpeed << R"(
+                }
+            }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid write speed"}});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/CreateTooFast"), {NLs::PathNotExist});
+
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "AlterTooFast"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 3600 } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
+            Name: "AlterTooFast"
+            PQTabletConfig {
+                PartitionConfig {
+                    WriteSpeedInBytesPerSecond: )" << writeSpeed << R"(
+                }
+            }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Invalid write speed"}});
     }
 
     Y_UNIT_TEST(TopicMeteringMode) {
@@ -11275,6 +11949,120 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             { NKikimrScheme::StatusInvalidParameter });
     }
 
+    Y_UNIT_TEST(CreateTableRejectsZeroCompactionCountWithoutExplicitSizes) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        for (const auto* sizes : {"", "ExtraCompactionExpMaxSize: 200", "UpliftPartSize: 200"}) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                Name: "Table"
+                Columns { Name: "key" Type: "Uint32" }
+                KeyColumnNames: [ "key" ]
+                PartitionConfig {
+                    CompactionPolicy {
+                        Generation {
+                            GenerationId: 0
+                            SizeToCompact: 1000
+                            CountToCompact: 0
+                            %s
+                        }
+                    }
+                }
+            )", sizes), {{NKikimrScheme::StatusInvalidParameter,
+                          "CountToCompact must be nonzero"}});
+
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+        }
+    }
+
+    Y_UNIT_TEST(CreateTableAcceptsZeroCompactionCountWithExplicitSizes) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: [ "key" ]
+            PartitionConfig {
+                CompactionPolicy {
+                    Generation {
+                        GenerationId: 0
+                        SizeToCompact: 1000
+                        CountToCompact: 0
+                        ForceSizeToCompact: 20000
+                        ExtraCompactionExpMaxSize: 200
+                        UpliftPartSize: 200
+                    }
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::IsTable, NLs::Finished});
+        const auto policy = GetCompactionPolicy(runtime, TTestTxConfig::FakeHiveTablets, 1001);
+        UNIT_ASSERT_VALUES_EQUAL(policy->Generations.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(policy->Generations[0].CountToCompact, 0);
+        UNIT_ASSERT_VALUES_EQUAL(policy->Generations[0].ExtraCompactionExpMaxSize, 200);
+        UNIT_ASSERT_VALUES_EQUAL(policy->Generations[0].UpliftPartSize, 200);
+    }
+
+    Y_UNIT_TEST(CreateTableRejectsInterleavedGenerationTiers) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableDataTiering(true);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: [ "key" ]
+            PartitionConfig {
+                Tiers { Family { Name: "warm" Id: 42 } }
+                Tiers { Family { Name: "cold" Id: 7 } }
+                CompactionPolicy {
+                    Generation { GenerationId: 0 SizeToCompact: 1000 CountToCompact: 5 TierId: 42 }
+                    Generation { GenerationId: 1 SizeToCompact: 10000 CountToCompact: 5 TierId: 7 }
+                    Generation { GenerationId: 2 SizeToCompact: 100000 CountToCompact: 5 TierId: 42 }
+                }
+            }
+        )", {{NKikimrScheme::StatusInvalidParameter,
+              "generations of each tier must form a contiguous block"}});
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(CreateTableAcceptsOmittedAndExplicitDefaultGenerationTiers) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: [ "key" ]
+            PartitionConfig {
+                CompactionPolicy {
+                    Generation { GenerationId: 0 SizeToCompact: 1000 ForceSizeToCompact: 20000 }
+                    Generation { GenerationId: 1 SizeToCompact: 10000 CountToCompact: 5 ForceSizeToCompact: 200000 TierId: 0 }
+                    Generation { GenerationId: 2 SizeToCompact: 100000 CountToCompact: 5 ForceSizeToCompact: 2000000 TierId: 0 }
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::IsTable, NLs::Finished});
+        const auto policy = GetCompactionPolicy(runtime, TTestTxConfig::FakeHiveTablets, 1001);
+        UNIT_ASSERT_VALUES_EQUAL(policy->Generations.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(policy->Generations[0].CountToCompact, 5);
+        UNIT_ASSERT(!policy->Generations[0].TierId);
+        UNIT_ASSERT(policy->Generations[1].TierId);
+        UNIT_ASSERT_VALUES_EQUAL(*policy->Generations[1].TierId, 0);
+        UNIT_ASSERT(policy->Generations[2].TierId);
+        UNIT_ASSERT_VALUES_EQUAL(*policy->Generations[2].TierId, 0);
+    }
+
     Y_UNIT_TEST(AlterTableWithCompactionStrategies) { //+
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -12524,7 +13312,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
 
         runtime.GetAppData().AdministrationAllowedSIDs.push_back("true-root@builtin");
 
-        runtime.SetLogPriority(NKikimrServices::TX_DATASHARD, NActors::NLog::PRI_DEBUG);
+        TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::TX_DATASHARD, NActors::NLog::PRI_DEBUG);
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
               Name: "table"

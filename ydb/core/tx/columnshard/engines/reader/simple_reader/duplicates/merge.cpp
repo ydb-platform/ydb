@@ -14,7 +14,7 @@ private:
 
     void AddImpl(const ui64 portionId, const bool value) {
         auto* findFilter = Filters.FindPtr(portionId);
-        AFL_VERIFY(findFilter);
+        YDB_LOG_VERIFY(findFilter);
         findFilter->Add(value);
     }
 
@@ -37,14 +37,14 @@ public:
     }
 
     THashMap<ui64, NArrow::TColumnFilter>&& ExtractFilters() && {
-        AFL_VERIFY(!IsDone);
+        YDB_LOG_VERIFY(!IsDone);
         IsDone = true;
         return std::move(Filters);
     }
 
     void AddSource(const ui64 portionId) {
-        AFL_VERIFY(!IsDone);
-        AFL_VERIFY(Filters.emplace(portionId, NArrow::TColumnFilter::BuildAllowFilter()).second);
+        YDB_LOG_VERIFY(!IsDone);
+        YDB_LOG_VERIFY(Filters.emplace(portionId, NArrow::TColumnFilter::BuildAllowFilter()).second);
     }
 };
 
@@ -62,8 +62,13 @@ void TBuildDuplicateFilters::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/
 
     THashMap<TDuplicateMapInfo, NArrow::TColumnFilter> filters;
     for (const auto& interval : Context.GetIntervals()) {
-        for (auto&& [portionId, filter] : BuildFiltersOnInterval(interval, merger, columnData)) {
-            AFL_VERIFY(filters.emplace(TDuplicateMapInfo(Context.GetGlobalContext().GetMaxVersion(), TIntervalBordersView(interval.GetBegin().MakeView(), interval.GetEnd().MakeView()), portionId), std::move(filter)).second);
+        auto intervalFilters = BuildFiltersOnInterval(interval, merger, columnData);
+        if (intervalFilters.IsFail()) {
+            DoOnCannotExecute(intervalFilters.GetErrorMessage());
+            return;
+        }
+        for (auto&& [portionId, filter] : *intervalFilters) {
+            YDB_LOG_VERIFY(filters.emplace(TDuplicateMapInfo(Context.GetGlobalContext().GetMaxVersion(), TIntervalBordersView(interval.GetBegin().MakeView(), interval.GetEnd().MakeView()), portionId), std::move(filter)).second);
         }
     }
 
@@ -77,17 +82,23 @@ void TBuildDuplicateFilters::DoOnCannotExecute(const TString& reason) {
         new NPrivate::TEvFilterConstructionResult(TConclusionStatus::Fail(reason), Context.GetGlobalContext().MakeResultInFlightGuard()));
 }
 
-THashMap<ui64, NArrow::TColumnFilter> TBuildDuplicateFilters::BuildFiltersOnInterval(const TIntervalInfo& interval,
+TConclusion<THashMap<ui64, NArrow::TColumnFilter>> TBuildDuplicateFilters::BuildFiltersOnInterval(const TIntervalInfo& interval,
     NArrow::NMerger::TMergePartialStream& merger, const THashMap<ui64, std::shared_ptr<NArrow::TGeneralContainer>>& columnData) {
-    merger.SkipToBound(*interval.GetBegin().GetKey(), !interval.GetBegin().GetIsLast());
+    if (const auto skipped = merger.SkipToBound(*interval.GetBegin().GetKey(), !interval.GetBegin().GetIsLast()); skipped.IsFail()) {
+        return skipped.GetError();
+    }
 
-    AFL_VERIFY(!interval.IsEmpty());
+    YDB_LOG_VERIFY(!interval.IsEmpty());
     if (interval.IsExclusive()) {
         THashMap<ui64, NArrow::TColumnFilter> result;
         for (const auto& [portionId, _] : columnData) {
             result.emplace(portionId, NArrow::TColumnFilter::BuildAllowFilter());
         }
-        const ui64 recordsOnInterval = merger.SkipToBound(*interval.GetEnd().GetKey(), !interval.GetEnd().GetIsLast());
+        const auto skipped = merger.SkipToBound(*interval.GetEnd().GetKey(), !interval.GetEnd().GetIsLast());
+        if (skipped.IsFail()) {
+            return skipped.GetError();
+        }
+        const ui64 recordsOnInterval = *skipped;
         NArrow::TColumnFilter filter = NArrow::TColumnFilter::BuildAllowFilter();
         filter.Add(true, recordsOnInterval);
         result.insert_or_assign(interval.GetExclusivePortionId(), std::move(filter));

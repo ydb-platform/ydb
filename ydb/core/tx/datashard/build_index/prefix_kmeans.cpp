@@ -54,7 +54,7 @@ using namespace NKMeans;
  *     - Prefix: records the (prefix key, parent cluster ID) mapping
  */
 
-class TPrefixKMeansScan: public TActor<TPrefixKMeansScan>, public IActorExceptionHandler, public NTable::IScan {
+class TPrefixKMeansScan: public NActors::TActorWithExceptionHandler<TActor<TPrefixKMeansScan>>, public NTable::IScan {
 protected:
     using EState = NKikimrTxDataShard::EKMeansState;
 
@@ -80,7 +80,6 @@ protected:
     TBatchRowsUploader Uploader;
 
     TBufferData* LevelBuf = nullptr;
-    TBufferData* OutputBuf = nullptr;
     TBufferData* PrefixBuf = nullptr;
 
     ui32 Dimensions = 0;
@@ -112,6 +111,9 @@ protected:
     bool IsPrefixRowsValid = true;
 
     bool IsExhausted = false;
+    bool PendingPrefixMapping = false;
+    std::optional<size_t> NextCachedRow;
+    std::optional<NTable::TPos> NextLevelRow;
 
     TVector<NScheme::TTypeInfo> KeyTypes;
     TSerializedCellVec LastAckedKey;
@@ -120,7 +122,7 @@ protected:
     std::unique_ptr<IClusters> Clusters;
     Ydb::Table::VectorIndexSettings DeferredSettings;
     ui32 DeferredRounds = 0;
-    std::vector<std::pair<ui32, double>> TmpClusters;
+    TPostingWriter PostingWriter{Uploader, ScanSettings};
 
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType()
@@ -131,7 +133,7 @@ public:
     TPrefixKMeansScan(ui64 tabletId, const TUserTable& table, const NKikimrTxDataShard::TEvPrefixKMeansRequest& request,
         const TActorId& responseActorId, TAutoPtr<TEvDataShard::TEvPrefixKMeansResponse>&& response,
         std::unique_ptr<IClusters>&& clusters)
-        : TActor{&TThis::StateWork}
+        : TActorWithExceptionHandler{&TThis::StateWork}
         , Parent{request.GetChild()}
         , Child{Parent + 1}
         , State{EState::SAMPLE}
@@ -164,13 +166,15 @@ public:
         OutForeign = OverlapClusters > 1 && request.GetOverlapOutForeign();
 
         const auto& embedding = request.GetEmbeddingColumn();
-        TVector<TString> data{request.GetDataColumns().begin(), request.GetDataColumns().end()};
+        const auto dataColumns = MakeUploadDataColumns(table, embedding, request.GetDataColumns(),
+            request.GetIndexType(), request.GetSourcePrimaryKeyColumns());
+        TVector<TString> data{dataColumns.begin(), dataColumns.end()};
         for (auto & col: request.GetSourcePrimaryKeyColumns()) {
             data.push_back(col);
         }
         ScanTags = MakeScanTags(table, embedding, {data.begin(), data.end()}, toBuild, EmbeddingPos, DataPos);
         // tags: __ydb_foreign [embedding] data... sourcePK...
-        // DataPos always includes the embedding column
+        // Intermediate outputs and HNSW postings retain embeddings.
         DataColumnCount = ScanTags.size() - request.GetSourcePrimaryKeyColumns().size() - DataPos;
         Lead.To(ScanTags, {}, NTable::ESeek::Lower);
         if (request.HasKeyRange()) {
@@ -192,8 +196,8 @@ public:
         }
         {
             auto outputTypes = MakeOutputTypes(table, UploadState, embedding,
-                {data.begin(), data.begin()+request.GetDataColumns().size()}, request.GetSourcePrimaryKeyColumns(), OutForeign);
-            OutputBuf = Uploader.AddDestination(request.GetOutputName(), outputTypes);
+                dataColumns, request.GetSourcePrimaryKeyColumns(), OutForeign);
+            PostingWriter.SetOutput(Uploader.AddDestination(request.GetOutputName(), std::move(outputTypes)));
         }
         {
             auto types = GetAllTypes(table);
@@ -302,6 +306,14 @@ public:
             {"seekSequence", seq},
             {"debug", Debug()});
 
+        if (PostingWriter.HasPending() || !WritePrefixMapping() || (NextCachedRow && !ReplayPrefixRows(*NextCachedRow))) {
+            return EScan::Sleep;
+        }
+
+        if (NextLevelRow && !FormLevelRows(*NextLevelRow)) {
+            return EScan::Sleep;
+        }
+
         if (IsExhausted) {
             return Uploader.CanFinish()
                 ? EScan::Final
@@ -320,7 +332,7 @@ public:
 
         if (Prefix && !TCellVectorsEquals{}(Prefix.GetCells(), key.subspan(0, PrefixColumns))) {
             if (!FinishPrefix()) {
-                // scan current prefix rows with a new state again
+                // Seek again to replay the prefix or finish its level uploads.
                 return EScan::Reset;
             }
         }
@@ -331,7 +343,7 @@ public:
 
         if (IsFirstPrefixFeed && IsPrefixRowsValid) {
             PrefixRows.AddRow(key, *row);
-            if (PrefixRows.HasReachedLimits(ScanSettings)) {
+            if (HasReachedPrefixCacheLimits(PrefixRows, ScanSettings)) {
                 PrefixRows.Clear();
                 IsPrefixRowsValid = false;
             }
@@ -343,7 +355,7 @@ public:
             return EScan::Final;
         }
 
-        return Uploader.ShouldWaitUpload() ? EScan::Sleep : EScan::Feed;
+        return PostingWriter.HasPending() || Uploader.ShouldWaitUpload() ? EScan::Sleep : EScan::Feed;
     }
 
     EScan Exhausted() final
@@ -351,7 +363,7 @@ public:
         YDB_LOG_TRACE("Scan range exhausted",
             {"debug", Debug()});
 
-        if (!FinishPrefix()) {
+        if (!FinishPrefix() && !NextCachedRow && !NextLevelRow) {
             return EScan::Reset;
         }
 
@@ -396,6 +408,9 @@ protected:
         bool batchUploaded = Uploader.Handle(ev);
 
         if (Uploader.GetUploadStatus().IsSuccess()) {
+            if (!PostingWriter.Resume()) {
+                return;
+            }
             if (batchUploaded && PendingCheckpointKey.GetBuffer() && Uploader.AllFlushed()
                 && Uploader.GetUploadBytes() >= NextCheckpointAtBytes)
             {
@@ -437,7 +452,9 @@ protected:
         Child = Parent + 1;
         K = MaxClusters;
         State = EState::SAMPLE;
-        Lead.To(Prefix.GetCells(), NTable::ESeek::Upper); // seek to (prefix, inf)
+        Lead.Valid = true;
+        Lead.Key = TSerializedCellVec(Prefix.GetCells());
+        Lead.Relation = NTable::ESeek::Upper;
         Prefix = {};
         IsFirstPrefixFeed = true;
         IsPrefixRowsValid = true;
@@ -461,42 +478,52 @@ protected:
     bool FinishPrefix()
     {
         if (FinishPrefixImpl()) {
-            PendingCheckpointKey = Prefix;
-            StartNewPrefix();
             YDB_LOG_TRACE("Prefix K-means iteration finished",
                 {"debug", Debug()});
-            return true;
-        } else {
-            IsFirstPrefixFeed = false;
+            return FormLevelRows(0);
+        }
 
-            if (IsPrefixRowsValid) {
-                YDB_LOG_TRACE("Prefix K-means iteration incomplete, replaying cached rows",
-                    {"cachedPrefixRowCount", PrefixRows.GetRows()},
-                    {"debug", Debug()});
-                for (ui64 iteration = 0; ; iteration++) {
-                    for (const auto& [key, row_] : *PrefixRows.GetRowsData()) {
-                        TSerializedCellVec row(row_);
-                        Feed(key.GetCells(), row.GetCells());
-                    }
-                    if (FinishPrefixImpl()) {
-                        PendingCheckpointKey = Prefix;
-                        StartNewPrefix();
-                        YDB_LOG_TRACE("Prefix K-means iteration finished after replay",
-                            {"iteration", iteration},
-                            {"debug", Debug()});
-                        return true;
-                    } else {
-                        YDB_LOG_TRACE("Prefix K-means iteration still incomplete after replay",
-                            {"iteration", iteration},
-                            {"debug", Debug()});
-                    }
-                }
-            } else {
-                YDB_LOG_TRACE("Prefix K-means iteration incomplete, rescan required",
-                    {"debug", Debug()});
-            }
-
+        IsFirstPrefixFeed = false;
+        if (!IsPrefixRowsValid) {
+            YDB_LOG_TRACE("Prefix K-means iteration incomplete, rescan required",
+                {"debug", Debug()});
             return false;
+        }
+
+        YDB_LOG_TRACE("Prefix K-means iteration incomplete, replaying cached rows",
+            {"cachedPrefixRowCount", PrefixRows.GetRows()},
+            {"debug", Debug()});
+        return ReplayPrefixRows(0);
+    }
+
+    bool ReplayPrefixRows(size_t pos)
+    {
+        if (!WritePrefixMapping()) {
+            NextCachedRow = pos;
+            return false;
+        }
+
+        const auto& rows = *PrefixRows.GetRowsData();
+        for (;; pos = 0) {
+            for (; pos < rows.size(); ++pos) {
+                if (State == UploadState && Uploader.ShouldWaitUpload()) {
+                    NextCachedRow = pos;
+                    return false;
+                }
+                const auto& [key, value] = rows[pos];
+                TSerializedCellVec row(value);
+                Feed(key.GetCells(), row.GetCells());
+                if (PostingWriter.HasPending()) {
+                    NextCachedRow = pos + 1;
+                    return false;
+                }
+            }
+            NextCachedRow.reset();
+            if (FinishPrefixImpl()) {
+                YDB_LOG_TRACE("Prefix K-means iteration finished after replay",
+                    {"debug", Debug()});
+                return FormLevelRows(0);
+            }
         }
     }
 
@@ -522,11 +549,7 @@ protected:
                 // lets make single centroid for it
                 rows.resize(1);
             }
-            // Now we know that the prefix is correct, write {Prefix..., Parent} row to PrefixBuf
-            TVector<TCell> pk(::Reserve(Prefix.GetCells().size() + 1));
-            pk.insert(pk.end(), Prefix.GetCells().begin(), Prefix.GetCells().end());
-            pk.push_back(TCell::Make(Parent));
-            PrefixBuf->AddRow(pk, {});
+            PendingPrefixMapping = true;
             // Set clusters
             bool ok = Clusters->SetClusters(std::move(rows));
             Y_ENSURE(ok);
@@ -536,7 +559,6 @@ protected:
 
         if (State == EState::KMEANS) {
             if (Clusters->NextRound()) {
-                FormLevelRows();
                 State = UploadState;
                 return false; // do UPLOAD_*
             } else {
@@ -549,6 +571,25 @@ protected:
         }
 
         Y_ENSURE(false);
+        return true;
+    }
+
+    bool WritePrefixMapping()
+    {
+        if (!PendingPrefixMapping) {
+            return true;
+        }
+
+        const auto cells = Prefix.GetCells();
+        TVector<TCell> key(::Reserve(cells.size() + 1));
+        key.insert(key.end(), cells.begin(), cells.end());
+        key.push_back(TCell::Make(Parent));
+        while (!TryAddUploadRow(*PrefixBuf, ScanSettings, key, {})) {
+            if (!Uploader.TryFlushRows(*PrefixBuf)) {
+                return false;
+            }
+        }
+        PendingPrefixMapping = false;
         return true;
     }
 
@@ -626,18 +667,13 @@ protected:
             }
             return;
         }
-        Clusters->FindClusters(row.at(EmbeddingPos).AsBuf(), TmpClusters, OverlapClusters, OverlapRatio);
+        auto& matches = PostingWriter.GetMatches();
+        Clusters->FindClusters(row.at(EmbeddingPos).AsBuf(), matches, OverlapClusters, OverlapRatio);
+        std::optional<bool> firstForeign;
         if (OutForeign) {
-            bool foreign = false;
-            for (auto& [pos, distance]: TmpClusters) {
-                AddRowToDataWithForeign(*OutputBuf, Child + pos, sourcePk, dataColumns, origKey, foreign, distance, isPostingLevel);
-                foreign = true;
-            }
-        } else {
-            for (auto& [pos, _]: TmpClusters) {
-                AddRowToData(*OutputBuf, Child + pos, sourcePk, dataColumns, origKey, isPostingLevel);
-            }
+            firstForeign = false;
         }
+        PostingWriter.WriteRow(Child, sourcePk, dataColumns, origKey, isPostingLevel, firstForeign);
     }
 
     void FeedBuildToBuild(TArrayRef<const TCell> key, TArrayRef<const TCell> row)
@@ -650,14 +686,25 @@ protected:
         FeedFinal(row, row.Slice(DataPos+DataColumnCount), row.Slice(DataPos, DataColumnCount), key, true);
     }
 
-    void FormLevelRows()
+    bool FormLevelRows(NTable::TPos pos)
     {
         const bool isPostingLevel = UploadState == NKikimrTxDataShard::UPLOAD_BUILD_TO_POSTING;
 
-        for (NTable::TPos pos = 0; const auto& row : Clusters->GetClusters()) {
-            AddRowToLevel(*LevelBuf, Parent, Child + pos, row, isPostingLevel);
-            ++pos;
+        if (Clusters) {
+            const auto& centroids = Clusters->GetClusters();
+            while (pos < centroids.size()) {
+                if (TryAddRowToLevel(*LevelBuf, ScanSettings, Parent, Child + pos, centroids[pos], isPostingLevel)) {
+                    ++pos;
+                } else if (!Uploader.TryFlushRows(*LevelBuf)) {
+                    NextLevelRow = pos;
+                    return false;
+                }
+            }
         }
+        NextLevelRow.reset();
+        PendingCheckpointKey = Prefix;
+        StartNewPrefix();
+        return true;
     }
 };
 
@@ -668,6 +715,8 @@ public:
         , Ev(std::move(ev))
     {
     }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext&, const TActorContext& ctx) final
     {
@@ -753,8 +802,8 @@ void TDataShard::HandleSafe(TEvDataShard::TEvPrefixKMeansRequest::TPtr& ev, cons
             badRequest("Wrong upload");
         }
 
-        if (request.GetK() < 2) {
-            badRequest("Should be requested partition on at least two rows");
+        if (request.GetK() == 0) {
+            badRequest("Should be requested at least one cluster");
         }
 
         if (!request.GetLevelName()) {
@@ -818,4 +867,3 @@ void TDataShard::HandleSafe(TEvDataShard::TEvPrefixKMeansRequest::TPtr& ev, cons
 
 
 #undef YDB_LOG_THIS_FILE_COMPONENT
-

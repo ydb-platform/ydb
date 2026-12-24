@@ -185,6 +185,9 @@ public:
             }
 
             if (auto reportStatsSettings = RuntimeSettings.ReportStatsSettings) {
+                if (reportStatsSettings->DelayFirstReport) {
+                    LastSendStatsTime = NActors::TActivationContext::Monotonic();
+                }
                 if (reportStatsSettings->MaxInterval) {
                     CA_LOG_D("Set periodic stats " << reportStatsSettings->MaxInterval << ", has checkpoints: " << (Checkpoints ? "true" : "false"));
                     this->Schedule(reportStatsSettings->MaxInterval, new NActors::TEvents::TEvWakeup(EEvWakeupTag::PeriodicStatsTag));
@@ -221,9 +224,19 @@ protected:
         NWilson::TTraceId traceId = {},
         TIntrusivePtr<NActors::TProtoArenaHolder> arena = nullptr,
         const TGUCSettings::TPtr& GUCSettings = nullptr)
+        : TDqComputeActorBase(executerId, txId, TDqTaskSettings(task, std::move(arena)), std::move(asyncIoFactory),
+            functionRegistry, settings, memoryLimits, ownMemoryQuota, passExceptions, taskCounters, std::move(traceId), GUCSettings)
+    {}
+
+    TDqComputeActorBase(const NActors::TActorId& executerId, const TTxId& txId, TDqTaskSettings&& task,
+        IDqAsyncIoFactory::TPtr asyncIoFactory,
+        const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
+        const TComputeRuntimeSettings& settings, const TComputeMemoryLimits& memoryLimits,
+        bool ownMemoryQuota, bool passExceptions, const ::NMonitoring::TDynamicCounterPtr& taskCounters,
+        NWilson::TTraceId traceId, const TGUCSettings::TPtr& GUCSettings = nullptr)
         : ExecuterId(executerId)
         , TxId(txId)
-        , Task(task, std::move(arena))
+        , Task(std::move(task))
         , CoreRuntimeSettings(DeserializeRuntimeSettingsFromProto(Task.GetProgram().GetRuntimeSettings()))
         , RuntimeSettings(settings)
         , MemoryLimits(memoryLimits)
@@ -289,11 +302,17 @@ protected:
 
     void InitializeLogPrefix() {
         TStringBuilder prefixBuilder;
-        prefixBuilder << "SelfId: " << this->SelfId() << ", TxId: " << TxId << ", task: " << Task.GetId() << ". ";
-        if (RequestContext) {
-            prefixBuilder << "Ctx: " << *RequestContext << ". ";
+        prefixBuilder << "SelfId: " << this->SelfId();
+        const size_t selfIdEnd = prefixBuilder.size();
+        if (LogPrefix.empty()) {
+            prefixBuilder << ", TxId: " << TxId << ", task: " << Task.GetId() << ". Ctx: "
+                << TRequestContext(Task.GetRequestContext()) << ". ";
+        } else {
+            // Registration only changes SelfId; reuse the already formatted suffix.
+            prefixBuilder << TStringBuf(LogPrefix).SubStr(LogPrefixSelfIdEnd);
         }
         LogPrefix = std::move(prefixBuilder);
+        LogPrefixSelfIdEnd = selfIdEnd;
 
         WatermarksTracker.SetLogPrefix(LogPrefix);
         WatermarkGeneratorTracker.SetLogPrefix(LogPrefix);
@@ -1803,6 +1822,17 @@ protected:
                 }
                 ExtraMonitoringInfo(str, cgi);
 
+                for (const auto& [id, source] : SourcesMap) {
+                    if (source.AsyncInput) {
+                        const auto debugInfo = source.AsyncInput->GetDebugInfo();
+                        if (!debugInfo.empty()) {
+                            str << Endl << "  Source Id: " << id
+                                << " Type: " << NHtml::EscapeText(source.Type) << Endl
+                                << NHtml::EscapeText(debugInfo);
+                        }
+                    }
+                }
+
                 COLLAPSED_BUTTON_CONTENT("ProcessOutputsState", TStringBuilder() << "ProcessOutputsState: " << ProcessOutputsState.LastRunTime << ' ' << ProcessOutputsState.LastRunStatus) {
                     str << "  Inflight: " << ProcessOutputsState.Inflight << Endl;
                     str << "  ChannelsReady: " << ProcessOutputsState.ChannelsReady << Endl;
@@ -2027,7 +2057,9 @@ protected:
         NDqProto::TWatermark watermark;
         NDqProto::TCheckpoint checkpoint;
 
-        const ui64 dataSize = !outputInfo.Finished ? sink->Pop(dataBatch, bytes) : 0;
+        // Row capacity limits data only. Control records can still be popped at the head of the queue.
+        const ui64 freeRows = outputInfo.AsyncOutput->GetFreeRows();
+        const ui64 dataSize = !outputInfo.Finished && freeRows ? sink->Pop(dataBatch, bytes, freeRows) : 0;
         const bool hasWatermark = sink->Pop(watermark);
         const bool hasCheckpoint = sink->Pop(checkpoint);
         if (!dataSize && !hasCheckpoint) {
@@ -2508,8 +2540,6 @@ protected:
             OutputChannelSize->Add(OutputChannelsMap.size() * MemoryLimits.ChannelBufferSize);
         }
 
-        RequestContext = MakeIntrusive<NYql::NDq::TRequestContext>(Task.GetRequestContext());
-
         InitializeLogPrefix(); // note: SelfId is not initialized here
     }
 
@@ -2912,6 +2942,7 @@ protected:
     // TODO(atarasov5): Resolve naming similarity between RuntimeSettings and CoreRuntimeSettings.
     TRuntimeSettings::TConstPtr CoreRuntimeSettings;
     TString LogPrefix;
+    size_t LogPrefixSelfIdEnd = 0;
     const TComputeRuntimeSettings RuntimeSettings;
     TComputeMemoryLimits MemoryLimits;
     const IDqAsyncIoFactory::TPtr AsyncIoFactory;
@@ -2928,7 +2959,6 @@ protected:
     THashMap<ui64, TAsyncOutputTransformInfo> OutputTransformsMap; // Output index -> Transforms info
     bool ResumeEventScheduled = false;
     NDqProto::EComputeState State;
-    TIntrusivePtr<NYql::NDq::TRequestContext> RequestContext;
     ui64 ComputeActorElapsedTicks = 0;
     ui64 TaskRunnerActorElapsedTicks = 0;
 

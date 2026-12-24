@@ -1,9 +1,12 @@
 #include "ydb_admin.h"
 
+#include "ydb_database.h"
 #include "ydb_database_attribute.h"
 #include "ydb_dynamic_config.h"
+#include "ydb_maintenance.h"
 #include "ydb_node_config.h"
 #include "ydb_storage_config.h"
+#include "ydb_tablet.h"
 #include "ydb_cluster.h"
 
 #include <ydb/public/lib/ydb_cli/common/command_utils.h>
@@ -26,6 +29,7 @@ public:
         : TClientCommandTree("node", {}, "Node-wide administration")
     {
         AddCommand(std::make_unique<NNodeConfig::TCommandNodeConfig>());
+        NMaintenance::AddNodeCommands(*this);
     }
 };
 
@@ -38,6 +42,7 @@ public:
         AddCommand(std::make_unique<TCommandDatabaseDump>());
         AddCommand(std::make_unique<TCommandDatabaseRestore>());
         AddCommand(std::make_unique<TCommandDatabaseAttribute>());
+        AddDatabaseManagementCommands(*this);
     }
 };
 
@@ -61,6 +66,9 @@ void TCommandDatabaseDump::Parse(TConfig& config) {
 }
 
 int TCommandDatabaseDump::Run(TConfig& config) {
+    if (!config.Database.empty() && !config.Database.StartsWith('/')) {
+        throw TMisuseException() << "Backup commands require an absolute database path.";
+    }
     auto log = std::make_shared<TLog>(CreateLogBackend("cerr", VerbosityLevelToELogPriorityChatty(config.VerbosityLevel)));
     log->SetFormatter(GetPrefixLogFormatter(""));
 
@@ -94,6 +102,9 @@ void TCommandDatabaseRestore::Parse(TConfig& config) {
 }
 
 int TCommandDatabaseRestore::Run(TConfig& config) {
+    if (!config.Database.empty() && !config.Database.StartsWith('/')) {
+        throw TMisuseException() << "Backup commands require an absolute database path.";
+    }
     auto log = std::make_shared<TLog>(CreateLogBackend("cerr", VerbosityLevelToELogPriorityChatty(config.VerbosityLevel)));
     log->SetFormatter(GetPrefixLogFormatter(""));
 
@@ -122,6 +133,7 @@ TCommandAdmin::TCommandAdmin()
     AddHiddenCommand(std::make_unique<NStorageConfig::TCommandStorageConfig>(false));
     AddCommand(std::make_unique<NCluster::TCommandCluster>());
     AddCommand(std::make_unique<TCommandNode>());
+    AddCommand(std::make_unique<TCommandTablet>());
     AddCommand(std::make_unique<TCommandDatabase>());
 }
 

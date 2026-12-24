@@ -1,8 +1,12 @@
 #include "distconf.h"
 #include "distconf_invoke.h"
+#include <ydb/core/blob_depot/config.h>
+#include <ydb/core/blob_depot/s3_route.h>
 #include <contrib/libs/xxhash/xxhash.h>
 #include <google/protobuf/util/message_differencer.h>
+#include <util/string/split.h>
 
+#include <algorithm>
 #include <array>
 
 namespace NKikimr::NStorage {
@@ -52,6 +56,18 @@ namespace NKikimr::NStorage {
             }
         }
 
+        // persist the bridge config setting of local lease confirmation; the grants are issued before commit
+        void ApplyLocalLeaseConfirmation(const NKikimrConfig::TBridgeConfig& bridgeConfig,
+                NKikimrBridge::TClusterStateDetails *details, NKikimrBridge::TPileRegistry *registry) {
+            if (!bridgeConfig.GetEnableLocalLeaseConfirmation()) {
+                details->ClearLocalGetBlock();
+                return;
+            }
+            details->MutableLocalGetBlock();
+            // nodes not keeping pile leases must not be the ones to change their states, even after this is disabled
+            registry->SetRequiredFeatureLevel(Max<ui32>(registry->GetRequiredFeatureLevel(), BridgeFeatureLevelLocalLeases));
+        }
+
     } // anonymous
 
     bool TDistributedConfigKeeper::UpdateBridgeConfig(NKikimrBlobStorage::TStorageConfig *config) {
@@ -96,6 +112,7 @@ namespace NKikimr::NStorage {
                         &NKikimrBridge::TClusterStateDetails::TPileSyncState::GetBridgePileId);
                     if (std::ranges::find(switchedPileIds, pileId) != switchedPileIds.end()) {
                         pss.SetBecameUnsyncedGeneration(generation); // BSC resets parts of its groups in the pile
+                        pss.SetFromHotStandby(false); // the writers have skipped the pile while it was NOT_SYNCHRONIZED_1
                         // and has to report them synced anew: BSC may have reported the pile synced while it was out,
                         // when no group needed syncing in it, and groups created since then have parts there too
                         pss.SetUnsyncedBSC(true);
@@ -108,7 +125,7 @@ namespace NKikimr::NStorage {
             // BridgeConfig, so pile ids stay the same
             if (auto *details = config->MutableClusterStateDetails(); !details->HasPileRegistry() && Cfg &&
                     Cfg->BridgeConfig) {
-                auto registry = NBridge::MakeImpliedPileRegistry(*Cfg->BridgeConfig);
+                auto registry = NBridge::MakePileNameRegistry(*Cfg->BridgeConfig);
                 if (!NBridge::ValidatePileRegistry(registry, *clusterState)) {
                     details->MutablePileRegistry()->Swap(&registry);
                     changes = true;
@@ -125,14 +142,70 @@ namespace NKikimr::NStorage {
             return std::nullopt;
         } else if (const auto& details = config.GetClusterStateDetails(); details.HasPileRegistry()) {
             return details.GetPileRegistry();
-        } else {
-            return NBridge::MakeImpliedPileRegistry(*bridgeConfig);
+        } else if (const auto& record = config.GetBridgeRollback(); !config.HasClusterState() && record.HasPileName() &&
+                bridgeConfig->PilesSize() != 1) {
+            // the cluster has had several piles before being rolled back, and this process was started with their bridge
+            // config; the original pile is the only one of the cluster that is not bridged anymore
+            for (const auto& pile : bridgeConfig->GetPiles()) {
+                if (pile.GetName() == record.GetPileName()) {
+                    NKikimrConfig::TBridgeConfig single;
+                    single.AddPiles()->CopyFrom(pile);
+                    return NBridge::MakeImpliedPileRegistry(single);
+                }
+            }
         }
+        // A cluster bridged before registries were persisted has regular piles regardless of proposed startup settings.
+        return config.HasClusterState() ? NBridge::MakePileNameRegistry(*bridgeConfig)
+            : NBridge::MakeImpliedPileRegistry(*bridgeConfig);
+    }
+
+    std::optional<TString> ValidateBackupPileConfig(NKikimrBridge::EPileType type,
+            const NKikimrBridge::TBackupPileConfig *backup) {
+        if (type == NKikimrBridge::REGULAR && !backup) {
+            return std::nullopt;
+        }
+        if (type != NKikimrBridge::BACKUP || !backup) {
+            return "backup settings must be present exactly for piles of type BACKUP";
+        }
+        if (!backup->HasS3() || !backup->GetS3().HasAsyncMode()) {
+            return "a backup pile requires an asynchronous S3 backend";
+        }
+        const auto& s3 = backup->GetS3().GetSettings();
+        if (s3.HasAccessKey() || s3.HasSecretKey() || s3.HasSecretableAccessKey() || s3.HasSecretableSecretKey()) {
+            return "set S3 credentials for a backup pile with 'ydb -y admin cluster bridge set-s3-keys --pile <pile> --from-stdin'";
+        }
+        if (const auto err = NBlobDepot::ValidateDataCooling(backup->GetS3())) {
+            return TString(*err);
+        }
+        for (TStringBuf segment : StringSplitter(s3.GetObjectKeyPattern()).Split('/')) {
+            if (segment == "." || segment == "..") {
+                return "The effective S3 key prefix must not contain dot segments";
+            }
+        }
+
+        ui64 channels = 0;
+        bool hasData = false;
+        for (const auto& profile : backup->GetChannelProfiles()) {
+            if (!profile.GetStoragePoolName() || profile.HasStoragePoolKind() || !profile.GetCount()) {
+                return "each backup channel profile requires a storage pool name and positive count";
+            }
+            const bool system = profile.GetChannelKind() == NKikimrBlobDepot::TChannelKind::System;
+            if ((channels < 2) != system || (system && channels + profile.GetCount() > 2)) {
+                return "backup channel profiles must begin with two System channels";
+            }
+            channels += profile.GetCount();
+            hasData |= profile.GetChannelKind() == NKikimrBlobDepot::TChannelKind::Data;
+        }
+        if (!hasData || channels > 256) {
+            return "backup channel profiles require a Data channel and at most 256 channels";
+        }
+        return std::nullopt;
     }
 
     std::optional<TString> UpdatePileRegistry(const NKikimrConfig::TBridgeConfig& bridgeConfig,
             NKikimrBlobStorage::TStorageConfig *config, const NKikimrConfig::TBridgeConfig *localBridgeConfig,
-            const NKikimrConfig::TBridgeConfig *currentBridgeConfig, bool *pileListChanged) {
+            const NKikimrConfig::TBridgeConfig *currentBridgeConfig, bool *pileListChanged,
+            ui32 *levelBeforeLocalLeases) {
         *pileListChanged = false;
         if (!config->HasClusterState()) {
             return std::nullopt; // the cluster is not bridged one yet, pile ids are not persisted anywhere
@@ -143,23 +216,67 @@ namespace NKikimr::NStorage {
         } else if (!bridgeConfig.PilesSize()) {
             return "bridged cluster can't run without bridge config";
         }
+        for (const auto& pile : bridgeConfig.GetPiles()) {
+            if (const auto error = ValidateBackupPileConfig(pile.GetType(), pile.HasBackup() ? &pile.GetBackup() : nullptr)) {
+                return TStringBuilder() << "pile '" << pile.GetName() << "': " << *error;
+            }
+        }
         auto next = NBridge::AssignPileIds(*registry, bridgeConfig);
         auto equals = google::protobuf::util::MessageDifferencer::Equals;
         // nodes running older versions take pile ids from positions of piles in their BridgeConfig, so they can't run
         // with the list of piles changed or reordered; the change is the one of pile ids, or of positions of piles
         // (against the ones in the current config, or the ones matching pile ids when it is unknown)
-        const auto implied = NBridge::MakeImpliedPileRegistry(bridgeConfig);
-        auto positions = next; // flags of the registry and settings of piles are not a matter of positions
-        positions.ClearPileListChanged();
-        positions.ClearRequiredFeatureLevel();
-        for (auto& pile : *positions.MutablePiles()) {
-            pile.ClearAddedGeneration();
+        const auto samePileNames = [](const auto& lhs, const auto& rhs) {
+            return std::ranges::equal(lhs.GetPiles(), rhs.GetPiles(), [](const auto& a, const auto& b) {
+                return a.HasName() == b.HasName() && a.GetName() == b.GetName();
+            });
+        };
+        *pileListChanged = !samePileNames(next, *registry) || (currentBridgeConfig
+            ? !samePileNames(bridgeConfig, *currentBridgeConfig) : !samePileNames(bridgeConfig, *registry));
+
+        for (int i = 0; i < next.GetPiles().size(); ++i) {
+            auto& pile = *next.MutablePiles(i);
+            if (pile.GetType() == NKikimrBridge::BACKUP) {
+                if (!pile.GetBackupDefinitionGeneration()) {
+                    pile.SetBackupDefinitionGeneration(config->GetGeneration() + 1);
+                }
+                next.SetRequiredFeatureLevel(Max<ui32>(next.GetRequiredFeatureLevel(), BridgeFeatureLevelBackupPile));
+            }
+            if (i >= registry->GetPiles().size() || !pile.HasName()) {
+                continue;
+            }
+            const auto& prev = registry->GetPiles(i);
+            const bool provisioned = config->GetClusterState().GetPerPileState(i) != NKikimrBridge::TClusterState::INACTIVE;
+            if (!provisioned || !prev.HasName() || prev.GetName() != pile.GetName()) {
+                continue;
+            }
+            if (prev.GetType() != pile.GetType()) {
+                return TStringBuilder() << "can't change type of provisioned pile '" << pile.GetName() << "'";
+            }
+            if (pile.GetType() == NKikimrBridge::BACKUP) {
+                auto oldProfile = prev.GetBackup();
+                auto newProfile = pile.GetBackup();
+                oldProfile.ClearS3();
+                newProfile.ClearS3();
+                if (!equals(oldProfile, newProfile)) {
+                    return TStringBuilder() << "can't change channel profiles of provisioned backup pile '" << pile.GetName() << "'";
+                }
+                const auto& oldS3 = prev.GetBackup().GetS3();
+                const auto& newS3 = pile.GetBackup().GetS3();
+                if (oldS3.GetSettings().GetBucket() != newS3.GetSettings().GetBucket() ||
+                        NBlobDepot::MakeS3BasePath(oldS3.GetSettings(), "depot") != NBlobDepot::MakeS3BasePath(newS3.GetSettings(), "depot")) {
+                    return TStringBuilder() << "changing bucket or prefix requires migrating the objects in pile '" << pile.GetName() << "'";
+                }
+                if (!equals(NBlobDepot::GetS3Route(oldS3), NBlobDepot::GetS3Route(newS3))) {
+                    return TStringBuilder() << "use dstool group update-s3 --backup-pile to change the S3 route of provisioned pile '" << pile.GetName() << "'";
+                }
+            }
         }
-        *pileListChanged = !equals(next, *registry) || !equals(implied, currentBridgeConfig
-            ? NBridge::MakeImpliedPileRegistry(*currentBridgeConfig)
-            : positions);
         if (*pileListChanged && config->GetClusterStateDetails().GetBscConversionPending()) {
             return "list of bridge piles can't be changed until BSC finishes conversion of the cluster";
+        } else if (*pileListChanged && NBridge::IsRollbackPending(config->GetClusterStateDetails())) {
+            // the original pile has to stay the only one until the cluster state goes away
+            return "list of bridge piles can't be changed while the cluster is being rolled back";
         } else if (auto error = NBridge::ApplyPileRegistryChange(*registry, next, config->MutableClusterState())) {
             return error;
         }
@@ -180,6 +297,10 @@ namespace NKikimr::NStorage {
         if (config->GetBlobStorageConfig().StoragePoolPileOverridesSize()) {
             next.SetRequiredFeatureLevel(Max<ui32>(next.GetRequiredFeatureLevel(), BridgeFeatureLevelPileOverrides));
         }
+        if (levelBeforeLocalLeases) {
+            *levelBeforeLocalLeases = next.GetRequiredFeatureLevel();
+        }
+        ApplyLocalLeaseConfirmation(bridgeConfig, details, &next);
         config->MutableClusterStateDetails()->MutablePileRegistry()->Swap(&next);
         return std::nullopt;
     }
@@ -192,30 +313,59 @@ namespace NKikimr::NStorage {
             return; // some cluster state has been already defined
         }
 
-        config->MutableClusterState()->CopyFrom(NBridge::MakeInitialClusterState(cfg.BridgeConfig->PilesSize()));
-        *config->MutableClusterStateDetails()->MutablePileRegistry() = NBridge::MakeImpliedPileRegistry(*cfg.BridgeConfig);
+        auto *state = config->MutableClusterState();
+        *state = NBridge::MakeInitialClusterState(cfg.BridgeConfig->PilesSize());
+        auto *registry = config->MutableClusterStateDetails()->MutablePileRegistry();
+        *registry = NBridge::MakeImpliedPileRegistry(*cfg.BridgeConfig);
         if (config->GetBlobStorageConfig().StoragePoolPileOverridesSize()) {
-            config->MutableClusterStateDetails()->MutablePileRegistry()->SetRequiredFeatureLevel(BridgeFeatureLevelPileOverrides);
+            registry->SetRequiredFeatureLevel(BridgeFeatureLevelPileOverrides);
         }
+        bool primarySet = false;
+        for (int i = 0; i < cfg.BridgeConfig->GetPiles().size(); ++i) {
+            if (cfg.BridgeConfig->GetPiles(i).GetType() == NKikimrBridge::BACKUP) {
+                state->SetPerPileState(i, NKikimrBridge::TClusterState::INACTIVE);
+                registry->MutablePiles(i)->SetBackupDefinitionGeneration(1);
+                registry->SetRequiredFeatureLevel(BridgeFeatureLevelBackupPile);
+            } else if (!primarySet) {
+                const auto pileId = TBridgePileId::FromPileIndex(i);
+                pileId.CopyToProto(state, &NKikimrBridge::TClusterState::SetPrimaryPile);
+                pileId.CopyToProto(state, &NKikimrBridge::TClusterState::SetPromotedPile);
+                primarySet = true;
+            }
+        }
+        if (!primarySet) {
+            // With backup-only YAML a fresh node must reach an existing peer to learn the committed pile states.
+            std::ranges::fill(*state->MutablePerPileState(), NKikimrBridge::TClusterState::SYNCHRONIZED);
+        }
+        auto *details = config->MutableClusterStateDetails();
         if (cfg.BridgeConfig->GetEnableNonUniformStorage()) {
-            auto *details = config->MutableClusterStateDetails();
             details->SetNonUniformStorageEnabled(true);
             details->MutablePileRegistry()->SetRequiredFeatureLevel(Max<ui32>(
                 details->GetPileRegistry().GetRequiredFeatureLevel(), BridgeFeatureLevelNonUniformStorage));
         }
+        ApplyLocalLeaseConfirmation(*cfg.BridgeConfig, details, registry);
     }
 
-    std::optional<TString> TDistributedConfigKeeper::TransformConfigBeforeCommit(NKikimrBlobStorage::TStorageConfig *config) {
+    std::optional<TString> TDistributedConfigKeeper::TransformConfigBeforeCommit(NKikimrBlobStorage::TStorageConfig *config,
+            const NKikimrBlobStorage::TStorageConfig& prev) {
         if (auto error = CheckSynchronizedPiles(config)) { // can change cluster state
             return error;
-        } else if (auto error = UpdateClusterStateGeneration(config)) { // transforms cluster state change into unsynced history
+        } else if (auto error = UpdateClusterStateGeneration(config, prev)) { // transforms cluster state change into unsynced history
             return error;
-        } else if (auto error = TrimHistoryEntries(config)) { // trims unsynced history entries
+        } else if (auto error = TrimHistoryEntries(config, prev)) { // trims unsynced history entries
             return error;
-        } else if (auto error = UpdateBridgeGroupStateGenerations(config)) { // needs final cluster state generation
+        } else if (auto error = UpdateBridgeGroupStateGenerations(config, prev)) { // needs final cluster state generation
             return error;
         } else if (auto error = ExtractStateStorageConfig(config)) { // extract final state storage config
             return error;
+        }
+        if (config->GetClusterStateDetails().HasLocalGetBlock()) { // needs final cluster state and static groups
+            const auto grants = NBridge::MakeLocalLeaseGrants(prev, *config);
+            auto *piles = config->MutableClusterStateDetails()->MutableLocalGetBlock()->MutablePiles();
+            piles->Clear();
+            for (const auto& grant : grants) {
+                piles->Add()->CopyFrom(grant);
+            }
         }
         return std::nullopt;
     }
@@ -258,13 +408,30 @@ namespace NKikimr::NStorage {
         return std::nullopt;
     }
 
-    std::optional<TString> TDistributedConfigKeeper::UpdateClusterStateGeneration(NKikimrBlobStorage::TStorageConfig *config) {
-        if (config->HasClusterState() && (!config->GetPrevConfig().GetGeneration() ||
-                !config->GetPrevConfig().HasClusterState() || // conversion from non-bridged cluster
-                !NBridge::IsSameClusterState(config->GetClusterState(), config->GetPrevConfig().GetClusterState()))) {
+    std::optional<TString> TDistributedConfigKeeper::UpdateClusterStateGeneration(NKikimrBlobStorage::TStorageConfig *config,
+            const NKikimrBlobStorage::TStorageConfig& prev) {
+        // enabling local lease confirmation starts a new cluster state too: its grants trust only the group states made for
+        // it, and BSC making them knows the grants and fences the parts that stop getting blocks
+        const bool localLeasesEnabled = config->GetClusterStateDetails().HasLocalGetBlock() &&
+            !prev.GetClusterStateDetails().HasLocalGetBlock();
+        if (config->HasClusterState() && (!prev.GetGeneration() || !prev.HasClusterState() || localLeasesEnabled ||
+                !NBridge::IsSameClusterState(config->GetClusterState(), prev.GetClusterState()))) {
             // update cluster state generation if something has changed
+            // the cluster bridged again goes on with the generations of the one rolled back, so that they don't repeat
+            // (requests expecting the generation, nodes of piles removed then knowing newer ones)
+            ui64 prevGeneration = 0;
+            if (prev.HasClusterState()) {
+                prevGeneration = prev.GetClusterState().GetGeneration();
+            } else if (const auto& record = prev.GetBridgeRollback(); record.HasClusterStateGeneration()) {
+                prevGeneration = record.GetClusterStateGeneration();
+            } else if (prev.HasBridgeRollback()) {
+                // the record of an older version has no generation; the cluster state generation grows by one at most
+                // with each commit of the storage config, starting from one at the conversion, so it never exceeds the
+                // generation of the storage config
+                prevGeneration = prev.GetGeneration();
+            }
             auto *clusterState = config->MutableClusterState();
-            clusterState->SetGeneration(config->GetPrevConfig().GetClusterState().GetGeneration() + 1);
+            clusterState->SetGeneration(prevGeneration + 1);
             UpdateClusterStateGuid(clusterState);
 
             auto *entry = config->MutableClusterStateDetails()->AddUnsyncedHistory();
@@ -281,15 +448,16 @@ namespace NKikimr::NStorage {
         return std::nullopt;
     }
 
-    std::optional<TString> TDistributedConfigKeeper::TrimHistoryEntries(NKikimrBlobStorage::TStorageConfig *config) {
+    std::optional<TString> TDistributedConfigKeeper::TrimHistoryEntries(NKikimrBlobStorage::TStorageConfig *config,
+            const NKikimrBlobStorage::TStorageConfig& prev) {
         if (config->HasClusterStateDetails()) {
             auto *details = config->MutableClusterStateDetails();
             auto *history = details->MutableUnsyncedHistory();
 
             Y_DEBUG_ABORT_UNLESS(config->HasClusterState());
             const auto& clusterState = config->GetClusterState();
+            const auto& prevClusterState = prev.GetClusterState();
 
-            // filter out unsynced piles from config (they become synced when they are the part of the quorum)
             int maxFullySyncedIndex = -1;
             for (int i = 0; i < history->size(); ++i) {
                 auto *unsyncedPiles = history->Mutable(i)->MutableUnsyncedPiles();
@@ -297,15 +465,16 @@ namespace NKikimr::NStorage {
                     const auto unsyncedBridgePileId = TBridgePileId::FromProto(unsyncedPiles,
                         &std::decay_t<decltype(*unsyncedPiles)>::at, j);
                     const auto state = NBridge::GetPileState(clusterState, unsyncedBridgePileId);
+                    const auto prevState = NBridge::GetPileState(prevClusterState, unsyncedBridgePileId);
                     if (state == NKikimrBridge::TClusterState::INACTIVE ||
-                            NBridge::PileStateTraits(state).RequiresConfigQuorum) {
-                        // this pile is a part of quorum we expect to obtain, so it will be config-synced, or it is not
-                        // a part of the cluster anymore and it won't ever need this history
+                            (NBridge::PileStateTraits(state).RequiresConfigQuorum &&
+                                NBridge::PileStateTraits(prevState).RequiresConfigQuorum)) {
                         unsyncedPiles->SwapElements(j--, unsyncedPiles->size() - 1);
                         unsyncedPiles->RemoveLast();
                     }
                 }
-                if (unsyncedPiles->empty()) {
+                if (unsyncedPiles->empty() && history->Get(i).GetClusterState().GetGeneration()
+                        <= prevClusterState.GetGeneration()) {
                     maxFullySyncedIndex = i;
                 }
             }
@@ -318,12 +487,12 @@ namespace NKikimr::NStorage {
     }
 
     std::optional<TString> TDistributedConfigKeeper::UpdateBridgeGroupStateGenerations(
-            NKikimrBlobStorage::TStorageConfig *config) {
+            NKikimrBlobStorage::TStorageConfig *config, const NKikimrBlobStorage::TStorageConfig& prev) {
         if (!config->HasClusterState()) {
             return std::nullopt;
         }
         THashMap<TGroupId, ui32> prevGenerations;
-        for (const auto& group : config->GetPrevConfig().GetBlobStorageConfig().GetServiceSet().GetGroups()) {
+        for (const auto& group : prev.GetBlobStorageConfig().GetServiceSet().GetGroups()) {
             prevGenerations.emplace(TGroupId::FromProto(&group, &NKikimrBlobStorage::TGroupInfo::GetGroupID),
                 group.GetGroupGeneration());
         }
@@ -376,6 +545,10 @@ namespace NKikimr::NStorage {
                             switch (clusterState.GetPerPileState(pileId.GetPileIndex())) {
                                 case NKikimrBridge::TClusterState::DISCONNECTED:
                                 case NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1:
+                                case NKikimrBridge::TClusterState::SUSPENDED:
+                                    // A suspended pile has left the data quorum. Its metadata replicas must not
+                                    // prevent CMS and the other tablets from booting to finish the takedown.
+                                case NKikimrBridge::TClusterState::HOT_STANDBY:
                                     state = T::DISCONNECTED;
                                     break;
 
@@ -384,7 +557,6 @@ namespace NKikimr::NStorage {
                                     break;
 
                                 case NKikimrBridge::TClusterState::SYNCHRONIZED:
-                                case NKikimrBridge::TClusterState::SUSPENDED:
                                     state = T::SYNCHRONIZED;
                                     break;
 
@@ -417,10 +589,25 @@ namespace NKikimr::NStorage {
             return "cluster is already bridged one";
         } else if (bridgeConfig.PilesSize() != 1) {
             return "BridgeConfig must contain exactly one pile to convert cluster to bridged one";
+        } else if (bridgeConfig.GetPiles(0).GetType() != NKikimrBridge::REGULAR) {
+            return "the original pile must be REGULAR to convert an existing cluster";
         } else if (skipStoragePoolConversion && !bridgeConfig.GetEnableNonUniformStorage()) {
             return "skipping storage pool conversion requires bridge_config.enable_non_uniform_storage";
         } else if (!skipStoragePoolConversion && bridgeConfig.GetEnableNonUniformStorage()) {
             return "enable non-uniform storage only after BSC conversion completes";
+        }
+
+        using NKikimrBlobStorage::TDataCenterState;
+        using NKikimrBlobStorage::TGroupState;
+        for (const auto& group : config->GetBlobStorageConfig().GetServiceSet().GetGroups()) {
+            if (group.GetErasureSpecies() == TBlobStorageGroupType::ErasureMirror3dc &&
+                    (group.GetMirror3dcState() != TGroupState::NORMAL ||
+                        std::ranges::any_of(group.GetRings(), [](const auto& realm) {
+                            return realm.GetState() != TDataCenterState::INCLUDED;
+                        }))) {
+                return TStringBuilder() << "Static mirror-3-dc group " << group.GetGroupID()
+                    << " must return to NORMAL with all realms included before it can be made bridged";
+            }
         }
 
         // the cluster has the only pile which is the primary one; generation and history are filled in when committing;
@@ -432,11 +619,18 @@ namespace NKikimr::NStorage {
             details->SetNonUniformStorageEnabled(true);
         } else {
             details->SetBscConversionPending(true);
+            details->SetBscConversionId(config->GetGeneration() + 1); // the generation of the config being proposed
         }
         *details->MutablePileRegistry() = NBridge::MakeImpliedPileRegistry(bridgeConfig);
         // nodes of older versions don't handle inline piles (their VDisks abort, their bridge proxies loop), so they
         // must neither get the converted config nor connect to the ones having it
-        details->MutablePileRegistry()->SetRequiredFeatureLevel(BridgeFeatureLevel);
+        details->MutablePileRegistry()->SetRequiredFeatureLevel(GetConversionBridgeFeatureLevel(bridgeConfig));
+        ApplyLocalLeaseConfirmation(bridgeConfig, details, details->MutablePileRegistry());
+        if (config->HasBridgeRollback()) {
+            // the cluster has been bridged and rolled back before; static group ids are never reused
+            details->SetNextStaticGroupId(config->GetBridgeRollback().GetNextStaticGroupId());
+            config->ClearBridgeRollback();
+        }
 
         // make every static group an inline pile of itself; this requires generation change to make proxies and VDisks
         // pick up new group info
@@ -463,6 +657,91 @@ namespace NKikimr::NStorage {
             for (auto& ringGroup : *pb->MutableRingGroups()) {
                 TBridgePileId::FromPileIndex(0).CopyToProto(&ringGroup,
                     &NKikimrConfig::TStateStorageConfig::TRing::SetBridgePileId);
+            }
+            return std::nullopt;
+        });
+    }
+
+    std::optional<TString> MakeStaticGroupsOrdinary(NKikimrBlobStorage::TStorageConfig *config, TBridgePileId pileId) {
+        auto *ss = config->MutableBlobStorageConfig()->MutableServiceSet();
+        THashMap<TGroupId, ui32> newGenerations;
+        TStringBuilder unsupported;
+        for (auto& group : *ss->MutableGroups()) {
+            const auto groupId = TGroupId::FromProto(&group, &NKikimrBlobStorage::TGroupInfo::GetGroupID);
+            if (!group.HasBridgeGroupState() && !group.HasBridgeProxyGroupId() && !group.HasBridgePileId()) {
+                continue; // ordinary static group
+            }
+            // the same rules as BSC has for its groups (see TBlobStorageController::RollbackBridgedGroups)
+            const auto& state = group.GetBridgeGroupState();
+            const auto *pile = NBridge::GetGroupPile(state, pileId);
+            size_t numParts = 0;
+            NBridge::ForEachGroupPile(state, [&](TBridgePileId, const NKikimrBridge::TGroupState::TPile&) { ++numParts; });
+            const auto authorityPileId = NBridge::GetAuthorityPileId(state);
+            std::optional<TString> reason;
+            if (TGroupId::FromProto(&group, &NKikimrBlobStorage::TGroupInfo::GetBridgeProxyGroupId) != groupId ||
+                    TBridgePileId::FromProto(&group, &NKikimrBlobStorage::TGroupInfo::GetBridgePileId) != pileId ||
+                    !pile || TGroupId::FromProto(pile, &NKikimrBridge::TGroupState::TPile::GetGroupId) != groupId) {
+                reason = "it is not the inline pile in the original pile";
+            } else if (!group.RingsSize()) {
+                reason = "it has no VDisks";
+            } else if (pile->GetStage() != NKikimrBridge::TGroupState::SYNCED) {
+                reason = "its part is not synced";
+            } else if (authorityPileId && authorityPileId != pileId) {
+                reason = "it relies on another pile";
+            } else if (numParts != 1) {
+                reason = "it has parts in other piles";
+            }
+            if (reason) {
+                unsupported << (unsupported.empty() ? "" : "; ") << "static GroupId# " << groupId << ": " << *reason;
+                continue;
+            }
+            // the group keeps its id, VDisks and data; the new generation makes proxies and VDisks pick up its new info
+            group.SetGroupGeneration(group.GetGroupGeneration() + 1);
+            group.ClearBridgeGroupState();
+            group.ClearBridgeProxyGroupId();
+            group.ClearBridgePileId();
+            newGenerations.emplace(groupId, group.GetGroupGeneration());
+        }
+        if (!unsupported.empty()) {
+            return TStringBuilder() << "groups can't be made ordinary ones: " << unsupported;
+        }
+        UpdateStaticVDiskGenerations(ss, newGenerations);
+        return std::nullopt;
+    }
+
+    std::optional<TString> RemoveClusterStateAfterRollback(NKikimrBlobStorage::TStorageConfig *config) {
+        const auto& details = config->GetClusterStateDetails();
+        if (!NBridge::IsRollbackPending(details)) {
+            return "the cluster is not being rolled back";
+        }
+        // the original pile is the only one (the list of piles doesn't change while the cluster is being rolled back),
+        // and processes started with the bridge config of several piles keep running with it only (see GetPileRegistry)
+        const auto pileId = NBridge::GetPendingPileOperationPileId(details);
+        const auto& registry = details.GetPileRegistry();
+        for (size_t i = 0; i < registry.PilesSize(); ++i) {
+            if (registry.GetPiles(i).HasName() != (i == pileId.GetPileIndex())) {
+                return "the original pile is not the only one";
+            }
+        }
+
+        // static group ids are never reused, even when the cluster gets bridged again
+        ui32 nextStaticGroupId = details.GetNextStaticGroupId();
+        for (const auto& group : config->GetBlobStorageConfig().GetServiceSet().GetGroups()) {
+            if (group.HasBridgeGroupState() || group.HasBridgeProxyGroupId() || group.HasBridgePileId()) {
+                return TStringBuilder() << "static GroupId# " << group.GetGroupID() << " is still bridged";
+            }
+            nextStaticGroupId = Max(nextStaticGroupId, group.GetGroupID() + 1);
+        }
+        auto *record = config->MutableBridgeRollback();
+        record->SetPileName(registry.GetPiles(pileId.GetPileIndex()).GetName());
+        record->SetNextStaticGroupId(nextStaticGroupId);
+        record->SetClusterStateGeneration(config->GetClusterState().GetGeneration());
+
+        config->ClearClusterState();
+        config->ClearClusterStateDetails();
+        return ForEachStateStorageConfig(config, [](NKikimrConfig::TStateStorageConfig *pb) -> std::optional<TString> {
+            for (auto& ringGroup : *pb->MutableRingGroups()) {
+                ringGroup.ClearBridgePileId(); // ring groups of the ordinary cluster have no piles
             }
             return std::nullopt;
         });

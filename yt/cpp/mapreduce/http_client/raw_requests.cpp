@@ -33,6 +33,19 @@ namespace NYT::NDetail::NRawClient {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TRawLockResult ParseLockResponse(const TNode& node)
+{
+    if (node.IsString()) {
+        return {.LockId = GetGuid(node.AsString())};
+    }
+
+    TRawLockResult result{.LockId = GetGuid(node.ChildAsString("lock_id"))};
+    if (const auto* nodeIdNode = node.AsMap().FindPtr("node_id")) {
+        result.NodeId = GetGuid(nodeIdNode->AsString());
+    }
+    return result;
+}
+
 TOperationAttributes ParseOperationAttributes(const TNode& node)
 {
     const auto& mapNode = node.AsMap();
@@ -117,7 +130,12 @@ TOperationAttributes ParseOperationAttributes(const TNode& node)
             buildTime = TInstant::ParseIso8601(buildTimeNode->AsString());
         }
         TJobStatistics jobStatistics;
-        if (auto jobStatisticsNode = progressMap.FindPtr("job_statistics")) {
+        // The controller may publish empty v2 after a statistics merge failure.
+        if (auto jobStatisticsNode = progressMap.FindPtr("job_statistics_v2");
+            jobStatisticsNode && !jobStatisticsNode->AsMap().empty())
+        {
+            jobStatistics = TJobStatistics(*jobStatisticsNode);
+        } else if (auto jobStatisticsNode = progressMap.FindPtr("job_statistics")) {
             jobStatistics = TJobStatistics(*jobStatisticsNode);
         }
         TJobCounters jobCounters;

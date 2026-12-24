@@ -17,13 +17,14 @@ namespace NKikimr::NDDisk {
             IS_BARRIER = 1,
             IS_ERASE = 2,
             IS_ERASE_COMPACT = 4,
-            CHECKSUMS_DISABLED = 8,
         };
 
         ui8 Signature[16];
         ui64 Checksum;
         ui64 Version;
         ui64 Flags;
+        // Barrier and erase headers: the version of the barrier or erase record.
+        // Data headers: the persistent buffer write sequence that orders them at restore.
         ui64 RecordLsn;
         ui32 RecordIdx;
 
@@ -35,8 +36,7 @@ namespace NKikimr::NDDisk {
         // Number of bytes at the start of this sector (starting from Signature) that are actually
         // meaningful and therefore covered by Checksum.
         ui32 HeaderDataSize;
-        ui64 HeaderUniqueId;
-        ui32 Reserved[10];
+        ui32 Reserved[12];
     };
 
     static_assert(sizeof(TPersistentBufferHeader) == 128);
@@ -50,6 +50,10 @@ namespace NKikimr::NDDisk {
         // never pass a direct block group) keep using persistent buffer namespace 0, matching the
         // pre-existing "one namespace per tablet" behavior.
         ui8 DirectBlockGroupIndex = 0;
+
+        bool Covers(ui32 generation, ui64 lsn) const {
+            return generation < Generation || (generation == Generation && lsn <= Lsn);
+        }
     };
 
     struct TPersistentBufferBarriers {

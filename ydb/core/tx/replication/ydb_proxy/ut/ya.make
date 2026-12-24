@@ -10,6 +10,8 @@ ELSE()
 ENDIF()
 
 PEERDIR(
+    ydb/core/persqueue/public/describer
+    ydb/core/security/sasl
     ydb/core/tx/replication/ut_helpers
     ydb/core/tx/replication/ydb_proxy/local_proxy
     ydb/public/sdk/cpp/src/client/topic
@@ -17,6 +19,7 @@ PEERDIR(
 )
 
 SRCS(
+    local_proxy_ut.cpp
     partition_end_watcher_ut.cpp
     ydb_proxy_ut.cpp
 )

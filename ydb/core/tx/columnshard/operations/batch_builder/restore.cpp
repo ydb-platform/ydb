@@ -1,3 +1,4 @@
+#include "builder.h"
 #include "restore.h"
 
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
@@ -13,7 +14,7 @@ namespace NKikimr::NOlap {
 std::unique_ptr<TEvColumnShard::TEvInternalScan> TModificationRestoreTask::DoBuildRequestInitiator() const {
     const auto& writeMetaData = WriteData.GetWriteMeta();
     auto request = std::make_unique<TEvColumnShard::TEvInternalScan>(
-        writeMetaData.GetPathId(), Context.GetApplyToSnapshot(), Context.GetLockId(), ReadOnlyConflicts);
+        writeMetaData.GetPathId(), Context.GetApplyToSnapshot(), Context.GetLockId(), ReadMode);
     request->TaskIdentifier = GetTaskId();
     request->SchemaVersion = Context.GetActualSchema()->GetVersion();
     YDB_LOG_DEBUG("",
@@ -68,6 +69,13 @@ NKikimr::TConclusionStatus TModificationRestoreTask::DoOnFinished() {
     }
 
     auto batchResult = Merger->BuildResultBatch();
+    // a row merged with its stored values can be over the limit even if the incoming part of it is not
+    const TConclusionStatus sizeConclusion = CheckRowsSize(batchResult.GetContainer(), GetMaxRowSizeBytes());
+    if (sizeConclusion.IsFail()) {
+        const TString errorMessage = "cannot write merged batch: " + sizeConclusion.GetErrorMessage();
+        OnError(errorMessage, EErrorClass::Request);
+        return TConclusionStatus::Fail(errorMessage);
+    }
     if (!Context.GetNoTxWrite()) {
         std::shared_ptr<NConveyor::ITask> task =
             std::make_shared<NOlap::TBuildSlicesTask>(std::move(WriteData), batchResult.GetContainer(), Context);
@@ -81,16 +89,16 @@ NKikimr::TConclusionStatus TModificationRestoreTask::DoOnFinished() {
 }
 
 TModificationRestoreTask::TModificationRestoreTask(NEvWrite::TWriteData&& writeData, const std::shared_ptr<IMerger>& merger,
-    const NArrow::TContainerWithIndexes<arrow::RecordBatch>& incomingData, const TWritingContext& context, const bool readOnlyConflicts)
+    const NArrow::TContainerWithIndexes<arrow::RecordBatch>& incomingData, const TWritingContext& context, const EReadMode readMode)
     : TBase(context.GetTabletId(), context.GetTabletActorId(),
           writeData.GetWriteMeta().GetId() + "::" + ::ToString(writeData.GetWriteMeta().GetWriteId()))
     , WriteData(std::move(writeData))
     , Merger(merger)
     , IncomingData(incomingData)
     , Context(context)
-    , ReadOnlyConflicts(readOnlyConflicts)
+    , ReadMode(readMode)
 {
-    AFL_VERIFY(context.GetApplyToSnapshot().Valid());
+    YDB_LOG_VERIFY(context.GetApplyToSnapshot().Valid());
 }
 
 void TModificationRestoreTask::SendErrorMessage(const TString& errorMessage, const EErrorClass errorClass) {

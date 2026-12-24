@@ -20,11 +20,11 @@ SRCS(
     main.h
     run.cpp
     run.h
-    service_initializer.cpp
     service_initializer.h
 )
 
 PEERDIR(
+    ydb/core/tx/datashard/hnsw/cache
     contrib/libs/protobuf
     library/cpp/containers/absl
     library/cpp/getopt/small
@@ -47,6 +47,7 @@ PEERDIR(
     ydb/core/blobstorage/nodewarden
     ydb/core/blobstorage/other
     ydb/core/blobstorage/pdisk
+    ydb/core/blobstorage/subsystem
     ydb/core/blobstorage/vdisk/common
     ydb/core/client/minikql_compile
     ydb/core/client/scheme_cache_lib
@@ -57,24 +58,32 @@ PEERDIR(
     ydb/core/counters_info
     ydb/core/driver_lib/cli_config_base
     ydb/core/driver_lib/cli_utils
+    ydb/core/driver_lib/federated_query
+    ydb/core/driver_lib/federated_query/grpc
+    ydb/core/driver_lib/federated_query/init
+    ydb/core/driver_lib/http_proxy/init
+    ydb/core/driver_lib/kqp/init
+    ydb/core/driver_lib/service_initializer
     ydb/core/driver_lib/version
+    ydb/core/driver_lib/workload_manager/init
     ydb/core/formats
-    ydb/core/fq/libs/init
+    ydb/core/fq/libs/config/protos
     ydb/core/fq/libs/logs
     ydb/core/graph/service
     ydb/core/graph/shard
     ydb/core/grpc_services
     ydb/core/grpc_services/base
     ydb/core/health_check
-    ydb/core/http_proxy
     ydb/core/jaeger_tracing
     ydb/core/kafka_proxy
     ydb/core/kesus/proxy
     ydb/core/kesus/tablet
     ydb/core/keyvalue
-    ydb/core/kqp
-    ydb/core/kqp/federated_query/actors
-    ydb/core/kqp/rm_service
+    ydb/core/kqp/common/dynamic_function_registry
+    ydb/core/kqp/common/shutdown
+    ydb/core/kqp/common/simple
+    ydb/core/kqp/common/warmup
+    ydb/core/kqp/runtime
     ydb/core/kqp/script_executions/finalization
     ydb/core/load_test
     ydb/core/log_backend
@@ -82,6 +91,7 @@ PEERDIR(
     ydb/core/metering
     ydb/core/mind
     ydb/core/mind/address_classification
+    ydb/core/mind/bootstrapper
     ydb/core/mind/bscontroller
     ydb/core/mind/hive
     ydb/core/mon
@@ -90,8 +100,8 @@ PEERDIR(
     ydb/core/path_aliasing
     ydb/core/persqueue
     ydb/core/persqueue/deferred_publish
+    ydb/core/persqueue/public/write_sessions_quoter
     ydb/core/protos
-    ydb/core/public_http
     ydb/core/quoter
     ydb/core/retro_tracing_impl/distributed_collector
     ydb/core/retro_tracing_impl/spans
@@ -105,13 +115,13 @@ PEERDIR(
     ydb/core/subsystems/actor_system_monitoring
     ydb/core/subsystems/inmemory_metrics_monitoring
     ydb/core/subsystems/inmemory_metrics_monitoring/metric_chart
+    ydb/core/sys_view
     ydb/core/sys_view/processor
     ydb/core/sys_view/service
     ydb/core/tablet
     ydb/core/tablet_flat
     ydb/core/test_tablet
     ydb/core/tracing
-    ydb/core/transfer
     ydb/core/tx
     ydb/core/tx/columnshard
     ydb/core/tx/columnshard/column_fetching
@@ -131,6 +141,8 @@ PEERDIR(
     ydb/core/tx/replication/service
     ydb/core/tx/scheme_board
     ydb/core/tx/schemeshard
+    ydb/core/tx/schemeshard/sql_backup
+    ydb/core/tx/schemeshard/sql_backup/impl
     ydb/core/tx/sequenceproxy
     ydb/core/tx/sequenceshard
     ydb/core/tx/time_cast
@@ -159,7 +171,6 @@ PEERDIR(
     ydb/library/slide_limiter/service
     ydb/library/slide_limiter/usage
     ydb/library/yql/providers/pq/cm_client
-    ydb/library/yql/providers/s3/actors
     ydb/public/lib/base
     ydb/public/lib/deprecated/client
     ydb/public/sdk/cpp/src/library/grpc/client
@@ -168,12 +179,12 @@ PEERDIR(
     ydb/services/bridge
     ydb/services/cms
     ydb/services/config
+    ydb/services/database_management
     ydb/services/datastreams
     ydb/services/deprecated/persqueue_v0
     ydb/services/discovery
     ydb/services/distributed_storage
     ydb/services/dynamic_config
-    ydb/services/fq
     ydb/services/kesus
     ydb/services/keyvalue
     ydb/services/local_discovery
@@ -185,19 +196,14 @@ PEERDIR(
     ydb/services/persqueue_v1
     ydb/services/rate_limiter
     ydb/services/replication
-    ydb/services/scheme_secret
     ydb/services/tablet
     ydb/services/test_shard
     ydb/services/udf_store
     ydb/services/udf_store/compile_controller
     ydb/services/view
-    ydb/services/workload_manager/service
     ydb/services/ydb
     yql/essentials/minikql/comp_nodes/llvm16
     yql/essentials/public/udf/service/exception_policy
-    yt/yql/providers/yt/codec/codegen
-    yt/yql/providers/yt/comp_nodes/dq/llvm16
-    yt/yql/providers/yt/comp_nodes/llvm16
 )
 
 DEFAULT(YDB_EMBEDDED_NBS_ENABLED yes)

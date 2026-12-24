@@ -8,6 +8,7 @@
 #include <ydb/library/yql/dq/opt/dq_opt.h>
 #include <ydb/library/yql/dq/opt/dq_opt_join.h>
 #include <ydb/library/yql/dq/opt/dq_opt_phy.h>
+#include <ydb/library/yql/dq/type_ann/dq_type_ann.h>
 #include <ydb/library/yql/providers/dq/common/yql_dq_settings.h>
 #include <ydb/library/yql/providers/dq/expr_nodes/dqs_expr_nodes.h>
 
@@ -47,6 +48,7 @@ public:
         AddHandler(0, &TKqlIndexLookupJoin::Match, HNDL(BuildStreamIdxLookupJoinStages));
         AddHandler(0, &TKqlSequencer::Match, HNDL(BuildSequencerStages));
         AddHandler(0, IsSort, HNDL(RemoveRedundantSortOverReadTable));
+        AddHandler(0, &TDqCnMerge::Match, HNDL(ReadOlapWithMerge));
         AddHandler(0, &TCoTake::Match, HNDL(ApplyLimitToReadTable));
         AddHandler(0, &TCoTake::Match, HNDL(ApplyLimitToFullTextIndex));
         AddHandler(0, &TCoTopSort::Match, HNDL(ApplyLimitToOlapReadTable));
@@ -135,6 +137,8 @@ public:
         AddHandler(1, &TCoTakeBase::Match, HNDL(BuildTakeSkipStage<true>));
         AddHandler(1, &TCoSortBase::Match, HNDL(BuildSortStage<true>));
         AddHandler(1, &TCoTakeBase::Match, HNDL(BuildTakeStage<true>));
+        AddHandler(1, &TCoTakeBase::Match, HNDL(BuildDependentLimitStage));
+        AddHandler(1, &TCoTopBase::Match, HNDL(BuildDependentLimitStage));
         AddHandler(1, &TCoLength::Match, HNDL(RewriteLengthOfStageOutput<true>));
         AddHandler(1, &TDqJoin::Match, HNDL(RewriteLeftPureJoin<true>));
         AddHandler(1, &TDqJoin::Match, HNDL(BuildJoin<true>));
@@ -170,6 +174,12 @@ public:
     }
 
 protected:
+    TMaybeNode<TExprBase> ReadOlapWithMerge(TExprBase node, TExprContext& ctx) {
+        auto output = KqpReadOlapWithMerge(node, ctx, KqpCtx);
+        DumpAppliedRule("ReadOlapWithMerge", node.Ptr(), output.Ptr(), ctx);
+        return output;
+    }
+
     TMaybeNode<TExprBase> BuildReturning(TExprBase node, TExprContext& ctx) {
         TExprBase output = KqpBuildReturning(node, ctx, TypesCtx, KqpCtx);
         DumpAppliedRule("BuildReturning", node.Ptr(), output.Ptr(), ctx);
@@ -295,8 +305,8 @@ protected:
         return output;
     }
 
-    TMaybeNode<TExprBase> ApplyLimitToReadTable(TExprBase node, TExprContext& ctx) {
-        TExprBase output = KqpApplyLimitToReadTable(node, ctx, KqpCtx);
+    TMaybeNode<TExprBase> ApplyLimitToReadTable(TExprBase node, TExprContext& ctx, const TGetParents& getParents) {
+        TExprBase output = KqpApplyLimitToReadTable(node, ctx, KqpCtx, getParents());
         DumpAppliedRule("ApplyLimitToReadTable", node.Ptr(), output.Ptr(), ctx);
         return output;
     }
@@ -548,6 +558,13 @@ protected:
     TMaybeNode<TExprBase> BuildPartitionsStage(TExprBase node, TExprContext& ctx,
         IOptimizationContext& optCtx, const TGetParents& getParents)
     {
+        if (KqpCtx.Config->GetEnableNarrowWindowAggregateInput()) {
+            TExprBase narrowed = DqNarrowPartitionsByKeysInput(node, ctx, *getParents(), IsGlobal);
+            if (narrowed.Raw() != node.Raw()) {
+                DumpAppliedRule("NarrowPartitionsByKeysInput", node.Ptr(), narrowed.Ptr(), ctx);
+                return narrowed;
+            }
+        }
         bool enableShuffleElimination = KqpCtx.Config->OptShuffleEliminationForAggregation.Get().GetOrElse(KqpCtx.Config->GetDefaultEnableShuffleEliminationForAggregation());
         const bool windowFunctionsV2 = KqpCtx.Config->GetWindowFunctionsV2();
         TExprBase output = DqBuildPartitionsStage(node, ctx, optCtx, *getParents(), IsGlobal, &TypesCtx, enableShuffleElimination, windowFunctionsV2);
@@ -596,6 +613,57 @@ protected:
     TMaybeNode<TExprBase> BuildTopSortStage(TExprBase node, TExprContext& ctx,
         IOptimizationContext& optCtx, const TGetParents& getParents)
     {
+        if (KqpCtx.Config->HNSWFuseTopSort.Get().GetOrElse(false)) {
+            const auto top = node.Cast<TCoTopSort>();
+            if (const auto input = top.Input().Maybe<TDqCnUnionAll>()) {
+                const auto connection = input.Cast();
+                const auto stage = connection.Output().Stage().Cast<TDqStage>();
+                const auto isSingleHnswSearch = [&] {
+                    if (stage.Inputs().Size() != 1 || !stage.Inputs().Item(0).Maybe<TKqpCnVectorSearch>()) {
+                        return false;
+                    }
+                    const auto search = stage.Inputs().Item(0).Cast<TKqpCnVectorSearch>();
+                    if (!search.HasPrefix().IsValid() || search.HasPrefix().Cast().Value() != "false") {
+                        return false;
+                    }
+                    const auto& table = KqpCtx.Tables->ExistingTable(KqpCtx.Cluster, search.Table().Path());
+                    const auto index = table.Metadata->GetIndex(search.Index().Value());
+                    // Unprefixed HNSW connections are constructed with a
+                    // single-row target producer. Projection and precompute
+                    // normalization can rebuild its program and settings, so
+                    // use that connection contract rather than a syntax shape
+                    // or the earlier partition-mode marker.
+                    return index.second && index.second->Type == TIndexDescription::EType::GlobalSyncHnsw;
+                };
+                if (isSingleHnswSearch()
+                        && IsSingleConsumerConnection(connection, *getParents(), IsGlobal)
+                        && CanPushDqExpr(top.Count(), connection)
+                        && CanPushDqExpr(top.KeySelectorLambda(), connection)) {
+                    // This stage consumes the globally merged vector-search
+                    // stream in one task. Sort that stream here instead of
+                    // producing local Top rows and sorting again in a new task.
+                    const auto lambda = Build<TCoLambda>(ctx, node.Pos())
+                        .Args({"stream"})
+                        .Body<TCoTopSort>()
+                            .Input("stream")
+                            .KeySelectorLambda(ctx.DeepCopyLambda(top.KeySelectorLambda().Ref()))
+                            .SortDirections(top.SortDirections())
+                            .Count(top.Count())
+                            .Build()
+                        .Done();
+                    if (const auto fused = DqPushLambdaToStage(stage, connection.Output().Index(), lambda, {}, ctx, optCtx)) {
+                        TExprBase output = Build<TDqCnUnionAll>(ctx, node.Pos())
+                            .Output()
+                                .Stage(fused.Cast())
+                                .Index(connection.Output().Index())
+                                .Build()
+                            .Done();
+                        DumpAppliedRule("FuseVectorTopSortStage", node.Ptr(), output.Ptr(), ctx);
+                        return output;
+                    }
+                }
+            }
+        }
         TExprBase output = DqBuildTopSortStage(node, ctx, optCtx, *getParents(), IsGlobal);
         DumpAppliedRule("BuildTopSortStage", node.Ptr(), output.Ptr(), ctx);
         return output;
@@ -625,6 +693,47 @@ protected:
     {
         TExprBase output = DqBuildTakeStage(node, ctx, optCtx, *getParents(), IsGlobal);
         DumpAppliedRule("BuildTakeStage", node.Ptr(), output.Ptr(), ctx);
+        return output;
+    }
+
+    TMaybeNode<TExprBase> BuildDependentLimitStage(TExprBase node, TExprContext& ctx, const TGetParents& getParents) {
+        const auto input = node.Cast<TCoInputBase>().Input();
+        const auto skip = input.Maybe<TCoSkip>();
+        const auto connection = (skip ? skip.Cast().Input() : input).Maybe<TDqCnUnionAll>();
+        if (!connection || !IsSingleConsumerConnection(connection.Cast(), *getParents())) {
+            return node;
+        }
+
+        const auto top = node.Maybe<TCoTopBase>();
+        const auto count = top ? top.Cast().Count() : node.Cast<TCoTakeBase>().Count();
+        if (!IsDqCompletePureExpr(count) || !IsDqDependsOnStage(count, connection.Cast().Output().Stage())) {
+            return node;
+        }
+        if (skip && !IsDqCompletePureExpr(skip.Cast().Count())) {
+            return node;
+        }
+        if (top && !(IsDqCompletePureExpr(top.Cast().SortDirections()) && IsDqCompletePureExpr(top.Cast().KeySelectorLambda()))) {
+            return node;
+        }
+
+        // Leave the producer unlimited because its rows are needed to compute the count.
+        const auto rows = Build<TCoArgument>(ctx, node.Pos()).Name("rows").Done();
+        auto items = skip ? ctx.ChangeChild(skip.Cast().Ref(), TCoSkip::idx_Input, rows.Ptr()) : rows.Ptr();
+        auto body = ctx.ChangeChild(node.Ref(), TCoInputBase::idx_Input, std::move(items));
+        auto output = Build<TDqCnUnionAll>(ctx, node.Pos())
+            .Output()
+                .Stage<TDqStage>()
+                    .Inputs().Add(connection.Cast()).Build()
+                    .Program()
+                        .Args(rows)
+                        .Body(std::move(body))
+                        .Build()
+                    .Settings(TDqStageSettings().BuildNode(ctx, node.Pos()))
+                    .Build()
+                .Index().Build("0")
+                .Build()
+            .Done();
+        DumpAppliedRule("BuildDependentLimitStage", node.Ptr(), output.Ptr(), ctx);
         return output;
     }
 
@@ -689,7 +798,8 @@ protected:
             rightCollectStage,
             KqpCtx.Config->BlockHashJoinSwapLeftJoinSides.Get().GetOrElse(false),
             KqpCtx.Config->GetUseScalarHashJoin(),
-            KqpCtx.Config->GetUseScalarHashJoinForMap()
+            KqpCtx.Config->GetUseScalarHashJoinForMap(),
+            KqpCtx.Config->GetEnableHashJoinAny()
         );
         DumpAppliedRule("BuildJoin", node.Ptr(), output.Ptr(), ctx);
         return output;
@@ -705,7 +815,7 @@ protected:
     TMaybeNode<TExprBase> PushLMapToStage(TExprBase node, TExprContext& ctx,
         IOptimizationContext& optCtx, const TGetParents& getParents)
     {
-        TExprBase output = DqPushLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal);
+        TExprBase output = DqPushLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal, TypesCtx.FixedPartitionsByKeysAndLMapBehavior);
         DumpAppliedRule("PushLMapToStage", node.Ptr(), output.Ptr(), ctx);
         return output;
     }
@@ -714,7 +824,7 @@ protected:
     TMaybeNode<TExprBase> PushOrderedLMapToStage(TExprBase node, TExprContext& ctx,
         IOptimizationContext& optCtx, const TGetParents& getParents)
     {
-        TExprBase output = DqPushOrderedLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal);
+        TExprBase output = DqPushOrderedLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal, TypesCtx.FixedPartitionsByKeysAndLMapBehavior);
         DumpAppliedRule("PushOrderedLMapToStage", node.Ptr(), output.Ptr(), ctx);
         return output;
     }

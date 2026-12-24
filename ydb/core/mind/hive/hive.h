@@ -35,6 +35,7 @@
 
 #include <util/stream/format.h>
 
+#include "named_resources.h"
 #include "outgoing_requests.h"
 
 namespace NKikimr {
@@ -95,8 +96,10 @@ enum class EBalancerType {
     Emergency,
     SpreadNeighbours,
     Storage,
+    ScatterNamed, // balancing of a named resource, see TBalancerSettings::NamedResource
+    ScatterDataCenter, // balancing of tablet counts between data centers, see THive::CheckDataCenterBalance
 
-    Last = Storage,
+    Last = ScatterDataCenter,
 };
 
 constexpr std::size_t EBalancerTypeSize = static_cast<std::size_t>(EBalancerType::Last) + 1;
@@ -160,12 +163,12 @@ struct TCompleteNotifications {
 
     void Send(const TActorId& recipient, IEventBase* ev, ui32 flags = 0, ui64 cookie = 0) {
         Y_ABORT_UNLESS(!!SelfID);
-        Notifications.emplace_back(new IEventHandle(recipient, SelfID, ev, flags, cookie));
+        Notifications.emplace_back(IEventHandle::Create(recipient, SelfID, ev, flags, cookie));
     }
 
     void Schedule(TDuration duration, IEventBase* ev, ui32 flags = 0, ui64 cookie = 0) {
         Y_ABORT_UNLESS(!!SelfID);
-        Notifications.emplace_back(new IEventHandle(SelfID, {}, ev, flags, cookie), duration);
+        Notifications.emplace_back(IEventHandle::Create(SelfID, {}, ev, flags, cookie), duration);
     }
 
     size_t size() const {
@@ -268,11 +271,17 @@ struct TSideEffects : TCompleteNotifications, TCompleteActions {
 struct IReassignCallback {
     virtual IEventBase* MakeEvent(ui64 tabletsDone) = 0;
 
+    // Cancellation is opt-in: internal callers must not receive a completion event.
+    virtual IEventBase* MakeCancelledEvent(ui64) { return nullptr; }
+
     virtual ~IReassignCallback() = default;
 };
 
 struct IMoveDataCallback {
     virtual IEventBase* MakeEvent(bool success, ui64 tabletsDone) = 0;
+
+    // Cancellation is opt-in: internal callers must not receive a completion event.
+    virtual IEventBase* MakeCancelledEvent(ui64) { return nullptr; }
 
     virtual ~IMoveDataCallback() = default;
 };
@@ -376,11 +385,38 @@ struct THiveSharedSettings {
 
 using TDrainTarget = std::variant<TNodeId, TBridgePileId>;
 
+enum class ENodeOverloadPolicy {
+    RespectMoveThreshold,
+    AllowAsFallback,
+};
+
 struct TDrainSettings {
     bool Persist = true;
     NKikimrHive::EDrainDownPolicy DownPolicy = NKikimrHive::EDrainDownPolicy::DRAIN_POLICY_KEEP_DOWN_UNTIL_RESTART;
     ui32 DrainInFlight = 0;
     bool Forward = true;
+    ENodeOverloadPolicy OverloadPolicy = ENodeOverloadPolicy::RespectMoveThreshold;
+};
+
+struct TNodeFilter {
+    TVector<TSubDomainKey> AllowedDomains;
+    TVector<TNodeId> AllowedNodes;
+    NKikimrHive::TDataCentersGroup AllowedDataCenters;
+    TSubDomainKey ObjectDomain;
+    TTabletTypes::EType TabletType = TTabletTypes::TypeInvalid;
+    bool MustBePrimaryPile = true;
+    TBridgePileId BackupPileId;
+    ui64 BackupPileAddedGeneration = 0;
+
+    const THive* Hive;
+
+    explicit TNodeFilter(const THive& hive);
+
+    TArrayRef<const TSubDomainKey> GetEffectiveAllowedDomains() const;
+
+    bool IsAllowedDataCenter(TDataCenterId dc) const;
+
+    bool IsAllowedPile(TBridgePileId pile) const;
 };
 
 struct TBalancerSettings {
@@ -391,6 +427,11 @@ struct TBalancerSettings {
     const std::vector<TNodeId> FilterNodeIds = {};
     EResourceToBalance ResourceToBalance = EResourceToBalance::ComputeResources;
     std::optional<TFullObjectId> FilterObjectId;
+    // When set, the balancer moves tablets to even out usage of this named resource
+    // (FilterNodeIds are the source nodes), ResourceToBalance is ignored
+    TString NamedResource;
+    // When set, tablets are moved only to the nodes matching it, in addition to their own filters
+    std::optional<TNodeFilter> TargetNodeFilter;
     // why this balancer was started, for the log: a short constant kind and the numbers behind the decision
     TString Trigger = "manual";
     TString TriggerDetails;
@@ -414,6 +455,7 @@ struct TBalancerRunStats {
         ui64 TabletsOnNodes = 0;        // running tablets on the considered nodes
         ui64 TabletsEligible = 0;       // of them, candidates for a move
         ui64 SkippedPolicy = 0;         // balancer policy forbids or the tablet type is in the ignore list
+        ui64 SkippedDataCenterBalance = 0; // tablet is excluded from data center balancing
         ui64 SkippedCooldown = 0;       // moved by the balancer recently
         ui64 SkippedNoMetric = 0;       // no metric of the balanced resource
         ui64 SkippedPinned = 0;         // the tablet is the reason of its node's load
@@ -431,6 +473,7 @@ struct TBalancerRunStats {
         TabletsOnNodes,
         TabletsEligible,
         SkippedPolicy,
+        SkippedDataCenterBalance,
         SkippedCooldown,
         SkippedNoMetric,
         SkippedPinned,
@@ -468,25 +511,6 @@ struct TBalancerStats {
     TInstant LastRunTimestamp;
     ui64 LastRunMovements = 0;
     TBalancerRunStats LastRun;
-};
-
-struct TNodeFilter {
-    TVector<TSubDomainKey> AllowedDomains;
-    TVector<TNodeId> AllowedNodes;
-    NKikimrHive::TDataCentersGroup AllowedDataCenters;
-    TSubDomainKey ObjectDomain;
-    TTabletTypes::EType TabletType = TTabletTypes::TypeInvalid;
-    bool MustBePrimaryPile = true;
-
-    const THive* Hive;
-
-    explicit TNodeFilter(const THive& hive);
-
-    TArrayRef<const TSubDomainKey> GetEffectiveAllowedDomains() const;
-
-    bool IsAllowedDataCenter(TDataCenterId dc) const;
-
-    bool IsAllowedPile(TBridgePileId pile) const;
 };
 
 struct TFollowerUpdates {
@@ -543,6 +567,7 @@ struct TMetrics {
     TVector<NKikimrTabletBase::TIopsRecord> GroupWriteIops;
     ui64 ReadIops = 0;
     ui64 WriteIops = 0;
+    TNamedResourceValues NamedResources;
 
     TMetrics& operator+=(const TMetrics& other);
 
@@ -554,6 +579,11 @@ struct TReassignOperation {
     TVector<ui32> TabletChannels;
     TVector<ui32> ForcedGroups;
     bool Async;
+    ui32 SourceGroupId = 0;
+    TString SourceStoragePool;
+
+    // Returns false when no queued channel still matches the source selector.
+    bool FilterChannels(const TTabletStorageInfo& storage);
 
     TReassignOperation(TTabletId tablet,
                        const TVector<ui32>& channels = {},
@@ -567,6 +597,11 @@ struct TReassignOperation {
 
     auto* ToEvent() const {
         return new TEvHive::TEvReassignTablet(TabletId, TabletChannels, ForcedGroups, Async);
+    }
+
+    auto ToRecord() const {
+        TEvHive::TEvReassignTablet event(TabletId, TabletChannels, ForcedGroups, Async);
+        return std::move(event.Record);
     }
 };
 

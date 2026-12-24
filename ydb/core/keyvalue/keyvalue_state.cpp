@@ -11,10 +11,11 @@
 #include <ydb/core/mind/local.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
 #include <ydb/core/tablet/tablet_metrics.h>
-#include <ydb/core/util/stlog.h>
+#include <ydb/library/actors/core/log.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <library/cpp/monlib/service/pages/templates.h>
 #include <library/cpp/json/writer/json_value.h>
+#include <util/generic/algorithm.h>
 #include <util/string/escape.h>
 #include <util/charset/utf8.h>
 
@@ -160,6 +161,8 @@ void TKeyValueState::Clear() {
     NextLogoBlobCookie = 1;
     Index.clear();
     RefCounts.clear();
+    ReadBlobsByRequest.clear();
+    ReadBlobRefCounts.clear();
     StateBytes = {};
     CompletedVacuumGeneration = 0;
     CompletedVacuumTrashGeneration = 0;
@@ -2064,6 +2067,68 @@ void TKeyValueState::OnUpdateWeights(TChannelBalancer::TEvUpdateWeights::TPtr ev
     WeightManager = std::move(ev->Get()->WeightManager);
 }
 
+void TKeyValueState::AcquireReadBlobs(const TIntermediate& intermediate) {
+    TVector<TLogoBlobID> blobs;
+    auto addRead = [&](const TIntermediate::TRead& read) {
+        for (const auto& item : read.ReadItems) {
+            blobs.push_back(item.LogoBlobId);
+        }
+    };
+    auto addRange = [&](const TIntermediate::TRangeRead& range) {
+        for (const auto& read : range.Reads) {
+            addRead(read);
+        }
+    };
+    for (const auto& read : intermediate.Reads) {
+        addRead(read);
+    }
+    for (const auto& range : intermediate.RangeReads) {
+        addRange(range);
+    }
+    for (const auto& patch : intermediate.Patches) {
+        blobs.push_back(patch.OriginalBlobId);
+    }
+    for (const auto& command : intermediate.Commands) {
+        if (const auto* patch = std::get_if<TIntermediate::TPatch>(&command)) {
+            blobs.push_back(patch->OriginalBlobId);
+        }
+    }
+    if (intermediate.ReadCommand) {
+        std::visit([&](const auto& command) {
+            using TCommand = std::decay_t<decltype(command)>;
+            if constexpr (std::is_same_v<TCommand, TIntermediate::TRead>) {
+                addRead(command);
+            } else if constexpr (std::is_same_v<TCommand, TIntermediate::TRangeRead>) {
+                addRange(command);
+            }
+        }, *intermediate.ReadCommand);
+    }
+    if (blobs.empty()) {
+        return;
+    }
+    SortUnique(blobs);
+    auto [it, inserted] = ReadBlobsByRequest.emplace(intermediate.RequestUid, std::move(blobs));
+    Y_ABORT_UNLESS(inserted);
+    for (const auto& id : it->second) {
+        ++ReadBlobRefCounts[id];
+    }
+}
+
+void TKeyValueState::ReleaseReadBlobs(ui64 requestUid) {
+    auto request = ReadBlobsByRequest.find(requestUid);
+    if (request == ReadBlobsByRequest.end()) {
+        return;
+    }
+    for (const auto& id : request->second) {
+        auto it = ReadBlobRefCounts.find(id);
+        Y_ABORT_UNLESS(it != ReadBlobRefCounts.end() && it->second);
+        if (--it->second == 0) {
+            ReadBlobRefCounts.erase(it);
+        }
+    }
+    ReadBlobsByRequest.erase(request);
+}
+
 TVector<ui32> TKeyValueState::GetAcquiredChannels(const TIntermediate &intermediate) const {
     std::bitset<256> acquiredChannels;
 
@@ -2262,6 +2327,7 @@ void TKeyValueState::OnRequestComplete(ui64 requestUid, ui64 generation, ui64 st
 
     CountLatencyBsOps(stat);
 
+    ReleaseReadBlobs(requestUid);
     RequestInputTime.erase(requestUid);
     DataRequestsInFlight.erase(requestUid);
 
@@ -2395,16 +2461,13 @@ bool PrepareOneRead(const TString &key, TIndexRecord &indexRecord, ui64 offset, 
             || intermediate->TotalSize + recSize > intermediate->TotalSizeLimit
             || (cmdLimitBytes && intermediate->TotalSize + recSize > cmdLimitBytes)) {
         response.Status = NKikimrProto::OVERRUN;
-        if (!WithOverrun
-                || std::min(intermediate->TotalSizeLimit, cmdLimitBytes) < intermediate->TotalSize + metaDataSize)
-        {
+        const ui64 sizeLimit = std::min(intermediate->TotalSizeLimit, cmdLimitBytes);
+        if (!WithOverrun || sizeLimit < intermediate->TotalSize + metaDataSize) {
             return true;
         }
-        if (cmdLimitBytes) {
-            size = std::min(intermediate->TotalSizeLimit, cmdLimitBytes) - intermediate->TotalSize - metaDataSize;
-        } else {
-            size = intermediate->TotalSizeLimit - intermediate->TotalSize - metaDataSize;
-        }
+        // recSize reserves ErrorMessageSizeEstimation bytes even for a short read, so the space left may exceed the
+        // requested size
+        size = std::min(size, sizeLimit - intermediate->TotalSize - metaDataSize);
         isOverRun = true;
     }
 
@@ -3368,6 +3431,7 @@ bool TKeyValueState::PrepareReadRequest(const TActorContext &ctx, TEvKeyValue::T
     intermediate->ReadCommand = TIntermediate::TRead();
     auto &response = std::get<TIntermediate::TRead>(*intermediate->ReadCommand);
     response.Key = request.key();
+    response.Offset = request.offset();
 
     if (!TryAcquireRequestSlot(*intermediate, ctx)) {
         ReplyError<TEvKeyValue::TEvReadResponse>(ctx,
@@ -3710,6 +3774,8 @@ void TKeyValueState::OnEvReadRequest(TEvKeyValue::TEvRead::TPtr &ev, const TActo
     CountRequestIncoming(requestType);
 
     if (PrepareReadRequest(ctx, ev, intermediate, &requestType)) {
+        // Prepared blob IDs must stay readable even while this request is queued.
+        AcquireReadBlobs(*intermediate);
         if (requestType == TRequestType::ReadOnlyInline) {
             YDB_LOG_DEBUG("Create storage inline read request,",
                 {"keyValue", TabletId},
@@ -3750,6 +3816,8 @@ void TKeyValueState::OnEvReadRangeRequest(TEvKeyValue::TEvReadRange::TPtr &ev, c
     CountRequestIncoming(requestType);
 
     if (PrepareReadRangeRequest(ctx, ev, intermediate, &requestType)) {
+        // Prepared blob IDs must stay readable even while this request is queued.
+        AcquireReadBlobs(*intermediate);
         if (requestType == TRequestType::ReadOnlyInline) {
             YDB_LOG_DEBUG("Create storage inline read range request,",
                 {"keyValue", TabletId},
@@ -3790,6 +3858,7 @@ void TKeyValueState::OnEvExecuteTransaction(TEvKeyValue::TEvExecuteTransaction::
     CountRequestIncoming(requestType);
 
     if (PrepareExecuteTransactionRequest(ctx, ev, intermediate, info)) {
+        AcquireReadBlobs(*intermediate);
         YDB_LOG_DEBUG("Create storage request for WO,",
             {"keyValue", TabletId},
             {"marker", "KV67"});
@@ -3888,6 +3957,8 @@ void TKeyValueState::OnEvRequest(TEvKeyValue::TEvRequest::TPtr &ev, const TActor
 
 
     if (PrepareIntermediate(ev, intermediate, requestType, ctx, info)) {
+        // Prepared blob IDs must stay readable even while this request is queued.
+        AcquireReadBlobs(*intermediate);
         // Spawn KeyValueStorageRequest actor on the same thread
         if (hasTrim && IsCollectEventSent) {
             CmdTrimLeakedBlobsPostponed.push_back(std::move(intermediate));

@@ -1,0 +1,6 @@
+SELECT
+    AsList(index, index + 1L) AS items,
+    AsDict(AsTuple(index + 1L, AsTuple(index + 2L))) AS dictionary
+FROM
+    Input
+;

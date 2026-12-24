@@ -67,6 +67,7 @@ struct TRuntimeHostSettings {
     TRuntimeSetting<ui64> UdfProfileGraceCount{10};
     TRuntimeSetting<TUdfModuleSet> UdfProfileExcludeModules{{}};
     TRuntimeSetting<ui32> UdfProfileHLLPrecision{14};
+    TRuntimeSetting<bool> FixedSwitchBehavior{false};
 };
 
 } // namespace NPrivate

@@ -128,10 +128,10 @@ private:
         return true;
     }
 
-    bool HasDescOrderOutput(const TYtOutputOpBase& operation) const {
+    bool HasAuxiliarySortColumns(const TYtOutputOpBase& operation) const {
         TYqlRowSpecInfo outRowSpec(operation.Output().Item(0).RowSpec());
         if (outRowSpec.IsSorted() && outRowSpec.HasAuxColumns()) {
-            PushSkipStat("DescSort", operation.Raw()->Content());
+            PushSkipStat("AuxiliarySortColumns", operation.Raw()->Content());
             return true;
         }
         return false;
@@ -396,7 +396,12 @@ private:
     TMaybeNode<TExprBase> TryYtSortByDq(TExprBase node, TExprContext& ctx) const {
         const auto sort = node.Cast<TYtSort>();
         const TStringBuf nodeName = node.Raw()->Content();
-        if (CanReplaceOnHybrid(sort) && CanReadHybrid(sort.Input().Item(0), node.Raw()->Content(), true) && !HasDescOrderOutput(sort)) {
+        if (CanReplaceOnHybrid(sort) && CanReadHybrid(sort.Input().Item(0), nodeName, true)) {
+            const TYqlRowSpecInfo outRowSpec(sort.Output().Item(0).RowSpec());
+            if (outRowSpec.HasAuxColumns() && !State_->Configuration->EnableHybridSortWithAuxColumns.Get().GetOrElse(false)) {
+                PushSkipStat("AuxiliarySortColumns", nodeName);
+                return node;
+            }
             PushHybridStat("Try", nodeName);
             YQL_CLOG(INFO, ProviderYt) << "Rewrite " << nodeName << " node by hybrid";
             return MakeYtSortByDq(sort, ctx);
@@ -407,7 +412,8 @@ private:
     TMaybeNode<TExprBase> TryYtMergeByDq(TExprBase node, TExprContext& ctx) const {
         const auto merge = node.Cast<TYtMerge>();
         const TStringBuf nodeName = node.Raw()->Content();
-        if (CanReplaceOnHybrid(merge) && CanReadHybrid(merge.Input().Item(0), node.Raw()->Content(), true) && !HasDescOrderOutput(merge)) {
+        // A merge reads logical rows, which do not expose auxiliary sort columns.
+        if (CanReplaceOnHybrid(merge) && CanReadHybrid(merge.Input().Item(0), nodeName, true) && !HasAuxiliarySortColumns(merge)) {
             PushHybridStat("Try", nodeName);
             YQL_CLOG(INFO, ProviderYt) << "Rewrite " << nodeName << " node by hybrid";
             return MakeYtSortByDq(merge, ctx);

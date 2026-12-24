@@ -222,6 +222,9 @@ namespace NKikimr {
             ////////////////////////////////////////////////////////////////////////
             // number of pages in Memory (i.e. MemRecLog)
             ui32 GetNumberOfPagesInMemory() const;
+            ui64 GetLastMemPageFirstLsn() const {
+                return MemRecLog.GetLastPageFirstLsn();
+            }
             // returns page size
             ui32 GetAppendBlockSize() const;
             // remove pages from mem which are already dumped to disk

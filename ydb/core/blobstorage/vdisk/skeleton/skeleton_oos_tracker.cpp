@@ -68,7 +68,7 @@ namespace NKikimr {
             Become(&TThis::AskFunc);
             SpaceObservationGeneration = VCtx->OutOfSpaceState.StartSpacePoll();
             ctx.Send(PDiskCtx->PDiskId,
-                    new NPDisk::TEvCheckSpace(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound));
+                    NActors::NewEvent<NPDisk::TEvCheckSpace>(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound));
         }
 
         void Bootstrap(const TActorContext &ctx) {
@@ -107,23 +107,14 @@ namespace NKikimr {
             MonGroup.VDiskSlotUsagePerMille() = static_cast<ui32>(msg->VDiskSlotUsage * 10);  // percent -> permille
             MonGroup.VDiskRawUsagePerMille() = static_cast<ui32>(msg->VDiskRawUsage * 10);  // percent -> permille
 
-            auto spaceColor = StatusFlagToSpaceColor(msg->StatusFlags);
-            MonGroup.CapacityAlertGreen() = (spaceColor == NKikimrBlobStorage::TPDiskSpaceColor::GREEN) ? 1 : 0;
-            MonGroup.CapacityAlertCyan() = (spaceColor == NKikimrBlobStorage::TPDiskSpaceColor::CYAN) ? 1 : 0;
-            MonGroup.CapacityAlertLightYellow() = (spaceColor == NKikimrBlobStorage::TPDiskSpaceColor::LIGHT_YELLOW) ? 1 : 0;
-            MonGroup.CapacityAlertYellow() = (spaceColor == NKikimrBlobStorage::TPDiskSpaceColor::YELLOW) ? 1 : 0;
-            MonGroup.CapacityAlertLightOrange() = (spaceColor == NKikimrBlobStorage::TPDiskSpaceColor::LIGHT_ORANGE) ? 1 : 0;
-            MonGroup.CapacityAlertPreOrange() = (spaceColor == NKikimrBlobStorage::TPDiskSpaceColor::PRE_ORANGE) ? 1 : 0;
-            MonGroup.CapacityAlertOrange() = (spaceColor == NKikimrBlobStorage::TPDiskSpaceColor::ORANGE) ? 1 : 0;
-            MonGroup.CapacityAlertRed() = (spaceColor == NKikimrBlobStorage::TPDiskSpaceColor::RED) ? 1 : 0;
-            MonGroup.CapacityAlertBlack() = (spaceColor == NKikimrBlobStorage::TPDiskSpaceColor::BLACK) ? 1 : 0;
+            MonGroup.CapacityAlert(StatusFlagToSpaceColor(msg->StatusFlags));
 
             if (msg->NumOwners > 0 && VCtx->CostTracker) {
                 VCtx->CostTracker->UpdatePDiskParameters(msg->NumOwners, msg->ExpectedSlotCount);
             }
 
             Become(&TThis::WaitFunc);
-            ctx.Schedule(DskTrackerInterval, new TEvents::TEvWakeup());
+            ctx.Schedule(DskTrackerInterval, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(NMon::TEvHttpInfo::TPtr &ev, const TActorContext &ctx) {
@@ -203,7 +194,7 @@ namespace NKikimr {
                 }
             }
 
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), TDbMon::DskSpaceTrackerId));
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), TDbMon::DskSpaceTrackerId));
         }
 
         void HandlePoison(TEvents::TEvPoisonPill::TPtr &ev, const TActorContext &ctx) {

@@ -1,5 +1,6 @@
 #include "configs_dispatcher.h"
 #include "console.h"
+#include "console_configs_subscriber.h"
 #include "ut_helpers.h"
 
 #include <ydb/core/base/counters.h>
@@ -253,7 +254,7 @@ public:
 
     void SendSubscriptionRequest(const TActorContext &ctx)
     {
-        auto *req = new TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest;
+        auto *req = NActors::NewEvent<TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>();
         req->ConfigItemKinds = Kinds;
         ctx.Send(MakeConfigsDispatcherID(ctx.SelfID.NodeId()), req);
     }
@@ -284,7 +285,7 @@ public:
     {
         auto &rec = ev->Get()->Record;
         if (Sink) {
-            auto *event = new TEvPrivate::TEvGotNotification;
+            auto *event = NActors::NewEvent<TEvPrivate::TEvGotNotification>();
             event->ConfigId.Load(rec.GetConfigId());
             event->Config = rec.GetConfig();
             event->Local = rec.GetLocal();
@@ -307,7 +308,7 @@ public:
         HoldResponse = ev->Get()->Hold;
         if (!HoldResponse)
             ProcessEnqueuedEvents(ctx);
-        ctx.Send(ev->Sender, new TEvPrivate::TEvComplete);
+        ctx.Send(ev->Sender, NActors::NewEvent<TEvPrivate::TEvComplete>());
     }
 
     void Handle(TEvPrivate::TEvSetSubscription::TPtr &ev, const TActorContext &ctx)
@@ -355,7 +356,7 @@ public:
     void Bootstrap(const TActorContext &ctx) {
         Become(&TThis::StateWork);
         ctx.Send(MakeConfigsDispatcherID(ctx.SelfID.NodeId()),
-            new TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest(
+            NActors::NewEvent<TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(
                 (ui32)NKikimrConsole::TConfigItem::PrivateDatabaseConfigItem, ctx.SelfID));
     }
 
@@ -368,7 +369,7 @@ public:
         {
             NKikimrOpaqueConfigUt::TUtPrivateDatabaseConfig impl;
             impl.CopyFrom(*it->second);                 // descriptor-checked, no RTTI
-            auto *event = new TEvPrivate::TEvParsedPrivateDatabaseConfig;
+            auto *event = NActors::NewEvent<TEvPrivate::TEvParsedPrivateDatabaseConfig>();
             event->SecretPort = impl.GetSecretPort();
             parsedCnt++;
             ctx.Send(Sink, event);
@@ -377,7 +378,7 @@ public:
             // opaque payload — section is absent / was cleared. Forward
             // it as a distinguishable event so tests can assert it.
             resetCnt++;
-            ctx.Send(Sink, new TEvPrivate::TEvResetPrivateDatabaseConfig);
+            ctx.Send(Sink, NActors::NewEvent<TEvPrivate::TEvResetPrivateDatabaseConfig>());
         }
         ctx.Send(ev->Sender, new TEvConsole::TEvConfigNotificationResponse(rec), 0, ev->Cookie);
     }
@@ -402,23 +403,86 @@ TActorId AddSubscriber(TTenantTestRuntime &runtime, TVector<ui32> kinds, bool ho
 void HoldSubscriber(TTenantTestRuntime &runtime, TActorId aid)
 {
     TAutoPtr<IEventHandle> handle;
-    runtime.Send(new IEventHandle(aid, runtime.Sender, new TEvPrivate::TEvHoldResponse(true)));
+    runtime.Send(IEventHandle::Create(aid, runtime.Sender, NActors::NewEvent<TEvPrivate::TEvHoldResponse>(true)));
     runtime.GrabEdgeEventRethrow<TEvPrivate::TEvComplete>(handle);
 }
 
 void UnholdSubscriber(TTenantTestRuntime &runtime, TActorId aid)
 {
-    runtime.Send(new IEventHandle(aid, runtime.Sender, new TEvPrivate::TEvHoldResponse(false)));
+    runtime.Send(IEventHandle::Create(aid, runtime.Sender, NActors::NewEvent<TEvPrivate::TEvHoldResponse>(false)));
 }
 
 void SetSubscriptions(TTenantTestRuntime &runtime, TActorId aid, TVector<ui32> kinds)
 {
-    runtime.Send(new IEventHandle(aid, runtime.Sender, new TEvPrivate::TEvSetSubscription(kinds)));
+    runtime.Send(IEventHandle::Create(aid, runtime.Sender, NActors::NewEvent<TEvPrivate::TEvSetSubscription>(kinds)));
 }
 
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TConfigsDispatcherTests) {
+    Y_UNIT_TEST(TestDelayedInitialConsoleNotificationDoesNotResubscribe) {
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        const auto owner = runtime.AllocateEdgeActor();
+        const auto subscriber = runtime.Register(CreateConfigsSubscriber(
+            owner, {(ui32)NKikimrConsole::TConfigItem::LogConfigItem}, {},
+            0, false, 0, {}, {}, TNodeInfo{TENANT1_1_NAME, "type1"}));
+
+        ui64 generation = 0;
+        ui32 fallbackRequests = 0;
+        TTestActorRuntime::TEventFilter previousFilter;
+        previousFilter = runtime.SetEventFilter([&](TTestActorRuntimeBase& rt, TAutoPtr<IEventHandle>& ev) {
+            // Inspect the original event type before the tablet pipe forwards it.
+            if (ev->Sender == subscriber && ev->Type == TEvConsole::EvGetNodeConfigRequest) {
+                ++fallbackRequests;
+            }
+            return previousFilter(rt, ev);
+        });
+
+        bool acknowledged = false;
+        TAutoPtr<IEventHandle> delayedNotification;
+        auto observer = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->Sender == subscriber
+                && ev->GetTypeRewrite() == TEvConsole::EvConfigSubscriptionRequest) {
+                generation = ev->Get<TEvConsole::TEvConfigSubscriptionRequest>()->Record.GetGeneration();
+                UNIT_ASSERT_VALUES_EQUAL_C(generation, 1,
+                    "Waiting for the initial config must not restart the subscription");
+            }
+            if (ev->GetRecipientRewrite() == subscriber
+                && ev->GetTypeRewrite() == TEvConsole::EvConfigSubscriptionResponse) {
+                const auto& record = ev->Get<TEvConsole::TEvConfigSubscriptionResponse>()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+                UNIT_ASSERT_VALUES_EQUAL(record.GetGeneration(), 1);
+                acknowledged = true;
+            }
+            if (ev->GetRecipientRewrite() == subscriber
+                && ev->GetTypeRewrite() == TEvConsole::EvConfigSubscriptionNotification
+                && ev->Get<TEvConsole::TEvConfigSubscriptionNotification>()->Record.HasOrder()) {
+                delayedNotification = ev.Release();
+                return TTestActorRuntime::EEventAction::DROP;
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        // Process the acknowledgement while withholding Console's initial update.
+        runtime.WaitFor("subscription acknowledgement and initial notification", [&]() {
+            return acknowledged && delayedNotification;
+        });
+        UNIT_ASSERT_VALUES_EQUAL_C(fallbackRequests, 0,
+            "Waiting for the initial config must not issue a fallback GetNodeConfig request");
+        UNIT_ASSERT_VALUES_EQUAL(generation, 1);
+
+        const auto& initialRecord = delayedNotification->Get<TEvConsole::TEvConfigSubscriptionNotification>()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(initialRecord.GetGeneration(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(initialRecord.GetOrder(), 1);
+        const auto initialConfig = initialRecord.GetConfig().SerializeAsString();
+        runtime.SetObserverFunc(observer);
+        runtime.Send(delayedNotification.Release());
+        auto notification = runtime.GrabEdgeEvent<TEvConsole::TEvConfigSubscriptionNotification>(owner);
+        UNIT_ASSERT_VALUES_EQUAL(notification->Get()->Record.GetGeneration(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(notification->Get()->Record.GetConfig().SerializeAsString(), initialConfig);
+        runtime.SetEventFilter(previousFilter);
+    }
+
     Y_UNIT_TEST(TestCompositeConveyorConfigSubscription) {
         TTenantTestRuntime runtime(DefaultConsoleTestConfig());
         TAutoPtr<IEventHandle> handle;
@@ -481,8 +545,8 @@ config:
             UNIT_ASSERT(received.GetPileupReplicas());
 
             // Process the subscriber's ACK before adding another subscriber.
-            runtime.Send(new IEventHandle(dispatcher, runtime.Sender,
-                new TEvConfigsDispatcher::TEvGetStateRequest()));
+            runtime.Send(IEventHandle::Create(dispatcher, runtime.Sender,
+                NActors::NewEvent<TEvConfigsDispatcher::TEvGetStateRequest>()));
             runtime.GrabEdgeEventRethrow<TEvConfigsDispatcher::TEvGetStateResponse>(handle);
         }
     }
@@ -493,6 +557,54 @@ config:
 
     Y_UNIT_TEST(TestLateCmsYamlConfigSubscription) {
         CheckLateCmsConfigSubscription(true);
+    }
+
+    Y_UNIT_TEST(TestLateNameserviceSubscriptionUsesProtoWhenYamlEnabled) {
+        using TConfigItem = NKikimrConsole::TConfigItem;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        TAutoPtr<IEventHandle> handle;
+        InitConfigsDispatcher(runtime);
+
+        AddSubscriber(runtime, {TConfigItem::LogConfigItem});
+        runtime.GrabEdgeEventRethrow<TEvPrivate::TEvGotNotification>(handle);
+
+        NKikimrConfig::TAppConfig proto;
+        for (ui32 id : {1u, 2u}) {
+            const TString host = TStringBuilder() << "node" << id;
+            auto* node = proto.MutableNameserviceConfig()->AddNode();
+            node->SetNodeId(id);
+            node->SetHost(host);
+            node->SetInterconnectHost(host);
+            node->SetPort(19001);
+        }
+        CheckConfigure(runtime, Ydb::StatusIds::SUCCESS, MakeAddAction(MakeConfigItem(
+            TConfigItem::NameserviceConfigItem, proto, {}, {}, "", "", 1, TConfigItem::OVERWRITE, "")));
+
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, R"(
+metadata:
+  cluster: ""
+  version: 0
+config:
+  yaml_config_enabled: true
+  log_config:
+    cluster_name: nameservice-ready
+  nameservice_config:
+    node:
+      - node_id: 1
+        host: node1
+        interconnect_host: node1
+        port: 19001
+)");
+        // Wait until the dispatcher has applied the YAML before subscribing.
+        auto log = runtime.GrabEdgeEventRethrow<TEvPrivate::TEvGotNotification>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(log->Config.GetLogConfig().GetClusterName(), "nameservice-ready");
+
+        AddSubscriber(runtime, {TConfigItem::NameserviceConfigItem});
+        auto notification = runtime.GrabEdgeEventRethrow<TEvPrivate::TEvGotNotification>(handle);
+        const auto& nameservice = notification->Config.GetNameserviceConfig();
+        UNIT_ASSERT_VALUES_EQUAL(nameservice.NodeSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(nameservice.GetNode(0).GetNodeId(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(nameservice.GetNode(1).GetNodeId(), 2);
     }
 
     Y_UNIT_TEST(TestSubscriptionNotification) {
@@ -1625,17 +1737,10 @@ Y_UNIT_TEST_SUITE(TConfigsDispatcherObservabilityTests) {
     }
 
     TConfigsDispatcherState QueryState(TTenantTestRuntime& runtime, TActorId dispatcherId) {
-        runtime.Send(new IEventHandle(dispatcherId, runtime.Sender, new TEvConfigsDispatcher::TEvGetStateRequest()));
+        runtime.Send(IEventHandle::Create(dispatcherId, runtime.Sender, NActors::NewEvent<TEvConfigsDispatcher::TEvGetStateRequest>()));
         TAutoPtr<IEventHandle> handle;
         auto response = runtime.GrabEdgeEventRethrow<TEvConfigsDispatcher::TEvGetStateResponse>(handle);
         return response->State;
-    }
-
-    TString QueryStorageYaml(TTenantTestRuntime& runtime, TActorId dispatcherId) {
-        runtime.Send(new IEventHandle(dispatcherId, runtime.Sender, new TEvConfigsDispatcher::TEvGetStorageYamlRequest()));
-        TAutoPtr<IEventHandle> handle;
-        auto response = runtime.GrabEdgeEventRethrow<TEvConfigsDispatcher::TEvGetStorageYamlResponse>(handle);
-        return response->StorageYaml;
     }
 
     TTenantTestConfig ConfigWithoutDispatcher() {
@@ -1862,25 +1967,12 @@ selector_config: []
         UNIT_ASSERT(state.SubscriptionsCount >= 0);
     }
 
-    Y_UNIT_TEST(TestGetStorageYamlRequestResponse) {
-        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
-        InitConfigsDispatcher(runtime);
-
-        TActorId dispatcherId = GetRuntimeDispatcherId(runtime);
-        TString storageYaml = QueryStorageYaml(runtime, dispatcherId);
-
-        UNIT_ASSERT(storageYaml.empty());
-    }
-
     Y_UNIT_TEST(TestSeedNodesInitialization) {
         NKikimrConfig::TAppConfig config;
-        TString storageYaml = "storage:\n  nodes:\n  - node1:2135\n  - node2:2135\n";
-        config.SetStartupStorageYaml(storageYaml);
 
         NConfig::TConfigsDispatcherInitInfo initInfo;
         initInfo.InitialConfig = config;
         initInfo.StartupConfigYaml = "config:\n  log_config:\n    cluster_name: test\n";
-        initInfo.StartupStorageYaml = storageYaml;
         initInfo.Labels["config_source"] = "seed_nodes";
         initInfo.DebugInfo = NConfig::TDebugInfo{};
 
@@ -1900,11 +1992,6 @@ selector_config: []
 
         UNIT_ASSERT_EQUAL(state.ConfigSource, EConfigSource::SeedNodes);
         UNIT_ASSERT_VALUES_EQUAL(state.ConfigSourceLabel, "seed_nodes");
-        UNIT_ASSERT(state.HasStorageYaml);
-        UNIT_ASSERT(state.StorageYamlSize > 0);
-
-        TString retrievedStorageYaml = QueryStorageYaml(runtime, dispatcherId);
-        UNIT_ASSERT_VALUES_EQUAL(retrievedStorageYaml, storageYaml);
     }
 
     Y_UNIT_TEST(TestDynamicConfigInitialization) {
@@ -1933,11 +2020,6 @@ selector_config: []
 
         UNIT_ASSERT_EQUAL(state.ConfigSource, EConfigSource::DynamicConfig);
         UNIT_ASSERT_VALUES_EQUAL(state.ConfigSourceLabel, "dynamic");
-        UNIT_ASSERT(!state.HasStorageYaml);
-        UNIT_ASSERT_VALUES_EQUAL(state.StorageYamlSize, 0);
-
-        TString retrievedStorageYaml = QueryStorageYaml(runtime, dispatcherId);
-        UNIT_ASSERT(retrievedStorageYaml.empty());
     }
 
     Y_UNIT_TEST(TestUnknownConfigSource) {
@@ -1964,7 +2046,6 @@ selector_config: []
 
         UNIT_ASSERT_EQUAL(state.ConfigSource, EConfigSource::DynamicConfig);
         UNIT_ASSERT(state.ConfigSourceLabel.empty());
-        UNIT_ASSERT(!state.HasStorageYaml);
     }
 
     // The dispatcher computes unknown/deprecated fields for the *resolved* config it
@@ -2024,7 +2105,7 @@ selector_config: []
         auto request = MakeHolder<THttpRequest>(HTTP_METHOD_GET);
         request->HttpHeaders.AddHeader("Content-Type", "application/json");
         NMonitoring::TMonService2HttpRequest monReq(nullptr, request.Get(), nullptr, nullptr, "", nullptr);
-        runtime.Send(new IEventHandle(dispatcherId, edge, new NMon::TEvHttpInfo(monReq)));
+        runtime.Send(IEventHandle::Create(dispatcherId, edge, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
 
         const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(handle);
         const TString& answer = response->Answer;
@@ -2070,7 +2151,7 @@ selector_config: []
         auto request = MakeHolder<THttpRequest>(HTTP_METHOD_GET);
         request->HttpHeaders.AddHeader("Content-Type", "application/json");
         NMonitoring::TMonService2HttpRequest monReq(nullptr, request.Get(), nullptr, nullptr, "", nullptr);
-        runtime.Send(new IEventHandle(dispatcherId, edge, new NMon::TEvHttpInfo(monReq)));
+        runtime.Send(IEventHandle::Create(dispatcherId, edge, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
 
         TAutoPtr<IEventHandle> handle;
         const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(handle);
@@ -2096,7 +2177,6 @@ selector_config: []
                 }
             },
             "current_json_config": {},
-            "has_storage_yaml": false,
             "yaml_config": "",
             "unknown_fields": [],
             "initial_json_config": {
@@ -2139,7 +2219,7 @@ config:
         auto subscriptionState = [&]() {
             THttpRequest request(HTTP_METHOD_GET);
             NMonitoring::TMonService2HttpRequest monReq(nullptr, &request, nullptr, nullptr, "", nullptr);
-            runtime.Send(new IEventHandle(dispatcherId, runtime.Sender, new NMon::TEvHttpInfo(monReq)));
+            runtime.Send(IEventHandle::Create(dispatcherId, runtime.Sender, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
             TAutoPtr<IEventHandle> responseHandle;
             const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(responseHandle);
             const auto& answer = response->Answer;

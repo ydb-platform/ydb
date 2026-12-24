@@ -7,7 +7,6 @@
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclog_public_events.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_private_events.h>
 
-#include <ydb/core/util/stlog.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_VDISK_BALANCING
 
@@ -29,13 +28,14 @@ namespace {
         TIntrusivePtr<TBlobStorageGroupInfo> GInfo;
         TQueueActorMapPtr QueueActorMapPtr;
         NMonGroup::TBalancingGroup& MonGroup;
+        TIntrusivePtr<TVDiskContext> VCtx;
 
         TVector<TPartOnMain> Result;
         ui32 RequestsSent = 0;
         ui32 Responses = 0;
     public:
 
-        TPartsRequester(TActorId notifyId, TVector<TLogoBlobID>&& parts, TReplQuoter::TPtr quoter, NMonitoring::TDynamicCounters::TCounterPtr quoterThrottledCounter, TIntrusivePtr<TBlobStorageGroupInfo> gInfo, TQueueActorMapPtr queueActorMapPtr, NMonGroup::TBalancingGroup& monGroup)
+        TPartsRequester(TActorId notifyId, TVector<TLogoBlobID>&& parts, TReplQuoter::TPtr quoter, NMonitoring::TDynamicCounters::TCounterPtr quoterThrottledCounter, TIntrusivePtr<TBlobStorageGroupInfo> gInfo, TQueueActorMapPtr queueActorMapPtr, NMonGroup::TBalancingGroup& monGroup, TIntrusivePtr<TVDiskContext> vCtx)
             : NotifyId(notifyId)
             , Parts(std::move(parts))
             , Quoter(quoter)
@@ -43,6 +43,7 @@ namespace {
             , GInfo(gInfo)
             , QueueActorMapPtr(queueActorMapPtr)
             , MonGroup(monGroup)
+            , VCtx(std::move(vCtx))
             , Result(Parts.size())
         {
         }
@@ -75,7 +76,7 @@ namespace {
                 ui32 msgSize = ev->CalculateSerializedSize();
                 TReplQuoter::QuoteMessage(
                     Quoter,
-                    std::make_unique<IEventHandle>(QueueActorMapPtr->at(TVDiskIdShort(vDiskId)), selfId, ev.release()),
+                    IEventHandle::CreateUnique(QueueActorMapPtr->at(TVDiskIdShort(vDiskId)), selfId, ev.release()),
                     msgSize,
                     0,
                     QuoterThrottledCounter
@@ -86,14 +87,24 @@ namespace {
 
         void Handle(TEvBlobStorage::TEvVGetResult::TPtr ev) {
             ++Responses;
-            auto msg = ev->Get()->Record;
+            const auto& msg = ev->Get()->Record;
             if (msg.GetStatus() != NKikimrProto::EReplyStatus::OK) {
                 return;
             }
 
             for (const auto& res: msg.GetResult()) {
-                auto i = res.GetCookie();
-                Y_DEBUG_ABORT_UNLESS(i < Result.size());
+                const ui64 i = res.GetCookie();
+                const TLogoBlobID id = LogoBlobIDFromLogoBlobID(res.GetBlobID());
+                if (i >= Result.size() || id != Result[i].Key.FullID()) {
+                    // only an item answering the query sent with its cookie may confirm a part; otherwise the part
+                    // stays on this handoff
+                    YDB_LOG_ERROR(VDISKP(VCtx, "Ignoring unexpected result item from main replica"),
+                        {"marker", "BSVB34"},
+                        {"cookie", i},
+                        {"logoBlobID", id},
+                        {"parts", Result.size()});
+                    continue;
+                }
                 for (ui32 partId: res.GetParts()) {
                     if (partId == Result[i].Key.PartId()) {
                         Result[i].HasOnMain = true;
@@ -150,7 +161,7 @@ namespace {
                 {"ingress", ingress.ToString(&GInfo->GetTopology(), Ctx->VCtx->ShortSelfVDisk, keyWithoutPartId)});
 
             TlsActivationContext->Send(
-                new IEventHandle(Ctx->SkeletonId, selfId, new TEvDelLogoBlobDataSyncLog(keyWithoutPartId, ingress, OrderId++)));
+                IEventHandle::Create(Ctx->SkeletonId, selfId, NActors::NewEvent<TEvDelLogoBlobDataSyncLog>(keyWithoutPartId, ingress, OrderId++)));
 
             ++Ctx->MonGroup.MarkedReadyToDelete();
             Ctx->MonGroup.MarkedReadyToDeleteBytes() += GInfo->GetTopology().GType.PartSize(key);
@@ -161,7 +172,7 @@ namespace {
             ++Responses;
             ++Ctx->MonGroup.MarkedReadyToDeleteResponse();
             Ctx->MonGroup.MarkedReadyToDeleteWithResponseBytes() += GInfo->GetTopology().GType.PartSize(ev->Get()->Id);
-            YDB_LOG_INFO(VDISKP(Ctx->VCtx, "Deleted local"),
+            YDB_LOG_INFO(VDISKP(Ctx->VCtx, "Received handoff deletion response"),
                 {"marker", "BSVB21"},
                 {"logoBlobID", ev->Get()->Id});
         }
@@ -199,7 +210,7 @@ namespace {
 
             PartsRequester.SendRequestsToCheckPartsOnMain(SelfId());
 
-            Schedule(Ctx->Cfg.RequestBlobsOnMainTimeout, new NActors::TEvents::TEvWakeup(REQUEST_TIMEOUT_TAG)); // read timeout
+            Schedule(Ctx->Cfg.RequestBlobsOnMainTimeout, NActors::NewEvent<NActors::TEvents::TEvWakeup>(REQUEST_TIMEOUT_TAG)); // read timeout
         }
 
         void Handle(TEvBlobStorage::TEvVGetResult::TPtr ev) {
@@ -243,7 +254,7 @@ namespace {
             if (!partsNotOnMain.empty()) {
                 YDB_LOG_INFO(VDISKP(Ctx->VCtx, "Send TEvBalancingSendPartsOnMain"),
                     {"marker", "BSVB29"});
-                Send(NotifyId, new TEvBalancingSendPartsOnMain(std::move(partsNotOnMain)));
+                Send(NotifyId, NActors::NewEvent<TEvBalancingSendPartsOnMain>(std::move(partsNotOnMain)));
             }
 
             ui32 partsOnMain = PartsRequester.GetResult().size() - partsNotOnMain.size();
@@ -258,7 +269,7 @@ namespace {
         void DeleteLocalParts() {
             Become(&TThis::DeleteState);
 
-            if (CheckPartsOnMain() == 0) {
+            if (CheckPartsOnMain() == 0 || !GInfo->IsInNormalState()) {
                 YDB_LOG_DEBUG(VDISKP(Ctx->VCtx, "Nothing to delete. PassAway"),
                     {"marker", "BSVB25"});
                 PassAway();
@@ -267,7 +278,7 @@ namespace {
 
             PartsDeleter.DeleteParts(SelfId(), PartsRequester.GetResult());
 
-            Schedule(Ctx->Cfg.DeleteBatchTimeout, new NActors::TEvents::TEvWakeup(DELETE_TIMEOUT_TAG)); // delete timeout
+            Schedule(Ctx->Cfg.DeleteBatchTimeout, NActors::NewEvent<NActors::TEvents::TEvWakeup>(DELETE_TIMEOUT_TAG)); // delete timeout
         }
 
         void HandleDelLogoBlobResult(TEvDelLogoBlobDataSyncLogResult::TPtr ev) {
@@ -290,7 +301,7 @@ namespace {
         }
 
         void PassAway() override {
-            Send(NotifyId, new NActors::TEvents::TEvCompleted());
+            Send(NotifyId, NActors::NewEvent<NActors::TEvents::TEvCompleted>());
             YDB_LOG_INFO(VDISKP(Ctx->VCtx, "TDeleter::PassAway"),
                 {"marker", "BSVB32"});
             TActorBootstrapped::PassAway();
@@ -323,7 +334,7 @@ namespace {
             : NotifyId(notifyId)
             , Ctx(ctx)
             , GInfo(ctx->GInfo)
-            , PartsRequester(SelfId(), std::move(parts), Ctx->VCtx->ReplNodeRequestQuoter, Ctx->ReplMonGroup.ReplNodeRequestThrottledMicrosecondsPtr(), GInfo, queueActorMapPtr, Ctx->MonGroup)
+            , PartsRequester(SelfId(), std::move(parts), Ctx->VCtx->ReplNodeRequestQuoter, Ctx->ReplMonGroup.ReplNodeRequestThrottledMicrosecondsPtr(), GInfo, queueActorMapPtr, Ctx->MonGroup, Ctx->VCtx)
             , PartsDeleter(ctx, GInfo)
         {
         }

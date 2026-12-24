@@ -5,46 +5,53 @@ namespace NKikimr::NKqp {
 
 namespace {
 
-using namespace NKikimr::NKqp;
-using namespace NYql;
+bool PreservesPartitioning(const TConnection& connection) {
+    return IsConnection<TMapConnection>(connection) || IsConnection<TStreamLookupConnection>(connection);
+}
 
-void PropagateHashFuncs(TStageGraph& stageGraph, const TKikimrConfiguration::TPtr& config) {
-    const auto defaultHashType = config->HashShuffleFuncType.Get().GetOrElse(config->GetDqDefaultHashShuffleFuncType());
-    const auto columnShardHashType = config->ColumnShardHashShuffleFuncType.Get().GetOrElse(NDq::EHashShuffleFuncType::ColumnShardHashV1);
-
-    // Source stages introduce ColumnShardHashV1 partitioning. Map connections
-    // preserve the producer hash, so sibling HashShuffle connections must use
-    // the same function.
-    THashMap<ui32, NDq::EHashShuffleFuncType> hashTypeByStageId;
-    for (const auto stageId : stageGraph.GetTopologicalOrder()) {
-        auto stageHashType = defaultHashType;
-
-        if (stageGraph.IsSourceStage(stageId)) {
-            stageHashType = columnShardHashType;
-        } else {
-            for (const auto inputStageId : stageGraph.StageInputs.at(stageId)) {
-                for (const auto& connection : stageGraph.GetConnections(inputStageId, stageId)) {
-                    if (!IsConnection<TMapConnection>(connection)) {
-                        continue;
-                    }
-
-                    const auto it = hashTypeByStageId.find(inputStageId);
-                    Y_ENSURE(it != hashTypeByStageId.end(), "Input stage hash function type is not initialized.");
-                    stageHashType = it->second;
-                }
+// Stage assignment has already decided which inputs to shuffle. Choose the hash
+// for each remaining shuffle so equal join keys reach the same task.
+//
+// Map and StreamLookup preserve partitioning, so follow them in both directions
+// from each ColumnShard scan. Shuffles into any stage we reach must use the
+// ColumnShard hash. A shuffle starts a new distribution, so we stop there.
+//
+// For example, assume the default is HashV2 and ColumnShard uses ColumnShardHashV1.
+//   A --Shuffle--> J1 <--Shuffle-- B
+//     Both shuffles use HashV2 if no downstream stage constrains J1.
+//   CS scan --Map--> J <--Shuffle-- B
+//     B must use ColumnShardHashV1 to match the scan.
+//   J1 --Map--> J2 <--Map-- CS scan
+//     The scan's hash propagates back through J2 to J1. Both shuffles feeding
+//     J1 must use ColumnShardHashV1 even though J2 has no shuffles of its own.
+THashSet<TStageId> ColumnShardHashStages(const TStageGraph& graph) {
+    THashSet<TStageId> visited;
+    TVector<const TStage*> pending;
+    const auto visit = [&](const TStage& stage) {
+        if (visited.insert(stage.Id()).second) {
+            pending.push_back(&stage);
+        }
+    };
+    for (const auto* stage : graph.Stages()) {
+        if (stage->StorageType() == NYql::EStorageType::ColumnStorage) {
+            visit(*stage);
+        }
+    }
+    while (!pending.empty()) {
+        const auto* stage = pending.back();
+        pending.pop_back();
+        for (const auto* edge : graph.IncomingEdges(*stage)) {
+            if (PreservesPartitioning(edge->Connection())) {
+                visit(edge->Producer());
             }
         }
-
-        hashTypeByStageId[stageId] = stageHashType;
-
-        for (const auto inputStageId : stageGraph.StageInputs.at(stageId)) {
-            for (const auto& connection : stageGraph.Connections.at(std::make_pair(inputStageId, stageId))) {
-                if (auto* shuffle = dynamic_cast<TShuffleConnection*>(connection.get())) {
-                    shuffle->HashFuncType = stageHashType;
-                }
+        for (const auto* edge : graph.OutgoingEdges(*stage)) {
+            if (PreservesPartitioning(edge->Connection())) {
+                visit(edge->Consumer());
             }
         }
     }
+    return visited;
 }
 
 } // anonymous namespace
@@ -54,7 +61,16 @@ TPropagateHashFuncStage::TPropagateHashFuncStage()
 {}
 
 void TPropagateHashFuncStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
-    PropagateHashFuncs(root.PlanProps.StageGraph, ctx.KqpCtx.Config);
+    auto& graph = root.PlanProps.StageGraph;
+    const auto& config = *ctx.KqpCtx.Config;
+    const auto defaultHash = config.HashShuffleFuncType.Get().GetOrElse(config.GetDqDefaultHashShuffleFuncType());
+    const auto shardHash = config.ColumnShardHashShuffleFuncType.Get().GetOrElse(NYql::NDq::EHashShuffleFuncType::ColumnShardHashV1);
+    const auto constrained = ColumnShardHashStages(graph);
+    for (auto* edge : graph.Edges()) {
+        if (IsConnection<TShuffleConnection>(edge->Connection())) {
+            edge->SetShuffleHashFunction(constrained.contains(edge->Consumer().Id()) ? shardHash : defaultHash);
+        }
+    }
 }
 
 } // namespace NKikimr::NKqp

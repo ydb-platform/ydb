@@ -13,9 +13,16 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/threading/future/async.h>
 
+#include <util/generic/scope.h>
+
 namespace NKikimr::NReplication::NTestHelpers {
 
 class TFeatureFlags: public TTestFeatureFlagsHolder<TFeatureFlags> {
+public:
+    TFeatureFlags() {
+        FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
+        FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
+    }
 };
 
 enum class ERuntimeMode {
@@ -93,7 +100,8 @@ class TEnv {
         Sender = Server.GetRuntime()->AllocateEdgeActor();
     }
 
-    void Login(const TString& database, const TString& user, const TString& password) {
+public:
+    Ydb::StatusIds::StatusCode LoginStatus(const TString& database, const TString& user, const TString& password) {
         Ydb::Auth::LoginRequest request;
         request.set_user(user);
         request.set_password(password);
@@ -101,16 +109,24 @@ class TEnv {
         using TEvLoginRequest = NGRpcService::TGRpcRequestWrapperNoAuth<
             NGRpcService::TRpcServices::EvLogin, Ydb::Auth::LoginRequest, Ydb::Auth::LoginResponse>;
 
-        auto result = NRpcService::DoLocalRpc<TEvLoginRequest>(
-            std::move(request), database, {}, Server.GetRuntime()->GetActorSystem(0)
-        ).ExtractValueSync();
+        auto result = RunCall([&] {
+            return NRpcService::DoLocalRpc<TEvLoginRequest>(
+                std::move(request), database, {}, Server.GetRuntime()->GetActorSystem(0)
+            ).ExtractValueSync();
+        });
 
         const auto& operation = result.operation();
-        UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::SUCCESS, operation.issues(0).message());
+        if (operation.status() == Ydb::StatusIds::SUCCESS) {
+            Ydb::Auth::LoginResult loginResult;
+            operation.result().UnpackTo(&loginResult);
+            UNIT_ASSERT(!loginResult.token().empty());
+        }
+        return operation.status();
+    }
 
-        Ydb::Auth::LoginResult loginResult;
-        operation.result().UnpackTo(&loginResult);
-        UNIT_ASSERT(!loginResult.token().empty());
+private:
+    void Login(const TString& database, const TString& user, const TString& password) {
+        UNIT_ASSERT_VALUES_EQUAL(LoginStatus(database, user, password), Ydb::StatusIds::SUCCESS);
     }
 
 public:
@@ -133,6 +149,7 @@ public:
             .SetDomainName(DomainName)
             .SetNodeCount(nodeCount)
             .SetUseRealThreads(runtimeMode == ERuntimeMode::RealThreads)
+            .SetFeatureFlags(TFeatureFlags().FeatureFlags)
         )
         , Server(Settings)
         , Client(Settings)
@@ -142,10 +159,12 @@ public:
         }
     }
 
-    TEnv(const TFeatureFlags& featureFlags, bool init = true)
-        : Settings(Tests::TServerSettings(PortManager.GetPort(), {}, MakePqConfig())
+    TEnv(const TFeatureFlags& featureFlags, bool init = true, ERuntimeMode runtimeMode = ERuntimeMode::RealThreads,
+            const NKikimrPQ::TPQConfig& pqConfig = MakePqConfig())
+        : Settings(Tests::TServerSettings(PortManager.GetPort(), {}, pqConfig)
             .SetDomainName(DomainName)
             .SetFeatureFlags(featureFlags.FeatureFlags)
+            .SetUseRealThreads(runtimeMode == ERuntimeMode::RealThreads)
         )
         , Server(Settings)
         , Client(Settings)
@@ -164,7 +183,11 @@ public:
     }
 
     explicit TEnv(const TString& user, const TString& password)
-        : TEnv(false)
+        : TEnv(user, password, ERuntimeMode::RealThreads)
+    {}
+
+    TEnv(const TString& user, const TString& password, ERuntimeMode runtimeMode)
+        : TEnv(false, runtimeMode)
     {
         NKikimrReplication::TStaticCredentials staticCreds;
         staticCreds.SetUser(user);
@@ -174,10 +197,10 @@ public:
         const auto db = "/" + ToString(DomainName);
         // create user & set owner
         {
-            auto st = Client.CreateUser(db, user, password);
+            auto st = RunCall([&] { return Client.CreateUser(db, user, password); });
             UNIT_ASSERT_VALUES_EQUAL(st, NMsgBusProxy::EResponseStatus::MSTATUS_OK);
 
-            Client.ModifyOwner("/", DomainName, user);
+            RunCall([&] { return Client.ModifyOwner("/", DomainName, user); });
         }
         // init security state
         {
@@ -185,7 +208,7 @@ public:
         }
         // update security state
         {
-            auto resp = Client.Ls(db);
+            auto resp = RunCall([&] { return Client.Ls(db); });
 
             const auto& desc = resp->Record;
             UNIT_ASSERT(desc.HasPathDescription());
@@ -193,9 +216,45 @@ public:
             UNIT_ASSERT(desc.GetPathDescription().GetDomainDescription().HasSecurityState());
 
             const auto& secState = desc.GetPathDescription().GetDomainDescription().GetSecurityState();
-            Server.GetRuntime()->Send(new IEventHandle(MakeTicketParserID(), Sender,
-                new TEvTicketParser::TEvUpdateLoginSecurityState(secState)));
+            Server.GetRuntime()->Send(IEventHandle::Create(MakeTicketParserID(), Sender,
+                NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(secState)));
         }
+    }
+
+    ~TEnv() {
+        auto& runtime = GetRuntime();
+        // gRPC shutdown progresses in wall time. Pace simulated timers while
+        // waiting for accepted RPCs, rather than fast-forwarding through them.
+        const bool wasFastSimulatedTime = !runtime.IsRealThreads() && runtime.SetFastSimulatedTime(false);
+        Y_DEFER {
+            if (wasFastSimulatedTime) {
+                runtime.SetFastSimulatedTime(true);
+            }
+        };
+
+        RunCall([&] {
+            Server.ShutdownGRpc();
+        });
+    }
+
+    void RotatePassword(const TString& user, const TString& newPassword, const TString& oldPassword) {
+        const auto db = "/" + ToString(DomainName);
+        auto status = RunCall([&] {
+            return Client.ModifyUser(db, {.User = user, .Password = newPassword});
+        });
+        UNIT_ASSERT_VALUES_EQUAL(status, NMsgBusProxy::EResponseStatus::MSTATUS_OK);
+
+        auto resp = RunCall([&] { return Client.Ls(db); });
+        const auto& desc = resp->Record;
+        UNIT_ASSERT(desc.HasPathDescription());
+        UNIT_ASSERT(desc.GetPathDescription().HasDomainDescription());
+        UNIT_ASSERT(desc.GetPathDescription().GetDomainDescription().HasSecurityState());
+        const auto& secState = desc.GetPathDescription().GetDomainDescription().GetSecurityState();
+        Server.GetRuntime()->Send(IEventHandle::Create(MakeTicketParserID(), Sender,
+            NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(secState)));
+
+        UNIT_ASSERT_VALUES_EQUAL(LoginStatus(db, user, newPassword), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(LoginStatus(db, user, oldPassword), Ydb::StatusIds::UNAUTHORIZED);
     }
 
     template <typename... Args>
@@ -244,6 +303,11 @@ public:
     }
 
     template <typename... Args>
+    auto CreateIndexedTable(Args&&... args) {
+        return RunCall([&] { return Client.CreateIndexedTable(std::forward<Args>(args)...); });
+    }
+
+    template <typename... Args>
     auto CreateTableWithIndex(Args&&... args) {
         return Client.CreateTableWithUniformShardedIndex(std::forward<Args>(args)...);
     }
@@ -264,7 +328,7 @@ public:
     }
 
     void SendAsync(const TActorId& recipient, IEventBase* ev) {
-        Server.GetRuntime()->Send(new IEventHandle(recipient, Sender, ev));
+        Server.GetRuntime()->Send(IEventHandle::Create(recipient, Sender, ev));
     }
 
     void SendAsync(const TActorId& recipient, THolder<IEventBase> ev) {

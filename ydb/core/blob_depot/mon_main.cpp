@@ -428,7 +428,7 @@ namespace NKikimr::NBlobDepot {
         do { \
             TABLER() { \
                 TABLED() { Stream << key ;} \
-                TABLED() { Stream << value ;} \
+                TABLED() { Stream << (value); } \
             } \
         } while(false)
 
@@ -456,6 +456,10 @@ namespace NKikimr::NBlobDepot {
                                     mode = "Unknown";
                                 }
                                 BD_MON_TABLE_ROW("Mode", mode);
+                                if (Self->Config.HasBridgeGroupGeneration()) {
+                                    BD_MON_TABLE_ROW("Bridge group generation", Self->Config.GetBridgeGroupGeneration());
+                                    BD_MON_TABLE_ROW("Backup configuration revision", Self->Config.GetBackupConfigRevision());
+                                }
 
                                 auto id_formatter = [] (auto x) { return x; };
 
@@ -470,8 +474,20 @@ namespace NKikimr::NBlobDepot {
                                     BD_MON_TABLE_ROW_WITH_FORMATTER(asyncMode, MaxPendingBytes, FormatByteSize);
                                     BD_MON_TABLE_ROW_WITH_FORMATTER(asyncMode, ThrottleStartBytes, FormatByteSize);
                                     BD_MON_TABLE_ROW_WITH_FORMATTER(asyncMode, ThrottleMaxBytesPerSecond, formatBytePerSecond);
-                                    BD_MON_TABLE_ROW_WITH_FORMATTER(asyncMode, UploadPutsInFlight, id_formatter);
-
+                                    BD_MON_TABLE_ROW("Cooling enabled", Self->IsDataCoolingEnabled() ? "yes" : "no");
+                                    BD_MON_TABLE_ROW("HotTargetBytes", FormatByteSize(asyncMode.GetHotTargetBytes()));
+                                    BD_MON_TABLE_ROW("TargetObjectBytes", FormatByteSize(asyncMode.GetTargetObjectBytes()));
+                                    BD_MON_TABLE_ROW("RepackBelowLivePercent", asyncMode.GetRepackBelowLivePercent());
+                                    BD_MON_TABLE_ROW("UploadPutsInFlight", asyncMode.GetUploadPutsInFlight());
+                                    if (Self->Data->IsLoaded()) {
+                                        const ui64 hot = Self->Data->GetTotalStoredDataSize();
+                                        BD_MON_TABLE_ROW("Hot data", FormatByteSize(hot));
+                                        BD_MON_TABLE_ROW("Hot data above target", FormatByteSize(hot - Min(hot, asyncMode.GetHotTargetBytes())));
+                                        if (Self->IsHotWriteAdmissionEnabled()) {
+                                            BD_MON_TABLE_ROW("Write headroom", FormatByteSize(Self->GetHotWriteHeadroom()));
+                                            BD_MON_TABLE_ROW("Available write credit", FormatByteSize(Self->GetAvailableHotWriteBytes()));
+                                        }
+                                    }
                                 }
 
                                 BD_MON_TABLE_ROW("Endpoint", s3Settings.GetEndpoint());
@@ -650,6 +666,15 @@ document.addEventListener("DOMContentLoaded", ready);
                     KEYVALUE_TABLE({
                         KEYVALUE_UP("Data, bytes", "data", FormatByteSize(Data->GetTotalStoredDataSize()));
                         KEYVALUE_UP("Data in S3, bytes", "data_s3", FormatByteSize(Data->GetTotalS3DataSize()));
+                        KEYVALUE_UP("Live S3 ranges, bytes", "s3_live_range_bytes", FormatByteSize(Data->GetTotalS3LiveBytes()));
+                        KEYVALUE_UP("Hot write credits, bytes", "hot_write_credit_bytes", FormatByteSize(
+                            TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_HOT_WRITE_CREDIT_BYTES].Get()));
+                        KEYVALUE_UP("Hot write waiters", "hot_write_waiters",
+                            TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_HOT_WRITE_WAITERS].Get());
+                        KEYVALUE_UP("Cooling uploads in flight", "cooling_uploads_in_flight",
+                            TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_COOLING_UPLOADS_IN_FLIGHT].Get());
+                        KEYVALUE_UP("Cooling upload failures", "cooling_upload_failures",
+                            TabletCounters->Cumulative()[NKikimrBlobDepot::COUNTER_COOLING_UPLOAD_FAILURES].Get());
                         KEYVALUE_UP("Trash in flight, bytes", "trash_in_flight", FormatByteSize(Data->GetInFlightTrashSize()));
                         KEYVALUE_UP("Loaded trash pending, bytes", "trash_pending", FormatByteSize(Data->GetTotalStoredTrashSize()));
 
@@ -674,6 +699,15 @@ document.addEventListener("DOMContentLoaded", ready);
                     }
                     DIV_CLASS("panel-body") {
                         KEYVALUE_TABLE({
+                            if (Config.HasRecommissionGeneration() && !Config.GetCancelRecommission()) {
+                                KEYVALUE_UP("Restore generation", "r.generation", Config.GetRecommissionGeneration());
+                                KEYVALUE_UP("Restore phase", "r.phase", GetRecommissionPhase());
+                                KEYVALUE_UP("Restored bytes on this boot", "r.copied", FormatByteSize(RecommissionBytesCopied));
+                                KEYVALUE_UP("Restore bytes in flight", "r.pending", FormatByteSize(RecommissionBytesInFlight));
+                                KEYVALUE_UP("Catch-up passes", "r.passes", RecommissionCatchUpPasses);
+                                KEYVALUE_UP("Pending changes", "r.changes", GetRecommissionChanges());
+                                KEYVALUE_UP("Restore error", "r.error", "");
+                            }
                             KEYVALUE_UP("Decommit state", "d.state", DecommitState);
                             KEYVALUE_UP("Assimilator state", "d.running", GroupAssimilatorId ? "running" : "stopped");
                             KEYVALUE_UP("Last assimilated blob id", "d.last_assimilated_blob_id",
@@ -934,6 +968,11 @@ document.addEventListener("DOMContentLoaded", ready);
         NJson::TJsonMap data{
             {"data", formatSize(Data->GetTotalStoredDataSize())},
             {"data_s3", formatSize(Data->GetTotalS3DataSize())},
+            {"s3_live_range_bytes", formatSize(Data->GetTotalS3LiveBytes())},
+            {"hot_write_credit_bytes", formatSize(TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_HOT_WRITE_CREDIT_BYTES].Get())},
+            {"hot_write_waiters", TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_HOT_WRITE_WAITERS].Get()},
+            {"cooling_uploads_in_flight", TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_COOLING_UPLOADS_IN_FLIGHT].Get()},
+            {"cooling_upload_failures", TabletCounters->Cumulative()[NKikimrBlobDepot::COUNTER_COOLING_UPLOAD_FAILURES].Get()},
             {"trash_in_flight", formatSize(Data->GetInFlightTrashSize())},
             {"trash_pending", formatSize(Data->GetTotalStoredTrashSize())},
             {"trash_load_state", trashLoadState},
@@ -949,6 +988,15 @@ document.addEventListener("DOMContentLoaded", ready);
             data["d.state"] = TStringBuilder() << DecommitState;
             data["d.last_assimilated_blob_id"] = Data->LastAssimilatedBlobId ? Data->LastAssimilatedBlobId->ToString() : "<null>";
             AsStats.ToJson(data, pretty);
+            if (Config.HasRecommissionGeneration() && !Config.GetCancelRecommission()) {
+                data["r.generation"] = Config.GetRecommissionGeneration();
+                data["r.phase"] = GetRecommissionPhase();
+                data["r.copied"] = formatSize(RecommissionBytesCopied);
+                data["r.pending"] = formatSize(RecommissionBytesInFlight);
+                data["r.passes"] = RecommissionCatchUpPasses;
+                data["r.changes"] = GetRecommissionChanges();
+                data["r.error"] = RecommissionError;
+            }
         }
 
         json["data"] = std::move(data);

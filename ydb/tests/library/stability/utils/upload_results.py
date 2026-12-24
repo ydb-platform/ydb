@@ -120,7 +120,8 @@ def _build_phase_stats(
         "failed_runs": failed_runs,
         "success_rate": success_rate,
         "hosts_count": len(phase_result.node_runs),
-        "is_successful": phase_result.is_all_success() and total_runs > 0,
+        "preparation_failures": phase_result.preparation_failures,
+        "is_successful": phase_result.is_all_success(),
     }
     if planned_duration is not None:
         phase["planned_duration"] = planned_duration
@@ -193,6 +194,7 @@ def _upload_results(
     stats["workload_type"] = workload_name
     stats["test_timestamp"] = result.start_time
     stats["hosts_count"] = len(result.node_runs)
+    stats["preparation_failures"] = result.preparation_failures
 
     stats["with_warnings"] = False
 
@@ -216,7 +218,7 @@ def _upload_results(
     if had_oom:
         aggregated_errors.append('OOM occurred')
 
-    stats["with_errors"] = len(aggregated_errors) > 0
+    stats["with_errors"] = bool(aggregated_errors or result.preparation_failures)
     stats["node_errors"] = len(aggregated_errors) > 0
 
     is_success = result.is_all_success() and len(aggregated_errors) == 0
@@ -225,9 +227,9 @@ def _upload_results(
     stats["nodes_with_issues"] = list(node.host for node in nodes_with_issues)
     stats["node_error_messages"] = aggregated_errors
 
-    stats["workload_errors"] = None
+    stats["workload_errors"] = True if result.preparation_failures else None
     stats["workload_warnings"] = None
-    stats["workload_error_messages"] = None
+    stats["workload_error_messages"] = list(result.preparation_failures.values()) or None
     stats["workload_warning_messages"] = None
 
     # Phases: main (with or without nemesis) + optional recoverability (always without)

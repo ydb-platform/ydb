@@ -3,6 +3,7 @@
 #include "probes.h"
 #include "scheduler_actor.h"
 #include "scheduler_queue.h"
+#include "scheduler_deadline.h"
 
 #include <ydb/library/actors/interconnect/poller/poller_actor.h>
 #include <util/system/hp_timer.h>
@@ -99,7 +100,7 @@ namespace NActors {
             RealTime = RelaxedLoad(CurrentTimestamp);
             MonotonicTime = RelaxedLoad(CurrentMonotonic);
 
-            ActiveTick = AlignUp<ui64>(MonotonicTime, IntrasecondThreshold);
+            ActiveTick = NSchedulerPrivate::SaturatingAlignUp(MonotonicTime, IntrasecondThreshold);
         }
 
         void Handle(TEvPollerRegisterResult::TPtr ev, const TActorContext& ctx) {
@@ -148,7 +149,7 @@ namespace NActors {
                 // collect everything from queues
                 for (ui32 i = 0; i != Readers.size(); ++i) {
                     while (NSchedulerQueue::TEntry* x = Readers[i]->Pop()) {
-                        const ui64 instant = AlignUp<ui64>(x->InstantMicroseconds, Cfg.ResolutionMicroseconds);
+                        const ui64 instant = NSchedulerPrivate::SaturatingAlignUp(x->InstantMicroseconds, Cfg.ResolutionMicroseconds);
                         IEventHandle* const ev = x->Ev;
                         ISchedulerCookie* const cookie = x->Cookie;
 
@@ -162,7 +163,7 @@ namespace NActors {
                                 queue.Reset(new NSchedulerQueue::TQueueType());
                             queue->Writer.Push(instant, ev, cookie);
                         } else {
-                            const ui64 intrasecond = AlignUp<ui64>(instant, IntrasecondThreshold);
+                            const ui64 intrasecond = NSchedulerPrivate::SaturatingAlignUp(instant, IntrasecondThreshold);
                             TAutoPtr<TMomentMap>& msec = ScheduleMap[intrasecond];
                             if (!msec)
                                 msec.Reset(new TMomentMap());
@@ -208,10 +209,10 @@ namespace NActors {
                         }
                     }
 
-                    if (ActiveTick <= MonotonicTime) {
+                    if (ActiveTick != NSchedulerPrivate::MaxTimestamp && ActiveTick <= MonotonicTime) {
                         Y_DEBUG_ABORT_UNLESS(!ActiveSec || ActiveSec->empty());
                         ActiveSec.Destroy();
-                        ActiveTick += IntrasecondThreshold;
+                        ActiveTick = NSchedulerPrivate::SaturatingAdd(ActiveTick, IntrasecondThreshold);
                         TScheduleMap::iterator it = ScheduleMap.find(ActiveTick);
                         if (it != ScheduleMap.end()) {
                             ActiveSec = it->second;

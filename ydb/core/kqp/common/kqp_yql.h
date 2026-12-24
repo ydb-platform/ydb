@@ -77,6 +77,7 @@ struct TKqpStreamLookupSettings {
     static constexpr std::string_view LockAndLookupStrategyName = "LockAndLookupRows"sv;
 
     TMaybe<ui32> AllowNullKeysPrefixSize;
+    bool LookupJoinUniqueKeys = false;
     EStreamLookupStrategyType Strategy = EStreamLookupStrategyType::Unspecified;
 
     // VectorTopColumn must be a fixed string, but Target and Limit may be calculated in runtime
@@ -176,6 +177,7 @@ public:
     static constexpr TStringBuf ItemsLimitSettingName = "ItemsLimit";
     static constexpr TStringBuf ReverseSettingName = "Reverse";
     static constexpr TStringBuf SortedSettingName = "Sorted";
+    static constexpr TStringBuf RequireSortedReadSettingName = "RequireSortedRead";
     static constexpr TStringBuf SequentialSettingName = "Sequential";
     static constexpr TStringBuf ForcePrimaryName = "ForcePrimary";
     static constexpr TStringBuf GroupByFieldNames = "GroupByFieldNames";
@@ -204,6 +206,7 @@ public:
     TMaybe<ui64> SequentialInFlight;
     TMaybe<ui64> TabletId;
     bool ForcePrimary = false;
+    bool RequireSortedRead = false;
     ui64 PointPrefixLen = 0;
     THashMap<TString, TString> IndexSelectionInfo;
 
@@ -286,8 +289,9 @@ struct TKqpReadTableExplainPrompt {
     static TKqpReadTableExplainPrompt Parse(const NNodes::TCoNameValueTupleList& node);
 };
 
-TString KqpExprToPrettyString(const TExprNode& expr, TExprContext& ctx);
-TString KqpExprToPrettyString(const NNodes::TExprBase& expr, TExprContext& ctx);
+// Callers without a query configuration retain the original allocation strategy.
+TString KqpExprToPrettyString(const TExprNode& expr, TExprContext& ctx, bool enableCompilerOptimizations = false);
+TString KqpExprToPrettyString(const NNodes::TExprBase& expr, TExprContext& ctx, bool enableCompilerOptimizations = false);
 
 TString PrintKqpStageOnly(const NNodes::TDqStageBase& stage, TExprContext& ctx);
 

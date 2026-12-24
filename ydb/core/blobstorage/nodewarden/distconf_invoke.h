@@ -7,6 +7,8 @@
 
 namespace NKikimr::NStorage {
 
+    bool IsOrdinaryMirror3dcGroup(const NKikimrBlobStorage::TGroupInfo& group);
+
     // Bump generation of the bridge proxy group after the groups of its piles got their generations bumped; inline pile
     // is its own pile, so it is not bumped twice. bumpedAsPile tells whether the group was bumped as the pile.
     inline void BumpBridgeProxyGeneration(NKikimrBlobStorage::TGroupInfo *proxyGroup,
@@ -40,7 +42,11 @@ namespace NKikimr::NStorage {
         bool EnablingDistconf = false;
         bool Detached = false;
         bool AdvancesConflictingGeneration = false;
-        bool RecoveryProposition = false;
+        EPropositionMode PropositionMode = EPropositionMode::Normal;
+        bool CommitQuorumConfirmed = false;
+        bool BridgeFailover = false;
+        std::vector<ui64> RetiringGrants; // the root doesn't extend their pile leases while this operation runs
+        std::function<void()> OnLeasesRetired; // restarts the proposition then
 
     public: // Error handling
         struct TExError : yexception {
@@ -69,6 +75,8 @@ namespace NKikimr::NStorage {
                                   std::shared_ptr<TFreshConfigQueryGroup> freshConfigQueryGroup = {});
         TInvokeRequestHandlerActor(TDistributedConfigKeeper *self, TInvokeExternalOperation&& query, ui32 hopNodeId);
 
+        TInvokeOperation::EKind ClassifyForQueue();
+        void YieldToQueuedFailover() const;
         void HandleExecuteQuery();
         void Handle(TEvPrivate::TEvAbortQuery::TPtr ev);
 
@@ -87,13 +95,20 @@ namespace NKikimr::NStorage {
         // Query execution logic
 
         void ExecuteQuery();
-        void IssueScatterTask(TEvScatter&& task, TGatherCallback callback);
+        bool NeedsConfigPrepare() const;
+        void PrepareConfigBallot(bool retryHigher = true);
+        void RecoverVotingExit(std::function<void()> retry = {});
+        void CompletePrepare(const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig& checkpoint);
+        void RecoverAcceptedConfig(const NKikimrBlobStorage::TConfigBallot& ballot, const TPrepareConfigResult& prepared);
+        bool AdoptVotingBase(const TProcessCollectConfigsResult& result);
+        void IssueScatterTask(TEvScatter&& task, TGatherCallback callback, TMonotonic gatherDeadline = TMonotonic::Max());
         void Handle(TEvNodeConfigGather::TPtr ev);
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Configuration update
 
         void UpdateConfig(TQuery::TUpdateConfig *request);
+        void CheckStaticGroupStateUpdate(const NKikimrBlobStorage::TStorageConfig& proposed) const;
         void DescendCommittedStorageConfig(const TQuery::TDescendCommittedStorageConfig& request);
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -103,12 +118,14 @@ namespace NKikimr::NStorage {
         THashMap<TActorId, TVDiskID> ActorToVDisk;
         THashMap<ui32, TVector<std::pair<TActorId, TVDiskID>>> VStatusQueriesAwaitingConnection;
         std::optional<NKikimrBlobStorage::TBaseConfig> BaseConfig;
+        bool WaitingForReassignInputs = false;
         THashSet<TVDiskID> PendingVDiskIds;
         TIntrusivePtr<TBlobStorageGroupInfo> GroupInfo;
         std::optional<TBlobStorageGroupInfo::TGroupVDisks> SuccessfulVDisks;
         std::optional<TResult::TReassignGroupDisk> ReassignGroupDiskResult;
 
         void ReassignGroupDisk(const TQuery::TReassignGroupDisk& cmd);
+        void IssueVStatusQuery(TActorId actorId, TVDiskID vdiskId);
         void IssueVStatusQueries(const NKikimrBlobStorage::TGroupInfo& group);
         void SendVStatusQuery(TActorId actorId, TVDiskID vdiskId, TActorId sessionId = {});
         void SendPendingVStatusQueries(ui32 nodeId, TActorId sessionId);
@@ -125,6 +142,8 @@ namespace NKikimr::NStorage {
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // VDiskSlain/DropDonor logic
 
+        TStorageConfigPtr DropAllDonorsBase;
+
         void StaticVDiskSlain(const TQuery::TStaticVDiskSlain& cmd);
         void DropDonor(const TQuery::TDropDonor& cmd);
         void HandleDropDonorAndSlain(TVDiskID vdiskId, const NKikimrBlobStorage::TVSlotId& vslotId, bool isDropDonor);
@@ -132,6 +151,7 @@ namespace NKikimr::NStorage {
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // State Storage operation
 
+        void FilterStateStorageSelfHealStep(TQuery& command) const;
         void ReassignStateStorageNode(const TQuery::TReassignStateStorageNode& cmd);
         void ReconfigStateStorage(const NKikimrBlobStorage::TStateStorageConfig& cmd);
         void SelfHealStateStorage(const TQuery::TSelfHealStateStorage& cmd);
@@ -150,15 +170,15 @@ namespace NKikimr::NStorage {
 
         NKikimrBlobStorage::TStorageConfig ProposedStorageConfig;
 
-        std::optional<TString> NewYaml;
-        std::optional<TString> NewStorageYaml;
-        std::optional<ui64> MainYamlVersion;
-        std::optional<ui64> StorageYamlVersion;
+        TString NewYaml;
+        ui64 MainYamlVersion = 0;
         bool IsDryRun = false;
 
+        static constexpr TDuration CommitConfirmationTimeout = TDuration::Seconds(30);
+        TDuration NextDisableRetryOffset = TDuration::Seconds(1);
         TStorageConfigPtr ConfigAwaitingCommit;
         TMonotonic CommitConfirmationDeadline;
-        bool FullCommitConfirmationNeeded = false;
+        bool StartWithFullCommitRead = false;
         static constexpr ui64 ConfigValidationTimeoutCookie = 1;
         static constexpr ui64 VStatusTimeoutCookie = 2;
         bool WaitingForConfigValidation = false;
@@ -172,23 +192,32 @@ namespace NKikimr::NStorage {
             OTHER,
             ADD_BRIDGE_PILE, // BSC validates addition of the pile, then ProposedStorageConfig gets proposed
             REMOVE_BRIDGE_PILE, // BSC validates removal of the pile, then ProposedStorageConfig gets proposed
+            BRIDGE_ROLLBACK, // BSC validates the rollback of the bridged cluster, then ProposedStorageConfig gets proposed
         } ControllerOp = EControllerOp::UNSET;
+
+        // for the operations BSC validates before ProposedStorageConfig gets proposed: the interface version BSC needs,
+        // the validation request, and what is being done (for the error message)
+        using TBridgePileControllerOp = std::tuple<ui32, NKikimrBlobStorage::TEvControllerDistconfRequest::EOperation,
+            const char*>;
+        std::optional<TBridgePileControllerOp> GetBridgePileControllerOp() const;
 
         void FetchStorageConfig(const TQuery::TFetchStorageConfig& request);
         void Handle(TEvNodeWardenStorageConfig::TPtr ev);
         void HandleWakeup();
         void HandleWakeup(STFUNC_SIG);
-        void ReplyToFetchStorageConfig(const std::optional<TString>& mainConfigYaml,
-            const std::optional<TString>& storageConfigYaml, bool transient);
+        void ReplyToFetchStorageConfig(const std::optional<TString>& mainConfigYaml, bool transient);
         void ReplaceStorageConfig(const TQuery::TReplaceStorageConfig& request);
-        void ValidateReplaceStorageConfig(const std::optional<TString>& storageConfigYaml, ui64 expectedMainYamlVersion,
-                ui64 expectedStorageYamlVersion);
-        void ReplaceStorageConfigResume(const std::optional<TString>& storageConfigYaml, ui64 expectedMainYamlVersion,
-                ui64 expectedStorageYamlVersion, bool enablingDistconf);
+        void ValidateReplaceStorageConfig(ui64 expectedMainYamlVersion);
+        void ReplaceStorageConfigResume(ui64 expectedMainYamlVersion, bool enablingDistconf);
         void ReplaceStorageConfigExecute();
-        void StartCommitConfirmation();
+        void StartCommitConfirmation(const NKikimrBlobStorage::TStorageConfig *expected = nullptr);
+        static std::vector<TSuccessfulDisk> GetCommittedDisks(const TEvGather::TCollectConfigs& collected,
+            const TStorageConfigMeta& expected, bool includeOlder = false);
+        void RetrySelfHealConfirmationOrFinish(TResult::EStatus status, TStringBuf reason);
+        void FinishConfigChange(const NKikimrBlobStorage::TStorageConfig& committed);
         void CollectCommittedConfig();
         void TryEnableDistconf();
+        void HandleFailoverQueued() const;
         void ConnectToController();
         void Handle(TEvTabletPipe::TEvClientConnected::TPtr ev);
         void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr ev);
@@ -203,12 +232,14 @@ namespace NKikimr::NStorage {
         void NeedBridgeMode();
         void CheckPileNotification(TBridgePileId bridgePileId, ui64 generation);
 
+        bool ValidateBridgeSwitch(const TQuery::TSwitchBridgeClusterState& cmd);
         void SwitchBridgeClusterState(const TQuery::TSwitchBridgeClusterState& cmd);
 
         void NotifyBridgeSyncFinished(const TQuery::TNotifyBridgeSyncFinished& cmd);
         void NotifyBridgeSuspended(const TQuery::TNotifyBridgeSuspended& cmd);
 
         void ConvertToBridge(const TQuery::TConvertToBridge& cmd);
+        void RollbackBridge(const TQuery::TRollbackBridge& cmd);
 
         // check that every node runs with BridgeConfig (and supports bridge features of minFeatureLevel, when it is set),
         // then invoke the callback; every static node listed in requiredNodeIds must report it, while nodes listed in
@@ -224,7 +255,7 @@ namespace NKikimr::NStorage {
         TBridgePileId CheckPileOperation(const TString& pileName, NKikimrBridge::TClusterState::EPileState expectedState,
             bool adding);
         // every node remaining in the cluster has to support pile operations (see RequireBridgeCapability)
-        void RequirePileOperationCapability(TBridgePileId leavingPileId, std::function<void()> callback);
+        void RequireConnectedNodesCapability(ui32 featureLevel, TBridgePileId leavingPileId, std::function<void()> callback);
 
         void AddBridgePile(const TQuery::TAddBridgePile& cmd);
         void AddBridgePileWithBaseConfig();
@@ -239,16 +270,25 @@ namespace NKikimr::NStorage {
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Configuration proposition
 
-        void AdvanceGeneration();
+        void AdvanceGeneration(const TQuery::TAdvanceGeneration& request);
+        bool CanPrioritizeDataCenterChange(const TQuery::TChangeDataCenterState& command) const;
+        void ChangeDataCenterState(const TQuery::TChangeDataCenterState& command);
+        void CheckDataCenterCapabilities(const TEvGather::TCollectConfigs& collected, const TQuery::TChangeDataCenterState& command,
+            const NKikimrBlobStorage::TStorageConfig& next, const THashSet<TString>& activeDataCenters) const;
+        void PromoteStaticGroup(const TPromoteStaticGroup& op);
         void QueryConfig(const TQuery::TQueryConfig& request);
         void CollectConfig(std::function<void(TProcessCollectConfigsResult&&)> callback, bool allowConflictingGenerationAdvance = false);
         void StartRecoveryProposition(TProcessCollectConfigsResult& result);
+        void ResumeAfterBridgeRecovery();
         void CollectBridgeConfig(const NKikimrBlobStorage::TStorageConfig& config, std::function<void()> callback);
         void StartProposition(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev = true,
             const NKikimrBlobStorage::TStorageConfig *propositionBase = nullptr, bool fromBootstrap = false);
         void StartPropositionImpl(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev,
                                   const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap);
         void Handle(TEvPrivate::TEvConfigProposed::TPtr ev);
+        TMonotonic RetirePileLeases(const NKikimrBlobStorage::TStorageConfig& proposed);
+        void WaitOutPileLeases(TMonotonic until, std::function<void()> callback);
+        void HandleLeasesRetired();
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Query termination and result delivery

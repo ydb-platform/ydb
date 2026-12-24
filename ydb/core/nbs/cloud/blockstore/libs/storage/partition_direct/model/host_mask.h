@@ -47,7 +47,8 @@ public:
 
     [[nodiscard]] THostMask LogicalNot() const;
     [[nodiscard]] THostMask LogicalAnd(THostMask other) const;
-    [[nodiscard]] THostMask Include(THostMask other) const;
+    // Returns the union of both masks.
+    [[nodiscard]] THostMask Union(THostMask other) const;
     [[nodiscard]] THostMask Exclude(THostMask other) const;
 
     [[nodiscard]] TIterator begin() const;
@@ -71,6 +72,46 @@ private:
     explicit THostMask(ui32 bits);
 
     ui32 Bits = 0;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+// What is known about the copies of one write on the PBuffer hosts.
+struct TWriteHostsState
+{
+    // A write was sent to the host.
+    THostMask Requested;
+    // At least one write to the host succeeded: the copy is there.
+    THostMask WithCopy;
+    // Every write to the host has answered, all of them succeeded.
+    THostMask Confirmed;
+    // Every write to the host has answered, at least one got an error.
+    THostMask Uncertain;
+
+    // Returns hosts with no write request in flight.
+    [[nodiscard]] THostMask GetFullyAnswered() const
+    {
+        return Confirmed.Union(Uncertain);
+    }
+
+    // Returns the state of the given hosts only.
+    [[nodiscard]] TWriteHostsState Filter(THostMask hosts) const
+    {
+        return {
+            .Requested = Requested.LogicalAnd(hosts),
+            .WithCopy = WithCopy.LogicalAnd(hosts),
+            .Confirmed = Confirmed.LogicalAnd(hosts),
+            .Uncertain = Uncertain.LogicalAnd(hosts)};
+    }
+
+    // Adds what has become known about the hosts.
+    void Merge(TWriteHostsState other)
+    {
+        Requested = Requested.Union(other.Requested);
+        WithCopy = WithCopy.Union(other.WithCopy);
+        Confirmed = Confirmed.Union(other.Confirmed);
+        Uncertain = Uncertain.Union(other.Uncertain);
+    }
 };
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -1,12 +1,17 @@
+#include "change_exchange.h"
 #include "datashard_active_transaction.h"
+#include "datashard_failpoints.h"
 #include <ydb/core/tx/data_events/payload_helper.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common_tx.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/test_tli.h>
+#include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/protos/query_stats.pb.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/long_tx_service/public/lock_handle.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/services/services.pb.h>
 #include "datashard_ut_common_kqp.h"
 
@@ -41,6 +46,114 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         InitRoot(server, sender);
 
         return {runtime, server, sender};
+    }
+
+    std::pair<ui64, ui64> ReadImmediateTxCounters(TTestActorRuntime& runtime, ui64 shard) {
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.SendToPipe(shard, sender, new TEvTablet::TEvGetCounters(), 0, GetPipeConfigWithRetries());
+        const auto response = runtime.GrabEdgeEventRethrow<TEvTablet::TEvGetCountersResponse>(sender);
+        std::optional<ui64> all;
+        std::optional<ui64> writes;
+        for (const auto& counter : response->Get()->Record.GetTabletCounters().GetAppCounters().GetSimpleCounters()) {
+            if (counter.GetName() == "DataShard/ImmediateTxInFly") {
+                all = counter.GetValue();
+            } else if (counter.GetName() == "DataShard/ImmediateWriteTxInFly") {
+                writes = counter.GetValue();
+            }
+        }
+        UNIT_ASSERT_C(all && writes, "Immediate transaction counters not found");
+        return {*all, *writes};
+    }
+
+    Y_UNIT_TEST(ImmediateWriteTxInFly) {
+        auto [runtime, server, sender] = TestCreateServer();
+        TShardedTableOptions opts;
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", opts);
+        const ui64 shard = shards.at(0);
+
+        auto checkCounters = [&](ui64 expectedAll, ui64 expectedWrites) {
+            const auto [all, writes] = ReadImmediateTxCounters(runtime, shard);
+            UNIT_ASSERT_VALUES_EQUAL(all, expectedAll);
+            UNIT_ASSERT_VALUES_EQUAL(writes, expectedWrites);
+        };
+        checkCounters(0, 0);
+
+        // Keep writes active after admission to the pipeline, before execution.
+        TBlockOperationsFailPoint::TGuard blockedWrites([shard](ui64 tabletId, ui64 txId) {
+            return tabletId == shard && (txId == 100 || txId == 101);
+        });
+        for (ui64 txId : {100, 101}) {
+            auto request = MakeWriteRequestOneKeyValue(txId,
+                NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
+                NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
+                tableId, opts.Columns_, txId, txId);
+            runtime.SendToPipe(shard, sender, request.release());
+            runtime.WaitFor("active immediate write", [&] {
+                return blockedWrites.size() == txId - 99;
+            });
+        }
+        checkCounters(2, 2);
+
+        blockedWrites.front().Unblock();
+        blockedWrites.pop_front();
+        WaitForWriteCompleted(runtime, sender);
+        checkCounters(1, 1);
+
+        blockedWrites.Disable();
+        blockedWrites.Unblock();
+        WaitForWriteCompleted(runtime, sender);
+        checkCounters(0, 0);
+
+        // A write that fails during execution must leave no active operation.
+        auto duplicate = MakeWriteRequestOneKeyValue(102,
+            NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_INSERT,
+            tableId, opts.Columns_, 100, 200);
+        Write(runtime, sender, shard, std::move(duplicate),
+            NKikimrDataEvents::TEvWriteResult::STATUS_CONSTRAINT_VIOLATION);
+        checkCounters(0, 0);
+
+        // The gauge must also start from zero after tablet initialization.
+        RebootTablet(runtime, shard, sender);
+        checkCounters(0, 0);
+    }
+
+    Y_UNIT_TEST(ImmediateWriteTxInFlyIgnoresReads) {
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        settings.AppConfig->MutableSharedCacheConfig()->SetMemoryLimit(0);
+        auto [runtime, server, sender] = TestCreateServer(settings);
+        TDisableDataShardLogBatching disableLogBatching;
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1",
+            TShardedTableOptions().ExecutorCacheSize(1));
+        const ui64 shard = shards.at(0);
+        const auto tables = GetTablesByPathId(server, shard).first;
+        const auto description = tables.at(tableId.PathId).GetDescription();
+        ExecSQL(server, sender, "UPSERT INTO `/Root/table-1` (key, value) VALUES (1, 10)");
+        CompactTable(runtime, shard, tableId, false);
+        RebootTablet(runtime, shard, sender);
+        runtime.SimulateSleep(TDuration::Seconds(1));
+
+        // Keep a read active on a page fault. It must not prevent write draining.
+        TBlockEvents<NSharedCache::TEvRequest> pages(runtime);
+        auto read = GetBaseReadRequest(tableId, description, 1, NKikimrDataEvents::FORMAT_CELLVEC);
+        AddKeyQuery(*read, {1});
+        runtime.SendToPipe(shard, sender, read.release());
+        runtime.WaitFor("read page fault", [&] { return !pages.empty(); });
+        {
+            const auto [all, writes] = ReadImmediateTxCounters(runtime, shard);
+            UNIT_ASSERT_VALUES_EQUAL(all, 1);
+            UNIT_ASSERT_VALUES_EQUAL(writes, 0);
+        }
+
+        pages.Stop().Unblock();
+        const auto result = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvReadResult>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->GetRowsCount(), 1);
+        const auto [all, writes] = ReadImmediateTxCounters(runtime, shard);
+        UNIT_ASSERT_VALUES_EQUAL(all, 0);
+        UNIT_ASSERT_VALUES_EQUAL(writes, 0);
     }
 
     Y_UNIT_TEST(ExecSQLUpsertImmediate) {
@@ -845,6 +958,52 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         }
     }
 
+    Y_UNIT_TEST(UpsertEmptyAndSingleRowWideMatrix) {
+        auto [runtime, server, sender] = TestCreateServer();
+        auto opts = TShardedTableOptions().Columns({{"key", "Uint32", true, false}});
+        TString expected = "key = 0";
+        for (ui32 i = 1; i <= 17; ++i) {
+            const TString name = "value" + ToString(i);
+            opts.Columns_.emplace_back(name, "Uint32", false, false);
+            expected += ", " + name + " = " + ToString(i);
+        }
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", opts);
+
+        Upsert(runtime, sender, shards.at(0), tableId, opts.Columns_, 0, 100, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, shards, tableId), "");
+
+        Upsert(runtime, sender, shards.at(0), tableId, opts.Columns_, 1, 101, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, shards, tableId), expected + "\n");
+    }
+
+    Y_UNIT_TEST(UpsertReorderedColumnsWithNulls) {
+        auto [runtime, server, sender] = TestCreateServer();
+        auto opts = TShardedTableOptions().Columns({
+            {"key64", "Uint64", true, false},
+            {"key32", "Uint32", true, false},
+            {"value64", "Uint64", false, false},
+            {"value32", "Uint32", false, false},
+        });
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", opts);
+
+        const std::vector<ui32> columnIds = {1, 2, 4, 3};
+        const std::vector<TCell> cells = {
+            TCell::Make(ui64(1)), TCell::Make(ui32(1)), TCell(),              TCell(),
+            TCell::Make(ui64(1)), TCell::Make(ui32(2)), TCell::Make(ui32(3)), TCell::Make(ui64(4)),
+            TCell::Make(ui64(1)), TCell::Make(ui32(5)), TCell(),              TCell::Make(ui64(6)),
+            TCell::Make(ui64(1)), TCell::Make(ui32(7)), TCell::Make(ui32(8)), TCell(),
+        };
+        Upsert(runtime, sender, shards.at(0), tableId, 100,
+            NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE, columnIds, cells);
+
+        const auto tableState = ReadTable(server, shards, tableId);
+        UNIT_ASSERT_VALUES_EQUAL(tableState,
+            "key64 = 1, key32 = 1, value64 = NULL, value32 = NULL\n"
+            "key64 = 1, key32 = 2, value64 = 4, value32 = 3\n"
+            "key64 = 1, key32 = 5, value64 = 6, value32 = NULL\n"
+            "key64 = 1, key32 = 7, value64 = NULL, value32 = 8\n");
+    }
+
     Y_UNIT_TEST(WriteImmediateBadRequest) {
         auto [runtime, server, sender] = TestCreateServer();
 
@@ -1298,6 +1457,10 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         {
             const auto writeResult = WaitForWriteCompleted(runtime, sender, NKikimrDataEvents::TEvWriteResult::STATUS_CANCELLED);
             UNIT_ASSERT_VALUES_EQUAL(writeResult.GetTxId(), txId);
+            // A cancelled proposal may finish without ever becoming active.
+            const auto [all, writes] = ReadImmediateTxCounters(runtime, shard);
+            UNIT_ASSERT_VALUES_EQUAL(all, 0);
+            UNIT_ASSERT_VALUES_EQUAL(writes, 0);
         }
 
         Cout << "========= Send immediate upserts =========\n";
@@ -1692,6 +1855,919 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
 
     }  // Y_UNIT_TEST
 
+
+    ui64 ReadChangeQueueSize(TTestActorRuntime& runtime, ui64 tabletId) {
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.SendToPipe(tabletId, sender, new TEvTablet::TEvGetCounters(),
+            0, GetPipeConfigWithRetries());
+        const auto response = runtime.GrabEdgeEventRethrow<TEvTablet::TEvGetCountersResponse>(sender);
+        UNIT_ASSERT(response);
+        for (const auto& counter : response->Get()->Record.GetTabletCounters().GetAppCounters().GetSimpleCounters()) {
+            if (counter.GetName() == "DataShard/ChangeQueueSize") {
+                return counter.GetValue();
+            }
+        }
+        UNIT_ASSERT_C(false, "CDC change queue counter not found");
+        return 0;
+    }
+
+    std::tuple<TTestActorRuntime&, Tests::TServer::TPtr, TActorId> CreateCdcQueueServer(
+        bool volatileTransactions, bool inMemoryStateMigration = false, bool writeAlwaysVolatile = false)
+    {
+        TPortManager portManager;
+        NKikimrPQ::TPQConfig pqConfig;
+        pqConfig.SetEnabled(true);
+        pqConfig.SetEnableProtoSourceIdInfo(true);
+        pqConfig.SetTopicsAreFirstClassCitizen(true);
+        pqConfig.SetMaxReadCookies(10);
+        pqConfig.AddClientServiceType()->SetName("data-streams");
+        pqConfig.SetCheckACL(false);
+        pqConfig.SetRequireCredentialsInNewProtocol(false);
+        pqConfig.MutableQuotingConfig()->SetEnableQuoting(false);
+
+        TServerSettings settings(portManager.GetPort(2134), {}, pqConfig);
+        settings.SetDomainName("Root").SetUseRealThreads(false).SetChangesQueueItemsLimit(1);
+        settings.AppConfig->MutableFeatureFlags()->SetEnableDataShardVolatileTransactions(volatileTransactions);
+        settings.AppConfig->MutableFeatureFlags()->SetEnableDataShardWriteAlwaysVolatile(writeAlwaysVolatile);
+        settings.FeatureFlags.SetEnableDataShardInMemoryStateMigration(inMemoryStateMigration);
+        return TestCreateServer(settings);
+    }
+
+    void CheckReadLocksPrepareOnCdcQueueOverflow(bool volatileTransactions, bool writeAlwaysVolatile = false) {
+        auto [runtime, server, sender] = CreateCdcQueueServer(volatileTransactions, false, writeAlwaysVolatile);
+
+        TShardedTableOptions tableOptions;
+        auto [sourceShards, sourceTableId] = CreateShardedTable(server, sender, "/Root", "source", tableOptions);
+        const auto [targetShards, targetTableId] = CreateShardedTable(server, sender, "/Root", "target", tableOptions);
+        const ui64 sourceShard = sourceShards.at(0);
+        const ui64 targetShard = targetShards.at(0);
+        WaitTxNotification(server, sender, AsyncAlterAddStream(server, "/Root", "source", {
+            .Name = "cdc",
+            .Mode = NKikimrSchemeOp::ECdcStreamModeKeysOnly,
+            .Format = NKikimrSchemeOp::ECdcStreamFormatJson,
+        }));
+
+        sourceTableId = ResolveTableId(server, sender, "/Root/source");
+        TBlockEvents<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords> blockedChanges(runtime);
+        UpsertOneKeyValue(runtime, sender, sourceShard, sourceTableId, tableOptions.Columns_,
+            1, 10, 100, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+        runtime.WaitFor("blocked CDC change", [&]{ return !blockedChanges.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(blockedChanges.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(ReadChangeQueueSize(runtime, sourceShard), 1u);
+
+        const ui64 lockTxId = 1234567890001;
+        NLongTxService::TLockHandle lockHandle(lockTxId, runtime.GetActorSystem(0));
+        const auto sourceInfo = GetTablesByPathId(server, sourceShard).first;
+        auto readRequest = GetBaseReadRequest(sourceTableId,
+            sourceInfo.at(sourceTableId.PathId).GetDescription(), 1, NKikimrDataEvents::FORMAT_CELLVEC);
+        readRequest->Record.SetLockTxId(lockTxId);
+        readRequest->Record.SetLockNodeId(runtime.GetNodeId(0));
+        AddKeyQuery(*readRequest, {1});
+        const auto readResult = SendRead(server, sourceShard, readRequest.release(), sender);
+        UNIT_ASSERT(readResult);
+        UNIT_ASSERT_VALUES_EQUAL(FormatIntReadResult(readResult.get()), "1, 10\n");
+        UNIT_ASSERT_VALUES_EQUAL(readResult->Record.GetTxLocks().size(), 1u);
+        const auto& readLock = readResult->Record.GetTxLocks(0);
+        UNIT_ASSERT_C(readLock.GetCounter() < TSysTables::TLocksTable::TLock::ErrorMin,
+            readLock.ShortDebugString());
+        UNIT_ASSERT(!readLock.GetHasWrites());
+
+        const ui64 transactionId = 10000;
+        const auto mode = volatileTransactions
+            ? NKikimrDataEvents::TEvWrite::MODE_VOLATILE_PREPARE
+            : NKikimrDataEvents::TEvWrite::MODE_PREPARE;
+        auto configureLocks = [&](NKikimrDataEvents::TKqpLocks* locks) {
+            locks->SetOp(NKikimrDataEvents::TKqpLocks::Commit);
+            locks->AddSendingShards(sourceShard);
+            if (volatileTransactions) {
+                locks->AddSendingShards(targetShard);
+            }
+            locks->AddReceivingShards(targetShard);
+        };
+
+        auto targetRequest = MakeWriteRequestOneKeyValue(transactionId, mode,
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
+            targetTableId, tableOptions.Columns_, 1, 10);
+        configureLocks(targetRequest->Record.MutableLocks());
+        const auto targetPrepared = Write(runtime, sender, targetShard, std::move(targetRequest),
+            NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+
+        auto sourceRequest = std::make_unique<NEvents::TDataEvents::TEvWrite>(transactionId, mode);
+        configureLocks(sourceRequest->Record.MutableLocks());
+        *sourceRequest->Record.MutableLocks()->AddLocks() = readLock;
+        const auto sourcePrepared = Write(runtime, sender, sourceShard, std::move(sourceRequest),
+            NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+
+        SendProposeToCoordinator(runtime, sender, {sourceShard, targetShard}, {
+            .TxId = transactionId,
+            .Coordinator = targetPrepared.GetDomainCoordinators(0),
+            .MinStep = Max(sourcePrepared.GetMinStep(), targetPrepared.GetMinStep()),
+            .MaxStep = Min(sourcePrepared.GetMaxStep(), targetPrepared.GetMaxStep()),
+            .Volatile = volatileTransactions,
+        });
+        THashSet<ui64> completedShards;
+        for (size_t responseIndex = 0; responseIndex < 2; ++responseIndex) {
+            completedShards.insert(WaitForWriteCompleted(runtime, sender).GetOrigin());
+        }
+        UNIT_ASSERT(completedShards.contains(sourceShard));
+        UNIT_ASSERT(completedShards.contains(targetShard));
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, targetShards, targetTableId), "key = 1, value = 10\n");
+        UNIT_ASSERT_VALUES_EQUAL(ReadChangeQueueSize(runtime, sourceShard), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(blockedChanges.size(), 1u);
+        UpsertOneKeyValue(runtime, sender, sourceShard, sourceTableId, tableOptions.Columns_, 2, 20, 10001,
+            NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE, NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED);
+        blockedChanges.Stop().Unblock();
+    }
+
+    Y_UNIT_TEST_TWIN(ReadLocksPrepareOnCdcQueueOverflow, Volatile) {
+        CheckReadLocksPrepareOnCdcQueueOverflow(Volatile);
+    }
+
+    Y_UNIT_TEST(ReadLocksPrepareOnCdcQueueOverflowAlwaysVolatile) {
+        CheckReadLocksPrepareOnCdcQueueOverflow(false, true);
+    }
+
+    enum class EReadOnlyPrepareLocks {
+        None,
+        Empty,
+        RollbackWrites,
+        Read,
+        BrokenRead,
+        MissingRead,
+    };
+
+    void CheckReadOnlyPrepareOnCdcQueueOverflow(bool volatileTransactions, EReadOnlyPrepareLocks locksKind) {
+        auto [runtime, server, sender] = CreateCdcQueueServer(volatileTransactions);
+        TShardedTableOptions tableOptions;
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "source", tableOptions);
+        const ui64 shard = shards.at(0);
+        WaitTxNotification(server, sender, AsyncAlterAddStream(server, "/Root", "source", {
+            .Name = "cdc",
+            .Mode = NKikimrSchemeOp::ECdcStreamModeKeysOnly,
+            .Format = NKikimrSchemeOp::ECdcStreamFormatJson,
+        }));
+        tableId = ResolveTableId(server, sender, "/Root/source");
+
+        const ui64 lockTxId = 1234567890001;
+        NLongTxService::TLockHandle lockHandle(lockTxId, runtime.GetActorSystem(0));
+        std::optional<NKikimrDataEvents::TLock> txLock;
+        if (locksKind == EReadOnlyPrepareLocks::RollbackWrites) {
+            const auto buffered = UncommittedWrite(runtime, sender, shard, tableId,
+                tableOptions.Columns_, lockTxId, runtime.GetNodeId(0), 2, 20, 0, 0);
+            UNIT_ASSERT_VALUES_EQUAL(buffered.GetTxLocks().size(), 1u);
+            txLock = buffered.GetTxLocks(0);
+            UNIT_ASSERT(txLock->GetHasWrites());
+        } else if (locksKind == EReadOnlyPrepareLocks::Read ||
+                   locksKind == EReadOnlyPrepareLocks::BrokenRead ||
+                   locksKind == EReadOnlyPrepareLocks::MissingRead) {
+            const auto sourceInfo = GetTablesByPathId(server, shard).first;
+            auto request = GetBaseReadRequest(tableId,
+                sourceInfo.at(tableId.PathId).GetDescription(), 1, NKikimrDataEvents::FORMAT_CELLVEC);
+            request->Record.SetLockTxId(lockTxId);
+            request->Record.SetLockNodeId(runtime.GetNodeId(0));
+            AddKeyQuery(*request, { locksKind == EReadOnlyPrepareLocks::BrokenRead ? 1u : 2u });
+            const auto result = SendRead(server, shard, request.release(), sender);
+            UNIT_ASSERT_VALUES_EQUAL(FormatIntReadResult(result.get()), "");
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetTxLocks().size(), 1u);
+            txLock = result->Record.GetTxLocks(0);
+            UNIT_ASSERT(txLock->GetCounter() < TSysTables::TLocksTable::TLock::ErrorMin);
+            UNIT_ASSERT(!txLock->GetHasWrites());
+            if (locksKind == EReadOnlyPrepareLocks::MissingRead) {
+                txLock->SetLockId(lockTxId + 1);
+            }
+        }
+
+        TBlockEvents<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords> blockedChanges(runtime);
+        UpsertOneKeyValue(runtime, sender, shard, tableId, tableOptions.Columns_,
+            1, 10, 100, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+        runtime.WaitFor("blocked CDC change", [&]{ return !blockedChanges.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(ReadChangeQueueSize(runtime, shard), 1u);
+
+        const ui64 transactionId = 10000;
+        const auto mode = volatileTransactions
+            ? NKikimrDataEvents::TEvWrite::MODE_VOLATILE_PREPARE
+            : NKikimrDataEvents::TEvWrite::MODE_PREPARE;
+        auto request = std::make_unique<NEvents::TDataEvents::TEvWrite>(transactionId, mode);
+        if (locksKind != EReadOnlyPrepareLocks::None) {
+            auto* locks = request->Record.MutableLocks();
+            locks->SetOp(locksKind == EReadOnlyPrepareLocks::RollbackWrites
+                ? NKikimrDataEvents::TKqpLocks::Rollback : NKikimrDataEvents::TKqpLocks::Commit);
+            locks->AddSendingShards(shard);
+            if (txLock) {
+                *locks->AddLocks() = *txLock;
+            }
+        }
+        const auto prepared = Write(runtime, sender, shard, std::move(request),
+            NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+        SendProposeToCoordinator(runtime, sender, { shard }, {
+            .TxId = transactionId,
+            .Coordinator = prepared.GetDomainCoordinators(0),
+            .MinStep = prepared.GetMinStep(),
+            .MaxStep = prepared.GetMaxStep(),
+            .Volatile = volatileTransactions,
+        });
+        const auto response = runtime.GrabEdgeEventRethrow<NEvents::TDataEvents::TEvWriteResult>(sender);
+        const bool broken = locksKind == EReadOnlyPrepareLocks::BrokenRead || locksKind == EReadOnlyPrepareLocks::MissingRead;
+        const auto expectedStatus = broken ? NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN
+                                           : NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED;
+        UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), expectedStatus,
+            response->Get()->Record.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetTxId(), transactionId);
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, shards, tableId), "key = 1, value = 10\n");
+        UNIT_ASSERT_VALUES_EQUAL(ReadChangeQueueSize(runtime, shard), 1u);
+        UpsertOneKeyValue(runtime, sender, shard, tableId, tableOptions.Columns_, 3, 30, 10001,
+            NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE, NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED);
+        blockedChanges.Stop().Unblock();
+
+        if (locksKind == EReadOnlyPrepareLocks::RollbackWrites) {
+            runtime.WaitFor("CDC queue drained", [&]{ return ReadChangeQueueSize(runtime, shard) == 0; });
+            auto check = std::make_unique<NEvents::TDataEvents::TEvWrite>(10002, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+            check->Record.MutableLocks()->SetOp(NKikimrDataEvents::TKqpLocks::Commit);
+            *check->Record.MutableLocks()->AddLocks() = *txLock;
+            Write(runtime, sender, shard, std::move(check), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
+            UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, shards, tableId), "key = 1, value = 10\n");
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ReadOnlyPrepareWithoutLocksOnCdcQueueOverflow, Volatile) {
+        CheckReadOnlyPrepareOnCdcQueueOverflow(Volatile, EReadOnlyPrepareLocks::None);
+    }
+
+    Y_UNIT_TEST_TWIN(ReadOnlyPrepareWithEmptyLocksOnCdcQueueOverflow, Volatile) {
+        CheckReadOnlyPrepareOnCdcQueueOverflow(Volatile, EReadOnlyPrepareLocks::Empty);
+    }
+
+    Y_UNIT_TEST_TWIN(ReadOnlyRollbackOnCdcQueueOverflow, Volatile) {
+        CheckReadOnlyPrepareOnCdcQueueOverflow(Volatile, EReadOnlyPrepareLocks::RollbackWrites);
+    }
+
+    Y_UNIT_TEST_TWIN(ReadOnlyPrepareWithoutReceivingShardsOnCdcQueueOverflow, Volatile) {
+        CheckReadOnlyPrepareOnCdcQueueOverflow(Volatile, EReadOnlyPrepareLocks::Read);
+    }
+
+    Y_UNIT_TEST_TWIN(ReadOnlyPrepareRejectsBrokenReadLocksOnCdcQueueOverflow, Volatile) {
+        CheckReadOnlyPrepareOnCdcQueueOverflow(Volatile, EReadOnlyPrepareLocks::BrokenRead);
+    }
+
+    Y_UNIT_TEST_TWIN(ReadOnlyPrepareRejectsMissingReadLocksOnCdcQueueOverflow, Volatile) {
+        CheckReadOnlyPrepareOnCdcQueueOverflow(Volatile, EReadOnlyPrepareLocks::MissingRead);
+    }
+
+    enum class EReadLocksChange {
+        BufferedWrite,
+        ReadConflict,
+        BufferedWriteAfterRestart,
+        BufferedWriteWithoutOverflow,
+        BufferedWriteInWriterRole,
+    };
+
+    void CheckReadLocksPrepareChange(bool volatileTransactions, EReadLocksChange change, bool writeAlwaysVolatile = false) {
+        const bool restart = change == EReadLocksChange::BufferedWriteAfterRestart;
+        auto [runtime, server, sender] = CreateCdcQueueServer(volatileTransactions, volatileTransactions && restart, writeAlwaysVolatile);
+        TShardedTableOptions tableOptions;
+        auto [sourceShards, sourceTableId] = CreateShardedTable(server, sender, "/Root", "source", tableOptions);
+        const auto [targetShards, targetTableId] = CreateShardedTable(server, sender, "/Root", "target", tableOptions);
+        const ui64 sourceShard = sourceShards.at(0);
+        const ui64 targetShard = targetShards.at(0);
+        WaitTxNotification(server, sender, AsyncAlterAddStream(server, "/Root", "source", {
+            .Name = "cdc",
+            .Mode = NKikimrSchemeOp::ECdcStreamModeKeysOnly,
+            .Format = NKikimrSchemeOp::ECdcStreamFormatJson,
+        }));
+        sourceTableId = ResolveTableId(server, sender, "/Root/source");
+        TBlockEvents<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords> blockedChanges(runtime);
+        UpsertOneKeyValue(runtime, sender, sourceShard, sourceTableId, tableOptions.Columns_,
+            1, 10, 100, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+        runtime.WaitFor("blocked CDC change", [&]{ return !blockedChanges.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(ReadChangeQueueSize(runtime, sourceShard), 1u);
+
+        const ui64 lockTxId = 1234567890001;
+        NLongTxService::TLockHandle lockHandle(lockTxId, runtime.GetActorSystem(0));
+        const auto sourceInfo = GetTablesByPathId(server, sourceShard).first;
+        auto readRequest = GetBaseReadRequest(sourceTableId,
+            sourceInfo.at(sourceTableId.PathId).GetDescription(), 1, NKikimrDataEvents::FORMAT_CELLVEC);
+        readRequest->Record.SetLockTxId(lockTxId);
+        readRequest->Record.SetLockNodeId(runtime.GetNodeId(0));
+        AddKeyQuery(*readRequest, {1});
+        const auto readResult = SendRead(server, sourceShard, readRequest.release(), sender);
+        UNIT_ASSERT_VALUES_EQUAL(FormatIntReadResult(readResult.get()), "1, 10\n");
+        UNIT_ASSERT_VALUES_EQUAL(readResult->Record.GetTxLocks().size(), 1u);
+        const auto readLock = readResult->Record.GetTxLocks(0);
+        UNIT_ASSERT(readLock.GetCounter() < TSysTables::TLocksTable::TLock::ErrorMin);
+        UNIT_ASSERT(!readLock.GetHasWrites());
+
+        auto drainChanges = [&] {
+            auto request = MakeWriteRequestOneKeyValue(10001, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
+                NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
+                sourceTableId, tableOptions.Columns_, 99, 99);
+            request->Record.SetOverloadSubscribe(55);
+            const auto overloaded = Write(runtime, sender, sourceShard, std::move(request),
+                NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED);
+            UNIT_ASSERT_VALUES_EQUAL(overloaded.GetOverloadSubscribed(), 55u);
+            blockedChanges.Stop().Unblock();
+            const auto ready = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvOverloadReady>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(ready->Get()->Record.GetTabletID(), sourceShard);
+            UNIT_ASSERT_VALUES_EQUAL(ready->Get()->Record.GetSeqNo(), 55u);
+            UNIT_ASSERT_VALUES_EQUAL(ReadChangeQueueSize(runtime, sourceShard), 0u);
+        };
+        const bool writerRole = change == EReadLocksChange::BufferedWriteInWriterRole;
+        const bool prepareWithoutOverflow = change == EReadLocksChange::BufferedWriteWithoutOverflow || writerRole;
+        if (prepareWithoutOverflow) {
+            drainChanges();
+        }
+
+        const ui64 transactionId = 10000;
+        const auto mode = volatileTransactions ? NKikimrDataEvents::TEvWrite::MODE_VOLATILE_PREPARE : NKikimrDataEvents::TEvWrite::MODE_PREPARE;
+        auto configureLocks = [&](NKikimrDataEvents::TKqpLocks* locks) {
+            locks->SetOp(NKikimrDataEvents::TKqpLocks::Commit);
+            locks->AddSendingShards(sourceShard);
+            if (volatileTransactions) {
+                locks->AddSendingShards(targetShard);
+            }
+            locks->AddReceivingShards(targetShard);
+            if (writerRole) {
+                locks->AddReceivingShards(sourceShard);
+            }
+        };
+        auto targetRequest = MakeWriteRequestOneKeyValue(
+            transactionId, mode, NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT, targetTableId, tableOptions.Columns_, 1, 10);
+        configureLocks(targetRequest->Record.MutableLocks());
+        const auto targetPrepared = Write(runtime, sender, targetShard, std::move(targetRequest),
+            NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+        auto sourceRequest = std::make_unique<NEvents::TDataEvents::TEvWrite>(transactionId, mode);
+        configureLocks(sourceRequest->Record.MutableLocks());
+        *sourceRequest->Record.MutableLocks()->AddLocks() = readLock;
+        const auto sourcePrepared = Write(runtime, sender, sourceShard, std::move(sourceRequest),
+            NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+
+        if (!prepareWithoutOverflow) {
+            drainChanges();
+        }
+        TBlockEvents<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords> blockedLaterChanges(runtime);
+        const bool readConflict = change == EReadLocksChange::ReadConflict;
+        if (readConflict) {
+            UpsertOneKeyValue(runtime, sender, sourceShard, sourceTableId, tableOptions.Columns_,
+                1, 99, 101, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+        } else {
+            const auto buffered = UncommittedWrite(runtime, sender, sourceShard, sourceTableId,
+                tableOptions.Columns_, lockTxId, runtime.GetNodeId(0), 2, 20, 0, 0);
+            UNIT_ASSERT_VALUES_EQUAL(buffered.GetTxLocks().size(), 1u);
+            UNIT_ASSERT(buffered.GetTxLocks(0).GetHasWrites());
+            UNIT_ASSERT_VALUES_EQUAL(buffered.GetTxLocks(0).GetCounter(), readLock.GetCounter());
+            UpsertOneKeyValue(runtime, sender, sourceShard, sourceTableId, tableOptions.Columns_,
+                3, 30, 102, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+        }
+        runtime.WaitFor("CDC queue refilled", [&]{ return !blockedLaterChanges.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(ReadChangeQueueSize(runtime, sourceShard), 1u);
+        if (restart) {
+            RebootTablet(runtime, sourceShard, sender);
+            UNIT_ASSERT_VALUES_EQUAL(ReadChangeQueueSize(runtime, sourceShard), 1u);
+        }
+
+        const auto sourceActor = ResolveTablet(runtime, sourceShard);
+        const bool validateSnapshot = prepareWithoutOverflow && !writerRole;
+        bool capturedProgress = false;
+        TBlockEvents<IEventHandle> blockedProgress(runtime, [&](const TAutoPtr<IEventHandle>& event) {
+            if (validateSnapshot && !capturedProgress && event->GetRecipientRewrite() == sourceActor &&
+                event->GetTypeRewrite() == EventSpaceBegin(TKikimrEvents::ES_PRIVATE) + 0)
+            {
+                capturedProgress = true;
+                return true;
+            }
+            return false;
+        });
+        ui64 planStep = 0;
+        auto observePlanSteps = runtime.AddObserver<TEvTxProcessing::TEvPlanStep>([&](TEvTxProcessing::TEvPlanStep::TPtr& event) {
+            if (event->Get()->Record.GetTabletID() == sourceShard) {
+                for (const auto& transaction : event->Get()->Record.GetTransactions()) {
+                    if (transaction.GetTxId() == transactionId) {
+                        planStep = event->Get()->Record.GetStep();
+                    }
+                }
+            }
+        });
+        auto sendSnapshotRead = [&](ui64 readId) {
+            auto request = GetBaseReadRequest(sourceTableId, sourceInfo.at(sourceTableId.PathId).GetDescription(), readId,
+                NKikimrDataEvents::FORMAT_CELLVEC, TRowVersion(planStep, transactionId));
+            AddKeyQuery(*request, { 1 });
+            AddKeyQuery(*request, { 2 });
+            SendReadAsync(server, sourceShard, request.release(), sender);
+        };
+        auto checkSnapshotRead = [&](ui64 readId) {
+            const auto result = WaitReadResult(server);
+            UNIT_ASSERT(result);
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetReadId(), readId);
+            UNIT_ASSERT_VALUES_EQUAL(FormatIntReadResult(result.get()), "1, 10\n");
+        };
+        SendProposeToCoordinator(runtime, sender, { sourceShard, targetShard },
+            {
+                .TxId = transactionId,
+                .Coordinator = targetPrepared.GetDomainCoordinators(0),
+                .MinStep = Max(sourcePrepared.GetMinStep(), targetPrepared.GetMinStep()),
+                .MaxStep = Min(sourcePrepared.GetMaxStep(), targetPrepared.GetMaxStep()),
+                .Volatile = volatileTransactions,
+            });
+        if (validateSnapshot) {
+            runtime.WaitFor("planned transaction before progress", [&] {
+                return planStep && !blockedProgress.empty();
+            });
+            sendSnapshotRead(2);
+            UNIT_ASSERT(!WaitReadResult(server, TDuration::MilliSeconds(10)));
+            blockedProgress.Stop().Unblock();
+        }
+        THashSet<ui64> completedShards;
+        for (size_t responseIndex = 0; responseIndex < 2; ++responseIndex) {
+            const auto response = runtime.GrabEdgeEventRethrow<NEvents::TDataEvents::TEvWriteResult>(sender);
+            const auto& result = response->Get()->Record;
+            const auto expectedStatus = writerRole ? NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED
+                                        : volatileTransactions && result.GetOrigin() == targetShard
+                                            ? NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED
+                                            : NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN;
+            if (writeAlwaysVolatile && !writerRole && result.GetOrigin() == targetShard) {
+                UNIT_ASSERT_C(result.GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN ||
+                                  result.GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED, result.ShortDebugString());
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expectedStatus, result.ShortDebugString());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(result.GetTxId(), transactionId);
+            completedShards.insert(result.GetOrigin());
+        }
+        UNIT_ASSERT(completedShards.contains(sourceShard));
+        UNIT_ASSERT(completedShards.contains(targetShard));
+        if (validateSnapshot) {
+            checkSnapshotRead(2);
+            sendSnapshotRead(3);
+            checkSnapshotRead(3);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, targetShards, targetTableId), writerRole ? "key = 1, value = 10\n" : "");
+        UNIT_ASSERT_VALUES_EQUAL(
+            ReadTable(server, sourceShards, sourceTableId), readConflict ? "key = 1, value = 99\n"
+                                                            : writerRole ? "key = 1, value = 10\nkey = 2, value = 20\nkey = 3, value = 30\n"
+                                                                         : "key = 1, value = 10\nkey = 3, value = 30\n");
+        blockedLaterChanges.Stop().Unblock();
+    }
+
+    Y_UNIT_TEST_TWIN(ReadLocksPrepareRejectsLateWrites, Volatile) {
+        CheckReadLocksPrepareChange(Volatile, EReadLocksChange::BufferedWrite);
+    }
+
+    Y_UNIT_TEST(ReadLocksPrepareRejectsLateWritesAlwaysVolatile) {
+        CheckReadLocksPrepareChange(false, EReadLocksChange::BufferedWrite, true);
+    }
+
+    Y_UNIT_TEST_TWIN(ReadLocksPreparePreservesReadConflict, Volatile) {
+        CheckReadLocksPrepareChange(Volatile, EReadLocksChange::ReadConflict);
+    }
+
+    Y_UNIT_TEST_TWIN(ReadLocksPrepareRejectsLateWritesAfterRestart, Volatile) {
+        CheckReadLocksPrepareChange(Volatile, EReadLocksChange::BufferedWriteAfterRestart);
+    }
+
+    Y_UNIT_TEST_TWIN(ReadLocksPrepareRejectsLateWritesWithoutOverflow, Volatile) {
+        CheckReadLocksPrepareChange(Volatile, EReadLocksChange::BufferedWriteWithoutOverflow);
+    }
+
+    Y_UNIT_TEST_TWIN(ReadLocksPrepareWriterRolePreservesLateWrites, Volatile) {
+        CheckReadLocksPrepareChange(Volatile, EReadLocksChange::BufferedWriteInWriterRole);
+    }
+
+    Y_UNIT_TEST(ReadLocksPrepareSnapshotWaitsForDurableCommit) {
+        auto [runtime, server, sender] = CreateCdcQueueServer(false);
+        TDisableDataShardLogBatching disableDataShardLogBatching;
+        TShardedTableOptions tableOptions;
+        const auto [sourceShards, sourceTableId] = CreateShardedTable(server, sender, "/Root", "source", tableOptions);
+        const auto [targetShards, targetTableId] = CreateShardedTable(server, sender, "/Root", "target", tableOptions);
+        const ui64 sourceShard = sourceShards.at(0);
+        const ui64 targetShard = targetShards.at(0);
+        UpsertOneKeyValue(
+            runtime, sender, sourceShard, sourceTableId, tableOptions.Columns_, 1, 10, 100, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+
+        const ui64 lockTxId = 1234567890001;
+        NLongTxService::TLockHandle lockHandle(lockTxId, runtime.GetActorSystem(0));
+        const auto sourceInfo = GetTablesByPathId(server, sourceShard).first;
+        auto readRequest =
+            GetBaseReadRequest(sourceTableId, sourceInfo.at(sourceTableId.PathId).GetDescription(), 1, NKikimrDataEvents::FORMAT_CELLVEC);
+        readRequest->Record.SetLockTxId(lockTxId);
+        readRequest->Record.SetLockNodeId(runtime.GetNodeId(0));
+        AddKeyQuery(*readRequest, { 1 });
+        const auto readResult = SendRead(server, sourceShard, readRequest.release(), sender);
+        UNIT_ASSERT_VALUES_EQUAL(FormatIntReadResult(readResult.get()), "1, 10\n");
+        UNIT_ASSERT_VALUES_EQUAL(readResult->Record.GetTxLocks().size(), 1u);
+        const auto& readLock = readResult->Record.GetTxLocks(0);
+        UNIT_ASSERT(readLock.GetCounter() < TSysTables::TLocksTable::TLock::ErrorMin);
+        UNIT_ASSERT(!readLock.GetHasWrites());
+
+        const ui64 transactionId = 10000;
+        auto configureLocks = [&](NKikimrDataEvents::TKqpLocks* locks) {
+            locks->SetOp(NKikimrDataEvents::TKqpLocks::Commit);
+            locks->AddSendingShards(sourceShard);
+            locks->AddReceivingShards(targetShard);
+        };
+        auto targetRequest = MakeWriteRequestOneKeyValue(transactionId, NKikimrDataEvents::TEvWrite::MODE_PREPARE,
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT, targetTableId, tableOptions.Columns_, 1, 10);
+        configureLocks(targetRequest->Record.MutableLocks());
+        const auto targetPrepared =
+            Write(runtime, sender, targetShard, std::move(targetRequest), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+        auto sourceRequest = std::make_unique<NEvents::TDataEvents::TEvWrite>(transactionId, NKikimrDataEvents::TEvWrite::MODE_PREPARE);
+        configureLocks(sourceRequest->Record.MutableLocks());
+        *sourceRequest->Record.MutableLocks()->AddLocks() = readLock;
+        const auto sourcePrepared =
+            Write(runtime, sender, sourceShard, std::move(sourceRequest), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+
+        ui64 planStep = 0;
+        auto observePlanSteps = runtime.AddObserver<TEvTxProcessing::TEvPlanStep>([&](TEvTxProcessing::TEvPlanStep::TPtr& event) {
+            if (event->Get()->Record.GetTabletID() == sourceShard) {
+                for (const auto& transaction : event->Get()->Record.GetTransactions()) {
+                    if (transaction.GetTxId() == transactionId) {
+                        planStep = event->Get()->Record.GetStep();
+                    }
+                }
+            }
+        });
+        bool sourceCompleted = false;
+        auto observeCompletion =
+            runtime.AddObserver<NEvents::TDataEvents::TEvWriteResult>([&](NEvents::TDataEvents::TEvWriteResult::TPtr& event) {
+                const auto& result = event->Get()->Record;
+                if (result.GetOrigin() == sourceShard && result.GetTxId() == transactionId &&
+                    result.GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED)
+                {
+                    sourceCompleted = true;
+                }
+            });
+        TBlockOperationsFailPoint::TGuard blockedOperation([=](ui64 tabletId, ui64 txId) {
+            return tabletId == sourceShard && txId == transactionId;
+        });
+        SendProposeToCoordinator(runtime, sender, { sourceShard, targetShard },
+            {
+                .TxId = transactionId,
+                .Coordinator = targetPrepared.GetDomainCoordinators(0),
+                .MinStep = Max(sourcePrepared.GetMinStep(), targetPrepared.GetMinStep()),
+                .MaxStep = Min(sourcePrepared.GetMaxStep(), targetPrepared.GetMaxStep()),
+            });
+        runtime.WaitFor("read-lock transaction before execution", [&] {
+            return planStep && !blockedOperation.empty();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(blockedOperation.size(), 1u);
+        auto sendSnapshotRead = [&](ui64 readId) {
+            auto request = GetBaseReadRequest(sourceTableId, sourceInfo.at(sourceTableId.PathId).GetDescription(), readId,
+                NKikimrDataEvents::FORMAT_CELLVEC, TRowVersion(planStep, transactionId));
+            AddKeyQuery(*request, { 1 });
+            SendReadAsync(server, sourceShard, request.release(), sender);
+        };
+        auto checkSnapshotRead = [&](ui64 readId) {
+            const auto result = WaitReadResult(server);
+            UNIT_ASSERT(result);
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetReadId(), readId);
+            UNIT_ASSERT_VALUES_EQUAL(FormatIntReadResult(result.get()), "1, 10\n");
+        };
+        sendSnapshotRead(2);
+        checkSnapshotRead(2);
+        TBlockEvents<TEvBlobStorage::TEvPut> blockedCommits(runtime, [sourceShard](const auto& event) {
+            return event->Get()->Id.TabletID() == sourceShard && event->Get()->Id.Channel() == 0;
+        });
+        blockedOperation.Disable();
+        blockedOperation.Unblock();
+        runtime.WaitFor("read-lock transaction durable commit", [&] {
+            return !blockedCommits.empty();
+        });
+        sendSnapshotRead(3);
+        UNIT_ASSERT(!WaitReadResult(server, TDuration::MilliSeconds(10)));
+        UNIT_ASSERT(!sourceCompleted);
+        blockedCommits.Stop().Unblock();
+
+        THashSet<ui64> completedShards;
+        for (size_t responseIndex = 0; responseIndex < 2; ++responseIndex) {
+            completedShards.insert(WaitForWriteCompleted(runtime, sender).GetOrigin());
+        }
+        UNIT_ASSERT(completedShards.contains(sourceShard));
+        UNIT_ASSERT(completedShards.contains(targetShard));
+        checkSnapshotRead(3);
+        sendSnapshotRead(4);
+        checkSnapshotRead(4);
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, targetShards, targetTableId), "key = 1, value = 10\n");
+    }
+
+    Y_UNIT_TEST_TWIN(BufferedWritesPrepareWithoutCdcQueueOverflow, Volatile) {
+        auto [runtime, server, sender] = CreateCdcQueueServer(Volatile);
+        TShardedTableOptions tableOptions;
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "source", tableOptions);
+        const ui64 shard = shards.at(0);
+        WaitTxNotification(server, sender,
+            AsyncAlterAddStream(server, "/Root", "source",
+                {
+                    .Name = "cdc",
+                    .Mode = NKikimrSchemeOp::ECdcStreamModeKeysOnly,
+                    .Format = NKikimrSchemeOp::ECdcStreamFormatJson,
+                }));
+        tableId = ResolveTableId(server, sender, "/Root/source");
+
+        const ui64 lockTxId = 1234567890001;
+        NLongTxService::TLockHandle lockHandle(lockTxId, runtime.GetActorSystem(0));
+        const auto buffered =
+            UncommittedWrite(runtime, sender, shard, tableId, tableOptions.Columns_, lockTxId, runtime.GetNodeId(0), 2, 20, 0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(buffered.GetTxLocks().size(), 1u);
+        auto requestLock = buffered.GetTxLocks(0);
+        UNIT_ASSERT(requestLock.GetHasWrites());
+        requestLock.SetHasWrites(false);
+        UNIT_ASSERT_VALUES_EQUAL(ReadChangeQueueSize(runtime, shard), 0u);
+
+        const ui64 transactionId = 10000;
+        const auto mode = Volatile ? NKikimrDataEvents::TEvWrite::MODE_VOLATILE_PREPARE : NKikimrDataEvents::TEvWrite::MODE_PREPARE;
+        auto request = std::make_unique<NEvents::TDataEvents::TEvWrite>(transactionId, mode);
+        auto* locks = request->Record.MutableLocks();
+        locks->SetOp(NKikimrDataEvents::TKqpLocks::Commit);
+        locks->AddSendingShards(shard);
+        locks->AddReceivingShards(shard);
+        *locks->AddLocks() = requestLock;
+        const auto prepared = Write(runtime, sender, shard, std::move(request), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+        SendProposeToCoordinator(runtime, sender, shards,
+            {
+                .TxId = transactionId,
+                .Coordinator = prepared.GetDomainCoordinators(0),
+                .MinStep = prepared.GetMinStep(),
+                .MaxStep = prepared.GetMaxStep(),
+                .Volatile = Volatile,
+            });
+        UNIT_ASSERT_VALUES_EQUAL(WaitForWriteCompleted(runtime, sender).GetOrigin(), shard);
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, shards, tableId), "key = 2, value = 20\n");
+    }
+
+    Y_UNIT_TEST_TWIN(ReadLocksPreparePreservesBrokenCurrentLock, Volatile) {
+        auto [runtime, server, sender] = CreateCdcQueueServer(Volatile);
+        TShardedTableOptions tableOptions;
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "source", tableOptions);
+        const auto [targetShards, targetTableId] = CreateShardedTable(server, sender, "/Root", "target", tableOptions);
+        const ui64 shard = shards.at(0);
+        const ui64 targetShard = targetShards.at(0);
+        UpsertOneKeyValue(runtime, sender, shard, tableId, tableOptions.Columns_, 1, 10, 100, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+        UpsertOneKeyValue(runtime, sender, shard, tableId, tableOptions.Columns_, 2, 20, 101, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+
+        const ui64 readLockTxId = 1234567890001;
+        const ui64 currentLockTxId = 1234567890002;
+        NLongTxService::TLockHandle readLockHandle(readLockTxId, runtime.GetActorSystem(0));
+        NLongTxService::TLockHandle currentLockHandle(currentLockTxId, runtime.GetActorSystem(0));
+        const auto sourceInfo = GetTablesByPathId(server, shard).first;
+        auto readWithLock = [&](ui64 lockTxId, ui32 key) {
+            auto request =
+                GetBaseReadRequest(tableId, sourceInfo.at(tableId.PathId).GetDescription(), lockTxId, NKikimrDataEvents::FORMAT_CELLVEC);
+            request->Record.SetLockTxId(lockTxId);
+            request->Record.SetLockNodeId(runtime.GetNodeId(0));
+            AddKeyQuery(*request, { key });
+            const auto result = SendRead(server, shard, request.release(), sender);
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetTxLocks().size(), 1u);
+            const auto lock = result->Record.GetTxLocks(0);
+            UNIT_ASSERT(lock.GetCounter() < TSysTables::TLocksTable::TLock::ErrorMin);
+            UNIT_ASSERT(!lock.GetHasWrites());
+            return lock;
+        };
+        const auto readLock = readWithLock(readLockTxId, 1);
+        readWithLock(currentLockTxId, 2);
+        UpsertOneKeyValue(runtime, sender, shard, tableId, tableOptions.Columns_, 2, 99, 102, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+
+        const ui64 transactionId = 10000;
+        const auto mode = Volatile ? NKikimrDataEvents::TEvWrite::MODE_VOLATILE_PREPARE : NKikimrDataEvents::TEvWrite::MODE_PREPARE;
+        auto configureLocks = [&](NKikimrDataEvents::TKqpLocks* locks) {
+            locks->SetOp(NKikimrDataEvents::TKqpLocks::Commit);
+            locks->AddSendingShards(shard);
+            if (Volatile) {
+                locks->AddSendingShards(targetShard);
+            }
+            locks->AddReceivingShards(targetShard);
+        };
+        const auto targetSender = runtime.AllocateEdgeActor();
+        auto targetRequest = MakeWriteRequestOneKeyValue(
+            transactionId, mode, NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT, targetTableId, tableOptions.Columns_, 1, 10);
+        configureLocks(targetRequest->Record.MutableLocks());
+        const auto targetPrepared =
+            Write(runtime, targetSender, targetShard, std::move(targetRequest), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+        auto request = std::make_unique<NEvents::TDataEvents::TEvWrite>(transactionId, mode);
+        request->SetLockId(currentLockTxId, runtime.GetNodeId(0));
+        configureLocks(request->Record.MutableLocks());
+        *request->Record.MutableLocks()->AddLocks() = readLock;
+        const auto prepared = Write(runtime, sender, shard, std::move(request), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+        SendProposeToCoordinator(runtime, sender, { shard, targetShard },
+            {
+                .TxId = transactionId,
+                .Coordinator = targetPrepared.GetDomainCoordinators(0),
+                .MinStep = Max(prepared.GetMinStep(), targetPrepared.GetMinStep()),
+                .MaxStep = Min(prepared.GetMaxStep(), targetPrepared.GetMaxStep()),
+                .Volatile = Volatile,
+            });
+        const auto response = runtime.GrabEdgeEventRethrow<NEvents::TDataEvents::TEvWriteResult>(sender);
+        const auto& result = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, result.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTxId(), transactionId);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetOrigin(), shard);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTxStats().GetLocksBrokenAsVictim(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, shards, tableId), "key = 1, value = 10\nkey = 2, value = 99\n");
+    }
+
+    void CheckReadLocksPrepareAdmission(bool volatileTransactions, bool replicated) {
+        auto [runtime, server, sender] = CreateCdcQueueServer(volatileTransactions);
+        TShardedTableOptions tableOptions;
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "source", tableOptions);
+        const auto [targetShards, targetTableId] = CreateShardedTable(server, sender, "/Root", "target", tableOptions);
+        const ui64 shard = shards.at(0);
+        const ui64 targetShard = targetShards.at(0);
+        const ui64 readLockTxId = 1234567890001;
+        const ui64 writeLockTxId = 1234567890002;
+        NLongTxService::TLockHandle readLockHandle(readLockTxId, runtime.GetActorSystem(0));
+        NLongTxService::TLockHandle writeLockHandle(writeLockTxId, runtime.GetActorSystem(0));
+        const auto buffered =
+            UncommittedWrite(runtime, sender, shard, tableId, tableOptions.Columns_, writeLockTxId, runtime.GetNodeId(0), 2, 20, 0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(buffered.GetTxLocks().size(), 1u);
+        UNIT_ASSERT(buffered.GetTxLocks(0).GetHasWrites());
+
+        auto alter = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+        auto& transaction = *alter->Record.MutableTransaction()->MutableModifyScheme();
+        transaction.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        transaction.SetWorkingDir("/Root");
+        auto* description = transaction.MutableAlterTable();
+        description->SetName("source");
+        if (replicated) {
+            transaction.SetInternal(true);
+            description->MutableReplicationConfig()->SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
+        } else {
+            description->MutablePartitionConfig()->SetFreezeState(NKikimrSchemeOp::EFreezeState::Freeze);
+        }
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, alter.Release()));
+        const auto altered = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(altered->Get()->Record.GetStatus(),
+            TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);
+        WaitTxNotification(server, sender, altered->Get()->Record.GetTxId());
+        tableId = ResolveTableId(server, sender, "/Root/source");
+        const auto sourceInfo = GetTablesByPathId(server, shard).first;
+        auto readRequest = GetBaseReadRequest(tableId, sourceInfo.at(tableId.PathId).GetDescription(), 1, NKikimrDataEvents::FORMAT_CELLVEC);
+        readRequest->Record.SetLockTxId(readLockTxId);
+        readRequest->Record.SetLockNodeId(runtime.GetNodeId(0));
+        AddKeyQuery(*readRequest, { 1 });
+        const auto readResult = SendRead(server, shard, readRequest.release(), sender);
+        UNIT_ASSERT_VALUES_EQUAL(FormatIntReadResult(readResult.get()), "");
+        UNIT_ASSERT_VALUES_EQUAL(readResult->Record.GetTxLocks().size(), 1u);
+        const auto& readLock = readResult->Record.GetTxLocks(0);
+        UNIT_ASSERT(readLock.GetCounter() < TSysTables::TLocksTable::TLock::ErrorMin);
+        UNIT_ASSERT(!readLock.GetHasWrites());
+
+        const auto mode = volatileTransactions ? NKikimrDataEvents::TEvWrite::MODE_VOLATILE_PREPARE : NKikimrDataEvents::TEvWrite::MODE_PREPARE;
+        auto configureLocks = [&](NKikimrDataEvents::TKqpLocks* locks) {
+            locks->SetOp(NKikimrDataEvents::TKqpLocks::Commit);
+            locks->AddSendingShards(shard);
+            if (volatileTransactions) {
+                locks->AddSendingShards(targetShard);
+            }
+            locks->AddReceivingShards(targetShard);
+        };
+        auto prepareLocks = [&](ui64 transactionId, const NKikimrDataEvents::TLock& lock,
+                                NKikimrDataEvents::TEvWriteResult::EStatus expectedStatus) {
+            auto request = std::make_unique<NEvents::TDataEvents::TEvWrite>(transactionId, mode);
+            configureLocks(request->Record.MutableLocks());
+            *request->Record.MutableLocks()->AddLocks() = lock;
+            return Write(runtime, sender, shard, std::move(request), expectedStatus);
+        };
+        const auto rejectedStatus =
+            replicated ? NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST : NKikimrDataEvents::TEvWriteResult::STATUS_INTERNAL_ERROR;
+        prepareLocks(9999, buffered.GetTxLocks(0), rejectedStatus);
+        auto requestWriteLock = buffered.GetTxLocks(0);
+        requestWriteLock.SetHasWrites(false);
+        const ui64 invalidTransactionId = 10000;
+        const auto invalidPrepared = prepareLocks(invalidTransactionId, requestWriteLock, NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+        auto invalidTargetRequest = MakeWriteRequestOneKeyValue(
+            invalidTransactionId, mode, NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT, targetTableId, tableOptions.Columns_, 1, 10);
+        configureLocks(invalidTargetRequest->Record.MutableLocks());
+        const auto invalidTargetPrepared =
+            Write(runtime, sender, targetShard, std::move(invalidTargetRequest), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+        SendProposeToCoordinator(runtime, sender, { shard, targetShard }, {
+            .TxId = invalidTransactionId,
+            .Coordinator = invalidTargetPrepared.GetDomainCoordinators(0),
+            .MinStep = Max(invalidPrepared.GetMinStep(), invalidTargetPrepared.GetMinStep()),
+            .MaxStep = Min(invalidPrepared.GetMaxStep(), invalidTargetPrepared.GetMaxStep()),
+            .Volatile = volatileTransactions,
+        });
+        THashSet<ui64> abortedShards;
+        for (size_t responseIndex = 0; responseIndex < 2; ++responseIndex) {
+            const auto response = runtime.GrabEdgeEventRethrow<NEvents::TDataEvents::TEvWriteResult>(sender);
+            const auto& result = response->Get()->Record;
+            if (result.GetOrigin() == shard || !volatileTransactions) {
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, result.ShortDebugString());
+            } else {
+                UNIT_ASSERT_C(result.GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN ||
+                              result.GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED, result.ShortDebugString());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(result.GetTxId(), invalidTransactionId);
+            abortedShards.insert(result.GetOrigin());
+        }
+        UNIT_ASSERT(abortedShards.contains(shard));
+        UNIT_ASSERT(abortedShards.contains(targetShard));
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, shards, tableId), "");
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, targetShards, targetTableId), "");
+        UpsertOneKeyValue(
+            runtime, sender, shard, tableId, tableOptions.Columns_, 3, 30, 10001, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE, rejectedStatus);
+
+        const ui64 transactionId = 10002;
+        auto targetRequest = MakeWriteRequestOneKeyValue(
+            transactionId, mode, NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT, targetTableId, tableOptions.Columns_, 1, 10);
+        configureLocks(targetRequest->Record.MutableLocks());
+        const auto targetPrepared =
+            Write(runtime, sender, targetShard, std::move(targetRequest), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+        const auto prepared = prepareLocks(transactionId, readLock, NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+        SendProposeToCoordinator(runtime, sender, { shard, targetShard },
+            {
+                .TxId = transactionId,
+                .Coordinator = targetPrepared.GetDomainCoordinators(0),
+                .MinStep = Max(prepared.GetMinStep(), targetPrepared.GetMinStep()),
+                .MaxStep = Min(prepared.GetMaxStep(), targetPrepared.GetMaxStep()),
+                .Volatile = volatileTransactions,
+            });
+        THashSet<ui64> completedShards;
+        for (size_t responseIndex = 0; responseIndex < 2; ++responseIndex) {
+            completedShards.insert(WaitForWriteCompleted(runtime, sender).GetOrigin());
+        }
+        UNIT_ASSERT(completedShards.contains(shard));
+        UNIT_ASSERT(completedShards.contains(targetShard));
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, shards, tableId), "");
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, targetShards, targetTableId), "key = 1, value = 10\n");
+    }
+
+    Y_UNIT_TEST_TWIN(ReadLocksPrepareOnReplicatedTable, Volatile) {
+        CheckReadLocksPrepareAdmission(Volatile, true);
+    }
+
+    Y_UNIT_TEST_TWIN(ReadLocksPrepareOnFrozenTable, Volatile) {
+        CheckReadLocksPrepareAdmission(Volatile, false);
+    }
+
+    Y_UNIT_TEST_TWIN(BufferedWritesCommitOnCdcQueueOverflow, Volatile) {
+        auto [runtime, server, sender] = CreateCdcQueueServer(Volatile);
+        TShardedTableOptions tableOptions;
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "source", tableOptions);
+        const auto targetShards = std::get<0>(CreateShardedTable(server, sender, "/Root", "target", tableOptions));
+        const ui64 shard = shards.at(0);
+        const ui64 targetShard = targetShards.at(0);
+        WaitTxNotification(server, sender,
+            AsyncAlterAddStream(server, "/Root", "source",
+                {
+                    .Name = "cdc",
+                    .Mode = NKikimrSchemeOp::ECdcStreamModeKeysOnly,
+                    .Format = NKikimrSchemeOp::ECdcStreamFormatJson,
+                }));
+        tableId = ResolveTableId(server, sender, "/Root/source");
+
+        const ui64 lockTxId = 1234567890001;
+        NLongTxService::TLockHandle lockHandle(lockTxId, runtime.GetActorSystem(0));
+        const auto buffered = UncommittedWrite(runtime, sender, shard, tableId, tableOptions.Columns_,
+            lockTxId, runtime.GetNodeId(0), 2, 20, 0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(buffered.GetTxLocks().size(), 1u);
+        const auto& writeLock = buffered.GetTxLocks(0);
+        UNIT_ASSERT(writeLock.GetHasWrites());
+
+        TBlockEvents<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords> blockedChanges(runtime);
+        UpsertOneKeyValue(runtime, sender, shard, tableId, tableOptions.Columns_,
+            1, 10, 100, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+        runtime.WaitFor("blocked CDC change", [&]{ return !blockedChanges.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(ReadChangeQueueSize(runtime, shard), 1u);
+
+        const auto mode = Volatile
+            ? NKikimrDataEvents::TEvWrite::MODE_VOLATILE_PREPARE
+            : NKikimrDataEvents::TEvWrite::MODE_PREPARE;
+        const ui64 subscriptionSequence = 55;
+        for (size_t variantIndex = 0; variantIndex < 3; ++variantIndex) {
+            auto requestLock = writeLock;
+            if (variantIndex == 1) {
+                requestLock.SetHasWrites(false);
+            } else if (variantIndex == 2) {
+                requestLock.ClearHasWrites();
+            }
+            auto request = std::make_unique<NEvents::TDataEvents::TEvWrite>(10000 + variantIndex, mode);
+            auto* locks = request->Record.MutableLocks();
+            locks->SetOp(NKikimrDataEvents::TKqpLocks::Commit);
+            locks->AddSendingShards(shard);
+            if (Volatile) {
+                locks->AddSendingShards(targetShard);
+            }
+            locks->AddReceivingShards(targetShard);
+            *locks->AddLocks() = requestLock;
+            if (variantIndex == 0) {
+                request->Record.SetOverloadSubscribe(subscriptionSequence);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(request->Record.OperationsSize(), 0u);
+            const auto overloaded = Write(runtime, sender, shard, std::move(request), NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED);
+            if (variantIndex == 0) {
+                UNIT_ASSERT_VALUES_EQUAL(overloaded.GetOverloadSubscribed(), subscriptionSequence);
+            }
+        }
+        CommitLock(runtime, sender, shard, writeLock,
+            NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED);
+        UNIT_ASSERT_VALUES_EQUAL(ReadChangeQueueSize(runtime, shard), 1u);
+
+        blockedChanges.Stop().Unblock();
+        const auto ready = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvOverloadReady>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(ready->Get()->Record.GetTabletID(), shard);
+        UNIT_ASSERT_VALUES_EQUAL(ready->Get()->Record.GetSeqNo(), subscriptionSequence);
+        UNIT_ASSERT_VALUES_EQUAL(ReadChangeQueueSize(runtime, shard), 0u);
+        CommitLock(runtime, sender, shard, writeLock);
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, shards, tableId),
+            "key = 1, value = 10\nkey = 2, value = 20\n");
+    }
     using TWriteRequestPtr = std::unique_ptr<NEvents::TDataEvents::TEvWrite>;
     using TModifyWriteRequestCallback = std::function<void(const TWriteRequestPtr&)>;
 
@@ -3667,12 +4743,13 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
             "{ items { int32_value: 13 } items { int32_value: 1004 } }");
     }
 
-    Y_UNIT_TEST(UncommittedUpdateLockMissingRow) {
+    Y_UNIT_TEST_TWIN(UncommittedUpdateLockMissingRow, WithWriteSeqNum) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false);
 
+        serverSettings.AppConfig->MutableFeatureFlags()->SetEnableDataShardUncommittedWriteSeqNum(WithWriteSeqNum);
         auto [runtime, server, sender] = TestCreateServer(serverSettings);
 
         TDisableDataShardLogBatching disableDataShardLogBatching;
@@ -3741,9 +4818,14 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         UNIT_ASSERT_VALUES_EQUAL(writeLocks.size(), 1u);
         {
             const auto& lock = writeLocks.back();
-            UNIT_ASSERT_C(
-                !lock.GetHasWrites() && lock.GetCounter() < 1000000,
-                "Unexpected lock: " << lock.DebugString());
+            // A no-op with WSN keeps a write lock for deduplication, even though
+            // the missing row produced no uncommitted data for this transaction.
+            UNIT_ASSERT_VALUES_EQUAL_C(lock.GetHasWrites(), WithWriteSeqNum, lock.DebugString());
+            UNIT_ASSERT_LT(lock.GetCounter(), 1000000u);
+            UNIT_ASSERT_VALUES_EQUAL(lock.WriteSeqNumsSize(), WithWriteSeqNum ? 1 : 0);
+            runtime.SendToPipe(lock.GetDataShard(), sender, new TEvDataShard::TEvGetOpenTxs(tableId.PathId));
+            auto open = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(sender);
+            UNIT_ASSERT(!open->Get()->OpenTxs.contains(lock.GetLockId()));
         }
 
         // Upsert a value which conflicts with the update above
@@ -3980,12 +5062,13 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         }
     }
 
-    Y_UNIT_TEST(UncommittedUpdateLockUncommittedNewRow) {
+    Y_UNIT_TEST_TWIN(UncommittedUpdateLockUncommittedNewRow, WithWriteSeqNum) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false);
 
+        serverSettings.AppConfig->MutableFeatureFlags()->SetEnableDataShardUncommittedWriteSeqNum(WithWriteSeqNum);
         auto [runtime, server, sender] = TestCreateServer(serverSettings);
 
         TDisableDataShardLogBatching disableDataShardLogBatching;
@@ -4081,9 +5164,14 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         UNIT_ASSERT_VALUES_EQUAL(writeLocks.size(), 1u);
         {
             const auto& lock = writeLocks.back();
-            UNIT_ASSERT_C(
-                !lock.GetHasWrites() && lock.GetCounter() < 1000000,
-                "Unexpected lock: " << lock.DebugString());
+            // A no-op with WSN keeps a write lock for deduplication, even though
+            // the missing row produced no uncommitted data for this transaction.
+            UNIT_ASSERT_VALUES_EQUAL_C(lock.GetHasWrites(), WithWriteSeqNum, lock.DebugString());
+            UNIT_ASSERT_LT(lock.GetCounter(), 1000000u);
+            UNIT_ASSERT_VALUES_EQUAL(lock.WriteSeqNumsSize(), WithWriteSeqNum ? 1 : 0);
+            runtime.SendToPipe(lock.GetDataShard(), sender, new TEvDataShard::TEvGetOpenTxs(tableId.PathId));
+            auto open = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(sender);
+            UNIT_ASSERT(!open->Get()->OpenTxs.contains(lock.GetLockId()));
         }
 
         // Now we commit tx2, which makes it impossible to commit tx1
@@ -4489,6 +5577,198 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         UNIT_ASSERT_VALUES_EQUAL(getTxCompleteLagCounter(), 0u);
     }
 
+    Y_UNIT_TEST_TWIN(UncommittedAncestorWriteRequiresLocksTransfer, TransferEnabled) {
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        settings.AppConfig->MutableFeatureFlags()->SetEnableDataShardUncommittedWriteSeqNum(true);
+        settings.AppConfig->MutableFeatureFlags()->SetEnableDataShardLocksTransferOnSplit(TransferEnabled);
+        auto [runtime, server, sender] = TestCreateServer(settings);
+        TShardedTableOptions opts;
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", opts);
+        const ui64 shard = shards.at(0);
+        const ui64 owner = shard + 100;
+
+        for (bool empty : {false, true}) {
+            const ui64 lockId = 1234567890001 + ui64(empty);
+            NLongTxService::TLockHandle handle(lockId, runtime.GetActorSystem(0));
+            auto makeRequest = [&](bool ancestor) {
+                auto req = std::make_unique<NEvents::TDataEvents::TEvWrite>(NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+                req->SetLockId(lockId, runtime.GetNodeId(0));
+                TVector<TCell> cells;
+                if (!empty) {
+                    cells = {TCell::Make(ui32(1)), TCell::Make(ui32(11))};
+                }
+                TSerializedCellMatrix matrix(cells, empty ? 0 : 1, 2);
+                const auto payload = NKikimr::NEvWrite::TPayloadWriter<NEvents::TDataEvents::TEvWrite>(*req)
+                    .AddDataToPayload(matrix.ReleaseBuffer());
+                auto& op = req->AddOperation(NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
+                    tableId, {1, 2}, payload, NKikimrDataEvents::FORMAT_CELLVEC);
+                op.MutableWriteSeqNum()->SetWriterIndex(0);
+                op.MutableWriteSeqNum()->SetWriteSeqNum(1);
+                if (ancestor) {
+                    op.AddAncestors(owner);
+                }
+                return req;
+            };
+
+            NKikimrDataEvents::TEvWriteResult result;
+            if (TransferEnabled) {
+                result = Write(runtime, sender, shard, makeRequest(true),
+                    NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+            } else {
+                const auto rejected = Write(runtime, sender, shard, makeRequest(true),
+                    NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST);
+                UNIT_ASSERT_VALUES_EQUAL(rejected.TxLocksSize(), 0);
+                UNIT_ASSERT(rejected.GetIssues(0).message().Contains("EnableDataShardLocksTransferOnSplit"));
+                // Rejection must not consume WSN=1 or disable ordinary current writes.
+                result = Write(runtime, sender, shard, makeRequest(false),
+                    NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(result.TxLocksSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetTxLocks(0).GetDataShard(), TransferEnabled ? owner : shard);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetTxLocks(0).GetCreatedOn(), shard);
+            UNIT_ASSERT_VALUES_EQUAL(WriteSeqNumOf(result.GetTxLocks(0)).GetWriteSeqNum(), 1);
+            CommitLock(runtime, sender, shard, result.GetTxLocks(0));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, shards, tableId), "key = 1, value = 11\n");
+    }
+
+    Y_UNIT_TEST_TWIN(UncommittedWriteRejectsWrongTableOwner, Empty) {
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        settings.AppConfig->MutableFeatureFlags()->SetEnableDataShardUncommittedWriteSeqNum(true);
+        auto [runtime, server, sender] = TestCreateServer(settings);
+        TShardedTableOptions opts;
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", opts);
+        const ui64 shard = shards.at(0);
+        const ui64 lockId = 1234567890001;
+        NLongTxService::TLockHandle handle(lockId, runtime.GetActorSystem(0));
+        const TTableId wrongTableId(tableId.PathId.OwnerId + 1, tableId.PathId.LocalPathId, tableId.SchemaVersion);
+        auto makeRequest = [&](const TTableId& target, ui64 wsn) {
+            auto req = std::make_unique<NEvents::TDataEvents::TEvWrite>(NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+            req->SetLockId(lockId, runtime.GetNodeId(0));
+            TVector<TCell> cells;
+            if (!Empty) {
+                cells = {TCell::Make(ui32(1)), TCell::Make(ui32(wsn * 11))};
+            }
+            TSerializedCellMatrix matrix(cells, Empty ? 0 : 1, 2);
+            const auto payload = NKikimr::NEvWrite::TPayloadWriter<NEvents::TDataEvents::TEvWrite>(*req)
+                .AddDataToPayload(matrix.ReleaseBuffer());
+            auto& op = req->AddOperation(NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
+                target, {1, 2}, payload, NKikimrDataEvents::FORMAT_CELLVEC);
+            op.MutableWriteSeqNum()->SetWriterIndex(0);
+            op.MutableWriteSeqNum()->SetWriteSeqNum(wsn);
+            return req;
+        };
+
+        NKikimrDataEvents::TEvWriteResult result;
+        for (ui64 wsn : {1, 2}) {
+            const auto rejected = Write(runtime, sender, shard, makeRequest(wrongTableId, wsn),
+                NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST);
+            UNIT_ASSERT_VALUES_EQUAL(rejected.TxLocksSize(), 0);
+            result = Write(runtime, sender, shard, makeRequest(tableId, wsn),
+                NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+            UNIT_ASSERT_VALUES_EQUAL(result.TxLocksSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(WriteSeqNumOf(result.GetTxLocks(0)).GetWriteSeqNum(), wsn);
+        }
+        CommitLock(runtime, sender, shard, result.GetTxLocks(0));
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, shards, tableId), Empty ? "" : "key = 1, value = 22\n");
+    }
+
+    Y_UNIT_TEST(UncommittedAncestorBranchesAreAtomicAndSurviveRestart) {
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        settings.AppConfig->MutableFeatureFlags()->SetEnableDataShardUncommittedWriteSeqNum(true);
+        settings.AppConfig->MutableFeatureFlags()->SetEnableDataShardLocksTransferOnSplit(true);
+        auto [runtime, server, sender] = TestCreateServer(settings);
+        TShardedTableOptions opts;
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", opts);
+        const ui64 shard = shards.at(0);
+        ExecSQL(server, sender, "UPSERT INTO `/Root/table-1` (key, value) VALUES (1, 0);");
+        const ui64 lockId = 1234567890001;
+        NLongTxService::TLockHandle handle(lockId, runtime.GetActorSystem(0));
+        const ui64 owner = shard + 100;
+        const ui64 left = shard + 101;
+        const ui64 right = shard + 102;
+        using TOperation = NKikimrDataEvents::TEvWrite::TOperation;
+        struct TBranchOp {
+            ui64 Wsn;
+            ui64 Delta;
+            TVector<ui64> Ancestors;
+            TOperation::EOperationType Type = TOperation::OPERATION_INCREMENT;
+        };
+        auto send = [&](const TVector<TBranchOp>& ops,
+                NKikimrDataEvents::TEvWriteResult::EStatus expected = NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED) {
+            auto req = std::make_unique<NEvents::TDataEvents::TEvWrite>(NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+            req->SetLockId(lockId, runtime.GetNodeId(0));
+            for (const auto& op : ops) {
+                TVector<TCell> cells{TCell::Make(ui32(1)), TCell::Make(ui32(op.Delta))};
+                TSerializedCellMatrix matrix(cells, 1, 2);
+                auto payload = NKikimr::NEvWrite::TPayloadWriter<NEvents::TDataEvents::TEvWrite>(*req)
+                    .AddDataToPayload(matrix.ReleaseBuffer());
+                auto& proto = req->AddOperation(op.Type, tableId, {1, 2}, payload, NKikimrDataEvents::FORMAT_CELLVEC);
+                proto.MutableWriteSeqNum()->SetWriterIndex(7);
+                proto.MutableWriteSeqNum()->SetWriteSeqNum(op.Wsn);
+                for (ui64 ancestor : op.Ancestors) {
+                    proto.AddAncestors(ancestor);
+                }
+            }
+            return Write(runtime, sender, shard, std::move(req), expected);
+        };
+
+        // Failure during execution rolls back the increment and the new logical lock.
+        send({{1, 1, {owner, left}}, {1, 10, {owner, right}, TOperation::OPERATION_INSERT}},
+            NKikimrDataEvents::TEvWriteResult::STATUS_CONSTRAINT_VIOLATION);
+        auto result = send({{1, 1, {owner, left}}, {1, 10, {owner, right}}});
+        UNIT_ASSERT_VALUES_EQUAL(result.TxLocksSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTxLocks(0).GetDataShard(), owner);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTxLocks(0).GetCreatedOn(), shard);
+        UNIT_ASSERT_VALUES_EQUAL(WriteSeqNumOf(result.GetTxLocks(0)).GetWriteSeqNum(), 1);
+
+        result = send({{1, 1, {owner, left}}, {1, 10, {owner, right}}});
+        UNIT_ASSERT_VALUES_EQUAL(WriteSeqNumOf(result.GetTxLocks(0)).GetWriteSeqNum(), 1);
+        // Only the fresh branch advances; its sibling's older position stays a duplicate.
+        result = send({{2, 100, {owner, left}}, {1, 10, {owner, right}}});
+        UNIT_ASSERT_VALUES_EQUAL(WriteSeqNumOf(result.GetTxLocks(0)).GetWriteSeqNum(), 2);
+
+        // Failure of the final classification must not consume the earlier position.
+        send({{3, 1000, {owner, left}}, {3, 1000, {owner, right}}},
+            NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST);
+        result = send({{3, 1, {owner, left}}});
+        UNIT_ASSERT_VALUES_EQUAL(WriteSeqNumOf(result.GetTxLocks(0)).GetWriteSeqNum(), 3);
+        result = send({{1, 1, {owner, left}}});
+        UNIT_ASSERT_VALUES_EQUAL(WriteSeqNumOf(result.GetTxLocks(0)).GetWriteSeqNum(), 3);
+
+        RebootTablet(runtime, shard, sender);
+        result = send({{3, 1, {owner, left}}, {1, 10, {owner, right}}});
+        UNIT_ASSERT_VALUES_EQUAL(WriteSeqNumOf(result.GetTxLocks(0)).GetWriteSeqNum(), 3);
+        const auto ancestorLock = result.GetTxLocks(0);
+        // A mixed batch starts the current chain but can still be replayed in full.
+        send({{3, 999, {owner, left}}, {1, 1, {}}, {2, 1, {}}});
+        send({{3, 999, {owner, left}}, {1, 1, {}}, {2, 1, {}}});
+        // Failing after staging a pure current request must leave the paths intact.
+        send({{3, 1, {}}, {4, 1, {}, TOperation::OPERATION_INSERT}},
+            NKikimrDataEvents::TEvWriteResult::STATUS_CONSTRAINT_VIOLATION);
+        send({{3, 999, {owner, left}}});
+        // Even a duplicate-only current batch establishes a bound. Its result
+        // survives reboot, as does the ancestor aggregate used by commit.
+        const auto beforeReboot = send({{2, 999, {}}});
+        UNIT_ASSERT(beforeReboot.GetTxStats().TableAccessStatsSize());
+        const auto rowsUpdated = beforeReboot.GetTxStats().GetTableAccessStats(0).GetUpdateRow().GetRows();
+        UNIT_ASSERT_GT(rowsUpdated, 0u);
+        RebootTablet(runtime, shard, sender);
+        send({{3, 999, {owner, left}}}, NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
+        send({{1, 999, {}}}, NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
+        result = send({{2, 999, {}}});
+        UNIT_ASSERT(result.GetTxStats().TableAccessStatsSize());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTxStats().GetTableAccessStats(0).GetUpdateRow().GetRows(), rowsUpdated);
+        CommitLock(runtime, sender, shard, ancestorLock);
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, shards, tableId), "key = 1, value = 114\n");
+    }
+
     Y_UNIT_TEST(UncommittedWriteSeqNumChain) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));
@@ -4746,11 +6026,9 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         }
 
         {
-            // An older write's result is not remembered, so its duplicate is an error
-            auto result = UncommittedWrite(runtime, sender, shard, tableId, columns, lockTxId, lockNodeId, 1, 11, 0, 1,
-                NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST);
-            UNIT_ASSERT_C(result.GetIssues(0).message().Contains("already applied"), result.GetIssues(0).message());
-            UNIT_ASSERT_C(result.GetIssues(0).message().Contains("writer is at 2"), result.GetIssues(0).message());
+            // The second flush began at WSN 2, so the first flush is obsolete.
+            UncommittedWrite(runtime, sender, shard, tableId, columns, lockTxId, lockNodeId, 1, 11, 0, 1,
+                NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
         }
 
         CommitLock(runtime, sender, shard, lock);
@@ -4812,14 +6090,11 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         }
 
         {
-            // A stale single-operation write (seq num 1 < current 2) is still an error
+            // Older positions are duplicates, without replaying their data.
             auto result = UncommittedWrite(runtime, sender, shard, tableId, columns,
                 lockTxId, lockNodeId, 1, 11, 0, 1,
-                NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST);
-            UNIT_ASSERT_C(result.GetIssues(0).message().Contains("already applied"),
-                result.GetIssues(0).message());
-            UNIT_ASSERT_C(result.GetIssues(0).message().Contains("writer is at 2"),
-                result.GetIssues(0).message());
+                NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+            UNIT_ASSERT_VALUES_EQUAL(WriteSeqNumOf(result.GetTxLocks(0)).GetWriteSeqNum(), 2);
         }
 
         {
@@ -4828,7 +6103,7 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
             auto result = UncommittedWrite(runtime, sender, shard, tableId, columns,
                 lockTxId, lockNodeId, 0, ops,
                 NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST);
-            UNIT_ASSERT_C(result.GetIssues(0).message().Contains("ascending and contiguous"),
+            UNIT_ASSERT_C(result.GetIssues(0).message().Contains("must continue the writer chain"),
                 result.GetIssues(0).message());
         }
 
@@ -4839,7 +6114,7 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
             auto result = UncommittedWrite(runtime, sender, shard, tableId, columns,
                 lockTxId, lockNodeId, 0, ops,
                 NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST);
-            UNIT_ASSERT_C(result.GetIssues(0).message().Contains("ascending"),
+            UNIT_ASSERT_C(result.GetIssues(0).message().Contains("must continue the writer chain"),
                 result.GetIssues(0).message());
         }
 
@@ -4916,7 +6191,8 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         {
             auto result = updateMissingRow(NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
             const auto& lock = result.GetTxLocks().at(0);
-            UNIT_ASSERT(!lock.GetHasWrites());
+            // Consuming a WSN binds a write lock even when UPDATE finds no row.
+            UNIT_ASSERT(lock.GetHasWrites());
             UNIT_ASSERT_VALUES_EQUAL(WriteSeqNumOf(lock).GetWriteSeqNum(), 1u);
             UNIT_ASSERT_VALUES_EQUAL(result.GetTxStats().TableAccessStatsSize(), 1u);
             access = result.GetTxStats().GetTableAccessStats(0);
@@ -4926,7 +6202,7 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
             auto result = updateMissingRow(NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
             UNIT_ASSERT_VALUES_EQUAL(result.GetTxLocks().size(), 1u);
             const auto& echoed = result.GetTxLocks().at(0);
-            UNIT_ASSERT(!echoed.GetHasWrites());
+            UNIT_ASSERT(echoed.GetHasWrites());
             UNIT_ASSERT_VALUES_EQUAL(echoed.GetSchemeShard(), tableId.PathId.OwnerId);
             UNIT_ASSERT_VALUES_EQUAL(echoed.GetPathId(), tableId.PathId.LocalPathId);
             UNIT_ASSERT_VALUES_EQUAL(WriteSeqNumOf(echoed).GetWriteSeqNum(), 1u);
@@ -5410,6 +6686,18 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         const ui64 lockTxId = 1234567890001;
         const ui64 lockNodeId = runtime.GetNodeId(0);
         NLongTxService::TLockHandle lockHandle(lockTxId, runtime.GetActorSystem(0));
+
+        // Ancestors require an explicit position in the writer's chain.
+        {
+            auto req = MakeWriteRequestOneKeyValue(std::nullopt,
+                NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
+                NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
+                tableId, columns, 1, 11);
+            req->SetLockId(lockTxId, lockNodeId);
+            req->Record.MutableOperations(0)->AddAncestors(shard + 1);
+            req->Record.MutableOperations(0)->AddAncestors(shard + 2);
+            Write(runtime, sender, shard, std::move(req), NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST);
+        }
 
         // WriteSeqNum without LockTxId
         {
@@ -6349,6 +7637,57 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
 
         UNIT_ASSERT_VALUES_UNEQUAL_C(ReadTable(server, shards, tableId), "",
             "a refused truncate must not have wiped anything");
+    }
+
+    Y_UNIT_TEST(WriteToDroppingShardReturnsWrongShardState) {
+        // Regression: an atomic secondary-index replace (RENAME INDEX ... with replace) drops the
+        // old index impl table. A write that races this drop hits a datashard whose
+        // Pipeline.HasDrop() is already true (the drop scheme tx has been planned) but
+        // which has not yet advanced to the PreOffline state. Such writes used to be
+        // rejected with a fatal, non-retryable STATUS_INTERNAL_ERROR (surfacing as
+        // INTERNAL_ERROR 400030 to the client), even though the condition is transient:
+        // the client only needs to re-resolve and retry against the swapped-in table.
+        //
+        // The drop-in-progress rejection must instead be reported as a retryable
+        // STATUS_WRONG_SHARD_STATE, exactly like the pre/offline shard state.
+        TPortManager pm;
+        TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings
+            .SetDomainName("Root")
+            .SetUseRealThreads(false);
+
+        auto [runtime, server, sender] = TestCreateServer(serverSettings);
+
+        TShardedTableOptions opts;
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", opts);
+        const ui64 shard = shards.at(0);
+        const TActorId shardActor = ResolveTablet(runtime, shard);
+
+        const auto columns = TVector<TShardedTableOptions::TColumn>{
+            {"key", "Uint32", true, false},
+            {"value", "Uint32", false, false},
+        };
+
+        // Pause the shard right after the drop scheme tx is planned (HasDrop() == true)
+        // but before it executes and moves the shard to PreOffline, by blocking the
+        // shard's TEvPrivate::TEvProgressTransaction.
+        TBlockEvents<IEventHandle> blockedProgress(runtime,
+            [&](const TAutoPtr<IEventHandle>& ev) {
+                return ev->GetRecipientRewrite() == shardActor &&
+                    ev->GetTypeRewrite() == EventSpaceBegin(TKikimrEvents::ES_PRIVATE) + 0;
+            });
+
+        const ui64 dropTxId = AsyncDropTable(server, sender, "/Root", "table-1");
+
+        runtime.WaitFor("drop reached the shard", [&]{ return blockedProgress.size() >= 1; });
+
+        // A concurrent immediate write now hits the shard in the drop-in-progress window.
+        Upsert(runtime, sender, shard, tableId, columns, 1, std::nullopt,
+            NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
+            NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
+
+        blockedProgress.Unblock();
+        WaitTxNotification(server, sender, dropTxId);
     }
 
 } // Y_UNIT_TEST_SUITE(DataShardWrite)

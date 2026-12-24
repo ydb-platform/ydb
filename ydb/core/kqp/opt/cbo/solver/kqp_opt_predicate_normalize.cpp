@@ -1,8 +1,10 @@
 #include "kqp_opt_predicate_normalize.h"
 #include "kqp_opt_stat.h"
 
+#include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/utils/log/log.h>
+#include <yql/essentials/public/decimal/yql_decimal.h>
 
 using namespace NYql;
 using namespace NYql::NNodes;
@@ -24,12 +26,6 @@ TMaybe<TString> IsAttribute(const TExprBase& input) {
         return IsAttribute(ifPresent.Cast().Optional());
     } else if (auto just = input.Maybe<TCoJust>()) {
         return IsAttribute(just.Cast().Input());
-    } else if (input.Ptr()->IsCallable("PgCast")) {
-        auto child = TExprBase(input.Ptr()->ChildRef(0));
-        return IsAttribute(child);
-    } else if (input.Ptr()->IsCallable("FromPg") || input.Ptr()->IsCallable("ToPg")) {
-        auto child = TExprBase(input.Ptr()->ChildRef(0));
-        return IsAttribute(child);
     } else if (auto exists = input.Maybe<TCoExists>()) {
         auto child = TExprBase(input.Ptr()->ChildRef(0));
         return IsAttribute(child);
@@ -43,6 +39,99 @@ TMaybe<TString> IsAttribute(const TExprBase& input) {
         }
     }
     return Nothing();
+}
+
+namespace {
+
+const TTypeAnnotationNode* StripOptional(const TTypeAnnotationNode* type) {
+    while (type && type->GetKind() == ETypeAnnotationKind::Optional) {
+        type = type->Cast<TOptionalExprType>()->GetItemType();
+    }
+    return type;
+}
+
+int DateGranularity(EDataSlot slot) {
+    switch (slot) {
+        case EDataSlot::Date:
+        case EDataSlot::Date32:
+            return 0;
+        case EDataSlot::Datetime:
+        case EDataSlot::Datetime64:
+            return 1;
+        case EDataSlot::Timestamp:
+        case EDataSlot::Timestamp64:
+            return 2;
+        default:
+            return -1;
+    }
+}
+
+bool IsDistinctPreservingCast(const TTypeAnnotationNode* from, const TTypeAnnotationNode* to) {
+    from = StripOptional(from);
+    to = StripOptional(to);
+    if (!from || !to || from == to) {
+        return true;
+    }
+    if (from->GetKind() != ETypeAnnotationKind::Data || to->GetKind() != ETypeAnnotationKind::Data) {
+        return false;
+    }
+
+    const auto src = from->Cast<TDataExprType>()->GetSlot();
+    const auto dst = to->Cast<TDataExprType>()->GetSlot();
+    const auto srcSize = NUdf::GetDataTypeInfo(src).FixedSize;
+    const auto dstSize = NUdf::GetDataTypeInfo(dst).FixedSize;
+    const auto isInteger = [](EDataSlot slot) { return IsDataTypeIntegral(slot) || IsDataTypeInterval(slot); };
+
+    // Decimal types differ by their parameters: a cast that drops a digit rounds or overflows to infinity
+    if (src == EDataSlot::Decimal || dst == EDataSlot::Decimal) {
+        ui8 fromPrecision = 0, fromScale = 0, toPrecision = 0, toScale = 0;
+        return GetDecimalParams(from, fromPrecision, fromScale) && GetDecimalParams(to, toPrecision, toScale)
+            && toScale >= fromScale && toPrecision - toScale >= fromPrecision - fromScale;
+    }
+    if (src == dst) {
+        return true;
+    }
+    // SafeCast returns NULL on overflow instead of wrapping, so the surviving values stay distinct
+    if (isInteger(src) && isInteger(dst)) {
+        return true;
+    }
+    // exact while the integer fits the mantissa
+    if (isInteger(src) && IsDataTypeFloat(dst)) {
+        return srcSize * 2 <= dstSize;
+    }
+    if (IsDataTypeFloat(src) && IsDataTypeFloat(dst)) {
+        return srcSize <= dstSize;
+    }
+    if (const int srcGrain = DateGranularity(src), dstGrain = DateGranularity(dst); srcGrain >= 0 && dstGrain >= 0) {
+        return srcGrain <= dstGrain;
+    }
+    const auto isString = [](EDataSlot slot) { return slot == EDataSlot::String || slot == EDataSlot::Utf8; };
+    return isString(src) && isString(dst);
+}
+
+} // anonymous namespace
+
+bool PreservesDistinctValues(const TExprBase& input) {
+    if (auto cast = input.Maybe<TCoSafeCast>()) {
+        const auto value = cast.Cast().Value();
+        return IsDistinctPreservingCast(value.Ref().GetTypeAnn(), input.Ref().GetTypeAnn()) && PreservesDistinctValues(value);
+    } else if (auto ifPresent = input.Maybe<TCoIfPresent>()) {
+        return PreservesDistinctValues(ifPresent.Cast().Optional());
+    } else if (auto just = input.Maybe<TCoJust>()) {
+        return PreservesDistinctValues(just.Cast().Input());
+    } else if (auto exists = input.Maybe<TCoExists>()) {
+        return PreservesDistinctValues(exists.Cast().Optional());
+    }
+    return true;
+}
+
+bool GetDecimalParams(const TTypeAnnotationNode* type, ui8& precision, ui8& scale) {
+    type = StripOptional(type);
+    if (!type || type->GetKind() != ETypeAnnotationKind::Data || type->Cast<TDataExprType>()->GetSlot() != EDataSlot::Decimal) {
+        return false;
+    }
+    const auto* params = type->Cast<TDataExprParamsType>();
+    return TryFromString(params->GetParamOne(), precision) && TryFromString(params->GetParamTwo(), scale);
 }
 
 // Returns an opposite predicate.
@@ -115,17 +204,6 @@ using namespace NPredicateTree;
 
 namespace {
 
-THashSet<TString> PgComparisonSigns = {"<", "<=", ">", ">=", "=", "<>", "!="};
-
-THashMap<TString, EInequalityPredicateType> StringToComparisonOperatorMap{
-    {"<", EInequalityPredicateType::Less},
-    {"<=", EInequalityPredicateType::LessOrEqual},
-    {">", EInequalityPredicateType::Greater},
-    {">=", EInequalityPredicateType::GreaterOrEqual},
-    {"=", EInequalityPredicateType::Equal},
-    {"<>", EInequalityPredicateType::NotEqual},
-    {"!=", EInequalityPredicateType::NotEqual}};
-
 TMaybe<TCoMember> IsMember(const TExprBase& input) {
     if (auto member = input.Maybe<TCoMember>()) {
         return member.Cast();
@@ -135,12 +213,6 @@ TMaybe<TCoMember> IsMember(const TExprBase& input) {
         return IsMember(ifPresent.Cast().Optional());
     } else if (auto just = input.Maybe<TCoJust>()) {
         return IsMember(just.Cast().Input());
-    } else if (input.Ptr()->IsCallable("PgCast")) {
-        auto child = TExprBase(input.Ptr()->ChildRef(0));
-        return IsMember(child);
-    } else if (input.Ptr()->IsCallable("FromPg") || input.Ptr()->IsCallable("ToPg")) {
-        auto child = TExprBase(input.Ptr()->ChildRef(0));
-        return IsMember(child);
     } else if (auto exists = input.Maybe<TCoExists>()) {
         auto child = TExprBase(input.Ptr()->ChildRef(0));
         return IsMember(child);
@@ -219,6 +291,34 @@ TMaybe<EValueParseClass> GetValueParseClass(const TExprBase& input) {
     return GetValueParseClass(type->Cast<TDataExprType>()->GetName());
 }
 
+// Decimal literals compare exactly as scaled integers: through double, values beyond 2^53 collapse into one point.
+// Nothing for inf, nan and exponent forms, which compare correctly through double.
+static TMaybe<i8> CompareDecimalLiterals(const TString& left, const TString& right) {
+    const auto fractionDigits = [](const TString& value) -> TMaybe<ui8> {
+        if (value.find_first_of("eE") != TString::npos) {
+            return Nothing();
+        }
+        const auto dot = value.find('.');
+        const size_t digits = dot == TString::npos ? 0 : value.size() - dot - 1;
+        if (digits > NYql::NDecimal::MaxPrecision) {
+            return Nothing();
+        }
+        return static_cast<ui8>(digits);
+    };
+    const auto leftScale = fractionDigits(left);
+    const auto rightScale = fractionDigits(right);
+    if (!leftScale || !rightScale) {
+        return Nothing();
+    }
+    const ui8 scale = std::max(*leftScale, *rightScale);
+    const auto l = NYql::NDecimal::FromString(left, NYql::NDecimal::MaxPrecision, scale);
+    const auto r = NYql::NDecimal::FromString(right, NYql::NDecimal::MaxPrecision, scale);
+    if (!NYql::NDecimal::IsNormal(l) || !NYql::NDecimal::IsNormal(r)) {
+        return Nothing();
+    }
+    return (l < r) ? -1 : (l > r) ? 1 : 0;
+}
+
 i8 CompareValuesImpl(const TString& left, const TString& right, const TString columnType) {
     if (columnType == "Bool") {
         ui8 l = FromString<bool>(left);
@@ -261,6 +361,11 @@ i8 CompareValuesImpl(const TString& left, const TString& right, const TString co
         float r = FromString<float>(right);
         return (l < r) ? -1 : (l > r) ? 1 : 0;
     } else if (columnType == "Double" || columnType.StartsWith("Decimal")) {
+        if (columnType.StartsWith("Decimal")) {
+            if (const auto result = CompareDecimalLiterals(left, right)) {
+                return *result;
+            }
+        }
         double l = FromString<double>(left);
         double r = FromString<double>(right);
         return (l < r) ? -1 : (l > r) ? 1 : 0;
@@ -359,6 +464,7 @@ TStringBuf ToString(EPredicateKind kind) {
         case EPredicateKind::NonAttribute: return "NonAttribute";
         case EPredicateKind::NonConstant: return "NonConstant";
         case EPredicateKind::Parameter: return "Parameter";
+        case EPredicateKind::ParameterSet: return "ParameterSet";
         case EPredicateKind::MergedRanges: return "MergedRanges";
         case EPredicateKind::NullCheck: return "NullCheck";
         case EPredicateKind::Unknown: return "Unknown";
@@ -383,6 +489,7 @@ TString ToShortString(const TExprBase& expr) {
     if (const auto attribute = IsAttribute(expr)) {
         return *attribute;
     }
+
     if (const auto literal = ExtractLiteral(expr)) {
         return TStringBuilder() << "'" << *literal << "'";
     }
@@ -409,7 +516,7 @@ TString ToString(const TPredicateRange& range) {
 
 TString TTreeNode::ToString(ui32 indent) const {
     TStringBuilder out;
-    out << TString(indent * 2, ' ') << NKikimr::NKqp::ToString(Operator);
+    out << TString(indent * 2, ' ') << "node=" << NKikimr::NKqp::ToString(Operator);
 
     if (Operator != ELogicalOperator::Leaf) {
         out << " (" << Children.size() << " children)\n";
@@ -419,7 +526,8 @@ TString TTreeNode::ToString(ui32 indent) const {
         return out;
     }
 
-    out << " " << NKikimr::NKqp::ToString(Kind);
+    out << " op=" << NKikimr::NKqp::ToString(Kind);
+
     if (!Attribute.empty()) {
         out << " attr=" << Attribute;
         if (TableAlias.Defined()) {
@@ -443,13 +551,15 @@ TString TTreeNode::ToString(ui32 indent) const {
             break;
         default:
             if (Left.Defined() && Right.Defined()) {
-                out << " expr=" << ToShortString(Left.GetRef()) << " " << NKikimr::NKqp::ToString(Sign) << " " << ToShortString(Right.GetRef());
+                out << " expr=(" << ToShortString(Left.GetRef()) << " " << NKikimr::NKqp::ToString(Sign) << " " << ToShortString(Right.GetRef()) << ")";
             }
             break;
     }
+
     if (UnderNot) {
         out << " NOT";
     }
+
     if (Range.LeftBound.Defined() || Range.RightBound.Defined()) {
         out << " range=" << NKikimr::NKqp::ToString(Range);
     }
@@ -507,6 +617,8 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::CreateLeafNode(
 
     TString ref = attribute.GetRef();
     node->Attribute = ref;
+    node->DistinctPreserved = PreservesDistinctValues(*attributeExpr);
+
     size_t dotPos = ref.find('.');
     if (dotPos != TString::npos) {
         node->TableAlias = ref.substr(0, dotPos);
@@ -526,17 +638,14 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::CreateLeafNode(
     return node;
 }
 
-void TPredicateTreeBuilder::CollectColumnStatsUsedMember(const TExprBase& attribute, bool equality) {
+void TPredicateTreeBuilder::CollectColumnStatsUsedMember(const TExprBase& attribute, ui32 predicateType) {
     // statistics to request are collected only while none are available
     if (!CollectColumnsStatUsedMembers || (Stats && Stats->ColumnStatistics)) {
         return;
     }
+
     if (auto maybeMember = IsMember(attribute)) {
-        if (equality) {
-            ColumnStatsUsedMembers.AddEquality(maybeMember.GetRef());
-        } else {
-            ColumnStatsUsedMembers.AddInequality(maybeMember.GetRef());
-        }
+        ColumnStatsUsedMembers.Data.emplace_back(maybeMember.GetRef(), predicateType);
     }
 }
 
@@ -650,7 +759,7 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ConvertInequalityToRange(
 
     // NOT is already applied to the sign
     std::shared_ptr<TTreeNode> node = CreateLeafNode(EPredicateKind::Comparison, leftPtr, rightPtr, inequalitySign);
-    CollectColumnStatsUsedMember(*leftPtr, /*equality=*/false);
+    CollectColumnStatsUsedMember(*leftPtr, TColumnStatisticsUsedMembers::TColumnStatisticsUsedMember::EInequality);
 
     TMaybe<TString> literal = ExtractLiteral(*rightPtr);
     if (literal.Defined()) {
@@ -702,6 +811,8 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ConvertEqualityToRange(
 
     // the value side depends on parameters
     if ((leftConst && rightConst) || (!leftConst && !rightConst)) {
+        CollectColumnStatsUsedMember(leftAttr.Defined() ? left : right,
+            TColumnStatisticsUsedMembers::TColumnStatisticsUsedMember::EParameterEquality);
         return CreateLeafNode(EPredicateKind::Parameter, &left, &right, EInequalityPredicateType::Equal, underNot);
     }
 
@@ -714,6 +825,9 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ConvertEqualityToRange(
     }
 
     if (underNot) {
+        // estimated as the domain minus a point, which needs the point statistics
+        CollectColumnStatsUsedMember(*leftPtr, TColumnStatisticsUsedMembers::TColumnStatisticsUsedMember::EEquality);
+
         // converting not equality into two ranges (col < x) OR (col > x)
         auto node = std::make_shared<TTreeNode>();
         node->Operator = ELogicalOperator::Or;
@@ -738,7 +852,7 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ConvertEqualityToRange(
             ConstantMembers.push_back(maybeMember.GetRef());
         }
     }
-    CollectColumnStatsUsedMember(*leftPtr, /*equality=*/true);
+    CollectColumnStatsUsedMember(*leftPtr, TColumnStatisticsUsedMembers::TColumnStatisticsUsedMember::EEquality);
 
     TMaybe<TString> literal = ExtractLiteral(*rightPtr);
     if (literal.Defined()) {
@@ -965,6 +1079,7 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::Normalize(const std::shared_pt
         merged->Column = leaves.front()->Column;
         merged->ColumnType = leaves.front()->ColumnType;
         merged->TableAlias = leaves.front()->TableAlias;
+        merged->DistinctPreserved = AllOf(leaves, [](const auto& leaf) { return leaf->DistinctPreserved; });
 
         if (node->Operator == ELogicalOperator::And) {
             // an empty intersection leaves no ranges, i.e. zero selectivity
@@ -1015,7 +1130,6 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ComputeImpl(
     }
 
     else if (
-        input.Ptr()->IsCallable("FromPg") ||
         input.Ptr()->IsCallable("Exists") ||
         input.Ptr()->IsCallable("AssumeStrict") ||
         input.Ptr()->IsCallable("Apply") ||
@@ -1102,21 +1216,6 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ComputeImpl(
         return ConvertInequalityToRange(left, right, underNot, collectMembers, EInequalityPredicateType::GreaterOrEqual);
     }
 
-    // Process Pg operators
-    else if (input.Ptr()->IsCallable("PgResolvedOp") && PgComparisonSigns.contains(input.Ptr()->ChildPtr(0)->Content())) {
-        auto left = TExprBase(input.Ptr()->ChildPtr(2));
-        auto right = TExprBase(input.Ptr()->ChildPtr(3));
-
-        EInequalityPredicateType compareSign = StringToComparisonOperatorMap[input.Ptr()->ChildPtr(0)->Content()];
-        if (compareSign == EInequalityPredicateType::Equal) {
-            return ConvertEqualityToRange(left, right, underNot, !underNot && collectMembers);
-        } else if (compareSign == EInequalityPredicateType::NotEqual) {
-            return ConvertEqualityToRange(left, right, !underNot, underNot && collectMembers);
-        } else {
-            return ConvertInequalityToRange(left, right, underNot, collectMembers, compareSign);
-        }
-    }
-
     // Process string predicates (Find, LIKE %value%)
     else if(input.Ptr()->IsCallable("Find") || input.Ptr()->IsCallable("StringContains")) {
         auto left = TExprBase(input.Ptr()->ChildRef(0));
@@ -1151,6 +1250,11 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ComputeImpl(
         auto list = input.Ptr()->ChildPtr(0);
         if (list != nullptr) {
             TExprBase left = TExprBase(input.Ptr()->ChildPtr(1)); // left is always column
+            // the children of a list parameter are its name and type, not elements
+            if (list->IsCallable("Parameter")) {
+                CollectColumnStatsUsedMember(left, TColumnStatisticsUsedMembers::TColumnStatisticsUsedMember::EParameterEquality);
+                return CreateLeafNode(EPredicateKind::ParameterSet, &left, nullptr, EInequalityPredicateType::Equal, underNot);
+            }
             return ProcessSetPredicate(left, list, underNot, false);
         }
     }
@@ -1173,6 +1277,501 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ComputeImpl(
     }
 
     return CreateLeafNode(EPredicateKind::Unknown, &input);
+}
+
+namespace {
+
+// A predicate on one column the extractor turns into ranges: points, or ranges of which some are not points.
+struct TColumnConstraint {
+    TString Attribute;
+    bool IsPoint = true;
+    size_t Ranges = 0;
+    TString ColumnType;
+    // The ranges when every bound is a literal, so they can be intersected and compared; a disjunction may repeat some
+    std::optional<TVector<TPredicateRange>> Values;
+};
+
+bool IsPointRange(const TPredicateRange& range) {
+    return range.LeftBound && range.RightBound && range.LeftInclusive && range.RightInclusive && *range.LeftBound == *range.RightBound;
+}
+
+// Literal ranges of one column as leaves, for the helpers Normalize merges ranges with
+TVector<std::shared_ptr<TTreeNode>> AsRangeLeaves(const TVector<TPredicateRange>& ranges) {
+    TVector<std::shared_ptr<TTreeNode>> leaves;
+    leaves.reserve(ranges.size());
+    for (const auto& range : ranges) {
+        auto leaf = std::make_shared<TTreeNode>();
+        leaf->Operator = ELogicalOperator::Leaf;
+        leaf->Range = range;
+        leaves.push_back(std::move(leaf));
+    }
+    return leaves;
+}
+
+TVector<TPredicateRange> UnionRanges(const TVector<TPredicateRange>& ranges, const TString& columnType) {
+    if (ranges.empty()) {
+        return {};
+    }
+    auto leaves = AsRangeLeaves(ranges);
+    auto merged = UnionOverlappingDisjunctions(leaves, columnType);
+    return merged ? std::move(*merged) : TVector<TPredicateRange>{};
+}
+
+// Orders the right ends of two ranges, +inf (no bound) last; at one value an exclusive end comes first
+i8 CompareRightEnds(const TPredicateRange& left, const TPredicateRange& right, const TString& columnType) {
+    if (!left.RightBound || !right.RightBound) {
+        return left.RightBound ? -1 : right.RightBound ? 1 : 0;
+    }
+    const i8 cmp = CompareValues(*left.RightBound, *right.RightBound, columnType);
+    if (cmp != 0 || left.RightInclusive == right.RightInclusive) {
+        return cmp;
+    }
+    return left.RightInclusive ? 1 : -1;
+}
+
+// As IntersectOverlappingConjunctions over two ranges, without building leaves
+TMaybe<TPredicateRange> IntersectRangePair(const TPredicateRange& left, const TPredicateRange& right, const TString& columnType) {
+    TPredicateRange result = left;
+
+    if (right.LeftBound) {
+        const i8 cmp = result.LeftBound ? CompareValues(*right.LeftBound, *result.LeftBound, columnType) : 1;
+        if (cmp > 0 || (cmp == 0 && !right.LeftInclusive)) {
+            result.Left = right.Left;
+            result.LeftBound = right.LeftBound;
+            result.LeftInclusive = right.LeftInclusive;
+        }
+    }
+
+    if (right.RightBound) {
+        const i8 cmp = result.RightBound ? CompareValues(*right.RightBound, *result.RightBound, columnType) : -1;
+        if (cmp < 0 || (cmp == 0 && !right.RightInclusive)) {
+            result.Right = right.Right;
+            result.RightBound = right.RightBound;
+            result.RightInclusive = right.RightInclusive;
+        }
+    }
+
+    if (result.LeftBound && result.RightBound) {
+        const i8 cmp = CompareValues(*result.LeftBound, *result.RightBound, columnType);
+        if (cmp > 0 || (cmp == 0 && (!result.LeftInclusive || !result.RightInclusive))) {
+            return Nothing();
+        }
+    }
+    return result;
+}
+
+// The intersection of two unions of ranges. Both are made sorted and disjoint, so one merge pass intersects them: the
+// range which ends first meets no later range of the other side. Linear in the sizes, where pairwise would be their product,
+// which a large IN list on both sides makes too slow to plan.
+TVector<TPredicateRange> IntersectRanges(const TVector<TPredicateRange>& left, const TVector<TPredicateRange>& right, const TString& columnType) {
+    const auto sortedLeft = UnionRanges(left, columnType);
+    const auto sortedRight = UnionRanges(right, columnType);
+
+    TVector<TPredicateRange> result;
+    size_t i = 0;
+    size_t j = 0;
+    while (i < sortedLeft.size() && j < sortedRight.size()) {
+        if (auto intersection = IntersectRangePair(sortedLeft[i], sortedRight[j], columnType)) {
+            result.push_back(std::move(*intersection));
+        }
+        if (CompareRightEnds(sortedLeft[i], sortedRight[j], columnType) <= 0) {
+            ++i;
+        } else {
+            ++j;
+        }
+    }
+    return result;
+}
+
+bool SameRange(const TPredicateRange& left, const TPredicateRange& right) {
+    return left.LeftBound == right.LeftBound && left.RightBound == right.RightBound
+        && (!left.LeftBound || left.LeftInclusive == right.LeftInclusive)
+        && (!left.RightBound || left.RightInclusive == right.RightInclusive);
+}
+
+// Tuples kept for counting distinct ranges; beyond this only the count bound is kept
+constexpr size_t MaxRangeTuples = 1000;
+
+std::optional<TColumnConstraint> ClassifyColumnConstraint(const TTreeNode& node) {
+    if (node.Operator == ELogicalOperator::Leaf) {
+        if (node.Attribute.empty()) {
+            return std::nullopt;
+        }
+
+        if (node.Kind == EPredicateKind::MergedRanges) {
+            // An empty And intersection has no ranges and is a point set of size 0
+            return TColumnConstraint{
+                .Attribute = node.Attribute,
+                .IsPoint = std::all_of(node.Ranges.begin(), node.Ranges.end(), IsPointRange),
+                .Ranges = node.Ranges.size(),
+                .ColumnType = node.ColumnType,
+                .Values = node.Ranges,
+            };
+        }
+
+        // IS NULL pins the column to the null value
+        if (node.Kind == EPredicateKind::NullCheck) {
+            return TColumnConstraint{.Attribute = node.Attribute, .IsPoint = node.UnderNot, .Ranges = 1};
+        }
+
+        if ((node.Kind != EPredicateKind::Comparison && node.Kind != EPredicateKind::Parameter) || node.Sign == EInequalityPredicateType::NotEqual) {
+            return std::nullopt;
+        }
+
+        TColumnConstraint constraint{.Attribute = node.Attribute, .IsPoint = node.Sign == EInequalityPredicateType::Equal, .Ranges = 1, .ColumnType = node.ColumnType};
+        if (node.Kind == EPredicateKind::Comparison && (node.Range.LeftBound || node.Range.RightBound)) {
+            constraint.Values = TVector<TPredicateRange>{node.Range};
+        }
+        return constraint;
+    }
+
+    // A disjunction on one column, e.g. an IN list with parameters which Normalize does not merge
+    if (node.Operator != ELogicalOperator::Or || node.Children.empty()) {
+        return std::nullopt;
+    }
+
+    TColumnConstraint result;
+    result.Values.emplace();
+    for (const auto& child : node.Children) {
+
+        const auto constraint = ClassifyColumnConstraint(*child);
+        if (!constraint || (!result.Attribute.empty() && constraint->Attribute != result.Attribute)) {
+            return std::nullopt;
+        }
+
+        result.Attribute = constraint->Attribute;
+        result.IsPoint = result.IsPoint && constraint->IsPoint;
+        result.Ranges += constraint->Ranges;
+        result.ColumnType = constraint->ColumnType;
+        if (result.Values && constraint->Values) {
+            result.Values->insert(result.Values->end(), constraint->Values->begin(), constraint->Values->end());
+        } else {
+            result.Values.reset();
+        }
+    }
+
+    return result;
+}
+
+std::shared_ptr<TTreeNode> MakeLogicalNode(ELogicalOperator op, TVector<std::shared_ptr<TTreeNode>> children) {
+    if (children.size() == 1) {
+        return std::move(children.front());
+    }
+
+    auto node = std::make_shared<TTreeNode>();
+    node->Operator = op;
+    node->Children = std::move(children);
+
+    return node;
+}
+
+void FlattenConjuncts(const std::shared_ptr<TTreeNode>& node, TVector<std::shared_ptr<TTreeNode>>& conjuncts) {
+    if (node->Operator == ELogicalOperator::And) {
+        for (const auto& child : node->Children) {
+            FlattenConjuncts(child, conjuncts);
+        }
+    } else {
+        conjuncts.push_back(node);
+    }
+}
+
+// Every disjunct has to restrict the key, the ranges are their union.
+// True if no point of the first len key columns is pinned by two of the disjuncts
+bool DisjointPointPrefixes(const TVector<TKeyRangeMatch>& matches, size_t len) {
+    TVector<TVector<TPredicateRange>> seen;
+    for (const auto& match : matches) {
+        if (!match.Tuples) {
+            return false;
+        }
+        TVector<TVector<TPredicateRange>> own;
+        for (const auto& tuple : *match.Tuples) {
+            if (tuple.size() < len) {
+                return false;
+            }
+            TVector<TPredicateRange> prefix(tuple.begin(), tuple.begin() + len);
+            const auto same = [&](const TVector<TPredicateRange>& other) {
+                return std::equal(other.begin(), other.end(), prefix.begin(), prefix.end(), SameRange);
+            };
+            if (std::any_of(own.begin(), own.end(), same)) {
+                continue;
+            }
+            if (std::any_of(seen.begin(), seen.end(), same)) {
+                return false;
+            }
+            own.push_back(std::move(prefix));
+        }
+        seen.insert(seen.end(), std::make_move_iterator(own.begin()), std::make_move_iterator(own.end()));
+    }
+    return true;
+}
+
+std::shared_ptr<TTreeNode> PinnedDisjunction(const TVector<TKeyRangeMatch>& matches, size_t len) {
+    TVector<std::shared_ptr<TTreeNode>> pinned;
+    for (const auto& match : matches) {
+        if (len >= match.PointConsumed.size() || !match.PointConsumed[len]) {
+            return nullptr;
+        }
+        pinned.push_back(match.PointConsumed[len]);
+    }
+    return MakeLogicalNode(ELogicalOperator::Or, std::move(pinned));
+}
+
+TKeyRangeMatch MatchDisjunction(const TTreeNode& node, const TVector<TString>& keyColumns, const TMaybe<size_t>& maxRanges) {
+    TKeyRangeMatch result {.PointPrefixLen = keyColumns.size(), .UsedPrefixLen = keyColumns.size(), .HasResidual = false};
+    TVector<TKeyRangeMatch> matches;
+    size_t ranges = 0;
+
+    for (size_t i = 0; i < node.Children.size(); ++i) {
+        const auto& child = node.Children[i];
+        auto match = MatchKey(child, keyColumns, maxRanges);
+        if (match.UsedPrefixLen == 0) {
+            return {};
+        }
+
+        result.PointPrefixLen = std::min(result.PointPrefixLen, match.PointPrefixLen);
+        result.UsedPrefixLen = std::min(result.UsedPrefixLen, match.UsedPrefixLen);
+        ranges += match.ExpectedMaxRanges.GetOrElse(1);
+        matches.push_back(std::move(match));
+    }
+
+    // With literal bounds, disjuncts that give the same ranges on the common prefix are one range
+    std::optional<TVector<TVector<TPredicateRange>>> tuples;
+    if (!matches.empty() && std::all_of(matches.begin(), matches.end(), [](const TKeyRangeMatch& m) { return m.Tuples.has_value(); })) {
+        tuples.emplace();
+        for (const auto& match : matches) {
+            for (const auto& tuple : *match.Tuples) {
+                TVector<TPredicateRange> prefix(tuple.begin(), tuple.begin() + std::min(tuple.size(), result.UsedPrefixLen));
+                const bool seen = std::any_of(tuples->begin(), tuples->end(), [&](const TVector<TPredicateRange>& other) {
+                    return std::equal(other.begin(), other.end(), prefix.begin(), prefix.end(), SameRange);
+                });
+                if (!seen) {
+                    tuples->push_back(std::move(prefix));
+                }
+            }
+            if (tuples->size() > MaxRangeTuples) {
+                tuples.reset();
+                break;
+            }
+        }
+        if (tuples) {
+            ranges = tuples->size();
+        }
+    }
+
+    if (node.Children.empty() || (maxRanges && ranges > *maxRanges)) {
+        return {};
+    }
+
+    TVector<std::shared_ptr<TTreeNode>> consumed;
+    for (auto& match : matches) {
+        // A disjunct restricting more key columns than the others is widened to the common prefix
+        result.HasResidual = result.HasResidual || match.HasResidual || match.UsedPrefixLen != result.UsedPrefixLen || match.PointPrefixLen != result.PointPrefixLen;
+        consumed.push_back(std::move(match.Consumed));
+    }
+
+    result.ExpectedMaxRanges = ranges;
+
+    // Points of the common point prefix: distinct ones when the tuples are known, otherwise summed as an upper bound
+    if (tuples) {
+        TVector<TVector<TPredicateRange>> points;
+        for (const auto& tuple : *tuples) {
+            TVector<TPredicateRange> prefix(tuple.begin(), tuple.begin() + std::min(tuple.size(), result.PointPrefixLen));
+            const bool seen = std::any_of(points.begin(), points.end(), [&](const TVector<TPredicateRange>& other) {
+                return std::equal(other.begin(), other.end(), prefix.begin(), prefix.end(), SameRange);
+            });
+            if (!seen) {
+                points.push_back(std::move(prefix));
+            }
+        }
+        result.PointRanges = points.size();
+    } else {
+        result.PointRanges = 0;
+        for (const auto& match : matches) {
+            result.PointRanges += match.PointRanges;
+        }
+    }
+
+    // Every disjunct pins at least the common point prefix. The Or of their conjuncts sums the disjuncts, so it is kept
+    // only when their literal points are known to be disjoint.
+    result.PointConsumed.push_back(nullptr);
+    for (size_t len = 1; len <= result.PointPrefixLen; ++len) {
+        result.PointConsumed.push_back(DisjointPointPrefixes(matches, len) ? PinnedDisjunction(matches, len) : nullptr);
+    }
+
+    result.Tuples = std::move(tuples);
+    result.Consumed = MakeLogicalNode(ELogicalOperator::Or, std::move(consumed));
+    return result;
+}
+
+// Walks the key columns over the conjuncts: a point on a column extends the prefix, a range ends it.
+TKeyRangeMatch MatchConjunction(const TVector<std::shared_ptr<TTreeNode>>& conjuncts, const TVector<TString>& keyColumns, const TMaybe<size_t>& maxRanges) {
+    TVector<std::optional<TColumnConstraint>> constraints;
+    constraints.reserve(conjuncts.size());
+
+    for (const auto& conjunct : conjuncts) {
+        constraints.push_back(ClassifyColumnConstraint(*conjunct));
+    }
+
+    TKeyRangeMatch result;
+    result.PointConsumed.push_back(nullptr);
+    // The product of several conjuncts on one column is not the selectivity of their intersection
+    bool pinnedEstimable = true;
+    TVector<bool> consumed(conjuncts.size(), false);
+    TVector<std::shared_ptr<TTreeNode>> consumedNodes;
+    size_t ranges = 1;
+    std::optional<TVector<TVector<TPredicateRange>>> tuples = TVector<TVector<TPredicateRange>>{{}};
+
+    for (const auto& keyColumn : keyColumns) {
+        // The extractor intersects every predicate on the column
+        bool isPoint = false;
+        size_t pointRanges = Max<size_t>();
+        size_t rangeRanges = 0;
+
+        TVector<size_t> onColumn;
+
+        for (size_t i = 0; i < conjuncts.size(); ++i) {
+            const auto& constraint = constraints[i];
+            if (!constraint || constraint->Attribute != keyColumn) {
+                continue;
+            }
+
+            onColumn.push_back(i);
+
+            if (constraint->IsPoint) {
+                isPoint = true;
+                pointRanges = std::min(pointRanges, constraint->Ranges);
+            } else {
+                rangeRanges = std::max(rangeRanges, constraint->Ranges);
+            }
+        }
+
+        if (onColumn.empty()) {
+            break;
+        }
+
+        // With literal bounds the ranges on the column are intersected, otherwise only their number is bounded
+        std::optional<TVector<TPredicateRange>> columnValues;
+        if (std::all_of(onColumn.begin(), onColumn.end(), [&](size_t i) { return constraints[i]->Values.has_value(); })) {
+            const auto& columnType = constraints[onColumn.front()]->ColumnType;
+            columnValues = UnionRanges(*constraints[onColumn.front()]->Values, columnType);
+            for (size_t j = 1; j < onColumn.size(); ++j) {
+                columnValues = IntersectRanges(*columnValues, *constraints[onColumn[j]]->Values, columnType);
+            }
+        }
+
+        const size_t columnRanges = columnValues ? columnValues->size() : (isPoint ? pointRanges : rangeRanges);
+        if (maxRanges && ranges * columnRanges > *maxRanges) {
+            break;
+        }
+        ranges *= columnRanges;
+
+        if (tuples && columnValues && tuples->size() * columnValues->size() <= MaxRangeTuples) {
+            TVector<TVector<TPredicateRange>> extended;
+            extended.reserve(tuples->size() * columnValues->size());
+            for (const auto& tuple : *tuples) {
+                for (const auto& value : *columnValues) {
+                    auto next = tuple;
+                    next.push_back(value);
+                    extended.push_back(std::move(next));
+                }
+            }
+            tuples = std::move(extended);
+        } else {
+            tuples.reset();
+        }
+
+        for (const auto i : onColumn) {
+            consumed[i] = true;
+            consumedNodes.push_back(conjuncts[i]);
+        }
+        ++result.UsedPrefixLen;
+
+        if (!isPoint) {
+            break;
+        }
+        ++result.PointPrefixLen;
+        result.PointRanges = ranges;
+        pinnedEstimable = pinnedEstimable && onColumn.size() == 1;
+        result.PointConsumed.push_back(pinnedEstimable ? MakeLogicalNode(ELogicalOperator::And, consumedNodes) : nullptr);
+    }
+
+    bool consumedHasResidual = false;
+    if (result.UsedPrefixLen == 0) {
+        // No conjunct on the first key column: one of the conjuncts may be a disjunction over several columns
+        size_t best = conjuncts.size();
+        for (size_t i = 0; i < conjuncts.size(); ++i) {
+            if (constraints[i] || conjuncts[i]->Operator != ELogicalOperator::Or) {
+                continue;
+            }
+
+            auto match = MatchDisjunction(*conjuncts[i], keyColumns, maxRanges);
+            if (match.UsedPrefixLen > result.UsedPrefixLen || (match.UsedPrefixLen == result.UsedPrefixLen && match.PointPrefixLen > result.PointPrefixLen)) {
+                result = std::move(match);
+                best = i;
+            }
+        }
+
+        if (best == conjuncts.size()) {
+            return {};
+        }
+
+        consumed[best] = true;
+        consumedHasResidual = result.HasResidual;
+        consumedNodes = {result.Consumed};
+        ranges = result.ExpectedMaxRanges.GetOrElse(1);
+        tuples = result.Tuples;
+    }
+
+    result.ExpectedMaxRanges = ranges;
+    result.Tuples = std::move(tuples);
+    result.HasResidual = consumedHasResidual || std::find(consumed.begin(), consumed.end(), false) != consumed.end();
+    result.Consumed = MakeLogicalNode(ELogicalOperator::And, std::move(consumedNodes));
+
+    return result;
+}
+
+} // anonymous namespace
+
+TKeyRangeMatch MatchKey(const std::shared_ptr<TTreeNode>& node, const TVector<TString>& keyColumns, const TMaybe<size_t>& maxRanges) {
+    if (!node || keyColumns.empty()) {
+        return {};
+    }
+
+    if (node->Operator == ELogicalOperator::Or && !ClassifyColumnConstraint(*node)) {
+        return MatchDisjunction(*node, keyColumns, maxRanges);
+    }
+
+    TVector<std::shared_ptr<TTreeNode>> conjuncts;
+    FlattenConjuncts(node, conjuncts);
+    return MatchConjunction(conjuncts, keyColumns, maxRanges);
+}
+
+std::shared_ptr<TTreeNode> PointPrefixConsumed(const TKeyRangeMatch& match, size_t len) {
+    return len > 0 && len < match.PointConsumed.size() ? match.PointConsumed[len] : nullptr;
+}
+
+TString RangesToString(const TKeyRangeMatch& match) {
+    if (!match.Tuples) {
+        return match.UsedPrefixLen == 0 ? "none" : "not tracked (built by the extractor, a bound is not a literal, or too many)";
+    }
+    if (match.Tuples->empty()) {
+        return "empty";
+    }
+
+    constexpr size_t MaxPrinted = 10;
+    TStringBuilder out;
+    for (size_t i = 0; i < std::min(match.Tuples->size(), MaxPrinted); ++i) {
+        out << (i ? " u " : "") << "(";
+        const auto& tuple = (*match.Tuples)[i];
+        for (size_t j = 0; j < tuple.size(); ++j) {
+            out << (j ? ", " : "") << ToString(tuple[j]);
+        }
+        out << ")";
+    }
+    if (match.Tuples->size() > MaxPrinted) {
+        out << " u ... " << match.Tuples->size() - MaxPrinted << " more";
+    }
+    return out;
 }
 
 } // namespace NKikimr::NKqp

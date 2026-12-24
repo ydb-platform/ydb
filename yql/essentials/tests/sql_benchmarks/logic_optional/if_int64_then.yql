@@ -1,0 +1,5 @@
+SELECT
+    IF(predicate, then_value, else_value) AS result
+FROM
+    Input
+;

@@ -325,11 +325,11 @@ namespace NInterconnect {
 
     class TSecureSocketContext::TImpl {
         std::unique_ptr<SSL_CTX, TDeleter> Ctx;
-        TIntrusivePtr<NActors::TInterconnectProxyCommon> Common;
+        THashSet<TString> ForbiddenSignatureAlgorithms;
 
     public:
         TImpl(TIntrusivePtr<NActors::TInterconnectProxyCommon> common)
-            : Common(std::move(common))
+            : ForbiddenSignatureAlgorithms(common->Settings.ForbiddenSignatureAlgorithms)
         {
             int ret;
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
@@ -347,7 +347,7 @@ namespace NInterconnect {
             SSL_CTX_set_mode(*this, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
             // apply certificates in SSL context
-            if (const TString& certificate = Common->Settings.Certificate) {
+            if (const TString& certificate = common->Settings.Certificate) {
                 std::unique_ptr<BIO, TDeleter> bio(BIO_new_mem_buf(certificate.data(), certificate.size()));
                 Y_ABORT_UNLESS(bio);
 
@@ -368,7 +368,7 @@ namespace NInterconnect {
                     // we must not free memory if certificate was added successfully by SSL_CTX_add0_chain_cert
                 }
             }
-            if (const TString& privateKey = Common->Settings.PrivateKey) {
+            if (const TString& privateKey = common->Settings.PrivateKey) {
                 std::unique_ptr<BIO, TDeleter> bio(BIO_new_mem_buf(privateKey.data(), privateKey.size()));
                 Y_ABORT_UNLESS(bio);
                 std::unique_ptr<EVP_PKEY, TDeleter> pkey(PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, nullptr));
@@ -376,11 +376,11 @@ namespace NInterconnect {
                 ret = SSL_CTX_use_PrivateKey(Ctx.get(), pkey.get());
                 Y_ABORT_UNLESS(ret == 1);
             }
-            if (const TString& caFilePath = Common->Settings.CaFilePath) {
+            if (const TString& caFilePath = common->Settings.CaFilePath) {
                 ret = SSL_CTX_load_verify_locations(Ctx.get(), caFilePath.data(), nullptr);
                 Y_ABORT_UNLESS(ret == 1);
             }
-            const TString& ciphers = Common->Settings.CipherList;
+            const TString& ciphers = common->Settings.CipherList;
             int success = SSL_CTX_set_cipher_list(Ctx.get(), ciphers ? ciphers.data() : "AES128-GCM-SHA256");
             Y_ABORT_UNLESS(success, "failed to set cipher list");
         }
@@ -421,7 +421,7 @@ namespace NInterconnect {
                     s << " issuer# " << buffer;
                 }
                 *errp = s;
-            } else if (auto& forbidden = secureSocketContext->Impl->Common->Settings.ForbiddenSignatureAlgorithms) {
+            } else if (auto& forbidden = secureSocketContext->Impl->ForbiddenSignatureAlgorithms) {
                 do {
                     int pknid;
                     if (X509_get_signature_info(current, nullptr, &pknid, nullptr, nullptr) != 1) {
@@ -646,6 +646,10 @@ namespace NInterconnect {
             return WantWrite_;
         }
 
+        bool HasPending() const {
+            return SSL_has_pending(Ssl);
+        }
+
     private:
         template<typename TBuffer, typename TOp>
         ssize_t Operate(TBuffer* buffer, size_t len, TOp&& op, TString *err) {
@@ -741,6 +745,10 @@ namespace NInterconnect {
 
     bool TSecureSocket::WantWrite() const {
         return Impl->WantWrite();
+    }
+
+    bool TSecureSocket::HasPending() const {
+        return Impl->HasPending();
     }
 
     void TSecureSocket::Request(NActors::TPollerToken& token, bool /*read*/, bool /*write*/) {

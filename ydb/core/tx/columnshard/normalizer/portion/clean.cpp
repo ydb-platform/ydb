@@ -69,7 +69,8 @@ public:
     }
 };
 
-bool TCleanPortionsNormalizer::CheckPortion(const NColumnShard::TTablesManager& tablesManager, const TPortionDataAccessor& portionInfo) const {
+bool TCleanPortionsNormalizer::ShouldSkipPortion(
+    const NColumnShard::TTablesManager& tablesManager, const TPortionDataAccessor& portionInfo) const {
     return tablesManager.HasTable(portionInfo.GetPortionInfo().GetAddress().GetPathId(), true);
 }
 
@@ -88,7 +89,8 @@ INormalizerTask::TPtr TCleanPortionsNormalizer::BuildTask(
             }
         } else if (storageId == NBlobOperations::TGlobal::LocalMetadataStorageId) {
         } else {
-            AFL_VERIFY(false)("details", "Invalid storage for normalizer");
+            YDB_LOG_VERIFY(false,
+                {"details", "Invalid storage for normalizer"});
         }
     }
     return std::make_shared<TBlobsRemovingTask>(std::move(blobIds), std::move(portions));

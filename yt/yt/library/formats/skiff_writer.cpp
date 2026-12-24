@@ -161,8 +161,9 @@ public:
             TBufferOutput out(*context->TmpBuffer);
             // Set enableRaw=true in YSON writer to avoid the costs of parsing YSON
             // Assume it was validated by now.
-            NYson::TYsonWriter ysonWriter(&out, NYson::EYsonFormat::Binary, NYson::EYsonType::Node, true);
+            NYson::TBufferedYsonWriter ysonWriter(&out, NYson::EYsonFormat::Binary, NYson::EYsonType::Node, true);
             context->UnversionedValueYsonConverter->WriteValue(value, &ysonWriter);
+            ysonWriter.Flush();
         }
         writer->WriteYson32(TStringBuf(context->TmpBuffer->data(), context->TmpBuffer->size()));
     }
@@ -185,6 +186,8 @@ public:
             i32 tag = value.Type == EValueType::Null ? 0 : 1;
             if constexpr (OptionalKind == EOptionalKind::Variant8) {
                 writer->WriteVariant8Tag(tag);
+            } else if constexpr (OptionalKind == EOptionalKind::VariantVar) {
+                writer->WriteVariantVarTag(tag);
             }
 
             if (tag == 0) {
@@ -548,7 +551,8 @@ public:
                 //      (runtime check is used in such cases).
                 if (!columnSchema) {
                     auto [strippedSchema, optionalKind] = StripOptional(skiffField.Schema());
-                    if ((GetSchemaKind(strippedSchema->GetWireType()) != ESchemaKind::Simple && optionalKind != EOptionalKind::None) ||
+                    if ((GetSchemaKind(strippedSchema->GetWireType()) == ESchemaKind::Complex &&
+                            optionalKind != EOptionalKind::None) ||
                         MatchesOptionalSingular(skiffField.Schema()))
                     {
                         // NB. Special case, column is described in Skiff schema as non required complex field
@@ -874,7 +878,7 @@ private:
             if (hasOtherColumns) {
                 YsonBuffer_.Clear();
                 TBufferOutput out(YsonBuffer_);
-                NYson::TYsonWriter writer(
+                NYson::TBufferedYsonWriter writer(
                     &out,
                     NYson::EYsonFormat::Binary,
                     NYson::EYsonType::Node,
@@ -886,6 +890,7 @@ private:
                     writeContext.UnversionedValueYsonConverter->WriteValue(value, &writer);
                 }
                 writer.OnEndMap();
+                writer.Flush();
                 SkiffWriter_->WriteYson32(TStringBuf(YsonBuffer_.Data(), YsonBuffer_.Size()));
             }
 
@@ -951,7 +956,10 @@ ISchemalessFormatWriterPtr CreateWriterForSkiff(
 {
     try {
         auto config = NYTree::ConvertTo<TSkiffFormatConfigPtr>(attributes);
-        auto skiffSchemas = ParseSkiffSchemas(config->SkiffSchemaRegistry, config->TableSkiffSchemas);
+        auto skiffSchemas = ParseSkiffSchemas(
+            config->SkiffSchemaRegistry,
+            config->AvroSchemaRegistry,
+            config->TableSkiffSchemas);
 
         auto copySchemas = schemas;
         if (config->OverrideIntermediateTableSchema) {

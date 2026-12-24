@@ -284,8 +284,10 @@ struct TCmsConfig {
     TDuration DefaultPermissionDuration;
     TDuration DefaultWalleCleanupPeriod = TDuration::Minutes(1);
     TDuration InfoCollectionTimeout;
+    TDuration StateStorageRestartCooldown;
     NKikimrCms::TLimits TenantLimits;
     NKikimrCms::TLimits ClusterLimits;
+    bool HostDrainAllowStaticToRemain = false;
     TCmsSentinelConfig SentinelConfig;
     TCmsLogConfig LogConfig;
 
@@ -302,8 +304,10 @@ struct TCmsConfig {
         config.SetDefaultRetryTime(DefaultRetryTime.GetValue());
         config.SetDefaultPermissionDuration(DefaultPermissionDuration.GetValue());
         config.SetInfoCollectionTimeout(InfoCollectionTimeout.GetValue());
+        config.SetStateStorageRestartCooldown(StateStorageRestartCooldown.GetValue());
         config.MutableTenantLimits()->CopyFrom(TenantLimits);
         config.MutableClusterLimits()->CopyFrom(ClusterLimits);
+        config.SetHostDrainAllowStaticToRemain(HostDrainAllowStaticToRemain);
         SentinelConfig.Serialize(*config.MutableSentinelConfig());
         LogConfig.Serialize(*config.MutableLogConfig());
     }
@@ -313,8 +317,10 @@ struct TCmsConfig {
         DefaultRetryTime = TDuration::MicroSeconds(config.GetDefaultRetryTime());
         DefaultPermissionDuration = TDuration::MicroSeconds(config.GetDefaultPermissionDuration());
         InfoCollectionTimeout = TDuration::MicroSeconds(config.GetInfoCollectionTimeout());
+        StateStorageRestartCooldown = TDuration::MicroSeconds(config.GetStateStorageRestartCooldown());
         TenantLimits.CopyFrom(config.GetTenantLimits());
         ClusterLimits.CopyFrom(config.GetClusterLimits());
+        HostDrainAllowStaticToRemain = config.GetHostDrainAllowStaticToRemain();
         SentinelConfig.Deserialize(config.GetSentinelConfig());
         LogConfig.Deserialize(config.GetLogConfig());
     }

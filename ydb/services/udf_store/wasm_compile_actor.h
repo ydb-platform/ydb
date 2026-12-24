@@ -33,6 +33,7 @@ private:
 
     NActors::TActorId ReplyTo_;
     TString Name_;
+    TString AssignedUid_;
     TString Manifest_;
     TString CpuSpec_;
     TString ModulesTablePath_;
@@ -72,11 +73,12 @@ private:
     void FailAndPersist(const TString& message);
 
 public:
-    TWasmCompileActor(const NActors::TActorId& replyTo, const TString& name, const TString& manifest, const TString& cpuSpec,
-        const TString& modulesTablePath, const TString& moduleChunksTablePath, const TString& artifactTablePath,
+    TWasmCompileActor(const NActors::TActorId& replyTo, const TString& name, const TString& assignedUid, const TString& manifest,
+        const TString& cpuSpec, const TString& modulesTablePath, const TString& moduleChunksTablePath, const TString& artifactTablePath,
         const TString& artifactChunksTablePath, THashMap<TString, TString> libraryUids)
         : ReplyTo_(replyTo)
         , Name_(name)
+        , AssignedUid_(assignedUid)
         , Manifest_(manifest)
         , CpuSpec_(cpuSpec)
         , ModulesTablePath_(modulesTablePath)

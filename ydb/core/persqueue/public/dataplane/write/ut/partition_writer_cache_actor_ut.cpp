@@ -8,6 +8,63 @@ namespace NKikimr::NPersQueueTests {
 
 Y_UNIT_TEST_SUITE(TPartitionWriterCacheActorTests) {
 
+Y_UNIT_TEST_F(InactiveOwnershipReturnsRetryableError, TPartitionWriterCacheActorFixture)
+{
+    auto observer = Ctx->Runtime->AddObserver<TEvPersQueue::TEvResponse>([&](auto& ev) {
+        auto& record = ev->Get()->Record;
+        if (record.GetPartitionResponse().HasCmdGetOwnershipResult()) {
+            record.MutablePartitionResponse()->MutableCmdGetOwnershipResult()->SetStatus(
+                NKikimrPQ::ETopicPartitionStatus::Inactive);
+        }
+    });
+    CreatePartitionWriterCacheActor({.WaitForInitResult = false});
+    auto result = Ctx->Runtime->GrabEdgeEvent<NPQ::TEvPartitionWriter::TEvInitResult>();
+    UNIT_ASSERT(result);
+    UNIT_ASSERT(!result->IsSuccess());
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(result->GetError().Response.GetErrorCode()),
+        static_cast<int>(NPersQueue::NErrorCode::WRITE_ERROR_PARTITION_INACTIVE));
+    UNIT_ASSERT_VALUES_EQUAL(result->GetError().Response.GetErrorReason(), "Partition is inactive");
+}
+
+Y_UNIT_TEST_F(ForwardsWriteSessionQuotaWaitTime, TPartitionWriterCacheActorFixture)
+{
+    for (const auto waitTime : {TDuration::Zero(), TDuration::MilliSeconds(1234)}) {
+        bool ownershipRequested = false;
+        auto observer = Ctx->Runtime->AddObserver<TEvPersQueue::TEvRequest>([&](auto& ev) {
+            const auto& request = ev->Get()->Record.GetPartitionRequest();
+            if (request.HasCmdGetOwnership()) {
+                ownershipRequested = true;
+                UNIT_ASSERT_VALUES_EQUAL(request.GetCmdGetOwnership().GetQuotaWaitTimeMs(), waitTime.MilliSeconds());
+            }
+        });
+
+        CreatePartitionWriterCacheActor({.WriteSessionQuotaWaitTime = waitTime});
+        UNIT_ASSERT_C(ownershipRequested, "Writer must send an ownership request to the tablet");
+    }
+}
+
+Y_UNIT_TEST_F(ResolvesTopicPathForKqpTransaction, TPartitionWriterCacheActorFixture)
+{
+    Ctx->Runtime->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
+    ui64 cookie = 0;
+    for (const auto& [path, expected] : TVector<std::pair<TString, TString>>{
+        {"dir/topic", "/Root/db/dir/topic"},
+        {"Root/db/dir/topic", "/Root/db/Root/db/dir/topic"},
+        {"/Root/db/dir/topic", "/Root/db/dir/topic"},
+        {"Root/other/topic", "/Root/db/Root/other/topic"},
+        {"Root2/topic", "/Root/db/Root2/topic"},
+        {"db/topic", "/Root/db/db/topic"},
+    }) {
+        const TString txId = "tx-" + ToString(++cookie);
+        const auto cache = CreatePartitionWriterCacheActor({.Database = "/Root/db", .TopicPath = path});
+        SendTxWriteRequest(cache, {.SessionId = "session", .TxId = txId, .Cookie = cookie});
+        WaitForPartitionWriterOps({.CreateCount = 1});
+        const auto it = KqpTopicPaths.find(MakeTxId("session", txId));
+        UNIT_ASSERT_C(it != KqpTopicPaths.end(), path);
+        UNIT_ASSERT_VALUES_EQUAL_C(it->second, expected, path);
+    }
+}
+
 Y_UNIT_TEST_F(WriteReplyOrder, TPartitionWriterCacheActorFixture)
 {
     TActorId partitionWriterCache = CreatePartitionWriterCacheActor();

@@ -1,6 +1,6 @@
 #include "bridge_common.h"
 
-#include <ydb/core/blobstorage/bridge/syncer/syncer.h>
+#include <ydb/core/blobstorage/syncer/syncer.h>
 #include <util/system/type_name.h>
 
 namespace {
@@ -75,7 +75,7 @@ public:
                             nullptr, vdisk, Env.Runtime->GetClock(), ev->Get<TEvBlobStorage::TEvVBlock>()->GetCachedByteSize(),
                             &record, nullptr, nullptr, nullptr, 0);
                         const ui32 flags = IEventHandle::MakeFlags(result->GetChannelToSend(), 0);
-                        Env.Runtime->Send(new IEventHandle(ev->Sender, ev->Recipient, result.release(), flags,
+                        Env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient, result.release(), flags,
                             ev->Cookie), nodeId);
                         return false;
                     } else if (order > NumErrors) {
@@ -103,7 +103,7 @@ public:
     void BlockGroup(const TIntrusivePtr<TBlobStorageGroupInfo>& info, bool isIdempotent = false,
             NKikimrProto::EReplyStatus expected = NKikimrProto::OK) {
         Env.Runtime->WrapInActorContext(Edge, [&] {
-            auto request = std::make_unique<TEvBlobStorage::TEvBlock>(TabletId, Generation, TInstant::Max());
+            auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvBlock>(TabletId, Generation, TInstant::Max());
             request->IsIdempotent = isIdempotent;
             if (!info->IsBridged()) {
                 request->ForceGroupGeneration = info->GroupGeneration;
@@ -120,7 +120,7 @@ public:
     void BlockReplica(const TIntrusivePtr<TBlobStorageGroupInfo>& info, ui32 generation = Generation) {
         const auto queue = info == Target ? BlockQueue
             : Env.CreateQueueActor(info->GetVDiskId(0), NKikimrBlobStorage::PutTabletLog, 1001);
-        Env.Runtime->Send(new IEventHandle(queue, Edge, new TEvBlobStorage::TEvVBlock(TabletId, generation,
+        Env.Runtime->Send(IEventHandle::Create(queue, Edge, new TEvBlobStorage::TEvVBlock(TabletId, generation,
             info->GetVDiskId(0), TInstant::Max())), Edge.NodeId());
         auto result = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVBlockResult>(Edge, false,
             Env.Runtime->GetClock() + TDuration::Seconds(5));
@@ -130,8 +130,8 @@ public:
 
     void Start() {
         Completion.reset();
-        Syncer = Env.Runtime->Register(NBridge::CreateSyncerActor(Info, Source->GroupID, Target->GroupID,
-            std::make_shared<NBridge::TSyncerDataStats>(), nullptr, Source->Type), 1);
+        Syncer = Env.Runtime->Register(NGroupSyncer::CreateSyncerActor(Info, Source->GroupID, Target->GroupID,
+            std::make_shared<NGroupSyncer::TSyncerDataStats>(), nullptr), 1);
     }
 
     void CheckCompletion(bool success) {
@@ -186,7 +186,7 @@ void CheckDelayedBlockReplyWithoutIncarnationGuid(NKikimrProto::EReplyStatus sta
         return filter(nodeId, ev);
     };
     runtime->WrapInActorContext(test.Edge, [&] {
-        auto request = std::make_unique<TEvBlobStorage::TEvBlock>(TabletId, Generation, TInstant::Max());
+        auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvBlock>(TabletId, Generation, TInstant::Max());
         request->IsIdempotent = true;
         request->ForceGroupGeneration = test.Target->GroupGeneration;
         SendToBSProxy(test.Edge, test.Target->GroupID, request.release());

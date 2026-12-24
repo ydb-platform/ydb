@@ -14,7 +14,9 @@
 #include <util/folder/path.h>
 #include <util/generic/is_in.h>
 #include <util/generic/utility.h>
+#include <util/string/builder.h>
 #include <util/string/join.h>
+#include <util/string/subst.h>
 
 namespace NYql::NCommon {
 
@@ -159,6 +161,27 @@ const TStructExprType* BuildCommonTableListType(TExprContext& ctx) {
 
 TExprNode::TPtr BuildTypeExpr(TPositionHandle pos, const TTypeAnnotationNode& ann, TExprContext& ctx) {
     return ExpandType(pos, ann, ctx);
+}
+
+TMaybe<TString> TryGetUdfName(const TExprNode& node) {
+    if (NNodes::TCoUdf::Match(&node)) {
+        // MethodName is "Module.Func"; normalize to Module::Func like in sql query.
+        TString name(node.Head().Content());
+        const auto module = TStringBuf(name).Before('.');
+        if (module == "Yson2") {
+            name.replace(0, module.size(), "Yson");
+        } else if (module == "DateTime2") {
+            name.replace(0, module.size(), "DateTime");
+        }
+        SubstGlobal(name, ".", "::");
+        return name;
+    }
+
+    if (NNodes::TCoScriptUdf::Match(&node)) {
+        return TStringBuilder() << node.Head().Content() << "::" << node.Child(1)->Content();
+    }
+
+    return Nothing();
 }
 
 bool HasResOrPullOption(const TExprNode& node, const TStringBuf& option) {
@@ -1104,46 +1127,9 @@ bool FillUsedFilesImpl(
 }
 
 void GetToken(const TString& string, TString& out, const TTypeAnnotationContext& type) {
-    auto separator = string.find(":");
-    const auto p0 = string.substr(0, separator);
-    if (p0 == "api") {
-        const auto p1 = string.substr(separator + 1);
-        if (p1 == "oauth") {
-            out = type.Credentials->GetUserCredentials().OauthToken;
-        } else if (p1 == "cookie") {
-            out = type.Credentials->GetUserCredentials().BlackboxSessionIdCookie;
-        } else {
-            YQL_ENSURE(false, "unexpected token id");
-        }
-    } else if (p0 == "token" || p0 == "cluster") {
-        const auto p1 = string.substr(separator + 1);
-        auto cred = type.Credentials->FindCredential(p1);
-        if (cred == nullptr) {
-            if (p0 == "cluster") {
-                TStringBuf clusterName = p1;
-                if (clusterName.SkipPrefix("default_")) {
-                    for (auto& x : type.DataSources) {
-                        if (auto token = x->ResolveClusterToken(TString(clusterName))) {
-                            out = *token;
-                            return;
-                        }
-                    }
-                    for (auto& x : type.DataSinks) {
-                        if (auto token = x->ResolveClusterToken(TString(clusterName))) {
-                            out = *token;
-                            return;
-                        }
-                    }
-                }
-            }
-
-            YQL_ENSURE(false, "unexpected token id");
-        }
-
-        out = cred->Content;
-    } else {
-        YQL_ENSURE(false, "unexpected token prefix");
-    }
+    auto token = type.ResolveToken(string);
+    YQL_ENSURE(token, << token.error().GetMessage());
+    out = std::move(*token);
 }
 
 void FillSecureParams(

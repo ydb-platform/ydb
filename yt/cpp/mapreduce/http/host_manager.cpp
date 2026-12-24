@@ -8,6 +8,8 @@
 #include <yt/cpp/mapreduce/interface/logging/yt_log.h>
 
 #include <yt/cpp/mapreduce/interface/config.h>
+#include <yt/cpp/mapreduce/interface/error_codes.h>
+#include <yt/cpp/mapreduce/interface/errors.h>
 
 #include <library/cpp/json/json_reader.h>
 
@@ -93,10 +95,13 @@ void THostManager::Reset()
 
 TString THostManager::GetProxyForHeavyRequest(const TClientContext& context)
 {
-    auto cluster = context.ProxyAddress ? *context.ProxyAddress : context.ServerName;
+    // The host list is always fetched from ServerName; ProxyAddress only sets the route to it.
+    auto clusterKey = context.ProxyAddress
+        ? Format("%v@%v", context.ServerName, *context.ProxyAddress)
+        : context.ServerName;
     {
         auto guard = Guard(Lock_);
-        auto it = ClusterHosts_.find(cluster);
+        auto it = ClusterHosts_.find(clusterKey);
         if (it != ClusterHosts_.end() && it->second.GetAge() < context.Config->HostListUpdateInterval) {
             return it->second.ChooseHostOrThrow();
         }
@@ -106,7 +111,7 @@ TString THostManager::GetProxyForHeavyRequest(const TClientContext& context)
     auto result = hostList.ChooseHostOrThrow();
     {
         auto guard = Guard(Lock_);
-        ClusterHosts_.insert_or_assign(cluster, std::move(hostList));
+        ClusterHosts_.insert_or_assign(clusterKey, std::move(hostList));
     }
     return result;
 }
@@ -128,7 +133,9 @@ THostManager::TClusterHostList THostManager::GetHosts(const TClientContext& cont
         auto hosts = ParseJsonStringArray(response->GetResponse());
         if (hosts.empty()) {
             const auto error = Format("Getting %Qv returned empty host list", url);
-            return TClusterHostList(std::make_exception_ptr(yexception() << error));
+            return TClusterHostList(std::make_exception_ptr(TErrorResponse(
+                TYtError(NClusterErrorCodes::NRpc::Unavailable, error),
+                requestId)));
         }
         for (auto& host : hosts) {
             host = CreateHostNameWithPort(host, context);

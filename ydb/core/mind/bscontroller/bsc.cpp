@@ -6,8 +6,12 @@
 #include "console_interaction.h"
 #include "group_geometry_info.h"
 #include "group_layout_checker.h"
+#include "layout_helpers.h"
 #include "util.h"
 
+#include <ydb/core/base/feature_flags.h>
+#include <ydb/core/blobstorage/base/data_center_states.h>
+#include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 #include <ydb/core/blobstorage/nodewarden/distconf.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_impl.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_util_space_color.h>
@@ -17,7 +21,6 @@
 #include <ydb/library/yaml_config/public/yaml_config.h>
 
 #include <library/cpp/streams/zstd/zstd.h>
-#include <google/protobuf/util/message_differencer.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_CONTROLLER
 
@@ -100,36 +103,113 @@ bool TBlobStorageController::TGroupInfo::CalculateGroupStatus() {
                 failedByPDisk |= {Topology.get(), slot->GetShortVDiskId()};
             }
         }
-        Status.MakeWorst(DeriveStatus(Topology.get(), failed), DeriveStatus(Topology.get(), failed | failedByPDisk));
+        Status.MakeWorst(DeriveStatus(failed), DeriveStatus(failed | failedByPDisk));
     }
 
     return Status != prev;
 }
 
-void TBlobStorageController::TGroupInfo::CalculateLayoutStatus(TBlobStorageController *self,
-        TBlobStorageGroupInfo::TTopology *topology, const std::function<TGroupGeometryInfo()>& getGeom) {
-    LayoutCorrect = true;
+void TBlobStorageController::TGroupInfo::CalculateLayoutStatus(TBlobStorageController* self,
+        const std::function<TGroupGeometryInfo()>& getGeom) {
     if (VDisksInGroup) {
-        NLayoutChecker::TGroupLayout layout(*topology);
         NLayoutChecker::TDomainMapper mapper;
-        auto geom = getGeom();
+        const TGroupGeometryInfo geom = getGeom();
+        TGroupMapper::TGroupDefinition group;
+        geom.ResizeGroup(group);
+        std::unordered_map<TPDiskId, NLayoutChecker::TPDiskLayoutPosition> pdisks;
 
-        for (size_t index = 0; index < VDisksInGroup.size(); ++index) {
-            const TVSlotInfo *slot = VDisksInGroup[index];
-            TPDiskId pdiskId = slot->VSlotId.ComprisingPDiskId();
-            const auto& location = self->HostRecords->GetLocation(pdiskId.NodeId);
-            const bool decommitted = slot->PDisk && slot->PDisk->Decommitted();
-            const std::optional<TString> diskScope = slot->PDisk ? slot->PDisk->DiskScope : std::nullopt;
-            layout.AddDisk({mapper, location, diskScope, pdiskId, geom}, index, decommitted);
+        for (const TVSlotInfo* slot : VDisksInGroup) {
+            const TPDiskId pdiskId = slot->VSlotId.ComprisingPDiskId();
+            const TNodeLocation* location = self->HostRecords->FindLocation(pdiskId.NodeId);
+            if (!location) {
+                self->GroupLayoutsAwaitHostRecords = true;
+                return;
+            }
+            std::optional<TString> diskScope;
+            if (slot->PDisk) {
+                diskScope = slot->PDisk->DiskScope;
+            }
+            const TVDiskIdShort vdiskId = slot->GetShortVDiskId();
+            group[vdiskId.FailRealm][vdiskId.FailDomain][vdiskId.VDisk] = pdiskId;
+            pdisks.emplace(pdiskId, NLayoutChecker::TPDiskLayoutPosition(mapper, *location, diskScope, pdiskId, geom));
         }
 
-        LayoutCorrect = layout.IsCorrect();
+        TString error;
+        LayoutCorrect = CheckLayoutByGroupDefinition(group, pdisks, geom, self->AllowMultipleRealmsOccupation, error);
+    } else {
+        LayoutCorrect = true;
+    }
+}
+
+void TBlobStorageController::UpdateGroupLayoutStatus() {
+    GroupLayoutsAwaitHostRecords = false;
+    for (const auto& [groupId, group] : GroupMap) {
+        group->CalculateLayoutStatus(this, [&] {
+            return TGroupGeometryInfo::FromStoragePool(group->Topology->GType,
+                GetStoragePoolForPile(group->StoragePoolId, group->BridgePileId));
+        });
+        SysViewChangedGroups.insert(groupId);
+    }
+    for (auto& [groupId, group] : StaticGroups) {
+        group.UpdateLayoutCorrect(this);
+        SysViewChangedGroups.insert(groupId);
+    }
+}
+
+// A bridged write consumes capacity in every required member. Fold reported depot metrics the
+// same way physical members' metrics are folded, regardless of the order of the piles.
+static void MergeBackupGroupResources(NKikimrBlobStorage::TGroupMetrics::TGroupParameters& result,
+        const NKikimrBlobStorage::TGroupMetrics::TGroupParameters& depot) {
+    auto merge = [](auto& to, const auto& from) {
+        if (from.HasSpace()) {
+            to.SetSpace(to.HasSpace() ? Min(to.GetSpace(), from.GetSpace()) : from.GetSpace());
+        }
+        if (from.HasIOPS()) {
+            to.SetIOPS(to.HasIOPS() ? Min(to.GetIOPS(), from.GetIOPS()) : from.GetIOPS());
+        }
+        if (from.HasReadThroughput()) {
+            to.SetReadThroughput(to.HasReadThroughput() ? Min(to.GetReadThroughput(), from.GetReadThroughput())
+                : from.GetReadThroughput());
+        }
+        if (from.HasWriteThroughput()) {
+            to.SetWriteThroughput(to.HasWriteThroughput() ? Min(to.GetWriteThroughput(), from.GetWriteThroughput())
+                : from.GetWriteThroughput());
+        }
+        if (from.HasOccupancy()) {
+            to.SetOccupancy(Max(to.GetOccupancy(), from.GetOccupancy()));
+        }
+    };
+    if (depot.HasAssuredResources()) {
+        merge(*result.MutableAssuredResources(), depot.GetAssuredResources());
+    }
+    if (depot.HasCurrentResources()) {
+        merge(*result.MutableCurrentResources(), depot.GetCurrentResources());
+    }
+    if (depot.HasAvailableSize()) {
+        result.SetAvailableSize(result.HasAvailableSize() ? Min(result.GetAvailableSize(), depot.GetAvailableSize())
+            : depot.GetAvailableSize());
+    }
+    if (depot.HasAllocatedSize()) {
+        result.SetAllocatedSize(Max(result.GetAllocatedSize(), depot.GetAllocatedSize()));
+    }
+    if (depot.HasSpaceColor()) {
+        result.SetSpaceColor(result.HasSpaceColor() ? Max(result.GetSpaceColor(), depot.GetSpaceColor()) : depot.GetSpaceColor());
     }
 }
 
 bool TBlobStorageController::TGroupInfo::FillInGroupParameters(NKikimrBlobStorage::TGroupMetrics::TGroupParameters *params,
         TBlobStorageController *self) const {
-    if (GroupMetrics) {
+    if (IsBackupPileMember()) {
+        if (!params->HasGroupSizeInUnits()) {
+            params->SetGroupSizeInUnits(GroupSizeInUnits);
+        }
+        if (!GroupMetrics) {
+            return false;
+        }
+        const auto& metrics = GroupMetrics->GetGroupParameters();
+        MergeBackupGroupResources(*params, metrics);
+        return metrics.HasSpaceColor();
+    } else if (GroupMetrics) {
         params->MergeFrom(GroupMetrics->GetGroupParameters());
         return true;
     } else if (BridgeGroupInfo) {
@@ -140,8 +220,11 @@ bool TBlobStorageController::TGroupInfo::FillInGroupParameters(NKikimrBlobStorag
             const auto groupId = TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId);
             if (TGroupInfo *groupInfo = self->FindGroup(groupId)) {
                 Y_ABORT_UNLESS(groupInfo->BridgePileId);
-                if (!NBridge::PileStateTraits(self->BridgeInfo->GetPile(groupInfo->BridgePileId)->State).AllowsConnection) {
-                    return; // ignore groups from disconnected piles
+                const bool available = groupInfo->IsBackupPileMember()
+                    ? self->CanRunBackupPileSetup(groupInfo->BridgePileId)
+                    : NBridge::PileStateTraits(self->BridgeInfo->GetPile(groupInfo->BridgePileId)->State).AllowsConnection;
+                if (!available) {
+                    return; // a suspended backup cannot provision new members or report their resources
                 }
                 res &= groupId == ID
                     ? FillInOwnGroupParameters(params) // inline pile
@@ -173,9 +256,12 @@ bool TBlobStorageController::TGroupInfo::FillInOwnGroupParameters(
 }
 
 ui64 TBlobStorageController::TGroupInfo::ScaleGroupResource(ui64 value) const {
-    const TBlobStorageGroupType type(ErasureSpecies);
-    const auto scaled = static_cast<unsigned __int128>(value) * VDisksInGroup.size() * type.DataParts() / type.TotalPartCount();
+    const unsigned __int128 scaled = ScaleGroupResource(value, VDisksInGroup.size(), TBlobStorageGroupType(ErasureSpecies));
     return scaled > Max<ui64>() ? Max<ui64>() : static_cast<ui64>(scaled);
+}
+
+unsigned __int128 TBlobStorageController::TGroupInfo::ScaleGroupResource(ui64 value, size_t numVDisks, TBlobStorageGroupType type) {
+    return static_cast<unsigned __int128>(value) * numVDisks * type.DataParts() / type.TotalPartCount();
 }
 
 bool TBlobStorageController::TGroupInfo::FillInResources(NKikimrBlobStorage::TGroupMetrics::TGroupParameters::TResources *pb,
@@ -257,7 +343,7 @@ bool TBlobStorageController::TGroupInfo::FillInResources(NKikimrBlobStorage::TGr
         pb->SetOccupancy(Max<double>(pb->HasOccupancy() ? pb->GetOccupancy() : Min<double>(), *occupancy));
     }
 
-    return Topology->GetQuorumChecker().CheckQuorumForGroup(vdisksWithAllMetrics);
+    return TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(vdisksWithAllMetrics);
 }
 
 bool TBlobStorageController::TGroupInfo::FillInVDiskResources(NKikimrBlobStorage::TGroupMetrics::TGroupParameters *pb) const {
@@ -272,7 +358,7 @@ bool TBlobStorageController::TGroupInfo::FillInVDiskResources(NKikimrBlobStorage
         if (m.HasAllocatedSize()) {
             pb->SetAllocatedSize(Max<ui64>(pb->HasAllocatedSize() ? pb->GetAllocatedSize() : 0, ScaleGroupResource(m.GetAllocatedSize())));
         }
-        if (m.HasCapacityAlert()) {
+        if (CountsTowardsGroupSpace(*vslot) && m.HasCapacityAlert()) {
             pb->SetSpaceColor(pb->HasSpaceColor() ? Max(pb->GetSpaceColor(), m.GetCapacityAlert()) : m.GetCapacityAlert());
         }
 
@@ -282,17 +368,16 @@ bool TBlobStorageController::TGroupInfo::FillInVDiskResources(NKikimrBlobStorage
         }
     }
 
-    return Topology->GetQuorumChecker().CheckQuorumForGroup(vdisksWithAllMetrics);
+    return TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(vdisksWithAllMetrics);
 }
 
-NKikimrBlobStorage::TGroupStatus::E TBlobStorageController::DeriveStatus(const TBlobStorageGroupInfo::TTopology *topology,
+NKikimrBlobStorage::TGroupStatus::E TBlobStorageController::DeriveStatus(
         const TBlobStorageGroupInfo::TGroupVDisks& failed) {
-    auto& checker = *topology->QuorumChecker;
     if (!failed.GetNumSetItems()) { // all disks of group are operational
         return NKikimrBlobStorage::TGroupStatus::FULL;
-    } else if (!checker.CheckFailModelForGroup(failed)) { // fail model exceeded
+    } else if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failed)) { // fail model exceeded
         return NKikimrBlobStorage::TGroupStatus::DISINTEGRATED;
-    } else if (checker.IsDegraded(failed)) { // group degraded
+    } else if (TBlobStorageGroupInfo::IsDegraded(failed)) { // group degraded
         return NKikimrBlobStorage::TGroupStatus::DEGRADED;
     } else if (failed.GetNumSetItems()) { // group partially available, but not degraded
         return NKikimrBlobStorage::TGroupStatus::PARTIAL;
@@ -328,7 +413,7 @@ void TBlobStorageController::OnActivateExecutor(const TActorContext& ctx) {
     VSlotNotReadyHistogramUpdate();
 
     // request static group configuration
-    Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryStorageConfig(true), IEventHandle::FlagTrackDelivery);
+    Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true), IEventHandle::FlagTrackDelivery);
 }
 
 void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
@@ -342,6 +427,7 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
     auto prevStaticPDisks = std::exchange(StaticPDisks, {});
     auto prevStaticVSlots = std::exchange(StaticVSlots, {});
     auto prevStaticGroups = std::exchange(StaticGroups, {});
+    StaticStorageMode = NKikimrBridge::STORAGE_MODE_UNSPECIFIED;
     StaticVDiskMap.clear();
 
     // static entities may go away (e.g. along with the pile removed), so that they are deleted from system views
@@ -381,6 +467,9 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
             for (const auto& group : ss.GetGroups()) {
                 const auto groupId = TGroupId::FromProto(&group, &NKikimrBlobStorage::TGroupInfo::GetGroupID);
                 StaticGroups.try_emplace(groupId, group, prevStaticGroups);
+                if (group.HasBridgeGroupState() || !group.HasBridgeProxyGroupId()) {
+                    StaticStorageMode = NBridgeStorage::MergeStorageMode(StaticStorageMode, group.HasBridgeGroupState());
+                }
                 SysViewChangedGroups.insert(groupId);
             }
 
@@ -406,18 +495,45 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
         if (!prevBridgeInfo) {
             changed = true;
         } else {
-            changed = std::size(prevBridgeInfo->Piles) != std::size(BridgeInfo->Piles); // list of piles has changed
+            changed = prevBridgeInfo->IsImplicit != BridgeInfo->IsImplicit ||
+                std::size(prevBridgeInfo->Piles) != std::size(BridgeInfo->Piles); // list of piles has changed
             for (size_t k = 0; !changed && k < std::size(BridgeInfo->Piles); ++k) {
-                changed = prevBridgeInfo->Piles[k].State != BridgeInfo->Piles[k].State;
+                const auto& pile = BridgeInfo->Piles[k];
+                changed = prevBridgeInfo->Piles[k].State != pile.State ||
+                    prevBridgeInfo->Piles[k].IsFreeSlot != pile.IsFreeSlot;
+                const NKikimrBridge::TClusterStateDetails::TPileSyncState* previousSync = nullptr;
+                if (prevStorageConfig) {
+                    for (const auto& sync : prevStorageConfig->GetClusterStateDetails().GetPileSyncState()) {
+                        if (TBridgePileId::FromProto(&sync,
+                                &NKikimrBridge::TClusterStateDetails::TPileSyncState::GetBridgePileId) == pile.BridgePileId) {
+                            previousSync = &sync;
+                            break;
+                        }
+                    }
+                }
+                const auto* currentSync = FindPileSyncState(pile.BridgePileId);
+                changed |= bool(previousSync) != bool(currentSync) || (previousSync && currentSync &&
+                    previousSync->GetBecameUnsyncedGeneration() != currentSync->GetBecameUnsyncedGeneration());
             }
         }
         if (changed) {
             for (const auto& [groupId, group] : GroupMap) {
                 SysViewChangedGroups.insert(groupId);
+                if (Loaded && group->IsBackupPileMember() && group->NeedAlter.GetOrElse(false) &&
+                        !group->VirtualGroupSetupMachineId && CanRunBackupPileSetup(group->BridgePileId)) {
+                    StartVirtualGroupSetupMachine(group.Get());
+                }
             }
             for (const auto& [groupId, iter] : GroupToWaitingSelectGroupsItem) {
                 groupsToCheck.insert(groupId);
             }
+            if (Loaded) {
+                UpdateDatabaseSpaceOnPileChanges();
+            }
+        }
+    } else if (prevBridgeInfo) {
+        for (const auto& [groupId, group] : GroupMap) {
+            SysViewChangedGroups.insert(groupId);
         }
     }
 
@@ -436,20 +552,9 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
         }
     }
 
-    if (Loaded && prevStorageConfig) {
-        const auto& previous = prevStorageConfig->GetBlobStorageConfig().GetStoragePoolPileOverrides();
-        const auto& current = StorageConfig->GetBlobStorageConfig().GetStoragePoolPileOverrides();
-        if (!std::equal(previous.begin(), previous.end(), current.begin(), current.end(), [](const auto& a, const auto& b) {
-                return google::protobuf::util::MessageDifferencer::Equals(a, b);
-            })) {
-            for (auto& [groupId, group] : GroupMap) {
-                group->CalculateLayoutStatus(this, group->Topology.get(), [&] {
-                    return TGroupGeometryInfo::FromStoragePool(group->Topology->GType,
-                        GetStoragePoolForPile(group->StoragePoolId, group->BridgePileId));
-                });
-            }
-            InitializeSelfHealState();
-        }
+    if (Loaded) {
+        // goes before any other transaction this config makes BSC issue, so they follow the overrides adopted from it
+        UpdatePileOverrides();
     }
 
     if (!isFirstStorageConfig) {
@@ -459,14 +564,16 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
         // this is the first time we get StorageConfig in this instance of BSC; tablet is not yet initialized, and
         // self management is disabled, so we need to query nodes explicitly in the old way: through nameservice and
         // Console tablet, which is the source of truth for this case
-        Send(GetNameserviceActorId(), new TEvInterconnect::TEvListNodes(true));
+        Send(GetNameserviceActorId(), NActors::NewEvent<TEvInterconnect::TEvListNodes>(true));
     }
 
     if (Loaded) {
         ApplyStorageConfig();
+        ReconcileDataCenterStates();
     }
 
     ApplyStaticGroupUpdateForSyncers(prevStaticGroups);
+    ScheduleSyncers();
     UpdateWaitingGroups(groupsToCheck);
 
     if (Loaded && BridgeInfo && (!prevStorageConfig || prevStorageConfig->GetClusterState().GetGeneration() <
@@ -476,6 +583,7 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
         CheckUnsyncedBridgePiles();
     }
 
+    UpdateBackupPileConfigs();
     CheckBridgeConversion();
     CheckBridgePileOperation();
     CheckBridgeGroupModes(); // groups may wait for their piles to get synchronized
@@ -693,6 +801,30 @@ std::unique_ptr<TEvBlobStorage::TEvControllerConfigRequest> TBlobStorageControll
     return nullptr;
 }
 
+void TBlobStorageController::RetryDataCenterStates() {
+    DataCenterRetryScheduled = false;
+    ReconcileDataCenterStates();
+}
+
+void TBlobStorageController::ReconcileDataCenterStates() {
+    if (!SelfManagementEnabled || !StorageConfig || !StorageConfig->HasDataCenterStates()) {
+        return;
+    }
+    std::expected<TDataCenterStates, TString> desired = ParseDataCenterStates(StorageConfig->GetDataCenterStates());
+    if (!desired || (HasDataCenterPolicy && *desired == DataCenterStates)) {
+        return;
+    }
+    auto request = std::make_unique<TEvBlobStorage::TEvControllerConfigRequest>();
+    auto *command = request->Record.MutableRequest()->AddCommand()->MutableDefineDataCenterStates();
+    command->MutableDataCenter()->CopyFrom(StorageConfig->GetDataCenterStates().GetDataCenter());
+    Send(SelfId(), request.release());
+    if (!DataCenterRetryScheduled) {
+        DataCenterRetryScheduled = true;
+        TActivationContext::Schedule(TDuration::Seconds(5), new IEventHandle(TEvPrivate::EvReconcileDataCenterStates,
+            0, SelfId(), {}, nullptr, 0));
+    }
+}
+
 void TBlobStorageController::ApplyStorageConfig(bool ignoreDistconf) {
     if (!StorageConfig->HasBlobStorageConfig()) {
         return;
@@ -790,17 +922,17 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
         h->Rewrite(TEvInterconnect::EvForward, ev->InterconnectSession);
     }
 
-    rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::OK);
+    if (record.GetDedicatedConfigMode() || record.HasCompressedStorageConfig()) {
+        rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
+        rr.SetErrorReason("Dedicated storage configuration (storage.yaml) is no longer supported");
+        TActivationContext::Send(h.release());
+        return;
+    }
 
-    bool putConfigs = false;
-    bool lock = false;
+    rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::OK);
 
     std::optional<TString> mainYaml = record.HasCompressedMainConfig()
         ? std::make_optional(NYamlConfig::DecompressYamlString(record.GetCompressedMainConfig()))
-        : std::nullopt;
-
-    std::optional<TString> storageYaml = record.HasCompressedStorageConfig()
-        ? std::make_optional(NYamlConfig::DecompressYamlString(record.GetCompressedStorageConfig()))
         : std::nullopt;
 
     switch (record.GetOperation()) {
@@ -808,11 +940,12 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
             if (ConsoleInteraction->RequestIsBeingProcessed()) {
                 rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
                 rr.SetErrorReason("a request is being processed right now");
-            } else if (record.GetDedicatedConfigMode() != StorageYamlConfig.has_value()) {
-                rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
-                rr.SetErrorReason("can't switch dedicated storage config section along with enabling distconf");
             } else {
-                putConfigs = lock = true;
+                if (YamlConfig) {
+                    rr.SetCompressedMainConfig(CompressSingleConfig(*YamlConfig));
+                    rr.SetExpectedMainConfigVersion(GetVersion(*YamlConfig) + 1);
+                }
+                ConfigLock.insert(ev->Recipient);
             }
             break;
 
@@ -821,10 +954,6 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
             if (!mainYaml) {
                 rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
                 rr.SetErrorReason("missing main config yaml while disabling distconf");
-                break;
-            } else if (storageYaml.has_value() != record.GetDedicatedConfigMode()) {
-                rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
-                rr.SetErrorReason("storage yaml setting does not match desired dedicated storage config section mode");
                 break;
             }
 
@@ -835,12 +964,6 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
             updatedMetadata.Version.emplace(mainYamlVersion + 1);
             TYamlConfig yamlConfig(*mainYaml, mainYamlVersion, NYamlConfig::ReplaceMetadata(*mainYaml, updatedMetadata));
 
-            // check if we have storage yaml expected version
-            std::optional<ui64> expectedStorageYamlConfigVersion;
-            if (record.HasExpectedStorageConfigVersion()) {
-                expectedStorageYamlConfigVersion.emplace(record.GetExpectedStorageConfigVersion());
-            }
-
             // in dry run mode, skip the actual commit and return success
             if (record.GetDryRun()) {
                 rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::OK);
@@ -848,8 +971,7 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
             }
 
             // commit it
-            Execute(CreateTxCommitConfig(std::move(yamlConfig), std::make_optional(std::move(storageYaml)), std::nullopt,
-                expectedStorageYamlConfigVersion, std::exchange(h, {}), std::nullopt,
+            Execute(CreateTxCommitConfig(std::move(yamlConfig), std::nullopt, std::exchange(h, {}), std::nullopt,
                 TAuditLogInfo{record.GetPeerName(), NACLib::TUserToken{record.GetUserToken()}}));
             break;
         }
@@ -885,6 +1007,19 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
             return;
         }
 
+        case NKikimrBlobStorage::TEvControllerDistconfRequest::ValidateBridgeRollback: {
+            const auto pileId = TBridgePileId::FromProto(&record,
+                &NKikimrBlobStorage::TEvControllerDistconfRequest::GetBridgePileId);
+            if (!BridgeInfo || !BridgeInfo->FindPile(pileId)) {
+                rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
+                rr.SetErrorReason("unknown pile");
+                break;
+            }
+            // the transaction replies when it is done
+            Execute(CreateTxValidateBridgeRollback(pileId, std::exchange(h, {})));
+            return;
+        }
+
         case NKikimrBlobStorage::TEvControllerDistconfRequest::ValidateConfig: {
             if (!mainYaml) {
                 rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
@@ -896,9 +1031,8 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
             if (record.HasStorageConfig()) {
                 record.GetStorageConfig().UnpackTo(&storageConfig);
             } else {
-                const TString& effectiveConfig = storageYaml ? *storageYaml : *mainYaml;
                 try {
-                    NKikimrConfig::TAppConfig appConfig = NYaml::Parse(effectiveConfig);
+                    NKikimrConfig::TAppConfig appConfig = NYaml::Parse(*mainYaml);
                     TString errorReason;
                     if (!NKikimr::NStorage::DeriveStorageConfig(appConfig, &storageConfig, &errorReason)) {
                         rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
@@ -938,21 +1072,6 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
         }
     }
 
-    if (putConfigs) {
-        if (YamlConfig) {
-            rr.SetCompressedMainConfig(CompressSingleConfig(*YamlConfig));
-            rr.SetExpectedMainConfigVersion(GetVersion(*YamlConfig) + 1);
-        }
-        if (StorageYamlConfig) {
-            rr.SetCompressedStorageConfig(CompressStorageYamlConfig(*StorageYamlConfig));
-        }
-        rr.SetExpectedStorageConfigVersion(ExpectedStorageYamlConfigVersion);
-    }
-
-    if (lock) {
-        ConfigLock.insert(ev->Recipient);
-    }
-
     TActivationContext::Send(h.release());
 }
 
@@ -969,7 +1088,17 @@ void TBlobStorageController::Handle(TEvInterconnect::TEvNodesInfo::TPtr &ev) {
 void TBlobStorageController::SetHostRecords(THostRecordMap hostRecords) {
     if (std::exchange(HostRecords, std::move(hostRecords))) {
         // we already had some host records, so this isn't the first time this function called
-        Send(SelfHealId, new TEvPrivate::TEvUpdateHostRecords(HostRecords));
+        Send(SelfHealId, NActors::NewEvent<TEvPrivate::TEvUpdateHostRecords>(HostRecords));
+        if (Loaded && GroupLayoutsAwaitHostRecords) {
+            UpdateGroupLayoutStatus();
+        }
+        if (GroupStateActorId && !DataCenterStates.empty()) {
+            for (const auto& [groupId, group] : GroupMap) {
+                if (group->ErasureSpecies == TErasureType::ErasureMirror3dc) {
+                    UpdateGroupStateActor(groupId);
+                }
+            }
+        }
         return;
     }
 
@@ -995,11 +1124,11 @@ void TBlobStorageController::SetHostRecords(THostRecordMap hostRecords) {
 }
 
 void TBlobStorageController::IssueInitialGroupContent() {
-    auto ev = MakeHolder<TEvControllerNotifyGroupChange>();
+    auto ev = NActors::MakeEventUnique<TEvControllerNotifyGroupChange>();
     for (const auto& kv : GroupMap) {
         ev->Created.push_back(kv.first);
     }
-    Send(StatProcessorActorId, ev.Release());
+    Send(StatProcessorActorId, ev.release());
 }
 
 void TBlobStorageController::ValidateInternalState() {
@@ -1097,6 +1226,8 @@ STFUNC(TBlobStorageController::StateWork) {
     switch (type) {
         fFunc(TEvBlobStorage::EvControllerRegisterNode, EnqueueIncomingEvent);
         fFunc(TEvBlobStorage::EvControllerGetGroup, EnqueueIncomingEvent);
+        fFunc(TEvBlobStorage::EvControllerQueryBridgeStorage, EnqueueIncomingEvent);
+        fFunc(TEvBlobStorage::EvControllerSetBackupCredentials, EnqueueIncomingEvent);
         fFunc(TEvBlobStorage::EvControllerSelectGroups, EnqueueIncomingEvent);
         fFunc(TEvBlobStorage::EvControllerUpdateDiskStatus, EnqueueIncomingEvent);
         fFunc(TEvBlobStorage::EvControllerUpdateGroupStat, EnqueueIncomingEvent);
@@ -1106,6 +1237,7 @@ STFUNC(TBlobStorageController::StateWork) {
         fFunc(TEvBlobStorage::EvRequestControllerInfo, EnqueueIncomingEvent);
         fFunc(TEvBlobStorage::EvControllerNodeReport, EnqueueIncomingEvent);
         fFunc(TEvBlobStorage::EvControllerConfigRequest, EnqueueIncomingEvent);
+        fFunc(NGroupSyncer::TEvGroupState::EvPropose, EnqueueIncomingEvent);
         fFunc(TEvBlobStorage::EvControllerProposeGroupKey, EnqueueIncomingEvent);
         fFunc(NSysView::TEvSysView::EvGetPDisksRequest, ForwardToSystemViewsCollector);
         fFunc(NSysView::TEvSysView::EvGetVSlotsRequest, ForwardToSystemViewsCollector);
@@ -1147,11 +1279,15 @@ STFUNC(TBlobStorageController::StateWork) {
         cFunc(TEvPrivate::EvRetryBridgePileOperation, HandleRetryBridgePileOperation);
         cFunc(TEvPrivate::EvRetryBridgeGroupModes, HandleRetryBridgeGroupModes);
         cFunc(TEvPrivate::EvCheckBridgeGroupModes, HandleCheckBridgeGroupModes);
+        cFunc(TEvPrivate::EvProcessSyncers, HandleProcessSyncers);
         cFunc(TEvPrivate::EvRetrySyncers, HandleRetrySyncers);
+        cFunc(TEvPrivate::EvReconcileDataCenterStates, RetryDataCenterStates);
         hFunc(TEvBlobStorage::TEvControllerUpdateSyncerState, Handle);
+        hFunc(TEvBlobStorage::TEvBlockResult, Handle);
         hFunc(TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup, Handle);
         hFunc(TEvBlobStorage::TEvControllerDDiskInfoListTablets, Handle);
         hFunc(TEvBlobStorage::TEvControllerDDiskInfoGetTablet, Handle);
+        hFunc(TEvFeatureFlags::TEvChanged, Handle);
         default:
             if (!HandleDefaultEvents(ev, SelfId())) {
                 YDB_LOG_ERROR("StateWork unexpected event",
@@ -1162,9 +1298,6 @@ STFUNC(TBlobStorageController::StateWork) {
         break;
     }
 
-    // start any pending bridge syncers
-    ProcessSyncers();
-
     if (const TDuration time = TDuration::Seconds(timer.Passed()); time >= TDuration::MilliSeconds(100)) {
         YDB_LOG_ERROR("StateWork event processing took too much time",
             {"marker", "BSC00"},
@@ -1173,7 +1306,33 @@ STFUNC(TBlobStorageController::StateWork) {
     }
 }
 
+void TBlobStorageController::SubscribeToFeatureFlags() {
+    ReportPhantomsOnlyVDisksAsReady = AppData()->FeatureFlags.GetReportPhantomsOnlyVDisksAsReady();
+    Send(MakeFeatureFlagsServiceID(), NActors::NewEvent<TEvFeatureFlags::TEvSubscribe>("BS_CONTROLLER"));
+}
+
+void TBlobStorageController::Handle(TEvFeatureFlags::TEvChanged::TPtr /*ev*/) {
+    const bool value = AppData()->FeatureFlags.GetReportPhantomsOnlyVDisksAsReady();
+    if (std::exchange(ReportPhantomsOnlyVDisksAsReady, value) == value) {
+        return;
+    }
+    // status of these VSlots in system views depends on the flag
+    for (const auto& [vslotId, vslot] : VSlots) {
+        if (vslot->IsReplicatingWithPhantomsOnly()) {
+            SysViewChangedVSlots.insert(vslotId);
+        }
+    }
+    for (const auto& [vslotId, vslot] : StaticVSlots) {
+        if (vslot.IsReplicatingWithPhantomsOnly()) {
+            SysViewChangedVSlots.insert(vslotId);
+        }
+    }
+}
+
 void TBlobStorageController::PassAway() {
+    if (Loaded) {
+        Send(MakeFeatureFlagsServiceID(), NActors::NewEvent<TEvFeatureFlags::TEvUnsubscribe>());
+    }
     if (ResponsivenessPinger) {
         ResponsivenessPinger->Detach(TActivationContext::ActorContextFor(ResponsivenessActorID));
         ResponsivenessPinger = nullptr;
@@ -1207,7 +1366,7 @@ void TBlobStorageController::PassAway() {
 }
 
 TBlobStorageController::TBlobStorageController(const TActorId &tablet, TTabletStorageInfo *info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
         , ResponsivenessPinger(nullptr)
         , ScrubState(this)
@@ -1241,6 +1400,7 @@ ui32 TBlobStorageController::GetEventPriority(IEventHandle *ev) {
         case TEvBlobStorage::EvControllerScrubReportQuantumInProgress: return 2;
         case TEvBlobStorage::EvControllerUpdateNodeDrives:             return 2;
         case TEvBlobStorage::EvControllerShredRequest:                 return 2;
+        case NGroupSyncer::TEvGroupState::EvPropose:                   return 2;
 
         // hive-related commands
         case TEvBlobStorage::EvControllerSelectGroups:                 return 4;
@@ -1255,6 +1415,8 @@ ui32 TBlobStorageController::GetEventPriority(IEventHandle *ev) {
         case TEvBlobStorage::EvControllerUpdateGroupStat:              return 10;
         case TEvControllerCommitGroupLatencies::EventType:             return 10;
         case TEvBlobStorage::EvRequestControllerInfo:                  return 10;
+        case TEvBlobStorage::EvControllerSetBackupCredentials:
+        case TEvBlobStorage::EvControllerQueryBridgeStorage:           return 10;
         case TEvPrivate::EvUpdateSelfHealCounters:                     return 10;
 
         case TEvBlobStorage::EvControllerUpdateDiskStatus: {
@@ -1329,6 +1491,7 @@ ui32 TBlobStorageController::GetEventPriority(IEventHandle *ev) {
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kGetInterfaceVersion:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kMovePDisk:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kUpdateBridgeGroupInfo:
+                    case NKikimrBlobStorage::TConfigRequest::TCommand::kUpdateBlobDepotS3:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kReconfigureVirtualGroup:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kRecommissionGroups:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kDefineDDiskPool:
@@ -1338,10 +1501,10 @@ ui32 TBlobStorageController::GetEventPriority(IEventHandle *ev) {
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kPopulatePDisk:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kDeleteSpecificGroups:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kDefineDataCenterStates:
-                    case NKikimrBlobStorage::TConfigRequest::TCommand::kTestResetDataCenterStates:
-                    case NKikimrBlobStorage::TConfigRequest::TCommand::kDefineFailRealmStates:
+                    case NKikimrBlobStorage::TConfigRequest::TCommand::kDefineGroupState:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kUpdateStoragePoolSettings:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kChangeStoragePoolBridgeMode:
+                    case NKikimrBlobStorage::TConfigRequest::TCommand::kUpdateStoragePoolPDiskFilters:
                         return 2; // read-write commands go with higher priority as they are needed to keep cluster intact
 
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kReadHostConfig:
@@ -1391,37 +1554,58 @@ void TBlobStorageController::TStaticGroupInfo::UpdateStatus(TMonotonic mono, TBl
     }
 
     Status = {
-        .OperatingStatus = DeriveStatus(topology, failed),
-        .ExpectedStatus = DeriveStatus(topology, failed | failedByPDisk),
+        .OperatingStatus = DeriveStatus(failed),
+        .ExpectedStatus = DeriveStatus(failed | failedByPDisk),
     };
 }
 
-void TBlobStorageController::TStaticGroupInfo::UpdateLayoutCorrect(TBlobStorageController *controller) {
-    LayoutCorrect = true;
+TGroupGeometryInfo TBlobStorageController::GetStaticGroupGeometry(TBlobStorageGroupType type, TBridgePileId pileId) const {
+    auto selfManagementConfig = StorageConfig->GetSelfManagementConfig();
+    if (BridgeInfo) {
+        if (const TBridgeInfo::TPile* pile = BridgeInfo->FindPile(pileId)) {
+            if (const auto* rule = FindStoragePoolPileOverride(StorageConfig->GetBlobStorageConfig(),
+                    pile->Name, std::nullopt)) {
+                ApplyStoragePoolPileOverride(selfManagementConfig, *rule);
+            }
+        }
+    }
+    return TGroupGeometryInfo(type, selfManagementConfig.GetGeometry());
+}
+
+void TBlobStorageController::TStaticGroupInfo::UpdateLayoutCorrect(TBlobStorageController* controller) {
     if (!Info || (Info->IsBridged() && !Info->IsInlinePile()) || !controller->SelfManagementEnabled) {
+        LayoutCorrect = true;
         return;
     }
 
-    NLayoutChecker::TGroupLayout layout(Info->GetTopology());
     NLayoutChecker::TDomainMapper mapper;
-    TGroupGeometryInfo geom(Info->Type, controller->SelfManagementEnabled
-        ? controller->StorageConfig->GetSelfManagementConfig().GetGeometry()
-        : NKikimrBlobStorage::TGroupGeometry());
+    const TGroupGeometryInfo geom = controller->GetStaticGroupGeometry(Info->Type, Info->GetBridgePileId());
+    TGroupMapper::TGroupDefinition group;
+    geom.ResizeGroup(group);
+    std::unordered_map<TPDiskId, NLayoutChecker::TPDiskLayoutPosition> pdisks;
 
-    for (size_t i = 0; i < Info->GetTotalVDisksNum(); ++i) {
-        const auto& [nodeId, pdiskId, vdiskSlotId] = DecomposeVDiskServiceId(Info->GetDynamicInfo().ServiceIdForOrderNumber[i]);
-        TPDiskId fullPDiskId(nodeId, pdiskId);
+    for (ui32 orderNumber = 0; orderNumber < Info->GetTotalVDisksNum(); ++orderNumber) {
+        const auto [nodeId, pdiskId, vslotId] = DecomposeVDiskServiceId(
+            Info->GetDynamicInfo().ServiceIdForOrderNumber[orderNumber]);
+        const TPDiskId fullPDiskId(nodeId, pdiskId);
+        const TNodeLocation* location = controller->HostRecords->FindLocation(nodeId);
+        if (!location) {
+            controller->GroupLayoutsAwaitHostRecords = true;
+            return;
+        }
         std::optional<TString> diskScope;
         if (const TPDiskInfo* pdiskInfo = controller->FindPDisk(fullPDiskId)) {
             diskScope = pdiskInfo->DiskScope;
         } else if (const auto it = controller->StaticPDisks.find(fullPDiskId); it != controller->StaticPDisks.end()) {
             diskScope = it->second.DiskScope;
         }
-        layout.AddDisk({mapper, controller->HostRecords->GetLocation(nodeId), diskScope,
-            {nodeId, pdiskId}, geom}, i, false);
+        const TVDiskIdShort vdiskId = Info->GetTopology().GetVDiskId(orderNumber);
+        group[vdiskId.FailRealm][vdiskId.FailDomain][vdiskId.VDisk] = fullPDiskId;
+        pdisks.emplace(fullPDiskId, NLayoutChecker::TPDiskLayoutPosition(mapper, *location, diskScope, fullPDiskId, geom));
     }
 
-    LayoutCorrect = layout.IsCorrect();
+    TString error;
+    LayoutCorrect = CheckLayoutByGroupDefinition(group, pdisks, geom, controller->AllowMultipleRealmsOccupation, error);
 }
 
 namespace {

@@ -9,6 +9,7 @@ import "ydb/core/protos/blobstorage_pdisk_config.proto";
 import "ydb/core/protos/blob_depot_config.proto";
 import "ydb/library/actors/protos/interconnect.proto";
 import "google/protobuf/any.proto";
+import "ydb/public/api/protos/annotations/sensitive.proto";
 
 package NKikimrBlobStorage;
 
@@ -144,7 +145,23 @@ message TPDiskFilter {
             NActorsInterconnect.TNodeLocation Location = 5;
         }
     }
-    repeated TRequiredProperty Property = 1; // conjunction of required properties; the same properties must not repeat
+    // Conjunction of required properties; the same known properties must not repeat. Readers that do not understand
+    // a required property retain it, but must not match disks with that filter. Unknown top-level fields are metadata
+    // and may be ignored for matching; do not put new selection constraints outside Property.
+    repeated TRequiredProperty Property = 1;
+}
+
+// A disk must match at least one filter in this list. Each purpose has at most one list per pool.
+message TPDiskFilterList {
+    enum EPurpose {
+        TargetLocations = 0;
+    }
+    repeated TPDiskFilter Filters = 1;
+    EPurpose Purpose = 2;
+}
+
+message TPDiskFilterLists {
+    repeated TPDiskFilterList Lists = 1;
 }
 
 // Allocation overrides shared by BSC and distconf. Selectors are independent: an empty Kind list selects no
@@ -163,6 +180,13 @@ message TStoragePoolPileOverride {
     }
     // Replaces all filters, including with an empty list. Omission inherits the base filters.
     TPDiskFilters PDiskFilters = 7;
+}
+
+// Rules BSC follows for its groups. They are adopted from StorageConfig in a BSC transaction, which checks them against
+// the existing groups; rules that do not fit stay unadopted, and BSC keeps following the previous ones.
+message TStoragePoolPileOverrides {
+    repeated TStoragePoolPileOverride Rule = 1;
+    optional uint64 StorageConfigGeneration = 2; // StorageConfig the rules were adopted from; always set
 }
 
 message TDefineStoragePool {
@@ -188,6 +212,11 @@ message TDefineStoragePool {
     // Resolved at creation from this field or the cluster default; readback returns the stored mode.
     // Omitted updates preserve it, and changing it is not allowed.
     optional bool BridgeMode = 16;
+    // Dedicated ordinary pool for the BlobDepot tablets owned by this backup pile.
+    optional string BackupPileName = 17;
+    // A disk must match PDiskFilter and every additional list. An empty list matches no disks.
+    // DefineStoragePool may seed these at creation. Subsequent changes use UpdateStoragePoolPDiskFilters.
+    repeated TPDiskFilterList AdditionalPDiskFilters = 18;
 
     // item's generation to prevent concurrent modification
     uint64 ItemConfigGeneration = 100;
@@ -208,6 +237,13 @@ message TStoragePoolSettings {
     // blob_storage_config.vdisk_heap_allocator_num_leading_disks for this pool, including 0; absent inherits it.
     // Takes effect when a VDisk starts; running VDisks are not restarted.
     optional uint32 VDiskHeapAllocatorNumLeadingDisks = 1;
+    // Target for the ordinary mirror-3-dc groups in this pool. The default is NO_INVARIANT.
+    optional TGroupState.ETargetInvariant TargetInvariant = 2;
+    // Overrides the global Fresh LogoBlob B+ tree count at VDisk startup. Absent inherits, zero selects skiplist.
+    optional uint32 VDiskFreshLogoBlobBTreeNumLeadingDisks = 3;
+    // Huge-blob threshold for running VDisks, in bytes before PDisk alignment (1 .. 512 KiB).
+    // Zero or Reset restores the cluster setting for the VDisk's device type.
+    optional uint32 MinHugeBlobSizeInBytes = 4;
 }
 
 message TUpdateStoragePoolSettings {
@@ -217,6 +253,16 @@ message TUpdateStoragePoolSettings {
     TStoragePoolSettings Settings = 3;
     // names of TStoragePoolSettings fields to reset, so the pool inherits the global value again
     repeated string Reset = 4;
+}
+
+// Atomically replace or remove the lists for the specified purposes. Omitted purposes keep their lists.
+// Each purpose may appear only once across both fields.
+message TUpdateStoragePoolPDiskFilters {
+    uint64 BoxId = 1;
+    uint64 StoragePoolId = 2;
+    uint64 ItemConfigGeneration = 3;
+    repeated TPDiskFilterList.EPurpose ResetPurposes = 4;
+    repeated TPDiskFilterList AdditionalPDiskFilters = 5;
 }
 
 message TReadStoragePool {
@@ -617,6 +663,11 @@ message TUpdateSettings {
     // (GREEN means the same as DatabaseSpaceBlockColor)
     repeated NKikimrBlobStorage.TPDiskSpaceColor.E DatabaseSpaceBlockColor = 16;
     repeated NKikimrBlobStorage.TPDiskSpaceColor.E DatabaseSpaceUnblockColor = 17;
+    // limit of bridge syncer reads over the links between piles for the whole cluster, 0 means no limit
+    repeated uint64 BridgeSyncTotalRateBytesPerSecond = 18;
+    // limit of bridge syncers running at once for the whole cluster, 0 means no limit; syncers of static groups count, but
+    // don't wait for their turn
+    repeated uint32 BridgeSyncMaxSyncers = 19;
 }
 
 message TBscConfig {
@@ -640,6 +691,8 @@ message TBscConfig {
     optional uint64 BlobCheckerPeriodicitySeconds = 17;
     optional NKikimrBlobStorage.TPDiskSpaceColor.E DatabaseSpaceBlockColor = 18;
     optional NKikimrBlobStorage.TPDiskSpaceColor.E DatabaseSpaceUnblockColor = 19;
+    optional uint64 BridgeSyncTotalRateBytesPerSecond = 20; // see TUpdateSettings
+    optional uint32 BridgeSyncMaxSyncers = 21; // see TUpdateSettings
 }
 
 message TBoxStoragePoolId {
@@ -659,7 +712,8 @@ message TAllocateVirtualGroup {
     }
     repeated NKikimrBlobDepot.TChannelProfile ChannelProfiles = 5;
     uint64 BlobDepotId = 6; // when the tablet is already created; for testing purposes only
-    optional NKikimrBlobDepot.TS3BackendSettings S3BackendSettings = 8; // if S3 is used as a backend for this instance
+    // Each depot needs a dedicated <ObjectKeyPattern>/<Name> in the backing store.
+    optional NKikimrBlobDepot.TS3BackendSettings S3BackendSettings = 8;
 }
 
 message TDecommitGroups {
@@ -692,11 +746,38 @@ message TUpdateBridgeGroupInfo {
 
 message TReconfigureVirtualGroup {
     string Name = 1;
+    // The bucket and effective key prefix are fixed. To correct an unused destination, clear the backend
+    // with an empty message and wait for the tablet to verify there are no S3 references or pending cleanup.
     optional NKikimrBlobDepot.TS3BackendSettings S3BackendSettings = 2;
+    // Confirm the new route accesses the same S3 objects, including writes already in flight.
+    bool ConfirmS3RouteChange = 3;
+    reserved 4 to 6;
+}
+
+// Replaces only the supplied parts of an existing backend. An empty Route restores direct SDK routing.
+message TBlobDepotS3Update {
+    message TCredentials {
+        string AccessKey = 1 [(Ydb.sensitive) = true];
+        string SecretKey = 2 [(Ydb.sensitive) = true];
+    }
+
+    TCredentials Credentials = 1;
+    // Only endpoint, scheme, region, addressing, proxy and balancer route fields are accepted.
+    NKikimrBlobDepot.TS3BackendSettings Route = 2;
+}
+
+message TUpdateBlobDepotS3 {
+    oneof Target {
+        string VirtualGroupName = 1;
+        string BackupPileName = 2;
+    }
+    TBlobDepotS3Update Update = 3;
+    bool ConfirmS3RouteChange = 4;
 }
 
 message TRecommissionGroups {
     repeated uint32 GroupIds = 1;
+    optional bool Cancel = 2;
 }
 
 message TInferPDiskSlotCountForDriveTypeSettings {
@@ -728,39 +809,23 @@ message TDeleteSpecificGroups {
 // INTERFACE PART
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-// Persistent cluster-wide states of physical DataCenters for dynamic mirror-3-dc groups.
+// Desired physical DC states. In self-managed clusters distconf owns the snapshot.
 message TDefineDataCenterStates {
-    message TDataCenter {
-        enum EDataCenterState {
-            INCLUDED = 0;
-            EXCLUDED = 1;
-        }
-        optional string Name = 1;
-        optional EDataCenterState State = 2;
-    }
-    // Replaces the entire list. Unlisted DataCenters are INCLUDED.
-    repeated TDataCenter DataCenter = 1;
+    // Replaces the entire list. Unlisted datacenters are INCLUDED.
+    repeated TDataCenterStates.TDataCenter DataCenter = 1;
 }
 
 // Clear the states and publish a new generation of every dynamic mirror-3-dc group (test use only).
-message TTestResetDataCenterStates {}
-
-// Set persisted group realm states; IgnoreGroupFailModelChecks bypasses transition validation.
-message TDefineFailRealmStates {
+// Set the persisted group state and physical realm roles; IgnoreGroupFailModelChecks bypasses transition validation.
+message TDefineGroupState {
     message TGroupDefinition {
-        enum EFailRealmState {
-            INVARIANT0 = 0;
-            INVARIANT1 = 1;
-            INVARIANT2 = 2;
-            EXCLUDED = 3;
-            RECOVERING = 4;
-        }
-
         optional uint32 GroupId = 1;
-        // Exactly three states, indexed by physical fail realm.
-        repeated EFailRealmState FailRealmStates = 2;
+        // Specify exactly three physical realm roles when setting GroupState.
+        repeated TDataCenterState.EState FailRealmStates = 2;
         // If set, apply only to this group generation.
         optional uint32 ExpectedGroupGeneration = 3;
+        // Required by command validation.
+        optional TGroupState.EState GroupState = 4;
     }
 
     repeated TGroupDefinition Groups = 1;
@@ -768,6 +833,7 @@ message TDefineFailRealmStates {
 
 message TConfigRequest {
     message TCommand {
+        reserved 68;
         oneof Command {
             TDefineHostConfig DefineHostConfig = 1;
             TReadHostConfig ReadHostConfig = 2;
@@ -822,12 +888,13 @@ message TConfigRequest {
             TDeleteSpecificGroups DeleteSpecificGroups = 62;
             TUpdateStoragePoolSettings UpdateStoragePoolSettings = 63;
             TChangeStoragePoolBridgeMode ChangeStoragePoolBridgeMode = 64;
+            TUpdateBlobDepotS3 UpdateBlobDepotS3 = 69;
+            TUpdateStoragePoolPDiskFilters UpdateStoragePoolPDiskFilters = 70;
 
             // commands intended for internal use
             TReassignGroupDisk ReassignGroupDisk = 19;
             TDefineDataCenterStates DefineDataCenterStates = 65;
-            TTestResetDataCenterStates TestResetDataCenterStates = 66;
-            TDefineFailRealmStates DefineFailRealmStates = 67;
+            TDefineGroupState DefineGroupState = 67;
         }
     }
 
@@ -859,6 +926,10 @@ message TConfigRequest {
 
     // ignore disintegrated groups checking
     bool IgnoreDisintegratedGroupsChecks = 11;
+
+    // treat all REPLICATING VDisks with only phantom-like blobs remaining as working ones when calculating group
+    // failure model and DEGRADED state; it is up to the caller to ensure that these blobs are really phantoms
+    bool TreatPhantomsOnlyVDisksAsWorking = 16;
 
     // do not settle slots over non-operating PDisks
     bool SettleOnlyOnOperationalDisks = 9;
@@ -945,6 +1016,7 @@ message TBaseConfig {
         uint64 BlobDepotId = 3;
         string ErrorReason = 4;
         NKikimrBlobStorage.TGroupDecommitStatus.E DecommitStatus = 5;
+        optional string RecommissionPhase = 6;
     }
     message TGroup {
         uint32 GroupId = 1;
@@ -962,6 +1034,8 @@ message TBaseConfig {
         string StoragePoolName = 13;
         // Effective mirror-3-dc realms in physical order (0/1/2); empty for other erasure species.
         repeated TFailRealmInfo FailRealms = 14;
+        optional TGroupState.EState Mirror3dcState = 15;
+        optional bool DDisk = 16;
     }
     message TNode {
         uint32 NodeId = 1;
@@ -992,6 +1066,10 @@ message TBaseConfig {
     repeated TDevice Device = 5;
     TUpdateSettings Settings = 6;
     TInferPDiskSlotCountSettings InferPDiskSlotCountSettings = 7;
+    // Present when the controller supplies typed DDisk pool groups.
+    optional bool HasDDiskPools = 8;
+    // The controller reports donors of static group VDisks in TVSlot.Donors.
+    optional bool SupportsStaticGroupDonorReporting = 9;
 }
 
 message TMoveCommand {
@@ -1113,4 +1191,5 @@ message TConfigResponse {
     repeated uint32 GroupsGetDisintegrated = 6;
     repeated uint32 GroupsGetDisintegratedByExpectedStatus = 7;
     bool RollbackSuccess = 8;
+    TDataCenterStates AppliedDataCenterStates = 9;
 }

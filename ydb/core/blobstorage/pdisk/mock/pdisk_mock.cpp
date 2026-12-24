@@ -1,11 +1,12 @@
 #include "pdisk_mock.h"
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
-#include <ydb/core/util/stlog.h>
 #include <ydb/core/util/interval_set.h>
 
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_compaction_arbiter.h>
+#include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_chunk_nonces.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_data.h>
+#include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_format_context.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_quota_record.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_util_space_color.h>
 
@@ -20,6 +21,29 @@ namespace NKikimr {
 struct TPDiskMockState::TImpl {
     struct TChunkData {
         std::unordered_map<ui32, const TString*> Blocks;
+        // The blob id a block's sector hash was salted with, as PDisk does for a write that carries one. Such a
+        // sector checks out only when read with the same blob id; an unsalted one checks out with any.
+        std::unordered_map<ui32, TLogoBlobID> Salts;
+
+        bool SaltMatches(ui32 blockIdx, const TLogoBlobID& readBlobId) const {
+            const auto it = Salts.find(blockIdx);
+            return it == Salts.end() || it->second == readBlobId;
+        }
+
+        TLogoBlobID GetSalt(ui32 blockIdx) const {
+            const auto it = Salts.find(blockIdx);
+            return it == Salts.end() ? TLogoBlobID() : it->second;
+        }
+
+        void SetSalt(ui32 firstBlockIdx, ui32 count, const TLogoBlobID& blobId) {
+            for (ui32 blockIdx = firstBlockIdx; blockIdx < firstBlockIdx + count; ++blockIdx) {
+                if (blobId) {
+                    Salts[blockIdx] = blobId;
+                } else {
+                    Salts.erase(blockIdx);
+                }
+            }
+        }
     };
     struct TOwner {
         TVDiskID VDiskId;
@@ -42,8 +66,11 @@ struct TPDiskMockState::TImpl {
     ui64 PDiskGuid;
     const ui64 Size;
     const ui32 SectorSize;
+    // With sectorFormat: data chunks are encrypted sectors, as on a real PDisk. Null for plain data chunks.
+    const NPDisk::TFormatContextPtr FormatContext;
     const ui32 AppendBlockSize;
-    const ui32 ChunkSize;
+    const ui32 ChunkSize; // payload bytes
+    const ui32 RawChunkSize; // bytes on the disk
     const ui32 TotalChunks;
     ui64 SystemReserveChunks = 0;
     ui64 MaintenanceReserveChunks = 0;
@@ -58,6 +85,16 @@ struct TPDiskMockState::TImpl {
     TString StateErrorReason;
     NPDisk::EDeviceType DeviceType;
     std::shared_ptr<TMetadata> Metadata = std::make_shared<TMetadata>();
+    // With FormatContext: the nonce of each chunk, set when it is allocated, as TPDisk::AllocateChunkForOwner does.
+    std::shared_ptr<NPDisk::TChunkNonces> ChunkNonces;
+    ui64 NextChunkNonce = 1;
+    // TEvChangeExpectedSlotCount
+    ui32 ExpectedSlotCount = 0;
+    ui32 SlotSizeInUnits = 0;
+    // TEvChunkLock: free chunks taken out of use, by owner; 0 stands for the log, as OwnerSystem does in PDisk.
+    std::map<ui8, std::set<ui32>> LockedChunks;
+    ui64 PreformattedSectorWrites = 0;
+    ui64 RawSectorReads = 0;
 
     ESpaceColorPolicy SpaceColorPolicy;
     std::shared_ptr<NPDisk::TQuotaRecord> ChunkSharedQuota;
@@ -79,20 +116,36 @@ struct TPDiskMockState::TImpl {
     };
     TShredState Shred;
 
+    // The disk format handed to owners; Clear() leaves fixed keys, which is all a mock needs.
+    static NPDisk::TDiskFormat MakeDiskFormat(bool sectorFormat, ui32 rawChunkSize) {
+        NPDisk::TDiskFormat format = {};
+        format.Clear(false);
+        if (sectorFormat) {
+            format.SectorSize = 4096;
+            format.ChunkSize = rawChunkSize;
+        }
+        return format;
+    }
+
     TImpl(ui32 nodeId, ui32 pdiskId, ui64 pdiskGuid, ui64 size, ui32 chunkSize, bool isDiskReadOnly, NPDisk::EDeviceType deviceType,
-            ESpaceColorPolicy spaceColorPolicy)
+            ESpaceColorPolicy spaceColorPolicy, bool sectorFormat)
         : NodeId(nodeId)
         , PDiskId(pdiskId)
         , PDiskGuid(pdiskGuid)
         , Size(size)
         , SectorSize(4096)
-        , AppendBlockSize(SectorSize)
+        , FormatContext(sectorFormat
+            ? std::make_shared<const NPDisk::TFormatContext>(MakeDiskFormat(true, chunkSize / SectorSize * SectorSize), true)
+            : nullptr)
+        , AppendBlockSize(FormatContext ? FormatContext->GetSectorPayloadSize() : SectorSize)
         , ChunkSize(chunkSize / SectorSize * AppendBlockSize)
-        , TotalChunks(Size / ChunkSize)
+        , RawChunkSize(chunkSize / SectorSize * SectorSize)
+        , TotalChunks(Size / RawChunkSize)
         , IsDiskReadOnly(isDiskReadOnly)
         , NextFreeChunk(1)
         , StatusFlags(NPDisk::TStatusFlags{})
         , DeviceType(deviceType)
+        , ChunkNonces(sectorFormat ? std::make_shared<NPDisk::TChunkNonces>(TotalChunks) : nullptr)
         , SpaceColorPolicy(spaceColorPolicy)
     {
         switch (SpaceColorPolicy) {
@@ -156,7 +209,48 @@ struct TPDiskMockState::TImpl {
 
         Y_ABORT_UNLESS(chunkIdx != TotalChunks);
 
+        if (FormatContext) { // a nonce for every sector of the chunk
+            ChunkNonces->Set(chunkIdx, NextChunkNonce);
+            NextChunkNonce += RawChunkSize / SectorSize;
+        }
+
         return chunkIdx;
+    }
+
+    ui32 LockFreeChunk(ui8 lockOwner) {
+        ui32 chunkIdx;
+        if (FreeChunks.empty()) {
+            chunkIdx = NextFreeChunk++;
+        } else {
+            chunkIdx = FreeChunks.extract(FreeChunks.begin()).value();
+        }
+        LockedChunks[lockOwner].insert(chunkIdx);
+        return chunkIdx;
+    }
+
+    ui32 UnlockChunks(ui8 lockOwner) {
+        std::map<ui8, std::set<ui32>>::node_type node = LockedChunks.extract(lockOwner);
+        if (!node) {
+            return 0;
+        }
+        const ui32 num = node.mapped().size();
+        FreeChunks.merge(node.mapped());
+        AdjustFreeChunks();
+        return num;
+    }
+
+    ui32 GetNumLockedChunks() const {
+        ui32 num = 0;
+        for (const auto& [lockOwner, chunks] : LockedChunks) {
+            num += chunks.size();
+        }
+        return num;
+    }
+
+    ui64 GetChunkNonce(TChunkIdx chunkIdx) const {
+        const std::optional<ui64> nonce = ChunkNonces->Get(chunkIdx);
+        Y_VERIFY_S(nonce, "ChunkIdx# " << chunkIdx);
+        return *nonce;
     }
 
     void AdjustRefs() {
@@ -242,12 +336,29 @@ struct TPDiskMockState::TImpl {
         return std::make_tuple(ownerId, &it->second);
     }
 
+    void CopyChunkNoncesFrom(const TImpl& source) {
+        if (ChunkNonces) {
+            for (ui32 idx = 0; idx < TotalChunks; ++idx) {
+                ChunkNonces->Set(idx, source.ChunkNonces->Get(idx).value_or(0));
+            }
+        }
+    }
+
+    void ReleaseChunks(std::set<ui32>& chunks) {
+        if (ChunkNonces) {
+            for (TChunkIdx idx : chunks) {
+                ChunkNonces->Set(idx, 0);
+            }
+        }
+        FreeChunks.merge(chunks);
+    }
+
     void ResetOwnerReservedChunks(TOwner& owner) {
         for (const TChunkIdx chunkIdx : owner.ReservedChunks) {
             owner.ChunkData.erase(chunkIdx);
         }
 
-        FreeChunks.merge(owner.ReservedChunks);
+        ReleaseChunks(owner.ReservedChunks);
         AdjustFreeChunks();
     }
 
@@ -262,6 +373,9 @@ struct TPDiskMockState::TImpl {
         const ui32 num = owner.ReservedChunks.erase(chunkIdx) + owner.CommittedChunks.erase(chunkIdx);
         Y_VERIFY(num);
         owner.ChunkData.erase(chunkIdx);
+        if (ChunkNonces) {
+            ChunkNonces->Set(chunkIdx, 0);
+        }
         const bool inserted = FreeChunks.insert(chunkIdx).second;
         Y_ABORT_UNLESS(inserted);
 
@@ -334,7 +448,7 @@ struct TPDiskMockState::TImpl {
     void TrimQuery() {
         for (auto& [ownerId, owner] : Owners) {
             if (!owner.Log.empty()) {
-                TActivationContext::Send(new IEventHandle(owner.CutLogId, {}, new NPDisk::TEvCutLog(ownerId,
+                TActivationContext::Send(IEventHandle::Create(owner.CutLogId, {}, NActors::NewEvent<NPDisk::TEvCutLog>(ownerId,
                     owner.OwnerRound, owner.Log.back().Lsn + 1, 0, 0, 0, 0)));
             }
         }
@@ -366,9 +480,10 @@ struct TPDiskMockState::TImpl {
 };
 
 TPDiskMockState::TPDiskMockState(ui32 nodeId, ui32 pdiskId, ui64 pdiskGuid, ui64 size, ui32 chunkSize, bool isDiskReadOnly,
-        NPDisk::EDeviceType deviceType, ESpaceColorPolicy spaceColorPolicy, std::shared_ptr<TMetadata> metadata)
+        NPDisk::EDeviceType deviceType, ESpaceColorPolicy spaceColorPolicy, std::shared_ptr<TMetadata> metadata,
+        bool sectorFormat)
     : TPDiskMockState(std::make_unique<TImpl>(nodeId, pdiskId, pdiskGuid, size, chunkSize, isDiskReadOnly, deviceType,
-            spaceColorPolicy))
+            spaceColorPolicy, sectorFormat))
 {
     if (metadata) {
         Impl->Metadata = std::move(metadata);
@@ -431,6 +546,14 @@ bool TPDiskMockState::IsDiskReadOnly() const {
     return Impl->IsDiskReadOnly;
 }
 
+ui64 TPDiskMockState::GetPreformattedSectorWrites() const {
+    return Impl->PreformattedSectorWrites;
+}
+
+ui64 TPDiskMockState::GetRawSectorReads() const {
+    return Impl->RawSectorReads;
+}
+
 TString& TPDiskMockState::GetStateErrorReason() {
     return Impl->StateErrorReason;
 }
@@ -446,6 +569,10 @@ ui32 TPDiskMockState::GetNumActiveSlots() const {
 TPDiskMockState::TPtr TPDiskMockState::Snapshot() {
     auto res = MakeIntrusive<TPDiskMockState>(std::make_unique<TImpl>(*Impl));
     res->Impl->Metadata = std::make_shared<TMetadata>(*Impl->Metadata);
+    if (Impl->ChunkNonces) {
+        res->Impl->ChunkNonces = std::make_shared<NPDisk::TChunkNonces>(Impl->TotalChunks);
+        res->Impl->CopyChunkNoncesFrom(*Impl);
+    }
     res->Impl->AdjustRefs();
     return res;
 }
@@ -502,6 +629,9 @@ public:
             owner.OwnerRound = 0;
             owner.CutLogId = TActorId();
             Impl.ResetOwnerReservedChunks(owner); // return reserved, but not committed chunks to free pool
+        }
+        while (!Impl.LockedChunks.empty()) { // locks live in memory only, as in PDisk
+            Impl.UnlockChunks(Impl.LockedChunks.begin()->first);
         }
     }
 
@@ -568,6 +698,7 @@ public:
         for (const auto& [ownerId, owner] : Impl.Owners) {
             usedChunks += owner.CommittedChunks.size() + owner.ReservedChunks.size();
         }
+        usedChunks += Impl.GetNumLockedChunks();
         Y_VERIFY(usedChunks <= Impl.TotalChunks);
 
         auto ev = std::make_unique<TEvBlobStorage::TEvControllerUpdateDiskStatus>();
@@ -598,7 +729,7 @@ public:
         }
         Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), ev.release());
 
-        Schedule(TDuration::Seconds(5), new TEvents::TEvWakeup);
+        Schedule(TDuration::Seconds(5), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Handle(NPDisk::TEvYardInit::TPtr ev) {
@@ -621,7 +752,7 @@ public:
             owner->CutLogId = ev->Get()->CutLogID;
             owner->Slain = false;
             owner->GroupSizeInUnits = ev->Get()->GroupSizeInUnits;
-            owner->Weight = TPDiskConfig::GetOwnerWeight(owner->GroupSizeInUnits, 0u);
+            owner->Weight = TPDiskConfig::GetOwnerWeight(owner->GroupSizeInUnits, Impl.SlotSizeInUnits);
 
             // drop data from any reserved chunks and return them to free pool
             Impl.ResetOwnerReservedChunks(*owner);
@@ -636,19 +767,20 @@ public:
             const ui64 readBlockSize = 65536;
             const ui64 writeBlockSize = 65536;
             const ui64 bulkWriteBlockSize = 65536;
-            res = std::make_unique<NPDisk::TEvYardInitResult>(NKikimrProto::OK, seekTimeUs, readSpeedBps, writeSpeedBps,
+            res = NActors::MakeEventUnique<NPDisk::TEvYardInitResult>(NKikimrProto::OK, seekTimeUs, readSpeedBps, writeSpeedBps,
                 readBlockSize, writeBlockSize, bulkWriteBlockSize, Impl.ChunkSize, Impl.AppendBlockSize, ownerId,
                 owner->OwnerRound, 0u, GetStatusFlags(), std::move(ownedChunks), NPDisk::DEVICE_TYPE_NVME, false,
                 Impl.AppendBlockSize, TString());
             res->StartingPoints = owner->StartingPoints;
-            NPDisk::TDiskFormat format = {};
-            format.Clear(false);
-            res->DiskFormat = NPDisk::TDiskFormatPtr(new NPDisk::TDiskFormat(format), +[](NPDisk::TDiskFormat* ptr) {
-                delete ptr;
-            });
+            const NPDisk::TDiskFormat format = TImpl::MakeDiskFormat(bool(Impl.FormatContext), Impl.RawChunkSize);
+            res->DiskFormat = NPDisk::MakeDiskFormatCopy(format);
+            if (Impl.FormatContext) {
+                res->FormatContext = Impl.FormatContext;
+                res->ChunkNonces = Impl.ChunkNonces;
+            }
 
         } else {
-            res = std::make_unique<NPDisk::TEvYardInitResult>(NKikimrProto::INVALID_ROUND, "invalid owner round");
+            res = NActors::MakeEventUnique<NPDisk::TEvYardInitResult>(NKikimrProto::INVALID_ROUND, "invalid owner round");
         }
 
         YDB_LOG_PDISK_MOCK(PRI_INFO, "Sending TEvYardInitResult",
@@ -664,10 +796,10 @@ public:
             {"marker", "PDM03"},
             {"msg", msg->ToString()});
 
-        auto res = std::make_unique<NPDisk::TEvYardResizeResult>(NKikimrProto::OK, GetStatusFlags(), TString());
+        auto res = NActors::MakeEventUnique<NPDisk::TEvYardResizeResult>(NKikimrProto::OK, GetStatusFlags(), TString());
         if (TImpl::TOwner *owner = Impl.FindOwner(msg, res)) {
             owner->GroupSizeInUnits = msg->GroupSizeInUnits;
-            owner->Weight = TPDiskConfig::GetOwnerWeight(owner->GroupSizeInUnits, 0u);
+            owner->Weight = TPDiskConfig::GetOwnerWeight(owner->GroupSizeInUnits, Impl.SlotSizeInUnits);
         }
         Send(ev->Sender, res.release());
     }
@@ -678,7 +810,7 @@ public:
             {"marker", "PDM17"},
             {"msg", msg->ToString()});
 
-        auto res = std::make_unique<NPDisk::TEvSlayResult>(NKikimrProto::OK, GetStatusFlags(), msg->VDiskId,
+        auto res = NActors::MakeEventUnique<NPDisk::TEvSlayResult>(NKikimrProto::OK, GetStatusFlags(), msg->VDiskId,
                 msg->SlayOwnerRound, msg->PDiskId, msg->VSlotId, TString());
 
         if (Impl.IsDiskReadOnly) {
@@ -705,8 +837,8 @@ public:
                 break;
             } else {
                 owner.Slain = true;
-                Impl.FreeChunks.merge(owner.ReservedChunks);
-                Impl.FreeChunks.merge(owner.CommittedChunks);
+                Impl.ReleaseChunks(owner.ReservedChunks);
+                Impl.ReleaseChunks(owner.CommittedChunks);
                 Impl.AdjustFreeChunks();
                 owner.ChunkData.clear();
                 owner.Log.clear();
@@ -728,37 +860,49 @@ public:
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-    std::deque<std::tuple<TActorId, THolder<NPDisk::TEvLog>>> LogQ;
+    std::deque<std::tuple<TActorId, std::unique_ptr<NPDisk::TEvLog>>> LogQ;
 
     void Handle(NPDisk::TEvLog::TPtr ev) {
-        Y_VERIFY(!Impl.CheckIsReadOnlyOwner(ev->Get()));
+        Y_VERIFY(Impl.IsDiskReadOnly || !Impl.CheckIsReadOnlyOwner(ev->Get()));
         if (LogQ.empty()) {
-            TActivationContext::Send(new IEventHandle(EvResume, 0, SelfId(), TActorId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(EvResume, 0, SelfId(), TActorId(), nullptr, 0));
         }
-        LogQ.emplace_back(ev->Sender, ev->Release());
+        std::unique_ptr<NPDisk::TEvLog> log(ev->Release().Release());
+        LogQ.emplace_back(ev->Sender, std::move(log));
     }
 
     void Handle(NPDisk::TEvMultiLog::TPtr ev) {
         if (LogQ.empty()) {
-            TActivationContext::Send(new IEventHandle(EvResume, 0, SelfId(), TActorId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(EvResume, 0, SelfId(), TActorId(), nullptr, 0));
         }
         for (auto& [msg, _] : ev->Get()->Logs) {
-            Y_VERIFY(!Impl.CheckIsReadOnlyOwner(msg.Get()));
+            Y_VERIFY(Impl.IsDiskReadOnly || !Impl.CheckIsReadOnlyOwner(msg.get()));
             LogQ.emplace_back(ev->Sender, std::move(msg));
         }
     }
 
     void HandleLogQ() {
+        auto logs = std::exchange(LogQ, {});
+        if (Impl.IsDiskReadOnly) {
+            for (const auto& [recipient, log] : logs) {
+                auto result = NActors::MakeEventUnique<NPDisk::TEvLogResult>(NKikimrProto::CORRUPTED, 0,
+                    "PDisk is in read-only mode", 0);
+                result->Results.emplace_back(log->Lsn, log->Cookie);
+                Send(recipient, result.release());
+            }
+            return;
+        }
+
         std::deque<std::unique_ptr<IEventHandle>> results; // per sender actor
         std::deque<std::tuple<NPDisk::TEvLog::TCallback, NPDisk::TEvLogResult*>> callbacks; // just queue
-        for (auto& item : std::exchange(LogQ, {})) {
+        for (auto& item : logs) {
             auto& recipient = std::get<0>(item);
             auto& msg = std::get<1>(item);
             NPDisk::TEvLogResult *res = nullptr;
             auto addRes = [&](NKikimrProto::EReplyStatus status, const TString& errorReason = TString()) {
-                auto p = std::make_unique<NPDisk::TEvLogResult>(status, GetStatusFlags(), errorReason, 0);
+                auto p = NActors::MakeEventUnique<NPDisk::TEvLogResult>(status, GetStatusFlags(), errorReason, 0);
                 res = p.get();
-                results.emplace_back(new IEventHandle(recipient, SelfId(), p.release()));
+                results.emplace_back(IEventHandle::Create(recipient, SelfId(), p.release()));
             };
             if (const auto it = Impl.Owners.find(msg->Owner); it == Impl.Owners.end()) {
                 Y_ABORT("invalid Owner");
@@ -853,7 +997,7 @@ public:
                     temp -= it->Data.size();
                     lsn = it->Lsn;
                 }
-                Send(owner.CutLogId, new NPDisk::TEvCutLog(ownerId, owner.OwnerRound, lsn, 0, 0, 0, 0));
+                Send(owner.CutLogId, NActors::NewEvent<NPDisk::TEvCutLog>(ownerId, owner.OwnerRound, lsn, 0, 0, 0, 0));
             }
         }
     }
@@ -890,12 +1034,12 @@ public:
                 }
             }
         }
-        Send(ev->Sender, new NPDisk::TEvChunkForgetResult(status, {}, errorReason), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvChunkForgetResult>(status, NPDisk::TStatusFlags{}, errorReason), 0, ev->Cookie);
     }
 
     void Handle(NPDisk::TEvReadLog::TPtr ev) {
         auto *msg = ev->Get();
-        auto res = std::make_unique<NPDisk::TEvReadLogResult>(NKikimrProto::OK, msg->Position, msg->Position,
+        auto res = NActors::MakeEventUnique<NPDisk::TEvReadLogResult>(NKikimrProto::OK, msg->Position, msg->Position,
             true, GetStatusFlags(), TString(), msg->Owner);
         if (TImpl::TOwner *owner = Impl.FindOwner(msg, res)) {
             YDB_LOG_PDISK_MOCK(PRI_INFO, "Received TEvReadLog",
@@ -924,7 +1068,7 @@ public:
     void Handle(NPDisk::TEvChunkReserve::TPtr ev) {
         auto *msg = ev->Get();
         Y_VERIFY(!Impl.CheckIsReadOnlyOwner(msg));
-        auto res = std::make_unique<NPDisk::TEvChunkReserveResult>(NKikimrProto::OK, GetStatusFlags());
+        auto res = NActors::MakeEventUnique<NPDisk::TEvChunkReserveResult>(NKikimrProto::OK, GetStatusFlags());
         if (TImpl::TOwner *owner = Impl.FindOwner(msg, res)) {
             const auto estimatedColor = EstimateAllocationColor(msg->SizeChunks);
             res->EstimatedColor = estimatedColor;
@@ -948,6 +1092,9 @@ public:
                     {"VDiskId", owner->VDiskId});
                 for (ui32 i = 0; i < msg->SizeChunks; ++i) {
                     res->ChunkIds.push_back(Impl.AllocateChunk(*owner));
+                    if (Impl.FormatContext) {
+                        res->ChunkNonces.push_back(Impl.GetChunkNonce(res->ChunkIds.back()));
+                    }
                 }
                 res->StatusFlags = GetStatusFlags();
                 YDB_LOG_PDISK_MOCK(PRI_DEBUG, "Sending TEvChunkReserveResult",
@@ -961,7 +1108,7 @@ public:
 
     void Handle(NPDisk::TEvChunkRead::TPtr ev) {
         auto *msg = ev->Get();
-        auto res = std::make_unique<NPDisk::TEvChunkReadResult>(NKikimrProto::OK, msg->ChunkIdx, msg->Offset,
+        auto res = NActors::MakeEventUnique<NPDisk::TEvChunkReadResult>(NKikimrProto::OK, msg->ChunkIdx, msg->Offset,
             msg->Cookie, GetStatusFlags(), TString());
         if (TImpl::TOwner *owner = Impl.FindOwner(msg, res)) {
             YDB_LOG_PDISK_MOCK(PRI_DEBUG, "Received TEvChunkRead",
@@ -973,6 +1120,11 @@ public:
             ui32 offset = msg->Offset;
             ui32 size = msg->Size;
             Y_VERIFY(offset < Impl.ChunkSize && offset + size <= Impl.ChunkSize && size);
+            if (msg->RawSectors && Impl.FormatContext) { // ignored for plain data chunks, as by PDisk
+                ReadRawSectors(*msg, *owner, *res);
+                Send(ev->Sender, res.release());
+                return;
+            }
             auto data = TRcBuf::Uninitialized(size);
 
             const auto chunkIt = owner->ChunkData.find(msg->ChunkIdx);
@@ -999,11 +1151,18 @@ public:
                             chunkOffset + blockIdx * Impl.AppendBlockSize,
                             chunkOffset + (blockIdx + 1) * Impl.AppendBlockSize));
 
-                        if (it == chunk.Blocks.end() || corrupted) {
+                        // with sectors, a salted one does not check out under another blob id, as in PDisk
+                        bool ok = it != chunk.Blocks.end() && !corrupted
+                            && (!Impl.FormatContext || chunk.SaltMatches(blockIdx, msg->BlobId));
+                        if (ok && it->second->size() == Impl.AppendBlockSize) {
+                            memcpy(data.GetDataMut() + offsetInBuffer, it->second->data() + offsetInBlock, num);
+                        } else if (ok) { // a whole sector written by TEvChunkWriteRaw, read as PDisk would read it
+                            ok = OpenRawSector(msg->ChunkIdx, blockIdx, *it->second, data.GetDataMut() + offsetInBuffer,
+                                offsetInBlock, num, msg->BlobId);
+                        }
+                        if (!ok) {
                             res->Data.AddGap(offset, offset + num);
                             memset(data.GetDataMut() + offsetInBuffer, '~', num);
-                        } else {
-                            memcpy(data.GetDataMut() + offsetInBuffer, it->second->data() + offsetInBlock, num);
                         }
 
                         offset += num;
@@ -1027,17 +1186,135 @@ public:
         Send(ev->Sender, res.release());
     }
 
+    bool OpenRawSector(TChunkIdx chunkIdx, ui32 sectorIdx, const TString& raw, char *dst, ui32 from, ui32 size,
+            TLogoBlobID blobId) {
+        Y_ABORT_UNLESS(Impl.FormatContext && raw.size() == Impl.SectorSize);
+        TString sector = TString::Uninitialized(raw.size()); // opening decrypts in place
+        memcpy(sector.Detach(), raw.data(), raw.size());
+        return NPDisk::TFormatContext::TOpener(Impl.FormatContext, chunkIdx, Impl.GetChunkNonce(chunkIdx), blobId)
+            .Open(reinterpret_cast<ui8*>(dst), reinterpret_cast<ui8*>(sector.Detach()), sectorIdx, from, size);
+    }
+
+    // TEvChunkRead::RawSectors: the whole sectors that hold the payload, sealed from the stored payload as PDisk
+    // would have written them, salted as they were written (not as they are read). A sector never written or
+    // corrupted comes back as zeroes, which do not open.
+    void ReadRawSectors(const NPDisk::TEvChunkRead& msg, TImpl::TOwner& owner, NPDisk::TEvChunkReadResult& res) {
+        const ui32 sectorSize = Impl.FormatContext->GetSectorSize();
+        const ui32 firstSector = msg.Offset / Impl.AppendBlockSize;
+        const ui32 lastSector = (msg.Offset + msg.Size - 1) / Impl.AppendBlockSize;
+        const ui32 rawOffset = firstSector * sectorSize;
+        const ui64 chunkNonce = Impl.GetChunkNonce(msg.ChunkIdx);
+        res.Offset = rawOffset;
+        res.RawSectors = true;
+        res.ChunkNonce = chunkNonce;
+        ++Impl.RawSectorReads;
+
+        const auto chunkIt = owner.ChunkData.find(msg.ChunkIdx);
+        const ui64 chunkOffset = (ui64)msg.ChunkIdx * Impl.ChunkSize;
+        const bool hasCorruptedParts = static_cast<bool>(Impl.Corrupted & TIntervalSet<ui64>(chunkOffset + msg.Offset,
+            chunkOffset + msg.Offset + msg.Size));
+        if (chunkIt != owner.ChunkData.end() && hasCorruptedParts && RandomNumber(2u)) {
+            res.Status = NKikimrProto::CORRUPTED;
+            return;
+        }
+
+        TRcBuf data = TRcBuf::UninitializedPageAligned((ui64)(lastSector - firstSector + 1) * sectorSize);
+        for (ui32 sectorIdx = firstSector; sectorIdx <= lastSector; ++sectorIdx) {
+            ui8 *sector = reinterpret_cast<ui8*>(data.GetDataMut()) + (ui64)(sectorIdx - firstSector) * sectorSize;
+            const TString *block = nullptr;
+            if (chunkIt != owner.ChunkData.end()) {
+                if (const auto it = chunkIt->second.Blocks.find(sectorIdx); it != chunkIt->second.Blocks.end()) {
+                    block = it->second;
+                }
+            }
+            const bool corrupted = hasCorruptedParts && (Impl.Corrupted & TIntervalSet<ui64>(
+                chunkOffset + (ui64)sectorIdx * Impl.AppendBlockSize,
+                chunkOffset + (ui64)(sectorIdx + 1) * Impl.AppendBlockSize));
+            if (block && !corrupted && block->size() == sectorSize) { // written by TEvChunkWriteRaw
+                memcpy(sector, block->data(), sectorSize);
+            } else if (block && !corrupted) {
+                NPDisk::TFormatContext::TSealer(Impl.FormatContext, msg.ChunkIdx, chunkNonce,
+                    chunkIt->second.GetSalt(sectorIdx)).Seal(sector, block->data(), Impl.AppendBlockSize, sectorIdx);
+            } else {
+                memset(sector, 0, sectorSize);
+            }
+        }
+        res.Data = TBufferWithGaps(rawOffset, std::move(data));
+        res.Data.Commit();
+    }
+
+    // TEvChunkWrite::PreformattedSectors: checks the request as PDisk does, then opens the sectors and replaces
+    // the parts with their payload, to be stored as any other write. Returns an error for a request PDisk refuses.
+    TString OpenPreformattedSectors(NPDisk::TEvChunkWrite& msg) {
+        if (!Impl.FormatContext) {
+            return "plain data chunks have no sector footers";
+        }
+        const ui32 sectorSize = Impl.FormatContext->GetSectorSize();
+        const NPDisk::TEvChunkWrite::IParts::TDataRef part = msg.PartsPtr && msg.PartsPtr->Size() == 1
+            ? (*msg.PartsPtr)[0] : NPDisk::TEvChunkWrite::IParts::TDataRef(nullptr, 0);
+        const ui32 firstSectorIdx = msg.Offset / Impl.AppendBlockSize;
+        if (msg.Offset % Impl.AppendBlockSize) {
+            return "offset does not start a sector";
+        } else if (!part.first || !part.second) {
+            return "expected exactly one non-empty data part";
+        } else if (part.second % sectorSize) {
+            return "size is not a whole number of sectors";
+        } else if (reinterpret_cast<uintptr_t>(part.first) % 4096) {
+            return "buffer is not page-aligned";
+        } else if (firstSectorIdx + part.second / sectorSize > Impl.RawChunkSize / sectorSize) {
+            return "write goes past the end of the chunk";
+        } else if (msg.FirstSectorNonce != Impl.GetChunkNonce(msg.ChunkIdx) + firstSectorIdx) {
+            return "first sector nonce does not match the chunk";
+        }
+
+        const ui32 sectors = part.second / sectorSize;
+        TString payload = TString::Uninitialized((ui64)sectors * Impl.AppendBlockSize);
+        TString sector = TString::Uninitialized(sectorSize); // opening decrypts in place; the sender's buffer stays
+        // Whether the owner salted the hashes with the write's blob id is learned from the sectors themselves: an
+        // unsalted one opens without a blob id. The write then stores the salt it really has, for reads to check.
+        const ui64 chunkNonce = Impl.GetChunkNonce(msg.ChunkIdx);
+        NPDisk::TFormatContext::TOpener unsalted(Impl.FormatContext, msg.ChunkIdx, chunkNonce, TLogoBlobID());
+        NPDisk::TFormatContext::TOpener salted(Impl.FormatContext, msg.ChunkIdx, chunkNonce, msg.BlobId);
+        std::optional<bool> isSalted;
+        for (ui32 i = 0; i < sectors; ++i) {
+            auto open = [&](NPDisk::TFormatContext::TOpener& opener) {
+                memcpy(sector.Detach(), static_cast<const char*>(part.first) + (ui64)i * sectorSize, sectorSize);
+                return opener.Open(reinterpret_cast<ui8*>(payload.Detach()) + (ui64)i * Impl.AppendBlockSize,
+                    reinterpret_cast<ui8*>(sector.Detach()), firstSectorIdx + i, 0, Impl.AppendBlockSize);
+            };
+            bool opened = open(unsalted);
+            const bool sectorSalted = !opened && msg.BlobId && (opened = open(salted));
+            // PDisk would write such a sector and fail to read it back; here the owner's bug is caught at once.
+            Y_VERIFY_S(opened, "preformatted sector does not open ChunkIdx# " << msg.ChunkIdx
+                << " SectorIdx# " << firstSectorIdx + i);
+            Y_VERIFY_S(!isSalted || *isSalted == sectorSalted, "preformatted sectors of one write salted differently"
+                << " ChunkIdx# " << msg.ChunkIdx << " SectorIdx# " << firstSectorIdx + i);
+            isSalted = sectorSalted;
+        }
+        if (!*isSalted) {
+            msg.BlobId = TLogoBlobID();
+        }
+        msg.PartsPtr = NPDisk::TEvChunkWrite::TPartsPtr(new NPDisk::TEvChunkWrite::TAlignedParts(std::move(payload)));
+        msg.PreformattedSectors = false;
+        ++Impl.PreformattedSectorWrites;
+        return {};
+    }
+
     void Handle(NPDisk::TEvChunkWrite::TPtr ev) {
         Y_VERIFY(!Impl.CheckIsReadOnlyOwner(ev->Get()));
         auto *msg = ev->Get();
-        auto res = std::make_unique<NPDisk::TEvChunkWriteResult>(NKikimrProto::OK, msg->ChunkIdx, msg->Cookie,
+        auto res = NActors::MakeEventUnique<NPDisk::TEvChunkWriteResult>(NKikimrProto::OK, msg->ChunkIdx, msg->Cookie,
             GetStatusFlags(), TString());
         if (TImpl::TOwner *owner = Impl.FindOwner(msg, res)) {
             YDB_LOG_PDISK_MOCK(PRI_DEBUG, "Received TEvChunkWrite",
                 {"marker", "PDM15"},
                 {"msg", msg->ToString()},
                 {"VDiskId", owner->VDiskId});
-            if (!msg->ChunkIdx) { // allocate chunk
+            if (!msg->ChunkIdx && msg->PreformattedSectors) {
+                // as in PDisk: the owner can't know the nonce of a chunk the write itself allocates
+                res->Status = NKikimrProto::ERROR;
+                res->ErrorReason = "can't write preformatted sectors to a chunk allocated by the write";
+            } else if (!msg->ChunkIdx) { // allocate chunk
                 // as in PDisk: a chunk allocated by writing to it is VDisk metadata and may spend the system reserve
                 if (!Impl.GetNumFreeChunks()) {
                     res->Status = NKikimrProto::OUT_OF_SPACE;
@@ -1048,20 +1325,30 @@ public:
                     res->StatusFlags = GetStatusFlags();
                 }
             }
-            if (msg->ChunkIdx) {
+            if (msg->ChunkIdx && msg->PreformattedSectors) {
+                Y_VERIFY(owner->ReservedChunks.count(msg->ChunkIdx) || owner->CommittedChunks.count(msg->ChunkIdx));
+                if (const TString error = OpenPreformattedSectors(*msg); !error.empty()) {
+                    res->Status = NKikimrProto::ERROR;
+                    res->ErrorReason = TStringBuilder() << "Can't write preformatted sectors to ChunkIdx# "
+                        << msg->ChunkIdx << ": " << error;
+                }
+            }
+            if (msg->ChunkIdx && res->Status == NKikimrProto::OK) {
                 // allow reads only from owned chunks
                 Y_VERIFY(owner->ReservedChunks.count(msg->ChunkIdx) || owner->CommittedChunks.count(msg->ChunkIdx));
                 // ensure offset and write sizes are granular
                 Y_VERIFY(msg->Offset % Impl.AppendBlockSize == 0);
                 Y_VERIFY(msg->PartsPtr);
-                Y_VERIFY(msg->PartsPtr->ByteSize() % Impl.AppendBlockSize == 0);
-                Y_VERIFY(msg->Offset + msg->PartsPtr->ByteSize() <= Impl.ChunkSize);
+                // As PDisk does, a write that does not end on an append block is padded with zeroes to the next one;
+                // with sectors a block is the sector payload, so a 4096-byte write takes two blocks.
+                const ui64 writtenBlocks = (msg->PartsPtr->ByteSize() + Impl.AppendBlockSize - 1) / Impl.AppendBlockSize;
+                Y_VERIFY(msg->Offset + writtenBlocks * Impl.AppendBlockSize <= Impl.ChunkSize);
                 // issue write
                 const ui32 offset = msg->Offset;
                 TImpl::TChunkData& chunk = owner->ChunkData[msg->ChunkIdx];
                 if (msg->PartsPtr && Impl.Corrupted) {
                     const ui64 chunkOffset = (ui64)msg->ChunkIdx * Impl.ChunkSize;
-                    Impl.Corrupted -= {chunkOffset + offset, chunkOffset + offset + msg->PartsPtr->ByteSize()};
+                    Impl.Corrupted -= {chunkOffset + offset, chunkOffset + offset + writtenBlocks * Impl.AppendBlockSize};
                 }
                 // create queue of blocks to write
                 ui32 blockIdx = offset / Impl.AppendBlockSize;
@@ -1101,6 +1388,12 @@ public:
                 for (ui32 i = 0; i < msg->PartsPtr->Size(); ++i) {
                     push((*msg->PartsPtr)[i]);
                 }
+                if (currentBlock) { // pad the last block
+                    push(NPDisk::TEvChunkWrite::IParts::TDataRef(nullptr, static_cast<ui32>(end - ptr)));
+                }
+                if (Impl.FormatContext) { // PDisk salts the sector hashes of a write that carries a blob id
+                    chunk.SetSalt(offset / Impl.AppendBlockSize, writtenBlocks, msg->BlobId);
+                }
             }
             YDB_LOG_PDISK_MOCK(PRI_DEBUG, "Received TEvChunkWriteResult",
                 {"marker", "PDM16"},
@@ -1113,7 +1406,7 @@ public:
 
     void Handle(NPDisk::TEvChunkReadRaw::TPtr ev) {
         auto *msg = ev->Get();
-        auto res = std::make_unique<NPDisk::TEvChunkReadRawResult>(NKikimrProto::OK, TString());
+        auto res = NActors::MakeEventUnique<NPDisk::TEvChunkReadRawResult>(NKikimrProto::OK, TString());
         if (TImpl::TOwner *owner = Impl.FindOwner(msg, res)) {
             Y_VERIFY_S(owner->ReservedChunks.count(msg->ChunkIdx) || owner->CommittedChunks.count(msg->ChunkIdx),
                 "VDiskId# " << owner->VDiskId << " ChunkIdx# " << msg->ChunkIdx);
@@ -1123,7 +1416,7 @@ public:
 
             Y_VERIFY(offset % Impl.SectorSize == 0);
             Y_VERIFY(size % Impl.SectorSize == 0);
-            Y_VERIFY(offset < Impl.ChunkSize && offset + size <= Impl.ChunkSize && size);
+            Y_VERIFY(offset < Impl.RawChunkSize && offset + size <= Impl.RawChunkSize && size);
 
             auto data = TRcBuf::Uninitialized(size);
 
@@ -1137,9 +1430,13 @@ public:
                     const auto it = chunk.Blocks.find(blockIdx);
                     if (it == chunk.Blocks.end()) {
                         memset(dest, 0, Impl.SectorSize);
-                    } else {
-                        Y_ABORT_UNLESS(it->second->size() == Impl.SectorSize);
+                    } else if (it->second->size() == Impl.SectorSize) {
                         memcpy(dest, it->second->data(), Impl.SectorSize);
+                    } else { // the payload of a sector-format write, as PDisk would have written the sector
+                        Y_ABORT_UNLESS(Impl.FormatContext && it->second->size() == Impl.AppendBlockSize);
+                        NPDisk::TFormatContext::TSealer(Impl.FormatContext, msg->ChunkIdx,
+                            Impl.GetChunkNonce(msg->ChunkIdx), chunk.GetSalt(blockIdx)).Seal(
+                            reinterpret_cast<ui8*>(dest), it->second->data(), Impl.AppendBlockSize, blockIdx);
                     }
                 }
             }
@@ -1152,14 +1449,14 @@ public:
     void Handle(NPDisk::TEvChunkWriteRaw::TPtr ev) {
         Y_VERIFY(!Impl.CheckIsReadOnlyOwner(ev->Get()));
         auto *msg = ev->Get();
-        auto res = std::make_unique<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, TString());
+        auto res = NActors::MakeEventUnique<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, TString());
         if (TImpl::TOwner *owner = Impl.FindOwner(msg, res)) {
             Y_ABORT_UNLESS(msg->ChunkIdx);
             Y_VERIFY(owner->ReservedChunks.count(msg->ChunkIdx) || owner->CommittedChunks.count(msg->ChunkIdx));
             Y_VERIFY(msg->Offset % Impl.SectorSize == 0);
             const TRope& data = msg->Data;
             Y_VERIFY(data.size() % Impl.SectorSize == 0);
-            Y_VERIFY(msg->Offset + data.size() <= Impl.ChunkSize);
+            Y_VERIFY(msg->Offset + data.size() <= Impl.RawChunkSize);
 
             const ui32 offset = msg->Offset;
             TImpl::TChunkData& chunk = owner->ChunkData[msg->ChunkIdx];
@@ -1187,7 +1484,7 @@ public:
                         auto&& [it, inserted] = Impl.Blocks.try_emplace(std::move(currentBlock), 0);
                         ++it->second;
                         if (const TString *prev = std::exchange(chunk.Blocks[blockIdx++], &it->first)) {
-                            Y_ABORT_UNLESS(prev->size() == Impl.SectorSize);
+                            Y_ABORT_UNLESS(prev->size() == Impl.SectorSize || prev->size() == Impl.AppendBlockSize);
                             const auto it = Impl.Blocks.find(*prev);
                             Y_VERIFY(it != Impl.Blocks.end());
                             if (!--it->second) {
@@ -1201,6 +1498,7 @@ public:
             for (auto iter = data.Begin(); iter.Valid(); iter.AdvanceToNextContiguousBlock()) {
                 push(iter.ContiguousData(), iter.ContiguousSize());
             }
+            chunk.SetSalt(offset / Impl.SectorSize, data.size() / Impl.SectorSize, {}); // raw bytes, as written
         }
 
         Send(ev->Sender, res.release(), 0, ev->Cookie);
@@ -1213,7 +1511,7 @@ public:
             {"msg", msg->ToString()});
 
         TString errorReason = "";
-        auto res = std::make_unique<NPDisk::TEvHarakiriResult>(NKikimrProto::OK, GetStatusFlags(), errorReason);
+        auto res = NActors::MakeEventUnique<NPDisk::TEvHarakiriResult>(NKikimrProto::OK, GetStatusFlags(), errorReason);
         auto it = Impl.Owners.find(msg->Owner);
 
         if (it == Impl.Owners.end()) {
@@ -1232,8 +1530,8 @@ public:
                 << owner.OwnerRound << " race detected";
         } else {
             owner.Slain = true;
-            Impl.FreeChunks.merge(owner.ReservedChunks);
-            Impl.FreeChunks.merge(owner.CommittedChunks);
+            Impl.ReleaseChunks(owner.ReservedChunks);
+            Impl.ReleaseChunks(owner.CommittedChunks);
             Impl.AdjustFreeChunks();
             owner.ChunkData.clear();
             owner.Log.clear();
@@ -1248,23 +1546,118 @@ public:
 
     void Handle(NPDisk::TEvCheckSpace::TPtr ev) {
         auto *msg = ev->Get();
-        auto res = std::make_unique<NPDisk::TEvCheckSpaceResult>(NKikimrProto::OK, GetStatusFlags(),
+        auto res = NActors::MakeEventUnique<NPDisk::TEvCheckSpaceResult>(NKikimrProto::OK, GetStatusFlags(),
             Impl.GetNumFreeChunks(), Impl.TotalChunks, Impl.TotalChunks - Impl.GetNumFreeChunks(),
-            Impl.Owners.size(), 0u, 0, TString());
+            Impl.Owners.size(), 0u, Impl.ExpectedSlotCount, TString());
+        // TEvLogResult uses the same space flags as chunk operations in this mock.
+        // The authoritative poll must also be able to clear a previously observed log RED.
+        res->LogStatusFlags = res->StatusFlags;
         res->NormalizedOccupancy = GetOccupancy();
         res->Headroom = GetSpaceHeadroom();
         Impl.FindOwner(msg, res); // to ensure correct owner/round
         Send(ev->Sender, res.release());
     }
 
+    void Handle(NPDisk::TEvChangeExpectedSlotCount::TPtr ev) {
+        const NPDisk::TEvChangeExpectedSlotCount *msg = ev->Get();
+        Impl.ExpectedSlotCount = msg->ExpectedSlotCount;
+        Impl.SlotSizeInUnits = msg->SlotSizeInUnits;
+        for (auto& [ownerId, owner] : Impl.Owners) { // as PDisk does: the owners' weights follow the slot size
+            owner.Weight = TPDiskConfig::GetOwnerWeight(owner.GroupSizeInUnits, Impl.SlotSizeInUnits);
+        }
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvChangeExpectedSlotCountResult>(NKikimrProto::OK, TString()));
+    }
+
+    void Handle(NPDisk::TEvAskForCutLog::TPtr ev) {
+        // As TPDisk::SendCutLog, a forced cut for a live owner; the mock has no log chunks, so the whole log goes.
+        const NPDisk::TEvAskForCutLog *msg = ev->Get();
+        if (const auto it = Impl.Owners.find(msg->Owner); it != Impl.Owners.end()) {
+            const TImpl::TOwner& owner = it->second;
+            if (!owner.Slain && owner.CutLogId && !owner.Log.empty()) {
+                Send(owner.CutLogId, NActors::NewEvent<NPDisk::TEvCutLog>(msg->Owner, owner.OwnerRound, owner.Log.back().Lsn + 1,
+                    0, 0, 0, 0));
+            }
+        }
+    }
+
+    // The owner a TEvChunkLock or TEvChunkUnlock is for, found as TPDisk::ChunkLock finds it; 0 for the log.
+    template<typename TEvent>
+    std::optional<ui8> FindLockOwner(const TEvent& msg, TString *error) {
+        if (msg.LockFrom == NPDisk::TEvChunkLock::ELockFrom::LOG) {
+            return 0;
+        } else if (!msg.ByVDiskId) {
+            return msg.Owner;
+        } else if (msg.VDiskId == TVDiskID::InvalidId) {
+            *error = "invalid VDiskId";
+            return std::nullopt;
+        }
+        for (const auto& [ownerId, owner] : Impl.Owners) {
+            if (!owner.Slain && (msg.IsGenerationSet
+                    ? owner.VDiskId == msg.VDiskId
+                    : owner.VDiskId.SameExceptGeneration(msg.VDiskId))) {
+                return ownerId;
+            }
+        }
+        *error = "didn't find owner by given VDisk Id";
+        return std::nullopt;
+    }
+
+    void Handle(NPDisk::TEvChunkLock::TPtr ev) {
+        const NPDisk::TEvChunkLock *msg = ev->Get();
+        TString error = "incorrect LockFrom in query";
+        const std::optional<ui8> lockOwner = msg->LockFrom != NPDisk::TEvChunkLock::ELockFrom::COUNT
+            ? FindLockOwner(*msg, &error)
+            : std::nullopt;
+        if (!lockOwner) {
+            Send(ev->Sender, NActors::NewEvent<NPDisk::TEvChunkLockResult>(NKikimrProto::ERROR, TVector<NKikimr::TChunkIdx>{}, Impl.GetNumFreeChunks(),
+                TStringBuilder() << "Can't lock " << msg->Count << " chunks: " << error));
+            return;
+        }
+        const ui32 free = Impl.GetNumFreeChunks();
+        ui32 count = msg->Count;
+        if (!count && Impl.ChunkSharedQuota) {
+            Impl.UpdateStatusFlags();
+            const ui32 limit = Impl.ChunkSharedQuota->ColorFlagLimit(msg->Color);
+            const i64 used = Impl.ChunkSharedQuota->GetUsed();
+            if (limit > used) {
+                count = limit - used;
+            }
+        }
+
+        // ChunkLock replies OK with an empty list when LockChunksForOwner refuses the whole request.
+        TVector<TChunkIdx> locked;
+        if (count && free > 1 && count < free - 1
+                && EstimateAllocationColor(count) != NKikimrBlobStorage::TPDiskSpaceColor::BLACK) {
+            locked.reserve(count);
+            for (ui32 i = 0; i < count; ++i) {
+                locked.push_back(Impl.LockFreeChunk(*lockOwner));
+            }
+        }
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvChunkLockResult>(NKikimrProto::OK, std::move(locked), Impl.GetNumFreeChunks()));
+    }
+
+    void Handle(NPDisk::TEvChunkUnlock::TPtr ev) {
+        TString error;
+        if (const std::optional<ui8> lockOwner = FindLockOwner(*ev->Get(), &error)) {
+            Send(ev->Sender, NActors::NewEvent<NPDisk::TEvChunkUnlockResult>(NKikimrProto::OK, Impl.UnlockChunks(*lockOwner)));
+        } else {
+            Send(ev->Sender, NActors::NewEvent<NPDisk::TEvChunkUnlockResult>(NKikimrProto::ERROR, 0,
+                TStringBuilder() << "Can't unlock chunks: " << error));
+        }
+    }
+
     void Handle(TEvBlobStorage::TEvAskWardenRestartPDiskResult::TPtr &ev) {
         bool restartAllowed = ev->Get()->RestartAllowed;
 
         if (restartAllowed) {
+            if (Impl.IsDiskReadOnly && !ev->Get()->Config->ReadOnly) {
+                // Reject pending writes before making the disk writable.
+                HandleLogQ();
+            }
             Become(&TThis::StateNormal);
             Impl.StateErrorReason = "";
             Impl.IsDiskReadOnly = ev->Get()->Config->ReadOnly;
-            Send(ev->Sender, new TEvBlobStorage::TEvNotifyWardenPDiskRestarted(Impl.PDiskId));
+            Send(ev->Sender, NActors::NewEvent<TEvBlobStorage::TEvNotifyWardenPDiskRestarted>(Impl.PDiskId));
         }
     }
 
@@ -1283,7 +1676,7 @@ public:
 
     void Handle(NPDisk::TEvConfigureScheduler::TPtr ev) {
         auto *msg = ev->Get();
-        auto res = std::make_unique<NPDisk::TEvConfigureSchedulerResult>(NKikimrProto::OK, TString());
+        auto res = NActors::MakeEventUnique<NPDisk::TEvConfigureSchedulerResult>(NKikimrProto::OK, TString());
         Impl.FindOwner(msg, res); // to ensure correct owner/round
         Send(ev->Sender, res.release());
     }
@@ -1300,7 +1693,7 @@ public:
         Impl.Shred.Phase = TImpl::TShredState::EPhase::PreShredCompaction;
         Impl.Shred.Generation = ev->Get()->ShredGeneration;
         for (const auto& [ownerId, ownerData] : Impl.Owners) {
-            Send(ownerData.CutLogId, new NPDisk::TEvPreShredCompactVDisk(Impl.Shred.Generation));
+            Send(ownerData.CutLogId, NActors::NewEvent<NPDisk::TEvPreShredCompactVDisk>(Impl.Shred.Generation));
             Impl.Shred.Pending.insert(ownerId);
         }
         Impl.Shred.Requester = ev->Sender;
@@ -1331,7 +1724,7 @@ public:
             for (const auto& [ownerId, ownerData] : Impl.Owners) {
                 std::vector<ui32> chunks(ownerData.ReservedChunks.begin(), ownerData.ReservedChunks.end());
                 chunks.insert(chunks.end(), ownerData.CommittedChunks.begin(), ownerData.CommittedChunks.end());
-                Send(ownerData.CutLogId, new NPDisk::TEvShredVDisk(Impl.Shred.Generation, std::move(chunks)));
+                Send(ownerData.CutLogId, NActors::NewEvent<NPDisk::TEvShredVDisk>(Impl.Shred.Generation, std::move(chunks)));
                 Impl.Shred.Pending.insert(ownerId);
             }
         }
@@ -1352,8 +1745,8 @@ public:
 
     void FinishShredding() {
         Impl.Shred.Phase = TImpl::TShredState::EPhase::None;
-        Send(new IEventHandle(Impl.Shred.Requester, SelfId(),
-                new NPDisk::TEvShredPDiskResult(NKikimrProto::OK, Impl.Shred.Generation, ""), 0, Impl.Shred.Cookie));
+        Send(IEventHandle::Create(Impl.Shred.Requester, SelfId(),
+                NActors::NewEvent<NPDisk::TEvShredPDiskResult>(NKikimrProto::OK, Impl.Shred.Generation, ""), 0, Impl.Shred.Cookie));
     }
 
     NPDisk::TStatusFlags GetStatusFlags() {
@@ -1416,84 +1809,94 @@ public:
     }
 
     void ErrorHandle(NPDisk::TEvYardInit::TPtr &ev) {
-        Send(ev->Sender, new NPDisk::TEvYardInitResult(NKikimrProto::CORRUPTED, State->GetStateErrorReason()));
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvYardInitResult>(NKikimrProto::CORRUPTED, State->GetStateErrorReason()));
     }
 
     void ErrorHandle(NPDisk::TEvYardResize::TPtr &ev) {
-        Send(ev->Sender, new NPDisk::TEvYardResizeResult(NKikimrProto::CORRUPTED, 0, State->GetStateErrorReason()));
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvYardResizeResult>(NKikimrProto::CORRUPTED, 0, State->GetStateErrorReason()));
     }
 
     void ErrorHandle(NPDisk::TEvCheckSpace::TPtr &ev) {
-        Send(ev->Sender, new NPDisk::TEvCheckSpaceResult(NKikimrProto::CORRUPTED, 0, 0, 0, 0, 0, 0u, 0, State->GetStateErrorReason()));
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvCheckSpaceResult>(NKikimrProto::CORRUPTED, 0, 0, 0, 0, 0, 0u, 0, State->GetStateErrorReason()));
     }
 
     void ErrorHandle(NPDisk::TEvLog::TPtr &ev) {
         const NPDisk::TEvLog &evLog = *ev->Get();
-        THolder<NPDisk::TEvLogResult> result(new NPDisk::TEvLogResult(NKikimrProto::CORRUPTED, 0, State->GetStateErrorReason(), 0));
+        auto result = NActors::MakeEventUnique<NPDisk::TEvLogResult>(NKikimrProto::CORRUPTED, 0, State->GetStateErrorReason(), 0);
         result->Results.push_back(NPDisk::TEvLogResult::TRecord(evLog.Lsn, evLog.Cookie));
-        Send(ev->Sender, result.Release());
+        Send(ev->Sender, std::move(result));
     }
 
     void ErrorHandle(NPDisk::TEvMultiLog::TPtr &ev) {
         const NPDisk::TEvMultiLog &evMultiLog = *ev->Get();
-        THolder<NPDisk::TEvLogResult> result(new NPDisk::TEvLogResult(NKikimrProto::CORRUPTED, 0, State->GetStateErrorReason(), 0));
+        auto result = NActors::MakeEventUnique<NPDisk::TEvLogResult>(NKikimrProto::CORRUPTED, 0, State->GetStateErrorReason(), 0);
         for (auto &[log, _] : evMultiLog.Logs) {
             result->Results.push_back(NPDisk::TEvLogResult::TRecord(log->Lsn, log->Cookie));
         }
-        Send(ev->Sender, result.Release());
+        Send(ev->Sender, std::move(result));
     }
 
     void ErrorHandle(NPDisk::TEvReadLog::TPtr &ev) {
         const NPDisk::TEvReadLog &evReadLog = *ev->Get();
-        THolder<NPDisk::TEvReadLogResult> result(new NPDisk::TEvReadLogResult(
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvReadLogResult>(
             NKikimrProto::CORRUPTED, evReadLog.Position, evReadLog.Position, true, 0, State->GetStateErrorReason(), evReadLog.Owner));
-        Send(ev->Sender, result.Release());
     }
 
     void ErrorHandle(NPDisk::TEvChunkWrite::TPtr &ev) {
         const NPDisk::TEvChunkWrite &evChunkWrite = *ev->Get();
-        Send(ev->Sender, new NPDisk::TEvChunkWriteResult(NKikimrProto::CORRUPTED,
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvChunkWriteResult>(NKikimrProto::CORRUPTED,
             evChunkWrite.ChunkIdx, evChunkWrite.Cookie, 0, State->GetStateErrorReason()));
     }
 
     void ErrorHandle(NPDisk::TEvChunkRead::TPtr &ev) {
         const NPDisk::TEvChunkRead &evChunkRead = *ev->Get();
-        THolder<NPDisk::TEvChunkReadResult> result = MakeHolder<NPDisk::TEvChunkReadResult>(NKikimrProto::CORRUPTED,
-            evChunkRead.ChunkIdx, evChunkRead.Offset, evChunkRead.Cookie, 0, "PDisk is in error state");
-        Send(ev->Sender, result.Release());
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvChunkReadResult>(NKikimrProto::CORRUPTED,
+            evChunkRead.ChunkIdx, evChunkRead.Offset, evChunkRead.Cookie, 0, "PDisk is in error state"));
     }
 
     void ErrorHandle(NPDisk::TEvChunkWriteRaw::TPtr ev) {
-        Send(ev->Sender, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::CORRUPTED, State->GetStateErrorReason()), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::CORRUPTED, State->GetStateErrorReason()), 0, ev->Cookie);
     }
 
     void ErrorHandle(NPDisk::TEvChunkReadRaw::TPtr ev) {
-        Send(ev->Sender, new NPDisk::TEvChunkReadRawResult(NKikimrProto::CORRUPTED, State->GetStateErrorReason()), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvChunkReadRawResult>(NKikimrProto::CORRUPTED, State->GetStateErrorReason()), 0, ev->Cookie);
     }
 
     void ErrorHandle(NPDisk::TEvHarakiri::TPtr &ev) {
-        Send(ev->Sender, new NPDisk::TEvHarakiriResult(NKikimrProto::CORRUPTED, 0, State->GetStateErrorReason()));
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvHarakiriResult>(NKikimrProto::CORRUPTED, 0, State->GetStateErrorReason()));
     }
 
     void ErrorHandle(NPDisk::TEvSlay::TPtr &ev) {
         const NPDisk::TEvSlay &evSlay = *ev->Get();
-        Send(ev->Sender, new NPDisk::TEvSlayResult(NKikimrProto::CORRUPTED, 0,
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvSlayResult>(NKikimrProto::CORRUPTED, 0,
                     evSlay.VDiskId, evSlay.SlayOwnerRound, evSlay.PDiskId, evSlay.VSlotId, State->GetStateErrorReason()));
     }
 
     void ErrorHandle(NPDisk::TEvChunkReserve::TPtr &ev) {
-        Send(ev->Sender, new NPDisk::TEvChunkReserveResult(NKikimrProto::CORRUPTED, 0, State->GetStateErrorReason()),
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvChunkReserveResult>(NKikimrProto::CORRUPTED, 0, State->GetStateErrorReason()),
             0, ev->Get()->IsDDisk ? ev->Cookie : 0);
     }
 
     void ErrorHandle(NPDisk::TEvChunkForget::TPtr &ev) {
-        Send(ev->Sender, new NPDisk::TEvChunkForgetResult(NKikimrProto::CORRUPTED, 0, State->GetStateErrorReason()),
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvChunkForgetResult>(NKikimrProto::CORRUPTED, 0, State->GetStateErrorReason()),
             0, ev->Get()->IsDDisk ? ev->Cookie : 0);
     }
 
     void ErrorHandle(NPDisk::TEvYardControl::TPtr &ev) {
         const NPDisk::TEvYardControl &evControl = *ev->Get();
-        Send(ev->Sender, new NPDisk::TEvYardControlResult(NKikimrProto::CORRUPTED, evControl.Cookie, State->GetStateErrorReason()));
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvYardControlResult>(NKikimrProto::CORRUPTED, evControl.Cookie, State->GetStateErrorReason()));
+    }
+
+    void ErrorHandle(NPDisk::TEvChangeExpectedSlotCount::TPtr &ev) {
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvChangeExpectedSlotCountResult>(NKikimrProto::CORRUPTED, State->GetStateErrorReason()));
+    }
+
+    void ErrorHandle(NPDisk::TEvChunkLock::TPtr &ev) {
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvChunkLockResult>(NKikimrProto::CORRUPTED, TVector<NKikimr::TChunkIdx>{}, 0, State->GetStateErrorReason()));
+    }
+
+    void ErrorHandle(NPDisk::TEvChunkUnlock::TPtr &ev) {
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvChunkUnlockResult>(NKikimrProto::CORRUPTED, 0, State->GetStateErrorReason()));
     }
 
     void ErrorHandle(NPDisk::TEvAskForCutLog::TPtr &ev) {
@@ -1502,11 +1905,11 @@ public:
     }
 
     void ErrorHandle(NPDisk::TEvReadMetadata::TPtr& ev) {
-        Send(ev->Sender, new NPDisk::TEvReadMetadataResult(NPDisk::EPDiskMetadataOutcome::ERROR, std::nullopt), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvReadMetadataResult>(NPDisk::EPDiskMetadataOutcome::ERROR, std::nullopt), 0, ev->Cookie);
     }
 
     void ErrorHandle(NPDisk::TEvWriteMetadata::TPtr& ev) {
-        Send(ev->Sender, new NPDisk::TEvWriteMetadataResult(NPDisk::EPDiskMetadataOutcome::ERROR, std::nullopt), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvWriteMetadataResult>(NPDisk::EPDiskMetadataOutcome::ERROR, std::nullopt), 0, ev->Cookie);
     }
 
     std::optional<ui64> GetPDiskGuid() const {
@@ -1517,22 +1920,36 @@ public:
 
     void Handle(NPDisk::TEvReadMetadata::TPtr& ev) {
         if (*Impl.Metadata) {
-            Send(ev->Sender, new NPDisk::TEvReadMetadataResult(TRcBuf(**Impl.Metadata), GetPDiskGuid()), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<NPDisk::TEvReadMetadataResult>(TRcBuf(**Impl.Metadata), GetPDiskGuid()), 0, ev->Cookie);
         } else {
-            Send(ev->Sender, new NPDisk::TEvReadMetadataResult(NPDisk::EPDiskMetadataOutcome::NO_METADATA, GetPDiskGuid()), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<NPDisk::TEvReadMetadataResult>(NPDisk::EPDiskMetadataOutcome::NO_METADATA, GetPDiskGuid()), 0, ev->Cookie);
         }
     }
 
     void Handle(NPDisk::TEvWriteMetadata::TPtr& ev) {
-        Impl.Metadata->emplace(std::move(ev->Get()->Metadata));
-        Send(ev->Sender, new NPDisk::TEvWriteMetadataResult(NPDisk::EPDiskMetadataOutcome::OK, GetPDiskGuid()), 0, ev->Cookie);
+        if (Impl.IsDiskReadOnly) {
+            return ErrorHandle(ev);
+        }
+        auto* msg = ev->Get();
+        auto& current = *Impl.Metadata;
+        if (!NPDisk::CanWriteMetadata(current ? &*current : nullptr, msg->ExpectedMetadata, msg->Guard)) {
+            Send(ev->Sender, NActors::NewEvent<NPDisk::TEvWriteMetadataResult>(NPDisk::EPDiskMetadataOutcome::ERROR,
+                GetPDiskGuid(), true), 0, ev->Cookie);
+            return;
+        }
+        current.emplace(std::move(msg->Metadata));
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvWriteMetadataResult>(NPDisk::EPDiskMetadataOutcome::OK, GetPDiskGuid()), 0, ev->Cookie);
     }
 
     void Handle(TEvMoveDrive::TPtr& ev) {
         State = ev->Get()->State;
+        // the blocks are laid out by the format, so a drive moves only between mocks of the same kind
+        Y_VERIFY(!State->Impl->FormatContext == !Impl.FormatContext);
         Impl.Blocks = State->Impl->Blocks;
         Impl.Owners = State->Impl->Owners;
         Impl.PDiskGuid = State->Impl->PDiskGuid;
+        Impl.CopyChunkNoncesFrom(*State->Impl);
+        Impl.NextChunkNonce = State->Impl->NextChunkNonce;
     }
 
     void HandleMoveToErrorState() {
@@ -1551,7 +1968,7 @@ public:
         LogQ.clear();
         Arbiter.reset();
         if (ev->Sender && ev->Cookie) {
-            Send(ev->Sender, new TEvents::TEvPoisonTaken, 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvents::TEvPoisonTaken>(), 0, ev->Cookie);
         }
         PassAway();
     }
@@ -1580,6 +1997,10 @@ public:
         hFunc(NPDisk::TEvChunkReadRaw, Handle);
         hFunc(NPDisk::TEvChunkWriteRaw, Handle);
         hFunc(NPDisk::TEvCheckSpace, Handle);
+        hFunc(NPDisk::TEvChangeExpectedSlotCount, Handle);
+        hFunc(NPDisk::TEvAskForCutLog, Handle);
+        hFunc(NPDisk::TEvChunkLock, Handle);
+        hFunc(NPDisk::TEvChunkUnlock, Handle);
         hFunc(NPDisk::TEvSlay, Handle);
         hFunc(NPDisk::TEvHarakiri, Handle);
         hFunc(NPDisk::TEvConfigureScheduler, Handle);
@@ -1617,6 +2038,10 @@ public:
         hFunc(NPDisk::TEvSlay, ErrorHandle);
         hFunc(NPDisk::TEvChunkReserve, ErrorHandle);
         hFunc(NPDisk::TEvChunkForget, ErrorHandle);
+        hFunc(NPDisk::TEvChangeExpectedSlotCount, ErrorHandle);
+        hFunc(NPDisk::TEvAskForCutLog, ErrorHandle);
+        hFunc(NPDisk::TEvChunkLock, ErrorHandle);
+        hFunc(NPDisk::TEvChunkUnlock, ErrorHandle);
         hFunc(NPDisk::TEvReadMetadata, ErrorHandle);
         hFunc(NPDisk::TEvWriteMetadata, ErrorHandle);
         hFunc(TEvBlobStorage::TEvAskWardenRestartPDiskResult, Handle);

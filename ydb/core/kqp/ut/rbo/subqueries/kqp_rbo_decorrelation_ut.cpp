@@ -2,6 +2,9 @@
 
 #include <ydb/core/kqp/opt/rbo/copy_logical_subtree.h>
 #include <ydb/core/kqp/opt/rbo/rules/decorrelation/dependent_join_pushdown.h>
+#include <ydb/library/testlib/helpers.h>
+
+#include <yql/essentials/core/yql_expr_optimize.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -272,8 +275,10 @@ Y_UNIT_TEST_SUITE(KqpRboDecorrelation) {
         }
     }
 
-    Y_UNIT_TEST(JoinSidesGetNullSafeDomainPairs) {
+    Y_UNIT_TEST_TWIN(JoinSidesGetNullSafeDomainPairs, EqualNullsJoinKeys) {
         TPlan plan;
+        plan.Test.Config->SetUseBlockHashJoin(true);
+        plan.Test.Config->SetEnableBlockHashJoinEqualNulls(EqualNullsJoinKeys);
         const auto parameter = plan.Id(), local = plan.Id(), value = plan.Id();
         auto hub = TReplicate::Create(plan.Producer(parameter, local, value),
             plan.Pos, plan.Root.PlanProps.InfoUnitRegistry);
@@ -286,13 +291,27 @@ Y_UNIT_TEST_SUITE(KqpRboDecorrelation) {
         auto& join = CastOperator<TOpJoin>((*plan.Root.GetInput()));
         UNIT_ASSERT_VALUES_EQUAL(join.JoinKind, "Inner");
         UNIT_ASSERT_VALUES_EQUAL(join.JoinKeys.Items().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(join.JoinKeys.Items().front().EqualNulls, EqualNullsJoinKeys);
         UNIT_ASSERT_VALUES_EQUAL(join.JoinFilters.size(), 1);
         UNIT_ASSERT(join.JoinFilters.front().GetExpressionBody()->IsCallable(">"));
         for (auto* side : join.GetChildren()) {
-            const auto& map = CastOperator<TOpMap>(*side);
-            UNIT_ASSERT_VALUES_EQUAL(map.GetMapElements().Keys().Size(), 1);
-            const auto& entry = *map.GetMapElements().Items().begin();
-            UNIT_ASSERT(entry.second.GetExpression().GetExpressionBody()->IsCallable("StablePickle"));
+            if (!EqualNullsJoinKeys) {
+                UNIT_ASSERT(side->Kind == EOperator::Map);
+                const auto& map = CastOperator<TOpMap>(*side);
+                UNIT_ASSERT_VALUES_EQUAL(map.GetMapElements().Keys().Size(), 1);
+                const auto& entry = *map.GetMapElements().Items().begin();
+                UNIT_ASSERT(entry.second.GetExpression().GetExpressionBody()->IsCallable("StablePickle"));
+            } else {
+                for (const auto& item : IterateSubtree(side)) {
+                    if (item.Current->Kind != EOperator::Map) {
+                        continue;
+                    }
+                    const auto& map = CastOperator<TOpMap>(*item.Current);
+                    for (const auto& entry : map.GetMapElements().Items()) {
+                        UNIT_ASSERT(!entry.second.GetExpression().GetExpressionBody()->IsCallable("StablePickle"));
+                    }
+                }
+            }
         }
         UNIT_ASSERT(!HasFreeCorrelation(plan.Root.GetInput(), {parameter}));
     }
@@ -777,7 +796,7 @@ Y_UNIT_TEST_SUITE(KqpRboDecorrelation) {
         NTests::AssertIdInvariants(*result, f.Props);
     }
 
-    Y_UNIT_TEST(SimpleInLeavesRepeatedCallsForTheMarkJoinPath) {
+    Y_UNIT_TEST(SimpleInLeavesRepeatedCallsForTheGenericPath) {
         for (const bool repeated : {false, true}) {
             NTests::TIdTestContext f;
             const auto lookup = f.Id(), value = f.Id(), call = f.Id();
@@ -815,6 +834,8 @@ Y_UNIT_TEST_SUITE(KqpRboDecorrelation) {
     Y_UNIT_TEST(NullableNotInUsesDisjointMatchAndNullSummaryBranches) {
         for (const bool correlated : {false, true}) {
             NTests::TIdTestContext f;
+            // Uncorrelated NOT IN uses the null summary even with mark joins enabled.
+            f.Config->SetEnableBlockHashJoinMark(!correlated);
             const auto lookup = f.Id(), value = f.Id(), call = f.Id();
             auto left = f.Read({lookup});
             f.SetType(*left, {lookup});
@@ -848,6 +869,170 @@ Y_UNIT_TEST_SUITE(KqpRboDecorrelation) {
             }
             UNIT_ASSERT_VALUES_EQUAL(hubs.size(), 2);
             NTests::AssertIdInvariants(*result, f.Props);
+        }
+    }
+
+    Y_UNIT_TEST(CorrelatedNullableNotInUsesMarkJoin) {
+        NTests::TIdTestContext f;
+        f.Config->SetEnableBlockHashJoinMark(true);
+        const auto lookup = f.Id(), value = f.Id(), call = f.Id();
+        auto left = f.Read({lookup});
+        f.SetType(*left, {lookup});
+        TDependencyIUs captures;
+        captures.Add(f.Id(), TCapturedIU{lookup, left->GetIUType(lookup, f.ExprCtx)});
+        auto right = MakeIntrusive<TOpAddDependencies>(f.Read({value}), f.Pos, std::move(captures));
+        f.SetType(*right, {value});
+        f.Props.Subplans.Add(call, std::move(right), ESubplanType::IN_SUBPLAN, {lookup}, value);
+        f.Props.Subplans.RefreshDependencies(call);
+        auto filter = MakeIntrusive<TOpFilter>(std::move(left), f.Pos, MakeNegation(f.Column(call)));
+
+        TInlineGenericInExistsSubplanRule generic;
+        auto result = generic.SimpleMatchAndApply(std::move(filter), f.RboCtx, f.Props);
+        UNIT_ASSERT(!f.Props.Subplans.Contains(call));
+
+        // The call reads the mark as it is: NULL stays NULL under NOT.
+        auto& output = CastOperator<TOpMap>(*CastOperator<TOpFilter>(*result).GetInput());
+        UNIT_ASSERT(output.GetMapElements().Keys() == TUnorderedIUs{call});
+        auto& join = CastOperator<TOpJoin>(*output.GetInput());
+        UNIT_ASSERT_VALUES_EQUAL(join.JoinKind, "LeftMark");
+        UNIT_ASSERT(join.IsMarkJoin());
+        const auto mark = *join.MarkOutput;
+        UNIT_ASSERT(output.FindOutputElement(call)->GetExpression().GetInputIUs() == TUnorderedIUs{mark});
+        UNIT_ASSERT(join.GetOutputIUs().Contains(mark));
+        UNIT_ASSERT(join.GetOutputIUs().Contains(lookup));
+
+        // The lookup and the result are the mark key. The domain contributes the null-safe group key.
+        UNIT_ASSERT_VALUES_EQUAL(join.MarkKeys.Items().size(), 1);
+        UNIT_ASSERT(join.MarkKeys.Contains(lookup, value));
+        UNIT_ASSERT_VALUES_EQUAL(join.JoinKeys.Items().size(), 1);
+        UNIT_ASSERT(join.GetRightInput()->Kind == EOperator::DependentJoin);
+
+        // The caller and its domain share one Replicate hub.
+        THashSet<const TReplicate*> hubs;
+        for (const auto& item : IterateSubtree(result.get())) {
+            if (item.Current->Kind == EOperator::Replicate) {
+                hubs.insert(&CastOperator<TOpReplicate>(*item.Current).GetReplicate());
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(hubs.size(), 1);
+        NTests::AssertIdInvariants(*result, f.Props);
+    }
+
+    Y_UNIT_TEST(MarkJoinStatisticsPreserveLeftInput) {
+        NTests::TIdTestContext f;
+        const auto lookup = f.Id(), value = f.Id(), mark = f.Id();
+        auto left = f.Read({lookup});
+        left->Props.Metadata.emplace();
+        left->Props.Metadata->ColumnsCount = 1;
+        left->Props.Metadata->KeyColumns.Append(lookup);
+        left->Props.Statistics = TRBOStatistics{.ERows = 128, .EBytes = 1024, .Selectivity = 0.25};
+        left->Props.Cost = 10;
+
+        auto right = f.Read({value});
+        right->Props.Metadata.emplace();
+        right->Props.Metadata->ColumnsCount = 1;
+        right->Props.Cost = 20;
+
+        TJoinIUs groupKeys;
+        groupKeys.Add(TJoinKey{lookup, value, true});
+        auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, std::move(groupKeys), TJoinIUs{}, mark);
+        join->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+        auto& cbo = f.RboCtx.CBOCtx;
+        cbo.CONSTS_GRACEJOIN_OUTPUT_MULT = 1;
+
+        join->ComputeMetadata(f.RboCtx, f.Props);
+        UNIT_ASSERT(join->Props.Metadata->Type == EStatisticsType::FilteredFactTable);
+        UNIT_ASSERT_VALUES_EQUAL(join->Props.Metadata->ColumnsCount, 2);
+        UNIT_ASSERT(join->Props.Metadata->KeyColumns == TOrderedIUs<>{lookup});
+
+        const auto leftStats = BuildOptimizerStatistics(*left, f.Props.ColumnLineage, true, f.TypeCtx);
+        for (const double rightRows : {0.0, 256.0}) {
+            right->Props.Statistics = TRBOStatistics{.ERows = rightRows, .EBytes = rightRows * 8};
+            join->ComputeStatistics(f.RboCtx, f.Props);
+            UNIT_ASSERT_VALUES_EQUAL(join->Props.Statistics->ERows, 128);
+            UNIT_ASSERT_VALUES_EQUAL(join->Props.Statistics->EBytes, 1152);
+            UNIT_ASSERT_VALUES_EQUAL(join->Props.Statistics->Selectivity, 0.25);
+
+            const auto rightStats = BuildOptimizerStatistics(*right, f.Props.ColumnLineage, true, f.TypeCtx);
+            const auto expectedCost = cbo.ComputeJoinCost(leftStats, rightStats, 128, 1152, EJoinAlgoType::GraceJoin)
+                + leftStats.Cost + cbo.CONSTS_RIGHT_SIDE_COST_MULT * rightStats.Cost;
+            UNIT_ASSERT_VALUES_EQUAL(*join->Props.Cost, expectedCost);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(GenericInExistsInlinesIntoMap, MarkJoin) {
+        for (const bool exists : {false, true}) {
+            for (const bool correlated : {false, true}) {
+                for (const bool nullable : {false, true}) {
+                    NTests::TIdTestContext f;
+                    f.Config->SetEnableBlockHashJoinMark(MarkJoin);
+                    const auto lookup = f.Id(), value = f.Id(), call = f.Id(), output = f.Id();
+                    auto left = f.Read({lookup});
+                    f.SetType(*left, nullable ? TUnorderedIUs{lookup} : TUnorderedIUs{});
+                    TIntrusivePtr<IOperator> right = f.Read({value});
+                    if (correlated) {
+                        TDependencyIUs captures;
+                        captures.Add(f.Id(), TCapturedIU{lookup, left->GetIUType(lookup, f.ExprCtx)});
+                        right = MakeIntrusive<TOpAddDependencies>(std::move(right), f.Pos, std::move(captures));
+                    }
+                    f.SetType(*right, nullable ? TUnorderedIUs{value} : TUnorderedIUs{});
+                    if (exists) {
+                        f.Props.Subplans.Add(call, std::move(right), ESubplanType::EXISTS);
+                    } else {
+                        // A nullable lookup makes the query type the IN result Bool?.
+                        f.Props.Subplans.Add(call, std::move(right), ESubplanType::IN_SUBPLAN, {lookup}, value, nullable);
+                    }
+                    f.Props.Subplans.RefreshDependencies(call);
+
+                    // The projection returns the subplan result as a column.
+                    TMapIUs elements;
+                    elements.Add(output, f.Column(call));
+                    TIntrusivePtr<IOperator> map = MakeIntrusive<TOpMap>(std::move(left), f.Pos, std::move(elements));
+                    const auto* original = map.get();
+
+                    TInlineGenericInExistsSubplanRule generic;
+                    UNIT_ASSERT(generic.QuickMatch(map, f.Props));
+                    auto result = generic.SimpleMatchAndApply(map, f.RboCtx, f.Props);
+
+                    UNIT_ASSERT(result.get() != original);
+                    UNIT_ASSERT(result->Kind == EOperator::Map);
+                    const auto& newMap = CastOperator<TOpMap>(*result);
+                    UNIT_ASSERT(newMap.GetMapElements().Keys() == TUnorderedIUs{output});
+                    UNIT_ASSERT(newMap.GetInput()->GetOutputIUs().Contains(call));
+                    UNIT_ASSERT(!f.Props.Subplans.Contains(call));
+
+                    size_t dependentJoins = 0;
+                    for (const auto& item : IterateSubtree(result.get())) {
+                        dependentJoins += item.Current->Kind == EOperator::DependentJoin;
+                    }
+                    UNIT_ASSERT_VALUES_EQUAL(dependentJoins, correlated ? 1 : 0);
+
+                    // Only a Bool? IN result can be NULL.
+                    const TMapElement* definition = nullptr;
+                    for (const auto& item : IterateSubtree(result.get())) {
+                        if (item.Current != result.get() && item.Current->Kind == EOperator::Map) {
+                            if (const auto* element = CastOperator<TOpMap>(*item.Current).FindOutputElement(call)) {
+                                definition = element;
+                            }
+                        }
+                    }
+                    UNIT_ASSERT(definition);
+                    // The emulation spells the NULL out. With the mark join the call reads the mark as it is.
+                    const bool expectMarkJoin = MarkJoin && correlated;
+                    const bool canBeNull = expectMarkJoin
+                        ? definition->IsColumnAccess()
+                        : !!FindNode(definition->GetExpression().GetExpressionBody(),
+                            [](const TExprNode::TPtr& node) { return node->IsCallable("Nothing"); });
+                    UNIT_ASSERT_VALUES_EQUAL(canBeNull, !exists && nullable);
+
+                    size_t markJoins = 0;
+                    for (const auto& item : IterateSubtree(result.get())) {
+                        markJoins += item.Current->Kind == EOperator::Join && CastOperator<TOpJoin>(*item.Current).IsMarkJoin();
+                    }
+                    UNIT_ASSERT_VALUES_EQUAL(markJoins, expectMarkJoin ? 1 : 0);
+                    NTests::AssertIdInvariants(*result, f.Props);
+                }
+            }
         }
     }
 }

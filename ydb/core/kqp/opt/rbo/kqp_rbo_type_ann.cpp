@@ -50,19 +50,20 @@ bool IsNeededToUpdateOlapReadType(TExprNode::TPtr lambda) {
     return !!FindNode(lambda, [](const TExprNode::TPtr& node) -> bool { return !!TMaybeNode<TKqpOlapProjections>(node); });
 }
 
-void AnnotateLambdaIfNeeded(TExprNode::TPtr& lambda, TRBOContext& ctx) {
-    if (lambda->GetTypeAnn()) {
+void AnnotateExprIfNeeded(TExprNode::TPtr& expr, TRBOContext& ctx) {
+    if (expr->GetTypeAnn()) {
         return;
     }
 
     ctx.TypeAnnTransformer.Rewind();
     TStatus status(TStatus::Ok);
     do {
-        status = ctx.TypeAnnTransformer.Transform(lambda, lambda, ctx.ExprCtx);
+        status = ctx.TypeAnnTransformer.Transform(expr, expr, ctx.ExprCtx);
     // Could we have an infinity loop?
     } while (status == TStatus::Repeat);
 
-    Y_ENSURE(status == TStatus::Ok, "Cannot type annotate lambda in NEW RBO");
+    Y_ENSURE(status == TStatus::Ok,
+        "Cannot type annotate " << (expr && expr->IsLambda() ? "lambda" : "expression") << " in NEW RBO");
 }
 
 TStatus ComputeTypes(TIntrusivePtr<TOpRead> read, TRBOContext& ctx, TPlanProps& props) {
@@ -75,9 +76,13 @@ TStatus ComputeTypes(TIntrusivePtr<TOpRead> read, TRBOContext& ctx, TPlanProps& 
     YQL_ENSURE(table.second->Metadata, "Expected loaded metadata.");
     const auto meta = table.second->Metadata;
 
+    // The OLAP program adds the computed columns to the stored ones, see below.
+    auto storedColumns = read->GetColumns();
+    storedColumns.Subtract(read->GetComputedColumns());
+
     TVector<TCoAtom> columns;
     THashSet<TString> physicalColumns;
-    for (const auto id : read->GetColumns()) {
+    for (const auto id : storedColumns) {
         const auto column = props.InfoUnitRegistry.Get(id).GetColumnName();
         if (physicalColumns.insert(column).second) { // several IDs may fetch one storage column
             columns.push_back(Build<TCoAtom>(ctx.ExprCtx, read->Pos).Value(column).Done());
@@ -94,7 +99,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpRead> read, TRBOContext& ctx, TPlanProps& 
 
     const auto structType = rowType->Cast<TStructExprType>();
     TVector<const TItemExprType*> newItemTypes;
-    for (const auto id : read->GetColumns()) {
+    for (const auto id : storedColumns) {
         const auto* itemType = structType->FindItemType(props.InfoUnitRegistry.Get(id).GetColumnName());
         newItemTypes.push_back(ctx.ExprCtx.MakeType<TItemExprType>(ctx.ExprCtx.GetIndexAsString(id), itemType));
     }
@@ -107,7 +112,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpRead> read, TRBOContext& ctx, TPlanProps& 
             return IGraphTransformer::TStatus::Error;
         }
 
-        AnnotateLambdaIfNeeded(lambda, ctx);
+        AnnotateExprIfNeeded(lambda, ctx);
         Y_ENSURE(lambda->GetTypeAnn(), "Cannot type annotate original filter lambda.");
     }
 
@@ -118,7 +123,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpRead> read, TRBOContext& ctx, TPlanProps& 
             return IGraphTransformer::TStatus::Error;
         }
 
-        AnnotateLambdaIfNeeded(lambda, ctx);
+        AnnotateExprIfNeeded(lambda, ctx);
         Y_ENSURE(lambda->GetTypeAnn(), "Cannot type annotate olap lambda.");
 
         // The OLAP program's row schema already uses ID field names.
@@ -132,6 +137,8 @@ TStatus ComputeTypes(TIntrusivePtr<TOpRead> read, TRBOContext& ctx, TPlanProps& 
 TStatus ComputeTypes(TIntrusivePtr<TOpEmptySource> emptySource, TRBOContext& ctx, TPlanProps& props) {
     TVector<const TItemExprType*> resultItems;
     if (emptySource->Input) {
+        AnnotateExprIfNeeded(emptySource->Input, ctx);
+        Y_ENSURE(emptySource->Input->GetTypeAnn(), "Cannot type annotate EmptySource input");
         const auto* source = emptySource->Input->GetTypeAnn()->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
         for (const auto id : emptySource->GetOutputIUs()) {
             const auto* type = source->FindItemType(props.InfoUnitRegistry.Get(id).GetFullName());
@@ -188,6 +195,10 @@ const TStructExprType* AddSubplanTypes(const TStructExprType* itemType, const TU
         } else {
             if (!props.PgSyntax) {
                 subplanType = ctx.ExprCtx.MakeType<TDataExprType>(EDataSlot::Bool);
+                // A projection returns the IN result, so it keeps the type the query gave it.
+                if (subplanEntry.OptionalResult) {
+                    subplanType = ctx.ExprCtx.MakeType<TOptionalExprType>(subplanType);
+                }
             } else {
                 subplanType = ctx.ExprCtx.MakeType<TPgExprType>(NYql::NPg::LookupType("bool").TypeId);
             }
@@ -220,7 +231,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpFilter> filter, TRBOContext& ctx, TPlanPro
         return IGraphTransformer::TStatus::Error;
     }
 
-    AnnotateLambdaIfNeeded(lambda, ctx);
+    AnnotateExprIfNeeded(lambda, ctx);
 
     const TTypeAnnotationNode* lambdaType = lambda->GetTypeAnn();
     if (!lambdaType) {
@@ -276,7 +287,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpMap> map, TRBOContext& ctx, TPlanProps& pr
             return IGraphTransformer::TStatus::Error;
         }
 
-        AnnotateLambdaIfNeeded(lambda, ctx);
+        AnnotateExprIfNeeded(lambda, ctx);
 
         const TTypeAnnotationNode* lambdaType = lambda->GetTypeAnn();
         Y_ENSURE(lambdaType);
@@ -505,7 +516,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpJoin> join, TRBOContext& ctx) {
             return IGraphTransformer::TStatus::Error;
         }
 
-        AnnotateLambdaIfNeeded(lambda, ctx);
+        AnnotateExprIfNeeded(lambda, ctx);
     }
 
     if (!JoinOutputsRight(join->JoinKind)) {
@@ -516,13 +527,17 @@ TStatus ComputeTypes(TIntrusivePtr<TOpJoin> join, TRBOContext& ctx) {
         rightItemTypes = AddOptional(rightItemTypes, ctx);
     } else if (join->JoinKind == "Right") {
         leftItemTypes = AddOptional(leftItemTypes, ctx);
-    } else if (join->JoinKind == "Full") {
+    } else if (join->JoinKind == "Full" || join->JoinKind == "Exclusion") {
         leftItemTypes = AddOptional(leftItemTypes, ctx);
         rightItemTypes = AddOptional(rightItemTypes, ctx);
     }
 
     structItemTypes.insert(structItemTypes.end(), leftItemTypes.begin(), leftItemTypes.end());
     structItemTypes.insert(structItemTypes.end(), rightItemTypes.begin(), rightItemTypes.end());
+    if (join->MarkOutput) {
+        const auto* markType = ctx.ExprCtx.MakeType<TOptionalExprType>(ctx.ExprCtx.MakeType<TDataExprType>(EDataSlot::Bool));
+        structItemTypes.push_back(ctx.ExprCtx.MakeType<TItemExprType>(ctx.ExprCtx.GetIndexAsString(*join->MarkOutput), markType));
+    }
 
     auto resultStructType = ctx.ExprCtx.MakeType<TStructExprType>(structItemTypes);
     const TTypeAnnotationNode* resultAnn = ctx.ExprCtx.MakeType<TListExprType>(resultStructType);
@@ -560,7 +575,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpLimit> limit, TRBOContext& ctx) {
         return IGraphTransformer::TStatus::Error;
     }
 
-    AnnotateLambdaIfNeeded(lambda, ctx);
+    AnnotateExprIfNeeded(lambda, ctx);
 
     // TODO: Add sanity checks.
     limit->Type = inputType;
@@ -568,8 +583,17 @@ TStatus ComputeTypes(TIntrusivePtr<TOpLimit> limit, TRBOContext& ctx) {
 }
 
 TStatus ComputeTypes(TIntrusivePtr<TOpSort> sort, TRBOContext& ctx) {
-    Y_UNUSED(ctx);
     auto inputType = sort->GetInput()->Type;
+    if (sort->LimitCond) {
+        const auto* structType = inputType->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
+        auto& lambda = sort->LimitCond->Node;
+        if (!UpdateLambdaAllArgumentsTypes(lambda, {structType}, ctx.ExprCtx)) {
+            return IGraphTransformer::TStatus::Error;
+        }
+
+        AnnotateExprIfNeeded(lambda, ctx);
+    }
+
     // TODO: Add sanity checks.
     sort->Type = inputType;
     return TStatus::Ok;
@@ -653,7 +677,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpTableLookup> lookup, TRBOContext& ctx, TPl
             return TStatus::Error;
         }
 
-        AnnotateLambdaIfNeeded(lambda, ctx);
+        AnnotateExprIfNeeded(lambda, ctx);
         if (!lambda->GetTypeAnn()) {
             YQL_CLOG(TRACE, CoreDq) << "Could not infer the lookup join filter lambda type";
             return TStatus::Error;

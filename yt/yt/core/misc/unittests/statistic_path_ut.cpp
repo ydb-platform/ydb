@@ -157,6 +157,25 @@ TEST(TStatisticPathTest, StartsWith)
     EXPECT_FALSE(("A"_L / "B"_L).StartsWith("B"_L));
 }
 
+TEST(TStatisticPathTest, StartsWithBoundaryCases)
+{
+    TStatisticPath emptyPath;
+    EXPECT_TRUE(emptyPath.StartsWith(emptyPath));
+    EXPECT_FALSE(emptyPath.StartsWith("A"_L));
+    EXPECT_FALSE(TStatisticPath("A"_L).StartsWith("B"_L));
+
+    TStatisticPath slashLiteral("A/B"_L);
+    EXPECT_FALSE(slashLiteral.StartsWith("A"_L));
+    EXPECT_TRUE((slashLiteral / "C"_L).StartsWith(slashLiteral));
+
+    for (TChar character : {TChar('\x02'), TChar('\x80'), TChar('\xff')}) {
+        TStatisticPath prefix(TStatisticPathLiteral(std::string("A") + character + "B"));
+        EXPECT_TRUE(prefix.StartsWith(prefix));
+        EXPECT_TRUE((prefix / "C"_L).StartsWith(prefix));
+        EXPECT_FALSE(prefix.StartsWith("A"_L));
+    }
+}
+
 TEST(TStatisticPathTest, EndsWith)
 {
     // Simple suffix.
@@ -202,10 +221,10 @@ TEST(TStatisticPathTest, PopBack)
 
 TEST(TStatisticPathTest, Swap)
 {
-    TStatisticPath a = "A"_L / "BB"_L;
-    TStatisticPath b = "B"_L / "AA"_L;
-    TStatisticPath originalA = a;
-    TStatisticPath originalB = b;
+    auto a = "A"_L / "BB"_L;
+    auto b = "B"_L / "AA"_L;
+    auto originalA = a;
+    auto originalB = b;
 
     a.Swap(b);
     EXPECT_EQ(a, originalB);
@@ -220,7 +239,7 @@ TEST(TStatisticPathTest, Swap)
 
 TEST(TStatisticPathTest, Serialize)
 {
-    TStatisticPath path = "A"_L / "B/C"_L;
+    auto path = "A"_L / "B/C"_L;
     EXPECT_EQ(
         ConvertTo<std::string>(ConvertToYsonString(path)),
         path.Path());
@@ -230,20 +249,20 @@ TEST(TStatisticPathTest, Serialize)
 
 TEST(TStatisticPathTest, Deserialize)
 {
-    TStatisticPath simplePath = "/A/B/C"_SP;
+    auto simplePath = "/A/B/C"_SP;
 
-    TYsonString pathStr = ConvertToYsonString(simplePath.Path());
+    auto pathStr = ConvertToYsonString(simplePath.Path());
     EXPECT_EQ(ConvertTo<TStatisticPath>(pathStr), simplePath);
 
-    TYsonString slashedPathStr = ConvertToYsonString("/A/B/C");
+    auto slashedPathStr = ConvertToYsonString("/A/B/C");
     EXPECT_EQ(ConvertTo<TStatisticPath>(slashedPathStr), simplePath);
 
-    TYsonString invalidPathStr = ConvertToYsonString("abc");
+    auto invalidPathStr = ConvertToYsonString("abc");
     EXPECT_THROW_WITH_SUBSTRING(
         ConvertTo<TStatisticPath>(invalidPathStr),
         "must start with a delimiter");
 
-    TYsonString invalidSlashedPathStr = ConvertToYsonString("/abc/");
+    auto invalidSlashedPathStr = ConvertToYsonString("/abc/");
     EXPECT_THROW_WITH_SUBSTRING(
         ConvertTo<TStatisticPath>(invalidSlashedPathStr),
         "must not end with a delimiter");
@@ -257,8 +276,8 @@ TEST(TStatisticPathTest, SaveLoad)
     TStreamSaveContext saveContext(&stream);
     TStreamLoadContext loadContext(&stream);
 
-    TStatisticPath simplePath1 = "A"_L / "B/C"_L / "X\02YZ"_L;
-    TStatisticPath simplePath2 = "A"_L / "BB"_L;
+    auto simplePath1 = "A"_L / "B/C"_L / "X\02YZ"_L;
+    auto simplePath2 = "A"_L / "BB"_L;
     Save(saveContext, simplePath1);
     Save(saveContext, simplePath2);
     saveContext.Finish();

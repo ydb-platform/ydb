@@ -80,11 +80,13 @@ struct TBlobState {
     TLogoBlobID Id;
     TWholeState Whole;
     ESituation WholeSituation = ESituation::Unknown;  // TODO(cthulhu): Use a specially tailored enum here
+    std::optional<bool> LooksLikePhantom; // phantom check verdict when strategy evaluates it apart from WholeSituation
     TStackVec<TState, TypicalPartsInBlob> Parts;
     TStackVec<TDisk, TypicalDisksInSubring> Disks;
     TVector<TEvBlobStorage::TEvGetResult::TPartMapItem> PartMap;
     size_t BlobIdx;
     bool IsChanged = false;
+    ui32 NeededPartsMask = 0; // complete physical parts requested for replication
 
     void Init(const TLogoBlobID &id, const TBlobStorageGroupInfo &Info);
     void AddNeeded(ui64 begin, ui64 size);
@@ -104,7 +106,8 @@ struct TBlobState {
             const TAccelerationParams& accelerationParams) const;
     TString ToString() const;
     TString ReportProblems(const TBlobStorageGroupInfo& info) const;
-    bool HasWrittenQuorum(const TBlobStorageGroupInfo& info, const TBlobStorageGroupInfo::TGroupVDisks& expired) const;
+    bool HasWrittenQuorum(const TBlobStorageGroupInfo& info, const TBlobStorageGroupInfo::TGroupVDisks& expired,
+            TBlobStorageGroupInfo::EQuorum quorum = TBlobStorageGroupInfo::EQuorum::ReadWrite) const;
     static TString SituationToString(ESituation situation);
     static TString SituationToShortString(ESituation situation);
 };
@@ -208,9 +211,11 @@ struct TBlackboard {
 
     EStrategyOutcome RunStrategies(TLogContext& logCtx, const TStackVec<IStrategy*, 1>& strategies,
             const TAccelerationParams& accelerationParams, TBatchedVec<TFinishedBlob> *finished = nullptr,
-            const TBlobStorageGroupInfo::TGroupVDisks *expired = nullptr);
+            const TBlobStorageGroupInfo::TGroupVDisks *expired = nullptr,
+            TBlobStorageGroupInfo::EQuorum quorum = TBlobStorageGroupInfo::EQuorum::ReadWrite);
     EStrategyOutcome RunStrategy(TLogContext &logCtx, const IStrategy& s, const TAccelerationParams& accelerationParams,
-            TBatchedVec<TFinishedBlob> *finished = nullptr, const TBlobStorageGroupInfo::TGroupVDisks *expired = nullptr);
+            TBatchedVec<TFinishedBlob> *finished = nullptr, const TBlobStorageGroupInfo::TGroupVDisks *expired = nullptr,
+            TBlobStorageGroupInfo::EQuorum quorum = TBlobStorageGroupInfo::EQuorum::ReadWrite);
     TBlobState& GetState(const TLogoBlobID &id, ui32 orderNumber, const char* origin);
     ssize_t AddPartMap(const TLogoBlobID &id, ui32 diskOrderNumber, ui32 requestIndex);
     void ReportPartMapStatus(const TLogoBlobID &id, ssize_t partMapIndex, ui32 responseIndex, NKikimrProto::EReplyStatus status);
@@ -225,7 +230,7 @@ struct TBlackboard {
         }
     }
 
-    void InvalidatePartStates(ui32 orderNumber);
+    void InvalidatePartStates(ui32 orderNumber, TBlobState::ESituation situation = TBlobState::ESituation::Unknown);
 
     void RegisterBlobForPut(const TLogoBlobID& id, size_t blobIdx);
 

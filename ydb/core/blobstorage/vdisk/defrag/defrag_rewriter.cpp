@@ -65,9 +65,9 @@ namespace NKikimr {
 
         void SendNextRead(const TActorContext &ctx) {
             if (RecToReadIdx < Recs.size()) {
-                ctx.Send(DCtx->SkeletonId, new TEvTakeHullSnapshot(false));
+                ctx.Send(DCtx->SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(false));
             } else {
-                ctx.Send(NotifyId, new TEvDefragRewritten(RewrittenRecsCounter, RewrittenBytes));
+                ctx.Send(NotifyId, NActors::NewEvent<TEvDefragRewritten>(RewrittenRecsCounter, RewrittenBytes));
                 Die(ctx);
             }
         }
@@ -80,21 +80,17 @@ namespace NKikimr {
             TLogoBlobsSnapshot::TForwardIterator iter(FullSnap->HullCtx, &FullSnap->LogoBlobsSnap);
             auto& rec = Recs[RecToReadIdx];
             const TLogoBlobID id = rec.LogoBlobId;
-            iter.Seek(id.FullID());
-            if (iter.Valid() && iter.GetCurKey().LogoBlobID() == id.FullID()) {
-                TCheckLocationMerger merger(rec, DCtx->VCtx->Top->GType);
-                iter.PutToMerger(&merger);
-                if (merger.Found) {
-                    const TDiskPart& p = rec.OldDiskPart;
-                    auto msg = std::make_unique<NPDisk::TEvChunkRead>(DCtx->PDiskCtx->Dsk->Owner,
-                        DCtx->PDiskCtx->Dsk->OwnerRound, p.ChunkIdx, p.Offset, p.Size, NPriRead::HullComp, nullptr);
-                    msg->BlobId = id;
-                    DCtx->VCtx->CountDefragCost(*msg);
-                    ctx.Send(DCtx->PDiskCtx->PDiskId, msg.release());
-                    DCtx->DefragMonGroup.DefragBytesRewritten() += p.Size;
-                    RewrittenBytes += p.Size;
-                    return;
-                }
+            TCheckLocationMerger merger(rec, DCtx->VCtx->Top->GType);
+            if (iter.PutExactToMerger(id.FullID(), &merger) && merger.Found) {
+                const TDiskPart& p = rec.OldDiskPart;
+                auto msg = NActors::MakeEventUnique<NPDisk::TEvChunkRead>(DCtx->PDiskCtx->Dsk->Owner,
+                    DCtx->PDiskCtx->Dsk->OwnerRound, p.ChunkIdx, p.Offset, p.Size, NPriRead::HullComp, nullptr);
+                msg->BlobId = id;
+                DCtx->VCtx->CountDefragCost(*msg);
+                ctx.Send(DCtx->PDiskCtx->PDiskId, msg.release());
+                DCtx->DefragMonGroup.DefragBytesRewritten() += p.Size;
+                RewrittenBytes += p.Size;
+                return;
             }
 
             ++RecToReadIdx;
@@ -113,9 +109,9 @@ namespace NKikimr {
                     {"oldDiskPart", rec.OldDiskPart});
                 const TBlobStorageGroupType gtype = DCtx->VCtx->Top->GType;
                 Send(DCtx->SkeletonId,
-                     new TEvRestoreCorruptedBlob(
+                     NActors::NewEvent<TEvRestoreCorruptedBlob>(
                         ctx.Now() + TDuration::Minutes(2),
-                        {TEvRestoreCorruptedBlob::TItem(
+                        std::vector<TEvRestoreCorruptedBlob::TItem>{TEvRestoreCorruptedBlob::TItem(
                             rec.LogoBlobId.FullID(),
                             NMatrix::TVectorType::MakeOneHot(rec.LogoBlobId.PartId() - 1, gtype.TotalPartCount()),
                             gtype,
@@ -176,7 +172,7 @@ namespace NKikimr {
                 SelfVDiskId, true, nullptr, TInstant::Max(), NKikimrBlobStorage::EPutHandleClass::AsyncBlob,
                 DCtx->VCfg->BlobHeaderMode == EBlobHeaderMode::XXH3_64BIT_HEADER, TWriteSource::DefragRewrite);
             writeEvent->RewriteBlob = true;
-            TEventsQuoter::QuoteMessage(DCtx->Throttler, std::make_unique<IEventHandle>(DCtx->SkeletonId, SelfId(), writeEvent.release()),
+            TEventsQuoter::QuoteMessage(DCtx->Throttler, IEventHandle::CreateUnique(DCtx->SkeletonId, SelfId(), writeEvent.release()),
                 msgSize, DCtx->VCfg->DefragThrottlerBytesRate);
         }
 

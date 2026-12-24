@@ -6,7 +6,7 @@ from test_utils import get_config, pytest_generate_sql_tests, SQLRUN_PATH, SQL_F
 
 from yql_utils import get_langver, is_xsqlfail
 
-DEFAULT_LANG_VER = '2025.01'
+DEFAULT_LANG_VER = '2026.01'
 DATA_PATH = yatest.common.source_path('yql/essentials/tests/sql/suites')
 
 
@@ -39,6 +39,7 @@ def get_sql2yql_cmd(suite, case, case_file, out_dir, ansi_lexer, test_format, te
         case_file,
         '--syntax-version=1',
         '--test-antlr4',
+        '--test-parser-ranges',
     ]
 
     if ansi_lexer:

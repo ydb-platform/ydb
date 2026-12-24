@@ -1,9 +1,12 @@
 #include "dq_hash_combine_layout.h"
 
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
+#include <yql/essentials/minikql/mkql_alloc.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
+#include <yql/essentials/public/udf/sanitizer_utils/sanitizer_utils.h>
 #include <yql/essentials/public/udf/udf_type_ops.h>
 
+#include <util/generic/size_literals.h>
 #include <util/system/unaligned_mem.h>
 #include <util/system/yassert.h>
 
@@ -96,6 +99,34 @@ std::optional<size_t> GetStaticUvSizeBound(TType* type) {
 
 } // namespace
 
+size_t GetDqHashCombineArenaPageSize(size_t recordSize, size_t spillRowSize) {
+    constexpr size_t BaseBlock = TAlignedPagePool::POOL_PAGE_SIZE;
+    constexpr size_t MaxBlock = 1_MB;
+    constexpr size_t Overhead = sizeof(TAllocPageHeader) + NUdf::SANITIZER_EXTRA_ALLOCATION_SPACE;
+    constexpr double Tolerance = 0.01;
+
+    // Format reuses the same pages for packed groups and unpacked spill input
+    const size_t required = std::max(recordSize, spillRowSize);
+    if (required > MaxBlock - Overhead) {
+        return required;
+    }
+
+    const auto utilization = [recordSize](size_t block) {
+        const size_t records = (block - Overhead) / recordSize;
+        return static_cast<double>(records * recordSize) / block;
+    };
+    // Each doubled MKQL block fits at least twice as many records
+    for (size_t block = BaseBlock; block < MaxBlock; block *= 2) {
+        if (block - Overhead < required) {
+            continue;
+        }
+        if (recordSize <= BaseBlock - Overhead || utilization(block) + Tolerance >= utilization(MaxBlock)) {
+            return block - Overhead;
+        }
+    }
+    return MaxBlock - Overhead;
+}
+
 std::optional<size_t> TDqHashCombineTupleLayout::EstimateValueMemorySize(const TUnboxedValuePod& value, TType* type) {
     if (!value.HasValue() || value.IsEmbedded() || value.IsInvalid()) {
         return sizeof(TUnboxedValuePod);
@@ -132,8 +163,10 @@ std::optional<size_t> TDqHashCombineTupleLayout::EstimateValueMemorySize(const T
     });
 }
 
-TDqHashCombineTupleLayout::TDqHashCombineTupleLayout(TArrayRef<TType* const> types)
+TDqHashCombineTupleLayout::TDqHashCombineTupleLayout(TArrayRef<TType* const> types,
+    const std::vector<bool>& nativeStrings, TArrayRef<const ui32> avgStates, const THolderFactory* holderFactory)
     : Types(types.begin(), types.end())
+    , HolderFactory(holderFactory)
 {
     Items.reserve(types.size());
     ui32 optionalNativeCount = 0;
@@ -161,6 +194,21 @@ TDqHashCombineTupleLayout::TDqHashCombineTupleLayout(TArrayRef<TType* const> typ
         }
 
         EStorage storage = !nestedOptional && type->IsData() && slot ? GetStorage(*slot) : EStorage::Unboxed;
+        if (!nativeStrings.empty() && nativeStrings.at(i)) {
+            MKQL_ENSURE(!nestedOptional && type->IsData() && slot &&
+                (*slot == EDataSlot::String || *slot == EDataSlot::Utf8), "Invalid native string type");
+            storage = EStorage::String;
+        }
+        if (std::find(avgStates.begin(), avgStates.end(), i) != avgStates.end()) {
+            MKQL_ENSURE(HolderFactory && type->IsTuple(), "Native AVG requires a tuple and a holder factory");
+            const auto* tuple = AS_TYPE(TTupleType, type);
+            MKQL_ENSURE(tuple->GetElementsCount() == 2 && tuple->GetElementType(0)->IsData() && tuple->GetElementType(1)->IsData() &&
+                AS_TYPE(TDataType, tuple->GetElementType(1))->GetSchemeType() == NUdf::TDataType<ui64>::Id,
+                "Native AVG requires a sum and Uint64 count");
+            slot = *AS_TYPE(TDataType, tuple->GetElementType(0))->GetDataSlot();
+            MKQL_ENSURE(slot == EDataSlot::Double || slot == EDataSlot::Decimal, "Unexpected native AVG sum type");
+            storage = EStorage::Avg;
+        }
         TItem item{
             .LogicalIndex = i,
             .Offset = 0,
@@ -170,11 +218,13 @@ TDqHashCombineTupleLayout::TDqHashCombineTupleLayout(TArrayRef<TType* const> typ
         };
         switch (storage) {
             case EStorage::Unboxed: ++UnboxedCount; break;
+            case EStorage::String: ++StringCount; break;
             case EStorage::Native64: ++Native64Count; break;
             case EStorage::Native32: ++Native32Count; break;
             case EStorage::Native16: ++Native16Count; break;
+            case EStorage::Avg: ++AvgCount; break;
         }
-        if (optional && storage != EStorage::Unboxed) {
+        if (optional && storage != EStorage::Unboxed && storage != EStorage::String) {
             item.ValidityOffset = sizeof(ui32) * (optionalNativeCount / 32);
             item.ValidityMask = ui32{1} << (optionalNativeCount % 32);
             ++optionalNativeCount;
@@ -187,13 +237,17 @@ TDqHashCombineTupleLayout::TDqHashCombineTupleLayout(TArrayRef<TType* const> typ
     });
 
     ValidityWordCount = (optionalNativeCount + 31) / 32;
-    const size_t native64Offset = UnboxedCount * sizeof(TUnboxedValuePod);
+    const size_t native64Offset = UnboxedCount * sizeof(TUnboxedValuePod) + StringCount * sizeof(TDqHashCombineString);
     ValidityOffset = native64Offset + Native64Count * sizeof(ui64);
     const size_t native32Offset = ValidityOffset + ValidityWordCount * sizeof(ui32);
     const size_t native16Offset = native32Offset + Native32Count * sizeof(ui32);
     Size = native16Offset + Native16Count * sizeof(ui16);
+    if (AvgCount) {
+        Size = AlignUp<size_t>(Size, sizeof(ui64));
+    }
 
     size_t unboxed = 0;
+    size_t string = 0;
     size_t native64 = 0;
     size_t native32 = 0;
     size_t native16 = 0;
@@ -205,6 +259,9 @@ TDqHashCombineTupleLayout::TDqHashCombineTupleLayout(TArrayRef<TType* const> typ
             case EStorage::Unboxed:
                 item.Offset = unboxed++ * sizeof(TUnboxedValuePod);
                 break;
+            case EStorage::String:
+                item.Offset = UnboxedCount * sizeof(TUnboxedValuePod) + string++ * sizeof(TDqHashCombineString);
+                break;
             case EStorage::Native64:
                 item.Offset = native64Offset + native64++ * sizeof(ui64);
                 break;
@@ -214,6 +271,10 @@ TDqHashCombineTupleLayout::TDqHashCombineTupleLayout(TArrayRef<TType* const> typ
             case EStorage::Native16:
                 item.Offset = native16Offset + native16++ * sizeof(ui16);
                 break;
+            case EStorage::Avg:
+                item.Offset = Size;
+                Size = item.AvgCountOffset() + sizeof(ui64);
+                break;
         }
     }
     LogicalItems = Items;
@@ -222,9 +283,58 @@ TDqHashCombineTupleLayout::TDqHashCombineTupleLayout(TArrayRef<TType* const> typ
     });
 }
 
+void TDqHashCombineTupleLayout::PackAvg(const TItem& item, const TUnboxedValuePod& value, void* storage) const {
+    if (item.Optional && !value) {
+        auto* word = static_cast<char*>(storage) + item.ValidityOffset;
+        WriteUnaligned<ui32>(word, ReadUnaligned<ui32>(word) & ~item.ValidityMask);
+        return;
+    }
+    MKQL_ENSURE(value, "Empty value for required native AVG state");
+    const auto sum = value.GetElement(0);
+    const ui64 count = value.GetElement(1).Get<ui64>();
+    auto* payload = static_cast<char*>(storage) + item.Offset;
+    if (item.DataSlot == EDataSlot::Decimal) {
+        WriteUnaligned<TUnboxedValuePod>(payload, sum);
+    } else {
+        WriteUnaligned<double>(payload, sum.Get<double>());
+    }
+    WriteUnaligned<ui64>(static_cast<char*>(storage) + item.AvgCountOffset(), count);
+    if (item.Optional) {
+        SetPresent(storage, item);
+    }
+}
+
+TUnboxedValue TDqHashCombineTupleLayout::UnpackAvg(const TItem& item, const void* storage) const {
+    if (item.Optional && !IsPresent(storage, item)) {
+        return {};
+    }
+    TUnboxedValue* values = nullptr;
+    TUnboxedValue result = HolderFactory->CreateDirectArrayHolder(2, values);
+    values[0] = item.ReadAvgSum(storage);
+    values[1] = TUnboxedValuePod(ReadUnaligned<ui64>(static_cast<const char*>(storage) + item.AvgCountOffset()));
+    return result;
+}
+
 void TDqHashCombineTupleLayout::CopyWithRefs(const void* source, void* destination) const {
     std::memcpy(destination, source, Size);
-    auto* values = static_cast<TUnboxedValuePod*>(destination);
+    AcquireReferences(destination);
+}
+
+void TDqHashCombineTupleLayout::AcquireReferences(void* storage) const {
+    auto* strings = reinterpret_cast<TDqHashCombineString*>(static_cast<char*>(storage) + UnboxedCount * sizeof(TUnboxedValuePod));
+    size_t copied = 0;
+    try {
+        for (; copied < StringCount; ++copied) {
+            strings[copied] = strings[copied].Copy();
+        }
+    } catch (...) {
+        for (size_t i = 0; i < copied; ++i) {
+            strings[i].Destroy();
+        }
+        Clear(storage);
+        throw;
+    }
+    auto* values = static_cast<TUnboxedValuePod*>(storage);
     for (size_t i = 0; i < UnboxedCount; ++i) {
         values[i].Ref();
     }
@@ -233,37 +343,35 @@ void TDqHashCombineTupleLayout::CopyWithRefs(const void* source, void* destinati
 void TDqHashCombineTupleLayout::UnpackCopy(const void* storage, TArrayRef<TUnboxedValue> values) const {
     Y_ABORT_UNLESS(values.size() == Items.size());
     for (const auto& item : Items) {
-        if (item.Storage == EStorage::Unboxed) {
-            values[item.LogicalIndex] = *reinterpret_cast<const TUnboxedValuePod*>(
-                static_cast<const char*>(storage) + item.Offset);
-        } else if (item.Storage == EStorage::Native64) {
-            values[item.LogicalIndex] = UnpackNativeItem<ui64>(item, storage);
-        } else if (item.Storage == EStorage::Native32) {
-            values[item.LogicalIndex] = UnpackNativeItem<ui32>(item, storage);
-        } else {
-            values[item.LogicalIndex] = UnpackNativeItem<ui16>(item, storage);
-        }
+        values[item.LogicalIndex] = CopyItem(storage, item);
     }
 }
 
-void TDqHashCombineTupleLayout::Clear(void* storage) const {
-    if (UnboxedCount) {
-        std::memset(storage, 0, UnboxedCount * sizeof(TUnboxedValuePod));
+void TDqHashCombineTupleLayout::Clear(void* storage) const noexcept {
+    if (UnboxedCount || StringCount) {
+        std::memset(storage, 0, UnboxedCount * sizeof(TUnboxedValuePod) + StringCount * sizeof(TDqHashCombineString));
     }
     if (ValidityWordCount) {
         std::memset(static_cast<char*>(storage) + ValidityOffset, 0, ValidityWordCount * sizeof(ui32));
     }
 }
 
-void TDqHashCombineTupleLayout::Destroy(void* storage) const {
+void TDqHashCombineTupleLayout::Destroy(void* storage) const noexcept {
     auto* values = static_cast<TUnboxedValuePod*>(storage);
     for (size_t i = 0; i < UnboxedCount; ++i) {
         values[i].UnRef();
         values[i] = TUnboxedValuePod{};
     }
+    auto* strings = reinterpret_cast<TDqHashCombineString*>(values + UnboxedCount);
+    for (size_t i = 0; i < StringCount; ++i) {
+        strings[i].Destroy();
+    }
 }
 
 std::optional<size_t> TDqHashCombineTupleLayout::GetStaticExternalMemorySize() const {
+    if (StringCount) {
+        return {};
+    }
     size_t result = 0;
     for (const auto& item : Items) {
         if (item.Storage != EStorage::Unboxed) {
@@ -281,6 +389,13 @@ std::optional<size_t> TDqHashCombineTupleLayout::GetStaticExternalMemorySize() c
 std::optional<size_t> TDqHashCombineTupleLayout::EstimateExternalMemorySize(const void* storage) const {
     size_t result = 0;
     for (const auto& item : Items) {
+        if (item.Storage == EStorage::String) {
+            const auto& string = GetString(storage, item.LogicalIndex);
+            if (string.IsExternal()) {
+                result += AlignUp<size_t>(string.AsStringRef().Size(), MKQL_ALIGNMENT);
+            }
+            continue;
+        }
         if (item.Storage != EStorage::Unboxed) {
             continue;
         }

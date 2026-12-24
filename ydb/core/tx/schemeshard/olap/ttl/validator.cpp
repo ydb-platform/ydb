@@ -42,6 +42,10 @@ bool TTTLValidator::ValidateColumnTableTtl(const NKikimrSchemeOp::TColumnDataLif
         errors.AddError(Sprintf("Cannot enable TTL on dropped column: '%s'", colName.data()));
         return false;
     }
+    if (column->GetDefaultValue().GetValue()) {
+        errors.AddError("Default value is not supported for the TTL column");
+        return false;
+    }
 
     if (ttl.HasExpireAfterBytes()) {
         errors.AddError("TTL with eviction by size is not supported yet");
@@ -77,6 +81,12 @@ bool TTTLValidator::ValidateColumnTableTtl(const NKikimrSchemeOp::TColumnDataLif
         errors.AddError(errStr);
         return false;
     }
+    for (const auto& tier : ttl.GetTiers()) {
+        if (tier.HasMoveToTier()) {
+            errors.AddError("MoveToTier is supported only for row tables");
+            return false;
+        }
+    }
     if (!AppDataVerified().FeatureFlags.GetEnableTieringInColumnShard()) {
         for (const auto& tier : ttl.GetTiers()) {
             if (tier.HasEvictToExternalStorage()) {
@@ -92,10 +102,6 @@ bool TTTLValidator::ValidateColumnTableTtl(const NKikimrSchemeOp::TColumnDataLif
         } else {
             for (auto&& [_, i] : indexes.GetIndexes()) {
                 auto proto = i.GetIndexMeta().SerializeToProto();
-                if (proto.HasMaxIndex() && proto.GetMaxIndex().GetColumnId() == column->GetId()) {
-                    correct = true;
-                    break;
-                }
                 if (proto.HasMinMaxIndex() && proto.GetMinMaxIndex().GetColumnId() == column->GetId()) {
                     const TString& storageId = proto.GetStorageId();
                     if (storageId != NKikimr::NOlap::NBlobOperations::TGlobal::LocalMetadataStorageId || proto.GetInheritPortionStorage()) {
@@ -147,7 +153,7 @@ bool TTTLValidator::ValidateColumnTableTtl(const NKikimrSchemeOp::TColumnDataLif
         }
         {
             auto* findExternalDataSource = context.SS->ExternalDataSources.FindPtr(tierPath->PathId);
-            AFL_VERIFY(findExternalDataSource);
+            YDB_LOG_VERIFY(findExternalDataSource);
             NKikimrSchemeOp::TExternalDataSourceDescription proto;
             (*findExternalDataSource)->FillProto(proto, false);
             if (auto status = NColumnShard::NTiers::TTierConfig().DeserializeFromProto(proto); status.IsFail()) {

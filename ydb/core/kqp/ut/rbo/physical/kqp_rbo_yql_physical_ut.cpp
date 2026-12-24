@@ -20,8 +20,9 @@
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 #include <ydb/library/aclib/aclib.h>
 #include <yql/essentials/core/pg_settings/guc_settings.h>
@@ -102,6 +103,7 @@ void CollectCallableNodes(const TExprNode::TPtr& node, TStringBuf callableName, 
 void TestMultiConsumer(bool columnTables) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
@@ -183,6 +185,7 @@ void RunReplicateAggregationQueries(bool columnTables, const TString& table, con
     NKikimrConfig::TAppConfig appConfig;
     auto* config = appConfig.MutableTableServiceConfig();
     config->SetEnableNewRBO(true);
+    config->SetEnableFallbackOnRowTables(false);
     config->SetEnableFallbackToYqlOptimizer(false);
     config->SetAllowOlapDataQuery(true);
     TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
@@ -312,6 +315,7 @@ void TestMixedDistinctAggregationBeforeHashShuffle(bool columnTables) {
 void TestBlockHashCombine(bool columnTables) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
     appConfig.MutableTableServiceConfig()->SetDqHashOperatorsUseBlocks(true);
@@ -620,7 +624,6 @@ TPreparedQueryHolder::TConstPtr CompilePreparedQuery(TKikimrRunner& kikimr, cons
             TMaybe<TKqpQueryId>(std::move(queryId)),
             /*keepInCache*/ false,
             /*isQueryActionPrepare*/ false,
-            /*perStatementResult*/ false,
             /*deadline*/ TInstant::Max(),
             /*dbCounters*/ nullptr,
             std::make_shared<TGUCSettings>(),
@@ -637,9 +640,10 @@ TPreparedQueryHolder::TConstPtr CompilePreparedQuery(TKikimrRunner& kikimr, cons
     return response->Get()->CompileResult->PreparedQuery;
 }
 
-std::pair<TString, TString> ExplainHashCompatibilityQueryWithAst(const TVector<TString>& tables, const TString& query, bool blockChannelsAuto = false) {
+TKikimrSettings MakeHashCompatibilitySettings(const TVector<TString>& tables, bool blockChannelsAuto = false) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
     appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -654,7 +658,11 @@ std::pair<TString, TString> ExplainHashCompatibilityQueryWithAst(const TVector<T
 
     auto settings = NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false);
     settings.SetKqpSettings({MakeHashCompatibilityStatsSetting(tables)});
-    TKikimrRunner kikimr(settings);
+    return settings;
+}
+
+std::pair<TString, TString> ExplainHashCompatibilityQueryWithAst(const TVector<TString>& tables, const TString& query, bool blockChannelsAuto = false) {
+    TKikimrRunner kikimr(MakeHashCompatibilitySettings(tables, blockChannelsAuto));
 
     auto tableClient = kikimr.GetTableClient();
     auto tableSession = tableClient.CreateSession().GetValueSync().GetSession();
@@ -685,6 +693,41 @@ using namespace NYqlTests;
 
 Y_UNIT_TEST_SUITE(KqpRboYql) {
 
+    Y_UNIT_TEST_TWIN(StreamWriteForPredicateDml, Enabled) {
+        NKikimrConfig::TAppConfig config;
+        auto& tableService = *config.MutableTableServiceConfig();
+        tableService.SetEnableNewRBO(true);
+        DisableRowTableDmlFallbacks(tableService);
+        tableService.SetEnableStreamWrite(Enabled);
+        TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto schema = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE A (k Uint64 NOT NULL, v Uint64, PRIMARY KEY (k));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+        auto checkStreamWrite = [&](const TString& query, bool expected) {
+            const auto prepared = CompilePreparedQuery(kikimr, query);
+            size_t sinkCount = 0;
+            for (const auto& tx : prepared->GetPhysicalQuery().GetTransactions()) {
+                for (const auto& stage : tx.GetStages()) {
+                    for (const auto& sink : stage.GetSinks()) {
+                        const auto& internalSink = sink.GetInternalSink();
+                        UNIT_ASSERT_C(internalSink.HasTableSinkSettings(), query);
+                        UNIT_ASSERT_VALUES_EQUAL_C(internalSink.GetTableSinkSettings().GetEnableStreamWrite(), expected, query);
+                        ++sinkCount;
+                    }
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(sinkCount, 1, query);
+        };
+
+        checkStreamWrite("UPDATE A SET v = 8ul WHERE v = 7ul;", Enabled);
+        checkStreamWrite("DELETE FROM A WHERE v = 7ul;", Enabled);
+        checkStreamWrite("UPSERT INTO A SELECT k, v + 1ul AS v FROM A WHERE v = 7ul;", false);
+        checkStreamWrite("DELETE FROM A ON SELECT k FROM A WHERE v = 7ul;", false);
+    }
+
     Y_UNIT_TEST_TWIN(MultiConsumer, ColumnStore) {
         TestMultiConsumer(ColumnStore);
     }
@@ -692,6 +735,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(MultiConsumerRowStorageSourceProducesDqPhyStage) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
 
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
@@ -809,6 +853,63 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    Y_UNIT_TEST(HashPropagationAcrossSharedMaps) {
+        using EHash = NYql::NDq::EHashShuffleFuncType;
+        NTests::TIdTestContext f;
+        f.Config->HashShuffleFuncType = EHash::HashV1;
+        const auto id = f.Id("id");
+        auto root = f.Root(f.Read({id}), {});
+        auto& graph = root->PlanProps.StageGraph;
+        const auto& scan = graph.AddSourceStage(NYql::EStorageType::ColumnStorage);
+        const auto& upstream = graph.AddStage();
+        const auto& shared = graph.AddStage();
+        const auto& sibling = graph.AddStage();
+        const auto& join = graph.AddStage();
+        const auto shuffle = [&](const TStage& from, const TStage& to) -> const TStageEdge& {
+            return graph.Connect(from, to, MakeIntrusive<TShuffleConnection>(TOrderedIUs<>{id}, graph.AllocateOutput(from)));
+        };
+        const auto& before = shuffle(scan, upstream);
+        const auto& intoShared = shuffle(upstream, shared);
+        const auto& intoSibling = shuffle(upstream, sibling);
+        graph.Connect(shared, sibling, MakeIntrusive<TMapConnection>(graph.AllocateOutput(shared)));
+        graph.Connect(shared, join, MakeIntrusive<TMapConnection>(graph.AllocateOutput(shared)));
+        graph.Connect(scan, join, MakeIntrusive<TMapConnection>(graph.AllocateOutput(scan)));
+
+        // The scan constrains the join, then the shared producer and its other
+        // consumer. The intervening shuffle isolates the upstream stage.
+        TPropagateHashFuncStage().RunStage(*root, f.RboCtx);
+        const auto hash = [](const TStageEdge& edge) {
+            return dynamic_cast<const TShuffleConnection&>(edge.Connection()).HashFuncType;
+        };
+        UNIT_ASSERT(hash(before) == EHash::HashV1);
+        UNIT_ASSERT(hash(intoShared) == EHash::ColumnShardHashV1);
+        UNIT_ASSERT(hash(intoSibling) == EHash::ColumnShardHashV1);
+    }
+
+    Y_UNIT_TEST(ShuffleEliminationJoinOutputPartitioning) {
+        NTests::TIdTestContext f;
+        const auto leftKey = f.Id("leftKey"), rightKey = f.Id("rightKey");
+        struct TCase {
+            TString Kind;
+            TOrderedIUs<> Expected;
+        };
+        for (const auto& testCase : TVector<TCase>{
+                {"Left", {leftKey}},
+                {"Right", {rightKey}},
+                {"Full", {}},
+                {"Exclusion", {}}}) {
+            auto left = f.Read({leftKey});
+            auto right = f.Read({rightKey});
+            left->Props.Metadata.emplace().ColumnsCount = 1;
+            right->Props.Metadata.emplace().ColumnsCount = 1;
+            auto join = MakeIntrusive<TOpJoin>(std::move(left), std::move(right), f.Pos,
+                testCase.Kind, TPairedIUs{{leftKey, rightKey}});
+            join->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+            join->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT_C(join->Props.Metadata->ShuffledByColumns == testCase.Expected, testCase.Kind);
+        }
+    }
+
     Y_UNIT_TEST(DistinctShuffleEliminationPreservesRenamedKeys) {
         NTests::TIdTestContext f;
         const auto id = f.Id(), k = f.Id(), intermediateId = f.Id(), intermediateK = f.Id();
@@ -903,19 +1004,20 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         TAssignStagesStage().RunStage(*root, f.RboCtx);
         const auto sourceStage = *op->GetInput()->Props.StageId;
         const auto aggregateStage = *op->Props.StageId;
-        const auto& connections = root->PlanProps.StageGraph.GetConnections(sourceStage, aggregateStage);
+        const auto& connections = root->PlanProps.StageGraph.EdgesBetween(root->PlanProps.StageGraph.GetStage(sourceStage), root->PlanProps.StageGraph.GetStage(aggregateStage));
         UNIT_ASSERT_VALUES_EQUAL(connections.size(), 1);
-        UNIT_ASSERT(IsConnection<TShuffleConnection>(connections.front()));
-        UNIT_ASSERT(static_cast<const TShuffleConnection&>(*connections.front()).Keys == (TOrderedIUs<>{k, id}));
+        UNIT_ASSERT(IsConnection<TShuffleConnection>(connections.front()->Connection()));
+        UNIT_ASSERT(static_cast<const TShuffleConnection&>(connections.front()->Connection()).Keys == (TOrderedIUs<>{k, id}));
 
         TPropagateAggregateThroughStageRule rule;
         UNIT_ASSERT(rule.MatchAndApply(root->MutableChild(0), f.RboCtx, root->PlanProps));
         auto& final = CastOperator<TOpAggregate>(*root->GetInput());
+        root->ComputeParents();
         UNIT_ASSERT(rule.MatchAndApply(final.MutableChild(0), f.RboCtx, root->PlanProps));
         const auto& partial = CastOperator<TOpAggregate>(*final.GetInput());
-        const auto& shuffled = root->PlanProps.StageGraph.GetConnections(sourceStage, aggregateStage).front();
-        UNIT_ASSERT(IsConnection<TShuffleConnection>(shuffled));
-        UNIT_ASSERT(static_cast<const TShuffleConnection&>(*shuffled).Keys == final.GetKeyColumns());
+        const auto* shuffled = root->PlanProps.StageGraph.EdgesBetween(root->PlanProps.StageGraph.GetStage(sourceStage), root->PlanProps.StageGraph.GetStage(aggregateStage)).front();
+        UNIT_ASSERT(IsConnection<TShuffleConnection>(shuffled->Connection()));
+        UNIT_ASSERT(static_cast<const TShuffleConnection&>(shuffled->Connection()).Keys == final.GetKeyColumns());
         UNIT_ASSERT(partial.GetAggregationTraits().At(final.GetKeyColumns().Items()[0]).Input == k);
         UNIT_ASSERT(partial.GetAggregationTraits().At(final.GetKeyColumns().Items()[1]).Input == id);
     }
@@ -934,12 +1036,13 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto* mergePtr = merge.get();
         auto root = f.Root(std::move(merge), {{output, "a"}});
         auto& graph = root->PlanProps.StageGraph;
-        const auto producerStage = graph.AddStage(), unionStage = graph.AddStage();
-        hub->GetInput()->Props.StageId = producerStage;
-        leftPtr->Props.StageId = rightPtr->Props.StageId = producerStage;
-        mergePtr->Props.StageId = unionStage;
-        graph.Connect(producerStage, unionStage, MakeIntrusive<TMergeConnection>(TSortIUs{{b, {true, true}}}, 0));
-        graph.Connect(producerStage, unionStage, MakeIntrusive<TShuffleConnection>(TOrderedIUs<>{rightC}, 1));
+        const auto& producerStage = graph.AddStage();
+        const auto& unionStage = graph.AddStage();
+        hub->GetInput()->Props.StageId = producerStage.Id();
+        leftPtr->Props.StageId = rightPtr->Props.StageId = producerStage.Id();
+        mergePtr->Props.StageId = unionStage.Id();
+        root->PlanProps.BindStageInput(*mergePtr, 0, graph.Connect(producerStage, unionStage, MakeIntrusive<TMergeConnection>(TSortIUs{{b, {true, true}}}, 0)));
+        root->PlanProps.BindStageInput(*mergePtr, 1, graph.Connect(producerStage, unionStage, MakeIntrusive<TShuffleConnection>(TOrderedIUs<>{rightC}, 1)));
         ComputePlanLiveness(*root);
         UNIT_ASSERT(GetLiveOut(leftPtr) == (TUnorderedIUs{a, b}));
         UNIT_ASSERT(GetLiveOut(rightPtr) == (TUnorderedIUs{rightA, rightC}));
@@ -960,7 +1063,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             f.Config->OptShuffleEliminationForAggregation = testCase.AggregateShuffleEliminationEnabled;
             const auto id = f.Id(), k = f.Id(), payload = f.Id(), result = f.Id();
             auto read = f.Read({id, k, payload});
-            const auto inputStage = f.Props.StageGraph.AddSourceStage(NYql::EStorageType::ColumnStorage);
+            const auto inputStage = f.Props.StageGraph.AddSourceStage(NYql::EStorageType::ColumnStorage).Id();
             read->Props.StageId = inputStage;
             read->StorageType = NYql::EStorageType::ColumnStorage;
             read->Props.Metadata.emplace();
@@ -974,19 +1077,19 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             auto root = f.Root(std::move(aggregate), {{result, "sum"}});
             TAssignStagesStage().RunStage(*root, f.RboCtx);
             const auto aggregateStage = *agg->Props.StageId;
-            const auto& connections = root->PlanProps.StageGraph.GetConnections(inputStage, aggregateStage);
+            const auto& connections = root->PlanProps.StageGraph.EdgesBetween(root->PlanProps.StageGraph.GetStage(inputStage), root->PlanProps.StageGraph.GetStage(aggregateStage));
             UNIT_ASSERT_VALUES_EQUAL(connections.size(), 1);
             if (testCase.EliminateShuffle) {
                 UNIT_ASSERT(agg->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{id});
-                UNIT_ASSERT(IsConnection<TMapConnection>(connections.front()));
+                UNIT_ASSERT(IsConnection<TMapConnection>(connections.front()->Connection()));
                 UNIT_ASSERT(TPropagateAggregateThroughStageRule().MatchAndApply(root->MutableChild(0), f.RboCtx, root->PlanProps));
                 UNIT_ASSERT_VALUES_EQUAL(*root->GetInput()->Props.StageId, inputStage);
-                const auto& after = root->PlanProps.StageGraph.GetConnections(inputStage, aggregateStage);
+                const auto& after = root->PlanProps.StageGraph.EdgesBetween(root->PlanProps.StageGraph.GetStage(inputStage), root->PlanProps.StageGraph.GetStage(aggregateStage));
                 UNIT_ASSERT_VALUES_EQUAL(after.size(), 1);
-                UNIT_ASSERT(IsConnection<TMapConnection>(after.front()));
+                UNIT_ASSERT(IsConnection<TMapConnection>(after.front()->Connection()));
             } else {
                 UNIT_ASSERT(agg->Props.Metadata->ShuffledByColumns.Items().empty());
-                UNIT_ASSERT(IsConnection<TShuffleConnection>(connections.front()));
+                UNIT_ASSERT(IsConnection<TShuffleConnection>(connections.front()->Connection()));
             }
         }
     }
@@ -1066,6 +1169,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(PropagateLimitThroughStages) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
@@ -1174,6 +1278,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(PropagateTopSortThroughStages) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
@@ -1322,7 +1427,10 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                     .ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::SUCCESS);
             auto ast = *result.GetStats()->GetAst();
-            UNIT_ASSERT_VALUES_EQUAL(CountNumberOfCallables(ast, "SortBlocks"), 1);
+            // A full sort runs on blocks. A top-N stays narrow, because the block kernel reserves memory for its count up front.
+            const bool isTopSort = query.find("limit") != std::string::npos;
+            UNIT_ASSERT_VALUES_EQUAL(CountNumberOfCallables(ast, "SortBlocks"), isTopSort ? 0 : 1);
+            UNIT_ASSERT_VALUES_EQUAL(CountNumberOfCallables(ast, "TopSort"), isTopSort ? 1 : 0);
             UNIT_ASSERT_VALUES_EQUAL(CountNumberOfCallables(ast, "DqCnMerge"), 1);
 
             result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(), NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Execute))
@@ -1331,9 +1439,719 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(LimitZero, PhysicalStagePeephole) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBOPhysicalStagePeephole(PhysicalStagePeephole);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(true));
+        auto client = kikimr.GetQueryClient();
+        const auto before = GetNewRBOCompileCounters(kikimr);
+
+        const auto result = client.ExecuteQuery(R"(
+            PRAGMA YqlSelect = "force";
+            SELECT 42 AS value LIMIT 0;
+        )", NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        const auto& rows = result.GetResultSet(0);
+        UNIT_ASSERT_VALUES_EQUAL(rows.RowsCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta()[0].Name, "value");
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta()[0].Type.ToString(), "Int32");
+
+        const auto joined = client.ExecuteQuery(R"(
+            PRAGMA YqlSelect = "force";
+            SELECT l.Value AS lhs, r.Value AS rhs, l.Key AS id
+            FROM `/Root/KeyValue` AS l LEFT JOIN `/Root/KeyValue2` AS r ON l.Value = r.Value
+            LIMIT 0;
+        )", NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(joined.IsSuccess(), joined.GetIssues().ToString());
+        const auto& empty = joined.GetResultSet(0);
+        UNIT_ASSERT_VALUES_EQUAL(empty.RowsCount(), 0);
+        const auto& columns = empty.GetColumnsMeta();
+        UNIT_ASSERT_VALUES_EQUAL(columns.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(columns[0].Name, "lhs");
+        UNIT_ASSERT_VALUES_EQUAL(columns[0].Type.ToString(), "String?");
+        UNIT_ASSERT_VALUES_EQUAL(columns[1].Name, "rhs");
+        UNIT_ASSERT_VALUES_EQUAL(columns[1].Type.ToString(), "String?");
+        UNIT_ASSERT_VALUES_EQUAL(columns[2].Name, "id");
+        UNIT_ASSERT_VALUES_EQUAL(columns[2].Type.ToString(), "Uint64?");
+
+        const auto count = client.ExecuteQuery(R"(
+            PRAGMA YqlSelect = "force";
+            SELECT COUNT(*) FROM (SELECT * FROM `/Root/KeyValue` LIMIT 0);
+        )", NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(count.IsSuccess(), count.GetIssues().ToString());
+        CompareYson("[[0u]]", FormatResultSetYson(count.GetResultSet(0)));
+
+        const auto after = GetNewRBOCompileCounters(kikimr);
+        UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + 3);
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+    }
+
+    Y_UNIT_TEST_TWIN(LimitZeroSubqueries, Spilling) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto& config = *appConfig.MutableTableServiceConfig();
+        config.SetEnableNewRBO(true);
+        config.SetEnableFallbackOnRowTables(false);
+        config.SetEnableFallbackToYqlOptimizer(false);
+        config.SetDefaultLangVer(NYql::GetMaxLangVersion());
+        config.SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+        config.SetEnableQueryServiceSpilling(Spilling);
+        NKikimrKqp::TKqpSetting spilling;
+        spilling.SetName("_KqpEnableSpilling");
+        spilling.SetValue(Spilling ? "true" : "false");
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetKqpSettings({spilling}).SetWithSampleTables(true));
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto before = GetNewRBOCompileCounters(kikimr);
+
+        const auto check = [&](const TString& sql, const TString& expected) {
+            const TString query = "PRAGMA YqlSelect = 'force'; " + sql;
+            const auto plan = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+            UNIT_ASSERT_C(plan.IsSuccess(), plan.GetIssues().ToString() << query);
+            const TString ast(*plan.GetStats()->GetAst());
+            UNIT_ASSERT_C(!ast.Contains("/Root/KeyValue2") && !ast.Contains("WideTopSort") &&
+                !ast.Contains("Window") && !ast.Contains("RowNumber"), query << " AST: " << ast);
+            const auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString() << query);
+            CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)));
+        };
+
+        // A correlated limit must disappear before decorrelation creates a per-key window.
+        check(R"(
+            SELECT COUNT(*) FROM `/Root/KeyValue` AS l
+            WHERE EXISTS (SELECT r.Key FROM `/Root/KeyValue2` AS r
+                          WHERE r.Value = l.Value ORDER BY r.Key LIMIT 0);
+        )", "[[0u]]");
+        check(R"(
+            SELECT COUNT(*) FROM `/Root/KeyValue` AS l
+            WHERE NOT EXISTS (SELECT r.Key FROM `/Root/KeyValue2` AS r
+                              WHERE r.Value = l.Value LIMIT 0 OFFSET 2);
+        )", "[[2u]]");
+        check(R"(
+            SELECT (SELECT r.Key FROM `/Root/KeyValue2` AS r WHERE r.Value = l.Value LIMIT 0) AS v
+            FROM `/Root/KeyValue` AS l;
+        )", "[[#];[#]]");
+        // Removing the first consumer must leave the shared producer available to the second.
+        check(R"(
+            $shared = (SELECT Key FROM `/Root/KeyValue`);
+            $empty = (SELECT Key FROM $shared LIMIT 0);
+            SELECT SUM(Key) FROM (SELECT * FROM $empty UNION ALL SELECT * FROM $shared);
+        )", "[[[3u]]]");
+
+        const auto after = GetNewRBOCompileCounters(kikimr);
+        UNIT_ASSERT(after.first >= before.first + 4);
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+    }
+
+    Y_UNIT_TEST(LimitWithOffset) {
+        // Column-shard schema caches are process-wide and keyed by path ID, which every new runner reuses,
+        // and earlier tests have these columns in a different primary key.
+        NOlap::TSchemaCachesManager::DropCaches();
+
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
+
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto dbSession = db.CreateSession().GetValueSync().GetSession();
+
+        const auto schemaResult = dbSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/olap` (
+                a Int64 NOT NULL,
+                b Int64 NOT NULL,
+                primary key(a)
+            ) PARTITION BY HASH(a) WITH (STORE = column, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 4);
+
+            CREATE TABLE `/Root/row` (
+                a Int64 NOT NULL,
+                b Int64 NOT NULL,
+                primary key(a)
+            );
+        )").GetValueSync();
+        UNIT_ASSERT_C(schemaResult.IsSuccess(), schemaResult.GetIssues().ToString());
+
+        for (const auto* table : {"/Root/olap", "/Root/row"}) {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i64 i = 0; i < 10; ++i) {
+                rows.AddListItem().BeginStruct().AddMember("a").Int64(i).AddMember("b").Int64(9 - i).EndStruct();
+            }
+            rows.EndList();
+            const auto upsertResult = db.BulkUpsert(table, rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
+        }
+
+        const auto explain = [&](const TString& query) {
+            auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+            const auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString() << " Query: " << query);
+            return TString(*result.GetStats()->GetAst());
+        };
+
+        const auto execute = [&](const TString& query, const NYdb::TParams& params) {
+            auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+            auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(), params).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString() << " Query: " << query);
+            return result.GetResultSet(0);
+        };
+
+        const auto noParams = NYdb::TParamsBuilder().Build();
+        const auto makeParams = [](ui64 limit, ui64 offset) {
+            NYdb::TParamsBuilder params;
+            params.AddParam("$limit").Uint64(limit).Build();
+            params.AddParam("$offset").Uint64(offset).Build();
+            return params.Build();
+        };
+
+        // A sort with an offset must stay a top-N. The returned rows check that it keeps the rows the offset skips.
+        const auto assertTopSort = [](const TString& ast, const TString& query) {
+            UNIT_ASSERT_C(ast.Contains("TopSort"), "Expected top-N. Query: " << query << " AST: " << ast);
+            UNIT_ASSERT_C(!ast.Contains("WideSortBlocks") && !ast.Contains("(WideSort ") && !ast.Contains("(Sort "),
+                "Unexpected full sort. Query: " << query << " AST: " << ast);
+            UNIT_ASSERT_C(!ast.Contains("WideTopSortBlocks"), "Unexpected block top-N. Query: " << query << " AST: " << ast);
+        };
+        // A row table read returns its rows in the key order, and a merge connection keeps it, so a sort by the key
+        // needs no sort at all. The limit after the merge applies the offset.
+        const auto assertSortedRead = [](const TString& ast, const TString& query) {
+            UNIT_ASSERT_C(ast.Contains("'\"Sorted\"") && ast.Contains("DqCnMerge"), "Expected a sorted read. Query: " << query << " AST: " << ast);
+            UNIT_ASSERT_C(!ast.Contains("TopSort") && !ast.Contains("WideSort") && !ast.Contains("(Sort "),
+                "Unexpected sort. Query: " << query << " AST: " << ast);
+        };
+
+        struct TSortedCase {
+            TString Query;
+            TString Expected;
+            // The ItemsLimit of the read, empty if the read has none.
+            TString ReadLimit;
+        };
+
+        const std::vector<TSortedCase> sortedCases = {
+            // Primary key order is pushed to the read, with the offset included in its limit.
+            {"select a from `/Root/olap` order by a limit 3 offset 2", "[[2];[3];[4]]", "5"},
+            {"select a from `/Root/olap` order by a desc limit 3 offset 2", "[[7];[6];[5]]", "5"},
+            {"select a from `/Root/olap` where b > 2 order by a limit 2 offset 1", "[[1];[2]]", "3"},
+            {"select a from `/Root/olap` order by a limit 3 offset 0", "[[0];[1];[2]]", "3"},
+            {"select a from `/Root/olap` order by a limit 3 offset 100", "[]", "103"},
+            // Other columns cannot use the read, but must stay a top-N.
+            {"select a from `/Root/olap` order by b limit 2 offset 1", "[[8];[7]]", ""},
+            {"select a, a + 1 as c from `/Root/olap` order by a + 1 limit 2 offset 1", "[[1;2];[2;3]]", ""},
+            {"select b, count(*) as c from `/Root/olap` group by b order by b limit 2 offset 1", "[[1;1u];[2;1u]]", ""},
+            // Row tables.
+            {"select a from `/Root/row` order by b limit 2 offset 1", "[[8];[7]]", ""},
+            // Nested offsets.
+            {"select a from (select a from `/Root/olap` order by a limit 5 offset 1) order by a desc limit 2 offset 1", "[[4];[3]]", "6"},
+        };
+
+        for (const auto& testCase : sortedCases) {
+            const TString query = TStringBuilder() << "PRAGMA YqlSelect = \"force\"; " << testCase.Query << ";";
+            const auto ast = explain(query);
+            assertTopSort(ast, query);
+            if (testCase.ReadLimit.empty()) {
+                UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "ItemsLimit"), 0, query << " AST: " << ast);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "ItemsLimit"), 1, query << " AST: " << ast);
+                UNIT_ASSERT_C(ast.Contains(TStringBuilder() << "(Uint64 '\"" << testCase.ReadLimit << "\")"), query << " AST: " << ast);
+            }
+            CompareYson(testCase.Expected, FormatResultSetYson(execute(query, noParams)));
+        }
+
+        // The row order of an unsorted query is not defined, so only check how many rows it returns.
+        struct TUnsortedCase {
+            TString Query;
+            size_t Rows;
+            TString ReadLimit;
+        };
+
+        const std::vector<TUnsortedCase> unsortedCases = {
+            {"select a from `/Root/olap` limit 3 offset 2", 3, "5"},
+            {"select a from `/Root/olap` where b > 2 limit 2 offset 1", 2, "3"},
+            {"select a from `/Root/olap` limit 3 offset 8", 2, "11"},
+            {"select a from `/Root/olap` limit 3 offset 100", 0, "103"},
+            {"select a, a + 1 as c from `/Root/olap` limit 3 offset 2", 3, "5"},
+            // An inner offset is not moved past by an outer limit.
+            {"select * from (select a from `/Root/olap` limit 5 offset 1) limit 2", 2, "6"},
+            // A row table read takes the limit with the offset too.
+            {"select a from `/Root/row` limit 3 offset 2", 3, "5"},
+            {"select a from `/Root/row` limit 3 offset 8", 2, "11"},
+        };
+
+        for (const auto& testCase : unsortedCases) {
+            const TString query = TStringBuilder() << "PRAGMA YqlSelect = \"force\"; " << testCase.Query << ";";
+            const auto ast = explain(query);
+            UNIT_ASSERT_C(ast.Contains("Skip"), query << " AST: " << ast);
+            if (testCase.ReadLimit.empty()) {
+                UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "ItemsLimit"), 0, query << " AST: " << ast);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "ItemsLimit"), 1, query << " AST: " << ast);
+                UNIT_ASSERT_C(ast.Contains(TStringBuilder() << "(Uint64 '\"" << testCase.ReadLimit << "\")"), query << " AST: " << ast);
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(execute(query, noParams).RowsCount(), testCase.Rows, query);
+        }
+
+        const auto assertReadLimit = [](const TString& ast, const TString& query, ui32 expected) {
+            UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "ItemsLimit"), expected, query << " AST: " << ast);
+        };
+
+        constexpr ui64 maxLimit = std::numeric_limits<ui64>::max();
+        const TString pragma = "PRAGMA YqlSelect = \"force\"; ";
+        const TString declare = pragma + "declare $limit as Uint64; declare $offset as Uint64; ";
+        for (const TString table : {"/Root/olap", "/Root/row"}) {
+            const bool isColumnTable = table == "/Root/olap";
+            // Even with an offset a literal zero never needs a read or a sort.
+            for (const TString order : {"", " ORDER BY a", " ORDER BY b"}) {
+                for (const TString offset : {"", " OFFSET 2"}) {
+                    const TString query = TStringBuilder() << pragma << "SELECT b AS payload, a AS id FROM `"
+                        << table << "`" << order << " LIMIT 0" << offset << ";";
+                    const auto ast = explain(query);
+                    UNIT_ASSERT_C(!ast.Contains(table) && !ast.Contains("ItemsLimit") && !ast.Contains("Sort") &&
+                        !ast.Contains("Skip") && !ast.Contains("DqSource"), query << " AST: " << ast);
+                    const auto rows = execute(query, noParams);
+                    UNIT_ASSERT_VALUES_EQUAL_C(rows.RowsCount(), 0, query);
+                    UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta().size(), 2);
+                    UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta()[0].Name, "payload");
+                    UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta()[1].Name, "id");
+                    UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta()[0].Type.ToString(), "Int64");
+                    UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta()[1].Type.ToString(), "Int64");
+                }
+            }
+            const auto sortedQuery = [&](const TString& order, const TString& limit, const TString& offset) {
+                return TString(TStringBuilder() << "select a from `" << table << "` order by " << order << " limit " << limit
+                    << (offset.empty() ? "" : " offset " + offset) << ";");
+            };
+
+            // A limit of any size works, including the way "all rows after the offset" is written, which must not overflow.
+            for (const TString limit : {TString("1000000"), TString("1000000000000"), ToString(maxLimit)}) {
+                // The maximum limit keeps every row, so it needs no top-N.
+                const auto assertSort = [&](const TString& ast, const TString& query) {
+                    if (limit == ToString(maxLimit)) {
+                        UNIT_ASSERT_C(!ast.Contains("TopSort"), "Unexpected top-N. Query: " << query << " AST: " << ast);
+                    } else {
+                        assertTopSort(ast, query);
+                    }
+                };
+
+                const TString keyOrder = pragma + sortedQuery("a", limit, "8");
+                const auto keyOrderAst = explain(keyOrder);
+                if (isColumnTable) {
+                    assertSort(keyOrderAst, keyOrder);
+                } else {
+                    assertSortedRead(keyOrderAst, keyOrder);
+                }
+                assertReadLimit(keyOrderAst, keyOrder, 1);
+                CompareYson("[[8];[9]]", FormatResultSetYson(execute(keyOrder, noParams)));
+
+                const TString otherOrder = pragma + sortedQuery("b", limit, "8");
+                const auto otherOrderAst = explain(otherOrder);
+                assertSort(otherOrderAst, otherOrder);
+                assertReadLimit(otherOrderAst, otherOrder, 0);
+                CompareYson("[[1];[0]]", FormatResultSetYson(execute(otherOrder, noParams)));
+
+                const TString noOffset = pragma + sortedQuery("a", limit, "");
+                UNIT_ASSERT_VALUES_EQUAL_C(execute(noOffset, noParams).RowsCount(), 10, noOffset);
+
+                const TString unsorted = TStringBuilder() << pragma << "select a from `" << table << "` limit " << limit << " offset 8;";
+                UNIT_ASSERT_VALUES_EQUAL_C(execute(unsorted, noParams).RowsCount(), 2, unsorted);
+            }
+
+            // Both sources accept a computed bound. Row reads preserve key order through the merge.
+            const auto assertKeyOrder = [&](const TString& ast, const TString& query) {
+                if (isColumnTable) {
+                    assertTopSort(ast, query);
+                } else {
+                    assertSortedRead(ast, query);
+                }
+            };
+            const TString expression = pragma + sortedQuery("a", "1 + 2", "1 + 1");
+            const auto expressionAst = explain(expression);
+            assertKeyOrder(expressionAst, expression);
+            assertReadLimit(expressionAst, expression, 1);
+            CompareYson("[[2];[3];[4]]", FormatResultSetYson(execute(expression, noParams)));
+
+            const TString sortedParams = declare + sortedQuery("a", "$limit", "$offset");
+            const auto sortedParamsAst = explain(sortedParams);
+            assertKeyOrder(sortedParamsAst, sortedParams);
+            assertReadLimit(sortedParamsAst, sortedParams, 1);
+            CompareYson("[[2];[3];[4]]", FormatResultSetYson(execute(sortedParams, makeParams(3, 2))));
+            CompareYson("[[8];[9]]", FormatResultSetYson(execute(sortedParams, makeParams(maxLimit, 8))));
+            CompareYson("[]", FormatResultSetYson(execute(sortedParams, makeParams(0, 2))));
+
+            const TString otherOrderParams = declare + sortedQuery("b", "$limit", "$offset");
+            assertTopSort(explain(otherOrderParams), otherOrderParams);
+            CompareYson("[[8];[7]]", FormatResultSetYson(execute(otherOrderParams, makeParams(2, 1))));
+            CompareYson("[[1];[0]]", FormatResultSetYson(execute(otherOrderParams, makeParams(maxLimit, 8))));
+
+            const TString unsortedParams = TStringBuilder() << declare << "select a from `" << table << "` limit $limit offset $offset;";
+            assertReadLimit(explain(unsortedParams), unsortedParams, 1);
+            UNIT_ASSERT_VALUES_EQUAL_C(execute(unsortedParams, makeParams(3, 2)).RowsCount(), 3, unsortedParams);
+            UNIT_ASSERT_VALUES_EQUAL_C(execute(unsortedParams, makeParams(maxLimit, 8)).RowsCount(), 2, unsortedParams);
+
+            // A limit parameter without an offset.
+            const TString limitParam = TStringBuilder() << pragma << "declare $limit as Uint64; select a from `" << table << "` order by a limit $limit;";
+            const auto limitParamAst = explain(limitParam);
+            assertReadLimit(limitParamAst, limitParam, 1);
+            UNIT_ASSERT_C(!limitParamAst.Contains("DqCnValue"), limitParamAst);
+            NYdb::TParamsBuilder limitOnly;
+            limitOnly.AddParam("$limit").Uint64(2).Build();
+            CompareYson("[[0];[1]]", FormatResultSetYson(execute(limitParam, limitOnly.Build())));
+        }
+    }
+
+    // The block top-N kernel reserves memory for twice its count up front, so only the force mode may use it.
+    Y_UNIT_TEST(TopSortKernelFollowsBlockChannelsMode) {
+        // Column-shard schema caches are process-wide and keyed by path ID, which every new runner reuses,
+        // and earlier tests have these columns in a different primary key.
+        NOlap::TSchemaCachesManager::DropCaches();
+
+        for (const auto mode : {NKikimrConfig::TTableServiceConfig_EBlockChannelsMode_BLOCK_CHANNELS_SCALAR,
+                                NKikimrConfig::TTableServiceConfig_EBlockChannelsMode_BLOCK_CHANNELS_AUTO,
+                                NKikimrConfig::TTableServiceConfig_EBlockChannelsMode_BLOCK_CHANNELS_FORCE}) {
+            NKikimrConfig::TAppConfig appConfig;
+            appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+            appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+            appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+            appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
+            appConfig.MutableTableServiceConfig()->SetBlockChannelsMode(mode);
+
+            TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+            auto db = kikimr.GetTableClient();
+            auto dbSession = db.CreateSession().GetValueSync().GetSession();
+
+            const auto schemaResult = dbSession.ExecuteSchemeQuery(R"(
+                CREATE TABLE `/Root/olap` (
+                    a Int64 NOT NULL,
+                    b Int64 NOT NULL,
+                    primary key(a)
+                ) PARTITION BY HASH(a) WITH (STORE = column, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 4);
+            )").GetValueSync();
+            UNIT_ASSERT_C(schemaResult.IsSuccess(), schemaResult.GetIssues().ToString());
+
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i64 i = 0; i < 10; ++i) {
+                rows.AddListItem().BeginStruct().AddMember("a").Int64(i).AddMember("b").Int64(9 - i).EndStruct();
+            }
+            rows.EndList();
+            const auto upsertResult = db.BulkUpsert("/Root/olap", rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
+
+            const auto run = [&](const TString& query, NYdb::NQuery::EExecMode execMode) {
+                auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+                auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                    NYdb::NQuery::TExecuteQuerySettings().ExecMode(execMode)).ExtractValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString() << " Query: " << query);
+                return result;
+            };
+
+            const TString query = "PRAGMA YqlSelect = \"force\"; select a from `/Root/olap` order by b limit 2 offset 1;";
+            const TString ast(*run(query, NYdb::NQuery::EExecMode::Explain).GetStats()->GetAst());
+            const bool force = mode == NKikimrConfig::TTableServiceConfig_EBlockChannelsMode_BLOCK_CHANNELS_FORCE;
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("WideTopSortBlocks"), force, ast);
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("(TopSort "), !force, ast);
+            CompareYson("[[8];[7]]", FormatResultSetYson(run(query, NYdb::NQuery::EExecMode::Execute).GetResultSet(0)));
+
+            // The maximum limit keeps every row, so it takes a full sort in every mode.
+            const TString maxLimit = "PRAGMA YqlSelect = \"force\"; select a from `/Root/olap` order by b limit 18446744073709551615 offset 8;";
+            CompareYson("[[1];[0]]", FormatResultSetYson(run(maxLimit, NYdb::NQuery::EExecMode::Execute).GetResultSet(0)));
+
+            if (!force) {
+                const TString hugeLimit = "PRAGMA YqlSelect = \"force\"; select a from `/Root/olap` order by b limit 1000000000000 offset 8;";
+                CompareYson("[[1];[0]]", FormatResultSetYson(run(hugeLimit, NYdb::NQuery::EExecMode::Execute).GetResultSet(0)));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(PushFilterThroughUnionAll) {
+        // Column-shard schema caches are process-wide and keyed by path ID, which every new runner reuses,
+        // and earlier tests have these columns in a different primary key.
+        NOlap::TSchemaCachesManager::DropCaches();
+
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
+
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto dbSession = db.CreateSession().GetValueSync().GetSession();
+
+        const auto schemaResult = dbSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/olap1` (
+                a Int64 NOT NULL,
+                b Int64 NOT NULL,
+                primary key(a)
+            ) WITH (STORE = column);
+
+            CREATE TABLE `/Root/olap2` (
+                a Int64 NOT NULL,
+                b Int64 NOT NULL,
+                primary key(a)
+            ) WITH (STORE = column);
+
+            CREATE TABLE `/Root/nullable` (
+                a Int64 NOT NULL,
+                b Int64,
+                primary key(a)
+            ) WITH (STORE = column);
+
+            CREATE TABLE `/Root/row` (
+                a Int64 NOT NULL,
+                b Int64 NOT NULL,
+                primary key(a)
+            );
+        )").GetValueSync();
+        UNIT_ASSERT_C(schemaResult.IsSuccess(), schemaResult.GetIssues().ToString());
+
+        const auto upsert = [&](const TString& table, const std::vector<std::pair<i64, i64>>& data) {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (const auto& [a, b] : data) {
+                rows.AddListItem().BeginStruct().AddMember("a").Int64(a).AddMember("b").Int64(b).EndStruct();
+            }
+            rows.EndList();
+            const auto result = db.BulkUpsert(table, rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        upsert("/Root/olap1", {{1, 10}, {2, 20}, {3, 30}});
+        upsert("/Root/olap2", {{11, 10}, {12, 20}, {13, 40}});
+        upsert("/Root/row", {{21, 10}, {22, 50}});
+
+        NYdb::TValueBuilder nullableRows;
+        nullableRows.BeginList();
+        nullableRows.AddListItem().BeginStruct().AddMember("a").Int64(31).AddMember("b").OptionalInt64(std::nullopt).EndStruct();
+        nullableRows.AddListItem().BeginStruct().AddMember("a").Int64(32).AddMember("b").OptionalInt64(10).EndStruct();
+        nullableRows.EndList();
+        const auto nullableResult = db.BulkUpsert("/Root/nullable", nullableRows.Build()).GetValueSync();
+        UNIT_ASSERT_C(nullableResult.IsSuccess(), nullableResult.GetIssues().ToString());
+
+        const auto run = [&](const TString& query, NYdb::NQuery::EExecMode execMode) {
+            auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+            auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(execMode)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString() << " Query: " << query);
+            return result;
+        };
+
+        struct TCase {
+            TString Query;
+            TString Expected;
+            // How many reads must get the filter, unset if it does not reach a read in every case.
+            std::optional<ui32> OlapFilters;
+        };
+
+        const TString olap12 = "select a, b from `/Root/olap1` union all select a, b from `/Root/olap2`";
+        const std::vector<TCase> cases = {
+            // Every read gets the filter.
+            {"select a from (" + olap12 + ") where b = 10 order by a", "[[1];[11]]", 2},
+            {"select a from (select a, b from `/Root/olap1` union all select a, b from `/Root/olap2` union all select a, b from `/Root/nullable`) where b = 10 order by a",
+                "[[1];[11];[32]]", 3},
+            // Moving the predicate through nullable conversion must retain the
+            // conversion for projected values and preserve NULL semantics.
+            {"select a, b from (select a, b from `/Root/olap1` union all select a, b from `/Root/olap2` union all select a, b from `/Root/nullable`) where b = 10 order by a",
+                "[[1;[10]];[11;[10]];[32;[10]]]", 3},
+            {"select a from (select a, b from `/Root/olap1` union all select a, b from `/Root/olap2` union all select a, b from `/Root/nullable`) where b is null order by a",
+                "[[31]]", std::nullopt},
+            {"select a from (select a, b from `/Root/olap1` union all select a, b from `/Root/olap2` union all select a, b from `/Root/nullable`) where b is not null and b != 10 order by a",
+                "[[2];[3];[12];[13]]", std::nullopt},
+            // Only column tables have an olap filter, but the row table is still filtered.
+            {"select a from (select a, b from `/Root/olap1` union all select a, b from `/Root/row`) where b = 10 order by a", "[[1];[21]]", 1},
+            // Each input uses its own columns, even when the names cross over.
+            {"select x from (select a as x, b as y from `/Root/olap1` union all select b as x, a as y from `/Root/olap2`) where y = 11", "[[10]]", std::nullopt},
+            // The two conjuncts both go down.
+            {"select a from (" + olap12 + ") where b = 10 and a > 1 order by a", "[[11]]", 2},
+            // A conjunct with a subquery stays above the union.
+            {"select a from (" + olap12 + ") where b = (select min(b) from `/Root/olap1`) order by a", "[[1];[11]]", std::nullopt},
+            // A computed column cannot reach the read, but the rows stay correct.
+            {"select c from (select a + 1 as c from `/Root/olap1` union all select a + 1 as c from `/Root/olap2`) where c = 2", "[[2]]", std::nullopt},
+            // A limit inside an input still applies before the filter.
+            {"select a from (select a, b from (select a, b from `/Root/olap1` order by a limit 1) union all select a, b from `/Root/olap2`) where b = 20 order by a",
+                "[[12]]", std::nullopt},
+            // Operators above the filter.
+            {"select count(*) as c from (" + olap12 + ") where b = 10", "[[2u]]", 2},
+            {"select a from (" + olap12 + ") where b = 10 order by a limit 1", "[[1]]", 2},
+            // An aggregate in each input: the filter continues through it to the read.
+            {"select c from (select b, count(*) as c from `/Root/olap1` group by b union all select b, count(*) as c from `/Root/olap2` group by b) where b = 10", "[[1u];[1u]]", 2},
+            // Union with duplicate removal.
+            {"select a from (" + olap12 + " union select a, b from `/Root/olap1`) where b = 10 order by a", "[[1];[11]]", std::nullopt},
+            // Optional and non-optional columns in one union.
+            {"select a from (select a, b from `/Root/nullable` union all select a, b from `/Root/olap1`) where b = 10 order by a", "[[1];[32]]", std::nullopt},
+            {"select a from (select a, b from `/Root/olap1` union all select a, b from `/Root/nullable`) where b = 10 order by a", "[[1];[32]]", std::nullopt},
+            {"select a from (select a, b from `/Root/nullable` union all select a, b from `/Root/olap1`) where b is null order by a", "[[31]]", std::nullopt},
+            {"select a from (select a, b from `/Root/olap1` union all select a, b from `/Root/nullable`) where b is null order by a", "[[31]]", std::nullopt},
+            {"select c from (select b, count(*) as c from `/Root/nullable` group by b union all select b, count(*) as c from `/Root/olap1` group by b) where b = 10", "[[1u];[1u]]", std::nullopt},
+            {"select c from (select b, count(*) as c from `/Root/olap1` group by b union all select b, count(*) as c from `/Root/nullable` group by b) where b is null", "[[1u]]", std::nullopt},
+        };
+
+        for (const auto& testCase : cases) {
+            const TString query = TStringBuilder() << "PRAGMA YqlSelect = \"force\"; " << testCase.Query << ";";
+            const auto ast = *run(query, NYdb::NQuery::EExecMode::Explain).GetStats()->GetAst();
+            if (testCase.OlapFilters) {
+                UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "KqpOlapFilter"), *testCase.OlapFilters, query << " AST: " << ast);
+            }
+            CompareYson(testCase.Expected, FormatResultSetYson(run(query, NYdb::NQuery::EExecMode::Execute).GetResultSet(0)));
+        }
+    }
+
+    Y_UNIT_TEST(PushTopSortThroughUnionAll) {
+        // Column-shard schema caches are process-wide and keyed by path ID, which every new runner reuses,
+        // and earlier tests have these columns in a different primary key.
+        NOlap::TSchemaCachesManager::DropCaches();
+
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
+
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto dbSession = db.CreateSession().GetValueSync().GetSession();
+
+        const auto schemaResult = dbSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/olap1` (
+                a Int64 NOT NULL,
+                b Int64 NOT NULL,
+                primary key(a)
+            ) WITH (STORE = column);
+
+            CREATE TABLE `/Root/olap2` (
+                a Int64 NOT NULL,
+                b Int64 NOT NULL,
+                primary key(a)
+            ) WITH (STORE = column);
+
+            CREATE TABLE `/Root/nullable` (
+                a Int64 NOT NULL,
+                b Int64,
+                primary key(a)
+            ) WITH (STORE = column);
+
+            CREATE TABLE `/Root/row` (
+                a Int64 NOT NULL,
+                b Int64 NOT NULL,
+                primary key(a)
+            );
+        )").GetValueSync();
+        UNIT_ASSERT_C(schemaResult.IsSuccess(), schemaResult.GetIssues().ToString());
+
+        const auto upsert = [&](const TString& table, const std::vector<std::pair<i64, i64>>& data) {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (const auto& [a, b] : data) {
+                rows.AddListItem().BeginStruct().AddMember("a").Int64(a).AddMember("b").Int64(b).EndStruct();
+            }
+            rows.EndList();
+            const auto result = db.BulkUpsert(table, rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        upsert("/Root/olap1", {{1, 10}, {2, 20}, {3, 30}});
+        upsert("/Root/olap2", {{11, 10}, {12, 20}, {13, 40}});
+        upsert("/Root/row", {{21, 10}, {22, 50}});
+
+        NYdb::TValueBuilder nullableRows;
+        nullableRows.BeginList();
+        nullableRows.AddListItem().BeginStruct().AddMember("a").Int64(31).AddMember("b").OptionalInt64(std::nullopt).EndStruct();
+        nullableRows.AddListItem().BeginStruct().AddMember("a").Int64(32).AddMember("b").OptionalInt64(10).EndStruct();
+        nullableRows.EndList();
+        const auto nullableResult = db.BulkUpsert("/Root/nullable", nullableRows.Build()).GetValueSync();
+        UNIT_ASSERT_C(nullableResult.IsSuccess(), nullableResult.GetIssues().ToString());
+
+        const auto run = [&](const TString& query, NYdb::NQuery::EExecMode execMode, const NYdb::TParams& params) {
+            auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+            auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(), params,
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(execMode)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString() << " Query: " << query);
+            return result;
+        };
+
+        const auto noParams = NYdb::TParamsBuilder().Build();
+        const TString pragma = "PRAGMA YqlSelect = \"force\"; ";
+
+        struct TCase {
+            TString Query;
+            TString Expected;
+            // How many top sorts the plan has: one above the union and one per input when the rule applies.
+            std::optional<ui32> TopSorts;
+            // How many reads get a limit.
+            std::optional<ui32> ReadLimits;
+        };
+
+        const TString olap12 = "select a, b from `/Root/olap1` union all select a, b from `/Root/olap2`";
+        const std::vector<TCase> cases = {
+            // Primary key order reaches each read.
+            {"select a from (" + olap12 + ") order by a limit 2", "[[1];[2]]", 3, 2},
+            {"select a from (" + olap12 + ") order by a desc limit 2", "[[13];[12]]", 3, 2},
+            // The rows can come from different inputs.
+            {"select a from (" + olap12 + ") order by a desc limit 4", "[[13];[12];[11];[3]]", 3, 2},
+            // Other columns cannot use the read, but each input still has a top sort.
+            {"select a from (" + olap12 + ") order by b, a limit 3", "[[1];[11];[2]]", 3, 0},
+            // The offset applies once, over all inputs, so each input keeps limit + offset rows.
+            {"select a from (" + olap12 + ") order by a limit 2 offset 1", "[[2];[3]]", 3, 2},
+            {"select a from (" + olap12 + ") order by b, a limit 2 offset 2", "[[2];[12]]", 3, 0},
+            // Limits that are not literals.
+            {"select a from (" + olap12 + ") order by a limit 1 + 1", "[[1];[2]]", 3, 2},
+            // Each input uses its own columns, even when the names cross over.
+            {"select x from (select a as x, b as y from `/Root/olap1` union all select b as x, a as y from `/Root/olap2`) order by x limit 2", "[[1];[2]]", 3, std::nullopt},
+            {"select x from (select a as x, b as y from `/Root/olap1` union all select b as x, a as y from `/Root/olap2`) order by y desc limit 2", "[[3];[2]]", 3, std::nullopt},
+            // Two sort keys can be one column of an input.
+            {"select x, y from (select a as x, a as y from `/Root/olap1` union all select a as x, b as y from `/Root/olap2`) order by x, y limit 1", "[[1;1]]", std::nullopt, std::nullopt},
+            // More inputs, and a row table.
+            {"select a from (select a, b from `/Root/olap1` union all select a, b from `/Root/olap2` union all select a, b from `/Root/nullable`) order by a limit 2", "[[1];[2]]", 4, 3},
+            // The read of a row table returns its rows in the key order, so its input needs no top sort.
+            {"select a from (select a, b from `/Root/olap1` union all select a, b from `/Root/row`) order by a limit 2", "[[1];[2]]", 2, std::nullopt},
+            // Together with a pushed filter.
+            {"select a from (" + olap12 + ") where b = 10 order by a limit 1", "[[1]]", 3, std::nullopt},
+            // An input with its own top sort keeps it, and its limit applies first.
+            {"select a from (select a, b from (select a, b from `/Root/olap1` order by a desc limit 1) union all select a, b from `/Root/olap2`) order by a limit 2", "[[3];[11]]", 3, std::nullopt},
+            // A map between the sort and the union: a copied column can go down, a computed one cannot.
+            {"select a as x from (" + olap12 + ") order by x limit 2", "[[1];[2]]", 3, std::nullopt},
+            {"select a + 1 as c from (" + olap12 + ") order by c limit 2", "[[2];[3]]", 1, 0},
+            // The maximum limit keeps every row, so there is nothing to push.
+            {"select a from (" + olap12 + ") order by a limit 18446744073709551615 offset 4", "[[12];[13]]", 0, std::nullopt},
+            // A sort without a limit stays above the union.
+            {"select a from (" + olap12 + ") order by a", "[[1];[2];[3];[11];[12];[13]]", 0, 0},
+            // Union with duplicate removal has an aggregate between the sort and the union.
+            {"select a from (" + olap12 + " union select a, b from `/Root/olap1`) order by a limit 2", "[[1];[2]]", 1, std::nullopt},
+            // Optional and non-optional columns in one union.
+            {"select a from (select a, b from `/Root/nullable` union all select a, b from `/Root/olap1`) order by b, a limit 2", "[[31];[1]]", std::nullopt, std::nullopt},
+            {"select a from (select a, b from `/Root/olap1` union all select a, b from `/Root/nullable`) order by b, a limit 2", "[[31];[1]]", std::nullopt, std::nullopt},
+            // One shared subquery in both inputs.
+            {"$t = (select a, b from `/Root/olap1`); select a from (select a, b from $t union all select a, b from $t) order by a limit 2", "[[1];[1]]", std::nullopt, std::nullopt},
+        };
+
+        for (const auto& testCase : cases) {
+            const TString query = TStringBuilder() << pragma << testCase.Query << ";";
+            const auto ast = *run(query, NYdb::NQuery::EExecMode::Explain, noParams).GetStats()->GetAst();
+            if (testCase.TopSorts) {
+                UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "TopSort"), *testCase.TopSorts, query << " AST: " << ast);
+            }
+            if (testCase.ReadLimits) {
+                UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "ItemsLimit"), *testCase.ReadLimits, query << " AST: " << ast);
+            }
+            CompareYson(testCase.Expected, FormatResultSetYson(run(query, NYdb::NQuery::EExecMode::Execute, noParams).GetResultSet(0)));
+        }
+
+        // A limit and an offset as parameters.
+        const TString paramQuery = pragma + "declare $limit as Uint64; declare $offset as Uint64; select a from (" + olap12 + ") order by a limit $limit offset $offset;";
+        const auto paramAst = *run(paramQuery, NYdb::NQuery::EExecMode::Explain, noParams).GetStats()->GetAst();
+        UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(paramAst, "TopSort"), 3, paramAst);
+        NYdb::TParamsBuilder params;
+        params.AddParam("$limit").Uint64(2).Build();
+        params.AddParam("$offset").Uint64(1).Build();
+        CompareYson("[[2];[3]]", FormatResultSetYson(run(paramQuery, NYdb::NQuery::EExecMode::Execute, params.Build()).GetResultSet(0)));
+    }
+
     Y_UNIT_TEST(PropagateAggregateThroughStages) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
@@ -1424,6 +2242,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
         auto* config = settings.AppConfig.MutableTableServiceConfig();
         config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
         config->SetEnableFallbackToYqlOptimizer(false);
         config->SetAllowOlapDataQuery(true);
         config->SetDefaultHashShuffleFuncType(NKikimrConfig::TTableServiceConfig_EHashKind_HASH_V2);
@@ -1529,11 +2348,55 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    Y_UNIT_TEST(ShuffleEliminationFullJoinGroupsUnmatchedRows) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackOnDML(false);
+        config->SetAllowOlapDataQuery(true);
+        TKikimrRunner kikimr(settings);
+
+        auto tableClient = kikimr.GetTableClient();
+        auto tableSession = tableClient.CreateSession().GetValueSync().GetSession();
+        CreateHashCompatibilityTables(tableSession, {"lhs", "rhs"});
+
+        // Spread the right keys across tasks. Every unmatched row has the same NULL left key.
+        NYdb::TValueBuilder rows;
+        rows.BeginList();
+        for (i32 id = 0; id < 32; ++id) {
+            rows.AddListItem().BeginStruct()
+                .AddMember("id").Int32(id)
+                .AddMember("k").OptionalInt32(id)
+                .AddMember("payload").OptionalInt32(0)
+                .EndStruct();
+        }
+        const auto inserted = tableClient.BulkUpsert("/Root/rhs", rows.EndList().Build()).GetValueSync();
+        UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+
+        const TString query = R"(
+            PRAGMA YqlSelect = 'force';
+            PRAGMA ydb.CostBasedOptimizationLevel = '4';
+            PRAGMA ydb.OptShuffleElimination = 'true';
+            PRAGMA ydb.OptimizerHints = 'JoinType(l r Shuffle) JoinOrder(l r)';
+
+            SELECT l.k, COUNT(r.k)
+            FROM lhs AS l FULL OUTER JOIN rhs AS r ON l.k = r.k
+            GROUP BY l.k;
+        )";
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson("[[#;32u]]", FormatResultSetYson(result.GetResultSet(0)));
+    }
+
     // A flat 3-way join on TPCH tables with overridden statistics and fixed
     // join order & type to only test SE, not anything around it
     Y_UNIT_TEST(ShuffleEliminationSimpleJoin) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -1611,6 +2474,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(ShuffleEliminationTPCHQ5CompositeJoinKeys) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -1636,7 +2500,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto tableSession = tableClient.CreateSession().GetValueSync().GetSession();
         CreateTablesFromPath(tableSession, "data/", "schema/tpch.sql", /*useColumnStore*/ true);
 
-        TString query = GetFullPath("data/yql-tpch/q", "5.yql");
+        TString query = ReadBenchmarkQuery(EBenchType::TPCH, 5);
         const TString toDecimal = R"($to_decimal = ($x) -> { return cast($x as Decimal(12, 2)); };)";
         const TString toDecimalMax = R"($to_decimal_max_precision = ($x) -> { return cast($x as Decimal(35, 2)); };)";
         query = toDecimal + "\n" + toDecimalMax + "\n" +
@@ -1694,6 +2558,7 @@ PRAGMA ydb.OptimizerHints = '
     Y_UNIT_TEST(ShuffleEliminationSimpleJoinKeysBothSides) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -1744,7 +2609,9 @@ PRAGMA ydb.OptimizerHints = '
         queryPlanPrinter.Print(plan);
 
         const auto simplifiedPlan = GetSimplifiedPlan(plan);
-        UNIT_ASSERT_C(FindOperatorByStringField(simplifiedPlan, "JoinAlgo", "BlockHash"), plan);
+        const auto* join = FindOperatorByStringField(simplifiedPlan, "JoinAlgo", "BlockHash");
+        UNIT_ASSERT_C(join, plan);
+        const auto& condition = join->GetMapSafe().at("Condition").GetStringSafe();
 
         const auto hashShuffles = CollectHashShuffleDescriptions(plan);
 
@@ -1754,8 +2621,10 @@ PRAGMA ydb.OptimizerHints = '
         const bool hasCustomerShuffle = std::any_of(
             hashShuffles.begin(),
             hashShuffles.end(),
-            [](const TString& desc) {
-                return desc.Contains("(c.c_nationkey)");
+            [&](const TString& desc) {
+                // The shuffle and the join must use the same Int64 conversion of c.c_nationkey.
+                const auto key = TStringBuf(desc).After('(').Before(')');
+                return key.StartsWith("join_key_cast") && condition.Contains(key);
             });
         const bool hasOrdersShuffle = std::any_of(
             hashShuffles.begin(),
@@ -1781,6 +2650,7 @@ PRAGMA ydb.OptimizerHints = '
     Y_UNIT_TEST(ShuffleEliminationTwoJoinsHashFuncCompatibility) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -1857,6 +2727,72 @@ PRAGMA ydb.OptimizerHints = '
                              << JoinSeq(", ", hashFuncs) << "\n" << plan);
     }
 
+    Y_UNIT_TEST_TWIN(ShuffleJoinCastsBeforePartitioning, BlockHash) {
+        const TVector<TString> tables = {"a", "b", "c"};
+        auto settings = MakeHashCompatibilitySettings(tables);
+        settings.FeatureFlags.SetEnableSeparationComputeActorsFromRead(true);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetTableClient();
+        auto tableSession = client.CreateSession().GetValueSync().GetSession();
+        CreateHashCompatibilityTables(tableSession, tables);
+        for (const auto& table : tables) {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i32 id = 1; id <= 256; ++id) {
+                rows.AddListItem().BeginStruct()
+                    .AddMember("id").Int32(id)
+                    .AddMember("k").OptionalInt32(id)
+                    .AddMember("payload").OptionalInt32(id)
+                    .EndStruct();
+            }
+            const auto inserted = client.BulkUpsert("/Root/" + table, rows.EndList().Build()).GetValueSync();
+            UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+        }
+
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto check = [&](TStringBuf type, bool eliminate, const TVector<TString>& expected,
+                         TStringBuf suffix = {}, TStringBuf firstJoin = "Shuffle") {
+            const TString query = TStringBuilder()
+                << "PRAGMA ydb.UseBlockHashJoin = '" << (BlockHash ? "true" : "false") << "';\n"
+                << "PRAGMA ydb.OptShuffleElimination = '" << (eliminate ? "true" : "false") << "';\n"
+                << "PRAGMA ydb.OptimizerHints = 'JoinType(a b " << firstJoin << ") "
+                << (suffix.StartsWith("JOIN") ? "JoinType(a b c Shuffle) JoinOrder((a b) c)" : "JoinOrder(a b)") << "';\n"
+                << "SELECT COUNT(*) FROM `/Root/a` AS a\n"
+                << "JOIN (SELECT id, CAST(k AS " << type << ") AS v FROM `/Root/b` AS b) AS bb ON a.id = bb.v\n"
+                << suffix;
+            const auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), "[[256u]]", query);
+            const auto plan = TString{*result.GetStats()->GetPlan()};
+            const auto simplified = GetSimplifiedPlan(plan);
+            UNIT_ASSERT_C(FindOperatorByStringField(simplified, "JoinAlgo", BlockHash ? "BlockHash" : "Grace"), plan);
+            UNIT_ASSERT_C(CollectHashShuffleFuncs(plan) == expected, query << "\n" << plan);
+            return plan;
+        };
+
+        // Converting a.id to Decimal invalidates its source partitioning.
+        check("Decimal(12,2)", false, {"HashV2", "HashV2"});
+        check("Decimal(12,2)", true, {"HashV2", "HashV2"});
+        // A generated column sorts after a.k in JoinKeys. Keep CBO's shuffle order.
+        const auto plan = check("Decimal(12,2)", false, {"HashV2", "HashV2"}, "AND a.k = bb.id");
+        const auto shuffles = CollectHashShuffleDescriptions(plan);
+        UNIT_ASSERT_C(std::any_of(shuffles.begin(), shuffles.end(), [](const TString& desc) {
+            return desc.StartsWith("HashV2(join_key_cast") && desc.EndsWith(", a.k)");
+        }), plan);
+        // The next join needs the original Int32 key.
+        check("Decimal(12,2)", true, {"HashV2", "HashV2", "HashV2", "HashV2"},
+            "JOIN `/Root/c` AS c ON a.id = c.k");
+        // The hash uses the cast of a.id. Reusing it for bb.v would need an inferred equality.
+        const TStringBuf onDecimal = "JOIN (SELECT CAST(k AS Decimal(12,2)) AS v FROM `/Root/c` AS c) AS cc ON bb.v = cc.v";
+        check("Decimal(12,2)", true, {"HashV2", "HashV2", "HashV2", "HashV2"}, onDecimal);
+        // A broadcast join keeps the original Int32 partitioning, even when bb.v is Decimal.
+        check("Decimal(12,2)", true, {"HashV2", "HashV2"}, onDecimal, "Broadcast");
+        // Widening only the right key allows reuse of a.id when elimination is enabled.
+        check("Int16", false, {"HashV2", "HashV2"});
+        check("Int16", true, {"ColumnShardHashV1"});
+    }
+
     // Minimal ColumnShardHashV1 preserved-partitioning case.
     Y_UNIT_TEST(ShuffleEliminationSingleJoinColumnShardHashCompatibility) {
         const auto plan = ExplainHashCompatibilityQuery({"a", "b"}, R"(
@@ -1882,10 +2818,156 @@ PRAGMA ydb.OptimizerHints = '
                              << JoinSeq(", ", hashFuncs) << "\n" << plan);
     }
 
+    Y_UNIT_TEST_TWIN(ShuffleEliminationThroughLookupJoin, BlockHash) {
+        const TVector<TString> tables = {"a", "b", "l", "m"};
+        auto settings = MakeHashCompatibilitySettings(tables);
+        settings.FeatureFlags.SetEnableSeparationComputeActorsFromRead(true);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetTableClient();
+        auto tableSession = client.CreateSession().GetValueSync().GetSession();
+        CreateHashCompatibilityTables(tableSession, {"a", "b"});
+        const auto ddl = tableSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/l` (id Int32 NOT NULL, k Int32, payload Int32, PRIMARY KEY (id));
+            CREATE TABLE `/Root/m` (id Int32 NOT NULL, k Int32, payload Int32, PRIMARY KEY (id));
+        )").GetValueSync();
+        UNIT_ASSERT_C(ddl.IsSuccess(), ddl.GetIssues().ToString());
+
+        for (const auto& table : tables) {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i32 id = 1; id <= 256; ++id) {
+                rows.AddListItem().BeginStruct()
+                    .AddMember("id").Int32(id)
+                    .AddMember("k").OptionalInt32(id)
+                    .AddMember("payload").OptionalInt32(id)
+                    .EndStruct();
+            }
+            const auto inserted = client.BulkUpsert("/Root/" + table, rows.EndList().Build()).GetValueSync();
+            UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+        }
+
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto check = [&](bool eliminate, ui32 cutoff, TStringBuf sql) {
+            const TString query = TStringBuilder()
+                << "PRAGMA ydb.UseBlockHashJoin = '" << (BlockHash ? "true" : "false") << "';\n"
+                << "PRAGMA ydb.OptShuffleElimination = '" << (eliminate ? "true" : "false") << "';\n"
+                << "PRAGMA ydb.ShuffleEliminationJoinNumCutoff = '" << cutoff << "';\n"
+                << sql;
+            const auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
+
+            const auto plan = TString{*result.GetStats()->GetPlan()};
+            const auto simplified = GetSimplifiedPlan(plan);
+            UNIT_ASSERT_C(FindOperatorByStringField(simplified, "JoinAlgo", "Lookup"), plan);
+            UNIT_ASSERT_C(FindOperatorByStringField(simplified, "JoinAlgo", BlockHash ? "BlockHash" : "Grace"), plan);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetResultSet(0).RowsCount(), 256u, plan);
+            // The lookup preserves a.id's source partitioning. Only b.k needs to match it.
+            const auto expected = eliminate
+                ? TVector<TString>{"ColumnShardHashV1(b.k)"}
+                : TVector<TString>{"HashV2(a.id)", "HashV2(b.k)"};
+            UNIT_ASSERT_C(CollectHashShuffleDescriptions(plan) == expected, plan);
+        };
+
+        constexpr TStringBuf query = R"(
+            PRAGMA ydb.OptimizerHints = 'JoinType(a l Lookup) JoinType(a l b Shuffle) JoinOrder((a l) b)';
+            SELECT a.id, l.id, b.k
+            FROM `/Root/a` AS a
+            JOIN `/Root/l` AS l ON a.id = l.id
+            JOIN `/Root/b` AS b ON a.id = b.k
+        )";
+        check(false, 3, query);
+        // Eliminate shuffles during enumeration and after it.
+        check(true, 3, query);
+        check(true, 0, query);
+
+        // A downstream Map must preserve the scan layout through both lookups.
+        check(true, 4, R"(
+            PRAGMA ydb.OptimizerHints = 'JoinType(a l Lookup) JoinType(a l m Lookup) JoinType(a l m b Shuffle) JoinOrder(((a l) m) b)';
+            SELECT a.id, l.id, m.id, b.k
+            FROM `/Root/a` AS a
+            JOIN `/Root/l` AS l ON a.id = l.id
+            JOIN `/Root/m` AS m ON a.id = m.id
+            JOIN `/Root/b` AS b ON a.id = b.k
+        )");
+    }
+
+    Y_UNIT_TEST(BroadcastProbePlacementWithAndWithoutLookup) {
+        TKikimrRunner kikimr(MakeHashCompatibilitySettings({"a", "b", "c", "l"}));
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        CreateHashCompatibilityTables(tableSession, {"a", "b", "c"});
+        const auto ddl = tableSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/l` (id Int32 NOT NULL, PRIMARY KEY (id));
+        )").GetValueSync();
+        UNIT_ASSERT_C(ddl.IsSuccess(), ddl.GetIssues().ToString());
+
+        auto check = [&](const TString& sql, ui32 expectedLookups, ui32 expectedShuffles) {
+            const auto prepared = CompilePreparedQuery(kikimr, R"(
+                PRAGMA ydb.OptShuffleElimination = 'true';
+                PRAGMA ydb.ShuffleEliminationJoinNumCutoff = '0';
+            )" + sql);
+            ui32 lookups = 0;
+            ui32 maps = 0;
+            ui32 broadcasts = 0;
+            ui32 shuffles = 0;
+            for (const auto& tx : prepared->GetPhysicalQuery().GetTransactions()) {
+                for (const auto& stage : tx.GetStages()) {
+                    for (const auto& input : stage.GetInputs()) {
+                        if (input.HasMap()) {
+                            ++maps;
+                            UNIT_ASSERT_C(tx.GetStages(input.GetStageIndex()).GetIsShuffleEliminated(), sql);
+                        } else if (input.HasStreamLookup()) {
+                            ++lookups;
+                            const auto& scan = tx.GetStages(input.GetStageIndex());
+                            UNIT_ASSERT_VALUES_EQUAL_C(scan.GetIsShuffleEliminated(), expectedShuffles != 0, sql);
+                        } else if (input.HasBroadcast()) {
+                            ++broadcasts;
+                        } else if (input.HasHashShuffle()) {
+                            ++shuffles;
+                            UNIT_ASSERT_C(input.GetHashShuffle().HasColumnShardHashV1(), sql);
+                        }
+                    }
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(lookups, expectedLookups, sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(maps, 1u + expectedShuffles, sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(broadcasts, 1u, sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(shuffles, expectedShuffles, sql);
+        };
+
+        // A direct scan keeps the placement it had before lookup propagation.
+        check(R"(
+            PRAGMA ydb.OptimizerHints = 'JoinType(a c Broadcast) JoinOrder(a c)';
+            SELECT a.id, c.payload
+            FROM `/Root/a` AS a
+            JOIN `/Root/c` AS c ON a.k = c.k
+        )", 0, 0);
+
+        // A broadcast alone does not require the scan behind the lookup to be fixed.
+        check(R"(
+            PRAGMA ydb.OptimizerHints = 'JoinType(a l Lookup) JoinType(a l c Broadcast) JoinOrder((a l) c)';
+            SELECT a.id, l.id, c.payload
+            FROM `/Root/a` AS a
+            JOIN `/Root/l` AS l ON a.id = l.id
+            JOIN `/Root/c` AS c ON a.k = c.k
+        )", 1, 0);
+
+        // A later shuffle join needs the original scan layout through both stages.
+        check(R"(
+            PRAGMA ydb.OptimizerHints = 'JoinType(a l Lookup) JoinType(a l c Broadcast) JoinType(a l c b Shuffle) JoinOrder(((a l) c) b)';
+            SELECT a.id, l.id, c.payload, b.k
+            FROM `/Root/a` AS a
+            JOIN `/Root/l` AS l ON a.id = l.id
+            JOIN `/Root/c` AS c ON a.k = c.k
+            JOIN `/Root/b` AS b ON a.id = b.k
+        )", 1, 1);
+    }
+
     Y_UNIT_TEST_TWIN(DistinctShuffleEliminationTPCHQ4, CompositePartitionKey) {
         NKikimrConfig::TAppConfig appConfig;
         auto* config = appConfig.MutableTableServiceConfig();
         config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
         config->SetEnableFallbackToYqlOptimizer(false);
         config->SetAllowOlapDataQuery(true);
         config->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -1997,9 +3079,180 @@ PRAGMA ydb.OptimizerHints = '
                              << plan << "\n" << ast);
     }
 
-    Y_UNIT_TEST(ShuffleEliminationCompositeSourceSubsetKeyExecute) {
+    Y_UNIT_TEST(LegacyRboKeepsOneShuffleWithBothSidesEnabled) {
+        const TVector<TString> tables = {"a", "b"};
+        auto settings = MakeHashCompatibilitySettings(tables);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        auto& flag = settings.KqpSettings.emplace_back();
+        flag.SetName("_KqpShuffleEliminationBothSides");
+        flag.SetValue("true");
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        CreateHashCompatibilityTables(session, tables);
+
+        const auto prepared = CompilePreparedQuery(kikimr, R"(
+            PRAGMA ydb.OptShuffleElimination = "true";
+            PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinOrder(a b)';
+            SELECT a.id FROM `/Root/a` AS a JOIN `/Root/b` AS b ON a.id = b.id;
+        )");
+        size_t shuffles = 0;
+        for (const auto& tx : prepared->GetPhysicalQuery().GetTransactions()) {
+            for (const auto& stage : tx.GetStages()) {
+                for (const auto& input : stage.GetInputs()) {
+                    shuffles += input.HasHashShuffle();
+                }
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(shuffles, 1);
+    }
+
+    Y_UNIT_TEST_TWIN(ShuffleEliminationBothSides, Enabled) {
+        const TVector<TString> tables = {"a", "b", "c", "p"};
+        auto settings = MakeHashCompatibilitySettings(tables);
+        if (Enabled) {
+            auto& flag = settings.KqpSettings.emplace_back();
+            flag.SetName("_KqpShuffleEliminationBothSides");
+            flag.SetValue("true");
+        }
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        CreateHashCompatibilityTables(session, tables);
+
+        // Only compile the plan. Task placement does not yet support two map inputs.
+        struct TPlanCounts {
+            size_t HashV2 = 0;
+            size_t ColumnShard = 0;
+            size_t MapPairs = 0;
+        };
+        const auto check = [&](const TString& query, TPlanCounts expected) {
+            const auto prepared = CompilePreparedQuery(kikimr, query);
+            TPlanCounts actual;
+            for (const auto& tx : prepared->GetPhysicalQuery().GetTransactions()) {
+                for (const auto& stage : tx.GetStages()) {
+                    for (const auto& input : stage.GetInputs()) {
+                        if (input.HasHashShuffle()) {
+                            const auto& shuffle = input.GetHashShuffle();
+                            UNIT_ASSERT_C(shuffle.HasHashV2() || shuffle.HasColumnShardHashV1(), query);
+                            actual.HashV2 += shuffle.HasHashV2();
+                            actual.ColumnShard += shuffle.HasColumnShardHashV1();
+                        }
+                    }
+                    actual.MapPairs += stage.InputsSize() == 2 && stage.GetInputs(0).HasMap() && stage.GetInputs(1).HasMap();
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(actual.HashV2, expected.HashV2, query);
+            UNIT_ASSERT_VALUES_EQUAL_C(actual.ColumnShard, expected.ColumnShard, query);
+            UNIT_ASSERT_VALUES_EQUAL_C(actual.MapPairs, expected.MapPairs, query);
+        };
+
+        // CBO and stage assignment must agree on how many inputs can be reused.
+        check(R"(
+            PRAGMA ydb.OptShuffleElimination = "true";
+            PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinOrder(a b)';
+            SELECT a.id FROM `/Root/a` AS a JOIN `/Root/b` AS b ON a.id = b.id;
+        )", {.ColumnShard = Enabled ? 0u : 1u, .MapPairs = Enabled ? 1u : 0u});
+
+        // Large inputs make a broadcast inapplicable even without an algorithm hint.
+        check(R"(
+            PRAGMA ydb.OptShuffleElimination = "true";
+            PRAGMA ydb.OptimizerHints = 'Bytes(a # 16000000) Bytes(b # 16000000)';
+            SELECT a.id FROM `/Root/a` AS a JOIN `/Root/b` AS b ON a.id = b.id;
+        )", {.ColumnShard = Enabled ? 0u : 1u, .MapPairs = Enabled ? 1u : 0u});
+
+        // Without CBO the second join must see the layout preserved by the first.
+        check(R"(
+            PRAGMA ydb.OptShuffleElimination = "true";
+            PRAGMA ydb.CostBasedOptimizationLevel = "1";
+            SELECT a.id FROM `/Root/a` AS a JOIN `/Root/b` AS b ON a.id = b.id AND a.k = b.k
+            JOIN `/Root/c` AS c ON a.id = c.id;
+        )", {.ColumnShard = Enabled ? 0u : 2u, .MapPairs = Enabled ? 2u : 0u});
+        check(R"(
+            PRAGMA ydb.OptShuffleElimination = "false";
+            PRAGMA ydb.CostBasedOptimizationLevel = "1";
+            SELECT a.id FROM `/Root/a` AS a JOIN `/Root/b` AS b ON a.id = b.id;
+        )", {.HashV2 = 2});
+
+        // Mapping both inputs propagates the scan hash backwards to both shuffles
+        // of the first join. With one map the left side keeps the default hash.
+        check(R"(
+            PRAGMA ydb.OptShuffleElimination = "true";
+            PRAGMA ydb.CostBasedOptimizationLevel = "1";
+            SELECT a.k FROM `/Root/a` AS a JOIN `/Root/b` AS b ON a.k = b.k
+            JOIN `/Root/c` AS c ON a.k = c.id;
+        )", Enabled ? TPlanCounts{.ColumnShard = 2, .MapPairs = 1} : TPlanCounts{.HashV2 = 3});
+
+        // LIMIT gathers each input. Neither side still has a reusable hash.
+        check(R"(
+            PRAGMA ydb.OptShuffleElimination = "true";
+            PRAGMA ydb.CostBasedOptimizationLevel = "1";
+            SELECT l.id FROM (SELECT id FROM `/Root/a` LIMIT 5) AS l
+            JOIN (SELECT id FROM `/Root/b` LIMIT 5) AS r ON l.id = r.id;
+        )", {.HashV2 = 2});
+
+        const auto schema = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/d` (x Int32 NOT NULL, y Int32 NOT NULL, PRIMARY KEY (x, y))
+                PARTITION BY HASH(x, y) WITH (STORE = COLUMN, PARTITION_COUNT = 4);
+            CREATE TABLE `/Root/e` (id64 Int64 NOT NULL, PRIMARY KEY (id64))
+                PARTITION BY HASH(id64) WITH (STORE = COLUMN, PARTITION_COUNT = 4);
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+        // A crossed key order or a cast can still leave one full partition key usable.
+        const auto checkKeys = [&](TStringBuf from, TPlanCounts expected) {
+            const auto query = TStringBuilder()
+                << "PRAGMA ydb.OptShuffleElimination = 'true';\n"
+                << "PRAGMA ydb.CostBasedOptimizationLevel = '1';\n"
+                << "SELECT l.* FROM " << from;
+            check(query, expected);
+        };
+        checkKeys("`/Root/d` AS l JOIN `/Root/d` AS r ON l.y = r.y AND l.x = r.x",
+            Enabled ? TPlanCounts{.MapPairs = 1} : TPlanCounts{.ColumnShard = 1});
+        checkKeys("`/Root/d` AS l JOIN `/Root/d` AS r ON l.y = r.x AND l.x = r.y", {.ColumnShard = 1});
+        checkKeys("`/Root/d` AS l JOIN `/Root/d` AS r ON l.x = r.x", {.HashV2 = 2});
+        checkKeys("`/Root/a` AS l JOIN `/Root/e` AS r ON l.id = r.id64", {.ColumnShard = 1});
+
+        check(R"(
+            PRAGMA ydb.OptShuffleElimination = "true";
+            PRAGMA ydb.OptimizerHints = 'JoinType(a e Shuffle) JoinOrder(a e)';
+            SELECT a.id FROM `/Root/a` AS a JOIN `/Root/e` AS e ON a.id = e.id64;
+        )", {.ColumnShard = 1});
+
+        // A one-sided map preserves the scan hash for the next join.
+        check(R"(
+            PRAGMA ydb.OptShuffleElimination = "true";
+            PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinType(a b c Shuffle) JoinOrder((a b) c) Bytes(a b # 100000000)';
+            SELECT a.id FROM `/Root/a` AS a JOIN `/Root/b` AS b ON a.id = b.k
+            JOIN `/Root/c` AS c ON a.id = c.id;
+        )", {.ColumnShard = Enabled ? 1u : 2u, .MapPairs = Enabled ? 1u : 0u});
+
+        // The two lower joins both produce HashV2 on k.
+        check(R"(
+            PRAGMA ydb.OptShuffleElimination = "true";
+            PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinType(c p Shuffle) JoinType(a b c p Shuffle) JoinOrder((a b) (c p))';
+            SELECT a.k FROM `/Root/a` AS a JOIN `/Root/b` AS b ON a.k = b.k
+            JOIN `/Root/c` AS c ON a.k = c.k JOIN `/Root/p` AS p ON c.k = p.k;
+        )", {.HashV2 = Enabled ? 4u : 5u, .MapPairs = Enabled ? 1u : 0u});
+
+        // With one map, CBO can keep either side. With two maps, the column
+        // scan constrains the earlier join regardless of CBO's preference.
+        check(R"(
+            PRAGMA ydb.OptShuffleElimination = "true";
+            PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinType(a b c Shuffle) JoinOrder((a b) c) Bytes(a b # 100000000)';
+            SELECT a.k FROM `/Root/a` AS a JOIN `/Root/b` AS b ON a.k = b.k
+            JOIN `/Root/c` AS c ON a.k = c.id;
+        )", Enabled ? TPlanCounts{.ColumnShard = 2, .MapPairs = 1} : TPlanCounts{.HashV2 = 3});
+        check(R"(
+            PRAGMA ydb.OptShuffleElimination = "true";
+            PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinType(a b c Shuffle) JoinOrder((a b) c) Bytes(a b # 100)';
+            SELECT a.k FROM `/Root/a` AS a JOIN `/Root/b` AS b ON a.k = b.k
+            JOIN `/Root/c` AS c ON a.k = c.id;
+        )", Enabled ? TPlanCounts{.ColumnShard = 2, .MapPairs = 1} : TPlanCounts{.HashV2 = 2, .ColumnShard = 1});
+    }
+
+    Y_UNIT_TEST_TWIN(ShuffleEliminationCompositeSourceSubsetKeyExecute, WithCbo) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -2094,8 +3347,7 @@ PRAGMA ydb.OptimizerHints = '
             UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
         }
 
-        const TString query = R"(
-            PRAGMA ydb.CostBasedOptimizationLevel = "4";
+        const TString query = TStringBuilder() << "PRAGMA ydb.CostBasedOptimizationLevel = '" << (WithCbo ? 4 : 1) << "';\n" << R"(
             PRAGMA ydb.OptShuffleElimination = "true";
             PRAGMA ydb.OptimizerHints = '
                 JoinType(b a Shuffle)
@@ -2435,6 +3687,281 @@ PRAGMA ydb.OptimizerHints = '
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 
         UNIT_ASSERT_C(!result.GetPlan().empty(), result.GetPlan());
+    }
+
+    Y_UNIT_TEST(PushTopSortWithColumnsAfterKey) {
+        // Column-shard schema caches are process-wide and keyed by path ID, which every new runner reuses,
+        // and earlier tests have these columns in a different primary key.
+        NOlap::TSchemaCachesManager::DropCaches();
+
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
+
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto dbSession = db.CreateSession().GetValueSync().GetSession();
+
+        const auto schemaResult = dbSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/olap` (
+                a Int64 NOT NULL,
+                b Int64 NOT NULL,
+                c Int64 NOT NULL,
+                primary key(a, b)
+            ) WITH (STORE = column);
+
+            CREATE TABLE `/Root/row` (
+                a Int64 NOT NULL,
+                b Int64 NOT NULL,
+                c Int64 NOT NULL,
+                primary key(a, b)
+            );
+        )").GetValueSync();
+        UNIT_ASSERT_C(schemaResult.IsSuccess(), schemaResult.GetIssues().ToString());
+
+        for (const TString table : {"/Root/olap", "/Root/row"}) {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (const auto& [a, b, c] : std::vector<std::tuple<i64, i64, i64>>{{0, 9, 1}, {1, 1, 7}, {1, 2, 5}, {2, 1, 3}, {2, 2, 4}}) {
+                rows.AddListItem().BeginStruct().AddMember("a").Int64(a).AddMember("b").Int64(b).AddMember("c").Int64(c).EndStruct();
+            }
+            rows.EndList();
+            const auto result = db.BulkUpsert(table, rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+
+        const auto run = [&](const TString& query, NYdb::NQuery::EExecMode execMode) {
+            auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+            auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(execMode)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString() << " Query: " << query);
+            return result;
+        };
+
+        struct TCase {
+            TString Query;
+            TString Expected;
+            // How many reads get a limit.
+            ui32 ReadLimits;
+        };
+
+        const std::vector<TCase> cases = {
+            // The key is unique, so a column after the full key does not change the order.
+            {"select a, b from `/Root/olap` order by a, b, c limit 3", "[[0;9];[1;1];[1;2]]", 1},
+            {"select a, b from `/Root/olap` order by a desc, b desc, c desc limit 3", "[[2;2];[2;1];[1;2]]", 1},
+            {"select a, b from `/Root/olap` order by a, b, c limit 2 offset 2", "[[1;2];[2;1]]", 1},
+            {"select a, b from `/Root/row` order by a, b, c limit 3", "[[0;9];[1;1];[1;2]]", 1},
+            // As in the old optimizer, every sort column needs the same direction.
+            {"select a, b from `/Root/olap` order by a, b, c desc limit 3", "[[0;9];[1;1];[1;2]]", 0},
+            // A column before the end of the key changes the order.
+            {"select a, b from `/Root/olap` order by a, c limit 3", "[[0;9];[1;2];[1;1]]", 0},
+            {"select a, b from `/Root/row` order by a, c limit 3", "[[0;9];[1;2];[1;1]]", 0},
+        };
+
+        for (const auto& testCase : cases) {
+            const TString query = TStringBuilder() << "PRAGMA YqlSelect = \"force\"; " << testCase.Query << ";";
+            const auto ast = *run(query, NYdb::NQuery::EExecMode::Explain).GetStats()->GetAst();
+            UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "ItemsLimit"), testCase.ReadLimits, query << " AST: " << ast);
+            CompareYson(testCase.Expected, FormatResultSetYson(run(query, NYdb::NQuery::EExecMode::Execute).GetResultSet(0)));
+        }
+    }
+
+    Y_UNIT_TEST(PushTopSortBelowComputedColumns) {
+        // Column-shard schema caches are process-wide and keyed by path ID, which every new runner reuses,
+        // and earlier tests have these columns in a different primary key.
+        NOlap::TSchemaCachesManager::DropCaches();
+
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
+
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto dbSession = db.CreateSession().GetValueSync().GetSession();
+
+        const auto schemaResult = dbSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/olap` (
+                a Int64 NOT NULL,
+                b Int64 NOT NULL,
+                c Int64 NOT NULL,
+                primary key(a, b)
+            ) WITH (STORE = column);
+
+            CREATE TABLE `/Root/row` (
+                a Int64 NOT NULL,
+                b Int64 NOT NULL,
+                c Int64 NOT NULL,
+                primary key(a, b)
+            );
+        )").GetValueSync();
+        UNIT_ASSERT_C(schemaResult.IsSuccess(), schemaResult.GetIssues().ToString());
+
+        for (const TString table : {"/Root/olap", "/Root/row"}) {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (const auto& [a, b, c] : std::vector<std::tuple<i64, i64, i64>>{{0, 9, 1}, {1, 1, 7}, {1, 2, 5}, {2, 1, 3}, {2, 2, 4}}) {
+                rows.AddListItem().BeginStruct().AddMember("a").Int64(a).AddMember("b").Int64(b).AddMember("c").Int64(c).EndStruct();
+            }
+            rows.EndList();
+            const auto result = db.BulkUpsert(table, rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+
+        const auto run = [&](const TString& query, NYdb::NQuery::EExecMode execMode) {
+            auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+            auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(execMode)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString() << " Query: " << query);
+            return result;
+        };
+
+        struct TCase {
+            TString Query;
+            TString Expected;
+            // How many reads get a limit.
+            ui32 ReadLimits;
+        };
+
+        const std::vector<TCase> cases = {
+            // A computed output that is not a sort key is computed after the sort, which reaches the read.
+            {"select a, b, c + 1 as d from `/Root/olap` order by a, b limit 3", "[[0;9;2];[1;1;8];[1;2;6]]", 1},
+            {"select a, c * 2 as d from `/Root/olap` order by a desc, b desc limit 2", "[[2;8];[2;6]]", 1},
+            {"select a as x, b, c + 1 as d from `/Root/olap` order by x, b limit 2", "[[0;9;2];[1;1;8]]", 1},
+            {"select a, b, c + 1 as d from `/Root/olap` where c > 3 order by a, b limit 2", "[[1;1;8];[1;2;6]]", 1},
+            {"select a, b, c + 1 as d from `/Root/row` order by a, b limit 3", "[[0;9;2];[1;1;8];[1;2;6]]", 1},
+            // A computed sort key keeps the sort above the map.
+            {"select a, c + 1 as d from `/Root/olap` order by d limit 2", "[[0;2];[2;4]]", 0},
+            {"select a, b, c + 1 as d from `/Root/olap` order by a, b, d limit 3", "[[0;9;2];[1;1;8];[1;2;6]]", 0},
+            {"select a, b, c + 1 as d from `/Root/row` order by a, b, d limit 3", "[[0;9;2];[1;1;8];[1;2;6]]", 0},
+        };
+
+        for (const auto& testCase : cases) {
+            const TString query = TStringBuilder() << "PRAGMA YqlSelect = \"force\"; " << testCase.Query << ";";
+            const auto ast = *run(query, NYdb::NQuery::EExecMode::Explain).GetStats()->GetAst();
+            UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "ItemsLimit"), testCase.ReadLimits, query << " AST: " << ast);
+            CompareYson(testCase.Expected, FormatResultSetYson(run(query, NYdb::NQuery::EExecMode::Execute).GetResultSet(0)));
+        }
+    }
+
+    Y_UNIT_TEST(RemoveRedundantSorts) {
+        // Column-shard schema caches are process-wide and keyed by path ID, which every new runner reuses,
+        // and earlier tests have these columns in a different primary key.
+        NOlap::TSchemaCachesManager::DropCaches();
+
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
+
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto dbSession = db.CreateSession().GetValueSync().GetSession();
+
+        const auto schemaResult = dbSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/olap` (
+                a Int64 NOT NULL,
+                b Int64 NOT NULL,
+                c Int64 NOT NULL,
+                primary key(a, b)
+            ) WITH (STORE = column);
+
+            CREATE TABLE `/Root/row` (
+                a Int64 NOT NULL,
+                d Int64 NOT NULL,
+                primary key(a)
+            );
+        )").GetValueSync();
+        UNIT_ASSERT_C(schemaResult.IsSuccess(), schemaResult.GetIssues().ToString());
+
+        NYdb::TValueBuilder olapRows;
+        olapRows.BeginList();
+        for (const auto& [a, b, c] : std::vector<std::tuple<i64, i64, i64>>{{0, 9, 1}, {1, 1, 7}, {1, 2, 5}, {2, 1, 3}, {2, 2, 4}}) {
+            olapRows.AddListItem().BeginStruct().AddMember("a").Int64(a).AddMember("b").Int64(b).AddMember("c").Int64(c).EndStruct();
+        }
+        olapRows.EndList();
+        const auto olapResult = db.BulkUpsert("/Root/olap", olapRows.Build()).GetValueSync();
+        UNIT_ASSERT_C(olapResult.IsSuccess(), olapResult.GetIssues().ToString());
+
+        NYdb::TValueBuilder rowRows;
+        rowRows.BeginList();
+        for (const auto& [a, d] : std::vector<std::pair<i64, i64>>{{1, 100}, {2, 200}}) {
+            rowRows.AddListItem().BeginStruct().AddMember("a").Int64(a).AddMember("d").Int64(d).EndStruct();
+        }
+        rowRows.EndList();
+        const auto rowResult = db.BulkUpsert("/Root/row", rowRows.Build()).GetValueSync();
+        UNIT_ASSERT_C(rowResult.IsSuccess(), rowResult.GetIssues().ToString());
+
+        const auto run = [&](const TString& query, NYdb::NQuery::EExecMode execMode) {
+            auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+            auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(execMode)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString() << " Query: " << query);
+            return result;
+        };
+
+        struct TCase {
+            TString Query;
+            TString Expected;
+            // Whether the result rows come in a defined order.
+            bool Ordered;
+            // How many sorts without a limit the plan has.
+            ui32 Sorts;
+            // How many aggregates reach the read.
+            std::optional<ui32> OlapAggregates;
+            // How many filters reach the read.
+            std::optional<ui32> OlapFilters;
+        };
+
+        const TString sorted = "(select a, b, c from `/Root/olap` order by c)";
+        const std::vector<TCase> cases = {
+            // The order of a subquery is lost in an aggregate, a join or a union all, so its sort goes.
+            {"select count(*) from " + sorted, "[[5u]]", true, 0, 1, std::nullopt},
+            {"select a, count(*) as n from " + sorted + " group by a order by a", "[[0;1u];[1;2u];[2;2u]]", true, 1, 1, std::nullopt},
+            {"select o.a, r.d from " + sorted + " as o join `/Root/row` as r on o.a = r.a order by o.a, r.d", "[[1;100];[1;100];[2;200];[2;200]]", true, 1, std::nullopt, std::nullopt},
+            {"select count(*) from (select a from " + sorted + " union all select a from `/Root/row`)", "[[7u]]", true, 0, std::nullopt, std::nullopt},
+            // An outer sort replaces the order of the subquery.
+            {"select a, b from " + sorted + " order by a, b limit 2", "[[0;9];[1;1]]", true, 0, std::nullopt, std::nullopt},
+            // A result without ORDER BY does not keep the order of a subquery, so its filters reach the read.
+            {"select a, b from " + sorted, "[[0;9];[1;1];[1;2];[2;1];[2;2]]", false, 0, std::nullopt, std::nullopt},
+            {"select a, b from " + sorted + " where c > 3", "[[1;1];[1;2];[2;2]]", false, 0, std::nullopt, 1},
+            {"select a, b from " + sorted + " where a = 1", "[[1;1];[1;2]]", false, 0, std::nullopt, std::nullopt},
+            // Nor does a limit of an outer select, so any rows are an answer.
+            {"select count(*) from (select a, b from " + sorted + " limit 2)", "[[2u]]", true, 0, std::nullopt, std::nullopt},
+            {"select count(*) from (select a, b from " + sorted + " where c > 3 limit 2)", "[[2u]]", true, 0, std::nullopt, 1},
+            // The sort stays for the ORDER BY of the result and of a limit in the same select.
+            {"select a, b from `/Root/olap` order by c", "[[0;9];[2;1];[2;2];[1;2];[1;1]]", true, 1, std::nullopt, std::nullopt},
+            {"select a, b from `/Root/olap` order by c limit 2", "[[0;9];[2;1]]", true, 0, std::nullopt, std::nullopt},
+            {"select sum(c) from (select c from `/Root/olap` order by c limit 2)", "[[[4]]]", true, 0, std::nullopt, std::nullopt},
+            {"select sum(c) from (select c from (select c from `/Root/olap` order by c limit 3) limit 3)", "[[[8]]]", true, 0, std::nullopt, std::nullopt},
+            {"select a, b from (select a, b, c from `/Root/olap` order by c limit 3) where c > 3", "[[2;2]]", true, 0, std::nullopt, 0},
+        };
+
+        for (const auto& testCase : cases) {
+            const TString query = TStringBuilder() << "PRAGMA YqlSelect = \"force\"; PRAGMA Kikimr.OptEnableOlapPushdownAggregate = \"true\"; "
+                                                   << testCase.Query << ";";
+            const auto explain = run(query, NYdb::NQuery::EExecMode::Explain);
+            NJson::TJsonValue plan;
+            NJson::ReadJsonTree(*explain.GetStats()->GetPlan(), &plan, true);
+            UNIT_ASSERT_VALUES_EQUAL_C(CountPlanNodesByKv(plan, "Name", "Sort"), testCase.Sorts, query << " Plan: " << *explain.GetStats()->GetPlan());
+            const auto ast = *explain.GetStats()->GetAst();
+            if (testCase.OlapAggregates) {
+                UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "KqpOlapAgg"), *testCase.OlapAggregates, query << " AST: " << ast);
+            }
+            if (testCase.OlapFilters) {
+                UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "KqpOlapFilter"), *testCase.OlapFilters, query << " AST: " << ast);
+            }
+            const auto rows = FormatResultSetYson(run(query, NYdb::NQuery::EExecMode::Execute).GetResultSet(0));
+            if (testCase.Ordered) {
+                CompareYson(testCase.Expected, rows);
+            } else {
+                CompareYsonUnordered(testCase.Expected, rows, query);
+            }
+        }
     }
 
 }

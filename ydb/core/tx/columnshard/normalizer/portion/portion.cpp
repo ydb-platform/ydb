@@ -24,7 +24,8 @@ public:
 
         for (auto&& portionInfo : Portions) {
             auto schema = Schemas->FindPtr(portionInfo.GetPortionInfo().GetPortionId());
-            AFL_VERIFY(!!schema)("portion_id", portionInfo.GetPortionInfo().GetPortionId());
+            YDB_LOG_VERIFY(!!schema,
+                {"portionId", portionInfo.GetPortionInfo().GetPortionId()});
             portionInfo.SaveToDatabase(db, (*schema)->GetIndexInfo().GetPKFirstColumnId(), true);
         }
         return true;
@@ -35,7 +36,7 @@ public:
     }
 };
 
-bool TPortionsNormalizer::CheckPortion(const NColumnShard::TTablesManager&, const TPortionDataAccessor& portionInfo) const {
+bool TPortionsNormalizer::ShouldSkipPortion(const NColumnShard::TTablesManager&, const TPortionDataAccessor& portionInfo) const {
     return KnownPortions.contains(portionInfo.GetPortionInfo().GetAddress());
 }
 

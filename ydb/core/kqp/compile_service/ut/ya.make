@@ -1,8 +1,5 @@
 UNITTEST_FOR(ydb/core/kqp/compile_service)
 
-FORK_SUBTESTS()
-SPLIT_FACTOR(50)
-
 IF (SANITIZER_TYPE)
     SIZE(MEDIUM)
     REQUIREMENTS(cpu:1)
@@ -12,7 +9,9 @@ ELSE()
 ENDIF()
 
 SRCS(
+    kqp_query_cache_ut.cpp
     kqp_replay_log_ut.cpp
+    peephole_cache_ut.cpp
 )
 
 PEERDIR(

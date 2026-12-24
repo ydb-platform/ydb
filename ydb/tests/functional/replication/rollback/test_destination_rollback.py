@@ -20,6 +20,7 @@ from ydb.tests.oss.ydb_sdk_import import ydb
 DATABASE = "/Root"
 METADATA = (("x-ydb-database", DATABASE),)
 TIMEOUT = 60
+KEY_RANGE_PARTITIONING = "enable_cdc_key_range_partitioning"
 
 
 def wait_for(description, predicate, allow_missing_table=False):
@@ -60,7 +61,7 @@ def unpack(response, result_type):
 
 
 class Database:
-    def __init__(self, name):
+    def __init__(self, name, feature_flags):
         directory = Path(yatest.common.output_path(name))
         directory.mkdir()
         self.cluster = KiKiMR(KikimrConfigGenerator(
@@ -70,6 +71,7 @@ class Database:
             pdisk_store_path=str(directory),
             static_pdisk_size=16 * 1024**3,
             use_in_memory_pdisks=False,
+            extra_feature_flags=feature_flags,
             extra_grpc_services=["replication"],
         ), cluster_name=name)
         self.disk_paths = [Path(disk["pdisk_path"]) for disk in self.cluster.config.pdisks_info]
@@ -109,6 +111,10 @@ class Database:
             node.start()
         self.connect()
 
+    def disable_feature_flag(self, name):
+        self.cluster.config.yaml_config["feature_flags"][name] = False
+        self.cluster.overwrite_configs(self.cluster.config.full_config)
+
     def query(self, query):
         return self.pool.execute_with_retries(
             query,
@@ -141,10 +147,18 @@ class Database:
             partition.partition_stats.partition_offsets.end,
         )
 
+    def partitioning_strategy(self, topic):
+        response = ydb_topic_v1_pb2_grpc.TopicServiceStub(self.channel).DescribeTopic(
+            ydb_topic_pb2.DescribeTopicRequest(path=topic),
+            metadata=METADATA, timeout=5,
+        )
+        result = unpack(response, ydb_topic_pb2.DescribeTopicResult)
+        return result.partitioning_settings.auto_partitioning_settings.strategy
+
 
 @contextmanager
-def database(name):
-    instance = Database(name)
+def database(name, feature_flags):
+    instance = Database(name, feature_flags)
     try:
         instance.cluster.start()
         instance.connect()
@@ -172,8 +186,8 @@ def copy_disk(source, destination):
 
 def test_destination_disk_rollback_stops_replication():
     with ExitStack() as cleanup:
-        source = cleanup.enter_context(database("source"))
-        destination = cleanup.enter_context(database("destination"))
+        source = cleanup.enter_context(database("source", [KEY_RANGE_PARTITIONING]))
+        destination = cleanup.enter_context(database("destination", [KEY_RANGE_PARTITIONING]))
         source.query("CREATE TABLE t (id Uint64 NOT NULL, value Utf8, PRIMARY KEY(id));")
         source.query('UPSERT INTO t (id, value) VALUES (1u, "initial");')
         destination.query(
@@ -261,3 +275,38 @@ def test_destination_disk_rollback_stops_replication():
             assert result.WhichOneof("state") == "error", result
         assert destination.rows() == actual
         assert source.consumer(topic)[0] == stopped_offset
+
+
+def test_direct_feed_applies_transaction_atomically_after_key_range_disabled():
+    with ExitStack() as cleanup:
+        source = cleanup.enter_context(database("direct_source", []))
+        destination = cleanup.enter_context(database("direct_destination", [KEY_RANGE_PARTITIONING]))
+        source.query(
+            "CREATE TABLE t (id Uint64 NOT NULL, value Utf8, PRIMARY KEY(id)) "
+            "WITH (PARTITION_AT_KEYS = (100));"
+        )
+        source.query('UPSERT INTO t (id, value) VALUES (1u, "initial");')
+        destination.query(
+            'CREATE ASYNC REPLICATION r FOR t AS t WITH ('
+            f'CONNECTION_STRING="grpc://{source.cluster.nodes[1].endpoint}/?database=/Root", '
+            'CONSISTENCY_LEVEL="GLOBAL");'
+        )
+        wait_for("initial scan", lambda: destination.rows() == [1], allow_missing_table=True)
+        replication = wait_for("replication description", destination.replication)
+        topic = "/Root/t/" + replication.items[0].source_changefeed_name
+        assert source.partitioning_strategy(topic) == ydb_topic_pb2.AUTO_PARTITIONING_STRATEGY_DISABLED
+
+        destination.stop_nodes()
+        destination.disable_feature_flag(KEY_RANGE_PARTITIONING)
+        destination.start_nodes()
+        wait_for("restart with key range partitioning disabled", lambda: destination.rows() == [1])
+
+        source.query('UPSERT INTO t (id, value) VALUES (2u, "transaction"), (102u, "transaction");')
+        expected = [1, 2, 102]
+
+        def applied():
+            rows = destination.rows()
+            assert rows in ([1], expected), rows
+            return rows == expected
+
+        wait_for("multi-row source transaction", applied)

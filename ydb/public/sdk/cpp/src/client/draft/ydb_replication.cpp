@@ -91,13 +91,18 @@ const std::optional<float>& TStats::GetInitialScanProgress() const {
     return InitialScanProgress_;
 }
 
-TRunningState::TRunningState(const TStats& stats)
+TRunningState::TRunningState(const TStats& stats, NYdb::NIssue::TIssues&& issues)
     : Stats_(stats)
+    , Issues_(std::move(issues))
 {
 }
 
 const TStats& TRunningState::GetStats() const {
     return Stats_;
+}
+
+const NYdb::NIssue::TIssues& TRunningState::GetIssues() const {
+    return Issues_;
 }
 
 class TErrorState::TImpl {
@@ -152,6 +157,79 @@ TReplicationDescription::TReplicationDescription(const Ydb::Replication::Describ
         }
     }
 
+    if (desc.has_transactions()) {
+        auto& transactions = Transactions_.emplace();
+        transactions.Assigned.reserve(desc.transactions().assigned_size());
+        for (const auto& item : desc.transactions().assigned()) {
+            transactions.Assigned.push_back(TAssignedTransaction{
+                .UpperBoundBarrier = NScheme::TVirtualTimestamp(item.upper_bound_barrier()),
+                .WriteTxId = item.write_tx_id(),
+            });
+        }
+        transactions.Pending.reserve(desc.transactions().pending_size());
+        for (const auto& version : desc.transactions().pending()) {
+            transactions.Pending.emplace_back(version);
+        }
+    }
+    if (desc.has_schema_sync()) {
+        const auto& from = desc.schema_sync();
+        auto& schemaSync = SchemaSync_.emplace();
+        schemaSync.InitialRoundDone = from.initial_round_done();
+        if (from.has_last_round_time()) {
+            schemaSync.LastRoundTime = TInstant::MicroSeconds(
+                google::protobuf::util::TimeUtil::TimestampToMicroseconds(from.last_round_time()));
+        }
+        if (from.has_last_walk_time()) {
+            schemaSync.LastWalkTime = TInstant::MicroSeconds(
+                google::protobuf::util::TimeUtil::TimestampToMicroseconds(from.last_walk_time()));
+        }
+        schemaSync.RoundIssues = IssuesFromMessage(from.round_issues());
+        schemaSync.ObjectCount = from.object_count();
+        schemaSync.Objects.reserve(from.objects_size());
+        for (const auto& object : from.objects()) {
+            using EObjectState = TSchemaSyncObject::EState;
+            EObjectState state = EObjectState::Unspecified;
+            switch (object.state()) {
+            case Ydb::Replication::DescribeReplicationResult::SchemaSync::Object::STATE_PENDING:
+                state = EObjectState::Pending;
+                break;
+            case Ydb::Replication::DescribeReplicationResult::SchemaSync::Object::STATE_ACTIVE:
+                state = EObjectState::Active;
+                break;
+            case Ydb::Replication::DescribeReplicationResult::SchemaSync::Object::STATE_BLOCKED:
+                state = EObjectState::Blocked;
+                break;
+            case Ydb::Replication::DescribeReplicationResult::SchemaSync::Object::STATE_DROPPING:
+                state = EObjectState::Dropping;
+                break;
+            default:
+                break;
+            }
+            using EObjectKind = TSchemaSyncObject::EKind;
+            EObjectKind kind = EObjectKind::Unspecified;
+            switch (object.kind()) {
+            case Ydb::Replication::DescribeReplicationResult::SchemaSync::Object::KIND_TABLE:
+                kind = EObjectKind::Table;
+                break;
+            case Ydb::Replication::DescribeReplicationResult::SchemaSync::Object::KIND_TOPIC:
+                kind = EObjectKind::Topic;
+                break;
+            default:
+                break;
+            }
+            schemaSync.Objects.push_back(TSchemaSyncObject{
+                .SrcPath = object.source_path(),
+                .DstPath = object.destination_path(),
+                .State = state,
+                .Issues = IssuesFromMessage(object.issues()),
+                .Kind = kind,
+            });
+        }
+        for (const auto& skipped : from.not_replicated_objects()) {
+            schemaSync.NotReplicatedObjects.push_back({skipped.source_path(), skipped.reason()});
+        }
+    }
+
     Items_.reserve(desc.items_size());
     for (const auto& item : desc.items()) {
         Items_.push_back(TItem{
@@ -161,6 +239,8 @@ TReplicationDescription::TReplicationDescription(const Ydb::Replication::Describ
             .Stats = TStats(item.stats()),
             .SrcChangefeedName = item.has_source_changefeed_name()
                 ? std::make_optional(item.source_changefeed_name()) : std::nullopt,
+            .Issues = IssuesFromMessage(item.issues()),
+            .ChecksumStatus = item.has_checksum_status() ? std::make_optional(TChecksumStatus(item.checksum_status())) : std::nullopt,
         });
     }
 
@@ -175,7 +255,7 @@ TReplicationDescription::TReplicationDescription(const Ydb::Replication::Describ
 
     switch (desc.state_case()) {
     case Ydb::Replication::DescribeReplicationResult::kRunning:
-        State_ = TRunningState(desc.running().stats());
+        State_ = TRunningState(desc.running().stats(), IssuesFromMessage(desc.running().issues()));
         break;
 
     case Ydb::Replication::DescribeReplicationResult::kError:
@@ -219,6 +299,14 @@ const TGlobalConsistency& TReplicationDescription::GetGlobalConsistency() const 
     return std::get<TGlobalConsistency>(ConsistencyLevel_);
 }
 
+
+const std::optional<TReplicationDescription::TTransactions>& TReplicationDescription::GetTransactions() const {
+    return Transactions_;
+}
+
+const std::optional<TReplicationDescription::TSchemaSync>& TReplicationDescription::GetSchemaSync() const {
+    return SchemaSync_;
+}
 
 TReplicationDescription::EState TReplicationDescription::GetState() const {
     return static_cast<EState>(State_.index());
@@ -353,6 +441,34 @@ TDescribeTransferResult::TDescribeTransferResult(TStatus&& status, Ydb::Replicat
     *Proto_ = std::move(desc);
 }
 
+namespace {
+TTableChecksum ReadChecksum(const Ydb::Replication::TableChecksum& value) {
+    return { value.row_count(), value.hash() };
+}
+}   // namespace
+
+TChecksumStatus::TChecksumStatus(const Ydb::Replication::DescribeReplicationResult_Item_ChecksumStatus& proto)
+    : Status(static_cast<EStatus>(proto.status()))
+    , Issues(IssuesFromMessage(proto.issues()))
+    , FinishedAt(TInstant::MicroSeconds(google::protobuf::util::TimeUtil::TimestampToMicroseconds(proto.finished_at())))
+{
+    LastResults.reserve(proto.last_results_size());
+    for (const auto& result : proto.last_results()) {
+        LastResults.push_back(TResult{
+            .Source = ReadChecksum(result.source()),
+            .Destination = ReadChecksum(result.destination()),
+            .Matches = result.matches(),
+            .FinishedAt = TInstant::MicroSeconds(google::protobuf::util::TimeUtil::TimestampToMicroseconds(result.finished_at())),
+            .SourceSnapshot = result.has_source_snapshot()
+                ? std::make_optional(NScheme::TVirtualTimestamp(result.source_snapshot()))
+                : std::nullopt,
+            .DestinationSnapshot = result.has_destination_snapshot()
+                ? std::make_optional(NScheme::TVirtualTimestamp(result.destination_snapshot()))
+                : std::nullopt,
+            .Algorithm = result.has_algorithm() ? std::make_optional(std::string(result.algorithm())) : std::nullopt,
+        });
+    }
+}
 
 class TReplicationClient::TImpl: public TClientImplCommon<TReplicationClient::TImpl> {
 public:

@@ -24,6 +24,8 @@ const TVector<TRuleId> PreferredRules = {
     RULE(Keyword_in_uncompat),
     RULE(Keyword_window_uncompat),
     RULE(Keyword_hint_uncompat),
+    RULE(Keyword_pattern_uncompat),
+    RULE(Keyword_skip_uncompat),
     RULE(Keyword_as_compat),
     RULE(Keyword_compat),
     RULE(Type_id),
@@ -51,6 +53,12 @@ bool IsDropTableStack(const TParserCallStack& stack) {
 
 bool IsDropViewStack(const TParserCallStack& stack) {
     return Find(stack, RULE(Drop_view_stmt)) != std::end(stack);
+}
+
+bool IsChecksumTableStack(const TParserCallStack& stack) {
+    return Contains({RULE(Checksum_table_stmt),
+                     RULE(Simple_table_ref_core),
+                     RULE(Object_ref)}, stack);
 }
 
 bool IsTableRefStack(const TParserCallStack& stack) {
@@ -127,7 +135,8 @@ bool IsLikelyObjectRefStack(const TParserCallStack& stack) {
 }
 
 bool IsLikelyExistingTableStack(const TParserCallStack& stack) {
-    return (IsTableRefStack(stack) && !IsDropViewStack(stack)) || IsDropTableStack(stack);
+    return (IsTableRefStack(stack) && !IsDropViewStack(stack)) || IsDropTableStack(stack) ||
+           IsChecksumTableStack(stack);
 }
 
 bool IsLikelyExistingViewStack(const TParserCallStack& stack) {

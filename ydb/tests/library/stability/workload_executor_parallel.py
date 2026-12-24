@@ -36,14 +36,13 @@ class ParallelWorkloadTestBase:
     event_process_mode: str = get_external_param('event_process_mode', None)  # one of: save, send, both
     ignore_stderr_content: str = external_param_is_true('ignore_stderr_content')
     ydb_database = get_external_param('ydb-db', '/Root/db1').lstrip('/')
-    static_location = get_external_param('nemesis-static-location', None)
 
     @pytest.fixture(autouse=True, scope="session")
     def binary_deployer(self):
         binaries_deploy_path: str = (
             "/tmp/stress_binaries/"
         )
-        deployer = StressUtilDeployer(binaries_deploy_path, cluster_path=self.cluster_path, yaml_config=self.yaml_config, static_location=self.static_location)
+        deployer = StressUtilDeployer(binaries_deploy_path, cluster_path=self.cluster_path, yaml_config=self.yaml_config)
         yield deployer
         teardown_log: list[str] = []
         deployer._manage_nemesis(False, [], 'teardown', teardown_log)
@@ -125,7 +124,9 @@ class ParallelWorkloadTestBase:
             logging.debug(f"Deploy finished with {preparation_result}")
 
             # PRE-NEMESIS: one-time data import and other setup steps
-            stress_executor.run_pre_nemesis_commands(workload_params, preparation_result['deployed_nodes'])
+            preparation_result['preparation_failures'] = stress_executor.run_pre_nemesis_commands(
+                workload_params, preparation_result['deployed_nodes'],
+            )
 
             # PHASE 2: EXECUTION (run workloads in parallel)
             execution_result = stress_executor.execute_stress_runs(
@@ -144,7 +145,12 @@ class ParallelWorkloadTestBase:
                     stress_deployer,
                     workload_params,
                     preparation_result)
-                execution_result['overall_result'].recoverability_result = recoverability_result['overall_result']
+                if recoverability_result is None:
+                    execution_result['overall_result'].add_error(
+                        "Nemesis scheduler stop unconfirmed. Skipped workload recoverability check."
+                    )
+                else:
+                    execution_result['overall_result'].recoverability_result = recoverability_result['overall_result']
 
             # POST-NEMESIS: one-time cleanup steps
             stress_executor.run_post_nemesis_commands(workload_params, preparation_result['deployed_nodes'])
@@ -202,7 +208,7 @@ class ParallelWorkloadTestBase:
             successful_runs = execution_result["successful_runs"]
             total_runs = execution_result["total_runs"]
 
-            if overall_result.recoverability_result is None:
+            if overall_result.recoverability_result is None and not stress_deployer.nemesis_started:
                 errors_collector.check_nemesis_status(stress_deployer.nemesis_started, run_config.nemesis_enabled, run_config.stress_util_names)
 
             # Final processing with diagnostics (prepares data for upload)
@@ -368,16 +374,7 @@ class ParallelWorkloadTestBase:
                 )
                 if is_per_host_check:
                     continue
-                violations_count = len(check.violations)
-                affected = ', '.join(sorted(check.affected_hosts)) if check.affected_hosts else '—'
-                summary = f"{name} [{check.status}] violations={violations_count} hosts={affected}"
-                if check.violations:
-                    summary = summary + ": " + "; ".join(str(v) for v in check.violations)
-                else:
-                    details = check.details if isinstance(check.details, dict) else {}
-                    error_message = details.get("error_message")
-                    if error_message:
-                        summary = summary + ": " + str(error_message)
+                summary = f"{name} [{check.status}] violations={len(check.violations)}"
                 if check.is_violation():
                     warden_violations.append(summary)
                 else:
@@ -485,14 +482,15 @@ class ParallelWorkloadTestBase:
                                               stress_executor: StressRunExecutor,
                                               stress_deployer: StressUtilDeployer,
                                               workload_params: dict[str, dict],
-                                              preparation_result: dict[str, StressUtilDeployResult]) -> dict:
+                                              preparation_result: dict[str, StressUtilDeployResult]) -> Optional[dict]:
         with allure.step("Phase 2.5: Stop nemesis and check recoverability"):
             stress_deployer._manage_nemesis(False, workload_params.keys(), 'RecoverabilityCheck')
-            recoverability_execution_result = stress_executor.execute_stress_runs(
+            if stress_deployer.nemesis_started:
+                return None
+            return stress_executor.execute_stress_runs(
                 stress_deployer,
                 workload_params,
                 1200,
                 preparation_result,
                 False
             )
-        return recoverability_execution_result

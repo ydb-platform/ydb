@@ -2,6 +2,7 @@
 
 #include <ydb/core/formats/arrow/hash/calcer.h>
 #include <ydb/core/local_indexes/bloom/const.h>
+#include <ydb/core/local_indexes/bloom/sizing.h>
 #include <ydb/core/tx/columnshard/engines/storage/chunks/data.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/bits_storage/array_power2.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/helper/case_helper.h>
@@ -72,7 +73,7 @@ private:
                 fakeString.Fill('\0', CharsCount - 1);
                 fakeString.Append((const char*)data, std::min(CharsCount - 1, dataSize));
                 for (ui32 c = 0; c + CharsCount <= fakeString.Size(); ++c) {
-                    THashesCountSelector<HashesCount, CharsCount>::BuildHashes((const ui8*)fakeString.data(), actor);
+                    THashesCountSelector<HashesCount, CharsCount>::BuildHashes((const ui8*)fakeString.data() + c, actor);
                 }
             }
             for (ui32 c = 0; c + CharsCount <= dataSize; ++c) {
@@ -87,7 +88,7 @@ private:
                 }
                 fakeString.Fill('\0', CharsCount - 1);
                 for (ui32 c = 0; c + CharsCount <= fakeString.Size(); ++c) {
-                    THashesCountSelector<HashesCount, CharsCount>::BuildHashes((const ui8*)fakeString.data(), actor);
+                    THashesCountSelector<HashesCount, CharsCount>::BuildHashes((const ui8*)fakeString.data() + c, actor);
                 }
             }
         }
@@ -105,7 +106,7 @@ private:
             } else if (CharsCount > nGrammSize) {
                 THashesSelector<HashesCount, CharsCount - 1>::BuildHashes(data, dataSize, hashesCount, nGrammSize, op, actor);
             } else {
-                AFL_VERIFY(false);
+                YDB_LOG_VERIFY(false);
             }
         }
     };
@@ -116,7 +117,7 @@ private:
         template <class TActor>
         static void BuildHashes(const ui8* /*data*/, const ui32 /*dataSize*/, const ui32 /*hashesCount*/, const ui32 /*nGrammSize*/,
             const std::optional<NRequest::TLikePart::EOperation> /*op*/, TActor& /*actor*/) {
-            AFL_VERIFY(false);
+            YDB_LOG_VERIFY(false);
         }
     };
 
@@ -126,7 +127,7 @@ private:
         template <class TActor>
         static void BuildHashes(const ui8* /*data*/, const ui32 /*dataSize*/, const ui32 /*hashesCount*/, const ui32 /*nGrammSize*/,
             const std::optional<NRequest::TLikePart::EOperation> /*op*/, TActor& /*actor*/) {
-            AFL_VERIFY(false);
+            YDB_LOG_VERIFY(false);
         }
     };
 
@@ -136,7 +137,7 @@ private:
         template <class TActor>
         static void BuildHashes(const ui8* /*data*/, const ui32 /*dataSize*/, const ui32 /*hashesCount*/, const ui32 /*nGrammSize*/,
             const std::optional<NRequest::TLikePart::EOperation> /*op*/, TActor& /*actor*/) {
-            AFL_VERIFY(false);
+            YDB_LOG_VERIFY(false);
         }
     };
 
@@ -157,7 +158,8 @@ public:
 
     template <class TFiller>
     void FillNGrammHashes(const ui32 nGrammSize, const std::shared_ptr<arrow::Array>& array, TFiller& fillData) {
-        AFL_VERIFY(array->type_id() == arrow::utf8()->id() || array->type_id() == arrow::binary()->id())("id", array->type()->ToString());
+        YDB_LOG_VERIFY(array->type_id() == arrow::utf8()->id() || array->type_id() == arrow::binary()->id(),
+            {"id", array->type()->ToString()});
         NArrow::SwitchType(array->type_id(), [&](const auto& type) {
             using TWrap = std::decay_t<decltype(type)>;
             using T = typename TWrap::T;
@@ -172,7 +174,7 @@ public:
                     auto value = typedArray.GetView(row);
                     BuildNGramms(value.data(), value.size(), {}, nGrammSize, fillData);
                 } else {
-                    AFL_VERIFY(false);
+                    YDB_LOG_VERIFY(false);
                 }
             }
             return true;
@@ -193,7 +195,7 @@ template <class TBuilder, class TFiller>
 void VisitAllChunksWithBuilder(
     TChunkedBatchReader& reader, const TReadDataExtractorContainer& dataExtractor, const ui32 nGrammSize, TBuilder& builder, TFiller& filler) {
     for (reader.Start(); reader.IsCorrect();) {
-        AFL_VERIFY(reader.GetColumnsCount() == 1);
+        YDB_LOG_VERIFY(reader.GetColumnsCount() == 1);
         for (auto&& r : reader) {
             dataExtractor->VisitAll(
                 r.GetCurrentChunk(),
@@ -218,7 +220,8 @@ void VisitAllChunksWithBuilder(
 
 std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> TIndexMeta::DoBuildIndexImpl(
     TChunkedBatchReader& reader, const ui32 recordsCount) const {
-    AFL_VERIFY(reader.GetColumnsCount() == 1)("count", reader.GetColumnsCount());
+    YDB_LOG_VERIFY(reader.GetColumnsCount() == 1,
+        {"count", reader.GetColumnsCount()});
     const ui32 hashesCount = Request.ResolvedHashesCount();
     const bool caseSensitive = Request.ResolvedCaseSensitive();
     const bool useOldSizing = Request.IsOldSizingMode();
@@ -229,27 +232,21 @@ std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> TIndexMeta::DoBuildInd
     TNGrammBuilder builder(hashesCount, caseSensitive);
 
     if (!useOldSizing) {
-        static constexpr ui64 BitsPerUi64 = sizeof(ui64) * CHAR_BIT;
         static constexpr ui64 MaxBitsSize = static_cast<ui64>(TConstants::MaxFilterSizeBytes) * CHAR_BIT;
 
         TArrayPower2BitsStorage maxStorage(MaxBitsSize);
         VisitAllChunksWithBuilder(reader, GetDataExtractor(), ngramSize, builder, maxStorage);
 
         const ui64 setBitsCount = maxStorage.CountSetBits();
-
         const double m = static_cast<double>(MaxBitsSize);
         const double k = static_cast<double>(hashesCount);
-        const double ratio = static_cast<double>(setBitsCount) / m;
-        const double estimatedUniqueCount = (ratio >= 1.0) ? m / k : std::max(10.0, -(m / k) * std::log(1.0 - ratio));
+        const double estimatedUniqueCount = NLocalIndex::NBloom::EstimateDistinctCount(setBitsCount, MaxBitsSize, hashesCount).value_or(m / k);
+        const ui64 requestedBitsSize = std::max<ui64>(TArrayPower2BitsStorage::MinBitSize,
+            NLocalIndex::NBloom::CalculateBitCountForFalsePositiveProbability(estimatedUniqueCount, hashesCount, falsePositiveProbability));
+        auto trimmed = TrimBloomBitsStorageForFalsePositiveProbability(
+            std::move(maxStorage), std::min<ui64>(requestedBitsSize, MaxBitsSize), hashesCount, falsePositiveProbability);
 
-        const double requestedBitsSizeDouble =
-            std::ceil((-k * estimatedUniqueCount) / std::log(1.0 - std::pow(falsePositiveProbability, 1.0 / k)));
-        const ui64 requestedBitsSize = std::max<ui64>(BitsPerUi64, static_cast<ui64>(requestedBitsSizeDouble));
-        const ui32 targetSize = std::min<ui64>(MaxBitsSize, std::bit_ceil(requestedBitsSize));
-
-        auto foldedStorage = targetSize < MaxBitsSize ? maxStorage.Fold(MaxBitsSize / targetSize) : std::move(maxStorage);
-
-        TString indexData = GetBitsStorageConstructor()->SerializeToString(foldedStorage);
+        TString indexData = GetBitsStorageConstructor()->SerializeToString(trimmed);
         return { std::make_shared<NChunks::TPortionIndexChunk>(TChunkAddress(GetIndexId(), 0), recordsCount, indexData.size(), indexData) };
     }
 
@@ -267,7 +264,7 @@ std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> TIndexMeta::DoBuildInd
     size = std::max<ui32>(16, size);
     TArrayPower2BitsStorage storage(size);
     for (reader.Start(); reader.IsCorrect();) {
-        AFL_VERIFY(reader.GetColumnsCount() == 1);
+        YDB_LOG_VERIFY(reader.GetColumnsCount() == 1);
         for (auto&& r : reader) {
             GetDataExtractor()->VisitAll(
                 r.GetCurrentChunk(),
@@ -296,8 +293,9 @@ bool TIndexMeta::DoCheckValueImpl(const IBitsStorageViewer& data, const std::opt
     const ui32 hashesCount = Request.ResolvedHashesCount();
     const bool caseSensitive = Request.ResolvedCaseSensitive();
     const ui32 ngramSize = Request.ResolvedNGrammSize();
-    AFL_VERIFY(!category);
-    AFL_VERIFY(value->type->id() == arrow::utf8()->id() || value->type->id() == arrow::binary()->id())("id", value->type->ToString());
+    YDB_LOG_VERIFY(!category);
+    YDB_LOG_VERIFY(value->type->id() == arrow::utf8()->id() || value->type->id() == arrow::binary()->id(),
+        {"id", value->type->ToString()});
     bool result = true;
     const ui32 bitsCount = data.GetBitsCount();
     const auto predSet = [&](const ui64 hashSecondary) {
@@ -307,7 +305,7 @@ bool TIndexMeta::DoCheckValueImpl(const IBitsStorageViewer& data, const std::opt
     };
 
     TNGrammBuilder builder(hashesCount, caseSensitive);
-    AFL_VERIFY(!caseSensitive || op.GetCaseSensitive());
+    YDB_LOG_VERIFY(!caseSensitive || op.GetCaseSensitive());
 
     NRequest::TLikePart::EOperation opLike;
     switch (op.GetOperation()) {
@@ -324,7 +322,7 @@ bool TIndexMeta::DoCheckValueImpl(const IBitsStorageViewer& data, const std::opt
             opLike = NRequest::TLikePart::EOperation::EndsWith;
             break;
         default:
-            AFL_VERIFY(false);
+            YDB_LOG_VERIFY(false);
     }
     auto strVal = std::static_pointer_cast<arrow::BinaryScalar>(value);
     const TString valString((const char*)strVal->value->data(), strVal->value->size());

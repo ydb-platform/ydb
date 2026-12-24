@@ -6,7 +6,11 @@ package NKikimrPQ;
 option java_package = "ru.yandex.kikimr.proto";
 
 message TEvSubDomainStatus {
-    required bool SubDomainOutOfSpace = 1;
+    // Without the storage field, the quota bit can mean either cause.
+    required bool SubDomainDiskQuotaExceeded = 1;
+    optional bool SubDomainStorageSpaceExhausted = 2;
+    // The balancer can connect before its first domain watch update.
+    optional bool SpaceStatusKnown = 3 [default = true];
 };
 
 message TEvCheckPartitionStatusRequest {
@@ -35,6 +39,10 @@ message TEvPartitionScaleStatusChanged {
     required EScaleStatus ScaleStatus = 2;
     optional TPartitionScaleParticipants ParticipatingPartitions = 3;
     optional string SplitBoundary = 4;
+};
+
+message TEvApplyReplicationConfig {
+    optional TPQTabletConfig TabletConfig = 1;
 };
 
 message TBroadcastPartitionError {
@@ -84,6 +92,7 @@ message TEvMLPReadRequest {
 // From PQTablet
 message TEvMLPReadResponse {
     repeated TMLPMessage Message = 1;
+    optional uint32 WaitDurationMs = 2; // How long the request waited in the consumer for messages to appear
 }
 
 // To PQTablet

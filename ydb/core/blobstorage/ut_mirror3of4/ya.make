@@ -12,6 +12,7 @@ PEERDIR(
     library/cpp/testing/unittest
     ydb/core/blobstorage/backpressure
     ydb/core/blobstorage/base
+    ydb/core/blobstorage/bridge/proxy
     ydb/core/blobstorage/dsproxy
     ydb/core/blobstorage/groupinfo
     ydb/core/blobstorage/pdisk/mock

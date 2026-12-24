@@ -41,6 +41,7 @@
 
 #include "ydb_common_ut.h"
 
+#include <util/generic/algorithm.h>
 #include <util/generic/ymath.h>
 
 namespace NYdb {
@@ -1078,6 +1079,8 @@ Y_UNIT_TEST_SUITE(TGRpcYdbTest) {
             Ydb::Scheme::ListDirectoryResult result;
             response.operation().result().UnpackTo(&result);
             result.mutable_self()->clear_created_at(); // variadic part
+            UNIT_ASSERT(result.self().has_version());
+            result.mutable_self()->clear_version(); // the database schema version moves with every scheme change
             for (auto& child : *result.mutable_children()) {
                 child.clear_created_at();
             }
@@ -3083,6 +3086,46 @@ tx_meta {
         }
     }
 
+    Y_UNIT_TEST(BulkUpsertPgCompatibility) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableFeatureFlags()->SetEnableTablePgTypes(true);
+        appConfig.MutableFeatureFlags()->SetDisablePgCompatibility(false);
+        TKikimrWithGrpcAndRootSchema server(appConfig);
+        auto driver = NYdb::TDriver(TDriverConfig().SetEndpoint(TStringBuilder() << "localhost:" << server.GetPort()));
+        TTableClient client(driver);
+        auto sessionResult = client.CreateSession().ExtractValueSync();
+        UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+        auto session = sessionResult.GetSession();
+        const auto scheme = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/Mixed` (
+                id Uint64 NOT NULL,
+                legacy PgInt4,
+                PRIMARY KEY (id)
+            );
+        )").ExtractValueSync();
+        UNIT_ASSERT_C(scheme.IsSuccess(), scheme.GetIssues().ToString());
+
+        auto& appData = server.Server_->GetRuntime()->GetAppData();
+        NKikimrConfig::TFeatureFlags flags = appData.FeatureFlags;
+        flags.SetDisablePgCompatibility(true);
+        appData.UpdateRuntimeFlags(flags);
+
+        auto rows = TValueBuilder()
+                        .BeginList()
+                        .AddListItem()
+                        .BeginStruct()
+                        .AddMember("id")
+                        .Uint64(2)
+                        .AddMember("legacy")
+                        .Pg(TPgValue(TPgValue::VK_TEXT, "42", TPgType("pgint4")))
+                        .EndStruct()
+                        .EndList()
+                        .Build();
+        const auto bulk = client.BulkUpsert("/Root/Mixed", std::move(rows)).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(bulk.GetStatus(), EStatus::BAD_REQUEST, bulk.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(bulk.GetIssues().ToString(), "PostgreSQL compatibility is disabled for column 'legacy'");
+    }
+
     Y_UNIT_TEST(ReadTable) {
         TKikimrWithGrpcAndRootSchema server;
         server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::GRPC_SERVER, NLog::PRI_TRACE);
@@ -3283,6 +3326,7 @@ tx_meta {
     Y_UNIT_TEST(ReadTablePg) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableFeatureFlags()->SetEnableTablePgTypes(true);
+        appConfig.MutableFeatureFlags()->SetDisablePgCompatibility(false);
         TKikimrWithGrpcAndRootSchema server(appConfig);
         server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::GRPC_SERVER, NLog::PRI_TRACE);
         server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::READ_TABLE_API, NLog::PRI_TRACE);
@@ -3315,6 +3359,7 @@ tx_meta {
                 "path: \"/Root/TheTable\""
                 "columns { name: \"Key\"             type: { pg_type { type_name: \"pgint8\" } } }"
                 "columns { name: \"Value\"           type: { pg_type { type_name: \"pgtext\" } } }"
+                "columns { name: \"NativeValue\" type: { optional_type { item { type_id: UINT64 } } } }"
                 "primary_key: [\"Key\", \"Value\"]");
             ::google::protobuf::TextFormat::ParseFromString(scheme, &request);
             Ydb::Table::CreateTableResponse response;
@@ -3347,9 +3392,9 @@ tx_meta {
             Ydb::Table::ExecuteDataQueryRequest request;
             request.set_session_id(sessionId);
             TStringBuilder requestBuilder;
-            requestBuilder << "UPSERT INTO `Root/TheTable` (Key, Value) VALUES";
+            requestBuilder << "UPSERT INTO `Root/TheTable` (Key, Value, NativeValue) VALUES";
             for (auto pair : data) {
-                requestBuilder << "(" << std::get<0>(pair) << "pi, \"" << std::get<1>(pair) << "\"pt),";
+                requestBuilder << "(" << std::get<0>(pair) << "pi, \"" << std::get<1>(pair) << "\"pt, " << std::get<0>(pair) << "ul),";
             }
             TString req(requestBuilder);
             req.back() = ';';
@@ -3476,6 +3521,74 @@ tx_meta {
                     }
                 }
             }
+        }
+        {
+            auto& featureFlags = server.Server_->GetRuntime()->GetAppData().FeatureFlags;
+            featureFlags.SetDisablePgCompatibility(true);
+
+            auto stub = Ydb::Table::V1::TableService::NewStub(Channel_);
+            Ydb::Table::ReadTableRequest request;
+            request.set_path("/Root/TheTable");
+            request.add_columns("NativeValue");
+
+            {
+                grpc::ClientContext context;
+                Ydb::Table::ReadTableResponse response;
+                auto reader = stub->StreamReadTable(&context, request);
+                size_t i = 0;
+                while (reader->Read(&response)) {
+                    UNIT_ASSERT_VALUES_EQUAL(response.status(), Ydb::StatusIds::SUCCESS);
+                    for (const auto& row : response.result().result_set().rows()) {
+                        UNIT_ASSERT_VALUES_EQUAL(row.items_size(), 1);
+                        UNIT_ASSERT(i < data.size());
+                        UNIT_ASSERT_VALUES_EQUAL(row.items(0).uint64_value(), std::get<0>(data[i++]));
+                    }
+                }
+                UNIT_ASSERT_VALUES_EQUAL(i, data.size());
+                UNIT_ASSERT(reader->Finish().ok());
+            }
+
+            const auto expectPgRejected = [&](const Ydb::Table::ReadTableRequest& deniedRequest, const TString& issue) {
+                grpc::ClientContext context;
+                Ydb::Table::ReadTableResponse response;
+                auto reader = stub->StreamReadTable(&context, deniedRequest);
+                UNIT_ASSERT(reader->Read(&response));
+                UNIT_ASSERT_VALUES_EQUAL(response.status(), Ydb::StatusIds::SCHEME_ERROR);
+                UNIT_ASSERT_C(!response.issues().empty(), response.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL(response.issues(0).message(), issue);
+                UNIT_ASSERT(!reader->Read(&response));
+                UNIT_ASSERT(reader->Finish().ok());
+            };
+
+            auto pgProjection = request;
+            pgProjection.add_columns("Value");
+            expectPgRejected(pgProjection, "PostgreSQL compatibility is disabled for column 'Value'");
+
+            auto pgBound = request;
+            auto* lowerBound = pgBound.mutable_key_range()->mutable_greater_or_equal();
+            lowerBound->mutable_type()->mutable_tuple_type()->add_elements()->mutable_pg_type()->set_type_name("pgint8");
+            lowerBound->mutable_value()->add_items()->set_text_value("50");
+            expectPgRejected(pgBound, "PostgreSQL compatibility is disabled for column 'Key'");
+
+            grpc::ClientContext nativeContext;
+            Ydb::Table::CreateTableRequest nativeTable;
+            nativeTable.set_session_id(sessionId);
+            nativeTable.set_path("/Root/NativeKey");
+            auto* nativeKey = nativeTable.add_columns();
+            nativeKey->set_name("Key");
+            nativeKey->mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
+            nativeTable.add_primary_key("Key");
+            Ydb::Table::CreateTableResponse nativeResponse;
+            UNIT_ASSERT(stub->CreateTable(&nativeContext, nativeTable, &nativeResponse).ok());
+            UNIT_ASSERT_VALUES_EQUAL(nativeResponse.operation().status(), Ydb::StatusIds::SUCCESS);
+
+            pgBound.set_path("/Root/NativeKey");
+            pgBound.clear_columns();
+            auto* boundType = lowerBound->mutable_type()->mutable_tuple_type()->mutable_elements(0);
+            boundType->mutable_pg_type()->set_type_name("unrecognized_pg_type");
+            expectPgRejected(pgBound, "PostgreSQL compatibility is disabled for range key types");
+            boundType->mutable_optional_type()->mutable_item()->mutable_pg_type()->set_type_name("unrecognized_pg_type");
+            expectPgRejected(pgBound, "PostgreSQL compatibility is disabled for range key types");
         }
     }
 
@@ -3649,7 +3762,8 @@ NKikimrSubDomains::TSubDomainSettings GetSubDomainDefaultSetting(const TString& 
     return subdomain;
 }
 
-void InitConfigs(TKikimrWithGrpcAndRootSchema &server) {
+void InitConfigs(TKikimrWithGrpcAndRootSchema &server,
+                 NKikimrSchemeOp::EColumnCodec storageCodec = NKikimrSchemeOp::ColumnCodecLZ4) {
     {
         TString tenant_name = "ydb_ut_tenant";
         TString tenant = Sprintf("/Root/%s", tenant_name.c_str());
@@ -3782,7 +3896,7 @@ void InitConfigs(TKikimrWithGrpcAndRootSchema &server) {
         STORAGE_POLICY1.Clear();
         auto &family = *STORAGE_POLICY1.AddColumnFamilies();
         family.SetId(0);
-        family.SetColumnCodec(NKikimrSchemeOp::ColumnCodecLZ4);
+        family.SetColumnCodec(storageCodec);
         family.MutableStorageConfig()->CopyFrom(STORAGE_CONFIG1);
     }
 
@@ -4190,6 +4304,110 @@ void CreateTableComplexKey(TKikimrWithGrpcAndRootSchema &server,
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TTableProfileTests) {
+    Y_UNIT_TEST(CreateTableWithPhysicalBloomFilter) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(false);
+        TKikimrWithGrpcAndRootSchema server(config);
+        InitConfigs(server);
+
+        constexpr double fpp = 0.05;
+        Ydb::Table::CreateTableRequest request;
+        auto* index = request.add_indexes();
+        index->set_name("by_key");
+        index->add_index_columns("key1");
+        index->add_index_columns("key2");
+        index->mutable_local_bloom_filter_index()->set_false_positive_probability(fpp);
+
+        TClient client(*server.ServerSettings);
+        for (const bool explicitDisable : {false, true}) {
+            // Inherit DISABLED from execution2 or explicitly override ENABLED from execution1.
+            request.mutable_profile()->mutable_execution_policy()->set_preset_name(explicitDisable ? "execution1" : "execution2");
+            if (explicitDisable) {
+                request.set_key_bloom_filter(Ydb::FeatureFlag::DISABLED);
+            }
+            const TString path = explicitDisable ? "/Root/explicit" : "/Root/inherited";
+            CreateTableComplexKey(server, path, request);
+
+            const auto schema = client.Ls(path);
+            const auto& table = schema->Record.GetPathDescription().GetTable();
+            UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), 0);
+            const auto& partition = table.GetPartitionConfig();
+            UNIT_ASSERT(partition.HasEnableFilterByKey() && !partition.GetEnableFilterByKey());
+            UNIT_ASSERT_VALUES_EQUAL(partition.ByKeyFilterPrefixesSize(), 1);
+            const auto& prefix = partition.GetByKeyFilterPrefixes(0);
+            UNIT_ASSERT_VALUES_EQUAL(prefix.GetPrefixLength(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(prefix.GetFalsePositiveProbability(), fpp);
+        }
+
+        auto twoIndexes = request;
+        auto* second = twoIndexes.add_indexes();
+        second->set_name(index->name());
+        second->add_index_columns("key1");
+        second->mutable_local_bloom_filter_index()->set_false_positive_probability(0.001);
+        CreateTableComplexKey(server, "/Root/duplicate_name", twoIndexes, Ydb::StatusIds::BAD_REQUEST);
+        second->set_name("by_key_again");
+        second->add_index_columns("key2");
+        CreateTableComplexKey(server, "/Root/duplicate_prefix", twoIndexes, Ydb::StatusIds::BAD_REQUEST);
+
+        for (double invalidFpp : {0.0, 1.0, 1e-50, 0.999999999}) {
+            index->mutable_local_bloom_filter_index()->set_false_positive_probability(invalidFpp);
+            CreateTableComplexKey(server, "/Root/invalid_fpp", request, Ydb::StatusIds::BAD_REQUEST);
+        }
+        index->mutable_local_bloom_filter_index()->set_false_positive_probability(fpp);
+        index->set_index_columns(1, "key3");
+        CreateTableComplexKey(server, "/Root/invalid_prefix", request, Ydb::StatusIds::BAD_REQUEST);
+    }
+
+    Y_UNIT_TEST(CreateTableWithConflictingBloomFilterName) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(false);
+        TKikimrWithGrpcAndRootSchema server(config);
+        auto driver = TDriver(TDriverConfig().SetEndpoint(TStringBuilder() << "localhost:" << server.GetPort()));
+        TTableClient client(driver);
+        auto session = client.CreateSession().ExtractValueSync().GetSession();
+
+        const std::vector<std::string> key = {"k1", "k2", "k3"};
+        const std::vector<std::string> prefix = {"k1", "k2"};
+        auto builder = client.GetTableBuilder();
+        for (const auto& column : key) {
+            builder.AddNullableColumn(column, EPrimitiveType::Uint64);
+        }
+        builder.SetPrimaryKeyColumns(key)
+            .AddNullableColumn("v", EPrimitiveType::Uint64)
+            .AddSyncSecondaryIndex("idx_bloom_2", "v")
+            .AddSecondaryIndex(TIndexDescription("by_two", EIndexType::LocalBloomFilter, prefix,
+                {}, {}, TLocalBloomFilterSettings{.FalsePositiveProbability = 0.05}))
+            .AddSecondaryIndex(TIndexDescription("by_three", EIndexType::LocalBloomFilter, key));
+        auto created = session.CreateTable("/Root/source", builder.Build()).ExtractValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
+        auto describe = [&](const std::string& path) {
+            const auto result = session.DescribeTable(path).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const auto indexes = result.GetTableDescription().GetIndexDescriptions();
+            UNIT_ASSERT_VALUES_EQUAL(indexes.size(), 3);
+            auto check = [&](const std::string& name, EIndexType type, const std::vector<std::string>& columns) {
+                const auto* index = FindIfPtr(indexes, [&](const auto& i) { return i.GetIndexName() == name; });
+                UNIT_ASSERT_C(index, name);
+                UNIT_ASSERT_VALUES_EQUAL(index->GetIndexType(), type);
+                UNIT_ASSERT_VALUES_EQUAL(index->GetIndexColumns(), columns);
+                return index;
+            };
+            check("idx_bloom_2", EIndexType::GlobalSync, {"v"});
+            check("idx_bloom_3", EIndexType::LocalBloomFilter, key);
+            const auto* bloom = check("idx_bloom_2_1", EIndexType::LocalBloomFilter, prefix);
+            const auto& settings = std::get<TLocalBloomFilterSettings>(bloom->GetIndexSettings());
+            UNIT_ASSERT(settings.FalsePositiveProbability);
+            UNIT_ASSERT_VALUES_EQUAL(*settings.FalsePositiveProbability, 0.05);
+            return result.GetTableDescription();
+        };
+        const auto copy = session.CreateTable("/Root/copy", describe("/Root/source")).ExtractValueSync();
+        UNIT_ASSERT_C(copy.IsSuccess(), copy.GetIssues().ToString());
+        const auto drop = session.AlterTable("/Root/copy", TAlterTableSettings().AppendDropIndexes("idx_bloom_2_1")).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(drop.GetStatus(), EStatus::SCHEME_ERROR, drop.GetIssues().ToString());
+        describe("/Root/copy");
+    }
+
     Y_UNIT_TEST(UseDefaultProfile) {
         TKikimrWithGrpcAndRootSchema server;
         //server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::CMS_CONFIGS, NLog::PRI_TRACE);
@@ -4979,9 +5197,9 @@ Y_UNIT_TEST_SUITE(TTableProfileTests) {
         }
     }
 
-    Y_UNIT_TEST(DescribeTableOptions) {
+    Y_UNIT_TEST_TWIN(DescribeTableOptions, Zstd) {
         TKikimrWithGrpcAndRootSchema server;
-        InitConfigs(server);
+        InitConfigs(server, Zstd ? NKikimrSchemeOp::ColumnCodecZSTD : NKikimrSchemeOp::ColumnCodecLZ4);
 
 
         std::shared_ptr<grpc::Channel> Channel_;
@@ -5044,7 +5262,7 @@ Y_UNIT_TEST_SUITE(TTableProfileTests) {
                                {TString("data"), TString("hdd")},
                                {TString("external"), TString("hdd")},
                                {TString("external_threshold"), ToString(Max<ui32>())},
-                               {TString("codec"), TString("lz4")},
+                               {TString("codec"), TString(Zstd ? "zstd" : "lz4")},
                                {TString("in_memory"), TString("false")} }});
             } else {
                 UNIT_ASSERT_VALUES_EQUAL(description.name(), "storage2");

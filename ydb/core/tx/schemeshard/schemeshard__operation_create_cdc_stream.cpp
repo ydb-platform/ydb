@@ -1,12 +1,16 @@
 #include "schemeshard__operation_create_cdc_stream.h"
 
+#include "common/validation.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/engine/mkql_proto.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+
+#include <util/generic/algorithm.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -15,6 +19,43 @@ namespace NKikimr::NSchemeShard {
 namespace NCdc {
 
 namespace {
+
+TCdcStreamAccess GetStreamAccess(const TTxTransaction& tx) {
+    const auto& stream = tx.GetCreateCdcStream().GetStreamDescription();
+    TCdcStreamAccess access;
+    access.Internal = tx.GetInternal();
+    access.Disabled = stream.GetState() == NKikimrSchemeOp::ECdcStreamStateDisabled;
+    if (tx.HasExpectedReplicationOwnerPathId()) {
+        access.ExpectedOwner = TPathId::FromProto(tx.GetExpectedReplicationOwnerPathId());
+    }
+    return access;
+}
+
+bool IsReplicationSupport(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc, const TString& capability) {
+    for (auto& attribute : streamDesc.GetUserAttributes()) {
+        if (attribute.GetKey() == ATTR_ASYNC_REPLICATION) {
+            if (!attribute.HasValue()) {
+                break;
+            }
+
+            NJson::TJsonValue result;
+            if (!NJson::ReadJsonFastTree(attribute.GetValue(), &result)) {
+                break;
+            }
+
+            auto map = result.GetMap();
+            return map[capability].GetBoolean();
+        }
+    }
+
+    return false;
+}
+
+bool ShouldUseKeyRangePartitioning(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc, const TFeatureFlags& featureFlags) {
+    return featureFlags.GetEnableCdcKeyRangePartitioning()
+        && streamDesc.GetResolvedTimestampsIntervalMs() > 0
+        && IsReplicationSupport(streamDesc, "supports_key_range_autopartitioning");
+}
 
 class TPropose: public TSubOperationState {
 public:
@@ -130,8 +171,8 @@ public:
                 .NotDeleted()
                 .IsTable()
                 .NotBackupTable()
-                .NotAsyncReplicaTable()
-                .NotUnderDeleting();
+                .NotUnderDeleting()
+                .CanCreateCdcStream(GetStreamAccess(Transaction));
 
             if (checks && !tablePath.IsInsideTableIndexPath()) {
                 checks.IsCommonSensePath();
@@ -231,6 +272,39 @@ public:
             return result;
         }
 
+        switch (streamDesc.GetCompression()) {
+        case NKikimrSchemeOp::ECdcStreamCompressionNone:
+            if (streamDesc.HasCompressionLevel()) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter,
+                    "COMPRESSION_LEVEL requires ZSTD compression");
+                return result;
+            }
+            break;
+        case NKikimrSchemeOp::ECdcStreamCompressionZstd:
+            if (streamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatProto) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter,
+                    "ZSTD compression is supported only for JSON changefeed formats");
+                return result;
+            }
+            if (streamDesc.HasCompressionLevel()
+                    && (streamDesc.GetCompressionLevel() < 1 || streamDesc.GetCompressionLevel() > 22)) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter,
+                    "ZSTD compression level must be in range [1, 22]");
+                return result;
+            }
+            break;
+        default:
+            result->SetError(NKikimrScheme::StatusInvalidParameter, TStringBuilder()
+                << "Invalid compression codec: " << static_cast<ui32>(streamDesc.GetCompression()));
+            return result;
+        }
+
+        if (streamDesc.HasPartitioningMode()) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                "PartitioningMode is assigned by SchemeShard and cannot be set in a request");
+            return result;
+        }
+
         if (!streamDesc.GetAwsRegion().empty()) {
             switch (streamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatDynamoDBStreamsJson:
@@ -301,6 +375,12 @@ public:
             return result;
         }
 
+        const auto [partitioningMode, partitioningModeError] = ChoosePartitioningMode(op, AppData()->FeatureFlags);
+        if (!partitioningMode) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, partitioningModeError);
+            return result;
+        }
+
         auto stream = TCdcStreamInfo::Create(streamDesc);
         Y_ABORT_UNLESS(stream);
 
@@ -337,6 +417,8 @@ public:
         streamPath.Base()->UserAttrs->AlterData = userAttrs;
 
         context.SS->CdcStreams.Set(pathId, stream);
+
+        stream->AlterData->PartitioningMode = *partitioningMode;
 
         streamPath.DomainInfo()->IncPathsInside(context.SS);
         IncAliveChildrenSafeWithUndo(OperationId, tablePath, context); // for correct discard of ChildrenExist prop
@@ -551,8 +633,9 @@ public:
             const auto checks = tablePath.Check();
             NCdcStreamAtTable::CheckSrcDirOnPropose(
                 checks,
-                tablePath.IsInsideTableIndexPath(false),
-                InitialScan ? OperationId.GetTxId() : InvalidTxId);
+                tablePath,
+                InitialScan ? OperationId.GetTxId() : InvalidTxId,
+                GetStreamAccess(Transaction));
 
             if (!checks) {
                 result->SetError(checks.GetStatus(), checks.GetError());
@@ -567,7 +650,7 @@ public:
         }
 
         NKikimrScheme::EStatus status;
-        if (!context.SS->CanCreateSnapshot(tablePath.Base()->PathId, OperationId.GetTxId(), status, errStr)) {
+        if (!context.SS->CanCreateSingleSnapshot(tablePath.Base()->PathId, OperationId.GetTxId(), status, errStr)) {
             result->SetError(status, errStr);
             return result;
         }
@@ -583,8 +666,7 @@ public:
             context.MemChanges.GrabNewTableSnapshot(context.SS, tablePath.Base()->PathId, OperationId.GetTxId());
             context.DbChanges.PersistTableSnapshot(tablePath.Base()->PathId, OperationId.GetTxId());
 
-            context.SS->TablesWithSnapshots.emplace(tablePath.Base()->PathId, OperationId.GetTxId());
-            context.SS->SnapshotTables[OperationId.GetTxId()].insert(tablePath.Base()->PathId);
+            context.SS->AddTableSnapshot(tablePath.Base()->PathId, OperationId.GetTxId());
         }
 
         Y_ABORT_UNLESS(context.SS->Tables.contains(tablePath.Base()->PathId));
@@ -654,40 +736,51 @@ void DoCreateLock(
     result.push_back(CreateLock(NextPartId(opId, result), outTx));
 }
 
-bool IsReplicationSupportTopicAutopartitioning(const NKikimrSchemeOp::TCreateCdcStream& op) {
-    auto& descr = op.GetStreamDescription();
-    for (auto& attribute : descr.GetUserAttributes()) {
-        if (attribute.GetKey() == ATTR_ASYNC_REPLICATION) {
-            if (!attribute.HasValue()) {
-                break;
-            }
-
-            NJson::TJsonValue result;
-            if (!NJson::ReadJsonFastTree(attribute.GetValue(), &result)) {
-                break;
-            }
-
-            auto map = result.GetMap();
-            return map["supports_topic_autopartitioning"].GetBoolean();
-        }
-    }
-
-    return false;
-}
-
 } // anonymous
 
-TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op, ui64 tablePartitionCount, ui64 maxShardsInPath) {
+std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> ChoosePartitioningMode(
+    const NKikimrSchemeOp::TCreateCdcStream& op,
+    const TFeatureFlags& featureFlags)
+{
+    if (!ShouldUseKeyRangePartitioning(op.GetStreamDescription(), featureFlags)) {
+        return {NKikimrSchemeOp::ECdcStreamPartitioningModeDirect, TString()};
+    }
+
+    if (op.HasTopicPartitions() || op.GetTopicAutoPartitioning()) {
+        return {std::nullopt,
+            "TopicPartitions and TopicAutoPartitioning are not supported for CDC streams with key range partitioning"};
+    }
+
+    return {NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange, TString()};
+}
+
+ui64 TCdcPqPartParams::ShardsToCreate() const {
+    return TTopicInfo::ExpectedShardCount(TotalGroupCount, PartitionPerTablet) + 1;
+}
+
+TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op, ui64 tablePartitionCount,
+        ui64 maxShardsInPath, const TFeatureFlags& featureFlags) {
     // Autopartitioned replication topics are hash-partitioned. Cap that split
     // range by the path shard limit so a large table still gets a creatable topic.
     const ui64 maxPartitionCountLimit = std::min<ui64>(maxShardsInPath, Max<ui32>());
     const ui64 minPartitionCountLimit = maxPartitionCountLimit / 4;
 
+    // Start a key range CDC topic with one partition per table shard and let it split up to the path shard limit
+    if (ShouldUseKeyRangePartitioning(op.GetStreamDescription(), featureFlags)) {
+        const auto totalGroupCount = static_cast<ui32>(tablePartitionCount);
+        return TCdcPqPartParams{
+            .TotalGroupCount = totalGroupCount,
+            .KeyRangeAutoPartitioning = true,
+            .MinPartitionCount = totalGroupCount,
+            .MaxPartitionCount = static_cast<ui32>(std::max<ui64>(totalGroupCount, maxPartitionCountLimit)),
+        };
+    }
+
     TCdcPqPartParams params;
     params.TotalGroupCount = static_cast<ui32>(op.HasTopicPartitions() ? op.GetTopicPartitions() : tablePartitionCount);
     params.PartitionPerTablet = 2;
 
-    if (!IsReplicationSupportTopicAutopartitioning(op)) {
+    if (!IsReplicationSupport(op.GetStreamDescription(), "supports_topic_autopartitioning")) {
         return params;
     }
 
@@ -728,7 +821,7 @@ void DoCreatePqPart(
     outTx.SetFailOnExist(!acceptExisted);
 
     const ui64 maxShardsInPath = streamPath.DomainInfo()->GetSchemeLimits().MaxShardsInPath;
-    const auto pqParams = MakeCdcPqPartParams(op, table->GetPartitions().size(), maxShardsInPath);
+    const auto pqParams = MakeCdcPqPartParams(op, table->GetPartitions().size(), maxShardsInPath, AppData()->FeatureFlags);
 
     auto& desc = *outTx.MutableCreatePersQueueGroup();
     desc.SetName("streamImpl");
@@ -745,7 +838,7 @@ void DoCreatePqPart(
     partitionConfig.SetBurstSize(1_MB); // TODO: configurable burst
     partitionConfig.SetMaxCountInPartition(Max<i32>());
 
-    if (pqParams.ReplicationAutoPartitioning) {
+    if (pqParams.ReplicationAutoPartitioning || pqParams.KeyRangeAutoPartitioning) {
         auto * ps = pqConfig.MutablePartitionStrategy();
         ps->SetPartitionStrategyType(::NKikimrPQ::TPQTabletConfig_TPartitionStrategyType::TPQTabletConfig_TPartitionStrategyType_CAN_SPLIT);
         ps->SetMinPartitionCount(pqParams.MinPartitionCount);
@@ -754,10 +847,23 @@ void DoCreatePqPart(
     } else if (op.GetTopicAutoPartitioning()) {
         auto * ps = pqConfig.MutablePartitionStrategy();
         ps->SetPartitionStrategyType(::NKikimrPQ::TPQTabletConfig_TPartitionStrategyType::TPQTabletConfig_TPartitionStrategyType_CAN_SPLIT);
-        ps->SetMaxPartitionCount(op.GetMaxPartitionCount());
-        ps->SetMinPartitionCount(op.HasTopicPartitions() ? op.GetTopicPartitions() : 1);
+        const ui32 minPartitionCount = op.HasTopicPartitions() ? op.GetTopicPartitions() : 1;
+        ps->SetMinPartitionCount(minPartitionCount);
+        // An explicit max is kept as-is: min > max is rejected in CreatePersQueueGroup.
+        // An absent max keeps the historical ceiling of 50, but never below the min.
+        if (op.HasMaxPartitionCount()) {
+            ps->SetMaxPartitionCount(op.GetMaxPartitionCount());
+        } else {
+            ps->SetMaxPartitionCount(std::max<ui32>(minPartitionCount, 50));
+        }
         ps->SetScaleThresholdSeconds(30);
-    } else {
+    }
+
+    if (pqParams.KeyRangeAutoPartitioning) {
+        pqConfig.SetSplitByPartitionKey(true);
+    }
+
+    if (!pqParams.ReplicationAutoPartitioning && !op.GetTopicAutoPartitioning()) {
         for (const auto& tag : table->KeyColumnIds) {
             Y_ABORT_UNLESS(table->Columns.contains(tag));
             const auto& column = table->Columns.at(tag);
@@ -798,8 +904,13 @@ static void FillModifySchemaForCdc(
         const NKikimrSchemeOp::TCreateCdcStream& op,
         const TOperationId& opId,
         bool acceptExisted,
-        bool initialScan)
+        bool initialScan,
+        const TCdcStreamAccess& access)
 {
+    outTx.SetInternal(access.Internal);
+    if (access.ExpectedOwner) {
+        access.ExpectedOwner->ToProto(outTx.MutableExpectedReplicationOwnerPathId());
+    }
     outTx.SetFailOnExist(!acceptExisted);
     outTx.MutableCreateCdcStream()->CopyFrom(op);
     if (initialScan) {
@@ -813,10 +924,11 @@ void DoCreateStreamImpl(
         const TOperationId& opId,
         const TPath& tablePath,
         const bool acceptExisted,
-        const bool initialScan)
+        const bool initialScan,
+        const TCdcStreamAccess& access)
 {
     auto outTx = TransactionTemplate(tablePath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpCreateCdcStreamImpl);
-    FillModifySchemaForCdc(outTx, op, opId, acceptExisted, initialScan);
+    FillModifySchemaForCdc(outTx, op, opId, acceptExisted, initialScan, access);
     result.push_back(CreateNewCdcStreamImpl(NextPartId(opId, result), outTx));
 }
 
@@ -827,13 +939,14 @@ void DoCreateStream(
         const TPath& workingDirPath,
         const TPath& tablePath,
         const bool acceptExisted,
-        const bool initialScan)
+        const bool initialScan,
+        const TCdcStreamAccess& access)
 {
-    DoCreateStreamImpl(result, op, opId, tablePath, acceptExisted, initialScan);
+    DoCreateStreamImpl(result, op, opId, tablePath, acceptExisted, initialScan, access);
 
     {
         auto outTx = TransactionTemplate(workingDirPath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpCreateCdcStreamAtTable);
-        FillModifySchemaForCdc(outTx, op, opId, acceptExisted, initialScan);
+        FillModifySchemaForCdc(outTx, op, opId, acceptExisted, initialScan, access);
         result.push_back(CreateNewCdcStreamAtTable(NextPartId(opId, result), outTx, initialScan));
     }
 }
@@ -870,12 +983,7 @@ ISubOperation::TPtr RejectOnCdcChecks(const TOperationContext& context, const TO
     return nullptr;
 }
 
-ISubOperation::TPtr RejectOnTablePathChecks(
-    const TOperationContext& context,
-    const TOperationId& opId,
-    const TPath& tablePath,
-    bool restore)
-{
+ISubOperation::TPtr RejectOnTablePathChecks(const TOperationContext& context, const TOperationId& opId, const TPath& tablePath, const TCdcStreamAccess& access) {
     const auto checks = tablePath.Check();
     checks
         .NotEmpty()
@@ -885,12 +993,8 @@ ISubOperation::TPtr RejectOnTablePathChecks(
         .NotDeleted()
         .IsTable()
         .NotUnderDeleting()
-        .NotUnderOperation();
-
-    if (!restore) {
-        checks
-            .NotAsyncReplicaTable();
-    }
+        .NotUnderOperation()
+        .CanCreateCdcStream(access);
 
     if (checks) {
         if (!tablePath.IsInsideTableIndexPath()) {
@@ -916,7 +1020,49 @@ ISubOperation::TPtr RejectOnTablePathChecks(
     return nullptr;
 }
 
+bool FillSavedTopicBoundaries(const TTableInfo& table, const NKikimrSchemeOp::TCreateCdcStream& op,
+    TVector<TString>& boundaries, TString& errStr)
+{
+    TVector<NScheme::TTypeInfo> keyTypes;
+    for (const auto id : table.KeyColumnIds) {
+        keyTypes.push_back(table.Columns.at(id).PType);
+    }
+
+    TVector<TCell> previous(keyTypes.size());
+    TVector<TCell> key;
+    for (const auto& bound : op.GetTopicPartitionBoundaries()) {
+        if (!TSerializedCellVec::TryParseCells(bound, key)) {
+            errStr = TStringBuilder() << "Cannot decode CDC topic partition boundary at position " << boundaries.size();
+            return false;
+        }
+
+        // The table key may have gained columns since the static topic was created.
+        if (key.size() < keyTypes.size()) {
+            key.resize(keyTypes.size());
+        }
+
+        if (!NValidation::IsValidTableKey(key, keyTypes)) {
+            errStr = TStringBuilder() << "Invalid CDC topic partition boundary at position " << boundaries.size();
+            return false;
+        }
+
+        if (CompareTypedCellVectors(previous.data(), key.data(), keyTypes.data(), keyTypes.size()) >= 0) {
+            errStr = TStringBuilder() << "CDC topic partition boundaries must increase at position " << boundaries.size();
+            return false;
+        }
+
+        previous.swap(key);
+        boundaries.push_back(bound);
+    }
+
+    return true;
+}
+
 bool FillBoundaries(const TTableInfo& table, const NKikimrSchemeOp::TCreateCdcStream& op, TVector<TString>& boundaries, TString& errStr) {
+    if (op.TopicPartitionBoundariesSize()) {
+        return FillSavedTopicBoundaries(table, op, boundaries, errStr);
+    }
+
     if (op.HasTopicPartitions()) {
         const auto& keyColumns = table.KeyColumnIds;
         const auto& columns = table.Columns;
@@ -952,11 +1098,24 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     const TString& tableName,
     const TString& streamName,
     bool acceptExisted,
-    bool restore)
+    const TCdcStreamAccess& access,
+    bool isAsyncReplication)
 {
     const auto tablePath = workingDirPath.Child(tableName, TPath::TSplitChildTag{});
-    if (auto reject = RejectOnTablePathChecks(context, opId, tablePath, restore)) {
+    if (auto reject = RejectOnTablePathChecks(context, opId, tablePath, access)) {
         return reject;
+    }
+
+    // An existing changefeed can return success on a bootstrap retry.
+    if (isAsyncReplication) {
+        const auto& table = context.SS->Tables.at(tablePath.Base()->PathId);
+        for (const auto& [_, column] : table->Columns) {
+            NKikimrSchemeOp::TDefaultExpressionColumnDescription expression;
+            if (!column.IsDropped() && column.TryGetDefaultExpression(expression) && expression.GetWritable()) {
+                return CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                    << "Cannot create a replication changefeed on a table with DEFAULT expressions. Column: " << column.Name);
+            }
+        }
     }
 
     const auto streamPath = tablePath.Child(streamName);
@@ -1007,8 +1166,13 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
     const auto& streamDesc = op.GetStreamDescription();
     const auto& streamName = streamDesc.GetName();
     const auto workingDirPath = TPath::Resolve(tx.GetWorkingDir(), context.SS);
+    const bool isAsyncReplication = AnyOf(streamDesc.GetUserAttributes(), [](const auto& attribute) {
+        return attribute.GetKey() == ATTR_ASYNC_REPLICATION;
+    });
 
-    const auto checksResult = DoNewStreamPathChecks(context, opId, workingDirPath, tableName, streamName, acceptExisted);
+    const auto access = GetStreamAccess(tx);
+    const auto checksResult = DoNewStreamPathChecks(
+        context, opId, workingDirPath, tableName, streamName, acceptExisted, access, isAsyncReplication);
     if (std::holds_alternative<ISubOperation::TPtr>(checksResult)) {
         return {std::get<ISubOperation::TPtr>(checksResult)};
     }
@@ -1050,6 +1214,11 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
         return {CreateReject(opId, NKikimrScheme::StatusMultipleModifications, errStr)};
     }
 
+    // This name skips the index alter below, which is what checks the base table lock.
+    if (streamName.EndsWith("_continuousBackupImpl") && !NCdcStreamAtTable::CheckIndexBaseLock(tx, workingDirPath, context, errStr)) {
+        return {CreateReject(opId, NKikimrScheme::StatusMultipleModifications, errStr)};
+    }
+
     const bool initialScan = op.GetStreamDescription().GetState() == NKikimrSchemeOp::ECdcStreamStateScan;
     if (initialScan && !AppData()->FeatureFlags.GetEnableChangefeedInitialScan()) {
         return {CreateReject(opId, NKikimrScheme::EStatus::StatusPreconditionFailed, TStringBuilder()
@@ -1058,6 +1227,33 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
 
     if (op.HasTopicPartitions() && op.GetTopicPartitions() <= 0) {
         return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter, "Topic partitions count must be greater than 0")};
+    }
+
+    if (op.TopicPartitionBoundariesSize()) {
+        if (!tx.GetInternal() || isAsyncReplication) {
+            return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter,
+                "Explicit CDC topic boundaries require an internal request without async replication")};
+        }
+
+        if (op.GetTopicAutoPartitioning() || streamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatProto) {
+            return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter,
+                "Explicit CDC topic boundaries require a static JSON topic")};
+        }
+
+        if (op.GetTopicPartitions() != op.TopicPartitionBoundariesSize() + 1) {
+            return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter,
+                "CDC topic partition count must exceed the number of boundaries by one")};
+        }
+    }
+
+    // Validate the uint64 request before DoCreatePqPart narrows it to an int32 lifetime.
+    const ui64 retentionPeriodSeconds = op.GetRetentionPeriodSeconds();
+    if (retentionPeriodSeconds == 0 || retentionPeriodSeconds > TSchemeShard::MaxPQLifetimeSeconds) {
+        return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter, TStringBuilder()
+            << "Invalid retention period"
+            << ": specified: " << retentionPeriodSeconds << "s"
+            << ", min: " << 1 << "s"
+            << ", max: " << TSchemeShard::MaxPQLifetimeSeconds << "s")};
     }
 
     TVector<ISubOperation::TPtr> result;
@@ -1083,7 +1279,7 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
         return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter, errStr)};
     }
 
-    DoCreateStream(result, op, opId, workingDirPath, tablePath, acceptExisted, initialScan);
+    DoCreateStream(result, op, opId, workingDirPath, tablePath, acceptExisted, initialScan, access);
     DoCreatePqPart(result, op, opId, streamPath, streamName, table, boundaries, acceptExisted);
 
     return result;

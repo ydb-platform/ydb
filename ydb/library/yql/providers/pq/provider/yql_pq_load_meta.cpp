@@ -1,3 +1,4 @@
+#include "yql_pq_helpers.h"
 #include "yql_pq_provider_impl.h"
 #include "yql_pq_settings.h"
 #include "yql_pq_topic_key_parser.h"
@@ -89,8 +90,10 @@ public:
         auto launchFetch = [&](TTopics& pendingTopics) {
             for (auto& [key, pending] : pendingTopics) {
                 auto& [cluster, topic] = key;
-                pending.Future = State_->Gateway->DescribeFederatedTopic(State_->SessionId, cluster,
-                    State_->Configuration->GetDatabaseForTopic(cluster), topic, State_->Configuration->Tokens.at(cluster));
+                auto [databasePath, topicPath] =
+                    AdjustDatabaseAndTopicPaths(State_->Configuration->GetDatabaseForTopic(cluster), topic, State_->DatabasePathsToAdjust);
+                pending.Future = State_->Gateway->DescribeFederatedTopic(
+                    State_->SessionId, cluster, databasePath, topicPath, State_->Configuration->Tokens.at(cluster));
 
                 // Use a completion promise that always resolves with a value (never exceptional),
                 // so WaitAll does not see exceptions and DoApplyAsyncChanges is always invoked.
@@ -141,23 +144,6 @@ private:
             if (!pending.Meta.RowSpec) {
                 pending.Meta.RowSpec = ExpandType(pending.Meta.Pos, *itemType, ctx);
             }
-            if (!isWrite) {
-                if (const auto consumer = State_->Configuration->Consumer.Get(); consumer && !consumer->empty() && pending.Meta.FederatedTopic) {
-                    for (const auto& topic : *pending.Meta.FederatedTopic) {
-                        // A zero partition count means that topic description failed or the physical cluster is unavailable for read.
-                        if (topic.PartitionsCount && !topic.Consumers.contains(*consumer)) {
-                            TStringBuilder message;
-                            message << "Consumer `" << *consumer << "` does not exist in topic `" << key.second << '`';
-                            if (!topic.Info.Name.empty()) {
-                                message << " on cluster `" << topic.Info.Name << '`';
-                            }
-                            ctx.AddError(TIssue(ctx.GetPosition(pending.Meta.Pos), message));
-                            return TStatus::Error;
-                        }
-                    }
-                }
-            }
-
             State_->Topics.emplace(key, pending.Meta);
         }
         pendingTopics.clear();

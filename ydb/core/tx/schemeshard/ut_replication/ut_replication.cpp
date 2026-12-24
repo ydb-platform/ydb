@@ -1,12 +1,24 @@
+#include <ydb/core/persqueue/events/global.h>
+#include <ydb/core/persqueue/events/internal.h>
+#include <ydb/core/persqueue/public/constants.h>
+#include <ydb/core/persqueue/public/write_meta/write_meta.h>
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/replication/controller/public_events.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/ydb_convert/replication_description.h>
+#include <ydb/library/aclib/aclib.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 #include <ydb/public/lib/ydb_cli/dump/util/replication_utils.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
 
 #include <yql/essentials/public/udf/udf_data_type.h>
+
+#include <library/cpp/json/json_reader.h>
 
 using namespace NSchemeShardUT_Private;
 
@@ -57,6 +69,50 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
             NLs::PathExist,
             NLs::ReplicationState(NKikimrReplication::TReplicationState::kStandBy),
         });
+    }
+
+    Y_UNIT_TEST(ConsumerNamePersistsAcrossReboots) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        auto scheme = DefaultScheme("Replication");
+        scheme.insert(scheme.find("Config {") + TStringBuf("Config {").size(),
+            R"( ConsumerName: "account/replication-reader" )");
+        TestCreateReplication(runtime, 101, "/MyRoot", scheme);
+        env.TestWaitNotification(runtime, 101);
+        const auto controller = ExtractControllerId(DescribePath(runtime, "/MyRoot/Replication").GetPathDescription());
+
+        const auto check = [&] {
+            const auto description = DescribePath(runtime, "/MyRoot/Replication");
+            UNIT_ASSERT_VALUES_EQUAL(description.GetPathDescription().GetReplicationDescription()
+                .GetConfig().GetConsumerName(), "account/replication-reader");
+            const auto stored = ReadSystemTable(runtime, controller, "Replications", {"Id"}, {"Config"});
+            const auto& rows = stored.GetValue().GetStruct(0).GetOptional().GetStruct(0);
+            UNIT_ASSERT_VALUES_EQUAL(rows.ListSize(), 1);
+            NKikimrReplication::TReplicationConfig config;
+            UNIT_ASSERT(config.ParseFromString(rows.GetList(0).GetStruct(0).GetOptional().GetBytes()));
+            UNIT_ASSERT_VALUES_EQUAL(config.GetConsumerName(), "account/replication-reader");
+        };
+        check();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        RebootTablet(runtime, controller, runtime.AllocateEdgeActor());
+        check();
+
+        TestAlterReplication(runtime, 102, "/MyRoot", R"(
+            Name: "Replication"
+            Config { ConsumerName: "another-reader" }
+        )", {NKikimrScheme::StatusInvalidParameter});
+        env.TestWaitNotification(runtime, 102);
+        check();
+    }
+
+    Y_UNIT_TEST(ConsumerNameRejectsEmptyName) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        auto scheme = DefaultScheme("Replication");
+        scheme.insert(scheme.find("Config {") + TStringBuf("Config {").size(), R"( ConsumerName: "" )");
+        TestCreateReplication(runtime, 101, "/MyRoot", scheme, {NKikimrScheme::StatusInvalidParameter});
+        env.TestWaitNotification(runtime, 101);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {NLs::PathNotExist});
     }
 
     TString AvailabilityScheme(const TString& name, const TString& period) {
@@ -286,6 +342,49 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         });
     }
 
+    Y_UNIT_TEST(RefusedBootstrapLeavesNoPath) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        ui64 txId = 100;
+
+        SetupLogging(runtime);
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto withConfig = [](const TString& fields) {
+            auto scheme = DefaultScheme("Replication");
+            scheme.insert(scheme.find("Config {") + TStringBuf("Config {").size(), " " + fields + " ");
+            return scheme;
+        };
+        TestCreateReplication(runtime, ++txId, "/MyRoot",
+            withConfig("Bootstrap: BOOTSTRAP_MODE_SCAN InitialScan: false"),
+            {{NKikimrScheme::StatusInvalidParameter, "contradict"}});
+        env.TestWaitNotification(runtime, txId);
+        TestCreateReplication(runtime, ++txId, "/MyRoot", withConfig("Bootstrap: BOOTSTRAP_MODE_SWITCHOVER"),
+            {{NKikimrScheme::StatusAccessDenied, "cluster administrator"}});
+        env.TestWaitNotification(runtime, txId);
+        TestCreateTransfer(runtime, ++txId, "/MyRoot", R"(
+            Name: "Transfer"
+            Config {
+              SrcConnectionParams { Endpoint: "localhost:1" Database: "/Source" }
+              Bootstrap: BOOTSTRAP_MODE_SCAN
+              TransferSpecific { Target { SrcPath: "/Source/Topic" DstPath: "/MyRoot/Table" } }
+            }
+        )", {{NKikimrScheme::StatusInvalidParameter, "not supported for a transfer"}});
+        env.TestWaitNotification(runtime, txId);
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {NLs::PathNotExist});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Transfer"), {NLs::PathNotExist});
+
+        TestCreateReplication(runtime, ++txId, "/MyRoot", DefaultScheme("Replication"));
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {NLs::PathExist});
+    }
+
     Y_UNIT_TEST(CreateSequential) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
@@ -404,7 +503,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     Y_UNIT_TEST(ConsistencyLevel) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
 
         SetupLogging(runtime);
@@ -475,7 +574,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     Y_UNIT_TEST(CommitInterval) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
 
         SetupLogging(runtime);
@@ -525,6 +624,144 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
             UNIT_ASSERT(config.GetConsistencySettings().HasGlobal());
             UNIT_ASSERT_VALUES_EQUAL(config.GetConsistencySettings().GetGlobal().GetCommitIntervalMilliSeconds(), 15000);
         }
+    }
+
+    Y_UNIT_TEST(ShouldRejectGlobalConsistencyWhenKeyRangePartitioningDisabled) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(false));
+        ui64 txId = 100;
+
+        SetupLogging(runtime);
+
+        // when
+        TestCreateReplication(runtime, ++txId, "/MyRoot", R"(
+            Name: "Replication"
+            Config {
+              Specific {
+                Targets {
+                  SrcPath: "/MyRoot1/Table"
+                  DstPath: "/MyRoot2/Table"
+                }
+              }
+              ConsistencySettings {
+                Global {}
+              }
+            }
+        )", {{NKikimrScheme::StatusPreconditionFailed, "GLOBAL consistency level is disabled (EnableCdcKeyRangePartitioning)"}});
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {
+            NLs::PathNotExist,
+        });
+    }
+
+    Y_UNIT_TEST(ShouldAlterGlobalReplicationWhenKeyRangePartitioningDisabled) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
+        ui64 txId = 100;
+
+        SetupLogging(runtime);
+
+        TestCreateReplication(runtime, ++txId, "/MyRoot", R"(
+            Name: "Replication"
+            Config {
+              Specific {
+                Targets {
+                  SrcPath: "/MyRoot1/Table"
+                  DstPath: "/MyRoot2/Table"
+                }
+              }
+              ConsistencySettings {
+                Global {}
+              }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(false);
+
+        // when
+        TestAlterReplication(runtime, ++txId, "/MyRoot", R"(
+            Name: "Replication"
+            State { Paused {} }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto desc = DescribePath(runtime, "/MyRoot/Replication");
+        TestDescribeResult(desc, {
+            NLs::PathExist,
+            NLs::ReplicationState(NKikimrReplication::TReplicationState::kPaused),
+        });
+        UNIT_ASSERT(desc.GetPathDescription().GetReplicationDescription().GetConfig().GetConsistencySettings().HasGlobal());
+    }
+
+    TString GlobalConsistencyScheme(const TString& name) {
+        return Sprintf(R"(
+            Name: "%s"
+            Config {
+              Specific {
+                Targets {
+                  SrcPath: "/MyRoot1/Table"
+                  DstPath: "/MyRoot2/Table"
+                }
+              }
+              ConsistencySettings {
+                Global {}
+              }
+            }
+        )", name.c_str());
+    }
+
+    Y_UNIT_TEST(ShouldAcceptRepeatedGlobalCreateWhenKeyRangePartitioningDisabled) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
+        ui64 txId = 100;
+
+        SetupLogging(runtime);
+
+        TestCreateReplication(runtime, ++txId, "/MyRoot", GlobalConsistencyScheme("Replication"));
+        env.TestWaitNotification(runtime, txId);
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(false);
+
+        // when
+        TestCreateReplication(runtime, ++txId, "/MyRoot", GlobalConsistencyScheme("Replication"),
+            {NKikimrScheme::StatusAlreadyExists});
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto desc = DescribePath(runtime, "/MyRoot/Replication");
+        TestDescribeResult(desc, {
+            NLs::PathExist,
+            NLs::Finished,
+        });
+        UNIT_ASSERT(desc.GetPathDescription().GetReplicationDescription().GetConfig().GetConsistencySettings().HasGlobal());
+    }
+
+    Y_UNIT_TEST(ShouldRejectGlobalCreateUnderNewNameWhenKeyRangePartitioningDisabled) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
+        ui64 txId = 100;
+
+        SetupLogging(runtime);
+
+        TestCreateReplication(runtime, ++txId, "/MyRoot", GlobalConsistencyScheme("Replication"));
+        env.TestWaitNotification(runtime, txId);
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(false);
+
+        // when
+        TestCreateReplication(runtime, ++txId, "/MyRoot", GlobalConsistencyScheme("Replication2"),
+            {{NKikimrScheme::StatusPreconditionFailed, "GLOBAL consistency level is disabled (EnableCdcKeyRangePartitioning)"}});
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication2"), {
+            NLs::PathNotExist,
+        });
     }
 
     Y_UNIT_TEST(SecureMode) {
@@ -657,6 +894,265 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         });
     }
 
+    static TString SchemaSyncScheme(const TString& name, const TString& extra = {},
+            const TString& endpoint = "localhost:1", bool withTarget = true) {
+        const TString endpointField = endpoint ? TString::Join("Endpoint: \"", endpoint, "\" ") : TString();
+        return TStringBuilder() << "Name: \"" << name << "\" Config { "
+            << "SrcConnectionParams { " << endpointField
+            << "Database: \"/Source\" StaticCredentials { User: \"user\" Password: \"pwd\" } } "
+            << "Specific { "
+            << (withTarget ? "Targets { SrcPath: \"/Source/Dir\" DstPath: \"/MyRoot/Dir\" } " : "")
+            << "} " << extra << " }";
+    }
+
+    static NKikimrReplication::TReplicationConfig DescribeReplicationConfig(TTestActorRuntime& runtime, const TString& path) {
+        const auto desc = DescribePath(runtime, path);
+        TestDescribeResult(desc, {NLs::PathExist});
+        return desc.GetPathDescription().GetReplicationDescription().GetConfig();
+    }
+
+    static bool IsSchemaSyncStored(TTestActorRuntime& runtime, const TString& path) {
+        const auto config = DescribeReplicationConfig(runtime, path);
+        UNIT_ASSERT(!config.HasSchemaSync() || config.GetSchemaSync().GetEnabled());
+        return config.GetSchemaSync().GetEnabled();
+    }
+
+    static bool IsFollowTopicsStored(TTestActorRuntime& runtime, const TString& path) {
+        const auto config = DescribeReplicationConfig(runtime, path);
+        UNIT_ASSERT(!config.GetSchemaSync().GetFollowTopics() || config.GetSchemaSync().GetEnabled());
+        return config.GetSchemaSync().GetFollowTopics();
+    }
+
+    Y_UNIT_TEST(SchemaSyncModeAtCreate) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableAsyncReplicationSchemaSync(true);
+        flags.SetEnableAsyncReplicationSchemaChanges(true);
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+        ui64 txId = 100;
+
+        const TString forced = "SchemaSync { Enabled: true }";
+        auto create = [&](const TString& name, const TString& scheme) {
+            TestCreateReplication(runtime, ++txId, "/MyRoot", scheme);
+            env.TestWaitNotification(runtime, txId);
+            return IsSchemaSyncStored(runtime, "/MyRoot/" + name);
+        };
+
+        UNIT_ASSERT(create("Qualified", SchemaSyncScheme("Qualified")));
+        UNIT_ASSERT(create("Scan", SchemaSyncScheme("Scan", "Bootstrap: BOOTSTRAP_MODE_SCAN")));
+        UNIT_ASSERT(create("ScanRow", SchemaSyncScheme("ScanRow", "InitialScan: true ConsistencySettings { Row {} }")));
+
+        UNIT_ASSERT(!create("Global", SchemaSyncScheme("Global", "ConsistencySettings { Global {} } " + forced)));
+        UNIT_ASSERT(!create("NoScan", SchemaSyncScheme("NoScan", "InitialScan: false " + forced)));
+        UNIT_ASSERT(!create("Import", SchemaSyncScheme("Import", "Bootstrap: BOOTSTRAP_MODE_IMPORT " + forced)));
+        {
+            auto* request = CreateReplicationRequest(++txId, "/MyRoot",
+                SchemaSyncScheme("Switchover", "Bootstrap: BOOTSTRAP_MODE_SWITCHOVER " + forced));
+            request->Record.SetUserToken(NACLib::TUserToken("admin@builtin", {}).SerializeAsString());
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+            TestModificationResults(runtime, txId, {NKikimrScheme::StatusAccepted});
+            env.TestWaitNotification(runtime, txId);
+            UNIT_ASSERT(!IsSchemaSyncStored(runtime, "/MyRoot/Switchover"));
+        }
+        UNIT_ASSERT(!create("Local", SchemaSyncScheme("Local", forced, "")));
+        UNIT_ASSERT(!create("NoTargets", SchemaSyncScheme("NoTargets", forced, "localhost:1", false)));
+        UNIT_ASSERT(!create("Everything", R"(
+            Name: "Everything"
+            Config {
+              SrcConnectionParams { Endpoint: "localhost:1" Database: "/Source" }
+              Everything {}
+              SchemaSync { Enabled: true }
+            }
+        )"));
+
+        flags.SetEnableAsyncReplicationSchemaChanges(false);
+        UNIT_ASSERT(!create("NoSchemaChanges", SchemaSyncScheme("NoSchemaChanges", forced)));
+        flags.SetEnableAsyncReplicationSchemaChanges(true);
+
+        flags.SetEnableAsyncReplicationSchemaSync(false);
+        UNIT_ASSERT(!create("FlagOff", SchemaSyncScheme("FlagOff", forced)));
+
+        // a later flag change does not touch an existing replication
+        UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/Qualified"));
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/Qualified"));
+        UNIT_ASSERT(!IsSchemaSyncStored(runtime, "/MyRoot/Global"));
+    }
+
+    Y_UNIT_TEST(SchemaSyncFollowTopicsAtCreate) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableAsyncReplicationSchemaSync(true);
+        flags.SetEnableAsyncReplicationSchemaChanges(true);
+        ui64 txId = 100;
+
+        const TString forced = "SchemaSync { Enabled: true FollowTopics: true }";
+        auto create = [&](const TString& scheme) {
+            TestCreateReplication(runtime, ++txId, "/MyRoot", scheme);
+            env.TestWaitNotification(runtime, txId);
+        };
+
+        flags.SetEnableTopicReplication(true);
+        create(SchemaSyncScheme("Topics"));
+        UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/Topics"));
+        UNIT_ASSERT(IsFollowTopicsStored(runtime, "/MyRoot/Topics"));
+
+        create(SchemaSyncScheme("Global", "ConsistencySettings { Global {} } " + forced));
+        UNIT_ASSERT(!IsSchemaSyncStored(runtime, "/MyRoot/Global"));
+        UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/Global"));
+
+        flags.SetEnableAsyncReplicationSchemaSync(false);
+        create(SchemaSyncScheme("FlagOff", forced));
+        UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/FlagOff"));
+        flags.SetEnableAsyncReplicationSchemaSync(true);
+
+        flags.SetEnableTopicReplication(false);
+        create(SchemaSyncScheme("TablesOnly", forced));
+        UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/TablesOnly"));
+        UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/TablesOnly"));
+
+        // a later flag change does not touch an existing replication
+        UNIT_ASSERT(IsFollowTopicsStored(runtime, "/MyRoot/Topics"));
+        flags.SetEnableTopicReplication(true);
+        UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/TablesOnly"));
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        UNIT_ASSERT(IsFollowTopicsStored(runtime, "/MyRoot/Topics"));
+        UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/TablesOnly"));
+    }
+
+    Y_UNIT_TEST(SchemaSyncFallbackClearsFollowTopics) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableAsyncReplicationSchemaSync(true);
+        flags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.SetEnableTopicReplication(true);
+        ui64 txId = 100;
+
+        TestCreateReplication(runtime, ++txId, "/MyRoot", SchemaSyncScheme("Synced"));
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(IsFollowTopicsStored(runtime, "/MyRoot/Synced"));
+
+        using namespace NKikimr::NReplication;
+        auto observer = runtime.AddObserver<TEvController::TEvAlterReplicationResult>([](const auto& ev) {
+            ev->Get()->Record.SetSchemaSyncEnabled(false);
+        });
+        TestAlterReplication(runtime, ++txId, "/MyRoot", R"(Name: "Synced" State { Paused {} })");
+        env.TestWaitNotification(runtime, txId);
+        observer.Remove();
+
+        auto check = [&] {
+            const auto config = DescribeReplicationConfig(runtime, "/MyRoot/Synced");
+            UNIT_ASSERT(!config.GetSchemaSync().GetEnabled());
+            UNIT_ASSERT(!config.GetSchemaSync().HasFollowTopics());
+        };
+        check();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        check();
+    }
+
+    Y_UNIT_TEST(SchemaSyncAlterSource) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableAsyncReplicationSchemaSync(true);
+        flags.SetEnableAsyncReplicationSchemaChanges(true);
+        ui64 txId = 100;
+
+        TestCreateReplication(runtime, ++txId, "/MyRoot", SchemaSyncScheme("Synced"));
+        env.TestWaitNotification(runtime, txId);
+        flags.SetEnableAsyncReplicationSchemaSync(false);
+        TestCreateReplication(runtime, ++txId, "/MyRoot", SchemaSyncScheme("Plain"));
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/Synced"));
+        UNIT_ASSERT(!IsSchemaSyncStored(runtime, "/MyRoot/Plain"));
+
+        auto alter = [&](const TString& name, const TString& body, TVector<TExpectedResult> expected = {NKikimrScheme::StatusAccepted}) {
+            TestAlterReplication(runtime, ++txId, "/MyRoot", Sprintf("Name: \"%s\" %s", name.c_str(), body.c_str()), expected);
+            env.TestWaitNotification(runtime, txId);
+        };
+
+        for (const auto& name : {"Synced", "Plain"}) {
+            alter(name, "State { Paused {} }");
+        }
+
+        const auto refused = TVector<TExpectedResult>{{NKikimrScheme::StatusInvalidParameter, "schema sync"}};
+        alter("Synced", R"(Config { SrcConnectionParams { Endpoint: "otherhost:1" } })", refused);
+        alter("Synced", R"(Config { SrcConnectionParams { Database: "/Other" } })", refused);
+        alter("Synced", R"(Config { SrcConnectionParams { Endpoint: "localhost:1" Database: "/Source" } })");
+        alter("Synced", R"(Config { SrcConnectionParams { StaticCredentials { Password: "new" } } })");
+        const auto schemaSyncRefused = TVector<TExpectedResult>{{NKikimrScheme::StatusInvalidParameter, "Schema sync"}};
+        alter("Synced", R"(Config { SrcConnectionParams { OAuthToken { Token: "token" } } SchemaSync { Enabled: false } })", schemaSyncRefused);
+        alter("Synced", R"(Config { SchemaSync { Enabled: false } })", schemaSyncRefused);
+        {
+            const auto config = DescribeReplicationConfig(runtime, "/MyRoot/Synced");
+            UNIT_ASSERT(config.GetSchemaSync().GetEnabled());
+            UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetEndpoint(), "localhost:1");
+            UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetDatabase(), "/Source");
+        }
+
+        alter("Plain", R"(Config { SchemaSync { Enabled: true } })", schemaSyncRefused);
+        alter("Plain", R"(Config { SrcConnectionParams { Endpoint: "otherhost:1" Database: "/Other" } })");
+        {
+            const auto config = DescribeReplicationConfig(runtime, "/MyRoot/Plain");
+            UNIT_ASSERT(!config.HasSchemaSync());
+            UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetEndpoint(), "otherhost:1");
+            UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetDatabase(), "/Other");
+        }
+    }
+
+    Y_UNIT_TEST(SchemaSyncFallbackReport) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableAsyncReplicationSchemaSync(true);
+        flags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.SetEnableTopicReplication(true);
+        ui64 txId = 100;
+
+        TestCreateReplication(runtime, ++txId, "/MyRoot", SchemaSyncScheme("Synced"));
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(IsFollowTopicsStored(runtime, "/MyRoot/Synced"));
+
+        auto internalAlter = [&](const TString& body, TVector<TExpectedResult> expected) {
+            auto* request = AlterReplicationRequest(++txId, "/MyRoot", "Name: \"Synced\" " + body);
+            request->Record.MutableTransaction(0)->SetInternal(true);
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+            TestModificationResults(runtime, txId, expected);
+            env.TestWaitNotification(runtime, txId);
+        };
+
+        const auto refused = TVector<TExpectedResult>{{NKikimrScheme::StatusInvalidParameter, "Schema sync"}};
+        internalAlter(R"(Config { SchemaSync { Enabled: true } })", refused);
+        internalAlter(R"(Config { SrcConnectionParams { Endpoint: "otherhost:1" } SchemaSync { Enabled: false } })", refused);
+        UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/Synced"));
+
+        // in StandBy, where user config changes are refused
+        internalAlter(R"(Config { SchemaSync { Enabled: false } })", {NKikimrScheme::StatusAccepted});
+        internalAlter(R"(Config { SchemaSync { Enabled: false } })", {NKikimrScheme::StatusAccepted});
+        auto check = [&] {
+            const auto config = DescribeReplicationConfig(runtime, "/MyRoot/Synced");
+            UNIT_ASSERT(!config.GetSchemaSync().GetEnabled());
+            UNIT_ASSERT(!config.GetSchemaSync().HasFollowTopics());
+        };
+        check();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        check();
+
+        TestAlterReplication(runtime, ++txId, "/MyRoot", R"(Name: "Synced" State { Paused {} })");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterReplication(runtime, ++txId, "/MyRoot",
+            R"(Name: "Synced" Config { SrcConnectionParams { Endpoint: "otherhost:1" Database: "/Other" } })");
+        env.TestWaitNotification(runtime, txId);
+        const auto config = DescribeReplicationConfig(runtime, "/MyRoot/Synced");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetEndpoint(), "otherhost:1");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetDatabase(), "/Other");
+    }
+
     Y_UNIT_TEST(Describe) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
@@ -699,9 +1195,390 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         });
     }
 
+    struct TCdcAttachmentFixture {
+        TTestBasicRuntime Runtime;
+        TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true).EnableProtoSourceIdInfo(true).EnableCdcKeyRangePartitioning(true)};
+        const ui64 SchemeShard = TTestTxConfig::SchemeShard;
+        ui64 TxId = 100;
+        NKikimr::TPathId Owner;
+        NKikimrSchemeOp::TPathDescription Topic;
+        const TString Consumer = "source-consumer";
+
+        using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+
+        explicit TCdcAttachmentFixture(const char* streamSettings = "") {
+            using NKikimr::TPathId;
+            TestCreateReplication(Runtime, ++TxId, "/MyRoot", DefaultScheme("Owner"));
+            Env.TestWaitNotification(Runtime, TxId);
+            Owner = TPathId(SchemeShard, DescribePath(Runtime, "/MyRoot/Owner").GetPathDescription().GetSelf().GetPathId());
+
+            CreateReplica("Table", TConfig::CONSISTENCY_LEVEL_ROW);
+            CreateFeed("Feed", [](auto&) {}, NKikimrScheme::StatusAccepted, streamSettings);
+            Env.TestWaitNotification(Runtime, TxId);
+            Topic = DescribePrivatePath(Runtime, "/MyRoot/Table/Feed/streamImpl", true).GetPathDescription();
+        }
+
+        void CreateReplica(const char* name, TConfig::EConsistencyLevel level) {
+            auto* create = InternalTransaction(CreateTableRequest(++TxId, "/MyRoot", Sprintf(R"(
+                Name: "%s" Columns { Name: "key" Type: "Uint64" } KeyColumnNames: ["key"]
+            )", name)));
+            auto& replica = *create->Record.MutableTransaction(0)->MutableCreateTable()->MutableReplicationConfig();
+            replica.SetMode(TConfig::REPLICATION_MODE_READ_ONLY);
+            replica.SetConsistencyLevel(level);
+            Owner.ToProto(replica.MutableOwnerPathId());
+            AsyncSend(Runtime, SchemeShard, create);
+            TestModificationResult(Runtime, TxId);
+            Env.TestWaitNotification(Runtime, TxId);
+        }
+
+        void CreateFeed(const char* name, const auto& edit, NKikimrScheme::EStatus expected,
+                const char* streamSettings = "")
+        {
+            auto* request = InternalTransaction(CreateCdcStreamRequest(++TxId, "/MyRoot", Sprintf(R"(
+                TableName: "Table"
+                StreamDescription {
+                    Name: "%s" Mode: ECdcStreamModeKeysOnly Format: ECdcStreamFormatJson State: ECdcStreamStateDisabled
+                    %s
+                }
+            )", name, streamSettings)));
+            auto& tx = *request->Record.MutableTransaction(0);
+            Owner.ToProto(tx.MutableExpectedReplicationOwnerPathId());
+            edit(tx);
+
+            AsyncSend(Runtime, SchemeShard, request);
+            TestModificationResult(Runtime, TxId, expected);
+        }
+
+        void AlterTopic(const auto& edit, const NKikimr::TPathId* owner, NKikimrScheme::EStatus expected) {
+            const auto desc = DescribePrivatePath(Runtime, "/MyRoot/Table/Feed/streamImpl").GetPathDescription();
+            auto* request = AlterPQGroupRequest(++TxId, "/MyRoot/Table/Feed", R"(Name: "streamImpl")");
+            auto& tx = *request->Record.MutableTransaction(0);
+            tx.SetAllowAccessToPrivatePaths(true);
+            if (owner) {
+                InternalTransaction(request);
+                owner->ToProto(tx.MutableExpectedReplicationOwnerPathId());
+            }
+
+            auto& config = *tx.MutableAlterPersQueueGroup()->MutablePQTabletConfig();
+            config = desc.GetPersQueueGroup().GetPQTabletConfig();
+            config.ClearPartitionKeySchema();
+            edit(config);
+
+            AsyncSend(Runtime, SchemeShard, request);
+            TestModificationResult(Runtime, TxId, expected);
+        }
+
+        void Attach(NKikimrScheme::EStatus expected) {
+            AlterTopic([&](auto& config) { config.SetReplicationSourceConsumer(Consumer); }, &Owner, expected);
+        }
+
+        void StartMirroring() {
+            Attach(NKikimrScheme::StatusAccepted);
+            Env.TestWaitNotification(Runtime, TxId);
+
+            AlterTopic([&](auto& config) {
+                auto* mirror = config.MutablePartitionConfig()->MutableMirrorFrom();
+                mirror->SetEndpoint("localhost");
+                mirror->SetEndpointPort(2135);
+                mirror->SetDatabase("/MyRoot");
+                mirror->SetTopic("/MyRoot/source");
+                mirror->SetConsumer(Consumer);
+            }, &Owner, NKikimrScheme::StatusAccepted);
+            Env.TestWaitNotification(Runtime, TxId);
+        }
+
+        void PrepareHandoff() {
+            Attach(NKikimrScheme::StatusAccepted);
+            Env.TestWaitNotification(Runtime, TxId);
+        }
+
+        auto* DetachRequest(bool activateFeed) {
+            auto* request = InternalTransaction(AlterTableRequest(++TxId, "/MyRoot", ""));
+            auto& tx = *request->Record.MutableTransaction(0);
+            const auto table = DescribePath(Runtime, "/MyRoot/Table").GetPathDescription().GetSelf().GetPathId();
+            NKikimr::TPathId(SchemeShard, table).ToProto(tx.MutableAlterTable()->MutablePathId());
+            Owner.ToProto(tx.MutableExpectedReplicationOwnerPathId());
+            if (activateFeed) {
+                const auto feed = DescribePrivatePath(Runtime, "/MyRoot/Table/Feed").GetPathDescription().GetSelf().GetPathId();
+                NKikimr::TPathId(SchemeShard, feed).ToProto(tx.MutableAlterTable()->AddActivateCdcStreams());
+            } else {
+                tx.MutableAlterTable()->MutableReplicationConfig()->SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
+            }
+            return request;
+        }
+
+        void CheckFirstNativeWrite() {
+            const ui64 key = 42;
+            WriteOp(Runtime, SchemeShard, ++TxId, "/MyRoot/Table", 0,
+                NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
+                {1}, TSerializedCellMatrix({TCell::Make(key)}, 1, 1), true);
+
+            const auto& topic = Topic.GetPersQueueGroup();
+            UNIT_ASSERT_VALUES_EQUAL(topic.PartitionsSize(), 1);
+            const auto& partition = topic.GetPartitions(0);
+            auto request = MakeHolder<TEvPersQueue::TEvRequest>();
+            auto& part = *request->Record.MutablePartitionRequest();
+            part.SetPartition(partition.GetPartitionId());
+            auto& read = *part.MutableCmdRead();
+            read.SetClientId(NPQ::CLIENTID_WITHOUT_CONSUMER);
+            read.SetOffset(0);
+            read.SetCount(1);
+            read.SetTimeoutMs(10000);
+            read.SetExternalOperation(true);
+
+            const auto edge = Runtime.AllocateEdgeActor();
+            ForwardToTablet(Runtime, partition.GetTabletId(), edge, request.Release());
+            const auto reply = Runtime.GrabEdgeEventRethrow<TEvPersQueue::TEvResponse>(edge);
+            const auto& result = reply->Get()->Record.GetPartitionResponse().GetCmdReadResult();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.ResultSize(), 1, reply->Get()->Record.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetResult(0).GetOffset(), 0);
+            NJson::TJsonValue record;
+            UNIT_ASSERT(NJson::ReadJsonTree(GetDeserializedData(result.GetResult(0).GetData()).GetData(), &record));
+            UNIT_ASSERT(record["update"].IsMap());
+            UNIT_ASSERT_VALUES_EQUAL(record["key"].GetArraySafe().at(0).GetUIntegerSafe(), key);
+        }
+
+        void Split(ui64 boundary) {
+            const auto shard = GetTableShards(Runtime, SchemeShard, "/MyRoot/Table").front();
+            TestSplitTable(Runtime, ++TxId, "/MyRoot/Table", Sprintf(R"(
+                SourceTabletId: %lu SplitBoundary { KeyPrefix { Tuple { Optional { Uint64: %lu } } } }
+            )", shard, boundary), {NKikimrScheme::StatusAccepted});
+        }
+
+    };
+
+    Y_UNIT_TEST(CdcCreationRequiresInternalDisabledStreamAndOwner) {
+        TCdcAttachmentFixture test;
+        const NKikimr::TPathId other(test.SchemeShard, test.Owner.LocalPathId + 1);
+        test.CreateFeed("Other", [&](auto& tx) {
+            other.ToProto(tx.MutableExpectedReplicationOwnerPathId());
+        }, NKikimrScheme::StatusPreconditionFailed);
+        test.CreateFeed("External", [](auto& tx) {
+            tx.SetInternal(false);
+        }, NKikimrScheme::StatusPreconditionFailed);
+        test.CreateFeed("Ready", [](auto& tx) {
+            tx.MutableCreateCdcStream()->MutableStreamDescription()->SetState(NKikimrSchemeOp::ECdcStreamStateReady);
+        }, NKikimrScheme::StatusPreconditionFailed);
+        test.CreateFeed("Missing", [](auto& tx) {
+            tx.ClearExpectedReplicationOwnerPathId();
+        }, NKikimrScheme::StatusSchemeError);
+    }
+
+    Y_UNIT_TEST(CdcCreationChecksReplicaConsistency) {
+        using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+        TCdcAttachmentFixture test;
+        test.CreateReplica("Unknown", TConfig::CONSISTENCY_LEVEL_UNKNOWN);
+        test.CreateFeed("Feed", [](auto& tx) {
+            tx.MutableCreateCdcStream()->SetTableName("Unknown");
+        }, NKikimrScheme::StatusPreconditionFailed);
+
+        test.CreateReplica("Global", TConfig::CONSISTENCY_LEVEL_GLOBAL);
+        test.CreateFeed("Feed", [](auto& tx) {
+            tx.MutableCreateCdcStream()->SetTableName("Global");
+        }, NKikimrScheme::StatusAccepted);
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+    }
+
+    Y_UNIT_TEST(CdcHandoffRequiresExplicitStreamCommand) {
+        using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+        TCdcAttachmentFixture test;
+        test.PrepareHandoff();
+        test.Runtime.GetAppData().FeatureFlags.SetEnableCdcHandoff(true);
+
+        // A SchemeShard predating ActivateCdcStreams only recognizes the table path and expected owner.
+        auto* empty = test.DetachRequest(true);
+        empty->Record.MutableTransaction(0)->MutableAlterTable()->ClearActivateCdcStreams();
+        AsyncSend(test.Runtime, test.SchemeShard, empty);
+        TestModificationResults(test.Runtime, test.TxId, {{NKikimrScheme::StatusInvalidParameter, "No changes specified"}});
+
+        auto* combined = test.DetachRequest(true);
+        combined->Record.MutableTransaction(0)->MutableAlterTable()->MutableReplicationConfig()->SetMode(TConfig::REPLICATION_MODE_NONE);
+        AsyncSend(test.Runtime, test.SchemeShard, combined);
+        TestModificationResults(test.Runtime, test.TxId, {{NKikimrScheme::StatusPreconditionFailed, "only the table path and stream IDs"}});
+        TestDescribeResult(DescribePath(test.Runtime, "/MyRoot/Table"), {NLs::ReplicationMode(TConfig::REPLICATION_MODE_READ_ONLY)});
+    }
+
+    Y_UNIT_TEST_TWIN(CdcHandoffAdmission, ActivateFeed) {
+        using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+        TCdcAttachmentFixture test;
+        test.PrepareHandoff();
+
+        AsyncSend(test.Runtime, test.SchemeShard, test.DetachRequest(true));
+        TestModificationResults(test.Runtime, test.TxId, {{NKikimrScheme::StatusPreconditionFailed, "EnableCdcHandoff"}});
+        TestDescribeResult(DescribePath(test.Runtime, "/MyRoot/Table"), {NLs::ReplicationMode(TConfig::REPLICATION_MODE_READ_ONLY)});
+
+        test.Runtime.GetAppData().FeatureFlags.SetEnableCdcHandoff(ActivateFeed);
+        NActors::TBlockEvents<NKikimr::TEvDataShard::TEvProposeTransactionResult> prepared(test.Runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == test.TxId
+                && ev->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED;
+        });
+        AsyncSend(test.Runtime, test.SchemeShard, test.DetachRequest(ActivateFeed));
+        TestModificationResult(test.Runtime, test.TxId);
+        test.Runtime.WaitFor("prepared detach", [&] { return !prepared.empty(); });
+
+        test.Runtime.GetAppData().FeatureFlags.SetEnableCdcHandoff(false);
+        const auto shardId = prepared.front()->Get()->Record.GetOrigin();
+        RebootTablet(test.Runtime, shardId, test.Runtime.AllocateEdgeActor());
+        if (ActivateFeed) {
+            RebootTablet(test.Runtime, test.SchemeShard, test.Runtime.AllocateEdgeActor());
+        }
+        prepared.Stop().Unblock();
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        TestDescribeResult(DescribePath(test.Runtime, "/MyRoot/Table"), {NLs::ReplicationMode(TConfig::REPLICATION_MODE_NONE)});
+        TestDescribeResult(DescribePrivatePath(test.Runtime, "/MyRoot/Table/Feed"), {
+            NLs::StreamState(ActivateFeed ? NKikimrSchemeOp::ECdcStreamStateReady : NKikimrSchemeOp::ECdcStreamStateDisabled),
+        });
+        if (ActivateFeed) {
+            test.CheckFirstNativeWrite();
+        }
+    }
+
+    Y_UNIT_TEST(CdcTopicAttachmentDuringTableSplit) {
+        TCdcAttachmentFixture test;
+        NActors::TBlockEvents<NKikimr::TEvDataShard::TEvSplit> splitting(test.Runtime);
+        test.Split(100);
+        const ui64 splitId = test.TxId;
+        test.Runtime.WaitFor("split source", [&] { return !splitting.empty(); });
+
+        test.Attach(NKikimrScheme::StatusAccepted);
+        splitting.Stop().Unblock();
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        test.Env.TestWaitNotification(test.Runtime, splitId);
+    }
+
+    Y_UNIT_TEST_TWIN(CdcTopicAttachmentRejectsPartitionQuorum, SchemaChanges) {
+        TCdcAttachmentFixture test(SchemaChanges ? "SchemaChanges: true" : "ResolvedTimestampsIntervalMs: 1000");
+        test.Attach(NKikimrScheme::StatusPreconditionFailed);
+    }
+
+    Y_UNIT_TEST(CdcTopicAttachmentRejectsKeyRangeHeartbeats) {
+        TCdcAttachmentFixture test(R"(
+            ResolvedTimestampsIntervalMs: 1000
+            UserAttributes {
+                Key: "__async_replication"
+                Value: '{"id":"1","path":"/MyRoot/Owner","supports_key_range_autopartitioning":true}'
+            }
+        )");
+        TestDescribeResult(DescribePrivatePath(test.Runtime, "/MyRoot/Table/Feed"), {
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
+        });
+        test.Attach(NKikimrScheme::StatusPreconditionFailed);
+    }
+
+    Y_UNIT_TEST(ConsumerAlterOnRunningCdcMirror) {
+        TCdcAttachmentFixture test;
+        // Exercise SchemeShard while the topic is configured to mirror, without connecting to a source.
+        NActors::TBlockEvents<NKikimr::TEvPQ::TEvInitCredentials> blockMirrorReader(test.Runtime);
+        test.StartMirroring();
+
+        test.AlterTopic([](auto& config) { config.AddConsumers()->SetName("reader"); }, nullptr, NKikimrScheme::StatusAccepted);
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+
+        const NKikimr::TPathId staleOwner(test.Owner.OwnerId, test.Owner.LocalPathId + 1);
+        test.AlterTopic([](auto&) {}, &staleOwner, NKikimrScheme::StatusPreconditionFailed);
+        test.AlterTopic([](auto& config) { config.MutablePartitionConfig()->MutableMirrorFrom()->SetConsumer("other"); },
+            nullptr, NKikimrScheme::StatusPreconditionFailed);
+        test.AlterTopic([](auto& config) { config.MutablePartitionConfig()->ClearMirrorFrom(); },
+            nullptr, NKikimrScheme::StatusPreconditionFailed);
+    }
+
     Y_UNIT_TEST(CreateReplicatedTable) {
         CreateReplicatedTable(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE, {});
         CreateReplicatedTable(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY, {{"__async_replica", "true"}});
+    }
+
+    Y_UNIT_TEST_TWIN(OwnerCanChangeOnlyAfterReplicationDropCompletes, TableOwnership) {
+        using NKikimr::TPathId;
+        using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationTableOwnership(TableOwnership);
+        ui64 txId = 100;
+        TestCreateReplication(runtime, ++txId, "/MyRoot", DefaultScheme("Owner"));
+        env.TestWaitNotification(runtime, txId);
+        const TPathId owner1(TTestTxConfig::SchemeShard,
+            DescribePath(runtime, "/MyRoot/Owner").GetPathDescription().GetSelf().GetPathId());
+        const TPathId owner2(owner1.OwnerId, 1000000);
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "key" Type: "Uint64" }
+                Columns { Name: "value" Type: "Uint64" }
+                KeyColumnNames: ["key"]
+            }
+            IndexDescription { Name: "Index" KeyColumnNames: ["value"] Type: EIndexTypeGlobal }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        auto config = [&] { return DescribePath(runtime, "/MyRoot/Table").GetPathDescription().GetTable().GetReplicationConfig(); };
+        // No expected owner means attachment; an expected owner means conditional cleanup.
+        auto change = [&](const TPathId& owner, const TPathId& expected = {}, bool drop = false,
+                NKikimrScheme::EStatus status = NKikimrScheme::StatusAccepted, bool waitForCompletion = true) {
+            auto* request = InternalTransaction(AlterTableRequest(++txId, "/MyRoot", R"(
+                Name: "Table"
+                ReplicationConfig { Mode: REPLICATION_MODE_READ_ONLY ConsistencyLevel: CONSISTENCY_LEVEL_ROW }
+            )"));
+            auto& tx = *request->Record.MutableTransaction(0);
+            if (owner) {
+                owner.ToProto(tx.MutableAlterTable()->MutableReplicationConfig()->MutableOwnerPathId());
+            }
+            if (expected) {
+                expected.ToProto(tx.MutableExpectedReplicationOwnerPathId());
+                tx.MutableAlterTable()->MutableReplicationConfig()->SetMode(TConfig::REPLICATION_MODE_NONE);
+                tx.MutableAlterTable()->MutableReplicationConfig()->ClearConsistencyLevel();
+            }
+            if (drop) {
+                tx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropTable);
+                tx.ClearAlterTable();
+                tx.MutableDrop()->SetName("Table");
+            }
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+            TestModificationResults(runtime, txId, {status});
+            if (waitForCompletion && status == NKikimrScheme::StatusAccepted) {
+                env.TestWaitNotification(runtime, txId);
+            }
+        };
+        change(owner1);
+        change(owner1);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        UNIT_ASSERT_VALUES_EQUAL(TPathId::FromProto(config().GetOwnerPathId()), owner1);
+        change(owner2, {}, false, NKikimrScheme::StatusPreconditionFailed);
+        NActors::TBlockEvents<NKikimr::NReplication::TEvController::TEvDropReplication> drops(runtime);
+        TestDropReplication(runtime, ++txId, "/MyRoot", "Owner");
+        const auto dropping = txId;
+        runtime.WaitFor("controller drop request", [&] { return !drops.empty(); });
+        change(owner2, {}, false, NKikimrScheme::StatusPreconditionFailed);
+        drops.Stop().Unblock();
+        env.TestWaitNotification(runtime, dropping);
+        UNIT_ASSERT_VALUES_EQUAL(TPathId::FromProto(config().GetOwnerPathId()), owner1);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        const auto takeover = txId + 1;
+        NActors::TBlockEvents<NKikimr::TEvDataShard::TEvProposeTransactionResult> block(runtime,
+            [&](const auto& ev) { return ev->Get()->Record.GetTxId() == takeover; });
+        change(owner2, {}, false, NKikimrScheme::StatusAccepted, false);
+        runtime.WaitFor("owner takeover in flight", [&] { return !block.empty(); });
+        change({}, owner2, false, NKikimrScheme::StatusMultipleModifications); // Fence after the in-flight check.
+        block.Stop().Unblock();
+        env.TestWaitNotification(runtime, takeover);
+        for (const bool drop : {false, true}) {
+            change({}, owner1, drop, NKikimrScheme::StatusSuccess);
+            UNIT_ASSERT_VALUES_EQUAL(TPathId::FromProto(config().GetOwnerPathId()), owner2);
+            UNIT_ASSERT_VALUES_EQUAL(config().GetMode(), TConfig::REPLICATION_MODE_READ_ONLY);
+            TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Index/indexImplTable"), {NLs::PathExist});
+        }
+        for (const bool legacy : {false, true}) {
+            if (legacy) {
+                change({});
+                change(owner2, {}, false, NKikimrScheme::StatusPreconditionFailed); // Never claim a legacy replica.
+            }
+            change({}, owner2);
+            UNIT_ASSERT(!config().HasOwnerPathId());
+            UNIT_ASSERT_VALUES_EQUAL(config().GetMode(), TConfig::REPLICATION_MODE_NONE);
+        }
+        change({}, owner2); // Idempotent cleanup also works without an owner.
+        // Drop both an owned table and an ownerless legacy replica.
+        change(TableOwnership ? owner2 : TPathId{});
+        change({}, owner2, true);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathNotExist});
     }
 
     Y_UNIT_TEST(CannotAddReplicationConfig) {
@@ -814,6 +1691,68 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
             NLs::ReplicationMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE),
             NLs::UserAttrsEqual({}),
         });
+    }
+
+    Y_UNIT_TEST_FLAG(DropReplicatedTableWithCdc, GlobalConsistency) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "value" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // A destination may already have a CDC stream before attachment.
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+              Name: "Stream"
+              Mode: ECdcStreamModeKeysOnly
+              Format: ECdcStreamFormatProto
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto consistency = GlobalConsistency
+            ? NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_GLOBAL
+            : NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_ROW;
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(AlterTableRequest(++txId, "/MyRoot", Sprintf(R"(
+            Name: "Table"
+            ReplicationConfig {
+              Mode: REPLICATION_MODE_READ_ONLY
+              ConsistencyLevel: %s
+            }
+        )", NKikimrSchemeOp::TTableReplicationConfig::EConsistencyLevel_Name(consistency).c_str()))));
+        TestModificationResults(runtime, txId, {NKikimrScheme::StatusAccepted});
+        env.TestWaitNotification(runtime, txId);
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {
+            NLs::ReplicationMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY),
+        });
+        for (const auto* path : {"/MyRoot/Table/Stream", "/MyRoot/Table/Stream/streamImpl"}) {
+            TestDescribeResult(DescribePrivatePath(runtime, path), {NLs::PathExist});
+        }
+
+        // Standalone CDC removal on an active replica must remain forbidden.
+        TestDropCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamName: "Stream"
+        )", {{NKikimrScheme::StatusSchemeError, "path is an async replica table"}});
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {NLs::PathExist});
+
+        // This is the internal table drop issued by replication CASCADE.
+        AsyncSend(runtime, TTestTxConfig::SchemeShard,
+            InternalTransaction(DropTableRequest(++txId, "/MyRoot", "Table")));
+        TestModificationResults(runtime, txId, {NKikimrScheme::StatusAccepted});
+        env.TestWaitNotification(runtime, txId);
+
+        for (const auto* path : {"/MyRoot/Table", "/MyRoot/Table/Stream", "/MyRoot/Table/Stream/streamImpl"}) {
+            TestDescribeResult(DescribePrivatePath(runtime, path), {NLs::PathNotExist});
+        }
     }
 
     Y_UNIT_TEST(AlterReplicatedIndexTable) {
@@ -945,6 +1884,92 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         TestDropReplication(runtime, ++txId, "/MyRoot", "Replication");
         env.TestWaitNotification(runtime, txId);
         TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(DescribeDuringDropAfterControllerShardDeletion) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        ui64 txId = 100;
+
+        SetupLogging(runtime);
+
+        TestCreateReplication(runtime, ++txId, "/MyRoot", DefaultScheme("Replication"));
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {
+            NLs::PathExist,
+            NLs::ReplicationState(NKikimrReplication::TReplicationState::kStandBy),
+        });
+        // The controller shard is the only shard in the domain: the root
+        // schemeshard is fresh in this test and assigns local shard ids
+        // from 1, so the controller shard has local id 1. (In a tenant
+        // schemeshard this would never hold.)
+        TestDescribeResult(DescribePath(runtime, "/MyRoot"), {NLs::ShardsInsideDomain(1)});
+
+        // Hold the drop's proposal to the coordinator so the drop cannot
+        // commit. The controller tablet is deleted before the commit: the
+        // drop queues the Hive deletion fire-and-forget, and schemeshard
+        // erases the controller shard from ShardInfos upon processing
+        // Hive's confirmation while the replication is still describable.
+        // This is the race the original crash happened on.
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> dropPropose(runtime);
+
+        const auto dropTxId = ++txId;
+        TestDropReplication(runtime, dropTxId, "/MyRoot", "Replication");
+        runtime.WaitFor("drop propose", [&] { return !dropPropose.empty(); });
+
+        // TEvNotifyShardDeleted is sent by the transaction that erases the
+        // shard from ShardInfos.
+        env.TestWaitShardDeletion(runtime, {1});
+
+        // The drop's proposal is withheld, so the drop is not committed
+        // yet: this describe crashed the whole schemeshard before the
+        // tolerant ShardInfos lookup was introduced.
+        const auto described = DescribePath(runtime, "/MyRoot/Replication");
+        TestDescribeResult(described, {
+            NLs::PathExist,
+            NLs::CheckPathState(NKikimrSchemeOp::EPathStateDrop),
+        });
+        UNIT_ASSERT(!described.GetPathDescription().GetReplicationDescription().HasControllerId());
+
+        dropPropose.Stop().Unblock();
+        env.TestWaitNotification(runtime, dropTxId);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(PerItemIssueReachesTheDescribeResult) {
+        NKikimrReplication::TEvDescribeReplicationResult record;
+        record.SetStatus(NKikimrReplication::TEvDescribeReplicationResult::SUCCESS);
+        record.MutableConnectionParams()->SetDatabase("/MyRoot");
+
+        auto& broken = *record.AddTargets();
+        broken.SetId(1);
+        broken.SetSrcPath("/MyRoot/src1");
+        broken.SetDstPath("/MyRoot/dst1");
+        auto& brokenIssue = *broken.AddIssues();
+        brokenIssue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Error));
+        brokenIssue.set_message("Cannot attach destination table '/MyRoot/dst1'");
+
+        auto& healthy = *record.AddTargets();
+        healthy.SetId(2);
+        healthy.SetSrcPath("/MyRoot/src2");
+        healthy.SetDstPath("/MyRoot/dst2");
+
+        Ydb::Replication::DescribeReplicationResult proto;
+        FillReplicationDescription(proto, record);
+        UNIT_ASSERT_VALUES_EQUAL(proto.items_size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(proto.items(0).issues_size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(proto.items(0).issues(0).message(), "Cannot attach destination table");
+        // Not the protobuf default of 0, which renders as Fatal: one broken item is not fatal.
+        UNIT_ASSERT_VALUES_EQUAL(proto.items(0).issues(0).severity(),
+            static_cast<uint32_t>(NYdb::NIssue::ESeverity::Error));
+        UNIT_ASSERT_VALUES_EQUAL(proto.items(1).issues_size(), 0);
+
+        const NYdb::NReplication::TReplicationDescription description(proto);
+        const auto& items = description.GetItems();
+        UNIT_ASSERT_VALUES_EQUAL(items.size(), 2);
+        UNIT_ASSERT(!items[0].Issues.Empty());
+        UNIT_ASSERT_STRING_CONTAINS(items[0].Issues.ToOneLineString(), "Cannot attach destination table");
+        UNIT_ASSERT(items[1].Issues.Empty());
     }
 
 } // TReplicationTests

@@ -47,6 +47,8 @@ enum class EHiveEventType : ui64 {
     StopRequested,       // persistent stop requested by the owner or tenant
     Resumed,
 
+    MoveRequested,       // manual move accepted; destination is a scheduler preference
+
     MAX, // keep last
 };
 
@@ -114,6 +116,7 @@ enum class EHiveEventReason : ui64 {
     SpreadNeighbours,
     ExpediencyCheckDisabled,
     ResourceStDevImproved,
+    NamedResourceImproved,
     // boot queue failures, mirror THive::BootState* strings
     LeaderNotRunning,
     AllNodesDead,

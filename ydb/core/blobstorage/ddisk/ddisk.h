@@ -1,5 +1,7 @@
 #pragma once
 
+#include "monitoring_snapshot.h"
+
 #include "defs.h"
 #include "ddisk_config.h"
 #include "ddisk_checksums.h"
@@ -32,6 +34,14 @@ namespace NKikimr::NDDisk {
     // physical chunk still works, it only means the space PDisk reserved for metadata is left unused.
     constexpr ui64 ExpectedPDiskChunkSize = 128_MB;
 
+    // Opaque to clients; the bit layout is described at TConnectionToken in blobstorage_ddisk.proto.
+    // DDisk looks a connection up by the index and then compares the whole token with the one it issued.
+    // The 40 random bits are drawn anew for every issued token. Nothing else tells apart two tokens of the same
+    // connection slot and sequence number: one issued by a previous actor instance (the slot index and the
+    // sequence number start over after a restart), one issued 255 tokens earlier (the sequence number wraps),
+    // or one issued by the DDisk and the persistent buffer of the same VSlot. Such a pair is equal with a
+    // probability of 2^-40. The location fields are constant for an actor; they reject a token sent to a
+    // different disk and show in the log where a rejected token came from.
     struct TConnectionToken {
         ui64 Low = 0;
         ui64 High = 0;
@@ -43,19 +53,19 @@ namespace NKikimr::NDDisk {
             , High(high)
         {}
 
+        // Only the low 40 bits of `random` are used.
         static TConnectionToken Make(
                 ui32 connectionIndex,
                 ui8 sequenceNo,
-                ui32 tabletIdSuffix,
                 ui16 nodeId,
                 ui16 pdiskId,
                 ui16 vslotId,
-                ui8 random
+                ui64 random
         ) {
             return {
-                connectionIndex | static_cast<ui64>(tabletIdSuffix) << 32,
+                connectionIndex | (random >> 8) << 32,
                 sequenceNo |
-                    static_cast<ui64>(random) << 8 |
+                    (random & 0xff) << 8 |
                     static_cast<ui64>(nodeId) << 16 |
                     static_cast<ui64>(pdiskId) << 32 |
                     static_cast<ui64>(vslotId) << 48,
@@ -75,10 +85,6 @@ namespace NKikimr::NDDisk {
             return static_cast<ui8>(High);
         }
 
-        [[nodiscard]] ui32 GetTabletIdSuffix() const {
-            return static_cast<ui32>(Low >> 32);
-        }
-
         [[nodiscard]] ui16 GetNodeId() const {
             return static_cast<ui16>(High >> 16);
         }
@@ -91,8 +97,8 @@ namespace NKikimr::NDDisk {
             return static_cast<ui16>(High >> 48);
         }
 
-        [[nodiscard]] ui8 GetRandom() const {
-            return static_cast<ui8>(High >> 8);
+        [[nodiscard]] ui64 GetRandom() const {
+            return (Low >> 32) << 8 | ((High >> 8) & 0xff);
         }
 
         explicit operator bool() const {
@@ -149,6 +155,8 @@ namespace NKikimr::NDDisk {
             EvGetTabletStats,
             EvTabletStats,
             EvTabletStatsChanged,
+            EvGetTabletStatsSnapshot,
+            EvTabletStatsSnapshot,
         };
     };
 
@@ -514,12 +522,6 @@ struct TPersistentBufferFormat {
     // replying with an OVERLOADED error to avoid returning a potentially-stale view.
     ui32 ListPersistentBufferMaxRetries = 10;
     ui32 ListPersistentBufferRetryPeriodMilliseconds = 20;
-    // Controls persistent-buffer on-disk integrity format. When enabled, every data
-    // sector and its header use salted checksums. When disabled, a data sector starts
-    // with its record header's unique ID; its original first eight bytes
-    // are saved in the header. Existing checksum-formatted records remain readable.
-    // Kept last to preserve existing positional aggregate initialization.
-    bool EnableChecksums = true;
     // Registration token lifetime on the PB monotonic clock.
     // Closed registrations are retained for twice this interval.
     ui32 RegistrationTimeoutMilliseconds = 5000;
@@ -991,13 +993,18 @@ struct TPersistentBufferFormat {
             ui8 DirectBlockGroupIndex = 0;
         };
 
+        struct TLatency {
+            double Milliseconds = 0;
+            bool IsLowerBound = false;
+        };
+
         struct TOpStats {
             TString Name;
             ui64 RequestsInFlight = 0;
             ui64 Requests = 0; // requests in the measurement window
-            double LatencyP50Ms = 0;
-            double LatencyP99Ms = 0;
-            double LatencyMaxMs = 0;
+            TLatency LatencyP50;
+            TLatency LatencyP99;
+            TLatency LatencyMax;
             double WindowSeconds = 0; // measurement window for Requests / latencies
         };
 
@@ -1020,6 +1027,7 @@ struct TPersistentBufferFormat {
         std::map<std::pair<ui64, ui8>, ui64> EraseBarriers;
         std::vector<std::vector<std::tuple<ui32, ui32>>> FreeSpace;
         std::vector<TOpStats> OpStats;
+        std::optional<TPersistentBufferMonInfo> MonInfo;
     };
 
     struct TEvGetPersistentBufferInfo : public TEventLocal<TEvGetPersistentBufferInfo, TEv::EvGetPersistentBufferInfo> {
@@ -1029,6 +1037,7 @@ struct TPersistentBufferFormat {
         // Zero returns all matching namespaces and ignores TabletsOffset.
         ui32 TabletsLimit = 0;
         std::optional<ui64> TabletIdFilter;
+        std::optional<TPersistentBufferSnapshotQuery> MonQuery;
         TEvGetPersistentBufferInfo(bool describeFreeSpace = false, bool describeTablets = false)
             : DescribeFreeSpace(describeFreeSpace)
             , DescribeTablets(describeTablets)

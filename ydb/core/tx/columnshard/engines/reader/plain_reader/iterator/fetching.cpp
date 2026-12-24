@@ -15,12 +15,27 @@
 namespace NKikimr::NOlap::NReader::NPlain {
 
 TConclusion<TExecutionResult> TPredicateFilter::DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& /*step*/) const {
-    auto filter = source.GetContext()->GetReadMetadata()->GetPKRangesFilter().BuildFilter(
+    auto filterConclusion = source.GetContext()->GetReadMetadata()->GetPKRangesFilter().BuildFilter(
         source.GetStageData().GetTable().ToGeneralContainer(source.GetContext()->GetCommonContext()->GetResolver(),
             source.GetContext()->GetReadMetadata()->GetPKRangesFilter().GetColumnIds(
                 source.GetContext()->GetReadMetadata()->GetResultSchema()->GetIndexInfo()), true));
-    source.MutableStageData().AddFilter(filter);
+    if (filterConclusion.IsFail()) {
+        return filterConclusion.GetError();
+    }
+    const auto& filter = *filterConclusion;
+    if (const auto status = source.MutableStageData().AddFilter(filter); status.IsFail()) {
+        return status;
+    }
     return TExecutionResult::Done();
+}
+
+NColumnShard::TStepDetails TSnapshotFilter::BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const {
+    NColumnShard::TSnapshotFilterStepDetails details;
+    if (context) {
+        const auto& snapshot = context->GetReadMetadata()->GetRequestSnapshot();
+        details.Snapshots.push_back({ snapshot.GetPlanStep(), snapshot.GetTxId() });
+    }
+    return details;
 }
 
 TConclusion<TExecutionResult> TSnapshotFilter::DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& /*step*/) const {
@@ -31,7 +46,9 @@ TConclusion<TExecutionResult> TSnapshotFilter::DoExecuteInplace(NCommon::IDataSo
             return TExecutionResult::Done();
         }
     }
-    source.MutableStageData().AddFilter(filter);
+    if (const auto status = source.MutableStageData().AddFilter(filter); status.IsFail()) {
+        return status;
+    }
     return TExecutionResult::Done();
 }
 
@@ -46,7 +63,7 @@ TConclusion<TExecutionResult> TDeletionFilter::DoExecuteInplace(NCommon::IDataSo
     if (!filterTable) {
         return TExecutionResult::Done();
     }
-    AFL_VERIFY(filterTable->column(0)->type()->id() == arrow::boolean()->id());
+    YDB_LOG_VERIFY(filterTable->column(0)->type()->id() == arrow::boolean()->id());
     NArrow::TColumnFilter filter = NArrow::TColumnFilter::BuildAllowFilter();
     for (auto&& i : filterTable->column(0)->chunks()) {
         auto filterFlags = static_pointer_cast<arrow::BooleanArray>(i);
@@ -54,7 +71,9 @@ TConclusion<TExecutionResult> TDeletionFilter::DoExecuteInplace(NCommon::IDataSo
             filter.Add(!filterFlags->GetView(i));
         }
     }
-    source.MutableStageData().AddFilter(filter);
+    if (const auto status = source.MutableStageData().AddFilter(filter); status.IsFail()) {
+        return status;
+    }
     return TExecutionResult::Done();
 }
 
@@ -62,12 +81,16 @@ TConclusion<TExecutionResult> TShardingFilter::DoExecuteInplace(NCommon::IDataSo
     NYDBTest::TControllers::GetColumnShardController()->OnSelectShardingFilter();
     const auto& shardingInfo = source.GetContext()->GetReadMetadata()->GetRequestShardingInfo()->GetShardingInfo();
     auto filter = shardingInfo->GetFilter(source.GetStageData().GetTable().ToTable({}, source.GetContext()->GetCommonContext()->GetResolver()));
-    source.MutableStageData().AddFilter(filter);
+    if (const auto status = source.MutableStageData().AddFilter(filter); status.IsFail()) {
+        return status;
+    }
     return TExecutionResult::Done();
 }
 
 TConclusion<TExecutionResult> TFilterCutLimit::DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& /*step*/) const {
-    source.MutableStageData().CutFilter(source.GetRecordsCount(), Limit, Reverse);
+    if (const auto status = source.MutableStageData().CutFilter(source.GetRecordsCount(), Limit, Reverse); status.IsFail()) {
+        return status;
+    }
     return TExecutionResult::Done();
 }
 
@@ -89,7 +112,7 @@ TConclusion<TExecutionResult> TDetectInMem::DoExecuteInplace(NCommon::IDataSourc
     } else {
         source.SetSourceInMemory(true);
     }
-    AFL_VERIFY(!source.GetAs<IDataSource>()->NeedAccessorsFetching());
+    YDB_LOG_VERIFY(!source.GetAs<IDataSource>()->NeedAccessorsFetching());
     auto plan = source.GetContext()->GetColumnsFetchingPlan(source, true);
     source.MutableAs<IDataSource>()->InitFetchingPlan(plan);
     TFetchingScriptCursor cursor(plan, 0);

@@ -17,6 +17,7 @@
 #include <library/cpp/type_info/type_info.h>
 
 #include <util/datetime/base.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/vector.h>
 #include <util/generic/maybe.h>
 #include <util/system/file.h>

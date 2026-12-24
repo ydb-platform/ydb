@@ -1,0 +1,6 @@
+SELECT
+    CAST(index AS Decimal (22, 9)) AS decimal_value,
+    Unwrap(index / 2) AS integral_value
+FROM
+    Input
+;

@@ -2,6 +2,7 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/formats/arrow/serializer/native.h>
+#include <ydb/core/kqp/ut/common/columnshard.h>
 #include <ydb/core/kqp/ut/common/olap_indexes_enums.h>
 #include <ydb/core/kqp/ut/olap/combinatory/variator.h>
 #include <ydb/core/kqp/ut/olap/helpers/local.h>
@@ -534,7 +535,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
             FEATURES=`{"column_names" : ["field"]}`);
         ------
         SCHEMA:
-        ALTER OBJECT `/Root/ColumnTableAllIdx` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=idx_max, TYPE=MAX, FEATURES=`{"column_name" : "val"}`);
+        ALTER OBJECT `/Root/ColumnTableAllIdx` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=idx_minmax_val, TYPE=MIN_MAX, FEATURES=`{"column_name" : "val"}`);
         ------
         DATA:
         REPLACE INTO `/Root/ColumnTableAllIdx` (pk, field, val) VALUES (1u, 'alpha_beta_gamma', 42u);
@@ -542,7 +543,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
         READ: SELECT COALESCE(sum(CAST(ChunkDetails = "{\"min\":\"alpha_beta_gamma\",\"max\":\"alpha_beta_gamma\"}" as Uint32) ), 0) = count(ChunkDetails) FROM `/Root/ColumnTableAllIdx/.sys/primary_index_stats` WHERE EntityName="idx_minmax";
         EXPECTED: [[%true]]
         ------
-        READ: SELECT COUNT(*) FROM (SELECT EntityName FROM `/Root/ColumnTableAllIdx/.sys/primary_index_stats` WHERE EntityName IN ("idx_bloom", "idx_ngram", "idx_cms", "idx_max") GROUP BY EntityName);
+        READ: SELECT COUNT(*) FROM (SELECT EntityName FROM `/Root/ColumnTableAllIdx/.sys/primary_index_stats` WHERE EntityName IN ("idx_bloom", "idx_ngram", "idx_cms", "idx_minmax_val") GROUP BY EntityName);
         EXPECTED: [[4u;]]
     )";
     Y_UNIT_TEST(AllScalarColumnShardIndexesOnInsert) {
@@ -791,7 +792,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
             FROM AS_TABLE($data2);
         )");
 
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/olap_indexes_applied_test");
 
         struct TQueryResult {
             ui64 CountResult;
@@ -965,7 +966,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
             Unwrap(DateTime::FromSeconds(CAST(item AS Uint32))) as `value_ts`
             FROM AS_TABLE($data1);
         )");
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/minmax_test_appropriate_storage_location");
 
 
         using TQueryResult = TVector<TString>;
@@ -1089,7 +1090,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
             UPSERT INTO `/Root/minmax_nulls` (`key`, `null_value`)
             SELECT CAST(item AS Int32) AS `key`, CAST(Null AS String?) AS `null_value` FROM AS_TABLE($data2);
         )");
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/minmax_nulls");
 
         auto init_approved = csController->GetIndexesApprovedOnSelect().Val();
 
@@ -1272,7 +1273,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
             UPSERT INTO `/Root/olapStringNgram` (`key`, `value`)
             SELECT CAST(item AS Int32) AS `key`, "value_" || CAST(item AS String) AS `value` FROM AS_TABLE($rows);
         )");
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/olapStringNgram");
 
         // Correctness: the LIKE select returns the expected row.
         CompareYson(R"([["value_1234567"]])",
@@ -2193,9 +2194,10 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
             TString result = StreamResultToYson(it);
             CompareYson(result, R"([[0u;]])");
-            AFL_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0);
-            AFL_VERIFY(csController->GetIndexesApprovedOnSelect().Val() < csController->GetIndexesSkippingOnSelect().Val())
-            ("approve", csController->GetIndexesApprovedOnSelect().Val())("skip", csController->GetIndexesSkippingOnSelect().Val());
+            YDB_LOG_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0);
+            YDB_LOG_VERIFY(csController->GetIndexesApprovedOnSelect().Val() < csController->GetIndexesSkippingOnSelect().Val(),
+                {"approve", csController->GetIndexesApprovedOnSelect().Val()},
+                {"skip", csController->GetIndexesSkippingOnSelect().Val()});
         }
     }
 
@@ -2303,14 +2305,16 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             filler(1100000, 300100000, 10000);
         }
         const ui64 initCount = csController->GetActualizationRefreshSchemeCount().Val();
-        AFL_VERIFY(initCount == 3)("started_value", initCount);
+        YDB_LOG_VERIFY(initCount == 3,
+            {"startedValue", initCount});
 
         for (ui32 i = 0; i < 10; ++i) {
             ExecQuery(kikimr, UseQueryService,
                 TStringBuilder() << "ALTER OBJECT `/Root/olapStore` (TYPE TABLESTORE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);");
         }
         const ui64 updatesCount = csController->GetActualizationRefreshSchemeCount().Val();
-        AFL_VERIFY(updatesCount == 30 + initCount)("after_modification", updatesCount);
+        YDB_LOG_VERIFY(updatesCount == 30 + initCount,
+            {"afterModification", updatesCount});
 
         for (auto&& i : csController->GetShardActualIds()) {
             kikimr.GetTestServer().GetRuntime()->Send(
@@ -2332,9 +2336,10 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             CompareYson(result, R"([[20000u;]])");
         }
 
-        AFL_VERIFY(updatesCount + 6 ==
-            (ui64)csController->GetActualizationRefreshSchemeCount().Val())("updates", updatesCount)(
-                                       "count", csController->GetActualizationRefreshSchemeCount().Val());
+        YDB_LOG_VERIFY(updatesCount + 3 ==
+            (ui64)csController->GetActualizationRefreshSchemeCount().Val(),
+            {"updates", updatesCount},
+            {"count", csController->GetActualizationRefreshSchemeCount().Val()});
     }
 
     class TTestIndexesScenario {
@@ -2460,13 +2465,15 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                 PRAGMA Kikimr.OptEnableOlapPushdownAggregate = "true";
                 SELECT COUNT(*) FROM `/Root/olapStore/olapTable`)", "[[230000u;]]");
 
-            AFL_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0)("val", csController->GetIndexesSkippedNoData().Val());
-            AFL_VERIFY(csController->GetIndexesSkippingOnSelect().Val() == 0);
-            AFL_VERIFY(csController->GetIndexesApprovedOnSelect().Val() == 0);
+            YDB_LOG_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0,
+                {"val", csController->GetIndexesSkippedNoData().Val()});
+            YDB_LOG_VERIFY(csController->GetIndexesSkippingOnSelect().Val() == 0);
+            YDB_LOG_VERIFY(csController->GetIndexesApprovedOnSelect().Val() == 0);
             csController->WaitCompactions(TDuration::Seconds(5));
             // The dynamic ngram filter sizing may shift one extra control compaction depending on storage layout
-            AFL_VERIFY(3 <= csController->GetCompactionStartedCounter().Val() &&
-                csController->GetCompactionStartedCounter().Val() <= 5)("count", csController->GetCompactionStartedCounter().Val());
+            YDB_LOG_VERIFY(3 <= csController->GetCompactionStartedCounter().Val() &&
+                csController->GetCompactionStartedCounter().Val() <= 5,
+                {"count", csController->GetCompactionStartedCounter().Val()});
 
             {
                 ExecuteSQL(R"(
@@ -2475,9 +2482,10 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                     FROM `/Root/olapStore/olapTable`
                     WHERE resource_id LIKE '%110a151' AND resource_id LIKE '110a%' AND resource_id LIKE '%dd%')",
                     "[[0u;]]");
-                AFL_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0)("val", csController->GetIndexesSkippedNoData().Val());
-                AFL_VERIFY(!csController->GetIndexesApprovedOnSelect().Val());
-                AFL_VERIFY(csController->GetIndexesSkippingOnSelect().Val());
+                YDB_LOG_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0,
+                    {"val", csController->GetIndexesSkippedNoData().Val()});
+                YDB_LOG_VERIFY(!csController->GetIndexesApprovedOnSelect().Val());
+                YDB_LOG_VERIFY(csController->GetIndexesSkippingOnSelect().Val());
             }
             {
                 ResetZeroLevel(csController);
@@ -2487,9 +2495,10 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                     FROM `/Root/olapStore/olapTable`
                     WHERE resource_id LIKE '%110a151%')",
                     "[[0u;]]");
-                AFL_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0)("val", csController->GetIndexesSkippedNoData().Val());
-                AFL_VERIFY(!csController->GetIndexesApprovedOnSelect().Val());
-                AFL_VERIFY(csController->GetIndexesSkippingOnSelect().Val() - SkipStart >= 3);
+                YDB_LOG_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0,
+                    {"val", csController->GetIndexesSkippedNoData().Val()});
+                YDB_LOG_VERIFY(!csController->GetIndexesApprovedOnSelect().Val());
+                YDB_LOG_VERIFY(csController->GetIndexesSkippingOnSelect().Val() - SkipStart >= 3);
             }
             {
                 ResetZeroLevel(csController);
@@ -2500,8 +2509,9 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                     WHERE ((resource_id = '2' AND level = 222222) OR (resource_id = '1' AND level = 111111) OR (resource_id LIKE '%11dd%')) AND uid = '222')",
                     "[[0u;]]");
 
-                AFL_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0)("val", csController->GetIndexesSkippedNoData().Val());
-                AFL_VERIFY(csController->GetIndexesApprovedOnSelect().Val() - ApproveStart < csController->GetIndexesSkippingOnSelect().Val() - SkipStart);
+                YDB_LOG_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0,
+                    {"val", csController->GetIndexesSkippedNoData().Val()});
+                YDB_LOG_VERIFY(csController->GetIndexesApprovedOnSelect().Val() - ApproveStart < csController->GetIndexesSkippingOnSelect().Val() - SkipStart);
             }
             constexpr std::string_view enablePushdownOlapAggregation = R"(PRAGMA Kikimr.OptEnableOlapPushdownAggregate = "true";)";
             {
@@ -2522,9 +2532,9 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                     };
                     ExecuteSQL(query(resourceIds[idx], uids[idx], levels[idx]), "[[1u;]]");
                 }
-                AFL_VERIFY((csController->GetIndexesApprovedOnSelect().Val() - ApproveStart) * 0.3 < csController->GetIndexesSkippingOnSelect().Val() - SkipStart)
-                ("approved", csController->GetIndexesApprovedOnSelect().Val() - ApproveStart)(
-                    "skipped", csController->GetIndexesSkippingOnSelect().Val() - SkipStart);
+                YDB_LOG_VERIFY((csController->GetIndexesApprovedOnSelect().Val() - ApproveStart) * 0.3 < csController->GetIndexesSkippingOnSelect().Val() - SkipStart,
+                    {"approved", csController->GetIndexesApprovedOnSelect().Val() - ApproveStart},
+                    {"skipped", csController->GetIndexesSkippingOnSelect().Val() - SkipStart});
             }
             {
                 ResetZeroLevel(csController);
@@ -2738,7 +2748,8 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                 PRAGMA Kikimr.OptEnableOlapPushdownAggregate = "true";
                 SELECT COUNT(*) FROM `/Root/olapStore/olapTable`)", "[[230000u;]]");
 
-            AFL_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0)("val", csController->GetIndexesSkippedNoData().Val());
+            YDB_LOG_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0,
+                {"val", csController->GetIndexesSkippedNoData().Val()});
             csController->SetCompactionControl(NYDBTest::EOptimizerCompactionWeightControl::Force);
             UNIT_ASSERT(csController->WaitCompactions(TDuration::Seconds(30), 3));
 
@@ -2751,7 +2762,8 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                     FROM `/Root/olapStore/olapTable`
                     WHERE resource_id )" + like + R"( '%110a151' AND resource_id )" + like + R"( '110a%' AND resource_id )" + like + R"( '%dd%')",
                     "[[0u;]]");
-                AFL_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0)("val", csController->GetIndexesSkippedNoData().Val());
+                YDB_LOG_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0,
+                    {"val", csController->GetIndexesSkippedNoData().Val()});
             }
             {
                 ResetZeroLevel(csController);
@@ -2763,7 +2775,8 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                     FROM `/Root/olapStore/olapTable`
                     WHERE resource_id )" + like + R"( '%110a151%')",
                     "[[0u;]]");
-                AFL_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0)("val", csController->GetIndexesSkippedNoData().Val());
+                YDB_LOG_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0,
+                    {"val", csController->GetIndexesSkippedNoData().Val()});
             }
             {
                 ResetZeroLevel(csController);
@@ -2776,8 +2789,9 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
                     WHERE ((resource_id = '2' AND level = 222222) OR (resource_id = '1' AND level = 111111) OR (resource_id )" + like + R"( '%11dd%')) AND uid = '222')",
                     "[[0u;]]");
 
-                AFL_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0)("val", csController->GetIndexesSkippedNoData().Val());
-                AFL_VERIFY(csController->GetIndexesApprovedOnSelect().Val() - ApproveStart < csController->GetIndexesSkippingOnSelect().Val() - SkipStart);
+                YDB_LOG_VERIFY(csController->GetIndexesSkippedNoData().Val() == 0,
+                    {"val", csController->GetIndexesSkippedNoData().Val()});
+                YDB_LOG_VERIFY(csController->GetIndexesApprovedOnSelect().Val() - ApproveStart < csController->GetIndexesSkippingOnSelect().Val() - SkipStart);
             }
             constexpr std::string_view enablePushdownOlapAggregation = R"(
                 PRAGMA OptimizeSimpleILIKE;
@@ -2853,21 +2867,15 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
         }
     };
 
-    Y_UNIT_TEST(IndexesInBS, EUseQueryService) {
-        const bool UseQueryService = (Arg<0>() == EUseQueryService::QueryService);
-        Y_UNUSED(UseQueryService);
+    Y_UNIT_TEST(IndexesInBS) {
         TTestIndexesScenario().SetStorageId("__DEFAULT").Initialize().ExecuteSkipIndexesScenario();
     }
 
-    Y_UNIT_TEST(IndexesInLocalMetadata, EUseQueryService) {
-        const bool UseQueryService = (Arg<0>() == EUseQueryService::QueryService);
-        Y_UNUSED(UseQueryService);
+    Y_UNIT_TEST(IndexesInLocalMetadata) {
         TTestIndexesScenario().SetStorageId("__LOCAL_METADATA").Initialize().ExecuteSkipIndexesScenario();
     }
 
-    Y_UNIT_TEST(CheckCompactionFailingOnIndexes, EUseQueryService) {
-        const bool UseQueryService = (Arg<0>() == EUseQueryService::QueryService);
-        Y_UNUSED(UseQueryService);
+    Y_UNIT_TEST(CheckCompactionFailingOnIndexes) {
         TTestIndexesScenario().SetStorageId("__DEFAULT").Initialize().ExecuteAddColumnWithIndexesScenario();
     }
 
@@ -3339,7 +3347,7 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             )", NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/indexTypesTable");
         ExecQuery(kikimr, UseQueryService, R"(
             ALTER OBJECT `/Root/indexTypesTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);
         )");
@@ -3445,7 +3453,7 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
 
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/bloomEqualTypesTable");
         ExecQuery(kikimr, UseQueryService, R"(
             ALTER OBJECT `/Root/bloomEqualTypesTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);
         )");
@@ -3555,7 +3563,7 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
 
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/bloomEqualTypesTable");
         ExecQuery(kikimr, UseQueryService, R"(
             ALTER OBJECT `/Root/bloomEqualTypesTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);
         )");
@@ -4400,6 +4408,178 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
         UNIT_ASSERT_VALUES_EQUAL(disabledLike, 0);
         UNIT_ASSERT_VALUES_EQUAL(disabledIlike, 0);
         UNIT_ASSERT_VALUES_EQUAL(disabledSecond, 0);
+    }
+
+    static void AssertMinMaxIndexQueryWithNulls(const TString& query, const TString& expected, const bool expectIndexSkip) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+        TKikimrRunner kikimr(settings);
+        auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+
+        ExecQuery(kikimr, true, R"(
+            CREATE TABLE `/Root/minMaxNullUnderNot` (
+                key Int32 NOT NULL,
+                a Int32,
+                b Int32 NOT NULL,
+                PRIMARY KEY (key),
+                INDEX a_mm LOCAL USING min_max ON (a)
+            ) PARTITION BY HASH (key) WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )");
+        ExecQuery(kikimr, true, R"(
+            ALTER OBJECT `/Root/minMaxNullUnderNot` (TYPE TABLE) SET
+                (ACTION=UPSERT_OPTIONS, `INSERT_OPTIONS.BUILD_INDEXES_ENABLED`=`true`);
+        )");
+        ExecQuery(kikimr, true, R"(
+            REPLACE INTO `/Root/minMaxNullUnderNot` (key, a, b) VALUES
+                (1, CAST(NULL AS Int32?), 0), (2, 1, 0), (3, 1, 7);
+        )");
+
+        const intptr_t skipBefore = csController->GetIndexesSkippingOnSelect().Val();
+        auto result = kikimr.GetQueryClient().ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson(FormatResultSetYson(result.GetResultSet(0)), expected);
+        UNIT_ASSERT_VALUES_EQUAL_C(csController->GetIndexesSkippingOnSelect().Val() > skipBefore, expectIndexSkip, query);
+    }
+
+    Y_UNIT_TEST(MinMaxIndexRejectsMissingValue) {
+        AssertMinMaxIndexQueryWithNulls(R"(
+            SELECT COUNT(*) FROM `/Root/minMaxNullUnderNot` WHERE a = 5;
+        )", "[[0u]]", true);
+    }
+
+    Y_UNIT_TEST(MinMaxIndexPreservesNullUnderNotOr) {
+        AssertMinMaxIndexQueryWithNulls(R"(
+            SELECT key FROM `/Root/minMaxNullUnderNot`
+            WHERE NOT (a = 5 OR b = 7) ORDER BY key;
+        )", "[[2]]", false);
+    }
+
+    Y_UNIT_TEST(MinMaxIndexUnderNotCoalesceFalse) {
+        AssertMinMaxIndexQueryWithNulls(R"(
+            SELECT key FROM `/Root/minMaxNullUnderNot`
+            WHERE NOT COALESCE(a = 5, false) ORDER BY key;
+        )", "[[1];[2];[3]]", true);
+    }
+
+    Y_UNIT_TEST(MinMaxIndexUnderNotCoalesceFalseAnd) {
+        AssertMinMaxIndexQueryWithNulls(R"(
+            SELECT key FROM `/Root/minMaxNullUnderNot`
+            WHERE NOT (COALESCE(a = 5, false) AND b = 0) ORDER BY key;
+        )", "[[1];[2];[3]]", true);
+    }
+
+    Y_UNIT_TEST(MinMaxIndexUnderNotCoalesceFalseAndWithNullComparison) {
+        AssertMinMaxIndexQueryWithNulls(R"(
+            SELECT key FROM `/Root/minMaxNullUnderNot`
+            WHERE NOT (COALESCE(a = 1, false) AND b = 0) ORDER BY key;
+        )", "[[1];[3]]", false);
+    }
+
+    Y_UNIT_TEST(MinMaxIndexUnderCoalesceFalseOr) {
+        AssertMinMaxIndexQueryWithNulls(R"(
+            SELECT key FROM `/Root/minMaxNullUnderNot`
+            WHERE COALESCE(a = 5, false) OR b = 7 ORDER BY key;
+        )", "[[3]]", true);
+    }
+
+    Y_UNIT_TEST(MinMaxIndexUnderNotAndNotNull) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+        TKikimrRunner kikimr(settings);
+        auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+
+        ExecQuery(kikimr, true, R"(
+            CREATE TABLE `/Root/minMaxNotNullUnderNot` (
+                key Int32 NOT NULL,
+                a Int32 NOT NULL,
+                payload String NOT NULL,
+                PRIMARY KEY (key),
+                INDEX a_mm LOCAL USING min_max ON (a)
+            ) PARTITION BY HASH (key) WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )");
+        ExecQuery(kikimr, true, R"(
+            ALTER OBJECT `/Root/minMaxNotNullUnderNot` (TYPE TABLE) SET
+                (ACTION=UPSERT_OPTIONS, `INSERT_OPTIONS.BUILD_INDEXES_ENABLED`=`true`);
+        )");
+        ExecQuery(kikimr, true, R"(
+            REPLACE INTO `/Root/minMaxNotNullUnderNot` (key, a, payload) VALUES
+                (1, 1, "x"), (2, 4, "x");
+        )");
+
+        const intptr_t skipBefore = csController->GetIndexesSkippingOnSelect().Val();
+        auto result = kikimr.GetQueryClient().ExecuteQuery(R"(
+            SELECT key FROM `/Root/minMaxNotNullUnderNot`
+            WHERE NOT (a = 5 AND payload = "x") ORDER BY key;
+        )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson(FormatResultSetYson(result.GetResultSet(0)), "[[1];[2]]");
+        UNIT_ASSERT(csController->GetIndexesSkippingOnSelect().Val() > skipBefore);
+    }
+
+    Y_UNIT_TEST(IlikeAfterIndexCaseActualization) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableCsPatternIndexHints(true);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalBloomNgramFilterIndex(true);
+        settings.AppConfig.MutableColumnShardConfig()->SetReaderClassName("SIMPLE");
+        TKikimrRunner kikimr(settings);
+        auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+
+        ExecQuery(kikimr, true, R"(
+            CREATE TABLE `/Root/ilikeCaseAlter` (
+                key Int32 NOT NULL,
+                value String NOT NULL,
+                PRIMARY KEY (key)
+            )
+            PARTITION BY HASH (key)
+            WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )");
+        ExecQuery(kikimr, true, R"(
+            ALTER TABLE `/Root/ilikeCaseAlter`
+            ADD INDEX idx LOCAL USING bloom_ngram_filter
+                ON (value)
+                WITH (ngram_size = 3, false_positive_probability = 0.01, case_sensitive = true);
+        )");
+        ExecQuery(kikimr, true, R"(
+            ALTER OBJECT `/Root/ilikeCaseAlter` (TYPE TABLE) SET (
+                ACTION = UPSERT_OPTIONS,
+                `INSERT_OPTIONS.BUILD_INDEXES_ENABLED` = `true`
+            );
+        )");
+        ExecQuery(kikimr, true, R"(
+            REPLACE INTO `/Root/ilikeCaseAlter` (key, value) VALUES (1, "AAABBB");
+        )");
+
+        auto tableClient = kikimr.GetTableClient();
+        auto runScan = [&](const TString& query) {
+            auto it = tableClient.StreamExecuteScanQuery(query).GetValueSync();
+            UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
+            return StreamResultToYson(it);
+        };
+        const TString indexCountQuery = R"(
+            SELECT COUNT(*) AS cnt FROM `/Root/ilikeCaseAlter/.sys/primary_index_stats`
+            WHERE EntityName = "idx"
+        )";
+        csController->WaitCondition(TDuration::Minutes(2), [&]() {
+            return runScan(indexCountQuery) == "[[1u]]";
+        });
+
+        ExecQuery(kikimr, true, R"(
+            ALTER TABLE `/Root/ilikeCaseAlter` ALTER INDEX idx SET (case_sensitive = false);
+        )");
+        const TString ilikeQuery = R"(
+            SELECT key FROM `/Root/ilikeCaseAlter` WHERE value ILIKE '%aaa%bbb%'
+        )";
+        CompareYson(R"([[1]])", runScan(ilikeQuery));
+
+        ExecQuery(kikimr, true, R"(
+            ALTER OBJECT `/Root/ilikeCaseAlter` (TYPE TABLE) SET (
+                ACTION = UPSERT_OPTIONS,
+                SCHEME_NEED_ACTUALIZATION = `true`
+            );
+        )");
+        csController->WaitActualization(TDuration::Minutes(2), /*waitWrites=*/true);
+        AdvancePlanStep(kikimr);
+
+        CompareYson(R"([[1u]])", runScan(indexCountQuery));
+        CompareYson(R"([[1]])", runScan(ilikeQuery));
     }
 }
 

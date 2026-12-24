@@ -5,7 +5,7 @@
 #include <ydb/core/base/metadata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipe.h>
-#include <ydb/core/cms/console/configs_dispatcher.h>
+#include <ydb/core/cms/console/events/configs_dispatcher.h>
 #include <ydb/core/fq/libs/checkpoint_storage/events/events.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/events/script_executions.h>
@@ -327,8 +327,8 @@ private:
 };
 
 template <typename TDerived>
-class TActionActorBase: public TActorBootstrapped<TDerived>, public IActorExceptionHandler {
-    using TBase = TActorBootstrapped<TDerived>;
+class TActionActorBase: public NActors::TActorWithExceptionHandler<TActorBootstrapped<TDerived>> {
+    using TBase = NActors::TActorWithExceptionHandler<TActorBootstrapped<TDerived>>;
 
 public:
     TActionActorBase(const TString& operationName, const TString& queryPath)
@@ -654,7 +654,7 @@ private:
 // 4. Wait for acceptance and completion/publication.
 // 5. Check the published path and owner; start a local tracker if the operation is still current, then reply.
 // Reconnect only before submission; fail on disconnect after submission or forwarding.
-class TStartStreamingQuerySchemeActor final: public TActorBootstrapped<TStartStreamingQuerySchemeActor>, public IActorExceptionHandler {
+class TStartStreamingQuerySchemeActor final: public NActors::TActorWithExceptionHandler<TActorBootstrapped<TStartStreamingQuerySchemeActor>> {
     static constexpr ui64 MAX_REDIRECTS = 3;
 
     using TNavigate = NSchemeCache::TSchemeCacheNavigate;
@@ -1434,7 +1434,7 @@ public:
     using TThis = TDerived;
 
     TQueryBase(const TString& operationName, const TString& databaseId, const TString& queryPath)
-        : NKikimr::TQueryBase(NKikimrServices::KQP_PROXY)
+        : NKikimr::TQueryBase(NKikimrServices::KQP_PROXY, {}, {}, /* isSystemUser */ true)
         , DatabaseId(databaseId)
         , QueryPath(queryPath)
         , TablePath(TStreamingQueryConfig::GetBehaviour()->GetStorageTablePath())
@@ -2470,7 +2470,9 @@ public:
             {"saved", info.StateSaved},
             {"ready", info.Ready});
 
-        if (HandleResult(ev, "Query compilation / planing")) {
+        PreserveExecutionId = info.RequestStatus != Ydb::StatusIds::SUCCESS && info.ExecutionEntryExists;
+
+        if (HandleResult(ev, "Query compilation / planning")) {
             return;
         }
 
@@ -2513,7 +2515,7 @@ protected:
                 FinalStatus = status;
                 return true;
             }
-        } else if (State.GetCurrentExecutionId()) {
+        } else if (State.GetCurrentExecutionId() && !PreserveExecutionId) {
             if (RequestStarted) {
                 State.AddPreviousExecutionIds(State.GetCurrentExecutionId());
             }
@@ -2704,6 +2706,7 @@ private:
     // Query starting state
     bool StateLoaded = false;
     bool RequestStarted = false;
+    bool PreserveExecutionId = false;
     TRetryPolicy::IRetryState::TPtr GetOperationRetryState;
     Ydb::StatusIds::StatusCode FinalStatus = Ydb::StatusIds::STATUS_CODE_UNSPECIFIED;
 };

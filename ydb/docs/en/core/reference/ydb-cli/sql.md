@@ -46,6 +46,12 @@ View the description of the query execution command:
 
 For a detailed description with examples on how to use parameterized queries, see [{#T}](parameterized-query-execution.md).
 
+## Running a DDL script from a file {#schema-scripts}
+
+A file containing DDL statements can fail before script execution starts. With default settings, `{{ ydb-cli }} sql -f` rejects the entire file with a `Table name conflict` error if it contains a `CREATE TABLE` statement for an existing table with a different schema. Statements before and after the conflict do not create any tables. The existing table keeps its schema and data.
+
+Before rerunning the script, inspect affected tables with [`scheme describe`](commands/scheme-describe.md). Remove the creation statement for any table you need to preserve. To create the required tables, use [`CREATE TABLE IF NOT EXISTS`](../../yql/reference/syntax/create_table/index.md). If a name is already in use, verify the existing table's schema. `IF NOT EXISTS` skips creation without changing the schema.
+
 ## Examples {#examples}
 
 {% include [ydb-cli-profile](../../_includes/ydb-cli-profile.md) %}

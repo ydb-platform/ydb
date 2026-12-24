@@ -131,6 +131,74 @@ ui64 GetTotalDiskUsage(const NKikimrSubDomains::TDiskSpaceUsage& usage) {
     return tables.GetTotalSize() + topics.GetAccountSize();
 }
 
+// Recomputes the effective disk space quotas and the quota-accounted usage from the raw subdomain description
+// and checks that DiskSpaceQuotaUsage reported by SchemeShard agrees with them.
+NLs::TCheckFunc LsCheckDiskSpaceQuotaUsage(
+    bool separateQuotas,
+    bool topicsAccounted,
+    const TString& debugHint = ""
+) {
+    return [=] (const NKikimrScheme::TEvDescribeSchemeResult& record) {
+        const auto& desc = record.GetPathDescription().GetDomainDescription();
+        const TString hint = TStringBuilder() << debugHint << ", subdomain's description:\n" << desc.DebugString();
+
+        UNIT_ASSERT_C(desc.HasDiskSpaceQuotaUsage(), hint);
+        const auto& quotaUsage = desc.GetDiskSpaceQuotaUsage();
+
+        const auto effective = [](ui64 hard, ui64 soft) {
+            return TQuotasPair{.HardQuota = hard ? hard : soft, .SoftQuota = soft ? soft : hard};
+        };
+        struct TExpectedEntry {
+            ui64 Usage = 0;
+            TQuotasPair Quotas;
+        };
+        TMap<TString, TExpectedEntry> expected;
+        const auto& usage = desc.GetDiskSpaceUsage();
+        const auto& quotas = desc.GetDatabaseQuotas();
+        if (!separateQuotas) {
+            UNIT_ASSERT_VALUES_EQUAL_C(NKikimrSubDomains::TDiskSpaceQuotaUsage::EMode_Name(quotaUsage.GetMode()),
+                                       "MODE_OVERALL", hint);
+            expected[""] = TExpectedEntry{
+                .Usage = usage.GetTables().GetTotalSize() + (topicsAccounted ? usage.GetTopics().GetAccountSize() : 0),
+                .Quotas = effective(quotas.data_size_hard_quota(), quotas.data_size_soft_quota()),
+            };
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL_C(NKikimrSubDomains::TDiskSpaceQuotaUsage::EMode_Name(quotaUsage.GetMode()),
+                                       "MODE_STORAGE_POOL_KINDS", hint);
+            for (const auto& poolUsage : usage.GetStoragePoolsUsage()) {
+                expected[poolUsage.GetPoolKind()].Usage = poolUsage.GetDataSize() + poolUsage.GetIndexSize();
+            }
+            for (const auto& poolQuotas : quotas.storage_quotas()) {
+                expected[poolQuotas.unit_kind()].Quotas = effective(poolQuotas.data_size_hard_quota(),
+                                                                    poolQuotas.data_size_soft_quota());
+            }
+        }
+
+        UNIT_ASSERT_VALUES_EQUAL_C(quotaUsage.EntriesSize(), expected.size(), hint);
+        int i = 0;
+        for (const auto& [poolKind, expectedEntry] : expected) {
+            const auto& entry = quotaUsage.GetEntries(i++);
+            UNIT_ASSERT_C(entry.HasPoolKind() && entry.HasUsage() && entry.HasSoftQuota() && entry.HasHardQuota(), hint);
+            UNIT_ASSERT_VALUES_EQUAL_C(entry.GetPoolKind(), poolKind, hint);
+            UNIT_ASSERT_VALUES_EQUAL_C(entry.GetUsage(), expectedEntry.Usage, hint);
+            UNIT_ASSERT_VALUES_EQUAL_C(entry.GetSoftQuota(), expectedEntry.Quotas.SoftQuota, hint);
+            UNIT_ASSERT_VALUES_EQUAL_C(entry.GetHardQuota(), expectedEntry.Quotas.HardQuota, hint);
+        }
+    };
+}
+
+NLs::TCheckFunc LsCheckDiskSpaceQuotaUsage(
+    TTestActorRuntime& runtime,
+    const TString& debugHint = ""
+) {
+    const auto& flags = runtime.GetAppData().FeatureFlags;
+    return LsCheckDiskSpaceQuotaUsage(
+        flags.GetEnableSeparateDiskSpaceQuotas(),
+        flags.GetEnableTopicDiskSubDomainQuota(),
+        debugHint
+    );
+}
+
 constexpr const char* EntireDatabaseTag = "entire_database";
 
 NLs::TCheckFunc LsCheckDiskQuotaExceeded(
@@ -192,6 +260,27 @@ NLs::TCheckFunc LsCheckDiskQuotaExceeded(
     };
 }
 
+// The parent schemeshard keeps only a stub of an external subdomain, so it must not report the quota state
+// that is owned by the tenant schemeshard.
+void CheckNoQuotaUsageInParentDescription(TTestActorRuntime& runtime,
+                                          ui64 schemeShard,
+                                          const TString& pathToSubdomain,
+                                          const TString& debugHint
+) {
+    if (schemeShard == TTestTxConfig::SchemeShard) {
+        // the database is hosted by the root schemeshard itself
+        return;
+    }
+    TestDescribeResult(DescribePath(runtime, TTestTxConfig::SchemeShard, pathToSubdomain), {
+        [=] (const NKikimrScheme::TEvDescribeSchemeResult& record) {
+            const auto& desc = record.GetPathDescription().GetDomainDescription();
+            UNIT_ASSERT_C(!desc.HasDiskSpaceQuotaUsage(),
+                debugHint << ", parent schemeshard's description:\n" << desc.DebugString()
+            );
+        }
+    });
+}
+
 void CheckQuotaExceedance(TTestActorRuntime& runtime,
                           ui64 schemeShard,
                           const TString& pathToSubdomain,
@@ -199,8 +288,10 @@ void CheckQuotaExceedance(TTestActorRuntime& runtime,
                           const TString& debugHint = ""
 ) {
     TestDescribeResult(DescribePath(runtime, schemeShard, pathToSubdomain), {
-        LsCheckDiskQuotaExceeded(expectExceeded, debugHint)
+        LsCheckDiskQuotaExceeded(expectExceeded, debugHint),
+        LsCheckDiskSpaceQuotaUsage(runtime, debugHint)
     });
+    CheckNoQuotaUsageInParentDescription(runtime, schemeShard, pathToSubdomain, debugHint);
 }
 
 void CheckQuotaExceedance(TTestActorRuntime& runtime,
@@ -214,8 +305,10 @@ void CheckQuotaExceedance(TTestActorRuntime& runtime,
             expectedExceeders,
             runtime.GetAppData().FeatureFlags.GetEnableSeparateDiskSpaceQuotas(),
             debugHint
-        )
+        ),
+        LsCheckDiskSpaceQuotaUsage(runtime, debugHint)
     });
+    CheckNoQuotaUsageInParentDescription(runtime, schemeShard, pathToSubdomain, debugHint);
 }
 
 TTableId ResolveTableId(TTestActorRuntime& runtime, const TString& path) {
@@ -2106,14 +2199,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
         auto initialDomainDesc = DescribePath(runtime, "/MyRoot");
         ui64 expectedDomainPaths = initialDomainDesc.GetPathDescription().GetDomainDescription().GetPathsInside();
 
-        TLocalPathId subdomainPathId = GetNextLocalPathId(runtime, txId);
-
-        TestCreateSubDomain(runtime, txId++,  "/MyRoot",
+        TestCreateSubDomain(runtime, ++txId,  "/MyRoot",
                             "Name: \"USER_0\"");
-        env.TestWaitNotification(runtime, 100);
+        env.TestWaitNotification(runtime, txId);
         expectedDomainPaths += 1;
 
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"),
+        const auto describeResult = DescribePath(runtime, "/MyRoot/USER_0");
+        const auto subdomainPathId = describeResult.GetPathId();
+        TestDescribeResult(describeResult,
                            {NLs::IsSubDomain("USER_0"),
                             NLs::PathVersionEqual(3),
                             NLs::PathsInsideDomain(0),
@@ -2123,13 +2216,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                            {NLs::PathsInsideDomain(expectedDomainPaths),
                             NLs::ShardsInsideDomain(0)});
 
-        TestAlterSubDomain(runtime, txId++,  "/MyRoot",
+        TestAlterSubDomain(runtime, ++txId,  "/MyRoot",
                            "PlanResolution: 50 "
                            "Coordinators: 1 "
                            "Mediators: 2 "
                            "TimeCastBucketsPerMediator: 2 "
                            "Name: \"USER_0\"");
-        env.TestWaitNotification(runtime, 101);
+        env.TestWaitNotification(runtime, txId);
         TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"),
                            {LsCheckSubDomainParamsAfterAlter("USER_0", 2, subdomainPathId),
                             NLs::PathVersionEqual(4),
@@ -2140,7 +2233,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                            {NLs::PathsInsideDomain(expectedDomainPaths),
                             NLs::ShardsInsideDomain(0)});
 
-        TestAlterSubDomain(runtime, txId++,  "/MyRoot",
+        TestAlterSubDomain(runtime, ++txId,  "/MyRoot",
                            "StoragePools { "
                            "  Name: \"pool-1\" "
                            "  Kind: \"pool-kind-1\" "
@@ -2158,7 +2251,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                            "  Kind: \"hdd-2\""
                            "}"
                            "Name: \"USER_0\"");
-        env.TestWaitNotification(runtime, 102);
+        env.TestWaitNotification(runtime, txId);
         TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"),
                            {NLs::StoragePoolsEqual({"pool-1", "pool-2", "pool-hdd-1", "pool-hdd-2"}),
                             NLs::PathVersionEqual(5),
@@ -2168,7 +2261,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                            {NLs::PathsInsideDomain(expectedDomainPaths),
                             NLs::ShardsInsideDomain(0)});
 
-        TestAlterSubDomain(runtime, txId++,  "/MyRoot",
+        TestAlterSubDomain(runtime, ++txId,  "/MyRoot",
                            "StoragePools { "
                            "  Name: \"pool-1\" "
                            "  Kind: \"pool-kind-1\" "
@@ -2190,7 +2283,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                            "  Kind: \"hdd-2\""
                            "}"
                            "Name: \"USER_0\"");
-        env.TestWaitNotification(runtime, 103);
+        env.TestWaitNotification(runtime, txId);
         TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"),
                            {NLs::StoragePoolsEqual({"pool-1", "pool-2", "pool-hdd-1", "pool-hdd-2", "pool-hdd-3"}),
                             NLs::PathVersionEqual(6),
@@ -2200,8 +2293,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                            {NLs::PathsInsideDomain(expectedDomainPaths),
                             NLs::ShardsInsideDomain(0)});
 
-        TestDropSubDomain(runtime, txId++,  "/MyRoot", "USER_0");
-        env.TestWaitNotification(runtime, 104);
+        TestDropSubDomain(runtime, ++txId,  "/MyRoot", "USER_0");
+        env.TestWaitNotification(runtime, txId);
         expectedDomainPaths -= 1;
 
         TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"),
@@ -2256,6 +2349,41 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                             , NLs::PathsInsideDomain(expectedDomainPaths)
                             , NLs::ShardsInsideDomain(0)
                             , NLs::DatabaseQuotas(0)});
+    }
+
+    Y_UNIT_TEST_FLAG(AlterCannotChangeMaxTiers, Root) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        TSchemeLimits limits;
+        limits.MaxTiers = 5;
+        SetSchemeshardSchemaLimits(runtime, limits);
+
+        if (!Root) {
+            TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "USER_0")");
+            env.TestWaitNotification(runtime, txId);
+        }
+        const TString workingDir = Root ? "/" : "/MyRoot";
+        const TString name = Root ? "MyRoot" : "USER_0";
+        const TString path = Root ? "/MyRoot" : "/MyRoot/USER_0";
+        const auto check = [&] {
+            TestDescribeResult(DescribePath(runtime, path), {NLs::SchemeLimits(limits.AsProto())});
+        };
+
+        TestAlterSubDomain(runtime, ++txId, workingDir, Sprintf(R"(
+            Name: "%s" SchemeLimits { MaxTiers: %lu MaxTableColumns: 123 }
+        )", name.c_str(), limits.MaxTiers));
+        env.TestWaitNotification(runtime, txId);
+        limits.MaxTableColumns = 123;
+        check();
+
+        for (const ui64 tiers : {4u, 6u}) {
+            TestAlterSubDomain(runtime, ++txId, workingDir, Sprintf(R"(
+                Name: "%s" SchemeLimits { MaxTiers: %lu MaxTableColumns: 321 }
+            )", name.c_str(), tiers),
+                {{NKikimrScheme::StatusInvalidParameter, "MaxTiers cannot be changed"}});
+            check();
+        }
     }
 
     Y_UNIT_TEST(SchemeLimitsRejects) {
@@ -3891,13 +4019,19 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
         };
 
         auto checkQuotaAndDropTable = [&]() {
-            TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {LsCheckDiskQuotaExceeded(true, "Table was created and data was written")});
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {
+                LsCheckDiskQuotaExceeded(true, "Table was created and data was written"),
+                LsCheckDiskSpaceQuotaUsage(runtime, "Table was created and data was written")
+            });
 
             TestDropTable(runtime, ++txId, "/MyRoot/USER_0", "Table1");
             waitForSchemaChanged(1);
             env.TestWaitNotification(runtime, txId);
 
-            TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {LsCheckDiskQuotaExceeded(false, "Table dropped")});
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {
+                LsCheckDiskQuotaExceeded(false, "Table dropped"),
+                LsCheckDiskSpaceQuotaUsage(runtime, "Table dropped")
+            });
         };
 
         // Subdomain with a 1-byte data size quota
@@ -3922,7 +4056,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
         env.TestWaitNotification(runtime, txId);
 
         TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"),
-                           {LsCheckDiskQuotaExceeded(false, "SubDomain created")});
+                           {LsCheckDiskQuotaExceeded(false, "SubDomain created"),
+                            LsCheckDiskSpaceQuotaUsage(runtime, "SubDomain created")});
 
         // UpdateRow
         {
@@ -4099,6 +4234,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
         runtime.SetLogPriority(NKikimrServices::PERSQUEUE_READ_BALANCER, NLog::PRI_TRACE);
 
         runtime.GetAppData().PQConfig.SetBalancerWakeupIntervalSec(1);
+        runtime.GetAppData().PQConfig.MutableQuotingConfig()->SetQuotaWaitDurationMs(50);
         runtime.GetAppData().FeatureFlags.SetEnableSeparateDiskSpaceQuotas(false);
 
         ui64 txId = 100;
@@ -4125,7 +4261,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
         env.TestWaitNotification(runtime, txId);
 
         TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_1"),
-                           {LsCheckDiskQuotaExceeded(false, "SubDomain was created")});
+                           {LsCheckDiskQuotaExceeded(false, "SubDomain was created"),
+                            LsCheckDiskSpaceQuotaUsage(runtime, "SubDomain was created")});
 
         TestCreatePQGroup(runtime, ++txId, "/MyRoot/USER_1", R"(
             Name: "Topic1"
@@ -4141,12 +4278,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
         env.TestWaitNotification(runtime, txId);
 
         TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_1"),
-                           {LsCheckDiskQuotaExceeded(false, "Topic was created")});
+                           {LsCheckDiskQuotaExceeded(false, "Topic was created"),
+                            LsCheckDiskSpaceQuotaUsage(runtime, "Topic was created")});
 
-        ui64 balancerId = DescribePath(runtime, "/MyRoot/USER_1/Topic1").GetPathDescription().GetPersQueueGroup().GetBalancerTabletID();
+        const auto topic = DescribePath(runtime, "/MyRoot/USER_1/Topic1").GetPathDescription().GetPersQueueGroup();
+        const ui64 balancerId = topic.GetBalancerTabletID();
 
         auto stats = NPQ::GetReadBalancerPeriodicTopicStats(runtime, balancerId);
-        UNIT_ASSERT_EQUAL_C(false, stats->Record.GetSubDomainOutOfSpace(), "SubDomainOutOfSpace from ReadBalancer");
+        UNIT_ASSERT_EQUAL_C(false, stats->Record.GetSubDomainDiskQuotaExceeded(), "SubDomainDiskQuotaExceeded from ReadBalancer");
 
         auto msg = TString(24_MB, '_');
 
@@ -4155,17 +4294,96 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
         env.SimulateSleep(runtime, TDuration::Seconds(3)); // Wait TEvPeriodicTopicStats
 
         TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_1"),
-                           {LsCheckDiskQuotaExceeded(true, "Message 0 was written")});
+                           {LsCheckDiskQuotaExceeded(true, "Message 0 was written"),
+                            LsCheckDiskSpaceQuotaUsage(runtime, "Message 0 was written")});
 
         stats = NPQ::GetReadBalancerPeriodicTopicStats(runtime, balancerId);
-        UNIT_ASSERT_EQUAL_C(true, stats->Record.GetSubDomainOutOfSpace(), "SubDomainOutOfSpace from ReadBalancer after write");
+        UNIT_ASSERT_EQUAL_C(true, stats->Record.GetSubDomainDiskQuotaExceeded(), "SubDomainDiskQuotaExceeded from ReadBalancer after write");
+        UNIT_ASSERT(stats->Record.HasSubDomainStorageSpaceExhausted());
+        UNIT_ASSERT(!stats->Record.GetSubDomainStorageSpaceExhausted());
 
+        const auto sender = runtime.AllocateEdgeActor();
+        const ui64 tabletId = topic.GetPartitions(0).GetTabletId();
+        const auto scope = TPathId(TTestTxConfig::SchemeShard, DescribePath(runtime, "/MyRoot/USER_1").GetPathId());
+        auto checkReporting = [&](bool separate) {
+            ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender,
+                new TEvBlobStorage::TEvControllerDatabaseSpaceState(scope, true, separate));
+            env.SimulateSleep(runtime, TDuration::Seconds(1));
+            stats = NPQ::GetReadBalancerPeriodicTopicStats(runtime, balancerId);
+            UNIT_ASSERT(stats->Record.GetSubDomainDiskQuotaExceeded());
+            UNIT_ASSERT_VALUES_EQUAL(stats->Record.HasSubDomainStorageSpaceExhausted(), separate);
+            UNIT_ASSERT_VALUES_EQUAL(stats->Record.GetSubDomainStorageSpaceExhausted(), separate);
+        };
+        checkReporting(false);
+        checkReporting(true);
+
+        const auto partitionId = topic.GetPartitions(0).GetPartitionId();
+        TActorId partitionActor;
+        const auto initObserver = runtime.AddObserver<TEvPQ::TEvInitComplete>([&](auto& ev) {
+            if (ev->Get()->Partition == NPQ::TPartitionId(partitionId)) {
+                partitionActor = ev->Sender;
+            }
+        });
+        bool reportedQuota = false;
+        bool reportedStorage = false;
+        const auto observer = runtime.AddObserver<TEvPQ::TEvSubDomainStatus>([&](auto& ev) {
+            const auto& status = ev->Get()->Record;
+            if (ev->Recipient == partitionActor && status.GetSpaceStatusKnown()) {
+                reportedQuota = status.GetSubDomainDiskQuotaExceeded();
+                reportedStorage = status.GetSubDomainStorageSpaceExhausted();
+            }
+        });
+        RebootTablet(runtime, tabletId, sender);
+        runtime.WaitFor("read balancer resends both causes on reconnect",
+            [&] { return reportedQuota && reportedStorage; }, TDuration::Seconds(10));
+
+        checkReporting(false);
+        runtime.WaitFor("read balancer returns to combined reporting",
+            [&] { return reportedQuota && !reportedStorage; }, TDuration::Seconds(10));
+        checkReporting(true);
+
+        // Lift the quota while the nonempty partition is still blocked by storage exhaustion.
+        const auto setQuota = [&](ui64 bytes) {
+            TestAlterSubDomain(runtime, ++txId, "/MyRoot", TStringBuilder()
+                << R"(Name: "USER_1" DatabaseQuotas { data_size_hard_quota: )" << bytes << " }");
+            env.TestWaitNotification(runtime, txId);
+        };
+        setQuota(0);
+        runtime.WaitFor("storage alone blocks writes", [&] { return !reportedQuota && reportedStorage; }, TDuration::Seconds(10));
+
+        const auto write = [&] {
+            auto request = MakeHolder<TEvPersQueue::TEvRequest>();
+            auto* partition = request->Record.MutablePartitionRequest();
+            partition->SetPartition(partitionId);
+            partition->SetIsDirectWrite(true);
+            auto* cmd = partition->AddCmdWrite();
+            cmd->SetData("message");
+            cmd->SetDisableDeduplication(true);
+            runtime.SendToPipe(tabletId, sender, request.Release(), 0, GetPipeConfigWithRetries());
+            return runtime.GrabEdgeEvent<TEvPersQueue::TEvResponse>(sender, TDuration::Seconds(5));
+        };
+        const auto blocked = write();
+        UNIT_ASSERT(blocked);
+        UNIT_ASSERT_EQUAL(blocked->Get()->Record.GetErrorCode(), NPersQueue::NErrorCode::OVERLOAD);
+        UNIT_ASSERT_VALUES_EQUAL(blocked->Get()->Record.GetErrorReason(), "database storage space exhausted");
+
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender,
+            new TEvBlobStorage::TEvControllerDatabaseSpaceState(scope, false));
+        runtime.WaitFor("read balancer clears both causes", [&] { return !reportedQuota && !reportedStorage; }, TDuration::Seconds(10));
+        const auto accepted = write();
+        UNIT_ASSERT(accepted);
+        UNIT_ASSERT_EQUAL(accepted->Get()->Record.GetErrorCode(), NPersQueue::NErrorCode::OK);
+        UNIT_ASSERT_VALUES_EQUAL(accepted->Get()->Record.GetPartitionResponse().CmdWriteResultSize(), 1);
+
+        setQuota(1);
+        runtime.WaitFor("quota blocks writes again", [&] { return reportedQuota && !reportedStorage; }, TDuration::Seconds(10));
         TestDropPQGroup(runtime, ++txId, "/MyRoot/USER_1", "Topic1");
         env.TestWaitNotification(runtime, txId);
         env.SimulateSleep(runtime, TDuration::Seconds(1));
 
         TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_1"),
-                           {LsCheckDiskQuotaExceeded(false, "Topic1 was deleted")});
+                           {LsCheckDiskQuotaExceeded(false, "Topic1 was deleted"),
+                            LsCheckDiskSpaceQuotaUsage(runtime, "Topic1 was deleted")});
     }
 
     Y_UNIT_TEST(ConnectRightNotInheritedIntoSubDomain) {
@@ -4252,26 +4470,44 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
 
         // BS_CONTROLLER reports its storage exhausted
         const TActorId sender = runtime.AllocateEdgeActor();
-        auto setExhausted = [&](bool exhausted) {
+        auto setExhausted = [&](bool exhausted, bool separate = false) {
             ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, new TEvBlobStorage::TEvControllerDatabaseSpaceState(
-                TPathId(TTestTxConfig::SchemeShard, subDomainPathId), exhausted));
+                TPathId(TTestTxConfig::SchemeShard, subDomainPathId), exhausted, separate));
             env.SimulateSleep(runtime, TDuration::MilliSeconds(100));
         };
-        auto checkState = [](bool exhausted) {
+        auto checkState = [](bool exhausted, bool separate = false) {
             return [=](const NKikimrScheme::TEvDescribeSchemeResult& record) {
                 const auto& state = record.GetPathDescription().GetDomainDescription().GetDomainState();
                 UNIT_ASSERT_VALUES_EQUAL(state.GetStorageSpaceExhausted(), exhausted);
-                UNIT_ASSERT_VALUES_EQUAL(state.GetDiskQuotaExceeded(), exhausted);
+                UNIT_ASSERT_VALUES_EQUAL(state.HasStorageSpaceExhausted(), exhausted);
+                UNIT_ASSERT_VALUES_EQUAL(state.GetDiskQuotaExceeded(), exhausted && !separate);
+                UNIT_ASSERT_VALUES_EQUAL(state.HasDiskQuotaExceeded(), exhausted && !separate);
+                UNIT_ASSERT_VALUES_EQUAL(state.GetSeparateStorageSpaceErrors(), exhausted && separate);
+                UNIT_ASSERT_VALUES_EQUAL(state.HasSeparateStorageSpaceErrors(), exhausted && separate);
             };
         };
         const TString counter = "SchemeShard/StorageSpaceExhausted";
         setExhausted(true);
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {checkState(true)});
+        const auto version = TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {checkState(true)}).Version;
         TestDescribeResult(DescribePath(runtime, "/MyRoot"), {checkState(false)}); // other databases are not affected
         CheckSimpleCounter(runtime, counter, 1);
 
+        setExhausted(true, true);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {checkState(true, true), NLs::PathVersionEqual(version + 1)});
+        CheckSimpleCounter(runtime, counter, 1);
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {checkState(true, true), NLs::PathVersionEqual(version + 1)});
+        requests.clear();
+
+        setExhausted(true);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {checkState(true), NLs::PathVersionEqual(version + 2)});
+        CheckSimpleCounter(runtime, counter, 1);
+
+        setExhausted(false, true);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {checkState(false, true), NLs::PathVersionEqual(version + 3)});
         setExhausted(false);
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {checkState(false)});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {checkState(false), NLs::PathVersionEqual(version + 3)});
         CheckSimpleCounter(runtime, counter, 0);
 
         // the subscription is dropped when the database is removed, and so is its contribution to the counter
@@ -4625,6 +4861,169 @@ Y_UNIT_TEST_SUITE(TStoragePoolsQuotasTest) {
         TestDropTable(runtime, tenantSchemeShard, ++txId, "/MyRoot/SomeDatabase", "SomeTable");
         env.TestWaitNotification(runtime, txId, tenantSchemeShard);
         CheckQuotaExceedance(runtime, tenantSchemeShard, "/MyRoot/SomeDatabase", false, DEBUG_HINT);
+    }
+
+    Y_UNIT_TEST(EffectiveDiskSpaceQuotas) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        const auto createDatabase = [&](const TString& name, const TString& quotas) {
+            TestCreateSubDomain(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
+                    Name: ")" << name << R"("
+                    PlanResolution: 50
+                    Coordinators: 1
+                    Mediators: 1
+                    TimeCastBucketsPerMediator: 2
+                    StoragePools {
+                        Name: "fast"
+                        Kind: "fast_kind"
+                    }
+                    StoragePools {
+                        Name: "large"
+                        Kind: "large_kind"
+                    }
+                )" << quotas
+            );
+            env.TestWaitNotification(runtime, txId);
+        };
+
+        createDatabase("SoftAndHard", R"(
+            DatabaseQuotas {
+                data_size_hard_quota: 200
+                data_size_soft_quota: 100
+                storage_quotas {
+                    unit_kind: "fast_kind"
+                    data_size_hard_quota: 20
+                    data_size_soft_quota: 10
+                }
+                storage_quotas {
+                    unit_kind: "large_kind"
+                    data_size_hard_quota: 40
+                    data_size_soft_quota: 30
+                }
+            }
+        )");
+        createDatabase("HardOnly", R"(
+            DatabaseQuotas {
+                data_size_hard_quota: 200
+                storage_quotas {
+                    unit_kind: "fast_kind"
+                    data_size_hard_quota: 20
+                }
+            }
+        )");
+        createDatabase("SoftOnly", R"(
+            DatabaseQuotas {
+                data_size_soft_quota: 100
+                storage_quotas {
+                    unit_kind: "large_kind"
+                    data_size_soft_quota: 30
+                }
+            }
+        )");
+        createDatabase("NoQuotas", "");
+
+        struct TExpectedEntry {
+            TString PoolKind;
+            ui64 SoftQuota = 0;
+            ui64 HardQuota = 0;
+        };
+        const auto check = [&](const TString& name, const TString& expectedMode, const TVector<TExpectedEntry>& expectedEntries) {
+            const TString hint = TStringBuilder() << name << ", separate quotas: "
+                << runtime.GetAppData().FeatureFlags.GetEnableSeparateDiskSpaceQuotas();
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/" + name), {
+                LsCheckDiskSpaceQuotaUsage(runtime, hint),
+                [&](const NKikimrScheme::TEvDescribeSchemeResult& record) {
+                    const auto& quotaUsage = record.GetPathDescription().GetDomainDescription().GetDiskSpaceQuotaUsage();
+                    UNIT_ASSERT_VALUES_EQUAL_C(
+                        NKikimrSubDomains::TDiskSpaceQuotaUsage::EMode_Name(quotaUsage.GetMode()), expectedMode, hint
+                    );
+                    UNIT_ASSERT_VALUES_EQUAL_C(quotaUsage.EntriesSize(), expectedEntries.size(), hint);
+                    for (size_t i = 0; i < quotaUsage.EntriesSize(); ++i) {
+                        const auto& entry = quotaUsage.GetEntries(i);
+                        UNIT_ASSERT_VALUES_EQUAL_C(entry.GetPoolKind(), expectedEntries[i].PoolKind, hint);
+                        UNIT_ASSERT_VALUES_EQUAL_C(entry.GetSoftQuota(), expectedEntries[i].SoftQuota, hint);
+                        UNIT_ASSERT_VALUES_EQUAL_C(entry.GetHardQuota(), expectedEntries[i].HardQuota, hint);
+                    }
+                }
+            });
+        };
+
+        // the overall quota applies, a missing threshold is equal to the configured one, 0 means no limit
+        runtime.GetAppData().FeatureFlags.SetEnableSeparateDiskSpaceQuotas(false);
+        check("SoftAndHard", "MODE_OVERALL", {{"", 100, 200}});
+        check("HardOnly", "MODE_OVERALL", {{"", 200, 200}});
+        check("SoftOnly", "MODE_OVERALL", {{"", 100, 100}});
+        check("NoQuotas", "MODE_OVERALL", {{"", 0, 0}});
+
+        // storage pool kind quotas apply, the overall quota is ignored
+        runtime.GetAppData().FeatureFlags.SetEnableSeparateDiskSpaceQuotas(true);
+        check("SoftAndHard", "MODE_STORAGE_POOL_KINDS", {{"fast_kind", 10, 20}, {"large_kind", 30, 40}});
+        check("HardOnly", "MODE_STORAGE_POOL_KINDS", {{"fast_kind", 20, 20}});
+        check("SoftOnly", "MODE_STORAGE_POOL_KINDS", {{"large_kind", 30, 30}});
+        check("NoQuotas", "MODE_STORAGE_POOL_KINDS", {});
+    }
+
+    Y_UNIT_TEST(NoQuotaUsageInExternalSubDomainStub) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        const auto checkParentHasNoQuotaUsage = [&](const TString& debugHint) {
+            TestDescribeResult(DescribePath(runtime, TTestTxConfig::SchemeShard, "/MyRoot/SomeDatabase"), {
+                NLs::PathExist,
+                [=] (const NKikimrScheme::TEvDescribeSchemeResult& record) {
+                    const auto& desc = record.GetPathDescription().GetDomainDescription();
+                    UNIT_ASSERT_C(!desc.HasDiskSpaceQuotaUsage(),
+                        debugHint << ", parent schemeshard's description:\n" << desc.DebugString()
+                    );
+                }
+            });
+        };
+
+        // declared only: the tenant schemeshard is not allocated yet, nothing enforces the quotas
+        TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", R"(
+                Name: "SomeDatabase"
+            )"
+        );
+        env.TestWaitNotification(runtime, txId);
+        checkParentHasNoQuotaUsage(DEBUG_HINT);
+
+        TestAlterExtSubDomain(runtime, ++txId, "/MyRoot", R"(
+                Name: "SomeDatabase"
+                ExternalSchemeShard: true
+                PlanResolution: 50
+                Coordinators: 1
+                Mediators: 1
+                TimeCastBucketsPerMediator: 2
+                StoragePools {
+                    Name: "pool"
+                    Kind: "pool_kind"
+                }
+                DatabaseQuotas {
+                    data_size_hard_quota: 200
+                }
+            )"
+        );
+        env.TestWaitNotification(runtime, txId);
+        checkParentHasNoQuotaUsage(DEBUG_HINT);
+
+        // the tenant schemeshard reports the quotas it enforces
+        ui64 tenantSchemeShard = 0;
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/SomeDatabase"), {
+            NLs::ExtractTenantSchemeshard(&tenantSchemeShard)
+        });
+        UNIT_ASSERT(tenantSchemeShard && tenantSchemeShard != TTestTxConfig::SchemeShard);
+        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/SomeDatabase"), {
+            [] (const NKikimrScheme::TEvDescribeSchemeResult& record) {
+                const auto& desc = record.GetPathDescription().GetDomainDescription();
+                UNIT_ASSERT_C(desc.HasDiskSpaceQuotaUsage(), desc.DebugString());
+                const auto& entries = desc.GetDiskSpaceQuotaUsage().GetEntries();
+                UNIT_ASSERT_VALUES_EQUAL_C(entries.size(), 1, desc.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL_C(entries[0].GetHardQuota(), 200, desc.DebugString());
+            }
+        });
     }
 
 #undef DEBUG_HINT

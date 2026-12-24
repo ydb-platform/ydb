@@ -164,25 +164,9 @@ private:
     void SeedStageConnectionLiveness(const TOpTraversal& traversal) {
         for (const auto& iter : traversal) {
             const auto& parent = iter.Current;
-            for (auto* child : parent->GetChildren()) {
-                if (!parent->Props.StageId || !child->Props.StageId
-                    || *parent->Props.StageId == *child->Props.StageId)
-                {
-                    continue;
-                }
-
-                const auto producerStageId = static_cast<ui32>(*child->Props.StageId);
-                const auto consumerStageId = static_cast<ui32>(*parent->Props.StageId);
-                const auto& connections = Props.StageGraph.GetConnections(producerStageId, consumerStageId);
-                const auto outputIndex = GetReplicateOutputIndex(*child);
-
-                for (const auto& connection : connections) {
-                    // A port and operators fused above it produce only their own stage output.
-                    if (outputIndex && connection->GetOutputIndex() != *outputIndex) {
-                        continue;
-                    }
-                    // Stage connections seed the producer's LiveOut directly.
-                    child->Props.Analysis.LiveOut->UnionWith(connection->GetUsedIUs());
+            for (ui32 i = 0; i < parent->GetChildren().size(); ++i) {
+                if (const auto* edge = Props.GetStageInputEdge(*parent, i)) {
+                    parent->GetChildren()[i]->Props.Analysis.LiveOut->UnionWith(edge->Connection().GetUsedIUs());
                 }
             }
         }
@@ -235,8 +219,8 @@ void TOpMap::PropagateLiveness(ILivenessContext& ctx) {
 }
 
 void TOpAddDependencies::PropagateLiveness(ILivenessContext& ctx) {
-    // Captures are never pruned: every captured outer source stays live
-    // while the subplan is evaluated.
+    // Keep captured outer sources live during analysis. An unused IN lookup
+    // capture can be pruned later, with its source still live for the comparison.
     ctx.AddCaptureDeps(Dependencies.MappedIUs());
     IUnaryOperator::PropagateLiveness(ctx);
 }
@@ -251,6 +235,8 @@ void TOpJoin::PropagateLiveness(ILivenessContext& ctx) {
     auto required = ctx.GetLiveOut(this);
     required.UnionWith(JoinKeys.Left());
     required.UnionWith(JoinKeys.Right());
+    required.UnionWith(MarkKeys.Left());
+    required.UnionWith(MarkKeys.Right());
     for (const auto& filter : JoinFilters) {
         ctx.AddExpressionDeps(filter, required);
     }

@@ -6,6 +6,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <cmath>
+#include <limits>
 #include <util/stream/str.h>
 #include <util/generic/xrange.h>
 
@@ -51,6 +52,80 @@ namespace {
 
 Y_UNIT_TEST_SUITE(NKMeans) {
 
+    Y_UNIT_TEST(AssignmentOnlyDoesNotAllocateAccumulators) {
+        TString error;
+        const auto settings = MakeCosineSettings(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, 3);
+        auto assign = CreateClusters(settings, 0, error, EClustersMode::AssignOnly);
+        auto recompute = CreateClusters(settings, 0, error);
+        UNIT_ASSERT_C(assign && recompute, error);
+        const auto first = SerializeVector<float>({1, 0, 0});
+        const auto second = SerializeVector<float>({0, 1, 0});
+        UNIT_ASSERT(assign->SetClusters(TVector<TString>{first, second}));
+        UNIT_ASSERT(recompute->SetClusters(TVector<TString>{first, second}));
+        UNIT_ASSERT(assign->GetNextClusterSizes().empty());
+        UNIT_ASSERT_VALUES_EQUAL(recompute->GetNextClusterSizes().size(), 2);
+        UNIT_ASSERT(assign->FindCluster(first) == recompute->FindCluster(first));
+        UNIT_ASSERT(assign->FindCluster(second) == recompute->FindCluster(second));
+        UNIT_ASSERT_EXCEPTION(assign->AggregateToCluster(0, {first.data(), first.size()}), yexception);
+        UNIT_ASSERT_EXCEPTION(assign->RecomputeClusters(), yexception);
+        recompute->AggregateToCluster(0, {first.data(), first.size()});
+        UNIT_ASSERT_VALUES_EQUAL(recompute->GetNextClusterSizes()[0], 1);
+        recompute->RecomputeClusters();
+    }
+
+    Y_UNIT_TEST(IgnoresZeroWeightContribution) {
+        TString error;
+        const auto settings = MakeCosineSettings(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, 3);
+        auto clusters = CreateClusters(settings, 1, error);
+        UNIT_ASSERT_C(clusters, error);
+        const auto initial = SerializeVector<float>({1, 0, 0});
+        const auto contribution = SerializeVector<float>({0, 1, 0});
+        UNIT_ASSERT(clusters->SetClusters({initial}));
+
+        UNIT_ASSERT_EXCEPTION(clusters->AggregateToCluster(0, {}, 0), yexception);
+        // A zero-weight contribution must bypass normalization even for non-finite coordinates.
+        const auto zeroWeight = SerializeVector<float>({std::numeric_limits<float>::infinity(), 0, 0});
+        clusters->AggregateToCluster(0, zeroWeight, 0);
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetNextClusterSizes()[0], 0);
+
+        clusters->AggregateToCluster(0, contribution);
+        clusters->RecomputeClusters();
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetNextClusterSizes()[0], 1);
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetClusters()[0], contribution);
+    }
+
+    Y_UNIT_TEST(SparseRecomputeRounds) {
+        TString error;
+        const auto settings = MakeCosineSettings(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, 3);
+        auto clusters = CreateClusters(settings, 3, error);
+        UNIT_ASSERT_C(clusters, error);
+        const auto first = SerializeVector<float>({1, 0, 0});
+        const auto second = SerializeVector<float>({0, 1, 0});
+        const auto third = SerializeVector<float>({0, 0, 1});
+        UNIT_ASSERT(clusters->SetClusters({first, second}));
+
+        clusters->AggregateToCluster(0, third, 2);
+        clusters->RecomputeClusters();
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetNextClusterSizes(), (TVector<ui64>{2, 0}));
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetClusters(), (TVector<TString>{third, second}));
+
+        // A new recompute scan starts with the centroids from the previous round.
+        auto centroids = clusters->GetClusters();
+        UNIT_ASSERT(clusters->SetClusters(std::move(centroids)));
+        clusters->SetRound(2);
+        clusters->AggregateToCluster(0, third);
+        clusters->AggregateToCluster(1, first, 3);
+        UNIT_ASSERT(!clusters->NextRound());
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetClusterSizes(), (TVector<ui64>{1, 3}));
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetClusters(), (TVector<TString>{third, first}));
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetNextClusterSizes(), (TVector<ui64>{0, 0}));
+
+        clusters->AggregateToCluster(1, second);
+        UNIT_ASSERT(clusters->NextRound());
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetClusterSizes(), (TVector<ui64>{1}));
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetClusters(), (TVector<TString>{second}));
+    }
+
     Y_UNIT_TEST(EmptyIndexCentroidsKeepLegacyCompatibility) {
         for (const auto vectorType : {
                 Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT,
@@ -78,6 +153,16 @@ Y_UNIT_TEST_SUITE(NKMeans) {
             UNIT_ASSERT(clusters->SetClusters(TVector<TString>{empty}));
             UNIT_ASSERT(clusters->FindCluster(legacy) == 0u);
         }
+    }
+
+    Y_UNIT_TEST(ByteAlignedBitIndexCentroidHasZeroPadding) {
+        TString error;
+        auto clusters = CreateClusters(MakeCosineSettings(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_BIT, 8), 0, error);
+        UNIT_ASSERT_C(clusters, error);
+
+        const TString empty = clusters->GetEmptyRow();
+        UNIT_ASSERT_VALUES_EQUAL(empty, SerializeVector<bool>({false, false, false, false, false, false, false, false}));
+        UNIT_ASSERT(clusters->SetClusters(TVector<TString>{empty}));
     }
 
     Y_UNIT_TEST_TWIN(HalfVectorSettings, BFloat16) {
@@ -454,7 +539,7 @@ Y_UNIT_TEST_SUITE(NKMeans) {
         UNIT_ASSERT(!centroid[4]);
     }
 
-    Y_UNIT_TEST(FindClustersPrefersLowerClusterNumberOnEqualDistance) {
+    Y_UNIT_TEST(ClusterLookupsPreferHigherClusterNumberOnEqualDistance) {
         TString error;
         auto clusters = CreateClusters(
             MakeCosineSettings(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, 2),
@@ -472,27 +557,26 @@ Y_UNIT_TEST_SUITE(NKMeans) {
 
         const auto embedding = SerializeVector<float>({2.0f, 0.0f});
 
-        // FindCluster() picks the first of the equally distant clusters,
-        // FindClusters() must pick the same one, otherwise rows are distributed
-        // between clusters differently during the K-means and the upload passes
-        // of the vector index build, which leaves clusters without any rows
+        // The K-means and upload passes must pick the same cluster on ties.
         auto single = clusters->FindCluster(embedding);
         UNIT_ASSERT(single);
-        UNIT_ASSERT_VALUES_EQUAL(*single, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(*single, 2u);
 
         std::vector<std::pair<ui32, double>> found;
         clusters->FindClusters(embedding, found, 1, 0);
         UNIT_ASSERT_VALUES_EQUAL(found.size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(found[0].first, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(found[0].first, *single);
 
         clusters->FindClusters(embedding, found, 2, 0);
         UNIT_ASSERT_VALUES_EQUAL(found.size(), 2u);
-        UNIT_ASSERT_VALUES_EQUAL(found[0].first, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(found[0].first, 2u);
         UNIT_ASSERT_VALUES_EQUAL(found[1].first, 1u);
 
-        // The farthest cluster must still be the last one
         clusters->FindClusters(embedding, found, 4, 0);
         UNIT_ASSERT_VALUES_EQUAL(found.size(), 4u);
+        UNIT_ASSERT_VALUES_EQUAL(found[0].first, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(found[1].first, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(found[2].first, 0u);
         UNIT_ASSERT_VALUES_EQUAL(found[3].first, 3u);
     }
 

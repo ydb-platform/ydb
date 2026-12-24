@@ -1,3 +1,4 @@
+import "ydb/core/protos/change_exchange.proto";
 import "ydb/core/scheme/protos/pathid.proto";
 import "ydb/core/protos/base.proto";
 import "ydb/core/protos/metrics_config.proto";
@@ -26,6 +27,12 @@ message TReplicationDefaults {
         optional bool EnableSsl = 5 [default = true];
     }
 
+    // What one schema-sync object's failure fails; read at decision time.
+    enum ESchemaSyncErrorPolicy {
+        SCHEMA_SYNC_ERROR_POLICY_FAIL_OBJECT = 0; // only that object, rounds go on
+        SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION = 1; // the whole replication or round
+    }
+
     optional int32 RetentionPeriodSeconds = 1 [default = 86400]; // Bootstrap retention, 1d
     optional TSchemeOperationLimits SchemeOperationLimits = 2;
     optional TIamServiceControl IamServiceControl = 3;
@@ -37,6 +44,20 @@ message TReplicationDefaults {
     optional uint32 ConsumerAvailabilityPeriodSeconds = 6 [default = 86400]; // 1d
     optional uint32 SourceOffsetCommitIntervalMilliSeconds = 7 [default = 1000];
     optional bool EnableDataLossDetection = 8 [default = true];
+    // Enable on the destination only after all source clusters support __omit_backup.
+    // Keep false until the minimum supported source version supports the attribute.
+    optional bool EnableOmitBackupAttribute = 9 [default = false];
+    // Enable only after all source servers preserve read-response/status ordering.
+    // Requires EnableDataLossDetection; read when a worker is created.
+    optional bool EnableStatusBasedDataLossDetection = 10 [default = false];
+    // Schema sync: how often the source scope is polled, and how often it is walked regardless of its version.
+    optional uint32 SchemaSyncPollIntervalSeconds = 11 [default = 60];
+    optional uint32 SchemaSyncWalkIntervalSeconds = 12 [default = 600];
+    // Completed checksum comparisons retained per target. Zero disables pruning.
+    optional uint32 ChecksumHistoryLimit = 13 [default = 10];
+    // Schema sync: a source version change starts a walk at most this often; other triggers are not limited.
+    optional uint32 SchemaSyncMinVersionWalkIntervalSeconds = 14 [default = 60];
+    optional ESchemaSyncErrorPolicy SchemaSyncErrorPolicy = 15 [default = SCHEMA_SYNC_ERROR_POLICY_FAIL_OBJECT];
 }
 
 message TStaticCredentials {
@@ -110,6 +131,8 @@ message TReplicationConfig {
             optional uint64 Id = 4;
             optional uint32 LagMilliSeconds = 5;
             optional float InitialScanProgress = 6; // pencentage
+            repeated Ydb.Issue.IssueMessage Issues = 7;
+            optional Ydb.Replication.DescribeReplicationResult.Item.ChecksumStatus ChecksumStatus = 8;
         }
 
         repeated TTarget Targets = 1;
@@ -157,6 +180,36 @@ message TReplicationConfig {
         TTransferSpecific TransferSpecific = 8;
     }
 
+    // How the destination tables get their initial contents. Named explicitly rather than encoded
+    // in InitialScan, which says only whether a scan happens and not who creates the destination.
+    enum EBootstrapMode {
+        BOOTSTRAP_MODE_UNSPECIFIED = 0;
+        // The controller creates the destination tables and copies the rows (InitialScan = true).
+        BOOTSTRAP_MODE_SCAN = 1;
+        // The controller creates placeholders; the operator fills them and hands over with
+        // STANDBY (InitialScan = false).
+        BOOTSTRAP_MODE_IMPORT = 2;
+        // The destination tables already exist and already hold the data, as the old primary's do
+        // after a planned role switchover: the controller demotes each one to a read-only replica
+        // in place and copies nothing. Cluster administrators only.
+        BOOTSTRAP_MODE_SWITCHOVER = 3;
+    }
+    optional EBootstrapMode Bootstrap = 13;
+
+    // The set of row tables under the directory roots follows the source. Decided at CREATE.
+    message TSchemaSync {
+        optional bool Enabled = 1;
+        // Topics under the roots follow too. Set with Enabled when EnableTopicReplication is on.
+        optional bool FollowTopics = 2;
+    }
+    // 15 is claimed by the link plan.
+    optional TSchemaSync SchemaSync = 16;
+
+    // Replication creates and owns this source consumer (in the source topic
+    // or a table's CDC stream). If omitted, use the target's default name.
+    // Immutable after CREATE.
+    optional string ConsumerName = 14;
+
     reserved 6; // InitialSync
 }
 
@@ -164,6 +217,7 @@ message TReplicationState {
     message TStandBy {
         optional uint32 LagMilliSeconds = 1;
         optional float InitialScanProgress = 2; // pencentage
+        repeated Ydb.Issue.IssueMessage Issues = 3; // warnings: running, but degraded
     }
 
     message TPaused {
@@ -262,6 +316,8 @@ message TEvAlterReplicationResult {
     optional TOperationId OperationId = 1;
     optional uint64 Origin = 2;
     optional EStatus Status = 3;
+    // The controller's schema-sync mode, set only for a replication created with one.
+    optional bool SchemaSyncEnabled = 4;
 }
 
 enum ESourceCleanupPolicy {
@@ -308,6 +364,53 @@ message TEvDescribeReplicationResult {
     optional TReplicationConfig.TTransferSpecific TransferSpecific = 6;
     optional TReplicationStats Stats = 7;
     optional TAvailabilityPeriod AvailabilityPeriod = 8;
+    optional Ydb.Replication.DescribeReplicationResult.Transactions Transactions = 9;
+    // 10 and 11 are claimed by the seeded-bootstrap and link plans.
+    optional TSchemaSyncState SchemaSync = 12;
+}
+
+message TSchemaSyncState {
+    enum EObjectState {
+        OBJECT_STATE_UNSPECIFIED = 0;
+        // Waiting for a target: a join or a destination path still held by another row.
+        OBJECT_STATE_PENDING = 1;
+        OBJECT_STATE_ACTIVE = 2;
+        OBJECT_STATE_BLOCKED = 3;
+        OBJECT_STATE_DROPPING = 4;
+    }
+
+    enum EObjectKind {
+        OBJECT_KIND_UNSPECIFIED = 0;
+        OBJECT_KIND_TABLE = 1;
+        OBJECT_KIND_TOPIC = 2;
+    }
+
+    message TObject {
+        optional string SrcPath = 1;
+        optional string DstPath = 2;
+        optional EObjectState State = 3;
+        optional uint64 TargetId = 4;
+        optional string Issue = 5;
+        optional EObjectKind Kind = 6;
+    }
+
+    message TNotReplicatedObject {
+        optional string SrcPath = 1;
+        optional string Reason = 2;
+        optional bool Topic = 3; // the controller's local db only
+    }
+
+    optional bool Enabled = 1;
+    optional bool InitialRoundDone = 2;
+    optional google.protobuf.Timestamp LastRoundTime = 3;
+    optional google.protobuf.Timestamp LastWalkTime = 4;
+    optional uint64 Version = 5;
+    optional string RoundIssue = 6;
+    optional uint32 ObjectCount = 7;
+    // Objects (catalog rows) that are not active, and active ones kept at DONE, with their issues.
+    repeated TObject Objects = 8;
+    // Objects in scope that are not replicated, identified by source path, with reasons: other kinds, nested databases, indexes of kinds not followed.
+    repeated TNotReplicatedObject NotReplicatedObjects = 10;
 }
 
 message TControllerIdentity {
@@ -331,6 +434,8 @@ message TEvHandshake {
 message TEvStatus {
     repeated TWorkerIdentity Workers = 1;
     optional bool SupportsSourceOffsets = 2 [default = false];
+    // Older writers take a ROW index-build heartbeat for a row and abort.
+    optional bool SupportsRowIndexHeartbeats = 3 [default = false];
 }
 
 message TEvSourceOffsetReport {
@@ -531,6 +636,7 @@ message TSchemaChange {
             COMPRESSION_UNSPECIFIED = 0;
             COMPRESSION_OFF = 1;
             COMPRESSION_LZ4 = 2;
+            COMPRESSION_ZSTD = 3;
         }
 
         enum ECacheMode {
@@ -543,6 +649,7 @@ message TSchemaChange {
         optional string Media = 2;
         optional ECompression Compression = 3;
         optional ECacheMode CacheMode = 4;
+        optional uint32 CompressionLevel = 5 [default = 1];
     }
 
     message TIndex {
@@ -564,6 +671,11 @@ message TSchemaChange {
     repeated TFamily Families = 5;
     // Presence distinguishes a known empty set from legacy snapshots.
     optional TIndexes Indexes = 6;
+    // Shares only the durable worker barrier handshake with schema changes.
+    oneof Checksum {
+        NKikimrChangeExchange.TCdcChecksumCheckpoint ChecksumCheckpoint = 7;
+        NKikimrChangeExchange.TCdcChecksumResult ChecksumResult = 8;
+    }
 }
 
 message TEvSchemaChangeReport {

@@ -26,7 +26,8 @@ struct TSchemaUpdateEnabledFeatures
 void ValidateColumnSchemaUpdate(
     const TColumnSchema& oldColumn,
     const TColumnSchema& newColumn,
-    const NComplexTypes::TTypeCompatibilityOptions& typeCompatibilityOptions);
+    const NComplexTypes::TTypeCompatibilityOptions& typeCompatibilityOptions,
+    bool allowResetMaxInlineHunkSize = false);
 
 void ValidateTableSchemaUpdateInternal(
     const TTableSchema& oldSchema,
@@ -35,6 +36,7 @@ void ValidateTableSchemaUpdateInternal(
     bool isTableDynamic = false,
     bool isTableEmpty = false,
     bool allowAlterKeyColumnToAny = false,
+    bool allowResetMaxInlineHunkSize = false,
     const TSchemaValidationOptions& options = {});
 
 void ValidateTableSchemaUpdate(

@@ -91,6 +91,7 @@ sql_stmt_core:
   | create_symlink_stmt
   | drop_symlink_stmt
   | kill_session_stmt
+  | checksum_table_stmt
 ;
 
 expr:
@@ -493,7 +494,7 @@ row_pattern_skip_to:
     | TSKIP PAST LAST ROW
     | TSKIP TO FIRST row_pattern_skip_to_variable_name
     | TSKIP TO LAST row_pattern_skip_to_variable_name
-    | TSKIP TO row_pattern_skip_to_variable_name
+    | TSKIP TO id_skip
 ;
 
 row_pattern_skip_to_variable_name: row_pattern_variable_name;
@@ -523,7 +524,7 @@ row_pattern_primary:
     | row_pattern_permute
 ;
 
-row_pattern_primary_variable_name: row_pattern_variable_name;
+row_pattern_primary_variable_name: id_pattern;
 
 row_pattern_permute: PERMUTE LPAREN
     row_pattern (COMMA row_pattern)*
@@ -554,8 +555,7 @@ row_pattern_definition_search_condition: search_condition;
 
 search_condition: expr;
 
-//TODO allow use tokens as vars https://st.yandex-team.ru/YQL-16223
-row_pattern_variable_name: identifier;
+row_pattern_variable_name: id;
 
 order_by_clause: ORDER BY sort_specification_list;
 
@@ -1182,7 +1182,7 @@ topic_alter_consumer_set: SET LPAREN topic_consumer_settings RPAREN;
 topic_alter_consumer_reset: RESET LPAREN an_id (COMMA an_id)* RPAREN;
 
 alter_topic_set_settings: SET LPAREN topic_settings RPAREN;
-alter_topic_reset_settings: RESET LPAREN an_id (COMMA an_id_pure)* RPAREN;
+alter_topic_reset_settings: RESET LPAREN an_id (COMMA an_id)* RPAREN;
 
 drop_topic_stmt: DROP TOPIC (IF EXISTS)? topic_ref;
 
@@ -1200,7 +1200,7 @@ topic_consumer_setting_value:
 ;
 
 topic_ref: (cluster_expr DOT)? an_id;
-topic_consumer_ref: an_id_pure;
+topic_consumer_ref: an_id;
 
 /// window function supp
 // differ from 2003 for resolve conflict
@@ -1262,6 +1262,8 @@ analyze_table: simple_table_ref (LPAREN column_list RPAREN)? sample_clause?;
 analyze_table_list: analyze_table (COMMA analyze_table)* COMMA?;
 analyze_stmt: ANALYZE analyze_table_list;
 
+checksum_table_stmt: CHECKSUM TABLE simple_table_ref_core with_table_settings?;
+
 alter_sequence_stmt: ALTER SEQUENCE (IF EXISTS)? object_ref alter_sequence_action+;
 alter_sequence_action:
   START WITH? integer
@@ -1270,7 +1272,7 @@ alter_sequence_action:
   | INCREMENT BY? integer
 ;
 
-show_create_table_stmt: SHOW CREATE (TABLE | VIEW | EXTERNAL DATA SOURCE | EXTERNAL TABLE) simple_table_ref;
+show_create_table_stmt: SHOW CREATE (TABLE | VIEW | EXTERNAL DATA SOURCE | EXTERNAL TABLE | STREAMING QUERY) simple_table_ref;
 
 create_secret_stmt: CREATE (OR REPLACE)? SECRET (IF NOT EXISTS)? object_ref
     with_secret_settings
@@ -1299,6 +1301,8 @@ id_schema:
   | keyword_in_uncompat
   | keyword_window_uncompat
   | keyword_hint_uncompat
+  | keyword_pattern_uncompat
+  | keyword_skip_uncompat
 ;
 
 id_expr:
@@ -1311,6 +1315,8 @@ id_expr:
   | keyword_in_uncompat
   | keyword_window_uncompat
   | keyword_hint_uncompat
+  | keyword_pattern_uncompat
+  | keyword_skip_uncompat
 ;
 
 id_expr_in:
@@ -1323,6 +1329,8 @@ id_expr_in:
 //  | keyword_in_uncompat
   | keyword_window_uncompat
   | keyword_hint_uncompat
+  | keyword_pattern_uncompat
+  | keyword_skip_uncompat
 ;
 
 id_window:
@@ -1335,6 +1343,8 @@ id_window:
   | keyword_in_uncompat
 //  | keyword_window_uncompat
   | keyword_hint_uncompat
+  | keyword_pattern_uncompat
+  | keyword_skip_uncompat
 ;
 
 id_table:
@@ -1347,6 +1357,8 @@ id_table:
   | keyword_in_uncompat
   | keyword_window_uncompat
   | keyword_hint_uncompat
+  | keyword_pattern_uncompat
+  | keyword_skip_uncompat
 ;
 
 id_without:
@@ -1359,6 +1371,8 @@ id_without:
   | keyword_in_uncompat
   | keyword_window_uncompat
   | keyword_hint_uncompat
+  | keyword_pattern_uncompat
+  | keyword_skip_uncompat
 ;
 
 id_hint:
@@ -1371,6 +1385,36 @@ id_hint:
   | keyword_in_uncompat
   | keyword_window_uncompat
 //  | keyword_hint_uncompat
+  | keyword_pattern_uncompat
+  | keyword_skip_uncompat
+;
+
+id_pattern:
+    identifier
+  | keyword_compat
+  | keyword_expr_uncompat
+  | keyword_table_uncompat
+  | keyword_select_uncompat
+  | keyword_alter_uncompat
+  | keyword_in_uncompat
+  | keyword_window_uncompat
+  | keyword_hint_uncompat
+//  | keyword_pattern_uncompat
+  | keyword_skip_uncompat
+;
+
+id_skip:
+    identifier
+  | keyword_compat
+  | keyword_expr_uncompat
+  | keyword_table_uncompat
+  | keyword_select_uncompat
+  | keyword_alter_uncompat
+  | keyword_in_uncompat
+  | keyword_window_uncompat
+  | keyword_hint_uncompat
+  | keyword_pattern_uncompat
+//  | keyword_skip_uncompat
 ;
 
 id_as_compat: identifier | keyword_as_compat;
@@ -1408,6 +1452,8 @@ keyword:
   | keyword_in_uncompat
   | keyword_window_uncompat
   | keyword_hint_uncompat
+  | keyword_pattern_uncompat
+  | keyword_skip_uncompat
 ;
 
 keyword_expr_uncompat:
@@ -1482,6 +1528,15 @@ keyword_hint_uncompat:
   | WATERMARK
 ;
 
+keyword_pattern_uncompat:
+    PERMUTE
+;
+
+keyword_skip_uncompat:
+    FIRST
+  | LAST
+;
+
 keyword_as_compat:
     ABORT
   | ACTION
@@ -1508,6 +1563,7 @@ keyword_as_compat:
   | CASCADE
   | CHANGEFEED
   | CHECK
+  | CHECKSUM
   | CLASSIFIER
   // | COLLATE
   | COLLECTION
@@ -1757,6 +1813,7 @@ keyword_compat: (
   | CASCADE
   | CHANGEFEED
   | CHECK
+  | CHECKSUM
   | CLASSIFIER
   | COLLATE
   | COLLECTION
@@ -1807,7 +1864,6 @@ keyword_compat: (
   | FAIL
   | FAMILY
   | FILTER
-  | FIRST
   | FLATTEN
   | FOLLOWING
   | FOR
@@ -1843,7 +1899,6 @@ keyword_compat: (
   | JOIN
   | KEY
   | KILL
-  | LAST
   | LEFT
   | LEGACY
   | LIKE
@@ -1888,7 +1943,6 @@ keyword_compat: (
   | PAST
   | PATTERN
   | PER
-  | PERMUTE
   | PLAN
   | POOL
   | PRAGMA
@@ -2114,6 +2168,7 @@ CASE: C A S E;
 CAST: C A S T;
 CHANGEFEED: C H A N G E F E E D;
 CHECK: C H E C K;
+CHECKSUM: C H E C K S U M;
 CLASSIFIER: C L A S S I F I E R;
 COLLATE: C O L L A T E;
 COLUMN: C O L U M N;

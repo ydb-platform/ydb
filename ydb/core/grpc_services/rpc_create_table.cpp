@@ -16,6 +16,7 @@
 #include <ydb/core/ydb_convert/column_families.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/table_profiles.h>
+#include <ydb/core/ydb_convert/tiers.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::GRPC_PROXY
 
@@ -109,6 +110,12 @@ private:
     bool MakeCreateColumnTable(const Ydb::Table::CreateTableRequest& req, const TString& tableName,
                             NKikimrSchemeOp::TModifyScheme& schemaProto,
                             StatusIds::StatusCode& code, NYql::TIssues& issues) {
+        if (req.tiers_size()) {
+            code = StatusIds::BAD_REQUEST;
+            issues.AddIssue(NYql::TIssue("TIER is not supported for column tables"));
+            return false;
+        }
+
         schemaProto.SetOperationType(NKikimrSchemeOp::EOperationType::ESchemeOpCreateColumnTable);
         auto tableDesc = schemaProto.MutableCreateColumnTable();
         tableDesc->SetName(tableName);
@@ -330,6 +337,7 @@ private:
                 case Ydb::Table::TableIndex::kGlobalAsyncIndex:
                 case Ydb::Table::TableIndex::kGlobalUniqueIndex:
                 case Ydb::Table::TableIndex::kGlobalVectorKmeansTreeIndex:
+                case Ydb::Table::TableIndex::kGlobalHnswIndex:
                 case Ydb::Table::TableIndex::kGlobalFulltextPlainIndex:
                 case Ydb::Table::TableIndex::kGlobalFulltextRelevanceIndex:
                 case Ydb::Table::TableIndex::kGlobalJsonIndex:
@@ -456,6 +464,12 @@ private:
             return Reply(code, issues, ctx);
         }
 
+        if (!ApplyCreateTableTierSettings(*req, tableDesc->MutablePartitionConfig(), &code, &error)) {
+            NYql::TIssues issues;
+            issues.AddIssue(NYql::TIssue(error));
+            return Reply(code, issues, ctx);
+        }
+
         TColumnFamilyManager families(tableDesc->MutablePartitionConfig());
 
         // Apply storage settings to the default column family
@@ -479,12 +493,6 @@ private:
                 issues.AddIssue(NYql::TIssue(error));
                 return Reply(code, issues, ctx);
             }
-        }
-
-        if (families.Modified && !families.ValidateColumnFamilies(&code, &error)) {
-            NYql::TIssues issues;
-            issues.AddIssue(NYql::TIssue(error));
-            return Reply(code, issues, ctx);
         }
 
         // Attributes

@@ -9,8 +9,8 @@
 #include <ydb/core/tx/scheme_board/events.h>
 #include <ydb/core/tx/scheme_board/subscriber.h>
 #include <ydb/core/resource_pools/resource_pool_settings.h>
-#include <ydb/core/cms/console/configs_dispatcher.h>
-#include <ydb/core/cms/console/console.h>
+#include <ydb/core/cms/console/events/configs_dispatcher.h>
+#include <ydb/core/cms/console/events/console.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
@@ -104,22 +104,22 @@ public:
 
     void UpdateCacheSize() {
         i64 maxCurrentSizeBytes = Cache_->MaxBytes();
-        i64 leftBytes = static_cast<i64>(maxCurrentSizeBytes) - static_cast<i64>(Cache_->Bytes());
+        ui64 maxAllowedSizeBytes = RmConfig.GetKqpLevelCacheMaxSizeBytes();
         ui64 increaseBatchSize = RmConfig.GetKqpLevelCacheIncreaseBatchSizeBytes();
 
-        ui64 maxAllowedSizeBytes = RmConfig.GetKqpLevelCacheMaxSizeBytes();
+        Cache_->SetEnabled(maxAllowedSizeBytes > 0);
 
-        if ((maxCurrentSizeBytes == 0 || leftBytes < static_cast<i64>(increaseBatchSize))
-            && static_cast<ui64>(maxCurrentSizeBytes) + increaseBatchSize <= maxAllowedSizeBytes) {
-
-            auto res = ResourceManager->AllocateResources(*Tx, 1, NRm::TKqpResourcesRequest{.Memory=increaseBatchSize});
+        if (Cache_->HasPut() && static_cast<ui64>(maxCurrentSizeBytes) < maxAllowedSizeBytes) {
+            ui64 maxIncrease = maxAllowedSizeBytes - static_cast<ui64>(maxCurrentSizeBytes);
+            increaseBatchSize = increaseBatchSize < maxIncrease ? increaseBatchSize : maxIncrease;
+            auto res = ResourceManager->AllocateResources(*Tx, 1, NRm::TKqpResourcesRequest{.Memory = increaseBatchSize});
             if (res) {
                 Cache_->SetMaxBytes(maxCurrentSizeBytes + increaseBatchSize);
+                Cache_->ResetHasPut();
                 YDB_LOG_NOTICE("Vector index levels cache max size increased",
                     {"newMaxSize", HumanReadableSize(maxCurrentSizeBytes + increaseBatchSize, ESizeFormat::SF_BYTES)},
                     {"previousMaxSize", HumanReadableSize(maxCurrentSizeBytes, ESizeFormat::SF_BYTES)});
             }
-
         } else if (maxAllowedSizeBytes < static_cast<ui64>(maxCurrentSizeBytes)) {
             ui64 deficit = static_cast<ui64>(maxCurrentSizeBytes) - maxAllowedSizeBytes;
             ui64 change = std::min(increaseBatchSize, deficit);
@@ -144,6 +144,77 @@ private:
 
 } // anonymous namespace
 
+TEvKqp::TCachedLevelTableDataPtr TVectorIndexLevelsCache::Get(const TPathId& tableId, const TString& serializedKeys) {
+    TWriteGuard guard(Lock_);
+
+    TLevelTableCacheKey key{tableId, serializedKeys};
+    auto it = Cache_.Find(key);
+    if (it != Cache_.End()) {
+        Hits_->Inc();
+        return it.Value().Data;
+    }
+    Misses_->Inc();
+    return nullptr;
+}
+
+void TVectorIndexLevelsCache::Put(const TPathId& tableId, const TString& serializedKeys, TEvKqp::TCachedLevelTableDataPtr data) {
+    if (!data) {
+        return;
+    }
+
+    // Check if centroids are sorted by ID (most of the time they are)
+    bool sorted = true;
+    ui64 lastClusterId = 0;
+    for (TConstArrayRef<TCell> row : data->BatchRows) {
+        ui64 clusterId = row[0].AsValue<ui64>();
+        if (clusterId < lastClusterId) {
+            sorted = false;
+            break;
+        }
+        lastClusterId = clusterId;
+    }
+    if (!sorted) {
+        // Reorder only row references; cell data stays in the original pool.
+        std::sort(data->BatchRows.begin(), data->BatchRows.end(),
+            [](TConstArrayRef<TCell> a, TConstArrayRef<TCell> b) {
+                return a[0].AsValue<ui64>() < b[0].AsValue<ui64>();
+            });
+    }
+
+    TWriteGuard guard(Lock_);
+
+    TLevelTableCacheKey key{tableId, serializedKeys};
+
+    if (auto existing = Cache_.FindWithoutPromote(key); existing != Cache_.End()) {
+        return;
+    }
+
+    const size_t bytes = EstimateCachedDataBytes(*data);
+    HasPut_.store(true);
+    if (bytes > MaxCacheBytes_.load()) {
+        return;
+    }
+    Evict(bytes);
+    Cache_.Insert(key, TLevelTableCacheEntry(std::move(data), bytes));
+    BytesTotal_ += bytes;
+    Inserts_->Inc();
+    RefreshGauges();
+}
+
+void TVectorIndexLevelsCache::Evict(ui64 bytesToAdd) {
+    // Byte-cap eviction. The TLRUCache only caps by entry count; with
+    // multi-KB rows (embedding columns) one entry can be megabytes, so
+    // the entry-count cap alone can let total bytes balloon.
+    auto maxBytes = MaxCacheBytes_.load();
+    while (BytesTotal_ + bytesToAdd > maxBytes && Cache_.Size() >= 1) {
+        auto oldest = Cache_.FindOldest();
+        Y_ENSURE(oldest != Cache_.End());
+        BytesTotal_ -= oldest.Value().ByteSize;
+        Cache_.Erase(oldest);
+        Invalidations_->Inc();
+    }
+}
+
 IActor* CreateVectorIndexLevelsCacheMaintainer(
     TIntrusivePtr<TVectorIndexLevelsCache> cache,
     std::shared_ptr<NRm::IKqpResourceManager> rm,
@@ -151,6 +222,5 @@ IActor* CreateVectorIndexLevelsCacheMaintainer(
 {
     return new TVectorIndexLevelsCacheMaintainer(std::move(cache), std::move(rm), initialConfig);
 }
-
 
 } // namespace NKikimr::NKqp

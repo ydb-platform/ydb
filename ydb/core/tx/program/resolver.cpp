@@ -6,7 +6,7 @@ namespace NKikimr::NArrow::NSSA {
 
 TString TSchemaResolverColumnsOnly::GetColumnName(ui32 id, bool required /*= true*/) const {
     auto* column = Schema->GetColumns().GetById(id);
-    AFL_VERIFY(!required || !!column);
+    YDB_LOG_VERIFY(!required || !!column);
     if (column) {
         return column->GetName();
     } else {
@@ -21,6 +21,11 @@ std::optional<ui32> TSchemaResolverColumnsOnly::GetColumnIdOptional(const TStrin
     } else {
         return column->GetId();
     }
+}
+
+bool TSchemaResolverColumnsOnly::IsColumnNotNull(ui32 id) const {
+    auto* column = Schema->GetColumns().GetById(id);
+    return column && column->GetNotNull();
 }
 
 TColumnInfo TSchemaResolverColumnsOnly::GetDefaultColumn() const {

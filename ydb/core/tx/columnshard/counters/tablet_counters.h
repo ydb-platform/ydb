@@ -70,6 +70,41 @@ public:
         return TabletCounters.Percentile()[counter];
     }
 
+    void OnNoTxEnqueued() const {
+        TabletCounters.Simple()[COUNTER_NO_TX_WAITING_COMMIT_BATCHES].Add(1);
+    }
+
+    void OnNoTxCommittedImmediately(ui64 requests) const {
+        IncCounter(COUNTER_NO_TX_COMMITTED_IMMEDIATELY_BATCHES);
+        IncCounter(COUNTER_NO_TX_COMMITTED_REQUESTS, requests);
+    }
+
+    void OnQueuedNoTxFinished(ui64 requests, TDuration latency, bool aborted) const {
+        TabletCounters.Simple()[COUNTER_NO_TX_WAITING_COMMIT_BATCHES].Sub(1);
+        if (!GetValue(COUNTER_NO_TX_WAITING_COMMIT_BATCHES)) {
+            SetCounter(COUNTER_NO_TX_OLDEST_COMMIT_WAIT_MS, 0);
+        }
+        IncCounter(COUNTER_NO_TX_ENQUEUE_TO_COMPLETION, latency);
+        if (aborted) {
+            IncCounter(COUNTER_NO_TX_ABORTED_FROM_QUEUE_BATCHES);
+        } else {
+            IncCounter(COUNTER_NO_TX_COMMITTED_FROM_QUEUE_BATCHES);
+            IncCounter(COUNTER_NO_TX_COMMITTED_REQUESTS, requests);
+        }
+    }
+
+    void OnNoTxRepliesDelayed(ui64 requests) const {
+        TabletCounters.Simple()[COUNTER_NO_TX_WAITING_REPLY_REQUESTS].Add(requests);
+    }
+
+    void OnDelayedNoTxRepliesSent(ui64 requests, TDuration delay) const {
+        TabletCounters.Simple()[COUNTER_NO_TX_WAITING_REPLY_REQUESTS].Sub(requests);
+        if (!GetValue(COUNTER_NO_TX_WAITING_REPLY_REQUESTS)) {
+            SetCounter(COUNTER_NO_TX_OLDEST_REPLY_WAIT_MS, 0);
+        }
+        IncCounter(COUNTER_NO_TX_REPLY_DELAY, delay);
+    }
+
     void OnWriteSuccess(const ui64 blobsWritten, const ui64 bytesWritten) const {
         IncCounter(NColumnShard::COUNTER_OPERATIONS_BLOBS_WRITTEN, blobsWritten);
         IncCounter(NColumnShard::COUNTER_OPERATIONS_BYTES_WRITTEN, bytesWritten);

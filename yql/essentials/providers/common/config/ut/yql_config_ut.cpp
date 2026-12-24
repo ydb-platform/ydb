@@ -17,6 +17,7 @@ public:
     TConfSetting<TString, EConfSettingType::Dynamic> ThirdString;
     TConfSetting<i64, EConfSettingType::Static> StaticInteger;
     TConfSetting<bool, EConfSettingType::Static> StaticBoolean;
+    TConfSetting<bool, EConfSettingType::Dynamic> Boolean;
     TConfSetting<TString, EConfSettingType::Static> OtherStaticString;
     TConfSetting<TString, EConfSettingType::Static> ThirdStaticString;
 };
@@ -166,6 +167,131 @@ Y_UNIT_TEST(StaticPerClusterSettingBasic) {
 } // Y_UNIT_TEST_SUITE(TConfSettingTest)
 
 Y_UNIT_TEST_SUITE(TSettingDispatcherTest) {
+
+Y_UNIT_TEST(TranslatorProjectSettingsAreUnclaimed) {
+    TDispatcherAndSettings<TTestSettings> dispatcher(TStringBuf("test"), {}, /*strictConfigValidation=*/true);
+    dispatcher.SetValidClusters(TVector<TString>{"yson", "YSON", "YsOn", "cluster"});
+    dispatcher.AddSetting("Strict", &TTestSettings::StaticBoolean);
+    UNIT_ASSERT(dispatcher.AcceptsProjectSetting({.Name = "test.Strict", .Value = {"true"}}));
+    UNIT_ASSERT(dispatcher.AcceptsProjectSetting({.Name = "cluster.Strict", .Value = {"true"}}));
+    TProjectSettings settings;
+    for (const TString& name : {"Strict", "yson.Strict", "YSON.Strict", "YsOn.Strict"}) {
+        UNIT_ASSERT(!dispatcher.AcceptsProjectSetting({.Name = name, .Value = {"true"}}));
+        settings.AddPragma(name, "true");
+    }
+    dispatcher.ApplyProjectSettings(settings);
+    UNIT_ASSERT(!dispatcher.StaticBoolean.Get());
+}
+
+Y_UNIT_TEST(ProjectSettingsPreserveOrder) {
+    for (bool providerFirst : {false, true}) {
+        TDispatcherAndSettings<TTestSettings> dispatcher(TStringBuf("test"), {}, /*strictConfigValidation=*/true);
+        dispatcher.SetValidClusters(TVector<TString>{"cluster"});
+        dispatcher.AddSetting("MySetting", &TTestSettings::MySetting);
+        TProjectSettings settings;
+        settings.AddPragma(providerFirst ? "test.MySetting" : "cluster.MySetting", "first");
+        settings.AddPragma(providerFirst ? "cluster.MySetting" : "test.MySetting", "last");
+        dispatcher.ApplyProjectSettings(settings);
+        UNIT_ASSERT_VALUES_EQUAL(dispatcher.MySetting.Get("cluster").GetRef(), "last");
+        UNIT_ASSERT_VALUES_EQUAL(dispatcher.MySetting.Get(ALL_CLUSTERS).GetRef(), providerFirst ? "first" : "last");
+    }
+}
+
+Y_UNIT_TEST(ProjectProviderPrefixTakesPrecedenceOverClusterName) {
+    TDispatcherAndSettings<TTestSettings> dispatcher(TStringBuf("test"), {}, /*strictConfigValidation=*/true);
+    dispatcher.SetValidClusters(TVector<TString>{"test"});
+    dispatcher.AddSetting("StaticBoolean", &TTestSettings::StaticBoolean);
+    TProjectSettings settings;
+    settings.AddPragma("test.StaticBoolean", "true");
+    dispatcher.ApplyProjectSettings(settings);
+    UNIT_ASSERT(dispatcher.StaticBoolean.Get().GetRef());
+}
+
+Y_UNIT_TEST(ProjectSettingsValidationMessages) {
+    TDispatcherAndSettings<TTestSettings> dispatcher(TStringBuf("test"), {}, /*strictConfigValidation=*/true);
+    dispatcher.AddSetting("Integer", &TTestSettings::Integer);
+    TProjectSettings unknown;
+    unknown.AddPragma("test.Unknown", "value");
+    dispatcher.ApplyProjectSettings(unknown);
+    UNIT_ASSERT(!dispatcher.AcceptsProjectSetting(unknown.Pragmas.front()));
+    TProjectSettings multipleValues;
+    multipleValues.AddPragma("test.Integer", TVector<TString>{"1", "2"});
+    UNIT_ASSERT_EXCEPTION_CONTAINS(dispatcher.ApplyProjectSettings(multipleValues), TErrorException,
+                                   "Too many values for project setting: test.Integer; expected at most one value");
+}
+
+Y_UNIT_TEST(MalformedProjectSettingNamesAreUnclaimed) {
+    for (bool strict : {false, true}) {
+        TDispatcherAndSettings<TTestSettings> dispatcher(TStringBuf("test"), {}, strict);
+        dispatcher.AddSetting("Integer", &TTestSettings::Integer);
+        dispatcher.Integer[ALL_CLUSTERS] = 42;
+        for (const auto& name : {"test.Bad__Name", "test.A_B_C_D_E_F"}) {
+            TProjectSettings settings;
+            settings.AddPragma(name, "1");
+            dispatcher.ApplyProjectSettings(settings);
+            UNIT_ASSERT(!dispatcher.AcceptsProjectSetting(settings.Pragmas.front()));
+            UNIT_ASSERT_VALUES_EQUAL(dispatcher.Integer.Get(ALL_CLUSTERS).GetRef(), 42);
+        }
+    }
+}
+
+Y_UNIT_TEST(ProjectSettingsWithoutValueUseEmptyString) {
+    for (bool strict : {false, true}) {
+        for (const TString& prefix : {"test", "cluster"}) {
+            for (const TVector<TString>& values : {TVector<TString>{}, TVector<TString>{""}}) {
+                TDispatcherAndSettings<TTestSettings> dispatcher(TStringBuf("test"), {}, strict);
+                dispatcher.SetValidClusters(TVector<TString>{"cluster"});
+                dispatcher.AddSetting("Boolean", &TTestSettings::Boolean);
+                dispatcher.AddSetting("String", &TTestSettings::MySetting);
+                dispatcher.Boolean[ALL_CLUSTERS] = false;
+                dispatcher.MySetting[ALL_CLUSTERS] = "initial";
+                TProjectSettings settings;
+                settings.AddPragma(prefix + ".Boolean", values);
+                settings.AddPragma(prefix + ".String", values);
+                dispatcher.ApplyProjectSettings(settings);
+                UNIT_ASSERT(dispatcher.Boolean.Get("cluster").GetRef());
+                UNIT_ASSERT_VALUES_EQUAL(dispatcher.MySetting.Get("cluster").GetRef(), "");
+                if (prefix == "cluster") {
+                    UNIT_ASSERT(!dispatcher.Boolean.Get("other").GetRef());
+                    UNIT_ASSERT_VALUES_EQUAL(dispatcher.MySetting.Get("other").GetRef(), "initial");
+                }
+            }
+        }
+    }
+}
+
+Y_UNIT_TEST(ProjectSettingsDefineRestoreDefaults) {
+    TDispatcherAndSettings<TTestSettings> dispatcher(TStringBuf("test"), {}, /*strictConfigValidation=*/true);
+    dispatcher.AddSetting("StaticBoolean", &TTestSettings::StaticBoolean);
+    dispatcher.StaticBoolean[ALL_CLUSTERS] = false;
+    TProjectSettings settings;
+    settings.AddPragma("test.StaticBoolean", TVector<TString>{});
+
+    dispatcher.ApplyProjectSettings(settings);
+    UNIT_ASSERT(dispatcher.StaticBoolean.Get().GetRef());
+    dispatcher.FreezeDefaults();
+    dispatcher.Dispatch(ALL_CLUSTERS, "StaticBoolean", TString("false"),
+                        ISettingDispatcher::EStage::STATIC, GetDefaultErrorCallback());
+    UNIT_ASSERT(!dispatcher.StaticBoolean.Get().GetRef());
+    dispatcher.Restore();
+    UNIT_ASSERT(dispatcher.StaticBoolean.Get().GetRef());
+}
+
+Y_UNIT_TEST(ProjectSettingsInvalidValuesRespectStrictValidation) {
+    for (bool strict : {false, true}) {
+        TDispatcherAndSettings<TTestSettings> dispatcher(TStringBuf("test"), {}, strict);
+        dispatcher.AddSetting("Integer", &TTestSettings::Integer);
+        dispatcher.Integer[ALL_CLUSTERS] = 42;
+        TProjectSettings settings;
+        settings.AddPragma("test.Integer", "invalid");
+        if (strict) {
+            UNIT_ASSERT_EXCEPTION(dispatcher.ApplyProjectSettings(settings), TErrorException);
+        } else {
+            dispatcher.ApplyProjectSettings(settings);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(dispatcher.Integer.Get("cluster").GetRef(), 42);
+    }
+}
 
 Y_UNIT_TEST(AddAndDispatchConfig) {
     TDispatcherAndSettings<TTestSettings> dispatcher;
@@ -532,17 +658,29 @@ Y_UNIT_TEST(DeprecatedSettingCustomMessage) {
 
 Y_UNIT_TEST(EnumerateSkipsDeprecatedAndUnderscoreNames) {
     TDispatcherAndSettings<TTestSettings> dispatcher;
-    dispatcher.AddSetting("Normal", &TTestSettings::MySetting);
+    size_t validations = 0;
+    dispatcher.AddSetting("Normal", &TTestSettings::MySetting).Validator([&](const TTestSettings&, const TString&, const TString&) {
+        ++validations;
+    });
     dispatcher.AddSetting("DeprecatedOne", &TTestSettings::OtherString).Deprecated();
     dispatcher.AddSetting("_HiddenInternal", &TTestSettings::ThirdString);
 
+    dispatcher.AddSetting("Required", &TTestSettings::OtherString).NonEmpty();
     TVector<TString> names;
-    dispatcher.Enumerate([&](std::string_view name) { names.emplace_back(name); });
+    const auto& constDispatcher = dispatcher;
+    constDispatcher.Enumerate([&](std::string_view name) { names.emplace_back(name); });
+    UNIT_ASSERT_VALUES_EQUAL(names, (TVector<TString>{"Normal", "Required"}));
+    UNIT_ASSERT_VALUES_EQUAL(validations, 0U);
 
-    UNIT_ASSERT(Find(names, "Normal") != names.end());
-    UNIT_ASSERT(Find(names, "DeprecatedOne") == names.end());
-    UNIT_ASSERT(Find(names, "_HiddenInternal") == names.end());
-    UNIT_ASSERT_VALUES_EQUAL(1U, names.size());
+    TMap<TString, bool> settings;
+    dispatcher.Enumerate([&](std::string_view name, bool acceptsOmittedValue) {
+        settings.emplace(TString(name), acceptsOmittedValue);
+    });
+
+    UNIT_ASSERT_VALUES_EQUAL(2U, settings.size());
+    UNIT_ASSERT(settings.at("Normal"));
+    UNIT_ASSERT(!settings.at("Required"));
+    UNIT_ASSERT_VALUES_EQUAL(validations, 1U);
 }
 
 Y_UNIT_TEST(ValidClustersManagement) {

@@ -8,6 +8,37 @@
 namespace NKikimr {
 namespace NHive {
 
+bool TReassignOperation::FilterChannels(const TTabletStorageInfo& storage) {
+    if (!SourceGroupId && !SourceStoragePool) {
+        return true;
+    }
+    TVector<ui32> channels;
+    TVector<ui32> groups;
+    for (size_t i = 0; i < TabletChannels.size(); ++i) {
+        const auto channelId = TabletChannels[i];
+        const auto channel = FindIf(storage.Channels, [channelId](const auto& channel) {
+            return channel.Channel == channelId;
+        });
+        if (channel == storage.Channels.end()) {
+            continue;
+        }
+        if (SourceStoragePool && channel->StoragePool != SourceStoragePool) {
+            continue;
+        }
+        const auto* latest = channel->LatestEntry();
+        if (!latest || (SourceGroupId && latest->GroupID != SourceGroupId)) {
+            continue;
+        }
+        channels.push_back(channelId);
+        if (!ForcedGroups.empty()) {
+            groups.push_back(ForcedGroups[i]);
+        }
+    }
+    TabletChannels = std::move(channels);
+    ForcedGroups = std::move(groups);
+    return !TabletChannels.empty();
+}
+
 TString ETabletStateName(ETabletState value) {
     switch (value) {
     case ETabletState::Unknown: return "Unknown";
@@ -42,6 +73,8 @@ TString EBalancerTypeName(EBalancerType value) {
         case EBalancerType::SpreadNeighbours: return "Spread";
         case EBalancerType::Manual: return "Manual";
         case EBalancerType::Storage: return "Storage";
+        case EBalancerType::ScatterNamed: return "Named";
+        case EBalancerType::ScatterDataCenter: return "DataCenter";
     }
 }
 
@@ -129,15 +162,18 @@ bool TNodeFilter::IsAllowedDataCenter(TDataCenterId dc) const {
 }
 
 bool TNodeFilter::IsAllowedPile(TBridgePileId pile) const {
-    if (MustBePrimaryPile) {
-        return Hive->IsPrimaryPile(pile);
-    } else {
-        const auto* pileInfo = Hive->FindPile(pile);
-        if (!pileInfo) {
-            return false;
-        }
-        return pileInfo->State == NKikimrBridge::TClusterState::SYNCHRONIZED;
+    if (BackupPileId) {
+        const auto* pileInfo = Hive->FindBackupPile(BackupPileId, BackupPileAddedGeneration);
+        return pile == BackupPileId && pileInfo && NBridge::PileStateTraits(pileInfo->State).AllowsConnection;
     }
+    if (MustBePrimaryPile && Hive->GetBridgeTabletPlacement() == NKikimrConfig::THiveConfig::PRIMARY_PILE_ONLY) {
+        return Hive->IsPrimaryPile(pile);
+    }
+    if (Hive->IsPrimaryPile(pile)) {
+        return true; // the pile being promoted must be allowed even before it becomes synchronized
+    }
+    const auto* pileInfo = Hive->FindPile(pile);
+    return pileInfo && pileInfo->State == NKikimrBridge::TClusterState::SYNCHRONIZED;
 }
 
 TMetrics& TMetrics::operator+=(const TMetrics& other) {
@@ -150,6 +186,7 @@ TMetrics& TMetrics::operator+=(const TMetrics& other) {
     WriteThroughput += other.WriteThroughput;
     ReadIops += other.ReadIops;
     WriteIops += other.WriteIops;
+    NamedResources.Add(other.NamedResources);
     return *this;
 }
 
@@ -185,6 +222,7 @@ void TMetrics::ToProto(NKikimrTabletBase::TMetrics* proto) const {
     proto->MutableGroupWriteThroughput()->Assign(GroupWriteThroughput.begin(), GroupWriteThroughput.end());
     proto->MutableGroupReadIops()->Assign(GroupReadIops.begin(), GroupReadIops.end());
     proto->MutableGroupWriteIops()->Assign(GroupWriteIops.begin(), GroupWriteIops.end());
+    NamedResources.ToProto(proto->MutableNamedResources());
 }
 
 template <typename K, typename V>

@@ -10,7 +10,8 @@ import fnmatch
 import os
 import os.path
 import ssl
-from google.protobuf import text_format
+from google.protobuf import json_format, text_format
+from ydb.public.api.protos.annotations import sensitive_pb2
 from argparse import FileType
 from functools import wraps
 from inspect import signature
@@ -585,7 +586,7 @@ def invoke_grpc(
         ('grpc.max_receive_message_length', 256 << 20),  # 256 MiB
     ]
     if connection_params.debug:
-        p = ', '.join('<<< %s >>>' % text_format.MessageToString(param, as_one_line=True) for param in params)
+        p = ', '.join('<<< %s >>>' % text_format.MessageToString(_bsc_request_for_display(param), as_one_line=True) for param in params)
         print('INFO: issuing %s(%s) @%s:%d protocol %s' % (func, p, endpoint.host, endpoint.grpc_port,
               endpoint.protocol), file=sys.stderr)
 
@@ -672,15 +673,46 @@ def fetch_storage_state(storage_pools=False, groups=False, vdisks=False, pdisks=
     return result
 
 
+def _bsc_request_for_display(request):
+    if not isinstance(request, (kikimr_msgbus.TBlobStorageConfigRequest, kikimr_bsconfig.TConfigRequest)):
+        return request
+
+    def clear_sensitive(msg):
+        for field, value in msg.ListFields():
+            if field.GetOptions().Extensions[sensitive_pb2.sensitive]:
+                msg.ClearField(field.name)
+            elif field.message_type is not None:
+                if field.label == field.LABEL_REPEATED:
+                    if field.message_type.GetOptions().map_entry:
+                        value = value.values()
+                    for item in value:
+                        if hasattr(item, 'ListFields'):
+                            clear_sensitive(item)
+                else:
+                    clear_sensitive(value)
+
+    result = type(request)()
+    result.CopyFrom(request)
+    result.DiscardUnknownFields()
+    clear_sensitive(result)
+    return result
+
+
+def parse_s3_settings(data, message):
+    try:
+        json_format.Parse(data, message)
+    except json_format.ParseError:
+        # The protobuf parser can include the submitted value in its error.
+        raise QueryError('Invalid S3 settings JSON') from None
+
+
 def invoke_grpc_bsc_request(request, endpoint=None):
     bs_request = kikimr_msgbus.TBlobStorageConfigRequest(Domain=connection_params.domain, Request=request)
     if connection_params.token is not None:
         bs_request.SecurityToken = connection_params.token
     bs_response = invoke_grpc('BlobStorageConfig', bs_request, endpoint=endpoint)
     if bs_response.Status != 1:
-        # remove security token from error message
-        bs_request.SecurityToken = ''
-        request_s = text_format.MessageToString(bs_request, as_one_line=True)
+        request_s = text_format.MessageToString(_bsc_request_for_display(bs_request), as_one_line=True)
         response_s = text_format.MessageToString(bs_response, as_one_line=True)
         raise QueryError('Failed to gRPC-query blob storage controller; request: %s; response: %s' % (request_s, response_s))
     return bs_response.BlobStorageConfigResponse
@@ -845,6 +877,8 @@ def create_bsc_request(args):
         request.AllowUnusableDisks = True
     if hasattr(args, 'ignore_degraded_group_check') and args.ignore_degraded_group_check:
         request.IgnoreDegradedGroupsChecks = True
+    if hasattr(args, 'treat_phantoms_only_vdisks_as_working') and args.treat_phantoms_only_vdisks_as_working:
+        request.TreatPhantomsOnlyVDisksAsWorking = True
     if hasattr(args, 'ignore_disintegrated_group_check') and args.ignore_disintegrated_group_check:
         request.IgnoreDisintegratedGroupsChecks = args.ignore_disintegrated_group_check
     if hasattr(args, 'ignore_failure_model_group_check') and args.ignore_failure_model_group_check:
@@ -1038,37 +1072,62 @@ def deserialize_fail_domain(s):
     return res
 
 
+PDISK_FILTER_PROPERTIES = ('Type', 'SharedWithOs', 'ReadCentric', 'Kind', 'Location')
+PDISK_FILTER_LEGACY_LOCATION_FIELDS = ('DataCenterNum', 'RoomNum', 'RackNum', 'BodyNum', 'Body')
+
+
+def pdisk_filter_is_supported(pdisk_filter, *, require_type=True):
+    # Mirror the controller: a branch is usable only when every required property is fully understood, no property
+    # repeats and Location uses the current string fields. Only the configured filters require Type.
+    seen = set()
+    for prop in pdisk_filter.Property:
+        known = type(prop)()
+        known.CopyFrom(prop)
+        known.DiscardUnknownFields()  # Recursive, including unknown Location subfields.
+        if known != prop:
+            return False
+        name = prop.WhichOneof('Property')
+        if name not in PDISK_FILTER_PROPERTIES or name in seen:
+            return False
+        seen.add(name)
+        if name == 'Type' and prop.Type not in EPDiskType.values():
+            return False  # A device type from a newer version; proto3 keeps it in the field, not in unknown fields.
+        if name == 'Location' and any(prop.Location.HasField(field) for field in PDISK_FILTER_LEGACY_LOCATION_FIELDS):
+            return False
+    return not require_type or 'Type' in seen
+
+
 def pdisk_matches_storage_pool(pdisk, sp, location=None):
     if pdisk.BoxId != sp.BoxId:
         return False
 
-    for pdisk_filter in sp.PDiskFilter:
+    def matches(pdisk_filter, *, require_type):
+        if not pdisk_filter_is_supported(pdisk_filter, require_type=require_type):
+            return False
         for prop in pdisk_filter.Property:
             if prop.HasField('Type'):
                 if prop.Type != pdisk.Type:
-                    break
+                    return False
             elif prop.HasField('SharedWithOs'):
                 if prop.SharedWithOs != convert_tristate_bool(pdisk.SharedWithOs):
-                    break
+                    return False
             elif prop.HasField('ReadCentric'):
                 if prop.ReadCentric != convert_tristate_bool(pdisk.ReadCentric):
-                    break
+                    return False
             elif prop.HasField('Kind'):
                 if prop.Kind != pdisk.Kind:
-                    break
+                    return False
             elif prop.HasField('Location'):
-                if location is None or not all(
-                    location.HasField(field.name) and getattr(location, field.name) == value
+                if not all(
+                    location is not None and location.HasField(field.name) and getattr(location, field.name) == value
                     for field, value in prop.Location.ListFields()
                 ):
-                    break
-            else:
-                print('ERROR: unknown property in StoragePool filter', file=sys.stderr)
-                sys.exit(1)
-        else:
-            return True
+                    return False
+        return True
 
-    return False
+    if not any(matches(f, require_type=True) for f in sp.PDiskFilter):
+        return False
+    return all(any(matches(f, require_type=False) for f in group.Filters) for group in sp.AdditionalPDiskFilters)
 
 
 def select_groups(base_config, group_ids=None):
@@ -1489,6 +1548,9 @@ def add_allow_unusable_pdisks_option(p):
 
 def add_ignore_degraded_group_check_option(p):
     p.add_argument('--ignore-degraded-group-check', action='store_true', help='Ignore results of DEGRADED group checks')
+    p.add_argument('--treat-phantoms-only-vdisks-as-working', action='store_true',
+                   help='Treat REPLICATING VDisks with only phantom-like blobs remaining as working ones in group checks; '
+                        'use only when these blobs are known to be phantoms')
 
 
 def add_ignore_disintegrated_group_check_option(p):
@@ -1543,7 +1605,9 @@ def print_result(format: str, status: str, description: str = None, file=None):
 
 def print_request_result(args, request, response):
     success = is_successful_bsc_response(response)
-    error_reason = 'Request has failed: \n{0}\n{1}\n'.format(request, response)
+    error_reason = None
+    if not success:
+        error_reason = 'Request has failed: \n{0}\n{1}\n'.format(_bsc_request_for_display(request), response)
     print_status(args, success, error_reason)
 
 

@@ -223,7 +223,7 @@ class TRealBlockDevice : public IBlockDevice {
     private:
         TRealBlockDevice &Device;
         const size_t MaxQueuedActions;
-        TAtomic SeqnoL7 = 0;
+        TAtomic SeqnoL7 = 1;
     };
 
     class TSubmitThreadBase : public TPDiskSimpleThread {
@@ -443,6 +443,11 @@ class TRealBlockDevice : public IBlockDevice {
         ui64 MergedActualNs = 0;
 
         TCompletionAction* WaitingNoops[MaxWaitingNoops] = {nullptr};
+        // The first failed completion that its action cannot handle, that is one that moves the device to the error
+        // state (failed reads are handled per request and are not counted). Flush actions released after it fail too:
+        // a chunk or log write answers through the flush action of its last buffer only, so an earlier failed buffer
+        // of the same write has no other way to fail it.
+        TString FailedCompletionReason;
         TRealBlockDevice &Device;
         std::shared_ptr<TPDiskCtx> &PCtx;
 
@@ -494,6 +499,9 @@ class TRealBlockDevice : public IBlockDevice {
 
             TCompletionAction *completionAction = static_cast<TCompletionAction*>(op->GetCookie());
             FillCompletionAction(completionAction, op, event->Result);
+            if (event->Result != EIoResult::Ok && !completionAction->CanHandleResult() && !FailedCompletionReason) {
+                FailedCompletionReason = completionAction->ErrorReason;
+            }
             completionAction->GetTime = eventGotAtCycle;
             LWTRACK(PDiskDeviceGetFromDevice, completionAction->Orbit);
             if (completionAction->FlushAction) {
@@ -589,6 +597,11 @@ class TRealBlockDevice : public IBlockDevice {
                     LWTRACK(PDiskDeviceGetFromWaiting, WaitingNoops[i]->Orbit);
                     double durationMs = HPMilliSecondsFloat(HPNow() - WaitingNoops[i]->GetTime);
                     Device.Mon.DeviceFlushDuration.Increment(durationMs);
+                    if (FailedCompletionReason && WaitingNoops[i]->Result == EIoResult::Ok) {
+                        WaitingNoops[i]->SetResult(EIoResult::IOError);
+                        WaitingNoops[i]->SetErrorReason(TStringBuilder() << " an earlier device operation failed,"
+                                << FailedCompletionReason);
+                    }
                     Device.CompletionThreads->Schedule(WaitingNoops[i]);
                     WaitingNoops[i] = nullptr;
                 }
@@ -1303,7 +1316,7 @@ protected:
         QuitCounter.BlockB();
         TString fullInfo = TStringBuilder() << IoContext->GetPDiskInfo() << info;
         if (PCtx) {
-            PCtx->ActorSystem->Send(PCtx->PDiskActor, new TEvDeviceError(fullInfo));
+            PCtx->ActorSystem->Send(PCtx->PDiskActor, NActors::NewEvent<TEvDeviceError>(fullInfo));
         } else {
             Y_FAIL_S(fullInfo);
         }
@@ -1469,7 +1482,7 @@ class TCachedBlockDevice : public TRealBlockDevice {
             if (currentIt == CurrentReads.end()) {
                 auto ptr = std::make_shared<TCachedReadCompletion>(*this, read.Data, read.Size, read.Offset, read.ReqId);
                 CurrentReads[read.Offset] = ptr;
-                PCtx->ActorSystem->Send(PCtx->PDiskActor, new TEvReadLogContinue(read.Data, read.Size, read.Offset, ptr, read.ReqId));
+                PCtx->ActorSystem->Send(PCtx->PDiskActor, NActors::NewEvent<TEvReadLogContinue>(read.Data, read.Size, read.Offset, ptr, read.ReqId));
                 ReadsInFly++;
                 if (ReadsInFly >= MaxReadsInFly) {
                     return;

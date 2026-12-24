@@ -1,17 +1,61 @@
+#include "defs.h"
 #include "mkql_alloc.h"
+#ifndef MKQL_DISABLE_UDF_SERVICE_DISPATCH
+    #include "mkql_udf_service.h"
+#endif
 
 #include <yql/essentials/public/udf/udf_value.h>
-
-#include <arrow/memory_pool.h>
 
 #include <util/system/align.h>
 #include <util/generic/scope.h>
 
-#include <tuple>
+namespace NKikimr {
+
+namespace {
+
+arrow::MemoryPool* ArrowAllocator = nullptr;
+
+} // namespace
+
+void SetArrowAllocator(arrow::MemoryPool* allocator) {
+    // TODO: check that we didn't already used the MKQL allocator
+    MKQL_ENSURE(allocator, "Arrow allocator must not be null");
+    MKQL_ENSURE(!ArrowAllocator || ArrowAllocator == allocator, "Arrow allocator is already set to a different pool");
+    ArrowAllocator = allocator;
+}
+
+arrow::MemoryPool* GetArrowAllocator() {
+    return ArrowAllocator;
+}
+
+} // namespace NKikimr
 
 namespace NKikimr::NMiniKQL {
 
 namespace {
+
+arrow::MemoryPool* GetArrowAllocatorForAllocation() {
+    if (auto* pool = GetArrowAllocator(); pool) {
+        return pool;
+    }
+    return IsDefaultAllocatorUsed() ? arrow::default_memory_pool() : nullptr;
+}
+
+void ValidateAllocatorApi(const TAllocatorApiV1* allocatorApi) {
+#if MKQL_ALLOCATOR_MODE == MKQL_ALLOCATOR_MODE_NATIVE_ONLY
+    MKQL_ENSURE(!allocatorApi, "This MiniKQL build only supports native allocation");
+#elif MKQL_ALLOCATOR_MODE == MKQL_ALLOCATOR_MODE_API_ONLY
+    MKQL_ENSURE(allocatorApi, "This MiniKQL build requires an allocator API");
+#endif
+    if (!allocatorApi) {
+        return;
+    }
+    MKQL_ENSURE(allocatorApi->Version == 1, "Unsupported allocator API version: " << allocatorApi->Version);
+    MKQL_ENSURE(allocatorApi->Size >= sizeof(TAllocatorApiV1), "Incomplete allocator API table");
+    MKQL_ENSURE(allocatorApi->Allocate && allocatorApi->Free, "Allocator API requires allocation and free callbacks");
+    MKQL_ENSURE(allocatorApi->Acquire && allocatorApi->Release, "Allocator API requires scope callbacks");
+    MKQL_ENSURE(allocatorApi->OnException, "Allocator API requires exception callback");
+}
 
 // NOLINTNEXTLINE(modernize-avoid-c-arrays)
 ui8 ZeroSizeObject alignas(ArrowAlignment)[0];
@@ -25,21 +69,31 @@ Y_POD_THREAD(TAllocState*) TlsAllocState;
 TAllocPageHeader TAllocState::EmptyPageHeader = {.Capacity = 0, .Offset = 0, .UseCount = 0, .Deallocated = 0, .MyAlloc = nullptr, .Link = nullptr};
 TAllocState::TCurrentPages TAllocState::EmptyCurrentPages = {&TAllocState::EmptyPageHeader, &TAllocState::EmptyPageHeader};
 
-void TAllocState::TListEntry::Link(TAllocState::TListEntry* root) noexcept {
-    Left = root;
-    Right = root->Right;
-    Right->Left = Left->Right = this;
+template <bool TagLeft>
+void TAllocState::TListEntryImpl<TagLeft>::Link(TListEntryImpl* root) noexcept {
+    SetLeft(root);
+    Right_ = root->Right_;
+    Right_->SetLeft(this);
+    root->Right_ = this;
 }
 
-void TAllocState::TListEntry::Unlink() noexcept {
-    std::tie(Right->Left, Left->Right) = std::make_pair(Left, Right);
+template <bool TagLeft>
+void TAllocState::TListEntryImpl<TagLeft>::Unlink() noexcept {
+    auto* left = GetLeft();
+    Right_->SetLeft(left);
+    left->Right_ = Right_;
     Clear();
 }
 
-TAllocState::TAllocState(const TSourceLocation& location, const NKikimr::TAlignedPagePoolCounters& counters)
+template class TAllocState::TListEntryImpl<false>;
+template class TAllocState::TListEntryImpl<true>;
+
+TAllocState::TAllocState(const TSourceLocation& location, const NKikimr::TAlignedPagePoolCounters& counters,
+                         const TAllocatorApiV1* allocatorApi)
     : TAlignedPagePool(location, counters)
+    , AllocatorApi((ValidateAllocatorApi(allocatorApi), allocatorApi ? *allocatorApi : TAllocatorApiV1{}))
 #ifndef NDEBUG
-    , DefaultMemInfo(MakeIntrusive<TMemoryUsageInfo>("default"))
+    , DefaultMemInfo(MakeIntrusive<TMemoryUsageHolder>("default"))
 #endif
     , CurrentPAllocList(&GlobalPAllocList)
 {
@@ -52,9 +106,9 @@ TAllocState::TAllocState(const TSourceLocation& location, const NKikimr::TAligne
     ArrowBlocksRoot.InitLinks();
 }
 
-void TAllocState::CleanupPAllocList(TListEntry* root) {
-    for (auto curr = root->Right; curr != root;) {
-        auto next = curr->Right;
+void TAllocState::CleanupPAllocList(TPAllocListEntry* root) {
+    for (auto curr = root->GetRight(); curr != root;) {
+        auto next = curr->GetRight();
         auto size = ((TMkqlPAllocHeader*)curr)->Size;
         auto fullSize = size + sizeof(TMkqlPAllocHeader);
         MKQLFreeWithSize(curr, fullSize, EMemorySubPool::Default); // may free items from OffloadedBlocksRoot
@@ -65,8 +119,8 @@ void TAllocState::CleanupPAllocList(TListEntry* root) {
 }
 
 void TAllocState::CleanupArrowList(TListEntry* root) {
-    for (auto curr = root->Right; curr != root;) {
-        auto next = curr->Right;
+    for (auto curr = root->GetRight(); curr != root;) {
+        auto next = curr->GetRight();
         auto* header = (TMkqlArrowHeader*)curr;
         const auto fullSize = header->Size + sizeof(TMkqlArrowHeader);
 
@@ -85,7 +139,7 @@ void TAllocState::CleanupArrowList(TListEntry* root) {
                 break;
 
             case EMkqlArrowPageKind::DefaultPoolBlock: {
-                auto pool = arrow::default_memory_pool();
+                auto pool = GetArrowAllocatorForAllocation();
                 Y_ABORT_UNLESS(pool);
                 NYql::NUdf::SanitizerMakeRegionAccessible(header, fullSize);
                 pool->Free(reinterpret_cast<uint8_t*>(header), static_cast<int64_t>(fullSize));
@@ -117,8 +171,8 @@ void TAllocState::KillAllBoxed() {
 
     {
         const auto root = &OffloadedBlocksRoot;
-        for (auto curr = root->Right; curr != root;) {
-            auto next = curr->Right;
+        for (auto curr = root->GetRight(); curr != root;) {
+            auto next = curr->GetRight();
             free(curr);
             curr = next;
         }
@@ -204,12 +258,24 @@ void TAllocState::UnlockObject(::NKikimr::NUdf::TUnboxedValuePod value) {
 }
 
 void TScopedAlloc::Acquire() {
+    if (MyState_.UsesAllocatorApi() && !AttachedCount_) {
+        const auto& allocatorApi = MyState_.AllocatorApi;
+        allocatorApi.Acquire(allocatorApi.Context);
+    }
+    if (UsesNativeParent_) {
+        ++AttachedCount_;
+        return;
+    }
     if (!AttachedCount_) {
         if (PrevState_) {
             PgReleaseThreadContext(PrevState_->MainContext);
         }
         PrevState_ = TlsAllocState;
         TlsAllocState = &MyState_;
+#ifndef MKQL_DISABLE_UDF_SERVICE_DISPATCH
+        UdfSymbolsExchange_ = GetUdfServiceSymbolsExchange();
+        PreviousUdfSymbols_ = UdfSymbolsExchange_(&GetUdfServiceSymbols());
+#endif
         PgAcquireThreadContext(MyState_.MainContext);
     } else {
         Y_ABORT_UNLESS(TlsAllocState == &MyState_, "Mismatch allocator in thread");
@@ -219,6 +285,10 @@ void TScopedAlloc::Acquire() {
 
 void TScopedAlloc::Release() {
     if (AttachedCount_ && --AttachedCount_ == 0) {
+        if (UsesNativeParent_) {
+            MyState_.AllocatorApi.Release(MyState_.AllocatorApi.Context);
+            return;
+        }
         Y_ABORT_UNLESS(TlsAllocState == &MyState_, "Mismatch allocator in thread");
         PgReleaseThreadContext(MyState_.MainContext);
         TlsAllocState = PrevState_;
@@ -226,6 +296,14 @@ void TScopedAlloc::Release() {
             PgAcquireThreadContext(PrevState_->MainContext);
         }
         PrevState_ = nullptr;
+#ifndef MKQL_DISABLE_UDF_SERVICE_DISPATCH
+        UdfSymbolsExchange_(PreviousUdfSymbols_);
+        UdfSymbolsExchange_ = nullptr;
+        PreviousUdfSymbols_ = nullptr;
+#endif
+        if (MyState_.UsesAllocatorApi()) {
+            MyState_.AllocatorApi.Release(MyState_.AllocatorApi.Context);
+        }
     }
 }
 
@@ -348,7 +426,8 @@ void* MKQLArrowAllocateImpl(ui64 size) {
         return reinterpret_cast<void*>(ZeroSizeObject);
     }
 
-    if (!TAllocState::IsDefaultArrowAllocatorUsed()) {
+    auto* pool = GetArrowAllocatorForAllocation();
+    if (pool == nullptr) {
         if (size <= ArrowSizeForArena) {
             return MKQLArrowAllocateOnArena(size);
         }
@@ -362,9 +441,7 @@ void* MKQLArrowAllocateImpl(ui64 size) {
     }
 
     void* ptr;
-    if (TAllocState::IsDefaultArrowAllocatorUsed()) {
-        auto pool = arrow::default_memory_pool();
-        Y_ENSURE(pool);
+    if (pool != nullptr) {
         uint8_t* res;
         if (!pool->Allocate(fullSize, &res).ok()) {
             // NOLINTNEXTLINE(hicpp-exception-baseclass)
@@ -378,7 +455,7 @@ void* MKQLArrowAllocateImpl(ui64 size) {
 
     auto* header = (TMkqlArrowHeader*)ptr;
     NYql::NUdf::SanitizerMakeRegionAccessible(header, sizeof(TMkqlArrowHeader));
-    header->Kind = TAllocState::IsDefaultArrowAllocatorUsed() ? EMkqlArrowPageKind::DefaultPoolBlock : EMkqlArrowPageKind::MkqlPoolBlock;
+    header->Kind = pool != nullptr ? EMkqlArrowPageKind::DefaultPoolBlock : EMkqlArrowPageKind::MkqlPoolBlock;
     header->Size = size;
     header->Offset = 0;
     header->UseCount = 0;
@@ -423,7 +500,7 @@ void MKQLArrowFreeImpl(const void* mem, ui64 size) {
         return;
     }
 
-    if (!TAllocState::IsDefaultArrowAllocatorUsed()) {
+    if (GetArrowAllocator() == nullptr && !IsDefaultAllocatorUsed()) {
         if (size <= ArrowSizeForArena) {
             MKQLArrowFreeOnArena(mem);
             return;
@@ -447,7 +524,7 @@ void MKQLArrowFreeImpl(const void* mem, ui64 size) {
     }
 
     if (fromDefaultPool) {
-        auto pool = arrow::default_memory_pool();
+        auto pool = GetArrowAllocatorForAllocation();
         Y_ABORT_UNLESS(pool);
         NYql::NUdf::SanitizerMakeRegionAccessible(reinterpret_cast<void*>(header), fullSize);
         pool->Free(reinterpret_cast<uint8_t*>(header), static_cast<int64_t>(fullSize));
@@ -496,7 +573,7 @@ void MKQLArrowUntrack(const void* mem) {
     // this buffer shrinks original capacity and if it's too small it may wrongly choose the branch for arena page untracking.
     auto it = state->ArrowBuffers.find(mem);
     if (it == state->ArrowBuffers.end()) {
-        if (!TAllocState::IsDefaultArrowAllocatorUsed()) {
+        if (GetArrowAllocator() == nullptr && !IsDefaultAllocatorUsed()) {
             auto* page = (TMkqlArrowHeader*)TAllocState::GetPageStart(mem);
 
             auto it = state->ArrowBuffers.find(page);

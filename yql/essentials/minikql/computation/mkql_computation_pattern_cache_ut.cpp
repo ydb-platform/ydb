@@ -1,6 +1,4 @@
 #include "library/cpp/threading/local_executor/local_executor.h"
-#include "yql/essentials/minikql/comp_nodes/ut/mkql_computation_node_ut.h"
-#include <yql/essentials/minikql/comp_nodes/ut/mkql_program_builder_test_utils.h>
 #include <yql/essentials/minikql/udf_value_test_support/udf_value_comparator_utils.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/computation/mkql_computation_pattern_cache.h>
@@ -13,6 +11,10 @@
 #include <yql/essentials/minikql/computation/mkql_computation_node_impl.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/minikql/comp_nodes/mkql_factories.h>
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_program_builder_test_utils.h>
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_test_registrar.h>
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_test_setup.h>
+#include <yql/essentials/minikql/computation/test_support/mkql_pattern_test_utils.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -72,70 +74,13 @@ NYql::TRuntimeSettingsStableHash MakeStableHash(ui8 fill) {
 
 } // namespace
 
-TComputationNodeFactory GetListTestFactory() {
-    return [](TCallable& callable, const TComputationNodeFactoryContext& ctx) -> IComputationNode* {
-        if (callable.GetType()->GetName() == "TestList") {
-            return new TExternalComputationNode(ctx.Mutables);
-        }
-        return GetBuiltinFactory()(callable, ctx);
-    };
-}
-
-TRuntimeNode CreateFlow(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
-    if (list) {
-        return pb.ToFlow(TRuntimeNode(list, /*isImmediate=*/false), {});
-    } else {
-        std::vector<const TRuntimeNode> arr;
-        arr.reserve(vecSize);
-        for (ui64 i = 0; i < vecSize; ++i) {
-            arr.push_back(NTest::ConvertValueToLiteralNode(pb, ui64((i + 124515) % 6740234)));
-        }
-        TArrayRef<const TRuntimeNode> arrRef(std::move(arr));
-        return pb.ToFlow(pb.AsList(arrRef), {});
-    }
-}
-
-template <bool Wide>
-TRuntimeNode CreateFilter(TProgramBuilder& pb, size_t vecSize, TCallable* list);
-
-template <>
-TRuntimeNode CreateFilter<false>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
-    TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
-
-    auto handler = [&](TRuntimeNode node) -> TRuntimeNode {
-        return pb.AggrEquals(
-            pb.Mod(node, NTest::ConvertValueToLiteralNode(pb, TMaybe<ui64>(128))),
-            NTest::ConvertValueToLiteralNode(pb, TMaybe<ui64>(0)));
-    };
-    return pb.Filter(flow, handler);
-}
-
-template <>
-TRuntimeNode CreateFilter<true>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
-    TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
-
-    auto handler = [&](TRuntimeNode::TList node) -> TRuntimeNode {
-        return pb.AggrEquals(
-            pb.Mod(node.front(), NTest::ConvertValueToLiteralNode(pb, TMaybe<ui64>(128))),
-            NTest::ConvertValueToLiteralNode(pb, TMaybe<ui64>(0)));
-    };
-    return pb.NarrowMap(
-        pb.WideFilter(
-            pb.ExpandMap(flow,
-                         [&](TRuntimeNode item) -> TRuntimeNode::TList { return {item}; }),
-            handler),
-        [&](TRuntimeNode::TList items) -> TRuntimeNode { return items.front(); });
-}
-
 template <bool Wide>
 TRuntimeNode CreateMap(TProgramBuilder& pb, size_t vecSize, TCallable* list = nullptr);
 
 template <>
 TRuntimeNode CreateMap<false>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     auto handler = [&](TRuntimeNode node) -> TRuntimeNode {
         return pb.AggrEquals(
@@ -148,7 +93,7 @@ TRuntimeNode CreateMap<false>(TProgramBuilder& pb, size_t vecSize, TCallable* li
 template <>
 TRuntimeNode CreateMap<true>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     auto handler = [&](TRuntimeNode::TList node) -> TRuntimeNode::TList {
         return {pb.AggrEquals(
@@ -169,7 +114,7 @@ TRuntimeNode CreateCondense(TProgramBuilder& pb, size_t vecSize, TCallable* list
 template <>
 TRuntimeNode CreateCondense<false>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     auto switcherHandler = [&](TRuntimeNode, TRuntimeNode) -> TRuntimeNode {
         return NTest::ConvertValueToLiteralNode(pb, /*simpleNode=*/false);
@@ -184,7 +129,7 @@ TRuntimeNode CreateCondense<false>(TProgramBuilder& pb, size_t vecSize, TCallabl
 template <>
 TRuntimeNode CreateCondense<true>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.NarrowMap(
         pb.WideCondense1(
@@ -206,7 +151,7 @@ TRuntimeNode CreateChopper(TProgramBuilder& pb, size_t vecSize, TCallable* list 
 template <>
 TRuntimeNode CreateChopper<false>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.Chopper(
         flow,
@@ -223,7 +168,7 @@ TRuntimeNode CreateChopper<false>(TProgramBuilder& pb, size_t vecSize, TCallable
 template <>
 TRuntimeNode CreateChopper<true>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.NarrowMap(
         pb.WideChopper(
@@ -249,7 +194,7 @@ TRuntimeNode CreateCombine(TProgramBuilder& pb, size_t vecSize, TCallable* list 
 template <>
 TRuntimeNode CreateCombine<false>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.CombineCore(
         /* stream */
@@ -269,7 +214,7 @@ TRuntimeNode CreateCombine<false>(TProgramBuilder& pb, size_t vecSize, TCallable
 template <>
 TRuntimeNode CreateCombine<true>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.NarrowMap(
         pb.WideCombiner(
@@ -297,7 +242,7 @@ TRuntimeNode CreateChain1Map(TProgramBuilder& pb, size_t vecSize, TCallable* lis
 template <>
 TRuntimeNode CreateChain1Map<false>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.Chain1Map(
         flow,
@@ -310,7 +255,7 @@ TRuntimeNode CreateChain1Map<false>(TProgramBuilder& pb, size_t vecSize, TCallab
 template <>
 TRuntimeNode CreateChain1Map<true>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.NarrowMap(
         pb.WideChain1Map(
@@ -327,7 +272,7 @@ TRuntimeNode CreateChain1Map<true>(TProgramBuilder& pb, size_t vecSize, TCallabl
 template <bool Wide>
 TRuntimeNode CreateDiscard(TProgramBuilder& pb, size_t vecSize, TCallable* list = nullptr) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     if (Wide) {
         return pb.Discard(
@@ -341,7 +286,7 @@ TRuntimeNode CreateDiscard(TProgramBuilder& pb, size_t vecSize, TCallable* list 
 template <bool Wide>
 TRuntimeNode CreateSkip(TProgramBuilder& pb, size_t vecSize, TCallable* list = nullptr) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     auto count = NTest::ConvertValueToLiteralNode(pb, ui64(500));
     if (Wide) {
@@ -359,7 +304,7 @@ TRuntimeNode CreateSkip(TProgramBuilder& pb, size_t vecSize, TCallable* list = n
 template <bool Flow>
 TRuntimeNode CreateNarrowFlatMap(TProgramBuilder& pb, size_t vecSize, TCallable* list = nullptr) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.NarrowFlatMap(
         pb.ExpandMap(flow,
@@ -372,7 +317,7 @@ TRuntimeNode CreateNarrowFlatMap(TProgramBuilder& pb, size_t vecSize, TCallable*
 
 TRuntimeNode CreateNarrowMultiMap(TProgramBuilder& pb, size_t vecSize, TCallable* list = nullptr) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.NarrowMultiMap(
         pb.ExpandMap(flow,
@@ -385,7 +330,7 @@ TRuntimeNode CreateNarrowMultiMap(TProgramBuilder& pb, size_t vecSize, TCallable
 template <bool WithPayload>
 TRuntimeNode CreateSqueezeToSortedDict(TProgramBuilder& pb, size_t vecSize, TCallable* list = nullptr) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.FlatMap(
         pb.NarrowSqueezeToSortedDict(
@@ -399,7 +344,7 @@ TRuntimeNode CreateSqueezeToSortedDict(TProgramBuilder& pb, size_t vecSize, TCal
 
 TRuntimeNode CreateMapJoin(TProgramBuilder& pb, size_t vecSize, TCallable* list = nullptr) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     const auto list1 = pb.Map(flow, [&](TRuntimeNode item) {
         return pb.NewTuple({pb.Mod(item, NTest::ConvertValueToLiteralNode(pb, ui64(1000))), NTest::ConvertValueToLiteralNode(pb, ui32(1))});
@@ -463,7 +408,7 @@ void ParallelProgTest(T f, bool useLLVM, ui64 testResult, size_t vecSize = 10'00
     TExploringNodeVisitor explorer;
     explorer.Walk(progReturn.GetNode(), typeEnv);
 
-    TComputationPatternOpts opts(alloc.Ref(), typeEnv, GetListTestFactory(), functionRegistry.Get(),
+    TComputationPatternOpts opts(alloc.Ref(), typeEnv, NTest::GetListTestFactory(), functionRegistry.Get(),
                                  NUdf::EValidateMode::Lazy, NUdf::EValidatePolicy::Exception, useLLVM ? "" : "OFF", EGraphPerProcess::Multi);
 
     {
@@ -471,16 +416,7 @@ void ParallelProgTest(T f, bool useLLVM, ui64 testResult, size_t vecSize = 10'00
         entry->Pattern = MakeComputationPattern(explorer, progReturn, {list}, opts);
     }
     cache.EmplacePattern(TProgramKey{NYql::UnknownLangVersion, {}, "a"}, entry);
-    auto genData = [&]() {
-        std::vector<ui64> data;
-        data.reserve(vecSize);
-        for (ui64 i = 0; i < vecSize; ++i) {
-            data.push_back((i + 124515) % 6740234);
-        }
-        return data;
-    };
-
-    const auto data = genData();
+    const auto data = NTest::MakeCyclicUint64FlowInput(vecSize);
 
     std::vector<std::vector<ui64>> results(inFlight);
 
@@ -495,7 +431,7 @@ void ParallelProgTest(T f, bool useLLVM, ui64 testResult, size_t vecSize = 10'00
 
             auto entry = cache.Find(key);
 
-            TComputationPatternOpts opts(entry->Alloc.Ref(), entry->Env, GetListTestFactory(),
+            TComputationPatternOpts opts(entry->Alloc.Ref(), entry->Env, NTest::GetListTestFactory(),
                                          functionRegistry.Get(), NUdf::EValidateMode::Lazy, NUdf::EValidatePolicy::Exception,
                                          useLLVM ? "" : "OFF", EGraphPerProcess::Multi);
 
@@ -526,7 +462,7 @@ void ParallelProgTest(T f, bool useLLVM, ui64 testResult, size_t vecSize = 10'00
 }
 
 Y_UNIT_TEST_QUAD(Filter, Wide, UseLLVM) {
-    ParallelProgTest(CreateFilter<Wide>, UseLLVM, 10098816);
+    ParallelProgTest(NTest::CreateFilter<Wide>, UseLLVM, 10098816);
 }
 
 Y_UNIT_TEST_QUAD(Map, Wide, UseLLVM) {
@@ -591,13 +527,13 @@ Y_UNIT_TEST(ClonesSurviveCompilationStateChanges) {
 
     TRuntimeNode progReturn;
     with_lock (alloc) {
-        progReturn = CreateFilter<false>(pb, vecSize, /*list=*/nullptr);
+        progReturn = NTest::CreateFilter<false>(pb, vecSize, /*list=*/nullptr);
     }
 
     TExploringNodeVisitor explorer;
     explorer.Walk(progReturn.GetNode(), typeEnv);
 
-    TComputationPatternOpts opts(alloc.Ref(), typeEnv, GetListTestFactory(), functionRegistry.Get(),
+    TComputationPatternOpts opts(alloc.Ref(), typeEnv, NTest::GetListTestFactory(), functionRegistry.Get(),
                                  NUdf::EValidateMode::Lazy, NUdf::EValidatePolicy::Exception,
                                  /*optLLVM=*/"", EGraphPerProcess::Multi);
 
@@ -613,7 +549,7 @@ Y_UNIT_TEST(ClonesSurviveCompilationStateChanges) {
         auto timeProvider = CreateDeterministicTimeProvider(10000000);
         TScopedAlloc graphAlloc(__LOCATION__);
 
-        TComputationPatternOpts cloneOpts(entry->Alloc.Ref(), entry->Env, GetListTestFactory(),
+        TComputationPatternOpts cloneOpts(entry->Alloc.Ref(), entry->Env, NTest::GetListTestFactory(),
                                           functionRegistry.Get(), NUdf::EValidateMode::Lazy,
                                           NUdf::EValidatePolicy::Exception, /*optLLVM=*/"", EGraphPerProcess::Multi);
 
@@ -726,218 +662,6 @@ Y_UNIT_TEST(DoubleNotifyPatternCompiled) {
     entry->Pattern = MakeIntrusive<TMockComputationPattern>(cacheSize + 1);
     entry->Pattern->Compile("", /*stats=*/nullptr);
     cache.EmplacePattern(key, entry);
-}
-
-Y_UNIT_TEST(AddPerf) {
-    TTimer t("all: ");
-    TScopedAlloc alloc(__LOCATION__);
-    TTypeEnvironment typeEnv(alloc);
-
-    auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry())->Clone();
-
-    TProgramBuilder pb(typeEnv, *functionRegistry);
-    auto prog1 = NTest::ConvertValueToLiteralNode(pb, ui64(123591592ULL));
-    auto prog2 = NTest::ConvertValueToLiteralNode(pb, ui64(323591592ULL));
-    auto progReturn = pb.Add(prog1, prog2);
-
-    TExploringNodeVisitor explorer;
-    explorer.Walk(progReturn.GetNode(), typeEnv);
-
-    NUdf::EValidateMode validateMode = NUdf::EValidateMode::Lazy;
-    TComputationPatternOpts opts(alloc.Ref(), typeEnv, GetBuiltinFactory(),
-                                 functionRegistry.Get(), validateMode, NUdf::EValidatePolicy::Exception,
-                                 "OFF", EGraphPerProcess::Multi);
-
-    auto t_make_pattern = std::make_unique<TTimer>("make_pattern: ");
-    auto pattern = MakeComputationPattern(explorer, progReturn, {}, opts);
-    t_make_pattern.reset();
-    auto randomProvider = CreateDeterministicRandomProvider(1);
-    auto timeProvider = CreateDeterministicTimeProvider(10000000);
-
-    auto t_clone = std::make_unique<TTimer>("clone: ");
-    auto graph = pattern->Clone(opts.ToComputationOptions(*randomProvider, *timeProvider));
-    t_clone.reset();
-
-    const ui64 repeats = 100'000;
-
-    {
-        TTimer t("graph: ");
-        ui64 acc = 0;
-        for (ui64 i = 0; i < repeats; ++i) {
-            acc += graph->GetValue().Get<ui64>();
-        }
-        Y_DO_NOT_OPTIMIZE_AWAY(acc);
-    }
-    {
-        std::function<ui64(ui64, ui64)> add = [](ui64 a, ui64 b) {
-            return a + b;
-        };
-
-        TTimer t("lambda: ");
-        ui64 acc = 0;
-        for (ui64 i = 0; i < repeats; ++i) {
-            acc += add(123591592ULL, 323591592ULL);
-        }
-        Y_DO_NOT_OPTIMIZE_AWAY(acc);
-    }
-    {
-        std::function<TUnboxedValue(TUnboxedValue&, TUnboxedValue&)> add =
-            [](TUnboxedValue& a, TUnboxedValue& b) {
-                return TUnboxedValuePod(a.Get<ui64>() + b.Get<ui64>());
-            };
-        Y_DO_NOT_OPTIMIZE_AWAY(add);
-
-        TTimer t("lambda unboxed value: ");
-        TUnboxedValue acc(TUnboxedValuePod(0));
-        TUnboxedValue v1(TUnboxedValuePod(ui64{123591592UL}));
-        TUnboxedValue v2(TUnboxedValuePod(ui64{323591592UL}));
-        for (ui64 i = 0; i < repeats; ++i) {
-            auto r = add(v1, v2);
-            acc = add(r, acc);
-        }
-        Y_DO_NOT_OPTIMIZE_AWAY(acc.Get<ui64>());
-    }
-}
-
-Y_UNIT_TEST_TWIN(FilterPerf, Wide) {
-    TScopedAlloc alloc(__LOCATION__);
-    TTypeEnvironment typeEnv(alloc);
-
-    auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry())->Clone();
-
-    TProgramBuilder pb(typeEnv, *functionRegistry);
-    const ui64 vecSize = 100'000;
-    Cerr << "vecSize: " << vecSize << Endl;
-    const auto listType = NTest::ConvertToMinikqlType<TVector<ui64>>(pb);
-    const auto list = TCallableBuilder(pb.GetTypeEnvironment(), "TestList", listType).Build();
-    auto progReturn = CreateFilter<Wide>(pb, vecSize, list);
-
-    TExploringNodeVisitor explorer;
-    explorer.Walk(progReturn.GetNode(), typeEnv);
-
-    NUdf::EValidateMode validateMode = NUdf::EValidateMode::Max;
-    TComputationPatternOpts opts(alloc.Ref(), typeEnv, GetListTestFactory(),
-                                 functionRegistry.Get(), validateMode, NUdf::EValidatePolicy::Exception,
-                                 "OFF", EGraphPerProcess::Multi);
-
-    auto t_make_pattern = std::make_unique<TTimer>("make_pattern: ");
-    auto pattern = MakeComputationPattern(explorer, progReturn, {list}, opts);
-    t_make_pattern.reset();
-
-    auto randomProvider = CreateDeterministicRandomProvider(1);
-    auto timeProvider = CreateDeterministicTimeProvider(10000000);
-
-    auto t_clone = std::make_unique<TTimer>("clone: ");
-    auto graph = pattern->Clone(opts.ToComputationOptions(*randomProvider, *timeProvider));
-
-    t_clone.reset();
-
-    auto genData = [&]() {
-        std::vector<ui64> data;
-        data.reserve(vecSize);
-        for (ui64 i = 0; i < vecSize; ++i) {
-            data.push_back((i + 124515) % 6740234);
-        }
-        return data;
-    };
-
-    auto testResult = [&](ui64 acc, ui64 count) {
-        if (vecSize == 100'000'000) {
-            UNIT_ASSERT_VALUES_EQUAL(acc, 2614128386688);
-            UNIT_ASSERT_VALUES_EQUAL(count, 781263);
-        } else if (vecSize == 10'000'000) {
-            UNIT_ASSERT_VALUES_EQUAL(acc, 222145217664);
-        } else if (vecSize == 100'000) {
-            UNIT_ASSERT_VALUES_EQUAL(acc, 136480896);
-            UNIT_ASSERT_VALUES_EQUAL(count, 782);
-        } else {
-            UNIT_FAIL("result is not checked");
-        }
-    };
-
-    ui64 kIter = 2;
-    {
-        TDuration total;
-        for (ui64 i = 0; i < kIter; ++i) {
-            ui64 acc = 0;
-            ui64 count = 0;
-
-            auto graph = pattern->Clone(opts.ToComputationOptions(*randomProvider, *timeProvider));
-            auto data = genData();
-            TUnboxedValue* items = nullptr;
-            graph->GetEntryPoint(0, /*require=*/true)->SetValue(graph->GetContext(), graph->GetHolderFactory().CreateDirectArrayHolder(data.size(), items));
-
-            std::transform(data.cbegin(), data.cend(), items,
-                           [](const auto s) {
-                               return ToValue<ui64>(s);
-                           });
-
-            TSimpleTimer t;
-            TUnboxedValue v = graph->GetValue();
-            while (v.HasValue()) {
-                acc += v.Get<ui64>();
-                ++count;
-                v = graph->GetValue();
-            }
-            testResult(acc, count);
-
-            total += t.Get();
-        }
-        Cerr << "graph: " << Sprintf("%.3f", total.SecondsFloat()) << "s" << Endl;
-    }
-
-    {
-        auto data = genData();
-        std::function<bool(ui64)> predicate = [](ui64 a) {
-            return a % 128 == 0;
-        };
-        Y_DO_NOT_OPTIMIZE_AWAY(predicate);
-
-        TDuration total;
-
-        for (ui64 i = 0; i < kIter; ++i) {
-            TSimpleTimer t;
-            ui64 acc = 0;
-            ui64 count = 0;
-            for (ui64 j = 0; j < data.size(); ++j) {
-                if (predicate(data[j])) {
-                    acc += data[j];
-                    ++count;
-                }
-            }
-
-            total += t.Get();
-
-            testResult(acc, count);
-        }
-        Cerr << "std::function: " << Sprintf("%.3f", total.SecondsFloat()) << "s" << Endl;
-    }
-
-    {
-        auto data = genData();
-        static auto Predicate = [](ui64 a) {
-            return a % 128 == 0;
-        };
-        Y_DO_NOT_OPTIMIZE_AWAY(Predicate);
-
-        TDuration total;
-        for (ui64 i = 0; i < kIter; ++i) {
-            TSimpleTimer t;
-            ui64 acc = 0;
-            ui64 count = 0;
-            for (ui64 j = 0; j < data.size(); ++j) {
-                if (Predicate(data[j])) {
-                    acc += data[j];
-                    ++count;
-                }
-            }
-
-            total += t.Get();
-
-            testResult(acc, count);
-        }
-        Cerr << "lambda: " << Sprintf("%.3f", total.SecondsFloat()) << "s" << Endl;
-    }
 }
 
 Y_UNIT_TEST(UpdateConfigurationResize) {

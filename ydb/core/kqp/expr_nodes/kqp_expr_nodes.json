@@ -120,7 +120,8 @@
                 {"Index": 2, "Name": "Columns", "Type": "TCoAtomList"},
                 {"Index": 3, "Name": "Query", "Type": "TExprList"},
                 {"Index": 4, "Name": "QueryColumns", "Type": "TCoAtomList"},
-                {"Index": 5, "Name": "Settings", "Type": "TCoNameValueTupleList"}
+                {"Index": 5, "Name": "Settings", "Type": "TCoNameValueTupleList"},
+                {"Index": 6, "Name": "MainTableCovered", "Type": "TCoAtom"}
             ]
         },
         {
@@ -159,7 +160,8 @@
                 {"Index": 2, "Name": "Columns", "Type": "TCoAtomList"},
                 {"Index": 3, "Name": "TopK", "Type": "TExprBase"},
                 {"Index": 4, "Name": "TargetVector", "Type": "TExprBase"},
-                {"Index": 5, "Name": "PrefixRows", "Type": "TExprBase", "Optional": true}
+                {"Index": 5, "Name": "PrefixRows", "Type": "TExprBase", "Optional": true},
+                {"Index": 6, "Name": "ScoreColumn", "Type": "TCoAtom", "Optional": true}
             ]
         },
         {
@@ -541,7 +543,8 @@
                 {"Index": 3, "Name": "Index", "Type": "TCoAtom"},
                 {"Index": 4, "Name": "Columns", "Type": "TCoAtomList"},
                 {"Index": 5, "Name": "TopK", "Type": "TExprBase"},
-                {"Index": 6, "Name": "HasPrefix", "Type": "TCoAtom", "Optional": true}
+                {"Index": 6, "Name": "HasPrefix", "Type": "TCoAtom", "Optional": true},
+                {"Index": 7, "Name": "ScoreColumn", "Type": "TCoAtom", "Optional": true}
             ]
         },
         {
@@ -875,13 +878,25 @@
             ]
         },
         {
+            "Name": "TKqpFulltextOptionsError",
+            "Base": "TCallable",
+            "Match": {"Type": "Callable", "Name": "KqpFulltextOptionsError"},
+            "Children": [
+                {"Index": 0, "Name": "DefaultOperator", "Type": "TExprBase"},
+                {"Index": 1, "Name": "MinimumShouldMatch", "Type": "TExprBase"},
+                {"Index": 2, "Name": "HasTerms", "Type": "TExprBase"}
+            ]
+        },
+        {
             "Name": "TFulltextAnalyze",
             "Base": "TCallable",
             "Match": {"Type": "Callable", "Name": "FulltextAnalyze"},
             "Children": [
-                {"Index": 0, "Name": "Text", "Type": "TCoAtom"},
-                {"Index": 1, "Name": "Settings", "Type": "TCoAtom"},
-                {"Index": 2, "Name": "Mode", "Type": "TCoAtom"}
+                {"Index": 0, "Name": "Text", "Type": "TExprBase"},
+                {"Index": 1, "Name": "Settings", "Type": "TExprBase"},
+                {"Index": 2, "Name": "Mode", "Type": "TCoAtom"},
+                {"Index": 3, "Name": "PatternMode", "Type": "TCoAtom", "Optional": true},
+                {"Index": 4, "Name": "Escape", "Type": "TExprBase", "Optional": true}
             ]
         },
         {
@@ -912,7 +927,9 @@
                 {"Index": 1, "Name": "Alias", "Type": "TCoAtom"},
                 {"Index": 2, "Name": "Columns", "Type": "TCoAtomList"},
                 {"Index": 3, "Name": "SourceType", "Type": "TCoAtom"},
-                {"Index": 4, "Name": "UniqueId", "Type": "TCoAtom"}
+                {"Index": 4, "Name": "UniqueId", "Type": "TCoAtom"},
+                {"Index": 5, "Name": "Settings", "Type": "TCoNameValueTupleList", "Optional": true},
+                {"Index": 6, "Name": "Index", "Type": "TCoAtom", "Optional": true}
             ]
         },
         {
@@ -1194,7 +1211,8 @@
             "Match" : {"Type": "Callable", "Name": "KqpInSublink"},
             "Children" : [
                 {"Index": 1, "Name": "OuterType", "Type": "TExprBase"},
-                {"Index": 2, "Name": "InLambda", "Type": "TExprBase"}
+                {"Index": 2, "Name": "InLambda", "Type": "TExprBase"},
+                {"Index": 3, "Name": "Settings", "Type": "TExprBase", "Optional": true}
             ]
         },
         {

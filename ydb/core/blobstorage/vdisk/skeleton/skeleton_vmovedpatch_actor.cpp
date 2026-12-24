@@ -19,9 +19,6 @@ namespace NKikimr {
             TString Buffer;
             TString ErrorReason;
 
-            ui32 DiffCount = 0;
-            std::unique_ptr<TEvBlobStorage::TEvPatch::TDiff[]> Diffs;
-
             TActorIDPtr SkeletonFrontIDPtr;
             ::NMonitoring::TDynamicCounters::TCounterPtr MovedPatchResMsgsPtr;
 
@@ -63,14 +60,9 @@ namespace NKikimr {
                     Deadline = TInstant::Seconds(record.GetMsgQoS().GetDeadlineSeconds());
                 }
 
-                DiffCount = record.DiffsSize();
-                Diffs.reset(new TEvBlobStorage::TEvPatch::TDiff[DiffCount]);
-                for (ui32 idx = 0; idx < DiffCount; ++idx) {
-                    const NKikimrBlobStorage::TDiffBlock &diff = record.GetDiffs(idx);
+                for (const NKikimrBlobStorage::TDiffBlock &diff : record.GetDiffs()) {
                     Y_VERIFY_S(diff.HasOffset(), VCtx->VDiskLogPrefix);
-                    Diffs[idx].Offset = diff.GetOffset();
                     Y_VERIFY_S(diff.HasBuffer(), VCtx->VDiskLogPrefix);
-                    Diffs[idx].Buffer = TRcBuf(diff.GetBuffer());
                 }
             }
 
@@ -113,9 +105,9 @@ namespace NKikimr {
             }
 
             void ApplyDiffs() {
-                for (ui32 idx = 0; idx < DiffCount; ++idx) {
-                    const TEvBlobStorage::TEvPatch::TDiff &diff = Diffs[idx];
-                    memcpy(Buffer.begin() + diff.Offset, diff.Buffer.begin(), diff.Buffer.size());
+                for (const NKikimrBlobStorage::TDiffBlock &diff : Event->Get()->Record.GetDiffs()) {
+                    ui32 offset = static_cast<ui32>(diff.GetOffset());
+                    memcpy(Buffer.begin() + offset, diff.GetBuffer().data(), diff.GetBuffer().size());
                 }
             }
 
@@ -158,7 +150,7 @@ namespace NKikimr {
                 // We have chosen UserData as PutHandleClass on purpose.
                 // If VMovedPatch and Put were AsyncWrite, it would become a deadlock
                 // because the put subrequest may not send and the moved patch request will end by timeout.
-                std::unique_ptr<TEvBlobStorage::TEvPut> put = std::make_unique<TEvBlobStorage::TEvPut>(
+                std::unique_ptr<TEvBlobStorage::TEvPut> put = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(
                         TEvBlobStorage::TEvPut::TParameters{
                             .BlobId = PatchedId,
                             .Buffer = TRope(Buffer),
@@ -167,6 +159,7 @@ namespace NKikimr {
                             .Tactic = TEvBlobStorage::TEvPut::TacticDefault,
                             .WriteSource = TWriteSource::SkeletonVMovedPatch,
                         });
+                put->IsProxySubrequest = true;
                 put->Orbit = std::move(Orbit);
 
                 YDB_LOG_DEBUG_CTX(ctx, "Send Put ub TEvVMovedPatch",
@@ -200,6 +193,7 @@ namespace NKikimr {
                     return;
                 }
 
+                OOSStatus = {result->StatusFlags.Raw, result->ApproximateFreeSpaceShare};
                 SendResponseAndDie(ctx, NKikimrProto::OK);
             }
 
@@ -209,8 +203,9 @@ namespace NKikimr {
                     return;
                 }
 
-                std::unique_ptr<TEvBlobStorage::TEvGet> get = std::make_unique<TEvBlobStorage::TEvGet>(OriginalId, 0,
+                std::unique_ptr<TEvBlobStorage::TEvGet> get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(OriginalId, 0,
                         OriginalId.BlobSize(), Deadline, NKikimrBlobStorage::AsyncRead);
+                get->IsProxySubrequest = true;
                 get->Orbit = std::move(Event->Get()->Orbit);
 
                 YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "Send Get ub TEvVMovedPatch",

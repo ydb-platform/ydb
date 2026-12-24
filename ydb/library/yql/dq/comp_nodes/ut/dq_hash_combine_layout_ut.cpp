@@ -1,13 +1,18 @@
 #include <ydb/library/yql/dq/comp_nodes/dq_hash_combine_layout.h>
 #include <ydb/library/yql/dq/comp_nodes/dq_rh_hash.h>
 
+#include <yql/essentials/minikql/mkql_alloc.h>
 #include <yql/essentials/minikql/mkql_mem_info.h>
 #include <yql/essentials/minikql/mkql_node.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/computation/mkql_value_builder.h>
+#include <yql/essentials/public/udf/sanitizer_utils/sanitizer_utils.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+
+#include <util/generic/scope.h>
+#include <util/generic/size_literals.h>
 
 #include <bit>
 #include <cmath>
@@ -54,6 +59,8 @@ public:
         return result;
     }
 
+    const THolderFactory& GetHolderFactory() const { return HolderFactory; }
+
 private:
     TScopedAlloc Alloc;
 
@@ -61,7 +68,7 @@ public:
     TTypeEnvironment Env;
 
 private:
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     THolderFactory HolderFactory;
     TDefaultValueBuilder ValueBuilder;
 };
@@ -100,6 +107,16 @@ public:
 
 private:
     const std::vector<TUnboxedValue> Values;
+};
+
+class TThrowingAvgPair final: public NUdf::TBoxedValue {
+public:
+    TUnboxedValue GetElement(ui32 index) const final {
+        if (index == 1) {
+            throw std::runtime_error("AVG count access failed");
+        }
+        return TUnboxedValuePod(99.0);
+    }
 };
 
 template <size_t Alignment>
@@ -204,6 +221,252 @@ void TestNativeSlot(typename NUdf::TDataType<T>::TLayout low, typename NUdf::TDa
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TDqHashCombineLayoutTest) {
+    Y_UNIT_TEST(NativeStringOwnershipAndEquality) {
+        TLayoutTestEnv env;
+        std::vector<TType*> types = {env.Optional(env.Data<char*>()), env.Data<ui32>(), env.Data<NUdf::TUtf8>()};
+        TDqHashCombineTupleLayout layout(types, {true, false, true});
+        TStorage first(layout.GetSize()), second(layout.GetSize());
+        for (size_t length : {0, 1, 12, 14, 15, 16, 24, 64, 100000}) {
+            TString bytes(length, 'x');
+            if (length > 1) bytes[length / 2] = '\0';
+            std::vector<TDqHashCombineString> strings = {
+                TDqHashCombineString::Borrow(NUdf::TStringRef(bytes)), {},
+                TDqHashCombineString::Borrow(NUdf::TStringRef("utf8-key-with-external-storage"))};
+            std::vector<TUnboxedValuePod> values = {{}, TUnboxedValuePod(ui32{42}), {}};
+            layout.PackWithRefs(values, first.Data(), strings);
+            UNIT_ASSERT(layout.EqualsLogical(first.Data(), values, strings));
+            layout.CopyWithRefs(first.Data(), second.Data());
+            UNIT_ASSERT(layout.Equals(first.Data(), second.Data()));
+            if (length > TDqHashCombineString::InlineSize) {
+                UNIT_ASSERT(layout.GetString(first.Data(), 0).AsStringRef().Data() != bytes.data());
+                UNIT_ASSERT(layout.GetString(first.Data(), 0).AsStringRef().Data() !=
+                    layout.GetString(second.Data(), 0).AsStringRef().Data());
+            }
+            layout.Destroy(first.Data());
+            std::vector<TUnboxedValue> unpacked(types.size());
+            layout.UnpackMove(second.Data(), unpacked);
+            UNIT_ASSERT_VALUES_EQUAL(TString(unpacked[0].AsStringRef()), bytes);
+            UNIT_ASSERT_VALUES_EQUAL(unpacked[1].Get<ui32>(), 42);
+            UNIT_ASSERT_VALUES_EQUAL(TString(unpacked[2].AsStringRef()), "utf8-key-with-external-storage");
+            layout.Destroy(second.Data());
+            layout.PackMove(unpacked, first.Data());
+            UNIT_ASSERT(!unpacked[0] && !unpacked[2]);
+            UNIT_ASSERT(layout.EqualsLogical(first.Data(), values, strings));
+            const auto& item = layout.GetLogicalItem(0);
+            const auto key = layout.CopyItem(first.Data(), item);
+            layout.ReplaceItem(first.Data(), item, {});
+            UNIT_ASSERT(!layout.CopyItem(first.Data(), item));
+            layout.ReplaceItem(first.Data(), item, key);
+            UNIT_ASSERT(layout.EqualsLogical(first.Data(), values, strings));
+            strings[0] = {};
+            UNIT_ASSERT(!layout.EqualsLogical(first.Data(), values, strings));
+            layout.Destroy(first.Data());
+            layout.PackWithRefs(values, first.Data(), strings);
+            layout.UnpackMove(first.Data(), unpacked);
+            UNIT_ASSERT(!unpacked[0]);
+            layout.Destroy(first.Data());
+        }
+    }
+
+    Y_UNIT_TEST(NativeStringSecondCopyFailure) {
+        TLayoutTestEnv env;
+        auto* string = env.Data<char*>();
+        std::vector<TType*> keys(3, string);
+        std::vector<TType*> states = {string};
+        TDqHashCombineLayout layout(keys, states, {false, true, true});
+        TStorage storage(layout.GetRecordSize());
+        const TString bytes(128_KB, 'x');
+        const TUnboxedValue owner = MakeString(NUdf::TStringRef(bytes));
+        auto& alloc = *TlsAllocState;
+        const auto allocated = alloc.GetAllocated();
+        const auto limit = alloc.GetLimit();
+        Y_DEFER { alloc.SetLimit(limit); };
+        alloc.SetLimit(allocated + 192_KB);
+
+        const auto& keyLayout = layout.GetKeyLayout();
+        const auto copies = alloc.GetOffloadedAllocCount();
+        std::vector<TUnboxedValuePod> borrowed(3, owner);
+        UNIT_ASSERT_EXCEPTION(keyLayout.PackWithRefs(borrowed, storage.Data()), TMemoryLimitExceededException);
+        UNIT_ASSERT_VALUES_EQUAL(alloc.GetOffloadedAllocCount(), copies + 1);
+        UNIT_ASSERT_VALUES_EQUAL(alloc.GetAllocated(), allocated);
+        UNIT_ASSERT_VALUES_EQUAL(owner.RefCount(), 1);
+
+        std::vector<TUnboxedValue> values(4, owner);
+        UNIT_ASSERT_EXCEPTION(layout.PackAndInsert(values, storage.Data(), [] {}), TMemoryLimitExceededException);
+        UNIT_ASSERT_VALUES_EQUAL(alloc.GetOffloadedAllocCount(), copies + 2);
+        UNIT_ASSERT_VALUES_EQUAL(alloc.GetAllocated(), allocated);
+        UNIT_ASSERT(!keyLayout.GetString(storage.Data(), 1).HasValue());
+        UNIT_ASSERT(!keyLayout.GetString(storage.Data(), 2).HasValue());
+        UNIT_ASSERT(values.back());
+        UNIT_ASSERT_VALUES_EQUAL(owner.RefCount(), 2);
+    }
+
+    Y_UNIT_TEST(DiscardRestoredRecordOnInsertFailure) {
+        TLayoutTestEnv env;
+        std::vector<TType*> types = {env.Data<char*>()};
+        TDqHashCombineLayout layout(types, types, {true});
+        TStorage storage(layout.GetRecordSize());
+        const TUnboxedValue owner = MakeString("a long string used for both key and state");
+        std::vector<TUnboxedValue> values(2, owner);
+        auto insert = [&] {
+            UNIT_ASSERT(layout.GetKeyLayout().GetString(storage.Data(), 0).IsExternal());
+            UNIT_ASSERT_VALUES_EQUAL(owner.RefCount(), 2);
+            throw std::runtime_error("insert failure");
+        };
+        UNIT_ASSERT_EXCEPTION_CONTAINS(layout.PackAndInsert(values, storage.Data(), insert), std::runtime_error, "insert failure");
+        UNIT_ASSERT(!layout.GetKeyLayout().GetString(storage.Data(), 0).HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(owner.RefCount(), 1);
+    }
+
+    Y_UNIT_TEST(NativeStringPartialMove) {
+        TLayoutTestEnv env;
+        std::vector<TType*> types(3, env.Data<char*>());
+        TDqHashCombineTupleLayout layout(types, {true, false, true});
+        TStorage storage(layout.GetSize());
+        layout.Clear(storage.Data());
+        const TString bytes("long string retained after a later expression throws");
+        UNIT_ASSERT_EXCEPTION(layout.PackMoveFrom(storage.Data(), [&](size_t i) -> TUnboxedValue {
+            if (i == 2) throw std::runtime_error("test failure");
+            return MakeString(NUdf::TStringRef(bytes));
+        }), std::runtime_error);
+        UNIT_ASSERT_VALUES_EQUAL(TString(layout.GetString(storage.Data(), 0).AsStringRef()), bytes);
+        layout.Destroy(storage.Data());
+    }
+
+    Y_UNIT_TEST(SplitDecimalAvgState) {
+        TLayoutTestEnv env;
+        TType* decimalFields[] = {TDataDecimalType::Create(35, 9, env.Env), env.Data<ui64>()};
+        auto* decimalPair = TTupleType::Create(2, decimalFields, env.Env);
+        TType* doubleFields[] = {env.Data<double>(), env.Data<ui64>()};
+        auto* doublePair = TTupleType::Create(2, doubleFields, env.Env);
+        const std::vector<TType*> types = {env.Optional(decimalPair), doublePair, decimalPair};
+        const std::vector<ui32> avgStates = {0, 1, 2};
+        TDqHashCombineTupleLayout layout(types, {}, avgStates, &env.GetHolderFactory());
+        UNIT_ASSERT_VALUES_EQUAL(layout.GetUnboxedCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(layout.GetSize(), 8 + 24 + 16 + 24);
+        UNIT_ASSERT_VALUES_EQUAL(*layout.GetStaticExternalMemorySize(), 0);
+        TStorage storage(layout.GetSize()), copy(layout.GetSize());
+        layout.Clear(storage.Data());
+        const auto negative = env.Array({TUnboxedValuePod(-NYql::NDecimal::Inf() + 1), TUnboxedValuePod(ui64{0})});
+        const auto number = env.Array({TUnboxedValuePod(17.25), TUnboxedValuePod(ui64{3})});
+        const auto nan = env.Array({TUnboxedValuePod(NYql::NDecimal::Nan()), TUnboxedValuePod(Max<ui64>())});
+        const std::vector<TUnboxedValuePod> logical = {negative, number, nan};
+        layout.PackWithRefs(logical, storage.Data());
+        layout.CopyWithRefs(storage.Data(), copy.Data());
+        UNIT_ASSERT_VALUES_EQUAL(*layout.EstimateExternalMemorySize(copy.Data()), 0);
+        UNIT_ASSERT_VALUES_EQUAL(negative.RefCount(), 1);
+        UNIT_ASSERT(layout.Equals(storage.Data(), copy.Data()));
+        UNIT_ASSERT(layout.EqualsLogical(storage.Data(), logical));
+        layout.ReplaceItem(storage.Data(), Item(layout, 0), {});
+        UNIT_ASSERT(!layout.Equals(storage.Data(), copy.Data()));
+        UNIT_ASSERT(!layout.CopyItem(storage.Data(), Item(layout, 0)));
+        std::vector<TUnboxedValue> output(types.size());
+        layout.UnpackMove(copy.Data(), output);
+        UNIT_ASSERT(output[0].GetElement(0).GetInt128() == -NYql::NDecimal::Inf() + 1);
+        UNIT_ASSERT_VALUES_EQUAL(output[0].GetElement(1).Get<ui64>(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(output[1].GetElement(0).Get<double>(), 17.25);
+        UNIT_ASSERT(NYql::NDecimal::IsNan(output[2].GetElement(0).GetInt128()));
+        UNIT_ASSERT_VALUES_EQUAL(output[2].GetElement(1).Get<ui64>(), Max<ui64>());
+        layout.PackMove(output, storage.Data());
+        UNIT_ASSERT(layout.EqualsLogical(storage.Data(), logical));
+        layout.Destroy(storage.Data());
+        layout.Destroy(copy.Data());
+    }
+
+    Y_UNIT_TEST(SplitAvgState) {
+        TLayoutTestEnv env;
+        TType* fields[] = {env.Data<double>(), env.Data<ui64>()};
+        auto* pair = TTupleType::Create(2, fields, env.Env);
+        const std::vector<TType*> types = {env.Optional(pair), env.Data<ui16>(), pair, env.Optional(env.Data<ui64>())};
+        const std::vector<ui32> avgStates = {0, 2};
+        TDqHashCombineTupleLayout layout(types, {}, avgStates, &env.GetHolderFactory());
+        UNIT_ASSERT_VALUES_EQUAL(layout.GetUnboxedCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(layout.GetSize(), 48);
+        UNIT_ASSERT_VALUES_EQUAL(*layout.GetStaticExternalMemorySize(), 0);
+        UNIT_ASSERT(Item(layout, 0).Storage == TDqHashCombineTupleLayout::EStorage::Avg);
+        UNIT_ASSERT(Item(layout, 2).Storage == TDqHashCombineTupleLayout::EStorage::Avg);
+        TStorage storage(layout.GetSize());
+        TStorage copy(layout.GetSize());
+        layout.Clear(storage.Data());
+        const auto emptyCount = env.Array({TUnboxedValuePod(-0.0), TUnboxedValuePod(ui64{0})});
+        const auto nonempty = env.Array({TUnboxedValuePod(17.0), TUnboxedValuePod(ui64{3})});
+        const std::vector<TUnboxedValuePod> logical = {emptyCount, TUnboxedValuePod(ui16{9}), nonempty, TUnboxedValuePod(ui64{11})};
+        layout.PackWithRefs(logical, storage.Data());
+        UNIT_ASSERT_VALUES_EQUAL(emptyCount.RefCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(nonempty.RefCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(*layout.EstimateExternalMemorySize(storage.Data()), 0);
+        layout.CopyWithRefs(storage.Data(), copy.Data());
+        UNIT_ASSERT(layout.Equals(storage.Data(), copy.Data()));
+        UNIT_ASSERT(layout.EqualsLogical(storage.Data(), logical));
+        std::vector<TUnboxedValue> output(types.size());
+        const auto check = [&] {
+            UNIT_ASSERT(output[0]);
+            UNIT_ASSERT(std::signbit(output[0].GetElement(0).Get<double>()));
+            UNIT_ASSERT_VALUES_EQUAL(output[0].GetElement(1).Get<ui64>(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(output[1].Get<ui16>(), 9);
+            UNIT_ASSERT_VALUES_EQUAL(output[2].GetElement(0).Get<double>(), 17);
+            UNIT_ASSERT_VALUES_EQUAL(output[2].GetElement(1).Get<ui64>(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(output[3].Get<ui64>(), 11);
+        };
+        layout.UnpackCopy(storage.Data(), output);
+        check();
+        layout.UnpackCopyTo(storage.Data(), [&](size_t index) -> TUnboxedValue& { return output[index]; });
+        check();
+        layout.PackMove(output, copy.Data());
+        for (const auto& value : output) {
+            UNIT_ASSERT(!value);
+        }
+        layout.UnpackMove(copy.Data(), output);
+        check();
+        layout.ReplaceItem(storage.Data(), Item(layout, 0), {});
+        UNIT_ASSERT(!layout.CopyItem(storage.Data(), Item(layout, 0)));
+        layout.ReplaceItem(storage.Data(), Item(layout, 0), emptyCount);
+        UNIT_ASSERT(layout.EqualsLogical(storage.Data(), logical));
+        UNIT_ASSERT_EXCEPTION_CONTAINS(layout.PackMoveReplacingFrom(storage.Data(), [&](size_t index) -> TUnboxedValue {
+            if (index == 2) {
+                throw std::runtime_error("after split AVG replacement");
+            }
+            return index == 0 ? nonempty : output[index];
+        }), std::runtime_error, "after split AVG replacement");
+        UNIT_ASSERT_VALUES_EQUAL(layout.CopyItem(storage.Data(), Item(layout, 0)).GetElement(1).Get<ui64>(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(layout.CopyItem(storage.Data(), Item(layout, 2)).GetElement(1).Get<ui64>(), 3);
+        const TUnboxedValue throwing = TUnboxedValuePod(new TThrowingAvgPair());
+        UNIT_ASSERT_EXCEPTION_CONTAINS(layout.ReplaceItem(storage.Data(), Item(layout, 0), throwing), std::runtime_error, "AVG count access failed");
+        UNIT_ASSERT_VALUES_EQUAL(throwing.RefCount(), 1);
+        const auto unchanged = layout.CopyItem(storage.Data(), Item(layout, 0));
+        UNIT_ASSERT_VALUES_EQUAL(unchanged.GetElement(0).Get<double>(), 17);
+        UNIT_ASSERT_VALUES_EQUAL(unchanged.GetElement(1).Get<ui64>(), 3);
+        layout.Destroy(storage.Data());
+        layout.Destroy(copy.Data());
+        UNIT_ASSERT_VALUES_EQUAL(emptyCount.RefCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(nonempty.RefCount(), 1);
+    }
+
+    Y_UNIT_TEST(ArenaPageSize) {
+        constexpr size_t overhead = sizeof(TAllocPageHeader) + NUdf::SANITIZER_EXTRA_ALLOCATION_SPACE;
+        const auto check = [](size_t record, size_t spill, size_t block) {
+            const auto payload = GetDqHashCombineArenaPageSize(record, spill);
+            UNIT_ASSERT_VALUES_EQUAL(payload, block - overhead);
+            TAlignedPagePool pool(__LOCATION__);
+            TPagedArena arena(&pool);
+            auto* data = static_cast<char*>(arena.Alloc(payload, EMemorySubPool::Temporary));
+            data[payload - 1] = 1;
+            UNIT_ASSERT_VALUES_EQUAL(pool.GetUsed(), block);
+            arena.Clear();
+            UNIT_ASSERT_VALUES_EQUAL(pool.GetUsed(), 0);
+        };
+        check(32_KB, 0, 64_KB);
+        check(64_KB - overhead, 0, 64_KB);
+        check(64_KB - overhead + 8, 0, 128_KB);
+        check(80_KB, 0, 256_KB);
+        check(64_KB * 17 / 10, 0, 1_MB);
+        check(32, 64_KB, 128_KB);
+        check(80_KB, 300_KB, 512_KB);
+        check(1_MB - overhead, 0, 1_MB);
+        UNIT_ASSERT_VALUES_EQUAL(GetDqHashCombineArenaPageSize(1_MB - overhead + 8, 0), 1_MB - overhead + 8);
+        UNIT_ASSERT_VALUES_EQUAL(GetDqHashCombineArenaPageSize(32, 1_MB + 16), 1_MB + 16);
+    }
+
     Y_UNIT_TEST(PackedMemoryEstimation) {
         TestPackedMemoryEstimation<8>();
         TestPackedMemoryEstimation<16>();

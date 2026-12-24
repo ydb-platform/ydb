@@ -496,8 +496,13 @@ Y_UNIT_TEST_SUITE(KqpSort) {
         }
     }
 
-    Y_UNIT_TEST(TopSortExprPk) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(TopSortExprPk, NewRbo) {
+        NKikimrConfig::TAppConfig app;
+        auto* config = app.MutableTableServiceConfig();
+        config->SetEnableNewRBO(NewRbo);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        auto kikimr = DefaultKikimrRunner({}, app);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -533,8 +538,10 @@ Y_UNIT_TEST_SUITE(KqpSort) {
                     .Build()
                 .Build();
 
-            auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), params).ExtractValueSync();
-            UNIT_ASSERT(result.IsSuccess());
+            auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), params,
+                TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            AssertTableReads(result, "/Root/EightShard", 8);
 
             CompareYson(R"([
                 [[1];[401u];["Value1"]];
@@ -1053,6 +1060,46 @@ Y_UNIT_TEST_SUITE(KqpSort) {
 
             UNIT_ASSERT_NO_DIFF(ReformatYson(expected), actual);
         }
+    }
+
+    Y_UNIT_TEST_QUAD(LimitComputedFromSharedRead, Ordered, Offset) {
+        TKikimrRunner kikimr;
+        auto db = kikimr.GetQueryClient();
+        const TString query = TStringBuilder() << R"(
+            DECLARE $pageSize AS Uint64;
+            $rows = SELECT Key FROM EightShard WHERE Key > 1ul;
+            $page = SELECT Key FROM $rows ORDER BY Key LIMIT $pageSize;
+            $count = SELECT COUNT(*) FROM $page;
+            SELECT Key FROM $rows
+        )" << (Ordered ? " ORDER BY Key DESC" : "") << " LIMIT $count" << (Offset ? " OFFSET 1" : "");
+
+        for (ui64 pageSize : {0, 2, 24}) {
+            const auto params = TParamsBuilder().AddParam("$pageSize").Uint64(pageSize).Build().Build();
+            const auto result = db.ExecuteQuery(query, NQuery::TTxControl::BeginTx().CommitTx(), params).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const auto& rows = result.GetResultSet(0);
+            // EightShard contains 24 rows, so skipping one leaves at most 23.
+            UNIT_ASSERT_VALUES_EQUAL(rows.RowsCount(), Offset && pageSize == 24 ? 23 : pageSize);
+            if (Ordered && pageSize == 2) {
+                CompareYson(Offset ? "[[[802u]];[[801u]]]" : "[[[803u]];[[802u]]]", FormatResultSetYson(rows));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(LimitComputedFromSharedReadBeforeSum) {
+        TKikimrRunner kikimr;
+        auto db = kikimr.GetQueryClient();
+        const auto result = db.ExecuteQuery(R"(
+            $rows = SELECT Key FROM EightShard WHERE Key > 1ul;
+            $page = SELECT Key FROM $rows ORDER BY Key LIMIT 2;
+            $count = SELECT COUNT(*) FROM $page;
+            $items = PROCESS $rows;
+            $rank = ($row) -> (AsTuple($row.Key % 100u, $row.Key));
+            SELECT SUM(Key) FROM AS_TABLE(ListTopAsc($items, $count ?? 0ul, $rank));
+        )", NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        // Keys 101 and 201 are the first two with the smallest remainder.
+        CompareYson("[[[302u]]]", FormatResultSetYson(result.GetResultSet(0)));
     }
 
     // KIKIMR-11523

@@ -18,6 +18,7 @@
 
 #include <library/cpp/containers/disjoint_interval_tree/disjoint_interval_tree.h>
 
+#include <util/generic/hash_set.h>
 
 namespace NKikimr::NGRpcProxy::V1 {
 
@@ -78,7 +79,7 @@ public:
                      const ui64 tabletID, const TTopicCounters& counters,
                      const TString& clientDC, bool rangesMode, const NPersQueue::TTopicConverterPtr& topic, const TString& database, bool directRead,
                      EProtocol protocol, ui32 maxTimeLagMs, ui64 readTimestampMs, const TTopicHolder::TPtr& topicHolder,
-                     const std::unordered_set<ui64>& notCommitedToFinishParents, ui64 partitionMaxInFlightBytes, bool canReadBatches);
+                     const std::unordered_set<ui64>& notCommitedToFinishParents, ui64 partitionMaxInFlightBytes, const THashSet<i32>& supportedBatchCodecs);
     ~TPartitionActor();
 
     void Bootstrap(const NActors::TActorContext& ctx);
@@ -173,6 +174,7 @@ private:
     void SendPublishDirectRead(const ui64 directReadId, const TActorContext& ctx);
     void SendForgetDirectRead(const ui64 directReadId, const TActorContext& ctx);
     void SendPartitionReady(const TActorContext& ctx);
+    void SendReadWindowExhausted(const TActorContext& ctx);
     void CommitDone(ui64 cookie, const TActorContext& ctx);
     NKikimrClient::TPersQueueRequest MakeCreateSessionRequest(bool initial, ui64 cookie) const;
     NKikimrClient::TPersQueueRequest MakeReadRequest(ui64 readOffset, ui64 lastOffset, ui64 maxCount,
@@ -268,7 +270,7 @@ private:
     TString Database;
 
     bool DirectRead = false;
-    bool CanReadBatches = false;
+    const THashSet<i32> SupportedBatchCodecs;
 
     ui64 DirectReadId = 1;
     std::map<ui64, NKikimrClient::TPersQueuePartitionResponse::TCmdPrepareDirectReadResult> DirectReadResults;
@@ -295,11 +297,13 @@ private:
 
     bool FirstRead;
     bool ReadingFinishedSent;
+    bool WindowExhaustedSent;
 
     std::unordered_set<ui64> NotCommitedToFinishParents;
 
     inline bool IsPartitionDataReady() const;
     inline bool IsNeedMorePartitionData() const;
+    inline bool IsPartitionExhausted() const;
 };
 
 

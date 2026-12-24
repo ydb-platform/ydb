@@ -336,7 +336,7 @@ public:
     void DisableReadMissingReferences() override { Y_TABLET_ERROR("Not supported"); }
     ui64 MissingReferencesSize() const override { Y_TABLET_ERROR("Not supported"); }
     void MoveData(TEvTablet::TEvMoveData::TPtr&) override { Y_TABLET_ERROR("Not supported"); }
-    void StartMoveDataVacuumFromOwner() override { Y_TABLET_ERROR("Not supported"); }
+    void StartMoveDataVacuumFromOwner(THashSet<ui32>) override { Y_TABLET_ERROR("Not supported"); }
 
 private:
     void ScheduleProcessPending() {
@@ -382,7 +382,7 @@ private:
     TDeque<TAutoPtr<ITransaction>> PendingTx;
 };
 
-class TRecoveryShard : public TActor<TRecoveryShard>, public TTabletExecutedFlat {
+class TRecoveryShard : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TRecoveryShard>>, public TTabletExecutedFlat {
 public:
     friend class TTxUploadSchema;
     friend class TTxUploadSnapshot;
@@ -400,7 +400,7 @@ public:
     }
 
     explicit TRecoveryShard(const TActorId &tablet, TTabletStorageInfo *info)
-        : TActor(&TThis::StateWork)
+        : TTabletActor(&TThis::StateWork)
         , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
     {}
 

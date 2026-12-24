@@ -40,7 +40,7 @@ void TPageCollectionProtoHelper::Do(TBundle *bundle, const TPartComponents &pc)
     bundle->MutablePageCollections()->Reserve(pc.PageCollectionComponents.size());
 
     for (auto &one : pc.PageCollectionComponents)
-        Bundle(bundle->AddPageCollections(), one.LargeGlobId, one.RawMeta);
+        Bundle(bundle->AddPageCollections(), one.Id, one.GetRawMeta());
 
     if (auto &legacy = pc.Legacy)
         bundle->SetLegacy(legacy);
@@ -58,12 +58,13 @@ void TPageCollectionProtoHelper::Do(TBundle *bundle, const NTable::TPartView &pa
     auto *part = partView.As<NTable::TPartStore>();
 
     Y_ENSURE(part, "Cannot cast TPart to page collection backed up part");
-    Y_ENSURE(part->Label == part->PageCollections[0]->PageCollection->Label());
+    Y_ENSURE(part->Label == part->GetPageCollection(0)->Label());
 
-    bundle->MutablePageCollections()->Reserve(part->PageCollections.size());
+    bundle->MutablePageCollections()->Reserve(part->GetPageCollectionCount());
 
-    for (auto &cache : part->PageCollections)
-        Bundle(bundle->AddPageCollections(), *cache);
+    for (ui32 slot : xrange(part->GetPageCollectionCount())) {
+        Bundle(bundle->AddPageCollections(), *part->GetPageCollection(slot));
+    }
 
     if (auto legacy = NTable::TOverlay{ partView.Screen, nullptr }.Encode()) {
         bundle->SetLegacy(std::move(legacy));
@@ -83,12 +84,12 @@ void TPageCollectionProtoHelper::Do(TBundle *bundle, const TIntrusiveConstPtr<NT
     auto *partStore = dynamic_cast<const NTable::TColdPartStore*>(part.Get());
 
     Y_ENSURE(partStore, "Cannot cast TColdPart to page collection backed up part");
-    Y_ENSURE(partStore->Label == partStore->LargeGlobIds[0].Lead);
+    Y_ENSURE(partStore->Label == partStore->PageCollections[0].Label());
 
-    bundle->MutablePageCollections()->Reserve(partStore->LargeGlobIds.size());
+    bundle->MutablePageCollections()->Reserve(partStore->PageCollections.size());
 
-    for (const auto &largeGlobId : partStore->LargeGlobIds) {
-        Bundle(bundle->AddPageCollections(), largeGlobId, nullptr);
+    for (const auto &id : partStore->PageCollections) {
+        Bundle(bundle->AddPageCollections(), id, {});
     }
 
     if (partStore->Legacy) {
@@ -102,44 +103,50 @@ void TPageCollectionProtoHelper::Do(TBundle *bundle, const TIntrusiveConstPtr<NT
     bundle->SetEpoch(partStore->Epoch.ToProto());
 }
 
-void TPageCollectionProtoHelper::Bundle(NKikimrExecutorFlat::TPageCollection *pageCollectionProto, const TPrivatePageCache::TPageCollection &pageCollection_)
-{
-    auto *pageCollection = CheckedCast<const NPageCollection::TPageCollection*>(pageCollection_.PageCollection.Get());
-
-    return Bundle(pageCollectionProto, pageCollection->LargeGlobId, pageCollection);
-}
-
-
 void TPageCollectionProtoHelper::Bundle(
-        NKikimrExecutorFlat::TPageCollection *pageCollectionProto,
-        const TLargeGlobId &largeGlobId,
-        const NPageCollection::TPageCollection *pack)
+    NKikimrExecutorFlat::TPageCollection* pageCollectionProto, const NPageCollection::IPageCollection& pageCollection_)
 {
-    return Bundle(pageCollectionProto, largeGlobId, pack ? pack->Meta.Raw : TSharedData());
+    auto* pageCollection = CheckedCast<const NPageCollection::TPageCollection*>(&pageCollection_);
+
+    Bundle(pageCollectionProto, pageCollection->GetId(), pageCollection->Meta.Raw);
 }
 
 void TPageCollectionProtoHelper::Bundle(
         NKikimrExecutorFlat::TPageCollection *pageCollectionProto,
-        const TLargeGlobId &largeGlobId,
+        const TPageCollectionId &id,
         const TSharedData &rawMeta)
 {
-    TLargeGlobIdProto::Put(*pageCollectionProto->MutableLargeGlobId(), largeGlobId);
+    TLargeGlobIdProto::Put(*pageCollectionProto->MutableLargeGlobId(), id.LargeGlobId);
+    if (id.DataGroup != id.LargeGlobId.Group) {
+        Y_ENSURE(id.DataGroup != NPageCollection::TLargeGlobId::InvalidGroup, "Invalid page collection data group");
+        pageCollectionProto->SetDataGroup(id.DataGroup);
+    }
 
     if (PutMeta && rawMeta) {
         pageCollectionProto->SetMeta(rawMeta.ToString());
     }
 }
 
+NPageCollection::TPageCollectionId TPageCollectionProtoHelper::GetPageCollectionId(
+        const NKikimrExecutorFlat::TPageCollection& proto)
+{
+    Y_ENSURE(proto.HasLargeGlobId(), "Got page collection without TLargeGlobId");
+    const auto largeGlobId = TLargeGlobIdProto::Get(proto.GetLargeGlobId());
+    if (proto.HasDataGroup()) {
+        Y_ENSURE(largeGlobId.Group != NPageCollection::TLargeGlobId::InvalidGroup, "Invalid page collection metadata group");
+        Y_ENSURE(proto.GetDataGroup() != NPageCollection::TLargeGlobId::InvalidGroup, "Invalid page collection data group");
+        return {largeGlobId, proto.GetDataGroup()};
+    }
+    return largeGlobId;
+}
 
 NTable::TPartComponents TPageCollectionProtoHelper::MakePageCollectionComponents(const TBundle &proto, bool unsplit)
 {
     TVector<NTable::TPageCollectionComponents> components;
 
     for (auto &pageCollection: proto.GetPageCollections()) {
-        Y_ENSURE(pageCollection.HasLargeGlobId(), "Got page collection without TLargeGlobId");
-
         auto& item = components.emplace_back();
-        item.LargeGlobId = TLargeGlobIdProto::Get(pageCollection.GetLargeGlobId());
+        item.Id = GetPageCollectionId(pageCollection);
         if (pageCollection.HasMeta()) {
             item.RawMeta = TSharedData::Copy(pageCollection.GetMeta());
         }

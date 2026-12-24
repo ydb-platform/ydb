@@ -1,3 +1,20 @@
+PEERDIR(yql/essentials/minikql/codegen/unwind)
+
+IF (OS_LINUX AND ARCH_X86_64)
+    COPY_FILE_WITH_CONTEXT(
+        AUTO
+        ../codegen_unwind_ut.cpp codegen_unwind_ut.cpp
+        OUTPUT_INCLUDES
+            codegen_ut_llvm_deps.h
+    )
+    PEERDIR(
+        library/cpp/testing/common
+    )
+    DEPENDS(
+        yql/essentials/minikql/codegen/ut/udf
+    )
+ENDIF()
+
 ENABLE(TIDY_ALLOW_GENERATED)
 SET(TIDY_HEADER_FILTER "${ARCADIA_ROOT}/yql/essentials/minikql/codegen/")
 
@@ -65,3 +82,8 @@ ELSE()
         str_size
     )
 ENDIF()
+
+SRCS(
+    mul.cpp
+)
+

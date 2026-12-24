@@ -1,9 +1,17 @@
 #include "export/export.h"
+#include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
+#include <ydb/core/driver_lib/federated_query/init/initializers.h>
+#include <ydb/core/driver_lib/http_proxy/init/initializers.h>
+#include <ydb/core/driver_lib/kqp/init/initializers.h>
 #include <ydb/core/driver_lib/run/main.h>
+#include <ydb/core/driver_lib/workload_manager/init/initializers.h>
+#include <ydb/core/http_proxy/auth_factory.h>
 #include <ydb/core/security/ticket_parser.h>
 #include <ydb/core/security/token_manager/token_manager.h>
+#include <ydb/core/sys_view/factory.h>
 #include <ydb/core/transfer/transfer_writer.h>
 #include <ydb/core/tx/schemeshard/schemeshard_operation_factory.h>
+#include <ydb/core/tx/schemeshard/sql_backup/impl/factory.h>
 #include <ydb/core/ymq/actor/auth_multi_factory.h>
 #include <ydb/core/ymq/base/events_writer.h>
 #include <ydb/library/folder_service/folder_service.h>
@@ -25,8 +33,25 @@ int main(int argc, char **argv) {
     factories->SqsAuthFactory = std::make_shared<NKikimr::NSQS::TMultiAuthFactory>();
     factories->SqsEventsWriterFactory = std::make_shared<TSqsEventsWriterFactory>();
     factories->SchemeOperationFactory.reset(NKikimr::NSchemeShard::DefaultOperationFactory());
+    factories->SqlBackupProvider.reset(NKikimr::NSchemeShard::NSqlBackup::CreateProvider());
+    factories->SystemViewScanFactory.reset(NKikimr::NSysView::CreateSystemViewScanFactory());
+    factories->FederatedQueryGrpcServicesFactory.reset(NKikimr::CreateFederatedQueryGrpcServicesFactory());
     factories->ConfigSwissKnife = NKikimr::NYamlConfig::CreateDefaultConfigSwissKnife();
     factories->TransferWriterFactory = std::make_shared<NKikimr::NReplication::NTransfer::TTransferWriterFactory>();
+
+    factories->AppDataInitializerFactories = {
+        NKikimr::CreateKqpAppDataInitializer,
+    };
+    factories->ServiceInitializerFactories = {
+        NKikimr::CreateWorkloadManagerServiceInitializer,
+        NKikimr::CreateFederatedQueryServiceInitializerFactory({
+            .PqCmConnections = factories->PqCmConnections,
+            .FolderServiceFactory = factories->FolderServiceFactory,
+            .AdditionalComputationNodeFactories = factories->AdditionalComputationNodeFactories,
+        }),
+        NKikimr::CreateKqpServiceInitializer,
+        NKikimr::CreateHttpProxyServiceInitializer,
+    };
 
     return ParameterizedMain(argc, argv, std::move(factories));
 }

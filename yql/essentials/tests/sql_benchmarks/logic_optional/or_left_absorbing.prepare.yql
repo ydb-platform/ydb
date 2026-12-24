@@ -1,0 +1,6 @@
+SELECT
+    Just(TRUE) AS left_value,
+    Just(Unwrap(index % 2) == 0) AS right_value
+FROM
+    Input
+;

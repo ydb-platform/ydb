@@ -1,6 +1,7 @@
 #include "rpc_scheme_base.h"
 #include "service_table.h"
 
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/grpc_services/base/base.h>
@@ -10,6 +11,8 @@
 #include <ydb/core/kqp/executer_actor/shards_resolver/kqp_shards_resolver_events.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
+
+#include <util/string/builder.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::GRPC_SERVER
 
@@ -25,6 +28,7 @@ using TEvDescribeTableRequest = TGrpcRequestOperationCall<Ydb::Table::DescribeTa
 class TDescribeTableRPC : public TRpcSchemeRequestActor<TDescribeTableRPC, TEvDescribeTableRequest> {
     using TBase = TRpcSchemeRequestActor<TDescribeTableRPC, TEvDescribeTableRequest>;
 
+    TString LogicalPath;
     const TString TablePath;
     TString OverrideName;
     NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr PendingDescribeResult;
@@ -49,7 +53,7 @@ class TDescribeTableRPC : public TRpcSchemeRequestActor<TDescribeTableRPC, TEvDe
 public:
     TDescribeTableRPC(IRequestOpCtx* msg)
         : TBase(msg)
-        , TablePath(Request_->NormalizePath(GetProtoRequest()->path()))
+        , TablePath(Request_->NormalizePath(GetProtoRequest()->path(), {}, &LogicalPath))
     {}
 
     void Bootstrap(const TActorContext &ctx) {
@@ -145,9 +149,11 @@ private:
                     selfEntry->set_name(OverrideName);
                 }
                 if (TablePath != GetProtoRequest()->path()) {
-                    const auto parts = NKikimr::SplitPath(TString{GetProtoRequest()->path()});
+                    const auto parts = NKikimr::SplitPath(LogicalPath);
                     selfEntry->set_name(parts.empty() ? TString("/") : parts.back());
                 }
+
+                FillAttributes(describeTableResult, pathDescription);
 
                 if (pathDescription.HasColumnTableDescription()) {
                     const auto& tableDescription = pathDescription.GetColumnTableDescription();
@@ -172,6 +178,28 @@ private:
                 }
 
                 const auto& tableDescription = pathDescription.GetTable();
+                const TString requestType = Request_->GetRequestType().GetOrElse("");
+                if (requestType == "dump" && HasDataTieringSettings(tableDescription)) {
+                    Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
+                        << "Cannot dump table " << TablePath.Quote()
+                        << ": exporting tables with data tiering settings is not supported"));
+                    return Reply(Ydb::StatusIds::UNSUPPORTED, ctx);
+                }
+                // Neither the dump schema nor replication's public schema can represent expressions.
+                const bool replication = requestType == "replication";
+                if (requestType == "dump" || replication) {
+                    for (const auto& column : tableDescription.GetColumns()) {
+                        if (column.HasDefaultFromExpression()) {
+                            Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
+                                << "Cannot " << (replication ? "replicate" : "dump") << " table " << TablePath.Quote()
+                                << ": " << (replication ? "replicating" : "exporting") << " tables with "
+                                << (column.GetDefaultFromExpression().GetWritable()
+                                    ? "DEFAULT expressions" : "generated columns") << " is not supported"));
+                            return Reply(replication ? Ydb::StatusIds::BAD_REQUEST : Ydb::StatusIds::UNSUPPORTED, ctx);
+                        }
+                    }
+                }
+
                 NKikimrMiniKQL::TType splitKeyType;
 
                 try {
@@ -206,7 +234,9 @@ private:
                 }
 
                 try {
-                    FillIndexDescription(describeTableResult, tableDescription);
+                    const bool physicalBloomOnly = (requestType == "dump" || replication)
+                        && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+                    FillIndexDescription(describeTableResult, tableDescription, physicalBloomOnly);
                 } catch (const std::exception& ex) {
                     return ReplyOnException(ex, "Unable to fill index description");
                 }
@@ -230,7 +260,6 @@ private:
 
                 FillStorageSettings(describeTableResult, tableDescription);
                 FillColumnFamilies(describeTableResult, tableDescription);
-                FillAttributes(describeTableResult, pathDescription);
                 FillPartitioningSettings(describeTableResult, tableDescription);
                 FillKeyBloomFilter(describeTableResult, tableDescription);
                 FillReadReplicasSettings(describeTableResult, tableDescription);

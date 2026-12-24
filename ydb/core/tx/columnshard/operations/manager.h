@@ -2,6 +2,7 @@
 #include "write.h"
 
 #include <ydb/core/tx/columnshard/common/path_id.h>
+#include <ydb/core/tx/columnshard/engines/portions/meta.h>
 #include <ydb/core/tx/columnshard/transactions/locks/abstract.h>
 #include <ydb/core/tx/locks/sys_tables.h>
 
@@ -108,7 +109,8 @@ public:
     }
 
     void OnWriteOperationFinished() {
-        AFL_VERIFY(OperationsInProgress > 0)("operations_in_progress", OperationsInProgress);
+        YDB_LOG_VERIFY(OperationsInProgress > 0,
+            {"operationsInProgress", OperationsInProgress});
         --OperationsInProgress;
     }
 
@@ -145,8 +147,11 @@ public:
     }
 
     void SetAborting() {
-        AFL_VERIFY(ReadyForAborting())("lock_id", GetLockId())("needs_aborting", NeedsAborting())(
-            "operations_in_progress", OperationsInProgress)("aborting", Aborting);
+        YDB_LOG_VERIFY(ReadyForAborting(),
+            {"lockId", GetLockId()},
+            {"needsAborting", NeedsAborting()},
+            {"operationsInProgress", OperationsInProgress},
+            {"aborting", Aborting});
         Aborting = true;
     }
 
@@ -155,8 +160,12 @@ public:
     }
 
     void SetAborted(const ui64 txId) {
-        AFL_VERIFY(IsAborting() && !Aborted && TxId == txId)("arg_tx_id", txId)("assigned_tx_id", TxId)("lock_id", GetLockId())("aborting",
-                                               IsAborting())("aborted", Aborted);
+        YDB_LOG_VERIFY(IsAborting() && !Aborted && TxId == txId,
+            {"argTxId", txId},
+            {"assignedTxId", TxId},
+            {"lockId", GetLockId()},
+            {"aborting", IsAborting()},
+            {"aborted", Aborted});
         Aborted = true;
     }
 
@@ -206,6 +215,7 @@ class TOperationsManager {
     THashMap<ui64, TLockFeatures> LockFeatures;
     THashMap<TOperationWriteId, TWriteOperation::TPtr> Operations;
     TOperationWriteId LastWriteId = TOperationWriteId(0);
+    ui64 LastNoTxLockId = ui64{ 1 } << 47;
 
 public:
     void StopWriting(const TString& errorMessage) {
@@ -216,7 +226,8 @@ public:
 
     TWriteOperation::TPtr GetOperationByInsertWriteIdVerified(const TInsertWriteId insertWriteId) const {
         auto it = InsertWriteIdToOpWriteId.find(insertWriteId);
-        AFL_VERIFY(it != InsertWriteIdToOpWriteId.end())("write_id", insertWriteId);
+        YDB_LOG_VERIFY(it != InsertWriteIdToOpWriteId.end(),
+            {"writeId", insertWriteId});
         YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
             {"event", "ask_by_insert_id"},
             {"writeId", insertWriteId},
@@ -224,31 +235,19 @@ public:
         return GetOperationVerified(it->second);
     }
 
-    void LinkInsertWriteIdToOperationWriteId(const std::vector<TInsertWriteId>& insertions, const TOperationWriteId operationId) {
-        const auto op = GetOperationVerified(operationId);
-        AFL_VERIFY(op->GetInsertWriteIds() == insertions)("operation_data", JoinSeq(", ", op->GetInsertWriteIds()))(
-            "expected", JoinSeq(", ", insertions));
-        for (auto&& i : insertions) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
-                {"event", "add_write_id_to_operation_id"},
-                {"writeId", i},
-                {"operationId", operationId});
-            InsertWriteIdToOpWriteId.emplace(i, operationId);
-        }
-    }
-
     bool Load(NTabletFlatExecutor::TTransactionContext& txc);
+    std::vector<NOlap::TPortionAddress> GetUncommittedPortionAddresses() const;
 
     std::vector<ui64> GetLockIdsOfNotProposedTransactions() const;
     bool HasWriteOperations(const TInternalPathId pathId) const;
 
-    void AddEventForTx(TColumnShard& owner, const ui64 txId, const std::shared_ptr<NOlap::NTxInteractions::ITxEventWriter>& writer);
-    void AddEventForLock(TColumnShard& owner, const ui64 lockId, const std::shared_ptr<NOlap::NTxInteractions::ITxEventWriter>& writer);
+    void AddEventForLock(ui64 lockId, const std::shared_ptr<NOlap::NTxInteractions::ITxEventWriter>& writer);
     void SetOperationFinished(const TOperationWriteId writeId);
 
     TWriteOperation::TPtr GetOperationVerified(const TOperationWriteId writeId) const {
         auto result = GetOperationOptional(writeId);
-        AFL_VERIFY(!!result)("op_id", writeId);
+        YDB_LOG_VERIFY(!!result,
+            {"opId", writeId});
         return result;
     }
 
@@ -261,15 +260,19 @@ public:
     }
 
     void CommitTransactionOnExecute(
-        TColumnShard& owner, const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc, const NOlap::TSnapshot& snapshot);
-    void CommitTransactionOnComplete(TColumnShard& owner, const ui64 txId, const ui64 lockId, const NOlap::TSnapshot& snapshot);
+        TColumnShard& owner, ui64 txId, ui64 lockId, NTabletFlatExecutor::TTransactionContext& txc, const NOlap::TSnapshot& snapshot);
+    void CommitTransactionOnComplete(TColumnShard& owner, const ui64 txId, const ui64 lockId);
     void LinkTransactionOnExecute(TLockFeatures& lock, NTabletFlatExecutor::TTransactionContext& txc);
     void LinkTransactionOnComplete(const ui64 lockId, const ui64 txId);
-    void AbortTransactionOnExecute(TColumnShard& owner, const ui64 txId, const ui64 lockId, NTabletFlatExecutor::TTransactionContext& txc);
+    void AbortTransactionOnExecute(TColumnShard& owner, ui64 txId, ui64 lockId, NTabletFlatExecutor::TTransactionContext& txc);
+    // The caller must have already transitioned the lock to Aborting.
+    void DoAbortTransactionOnExecute(TColumnShard& owner, const ui64 txId, const ui64 lockId, NTabletFlatExecutor::TTransactionContext& txc);
     void AbortTransactionOnComplete(TColumnShard& owner, const ui64 txId, const ui64 lockId);
 
     void BreakConflictingTxs(const TLockFeatures& lock);
     void BreakConflictingTxs(const ui64 lockId);
+
+    void BreakUnplannedLocksForTable(TColumnShard& owner, const TSchemeShardLocalPathId pathId);
 
     std::optional<ui64> GetLockForTx(const ui64 txId) const;
 
@@ -287,43 +290,44 @@ public:
 
     TLockFeatures& GetLockFeaturesForTxVerified(const ui64 txId) {
         auto lockId = GetLockForTxOptional(txId);
-        AFL_VERIFY(lockId)("tx_id", txId);
+        YDB_LOG_VERIFY(lockId,
+            {"txId", txId});
         return GetLockVerified(*lockId);
     }
 
     ui64 GetLockForTxVerified(const ui64 txId) const {
         auto result = GetLockForTxOptional(txId);
-        AFL_VERIFY(result)("tx_id", txId);
+        YDB_LOG_VERIFY(result,
+            {"txId", txId});
         return *result;
     }
 
     TWriteOperation::TPtr CreateWriteOperation(const TUnifiedPathId& pathId, const ui64 lockId, const ui64 cookie,
         const std::optional<ui32> granuleShardingVersionId, const NEvWrite::EModificationType mType, const bool isBulk);
+    void PrepareAndPersistOperation(NTabletFlatExecutor::TTransactionContext& txc, TWriteOperation& owner,
+        const std::vector<TInsertWriteId>& insertWriteIds, const std::vector<ui64>& portionIds);
 
-    bool RegisterLock(const ui64 lockId, const ui64 generationId) {
-        if (LockFeatures.contains(lockId)) {
-            return false;
-        } else {
-            LockFeatures.emplace(lockId, TLockFeatures(lockId, generationId));
-            return true;
-        }
+    ui64 AllocateNoTxLockId();
+
+    TLockFeatures& GetOrCreateLock(const ui64 lockId, const ui64 generationId) {
+        return LockFeatures.try_emplace(lockId, lockId, generationId).first->second;
     }
 
     static TConclusion<EOperationBehaviour> GetBehaviour(const NEvents::TDataEvents::TEvWrite& evWrite);
 
     TLockFeatures& GetLockVerified(const ui64 lockId) {
         auto result = GetLockOptional(lockId);
-        AFL_VERIFY(result)("lock_id", lockId);
+        YDB_LOG_VERIFY(result,
+            {"lockId", lockId});
         return *result;
     }
 
     TLockFeatures* GetLockOptional(const ui64 lockId) {
-        auto it = LockFeatures.find(lockId);
-        if (it != LockFeatures.end()) {
-            return &it->second;
-        } else {
-            return nullptr;
-        }
+        return LockFeatures.FindPtr(lockId);
+    }
+
+    const TLockFeatures* GetLockOptional(const ui64 lockId) const {
+        return LockFeatures.FindPtr(lockId);
     }
 
     bool HasReadLocks(const TInternalPathId pathId) const {
@@ -334,6 +338,7 @@ public:
 
 private:
     TOperationWriteId BuildNextOperationWriteId();
+    void RegisterInsertWriteIds(const TWriteOperation& owner);
     void RemoveOperationOnExecute(const TWriteOperation::TPtr& op, NTabletFlatExecutor::TTransactionContext& txc);
     void RemoveOperationOnComplete(const TWriteOperation::TPtr& op);
     void OnTransactionFinishOnExecute(const TVector<TWriteOperation::TPtr>& operations, const TLockFeatures& lock, const ui64 txId,

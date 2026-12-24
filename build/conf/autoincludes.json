@@ -1,4 +1,5 @@
 [
+    "build/tests/config/linter_configs/strictfmt",
     "devtools/ya",
     "library/cpp/geo",
     "util",

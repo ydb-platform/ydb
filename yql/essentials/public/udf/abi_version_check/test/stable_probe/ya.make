@@ -1,10 +1,6 @@
 LIBRARY()
 
-YQL_ABI_VERSION(
-    2
-    47
-    0
-)
+YQL_LAST_ABI_VERSION()
 
 SRCS(
     abi_probe_stable.cpp

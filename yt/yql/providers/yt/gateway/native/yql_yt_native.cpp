@@ -54,6 +54,7 @@
 #include <yt/cpp/mapreduce/common/helpers.h>
 #include <yt/cpp/mapreduce/common/wait_proxy.h>
 #include <yt/cpp/mapreduce/interface/error_codes.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
 
 #include <library/cpp/yson/node/node_io.h>
 #include <library/cpp/threading/future/async.h>
@@ -736,6 +737,8 @@ public:
                 future = DoMerge(op.Cast(), execCtx);
             } else if (auto op = opBase.Maybe<TYtPersist>()) {
                 future = DoPersist(op.Cast(), execCtx);
+            } else if (auto op = opBase.Maybe<TYtAlter>()) {
+                future = DoAlter(op.Cast(), execCtx);
             } else if (auto op = opBase.Maybe<TYtMap>()) {
                 future = DoMap(op.Cast(), execCtx, ctx);
             } else if (auto op = opBase.Maybe<TYtReduce>()) {
@@ -2266,7 +2269,7 @@ private:
                         tablesToSLock.erase(std::unique(tablesToSLock.begin(), tablesToSLock.end()), tablesToSLock.end());
                     }
 
-                    auto snapshotTx = entry->GetSnapshotTx(epoch != 0);
+                    auto snapshotTx = entry->GetSnapshotTx(epoch != 0, grp.second.ExecContext->Options_.PassiveExecution());
                     auto snapshotTxId = snapshotTx->GetId();
                     auto snapshotTxIdStr = GetGuidAsString(snapshotTxId);
 
@@ -2616,7 +2619,7 @@ private:
         auto cluster = execCtx->Cluster_;
         auto entry = execCtx->GetEntry();
 
-        const bool enableDynamicTablesWrite = execCtx->Options_.Config()->_EnableDynamicTablesWrite.Get(cluster).GetOrElse(false);
+        const bool enableDynamicTablesWrite = execCtx->Options_.Config()->_EnableDynamicTablesWrite.Get(cluster).GetOrElse(true);
         YQL_ENSURE(!dstIsDynamic || enableDynamicTablesWrite);
 
         TString tmpFolder = GetTablesTmpFolder(*execCtx->Options_.Config(), cluster, execCtx->Session_->UseSecureTmp_, execCtx->Session_->OperationOptions_);
@@ -3672,10 +3675,10 @@ private:
     {
         TScopedAlloc alloc(__LOCATION__);
         alloc.SetLimit(execCtx->Options_.Config()->DefaultCalcMemoryLimit.Get().GetOrElse(0));
-        TMemoryUsageInfo memInfo("Pull");
+        TMemoryUsageHolder memInfo("Pull");
         TTypeEnvironment env(alloc);
         THolderFactory holderFactory(alloc.Ref(), memInfo, execCtx->FunctionRegistry_);
-        NCommon::TCodecContext codecCtx(env, *execCtx->FunctionRegistry_, &holderFactory);
+        NCommon::TCodecContext codecCtx(env, &holderFactory);
 
         bool useSkiff = execCtx->Options_.Config()->UseSkiff.Get(execCtx->Cluster_).GetOrElse(DEFAULT_USE_SKIFF);
 
@@ -4196,6 +4199,26 @@ private:
 
                 return MakeFuture();
             }
+        });
+    }
+
+    TFuture<void> DoAlter(TYtAlter, const TExecContext<TRunOptions>::TPtr& execCtx) {
+        YQL_ENSURE(execCtx->InputTables_.size() == 1);
+        YQL_ENSURE(execCtx->OutTables_.size() == 1);
+        return execCtx->Session_->Async([execCtx]() {
+            YQL_LOG_CTX_ROOT_SESSION_SCOPE(execCtx->LogCtx_);
+            const auto entry = execCtx->GetEntry();
+            execCtx->QueryCacheItem.reset();
+            auto& out = execCtx->OutTables_.front();
+            entry->DeleteAtFinalize(out.Path);
+            execCtx->PrepareSecureTmpFolder();
+            entry->CreateDefaultTmpFolder();
+            CreateParents({out.Path}, entry->CacheTx);
+            entry->Tx->Copy(execCtx->InputTables_.front().Name, out.Path, TCopyOptions().Force(true));
+
+            const auto nativeYtTypeCompatibility = execCtx->Options_.Config()->NativeYtTypeCompatibility.Get(execCtx->Cluster_).GetOrElse(NTCF_LEGACY);
+            const auto schema = RowSpecToYTSchema(out.Spec[YqlRowSpecAttribute], nativeYtTypeCompatibility);
+            entry->Tx->AlterTable(out.Path, TAlterTableOptions().Schema(schema));
         });
     }
 
@@ -5133,7 +5156,7 @@ private:
             writerOptions.Config(config);
         }
 
-        NCommon::TCodecContext codecCtx(builder.GetTypeEnvironment(), *execCtx->FunctionRegistry_);
+        NCommon::TCodecContext codecCtx(builder.GetTypeEnvironment());
         TMkqlIOSpecs specs;
         if (execCtx->Options_.Config()->UseSkiff.Get(execCtx->Cluster_).GetOrElse(DEFAULT_USE_SKIFF)) {
             specs.SetUseSkiff(execCtx->Options_.OptLLVM());
@@ -5959,7 +5982,7 @@ private:
             root = builder.TransformAndOptimizeProgram(root, transform);
             if (transform.HasSecondPhase()) {
                 root = builder.TransformAndOptimizeProgram(root, transform);
-                codecCtx.Reset(new TCodecContext(builder.GetTypeEnvironment(), *execCtx->FunctionRegistry_));
+                codecCtx.Reset(new TCodecContext(builder.GetTypeEnvironment()));
                 pathPrefix = tmpFiles->TmpDir.GetPath() + '/';
             }
             size_t nodeCount = 0;
@@ -5992,9 +6015,9 @@ private:
 
                 switch (format) {
                     case IDataProvider::EResultFormat::Skiff: {
-                        TMemoryUsageInfo memInfo("Calc");
+                        TMemoryUsageHolder memInfo("Calc");
                         THolderFactory holderFactory(alloc.Ref(), memInfo, execCtx->FunctionRegistry_);
-                        TCodecContext codecCtx(builder.GetTypeEnvironment(), *execCtx->FunctionRegistry_, &holderFactory);
+                        TCodecContext codecCtx(builder.GetTypeEnvironment(), &holderFactory);
 
                         auto skiffBuilder = factory.Create(codecCtx, holderFactory);
                         skiffBuilder->WriteValue(value, root.GetStaticType());
@@ -6093,13 +6116,13 @@ private:
 
                 TScopedAlloc alloc(__LOCATION__);
                 alloc.SetLimit(execCtx->Options_.Config()->DefaultCalcMemoryLimit.Get().GetOrElse(0));
-                TMemoryUsageInfo memInfo("Calc");
+                TMemoryUsageHolder memInfo("Calc");
                 TTypeEnvironment env(alloc);
                 THolderFactory holderFactory(alloc.Ref(), memInfo, execCtx->FunctionRegistry_);
 
                 switch (format) {
                     case IDataProvider::EResultFormat::Skiff: {
-                        TCodecContext codecCtx(env, *execCtx->FunctionRegistry_, &holderFactory);
+                        TCodecContext codecCtx(env, &holderFactory);
 
                         auto skiffBuilder = factory.Create(codecCtx, holderFactory);
                         for (; reader->IsValid(); reader->Next()) {
@@ -6391,6 +6414,8 @@ private:
         } else if (op.Maybe<TYtPersist>()) {
             return TOperationProgress::EOpBlockStatus::None;
         } else if (op.Maybe<TYtMerge>()) {
+            return TOperationProgress::EOpBlockStatus::None;
+        } else if (op.Maybe<TYtAlter>()) {
             return TOperationProgress::EOpBlockStatus::None;
         } else if (op.Maybe<TYtTouch>()) {
             return TOperationProgress::EOpBlockStatus::None;

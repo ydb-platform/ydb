@@ -157,7 +157,7 @@ bool Validate(const TParsedTokenList& query, const TParsedTokenList& formattedQu
             if (inToken.Name != outToken.Name) {
                 return false;
             }
-            if (IsProbablyKeyword(inToken)) {
+            if (inToken.Name == "TSKIP" || IsProbablyKeyword(inToken)) {
                 if (!AsciiEqualsIgnoreCase(inToken.Content, outToken.Content)) {
                     return false;
                 }
@@ -1196,6 +1196,11 @@ private:
     void VisitAnalyze(const TRule_analyze_stmt& msg) {
         NewLine();
         VisitAllFields(TRule_analyze_stmt::GetDescriptor(), msg);
+    }
+
+    void VisitChecksumTable(const TRule_checksum_table_stmt& msg) {
+        NewLine();
+        VisitAllFields(TRule_checksum_table_stmt::GetDescriptor(), msg);
     }
 
     void VisitBackup(const TRule_backup_stmt& msg) {
@@ -3310,6 +3315,8 @@ TStaticData::TStaticData()
           {TRule_id_table::GetDescriptor(), EScope::Identifier},
           {TRule_id_without::GetDescriptor(), EScope::Identifier},
           {TRule_id_hint::GetDescriptor(), EScope::Identifier},
+          {TRule_id_pattern::GetDescriptor(), EScope::Identifier},
+          {TRule_id_skip::GetDescriptor(), EScope::Identifier},
           {TRule_identifier::GetDescriptor(), EScope::Identifier},
           {TRule_id_table_or_type::GetDescriptor(), EScope::Identifier},
           {TRule_bind_parameter::GetDescriptor(), EScope::Identifier},
@@ -3440,6 +3447,7 @@ TStaticData::TStaticData()
           {TRule_alter_backup_collection_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitAlterBackupCollection)},
           {TRule_drop_backup_collection_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitDropBackupCollection)},
           {TRule_analyze_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitAnalyze)},
+          {TRule_checksum_table_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitChecksumTable)},
           {TRule_create_resource_pool_classifier_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitCreateResourcePoolClassifier)},
           {TRule_alter_resource_pool_classifier_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitAlterResourcePoolClassifier)},
           {TRule_drop_resource_pool_classifier_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitDropResourcePoolClassifier)},
@@ -3700,9 +3708,8 @@ THashSet<TString> GetKeywords() {
         auto after = s.substr(pos1 + 1, pos2 - pos1 - 1);
         SubstGlobal(after, " ", "");
         SubstGlobal(after, "'", "");
-        if (after == before) {
-            // Cerr << before << "\n";
-            res.insert(before);
+        if (after == before || (before.StartsWith("T") && after == TStringBuf(before).substr(1))) {
+            res.insert(after);
         }
     }
 

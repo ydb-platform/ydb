@@ -3,6 +3,7 @@
 
 #include <util/system/types.h>
 #include <vector>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NMerger {
 
@@ -33,7 +34,7 @@ public:
     TSortCursor& NextChild() { return Queue[NextChildIndex()]; }
 
     void Next() {
-        Y_ABORT_UNLESS(Size());
+        YDB_ABORT_UNLESS_OR_THROW(Size());
 
         if (Queue.front().Next()) {
             UpdateTop();

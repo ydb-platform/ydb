@@ -28,58 +28,129 @@ NTable::TLead CreateLeadFrom(const TTableRange& range) {
     return lead;
 }
 
-void AddRowToLevel(TBufferData& buffer, TClusterId parent, TClusterId child, const TString& embedding, bool isPostingLevel) {
+bool TryAddUploadRow(TBufferData& buffer, const TIndexBuildScanSettings& scanSettings,
+    TConstArrayRef<TCell> pk, TConstArrayRef<TCell> data, TConstArrayRef<TCell> originalKey) {
+    // Keep an oversized row in a batch by itself.
+    const auto rowBytes = TSerializedCellVec::SerializedSize(pk)
+        + (data.empty() ? 0 : TSerializedCellVec::SerializedSize(data));
+    if (!buffer.IsEmpty() && (buffer.GetRows() > scanSettings.GetMaxBatchRows()
+            || buffer.GetBufferBytes() + rowBytes > scanSettings.GetMaxBatchBytes())) {
+        return false;
+    }
+    buffer.AddRow(pk, data, originalKey);
+    return true;
+}
+
+namespace {
+bool TryAddPosting(TBufferData& buffer, const TIndexBuildScanSettings& scanSettings,
+    TClusterId parent, TConstArrayRef<TCell> sourceKey, TConstArrayRef<TCell> dataColumns,
+    TConstArrayRef<TCell> originalKey, bool isPostingLevel, std::optional<bool> foreign, double distance) {
+    if (isPostingLevel) {
+        parent = SetPostingParentFlag(parent);
+    } else {
+        EnsureNoPostingParentFlag(parent);
+    }
+
+    TVector<TCell> pk(::Reserve(sourceKey.size() + 1));
+    if (!foreign) {
+        pk.push_back(TCell::Make(parent));
+        pk.insert(pk.end(), sourceKey.begin(), sourceKey.end());
+        return TryAddUploadRow(buffer, scanSettings, pk, dataColumns, originalKey);
+    }
+
+    // Put the cluster last so the filter scan can group postings by source key.
+    pk.insert(pk.end(), sourceKey.begin(), sourceKey.end());
+    pk.push_back(TCell::Make(parent));
+    TVector<TCell> data(::Reserve(dataColumns.size() + 2));
+    data.push_back(TCell::Make(*foreign));
+    data.push_back(TCell::Make(distance));
+    data.insert(data.end(), dataColumns.begin(), dataColumns.end());
+    return TryAddUploadRow(buffer, scanSettings, pk, data, originalKey);
+}
+} // namespace
+
+bool TryAddRowToLevel(TBufferData& buffer, const TIndexBuildScanSettings& scanSettings,
+    TClusterId parent, TClusterId child, const TString& embedding, bool isPostingLevel) {
     if (isPostingLevel) {
         child = SetPostingParentFlag(child);
     } else {
         EnsureNoPostingParentFlag(child);
     }
 
-    std::array<TCell, 2> pk;
-    pk[0] = TCell::Make(parent);
-    pk[1] = TCell::Make(child);
-
-    std::array<TCell, 1> data;
-    data[0] = TCell{embedding};
-
-    buffer.AddRow(pk, data);
+    const std::array pk{TCell::Make(parent), TCell::Make(child)};
+    const std::array data{TCell{embedding}};
+    return TryAddUploadRow(buffer, scanSettings, pk, data);
 }
 
-void AddRowToData(TBufferData& buffer, TClusterId parent, TArrayRef<const TCell> sourcePk,
-    TArrayRef<const TCell> dataColumns, TArrayRef<const TCell> origKey, bool isPostingLevel) {
-    if (isPostingLevel) {
-        parent = SetPostingParentFlag(parent);
-    } else {
-        EnsureNoPostingParentFlag(parent);
+size_t TPostingWriter::WriteMatches(TClusterId child, TConstArrayRef<TCell> sourceKey, TConstArrayRef<TCell> data,
+    TConstArrayRef<TCell> originalKey, bool isPostingLevel, std::optional<bool> firstForeign, size_t next) {
+    while (next < Matches.size()) {
+        const auto& [pos, distance] = Matches[next];
+        auto foreign = firstForeign;
+        if (foreign && next != 0) {
+            foreign = true;
+        }
+        if (TryAddPosting(*Output, Settings, child + pos, sourceKey, data, originalKey, isPostingLevel, foreign, distance)) {
+            ++next;
+        } else if (!Uploader.TryFlushRows(*Output)) {
+            break;
+        }
     }
-
-    TVector<TCell> pk(::Reserve(sourcePk.size() + 1));
-    pk.push_back(TCell::Make(parent));
-    pk.insert(pk.end(), sourcePk.begin(), sourcePk.end());
-
-    buffer.AddRow(pk, dataColumns, origKey);
+    return next;
 }
 
-void AddRowToDataWithForeign(TBufferData& buffer, TClusterId parent, TArrayRef<const TCell> sourcePk,
-    TArrayRef<const TCell> dataColumns, TArrayRef<const TCell> origKey, bool isForeign, double distance, bool isPostingLevel) {
-    if (isPostingLevel) {
-        parent = SetPostingParentFlag(parent);
-    } else {
-        EnsureNoPostingParentFlag(parent);
+void TPostingWriter::WriteRow(TClusterId child, TConstArrayRef<TCell> sourceKey, TConstArrayRef<TCell> data,
+    TConstArrayRef<TCell> originalKey, bool isPostingLevel, std::optional<bool> firstForeign) {
+    Y_DEBUG_ABORT_UNLESS(!Pending);
+    const auto next = WriteMatches(child, sourceKey, data, originalKey, isPostingLevel, firstForeign, 0);
+    if (next < Matches.size()) {
+        // The scan or replay row may release its cells before the upload acknowledges.
+        Pending = TPendingRow{
+            child, TOwnedCellVec(sourceKey), TOwnedCellVec(data), TOwnedCellVec(originalKey),
+            isPostingLevel, firstForeign, next
+        };
     }
+}
 
-    TVector<TCell> pk(::Reserve(sourcePk.size() + 1));
-    pk.insert(pk.end(), sourcePk.begin(), sourcePk.end());
-    // Cluster ID in the end of the key to allow filtering row duplicates based on foreign key
-    // I.e. we'll have to select 3 nearest rows for every PK from each 9, for example
-    pk.push_back(TCell::Make(parent));
+bool TPostingWriter::Resume() {
+    if (Pending) {
+        auto& row = *Pending;
+        row.Next = WriteMatches(row.Child, row.SourceKey, row.Data, row.OriginalKey,
+            row.IsPostingLevel, row.FirstForeign, row.Next);
+        if (row.Next < Matches.size()) {
+            return false;
+        }
+        Pending.reset();
+    }
+    return true;
+}
 
-    // isForeign and distance in the beginning of the row
-    TVector<TCell> data;
-    data.push_back(TCell::Make(isForeign));
-    data.push_back(TCell::Make(distance));
-    data.insert(data.end(), dataColumns.begin(), dataColumns.end());
-    buffer.AddRow(pk, data, origKey);
+google::protobuf::RepeatedPtrField<TProtoStringType> MakeUploadDataColumns(const TUserTable& table,
+    const TProtoStringType& embedding, const google::protobuf::RepeatedPtrField<TProtoStringType>& data,
+    NKikimrSchemeOp::EIndexType indexType,
+    const google::protobuf::RepeatedPtrField<TProtoStringType>& pkColumns)
+{
+    auto result = data;
+    if (indexType != NKikimrSchemeOp::EIndexTypeGlobalHnsw
+            || std::find(data.begin(), data.end(), embedding) != data.end()) {
+        return result;
+    }
+    // HNSW builds its graph from the posting-table vectors. Embeddings in the
+    // original primary key already travel in key cells, including prefix scans
+    // whose intermediate table has a different primary key.
+    if (!pkColumns.empty()) {
+        if (std::find(pkColumns.begin(), pkColumns.end(), embedding) != pkColumns.end()) {
+            return result;
+        }
+    } else {
+        for (const auto tag : table.KeyColumnIds) {
+            if (table.Columns.at(tag).Name == embedding) {
+                return result;
+            }
+        }
+    }
+    *result.Add() = embedding;
+    return result;
 }
 
 TTags MakeScanTags(const TUserTable& table, const TProtoStringType& embedding,
@@ -100,7 +171,12 @@ TTags MakeScanTags(const TUserTable& table, const TProtoStringType& embedding,
         dataPos = result.size();
     } else {
         embeddingPos = result.size();
-        dataPos = result.size() + (forBuild ? 0 : 1); // always include embedding in build tables
+        // The embedding is already emitted as part of sourcePk when it belongs
+        // to the main table key. Keep scanning it for distance calculations,
+        // but don't duplicate it among the output value cells.
+        const bool embeddingIsKey = std::find(table.KeyColumnIds.begin(), table.KeyColumnIds.end(), embeddingTag)
+            != table.KeyColumnIds.end();
+        dataPos = result.size() + (!forBuild || embeddingIsKey);
         result.push_back(embeddingTag);
     }
     for (const auto& column : data) {

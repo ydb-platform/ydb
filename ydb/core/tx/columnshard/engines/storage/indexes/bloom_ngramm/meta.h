@@ -28,7 +28,7 @@ private:
     }
 
     [[nodiscard]] bool Initialize() {
-        AFL_VERIFY(!ResultSchema);
+        YDB_LOG_VERIFY(!ResultSchema);
         if (auto c = ValidateRequest(); c.IsFail()) {
             YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD, "",
                 {"indexInit", c.GetErrorMessage()});
@@ -85,12 +85,29 @@ protected:
         return TBase::CheckSameColumnsForModification(newMeta);
     }
 
+    virtual TConclusionStatus DoCheckReuseCompatibility(const IIndexMeta& newMeta) const override {
+        const auto& bMeta = static_cast<const TIndexMeta&>(newMeta);
+        if (Request.ResolvedCaseSensitive() != bMeta.Request.ResolvedCaseSensitive()) {
+            return TConclusionStatus::Fail("cannot reuse bloom ngram index data with a different case_sensitive");
+        }
+
+        if (Request.ResolvedNGrammSize() != bMeta.Request.ResolvedNGrammSize()) {
+            return TConclusionStatus::Fail("cannot reuse bloom ngram index data with a different ngram_size");
+        }
+
+        if (Request.ResolvedHashesCount() != bMeta.Request.ResolvedHashesCount()) {
+            return TConclusionStatus::Fail("cannot reuse bloom ngram index data with a different hashes_count");
+        }
+
+        return TConclusionStatus::Success();
+    }
+
     virtual std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> DoBuildIndexImpl(
         TChunkedBatchReader& reader, const ui32 recordsCount) const override;
 
     virtual bool DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) override {
-        AFL_VERIFY(TBase::DoDeserializeFromProto(proto));
-        AFL_VERIFY(proto.HasBloomNGrammFilter());
+        YDB_LOG_VERIFY(TBase::DoDeserializeFromProto(proto));
+        YDB_LOG_VERIFY(proto.HasBloomNGrammFilter());
         const auto& bFilter = proto.GetBloomNGrammFilter();
 
         {
@@ -141,7 +158,7 @@ public:
         : TBase(indexId, indexName, columnId, storageId, inheritPortionIndex, dataExtractor, bitsStorageConstructor)
         , Request(request)
     {
-        AFL_VERIFY(Initialize());
+        YDB_LOG_VERIFY(Initialize());
     }
 
     virtual TString GetClassName() const override {

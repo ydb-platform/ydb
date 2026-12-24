@@ -2,6 +2,7 @@
 #include "kqp_read_actor.h"
 
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
@@ -14,9 +15,12 @@
 
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_impl.h>
 
+#include <util/generic/is_in.h>
 #include <util/string/vector.h>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 namespace NKikimr {
     namespace NKqp {
@@ -78,6 +82,7 @@ namespace NKikimr {
                 : Settings(std::move(settings))
                 , TopK(Settings.GetTopK())
                 , LevelTop(std::max<ui32>(1, Settings.GetLevelTop()))
+                , EffectiveHnswEfSearch(Settings.GetHnswEfSearch())
                 , OverlapClusters(Settings.GetOverlapClusters())
                 , PostingCovers(Settings.GetPostingCovers())
                 , HasPrefix(Settings.GetHasPrefix())
@@ -96,6 +101,9 @@ namespace NKikimr {
                 , InnerReadFactory(std::move(innerReadFactory))
                 , MySpan(TWilsonKqp::VectorResolveActor, NWilson::TTraceId(traceId), "VectorSearchActor")
             {
+                YQL_ENSURE(!Settings.HasScoreColumnIndex()
+                        || (PostingCovers && Settings.GetScoreColumnIndex() < Settings.OutputColumnsSize()),
+                    "Vector score column requires a covered posting read and a valid output position");
                 IngressStats.Level = statsLevel;
                 Snapshot = IKqpGateway::TKqpSnapshot(Settings.GetSnapshot().GetStep(), Settings.GetSnapshot().GetTxId());
 
@@ -104,7 +112,7 @@ namespace NKikimr {
                 // the process has provisioned a non-empty cache.
                 const auto& levelTableId = Settings.GetLevelTable().GetTableId();
                 LevelTablePathId = TPathId(levelTableId.GetOwnerId(), levelTableId.GetTableId());
-                UseLevelCache = LevelsCache && LevelsCache->MaxBytes() > 0;
+                UseLevelCache = LevelsCache && LevelsCache->IsEnabled();
 
                 MainKeyTypeInfos.reserve(Settings.MainTableKeyColumnsSize());
                 for (const auto& pk : Settings.GetMainTableKeyColumns()) {
@@ -124,9 +132,9 @@ namespace NKikimr {
                     InnerReadFactory = [this](const NKikimrTxDataShard::TKqpReadRangesSourceSettings* src,
                                               TIntrusivePtr<NActors::TProtoArenaHolder> arena,
                                               const NActors::TActorId& parentId,
-                                              TVector<TSerializedCellVec>&& keyPoints) {
+                                              TVector<TSerializedCellVec>&& keyPoints, bool expandToFullShards) {
                         return CreateKqpReadActor(src, std::move(arena), parentId, 0, IngressStats.Level, TxId, TaskId,
-                                                  TypeEnv, HolderFactory, Alloc, TraceId, Counters, std::move(keyPoints));
+                                                  TypeEnv, HolderFactory, Alloc, TraceId, Counters, std::move(keyPoints), expandToFullShards);
                     };
                 }
             }
@@ -140,19 +148,35 @@ namespace NKikimr {
             void BuildCoveredPostingColumns() {
                 YQL_ENSURE(Settings.PostingOutputColumnIdsSize() == Settings.OutputColumnsSize());
                 THashMap<ui32, ui32> idToPos;
-                for (size_t i = 0; i < Settings.PostingOutputColumnIdsSize(); ++i) {
-                    idToPos.emplace(Settings.GetPostingOutputColumnIds(i), i);
+                CoveredOutputPositions.resize(Settings.OutputColumnsSize());
+                ui32 nextPos = 0;
+                for (ui32 i = 0; i < Settings.OutputColumnsSize(); ++i) {
+                    if (Settings.HasScoreColumnIndex() && i == Settings.GetScoreColumnIndex()) {
+                        continue;
+                    }
+                    idToPos.emplace(Settings.GetPostingOutputColumnIds(i), nextPos);
+                    CoveredOutputPositions[i] = nextPos++;
+                }
+                if (Settings.HasScoreColumnIndex()) {
+                    const auto [it, inserted] = idToPos.emplace(Settings.GetPostingEmbeddingColumnId(), nextPos);
+                    CoveredNeedsEmbedding = inserted;
+                    if (inserted) {
+                        ++nextPos;
+                    }
+                    CoveredEmbeddingPosition = it->second;
                 }
                 CoveredPkPositions.resize(Settings.MainTableKeyColumnsSize());
-                ui32 nextPos = Settings.OutputColumnsSize();
-                for (size_t j = 0; j < Settings.MainTableKeyColumnsSize(); ++j) {
-                    ui32 id = Settings.GetPostingTableKeyColumnIds(j + 1);
-                    auto [it, inserted] = idToPos.emplace(id, nextPos);
+                for (ui32 j = 0; j < Settings.MainTableKeyColumnsSize(); ++j) {
+                    const auto [it, inserted] = idToPos.emplace(Settings.GetPostingTableKeyColumnIds(j + 1), nextPos);
                     if (inserted) {
                         CoveredExtraPkIndices.push_back(j);
                         ++nextPos;
                     }
                     CoveredPkPositions[j] = it->second;
+                }
+                CoveredScorePosition = nextPos;
+                if (Settings.HasScoreColumnIndex()) {
+                    CoveredOutputPositions[Settings.GetScoreColumnIndex()] = CoveredScorePosition;
                 }
             }
 
@@ -237,6 +261,19 @@ namespace NKikimr {
 
             // ---- Search driver -----------------------------------------------------
 
+            bool IsHnsw() const {
+                // The compiler supplies efSearch for both prefixed and unprefixed HNSW.
+                return Settings.HasHnswEfSearch();
+            }
+
+            bool IsUnprefixedHnsw() const {
+                return IsHnsw() && !HasPrefix;
+            }
+
+            bool UsesHnswShardRouting() const {
+                return IsUnprefixedHnsw() && AppData()->FeatureFlags.GetEnableHnswIndex();
+            }
+
             void StartSearch() {
                 if (!Settings.HasIndexSettings()) {
                     RuntimeError("Index settings are required", NYql::NDqProto::StatusIds::INTERNAL_ERROR);
@@ -261,9 +298,24 @@ namespace NKikimr {
                 }
 
                 TString error;
-                RankClusters = NKikimr::NKMeans::CreateClustersAutoDetect(Settings.GetIndexSettings(), TargetVector, 0, error);
+                // Ranking needs vector geometry, while the posting read still
+                // needs the original HNSW construction settings.
+                auto distanceSettings = NKMeans::MakeDistanceSettings(Settings.GetIndexSettings());
+                RankClusters = IsHnsw()
+                    ? NKMeans::CreateClusters(distanceSettings, 0, error)
+                    : NKMeans::CreateClustersAutoDetect(distanceSettings, TargetVector, 0, error);
                 if (!RankClusters) {
                     RuntimeError(error, NYql::NDqProto::StatusIds::INTERNAL_ERROR);
+                    return;
+                }
+                if (IsHnsw() && !RankClusters->IsExpectedFormat(TargetVector)) {
+                    RuntimeError(TStringBuilder() << "Target vector has invalid format: "
+                        << RankClusters->FormatError(TargetVector), NYql::NDqProto::StatusIds::BAD_REQUEST);
+                    return;
+                }
+
+                if (IsUnprefixedHnsw() && !UsesHnswShardRouting()) {
+                    StartPosting();
                     return;
                 }
 
@@ -377,11 +429,26 @@ namespace NKikimr {
                 }
             }
 
-            // Insert a child into the round's bounded max-heap of the LevelTop nearest
-            // (keyed by distance). Once full, a child no nearer than the current worst is
-            // dropped, so the ranking structure never grows past LevelTop regardless of how
-            // many shards contribute.
-            void PushLevelCandidate(TClusterId id, double distance) {
+            bool UsesAdaptiveProbing() const {
+                const double ratio = Settings.GetHnswAdaptiveProbeRatio();
+                return UsesHnswShardRouting()
+                    && LevelTop >= 2 && Settings.GetIndexLevels() == 1
+                    && ratio >= 1.0 && ratio <= 1000000.0;
+            }
+
+            bool UsesSquaredCentroidDistance() const {
+                return UsesAdaptiveProbing()
+                    && Settings.GetIndexSettings().metric() == Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN;
+            }
+
+            // Keep at most LevelTop centroids across all shards.
+            void PushLevelCandidate(TClusterId id, TStringBuf centroid) {
+                const double distance = UsesSquaredCentroidDistance()
+                    ? NKMeans::CalcSquaredEuclideanDistance(centroid, TargetVector)
+                    : RankClusters->CalcDistance(centroid, TargetVector);
+                if (std::isnan(distance)) {
+                    return;
+                }
                 auto cmp = [](const auto& a, const auto& b) { return a.second < b.second; };
                 if (LevelCandidates.size() < LevelTop || distance < LevelCandidates.front().second) {
                     PushBoundedMaxHeap(LevelCandidates, LevelTop, std::make_pair(id, distance), cmp);
@@ -416,7 +483,7 @@ namespace NKikimr {
                                 for (auto & cell: row) {
                                     acc.Bytes += cell.Size();
                                 }
-                                PushLevelCandidate(row[0].AsValue<ui64>(), RankClusters->CalcDistance(centroid, TargetVector));
+                                PushLevelCandidate(row[0].AsValue<ui64>(), centroid);
                             }
                             continue;
                         }
@@ -434,7 +501,52 @@ namespace NKikimr {
                 }
             }
 
+            void MaybeReduceHnswProbes() {
+                if (!UsesAdaptiveProbing() || LevelCandidates.size() < 2) {
+                    return;
+                }
+                for (const auto& candidate : LevelCandidates) {
+                    if (!std::isfinite(candidate.second)) {
+                        return;
+                    }
+                }
+                const auto nearest = std::min_element(LevelCandidates.begin(), LevelCandidates.end(),
+                    [](const auto& a, const auto& b) { return a.second < b.second; });
+                double second = std::numeric_limits<double>::max();
+                for (const auto& candidate : LevelCandidates) {
+                    if (&candidate != &*nearest) {
+                        second = std::min(second, candidate.second);
+                    }
+                }
+                const double best = nearest->second;
+                const double ratio = Settings.GetHnswAdaptiveProbeRatio();
+                const bool innerProduct = Settings.GetIndexSettings().metric()
+                    == Ydb::Table::VectorIndexSettings::SIMILARITY_INNER_PRODUCT;
+                // The distance metrics use squared L2, L1 or 1 - cosine similarity.
+                // Clamp tiny negative cosine distances caused by rounding to zero.
+                // Inner-product ranks are signed, so use a relative gap normalized
+                // by the larger magnitude of the two scores.
+                const bool canReduce = innerProduct
+                    ? second - best > (ratio - 1.0) * std::max(std::abs(best), std::abs(second))
+                    : std::max(0.0, second) > ratio * std::max(0.0, best);
+                if (!canReduce) {
+                    return;
+                }
+                const auto selected = *nearest;
+                AdaptiveFallbackParents.reserve(LevelCandidates.size());
+                for (const auto& candidate : LevelCandidates) {
+                    AdaptiveFallbackParents.push_back(candidate.first);
+                }
+                LevelCandidates.clear();
+                LevelCandidates.push_back(selected);
+                const ui32 oneProbeEf = Settings.GetHnswAdaptiveOneProbeEfSearch();
+                if (oneProbeEf > 0 && oneProbeEf <= NKMeans::MaxHnswEfSearch) {
+                    EffectiveHnswEfSearch = oneProbeEf;
+                }
+            }
+
             void OnLevelRoundDone() {
+                MaybeReduceHnswProbes();
                 // Children were ranked incrementally as rows arrived: LevelCandidates already
                 // holds (at most) the LevelTop nearest as a bounded heap. Hand their ids to
                 // the next round -- parent order does not affect correctness, so no sort.
@@ -471,7 +583,7 @@ namespace NKikimr {
                 toRead.insert(toRead.end(), DirectPostingParents.begin(), DirectPostingParents.end());
                 PendingMainKeys.clear();
                 Phase = EPhase::Posting;
-                if (toRead.empty()) {
+                if (toRead.empty() && !IsUnprefixedHnsw()) {
                     // No leaf clusters to scan: empty result (covered and non-covered alike).
                     FinalizeResults();
                 } else {
@@ -654,6 +766,15 @@ namespace NKikimr {
                 *topK->MutableSettings() = Settings.GetIndexSettings();
                 topK->SetTargetVector(TargetVector);
                 topK->SetLimit(limit);
+                // Only the posting read addresses this index's local graph.
+                if (Settings.HasHnswIndexId()
+                        && src->GetTable().GetTableId().SerializeAsString() == Settings.GetPostingTable().GetTableId().SerializeAsString()) {
+                    *topK->MutableHnswIndexId() = Settings.GetHnswIndexId();
+                }
+                if (Settings.HasHnswEfSearch()
+                        && src->GetTable().GetTableId().SerializeAsString() == Settings.GetPostingTable().GetTableId().SerializeAsString()) {
+                    topK->SetHnswEfSearch(EffectiveHnswEfSearch);
+                }
                 return topK;
             }
 
@@ -672,7 +793,9 @@ namespace NKikimr {
                 AddColumn(src, Settings.GetLevelTableClusterColumnId(), NTableIndex::NKMeans::IdColumn, NScheme::NTypeIds::Uint64, nullptr, true);
                 AddColumn(src, Settings.GetLevelTableCentroidColumnId(), NTableIndex::NKMeans::CentroidColumn, NScheme::NTypeIds::String, nullptr, true);
 
-                if (!UseLevelCache) {
+                // Ordinary L2 pushdown can discard centroids tied by a rounded
+                // distance. Rank all centroids in squared units when adapting L2.
+                if (!UseLevelCache && !UsesSquaredCentroidDistance()) {
                     // Push the per-round top-K down into the datashard so the read returns only
                     // the LevelTop nearest children instead of every child of every parent
                     // (which can be hundreds of large centroids per parent). The actor merges
@@ -689,9 +812,21 @@ namespace NKikimr {
 
             void StartPostingRead(TVector<TClusterId>& parents) {
                 TIntrusivePtr<NActors::TProtoArenaHolder> arena;
-                auto* src = MakeSourceSettings(arena, Settings.GetPostingTable(), Settings.GetUseFollowers());
-                AddParentRanges(src, parents);
-
+                const bool useFollowers = Settings.GetUseFollowers() && !(IsHnsw() && Snapshot.IsValid());
+                auto* src = MakeSourceSettings(arena, Settings.GetPostingTable(), useFollowers);
+                const bool routeShards = UsesHnswShardRouting() && !parents.empty();
+                // Unprefixed indexes can have postings before there are centroids to route on.
+                const bool fullRange = !routeShards && IsUnprefixedHnsw();
+                if (fullRange) {
+                    // Let the read actor resolve the whole posting table and fan out
+                    // across its current partitions, including after automatic splits.
+                    // A complete NULL lower key denotes -infinity. An empty
+                    // key is +infinity in the legacy partition-border comparator.
+                    const TVector<TCell> from(Settings.MainTableKeyColumnsSize() + 1);
+                    TSerializedTableRange(from, true, {}, false).Serialize(*src->MutableFullRange());
+                } else {
+                    AddParentRanges(src, parents);
+                }
                 // Posting key is (__ydb_parent, <main PK columns>).
                 AddUint64KeyColumnType(src);
                 AddMainKeyColumnTypes(src);
@@ -701,8 +836,13 @@ namespace NKikimr {
                     // Covered index: read output columns (with their posting-table ids)
                     // plus any PK columns not already among them for per-row dedup; see
                     // BuildCoveredPostingColumns.
-                    for (size_t i = 0; i < Settings.OutputColumnsSize(); ++i) {
-                        AddColumnMeta(src, Settings.GetPostingOutputColumnIds(i), Settings.GetOutputColumns(i));
+                    for (ui32 i = 0; i < Settings.OutputColumnsSize(); ++i) {
+                        if (!Settings.HasScoreColumnIndex() || i != Settings.GetScoreColumnIndex()) {
+                            AddColumnMeta(src, Settings.GetPostingOutputColumnIds(i), Settings.GetOutputColumns(i));
+                        }
+                    }
+                    if (CoveredNeedsEmbedding) {
+                        AddColumnMeta(src, Settings.GetPostingEmbeddingColumnId(), Settings.GetEmbeddingColumn());
                     }
                     for (ui32 j : CoveredExtraPkIndices) {
                         AddColumnMeta(src, Settings.GetPostingTableKeyColumnIds(j + 1), Settings.GetMainTableKeyColumns(j));
@@ -712,9 +852,19 @@ namespace NKikimr {
                     // leaf clusters, and with overlap the same row can appear under multiple
                     // clusters; dedup by PK inside the pushed-down top-K so duplicates don't
                     // crowd out distinct nearest rows (the actor still dedups across shards).
-                    auto* topK = SetVectorTopK(src, Settings.GetVectorColumnIndex(), TopK);
-                    for (ui32 pos : CoveredPkPositions) {
-                        topK->AddDistinctColumns(pos);
+                    const bool returnScores = Settings.HasScoreColumnIndex();
+                    auto* topK = SetVectorTopK(src, returnScores ? CoveredEmbeddingPosition : Settings.GetVectorColumnIndex(), TopK);
+                    if (returnScores) {
+                        const bool cosine = NKMeans::IsCosineMetric(Settings.GetIndexSettings());
+                        topK->SetReturnScores(!cosine);
+                        topK->SetReturnCosineSimilarity(cosine);
+                        topK->SetOmitVectorPayload(CoveredNeedsEmbedding
+                            && !IsIn(CoveredPkPositions, CoveredEmbeddingPosition));
+                    }
+                    if ((!fullRange && !routeShards) || OverlapClusters > 1) {
+                        for (ui32 pos : CoveredPkPositions) {
+                            topK->AddDistinctColumns(pos);
+                        }
                     }
                 } else {
                     // Read the PK columns (using posting table column ids) to feed the
@@ -759,7 +909,7 @@ namespace NKikimr {
                     }
                 }
 
-                LaunchRead(src, arena, EReadKind::Posting);
+                LaunchRead(src, arena, EReadKind::Posting, {}, routeShards);
             }
 
             // Less-than over single-Uint64 keys, matching CompareTypedCells for that type
@@ -843,9 +993,9 @@ namespace NKikimr {
             void LaunchRead(NKikimrTxDataShard::TKqpReadRangesSourceSettings* src,
                             TIntrusivePtr<NActors::TProtoArenaHolder>& arena,
                             EReadKind kind,
-                            TVector<TSerializedCellVec> keyPoints = {})
+                            TVector<TSerializedCellVec> keyPoints = {}, bool expandToFullShards = false)
             {
-                auto [readActorInput, readActor] = InnerReadFactory(src, arena, this->SelfId(), std::move(keyPoints));
+                auto [readActorInput, readActor] = InnerReadFactory(src, arena, this->SelfId(), std::move(keyPoints), expandToFullShards);
                 ActiveReads.push_back({readActorInput, kind});
                 RegisterWithSameMailbox(readActor);
                 // Kick off the freshly launched read: the first GetAsyncInputData poll is what
@@ -990,6 +1140,22 @@ namespace NKikimr {
                 // came from the main reads (or there were none -> empty result).
                 if (CountActiveReads(EReadKind::Posting) == 0 && CountActiveReads(EReadKind::Main) == 0) {
                     CA_LOG_D("Posting/main done: candidateRows=" << Candidates.size() << " topK=" << TopK);
+                    if (Candidates.size() < TopK && !AdaptiveFallbackParents.empty()) {
+                        // A small graph, missing embedding or deleted main row
+                        // must not make adaptation lose rows that the original
+                        // probe count could return. Retry once under the same
+                        // read settings, discarding the partial attempt first.
+                        {
+                            auto guard = BindAllocator();
+                            Candidates.clear();
+                        }
+                        SeenKeys.clear();
+                        CurrentParents.swap(AdaptiveFallbackParents);
+                        AdaptiveFallbackParents.clear();
+                        EffectiveHnswEfSearch = Settings.GetHnswEfSearch();
+                        StartPosting();
+                        return;
+                    }
                     FinalizeResults();
                 }
             }
@@ -1019,7 +1185,7 @@ namespace NKikimr {
 
                         // Compute the centroid<->target distance now, overlapping the shard
                         // reads still in flight; ranking is deferred to the round barrier.
-                        PushLevelCandidate(child, RankClusters->CalcDistance(centroidRef, TargetVector));
+                        PushLevelCandidate(child, centroidRef);
                         if (auto it = CachingLevelBatches.find(parent); it != CachingLevelBatches.end()) {
                             // Store [id (Uint64), centroid (String)]; Append copies the cells.
                             TCell cells[2] = {
@@ -1092,10 +1258,25 @@ namespace NKikimr {
             // Build a candidate (output row + distance to the target) from a read row
             // whose first OutputColumns elements are the output columns in order.
             void AddCandidate(NUdf::TUnboxedValue& value) {
-                auto embedding = value.GetElement(Settings.GetVectorColumnIndex());
                 double distance = std::numeric_limits<double>::max();
-                if (embedding.IsString() || embedding.IsEmbedded()) {
-                    distance = RankClusters->CalcDistance(TargetVector, embedding.AsStringRef());
+                if (Settings.HasScoreColumnIndex() && NKMeans::IsCosineMetric(Settings.GetIndexSettings())) {
+                    // The SQL cosine similarity and the canonical distance use different precision.
+                    distance = value.GetElement(CoveredScorePosition + 1).Get<double>();
+                } else if (Settings.HasScoreColumnIndex()) {
+                    const float score = value.GetElement(CoveredScorePosition).Get<float>();
+                    // Output rows hold SQL similarity, while the candidate
+                    // heap consistently keeps the smallest canonical distance.
+                    distance = Settings.GetIndexSettings().metric()
+                        == Ydb::Table::VectorIndexSettings::SIMILARITY_INNER_PRODUCT
+                        ? -double(score) : double(score);
+                } else {
+                    auto embedding = value.GetElement(Settings.GetVectorColumnIndex());
+                    if (embedding.IsString() || embedding.IsEmbedded()) {
+                        distance = RankClusters->CalcDistance(TargetVector, embedding.AsStringRef());
+                    }
+                }
+                if (std::isnan(distance)) {
+                    return;
                 }
                 // Bounded max-heap of the TopK nearest (worst distance at the top). Once full,
                 // a row no nearer than the current worst is dropped before its output holder
@@ -1110,7 +1291,7 @@ namespace NKikimr {
                 NUdf::TUnboxedValue* items = nullptr;
                 auto row = HolderFactory.CreateDirectArrayHolder(Settings.OutputColumnsSize(), items);
                 for (ui32 i = 0; i < Settings.OutputColumnsSize(); ++i) {
-                    items[i] = value.GetElement(i);
+                    items[i] = value.GetElement(Settings.HasScoreColumnIndex() ? CoveredOutputPositions[i] : i);
                 }
                 // The early-out above guarantees this row belongs (heap below TopK, or nearer
                 // than the current worst), so hand it to the bounded-heap insert.
@@ -1224,6 +1405,7 @@ namespace NKikimr {
             const NKikimrTxDataShard::TKqpVectorSearchSettings Settings;
             const ui32 TopK;
             ui32 LevelTop;
+            ui32 EffectiveHnswEfSearch;
             const ui32 OverlapClusters;
             const bool PostingCovers;
             const bool HasPrefix;
@@ -1253,6 +1435,10 @@ namespace NKikimr {
 
             // Reusable scratch for extracting a posting row's PK cells (dedup key, and
             // the main-read key in the non-covered path). See PostingPkCells.
+            TVector<ui32> CoveredOutputPositions;
+            ui32 CoveredEmbeddingPosition = 0;
+            ui32 CoveredScorePosition = 0;
+            bool CoveredNeedsEmbedding = false;
             TVector<TCell> PkCellsScratch;
             // Backing storage for those cells when MakeCell cannot reference the row.
             NMiniKQL::TStringProviderBackend PkCellsPool;
@@ -1282,6 +1468,7 @@ namespace NKikimr {
             // Ranking reuses RankClusters' metric (CalcDistance is SetClusters-independent),
             // so no centroid bytes are copied into this accumulator. See PushLevelCandidate.
             TVector<std::pair<TClusterId, double>> LevelCandidates;
+            TVector<TClusterId> AdaptiveFallbackParents;
 
             // Shared, process-wide cache of immutable level-table rows.
             TIntrusivePtr<TVectorIndexLevelsCache> LevelsCache;

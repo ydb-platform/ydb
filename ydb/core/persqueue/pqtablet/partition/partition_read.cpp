@@ -27,7 +27,8 @@
 #include <util/system/byteorder.h>
 
 #define VERIFY_RESULT_BLOB(blob, pos) \
-    AFL_ENSURE(blob.SeqNo <= (ui64)Max<i64>())("SeqNo is too big", blob.SeqNo);
+    YDB_LOG_ENSURE(blob.SeqNo <= (ui64)Max<i64>(), \
+        {"seqNoIsTooBig", blob.SeqNo});
 
 namespace NKikimr::NPQ {
 
@@ -161,6 +162,9 @@ bool TPartition::ProcessHasDataRequest(const THasDataReq& request, const TActorC
         }
     } else if (request.Offset < GetEndOffset()) {
         sendResponse(GetSizeLag(request.Offset), false);
+    } else if (request.Deadline <= ctx.Now()) {
+        sendResponse(0, false);
+        return true;
     } else {
         return false;
     }
@@ -266,10 +270,11 @@ void TPartition::Handle(TEvPersQueue::TEvHasDataInfo::TPtr& ev, const TActorCont
     }
 
     THasDataReq req{++HasDataReqNum, (ui64)record.GetOffset(), sender, cookie,
-        record.HasClientId() && InitDone ? record.GetClientId() : "", readTimestamp};
+        record.HasClientId() && InitDone ? record.GetClientId() : "", readTimestamp,
+        TInstant::MilliSeconds(record.GetDeadline())};
 
     if (!InitDone || !ProcessHasDataRequest(req, ctx)) {
-        THasDataDeadline dl{TInstant::MilliSeconds(record.GetDeadline()), req};
+        THasDataDeadline dl{req.Deadline, req};
         auto res = HasDataRequests.insert(std::move(req));
         HasDataDeadlines.insert(dl);
         PQ_ENSURE(res.second);
@@ -364,7 +369,8 @@ std::pair<TInstant, TInstant> TPartition::GetTime(const TUserInfo& userInfo, ui6
 
 void TPartition::Handle(TEvPQ::TEvGetClientOffset::TPtr& ev, const TActorContext& ctx) {
     auto& userInfo = UsersInfoStorage->GetOrCreate(ev->Get()->ClientId, ctx);
-    PQ_ENSURE(userInfo.Offset >= -1)("Unexpected Offset", userInfo.Offset);
+    PQ_ENSURE(userInfo.Offset >= -1,
+        {"unexpectedOffset", userInfo.Offset});
     ui64 offset = Max<i64>(userInfo.Offset, 0);
     auto ts = GetTime(userInfo, offset);
     TabletCounters.Cumulative()[COUNTER_PQ_GET_CLIENT_OFFSET_OK].Increment(1);
@@ -373,14 +379,15 @@ void TPartition::Handle(TEvPQ::TEvGetClientOffset::TPtr& ev, const TActorContext
 
 void TPartition::Handle(TEvPQ::TEvSetClientInfo::TPtr& ev, const TActorContext& ctx) {
     if (size_t count = GetUserActCount(ev->Get()->ClientId); count > MAX_USER_ACTS) {
-        TabletCounters.Cumulative()[COUNTER_PQ_SET_CLIENT_OFFSET_ERROR].Increment(1);
+        TabletCounters.Cumulative()[UserActCounter(ev->Get()->Type, false)].Increment(1);
         ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::OVERLOAD,
             TStringBuilder() << "too big inflight: " << count, ev->Get()->IsInternal ? SelfId() : TActorId{});
         return;
     }
 
     const ui64& offset = ev->Get()->Offset;
-    PQ_ENSURE(offset <= (ui64)Max<i64>())("Unexpected Offset", offset);
+    PQ_ENSURE(offset <= (ui64)Max<i64>(),
+        {"unexpectedOffset", offset});
 
     AddUserAct(ev->Release());
 
@@ -433,7 +440,7 @@ static void AddResultDebugInfo(const TEvPQ::TEvBlobResponse* response, T* readRe
 ui64 GetFirstHeaderOffset(const TKey& key, const TString& blob)
 {
     TBlobIterator it(key, blob);
-    AFL_ENSURE(it.IsValid());
+    YDB_LOG_ENSURE(it.IsValid());
     return it.GetBatch().GetOffset();
 }
 
@@ -477,12 +484,16 @@ TMaybe<TReadAnswer> TReadInfo::AddBlobsFromBody(const TVector<NPQ::TRequestedBlo
                                                 ui32& cnt, ui32& size, ui32& lastBlobSize,
                                                 const TActorContext& ctx)
 {
-    AFL_ENSURE(begin <= end);
-    AFL_ENSURE(end <= blobs.size());
+    YDB_LOG_ENSURE(begin <= end);
+    YDB_LOG_ENSURE(end <= blobs.size());
 
     for (ui32 blobIdx = begin; blobIdx < end; ++blobIdx) {
-        AFL_ENSURE(Blobs[blobIdx].Offset == blobs[blobIdx].Offset)("l", Blobs[blobIdx].Offset)("r", blobs[blobIdx].Offset);
-        AFL_ENSURE(Blobs[blobIdx].Count == blobs[blobIdx].Count)("l", Blobs[blobIdx].Count)("r", blobs[blobIdx].Count);
+        YDB_LOG_ENSURE(Blobs[blobIdx].Offset == blobs[blobIdx].Offset,
+            {"l", Blobs[blobIdx].Offset},
+            {"r", blobs[blobIdx].Offset});
+        YDB_LOG_ENSURE(Blobs[blobIdx].Count == blobs[blobIdx].Count,
+            {"l", Blobs[blobIdx].Count},
+            {"r", blobs[blobIdx].Count});
 
         ui64 offset = blobs[blobIdx].Offset;
         const ui32 count = blobs[blobIdx].Count;
@@ -512,16 +523,19 @@ TMaybe<TReadAnswer> TReadInfo::AddBlobsFromBody(const TVector<NPQ::TRequestedBlo
             };
         }
 
-        AFL_ENSURE(blobs[blobIdx].RawValue.size() <= blobs[blobIdx].Size)("value for offset", offset)("count", count)
-            ("size must be",  blobs[blobIdx].Size)("got", blobs[blobIdx].RawValue.size());
+        YDB_LOG_ENSURE(blobs[blobIdx].RawValue.size() <= blobs[blobIdx].Size,
+            {"valueForOffset", offset},
+            {"count", count},
+            {"sizeMustBe", blobs[blobIdx].Size},
+            {"got", blobs[blobIdx].RawValue.size()});
 
         const auto blobBatches = blobs[blobIdx].GetBatches();
         if (offset > Offset || (offset == Offset && partNo > PartNo)) { // got gap
             Offset = offset;
             PartNo = partNo;
         }
-        AFL_ENSURE(offset <= Offset);
-        AFL_ENSURE(offset < Offset || partNo <= PartNo);
+        YDB_LOG_ENSURE(offset <= Offset);
+        YDB_LOG_ENSURE(offset < Offset || partNo <= PartNo);
         const ui64 blobKeyOffset = blobs[blobIdx].Key.GetOffset();
         const ui64 firstHeaderOffset = blobBatches->front().GetOffset();
 
@@ -569,7 +583,13 @@ TMaybe<TReadAnswer> TReadInfo::AddBlobsFromBody(const TVector<NPQ::TRequestedBlo
                 const TClientBlob &res = batch.Blobs[i];
                 VERIFY_RESULT_BLOB(res, i);
 
-                AFL_ENSURE(PartNo == res.GetPartNo())("batchStartIdx", batchStartIdx)("i", i)("Offset", Offset)("PartNo", PartNo)("offset", offset)("partNo", res.GetPartNo());
+                YDB_LOG_ENSURE(PartNo == res.GetPartNo(),
+                    {"batchStartIdx", batchStartIdx},
+                    {"i", i},
+                    {"selfOffset", Offset},
+                    {"selfPartNo", PartNo},
+                    {"offset", offset},
+                    {"partNo", res.GetPartNo()});
 
                 if (userInfo) {
                     userInfo->AddTimestampToCache(
@@ -643,7 +663,8 @@ TReadAnswer TReadInfo::FormAnswer(
     ui64 realReadOffset = Offset;
     readResult->SetReadFromTimestampMs(ReadTimestampMs);
 
-    AFL_ENSURE(endOffset <= (ui64)Max<i64>())("Max offset is too big", endOffset);
+    YDB_LOG_ENSURE(endOffset <= (ui64)Max<i64>(),
+        {"maxOffsetIsTooBig", endOffset});
     LOG_D("FormAnswer for blobs",
         {"blobsSize", Blobs.size()});
 
@@ -678,7 +699,7 @@ TReadAnswer TReadInfo::FormAnswer(
         return !AppData()->PQConfig.GetTopicsAreFirstClassCitizen() && (cnt >= Count || (size >= Size && !ReadToBlobEnd));
     };
 
-    AFL_ENSURE(blobs.size() == Blobs.size());
+    YDB_LOG_ENSURE(blobs.size() == Blobs.size());
     response->Check();
     bool needStop = false;
 
@@ -711,23 +732,27 @@ TReadAnswer TReadInfo::FormAnswer(
 
             readResult->SetBlobsCachedSize(readResult->GetBlobsCachedSize() + writeBlob.GetSerializedSize());
 
-            const ui64 resultOffset = writeBlob.IsLastPart()
-                && cachedBlobOffset <= Offset
-                && Offset < cachedBlobOffset + writeBlob.LogicalMessageCount
-                    ? cachedBlobOffset
-                    : Offset;
+            // Example: a client batch covers [100, 105) and has two parts.
+            // A read at (103, 0) must return (100, 0), then (100, 1), not (103, 0).
+            // Both parts belong to the same batch and must carry its base offset.
+            // Normalize the cursor before emitting either part: if the response
+            // ends after part 0, the next cursor is (100, 1); after part 1 it is (105, 0).
+            // The response's RealReadOffset retains the original request offset, 103.
+            if (cachedBlobOffset <= Offset && Offset < cachedBlobOffset + writeBlob.LogicalMessageCount) {
+                Offset = cachedBlobOffset;
+            }
 
             if (userInfo) {
                 userInfo->AddTimestampToCache(
-                    resultOffset, writeBlob.WriteTimestamp, writeBlob.CreateTimestamp,
+                    Offset, writeBlob.WriteTimestamp, writeBlob.CreateTimestamp,
                     Destination != 0, ctx.Now()
                 );
             }
 
-            AddResultBlob(readResult, writeBlob, resultOffset);
+            AddResultBlob(readResult, writeBlob, Offset);
             if (writeBlob.IsLastPart()) {
                 PartNo = 0;
-                Offset = resultOffset + writeBlob.LogicalMessageCount;
+                Offset += writeBlob.LogicalMessageCount;
                 cachedBlobOffset += writeBlob.LogicalMessageCount;
             } else {
                 ++PartNo;
@@ -760,7 +785,8 @@ TReadAnswer TReadInfo::FormAnswer(
         }
     }
 
-    AFL_ENSURE(Offset <= (ui64)Max<i64>())("Offset is too big", Offset);
+    YDB_LOG_ENSURE(Offset <= (ui64)Max<i64>(),
+        {"offsetIsTooBig", Offset});
     ui64 answerSize = answer->Response->ByteSize();
     if (userInfo && Destination != 0) {
         userInfo->ReadDone(ctx, ctx.Now(), answerSize, cnt, ClientDC,
@@ -813,7 +839,7 @@ void CollectReadRequestFromBody(ui64 startOffset, const ui16 partNo, const ui32 
                                 TPartitionBlobEncoder& zone,
                                 TVector<TRequestedBlob>& result)
 {
-    AFL_ENSURE(rcount && rsize);
+    YDB_LOG_ENSURE(rcount && rsize);
     startOffset = Max(startOffset, zone.DataKeysBody.empty() ? zone.StartOffset : zone.DataKeysBody.front().Key.GetOffset());
     auto blobs = zone.GetBlobsFromBody(startOffset,
                                        partNo,

@@ -9,6 +9,7 @@
 
 #include <util/system/types.h>
 #include <util/generic/vector.h>
+#include <optional>
 
 namespace NKikimr {
 namespace NTabletFlatExecutor {
@@ -33,6 +34,9 @@ namespace NWriter {
 
         TVector<ui8> BlobsChannels = {NTable::TScheme::DefaultChannel};   /* Channel for external blobs */
         ui8 OuterChannel = NTable::TScheme::DefaultChannel;   /* Channel for packed cell values */
+        // Named tiers keep page collection metadata on the descriptor channel.
+        // When unset, each collection stores its metadata alongside its data.
+        std::optional<ui8> PageTableChannel;
         ui8 ExtraChannel = NTable::TScheme::DefaultChannel;   /* Channel for storing additional data */
         NUtil::TChannelsShares ChannelsShares; /* Channels shares for data distribution */
         TVector<TGroup> Groups; /* Per page collection settings, by slot of the part (see TPartSlots), except outer */
@@ -43,20 +47,18 @@ namespace NWriter {
     };
 
     /**
-     * Descriptor pages of a part are written to the main channel of the leader family room. When data
-     * of the main group goes to another channel, the part gets a separate descriptor page collection,
-     * which needs b-tree index only. Returns true if it does.
+     * Descriptor pages are written to the main channel of the leader family room. A separate descriptor
+     * collection is used when the main group goes to another channel. Otherwise the descriptor
+     * shares the leading group's data collection. Returns true if a collection was added.
      */
     inline bool ApplyDescriptorChannel(NTable::NPage::TConf& layout, TConf& writer, ui8 descriptorChannel) {
         Y_ENSURE(!writer.Groups.empty());
 
-        const bool writeBTreeIndex = layout.WriteBTreeIndexV1 || layout.WriteBTreeIndexV2;
-        if (descriptorChannel == writer.Groups[0].Channel || !writeBTreeIndex) {
+        if (descriptorChannel == writer.Groups[0].Channel) {
             return false;
         }
 
         layout.Layout.SeparateDescriptorCollection = true;
-        layout.WriteFlatIndex = false;
 
         auto descriptor = writer.Groups[0];
         descriptor.Channel = descriptorChannel;

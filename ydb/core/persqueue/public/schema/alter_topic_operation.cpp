@@ -28,7 +28,13 @@ public:
     ~TAlterTopicOperationActor() = default;
 
     void Bootstrap() {
-        DoDescribe();
+        // Read the topic after the cluster list so ApplyIf uses a path version
+        // taken just before the alter, not one captured across the cluster-list round trip.
+        if (AppData()->PQConfig.GetTopicsAreFirstClassCitizen()) {
+            DoDescribe();
+        } else {
+            DoGetClustersList();
+        }
     }
 
     TStructuredMessage BuildLogPrefix() const override {
@@ -52,7 +58,8 @@ private:
             {
                 .UserToken = Settings.UserToken,
                 .AccessRights = NACLib::EAccessRights::AlterSchema,
-                .ForceSyncVersion = true
+                .ForceSyncVersion = true,
+                .EnableRelativePaths = Settings.EnableRelativePaths,
             }));
     }
 
@@ -60,16 +67,13 @@ private:
         LOG_D("Handle NDescriber::TEvDescribeTopicsResponse");
 
         auto& topics = ev->Get()->Topics;
-        AFL_ENSURE(topics.size() == 1)("s", topics.size());
+        YDB_LOG_ENSURE(topics.size() == 1,
+            {"s", topics.size()});
 
         TopicInfo = std::move(topics.begin()->second);
         switch(TopicInfo.Status) {
             case NDescriber::EStatus::Success: {
-                if (AppData()->PQConfig.GetTopicsAreFirstClassCitizen()) {
-                    return DoAlter();
-                } else {
-                    return DoGetClustersList();
-                }
+                return DoAlter();
             }
             case NDescriber::EStatus::NotFound: {
                 if (Settings.IfExists) {
@@ -114,7 +118,7 @@ private:
             ClustersList = std::move(response.ClustersList);
         }
 
-        return DoAlter();
+        return DoDescribe();
     }
 
     STFUNC(GetClustersListState) {
@@ -166,7 +170,12 @@ private:
             TopicInfo.Info->Description
         );
         if (result) {
-            result = ValidateConfig(config->GetPQTabletConfig(), EOperation::Alter);
+            // The alter copies the stored config, so pass it to skip the
+            // checks for values inherited unchanged (see ValidateConfig).
+            const NKikimrPQ::TPQTabletConfig* oldConfig = TopicInfo.Info
+                ? &TopicInfo.Info->Description.GetPQTabletConfig()
+                : nullptr;
+            result = ValidateConfig(config->GetPQTabletConfig(), EOperation::Alter, oldConfig);
         }
 
         if (!result) {

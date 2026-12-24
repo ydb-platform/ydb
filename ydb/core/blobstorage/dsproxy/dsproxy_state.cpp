@@ -36,7 +36,7 @@ namespace NKikimr {
         ConfigureQueryTimeoutEv = nullptr;
         ClearTimeoutCounters();
         EstablishingSessionsStateTs = TActivationContext::Monotonic();
-        EstablishingSessionsTimeoutEv = new TEvEstablishingSessionTimeout();
+        EstablishingSessionsTimeoutEv = NActors::NewEvent<TEvEstablishingSessionTimeout>();
         Become(&TThis::StateEstablishingSessions, ProxyEstablishSessionsTimeout, EstablishingSessionsTimeoutEv);
         SwitchToWorkWhenGoodToGo();
     }
@@ -53,7 +53,7 @@ namespace NKikimr {
         Become(&TThis::StateEstablishingSessionsTimeout);
         ++*NodeMon->EstablishingSessionsTimeout;
         InEstablishingSessionsTimeout = true;
-        TActivationContext::Schedule(TDuration::Minutes(5), new IEventHandle(Ev5min, 0, SelfId(), {}, nullptr, ++Cookie5min));
+        TActivationContext::Schedule(TDuration::Minutes(5), IEventHandle::Create(Ev5min, 0, SelfId(), {}, nullptr, ++Cookie5min));
         ProcessInitQueue();
     }
 
@@ -65,7 +65,7 @@ namespace NKikimr {
         EstablishingSessionsTimeoutEv = nullptr;
         ClearTimeoutCounters();
         UnconfiguredStateTs = TActivationContext::Monotonic();
-        ConfigureQueryTimeoutEv = new TEvConfigureQueryTimeout();
+        ConfigureQueryTimeoutEv = NActors::NewEvent<TEvConfigureQueryTimeout>();
         Become(&TThis::StateUnconfigured, ProxyConfigurationTimeout, ConfigureQueryTimeoutEv);
     }
 
@@ -79,7 +79,7 @@ namespace NKikimr {
         Become(&TThis::StateUnconfiguredTimeout);
         ++*NodeMon->UnconfiguredTimeout;
         InUnconfiguredTimeout = true;
-        TActivationContext::Schedule(TDuration::Minutes(5), new IEventHandle(Ev5min, 0, SelfId(), {}, nullptr, ++Cookie5min));
+        TActivationContext::Schedule(TDuration::Minutes(5), IEventHandle::Create(Ev5min, 0, SelfId(), {}, nullptr, ++Cookie5min));
         ProcessInitQueue();
     }
 
@@ -99,8 +99,19 @@ namespace NKikimr {
         if (const auto& info = msg->Info; info && info->IsInlinePileView()) {
             // this is the view of the inline pile and it comes from the bridge proxy put in front of us
             InlinePileBridgeProxyId = ev->Sender;
+        } else if (info && !info->IsBridged()) {
+            // the group is an ordinary one again (the bridged cluster has been rolled back), the bridge proxy in front of
+            // us passes the requests through, and the ones without forced generation are served here
+            InlinePileBridgeProxyId = {};
         }
         ApplyGroupInfo(std::move(msg->Info), std::move(msg->NodeLayoutInfo), std::move(msg->StoragePoolCounters));
+        if ((InlinePileBridgeProxyId || IsBlobDepotProxy) && !InitQueue.empty()) {
+            // requests queued while we had no configuration (node warden had started us before the group info came) are
+            // sent to the group's service id again right away rather than when sessions to the inline pile get
+            // established, which may never happen while the pile is out; the requests of the bridge proxy stay in the
+            // queue
+            ProcessInitQueue();
+        }
     }
 
     void TBlobStorageGroupProxy::ApplyGroupInfo(TIntrusivePtr<TBlobStorageGroupInfo>&& info,
@@ -137,7 +148,7 @@ namespace NKikimr {
         }
 
         auto prevInfo = std::exchange(Info, std::move(info));
-        IsBlobDepotProxy = IsBlobDepotProxy || (Info && Info->BlobDepotId);
+        IsBlobDepotProxy = IsBlobDepotProxy || (Info && Info->BlobDepotId.value_or(0));
         if (IsBlobDepotProxy && IsDormant) {
             SetDormant(false);
             ScheduleDeadlineCheck();
@@ -158,7 +169,7 @@ namespace NKikimr {
             return; // group did not actually change
         }
 
-        Send(MonActor, new TEvBlobStorage::TEvConfigureProxy(Info, nullptr));
+        Send(MonActor, NActors::NewEvent<TEvBlobStorage::TEvConfigureProxy>(Info, nullptr));
         if (Info) {
             auto printOptional = [&](const auto& val) -> TString {
                 using T = std::decay_t<decltype(*val)>;
@@ -225,7 +236,7 @@ namespace NKikimr {
                 for (size_t i = 0; i < Sessions->GroupQueues->DisksByOrderNumber.size(); ++i) {
                     const auto& disk = *Sessions->GroupQueues->DisksByOrderNumber[i];
                     disk.Queues.ForEachQueue([&](const auto& queue) {
-                        Send(queue.ActorId, new TEvVGenerationChange(Info->GetVDiskId(i), Info));
+                        Send(queue.ActorId, NActors::NewEvent<TEvVGenerationChange>(Info->GetVDiskId(i), Info));
                     });
                 }
             } else { // this is the first time configuration arrives -- no queues are created yet
@@ -234,6 +245,9 @@ namespace NKikimr {
                         UseActorSystemTimeInBSQueue);
                 NumUnconnectedDisks = Sessions->GetNumUnconnectedDisks();
                 NodeMon->IncNumUnconnected(NumUnconnectedDisks);
+            }
+            if (Info->GetPoolMinHugeBlobInBytes()) {
+                Sessions->EnablePerPoolHugeBlobSize();
             }
             SetStateEstablishingSessions();
         } else { // configuration has been reset, we have to request it via NodeWarden
@@ -264,7 +278,7 @@ namespace NKikimr {
 
     void TBlobStorageGroupProxy::SwitchToWorkWhenGoodToGo() {
         Y_ABORT_UNLESS(Sessions);
-        if (Sessions->GoodToGo(*Topology, ForceWaitAllDrives)) {
+        if (Sessions->GoodToGo(*Info, ForceWaitAllDrives)) {
             YDB_LOG_INFO("-> StateWork",
                 {"group", GroupId},
                 {"marker", "DSP11"});
@@ -302,13 +316,12 @@ namespace NKikimr {
         Y_ABORT_UNLESS(Sessions);
         auto *msg = ev->Get();
         Y_ABORT_UNLESS(Topology);
-        Sessions->QueueConnectUpdate(Topology->GetOrderNumber(msg->VDiskId), msg->QueueId, msg->IsConnected,
-            msg->ExtraBlockChecksSupport, msg->Checksumming, msg->CostModel, *Topology);
+        Sessions->QueueConnectUpdate(Topology->GetOrderNumber(msg->VDiskId), *msg, *Topology);
         MinHugeBlobInBytes = Sessions->GetMinHugeBlobInBytes();
         if (msg->IsConnected && (CurrentStateFunc() == &TThis::StateEstablishingSessions ||
                 CurrentStateFunc() == &TThis::StateEstablishingSessionsTimeout)) {
             SwitchToWorkWhenGoodToGo();
-        } else if (!msg->IsConnected && CurrentStateFunc() == &TThis::StateWork && !Sessions->GoodToGo(*Topology, false)) {
+        } else if (!msg->IsConnected && CurrentStateFunc() == &TThis::StateWork && !Sessions->GoodToGo(*Info, false)) {
             SetStateEstablishingSessions();
         }
 
@@ -336,9 +349,9 @@ namespace NKikimr {
             Become(&TThis::StateEjected);
         } else {
             StopPutBatchingEvent = static_cast<TEventHandle<TEvStopBatchingPutRequests>*>(
-                    new IEventHandle(SelfId(), SelfId(), new TEvStopBatchingPutRequests));
+                    IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvStopBatchingPutRequests>()));
             StopGetBatchingEvent = static_cast<TEventHandle<TEvStopBatchingGetRequests>*>(
-                    new IEventHandle(SelfId(), SelfId(), new TEvStopBatchingGetRequests));
+                    IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvStopBatchingGetRequests>()));
             ApplyGroupInfo(std::exchange(Info, {}), std::exchange(NodeLayoutInfo, {}), std::exchange(StoragePoolCounters, {}));
             ScheduleDeadlineCheck();
         }
@@ -346,24 +359,34 @@ namespace NKikimr {
 
     void TBlobStorageGroupProxy::PassAway() {
         for (const auto& [actorId, _] : ActiveRequests) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, {}, nullptr, 0));
         }
         if (Sessions) { // may be null if not properly configured yet
             Sessions->Poison();
+            Sessions.Reset();
         }
         if (MonActor) {
             Send(MonActor, new NActors::TEvents::TEvPoison());
         }
 
-        // Reply error to all messages in the init queue
+        // Reply error to all messages in the init queue; the ones of the bridge proxy's clients too, as the bridge proxy
+        // stopping us may be gone already
+        InlinePileBridgeProxyId = {};
+        IsBlobDepotProxy = false;
         ErrorDescription = "DsProxy got a Poison Pill";
         SetStateEstablishingSessionsTimeout();
+        // Batched puts have been counted on receipt and are still waiting for their request actor.
+        for (const auto& [handleClass, tactic, reduceInterpileTraffic] : PutBatchedBucketQueue) {
+            for (const auto& ev : BatchedPuts[handleClass][tactic][reduceInterpileTraffic].Queue) {
+                SendErrorResponse(ev);
+            }
+        }
 
         if (NumUnconnectedDisks != Max<ui32>()) {
             NodeMon->DecNumUnconnected(NumUnconnectedDisks);
         }
 
-        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, GetNameserviceActorId(), SelfId(),
+        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, GetNameserviceActorId(), SelfId(),
             nullptr, 0));
 
         TActorBootstrapped::PassAway();
@@ -415,7 +438,7 @@ namespace NKikimr {
         YDB_LOG_DEBUG("RequestProxySessionsState",
             {"group", GroupId},
             {"marker", "DSP59"});
-        Send(ev->Sender, new TEvProxySessionsState(Sessions ? Sessions->GroupQueues : nullptr, IsDormant));
+        Send(ev->Sender, NActors::NewEvent<TEvProxySessionsState>(Sessions ? Sessions->GroupQueues : nullptr, IsDormant));
     }
 
 #define SELECT_CONTROL_BY_DEVICE_TYPE(prefix, info) \

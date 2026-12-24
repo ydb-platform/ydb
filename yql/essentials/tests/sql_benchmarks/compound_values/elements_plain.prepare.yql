@@ -1,0 +1,5 @@
+SELECT
+    (index, Unwrap(index / 2)) AS value
+FROM
+    Input
+;

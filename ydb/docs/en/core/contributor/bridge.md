@@ -81,9 +81,9 @@ The node list for starting a tablet need only specify one set of nodes that incl
 
 ## Configuration and startup of other tablets {#other-tablets}
 
-Dynamic storage groups are managed by the BS Controller. Instead of a single regular [storage pool](../concepts/glossary.md#storage-pool) each time, three storage pools are created: in pool A — groups from pile A; in pool B — groups from pile B; in pool C — proxy-proxy groups formed from pairs of groups from pools A and B. Tablets managed by [Hive](../concepts/glossary.md#hive) use only the proxy-proxy groups from pool C.
+[BSController](../concepts/glossary.md#ds-controller) manages dynamic storage groups. Depending on the [database storage mode](../concepts/bridge.md#storage-pools), database tablets use bridged or ordinary groups. A bridged group has one part in each participating pile. An ordinary group uses its configured redundancy scheme without synchronous bridge replication between piles.
 
-Tablets are started only in the `PRIMARY` or `PROMOTED` pile. Moving tablets from `PRIMARY` to `PROMOTED` is done as smoothly as possible; moving tablets from `DISCONNECTED` to `PRIMARY` is done as quickly as possible.
+[Hive](../concepts/glossary.md#hive) selects nodes for database [tablet leaders](../concepts/glossary.md#tablet-leader) according to the [placement policy](../concepts/bridge.md#tablet-leader-placement), independently of where the data resides. With `PRIMARY_PILE_ONLY`, Hive starts leaders in the `PRIMARY` pile and begins moving them to the `PROMOTED` pile during a planned switchover. With `ALL_SYNCHRONIZED_PILES`, the former `PRIMARY` remains synchronized, so the role change alone does not require Hive to move the leaders.
 
 ## Interconnect behavior {#interconnect}
 

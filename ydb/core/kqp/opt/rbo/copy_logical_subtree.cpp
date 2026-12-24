@@ -4,7 +4,6 @@
 #include <yql/essentials/core/yql_expr_optimize.h>
 
 namespace NKikimr::NKqp {
-namespace {
 
 bool IsRepeatable(const TExprNode::TPtr& expression) {
     return !expression || !FindNode(expression, [](const TExprNode::TPtr& node) {
@@ -12,6 +11,11 @@ bool IsRepeatable(const TExprNode::TPtr& expression) {
             || node->IsCallable({"Udf", "ScriptUdf", "SqlCall"});
     });
 }
+
+namespace {
+
+// Without it the operator overload below would hide the expression overload from the calls in this namespace.
+using NKikimr::NKqp::IsRepeatable;
 
 bool CanDuplicateAggregation(const TOpAggregate& aggregate) {
     // Deliberately ignore input types and reduction-order differences.
@@ -45,7 +49,9 @@ bool IsRepeatable(const IOperator& op) {
             return !read.Limit && (!read.RangeInfo ||
                 (IsRepeatable(read.RangeInfo->ComputeNode) &&
                  std::all_of(read.RangeInfo->PointPrefixes.begin(), read.RangeInfo->PointPrefixes.end(),
-                             [](const TOpRead::TPointPrefix& prefix) { return IsRepeatable(prefix.Points); })));
+                             [](const TOpRead::TPointPrefix& prefix) {
+                                 return IsRepeatable(prefix.Points) && IsRepeatable(prefix.Predicate);
+                             })));
         }
         case EOperator::EmptySource:
             return IsRepeatable(CastOperator<TOpEmptySource>(op).Input);
@@ -269,8 +275,11 @@ TIntrusivePtr<IOperator> TOpRead::CopyImpl(TInfoUnitRegistry& registry, TSubstit
     if (!CanCopyRead(*this)) {
         return nullptr;
     }
-    return MakeIntrusive<TOpRead>(Alias, CopyColumns(Columns_, registry, renames), StorageType,
-        TableCallable, nullptr, Limit, RangeInfo, std::nullopt, SortDir, TPhysicalOpProps{}, Pos);
+    auto read = MakeIntrusive<TOpRead>(Alias, CopyColumns(Columns_, registry, renames), StorageType,
+        TableCallable, nullptr, Limit, RangeInfo, std::nullopt, SortDir, TPhysicalOpProps{}, Pos, RequireSortedRead);
+    read->ForcePrimary = ForcePrimary;
+    read->ForceIndex = ForceIndex;
+    return read;
 }
 
 TIntrusivePtr<IOperator> TOpMap::CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const {
@@ -285,7 +294,12 @@ TIntrusivePtr<IOperator> TOpFilter::CopyImpl(TInfoUnitRegistry&, TSubstitutions&
     return MakeIntrusive<TOpFilter>(GetInput(), Pos, TPhysicalOpProps{}, FilterExpr, PartiallyPushedDown);
 }
 
-TIntrusivePtr<IOperator> TOpJoin::CopyImpl(TInfoUnitRegistry&, TSubstitutions&) const {
+TIntrusivePtr<IOperator> TOpJoin::CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const {
+    if (IsMarkJoin()) {
+        // The mark is the one column a join defines.
+        return MakeIntrusive<TOpJoin>(GetLeftInput(), GetRightInput(), Pos, JoinKeys, MarkKeys,
+            CopyDefinition(*MarkOutput, registry, renames));
+    }
     return MakeIntrusive<TOpJoin>(GetLeftInput(), GetRightInput(), Pos, JoinKind, JoinKeys, JoinFilters);
 }
 
@@ -315,11 +329,15 @@ TIntrusivePtr<IOperator> TOpWindow::CopyImpl(TInfoUnitRegistry& registry, TSubst
 }
 
 TIntrusivePtr<IOperator> TOpSort::CopyImpl(TInfoUnitRegistry&, TSubstitutions&) const {
-    return MakeIntrusive<TOpSort>(GetInput(), Pos, TPhysicalOpProps{}, SortElements, LimitCond, SortPhase);
+    auto copy = MakeIntrusive<TOpSort>(GetInput(), Pos, TPhysicalOpProps{}, SortElements, LimitCond, SortPhase);
+    copy->InputOrdered = InputOrdered;
+    return copy;
 }
 
 TIntrusivePtr<IOperator> TOpLimit::CopyImpl(TInfoUnitRegistry&, TSubstitutions&) const {
-    return MakeIntrusive<TOpLimit>(GetInput(), Pos, TPhysicalOpProps{}, LimitCond, OffsetCond, LimitPhase);
+    auto copy = MakeIntrusive<TOpLimit>(GetInput(), Pos, TPhysicalOpProps{}, LimitCond, OffsetCond, LimitPhase);
+    copy->OrderedInput = OrderedInput;
+    return copy;
 }
 
 TIntrusivePtr<IOperator> TOpTableEffect::CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const {

@@ -1,9 +1,11 @@
 #include "flat_dbase_sz_env.h"
 #include "flat_executor_ut_common.h"
+#include "flat_page_blobs.h"
 #include "flat_redo_observer.h"
 #include "util_fmt_abort.h"
 #include "shared_cache_counters.h"
 #include <ydb/core/base/counters.h>
+#include <ydb/core/cms/console/console.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/actors/wait_events.h>
@@ -312,9 +314,12 @@ private:
         return EScan::Feed;
     }
 
-    EScan Feed(TArrayRef<const TCell> key, const TRow &) override
+    EScan Feed(TArrayRef<const TCell> key, const TRow &row) override
     {
         Y_ENSURE(key[0].AsValue<ui64>() == ExpectedRowId);
+        if (CheckRow) {
+            CheckRow(*Scheme, row);
+        }
         ++ExpectedRowId;
         ++StoredRows;
         return EScan::Feed;
@@ -347,6 +352,8 @@ private:
     }
 
 public:
+    using TCheckRow = std::function<void(const TScheme&, const TRow&)>;
+    TCheckRow CheckRow;
     TArrayRef<const TCell> LeadKey;
     ui64 ExpectedPageFaults = Max<ui64>();
 
@@ -400,6 +407,7 @@ struct TEvTestFlatTablet {
         ui64 ExpectedPageFaults = Max<ui64>();
 
         std::optional<std::pair<ui64, ui64>> ReadAhead;
+        TDummyScan::TCheckRow CheckRow;
         TArrayRef<const TCell> LeadKey;
     };
     struct TEvStartQueuedScan : public TEventLocal<TEvStartQueuedScan, EvStartQueuedScan> {};
@@ -436,10 +444,13 @@ protected:
     NFlatExecutorSetup::IExecutor* Executor = nullptr;
 };
 
-class TTestFlatTablet : public TActor<TTestFlatTablet>, public TTabletExecutedFlat {
+class TTestFlatTablet : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TTestFlatTablet>>, public TTabletExecutedFlat {
+public:
+    static constexpr ui64 ScanCookie = 123;
+
+private:
     TDummyScan *Scan;
     ui64 ScanTaskId;
-    ui64 ScanCookie;
     ui64 SnapshotId;
     TActorId Sender;
 
@@ -482,6 +493,7 @@ class TTestFlatTablet : public TActor<TTestFlatTablet>, public TTabletExecutedFl
         auto abort = ev->Get()->Status;
         auto rows = abort != NTable::EStatus::Done ? 0 : ev->Get()->ExpectRows;
         Scan = new TDummyScan(SelfId(), postpone, abort, rows);
+        Scan->CheckRow = std::move(ev->Get()->CheckRow);
         Scan->LeadKey = ev->Get()->LeadKey;
         Scan->ExpectedPageFaults = ev->Get()->ExpectedPageFaults;
         TScanOptions options;
@@ -552,11 +564,10 @@ class TTestFlatTablet : public TActor<TTestFlatTablet>, public TTabletExecutedFl
 
 public:
     TTestFlatTablet(const TActorId &sender, const TActorId &tablet, TTabletStorageInfo *info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, nullptr)
         , Scan(nullptr)
         , ScanTaskId(0)
-        , ScanCookie(123)
         , SnapshotId(0)
         , Sender(sender)
     {}
@@ -2639,6 +2650,8 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedLargeBlobs) {
         KeyColumnId = 1,
         ValueColumnId = 2,
         CounterColumnId = 3,
+        SharedBlobColumnId = 4,
+        ExtraBlobColumnId = 5,
     };
 
     struct TTxInitSchema : public ITransaction {
@@ -2655,6 +2668,8 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedLargeBlobs) {
                 .AddColumn(TableId, "key", KeyColumnId, NScheme::TInt64::TypeId, false, false)
                 .AddColumn(TableId, "value", ValueColumnId, NScheme::TString::TypeId, false, false)
                 .AddColumn(TableId, "counter", CounterColumnId, NScheme::TInt64::TypeId, false, false)
+                .AddColumn(TableId, "sharedBlob", SharedBlobColumnId, NScheme::TString::TypeId, false, false)
+                .AddColumn(TableId, "extraBlob", ExtraBlobColumnId, NScheme::TString::TypeId, false, false)
                 .AddColumnToKey(TableId, KeyColumnId)
                 .SetCompactionPolicy(TableId, *policy)
                 .SetFamilyBlobs(TableId, 0, -1, 128);
@@ -2738,6 +2753,284 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedLargeBlobs) {
         ui64 Rows = 0;
         const TRowVersion WriteVersion;
     };
+
+    void PrepareCompactedBlobPart(TMyEnvBase& env, THolder<ITransaction> writeRows) {
+        env.FireTablet(env.Edge, env.Tablet, [&env](const TActorId& tablet, TTabletStorageInfo* info) {
+            return new TTestFlatTablet(env.Edge, tablet, info);
+        });
+        env.WaitForWakeUp();
+        env.SendSync(new NFake::TEvExecute{new TTxInitSchema});
+        env.SendSync(new NFake::TEvExecute{std::move(writeRows)});
+        env.SendSync(new NFake::TEvCompact(TableId));
+        env.WaitFor<NFake::TEvCompacted>();
+    }
+
+    void PrepareSharedBlobVersions(TMyEnvBase& env, ui32 versions, size_t blobSize, ui32 keys = 1) {
+        struct TTxWriteBlobVersions : public ITransaction {
+            TTxWriteBlobVersions(ui32 versions, size_t blobSize, ui32 keys)
+                : Versions(versions)
+                , BlobSize(blobSize)
+                , Keys(keys)
+            {}
+
+            bool Execute(TTransactionContext& txc, const TActorContext&) override {
+                for (ui32 keyId = 1; keyId <= Keys; ++keyId) {
+                    const auto key = NScheme::TInt64::TInstance(keyId);
+                    const TString shared(keyId * BlobSize, 's');
+                    for (ui32 step = 1; step <= Versions; ++step) {
+                        const TString value(BlobSize, char(step));
+                        const NTable::TUpdateOp ops[] = {
+                            {ValueColumnId, NTable::ECellOp::Set, NScheme::TString::ToRawTypeValue(value)},
+                            {SharedBlobColumnId, NTable::ECellOp::Set, NScheme::TString::ToRawTypeValue(shared)},
+                        };
+                        // All later versions inherit the shared blob written by the first version.
+                        const TArrayRef<const NTable::TUpdateOp> updates(ops, step == 1 ? 2 : 1);
+                        txc.DB.Update(TableId, NTable::ERowOp::Upsert, {key}, updates, TRowVersion(step, 1));
+                    }
+                }
+                return true;
+            }
+
+            void Complete(const TActorContext& ctx) override {
+                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            }
+
+            const ui32 Versions;
+            const size_t BlobSize;
+            const ui32 Keys;
+        };
+
+        PrepareCompactedBlobPart(env, MakeHolder<TTxWriteBlobVersions>(versions, blobSize, keys));
+    }
+
+    Y_UNIT_TEST(ScanSharedBlobAtOlderSnapshot) {
+        constexpr size_t BlobSize = 64 * 1024;
+        TMyEnvBase env;
+        PrepareSharedBlobVersions(env, 2, BlobSize);
+
+        auto scanAt = [&](ui32 step) {
+            auto* scan = new TEvTestFlatTablet::TEvQueueScan(1, TRowVersion(step, 1));
+            scan->CheckRow = [step](const NTable::TRowScheme& scheme, const NTable::TRowState& row) {
+                UNIT_ASSERT_VALUES_EQUAL(row.Get(scheme.ColInfo(ValueColumnId)->Pos).AsBuf(), TString(BlobSize, char(step)));
+                UNIT_ASSERT_VALUES_EQUAL(row.Get(scheme.ColInfo(SharedBlobColumnId)->Pos).AsBuf(), TString(BlobSize, 's'));
+            };
+            env.SendAsync(scan);
+            env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
+        };
+        scanAt(2);
+        // The historical value lives in a later blob frame than the shared column it precedes in scan order.
+        scanAt(1);
+    }
+
+    Y_UNIT_TEST(ScanKeepsPrefetchedBlobAcrossKeysAtOlderSnapshot) {
+        constexpr size_t BlobSize = 4 * 1024;
+        TMyEnvBase env;
+        PrepareSharedBlobVersions(env, 2, BlobSize, 2);
+
+        ui32 rows = 0;
+        TVector<ui32> rowsAtRequest;
+        auto observeFetches = env->AddObserver<NSharedCache::TEvRequest>([&](const auto& ev) {
+            const auto* msg = ev->Get();
+            if (dynamic_cast<const NTable::NPage::TExtBlobs*>(msg->PageCollection.Get())) {
+                for (const auto& page : msg->Pages) {
+                    // Only the second key's shared blob has an 8 KiB payload.
+                    if (page.Size == 2 * BlobSize + sizeof(NTable::NPage::TLabel)) {
+                        rowsAtRequest.push_back(rows);
+                    }
+                }
+            }
+        });
+
+        auto* scan = new TEvTestFlatTablet::TEvQueueScan(2, TRowVersion(1, 1));
+        scan->ReadAhead = std::pair<ui64, ui64>{512 * 1024, 1024 * 1024};
+        scan->CheckRow = [&](const NTable::TRowScheme& scheme, const NTable::TRowState& row) {
+            ++rows;
+            UNIT_ASSERT_VALUES_EQUAL(row.Get(scheme.ColInfo(ValueColumnId)->Pos).AsBuf(), TString(BlobSize, char(1)));
+            UNIT_ASSERT_VALUES_EQUAL(row.Get(scheme.ColInfo(SharedBlobColumnId)->Pos).AsBuf(), TString(rows * BlobSize, 's'));
+        };
+        env.SendAsync(scan);
+        env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
+
+        // The second key reads its historical value before the shared blob from its earlier frame.
+        // Its read-ahead request while scanning the first key should be the only one.
+        UNIT_ASSERT_VALUES_EQUAL(rowsAtRequest, (TVector<ui32>{0}));
+    }
+
+    Y_UNIT_TEST(ScanKeepsPrefetchedBlobAcrossFramesInBothColumnOrders) {
+        struct TWriteRows : ITransaction {
+            TWriteRows(ui32 shared, ui32 newer)
+                : Shared(shared), Newer(newer)
+            {}
+
+            static TString Blob(ui32 kib, char fill) {
+                // Read-ahead counts the physical size, including the page label.
+                return TString(kib * 1024 - sizeof(NTable::NPage::TLabel), fill);
+            }
+
+            bool Execute(TTransactionContext& txc, const TActorContext&) override {
+                const auto first = NScheme::TInt64::TInstance(1);
+                const auto second = NScheme::TInt64::TInstance(2);
+                using NTable::ECellOp;
+                using TStringType = NScheme::TString;
+                txc.DB.Update(TableId, NTable::ERowOp::Upsert, {first}, {
+                    {Shared, ECellOp::Set, TStringType::ToRawTypeValue(Blob(1, 'a'))},
+                    {Newer, ECellOp::Set, TStringType::ToRawTypeValue(Blob(1, 'b'))},
+                }, TRowVersion(1, 1));
+                txc.DB.Update(TableId, NTable::ERowOp::Upsert, {second}, {
+                    {ValueColumnId, ECellOp::Set, TStringType::ToRawTypeValue(Blob(3, 'h'))},
+                    {Shared, ECellOp::Set, TStringType::ToRawTypeValue(Blob(2, 's'))},
+                }, TRowVersion(1, 1));
+                txc.DB.Update(TableId, NTable::ERowOp::Upsert, {second}, {
+                    {ValueColumnId, ECellOp::Null, {}},
+                    {Newer, ECellOp::Set, TStringType::ToRawTypeValue(Blob(6, 'n'))},
+                }, TRowVersion(2, 1));
+                return true;
+            }
+
+            void Complete(const TActorContext& ctx) override {
+                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            }
+
+            const ui32 Shared;
+            const ui32 Newer;
+        };
+
+        for (auto [shared, newer] : {std::pair<ui32, ui32>{SharedBlobColumnId, ExtraBlobColumnId},
+                                     std::pair<ui32, ui32>{ExtraBlobColumnId, SharedBlobColumnId}}) {
+            TMyEnvBase env;
+            PrepareCompactedBlobPart(env, MakeHolder<TWriteRows>(shared, newer));
+            ui32 rows = 0;
+            TVector<ui32> sharedRequests, newerRequests;
+            auto observer = env->AddObserver<NSharedCache::TEvRequest>([&](const auto& ev) {
+                const auto* msg = ev->Get();
+                if (dynamic_cast<const NTable::NPage::TExtBlobs*>(msg->PageCollection.Get())) {
+                    for (const auto& page : msg->Pages) {
+                        if (page.Size == 2 * 1024) {
+                            sharedRequests.push_back(rows);
+                        } else if (page.Size == 6 * 1024) {
+                            newerRequests.push_back(rows);
+                        }
+                    }
+                }
+            });
+
+            auto* scan = new TEvTestFlatTablet::TEvQueueScan(2, TRowVersion(1, 1));
+            scan->ReadAhead = std::pair<ui64, ui64>{4 * 1024, 8 * 1024};
+            scan->CheckRow = [&](const NTable::TRowScheme& scheme, const NTable::TRowState& row) {
+                auto cell = [&](ui32 tag) { return row.Get(scheme.ColInfo(tag)->Pos); };
+                if (++rows == 1) {
+                    UNIT_ASSERT(cell(ValueColumnId).IsNull());
+                    UNIT_ASSERT_VALUES_EQUAL(cell(shared).AsBuf(), TWriteRows::Blob(1, 'a'));
+                    UNIT_ASSERT_VALUES_EQUAL(cell(newer).AsBuf(), TWriteRows::Blob(1, 'b'));
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL(cell(ValueColumnId).AsBuf(), TWriteRows::Blob(3, 'h'));
+                    UNIT_ASSERT_VALUES_EQUAL(cell(shared).AsBuf(), TWriteRows::Blob(2, 's'));
+                    UNIT_ASSERT(cell(newer).IsNull());
+                }
+            };
+            env.SendAsync(scan);
+            env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
+
+            // Both blobs were prefetched on the first key. Reading the historical
+            // value must retain the shared blob from the destination key's earlier frame.
+            UNIT_ASSERT_VALUES_EQUAL_C(sharedRequests, (TVector<ui32>{0}), "shared column " << shared);
+            UNIT_ASSERT_VALUES_EQUAL(newerRequests, (TVector<ui32>{0}));
+        }
+    }
+
+    Y_UNIT_TEST(VersionScanReadsSharedBlobAcrossFrames) {
+        constexpr ui32 Versions = 32;
+        constexpr size_t BlobSize = 4 * 1024;
+        struct TRowImage {
+            TRowVersion Version;
+            TString Value;
+            TString Shared;
+        };
+        struct TScanResult {
+            TActorId Actor;
+            TVector<TRowImage> Rows;
+            NTable::EStatus Status = NTable::EStatus::Lost;
+        };
+        struct TBlobVersionScan final : NTable::IVersionScan {
+            explicit TBlobVersionScan(TScanResult& result)
+                : Result(result)
+            {}
+
+            TInitialState Prepare(IDriver*, TIntrusiveConstPtr<TScheme>) override {
+                Result.Actor = TActivationContext::AsActorContext().SelfID;
+                TConf conf;
+                conf.NoErased = false;
+                return {EScan::Feed, conf};
+            }
+
+            EScan Seek(TLead& lead, ui64 seq) override {
+                lead.To({ValueColumnId, SharedBlobColumnId}, {}, NTable::ESeek::Lower);
+                return seq == 0 ? EScan::Feed : EScan::Final;
+            }
+
+            EScan BeginKey(TArrayRef<const TCell> key) override {
+                UNIT_ASSERT_VALUES_EQUAL(key.at(0).AsValue<i64>(), 1);
+                return EScan::Feed;
+            }
+
+            EScan Feed(const TRow& row, TRowVersion& version) override {
+                Result.Rows.push_back({version, TString(row.Get(0).AsBuf()), TString(row.Get(1).AsBuf())});
+                return EScan::Feed;
+            }
+
+            EScan BeginDeltas() override { return EScan::Feed; }
+            EScan Feed(const TRow&, ui64, ui32) override { Y_TABLET_ERROR("Unexpected uncommitted row"); }
+            EScan Feed(NTable::ELockMode, ui64) override { Y_TABLET_ERROR("Unexpected lock"); }
+            EScan EndDeltas() override { return EScan::Feed; }
+            EScan EndKey() override { return EScan::Feed; }
+
+            TAutoPtr<IDestructable> Finish(EStatus status) override {
+                Result.Status = status;
+                return this;
+            }
+
+            void Describe(IOutputStream& out) const override {
+                out << "BlobVersionScan";
+            }
+
+            TScanResult& Result;
+        };
+
+        TScanResult result;
+        TMyEnvBase env;
+        PrepareSharedBlobVersions(env, Versions, BlobSize);
+        THashMap<TLogoBlobID, ui32> fetches;
+        auto observeFetches = env->AddObserver<NSharedCache::TEvRequest>([&](const auto& ev) {
+            if (ev->Sender == result.Actor) {
+                const auto* msg = ev->Get();
+                if (const auto* blobs = dynamic_cast<const NTable::NPage::TExtBlobs*>(msg->PageCollection.Get())) {
+                    for (const auto& page : msg->Pages) {
+                        ++fetches[blobs->Glob(page.Offset.AsPageIndex()).Logo];
+                    }
+                }
+            }
+        });
+        env.SendAsync(new NFake::TEvExecute{[&result](auto* executor, const auto&) {
+            TScanOptions options;
+            options.SetReadAhead(512 * 1024, 1024 * 1024);
+            executor->QueueScan(TableId, new TBlobVersionScan(result), TTestFlatTablet::ScanCookie, options);
+        }});
+        env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
+
+        UNIT_ASSERT_C(result.Status == NTable::EStatus::Done, "Scan stopped after " << result.Rows.size() << " committed versions");
+        UNIT_ASSERT_VALUES_EQUAL(result.Rows.size(), Versions);
+        for (ui32 step = Versions; step > 0; --step) {
+            const auto& row = result.Rows[Versions - step];
+            UNIT_ASSERT_VALUES_EQUAL(row.Version, TRowVersion(step, 1));
+            UNIT_ASSERT_VALUES_EQUAL(row.Value, TString(BlobSize, char(step)));
+            UNIT_ASSERT_VALUES_EQUAL(row.Shared, TString(BlobSize, 's'));
+        }
+        // One changing blob per version and one shared blob, all within the read-ahead budget.
+        UNIT_ASSERT_VALUES_EQUAL(fetches.size(), Versions + 1);
+        for (const auto& [blob, count] : fetches) {
+            UNIT_ASSERT_VALUES_EQUAL_C(count, 1u, "Requests for " << blob);
+        }
+    }
 
     Y_UNIT_TEST(TestMultiVersionCompactionLargeBlobs) {
         TMyEnvBase env;
@@ -4123,18 +4416,33 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
             followerSysActor = ev->Sender;
             Cerr << "... observed TEvTablet::TEvFBoot" << Endl;
         });
-        TBlockEvents<NSharedCache::TEvRequest> blockedFollowerRequests(env.Env);
+        TBlockEvents<NSharedCache::TEvResult> blockedFollowerReplies(env.Env, [](const auto& ev) {
+            return ev->Cookie == static_cast<ui64>(NSharedCache::ERequestTypeCookie::BootLogic)
+                && !ev->Get()->SharedCollections.empty();
+        });
         env.FireFollower(env.Edge, env.Tablet, [&env](const TActorId &tablet, TTabletStorageInfo *info) {
             return new TTestFlatTablet(env.Edge, tablet, info);
         }, /* followerId */ 1);
-        env->WaitFor("follower shared cache requests", [&]{ return blockedFollowerRequests.size() > 0; });
+        env->WaitFor("follower metadata registration", [&] {
+            return !blockedFollowerReplies.empty();
+        });
+        const auto followerExecutor = blockedFollowerReplies.front()->GetRecipientRewrite();
+        const auto registeredMetadata = blockedFollowerReplies.front()->Get()->PageCollection->Label();
+        const auto abandonedAttempt = blockedFollowerReplies.front()->Get()->Cookie;
+        bool retiredMetadata = false;
+        auto metadataCleanup = env->AddObserver<NSharedCache::TEvDetach>([&](const auto& ev) {
+            if (ev->Sender == followerExecutor && ev->Get()->PageCollectionId == registeredMetadata) {
+                retiredMetadata = true;
+            }
+        });
 
         Cerr << "... stopping leader" << Endl;
         env.SendSync(new TEvents::TEvPoison, false, true);
         env.WaitForGone();
 
-        blockedFollowerRequests.Stop();
-        TBlockEvents<NSharedCache::TEvRequest> blockedLeaderRequests(env.Env);
+        TBlockEvents<NSharedCache::TEvRequest> blockedLeaderRequests(env.Env, [&](const auto& ev) {
+            return ev->Sender == followerExecutor;
+        });
 
         TActorId leaderSysActor;
         auto leaderBootObserver = env->AddObserver<TEvTablet::TEvBoot>([&](auto& ev) {
@@ -4149,15 +4457,24 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
             env->Send(new IEventHandle(followerSysActor, followerSysActor, promote), 0, /* viaActorSystem */ true);
         }
         env->WaitFor("promoted shared cache requests", [&]{ return blockedLeaderRequests.size() > 0; });
+        UNIT_ASSERT(retiredMetadata);
+        UNIT_ASSERT_VALUES_EQUAL(GetSharedPageCounters(env)->PageCollectionOwners->Val(), 0);
+
+        // Dispatch the abandoned reply while the replacement boot is still waiting for its own request
+        Cerr << "... unblocking earlier replies" << Endl;
+        TWaitForFirstEvent<NSharedCache::TEvResult> staleReply(*env, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == followerExecutor
+                && ev->Get()->Cookie == abandonedAttempt
+                && !ev->Get()->SharedCollections.empty();
+        });
+        blockedFollowerReplies.Stop().Unblock();
+        staleReply.Wait(TDuration::Seconds(5));
 
         Cerr << "... unblocking promoted requests" << Endl;
         blockedLeaderRequests.Stop().Unblock();
-        env->SimulateSleep(TDuration::MilliSeconds(10));
-
-        // Simulate reordering replies by reordering requests
-        Cerr << "... unblocking earlier requests" << Endl;
-        blockedFollowerRequests.Unblock();
-        env->SimulateSleep(TDuration::MilliSeconds(10));
+        env.WaitForWakeUp();
+        env.SendAsync(new TEvTestFlatTablet::TEvQueueScan(rows.Rows()));
+        env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
     }
 
 }
@@ -4462,6 +4779,134 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
         }
     };
 
+    TActorId BootMoveDataBorrower(TMyEnvBase& env, TString& snapBody) {
+        struct TDestinationStarter : NFake::TStarter {
+            NFake::TStorageInfo* MakeTabletInfo(ui64 tablet, ui32 channels) override {
+                auto* info = TStarter::MakeTabletInfo(tablet, channels);
+                // The lender uses group 1. The borrower writes channel 1 to group 3.
+                info->Channels[1].History.back().GroupID = 3;
+                return info;
+            }
+        } destination;
+
+        TRowsModel rows;
+        auto fire = [&](NFake::TStarter* starter) {
+            env.FireTablet(env.Edge, env.Tablet, [&env](const TActorId& tablet, TTabletStorageInfo* info) {
+                return new TTestFlatTablet(env.Edge, tablet, info);
+            }, 0, starter);
+            return env.GrabEdgeEvent<TEvents::TEvWakeup>()->Sender;
+        };
+
+        fire(nullptr);
+        env.SendSync(rows.MakeScheme(new TCompactionPolicy));
+        env.SendSync(rows.MakeRows(1));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
+        env.WaitFor<NFake::TEvCompacted>();
+        env.SendSync(new NFake::TEvExecute{new TTxMakeSnapshot});
+        auto snapshot = env.GrabEdgeEvent<TEvTestFlatTablet::TEvSnapshotComplete>();
+        env.SendSync(new NFake::TEvExecute{new TTxBorrowSnapshot(snapBody, snapshot->Get()->SnapContext, env.Tablet + 1)});
+        env.SendSync(new TEvents::TEvPoison, false, true);
+        env.WaitForGone();
+
+        ++env.Tablet;
+        return fire(&destination);
+    }
+
+    Y_UNIT_TEST(RepeatedMoveDataAfterLoan) {
+        TMyEnvBase env;
+        TString snapBody;
+        const auto tablet = BootMoveDataBorrower(env, snapBody);
+        env.SendSync(new NFake::TEvExecute{new TTxInitColdSchema(new TCompactionPolicy)});
+        TBlockEvents<TEvTablet::TEvGcForStepAckResponse> gcAck(env.Env);
+        env.SendEv(tablet, new TEvTablet::TEvMoveData({1}));
+        env->WaitFor("first vacuum GC acknowledgement", [&] { return !gcAck.empty(); });
+
+        env.SendSync(new NFake::TEvExecute{new TTxLoanSnapshot(snapBody)});
+        env.SendSync(new NFake::TEvExecute{new TTxCheckOnlyColdParts});
+        const auto second = env->AllocateEdgeActor();
+        env->Send(new IEventHandle(tablet, second, new TEvTablet::TEvMoveData({1})));
+        env.SendEv(tablet, new NFake::TEvExecute{new TTxDummy});
+        env.WaitForWakeUp();
+        gcAck.Stop().Unblock();
+
+        for (const auto subscriber : {env.Edge, second}) {
+            auto response = env->GrabEdgeEventRethrow<TEvTablet::TEvMoveDataResponse>(subscriber);
+            UNIT_ASSERT_EQUAL(response->Get()->Record.GetStatus(), NKikimrTabletBase::TEvMoveDataResponse::Success);
+        }
+        env.SendSync(new NFake::TEvExecute{new TTxCheckNoColdParts});
+    }
+
+    void CheckMoveDataDuringHotLoanLoad(bool repeat) {
+        TMyEnvBase env;
+        const ui64 lender = env.Tablet;
+        TString snapBody;
+        const auto tablet = BootMoveDataBorrower(env, snapBody);
+        TRowsModel rows;
+        env.SendSync(rows.MakeScheme(new TCompactionPolicy));
+        env.SendSync(new NFake::TEvExecute{[](auto* executor, const auto& ctx) {
+            executor->SetPreloadTablesData({TRowsModel::TableId});
+            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+        }});
+
+        TBlockEvents<TEvTablet::TEvGcForStepAckResponse> gcAck(env.Env);
+        if (repeat) {
+            env.SendEv(tablet, new TEvTablet::TEvMoveData({1}));
+            env->WaitFor("first vacuum GC acknowledgement", [&] { return !gcAck.empty(); });
+        }
+        TBlockEvents<NSharedCache::TEvRequest> cacheRead(env.Env, [&](const auto& ev) {
+            return ev->Get()->PageCollection->Label().TabletID() == lender;
+        });
+        TBlockEvents<TEvBlobStorage::TEvGet> blobRead(env.Env, [&](const auto& ev) {
+            return ev->Get()->QuerySize && ev->Get()->Queries[0].Id.TabletID() == lender;
+        });
+        env.SendSync(new NFake::TEvExecute{new TTxLoanSnapshot(snapBody)});
+        env->WaitFor("committed loan is still loading", [&] { return !cacheRead.empty() || !blobRead.empty(); });
+
+        const auto requester = env->AllocateEdgeActor();
+        env->Send(new IEventHandle(tablet, requester, new TEvTablet::TEvMoveData({1})));
+        // A direct callback runs even while database transactions wait for the switch.
+        env.SendEv(tablet, new NFake::TEvExecute{[](auto*, const auto& ctx) {
+            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+        }});
+        env.WaitForWakeUp();
+        if (!repeat) {
+            // Allow a prematurely scheduled compaction to run on the empty table.
+            env->SimulateSleep(TDuration::MilliSeconds(10));
+        }
+        cacheRead.Stop().Unblock();
+        blobRead.Stop().Unblock();
+        if (repeat) {
+            env.SendSync(new NFake::TEvExecute{new TTxDummy});
+            env.SendSync(new NFake::TEvExecute{[&](auto* executor, const auto& ctx) {
+                UNIT_ASSERT(executor->HasBorrowed(TRowsModel::TableId, env.Tablet));
+                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            }});
+        }
+        gcAck.Stop().Unblock();
+
+        auto checkSuccess = [&](const TActorId& recipient) {
+            auto response = env->GrabEdgeEventRethrow<TEvTablet::TEvMoveDataResponse>(recipient);
+            UNIT_ASSERT_EQUAL(response->Get()->Record.GetStatus(), NKikimrTabletBase::TEvMoveDataResponse::Success);
+        };
+        if (repeat) {
+            checkSuccess(env.Edge);
+        }
+        checkSuccess(requester);
+        env.SendSync(new NFake::TEvExecute{[&](auto* executor, const auto& ctx) {
+            UNIT_ASSERT_C(!executor->HasBorrowed(TRowsModel::TableId, env.Tablet),
+                "MoveData completed with a lender-owned part still in group 1");
+            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+        }});
+    }
+
+    Y_UNIT_TEST(MoveDataDuringCommittedHotLoanLoad) {
+        CheckMoveDataDuringHotLoanLoad(false);
+    }
+
+    Y_UNIT_TEST(RepeatedMoveDataDuringCommittedHotLoanLoad) {
+        CheckMoveDataDuringHotLoanLoad(true);
+    }
+
     Y_UNIT_TEST(ColdBorrowScan) {
         TMyEnvBase env;
         TRowsModel rows;
@@ -4526,8 +4971,90 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
 
         // We must see all 100 rows
         Cerr << "...starting scan" << Endl;
-        env.SendAsync(new TEvTestFlatTablet::TEvQueueScan(rows.Rows()));
-        env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
+        for (bool cancel : { true, false }) {
+            WakeupSharedCache(env);
+            const auto counters = GetSharedPageCounters(env);
+            const auto ownersBefore = counters->Owners->Val();
+            THashMap<TActorId, THashSet<TLogoBlobID>> metadataRequests;
+            THashSet<TLogoBlobID> ownershipRequests;
+            THashSet<TActorId> unregistered;
+            TActorId driver;
+            auto observeMetadata = env->AddObserver<NSharedCache::TEvRequest>([&](const auto& event) {
+                for (const auto& collection : event->Get()->MetadataCollections) {
+                    const auto& id = collection->Label();
+                    if (event->Sender == driver) {
+                        ownershipRequests.insert(id);
+                    } else {
+                        metadataRequests[event->Sender].insert(id);
+                    }
+                }
+            });
+            auto observeUnregister = env->AddObserver<NSharedCache::TEvUnregister>([&](const auto& event) {
+                if (!cancel) {
+                    if (const auto* collections = metadataRequests.FindPtr(event->Sender)) {
+                        for (const auto& id : *collections) {
+                            UNIT_ASSERT_C(ownershipRequests.contains(id),
+                                "Cold loader released " << id << " before scan ownership was registered");
+                        }
+                    }
+                }
+                unregistered.insert(event->Sender);
+            });
+            TBlockEvents<IEventHandle> completions(*env, [&](const auto& event) {
+                return metadataRequests.contains(event->Sender) &&
+                       event->GetTypeRewrite() >= EventSpaceBegin(TKikimrEvents::ES_PRIVATE) &&
+                       event->GetTypeRewrite() < EventSpaceEnd(TKikimrEvents::ES_PRIVATE);
+            });
+            TBlockEvents<NSharedCache::TEvResult> metadataReplies(*env, [&](const auto& event) {
+                return !event->Get()->SharedCollections.empty()
+                    && metadataRequests.contains(event->GetRecipientRewrite());
+            });
+            const auto sendCacheUpdate = [&](const TActorId& loader) {
+                TWaitForFirstEvent<NSharedCache::TEvUpdated> updated(*env, [&](const auto& event) {
+                    return event->GetRecipientRewrite() == loader;
+                });
+                env->Send(loader, env.Edge, new NSharedCache::TEvUpdated(), 0, true);
+                updated.Wait(TDuration::Seconds(5));
+            };
+
+            const auto expectedStatus = cancel ? NTable::EStatus::Term : NTable::EStatus::Done;
+            env.SendAsync(new TEvTestFlatTablet::TEvQueueScan(rows.Rows(), false, false, expectedStatus));
+            env->WaitFor("cold loader awaiting a metadata reply", [&] {
+                return !metadataReplies.empty();
+            }, TDuration::Seconds(5));
+            sendCacheUpdate(metadataReplies.front()->GetRecipientRewrite());
+            metadataReplies.Stop().Unblock();
+            env->WaitFor("cold part completion awaiting scan ownership", [&] {
+                return !completions.empty();
+            }, TDuration::Seconds(5));
+            const auto loader = completions.front()->Sender;
+            driver = completions.front()->GetRecipientRewrite();
+            env->SimulateSleep(TDuration::MilliSeconds(1));
+            UNIT_ASSERT(!unregistered.contains(loader));
+
+            // The loader remains a cache owner while its parent has not accepted the part
+            sendCacheUpdate(loader);
+
+            if (cancel) {
+                env.SendSync(new TEvTestFlatTablet::TEvCancelScan());
+            } else {
+                completions.Stop().Unblock();
+                env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
+            }
+            env->WaitFor("cold loader and scan ownership released", [&] {
+                return unregistered.contains(driver) && AllOf(metadataRequests, [&](const auto& item) {
+                    return unregistered.contains(item.first);
+                });
+            }, TDuration::Seconds(5));
+
+            if (cancel) {
+                // A late completion must not register ownership for an already cancelled scan
+                completions.Stop().Unblock();
+                WakeupSharedCache(env);
+                UNIT_ASSERT(ownershipRequests.empty());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(counters->Owners->Val(), ownersBefore);
+        }
 
         for (ui32 attempt = 1; attempt <= 3; ++attempt) {
             // Restart tablet, so cold tables are loaded at boot time
@@ -4694,11 +5221,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         i64 Key;
         TString Value;
         ui64 TxId;
+        ui32 SavepointSeqNum;
 
-        explicit TTxWriteRow(i64 key, TString value, ui64 txId = 0)
+        explicit TTxWriteRow(i64 key, TString value, ui64 txId = 0, ui32 savepointSeqNum = 0)
             : Key(key)
             , Value(std::move(value))
             , TxId(txId)
+            , SavepointSeqNum(savepointSeqNum)
         { }
 
         bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
@@ -4710,7 +5239,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
             if (TxId == 0) {
                 txc.DB.Update(TableId, NTable::ERowOp::Upsert, { key }, { ops });
             } else {
-                txc.DB.UpdateTx(TableId, NTable::ERowOp::Upsert, { key }, { ops }, TxId);
+                txc.DB.UpdateTx(TableId, NTable::ERowOp::Upsert, { key }, { ops }, TxId, SavepointSeqNum);
             }
             ctx.Send(ctx.SelfID, new NFake::TEvReturn);
             return true;
@@ -4861,6 +5390,9 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
                         << " value2 = " << NTable::ECellOp(row.GetCellOp(2)) << " " << value2;
                     if (it->IsUncommitted()) {
                         builder << " txId " << it->GetUncommittedTxId();
+                        if (ui32 savepointSeqNum = it->GetUncommittedSavepointSeqNum()) {
+                            builder << " savepointSeqNum " << savepointSeqNum;
+                        }
                     }
                     builder << Endl;
 
@@ -5204,6 +5736,242 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
                 "Key 2 = Upsert value = Set ghi value2 = Set mno txId 123\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set bar\n"
                 "Key 3 = Upsert value = Set abc value2 = Empty NULL txId 123\n");
+        }
+    }
+
+    Y_UNIT_TEST(CompactMultipleChangesSavepointSeqNum) {
+        TMyEnvBase env;
+
+        env->SetLogPriority(NKikimrServices::TABLET_EXECUTOR, NActors::NLog::PRI_DEBUG);
+        env->SetLogPriority(NKikimrServices::OPS_COMPACT, NActors::NLog::PRI_DEBUG);
+
+        env.FireTablet(env.Edge, env.Tablet, [&env](const TActorId &tablet, TTabletStorageInfo *info) {
+            return new TTestFlatTablet(env.Edge, tablet, info);
+        });
+        env.WaitForWakeUp();
+
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "foo") });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "aaa", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "bbb", 123, 5) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "ccc", 123, 5) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "ddd", 123, 7) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(2, "eee", 123, 7) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(2, "fff", 234, 3) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(3, "qqq", 123, 11) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(3, "www", 123, 11) });
+
+        {
+            TString data;
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
+            UNIT_ASSERT_VALUES_EQUAL(data,
+                "Key 1 = Upsert value = Empty NULL value2 = Set ddd txId 123 savepointSeqNum 7\n"
+                "Key 1 = Upsert value = Set ccc value2 = Empty NULL txId 123 savepointSeqNum 5\n"
+                "Key 1 = Upsert value = Empty NULL value2 = Set bbb txId 123 savepointSeqNum 5\n"
+                "Key 1 = Upsert value = Set aaa value2 = Empty NULL txId 123\n"
+                "Key 1 = Upsert value = Set foo value2 = Empty NULL\n"
+                "Key 2 = Upsert value = Set fff value2 = Empty NULL txId 234 savepointSeqNum 3\n"
+                "Key 2 = Upsert value = Set eee value2 = Empty NULL txId 123 savepointSeqNum 7\n"
+                "Key 3 = Upsert value = Set www value2 = Empty NULL txId 123 savepointSeqNum 11\n"
+                "Key 3 = Upsert value = Set qqq value2 = Empty NULL txId 123 savepointSeqNum 11\n");
+        }
+
+        // Deltas of the same transaction are only merged when they have the same savepoint seq num,
+        // a newer value of the same column overwrites an older one (key 3)
+        const TString compacted =
+            "Key 1 = Upsert value = Empty NULL value2 = Set ddd txId 123 savepointSeqNum 7\n"
+            "Key 1 = Upsert value = Set ccc value2 = Set bbb txId 123 savepointSeqNum 5\n"
+            "Key 1 = Upsert value = Set aaa value2 = Empty NULL txId 123\n"
+            "Key 1 = Upsert value = Set foo value2 = Empty NULL\n"
+            "Key 2 = Upsert value = Set fff value2 = Empty NULL txId 234 savepointSeqNum 3\n"
+            "Key 2 = Upsert value = Set eee value2 = Empty NULL txId 123 savepointSeqNum 7\n"
+            "Key 3 = Upsert value = Set www value2 = Empty NULL txId 123 savepointSeqNum 11\n";
+
+        Cerr << "...compacting mem table" << Endl;
+        env.SendSync(new NFake::TEvCompact(TableId, true));
+        env.WaitFor<NFake::TEvCompacted>();
+
+        {
+            TString data;
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
+            UNIT_ASSERT_VALUES_EQUAL(data, compacted);
+        }
+
+        Cerr << "...compacting parts" << Endl;
+        env.SendSync(new NFake::TEvCompact(TableId));
+        env.WaitFor<NFake::TEvCompacted>();
+
+        {
+            TString data;
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
+            UNIT_ASSERT_VALUES_EQUAL(data, compacted);
+        }
+
+        Cerr << "...restarting tablet" << Endl;
+        env.SendSync(new TEvents::TEvPoison, false, true);
+        env.WaitForGone();
+        env.FireTablet(env.Edge, env.Tablet, [&env](const TActorId &tablet, TTabletStorageInfo *info) {
+            return new TTestFlatTablet(env.Edge, tablet, info);
+        });
+        env.WaitForWakeUp();
+
+        {
+            TString data;
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) }, /* retry */ true);
+            UNIT_ASSERT_VALUES_EQUAL(data, compacted);
+        }
+
+        // Savepoint seq nums don't affect how deltas are committed
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(123) });
+
+        {
+            TString data;
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
+            UNIT_ASSERT_VALUES_EQUAL(data,
+                "Key 1 = Upsert value = Set ccc value2 = Set ddd\n"
+                "Key 2 = Upsert value = Set eee value2 = Empty NULL\n"
+                "Key 3 = Upsert value = Set www value2 = Empty NULL\n");
+        }
+    }
+
+    Y_UNIT_TEST(CompactInterleavedSavepointDeltas) {
+        TMyEnvBase env;
+        env.FireTablet(env.Edge, env.Tablet, [&env](const TActorId& tablet, TTabletStorageInfo* info) {
+            return new TTestFlatTablet(env.Edge, tablet, info);
+        });
+        env.WaitForWakeUp();
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
+
+        constexpr ui64 txA = 123;
+        constexpr ui64 txB = 234;
+        // Newest first, the first compaction sees A2, B1, A1 for key 1
+        // and B2, A1, B1 for key 2.
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "a1", txA, 1) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(2, "b1", txB, 1) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "b1", txB, 1) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "a1", txA, 1) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "a2", txA, 2) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "b2", txB, 2) });
+
+        env.SendSync(new NFake::TEvCompact(TableId));
+        env.WaitFor<NFake::TEvCompacted>();
+
+        TString data;
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
+        UNIT_ASSERT_VALUES_EQUAL(data,
+            "Key 1 = Upsert value = Empty NULL value2 = Set a2 txId 123 savepointSeqNum 2\n"
+            "Key 1 = Upsert value = Empty NULL value2 = Set b1 txId 234 savepointSeqNum 1\n"
+            "Key 1 = Upsert value = Set a1 value2 = Empty NULL txId 123 savepointSeqNum 1\n"
+            "Key 2 = Upsert value = Empty NULL value2 = Set b2 txId 234 savepointSeqNum 2\n"
+            "Key 2 = Upsert value = Empty NULL value2 = Set a1 txId 123 savepointSeqNum 1\n"
+            "Key 2 = Upsert value = Set b1 value2 = Empty NULL txId 234 savepointSeqNum 1\n");
+
+        // A conflicts with B. Once B commits, only B's writes are visible.
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(txB, {1, 10}) });
+        env.SendSync(new NFake::TEvCompact(TableId));
+        env.WaitFor<NFake::TEvCompacted>();
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
+        UNIT_ASSERT_VALUES_EQUAL(data,
+            "Key 1 = Upsert value = Empty NULL value2 = Set b1\n"
+            "Key 2 = Upsert value = Set b1 value2 = Set b2\n");
+    }
+
+    Y_UNIT_TEST(CompactSavepointSeqNumAcrossParts) {
+        TMyEnvBase env;
+
+        env->SetLogPriority(NKikimrServices::TABLET_EXECUTOR, NActors::NLog::PRI_DEBUG);
+        env->SetLogPriority(NKikimrServices::OPS_COMPACT, NActors::NLog::PRI_DEBUG);
+
+        env.FireTablet(env.Edge, env.Tablet, [&env](const TActorId &tablet, TTabletStorageInfo *info) {
+            return new TTestFlatTablet(env.Edge, tablet, info);
+        });
+        env.WaitForWakeUp();
+
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
+
+        // The first part
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "ppp", 123, 5) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "qqq", 123, 11) });
+
+        Cerr << "...compacting mem table into the first part" << Endl;
+        env.SendSync(new NFake::TEvCompact(TableId, true));
+        env.WaitFor<NFake::TEvCompacted>();
+
+        {
+            TString data;
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
+            UNIT_ASSERT_VALUES_EQUAL(data,
+                "Key 1 = Upsert value = Set qqq value2 = Empty NULL txId 123 savepointSeqNum 11\n"
+                "Key 1 = Upsert value = Empty NULL value2 = Set ppp txId 123 savepointSeqNum 5\n");
+        }
+
+        // The mem table
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "www", 123, 11) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "xxx", 123, 11) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "zzz", 123, 12) });
+
+        {
+            // Mem table deltas first, then deltas of the first part
+            TString data;
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
+            UNIT_ASSERT_VALUES_EQUAL(data,
+                "Key 1 = Upsert value = Set zzz value2 = Empty NULL txId 123 savepointSeqNum 12\n"
+                "Key 1 = Upsert value = Empty NULL value2 = Set xxx txId 123 savepointSeqNum 11\n"
+                "Key 1 = Upsert value = Set www value2 = Empty NULL txId 123 savepointSeqNum 11\n"
+                "Key 1 = Upsert value = Set qqq value2 = Empty NULL txId 123 savepointSeqNum 11\n"
+                "Key 1 = Upsert value = Empty NULL value2 = Set ppp txId 123 savepointSeqNum 5\n");
+        }
+
+        // Now "qqq" (savepoint seq num 11) is in the first part, while "www" and "xxx" with
+        // the same seq num are in the mem table. Compacting the mem table merges it with
+        // the first part, and merging deltas with the same savepoint seq num across layers
+        // keeps the newest value of each column. Deltas with other seq nums stay separate.
+        const TString compacted =
+            "Key 1 = Upsert value = Set zzz value2 = Empty NULL txId 123 savepointSeqNum 12\n"
+            "Key 1 = Upsert value = Set www value2 = Set xxx txId 123 savepointSeqNum 11\n"
+            "Key 1 = Upsert value = Empty NULL value2 = Set ppp txId 123 savepointSeqNum 5\n";
+
+        Cerr << "...compacting mem table together with the first part" << Endl;
+        env.SendSync(new NFake::TEvCompact(TableId, true));
+        env.WaitFor<NFake::TEvCompacted>();
+
+        {
+            TString data;
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
+            UNIT_ASSERT_VALUES_EQUAL(data, compacted);
+        }
+
+        Cerr << "...compacting parts" << Endl;
+        env.SendSync(new NFake::TEvCompact(TableId));
+        env.WaitFor<NFake::TEvCompacted>();
+
+        {
+            TString data;
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
+            UNIT_ASSERT_VALUES_EQUAL(data, compacted);
+        }
+
+        Cerr << "...restarting tablet" << Endl;
+        env.SendSync(new TEvents::TEvPoison, false, true);
+        env.WaitForGone();
+        env.FireTablet(env.Edge, env.Tablet, [&env](const TActorId &tablet, TTabletStorageInfo *info) {
+            return new TTestFlatTablet(env.Edge, tablet, info);
+        });
+        env.WaitForWakeUp();
+
+        {
+            TString data;
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) }, /* retry */ true);
+            UNIT_ASSERT_VALUES_EQUAL(data, compacted);
+        }
+
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(123) });
+
+        {
+            TString data;
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
+            UNIT_ASSERT_VALUES_EQUAL(data,
+                "Key 1 = Upsert value = Set zzz value2 = Set xxx\n");
         }
     }
 
@@ -6948,6 +7716,60 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         UNIT_ASSERT_VALUES_EQUAL(failedAttempts, 0);
     }
 
+    Y_UNIT_TEST(TestSticky_BTreeIndexV2WithoutInMemoryCapacity) {
+        TMyEnvBase env;
+        TRowsModel rows;
+        SetupEnvironment(env, false, true);
+        env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
+
+        // Drop the compacted pages so the sticky walk has to read each level from storage.
+        SetSharedCacheSize(env, 0);
+        auto policy = MakeIntrusive<TCompactionPolicy>();
+        policy->MinBTreeIndexNodeSize = 128;
+        policy->MinBTreeIndexNodeKeys = 2;
+        env.SendSync(rows.MakeScheme(std::move(policy)));
+        env.SendSync(rows.MakeRows(200, 950, 200));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
+        env.WaitFor<NFake::TEvCompacted>();
+        WakeupSharedCache(env);
+
+        auto config = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        config->Record.MutableConfig()->MutableSharedCacheConfig()->SetTryKeepInMemoryMaxRatio(0.0);
+        TWaitForFirstEvent<NConsole::TEvConsole::TEvConfigNotificationRequest> configUpdate(*env);
+        env->Send(MakeSharedPageCacheId(), TActorId{}, config.Release());
+        configUpdate.Wait();
+        SetSharedCacheSize(env, 8_MB);
+
+        // A cold root must be handed to its owner before the walk can discover child locations.
+        TWaitForFirstEvent<NSharedCache::TEvStickyCollectionPages> firstHandoff(*env, [](const auto& ev) {
+            const auto& locations = ev->Get()->Locations;
+            UNIT_ASSERT_VALUES_EQUAL(locations.size(), 1);
+            UNIT_ASSERT(locations.front().Type == NTable::NPage::EPage::BTreeIndexV2);
+            return true;
+        });
+        THashSet<NTable::NPage::TPageOffset> indexPages;
+        bool hasDataPage = false;
+        TWaitForFirstEvent<NSharedCache::TEvResult> stickyPages(*env, [&](const auto& ev) {
+            if (ev->Cookie != ui64(NSharedCache::ERequestTypeCookie::StickyPages)) {
+                return false;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrProto::OK);
+            for (const auto& page : ev->Get()->Pages) {
+                if (page.Page.GetType() == NTable::NPage::EPage::BTreeIndexV2) {
+                    indexPages.insert(page.Offset);
+                } else if (page.Page.GetType() == NTable::NPage::EPage::DataPage) {
+                    hasDataPage = true;
+                }
+            }
+            return indexPages.size() > 1 && hasDataPage;
+        });
+
+        env.SendSync(new NFake::TEvExecute{ new TTxMakeFamilyStickyInMemory(0) });
+        firstHandoff.Wait(TDuration::Seconds(5));
+        stickyPages.Wait(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(GetSharedPageCounters(env)->ActiveInMemoryBytes->Val(), 0);
+    }
+
     Y_UNIT_TEST(TestSticky_BTreeIndexV2WarmCache) {
         TMyEnvBase env;
         TRowsModel rows;
@@ -7396,6 +8218,15 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         }, TDuration::Seconds(5));
         env->SimulateSleep(TDuration::MilliSeconds(1));
         UNIT_ASSERT(followerExecutor);
+
+        for (const auto& [collectionId, seeds] : originalSeeds) {
+            for (const auto& seed : seeds) {
+                const auto& peer = collectionId == seed.DataCollectionId ? seed.IndexCollectionId
+                                                                         : seed.DataCollectionId;
+                const auto& peerSeeds = originalSeeds.at(peer);
+                UNIT_ASSERT(std::find(peerSeeds.begin(), peerSeeds.end(), seed) != peerSeeds.end());
+            }
+        }
 
         THashMap<TLogoBlobID, THashSet<NTable::NPage::TPageOffset>> missingPages;
         bool hasIndexPages = false;
@@ -11016,14 +11847,20 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Tiering) {
                 return true;
             }
 
+            auto policy = NLocalDb::CreateDefaultUserTablePolicy();
+            auto coldGeneration = policy->Generations.back();
+            coldGeneration.TierId = ColdTierId;
+            policy->Generations.push_back(coldGeneration);
+
             txc.DB.Alter()
                 .AddTable("tiered", TableId)
                 .AddColumn(TableId, "key", KeyColumnId, NScheme::TUint64::TypeId, false, false)
                 .AddColumn(TableId, "created_at", TimeColumnId, NScheme::NTypeIds::Timestamp, false, false)
                 .AddColumnToKey(TableId, KeyColumnId)
-                .AddFamily(TableId, ColdTierId, NTable::TScheme::DefaultRoom)
+                .AddFamily(TableId, ColdTierId, NTable::TScheme::DefaultRoom, /*isNamedTier=*/true)
                 .SetFamilyCompression(TableId, ColdTierId, NTable::NPage::ECodec::LZ4)
                 .SetFamilyIndexPlacement(TableId, ColdTierId, false, false)
+                .SetCompactionPolicy(TableId, *policy)
                 .SetTieringPolicy(TableId, MakeTieringPolicy());
             return true;
         }
@@ -11041,6 +11878,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Tiering) {
             UNIT_ASSERT(table);
             const auto* tier = table->Families.FindPtr(ColdTierId);
             UNIT_ASSERT(tier);
+            UNIT_ASSERT(tier->IsNamedTier);
             UNIT_ASSERT(tier->Room == NTable::TScheme::DefaultRoom);
             UNIT_ASSERT(tier->Codec == NTable::NPage::ECodec::LZ4);
             UNIT_ASSERT(!tier->KeyIndexInDescriptor);

@@ -1,7 +1,11 @@
 #include "distconf.h"
 #include "node_warden_impl.h"
 
+#include <ydb/core/base/auth.h>
+#include <library/cpp/json/json_writer.h>
+
 #include <google/protobuf/util/json_util.h>
+
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
 
@@ -41,15 +45,19 @@ namespace NKikimr::NStorage {
                 if (!status.ok()) {
                     return FinishWithError("failed to parse JSON");
                 }
+                if (ev->Record.HasChangeDataCenterState() && !IsAdministrator(AppData(), Event->Get()->UserToken)) {
+                    Send(Event->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(NMonitoring::HTTPFORBIDDEN, Event->Get()->SubRequestId,
+                        NMon::TEvHttpInfoRes::Custom), 0, Event->Cookie);
+                    return PassAway();
+                }
                 YDB_LOG_DEBUG("Sending TEvNodeConfigInvokeOnRoot",
                     {"marker", "NWDC04"},
                     {"record", ev->Record});
 
                 // send it to the actor
                 const TActorId nondeliveryId = SelfId();
-                auto handle = std::make_unique<IEventHandle>(parentId, SelfId(), ev.release(),
-                    IEventHandle::FlagForwardOnNondelivery, 0, &nondeliveryId);
-                TActivationContext::Send(handle.release());
+                TActivationContext::Send(IEventHandle::Create(parentId, SelfId(), ev.release(),
+                    IEventHandle::FlagForwardOnNondelivery, 0, &nondeliveryId));
             }
 
             void Handle(TEvNodeConfigInvokeOnRootResult::TPtr ev) {
@@ -63,13 +71,13 @@ namespace NKikimr::NStorage {
                 TStringStream s;
                 s << NMonitoring::HTTPOKJSON << data;
 
-                Send(Event->Sender, new NMon::TEvHttpInfoRes(s.Str(), Event->Get()->SubRequestId,
+                Send(Event->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(s.Str(), Event->Get()->SubRequestId,
                     NMon::TEvHttpInfoRes::Custom), 0, Event->Cookie);
                 PassAway();
             }
 
             void FinishWithError(TString error) {
-                Send(Event->Sender, new NMon::TEvHttpInfoRes(std::move(error), Event->Get()->SubRequestId,
+                Send(Event->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(std::move(error), Event->Get()->SubRequestId,
                     NMon::TEvHttpInfoRes::Html), 0, Event->Cookie);
                 PassAway();
             }
@@ -185,6 +193,7 @@ namespace NKikimr::NStorage {
                 {"root_state", TString(TStringBuilder() << RootState)},
                 {"error_reason", ErrorReason},
                 {"has_quorum", GlobalQuorum},
+                {"metadata_writes_pending", !PersistQ.empty() || !PathsToRetry.empty()},
                 {"scepter", Scepter ? NJson::TJsonMap{
                     {"id", Scepter->Id},
                 } : NJson::TJsonValue{NJson::JSON_NULL}},
@@ -242,10 +251,6 @@ namespace NKikimr::NStorage {
                                     } else {
                                         out << "<pre>" << yaml << "</pre>";
                                     }
-                                }
-                                if (auto yaml = GetStorageYaml(*config)) {
-                                    out << "<strong>storage.yaml (size " << yaml->size() << ")</strong><br/><pre>"
-                                        << *yaml << "</pre>";
                                 }
                             } else {
                                 out << "not defined";
@@ -440,7 +445,7 @@ namespace NKikimr::NStorage {
             contentType = NMon::TEvHttpInfoRes::Html;
         }
 
-        Send(ev->Sender, new NMon::TEvHttpInfoRes(out.Str(), ev->Get()->SubRequestId, contentType), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(out.Str(), ev->Get()->SubRequestId, contentType), 0, ev->Cookie);
     }
 
 } // NKikimr::NStorage

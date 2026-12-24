@@ -18,6 +18,7 @@ namespace NTable {
         TString Buf;
         struct TSlot { ui32 Offset = 0; ui32 Size = 0; TCellOp CellOp; };
         TVector<TSlot> Slots;
+        TVector<TBlobSource> BlobSources;
 
         explicit operator bool() const noexcept {
             return Op != ERowOp::Absent;
@@ -25,6 +26,7 @@ namespace NTable {
 
         void Save(const TRowState& row) {
             Op = row.GetRowState();
+            BlobSources = row.BlobSources;
             Slots.resize(row.Size());
             Buf.clear();
             for (ui32 i = 0; i < row.Size(); i++) {
@@ -55,8 +57,8 @@ namespace NTable {
 
         void Restore(TRowState& out) const {
             out.Init(Slots.size());
-            out.Touch(Op);
-            if (Op == ERowOp::Erase) {
+            out.BlobSources = BlobSources;
+            if (!out.Touch(Op)) {
                 return;
             }
             for (ui32 i = 0; i < Slots.size(); i++) {

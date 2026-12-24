@@ -1,15 +1,24 @@
 #include <ydb/public/api/protos/ydb_export.pb.h>
+#include <ydb/public/api/protos/ydb_coordination.pb.h>
 #include <ydb/public/api/protos/ydb_import.pb.h>
+#include <ydb/public/api/protos/ydb_rate_limiter.pb.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 
 #include <ydb/core/backup/common/checksum.h>
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/metadata.h>
+#include <ydb/core/tx/tx_allocator_client/actor_client.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/base/tablet_pipe.h>
+#include <ydb/core/grpc_services/local_rpc/local_rpc.h>
+#include <ydb/core/grpc_services/rpc_export_base.h>
+#include <ydb/core/kesus/tablet/events.h>
 #include <ydb/core/metering/metering.h>
+#include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/audit_helpers/audit_helper.h>
@@ -27,17 +36,27 @@
 #include <ydb/core/wrappers/s3_wrapper.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
 #include <ydb/library/aws_init/aws.h>
+#include <ydb/library/table_digest/aggregate.h>
 #include <ydb/public/lib/value/value.h>
+#include <util/string/hex.h>
+
+#include <yql/essentials/ast/yql_ast_escaping.h>
+#include <yql/essentials/public/issue/protos/issue_severity.pb.h>
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/hook/hook.h>
 
 #include <ydb/library/testlib/backup_test_enums/backup_test_enums.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/library/testlib/parquet_helpers/parquet_helpers.h>
 
 #include <arrow/api.h>
 
 #include <util/string/builder.h>
+#include <util/folder/tempdir.h>
+#include <util/generic/algorithm.h>
+#include <util/stream/file.h>
+#include <util/stream/str.h>
 #include <util/string/cast.h>
 #include <util/string/printf.h>
 #include <util/system/env.h>
@@ -52,6 +71,21 @@ using namespace NKikimr::Tests;
 namespace {
 
     using NKikimr::EBackupTestDataFormat;
+    namespace TEvKesus = NKikimr::NKesus::TEvKesus;
+
+    template <typename TRpc>
+    typename TRpc::TResponse CallOperationRpc(TTestBasicRuntime& runtime,
+            typename TRpc::TRequest request, const TString& userSID = {})
+    {
+        TMaybe<TString> token;
+        if (userSID) {
+            token = NACLib::TUserToken(userSID, TVector<TString>{}).SerializeAsString();
+        }
+        auto future = NKikimr::NRpcService::DoLocalRpc<TRpc>(
+            std::move(request), "/MyRoot", token, runtime.GetActorSystem(0));
+        runtime.WaitFor("operation RPC response", [&] { return future.HasValue() || future.HasException(); });
+        return future.GetValueSync();
+    }
 
     const char* ExportDataFormatSettings(EBackupTestDataFormat format) {
         switch (format) {
@@ -191,8 +225,8 @@ namespace {
             env.TestWaitNotification(runtime, txId, schemeshardId);
         }
 
-        runtime.SetLogPriority(NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_TRACE);
-        runtime.SetLogPriority(NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
+        TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_TRACE);
+        TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
 
         const auto initialStatus = expectedStatus == Ydb::StatusIds::PRECONDITION_FAILED
             ? expectedStatus
@@ -311,6 +345,38 @@ namespace {
 
     class TExportFixture : public NUnitTest::TBaseFixture {
     public:
+        void ViewExportWithOptionalSqlBackup(bool enableSqlBackup) {
+            Env();
+            auto& runtime = Runtime();
+            runtime.GetAppData().FeatureFlags.SetEnableViewExport(true);
+            UNIT_ASSERT(runtime.GetAppData().SqlBackupProvider);
+            if (!enableSqlBackup) {
+                runtime.GetAppData().SqlBackupProvider = nullptr;
+            }
+
+            ui64 txId = 100;
+            TestCreateView(runtime, ++txId, "/MyRoot", R"(
+                Name: "View" QueryText: "SELECT 1"
+            )");
+            Env().TestWaitNotification(runtime, txId);
+
+            TestExport(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                ExportToS3Settings {
+                    endpoint: "localhost:%d"
+                    scheme: HTTP
+                    items { source_path: "/MyRoot/View" destination_prefix: "view" }
+                }
+            )", S3Port()));
+            Env().TestWaitNotification(runtime, txId);
+
+            const auto result = TestGetExport(runtime, txId, "/MyRoot",
+                enableSqlBackup ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::CANCELLED);
+            if (!enableSqlBackup) {
+                UNIT_ASSERT_STRING_CONTAINS(result.GetResponse().GetEntry().DebugString(),
+                    "SQL object import/export is not supported");
+            }
+        }
+
         void RunS3(const TVector<TString>& tables, const TString& requestTpl, Ydb::StatusIds::StatusCode expectedStatus = Ydb::StatusIds::SUCCESS, bool checkS3FilesExistence = true) {
             auto requestStr = Sprintf(requestTpl.c_str(), S3Port());
             NKikimrExport::TCreateExportRequest request;
@@ -342,7 +408,7 @@ namespace {
                     }
                     UNIT_ASSERT_C(HasS3File(prefix + "data_complete.json"), prefix);
                 }
-                TString prefix = "/" + NKikimr::NSchemeShard::GetExportCompletionPrefix(request.GetExportToS3Settings());
+                TString prefix = "/" + NKikimr::NBackup::GetExportCompletionPrefix(request.GetExportToS3Settings());
                 if (!prefix.EndsWith('/')) {
                     prefix += '/';
                 }
@@ -386,6 +452,38 @@ namespace {
             return {};
         }
 
+        NKikimrExport::TCreateExportRequest PrepareSchemaMappingCollisionExport() {
+            Env();
+            Runtime().GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
+            ui64 txId = 100;
+            TestMkDir(Runtime(), ++txId, "/MyRoot", "Tab");
+            Env().TestWaitNotification(Runtime(), txId);
+            TestMkDir(Runtime(), ++txId, "/MyRoot/Tab", "MyRoot");
+            Env().TestWaitNotification(Runtime(), txId);
+            for (const TString& parent : {TString("/MyRoot"), TString("/MyRoot/Tab/MyRoot")}) {
+                TestCreateTable(Runtime(), ++txId, parent, R"(
+                    Name: "Table"
+                    Columns { Name: "key" Type: "Utf8" }
+                    KeyColumnNames: ["key"]
+                )");
+                Env().TestWaitNotification(Runtime(), txId);
+            }
+
+            NKikimrExport::TCreateExportRequest request;
+            auto& settings = *request.MutableExportToS3Settings();
+            settings.set_endpoint(TStringBuilder() << "localhost:" << S3Port());
+            settings.set_scheme(Ydb::Export::ExportToS3Settings::HTTP);
+            settings.set_source_path("/MyRoot/Tab");
+            settings.set_destination_prefix("backup");
+            auto* item = settings.add_items();
+            item->set_source_path("/MyRoot/Table");
+            item->set_destination_prefix("a");
+            item = settings.add_items();
+            item->set_source_path("/MyRoot/Tab/MyRoot/Table");
+            item->set_destination_prefix("b");
+            return request;
+        }
+
         ui64 StartCompletionMarkerExport(bool autoDropping = true) {
             Env();
             Runtime().GetAppData().FeatureFlags.SetEnableExportAutoDropping(autoDropping);
@@ -409,13 +507,7 @@ namespace {
         }
 
         NKikimrExport::TListExportsResponse ListExports(ui64 pageSize = 10, const TString& pageToken = {}) {
-            AsyncSend(Runtime(), TTestTxConfig::SchemeShard,
-                new TEvExport::TEvListExportsRequest("/MyRoot", pageSize, pageToken, "export/s3"));
-            TAutoPtr<IEventHandle> handle;
-            auto ev = Runtime().GrabEdgeEvent<TEvExport::TEvListExportsResponse>(handle);
-            const auto& response = ev->Record.GetResponse();
-            UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(), Ydb::StatusIds::SUCCESS);
-            return response;
+            return TestListExports(Runtime(), "/MyRoot", pageSize, pageToken);
         }
 
         void CheckExportsHiddenWhileForgetting(bool cancelled) {
@@ -554,6 +646,7 @@ namespace {
             bool success)
         {
             using namespace NKikimr::NWrappers::NExternalStorage;
+            Runtime().AuditLogBackends = CreateTestAuditLogBackends(AuditLines);
             Env();
             size_t attempts = 0;
             const TString fileName = operationMarker ? "export_complete.json" : "data_complete.json";
@@ -584,11 +677,27 @@ namespace {
                 const auto& entry = status.GetResponse().GetEntry();
                 UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), 1);
                 UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "Injected marker upload failure");
+                UNIT_ASSERT_VALUES_EQUAL(entry.GetIssues(0).severity(), ui32(NYql::TSeverityIds::S_ERROR));
+
+                const auto list = ListExports();
+                UNIT_ASSERT_VALUES_EQUAL(list.EntriesSize(), 1);
+                const auto& listed = list.GetEntries(0);
+                UNIT_ASSERT_VALUES_EQUAL(listed.GetId(), exportId);
+                UNIT_ASSERT_VALUES_EQUAL(listed.GetStatus(), Ydb::StatusIds::CANCELLED);
+                UNIT_ASSERT_VALUES_EQUAL(listed.IssuesSize(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(listed.GetIssues(0).message(), entry.GetIssues(0).message());
+
+                Runtime().WaitFor("export end audit record", [&] {
+                    return AnyOf(AuditLines, [](const auto& line) { return line.find("operation=EXPORT END") != std::string::npos; });
+                }, TDuration::Seconds(10));
+                const auto line = FindAuditLine(AuditLines, "operation=EXPORT END");
+                UNIT_ASSERT_STRING_CONTAINS(line, "status=ERROR");
+                UNIT_ASSERT_STRING_CONTAINS(line, "reason=" + entry.GetIssues(0).message());
             }
         }
 
         ui64 ExportWithRetryInjection(ui64 txId, const TString& compression = "", const TString& encryptionBlock = "", ui64 minWriteBatchSize = 1, const TString& formatBlock = "") {
-            Runtime().SetLogPriority(NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_DEBUG);
+            TTestEnv::SetVerboseLogPriority(Runtime(), NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_DEBUG);
 
             if (encryptionBlock) {
                 Runtime().GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
@@ -701,8 +810,8 @@ namespace {
                 Env().TestWaitNotification(Runtime(), txId);
             }
 
-            Runtime().SetLogPriority(NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_TRACE);
-            Runtime().SetLogPriority(NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(Runtime(), NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(Runtime(), NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
 
             THolder<IEventHandle> delayed;
             auto prevObserver = Runtime().SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
@@ -816,8 +925,8 @@ namespace {
                 Env().TestWaitNotification(Runtime(), txId);
             }
 
-            Runtime().SetLogPriority(NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_TRACE);
-            Runtime().SetLogPriority(NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(Runtime(), NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(Runtime(), NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
 
             bool dropNotification = false;
             THolder<IEventHandle> delayed;
@@ -903,9 +1012,9 @@ namespace {
             UpdateRow(Runtime(), "Table", 1, "valueA");
             UpdateRow(Runtime(), "Table", 2, "valueB");
 
-            Runtime().SetLogPriority(NKikimrServices::S3_WRAPPER, NActors::NLog::PRI_TRACE);
-            Runtime().SetLogPriority(NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_TRACE);
-            Runtime().SetLogPriority(NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(Runtime(), NKikimrServices::S3_WRAPPER, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(Runtime(), NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(Runtime(), NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
 
             TMaybe<ui64> backupTxId;
             TMaybe<ui64> tabletId;
@@ -1020,6 +1129,588 @@ namespace {
             Run(Runtime(), Env(), tables, request, Ydb::StatusIds::SUCCESS, "/MyRoot", false, userSID);
         }
 
+        ui64 CreateExportKesus() {
+            TestCreateKesus(Runtime(), 100, "/MyRoot", R"(
+                Name: "Coordination"
+                Config {
+                    self_check_period_millis: 1234
+                    session_grace_period_millis: 5678
+                    read_consistency_mode: CONSISTENCY_MODE_STRICT
+                    attach_consistency_mode: CONSISTENCY_MODE_RELAXED
+                    rate_limiter_counters_mode: RATE_LIMITER_COUNTERS_MODE_DETAILED
+                }
+            )");
+            Env().TestWaitNotification(Runtime(), 100);
+            return DescribePath(Runtime(), "/MyRoot/Coordination").GetPathDescription().GetKesus().GetKesusTabletId();
+        }
+
+        template <typename TResult, typename TRequest>
+        void SendKesusRequest(ui64 tabletId, THolder<TRequest> request) {
+            const auto sender = Runtime().AllocateEdgeActor();
+            Runtime().SendToPipe(tabletId, sender, request.Release(), 0, GetPipeConfigWithRetries());
+            const auto response = Runtime().GrabEdgeEventRethrow<TResult>(sender);
+            UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetError().GetStatus(), Ydb::StatusIds::SUCCESS,
+                response->Get()->Record.DebugString());
+        }
+
+        static NKikimrKesus::TStreamingQuoterResource MakeExportKesusResource(const TString& path, bool root = true) {
+            NKikimrKesus::TStreamingQuoterResource resource;
+            resource.SetResourcePath(path);
+            auto* config = resource.MutableHierarchicalDRRResourceConfig();
+            if (root) {
+                config->SetMaxUnitsPerSecond(100);
+                config->SetMaxBurstSizeCoefficient(1.5);
+                config->SetPrefetchCoefficient(0.4);
+                config->SetPrefetchWatermark(0.6);
+                auto* metering = resource.MutableAccountingConfig();
+                metering->SetReportPeriodMs(5000);
+                metering->SetAccountPeriodMs(1000);
+                metering->SetCollectPeriodSec(30);
+                metering->SetProvisionedUnitsPerSecond(25);
+            }
+            return resource;
+        }
+
+        void AddExportKesusResource(ui64 tabletId, const NKikimrKesus::TStreamingQuoterResource& resource) {
+            auto request = MakeHolder<TEvKesus::TEvAddQuoterResource>();
+            *request->Record.MutableResource() = resource;
+            SendKesusRequest<TEvKesus::TEvAddQuoterResourceResult>(tabletId, std::move(request));
+        }
+
+        void AddExportKesusResource(ui64 tabletId, const TString& path, bool root = true) {
+            AddExportKesusResource(tabletId, MakeExportKesusResource(path, root));
+        }
+
+        void DeleteExportKesusResource(ui64 tabletId, const TString& path) {
+            auto request = MakeHolder<TEvKesus::TEvDeleteQuoterResource>();
+            request->Record.SetResourcePath(path);
+            SendKesusRequest<TEvKesus::TEvDeleteQuoterResourceResult>(tabletId, std::move(request));
+        }
+
+        void SetExportKesusResourceLimit(ui64 tabletId, const TString& path, double limit) {
+            auto request = MakeHolder<TEvKesus::TEvUpdateQuoterResource>();
+            request->Record.MutableResource()->SetResourcePath(path);
+            request->Record.MutableResource()->MutableHierarchicalDRRResourceConfig()->SetMaxUnitsPerSecond(limit);
+            SendKesusRequest<TEvKesus::TEvUpdateQuoterResourceResult>(tabletId, std::move(request));
+        }
+
+        void AddExportKesusSemaphore(ui64 tabletId, const TString& name, ui64 limit, const TString& data = {}) {
+            SendKesusRequest<TEvKesus::TEvCreateSemaphoreResult>(tabletId,
+                MakeHolder<TEvKesus::TEvCreateSemaphore>("/MyRoot/Coordination", name, limit, data));
+        }
+
+        void DeleteExportKesusSemaphore(ui64 tabletId, const TString& name) {
+            SendKesusRequest<TEvKesus::TEvDeleteSemaphoreResult>(tabletId,
+                MakeHolder<TEvKesus::TEvDeleteSemaphore>("/MyRoot/Coordination", name, false));
+        }
+
+        template <typename TReadFile>
+        static TVector<Ydb::RateLimiter::Resource> ReadExportedKesusResources(
+            const NBackup::TMetadata& metadata, const TReadFile& readFile)
+        {
+            UNIT_ASSERT(metadata.GetRateLimiterResources());
+            TVector<Ydb::RateLimiter::Resource> resources;
+            for (const auto& entry : *metadata.GetRateLimiterResources()) {
+                UNIT_ASSERT_VALUES_EQUAL(entry.ExportPrefix,
+                    Sprintf("rate_limiter_resources/%03u", ui32(resources.size() + 1)));
+                Ydb::RateLimiter::CreateResourceRequest request;
+                UNIT_ASSERT_C(google::protobuf::TextFormat::ParseFromString(
+                    readFile(entry.ExportPrefix + "/create_rate_limiter.pb"), &request), entry.ExportPrefix);
+                UNIT_ASSERT(request.coordination_node_path().empty());
+                UNIT_ASSERT(request.resource().resource_path().empty());
+                auto& resource = resources.emplace_back(std::move(*request.mutable_resource()));
+                resource.set_resource_path(entry.ResourcePath);
+            }
+            return resources;
+        }
+
+        TVector<Ydb::RateLimiter::Resource> ReadExportedKesusResources() {
+            const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/coordination/metadata.json"));
+            return ReadExportedKesusResources(metadata, [&](const TString& path) {
+                return GetS3FileContent("/coordination/" + path);
+            });
+        }
+
+        template <typename TReadFile>
+        static TVector<Ydb::Coordination::SessionRequest::CreateSemaphore> ReadExportedKesusSemaphores(
+            const NBackup::TMetadata& metadata, const TReadFile& readFile)
+        {
+            UNIT_ASSERT(metadata.GetSemaphores());
+            TVector<Ydb::Coordination::SessionRequest::CreateSemaphore> semaphores;
+            for (const auto& entry : *metadata.GetSemaphores()) {
+                UNIT_ASSERT_VALUES_EQUAL(entry.ExportPrefix, Sprintf("semaphores/%03u", ui32(semaphores.size() + 1)));
+                auto& semaphore = semaphores.emplace_back();
+                UNIT_ASSERT_C(google::protobuf::TextFormat::ParseFromString(
+                    readFile(entry.ExportPrefix + "/create_semaphore.pb"), &semaphore), entry.ExportPrefix);
+                UNIT_ASSERT_VALUES_EQUAL(semaphore.name(), entry.Name);
+                UNIT_ASSERT_VALUES_EQUAL(semaphore.req_id(), 0);
+            }
+            return semaphores;
+        }
+
+        TVector<Ydb::Coordination::SessionRequest::CreateSemaphore> ReadExportedKesusSemaphores() {
+            const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/coordination/metadata.json"));
+            return ReadExportedKesusSemaphores(metadata, [&](const TString& path) {
+                return GetS3FileContent("/coordination/" + path);
+            });
+        }
+
+        static void CheckExportedKesusSemaphore(const Ydb::Coordination::SessionRequest::CreateSemaphore& semaphore,
+            const TString& name, ui64 limit, const TString& data = {})
+        {
+            UNIT_ASSERT_VALUES_EQUAL(semaphore.name(), name);
+            UNIT_ASSERT_VALUES_EQUAL_C(semaphore.limit(), limit, name);
+            UNIT_ASSERT_VALUES_EQUAL_C(semaphore.data(), data, name);
+        }
+
+        static void CheckExportedKesusResource(const Ydb::RateLimiter::Resource& resource, bool root) {
+            if (root) {
+                UNIT_ASSERT_VALUES_EQUAL(resource.hierarchical_drr().max_units_per_second(), 100);
+                UNIT_ASSERT_VALUES_EQUAL(resource.hierarchical_drr().max_burst_size_coefficient(), 1.5);
+                UNIT_ASSERT_VALUES_EQUAL(resource.hierarchical_drr().prefetch_coefficient(), 0.4);
+                UNIT_ASSERT_VALUES_EQUAL(resource.hierarchical_drr().prefetch_watermark(), 0.6);
+                UNIT_ASSERT_VALUES_EQUAL(resource.metering_config().report_period_ms(), 5000);
+                UNIT_ASSERT_VALUES_EQUAL(resource.metering_config().meter_period_ms(), 1000);
+                UNIT_ASSERT_VALUES_EQUAL(resource.metering_config().collect_period_sec(), 30);
+                UNIT_ASSERT_VALUES_EQUAL(resource.metering_config().provisioned_units_per_second(), 25);
+            } else {
+                // Inherited settings must remain unset, rather than becoming explicit limits.
+                UNIT_ASSERT_VALUES_EQUAL(resource.hierarchical_drr().max_units_per_second(), 0);
+            }
+        }
+
+        void TestKesusExport(bool isFs, bool empty, bool encrypted) {
+            EnvOptions().EnablePermissionsExport(true).EnableChecksumsExport(true);
+            Env();
+            Runtime().GetAppData().FeatureFlags.SetEnableFsBackups(true);
+            Runtime().GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
+            const ui64 tabletId = CreateExportKesus();
+            if (!empty) {
+                // Insert in a different order from the required order in the backup.
+                AddExportKesusResource(tabletId, "z");
+                AddExportKesusResource(tabletId, "a");
+                AddExportKesusResource(tabletId, "a/z", false);
+                AddExportKesusResource(tabletId, "a/a", false);
+                auto grandchild = MakeExportKesusResource("a/a/grandchild", false);
+                grandchild.MutableHierarchicalDRRResourceConfig()->SetImmediatelyFillUpTo(-123);
+                grandchild.MutableHierarchicalDRRResourceConfig()->MutableReplicatedBucket()->SetReportIntervalMs(321);
+                AddExportKesusResource(tabletId, grandchild);
+                AddExportKesusResource(tabletId, "semaphores");
+                // Valid resource paths must not be interpreted as filesystem paths.
+                AddExportKesusResource(tabletId, ".");
+                AddExportKesusResource(tabletId, "..");
+                AddExportKesusResource(tabletId, "../escaped", false);
+                AddExportKesusResource(tabletId, "a/create_rate_limiter.pb", false);
+                AddExportKesusResource(tabletId, "metadata.json");
+                AddExportKesusResource(tabletId, "rate_limiter_resources");
+                AddExportKesusSemaphore(tabletId, "/absolute/name", Max<ui64>());
+                AddExportKesusSemaphore(tabletId, "../binary", 3, TString("a\0\xffz", 4));
+            }
+
+            size_t semaphoreRequests = 0;
+            auto requests = Runtime().AddObserver<TEvKesus::TEvDescribeSemaphores>([&](auto&) {
+                ++semaphoreRequests;
+            });
+
+            TTempDir tempDir;
+            NKikimrExport::TCreateExportRequest request;
+            auto configure = [encrypted](auto* settings) {
+                settings->add_items()->set_source_path("/MyRoot/Coordination");
+                if (encrypted) {
+                    settings->mutable_encryption_settings()->set_encryption_algorithm("AES-128-GCM");
+                    settings->mutable_encryption_settings()->mutable_symmetric_key()->set_key("0123456789012345");
+                }
+            };
+            TString prefix;
+            if (isFs) {
+                auto* settings = request.MutableExportToFsSettings();
+                configure(settings);
+                settings->set_base_path(tempDir.Path());
+                if (!encrypted) {
+                    settings->mutable_items(0)->set_destination_path("nested/coordination");
+                }
+                prefix = encrypted ? "001/" : "nested/coordination/";
+            } else {
+                auto* settings = request.MutableExportToS3Settings();
+                configure(settings);
+                settings->set_endpoint(TStringBuilder() << "localhost:" << S3Port());
+                settings->set_scheme(Ydb::Export::ExportToS3Settings::HTTP);
+                if (encrypted) {
+                    settings->set_destination_prefix("backup");
+                } else {
+                    settings->mutable_items(0)->set_destination_prefix("nested/coordination");
+                }
+                prefix = encrypted ? "backup/001/" : "nested/coordination/";
+            }
+            TestExport(Runtime(), 101, "/MyRoot", request.DebugString());
+            Env().TestWaitNotification(Runtime(), 101);
+            TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+            auto readFile = [&](const TString& name) {
+                if (isFs) {
+                    const auto path = TFsPath(tempDir.Path()) / (prefix + name);
+                    UNIT_ASSERT_C(path.Exists(), path);
+                    return TFileInput(path).ReadAll();
+                }
+                const TString path = "/" + prefix + name;
+                UNIT_ASSERT_C(HasS3File(path), path);
+                return GetS3FileContent(path);
+            };
+            THashSet<TString> ivs;
+            auto readPlaintext = [&](const TString& name) {
+                TString content = readFile(name + (encrypted ? ".enc" : ""));
+                if (encrypted) {
+                    auto [plaintext, iv] = NBackup::TEncryptedFileDeserializer::DecryptFullFile(
+                        NBackup::TEncryptionKey("0123456789012345"), TBuffer(content.data(), content.size()));
+                    UNIT_ASSERT_C(ivs.insert(iv.GetBinaryString()).second, name);
+                    content.assign(plaintext.Data(), plaintext.Size());
+                }
+                UNIT_ASSERT_VALUES_EQUAL_C(readFile(name + ".sha256"), NBackup::ComputeChecksum(content), name);
+                return content;
+            };
+
+            Ydb::Coordination::CreateNodeRequest node;
+            UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(readPlaintext("create_coordination_node.pb"), &node));
+            UNIT_ASSERT(node.path().empty());
+            UNIT_ASSERT(node.config().path().empty());
+            UNIT_ASSERT_VALUES_EQUAL(node.config().self_check_period_millis(), 1234);
+            UNIT_ASSERT_VALUES_EQUAL(node.config().session_grace_period_millis(), 5678);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(node.config().read_consistency_mode()),
+                static_cast<int>(Ydb::Coordination::CONSISTENCY_MODE_STRICT));
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(node.config().attach_consistency_mode()),
+                static_cast<int>(Ydb::Coordination::CONSISTENCY_MODE_RELAXED));
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(node.config().rate_limiter_counters_mode()),
+                static_cast<int>(Ydb::Coordination::RATE_LIMITER_COUNTERS_MODE_DETAILED));
+
+            const TString metadataText = readPlaintext("metadata.json");
+            const auto metadata = NBackup::TMetadata::Deserialize(metadataText);
+            const auto resources = ReadExportedKesusResources(metadata, readPlaintext);
+            const TVector<TString> expectedPaths = empty
+                ? TVector<TString>{}
+                : TVector<TString>{".", "..", "../escaped", "a", "a/a", "a/a/grandchild",
+                    "a/create_rate_limiter.pb", "a/z", "metadata.json", "rate_limiter_resources", "semaphores", "z"};
+            UNIT_ASSERT_VALUES_EQUAL(resources.size(), expectedPaths.size());
+            for (size_t i = 0; i < resources.size(); ++i) {
+                const auto& resource = resources[i];
+                UNIT_ASSERT_VALUES_EQUAL(resource.resource_path(), expectedPaths[i]);
+                CheckExportedKesusResource(resource, !expectedPaths[i].Contains('/'));
+                if (expectedPaths[i] == "a/a/grandchild") {
+                    const auto& leaf = resource.hierarchical_drr();
+                    UNIT_ASSERT(leaf.has_immediately_fill_up_to());
+                    UNIT_ASSERT_VALUES_EQUAL(leaf.immediately_fill_up_to(), -123);
+                    UNIT_ASSERT(leaf.replicated_bucket().has_report_interval_ms());
+                    UNIT_ASSERT_VALUES_EQUAL(leaf.replicated_bucket().report_interval_ms(), 321);
+                }
+            }
+
+            const auto semaphores = ReadExportedKesusSemaphores(metadata, readPlaintext);
+            UNIT_ASSERT_VALUES_EQUAL(semaphores.size(), empty ? 0 : 2);
+            UNIT_ASSERT_VALUES_EQUAL(semaphoreRequests, 1);
+            for (ui32 i = 0; i < semaphores.size(); ++i) {
+                CheckExportedKesusSemaphore(semaphores[i], i ? "/absolute/name" : "../binary",
+                    i ? Max<ui64>() : 3, i ? TString() : TString("a\0\xffz", 4));
+            }
+
+            CheckPermissions(readPlaintext("permissions.pb"), [](const auto& permissions) {
+                UNIT_ASSERT_VALUES_EQUAL(permissions.actions_size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(permissions.actions(0).change_owner(), "root@builtin");
+            });
+        }
+
+        void TestKesusExportIcb(bool isFs) {
+            Env();
+            Runtime().GetAppData().FeatureFlags.SetEnableFsBackups(true);
+            CreateExportKesus();
+
+            TTempDir tempDir;
+            NKikimrExport::TCreateExportRequest request;
+            if (isFs) {
+                auto* settings = request.MutableExportToFsSettings();
+                settings->set_base_path(tempDir.Path());
+                auto* item = settings->add_items();
+                item->set_source_path("/MyRoot/Coordination");
+                item->set_destination_path("coordination");
+            } else {
+                auto* settings = request.MutableExportToS3Settings();
+                settings->set_endpoint(TStringBuilder() << "localhost:" << S3Port());
+                settings->set_scheme(Ydb::Export::ExportToS3Settings::HTTP);
+                auto* item = settings->add_items();
+                item->set_source_path("/MyRoot/Coordination");
+                item->set_destination_prefix("coordination");
+            }
+
+            auto& control = Runtime().GetAppData().Icb->BackupControls.S3Controls.EnableKesusExport;
+            UNIT_ASSERT_VALUES_EQUAL(control.AtomicLoad()->Get(), 1);
+            TControlBoard::SetValue(0, control);
+            TestExport(Runtime(), 101, "/MyRoot", request.DebugString(), "", "", Ydb::StatusIds::BAD_REQUEST);
+
+            // The shared control must take effect without rebooting SchemeShard.
+            TControlBoard::SetValue(1, control);
+            TestExport(Runtime(), 102, "/MyRoot", request.DebugString());
+            Env().TestWaitNotification(Runtime(), 102);
+            TestGetExport(Runtime(), 102, "/MyRoot", Ydb::StatusIds::SUCCESS);
+            if (isFs) {
+                UNIT_ASSERT((TFsPath(tempDir.Path()) / "coordination/create_coordination_node.pb").Exists());
+            } else {
+                UNIT_ASSERT(HasS3File("/coordination/create_coordination_node.pb"));
+            }
+
+            TControlBoard::SetValue(0, control);
+            TestExport(Runtime(), 103, "/MyRoot", request.DebugString(), "", "", Ydb::StatusIds::BAD_REQUEST);
+        }
+
+        void TestKesusRebootChangesResources(bool empty) {
+            EnvOptions().EnableChecksumsExport(true);
+            Env();
+            const ui64 tabletId = CreateExportKesus();
+            AddExportKesusResource(tabletId, "A");
+            AddExportKesusSemaphore(tabletId, "A", 1, "semaphore data");
+            if (!empty) {
+                AddExportKesusResource(tabletId, "B");
+                AddExportKesusResource(tabletId, "Z");
+            }
+
+            TBlockEvents<NKikimr::NSchemeShard::TEvPrivate::TEvExportSchemeUploadResult> results(Runtime());
+            TestExport(Runtime(), 101, "/MyRoot", Sprintf(R"(
+                ExportToS3Settings {
+                    endpoint: "localhost:%d"
+                    scheme: HTTP
+                    items { source_path: "/MyRoot/Coordination" destination_prefix: "coordination" }
+                }
+            )", S3Port()));
+            Runtime().WaitFor("Kesus files uploaded before completion is persisted", [&] { return !results.empty(); });
+            UNIT_ASSERT(results.front()->Get()->Success);
+
+            const auto resources = ReadExportedKesusResources();
+            UNIT_ASSERT_VALUES_EQUAL(resources.size(), empty ? 1 : 3);
+            UNIT_ASSERT_VALUES_EQUAL(resources[0].resource_path(), "A");
+            const auto semaphores = ReadExportedKesusSemaphores();
+            UNIT_ASSERT_VALUES_EQUAL(semaphores.size(), 1);
+            CheckExportedKesusSemaphore(semaphores.front(), "A", 1, "semaphore data");
+
+            DeleteExportKesusResource(tabletId, "A");
+            DeleteExportKesusSemaphore(tabletId, "A");
+
+            if (!empty) {
+                DeleteExportKesusResource(tabletId, "Z");
+                AddExportKesusResource(tabletId, "C");
+                SetExportKesusResourceLimit(tabletId, "B", 200);
+            }
+
+            const TString oldMetadata = GetS3FileContent("/coordination/metadata.json");
+            const TString oldSecondResource = empty ? TString()
+                : GetS3FileContent("/coordination/rate_limiter_resources/002/create_rate_limiter.pb");
+            using namespace NKikimr::NWrappers::NExternalStorage;
+            TBlockEvents<TEvPutObjectRequest> uploads(Runtime(), [](auto& ev) {
+                return TString(ev->Get()->Request.GetKey()).EndsWith("rate_limiter_resources/002/create_rate_limiter.pb");
+            });
+            results.Stop();
+            RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+            if (!empty) {
+                Runtime().WaitFor("last resource upload after reboot", [&] { return !uploads.empty(); });
+                UNIT_ASSERT_VALUES_EQUAL(GetS3FileContent("/coordination/metadata.json"), oldMetadata);
+                UNIT_ASSERT_VALUES_EQUAL(GetS3FileContent("/coordination/rate_limiter_resources/002/create_rate_limiter.pb"),
+                    oldSecondResource);
+            }
+            uploads.Stop().Unblock();
+            Env().TestWaitNotification(Runtime(), 101);
+            TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::SUCCESS);
+            const auto restored = ReadExportedKesusResources();
+            UNIT_ASSERT_VALUES_EQUAL(restored.size(), empty ? 0 : 2);
+            if (!empty) {
+                UNIT_ASSERT_VALUES_EQUAL(restored[0].resource_path(), "B");
+                UNIT_ASSERT_VALUES_EQUAL(restored[0].hierarchical_drr().max_units_per_second(), 200);
+                UNIT_ASSERT_VALUES_EQUAL(restored[1].resource_path(), "C");
+            }
+            // Files beyond the new resource list remain in storage and must be ignored.
+            UNIT_ASSERT(HasS3File(Sprintf("/coordination/rate_limiter_resources/%03u/create_rate_limiter.pb", empty ? 1u : 3u)));
+            UNIT_ASSERT(ReadExportedKesusSemaphores().empty());
+            UNIT_ASSERT(HasS3File("/coordination/semaphores/001/create_semaphore.pb"));
+            UNIT_ASSERT_VALUES_EQUAL(GetS3FileContent("/coordination/metadata.json.sha256"),
+                NBackup::ComputeChecksum(GetS3FileContent("/coordination/metadata.json")));
+
+            results.Unblock();
+            TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        }
+
+        template <bool semaphores = false>
+        void TestKesusDescriberStops(bool timeout, bool waitingToRetry = false) {
+            namespace TEvPrivate = NKikimr::NSchemeShard::TEvPrivate;
+            using TDescribeResult = std::conditional_t<semaphores,
+                TEvKesus::TEvDescribeSemaphoresResult, TEvKesus::TEvDescribeQuoterResourcesResult>;
+            using TResult = std::conditional_t<semaphores,
+                TEvPrivate::TEvKesusSemaphoresDescribeResult, TEvPrivate::TEvKesusResourcesDescribeResult>;
+            Env();
+            const ui64 tabletId = CreateExportKesus();
+            AddExportKesusResource(tabletId, "A");
+
+            THashMap<TActorId, TActorId> pipeClients;
+            auto connected = Runtime().AddObserver<TEvTabletPipe::TEvClientConnected>([&](auto& ev) {
+                if (ev->Get()->TabletId == tabletId) {
+                    pipeClients[ev->GetRecipientRewrite()] = ev->Get()->ClientId;
+                }
+            });
+            size_t resultCount = 0;
+            auto results = Runtime().AddObserver<TResult>([&](auto& ev) {
+                ++resultCount;
+                UNIT_ASSERT(!ev->Get()->Success);
+                UNIT_ASSERT_STRING_CONTAINS(ev->Get()->Error, "Timed out");
+            });
+            TBlockEvents<TDescribeResult> responses(Runtime());
+            TestExport(Runtime(), 101, "/MyRoot", Sprintf(R"(
+                ExportToS3Settings {
+                    endpoint: "localhost:%d"
+                    scheme: HTTP
+                    items { source_path: "/MyRoot/Coordination" destination_prefix: "coordination" }
+                }
+            )", S3Port()));
+            Runtime().WaitFor("Kesus resource response", [&] { return !responses.empty(); });
+            const auto describer = responses.front()->GetRecipientRewrite();
+            UNIT_ASSERT(pipeClients.contains(describer));
+            const auto pipe = pipeClients.at(describer);
+            UNIT_ASSERT(Runtime().FindActor(describer));
+            UNIT_ASSERT(Runtime().FindActor(pipe));
+
+            if (waitingToRetry) {
+                Runtime().Send(new IEventHandle(describer, pipe,
+                    new TEvTabletPipe::TEvClientDestroyed(tabletId, pipe, {})), 0, true);
+                Runtime().WaitFor("failed Kesus pipe closed before retry", [&] { return !Runtime().FindActor(pipe); });
+            }
+
+            if (timeout) {
+                Runtime().Send(new IEventHandle(describer, Runtime().AllocateEdgeActor(),
+                    new TEvPrivate::TEvExportKesusTimeout()), 0, true);
+            } else {
+                TestCancelExport(Runtime(), 102, "/MyRoot", 101);
+            }
+            Env().TestWaitNotification(Runtime(), 101);
+            TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::CANCELLED);
+            Runtime().WaitFor("Kesus describer and pipe stopped", [&] {
+                return !Runtime().FindActor(describer) && !Runtime().FindActor(pipe);
+            });
+            UNIT_ASSERT_VALUES_EQUAL(resultCount, timeout ? 1 : 0);
+
+            responses.Stop().Unblock();
+            TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT(!HasS3File("/coordination/create_coordination_node.pb"));
+            UNIT_ASSERT(!HasS3File("/coordination/metadata.json"));
+        }
+
+        template <bool semaphores = false>
+        void TestKesusReconnect(bool rebootTablet) {
+            namespace TEvPrivate = NKikimr::NSchemeShard::TEvPrivate;
+            using TDescribeResult = std::conditional_t<semaphores,
+                TEvKesus::TEvDescribeSemaphoresResult, TEvKesus::TEvDescribeQuoterResourcesResult>;
+            using TResult = std::conditional_t<semaphores,
+                TEvPrivate::TEvKesusSemaphoresDescribeResult, TEvPrivate::TEvKesusResourcesDescribeResult>;
+            Env();
+            const ui64 tabletId = CreateExportKesus();
+            AddExportKesusResource(tabletId, "A");
+            if constexpr (semaphores) {
+                AddExportKesusSemaphore(tabletId, "lock", 2, "data");
+            }
+
+            THashMap<TActorId, TActorId> pipeClients;
+            auto connected = Runtime().AddObserver<TEvTabletPipe::TEvClientConnected>([&](auto& ev) {
+                if (ev->Get()->TabletId == tabletId) {
+                    pipeClients[ev->GetRecipientRewrite()] = ev->Get()->ClientId;
+                }
+            });
+            size_t resultCount = 0;
+            auto results = Runtime().AddObserver<TResult>([&](auto& ev) {
+                ++resultCount;
+                UNIT_ASSERT_C(ev->Get()->Success, ev->Get()->Error);
+            });
+            TBlockEvents<TDescribeResult> responses(Runtime());
+            TestExport(Runtime(), 101, "/MyRoot", Sprintf(R"(
+                ExportToS3Settings {
+                    endpoint: "localhost:%d"
+                    scheme: HTTP
+                    items { source_path: "/MyRoot/Coordination" destination_prefix: "coordination" }
+                }
+            )", S3Port()));
+            Runtime().WaitFor("first Kesus resource response", [&] { return responses.size() == 1; });
+            const auto describer = responses.front()->GetRecipientRewrite();
+            const auto oldPipe = pipeClients.at(describer);
+            Runtime().EnableScheduleForActor(describer);
+
+            if (rebootTablet) {
+                RebootTablet(Runtime(), tabletId, Runtime().AllocateEdgeActor());
+            } else {
+                Runtime().Send(new IEventHandle(describer, oldPipe,
+                    new TEvTabletPipe::TEvClientConnected(tabletId, NKikimrProto::ERROR,
+                        oldPipe, {}, true, false, 0)), 0, true);
+            }
+
+            Runtime().WaitFor("Kesus resource response after reconnect", [&] { return responses.size() == 2; });
+            const auto newPipe = pipeClients.at(describer);
+            UNIT_ASSERT(newPipe != oldPipe);
+            UNIT_ASSERT(!Runtime().FindActor(oldPipe));
+            UNIT_ASSERT_VALUES_EQUAL(responses.back()->GetRecipientRewrite(), describer);
+            UNIT_ASSERT(responses.back()->Cookie != responses.front()->Cookie);
+
+            // A late error from the old attempt must not cancel the current one.
+            responses.front()->Get()->Record.MutableError()->SetStatus(Ydb::StatusIds::INTERNAL_ERROR);
+            Runtime().Send(new IEventHandle(describer, oldPipe,
+                new TEvTabletPipe::TEvClientDestroyed(tabletId, oldPipe, {})), 0, true);
+            responses.Stop().Unblock();
+            Env().TestWaitNotification(Runtime(), 101);
+            TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(resultCount, 1);
+            Runtime().WaitFor("Kesus describer and reconnected pipe stopped", [&] {
+                return !Runtime().FindActor(describer) && !Runtime().FindActor(newPipe);
+            });
+
+            const auto resources = ReadExportedKesusResources();
+            UNIT_ASSERT_VALUES_EQUAL(resources.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(resources[0].resource_path(), "A");
+            if constexpr (semaphores) {
+                const auto descriptions = ReadExportedKesusSemaphores();
+                UNIT_ASSERT_VALUES_EQUAL(descriptions.size(), 1);
+                CheckExportedKesusSemaphore(descriptions.front(), "lock", 2, "data");
+            }
+        }
+
+        void TestTopicWriteModeExportImport(NKikimrPQ::TPQTabletConfig::EWriteMode mode) {
+            Env();
+            ui64 txId = 100;
+            const auto topic = NDescUT::TSimpleTopic(0, 0);
+            auto description = topic.GetPrivateProto();
+            description.MutablePQTabletConfig()->SetWriteMode(mode);
+
+            TestCreatePQGroup(Runtime(), ++txId, "/MyRoot", description.DebugString());
+            Env().TestWaitNotification(Runtime(), txId);
+            TestExport(Runtime(), ++txId, "/MyRoot", topic.GetExportRequest(S3Port()));
+            Env().TestWaitNotification(Runtime(), txId);
+            TestGetExport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+            Ydb::Topic::CreateTopicRequest exported;
+            const auto content = GetS3FileContent(topic.GetPath());
+            UNIT_ASSERT_C(google::protobuf::TextFormat::ParseFromString(content, &exported), content);
+            const auto value = mode == NKikimrPQ::TPQTabletConfig::WRITE_UNAVAILABLE ? "unavailable"
+                : mode == NKikimrPQ::TPQTabletConfig::WRITE_PROHIBITED ? "prohibited" : "available";
+            UNIT_ASSERT(exported.attributes().contains("_write_mode"));
+            UNIT_ASSERT_VALUES_EQUAL(exported.attributes().at("_write_mode"), value);
+
+            TestImport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+                ImportFromS3Settings {
+                    endpoint: "localhost:%d"
+                    scheme: HTTP
+                    items {
+                        source_prefix: "Topic_0"
+                        destination_path: "/MyRoot/RestoredTopic"
+                    }
+                }
+            )", S3Port()));
+            Env().TestWaitNotification(Runtime(), txId);
+            TestGetImport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+            const auto restored = DescribePath(Runtime(), "/MyRoot/RestoredTopic");
+            const auto& config = restored.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+            UNIT_ASSERT(config.HasWriteMode());
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(config.GetWriteMode()), static_cast<int>(mode));
+        }
+
         void TestTopic(bool enablePermissions = false, ui64 topicsCount = 1, ui64 consumersCount = 0) {
             EnvOptions().EnablePermissionsExport(enablePermissions);
             Env();
@@ -1067,7 +1758,8 @@ namespace {
 
         void TestReplication(const TString& scheme, const TString& expected) {
             auto options = TTestEnvOptions()
-                .InitYdbDriver(true);
+                .InitYdbDriver(true)
+                .EnableCdcKeyRangePartitioning(true);
             TTestEnv env(Runtime(), options);
             ui64 txId = 100;
 
@@ -1380,6 +2072,148 @@ namespace {
             env.TestWaitNotification(Runtime(), txId);
         }
 
+        void CheckItemProgress(bool reboot) {
+            Env(); // Init test env
+            ui64 txId = 100;
+            Runtime().GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
+            Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+            TBlockEvents<NKikimr::NWrappers::NExternalStorage::TEvPutObjectRequest> blockPartition01(Runtime(), [](auto&& ev) {
+                return ev->Get()->Request.GetKey() == "/data_01.csv";
+            });
+
+            TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
+                Name: "Table"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+                SplitBoundary { KeyPrefix { Tuple { Optional { Uint32: 10 } }}}
+            )");
+            Env().TestWaitNotification(Runtime(), txId);
+
+            WriteRow(Runtime(), ++txId, "/MyRoot/Table", 0, 1, "v1");
+            Env().TestWaitNotification(Runtime(), txId);
+            WriteRow(Runtime(), ++txId, "/MyRoot/Table", 1, 100, "v100");
+            Env().TestWaitNotification(Runtime(), txId);
+
+            ui64 partition00 = 0;
+            ui32 partition00Reports = 0;
+            THolder<IEventHandle> duplicate;
+            THashSet<ui64> reported;
+            NYql::NDigest::TState expected(NYql::NDigest::EAlgorithm::CityHash64);
+            TTestBasicRuntime& runtime = Runtime();
+            auto observer = runtime.AddObserver<TEvDataShard::TEvSchemaChanged>([&](auto& ev) {
+                const auto& record = ev->Get()->Record;
+                const auto& digest = record.GetOpResult().GetDataDigest();
+                if (digest.empty()) {
+                    return;
+                }
+                UNIT_ASSERT(record.GetOpResult().GetSuccess());
+                if (reported.insert(record.GetOrigin()).second) {
+                    expected.Merge(NYql::NDigest::TState::Deserialize(digest));
+                }
+                if (!partition00) {
+                    partition00 = record.GetOrigin();
+                    auto notification = MakeHolder<TEvDataShard::TEvSchemaChanged>();
+                    notification->Record = record;
+                    notification->Record.SetGeneration(record.GetGeneration() + 1);
+                    duplicate = MakeHolder<IEventHandle>(
+                        ev->GetRecipientRewrite(), ev->Sender, notification.Release());
+                }
+                if (record.GetOrigin() == partition00) {
+                    ++partition00Reports;
+                }
+            });
+
+            TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+                ExportToS3Settings {
+                  endpoint: "localhost:%d"
+                  scheme: HTTP
+                  items {
+                    source_path: "/MyRoot/Table"
+                    destination_prefix: ""
+                  }
+                }
+            )", S3Port()));
+
+            Runtime().WaitFor("put object request from 01 partition", [&]{ return blockPartition01.size() >= 1; });
+
+            // S3 uses real I/O, so wait for its completion before polling in simulated time.
+            Runtime().WaitFor("backup completion from partition 00", [&] {
+                return partition00 != 0;
+            });
+
+            bool found = false;
+            for (int attempt = 0; attempt < 100 && !found; ++attempt) {
+                Runtime().SimulateSleep(TDuration::MilliSeconds(100));
+                const auto desc = TestGetExport(Runtime(), txId, "/MyRoot");
+                const auto& item = desc.GetResponse().GetEntry().GetItemsProgress(0);
+                if (item.parts_completed() > 0) {
+                    found = true;
+                    UNIT_ASSERT_VALUES_EQUAL(item.parts_total(), 2);
+                    UNIT_ASSERT_VALUES_EQUAL(item.parts_completed(), 1);
+                    UNIT_ASSERT(item.has_start_time());
+                }
+            }
+            UNIT_ASSERT_C(found, "partition 00 export didn't complete in time");
+
+            CheckNoSuchS3Files({ "/data_complete.json", "/export_complete.json" });
+            const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
+            UNIT_ASSERT(!metadata.GetTableChecksum());
+            UNIT_ASSERT(metadata.IsTableChecksumEnabled());
+            const TString checksumKey = TStringBuilder() << '/' << NBackup::TableChecksumFileName;
+
+            UNIT_ASSERT(duplicate);
+            Runtime().Send(duplicate.Release(), 0, true);
+            Runtime().WaitFor("duplicate partition 00 completion", [&] {
+                return partition00Reports >= 2;
+            });
+            if (reboot) {
+                const auto reportsBeforeReboot = partition00Reports;
+                Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(false);
+                RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+                Runtime().WaitFor("partition 00 completion replay", [&] {
+                    return partition00Reports > reportsBeforeReboot;
+                });
+            }
+
+            TBlockEvents<NKikimr::NWrappers::NExternalStorage::TEvPutObjectRequest> blockMetadata(
+                Runtime(),
+                [&](auto&& ev) {
+                    return ev->Get()->Request.GetKey() == checksumKey;
+                });
+            blockPartition01.Stop();
+            blockPartition01.Unblock();
+            Runtime().WaitFor("metadata publication", [&] {
+                return !blockMetadata.empty();
+            });
+            CheckNoSuchS3Files({
+                checksumKey,
+                TString("/data_complete.json"),
+                TString("/export_complete.json"),
+            });
+            if (reboot) {
+                RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+                Runtime().WaitFor("metadata publication replay", [&] {
+                    return blockMetadata.size() >= 2;
+                });
+            }
+            blockMetadata.Stop().Unblock();
+
+            Env().TestWaitNotification(Runtime(), txId);
+
+            const auto desc = TestGetExport(Runtime(), txId, "/MyRoot");
+            const auto entry = desc.GetResponse().GetEntry();
+
+            UNIT_ASSERT_VALUES_EQUAL(entry.ItemsProgressSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(entry.GetStatus(), Ydb::StatusIds::SUCCESS);
+            const auto checksum = NBackup::ParseTableChecksumFile(GetS3FileContent(checksumKey));
+            UNIT_ASSERT_VALUES_EQUAL(checksum.Count, 2);
+            UNIT_ASSERT_VALUES_EQUAL(checksum.Hash, HexEncode(expected.GetHashBytes()));
+        }
+
+        void AsyncReplicationFeedsRecordedInMetadata(bool tableChecksum);
+        void EncryptedExport(bool tableChecksum);
+
     protected:
         TS3Mock::TSettings& S3Settings() {
             if (!S3ServerSettings) {
@@ -1500,10 +2334,10 @@ namespace {
         void InitColumnTableExportSlowS3Test(bool enableScanWriteLog = true) {
             Env();
             Runtime().GetAppData().FeatureFlags.SetEnableColumnTablesBackup(true);
-            Runtime().SetLogPriority(NKikimrServices::TX_COLUMNSHARD, NActors::NLog::PRI_DEBUG);
+            TTestEnv::SetVerboseLogPriority(Runtime(), NKikimrServices::TX_COLUMNSHARD, NActors::NLog::PRI_DEBUG);
             if (enableScanWriteLog) {
-                Runtime().SetLogPriority(NKikimrServices::TX_COLUMNSHARD_SCAN, NActors::NLog::PRI_DEBUG);
-                Runtime().SetLogPriority(NKikimrServices::TX_COLUMNSHARD_WRITE, NActors::NLog::PRI_DEBUG);
+                TTestEnv::SetVerboseLogPriority(Runtime(), NKikimrServices::TX_COLUMNSHARD_SCAN, NActors::NLog::PRI_DEBUG);
+                TTestEnv::SetVerboseLogPriority(Runtime(), NKikimrServices::TX_COLUMNSHARD_WRITE, NActors::NLog::PRI_DEBUG);
             }
         }
 
@@ -1712,6 +2546,7 @@ namespace {
     private:
         TPortManager PortManager;
         ui16 S3ServerPort = 0;
+        std::vector<std::string> AuditLines;
         TMaybe<TTestBasicRuntime> TestRuntime;
         TMaybe<TS3Mock::TSettings> S3ServerSettings;
         TMaybe<TS3Mock> S3ServerMock;
@@ -1719,9 +2554,228 @@ namespace {
         TMaybe<TTestEnv> TestEnv;
     };
 
+    void TExportFixture::AsyncReplicationFeedsRecordedInMetadata(bool tableChecksum) {
+        auto request = Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: ""
+              }
+            }
+        )", S3Port());
+
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(tableChecksum);
+
+        const TVector<TString> changefeeds = {
+            R"(
+                TableName: "Table"
+                StreamDescription {
+                    Name: "repl_feed"
+                    Mode: ECdcStreamModeUpdate
+                    Format: ECdcStreamFormatJson
+                    State: ECdcStreamStateReady
+                    UserAttributes { Key: "__async_replication" Value: "true" }
+                }
+            )",
+            R"(
+                TableName: "Table"
+                StreamDescription {
+                    Name: "user_feed"
+                    Mode: ECdcStreamModeUpdate
+                    Format: ECdcStreamFormatJson
+                    State: ECdcStreamStateReady
+                }
+            )",
+        };
+
+        Run(Runtime(), Env(), TVector<TString>{
+            R"(
+                Name: "Table"
+                Columns { Name: "key" Type: "Utf8" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+            )",
+        }, request, Ydb::StatusIds::SUCCESS, "/MyRoot", false, "", "", changefeeds);
+
+        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
+        const auto& feeds = metadata.GetAsyncReplicationFeeds();
+        UNIT_ASSERT_C(feeds, "enumerated, so present: absent would disable the check");
+        UNIT_ASSERT_VALUES_EQUAL(feeds->size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL((*feeds)[0].Name, "repl_feed");
+        UNIT_ASSERT((*feeds)[0].CreateStep);
+
+        UNIT_ASSERT(!HasS3File("/repl_feed/changefeed_description.pb"));
+        UNIT_ASSERT(HasS3File("/user_feed/changefeed_description.pb"));
+    }
+
+    void TExportFixture::EncryptedExport(bool tableChecksum) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(tableChecksum);
+        RunS3({
+            R"(
+                Name: "Table1"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+                UniformPartitionsCount: 2
+            )",
+            R"(
+                Name: "Table2"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+                UniformPartitionsCount: 2
+            )",
+        }, R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              destination_prefix: "my_export"
+              items {
+                source_path: "/MyRoot/Table1"
+              }
+              items {
+                source_path: "/MyRoot/Table2"
+              }
+              encryption_settings {
+                encryption_algorithm: "AES-128-GCM"
+                symmetric_key {
+                    key: "0123456789012345"
+                }
+              }
+            }
+        )");
+
+        CheckHasAllS3Files({
+            "/my_export/metadata.json",
+            "/my_export/SchemaMapping/metadata.json.enc",
+            "/my_export/SchemaMapping/mapping.json.enc",
+            "/my_export/001/scheme.pb.enc",
+            "/my_export/001/data_00.csv.enc",
+            "/my_export/001/data_01.csv.enc",
+            "/my_export/002/scheme.pb.enc",
+            "/my_export/002/data_00.csv.enc",
+            "/my_export/002/data_01.csv.enc",
+        });
+
+        THashSet<TString> ivs;
+        for (auto [key, content] : S3Mock().GetData()) {
+            const bool completionMarker = key.EndsWith("/data_complete.json") || key.EndsWith("/export_complete.json");
+            const bool readableMetadata = key == "/my_export/metadata.json" || key.EndsWith(".sha256");
+            if (readableMetadata || completionMarker) {
+                continue;
+            }
+
+            // Backup metadata, checksums, and completion markers are readable without a key.
+            UNIT_ASSERT_C(key.EndsWith(".enc"), key);
+
+            // Check that we can decrypt content with our key (== it is really encrypted with our key)
+            TBuffer decryptedData;
+            NBackup::TEncryptionIV iv;
+            UNIT_ASSERT_NO_EXCEPTION_C(std::tie(decryptedData, iv) = NBackup::TEncryptedFileDeserializer::DecryptFullFile(
+                NBackup::TEncryptionKey("0123456789012345"),
+                TBuffer(content.data(), content.size())
+            ), key);
+
+            // All ivs are unique
+            UNIT_ASSERT_C(ivs.insert(iv.GetBinaryString()).second, key);
+        }
+    }
+
 } // anonymous
 
 Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
+    Y_UNIT_TEST(DescribeProjectsTieringButDumpAndExportRejectIt) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableDataTiering(true);
+        Runtime().GetAppData().FeatureFlags.SetEnableFsBackups(true);
+        ui64 txId = 100;
+        const auto describe = [&](const TString& path, bool dump) {
+            using TRpc = NKikimr::NGRpcService::TGrpcRequestOperationCall<
+                Ydb::Table::DescribeTableRequest, Ydb::Table::DescribeTableResponse>;
+            Ydb::Table::DescribeTableRequest request;
+            request.set_path(path);
+            TMaybe<TString> requestType;
+            if (dump) {
+                requestType = "dump";
+            }
+            auto result = NKikimr::NRpcService::DoLocalRpc<TRpc>(std::move(request),
+                "/MyRoot", Nothing(), requestType, Runtime().GetActorSystem(0));
+            Runtime().WaitFor("DescribeTable response", [&] { return result.HasValue() || result.HasException(); });
+            return result.GetValueSync();
+        };
+        const auto createTieredTable = [&](TStringBuf name, TStringBuf ttlSettings = {}) -> TString {
+            const TString schema = TStringBuilder() << "Name: \"" << name << R"("
+                Columns { Name: "key" Type: "Uint64" }
+                Columns { Name: "created" Type: "Timestamp" }
+                KeyColumnNames: ["key"]
+                PartitionConfig { Tiers { Family { Name: "archive" Id: 42 } } }
+            )" << ttlSettings;
+            TestCreateTable(Runtime(), ++txId, "/MyRoot", schema);
+            Env().TestWaitNotification(Runtime(), txId);
+            return TStringBuilder() << "/MyRoot/" << name;
+        };
+
+        const TString withTtl = createTieredTable("TieredWithTtl", R"(
+            TTLSettings { Enabled {
+                ColumnName: "created"
+                Tiers { ApplyAfterSeconds: 3600 MoveToTier { TierName: "archive" } }
+                Tiers { ApplyAfterSeconds: 86400 Delete {} }
+            } }
+        )");
+        const auto response = describe(withTtl, false);
+        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.DebugString());
+        Ydb::Table::DescribeTableResult table;
+        UNIT_ASSERT(response.operation().result().UnpackTo(&table));
+        UNIT_ASSERT_VALUES_EQUAL(table.columns_size(), 2);
+        UNIT_ASSERT(table.has_ttl_settings());
+        UNIT_ASSERT_VALUES_EQUAL(table.ttl_settings().date_type_column().expire_after_seconds(), 86400);
+
+        const TString name = "Tiered";
+        const TString path = createTieredTable(name);
+        const auto dump = describe(path, true);
+        UNIT_ASSERT_VALUES_EQUAL_C(dump.operation().status(), Ydb::StatusIds::UNSUPPORTED, dump.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(dump.DebugString(), "data tiering settings is not supported");
+
+        TTempDir exportDir;
+        for (const bool isFs : {false, true}) {
+            NKikimrExport::TCreateExportRequest request;
+            if (isFs) {
+                auto* settings = request.MutableExportToFsSettings();
+                settings->set_base_path(exportDir.Path());
+                auto* item = settings->add_items();
+                item->set_source_path(path);
+                item->set_destination_path(name);
+            } else {
+                auto* settings = request.MutableExportToS3Settings();
+                settings->set_endpoint(TStringBuilder() << "localhost:" << S3Port());
+                settings->set_scheme(Ydb::Export::ExportToS3Settings::HTTP);
+                auto* item = settings->add_items();
+                item->set_source_path(path);
+                item->set_destination_prefix(name);
+            }
+            AsyncExport(Runtime(), ++txId, "/MyRoot", request.DebugString());
+            TAutoPtr<IEventHandle> handle;
+            const auto* result = Runtime().GrabEdgeEvent<NKikimr::NSchemeShard::TEvExport::TEvCreateExportResponse>(handle);
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Record.GetResponse().GetEntry().GetStatus(),
+                Ydb::StatusIds::UNSUPPORTED, result->Record.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(result->Record.DebugString(), "data tiering settings is not supported");
+        }
+        UNIT_ASSERT(S3Mock().GetData().empty());
+    }
+
+    Y_UNIT_TEST(ViewExportWithSqlBackup) {
+        ViewExportWithOptionalSqlBackup(true);
+    }
+
+    Y_UNIT_TEST(ViewExportWithoutSqlBackup) {
+        ViewExportWithOptionalSqlBackup(false);
+    }
+
     Y_UNIT_TEST(CompletionMarkerDestination) {
         struct TCase {
             TString Destination;
@@ -1746,7 +2800,7 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
             for (const auto& prefix : test.Items) {
                 settings.add_items()->set_destination_prefix(prefix);
             }
-            UNIT_ASSERT_VALUES_EQUAL(NKikimr::NSchemeShard::GetExportCompletionPrefix(settings), test.Expected);
+            UNIT_ASSERT_VALUES_EQUAL(NKikimr::NBackup::GetExportCompletionPrefix(settings), test.Expected);
         }
     }
 
@@ -1885,6 +2939,213 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
         UNIT_ASSERT(!HasS3File("/backup/table/export_complete.json"));
     }
 
+    Y_UNIT_TEST(BackupProtocolAdmission) {
+        Env();
+        TestCreateTable(Runtime(), 100, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        Env().TestWaitNotification(Runtime(), 100);
+
+        auto proposal = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>();
+        proposal->Record.SetTxId(101);
+        auto& transaction = *proposal->Record.AddTransaction();
+        transaction.SetWorkingDir("/MyRoot");
+        transaction.SetOperationType(NKikimrSchemeOp::ESchemeOpBackup);
+        auto& task = *transaction.MutableBackup();
+        task.SetTableName("Table");
+        task.SetComputeTableChecksum(true);
+        task.MutableS3Settings()->SetEndpoint(Sprintf("localhost:%d", S3Port()));
+
+        AsyncSend(Runtime(), TTestTxConfig::SchemeShard, proposal.Release());
+        TestModificationResults(
+            Runtime(),
+            101,
+            {
+                {
+                    NKikimrScheme::StatusInvalidParameter,
+                    "Table checksum requires an internal row-table export",
+                },
+            });
+    }
+
+    Y_UNIT_TEST(CancelBeforeChecksumBackupProposal) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> proposals(Runtime(), [](auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).GetBackup().GetComputeTableChecksum();
+        });
+        const ui64 exportId = StartCompletionMarkerExport();
+        Runtime().WaitFor("checksum backup proposal", [&] {
+            return !proposals.empty();
+        });
+        const auto backupTxId = proposals.front()->Get()->Record.GetTxId();
+
+        TestCancelExport(Runtime(), 102, "/MyRoot", exportId);
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> results(
+            Runtime(),
+            [backupTxId](auto& ev) {
+                return ev->Get()->Record.GetTxId() == backupTxId;
+            });
+        proposals.Stop().Unblock();
+        Runtime().WaitFor("checksum backup proposal rejection", [&] {
+            return !results.empty();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(
+            results.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusPreconditionFailed);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(Runtime(), [](auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).GetOperationType()
+                == NKikimrSchemeOp::ESchemeOpDropTable;
+        });
+        TestForgetExport(Runtime(), 103, "/MyRoot", exportId);
+        Runtime().WaitFor("export cleanup blocked", [&] {
+            return !drops.empty();
+        });
+        results.Stop().Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(ListExports().EntriesSize(), 0);
+        drops.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+
+        CheckNoSuchS3Files({
+            "/backup/table/data_00.csv",
+            "/backup/table/scheme.pb",
+            "/backup/table/metadata.json",
+            "/backup/table/data_complete.json",
+            "/backup/export_complete.json",
+        });
+    }
+
+    Y_UNIT_TEST(CancelAndForgetBeforeChecksumBackupReplay) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+
+        const auto parseSchemeTx = [](const auto& ev) {
+            NKikimrTxDataShard::TFlatSchemeTransaction tx;
+            UNIT_ASSERT(tx.ParseFromString(ev->Get()->Record.GetTxBody()));
+            return tx;
+        };
+        ui64 backupTxId = 0;
+        ui64 backupGeneration = 0;
+        THashSet<ui32> configuredShards;
+        THashSet<ui32> replayedShards;
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> proposals(Runtime(), [&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetTxKind() != NKikimrTxDataShard::ETransactionKind::TX_KIND_SCHEME) {
+                return false;
+            }
+            const auto tx = parseSchemeTx(ev);
+            if (!tx.HasBackup()) {
+                return false;
+            }
+            if (!backupTxId && tx.GetBackup().GetComputeTableChecksum()) {
+                backupTxId = record.GetTxId();
+                backupGeneration = tx.GetSeqNo().GetGeneration();
+            }
+            if (!backupTxId || record.GetTxId() != backupTxId) {
+                return false;
+            }
+            const bool replay = tx.GetSeqNo().GetGeneration() > backupGeneration;
+            auto& shards = replay ? replayedShards : configuredShards;
+            shards.insert(tx.GetBackup().GetShardNum());
+            return true;
+        });
+
+        const ui64 exportId = StartCompletionMarkerExport();
+        Runtime().WaitFor("checksum backup proposals for both shards", [&] {
+            return configuredShards.size() == 2;
+        });
+        for (const auto& proposal : proposals) {
+            const auto tx = parseSchemeTx(proposal);
+            UNIT_ASSERT(tx.GetBackup().GetComputeTableChecksum());
+            UNIT_ASSERT(tx.GetBackup().HasS3Settings());
+        }
+
+        TestCancelExport(Runtime(), 102, "/MyRoot", exportId);
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(
+            Runtime(), [](const auto& ev) {
+                const auto& tx = ev->Get()->Record.GetTransaction(0);
+                return tx.GetInternal()
+                    && tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpDropTable;
+            });
+        TestForgetExport(Runtime(), 103, "/MyRoot", exportId);
+        // The drop proposal follows the commit that clears the export item's WaitTxId
+        Runtime().WaitFor("export cleanup blocked", [&] {
+            return !drops.empty();
+        });
+        proposals.clear();
+        drops.clear();
+
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        Runtime().WaitFor("checksum backup replay for both shards", [&] {
+            return replayedShards.size() == 2;
+        });
+        EraseIf(proposals, [&](const auto& ev) {
+            return parseSchemeTx(ev).GetSeqNo().GetGeneration() <= backupGeneration;
+        });
+        for (const auto& proposal : proposals) {
+            UNIT_ASSERT_VALUES_EQUAL(proposal->Get()->Record.GetTxId(), backupTxId);
+            const auto tx = parseSchemeTx(proposal);
+            UNIT_ASSERT(!tx.GetBackup().HasS3Settings());
+            UNIT_ASSERT(!tx.GetBackup().HasFSSettings());
+            UNIT_ASSERT(!tx.GetBackup().HasYTSettings());
+        }
+        proposals.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), backupTxId);
+
+        Runtime().WaitFor("export cleanup replay", [&] {
+            return !drops.empty();
+        });
+        drops.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+        CheckNoS3Prefix({ "/backup/" });
+    }
+
+    Y_UNIT_TEST(ChecksumExportRejectsUnrelatedBackup) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> proposals(Runtime(), [](auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).GetBackup().GetComputeTableChecksum();
+        });
+        const ui64 exportId = StartCompletionMarkerExport();
+        Runtime().WaitFor("checksum backup proposal", [&] {
+            return !proposals.empty();
+        });
+
+        constexpr ui64 competingTxId = 102;
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> competingShards(Runtime(), [](auto& ev) {
+            return ev->Get()->Record.GetTxId() == competingTxId;
+        });
+        auto competing = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>();
+        competing->Record.SetTxId(competingTxId);
+        auto& transaction = *competing->Record.AddTransaction();
+        transaction.CopyFrom(proposals.front()->Get()->Record.GetTransaction(0));
+        transaction.MutableBackup()->ClearComputeTableChecksum();
+        transaction.MutableBackup()->MutableS3Settings()->SetObjectKeyPattern("other-destination");
+        AsyncSend(Runtime(), TTestTxConfig::SchemeShard, competing.Release());
+        TestModificationResult(Runtime(), competingTxId);
+        Runtime().WaitFor("competing shard proposal", [&] {
+            return !competingShards.empty();
+        });
+
+        proposals.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        CheckNoSuchS3Files({ "/backup/table/data_complete.json", "/backup/export_complete.json" });
+
+        competingShards.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), competingTxId);
+    }
+
     Y_UNIT_TEST(CompletionMarkerLateCancellation) {
         using namespace NKikimr::NWrappers::NExternalStorage;
         Env();
@@ -1893,7 +3154,12 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
         });
         const ui64 exportId = StartCompletionMarkerExport();
         Runtime().WaitFor("operation marker upload", [&] { return !markers.empty(); });
+        auto cancelObserver = Runtime().AddObserver<TEvExport::TEvCancelExportRequest>([](auto& ev) {
+            ev->Get()->Record.SetUserSID("canceller@builtin");
+        });
         TestCancelExport(Runtime(), 102, "/MyRoot", exportId);
+        const auto entry = TestGetExport(Runtime(), exportId, "/MyRoot").GetResponse().GetEntry();
+        UNIT_ASSERT(!entry.HasCancelRequestedBy());
         markers.Stop().Unblock();
         Env().TestWaitNotification(Runtime(), exportId);
         TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::SUCCESS);
@@ -2169,6 +3435,51 @@ partitioning_settings {
             Ydb::StatusIds::CANCELLED);
     }
 
+    Y_UNIT_TEST(ShouldRejectExportOfTableWithDefaultExpression) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+        ui64 txId = 100;
+
+        TestCreateTable(Runtime(), ++txId, "/MyRoot", R"pb(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns {
+              Name: "ts"
+              Type: "Timestamp"
+              DefaultFromExpression {
+                ExprText: "CurrentUtcTimestamp()"
+                Stored: true Writable: true
+              }
+            }
+            KeyColumnNames: ["key"]
+        )pb");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        TestExport(Runtime(), ++txId, "/MyRoot",
+            Sprintf(R"pb(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: ""
+              }
+            }
+        )pb",
+                S3Port()));
+        const ui64 exportId = txId;
+        Env().TestWaitNotification(Runtime(), exportId);
+        const auto response = TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        const auto& entry = response.GetResponse().GetEntry();
+        UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(),
+            "Cannot backup table with DEFAULT expression column 'ts'");
+
+        TestForgetExport(Runtime(), ++txId, "/MyRoot", exportId);
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+    }
+
     Y_UNIT_TEST(ShouldPreserveIncrBackupFlag) {
         const TTablesWithAttrs tables{
             {
@@ -2402,8 +3713,8 @@ partitioning_settings {
         )");
         Env().TestWaitNotification(Runtime(), txId);
 
-        Runtime().SetLogPriority(NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_TRACE);
-        Runtime().SetLogPriority(NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
+        TTestEnv::SetVerboseLogPriority(Runtime(), NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_TRACE);
+        TTestEnv::SetVerboseLogPriority(Runtime(), NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
 
         bool dropNotification = false;
         THolder<IEventHandle> delayed;
@@ -2570,77 +3881,13 @@ partitioning_settings {
         UNIT_ASSERT_STRINGS_EQUAL(expected.DebugString(), afterForget.DebugString());
     }
 
-    Y_UNIT_TEST(CheckItemProgress) {
-        Env(); // Init test env
-        ui64 txId = 100;
-        Runtime().GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
-        TBlockEvents<NKikimr::NWrappers::NExternalStorage::TEvPutObjectRequest> blockPartition01(Runtime(), [](auto&& ev) {
-            return ev->Get()->Request.GetKey() == "/data_01.csv";
-        });
-
-        TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
-            Name: "Table"
-            Columns { Name: "key" Type: "Uint32" }
-            Columns { Name: "value" Type: "Utf8" }
-            KeyColumnNames: ["key"]
-            SplitBoundary { KeyPrefix { Tuple { Optional { Uint32: 10 } }}}
-        )");
-        Env().TestWaitNotification(Runtime(), txId);
-
-        WriteRow(Runtime(), ++txId, "/MyRoot/Table", 0, 1, "v1");
-        Env().TestWaitNotification(Runtime(), txId);
-        WriteRow(Runtime(), ++txId, "/MyRoot/Table", 1, 100, "v100");
-        Env().TestWaitNotification(Runtime(), txId);
-
-        bool partition00Completed = false;
-        auto observer = Runtime().AddObserver<TEvDataShard::TEvSchemaChanged>([&](auto& ev) {
-            // Only the backup reports an OpResult; partition 01 is still blocked.
-            if (ev->Get()->Record.HasOpResult()) {
-                partition00Completed = true;
-            }
-        });
-
-        TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
-            ExportToS3Settings {
-              endpoint: "localhost:%d"
-              scheme: HTTP
-              items {
-                source_path: "/MyRoot/Table"
-                destination_prefix: ""
-              }
-            }
-        )", S3Port()));
-
-        Runtime().WaitFor("put object request from 01 partition", [&]{ return blockPartition01.size() >= 1; });
-
-        // S3 uses real I/O, so wait for its completion before polling in simulated time.
-        Runtime().WaitFor("backup completion from partition 00", [&] { return partition00Completed; });
-
-        bool found = false;
-        for (int attempt = 0; attempt < 100 && !found; ++attempt) {
-            Runtime().SimulateSleep(TDuration::MilliSeconds(100));
-            const auto desc = TestGetExport(Runtime(), txId, "/MyRoot");
-            const auto& item = desc.GetResponse().GetEntry().GetItemsProgress(0);
-            if (item.parts_completed() > 0) {
-                found = true;
-                UNIT_ASSERT_VALUES_EQUAL(item.parts_total(), 2);
-                UNIT_ASSERT_VALUES_EQUAL(item.parts_completed(), 1);
-                UNIT_ASSERT(item.has_start_time());
-            }
-        }
-        UNIT_ASSERT_C(found, "partition 00 export didn't complete in time");
-
-        CheckNoSuchS3Files({"/data_complete.json", "/export_complete.json"});
-
-        blockPartition01.Stop();
-        blockPartition01.Unblock();
-
-        Env().TestWaitNotification(Runtime(), txId);
-
-        const auto desc = TestGetExport(Runtime(), txId, "/MyRoot");
-        const auto entry = desc.GetResponse().GetEntry();
-
-        UNIT_ASSERT_VALUES_EQUAL(entry.ItemsProgressSize(), 1);
+    Y_UNIT_TEST_FLAG(CheckItemProgress, Reboot) {
+        TExportFixture fixture;
+        NUnitTest::TTestContext context;
+        Y_DEFER {
+            fixture.TearDown(context);
+        };
+        fixture.CheckItemProgress(Reboot);
     }
 
     Y_UNIT_TEST(ShouldRestartOnScanErrors) {
@@ -3141,7 +4388,7 @@ partitioning_settings {
 
         UpdateRow(runtime, "Table", 1, "valueA");
         UpdateRow(runtime, "Table", 2, "valueB");
-        runtime.SetLogPriority(NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_DEBUG);
+        TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_DEBUG);
 
         THolder<IEventHandle> injectResult;
         auto prevObserver = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
@@ -3368,7 +4615,7 @@ partitioning_settings {
 
         UpdateRow(runtime, "Table", 1, "valueA");
         UpdateRow(runtime, "Table", 2, "valueB");
-        runtime.SetLogPriority(NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_DEBUG);
+        TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_DEBUG);
 
         // An earlier scan may have uploaded more parts. Reusing that session leaves its tail
         // on the server even after a shorter scan overwrites all the parts it needs.
@@ -3830,6 +5077,13 @@ partitioning_settings {
         UNIT_ASSERT(entry.HasStartTime());
         UNIT_ASSERT(entry.HasEndTime());
         UNIT_ASSERT_LT(entry.GetStartTime().seconds(), entry.GetEndTime().seconds());
+        const ui64 exportId = txId;
+        auto cancelObserver = Runtime().AddObserver<TEvExport::TEvCancelExportRequest>([](auto& ev) {
+            ev->Get()->Record.SetUserSID("canceller@builtin");
+        });
+        TestCancelExport(Runtime(), ++txId, "/MyRoot", exportId);
+        const auto completed = TestGetExport(Runtime(), exportId, "/MyRoot").GetResponse().GetEntry();
+        UNIT_ASSERT(!completed.HasCancelRequestedBy());
     }
 
     struct TWaitExportItemStateDelayFunc {
@@ -3893,6 +5147,14 @@ partitioning_settings {
         UNIT_ASSERT(entry.HasEndTime());
         UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), 1);
         UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "Injected schema upload failure");
+        auto cancelObserver = Runtime().AddObserver<TEvExport::TEvCancelExportRequest>([](auto& ev) {
+            ev->Get()->Record.SetUserSID("canceller@builtin");
+        });
+        TestCancelExport(Runtime(), ++txId, "/MyRoot", exportId);
+        const auto cancelled = TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED)
+            .GetResponse().GetEntry();
+        UNIT_ASSERT(!cancelled.HasCancelRequestedBy());
+        UNIT_ASSERT_VALUES_EQUAL(cancelled.GetIssues(0).message(), entry.GetIssues(0).message());
 
         poison.Stop().Unblock();
         RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
@@ -3963,10 +5225,19 @@ partitioning_settings {
         TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
     }
 
-    Y_UNIT_TEST(CancelledExportEndTime) {
+    Y_UNIT_TEST_TWIN(CancelledExportEndTime, Authenticated) {
         Env(); // Init test env
         Runtime().UpdateCurrentTime(TInstant::Now());
         ui64 txId = 100;
+        const TString creator = "creator@builtin";
+        const TString canceller = "canceller@builtin";
+        const TString retryCaller = "retry@builtin";
+        NACLib::TDiffACL acl;
+        for (const auto& sid : {canceller, retryCaller}) {
+            acl.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericRead | NACLib::GenericWrite, sid);
+        }
+        TestModifyACL(Runtime(), ++txId, "/", "MyRoot", acl.SerializeAsString(), "");
+        Env().TestWaitNotification(Runtime(), txId);
 
         TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -3995,7 +5266,7 @@ partitioning_settings {
                 destination_prefix: ""
               }
             }
-        )", S3Port()));
+        )", S3Port()), creator);
         const ui64 exportId = txId;
 
         Runtime().AdvanceCurrentTime(TDuration::Seconds(30)); // doing export
@@ -4017,13 +5288,62 @@ partitioning_settings {
             return TTestActorRuntime::EEventAction::PROCESS;
         });
 
-        TestCancelExport(Runtime(), ++txId, "/MyRoot", exportId);
+        using TCancelRpc = NKikimr::NGRpcService::TGrpcRequestNoOperationCall<
+            Ydb::Operations::CancelOperationRequest, Ydb::Operations::CancelOperationResponse>;
+        using TGetRpc = NKikimr::NGRpcService::TGrpcRequestOperationCall<
+            Ydb::Operations::GetOperationRequest, Ydb::Operations::GetOperationResponse>;
+        using TListRpc = NKikimr::NGRpcService::TGrpcRequestNoOperationCall<
+            Ydb::Operations::ListOperationsRequest, Ydb::Operations::ListOperationsResponse>;
+        const auto operationId = NKikimr::NOperationId::ProtoToString(
+            NKikimr::NGRpcService::TExportConv::MakeOperationId(exportId, NKikimrExport::TExport::kExportToS3Settings));
+        Ydb::Operations::CancelOperationRequest cancelRequest;
+        cancelRequest.set_id(operationId);
+        UNIT_ASSERT_VALUES_EQUAL(CallOperationRpc<TCancelRpc>(Runtime(), cancelRequest, "denied@builtin").status(),
+            Ydb::StatusIds::UNAUTHORIZED);
+        const auto before = TestGetExport(Runtime(), exportId, "/MyRoot").GetResponse().GetEntry();
+        UNIT_ASSERT(!before.HasCancelRequestedBy());
+
+        UNIT_ASSERT_VALUES_EQUAL(CallOperationRpc<TCancelRpc>(Runtime(), cancelRequest,
+            Authenticated ? canceller : TString()).status(), Ydb::StatusIds::SUCCESS);
 
         auto desc = TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::SUCCESS);
         auto entry = desc.GetResponse().GetEntry();
         UNIT_ASSERT_VALUES_EQUAL(entry.GetProgress(), Ydb::Export::ExportProgress::PROGRESS_CANCELLATION);
         UNIT_ASSERT(entry.HasStartTime());
         UNIT_ASSERT(!entry.HasEndTime());
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetUserSID(), creator);
+        UNIT_ASSERT_VALUES_EQUAL(entry.HasCancelRequestedBy(), Authenticated);
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetCancelRequestedBy(), Authenticated ? canceller : TString());
+
+        auto checkOperation = [&](const Ydb::Operations::Operation& operation, bool ready) {
+            UNIT_ASSERT_VALUES_EQUAL(operation.id(), operationId);
+            UNIT_ASSERT_VALUES_EQUAL(operation.ready(), ready);
+            UNIT_ASSERT_VALUES_EQUAL(operation.status(), ready ? Ydb::StatusIds::CANCELLED : Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(operation.created_by(), creator);
+            UNIT_ASSERT_VALUES_EQUAL(operation.cancel_requested_by(), Authenticated ? canceller : TString());
+        };
+        auto checkApi = [&](bool ready) {
+            Ydb::Operations::GetOperationRequest get;
+            get.set_id(operationId);
+            checkOperation(CallOperationRpc<TGetRpc>(Runtime(), get, canceller).operation(), ready);
+            Ydb::Operations::ListOperationsRequest list;
+            list.set_kind("export/s3");
+            const auto response = CallOperationRpc<TListRpc>(Runtime(), list, canceller);
+            UNIT_ASSERT_VALUES_EQUAL(response.status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(response.operations_size(), 1);
+            checkOperation(response.operations(0), ready);
+        };
+        checkApi(false);
+        Runtime().AdvanceCurrentTime(TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(CallOperationRpc<TCancelRpc>(Runtime(), cancelRequest, retryCaller).status(),
+            Ydb::StatusIds::SUCCESS);
+        checkApi(false);
+
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        checkApi(false);
+        UNIT_ASSERT_VALUES_EQUAL(CallOperationRpc<TCancelRpc>(Runtime(), cancelRequest, retryCaller).status(),
+            Ydb::StatusIds::SUCCESS);
+        checkApi(false);
 
         Runtime().SetObserverFunc(prevObserver);
         Runtime().Send(delayed.Release(), 0, true);
@@ -4038,6 +5358,11 @@ partitioning_settings {
         UNIT_ASSERT(entry.HasStartTime());
         UNIT_ASSERT(entry.HasEndTime());
         UNIT_ASSERT_LT(entry.GetStartTime().seconds(), entry.GetEndTime().seconds());
+        checkApi(true);
+        UNIT_ASSERT_VALUES_EQUAL(CallOperationRpc<TCancelRpc>(Runtime(), cancelRequest, retryCaller).status(),
+            Ydb::StatusIds::SUCCESS);
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        checkApi(true);
     }
 
     // Based on CompletedExportEndTime
@@ -4237,6 +5562,21 @@ partitioning_settings {
         UNIT_ASSERT(entry.HasEndTime());
         UNIT_ASSERT_LT(entry.GetStartTime().seconds(), entry.GetEndTime().seconds());
 
+        UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetIssues(0).message(), "Cancelled manually");
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetIssues(0).severity(), ui32(NYql::TSeverityIds::S_ERROR));
+        const auto list = TestListExports(Runtime(), "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL(list.EntriesSize(), 1);
+        const auto& listed = list.GetEntries(0);
+        UNIT_ASSERT_VALUES_EQUAL(listed.GetId(), exportId);
+        UNIT_ASSERT_VALUES_EQUAL(listed.GetStatus(), Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_VALUES_EQUAL(listed.IssuesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(listed.GetIssues(0).message(), "Cancelled manually");
+
+        Runtime().WaitFor("export end audit record", [&] {
+            return AnyOf(auditLines, [](const auto& line) { return line.find("operation=EXPORT END") != std::string::npos; });
+        }, TDuration::Seconds(10));
+
         // Check audit record for export end
         //
         {
@@ -4254,6 +5594,35 @@ partitioning_settings {
             UNIT_ASSERT_STRING_CONTAINS(line, "start_time=");
             UNIT_ASSERT_STRING_CONTAINS(line, "end_time=");
         }
+    }
+
+    Y_UNIT_TEST(ExportDefaultBloomFilterProbability) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        Run(Runtime(), Env(), TVector<TString>{R"(
+            Name: "Table"
+            Columns { Name: "k1" Type: "Uint32" }
+            Columns { Name: "k2" Type: "Uint32" }
+            KeyColumnNames: ["k1", "k2"]
+            PartitionConfig {
+                ByKeyFilterPrefixes { PrefixLength: 1 }
+            }
+        )"}, Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_path: "/MyRoot/Table" destination_prefix: "" }
+            }
+        )", S3Port()));
+
+        const auto* scheme = S3Mock().GetData().FindPtr("/scheme.pb");
+        UNIT_ASSERT(scheme);
+        Ydb::Table::CreateTableRequest exported;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(*scheme, &exported));
+        UNIT_ASSERT_VALUES_EQUAL(exported.indexes_size(), 1);
+        const auto& bloom = exported.indexes(0).local_bloom_filter_index();
+        UNIT_ASSERT(bloom.has_false_positive_probability());
+        UNIT_ASSERT_VALUES_EQUAL(bloom.false_positive_probability(), NKikimr::NTable::DefaultBloomFilterFpp);
     }
 
     Y_UNIT_TEST(ExportPartitioningSettings) {
@@ -4374,7 +5743,7 @@ partitioning_settings {
         UNIT_ASSERT_VALUES_EQUAL(entry.GetUserSID(), userSID);
     }
 
-    Y_UNIT_TEST(TablePermissions) {
+    Y_UNIT_TEST_TWIN(TablePermissions, InterruptInheritance) {
         EnvOptions().EnablePermissionsExport(true);
         Env(); // Init test env
         ui64 txId = 100;
@@ -4389,6 +5758,9 @@ partitioning_settings {
 
         NACLib::TDiffACL diffACL;
         diffACL.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericUse, "user@builtin", NACLib::InheritNone);
+        if (InterruptInheritance) {
+            diffACL.SetInterruptInheritance(true);
+        }
         TestModifyACL(Runtime(), ++txId, "/MyRoot", "Table", diffACL.SerializeAsString(), "user@builtin");
         Env().TestWaitNotification(Runtime(), txId);
 
@@ -4406,7 +5778,7 @@ partitioning_settings {
 
         auto* permissions = S3Mock().GetData().FindPtr("/permissions.pb");
         UNIT_ASSERT(permissions);
-        CheckPermissions(*permissions, CreateProtoComparator(R"(
+        CheckPermissions(*permissions, CreateProtoComparator(Sprintf(R"(
             actions {
               change_owner: "user@builtin"
             }
@@ -4416,7 +5788,47 @@ partitioning_settings {
                 permission_names: "ydb.generic.use"
               }
             }
-        )"));
+            %s
+        )", InterruptInheritance ? "interrupt_inheritance: true" : "")));
+    }
+
+    Y_UNIT_TEST(ExportSkipsDenyPermissions) {
+        EnvOptions().EnablePermissionsExport(true);
+        Env();
+        ui64 txId = 100;
+
+        TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        const TString reader = "reader@builtin";
+        NACLib::TDiffACL diffACL;
+        diffACL.AddAccess(NACLib::EAccessType::Deny, NACLib::SelectRow, reader, NACLib::InheritNone);
+        TestModifyACL(Runtime(), ++txId, "/MyRoot", "Table", diffACL.SerializeAsString(), /* newOwner */ "");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: ""
+              }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+
+        TestGetExport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(HasS3File("/permissions.pb"));
+        CheckPermissions(GetS3FileContent("/permissions.pb"), [](const auto& permissions) {
+            for (const auto& action : permissions.actions()) {
+                UNIT_ASSERT_C(!action.has_grant(), action.DebugString());
+            }
+        });
     }
 
     Y_UNIT_TEST(Checksums) {
@@ -4535,6 +5947,103 @@ partitioning_settings {
         const auto* permissionsChecksum = S3Mock().GetData().FindPtr("/permissions.pb.sha256");
         UNIT_ASSERT(permissionsChecksum);
         UNIT_ASSERT_VALUES_EQUAL(*permissionsChecksum, "b41fd8921ff3a7314d9c702dc0e71aace6af8443e0102add0432895c5e50a326 permissions.pb");
+    }
+
+    Y_UNIT_TEST(ShouldRecoverBackupEncodingBeforeAcceptance) {
+        EnvOptions().EnableChecksumsExport(false);
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(false);
+        Runtime().GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
+
+        TestCreateTable(Runtime(), 100, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        Env().TestWaitNotification(Runtime(), 100);
+        UpdateRow(Runtime(), "Table", 1, "value");
+
+        ui64 backupTxId = 0;
+        TActorId schemeShard;
+        auto observer =
+            Runtime().AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+                const auto& record = ev->Get()->Record;
+                if (record.TransactionSize()
+                    && record.GetTransaction(0).GetInternal()
+                    && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpBackup)
+                {
+                    UNIT_ASSERT_VALUES_EQUAL(backupTxId, 0);
+                    backupTxId = record.GetTxId();
+                    schemeShard = ev->Sender;
+                }
+            });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(
+            Runtime(), [&](const auto& ev) {
+                const auto& record = ev->Get()->Record;
+                return backupTxId
+                    && record.GetTxId() == backupTxId
+                    && record.GetStatus() == NKikimrScheme::StatusAccepted
+                    && ev->Recipient == schemeShard;
+            });
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> tasks(Runtime(), [&](const auto& ev) {
+            return backupTxId && ev->Get()->Record.GetTxId() == backupTxId;
+        });
+
+        constexpr ui64 exportId = 101;
+        TestExport(Runtime(), exportId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                destination_prefix: "encoded"
+                items { source_path: "/MyRoot/Table" }
+                compression: "zstd"
+                encryption_settings {
+                    encryption_algorithm: "AES-128-GCM"
+                    symmetric_key { key: "0123456789012345" }
+                }
+            }
+        )", S3Port()));
+        Runtime().WaitFor("backup acceptance and first shard task blocked", [&] {
+            return !replies.empty() && !tasks.empty();
+        });
+
+        const auto readBackupTx = [&](const auto& ev) {
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetTxId(), backupTxId);
+            NKikimrTxDataShard::TFlatSchemeTransaction tx;
+            UNIT_ASSERT(tx.ParseFromString(ev->Get()->GetTxBody()));
+            UNIT_ASSERT(tx.HasBackup());
+            return tx;
+        };
+        const auto initialTx = readBackupTx(tasks.front());
+        const auto& initialBackup = initialTx.GetBackup();
+        UNIT_ASSERT(initialBackup.HasCompression());
+        UNIT_ASSERT(initialBackup.HasEncryptionSettings());
+        UNIT_ASSERT(!initialBackup.GetEncryptionSettings().GetIV().empty());
+        UNIT_ASSERT(!initialBackup.GetComputeTableChecksum());
+
+        replies.Stop().clear();
+        tasks.clear();
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        Runtime().WaitFor("backup shard task re-proposed", [&] {
+            return !tasks.empty();
+        });
+        const auto recoveredTx = readBackupTx(tasks.front());
+        UNIT_ASSERT(recoveredTx.GetSeqNo().GetGeneration() > initialTx.GetSeqNo().GetGeneration());
+        const auto& recoveredBackup = recoveredTx.GetBackup();
+        UNIT_ASSERT(
+            recoveredBackup.GetCompression().SerializeAsString()
+            == initialBackup.GetCompression().SerializeAsString());
+        UNIT_ASSERT(
+            recoveredBackup.GetEncryptionSettings().SerializeAsString()
+            == initialBackup.GetEncryptionSettings().SerializeAsString());
+        UNIT_ASSERT(!recoveredBackup.GetComputeTableChecksum());
+
+        tasks.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot");
+        CheckHasAllS3Files({ "/encoded/001/data_00.csv.zst.enc", "/encoded/export_complete.json" });
+        CheckNoSuchS3Files({ "/encoded/001/data_00.csv", "/encoded/001/table_checksum.json" });
     }
 
     Y_UNIT_TEST(ChecksumsWithCompression) {
@@ -4704,6 +6213,303 @@ state: STATE_ENABLED
         gen.Check();
     }
 
+    Y_UNIT_TEST_TWIN(RestoreStaticChangefeedPartitionCount, utf8Key) {
+        Env();
+        auto& flags = Runtime().GetAppData().FeatureFlags;
+        flags.SetEnableChangefeedsExport(true);
+        flags.SetEnableChangefeedsImport(true);
+
+        ui64 txId = 100;
+        TStringBuilder table;
+        table << Sprintf(R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "%s" }
+            KeyColumnNames: ["key"]
+            PartitionConfig {
+                PartitioningPolicy { MinPartitionsCount: 5 }
+            }
+        )", utf8Key ? "Utf8" : "Int64");
+        for (ui32 i = 1; i < 15; ++i) {
+            table << Sprintf(R"(SplitBoundary { KeyPrefix { Tuple { Optional { %s } } } })",
+                (utf8Key ? Sprintf(R"(Text: "%02u")", i) : Sprintf("Int64: %u", i)).c_str());
+        }
+        TestCreateTable(Runtime(), ++txId, "/MyRoot", table);
+        Env().TestWaitNotification(Runtime(), txId);
+        TestCreateCdcStream(Runtime(), ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+                Name: "feed"
+                Mode: ECdcStreamModeUpdate
+                Format: ECdcStreamFormatJson
+                State: ECdcStreamStateReady
+            }
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        const auto shards = GetTableShards(Runtime(), TTestTxConfig::SchemeShard, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 15);
+        NKikimrSchemeOp::TSplitMergeTablePartitions merge;
+        for (ui32 i = 0; i < 11; ++i) {
+            merge.AddSourceTabletId(shards[i]);
+        }
+        TestSplitTable(Runtime(), ++txId, "/MyRoot/Table", merge.DebugString());
+        Env().TestWaitNotification(Runtime(), txId);
+        UNIT_ASSERT_VALUES_EQUAL(GetTableShards(Runtime(), TTestTxConfig::SchemeShard, "/MyRoot/Table").size(), 5);
+
+        const auto source = DescribePrivatePath(Runtime(), "/MyRoot/Table/feed/streamImpl", true);
+        const auto& original = source.GetPathDescription().GetPersQueueGroup();
+        UNIT_ASSERT_VALUES_EQUAL(original.PartitionsSize(), 15);
+
+        TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_path: "/MyRoot/Table" destination_prefix: "Backup" }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetExport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        Ydb::Topic::DescribeTopicResult exportedTopic;
+        const auto content = GetS3FileContent("/Backup/feed/topic_description.pb");
+        UNIT_ASSERT_C(google::protobuf::TextFormat::ParseFromString(content, &exportedTopic), content);
+        const auto& partitioning = exportedTopic.partitioning_settings();
+        UNIT_ASSERT_VALUES_EQUAL(partitioning.min_active_partitions(), 15);
+        UNIT_ASSERT_VALUES_EQUAL(partitioning.auto_partitioning_settings().strategy(),
+            Ydb::Topic::AUTO_PARTITIONING_STRATEGY_DISABLED);
+
+        UNIT_ASSERT_VALUES_EQUAL(exportedTopic.partitions_size(), original.PartitionsSize());
+        for (int i = 0; i < exportedTopic.partitions_size(); ++i) {
+            const auto& saved = exportedTopic.partitions(i);
+            const auto& partition = original.GetPartitions(i);
+            UNIT_ASSERT_VALUES_EQUAL(saved.partition_id(), partition.GetPartitionId());
+            UNIT_ASSERT_VALUES_EQUAL(saved.key_range().from_bound(), partition.GetKeyRange().GetFromBound());
+            UNIT_ASSERT_VALUES_EQUAL(saved.key_range().to_bound(), partition.GetKeyRange().GetToBound());
+        }
+
+        TestImport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_prefix: "Backup" destination_path: "/MyRoot/Restored" }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetImport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        UNIT_ASSERT_VALUES_EQUAL(GetTableShards(Runtime(), TTestTxConfig::SchemeShard, "/MyRoot/Restored").size(), 5);
+        const auto restored = DescribePrivatePath(Runtime(), "/MyRoot/Restored/feed/streamImpl", true);
+        const auto& topic = restored.GetPathDescription().GetPersQueueGroup();
+        UNIT_ASSERT_VALUES_EQUAL(topic.GetTotalGroupCount(), 15);
+        UNIT_ASSERT_VALUES_EQUAL(topic.GetPartitions().size(), 15);
+        const auto& config = topic.GetPQTabletConfig();
+        UNIT_ASSERT(!config.HasPartitionStrategy());
+        UNIT_ASSERT_VALUES_EQUAL(config.PartitionKeySchemaSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionKeySchema(0).SerializeAsString(),
+            original.GetPQTabletConfig().GetPartitionKeySchema(0).SerializeAsString());
+        for (size_t i = 0; i < topic.PartitionsSize(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(topic.GetPartitions(i).GetKeyRange().SerializeAsString(),
+                original.GetPartitions(i).GetKeyRange().SerializeAsString());
+        }
+
+        bool delivered = false;
+        auto observer = Runtime().template AddObserver<NPQ::TEvPartitionWriter::TEvWriteResponse>([&](auto& ev) {
+            const auto& response = *ev->Get();
+            if (response.IsSuccess() && response.Record.GetPartitionResponse().CmdWriteResultSize() == 1) {
+                delivered = true;
+            }
+        });
+        const i64 numericKey = 0;
+        const TCell key = utf8Key ? TCell("00", 2) : TCell::Make(numericKey);
+        WriteOp(Runtime(), TTestTxConfig::SchemeShard, ++txId, "/MyRoot/Restored", 0,
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT, {1}, TSerializedCellMatrix({key}, 1, 1), true);
+        Runtime().WaitFor("CDC write to the restored topic", [&] { return delivered; }, TDuration::Seconds(30));
+    }
+
+    Y_UNIT_TEST(SourceDatabaseRecordedForRowTable) {
+        auto request = Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: ""
+              }
+            }
+        )", S3Port());
+
+        Run(Runtime(), Env(), TVector<TString>{
+            R"(
+                Name: "Table"
+                Columns { Name: "key" Type: "Utf8" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+            )",
+        }, request, Ydb::StatusIds::SUCCESS);
+
+        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
+        UNIT_ASSERT_VALUES_EQUAL(metadata.GetSourceDatabase(), "/MyRoot");
+    }
+
+    // A feed created after the copy but before the backup reads the source description is in that
+    // description, yet did not exist when the data was copied, so it must not count.
+    Y_UNIT_TEST(AsyncReplicationFeedCreatedAfterCopyIsExcluded) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
+        ui64 txId = 100;
+        TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Utf8" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        // The transfer's txId is allocated only after the copy completes, and the backup is built
+        // from the source description after that.
+        bool copied = false;
+        auto copies = Runtime().AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            if (ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables) {
+                copied = true;
+            }
+        });
+        TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> transfers(Runtime(), [&](auto&) {
+            return copied;
+        });
+
+        const ui64 exportId = ++txId;
+        TestExport(Runtime(), exportId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: ""
+              }
+            }
+        )", S3Port()));
+        Runtime().WaitFor("transfer txId", [&] { return !transfers.empty(); });
+
+        TestCreateCdcStream(Runtime(), ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+                Name: "late_feed"
+                Mode: ECdcStreamModeUpdate
+                Format: ECdcStreamFormatJson
+                State: ECdcStreamStateReady
+                UserAttributes { Key: "__async_replication" Value: "true" }
+            }
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        transfers.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot");
+
+        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
+        const auto& feeds = metadata.GetAsyncReplicationFeeds();
+        UNIT_ASSERT(feeds);
+        UNIT_ASSERT_C(feeds->empty(), "a feed created after the copy does not cover it");
+    }
+
+    // An exported index implementation table records its own feeds, in the parent's index list.
+    Y_UNIT_TEST(IndexAsyncReplicationFeedsRecordedInMetadata) {
+        EnvOptions().EnableIndexMaterialization(true);
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
+        ui64 txId = 100;
+        TestCreateIndexedTable(Runtime(), ++txId, "/MyRoot", R"(
+            TableDescription {
+              Name: "Table"
+              Columns { Name: "key" Type: "Uint64" }
+              Columns { Name: "value" Type: "Utf8" }
+              KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+              Name: "index"
+              KeyColumnNames: ["value"]
+            }
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        TestCreateCdcStream(Runtime(), ++txId, "/MyRoot/Table/index", R"(
+            TableName: "indexImplTable"
+            StreamDescription {
+                Name: "index_feed"
+                Mode: ECdcStreamModeUpdate
+                Format: ECdcStreamFormatJson
+                State: ECdcStreamStateReady
+                UserAttributes { Key: "__async_replication" Value: "true" }
+            }
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              include_index_data: true
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: ""
+              }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetExport(Runtime(), txId, "/MyRoot");
+
+        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
+        UNIT_ASSERT(metadata.GetAsyncReplicationFeeds());
+        UNIT_ASSERT(metadata.GetAsyncReplicationFeeds()->empty());
+        const auto& indexes = metadata.GetIndexes();
+        UNIT_ASSERT(indexes);
+        UNIT_ASSERT_VALUES_EQUAL(indexes->size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(indexes->at(0).ImplTablePrefix, "index/indexImplTable");
+        const auto& feeds = indexes->at(0).AsyncReplicationFeeds;
+        UNIT_ASSERT(feeds);
+        UNIT_ASSERT_VALUES_EQUAL(feeds->size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(feeds->at(0).Name, "index_feed");
+    }
+
+    Y_UNIT_TEST_FLAG(AsyncReplicationFeedsRecordedInMetadata, TableChecksum) {
+        TExportFixture fixture;
+        NUnitTest::TTestContext context;
+        Y_DEFER {
+            fixture.TearDown(context);
+        };
+        fixture.AsyncReplicationFeedsRecordedInMetadata(TableChecksum);
+    }
+
+    Y_UNIT_TEST(NoAsyncReplicationFeedsIsRecordedAsKnownEmpty) {
+        auto request = Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: ""
+              }
+            }
+        )", S3Port());
+
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
+
+        Run(Runtime(), Env(), TVector<TString>{
+            R"(
+                Name: "Table"
+                Columns { Name: "key" Type: "Utf8" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+            )",
+        }, request, Ydb::StatusIds::SUCCESS);
+
+        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
+        const auto& feeds = metadata.GetAsyncReplicationFeeds();
+        UNIT_ASSERT_C(feeds, "known-and-empty must be distinguishable from unknown");
+        UNIT_ASSERT(feeds->empty());
+    }
+
     Y_UNIT_TEST(SchemaMapping) {
         RunS3({
             R"(
@@ -4739,6 +6545,124 @@ state: STATE_ENABLED
         UNIT_ASSERT(HasS3File("/my_export/Table1/scheme.pb"));
         UNIT_ASSERT(HasS3File("/my_export/table2_prefix/scheme.pb"));
         UNIT_ASSERT_STRINGS_EQUAL(GetS3FileContent("/my_export/metadata.json"), "{\"kind\":\"SimpleExportV0\",\"checksum\":\"sha256\"}");
+    }
+
+    Y_UNIT_TEST_TWIN(SchemaMappingCollisionRejected, ExplicitDestinations) {
+        auto request = PrepareSchemaMappingCollisionExport();
+        if (!ExplicitDestinations) {
+            for (auto& item : *request.MutableExportToS3Settings()->mutable_items()) {
+                item.clear_destination_prefix();
+            }
+        }
+        AsyncExport(Runtime(), 1000, "/MyRoot", request.DebugString());
+        TAutoPtr<IEventHandle> handle;
+        const auto* response = Runtime().template GrabEdgeEvent<TEvExport::TEvCreateExportResponse>(handle);
+        const auto& entry = response->Record.GetResponse().GetEntry();
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetStatus(), Ydb::StatusIds::BAD_REQUEST);
+        const TString issues = entry.ShortDebugString();
+        UNIT_ASSERT_STRING_CONTAINS(issues, "/MyRoot/Table");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "/MyRoot/Tab/MyRoot/Table");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "both map to backup path");
+        TestGetExport(Runtime(), 1000, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+        UNIT_ASSERT(S3Mock().GetData().empty());
+    }
+
+    Y_UNIT_TEST(SchemaMappingCollisionWithoutCommonDestination) {
+        auto request = PrepareSchemaMappingCollisionExport();
+        request.MutableExportToS3Settings()->clear_destination_prefix();
+        TestExport(Runtime(), 1000, "/MyRoot", request.DebugString());
+        Env().TestWaitNotification(Runtime(), 1000);
+        TestGetExport(Runtime(), 1000, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(HasS3File("/a/scheme.pb"));
+        UNIT_ASSERT(HasS3File("/b/scheme.pb"));
+    }
+
+    Y_UNIT_TEST_TWIN(SchemaMappingInvalidPersistedExportCancelled, RootObject) {
+        auto request = PrepareSchemaMappingCollisionExport();
+        Runtime().UpdateCurrentTime(TInstant::Now());
+        auto& settings = *request.MutableExportToS3Settings();
+        if (RootObject) {
+            settings.mutable_items()->RemoveLast();
+        }
+        // Persist a valid export, then replace its settings to model an operation
+        // accepted by an older binary before source-path validation was added.
+        settings.set_source_path("/MyRoot");
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletionResult> completion(Runtime());
+        const ui64 exportId = 1000;
+        TestExport(Runtime(), exportId, "/MyRoot", request.DebugString());
+        Runtime().WaitFor("export directory creation", [&] { return !completion.empty(); });
+
+        settings.set_source_path(RootObject ? "/MyRoot/Table" : "/MyRoot/Tab");
+        TStringStream escapedSettings;
+        NYql::EscapeArbitraryAtom(settings.SerializeAsString(), '"', &escapedSettings);
+        LocalMiniKQL(Runtime(), TTestTxConfig::SchemeShard, Sprintf(R"(
+            (
+                (let key '('('Id (Uint64 '%lu))))
+                (let update '('('Settings (String '%s))))
+                (return (AsList (UpdateRow 'Exports key update)))
+            )
+        )", exportId, escapedSettings.Str().c_str()));
+
+        completion.Stop();
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        Env().TestWaitNotification(Runtime(), exportId);
+        const auto checkCancelled = [&] {
+            const auto response = TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+            const auto& entry = response.GetResponse().GetEntry();
+            UNIT_ASSERT_VALUES_EQUAL(entry.GetProgress(), Ydb::Export::ExportProgress::PROGRESS_CANCELLED);
+            UNIT_ASSERT_STRING_CONTAINS(entry.ShortDebugString(),
+                RootObject ? "equals the export source_path" : "both map to backup path");
+            UNIT_ASSERT(entry.HasEndTime());
+            UNIT_ASSERT(S3Mock().GetData().empty());
+        };
+        checkCancelled();
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        checkCancelled();
+    }
+
+    Y_UNIT_TEST(SchemaMappingSourcePathBoundary) {
+        const TString sourceRoot = "/MyRoot/Tab";
+        const TString objectPath = "MyRoot/Table";
+        RunS3({R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Utf8" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )"}, TStringBuilder() << R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              source_path: ")" << sourceRoot << R"("
+              destination_prefix: "backup"
+              items {
+                source_path: "/MyRoot/Table"
+              }
+            }
+        )", Ydb::StatusIds::SUCCESS, false);
+
+        NBackup::TSchemaMapping mapping;
+        TString error;
+        UNIT_ASSERT_C(mapping.Deserialize(GetS3FileContent("/backup/SchemaMapping/mapping.json"), error), error);
+        UNIT_ASSERT_VALUES_EQUAL(mapping.Items.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(mapping.Items[0].ObjectPath, objectPath);
+        UNIT_ASSERT_VALUES_EQUAL(mapping.Items[0].ExportPrefix, objectPath);
+        UNIT_ASSERT(HasS3File(TStringBuilder() << "/backup/" << objectPath << "/scheme.pb"));
+        UNIT_ASSERT(HasS3File(TStringBuilder() << "/backup/" << objectPath << "/data_00.csv"));
+
+        const ui64 importId = 1000;
+        TestImport(Runtime(), importId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              source_prefix: "backup"
+              destination_path: "/MyRoot/Restored"
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), importId);
+        TestGetImport(Runtime(), importId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        TestDescribeResult(DescribePath(Runtime(), TStringBuilder() << "/MyRoot/Restored/" << objectPath), {
+            NLs::PathExist,
+        });
     }
 
     Y_UNIT_TEST(SchemaMappingEncryption) {
@@ -4819,76 +6743,13 @@ state: STATE_ENABLED
         )", Ydb::StatusIds::CANCELLED);
     }
 
-    Y_UNIT_TEST(EncryptedExport) {
-        RunS3({
-            R"(
-                Name: "Table1"
-                Columns { Name: "key" Type: "Uint32" }
-                Columns { Name: "value" Type: "Utf8" }
-                KeyColumnNames: ["key"]
-                UniformPartitionsCount: 2
-            )",
-            R"(
-                Name: "Table2"
-                Columns { Name: "key" Type: "Uint32" }
-                Columns { Name: "value" Type: "Utf8" }
-                KeyColumnNames: ["key"]
-                UniformPartitionsCount: 2
-            )",
-        }, R"(
-            ExportToS3Settings {
-              endpoint: "localhost:%d"
-              scheme: HTTP
-              destination_prefix: "my_export"
-              items {
-                source_path: "/MyRoot/Table1"
-              }
-              items {
-                source_path: "/MyRoot/Table2"
-              }
-              encryption_settings {
-                encryption_algorithm: "AES-128-GCM"
-                symmetric_key {
-                    key: "0123456789012345"
-                }
-              }
-            }
-        )");
-
-        CheckHasAllS3Files({
-            "/my_export/metadata.json",
-            "/my_export/SchemaMapping/metadata.json.enc",
-            "/my_export/SchemaMapping/mapping.json.enc",
-            "/my_export/001/scheme.pb.enc",
-            "/my_export/001/data_00.csv.enc",
-            "/my_export/001/data_01.csv.enc",
-            "/my_export/002/scheme.pb.enc",
-            "/my_export/002/data_00.csv.enc",
-            "/my_export/002/data_01.csv.enc",
-        });
-
-        THashSet<TString> ivs;
-        for (auto [key, content] : S3Mock().GetData()) {
-            const bool completionMarker = key.EndsWith("/data_complete.json") || key.EndsWith("/export_complete.json");
-            const bool readableMetadata = key == "/my_export/metadata.json" || key.EndsWith(".sha256");
-            if (readableMetadata || completionMarker) {
-                continue;
-            }
-
-            // Backup metadata, checksums, and completion markers are readable without a key.
-            UNIT_ASSERT_C(key.EndsWith(".enc"), key);
-
-            // Check that we can decrypt content with our key (== it is really encrypted with our key)
-            TBuffer decryptedData;
-            NBackup::TEncryptionIV iv;
-            UNIT_ASSERT_NO_EXCEPTION_C(std::tie(decryptedData, iv) = NBackup::TEncryptedFileDeserializer::DecryptFullFile(
-                NBackup::TEncryptionKey("0123456789012345"),
-                TBuffer(content.data(), content.size())
-            ), key);
-
-            // All ivs are unique
-            UNIT_ASSERT_C(ivs.insert(iv.GetBinaryString()).second, key);
-        }
+    Y_UNIT_TEST_FLAG(EncryptedExport, TableChecksum) {
+        TExportFixture fixture;
+        NUnitTest::TTestContext context;
+        Y_DEFER {
+            fixture.TearDown(context);
+        };
+        fixture.EncryptedExport(TableChecksum);
     }
 
     Y_UNIT_TEST(AutoDropping) {
@@ -4941,8 +6802,457 @@ state: STATE_ENABLED
         }, request, Ydb::StatusIds::SUCCESS, "/MyRoot", false, "", "", {}, true);
     }
 
+    Y_UNIT_TEST(KesusExportToS3) {
+        TestKesusExport(false, false, false);
+    }
+
+    Y_UNIT_TEST(KesusEmptyExportToS3) {
+        TestKesusExport(false, true, false);
+    }
+
+    Y_UNIT_TEST(KesusEncryptedExportToS3) {
+        TestKesusExport(false, false, true);
+    }
+
+    Y_UNIT_TEST(KesusEmptyEncryptedExportToS3) {
+        TestKesusExport(false, true, true);
+    }
+
+    Y_UNIT_TEST(KesusExportToFs) {
+        TestKesusExport(true, false, false);
+    }
+
+    Y_UNIT_TEST(KesusEmptyExportToFs) {
+        TestKesusExport(true, true, false);
+    }
+
+    Y_UNIT_TEST(KesusEncryptedExportToFs) {
+        TestKesusExport(true, false, true);
+    }
+
+    Y_UNIT_TEST(KesusEmptyEncryptedExportToFs) {
+        TestKesusExport(true, true, true);
+    }
+
+    Y_UNIT_TEST(KesusExportIcbToS3) {
+        TestKesusExportIcb(false);
+    }
+
+    Y_UNIT_TEST(KesusExportIcbToFs) {
+        TestKesusExportIcb(true);
+    }
+
+    Y_UNIT_TEST(KesusExportToYtIsRejected) {
+        Env();
+        CreateExportKesus();
+        TestExport(Runtime(), 101, "/MyRoot", R"(
+            ExportToYtSettings {
+                host: "localhost"
+                items { source_path: "/MyRoot/Coordination" destination_path: "//coordination" }
+            }
+        )", "", "", Ydb::StatusIds::BAD_REQUEST);
+    }
+
+    Y_UNIT_TEST(KesusRebootReplacesResourcesWithEmptySet) {
+        TestKesusRebootChangesResources(true);
+    }
+
+    Y_UNIT_TEST(KesusRebootReplacesResourceList) {
+        TestKesusRebootChangesResources(false);
+    }
+
+    Y_UNIT_TEST(KesusFsRebootKeepsResourceAndSemaphoreFilesSeparate) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableFsBackups(true);
+        const ui64 tabletId = CreateExportKesus();
+        AddExportKesusSemaphore(tabletId, "lock", 1, "data");
+
+        TTempDir tempDir;
+        NKikimrExport::TCreateExportRequest request;
+        auto* settings = request.MutableExportToFsSettings();
+        settings->set_base_path(tempDir.Path());
+        auto* item = settings->add_items();
+        item->set_source_path("/MyRoot/Coordination");
+        item->set_destination_path("coordination");
+
+        TBlockEvents<NKikimr::NSchemeShard::TEvPrivate::TEvExportSchemeUploadResult> results(Runtime());
+        TestExport(Runtime(), 101, "/MyRoot", request.DebugString());
+        Runtime().WaitFor("Kesus files uploaded before reboot", [&] { return !results.empty(); });
+        UNIT_ASSERT(results.front()->Get()->Success);
+        auto readFile = [&](const TString& path) {
+            return TFileInput(TFsPath(tempDir.Path()) / "coordination" / path).ReadAll();
+        };
+        const TString oldSemaphore = readFile("semaphores/001/create_semaphore.pb");
+
+        // Using this resource path as a directory would collide with the semaphore file above.
+        AddExportKesusResource(tabletId, "semaphores");
+        AddExportKesusResource(tabletId, "semaphores/001", false);
+        AddExportKesusResource(tabletId, "semaphores/001/create_semaphore.pb", false);
+        results.Stop();
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        Env().TestWaitNotification(Runtime(), 101);
+        TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        const auto metadata = NBackup::TMetadata::Deserialize(readFile("metadata.json"));
+        const auto resources = ReadExportedKesusResources(metadata, readFile);
+        const TVector<TString> expectedPaths = {"semaphores", "semaphores/001", "semaphores/001/create_semaphore.pb"};
+        UNIT_ASSERT_VALUES_EQUAL(resources.size(), expectedPaths.size());
+        for (ui32 i = 0; i < resources.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(resources[i].resource_path(), expectedPaths[i]);
+            CheckExportedKesusResource(resources[i], i == 0);
+        }
+        const auto semaphores = ReadExportedKesusSemaphores(metadata, readFile);
+        UNIT_ASSERT_VALUES_EQUAL(semaphores.size(), 1);
+        CheckExportedKesusSemaphore(semaphores.front(), "lock", 1, "data");
+        UNIT_ASSERT_VALUES_EQUAL(readFile("semaphores/001/create_semaphore.pb"), oldSemaphore);
+
+        results.Unblock();
+        TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::SUCCESS);
+    }
+
+    Y_UNIT_TEST(KesusRetriesAfterTabletReboot) {
+        TestKesusReconnect(true);
+    }
+
+    Y_UNIT_TEST(KesusRetriesAfterConnectionFailure) {
+        TestKesusReconnect(false);
+    }
+
+    Y_UNIT_TEST(KesusSemaphoresRetriesAfterConnectionFailure) {
+        TestKesusReconnect<true>(false);
+    }
+
+    Y_UNIT_TEST(KesusSemaphoresRetriesAfterTabletReboot) {
+        TestKesusReconnect<true>(true);
+    }
+
+    Y_UNIT_TEST(KesusSemaphoresCancelStopsDescriber) {
+        TestKesusDescriberStops<true>(false);
+    }
+
+    Y_UNIT_TEST(KesusSemaphoresTimeoutStopsDescriber) {
+        TestKesusDescriberStops<true>(true);
+    }
+
+    Y_UNIT_TEST(KesusSemaphoresExportUsesSingleResponse) {
+        Env();
+        const ui64 tabletId = CreateExportKesus();
+        AddExportKesusSemaphore(tabletId, "A", 1);
+        AddExportKesusSemaphore(tabletId, "B", 2);
+        size_t requestCount = 0;
+        auto requests = Runtime().AddObserver<TEvKesus::TEvDescribeSemaphores>([&](auto&) {
+            ++requestCount;
+        });
+        TBlockEvents<TEvKesus::TEvDescribeSemaphoresResult> responses(Runtime());
+        TestExport(Runtime(), 101, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_path: "/MyRoot/Coordination" destination_prefix: "coordination" }
+            }
+        )", S3Port()));
+        Runtime().WaitFor("semaphore descriptions", [&] { return !responses.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(responses.front()->Get()->Record.SemaphoresSize(), 2);
+        UNIT_ASSERT(!HasS3File("/coordination/metadata.json"));
+
+        AddExportKesusSemaphore(tabletId, "C", 3);
+        responses.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), 101);
+        TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(requestCount, 1);
+        const auto semaphores = ReadExportedKesusSemaphores();
+        UNIT_ASSERT_VALUES_EQUAL(semaphores.size(), 2);
+        CheckExportedKesusSemaphore(semaphores[0], "A", 1);
+        CheckExportedKesusSemaphore(semaphores[1], "B", 2);
+    }
+
+    Y_UNIT_TEST(KesusConnectionFailuresRespectDeadline) {
+        namespace TEvPrivate = NKikimr::NSchemeShard::TEvPrivate;
+        Env();
+        const ui64 tabletId = CreateExportKesus();
+        TActorId describer;
+        TActorId lastPipe;
+        size_t attempts = 0;
+        TInstant started;
+        auto connected = Runtime().AddObserver<TEvTabletPipe::TEvClientConnected>([&](auto& ev) {
+            if (ev->Get()->TabletId == tabletId && ev->Get()->Status == NKikimrProto::OK) {
+                if (!attempts++) {
+                    started = Runtime().GetCurrentTime();
+                    describer = ev->GetRecipientRewrite();
+                    Runtime().EnableScheduleForActor(describer);
+                }
+                lastPipe = ev->Get()->ClientId;
+                Runtime().Send(new IEventHandle(describer, ev->Sender,
+                    new TEvTabletPipe::TEvClientConnected(tabletId, NKikimrProto::ERROR,
+                        lastPipe, {}, true, false, 0)), 0, true);
+                ev.Reset();
+            }
+        });
+        size_t resultCount = 0;
+        auto results = Runtime().AddObserver<TEvPrivate::TEvKesusResourcesDescribeResult>([&](auto& ev) {
+            ++resultCount;
+            UNIT_ASSERT(!ev->Get()->Success);
+            UNIT_ASSERT_STRING_CONTAINS(ev->Get()->Error, "Timed out");
+            UNIT_ASSERT(Runtime().GetCurrentTime() - started <= TDuration::Seconds(61));
+        });
+        TBlockEvents<TEvKesus::TEvDescribeQuoterResourcesResult> responses(Runtime());
+        TestExport(Runtime(), 101, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_path: "/MyRoot/Coordination" destination_prefix: "coordination" }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), 101);
+        TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT(attempts > 1);
+        UNIT_ASSERT_VALUES_EQUAL(resultCount, 1);
+        Runtime().WaitFor("Kesus describer and last failed pipe stopped", [&] {
+            return !Runtime().FindActor(describer) && !Runtime().FindActor(lastPipe);
+        });
+        responses.Stop().Unblock();
+        TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT(!HasS3File("/coordination/metadata.json"));
+    }
+
+    Y_UNIT_TEST(KesusSchemeShardRebootWhileWaitingForResources) {
+        namespace TEvPrivate = NKikimr::NSchemeShard::TEvPrivate;
+        Env();
+        const ui64 tabletId = CreateExportKesus();
+        AddExportKesusResource(tabletId, "A");
+
+        THashMap<TActorId, TActorId> pipeClients;
+        auto connected = Runtime().AddObserver<TEvTabletPipe::TEvClientConnected>([&](auto& ev) {
+            if (ev->Get()->TabletId == tabletId) {
+                pipeClients[ev->GetRecipientRewrite()] = ev->Get()->ClientId;
+            }
+        });
+        size_t resultCount = 0;
+        auto results = Runtime().AddObserver<TEvPrivate::TEvKesusResourcesDescribeResult>([&](auto& ev) {
+            ++resultCount;
+            UNIT_ASSERT_C(ev->Get()->Success, ev->Get()->Error);
+        });
+        TBlockEvents<TEvKesus::TEvDescribeQuoterResourcesResult> responses(Runtime());
+        TestExport(Runtime(), 101, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_path: "/MyRoot/Coordination" destination_prefix: "coordination" }
+            }
+        )", S3Port()));
+        Runtime().WaitFor("Kesus resources before SchemeShard reboot", [&] { return responses.size() == 1; });
+        const auto oldDescriber = responses.front()->GetRecipientRewrite();
+        const auto oldPipe = pipeClients.at(oldDescriber);
+        UNIT_ASSERT(Runtime().FindActor(oldDescriber));
+        UNIT_ASSERT(Runtime().FindActor(oldPipe));
+
+        AddExportKesusResource(tabletId, "B");
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        Runtime().WaitFor("new Kesus describer after SchemeShard reboot", [&] { return responses.size() == 2; });
+        const auto newDescriber = responses.back()->GetRecipientRewrite();
+        UNIT_ASSERT(newDescriber != oldDescriber);
+        Runtime().WaitFor("old Kesus describer and pipe stopped", [&] {
+            return !Runtime().FindActor(oldDescriber) && !Runtime().FindActor(oldPipe);
+        });
+        UNIT_ASSERT_VALUES_EQUAL(resultCount, 0);
+
+        responses.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), 101);
+        TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(resultCount, 1);
+        const auto resources = ReadExportedKesusResources();
+        UNIT_ASSERT_VALUES_EQUAL(resources.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(resources[0].resource_path(), "A");
+        UNIT_ASSERT_VALUES_EQUAL(resources[1].resource_path(), "B");
+    }
+
+    Y_UNIT_TEST(KesusDescribeFailureDoesNotExportEmptyResources) {
+        Env();
+        CreateExportKesus();
+        bool injected = false;
+        auto observer = Runtime().AddObserver<TEvKesus::TEvDescribeQuoterResourcesResult>([&](auto& ev) {
+            injected = true;
+            auto& record = ev->Get()->Record;
+            record.ClearResources();
+            record.MutableError()->SetStatus(Ydb::StatusIds::INTERNAL_ERROR);
+            record.MutableError()->AddIssues()->set_message("Injected Kesus describe failure");
+        });
+        TestExport(Runtime(), 101, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_path: "/MyRoot/Coordination" destination_prefix: "coordination" }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), 101);
+        TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT(injected);
+        UNIT_ASSERT(!HasS3File("/coordination/metadata.json"));
+    }
+
+    Y_UNIT_TEST(KesusLateTimeoutDoesNotRetryUpload) {
+        using namespace NKikimr::NWrappers::NExternalStorage;
+        namespace TEvPrivate = NKikimr::NSchemeShard::TEvPrivate;
+        Env();
+        AddExportKesusResource(CreateExportKesus(), "A");
+        TActorId describer;
+        auto resourcesObserver = Runtime().AddObserver<TEvPrivate::TEvKesusResourcesDescribeResult>([&](auto& ev) {
+            describer = ev->Sender;
+        });
+        TBlockEvents<TEvPutObjectRequest> requests(Runtime(), [](auto& ev) {
+            return TString(ev->Get()->Request.GetKey()).EndsWith("create_coordination_node.pb");
+        });
+        TestExport(Runtime(), 101, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_path: "/MyRoot/Coordination" destination_prefix: "coordination" }
+            }
+        )", S3Port()));
+        Runtime().WaitFor("first Kesus file upload", [&] { return !requests.empty(); });
+        UNIT_ASSERT(describer);
+        UNIT_ASSERT(!Runtime().FindActor(describer));
+
+        bool timeoutDelivered = false;
+        auto timeoutObserver = Runtime().AddObserver<TEvPrivate::TEvExportKesusTimeout>([&](auto& ev) {
+            UNIT_ASSERT_VALUES_EQUAL(ev->GetRecipientRewrite(), describer);
+            timeoutDelivered = true;
+        });
+        Runtime().Send(new IEventHandle(describer, Runtime().AllocateEdgeActor(),
+            new TEvPrivate::TEvExportKesusTimeout()), 0, true);
+        Runtime().WaitFor("late timeout addressed to the finished Kesus describer", [&] { return timeoutDelivered; });
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
+        THashMap<TString, size_t> putCounts;
+        auto putObserver = Runtime().AddObserver<TEvPutObjectRequest>([&](auto& ev) {
+            ++putCounts[TString(ev->Get()->Request.GetKey())];
+        });
+        requests.Stop().Unblock();
+
+        Env().TestWaitNotification(Runtime(), 101);
+        TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(HasS3File("/coordination/create_coordination_node.pb"));
+        UNIT_ASSERT(HasS3File("/coordination/rate_limiter_resources/001/create_rate_limiter.pb"));
+        for (const auto& [key, count] : putCounts) {
+            UNIT_ASSERT_VALUES_EQUAL_C(count, 1, key);
+        }
+    }
+
+    Y_UNIT_TEST(KesusCancelStopsResourcesDescriber) {
+        TestKesusDescriberStops(false);
+    }
+
+    Y_UNIT_TEST(KesusTimeoutStopsResourcesDescriber) {
+        TestKesusDescriberStops(true);
+    }
+
+    Y_UNIT_TEST(KesusCancelWhileWaitingToRetry) {
+        TestKesusDescriberStops(false, true);
+    }
+
+    Y_UNIT_TEST(KesusTimeoutWhileWaitingToRetry) {
+        TestKesusDescriberStops(true, true);
+    }
+
+    Y_UNIT_TEST(KesusIgnoresResourcesFromUnexpectedActor) {
+        namespace TEvPrivate = NKikimr::NSchemeShard::TEvPrivate;
+        Env();
+        AddExportKesusResource(CreateExportKesus(), "A");
+        TBlockEvents<TEvPrivate::TEvKesusResourcesDescribeResult> results(Runtime());
+        TestExport(Runtime(), 101, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_path: "/MyRoot/Coordination" destination_prefix: "coordination" }
+            }
+        )", S3Port()));
+        Runtime().WaitFor("prepared Kesus resources", [&] { return !results.empty(); });
+        UNIT_ASSERT(results.front()->Get()->Success);
+        const auto uploader = results.front()->GetRecipientRewrite();
+
+        results.Stop();
+        Runtime().Send(new IEventHandle(uploader, Runtime().AllocateEdgeActor(),
+            new TEvPrivate::TEvKesusResourcesDescribeResult(false, {}, "Unexpected sender")), 0, true);
+        results.Unblock();
+
+        Env().TestWaitNotification(Runtime(), 101);
+        TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        const auto resources = ReadExportedKesusResources();
+        UNIT_ASSERT_VALUES_EQUAL(resources.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(resources[0].resource_path(), "A");
+    }
+
     Y_UNIT_TEST(TopicExport) {
       TestTopic();
+    }
+
+    Y_UNIT_TEST_TWIN(TopicReplicationConsumerExportImport, replication) {
+        Env();
+        ui64 txId = 100;
+        const TString attribute = "_ydb_replication_consumer";
+        const auto topic = NDescUT::TSimpleTopic(0, 2);
+        auto description = topic.GetPrivateProto();
+        auto* consumer = description.MutablePQTabletConfig()->MutableConsumers(1);
+        consumer->SetType(replication
+            ? NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION
+            : NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_STREAMING);
+        const auto replicationConsumer = consumer->GetName();
+
+        TestCreatePQGroup(Runtime(), ++txId, "/MyRoot", description.DebugString());
+        Env().TestWaitNotification(Runtime(), txId);
+        TestExport(Runtime(), ++txId, "/MyRoot", topic.GetExportRequest(S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetExport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        Ydb::Topic::CreateTopicRequest exported;
+        const auto content = GetS3FileContent(topic.GetPath());
+        UNIT_ASSERT_C(google::protobuf::TextFormat::ParseFromString(content, &exported), content);
+        const auto it = exported.attributes().find(attribute);
+        if (replication) {
+            UNIT_ASSERT_C(it != exported.attributes().end(), content);
+            UNIT_ASSERT_VALUES_EQUAL(it->second, replicationConsumer);
+        } else {
+            UNIT_ASSERT_C(it == exported.attributes().end(), content);
+        }
+
+        TestImport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items {
+                    source_prefix: "Topic_0"
+                    destination_path: "/MyRoot/RestoredTopic"
+                }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetImport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        const auto restored = DescribePath(Runtime(), "/MyRoot/RestoredTopic");
+        const auto& consumers = restored.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetConsumers();
+        UNIT_ASSERT_VALUES_EQUAL(consumers.size(), 2);
+        ui32 replicationConsumers = 0;
+        for (const auto& restoredConsumer : consumers) {
+            if (restoredConsumer.GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION) {
+                ++replicationConsumers;
+                UNIT_ASSERT_VALUES_EQUAL(restoredConsumer.GetName(), replicationConsumer);
+            } else {
+                UNIT_ASSERT_C(restoredConsumer.GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_STREAMING,
+                    restoredConsumer.DebugString());
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(replicationConsumers, replication ? 1 : 0);
+    }
+
+    Y_UNIT_TEST(TopicWriteAvailableExportImport) {
+        TestTopicWriteModeExportImport(NKikimrPQ::TPQTabletConfig::WRITE_AVAILABLE);
+    }
+
+    Y_UNIT_TEST(TopicWriteUnavailableExportImport) {
+        TestTopicWriteModeExportImport(NKikimrPQ::TPQTabletConfig::WRITE_UNAVAILABLE);
+    }
+
+    Y_UNIT_TEST(TopicWriteProhibitedExportImport) {
+        TestTopicWriteModeExportImport(NKikimrPQ::TPQTabletConfig::WRITE_PROHIBITED);
     }
 
     Y_UNIT_TEST(TopicWithPermissionsExport) {
@@ -4957,16 +7267,17 @@ state: STATE_ENABLED
       TestTopic(true, 5, 4);
     }
 
-    Y_UNIT_TEST(SystemViewWithPermissionsExport) {
+    Y_UNIT_TEST_TWIN(SystemViewWithPermissionsExport, InterruptInheritance) {
         Env();
         ui64 txId = 100;
-
-        Runtime().GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
 
         TestLs(Runtime(), "/MyRoot/.sys/partition_stats", false, NLs::PathExist);
 
         NACLib::TDiffACL diffACL;
         diffACL.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericUse, "user0@builtin");
+        if (InterruptInheritance) {
+            diffACL.SetInterruptInheritance(true);
+        }
         TestModifyACL(Runtime(), ++txId, "/MyRoot/.sys", "partition_stats", diffACL.SerializeAsString(), "user0@builtin");
         Env().TestWaitNotification(Runtime(), txId);
 
@@ -4995,7 +7306,7 @@ state: STATE_ENABLED
             TStringBuilder() << "\nExpected:\n\n" << sysviewDescExpected << "\n\nActual:\n\n" << sysviewDesc);
 
         const auto permissions = GetS3FileContent("/partition_stats/permissions.pb");
-        CheckPermissions(permissions, CreateProtoComparator(R"(
+        CheckPermissions(permissions, CreateProtoComparator(Sprintf(R"(
             actions {
               change_owner: "user0@builtin"
             }
@@ -5005,7 +7316,38 @@ state: STATE_ENABLED
                 permission_names: "ydb.generic.use"
               }
             }
-        )"));
+            %s
+        )", InterruptInheritance ? "interrupt_inheritance: true" : "")));
+    }
+
+    Y_UNIT_TEST(SystemViewExportIcb) {
+        Env();
+        ui64 txId = 100;
+
+        auto& controls = Runtime().GetAppData().Icb->BackupControls.S3Controls;
+        UNIT_ASSERT_VALUES_EQUAL(controls.EnableSysViewPermissionsExport.AtomicLoad()->Get(), 1);
+        TControlBoard::SetValue(0, controls.EnableSysViewPermissionsImport);
+
+        const auto request = NDescUT::TExportRequest(S3Port(), {
+            R"(
+                items {
+                    source_path: "/MyRoot/.sys/partition_stats"
+                    destination_prefix: "/partition_stats"
+                }
+            )",
+        });
+
+        TControlBoard::SetValue(0, controls.EnableSysViewPermissionsExport);
+        TestExport(Runtime(), ++txId, "/MyRoot", request.GetRequest(), "", "", Ydb::StatusIds::BAD_REQUEST);
+
+        TControlBoard::SetValue(1, controls.EnableSysViewPermissionsExport);
+        TestExport(Runtime(), ++txId, "/MyRoot", request.GetRequest());
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetExport(Runtime(), txId, "/MyRoot");
+        UNIT_ASSERT(HasS3File("/partition_stats/system_view.pb"));
+
+        TControlBoard::SetValue(0, controls.EnableSysViewPermissionsExport);
+        TestExport(Runtime(), ++txId, "/MyRoot", request.GetRequest(), "", "", Ydb::StatusIds::BAD_REQUEST);
     }
 
     Y_UNIT_TEST(ExportTableWithUniqueIndex) {
@@ -5215,9 +7557,20 @@ state: STATE_ENABLED
         };
         checkMarker("/data_complete.json");
         checkMarker("/export_complete.json");
+        const bool materialized = indexType != NKikimrSchemeOp::EIndexTypeGlobalAsync;
+        const auto metadata = NBackup::TMetadata::Deserialize(s3Mock.GetData().at("/metadata.json"));
+        UNIT_ASSERT(metadata.GetIndexes());
+        UNIT_ASSERT_VALUES_EQUAL(metadata.GetIndexes()->empty(), !materialized);
         for (const auto implTable : NTableIndex::GetImplTables(indexType, indexColumns)) {
-            UNIT_ASSERT(s3Mock.GetData().FindPtr(TStringBuilder() << "/index/" << implTable << "/scheme.pb"));
-            checkMarker(TStringBuilder() << "/index/" << implTable << "/data_complete.json");
+            const TString prefix = TStringBuilder() << "/index/" << implTable << "/";
+            if (materialized) {
+                UNIT_ASSERT(s3Mock.GetData().FindPtr(prefix + "scheme.pb"));
+                checkMarker(prefix + "data_complete.json");
+            } else {
+                for (const auto& [key, value] : s3Mock.GetData()) {
+                    UNIT_ASSERT_C(!key.StartsWith(prefix), key);
+                }
+            }
         }
 
         // Round-trip: import back and verify impl tables exist on the imported table.
@@ -5323,6 +7676,148 @@ state: STATE_ENABLED
         )");
     }
 
+    void AsyncIndexExport(TTestEnv& env, TTestBasicRuntime& runtime, TS3Mock& s3Mock, ui16 port,
+            bool encrypted, bool syncIndex, bool legacyBloom = false) {
+        ui64 txId = 100;
+        runtime.GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
+        const TString syncIndexDesc = syncIndex ? R"(
+            IndexDescription {
+              Name: "z_sync"
+              KeyColumnNames: ["value"]
+              Type: EIndexTypeGlobal
+            }
+        )" : "";
+        const TString legacyBloomDesc = legacyBloom ? R"(
+            IndexDescription {
+              Name: "idx_bloom_1"
+              KeyColumnNames: ["key"]
+              Type: EIndexTypeLocalBloomFilter
+              State: EIndexStateReady
+              BloomFilterDescription { FalsePositiveProbability: 0.05 }
+            }
+        )" : "";
+        const auto schema = Sprintf(R"(
+            TableDescription {
+              Name: "Table"
+              Columns { Name: "key" Type: "Uint64" }
+              Columns { Name: "value" Type: "Utf8" }
+              KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+              Name: "a_async"
+              KeyColumnNames: ["value"]
+              Type: EIndexTypeGlobalAsync
+            }
+            %s
+            %s
+        )", legacyBloomDesc.c_str(), syncIndexDesc.c_str());
+        if (legacyBloom) {
+            runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(CreateIndexedTableRequest(++txId, "/MyRoot", schema)));
+            TestModificationResult(runtime, txId);
+        } else {
+            TestCreateIndexedTable(runtime, ++txId, "/MyRoot", schema);
+        }
+        env.TestWaitNotification(runtime, txId);
+
+        const TString encryptionSettings = encrypted ? R"(
+            encryption_settings {
+              encryption_algorithm: "AES-128-GCM"
+              symmetric_key { key: "0123456789012345" }
+            }
+        )" : "";
+        TestExport(runtime, ++txId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              include_index_data: true
+              source_path: "/MyRoot"
+              destination_prefix: "Backup"
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: "Table"
+              }
+              %s
+            }
+        )", port, encryptionSettings.c_str()));
+        env.TestWaitNotification(runtime, txId);
+        TestGetExport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        const auto readFile = [&](const TString& name) {
+            const auto& content = s3Mock.GetData().at("/Backup/Table/" + name + (encrypted ? ".enc" : ""));
+            if (!encrypted) {
+                return content;
+            }
+            const auto [data, iv] = NBackup::TEncryptedFileDeserializer::DecryptFullFile(
+                NBackup::TEncryptionKey("0123456789012345"), TBuffer(content.data(), content.size()));
+            return TString(data.Data(), data.Size());
+        };
+
+        // Keep index definitions, but only list and upload the synchronous index data.
+        Ydb::Table::CreateTableRequest scheme;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(readFile("scheme.pb"), &scheme));
+        UNIT_ASSERT_VALUES_EQUAL(scheme.indexes_size(), syncIndex ? 2 : 1);
+        const auto metadata = NBackup::TMetadata::Deserialize(readFile("metadata.json"));
+        UNIT_ASSERT(metadata.GetIndexes());
+        UNIT_ASSERT_VALUES_EQUAL(metadata.GetIndexes()->size(), syncIndex ? 1 : 0);
+        if (syncIndex) {
+            const auto& index = metadata.GetIndexes()->front();
+            UNIT_ASSERT_VALUES_EQUAL(index.ImplTablePrefix, "z_sync/indexImplTable");
+            UNIT_ASSERT_VALUES_EQUAL(index.ExportPrefix, encrypted ? "001" : "z_sync/indexImplTable");
+            readFile(index.ExportPrefix + "/scheme.pb");
+        }
+        for (const auto& [key, value] : s3Mock.GetData()) {
+            UNIT_ASSERT_C(!key.StartsWith("/Backup/Table/a_async/") && !key.StartsWith("/Backup/Table/002/"), key);
+            if (!syncIndex) {
+                UNIT_ASSERT_C(!key.StartsWith("/Backup/Table/001/"), key);
+            }
+        }
+
+        TestImport(runtime, ++txId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              index_population_mode: INDEX_POPULATION_MODE_IMPORT
+              source_prefix: "Backup"
+              destination_path: "/MyRoot/Restored"
+              %s
+            }
+        )", port, encryptionSettings.c_str()));
+        env.TestWaitNotification(runtime, txId);
+        TestGetImport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Restored/Table/a_async"), {
+            NLs::IndexType(NKikimrSchemeOp::EIndexTypeGlobalAsync),
+            NLs::IndexState(NKikimrSchemeOp::EIndexState::EIndexStateReady),
+        });
+        if (syncIndex) {
+            TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Restored/Table/z_sync"), {
+                NLs::IndexType(NKikimrSchemeOp::EIndexTypeGlobal),
+                NLs::IndexState(NKikimrSchemeOp::EIndexState::EIndexStateReady),
+            });
+        }
+    }
+
+    Y_UNIT_TEST(IndexMaterializationMixed) {
+        EnvOptions().EnableIndexMaterialization(true);
+        AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(), false, true);
+    }
+
+    Y_UNIT_TEST(IndexMaterializationAsyncEncrypted) {
+        EnvOptions().EnableIndexMaterialization(true);
+        AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(), true, false);
+    }
+
+    Y_UNIT_TEST(IndexMaterializationMixedEncrypted) {
+        EnvOptions().EnableIndexMaterialization(true);
+        AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(), true, true);
+    }
+
+    Y_UNIT_TEST_TWIN(IndexMaterializationWithLegacyBloom, Encrypted) {
+        EnvOptions().EnableIndexMaterialization(true);
+        AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(),
+            Encrypted, true /* syncIndex */, true /* legacyBloom */);
+    }
+
     Y_UNIT_TEST(IndexMaterializationGlobalVectorKmeansTree) {
         EnvOptions().EnableIndexMaterialization(true);
         IndexMaterialization(Env(), Runtime(), S3Mock(), S3Port(), true, R"(
@@ -5396,8 +7891,8 @@ state: STATE_ENABLED
         TTestEnv& env, TTestBasicRuntime& runtime, TS3Mock& s3Mock, ui16 s3Port,
         bool withRelevance, bool withRowId)
     {
-        runtime.SetLogPriority(NKikimrServices::EXPORT, NLog::PRI_TRACE);
-        runtime.SetLogPriority(NKikimrServices::IMPORT, NLog::PRI_TRACE);
+        TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::EXPORT, NLog::PRI_TRACE);
+        TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NLog::PRI_TRACE);
 
         ui64 txId = 100;
         auto expectedIndexType = withRelevance
@@ -5865,6 +8360,7 @@ WITH (
             PQTabletConfig {
                 RequireAuthRead: false
                 RequireAuthWrite: false
+                WriteMode: WRITE_PROHIBITED
                 AbcId: 123
                 AbcSlug: "abc_slug"
                 FederationAccount: "federation_account"
@@ -6036,6 +8532,9 @@ WITH (
         // RequireAuthWrite: false -> _allow_unauthenticated_write: true
         UNIT_ASSERT(attrs.contains("_allow_unauthenticated_write"));
         UNIT_ASSERT_VALUES_EQUAL(attrs.at("_allow_unauthenticated_write"), "true");
+
+        UNIT_ASSERT(attrs.contains("_write_mode"));
+        UNIT_ASSERT_VALUES_EQUAL(attrs.at("_write_mode"), "prohibited");
 
         UNIT_ASSERT(attrs.contains("_abc_id"));
         UNIT_ASSERT_VALUES_EQUAL(attrs.at("_abc_id"), "123");
@@ -6419,7 +8918,7 @@ CREATE EXTERNAL TABLE IF NOT EXISTS `ExternalTable` (
     Y_UNIT_TEST(ShouldNotCorruptEncryptedBufferOnRetry) {
         Env();
         Runtime().GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
-        Runtime().SetLogPriority(NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_DEBUG);
+        TTestEnv::SetVerboseLogPriority(Runtime(), NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_DEBUG);
         ui64 txId = 100;
 
         TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
@@ -6758,7 +9257,7 @@ CREATE EXTERNAL TABLE IF NOT EXISTS `ExternalTable` (
         Env();
         Runtime().GetAppData().FeatureFlags.SetEnableColumnTablesBackup(true);
         EnableParquetFormats(Runtime());
-        Runtime().SetLogPriority(NKikimrServices::TX_COLUMNSHARD, NActors::NLog::PRI_DEBUG);
+        TTestEnv::SetVerboseLogPriority(Runtime(), NKikimrServices::TX_COLUMNSHARD, NActors::NLog::PRI_DEBUG);
         ui64 txId = 100;
 
         TestCreateColumnTable(Runtime(), ++txId, "/MyRoot", R"(
@@ -6997,7 +9496,7 @@ CREATE EXTERNAL TABLE IF NOT EXISTS `ExternalTable` (
         Env();
         Runtime().GetAppData().FeatureFlags.SetEnableColumnTablesBackup(true);
         EnableParquetFormats(Runtime());
-        Runtime().SetLogPriority(NKikimrServices::TX_COLUMNSHARD, NActors::NLog::PRI_DEBUG);
+        TTestEnv::SetVerboseLogPriority(Runtime(), NKikimrServices::TX_COLUMNSHARD, NActors::NLog::PRI_DEBUG);
         ui64 txId = 100;
 
         TestCreateColumnTable(Runtime(), ++txId, "/MyRoot", R"(

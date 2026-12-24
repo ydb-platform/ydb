@@ -27,6 +27,7 @@
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/util/wildcard.h>
 #include <ydb/library/actors/interconnect/subscription_manager.h>
+#include <ydb/core/persqueue/public/metrics/metrics.h>
 #include <ydb/library/persqueue/topic_parser/topic_parser.h>
 
 #include <library/cpp/monlib/service/pages/templates.h>
@@ -166,7 +167,8 @@ public:
     TTabletMon(::NMonitoring::TDynamicCounterPtr counters, bool isFollower, TActorId dbWatcherActorId,
             bool dbCountersEnabled, bool detailedMetricsEnabled, const TActorContext& ctx)
         : Counters(GetServiceCounters(counters, isFollower ? "followers" : "tablets"))
-        , AllTypes(MakeIntrusive<TTabletCountersForTabletType>(Counters.Get(), "type", "all"))
+        // Keep per-node type=all counters available for cluster aggregation.
+        , AllTypes(MakeIntrusive<TTabletCountersForTabletType>(Counters.Get(), "type", "all", true /* memOnly */))
         , IsFollower(isFollower)
         , DbWatcherActorId(dbWatcherActorId)
         , DbCountersEnabled(dbCountersEnabled)
@@ -482,19 +484,7 @@ public:
         iterDbLabeled->Apply(tabletId, labeledCounters);
     }
 
-    void ForgetTablet(ui64 tabletId, TTabletTypes::EType tabletType, TPathId tenantPathId, ui32 followerId) {
-        AllTypes->Forget(tabletId, followerId);
-        // and now erase from every other path
-        auto iterTabletType = CountersByTabletType.find(tabletType);
-        if (iterTabletType != CountersByTabletType.end()) {
-            iterTabletType->second->Forget(tabletId, followerId);
-        }
-        // from db counters
-        if (auto itPath = CountersByPathId.find(tenantPathId); itPath != CountersByPathId.end()) {
-            itPath->second->Forget(tabletId, followerId, tabletType);
-        }
-        ForgetTabletDetailedMetrics(tabletId, followerId, tenantPathId);
-
+    void ForgetLabeledCounters(ui64 tabletId, TTabletTypes::EType tabletType) {
         for (auto iter = LabeledDbCounters.begin(); iter != LabeledDbCounters.end(); ++iter) {
             iter->second->ForgetTablet(tabletId);
         }
@@ -510,6 +500,22 @@ public:
                 ++iterTabletTypeAndGroup;
             }
         }
+    }
+
+    void ForgetTablet(ui64 tabletId, TTabletTypes::EType tabletType, TPathId tenantPathId, ui32 followerId) {
+        AllTypes->Forget(tabletId, followerId);
+        // and now erase from every other path
+        auto iterTabletType = CountersByTabletType.find(tabletType);
+        if (iterTabletType != CountersByTabletType.end()) {
+            iterTabletType->second->Forget(tabletId, followerId);
+        }
+        // from db counters
+        if (auto itPath = CountersByPathId.find(tenantPathId); itPath != CountersByPathId.end()) {
+            itPath->second->Forget(tabletId, followerId, tabletType);
+        }
+        ForgetTabletDetailedMetrics(tabletId, followerId, tenantPathId);
+
+        ForgetLabeledCounters(tabletId, tabletType);
 
         QuietTabletCounters.erase(tabletId);
 
@@ -664,12 +670,13 @@ private:
     class TTabletCountersForTabletType : public TThrRefBase {
     public:
         //
-        TTabletCountersForTabletType(::NMonitoring::TDynamicCounters* owner, const char* category, const char* name)
+        TTabletCountersForTabletType(::NMonitoring::TDynamicCounters* owner, const char* category, const char* name,
+                bool memOnly = false)
             : TabletCountersSection(owner->GetSubgroup(category, name))
             , TabletExecutorCountersSection(TabletCountersSection->GetSubgroup("category", "executor"))
             , TabletAppCountersSection(TabletCountersSection->GetSubgroup("category", "app"))
-            , TabletExecutorCounters(TabletExecutorCountersSection)
-            , TabletAppCounters(TabletAppCountersSection)
+            , TabletExecutorCounters(TabletExecutorCountersSection, ::NMonitoring::TCountableBase::EVisibility::Public, memOnly)
+            , TabletAppCounters(TabletAppCountersSection, ::NMonitoring::TCountableBase::EVisibility::Public, memOnly)
         {}
 
         void Apply(ui64 tabletId, ui32 followerId,
@@ -1467,6 +1474,7 @@ private:
     //
     void HandleWork(TEvTabletCounters::TEvTabletAddCounters::TPtr &ev, const TActorContext &ctx);
     void HandleWork(TEvTabletCounters::TEvTabletCountersForgetTablet::TPtr &ev, const TActorContext &ctx);
+    void HandleWork(TEvTabletCounters::TEvTabletLabeledCountersForgetTablet::TPtr &ev, const TActorContext &ctx);
     void HandleWork(TEvTabletCounters::TEvTabletCountersRequest::TPtr &ev, const TActorContext &ctx);
     void HandleWork(TEvTabletCounters::TEvTabletAddLabeledCounters::TPtr &ev, const TActorContext &ctx);
     void HandleWork(TEvTabletCounters::TEvTabletLabeledCountersRequest::TPtr &ev, const TActorContext &ctx);
@@ -1591,6 +1599,14 @@ TTabletCountersAggregatorActor::HandleWork(TEvTabletCounters::TEvTabletCountersF
 
 ////////////////////////////////////////////
 void
+TTabletCountersAggregatorActor::HandleWork(TEvTabletCounters::TEvTabletLabeledCountersForgetTablet::TPtr &ev, const TActorContext &ctx) {
+    Y_UNUSED(ctx);
+    const auto* msg = ev->Get();
+    TabletMon->ForgetLabeledCounters(msg->TabletID, msg->TabletType);
+}
+
+////////////////////////////////////////////
+void
 TTabletCountersAggregatorActor::HandleWork(TEvTabletCounters::TEvTabletCountersRequest::TPtr &ev, const TActorContext &ctx) {
     TEvTabletCounters::TEvTabletCountersRequest* msg = ev->Get();
     TAutoPtr<TEvTabletCounters::TEvTabletCountersResponse> resp = new TEvTabletCounters::TEvTabletCountersResponse();
@@ -1683,8 +1699,7 @@ TTabletCountersAggregatorActor::HandleWork(TEvTabletCounters::TEvTabletLabeledCo
                     continue;
                 }
                 if (groupNames[j] == "Client") {
-                    group = group->GetSubgroup("ConsumerPath",
-                                         NPersQueue::ConvertOldConsumerName(groups[j], AppData(ctx)->PQConfig));
+                    group = group->GetSubgroup("ConsumerPath", NPQ::MetricsConsumerName(groups[j]));
                     continue;
                 }
             }
@@ -1861,6 +1876,7 @@ STFUNC(TTabletCountersAggregatorActor::StateWork) {
     switch (ev->GetTypeRewrite()) {
         HFunc(TEvTabletCounters::TEvTabletAddCounters, HandleWork);
         HFunc(TEvTabletCounters::TEvTabletCountersForgetTablet, HandleWork);
+        HFunc(TEvTabletCounters::TEvTabletLabeledCountersForgetTablet, HandleWork);
         HFunc(TEvTabletCounters::TEvTabletCountersRequest, HandleWork);
         HFunc(TEvTabletCounters::TEvTabletAddLabeledCounters, HandleWork);
         HFunc(TEvTabletCounters::TEvTabletLabeledCountersRequest, HandleWork);
@@ -2421,7 +2437,7 @@ public:
             if (groups.size() == 1) { //topic case
                 ff = groups[0];
             } else if (groups.size() == 3) { //client important topic
-                res = NPersQueue::ConvertOldConsumerName(groups[0], AppData(ctx)->PQConfig) + "|" + groups[1] + "|";
+                res = NPQ::MetricsConsumerName(groups[0]) + "|" + groups[1] + "|";
                 ff = groups[2];
             } else {
                 continue;

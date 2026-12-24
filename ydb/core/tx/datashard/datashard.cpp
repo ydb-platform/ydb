@@ -119,7 +119,7 @@ public:
 
 
 TDataShard::TDataShard(const TActorId &tablet, TTabletStorageInfo *info)
-    : TActor(&TThis::StateInit)
+    : TTabletActor(&TThis::StateInit)
     , TTabletExecutedFlat(info, tablet, new TDataShardMiniKQLFactory(this))
     , PersistentPipeCache(MakePipePerNodeCacheID(EPipePerNodeCache::Persistent))
     , SchemeShardPipeRetryPolicy({})
@@ -177,6 +177,8 @@ TDataShard::TDataShard(const TActorId &tablet, TTabletStorageInfo *info)
     , MinLeaderLeaseDurationUs(250000, 1000, 5000000)
     , ChangeRecordDebugPrint(0, 0, 1)
     , ReadIteratorKeysExtBlobsPrecharge(0, 0, 1)
+    , ChangesQueueItemsLimit(0, 0, 10000000)
+    , ChangesQueueBytesLimit(0, 0, 17179869184)
     , DataShardSysTables(InitDataShardSysTables(this))
     , ChangeSenderActivator(info->TabletID)
     , ChangeExchangeSplitter(this)
@@ -300,6 +302,10 @@ void TDataShard::Cleanup(const TActorContext& ctx) {
 }
 
 void TDataShard::Die(const TActorContext& ctx) {
+    InvalidateHnswIndexes();
+    if (HnswCacheMemoryTracker) {
+        Send(MakeHnswCacheId(), new TEvHnswCache::TEvUnregister());
+    }
     if (InMemoryRestoreActor) {
         InMemoryRestoreActor->OnTabletDead();
     }
@@ -380,6 +386,9 @@ void TDataShard::InitControls() {
         TControlBoard::RegisterSharedControl(CdcInitialScanReadAheadLo, icb.DataShardControls.CdcInitialScanReadAheadLo);
         TControlBoard::RegisterSharedControl(CdcInitialScanReadAheadHi, icb.DataShardControls.CdcInitialScanReadAheadHi);
 
+        TControlBoard::RegisterSharedControl(ChangesQueueItemsLimit, icb.DataShardControls.ChangesQueueItemsLimit);
+        TControlBoard::RegisterSharedControl(ChangesQueueBytesLimit, icb.DataShardControls.ChangesQueueBytesLimit);
+
         IcbRegistered = true;
     }
 }
@@ -428,6 +437,7 @@ void TDataShard::OnActivateExecutor(const TActorContext& ctx) {
         SyncSchemeOnFollowerNeeded = true;
         // Do not rely on a sync queued before the reactivation, an extra one is a no-op
         SyncSchemeOnFollowerPending = false;
+        InvalidateHnswIndexes();
         Executor()->SetPreloadTablesData({Schema::Sys::TableId, Schema::UserTables::TableId, Schema::Snapshots::TableId});
         Become(&TThis::StateWorkAsFollower);
         SignalTabletActive(ctx);
@@ -474,6 +484,7 @@ void TDataShard::SwitchToWork(const TActorContext &ctx) {
     }
 
     SignalTabletActive(ctx);
+    ScheduleHnswInitialBuilds();
     DoPeriodicTasks(ctx);
 
     NotifySchemeshard(ctx);
@@ -1304,7 +1315,7 @@ void TDataShard::EnqueueChangeRecords(TVector<IDataShardChangeCollector::TChange
 }
 
 ui32 TDataShard::GetFreeChangeQueueCapacity(ui64 cookie) const {
-    const ui64 sizeLimit = AppData()->DataShardConfig.GetChangesQueueItemsLimit();
+    const ui64 sizeLimit = GetChangesQueueItemsLimit();
     if (sizeLimit < ChangesQueue.size()) {
         return 0;
     }
@@ -1324,7 +1335,7 @@ ui32 TDataShard::GetFreeChangeQueueCapacity(ui64 cookie) const {
 }
 
 ui64 TDataShard::ReserveChangeQueueCapacity(ui32 capacity) {
-    const ui64 sizeLimit = AppData()->DataShardConfig.GetChangesQueueItemsLimit();
+    const ui64 sizeLimit = GetChangesQueueItemsLimit();
     if (Max<ui64>(sizeLimit / 2, 1) < ChangeQueueReservedCapacity) {
         return 0;
     }
@@ -1597,7 +1608,11 @@ void TDataShard::ScheduleRemoveLockChanges(ui64 lockId) {
     }
 }
 
-void TDataShard::ScheduleRemoveAbandonedLockChanges() {
+bool TDataShard::ShouldKeepStagedIndexChanges(const NTable::TDatabase& db, const TUserTable& table, ui64 writeTxId) const {
+    return table.IsReplicated() && (State == TShardState::SplitDstReceivingSnapshot || db.HasOpenTx(table.LocalTid, writeTxId));
+}
+
+void TDataShard::ScheduleRemoveAbandonedLockChanges(const NTable::TDatabase& db) {
     bool wasEmpty = PendingLockChangeRecordsToRemove.empty();
 
     for (const auto& pr : LockChangeRecords) {
@@ -1617,6 +1632,13 @@ void TDataShard::ScheduleRemoveAbandonedLockChanges() {
         if (VolatileTxManager.FindByCommitTxId(lockId)) {
             // Skip lock changes attached to volatile transactions
             continue;
+        }
+
+        if (!pr.second.Changes.empty()) {
+            const auto table = FindUserTable(pr.second.Changes.front().TableId);
+            if (table && ShouldKeepStagedIndexChanges(db, *table, lockId)) {
+                continue;
+            }
         }
 
         PendingLockChangeRecordsToRemove.push_back(lockId);
@@ -1677,7 +1699,8 @@ void TDataShard::PersistSchemeTxResult(NIceDb::TNiceDb &db, const TSchemaOperati
         NIceDb::TUpdate<Schema::SchemaOperations::Success>(op.Success),
         NIceDb::TUpdate<Schema::SchemaOperations::Error>(op.Error),
         NIceDb::TUpdate<Schema::SchemaOperations::DataSize>(op.BytesProcessed),
-        NIceDb::TUpdate<Schema::SchemaOperations::Rows>(op.RowsProcessed)
+        NIceDb::TUpdate<Schema::SchemaOperations::Rows>(op.RowsProcessed),
+        NIceDb::TUpdate<Schema::SchemaOperations::DataDigest>(op.DataDigest.SerializeAsString())
     );
 }
 
@@ -1728,6 +1751,9 @@ void TDataShard::NotifySchemeshard(const TActorContext& ctx, ui64 txId) {
             result->SetExplain(op->Error);
             result->SetBytesProcessed(op->BytesProcessed);
             result->SetRowsProcessed(op->RowsProcessed);
+            if (op->Success && !op->DataDigest.GetConfirmed().empty()) {
+                result->SetDataDigest(op->DataDigest.GetConfirmed());
+            }
             break;
         }
         default:
@@ -2055,6 +2081,8 @@ TUserTable::TPtr TDataShard::MoveUserTable(TOperation::TPtr op, const NKikimrTxD
 
     NKikimrSchemeOp::TTableDescription schema;
     newTableInfo->GetSchema(schema);
+    newId.ToProto(schema.MutablePathId());
+    schema.SetId_Deprecated(newId.LocalPathId);
     for (auto& indexDesc: *schema.MutableTableIndexes()) {
         Y_ENSURE(indexDesc.HasPathOwnerId() && indexDesc.HasLocalPathId());
         auto prevPathId = TPathId(indexDesc.GetPathOwnerId(), indexDesc.GetLocalPathId());
@@ -2065,8 +2093,22 @@ TUserTable::TPtr TDataShard::MoveUserTable(TOperation::TPtr op, const NKikimrTxD
         indexDesc.SetLocalPathId(newPathId.LocalPathId);
 
         auto node = newTableInfo->Indexes.extract(prevPathId);
+        Y_ENSURE(!node.empty());
         node.key() = newPathId;
         newTableInfo->Indexes.insert(std::move(node));
+    }
+    if (schema.HasLocalHnswIndex() && schema.GetLocalHnswIndex().HasIndexId()) {
+        auto& indexDesc = *schema.MutableLocalHnswIndex();
+        const auto prevPathId = TPathId::FromProto(indexDesc.GetIndexId());
+        if (const auto it = remap.find(prevPathId); it != remap.end()) {
+            const auto& newPathId = it->second;
+            newPathId.ToProto(indexDesc.MutableIndexId());
+            auto hnswNode = newTableInfo->HnswIndexes.extract(prevPathId);
+            if (!hnswNode.empty()) {
+                hnswNode.key() = newPathId;
+                newTableInfo->HnswIndexes.insert(std::move(hnswNode));
+            }
+        }
     }
     newTableInfo->SetSchema(schema);
 
@@ -2244,6 +2286,8 @@ void TDataShard::DropUserTable(TTransactionContext& txc, ui64 tableId) {
     db.Table<Schema::UserTables>().Key(ti->first).Delete();
     db.Table<Schema::UserTablesStats>().Key(ti->first).Delete();
 
+    InvalidateHnswTable(ti->second->LocalTid);
+    HnswIndexCache.erase(ti->second->LocalTid);
     TableInfos.erase(ti);
 }
 
@@ -2266,6 +2310,8 @@ void TDataShard::DropAllUserTables(TTransactionContext& txc) {
         db.Table<Schema::UserTablesStats>().Key(ti.first).Delete();
     }
 
+    InvalidateHnswIndexes();
+    HnswIndexCache.clear();
     TableInfos.clear();
 }
 
@@ -2868,6 +2914,9 @@ void TDataShard::SendAfterMediatorStepActivate(ui64 mediatorStep, const TActorCo
         }
     }
 
+    ActivateChangeRecordsWaitingVisibility(ctx);
+    CheckSplitCanStart(ctx);
+
     PromoteFollowerReadEdge();
 
     EmitHeartbeats();
@@ -2881,6 +2930,8 @@ public:
         , ObservedStep(observedStep)
     {}
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         Y_ENSURE(Self->MediatorStateRestoreTxPending);
         Self->MediatorStateRestoreTxPending = false;
@@ -2889,8 +2940,9 @@ public:
         return true;
     }
 
-    void Complete(const TActorContext&) override {
-        // nothing
+    void Complete(const TActorContext& ctx) override {
+        Self->ActivateChangeRecordsWaitingVisibility(ctx);
+        Self->CheckSplitCanStart(ctx);
     }
 
 private:
@@ -3282,7 +3334,13 @@ bool TDataShard::CheckDataTxRejectAndReply(const NEvents::TDataEvents::TEvWrite:
                 status = NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED;
                 break;
             case NKikimrTxDataShard::TEvProposeTransactionResult::ERROR:
-                if ((rejectReasons & ERejectReasons::WrongState) != ERejectReasons::None) {
+                // A shard that is in the process of being dropped (e.g. the old
+                // impl table of an index being atomically replaced) is a transient
+                // wrong-shard-state condition: the client must re-resolve and retry,
+                // exactly like the pre/offline case above. Reporting it as a fatal
+                // STATUS_INTERNAL_ERROR makes it non-retryable and surfaces spurious
+                // 500s to concurrent writers during the swap.
+                if ((rejectReasons & (ERejectReasons::WrongState | ERejectReasons::Dropping)) != ERejectReasons::None) {
                     status = NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE;
                 } else {
                     status = NKikimrDataEvents::TEvWriteResult::STATUS_INTERNAL_ERROR;
@@ -4114,9 +4172,8 @@ bool TDataShard::CheckTxNeedWait(const NEvents::TDataEvents::TEvWrite::TPtr& ev)
 }
 
 bool TDataShard::CheckChangesQueueOverflow(ui64 cookie) const {
-    const auto* appData = AppData();
-    const auto sizeLimit = appData->DataShardConfig.GetChangesQueueItemsLimit();
-    const auto bytesLimit = appData->DataShardConfig.GetChangesQueueBytesLimit();
+    const auto sizeLimit = GetChangesQueueItemsLimit();
+    const auto bytesLimit = GetChangesQueueBytesLimit();
 
     ui32 reserved = ChangeQueueReservedCapacity;
     if (auto it = ChangeQueueReservations.find(cookie); it != ChangeQueueReservations.end()) {
@@ -4128,9 +4185,8 @@ bool TDataShard::CheckChangesQueueOverflow(ui64 cookie) const {
 
 void TDataShard::CheckChangesQueueNoOverflow(ui64 cookie) {
     if (OverloadSubscribersByReason[RejectReasonIndex(ERejectReason::ChangesQueueOverflow)]) {
-        const auto* appData = AppData();
-        const auto sizeLimit = appData->DataShardConfig.GetChangesQueueItemsLimit();
-        const auto bytesLimit = appData->DataShardConfig.GetChangesQueueBytesLimit();
+        const auto sizeLimit = GetChangesQueueItemsLimit();
+        const auto bytesLimit = GetChangesQueueBytesLimit();
 
         ui32 reserved = ChangeQueueReservedCapacity;
         if (auto it = ChangeQueueReservations.find(cookie); it != ChangeQueueReservations.end()) {
@@ -4141,6 +4197,22 @@ void TDataShard::CheckChangesQueueNoOverflow(ui64 cookie) {
             NotifyOverloadSubscribers(ERejectReason::ChangesQueueOverflow);
         }
     }
+}
+
+ui64 TDataShard::GetChangesQueueItemsLimit() const {
+    if (const ui64 limitOverride = ChangesQueueItemsLimit; limitOverride > 0) {
+        return limitOverride;
+    }
+
+    return AppData()->DataShardConfig.GetChangesQueueItemsLimit();
+}
+
+ui64 TDataShard::GetChangesQueueBytesLimit() const {
+    if (const ui64 limitOverride = ChangesQueueBytesLimit; limitOverride > 0) {
+        return limitOverride;
+    }
+
+    return AppData()->DataShardConfig.GetChangesQueueBytesLimit();
 }
 
 void TDataShard::SendTableInfoToCountersAggregator(const TActorContext &ctx) {
@@ -4178,8 +4250,12 @@ void TDataShard::DoPeriodicTasks(const TActorContext &ctx) {
     // Unrelated executor commits may update yellow-stop flags without notifying
     // the shard. Stop active direct imports on the next periodic check as well.
     AbortDirectImportsForSpace();
+    PruneHnswIndexes();
+    CheckHnswBuildGates(ctx);
     UpdateLagCounters(ctx);
+    SetCounter(COUNTER_LOCKS_TRACKING_ONLY, SysLocks.TrackingOnlyLocksCount());
     UpdateChangeExchangeLag(ctx.Now());
+    CheckChangesQueueNoOverflow();
     UpdateTableStats(ctx);
     SendPeriodicTableStats(ctx);
 
@@ -4434,6 +4510,9 @@ void TDataShard::PersistCurrentSchemeShardId(ui64 id,
                                                    NTabletFlatExecutor::TTransactionContext &txc)
 {
     NIceDb::TNiceDb db(txc.DB);
+    if (CurrentSchemeShardId != id) {
+        db.Table<Schema::Sys>().Key(Schema::Sys_IndexBuildUploadGeneration).Delete();
+    }
     CurrentSchemeShardId = id;
     PersistSys(db, TDataShard::Schema::Sys_CurrentSchemeShardId, id);
 }
@@ -4660,6 +4739,17 @@ void TDataShard::Handle(TEvDataShard::TEvDiscardVolatileSnapshotRequest::TPtr& e
 }
 
 void TDataShard::Handle(TEvents::TEvUndelivered::TPtr &ev, const TActorContext &ctx) {
+    if (ev->Get()->SourceType == TEvHnswCache::TEvRegister::EventType) {
+        HnswCacheRegistrationPending = false;
+        HnswCacheRegistrationComplete = true;
+        // Some embedded runtimes, including tests, have no controller.
+        // Distinguish that disabled cache from a pending first limit grant.
+        if (HnswCacheMemoryTracker) {
+            HnswCacheMemoryTracker->SetLimit(0);
+        }
+        return;
+    }
+
     auto op = Pipeline.FindOp(ev->Cookie);
     if (op) {
         op->AddInputEvent(ev.Release());
@@ -4890,6 +4980,8 @@ public:
         , Ev(std::move(ev))
     { }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         auto pathId = Ev->Get()->PathId;
         auto it = pathId ? Self->GetUserTables().find(pathId.LocalPathId) : Self->GetUserTables().begin();
@@ -5039,6 +5131,8 @@ public:
         : TTransactionBase(self)
         , Ev(std::move(ev))
     { }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         auto pathId = Ev->Get()->PathId;
@@ -5284,4 +5378,3 @@ void TEvDataShard::TEvProposeTransactionResult::SetStepOrderId(const std::pair<u
 
 
 #undef YDB_LOG_THIS_FILE_COMPONENT
-

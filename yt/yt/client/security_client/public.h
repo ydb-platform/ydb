@@ -23,7 +23,6 @@ extern const NYPath::TYPath RootAccountCypressPath;
 extern const std::string TmpAccountName;
 extern const std::string SysAccountName;
 extern const std::string IntermediateAccountName;
-extern const std::string ChunkWiseAccountingMigrationAccountName;
 extern const std::string SequoiaAccountName;
 
 using NRpc::RootUserName;
@@ -43,6 +42,7 @@ extern const std::string YqlAgentUserName;
 extern const std::string TabletBalancerUserName;
 extern const std::string PermissionCacheUserName;
 extern const std::string ReplicatedTableTrackerUserName;
+extern const std::string ChaosReplicatedTableTrackerUserName;
 extern const std::string ChunkReplicaCacheUserName;
 extern const std::string SignatureKeysmithUserName;
 

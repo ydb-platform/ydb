@@ -1,0 +1,5 @@
+SELECT
+    AsDict(AsTuple(0L, EvaluateExpr(Unwrap(ListConcat(ListReplicate('a', 128u))))), AsTuple(2L, EvaluateExpr(Unwrap(ListConcat(ListReplicate('b', 128u)))))) AS dictionary
+FROM
+    Input
+;

@@ -1,5 +1,6 @@
-#include <yql/essentials/minikql/comp_nodes/ut/mkql_computation_node_ut.h>
 #include <yql/essentials/minikql/comp_nodes/mkql_factories.h>
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_test_registrar.h>
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_test_setup.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_impl.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node.h>
@@ -144,7 +145,7 @@ Y_UNIT_TEST_SUITE(YtWriterTests) {
             }]
         })";
 
-        NYql::NCommon::TCodecContext CodecCtx(*setup.Env, *setup.FunctionRegistry);
+        NYql::NCommon::TCodecContext CodecCtx(*setup.Env);
         NYql::TMkqlIOSpecs specs;
         specs.Init(CodecCtx, spec);
 
@@ -216,7 +217,7 @@ Y_UNIT_TEST_SUITE(YtWriterTests) {
             }]
         })";
 
-        NYql::NCommon::TCodecContext CodecCtx(*setup.Env, *setup.FunctionRegistry);
+        NYql::NCommon::TCodecContext CodecCtx(*setup.Env);
         NYql::TMkqlIOSpecs specs;
         specs.SetUseSkiff(LLVM ? "": "OFF");
         specs.Init(CodecCtx, spec);
@@ -295,7 +296,7 @@ Y_UNIT_TEST_SUITE(YtWriterTests) {
             }]
         })";
 
-        NYql::NCommon::TCodecContext CodecCtx(*setup.Env, *setup.FunctionRegistry);
+        NYql::NCommon::TCodecContext CodecCtx(*setup.Env);
         NYql::TMkqlIOSpecs specs;
         specs.SetUseSkiff(LLVM ? "": "OFF");
         specs.Init(CodecCtx, spec);

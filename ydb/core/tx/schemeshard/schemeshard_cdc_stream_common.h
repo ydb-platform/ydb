@@ -1,22 +1,25 @@
 #pragma once
 
+#include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/tx/schemeshard/schemeshard_identificators.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path.h>
 #include <ydb/core/tx/schemeshard/schemeshard_info_types.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 
-namespace NKikimr {
+#include <optional>
 
-struct TPathId;
-
-namespace NSchemeShard {
+namespace NKikimr::NSchemeShard {
 
 struct TOperationContext;
 struct TTxState;
 
-} // namespace NSchemeShard
+struct TCdcStreamAccess {
+    bool Internal = false;
+    bool Disabled = false;
+    std::optional<TPathId> ExpectedOwner;
+};
 
-} // namespace NKikimr
+} // namespace NKikimr::NSchemeShard
 
 namespace NKikimrTxDataShard {
 
@@ -30,6 +33,12 @@ void FillNotice(const TPathId& pathId, TOperationContext& context, NKikimrTxData
 
 bool IsIndexTypeSupportedForCdc(NKikimrSchemeOp::EIndexType type);
 
+bool HasCdcStreamOnImplTables(const TPath& indexPath);
+
+// A stream on an index impl table not accompanied by an index alter must still respect the base table lock.
+bool CheckIndexBaseLock(const NKikimrSchemeOp::TModifyScheme& tx, const TPath& workingDirPath,
+    TOperationContext& context, TString& errStr);
+
 // Only for the Ready -> Ready index metadata update accompanying a CDC operation.
 void MaybeGuardIndexWithBaseCdcScanLock(
     NKikimrSchemeOp::TModifyScheme& tx,
@@ -39,7 +48,8 @@ void MaybeGuardIndexWithBaseCdcScanLock(
 void CheckWorkingDirOnPropose(const TPath::TChecker& checks, bool isTableIndex);
 void CheckSrcDirOnPropose(
     const TPath::TChecker& checks,
-    bool isInsideTableIndexPath,
-    TTxId op = InvalidTxId);
+    const TPath& path,
+    TTxId op = InvalidTxId,
+    const TCdcStreamAccess& access = {});
 
 } // namespace NKikimr::NSchemeShard::NCdcStreamAtTable

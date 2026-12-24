@@ -89,6 +89,13 @@ struct TConsumerState {
             ? MaxBytes
             : MinBytes + static_cast<ui64>(coefficient * (MaxBytes - MinBytes));
     }
+
+    ui64 GetUsageAfterReclaim(ui64 limitBytes) const {
+        if (CollectionReport) {
+            return CollectionReport->GetUsageAfterReclaim(limitBytes);
+        }
+        return Max(Min(limitBytes, Consumption), Consumption - Reclaimable);
+    }
 };
 
 enum class EBudgetMode {
@@ -457,6 +464,7 @@ private:
         const ui64 memTableGrowthBudget =
             Min(Max(memTableMinimumGrowth, targetGrowthHeadroom), memTableResidentGrowthHeadroom);
         const ui64 memTableGrowth = Min(memTable.RequestedGrowth, memTableGrowthBudget);
+        const ui64 memTableGrowthOverTarget = SafeDiff(memTableGrowth, targetGrowthHeadroom);
         const ui64 otherAllowedGrowth =
             Min(otherRequestedGrowth,
                 Min(SafeDiff(targetGrowthHeadroom, memTableGrowth),
@@ -503,7 +511,15 @@ private:
         ui64 resultingConsumersConsumption = consumersConsumption;
         ui64 growthRemainder = 0;
         for (const auto& consumer : consumers) {
+            const ui64 limitBytes = consumer.GetLimit(coefficient);
             ui64 limitReduction = consumer.CanZeroLimit ? softLimitExcess : 0;
+            if (limitReduction && memTableGrowthOverTarget) {
+                // Credit only reclaim that funds MemTable growth above the target
+                const ui64 plannedReclaim =
+                    consumer.Consumption - consumer.GetUsageAfterReclaim(limitBytes);
+                limitReduction =
+                    SafeDiff(limitReduction, Min(memTableGrowthOverTarget, plannedReclaim));
+            }
             ui64 reservation = consumer.RequestedGrowth;
             if (consumer.Kind == EMemoryConsumerKind::MemTable) {
                 reservation = memTableGrowth;
@@ -517,8 +533,8 @@ private:
             }
             const ui64 growthReduction = consumer.RequestedGrowth - reservation;
             limitReduction += Min(growthReduction, Max<ui64>() - limitReduction);
-            const auto plan = PlanConsumerLimits(
-                consumer, consumer.GetLimit(coefficient), proportionalCoefficient, limitReduction);
+            const auto plan =
+                PlanConsumerLimits(consumer, limitBytes, proportionalCoefficient, limitReduction);
             consumersLimitBytes += Min(plan.LimitBytes, ui64(Max<i64>()) - consumersLimitBytes);
             if (GetConsumerTraits(consumer.Kind).ElasticLimit) {
                 resultingConsumersConsumption += plan.ReservationBytes;
@@ -707,12 +723,7 @@ private:
         if (GetConsumerTraits(consumer.Kind).ElasticLimit) {
             limitBytes = consumer.GetLimit(coefficient);
             if (budgetMode == EBudgetMode::Reclaim) {
-                if (consumer.CollectionReport) {
-                    return consumer.CollectionReport->GetUsageAfterReclaim(limitBytes);
-                }
-                return Max(
-                    Min(limitBytes, consumer.Consumption),
-                    consumer.Consumption - consumer.Reclaimable);
+                return consumer.GetUsageAfterReclaim(limitBytes);
             }
             if (budgetMode == EBudgetMode::Proportional) {
                 return consumer.CollectionReport

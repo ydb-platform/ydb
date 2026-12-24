@@ -685,19 +685,57 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         });
     }
 
+    Y_UNIT_TEST(InplaceBuildTimeIsExcludedFromPrepareResult) {
+        using namespace NColumnShard;
+        const auto index = MakeProbeIndex();
+        NActors::TTestActorRuntimeBase runtime(1, false);
+        runtime.Initialize();
+        const auto context = MakeReadContext(runtime, runtime.AllocateEdgeActor(), index);
+        runtime.RunCall([&]() {
+            auto source = MakeProbeSource(context, 1, 8);
+            source->SetSourceInMemory(true);
+            source->SetUsedRawBytes(ProbeRows * sizeof(ui64));
+            NArrow::NAccessor::TTrivialArray::TPlainBuilder<arrow::UInt64Type> values;
+            for (ui32 i = 0; i < ProbeRows; ++i) {
+                values.AddValue(i, i);
+            }
+            source->MutableStageData().MutableTable().AddVerified(ProbeColumnId, values.Finish(ProbeRows), true);
+            auto builder = NCommon::TFetchingScriptBuilder::MakeForTests(index->GetLastSchema());
+            builder.AddStep(std::make_shared<NCommon::TBuildStageResultStep>(BUILD_RESULT));
+            builder.AddStep(std::make_shared<NTrivial::TPrepareResultStep>(true, BUILD_RESULT));
+            RunUntilPending(*source, std::move(builder));
+            source->StartSyncSection();
+            source->FlushStepStats();
+            return true;
+        });
+
+        const auto stats = context->ExtractPendingStats().value();
+        const auto& prepare = FindStep(stats, BUILD_RESULT, "PREPARE_RESULT");
+        const auto& build = FindStep(stats, BUILD_RESULT, "BUILD_RESULT");
+        const auto legacy = context->GetCounters().ReadStepsCounters();
+        UNIT_ASSERT_VALUES_EQUAL(prepare.GetCalls(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetCalls(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetActiveTimeUs(), legacy.at("BUILD_RESULT").ExecutionDuration.MicroSeconds());
+        UNIT_ASSERT_VALUES_EQUAL(
+            prepare.GetActiveTimeUs() + build.GetActiveTimeUs(), legacy.at("PREPARE_RESULT").ExecutionDuration.MicroSeconds());
+    }
+
     Y_UNIT_TEST(PrepareAndBuildResultCollectSeparateCounters) {
         using namespace NKikimr::NColumnShard;
         TMetastepCounters counters;
-        RecordExecution(counters, NSimple::TPrepareResultStep(true, BUILD_RESULT));
         RecordExecution(counters, NSimple::TBuildResultStep(0, 5, BUILD_RESULT));
+        counters.ReduceActiveTime(TDuration::MicroSeconds(1));
+        RecordExecution(counters, NSimple::TPrepareResultStep(true, BUILD_RESULT));
         RecordExecution(counters, NSimple::TBuildResultStep(5, 2, BUILD_RESULT));
 
         const auto stats = counters.TakeStepStats().value();
         const auto& prepare = FindStep(stats, BUILD_RESULT, "PREPARE_RESULT");
         UNIT_ASSERT_VALUES_EQUAL(prepare.GetCalls(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(prepare.GetActiveTimeUs(), 0);
         UNIT_ASSERT(prepare.GetDetailsCase() == TStep::DETAILS_NOT_SET);
         const auto& step = FindStep(stats, BUILD_RESULT, "BUILD_RESULT");
         UNIT_ASSERT_VALUES_EQUAL(step.GetCalls(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(step.GetActiveTimeUs(), 2);
         UNIT_ASSERT(step.GetDetailsCase() == TStep::DETAILS_NOT_SET);
     }
 

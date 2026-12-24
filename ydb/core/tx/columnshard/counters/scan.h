@@ -302,10 +302,16 @@ public:
 
 class TMetastepCounters {
     TScanStats Stats;
+    TDuration ActiveTimeReduction = TDuration::Zero();
 
     TStep& GetStep(EMetastepKind kind, TStringBuf name);
 
 public:
+    // Exclude work already recorded by the nested cursor from the next AddStepExecution.
+    void ReduceActiveTime(TDuration duration) {
+        ActiveTimeReduction += duration;
+    }
+
     void AddStepExecution(EMetastepKind kind, const TStep& description, TDuration activeTime);
     void AddStepWait(EMetastepKind kind, TStringBuf name, TDuration waitTime);
     void AddStepDetails(EMetastepKind kind, const TStep& description);

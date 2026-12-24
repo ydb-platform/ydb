@@ -451,7 +451,12 @@ TConclusion<TExecutionResult> TPrepareResultStep::DoExecuteInplace(NCommon::IDat
     source.MutableAs<IDataSource>()->InitFetchingPlan(plan);
     if (StartResultBuildingInplace) {
         TFetchingScriptCursor cursor(plan, 0);
-        return cursor.Execute(source);
+        auto result = cursor.Execute(source);
+        if (const auto& counters = source.GetStepCounters(); counters && GetMetastepKind() != NColumnShard::UNSPECIFIED) {
+            // The first BUILD_RESULT returns Pending, so only that page runs inside PREPARE_RESULT.
+            counters->ReduceActiveTime(plan->GetStep(0)->GetSumDuration());
+        }
+        return result;
     } else {
         return TExecutionResult::Done();
     }

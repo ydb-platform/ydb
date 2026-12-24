@@ -216,6 +216,7 @@ TStep& TMetastepCounters::GetStep(EMetastepKind kind, TStringBuf name) {
 }
 
 void TMetastepCounters::AddStepExecution(EMetastepKind kind, const TStep& description, TDuration activeTime) {
+    activeTime -= std::exchange(ActiveTimeReduction, TDuration::Zero());
     auto& step = GetStep(kind, description.GetName());
     MergeSourceStepDetails(step, description);
     step.SetCalls(step.GetCalls() + 1);

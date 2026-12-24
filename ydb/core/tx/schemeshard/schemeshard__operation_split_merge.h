@@ -75,7 +75,6 @@ TVector<TShardProposal> BuildDstTEvInitSplitMergeDestinationProposals(
     ui64 subDomainPathId,
     const NKikimrSubDomains::TProcessingParams& processingParams,
     TTableInfo& tableInfo,
-    const NKikimrSchemeOp::TTableDescription* descriptionPatch,
     const NKikimrSchemeOp::TTableDescription* childrenTemplate,
     const TString& path,
     const TString& name,

@@ -109,7 +109,6 @@ TVector<TShardProposal> BuildDstTEvInitSplitMergeDestinationProposals(
     ui64 subDomainPathId,
     const NKikimrSubDomains::TProcessingParams& processingParams,
     TTableInfo& tableInfo,
-    const NKikimrSchemeOp::TTableDescription* descriptionPatch,
     const NKikimrSchemeOp::TTableDescription* childrenTemplate,
     const TString& path,
     const TString& name,
@@ -137,7 +136,6 @@ TVector<TShardProposal> BuildDstTEvInitSplitMergeDestinationProposals(
             .RangeEnd = refRange.GetKeyRangeEnd(),
             .RangeBeginInclusive = true,
             .RangeEndInclusive = false,
-            .DescriptionPatch = descriptionPatch,
             .ChildrenTemplate = childrenTemplate,
             .Path = path,
             .Name = name,
@@ -325,8 +323,6 @@ public:
         // and shipped to the shared fill pipeline as plain data (the
         // copy-table staging collects them the same way).
         TPathElement::TPtr pinfo = *context.SS->PathsById.FindPtr(txState->TargetPathId);
-        NKikimrSchemeOp::TTableDescription descriptionPatch;
-        FillHnswPostingTableDescription(*context.SS, txState->TargetPathId, false, &descriptionPatch);
 
         NKikimrSchemeOp::TTableDescription childrenTemplate;
         if (!AppData()->DisableRichTableDescriptionForTest) {
@@ -344,7 +340,6 @@ public:
             subDomainPathId,
             context.SS->SelectProcessingParams(txState->TargetPathId),
             **tableInfo,
-            &descriptionPatch,
             &childrenTemplate,
             path,
             pinfo->Name,

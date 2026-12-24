@@ -22,6 +22,8 @@ namespace NKikimrReplication {
 
 namespace NKikimr::NReplication::NController {
 
+struct TSchemaSyncState;
+
 class TReplication: public TSimpleRefCount<TReplication> {
 public:
     using TPtr = TIntrusivePtr<TReplication>;
@@ -60,6 +62,9 @@ public:
         Removed,
         Error = Max<ui8>()
     };
+
+    // Parts (total, completed) of a finished initial scan, if the source reported them.
+    using TFinalScanProgress = std::optional<std::pair<ui32, ui32>>;
 
     class ITargetStats {
     public:
@@ -111,7 +116,11 @@ public:
         virtual TString GetStreamPath() const = 0;
 
         virtual EStreamState GetStreamState() const = 0;
+        // Leaving Ready clears the final scan progress: a recreated stream scans again.
         virtual void SetStreamState(EStreamState value) = 0;
+        // Cached for a source connection revision; null if absent or learned from another revision.
+        virtual const TFinalScanProgress* GetFinalScanProgress(ui64 revision) const = 0;
+        virtual void SetFinalScanProgress(ui64 revision, const TFinalScanProgress& value) = 0;
         virtual bool IsExpectedStreamCreator(const TActorId& actorId) const = 0;
 
         virtual std::optional<bool> GetStreamSchemaChanges() const = 0;
@@ -144,6 +153,12 @@ public:
 
         virtual TString GetSrcIndexPath() const = 0;
 
+        // Kind-specific behaviour, so shared code does not switch on the kind.
+        virtual bool HasOwnershipMark() const = 0; // a destination at our path can be probed for ownership
+        virtual bool RunsWorkers() const = 0;
+        virtual bool CreatesDstWhilePaused() const = 0;
+        virtual bool CleansDstBeforeStream() const = 0; // on removal the destination goes before the source stream
+
     protected:
         virtual IActor* CreateWorkerRegistar(const TActorContext& ctx) const = 0;
     };
@@ -170,6 +185,8 @@ public:
     const ITarget* FindBaseTableTarget(const ITarget& indexTarget) const;
     void RemoveTarget(ui64 id);
     TVector<ITarget*> GetTargets() const;
+    bool HasIndexTableTargets() const;
+    TVector<ITarget*> GetIndexTargets(const TString& tableSrcPath) const; // IndexTable targets of the table
     TVector<TString> GetTargetTablePaths() const;
 
     bool IsExpectedTargetDiscoverer(const TActorId& actorId) const;
@@ -183,6 +200,12 @@ public:
     const TActorId& GetYdbProxy() const;
     void AddTargetDescriber(const TActorId& actorId);
     void RemoveTargetDescriber(const TActorId& actorId);
+    const THashSet<TActorId>& GetTargetDescribers() const;
+    // Target id the next stats round starts from.
+    ui64 GetTargetDescriberCursor() const;
+    void SetTargetDescriberCursor(ui64 value);
+    // Changes whenever the source connection may change.
+    ui64 GetCredentialsRevision() const;
     ui64 GetSchemeShardId() const;
     void SetConfig(NKikimrReplication::TReplicationConfig&& config);
     void SetLocation(const NKikimrReplication::TReplicationLocationConfig& location);
@@ -195,10 +218,14 @@ public:
     const TString& GetIssue() const;
     const std::optional<TDuration> GetLag() const;
     void SetLagChangedCallback(std::function<void()> callback);
+    void SetProgressCallback(std::function<void()> callback);
     const NKikimrReplication::TReplicationLocationConfig& GetLocation() const;
 
     void SetNextTargetId(ui64 value);
     ui64 GetNextTargetId() const;
+
+    TSchemaSyncState& GetSchemaSync();
+    const TSchemaSyncState& GetSchemaSync() const;
 
     bool IsCredentialsReady() const;
     void UpdateSecret(const TString& secretValue);
@@ -213,6 +240,43 @@ public:
 
     bool CheckAlterDone() const;
 
+    // Schema sync rounds: one poller at a time, started by Progress when due.
+    bool IsExpectedSchemaPoller(const TActorId& actorId, ui64 roundId) const;
+    void FinishSchemaRound(TMonotonic now, bool success);
+    // A round succeeded on the current source connection: source streams may be created through it.
+    void SetSourceVerified();
+    void RevokeSourceVerified(); // another source answered: no source stream is created until a round passes again
+    bool IsSourceVerified() const;
+    void SetSourceCheckFailed(); // a round failed on the current source connection: DONE cancels the creates
+    bool IsSourceCheckFailed() const;
+    // A deferred alter can bump the revision without ResetCredentials: forget its poller and rerun the round.
+    bool DropStaleSchemaPoller(const TActorId& actorId, ui64 roundId);
+    void RequestSchemaRound();
+    void OnSchemaRoundTimer();
+    void DisableSchemaSync();
+    // Restarts the report of a fallback to SchemeShard: idempotent, nothing persisted.
+    void ReportSchemaSyncFallback(const TActorContext& ctx);
+    // A target that joined late stays out of the replication's lag until it reports one.
+    void MarkLateTarget(ui64 id);
+    void SetVersionCoversScope(bool value);
+    // A walk left work for the next one (a partition increase waits for its destination): walk on the next poll.
+    void SetSchemaWalkAgain(bool value);
+    // Table targets whose own removal or an index's removal failed.
+    THashSet<ui64> CollectFailedRemovalTables() const;
+    // A catalog target whose worker failed waits, workers stopped, for a round to decide.
+    void HoldTarget(ui64 id, const TString& error);
+    bool IsTargetHeld(ui64 id) const;
+    const TString* GetHeldError(ui64 id) const;
+    void MarkInitialSyncDone(ui64 id);
+    bool IsInitialSyncDone(ui64 id) const;
+    void SetScanCheckCursor(ui64 id); // in memory: after a restart checks start from the first target
+    bool HasHeldTargets() const;
+    bool ScheduleHeldRecheck(); // false while one is pending
+    void OnHeldRecheck();
+    // A round can confirm a hold only if its poller started after the hold.
+    bool CanConfirmHold(ui64 id, ui64 roundId) const;
+    std::optional<TString> ReleaseHeldTarget(ui64 id);
+
     void SetDropOp(const TActorId& sender, const std::pair<ui64, ui32>& opId);
     const std::optional<TDropOp>& GetDropOp() const;
 
@@ -226,6 +290,10 @@ private:
 // Whether the replication takes over its destination tables as they are: they already exist and
 // already hold the data, so the controller demotes them in place instead of creating anything.
 bool IsSwitchover(const NKikimrReplication::TReplicationConfig& config);
+
+// Whether the set of tables follows the source. Decided at CREATE and never changed.
+bool IsSchemaSync(const NKikimrReplication::TReplicationConfig& config);
+bool FailsReplicationOnObjectError();
 
 // The state a replication is created in. One without an initial scan waits paused until its
 // destination tables have been filled and handed over; a switchover has nothing to wait for,

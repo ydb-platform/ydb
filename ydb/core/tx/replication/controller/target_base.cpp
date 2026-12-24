@@ -2,6 +2,7 @@
 #include "dst_creator.h"
 #include "dst_remover.h"
 #include "private_events.h"
+#include "schema_sync.h"
 #include "target_base.h"
 #include "util.h"
 
@@ -16,7 +17,27 @@ using EStreamState = TReplication::EStreamState;
 
 namespace {
 
-bool CanAttachDestination(const TReplication* replication, ETargetKind kind) {
+// Under DONE a leaving schema-sync object only needs to know whether a destination at its path is ours.
+bool IsLeavingUnderDone(const TReplication* replication, const TReplication::ITarget& target) {
+    // Without an ownership mark to probe the creator runs as usual.
+    if (!target.HasOwnershipMark() || replication->GetDesiredState() != TReplication::EState::Done
+        || replication->GetState() == TReplication::EState::Removing || !IsSchemaSync(replication->GetConfig()))
+    {
+        return false;
+    }
+    const auto* table = target.GetKind() == ETargetKind::IndexTable ? replication->FindBaseTableTarget(target) : &target;
+    if (!table) {
+        return false;
+    }
+    for (const auto& [_, object] : replication->GetSchemaSync().Objects) {
+        if (object.TargetId == table->GetId()) {
+            return object.State == ESchemaObjectState::Dropping || object.State == ESchemaObjectState::Blocked;
+        }
+    }
+    return false;
+}
+
+bool CanAttachDestination(const TReplication* replication, const TReplication::ITarget& target) {
     if (replication->GetState() == TReplication::EState::Removing
         || replication->GetDesiredState() == TReplication::EState::Done)
     {
@@ -24,7 +45,7 @@ bool CanAttachDestination(const TReplication* replication, ETargetKind kind) {
     }
 
     if (replication->GetDesiredState() == TReplication::EState::Paused) {
-        return kind != ETargetKind::Topic && replication->GetConfig().GetInitialScan();
+        return target.CreatesDstWhilePaused() && replication->GetConfig().GetInitialScan();
     }
 
     return true;
@@ -166,6 +187,18 @@ EStreamState TTargetBase::GetStreamState() const {
 
 void TTargetBase::SetStreamState(EStreamState value) {
     StreamState = value;
+    if (value != EStreamState::Ready) {
+        FinalScanProgress.reset();
+    }
+}
+
+const TReplication::TFinalScanProgress* TTargetBase::GetFinalScanProgress(ui64 revision) const {
+    return FinalScanProgress && FinalScanProgress->first == revision ? &FinalScanProgress->second : nullptr;
+}
+
+void TTargetBase::SetFinalScanProgress(ui64 revision, const TReplication::TFinalScanProgress& value) {
+    Y_ABORT_UNLESS(StreamState == EStreamState::Ready);
+    FinalScanProgress.emplace(revision, value);
 }
 
 std::optional<bool> TTargetBase::GetStreamSchemaChanges() const {
@@ -268,15 +301,15 @@ const std::optional<TDuration> TTargetBase::GetLag() const {
 void TTargetBase::Progress(const TActorContext& ctx) {
     switch (DstState) {
     case EDstState::Creating:
-        if (Kind == ETargetKind::Topic && Replication->GetDesiredState() == TReplication::EState::Paused) {
+        if (!CreatesDstWhilePaused() && Replication->GetDesiredState() == TReplication::EState::Paused) {
             break;
         }
         if (!DstCreator) {
-            DstCreator = ctx.Register(CreateDstCreator(Replication, Id, ctx));
+            DstCreator = ctx.Register(CreateDstCreator(Replication, Id, ctx, IsLeavingUnderDone(Replication, *this)));
         }
         break;
     case EDstState::Ready:
-        if (Kind == ETargetKind::Topic) {
+        if (!RunsWorkers()) {
             break;
         }
         if (WorkerRegistar && WorkerRegistarProxy != Replication->GetYdbProxy()) {
@@ -294,9 +327,10 @@ void TTargetBase::Progress(const TActorContext& ctx) {
         if (Workers) {
             RemoveWorkers(ctx);
         } else if (!DstCreator) {
-            const bool canAttach = !DstPathId && CanAttachDestination(Replication, Kind);
-            if (canAttach) {
-                DstCreator = ctx.Register(CreateDstCreator(Replication, Id, ctx));
+            const bool probeOnly = !DstPathId && IsLeavingUnderDone(Replication, *this);
+            const bool canAttach = !DstPathId && CanAttachDestination(Replication, *this);
+            if (canAttach || probeOnly) {
+                DstCreator = ctx.Register(CreateDstCreator(Replication, Id, ctx, probeOnly));
             } else if (!DstAlterer) {
                 DstAlterer = ctx.Register(CreateDstAlterer(Replication, Id, ctx));
             }

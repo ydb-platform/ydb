@@ -70,11 +70,20 @@ public:
             }
             target->UpdateConfig(Replication->GetConfig());
 
+            // A destination success says nothing about the source: while the stream is failed,
+            // its issue is still the live one and PAUSE never resets it.
+            if (target->GetStreamState() != TReplication::EStreamState::Error) {
+                target->SetIssue({});
+            }
+
             YDB_LOG_NOTICE_CTX(ctx, "Target dst altered",
                 {"rid", rid},
                 {"tid", tid});
 
-            if (!removing && !Self->ShouldPauseTargetsUntilDone(*Replication) && Replication->CheckAlterDone()) {
+            // A deferred schema-sync alter completes only through TTxResumeDeferredAlter.
+            const bool deferred = (IsSchemaSync(Replication->GetConfig()) && Self->DeferredAlters.contains(rid))
+                || Self->ShouldPauseTargetsUntilDone(*Replication);
+            if (!removing && !deferred && Replication->CheckAlterDone()) {
                 YDB_LOG_NOTICE_CTX(ctx, "Replication altered",
                     {"rid", rid},
                     {"state", Replication->GetDesiredState()});
@@ -86,7 +95,26 @@ public:
                 << ": " << NKikimrScheme::EStatus_Name(Ev->Get()->Status)
                 << ", " << Ev->Get()->Error);
 
-            Self->SetReplicationError(*Replication, *target);
+            const auto desired = Replication->GetDesiredState();
+            // A failed PAUSE detach leaves the topic mirror running: the replication is not paused.
+            const bool replicationEnding = desired == TReplication::EState::Done
+                || desired == TReplication::EState::Paused
+                || Replication->GetState() == TReplication::EState::Removing;
+            TSchemaObject* object = nullptr;
+            if (!replicationEnding && !FailsReplicationOnObjectError()) {
+                object = Self->FindSchemaObject(*Replication, *target);
+            }
+            if (object) {
+                // Only this object fails: schema-sync rounds go on.
+                // This target may have been the last one a resume waited for.
+                if (Replication->GetState() != desired && desired == TReplication::EState::Ready
+                    && !Self->DeferredAlters.contains(rid) && Replication->CheckAlterDone())
+                {
+                    Replication->SetState(desired);
+                }
+            } else {
+                Self->SetReplicationError(*Replication, *target);
+            }
 
             YDB_LOG_ERROR_CTX(ctx, "Alter dst error",
                 {"rid", rid},
@@ -96,6 +124,7 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        Self->EraseSchemaSyncOnDone(db, *Replication);
         db.Table<Schema::Replications>().Key(rid).Update(
             NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
             NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())
@@ -135,6 +164,8 @@ public:
 
         if (Replication) {
             Replication->Progress(ctx);
+        } else {
+            Self->UpdateSchemaSyncCounters(Ev->Get()->ReplicationId);
         }
     }
 

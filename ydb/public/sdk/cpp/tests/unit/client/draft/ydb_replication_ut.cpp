@@ -139,4 +139,75 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         duration.set_nanos(999999999);
         check();
     }
+
+    Y_UNIT_TEST(RunningStateIssues) {
+        Ydb::Replication::DescribeReplicationResult proto;
+        proto.mutable_running();
+        UNIT_ASSERT(TDescription(proto).GetRunningState().GetIssues().Empty());
+
+        auto* issue = proto.mutable_running()->add_issues();
+        issue->set_message("Schema sync degraded: 1 target(s) failed");
+        issue->set_severity(static_cast<uint32_t>(NIssue::ESeverity::Warning));
+        const TDescription desc(proto);
+        UNIT_ASSERT(desc.GetState() == TDescription::EState::Running);
+        const auto& issues = desc.GetRunningState().GetIssues();
+        UNIT_ASSERT_VALUES_EQUAL(issues.Size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(issues.begin()->GetMessage(), "Schema sync degraded: 1 target(s) failed");
+        UNIT_ASSERT(issues.begin()->GetSeverity() == NIssue::ESeverity::Warning);
+    }
+
+    Y_UNIT_TEST(SchemaSyncAbsent) {
+        const TDescription desc{Ydb::Replication::DescribeReplicationResult()};
+        UNIT_ASSERT(!desc.GetSchemaSync());
+    }
+
+    Y_UNIT_TEST(SchemaSyncTableKind) {
+        using TObject = Ydb::Replication::DescribeReplicationResult::SchemaSync::Object;
+        Ydb::Replication::DescribeReplicationResult proto;
+        proto.mutable_schema_sync()->add_objects()->set_kind(TObject::KIND_TABLE);
+        const TDescription desc(proto);
+        UNIT_ASSERT(desc.GetSchemaSync()->Objects[0].Kind == TDescription::TSchemaSyncObject::EKind::Table);
+    }
+
+    Y_UNIT_TEST(SchemaSync) {
+        using TObject = Ydb::Replication::DescribeReplicationResult::SchemaSync::Object;
+        Ydb::Replication::DescribeReplicationResult proto;
+        auto& sync = *proto.mutable_schema_sync();
+        sync.set_initial_round_done(true);
+        sync.mutable_last_round_time()->set_seconds(100);
+        sync.mutable_round_issues()->Add()->set_message("listing failed");
+        sync.set_object_count(3);
+        auto& object = *sync.add_objects();
+        object.set_source_path("/src/a");
+        object.set_destination_path("/dst/a");
+        object.set_state(TObject::STATE_BLOCKED);
+        object.add_issues()->set_message("occupied");
+        object.set_kind(TObject::KIND_TOPIC);
+        sync.add_objects()->set_state(TObject::STATE_DROPPING);
+        auto& skipped = *sync.add_not_replicated_objects();
+        skipped.set_source_path("/src/a/by_vector");
+        skipped.set_reason("unsupported");
+
+        const TDescription desc(proto);
+        const auto& schemaSync = desc.GetSchemaSync();
+        UNIT_ASSERT(schemaSync);
+        UNIT_ASSERT(schemaSync->InitialRoundDone);
+        UNIT_ASSERT_VALUES_EQUAL(*schemaSync->LastRoundTime, TInstant::Seconds(100));
+        UNIT_ASSERT(!schemaSync->LastWalkTime);
+        UNIT_ASSERT_VALUES_EQUAL(schemaSync->RoundIssues.Size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(schemaSync->RoundIssues.begin()->GetMessage(), "listing failed");
+        UNIT_ASSERT_VALUES_EQUAL(schemaSync->ObjectCount, 3);
+        UNIT_ASSERT_VALUES_EQUAL(schemaSync->Objects.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(schemaSync->Objects[0].SrcPath, "/src/a");
+        UNIT_ASSERT_VALUES_EQUAL(schemaSync->Objects[0].DstPath, "/dst/a");
+        UNIT_ASSERT(schemaSync->Objects[0].State == TDescription::TSchemaSyncObject::EState::Blocked);
+        UNIT_ASSERT_VALUES_EQUAL(schemaSync->Objects[0].Issues.Size(), 1);
+        UNIT_ASSERT(schemaSync->Objects[0].Kind == TDescription::TSchemaSyncObject::EKind::Topic);
+        UNIT_ASSERT(schemaSync->Objects[1].State == TDescription::TSchemaSyncObject::EState::Dropping);
+        UNIT_ASSERT(schemaSync->Objects[1].Kind == TDescription::TSchemaSyncObject::EKind::Unspecified);
+        UNIT_ASSERT_VALUES_EQUAL(schemaSync->NotReplicatedObjects.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(schemaSync->NotReplicatedObjects[0].SourcePath, "/src/a/by_vector");
+        UNIT_ASSERT_VALUES_EQUAL(schemaSync->NotReplicatedObjects[0].Reason, "unsupported");
+    }
+
 } // Y_UNIT_TEST_SUITE(ReplicationDescription)

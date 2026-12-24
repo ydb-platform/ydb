@@ -1,8 +1,13 @@
 UNITTEST_FOR(ydb/public/lib/ydb_cli/common)
 
+PEERDIR(
+    ydb/public/lib/ydb_cli/dump/util
+)
+
 SRCS(
     build_info_ut.cpp
     cert_format_converter_ut.cpp
+    describe_ut.cpp
     config_ut.cpp
     csv_parser_ut.cpp
     duration_ut.cpp

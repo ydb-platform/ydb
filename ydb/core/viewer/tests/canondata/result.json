@@ -5326,6 +5326,7 @@
                     }
                 ],
                 "DomainDescription": {
+                    "DatabaseSchemaVersion": "text",
                     "DiskSpaceQuotaUsage": "not-empty-object",
                     "DiskSpaceUsage": "not-empty-object",
                     "DomainKey": {
@@ -5548,6 +5549,7 @@
                     }
                 ],
                 "DomainDescription": {
+                    "DatabaseSchemaVersion": "text",
                     "DiskSpaceQuotaUsage": "not-empty-object",
                     "DiskSpaceUsage": "not-empty-object",
                     "DomainKey": {
@@ -5673,6 +5675,7 @@
                     }
                 ],
                 "DomainDescription": {
+                    "DatabaseSchemaVersion": "text",
                     "DiskSpaceQuotaUsage": "not-empty-object",
                     "DiskSpaceUsage": "not-empty-object",
                     "DomainKey": {
@@ -5810,6 +5813,7 @@
                     }
                 ],
                 "DomainDescription": {
+                    "DatabaseSchemaVersion": "text",
                     "DiskSpaceQuotaUsage": "not-empty-object",
                     "DiskSpaceUsage": "not-empty-object",
                     "DomainKey": {

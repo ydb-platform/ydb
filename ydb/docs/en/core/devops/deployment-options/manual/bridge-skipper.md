@@ -2,65 +2,70 @@
 
 {% include [feature_enterprise.md](../../../_includes/feature_enterprise.md) %}
 
-YDB Bridge Skipper is a separate service that monitors one {{ ydb-short-name }} cluster in [bridge mode](../../../concepts/bridge.md). Use its web interface to check each part of the cluster (a [pile](../../../concepts/glossary.md#pile)), move the primary role (`PRIMARY`), take a pile offline, or rejoin it. Skipper can also perform automatic failover when it confirms a failure.
+YDB Bridge Skipper manages one {{ ydb-short-name }} cluster in [bridge mode](../../../concepts/bridge.md). Use its web interface to change the primary [pile](../../../concepts/glossary.md#pile), take a pile offline for maintenance, and rejoin it.
 
-## Check cluster health {#observe}
+## Cluster health {#observe}
 
-Open the URL your administrator provided. On the Skipper host, the default is `http://127.0.0.1:8080/`. Check the cluster ID and pile names against your deployment. If the displayed state is stale, use [bridge list](bridge-management.md#list) to check the state through reachable nodes.
+Open the URL your administrator provided. On the Skipper host, the default is `http://127.0.0.1:8080/`. If **State stale** appears, run [bridge list](bridge-management.md#list) to get the current roles and generation.
 
-Each pile card displays both the [pile state](../../../concepts/bridge.md#pile-states) in the cluster and Skipper's health assessment. For example, `SYNCHRONIZED` describes replication at the pile level. A planned switchover to that pile also requires a current **Healthy** assessment.
+For a planned switchover, choose a pile whose card shows both the `SYNCHRONIZED` [state](../../../concepts/bridge.md#pile-states) and a **Healthy** assessment. This pile will take over the primary role (`PRIMARY`).
 
-| Assessment | What to check |
+| Assessment | Meaning |
 | --- | --- |
-| **Healthy** | Skipper has enough recent evidence of pile health. Check the availability of individual databases as well. |
-| **Replicating** | Replication is in progress. Wait for it to finish before moving the primary role to this pile. |
-| **Failed** or **Lost** | Skipper has detected evidence of storage failure or loss of connectivity to a quorum of nodes. Check the reason and wait for confirmation. |
-| **Unknown** | Skipper lacks enough evidence. Check the age of observations and look for errors in **Logs**. The card may still show the last known assessment. |
+| **Healthy** | Skipper has detected no storage issues in the pile. |
+| **Replicating** | Replication is in progress. The pile cannot take over as primary yet. |
+| **Failed** | Skipper has detected signs of a storage failure. |
+| **Lost** | Connectivity reports indicate that a quorum of nodes is unreachable. |
+| **Unknown** | Skipper lacks enough recent data to assess the pile. |
 
-In **Databases**, check the [storage mode](../../../concepts/bridge.md#storage-pools) and synchronization status of each critical database by pile. For example, if an ordinary database stores all its data in `pile-a`, taking that pile offline makes the database unavailable even if `pile-b` is `SYNCHRONIZED`.
+Click **Details** on the pile card. **Current assessment** explains the verdict and shows how long ago Skipper sent the latest request (**Last sample**). **Endpoint observations** lists errors by node.
 
-## Select a mode {#modes}
+The **Databases** table shows each database's [storage mode](../../../concepts/bridge.md#storage-pools) (**Mode**), copy locations (**Pile**), and **Sync status**. If a database stores all its data in `pile-a`, taking that pile offline makes the database unavailable.
+
+## Operating modes {#modes}
 
 The mode applies to all operators and persists across restarts.
 
-- **Observe** is the initial mode when Skipper starts with an empty state directory. Skipper collects observations and calculates a failover plan. To return to this mode, turn off the active switch and wait for **Observe** with both switches off. Previously submitted requests can still complete.
-- **Manual** lets you review and approve each operation. Each approval authorizes one submission.
-- **Auto** performs failover only and can retry requests. Review the current plan before clicking **Enable Auto**. Skipper can submit it immediately, even when database diagnostics are unavailable. Use this mode only after validating the deployed builds under load and during failures.
+- **Observe**. Skipper prepares plans without submitting changes. This is the initial mode when Skipper starts with an empty state directory. To return to **Observe**, turn off the active switch.
+- **Manual**. Each submission requires [operator approval](#review).
+- **Auto**. Skipper performs failover automatically and may retry requests. Clicking **Enable Auto** can immediately submit the **Current Ready plan**, even if database information is unavailable. Use **Auto** only on configurations tested under load and during failures.
 
 {% note warning %}
 
-Use a single controller. During a network partition, two controllers could disconnect opposite sides and cause [split brain](../../../concepts/bridge.md#split-brain). Before changing the cluster through the [CLI](bridge-management.md), switch Skipper to **Observe** and reconcile all earlier requests. Use the CLI to add or remove piles or convert the cluster.
+Use one controller. During a network partition, two controllers could disconnect opposite sides and cause [split brain](../../../concepts/bridge.md#split-brain). Switch to **Observe** before making changes through the [CLI](bridge-management.md). Previously submitted requests may still complete.
 
 {% endnote %}
 
 ## Review and execute a plan {#review}
 
-Enable **Manual** and choose an action from the [maintenance example](#maintenance) or [failover procedure](#failover). Follow these steps for each operation.
+Enable **Manual**. To open a plan, select an action under **More** on a pile card or click **Review failover** during an incident.
 
-1. Compare the pile states before and after the change. Open **Exact update / Copy CLI** and check the full list of changes and the receiving endpoint. Compare the expected generation in the plan with `Generation` in the latest [bridge list](bridge-management.md#list) output. The generation identifies the version of the bridge cluster state. If the values differ, refresh the plan. Check whether another synchronized pile will remain available for failover.
-1. Read the database warnings. If Skipper reports a risk or cannot verify all databases, assess the impact on applications. Cancel if you cannot confirm that an interruption is acceptable. Otherwise, select **I accept the database availability risk for this plan**.
-1. Click the **Execute** button for the action you reviewed. A plan is valid for up to 120 seconds. If the plan expires or the database impact changes, click **Refresh plan** and review the new plan.
-1. Wait for the expected states on the pile cards and check **Transition history**. A handoff message means Skipper submitted the request. After the transition, verify that your application can read and write data.
+1. **Before** shows the current pile state. **Submitted / after overlay** shows the proposed update. For example, when you select `pile-b` as the new primary, its row shows `SYNCHRONIZED` → `PROMOTED`.
+1. Compare `expected_generation` in **Exact update / Copy CLI** with `Generation` in the [bridge list](bridge-management.md#list) output. If the values differ, the plan is stale.
+1. If Skipper warns about database availability, click **Cancel** if an interruption is unacceptable. Otherwise, select **I accept the database availability risk for this plan**.
+1. If the plan is stale, 120 seconds have elapsed, or the warnings have changed, click **Refresh plan** and start over. Otherwise, click **Execute** for the selected action.
 
-After a timeout or an `AMBIGUOUS` outcome, the request might still take effect. Compare the latest attempt in **Logs**, the generation, and pile roles with [bridge list](bridge-management.md#list). Resolve the outcome before retrying.
+After submission, track changes in **Transition history**. The pile cards show the final states.
 
-If a planned action is unavailable, check the reason on the pile card. Skipper blocks planned operations while confirming a failure or when a failover plan is ready. For planned operations, Skipper must establish which piles participate in the cluster and assess each participant as **Healthy** or **Replicating**.
+After a timeout or an `AMBIGUOUS` outcome, do not repeat the command. Open **Exact request and attempt status** and compare the requested changes with the roles and generation from [bridge list](bridge-management.md#list). If the outcome remains unclear, send the request details and command output to your administrator.
 
-## Example of planned maintenance on the primary pile {#maintenance}
+## Planned maintenance on the primary pile {#maintenance}
 
-Suppose `pile-a` is `PRIMARY` and `pile-b` is `SYNCHRONIZED` and **Healthy**. To stop the nodes in `pile-a` for maintenance, [review and execute a separate plan](#review) for each change.
+In this two-pile cluster, `pile-a` is `PRIMARY`, and `pile-b` is `SYNCHRONIZED` and **Healthy**. [Approve a separate plan](#review) for each action.
 
-1. On the `pile-b` card, click **Switchover here**. Wait for `pile-b` to transition through `PROMOTED` to `PRIMARY` and for `pile-a` to become `SYNCHRONIZED`.
-1. On the `pile-a` card, click **Take offline**. Wait for `DISCONNECTED` before stopping the nodes. In the intermediate `SUSPENDED` state, the cluster still needs those nodes to commit configuration changes. In this example, no alternate pile remains during maintenance.
-1. After maintenance, start the nodes in `pile-a` and restore network connectivity. Click **Rejoin** for `pile-a`. Wait for it to move from `NOT_SYNCHRONIZED` to `SYNCHRONIZED`. Repeating a rejoin request can restart synchronization.
-1. Check **Databases** and verify application access. To move `PRIMARY` back to `pile-a`, wait for **Healthy** and click **Switchover here** on that pile.
+1. On the `pile-b` card, select **Switchover here**. Wait for `pile-b` to move from `PROMOTED` to `PRIMARY` and for `pile-a` to become `SYNCHRONIZED`.
+1. On the `pile-a` card, select **Take offline**. Stop its nodes only after the state changes to `DISCONNECTED`. While the pile is `SUSPENDED`, the cluster still needs those nodes to complete the operation. During maintenance, `pile-b` has no standby.
+1. After maintenance, start the nodes in `pile-a`, restore connectivity, and select **Rejoin**. Wait for `NOT_SYNCHRONIZED` to change to `SYNCHRONIZED`. Repeating **Rejoin** can restart synchronization.
+1. To return the `PRIMARY` role to `pile-a`, wait for **Healthy** and select **Switchover here** on its card.
 
 ## Failover {#failover}
 
-If a pile failure stalls writes, check Skipper's assessment and **Logs**. A single unreachable node is insufficient evidence of a pile failure.
+While **Confirming failure** is displayed, Skipper collects evidence and blocks planned operations. In **Auto**, Skipper submits the plan as soon as it is ready. For manual failover, enable **Manual**.
 
-1. In **Manual**, verify that the failed piles are stopped or isolated and cannot resume serving requests independently. If you see **Confirming failure**, wait for a decision. When **Plan ready** appears, click **Review failover**. Expand **Evidence and reasons** to check why Skipper proposes disconnecting each pile.
-1. [Review the plan](#review). All failed piles must transition to `DISCONNECTED` in a single request. If the primary pile failed, also check which synchronized pile will become `PRIMARY`. Execute the plan.
-1. After either manual or automatic failover, check the roles, database availability, and application access. Once you have repaired the disconnected piles, use **Rejoin** as in the [maintenance example](#maintenance).
+1. When **Plan ready** appears, click **Review failover**. Expand **Evidence and reasons** to see each pile's assessment (`verdict`) and the evidence behind it (`reasons`).
+1. **Submitted / after overlay** must show `DISCONNECTED` for all failed piles. If the primary failed, the same request must assign `PRIMARY` to a synchronized pile.
+1. [Approve the plan](#review) only after the failed piles have stopped or been isolated. Otherwise, they could resume serving requests independently.
 
-If no pile qualifies to become primary (`NO_CANDIDATE`) or nodes report conflicting states at the same generation (`VIEW_CONFLICT`), send the blocker, generation, and relevant **Logs** entries to your administrator. **Manual** and **Auto** apply the same failover checks.
+After failover, run [bridge list](bridge-management.md#list). The output should show one `PRIMARY` and `DISCONNECTED` for each failed pile. After repairs, use [Rejoin](#maintenance) to bring each pile back online.
+
+`NO_CANDIDATE` means no pile qualifies as primary. `VIEW_CONFLICT` means nodes report different states at the same generation. In either case, click **Copy snapshot** and send the snapshot to your administrator.

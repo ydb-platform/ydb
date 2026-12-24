@@ -196,9 +196,9 @@
 
 **Режим bridge** — это особая топология кластера, в рамках которой данные хранятся с синхронной репликацией между несколькими [pile](#pile). Особенности режима описаны в [{#T}](topology.md#bridge), а также в [{#T}](bridge.md).
 
-#### Шкиппер {#skipper}
+#### YDB Bridge Skipper {#skipper}
 
-[Шкиппер](../devops/deployment-options/manual/bridge-skipper.md) (YDB Bridge Skipper) следит за состоянием [pile](#pile) в одном кластере в [режиме bridge](#bridge). Этот внешний контроллер позволяет оператору переключать роли pile и может автоматически отключать отказавшие pile.
+[YDB Bridge Skipper](../devops/deployment-options/manual/bridge-skipper.md) управляет переключением [pile](#pile) в одном кластере в [режиме bridge](#bridge). Этот внешний контроллер выполняет переключение по команде оператора или автоматически при отказе.
 
 ### Таблица {#table}
 

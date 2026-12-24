@@ -343,6 +343,8 @@ public:
 
 private:
     void CheckPostponedQueue();
+    void SampleRecoveryEpochs(NKikimrBlobStorage::EVDiskQueueId queueId);
+    void CompareRecoveryEpoch(const IEventBase& ev);
 
 protected:
     const TIntrusivePtr<TBlobStorageGroupInfo> Info;
@@ -368,6 +370,7 @@ protected:
     std::shared_ptr<const TCostModel> CostModel;
     const TMonotonic RequestStartTime;
     THashMap<ui32, TActorId> NodeSubscriptions;
+    bool TrackRecoveryEpochs = false; // set by the requests that combine replies of several VDisks to confirm durability
 
 private:
     const TActorId Source;
@@ -375,6 +378,7 @@ private:
     TMessageRelevanceOwner RelevanceOwner;
     std::optional<TMessageRelevanceWatcher> ExternalRelevanceWatcher;
     ui32 RequestsInFlight = 0;
+    TStackVec<ui64, TypicalDisksInSubring> RecoveryEpochs; // per order number, as known before sending the first request
     std::unique_ptr<IEventBase> Response;
     TGroupLatencyReport Latency;
     THPTimer Timer;

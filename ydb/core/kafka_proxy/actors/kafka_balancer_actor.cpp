@@ -499,10 +499,9 @@ void TKafkaBalancerActor::JoinStepWaitJoinsIfMaster(NKqp::TEvKqp::TEvQueryRespon
     CurrentStep = JOIN_WAIT_JOINS;
 
     if (IsMaster) {
-        auto wakeup = std::make_unique<TEvents::TEvWakeup>(0);
         ctx.ActorSystem()->Schedule(
             TDuration::Seconds(MASTER_WAIT_JOINS_DELAY_SECONDS),
-            new IEventHandle(SelfId(), SelfId(), wakeup.release())
+            IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(0))
         );
     } else {
         JoinGroupNextStep(nullptr, ctx);
@@ -617,10 +616,9 @@ void TKafkaBalancerActor::JoinStepWaitProtocolChoosing(NKqp::TEvKqp::TEvQueryRes
 
     if (groupStatus->State < GROUP_STATE_SYNC) {
         CurrentStep = JOIN_WAIT_JOINS;
-        auto wakeup = std::make_unique<TEvents::TEvWakeup>(1);
         ctx.ActorSystem()->Schedule(
             TDuration::Seconds(MASTER_WAIT_JOINS_DELAY_SECONDS),
-            new IEventHandle(SelfId(), SelfId(), wakeup.release())
+            IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(1))
         );
         return;
     }
@@ -838,10 +836,9 @@ void TKafkaBalancerActor::SyncStepWaitAssignments(NKqp::TEvKqp::TEvQueryResponse
         }
 
         CurrentStep = SYNC_WAIT_ASSIGNMENTS;
-        auto wakeup = std::make_unique<TEvents::TEvWakeup>(2);
         ctx.ActorSystem()->Schedule(
             TDuration::Seconds(WAIT_MASTER_ASSIGNMENTS_PER_RETRY_SECONDS),
-            new IEventHandle(SelfId(), SelfId(), wakeup.release())
+            IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(2))
         );
         WaitingMasterRetryCount++;
         return;
@@ -1518,8 +1515,8 @@ void TKafkaBalancerActor::SendJoinGroupResponseOk(const TActorContext& ctx, ui64
         }
     }
 
-    Send(Context->ConnectionId, new TEvKafka::TEvReadSessionInfo(GroupId));
-    Send(Context->ConnectionId, new TEvKafka::TEvResponse(correlationId, response, EKafkaErrors::NONE_ERROR));
+    Send(Context->ConnectionId, NActors::NewEvent<TEvKafka::TEvReadSessionInfo>(GroupId));
+    Send(Context->ConnectionId, NActors::NewEvent<TEvKafka::TEvResponse>(correlationId, response, EKafkaErrors::NONE_ERROR));
     Die(ctx);
 }
 
@@ -1532,7 +1529,7 @@ void TKafkaBalancerActor::SendSyncGroupResponseOk(const TActorContext& ctx, ui64
     response->ErrorCode = EKafkaErrors::NONE_ERROR;
     response->AssignmentStr = TString(Assignments.data(), Assignments.size());
     response->Assignment = response->AssignmentStr;
-    Send(Context->ConnectionId, new TEvKafka::TEvResponse(correlationId, response, EKafkaErrors::NONE_ERROR));
+    Send(Context->ConnectionId, NActors::NewEvent<TEvKafka::TEvResponse>(correlationId, response, EKafkaErrors::NONE_ERROR));
     Die(ctx);
 }
 
@@ -1541,7 +1538,7 @@ void TKafkaBalancerActor::SendLeaveGroupResponseOk(const TActorContext& ctx, ui6
         {LogPrefix()});
     auto response = std::make_shared<TLeaveGroupResponseData>();
     response->ErrorCode = EKafkaErrors::NONE_ERROR;
-    Send(Context->ConnectionId, new TEvKafka::TEvResponse(corellationId, response, EKafkaErrors::NONE_ERROR));
+    Send(Context->ConnectionId, NActors::NewEvent<TEvKafka::TEvResponse>(corellationId, response, EKafkaErrors::NONE_ERROR));
     Die(ctx);
 }
 
@@ -1552,7 +1549,7 @@ void TKafkaBalancerActor::SendHeartbeatResponseOk(const TActorContext& ctx,
         {LogPrefix()});
     auto response = std::make_shared<THeartbeatResponseData>();
     response->ErrorCode = error;
-    Send(Context->ConnectionId, new TEvKafka::TEvResponse(corellationId, response, error));
+    Send(Context->ConnectionId, NActors::NewEvent<TEvKafka::TEvResponse>(corellationId, response, error));
     Die(ctx);
 }
 
@@ -1566,7 +1563,7 @@ void TKafkaBalancerActor::SendJoinGroupResponseFail(const TActorContext& ctx,
         {"reason", message});
     auto response = std::make_shared<TJoinGroupResponseData>();
     response->ErrorCode = error;
-    Send(Context->ConnectionId, new TEvKafka::TEvResponse(corellationId, response, error));
+    Send(Context->ConnectionId, NActors::NewEvent<TEvKafka::TEvResponse>(corellationId, response, error));
     Die(ctx);
 }
 
@@ -1583,7 +1580,7 @@ void TKafkaBalancerActor::SendSyncGroupResponseFail(const TActorContext& ctx,
     response->AssignmentStr = "";
     response->Assignment = response->AssignmentStr;
 
-    Send(Context->ConnectionId, new TEvKafka::TEvResponse(corellationId, response, error));
+    Send(Context->ConnectionId, NActors::NewEvent<TEvKafka::TEvResponse>(corellationId, response, error));
     Die(ctx);
 }
 
@@ -1596,7 +1593,7 @@ void TKafkaBalancerActor::SendLeaveGroupResponseFail(const TActorContext& ctx,
         {"reason", message});
     auto response = std::make_shared<TLeaveGroupResponseData>();
     response->ErrorCode = error;
-    Send(Context->ConnectionId, new TEvKafka::TEvResponse(corellationId, response, error));
+    Send(Context->ConnectionId, NActors::NewEvent<TEvKafka::TEvResponse>(corellationId, response, error));
     Die(ctx);
 }
 
@@ -1609,7 +1606,7 @@ void TKafkaBalancerActor::SendHeartbeatResponseFail(const TActorContext& ctx,
         {"reason", message});
     auto response = std::make_shared<THeartbeatResponseData>();
     response->ErrorCode = error;
-    Send(Context->ConnectionId, new TEvKafka::TEvResponse(corellationId, response, error));
+    Send(Context->ConnectionId, NActors::NewEvent<TEvKafka::TEvResponse>(corellationId, response, error));
     Die(ctx);
 }
 

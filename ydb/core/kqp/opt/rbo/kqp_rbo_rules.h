@@ -20,8 +20,8 @@ public:
 };
 
 // A Replicate becomes a stage with several outputs, which needs channel spilling.
-// Give each non-primary port a copy when separate evaluation is safe; the last
-// port reads the producer itself. Enable after logical rewrites and pruning,
+// Give each non-primary output a copy when separate evaluation is safe; the last
+// output reads the producer itself. Enable after logical rewrites and pruning,
 // before read pushdown. Stage assignment rejects remaining sharing without spilling.
 class TExpandReplicateRule final: public IRule {
 public:
@@ -259,7 +259,7 @@ class TRewriteRightJoinRule : public ISimplifiedRule {
 class TRewriteJoinToIndexLookupJoinRule: public ISimplifiedRule {
 public:
     TRewriteJoinToIndexLookupJoinRule()
-        : ISimplifiedRule("Rewrite join into index lookup join", ERuleProperties::RequireParents | ERuleProperties::RequireTypes) {
+        : ISimplifiedRule("Rewrite join into index lookup join", ERuleProperties::RequireParents | ERuleProperties::RequireTypes | ERuleProperties::RequireMetadata) {
     }
 
     virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
@@ -683,6 +683,14 @@ class TAssignStagesStage final: public IRBOStage {
     void RunStage(TOpRoot& root, TRBOContext& ctx) override;
 };
 
+class TFuseColumnReadRule final : public IRule {
+public:
+    TFuseColumnReadRule() : IRule("Fuse a column read with its Map consumer", ERuleProperties::RequireParents) {}
+
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    bool MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
+};
+
 /**
  * Separate global constant folding stage
  */
@@ -736,6 +744,14 @@ class TPropagateTopSortThroughStageRule : public ISimplifiedRule {
 
     virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
     virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;
+};
+
+class TFuseFilteredRowReadLimitsRule : public ISimplifiedRule {
+public:
+    TFuseFilteredRowReadLimitsRule() : ISimplifiedRule("Fuse limits over a filtered row read", ERuleProperties::RequireParents) {}
+
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
 };
 
 /**

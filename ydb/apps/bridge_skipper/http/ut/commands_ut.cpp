@@ -106,6 +106,18 @@ Y_UNIT_TEST_SUITE(THttpCommands) {
         UNIT_ASSERT_VALUES_EQUAL(filtered["rows"].GetArray().size(), 1);
     }
 
+    Y_UNIT_TEST(ParserAcceptsJsonMediaTypeCaseAndOptionalWhitespace) {
+        THttpResponse error;
+        for (const TStringBuf contentType : {"Application/JSON", "application/json ; charset=utf-8",
+                " Application/JSON\t; charset=utf-8"})
+        {
+            UNIT_ASSERT_C(ParseCommand("/api/mode", contentType, ModeBody, error), contentType);
+        }
+        UNIT_ASSERT(!ParseCommand("/api/mode", "application /json", ModeBody, error));
+        UNIT_ASSERT_VALUES_EQUAL(error.Status, 400);
+        UNIT_ASSERT_STRING_CONTAINS(error.Body, "JSON_REQUIRED");
+    }
+
     Y_UNIT_TEST(ParserRejectsUnsupportedActionsBodiesAndNonDecimalRevisions) {
         THttpResponse error;
         const auto mode = ParseCommand("/api/mode", "application/json; charset=utf-8", ModeBody, error);

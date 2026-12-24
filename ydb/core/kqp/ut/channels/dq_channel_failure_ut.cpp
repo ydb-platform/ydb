@@ -686,8 +686,8 @@ struct TEarlyFinishSubscribeTest : public TSessionTest {
             << ", log1=" << GetReconciliationLog(Debug1));
 
         for (auto [from, to, control] : {std::tuple(NodeIndex0, NodeIndex1, Control0), std::tuple(NodeIndex1, NodeIndex0, Control1)}) {
-            Runtime->Send(new NActors::IEventHandle(Runtime->GetInterconnectProxy(from, to), control,
-                new NActors::TEvInterconnect::TEvPoisonSession()), from, true);
+            Runtime->Send(NActors::IEventHandle::Create(Runtime->GetInterconnectProxy(from, to), control,
+                NActors::NewEvent<NActors::TEvInterconnect::TEvPoisonSession>()), from, true);
         }
         UNIT_ASSERT_C(WaitFor([&]() {
             return GetReconciliationLog(Debug0).Contains("D") && GetReconciliationLog(Debug1).Contains("D");

@@ -50,7 +50,7 @@ struct TSnapshotTilingSettings {
     /// Lag of the compacted snapshot S behind the clock from which the advance runs by itself. Without a delay overload
     /// it is then the last source of its shard, taken when nothing else is due, and the shards of the node share it by
     /// delay buckets: bucket n is a lag in [trigger * 2^(n-1), trigger * 2^n), and a shard yields to the shards in higher
-    /// buckets. Without a trigger the advance is disabled.
+    /// buckets. Not set: only a forced compaction runs the advance, which it does below the trigger too.
     std::optional<TDuration> DelayTrigger = TDuration::Minutes(15);
     /// Lag at which the advance is critical and the planner reports overload. When set, the advance is a source like the
     /// others, its level rising linearly from the trigger. Not set, the default: the lag is never an overload. Needs a
@@ -60,10 +60,10 @@ struct TSnapshotTilingSettings {
     /// portion change.
     TDuration StallRetry = TDuration::Minutes(1);
     ui32 CompactionThreads = 2;
-    /// Node gap rule: a source more than this many levels below the node's highest overload level is held back. For the
-    /// advance by delay buckets the scale continues below level 0, starting with the node's highest bucket.
-    /// With a gap of 3 the three highest buckets advance while no shard has a source at its trigger. Each level
-    /// above zero excludes one more bucket.
+    /// Node gap rule: a source more than this many levels below the node's highest overload level is held back, except
+    /// the advance of a forced compaction. For the advance by delay buckets the scale goes on below level 0, the node's
+    /// highest bucket first: with 3, the three highest buckets advance while no shard has a source at its trigger, one
+    /// bucket fewer for every level some shard is at, none from level 3.
     ui32 MaxPriorityGap = 3;
 
     ui8 TopLevel() const;

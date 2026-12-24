@@ -670,9 +670,9 @@ public:
             : "SELECT " + ToString(value) + " AS compile_limit;";
         TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin",
             sql, TKqpQuerySettings(type), nullptr, *gucSettings);
-        auto request = MakeHolder<TEvKqp::TEvCompileRequest>(token, "", Nothing(),
+        auto request = THolder(NActors::NewEvent<TEvKqp::TEvCompileRequest>(token, "", Nothing(),
             std::move(query), false, false, TInstant::Max(), nullptr, gucSettings, Nothing(),
-            std::make_shared<std::atomic<bool>>(true), context);
+            std::make_shared<std::atomic<bool>>(true), context));
         if (split) {
             auto tempTables = std::make_shared<TKqpTempTablesState>();
             tempTables->Database = "/Root";
@@ -680,7 +680,7 @@ public:
             request->TempTablesState = std::move(tempTables);
             request->Split = true;
         }
-        Runtime.Send(new IEventHandle(CompileService, Edge, request.Release()));
+        Runtime.Send(IEventHandle::Create(CompileService, Edge, request.Release()));
     }
 
     static auto MakeValidationRequest(ui32 columnCount = 1, TInstant deadline = TInstant::Max(),

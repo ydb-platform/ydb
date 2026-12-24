@@ -1153,6 +1153,7 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
 
     // CBO stages.
     TVector<std::unique_ptr<IRule>> initialCBOStageRules;
+    initialCBOStageRules.emplace_back(std::make_unique<TPushMapElementsIntoMapRule>());
     initialCBOStageRules.emplace_back(std::make_unique<TPullUpMapOverCBORule>());
     initialCBOStageRules.emplace_back(std::make_unique<TBuildInitialCBOTreeRule>());
     initialCBOStageRules.emplace_back(std::make_unique<TExpandCBOTreeRule>());
@@ -1190,6 +1191,7 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     TVector<std::unique_ptr<IRule>> physicalJoinRules;
     // Late inlining can merge sort keys, for example two aliases of the same aggregate.
     physicalJoinRules.emplace_back(std::make_unique<TEliminateDuplicateSortKeysRule>());
+    physicalJoinRules.emplace_back(std::make_unique<TFuseFilteredRowReadLimitsRule>());
     physicalJoinRules.emplace_back(std::make_unique<TRewriteJoinToIndexLookupJoinRule>());
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Physical rewrites II", std::move(physicalJoinRules)));
 
@@ -1216,6 +1218,7 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
 
     // Optimize physical stages.
     TVector<std::unique_ptr<IRule>> optimizePhysicalStagesRules;
+    optimizePhysicalStagesRules.emplace_back(std::make_unique<TFuseColumnReadRule>());
     optimizePhysicalStagesRules.emplace_back(std::make_unique<TPropagateAggregateThroughStageRule>());
     // Matches an intermediate aggregate once it shares the stage of a column table read.
     optimizePhysicalStagesRules.emplace_back(std::make_unique<TPushOlapAggregateRule>());

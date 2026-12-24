@@ -22,21 +22,54 @@ def log(msg: str):
     print(msg)
 
 
+def skips_chunk_outputs(node):
+    # With --dont-merge-split-tests the accumulator forwards the original
+    # directories and skips both representations when merging reports.
+    cmds = node.get('cmds', [])
+    if len(cmds) != 1:
+        return False
+    args = cmds[0]['cmd_args']
+    if args[1:2] != ['results_accumulator'] or '--keep-paths' not in args:
+        return False
+    options = set(zip(args, args[1:]))
+    return (('--skip-file', 'testing_out_stuff.tar.zstd') in options
+            and ('--skip-dir', 'testing_out_stuff') in options)
+
+
+def disable_cache(node):
+    # Preserve UIDs referenced by the original context, but never cache
+    # directory-only results under an archive-producing UID.
+    node['cache'] = False
+    node.pop('self_uid', None)
+
+
 def use_directory_outputs(graph):
-    # Keep the original output contract if another node may consume the archive.
     tests = {
         node['uid']: node
         for node in graph['graph']
-        if node.get('node-type') == 'test' and node.get('stable_dir_outputs')
+        if node.get('node-type') == 'test'
     }
-    if not tests:
-        return 0
+    consumers = {uid: [] for uid in tests}
     for node in graph['graph']:
         for dep in node.get('deps', []):
-            tests.pop(dep, None)
+            if dep in consumers:
+                consumers[dep].append(node)
 
+    accumulators = {
+        uid for uid, node in tests.items()
+        if not consumers[uid] and skips_chunk_outputs(node)
+    }
     changed = 0
-    for node in tests.values():
+    for uid, node in tests.items():
+        if not node.get('stable_dir_outputs'):
+            continue
+        parents = consumers[uid]
+        accumulator = None
+        if parents:
+            # A downstream merger or any additional consumer may need the tar.
+            if len(parents) != 1 or parents[0]['uid'] not in accumulators:
+                continue
+            accumulator = parents[0]
         for cmd in node['cmds']:
             args = cmd['cmd_args']
             if args[1:2] != ['run_test'] or '--dir-outputs' not in args or '--should-tar-dir-outputs' not in args:
@@ -47,16 +80,24 @@ def use_directory_outputs(graph):
             archive = args[i + 2]
             if archive not in node['outputs'] or not archive.endswith('/testing_out_stuff.tar.zstd'):
                 continue
-            if os.path.join(os.path.dirname(archive), 'testing_out_stuff') not in node.get('dir_outputs', []):
+            directory = os.path.join(os.path.dirname(archive), 'testing_out_stuff')
+            if directory not in node.get('dir_outputs', []):
                 continue
 
-            # Preserve the UID referenced by the original context, but never cache
-            # directory-only results under the UID of an archive-producing node.
+            if accumulator is not None:
+                if directory not in accumulator.get('dir_outputs', []) or archive not in accumulator.get('outputs', []):
+                    continue
+                if archive in accumulator.get('tared_outputs', []):
+                    continue
+                accumulator['outputs'].remove(archive)
+                if archive in accumulator.get('inputs', []):
+                    accumulator['inputs'].remove(archive)
+                disable_cache(accumulator)
+
             del args[i:i + 3]
             node['outputs'].remove(archive)
             node['stable_dir_outputs'] = False
-            node['cache'] = False
-            node.pop('self_uid', None)
+            disable_cache(node)
             changed += 1
             break
     return changed

@@ -327,6 +327,11 @@ public:
         return Client.MkDir(std::forward<Args>(args)...);
     }
 
+    template <typename... Args>
+    auto RmDir(Args&&... args) {
+        return Client.RmDir(std::forward<Args>(args)...);
+    }
+
     void SendAsync(const TActorId& recipient, IEventBase* ev) {
         Server.GetRuntime()->Send(IEventHandle::Create(recipient, Sender, ev));
     }

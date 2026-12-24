@@ -309,6 +309,25 @@ Y_UNIT_TEST_SUITE(BridgeMixedStorage) {
         checker.Write(ordinary);
         checker.Write(bridged);
 
+        // Stopping a pile may change the distconf root. Wait for the bootstrap config
+        // to reach every node before any of them can take over with generation zero.
+        const auto bootstrapDeadline = env.Runtime->GetClock() + TDuration::Seconds(30);
+        for (ui32 nodeId : env.Runtime->GetNodes()) {
+            const auto local = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
+            const auto warden = MakeBlobStorageNodeWardenID(nodeId);
+            env.Runtime->Send(IEventHandle::Create(warden, local,
+                NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true)), nodeId);
+            for (;;) {
+                const auto reply = env.WaitForEdgeActorEvent<TEvNodeWardenStorageConfig>(local, false, bootstrapDeadline);
+                UNIT_ASSERT_C(reply && reply->Get()->Config, "Missing bootstrap config on node " << nodeId);
+                if (reply->Get()->Config->GetGeneration()) {
+                    break;
+                }
+            }
+            env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, warden, local, nullptr, 0), nodeId);
+            env.Runtime->DestroyActor(local);
+        }
+
         auto disconnect = [&](ui32 pile) {
             // Like BridgeFailover, pause the test bootstrapper's immediate retries
             // while distconf commits the state that makes static storage available again.

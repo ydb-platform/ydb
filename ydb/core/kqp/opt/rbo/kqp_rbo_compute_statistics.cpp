@@ -288,7 +288,7 @@ void TOpReplicate::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
         return *output;
     };
     // Producer metadata may mention IDs it does not output (e.g. columns a
-    // semi lookup join fetched). Keep only what this port can rebind.
+    // semi lookup join fetched). Keep only what this output can rebind.
     const auto rebindAll = [&](auto& columns) {
         columns = columns.Unordered().IsSubsetOf(inputs)
             ? RebindColumns(columns, rebind) : std::remove_reference_t<decltype(columns)>{};
@@ -301,7 +301,7 @@ void TOpReplicate::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
         sourceStats.Add(rebind(id));
     }
     metadata.SourceStatsColumns = std::move(sourceStats);
-    // The port is another instance of every relation it reads from.
+    // The output is another instance of every relation it reads from.
     auto& lineage = planProps.ColumnLineage;
     THashMap<ui32, ui32> relations;
     const auto rebindRelation = [&](ui32 relation) {

@@ -143,11 +143,7 @@ private:
 
         if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
             // OK
-            if (IsTopicCreated()) {
-                return UpdateTopic();
-            } else {
-                NotifyQueueLeader();
-            }
+            return UpdateTopic();
         } else {
             RLOG_SQS_WARN("Request failed: " << record);
             MakeError(result, NErrors::INTERNAL_FAILURE);

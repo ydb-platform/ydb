@@ -242,7 +242,7 @@ private:
     void Handle(TEvExecute::TPtr& ev) {
         TGuard guard(*Alloc);
         ev->Get()->Action(*Sink, HolderFactory);
-        Send(ev->Sender, new TEvents::TEvWakeup());
+        Send(ev->Sender, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Handle(TEvents::TEvPoison::TPtr& ev) {
@@ -250,7 +250,7 @@ private:
             TGuard guard(*Alloc);
             Sink->PassAway();
         }
-        Send(ev->Sender, new TEvents::TEvWakeup());
+        Send(ev->Sender, NActors::NewEvent<TEvents::TEvWakeup>());
         PassAway();
     }
 
@@ -533,7 +533,7 @@ public:
         auto alloc = Settings.Alloc;
         TGuard guard(*alloc);
         Writer = Register(CreateKqpBufferWriterActor(std::move(Settings)));
-        Send(edge, new TEvents::TEvWakeup());
+        Send(edge, NActors::NewEvent<TEvents::TEvWakeup>());
         PassAway();
     }
 

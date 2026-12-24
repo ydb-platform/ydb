@@ -572,12 +572,12 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto read = f.Read({id});
         read->Props.Metadata.emplace().ShuffledByColumns = {id};
         auto hub = TReplicate::Create(read, f.Pos, f.Props.InfoUnitRegistry);
-        auto port = hub->AddOutput();
-        port->ComputeMetadata(f.RboCtx, f.Props);
-        UNIT_ASSERT(port->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{id});
+        auto replicateOutput = hub->AddOutput();
+        replicateOutput->ComputeMetadata(f.RboCtx, f.Props);
+        UNIT_ASSERT(replicateOutput->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{id});
 
-        auto map = f.Copies(port, {{f.Id(), id}});
-        auto filter = MakeIntrusive<TOpFilter>(port, f.Pos, f.Constant());
+        auto map = f.Copies(replicateOutput, {{f.Id(), id}});
+        auto filter = MakeIntrusive<TOpFilter>(replicateOutput, f.Pos, f.Constant());
         map->ComputeMetadata(f.RboCtx, f.Props);
         filter->ComputeMetadata(f.RboCtx, f.Props);
         UNIT_ASSERT(map->Props.Metadata->ShuffledByColumns.Items().empty());
@@ -782,7 +782,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         check(MakeIntrusive<TOpEmptySource>(f.Pos, parameter), ELogicalCardinality::ZeroOrMore, 1);
     }
 
-    Y_UNIT_TEST(LimitZeroOnPrimaryReplicatePort) {
+    Y_UNIT_TEST(LimitZeroOnPrimaryReplicateOutput) {
         NTests::TIdTestContext f;
         const auto value = f.Id("value"), output = f.Id();
         const auto* field = f.ExprCtx.MakeType<TItemExprType>("value", f.ExprCtx.MakeType<TDataExprType>(EDataSlot::Int32));
@@ -1198,7 +1198,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT(lineage.GetAliases(second->Props.Metadata->HintRelations) == TVector<TString>{"_aggregate"});
     }
 
-    Y_UNIT_TEST(CopiesAndReplicatePortsTranslateSourceStatisticsEligibility) {
+    Y_UNIT_TEST(CopiesAndReplicateOutputsTranslateSourceStatisticsEligibility) {
         NTests::TIdTestContext f;
         const auto source = f.Id(), copy = f.Id();
         auto read = f.Read({source});

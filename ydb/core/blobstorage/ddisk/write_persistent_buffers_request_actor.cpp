@@ -179,10 +179,8 @@ namespace NKikimr::NDDisk {
         auto msg = std::make_unique<TEvWritePersistentBuffers>(creds, selector, inflight.Lsn, NDDisk::TWriteInstruction(0),
             inflight.PersistentBufferIds, inflight.Timeout);
         msg->AddPayload(TRope(payload));
-        // Forward the checksums persisted on the source record. Successful writes always store them,
-        // so a successful source read returns exactly one checksum per aligned block. Without this,
-        // TEvReadThenWritePersistentBuffers would re-replicate a record that the destination would
-        // then reject as a checksum-less write.
+        // Forward the source's stored payload checksums when the read returns them.
+        // A source read can succeed with an empty checksum list.
         msg->Record.MutableChecksums()->CopyFrom(record.GetChecksums());
         // Keep the request represented in actor-owned state across the read-to-write
         // transition, so poison cannot overtake a queued fan-out self-message.

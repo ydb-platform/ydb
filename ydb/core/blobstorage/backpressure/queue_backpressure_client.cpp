@@ -392,6 +392,10 @@ private:
                 return;
             }
 
+            if constexpr (requires { record.GetRecoveryEpoch(); }) {
+                UpdateRecoveryEpoch(record.GetRecoveryEpoch());
+            }
+
             // update cost model if received
             if (qos.HasCostSettings()) {
                 const auto& settings = qos.GetCostSettings();
@@ -618,8 +622,15 @@ private:
     // CONNECT SECTOR
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+    void UpdateRecoveryEpoch(ui64 epoch) {
+        if (epoch && epoch != FlowRecord->RecoveryEpoch.load(std::memory_order_relaxed)) {
+            FlowRecord->RecoveryEpoch.store(epoch, std::memory_order_release);
+        }
+    }
+
     void ResetConnection(const TActorContext& ctx, NKikimrProto::EReplyStatus status, const TString& errorReason,
             TDuration timeout) {
+        FlowRecord->RecoveryEpoch.store(0, std::memory_order_release);
         switch (State) {
             case EState::INITIAL:
             case EState::CHECK_READINESS_SENT:
@@ -782,6 +793,7 @@ private:
             if (record.HasCostSettings()) {
                 Queue.UpdateCostModel(ctx.Now(), TCostModel::FromReadiness(record.GetCostSettings(), GType));
             }
+            UpdateRecoveryEpoch(record.GetRecoveryEpoch());
             SendConnectedQueueState(ctx, record.HasCostSettings() ? CheckReadinessSentAt : TMonotonic::Zero(),
                 UsesPerPoolHugeBlobSize(record.GetCostSettings()));
             Queue.OnConnect();
@@ -887,6 +899,7 @@ private:
             // It's a response for an already replied request, just ignore it
             return;
         }
+        UpdateRecoveryEpoch(ev->Get()->Record.GetRecoveryEpoch());
         for (; NumStatusRequestsInFlight; --NumStatusRequestsInFlight) {
             const TStatusRequestItem& request = StatusRequests.front();
             auto response = std::make_unique<TEvBlobStorage::TEvVStatusResult>();
@@ -1063,6 +1076,7 @@ private:
             RegisterActorInUniversalScheduler(SelfId(), nullptr, ctx.ActorSystem());
         }
         Unsubscribe(RemoteVDisk.NodeId(), ctx);
+        FlowRecord->RecoveryEpoch.store(0, std::memory_order_release);
         Drain(ctx, NKikimrProto::ERROR, "BS_QUEUE terminated");
         return TActor::Die(ctx);
     }

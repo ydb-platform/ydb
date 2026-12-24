@@ -234,8 +234,8 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
 
         // put blob 1
         {
-            auto ev = new TEvDqSpilling::TEvWrite(1, CreateRope(10, 'a'));
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvWrite>(1, CreateRope(10, 'a'));
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvWriteResult>(tester, TDuration::Seconds(1));
             UNIT_ASSERT_VALUES_EQUAL(1, resp->Get()->BlobId);
@@ -243,8 +243,8 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
 
         // put blob 2
         {
-            auto ev = new TEvDqSpilling::TEvWrite(2, CreateRope(11, 'z'));
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvWrite>(2, CreateRope(11, 'z'));
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvWriteResult>(tester, TDuration::Seconds(1));
             UNIT_ASSERT_VALUES_EQUAL(2, resp->Get()->BlobId);
@@ -252,8 +252,8 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
 
         // get blob 1
         {
-            auto ev = new TEvDqSpilling::TEvRead(1);
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvRead>(1);
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvReadResult>(tester, TDuration::Seconds(1));
             UNIT_ASSERT_VALUES_EQUAL(1, resp->Get()->BlobId);
@@ -264,8 +264,8 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
 
         // get blob 2
         {
-            auto ev = new TEvDqSpilling::TEvRead(2);
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvRead>(2);
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvReadResult>(tester, TDuration::Seconds(1));
             UNIT_ASSERT_VALUES_EQUAL(2, resp->Get()->BlobId);
@@ -308,16 +308,16 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         runtime.WaitBootstrap();
 
         {
-            auto ev = new TEvDqSpilling::TEvWrite(1, CreateRope(51, 'a'));
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvWrite>(1, CreateRope(51, 'a'));
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvWriteResult>(tester);
             UNIT_ASSERT_VALUES_EQUAL(1, resp->Get()->BlobId);
         }
 
         {
-            auto ev = new TEvDqSpilling::TEvWrite(2, CreateRope(50, 'b'));
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvWrite>(2, CreateRope(50, 'b'));
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvError>(tester);
             UNIT_ASSERT_STRINGS_EQUAL("Total size limit exceeded: 0/0Mb", resp->Get()->Message);
@@ -339,16 +339,16 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         runtime.WaitBootstrap();
 
         {
-            auto ev = new TEvDqSpilling::TEvWrite(1, CreateRope(51, 'a'));
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvWrite>(1, CreateRope(51, 'a'));
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvWriteResult>(tester);
             UNIT_ASSERT_VALUES_EQUAL(1, resp->Get()->BlobId);
         }
 
         {
-            auto ev = new TEvDqSpilling::TEvWrite(2, CreateRope(50, 'b'));
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvWrite>(2, CreateRope(50, 'b'));
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvError>(tester);
             UNIT_ASSERT_STRINGS_EQUAL("File size limit exceeded: 0/0Mb", resp->Get()->Message);
@@ -360,13 +360,13 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
     }
 
     void WriteOk(TTestActorRuntime& runtime, const TActorId& actor, const TActorId& tester, ui64 blobId, ui32 size) {
-        runtime.Send(new IEventHandle(actor, tester, new TEvDqSpilling::TEvWrite(blobId, CreateRope(size, 'a'))));
+        runtime.Send(IEventHandle::Create(actor, tester, NActors::NewEvent<TEvDqSpilling::TEvWrite>(blobId, CreateRope(size, 'a'))));
         auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvWriteResult>(tester);
         UNIT_ASSERT_VALUES_EQUAL(blobId, resp->Get()->BlobId);
     }
 
     void WriteFails(TTestActorRuntime& runtime, const TActorId& actor, const TActorId& tester, ui64 blobId, ui32 size) {
-        runtime.Send(new IEventHandle(actor, tester, new TEvDqSpilling::TEvWrite(blobId, CreateRope(size, 'b'))));
+        runtime.Send(IEventHandle::Create(actor, tester, NActors::NewEvent<TEvDqSpilling::TEvWrite>(blobId, CreateRope(size, 'b'))));
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvDqSpilling::TEvError>(tester));
     }
 
@@ -406,7 +406,7 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         UNIT_ASSERT(NFs::Exists(computeFile.GetPath()));
         computeFile.ForceDelete();
 
-        runtime.Send(new IEventHandle(compute, tester, new TEvDqSpilling::TEvRead(1)));
+        runtime.Send(IEventHandle::Create(compute, tester, NActors::NewEvent<TEvDqSpilling::TEvRead>(1)));
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvDqSpilling::TEvError>(tester));
         UNIT_ASSERT_VALUES_EQUAL(CounterVal(runtime, ESpillingType::Compute, "IoErrors"), 1);
         UNIT_ASSERT_VALUES_EQUAL(CounterVal(runtime, ESpillingType::Compute, "Errors"), 2);
@@ -427,8 +427,8 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
 
         for (ui32 i = 0; i < 5; ++i) {
             // Cerr << "---- store blob #" << i << Endl;
-            auto ev = new TEvDqSpilling::TEvWrite(i, CreateRope(20, 'a' + i));
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvWrite>(i, CreateRope(20, 'a' + i));
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvWriteResult>(tester);
             UNIT_ASSERT_VALUES_EQUAL(i, resp->Get()->BlobId);
@@ -438,8 +438,8 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
 
         for (i32 i = 4; i >= 0; --i) {
             // Cerr << "---- load blob #" << i << Endl;
-            auto ev = new TEvDqSpilling::TEvRead(i, true);
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvRead>(i, true);
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvReadResult>(tester);
             UNIT_ASSERT_VALUES_EQUAL(i, resp->Get()->BlobId);
@@ -469,8 +469,8 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
 
         for (ui32 i = 0; i < 5; ++i) {
             // Cerr << "---- store blob #" << i << Endl;
-            auto ev = new TEvDqSpilling::TEvWrite(i, CreateRope(20, 'a' + i));
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvWrite>(i, CreateRope(20, 'a' + i));
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvWriteResult>(tester);
             UNIT_ASSERT_VALUES_EQUAL(i, resp->Get()->BlobId);
@@ -483,8 +483,8 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
 
         for (i32 i = 4; i >= 0; --i) {
             // Cerr << "---- load blob #" << i << Endl;
-            auto ev = new TEvDqSpilling::TEvRead(i, true);
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvRead>(i, true);
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvReadResult>(tester);
             UNIT_ASSERT_VALUES_EQUAL(i, resp->Get()->BlobId);
@@ -516,15 +516,15 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
             THttpRequest httpReq(HTTP_METHOD_GET);
             NMonitoring::TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, nullptr, "", nullptr);
 
-            runtime.Send(new IEventHandle(spillingService, tester, new NMon::TEvHttpInfo(monReq)));
+            runtime.Send(IEventHandle::Create(spillingService, tester, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
             auto resp = runtime.GrabEdgeEvent<NMon::TEvHttpInfoRes>(tester, TDuration::Seconds(1));
             UNIT_ASSERT(((NMon::TEvHttpInfoRes*) resp->Get())->Answer.Contains(TStringBuilder() << "Used file descriptors (compute): " << expected));
         };
 
         // write some blobs; one file per blob is created when MultiPart is true, a file per client otherwise
         for (ui32 i = 0; i < numBlobs; ++i) {
-            auto ev = new TEvDqSpilling::TEvWrite(i, CreateRope(20, 'a' + i));
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvWrite>(i, CreateRope(20, 'a' + i));
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvWriteResult>(tester);
         }
@@ -534,8 +534,8 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         // read back a single blob
         {
             const size_t blobIdx = 0;
-            auto ev = new TEvDqSpilling::TEvRead(blobIdx);
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvRead>(blobIdx);
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvReadResult>(tester);
         }
 
@@ -589,8 +589,8 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         runtime.WaitBootstrap();
 
         {
-            auto ev = new TEvDqSpilling::TEvWrite(0, CreateRope(20, 'a'));
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvWrite>(0, CreateRope(20, 'a'));
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvWriteResult>(tester);
             UNIT_ASSERT_VALUES_EQUAL(0, resp->Get()->BlobId);
@@ -599,8 +599,8 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         blobFile.ForceDelete();
 
         {
-            auto ev = new TEvDqSpilling::TEvRead(0, true);
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvRead>(0, true);
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvError>(tester);
             auto err = resp->Get()->Message;
@@ -640,7 +640,7 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
             THttpRequest httpReq(HTTP_METHOD_GET);
             NMonitoring::TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, nullptr, "", nullptr);
 
-            runtime.Send(new IEventHandle(spillingSvc, tester, new NMon::TEvHttpInfo(monReq)));
+            runtime.Send(IEventHandle::Create(spillingSvc, tester, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
             auto resp = runtime.GrabEdgeEvent<NMon::TEvHttpInfoRes>(tester, TDuration::Seconds(1));
             UNIT_ASSERT(((NMon::TEvHttpInfoRes*) resp->Get())->Answer.Contains("Used file descriptors (compute): 0"));
         }
@@ -663,8 +663,8 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         // Write the first blob. Because MaxFilePartSize is small and RemoveBlobsAfterRead is on,
         // this blob lands in its own file part "1_test_0".
         {
-            auto ev = new TEvDqSpilling::TEvWrite(0, CreateRope(20, 'a'));
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvWrite>(0, CreateRope(20, 'a'));
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvWriteResult>(tester);
             UNIT_ASSERT_VALUES_EQUAL(0, resp->Get()->BlobId);
@@ -678,8 +678,8 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         // Write the second blob. It requires a fresh file part ("1_test_1"), whose creation now
         // fails with an IO error.
         {
-            auto ev = new TEvDqSpilling::TEvWrite(1, CreateRope(20, 'b'));
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvWrite>(1, CreateRope(20, 'b'));
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvError>(tester);
             UNIT_ASSERT_C(resp->Get()->Message.Contains("1_test_1"), resp->Get()->Message);
@@ -802,9 +802,9 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
 
         auto sendOp = [&](ui64 blobId) {
             IEventBase* ev = write
-                ? static_cast<IEventBase*>(new TEvDqSpilling::TEvWrite(blobId, CreateRope(10, 'a')))
-                : new TEvDqSpilling::TEvRead(0, false);
-            runtime.Send(new IEventHandle(setup.Actor, setup.Tester, ev));
+                ? static_cast<IEventBase*>(NActors::NewEvent<TEvDqSpilling::TEvWrite>(blobId, CreateRope(10, 'a')))
+                : NActors::NewEvent<TEvDqSpilling::TEvRead>(0, false);
+            runtime.Send(IEventHandle::Create(setup.Actor, setup.Tester, ev));
         };
 
         TAutoPtr<IEventHandle> response;
@@ -906,8 +906,8 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         };
 
         for (ui32 i = 0; i < iters; ++i) {
-            auto ev = new TEvDqSpilling::TEvWrite(i, CreateRope(10, 'a'));
-            runtime.Send(new IEventHandle(spillingActors[i], tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvWrite>(i, CreateRope(10, 'a'));
+            runtime.Send(IEventHandle::Create(spillingActors[i], tester, ev));
         }
 
         runtime.DispatchEvents(options);
@@ -969,10 +969,10 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
             auto spillingActor = runtime.StartSpillingActor(tester);
             runtime.WaitBootstrap();
 
-            runtime.Send(new IEventHandle(
+            runtime.Send(IEventHandle::Create(
                 spillingActor,
                 tester,
-                new TEvDqSpilling::TEvWrite(1, CreateRope(10, 'a'))));
+                NActors::NewEvent<TEvDqSpilling::TEvWrite>(1, CreateRope(10, 'a'))));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvWriteResult>(tester, TDuration::Seconds(1));
             UNIT_ASSERT_VALUES_EQUAL(resp->Get()->BlobId, 1);
@@ -1005,7 +1005,7 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         auto spillingActor = runtime.StartSpillingActor(tester);
         runtime.WaitBootstrap();
 
-        runtime.Send(new IEventHandle(spillingActor, tester, new TEvDqSpilling::TEvWrite(1, CreateRope(10, 'a'))));
+        runtime.Send(IEventHandle::Create(spillingActor, tester, NActors::NewEvent<TEvDqSpilling::TEvWrite>(1, CreateRope(10, 'a'))));
         auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvWriteResult>(tester, TDuration::Seconds(1));
         UNIT_ASSERT_VALUES_EQUAL(resp->Get()->BlobId, 1);
 
@@ -1220,7 +1220,7 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         auto tester = runtime.AllocateEdgeActor();
         auto spillingActor = runtime.StartSpillingActor(tester);
         runtime.WaitBootstrap();
-        runtime.Send(new IEventHandle(spillingActor, tester, new TEvDqSpilling::TEvWrite(1, CreateRope(10, 'a'))));
+        runtime.Send(IEventHandle::Create(spillingActor, tester, NActors::NewEvent<TEvDqSpilling::TEvWrite>(1, CreateRope(10, 'a'))));
         auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvWriteResult>(tester, TDuration::Seconds(1));
         UNIT_ASSERT_VALUES_EQUAL(resp->Get()->BlobId, 1);
 
@@ -1248,8 +1248,8 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
 
         // put blob 1
         {
-            auto ev = new TEvDqSpilling::TEvWrite(1, CreateRope(10, 'a'));
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvWrite>(1, CreateRope(10, 'a'));
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvError>(tester, TDuration::Seconds(1));
             UNIT_ASSERT_EQUAL("Spilling Service not started", resp->Get()->Message);
@@ -1257,8 +1257,8 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
 
         // get blob 1
         {
-            auto ev = new TEvDqSpilling::TEvRead(1);
-            runtime.Send(new IEventHandle(spillingActor, tester, ev));
+            auto ev = NActors::NewEvent<TEvDqSpilling::TEvRead>(1);
+            runtime.Send(IEventHandle::Create(spillingActor, tester, ev));
 
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvError>(tester, TDuration::Seconds(1));
             UNIT_ASSERT_EQUAL("Spilling Service not started", resp->Get()->Message);

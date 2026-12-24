@@ -934,7 +934,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 UNIT_ASSERT(result != join);
                 UNIT_ASSERT_VALUES_EQUAL(result->JoinKind, kind);
                 const auto restoreLeft = kind == "Full" ? CastOperator<TOpJoin>(result->GetLeftInput()) : result;
-                const auto leftPort = CastOperator<TOpReplicate>(restoreLeft->GetLeftInput());
+                const auto leftReplicateOutput = CastOperator<TOpReplicate>(restoreLeft->GetLeftInput());
                 const auto filter = CastOperator<TOpFilter>(restoreLeft->GetRightInput());
                 const auto inner = CastOperator<TOpJoin>(filter->GetInput());
                 const auto innerLeft = CastOperator<TOpReplicate>(inner->GetLeftInput());
@@ -965,11 +965,11 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                     UNIT_ASSERT(value.GetExpression().GetExpressionBody()->IsCallable("StablePickle"));
                     UNIT_ASSERT(value.GetExpression().GetInputIUs() == TUnorderedIUs{source});
                 };
-                checkEncoding(leftPort->GetInput(), left, a, leftKey, nullable & 1);
+                checkEncoding(leftReplicateOutput->GetInput(), left, a, leftKey, nullable & 1);
                 auto innerRightKey = b;
                 auto innerRightPart = bPart;
                 if (kind == "Full") {
-                    const auto rightPort = CastOperator<TOpReplicate>(result->GetRightInput());
+                    const auto rightReplicateOutput = CastOperator<TOpReplicate>(result->GetRightInput());
                     const auto innerRight = CastOperator<TOpReplicate>(inner->GetRightInput());
                     UNIT_ASSERT_VALUES_EQUAL(result->JoinKeys.Items().size(), 2);
                     const auto& rightKeys = result->JoinKeys.Items();
@@ -980,7 +980,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                     UNIT_ASSERT(!rightEqualNulls);
                     UNIT_ASSERT_VALUES_EQUAL(rightCopy, innerRight->GetRebindings().At(rightKey));
                     UNIT_ASSERT(result->JoinKeys.Contains(innerRight->GetRebindings().At(bPart), bPart));
-                    checkEncoding(rightPort->GetInput(), right, b, rightKey, nullable & 2);
+                    checkEncoding(rightReplicateOutput->GetInput(), right, b, rightKey, nullable & 2);
                     innerRightKey = innerRight->GetRebindings().At(b);
                     innerRightPart = innerRight->GetRebindings().At(bPart);
                 } else {

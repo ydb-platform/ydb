@@ -115,7 +115,7 @@ public:
     }
 
     void Send(IEventBase* event) {
-        Runtime.Send(new IEventHandle(Provider, Sender, event), 0, true);
+        Runtime.Send(IEventHandle::Create(Provider, Sender, event), 0, true);
     }
 
     void Sync() {

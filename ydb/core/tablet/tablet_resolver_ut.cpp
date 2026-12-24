@@ -54,7 +54,7 @@ Y_UNIT_TEST_SUITE(TTabletResolver) {
 
         void Bootstrap() {
             ProxyId = MakeStateStorageProxyID();
-            Send(ProxyId, new TEvStateStorage::TEvLookup(TabletId, 0, TEvStateStorage::TProxyOptions(TEvStateStorage::TProxyOptions::SigSync)));
+            Send(ProxyId, NActors::NewEvent<TEvStateStorage::TEvLookup>(TabletId, 0, TEvStateStorage::TProxyOptions(TEvStateStorage::TProxyOptions::SigSync)));
             Become(&TThis::StateLookup);
         }
 
@@ -69,7 +69,7 @@ Y_UNIT_TEST_SUITE(TTabletResolver) {
             Y_ABORT_UNLESS(msg->Signature.Size());
             Signature = msg->Signature;
 
-            Send(ProxyId, new TEvStateStorage::TEvUpdate(TabletId, 0, Leader, LeaderTablet, Generation, 0, Signature, TEvStateStorage::TProxyOptions::SigSync));
+            Send(ProxyId, NActors::NewEvent<TEvStateStorage::TEvUpdate>(TabletId, 0, Leader, LeaderTablet, Generation, 0, Signature, TEvStateStorage::TProxyOptions::SigSync));
             Become(&TThis::StateUpdate);
         }
 
@@ -106,13 +106,13 @@ Y_UNIT_TEST_SUITE(TTabletResolver) {
     THolder<TEvTabletResolver::TEvForwardResult> DoResolveTablet(TTestBasicRuntime& runtime, ui64 tabletId,
             TEvTabletResolver::TEvForward::TResolveFlags flags = {}) {
         const TActorId edge = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeTabletResolverID(), edge, new TEvTabletResolver::TEvForward(tabletId, nullptr, flags)));
+        runtime.Send(IEventHandle::Create(MakeTabletResolverID(), edge, NActors::NewEvent<TEvTabletResolver::TEvForward>(tabletId, nullptr, flags)));
         auto ev = runtime.GrabEdgeEventRethrow<TEvTabletResolver::TEvForwardResult>(edge);
         return std::move(ev->Release());
     }
 
     void DoSendNodeProblem(TTestBasicRuntime& runtime, ui32 nodeId, ui64 problemEpoch) {
-        runtime.Send(new IEventHandle(MakeTabletResolverID(), TActorId(), new TEvTabletResolver::TEvNodeProblem(nodeId, problemEpoch)));
+        runtime.Send(IEventHandle::Create(MakeTabletResolverID(), TActorId(), NActors::NewEvent<TEvTabletResolver::TEvNodeProblem>(nodeId, problemEpoch)));
     }
 
     Y_UNIT_TEST(ReadyFollowerSurvivesOlderNodeProblem) {

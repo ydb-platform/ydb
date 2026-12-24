@@ -127,19 +127,19 @@ public:
         IEventBase* event = nullptr;
         switch (kind) {
         case ERequest::Lookup:
-            event = new TEvStateStorage::TEvLookup(TabletId, Cookie, options);
+            event = NActors::NewEvent<TEvStateStorage::TEvLookup>(TabletId, Cookie, options);
             RequestEventType = TEvStateStorage::TEvReplicaLookup::EventType;
             break;
         case ERequest::Lock:
-            event = new TEvStateStorage::TEvLock(TabletId, Cookie, Leader, 100, signature, options);
+            event = NActors::NewEvent<TEvStateStorage::TEvLock>(TabletId, Cookie, Leader, 100, signature, options);
             RequestEventType = TEvStateStorage::TEvReplicaLock::EventType;
             break;
         case ERequest::Update:
-            event = new TEvStateStorage::TEvUpdate(TabletId, Cookie, Leader, TActorId(), 100, 0, signature, options);
+            event = NActors::NewEvent<TEvStateStorage::TEvUpdate>(TabletId, Cookie, Leader, TActorId(), 100, 0, signature, options);
             RequestEventType = TEvStateStorage::TEvReplicaUpdate::EventType;
             break;
         }
-        Runtime.SendAsync(new IEventHandle(proxy, Edge, event));
+        Runtime.SendAsync(IEventHandle::Create(proxy, Edge, event));
         Requests.resize(Replicas.size());
         ReplicaCookies.resize(Replicas.size());
         for (ui32 i = 0; i < Replicas.size(); ++i) {
@@ -196,7 +196,7 @@ public:
     }
 
     void Elapse(TDuration duration = TDuration::MilliSeconds(1)) {
-        Runtime.Schedule(new IEventHandle(Edge, Edge, new TEvents::TEvWakeup()), duration);
+        Runtime.Schedule(IEventHandle::Create(Edge, Edge, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
         UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvents::TEvWakeup>(Edge, duration + TDuration::Seconds(1)));
     }
 
@@ -274,8 +274,8 @@ public:
             return TTestActorRuntimeBase::EEventAction::PROCESS;
         });
 
-        Runtime.SendAsync(new IEventHandle(proxy, Edge,
-            new TEvStateStorage::TEvLock(TabletId, Cookie, Leader, Generation, {}, mode)));
+        Runtime.SendAsync(IEventHandle::Create(proxy, Edge,
+            NActors::NewEvent<TEvStateStorage::TEvLock>(TabletId, Cookie, Leader, Generation, TEvStateStorage::TSignature{}, mode)));
         for (const auto& replica : Replicas) {
             auto request = Runtime.GrabEdgeEvent<TEvStateStorage::TEvReplicaLock>(replica);
             UNIT_ASSERT(request);
@@ -293,7 +293,7 @@ public:
     }
 
     void Elapse(TDuration duration = TDuration::MilliSeconds(1)) {
-        Runtime.Schedule(new IEventHandle(Edge, Edge, new TEvents::TEvWakeup()), duration);
+        Runtime.Schedule(IEventHandle::Create(Edge, Edge, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
         UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvents::TEvWakeup>(Edge, duration + TDuration::Seconds(1)));
     }
 };
@@ -981,7 +981,7 @@ class TDeleteFixture {
     }
 
     void Delete(const TActorId& proxy, const TActorId& edge, NKikimrProto::EReplyStatus expectedStatus) {
-        Runtime.SendAsync(new IEventHandle(proxy, edge, new TEvStateStorage::TEvDelete(TabletId)));
+        Runtime.SendAsync(IEventHandle::Create(proxy, edge, NActors::NewEvent<TEvStateStorage::TEvDelete>(TabletId)));
         auto result = Runtime.GrabEdgeEvent<TEvStateStorage::TEvDeleteResult>(edge, TDuration::Seconds(5));
         UNIT_ASSERT(result);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->TabletID, TabletId);
@@ -999,8 +999,8 @@ class TDeleteFixture {
 
     void SeedTablet(const TActorId& proxy, const TActorId& edge) {
         const auto mode = TEvStateStorage::TProxyOptions::SigSync;
-        auto missing = RequestInfo(proxy, edge, new TEvStateStorage::TEvLookup(TabletId, 0, mode), NKikimrProto::NODATA);
-        RequestInfo(proxy, edge, new TEvStateStorage::TEvUpdate(TabletId, 0, edge, edge, 1, 0,
+        auto missing = RequestInfo(proxy, edge, NActors::NewEvent<TEvStateStorage::TEvLookup>(TabletId, 0, mode), NKikimrProto::NODATA);
+        RequestInfo(proxy, edge, NActors::NewEvent<TEvStateStorage::TEvUpdate>(TabletId, 0, edge, edge, 1, 0,
             missing->Get()->Signature, mode), NKikimrProto::OK);
     }
 
@@ -1009,11 +1009,11 @@ class TDeleteFixture {
         auto updated = BuildStateStorageInfo(Config);
         for (const auto& replica : updated->SelectAllReplicas()) {
             const ui32 nodeIndex = replica.NodeId() - Runtime.GetNodeId();
-            Runtime.SendAsync(new IEventHandle(replica, {},
-                new TEvStateStorage::TEvUpdateGroupConfig(updated, nullptr, nullptr)), nodeIndex);
+            Runtime.SendAsync(IEventHandle::Create(replica, {},
+                NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(updated, nullptr, nullptr)), nodeIndex);
         }
-        Runtime.SendAsync(new IEventHandle(proxy, {},
-            new TEvStateStorage::TEvUpdateGroupConfig(updated, nullptr, nullptr)));
+        Runtime.SendAsync(IEventHandle::Create(proxy, {},
+            NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(updated, nullptr, nullptr)));
     }
 
 public:
@@ -1112,7 +1112,7 @@ public:
         ApplyConfig(proxy);
         Config.MutableRingGroups(1)->SetPileState(TConfig::SYNCHRONIZED);
         ApplyConfig(proxy);
-        RequestInfo(proxy, edge, new TEvStateStorage::TEvLookup(TabletId, 0, TEvStateStorage::TProxyOptions::SigSync),
+        RequestInfo(proxy, edge, NActors::NewEvent<TEvStateStorage::TEvLookup>(TabletId, 0, TEvStateStorage::TProxyOptions::SigSync),
             NKikimrProto::NODATA);
     }
 
@@ -1172,7 +1172,7 @@ void CheckDeleteConfigMismatch(bool newerGeneration) {
     }
 
     const TActorId proxy = runtime.Register(CreateStateStorageProxy(info, nullptr, nullptr));
-    runtime.SendAsync(new IEventHandle(proxy, edge, new TEvStateStorage::TEvDelete(tabletId)));
+    runtime.SendAsync(IEventHandle::Create(proxy, edge, NActors::NewEvent<TEvStateStorage::TEvDelete>(tabletId)));
     auto reply = [&](ui32 index, ui64 replyGeneration, ui64 replyGuid) {
         const TActorId replica = group.Rings[index].Replicas.front();
         auto request = runtime.GrabEdgeEvent<TEvStateStorage::TEvReplicaDelete>(replica);
@@ -1379,7 +1379,7 @@ Y_UNIT_TEST_SUITE(TStateStorageGuardianRingGroups) {
         runtime.Send(new IEventHandle(lookup->Sender, replicas[0], reply.Release()));
 
         // the pile comes back, and its ring group is part of the configuration again
-        runtime.Send(new IEventHandle(proxy, TActorId(), new TEvStateStorage::TEvUpdateGroupConfig(
+        runtime.Send(IEventHandle::Create(proxy, TActorId(), NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(
             makeInfo(ERingGroupState::NOT_SYNCHRONIZED), nullptr, nullptr)));
         lookup = runtime.GrabEdgeEvent<TEvStateStorage::TEvReplicaLookup>(replicas[1]);
         UNIT_ASSERT_C(lookup, "the guardian doesn't watch the replica of the ring group coming back");
@@ -1499,8 +1499,8 @@ Y_UNIT_TEST_SUITE(TStateStorageFollowerGuardian) {
         // A and C are now available. A failed registration on B must not make
         // the parent count only C and terminate the follower's guardians.
         unavailable.insert(replicas[1]);
-        runtime.Send(new IEventHandle(tabletGuardian, follower,
-            new TEvTablet::TEvFollowerUpdateState(false, follower, followerTablet)));
+        runtime.Send(IEventHandle::Create(tabletGuardian, follower,
+            NActors::NewEvent<TEvTablet::TEvFollowerUpdateState>(false, follower, followerTablet)));
         runtime.SimulateSleep(TDuration::Seconds(4));
         UNIT_ASSERT(attempts[replicas[1]] > 1);
         UNIT_ASSERT_C(!demoted, "recovered replica A is still counted as missing");
@@ -1508,8 +1508,8 @@ Y_UNIT_TEST_SUITE(TStateStorageFollowerGuardian) {
         // Losing C as well really leaves only A available and must still
         // trigger isolation; recovery must not disable failure detection.
         unavailable.insert(replicas[2]);
-        runtime.Send(new IEventHandle(tabletGuardian, follower,
-            new TEvTablet::TEvFollowerUpdateState(true, follower, followerTablet)));
+        runtime.Send(IEventHandle::Create(tabletGuardian, follower,
+            NActors::NewEvent<TEvTablet::TEvFollowerUpdateState>(true, follower, followerTablet)));
         runtime.WaitFor("isolation after losing two replicas", [&] {
             return demoted;
         }, TDuration::Seconds(4));

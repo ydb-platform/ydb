@@ -57,8 +57,7 @@ enum class EYdbDataSourceRouting {
     Ydb,
 };
 
-EYdbDataSourceRouting GetYdbDataSourceRouting(const TString& databaseName,
-    const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup) {
+EYdbDataSourceRouting GetYdbDataSourceRouting(const TString& databaseName, const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup) {
     if (!federatedQuerySetup || databaseName.empty()) {
         return EYdbDataSourceRouting::Unknown;
     }
@@ -430,58 +429,50 @@ bool WaitHttpGatewayFinalization(NMonitoring::TDynamicCounterPtr countersRoot, T
     return false;
 }
 
-bool RequiresExternalObjectKindContext(
-    const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup,
-    const NYql::TExternalDataSource& source,
-    const TMaybe<TString>& externalPath,
-    bool resolveEntityInsideDataSource) {
+bool RequiresExternalObjectKindContext(const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup,
+    const NYql::TExternalDataSource& source, const TMaybe<TString>& externalPath, bool resolveEntityInsideDataSource) {
     if (!externalPath) {
         return false;
     }
 
     if (source.IsYdb() && !source.GetDatabaseName().empty()) {
-        const auto routing = resolveEntityInsideDataSource
-            ? GetYdbDataSourceRouting(source.GetDatabaseName(), federatedQuerySetup)
-            : EYdbDataSourceRouting::Unknown;
+        const auto routing = resolveEntityInsideDataSource ? GetYdbDataSourceRouting(source.GetDatabaseName(), federatedQuerySetup)
+                                                           : EYdbDataSourceRouting::Unknown;
         return routing != EYdbDataSourceRouting::Connector;
     }
 
     return source.GetDatabaseType() == NYql::EDatabaseType::YT;
 }
 
-NThreading::TFuture<NFq::TExternalObjectKindResult> GetExternalObjectKind(
-    const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup,
-    const NYql::TExternalDataSource& source,
-    const TMaybe<TString>& externalPath,
-    bool resolveEntityInsideDataSource,
-    const NYql::TKikimrConfiguration* config,
-    const NExternalSource::IExternalSourceFactory::TPtr& externalSourceFactory) {
+NThreading::TFuture<NFq::TExternalObjectKindResult> GetExternalObjectKind(const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup,
+    const NYql::TExternalDataSource& source, const TMaybe<TString>& externalPath, bool resolveEntityInsideDataSource,
+    const NYql::TKikimrConfiguration* config, const NExternalSource::IExternalSourceFactory::TPtr& externalSourceFactory) {
     NFq::TExternalObjectKindResult result;
     if (!externalPath) {
         return NThreading::MakeFuture(std::move(result));
     }
 
     if (source.IsYdb()) {
-        if (source.GetDatabaseName().empty()) {
+        const auto databaseName = source.GetDatabaseName();
+        if (databaseName.empty()) {
             return NThreading::MakeFuture(std::move(result));
         }
 
-        const auto databaseName = source.GetDatabaseName();
-        const auto routing = resolveEntityInsideDataSource
-            ? GetYdbDataSourceRouting(databaseName, federatedQuerySetup)
-            : EYdbDataSourceRouting::Unknown;
+        const auto routing =
+            resolveEntityInsideDataSource ? GetYdbDataSourceRouting(databaseName, federatedQuerySetup) : EYdbDataSourceRouting::Unknown;
         if (routing == EYdbDataSourceRouting::Connector) {
             return NThreading::MakeFuture(std::move(result));
         }
 
-        return NYql::NYdbExternal::GetYdbObjectType(
-            federatedQuerySetup ? federatedQuerySetup->Driver : nullptr,
-            federatedQuerySetup ? federatedQuerySetup->CredentialsFactory : nullptr,
-            source.GetLocation(), databaseName, source.IsTlsEnabled(),
+        return NYql::NYdbExternal::GetYdbObjectType(federatedQuerySetup ? federatedQuerySetup->Driver : nullptr,
+            federatedQuerySetup ? federatedQuerySetup->CredentialsFactory : nullptr, source.GetLocation(), databaseName, source.IsTlsEnabled(),
             source.ComposeStructuredTokenJson(), CanonizePath(databaseName + "/" + *externalPath),
             /* requireMessageStream */ routing == EYdbDataSourceRouting::Ydb,
-            [actorSystem = NActors::TActivationContext::ActorSystem()](const TString& message, const TString& issues) {
-                YDB_LOG_WARN_CTX(*actorSystem, message, {"issues", issues});
+            [actorSystemPtr = federatedQuerySetup ? federatedQuerySetup->ActorSystemPtr : nullptr](
+                const TString& message, const TString& issues) {
+                if (auto* actorSystem = actorSystemPtr ? actorSystemPtr->load() : nullptr) {
+                    YDB_LOG_WARN_CTX(*actorSystem, message, {"issues", issues});
+                }
             });
     }
 
@@ -493,9 +484,8 @@ NThreading::TFuture<NFq::TExternalObjectKindResult> GetExternalObjectKind(
         return NThreading::MakeFuture(std::move(result));
     }
 
-    return NYql::GetYtObjectType(
-        federatedQuerySetup ? federatedQuerySetup->CredentialsFactory : nullptr,
-        source.GetLocation(), source.ComposeStructuredTokenJson(), *externalPath);
+    return NYql::GetYtObjectType(federatedQuerySetup ? federatedQuerySetup->CredentialsFactory : nullptr, source.GetLocation(),
+        source.ComposeStructuredTokenJson(), *externalPath);
 }
 
 std::vector<NKqpProto::TKqpExternalSink> FilterExternalSinksWithEffects(const std::vector<NKqpProto::TKqpExternalSink>& sinks) {

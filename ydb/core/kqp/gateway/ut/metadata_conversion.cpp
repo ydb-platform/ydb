@@ -1,9 +1,11 @@
 #include <library/cpp/testing/gtest/gtest.h>
 
 #include <ydb/core/external_sources/external_source_factory.h>
-#include <yql/essentials/providers/common/provider/yql_provider_names.h>
+#include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
 #include <ydb/core/kqp/gateway/kqp_metadata_loader.h>
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
+#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+#include <yql/essentials/providers/common/provider/yql_provider_names.h>
 
 using namespace NKikimr;
 
@@ -155,7 +157,7 @@ TEST(MetadataConversion, ExternalTableEnrichmentIsOneWay) {
     EXPECT_EQ(table.GetDataSourcePath(), "updated-source");
 }
 
-TEST(MetadataConversion, ConnectorDatabaseSkipsObjectKindLookup) {
+TEST(MetadataConversion, YdbObjectKindRespectsConnectorRoutingWithoutDriver) {
     NKikimrSchemeOp::TExternalDataSourceDescription description;
     description.SetSourceType("Ydb");
     description.MutableAuth()->MutableNone();
@@ -166,9 +168,18 @@ TEST(MetadataConversion, ConnectorDatabaseSkipsObjectKindLookup) {
 
     EXPECT_FALSE(NKqp::RequiresExternalObjectKindContext(setup, source, Nothing(), true));
     EXPECT_TRUE(NKqp::RequiresExternalObjectKindContext(setup, source, path, true));
+    const auto fallback = NKqp::GetExternalObjectKind(setup, source, path, true, nullptr, {}).GetValueSync();
+    EXPECT_TRUE(fallback.Issues.Empty());
+    ASSERT_TRUE(fallback.Kind);
+    EXPECT_EQ(*fallback.Kind, NFq::EExternalObjectKind::Table);
+
     auto* connector = setup->GenericGatewayConfig.AddConnectors();
     connector->AddDatabaseNames("other_db");
     EXPECT_TRUE(NKqp::RequiresExternalObjectKindContext(setup, source, path, true));
+    const auto topicOnly = NKqp::GetExternalObjectKind(setup, source, path, true, nullptr, {}).GetValueSync();
+    EXPECT_FALSE(topicOnly.Kind);
+    EXPECT_NE(topicOnly.Issues.ToString().find("not configured for connector table access"), TString::npos);
+
     connector->AddDatabaseNames("test_db");
     EXPECT_FALSE(NKqp::RequiresExternalObjectKindContext(setup, source, path, true));
     EXPECT_TRUE(NKqp::RequiresExternalObjectKindContext(setup, source, path, false));
@@ -176,6 +187,24 @@ TEST(MetadataConversion, ConnectorDatabaseSkipsObjectKindLookup) {
     const auto result = NKqp::GetExternalObjectKind(setup, source, path, true, nullptr, {}).GetValueSync();
     EXPECT_FALSE(result.Kind);
     EXPECT_TRUE(result.Issues.Empty());
+}
+
+TEST(MetadataConversion, YtObjectKindRequiresProviderOnlyWhenQytEnabled) {
+    NKikimrSchemeOp::TAuth auth;
+    auth.MutableNone();
+    const auto source = MakeDataSource("YT", auth, "source-path", "yt.example.com");
+    const TMaybe<TString> path = TString("//queue");
+    NYql::TKikimrConfiguration config;
+
+    config.FeatureFlags.SetEnableQYT(false);
+    const auto disabled = NKqp::GetExternalObjectKind(std::nullopt, source, path, true, &config, {}).GetValueSync();
+    EXPECT_FALSE(disabled.Kind);
+    EXPECT_TRUE(disabled.Issues.Empty());
+
+    config.FeatureFlags.SetEnableQYT(true);
+    const auto unavailable = NKqp::GetExternalObjectKind(std::nullopt, source, path, true, &config, {}).GetValueSync();
+    EXPECT_FALSE(unavailable.Kind);
+    EXPECT_NE(unavailable.Issues.ToString().find("YT MessageStream provider is not available"), TString::npos);
 }
 
 TEST(MetadataConversion, ObjectKindCanOnlyBeInitializedOnceForYdbSource) {

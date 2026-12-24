@@ -14,15 +14,8 @@ namespace NYql::NYdbExternal {
 
 using TDescribePathErrorHandler = std::function<void(const TString&, const TString&)>;
 
-NThreading::TFuture<NFq::TExternalObjectKindResult> GetYdbObjectType(
-    const std::shared_ptr<NYdb::TDriver>& driver,
-    IStructuredTokenCredentialsFactory::TPtr credentialsFactory,
-    const TString& endpoint,
-    const TString& database,
-    bool useTls,
-    const TString& structuredToken,
-    const TString& path,
-    bool requireMessageStream,
-    TDescribePathErrorHandler onDescribePathError = {});
+NThreading::TFuture<NFq::TExternalObjectKindResult> GetYdbObjectType(const std::shared_ptr<NYdb::TDriver>& driver,
+    IStructuredTokenCredentialsFactory::TPtr credentialsFactory, const TString& endpoint, const TString& database, bool useTls,
+    const TString& structuredToken, const TString& path, bool requireMessageStream, TDescribePathErrorHandler onDescribePathError = {});
 
-} // namespace NYql::NYdbExternal
+}   // namespace NYql::NYdbExternal

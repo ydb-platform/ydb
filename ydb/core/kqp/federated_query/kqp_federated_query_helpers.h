@@ -33,7 +33,7 @@ namespace NYql {
 class IYdbExternalMetadataClientCache;
 class TExternalDataSource;
 struct TKikimrConfiguration;
-}
+}   // namespace NYql
 
 namespace NKikimr::NKqp {
 
@@ -235,19 +235,12 @@ NMiniKQL::TComputationNodeFactory MakeKqpFederatedQueryComputeFactory(
 bool WaitHttpGatewayFinalization(NMonitoring::TDynamicCounterPtr countersRoot, TDuration timeout = TDuration::Minutes(1),
     TDuration refreshPeriod = TDuration::MilliSeconds(100));
 
-bool RequiresExternalObjectKindContext(
-    const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup,
-    const NYql::TExternalDataSource& source,
-    const TMaybe<TString>& externalPath,
-    bool resolveEntityInsideDataSource);
+bool RequiresExternalObjectKindContext(const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup,
+    const NYql::TExternalDataSource& source, const TMaybe<TString>& externalPath, bool resolveEntityInsideDataSource);
 
-NThreading::TFuture<NFq::TExternalObjectKindResult> GetExternalObjectKind(
-    const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup,
-    const NYql::TExternalDataSource& source,
-    const TMaybe<TString>& externalPath,
-    bool resolveEntityInsideDataSource,
-    const NYql::TKikimrConfiguration* config,
-    const NExternalSource::IExternalSourceFactory::TPtr& externalSourceFactory);
+NThreading::TFuture<NFq::TExternalObjectKindResult> GetExternalObjectKind(const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup,
+    const NYql::TExternalDataSource& source, const TMaybe<TString>& externalPath, bool resolveEntityInsideDataSource,
+    const NYql::TKikimrConfiguration* config, const NExternalSource::IExternalSourceFactory::TPtr& externalSourceFactory);
 
 std::vector<NKqpProto::TKqpExternalSink> FilterExternalSinksWithEffects(const std::vector<NKqpProto::TKqpExternalSink>& sinks);
 

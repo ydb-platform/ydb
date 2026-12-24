@@ -1,8 +1,7 @@
 #pragma once
 
-#include <yql/essentials/public/issue/yql_issue.h>
-
 #include <util/generic/maybe.h>
+#include <yql/essentials/public/issue/yql_issue.h>
 
 namespace NFq {
 
@@ -17,4 +16,4 @@ struct TExternalObjectKindResult {
     NYql::TIssues Issues;
 };
 
-} // namespace NFq
+}   // namespace NFq

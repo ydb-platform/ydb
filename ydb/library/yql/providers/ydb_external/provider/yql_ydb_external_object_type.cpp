@@ -1,29 +1,21 @@
 #include "yql_ydb_external_object_type.h"
 
 #include <ydb/core/base/path.h>
+
 #include <ydb/public/sdk/cpp/adapters/issue/issue.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 
-#include <yql/essentials/public/issue/yql_issue.h>
-
 #include <util/string/builder.h>
+#include <yql/essentials/public/issue/yql_issue.h>
 
 namespace NYql::NYdbExternal {
 namespace {
 
-NThreading::TFuture<NFq::TExternalObjectKindResult> DescribeObjectType(
-    const std::shared_ptr<NYdb::TDriver>& driver,
-    const TString& endpoint,
-    const TString& database,
-    bool useTls,
-    const std::shared_ptr<NYdb::ICredentialsProviderFactory>& credentials,
-    const TString& path,
-    bool requireMessageStream,
-    const TDescribePathErrorHandler& onDescribePathError,
-    bool addRoot) {
+NThreading::TFuture<NFq::TExternalObjectKindResult> DescribeObjectType(const std::shared_ptr<NYdb::TDriver>& driver, const TString& endpoint,
+    const TString& database, bool useTls, const std::shared_ptr<NYdb::ICredentialsProviderFactory>& credentials, const TString& path,
+    bool requireMessageStream, const TDescribePathErrorHandler& onDescribePathError, bool addRoot) {
     NYdb::TCommonClientSettings settings;
-    settings
-        .DiscoveryEndpoint(endpoint)
+    settings.DiscoveryEndpoint(endpoint)
         .Database(addRoot ? "/Root" + database : database)
         .SslCredentials(NYdb::TSslCredentials(useTls))
         .DiscoveryMode(NYdb::EDiscoveryMode::Async)
@@ -31,17 +23,17 @@ NThreading::TFuture<NFq::TExternalObjectKindResult> DescribeObjectType(
     auto client = std::make_shared<NYdb::NScheme::TSchemeClient>(*driver, settings);
 
     return client->DescribePath(addRoot ? "/Root" + path : path)
-        .Apply([driver, client, endpoint, database, useTls, credentials, path, requireMessageStream, onDescribePathError, addRoot]
-            (const NThreading::TFuture<NYdb::NScheme::TDescribePathResult>& future) {
+        .Apply([driver, client, endpoint, database, useTls, credentials, path, requireMessageStream, onDescribePathError, addRoot](
+                   const NThreading::TFuture<NYdb::NScheme::TDescribePathResult>& future) {
             const auto response = future.GetValue();
             NFq::TExternalObjectKindResult result;
             if (!response.IsSuccess()) {
                 if (response.GetStatus() == NYdb::EStatus::CLIENT_UNAUTHENTICATED && !addRoot) {
-                    return DescribeObjectType(driver, endpoint, database, useTls, credentials, path,
-                        requireMessageStream, onDescribePathError, true);
+                    return DescribeObjectType(
+                        driver, endpoint, database, useTls, credentials, path, requireMessageStream, onDescribePathError, true);
                 }
-                const TString message = TStringBuilder() << "Describe path '" << path
-                    << "' in external YDB database '" << database << "' with endpoint '" << endpoint << "' failed.";
+                const TString message = TStringBuilder() << "Describe path '" << path << "' in external YDB database '" << database
+                                                         << "' with endpoint '" << endpoint << "' failed.";
                 auto issue = TIssue(message);
                 if (onDescribePathError) {
                     onDescribePathError(message, response.GetIssues().ToString());
@@ -55,8 +47,8 @@ NThreading::TFuture<NFq::TExternalObjectKindResult> DescribeObjectType(
             } else if (response.GetEntry().Type == NYdb::NScheme::ESchemeEntryType::Topic) {
                 result.Kind = NFq::EExternalObjectKind::MessageStream;
             } else if (requireMessageStream) {
-                result.Issues.AddIssue(TIssue(
-                    "External YDB entity is not a topic, and its database is not configured for connector table access"));
+                result.Issues.AddIssue(
+                    TIssue("External YDB entity is not a topic, and its database is not configured for connector table access"));
             } else {
                 result.Kind = NFq::EExternalObjectKind::Table;
             }
@@ -64,23 +56,15 @@ NThreading::TFuture<NFq::TExternalObjectKindResult> DescribeObjectType(
         });
 }
 
-} // anonymous namespace
+}   // anonymous namespace
 
-NThreading::TFuture<NFq::TExternalObjectKindResult> GetYdbObjectType(
-    const std::shared_ptr<NYdb::TDriver>& driver,
-    IStructuredTokenCredentialsFactory::TPtr credentialsFactory,
-    const TString& endpoint,
-    const TString& database,
-    bool useTls,
-    const TString& structuredToken,
-    const TString& path,
-    bool requireMessageStream,
-    TDescribePathErrorHandler onDescribePathError) {
+NThreading::TFuture<NFq::TExternalObjectKindResult> GetYdbObjectType(const std::shared_ptr<NYdb::TDriver>& driver,
+    IStructuredTokenCredentialsFactory::TPtr credentialsFactory, const TString& endpoint, const TString& database, bool useTls,
+    const TString& structuredToken, const TString& path, bool requireMessageStream, TDescribePathErrorHandler onDescribePathError) {
     NFq::TExternalObjectKindResult result;
     if (!driver || !endpoint || !database) {
         if (requireMessageStream) {
-            result.Issues.AddIssue(TIssue(
-                "External YDB entity is not a topic, and its database is not configured for connector table access"));
+            result.Issues.AddIssue(TIssue("External YDB entity is not a topic, and its database is not configured for connector table access"));
         } else {
             result.Kind = NFq::EExternalObjectKind::Table;
         }
@@ -88,8 +72,8 @@ NThreading::TFuture<NFq::TExternalObjectKindResult> GetYdbObjectType(
     }
     try {
         Y_ENSURE(credentialsFactory, "External YDB credentials factory is unavailable");
-        return DescribeObjectType(driver, endpoint, NKikimr::CanonizePath(database), useTls,
-            credentialsFactory->Create(structuredToken), path, requireMessageStream, onDescribePathError, false);
+        return DescribeObjectType(driver, endpoint, NKikimr::CanonizePath(database), useTls, credentialsFactory->Create(structuredToken), path,
+            requireMessageStream, onDescribePathError, false);
     } catch (const std::exception& error) {
         TIssue rootIssue("Couldn't determine external YDB entity type");
         rootIssue.AddSubIssue(MakeIntrusive<TIssue>(TString(TStringBuilder() << "Failed to get scheme entry type: " << error.what())));
@@ -98,4 +82,4 @@ NThreading::TFuture<NFq::TExternalObjectKindResult> GetYdbObjectType(
     }
 }
 
-} // namespace NYql::NYdbExternal
+}   // namespace NYql::NYdbExternal

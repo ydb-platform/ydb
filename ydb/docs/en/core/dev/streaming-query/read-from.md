@@ -67,3 +67,85 @@ If the query uses a [consumer](../../yql/reference/syntax/create-streaming-query
 Reprocessing messages can result in [duplicates](guarantees.md#at-least-once) in the output topic. With `READ_FROM = LATEST`, the query skips messages written to the topic while the query was stopped.
 
 {% endnote %}
+
+## Changing the query text {#change-query-text}
+
+To change the text of a streaming query and set the starting position in the topic, run [CREATE OR REPLACE STREAMING QUERY](../../yql/reference/syntax/create-streaming-query.md) with the name of the existing query. Specify `READ_FROM` in the `WITH` block and the new query text in the `AS DO BEGIN ... END DO` block.
+
+### Recomputing windows when changing the query text {#recompute-windows}
+
+When a query stops, it may have already read some events in a window without writing the aggregation result. If you restore only the read offsets after changing the query text, the result will omit these events.
+
+To avoid [losing events](guarantees.md#incomplete-windows-restart), set `READ_FROM` to the start of the first window whose result has yet to be written. Identify this window using the results written before the query stopped. The query may lag behind the topic, and the [watermark](watermarks.md#usage) determines when the window closes. The topic must still contain all messages written since the start of that window.
+
+For example, the `event_counts` streaming query counts messages in `input_topic` over 10-minute windows with a 5-minute hop. [HoppingWindow](../../yql/reference/syntax/select/group-by.md#group-by-hopping_window) uses the time each message was written to the topic.
+
+```yql
+CREATE STREAMING QUERY event_counts AS
+DO BEGIN
+
+    $windows = (
+        SELECT
+            Unwrap(HOP_END()) AS WindowEnd,
+            COUNT(*) AS EventCount
+        FROM
+            input_topic
+        WITH (
+            WATERMARK = __ydb_write_time - Interval("PT5S")
+        )
+        GROUP BY
+            HoppingWindow(__ydb_write_time, "PT5M", "PT10M")
+    );
+
+    UPSERT INTO output_table
+    SELECT
+        WindowEnd,
+        EventCount
+    FROM
+        $windows;
+
+END DO
+```
+
+The query writes the window end time `WindowEnd` (`Timestamp NOT NULL`, primary key) and the message count `EventCount` (`Uint64`) to `output_table`. The [Unwrap](../../yql/reference/builtins/basic.md#unwrap) function converts the result of `HOP_END()` to a non-optional type.
+
+You want to change the query to count only messages with `Data = "success"`.
+
+Suppose you [stopped the query](../../yql/reference/syntax/alter-streaming-query.md#parameters-changing-examples) at 12:03 UTC on April 14, 2026. The last result written to the table is for the window from 11:50 to 12:00. The next window starts at 11:55 and ends at 12:05. If you start reading at 12:00, the count will exclude messages from the first 5 minutes of this window.
+
+Set the start time to 11:55 UTC in `CREATE OR REPLACE STREAMING QUERY`. To preserve the previous query's results, filter the windows by their end time after aggregation.
+
+```yql
+CREATE OR REPLACE STREAMING QUERY event_counts WITH (
+    READ_FROM = Timestamp("2026-04-14T11:55:00Z")
+) AS
+DO BEGIN
+
+    $windows = (
+        SELECT
+            Unwrap(HOP_END()) AS WindowEnd,
+            COUNT(*) AS EventCount
+        FROM
+            input_topic
+        WITH (
+            WATERMARK = __ydb_write_time - Interval("PT5S")
+        )
+        WHERE Data = "success"
+        GROUP BY
+            HoppingWindow(__ydb_write_time, "PT5M", "PT10M")
+    );
+
+    UPSERT INTO output_table
+    SELECT
+        WindowEnd,
+        EventCount
+    FROM
+        $windows
+    WHERE WindowEnd > Timestamp("2026-04-14T12:00:00Z");
+
+END DO
+```
+
+When the query rereads the messages, the window from 11:50 to 12:00 includes only messages from the last 5 minutes. The `WHERE WindowEnd > Timestamp("2026-04-14T12:00:00Z")` condition excludes this window from the output. Otherwise, [UPSERT](table-writing.md) could overwrite the previous result with a [partial result](guarantees.md#partial-first-window).
+
+The window from 11:55 to 12:05 includes messages written both before the query stopped and while it was stopped. For example, if messages with `Data = "success"` arrived at 11:58, 12:02, and 12:04, the query writes `EventCount = 3` to the table when the window closes.

@@ -67,3 +67,85 @@ ALTER STREAMING QUERY my_streaming_query SET (
 При повторной обработке сообщений в выходном топике могут появиться [дубликаты](guarantees.md#at-least-once). При указании `READ_FROM = LATEST` сообщения, поступившие в топик за время остановки запроса, будут пропущены.
 
 {% endnote %}
+
+## Изменение текста запроса {#change-query-text}
+
+Чтобы изменить текст потокового запроса и задать начальную позицию чтения из топика, выполните команду [CREATE OR REPLACE STREAMING QUERY](../../yql/reference/syntax/create-streaming-query.md) с именем существующего запроса. В блоке `WITH` укажите параметр `READ_FROM`, а в блоке `AS DO BEGIN ... END DO` — новый текст запроса.
+
+### Пересчёт окон при изменении текста запроса {#recompute-windows}
+
+К моменту остановки запрос может уже прочитать часть событий окна, но ещё не записать результат агрегации. Если при изменении текста запроса восстановить только смещения чтения, эти события не попадут в результат.
+
+Чтобы избежать [потери событий](guarantees.md#incomplete-windows-restart), укажите в `READ_FROM` время начала первого окна, для которого ещё не записан результат. Определите это окно по результатам, записанным до остановки запроса. Запрос может читать топик с отставанием, а закрытие окна зависит от [watermark](watermarks.md#usage). Все сообщения с начала этого окна должны ещё храниться в топике.
+
+Например, потоковый запрос `event_counts` подсчитывает количество сообщений в топике `input_topic` за 10 минут с шагом 5 минут. Окна [HoppingWindow](../../yql/reference/syntax/select/group-by.md#group-by-hopping_window) строятся по времени записи сообщения в топик.
+
+```yql
+CREATE STREAMING QUERY event_counts AS
+DO BEGIN
+
+    $windows = (
+        SELECT
+            Unwrap(HOP_END()) AS WindowEnd,
+            COUNT(*) AS EventCount
+        FROM
+            input_topic
+        WITH (
+            WATERMARK = __ydb_write_time - Interval("PT5S")
+        )
+        GROUP BY
+            HoppingWindow(__ydb_write_time, "PT5M", "PT10M")
+    );
+
+    UPSERT INTO output_table
+    SELECT
+        WindowEnd,
+        EventCount
+    FROM
+        $windows;
+
+END DO
+```
+
+Запрос записывает в таблицу `output_table` время окончания окна `WindowEnd` (`Timestamp NOT NULL`, первичный ключ) и количество сообщений `EventCount` (`Uint64`). Функция [Unwrap](../../yql/reference/builtins/basic.md#unwrap) снимает опциональность результата `HOP_END()`.
+
+Требуется изменить запрос так, чтобы он учитывал только сообщения с `Data = "success"`.
+
+Допустим, 14 апреля 2026 года в 12:03 UTC запрос [остановили](../../yql/reference/syntax/alter-streaming-query.md#parameters-changing-examples). Последний записанный результат относится к окну с 11:50 до 12:00. Следующее окно начинается в 11:55 и заканчивается в 12:05. Если начать чтение с 12:00, в результат не попадут сообщения за первые 5 минут этого окна.
+
+В команде `CREATE OR REPLACE STREAMING QUERY` укажем время начала чтения 11:55 UTC. Чтобы сохранить результаты предыдущего запроса, отфильтруем окна по времени их окончания после агрегации.
+
+```yql
+CREATE OR REPLACE STREAMING QUERY event_counts WITH (
+    READ_FROM = Timestamp("2026-04-14T11:55:00Z")
+) AS
+DO BEGIN
+
+    $windows = (
+        SELECT
+            Unwrap(HOP_END()) AS WindowEnd,
+            COUNT(*) AS EventCount
+        FROM
+            input_topic
+        WITH (
+            WATERMARK = __ydb_write_time - Interval("PT5S")
+        )
+        WHERE Data = "success"
+        GROUP BY
+            HoppingWindow(__ydb_write_time, "PT5M", "PT10M")
+    );
+
+    UPSERT INTO output_table
+    SELECT
+        WindowEnd,
+        EventCount
+    FROM
+        $windows
+    WHERE WindowEnd > Timestamp("2026-04-14T12:00:00Z");
+
+END DO
+```
+
+При повторном чтении в окно с 11:50 до 12:00 попадут только сообщения за последние 5 минут. Условие `WHERE WindowEnd > Timestamp("2026-04-14T12:00:00Z")` исключает это окно из результата. Иначе команда [UPSERT](table-writing.md) могла бы заменить записанный ранее результат [частичным](guarantees.md#partial-first-window).
+
+В окно с 11:55 до 12:05 попадут сообщения, поступившие как до остановки запроса, так и за время остановки. Например, если сообщения с `Data = "success"` поступили в 11:58, 12:02 и 12:04, после закрытия окна запрос запишет в таблицу `EventCount = 3`.

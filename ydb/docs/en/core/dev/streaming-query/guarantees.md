@@ -61,7 +61,15 @@ When writing the result to an output topic, reprocessing leads to duplicates: th
 
 ## Guarantees when modifying a query (control plane) {#modification-anomalies}
 
-Currently, changing the query text without stopping it is not supported. To update a query, a combination of [DROP](../../yql/reference/syntax/drop-streaming-query.md) and [CREATE](../../yql/reference/syntax/create-streaming-query.md) commands is used; in this case, the `at-least-once` guarantee is not met: some events may be skipped. The scenarios where this occurs are described below.
+To [change the query text](read-from.md#change-query-text), use [CREATE OR REPLACE STREAMING QUERY](../../yql/reference/syntax/create-streaming-query.md). If you specify `READ_FROM`, the query starts reading from the specified position without restoring read offsets or aggregation state from the previous checkpoint.
+
+{% note warning %}
+
+To maintain the [at-least-once](#at-least-once) guarantee when changing the text of a query with window aggregation, you must specify the starting position using `READ_FROM`. For more information, see [Recomputing windows when changing the query text](read-from.md#recompute-windows).
+
+{% endnote %}
+
+When you recreate a query using [DROP](../../yql/reference/syntax/drop-streaming-query.md) and [CREATE](../../yql/reference/syntax/create-streaming-query.md) without specifying `READ_FROM`, the `at-least-once` guarantee does not apply. Some events may be skipped. The scenarios where this occurs are described below.
 
 ### Partial results of the first window when starting a query {#partial-first-window}
 
@@ -89,7 +97,7 @@ This is expected behavior on the first start — all subsequent windows will rec
 
 ### Event loss when recreating a query {#incomplete-windows-restart}
 
-To change the query text, the combination of commands [DROP](../../yql/reference/syntax/drop-streaming-query.md) + [CREATE](../../yql/reference/syntax/create-streaming-query.md) is used. When `DROP`, the checkpoint is deleted along with the query, since {{ ydb-short-name }} uses internal storage of read offsets from the source, these offsets are deleted along with the query. The new query does not have a saved position and by default starts reading from the end of the topic. All events that arrived in the topic between the deletion of the old query and the start of the new one will not be read.
+The `DROP` command deletes the query and its checkpoint, including the topic read offsets. The new query does not have a saved position and by default starts reading from the end of the topic. All events that arrived in the topic between the deletion of the old query and the start of the new one will not be read.
 
 A similar situation occurs if the data pointed to by the offset in the checkpoint has already been deleted from the topic by [TTL](../../concepts/datamodel/topic.md#retention-time).
 
@@ -113,6 +121,8 @@ sequenceDiagram
 
 
 For queries with window aggregation, the first windows after recreation will contain data gaps and understated aggregates.
+
+If the topic still contains events `E` and `F`, you can read them by setting `READ_FROM` to the start of the window. This also includes any events in the window that the previous query read before it stopped. For more information, see [Recomputing windows when changing the query text](read-from.md#recompute-windows).
 
 ## See also
 

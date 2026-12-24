@@ -66,7 +66,6 @@ The following are also not supported in the current version:
 
 - Creating an [important reader](../datamodel/topic.md#important-consumer) in a streaming query text. To use an important reader, create it in the source in advance and set it in the `PRAGMA pq.Consumer` pragma — see the example in [CREATE STREAMING QUERY](../../yql/reference/syntax/create-streaming-query.md#example-consumer).
 - [Autopartitioning](../datamodel/topic.md#autopartitioning) (split/merge of partitions) of topics used by streaming queries. When the number of partitions in a topic from which a running streaming query reads increases, new partitions will not be processed.
-- Changing the text of a running query. To change a query, you need to recreate it — delete it using [DROP STREAMING QUERY](../../yql/reference/syntax/drop-streaming-query.md) and create it again using [CREATE STREAMING QUERY](../../yql/reference/syntax/create-streaming-query.md).
 
 ## Management {#control}
 
@@ -75,6 +74,14 @@ Streaming queries are created, modified, and deleted using YQL commands:
 - [CREATE STREAMING QUERY](../../yql/reference/syntax/create-streaming-query.md) — creation
 - [ALTER STREAMING QUERY](../../yql/reference/syntax/alter-streaming-query.md) — modification and state management
 - [DROP STREAMING QUERY](../../yql/reference/syntax/drop-streaming-query.md) — deletion
+
+You can change the text of a running query with [CREATE OR REPLACE STREAMING QUERY](../../yql/reference/syntax/create-streaming-query.md). Use [`READ_FROM`](../../dev/streaming-query/read-from.md#change-query-text) to specify where to start reading when the query restarts.
+
+{% note warning %}
+
+To maintain the [at-least-once](../../dev/streaming-query/guarantees.md#at-least-once) guarantee when changing the text of a query with window aggregation, you must specify the starting position using `READ_FROM`. For more information, see [Recomputing windows when changing the query text](../../dev/streaming-query/read-from.md#recompute-windows).
+
+{% endnote %}
 
 {% if feature_federated_queries %}Use [SHOW CREATE STREAMING QUERY](../../yql/reference/syntax/show_create.md#streaming-queries) to view the current query definition.{% endif %}
 Query status is available in the system table [`.sys/streaming_queries`](../../dev/system-views.md#streaming).

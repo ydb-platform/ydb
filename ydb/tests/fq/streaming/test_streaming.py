@@ -4229,3 +4229,71 @@ FROM `{table_name}`"""
                 run(f"DROP STREAMING QUERY `{query}`;")
         finally:
             run(f"DROP TABLE `{table}`;")
+
+    @pytest.mark.parametrize("scenario", ["lru", "negative_ttl", "disabled"])
+    def test_streamlookup_cache(self, kikimr: Kikimr, entity_name: Callable[[str], str], scenario: str) -> None:
+        inp, out, endpoint = self.get_io_names(kikimr, "slj_cache", True, entity_name)
+        table = entity_name("lookup")
+        query = entity_name("slj")
+        capacity = 0 if scenario == "disabled" else 2
+        ttl = 10 if scenario == "negative_ttl" else 300
+        run = kikimr.ydb_client.query
+
+        def probe(key, value, reads):
+            # One completed output per probe prevents batching from hiding cache misses.
+            self.write_stream([key], endpoint=endpoint)
+            assert self.read_stream(1, endpoint=endpoint) == [f"{key}:{value}"]
+            totals = {}
+            for node in counter_nodes(kikimr.cluster):
+                counters = get_sensors(kikimr.cluster, node, "kqp").find_sensors(
+                    labels={
+                        "subsystem": "DqLookup",
+                        "tx_id": f"{kikimr.get_database_name()}/{query}",
+                        "component": "LookupSrc",
+                    },
+                    key_label="sensor",
+                    combine=lambda a, b: a + b,
+                )
+                for name, count in counters.items():
+                    totals[name] = totals.get(name, 0) + count
+            assert totals["Keys"] == totals["Reqs"] == reads, (key, totals)
+            assert totals.get("Fullscans", 0) == 0, totals
+
+        run(f"CREATE TABLE `{table}` (K String NOT NULL, V String, PRIMARY KEY (K));")
+        try:
+            run(f'UPSERT INTO `{table}` (K, V) VALUES ("A", "one"), ("B", "two"), ("C", "three");')
+            run(f"""
+                CREATE STREAMING QUERY `{query}` AS DO BEGIN
+                    $input = SELECT Data, IF(Data != "null", Data) AS K FROM {inp};
+                    INSERT INTO {out} (Data)
+                    SELECT i.Data || ":" || (t.V ?? "missing")
+                    FROM $input AS i
+                    LEFT JOIN /*+ streamlookup(FullscanLimit 0 MaxCachedRows {capacity} TTL {ttl}) */
+                        ANY `{table}` AS t ON i.K = t.K;
+                END DO;
+            """)
+            try:
+                self.wait_completed_checkpoints(kikimr, query)
+                if scenario == "lru":
+                    probe("A", "one", 1)
+                    probe("B", "two", 2)
+                    probe("A", "one", 2)
+                    probe("C", "three", 3)
+                    probe("B", "two", 4)
+                elif scenario == "negative_ttl":
+                    probe("D", "missing", 1)
+                    probe("D", "missing", 1)
+                    run(f'UPSERT INTO `{table}` (K, V) VALUES ("D", "four");')
+                    probe("D", "missing", 1)
+                    time.sleep(ttl)
+                    probe("D", "four", 2)
+                else:
+                    probe("A", "one", 1)
+                    probe("A", "one", 2)
+                    probe("null", "missing", 2)
+                    probe("D", "missing", 3)
+                    probe("D", "missing", 4)
+            finally:
+                run(f"DROP STREAMING QUERY `{query}`;")
+        finally:
+            run(f"DROP TABLE `{table}`;")

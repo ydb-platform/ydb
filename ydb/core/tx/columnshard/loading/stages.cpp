@@ -287,12 +287,14 @@ bool TTiersManagerInitializer::DoExecute(NTabletFlatExecutor::TTransactionContex
     Self->Tiers->ActivateTiers(usedTiers, false);
 
     // Tier operators discovered here were unavailable during the storage initialization stage.
+#ifndef KIKIMR_DISABLE_S3_OPS
     NOlap::TBlobManagerDb blobsDb(txc.DB);
     for (const auto& tierId : usedTiers) {
         if (!Self->StoragesManager->GetOperator(tierId.ToString())->Load(blobsDb)) {
             return false;
         }
     }
+#endif
     return true;
 }
 

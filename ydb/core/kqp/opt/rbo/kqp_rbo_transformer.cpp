@@ -1218,6 +1218,7 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
 
     // Optimize physical stages.
     TVector<std::unique_ptr<IRule>> optimizePhysicalStagesRules;
+    optimizePhysicalStagesRules.emplace_back(std::make_unique<TFuseMapReadRule>());
     optimizePhysicalStagesRules.emplace_back(std::make_unique<TPropagateAggregateThroughStageRule>());
     // Matches an intermediate aggregate once it shares the stage of a column table read.
     optimizePhysicalStagesRules.emplace_back(std::make_unique<TPushOlapAggregateRule>());

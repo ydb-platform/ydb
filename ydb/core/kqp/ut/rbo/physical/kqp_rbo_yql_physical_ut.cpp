@@ -1094,6 +1094,38 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    Y_UNIT_TEST(FuseMapReadIntoAggregate) {
+        NTests::TIdTestContext f;
+        f.Config->OptShuffleElimination = true;
+        const auto key = f.Id("key"), value = f.Id("value"), sum = f.Id("sum");
+        auto read = f.Read({key, value});
+        read->StorageType = NYql::EStorageType::ColumnStorage;
+        read->Props.Metadata.emplace();
+        read->Props.Metadata->ShuffledByColumns = TOrderedIUs<>{key};
+        TAggregationIUs traits;
+        traits.Add(sum, TOpAggregationTraits{value, "sum"});
+        auto aggregate = MakeIntrusive<TOpAggregate>(read, std::move(traits), TOrderedIUs<>{key}, EOpPhase::Undefined, false, f.Pos);
+        auto root = f.Root(aggregate, {{sum, "sum"}});
+        TAssignStagesStage().RunStage(*root, f.RboCtx);
+        auto& props = root->PlanProps;
+        const auto* edge = props.GetStageInputEdge(*aggregate, 0);
+        UNIT_ASSERT(edge && IsConnection<TMapConnection>(edge->Connection()));
+        const auto edgeId = edge->Id();
+        const auto readStage = *read->Props.StageId;
+
+        TFuseMapReadRule rule;
+        UNIT_ASSERT(rule.MatchAndApply(aggregate->GetInput(), f.RboCtx, props));
+        UNIT_ASSERT(!rule.MatchAndApply(aggregate->GetInput(), f.RboCtx, props));
+        UNIT_ASSERT(read->Props.StageId == aggregate->Props.StageId);
+        UNIT_ASSERT(!props.GetStageInputEdge(*aggregate, 0));
+        UNIT_ASSERT(!aggregate->Props.StageInputEdges.at(0));
+        UNIT_ASSERT_VALUES_EQUAL(props.StageGraph.Stages().size(), 1);
+        UNIT_ASSERT(props.StageGraph.Edges().empty());
+        UNIT_ASSERT(props.GetStage(*aggregate).StorageType() == NYql::EStorageType::ColumnStorage);
+        UNIT_ASSERT_EXCEPTION(props.StageGraph.GetStage(readStage), yexception);
+        UNIT_ASSERT_EXCEPTION(props.StageGraph.GetEdge(edgeId), yexception);
+    }
+
     Y_UNIT_TEST(PhysicalSemiJoinUsesPerEdgeLiveIn) {
         NTests::TIdTestContext f;
         const auto a = f.Id("a"), b = f.Id("b");
@@ -2892,6 +2924,36 @@ PRAGMA ydb.OptimizerHints = '
         )");
     }
 
+    Y_UNIT_TEST(FuseMapReadWithRowBroadcastJoin) {
+        TKikimrSettings settings;
+        auto& config = *settings.AppConfig.MutableTableServiceConfig();
+        config.SetEnableNewRBO(true);
+        config.SetEnableFallbackOnRowTables(false);
+        config.SetEnableFallbackToYqlOptimizer(false);
+        config.SetDefaultCostBasedOptimizationLevel(0);
+        TKikimrRunner kikimr(settings);
+        const TString sql = "SELECT COUNT(*) FROM TwoShard AS a CROSS JOIN KeyValue AS b";
+        const auto prepared = CompilePreparedQuery(kikimr, sql);
+        size_t broadcasts = 0;
+        for (const auto& tx : prepared->GetPhysicalQuery().GetTransactions()) {
+            for (const auto& stage : tx.GetStages()) {
+                for (const auto& input : stage.GetInputs()) {
+                    UNIT_ASSERT(!input.HasMap());
+                    if (input.HasBroadcast()) {
+                        ++broadcasts;
+                        UNIT_ASSERT_VALUES_EQUAL(stage.SourcesSize(), 1);
+                        UNIT_ASSERT_VALUES_EQUAL(stage.GetSources(0).GetInputIndex(), 0);
+                        UNIT_ASSERT_VALUES_EQUAL(input.GetInputIndex(), 1);
+                    }
+                }
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(broadcasts, 1);
+        auto result = kikimr.GetQueryClient().ExecuteQuery(sql, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson("[[12u]]", FormatResultSetYson(result.GetResultSet(0)));
+    }
+
     Y_UNIT_TEST(BroadcastProbePlacementWithAndWithoutLookup) {
         TKikimrRunner kikimr(MakeHashCompatibilitySettings({"a", "b", "c", "l"}));
         auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
@@ -2922,6 +2984,10 @@ PRAGMA ydb.OptimizerHints = '
                             UNIT_ASSERT_VALUES_EQUAL_C(scan.GetIsShuffleEliminated(), expectedShuffles != 0, sql);
                         } else if (input.HasBroadcast()) {
                             ++broadcasts;
+                            if (!expectedLookups) {
+                                UNIT_ASSERT_VALUES_EQUAL_C(stage.TableOpsSize(), 1, sql);
+                                UNIT_ASSERT_C(stage.GetIsShuffleEliminated(), sql);
+                            }
                         } else if (input.HasHashShuffle()) {
                             ++shuffles;
                             UNIT_ASSERT_C(input.GetHashShuffle().HasColumnShardHashV1(), sql);
@@ -2930,12 +2996,12 @@ PRAGMA ydb.OptimizerHints = '
                 }
             }
             UNIT_ASSERT_VALUES_EQUAL_C(lookups, expectedLookups, sql);
-            UNIT_ASSERT_VALUES_EQUAL_C(maps, 1u + expectedShuffles, sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(maps, expectedLookups + expectedShuffles, sql);
             UNIT_ASSERT_VALUES_EQUAL_C(broadcasts, 1u, sql);
             UNIT_ASSERT_VALUES_EQUAL_C(shuffles, expectedShuffles, sql);
         };
 
-        // A direct scan keeps the placement it had before lookup propagation.
+        // A direct scan runs in the broadcast join stage and keeps its placement.
         check(R"(
             PRAGMA ydb.OptimizerHints = 'JoinType(a c Broadcast) JoinOrder(a c)';
             SELECT a.id, c.payload

@@ -232,7 +232,7 @@ public:
     // Persistent GUID assigned at creation, used when building physical stages.
     const TString& Guid() const { return Guid_; }
 
-    // True for a stage created with source storage metadata.
+    // True for a stage carrying source storage metadata.
     bool IsSource() const { return StorageType_ != NYql::EStorageType::NA; }
 
     // True for a stage carrying sink settings.
@@ -243,6 +243,9 @@ public:
 
     // A read of one complete row key needs only one task, even with a filter or a limit.
     bool IsSingleKeyRead() const { return SingleKeyRead_; }
+
+    // A fused scan must retain the partition layout previously required by the Map edge.
+    bool IsFusedRead() const { return FusedRead_; }
 
     // Return the shared settings expression. Requires IsSink(); otherwise throws.
     NYql::TExprNode::TPtr SinkSettings() const {
@@ -256,6 +259,7 @@ private:
     TString Guid_;
     NYql::EStorageType StorageType_ = NYql::EStorageType::NA;
     bool SingleKeyRead_ = false;
+    bool FusedRead_ = false;
     NYql::TExprNode::TPtr SinkSettings_;
     THashSet<ui32> Outputs_;
     ui32 NextOutput_ = 0;
@@ -399,6 +403,10 @@ public:
     // Callers must ensure this creates no directed cycle, including a self-loop.
     // No cycle/connectivity scan is performed here; use debug checks at boundaries.
     TStageEdge& Connect(const TStage& producer, const TStage& consumer, TIntrusivePtr<TConnection> connection);
+
+    // Absorb a dedicated read stage into its Map consumer. Success invalidates
+    // the edge and its producer. All other stage and edge IDs and addresses survive.
+    bool TryFuseMapRead(const TStageEdge& edge);
 
     // Return all stages with producers before consumers, including disconnected
     // components. Deterministic for a fixed insertion order; does not reorder

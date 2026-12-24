@@ -364,8 +364,11 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
         }
 
         TExprNode::TPtr stage;
+        auto stageSettings = NDq::TDqStageSettings::New(graphStage->Guid());
+        if (graphStage->IsFusedRead()) {
+            stageSettings.SetShuffleEliminated();
+        }
         if (graphStage->StorageType() == NYql::EStorageType::RowStorage) {
-            auto stageSettings = NYql::NDq::TDqStageSettings::New(graphStage->Guid());
             auto source = StageSources[rootIdx].at(id);
             auto rowSettingsPtr = FindNode(source, [](const TExprNode::TPtr& node) { return !!TMaybeNode<TKqpReadRangesSourceSettings>(node); });
             if (rowSettingsPtr) {
@@ -391,36 +394,28 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
                     source = ctx.ReplaceNode(std::move(source), rowSettings.Ref(), newRowSettings);
                 }
             }
-            // The program of the stage runs the operators over the read, as in the stage of a column read.
-            stage = BuildDqPhyStage({source}, StageArgs[rootIdx].at(id), Stages[rootIdx].at(id),
-                stageSettings.BuildNode(ctx, StagePos[rootIdx].at(id)), ctx, StagePos[rootIdx].at(id));
-        } else {
-            TVector<TExprNode::TPtr> stageInputConnections;
-            TVector<TExprNode::TPtr> stageInputArgs;
-            if ((graphStage->StorageType() != NYql::EStorageType::ColumnStorage)) {
-                stageInputConnections = inputConnections;
-                stageInputArgs = StageArgs[rootIdx].at(id);
-            }
-
-            auto stageGUID = graphStage->Guid();
-            if (graphStage->IsSink()) {
-                stage = BuildDqPhySinkStage(stageInputConnections, stageInputArgs, Stages[rootIdx].at(id), NYql::NDq::TDqStageSettings().New(stageGUID).BuildNode(ctx, StagePos[rootIdx].at(id)),
-                                    graphStage->SinkSettings(), CastOperator<TOpTableEffect>(*Roots[rootIdx]->GetInput()), ctx, StagePos[rootIdx].at(id));
-            }
-            else {
-                auto settings = NDq::TDqStageSettings::New(stageGUID);
-                if (readsMaterializedRows) {
-                    settings.SetPartitionMode(NDq::TDqStageSettings::EPartitionMode::Single);
-                }
-                stage = BuildDqPhyStage(stageInputConnections, stageInputArgs, Stages[rootIdx].at(id),
-                    settings.BuildNode(ctx, StagePos[rootIdx].at(id)), ctx, StagePos[rootIdx].at(id));
-            }
-            phyStages.emplace_back(stage);
-            YQL_CLOG(TRACE, CoreDq) << "Added stage " << stage->UniqueId();
+            // The row source is argument zero, followed by any other inputs of the fused stage.
+            inputConnections.insert(inputConnections.begin(), source);
         }
+        if (readsMaterializedRows) {
+            stageSettings.SetPartitionMode(NDq::TDqStageSettings::EPartitionMode::Single);
+        }
+        const auto pos = StagePos[rootIdx].at(id);
+        auto settings = stageSettings.BuildNode(ctx, pos);
+        const auto& args = StageArgs[rootIdx].at(id);
+        const auto& body = Stages[rootIdx].at(id);
+        if (graphStage->IsSink()) {
+            stage = BuildDqPhySinkStage(inputConnections, args, body, std::move(settings),
+                graphStage->SinkSettings(), CastOperator<TOpTableEffect>(*Roots[rootIdx]->GetInput()), ctx, pos);
+        } else {
+            stage = BuildDqPhyStage(inputConnections, args, body, std::move(settings), ctx, pos);
+        }
+        phyStages.emplace_back(stage);
+        YQL_CLOG(TRACE, CoreDq) << "Added stage " << stage->UniqueId();
 
-        if ((graphStage->StorageType() == NYql::EStorageType::ColumnStorage)) {
-            auto readPtr = FindNode(stage, [](const TExprNode::TPtr& node) { return !!TMaybeNode<TKqpBlockReadOlapTableRanges>(node); });
+        if (graphStage->StorageType() == NYql::EStorageType::ColumnStorage) {
+            // A fused join's input connections may contain other column scans.
+            auto readPtr = FindNode(body, [](const TExprNode::TPtr& node) { return !!TMaybeNode<TKqpBlockReadOlapTableRanges>(node); });
             if (readPtr) {
                 auto read = TExprBase(readPtr).Cast<TKqpBlockReadOlapTableRanges>();
                 auto ranges = read.Ranges().Ptr();
@@ -449,8 +444,7 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
         YQL_CLOG(TRACE, CoreDq) << "Finalized stage " << id;
     }
 
-    // The result stage is explicit, including a row read stage which does
-    // not contribute an entry to phyStages.
+    // The result stage is explicit.
     auto maybeFinalStage = finalizedStages.at(*Roots[rootIdx]->GetInput()->Props.StageId);
     if (Roots[rootIdx]->PlanProps.WithReturning) {
         // ReturningSink exposes storage column names. Introduce the returned
@@ -479,8 +473,7 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
     const auto finalStage = GetFinalStage(maybeFinalStage);
     const bool needFinalNarrowing = NeedFinalNarrowing(rootIdx);
     const auto finalResultStage = needFinalNarrowing ? BuildFinalNarrowStage(rootIdx, finalStage) : finalStage;
-    // A single-partition row read can produce the result directly and has no entry in phyStages yet.
-    if (finalStage != maybeFinalStage || phyStages.empty()) {
+    if (finalStage != maybeFinalStage) {
         phyStages.push_back(finalResultStage);
     } else if (needFinalNarrowing) {
         Y_ENSURE(phyStages.back() == finalStage);

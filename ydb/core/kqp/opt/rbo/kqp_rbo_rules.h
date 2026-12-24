@@ -683,6 +683,14 @@ class TAssignStagesStage final: public IRBOStage {
     void RunStage(TOpRoot& root, TRBOContext& ctx) override;
 };
 
+class TFuseMapReadRule final : public IRule {
+public:
+    TFuseMapReadRule() : IRule("Fuse a read with its Map consumer", ERuleProperties::RequireParents) {}
+
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    bool MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
+};
+
 /**
  * Separate global constant folding stage
  */

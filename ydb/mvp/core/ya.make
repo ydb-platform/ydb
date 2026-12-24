@@ -25,6 +25,7 @@ SRCS(
 PEERDIR(
     contrib/libs/googleapis-common-protos
     contrib/libs/jwt-cpp
+    contrib/libs/re2
     contrib/libs/yaml-cpp
     library/cpp/lfalloc/alloc_profiler
     library/cpp/lwtrace/protos

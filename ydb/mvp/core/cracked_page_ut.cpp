@@ -59,6 +59,113 @@ Y_UNIT_TEST_SUITE(TCrackedPage) {
         UNIT_ASSERT(!page.IsRequestedHostAllowed({"*.other.net"}));
     }
 
+    Y_UNIT_TEST(RequestedHostMustMatchWholeName) {
+        for (TStringBuf url : {
+            "https://service.host.net.other.net/api",
+            "https://service.host.network/api",
+            "https://service.host.net.other.net:443/api",
+        }) {
+            const TCrackedPage page(url);
+            UNIT_ASSERT_C(!page.IsRequestedHostAllowed({"*.host.net"}), url);
+            UNIT_ASSERT_C(!page.IsRequestedHostAllowed({"service.host.net"}), url);
+        }
+        UNIT_ASSERT(!TCrackedPage("https://other.host.net/api").IsRequestedHostAllowed({"service.host.net"}));
+        UNIT_ASSERT(!TCrackedPage("https://service.host.net/api").IsRequestedHostAllowed({}));
+        UNIT_ASSERT(!TCrackedPage("https://service.host.net/api").IsRequestedHostAllowed({""}));
+    }
+
+    Y_UNIT_TEST(HostOnlyRulesAllowExplicitPorts) {
+        for (TStringBuf url : {
+            "https://service.host.net/api",
+            "https://service.host.net:443/api",
+            "http://service.host.net:80/api",
+            "service.host.net:8765/api",
+            "https://service.host.net:65535/api",
+        }) {
+            const TCrackedPage page(url);
+            UNIT_ASSERT_C(page.IsRequestedHostAllowed({"*.host.net"}), url);
+            UNIT_ASSERT_C(page.IsRequestedHostAllowed({"service.host.net"}), url);
+        }
+    }
+
+    Y_UNIT_TEST(ExplicitPortRulesMatchWholePort) {
+        const std::vector<TString> allowedHosts = {"*.host.net:443"};
+        UNIT_ASSERT(TCrackedPage("https://service.host.net:443/api").IsRequestedHostAllowed(allowedHosts));
+        UNIT_ASSERT(!TCrackedPage("https://service.host.net:4430/api").IsRequestedHostAllowed(allowedHosts));
+        UNIT_ASSERT(!TCrackedPage("https://service.host.net:8765/api").IsRequestedHostAllowed(allowedHosts));
+        UNIT_ASSERT(!TCrackedPage("https://service.host.net/api").IsRequestedHostAllowed(allowedHosts));
+        UNIT_ASSERT(TCrackedPage("https://service.host.net:8765/api").IsRequestedHostAllowed({"*.host.net:*"}));
+        UNIT_ASSERT(TCrackedPage("https://service.host.net:8765/api").IsRequestedHostAllowed({"*.host.net:8???"}));
+        UNIT_ASSERT(!TCrackedPage("https://service.host.net/api").IsRequestedHostAllowed({"*.host.net:*"}));
+    }
+
+    Y_UNIT_TEST(HostWildcardsMatchRepeatedParts) {
+        const TCrackedPage repeated("https://one.host.net.two.host.net:8765/api");
+        UNIT_ASSERT(repeated.IsRequestedHostAllowed({"*.host.net"}));
+        UNIT_ASSERT(repeated.IsRequestedHostAllowed({"*.host.net:8765"}));
+
+        const TCrackedPage page("https://service.host.net/api");
+        UNIT_ASSERT(page.IsRequestedHostAllowed({"**.host.net"}));
+        UNIT_ASSERT(page.IsRequestedHostAllowed({"*?.host.net"}));
+        UNIT_ASSERT(page.IsRequestedHostAllowed({"serv?ce.host.net"}));
+        UNIT_ASSERT(!page.IsRequestedHostAllowed({"*?.other.net"}));
+        UNIT_ASSERT(!page.IsRequestedHostAllowed({"**.other.net"}));
+        UNIT_ASSERT(!page.IsRequestedHostAllowed({"serv?.host.net"}));
+    }
+
+    Y_UNIT_TEST(HostPatternsEscapeRegexMetacharacters) {
+        const TCrackedPage page("https://service.host.net/api");
+        UNIT_ASSERT(!page.IsRequestedHostAllowed({"(service|other)*.host.net"}));
+        UNIT_ASSERT(!page.IsRequestedHostAllowed({"[a-z]*.host.net"}));
+        UNIT_ASSERT(!page.IsRequestedHostAllowed({"service+*.host.net"}));
+        UNIT_ASSERT(!TCrackedPage("https://service.otherhost.net/api").IsRequestedHostAllowed({"*.host.net"}));
+    }
+
+    Y_UNIT_TEST(HostRulesIgnoreAsciiCase) {
+        const TCrackedPage page("https://Service.HOST.net:8765/api");
+        UNIT_ASSERT(page.IsRequestedHostAllowed({"service.host.NET"}));
+        UNIT_ASSERT(page.IsRequestedHostAllowed({"*.host.NET:8765"}));
+    }
+
+    Y_UNIT_TEST(IPv6HostRulesPreservePorts) {
+        const TCrackedPage page("https://[2001:db8::1]:8765/api");
+        UNIT_ASSERT(page.IsRequestedHostAllowed({"[2001:DB8::1]"}));
+        UNIT_ASSERT(page.IsRequestedHostAllowed({"[2001:db8::1]:8765"}));
+        UNIT_ASSERT(page.IsRequestedHostAllowed({"[2001:db8::1]:*"}));
+        UNIT_ASSERT(page.IsRequestedHostAllowed({"*"}));
+        UNIT_ASSERT(!page.IsRequestedHostAllowed({"[2001:db8::2]"}));
+        UNIT_ASSERT(!page.IsRequestedHostAllowed({"[2001:db8::1]:876"}));
+        UNIT_ASSERT(TCrackedPage("https://[2001:db8::1]/api").IsRequestedHostAllowed({"[2001:db8::1]"}));
+        UNIT_ASSERT(!TCrackedPage("https://[2001:db8::1]/api").IsRequestedHostAllowed({"[2001:db8::1]:*"}));
+    }
+
+    Y_UNIT_TEST(InvalidProxyAuthoritiesAreRejected) {
+        for (TStringBuf url : {
+            "https:///api",
+            "https://:443/api",
+            "https://service.host.net:/api",
+            "https://service.host.net:0/api",
+            "https://service.host.net:65536/api",
+            "https://service.host.net:+443/api",
+            "https://service.host.net:443suffix/api",
+            "https://service.host.net:443:80/api",
+            "https://user@service.host.net/api",
+            "https://service.host.net%00.other.net/api",
+            "https://service.host.net\\other.net/api",
+            "https://service.host.net\n/api",
+            "https://*.host.net/api",
+            "https://service?.host.net/api",
+            "https://[2001:db8::1/api",
+            "https://[2001:db8::1]other/api",
+            "https://[invalid]:443/api",
+            "https://2001:db8::1/api",
+        }) {
+            UNIT_ASSERT_C(!TCrackedPage(url).IsRequestedHostAllowed({"*"}), url);
+        }
+        const TString embeddedNull = TString("https://service.host.net") + '\0' + ".other.net/api";
+        UNIT_ASSERT(!TCrackedPage(embeddedNull).IsRequestedHostAllowed({"*"}));
+    }
+
     Y_UNIT_TEST(TryGetHostAndPort) {
         TStringBuf scheme;
         TStringBuf host;

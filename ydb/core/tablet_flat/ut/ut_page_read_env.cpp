@@ -569,7 +569,7 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
                 ++slot;
             }
             UNIT_ASSERT(slot < part->GetPageCollectionCount());
-            auto reply = THolder(NActors::NewEvent<NSharedCache::TEvResult>(request.PageCollection, NKikimrProto::OK, request.Cookie));
+            auto reply = MakeHolder<NSharedCache::TEvResult>(request.PageCollection, NKikimrProto::OK, request.Cookie);
             for (const auto& location : request.Pages) {
                 auto page = TSharedPageRef::MakePrivate(*f.Source->Store->GetPage(slot, location.Offset));
                 auto type = location.Type;
@@ -659,13 +659,13 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
         const auto& descriptor = f.Part->GetPageCollectionRef(slot);
         constexpr ui64 cookie = 135;
         for (auto status : { NKikimrProto::OK, NKikimrProto::NODATA, NKikimrProto::RACE }) {
-            auto result = THolder(NActors::NewEvent<NSharedCache::TEvResult>(descriptor, status, cookie));
+            auto result = MakeHolder<NSharedCache::TEvResult>(descriptor, status, cookie);
             result->WaitPad = MakeIntrusive<NPageCollection::TPagesWaitPad>();
             const auto* waitPad = result->WaitPad.Get();
             const auto& location = f.Locations.front();
             result->Pages.emplace_back(location.Offset, location.Size,
                 TSharedPageRef::MakePrivate(*f.Source->Store->GetPage(slot, location.Offset)));
-            auto envelope = NActors::IEventHandle::CreateUnique(
+            NActors::IEventHandle envelope(
                 TActorId(), TActorId(), result.Release(), 0, ui64(ERequestTypeCookie::Transaction));
             auto& typed = *CheckedCast<NSharedCache::TEvResult*>(envelope.GetBase());
             const auto view = protocol.ReadResult(typed);

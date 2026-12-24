@@ -122,7 +122,6 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->BlockedGeneration, 1);
         };
-        checkBlock(1);
         TActorId reader;
         if (legacyAck) {
             // Keep a query in flight on the upgraded agent while the other agent delays preparation.

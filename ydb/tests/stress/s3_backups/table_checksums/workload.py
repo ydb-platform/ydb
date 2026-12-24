@@ -9,6 +9,7 @@ import time
 import uuid
 
 import grpc
+from botocore.exceptions import ClientError
 
 from ydb import StatusCode
 from ydb.operation import OperationClient
@@ -292,7 +293,36 @@ class WorkloadRunner:
             if directory.exists():
                 shutil.rmtree(directory)
             return
-        pages = backup.s3.get_paginator("list_objects_v2").paginate(Bucket=backup.bucket, Prefix=f"{prefix}/")
+        object_prefix = f"{prefix}/"
+        if self.s3_options["s3_bucket"] is not None:
+            try:
+                versioning = backup.s3.get_bucket_versioning(Bucket=backup.bucket)
+            except ClientError as error:
+                code = error.response.get("Error", {}).get("Code")
+                if code not in (
+                    "AccessDenied", "Forbidden", "403", "MethodNotAllowed", "405",
+                    "NotImplemented", "UnsupportedOperation", "501",
+                ):
+                    raise
+                print(
+                    "Warning: S3 bucket versioning is unavailable. Historical versions may remain after cleanup.",
+                    file=sys.stderr,
+                )
+                versioning = {}
+            if versioning.get("Status") in ("Enabled", "Suspended"):
+                pages = backup.s3.get_paginator("list_object_versions").paginate(
+                    Bucket=backup.bucket, Prefix=object_prefix
+                )
+                versions = [
+                    item
+                    for page in pages
+                    for kind in ("Versions", "DeleteMarkers")
+                    for item in page.get(kind, [])
+                ]
+                for item in versions:
+                    backup.s3.delete_object(Bucket=backup.bucket, Key=item["Key"], VersionId=item["VersionId"])
+                return
+        pages = backup.s3.get_paginator("list_objects_v2").paginate(Bucket=backup.bucket, Prefix=object_prefix)
         keys = [item["Key"] for page in pages for item in page.get("Contents", [])]
         for key in keys:
             backup.s3.delete_object(Bucket=backup.bucket, Key=key)

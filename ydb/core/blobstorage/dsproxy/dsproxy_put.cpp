@@ -567,7 +567,8 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartPut;
         auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvBunchOfEvents>();
-        for (auto& item : PutImpl.Blobs) {
+        for (size_t blobIdx = 0; blobIdx < PutImpl.Blobs.size(); ++blobIdx) {
+            auto& item = PutImpl.Blobs[blobIdx];
             if (item.Replied) {
                 continue;
             }
@@ -602,6 +603,8 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
                 item.Span.GetTraceId()
             ));
             put->RestartCounter = counter;
+            put->ExtraBlockChecks = item.ExtraBlockChecks;
+            put->WrittenBeyondBarrier = PutImpl.WrittenBeyondBarrier[blobIdx];
             put->IsProxySubrequest = item.IsProxySubrequest;
             put->ExecutionRelay = std::move(item.ExecutionRelay);
         }

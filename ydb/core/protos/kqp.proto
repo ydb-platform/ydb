@@ -778,6 +778,10 @@ message TEvStartKqpTasksRequest {
     optional bool EnableWatermarks = 22 [default = false];
     optional bool UseBatchPool = 23 [default = false];
 
+    // Keyed by graph-wide StageId. Each entry contains only the shared TDqTask fields
+    // (Program, Parameters and the WASM modules in TaskParams), omitted from Tasks.
+    map<uint32, NYql.NDqProto.TDqTask> StagePrograms = 24;
+
     reserved 15;
     reserved 16;
     reserved 18;
@@ -978,6 +982,13 @@ message TReadVectorTopK {
     // Logical HNSW index identity on the local table. Omitted by legacy callers.
     optional NKikimrProto.TPathID HnswIndexId = 6;
     optional uint32 HnswEfSearch = 7 [default = 15];
+    // Internal CellVec reads can request a separate canonical ranking score.
+    optional bool ReturnScores = 8 [default = false];
+    // The embedding cell may be NULL when the response contains VectorScores.
+    optional bool OmitVectorPayload = 9 [default = false];
+    // Request both canonical ranking distances and SQL cosine similarities.
+    // Use this in place of ReturnScores so older shards return the embedding.
+    optional bool ReturnCosineSimilarity = 10 [default = false];
 }
 
 message TKqpStreamLookupSettings {

@@ -1,5 +1,7 @@
 #include "yql_job_factory.h"
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/reader_impl_base.h>
+
 #include <yt/yql/providers/yt/comp_nodes/yql_mkql_input.h>
 #include <yt/yql/providers/yt/comp_nodes/yql_mkql_output.h>
 #include <yt/yql/providers/yt/comp_nodes/yql_mkql_table_content.h>

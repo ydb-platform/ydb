@@ -1,4 +1,5 @@
 #include "private_events.h"
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 
 #include <util/string/join.h>
 
@@ -63,12 +64,29 @@ TEvPrivate::TEvCreateDstResult::TEvCreateDstResult(ui64 rid, ui64 tid, const TPa
 {
 }
 
+TEvPrivate::TEvCreateDstResult::TEvCreateDstResult(ui64 rid, ui64 tid,
+        std::unique_ptr<NKikimrReplicationController::TCdcTarget> prepared)
+    : TBase(rid, tid, NKikimrScheme::StatusSuccess)
+    , CdcPrepared(std::move(prepared))
+{
+}
+
+TEvPrivate::TEvCreateDstResult::TEvCreateDstResult(ui64 rid, ui64 tid,
+        const TPathId& topicPathId, const TPathId& streamPathId)
+    : TBase(rid, tid, NKikimrScheme::StatusSuccess)
+    , DstPathId(topicPathId)
+    , CdcStreamPathId(streamPathId)
+{
+}
+
 TEvPrivate::TEvCreateDstResult::TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error,
         const TPathId& dstPathId)
     : TBase(rid, tid, status, error)
     , DstPathId(dstPathId)
 {
 }
+
+TEvPrivate::TEvCreateDstResult::~TEvCreateDstResult() = default;
 
 TString TEvPrivate::TEvCreateDstResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << " {" << ToStringBody()

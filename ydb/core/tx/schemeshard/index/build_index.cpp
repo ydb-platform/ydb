@@ -117,6 +117,19 @@ void TSchemeShard::Handle(TEvPrivate::TEvIndexBuildingMakeABill::TPtr& ev, const
     Execute(CreateTxBilling(ev), ctx);
 }
 
+NKikimrIndexBuilder::TIndexBuildScanSettings TSchemeShard::ResolveIndexBuildScanSettings(
+    const NKikimrIndexBuilder::TIndexBuildScanSettings& requested, bool isColumnBuild) const
+{
+    auto settings = requested;
+    if (!settings.HasMaxBatchRows()) {
+        settings.SetMaxBatchRows(isColumnBuild ? BuildColumnsMaxBatchRows : BuildIndexMaxBatchRows);
+    }
+    if (!settings.HasMaxBatchBytes()) {
+        settings.SetMaxBatchBytes(isColumnBuild ? BuildColumnsMaxBatchBytes : BuildIndexMaxBatchBytes);
+    }
+    return settings;
+}
+
 void TSchemeShard::PersistCreateBuildIndex(NIceDb::TNiceDb& db, const TIndexBuildInfo& info) {
     Y_ENSURE(info.BuildKind != TIndexBuildInfo::EBuildKind::BuildKindUnspecified);
     auto persistedBuildIndex = db.Table<Schema::IndexBuild>().Key(info.Id);

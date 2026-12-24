@@ -1,21 +1,20 @@
 #include "kqp_rules_include.h"
-#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 
 namespace NKikimr::NKqp {
 
 namespace {
 
 bool ReusesInput(const TOpJoin& join) {
-    const auto& left = join.Props.LeftShuffleBy;
-    const auto& right = join.Props.RightShuffleBy;
+    const auto& left = join.LeftShuffleBy;
+    const auto& right = join.RightShuffleBy;
     return (left && left->Items().empty()) || (right && right->Items().empty());
 }
 
 // The inherited hash must match the opposite shuffle in order. CBO may
 // have inferred equivalences across casts, so compare the actual IDs.
 bool CanReuseShuffle(const TOpJoin& join) {
-    const auto& left = join.Props.LeftShuffleBy;
-    const auto& right = join.Props.RightShuffleBy;
+    const auto& left = join.LeftShuffleBy;
+    const auto& right = join.RightShuffleBy;
     if (!left || !right) {
         return false;
     }
@@ -43,8 +42,8 @@ void RecheckShuffle(TOpJoin& join) {
     if (!ReusesInput(join) || CanReuseShuffle(join)) {
         return;
     }
-    auto& left = join.Props.LeftShuffleBy.emplace();
-    auto& right = join.Props.RightShuffleBy.emplace();
+    auto& left = join.LeftShuffleBy.emplace();
+    auto& right = join.RightShuffleBy.emplace();
     for (const auto& key : join.JoinKeys.Items()) {
         left.Append(key.first);
         right.Append(key.second);
@@ -54,8 +53,8 @@ void RecheckShuffle(TOpJoin& join) {
 // Preserve the requested hash order. A column can participate in comparisons
 // at different types, so rebind each pair before TJoinIUs sorts the new IDs.
 void RebindShuffleKeys(TOpJoin& join, const TJoinIUs::TPairs& converted) {
-    auto& left = join.Props.LeftShuffleBy;
-    auto& right = join.Props.RightShuffleBy;
+    auto& left = join.LeftShuffleBy;
+    auto& right = join.RightShuffleBy;
     if (!left || !right) {
         return;
     }

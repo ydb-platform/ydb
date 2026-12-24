@@ -2,7 +2,6 @@
 #include "yt_codec_tz.h"
 
 #include <yt/yql/providers/yt/common/yql_names.h>
-#include <yt/yql/providers/yt/lib/skiff/yql_skiff_schema.h>
 #include <yt/yql/providers/yt/lib/mkql_helpers/mkql_helpers.h>
 #include <yql/essentials/providers/common/codec/yql_codec_type_flags.h>
 #include <yql/essentials/providers/common/schema/parser/yql_type_parser.h>
@@ -18,8 +17,6 @@
 #include <yql/essentials/public/decimal/yql_decimal_serialize.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_pack.h>
 
-#include <yt/yt/library/decimal/decimal.h>
-
 #include <library/cpp/yson/node/node_io.h>
 #include <library/cpp/yson/detail.h>
 
@@ -32,6 +29,9 @@
 #include <util/string/builder.h>
 #include <util/digest/numeric.h>
 #include <util/str_stl.h>
+#include <util/system/unaligned_mem.h>
+
+#include <bit>
 
 namespace NYql {
 
@@ -577,110 +577,6 @@ void TMkqlIOSpecs::InitOutput(NCommon::TCodecContext& codecCtx, const NYT::TNode
     }
 }
 
-NYT::TFormat TMkqlIOSpecs::MakeOutputFormat() const {
-    if (UseBlockOutput_) {
-        return NYT::TFormat(NYT::TNode("arrow"));
-    }
-
-    if (!UseSkiff_ || Outputs.empty()) {
-        return NYT::TFormat::YsonBinary();
-    }
-
-    YQL_ENSURE(!OutputSpec.IsUndefined());
-    NYT::TNode formatConfig = TablesSpecToOutputSkiff(OutputSpec);
-    return NYT::TFormat(formatConfig);
-}
-
-NYT::TFormat TMkqlIOSpecs::MakeOutputFormat(size_t tableIndex) const {
-    Y_ENSURE(tableIndex < Outputs.size(), "Invalid output table index: " << tableIndex);
-
-    if (UseBlockOutput_) {
-        YQL_ENSURE(tableIndex == 0);
-        return NYT::TFormat(NYT::TNode("arrow"));
-    }
-
-    if (!UseSkiff_) {
-        return NYT::TFormat::YsonBinary();
-    }
-
-    YQL_ENSURE(!OutputSpec.IsUndefined());
-    NYT::TNode formatConfig = SingleTableSpecToOutputSkiff(OutputSpec, tableIndex);
-    return NYT::TFormat(formatConfig);
-}
-
-NYT::TFormat TMkqlIOSpecs::MakeInputFormat(const THashSet<TString>& auxColumns) const {
-    if (UseBlockInput_) {
-        YQL_ENSURE(auxColumns.empty());
-        return NYT::TFormat(NYT::TNode("arrow"));
-    }
-
-    if (!UseSkiff_ || Inputs.empty()) {
-        return NYT::TFormat::YsonBinary();
-    }
-
-    NYT::TNode formatConfig = NYT::TNode("skiff");
-    auto& skiffConfig = formatConfig.Attributes();
-    auto schemas = NYT::TNode::CreateList();
-    THashMap<const TDecoderSpec*, size_t> uniqDecoders;
-    for (size_t i = 0; i < Inputs.size(); ++i) {
-        auto input = Inputs[i];
-        size_t schemaId = uniqDecoders.size();
-        auto p = uniqDecoders.emplace(input, schemaId);
-        if (p.second) {
-            THashMap<TString, ui32> structColumns;
-            for (size_t f = 0; f < input->StructSize; ++f) {
-                structColumns[input->FieldsVec[f].Name] = f;
-            }
-
-            NYT::TNode tableSchema = SingleTableSpecToInputSkiffSchema(InputSpec, i, structColumns, auxColumns,
-                SystemFields_.HasFlags(ESystemField::RowIndex),
-                SystemFields_.HasFlags(ESystemField::RangeIndex),
-                SystemFields_.HasFlags(ESystemField::KeySwitch));
-            skiffConfig["skiff_schema_registry"][TStringBuilder() << "table" << schemaId] = tableSchema;
-        }
-        else {
-            schemaId = p.first->second;
-        }
-
-        schemas.Add(NYT::TNode(TStringBuilder() << "$table" << schemaId));
-    }
-
-    skiffConfig["table_skiff_schemas"] = schemas;
-    //Cerr << NYT::NodeToYsonString(skiffConfig) << Endl;
-    return NYT::TFormat(formatConfig);
-}
-
-NYT::TFormat TMkqlIOSpecs::MakeInputFormat(size_t tableIndex) const {
-    Y_ENSURE(tableIndex < Inputs.size(), "Invalid output table index: " << tableIndex);
-
-    if (UseBlockInput_) {
-        YQL_ENSURE(tableIndex == 0);
-        return NYT::TFormat(NYT::TNode("arrow"));
-    }
-
-    if (!UseSkiff_) {
-        return NYT::TFormat::YsonBinary();
-    }
-
-    NYT::TNode formatConfig = NYT::TNode("skiff");
-
-    auto input = Inputs[tableIndex];
-    THashMap<TString, ui32> structColumns;
-    for (size_t f = 0; f < input->StructSize; ++f) {
-        structColumns[input->FieldsVec[f].Name] = f;
-    }
-
-    NYT::TNode tableSchema = SingleTableSpecToInputSkiffSchema(InputSpec, tableIndex, structColumns, {},
-        SystemFields_.HasFlags(ESystemField::RowIndex),
-        SystemFields_.HasFlags(ESystemField::RangeIndex),
-        SystemFields_.HasFlags(ESystemField::KeySwitch));
-
-    auto& skiffConfig = formatConfig.Attributes();
-    skiffConfig["table_skiff_schemas"] = NYT::TNode::CreateList().Add(std::move(tableSchema));
-
-    return NYT::TFormat(formatConfig);
-}
-
 TMkqlIOCache::TMkqlIOCache(const TMkqlIOSpecs& specs, const THolderFactory& holderFactory)
     : Specs_(specs)
     , HolderFactory(holderFactory)
@@ -712,6 +608,28 @@ T ReadYsonFloatNumberInTableFormat(char cmd, NCommon::TInputBuf& buf) {
 }
 
 namespace {
+
+template <typename F>
+auto WithYtDecimalType(TType* type, F action) {
+    const auto precision = static_cast<TDataDecimalType*>(type)->GetParams().first;
+    YQL_ENSURE(precision > 0 && precision <= NDecimal::MaxPrecision);
+    if (precision <= 9) {
+        return action.template operator()<i32>();
+    }
+    if (precision <= 18) {
+        return action.template operator()<i64>();
+    }
+    return action.template operator()<NDecimal::TInt128>();
+}
+
+// YT stores YSON decimals in big-endian order with the sign bit inverted for sorting.
+template <typename T>
+T DecimalByteOrder(T value) {
+    if constexpr (std::endian::native == std::endian::little) {
+        return SwapBytes(value);
+    }
+    return value;
+}
 
 // YT format
 template<typename T>
@@ -913,26 +831,15 @@ NUdf::TUnboxedValue ReadYsonValueInTableFormat(TType* type, ui64 nativeYtTypeFla
         case NUdf::TDataType<NUdf::TDecimal>::Id: {
             auto nextString = ReadNextString(cmd, buf);
             if (nativeYtTypeFlags & NTCF_DECIMAL) {
-                auto const params = static_cast<TDataDecimalType*>(type)->GetParams();
-                if (params.first < 10) {
-                    // The YQL format differs from the YT format in the inf/nan values. NDecimal::FromYtDecimal converts nan/inf
-                    NDecimal::TInt128 res = NDecimal::FromYtDecimal(NYT::NDecimal::TDecimal::ParseBinary32(params.first, nextString));
-                    YQL_ENSURE(!NDecimal::IsError(res));
-                    return NUdf::TUnboxedValuePod(res);
-                } else if (params.first < 19) {
-                    NDecimal::TInt128 res = NDecimal::FromYtDecimal(NYT::NDecimal::TDecimal::ParseBinary64(params.first, nextString));
-                    YQL_ENSURE(!NDecimal::IsError(res));
-                    return NUdf::TUnboxedValuePod(res);
-                } else {
-                    YQL_ENSURE(params.first < 36);
-                    NYT::NDecimal::TDecimal::TValue128 tmpRes = NYT::NDecimal::TDecimal::ParseBinary128(params.first, nextString);
-                    NDecimal::TInt128 res;
-                    static_assert(sizeof(NDecimal::TInt128) == sizeof(NYT::NDecimal::TDecimal::TValue128));
-                    memcpy(&res, &tmpRes, sizeof(NDecimal::TInt128));
-                    res = NDecimal::FromYtDecimal(res);
-                    YQL_ENSURE(!NDecimal::IsError(res));
-                    return NUdf::TUnboxedValuePod(res);
-                }
+                return WithYtDecimalType(type, [&]<typename T>() {
+                    YQL_ENSURE(nextString.size() == sizeof(T),
+                        "Bad decimal field size: expected " << sizeof(T) << ", got " << nextString.size());
+                    auto data = ReadUnaligned<T>(nextString.data());
+                    reinterpret_cast<ui8*>(&data)[0] ^= 0x80;
+                    const auto result = NDecimal::FromYtDecimal(DecimalByteOrder(data));
+                    YQL_ENSURE(!NDecimal::IsError(result));
+                    return NUdf::TUnboxedValuePod(result);
+                });
             }
             else {
                 const auto& des = NDecimal::Deserialize(nextString.data(), nextString.size());
@@ -1488,28 +1395,13 @@ void WriteYsonValueInTableFormat(NCommon::TOutputBuf& buf, TType* type, ui64 nat
 
         case NUdf::TDataType<NUdf::TDecimal>::Id: {
             buf.Write(StringMarker);
-            if (nativeYtTypeFlags & NTCF_DECIMAL){
-                auto const params = static_cast<TDataDecimalType*>(type)->GetParams();
-                const NDecimal::TInt128 data128 = value.GetInt128();
-                char tmpBuf[NYT::NDecimal::TDecimal::MaxBinarySize];
-                if (params.first < 10) {
-                    // The YQL format differs from the YT format in the inf/nan values. NDecimal::FromYtDecimal converts nan/inf
-                    TStringBuf resBuf = NYT::NDecimal::TDecimal::WriteBinary32(params.first, NDecimal::ToYtDecimal<i32>(data128), tmpBuf, NYT::NDecimal::TDecimal::MaxBinarySize);
-                    buf.WriteVarI32(resBuf.size());
-                    buf.WriteMany(resBuf.data(), resBuf.size());
-                } else if (params.first < 19) {
-                    TStringBuf resBuf = NYT::NDecimal::TDecimal::WriteBinary64(params.first, NDecimal::ToYtDecimal<i64>(data128), tmpBuf, NYT::NDecimal::TDecimal::MaxBinarySize);
-                    buf.WriteVarI32(resBuf.size());
-                    buf.WriteMany(resBuf.data(), resBuf.size());
-                } else {
-                    YQL_ENSURE(params.first < 36);
-                    NYT::NDecimal::TDecimal::TValue128 val;
-                    auto data128Converted = NDecimal::ToYtDecimal<NDecimal::TInt128>(data128);
-                    memcpy(&val, &data128Converted, sizeof(val));
-                    auto resBuf = NYT::NDecimal::TDecimal::WriteBinary128(params.first, val, tmpBuf, NYT::NDecimal::TDecimal::MaxBinarySize);
-                    buf.WriteVarI32(resBuf.size());
-                    buf.WriteMany(resBuf.data(), resBuf.size());
-                }
+            if (nativeYtTypeFlags & NTCF_DECIMAL) {
+                WithYtDecimalType(type, [&]<typename T>() {
+                    auto data = DecimalByteOrder(NDecimal::ToYtDecimal<T>(value.GetInt128()));
+                    reinterpret_cast<ui8*>(&data)[0] ^= 0x80;
+                    buf.WriteVarI32(sizeof(data));
+                    buf.WriteMany(reinterpret_cast<const char*>(&data), sizeof(data));
+                });
             } else {
                 char data[sizeof(NDecimal::TInt128)];
                 const ui32 size = NDecimal::Serialize(value.GetInt128(), data);
@@ -1889,15 +1781,9 @@ void SkipSkiffData(TType* type, ui64 nativeYtTypeFlags, NCommon::TInputBuf& buf)
 
     case NUdf::TDataType<NUdf::TDecimal>::Id: {
         if (nativeYtTypeFlags & NTCF_DECIMAL) {
-            auto const params = static_cast<TDataDecimalType*>(type)->GetParams();
-            if (params.first < 10) {
-                buf.SkipMany(sizeof(i32));
-            } else if (params.first < 19) {
-                buf.SkipMany(sizeof(i64));
-            } else {
-                YQL_ENSURE(params.first < 36);
-                buf.SkipMany(sizeof(NDecimal::TInt128));
-            }
+            WithYtDecimalType(type, [&]<typename T>() {
+                buf.SkipMany(sizeof(T));
+            });
         } else {
             ui32 size;
             buf.ReadMany((char*)&size, sizeof(size));
@@ -2298,21 +2184,11 @@ NUdf::TUnboxedValue ReadSkiffData(TType* type, ui64 nativeYtTypeFlags, NCommon::
 
     case NUdf::TDataType<NUdf::TDecimal>::Id: {
         if (nativeYtTypeFlags & NTCF_DECIMAL) {
-            auto const params = static_cast<TDataDecimalType*>(type)->GetParams();
-            if (params.first < 10) {
-                i32 data;
-                buf.ReadMany((char*)&data, sizeof(data));
+            return WithYtDecimalType(type, [&]<typename T>() {
+                T data;
+                buf.ReadMany(reinterpret_cast<char*>(&data), sizeof(data));
                 return NUdf::TUnboxedValuePod(NDecimal::FromYtDecimal(data));
-            } else if (params.first < 19) {
-                i64 data;
-                buf.ReadMany((char*)&data, sizeof(data));
-                return NUdf::TUnboxedValuePod(NDecimal::FromYtDecimal(data));
-            } else {
-                YQL_ENSURE(params.first < 36);
-                NDecimal::TInt128 data;
-                buf.ReadMany((char*)&data, sizeof(data));
-                return NUdf::TUnboxedValuePod(NDecimal::FromYtDecimal(data));
-            }
+            });
         } else {
             ui32 size;
             buf.ReadMany(reinterpret_cast<char*>(&size), sizeof(size));
@@ -2446,19 +2322,10 @@ void WriteSkiffData(NKikimr::NMiniKQL::TType* type, ui64 nativeYtTypeFlags, cons
 
     case NUdf::TDataType<NUdf::TDecimal>::Id: {
         if (nativeYtTypeFlags & NTCF_DECIMAL) {
-            auto const params = static_cast<TDataDecimalType*>(type)->GetParams();
-            const NDecimal::TInt128 data128 = value.GetInt128();
-            if (params.first < 10) {
-                auto data = NDecimal::ToYtDecimal<i32>(data128);
-                buf.WriteMany((const char*)&data, sizeof(data));
-            } else if (params.first < 19) {
-                auto data = NDecimal::ToYtDecimal<i64>(data128);
-                buf.WriteMany((const char*)&data, sizeof(data));
-            } else {
-                YQL_ENSURE(params.first < 36);
-                auto data = NDecimal::ToYtDecimal<NDecimal::TInt128>(data128);
-                buf.WriteMany((const char*)&data, sizeof(data));
-            }
+            WithYtDecimalType(type, [&]<typename T>() {
+                const auto data = NDecimal::ToYtDecimal<T>(value.GetInt128());
+                buf.WriteMany(reinterpret_cast<const char*>(&data), sizeof(data));
+            });
         } else {
             char data[sizeof(NDecimal::TInt128)];
             const ui32 size = NDecimal::Serialize(value.GetInt128(), data);

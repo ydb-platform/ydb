@@ -1,0 +1,19 @@
+{
+  "module_name": "WithNativeHost",
+  "module_kind": "wasm",
+  "module_type": "module",
+  "module_extension": "wat",
+  "required_native_modules": [
+    "native_math"
+  ],
+  "functions": [
+    {
+      "name": "udf_add",
+      "argument_types": [
+        "Int64",
+        "Int64"
+      ],
+      "result_type": "Int64"
+    }
+  ]
+}

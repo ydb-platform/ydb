@@ -9,6 +9,7 @@
 #include <ydb/core/ydb_convert/ydb_convert.h>
 
 #include <ydb/library/aclib/user_context.h>
+#include <ydb/library/mkql_proto/mkql_proto.h>
 
 #include <yql/essentials/public/udf/udf_types.h>
 #include <yql/essentials/minikql/dom/yson.h>
@@ -22,6 +23,7 @@
 #include <util/string/vector.h>
 #include <util/generic/size_literals.h>
 #include <algorithm>
+#include <cstring>
 
 namespace NKikimr {
 namespace NGRpcService {
@@ -243,13 +245,14 @@ static TString GetUserSID(const IRequestOpCtx* request) {
 class TUploadRowsRPCPublic : public NTxProxy::TUploadRowsBase<NKikimrServices::TActivity::GRPC_REQ> {
     using TBase = NTxProxy::TUploadRowsBase<NKikimrServices::TActivity::GRPC_REQ>;
 public:
-    explicit TUploadRowsRPCPublic(IRequestOpCtx* request, bool diskQuotaExceeded, const char* name)
+    explicit TUploadRowsRPCPublic(IRequestOpCtx* request, const char* name)
         : TBase(std::make_shared<TVector<std::pair<TSerializedCellVec,TString>>>(),
             NACLib::TUserContextBuilder()
                 .WithUserSID(GetUserSID(request))
                 .WithUserTraceId(request->GetWilsonTraceId())
                 .Build(),
-            GetDuration(GetProtoRequest(request)->operation_params().operation_timeout()), diskQuotaExceeded,
+            GetDuration(GetProtoRequest(request)->operation_params().operation_timeout()),
+            request->GetDiskQuotaExceeded(), request->GetStorageSpaceExhausted(),
             NWilson::TSpan(TWilsonKqp::BulkUpsertActor, request->GetWilsonTraceId(), name))
         , Request(request)
         , Database(Request->GetDatabaseName().GetOrElse(""))
@@ -390,13 +393,14 @@ private:
 class TUploadColumnsRPCPublic : public NTxProxy::TUploadRowsBase<NKikimrServices::TActivity::GRPC_REQ> {
     using TBase = NTxProxy::TUploadRowsBase<NKikimrServices::TActivity::GRPC_REQ>;
 public:
-    explicit TUploadColumnsRPCPublic(IRequestOpCtx* request, bool diskQuotaExceeded)
+    explicit TUploadColumnsRPCPublic(IRequestOpCtx* request)
         : TBase(std::make_shared<TVector<std::pair<TSerializedCellVec,TString>>>(),
             NACLib::TUserContextBuilder()
                 .WithUserSID(GetUserSID(request))
                 .WithUserTraceId(request->GetWilsonTraceId())
                 .Build(),
-            GetDuration(GetProtoRequest(request)->operation_params().operation_timeout()), diskQuotaExceeded)
+            GetDuration(GetProtoRequest(request)->operation_params().operation_timeout()),
+            request->GetDiskQuotaExceeded(), request->GetStorageSpaceExhausted())
         , Request(request)
         , Database(Request->GetDatabaseName().GetOrElse(""))
         , TablePath(Request->NormalizePath(GetProtoRequest(Request.get())->table()))
@@ -602,7 +606,8 @@ private:
     bool ValidateInputBatch(TString& errorMessage) {
         return ValidateNotNullColumns(errorMessage) &&
             ValidateUtf8(errorMessage) &&
-            (!IsBulkUpsertValidationEnabled() || ValidateTemporalColumns(errorMessage));
+            (!IsBulkUpsertValidationEnabled() ||
+                (ValidateTemporalColumns(errorMessage) && ValidateDecimal(errorMessage)));
     }
 
     template <typename TYdb, typename TArray>
@@ -702,6 +707,51 @@ private:
         return true;
     }
 
+    bool ValidateDecimal(TString& errorMessage) {
+        if (!Batch) {
+            return true;
+        }
+
+        for (const auto& [columnName, columnType] : YdbSchema) {
+            if (columnType.GetTypeId() != NScheme::NTypeIds::Decimal) {
+                continue;
+            }
+
+            const auto column = Batch->GetColumnByName(columnName);
+            if (!column) {
+                if (GetSourceType() == EUploadSource::CSV && GetCsvSettings().header()) {
+                    continue;
+                }
+                errorMessage = "Missing Decimal column: " + columnName;
+                return false;
+            }
+
+            if (column->type_id() != arrow::Type::FIXED_SIZE_BINARY ||
+                static_cast<const arrow::FixedSizeBinaryType&>(*column->type()).byte_width() != sizeof(NYql::NDecimal::TInt128)) {
+                errorMessage = Sprintf("Unexpected Arrow type %s for Decimal column '%s'",
+                    column->type()->ToString().c_str(), columnName.c_str());
+                return false;
+            }
+
+            const auto& values = static_cast<const arrow::FixedSizeBinaryArray&>(*column);
+            const auto& decimalType = columnType.GetDecimalType();
+            for (i64 row = 0; row < values.length(); ++row) {
+                if (values.IsNull(row)) {
+                    continue;
+                }
+
+                NYql::NDecimal::TInt128 value;
+                std::memcpy(&value, values.GetValue(row), sizeof(value));
+                if (!NMiniKQL::IsValidDecimal(decimalType.GetPrecision(), value)) {
+                    errorMessage = TStringBuilder() << "Decimal value out of range in column " << columnName << " at row " << row;
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
     bool ValidateNotNullColumns(TString& errorMessage) {
         if (!Batch || NotNullColumns.empty()) {
             return true;
@@ -781,12 +831,11 @@ public:
             return;
         }
 
-        const bool diskQuotaExceeded = Request->GetDiskQuotaExceeded();
         const auto* proto = GetProtoRequest(Request.get());
         if (proto->has_arrow_batch_settings() || proto->has_csv_settings()) {
-            Register(new TUploadColumnsRPCPublic(Request.release(), diskQuotaExceeded));
+            Register(new TUploadColumnsRPCPublic(Request.release()));
         } else {
-            Register(new TUploadRowsRPCPublic(Request.release(), diskQuotaExceeded, "BulkRowsUpsertActor"));
+            Register(new TUploadRowsRPCPublic(Request.release(), "BulkRowsUpsertActor"));
         }
         PassAway();
     }

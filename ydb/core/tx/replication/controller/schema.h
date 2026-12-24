@@ -106,6 +106,8 @@ struct TControllerSchema: NIceDb::Schema {
         struct SrcIsImpl: Column<21, NScheme::NTypeIds::Bool> {};
         // Set while a schema-sync round has to decide on this worker error.
         struct HeldError: Column<22, NScheme::NTypeIds::Utf8> {};
+        // CDC phase, path IDs and saved creation request for recovery.
+        struct CdcState: Column<23, NScheme::NTypeIds::String> {};
         // A schema-sync round saw the source changefeed finish its initial scan.
         struct InitialSyncDone: Column<25, NScheme::NTypeIds::Bool> {};
         struct NotReplicatedIndexes: Column<26, NScheme::NTypeIds::Utf8> {};
@@ -135,6 +137,7 @@ struct TControllerSchema: NIceDb::Schema {
             IndexBuild,
             SrcIsImpl,
             HeldError,
+            CdcState,
             InitialSyncDone,
             NotReplicatedIndexes,
             DstAlterBuildIndex

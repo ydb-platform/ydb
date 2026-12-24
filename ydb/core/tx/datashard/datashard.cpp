@@ -1297,7 +1297,6 @@ void TDataShard::EnqueueChangeRecords(TVector<IDataShardChangeCollector::TChange
 
         forward.emplace_back(record.Order, record.PathId, record.BodySize);
 
-        it->second.PathId = record.PathId;
         it->second.EnqueuedAt = now;
         it->second.ReservationCookie = cookie;
         ChangesList.PushBack(&it->second);
@@ -1610,7 +1609,7 @@ void TDataShard::ScheduleRemoveLockChanges(ui64 lockId) {
 }
 
 bool TDataShard::ShouldKeepStagedIndexChanges(const NTable::TDatabase& db, const TUserTable& table, ui64 writeTxId) const {
-    return table.IsReplicated() && db.HasOpenTx(table.LocalTid, writeTxId);
+    return table.IsReplicated() && (State == TShardState::SplitDstReceivingSnapshot || db.HasOpenTx(table.LocalTid, writeTxId));
 }
 
 void TDataShard::ScheduleRemoveAbandonedLockChanges(const NTable::TDatabase& db) {
@@ -3335,7 +3334,13 @@ bool TDataShard::CheckDataTxRejectAndReply(const NEvents::TDataEvents::TEvWrite:
                 status = NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED;
                 break;
             case NKikimrTxDataShard::TEvProposeTransactionResult::ERROR:
-                if ((rejectReasons & ERejectReasons::WrongState) != ERejectReasons::None) {
+                // A shard that is in the process of being dropped (e.g. the old
+                // impl table of an index being atomically replaced) is a transient
+                // wrong-shard-state condition: the client must re-resolve and retry,
+                // exactly like the pre/offline case above. Reporting it as a fatal
+                // STATUS_INTERNAL_ERROR makes it non-retryable and surfaces spurious
+                // 500s to concurrent writers during the swap.
+                if ((rejectReasons & (ERejectReasons::WrongState | ERejectReasons::Dropping)) != ERejectReasons::None) {
                     status = NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE;
                 } else {
                     status = NKikimrDataEvents::TEvWriteResult::STATUS_INTERNAL_ERROR;

@@ -107,9 +107,10 @@ namespace NKikimr::NDDisk {
 
     void TDDiskActor::Handle(TEvPrivate::TEvDeallocatePersistentBufferChunk::TPtr ev) {
         auto chunkIdx = ev->Get()->ChunkIdx;
-        auto it = std::find(PersistentBufferChunks.begin(), PersistentBufferChunks.end(), chunkIdx);
+        auto it = std::ranges::find(PersistentBufferChunks, chunkIdx, &TPersistentBufferChunk::ChunkIdx);
         Y_DEBUG_ABORT_UNLESS(it != PersistentBufferChunks.end());
         PersistentBufferChunks.erase(it);
+        PersistentBufferWriteSequence = Max(PersistentBufferWriteSequence, ev->Get()->WriteSequence);
         auto ticket = std::make_shared<TLogTicket>();
         IssuePDiskLogRecord(TLogSignature::SignaturePersistentBufferChunkMap, 0,
             CreatePersistentBufferChunkMapSnapshot(), &PersistentBufferChunkMapSnapshotLsn,
@@ -303,9 +304,14 @@ namespace NKikimr::NDDisk {
     }
 
     void TDDiskActor::AllocatePersistentBufferChunk(TChunkIdx chunkIdx) {
-        Y_DEBUG_ABORT_UNLESS(std::find(PersistentBufferChunks.begin(),
-            PersistentBufferChunks.end(), chunkIdx) == PersistentBufferChunks.end());
-        PersistentBufferChunks.emplace_back(chunkIdx);
+        Y_DEBUG_ABORT_UNLESS(std::ranges::find(PersistentBufferChunks, chunkIdx,
+            &TPersistentBufferChunk::ChunkIdx) == PersistentBufferChunks.end());
+        // Every data header that an earlier use left in the chunk precedes the last chunk release, and
+        // every new one gets a greater sequence.
+        PersistentBufferChunks.push_back({
+            .ChunkIdx = chunkIdx,
+            .IgnoreHeadersThroughSequence = PersistentBufferWriteSequence,
+        });
         auto ticket = std::make_shared<TLogTicket>();
         IssuePDiskLogRecord(TLogSignature::SignaturePersistentBufferChunkMap,
             chunkIdx, CreatePersistentBufferChunkMapSnapshot(), &PersistentBufferChunkMapSnapshotLsn,
@@ -524,10 +530,14 @@ namespace NKikimr::NDDisk {
 
     NKikimrBlobStorage::NDDisk::NInternal::TPersistentBufferChunkMapLogRecord TDDiskActor::CreatePersistentBufferChunkMapSnapshot() {
         NKikimrBlobStorage::NDDisk::NInternal::TPersistentBufferChunkMapLogRecord record;
-        for (const ui32 chunkIdx : PersistentBufferChunks) {
-            record.AddChunkIdxs(chunkIdx);
+        for (const auto& chunk : PersistentBufferChunks) {
+            record.AddChunkIdxs(chunk.ChunkIdx);
+            if (chunk.IgnoreHeadersThroughSequence) {
+                (*record.MutableIgnoreHeadersThroughSequence())[chunk.ChunkIdx] = chunk.IgnoreHeadersThroughSequence;
+            }
         }
         record.SetUniqueId(PersistentBufferUniqueId);
+        record.SetWriteSequenceAtLastChunkRelease(PersistentBufferWriteSequence);
         Y_ABORT_UNLESS(PersistentBufferUniqueId != 0);
         return record;
     }

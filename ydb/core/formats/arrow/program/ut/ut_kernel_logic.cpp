@@ -29,6 +29,14 @@ namespace {
 class TTestGetJsonPath: public TGetJsonPath {
 public:
     using TGetJsonPath::ExtractArray;
+<<<<<<< HEAD
+=======
+
+    std::shared_ptr<NAccessor::IChunkedArray> ExtractArray(
+        const std::shared_ptr<NAccessor::IChunkedArray>& input, const std::string_view path) const {
+        return TGetJsonPath::ExtractArray(input, NAccessor::NSubColumns::ParseJsonPathAsSubcolumn(path).DetachResult());
+    }
+>>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
 };
 
 NAccessor::NSubColumns::TSettings BuildSettings(const double dictionaryFraction, const ui32 columnsLimit) {
@@ -191,7 +199,12 @@ void AssertNullConstantWithInput(const NKikimr::NKernels::EOperation operation, 
 Y_UNIT_TEST_SUITE(JsonValue) {
     Y_UNIT_TEST(UsesNativeStringBuffers) {
         auto input = BuildSubColumns({ R"({"s":"x"})", R"({"s":"yy"})", R"({"s":"zzz"})" }, BuildSettings(0, 1024));
+<<<<<<< HEAD
         auto accessor = input->GetPathAccessor("$.s", input->GetRecordsCount()).DetachResult();
+=======
+        auto accessor = input->GetPathAccessor(
+            NAccessor::NSubColumns::ParseJsonPathAsSubcolumn("$.s").DetachResult(), input->GetRecordsCount()).DetachResult();
+>>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
         const auto& source = accessor->GetChunkedArrayAccessor();
         UNIT_ASSERT(source->GetType() == NAccessor::IChunkedArray::EType::Array);
 
@@ -212,7 +225,12 @@ Y_UNIT_TEST_SUITE(JsonValue) {
             dictionaryDocs.emplace_back(TStringBuilder() << R"({"s":")" << (index % 2 ? "x" : "yy") << R"("})");
         }
         auto dictionaryInput = BuildSubColumns(dictionaryDocs, BuildSettings(1, 1024));
+<<<<<<< HEAD
         auto accessor = dictionaryInput->GetPathAccessor("$.s", dictionaryInput->GetRecordsCount()).DetachResult();
+=======
+        auto accessor = dictionaryInput->GetPathAccessor(
+            NAccessor::NSubColumns::ParseJsonPathAsSubcolumn("$.s").DetachResult(), dictionaryInput->GetRecordsCount()).DetachResult();
+>>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
         const auto& source = accessor->GetChunkedArrayAccessor();
         UNIT_ASSERT(source->GetType() == NAccessor::IChunkedArray::EType::Dictionary);
         UNIT_ASSERT(source->GetDataType()->id() == arrow::Type::STRING);

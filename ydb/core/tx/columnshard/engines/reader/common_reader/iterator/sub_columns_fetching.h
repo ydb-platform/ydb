@@ -556,6 +556,21 @@ public:
         , SourceSchema(sourceSchema)
         , DictionaryOnly(dictionaryOnly)
     {
+<<<<<<< HEAD
+=======
+        JsonPaths.reserve(SubColumns.size());
+        ParsedPaths.reserve(SubColumns.size());
+        for (const auto& subColumn : SubColumns) {
+            JsonPaths.emplace_back(NArrow::NAccessor::NSubColumns::ToJsonPath(subColumn));
+        }
+        for (const auto& jsonPath : JsonPaths) {
+            auto parsedPath = NArrow::NAccessor::NSubColumns::ParseJsonPathAsSubcolumn(jsonPath);
+            YDB_LOG_VERIFY(parsedPath.IsSuccess(),
+                {"path", jsonPath},
+                {"error", parsedPath.GetErrorMessage()});
+            ParsedPaths.emplace_back(parsedPath.DetachResult());
+        }
+>>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
         const auto loader = sourceSchema->GetColumnLoaderVerified(GetEntityId());
         AFL_VERIFY(loader->GetAccessorConstructor()->GetType() == NArrow::NAccessor::IChunkedArray::EType::SubColumnsArray)(
             "type", loader->GetAccessorConstructor()->GetType());

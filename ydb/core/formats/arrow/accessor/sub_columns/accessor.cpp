@@ -142,8 +142,15 @@ std::vector<NSubColumns::TSplittedJsonPath> BuildResolvedPathsByIndex(const NSub
     result.reserve(stats.GetColumnsCount());
     for (ui32 index = 0; index < stats.GetColumnsCount(); ++index) {
         const auto path = stats.GetColumnName(index);
+<<<<<<< HEAD
         auto parsedResult = NSubColumns::ParseJsonPath(NSubColumns::ToJsonPath(path.empty() ? "\"\"" : path));
         AFL_VERIFY(parsedResult.IsSuccess())("error", parsedResult.GetErrorMessage())("path", path);
+=======
+        auto parsedResult = NSubColumns::ParseJsonPathAsSubcolumn(NSubColumns::ToJsonPath(path.empty() ? "\"\"" : path));
+        YDB_LOG_VERIFY_OR_THROW(parsedResult.IsSuccess(),
+            {"error", parsedResult.GetErrorMessage()},
+            {"path", path});
+>>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
         result.emplace_back(std::move(parsedResult.DetachResult().Items));
     }
     return result;

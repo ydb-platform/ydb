@@ -193,7 +193,11 @@ Y_UNIT_TEST_SUITE(SubColumnsNativeScalars) {
     // Drive the JSONPath pushdown projection (TJsonPathAccessor::VisitValues) for a key and render the
     // per-record string it yields ("<null>" for absent / non-projectable), joined for easy comparison.
     TString CollectPushdown(const std::shared_ptr<TSubColumnsArray>& arr, const std::string_view path) {
+<<<<<<< HEAD
         auto accResult = arr->GetPathAccessor(path, arr->GetRecordsCount());
+=======
+        auto accResult = arr->GetPathAccessor(ParseJsonPathAsSubcolumn(path).DetachResult(), arr->GetRecordsCount());
+>>>>>>> 0d3ebf1e8ee ([YDBBUGS-1414] Handle JsonPaths that do not match with subcolumns. (#64531))
         UNIT_ASSERT_C(accResult.IsSuccess(), accResult.GetErrorMessage());
         auto acc = accResult.DetachResult();
         TStringBuilder out;

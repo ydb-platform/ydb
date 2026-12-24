@@ -68,8 +68,7 @@ TString TDataShard::CheckDirectImportSpace() {
         return TStringBuilder() << "Cannot perform writes: out of disk space at tablet " << TabletID();
     }
     if (IsSubDomainOutOfSpace()) {
-        IncCounter(COUNTER_PREPARE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
-        return "Cannot perform writes: database is out of disk space";
+        return RecordSubDomainSpaceRejection();
     }
     return {};
 }

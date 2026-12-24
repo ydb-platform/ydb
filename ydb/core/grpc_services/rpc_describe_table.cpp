@@ -170,9 +170,6 @@ private:
                 }
 
                 const auto& tableDescription = pathDescription.GetTable();
-                const TString requestType = Request_->GetRequestType().GetOrElse("");
-                const bool replication = requestType == "replication";
-
                 NKikimrMiniKQL::TType splitKeyType;
 
                 try {
@@ -199,9 +196,7 @@ private:
                 }
 
                 try {
-                    const bool physicalBloomOnly = (requestType == "dump" || replication)
-                        && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
-                    FillIndexDescription(describeTableResult, tableDescription, physicalBloomOnly);
+                    FillIndexDescription(describeTableResult, tableDescription);
                 } catch (const std::exception& ex) {
                     return ReplyOnException(ex, "Unable to fill index description");
                 }

@@ -1,3 +1,4 @@
+#include <ydb/core/test_tablet/load_actor_impl.h>
 #include <ydb/core/test_tablet/state_server_interface.h>
 #include <ydb/core/test_tablet/test_shard_impl.h>
 #include <ydb/core/test_tablet/test_tablet.h>
@@ -49,6 +50,13 @@ void RecoverStateServer(EInterruption interruption) {
     ui32 responses = 0;
     ui32 completedValidations = 0;
     TActorId validationActor;
+    TActorId loadActor;
+    auto limitRangeToOneKey = runtime.AddObserver<TEvKeyValue::TEvRequest>([](TEvKeyValue::TEvRequest::TPtr& ev) {
+        auto& record = ev->Get()->Record;
+        if (record.CmdReadRangeSize()) {
+            record.MutableCmdReadRange(0)->SetLimitBytes(50);
+        }
+    });
     auto observer = runtime.AddObserver<TEvStateServerRequest>([&](TEvStateServerRequest::TPtr& ev) {
         const auto& record = ev->Get()->Record;
         if (record.HasRead() && ev->Sender != edge) {
@@ -80,6 +88,7 @@ void RecoverStateServer(EInterruption interruption) {
         // Other actors may use the same private event number.
         const auto* mode = dynamic_cast<TTestShard::TEvSwitchMode*>(ev->GetBase());
         if (mode && mode->Mode == TTestShard::EMode::WRITE) {
+            loadActor = ev->Sender;
             ++completedValidations;
         }
     });
@@ -129,6 +138,12 @@ void RecoverStateServer(EInterruption interruption) {
     }, TDuration::Seconds(10));
     UNIT_ASSERT_VALUES_EQUAL(initializations, interruption == EInterruption::REQUEST ? 2 : 1);
     checkState(2);
+    const auto* load = dynamic_cast<const TLoadActor*>(runtime.FindActor(loadActor));
+    UNIT_ASSERT(load);
+    UNIT_ASSERT_VALUES_EQUAL(load->Keys.size(), 2);
+    for (const auto& [key, info] : load->Keys) {
+        UNIT_ASSERT_C(info.IsInline && !info.IsPatchable(), key);
+    }
 }
 
 Y_UNIT_TEST_SUITE(TTestShardStateServerRecovery) {

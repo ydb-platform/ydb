@@ -137,12 +137,9 @@ namespace NActors {
             }
 
             auto builder = NInterconnect::NRdma::CreateIbVerbsBuilder(1);
-            const TActorId selfId = Session.SelfId();
+            // Each connection has its own input actor, even if the session survives a reconnect.
             builder->AddSendVerb(std::span<const NInterconnect::NRdma::TSendSge>(sgList.data(), sgList.size()),
-                [selfId, regions{std::move(regions)}](TActorSystem* as, NInterconnect::NRdma::TEvRdmaIoDone* ioDone) {
-                    as->Send(selfId, ioDone);
-                    Y_UNUSED(regions);
-                });
+                NInterconnect::NRdma::MakeSendCallback(Session.SelfId(), Session.RdmaQp, std::move(regions), Session.ReceiverId.LocalId()));
 
             if (Session.RdmaCq->DoWrBatchAsync(Session.RdmaQp, std::move(builder))) {
                 YDB_LOG_ERROR("RDMA send post failed",
@@ -548,6 +545,9 @@ namespace NActors {
     }
 
     void TInterconnectSessionTCP::SetNewConnection(TEvHandshakeDone::TPtr& ev) {
+        if (ev->Get()->NextPacket > OutputCounter) {
+            return RejectConfirmation(ev->Get()->NextPacket);
+        }
         if (ReceiverId) {
             // upon destruction of input session actor invoke this callback again
             ReestablishConnection(std::move(ev), false, TDisconnectReason::NewSession());
@@ -701,6 +701,9 @@ namespace NActors {
     void TInterconnectSessionTCP::Handle(TEvUpdateFromInputSession::TPtr& ev) {
         if (ev->Sender == ReceiverId) {
             TEvUpdateFromInputSession& msg = *ev->Get();
+            if (msg.ConfirmedByInput > OutputCounter) {
+                return RejectConfirmation(msg.ConfirmedByInput);
+            }
 
             // update ping time
             Ping = msg.Ping;
@@ -1135,6 +1138,9 @@ namespace NActors {
     }
 
     void TInterconnectSessionTCP::Handle(NInterconnect::NRdma::TEvRdmaIoDone::TPtr& ev) {
+        if (!Socket || !RdmaQp || ev->Cookie != ReceiverId.LocalId()) {
+            return;
+        }
         ++RdmaSendWrCompleted;
         if (!ev->Get()->IsSuccess()) {
             YDB_LOG_NOTICE("RDMA send failed",
@@ -1400,6 +1406,15 @@ namespace NActors {
         ++PacketsGenerated;
 
         return packetSize;
+    }
+
+    void TInterconnectSessionTCP::RejectConfirmation(ui64 confirm) {
+        YDB_LOG_CRIT_COMP(::NActorsServices::INTERCONNECT_SESSION, "Peer confirmed an unsent packet",
+            {"logPrefix", LogPrefix},
+            {"marker", "ICS32"},
+            {"confirm", confirm},
+            {"outputCounter", OutputCounter});
+        Terminate(TDisconnectReason::FormatError());
     }
 
     void TInterconnectSessionTCP::DropConfirmed(ui64 confirm) {

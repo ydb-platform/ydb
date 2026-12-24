@@ -24,8 +24,8 @@ public:
 
     private:
         NUdf::TUnboxedValue Run(const NUdf::IValueBuilder*, const NUdf::TUnboxedValuePod*) const override {
-            ActorSystem->Send(new NActors::IEventHandle(
-                CurrentActorId, NActors::TActorId(), new NDq::TEvDqCompute::TEvResumeExecution()));
+            ActorSystem->Send(NActors::IEventHandle::Create(
+                CurrentActorId, NActors::TActorId(), NActors::NewEvent<NDq::TEvDqCompute::TEvResumeExecution>()));
             return NUdf::TUnboxedValue::Void();
         }
 

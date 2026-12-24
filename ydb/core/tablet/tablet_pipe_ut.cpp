@@ -303,7 +303,7 @@ namespace NKikimr {
 
         void Handle(TEvPrivate::TEvGetServerPipeInfo::TPtr &ev, const TActorContext &ctx) {
             Cout << "Server pipes opened: " << ServerPipesOpened << ", closed: " << ServerPipesClosed << "\n";
-            ctx.Send(ev->Sender, new TEvPrivate::TEvServerPipeInfo(ServerPipesOpened, ServerPipesClosed));
+            ctx.Send(ev->Sender, NActors::NewEvent<TEvPrivate::TEvServerPipeInfo>(ServerPipesOpened, ServerPipesClosed));
         }
 
         void OnDetach(const TActorContext &ctx) override {
@@ -415,21 +415,21 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvConnect());
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvConnect>());
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientConnected, 1));
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvConnect());
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvConnect>());
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientConnected, 1));
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvConnect(true));
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvConnect>(true));
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientConnected, 1));
@@ -455,8 +455,8 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvConnect());
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvSend());
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvConnect>());
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvSend>());
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvents::THelloWorld::Pong));
@@ -501,7 +501,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         }
 
         {
-            ForwardToTablet(runtime, TTestTxConfig::TxTablet1, sender, new TEvPrivate::TEvGetServerPipeInfo());
+            ForwardToTablet(runtime, TTestTxConfig::TxTablet1, sender, NActors::NewEvent<TEvPrivate::TEvGetServerPipeInfo>());
             TAutoPtr<IEventHandle> handle;
             const TEvPrivate::TEvServerPipeInfo* ev = runtime.GrabEdgeEvent<TEvPrivate::TEvServerPipeInfo>(handle);
             UNIT_ASSERT_VALUES_EQUAL(ev->ServerPipesOpened, ev->ServerPipesClosed);
@@ -526,8 +526,8 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvConnect(true));
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvSend());
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvConnect>(true));
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvSend>());
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientConnected, 1));
@@ -553,14 +553,14 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvConnect());
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvConnect>());
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientConnected, 1));
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvSend());
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvSend>());
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvents::THelloWorld::Pong));
@@ -591,7 +591,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvConnect(false, true, true));
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvConnect>(false, true, true));
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientConnected, 1));
@@ -600,7 +600,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
 
         Cout << "Reboot consumer\n";
         RebootTablet(runtime, TTestTxConfig::TxTablet1, sender);
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvSend());
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvSend>());
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvents::THelloWorld::Pong));
@@ -609,8 +609,8 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
 
         Cout << "Reboot producer\n";
         RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvConnect(false, true, true));
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvSend());
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvConnect>(false, true, true));
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvSend>());
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvents::THelloWorld::Pong));
@@ -636,7 +636,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvConnect());
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvConnect>());
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientConnected, 1));
@@ -644,7 +644,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         }
 
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet1, sender, new TEvConsumerTablet::TEvReject());
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet1, sender, NActors::NewEvent<TEvConsumerTablet::TEvReject>());
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientDestroyed, 1));
@@ -670,8 +670,8 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet1, sender, new TEvConsumerTablet::TEvReject());
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvConnect());
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet1, sender, NActors::NewEvent<TEvConsumerTablet::TEvReject>());
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvConnect>());
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientConnected, 1));
@@ -697,14 +697,14 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvConnect(false, false));
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvConnect>(false, false));
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientConnected, 1));
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvSend());
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvSend>());
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvents::THelloWorld::Pong));
@@ -736,7 +736,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvConnect(false, false, true));
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvConnect>(false, false, true));
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientConnected, 1));
@@ -745,7 +745,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
 
         Cout << "Reboot consumer\n";
         RebootTablet(runtime, TTestTxConfig::TxTablet1, sender);
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvSend());
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvSend>());
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvents::THelloWorld::Pong));
@@ -754,8 +754,8 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
 
         Cout << "Reboot producer\n";
         RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvConnect(false, false, true));
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvSend());
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvConnect>(false, false, true));
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvSend>());
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvents::THelloWorld::Pong));
@@ -781,8 +781,8 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvConnect(false));
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvSend(true));
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvConnect>(false));
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvSend>(true));
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvents::THelloWorld::Pong));
@@ -808,14 +808,14 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, new TEvProducerTablet::TEvConnect(), 0);
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, NActors::NewEvent<TEvProducerTablet::TEvConnect>(), 0);
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientConnected, 1));
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, new TEvProducerTablet::TEvSend(), 0);
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, NActors::NewEvent<TEvProducerTablet::TEvSend>(), 0);
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvents::THelloWorld::Pong));
@@ -841,7 +841,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, new TEvProducerTablet::TEvConnect(), 0);
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, NActors::NewEvent<TEvProducerTablet::TEvConnect>(), 0);
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientConnected, 1));
@@ -850,7 +850,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
 
         TActorId proxy = runtime.GetInterconnectProxy(0, 1);
         Y_ABORT_UNLESS(proxy);
-        runtime.Send(new IEventHandle(proxy, sender1, new TEvInterconnect::TEvConnectNode), 0);
+        runtime.Send(IEventHandle::Create(proxy, sender1, NActors::NewEvent<TEvInterconnect::TEvConnectNode>()), 0);
         TAutoPtr<IEventHandle> handle;
         runtime.GrabEdgeEvent<TEvInterconnect::TEvNodeConnected>(handle);
         auto sessionId = handle->Sender;
@@ -863,7 +863,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, new TEvProducerTablet::TEvSend(), 0);
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, NActors::NewEvent<TEvProducerTablet::TEvSend>(), 0);
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvents::THelloWorld::Pong));
@@ -890,7 +890,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvConnect(false, true, true));
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvConnect>(false, true, true));
 
         {
             TDispatchOptions options;
@@ -920,7 +920,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvSend());
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvProducerTablet::TEvSend>());
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvents::THelloWorld::Pong));
@@ -946,14 +946,14 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, new TEvProducerTablet::TEvConnect(), 0);
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, NActors::NewEvent<TEvProducerTablet::TEvConnect>(), 0);
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientConnected, 1));
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, new TEvProducerTablet::TEvSend(), 0);
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, NActors::NewEvent<TEvProducerTablet::TEvSend>(), 0);
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvents::THelloWorld::Pong));
@@ -962,14 +962,14 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
 
         RebootTablet(runtime, TTestTxConfig::TxTablet0, sender1);
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, new TEvProducerTablet::TEvConnect(), 0);
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, NActors::NewEvent<TEvProducerTablet::TEvConnect>(), 0);
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientConnected, 1));
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, new TEvProducerTablet::TEvSend(), 0);
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, NActors::NewEvent<TEvProducerTablet::TEvSend>(), 0);
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvents::THelloWorld::Pong));
@@ -1003,14 +1003,14 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, new TEvProducerTablet::TEvConnect(false, true, true), 0);
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, NActors::NewEvent<TEvProducerTablet::TEvConnect>(false, true, true), 0);
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientConnected, 1));
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, new TEvProducerTablet::TEvSend(), 0);
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, NActors::NewEvent<TEvProducerTablet::TEvSend>(), 0);
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvents::THelloWorld::Pong));
@@ -1019,14 +1019,14 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
 
         RebootTablet(runtime, TTestTxConfig::TxTablet1, sender2, 1);
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, new TEvProducerTablet::TEvConnect(false, true, true), 0);
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, NActors::NewEvent<TEvProducerTablet::TEvConnect>(false, true, true), 0);
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientConnected, 1));
             runtime.DispatchEvents(options);
         }
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, new TEvProducerTablet::TEvSend(), 0);
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender1, NActors::NewEvent<TEvProducerTablet::TEvSend>(), 0);
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvents::THelloWorld::Pong));
@@ -1042,7 +1042,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         TActorId edge2 = runtime.AllocateEdgeActor(1);
 
         // Make an event that is from edge1 to edge2, but rewritten for edge1
-        auto event = new IEventHandle(edge2, edge1, new TEvents::TEvWakeup());
+        auto event = IEventHandle::Create(edge2, edge1, NActors::NewEvent<TEvents::TEvWakeup>());
         event->Rewrite(TEvents::TSystem::Wakeup, edge1);
 
         // We send this event from node 1, which should be delivered to edge1
@@ -1400,14 +1400,14 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         }
 
         void Hint(ui64 generation, bool fromOwner = true, TActorId tabletActor = {}) {
-            Runtime.Send(new IEventHandle(Client, fromOwner ? Owner : Stranger,
-                new TEvTabletPipe::TEvClientUpdateGeneration(generation,
+            Runtime.Send(IEventHandle::Create(Client, fromOwner ? Owner : Stranger,
+                NActors::NewEvent<TEvTabletPipe::TEvClientUpdateGeneration>(generation,
                     tabletActor ? tabletActor : ResolvedTabletActor)), 0, true);
         }
 
         void ReplyLookup(TActorId resolver, TActorId tabletActor) {
-            Runtime.Send(new IEventHandle(Client, resolver,
-                new TEvTabletResolver::TEvForwardResult(TabletId, tabletActor, Server, Lookups)));
+            Runtime.Send(IEventHandle::Create(Client, resolver,
+                NActors::NewEvent<TEvTabletResolver::TEvForwardResult>(TabletId, tabletActor, Server, Lookups)));
         }
 
         void ReleaseLookup(size_t index, TActorId tabletActor) {
@@ -1698,8 +1698,8 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         auto sender2 = runtime.AllocateEdgeActor();
         for (int i = 0; i < 30; ++i) {
             // overload tablet resolver with unrelated queries
-            runtime.Send(new IEventHandle(MakeTabletResolverID(), TActorId(),
-                new TEvTabletResolver::TEvForward(TTestTxConfig::TxTablet0 + 1 + i, nullptr, {})));
+            runtime.Send(IEventHandle::Create(MakeTabletResolverID(), TActorId(),
+                NActors::NewEvent<TEvTabletResolver::TEvForward>(TTestTxConfig::TxTablet0 + 1 + i, nullptr)));
         }
         auto client2 = runtime.Register(NTabletPipe::CreateClient(sender2, TTestTxConfig::TxTablet0, NTabletPipe::TClientConfig{
             .ExpectShutdown = true,
@@ -1779,8 +1779,8 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         auto sender2 = runtime.AllocateEdgeActor();
         for (int i = 0; i < 30; ++i) {
             // overload tablet resolver with unrelated queries
-            runtime.Send(new IEventHandle(MakeTabletResolverID(), TActorId(),
-                new TEvTabletResolver::TEvForward(TTestTxConfig::TxTablet0 + 1 + i, nullptr, {})));
+            runtime.Send(IEventHandle::Create(MakeTabletResolverID(), TActorId(),
+                NActors::NewEvent<TEvTabletResolver::TEvForward>(TTestTxConfig::TxTablet0 + 1 + i, nullptr)));
         }
         auto client2 = runtime.Register(NTabletPipe::CreateClient(sender2, TTestTxConfig::TxTablet0, NTabletPipe::TClientConfig{
             .RetryPolicy = NTabletPipe::TClientRetryPolicy::WithoutRetries(),
@@ -1862,8 +1862,8 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         auto sender2 = runtime.AllocateEdgeActor();
         for (int i = 0; i < 30; ++i) {
             // overload tablet resolver with unrelated queries
-            runtime.Send(new IEventHandle(MakeTabletResolverID(), TActorId(),
-                new TEvTabletResolver::TEvForward(TTestTxConfig::TxTablet0 + 1 + i, nullptr, {})));
+            runtime.Send(IEventHandle::Create(MakeTabletResolverID(), TActorId(),
+                NActors::NewEvent<TEvTabletResolver::TEvForward>(TTestTxConfig::TxTablet0 + 1 + i, nullptr)));
         }
         auto client2 = runtime.Register(NTabletPipe::CreateClient(sender2, TTestTxConfig::TxTablet0, NTabletPipe::TClientConfig{
             .RetryPolicy = NTabletPipe::TClientRetryPolicy::WithoutRetries(),

@@ -2013,6 +2013,44 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         CompareYson("[[1u]]", FormatResultSetYson(limitedGroups.GetResultSet(0)));
     }
 
+    Y_UNIT_TEST(ComputedPointLookup) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetDefaultCostBasedOptimizationLevel(0);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(appConfig);
+        auto db = kikimr.GetTableClient();
+
+        const auto check = [&](const TString& query, const TParams& params, const TString& expected, bool lookup) {
+            auto stream = db.StreamExecuteScanQuery(query, params,
+                TStreamExecScanQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Full)).GetValueSync();
+            UNIT_ASSERT_C(stream.IsSuccess(), query << ": " << stream.GetIssues().ToString());
+            const auto result = CollectStreamResult(stream);
+            CompareYsonUnordered(expected, result.ResultSetYson, query);
+            UNIT_ASSERT_C(result.QueryStats && result.Ast, query);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.Ast->Contains("KqpCnStreamLookup"), lookup, query << ": " << *result.Ast);
+            if (lookup) {
+                UNIT_ASSERT_VALUES_EQUAL_C(result.QueryStats->query_phases_size(), 1, query);
+                UNIT_ASSERT_VALUES_EQUAL_C(result.QueryStats->query_phases(0).affected_shards(), 1, query);
+            }
+        };
+
+        const auto key = TParamsBuilder().AddParam("$key").Uint64(300).Build().Build();
+        check("DECLARE $key AS Uint64; SELECT * FROM EightShard WHERE Key = $key + 1;", key, R"([[[3];[301u];["Value1"]]])", true);
+        check("DECLARE $key AS Uint64; SELECT Key FROM EightShard WHERE Key = $key + 1ul AND Data = 1;", key, "[]", true);
+        check("DECLARE $key AS Uint64; SELECT Key FROM EightShard WHERE Key = $key + 4ul;", key, "[]", true);
+        check("DECLARE $key AS Uint64; SELECT Key FROM EightShard WHERE Key = $key;", key, "[]", false);
+        check("DECLARE $key AS Uint64; SELECT Key FROM EightShard WHERE Key IN ($key + 1ul, $key + 2ul);", key, "[[[301u]];[[302u]]]", false);
+        check("DECLARE $key AS Uint64?; SELECT Key FROM EightShard WHERE Key = $key + 1ul;",
+              TParamsBuilder().AddParam("$key").OptionalUint64(std::nullopt).Build().Build(), "[]", false);
+
+        const auto prefix = TParamsBuilder().AddParam("$key").Uint32(104).Build().Build();
+        check("DECLARE $key AS Uint32; SELECT Value2 FROM Join2 WHERE Key1 = $key + 1u AND Key2 = 'One';", prefix, R"([[["Value27"]]])", true);
+        check("DECLARE $key AS Uint32; SELECT Value2 FROM Join2 WHERE Key1 = $key + 1u;", prefix, R"([[["Value27"]];[["Value28"]]])", false);
+    }
+
     Y_UNIT_TEST(RowReadStageRunsFiltersAndMaps) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

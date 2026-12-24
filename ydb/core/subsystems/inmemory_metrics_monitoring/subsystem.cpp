@@ -34,7 +34,7 @@ class TViewer : public TActorBootstrapped<TViewer> {
         TStringBuilder response;
         response << "HTTP/1.1 " << status << "\r\nContent-Type: application/json; charset=utf-8\r\n"
             << "Cache-Control: no-store\r\n\r\n" << body;
-        Send(request.Sender, new NMon::TEvHttpInfoRes(response, request.SubRequestId,
+        Send(request.Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(response, request.SubRequestId,
             NMon::IEvHttpInfoRes::Custom), 0, request.Cookie);
     }
 
@@ -57,11 +57,11 @@ class TViewer : public TActorBootstrapped<TViewer> {
                     response << uri.SubStr(query);
                 }
                 response << "\r\nContent-Length: 0\r\nCache-Control: no-store\r\n\r\n";
-                Send(ev->Sender, new NMon::TEvHttpInfoRes(response, ev->Get()->SubRequestId,
+                Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(response, ev->Get()->SubRequestId,
                     NMon::IEvHttpInfoRes::Custom), 0, ev->Cookie);
                 return;
             }
-            Send(ev->Sender, new NMon::TEvHttpInfoRes(
+            Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(
                 (params.Get("page") == "overview" || params.Get("page") == "dashboard")
                     ? RenderOverviewPage() : RenderPage(),
                 ev->Get()->SubRequestId), 0, ev->Cookie);
@@ -97,7 +97,7 @@ class TViewer : public TActorBootstrapped<TViewer> {
         Pending.emplace(id, request);
         // All requests have the same timeout, so a new deadline cannot precede the armed wakeup.
         if (!WakeupScheduled) {
-            Schedule(request.Deadline, new TEvents::TEvWakeup());
+            Schedule(request.Deadline, NActors::NewEvent<TEvents::TEvWakeup>());
             WakeupScheduled = true;
         }
     }
@@ -128,7 +128,7 @@ class TViewer : public TActorBootstrapped<TViewer> {
         }
         WakeupScheduled = !Pending.empty();
         if (WakeupScheduled) {
-            Schedule(next, new TEvents::TEvWakeup());
+            Schedule(next, NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 

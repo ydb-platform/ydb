@@ -301,7 +301,7 @@ std::optional<THashSet<TString>> GetLookupJoinKeyColumns(const TOpRead& read, co
 }
 
 std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, const TVector<TString>& readColumns,
-                                                        const THashSet<TString>& joinKeyColumns, bool innerJoin,
+                                                        const THashSet<TString>& joinKeyColumns, EJoinKind joinKind,
                                                         const NOpt::TKqpOptimizeContext& kqpCtx,
                                                         const NYql::TTypeAnnotationContext* typeCtx,
                                                         const TLookupPointsContext* pointsCtx) {
@@ -347,6 +347,7 @@ std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, con
         }
     }
 
+    const bool innerJoin = joinKind == EJoinKind::InnerJoin;
     const size_t pointsLimit = kqpCtx.Config->GetIdxLookupJoinPointsLimit();
     struct TCandidate {
         TLookupJoinTarget Target;
@@ -367,10 +368,10 @@ std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, con
 
         TIntrusivePtr<TKikimrTableMetadata> mainTable;
         if (!IsCoveringTable(*meta, readColumns)) {
-            // Rows found in a non-covering index are fetched from the main table by a second lookup. Only an inner join
-            // can drop the rows without a match before the second lookup, other joins would need its result for them.
+            // Left joins carry the left row and its sequence through both lookups.
             const auto* index = FindIndexByImplTable(*mainTableDesc.Metadata, meta->Name);
-            if (!innerJoin || !IsLookupTable(*mainTableDesc.Metadata) || !index || !IsValidIndex(*index)) {
+            if ((!innerJoin && joinKind != EJoinKind::LeftJoin) || !IsLookupTable(*mainTableDesc.Metadata)
+                || !index || !IsValidIndex(*index)) {
                 return;
             }
             mainTable = mainTableDesc.Metadata;

@@ -42,7 +42,7 @@ private:
         auto request = std::move(ev->Get()->Request);
         TNavigate::TEntry* entry = request->ResultSet.empty() ? nullptr : &request->ResultSet.front();
         Filler(*request, entry);
-        Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(std::move(request)));
+        Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(request)));
     }
 
     TFiller Filler;
@@ -103,7 +103,7 @@ private:
     void Handle(TEvQuota::TEvRequest::TPtr& ev) {
         ++RequestCount;
         if (Reply) {
-            Send(ev->Sender, new TEvQuota::TEvClearance(Result), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvQuota::TEvClearance>(Result), 0, ev->Cookie);
         }
     }
 
@@ -384,7 +384,7 @@ Y_UNIT_TEST_SUITE(TRuQuoterTests) {
     Y_UNIT_TEST(UnexpectedWakeupWhileWaitingNavigate) {
         THoldingQuoterEnv env;
         auto id = env.Start(MakeSettings(2));
-        env.Runtime.Send(new IEventHandle(id, env.EdgeId, new TEvents::TEvWakeup(/*RecheckAcl*/ 4)), 0, true);
+        env.Runtime.Send(IEventHandle::Create(id, env.EdgeId, NActors::NewEvent<TEvents::TEvWakeup>(/*RecheckAcl*/ 4)), 0, true);
         auto ev = env.WaitResponse();
         UNIT_ASSERT(ev);
         UNIT_ASSERT_VALUES_EQUAL(ev->Status, EStatus::UnknownError);
@@ -395,7 +395,7 @@ Y_UNIT_TEST_SUITE(TRuQuoterTests) {
     Y_UNIT_TEST(RlAllowedWakeupWhileWaitingNavigate) {
         THoldingQuoterEnv env;
         auto id = env.Start(MakeSettings(2));
-        env.Runtime.Send(new IEventHandle(id, env.EdgeId, new TEvents::TEvWakeup(/*RlAllowed*/ 2)), 0, true);
+        env.Runtime.Send(IEventHandle::Create(id, env.EdgeId, NActors::NewEvent<TEvents::TEvWakeup>(/*RlAllowed*/ 2)), 0, true);
         auto ev = env.WaitResponse();
         UNIT_ASSERT(ev);
         UNIT_ASSERT_VALUES_EQUAL(ev->Status, EStatus::Success);
@@ -405,7 +405,7 @@ Y_UNIT_TEST_SUITE(TRuQuoterTests) {
     Y_UNIT_TEST(RlNoResourceWakeupWhileWaitingNavigate) {
         THoldingQuoterEnv env;
         auto id = env.Start(MakeSettings(2));
-        env.Runtime.Send(new IEventHandle(id, env.EdgeId, new TEvents::TEvWakeup(/*RlNoResource*/ 3)), 0, true);
+        env.Runtime.Send(IEventHandle::Create(id, env.EdgeId, NActors::NewEvent<TEvents::TEvWakeup>(/*RlNoResource*/ 3)), 0, true);
         auto ev = env.WaitResponse();
         UNIT_ASSERT(ev);
         UNIT_ASSERT_VALUES_EQUAL(ev->Status, EStatus::Throttled);
@@ -427,10 +427,10 @@ Y_UNIT_TEST_SUITE(TRuQuoterTests) {
         auto request = MakeHolder<TSchemeCacheNavigate>();
         request->ResultSet.emplace_back();
         FillOkPath(request->ResultSet.front(), RlAndMeteringAttrs());
-        env.Runtime.Send(new IEventHandle(
+        env.Runtime.Send(IEventHandle::Create(
             id,
             env.EdgeId,
-            new TEvTxProxySchemeCache::TEvNavigateKeySetResult(std::move(request))), 0, true);
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(request))), 0, true);
 
         auto ev = env.WaitResponse();
         UNIT_ASSERT(ev);
@@ -460,10 +460,10 @@ Y_UNIT_TEST_SUITE(TRuQuoterTests) {
     Y_UNIT_TEST(NavigateNullRequestSkipsQuotaAndBill) {
         THoldingQuoterEnv env;
         auto id = env.Start(MakeSettings(2));
-        env.Runtime.Send(new IEventHandle(
+        env.Runtime.Send(IEventHandle::Create(
             id,
             env.EdgeId,
-            new TEvTxProxySchemeCache::TEvNavigateKeySetResult(TAutoPtr<TSchemeCacheNavigate>())), 0, true);
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(TAutoPtr<TSchemeCacheNavigate>())), 0, true);
         auto ev = env.WaitResponse();
         UNIT_ASSERT(ev);
         UNIT_ASSERT_VALUES_EQUAL(ev->Status, EStatus::Success);

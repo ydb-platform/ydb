@@ -176,8 +176,8 @@ public:
         // notify all subscribers
         for (const auto& [actorId, cookie] : Subscribers) {
             LOG_MOCK("Sending unsubscribe actorId# " << actorId << " cookie# " << cookie);
-            auto ev = std::make_unique<TEvInterconnect::TEvNodeDisconnected>(Proxy->PeerNodeId);
-            Proxy->Mock->TestActorSystem->Send(new IEventHandle(actorId, SelfId(), ev.release(), 0, cookie),
+            Proxy->Mock->TestActorSystem->Send(IEventHandle::Create(actorId, SelfId(),
+                NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Proxy->PeerNodeId), 0, cookie),
                 Proxy->Node->NodeId);
         }
 
@@ -388,7 +388,7 @@ public:
     void Subscribe(const TActorId& actorId, ui64 cookie) {
         LOG_MOCK("Subscribe actorId# " << actorId << " cookie# " << cookie);
         Subscribers[actorId] = cookie;
-        Send(actorId, new TEvInterconnect::TEvNodeConnected(Proxy->PeerNodeId), 0, cookie);
+        Send(actorId, NActors::NewEvent<TEvInterconnect::TEvNodeConnected>(Proxy->PeerNodeId), 0, cookie);
     }
 
     void Handle(TEvents::TEvUnsubscribe::TPtr ev) {
@@ -457,7 +457,7 @@ void TMock::TProxyActor::DropSessionEvent(std::unique_ptr<IEventHandle> ev) {
     switch (ev->GetTypeRewrite()) {
         case TEvInterconnect::EvForward:
             if (ev->Flags & IEventHandle::FlagSubscribeOnSession) {
-                Send(ev->Sender, new TEvInterconnect::TEvNodeDisconnected(PeerNodeId), 0, ev->Cookie);
+                Send(ev->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(PeerNodeId), 0, ev->Cookie);
             }
             TActivationContext::Send(IEventHandle::ForwardOnNondelivery(std::move(ev), TEvents::TEvUndelivered::Disconnected));
             break;
@@ -465,7 +465,7 @@ void TMock::TProxyActor::DropSessionEvent(std::unique_ptr<IEventHandle> ev) {
         case TEvForwardSubscribeSession::EventType: {
             auto msg = ev->Release<TEvForwardSubscribeSession>();
             if (msg->Event) {
-                Send(msg->Event->Sender, new TEvInterconnect::TEvNodeDisconnected(PeerNodeId), 0, msg->Event->Cookie);
+                Send(msg->Event->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(PeerNodeId), 0, msg->Event->Cookie);
                 TActivationContext::Send(IEventHandle::ForwardOnNondelivery(std::unique_ptr<IEventHandle>(msg->Event.Release()),
                     TEvents::TEvUndelivered::Disconnected));
             }
@@ -474,7 +474,7 @@ void TMock::TProxyActor::DropSessionEvent(std::unique_ptr<IEventHandle> ev) {
 
         case TEvInterconnect::EvConnectNode:
         case TEvents::TSystem::Subscribe:
-            Send(ev->Sender, new TEvInterconnect::TEvNodeDisconnected(PeerNodeId), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(PeerNodeId), 0, ev->Cookie);
             break;
 
         case TEvents::TSystem::Unsubscribe:

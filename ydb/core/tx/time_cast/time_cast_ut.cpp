@@ -15,13 +15,13 @@ namespace NKikimr::NMediatorTimeCastTest {
 
         void SimulateSleep(TTestActorRuntime& runtime, TDuration duration) {
             auto sender = runtime.AllocateEdgeActor();
-            runtime.Schedule(new IEventHandle(sender, sender, new TEvents::TEvWakeup()), duration);
+            runtime.Schedule(IEventHandle::Create(sender, sender, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
             runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(sender);
         }
 
         void SendSubscribeRequest(TTestActorRuntime& runtime, const TActorId& sender, ui64 coordinatorId, ui64 cookie = 0) {
-            auto request = MakeHolder<TEvMediatorTimecast::TEvSubscribeReadStep>(coordinatorId);
-            runtime.Send(new IEventHandle(MakeMediatorTimecastProxyID(), sender, request.Release(), 0, cookie), 0, true);
+            runtime.Send(IEventHandle::Create(MakeMediatorTimecastProxyID(), sender,
+                NActors::NewEvent<TEvMediatorTimecast::TEvSubscribeReadStep>(coordinatorId), 0, cookie), 0, true);
         }
 
         TEvMediatorTimecast::TEvSubscribeReadStepResult::TPtr WaitSubscribeResult(TTestActorRuntime& runtime, const TActorId& sender) {
@@ -29,8 +29,8 @@ namespace NKikimr::NMediatorTimeCastTest {
         }
 
         void SendWaitRequest(TTestActorRuntime& runtime, const TActorId& sender, ui64 coordinatorId, ui64 readStep, ui64 cookie = 0) {
-            auto request = MakeHolder<TEvMediatorTimecast::TEvWaitReadStep>(coordinatorId, readStep);
-            runtime.Send(new IEventHandle(MakeMediatorTimecastProxyID(), sender, request.Release(), 0, cookie), 0, true);
+            runtime.Send(IEventHandle::Create(MakeMediatorTimecastProxyID(), sender,
+                NActors::NewEvent<TEvMediatorTimecast::TEvWaitReadStep>(coordinatorId, readStep), 0, cookie), 0, true);
         }
 
         TEvMediatorTimecast::TEvNotifyReadStep::TPtr WaitNotifyResult(TTestActorRuntime& runtime, const TActorId& sender) {
@@ -187,8 +187,8 @@ namespace NKikimr::NMediatorTimeCastTest {
             auto& runtime = *server->GetRuntime();
             auto sender = runtime.AllocateEdgeActor();
             auto params = ExtractProcessingParams(*runtime.GetAppData().DomainsInfo->GetDomain());
-            auto req = std::make_unique<TEvMediatorTimecast::TEvRegisterTablet>(tabletId, params);
-            runtime.Send(new IEventHandle(MakeMediatorTimecastProxyID(), sender, req.release()), 0, true);
+            runtime.Send(IEventHandle::Create(MakeMediatorTimecastProxyID(), sender,
+                NActors::NewEvent<TEvMediatorTimecast::TEvRegisterTablet>(tabletId, params)), 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvMediatorTimecast::TEvRegisterTabletResult>(sender);
             return ev->Get()->Entry;
         }
@@ -287,7 +287,7 @@ namespace NKikimr::NMediatorTimeCastTest {
             TBlockEvents<TEvMediatorTimecast::TEvNotifyPlanStep> blockNotify(runtime);
 
             // This tests notify when latest step is updated for a non-frozen tablet
-            runtime.Send(new IEventHandle(MakeMediatorTimecastProxyID(), sender, new TEvMediatorTimecast::TEvWaitPlanStep(tablet2, stepTx2+1)));
+            runtime.Send(IEventHandle::Create(MakeMediatorTimecastProxyID(), sender, NActors::NewEvent<TEvMediatorTimecast::TEvWaitPlanStep>(tablet2, stepTx2+1)));
             runtime.WaitFor("step notify", [&]{ return blockNotify.size() > 0; });
             UNIT_ASSERT_VALUES_EQUAL(blockNotify.size(), 1u);
             ui64 notifiedStep = blockNotify[0]->Get()->PlanStep;
@@ -312,7 +312,7 @@ namespace NKikimr::NMediatorTimeCastTest {
             UNIT_ASSERT_VALUES_EQUAL(entry3->Get(), notifiedStep);
 
             // This tests notify after latest step is updated and then tablet's frozen step changes
-            runtime.Send(new IEventHandle(MakeMediatorTimecastProxyID(), sender, new TEvMediatorTimecast::TEvWaitPlanStep(tablet2, stepTx3)));
+            runtime.Send(IEventHandle::Create(MakeMediatorTimecastProxyID(), sender, NActors::NewEvent<TEvMediatorTimecast::TEvWaitPlanStep>(tablet2, stepTx3)));
             runtime.WaitFor("granular update", [&]{ return blockUpdate.size() > 0 && blockUpdate.back()->Get()->Record.GetLatestStep() >= stepTx3; });
             UNIT_ASSERT_VALUES_EQUAL(blockUpdate.size(), 1u); // new step + freeze
             blockUpdate.Unblock();

@@ -2001,7 +2001,8 @@ public:
         NActors::TActorId sender,
         TAuditMode auditMode,
         TString peerName,
-        TString requestId
+        TString requestId,
+        TString clientCertificate = {}
     )
         : Database(database)
         , YdbToken(ydbToken)
@@ -2010,6 +2011,7 @@ public:
         , AuditMode(auditMode)
         , PeerName(std::move(peerName))
         , RequestId(std::move(requestId))
+        , ClientCertificate(std::move(clientCertificate))
     {}
 
     // IRequestProxyCtx
@@ -2070,7 +2072,10 @@ public:
     }
 
     TVector<TStringBuf> FindClientCertPropertyValues() const override {
-        return {};
+        if (ClientCertificate.empty()) {
+            return {};
+        }
+        return {ClientCertificate};
     }
 
     void StartTracing(NWilson::TSpan&& span) override {
@@ -2219,6 +2224,7 @@ public:
     TAuditMode AuditMode;
     TString PeerName;
     TString RequestId;
+    TString ClientCertificate; // Client certificate of the TLS connection, never taken from the HTTP request itself
     EHttpDatabaseAccessVerdict DatabaseAccessVerdict = EHttpDatabaseAccessVerdict::Ok;
 
     inline static const TString EmptySerializedTokenMessage;

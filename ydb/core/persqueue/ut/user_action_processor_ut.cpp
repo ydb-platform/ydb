@@ -342,14 +342,14 @@ void TUserActionProcessorFixture::SendCreateSession(ui64 cookie,
                                                     ui32 generation,
                                                     ui32 step)
 {
-    auto event = MakeHolder<TEvPQ::TEvSetClientInfo>(cookie,
-                                                     clientId,
-                                                     0,
-                                                     sessionId,
-                                                     generation,
-                                                     step,
-                                                     TEvPQ::TEvSetClientInfo::ESCI_CREATE_SESSION);
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge,
+        NActors::NewEvent<TEvPQ::TEvSetClientInfo>(cookie,
+                                                         clientId,
+                                                         0,
+                                                         sessionId,
+                                                         generation,
+                                                         step,
+                                                         TEvPQ::TEvSetClientInfo::ESCI_CREATE_SESSION)));
 }
 
 void TUserActionProcessorFixture::SendSetOffset(ui64 cookie,
@@ -357,20 +357,20 @@ void TUserActionProcessorFixture::SendSetOffset(ui64 cookie,
                                                 ui64 offset,
                                                 const TString& sessionId)
 {
-    auto event = MakeHolder<TEvPQ::TEvSetClientInfo>(cookie,
-                                                     clientId,
-                                                     offset,
-                                                     sessionId,
-                                                     0,
-                                                     0);
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge,
+        NActors::NewEvent<TEvPQ::TEvSetClientInfo>(cookie,
+                                                         clientId,
+                                                         offset,
+                                                         sessionId,
+                                                         0,
+                                                         0)));
 }
 
 void TUserActionProcessorFixture::SendGetOffset(ui64 cookie,
                                                 const TString& clientId)
 {
-    auto event = MakeHolder<TEvPQ::TEvGetClientOffset>(cookie, clientId);
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge,
+        NActors::NewEvent<TEvPQ::TEvGetClientOffset>(cookie, clientId)));
 }
 
 void TUserActionProcessorFixture::WaitCmdWrite(const TCmdWriteMatcher& matcher)
@@ -727,10 +727,10 @@ void TUserActionProcessorFixture::SendCalcPredicate(ui64 step,
                                                     ui64 begin,
                                                     ui64 end)
 {
-    auto event = MakeHolder<TEvPQ::TEvTxCalcPredicate>(step, txId);
+    auto event = NActors::MakeEventUnique<TEvPQ::TEvTxCalcPredicate>(step, txId);
     event->AddOperation(consumer, begin, end);
 
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.release()));
 }
 
 void TUserActionProcessorFixture::WaitCalcPredicateResult(const TCalcPredicateMatcher& matcher)
@@ -754,14 +754,14 @@ void TUserActionProcessorFixture::WaitCalcPredicateResult(const TCalcPredicateMa
 
 void TUserActionProcessorFixture::SendCommitTx(ui64 step, ui64 txId)
 {
-    auto event = MakeHolder<TEvPQ::TEvTxCommit>(step, txId);
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge,
+        NActors::NewEvent<TEvPQ::TEvTxCommit>(step, txId)));
 }
 
 void TUserActionProcessorFixture::SendRollbackTx(ui64 step, ui64 txId)
 {
-    auto event = MakeHolder<TEvPQ::TEvTxRollback>(step, txId);
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge,
+        NActors::NewEvent<TEvPQ::TEvTxRollback>(step, txId)));
 }
 
 void TUserActionProcessorFixture::WaitCommitTxDone(const TCommitTxDoneMatcher& matcher)
@@ -791,8 +791,8 @@ void TUserActionProcessorFixture::SendChangePartitionConfig(const TVector<TCreat
         config.AddReadRuleGenerations(c.Generation);
     }
 
-    auto event = MakeHolder<TEvPQ::TEvChangePartitionConfig>(TopicConverter, config);
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge,
+        NActors::NewEvent<TEvPQ::TEvChangePartitionConfig>(TopicConverter, config)));
 }
 
 void TUserActionProcessorFixture::WaitPartitionConfigChanged(const TChangePartitionConfigMatcher& matcher)

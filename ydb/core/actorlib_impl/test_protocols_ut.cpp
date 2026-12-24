@@ -123,14 +123,14 @@ Y_UNIT_TEST_SUITE(TestProtocols) {
                 NAddr::IRemoteAddrPtr address) noexcept override
         {
             Address = std::move(address);
-            ctx.Send(Edge, new TEvents::TEvWakeup);
+            ctx.Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void CatchResolveError(
                 const TActorContext& ctx, TString error) noexcept override
         {
             Error = std::move(error);
-            ctx.Send(Edge, new TEvents::TEvWakeup);
+            ctx.Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         NAddr::IRemoteAddrPtr Address;
@@ -187,14 +187,14 @@ Y_UNIT_TEST_SUITE(TestProtocols) {
                 const TActorContext& ctx, TString error) noexcept override
         {
             Error = std::move(error);
-            ctx.Send(Edge, new TEvents::TEvWakeup);
+            ctx.Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void CatchConnectError(
                 const TActorContext& ctx, TString error) noexcept override
         {
             Error = std::move(error);
-            ctx.Send(Edge, new TEvents::TEvWakeup);
+            ctx.Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void CatchConnectedSocket(
@@ -203,7 +203,7 @@ Y_UNIT_TEST_SUITE(TestProtocols) {
                     ) noexcept override
         {
             Socket = std::move(socket);
-            ctx.Send(Edge, new TEvents::TEvWakeup);
+            ctx.Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
 
@@ -281,14 +281,14 @@ Y_UNIT_TEST_SUITE(TestProtocols) {
                 const TActorContext& ctx, TString error) noexcept override
         {
             Error = std::move(error);
-            ctx.Send(Edge, new TEvents::TEvWakeup);
+            ctx.Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void CatchConnectError(
                 const TActorContext& ctx, TString error) noexcept override
         {
             Error = std::move(error);
-            ctx.Send(Edge, new TEvents::TEvWakeup);
+            ctx.Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void CatchConnectedSocket(
@@ -309,13 +309,13 @@ Y_UNIT_TEST_SUITE(TestProtocols) {
         void CatchSendDataError(TString error) noexcept override
         {
             Error = std::move(error);
-            Send(Edge, new TEvents::TEvWakeup);
+            Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void CatchReadDataError(TString error) noexcept override
         {
             Error = std::move(error);
-            Send(Edge, new TEvents::TEvWakeup);
+            Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void CatchSendDataComplete(const TActorContext& ctx) noexcept override {
@@ -329,7 +329,7 @@ Y_UNIT_TEST_SUITE(TestProtocols) {
         {
             Y_UNUSED(httpMessageSize);
             Data.assign(buf.begin(), buf.end());
-            ctx.Send(Edge, new TEvents::TEvWakeup);
+            ctx.Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
     public:
@@ -581,7 +581,7 @@ Y_UNIT_TEST_SUITE(TestProtocols) {
 
                 Ctest << "Ready to send PUT content" << Endl;
 
-                auto msg = new TEvHTTPStreamStatus;
+                auto msg = NActors::NewEvent<TEvHTTPStreamStatus>();
                 msg->Status = TEvHTTPStreamStatus::READY;
                 ctx.Send(Edge, msg);
                 State = EState::WRITE_DATA_COMPLETE;
@@ -652,7 +652,7 @@ Y_UNIT_TEST_SUITE(TestProtocols) {
                 }
 
                 Ctest << "Complete" << Endl;
-                ctx.Send(Edge, new TEvents::TEvWakeup);
+                ctx.Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>());
                 return;
             } while (0);
             Ctest << "Got an error: " << Error << Endl;
@@ -660,7 +660,7 @@ Y_UNIT_TEST_SUITE(TestProtocols) {
         }
 
         void CatchHTTPWriteComplete(const TActorContext&) noexcept override {
-            auto msg = new TEvHTTPStreamStatus;
+            auto msg = NActors::NewEvent<TEvHTTPStreamStatus>();
             msg->Status = TEvHTTPStreamStatus::READY;
             State = EState::WRITE_DATA_COMPLETE;
             Send(Edge, msg);
@@ -711,11 +711,11 @@ Y_UNIT_TEST_SUITE(TestProtocols) {
             "11\r\n"
             "love=me\tleave=me\n\r\n";
 
-        auto msg = new TEvHTTPSendContent;
+        auto msg = NActors::NewEvent<TEvHTTPSendContent>();
         msg->Data = writeData;
         msg->Len = strlen(writeData);
         msg->Last = false;
-        runtime.Send(new IEventHandle(testerId, tester->Edge, msg), 0);
+        runtime.Send(IEventHandle::Create(testerId, tester->Edge, msg), 0);
 
         runtime.GrabEdgeEvent<TEvHTTPStreamStatus>(handle);
 
@@ -724,11 +724,11 @@ Y_UNIT_TEST_SUITE(TestProtocols) {
             "trust=is a\tnew=glory\n\r\n"
             "0\r\n\r\n";
 
-        msg = new TEvHTTPSendContent;
+        msg = NActors::NewEvent<TEvHTTPSendContent>();
         msg->Data = moreData;
         msg->Len = strlen(moreData);
         msg->Last = true;
-        runtime.Send(new IEventHandle(testerId, tester->Edge, msg), 0);
+        runtime.Send(IEventHandle::Create(testerId, tester->Edge, msg), 0);
 
         runtime.GrabEdgeEvent<TEvents::TEvWakeup>(handle);
     }

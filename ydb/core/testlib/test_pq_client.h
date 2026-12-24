@@ -750,7 +750,7 @@ public:
 
         auto edgeActor = runtime->AllocateEdgeActor();
         Cerr << "=== CheckClustersList. Subcribe to ClusterTracker from " << edgeActor << " \n";
-        runtime->Send(new IEventHandle(NKikimr::NPQ::NClusterTracker::MakeClusterTrackerID(), edgeActor, new NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe));
+        runtime->Send(IEventHandle::Create(NKikimr::NPQ::NClusterTracker::MakeClusterTrackerID(), edgeActor, NActors::NewEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe>()));
 
         while (true) {
             auto trackerResponse = runtime->GrabEdgeEvent<NKikimr::NPQ::NClusterTracker::TEvClusterTracker::TEvClustersUpdate>();

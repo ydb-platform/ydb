@@ -815,7 +815,9 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         const auto step = shard.QueueNoTxWriteBehindSchemaChange();
         constexpr ui64 readerLockId = 123;
         TBlockEvents<TEvPrivate::TEvReadFinished> readFinished(shard.Runtime, [](const auto& ev) {
-            return ev->Get()->TxId == readerLockId;
+            // Other actors reuse the same private event ID.
+            const auto* finished = dynamic_cast<const TEvPrivate::TEvReadFinished*>(ev->GetBase());
+            return finished && finished->TxId == readerLockId;
         });
 
         const auto readAt = NOlap::TSnapshot::MaxForPlanStep(step.Val() - 1);

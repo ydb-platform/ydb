@@ -1,9 +1,11 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <ydb/library/actors/testlib/test_runtime.h>
+#include <ydb/library/services/services.pb.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_async_io_factory.h>
 #include <ydb/library/yql/dq/actors/input_transforms/dq_input_transform_lookup.h>
 #include <ydb/library/yql/dq/proto/dq_tasks.pb.h>
+#include <ydb/library/yql/dq/runtime/streaming/dq_compute_actor_watermarks.h>
 
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/mkql_node_serialization.h>
@@ -77,13 +79,16 @@ struct TLookupTest {
     TInput* Input = new TInput(Factory);
     TLookup* Source = nullptr;
     TIntrusivePtr<TDqAsyncIoFactory> Io = MakeIntrusive<TDqAsyncIoFactory>();
+    TDqComputeActorWatermarks Watermarks{"lookup"};
     TTestActorRuntimeBase Runtime;
     TActorId Edge;
     TActorId TransformId;
     IDqComputeActorAsyncInput* Transform = nullptr;
 
-    explicit TLookupTest(ui32 limit) {
+    explicit TLookupTest(ui32 limit, ui32 maxDelayedRows = 10) {
         Runtime.Initialize();
+        Runtime.GetLogSettings(0)->Append(NKikimrServices::EServiceKikimr_MIN, NKikimrServices::EServiceKikimr_MAX,
+            NKikimrServices::EServiceKikimr_Name<NActors::NLog::EComponent>);
         Runtime.SetDispatchTimeout(TDuration::Seconds(5));
         Edge = Runtime.AllocateEdgeActor();
         Io->RegisterLookupSource("controlled", [this](IDqAsyncIoFactory::TLookupSourceArguments&&) {
@@ -104,7 +109,7 @@ struct TLookupTest {
         settings.SetIsMultiMatches(true);
         settings.SetCacheLimit(10);
         settings.SetCacheTtlSeconds(300);
-        settings.SetMaxDelayedRows(10);
+        settings.SetMaxDelayedRows(maxDelayedRows);
         settings.SetFullscanLimit(limit);
         settings.MutableRightSource()->SetProviderName("controlled");
         settings.MutableRightSource()->SetSerializedRowType(SerializeNode(right, Env));
@@ -118,7 +123,7 @@ struct TLookupTest {
             .InputDesc = desc, .InputIndex = 0, .StatsLevel = TCollectStatsLevel::None,
             .TxId = ui64{1}, .TaskId = 1, .TransformInput = NUdf::TUnboxedValuePod(Input),
             .SecureParams = params, .TaskParams = params, .ComputeActorId = Edge, .TaskCounters = {},
-            .TypeEnv = Env, .HolderFactory = Factory, .Alloc = Alloc, .TraceId = {},
+            .TypeEnv = Env, .HolderFactory = Factory, .Alloc = Alloc, .WatermarksTracker = &Watermarks, .TraceId = {},
         });
         Transform = transform;
         TransformId = Runtime.Register(actor);
@@ -127,13 +132,14 @@ struct TLookupTest {
     // Payloads in these tests are positive. Zero denotes an unmatched row.
     using TRows = TVector<std::pair<i32, i32>>;
 
-    TRows Poll() {
+    TRows Poll(TMaybe<TInstant> expectedWatermark = {}) {
         auto rows = Runtime.RunCall([&] {
             TRows result;
             TUnboxedValueBatch batch;
             bool finished = false;
             TMaybe<TInstant> watermark;
             Transform->GetAsyncInputData(batch, watermark, finished, 1024);
+            UNIT_ASSERT_VALUES_EQUAL(watermark, expectedWatermark);
             batch.ForEachRow([&](const NUdf::TUnboxedValue& row) {
                 auto value = row.GetElement(1);
                 result.emplace_back(row.GetElement(0).Get<i32>(), value ? value.Get<i32>() : 0);
@@ -212,6 +218,48 @@ Y_UNIT_TEST_SUITE(DqStreamLookup) {
                     UNIT_ASSERT(test.Source->Requests.empty());
                 }
             }
+        }
+    }
+
+    Y_UNIT_TEST(DelayedRowsAndWatermark) {
+        using TRows = TLookupTest::TRows;
+        const ui32 expectedHits[] = {0, 0, 1, 2, 2};
+        for (ui32 limit = 0; limit < std::size(expectedHits); ++limit) {
+            TLookupTest test(/* fullscan */ 0, limit);
+            for (i32 key : {2, 3}) {
+                test.Input->Keys = {key};
+                UNIT_ASSERT(test.Poll().empty());
+                test.Reply(0, key, {10 * key});
+                UNIT_ASSERT_VALUES_EQUAL(test.Poll(), (TRows{{key, 10 * key}}));
+            }
+
+            // The input yields at the watermark after key 3. Only a look-ahead
+            // of 4 reaches that yield while the lookup for key 1 is pending.
+            const auto watermark = TInstant::Seconds(42);
+            test.Input->Keys = {1, 2, 3};
+            test.Runtime.RunCall([&] {
+                test.Watermarks.RegisterAsyncInput(0);
+                return test.Watermarks.NotifyAsyncInputWatermarkReceived(0, watermark);
+            });
+
+            // The miss itself counts towards the limit. Even at zero we
+            // consume the miss, but no following hit may overtake it.
+            const TRows hits{{2, 20}, {3, 30}};
+            const auto split = hits.begin() + expectedHits[limit];
+            UNIT_ASSERT_VALUES_EQUAL_C(test.Poll(), TRows(hits.begin(), split), "limit " << limit);
+            UNIT_ASSERT_VALUES_EQUAL(test.Watermarks.HasPendingWatermark(), limit < 4);
+            UNIT_ASSERT(test.Poll().empty());
+            UNIT_ASSERT_VALUES_EQUAL(test.Source->Requests.size(), 1);
+
+            test.Reply(0, 1, {10});
+            TRows rest{{1, 10}};
+            rest.insert(rest.end(), split, hits.end());
+            UNIT_ASSERT_VALUES_EQUAL_C(test.Poll(watermark), rest, "limit " << limit);
+            UNIT_ASSERT(!test.Watermarks.HasPendingWatermark());
+
+            test.Input->Keys = {1, 3};
+            UNIT_ASSERT_VALUES_EQUAL(test.Poll(), (TRows{{1, 10}, {3, 30}}));
+            UNIT_ASSERT(test.Source->Requests.empty());
         }
     }
 }

@@ -1625,7 +1625,7 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxy) {
             CreateQueue({{"QueueName", queueName}});
 
             // An absolute topic name gives a QueueUrl with two "//".
-            for (const TString& name : {queueName, "/Root/" + queueName}) {
+            for (const TString& name : {queueName, "/Root/" + queueName, "/Root//" + queueName}) {
                 auto json = GetQueueUrl({{"QueueName", name}});
                 const TString queuePath = GetPathFromFullQueueUrl(GetByPath<TString>(json, "QueueUrl"));
                 UNIT_ASSERT_C(queuePath.Contains("//"), queuePath);

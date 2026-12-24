@@ -597,6 +597,11 @@ Y_UNIT_TEST_SUITE(DatabasePathFromRequestUrl) {
         UNIT_ASSERT_VALUES_EQUAL(ParseDatabasePathFromRequestUrl(absoluteTopic), "/Root");
         UNIT_ASSERT_VALUES_EQUAL(QueueUrlPathFromRequestTarget(absoluteTopic), "/v1/5//Root/7//Root/q/16/ydb-sqs-consumer");
 
+        // The consumer is the literal "%2Fc", not the Java SDK escape.
+        constexpr TStringBuf literalEscape = "/v1/5/Root/1/q/4/%2Fc";
+        UNIT_ASSERT_VALUES_EQUAL(ParseDatabasePathFromRequestUrl(literalEscape), "/Root");
+        UNIT_ASSERT_VALUES_EQUAL(QueueUrlPathFromRequestTarget(literalEscape), "/v1/5//Root/1/q/4/%2Fc");
+
         // Data Streams still reads the same path as a database.
         UNIT_ASSERT_VALUES_EQUAL(ParseDatabasePathFromRequestUrl(absoluteTopic, false), absoluteTopic);
 

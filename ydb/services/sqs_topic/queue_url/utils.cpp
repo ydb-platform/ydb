@@ -157,11 +157,25 @@ namespace NKikimr::NSqsTopic {
         os << '/' << value.size() << '/' << value;
     }
 
+    static TString DropRedundantSlashes(TStringBuf topicPath) {
+        TString result;
+        result.reserve(topicPath.size());
+        for (const char c : topicPath) {
+            if (c != '/' || !result.EndsWith('/')) {
+                result.push_back(c);
+            }
+        }
+        if (result.size() > 1 && result.EndsWith('/')) {
+            result.pop_back();
+        }
+        return result;
+    }
+
     TString PackQueueUrlPath(const TRichQueueUrl& queueUrl) {
         TStringBuilder result;
         result << QUEUE_URL_VERSION1_PREFIX;
         WriteLengthDelimitedString(result.Out, queueUrl.Database);
-        WriteLengthDelimitedString(result.Out, queueUrl.TopicPath);
+        WriteLengthDelimitedString(result.Out, DropRedundantSlashes(queueUrl.TopicPath));
         WriteLengthDelimitedString(result.Out, queueUrl.Consumer);
         if (queueUrl.Fifo) {
             result << ".fifo";

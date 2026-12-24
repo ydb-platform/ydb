@@ -32,6 +32,8 @@ namespace NKikimr::NSqsTopic {
     // A QueueUrl for an absolute topic name has a second "//" before the topic.
     TString UndoJavaSdkDoubleSlash(TStringBuf path);
 
+    // Repeated and trailing slashes of the topic path are dropped: they do not change the topic, but
+    // RestoreCollapsedSlashes can put back only a leading slash.
     TString PackQueueUrlPath(const TRichQueueUrl& queueUrl);
 
     // Public SQS QueueUrl prefix: scheme://host[:port] without a trailing slash.

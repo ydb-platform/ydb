@@ -238,7 +238,10 @@ TMaybe<TQueueRequestTarget> TryParseQueueRequestTarget(TStringBuf url) {
         return parsed;
     }
     if (TString restored = NSqsTopic::UndoJavaSdkDoubleSlash(raw); restored != raw) {
-        return AcceptQueuePath(std::move(restored));
+        // A literal "/%2F" in a collapsed path is not the Java form, so keep trying.
+        if (auto parsed = AcceptQueuePath(std::move(restored))) {
+            return parsed;
+        }
     }
     if (TString restored = NSqsTopic::RestoreCollapsedSlashes(raw); restored != raw) {
         return AcceptQueuePath(std::move(restored));

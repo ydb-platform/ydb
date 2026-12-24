@@ -101,6 +101,20 @@ Y_UNIT_TEST_SUITE(SqsTopicQueueUrl) {
         }
     }
 
+    Y_UNIT_TEST(PackDropsRedundantTopicSlashes) {
+        const auto pack = [](TString topicPath) {
+            return PackQueueUrlPath({.Database = "/Root", .TopicPath = std::move(topicPath), .Consumer = "c"});
+        };
+        UNIT_ASSERT_VALUES_EQUAL(pack("/Root//q"), "/v1/5//Root/7//Root/q/1/c");
+        UNIT_ASSERT_VALUES_EQUAL(pack("//Root///q//"), "/v1/5//Root/7//Root/q/1/c");
+        UNIT_ASSERT_VALUES_EQUAL(pack("dir//q/"), "/v1/5//Root/5/dir/q/1/c");
+
+        // A QueueUrl returned earlier is still read as is.
+        const auto parsed = ParseQueueUrl("https://sqs.example.net/v1/5//Root/8//Root//q/1/c");
+        UNIT_ASSERT_C(parsed.has_value(), parsed.error());
+        UNIT_ASSERT_VALUES_EQUAL(parsed->TopicPath, "/Root//q");
+    }
+
     Y_UNIT_TEST(MalformedPathIsNotRestored) {
         for (const TStringBuf path : {
             "",

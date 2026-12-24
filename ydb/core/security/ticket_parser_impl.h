@@ -502,7 +502,8 @@ private:
         }
     }
 
-    static std::vector<TString> GetPermissionKey(const yandex::cloud::priv::accessservice::v2::BulkAuthorizeRequest::Action& action) {
+    template <typename TAction>
+    static std::vector<TString> GetPermissionKey(const TAction& action) {
         std::vector<TString> key{action.permission()};
         for (const auto& resource : action.resource_path()) {
             key.push_back(resource.type());
@@ -1701,24 +1702,13 @@ private:
                 }
             }
 
-            // ALL_FAILED contains only denials, in arbitrary order. IAM may append parent resources.
+            // ALL_FAILED contains only denials, in arbitrary order.
             for (const auto& denial : denials) {
-                std::vector<TString> key{denial.permission()};
-                const std::vector<size_t>* indices = nullptr;
-                for (const auto& resource : denial.resource_path()) {
-                    key.push_back(resource.type());
-                    key.push_back(resource.id());
-                    if (auto it = permissionIndices.find(key); it != permissionIndices.end()) {
-                        if (indices) {
-                            return replyError("Invalid permission denial in the IAM response", {}, false);
-                        }
-                        indices = &it->second;
-                    }
-                }
-                if (!denial.has_permission_denied_error() || !indices || deniedPermissions[indices->front()]) {
+                auto match = permissionIndices.extract(GetPermissionKey(denial));
+                if (match.empty() || !denial.has_permission_denied_error()) {
                     return replyError("Invalid permission denial in the IAM response", {}, false);
                 }
-                for (size_t index : *indices) {
+                for (size_t index : match.mapped()) {
                     deniedPermissions[index] = true;
                 }
             }

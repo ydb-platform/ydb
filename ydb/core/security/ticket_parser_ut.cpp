@@ -2475,11 +2475,6 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
                 if (denials->size() > 1) {
                     denials->SwapElements(0, denials->size() - 1);
                 }
-                for (auto& denial : *denials) {
-                    auto* parent = denial.add_resource_path();
-                    parent->set_type("resource-manager.cloud");
-                    parent->set_id("cloud");
-                }
                 return status;
             }
         };
@@ -2521,6 +2516,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         const auto view = TEvAuthorizeTicket::Optional("monitoring.view");
         const auto requiredRead = TEvAuthorizeTicket::Required("something.read");
         const std::vector<TEvAuthorizeTicket::TEntry> entries = {
+            {{read}, {{"database_id", "db"}}},
             {{read}, folder1},
             {{read}, folder2},
             {{write}, folder2},

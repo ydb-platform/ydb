@@ -593,6 +593,21 @@ Y_UNIT_TEST_SUITE(ExportTest) {
         RunCli(ExportArgs({"--item", "src=app,dst=target", "--exclude", "/skip$"}));
     }
 
+    Y_UNIT_TEST_F(ExplicitDirectoryAtBucketRoot, TExportFixture) {
+        const TString root = GetDatabase() + "/app";
+        auto& scheme = Service<TSchemeImpl>();
+        scheme.SupportExplicitItems = true;
+        scheme.ExpectListDirectory(root).ExpectChild(root, "orders", Ydb::Scheme::Entry::TABLE);
+        auto& service = Service<TExportImpl>();
+        service.ExpectExplicitItems = true;
+        service.ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+            .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+            .ExpectItem(root, "/").ExpectItem(root + "/orders", "orders");
+        RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "export", "s3",
+            "--bucket", TEST_BUCKET, "--s3-endpoint", TEST_S3_ENDPOINT,
+            "--access-key", "test-key", "--secret-key", "test-access-key", "--item", "src=app,dst=/"});
+    }
+
     Y_UNIT_TEST_F(ExplicitSubtreeDefersAliasResolutionToServer, TExportFixture) {
         const TString root = GetDatabase() + "/app/export-reports/annual";
         auto& scheme = Service<TSchemeImpl>();

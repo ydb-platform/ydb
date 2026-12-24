@@ -168,6 +168,15 @@ namespace {
             if (dst && !(implicitRoot && explicitItems.value_or(false))) {
                 expanded.Dst = TStringBuilder() << dst << TStringBuf(entry.Name).SubStr(src.size());
             }
+            if constexpr (std::is_same_v<TSettings, NExport::TExportToS3Settings>) {
+                // A slash alone denotes the bucket root. The RPC requires a
+                // non-empty prefix for every item without a common destination.
+                if (item.Destination == "/" && !settings.DestinationPrefix_ && *explicitItems) {
+                    TStringBuf suffix = TStringBuf(entry.Name).SubStr(src.size());
+                    suffix.SkipPrefix("/");
+                    expanded.Dst = suffix ? TString(suffix) : TString("/");
+                }
+            }
             if constexpr (!isYt) {
                 if (database == ".") {
                     const TStringBuf root = settings.SourcePath_ ? TStringBuf(*settings.SourcePath_) : TStringBuf(".");

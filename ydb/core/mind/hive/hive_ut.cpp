@@ -19844,7 +19844,13 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         const ui64 testerTablet = MakeTabletID(false, 1);
 
         bool done = false;
-        auto observer = runtime.AddObserver<TEvHive::TEvShrinkStoragePoolDone>([&](auto&&) { done = true; });
+        auto doneObserver = runtime.AddObserver<TEvHive::TEvShrinkStoragePoolDone>([&](auto&&) { done = true; });
+        TVector<ui32> moveDataGroups;
+        auto moveDataObserver = runtime.AddObserver<TEvTablet::TEvMoveData>([&](auto&& ev) {
+            const auto& groups = ev->Get()->Record.GetGroups();
+            UNIT_ASSERT_VALUES_EQUAL(groups.size(), 1);
+            moveDataGroups.push_back(groups[0]);
+        });
 
         THolder<TEvHive::TEvCreateTablet> ev(new TEvHive::TEvCreateTablet(testerTablet, 100500, TTabletTypes::Dummy, {3, GetChannelBind("def1")}));
         ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(ev), 0, true);
@@ -19874,17 +19880,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(ev), 0, false);
             activeZone = true;
         }
-        {
-            auto observer = runtime.AddObserver<TEvTablet::TEvMoveData>([group] (auto&& ev) {
-                const auto& groups = ev->Get()->Record.GetGroups();
-                UNIT_ASSERT_VALUES_EQUAL(groups.size(), 1);
-                UNIT_ASSERT_VALUES_EQUAL(groups[0], group);
-            });
-            TDispatchOptions options;
-            options.FinalEvents.emplace_back(TEvTablet::EvMoveData);
-            runtime.DispatchEvents(options);
-        }
-        for (int attempt = 0; attempt < 10; ++attempt) {
+        runtime.WaitFor("MoveData or ShrinkStoragePoolDone", [&] { return !moveDataGroups.empty() || done; },
+            TDuration::Seconds(30));
+        for (int attempt = 0; attempt < 10 && !done; ++attempt) {
             for (ui32 channel = 0; channel < 3; ++channel) {
                 auto ev = std::make_unique<TEvTablet::TEvCutTabletHistory>();
                 ev->Record.SetTabletID(tabletId);
@@ -19893,12 +19891,12 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 ev->Record.SetGroupID(group);
                 runtime.SendToPipe(hiveTablet, senderA, ev.release(), 0, GetPipeConfigWithRetries());
             }
-            if (done) {
-                break;
-            }
             runtime.DispatchEvents({}, TDuration::MilliSeconds(100));
         }
         UNIT_ASSERT(done);
+        for (ui32 moveDataGroup : moveDataGroups) {
+            UNIT_ASSERT_VALUES_EQUAL(moveDataGroup, group);
+        }
         activeZone = false;
     }
 

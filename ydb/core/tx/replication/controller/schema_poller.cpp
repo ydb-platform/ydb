@@ -141,7 +141,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
     }
 
     // Longest matching root wins, so overlapping roots map a path deterministically.
-    std::optional<TString> MapToDst(const TString& path) const {
+    const std::pair<TString, TString>* FindRoot(const TString& path) const {
         const std::pair<TString, TString>* best = nullptr;
         for (const auto& root : Roots) {
             const auto& src = root.first;
@@ -150,6 +150,11 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 best = &root;
             }
         }
+        return best;
+    }
+
+    std::optional<TString> MapToDst(const TString& path) const {
+        const auto* best = FindRoot(path);
         if (!best) {
             return std::nullopt;
         }
@@ -247,8 +252,12 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             if (identity) {
                 Result->SourceRootIdentities[req->SrcPath] = identity;
             }
-            if (!ScanChecksStarted && Request.SourceRootIdentities.contains(req->SrcPath)) {
-                StartScanChecks();
+            if (auto deferred = DeferredScans.find(req->SrcPath); deferred != DeferredScans.end()) {
+                auto scans = std::move(deferred->second);
+                DeferredScans.erase(deferred);
+                for (auto& scan : scans) {
+                    SendRequest(std::move(scan));
+                }
             }
             switch (result.GetEntry().Type) {
             case NYdb::NScheme::ESchemeEntryType::SubDomain:
@@ -602,10 +611,8 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             StartScanChecks();
             return MaybeDone();
         }
-        // A stored scope root alone fences the source: its scans wait for its describe.
-        if (identity || !AnyOf(Roots, [&](const auto& root) { return Request.SourceRootIdentities.contains(root.first); })) {
-            StartScanChecks();
-        }
+        // Without a database identity, a stored scope root fences the scans under it until its describe.
+        StartScanChecks(!identity);
         StartWalk();
     }
 
@@ -1193,7 +1200,7 @@ public:
     }
 
     // Sent after the opening identity check, so the closing one brackets every confirmation.
-    void StartScanChecks() {
+    void StartScanChecks(bool gateOnRoots = false) {
         ScanChecksStarted = true;
         auto checks = Request.ScanChecks;
         SortBy(checks, [](const auto& check) { return check.TargetId; });
@@ -1202,8 +1209,14 @@ public:
         }), checks.end());
         checks.resize(Min<size_t>(checks.size(), Max<ui32>(Request.MaxScanChecks, 1)));
         for (const auto& check : checks) {
-            SendRequest(TRequest{.Kind = EKind::CheckScan, .SrcPath = check.SrcPath, .TargetId = check.TargetId,
-                .StreamName = check.StreamName});
+            TRequest req{.Kind = EKind::CheckScan, .SrcPath = check.SrcPath, .TargetId = check.TargetId,
+                .StreamName = check.StreamName};
+            const auto* root = gateOnRoots ? FindRoot(CanonizePath(check.SrcPath)) : nullptr;
+            if (root && Request.SourceRootIdentities.contains(root->first)) {
+                DeferredScans[root->first].push_back(std::move(req));
+            } else {
+                SendRequest(std::move(req));
+            }
             Result->LastScanCheck = check.TargetId;
         }
     }
@@ -1264,6 +1277,7 @@ private:
     bool Partial = false; // an object was left undescribed
     bool Rechecked = false;
     bool ScanChecksStarted = false;
+    THashMap<TString, TVector<TRequest>> DeferredScans; // scan checks by scope root, until its opening describe
     bool WalkSkipped = false; // the version answered: nothing is listed or rechecked
     bool RootNotDirectory = false;
     static constexpr ui64 DestinationsTimeoutTag = 0; // request ids start at 1

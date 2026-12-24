@@ -892,17 +892,33 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTopicPropose(
     return propose;
 }
 
+bool TrySplitImportDirectoryPath(const TString& path, const TString& database,
+    std::pair<TString, TString>& dst, TString& error)
+{
+    if (!TrySplitPathByDb(path, database, dst, error)) {
+        return false;
+    }
+    // Server export copies are created directly under the database as
+    // export-<operation id>. User paths such as app/export-reports are valid.
+    TStringBuf first = TStringBuf(dst.second).Before('/');
+    const bool exportCopy = first.SkipPrefix(NNaming::TEMPORARY_EXPORT_DIR_PREFIX) && first
+        && AllOf(first, [](char c) { return c >= '0' && c <= '9'; });
+    if (exportCopy || AnyOf(SplitPath(dst.second), [](const TString& name) {
+        return NNaming::IsSystemName(name) || name.StartsWith(NNaming::TEMPORARY_BACKUP_DIR_PREFIX);
+    })) {
+        error = TStringBuilder() << "Cannot import a directory at an internal path: " << path;
+        return false;
+    }
+    return true;
+}
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateDirectoryPropose(
     TSchemeShard* ss, TTxId txId, const TImportInfo& importInfo, ui32 itemIdx, TString& error)
 {
     const auto& item = importInfo.Items.at(itemIdx);
     const auto domain = TPath::Init(importInfo.DomainPathId, ss);
     std::pair<TString, TString> dst;
-    if (!TrySplitPathByDb(item.DstPathName, domain.PathString(), dst, error)) {
-        return nullptr;
-    }
-    if (AnyOf(SplitPath(dst.second), [](const TString& name) { return NNaming::IsInternalName(name); })) {
-        error = TStringBuilder() << "Cannot import a directory at an internal path: " << item.DstPathName;
+    if (!TrySplitImportDirectoryPath(item.DstPathName, domain.PathString(), dst, error)) {
         return nullptr;
     }
     auto propose = MakeModifySchemeTransaction(ss, txId, importInfo);

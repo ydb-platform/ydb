@@ -1660,6 +1660,10 @@ void ImportEmptyDirectoriesImpl(TBackupTestFixture& f) {
     check("/Root/existing", "target@builtin", "target", false);
     UNIT_ASSERT(scheme.DescribePath("/Root/existing/keep").GetValueSync().IsSuccess());
 
+    status = scheme.MakeDirectory("/Root/app/export-reports/data").GetValueSync();
+    UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+    restore("/Root/app/export-reports/data");
+
     auto noAcl = importSettings();
     noAcl.NoACL(true).AppendItem(traits.MakeImportItem("/Root/no-acl", "dir2"));
     f.WaitOpSuccess(traits.Import(f, noAcl));

@@ -61,8 +61,15 @@ bool CanReuseDirectory(const TPath& path, const TImportInfo& info) {
     }
     // A selected directory can map to the database itself, including when
     // the CLI expands a physical prefix. Reuse never changes the database ACL.
-    return path->PathId == info.DomainPathId
-        || (path.GetPathIdForDomain() == info.DomainPathId && path.IsUserDirectory());
+    if (path->PathId == info.DomainPathId) {
+        return true;
+    }
+    if (!path->IsDirectory() || path->IsDomainRoot() || path.GetPathIdForDomain() != info.DomainPathId) {
+        return false;
+    }
+    std::pair<TString, TString> dst;
+    TString error;
+    return TrySplitImportDirectoryPath(path.PathString(), path.GetDomainPathString(), dst, error);
 }
 using EState = TImportInfo::EState;
 

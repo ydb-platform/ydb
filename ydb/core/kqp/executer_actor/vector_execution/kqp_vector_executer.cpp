@@ -1,10 +1,10 @@
 #include "kqp_vector_executer.h"
-#include "../kqp_executer_stats.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/kmeans_clusters.h>
 
 #include <ydb/core/kqp/common/kqp_resolve.h>
+#include <ydb/core/kqp/executer_actor/kqp_executer_stats.h>
 #include <ydb/core/kqp/runtime/kqp_vector_search_actor.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_memory.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>

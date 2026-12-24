@@ -1,7 +1,6 @@
 #pragma once
 
-#include "../kqp_tasks_graph.h"
-
+#include <ydb/core/kqp/executer_actor/kqp_tasks_graph.h>
 #include <ydb/core/kqp/node_service/kqp_query_control_plane.h>
 #include <ydb/core/kqp/runtime/scheduler/fwd.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_async_io.h>

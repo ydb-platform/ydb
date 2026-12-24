@@ -7,65 +7,15 @@
         "args":
           [
             {
-              "op_name":"HashShuffle",
+              "op_name":"LeftMarkJoin (BlockHash)",
               "args":
                 [
                   {
-                    "op_name":"LeftMarkJoin (BlockHash)",
+                    "op_name":"HashShuffle",
                     "args":
                       [
                         {
-                          "op_name":"HashShuffle",
-                          "args":
-                            [
-                              {
-                                "op_name":"LeftSemiJoin (BlockHash)",
-                                "args":
-                                  [
-                                    {
-                                      "op_name":"InnerJoin (BlockHash)",
-                                      "args":
-                                        [
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"customer_demographics"
-                                          },
-                                          {
-                                            "op_name":"InnerJoin (BlockHash)",
-                                            "args":
-                                              [
-                                                {
-                                                  "op_name":"TableFullScan",
-                                                  "table":"customer"
-                                                },
-                                                {
-                                                  "op_name":"TableFullScan",
-                                                  "table":"customer_address"
-                                                }
-                                              ]
-                                          }
-                                        ]
-                                    },
-                                    {
-                                      "op_name":"InnerJoin (BlockHash)",
-                                      "args":
-                                        [
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"store_sales"
-                                          },
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"date_dim"
-                                          }
-                                        ]
-                                    }
-                                  ]
-                              }
-                            ]
-                        },
-                        {
-                          "op_name":"HashShuffle",
+                          "op_name":"LeftSemiJoin (BlockHash)",
                           "args":
                             [
                               {
@@ -74,13 +24,57 @@
                                   [
                                     {
                                       "op_name":"TableFullScan",
-                                      "table":"web_sales"
+                                      "table":"customer_demographics"
+                                    },
+                                    {
+                                      "op_name":"InnerJoin (BlockHash)",
+                                      "args":
+                                        [
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"customer"
+                                          },
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"customer_address"
+                                          }
+                                        ]
+                                    }
+                                  ]
+                              },
+                              {
+                                "op_name":"InnerJoin (BlockHash)",
+                                "args":
+                                  [
+                                    {
+                                      "op_name":"TableFullScan",
+                                      "table":"store_sales"
                                     },
                                     {
                                       "op_name":"TableFullScan",
                                       "table":"date_dim"
                                     }
                                   ]
+                              }
+                            ]
+                        }
+                      ]
+                  },
+                  {
+                    "op_name":"HashShuffle",
+                    "args":
+                      [
+                        {
+                          "op_name":"InnerJoin (BlockHash)",
+                          "args":
+                            [
+                              {
+                                "op_name":"TableFullScan",
+                                "table":"web_sales"
+                              },
+                              {
+                                "op_name":"TableFullScan",
+                                "table":"date_dim"
                               }
                             ]
                         }

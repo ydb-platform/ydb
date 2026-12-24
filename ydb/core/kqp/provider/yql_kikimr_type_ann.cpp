@@ -512,10 +512,19 @@ private:
                     if (!ValidateTableHasIndex(tableDesc->Metadata, ctx, node.Pos())) {
                         return TStatus::Error;
                     }
-                    if (tableDesc->Metadata->GetIndexMetadata(view->Name).first == nullptr) {
+                    const auto indexImplTable = tableDesc->Metadata->GetIndexMetadata(view->Name).first;
+                    if (indexImplTable == nullptr) {
                         ctx.AddError(YqlIssue(ctx.GetPosition(node.Pos()), TIssuesIds::KIKIMR_SCHEME_ERROR, TStringBuilder()
                             << "Required global index not found, index name: " << view->Name));
                         return TStatus::Error;
+                    }
+                    // The index may be replaced between lookups of its impl tables.
+                    for (auto implTable = indexImplTable; implTable; implTable = implTable->Next) {
+                        if (!implTable->DoesExist) {
+                            ctx.AddError(YqlIssue(ctx.GetPosition(node.Pos()), TIssuesIds::KIKIMR_SCHEME_ERROR, TStringBuilder()
+                                << "Index was concurrently dropped or its scheme changed during query compilation, index name: " << view->Name));
+                            return TStatus::Error;
+                        }
                     }
                 }
                 bool sysColumnsEnabled = SessionCtx->Config().SystemColumnsEnabled();

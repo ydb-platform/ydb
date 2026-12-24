@@ -2147,6 +2147,47 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         return {};
     }
 
+    Y_UNIT_TEST_FLAG(RestoreTopicBoundaryWithDifferentKeyLength, tooLong) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "name" Type: "Utf8" }
+            KeyColumnNames: ["key", "name"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TVector<TCell> boundary = {TCell::Make<ui32>(100)};
+        if (tooLong) {
+            boundary.resize(3);
+        }
+
+        auto* request = CreateCdcStreamRequest(++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+                Name: "Stream"
+                Mode: ECdcStreamModeUpdate
+                Format: ECdcStreamFormatJson
+            }
+            TopicPartitions: 2
+        )");
+        auto& stream = *request->Record.MutableTransaction(0)->MutableCreateCdcStream();
+        stream.AddTopicPartitionBoundaries(TSerializedCellVec::Serialize(boundary));
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(request));
+
+        if (tooLong) {
+            TestModificationResults(runtime, txId, {{NKikimrScheme::StatusInvalidParameter, "Invalid CDC topic partition boundary"}});
+            return;
+        }
+
+        TestModificationResult(runtime, txId);
+        env.TestWaitNotification(runtime, txId);
+        const TVector<TCell> expected = {TCell::Make<ui32>(100), TCell()};
+        UNIT_ASSERT_VALUES_EQUAL(GetStreamTopicPartitionToBound(runtime, 0), TSerializedCellVec::Serialize(expected));
+    }
+
     Y_UNIT_TEST(ShouldRejectSplitBoundaryWhenItIsPartitionEnd) {
         // given
         TTestBasicRuntime runtime;

@@ -446,6 +446,13 @@ private:
     template <typename TSettings>
     bool BuildExportPlan(TExportInfo& exportInfo, TSettings& settings, const TString& databaseRoot,
             const NBackup::TExportLayout& layout, TString& explain) {
+        // A standalone S3 object owns the whole destination, including the
+        // bucket root. Preserve the legacy prefix verbatim: there is no
+        // mapping or second object whose files could collide with it.
+        if (layout.IsS3 && GetCommonDestination(settings).empty() && settings.items_size() == 1
+            && exportInfo.Items.front().SourcePathType != NKikimrSchemeOp::EPathTypeDir) {
+            return true;
+        }
         const TString root = settings.source_path().empty() ? databaseRoot : CanonizePath(settings.source_path());
         TVector<NBackup::TExportObjectPrefix> prefixes;
         prefixes.reserve(settings.items_size());

@@ -223,6 +223,7 @@ void TKqpCountersBase::Init() {
     TxEvicted = KqpGroup->GetCounter("Transactions/Evicted", true);
     OnlineRORequests = KqpGroup->GetCounter("Isolation/OnlineRO/Requests", true);
     OnlineROWithInconsistentReadsRequests = KqpGroup->GetCounter("Isolation/OnlineROWithInconsistentReads/Requests", true);
+    SnapshotRWRequests = KqpGroup->GetCounter("Isolation/SnapshotRW/Requests", true);
 
     TxActivePerSession = KqpGroup->GetHistogram(
         "Transactions/TxActivePerSession", NMonitoring::ExponentialHistogram(16, 2, 1));
@@ -544,6 +545,10 @@ void TKqpCountersBase::ReportOnlineRO() {
 
 void TKqpCountersBase::ReportOnlineROWithInconsistentReads() {
     OnlineROWithInconsistentReadsRequests->Inc();
+}
+
+void TKqpCountersBase::ReportSnapshotRW() {
+    SnapshotRWRequests->Inc();
 }
 
 void TKqpCountersBase::ReportQueryCacheHit(bool hit) {
@@ -1296,6 +1301,13 @@ void TKqpCounters::ReportOnlineROWithInconsistentReads(TKqpDbCountersPtr dbCount
     TKqpCountersBase::ReportOnlineROWithInconsistentReads();
     if (dbCounters) {
         dbCounters->ReportOnlineROWithInconsistentReads();
+    }
+}
+
+void TKqpCounters::ReportSnapshotRW(TKqpDbCountersPtr dbCounters) {
+    TKqpCountersBase::ReportSnapshotRW();
+    if (dbCounters) {
+        dbCounters->ReportSnapshotRW();
     }
 }
 

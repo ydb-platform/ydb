@@ -10,8 +10,9 @@ namespace NKikimr::NMiniKQL {
 
 template<bool LLVM, bool Spilling = false>
 struct TDqSetup: public TSetup<LLVM, Spilling> {
-    explicit TDqSetup(TComputationNodeFactory nodeFactory = GetDqNodeFactory(), TVector<TUdfModuleInfo>&& modules = {})
-        : TSetup<LLVM, Spilling>(nodeFactory, std::move(modules)) {
+    explicit TDqSetup(TComputationNodeFactory nodeFactory = GetDqNodeFactory(), TVector<TUdfModuleInfo>&& modules = {},
+                      bool supportsSizedAllocators = false)
+        : TSetup<LLVM, Spilling>(nodeFactory, std::move(modules), supportsSizedAllocators) {
         this->PgmBuilder = MakeHolder<TDqProgramBuilder>(*this->Env, *this->FunctionRegistry);
     }
 

@@ -36,6 +36,9 @@ struct IColumnDataExtractor {
     
     virtual ui32 GetElementSize() = 0;
     virtual NPackedTuple::EColumnSizeType GetElementSizeType() = 0;
+    virtual bool IsFloatingPoint() {
+        return false;
+    }
     // Ugly interface, but I dont care
     virtual void AppendInnerExtractors(std::vector<IColumnDataExtractor*>& extractors) = 0;
 };
@@ -145,6 +148,10 @@ public:
 
     NPackedTuple::EColumnSizeType GetElementSizeType() override {
         return NPackedTuple::EColumnSizeType::Fixed;
+    }
+
+    bool IsFloatingPoint() override {
+        return std::is_floating_point_v<TLayout>;
     }
 
     void AppendInnerExtractors(std::vector<IColumnDataExtractor*>& packers) override {
@@ -546,6 +553,10 @@ public:
         return Inner_->GetElementSizeType();
     }
 
+    bool IsFloatingPoint() override {
+        return Inner_->IsFloatingPoint();
+    }
+
     void AppendInnerExtractors(std::vector<IColumnDataExtractor*>& packers) override {
         packers.push_back(this);
     }
@@ -616,13 +627,8 @@ struct TColumnDataExtractorTraits {
 
     constexpr static bool PassType = false;
 
-    static TResult::TPtr MakePg(const NUdf::TPgTypeDescription& desc, const NUdf::IPgBuilder* pgBuilder, TType* type) {
-        Y_UNUSED(pgBuilder);
-        if (desc.PassByValue) {
-            return std::make_unique<TFixedSize<ui64, true>>(type);
-        } else {
-            return std::make_unique<TStringColumnDataExtractor<true>>(type);
-        }
+    static TResult::TPtr MakePg(const NUdf::TPgTypeDescription&, const NUdf::IPgBuilder*, TType*) {
+        MKQL_ENSURE(false, "PG types are not supported in scalar hash join");
     }
 
     template <bool IsNull>
@@ -687,6 +693,7 @@ public:
             auto* packer = InnerExtractors_[i];
             descr.DataSize = packer->GetElementSize();
             descr.SizeType = packer->GetElementSizeType();
+            descr.FloatingPoint = packer->IsFloatingPoint();
         }
 
         TupleLayout_ = NPackedTuple::TTupleLayout::Create(columnDescrs);

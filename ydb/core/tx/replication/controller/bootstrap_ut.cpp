@@ -5,6 +5,7 @@
 #include <ydb/core/testlib/tx_helpers.h>
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
+#include <ydb/core/tx/replication/ut_helpers/test_replication.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
 #include <ydb/library/aws_init/aws.h>
 #include <ydb/library/testlib/helpers.h>
@@ -21,6 +22,8 @@
 #include <util/generic/scope.h>
 #include <util/string/builder.h>
 #include <util/string/printf.h>
+
+#include <optional>
 
 namespace NKikimr::NReplication::NController {
 namespace {
@@ -234,6 +237,72 @@ Y_UNIT_TEST_SUITE(BootstrapImport) {
 }
 
 Y_UNIT_TEST_SUITE(AttachmentCompatibility) {
+    Y_UNIT_TEST_TWIN(ShouldRejectGlobalInitialScanWhenReplicaLeftByDrop, ByDirectory) {
+        // given
+        NTestHelpers::TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(false);
+        NTestHelpers::TTestEnv env(flags);
+        auto& runtime = env.GetRuntime();
+        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), runtime.Register(CreateReplicationService()));
+        auto client = NTestHelpers::CreateTableClient(env);
+        auto session = NTestHelpers::CreateTableSession(env, client);
+        const auto scheme = [&](const TString& query) {
+            const auto result = session.ExecuteSchemeQuery(query).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        const auto createQuery = [&](const char* name) {
+            const char* suffix = ByDirectory ? "" : "/t";
+            return Sprintf(R"(
+                CREATE ASYNC REPLICATION `/Root/%s` FOR `/Root/src%s` AS `/Root/copy%s`
+                WITH (CONNECTION_STRING="grpc://%s/?database=/Root", TOKEN="root@builtin", INITIAL_SCAN=TRUE,
+                    CONSISTENCY_LEVEL="GLOBAL", COMMIT_INTERVAL=Interval("PT1S"));
+            )", name, suffix, suffix, env.GetEndpoint().c_str());
+        };
+        const auto execute = [&](const TString& query) {
+            std::optional<NYdb::NTable::TDataQueryResult> result;
+            const auto status = client.RetryOperationSync([&](NYdb::NTable::TSession retrySession) {
+                result.emplace(retrySession.ExecuteDataQuery(query,
+                    NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync());
+                return NYdb::TStatus(*result);
+            });
+            UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+            return std::move(*result);
+        };
+        const auto read = [&](const TString& path) {
+            const auto result = execute("SELECT key, value FROM `" + path + "` ORDER BY key;");
+            return NYdb::FormatResultSetYson(result.GetResultSet(0));
+        };
+        const auto secondState = [&] {
+            NTestHelpers::TReplicationTestInfo info;
+            info.PathId = env.GetPathId("/Root/second");
+            info.ControllerId = env.GetDescription("/Root/second").GetPathDescription()
+                .GetReplicationDescription().GetControllerId();
+            return NTestHelpers::DescribeReplication(env, info)->Get()->Record.GetState();
+        };
+
+        UNIT_ASSERT_VALUES_EQUAL(env.MkDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+        scheme("CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        execute(R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "old"u), (2u, "old"u);)");
+        scheme(createQuery("first"));
+        const auto copied = read("/Root/src/t");
+        WaitFor([&] {
+            return env.GetDescription("/Root/copy/t").GetPathDescription().GetSelf().GetCreateFinished()
+                && read("/Root/copy/t") == copied;
+        }, "replica to match the source");
+        const auto copyId = env.GetPathId("/Root/copy/t");
+        scheme("DROP ASYNC REPLICATION `/Root/first`;");
+        execute(R"(DELETE FROM `/Root/src/t` WHERE key = 1u; UPSERT INTO `/Root/src/t` (key, value) VALUES (2u, "new"u);)");
+
+        // when
+        scheme(createQuery("second"));
+
+        // then
+        WaitFor([&] { return secondState().HasError(); }, "replication to reject the old replica");
+        UNIT_ASSERT_STRING_CONTAINS(secondState().GetError().ShortDebugString(), "owned by another replication");
+        UNIT_ASSERT_VALUES_EQUAL(env.GetPathId("/Root/copy/t"), copyId);
+        UNIT_ASSERT_VALUES_EQUAL(read("/Root/copy/t"), copied);
+    }
+
     Y_UNIT_TEST_TWIN(LegacyAttachingFailsValidationAndCanBeDropped, MissingConfig) {
         NTestHelpers::TEnv env;
         auto& runtime = env.GetRuntime();

@@ -2139,8 +2139,22 @@ private:
                     }
                     for (size_t j = 0; j < boundaries.Size(); ++j) {
                         TExprNode::TPtr keyNode = boundaries.Item(j).Ptr();
+                        const auto keyNodeType = keyNode->GetTypeAnn();
+                        if (keyNodeType->GetKind() == ETypeAnnotationKind::Null) {
+                            ctx.AddError(TIssue(ctx.GetPosition(keyNode->Pos()),
+                                "Partition at keys boundary can't be NULL"));
+                            return IGraphTransformer::TStatus::Error;
+                        }
+
+                        if (keyNodeType->GetKind() != ETypeAnnotationKind::Data) {
+                            TStringStream message;
+                            message << "Partition at keys boundary must be a constant literal of key column type, got type: " << *keyNodeType;
+                            ctx.AddError(TIssue(ctx.GetPosition(keyNode->Pos()), message.Str()));
+                            return IGraphTransformer::TStatus::Error;
+                        }
+
                         TString content(keyNode->Child(0)->Content());
-                        if (keyNode->GetTypeAnn()->Cast<TDataExprType>()->GetSlot() != keyTypes[j]->GetSlot()) {
+                        if (keyNodeType->Cast<TDataExprType>()->GetSlot() != keyTypes[j]->GetSlot()) {
                             if (TryConvertTo(keyNode, *keyTypes[j], ctx, Types) == TStatus::Error) {
                                 ctx.AddError(TIssue(ctx.GetPosition(keyNode->Pos()), TStringBuilder()
                                     << "Failed to convert value \"" << content

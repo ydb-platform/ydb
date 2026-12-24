@@ -94,11 +94,21 @@ bool IsValidTableKey(TConstArrayRef<TCell> cells, TConstArrayRef<NScheme::TTypeI
         return false;
     }
     for (size_t i = 0; i < keyTypes.size(); ++i) {
-        if (NScheme::HasUnexpectedValueSize(cells[i], keyTypes[i])) {
+        const auto& cell = cells[i];
+        const auto& type = keyTypes[i];
+        if (cell.IsNull()) {
+            continue;
+        }
+        if (NScheme::HasUnexpectedValueSize(cell, type)) {
             return false;
         }
-        if (!cells[i].IsNull() && keyTypes[i].GetTypeId() == NScheme::NTypeIds::Pg
-            && NPg::PgNativeBinaryValidate(cells[i].AsBuf(), keyTypes[i].GetPgTypeDesc()))
+        if (type.GetTypeId() == NScheme::NTypeIds::Bool
+            && cell.AsValue<ui8>() > 1)
+        {
+            return false;
+        }
+        if (type.GetTypeId() == NScheme::NTypeIds::Pg
+            && NPg::PgNativeBinaryValidate(cell.AsBuf(), type.GetPgTypeDesc()))
         {
             return false;
         }

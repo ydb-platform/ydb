@@ -540,19 +540,25 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
         settings.AppConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);
         TKikimrRunner kikimr(settings);
         auto client = kikimr.GetQueryClient();
+
+        // CREATE TEMP rejects an existing table with the same name and a different schema.
+        auto local = client.GetSession().GetValueSync().GetSession();
+        ExecDdl(local, "CREATE TEMP TABLE `/Root/UnsafeTruncateTable` (Key Uint64, PRIMARY KEY (Key));");
+
         auto permanent = client.GetSession().GetValueSync().GetSession();
         CreateAndFill(permanent);
         CheckTruncateCache(permanent, AutoCommit<true>(), false);
         RefillOneRow(permanent);
 
-        auto local = client.GetSession().GetValueSync().GetSession();
-        ExecDdl(local, "CREATE TEMP TABLE `/Root/UnsafeTruncateTable` (Key Uint64, PRIMARY KEY (Key));");
         auto insert = local.ExecuteQuery(R"(
             UPSERT INTO `/Root/UnsafeTruncateTable` (Key) VALUES (2u), (3u);
         )", NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         UNIT_ASSERT_C(insert.IsSuccess(), insert.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(CountRows(local), 2u);
         CheckTruncateCache(local, AutoCommit<true>(), false);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(local), 0u);
+        RefillOneRow(local);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(local), 1u);
         CheckTruncateCache(local, AutoCommit<true>(), false);
         UNIT_ASSERT_VALUES_EQUAL(CountRows(local), 0u);
         UNIT_ASSERT_VALUES_EQUAL(CountRows(permanent), 1u);

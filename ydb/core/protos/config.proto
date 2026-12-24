@@ -3046,6 +3046,7 @@ message THiveConfig {
     optional TBootAdmission OrdinaryInitialBoot = 108;
     optional TBootAdmission BackupInitialBoot = 109;
     optional uint32 RestartBootReservedPerNode = 110 [default = 1];
+    optional uint32 MaxDeleteTabletBatchSize = 105 [default = 32, (ParamDescription) = "Maximum number of tablet identities in one guarded delete request."];
     optional uint32 MaxCreateTabletBatchSize = 107 [default = 32, (ParamDescription) = "Maximum number of owner indices in a batched create-tablet request."];
     optional uint64 DataCenterChangeReactionPeriod = 91 [default = 300]; // seconds
     repeated THiveTabletAllowedMetrics DefaultTabletAllowedMetrics = 92;

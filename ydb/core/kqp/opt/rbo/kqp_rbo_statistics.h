@@ -4,6 +4,8 @@
 #include <ydb/core/kqp/opt/cbo/kqp_statistics.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 
+#include <optional>
+
 namespace NKikimr {
 namespace NKqp {
 
@@ -35,12 +37,9 @@ public:
     // grouping keys whose ID and global value provenance remain unchanged.
     TMappedIUs<ui32> HintRelations;
     ui32 ColumnsCount = 0;
-    // Ordered hash partitioning guaranteed for this operator's output. Empty
-    // means no partitioning is known. ComputeMetadata derives this from the
-    // current plan, including any shuffles that stage assignment will enforce.
-    // Parents and CBO can rely on it before stage assignment, whether or not
-    // a join has explicit LeftShuffleBy and RightShuffleBy requests.
-    TOrderedIUs<> ShuffledByColumns;
+    // nullopt means no known shuffle. An engaged list records the ordered
+    // shuffle keys, including [] for a gather, merge or broadcast.
+    std::optional<TOrderedIUs<>> ShuffledByColumns;
 
     TString ToString(ui32 printOptions, const TInfoUnitRegistry& registry);
 };

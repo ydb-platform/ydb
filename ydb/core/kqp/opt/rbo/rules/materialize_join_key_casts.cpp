@@ -20,11 +20,11 @@ bool CanReuseShuffle(const TOpJoin& join) {
     }
     const bool reuseLeft = left->Items().empty();
     const auto& metadata = (reuseLeft ? join.GetLeftInput() : join.GetRightInput())->Props.Metadata;
-    if (!metadata) {
+    if (!metadata || !metadata->ShuffledByColumns) {
         return false;
     }
-    const auto& lhs = (reuseLeft ? metadata->ShuffledByColumns : *left).Items();
-    const auto& rhs = (reuseLeft ? *right : metadata->ShuffledByColumns).Items();
+    const auto& lhs = (reuseLeft ? *metadata->ShuffledByColumns : *left).Items();
+    const auto& rhs = (reuseLeft ? *right : *metadata->ShuffledByColumns).Items();
     if (lhs.empty() || lhs.size() != rhs.size()) {
         return false;
     }

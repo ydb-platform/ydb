@@ -28,9 +28,9 @@ bool ReferencesUnresolvedSubplan(const TExpression& expr, const TPlanProps& prop
 // Positions correspond; preserved input partitioning may use a different order or subset.
 TOrderedIUs<> GetAggregateInputShuffle(const TOpAggregate& aggregate);
 TOrderedIUs<> GetAggregateOutputShuffle(const TOpAggregate& aggregate);
-TOrderedIUs<> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const TRBOContext& ctx);
+std::optional<TOrderedIUs<>> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const TRBOContext& ctx);
 // Translate an actual input partitioning to the grouping columns exposed by the aggregate.
-TOrderedIUs<> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const TOrderedIUs<>& shuffledBy);
+std::optional<TOrderedIUs<>> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const std::optional<TOrderedIUs<>>& shuffledBy);
 bool CanEliminateAggregateShuffle(const TOpAggregate& aggregate, const TRBOContext& ctx);
 
 void AddConstantJoinKeys(TOpJoin& join, bool match, TRBOContext& ctx, TPlanProps& props);

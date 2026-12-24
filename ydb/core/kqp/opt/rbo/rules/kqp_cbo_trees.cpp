@@ -291,11 +291,11 @@ TShuffleEliminationContext BuildShuffleEliminationContext(
         }
         const auto& metadata = *leaf.Op->Props.Metadata;
 
-        if (!metadata.ShuffledByColumns.Items().empty()) {
+        if (metadata.ShuffledByColumns && !metadata.ShuffledByColumns->Items().empty()) {
             auto& shuffledBy = resolvedLeafShufflings[i];
-            shuffledBy.reserve(metadata.ShuffledByColumns.Items().size());
+            shuffledBy.reserve(metadata.ShuffledByColumns->Items().size());
             bool allShufflingColumnsResolved = true;
-            for (const auto col : metadata.ShuffledByColumns.Items()) {
+            for (const auto col : metadata.ShuffledByColumns->Items()) {
                 if (leaf.Op->GetOutputIUs().Contains(col)) {
                     shuffledBy.push_back(MakeCBOColumn(leaf.RelationName, col));
                 } else {

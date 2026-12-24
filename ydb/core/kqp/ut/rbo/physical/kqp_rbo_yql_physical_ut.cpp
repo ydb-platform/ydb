@@ -891,13 +891,13 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         const auto leftKey = f.Id("leftKey"), rightKey = f.Id("rightKey");
         struct TCase {
             TString Kind;
-            TOrderedIUs<> Expected;
+            std::optional<TOrderedIUs<>> Expected;
         };
         for (const auto& testCase : TVector<TCase>{
-                {"Left", {leftKey}},
-                {"Right", {rightKey}},
-                {"Full", {}},
-                {"Exclusion", {}}}) {
+                {"Left", TOrderedIUs<>{leftKey}},
+                {"Right", TOrderedIUs<>{rightKey}},
+                {"Full", std::nullopt},
+                {"Exclusion", std::nullopt}}) {
             auto left = f.Read({leftKey});
             auto right = f.Read({rightKey});
             left->Props.Metadata.emplace().ColumnsCount = 1;
@@ -915,16 +915,17 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         const auto id = f.Id(), k = f.Id(), intermediateId = f.Id(), intermediateK = f.Id();
         struct TCase {
             bool Enabled;
-            TOrderedIUs<> ShuffledBy, Keys, Expected;
+            TOrderedIUs<> ShuffledBy, Keys;
+            std::optional<TOrderedIUs<>> Expected;
         };
         for (const auto& testCase : TVector<TCase>{
-                {true, {id}, {id}, {intermediateId}},
-                {true, {id}, {id, k}, {intermediateId}},
-                {true, {k, id}, {id, k}, {intermediateK, intermediateId}},
-                {true, {id, k}, {id}, {}},
-                {true, {}, {id}, {}},
-                {false, {id}, {id}, {}},
-                {false, {k, id}, {id, k}, {}}}) {
+                {true, {id}, {id}, TOrderedIUs<>{intermediateId}},
+                {true, {id}, {id, k}, TOrderedIUs<>{intermediateId}},
+                {true, {k, id}, {id, k}, TOrderedIUs<>{intermediateK, intermediateId}},
+                {true, {id, k}, {id}, std::nullopt},
+                {true, {}, {id}, std::nullopt},
+                {false, {id}, {id}, std::nullopt},
+                {false, {k, id}, {id, k}, std::nullopt}}) {
             f.Props.ColumnLineage.Clear();
             f.Config->OptShuffleElimination = testCase.Enabled;
             auto read = f.Read({id, k});
@@ -945,7 +946,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             auto finalAggregate = MakeIntrusive<TOpAggregate>(std::move(aggregate), std::move(finalTraits),
                 std::move(finalKeys), EOpPhase::Final, true, f.Pos);
             finalAggregate->ComputeMetadata(f.RboCtx, f.Props);
-            const auto expectedFinal = testCase.Expected.Items().empty() ? testCase.Keys : testCase.ShuffledBy;
+            const auto expectedFinal = testCase.Expected ? testCase.ShuffledBy : testCase.Keys;
             UNIT_ASSERT(finalAggregate->Props.Metadata->ShuffledByColumns == expectedFinal);
         }
     }
@@ -956,19 +957,20 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         struct TCase {
             bool Enabled;
             EOpPhase Phase;
-            TOrderedIUs<> ShuffledBy, Keys, Expected;
+            TOrderedIUs<> ShuffledBy, Keys;
+            std::optional<TOrderedIUs<>> Expected;
             bool EliminateShuffle;
         };
         for (const auto& testCase : TVector<TCase>{
-                {true, EOpPhase::Undefined, {payload}, {k, id}, {k, id}, false},
-                {true, EOpPhase::Final, {}, {k, id}, {k, id}, false},
-                {true, EOpPhase::Intermediate, {payload}, {k, id}, {}, false},
-                {true, EOpPhase::Undefined, {k}, {id, k}, {k}, true},
-                {true, EOpPhase::Final, {k}, {id, k}, {k}, true},
-                {true, EOpPhase::Intermediate, {k}, {id, k}, {k}, true},
-                {true, EOpPhase::Final, {k}, {}, {}, false},
-                {false, EOpPhase::Undefined, {}, {id}, {id}, false},
-                {false, EOpPhase::Final, {k, id}, {id, k}, {id, k}, false}}) {
+                {true, EOpPhase::Undefined, {payload}, {k, id}, TOrderedIUs<>{k, id}, false},
+                {true, EOpPhase::Final, {}, {k, id}, TOrderedIUs<>{k, id}, false},
+                {true, EOpPhase::Intermediate, {payload}, {k, id}, std::nullopt, false},
+                {true, EOpPhase::Undefined, {k}, {id, k}, TOrderedIUs<>{k}, true},
+                {true, EOpPhase::Final, {k}, {id, k}, TOrderedIUs<>{k}, true},
+                {true, EOpPhase::Intermediate, {k}, {id, k}, TOrderedIUs<>{k}, true},
+                {true, EOpPhase::Final, {k}, {}, TOrderedIUs<>{}, false},
+                {false, EOpPhase::Undefined, {}, {id}, TOrderedIUs<>{id}, false},
+                {false, EOpPhase::Final, {k, id}, {id, k}, TOrderedIUs<>{id, k}, false}}) {
             f.Props.ColumnLineage.Clear();
             f.Config->OptShuffleElimination = testCase.Enabled;
             auto read = f.Read({id, k, payload});
@@ -1088,7 +1090,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 UNIT_ASSERT_VALUES_EQUAL(after.size(), 1);
                 UNIT_ASSERT(IsConnection<TMapConnection>(after.front()->Connection()));
             } else {
-                UNIT_ASSERT(agg->Props.Metadata->ShuffledByColumns.Items().empty());
+                UNIT_ASSERT(!agg->Props.Metadata->ShuffledByColumns);
                 UNIT_ASSERT(IsConnection<TShuffleConnection>(connections.front()->Connection()));
             }
         }

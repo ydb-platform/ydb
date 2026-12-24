@@ -197,6 +197,10 @@ bool IsConnection(const TConnection& connection) {
     return dynamic_cast<const T*>(&connection);
 }
 
+inline bool PreservesPartitioning(const TConnection& connection) {
+    return IsConnection<TMapConnection>(connection) || IsConnection<TStreamLookupConnection>(connection);
+}
+
 // Stage IDs are unique within an allocator; graphs sharing an allocator therefore
 // have disjoint stage IDs. Edge IDs are local to one graph and are a distinct type.
 using TStageId = ui32;

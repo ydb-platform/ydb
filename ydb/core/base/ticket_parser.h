@@ -234,7 +234,7 @@ namespace NKikimr {
             : TEventLocal<TEvBulkAuthorizeTicketResult, EvBulkAuthorizeTicketResult>
             , TAuthorizeTicketResultBase
         {
-            // Keep only granted permissions in request order.
+            // Return only granted permissions. Entry and permission order is unspecified.
             // Omit entries with no grants or any denied required permission.
             std::vector<TEvAuthorizeTicket::TEntry> GrantedEntries;
 

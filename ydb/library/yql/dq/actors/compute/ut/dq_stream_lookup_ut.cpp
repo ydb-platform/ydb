@@ -1,0 +1,219 @@
+#include <library/cpp/testing/unittest/registar.h>
+
+#include <ydb/library/actors/testlib/test_runtime.h>
+#include <ydb/library/yql/dq/actors/compute/dq_compute_actor_async_io_factory.h>
+#include <ydb/library/yql/dq/actors/input_transforms/dq_input_transform_lookup.h>
+#include <ydb/library/yql/dq/proto/dq_tasks.pb.h>
+
+#include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
+#include <yql/essentials/minikql/mkql_node_serialization.h>
+#include <yql/essentials/minikql/mkql_node_builder.h>
+
+namespace NYql::NDq {
+namespace {
+
+using namespace NKikimr::NMiniKQL;
+using namespace NActors;
+
+class TInput : public NUdf::TBoxedValue {
+public:
+    explicit TInput(const THolderFactory& factory)
+        : Factory(factory)
+    {}
+
+    NUdf::TUnboxedValue Row(i32 value) const {
+        NUdf::TUnboxedValue* items;
+        auto row = Factory.CreateDirectArrayHolder(1, items);
+        items[0] = NUdf::TUnboxedValuePod(value);
+        return row;
+    }
+
+    NUdf::EFetchStatus Fetch(NUdf::TUnboxedValue& row) override {
+        if (Keys.empty()) {
+            return NUdf::EFetchStatus::Yield;
+        }
+        row = Row(Keys.front());
+        Keys.pop_front();
+        return NUdf::EFetchStatus::Ok;
+    }
+
+    const THolderFactory& Factory;
+    std::deque<i32> Keys;
+};
+
+// A wakeup is a fence on the lookup mailbox. After its acknowledgement the
+// test can inspect all requests from a poll, including the absence of a request.
+class TLookup : public TActor<TLookup>, public IDqAsyncLookupSource {
+public:
+    TLookup()
+        : TActor(&TLookup::ReceiveEvent)
+    {}
+
+    size_t GetMaxSupportedKeysInRequest() const override { return 100; }
+    size_t GetMaxSupportedFullscanRequest() const override { return 100; }
+    void AsyncLookup(std::weak_ptr<TUnboxedValueMap>) override { Y_ABORT(); }
+
+    STFUNC(ReceiveEvent) {
+        switch (ev->GetTypeRewrite()) {
+            case TEvLookupRequest::EventType:
+                Requests.push_back(ev->Release<TEvLookupRequest>());
+                break;
+            case TEvents::TEvWakeup::EventType:
+                Send(ev->Sender, new TEvents::TEvWakeup());
+                break;
+            default:
+                Y_ABORT();
+        }
+    }
+
+    TVector<THolder<TEvLookupRequest>> Requests;
+};
+
+struct TLookupTest {
+    std::shared_ptr<TScopedAlloc> Alloc = std::make_shared<TScopedAlloc>(__LOCATION__);
+    TTypeEnvironment Env{*Alloc};
+    TMemoryUsageHolder Memory{"lookup"};
+    THolderFactory Factory{Alloc->Ref(), Memory};
+    TInput* Input = new TInput(Factory);
+    TLookup* Source = nullptr;
+    TIntrusivePtr<TDqAsyncIoFactory> Io = MakeIntrusive<TDqAsyncIoFactory>();
+    TTestActorRuntimeBase Runtime;
+    TActorId Edge;
+    TActorId TransformId;
+    IDqComputeActorAsyncInput* Transform = nullptr;
+
+    explicit TLookupTest(ui32 limit) {
+        Runtime.Initialize();
+        Runtime.SetDispatchTimeout(TDuration::Seconds(5));
+        Edge = Runtime.AllocateEdgeActor();
+        Io->RegisterLookupSource("controlled", [this](IDqAsyncIoFactory::TLookupSourceArguments&&) {
+            Source = new TLookup();
+            return std::pair{Source, Source};
+        });
+
+        auto* type = TDataType::Create(NUdf::TDataType<i32>::Id, Env);
+        auto* input = TStructTypeBuilder(Env).Add("k", type).Build();
+        auto* right = TStructTypeBuilder(Env).Add("k", type).Add("v", type).Build();
+        auto* output = TStructTypeBuilder(Env).Add("l.k", type).Add("r.v", TOptionalType::Create(type, Env)).Build();
+        NDqProto::TDqInputTransformLookupSettings settings;
+        settings.SetLeftLabel("l");
+        settings.SetRightLabel("r");
+        settings.SetJoinType("Left");
+        settings.AddLeftJoinKeyNames("k");
+        settings.AddRightJoinKeyNames("k");
+        settings.SetIsMultiMatches(true);
+        settings.SetCacheLimit(10);
+        settings.SetCacheTtlSeconds(300);
+        settings.SetMaxDelayedRows(10);
+        settings.SetFullscanLimit(limit);
+        settings.MutableRightSource()->SetProviderName("controlled");
+        settings.MutableRightSource()->SetSerializedRowType(SerializeNode(right, Env));
+        settings.SetNarrowInputRowType(SerializeNode(input, Env));
+        settings.SetNarrowOutputRowType(SerializeNode(output, Env));
+        NDqProto::TTaskInput desc;
+        desc.MutableTransform()->SetInputType(settings.GetNarrowInputRowType());
+        desc.MutableTransform()->SetOutputType(settings.GetNarrowOutputRowType());
+        const THashMap<TString, TString> params;
+        auto [transform, actor] = CreateInputTransformStreamLookup(Io.Get(), std::move(settings), {
+            .InputDesc = desc, .InputIndex = 0, .StatsLevel = TCollectStatsLevel::None,
+            .TxId = ui64{1}, .TaskId = 1, .TransformInput = NUdf::TUnboxedValuePod(Input),
+            .SecureParams = params, .TaskParams = params, .ComputeActorId = Edge, .TaskCounters = {},
+            .TypeEnv = Env, .HolderFactory = Factory, .Alloc = Alloc, .TraceId = {},
+        });
+        Transform = transform;
+        TransformId = Runtime.Register(actor);
+    }
+
+    // Payloads in these tests are positive. Zero denotes an unmatched row.
+    using TRows = TVector<std::pair<i32, i32>>;
+
+    TRows Poll() {
+        auto rows = Runtime.RunCall([&] {
+            TRows result;
+            TUnboxedValueBatch batch;
+            bool finished = false;
+            TMaybe<TInstant> watermark;
+            Transform->GetAsyncInputData(batch, watermark, finished, 1024);
+            batch.ForEachRow([&](const NUdf::TUnboxedValue& row) {
+                auto value = row.GetElement(1);
+                result.emplace_back(row.GetElement(0).Get<i32>(), value ? value.Get<i32>() : 0);
+            });
+            return result;
+        });
+        Runtime.Send(Source->SelfId(), Edge, new TEvents::TEvWakeup(), 0, true);
+        UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvents::TEvWakeup>(Edge, TDuration::Seconds(5)));
+        return rows;
+    }
+
+    void Reply(ui32 limit, i32 key, const TVector<i32>& values) {
+        auto& pending = Source->Requests;
+        auto it = FindIf(pending, [limit](const auto& req) { return req->FullscanLimit == limit; });
+        UNIT_ASSERT_C(it != pending.end(), "Missing request with limit " << limit);
+        auto request = (*it)->Request.lock();
+        UNIT_ASSERT(request);
+        auto k = Input->Row(key);
+        if (limit) {
+            UNIT_ASSERT(request->empty());
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(request->size(), 1);
+            UNIT_ASSERT(request->contains(k));
+        }
+        if (!values.empty()) {
+            NUdf::TUnboxedValue* items;
+            auto list = Factory.CreateDirectArrayHolder(values.size(), items);
+            for (i32 value : values) {
+                *items++ = Input->Row(value);
+            }
+            (*request)[k] = std::move(list);
+        }
+        pending.erase(it);
+        Runtime.Send(TransformId, Source->SelfId(),
+            new IDqAsyncLookupSource::TEvLookupResult(request, values.size(), limit));
+    }
+};
+
+} // namespace
+
+Y_UNIT_TEST_SUITE(DqStreamLookup) {
+    Y_UNIT_TEST(FullscanBoundary) {
+        for (ui32 limit : {2, 3, 4}) {
+            for (bool scanFirst : {false, true}) {
+                for (bool empty : {false, true}) {
+                    TLookupTest test(limit);
+                    const TVector<i32> values = empty ? TVector<i32>{} : TVector<i32>{11, 12, 13};
+                    const TVector<i32> scan(values.begin(), values.begin() + Min<size_t>(limit, values.size()));
+                    test.Input->Keys = {1};
+                    UNIT_ASSERT(test.Poll().empty());
+                    UNIT_ASSERT_VALUES_EQUAL(test.Source->Requests.size(), 2);
+                    if (scanFirst) {
+                        test.Reply(limit, 1, scan);
+                    } else {
+                        test.Reply(0, 1, values);
+                    }
+                    // The limit counts rows, even though the result map has only one key.
+                    const bool complete = values.size() < limit;
+                    const TLookupTest::TRows expected = empty
+                        ? TLookupTest::TRows{{1, 0}}
+                        : TLookupTest::TRows{{1, 11}, {1, 12}, {1, 13}};
+                    const bool ready = !scanFirst || complete;
+                    UNIT_ASSERT_VALUES_EQUAL(test.Poll(), ready ? expected : TLookupTest::TRows{});
+                    if (scanFirst) {
+                        test.Reply(0, 1, values);
+                    } else {
+                        test.Reply(limit, 1, scan);
+                    }
+                    UNIT_ASSERT_VALUES_EQUAL(test.Poll(), ready ? TLookupTest::TRows{} : expected);
+                    test.Input->Keys = {2};
+                    if (!complete) {
+                        UNIT_ASSERT_C(test.Poll().empty(), "Incomplete scan reused at limit " << limit);
+                        test.Reply(0, 2, {});
+                    }
+                    UNIT_ASSERT_VALUES_EQUAL(test.Poll(), (TLookupTest::TRows{{2, 0}}));
+                    UNIT_ASSERT(test.Source->Requests.empty());
+                }
+            }
+        }
+    }
+}
+
+} // namespace NYql::NDq

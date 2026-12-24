@@ -27,8 +27,7 @@ from ydb.tests.functional.replication.migration_and_switchover.fixtures import (
 from ydb.tests.library.common.msgbus_types import SchemeStatus
 from ydb.tests.library.common.wait_for import wait_for
 
-TABLE_DIRECTORY = "tables"
-TABLES = (f"{TABLE_DIRECTORY}/items", f"{TABLE_DIRECTORY}/audit")
+TABLES = ("items", "audit")
 TOPIC = "events"
 CONSUMER = "app"
 TTL_TABLE = "ttl_items"
@@ -53,8 +52,7 @@ def path_id(description):
 
 
 def create_replication(pool, path, source_endpoint, source, destination, bootstrap):
-    targets = (f"`{source}/{TABLE_DIRECTORY}` AS `{destination}/{TABLE_DIRECTORY}`, "
-               f"`{source}/{TOPIC}` AS `{destination}/{TOPIC}`")
+    targets = ", ".join(f"`{source}/{name}` AS `{destination}/{name}`" for name in (*TABLES, TOPIC))
     connection = json.dumps(f"grpc://{source_endpoint}/?database={source}")
     query(
         pool,
@@ -101,8 +99,6 @@ class TestRotateReplication(unittest.TestCase):
         self.source_channel = stack.enter_context(grpc.insecure_channel(self.source_endpoint))
         self.destination_channel = stack.enter_context(grpc.insecure_channel(self.destination_endpoint))
 
-        self.source_driver.scheme_client.make_directory(f"{SOURCE}/{TABLE_DIRECTORY}")
-        self.destination_driver.scheme_client.make_directory(f"{DESTINATION}/{TABLE_DIRECTORY}")
         for table in TABLES:
             query(self.source, f"CREATE TABLE `{table}` (id Uint64 NOT NULL, PRIMARY KEY (id));")
         query(self.source, f"CREATE TOPIC `{TOPIC}` (CONSUMER `{CONSUMER}` WITH (REPLICATE_OFFSETS = TRUE));")

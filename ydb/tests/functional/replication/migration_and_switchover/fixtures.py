@@ -29,15 +29,12 @@ NO_RETRIES = ydb.RetrySettings(max_retries=0, max_session_acquire_timeout=RPC_TI
 
 
 @contextmanager
-def database(
-    path, *, ttl_run_interval=None, extra_feature_flags=(), extra_grpc_services=(), query_service_config=None
-):
+def database(path, *, ttl_run_interval=None, extra_feature_flags=()):
     config = KikimrConfigGenerator(
         nodes=1,
         erasure=Erasure.NONE,
         default_clusteradmin=ADMIN,
-        extra_grpc_services=["replication", *extra_grpc_services],
-        query_service_config=query_service_config,
+        extra_grpc_services=["replication"],
         extra_feature_flags=[
             "enable_async_replication_schema_changes",
             "enable_topic_replication",
@@ -76,16 +73,15 @@ def query(pool, sql, *, timeout=RPC_TIMEOUT):
     )
 
 
-def wait_for_cms_operation(channel, operation, *, database_path=None):
+def wait_for_cms_operation(channel, operation):
     operations = ydb_operation_v1_pb2_grpc.OperationServiceStub(channel)
-    metadata = AUTH if database_path is None else AUTH + (("x-ydb-database", database_path),)
 
     def finished():
         nonlocal operation
         if not operation.ready:
             assert operation.id, operation
             operation = operations.GetOperation(
-                ydb_operation_pb2.GetOperationRequest(id=operation.id), metadata=metadata, timeout=RPC_TIMEOUT
+                ydb_operation_pb2.GetOperationRequest(id=operation.id), metadata=AUTH, timeout=RPC_TIMEOUT
             ).operation
         return operation.ready
 
@@ -169,9 +165,7 @@ def replication_consumers(items, topic_paths):
         if item.source_path in topic_paths:
             yield item.source_path, item.source_changefeed_name
         else:
-            # Secondary index targets can report the parent index in source_path.
-            table_path = SOURCE + item.destination_path.removeprefix(DESTINATION)
-            yield f"{table_path}/{item.source_changefeed_name}", "replicationConsumer"
+            yield f"{item.source_path}/{item.source_changefeed_name}", "replicationConsumer"
 
 
 def wait_for_replication_commits(driver, consumers):

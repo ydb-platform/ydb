@@ -32,7 +32,6 @@ REPLICATOR = "replicator@builtin"
 TABLE = f"{SOURCE}/items"
 TOPIC = f"{SOURCE}/events"
 APP_CONSUMER = "app"
-MANUAL_FEED = "manual_feed"
 TTL_TABLE = "ttl_items"
 
 
@@ -50,13 +49,9 @@ class TestDropReplication(unittest.TestCase):
         self.destination_channel = stack.enter_context(grpc.insecure_channel(destination_endpoint))
 
         query(self.source, "CREATE TABLE items (id Uint64 NOT NULL, PRIMARY KEY (id));")
-        query(
-            self.source,
-            f"ALTER TABLE items ADD CHANGEFEED `{MANUAL_FEED}` WITH (MODE = 'UPDATES', FORMAT = 'JSON');",
-        )
         query(self.source, f"CREATE TOPIC events (CONSUMER `{APP_CONSUMER}`);")
         query(self.source, "UPSERT INTO items (id) VALUES (1u);")
-        self.assertEqual(self.source_changefeeds(), {MANUAL_FEED})
+        self.assertFalse(self.source_changefeeds())
         self.assertEqual(self.source_consumers(), {APP_CONSUMER})
 
         query(
@@ -78,7 +73,7 @@ class TestDropReplication(unittest.TestCase):
             'CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE);',
         )
         self.assertTrue(wait_for(self.replication_ready, timeout_seconds=TIMEOUT), "Replication did not initialize")
-        (self.replication_feed,) = self.source_changefeeds() - {MANUAL_FEED}
+        (self.replication_feed,) = self.source_changefeeds()
         (self.replication_consumer,) = self.source_consumers() - {APP_CONSUMER}
         self.cdc_topic = f"{TABLE}/{self.replication_feed}"
         self.source_driver.topic_client.describe_topic(self.cdc_topic)
@@ -134,7 +129,7 @@ class TestDropReplication(unittest.TestCase):
     def test_drop_cleans_source_after_replication_completion(self):
         self.complete_replication()
         self.drop_replication()
-        self.assertEqual(self.source_changefeeds(), {MANUAL_FEED})
+        self.assertFalse(self.source_changefeeds())
         with self.assertRaises((ydb.SchemeError, ydb.NotFound)):
             self.source_driver.topic_client.describe_topic(self.cdc_topic)
         self.assertEqual(self.source_consumers(), {APP_CONSUMER})
@@ -153,7 +148,7 @@ class TestDropReplication(unittest.TestCase):
         self.complete_replication()
         self.drop_replication(force=True)
 
-        self.assertEqual(self.source_changefeeds(), {MANUAL_FEED, self.replication_feed})
+        self.assertEqual(self.source_changefeeds(), {self.replication_feed})
         self.source_driver.topic_client.describe_topic(self.cdc_topic)
         self.assertEqual(self.source_consumers(), {APP_CONSUMER, self.replication_consumer})
         with self.assertRaisesRegex(ydb.PreconditionFailed, WRITES_DISABLED):

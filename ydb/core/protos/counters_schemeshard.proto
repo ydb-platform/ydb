@@ -323,6 +323,7 @@ enum ESimpleCounters {
     COUNTER_IN_FLIGHT_OPS_TxPrepareVectorIndex = 247 [(CounterOpts) = {Name: "InFlightOps/PrepareVectorIndex"}];
     COUNTER_PREPARE_COPY_PENDING_METADATA = 248 [(CounterOpts) = {Name: "PrepareCopyTable/PendingMetadata"}];
     COUNTER_BACKUP_CREATE_BATCHES_IN_FLIGHT = 249 [(CounterOpts) = {Name: "BackupCreate/RequestsInFlight"}];
+    COUNTER_PREPARE_COPY_WAITING_BOOT = 250 [(CounterOpts) = {Name: "PrepareCopyTable/WaitingForBoot"}];
 }
 
 enum ECumulativeCounters {
@@ -552,6 +553,8 @@ enum ECumulativeCounters {
     COUNTER_BACKUP_CREATE_BATCHES = 158 [(CounterOpts) = {Name: "BackupCreate/RequestsSent"}];
     COUNTER_BACKUP_CREATE_ITEMS = 159 [(CounterOpts) = {Name: "BackupCreate/ItemsSent"}];
     COUNTER_BACKUP_CREATE_SPARSE_BATCHES = 160 [(CounterOpts) = {Name: "BackupCreate/SparseRequests"}];
+    COUNTER_PREPARE_COPY_READY = 161 [(CounterOpts) = {Name: "PrepareCopyTable/Ready"}];
+    COUNTER_PREPARE_COPY_BOOT_CHECKS = 162 [(CounterOpts) = {Name: "PrepareCopyTable/BootChecks"}];
 }
 
 enum EPercentileCounters {

@@ -42,7 +42,7 @@ class YmqRollingUpdateBase(RollingUpgradeAndDowngradeFixture):
             use_in_memory_pdisks=kwargs.pop("use_in_memory_pdisks", False),
             extra_feature_flags=extra_feature_flags,
             disabled_feature_flags=disabled_feature_flags,
-            table_service_config=prepare_table_service_config(kwargs.pop("table_service_config", {})),
+            table_service_config=prepare_table_service_config(kwargs.pop("table_service_config", {}), self.versions),
             **kwargs,
         )
         self.config.yaml_config["sqs_config"]["root"] = SQS_ROOT

@@ -86,7 +86,8 @@ def measure(events, sdk, step, target=None):
             continue
         if not enabled and action == "switch" and send["hash"]:
             continue
-        row.update(hold_s=None, request_s=None, next_rpc=None, pid=reply["pid"], rpc=reply["rpc"], endpoints=reply["endpoints"],
+        row.update(hold_s=None, request_s=None, next_rpc=None, pid=reply["pid"],
+                   rpc=reply["rpc"], endpoints=reply["endpoints"],
                    hash=reply["hash"], recv_s=elapsed(mark, reply),
                    rpc_s=elapsed(send, reply), sent_hash=send["hash"])
         if send["hash"] and send["ns"] < mark["ns"]:
@@ -121,16 +122,18 @@ def confirmed(row):
 
 def phase(events, sdks, step):
     rows = [measure(events, sdk, step) for sdk in sdks]
-    if all(map(confirmed, rows)) and len({tuple(row["endpoints"]) for row in rows}) > 1:
-        # A rollout may expose intermediate lists. Measure arrival at the common list.
-        marks = [e for e in events if e["kind"] == "mark"]
-        stop = marks[step + 1]["ns"] if step + 1 < len(marks) else float("inf")
-        latest = {}
-        for event in events:
-            if event["kind"] == "recv" and event["ns"] < stop:
-                latest[event["sdk"]] = event["endpoints"]
-        if len({tuple(value) for value in latest.values()}) == 1:
-            return [measure(events, sdk, step, latest[sdk]) for sdk in sdks]
+    if not all(map(confirmed, rows)):
+        return rows
+    # A rollout may expose intermediate lists. Measure arrival at the common list.
+    marks = [e for e in events if e["kind"] == "mark"]
+    stop = marks[step + 1]["ns"] if step + 1 < len(marks) else float("inf")
+    latest = {}
+    for event in events:
+        if event["kind"] == "recv" and event["ns"] < stop:
+            latest[event["sdk"]] = event["endpoints"]
+    if len({tuple(value) for value in latest.values()}) > 1:
         for row in rows:
             row["result"] = "списки SDK различаются"
+    elif any(row["endpoints"] != latest[row["sdk"]] for row in rows):
+        return [measure(events, sdk, step, latest[sdk]) for sdk in sdks]
     return rows

@@ -22,6 +22,22 @@ def route(row):
     return "обычный запрос"
 
 
+def comparison(sdks, rows):
+    switches = [step for step, (action, _, _) in enumerate(PLAN) if action == "switch"]
+    by_step = {(r["step"], r["sdk"]): r for r in rows}
+    parts = ["""<section><h2>Получение изменённого списка, с</h2>
+<table><tr><th>SDK</th><th>A → B · ON</th><th>B → A · OFF</th>
+<th>A → B · ON</th><th>B → A · ON</th><th>Ответов на начатый long poll</th></tr>"""]
+    for sdk in sdks:
+        samples = [by_step[step, sdk] for step in switches]
+        direct = sum(confirmed(r) and r["enabled"] and r.get("pending_rpc") == r.get("rpc")
+                     for r in samples)
+        cells = "".join(f"<td>{seconds(r['recv_s']) if confirmed(r) else '—'}</td>" for r in samples)
+        parts.append(f"<tr><td>{escape(sdk)}</td>{cells}<td>{direct} из 3</td></tr>")
+    parts.append("</table></section>")
+    return "".join(parts)
+
+
 def html_report(meta, rows, events, description, issues):
     mode = "Локальная имитация · TLS" if meta["mode"] == "local" else "Стенд · TLS"
     parts = [f"""<!doctype html><html lang="ru"><meta charset="utf-8">
@@ -48,9 +64,10 @@ code,pre{{overflow-wrap:anywhere;white-space:pre-wrap}}pre{{font-size:13px}}.bar
     if meta["mode"] == "local":
         parts.append("<p>Использованы настоящие драйверы и локальный имитатор DiscoveryService. Задержки на реальном стенде измеряются отдельно.</p>")
     else:
-        parts.append("<p>Метки ставит оператор. Во время замера входят действия оператора, применение настроек и сеть.</p>")
+        parts.append("<p>Время отсчитывается от нажатия Enter. В него входят действия оператора, применение настроек и сеть.</p>")
     marks = [e for e in events if e["kind"] == "mark"]
     parts.append("<p>" + " · ".join(f"{escape(s)} {escape(v)}" for s, v in meta["versions"].items()) + "</p>")
+    parts.append(comparison(meta["versions"], rows))
     for step, (_, _, name) in enumerate(PLAN):
         items = [r for r in rows if r["step"] == step]
         scale = max([0.000001] + [r["request_s"] or r["recv_s"] or 0 for r in items])
@@ -87,10 +104,13 @@ def generate(path):
     events = [json.loads(line) for line in (path / "events.jsonl").read_text().splitlines()]
     meta = events[0]
     sdks = meta["versions"]
-    rows = [r for step in range(len(PLAN)) for r in phase(events, sdks, step)]
     finished = any(e["kind"] == "complete" for e in events)
     stop = next((e["ns"] for e in events if e["kind"] == "stop"), float("inf"))
-    issues = [e for e in events if e["kind"] in ("error", "reader_error") and e["ns"] < stop]
+    observed = [e for e in events if e["ns"] < stop]
+    rows = [r for step in range(len(PLAN)) for r in phase(observed, sdks, step)]
+    issues = [e for e in observed if e["kind"] in ("error", "reader_error")]
+    polls = {(e["sdk"], e["rpc"]) for e in observed if e["kind"] == "send" and e["hash"]}
+    deadlines = [e for e in issues if e["error"] == "grpc/4" and (e["sdk"], e["rpc"]) in polls]
     for sdk in sdks:
         starts = [e["pid"] for e in events if e.get("sdk") == sdk and e["kind"] == "start"]
         exits = [e for e in events if e.get("sdk") == sdk and e["kind"] == "exit"]
@@ -99,8 +119,9 @@ def generate(path):
     count = sum(map(confirmed, rows))
     complete = finished and count == len(rows)
     description = ("Сценарий завершён" if complete else "Недостаточно данных или прогон прерван")
-    description += f" · подтверждено {count} из {len(rows)} наблюдений · ошибки RPC до остановки {len(issues)}"
-    summary = dict(run=meta, complete=complete, measurements=rows, errors=issues)
+    description += f" · подтверждено {count} из {len(rows)} наблюдений"
+    description += f" · дедлайны long poll {len(deadlines)} · другие ошибки {len(issues) - len(deadlines)}"
+    summary = dict(run=meta, complete=complete, measurements=rows, errors=issues, long_poll_deadlines=len(deadlines))
     (path / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
     fields = ["step", "action", "enabled", "sdk", "pid", "result", "recv_s", "request_s", "hold_s",
               "rpc_s", "pending_rpc", "rpc", "next_rpc", "sent_hash", "hash", "before", "endpoints"]

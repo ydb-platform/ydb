@@ -12,6 +12,7 @@ Python 3.12 with venv or uv. From this directory in a YDB checkout, run
 
 ```sh
 ./build.sh
+.venv/bin/python -m unittest test_evidence
 ./probe local
 ```
 
@@ -65,7 +66,8 @@ report, run `./probe report runs/<run-directory>`.
   time to the next request echoing the returned hash, including an empty hash
   on disable. A periodic switch has no hash acknowledgement.
 * `hold_s` is the time a conditional RPC was already outstanding at the mark.
-  `rpc_s` is the entire RPC duration. Check the request hash and any errors to
+  `rpc_s` is the entire RPC duration. Compare `pending_rpc` (the long poll at
+  the mark) with `rpc` (the call that delivered the new list). Check the request hash and any errors to
   distinguish a parked response from fallback to a full refresh.
 * The collector timestamps messages from all processes on the same host.
   Live measurements include operator delay, configuration propagation, network

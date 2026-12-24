@@ -69,6 +69,7 @@ public:
     void AddPortionOnExecute(const NOlap::TPortionInfo& portion);
     void RemovePortionOnExecute(const NOlap::TPortionInfo& portion);
     void CommitInsertedPortionOnExecute(const NOlap::TPortionInfo& portion);
+    void TruncateTableOnExecute(TInternalPathId pathId);
     void PersistEssentials(NOlap::IDbWrapper& db);
 
     // a portion read from the database: its row is in the essentials already

@@ -98,6 +98,7 @@ message TEvNodeConfigReversePush {
     TCacheUpdate CacheUpdate = 5;
     reserved 6;
     optional bool SupportsDirectRootQueries = 7; // QueryWorkingRoot bypasses the root operation queue
+    optional fixed64 RecoveryTaskId = 8; // only forward along bindings that answered this capability check
 }
 
 // Remove node from bound list.
@@ -108,6 +109,7 @@ message TEvNodeConfigUnbind {
 message TEvNodeConfigScatter {
     message TCollectConfigs {
         bool MetadataOnly = 1;
+        TStorageConfigMeta RequestedPublishedConfig = 2; // also return a matching in-memory commit during pile recovery
     }
 
     message TProposeStorageConfig {
@@ -163,6 +165,7 @@ message TEvNodeConfigGather {
         repeated TDiskIdentifier NoMetadata = 4;
         repeated TDiskIdentifier Errors = 5;
         bool MetadataOnly = 6;
+        TStorageConfig PublishedConfig = 7; // independent of disk votes and checkpoint completion
     }
 
     message TProposeStorageConfig {

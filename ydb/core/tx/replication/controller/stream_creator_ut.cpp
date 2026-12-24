@@ -38,8 +38,8 @@ Y_UNIT_TEST_SUITE(ReplicationTestEnv) {
         });
 
         // Visit a timestamp past the old deadline before allowing the call to finish.
-        runtime.Schedule(new IEventHandle(edge, edge, new TEvents::TEvWakeup()), callDelay - TDuration::Seconds(1));
-        runtime.Schedule(new IEventHandle(edge, edge, new TEvents::TEvWakeup(1)), callDelay);
+        runtime.Schedule(IEventHandle::Create(edge, edge, NActors::NewEvent<TEvents::TEvWakeup>()), callDelay - TDuration::Seconds(1));
+        runtime.Schedule(IEventHandle::Create(edge, edge, NActors::NewEvent<TEvents::TEvWakeup>(1)), callDelay);
 
         const auto result = env.RunCall([future = completion.GetFuture()] {
             return future.GetValueSync();
@@ -63,7 +63,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
         STFUNC(StateWork) {
             if (ev->GetTypeRewrite() == TEvPrivate::TEvRequestCreateStream::EventType) {
-                Send(ev->Sender, new TEvPrivate::TEvAllowCreateStream());
+                Send(ev->Sender, NActors::NewEvent<TEvPrivate::TEvAllowCreateStream>());
             } else {
                 TActivationContext::Forward(ev, Edge);
             }
@@ -158,7 +158,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
                 responseDelayed = true;
                 // Visit a timestamp past the old deadline before delivering the response.
-                runtime.Schedule(new IEventHandle(env.GetSender(), env.GetSender(), new TEvents::TEvWakeup()),
+                runtime.Schedule(IEventHandle::Create(env.GetSender(), env.GetSender(), NActors::NewEvent<TEvents::TEvWakeup>()),
                     responseDelay - TDuration::Seconds(1));
                 runtime.Schedule(ev.Release(), responseDelay);
             });
@@ -186,9 +186,9 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             issues.AddIssue("GRpc error: (14): DNS resolution failed: C-ares status is not ARES_SUCCESS qtype=AAAA: Domain name not found");
             NYdb::TStatus status(NYdb::EStatus::TRANSPORT_UNAVAILABLE, std::move(issues));
             IEventBase* response = stage == EBootstrapStage::Changefeed
-                ? static_cast<IEventBase*>(new TEvYdbProxy::TEvAlterTableResponse(std::move(status)))
-                : static_cast<IEventBase*>(new TEvYdbProxy::TEvAlterTopicResponse(std::move(status)));
-            runtime.Send(new IEventHandle(creator, env.GetYdbProxy(), response, 0, ev->Cookie));
+                ? static_cast<IEventBase*>(NActors::NewEvent<TEvYdbProxy::TEvAlterTableResponse>(std::move(status)))
+                : static_cast<IEventBase*>(NActors::NewEvent<TEvYdbProxy::TEvAlterTopicResponse>(std::move(status)));
+            runtime.Send(IEventHandle::Create(creator, env.GetYdbProxy(), response, 0, ev->Cookie));
             ev.Reset();
         });
 
@@ -224,7 +224,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         const auto& streams = desc.GetPathDescription().GetTable().GetCdcStreams();
         UNIT_ASSERT_VALUES_EQUAL(streams.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(streams.at(0).GetName(), "Stream");
-        env.SendAsync(env.GetYdbProxy(), new TEvYdbProxy::TEvDescribeTopicRequest("/Root/Table/Stream", {}));
+        env.SendAsync(env.GetYdbProxy(), NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicRequest>("/Root/Table/Stream", NYdb::NTopic::TDescribeTopicSettings{}));
         const auto topic = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicResponse>(env.GetSender());
         UNIT_ASSERT(topic);
         UNIT_ASSERT_C(topic->Get()->Result.IsSuccess(), topic->Get()->Result.GetIssues().ToString());
@@ -292,7 +292,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             UNIT_ASSERT_STRING_CONTAINS(result->Get()->Status.GetIssues().ToString(), "write_speed");
         }
 
-        env.SendAsync(env.GetYdbProxy(), new TEvYdbProxy::TEvDescribeTopicRequest("/Root/Table/Stream", {}));
+        env.SendAsync(env.GetYdbProxy(), NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicRequest>("/Root/Table/Stream", NYdb::NTopic::TDescribeTopicSettings{}));
         const auto topic = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicResponse>(env.GetSender());
         UNIT_ASSERT(topic);
         UNIT_ASSERT_C(topic->Get()->Result.IsSuccess(), topic->Get()->Result.GetIssues().ToString());
@@ -372,8 +372,8 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             UNIT_ASSERT_VALUES_EQUAL(streams.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(streams.at(0).GetName(), "Stream");
 
-            env.SendAsync(env.GetYdbProxy(), new TEvYdbProxy::TEvDescribeConsumerRequest(
-                "/Root/Table/Stream", "replicationConsumer", {}));
+            env.SendAsync(env.GetYdbProxy(), NActors::NewEvent<TEvYdbProxy::TEvDescribeConsumerRequest>(
+                "/Root/Table/Stream", "replicationConsumer", NYdb::NTopic::TDescribeConsumerSettings{}));
             const auto consumer = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeConsumerResponse>(
                 env.GetSender(), TDuration::Seconds(30));
             UNIT_ASSERT(consumer);
@@ -565,8 +565,8 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
                             NYdb::NIssue::TIssue issue("SchemeShard rejected changefeed creation");
                             issue.AddSubIssue(new NYdb::NIssue::TIssue("UserAttributes: unsupported attribute '" + name + "'"));
                             issues.AddIssue(std::move(issue));
-                            runtime.Send(new IEventHandle(ev->Sender, env.GetYdbProxy(),
-                                new TEvYdbProxy::TEvAlterTableResponse(
+                            runtime.Send(IEventHandle::Create(ev->Sender, env.GetYdbProxy(),
+                                NActors::NewEvent<TEvYdbProxy::TEvAlterTableResponse>(
                                     NYdb::TStatus(NYdb::EStatus::BAD_REQUEST, std::move(issues))),
                                 0, ev->Cookie));
                             ev.Reset();
@@ -576,16 +576,16 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
                 }
                 ++acceptedRequests;
                 if (retryAfterTransientFailure && acceptedRequests == 1) {
-                    runtime.Send(new IEventHandle(ev->Sender, env.GetYdbProxy(),
-                        new TEvYdbProxy::TEvAlterTableResponse(NYdb::TStatus(NYdb::EStatus::UNAVAILABLE, {})),
+                    runtime.Send(IEventHandle::Create(ev->Sender, env.GetYdbProxy(),
+                        NActors::NewEvent<TEvYdbProxy::TEvAlterTableResponse>(NYdb::TStatus(NYdb::EStatus::UNAVAILABLE, {})),
                         0, ev->Cookie));
                     ev.Reset();
                 }
             });
 
         // Check that this source really rejects the new attribute.
-        runtime.SendAsync(new IEventHandle(env.GetYdbProxy(), env.GetSender(),
-            new TEvYdbProxy::TEvAlterTableRequest("/Root/Table",
+        runtime.SendAsync(IEventHandle::Create(env.GetYdbProxy(), env.GetSender(),
+            NActors::NewEvent<TEvYdbProxy::TEvAlterTableRequest>("/Root/Table",
             NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(
                 NYdb::NTable::TChangefeedDescription("Unsupported", NYdb::NTable::EChangefeedMode::Updates,
                     NYdb::NTable::EChangefeedFormat::Json).AddAttribute("__omit_backup", "true")))), 0);
@@ -615,8 +615,8 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         UNIT_ASSERT_VALUES_EQUAL(attributes.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(attributes.Get(0).GetKey(), "__async_replication");
 
-        env.SendAsync(env.GetYdbProxy(), new TEvYdbProxy::TEvDescribeConsumerRequest(
-            "/Root/Table/Stream", "replicationConsumer", {}));
+        env.SendAsync(env.GetYdbProxy(), NActors::NewEvent<TEvYdbProxy::TEvDescribeConsumerRequest>(
+            "/Root/Table/Stream", "replicationConsumer", NYdb::NTopic::TDescribeConsumerSettings{}));
         const auto consumer = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeConsumerResponse>(env.GetSender());
         UNIT_ASSERT_C(consumer->Get()->Result.IsSuccess(), consumer->Get()->Result.GetIssues().ToString());
     }
@@ -985,7 +985,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             consumer->set_important(important);
             consumer->mutable_availability_period()->set_seconds(availability.Seconds());
             consumer->mutable_availability_period()->set_nanos(availability.NanoSecondsOfSecond());
-            Runtime.Send(new IEventHandle(Creator, Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+            Runtime.Send(IEventHandle::Create(Creator, Proxy, NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicResponse>(
                 NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(result)), 0, request->Cookie));
             return request->Cookie;
         }
@@ -1070,7 +1070,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(consumer->Cookie);
         // The source has not yet published the added consumer.
         const auto stale = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(setup.Proxy);
-        setup.Runtime.Send(new IEventHandle(setup.Creator, setup.Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+        setup.Runtime.Send(IEventHandle::Create(setup.Creator, setup.Proxy, NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicResponse>(
             NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), Ydb::Topic::DescribeTopicResult()), 0, stale->Cookie));
         UNIT_ASSERT(setup.Runtime.GrabEdgeEvent<TEvPrivate::TEvCancelCreateStream>(setup.Parent));
         setup.Allow();
@@ -1101,8 +1101,8 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             UNIT_ASSERT_VALUES_EQUAL(settings.AddChangefeeds_.at(0).GetAttributes().at("__omit_backup"), "true");
             NYdb::NIssue::TIssues issues;
             issues.AddIssue(std::string(message));
-            setup.Runtime.Send(new IEventHandle(setup.Creator, setup.Proxy,
-                new TEvYdbProxy::TEvAlterTableResponse(NYdb::TStatus(status, std::move(issues))), 0, request->Cookie));
+            setup.Runtime.Send(IEventHandle::Create(setup.Creator, setup.Proxy,
+                NActors::NewEvent<TEvYdbProxy::TEvAlterTableResponse>(NYdb::TStatus(status, std::move(issues))), 0, request->Cookie));
             const auto result = setup.Runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(
                 setup.Parent, TDuration::Seconds(1));
             UNIT_ASSERT_C(result, "Unrelated errors must be returned without retrying changefeed creation");

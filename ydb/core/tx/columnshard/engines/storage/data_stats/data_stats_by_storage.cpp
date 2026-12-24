@@ -45,6 +45,16 @@ void TStorageStats::RemovePortion(const NOlap::TPortionInfo& portion, const EPor
     GetGroup(group).RemovePortion(portion);
 }
 
+void TStorageStats::MoveActiveToRemoved(TStorageStats& total) {
+    const auto active = Written + Compacted;
+    total.Written -= Written;
+    total.Compacted -= Compacted;
+    total.Removed += active;
+    Removed += active;
+    Written = {};
+    Compacted = {};
+}
+
 void TStorageStats::AddSmallBlob(const ui64 bytes) {
     SmallBlobsBytes += (i64)bytes;
     ++SmallBlobsCount;
@@ -74,6 +84,12 @@ void TDataStatsByStorage::RemovePortion(const NOlap::TPortionInfo& portion, cons
         EraseStorageIfEmpty(GetBlobStorageId());
     }
     EraseStorageIfEmpty(storageId);
+}
+
+void TDataStatsByStorage::MoveActiveToRemoved(TDataStatsByStorage& total) {
+    for (auto& [storageId, storage] : Storages) {
+        storage.MoveActiveToRemoved(total.GetStorageVerified(storageId));
+    }
 }
 
 TStorageStats& TDataStatsByStorage::GetStorageVerified(const TString& storageId) {

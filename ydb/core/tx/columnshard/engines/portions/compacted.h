@@ -67,7 +67,7 @@ public:
     virtual const TSnapshot& RecordSnapshotMin(const std::optional<TSnapshot>& /*snapshotDefault*/) const override;
     virtual const TSnapshot& RecordSnapshotMax(const std::optional<TSnapshot>& /*snapshotDefault*/) const override;
 
-    const TSnapshot& GetAppeared() const {
+    const TSnapshot& GetAppearanceSnapshotVerified() const override {
         return AppearanceSnapshot;
     }
 };

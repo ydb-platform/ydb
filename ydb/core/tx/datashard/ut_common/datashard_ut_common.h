@@ -616,11 +616,15 @@ void ApplyChanges(
 TRowVersion CommitWrites(
         TTestActorRuntime& runtime,
         const TVector<TString>& tables,
-        ui64 writeTxId);
+        ui64 writeTxId,
+        TEvTxUserProxy::TEvProposeTransactionStatus::EStatus expected =
+            TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
 TRowVersion CommitWrites(
         Tests::TServer::TPtr server,
         const TVector<TString>& tables,
-        ui64 writeTxId);
+        ui64 writeTxId,
+        TEvTxUserProxy::TEvProposeTransactionStatus::EStatus expected =
+            TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
 
 ui64 AsyncDropTable(
         Tests::TServer::TPtr server,

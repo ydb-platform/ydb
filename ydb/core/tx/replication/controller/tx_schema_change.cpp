@@ -308,6 +308,16 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         }
         auto it = Self->SchemaBarriers.find(key);
         const bool canReplace = it != Self->SchemaBarriers.end() && CanReplaceBarrier(it->second, schema);
+        const auto replication = Self->Find(key.first);
+        if ((canReplace || it == Self->SchemaBarriers.end()) && Self->DeferredAlters.contains(key.first)
+            && replication && replication->GetDesiredState() == TReplication::EState::Done
+            && IsGlobalConsistency(*replication)
+            && !Self->HasWorkBeforeAlter(key.first))
+        {
+            YDB_LOG_NOTICE_CTX(ctx, "Ignore new schema report while DONE waits for GLOBAL commits",
+                {"worker", id});
+            return nullptr;
+        }
         if ((canReplace || it == Self->SchemaBarriers.end()) && DropsCancellingIndex(key, schema)) {
             YDB_LOG_NOTICE_CTX(ctx, "Defer schema report that drops an index until its build cancellation completes",
                 {"worker", id});
@@ -398,8 +408,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         ProgressReplication = true;
         target->SetDstState(TReplication::EDstState::Error);
         target->SetIssue(TString(error));
-        replication->SetState(TReplication::EState::Error,
-            TStringBuilder() << "Error in target #" << target->GetId() << ": " << target->GetIssue());
+        Self->SetReplicationError(*replication, *target);
         db.Table<Schema::Replications>().Key(key.first).Update(
             NIceDb::TUpdate<Schema::Replications::State>(replication->GetState()),
             NIceDb::TUpdate<Schema::Replications::Issue>(replication->GetIssue()));

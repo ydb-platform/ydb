@@ -100,7 +100,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 child->add_parent_partition_ids(0);
             }
         }
-        runtime.Send(new IEventHandle(creator, proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+        runtime.Send(IEventHandle::Create(creator, proxy, NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicResponse>(
             NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(source)), 0, request->Cookie));
 
         const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
@@ -300,7 +300,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         }
 
         const auto described = env.Send<TEvYdbProxy::TEvDescribeTopicResponse>(env.GetYdbProxy(),
-            new TEvYdbProxy::TEvDescribeTopicRequest("/Root/Dst", {}));
+            NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicRequest>("/Root/Dst", NYdb::NTopic::TDescribeTopicSettings{}));
         UNIT_ASSERT_C(described->Get()->Result.IsSuccess(), described->Get()->Result.GetIssues().ToString());
         const auto baseline = NYdb::TProtoAccessor::GetProto(described->Get()->Result.GetTopicDescription());
         UNIT_ASSERT_VALUES_EQUAL(baseline.partitions_size(), 4);
@@ -371,7 +371,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 .Bootstrap = ETopicBootstrap::Switchover,
             }, std::move(mirror)));
             const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(proxy);
-            runtime.Send(new IEventHandle(creator, proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+            runtime.Send(IEventHandle::Create(creator, proxy, NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicResponse>(
                 NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(source)), 0, request->Cookie));
             const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
             UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->IsSuccess(), test.Error.empty(), test.Name << ": " << result->Get()->Error);
@@ -440,7 +440,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
     // Adds a changefeed on the source through the proxy and returns it as the export records it.
     TFeed AddFeed(TEnv<>& env, const TString& table, const TString& name) {
         const auto created = env.Send<TEvYdbProxy::TEvAlterTableResponse>(env.GetYdbProxy(),
-            new TEvYdbProxy::TEvAlterTableRequest(table,
+            NActors::NewEvent<TEvYdbProxy::TEvAlterTableRequest>(table,
                 NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(
                     NYdb::NTable::TChangefeedDescription(name, NYdb::NTable::EChangefeedMode::Updates,
                         NYdb::NTable::EChangefeedFormat::Json))));
@@ -1097,7 +1097,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 settings.RequestType(requestType);
             }
             const auto response = env.Send<TEvYdbProxy::TEvDescribeTableResponse>(env.GetYdbProxy(),
-                new TEvYdbProxy::TEvDescribeTableRequest("/Root/Source", std::move(settings)));
+                NActors::NewEvent<TEvYdbProxy::TEvDescribeTableRequest>("/Root/Source", std::move(settings)));
             const auto& result = response->Get()->Result;
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             const auto description = result.GetTableDescription();
@@ -1164,7 +1164,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             indexes { name: "idx_bloom_3_1" index_columns: ["k1", "k2", "k3"] status: STATUS_READY
                       local_bloom_filter_index { false_positive_probability: 0.02 } }
         )", &source));
-        runtime.Send(new IEventHandle(creator, proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+        runtime.Send(IEventHandle::Create(creator, proxy, NActors::NewEvent<TEvYdbProxy::TEvDescribeTableResponse>(
             NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(source), NYdb::NTable::TDescribeTableSettings()),
             0, request->Cookie));
 
@@ -1487,8 +1487,8 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         }));
         const auto stale = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(oldProxy);
 
-        runtime.Send(new IEventHandle(creator, env.GetSender(), new TEvPrivate::TEvUpdateYdbProxy(env.GetYdbProxy())));
-        runtime.Send(new IEventHandle(creator, oldProxy, new TEvYdbProxy::TEvDescribePathResponse(
+        runtime.Send(IEventHandle::Create(creator, env.GetSender(), NActors::NewEvent<TEvPrivate::TEvUpdateYdbProxy>(env.GetYdbProxy())));
+        runtime.Send(IEventHandle::Create(creator, oldProxy, NActors::NewEvent<TEvYdbProxy::TEvDescribePathResponse>(
             NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {}), NYdb::NScheme::TSchemeEntry()), 0, stale->Cookie));
 
         const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
@@ -1632,7 +1632,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             builder.AddSyncSecondaryIndex("by_embedding", "embedding");
         }
         auto created = env.Send<TEvYdbProxy::TEvCreateTableResponse>(env.GetYdbProxy(),
-            new TEvYdbProxy::TEvCreateTableRequest(path, builder.Build(), TCreateTableSettings()));
+            NActors::NewEvent<TEvYdbProxy::TEvCreateTableRequest>(path, builder.Build(), TCreateTableSettings()));
         UNIT_ASSERT_C(created->Get()->Result.IsSuccess(), created->Get()->Result.GetIssues().ToString());
     }
 
@@ -1706,7 +1706,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         CreateTableWithVectorIndexes(env, "/Root/Source");
         CreateTableWithVectorIndexes(env, "/Root/Dst");
         const auto altered = env.Send<TEvYdbProxy::TEvAlterTableResponse>(env.GetYdbProxy(),
-            new TEvYdbProxy::TEvAlterTableRequest("/Root/Dst", NYdb::NTable::TAlterTableSettings()
+            NActors::NewEvent<TEvYdbProxy::TEvAlterTableRequest>("/Root/Dst", NYdb::NTable::TAlterTableSettings()
                 .AppendAddColumns({"extra", NYdb::TTypeBuilder().BeginOptional()
                     .Primitive(NYdb::EPrimitiveType::Uint64).EndOptional().Build()})));
         UNIT_ASSERT_C(altered->Get()->Result.IsSuccess(), altered->Get()->Result.GetIssues().ToString());
@@ -2248,13 +2248,13 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         const auto pathId = env.GetPathId("/Root/Dst/by_value/indexImplTable");
         const auto drop = env.Send<TEvYdbProxy::TEvDropTableResponse>(
             env.GetYdbProxy(),
-            new TEvYdbProxy::TEvDropTableRequest("/Root/Dst", NYdb::NTable::TDropTableSettings()));
+            NActors::NewEvent<TEvYdbProxy::TEvDropTableRequest>("/Root/Dst", NYdb::NTable::TDropTableSettings()));
         UNIT_ASSERT_C(drop->Get()->Result.IsSuccess(), drop->Get()->Result.GetIssues().ToString());
 
         const auto alterDropped = [&] {
             const auto allocated = env.Send<TEvTxUserProxy::TEvAllocateTxIdResult>(
                 MakeTxProxyID(),
-                new TEvTxUserProxy::TEvAllocateTxId());
+                NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>());
             auto request = MakeHolder<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction>(
                 allocated->Get()->TxId,
                 pathId.OwnerId);
@@ -2289,10 +2289,10 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         // index metadata may already be gone. Reject them before metadata lookup.
         const auto lookupEdge = runtime.AllocateEdgeActor();
         const auto generation = [&] {
-            runtime.Send(new IEventHandle(
+            runtime.Send(IEventHandle::Create(
                 MakeStateStorageProxyID(),
                 lookupEdge,
-                new TEvStateStorage::TEvLookup(pathId.OwnerId, 0)));
+                NActors::NewEvent<TEvStateStorage::TEvLookup>(pathId.OwnerId, 0)));
             const auto info = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(lookupEdge);
             return info->Get()->Status == NKikimrProto::OK ? info->Get()->CurrentGeneration : 0;
         };
@@ -2892,7 +2892,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 2,
             }, 2, 1});
         auto created = env.Send<TEvYdbProxy::TEvCreateTableResponse>(env.GetYdbProxy(),
-            new TEvYdbProxy::TEvCreateTableRequest("/Root/Source", builder.Build(), TCreateTableSettings()));
+            NActors::NewEvent<TEvYdbProxy::TEvCreateTableRequest>("/Root/Source", builder.Build(), TCreateTableSettings()));
         UNIT_ASSERT_C(created->Get()->Result.IsSuccess(), created->Get()->Result.GetIssues().ToString());
 
         const TString level = TStringBuilder() << "idx/" << LevelTable;
@@ -3314,7 +3314,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
 
             stream.set_state(currentState);
             auto describe = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(Proxy);
-            Runtime.Send(new IEventHandle(Creator, Proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+            Runtime.Send(IEventHandle::Create(Creator, Proxy, NActors::NewEvent<TEvYdbProxy::TEvDescribeTableResponse>(
                 NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()),
                 0, describe->Cookie));
         }
@@ -3340,8 +3340,8 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             mirrorConsumer->set_name(publicMirrorConsumer);
             mirrorConsumer->set_important(true);
             (*topic.mutable_attributes())["_ydb_replication_consumer"] = publicMirrorConsumer;
-            Runtime.Send(new IEventHandle(Creator, Proxy,
-                new TEvYdbProxy::TEvDescribeTopicResponse(NYdb::NTopic::TDescribeTopicResult(
+            Runtime.Send(IEventHandle::Create(Creator, Proxy,
+                NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicResponse>(NYdb::NTopic::TDescribeTopicResult(
                     NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(topic))),
                 0, describe->Cookie));
         }

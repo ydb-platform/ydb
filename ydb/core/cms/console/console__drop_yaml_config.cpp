@@ -80,8 +80,7 @@ public:
 
             Self->VolatileYamlConfigs.clear();
 
-            auto resp = MakeHolder<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>("");
-            ctx.Send(Self->ConfigsProvider, resp.Release());
+            ctx.Send(Self->ConfigsProvider, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(""));
         }
 
         Self->TxProcessor->TxCompleted(this, ctx);

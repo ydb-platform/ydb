@@ -10,6 +10,7 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/testlib/tx_helpers.h>
@@ -134,7 +135,7 @@ class TDescribePathRequestGate: public TActorBootstrapped<TDescribePathRequestGa
         for (const auto& entry : ev->Get()->Request->ResultSet) {
             if (CanonizePath(JoinPath(entry.Path)) == Path) {
                 PendingRequests.push_back(std::move(ev));
-                Send(Notify, new TEvents::TEvWakeup(RequestBlocked));
+                Send(Notify, NActors::NewEvent<TEvents::TEvWakeup>(RequestBlocked));
                 return;
             }
         }
@@ -209,7 +210,7 @@ private:
             const auto& record = static_cast<NSchemeShard::TEvSchemeShard::TEvDescribeScheme*>(ev->Get()->Ev.Get())->Record;
             if (record.GetSchemeshardId() == PathId.OwnerId && record.GetPathId() == PathId.LocalPathId) {
                 Pending.push_back(std::move(ev));
-                Send(Notify, new TEvents::TEvWakeup(Blocked));
+                Send(Notify, NActors::NewEvent<TEvents::TEvWakeup>(Blocked));
                 return;
             }
         }
@@ -261,7 +262,7 @@ private:
                 return tx.HasDropIndex() || tx.HasCancelIndexBuild();
             });
             if (removesIndex) {
-                Send(new IEventHandle(Notify, ev->Sender, new TEvents::TEvWakeup(record.GetTxId())));
+                Send(IEventHandle::Create(Notify, ev->Sender, NActors::NewEvent<TEvents::TEvWakeup>(record.GetTxId())));
                 Pending.emplace(record.GetTxId(), std::move(ev));
                 return;
             }
@@ -304,7 +305,7 @@ public:
 
     void Bootstrap() {
         TBase::Become(&TProposalRecorder::StateWork);
-        TBase::Send(Notify, new TEvents::TEvWakeup());
+        TBase::Send(Notify, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     STFUNC(StateWork) {
@@ -343,7 +344,7 @@ public:
         const bool removingWorker = Blocking && ev->GetTypeRewrite() == TEvPrivate::TEvRemoveWorker::EventType;
         if (removingWorker && ev->Get<TEvPrivate::TEvRemoveWorker>()->Id == Worker) {
             Pending.push_back(std::move(ev));
-            ctx.Send(Notify, new TEvents::TEvWakeup(Blocked));
+            ctx.Send(Notify, NActors::NewEvent<TEvents::TEvWakeup>(Blocked));
             return false;
         }
 
@@ -410,7 +411,7 @@ public:
         {
             // Retain the registrar's original event, including its sender.
             Pending.push_back(std::move(ev));
-            ctx.Send(Notify, new TEvents::TEvWakeup(Blocked), 0, TargetId);
+            ctx.Send(Notify, NActors::NewEvent<TEvents::TEvWakeup>(Blocked), 0, TargetId);
             return false;
         }
 
@@ -423,10 +424,10 @@ public:
                     ctx.Send(pending.Release());
                 }
                 Pending.clear();
-                ctx.Send(ctx.SelfID, new TEvents::TEvWakeup(Released));
+                ctx.Send(ctx.SelfID, NActors::NewEvent<TEvents::TEvWakeup>(Released));
                 return false;
             case Released:
-                ctx.Send(Notify, new TEvents::TEvWakeup(Released));
+                ctx.Send(Notify, NActors::NewEvent<TEvents::TEvWakeup>(Released));
                 return false;
             }
         }
@@ -487,7 +488,7 @@ public:
     bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
         if (Blocking && ev->GetTypeRewrite() == TEvPrivate::TEvAlterDstResult::EventType) {
             Pending.push_back(std::move(ev));
-            ctx.Send(new IEventHandle(Notify, Pending.back()->Sender, new TEvents::TEvWakeup(Blocked)));
+            ctx.Send(IEventHandle::Create(Notify, Pending.back()->Sender, NActors::NewEvent<TEvents::TEvWakeup>(Blocked)));
             return false;
         }
         if (ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType && ev->Get<TEvents::TEvWakeup>()->Tag == Release) {
@@ -696,7 +697,7 @@ template <typename TEvent>
 typename TEvent::TPtr GrabEdgeEventWithin(TTestEnv& env, TDuration timeout) {
     auto& runtime = env.GetRuntime();
     const auto deadline = runtime.AllocateEdgeActor();
-    runtime.GetActorSystem(0)->Schedule(timeout, new IEventHandle(deadline, deadline, new TEvents::TEvWakeup()));
+    runtime.GetActorSystem(0)->Schedule(timeout, IEventHandle::Create(deadline, deadline, NActors::NewEvent<TEvents::TEvWakeup>()));
     for (;;) {
         TAutoPtr<IEventHandle> handle;
         runtime.GrabEdgeEvents<TEvent, TEvents::TEvWakeup>(handle);
@@ -984,7 +985,7 @@ void EraseWorkerRow(TTestEnv& env, ui64 controllerId, const TWorkerId& worker) {
 }
 
 void QueueWorkerRemoval(TTestEnv& env, ui64 controllerId, const TWorkerId& worker) {
-    env.SendAsync(controllerId, new TEvPrivate::TEvRemoveWorker(
+    env.SendAsync(controllerId, NActors::NewEvent<TEvPrivate::TEvRemoveWorker>(
         worker.ReplicationId(), worker.TargetId(), worker.WorkerId()));
     const auto stop = env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
     UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), worker);
@@ -1366,7 +1367,7 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         const auto pending = DescribeStats(env, info);
         UNIT_ASSERT(!pending->Get()->Record.GetState().HasDone());
         UNIT_ASSERT_VALUES_EQUAL(pending->Get()->Record.GetTargets(0).GetSrcStreamName(), stream);
-        env.SendAsync(gate, new TEvents::TEvWakeup(TDstAlterResultGate::Release));
+        env.SendAsync(gate, NActors::NewEvent<TEvents::TEvWakeup>(TDstAlterResultGate::Release));
         AssertEventuallyDone(env, info);
 
         for (const bool restart : {false, true}) {
@@ -1478,10 +1479,10 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
                     stream.set_name(first.GetSrcStreamName());
                     stream.mutable_initial_scan_progress()->set_parts_total(4);
                     stream.mutable_initial_scan_progress()->set_parts_completed(1);
-                    runtime.Send(new IEventHandle(
+                    runtime.Send(IEventHandle::Create(
                         ev->Sender,
                         ev->GetRecipientRewrite(),
-                        new TEvYdbProxy::TEvDescribeTableResponse(
+                        NActors::NewEvent<TEvYdbProxy::TEvDescribeTableResponse>(
                             NYdb::TStatus(NYdb::EStatus::SUCCESS, {}),
                             std::move(table),
                             NYdb::NTable::TDescribeTableSettings()),
@@ -1545,10 +1546,10 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
             auto& changefeed = *table.add_changefeeds();
             changefeed.set_name(streams.at(ev->Cookie));
             changefeed.set_state(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
-            runtime.Send(new IEventHandle(
+            runtime.Send(IEventHandle::Create(
                 ev->Sender,
                 ev->GetRecipientRewrite(),
-                new TEvYdbProxy::TEvDescribeTableResponse(
+                NActors::NewEvent<TEvYdbProxy::TEvDescribeTableResponse>(
                     NYdb::TStatus(NYdb::EStatus::SUCCESS, {}),
                     std::move(table),
                     NYdb::NTable::TDescribeTableSettings()),
@@ -1602,10 +1603,10 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
                     : Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN);
                 stream.mutable_initial_scan_progress()->set_parts_total(4);
                 stream.mutable_initial_scan_progress()->set_parts_completed(isDone ? 4 : 1);
-                runtime.Send(new IEventHandle(
+                runtime.Send(IEventHandle::Create(
                     ev->Sender,
                     ev->GetRecipientRewrite(),
-                    new TEvYdbProxy::TEvDescribeTableResponse(
+                    NActors::NewEvent<TEvYdbProxy::TEvDescribeTableResponse>(
                         NYdb::TStatus(NYdb::EStatus::SUCCESS, {}),
                         std::move(table),
                         NYdb::NTable::TDescribeTableSettings()),
@@ -1642,8 +1643,8 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
                 return;
             }
             if (rejectSource && ev->GetTypeRewrite() == TEvYdbProxy::EvAlterTableRequest) {
-                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                    new TEvYdbProxy::TEvAlterTableResponse(NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})),
+                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                    NActors::NewEvent<TEvYdbProxy::TEvAlterTableResponse>(NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})),
                     0, ev->Cookie));
                 ev.Reset();
                 rejectSource = false;
@@ -1678,10 +1679,10 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
                     : Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN);
                 stream.mutable_initial_scan_progress()->set_parts_total(4);
                 stream.mutable_initial_scan_progress()->set_parts_completed(completed);
-                runtime.Send(new IEventHandle(
+                runtime.Send(IEventHandle::Create(
                     ev->Sender,
                     ev->GetRecipientRewrite(),
-                    new TEvYdbProxy::TEvDescribeTableResponse(
+                    NActors::NewEvent<TEvYdbProxy::TEvDescribeTableResponse>(
                         NYdb::TStatus(NYdb::EStatus::SUCCESS, {}),
                         std::move(table),
                         NYdb::NTable::TDescribeTableSettings()),
@@ -1732,10 +1733,10 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
             changefeed.mutable_initial_scan_progress()->set_parts_total(4);
             changefeed.mutable_initial_scan_progress()->set_parts_completed(completed);
         }
-        auto* response = new IEventHandle(
+        auto* response = IEventHandle::Create(
             ev->Sender,
             ev->GetRecipientRewrite(),
-            new TEvYdbProxy::TEvDescribeTableResponse(
+            NActors::NewEvent<TEvYdbProxy::TEvDescribeTableResponse>(
                 NYdb::TStatus(status, {}),
                 std::move(table),
                 NYdb::NTable::TDescribeTableSettings()),
@@ -1935,16 +1936,16 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
             if (!Used && ev->GetTypeRewrite() == TEvPrivate::TEvDescribeTargetsResult::EventType) {
                 Used = true;
                 Pending = std::move(ev);
-                ctx.Send(new IEventHandle(Notify, Pending->Sender, new TEvents::TEvWakeup(Blocked)));
+                ctx.Send(IEventHandle::Create(Notify, Pending->Sender, NActors::NewEvent<TEvents::TEvWakeup>(Blocked)));
                 return false;
             }
             if (ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType && ev->Get<TEvents::TEvWakeup>()->Tag == Release) {
-                ctx.Send(new IEventHandle(Notify, Pending->Sender, new TEvents::TEvWakeup(Released + SeenWhileHeld)));
+                ctx.Send(IEventHandle::Create(Notify, Pending->Sender, NActors::NewEvent<TEvents::TEvWakeup>(Released + SeenWhileHeld)));
                 ctx.Send(Pending.Release());
                 return false;
             }
             if (ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType && ev->Get<TEvents::TEvWakeup>()->Tag == Query) {
-                ctx.Send(Notify, new TEvents::TEvWakeup(Counted + SeenAfterRelease));
+                ctx.Send(Notify, NActors::NewEvent<TEvents::TEvWakeup>(Counted + SeenAfterRelease));
                 return false;
             }
             if (Used && ev->GetTypeRewrite() == TEvPrivate::TEvDescribeTargetsResult::EventType) {
@@ -1976,7 +1977,7 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         env.SendAsync(env.Info.ControllerId, MakeStatsRequest(env.Info));
         // Longer than a describer's deadline: a second concurrent describer would have answered by now.
         Sleep(TDuration::Seconds(6));
-        env.SendAsync(gate, new TEvents::TEvWakeup(TDescribeTargetsResultGate::Release));
+        env.SendAsync(gate, NActors::NewEvent<TEvents::TEvWakeup>(TDescribeTargetsResultGate::Release));
         UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag,
             TDescribeTargetsResultGate::Released);
 
@@ -1989,7 +1990,7 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.TargetsSize(), 2);
         }
         // The queued caller's deadline passed while it waited: it gets the finished round's stats, not a new round.
-        env.SendAsync(gate, new TEvents::TEvWakeup(TDescribeTargetsResultGate::Query));
+        env.SendAsync(gate, NActors::NewEvent<TEvents::TEvWakeup>(TDescribeTargetsResultGate::Query));
         UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag,
             TDescribeTargetsResultGate::Counted + 1); // the released result itself
     }
@@ -2023,7 +2024,7 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
                 (Used ? Later : Pending) = std::move(ev);
                 HoldingResult = !Used && HoldingResult;
                 Used = true;
-                ctx.Send(Notify, new TEvents::TEvWakeup(Blocked));
+                ctx.Send(Notify, NActors::NewEvent<TEvents::TEvWakeup>(Blocked));
                 return false;
             }
             if (Holding && (type == TEvController::TEvDescribeReplication::EventType
@@ -2031,7 +2032,7 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
             {
                 (type == TEvService::TEvHeartbeat::EventType ? Heartbeat : Fresh) = std::move(ev);
                 if (Heartbeat && Fresh) {
-                    ctx.Send(Notify, new TEvents::TEvWakeup(Held));
+                    ctx.Send(Notify, NActors::NewEvent<TEvents::TEvWakeup>(Held));
                 }
                 return false;
             }
@@ -2053,7 +2054,7 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
                 return false;
             case Proxy: {
                 const auto replication = dynamic_cast<TController&>(*Actor).Find(PathId);
-                ctx.Send(new IEventHandle(Notify, replication->GetYdbProxy(), new TEvents::TEvWakeup(Proxy)));
+                ctx.Send(IEventHandle::Create(Notify, replication->GetYdbProxy(), NActors::NewEvent<TEvents::TEvWakeup>(Proxy)));
                 return false;
             }
             case HoldResult:
@@ -2063,8 +2064,8 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
                 ctx.Send(Later.Release());
                 return false;
             case Executor:
-                ctx.Send(new IEventHandle(Notify, dynamic_cast<TController&>(*Actor).ExecutorID(),
-                    new TEvents::TEvWakeup(Executor)));
+                ctx.Send(IEventHandle::Create(Notify, dynamic_cast<TController&>(*Actor).ExecutorID(),
+                    NActors::NewEvent<TEvents::TEvWakeup>(Executor)));
                 return false;
             default:
                 return true;
@@ -2108,7 +2109,7 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
                     return true;
                 }
                 Mode = tag;
-                ctx.Send(Notify, new TEvents::TEvWakeup(Done));
+                ctx.Send(Notify, NActors::NewEvent<TEvents::TEvWakeup>(Done));
                 return false;
             }
             if (Mode == Pass || ev->GetTypeRewrite() != TEvYdbProxy::TEvDescribeTableRequest::EventType) {
@@ -2122,15 +2123,15 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
                 changefeed.set_state(Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN);
                 changefeed.mutable_initial_scan_progress()->set_parts_total(4);
                 changefeed.mutable_initial_scan_progress()->set_parts_completed(1);
-                ctx.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
-                    new TEvYdbProxy::TEvDescribeTableResponse(
+                ctx.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(),
+                    NActors::NewEvent<TEvYdbProxy::TEvDescribeTableResponse>(
                         NYdb::TStatus(NYdb::EStatus::SUCCESS, {}),
                         std::move(table),
                         NYdb::NTable::TDescribeTableSettings()),
                     0, ev->Cookie));
             } else if (Mode == Fail) {
-                ctx.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
-                    new TEvYdbProxy::TEvDescribeTableResponse(
+                ctx.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(),
+                    NActors::NewEvent<TEvYdbProxy::TEvDescribeTableResponse>(
                         NYdb::TStatus(NYdb::EStatus::UNAVAILABLE, {}),
                         Ydb::Table::DescribeTableResult(),
                         NYdb::NTable::TDescribeTableSettings()),
@@ -2170,7 +2171,7 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
                     return true;
                 }
                 Pending.push_back(std::move(ev));
-                ctx.Send(Notify, new TEvents::TEvWakeup(Held));
+                ctx.Send(Notify, NActors::NewEvent<TEvents::TEvWakeup>(Held));
                 return false;
             }
             if (ev->GetTypeRewrite() != TEvents::TEvWakeup::EventType) {
@@ -2222,14 +2223,14 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
             [pathId = env.Info.PathId](THolder<IActor> actor, TActorId notify) {
                 return new TQueuedStatsGate(std::move(actor), notify, pathId);
             });
-        env.SendAsync(controller, new TEvents::TEvWakeup(TQueuedStatsGate::Proxy));
+        env.SendAsync(controller, NActors::NewEvent<TEvents::TEvWakeup>(TQueuedStatsGate::Proxy));
         const auto found = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(found->Get()->Tag, TQueuedStatsGate::Proxy);
         const auto proxy = InstallActorGate(env, found->Sender, [stream](THolder<IActor> actor, TActorId notify) {
             return new TSourceProxyGate(std::move(actor), notify, stream);
         });
         auto setSource = [&](ui64 mode) {
-            env.SendAsync(proxy, new TEvents::TEvWakeup(mode));
+            env.SendAsync(proxy, NActors::NewEvent<TEvents::TEvWakeup>(mode));
             expect(TSourceProxyGate::Done);
         };
 
@@ -2249,7 +2250,7 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         Sleep(TDuration::MilliSeconds(2500));
         if (FreshCallerFirst) {
             // A fresh caller starts the next round, with a later deadline, before the queued caller is replayed.
-            env.SendAsync(controller, new TEvents::TEvWakeup(TQueuedStatsGate::Hold));
+            env.SendAsync(controller, NActors::NewEvent<TEvents::TEvWakeup>(TQueuedStatsGate::Hold));
             auto heartbeat = MakeHolder<TEvService::TEvHeartbeat>();
             env.Base.Serialize(*heartbeat->Record.MutableWorker());
             TRowVersion(1, 0).ToProto(heartbeat->Record.MutableVersion());
@@ -2257,7 +2258,7 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
             runtime.Send(new IEventHandle(controller, fresh, MakeStatsRequest(env.Info).Release()));
             expect(TQueuedStatsGate::Held);
         }
-        env.SendAsync(controller, new TEvents::TEvWakeup(TQueuedStatsGate::Release));
+        env.SendAsync(controller, NActors::NewEvent<TEvents::TEvWakeup>(TQueuedStatsGate::Release));
 
         const auto result = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(queued);
         const auto elapsed = TInstant::Now() - start;
@@ -2302,20 +2303,20 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
             [pathId = env.Info.PathId](THolder<IActor> actor, TActorId notify) {
                 return new TQueuedStatsGate(std::move(actor), notify, pathId);
             });
-        env.SendAsync(controller, new TEvents::TEvWakeup(TQueuedStatsGate::Proxy));
+        env.SendAsync(controller, NActors::NewEvent<TEvents::TEvWakeup>(TQueuedStatsGate::Proxy));
         const auto found = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(found->Get()->Tag, TQueuedStatsGate::Proxy);
         const auto proxy = InstallActorGate(env, found->Sender, [stream](THolder<IActor> actor, TActorId notify) {
             return new TSourceProxyGate(std::move(actor), notify, stream);
         });
-        env.SendAsync(controller, new TEvents::TEvWakeup(TQueuedStatsGate::Executor));
+        env.SendAsync(controller, NActors::NewEvent<TEvents::TEvWakeup>(TQueuedStatsGate::Executor));
         const auto executorFound = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(executorFound->Get()->Tag, TQueuedStatsGate::Executor);
         const auto executor = InstallActorGate(env, executorFound->Sender, [](THolder<IActor> actor, TActorId notify) {
             return new TCommitGate(std::move(actor), notify);
         });
         auto setSource = [&](ui64 mode) {
-            env.SendAsync(proxy, new TEvents::TEvWakeup(mode));
+            env.SendAsync(proxy, NActors::NewEvent<TEvents::TEvWakeup>(mode));
             expect(TSourceProxyGate::Done);
         };
         auto heartbeat = [&](ui64 step) {
@@ -2337,25 +2338,25 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         const auto queued = runtime.AllocateEdgeActor();
         runtime.Send(new IEventHandle(controller, queued, MakeStatsRequest(env.Info).Release()));
         // A fresh caller completes with the first round's result and starts the next round first.
-        env.SendAsync(controller, new TEvents::TEvWakeup(TQueuedStatsGate::Hold));
+        env.SendAsync(controller, NActors::NewEvent<TEvents::TEvWakeup>(TQueuedStatsGate::Hold));
         heartbeat(1);
         const auto fresh = runtime.AllocateEdgeActor();
         runtime.Send(new IEventHandle(controller, fresh, MakeStatsRequest(env.Info).Release()));
         expect(TQueuedStatsGate::Held);
-        env.SendAsync(controller, new TEvents::TEvWakeup(TQueuedStatsGate::HoldResult));
-        env.SendAsync(executor, new TEvents::TEvWakeup(TCommitGate::Hold));
-        env.SendAsync(controller, new TEvents::TEvWakeup(TQueuedStatsGate::Release));
+        env.SendAsync(controller, NActors::NewEvent<TEvents::TEvWakeup>(TQueuedStatsGate::HoldResult));
+        env.SendAsync(executor, NActors::NewEvent<TEvents::TEvWakeup>(TCommitGate::Hold));
+        env.SendAsync(controller, NActors::NewEvent<TEvents::TEvWakeup>(TQueuedStatsGate::Release));
         expect(TCommitGate::Held);
         // The replay completes after the next commit, which is held until the next round's describer exits.
         heartbeat(2);
-        env.SendAsync(executor, new TEvents::TEvWakeup(TCommitGate::ReleaseFirst));
+        env.SendAsync(executor, NActors::NewEvent<TEvents::TEvWakeup>(TCommitGate::ReleaseFirst));
         for (bool blocked = false; !blocked;) {
             const auto tag = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag;
             UNIT_ASSERT_C(EqualToOneOf(tag, TCommitGate::Held, TQueuedStatsGate::Blocked), tag);
             blocked = tag == TQueuedStatsGate::Blocked;
         }
-        env.SendAsync(executor, new TEvents::TEvWakeup(TCommitGate::ReleaseAll));
-        env.SendAsync(controller, new TEvents::TEvWakeup(TQueuedStatsGate::ReleaseResult));
+        env.SendAsync(executor, NActors::NewEvent<TEvents::TEvWakeup>(TCommitGate::ReleaseAll));
+        env.SendAsync(controller, NActors::NewEvent<TEvents::TEvWakeup>(TQueuedStatsGate::ReleaseResult));
 
         const auto result = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(queued);
         const auto& record = result->Get()->Record;
@@ -2415,18 +2416,18 @@ Y_UNIT_TEST_SUITE(TargetDiscoveryResults) {
             THolder<TEvPrivate::TEvDiscoveryTargetsResult> reply;
             if (success) {
                 auto toAdd = empty ? TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry>() : result->ToAdd;
-                reply = MakeHolder<TEvPrivate::TEvDiscoveryTargetsResult>(
+                reply = THolder(NActors::NewEvent<TEvPrivate::TEvDiscoveryTargetsResult>(
                     result->ReplicationId,
                     std::move(toAdd),
-                    TVector<ui64>());
+                    TVector<ui64>()));
             } else {
                 TVector<TEvPrivate::TEvDiscoveryTargetsResult::TFailedEntry> failed;
                 failed.emplace_back("/Root/table1", NYdb::TStatus(NYdb::EStatus::SCHEME_ERROR, {}));
-                reply = MakeHolder<TEvPrivate::TEvDiscoveryTargetsResult>(result->ReplicationId, std::move(failed));
+                reply = THolder(NActors::NewEvent<TEvPrivate::TEvDiscoveryTargetsResult>(result->ReplicationId, std::move(failed)));
             }
             Capture = false;
             auto& runtime = Env.GetRuntime();
-            runtime.Send(new IEventHandle(ResolveTablet(runtime, info.ControllerId), original->Sender, reply.Release()));
+            runtime.Send(IEventHandle::Create(ResolveTablet(runtime, info.ControllerId), original->Sender, reply.Release()));
             auto description = DescribeReplication(Env, info);
             Capture = true;
             return description;
@@ -2624,8 +2625,8 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
             auto request = ev->Get<TEvTxProxySchemeCache::TEvNavigateKeySet>()->Request;
             request->ResultSet.front().Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
             request->ResultSet.front().SecurityObject = nullptr;
-            auto* response = new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request);
-            runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), response));
+            auto* response = NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(request);
+            runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), response));
             ev.Reset();
             return true;
         }
@@ -2640,11 +2641,11 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
                 return false;
             }
 
-            auto* response = new TEvYdbProxy::TEvDescribeTableResponse(
+            auto* response = NActors::NewEvent<TEvYdbProxy::TEvDescribeTableResponse>(
                 NYdb::TStatus(NYdb::EStatus::BAD_REQUEST, {}),
                 Ydb::Table::DescribeTableResult(),
                 NYdb::NTable::TDescribeTableSettings());
-            runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), response));
+            runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), response));
             ev.Reset();
             return true;
         }
@@ -2684,18 +2685,18 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
             THolder<IEventBase> result;
             if (dynamic_cast<TEvPrivate::TEvResolveSecretResult*>(original->GetBase())) {
                 result.Reset(success
-                    ? new TEvPrivate::TEvResolveSecretResult(1, value)
-                    : new TEvPrivate::TEvResolveSecretResult(1, false, "late secret failure"));
+                    ? NActors::NewEvent<TEvPrivate::TEvResolveSecretResult>(1, value)
+                    : NActors::NewEvent<TEvPrivate::TEvResolveSecretResult>(1, false, "late secret failure"));
             } else {
                 result.Reset(success
-                    ? new TEvPrivate::TEvResolveResourceIdResult(1, value)
-                    : new TEvPrivate::TEvResolveResourceIdResult(1, false, "late resource id failure"));
+                    ? NActors::NewEvent<TEvPrivate::TEvResolveResourceIdResult>(1, value)
+                    : NActors::NewEvent<TEvPrivate::TEvResolveResourceIdResult>(1, false, "late resource id failure"));
             }
             // A secret reply can start resource discovery before DescribeReplication
             // returns. Let only the injected resolver's reply through.
             Delivering = original->Sender;
             auto& runtime = Env.GetRuntime();
-            runtime.Send(new IEventHandle(
+            runtime.Send(IEventHandle::Create(
                 ResolveTablet(runtime, info.ControllerId),
                 original->Sender,
                 result.Release(),
@@ -3445,10 +3446,10 @@ Y_UNIT_TEST_SUITE(StreamResultFreshness) {
         // Hold its replacement's real success so an old callback can race it.
         RequestPause(env, info, 160);
         const auto sendResult = [&](const TActorId& actor, NYdb::EStatus status) {
-            runtime.Send(new IEventHandle(
+            runtime.Send(IEventHandle::Create(
                 ResolveTablet(runtime, info.ControllerId),
                 actor,
-                new TEvPrivate::TEvCreateStreamResult(
+                NActors::NewEvent<TEvPrivate::TEvCreateStreamResult>(
                     worker.ReplicationId(),
                     worker.TargetId(),
                     NYdb::TStatus(status, {})),
@@ -3567,9 +3568,9 @@ Y_UNIT_TEST_SUITE(StreamRetry) {
             if (rejectSource && ev->GetTypeRewrite() == rejectedEvent) {
                 auto status = NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {});
                 IEventBase* response = failConsumer
-                    ? static_cast<IEventBase*>(new TEvYdbProxy::TEvAlterTopicResponse(std::move(status)))
-                    : static_cast<IEventBase*>(new TEvYdbProxy::TEvAlterTableResponse(std::move(status)));
-                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response, 0, ev->Cookie));
+                    ? static_cast<IEventBase*>(NActors::NewEvent<TEvYdbProxy::TEvAlterTopicResponse>(std::move(status)))
+                    : static_cast<IEventBase*>(NActors::NewEvent<TEvYdbProxy::TEvAlterTableResponse>(std::move(status)));
+                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response, 0, ev->Cookie));
                 ev.Reset();
                 rejectSource = false;
                 return;
@@ -3585,7 +3586,7 @@ Y_UNIT_TEST_SUITE(StreamRetry) {
 
             if (responseDelay && delayedCreators.insert(ev->Sender).second) {
                 // Visit a timestamp past the old deadline before delivering the result.
-                runtime.Schedule(new IEventHandle(env.GetSender(), env.GetSender(), new TEvents::TEvWakeup()),
+                runtime.Schedule(IEventHandle::Create(env.GetSender(), env.GetSender(), NActors::NewEvent<TEvents::TEvWakeup>()),
                     responseDelay - TDuration::Seconds(1));
                 runtime.Schedule(ev.Release(), responseDelay);
                 return;
@@ -3695,9 +3696,9 @@ Y_UNIT_TEST_SUITE(StreamRetry) {
         const auto streams = env.GetDescription("/Root/table1").GetPathDescription().GetTable();
         UNIT_ASSERT_VALUES_EQUAL(streams.CdcStreamsSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(streams.GetCdcStreams(0).GetName(), stream.first);
-        auto request = MakeHolder<TEvYdbProxy::TEvDescribeTopicRequest>(
+        auto request = THolder(NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicRequest>(
             TStringBuilder() << "/Root/table1/" << stream.first,
-            NYdb::NTopic::TDescribeTopicSettings());
+            NYdb::NTopic::TDescribeTopicSettings()));
         const auto topic = env.Send<TEvYdbProxy::TEvDescribeTopicResponse>(env.GetYdbProxy(), std::move(request));
         UNIT_ASSERT_C(topic->Get()->Result.IsSuccess(), topic->Get()->Result.GetIssues().ToString());
         const auto& consumers = topic->Get()->Result.GetTopicDescription().GetConsumers();
@@ -3764,10 +3765,10 @@ Y_UNIT_TEST_SUITE(StreamRetry) {
             UNIT_ASSERT(result->IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(result->ReplicationId, worker.ReplicationId());
             UNIT_ASSERT_VALUES_EQUAL(result->TargetId, worker.TargetId());
-            ev.Reset(new IEventHandle(
+            ev.Reset(IEventHandle::Create(
                 ev->GetRecipientRewrite(),
                 ev->Sender,
-                new TEvPrivate::TEvAlterDstResult(
+                NActors::NewEvent<TEvPrivate::TEvAlterDstResult>(
                     result->ReplicationId,
                     result->TargetId,
                     NKikimrScheme::StatusSchemeError,
@@ -3869,10 +3870,10 @@ Y_UNIT_TEST_SUITE(StreamRetry) {
                 ->Get()->Record.GetApplied());
         }
         holdResults = false;
-        runtime.Send(new IEventHandle(
+        runtime.Send(IEventHandle::Create(
             ResolveTablet(runtime, info.ControllerId),
             pending[0]->Sender,
-            new TEvPrivate::TEvCreateStreamResult(
+            NActors::NewEvent<TEvPrivate::TEvCreateStreamResult>(
                 worker.ReplicationId(),
                 worker.TargetId(),
                 NYdb::TStatus(NYdb::EStatus::SCHEME_ERROR, {}))));
@@ -4079,15 +4080,15 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         // Keep only this request delayed; table descriptions also use TxProxy.
         runtime.RegisterService(MakeTxProxyID(), txProxy);
         UNIT_ASSERT(allocation->Sender != obsolete);
-        env.SendAsync(controller, new TEvents::TEvWakeup(TDstAlterResultGate::Release));
+        env.SendAsync(controller, NActors::NewEvent<TEvents::TEvWakeup>(TDstAlterResultGate::Release));
         UNIT_ASSERT(!DescribeReplication(env, info)->Get()->Record.GetState().HasDone());
         for (const bool success : {false, true}) {
-            runtime.Send(new IEventHandle(
+            runtime.Send(IEventHandle::Create(
                 controller,
                 obsolete,
                 success
-                    ? new TEvPrivate::TEvAlterDstResult(1, worker.TargetId())
-                    : new TEvPrivate::TEvAlterDstResult(
+                    ? NActors::NewEvent<TEvPrivate::TEvAlterDstResult>(1, worker.TargetId())
+                    : NActors::NewEvent<TEvPrivate::TEvAlterDstResult>(
                         1,
                         worker.TargetId(),
                         NKikimrScheme::StatusSchemeError,
@@ -4116,10 +4117,10 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
                 NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
         });
         UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
-        runtime.Send(new IEventHandle(
+        runtime.Send(IEventHandle::Create(
             ResolveTablet(runtime, info.ControllerId),
             obsolete,
-            new TEvPrivate::TEvAlterDstResult(
+            NActors::NewEvent<TEvPrivate::TEvAlterDstResult>(
                 1,
                 worker.TargetId(),
                 NKikimrScheme::StatusSchemeError,
@@ -4128,6 +4129,257 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         RestartController(env, info.ControllerId);
         AssertEventuallyDone(env, info);
         AssertDestinationWritable(env);
+    }
+
+    Y_UNIT_TEST(ShouldDetachAllDestinationsWhenDoneArrivesWhileOnlySomeArePaused) {
+        // given
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto info = StartReplication(env, 2, "root@builtin", true);
+        const auto workers = AttachWorkersOfTwoTargets(env, info);
+        TEvTxUserProxy::TEvProposeTransaction::TPtr commit;
+        auto commits = runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&](TEvTxUserProxy::TEvProposeTransaction::TPtr& ev) {
+            if (ev->Get()->Record.GetTransaction().HasCommitWrites()) {
+                commit = std::move(ev);
+            }
+        });
+        env.Send<TEvService::TEvTxIdResult>(info.ControllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
+        SendHeartbeat(env, info.ControllerId, workers.first, TRowVersion(10000, 0));
+        SendHeartbeat(env, info.ControllerId, workers.second, TRowVersion(10000, 0));
+        runtime.WaitFor("GLOBAL commit", [&] { return bool(commit); }, TDuration::Seconds(30));
+        RequestPause(env, info, 134);
+        for (ui32 i = 0; i < 2; ++i) {
+            UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30)),
+                "PAUSE did not stop both workers");
+        }
+        SendWorkerStopped(env, info.ControllerId, workers.first);
+        runtime.WaitFor("first destination paused", [&] {
+            return ReadPersistedDstState(runtime, info.ControllerId, workers.first) == TReplication::EDstState::Paused;
+        }, TDuration::Seconds(30));
+        const auto done = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, MakeDoneRequest(info, 135));
+        UNIT_ASSERT_VALUES_EQUAL(done->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+
+        // when
+        SendWorkerStopped(env, info.ControllerId, workers.second);
+
+        // then
+        runtime.SimulateSleep(TDuration::Seconds(10));
+        UNIT_ASSERT_C(!DescribeReplication(env, info)->Get()->Record.GetState().HasDone(),
+            "DONE completed while the destination paused before it was still read-only");
+        auto success = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
+        success->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        runtime.Send(new IEventHandle(commit->Sender, env.GetSender(), success.Release(), 0, commit->Cookie));
+        runtime.WaitFor("completed DONE", [&] {
+            return DescribeReplication(env, info)->Get()->Record.GetState().HasDone();
+        }, TDuration::Seconds(60));
+        for (const auto* path : {"/Root/replica1", "/Root/replica2"}) {
+            AssertDestinationMode(env, path, NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldFinishDoneWhenWorkerFailsWhileGlobalCommitIsInFlight, CommitStartsAtSchemaBarrierEnd) {
+        // given
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        TEvTxUserProxy::TEvProposeTransaction::TPtr commit;
+        auto commits = runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&](TEvTxUserProxy::TEvProposeTransaction::TPtr& ev) {
+            if (ev->Get()->Record.GetTransaction().HasCommitWrites()) {
+                commit = std::move(ev);
+            }
+        });
+        const auto schema = MakeSchemaChange();
+        if (CommitStartsAtSchemaBarrierEnd) {
+            env.Send<TEvService::TEvSchemaChangeResult>(info.ControllerId, MakeSchemaChangeReport(worker, schema));
+        }
+        env.Send<TEvService::TEvTxIdResult>(info.ControllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
+        const auto done = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, MakeDoneRequest(info, 139));
+        UNIT_ASSERT_VALUES_EQUAL(done->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+        if (CommitStartsAtSchemaBarrierEnd) {
+            CompleteSchemaChange(env, info.ControllerId, worker, schema);
+        }
+        SendHeartbeat(env, info.ControllerId, worker, TRowVersion(10000, 0));
+        runtime.WaitFor("GLOBAL commit", [&] { return bool(commit); }, TDuration::Seconds(30));
+
+        // when
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(worker,
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "write failed"));
+
+        // then
+        runtime.SimulateSleep(TDuration::Seconds(10));
+        const auto state = DescribeReplication(env, info)->Get()->Record.GetState();
+        UNIT_ASSERT_C(!state.HasError(), "A worker error during the DONE wait failed the replication: " << state.DebugString());
+        UNIT_ASSERT_C(!state.HasDone(), "DONE did not wait for the GLOBAL commit in flight after a worker error");
+        auto success = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
+        success->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        runtime.Send(new IEventHandle(commit->Sender, env.GetSender(), success.Release(), 0, commit->Cookie));
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30)),
+            "DONE did not stop the failed worker after the GLOBAL commit completed");
+        SendWorkerStopped(env, info.ControllerId, worker);
+        runtime.WaitFor("completed DONE", [&] {
+            return DescribeReplication(env, info)->Get()->Record.GetState().HasDone();
+        }, TDuration::Seconds(60));
+        AssertDestinationWritable(env);
+    }
+
+    class TSecondDestinationGate {
+        TTestActorRuntime& Runtime;
+        bool Hold = true;
+        TAutoPtr<IEventHandle> Held;
+        TTestActorRuntime::TEventObserverHolder Observer;
+
+    public:
+        static constexpr ui64 TargetId = 2;
+
+        explicit TSecondDestinationGate(TTestActorRuntime& runtime)
+            : Runtime(runtime)
+            , Observer(runtime.AddObserver([this](IEventHandle::TPtr& ev) {
+                if (!Hold || !ev->HasEvent()) {
+                    return;
+                }
+                const auto* result = dynamic_cast<TEvPrivate::TEvCreateDstResult*>(ev->GetBase());
+                if (result && result->TargetId == TargetId) {
+                    Held = std::move(ev);
+                }
+            }))
+        {
+        }
+
+        void Wait() {
+            Runtime.WaitFor("creation result of the second destination", [&] { return bool(Held); });
+        }
+
+        void Drop() {
+            Held.Destroy();
+        }
+
+        void Deliver() {
+            Hold = false;
+            Runtime.Send(Held.Release());
+        }
+    };
+
+    Y_UNIT_TEST(ShouldDetachDestinationWhenItsCreationResultArrivesAfterPauseAndDeferredDone) {
+        // given
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TSecondDestinationGate gate(runtime);
+        const auto info = StartReplication(env, 2, "root@builtin", true);
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        gate.Wait();
+        gate.Drop();
+        env.Send<TEvService::TEvTxIdResult>(info.ControllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
+        RequestPause(env, info, 143);
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30)),
+            "PAUSE did not stop the worker");
+        gate.Wait();
+        const auto done = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, MakeDoneRequest(info, 144));
+        UNIT_ASSERT_VALUES_EQUAL(done->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+
+        // when
+        gate.Deliver();
+
+        // then
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        SendWorkerStopped(env, info.ControllerId, worker);
+        runtime.WaitFor("completed DONE", [&] {
+            return DescribeReplication(env, info)->Get()->Record.GetState().HasDone();
+        }, TDuration::Seconds(60));
+        for (const auto* path : {"/Root/replica1", "/Root/replica2"}) {
+            AssertDestinationMode(env, path, NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
+        }
+    }
+
+    Y_UNIT_TEST(ShouldDetachPausedDestinationWhenControllerRestartsDuringDeferredDoneAfterPauseInterruptedCreation) {
+        // given
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TSecondDestinationGate gate(runtime);
+        const auto info = StartReplication(env, 2, "root@builtin", true);
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        gate.Wait();
+        gate.Drop();
+        env.Send<TEvService::TEvTxIdResult>(info.ControllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
+        RequestPause(env, info, 145);
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30)),
+            "PAUSE did not stop the worker");
+        gate.Wait();
+        const auto done = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, MakeDoneRequest(info, 146));
+        UNIT_ASSERT_VALUES_EQUAL(done->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+        SendWorkerStopped(env, info.ControllerId, worker);
+        runtime.WaitFor("removed worker", [&] {
+            return !ReadWorkerHeartbeatStep(env, info.ControllerId, worker);
+        }, TDuration::Seconds(10));
+        const auto description = DescribeReplication(env, info);
+        const auto& targets = description->Get()->Record.GetTargets();
+        const auto paused = FindIf(targets, [&](const auto& target) { return target.GetId() == worker.TargetId(); });
+        UNIT_ASSERT(paused != targets.end());
+        const TWorkerId interrupted(worker.ReplicationId(), TSecondDestinationGate::TargetId, 0);
+        UNIT_ASSERT(ReadPersistedDstState(runtime, info.ControllerId, interrupted) == TReplication::EDstState::Alter);
+        NActors::TBlockEvents<TEvPrivate::TEvResumeDeferredAlter> resumes(runtime);
+
+        // when
+        RestartController(env, info.ControllerId);
+
+        // then
+        runtime.WaitFor("handled ALTER result of the interrupted destination", [&] {
+            return ReadPersistedDstState(runtime, info.ControllerId, interrupted) == TReplication::EDstState::Done;
+        }, TDuration::Seconds(20));
+        UNIT_ASSERT_C(!resumes.empty(), "The restarted controller did not try to resume the deferred DONE");
+        UNIT_ASSERT_C(!DescribeReplication(env, info)->Get()->Record.GetState().HasDone(),
+            "The restarted controller completed DONE while the paused destination was still read-only");
+        AssertDestinationMode(env, paused->GetDstPath(), NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
+        resumes.Stop().Unblock();
+        runtime.WaitFor("completed DONE", [&] {
+            return DescribeReplication(env, info)->Get()->Record.GetState().HasDone();
+        }, TDuration::Seconds(30));
+        AssertDestinationMode(env, paused->GetDstPath(), NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
+    }
+
+    Y_UNIT_TEST(ShouldDetachAllDestinationsWhenOneIsCreatedDuringDeferredDone) {
+        // given
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TSecondDestinationGate gate(runtime);
+        const auto info = StartReplication(env, 2, "root@builtin", true);
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        gate.Wait();
+        env.Send<TEvService::TEvTxIdResult>(info.ControllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
+        const auto done = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, MakeDoneRequest(info, 136));
+        UNIT_ASSERT_VALUES_EQUAL(done->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+
+        // when
+        gate.Deliver();
+
+        // then
+        runtime.SimulateSleep(TDuration::Seconds(10));
+        UNIT_ASSERT_C(!DescribeReplication(env, info)->Get()->Record.GetState().HasDone(),
+            "DONE completed after detaching only the destination created during its wait");
+        SendHeartbeat(env, info.ControllerId, worker, TRowVersion(10000, 0));
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(10)),
+            "DONE did not stop the worker after all workers reported heartbeats");
+        SendWorkerStopped(env, info.ControllerId, worker);
+        runtime.WaitFor("completed DONE", [&] {
+            return DescribeReplication(env, info)->Get()->Record.GetState().HasDone();
+        }, TDuration::Seconds(60));
+        for (const auto* path : {"/Root/replica1", "/Root/replica2"}) {
+            AssertDestinationMode(env, path, NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
+        }
     }
 
     Y_UNIT_TEST_TWIN(StreamLimiterCancellation, Create) {
@@ -4305,13 +4557,13 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
             .StreamName = "stream",
         }));
         runtime.EnableScheduleForActor(waiting);
-        runtime.Send(new IEventHandle(stuck, deadProxy, new TEvYdbProxy::TEvAlterTableResponse(
+        runtime.Send(IEventHandle::Create(stuck, deadProxy, NActors::NewEvent<TEvYdbProxy::TEvAlterTableResponse>(
             NYdb::TStatus(NYdb::EStatus::UNAVAILABLE, {})), 0, failed->Cookie));
         const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTableRequest>(liveProxy, TDuration::Seconds(5));
         UNIT_ASSERT_C(request, "A retrying remover must not hold the only drop-stream slot");
         UNIT_ASSERT_VALUES_EQUAL(request->Sender, waiting);
         // The stuck remover queues again and gets the slot once the other one is done.
-        runtime.Send(new IEventHandle(waiting, liveProxy, new TEvYdbProxy::TEvAlterTableResponse(
+        runtime.Send(IEventHandle::Create(waiting, liveProxy, NActors::NewEvent<TEvYdbProxy::TEvAlterTableResponse>(
             NYdb::TStatus(NYdb::EStatus::SUCCESS, {})), 0, request->Cookie));
         UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTableRequest>(deadProxy)->Sender, stuck);
     }
@@ -4364,7 +4616,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
             runtime.RegisterService(MakeSchemeCacheID(), schemeCache);
             env.SendAsync(
                 describeGate,
-                new TEvents::TEvWakeup(TDescribePathRequestGate::ReleaseRequestTag()));
+                NActors::NewEvent<TEvents::TEvWakeup>(TDescribePathRequestGate::ReleaseRequestTag()));
         }
 
         const auto description = DescribeReplication(env, info);
@@ -4477,7 +4729,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
             for (const auto status : {NYdb::EStatus::SCHEME_ERROR, NYdb::EStatus::SUCCESS}) {
                 env.SendAsync(
                     info.ControllerId,
-                    new TEvPrivate::TEvCreateStreamResult(
+                    NActors::NewEvent<TEvPrivate::TEvCreateStreamResult>(
                         1,
                         targetId,
                         NYdb::TStatus(status, NYdb::NIssue::TIssues())));
@@ -4492,7 +4744,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
             // Crash after DONE was persisted but before local cleanup completed.
             RestartController(env, info.ControllerId);
         } else {
-            env.SendAsync(controllerGate, new TEvents::TEvWakeup(TDstAlterResultGate::Release));
+            env.SendAsync(controllerGate, NActors::NewEvent<TEvents::TEvWakeup>(TDstAlterResultGate::Release));
         }
         AssertEventuallyDone(env, info);
         checkLateResults(true);
@@ -4854,7 +5106,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
             NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
             NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "reader failed"));
         UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasError());
-        env.SendAsync(controller, new TEvents::TEvWakeup(TCompleteWorkerSetGate::Release));
+        env.SendAsync(controller, NActors::NewEvent<TEvents::TEvWakeup>(TCompleteWorkerSetGate::Release));
         const auto released = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30));
         UNIT_ASSERT(released);
         UNIT_ASSERT_VALUES_EQUAL(released->Get()->Tag, TCompleteWorkerSetGate::Released);
@@ -4916,7 +5168,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
             NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
             NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "reader failed"));
         UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasError());
-        env.SendAsync(controller, new TEvents::TEvWakeup(TRunWorkerGate::Release));
+        env.SendAsync(controller, NActors::NewEvent<TEvents::TEvWakeup>(TRunWorkerGate::Release));
         const auto releasedRun = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30));
         UNIT_ASSERT(releasedRun);
         UNIT_ASSERT_VALUES_EQUAL(releasedRun->Get()->Tag, TRunWorkerGate::Released);
@@ -4926,7 +5178,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasStandBy());
 
         // when
-        env.SendAsync(controller, new TEvents::TEvWakeup(TCompleteWorkerSetGate::Release));
+        env.SendAsync(controller, NActors::NewEvent<TEvents::TEvWakeup>(TCompleteWorkerSetGate::Release));
 
         // then
         UNIT_ASSERT_C(WaitFor([&] {
@@ -6116,7 +6368,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
         runtime.RegisterService(MakeSchemeCacheID(), schemeCache);
         env.SendAsync(describeTopicGate,
-            new TEvents::TEvWakeup(TDescribePathRequestGate::ReleaseRequestTag()));
+            NActors::NewEvent<TEvents::TEvWakeup>(TDescribePathRequestGate::ReleaseRequestTag()));
 
         const auto replacement = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(replacement->Get()->Record.GetWorker()), worker);
@@ -6368,7 +6620,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
         Cerr << "Delayed CompleteWorkerSet: index target " << indexId
             << " removed from memory and storage; releasing original registrar event" << Endl;
-        env.SendAsync(controller, new TEvents::TEvWakeup(TCompleteWorkerSetGate::Release));
+        env.SendAsync(controller, NActors::NewEvent<TEvents::TEvWakeup>(TCompleteWorkerSetGate::Release));
         const auto released = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(released->Get()->Tag, TCompleteWorkerSetGate::Released);
         const auto afterRelease = DescribeReplication(env, info);
@@ -6443,7 +6695,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         }
 
         void ReleaseDropDstResult() {
-            Env.SendAsync(Controller, new TEvents::TEvWakeup(TDropDstResultGate::Release));
+            Env.SendAsync(Controller, NActors::NewEvent<TEvents::TEvWakeup>(TDropDstResultGate::Release));
             const auto released = Env.GetRuntime().GrabEdgeEvent<TEvents::TEvWakeup>(Env.GetSender(), TDuration::Seconds(60));
             UNIT_ASSERT_C(released, "The held DropDstResult was not released");
             UNIT_ASSERT_VALUES_EQUAL(released->Get()->Tag, TDropDstResultGate::Released);
@@ -7015,7 +7267,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             TSchemaDescribeGate::Blocked);
 
         runtime.RegisterService(pipeService, pipeCache);
-        env.SendAsync(gate, new TEvents::TEvWakeup(TSchemaDescribeGate::Release));
+        env.SendAsync(gate, NActors::NewEvent<TEvents::TEvWakeup>(TSchemaDescribeGate::Release));
         const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(release->Get()->Record.GetWorker()), base);
         UNIT_ASSERT(release->Get()->Record.GetSchema().HasIndexes());
@@ -7065,7 +7317,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             TSchemaDescribeGate::Blocked);
 
         runtime.RegisterService(pipeService, pipeCache);
-        env.SendAsync(gate, new TEvents::TEvWakeup(TSchemaDescribeGate::Release));
+        env.SendAsync(gate, NActors::NewEvent<TEvents::TEvWakeup>(TSchemaDescribeGate::Release));
         const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(release->Get()->Record.GetWorker()), worker);
         UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription().GetTable().TableIndexesSize(), 0);
@@ -7135,7 +7387,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
                 AttachWorkers(env, info.ControllerId, {worker});
                 runtime.RegisterService(pipeService, pipeCache);
-                env.SendAsync(gate, new TEvents::TEvWakeup(TSchemaDescribeGate::Release));
+                env.SendAsync(gate, NActors::NewEvent<TEvents::TEvWakeup>(TSchemaDescribeGate::Release));
             }
 
             const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
@@ -7276,7 +7528,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
         runtime.Send(new IEventHandle(commit->Sender, env.GetSender(), success.Release(), 0, writeTxId));
         DescribeReplication(env, info);
-        env.SendAsync(gate, new TEvents::TEvWakeup(TSchemaDescribeGate::Release));
+        env.SendAsync(gate, NActors::NewEvent<TEvents::TEvWakeup>(TSchemaDescribeGate::Release));
         // The preflight stopped before the table change, but the last assignment is gone.
         // Stop its replacement before DDL to inspect and recover that state.
         UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag,
@@ -7295,7 +7547,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         AttachWorkers(env, info.ControllerId, {worker});
         runtime.RegisterService(pipeService, pipeCache);
         runtime.RegisterService(MakeTxProxyID(), txProxy);
-        env.SendAsync(gate, new TEvents::TEvWakeup(TSchemaDescribeGate::Release));
+        env.SendAsync(gate, NActors::NewEvent<TEvents::TEvWakeup>(TSchemaDescribeGate::Release));
         runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
         WaitForColumnCount(env, "/Root/replica1", 3);
         CompleteSchemaChange(env, info.ControllerId, worker, schema);
@@ -7336,7 +7588,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.SendAsync(controllerId, MakeSchemaChangeReport(worker, schema));
         UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag,
             TSchemaDescribeGate::Blocked);
-        env.SendAsync(gate, new TEvents::TEvWakeup(TSchemaDescribeGate::Release));
+        env.SendAsync(gate, NActors::NewEvent<TEvents::TEvWakeup>(TSchemaDescribeGate::Release));
         UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag,
             TSchemaDescribeGate::Blocked);
 
@@ -7353,7 +7605,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         AttachWorkers(env, controllerId, {first, second});
         DescribeReplication(env, info);
         runtime.RegisterService(pipeService, pipeCache);
-        env.SendAsync(gate, new TEvents::TEvWakeup(TSchemaDescribeGate::Release));
+        env.SendAsync(gate, NActors::NewEvent<TEvents::TEvWakeup>(TSchemaDescribeGate::Release));
         runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
         WaitForColumnCount(env, "/Root/replica1", 3);
         CompleteSchemaChange(env, controllerId, worker, schema);
@@ -7407,7 +7659,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
         // then
         runtime.RegisterService(pipeService, pipeCache);
-        env.SendAsync(gate, new TEvents::TEvWakeup(TSchemaDescribeGate::Release));
+        env.SendAsync(gate, NActors::NewEvent<TEvents::TEvWakeup>(TSchemaDescribeGate::Release));
         runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
         CompleteSchemaChange(env, controllerId, worker, schema);
 
@@ -7525,6 +7777,131 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         }
 
         WaitForPaused(env, info);
+    }
+
+    Y_UNIT_TEST(ShouldIgnoreSchemaReportWhileDoneWaitsForGlobalCommit) {
+        // given
+        TEnv env;
+        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto controllerId = info.ControllerId;
+        auto& runtime = env.GetRuntime();
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, controllerId, {worker});
+
+        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
+        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        const auto txId = env.Send<TEvService::TEvTxIdResult>(controllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}))->Get()->Record.GetVersionTxIds(0).GetTxId();
+        SendHeartbeat(env, controllerId, worker, TRowVersion(10000, 0));
+        const auto commit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
+        const auto done = env.Send<TEvController::TEvAlterReplicationResult>(controllerId, MakeDoneRequest(info, 3000));
+        UNIT_ASSERT_VALUES_EQUAL(done->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+
+        // when
+        env.SendAsync(controllerId, MakeSchemaChangeReport(worker, MakeSchemaChange()));
+        const auto sameTxId = env.Send<TEvService::TEvTxIdResult>(controllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}))->Get()->Record.GetVersionTxIds(0).GetTxId();
+        UNIT_ASSERT_VALUES_EQUAL(sameTxId, txId);
+        auto success = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
+        success->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        runtime.Send(new IEventHandle(commit->Sender, env.GetSender(), success.Release(), 0, txId));
+
+        // then
+        UNIT_ASSERT_C(!GrabEdgeEventWithin<TEvService::TEvSchemaChangeResult>(env, TDuration::Seconds(1)),
+            "DONE started a schema barrier while it waited only for a GLOBAL commit");
+        UNIT_ASSERT_C(GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(30)),
+            "DONE did not stop workers after the GLOBAL commit completed");
+        SendWorkerStopped(env, controllerId, worker);
+        AssertEventuallyDone(env, info);
+        WaitForColumnCount(env, "/Root/replica1", 2);
+    }
+
+    Y_UNIT_TEST(ShouldCommitReadyGroupBeforeDoneWhenSchemaBarrierOutlastsDoneTimeout) {
+        // given
+        TEnv env;
+        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto controllerId = info.ControllerId;
+        auto& runtime = env.GetRuntime();
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, controllerId, {worker});
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+
+        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
+        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        const auto schema = MakeSchemaChange();
+        env.SendAsync(controllerId, MakeSchemaChangeReport(worker, schema));
+        runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        WaitForColumnCount(env, "/Root/replica1", 3);
+        const auto done = env.Send<TEvController::TEvAlterReplicationResult>(controllerId, MakeDoneRequest(info, 3001));
+        UNIT_ASSERT_VALUES_EQUAL(done->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+        const auto txId = env.Send<TEvService::TEvTxIdResult>(controllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}))->Get()->Record.GetVersionTxIds(0).GetTxId();
+        Sleep(TDuration::Seconds(2));
+        TControlBoard::SetValue(30, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        CompleteSchemaChange(env, controllerId, worker, schema);
+        SendHeartbeat(env, controllerId, worker, TRowVersion(10000, 0));
+        const auto commit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
+        auto overloaded = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
+        overloaded->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardOverloaded);
+
+        // when
+        runtime.Send(new IEventHandle(commit->Sender, env.GetSender(), overloaded.Release(), 0, txId));
+
+        // then
+        const auto retry = GrabEdgeEventWithin<TEvTxUserProxy::TEvProposeTransaction>(env, TDuration::Seconds(10));
+        UNIT_ASSERT_C(retry, "DONE dropped a ready GLOBAL commit after a schema barrier outlasted its timeout");
+        UNIT_ASSERT_VALUES_EQUAL(retry->Get()->Record.GetTransaction().GetCommitWrites().GetWriteTxId(), txId);
+        UNIT_ASSERT_C(!GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(1)),
+            "DONE stopped workers before the ready GLOBAL commit completed");
+        auto success = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
+        success->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        runtime.Send(new IEventHandle(retry->Sender, env.GetSender(), success.Release(), 0, txId));
+        runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
+        SendWorkerStopped(env, controllerId, worker);
+        AssertEventuallyDone(env, info);
+    }
+
+    Y_UNIT_TEST(ShouldNotResumeGlobalCommitsWhenDoneIsRequestedAgainAfterAlterStarts) {
+        // given
+        TEnv env;
+        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto controllerId = info.ControllerId;
+        auto& runtime = env.GetRuntime();
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, controllerId, {worker});
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+
+        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
+        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        const auto firstTxId = env.Send<TEvService::TEvTxIdResult>(controllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}))->Get()->Record.GetVersionTxIds(0).GetTxId();
+        env.Send<TEvService::TEvTxIdResult>(controllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(15000, 0)}));
+        SendHeartbeat(env, controllerId, worker, TRowVersion(20000, 0));
+        const auto commit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
+        const auto firstDone = env.Send<TEvController::TEvAlterReplicationResult>(controllerId, MakeDoneRequest(info, 3002));
+        UNIT_ASSERT_VALUES_EQUAL(firstDone->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+        Sleep(TDuration::Seconds(2));
+        auto success = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
+        success->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        runtime.Send(new IEventHandle(commit->Sender, env.GetSender(), success.Release(), 0, firstTxId));
+        runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
+
+        // when
+        const auto secondDone = env.Send<TEvController::TEvAlterReplicationResult>(controllerId, MakeDoneRequest(info, 3003));
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(secondDone->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+        UNIT_ASSERT_C(!GrabEdgeEventWithin<TEvTxUserProxy::TEvProposeTransaction>(env, TDuration::Seconds(2)),
+            "A repeated DONE resumed GLOBAL commits after the destination ALTER had started");
+        SendWorkerStopped(env, controllerId, worker);
+        AssertEventuallyDone(env, info);
     }
 
     Y_UNIT_TEST(GlobalBarrierWithoutPendingWritesWaitsForFreshHeartbeat) {
@@ -8102,7 +8479,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             .GetPathDescription().GetTable().ColumnsSize(), 2);
 
         runtime.RegisterService(pipeService, pipeCache);
-        env.SendAsync(gate, new TEvents::TEvWakeup(TSchemaDescribeGate::Release));
+        env.SendAsync(gate, NActors::NewEvent<TEvents::TEvWakeup>(TSchemaDescribeGate::Release));
 
         const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(release->Get()->Record.GetWorker()), barrierWorker);
@@ -8873,7 +9250,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             return env.Send<NMon::TEvRemoteHttpInfoRes>(info.ControllerId, new NMon::TEvRemoteHttpInfo(std::move(request)))
                 ->Get()->Html.Contains("skipped: waiting for ROW index heartbeat support");
         }, 600));
-        env.GetRuntime().Send(new IEventHandle(env.GetSender(), env.GetSender(), new TEvents::TEvWakeup()));
+        env.GetRuntime().Send(IEventHandle::Create(env.GetSender(), env.GetSender(), NActors::NewEvent<TEvents::TEvWakeup>()));
         TAutoPtr<IEventHandle> handle;
         const auto [early, marker] = env.GetRuntime().GrabEdgeEvents<TEvService::TEvRunWorker, TEvents::TEvWakeup>(handle);
         UNIT_ASSERT_C(marker && !early, "index-build worker was assigned to a service without ROW index heartbeats");
@@ -9028,7 +9405,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription()
                 .GetTable().TableIndexesSize(), 0);
             if (removalGate && !settings.Restart) {
-                env.SendAsync(removalGate, new TEvents::TEvWakeup(TWorkerRemovalGate::Release));
+                env.SendAsync(removalGate, NActors::NewEvent<TEvents::TEvWakeup>(TWorkerRemovalGate::Release));
             }
 
             SendWorkerStopped(env, info.ControllerId, base);
@@ -9124,7 +9501,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         };
         runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
         limits.SetInflightDropStreamLimit(2);
-        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCancelDropStream());
+        env.SendAsync(info.ControllerId, NActors::NewEvent<TEvPrivate::TEvCancelDropStream>());
         const auto first = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender(), TDuration::Seconds(5));
         const auto second = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender(), TDuration::Seconds(5));
         UNIT_ASSERT_C(first && second, "Index cancellation retired a queued DROP stream remover");
@@ -9210,7 +9587,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
 
         const auto checkLateResults = [&](bool done) {
             for (const auto status : {NYdb::EStatus::SUCCESS, NYdb::EStatus::SCHEME_ERROR}) {
-                env.SendAsync(info.ControllerId, new TEvPrivate::TEvCreateStreamResult(
+                env.SendAsync(info.ControllerId, NActors::NewEvent<TEvPrivate::TEvCreateStreamResult>(
                     base.ReplicationId(), indexTargetId, NYdb::TStatus(status, NYdb::NIssue::TIssues())));
                 const auto state = DescribeReplication(env, info)->Get()->Record.GetState();
                 UNIT_ASSERT_C(done ? state.HasDone() : state.HasStandBy(), state.DebugString());
@@ -9228,7 +9605,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         }
 
         runtime.RegisterService(pipeService, pipeCache);
-        env.SendAsync(gate, new TEvents::TEvWakeup(TSchemaDescribeGate::Release));
+        env.SendAsync(gate, NActors::NewEvent<TEvents::TEvWakeup>(TSchemaDescribeGate::Release));
         env.StopWorker(base);
         AssertEventuallyDone(env, info);
         env.AssertBuildPhase(indexWorker, NKikimrReplication::TIndexBuildState::CANCELLED);
@@ -9504,7 +9881,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         // then
         env.AssertBuildPhase(worker, NKikimrReplication::TIndexBuildState::FILLING);
         runtime.RegisterService(pipeService, pipeCache);
-        env.SendAsync(gate, new TEvents::TEvWakeup(TSchemaDescribeGate::Release));
+        env.SendAsync(gate, NActors::NewEvent<TEvents::TEvWakeup>(TSchemaDescribeGate::Release));
         const auto stop = runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30));
         UNIT_ASSERT_C(stop, "DONE did not cancel the index build after the base table alter");
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), worker);
@@ -9649,7 +10026,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         CompleteSchemaChange(env, env.Info.ControllerId, env.Base, MakeSyncIndexSchemaChange());
         env.ReportDropIndex();
         env.WaitForDeferredDropIndex();
-        env.SendAsync(env.Gate, new TEvents::TEvWakeup(env.Cancel->Get()->Tag));
+        env.SendAsync(env.Gate, NActors::NewEvent<TEvents::TEvWakeup>(env.Cancel->Get()->Tag));
         UNIT_ASSERT_C(WaitFor([&] {
             return ReadIndexBuild(env, env.Info.ControllerId, env.Worker).GetPhase()
                 == NKikimrReplication::TIndexBuildState::CANCELLED;
@@ -9666,7 +10043,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(release->Get()->Record.GetWorker()), env.Base);
         CompleteSchemaChange(env, env.Info.ControllerId, env.Base, MakeDropIndexSchemaChange());
         SendHeartbeat(env, env.Info.ControllerId, env.Base, TRowVersion(500, 0));
-        env.SendAsync(controller, new TEvents::TEvWakeup(TDeferredAlterResumeGate::Release));
+        env.SendAsync(controller, NActors::NewEvent<TEvents::TEvWakeup>(TDeferredAlterResumeGate::Release));
         env.StopWorker(env.Base);
         AssertEventuallyDone(env, env.Info);
     }
@@ -9683,7 +10060,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         }), "Base table barrier did not defer the column report without index metadata");
 
         // when
-        env.SendAsync(env.Gate, new TEvents::TEvWakeup(env.Cancel->Get()->Tag));
+        env.SendAsync(env.Gate, NActors::NewEvent<TEvents::TEvWakeup>(env.Cancel->Get()->Tag));
 
         // then
         UNIT_ASSERT_C(WaitFor([&] {
@@ -9708,7 +10085,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         TIndexCancellationInFlightEnv env;
 
         // when
-        env.SendAsync(env.Gate, new TEvents::TEvWakeup(env.Cancel->Get()->Tag));
+        env.SendAsync(env.Gate, NActors::NewEvent<TEvents::TEvWakeup>(env.Cancel->Get()->Tag));
 
         // then
         UNIT_ASSERT_C(WaitFor([&] {
@@ -9811,7 +10188,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
                     NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
                 UNIT_ASSERT_C(!unfilled.IsSuccess(), "Index is readable before it is filled");
                 execute("UPSERT INTO `/Root/table1` (key, value) VALUES (5, 'during-fill');");
-                env.SendAsync(progressGate, new TEvents::TEvWakeup(TIndexBuildProgressGate::Release));
+                env.SendAsync(progressGate, NActors::NewEvent<TEvents::TEvWakeup>(TIndexBuildProgressGate::Release));
                 env.SendAsync(info.ControllerId, new TEvents::TEvPoisonPill());
                 InvalidateTabletResolverCache(env.GetRuntime(), info.ControllerId);
                 restartedDuringBuild = true;

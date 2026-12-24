@@ -456,7 +456,7 @@ public:
         const auto sourceFeedId = Source.GetPathId(SourceFeed);
         Scheme(Destination, "CREATE TABLE `/Root/replica` (key Uint32, value Uint32, PRIMARY KEY (key));");
         CreateSwitchover(Destination, Source.GetEndpoint());
-        WaitForState(NKikimrReplication::TReplicationState::kError, "CDC switchover requires an existing destination stream");
+        WaitForState(NKikimrReplication::TReplicationState::kError, "CDC attachment requires an existing destination stream");
         DropWithAbsentStream(forceDone, sourceFeedId);
     }
 

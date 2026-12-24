@@ -228,8 +228,8 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
 
     void HandleCdcStream(const NKikimrScheme::TEvDescribeSchemeResult& record) {
         if (record.GetStatus() == NKikimrScheme::StatusPathDoesNotExist) {
-            if (Cdc.Switchover) {
-                return Error(record.GetStatus(), "CDC switchover requires an existing destination stream",
+            if (Cdc.AttachExisting) {
+                return Error(record.GetStatus(), "CDC attachment requires an existing destination stream",
                     ECdcCreateFailure::StreamAbsent);
             }
             if (Cdc.Settings.StreamPathId || Cdc.Settings.TopicPathId) {
@@ -252,7 +252,7 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         TString error;
         if (!Cdc.CheckStream(record, SchemeShardId, Owner, error)) {
             const auto createTxId = record.GetPathDescription().GetSelf().GetCreateTxId();
-            const bool otherCreator = !Cdc.Switchover && createTxId && createTxId != Cdc.InitialCreateTxId;
+            const bool otherCreator = !Cdc.AttachExisting && createTxId && createTxId != Cdc.InitialCreateTxId;
             return Error(NKikimrScheme::StatusPreconditionFailed, error,
                 otherCreator ? ECdcCreateFailure::StreamAbsent : ECdcCreateFailure::Other);
         }
@@ -471,7 +471,7 @@ public:
     TDstCdcCreator(const TActorId& parent, ui64 schemeShardId, const TString& database,
             const TPathId& replicationPathId, ui64 rid, ui64 tid,
             EConsistencyLevel consistency, const NKikimrReplicationController::TCdcTarget& birth,
-            const TString& consumer, bool switchover)
+            const TString& consumer, bool attachExisting)
         : TDstCdcCreator(EMode::Attach, parent, schemeShardId, database, replicationPathId, rid, tid)
     {
         Consistency = consistency;
@@ -480,7 +480,7 @@ public:
         if (birth.HasStreamPathId()) {
             Cdc.Settings.StreamPathId = TPathId::FromProto(birth.GetStreamPathId());
         }
-        Cdc.Switchover = switchover;
+        Cdc.AttachExisting = attachExisting;
         Cdc.ActivateOnDetach = birth.GetActivateOnDetach();
         Cdc.InitialCreateTxId = birth.GetInitialCreateTxId();
         Definition = birth.GetDefinition();

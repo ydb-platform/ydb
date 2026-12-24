@@ -441,6 +441,14 @@ const TPath::TChecker& TPath::TChecker::CanCreateCdcStream(const TCdcStreamAcces
         return Fail(EStatus::StatusPreconditionFailed, "Replication requires an internal disabled changefeed");
     }
 
+    return IsCdcReplicationTable(*access.ExpectedOwner);
+}
+
+const TPath::TChecker& TPath::TChecker::IsCdcReplicationTable(const TPathId& expectedOwner) const {
+    if (Failed) {
+        return *this;
+    }
+
     if (!Path.IsCommonSensePath()) {
         return Fail(EStatus::StatusPreconditionFailed, "Replication requires a standalone table");
     }
@@ -450,10 +458,9 @@ const TPath::TChecker& TPath::TChecker::CanCreateCdcStream(const TCdcStreamAcces
         return Fail(EStatus::StatusPreconditionFailed, "Replica table metadata is missing");
     }
 
-    const auto& expected = *access.ExpectedOwner;
     const auto& config = table->second->ReplicationConfig();
-    const bool owned = config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == expected;
-    const bool validOwner = expected && expected.OwnerId && expected.LocalPathId;
+    const bool owned = config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == expectedOwner;
+    const bool validOwner = expectedOwner && expectedOwner.OwnerId && expectedOwner.LocalPathId;
     if (!validOwner || !owned) {
         return Fail(EStatus::StatusPreconditionFailed, "Changefeed replication owner mismatch");
     }

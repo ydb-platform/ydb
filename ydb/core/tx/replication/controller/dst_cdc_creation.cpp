@@ -199,7 +199,7 @@ bool TCdcCreation::CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& rec
     Ydb::Table::ChangefeedDescription expected, actual;
     FillChangefeedDescription(expected, Definition.GetStreamDescription());
     FillChangefeedDescription(actual, desc.GetCdcStreamDescription());
-    NeedsDisable = Switchover && ActivateOnDetach && actual.state() == Ydb::Table::ChangefeedDescription::STATE_ENABLED;
+    NeedsDisable = AttachExisting && ActivateOnDetach && actual.state() == Ydb::Table::ChangefeedDescription::STATE_ENABLED;
     if (NeedsDisable) {
         expected.set_state(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
     }
@@ -212,7 +212,7 @@ bool TCdcCreation::CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& rec
         error = "CDC destination requires inherited owner and ACL";
         return false;
     }
-    if (!Switchover && InitialCreateTxId
+    if (!AttachExisting && InitialCreateTxId
         && (self.GetCreateTxId() != InitialCreateTxId || self.GetVersion().GetCdcStreamVersion() != 1))
     {
         error = "CDC stream was not created by the saved creation request";
@@ -267,21 +267,27 @@ bool TCdcCreation::CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& reco
         error = "CDC destination requires inherited owner and ACL";
         return false;
     }
-    if (!Switchover && InitialCreateTxId && self.GetCreateTxId() != InitialCreateTxId) {
+    if (!AttachExisting && InitialCreateTxId && self.GetCreateTxId() != InitialCreateTxId) {
         error = "CDC topic was not created by the saved creation request";
         return false;
     }
     NeedsTopicSetup = config.GetReplicationSourceConsumer().empty();
-    if (Switchover) {
-        // A previous promotion may have left the managed topic marker in place.
-        // The table owner fences the new mirror and MirrorFrom carries its consumer.
-        return true;
-    }
-    if (NeedsTopicSetup) {
+    if (!AttachExisting && NeedsTopicSetup) {
         if (self.GetVersion().GetPQVersion() != 1 || config.ConsumersSize()) {
             error = "CDC destination changed before initial topic setup";
             return false;
         }
+        return true;
+    }
+
+    if (config.GetPartitionConfig().GetStorageLimitBytes() != Topic.GetPartitionConfig().GetStorageLimitBytes()) {
+        error = "CDC destination topic storage limit changed";
+        return false;
+    }
+
+    if (AttachExisting) {
+        // A previous promotion may have left the managed topic marker in place.
+        // The table owner fences the new mirror and MirrorFrom carries its consumer.
         return true;
     }
 
@@ -290,11 +296,6 @@ bool TCdcCreation::CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& reco
         || self.GetVersion().GetPQVersion() < 2)
     {
         error = "CDC destination registration changed or was not applied";
-        return false;
-    }
-
-    if (config.GetPartitionConfig().GetStorageLimitBytes() != Topic.GetPartitionConfig().GetStorageLimitBytes()) {
-        error = "CDC destination topic storage limit changed";
         return false;
     }
 
@@ -314,7 +315,7 @@ void TCdcCreation::FillTopicSetup(NKikimrSchemeOp::TModifyScheme& tx,
     config = record.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
     config.ClearPartitionKeySchema();
     config.SetReplicationSourceConsumer(Settings.Consumer);
-    if (!Switchover) {
+    if (!AttachExisting) {
         CopyTopicSetup(Topic, config);
     }
 

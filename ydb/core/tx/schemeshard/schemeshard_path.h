@@ -75,6 +75,7 @@ public:
         const TChecker& NotBackupTable(EStatus status = EStatus::StatusSchemeError) const;
         const TChecker& NotReadOnlyColumnTable(EStatus status = EStatus::StatusSchemeError) const;
         const TChecker& CanCreateCdcStream(const TCdcStreamAccess& access) const;
+        const TChecker& IsCdcReplicationTable(const TPathId& expectedOwner) const;
         const TChecker& NotAsyncReplicaTable(EStatus status = EStatus::StatusSchemeError) const;
         const TChecker& IsBlockStoreVolume(EStatus status = EStatus::StatusNameConflict) const;
         const TChecker& IsFileStore(EStatus status = EStatus::StatusNameConflict) const;

@@ -1323,7 +1323,7 @@ TStatus TImportFileClient::TImpl::UpsertCsv(IInputStream& input,
 
         jobInflightManager->AcquireJob();
 
-        if (!ProcessingPool->AddFunc(workerFunc)) {
+        if (!ProcessingPool->AddFunc(std::move(workerFunc))) {
             return MakeStatus(EStatus::INTERNAL_ERROR, "Couldn't add worker func");
         }
 
@@ -1463,7 +1463,7 @@ TStatus TImportFileClient::TImpl::UpsertCsvByBlocks(const TString& filePath,
                     }
                     line.erase(line.size() - Settings.Delimiter_.size());
                 }
-                buffer.push_back(line);
+                buffer.push_back(std::move(line));
                 ++idx;
                 if (readBytes >= nextBorder && Settings.Verbose_) {
                     nextBorder += VerboseModeStepSize;

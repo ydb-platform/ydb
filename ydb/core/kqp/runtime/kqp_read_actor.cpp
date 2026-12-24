@@ -84,6 +84,7 @@ public:
         TMaybe<ui32> FirstUnprocessedRequest;
         TMaybe<ui32> ReadId;
         ui64 TabletId;
+        IKqpGateway::TKqpSnapshot FollowerSnapshot;
 
         TVector<Ydb::Issue::IssueMessage> Issues;
 
@@ -689,7 +690,8 @@ public:
                 PendingShards.PushBack(state.Release());
                 return;
             }
-        } else if (!Snapshot.IsValid() && !Settings->HasLockTxId() && !Settings->GetAllowInconsistentReads()) {
+        } else if (!Snapshot.IsValid() && !state->FollowerSnapshot.IsValid()
+                && !Settings->HasLockTxId() && !Settings->GetAllowInconsistentReads()) {
             return RuntimeError("Inconsistent reads without locks", NDqProto::StatusIds::UNAVAILABLE);
         }
         if (Settings->GetIsolationLevel() == NKqpProto::EIsolationLevel::ISOLATION_LEVEL_SNAPSHOT_RO) {
@@ -753,6 +755,8 @@ public:
                 {"pointsCount", points.size()});
 
             auto newShard = MakeHolder<TShardState>(partition.ShardId);
+            // A split continues the original range at its own snapshot.
+            newShard->FollowerSnapshot = state->FollowerSnapshot;
 
             if (routeHnswShards) {
                 // Both partitions and centroid ranges are sorted by key.
@@ -1013,9 +1017,10 @@ public:
 
         YQL_ENSURE(!Settings->GetIsBatch() || BatchOperationReadColumns.size() == KeyColumnTypes.size());
 
-        if (Snapshot.IsValid()) {
-            record.MutableSnapshot()->SetTxId(Snapshot.TxId);
-            record.MutableSnapshot()->SetStep(Snapshot.Step);
+        const auto& snapshot = UseFollowers ? state->FollowerSnapshot : Snapshot;
+        if (snapshot.IsValid()) {
+            record.MutableSnapshot()->SetTxId(snapshot.TxId);
+            record.MutableSnapshot()->SetStep(snapshot.Step);
         }
 
         //if (RuntimeSettings.Timeout) {
@@ -1083,8 +1088,8 @@ public:
             {"limit", limit},
             {"readId", id},
             {"reverse", record.GetReverse()},
-            {"snapshotTxId", Settings->GetSnapshot().GetTxId()},
-            {"snapshotStep", Settings->GetSnapshot().GetStep()},
+            {"snapshotTxId", snapshot.TxId},
+            {"snapshotStep", snapshot.Step},
             {"lockTxId", Settings->GetLockTxId()},
             {"lockNodeId", Settings->GetLockNodeId()},
             {"lockMode", Settings->GetLockMode()});
@@ -1295,8 +1300,9 @@ public:
             }
         }
 
-        if (!Snapshot.IsValid()) {
-            Snapshot = IKqpGateway::TKqpSnapshot(record.GetSnapshot().GetStep(), record.GetSnapshot().GetTxId());
+        auto& snapshot = UseFollowers ? Reads[id].Shard->FollowerSnapshot : Snapshot;
+        if (!snapshot.IsValid() && record.HasSnapshot()) {
+            snapshot = IKqpGateway::TKqpSnapshot(record.GetSnapshot().GetStep(), record.GetSnapshot().GetTxId());
         }
 
         LockInfo.Add(record);

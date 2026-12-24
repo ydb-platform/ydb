@@ -75,6 +75,42 @@ Y_UNIT_TEST_SUITE(DBRowLocks) {
         check();
     }
 
+    Y_UNIT_TEST(NextAllBoundsInvisibleKeys) {
+        TDbExec me;
+        const ui32 table = 1;
+        me.ToLine().Begin();
+        me.ToLine().Apply(*TAlter()
+            .AddTable("test", table)
+            .AddColumn(table, "key", 1, ETypes::Uint64, false, false)
+            .AddColumnToKey(table, 1));
+        me.ToLine().WriteVer({1, 1}).PutN(table, 1_u64);
+        me.ToLine().WriteVer({2, 1}).EraseN(table, 2_u64);
+        for (ui64 key = 3; key <= 8; ++key) {
+            me.ToLine().WriteTx(101).PutN(table, key);
+        }
+        me.ToLine().WriteVer({3, 1}).PutN(table, 9_u64);
+        me.ToLine().Commit();
+
+        me.ToLine().Begin();
+        auto iter = me->IterateRange(table, {}, {});
+        UNIT_ASSERT(iter->NextWithSkipLimit(ENext::All, 3) == EReady::Data);
+        UNIT_ASSERT_VALUES_EQUAL(iter->GetKey().Cells()[0].AsValue<ui64>(), 1u);
+        UNIT_ASSERT(iter->NextWithSkipLimit(ENext::All, 3) == EReady::Data);
+        UNIT_ASSERT_VALUES_EQUAL(iter->GetKeyState(), ERowOp::Erase);
+        UNIT_ASSERT_VALUES_EQUAL(iter->GetRowVersion(), TRowVersion(2, 1));
+        UNIT_ASSERT(!iter->NextWithSkipLimit(ENext::All, 3));
+        const auto lastKey = iter->GetKey().Cells()[0].AsValue<ui64>();
+        UNIT_ASSERT_VALUES_EQUAL(lastKey, 5u);
+        UNIT_ASSERT_VALUES_EQUAL(iter->Stats.DeletedRowSkips, 3u);
+        const TRawTypeValue cell(&lastKey, sizeof(lastKey), ETypes::Uint64);
+        const TKeyRange range{{&cell, 1}, {}, false, true};
+        auto resumed = me->IterateRange(table, range, {});
+        UNIT_ASSERT(resumed->NextWithSkipLimit(ENext::All, 4) == EReady::Data);
+        UNIT_ASSERT_VALUES_EQUAL(resumed->GetKey().Cells()[0].AsValue<ui64>(), 9u);
+        UNIT_ASSERT_VALUES_EQUAL(resumed->Stats.DeletedRowSkips, 3u);
+        me.ToLine().Commit();
+    }
+
     Y_UNIT_TEST(LockSurvivesCompactions) {
         TDbExec me;
 

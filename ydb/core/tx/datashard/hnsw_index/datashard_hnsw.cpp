@@ -311,11 +311,19 @@ namespace NKikimr::NDataShard {
             // Read the local committed head and record the greatest row version
             // seen, including tombstones. An earlier repeatable snapshot may
             // differ even when no new redo arrives during the scan.
-            constexpr ui32 RowsPerBatch = 1024;
-            for (ui32 count = 0; count < RowsPerBatch; ++count) {
-                const auto ready = iter->Next(NTable::ENext::All);
+            constexpr ui64 KeysPerBatch = 1024;
+            const ui64 remaining = KeysPerBatch - KeysExamined;
+            for (ui64 rows = 0; rows + iter->Stats.DeletedRowSkips < remaining; ++rows) {
+                const auto ready = iter->NextWithSkipLimit(NTable::ENext::All, remaining - rows);
                 if (ready != NTable::EReady::Data) {
+                    if (const auto key = iter->GetKey().Cells(); key) {
+                        Cursor = TSerializedCellVec(key);
+                    }
+                    if (!ready) {
+                        break;
+                    }
                     Exhausted = ready == NTable::EReady::Gone;
+                    KeysExamined += rows + iter->Stats.DeletedRowSkips;
                     return Exhausted;
                 }
                 const auto key = iter->GetKey().Cells();
@@ -343,6 +351,10 @@ namespace NKikimr::NDataShard {
             }
         }
 
+        void Terminate(NTabletFlatExecutor::ETerminationReason, const TActorContext&) override {
+            Scan->CompleteScan(NTable::EStatus::Term);
+        }
+
     private:
         const ui32 LocalTid;
         const TPathId IndexId;
@@ -350,6 +362,7 @@ namespace NKikimr::NDataShard {
         TUserTable::TCPtr Table;
         std::unique_ptr<THnswSnapshotScan> Scan;
         TSerializedCellVec Cursor;
+        ui64 KeysExamined = 0;
         bool Exhausted = false;
         bool Continue = false;
     };

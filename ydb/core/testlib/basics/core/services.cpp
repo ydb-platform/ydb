@@ -53,7 +53,8 @@ namespace NKikimr {
             TActorSetupCmd(CreatePipePerNodeCache(persistentPipeConfig), TMailboxType::Revolving, 0), nodeIndex);
         for (ui32 i = 0; i < VectorReadFollowerPipeCacheCount; ++i) {
             runtime.AddLocalService(MakeVectorReadFollowerPipeCacheID(i),
-                TActorSetupCmd(CreatePipePerNodeCache(followerPipeConfig), TMailboxType::Revolving, 0), nodeIndex);
+                TActorSetupCmd(CreateVectorReadFollowerPipeCache(followerPipeConfig), TMailboxType::Revolving, 0), nodeIndex);
+            runtime.EnableScheduleForActor(MakeVectorReadFollowerPipeCacheID(i));
         }
     }
 

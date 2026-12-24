@@ -1753,7 +1753,7 @@ void TTabletPipePerNodeCachesInitializer::InitializeServices(
     for (ui32 i = 0; i < VectorReadFollowerPipeCacheCount; ++i) {
         setup->LocalServices.emplace_back(
             MakeVectorReadFollowerPipeCacheID(i),
-            TActorSetupCmd(CreatePipePerNodeCache(vectorFollowerConfig), TMailboxType::ReadAsFilled, appData->UserPoolId));
+            TActorSetupCmd(CreateVectorReadFollowerPipeCache(vectorFollowerConfig), TMailboxType::ReadAsFilled, appData->UserPoolId));
     }
 }
 

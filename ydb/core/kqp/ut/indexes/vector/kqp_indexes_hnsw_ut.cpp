@@ -8,6 +8,7 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/datashard/datashard_impl.h>
+#include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
@@ -29,7 +30,7 @@ TDataQueryResult ExecuteDataQuery(TSession& session, const TString& query) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
-    Y_UNIT_TEST(HnswStaleReadsDistributeAcrossFollowers) {
+    Y_UNIT_TEST_TWIN(HnswStaleReadsDistributeAcrossFollowers, RetryAcrossShards) {
         NKikimrConfig::TAppConfig config;
         config.MutableTableServiceConfig()->SetEnableVectorSearchActor(true);
         config.MutableMemoryControllerConfig()->SetSharedCacheMinBytes(64_MB);
@@ -55,6 +56,22 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                 (2u, Untag(Knn::ToBinaryStringFloat([2.0f, 0.0f]), "FloatVector"));
         )"); });
         UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        TVector<ui64> postingShards;
+        if (RetryAcrossShards) {
+            // The test splits a freshly created tablet before its first periodic stats.
+            SetSplitMergePartCountLimit(&runtime, -1);
+            const TString posting = "/Root/HnswRouting/idx/indexImplPostingTable";
+            Tests::TServer::TPtr server(&kikimr.GetTestServer());
+            const auto sender = runtime.AllocateEdgeActor();
+            const auto shards = GetTableShards(server, sender, posting);
+            UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+            TVector<NKikimrMiniKQL::TValue> boundary(2);
+            boundary[0].SetUint64(NTableIndex::NKMeans::SetPostingParentFlag(1));
+            boundary[1].SetUint64(2);
+            WaitTxNotification(server, sender, AsyncSplitTable(server, sender, posting, shards.front(), std::move(boundary)));
+            postingShards = GetTableShards(server, sender, posting);
+            UNIT_ASSERT_VALUES_EQUAL(postingShards.size(), 2u);
+        }
         scheme(R"(
             ALTER TABLE `/Root/HnswRouting/idx/indexImplPostingTable`
                 SET (READ_REPLICAS_SETTINGS = "PER_AZ:3");
@@ -68,15 +85,52 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         }
         THashMap<TActorId, TActorId> selectedCaches;
         THashSet<ui32> followers;
+        TActorId reader;
+        std::optional<ui64> firstReadId;
+        bool firstResult = false;
+        bool secondDropped = false;
+        bool retried = false;
         bool stale = true;
+        auto retrySecondShard = [&] {
+            if (firstResult && secondDropped) {
+                // Deliver the failure after the reader has processed the observed result.
+                runtime.SendAsync(new IEventHandle(reader, selectedCaches.at(reader),
+                    new TEvPipeCache::TEvDeliveryProblem(postingShards.back(), true)));
+            }
+        };
         auto observer = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvPipeCache::TEvForward::EventType) {
-                const auto* read = dynamic_cast<const TEvDataShard::TEvRead*>(ev->Get<TEvPipeCache::TEvForward>()->Ev.Get());
+                const auto& forward = *ev->Get<TEvPipeCache::TEvForward>();
+                const auto* read = dynamic_cast<const TEvDataShard::TEvRead*>(forward.Ev.Get());
                 if (read && read->Record.HasVectorTopK() && read->Record.GetVectorTopK().HasHnswIndexId()) {
                     const auto cache = ev->GetRecipientRewrite();
                     UNIT_ASSERT_VALUES_EQUAL(vectorCaches.contains(cache), stale);
                     const auto [it, inserted] = selectedCaches.emplace(ev->Sender, cache);
                     UNIT_ASSERT(inserted || it->second == cache);
+                    if (stale && RetryAcrossShards && !retried) {
+                        reader = ev->Sender;
+                        if (forward.TabletId == postingShards.front()) {
+                            firstReadId = read->Record.GetReadId();
+                        } else if (forward.TabletId == postingShards.back()) {
+                            UNIT_ASSERT_C(!read->Record.HasSnapshot(), "A different shard supplied the snapshot");
+                            if (!secondDropped) {
+                                secondDropped = true;
+                                retrySecondShard();
+                                return TTestActorRuntime::EEventAction::DROP;
+                            }
+                            UNIT_ASSERT(firstResult);
+                            retried = true;
+                        }
+                    }
+                }
+            } else if (stale && RetryAcrossShards && !firstResult
+                    && ev->GetTypeRewrite() == TEvDataShard::TEvReadResult::EventType
+                    && ev->GetRecipientRewrite() == reader) {
+                const auto& result = ev->Get<TEvDataShard::TEvReadResult>()->Record;
+                if (firstReadId == result.GetReadId() && result.GetStatus().GetCode() == Ydb::StatusIds::SUCCESS) {
+                    UNIT_ASSERT(result.HasSnapshot() && result.GetFinished());
+                    firstResult = true;
+                    retrySecondShard();
                 }
             } else if (ev->GetTypeRewrite() == TEvPipeCache::TEvUnlink::EventType) {
                 if (const auto* selected = selectedCaches.FindPtr(ev->Sender)) {
@@ -109,6 +163,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             runtime.SimulateSleep(TDuration::MilliSeconds(200));
         }
         UNIT_ASSERT_GE(followers.size(), 2u);
+        UNIT_ASSERT(!RetryAcrossShards || retried);
         stale = false;
         const size_t reads = selectedCaches.size();
         search(TTxSettings::SnapshotRO());

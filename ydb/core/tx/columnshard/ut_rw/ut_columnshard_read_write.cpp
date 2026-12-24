@@ -515,6 +515,47 @@ void TestWriteOverload(const TestTableDescription& table) {
     UNIT_ASSERT(WriteData(runtime, sender, ++writeId, tableId, testBlob, table.Schema));   // OK after overload
 }
 
+// The runtime destructor cleans up mailboxes on the test thread, which has no activation context,
+// the same way TActorSystem::Stop does on a node. ~TWritesMonitor releases the in-flight write there.
+void TestShutdownWithWriteInFlightWhileOverloaded(const TestTableDescription& table) {
+    TTestBasicRuntime runtime;
+    TTester::Setup(runtime);
+    runtime.GetAppData(0).ColumnShardConfig.SetWritingInFlightRequestsCountLimit(1);
+    auto csDefaultControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
+    TActorId sender = runtime.AllocateEdgeActor();
+    CreateTestBootstrapper(runtime, CreateTestTabletInfo(TTestTxConfig::TxTablet0, TTabletTypes::ColumnShard), &CreateColumnShard);
+
+    TDispatchOptions options;
+    options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot));
+    runtime.DispatchEvents(options);
+
+    const ui64 tableId = 1;
+    Y_UNUSED(SetupSchema(runtime, sender, tableId, table));
+
+    ui32 capturedCount = 0;
+    TDeque<TAutoPtr<IEventHandle>> capturedWrites;
+    runtime.SetEventFilter([&](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& ev) {
+        if (TryGetPrivateEvent<NColumnShard::NPrivateEvents::NWrite::TEvWritePortionResult>(ev)) {
+            ++capturedCount;
+            capturedWrites.push_back(ev.Release());
+            return true;
+        }
+        return false;
+    });
+
+    UNIT_ASSERT(WriteData(runtime, sender, 1, tableId, MakeTestBlob({ 0, 100 }, table.Schema), table.Schema, false));
+    TDispatchOptions writeOptions;
+    writeOptions.CustomFinalCondition = [&]() {
+        return capturedCount > 0;
+    };
+    runtime.DispatchEvents(writeOptions, TDuration::Seconds(10));
+    UNIT_ASSERT_VALUES_EQUAL(capturedCount, 1);
+    UNIT_ASSERT_VALUES_EQUAL(NOverload::TOverloadManagerServiceOperator::GetShardWritesInFly(), 1);
+
+    UNIT_ASSERT(!TlsActivationContext);
+    capturedWrites.clear();
+}
+
 // TODO: Improve test. It does not catch KIKIMR-14890
 void TestWriteReadDup(const TestTableDescription& table = {}) {
     TTestBasicRuntime runtime;
@@ -3082,6 +3123,11 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
     Y_UNIT_TEST_DUO(WriteOverload, Standalone) {
         TestTableDescription table{ .Standalone = Standalone };
         TestWriteOverload(table);
+    }
+
+    Y_UNIT_TEST(ShutdownWithWriteInFlightWhileOverloaded) {
+        TestTableDescription table;
+        TestShutdownWithWriteInFlightWhileOverloaded(table);
     }
 
     // A shard with one standalone table on the given planner; the test sends the schemeshard's TEvCompactTable requests

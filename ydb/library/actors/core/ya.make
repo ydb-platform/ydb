@@ -143,6 +143,7 @@ END()
 
 RECURSE(
     harmonizer
+    manual
     manual_test
 )
 

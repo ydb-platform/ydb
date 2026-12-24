@@ -5016,6 +5016,7 @@ struct TStreamingQueryInfo : TSimpleRefCount<TStreamingQueryInfo> {
     ui64 AlterVersion = 0;
     NKikimrSchemeOp::TStreamingQueryProperties Properties;
     TActorId OperationOwnerActorId;
+    TString OperationOwnerUserToken;
 };
 
 struct TTestShardSetInfo : public TSimpleRefCount<TTestShardSetInfo> {

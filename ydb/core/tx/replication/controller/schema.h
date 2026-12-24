@@ -267,12 +267,14 @@ struct TControllerSchema: NIceDb::Schema {
         struct InitialRoundDone: Column<5, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
         struct RoundIssue: Column<6, NScheme::NTypeIds::Utf8> {};
         struct NextObjectId: Column<7, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 1; };
+        struct SourceDatabaseIdentity: Column<8, NScheme::NTypeIds::Utf8> {}; // absent = not seen yet
+        struct SourceRootIdentities: Column<9, NScheme::NTypeIds::Utf8> {}; // "<root>=<identity>" lines; absent = none
         struct NotReplicated: Column<10, NScheme::NTypeIds::String> {}; // the last walk's, a serialized TSchemaSyncState
         struct NotReplicatedCount: Column<11, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // size of NotReplicated, kept for rollback
 
         using TKey = TableKey<ReplicationId>;
         using TColumns = TableColumns<ReplicationId, Version, LastRoundTime, LastWalkTime, InitialRoundDone, RoundIssue, NextObjectId,
-            NotReplicated, NotReplicatedCount>;
+            SourceDatabaseIdentity, SourceRootIdentities, NotReplicated, NotReplicatedCount>;
     };
 
     struct ChecksumResults: Table<14> {

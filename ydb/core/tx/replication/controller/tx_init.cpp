@@ -130,6 +130,8 @@ class TController::TTxInit: public TTxBase {
             } else {
                 state.LegacyNotReplicatedCount = rowset.GetValueOrDefault<Schema::SchemaSync::NotReplicatedCount>(0);
             }
+            state.SourceDatabaseIdentity = rowset.GetValue<Schema::SchemaSync::SourceDatabaseIdentity>();
+            state.SourceRootIdentities = ParseRootIdentities(rowset.GetValue<Schema::SchemaSync::SourceRootIdentities>());
 
             if (!rowset.Next()) {
                 return false;

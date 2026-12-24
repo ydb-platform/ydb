@@ -186,7 +186,7 @@ bool IsVectorIndexMetricCompatible(const TIndexDescription& indexDesc, TStringBu
     return mismatch("a valid vector metric in the index definition");
 }
 
-struct THnswDistanceOperands {
+struct TVectorDistanceOperands {
     TMaybeNode<TCoApply> Apply;
     TVector<TCoFlatMap> Maps;
     ui32 EmbeddingArg = 0;
@@ -194,8 +194,8 @@ struct THnswDistanceOperands {
     bool HasNullableGuard = false;
 };
 
-THnswDistanceOperands MatchHnswDistanceOperands(const TExprBase& body, const TCoArguments& args, TStringBuf column) {
-    THnswDistanceOperands match;
+TVectorDistanceOperands MatchVectorDistanceOperands(const TExprBase& body, const TCoArguments& args, TStringBuf column) {
+    TVectorDistanceOperands match;
     auto expr = body;
     while (const auto map = expr.Maybe<TCoFlatMap>()) {
         match.Maps.push_back(map.Cast());
@@ -271,7 +271,7 @@ bool CanUseVectorIndex(const TIndexDescription& indexDesc, const TCoArguments& l
         return IsVectorIndexMetricCompatible(indexDesc, methodName, asc, &error);
     };
     if (indexDesc.Type == TIndexDescription::EType::GlobalSyncHnsw) {
-        const auto match = MatchHnswDistanceOperands(lambdaBody, lambdaArgs, col);
+        const auto match = MatchVectorDistanceOperands(lambdaBody, lambdaArgs, col);
         return match.Apply && checkUdf(match.Apply.Cast(), false);
     }
 
@@ -605,7 +605,7 @@ auto LevelLambdaFrom(
     const TExprBase& fromArgs, const TExprBase& fromBody, TExprNode::TPtr& targetVectorExpr)
 {
     if (indexDesc.Type == TIndexDescription::EType::GlobalSyncHnsw) {
-        const auto match = MatchHnswDistanceOperands(fromBody, TCoArguments(fromArgs.Ptr()), indexDesc.KeyColumns.back());
+        const auto match = MatchVectorDistanceOperands(fromBody, TCoArguments(fromArgs.Ptr()), indexDesc.KeyColumns.back());
         YQL_ENSURE(match.Apply);
         const auto apply = match.Apply.Cast();
         const auto target = TExprBase(apply.Ref().ChildPtr(3 - match.EmbeddingArg));
@@ -1203,6 +1203,12 @@ TMaybeNode<TExprBase> TryRewriteVectorTopSortWithScores(
             || !TIndexDescription::IsVectorIndex(index.Type) || !postingTable) {
         return {};
     }
+    // A FlatMap over the embedding can guard a distance between two other vectors.
+    const auto operands = MatchVectorDistanceOperands(lambdaBody, TCoArguments(lambdaArgs.Ptr()), index.KeyColumns.back());
+    if (!operands.Apply || operands.HasNullableGuard) {
+        return {};
+    }
+
     // The caller already matched the query's metric and ordering to the index.
     const auto& settings = std::get<NKikimrKqp::TVectorIndexKmeansTreeDescription>(index.SpecializedIndexDescription).settings().settings();
     if (settings.vector_type() != Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT || !settings.vector_dimension()
@@ -3947,7 +3953,7 @@ TMaybeNode<TExprBase> KqpRewriteTopSortOverIndexRead(const TExprBase& node, TExp
                     return rejectHnsw("Prefixed HNSW search supports predicates on index prefix columns only");
                 }
                 const bool usesOriginalEmbedding = PreservesVectorSortColumn(maybeFlatMap, keys.back());
-                const auto operands = MatchHnswDistanceOperands(lambdaBody, lambdaArgs, keys.back());
+                const auto operands = MatchVectorDistanceOperands(lambdaBody, lambdaArgs, keys.back());
                 TNodeOnNodeOwnedMap replaces;
                 TExprNode::TPtr target;
                 const auto levelLambda = LevelLambdaFrom(*indexDesc, ctx, readTableIndex.Pos(), replaces,
@@ -4037,7 +4043,7 @@ TMaybeNode<TExprBase> KqpRewriteTopSortOverIndexRead(const TExprBase& node, TExp
         }
         const bool usesOriginalEmbedding = lambdaArgs.Raw() != topBase.KeySelectorLambda().Args().Raw()
             || PreservesVectorSortColumn(maybeFlatMap, indexDesc->KeyColumns.back());
-        const bool hasNullableGuard = hnsw && MatchHnswDistanceOperands(
+        const bool hasNullableGuard = hnsw && MatchVectorDistanceOperands(
             lambdaBody, lambdaArgs, indexDesc->KeyColumns.back()).HasNullableGuard;
         if (hnsw && (changesCardinality || !usesOriginalEmbedding || !target || HasFreeArguments(target) || hasNullableGuard
                 || (IsFrozenHnsw(*indexDesc) && !CheckIndexCovering(readTableIndex.Columns(), posting->Metadata)))) {

@@ -721,6 +721,91 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
         CheckKMeans("distance=euclidean", "Knn::EuclideanDistance", false, 1);
     }
 
+    std::pair<NYdb::TResultSet, bool> RunKMeansScoreQuery(bool scoreTransportEnabled, const TString& sql,
+        const NYdb::TParams& params)
+    {
+        NKikimrKqp::TKqpSetting scoreTransport;
+        scoreTransport.SetName("_KqpEnableHnswScoreTransport");
+        scoreTransport.SetValue(scoreTransportEnabled ? "true" : "false");
+        auto settings = TKikimrSettings().SetUseRealThreads(false).SetKqpSettings({scoreTransport});
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(true);
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+        const auto scheme = [&](const TString& query) {
+            const auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(query).ExtractValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        scheme("CREATE TABLE Vectors (id Uint64 NOT NULL, emb String, other_emb String NOT NULL, PRIMARY KEY(id));");
+        const auto write = kikimr.RunCall([&] {
+            return session.ExecuteDataQuery(R"(
+                $near = Untag(Knn::ToBinaryStringFloat([0.0f, 0.0f]), "FloatVector");
+                $far = Untag(Knn::ToBinaryStringFloat([2.0f, 0.0f]), "FloatVector");
+                UPSERT INTO Vectors (id, emb, other_emb) VALUES (1u, $near, $far), (2u, $far, $near);
+            )", NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        // Both queries use LIMIT 2 and search both clusters to isolate the final SQL expression.
+        scheme(R"(
+            ALTER TABLE Vectors ADD INDEX idx GLOBAL USING vector_kmeans_tree ON (emb) COVER (emb, other_emb)
+            WITH (distance=euclidean, vector_type="float", vector_dimension=2, levels=1, clusters=2);
+        )");
+
+        bool requestedScores = false;
+        auto* runtime = kikimr.GetTestServer().GetRuntime();
+        const auto reads = runtime->AddObserver<TEvDataShard::TEvRead>([&](auto& ev) {
+            requestedScores |= ev->Get()->Record.GetVectorTopK().GetReturnScores();
+        });
+        const auto result = kikimr.RunCall([&] {
+            const TString query = TStringBuilder() << "PRAGMA ydb.KMeansTreeSearchTopSize='2'; " << sql;
+            return session.ExecuteDataQuery(query, NYdb::NTable::TTxControl::BeginTx().CommitTx(), params).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        return {result.GetResultSet(0), requestedScores};
+    }
+
+    std::string KMeansZeroVector() {
+        // Two zero Float coordinates followed by the FloatVector format byte.
+        return std::string(8, '\0') + '\x01';
+    }
+
+    Y_UNIT_TEST_TWIN(KMeansSortsByProjectedEmbedding, ScoreTransport) {
+        const auto params = NYdb::TParamsBuilder().AddParam("$q").String(KMeansZeroVector()).Build().Build();
+        const auto [result, requestedScores] = RunKMeansScoreQuery(ScoreTransport, R"(
+            DECLARE $q AS String;
+            SELECT id FROM (SELECT id, other_emb AS emb FROM Vectors VIEW idx)
+            ORDER BY Knn::EuclideanDistance(emb, $q) LIMIT 2;
+        )", params);
+        UNIT_ASSERT_VALUES_EQUAL_C(NYdb::FormatResultSetYson(result), "[[2u];[1u]]", "ReturnScores=" << requestedScores);
+        UNIT_ASSERT(!requestedScores);
+    }
+
+    Y_UNIT_TEST_TWIN(KMeansPreservesDistanceBetweenParameters, ScoreTransport) {
+        const auto params = NYdb::TParamsBuilder()
+            .AddParam("$c").String(KMeansZeroVector()).Build()
+            .AddParam("$q").String(KMeansZeroVector()).Build().Build();
+        const auto [result, requestedScores] = RunKMeansScoreQuery(ScoreTransport, R"(
+            DECLARE $c AS String;
+            DECLARE $q AS String;
+            SELECT id, YQL::FlatMap(emb, ($unused) -> {
+                RETURN Knn::EuclideanDistance($c, $q);
+            }) AS d
+            FROM Vectors VIEW idx ORDER BY d LIMIT 2;
+        )", params);
+        // Equal distances allow either row order.
+        TVector<ui64> ids;
+        NYdb::TResultSetParser rows(result);
+        while (rows.TryNextRow()) {
+            ids.push_back(rows.ColumnParser("id").GetUint64());
+            const auto distance = rows.ColumnParser("d").GetOptionalFloat();
+            UNIT_ASSERT_C(distance.has_value(), "NULL distance for id=" << ids.back() << " ReturnScores=" << requestedScores);
+            UNIT_ASSERT_VALUES_EQUAL_C(*distance, 0.0f, "id=" << ids.back() << " ReturnScores=" << requestedScores);
+        }
+        Sort(ids);
+        UNIT_ASSERT_VALUES_EQUAL_C(ids, (TVector<ui64>{1, 2}), "ReturnScores=" << requestedScores);
+        UNIT_ASSERT(!requestedScores);
+    }
+
     Y_UNIT_TEST(KMeansManhattanWithOverlap) {
         CheckKMeans("distance=manhattan", "Knn::ManhattanDistance", false, 2);
     }

@@ -4,7 +4,7 @@
 
 ## Установка {#install}
 
-Скачайте файл для своей ОС из [релиза 3.31.0](https://github.com/ydb-platform/ydb-cpp-sdk/releases/tag/v3.31.0). Выполните команды в каталоге загрузки.
+В Ubuntu и Windows скачайте пакет из [релиза 3.31.0](https://github.com/ydb-platform/ydb-cpp-sdk/releases/tag/v3.31.0) и выполните команды в каталоге загрузки.
 
 {% list tabs %}
 
@@ -30,20 +30,10 @@
 
 - macOS 26 и новее (Apple Silicon)
 
-  Для установки готового драйвера через [Homebrew](https://brew.sh/) скачайте [`ydb-odbc.rb`](https://github.com/ydb-platform/ydb-cpp-sdk/releases/download/v3.31.0/ydb-odbc.rb). Команда `brew tap-new` нужна только при первой установке.
+  [Homebrew](https://brew.sh/) соберёт драйвер из ветки `main` и установит iODBC.
 
   ```bash
-  brew tap-new --no-git ydb-platform/odbc
-  cp ydb-odbc.rb "$(brew --repository ydb-platform/odbc)/Casks/"
-  brew install --cask ydb-platform/odbc/ydb-odbc
-  ```
-
-  Если нужна версия из ветки `main`, соберите драйвер с помощью формулы Homebrew вместо установки готового пакета.
-
-  ```bash
-  brew tap ydb-platform/ydb-cpp-sdk https://github.com/ydb-platform/ydb-cpp-sdk.git
-  brew install --HEAD ydb-platform/ydb-cpp-sdk/ydb-odbc
-  brew test --HEAD ydb-platform/ydb-cpp-sdk/ydb-odbc
+  brew tap ydb-platform/ydb-cpp-sdk https://github.com/ydb-platform/ydb-cpp-sdk.git && brew install --HEAD ydb-platform/ydb-cpp-sdk/ydb-odbc
   ```
 
 {% endlist %}
@@ -71,32 +61,28 @@ printf 'SELECT 42 AS value;\n' | isql -b -v -k \
 
 Приложение выбирает из [справочника сериалов](../../dev/example-app/index.md) эпизоды, вышедшие за первые 15 дней пятого сезона Silicon Valley.
 
-[Установите драйвер в Ubuntu 24.04](#install) и [запустите локальную базу](#connect). Имена `series`, `seasons` и `episodes` должны быть свободны. Приложение само создаёт и удаляет таблицы.
+[Установите драйвер](#install) и [запустите локальную базу](#connect). Имена `series`, `seasons` и `episodes` должны быть свободны. После работы приложение удаляет созданные им таблицы.
 
-Установите GHC и HDBC, затем соберите [HDBC-odbc](https://github.com/hdbc/hdbc-odbc) для текущего пользователя.
-
-```bash
-sudo apt install -y curl ghc unixodbc-dev libghc-hdbc-dev libghc-concurrent-extra-dev
-rev=059a78a797f0ed3c0b3097b73f644e2012dc7efc
-curl -fsSL "https://codeload.github.com/hdbc/hdbc-odbc/tar.gz/$rev" -o hdbc-odbc.tar.gz
-tar -xzf hdbc-odbc.tar.gz
-(
-  cd "hdbc-odbc-$rev"
-  runghc Setup.hs configure --user
-  runghc Setup.hs build
-  runghc Setup.hs install
-)
-```
-
-Сохраните код в `Main.hs`. Приложение создаёт и заполняет таблицы в режиме автокоммита с помощью [CREATE TABLE](../../yql/reference/syntax/create_table/index.md) и [UPSERT](../../yql/reference/syntax/upsert_into.md). Даты хранятся в днях с 1 января 1970 года.
+В пустом каталоге сохраните код в файле `Main.hs`. Приложение создаёт и заполняет таблицы в режиме автокоммита с помощью [CREATE TABLE](../../yql/reference/syntax/create_table/index.md) и [UPSERT](../../yql/reference/syntax/upsert_into.md). Даты хранятся в днях с 1 января 1970 года.
 
 Функция `getEpisodes` получает дату премьеры и выбирает эпизоды в одной [транзакции](../../concepts/transactions.md). `quickQuery'` связывает параметры с маркерами `?` по порядку. HDBC-odbc передаёт числа как текст, поэтому [CAST](../../yql/reference/syntax/expressions.md#cast) приводит их к `Int32`.
 
 ```haskell
+{- cabal:
+build-depends: base, HDBC, HDBC-odbc
+-}
+{- project:
+if os(darwin)
+  package HDBC-odbc
+    extra-include-dirs: /opt/homebrew/opt/libiodbc/include
+    extra-lib-dirs: /opt/homebrew/opt/libiodbc/lib
+-}
+
 import Control.Exception (bracket, bracket_)
 import Control.Monad (void)
 import Database.HDBC
 import Database.HDBC.ODBC (Connection, connectODBC, setAutoCommit)
+import System.Info (os)
 
 main :: IO ()
 main = bracket (connectODBC connection) disconnect $ \db -> do
@@ -117,7 +103,9 @@ main = bracket (connectODBC connection) disconnect $ \db -> do
         putStrLn $ title ++ ", Season " ++ show season
         mapM_ printEpisode rows
   where
-    connection = "Driver=YDB;Endpoint=grpc://localhost:2136;Database=/local;AuthMode=Anonymous;AnsiSQL=1"
+    driver | os == "darwin" = "/opt/homebrew/lib/ydb-odbc/libydb-odbc.dylib"
+           | otherwise = "YDB"
+    connection = "Driver=" ++ driver ++ ";Endpoint=grpc://localhost:2136;Database=/local;AuthMode=Anonymous;AnsiSQL=1"
     printEpisode [number, name] = putStrLn $ show (fromSql number :: Int) ++ ". " ++ fromSql name
     printEpisode _ = fail "Expected episode_id and title"
 
@@ -149,11 +137,27 @@ withTables db action =
         (runRaw db ("DROP TABLE " ++ name))
 ```
 
-Запустите приложение.
+В каталоге с `Main.hs` выполните команду для своей ОС. Cabal установит `HDBC` и `HDBC-odbc` и запустит пример.
 
-```bash
-runghc Main.hs
-```
+{% list tabs %}
+
+- Ubuntu 24.04 (amd64)
+
+  Установите GHC и cabal-install через [GHCup](https://www.haskell.org/ghcup/). Пример проверен с GHC 9.14.1 и cabal-install 3.16.1.0.
+
+  ```bash
+  sudo apt install unixodbc-dev && cabal update && cabal run Main.hs
+  ```
+
+- macOS 26 и новее (Apple Silicon)
+
+  Если Homebrew установлен не в `/opt/homebrew`, замените этот путь в `Main.hs` на результат `brew --prefix`.
+
+  ```bash
+  brew install ghc cabal-install && cabal update && cabal run Main.hs
+  ```
+
+{% endlist %}
 
 В выборку попадут три эпизода. Четвёртый вышел через 21 день после премьеры.
 

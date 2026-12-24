@@ -345,6 +345,7 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
         if (!IsGetBlockDone && GetBlockReplies == Info->Type.TotalPartCount()) {
             IsGetBlockDone = true;
             if (IsIterativeDone && (IsGetDataDone || !ReadBody)) {
+                PendingResult->BlockedGeneration = BlockedGen;
                 DSP_LOG_LOG_S(PriorityForStatusOutbound(PendingResult->Status), "BSD05",
                     "Die. Result# "<< PendingResult->Print(false));
                 SendResult(PendingResult);

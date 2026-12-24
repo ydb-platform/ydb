@@ -271,6 +271,47 @@ Y_UNIT_TEST(Block42Success) {
     UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Id, blobId2);
 }
 
+void CheckBlock42LateGetBlock(bool readBody, bool hasBlob) {
+    TBlobStorageGroupType type(TErasureType::Erasure4Plus2Block);
+    TTestBasicRuntime runtime;
+    SetupRuntime(runtime);
+    TDSProxyEnv env;
+    env.Configure(runtime, type, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+    TTestState testState(runtime, env.Info);
+
+    const ui64 tabletId = 72075186224047637;
+    const TLogoBlobID id(tabletId, 1, 1, 0, testState.BlobSize, 0);
+    if (hasBlob) {
+        testState.GetGroupMock().Put(id, testState.BlobData);
+    }
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, testState.EdgeActor,
+        NActors::NewEvent<TEvBlobStorage::TEvDiscover>(tabletId, 1, readBody, true, TInstant::Max(), 0, true)), 0, true);
+
+    testState.HandleVGetsWithMock(8);
+    if (hasBlob && readBody) {
+        testState.HandleVGetsWithMock(8);
+    }
+    for (ui32 i = 0; i < type.TotalPartCount(); ++i) {
+        auto request = testState.GrabEventPtr<TEvBlobStorage::TEvVGetBlock>();
+        auto reply = testState.CreateEventResultPtr(request, NKikimrProto::OK, tabletId);
+        reply->Get()->Record.SetGeneration(i + 1);
+        runtime.Send(reply.Release());
+    }
+    const auto result = testState.GrabEventPtr<TEvBlobStorage::TEvDiscoverResult>();
+    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, hasBlob ? NKikimrProto::OK : NKikimrProto::NODATA);
+    UNIT_ASSERT_VALUES_EQUAL(result->Get()->BlockedGeneration, type.TotalPartCount());
+    if (hasBlob) {
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Id, id);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Buffer, readBody ? testState.BlobData : TString());
+    }
+}
+
+Y_UNIT_TEST(Block42LateGetBlock) {
+    CheckBlock42LateGetBlock(false, true);
+    CheckBlock42LateGetBlock(true, true);
+    CheckBlock42LateGetBlock(false, false);
+}
+
 Y_UNIT_TEST(Block42SuccessLastBlobMissingParts) {
     TBlobStorageGroupType type(TErasureType::Erasure4Plus2Block);
     TTestBasicRuntime runtime;

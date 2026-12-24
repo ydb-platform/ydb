@@ -361,7 +361,9 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                 if (status.HasVDiskID() && status.GetVDiskID().GetRing() == survivor
                         && status.GetVDiskID().GetDomain() == env.Initial->GetVDiskId(order).FailDomain) {
                     voted |= status.GetVDiskID().GetGroupGeneration() == generation - 1 && status.GetDurabilityReplicated();
-                    if (cancel && status.GetVDiskID().GetGroupGeneration() == generation && status.GetReplicatedBeforeSoloRecovery()) {
+                    if (cancel && status.GetVDiskID().GetGroupGeneration() == generation
+                            && status.HasDurabilityReplicatedGeneration()) {
+                        UNIT_ASSERT_VALUES_EQUAL(status.GetDurabilityReplicatedGeneration(), generation - 1);
                         UNIT_ASSERT(!status.GetDurabilityReplicated() && !status.GetReplicated());
                         prior = true;
                     }
@@ -740,7 +742,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                     if (afterRestart) {
                         UNIT_ASSERT(!status.GetReplicated());
                     }
-                    if (afterRestart ? status.GetReplicatedBeforeSoloRecovery() : status.GetReplicated()) {
+                    if (afterRestart ? status.GetDurabilityReplicatedGeneration() == active - 1 : status.GetReplicated()) {
                         ordinary.insert(id.GetDomain());
                     }
                 }

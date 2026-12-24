@@ -32,6 +32,6 @@ namespace NKikimr {
             bool replDone,
             bool durabilityReplDone,
             bool isReadOnly,
-            bool replicatedBeforeSoloRecovery);
+            ui32 durabilityReplicatedGeneration);
 
 } // NKikimr

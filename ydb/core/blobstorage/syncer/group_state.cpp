@@ -48,7 +48,9 @@ bool ConfirmsTransition(const NKikimrBlobStorage::TEvVStatusResult& status, cons
     using G = NKikimrBlobStorage::TGroupState;
     const bool cancel = (current.State == G::DC_SOLO_RECOVERY_INV1 && next.State == G::DC_SOLO_INV1)
         || (current.State == G::DC_SOLO_RECOVERY_INV2 && next.State == G::DC_SOLO_INV2);
-    return cancel && (status.GetReplicated() || status.GetReplicatedBeforeSoloRecovery())
+    const ui32 proof = status.GetDurabilityReplicatedGeneration();
+    const bool verified = proof && proof <= expected.GroupGeneration && expected.GroupGeneration - proof <= 1;
+    return cancel && (status.GetReplicated() || verified)
         && IsAllowedMirror3dcGroupTransition(current, next)
         && IsIncluded(current.Realms[expected.FailRealm]) && IsIncluded(next.Realms[expected.FailRealm]);
 }

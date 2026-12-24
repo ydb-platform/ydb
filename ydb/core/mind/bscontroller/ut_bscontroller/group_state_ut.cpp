@@ -351,7 +351,13 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
                 return ConfirmsTransition(restarted.Record, disk, {from, roles}, {to, next});
             };
             UNIT_ASSERT(!confirms());
-            restarted.Record.SetReplicatedBeforeSoloRecovery(true);
+            for (ui32 generation : {0u, 6u, 9u}) {
+                restarted.Record.SetDurabilityReplicatedGeneration(generation);
+                UNIT_ASSERT(!confirms());
+            }
+            restarted.Record.SetDurabilityReplicatedGeneration(8);
+            UNIT_ASSERT_VALUES_EQUAL(confirms(), cancel);
+            restarted.Record.SetDurabilityReplicatedGeneration(7);
             UNIT_ASSERT_VALUES_EQUAL(confirms(), cancel);
             restarted.Record.SetIsReadOnly(true);
             UNIT_ASSERT(!confirms());

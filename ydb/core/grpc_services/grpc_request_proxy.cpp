@@ -493,13 +493,16 @@ void TGRpcRequestProxyImpl::CheckRequestWithoutSchemeBoard(TAutoPtr<TEventHandle
 
     TSchemeBoardEvents::TDescribeSchemeResult schemeData;
     schemeData.SetPath(databaseName);
+    TIntrusivePtr<TSecurityObject> securityObject = nullptr;
+    static const bool skipCheckConnectRights = true;
+    static const TVector<std::pair<TString, TString>> rootAttributes = {};
     Register(CreateGrpcRequestCheckActor<TEvent>(SelfId(),
         schemeData,
-        nullptr,
+        securityObject,
         event.Release(),
         Counters,
-        /*skipCheckConnectRights=*/true,
-        /*rootAttributes=*/{},
+        skipCheckConnectRights,
+        rootAttributes,
         this));
 }
 

@@ -4295,6 +4295,41 @@ NProtoBuf::Timestamp SecondsToProtoTimeStamp(ui64 sec) {
     return timestamp;
 }
 
+void TImportInfo::IndexDstPaths(TSchemeShard* ss) {
+    if (DstPathsIndexed) {
+        return;
+    }
+    THashMap<TString, ui32> byPath;
+    for (ui32 i : xrange(Items.size())) {
+        if (Items[i].ParentIdx == Max<ui32>()) {
+            byPath.emplace(CanonizePath(Items[i].DstPathName), i);
+        }
+    }
+    const bool checkDirectories = AppData()->FeatureFlags.GetEnableDirectoryImport();
+    for (const auto& [path, i] : byPath) {
+        // Existing directories are only valid targets for directory backups.
+        // Rebuild this set on restart from the items still awaiting metadata.
+        if (checkDirectories && Items[i].State == EState::GetScheme) {
+            const auto dst = TPath::Resolve(path, ss);
+            if (dst.IsResolved() && !dst.IsDeleted() && (dst->IsDirectory() || dst->IsDomainRoot())) {
+                PendingDirectoryChecks.insert(i);
+            }
+        }
+
+        TStringBuf parent(path);
+        parent.RNextTok('/');
+        while (parent) {
+            if (const auto* idx = byPath.FindPtr(TString(parent))) {
+                Items[*idx].DstChildren.push_back(i);
+                Items[i].DstParentIdx = *idx;
+                break;
+            }
+            parent.RNextTok('/');
+        }
+    }
+    DstPathsIndexed = true;
+}
+
 TImportInfo::TResolveItemsFromSchemaMappingResult TImportInfo::ResolveItemsFromSchemaMapping(TSchemeShard* ss) {
     TResolveItemsFromSchemaMappingResult result;
 
@@ -4337,21 +4372,29 @@ TImportInfo::TResolveItemsFromSchemaMappingResult TImportInfo::ResolveItemsFromS
         }
     };
 
+    THashMap<TString, const NBackup::TSchemaMapping::TItem*> byDestination;
+    auto add = [&](const TString& dstPath, const NBackup::TSchemaMapping::TItem& entry) {
+        const auto [it, inserted] = byDestination.emplace(CanonizePath(dstPath), &entry);
+        if (!inserted) {
+            if (it->second != &entry) {
+                result.AddError(TStringBuilder() << "Conflicting sources for destination path: " << dstPath);
+            }
+            return;
+        }
+        TString explain;
+        if (!ValidateImportDstPath(dstPath, ss, explain, true)) {
+            result.AddError(explain);
+            return;
+        }
+        init(entry, result.Items.emplace_back(dstPath));
+    };
     if (Items.empty()) { // Fill the whole list from schema mapping
         for (const auto& schemaMappingItem : SchemaMapping->Items) {
             if (IsExcludedFromImport(schemaMappingItem.ObjectPath)) {
                 continue;
             }
 
-            TString dstPath = combineDstPath(schemaMappingItem.ObjectPath, dstRoot);
-            TString explain;
-            if (!ValidateImportDstPath(dstPath, ss, explain)) {
-                result.AddError(explain);
-                continue;
-            }
-
-            auto& item = result.Items.emplace_back(dstPath);
-            init(schemaMappingItem, item);
+            add(combineDstPath(schemaMappingItem.ObjectPath, dstRoot), schemaMappingItem);
         }
     } else { // Take existing items from items list
         using TMapping = THashMap<TString, std::vector<std::pair<size_t /* index in schema mapping */, TString /* path suffix */>>>;
@@ -4412,14 +4455,7 @@ TImportInfo::TResolveItemsFromSchemaMappingResult TImportInfo::ResolveItemsFromS
                         dstPath << combineDstPath(schemaMappingItem.ObjectPath, dstRoot);
                     }
 
-                    TString explain;
-                    if (!ValidateImportDstPath(dstPath, ss, explain)) {
-                        result.AddError(explain);
-                        continue;
-                    }
-
-                    auto& item = result.Items.emplace_back(dstPath);
-                    init(schemaMappingItem, item);
+                    add(dstPath, schemaMappingItem);
                 }
             } else {
                 notAllItemsFound = true;

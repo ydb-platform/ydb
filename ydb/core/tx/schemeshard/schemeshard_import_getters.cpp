@@ -702,6 +702,9 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
                 TStringBuilder() << key << ": failed to parse metadata: " << checksumParseError);
         }
 
+        if (DownloadingIndexMetadataIdx && metadata.IsDirectory()) {
+            return ReplyInvalidBackup(TStringBuilder() << key << ": expected index table metadata");
+        }
         if (!DownloadingIndexMetadataIdx) {
             NeedValidateChecksums = ImportInfo->ShouldValidateFileChecksum(metadata);
             if (metadata.HasEnablePermissions() && !metadata.GetEnablePermissions()) {
@@ -709,8 +712,14 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             }
         }
 
-        auto nextStep = [this, downloadChecksum = metadata.IsTableChecksumEnabled()] {
-            if (!DownloadingIndexMetadataIdx) {
+        auto nextStep = [this, directory = metadata.IsDirectory(), downloadChecksum = metadata.IsTableChecksumEnabled()] {
+            if (directory) {
+                if (NeedDownloadPermissions) {
+                    StartDownloadingPermissions();
+                } else {
+                    Reply();
+                }
+            } else if (!DownloadingIndexMetadataIdx) {
                 StartDownloadingScheme();
             } else if (downloadChecksum) {
                 StartDownloadingTableChecksum();
@@ -1441,7 +1450,10 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
     }
 
     void StartDownloadingAdditionalObjects() {
-        if (auto& item = ImportInfo->Items.at(ItemIdx); item.Kesus) {
+        auto& item = ImportInfo->Items.at(ItemIdx);
+        if (item.Metadata.IsDirectory()) {
+            Reply();
+        } else if (item.Kesus) {
             if (!ValidateKesusMetadata()) {
                 return;
             }

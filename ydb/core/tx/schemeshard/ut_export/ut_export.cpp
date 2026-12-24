@@ -4184,6 +4184,117 @@ partitioning_settings {
         TestGetExport(Runtime(), exportB, "/MyRoot", Ydb::StatusIds::SUCCESS);
     }
 
+    Y_UNIT_TEST(ImportEmptyDirectoriesChecksOccupiedDestinationsFirst) {
+        auto& env = Env();
+        auto& runtime = Runtime();
+        runtime.GetAppData().FeatureFlags.SetEnableDirectoryImport(true);
+        TestMkDir(runtime, 100, "/MyRoot", "Taken");
+        env.TestWaitNotification(runtime, 100);
+        TestCreateTable(runtime, 101, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, 101);
+        TestExport(runtime, 102, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d" scheme: HTTP
+                items { source_path: "/MyRoot/Table" destination_prefix: "backup" }
+            }
+        )", S3Port()));
+        env.TestWaitNotification(runtime, 102);
+        TestGetExport(runtime, 102, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        TBlockEvents<NKikimr::NSchemeShard::TEvPrivate::TEvImportSchemeReady> replies(runtime);
+        TestImport(runtime, 103, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d" scheme: HTTP
+                items { source_prefix: "backup" destination_path: "/MyRoot/Free" }
+                items { source_prefix: "backup" destination_path: "/MyRoot/Taken" }
+            }
+        )", S3Port()));
+        runtime.WaitFor("import checked the occupied destination", [&] { return !replies.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->ItemIdx, 1);
+        replies.Stop().Unblock();
+        env.TestWaitNotification(runtime, 103);
+        TestGetImport(runtime, 103, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Free"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST_TWIN(ImportEmptyDirectoriesReusesExistingPaths, AlterRoot) {
+        auto& env = Env();
+        auto& runtime = Runtime();
+        runtime.GetAppData().FeatureFlags.SetEnableDirectoryExport(true);
+        runtime.GetAppData().FeatureFlags.SetEnableDirectoryImport(true);
+        TestMkDir(runtime, 100, "/MyRoot", "Source", {NKikimrScheme::StatusAccepted},
+            AlterUserAttrs({{"team", "backup"}}));
+        env.TestWaitNotification(runtime, 100);
+        TestExport(runtime, 101, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d" scheme: HTTP
+                items { source_path: "/MyRoot/Source" destination_prefix: "backup" }
+            }
+        )", S3Port()));
+        env.TestWaitNotification(runtime, 101);
+        TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        if (AlterRoot) {
+            TBlockEvents<NKikimr::TEvTxProcessing::TEvPlanStep> plans(runtime, [](const auto& ev) {
+                for (const auto& tx : ev->Get()->Record.GetTransactions()) {
+                    if (tx.GetTxId() == 102) {
+                        return true;
+                    }
+                }
+                return false;
+            });
+            TestUserAttrs(runtime, 102, "", "MyRoot", AlterUserAttrs({{"team", "local"}}));
+            runtime.WaitFor("root alteration proposed", [&] { return !plans.empty(); });
+            TestImport(runtime, 103, "/MyRoot", Sprintf(R"(
+                ImportFromS3Settings {
+                    endpoint: "localhost:%d" scheme: HTTP
+                    items { source_prefix: "backup" destination_path: "/MyRoot" }
+                }
+            )", S3Port()));
+            env.TestWaitNotification(runtime, 103);
+            TestGetImport(runtime, 103, "/MyRoot", Ydb::StatusIds::SUCCESS);
+            plans.Stop().Unblock();
+            env.TestWaitNotification(runtime, 102);
+            return;
+        }
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> mkdir(runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.TransactionSize() == 1 && record.GetTransaction(0).GetMkDir().GetName() == "Restored";
+        });
+        TestImport(runtime, 102, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d" scheme: HTTP
+                items { source_prefix: "backup" destination_path: "/MyRoot/Restored" }
+            }
+        )", S3Port()));
+        runtime.WaitFor("import proposed mkdir", [&] { return !mkdir.empty(); });
+        const ui64 importMkdirTxId = mkdir.front()->Get()->Record.GetTxId();
+        mkdir.Stop();
+        TestMkDir(runtime, 103, "/MyRoot", "Restored", {NKikimrScheme::StatusAccepted},
+            AlterUserAttrs({{"team", "local"}}));
+        env.TestWaitNotification(runtime, 103);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> reply(runtime, [importMkdirTxId](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == importMkdirTxId;
+        });
+        mkdir.Unblock();
+        runtime.WaitFor("import mkdir found the concurrent directory", [&] { return !reply.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(reply.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusAlreadyExists);
+        reply.Stop();
+        // Lose the reply so recovery must resolve the destination again.
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, 102);
+        TestGetImport(runtime, 102, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Restored"), {
+            NLs::IsDirectory, NLs::UserAttrsHas({{"team", "local"}}),
+        });
+    }
+
     Y_UNIT_TEST(ShouldSucceedOnConcurrentImport) {
         Env(); // Init test env
         ui64 txId = 100;

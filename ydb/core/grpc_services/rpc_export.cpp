@@ -22,6 +22,8 @@
 #include <util/generic/ptr.h>
 #include <util/string/builder.h>
 
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_PROXY
 
 namespace NKikimr {
@@ -184,6 +186,15 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         }
 
         switch (entry.Kind) {
+            case NSchemeCache::TSchemeCacheNavigate::KindPath: {
+                if (!DirectoryExportEnabled || !entry.Self || entry.Self->Info.GetPathType() != NKikimrSchemeOp::EPathTypeDir) {
+                    return false;
+                }
+                // Omit directory metadata below reserved names, but retain the
+                // existing traversal of user tables under nested prefixes.
+                return entry.Path.size() > DatabaseDepth
+                    && std::none_of(entry.Path.begin() + DatabaseDepth, entry.Path.end(), NNaming::IsInternalName);
+            }
             case NSchemeCache::TSchemeCacheNavigate::KindSecret:
                 return ShouldExportSecrets;
             case NSchemeCache::TSchemeCacheNavigate::KindTable: {
@@ -534,6 +545,18 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                         << path << "\" does not have list entry");
                 }
                 const bool isRoot = path == canonizedDatabasePath;
+                auto directory = std::move(it->second);
+                DirectoryItems.erase(it);
+                if (NBackup::IsOmittedFromBackup(entry.Attributes)) {
+                    ExportItems.erase(path);
+                    continue;
+                }
+                if (IsItemSupportedInExport(entry) && !IsExcludedFromExport(path)) {
+                    directory.Resolved = true;
+                    ExportItems.try_emplace(path, directory);
+                } else {
+                    ExportItems.erase(path);
+                }
                 for (const NSchemeCache::TSchemeCacheNavigate::TListNodeEntry::TChild& child : entry.ListNodeEntry->Children) {
                     const NSchemeCache::TSchemeCacheNavigate::EKind kind = child.Kind;
                     if (isRoot && kind == NSchemeCache::TSchemeCacheNavigate::KindPath) {
@@ -544,19 +567,16 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                     }
                     const TString childPath = CanonizePath(TStringBuilder() << path << "/" << child.Name);
                     TString destination;
-                    if (it->second.Destination) {
-                        destination = TStringBuilder() << it->second.Destination << "/" << child.Name;
+                    if (directory.Destination) {
+                        destination = TStringBuilder() << directory.Destination << "/" << child.Name;
                     }
+                    TExportItemInfo childInfo{.Destination = std::move(destination)};
                     if (IsLikeDirectory(kind)) {
-                        DirectoryItems.insert({childPath, TExportItemInfo{.Destination = destination}});
-                    } else {
-                        // We'll remove all unsupported children on ResolveExpandedPaths stage
-                        if (!IsExcludedFromExport(childPath)) {
-                            ExportItems.insert({childPath, TExportItemInfo{.Destination = destination}});
-                        }
+                        DirectoryItems.try_emplace(childPath, std::move(childInfo));
+                    } else if (!IsExcludedFromExport(childPath)) {
+                        ExportItems.try_emplace(childPath, std::move(childInfo));
                     }
                 }
-                DirectoryItems.erase(it);
             }
         }
 
@@ -671,6 +691,8 @@ public:
             ShouldExportSecrets = NBackup::ShouldExportSecrets(settings, *AppData());
         }
         InitCommonSourcePath();
+        DirectoryExportEnabled = (IsS3Export || IsFsExport) && AppData()->FeatureFlags.GetEnableDirectoryExport();
+        DatabaseDepth = NKikimr::SplitPath(this->GetDatabaseName()).size();
 
         if constexpr (TTraits::HasEncryption) {
             if (settings.has_encryption_settings()) { // Validate that it is possible to encrypt with these settings
@@ -791,6 +813,8 @@ private:
     THashMap<TString, TExportItemInfo> ExportItems;
     THashMap<TString, TExportItemInfo> DirectoryItems;
     std::vector<TRegExMatch> ExcludeRegexps;
+    bool DirectoryExportEnabled = false;
+    size_t DatabaseDepth = 0;
     bool ShouldExportSecrets = false;
     bool UserHasDbManagementAccess = false;
 }; // TExportRPC

@@ -4254,6 +4254,10 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         ui32 ParentIdx = Max<ui32>();
         TVector<ui32> ChildItems;
 
+        // Derived from the selected destination paths; separate from index impl tables.
+        ui32 DstParentIdx = Max<ui32>();
+        TVector<ui32> DstChildren;
+
         TItem() = default;
 
         explicit TItem(const TString& dstPathName)
@@ -4292,6 +4296,9 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
     TString Issue;
     TVector<TItem> Items;
     int WaitingSchemeObjects = 0;
+    bool DstPathsIndexed = false;
+    THashSet<ui32> PendingDirectoryChecks;
+    void IndexDstPaths(TSchemeShard* ss);
 
     TSet<TActorId> Subscribers;
 

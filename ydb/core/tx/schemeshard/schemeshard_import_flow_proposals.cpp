@@ -4,11 +4,13 @@
 #include "index/index_utils.h"
 #include "schemeshard_path_describer.h"
 #include "schemeshard_xxport__helpers.h"
+#include "user_attributes.h"
 
 #include <algorithm>
 
 #include <ydb/core/base/auth.h>
 #include <ydb/core/base/path.h>
+#include <ydb/library/naming_conventions/scheme_object_names.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/persqueue/public/schema/schema_propose.h>
 #include <ydb/core/protos/s3_settings.pb.h>
@@ -887,6 +889,66 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTopicPropose(
         return nullptr;
     }
 
+    return propose;
+}
+
+bool TrySplitImportDirectoryPath(const TString& path, const TString& database,
+    std::pair<TString, TString>& dst, TString& error)
+{
+    if (!TrySplitPathByDb(path, database, dst, error)) {
+        return false;
+    }
+    // Server export copies are created directly under the database as
+    // export-<operation id>. User paths such as app/export-reports are valid.
+    TStringBuf first = TStringBuf(dst.second).Before('/');
+    const bool exportCopy = first.SkipPrefix(NNaming::TEMPORARY_EXPORT_DIR_PREFIX) && first
+        && AllOf(first, [](char c) { return c >= '0' && c <= '9'; });
+    if (exportCopy || AnyOf(SplitPath(dst.second), [](const TString& name) {
+        return NNaming::IsSystemName(name) || name.StartsWith(NNaming::TEMPORARY_BACKUP_DIR_PREFIX);
+    })) {
+        error = TStringBuilder() << "Cannot import a directory at an internal path: " << path;
+        return false;
+    }
+    return true;
+}
+
+THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateDirectoryPropose(
+    TSchemeShard* ss, TTxId txId, const TImportInfo& importInfo, ui32 itemIdx, TString& error)
+{
+    const auto& item = importInfo.Items.at(itemIdx);
+    const auto domain = TPath::Init(importInfo.DomainPathId, ss);
+    std::pair<TString, TString> dst;
+    if (!TrySplitImportDirectoryPath(item.DstPathName, domain.PathString(), dst, error)) {
+        return nullptr;
+    }
+    auto propose = MakeModifySchemeTransaction(ss, txId, importInfo);
+    auto& record = propose->Record;
+    auto& tx = *record.AddTransaction();
+    tx.SetOperationType(NKikimrSchemeOp::ESchemeOpMkDir);
+    tx.SetWorkingDir(dst.first);
+    tx.MutableMkDir()->SetName(dst.second);
+    tx.SetInternal(true);
+    // MkDir reports AlreadyExists for a stable directory and never applies
+    // this proposal's attributes or permissions to the existing path.
+    tx.SetFailOnExist(false);
+    for (const auto& [key, value] : item.Metadata.GetDirectory().UserAttributes) {
+        if (TUserAttributes::ParseName(key) != EAttribute::USER) {
+            error = TStringBuilder() << "Unexpected system directory attribute: " << key;
+            return nullptr;
+        }
+        auto* attr = tx.MutableAlterUserAttributes()->AddUserAttributes();
+        attr->SetKey(key);
+        attr->SetValue(value);
+    }
+    TUserAttributes attrs(1);
+    if (!attrs.ApplyPatch(EUserAttributesOp::MkDir, tx.GetAlterUserAttributes(), error) || !attrs.CheckLimits(error)) {
+        return nullptr;
+    }
+    FillOwner(record, item.Permissions);
+    record.SetOwner(ChooseAppropriateOwner(record, AppData()));
+    if (!FillACL(tx, item.Permissions, error)) {
+        return nullptr;
+    }
     return propose;
 }
 

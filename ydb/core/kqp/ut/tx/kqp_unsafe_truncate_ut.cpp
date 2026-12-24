@@ -27,6 +27,7 @@ using namespace NYdb;
 namespace {
 
 constexpr const char* TablePath = "/Root/UnsafeTruncateTable";
+constexpr const char* IndexPath = "/Root/UnsafeTruncateTable/idx/indexImplTable";
 
 TKikimrRunner MakeRunner(bool enableUnsafeTruncate) {
     auto settings = TKikimrSettings().SetWithSampleTables(false);
@@ -241,6 +242,24 @@ void ExecDdl(TSession& session, const TString& sql) {
     UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 }
 
+template <typename TSession>
+void CreateIndexedTable(TSession& session) {
+    ExecDdl(session, R"(
+        CREATE TABLE `/Root/UnsafeTruncateTable` (
+            Key Uint64, Value String, PRIMARY KEY (Key), INDEX idx GLOBAL ON (Value)
+        );
+    )");
+}
+
+template <typename TSession>
+void FillIndexedTable(TSession& session) {
+    using TTxControl = TTxControlFor<std::is_same_v<TSession, NYdb::NQuery::TSession>>;
+    const TString upsert = R"(UPSERT INTO `/Root/UnsafeTruncateTable` (Key, Value) VALUES (1u, "one"), (2u, "two");)";
+    auto fill = ExecuteQuery(session, upsert, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+    UNIT_ASSERT_C(fill.IsSuccess(), fill.GetIssues().ToString());
+    UNIT_ASSERT_VALUES_EQUAL(CountOf(session, IndexPath), 2u);
+}
+
 // Uint64 keys spread over the whole domain, so UNIFORM_PARTITIONS puts one row on each shard.
 // A truncate that only reached the first shard would leave the other three rows behind.
 constexpr ui64 ShardKeys[] = {
@@ -391,6 +410,24 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
         UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 0u);
     }
 
+    Y_UNIT_TEST_TWIN(CachedTruncateNoTx, CompileCacheV2) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.FeatureFlags.SetEnableUnsafeTruncateTable(true);
+        settings.FeatureFlags.SetEnableCompileCacheV2(CompileCacheV2);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = client.GetSession().GetValueSync().GetSession();
+
+        CreateIndexedTable(session);
+        for (bool fromCache : {false, true}) {
+            FillIndexedTable(session);
+            UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 2u);
+            CheckTruncateCache(session, NYdb::NQuery::TTxControl::NoTx(), fromCache);
+            UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 0u);
+            UNIT_ASSERT_VALUES_EQUAL(CountOf(session, IndexPath), 0u);
+        }
+    }
+
     Y_UNIT_TEST_QUAD(CachedTruncateSurvivesRollback, UseQueryService, CompileCacheV2) {
         using TTxControl = TTxControlFor<UseQueryService>;
         auto settings = TKikimrSettings().SetWithSampleTables(false);
@@ -401,18 +438,9 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
         auto client = GetClient<UseQueryService>(kikimr);
         auto session = client.GetSession().GetValueSync().GetSession();
 
-        ExecDdl(session, R"(
-            CREATE TABLE `/Root/UnsafeTruncateTable` (
-                Key Uint64, Value String, PRIMARY KEY (Key), INDEX idx GLOBAL ON (Value)
-            );
-        )");
-        const TString indexPath = "/Root/UnsafeTruncateTable/idx/indexImplTable";
+        CreateIndexedTable(session);
         for (bool fromCache : {false, true}) {
-            auto fill = ExecuteQuery(session, R"(
-                UPSERT INTO `/Root/UnsafeTruncateTable` (Key, Value) VALUES (1u, "one"), (2u, "two");
-            )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
-            UNIT_ASSERT_C(fill.IsSuccess(), fill.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(CountOf(session, indexPath), 2u);
+            FillIndexedTable(session);
 
             auto before = ExecuteQuery(session, CountQuery(), TTxControl::BeginTx()).ExtractValueSync();
             UNIT_ASSERT_C(before.IsSuccess(), before.GetIssues().ToString());
@@ -423,7 +451,7 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
             auto rollback = tx->Rollback().ExtractValueSync();
             UNIT_ASSERT_C(rollback.IsSuccess(), rollback.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 0u);
-            UNIT_ASSERT_VALUES_EQUAL(CountOf(session, indexPath), 0u);
+            UNIT_ASSERT_VALUES_EQUAL(CountOf(session, IndexPath), 0u);
         }
     }
 

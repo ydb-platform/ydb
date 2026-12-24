@@ -328,7 +328,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
         const auto& source = NYdb::TProtoAccessor::GetProto(description);
         if (BinaryCdc) {
-            if (!source.has_next_column_id()) {
+            if (!source.next_column_id()) {
                 return Error(NKikimrScheme::StatusSchemeError, "Source did not provide the next column id for binary CDC");
             }
             scheme.set_next_column_id(source.next_column_id());
@@ -340,7 +340,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         for (auto& column : *scheme.mutable_columns()) {
             const auto it = sourceColumns.find(column.name());
             if (BinaryCdc) {
-                if (it == sourceColumns.end() || !it->second->has_column_id()) {
+                if (it == sourceColumns.end() || !it->second->column_id()) {
                     return Error(NKikimrScheme::StatusSchemeError, "Source did not provide physical column ids for binary CDC");
                 }
                 column.set_column_id(it->second->column_id());

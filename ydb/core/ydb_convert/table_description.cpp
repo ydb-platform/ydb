@@ -3850,7 +3850,7 @@ bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
         return false;
     }
 
-    if (in.has_next_column_id()) {
+    if (in.next_column_id()) {
         tableDesc->SetNextColumnId(in.next_column_id());
         for (int i = 0; i < in.columns_size(); ++i) {
             tableDesc->MutableColumns(i)->SetId(in.columns(i).column_id());

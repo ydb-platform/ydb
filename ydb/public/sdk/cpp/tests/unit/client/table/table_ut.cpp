@@ -307,9 +307,9 @@ TEST(TableTest, CreateTableDoesNotCopyPhysicalIds) {
     Ydb::Table::CreateTableRequest create;
     TTableDescription(std::move(desc), TDescribeTableSettings()).SerializeTo(create);
     ASSERT_EQ(create.columns_size(), 2);
-    EXPECT_FALSE(create.columns(0).has_column_id());
-    EXPECT_FALSE(create.columns(1).has_column_id());
-    EXPECT_FALSE(create.has_next_column_id());
+    EXPECT_EQ(create.columns(0).column_id(), 0u);
+    EXPECT_EQ(create.columns(1).column_id(), 0u);
+    EXPECT_EQ(create.next_column_id(), 0u);
 }
 
 TEST(TableTest, ChangefeedCompressionRoundTripAndOverwrite) {

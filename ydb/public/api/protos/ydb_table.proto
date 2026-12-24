@@ -899,8 +899,8 @@ message ColumnMeta {
     }
     optional ColumnCompression compression = 8;
     repeated ColumnEncoding encoding = 9;
-    // Physical row-table column id. Ignored by CreateTable.
-    optional uint32 column_id = 12;
+    // Physical row-table column id, or zero if unspecified. Ignored by CreateTable.
+    uint32 column_id = 12;
 }
 
 message EvictionToExternalStorageSettings {
@@ -1219,8 +1219,8 @@ message CreateTableRequest {
     repeated TableMultiColumnStatistics statistics = 22;
     // Named storage tiers for a row table.
     repeated Tier tiers = 23;
-    // Used by backup and restore. Ignored by CreateTable.
-    optional uint32 next_column_id = 24;
+    // Used by backup and restore. Zero if unspecified. Ignored by CreateTable.
+    uint32 next_column_id = 24;
 }
 
 message CreateTableResponse {
@@ -1504,8 +1504,8 @@ message DescribeTableResult {
     // Actual number of table partitions (shards), always filled, so clients
     // don't need to request shard_key_bounds or table_stats.
     uint64 partition_count = 21;
-    // May exceed max(column id) + 1 when the last columns were dropped.
-    optional uint32 next_column_id = 22;
+    // Zero if unspecified. May exceed max(column id) + 1 after DROP COLUMN.
+    uint32 next_column_id = 22;
 }
 
 message Query {

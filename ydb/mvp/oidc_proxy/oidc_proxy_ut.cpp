@@ -899,7 +899,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
             "first.ydb.viewer.forbidden.page",
             "second.ydb.viewer.forbidden.page",
             "first.ydb.viewer.page.other.net",
-            "https://some.monitoring.page.other.net:443"
+            "some.monitoring.page.other.net:443"
         };
 
         auto settings = BuildBaseSettings(tp);

@@ -1420,6 +1420,37 @@ void ExpectPacketFormatError(TTestICCluster& cluster, const TTcpPacketOutTask& p
 
 Y_UNIT_TEST_SUITE(Interconnect) {
 
+    Y_UNIT_TEST(RejectsMalformedRdmaCredentials) {
+        if (SkipIfRdmaUnavailable(true, "RejectsMalformedRdmaCredentials")) {
+            return;
+        }
+
+        auto check = [](EXdcCommand command, TStringBuf credentials) {
+            TTestICCluster cluster(2);
+            GetSessionPoolId(cluster, 2, 1);
+            WaitForRdmaQpRts(cluster, 1, 2, "RDMA receiver ready");
+
+            TSessionParams params;
+            params.UseXxhash = true;
+            NInterconnect::TOutgoingStream main, xdc;
+            TTcpPacketOutTask packet(params, main, xdc);
+            const ui16 size = credentials.size();
+            const ui32 checksum = 0;
+            const TChannelPart part{TChannelPart::XdcFlag,
+                static_cast<ui16>(sizeof(command) + sizeof(size) + size + sizeof(checksum))};
+            packet.Write<false>(&part, sizeof(part));
+            packet.Write<false>(&command, sizeof(command));
+            packet.Write<false>(&size, sizeof(size));
+            packet.Write<false>(credentials.data(), size);
+            packet.Write<false>(&checksum, sizeof(checksum));
+            packet.Finish(1, 0);
+            ExpectPacketFormatError(cluster, packet);
+        };
+
+        check(EXdcCommand::RDMA_READ, TStringBuf("\x0a\x01\x00", 3)); // invalid nested tag
+        check(EXdcCommand::RDMA_READ_NO_CHECKSUMS, TStringBuf("\x0a\x00", 2)); // missing required fields
+    }
+
     Y_UNIT_TEST(RejectsConfirmBeyondOutputCounter) {
         TTestICCluster cluster(2, TChannelsConfig(), nullptr, nullptr, TTestICCluster::DISABLE_RDMA);
         auto* receiver = new TDropRecipientActor;

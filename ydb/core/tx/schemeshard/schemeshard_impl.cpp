@@ -2861,7 +2861,8 @@ void TSchemeShard::PersistSubDomainState(NIceDb::TNiceDb& db, const TPathId& pat
             NIceDb::TUpdate<Schema::SubDomains::StateVersion>(subDomain.GetDomainStateVersion()),
             NIceDb::TUpdate<Schema::SubDomains::DiskQuotaExceeded>(subDomain.GetDiskQuotaExceeded()),
             NIceDb::TUpdate<Schema::SubDomains::SmallBlobsQuotaExceeded>(subDomain.GetSmallBlobsQuotaExceeded()),
-            NIceDb::TUpdate<Schema::SubDomains::StorageSpaceExhausted>(subDomain.GetStorageSpaceExhausted()));
+            NIceDb::TUpdate<Schema::SubDomains::StorageSpaceExhausted>(subDomain.GetStorageSpaceExhausted()),
+            NIceDb::TUpdate<Schema::SubDomains::SeparateStorageSpaceErrors>(subDomain.GetSeparateStorageSpaceErrors()));
 }
 
 void TSchemeShard::PersistSubDomainSchemeQuotas(NIceDb::TNiceDb& db, const TPathId& pathId, const TSubDomainInfo& subDomain) {
@@ -2892,14 +2893,6 @@ void TSchemeShard::PersistSubDomainSchemeQuotas(NIceDb::TNiceDb& db, const TPath
 void TSchemeShard::PersistRemoveSubDomain(NIceDb::TNiceDb& db, const TPathId& pathId) {
     Y_ABORT_UNLESS(IsLocalId(pathId));
 
-    db.Table<Schema::DatabaseFreezes>().Key(pathId.LocalPathId).Delete();
-    DatabaseFreezeStates.erase(pathId);
-    DatabaseFreezeProgress.erase(pathId);
-    if (const auto worker = DatabaseFreezeWorkers.find(pathId); worker != DatabaseFreezeWorkers.end()) {
-        Send(worker->second, new TEvents::TEvPoisonPill);
-        DatabaseFreezeWorkers.erase(worker);
-    }
-
     auto it = SubDomains.find(pathId);
     if (it != SubDomains.end()) {
         TSubDomainInfo::TPtr subDomain = it->second;
@@ -2926,7 +2919,7 @@ void TSchemeShard::PersistRemoveSubDomain(NIceDb::TNiceDb& db, const TPathId& pa
             db.Table<Schema::WaitingShredTenants>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
         }
 
-        subDomain->ApplyStorageSpaceExhausted(false, this); // keep the counter right, as nothing will clear it now
+        subDomain->ApplyStorageSpaceState(false, false, this); // keep the counter right, as nothing will clear it now
 
         db.Table<Schema::SubDomains>().Key(pathId.LocalPathId).Delete();
         SubDomains.erase(pathId);
@@ -6049,6 +6042,8 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     EnableExternalSourceSchemaInference = appData->FeatureFlags.GetEnableExternalSourceSchemaInference();
     EnableVectorIndexTtl = appData->FeatureFlags.GetEnableVectorIndexTtl();
 
+    SplitSettings.Register(appData->Icb);
+
     ConfigureCompactionQueues(appData->CompactionConfig, ctx);
     ConfigureStatsBatching(appData->SchemeShardConfig, ctx);
     ConfigureStatsOperations(appData->SchemeShardConfig, ctx);
@@ -6056,6 +6051,10 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     MaxRestoreBuildIndexShardsInFlight = appData->SchemeShardConfig.GetMaxRestoreBuildIndexShardsInFlight();
     MaxBuildIndexShardsInFlight = appData->SchemeShardConfig.GetMaxBuildIndexShardsInFlight();
     MaxStoredIndexBuilds = appData->SchemeShardConfig.GetMaxStoredIndexBuilds();
+    BuildIndexMaxBatchRows = appData->SchemeShardConfig.GetBuildIndexMaxBatchRows();
+    BuildIndexMaxBatchBytes = appData->SchemeShardConfig.GetBuildIndexMaxBatchBytes();
+    BuildColumnsMaxBatchRows = appData->SchemeShardConfig.GetBuildColumnsMaxBatchRows();
+    BuildColumnsMaxBatchBytes = appData->SchemeShardConfig.GetBuildColumnsMaxBatchBytes();
     ConfigureCondErase(appData->SchemeShardConfig, ctx);
 
     SendStatsIntervalSecondsDedicated = appData->StatisticsConfig.GetBaseStatsSendIntervalSecondsDedicated();
@@ -6093,8 +6092,6 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
 
     StatsParserActorId = Register(CreateStatsParserActor(SelfId()));
 
-    SplitSettings.Register(appData->Icb);
-
     BackupSettings.Register(appData->Icb);
 
     IncrementalRestoreSettings.Register(appData->Icb);
@@ -6112,11 +6109,7 @@ void TSchemeShard::DefaultSignalTabletActive(const TActorContext &ctx) {
 }
 
 void TSchemeShard::Cleanup(const TActorContext &ctx) {
-    for (const auto& [_, worker] : DatabaseFreezeWorkers) {
-        ctx.Send(worker, new TEvents::TEvPoisonPill);
-    }
-    DatabaseFreezeWorkers.clear();
-    DatabaseFreezeProgress.clear();
+    Y_UNUSED(ctx);
 }
 
 void TSchemeShard::Enqueue(STFUNC_SIG) {
@@ -6278,8 +6271,6 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvSchemeShard::TEvProcessingRequest, Handle);
 
         HFuncTraced(TEvSchemeShard::TEvUpdateTenantSchemeShard, Handle);
-        HFuncTraced(TEvSchemeShard::TEvDatabaseFreeze, Handle);
-        HFuncTraced(TEvSchemeShard::TEvDatabaseFreezeResult, Handle);
 
         HFuncTraced(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck, Handle);
 
@@ -9145,7 +9136,17 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TAppConfig& appConfi
         MaxRestoreBuildIndexShardsInFlight = schemeShardConfig.GetMaxRestoreBuildIndexShardsInFlight();
         MaxBuildIndexShardsInFlight = schemeShardConfig.GetMaxBuildIndexShardsInFlight();
         MaxStoredIndexBuilds = schemeShardConfig.GetMaxStoredIndexBuilds();
+        BuildIndexMaxBatchRows = schemeShardConfig.GetBuildIndexMaxBatchRows();
+        BuildIndexMaxBatchBytes = schemeShardConfig.GetBuildIndexMaxBatchBytes();
+        BuildColumnsMaxBatchRows = schemeShardConfig.GetBuildColumnsMaxBatchRows();
+        BuildColumnsMaxBatchBytes = schemeShardConfig.GetBuildColumnsMaxBatchBytes();
         ConfigureCondErase(schemeShardConfig, ctx);
+    } else {
+        // The notification dropped the whole section: rebuild the split/merge
+        // entries with an empty config, so a removed override still releases
+        // the types back to the default. Other in-flight limits keep the
+        // pre-existing stickiness.
+        ConfigureStatsOperations(NKikimrConfig::TSchemeShardConfig(), ctx);
     }
 
     if (appConfig.HasTableProfilesConfig()) {
@@ -9220,20 +9221,39 @@ void TSchemeShard::ConfigureStatsBatching(const NKikimrConfig::TSchemeShardConfi
     );
 }
 
+void ApplySplitMergeInFlightDefaults(
+    absl::flat_hash_map<TTxState::ETxType, ui32>& limits,
+    ui32 splitMergeDefault)
+{
+    for (TTxState::ETxType txType : {
+             TTxState::ETxType::TxSplitTablePartition,
+             TTxState::ETxType::TxMergeTablePartition,
+         })
+    {
+        if (!limits.contains(txType)) {
+            limits[txType] = splitMergeDefault;
+        }
+    }
+}
+
 void TSchemeShard::ConfigureStatsOperations(const NKikimrConfig::TSchemeShardConfig& config, const TActorContext& ctx) {
+    // The incoming config is the authoritative override set for the split/merge
+    // tx types: rebuild their entries on every reload, so an override removed
+    // on reload releases the type back to the default instead of sticking
+    // forever. Other tx types keep the pre-existing accumulate semantics.
+    InFlightLimits.erase(TTxState::ETxType::TxSplitTablePartition);
+    InFlightLimits.erase(TTxState::ETxType::TxMergeTablePartition);
+
     for (const auto& operationConfig: config.GetInFlightCounterConfig()) {
         ui32 limit = operationConfig.GetInFlightLimit();
         auto txState = ConvertToTxType(operationConfig.GetType());
         InFlightLimits[txState] = limit;
     }
 
-    if (InFlightLimits.empty()) {
-        NKikimrConfig::TSchemeShardConfig_TInFlightCounterConfig inFlightCounterConfig;
-        auto defaultInFlightLimit = inFlightCounterConfig.GetInFlightLimit();
-        InFlightLimits[TTxState::ETxType::TxSplitTablePartition] = defaultInFlightLimit;
-        InFlightLimits[TTxState::ETxType::TxMergeTablePartition] = defaultInFlightLimit;
-        YDB_LOG_NOTICE_CTX(ctx, "OperationsProcessing config, using default configuration");
-    }
+    // The split/merge types the config omits fall back to the
+    // `SplitMergeInFlightLimit` ICB control - a partial config must not leave
+    // them with the unbounded generic proto default (10000).
+    ApplySplitMergeInFlightDefaults(InFlightLimits, SplitSettings.SplitMergeInFlightLimit);
 
     for (auto it = InFlightLimits.begin(); it != InFlightLimits.end(); ++it) {
         YDB_LOG_NOTICE_CTX(ctx, "OperationsProcessing config, in-flight limit for tx type",

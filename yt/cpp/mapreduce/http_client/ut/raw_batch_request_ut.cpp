@@ -71,6 +71,39 @@ TVector<TString> GetAllPathsFromRequestList(const TNode& requestList)
 }
 
 
+TEST(TBatchRequestImplTest, LockResponseV3)
+{
+    TClientContext context;
+    THttpRawBatchRequest batchRequest(context, /*retryPolicy*/ nullptr);
+    auto lockIdOnly = batchRequest.Lock(/*transaction*/ {}, "//first", LM_SHARED);
+
+    batchRequest.ParseResponse(
+        TNode::CreateList().Add(TNode()("output", "1-2-3-4")),
+        "<no-request-id>",
+        /*retryPolicy*/ nullptr);
+
+    EXPECT_EQ(lockIdOnly.GetValue().LockId, GetGuid("1-2-3-4"));
+    EXPECT_TRUE(lockIdOnly.GetValue().NodeId.IsEmpty());
+}
+
+TEST(TBatchRequestImplTest, LockResponseV4)
+{
+    TClientContext context;
+    THttpRawBatchRequest batchRequest(context, /*retryPolicy*/ nullptr);
+    auto fullLock = batchRequest.Lock(/*transaction*/ {}, "//second", LM_SHARED);
+    auto emptyNodeId = batchRequest.Lock(/*transaction*/ {}, "//third", LM_SHARED);
+
+    auto results = TNode::CreateList()
+        .Add(TNode()("output", TNode()("lock_id", "2-3-4-5")("node_id", "3-4-5-6")))
+        .Add(TNode()("output", TNode()("lock_id", "4-5-6-7")("node_id", "0-0-0-0")));
+    batchRequest.ParseResponse(TNode()("results", std::move(results)), "<no-request-id>", /*retryPolicy*/ nullptr);
+
+    EXPECT_EQ(fullLock.GetValue().LockId, GetGuid("2-3-4-5"));
+    EXPECT_EQ(fullLock.GetValue().NodeId, GetGuid("3-4-5-6"));
+    EXPECT_EQ(emptyNodeId.GetValue().LockId, GetGuid("4-5-6-7"));
+    EXPECT_TRUE(emptyNodeId.GetValue().NodeId.IsEmpty());
+}
+
 TEST(TBatchRequestImplTest, ParseResponse) {
     TClientContext context;
     THttpRawBatchRequest batchRequest(context, /*retryPolicy*/ nullptr);

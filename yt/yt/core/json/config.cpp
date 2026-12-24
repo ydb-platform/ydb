@@ -14,6 +14,8 @@ void TJsonFormatConfig::Register(TRegistrar registrar)
         .Default(false);
     registrar.Parameter("encode_utf8", &TThis::EncodeUtf8)
         .Default(true);
+    registrar.Parameter("replace_invalid_utf8", &TThis::ReplaceInvalidUtf8)
+        .Default(false);
 
     registrar.Parameter("memory_limit", &TThis::MemoryLimit)
         .Default(256_MB);

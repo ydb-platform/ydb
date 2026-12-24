@@ -30,6 +30,10 @@ enum ERuleProperties: ui32 {
  * And it currently has a MatchAndApply method that checks if the rule can be applied and makes in-place modifications
  * to the plan. It can also modify the input operator, in this case the optimizer will replace the old version with the new
  * in the updated plan.
+ *
+ * QuickMatch runs before required properties are computed. MatchAndApply must
+ * report every rewrite, including in-place changes. On false the stage keeps
+ * walking the current plan and reuses the properties it already computed.
  */
 class IRule {
   public:
@@ -53,7 +57,8 @@ class IRule {
 
 /**
  * A simplified rule returns the matched operator when not applicable, or its
- * replacement. Intrusive pointers keep matched nodes alive during rewrites.
+ * replacement. Only a different pointer signals a match. Use IRule for
+ * in-place changes that keep the matched operator.
  */
 class ISimplifiedRule : public IRule {
   public:

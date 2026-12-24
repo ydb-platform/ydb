@@ -562,6 +562,30 @@ TExprNode::TPtr ExpandRangeFor(const TExprNode::TPtr& node, TExprContext& ctx) {
         // clang-format on
     } else {
         YQL_ENSURE(op == "<" || op == ">" || op == "<=" || op == ">=");
+        const bool upperBound = op.StartsWith("<");
+
+        TStringBuf rounding = upperBound ? "RoundDown" : "RoundUp";
+        TStringBuf roundedOp = upperBound ? "<=" : ">=";
+        auto rangeWithoutRoundedKey = emptyRange;
+
+        const bool useExclusiveBoundOnCastFailure =
+            upperBound &&
+            GetBaseDataSlot(keyType) == EDataSlot::Utf8 &&
+            GetBaseDataSlot(valueType) == EDataSlot::String;
+
+        if (useExclusiveBoundOnCastFailure) {
+            // A malformed byte string has no greatest UTF-8 predecessor.
+            // Use its least valid successor as an exclusive upper bound.
+            // If no successor exists, every non-null key matches.
+            rounding = "RoundUp";
+            roundedOp = "<";
+            rangeWithoutRoundedKey = BuildRangeSingle(
+                pos,
+                BuildMinusInf(pos, keyType, ctx),
+                BuildPlusInf(pos, keyType, ctx),
+                ctx);
+        }
+
         // clang-format off
         result = ctx.Builder(pos)
             .Callable("If")
@@ -576,13 +600,13 @@ TExprNode::TPtr ExpandRangeFor(const TExprNode::TPtr& node, TExprContext& ctx) {
                     .Lambda(1)
                         .Param("unwrappedValue")
                         .Callable("IfPresent")
-                            .Callable(0, op.StartsWith("<") ? "RoundDown" : "RoundUp")
+                            .Callable(0, rounding)
                                 .Arg(0, "unwrappedValue")
                                 .Add(1, ExpandType(pos, *keyBaseType, ctx))
                             .Seal()
                             .Lambda(1)
                                 .Param("roundedKey")
-                                .Apply(BuildNormalRangeLambdaRaw(pos, keyType, op.StartsWith("<") ? "<=" : ">=", ctx))
+                                .Apply(BuildNormalRangeLambdaRaw(pos, keyType, roundedOp, ctx))
                                     .With(0)
                                         .Callable("SafeCast")
                                             .Arg(0, "roundedKey")
@@ -591,7 +615,7 @@ TExprNode::TPtr ExpandRangeFor(const TExprNode::TPtr& node, TExprContext& ctx) {
                                     .Done()
                                 .Seal()
                             .Seal()
-                            .Add(2, emptyRange)
+                            .Add(2, rangeWithoutRoundedKey)
                         .Seal()
                     .Seal()
                     .Add(2, emptyRange)

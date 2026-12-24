@@ -56,7 +56,7 @@ namespace NKikimr::NBsController {
                 }
 
                 if (CacheUpdate.KeyValuePairsSize()) {
-                    State.Outbox.emplace_back(Self->SelfId().NodeId(), std::make_unique<NStorage::TEvNodeWardenUpdateCache>(
+                    State.Outbox.emplace_back(Self->SelfId().NodeId(), NActors::MakeEventUnique<NStorage::TEvNodeWardenUpdateCache>(
                         std::move(CacheUpdate)), 0, true);
                 }
             }
@@ -455,6 +455,15 @@ namespace NKikimr::NBsController {
                 TGroupInfo *group = state.Groups.FindForUpdate(groupId);
                 Y_ABORT_UNLESS(group);
                 ++group->Generation;
+                if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING) {
+                    NKikimrBlobDepot::TBlobDepotConfig config;
+                    Y_ABORT_UNLESS(group->BlobDepotConfig && config.ParseFromString(*group->BlobDepotConfig));
+                    if (config.GetRecommissionGeneration()) {
+                        config.SetRecommissionGeneration(group->Generation);
+                        group->BlobDepotConfig = config.SerializeAsString();
+                        group->NeedAlter = true;
+                    }
+                }
                 if (group->IsBackupPileMember()) {
                     NKikimrBlobDepot::TBlobDepotConfig config;
                     Y_ABORT_UNLESS(group->BlobDepotConfig && config.ParseFromString(*group->BlobDepotConfig));
@@ -784,6 +793,9 @@ namespace NKikimr::NBsController {
                     }
                     db.Table<Schema::Group>().Key(overlay->first.GetRawId())
                         .Update<Schema::Group::FailRealmStates>(states);
+                    if (base && base->second->GroupMetrics && !overlay->second->GroupMetrics) {
+                        db.Table<Schema::Group>().Key(overlay->first.GetRawId()).UpdateToNull<Schema::Group::Metrics>();
+                    }
                 }
             }
 
@@ -910,15 +922,15 @@ namespace NKikimr::NBsController {
         }
 
         void TBlobStorageController::CommitSelfHealUpdates(TConfigState& state) {
-            auto ev = std::make_unique<TEvControllerNotifyGroupChange>();
-            auto sh = MakeHolder<TEvControllerUpdateSelfHealInfo>();
+            auto ev = NActors::MakeEventUnique<TEvControllerNotifyGroupChange>();
+            decltype(TEvControllerUpdateSelfHealInfo::GroupsToUpdate) groupsToUpdate;
 
             for (auto&& [base, overlay] : state.Groups.Diff()) {
                 const TGroupId groupId = overlay->first;
                 if (!overlay->second) { // item was deleted, drop it from the cache
                     const ui32 erased = GroupLookup.erase(groupId);
                     Y_ABORT_UNLESS(erased);
-                    sh->GroupsToUpdate[groupId].reset();
+                    groupsToUpdate[groupId].reset();
                     ev->Deleted.push_back(groupId);
                 } else if (base) { // item was overwritten, just update pointer in the lookup cache
                     const auto it = GroupLookup.find(groupId);
@@ -928,17 +940,17 @@ namespace NKikimr::NBsController {
                     if (base->second->Generation != overlay->second->Generation) {
                         if (overlay->second->VDisksInGroup) {
                             // this group still contains VDisks
-                            sh->GroupsToUpdate[groupId].emplace();
+                            groupsToUpdate[groupId].emplace();
                         } else if (base->second->VDisksInGroup) {
                             // delete group without VDisks from SelfHeal
-                            sh->GroupsToUpdate[groupId].reset();
+                            groupsToUpdate[groupId].reset();
                         }
                     }
                 } else { // a new item was inserted
                     auto&& [it, inserted] = GroupLookup.emplace(groupId, overlay->second.Get());
                     Y_ABORT_UNLESS(inserted);
                     if (overlay->second->VDisksInGroup) {
-                        sh->GroupsToUpdate[groupId].emplace();
+                        groupsToUpdate[groupId].emplace();
                     }
                     ev->Created.push_back(groupId);
                 }
@@ -951,7 +963,7 @@ namespace NKikimr::NBsController {
                 } else {
                     for (const auto& [id, slot] : overlay->second->VSlotsOnPDisk) {
                         if (slot->Group) {
-                            sh->GroupsToUpdate[slot->GroupId].emplace();
+                            groupsToUpdate[slot->GroupId].emplace();
                         }
                     }
                     if (StaticPDisks.contains(overlay->first)) {
@@ -963,7 +975,9 @@ namespace NKikimr::NBsController {
             if (ev->Created || ev->Deleted) {
                 state.StatProcessorOutbox.push_back(std::move(ev));
             }
-            if (sh->GroupsToUpdate) {
+            if (groupsToUpdate) {
+                auto sh = THolder(NActors::NewEvent<TEvControllerUpdateSelfHealInfo>());
+                sh->GroupsToUpdate = std::move(groupsToUpdate);
                 FillInSelfHealGroups(*sh, &state);
                 state.UpdateSelfHealInfoMsg = std::move(sh);
             }
@@ -1006,8 +1020,11 @@ namespace NKikimr::NBsController {
             // apply created/deleted groups and the ones moved to another storage pool: their status and the space
             // allocated by their remaining VDisks, donors included, go along with them
             for (const auto& [base, overlay] : state.Groups.Diff()) {
-                if (!base) { // newly created group
+                if (overlay->second && (!base || base->second->FailRealmStates != overlay->second->FailRealmStates)) {
+                    // Role changes can invalidate a cached RED without another metrics report.
                     overlay->second->StatusFlags = overlay->second->GetStorageStatusFlags();
+                }
+                if (!base) { // newly created group
                     StoragePoolStat->Update(TStoragePoolStat::ConvertId(overlay->second->StoragePoolId),
                         std::nullopt, overlay->second->StatusFlags);
                 } else if (!overlay->second) { // deleted group
@@ -1034,6 +1051,9 @@ namespace NKikimr::NBsController {
                     const auto target = TStoragePoolStat::ConvertId(group.StoragePoolId);
                     StoragePoolStat->Update(target, std::nullopt, group.StatusFlags);
                     StoragePoolStat->UpdateAllocatedSize(target, allocatedSize);
+                } else if (base->second->FailRealmStates != overlay->second->FailRealmStates) {
+                    StoragePoolStat->Update(TStoragePoolStat::ConvertId(overlay->second->StoragePoolId),
+                        base->second->StatusFlags, overlay->second->StatusFlags);
                 }
             }
 
@@ -1147,7 +1167,7 @@ namespace NKikimr::NBsController {
 
             if (UpdateSelfHealInfoMsg) {
                 UpdateSelfHealInfoMsg->ConfigTxSeqNo = Self.NextConfigTxSeqNo;
-                TActivationContext::Send(std::make_unique<IEventHandle>(Self.SelfHealId, Self.SelfId(), UpdateSelfHealInfoMsg.Release()));
+                TActivationContext::Send(IEventHandle::Create(Self.SelfHealId, Self.SelfId(), UpdateSelfHealInfoMsg.Release()));
             }
 
             for (ui32 groupId : GroupStateUpdates) {
@@ -2043,6 +2063,25 @@ namespace NKikimr::NBsController {
                     vgi->SetErrorReason(*group.ErrorReason);
                 }
                 vgi->SetDecommitStatus(group.DecommitStatus);
+                using D = NKikimrBlobStorage::TGroupDecommitStatus;
+                if (group.DecommitStatus == D::DONE && !group.NeedAlter.GetOrElse(false)) {
+                    vgi->SetRecommissionPhase("decommitted");
+                } else if (group.BlobDepotConfig && (group.DecommitStatus == D::DONE ||
+                        group.DecommitStatus == D::RECOMMISSIONING ||
+                        group.VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::DELETING)) {
+                    NKikimrBlobDepot::TBlobDepotConfig config;
+                    if (config.ParseFromString(*group.BlobDepotConfig) && config.GetRecommissionGeneration()) {
+                        if (group.IsPhysicalGroup()) {
+                            vgi->SetRecommissionPhase("retiring");
+                        } else if (config.GetCancelRecommission()) {
+                            vgi->SetRecommissionPhase("cancelling");
+                        } else if (config.GetPrepareRecommission()) {
+                            vgi->SetRecommissionPhase("preparing");
+                        } else {
+                            vgi->SetRecommissionPhase(group.IsRecommissionTargetReady() ? "copying" : "waiting for slots");
+                        }
+                    }
+                }
             }
         }
 

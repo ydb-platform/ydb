@@ -2,6 +2,8 @@
 
 #include "dq_yt_reader_impl.h"
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
+
 #include <yt/yt/core/actions/future.h>
 #include <mutex>
 

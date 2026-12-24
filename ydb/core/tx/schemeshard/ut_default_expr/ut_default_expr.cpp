@@ -1,3 +1,4 @@
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>

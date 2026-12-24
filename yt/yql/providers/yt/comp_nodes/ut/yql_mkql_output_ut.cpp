@@ -145,7 +145,7 @@ Y_UNIT_TEST_SUITE(YtWriterTests) {
             }]
         })";
 
-        NYql::NCommon::TCodecContext CodecCtx(*setup.Env, *setup.FunctionRegistry);
+        NYql::NCommon::TCodecContext CodecCtx(*setup.Env);
         NYql::TMkqlIOSpecs specs;
         specs.Init(CodecCtx, spec);
 
@@ -217,7 +217,7 @@ Y_UNIT_TEST_SUITE(YtWriterTests) {
             }]
         })";
 
-        NYql::NCommon::TCodecContext CodecCtx(*setup.Env, *setup.FunctionRegistry);
+        NYql::NCommon::TCodecContext CodecCtx(*setup.Env);
         NYql::TMkqlIOSpecs specs;
         specs.SetUseSkiff(LLVM ? "": "OFF");
         specs.Init(CodecCtx, spec);
@@ -296,7 +296,7 @@ Y_UNIT_TEST_SUITE(YtWriterTests) {
             }]
         })";
 
-        NYql::NCommon::TCodecContext CodecCtx(*setup.Env, *setup.FunctionRegistry);
+        NYql::NCommon::TCodecContext CodecCtx(*setup.Env);
         NYql::TMkqlIOSpecs specs;
         specs.SetUseSkiff(LLVM ? "": "OFF");
         specs.Init(CodecCtx, spec);

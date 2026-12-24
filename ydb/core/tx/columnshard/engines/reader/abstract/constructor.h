@@ -13,10 +13,10 @@ namespace NKikimr::NOlap::NReader {
 class TScannerConstructorContext {
 private:
     YDB_READONLY(TSnapshot, Snapshot, TSnapshot::Zero());
-    YDB_READONLY(ui32, ItemsLimit, 0);
+    YDB_READONLY(ui64, ItemsLimit, 0);
 
 public:
-    TScannerConstructorContext(const TSnapshot& snapshot, const ui32 itemsLimit)
+    TScannerConstructorContext(const TSnapshot& snapshot, const ui64 itemsLimit)
         : Snapshot(snapshot)
         , ItemsLimit(itemsLimit)
     {

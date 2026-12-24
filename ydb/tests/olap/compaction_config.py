@@ -9,6 +9,7 @@ import requests
 import yatest.common
 import ydb
 
+from ydb.tests.library.harness.daemon import SeveralDaemonErrors
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.olap.common.ydb_client import YdbClient
@@ -31,6 +32,20 @@ class TestCompactionConfig(object):
         node = self.cluster.nodes[1]
         self.ydb_client = YdbClient(database=f"/{config.domain_name}", endpoint=f"grpc://{node.host}:{node.port}")
         self.ydb_client.wait_connection()
+
+    def teardown_method(self, method):
+        # The cluster is created by init() inside each test, so it belongs to the test instance.
+        ydb_client = getattr(self, "ydb_client", None)
+        if ydb_client is not None:
+            ydb_client.stop()
+        cluster = getattr(self, "cluster", None)
+        if cluster is not None:
+            try:
+                cluster.stop()
+            except SeveralDaemonErrors:
+                # A wrong compaction config makes ydbd abort, and stop() reports the dead node as an error.
+                if not getattr(self, "ydbd_abort_expected", False):
+                    raise
 
     def check(self, name):
         test_dir = f"{self.ydb_client.database}/{self.test_name}"
@@ -81,6 +96,7 @@ class TestCompactionConfig(object):
                 "default_compaction_preset": "ydb",
             })
 
+        self.ydbd_abort_expected = True
         with pytest.raises(Exception, match=r"Socket closed|recvmsg:Connection reset by peer"):
             self.init(config)
             self.check("test_wrong_preset")
@@ -151,6 +167,7 @@ class TestCompactionConfig(object):
                 },
             })
 
+        self.ydbd_abort_expected = True
         with pytest.raises(Exception, match=r"Socket closed|recvmsg:Connection reset by peer"):
             self.init(config)
             self.check("test_wrong_constructor")
@@ -165,6 +182,7 @@ class TestCompactionConfig(object):
                     }
                 },
             })
+        self.ydbd_abort_expected = True
         with pytest.raises(Exception, match=r"Socket closed|recvmsg:Connection reset by peer"):
             self.init(config)
             self.check("test_mix_constructor")

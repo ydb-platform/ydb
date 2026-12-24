@@ -1,0 +1,8 @@
+$label = EvaluateExpr(Unwrap(ListConcat(ListReplicate('a', 128u))));
+$type = EvaluateType(ParseTypeHandle('Variant<' || $label || ':Int64,z:Int64>'));
+
+SELECT
+    Variant(index - 500000, $label, $type) AS value
+FROM
+    Input
+;

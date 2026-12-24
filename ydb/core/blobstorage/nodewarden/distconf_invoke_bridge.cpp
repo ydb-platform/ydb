@@ -42,7 +42,7 @@ namespace NKikimr::NStorage {
                     {"newPrimary", Options.NewPrimary},
                     {"expectedGeneration", Options.ExpectedGeneration});
                 TActivationContext::Schedule(TDuration::Minutes(2),
-                    new IEventHandle(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, TimeoutCookie));
+                    IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, TimeoutCookie));
             }
 
         private:
@@ -138,7 +138,7 @@ namespace NKikimr::NStorage {
                     case TResult::RACE:
                         LastError = result.GetErrorReason();
                         if (!CheckingOutcome || !CheckOutcome()) {
-                            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+                            Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
                         }
                         return;
 
@@ -193,7 +193,7 @@ namespace NKikimr::NStorage {
             }
 
             void PassAway() override {
-                Send(Keeper, new TEvents::TEvGone);
+                Send(Keeper, NActors::NewEvent<TEvents::TEvGone>());
                 TActorBootstrapped::PassAway();
             }
 
@@ -720,11 +720,14 @@ namespace NKikimr::NStorage {
             for (const auto& item : response.GetFeatureLevels()) {
                 levels[item.GetNodeId()] = item.GetLevel();
             }
+            auto *recovery = std::get_if<TCollectDisconnectedPileConfig>(&Query);
             THashSet<ui32> capable;
             std::set<ui32> notCapable(response.GetNotCapableNodeIds().begin(), response.GetNotCapableNodeIds().end());
             for (const ui32 nodeId : response.GetCapableNodeIds()) {
                 const auto it = levels.find(nodeId);
-                if (!minFeatureLevel || (it != levels.end() && it->second >= minFeatureLevel)) {
+                if (!minFeatureLevel || (it != levels.end() && (recovery
+                        ? SupportsBridgeFeatureLevel(it->second, minFeatureLevel)
+                        : it->second >= minFeatureLevel))) {
                     capable.insert(nodeId);
                 } else {
                     notCapable.insert(nodeId); // node runs older version not supporting the required bridge features
@@ -736,11 +739,21 @@ namespace NKikimr::NStorage {
                     unknown.insert(nodeId); // node is not connected or runs older version that doesn't report anything
                 }
             }
+            std::set<ui32> incompatibleStatic;
             for (const auto& [node, _] : Self->AllBoundNodes) {
-                if (const ui32 nodeId = node.NodeId(); !capable.contains(nodeId) && !notCapable.contains(nodeId) &&
-                        !ignoredNodeIds.contains(nodeId)) {
+                const ui32 nodeId = node.NodeId();
+                if (notCapable.contains(nodeId)) {
+                    if (recovery) {
+                        incompatibleStatic.insert(nodeId);
+                    }
+                } else if (!capable.contains(nodeId) && !ignoredNodeIds.contains(nodeId)) {
                     unknown.insert(nodeId);
                 }
+            }
+            if (recovery) {
+                // Only static recipients take part in recovery. Each static node filters its dynamic subscribers.
+                notCapable.swap(incompatibleStatic);
+                recovery->Retry = notCapable.empty() && !unknown.empty();
             }
             if (!notCapable.empty() || !unknown.empty()) {
                 TStringBuilder err;
@@ -851,7 +864,7 @@ namespace NKikimr::NStorage {
         RequireConnectedNodesCapability(BridgeFeatureLevelPileOps, TBridgePileId(), [this, pileId] {
             // PDisks of the new pile are already known to BSC, static groups have to be allocated on the same ones
             BridgePileOpPileId = pileId;
-            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryBaseConfig);
+            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvNodeWardenQueryBaseConfig>());
         });
     }
 

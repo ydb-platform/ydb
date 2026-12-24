@@ -317,7 +317,7 @@ public:
         , ExpectedGeneration(params.Common.Event->ExpectedGeneration)
         , IncludePartPlacement(params.Common.Event->IncludePartPlacement)
         , PerVDiskInfo(Info->GetTotalVDisksNum())
-        , Result(new TEvBlobStorage::TEvAssimilateResult(NKikimrProto::OK, {}))
+        , Result(NActors::NewEvent<TEvBlobStorage::TEvAssimilateResult>(NKikimrProto::OK))
     {
         Heap.reserve(PerVDiskInfo.size());
     }
@@ -328,7 +328,7 @@ public:
             << " Group# " << Info->GroupID
             << " RestartCounter# " << RestartCounter);
 
-        Become(&TBlobStorageGroupAssimilateRequest::StateWork, TDuration::Seconds(10), new TEvents::TEvWakeup);
+        Become(&TBlobStorageGroupAssimilateRequest::StateWork, TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
 
         if (ExpectedGeneration && *ExpectedGeneration != Info->GroupGeneration) {
             return ReplyAndDie(NKikimrProto::RACE);
@@ -514,7 +514,7 @@ public:
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartAssimilate;
-        auto ev = std::make_unique<TEvBlobStorage::TEvAssimilate>(OriginalSkipBlocksUpTo, OriginalSkipBarriersUpTo,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilate>(OriginalSkipBlocksUpTo, OriginalSkipBarriersUpTo,
             OriginalSkipBlobsUpTo, IgnoreDecommitState, Reverse);
         ev->ExpectedGeneration = ExpectedGeneration;
         ev->IncludePartPlacement = IncludePartPlacement;
@@ -532,7 +532,7 @@ public:
                 ErrorReason += *item.ErrorReason;
             }
         }
-        SendResponseAndDie(std::make_unique<TEvBlobStorage::TEvAssimilateResult>(status, ErrorReason));
+        SendResponseAndDie(NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilateResult>(status, ErrorReason));
     }
 };
 

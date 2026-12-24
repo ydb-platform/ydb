@@ -216,10 +216,10 @@ void TTransactionCache::TEntry::UpdateColumnarStat(NYT::TRichYPath ytPath, const
     }
 }
 
-ITransactionPtr TTransactionCache::TEntry::GetSnapshotTx(bool createTx) {
+ITransactionPtr TTransactionCache::TEntry::GetSnapshotTx(bool createTx, bool passiveExecution) {
     auto guard = Guard(Lock_);
     if (createTx || !LastSnapshotTx) {
-        LastSnapshotTx = Tx->StartTransaction(TStartTransactionOptions().Attributes(TransactionSpec).PingAncestors(true));
+        LastSnapshotTx = Tx->StartTransaction(TStartTransactionOptions().Attributes(TransactionSpec).PingAncestors(passiveExecution));
         SnapshotTxs.emplace(LastSnapshotTx->GetId(), LastSnapshotTx);
     }
     return LastSnapshotTx;
@@ -475,7 +475,7 @@ TTransactionCache::TEntry::TPtr TTransactionCache::GetOrCreateEntry(const TStrin
             createdEntry->Tx = createdEntry->Client->StartTransaction(TStartTransactionOptions().Attributes(createdEntry->TransactionSpec));
         }
         createdEntry->CacheTx = createdEntry->Client;
-        createdEntry->CacheTtl = config->QueryCacheTtl.Get().GetOrElse(TDuration::Days(7));
+        createdEntry->CacheTtl = GetQueryCacheTtl(*config, cluster);
         const TString tmpFolder = GetUserTablesTmpFolder(*config, cluster);
         if (!tmpFolder.empty()) {
             auto fullTmpFolder = AddPathPrefix(tmpFolder, NYT::TConfig::Get()->Prefix);

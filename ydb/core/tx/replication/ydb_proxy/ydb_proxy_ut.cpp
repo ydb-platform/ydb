@@ -44,12 +44,14 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 }
             }
         });
-        runtime.Send(new IEventHandle(env.GetYdbProxy(), env.GetSender(), request, 0, 0x1234));
+        runtime.Send(IEventHandle::Create(env.GetYdbProxy(), env.GetSender(), request, 0, 0x1234));
         TAutoPtr<IEventHandle> response;
+        // The SDK completes on real gRPC threads, independently of simulated time.
+        // Let the test runner's wall-clock timeout bound both RPC-backed waits.
         runtime.WaitForEdgeEvents([&](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& ev) {
             response = ev;
             return true;
-        }, {env.GetSender()}, TDuration::Seconds(30));
+        }, {env.GetSender()});
         UNIT_ASSERT_C(response, "No response to failed GetSession");
         UNIT_ASSERT_VALUES_EQUAL(fault.SessionRequests, 1);
         UNIT_ASSERT_VALUES_EQUAL(fault.TableRequests, 0);
@@ -64,9 +66,9 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         UNIT_ASSERT_VALUES_EQUAL(result.GetIssues().begin()->GetMessage(), "injected GetSession failure");
         UNIT_ASSERT(!result.IsTransportError());
         // Dispatch another proxy request before checking for extra replies.
-        env.SendAsync(env.GetYdbProxy(), new TEvYdbProxy::TEvDescribePathRequest("/Root", {}));
+        env.SendAsync(env.GetYdbProxy(), NActors::NewEvent<TEvYdbProxy::TEvDescribePathRequest>("/Root", NYdb::NScheme::TDescribePathSettings{}));
         const auto barrier = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathResponse>(
-            env.GetSender(), TDuration::Seconds(30));
+            env.GetSender());
         UNIT_ASSERT(barrier);
         UNIT_ASSERT(barrier->Get()->Result.IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(replies.size(), 1);
@@ -77,19 +79,19 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
 
     Y_UNIT_TEST(SessionAcquisitionFailureUsesOperationResponse) {
         CheckSessionAcquisitionFailure<TEvYdbProxy::TEvAlterTableResponse>(
-            new TEvYdbProxy::TEvAlterTableRequest("/Root/table", {}));
+            NActors::NewEvent<TEvYdbProxy::TEvAlterTableRequest>("/Root/table", NYdb::NTable::TAlterTableSettings{}));
         CheckSessionAcquisitionFailure<TEvYdbProxy::TEvDescribeTableResponse>(
-            new TEvYdbProxy::TEvDescribeTableRequest("/Root/table", {}));
+            NActors::NewEvent<TEvYdbProxy::TEvDescribeTableRequest>("/Root/table", NYdb::NTable::TDescribeTableSettings{}));
         CheckSessionAcquisitionFailure<TEvYdbProxy::TEvCreateTableResponse>(
-            new TEvYdbProxy::TEvCreateTableRequest("/Root/table", NYdb::NTable::TTableBuilder().Build(), {}));
+            NActors::NewEvent<TEvYdbProxy::TEvCreateTableRequest>("/Root/table", NYdb::NTable::TTableBuilder().Build(), NYdb::NTable::TCreateTableSettings{}));
         CheckSessionAcquisitionFailure<TEvYdbProxy::TEvDropTableResponse>(
-            new TEvYdbProxy::TEvDropTableRequest("/Root/table", {}));
+            NActors::NewEvent<TEvYdbProxy::TEvDropTableRequest>("/Root/table", NYdb::NTable::TDropTableSettings{}));
         CheckSessionAcquisitionFailure<TEvYdbProxy::TEvCopyTableResponse>(
-            new TEvYdbProxy::TEvCopyTableRequest("/Root/table", "/Root/copy", {}));
+            NActors::NewEvent<TEvYdbProxy::TEvCopyTableRequest>("/Root/table", "/Root/copy", NYdb::NTable::TCopyTableSettings{}));
         CheckSessionAcquisitionFailure<TEvYdbProxy::TEvCopyTablesResponse>(
-            new TEvYdbProxy::TEvCopyTablesRequest({}, {}));
+            NActors::NewEvent<TEvYdbProxy::TEvCopyTablesRequest>(TVector<NYdb::NTable::TCopyItem>{}, NYdb::NTable::TCopyTablesSettings{}));
         CheckSessionAcquisitionFailure<TEvYdbProxy::TEvRenameTablesResponse>(
-            new TEvYdbProxy::TEvRenameTablesRequest({}, {}));
+            NActors::NewEvent<TEvYdbProxy::TEvRenameTablesRequest>(TVector<NYdb::NTable::TRenameItem>{}, NYdb::NTable::TRenameTablesSettings{}));
     }
 
     Y_UNIT_TEST(ShutdownRepliesToPendingDeleteSession) {
@@ -141,14 +143,14 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         // ok
         {
             auto ev = env.Send<TEvYdbProxy::TEvMakeDirectoryResponse>(
-                new TEvYdbProxy::TEvMakeDirectoryRequest("/Root/dir", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvMakeDirectoryRequest>("/Root/dir", NYdb::NScheme::TMakeDirectorySettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
         // fail
         {
             auto ev = env.Send<TEvYdbProxy::TEvMakeDirectoryResponse>(
-                new TEvYdbProxy::TEvMakeDirectoryRequest("/Root", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvMakeDirectoryRequest>("/Root", NYdb::NScheme::TMakeDirectorySettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(!ev->Get()->Result.IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::BAD_REQUEST);
@@ -160,21 +162,21 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         // make
         {
             auto ev = env.Send<TEvYdbProxy::TEvMakeDirectoryResponse>(
-                new TEvYdbProxy::TEvMakeDirectoryRequest("/Root/dir", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvMakeDirectoryRequest>("/Root/dir", NYdb::NScheme::TMakeDirectorySettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
         // ok
         {
             auto ev = env.Send<TEvYdbProxy::TEvRemoveDirectoryResponse>(
-                new TEvYdbProxy::TEvRemoveDirectoryRequest("/Root/dir", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvRemoveDirectoryRequest>("/Root/dir", NYdb::NScheme::TRemoveDirectorySettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
         // fail
         {
             auto ev = env.Send<TEvYdbProxy::TEvRemoveDirectoryResponse>(
-                new TEvYdbProxy::TEvRemoveDirectoryRequest("/Root/dir", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvRemoveDirectoryRequest>("/Root/dir", NYdb::NScheme::TRemoveDirectorySettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(!ev->Get()->Result.IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
@@ -186,7 +188,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         // describe root
         {
             auto ev = env.Send<TEvYdbProxy::TEvDescribePathResponse>(
-                new TEvYdbProxy::TEvDescribePathRequest("/Root", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvDescribePathRequest>("/Root", NYdb::NScheme::TDescribePathSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
 
@@ -197,14 +199,14 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         // make dir
         {
             auto ev = env.Send<TEvYdbProxy::TEvMakeDirectoryResponse>(
-                new TEvYdbProxy::TEvMakeDirectoryRequest("/Root/dir", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvMakeDirectoryRequest>("/Root/dir", NYdb::NScheme::TMakeDirectorySettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
         // describe dir
         {
             auto ev = env.Send<TEvYdbProxy::TEvDescribePathResponse>(
-                new TEvYdbProxy::TEvDescribePathRequest("/Root/dir", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvDescribePathRequest>("/Root/dir", NYdb::NScheme::TDescribePathSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
 
@@ -219,7 +221,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         // describe empty root
         {
             auto ev = env.Send<TEvYdbProxy::TEvListDirectoryResponse>(
-                new TEvYdbProxy::TEvListDirectoryRequest("/Root", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvListDirectoryRequest>("/Root", NYdb::NScheme::TListDirectorySettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
 
@@ -235,14 +237,14 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         // make dir
         {
             auto ev = env.Send<TEvYdbProxy::TEvMakeDirectoryResponse>(
-                new TEvYdbProxy::TEvMakeDirectoryRequest("/Root/dir", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvMakeDirectoryRequest>("/Root/dir", NYdb::NScheme::TMakeDirectorySettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
         // describe non-empty root
         {
             auto ev = env.Send<TEvYdbProxy::TEvListDirectoryResponse>(
-                new TEvYdbProxy::TEvListDirectoryRequest("/Root", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvListDirectoryRequest>("/Root", NYdb::NScheme::TListDirectorySettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
 
@@ -260,7 +262,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         // make dir
         {
             auto ev = env.Send<TEvYdbProxy::TEvMakeDirectoryResponse>(
-                new TEvYdbProxy::TEvMakeDirectoryRequest("/Root/dir", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvMakeDirectoryRequest>("/Root/dir", NYdb::NScheme::TMakeDirectorySettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
@@ -271,7 +273,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         // make dir
         {
             auto ev = env.Send<TEvYdbProxy::TEvMakeDirectoryResponse>(
-                new TEvYdbProxy::TEvMakeDirectoryRequest("/Root/dir", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvMakeDirectoryRequest>("/Root/dir", NYdb::NScheme::TMakeDirectorySettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
@@ -288,7 +290,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .Build();
 
             auto ev = env.Send<TEvYdbProxy::TEvCreateTableResponse>(
-                new TEvYdbProxy::TEvCreateTableRequest("/Root/table", std::move(schema), {}));
+                NActors::NewEvent<TEvYdbProxy::TEvCreateTableRequest>("/Root/table", std::move(schema), NYdb::NTable::TCreateTableSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(!ev->Get()->Result.IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
@@ -302,7 +304,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .Build();
 
             auto ev = env.Send<TEvYdbProxy::TEvCreateTableResponse>(
-                new TEvYdbProxy::TEvCreateTableRequest("/Root/table", std::move(schema), {}));
+                NActors::NewEvent<TEvYdbProxy::TEvCreateTableRequest>("/Root/table", std::move(schema), NYdb::NTable::TCreateTableSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
@@ -315,7 +317,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .Build();
 
             auto ev = env.Send<TEvYdbProxy::TEvCreateTableResponse>(
-                new TEvYdbProxy::TEvCreateTableRequest("/Root/table", std::move(schema), {}));
+                NActors::NewEvent<TEvYdbProxy::TEvCreateTableRequest>("/Root/table", std::move(schema), NYdb::NTable::TCreateTableSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
@@ -332,21 +334,21 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .Build();
 
             auto ev = env.Send<TEvYdbProxy::TEvCreateTableResponse>(
-                new TEvYdbProxy::TEvCreateTableRequest("/Root/table", std::move(schema), {}));
+                NActors::NewEvent<TEvYdbProxy::TEvCreateTableRequest>("/Root/table", std::move(schema), NYdb::NTable::TCreateTableSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
         // ok
         {
             auto ev = env.Send<TEvYdbProxy::TEvDropTableResponse>(
-                new TEvYdbProxy::TEvDropTableRequest("/Root/table", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvDropTableRequest>("/Root/table", NYdb::NTable::TDropTableSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
         // fail
         {
             auto ev = env.Send<TEvYdbProxy::TEvDropTableResponse>(
-                new TEvYdbProxy::TEvDropTableRequest("/Root/table", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvDropTableRequest>("/Root/table", NYdb::NTable::TDropTableSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(!ev->Get()->Result.IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
@@ -361,7 +363,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .AppendDropColumns("extra");
 
             auto ev = env.Send<TEvYdbProxy::TEvAlterTableResponse>(
-                new TEvYdbProxy::TEvAlterTableRequest("/Root/table", settings));
+                NActors::NewEvent<TEvYdbProxy::TEvAlterTableRequest>("/Root/table", settings));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(!ev->Get()->Result.IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
@@ -376,7 +378,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .Build();
 
             auto ev = env.Send<TEvYdbProxy::TEvCreateTableResponse>(
-                new TEvYdbProxy::TEvCreateTableRequest("/Root/table", std::move(schema), {}));
+                NActors::NewEvent<TEvYdbProxy::TEvCreateTableRequest>("/Root/table", std::move(schema), NYdb::NTable::TCreateTableSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
@@ -386,7 +388,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .AppendDropColumns("extra");
 
             auto ev = env.Send<TEvYdbProxy::TEvAlterTableResponse>(
-                new TEvYdbProxy::TEvAlterTableRequest("/Root/table", settings));
+                NActors::NewEvent<TEvYdbProxy::TEvAlterTableRequest>("/Root/table", settings));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
@@ -396,7 +398,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .AppendDropColumns("extra"); // not exist
 
             auto ev = env.Send<TEvYdbProxy::TEvAlterTableResponse>(
-                new TEvYdbProxy::TEvAlterTableRequest("/Root/table", settings));
+                NActors::NewEvent<TEvYdbProxy::TEvAlterTableRequest>("/Root/table", settings));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(!ev->Get()->Result.IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::BAD_REQUEST);
@@ -408,7 +410,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         // fail
         {
             auto ev = env.Send<TEvYdbProxy::TEvCopyTableResponse>(
-                new TEvYdbProxy::TEvCopyTableRequest("/Root/table", "/Root/copy", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvCopyTableRequest>("/Root/table", "/Root/copy", NYdb::NTable::TCopyTableSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(!ev->Get()->Result.IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
@@ -422,14 +424,14 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .Build();
 
             auto ev = env.Send<TEvYdbProxy::TEvCreateTableResponse>(
-                new TEvYdbProxy::TEvCreateTableRequest("/Root/table", std::move(schema), {}));
+                NActors::NewEvent<TEvYdbProxy::TEvCreateTableRequest>("/Root/table", std::move(schema), NYdb::NTable::TCreateTableSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
         // ok
         {
             auto ev = env.Send<TEvYdbProxy::TEvCopyTableResponse>(
-                new TEvYdbProxy::TEvCopyTableRequest("/Root/table", "/Root/copy", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvCopyTableRequest>("/Root/table", "/Root/copy", NYdb::NTable::TCopyTableSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
@@ -452,7 +454,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .Build();
 
             auto ev = env.Send<TEvYdbProxy::TEvCreateTableResponse>(
-                new TEvYdbProxy::TEvCreateTableRequest(TString{item.SourcePath()}, std::move(schema), {}));
+                NActors::NewEvent<TEvYdbProxy::TEvCreateTableRequest>(TString{item.SourcePath()}, std::move(schema), NYdb::NTable::TCreateTableSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
@@ -460,7 +462,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         {
 
             auto ev = env.Send<TEvYdbProxy::TEvCopyTablesResponse>(
-                new TEvYdbProxy::TEvCopyTablesRequest(std::move(items), {}));
+                NActors::NewEvent<TEvYdbProxy::TEvCopyTablesRequest>(std::move(items), NYdb::NTable::TCopyTablesSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
@@ -477,14 +479,14 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .Build();
 
             auto ev = env.Send<TEvYdbProxy::TEvCreateTableResponse>(
-                new TEvYdbProxy::TEvCreateTableRequest("/Root/table", std::move(schema), {}));
+                NActors::NewEvent<TEvYdbProxy::TEvCreateTableRequest>("/Root/table", std::move(schema), NYdb::NTable::TCreateTableSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
         // describe
         {
             auto ev = env.Send<TEvYdbProxy::TEvDescribeTableResponse>(
-                new TEvYdbProxy::TEvDescribeTableRequest("/Root/table", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvDescribeTableRequest>("/Root/table", NYdb::NTable::TDescribeTableSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
 
@@ -510,7 +512,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .Build();
 
             auto ev = env.Send<TEvYdbProxy::TEvCreateTableResponse>(
-                new TEvYdbProxy::TEvCreateTableRequest("/Root/table", std::move(schema), {}));
+                NActors::NewEvent<TEvYdbProxy::TEvCreateTableRequest>("/Root/table", std::move(schema), NYdb::NTable::TCreateTableSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
@@ -527,14 +529,14 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                     .AppendAddChangefeeds(feed);
 
                 auto ev = env.Send<TEvYdbProxy::TEvAlterTableResponse>(
-                    new TEvYdbProxy::TEvAlterTableRequest("/Root/table", settings));
+                    NActors::NewEvent<TEvYdbProxy::TEvAlterTableRequest>("/Root/table", settings));
                 UNIT_ASSERT(ev);
                 UNIT_ASSERT(ev->Get()->Result.IsSuccess());
             }
             // describe
             {
                 auto ev = env.Send<TEvYdbProxy::TEvDescribeTableResponse>(
-                    new TEvYdbProxy::TEvDescribeTableRequest("/Root/table", {}));
+                    NActors::NewEvent<TEvYdbProxy::TEvDescribeTableRequest>("/Root/table", NYdb::NTable::TDescribeTableSettings{}));
                 UNIT_ASSERT(ev);
                 UNIT_ASSERT(ev->Get()->Result.IsSuccess());
 
@@ -553,7 +555,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .RetentionPeriod(TDuration::Days(365));
 
             auto ev = env.Send<TEvYdbProxy::TEvCreateTopicResponse>(
-                new TEvYdbProxy::TEvCreateTopicRequest("/Root/topic", settings));
+                NActors::NewEvent<TEvYdbProxy::TEvCreateTopicRequest>("/Root/topic", settings));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(!ev->Get()->Result.IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::BAD_REQUEST);
@@ -561,7 +563,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         // ok
         {
             auto ev = env.Send<TEvYdbProxy::TEvCreateTopicResponse>(
-                new TEvYdbProxy::TEvCreateTopicRequest("/Root/topic", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvCreateTopicRequest>("/Root/topic", NYdb::NTopic::TCreateTopicSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
@@ -575,7 +577,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .SetRetentionPeriod(TDuration::Days(2));
 
             auto ev = env.Send<TEvYdbProxy::TEvAlterTopicResponse>(
-                new TEvYdbProxy::TEvAlterTopicRequest("/Root/topic", settings));
+                NActors::NewEvent<TEvYdbProxy::TEvAlterTopicRequest>("/Root/topic", settings));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(!ev->Get()->Result.IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
@@ -583,7 +585,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         // create
         {
             auto ev = env.Send<TEvYdbProxy::TEvCreateTopicResponse>(
-                new TEvYdbProxy::TEvCreateTopicRequest("/Root/topic", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvCreateTopicRequest>("/Root/topic", NYdb::NTopic::TCreateTopicSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
@@ -593,7 +595,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .SetRetentionPeriod(TDuration::Days(2));
 
             auto ev = env.Send<TEvYdbProxy::TEvAlterTopicResponse>(
-                new TEvYdbProxy::TEvAlterTopicRequest("/Root/topic", settings));
+                NActors::NewEvent<TEvYdbProxy::TEvAlterTopicRequest>("/Root/topic", settings));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
@@ -603,7 +605,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .SetRetentionPeriod(TDuration::Days(365));
 
             auto ev = env.Send<TEvYdbProxy::TEvAlterTopicResponse>(
-                new TEvYdbProxy::TEvAlterTopicRequest("/Root/topic", settings));
+                NActors::NewEvent<TEvYdbProxy::TEvAlterTopicRequest>("/Root/topic", settings));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(!ev->Get()->Result.IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::BAD_REQUEST);
@@ -613,7 +615,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
     Y_UNIT_TEST(LocalAlterTopicPreservesConsumerSettingsAndRetention) {
         TEnv env;
         const auto created = env.Send<TEvYdbProxy::TEvCreateTopicResponse>(
-            new TEvYdbProxy::TEvCreateTopicRequest("/Root/topic", {}));
+            NActors::NewEvent<TEvYdbProxy::TEvCreateTopicRequest>("/Root/topic", NYdb::NTopic::TCreateTopicSettings{}));
         UNIT_ASSERT(created->Get()->Result.IsSuccess());
         const auto proxy = env.GetRuntime().Register(CreateLocalYdbProxy("/Root"));
 
@@ -622,12 +624,12 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .AvailabilityPeriod(TDuration::Hours(3))
             .EndAddConsumer();
         const auto added = env.Send<TEvYdbProxy::TEvAlterTopicResponse>(proxy,
-            new TEvYdbProxy::TEvAlterTopicRequest("/Root/topic", settings));
+            NActors::NewEvent<TEvYdbProxy::TEvAlterTopicRequest>("/Root/topic", settings));
         UNIT_ASSERT(added->Get()->Result.IsSuccess());
 
         const auto describe = [&] {
             const auto result = env.Send<TEvYdbProxy::TEvDescribeTopicResponse>(proxy,
-                new TEvYdbProxy::TEvDescribeTopicRequest("/Root/topic", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicRequest>("/Root/topic", NYdb::NTopic::TDescribeTopicSettings{}));
             UNIT_ASSERT(result->Get()->Result.IsSuccess());
             return result->Get()->Result.GetTopicDescription();
         };
@@ -642,7 +644,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .SetAvailabilityPeriod(TDuration::Hours(2))
             .EndAlterConsumer();
         const auto altered = env.Send<TEvYdbProxy::TEvAlterTopicResponse>(proxy,
-            new TEvYdbProxy::TEvAlterTopicRequest("/Root/topic", alterSettings));
+            NActors::NewEvent<TEvYdbProxy::TEvAlterTopicRequest>("/Root/topic", alterSettings));
         UNIT_ASSERT(altered->Get()->Result.IsSuccess());
         const auto topic = describe();
         UNIT_ASSERT_VALUES_EQUAL(topic.GetRetentionPeriod(), TDuration::Seconds(1));
@@ -655,21 +657,21 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         // create
         {
             auto ev = env.Send<TEvYdbProxy::TEvCreateTopicResponse>(
-                new TEvYdbProxy::TEvCreateTopicRequest("/Root/topic", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvCreateTopicRequest>("/Root/topic", NYdb::NTopic::TCreateTopicSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
         // ok
         {
             auto ev = env.Send<TEvYdbProxy::TEvDropTopicResponse>(
-                new TEvYdbProxy::TEvDropTopicRequest("/Root/topic", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvDropTopicRequest>("/Root/topic", NYdb::NTopic::TDropTopicSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
         // fail
         {
             auto ev = env.Send<TEvYdbProxy::TEvDropTopicResponse>(
-                new TEvYdbProxy::TEvDropTopicRequest("/Root/topic", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvDropTopicRequest>("/Root/topic", NYdb::NTopic::TDropTopicSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(!ev->Get()->Result.IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
@@ -681,7 +683,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         // fail
         {
             auto ev = env.Send<TEvYdbProxy::TEvDescribeTopicResponse>(
-                new TEvYdbProxy::TEvDescribeTopicRequest("/Root/topic", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicRequest>("/Root/topic", NYdb::NTopic::TDescribeTopicSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(!ev->Get()->Result.IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
@@ -689,14 +691,14 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         // create
         {
             auto ev = env.Send<TEvYdbProxy::TEvCreateTopicResponse>(
-                new TEvYdbProxy::TEvCreateTopicRequest("/Root/topic", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvCreateTopicRequest>("/Root/topic", NYdb::NTopic::TCreateTopicSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
         // ok
         {
             auto ev = env.Send<TEvYdbProxy::TEvDescribeTopicResponse>(
-                new TEvYdbProxy::TEvDescribeTopicRequest("/Root/topic", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicRequest>("/Root/topic", NYdb::NTopic::TDescribeTopicSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
 
@@ -711,7 +713,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         // fail
         {
             auto ev = env.Send<TEvYdbProxy::TEvDescribeConsumerResponse>(
-                new TEvYdbProxy::TEvDescribeConsumerRequest("/Root/topic", "consumer", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvDescribeConsumerRequest>("/Root/topic", "consumer", NYdb::NTopic::TDescribeConsumerSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(!ev->Get()->Result.IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
@@ -724,21 +726,21 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .EndAddConsumer();
 
             auto ev = env.Send<TEvYdbProxy::TEvCreateTopicResponse>(
-                new TEvYdbProxy::TEvCreateTopicRequest("/Root/topic", settings));
+                NActors::NewEvent<TEvYdbProxy::TEvCreateTopicRequest>("/Root/topic", settings));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
         // ok
         {
             auto ev = env.Send<TEvYdbProxy::TEvDescribeConsumerResponse>(
-                new TEvYdbProxy::TEvDescribeConsumerRequest("/Root/topic", "consumer", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvDescribeConsumerRequest>("/Root/topic", "consumer", NYdb::NTopic::TDescribeConsumerSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
         // fail
         {
             auto ev = env.Send<TEvYdbProxy::TEvDescribeConsumerResponse>(
-                new TEvYdbProxy::TEvDescribeConsumerRequest("/Root/topic", "consumer2", {}));
+                NActors::NewEvent<TEvYdbProxy::TEvDescribeConsumerRequest>("/Root/topic", "consumer2", NYdb::NTopic::TDescribeConsumerSettings{}));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(!ev->Get()->Result.IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
@@ -752,7 +754,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
             settings.Endpoint("localhost:1").Bucket("bucket").AccessKey("key").SecretKey("secret")
                 .AppendItem({.Src = "/Root/missing", .Dst = "prefix"});
             auto ev = env.Send<TEvYdbProxy::TEvExportToS3Response>(
-                new TEvYdbProxy::TEvExportToS3Request(std::move(settings)));
+                NActors::NewEvent<TEvYdbProxy::TEvExportToS3Request>(std::move(settings)));
             UNIT_ASSERT(ev);
             UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Result.Status().GetStatus(), NYdb::EStatus::SCHEME_ERROR,
                 ev->Get()->Result.Status().GetIssues().ToOneLineString());
@@ -764,7 +766,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .AppendItem({.Src = "/Root/missing", .Dst = "prefix"})
                 .SymmetricEncryption(NYdb::NExport::TEncryptionAlgorithm::AES_128_GCM, "");
             auto ev = env.Send<TEvYdbProxy::TEvExportToS3Response>(
-                new TEvYdbProxy::TEvExportToS3Request(std::move(settings)));
+                NActors::NewEvent<TEvYdbProxy::TEvExportToS3Request>(std::move(settings)));
             UNIT_ASSERT(ev);
             UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Result.Status().GetStatus(), NYdb::EStatus::BAD_REQUEST,
                 ev->Get()->Result.Status().GetIssues().ToOneLineString());
@@ -773,21 +775,21 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         const NYdb::TOperation::TOperationId missing("ydb://export/6?id=281474976715999&kind=s3");
         {
             auto ev = env.Send<TEvYdbProxy::TEvGetExportToS3OperationResponse>(
-                new TEvYdbProxy::TEvGetExportToS3OperationRequest(missing));
+                NActors::NewEvent<TEvYdbProxy::TEvGetExportToS3OperationRequest>(missing));
             UNIT_ASSERT(ev);
             UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Result.Status().GetStatus(), NYdb::EStatus::NOT_FOUND,
                 ev->Get()->Result.Status().GetIssues().ToOneLineString());
         }
         {
             auto ev = env.Send<TEvYdbProxy::TEvCancelOperationResponse>(
-                new TEvYdbProxy::TEvCancelOperationRequest(missing));
+                NActors::NewEvent<TEvYdbProxy::TEvCancelOperationRequest>(missing));
             UNIT_ASSERT(ev);
             UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Result.GetStatus(), NYdb::EStatus::NOT_FOUND,
                 ev->Get()->Result.GetIssues().ToOneLineString());
         }
         {
             auto ev = env.Send<TEvYdbProxy::TEvForgetOperationResponse>(
-                new TEvYdbProxy::TEvForgetOperationRequest(missing));
+                NActors::NewEvent<TEvYdbProxy::TEvForgetOperationRequest>(missing));
             UNIT_ASSERT(ev);
             UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Result.GetStatus(), NYdb::EStatus::NOT_FOUND,
                 ev->Get()->Result.GetIssues().ToOneLineString());
@@ -802,7 +804,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
 
         auto ev = env.template Send<TEvYdbProxy::TEvCreateTopicReaderResponse>(
             proxy,
-            new TEvYdbProxy::TEvCreateTopicReaderRequest(settings));
+            NActors::NewEvent<TEvYdbProxy::TEvCreateTopicReaderRequest>(settings));
         UNIT_ASSERT(ev);
         UNIT_ASSERT(ev->Get()->Result);
 
@@ -812,7 +814,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
     template <typename Env>
     TEvYdbProxy::TReadTopicResult ReadTopicData(Env& env, TActorId& reader, const TString& topicPath, const auto& proxy) {
         do {
-            env.SendAsync(reader, new TEvYdbProxy::TEvReadTopicRequest(TEvYdbProxy::TReadTopicSettings()));
+            env.SendAsync(reader, NActors::NewEvent<TEvYdbProxy::TEvReadTopicRequest>(TEvYdbProxy::TReadTopicSettings()));
 
             try {
                 TAutoPtr<IEventHandle> ev;
@@ -846,7 +848,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .EndAddConsumer();
 
             auto ev = env.Send<TEvYdbProxy::TEvCreateTopicResponse>(
-                new TEvYdbProxy::TEvCreateTopicRequest("/Root/topic", settings));
+                NActors::NewEvent<TEvYdbProxy::TEvCreateTopicRequest>("/Root/topic", settings));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
@@ -864,13 +866,13 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         }
 
         // wait next event
-        env.SendAsync(reader, new TEvYdbProxy::TEvReadTopicRequest(TEvYdbProxy::TReadTopicSettings()));
+        env.SendAsync(reader, NActors::NewEvent<TEvYdbProxy::TEvReadTopicRequest>(TEvYdbProxy::TReadTopicSettings()));
 
         TActorId newReader;
         do {
             newReader = CreateTopicReader(env, "/Root/topic", proxy);
             // wait next event
-            env.SendAsync(newReader, new TEvYdbProxy::TEvReadTopicRequest(TEvYdbProxy::TReadTopicSettings()));
+            env.SendAsync(newReader, NActors::NewEvent<TEvYdbProxy::TEvReadTopicRequest>(TEvYdbProxy::TReadTopicSettings()));
 
             // wait event from previous session
             try {
@@ -926,7 +928,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .EndAddConsumer();
 
             auto ev = env.Send<TEvYdbProxy::TEvCreateTopicResponse>(
-                new TEvYdbProxy::TEvCreateTopicRequest("/Root/topic", settings));
+                NActors::NewEvent<TEvYdbProxy::TEvCreateTopicRequest>("/Root/topic", settings));
             UNIT_ASSERT(ev);
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
@@ -938,7 +940,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                         "baddata",
                         NYdb::NTopic::ECodec::GZIP,   // GZIP has signature and junk message will be rejected
                         12345)));
-        env.SendAsync(reader, new TEvYdbProxy::TEvReadTopicRequest(TEvYdbProxy::TReadTopicSettings()));
+        env.SendAsync(reader, NActors::NewEvent<TEvYdbProxy::TEvReadTopicRequest>(TEvYdbProxy::TReadTopicSettings()));
 
         {
             auto ev = env.GetRuntime().template GrabEdgeEventRethrow<TEvYdbProxy::TEvTopicReaderGone>(env.GetSender());
@@ -965,7 +967,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 .ConsumerName("consumer")
             .EndAddConsumer();
         auto create = env.Send<TEvYdbProxy::TEvCreateTopicResponse>(
-            new TEvYdbProxy::TEvCreateTopicRequest("/Root/topic", settings));
+            NActors::NewEvent<TEvYdbProxy::TEvCreateTopicRequest>("/Root/topic", settings));
         UNIT_ASSERT(create->Get()->Result.IsSuccess());
 
         const auto reader = CreateTopicReader(env, "/Root/topic", proxy);
@@ -983,7 +985,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
             .EndAddConsumer();
 
         auto create = env.Send<TEvYdbProxy::TEvCreateTopicResponse>(
-            new TEvYdbProxy::TEvCreateTopicRequest("/Root/topic", settings));
+            NActors::NewEvent<TEvYdbProxy::TEvCreateTopicRequest>("/Root/topic", settings));
         UNIT_ASSERT(create->Get()->Result.IsSuccess());
 
         const auto proxy = local
@@ -997,7 +999,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
 
         for (const ui64 committedOffset : {0, 1}) {
             auto createReader = env.Send<TEvYdbProxy::TEvCreateTopicReaderResponse>(proxy,
-                new TEvYdbProxy::TEvCreateTopicReaderRequest(readerSettings));
+                NActors::NewEvent<TEvYdbProxy::TEvCreateTopicReaderRequest>(readerSettings));
             const auto reader = createReader->Get()->Result;
             UNIT_ASSERT(reader);
 
@@ -1013,7 +1015,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
             if (committedOffset == 0) {
                 UNIT_ASSERT(NTestHelpers::WriteTopic(env, "/Root/topic", "message"));
                 auto commit = env.Send<TEvYdbProxy::TEvCommitOffsetResponse>(
-                    new TEvYdbProxy::TEvCommitOffsetRequest(
+                    NActors::NewEvent<TEvYdbProxy::TEvCommitOffsetRequest>(
                         "/Root/topic", 0, "consumer", 1, NYdb::NTopic::TCommitOffsetSettings()));
                 UNIT_ASSERT(commit->Get()->Result.IsSuccess());
             }
@@ -1031,7 +1033,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
     Y_UNIT_TEST_QUAD(ClientModificationsCommitOffset, enableClientModifications, local) {
         TEnv env;
         auto create = env.Send<TEvYdbProxy::TEvCreateTopicResponse>(
-            new TEvYdbProxy::TEvCreateTopicRequest("/Root/topic",
+            NActors::NewEvent<TEvYdbProxy::TEvCreateTopicRequest>("/Root/topic",
                 NYdb::NTopic::TCreateTopicSettings().BeginAddConsumer().ConsumerName("consumer").EndAddConsumer()));
         UNIT_ASSERT(create->Get()->Result.IsSuccess());
         UNIT_ASSERT(NTestHelpers::WriteTopic(env, "/Root/topic", "message"));
@@ -1040,14 +1042,14 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         env.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(enableClientModifications);
 
         auto commit = env.Send<TEvYdbProxy::TEvCommitOffsetResponse>(proxy,
-            new TEvYdbProxy::TEvCommitOffsetRequest("/Root/topic", 0, "consumer", 1, NYdb::NTopic::TCommitOffsetSettings()));
+            NActors::NewEvent<TEvYdbProxy::TEvCommitOffsetRequest>("/Root/topic", 0, "consumer", 1, NYdb::NTopic::TCommitOffsetSettings()));
         UNIT_ASSERT_VALUES_EQUAL(commit->Get()->Result.GetStatus(),
             enableClientModifications ? NYdb::EStatus::SUCCESS : NYdb::EStatus::PRECONDITION_FAILED);
 
         auto readerSettings = TEvYdbProxy::TTopicReaderSettings().ConsumerName("consumer")
             .AppendTopics(NYdb::NTopic::TTopicReadSettings("/Root/topic").AppendPartitionIds(0));
         auto reader = env.Send<TEvYdbProxy::TEvCreateTopicReaderResponse>(proxy,
-            new TEvYdbProxy::TEvCreateTopicReaderRequest(readerSettings));
+            NActors::NewEvent<TEvYdbProxy::TEvCreateTopicReaderRequest>(readerSettings));
         auto started = env.GetRuntime().GrabEdgeEventRethrow<TEvYdbProxy::TEvStartTopicReadingSession>(
             env.GetSender(), TDuration::Seconds(30));
         UNIT_ASSERT(started);
@@ -1063,18 +1065,18 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         // TReadInitAndAuthActor; the local one has to agree.
         TEnv env;
         auto table = env.Send<TEvYdbProxy::TEvCreateTableResponse>(
-            new TEvYdbProxy::TEvCreateTableRequest("/Root/table", NYdb::NTable::TTableBuilder()
+            NActors::NewEvent<TEvYdbProxy::TEvCreateTableRequest>("/Root/table", NYdb::NTable::TTableBuilder()
                 .AddNullableColumn("key", NYdb::EPrimitiveType::Uint32)
                 .AddNullableColumn("value", NYdb::EPrimitiveType::Utf8)
                 .SetPrimaryKeyColumn("key")
-                .Build(), {}));
+                .Build(), NYdb::NTable::TCreateTableSettings{}));
         UNIT_ASSERT_C(table->Get()->Result.IsSuccess(), table->Get()->Result.GetIssues().ToString());
 
         auto feed = NYdb::NTable::TChangefeedDescription("feed",
                 NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json)
             .AddAttribute("__async_replication", "{}");
         auto altered = env.Send<TEvYdbProxy::TEvAlterTableResponse>(
-            new TEvYdbProxy::TEvAlterTableRequest("/Root/table",
+            NActors::NewEvent<TEvYdbProxy::TEvAlterTableRequest>("/Root/table",
                 NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(feed)));
         UNIT_ASSERT_C(altered->Get()->Result.IsSuccess(), altered->Get()->Result.GetIssues().ToString());
 
@@ -1082,14 +1084,14 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         NYdb::NTopic::TAlterTopicSettings consumerSettings;
         consumerSettings.BeginAddConsumer("consumer").EndAddConsumer();
         auto consumer = env.Send<TEvYdbProxy::TEvAlterTopicResponse>(
-            new TEvYdbProxy::TEvAlterTopicRequest("/Root/table/feed", consumerSettings));
+            NActors::NewEvent<TEvYdbProxy::TEvAlterTopicRequest>("/Root/table/feed", consumerSettings));
         UNIT_ASSERT_C(consumer->Get()->Result.IsSuccess(), consumer->Get()->Result.GetIssues().ToString());
 
         const auto proxy = local ? env.GetRuntime().Register(CreateLocalYdbProxy(env.GetDatabase())) : env.GetYdbProxy();
         env.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(false);
 
         auto commit = env.Send<TEvYdbProxy::TEvCommitOffsetResponse>(proxy,
-            new TEvYdbProxy::TEvCommitOffsetRequest("/Root/table/feed", 0, "consumer", 0,
+            NActors::NewEvent<TEvYdbProxy::TEvCommitOffsetRequest>("/Root/table/feed", 0, "consumer", 0,
                 NYdb::NTopic::TCommitOffsetSettings()));
         UNIT_ASSERT_VALUES_EQUAL_C(commit->Get()->Result.GetStatus(), NYdb::EStatus::SUCCESS,
             commit->Get()->Result.GetIssues().ToString());
@@ -1098,7 +1100,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
     Y_UNIT_TEST(ClientModificationsLocalAutoCommit) {
         TEnv env;
         auto create = env.Send<TEvYdbProxy::TEvCreateTopicResponse>(
-            new TEvYdbProxy::TEvCreateTopicRequest("/Root/topic",
+            NActors::NewEvent<TEvYdbProxy::TEvCreateTopicRequest>("/Root/topic",
                 NYdb::NTopic::TCreateTopicSettings().BeginAddConsumer().ConsumerName("consumer").EndAddConsumer()));
         UNIT_ASSERT(create->Get()->Result.IsSuccess());
 
@@ -1108,9 +1110,9 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
 
         env.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(false);
         auto reader = env.Send<TEvYdbProxy::TEvCreateTopicReaderResponse>(proxy,
-            new TEvYdbProxy::TEvCreateTopicReaderRequest(settings));
+            NActors::NewEvent<TEvYdbProxy::TEvCreateTopicReaderRequest>(settings));
         auto error = env.Send<TEvYdbProxy::TEvTopicReaderGone>(reader->Get()->Result,
-            new TEvYdbProxy::TEvReadTopicRequest(TEvYdbProxy::TReadTopicSettings()));
+            NActors::NewEvent<TEvYdbProxy::TEvReadTopicRequest>(TEvYdbProxy::TReadTopicSettings()));
         UNIT_ASSERT_VALUES_EQUAL(error->Get()->Result.GetStatus(), NYdb::EStatus::PRECONDITION_FAILED);
     }
 
@@ -1122,7 +1124,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
             : env.GetYdbProxy();
 
         auto reader = CreateTopicReader(env, "/Root/topic", proxy);
-        auto ev = env.Send<TEvYdbProxy::TEvTopicReaderGone>(reader, new TEvYdbProxy::TEvReadTopicRequest(TEvYdbProxy::TReadTopicSettings()));
+        auto ev = env.Send<TEvYdbProxy::TEvTopicReaderGone>(reader, NActors::NewEvent<TEvYdbProxy::TEvReadTopicRequest>(TEvYdbProxy::TReadTopicSettings()));
 
         UNIT_ASSERT(ev);
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::SCHEME_ERROR);

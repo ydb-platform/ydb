@@ -31,6 +31,14 @@ struct TSubDomainKey : public std::pair<ui64, ui64> {
 
 static const TSubDomainKey InvalidSubDomainKey = TSubDomainKey();
 
+inline std::pair<bool, bool> GetDatabaseSpaceErrors(const NKikimrSubDomains::TDomainState& state) {
+    // Keep writes blocked even if a cached description reports only storage exhaustion without the marker.
+    if (state.GetStorageSpaceExhausted() && !state.GetSeparateStorageSpaceErrors()) {
+        return {true, false};
+    }
+    return {state.GetDiskQuotaExceeded(), state.GetStorageSpaceExhausted()};
+}
+
 using TMaybeServerlessComputeResourcesMode = TMaybeFail<NKikimrSubDomains::EServerlessComputeResourcesMode>;
 }
 

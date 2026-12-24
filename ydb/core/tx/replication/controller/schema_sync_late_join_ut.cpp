@@ -18,6 +18,8 @@ struct TStreamLimiterLog {
     TMutex Lock;
     TVector<std::pair<ui64, NYdb::EStatus>> Creates;
     TVector<TActorId> Requests;
+    TVector<TActorId> Grants; // creators, in the order each first received TEvAllowCreateStream
+    THashSet<TActorId> GatedRecipients;
     THashMap<TActorId, ui64> RequesterTargets;
     THashMap<ui64, ui32> Drops;
     std::atomic<ui32> HeldCreates = 0;
@@ -28,12 +30,12 @@ struct TStreamLimiterLog {
         }
     }
 
-    // Targets in the order their creators first asked for a slot.
-    TVector<ui64> GetInitialGrantOrder() {
+    // Targets in the order their creators first received a grant.
+    TVector<ui64> GetGrantOrder() {
         with_lock (Lock) {
             TVector<ui64> order;
-            for (const auto& requester : Requests) {
-                const ui64 target = RequesterTargets.Value(requester, 0);
+            for (const auto& creator : Grants) {
+                const ui64 target = RequesterTargets.Value(creator, 0);
                 if (Find(order, target) == order.end()) {
                     order.push_back(target);
                 }
@@ -103,6 +105,29 @@ private:
     TVector<TAutoPtr<IEventHandle>> Pending;
 };
 
+// Wraps a stream-creator actor to record when it first receives its grant.
+class TGrantRecipientGate: public TDecorator {
+public:
+    TGrantRecipientGate(THolder<IActor> actor, TActorId creator, std::shared_ptr<TStreamLimiterLog> log)
+        : TDecorator(std::move(actor))
+        , Creator(creator)
+        , Log(std::move(log))
+    {}
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext&) override {
+        if (ev->GetTypeRewrite() == TEvPrivate::TEvAllowCreateStream::EventType) {
+            with_lock (Log->Lock) {
+                Log->Grants.push_back(Creator);
+            }
+        }
+        return true;
+    }
+
+private:
+    TActorId Creator;
+    std::shared_ptr<TStreamLimiterLog> Log;
+};
+
 class TRegisterGateInstaller: public TActorRunnableItem::TImpl<TRegisterGateInstaller> {
 public:
     explicit TRegisterGateInstaller(THolder<IActor> installer)
@@ -131,11 +156,42 @@ TActorId InstallStreamLimiterGate(TSchemaSyncEnv& env, std::shared_ptr<TStreamLi
         DoActorInit(TActivationContext::ActorSystem(), gate.Get(), controller, {});
         mailbox.AttachActor(controller.LocalId(), gate.Release());
     }, installed));
-    auto request = MakeHolder<TEvents::TEvResumeRunnable>(nullptr);
+    auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TRegisterGateInstaller(std::move(installer));
-    runtime.Send(new IEventHandle(controller, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.Send(IEventHandle::Create(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "gate not installed");
     return controller;
+}
+
+// Wraps a stream-creator actor on its own mailbox; it has no grant yet, so installing is race-free.
+void InstallGrantRecipientGate(TSchemaSyncEnv& env, TActorId creator, std::shared_ptr<TStreamLimiterLog> log) {
+    auto& runtime = env.Destination.GetRuntime();
+    const TActorId installed = runtime.AllocateEdgeActor();
+    THolder<IActor> installer(new TFunctorActor([creator, log] {
+        TMailbox& mailbox = TActivationContext::AsActorContext().Mailbox;
+        THolder<IActor> gate(new TGrantRecipientGate(THolder<IActor>(mailbox.DetachActor(creator.LocalId())), creator, log));
+        DoActorInit(TActivationContext::ActorSystem(), gate.Get(), creator, {});
+        mailbox.AttachActor(creator.LocalId(), gate.Release());
+    }, installed));
+    auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
+    request->Item = new TRegisterGateInstaller(std::move(installer));
+    runtime.Send(IEventHandle::Create(creator, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
+    UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "grant gate not installed");
+}
+
+// Installs a grant-recipient gate on every creator recorded in Requests that isn't gated yet.
+void GateNewRequesters(TSchemaSyncEnv& env, std::shared_ptr<TStreamLimiterLog> log) {
+    TVector<TActorId> fresh;
+    with_lock (log->Lock) {
+        for (const auto& sender : log->Requests) {
+            if (log->GatedRecipients.insert(sender).second) {
+                fresh.push_back(sender);
+            }
+        }
+    }
+    for (const auto& creator : fresh) {
+        InstallGrantRecipientGate(env, creator, log);
+    }
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
@@ -278,7 +334,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         const auto rid = env.GetReplicationId();
         auto requestRound = [&] {
             ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-                new TEvPrivate::TEvRunSchemaSyncRound(rid, true));
+                NActors::NewEvent<TEvPrivate::TEvRunSchemaSyncRound>(rid, true));
         };
         env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
         env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
@@ -450,6 +506,17 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         WaitBlockedAndClean(env, indexed);
     }
 
+    // DONE keeps the blocked join listed with its reason.
+    void CheckBlockedListedAtDone(const NKikimrReplication::TEvDescribeReplicationResult& desc) {
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 1, desc.ShortDebugString());
+        const auto object = desc.GetSchemaSync().GetObjects(0);
+        UNIT_ASSERT_VALUES_EQUAL(object.GetSrcPath(), "/Root/src/late");
+        UNIT_ASSERT_VALUES_EQUAL((int)object.GetState(), (int)NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED);
+        UNIT_ASSERT(!object.HasTargetId());
+        UNIT_ASSERT_STRING_CONTAINS(object.GetIssue(), "Not replicated: DONE before the object joined: ");
+    }
+
     void WaitTargetsGone(TSchemaSyncEnv& env) {
         NKikimrReplication::TEvDescribeReplicationResult desc;
         env.WaitFor([&] {
@@ -565,7 +632,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             return desc.GetState().HasDone();
         }, "done");
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        CheckBlockedListedAtDone(desc);
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late"), 0);
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);
     }
@@ -608,7 +675,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             return desc.GetState().HasDone();
         }, "done");
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        CheckBlockedListedAtDone(desc);
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);
     }
 
@@ -642,7 +709,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             return desc.GetState().HasDone();
         }, "done");
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        CheckBlockedListedAtDone(desc);
         UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/late"), "[]");
     }
 
@@ -746,7 +813,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             return desc.GetState().HasDone();
         }, "done");
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        CheckBlockedListedAtDone(desc);
     }
 
     // The real remover fails and exits: the retry of a later round must start a new one for the same stream.
@@ -821,7 +888,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
 
         env.WaitFor([&] {
             ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-                new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
+                NActors::NewEvent<TEvPrivate::TEvDropStreamResult>(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
             const auto row = env.LocalQuery(Sprintf(R"((
                 (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
                 (return (AsList (SetResult 'R (SelectRow 'SrcStreams key '('State)))))
@@ -889,7 +956,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         const auto tid = env.Describe().GetTargets(0).GetId();
         env.WaitFor([&] {
             ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-                new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
+                NActors::NewEvent<TEvPrivate::TEvDropStreamResult>(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
             return LateStreamState(env, tid) == ui32(TReplication::EStreamState::Error);
         }, "stream drop failed");
         UNIT_ASSERT_VALUES_EQUAL(LateObjectColumn(env, "RemovalRetryDelay"), TDuration::Seconds(5).MicroSeconds());
@@ -1047,11 +1114,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             // A task holding the whole build queue keeps the source index build from filling.
             auto& source = Env.Source.GetRuntime();
             Edge = source.AllocateEdgeActor();
-            source.Send(new IEventHandle(MakeResourceBrokerID(), Edge, new TEvResourceBroker::TEvConfigRequest("queue_build_index")));
+            source.Send(IEventHandle::Create(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>("queue_build_index")));
             const auto queue = source.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(Edge)->Get()->QueueConfig;
             UNIT_ASSERT(queue && queue->GetLimit().HasCpu());
-            source.Send(new IEventHandle(MakeResourceBrokerID(), Edge, new TEvResourceBroker::TEvSubmitTask(
-                "hold", {{queue->GetLimit().GetCpu(), 0}}, "build_index", 0, nullptr)));
+            source.Send(IEventHandle::Create(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(
+                "hold", NKikimr::NResourceBroker::TResourceValues{{queue->GetLimit().GetCpu(), 0}}, "build_index", 0, nullptr)));
             Hold = source.GrabEdgeEvent<TEvResourceBroker::TEvResourceAllocated>(Edge)->Get()->TaskId;
 
             Build = Session.ExecuteSchemeQuery("ALTER TABLE `/Root/src/late` ADD INDEX by_v GLOBAL SYNC ON (v);");
@@ -1060,8 +1127,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             }, "source index under build");
 
             Alter("STATE = 'STANDBY'");
-            Env.WaitRound();
-            Env.WaitRound();
+            ForceRound();
+            ForceRound();
             const auto desc = Env.Describe();
             UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
             UNIT_ASSERT_C(HasObject(Env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_PENDING), desc.ShortDebugString());
@@ -1076,9 +1143,17 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
                 << "` SET (" << settings << ");");
         }
 
+        // Requested: the poll interval may be too long to wait for. Sent once: a request during a round queues another.
+        void ForceRound() {
+            const auto since = TInstant::Now();
+            ForwardToTablet(Env.Destination.GetRuntime(), Env.ControllerId, Env.Destination.GetSender(),
+                new TEvPrivate::TEvRunSchemaSyncRound(Env.GetReplicationId(), true));
+            Env.WaitRound(since);
+        }
+
         void Release() {
-            Env.Source.GetRuntime().Send(new IEventHandle(NResourceBroker::MakeResourceBrokerID(), Edge,
-                new NResourceBroker::TEvResourceBroker::TEvFinishTask(Hold)));
+            Env.Source.GetRuntime().Send(IEventHandle::Create(NResourceBroker::MakeResourceBrokerID(), Edge,
+                NActors::NewEvent<NResourceBroker::TEvResourceBroker::TEvFinishTask>(Hold)));
             const auto built = Build.GetValueSync();
             UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
         }
@@ -1103,12 +1178,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
 
     // The round never takes a table's deferred-join issue for a topic that cannot be followed.
     Y_UNIT_TEST(BuildingIndexIssueNeverFailsTableTarget) {
-        TSchemaSyncEnv env;
+        // Only requested rounds run.
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {}, "/Root/src", {}, {}, "root@builtin", 0, 600);
         TDeferredJoin join(env);
 
         // A table row that holds a target but is not Active is still described by every round.
-        auto& appData = env.Destination.GetRuntime().GetAppData();
-        appData.ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
         InjectTargets(env, {
             {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
                 TReplication::EDstState::Paused, TReplication::EStreamState::Error},
@@ -1118,7 +1192,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         for (int i = 0; i < 2; ++i) {
             const auto since = TInstant::Now();
             ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-                new TEvPrivate::TEvRunSchemaSyncRound(rid, true));
+                NActors::NewEvent<TEvPrivate::TEvRunSchemaSyncRound>(rid, true));
             env.WaitFor([&] {
                 const auto desc = env.Describe();
                 const auto last = desc.GetSchemaSync().GetLastRoundTime();
@@ -1129,6 +1203,9 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
 
         const auto desc = env.Describe();
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjects(0).GetTargetId(), desc.GetTargets(0).GetId(),
+            desc.ShortDebugString());
         UNIT_ASSERT_C(!TString(desc.ShortDebugString()).Contains("cannot be followed"), desc.ShortDebugString());
         join.Release();
     }
@@ -1191,15 +1268,17 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         const auto log = std::make_shared<TStreamLimiterLog>();
         TActorId controller;
         const auto release = [&] {
-            env.Destination.GetRuntime().Send(new IEventHandle(controller, env.Destination.GetSender(),
-                new TEvents::TEvWakeup(TStreamLimiterGate::ReleaseTag)));
+            env.Destination.GetRuntime().Send(IEventHandle::Create(controller, env.Destination.GetSender(),
+                NActors::NewEvent<TEvents::TEvWakeup>(TStreamLimiterGate::ReleaseTag)));
         };
         // Both creates reach the limiter in this order, back to back; the first takes the only slot.
         const auto sameBatch = [&](auto first, auto second) {
             first();
             env.WaitFor([&] { return log->HeldCreates.load() == 1; }, "first create held");
+            GateNewRequesters(env, log); // the first creator has no grant yet: safe to gate it now
             second();
             env.WaitFor([&] { return log->HeldCreates.load() == 2; }, "second create held");
+            GateNewRequesters(env, log); // neither creator has a grant yet: both requests are still held
             release();
         };
 
@@ -1277,12 +1356,12 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             UNIT_ASSERT_C(t3Final == NYdb::EStatus::UNAUTHORIZED, "t3 final create status");
         }
         UNIT_ASSERT_C(t4Final == NYdb::EStatus::SUCCESS, "t4 final create status");
-        // The order of the initial grants: the first request holds the only slot.
-        const auto grants = log->GetInitialGrantOrder();
+        // The order recipients first received TEvAllowCreateStream: the first request holds the only slot.
+        const auto grants = log->GetGrantOrder();
         if (order == EForbiddenOrder::SameBatchForbiddenFirst) {
-            UNIT_ASSERT_C(grants.size() >= 2 && grants[0] == t3 && grants[1] == t4, "t4 not queued behind t3");
+            UNIT_ASSERT_C(grants.size() >= 2 && grants[0] == t3 && grants[1] == t4, "t4 not granted behind t3");
         } else if (order == EForbiddenOrder::SameBatchForbiddenLast) {
-            UNIT_ASSERT_C(grants.size() >= 2 && grants[0] == t4 && grants[1] == t3, "t3 not queued behind t4");
+            UNIT_ASSERT_C(grants.size() >= 2 && grants[0] == t4 && grants[1] == t3, "t3 not granted behind t4");
         }
 
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t4` (key, value) VALUES (2u, "b"u);)");

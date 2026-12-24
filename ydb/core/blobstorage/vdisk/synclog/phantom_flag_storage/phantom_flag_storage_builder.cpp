@@ -37,7 +37,7 @@ public:
         DiskIt = TDiskRecLogSnapshot::TIndexRecIterator(SyncLogSnapshot->DiskSnapPtr);
         DiskIt.Seek(LastLsn);
         if (BuildThresholds) {
-            Send(SlCtx->SkeletonId, new TEvTakeHullSnapshot(false));
+            Send(SlCtx->SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(false));
             Become(&TThis::StateWaitHullSnapshot);
         } else {
             Become(&TThis::StateFunc);
@@ -122,7 +122,7 @@ private:
             SlCtx->PhantomFlagStorageGroup.BuilderReadsFromDiskBytes() += size;
 
             // send read request
-            Send(SlCtx->PDiskCtx->PDiskId, new NPDisk::TEvChunkRead(SlCtx->PDiskCtx->Dsk->Owner,
+            Send(SlCtx->PDiskCtx->PDiskId, NActors::NewEvent<NPDisk::TEvChunkRead>(SlCtx->PDiskCtx->Dsk->Owner,
                     SlCtx->PDiskCtx->Dsk->OwnerRound, chunkIdx, offset, size, NPriRead::SyncLog, nullptr));
         } else {
             ProcessMemSnapshot();
@@ -135,7 +135,7 @@ private:
     }
 
     void Finish() {
-        Send(RequesterId, new TEvPhantomFlagStorageFinishBuilder(std::move(Flags), std::move(Thresholds)));
+        Send(RequesterId, NActors::NewEvent<TEvPhantomFlagStorageFinishBuilder>(std::move(Flags), std::move(Thresholds)));
         PassAway();
     }
 

@@ -1,0 +1,5 @@
+SELECT
+    YQL::Collect(YQL::SqueezeToList(YQL::ToFlow(values))) AS value
+FROM
+    Input
+;

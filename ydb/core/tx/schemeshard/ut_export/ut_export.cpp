@@ -18,6 +18,7 @@
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/audit_helpers/audit_helper.h>
@@ -1128,10 +1129,7 @@ namespace {
             Run(Runtime(), Env(), tables, request, Ydb::StatusIds::SUCCESS, "/MyRoot", false, userSID);
         }
 
-        ui64 CreateExportKesus(bool enableExport = true) {
-            if (enableExport) {
-                TControlBoard::SetValue(1, Runtime().GetAppData().Icb->BackupControls.S3Controls.EnableKesusExport);
-            }
+        ui64 CreateExportKesus() {
             TestCreateKesus(Runtime(), 100, "/MyRoot", R"(
                 Name: "Coordination"
                 Config {
@@ -1422,7 +1420,7 @@ namespace {
         void TestKesusExportIcb(bool isFs) {
             Env();
             Runtime().GetAppData().FeatureFlags.SetEnableFsBackups(true);
-            CreateExportKesus(false);
+            CreateExportKesus();
 
             TTempDir tempDir;
             NKikimrExport::TCreateExportRequest request;
@@ -1442,7 +1440,8 @@ namespace {
             }
 
             auto& control = Runtime().GetAppData().Icb->BackupControls.S3Controls.EnableKesusExport;
-            UNIT_ASSERT_VALUES_EQUAL(control.AtomicLoad()->Get(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(control.AtomicLoad()->Get(), 1);
+            TControlBoard::SetValue(0, control);
             TestExport(Runtime(), 101, "/MyRoot", request.DebugString(), "", "", Ydb::StatusIds::BAD_REQUEST);
 
             // The shared control must take effect without rebooting SchemeShard.
@@ -2212,6 +2211,9 @@ namespace {
             UNIT_ASSERT_VALUES_EQUAL(checksum.Hash, HexEncode(expected.GetHashBytes()));
         }
 
+        void AsyncReplicationFeedsRecordedInMetadata(bool tableChecksum);
+        void EncryptedExport(bool tableChecksum);
+
     protected:
         TS3Mock::TSettings& S3Settings() {
             if (!S3ServerSettings) {
@@ -2551,6 +2553,138 @@ namespace {
         TMaybe<TTestEnvOptions> TestEnvOptions;
         TMaybe<TTestEnv> TestEnv;
     };
+
+    void TExportFixture::AsyncReplicationFeedsRecordedInMetadata(bool tableChecksum) {
+        auto request = Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: ""
+              }
+            }
+        )", S3Port());
+
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(tableChecksum);
+
+        const TVector<TString> changefeeds = {
+            R"(
+                TableName: "Table"
+                StreamDescription {
+                    Name: "repl_feed"
+                    Mode: ECdcStreamModeUpdate
+                    Format: ECdcStreamFormatJson
+                    State: ECdcStreamStateReady
+                    UserAttributes { Key: "__async_replication" Value: "true" }
+                }
+            )",
+            R"(
+                TableName: "Table"
+                StreamDescription {
+                    Name: "user_feed"
+                    Mode: ECdcStreamModeUpdate
+                    Format: ECdcStreamFormatJson
+                    State: ECdcStreamStateReady
+                }
+            )",
+        };
+
+        Run(Runtime(), Env(), TVector<TString>{
+            R"(
+                Name: "Table"
+                Columns { Name: "key" Type: "Utf8" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+            )",
+        }, request, Ydb::StatusIds::SUCCESS, "/MyRoot", false, "", "", changefeeds);
+
+        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
+        const auto& feeds = metadata.GetAsyncReplicationFeeds();
+        UNIT_ASSERT_C(feeds, "enumerated, so present: absent would disable the check");
+        UNIT_ASSERT_VALUES_EQUAL(feeds->size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL((*feeds)[0].Name, "repl_feed");
+        UNIT_ASSERT((*feeds)[0].CreateStep);
+
+        UNIT_ASSERT(!HasS3File("/repl_feed/changefeed_description.pb"));
+        UNIT_ASSERT(HasS3File("/user_feed/changefeed_description.pb"));
+    }
+
+    void TExportFixture::EncryptedExport(bool tableChecksum) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(tableChecksum);
+        RunS3({
+            R"(
+                Name: "Table1"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+                UniformPartitionsCount: 2
+            )",
+            R"(
+                Name: "Table2"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+                UniformPartitionsCount: 2
+            )",
+        }, R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              destination_prefix: "my_export"
+              items {
+                source_path: "/MyRoot/Table1"
+              }
+              items {
+                source_path: "/MyRoot/Table2"
+              }
+              encryption_settings {
+                encryption_algorithm: "AES-128-GCM"
+                symmetric_key {
+                    key: "0123456789012345"
+                }
+              }
+            }
+        )");
+
+        CheckHasAllS3Files({
+            "/my_export/metadata.json",
+            "/my_export/SchemaMapping/metadata.json.enc",
+            "/my_export/SchemaMapping/mapping.json.enc",
+            "/my_export/001/scheme.pb.enc",
+            "/my_export/001/data_00.csv.enc",
+            "/my_export/001/data_01.csv.enc",
+            "/my_export/002/scheme.pb.enc",
+            "/my_export/002/data_00.csv.enc",
+            "/my_export/002/data_01.csv.enc",
+        });
+
+        THashSet<TString> ivs;
+        for (auto [key, content] : S3Mock().GetData()) {
+            const bool completionMarker = key.EndsWith("/data_complete.json") || key.EndsWith("/export_complete.json");
+            const bool readableMetadata = key == "/my_export/metadata.json" || key.EndsWith(".sha256");
+            if (readableMetadata || completionMarker) {
+                continue;
+            }
+
+            // Backup metadata, checksums, and completion markers are readable without a key.
+            UNIT_ASSERT_C(key.EndsWith(".enc"), key);
+
+            // Check that we can decrypt content with our key (== it is really encrypted with our key)
+            TBuffer decryptedData;
+            NBackup::TEncryptionIV iv;
+            UNIT_ASSERT_NO_EXCEPTION_C(std::tie(decryptedData, iv) = NBackup::TEncryptedFileDeserializer::DecryptFullFile(
+                NBackup::TEncryptionKey("0123456789012345"),
+                TBuffer(content.data(), content.size())
+            ), key);
+
+            // All ivs are unique
+            UNIT_ASSERT_C(ivs.insert(iv.GetBinaryString()).second, key);
+        }
+    }
 
 } // anonymous
 
@@ -5462,6 +5596,35 @@ partitioning_settings {
         }
     }
 
+    Y_UNIT_TEST(ExportDefaultBloomFilterProbability) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        Run(Runtime(), Env(), TVector<TString>{R"(
+            Name: "Table"
+            Columns { Name: "k1" Type: "Uint32" }
+            Columns { Name: "k2" Type: "Uint32" }
+            KeyColumnNames: ["k1", "k2"]
+            PartitionConfig {
+                ByKeyFilterPrefixes { PrefixLength: 1 }
+            }
+        )"}, Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_path: "/MyRoot/Table" destination_prefix: "" }
+            }
+        )", S3Port()));
+
+        const auto* scheme = S3Mock().GetData().FindPtr("/scheme.pb");
+        UNIT_ASSERT(scheme);
+        Ydb::Table::CreateTableRequest exported;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(*scheme, &exported));
+        UNIT_ASSERT_VALUES_EQUAL(exported.indexes_size(), 1);
+        const auto& bloom = exported.indexes(0).local_bloom_filter_index();
+        UNIT_ASSERT(bloom.has_false_positive_probability());
+        UNIT_ASSERT_VALUES_EQUAL(bloom.false_positive_probability(), NKikimr::NTable::DefaultBloomFilterFpp);
+    }
+
     Y_UNIT_TEST(ExportPartitioningSettings) {
         Run(Runtime(), Env(), TVector<TString>{
                 R"(
@@ -6308,62 +6471,13 @@ state: STATE_ENABLED
         UNIT_ASSERT_VALUES_EQUAL(feeds->at(0).Name, "index_feed");
     }
 
-    Y_UNIT_TEST_TWIN(AsyncReplicationFeedsRecordedInMetadata, TableChecksum) {
-        auto request = Sprintf(R"(
-            ExportToS3Settings {
-              endpoint: "localhost:%d"
-              scheme: HTTP
-              items {
-                source_path: "/MyRoot/Table"
-                destination_prefix: ""
-              }
-            }
-        )", S3Port());
-
-        Env();
-        Runtime().GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
-        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(TableChecksum);
-
-        const TVector<TString> changefeeds = {
-            R"(
-                TableName: "Table"
-                StreamDescription {
-                    Name: "repl_feed"
-                    Mode: ECdcStreamModeUpdate
-                    Format: ECdcStreamFormatJson
-                    State: ECdcStreamStateReady
-                    UserAttributes { Key: "__async_replication" Value: "true" }
-                }
-            )",
-            R"(
-                TableName: "Table"
-                StreamDescription {
-                    Name: "user_feed"
-                    Mode: ECdcStreamModeUpdate
-                    Format: ECdcStreamFormatJson
-                    State: ECdcStreamStateReady
-                }
-            )",
+    Y_UNIT_TEST_FLAG(AsyncReplicationFeedsRecordedInMetadata, TableChecksum) {
+        TExportFixture fixture;
+        NUnitTest::TTestContext context;
+        Y_DEFER {
+            fixture.TearDown(context);
         };
-
-        Run(Runtime(), Env(), TVector<TString>{
-            R"(
-                Name: "Table"
-                Columns { Name: "key" Type: "Utf8" }
-                Columns { Name: "value" Type: "Utf8" }
-                KeyColumnNames: ["key"]
-            )",
-        }, request, Ydb::StatusIds::SUCCESS, "/MyRoot", false, "", "", changefeeds);
-
-        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
-        const auto& feeds = metadata.GetAsyncReplicationFeeds();
-        UNIT_ASSERT_C(feeds, "enumerated, so present: absent would disable the check");
-        UNIT_ASSERT_VALUES_EQUAL(feeds->size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL((*feeds)[0].Name, "repl_feed");
-        UNIT_ASSERT((*feeds)[0].CreateStep);
-
-        UNIT_ASSERT(!HasS3File("/repl_feed/changefeed_description.pb"));
-        UNIT_ASSERT(HasS3File("/user_feed/changefeed_description.pb"));
+        fixture.AsyncReplicationFeedsRecordedInMetadata(TableChecksum);
     }
 
     Y_UNIT_TEST(NoAsyncReplicationFeedsIsRecordedAsKnownEmpty) {
@@ -6629,78 +6743,13 @@ state: STATE_ENABLED
         )", Ydb::StatusIds::CANCELLED);
     }
 
-    Y_UNIT_TEST_TWIN(EncryptedExport, TableChecksum) {
-        Env();
-        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(TableChecksum);
-        RunS3({
-            R"(
-                Name: "Table1"
-                Columns { Name: "key" Type: "Uint32" }
-                Columns { Name: "value" Type: "Utf8" }
-                KeyColumnNames: ["key"]
-                UniformPartitionsCount: 2
-            )",
-            R"(
-                Name: "Table2"
-                Columns { Name: "key" Type: "Uint32" }
-                Columns { Name: "value" Type: "Utf8" }
-                KeyColumnNames: ["key"]
-                UniformPartitionsCount: 2
-            )",
-        }, R"(
-            ExportToS3Settings {
-              endpoint: "localhost:%d"
-              scheme: HTTP
-              destination_prefix: "my_export"
-              items {
-                source_path: "/MyRoot/Table1"
-              }
-              items {
-                source_path: "/MyRoot/Table2"
-              }
-              encryption_settings {
-                encryption_algorithm: "AES-128-GCM"
-                symmetric_key {
-                    key: "0123456789012345"
-                }
-              }
-            }
-        )");
-
-        CheckHasAllS3Files({
-            "/my_export/metadata.json",
-            "/my_export/SchemaMapping/metadata.json.enc",
-            "/my_export/SchemaMapping/mapping.json.enc",
-            "/my_export/001/scheme.pb.enc",
-            "/my_export/001/data_00.csv.enc",
-            "/my_export/001/data_01.csv.enc",
-            "/my_export/002/scheme.pb.enc",
-            "/my_export/002/data_00.csv.enc",
-            "/my_export/002/data_01.csv.enc",
-        });
-
-        THashSet<TString> ivs;
-        for (auto [key, content] : S3Mock().GetData()) {
-            const bool completionMarker = key.EndsWith("/data_complete.json") || key.EndsWith("/export_complete.json");
-            const bool readableMetadata = key == "/my_export/metadata.json" || key.EndsWith(".sha256");
-            if (readableMetadata || completionMarker) {
-                continue;
-            }
-
-            // Backup metadata, checksums, and completion markers are readable without a key.
-            UNIT_ASSERT_C(key.EndsWith(".enc"), key);
-
-            // Check that we can decrypt content with our key (== it is really encrypted with our key)
-            TBuffer decryptedData;
-            NBackup::TEncryptionIV iv;
-            UNIT_ASSERT_NO_EXCEPTION_C(std::tie(decryptedData, iv) = NBackup::TEncryptedFileDeserializer::DecryptFullFile(
-                NBackup::TEncryptionKey("0123456789012345"),
-                TBuffer(content.data(), content.size())
-            ), key);
-
-            // All ivs are unique
-            UNIT_ASSERT_C(ivs.insert(iv.GetBinaryString()).second, key);
-        }
+    Y_UNIT_TEST_FLAG(EncryptedExport, TableChecksum) {
+        TExportFixture fixture;
+        NUnitTest::TTestContext context;
+        Y_DEFER {
+            fixture.TearDown(context);
+        };
+        fixture.EncryptedExport(TableChecksum);
     }
 
     Y_UNIT_TEST(AutoDropping) {
@@ -7627,7 +7676,8 @@ state: STATE_ENABLED
         )");
     }
 
-    void AsyncIndexExport(TTestEnv& env, TTestBasicRuntime& runtime, TS3Mock& s3Mock, ui16 port, bool encrypted, bool syncIndex) {
+    void AsyncIndexExport(TTestEnv& env, TTestBasicRuntime& runtime, TS3Mock& s3Mock, ui16 port,
+            bool encrypted, bool syncIndex, bool legacyBloom = false) {
         ui64 txId = 100;
         runtime.GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
         const TString syncIndexDesc = syncIndex ? R"(
@@ -7637,7 +7687,16 @@ state: STATE_ENABLED
               Type: EIndexTypeGlobal
             }
         )" : "";
-        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+        const TString legacyBloomDesc = legacyBloom ? R"(
+            IndexDescription {
+              Name: "idx_bloom_1"
+              KeyColumnNames: ["key"]
+              Type: EIndexTypeLocalBloomFilter
+              State: EIndexStateReady
+              BloomFilterDescription { FalsePositiveProbability: 0.05 }
+            }
+        )" : "";
+        const auto schema = Sprintf(R"(
             TableDescription {
               Name: "Table"
               Columns { Name: "key" Type: "Uint64" }
@@ -7650,7 +7709,15 @@ state: STATE_ENABLED
               Type: EIndexTypeGlobalAsync
             }
             %s
-        )", syncIndexDesc.c_str()));
+            %s
+        )", legacyBloomDesc.c_str(), syncIndexDesc.c_str());
+        if (legacyBloom) {
+            runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(CreateIndexedTableRequest(++txId, "/MyRoot", schema)));
+            TestModificationResult(runtime, txId);
+        } else {
+            TestCreateIndexedTable(runtime, ++txId, "/MyRoot", schema);
+        }
         env.TestWaitNotification(runtime, txId);
 
         const TString encryptionSettings = encrypted ? R"(
@@ -7743,6 +7810,12 @@ state: STATE_ENABLED
     Y_UNIT_TEST(IndexMaterializationMixedEncrypted) {
         EnvOptions().EnableIndexMaterialization(true);
         AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(), true, true);
+    }
+
+    Y_UNIT_TEST_TWIN(IndexMaterializationWithLegacyBloom, Encrypted) {
+        EnvOptions().EnableIndexMaterialization(true);
+        AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(),
+            Encrypted, true /* syncIndex */, true /* legacyBloom */);
     }
 
     Y_UNIT_TEST(IndexMaterializationGlobalVectorKmeansTree) {

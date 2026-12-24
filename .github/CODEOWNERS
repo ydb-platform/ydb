@@ -122,7 +122,6 @@
 /ydb/core/grpc_services/service_fq.h @ydb-platform/fq
 /ydb/core/grpc_services/service_fq_internal.h @ydb-platform/fq
 /ydb/core/grpc_services/service_udf.h @ydb-platform/fq
-/ydb/core/grpc_services/ydb_over_fq/ @ydb-platform/fq
 /ydb/core/kqp/common/dynamic_function_registry.* @ydb-platform/fq
 /ydb/core/kqp/common/events/script_executions.h @ydb-platform/fq
 /ydb/core/kqp/common/kqp_streaming_query_controller.h @ydb-platform/fq

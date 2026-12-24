@@ -39,7 +39,12 @@ struct TScope {
     THashMap<TString, THashSet<TColumnId>> SameJoinKeys;
 };
 
-using TCtes = THashMap<TString, TVector<TColumnId>>;
+struct TCteBinding {
+    const TQuery* Query;
+    TVector<TColumnId> Columns;
+};
+
+using TCtes = THashMap<TString, TCteBinding>;
 using TWindows = THashMap<TString, const TWindowDefinition*>;
 
 class TResolver {
@@ -806,7 +811,8 @@ private:
                 inputs = Result.QueryOutputs.at(*query);
                 qualifier = key.substr(1);
             } else if (!table->Cluster && cte != ctes.end()) {
-                inputs = cte->second;
+                Result.CteSources[&source] = cte->second.Query;
+                inputs = cte->second.Columns;
             } else {
                 const auto [cluster, path] = TablePath(*table);
                 // Path aliases and normalization must be resolved by the catalog.
@@ -882,15 +888,26 @@ private:
         if (!qualifier.empty()) {
             scope.Relations.insert(qualifier);
         }
-        const size_t visibleColumns = std::count_if(inputs.begin(), inputs.end(), [&](auto id) { return !Result.Columns[id].System; });
-        if (!source.ColumnAliases.empty() && source.ColumnAliases.size() != visibleColumns) {
-            Error(source.Range, "Column alias count does not match source column count");
+        // A full list can rename stored columns, including an explicit row ID.
+        // For base tables also accept a list covering just the visible columns.
+        const size_t storedColumns = std::count_if(inputs.begin(), inputs.end(),
+            [&](auto id) { return !Result.Columns[id].System; });
+        const bool aliasAll = source.ColumnAliases.size() == storedColumns;
+        const auto takesAlias = [&](const TResolvedColumn& column) {
+            return (aliasAll || !column.Table) ? !column.System : !IsHiddenFromStar(column);
+        };
+        if (!source.ColumnAliases.empty() && !aliasAll) {
+            const size_t visibleColumns = std::count_if(inputs.begin(), inputs.end(),
+                [&](auto id) { return takesAlias(Result.Columns[id]); });
+            if (source.ColumnAliases.size() != visibleColumns) {
+                Error(source.Range, "Column alias count does not match source column count");
+            }
         }
         size_t aliasIndex = 0;
         for (size_t i = 0; i < inputs.size(); ++i) {
             auto id = inputs[i];
             const auto& input = Result.Columns[id];
-            const TString name = source.ColumnAliases.empty() || input.System ? input.Name : Name(source.ColumnAliases[aliasIndex++]);
+            const TString name = source.ColumnAliases.empty() || !takesAlias(input) ? input.Name : Name(source.ColumnAliases[aliasIndex++]);
             // Each derived/CTE use gets fresh visible IDs. Keep Input provenance so
             // types and later RBO bindings can follow the rename without conflating
             // independent references to the same producer.
@@ -907,6 +924,14 @@ private:
             }
         }
         return scope;
+    }
+
+    // Stored columns such as __ydb_row_id keep their ordinary write and default
+    // semantics. The extra prefixes only affect implicit projection.
+    bool IsHiddenFromStar(const TResolvedColumn& column) const {
+        const auto& prefixes = Settings.ExtraSystemColumnPrefixes;
+        return column.System || std::any_of(prefixes.begin(), prefixes.end(),
+            [&](const TString& prefix) { return column.Name.StartsWith(prefix); });
     }
 
     void Group(const TGroupingElement& group, TScope& scope, const TCtes& ctes) {
@@ -945,7 +970,7 @@ private:
                     columns[i] = AddColumn({Name(cte.Columns[i]), nullptr, {}, {}, nullptr, columns[i]});
                 }
             }
-            ctes[name] = std::move(columns);
+            ctes[name] = {cte.Query.get(), std::move(columns)};
         }
         const auto* select = std::get_if<TSelect>(&query.Body);
         if (!select) {
@@ -1014,14 +1039,14 @@ private:
                 auto& expansion = Result.Stars[&expression];
                 THashMap<TString, TVector<TColumnId>> byName;
                 for (const auto& column : scope.Columns) {
-                    if (Result.Columns[column.Id].System) { continue; }
+                    if (IsHiddenFromStar(Result.Columns[column.Id])) { continue; }
                     if ((qualifier.empty() && column.Unqualified) || (!qualifier.empty() && qualifier == column.Qualifier)) {
                         byName[Result.Columns[column.Id].Name].push_back(column.Id);
                     }
                 }
                 THashSet<TString> emitted;
                 for (const auto& column : scope.Columns) {
-                    if (Result.Columns[column.Id].System) { continue; }
+                    if (IsHiddenFromStar(Result.Columns[column.Id])) { continue; }
                     if (qualifier.empty() ? !column.Unqualified : qualifier != column.Qualifier) { continue; }
                     const auto& name = Result.Columns[column.Id].Name;
                     if (!emitted.insert(name).second) { continue; }

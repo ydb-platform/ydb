@@ -168,8 +168,10 @@ NKikimr::TConclusionStatus TNativeSerializer::DoDeserializeFromRequest(NYql::TFe
             return TConclusionStatus::Fail("not defined COMPRESSION.TYPE as arrow::Compression");
         }
         codec = NArrow::CompressionFromString(*fValue);
-        if (!codec) {
-            return TConclusionStatus::Fail("cannot parse COMPRESSION.TYPE as arrow::Compression");
+        if (!codec || (*codec != arrow::Compression::UNCOMPRESSED && *codec != arrow::Compression::LZ4_FRAME &&
+                       *codec != arrow::Compression::ZSTD)) {
+            return TConclusionStatus::Fail(TStringBuilder() << "Unsupported COMPRESSION.TYPE '" << *fValue
+                << "' for ARROW_SERIALIZER. Supported values are uncompressed, lz4, and zstd");
         }
     }
     {
@@ -182,7 +184,7 @@ NKikimr::TConclusionStatus TNativeSerializer::DoDeserializeFromRequest(NYql::TFe
             level = levelLocal;
         }
     }
-    auto codecPtrStatus = BuildCodec(codec.value_or(Options.codec->compression_type()), level);
+    auto codecPtrStatus = BuildCodec(*codec, level);
     if (!codecPtrStatus) {
         return codecPtrStatus.GetError();
     }

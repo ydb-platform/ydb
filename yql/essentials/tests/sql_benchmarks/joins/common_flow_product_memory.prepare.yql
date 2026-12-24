@@ -1,0 +1,10 @@
+SELECT
+    AsList(
+        AsTuple(Just(index), Nothing(Int64?), 0U),
+        AsTuple(Just(index + 1L), Nothing(Int64?), 0U),
+        AsTuple(Nothing(Int64?), Just(index + 2L), 1U),
+        AsTuple(Nothing(Int64?), Just(index + 3L), 1U)
+    ) AS items
+FROM
+    Input
+;

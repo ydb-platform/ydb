@@ -8,59 +8,6 @@ using namespace NYql::NNodes;
 using namespace NKikimr;
 using namespace NKikimr::NKqp;
 
-namespace {
-
-bool BadKeyTypeForHashJoin(const TTypeAnnotationNode* type) {
-    while (type && (type->GetKind() == ETypeAnnotationKind::Tagged || type->GetKind() == ETypeAnnotationKind::Optional)) {
-        if (type->GetKind() == ETypeAnnotationKind::Tagged) {
-            type = type->Cast<TTaggedExprType>()->GetBaseType();
-        } else {
-            type = type->Cast<TOptionalExprType>()->GetItemType();
-        }
-    }
-
-    Y_ENSURE(type, "Null type for join key");
-
-    switch (type->GetKind()) {
-        case ETypeAnnotationKind::List:
-        case ETypeAnnotationKind::Dict:
-        case ETypeAnnotationKind::Variant:
-        case ETypeAnnotationKind::Resource:
-            return true;
-        case ETypeAnnotationKind::Struct:
-            for (const auto* item : type->Cast<TStructExprType>()->GetItems()) {
-                if (BadKeyTypeForHashJoin(item->GetItemType())) {
-                    return true;
-                }
-            }
-            return false;
-        case ETypeAnnotationKind::Tuple:
-            for (const auto* element : type->Cast<TTupleExprType>()->GetItems()) {
-                if (BadKeyTypeForHashJoin(element)) {
-                    return true;
-                }
-            }
-            return false;
-        default:
-            return false;
-    }
-}
-
-bool BadTypesForBlockJoin(TOpJoin& join, TExprContext& ctx) {
-    for (const auto & joinIU : join.GetAllKeys()) {
-        if (BadKeyTypeForHashJoin(join.GetLeftInput()->GetIUType(joinIU.first, ctx))) {
-            return true;
-        }
-        if (BadKeyTypeForHashJoin(join.GetRightInput()->GetIUType(joinIU.second, ctx))) {
-            return true;
-        }
-    }
-    return false;
-}
-
-}
-
-
 TExprNode::TPtr TPhysicalJoinBuilder::BuildCrossJoin(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput) {
     TCoArgument leftArg{Ctx.NewArgument(Pos, "_kqp_left")};
     TCoArgument rightArg{Ctx.NewArgument(Pos, "_kqp_right")};
@@ -388,19 +335,28 @@ void TPhysicalJoinBuilder::PrepareJoinFilters(TExprNode::TPtr& leftLambda, TExpr
     }
 
     TUnorderedIUs unwrapInputs;
-    // Block left join adds an optional layer to originally non-optional RHS fields.
-    if (joinType == "Left") {
-        for (const auto id : rightIds) {
-            if (Join.GetRightInput()->GetIUType(id, Ctx)->GetKind() != ETypeAnnotationKind::Optional) {
+    // Block filters see the packed output types. Restore the original ON
+    // expression types only for columns made optional by the outer join.
+    auto unwrapSide = [&](const IOperator& input, const auto& ids) {
+        for (const auto id : ids) {
+            if (!input.GetIUType(id, Ctx)->IsOptionalOrNull()) {
                 unwrapInputs.Add(id);
             }
         }
+    };
+    if (joinType == "Full") {
+        unwrapSide(*Join.GetLeftInput(), leftIds);
+    }
+    if (joinType == "Left" || joinType == "Full") {
+        unwrapSide(*Join.GetRightInput(), rightIds);
     }
 
     for (const auto& filterExpr : Join.JoinFilters) {
-        if (filterExpr.GetInputIUs().IsSubsetOf(Join.GetLeftInput()->GetOutputIUs())) {
+        // A side filter needs a row argument. If pruning removed all columns
+        // from both sides, only the common filter can evaluate the predicate.
+        if (!leftInputColumns.empty() && filterExpr.GetInputIUs().IsSubsetOf(Join.GetLeftInput()->GetOutputIUs())) {
             leftFilters.push_back(filterExpr);
-        } else if (filterExpr.GetInputIUs().IsSubsetOf(Join.GetRightInput()->GetOutputIUs())) {
+        } else if (!rightInputColumns.empty() && filterExpr.GetInputIUs().IsSubsetOf(Join.GetRightInput()->GetOutputIUs())) {
             rightFilters.push_back(filterExpr);
         } else {
             commonFilters.push_back(filterExpr);
@@ -733,12 +689,6 @@ NPhysicalConvertionUtils::TStageBody TPhysicalJoinBuilder::BuildPhysicalOp(TExpr
 
     Y_ENSURE(joinKind == "inner" || joinKind == "left" || joinKind == "leftonly" || joinKind == "leftsemi" ||
              joinKind == "full" || joinKind == "exclusion" || joinKind == "cross" || joinKind == "leftmark");
-
-    if(BadTypesForBlockJoin(Join, Ctx)) {
-        // The decorrelation builds a mark join only for keys the block hash join takes.
-        Y_ENSURE(!Join.IsMarkJoin(), "Unsupported key types for a mark join");
-        useBlockHashJoin = false;
-    }
 
     return BuildPhysicalJoin(leftInput, rightInput, useBlockHashJoin, typesCtx);
 }

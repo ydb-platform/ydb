@@ -7,7 +7,7 @@ import time
 import logging
 from typing import Optional
 
-from .instrumented_pools import worker_stop
+from .instrumented_pools import maybe_extended_retry_settings, worker_stop
 
 ydb.interceptor.monkey_patch_event_handler()
 
@@ -16,8 +16,33 @@ logger = logging.getLogger(__name__)
 _WORKER_SHUTDOWN_TIMEOUT = 90
 
 
+def idempotent_ddl_retry_settings():
+    # Explicit settings bypass the pool's policy selection. Start with the
+    # current worker's policy so we keep its stop callback and backoff.
+    settings = maybe_extended_retry_settings() or ydb.RetrySettings()
+    settings.idempotent = True
+    return settings
+
+
+def drop_table_if_exists(path, execute):
+    try:
+        execute(f"DROP TABLE IF EXISTS `{path}`")
+    except ydb.issues.SchemeError as error:
+        # SchemeShard can observe a completed DROP after path resolution. KQP
+        # reports this as a generic scheme error even with IF EXISTS.
+        deleted = f"Check failed: path: '{path}', error: path has been deleted"
+        issues = list(error.issues or ())
+        while issues:
+            issue = issues.pop()
+            if issue.issue_code == 2003 and issue.message.startswith(deleted):
+                return
+            issues.extend(issue.issues)
+        raise
+
+
 class YdbClient:
     def __init__(self, endpoint, database, use_query_service=False, sessions=100):
+        self.endpoint = endpoint
         self.driver = ydb.Driver(endpoint=endpoint, database=database, oauth=None)
         self.database = database
         self.use_query_service = use_query_service
@@ -36,13 +61,17 @@ class YdbClient:
                 raise e
         else:
             if is_ddl:
-                return self.session_pool.retry_operation_sync(lambda session: session.execute_scheme(statement))
+                return self.session_pool.retry_operation_sync(
+                    lambda session: session.execute_scheme(statement), retry_settings=retry_settings
+                )
             else:
                 return self.session_pool.retry_operation_sync(lambda session: session.transaction().execute(statement, parameters=parameters, commit_tx=True))
 
     def drop_table(self, path_to_table):
         if self.use_query_service:
-            self.query(f"DROP TABLE `{path_to_table}`", True)
+            drop_table_if_exists(path_to_table, lambda sql: self.query(
+                sql, is_ddl=True, retry_settings=idempotent_ddl_retry_settings(), log_error=False
+            ))
         else:
             self.session_pool.retry_operation_sync(lambda session: session.drop_table(path_to_table))
 
@@ -159,11 +188,14 @@ class WorkloadBase:
                     p.terminate()
 
 
-def run_thread_workloads(workloads, stop, duration):
+def run_thread_workloads(workloads, stop, duration, *, stop_requested=None):
     """Stop peers on the first worker error and let the owner clean its schema after they exit."""
     errors = []
     try:
         for workload in workloads:
+            # A signal may arrive between launches, before the watcher wakes up.
+            if stop_requested is not None and stop_requested():
+                stop.set()
             if stop.is_set():
                 break
             workload.start(thread_errors=errors)

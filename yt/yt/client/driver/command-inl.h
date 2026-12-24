@@ -380,75 +380,27 @@ bool TTabletWriteCommandBase<
 ////////////////////////////////////////////////////////////////////////////////
 
 template <class TOptions>
+template <class TCommand>
+auto TTypedCommandBase<TOptions>::MakeOptionsRegistrar(NYTree::TYsonStructRegistrar<TCommand> registrar)
+{
+    return [registrar] <class TBase, class TValue> (const std::string& name, TValue TBase::*member) mutable -> auto& {
+        return registrar.template ParameterWithUniversalAccessor<TValue>(
+            name,
+            [member] (TCommand* command) -> auto& {
+                return command->Options.*member;
+            });
+    };
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <class TOptions>
 void TSelectRowsCommandBase<
     TOptions,
     typename std::enable_if_t<std::is_convertible_v<TOptions&, NApi::TSelectRowsOptionsBase&>>
 >::Register(TRegistrar registrar)
 {
-    registrar.template ParameterWithUniversalAccessor<ui64>(
-        "range_expansion_limit",
-        [] (TThis* command) -> auto& {
-            return command->Options.RangeExpansionLimit;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.template ParameterWithUniversalAccessor<int>(
-        "max_subqueries",
-        [] (TThis* command) -> auto& {
-            return command->Options.MaxSubqueries;
-        })
-        .GreaterThan(0)
-        .Optional(/*init*/ false);
-
-    registrar.template ParameterWithUniversalAccessor<i64>(
-        "min_row_count_per_subquery",
-        [] (TThis* command) -> auto& {
-            return command->Options.MinRowCountPerSubquery;
-        })
-        .GreaterThan(0)
-        .Optional(/*init*/ false);
-
-    registrar.template ParameterWithUniversalAccessor<std::optional<TString>>(
-        "udf_registry_path",
-        [] (TThis* command) -> auto& {
-            return command->Options.UdfRegistryPath;
-        })
-        .Default();
-
-    registrar.template ParameterWithUniversalAccessor<bool>(
-        "verbose_logging",
-        [] (TThis* command) -> auto& {
-            return command->Options.VerboseLogging;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.template ParameterWithUniversalAccessor<bool>(
-        "new_range_inference",
-        [] (TThis* command) -> auto& {
-            return command->Options.NewRangeInference;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.template ParameterWithUniversalAccessor<int>(
-        "syntax_version",
-        [] (TThis* command) -> auto& {
-            return command->Options.SyntaxVersion;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.template ParameterWithUniversalAccessor<std::optional<int>>(
-        "expression_builder_version",
-        [] (TThis* command) -> auto& {
-            return command->Options.ExpressionBuilderVersion;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.template ParameterWithUniversalAccessor<bool>(
-        "merge_versioned_rows",
-        [] (TThis* command) -> auto& {
-            return command->Options.MergeVersionedRows;
-        })
-        .Optional(/*init*/ false);
+    NApi::NDetail::RegisterSelectRowsOptionsBase(TThis::MakeOptionsRegistrar(registrar));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -1,3 +1,6 @@
+{#- All source sets share Gradle's errorprone configuration and its resolved version. -#}
+{%- set errorprone_needs_type_annotations = all_targets|selectattr('errorprone_requires_type_annotations')|length -%}
+
 {%- macro JavacFlags(task, target_javac_flags, has_errorprone, require_dis_errorprone, jdk_version) -%}
 {%-     set target_javac_flags = target_javac_flags -%}
 {%-     set javac_flags = [] -%}
@@ -34,9 +37,10 @@ tasks.{{ task }}.configure {
 {%          endif -%}
 
 {%-         if has_errorprone -%}
-{#-             Error Prone on JDK 21 requires this javac flag (JDK-8225377), see https://github.com/google/error-prone/issues/5426. Not needed on JDK 22+. -#}
-{%-             if jdk_version == '21' %}
-    options.compilerArgs.add("-XDaddTypeAnnotationsToSymbol=true")
+{#-             The Gradle Error Prone plugin already sets the javac stop policy. -#}
+{%-             set type_annotations_flag = '-XDaddTypeAnnotationsToSymbol=true' -%}
+{%-             if jdk_version == '21' and errorprone_needs_type_annotations and not(type_annotations_flag in javac_flags) %}
+    options.compilerArgs.add("{{ type_annotations_flag }}")
 {%-             endif -%}
 {%-             set ep_args = target_javac_flags|select('startsWith', '-Xep') -%}
 {%-             set excluded_paths_flags = ep_args|select('startsWith', '-XepExcludedPaths:') -%}

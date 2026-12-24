@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from build.plugins.lib.nots.package_manager import PackageJson, PackageJsonWorkspaceError
+from build.plugins.lib.nots.package_manager import PackageJson
 
 
 @pytest.mark.parametrize(
@@ -49,61 +49,6 @@ def test_get_name_none():
     assert name == "packages-foo"
 
 
-def test_get_workspace_dep_spec_paths_ok():
-    pj = PackageJson("/packages/foo/package.json")
-    pj.data = {
-        "dependencies": {
-            "@yandex-int/bar": "workspace:../bar",
-        },
-        "devDependencies": {
-            "@yandex-int/baz": "workspace:../baz",
-        },
-    }
-
-    ws_dep_spec_paths = pj.get_workspace_dep_spec_paths()
-
-    assert ws_dep_spec_paths == [
-        ("@yandex-int/bar", "../bar"),
-        ("@yandex-int/baz", "../baz"),
-    ]
-
-
-def test_get_workspace_dep_spec_paths_invalid_path():
-    pj = PackageJson("/packages/foo/package.json")
-    pj.data = {
-        "dependencies": {
-            "@yandex-int/bar": "workspace:*",
-        },
-    }
-
-    with pytest.raises(PackageJsonWorkspaceError) as e:
-        pj.get_workspace_dep_spec_paths()
-
-    assert (
-        str(e.value)
-        == "Expected relative path specifier for workspace dependency, but got 'workspace:*' for @yandex-int/bar in /packages/foo/package.json"
-    )
-
-
-def test_get_workspace_dep_paths_ok():
-    pj = PackageJson("/packages/foo/package.json")
-    pj.data = {
-        "dependencies": {
-            "@yandex-int/bar": "workspace:../bar",
-        },
-        "devDependencies": {
-            "@yandex-int/baz": "workspace:../baz",
-        },
-    }
-
-    ws_dep_paths = pj.get_workspace_dep_paths()
-
-    assert ws_dep_paths == [
-        "/packages/bar",
-        "/packages/baz",
-    ]
-
-
 def test_get_dep_specifier():
     pj = PackageJson("/packages/foo/package.json")
     pj.data = {
@@ -122,72 +67,6 @@ def test_get_dep_specifier():
 
     eslint_spec = pj.get_dep_specifier("eslint")
     assert eslint_spec == ">= 7.27.0", "Got unexpected eslint specifier: {}".format(eslint_spec)
-
-
-def test_get_workspace_dep_paths_with_custom_base_path():
-    pj = PackageJson("/packages/foo/package.json")
-    pj.data = {
-        "dependencies": {
-            "@yandex-int/bar": "workspace:../bar",
-        },
-        "devDependencies": {
-            "@yandex-int/baz": "workspace:../baz",
-        },
-    }
-
-    ws_dep_paths = pj.get_workspace_dep_paths(base_path="custom/dir")
-
-    assert ws_dep_paths == [
-        "custom/bar",
-        "custom/baz",
-    ]
-
-
-@pytest.mark.parametrize("selector", ["foo", "foo@^1", "parent>foo@^1", "@scope/parent@^1>@scope/foo@^2"])
-@pytest.mark.parametrize("marker", ["ya.make", "output.tar.uuid"])
-def test_file_override_peer_paths(tmp_path, selector, marker):
-    app = tmp_path / "app"
-    peer = tmp_path / "peer"
-    leaf = tmp_path / "leaf"
-    for directory in (app, peer, leaf):
-        directory.mkdir()
-    (peer / marker).write_text("")
-    (leaf / marker).write_text("")
-    (app / "package.json").write_text(json.dumps({"name": "app", "pnpm": {"overrides": {selector: "file:../peer"}}}))
-    (peer / "package.json").write_text(
-        json.dumps({"name": "replacement", "dependencies": {"leaf-alias": "file:../leaf"}})
-    )
-    (leaf / "package.json").write_text(json.dumps({"name": "leaf"}))
-    pj = PackageJson.load(str(app / "package.json"))
-
-    assert pj.get_workspace_dep_paths() == [str(peer)]
-
-
-@pytest.mark.parametrize("section", ["dependencies", "devDependencies", "optionalDependencies"])
-def test_direct_file_peer_with_dollar_override_keeps_path(tmp_path, section):
-    app = tmp_path / "app"
-    peer = tmp_path / "peer"
-    app.mkdir()
-    peer.mkdir()
-    (peer / "ya.make").write_text("")
-    (peer / "package.json").write_text(json.dumps({"name": "replacement"}))
-    (app / "package.json").write_text(
-        json.dumps({"name": "app", section: {"alias": "file:../peer"}, "pnpm": {"overrides": {"alias": "$alias"}}})
-    )
-    pj = PackageJson.load(str(app / "package.json"))
-    assert pj.get_workspace_dep_paths() == [str(peer)]
-
-
-@pytest.mark.parametrize("selector", ["foo@^1", "parent>foo@^1"])
-def test_file_override_without_manifest_keeps_path(tmp_path, selector):
-    app = tmp_path / "app"
-    peer = tmp_path / "peer"
-    app.mkdir()
-    peer.mkdir()
-    (peer / "ya.make").write_text("")
-    (app / "package.json").write_text(json.dumps({"name": "app", "pnpm": {"overrides": {selector: "file:../peer"}}}))
-    pj = PackageJson.load(str(app / "package.json"))
-    assert pj.get_workspace_dep_paths() == [str(peer)]
 
 
 @pytest.mark.parametrize("indent", ["  ", "    ", "\t"])

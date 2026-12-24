@@ -1,0 +1,10 @@
+SELECT
+    AsList(
+        AsStruct(Just(index) AS lhs, Nothing(Int64?) AS rhs, 0U AS table_index),
+        AsStruct(Just(index + 1L) AS lhs, Nothing(Int64?) AS rhs, 0U AS table_index),
+        AsStruct(Nothing(Int64?) AS lhs, Just(index + 2L) AS rhs, 1U AS table_index),
+        AsStruct(Nothing(Int64?) AS lhs, Just(index + 3L) AS rhs, 1U AS table_index)
+    ) AS items
+FROM
+    Input
+;

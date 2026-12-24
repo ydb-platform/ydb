@@ -11,20 +11,16 @@ SRCS(
     create_queue.cpp
     create_topic_tx.cpp
     create_user.cpp
-    deduplicator.cpp
     deferred_create_topic.cpp
     delete_message.cpp
     delete_queue.cpp
     delete_user.cpp
     error.cpp
     executor.cpp
-    fifo_cleanup.cpp
     garbage_collector.cpp
-    get_message_groups.cpp
     get_queue_attributes.cpp
     get_queue_url.cpp
     index_events_processor.cpp
-    infly.cpp
     log.cpp
     list_dead_letter_source_queues.cpp
     list_permissions.cpp
@@ -32,17 +28,14 @@ SRCS(
     list_queues.cpp
     list_users.cpp
     local_rate_limiter_allocator.cpp
-    message_delay_stats.cpp
     metering.cpp
     modify_permissions.cpp
     monitoring.cpp
     node_tracker.cpp
     proxy_actor.cpp
-    purge.cpp
     purge_queue.cpp
     queue_leader.cpp
     receive_message.cpp
-    retention.cpp
     schema.cpp
     sha256.cpp
     send_message.cpp
@@ -116,8 +109,6 @@ YQL_LAST_ABI_VERSION()
 GENERATE_ENUM_SERIALIZATION(events.h)
 
 GENERATE_ENUM_SERIALIZATION(metering.h)
-
-GENERATE_ENUM_SERIALIZATION(fifo_cleanup.h)
 
 GENERATE_ENUM_SERIALIZATION(queue_schema.h)
 

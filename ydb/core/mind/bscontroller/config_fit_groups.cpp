@@ -388,14 +388,30 @@ namespace NKikimr {
                 if (allocate) {
                     TGroupInfo *groupInfo = State.Groups.FindForUpdate(groupId);
                     Y_ABORT_UNLESS(groupInfo);
+                    if (groupInfo->VDisksInGroup || StoragePool.BridgeMode || DDisk ||
+                            Geometry.GetErasure() != groupInfo->ErasureSpecies) {
+                        throw TExFitGroupError() << "incompatible storage pool for recommission of GroupId# " << groupId;
+                    }
                     groupInfo->Topology = Geometry.CreateTopology();
                     groupInfo->Topology->FinalizeConstruction();
                     groupInfo->VDisksInGroup.resize(groupInfo->Topology->GetTotalVDisksNum());
 
-                    // TODO(alexvru): calculate required space
+                    // PDisk identifies the owner without its group generation. An old slay must never hit a new VDisk.
+                    TGroupMapper::TForbiddenPDisks forbidden;
+                    for (const TVSlotId& id : groupInfo->VSlotsBeingDeleted) {
+                        forbidden.insert(id.ComprisingPDiskId());
+                    }
+                    // Reverse ScaleGroupResource, rounding up. The mapper also enforces its configured space margin.
+                    const auto type = Geometry.GetType();
+                    const auto bytes = static_cast<unsigned __int128>(State.Fit.GroupsToAllocate.at(groupId)) * type.TotalPartCount();
+                    const ui64 divisor = groupInfo->VDisksInGroup.size() * type.DataParts();
+                    const auto space = (bytes + divisor - 1) / divisor;
+                    if (space > Max<i64>()) {
+                        throw TExFitGroupError() << "recommission data size exceeds VDisk capacity";
+                    }
                     TGroupMapper::TGroupDefinition group;
-                    Geometry.ResizeGroup(group);
-                    AllocateNewGroup(groupId, group, groupInfo->GroupSizeInUnits, Min<i64>(), groupInfo->BridgePileId);
+                    AllocateNewGroup(groupId, group, groupInfo->GroupSizeInUnits, static_cast<i64>(space),
+                        groupInfo->BridgePileId, std::move(forbidden));
                     CreateVSlotsForGroup(groupInfo, group, {});
                     return;
                 }
@@ -508,8 +524,10 @@ namespace NKikimr {
                     }
                 }
                 for (const TVSlotId& id : groupInfo.VSlotsBeingDeleted) {
-                    const TVSlotInfo *vslot = State.VSlots.Find(id);
-                    if (needsPlacement(vslot->GetShortVDiskId())) {
+                    // A previous physical layout may have had a different geometry.
+                    const auto disk = State.VSlots.Find(id)->GetShortVDiskId();
+                    if (disk.FailRealm >= group.size() || disk.FailDomain >= group[disk.FailRealm].size() ||
+                            disk.VDisk >= group[disk.FailRealm][disk.FailDomain].size() || needsPlacement(disk)) {
                         forbidden.insert(id.ComprisingPDiskId());
                     }
                 }
@@ -803,10 +821,10 @@ namespace NKikimr {
             }
 
             void AllocateNewGroup(TGroupId groupId, TGroupMapper::TGroupDefinition& group, ui32 groupSizeInUnits,
-                                  i64 requiredSpace, TBridgePileId bridgePileId) {
+                                  i64 requiredSpace, TBridgePileId bridgePileId, TGroupMapper::TForbiddenPDisks forbidden = {}) {
                 EnsureGroupMapper();
                 TGroupMapper::TGroupConstraintsDefinition constraints;
-                Geometry.AllocateGroup(*Mapper, groupId, group, constraints, {}, {}, groupSizeInUnits, requiredSpace,
+                Geometry.AllocateGroup(*Mapper, groupId, group, constraints, {}, std::move(forbidden), groupSizeInUnits, requiredSpace,
                     GetPlacementScope(bridgePileId));
             }
 
@@ -1085,7 +1103,11 @@ namespace NKikimr {
                     id = storagePoolId;
 
                     for (const TGroupId groupId : groupIds) {
-                        fitter.FitExistingGroup(groupId, state.Fit.GroupsToAllocate.contains(groupId));
+                        const bool allocate = state.Fit.GroupsToAllocate.contains(groupId);
+                        fitter.FitExistingGroup(groupId, allocate);
+                        if (allocate) {
+                            changedFilters.insert(identifier);
+                        }
                         if (const TGroupInfo *group = state.Groups.Find(groupId); group && !group->IsBridgePileOnly()) {
                             ++numActualGroups;
                         }

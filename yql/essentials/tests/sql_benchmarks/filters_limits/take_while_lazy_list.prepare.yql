@@ -1,0 +1,6 @@
+SELECT
+    -16L AS first,
+    16L AS after_last
+FROM
+    Input
+;

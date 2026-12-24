@@ -688,6 +688,7 @@ class LintExtraParams:
         'ads',
         'alice/agents/booking',
         'bigrt',
+        'crypta/',
         'grut',
         'quality/antifraud',
         'quality/circle_metrics',

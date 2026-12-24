@@ -47,6 +47,8 @@ enum class EHiveEventType : ui64 {
     StopRequested,       // persistent stop requested by the owner or tenant
     Resumed,
 
+    MoveRequested,       // manual move accepted; destination is a scheduler preference
+
     MAX, // keep last
 };
 

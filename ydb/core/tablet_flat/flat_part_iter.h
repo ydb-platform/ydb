@@ -1409,6 +1409,9 @@ namespace NTable {
                     Y_ENSURE(got == NPage::ECodec::Plain && got.Version == 0);
 
                     row.Set(pin.To, { ECellOp(op), ELargeObj::Inline }, TCell(*got));
+                    if (blob.Relocation != EBlobRelocation::None) {
+                        row.SetBlobSource(pin.To, { (**Part->Blobs)[ref].Logo, blob.Relocation });
+                    }
                 } else if (op == ELargeObj::Outer) {
                     op = TCellOp(blob.Need ? ECellOp::Null : ECellOp(op), ELargeObj::Outer);
 

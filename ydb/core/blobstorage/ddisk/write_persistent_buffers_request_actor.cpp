@@ -179,15 +179,13 @@ namespace NKikimr::NDDisk {
         auto msg = std::make_unique<TEvWritePersistentBuffers>(creds, selector, inflight.Lsn, NDDisk::TWriteInstruction(0),
             inflight.PersistentBufferIds, inflight.Timeout);
         msg->AddPayload(TRope(payload));
-        // Forward the checksums persisted on the source record. Successful writes always store them,
-        // so a successful source read returns exactly one checksum per aligned block. Without this,
-        // TEvReadThenWritePersistentBuffers would re-replicate a record that the destination would
-        // then reject as a checksum-less write.
+        // Forward the source's stored payload checksums when the read returns them.
+        // A source read can succeed with an empty checksum list.
         msg->Record.MutableChecksums()->CopyFrom(record.GetChecksums());
-        auto h = std::make_unique<IEventHandle>(SelfId(), inflight.Sender, msg.release(), 0, inflight.Cookie);
         // Keep the request represented in actor-owned state across the read-to-write
         // transition, so poison cannot overtake a queued fan-out self-message.
-        Handle(TEvWritePersistentBuffers::TPtr(static_cast<TEventHandle<TEvWritePersistentBuffers>*>(h.release())));
+        Handle(IEventHandle::Downcast<TEvWritePersistentBuffers>(
+            IEventHandle::Create(SelfId(), inflight.Sender, msg.release(), 0, inflight.Cookie)));
 
         ReadInflights.erase(it);
     }
@@ -226,8 +224,7 @@ namespace NKikimr::NDDisk {
         msg->Record.SetGeneration(requestGeneration);
         NDDisk::TReadInstruction(true).Serialize(msg->Record.MutableInstruction());
 
-        auto h = std::make_unique<IEventHandle>(ParentId, SelfId(), msg.release(), 0, cookie);
-        TActivationContext::Send(h.release());
+        TActivationContext::Send(IEventHandle::Create(ParentId, SelfId(), msg.release(), 0, cookie));
     }
 
     void TWritePersistentBuffersRequestActor::Handle(TEvWritePersistentBuffers::TPtr ev) {
@@ -288,9 +285,8 @@ namespace NKikimr::NDDisk {
             // Session subscription doesn't cover a local destination or a missing actor on a
             // connected node, so delivery is tracked too. FlagGenerateUnsureUndelivered stays
             // unset: TEvUndelivered then always means that the destination didn't get the write.
-            auto h = std::make_unique<IEventHandle>(pbServiceId, SelfId(), msg.release(),
-                IEventHandle::FlagSubscribeOnSession | IEventHandle::FlagTrackDelivery, partCookie);
-            const bool sent = TActivationContext::Send(std::move(h));
+            const bool sent = TActivationContext::Send(IEventHandle::Create(pbServiceId, SelfId(), msg.release(),
+                IEventHandle::FlagSubscribeOnSession | IEventHandle::FlagTrackDelivery, partCookie));
             const ui32 node = pbServiceId.NodeId();
             if (sent && node && node != SelfId().NodeId()) {
                 auto& subscription = Subscriptions[node];
@@ -303,7 +299,7 @@ namespace NKikimr::NDDisk {
             CompletePart(partCookie, NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR,
                 "Invalid PersistentBuffer node id", -1, -1);
         }
-        Schedule(TDuration::MicroSeconds(record.GetReplyTimeoutMicroseconds()), new TEvents::TEvWakeup(cookie));
+        Schedule(TDuration::MicroSeconds(record.GetReplyTimeoutMicroseconds()), NActors::NewEvent<TEvents::TEvWakeup>(cookie));
     }
 
     void TWritePersistentBuffersRequestActor::PassAway() {
@@ -340,7 +336,7 @@ namespace NKikimr::NDDisk {
             ReplyAndFinish(cookie);
         }
         for (const auto& [node, _] : Subscriptions) {
-            Send(TActivationContext::InterconnectProxy(node), new TEvents::TEvUnsubscribe());
+            Send(TActivationContext::InterconnectProxy(node), NActors::NewEvent<TEvents::TEvUnsubscribe>());
         }
         TActor::PassAway();
     }

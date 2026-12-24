@@ -49,7 +49,7 @@ public:
 
     void Bootstrap(const TActorContext& ctx) {
         TVDiskID vdiskId(TGroupId::FromValue(~0), ~0, 'H', 'I', 'K');
-        ctx.Send(KeeperId, new TEvIncrHugeInit(vdiskId, Owner, 0));
+        ctx.Send(KeeperId, NActors::NewEvent<TEvIncrHugeInit>(vdiskId, Owner, 0));
         Become(&TTestActorSeq::StateFunc);
     }
 
@@ -97,7 +97,7 @@ public:
 
             // issue read request to verify data
             if (!stateIt->second.Data) {
-                ctx.Send(KeeperId, new TEvIncrHugeRead(Owner, stateIt->second.Id, 0, 0), 0, stateIt->first);
+                ctx.Send(KeeperId, NActors::NewEvent<TEvIncrHugeRead>(Owner, stateIt->second.Id, 0, 0), 0, stateIt->first);
                 ++NumReadsPending;
             }
 
@@ -142,7 +142,7 @@ public:
             std::advance(it, num);
             State.DeleteRequest = it->second.Lsn;
             ui64 seqNo = State.Lsn++;
-            ctx.Send(KeeperId, new TEvIncrHugeDelete(Owner, seqNo, {it->second.Id}), 0, it->first);
+            ctx.Send(KeeperId, NActors::NewEvent<TEvIncrHugeDelete>(Owner, seqNo, TVector<TIncrHugeBlobId>{it->second.Id}), 0, it->first);
             YDB_LOG_DEBUG_CTX_COMP(ctx, NActorsServices::TEST, "Sent Delete",
                 {"id", it->second.Id},
                 {"seqNo", seqNo});
@@ -173,7 +173,7 @@ public:
             memset(&meta, 0, sizeof(meta));
             memcpy(meta.RawU64, blob.LogoBlobId.GetRaw(), 3 * sizeof(ui64));
 
-            ctx.Send(KeeperId, new TEvIncrHugeWrite(Owner, blob.Lsn, meta, std::move(data),
+            ctx.Send(KeeperId, NActors::NewEvent<TEvIncrHugeWrite>(Owner, blob.Lsn, meta, std::move(data),
                     std::make_unique<TPayload>(blob.Lsn, blob.LogoBlobId)));
             State.WriteRequest = blob;
             YDB_LOG_DEBUG_CTX_COMP(ctx, NActorsServices::TEST, "Sent Write",

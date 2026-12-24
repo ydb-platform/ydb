@@ -1,0 +1,5 @@
+SELECT
+    Pickle(EvaluateExpr(Unwrap(ListConcat(ListReplicate('a', 128u))))) AS operand
+FROM
+    Input
+;

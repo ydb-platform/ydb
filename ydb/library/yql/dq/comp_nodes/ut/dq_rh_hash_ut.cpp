@@ -205,6 +205,35 @@ void TestDistributionScenario(TKeyTypes types, ui64 samples, bool largeValues) {
 }
 
 Y_UNIT_TEST_SUITE(TDqRhHashTest) {
+    Y_UNIT_TEST(ProbeHashAcrossDisplacementAndGrowth) {
+        const auto equal = [](ui64 a, ui64 b) { return a == b; };
+        TDqRobinHoodHashSet<ui64, decltype(equal), std::allocator<char>> map(equal, 8);
+        constexpr ui32 last = 7U << 29;
+        bool isNew = false;
+        UNIT_ASSERT(!map.ProbeHash(0));
+        map.Insert(0, 0, isNew);
+        map.Insert(1, last, isNew);
+        const auto candidate = map.ProbeHash(0);
+        UNIT_ASSERT(candidate && *candidate == 0);
+        UNIT_ASSERT(!map.ProbeHash(last + 1));
+
+        map.Insert(2, last + 1, isNew);
+        UNIT_ASSERT_VALUES_EQUAL(map.ProbeHash(last + 1).value(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(map.ProbeHash(0).value(), *candidate);
+        map.Insert(3, last + 1, isNew);
+        UNIT_ASSERT_VALUES_EQUAL(map.ProbeHash(last + 1).value(), 2);
+        map.Insert(3, last + 1, isNew);
+        UNIT_ASSERT(!isNew);
+        UNIT_ASSERT_VALUES_EQUAL(map.GetSize(), 4);
+
+        map.CheckGrow();
+        UNIT_ASSERT(map.GetCapacity() > 8);
+        UNIT_ASSERT_VALUES_EQUAL(map.ProbeHash(0).value(), *candidate);
+        UNIT_ASSERT(!map.ProbeHash(last + 2));
+        map.Clear();
+        UNIT_ASSERT(!map.ProbeHash(0));
+    }
+
     Y_UNIT_TEST(ThrowingKeyCreation) {
         const auto equal = [](ui64 a, ui64 b) { return a == b; };
         TDqRobinHoodHashSet<ui64, decltype(equal), std::allocator<char>> map(equal, 128);

@@ -3,6 +3,7 @@ RECURSE(
     cli_config_base
     cli_utils
     federated_query
+    http_proxy
     kqp
     run
     service_initializer

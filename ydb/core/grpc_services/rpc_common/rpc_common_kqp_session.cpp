@@ -10,6 +10,7 @@
 #include <ydb/core/util/wilson.h>
 
 #include <ydb/library/wilson_ids/wilson.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
@@ -126,8 +127,10 @@ private:
     void Handle(NKqp::TEvKqp::TEvCreateSessionResponse::TPtr& ev, const TActorContext& ctx) {
         const auto& record = ev->Get()->Record;
         if (record.GetResourceExhausted()) {
-            auto responseCode = grpc::StatusCode::RESOURCE_EXHAUSTED;
-            Request->ReplyWithRpcStatus(responseCode, record.GetError());
+            Request->ReplyWithRpcError(grpc::StatusCode::RESOURCE_EXHAUSTED, record.GetError(), {
+                .IssueCode = NYql::TIssuesIds::KIKIMR_TEMPORARILY_UNAVAILABLE,
+                .MinimalRetryDelay = TDuration::Seconds(1),
+            });
             Span.EndError("Resource exhausted");
             Die(ctx);
             return;

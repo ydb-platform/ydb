@@ -1,6 +1,7 @@
 #include "dsproxy_impl.h"
 #include "dsproxy_monactor.h"
 #include <ydb/core/base/feature_flags.h>
+#include <ydb/core/blobstorage/base/vdisk_sync_common.h>
 
 namespace NKikimr {
 
@@ -23,7 +24,7 @@ namespace NKikimr {
 
     void TBlobStorageGroupProxy::ScheduleDeadlineCheck() {
         DeadlineChecksStarted = true;
-        Schedule(DeadlineCheckInterval, new TEvCheckDeadlines(++DeadlineCheckGeneration));
+        Schedule(DeadlineCheckInterval, NActors::NewEvent<TEvCheckDeadlines>(++DeadlineCheckGeneration));
     }
 
     bool TBlobStorageGroupProxy::CanEnterDormant() const {
@@ -51,7 +52,7 @@ namespace NKikimr {
             Mon->ResetThroughput();
         }
         if (MonActor) {
-            Send(MonActor, new TEvSetProxyDormant(IsDormant));
+            Send(MonActor, NActors::NewEvent<TEvSetProxyDormant>(IsDormant));
         }
         if (!IsDormant && GroupStatUpdatesStarted) {
             ScheduleUpdateGroupStat();
@@ -78,7 +79,7 @@ namespace NKikimr {
         const TInstant now = TActivationContext::Now();
         std::multimap<TInstant, TActorId>::iterator it;
         for (it = DeadlineMap.begin(); it != DeadlineMap.end() && it->first <= now; ++it) {
-            TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvDeadline, 0, it->second, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvDeadline, 0, it->second, SelfId(), nullptr, 0));
             auto jt = ActiveRequests.find(it->second);
             Y_ABORT_UNLESS(jt != ActiveRequests.end());
             jt->second = {};
@@ -100,8 +101,59 @@ namespace NKikimr {
         }
     }
 
+    static bool IsValidReplicationGet(const TEvBlobStorage::TEvGet& get, const TBlobStorageGroupInfo& info) {
+        if (!get.ReplicationTarget || !get.ForceGroupGeneration || *get.ReplicationTarget >= info.GetTotalVDisksNum()
+                || get.GetHandleClass != NKikimrBlobStorage::AsyncRead || get.MustRestoreFirst || get.IsIndexOnly
+                || get.PhantomCheck || get.IsInternal || get.Decommission || get.VerifyKeepFlags || get.TabletId
+                || get.AcquireBlockedGeneration || get.ReaderTabletData || get.ForceBlockTabletData) {
+            return false;
+        }
+        if (const auto& replication = get.ReplicationQueues) {
+            if (!replication->Queues) {
+                return false;
+            }
+            const ui32 nodeId = TActivationContext::ActorSystem()->NodeId;
+            for (const auto& peer : info.GetVDisks()) {
+                if (peer.OrderNumber == *get.ReplicationTarget) {
+                    continue;
+                }
+                const auto it = replication->Queues->find(peer.VDiskIdShort);
+                if (it == replication->Queues->end() || !it->second || it->second.NodeId() != nodeId) {
+                    return false;
+                }
+            }
+        }
+        const auto target = info.GetVDiskId(*get.ReplicationTarget);
+        ui64 replyBytes = 0;
+        for (ui32 i = 0; i < get.QuerySize; ++i) {
+            const auto& query = get.Queries[i];
+            const auto& id = query.Id;
+            if (query.Shift || query.Size || !id || !id.BlobSize() || !id.PartId()
+                    || id.PartId() > info.Type.TotalPartCount() || !TErasureType::IsCrcModeValid(id.CrcMode())) {
+                return false;
+            }
+            const ui32 size = info.Type.PartSize(id);
+            replyBytes += size;
+            if (!size || replyBytes > MaxProtobufSize) {
+                return false;
+            }
+            const ui32 idx = info.GetIdxInSubgroup(target, id.Hash());
+            if (idx >= info.Type.BlobSubgroupSize() || !info.Type.PartFits(id.PartId(), idx)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     void TBlobStorageGroupProxy::HandleNormal(TEvBlobStorage::TEvGet::TPtr &ev) {
-        if (IsLimitedKeyless && !ev->Get()->PhantomCheck) {
+        const bool replication = ev->Get()->ReplicationTarget.has_value();
+        const auto& replicationQueues = ev->Get()->ReplicationQueues;
+        if ((replication || replicationQueues) && !IsValidReplicationGet(*ev->Get(), *Info)) {
+            ErrorDescription = "invalid replication part request";
+            HandleError(ev);
+            return;
+        }
+        if (IsLimitedKeyless && !ev->Get()->PhantomCheck && !replication) {
             ErrorDescription = "Created as LIMITED without keys. It happens when tenant keys are missing on the node.";
             HandleError(ev);
             return;
@@ -146,14 +198,25 @@ namespace NKikimr {
             resultSize.Init();
             for (ui32 queryIdx = 0; queryIdx < querySize; ++queryIdx) {
                 const TEvBlobStorage::TEvGet::TQuery &query = queries[queryIdx];
-                if (lastBlobId == query.Id && queryIdx != 0) {
+                if (!replication && query.Id.PartId()) {
+                    ErrorDescription = "GET requires a full blob ID";
+                    HandleError(ev);
+                    return;
+                }
+                if (lastBlobId.IsSameBlob(query.Id) && queryIdx != 0) {
                     continue;
                 }
                 lastBlobId = query.Id;
                 resultSize.AddAllPartsOfLogoBlob(Info->Type, query.Id);
                 differentBlobCount++;
             }
-            bool isSmall = !resultSize.IsOverflow() && querySize <= 10000;
+            const bool isSmall = !resultSize.IsOverflow() && querySize <= 10000;
+            // Keep all parts of a replication batch in one blackboard.
+            if (replication && !isSmall) {
+                ErrorDescription = "replication part request exceeds single GET limits";
+                HandleError(ev);
+                return;
+            }
 
             TMaybe<TGroupStat::EKind> kind;
             switch (ev->Get()->GetHandleClass) {
@@ -188,6 +251,8 @@ namespace NKikimr {
                             .EnableStorageRetroTraceGeneration = static_cast<bool>(Controls.EnableStorageRetroTraceGeneration.Update(TActivationContext::Now())),
                             .EnableStorageRetroTraceCollectionSlowRequests = static_cast<bool>(Controls.EnableStorageRetroTraceCollectionSlowRequests.Update(TActivationContext::Now())),
                             .EnableChecksumCalcAndValidationOnDsProxy = static_cast<bool>(Controls.EnableChecksumCalcAndValidationOnDsProxy.Update(TActivationContext::Now())),
+                            .ExternalRelevanceWatcher = replicationQueues
+                                ? std::optional(replicationQueues->RelevanceWatcher) : std::nullopt,
                         },
                         .NodeLayout = TNodeLayoutInfoPtr(NodeLayoutInfo),
                         .AccelerationParams = GetAccelerationParams(),
@@ -233,8 +298,7 @@ namespace NKikimr {
         Mon->CountPutEvent(bytes);
 
         auto replyError = [&](TString errorReason) {
-            std::unique_ptr<TEvBlobStorage::TEvPutResult> result(
-                    new TEvBlobStorage::TEvPutResult(NKikimrProto::ERROR, ev->Get()->Id, 0, GroupId, 0.f));
+            auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvPutResult>(NKikimrProto::ERROR, ev->Get()->Id, 0, GroupId, 0.f);
             result->ErrorReason = errorReason;
             result->ExecutionRelay = std::move(ev->Get()->ExecutionRelay);
             YDB_LOG_ERROR_COMP(NKikimrServices::BS_PROXY, "HandleNormal",
@@ -516,6 +580,14 @@ namespace NKikimr {
     }
 
     void TBlobStorageGroupProxy::HandleNormal(TEvBlobStorage::TEvCollectGarbage::TPtr &ev) {
+        // Cleanup may arrive through a restart after the group has been restored. Piles receive a generation
+        // fence from the bridge proxy, which owns the decommit state and the depot binding.
+        if (const auto& msg = *ev->Get(); msg.Decommission && (!msg.ForceGroupGeneration || !msg.DecommissionTabletId ||
+                (!Info->GetBridgeProxyGroupId() && (Info->DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::IN_PROGRESS ||
+                    msg.DecommissionTabletId != Info->BlobDepotId)))) {
+            ErrorDescription = "obsolete decommission cleanup";
+            return HandleError(ev);
+        }
         EnsureMonitoring(ev->Get()->IsMonitored);
 
         if (!ev->Get()->IsMultiCollectAllowed || ev->Get()->PerGenerationCounterStepSize() == 1) {
@@ -718,8 +790,8 @@ namespace NKikimr {
                     }
                 };
 
-                if (InlinePileBridgeProxyId) {
-                    // requests batched before the bridge proxy was put in front of us go to the actor in front of the
+                if (InlinePileBridgeProxyId || IsBlobDepotProxy) {
+                    // requests batched before the outer proxy was put in front of us go to the actor in front of the
                     // group, just like the ones handled by HandleWork
                     auto& queue = batchedPuts.Queue;
                     const auto newEnd = std::remove_if(queue.begin(), queue.end(), [&](auto& ev) {
@@ -806,7 +878,7 @@ namespace NKikimr {
 
     void TBlobStorageGroupRequestActor::Registered(TActorSystem *as, const TActorId& parentId) {
         ProxyActorId = parentId;
-        as->Send(new IEventHandle(TEvents::TSystem::Bootstrap, 0, SelfId(), parentId, nullptr, 0));
+        as->Send(IEventHandle::Create(TEvents::TSystem::Bootstrap, 0, SelfId(), parentId, nullptr, 0));
         TActor::Registered(as, parentId);
     }
 
@@ -885,7 +957,7 @@ namespace NKikimr {
                 return done(NKikimrProto::ERROR, "incorrect RecentGroup for RACE response");
             }
             RacingGeneration = Max(RacingGeneration, vdiskId.GroupGeneration);
-            Send(nodeWardenId, new TEvBlobStorage::TEvUpdateGroupInfo(vdiskId.GroupID, vdiskId.GroupGeneration,
+            Send(nodeWardenId, NActors::NewEvent<TEvBlobStorage::TEvUpdateGroupInfo>(vdiskId.GroupID, vdiskId.GroupGeneration,
                 group ? std::make_optional(*group) : std::nullopt));
         }
 
@@ -919,7 +991,7 @@ namespace NKikimr {
             }
             ++*Mon->NodeMon->RestartHisto[Min<size_t>(Mon->NodeMon->RestartHisto.size() - 1, RestartCounter)];
             const TActorId& proxyId = MakeBlobStorageProxyID(Info->GroupID);
-            TActivationContext::Send(new IEventHandle(nodeWardenId, Source, q.release(), 0, Cookie, &proxyId, Span.GetTraceId()));
+            TActivationContext::Send(IEventHandle::Create(nodeWardenId, Source, q.release(), 0, Cookie, &proxyId, Span.GetTraceId()));
         }
         PassAway();
         return true;
@@ -1040,7 +1112,7 @@ namespace NKikimr {
 
     void TBlobStorageGroupRequestActor::SendLatencyReport() {
         if (Latency.Count) {
-            SendToProxy(std::make_unique<TEvLatencyReport>(Latency));
+            SendToProxy(NActors::MakeEventUnique<TEvLatencyReport>(Latency));
             Latency.Count = 0;
         }
     }
@@ -1053,12 +1125,12 @@ namespace NKikimr {
         Y_ABORT_UNLESS(!std::exchange(Dead, true));
         GetActiveCounter()->Dec();
         if (DoSendDeathNote) {
-            SendToProxy(std::make_unique<TEvDeathNote>(Responsiveness, Latency));
+            SendToProxy(NActors::MakeEventUnique<TEvDeathNote>(Responsiveness, Latency));
         } else {
             SendLatencyReport();
         }
         for (auto& [nodeId, sessionId] : NodeSubscriptions) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0,
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0,
                 sessionId ?: TActivationContext::InterconnectProxy(nodeId), SelfId(), nullptr, 0));
         }
         TActor::PassAway();
@@ -1113,7 +1185,7 @@ namespace NKikimr {
         }
 
         if (timeStats) {
-            SendToProxy(std::make_unique<TEvTimeStats>(std::move(*timeStats)));
+            SendToProxy(NActors::MakeEventUnique<TEvTimeStats>(std::move(*timeStats)));
         }
 
         if (Latency.Kind) {
@@ -1182,7 +1254,8 @@ namespace NKikimr {
         Mon->CountEvent(GetRequestType(), ev, type);
     }
 
-    void TBlobStorageGroupRequestActor::SendToQueue(std::unique_ptr<IEventBase> event, ui64 cookie, bool timeStatsEnabled) {
+    void TBlobStorageGroupRequestActor::SendToQueue(std::unique_ptr<IEventBase> event, ui64 cookie, bool timeStatsEnabled,
+            const TReplicationQueues* replicationQueues) {
         const ui32 type = event->Type();
 
         CountEvent(event.get(), type);
@@ -1263,8 +1336,15 @@ namespace NKikimr {
             default: Y_ABORT_S("unexpected VDisk request Type# " << Sprintf("0x%08" PRIx32, type));
         }
 
-        GroupQueues->Send(*this, Info->GetTopology(), std::move(event), cookie, userChecksumming, Span.GetTraceId(),
-            vdiskId, queueId);
+        if (replicationQueues) {
+            Y_DEBUG_ABORT_UNLESS(type == TEvBlobStorage::EvVGet && queueId == NKikimrBlobStorage::GetAsyncRead);
+            // The VDisk scheduler can stop its queues independently of the group proxy.
+            Send(replicationQueues->Queues->at(TVDiskIdShort(vdiskId)), std::move(event),
+                IEventHandle::FlagTrackDelivery, cookie, Span.GetTraceId());
+        } else {
+            GroupQueues->Send(*this, Info->GetTopology(), std::move(event), cookie, userChecksumming, Span.GetTraceId(),
+                vdiskId, queueId);
+        }
         ++RequestsInFlight;
     }
 
@@ -1308,7 +1388,7 @@ namespace NKikimr {
 
     void TBlobStorageGroupProxy::Handle(TEvGetQueuesInfo::TPtr ev) {
         ui32 groupSize = Info->GetTotalVDisksNum();
-        std::unique_ptr<TEvQueuesInfo> res = std::make_unique<TEvQueuesInfo>(groupSize);
+        std::unique_ptr<TEvQueuesInfo> res = NActors::MakeEventUnique<TEvQueuesInfo>(groupSize);
         if (Sessions && Sessions->GroupQueues) {
             for (ui32 orderNum = 0; orderNum < groupSize; ++orderNum) {
                 TGroupQueues::TVDisk* vdisk = Sessions->GroupQueues->DisksByOrderNumber[orderNum];

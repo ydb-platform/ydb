@@ -9,6 +9,7 @@
 #include <ydb/library/yql/providers/dq/expr_nodes/dqs_expr_nodes.h>
 #include <yql/essentials/core/dq_integration/yql_dq_integration.h>
 #include <ydb/library/yql/dq/comp_nodes/type_utils.h>
+#include <ydb/library/yql/dq/type_ann/dq_native_aggregation.h>
 #include <yql/essentials/minikql/mkql_node_builder.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <type_traits>
@@ -222,6 +223,8 @@ THashJoinKind ParseHashJoinKind(const TExprNode& joinKindNode) {
         return {NMiniKQL::EJoinKind::Inner};
     } else if (joinKindStr == "Left") {
         return {NMiniKQL::EJoinKind::Left};
+    } else if (joinKindStr == "Full") {
+        return {NMiniKQL::EJoinKind::Full};
     } else if (joinKindStr == "LeftSemi") {
         return {NMiniKQL::EJoinKind::LeftSemi};
     } else if (joinKindStr == "LeftOnly") {
@@ -259,6 +262,10 @@ NMiniKQL::TBlockHashJoinSettings ParseHashJoinSettings(const TExprNode& settings
             if (setting->Child(1)->Content() == "Left") {
                 settings.BuildSide = NMiniKQL::EBuildSide::Left;
             }
+        } else if (name == "LeftAny") {
+            NMiniKQL::AddAnyJoinSide(settings.Any, NMiniKQL::EAnyJoinSettings::Left);
+        } else if (name == "RightAny") {
+            NMiniKQL::AddAnyJoinSide(settings.Any, NMiniKQL::EAnyJoinSettings::Right);
         } else if (name == NMiniKQL::EqualNullsSettingName) {
             settings.EqualNullsKeys.push_back(ParseHashJoinKeyIndex(*setting->Child(1), name, keyCount));
         } else if (name == NMiniKQL::MarkKeysSettingName) {
@@ -352,6 +359,12 @@ const TKikimrTableMetadata& TKqlCompileContext::GetTableMeta(const TKqpTable& ta
     return meta;
 }
 
+TTableId TKqlCompileContext::GetScanTableId(const TKqpTable& table) const {
+    // The scan callable reads its task's input by callable ID. The physical stage
+    // routes the scan. Preserve the legacy tuple ABI without baking a bound table into bytecode.
+    return TablesData_->IsBoundPath(table.Path()) ? TTableId{} : MakeTableId(table);
+}
+
 TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext& ctx, TTypeAnnotationContext& typesCtx) {
     auto compiler = MakeIntrusive<NCommon::TMkqlCommonCallableCompiler>();
 
@@ -372,7 +385,7 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
             const auto& tableMeta = ctx.GetTableMeta(readTable.Table());
             auto keyRange = MakeKeyRange(readTable, ctx, buildCtx);
 
-            auto result = ctx.PgmBuilder().KqpWideReadTable(MakeTableId(readTable.Table()), keyRange,
+            auto result = ctx.PgmBuilder().KqpWideReadTable(ctx.GetScanTableId(readTable.Table()), keyRange,
                 GetKqpColumns(tableMeta, readTable.Columns(), true));
 
             return result;
@@ -388,7 +401,7 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
             TKqpKeyRanges ranges = MakeComputedKeyRanges(readTableRanges, ctx, buildCtx);
 
             return ctx.PgmBuilder().KqpWideReadTableRanges(
-                MakeTableId(readTableRanges.Table()),
+                ctx.GetScanTableId(readTableRanges.Table()),
                 ranges,
                 GetKqpColumns(tableMeta, readTableRanges.Columns(), true),
                 nullptr
@@ -417,7 +430,7 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
             // We anyway move to explicit sources as external nodes in KQP program, so all the information
             // about read settings will be passed in a side channel, not the program.
             auto result = ctx.PgmBuilder().KqpWideReadTableRanges(
-                MakeTableId(readTable.Table()),
+                ctx.GetScanTableId(readTable.Table()),
                 ranges,
                 GetKqpColumns(tableMeta, readTable.Columns(), true),
                 returnType
@@ -448,7 +461,7 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
             // We anyway move to explicit sources as external nodes in KQP program, so all the information
             // about read settings will be passed in a side channel, not the program.
             auto result = ctx.PgmBuilder().KqpBlockReadTableRanges(
-                MakeTableId(readTable.Table()),
+                ctx.GetScanTableId(readTable.Table()),
                 ranges,
                 GetKqpColumns(tableMeta, readTable.Columns(), true),
                 returnType
@@ -495,6 +508,10 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
 
     compiler->AddCallable(TDqPhyHashCombine::CallableName(), [&ctx](const TExprNode& node, TMkqlBuildContext& buildCtx) {
         TDqPhyHashCombine hc(&node);
+        TDqNativeAggregationParams native;
+        TString metadataError;
+        YQL_ENSURE(NDq::ParseNativeAggregationMetadata(node, native, metadataError), "" << metadataError);
+        native = NDq::FilterNativeAggregations(node, native);
         const auto flow = MkqlBuildExpr(*node.Child(0U), buildCtx);
         i64 memLimit = 0LL;
         const bool isAggregate = !TryFromString<i64>(node.Child(1U)->Content(), memLimit);
@@ -518,9 +535,9 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
         if (isAggregate) {
             const auto initLambda = node.Child(3U);
             const bool isStatePersistable = initLambda->GetTypeAnn()->IsPersistable();
-            return ctx.PgmBuilder().DqHashAggregate(flow, isStatePersistable, keyExtractor, init, update, finish);
+            return ctx.PgmBuilder().DqHashAggregate(flow, isStatePersistable, keyExtractor, init, update, finish, native);
         } else {
-            return ctx.PgmBuilder().DqHashCombine(flow, memLimit, keyExtractor, init, update, finish);
+            return ctx.PgmBuilder().DqHashCombine(flow, memLimit, keyExtractor, init, update, finish, native);
         }
     });
 

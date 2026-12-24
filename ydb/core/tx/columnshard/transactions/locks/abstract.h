@@ -84,22 +84,13 @@ public:
 
 class ITxEventWriter {
 protected:
-    virtual bool DoCheckInteraction(
-        const ui64 selfLockId, TInteractionsContext& context, TTxConflicts& conflicts, TTxConflicts& notifications) const = 0;
     virtual std::shared_ptr<ITxEvent> DoBuildEvent() = 0;
 
 public:
     ITxEventWriter() = default;
     virtual ~ITxEventWriter() = default;
 
-    bool CheckInteraction(const ui64 selfLockId, TInteractionsContext& context, TTxConflicts& conflicts, TTxConflicts& notifications) const {
-        TTxConflicts conflictsResult;
-        TTxConflicts notificationsResult;
-        const bool result = DoCheckInteraction(selfLockId, context, conflictsResult, notificationsResult);
-        std::swap(conflictsResult, conflicts);
-        std::swap(notificationsResult, notifications);
-        return result;
-    }
+    virtual TTxConflicts GetConflicts(ui64 selfLockId, const TInteractionsContext& context) const = 0;
 
     std::shared_ptr<ITxEvent> BuildEvent() {
         return DoBuildEvent();

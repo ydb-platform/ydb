@@ -1,0 +1,11 @@
+{% extends '//builtin/nix.ym' %}
+
+{% block current_version %}3.12.0{% endblock %}
+
+{% block peerdir_policy %}
+PEERDIR_FROM_POLICY(
+    ALLOW
+    kikimr/serverless_proxy/ut
+    sdg
+)
+{% endblock %}

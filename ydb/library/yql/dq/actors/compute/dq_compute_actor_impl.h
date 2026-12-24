@@ -224,9 +224,19 @@ protected:
         NWilson::TTraceId traceId = {},
         TIntrusivePtr<NActors::TProtoArenaHolder> arena = nullptr,
         const TGUCSettings::TPtr& GUCSettings = nullptr)
+        : TDqComputeActorBase(executerId, txId, TDqTaskSettings(task, std::move(arena)), std::move(asyncIoFactory),
+            functionRegistry, settings, memoryLimits, ownMemoryQuota, passExceptions, taskCounters, std::move(traceId), GUCSettings)
+    {}
+
+    TDqComputeActorBase(const NActors::TActorId& executerId, const TTxId& txId, TDqTaskSettings&& task,
+        IDqAsyncIoFactory::TPtr asyncIoFactory,
+        const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
+        const TComputeRuntimeSettings& settings, const TComputeMemoryLimits& memoryLimits,
+        bool ownMemoryQuota, bool passExceptions, const ::NMonitoring::TDynamicCounterPtr& taskCounters,
+        NWilson::TTraceId traceId, const TGUCSettings::TPtr& GUCSettings = nullptr)
         : ExecuterId(executerId)
         , TxId(txId)
-        , Task(task, std::move(arena))
+        , Task(std::move(task))
         , CoreRuntimeSettings(DeserializeRuntimeSettingsFromProto(Task.GetProgram().GetRuntimeSettings()))
         , RuntimeSettings(settings)
         , MemoryLimits(memoryLimits)
@@ -2047,7 +2057,9 @@ protected:
         NDqProto::TWatermark watermark;
         NDqProto::TCheckpoint checkpoint;
 
-        const ui64 dataSize = !outputInfo.Finished ? sink->Pop(dataBatch, bytes) : 0;
+        // Row capacity limits data only. Control records can still be popped at the head of the queue.
+        const ui64 freeRows = outputInfo.AsyncOutput->GetFreeRows();
+        const ui64 dataSize = !outputInfo.Finished && freeRows ? sink->Pop(dataBatch, bytes, freeRows) : 0;
         const bool hasWatermark = sink->Pop(watermark);
         const bool hasCheckpoint = sink->Pop(checkpoint);
         if (!dataSize && !hasCheckpoint) {

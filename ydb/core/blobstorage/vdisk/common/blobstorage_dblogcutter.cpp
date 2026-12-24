@@ -53,7 +53,7 @@ namespace NKikimr {
         }
 
         void ScheduleActivity(const TActorContext &ctx, const TDuration &timeout) {
-            ctx.Schedule(timeout, new TEvents::TEvWakeup(), nullptr);
+            ctx.Schedule(timeout, NActors::NewEvent<TEvents::TEvWakeup>(), nullptr);
         }
 
         void Handle(NPDisk::TEvLogResult::TPtr &ev, const TActorContext &ctx) {
@@ -61,7 +61,7 @@ namespace NKikimr {
 
             WriteInProgress = false;
             if (LogCutterCtx.NotifyId) {
-                ctx.Send(LogCutterCtx.NotifyId, new TEvRecoveryLogCutDone(FirstLsnToKeepLastWritten));
+                ctx.Send(LogCutterCtx.NotifyId, NActors::NewEvent<TEvRecoveryLogCutDone>(FirstLsnToKeepLastWritten));
             }
             Process(ctx);
         }
@@ -146,7 +146,7 @@ namespace NKikimr {
                 TLsnSeg seg = LogCutterCtx.LsnMngr->AllocLsnForLocalUse();
                 ui8 signature = TLogSignature::SignatureHullCutLog;
                 ctx.Send(LogCutterCtx.LoggerId,
-                    new NPDisk::TEvLog(LogCutterCtx.PDiskCtx->Dsk->Owner,
+                    NActors::NewEvent<NPDisk::TEvLog>(LogCutterCtx.PDiskCtx->Dsk->Owner,
                         LogCutterCtx.PDiskCtx->Dsk->OwnerRound, signature, commitRec, TRcBuf(), seg, nullptr,
                         TWriteSource::LogCutterCutLog,
                         NPDisk::TEvLog::TCallback()));
@@ -189,7 +189,7 @@ namespace NKikimr {
             }
             str << "\n";
 
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), TDbMon::LogCutterId));
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), TDbMon::LogCutterId));
         }
 
         void HandlePoison(TEvents::TEvPoisonPill::TPtr &ev, const TActorContext &ctx) {

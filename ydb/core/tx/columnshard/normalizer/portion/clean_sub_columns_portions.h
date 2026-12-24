@@ -11,7 +11,7 @@ class TTablesManager;
 
 namespace NKikimr::NOlap::NNormalizer::NCleanSubColumnsPortions {
 
-class TCleanSubColumnsPortionsNormalizer: public TPortionsNormalizerBase {
+class TCleanSubColumnsPortionsNormalizer: public TPortionsRemovalNormalizer {
 public:
     static TString GetClassNameStatic() {
         return "CleanSubColumnsPortions";
@@ -33,20 +33,10 @@ public:
         return GetClassNameStatic();
     }
 
-    TCleanSubColumnsPortionsNormalizer(const TNormalizationController::TInitContext& info)
-        : TPortionsNormalizerBase(info)
-    {
-    }
-
-    virtual std::set<ui32> GetColumnsFilter(const ISnapshotSchema::TPtr& /*schema*/) const override {
-        return {};
-    }
+    using TPortionsRemovalNormalizer::TPortionsRemovalNormalizer;
 
     virtual INormalizerTask::TPtr BuildTask(
         std::vector<TPortionDataAccessor>&& portions, std::shared_ptr<THashMap<ui64, ISnapshotSchema::TPtr>> schemas) const override;
-    virtual TConclusion<bool> DoInitImpl(const TNormalizationController& controller, NTabletFlatExecutor::TTransactionContext& txc) override;
-
-    virtual bool CheckPortion(const NColumnShard::TTablesManager& tablesManager, const TPortionDataAccessor& portionInfo) const override;
 };
 
 }   // namespace NKikimr::NOlap::NNormalizer::NCleanSubColumnsPortions

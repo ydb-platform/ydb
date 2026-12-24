@@ -110,7 +110,7 @@ namespace NKikimr {
             IEventBase* event,
             ui32 eventType) {
             const ui64 before = runtime.GetCounter(eventType);
-            runtime.Send(new IEventHandle(skeletonFrontId, edgeActor, event));
+            runtime.Send(IEventHandle::Create(skeletonFrontId, edgeActor, event));
             if (runtime.GetCounter(eventType) == before) {
                 DispatchUntil(runtime, skeletonFrontId, eventType);
             }
@@ -195,7 +195,7 @@ namespace NKikimr {
                 runtime,
                 skeletonFrontId,
                 edgeActor,
-                new TEvFrontRecoveryStatus(
+                NActors::NewEvent<TEvFrontRecoveryStatus>(
                     phase,
                     NKikimrProto::OK,
                     MakePDiskParams(),
@@ -209,7 +209,7 @@ namespace NKikimr {
                 runtime,
                 skeletonFrontId,
                 edgeActor,
-                new TEvTimeToUpdateStats,
+                NActors::NewEvent<TEvTimeToUpdateStats>(),
                 TEvBlobStorage::EvTimeToUpdateStats);
         }
 
@@ -321,7 +321,7 @@ namespace NKikimr {
                 put->GetBufferBytes(),
                 1,
                 status == NKikimrProto::OK ? TString() : TString("test error"));
-            std::unique_ptr<IEventHandle> resultHandle = std::make_unique<IEventHandle>(
+            std::unique_ptr<IEventHandle> resultHandle = IEventHandle::CreateUnique(
                 putHandle->Sender,
                 env.SkeletonId,
                 result.release());
@@ -330,7 +330,7 @@ namespace NKikimr {
                 env.Runtime,
                 env.SkeletonFrontId,
                 env.SkeletonId,
-                new TEvVDiskRequestCompleted(msgCtx, std::move(resultHandle)),
+                NActors::NewEvent<TEvVDiskRequestCompleted>(msgCtx, std::move(resultHandle)),
                 TEvBlobStorage::EvVDiskRequestCompleted);
 
             auto completed = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVPutResult>(
@@ -457,7 +457,7 @@ namespace NKikimr {
                 env.Runtime,
                 env.SkeletonFrontId,
                 env.EdgeActor,
-                new TEvPDiskErrorStateChange(NKikimrProto::CORRUPTED, 0, "test error"),
+                NActors::NewEvent<TEvPDiskErrorStateChange>(NKikimrProto::CORRUPTED, 0, "test error"),
                 TEvBlobStorage::EvPDiskErrorStateChange);
 
             auto result = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVPutResult>(env.EdgeActor, TDuration::Seconds(1));

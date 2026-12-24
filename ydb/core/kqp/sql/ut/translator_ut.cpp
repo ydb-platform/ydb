@@ -21,6 +21,45 @@ namespace NKikimr::NKqp {
     } // namespace
 
     Y_UNIT_TEST_SUITE(KqpSqlTranslator) {
+        Y_UNIT_TEST(LeadingTableBindings) {
+            struct TCase {
+                TStringBuf Query;
+                TStringBuf Value;
+                TStringBuf Rest;
+            };
+            for (const auto& c : std::initializer_list<TCase>{
+                     // ydb_fdw sends the remaining settings on the same line.
+                     {"PRAGMA ydb.TableBindings = '{\"version\":1}'; PRAGMA TablePathPrefix = '/Root';\nSELECT 1",
+                      "{\"version\":1}", " PRAGMA TablePathPrefix = '/Root';\nSELECT 1"},
+                     // Only the binding statement is parsed, even if the rest is not valid SQL.
+                     {"PRAGMA ydb.TableBindings = '{}'; SELECT 'unfinished", "{}", " SELECT 'unfinished"},
+                     {"pragma YDB.table_bindings='{}';\r\nSELECT 1", "{}", "\r\nSELECT 1"},
+                     {"/* bindings */ PRAGMA kikimr.TableBindings = \"{\\\"a\\\":\\\"b'c;\\\"}\"; -- note\nSELECT 1",
+                      "{\"a\":\"b'c;\"}", " -- note\nSELECT 1"},
+                 }) {
+                const auto actual = SplitTableBindings(c.Query);
+                UNIT_ASSERT_C(actual, c.Query);
+                UNIT_ASSERT_VALUES_EQUAL(actual->Value, c.Value);
+                UNIT_ASSERT_VALUES_EQUAL(actual->Rest, c.Rest);
+            }
+            for (const auto* query : {
+                     "PRAGMA ydb.TableBindings = '{}'",
+                     "PRAGMA ydb.TableBindings = '{}' -- ;\nSELECT 1",
+                     "PRAGMA ydb.TablePathPrefix = '/Root'; SELECT 1",
+                     "PRAGMA TableBindings = '{}'; SELECT 1",
+                     "PRAGMA yt.TableBindings = '{}'; SELECT 1",
+                     "PRAGMA ydb.TableBindings = '{}'u; SELECT 1",
+                     "EXPLAIN PRAGMA ydb.TableBindings = '{}'; SELECT 1",
+                     "PRAGMA TablePathPrefix = '/Root'; PRAGMA ydb.TableBindings = '{}'; SELECT 1",
+                     "SELECT 1; PRAGMA ydb.TableBindings = '{}';",
+                     "PRAGMA ydb.TableBindings = '{}; SELECT 1",
+                     "--!ansi_lexer\nPRAGMA ydb.TableBindings = '{}'; SELECT 1",
+                     "--!syntax_pg\nPRAGMA ydb.TableBindings = '{}'; SELECT 1",
+                 }) {
+                UNIT_ASSERT_C(!SplitTableBindings(query), query);
+            }
+        }
+
         Y_UNIT_TEST(ScalarRemoteEmbedderAliases) {
             NSQLTranslation::TTranslators translators(nullptr, MakeKqpSqlV1Translator(false), nullptr);
             const auto settings = MakeSettings();

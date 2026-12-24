@@ -40,7 +40,7 @@ namespace NKikimr::NStorage {
             vdiskRunning = true;
             vdisk.ShutdownActorId = vdisk.RuntimeData->ActorId;
             vdisk.TIntrusiveListItem<TVDiskRecord, TGroupRelationTag>::Unlink();
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, vdisk.RuntimeData->ActorId, {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, vdisk.RuntimeData->ActorId, {}, nullptr, 0));
             vdisk.RuntimeData.reset();
         }
 
@@ -687,7 +687,7 @@ namespace NKikimr::NStorage {
                 auto info = MakeIntrusive<TBlobStorageGroupInfo>(runtime.GroupInfo, donorId, TActorId());
                 info->GroupSizeInUnits = vdisk.GetGroupSizeInUnits();
                 runtime.GroupInfo = std::move(info);
-                Send(runtime.ServiceId, new TEvVGenerationChange(donorId, runtime.GroupInfo));
+                Send(runtime.ServiceId, NActors::NewEvent<TEvVGenerationChange>(donorId, runtime.GroupInfo));
             }
         }
     }
@@ -738,15 +738,16 @@ namespace NKikimr::NStorage {
         slay.Round = round;
 
         Send(MakeBlobStoragePDiskID(vslotId.NodeId, vslotId.PDiskId),
-            new NPDisk::TEvSlay(slay.VDiskId, round, vslotId.PDiskId, vslotId.VDiskSlotId));
+            NActors::NewEvent<NPDisk::TEvSlay>(slay.VDiskId, round, vslotId.PDiskId, vslotId.VDiskSlotId));
         Schedule(slay.RetryDelay,
-            new TEvPrivate::TEvRetrySlay(vslotId.NodeId, vslotId.PDiskId, vslotId.VDiskSlotId, round,
+            NActors::NewEvent<TEvPrivate::TEvRetrySlay>(vslotId.NodeId, vslotId.PDiskId, vslotId.VDiskSlotId, round,
                 TEvPrivate::TEvRetrySlay::EReason::UNCONFIRMED));
         slay.RetryDelay = Min(slay.RetryDelay * 2, TDuration::Minutes(1));
     }
 
     void TNodeWarden::Handle(TEvBlobStorage::TEvAskRestartVDisk::TPtr ev) {
-        const auto& [pDiskId, vDiskId] = *ev->Get();
+        const auto pDiskId = ev->Get()->PDiskId;
+        const auto& vDiskId = ev->Get()->VDiskId;
         const auto nodeId = SelfId().NodeId();  // Skeleton and NodeWarden are on the same node
         TVSlotId slotId(nodeId, pDiskId, 0);
 
@@ -774,8 +775,8 @@ namespace NKikimr::NStorage {
             if (vdisk.WhiteboardVDiskId) {
                 NKikimrBlobStorage::TVSlotId id;
                 vslotId.Serialize(&id);
-                Send(WhiteboardId, new NNodeWhiteboard::TEvWhiteboard::TEvVDiskDropDonors(*vdisk.WhiteboardVDiskId,
-                    vdisk.WhiteboardInstanceGuid, {id}));
+                Send(WhiteboardId, NActors::NewEvent<NNodeWhiteboard::TEvWhiteboard::TEvVDiskDropDonors>(*vdisk.WhiteboardVDiskId,
+                    vdisk.WhiteboardInstanceGuid, std::vector<NKikimrBlobStorage::TVSlotId>{id}));
             }
         }
     }
@@ -815,7 +816,7 @@ namespace NKikimr::NStorage {
         currentInfo = newInfo;
         const TVDiskID newVDiskId = currentInfo->GetVDiskId(orderNumber);
         vdisk.WhiteboardVDiskId.emplace(newVDiskId);
-        Send(vdiskServiceId, new TEvVGenerationChange(newVDiskId, currentInfo));
+        Send(vdiskServiceId, NActors::NewEvent<TEvVGenerationChange>(newVDiskId, currentInfo));
     }
 
 } // NKikimr::NStorage

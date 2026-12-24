@@ -41,7 +41,7 @@ void ConfigureSocket(SOCKET socket, TErrorCode closeOnExecErrorCode = NRpc::EErr
         int result = fcntl(socket, F_SETFL, flags | O_NONBLOCK);
         if (result != 0) {
             auto lastError = LastSystemError();
-            SafeClose(socket, false);
+            SafeClose(socket, /*ignoreBadFD*/ false);
             THROW_ERROR_EXCEPTION(
                 NRpc::EErrorCode::TransportError,
                 "Failed to enable nonblocking mode")
@@ -54,7 +54,7 @@ void ConfigureSocket(SOCKET socket, TErrorCode closeOnExecErrorCode = NRpc::EErr
         int result = fcntl(socket, F_SETFD, flags | FD_CLOEXEC);
         if (result != 0) {
             auto lastError = LastSystemError();
-            SafeClose(socket, false);
+            SafeClose(socket, /*ignoreBadFD*/ false);
             THROW_ERROR_EXCEPTION(
                 closeOnExecErrorCode,
                 "Failed to enable close-on-exec mode")

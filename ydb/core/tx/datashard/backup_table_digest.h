@@ -10,6 +10,9 @@ namespace NKikimr::NDataShard {
 
 // Match CHECKSUM TABLE's logical projection while retaining the full backup row
 inline bool IsExcludedFromBackupDigest(TStringBuf name) {
+    if (name == NTableIndex::NFulltext::RowIdColumn) {
+        return false;
+    }
     if (name.StartsWith("_yql_") || name.StartsWith(NTableIndex::NFulltext::RowIdColumn)) {
         return true;
     }

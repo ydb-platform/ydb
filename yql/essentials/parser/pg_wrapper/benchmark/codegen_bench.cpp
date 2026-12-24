@@ -218,11 +218,9 @@ void PgFuncImpl(benchmark::State& benchmarkState, EKernelFlavor flavor, bool con
     arrow::compute::ExecBatch batch(std::move(batchArgs), N);
 
     for (auto _ : benchmarkState) {
-        for (size_t count = 0; count < (fixed ? 10000 : 1000); ++count) {
-            arrow::Datum res;
-            ARROW_OK(execFunc(&kernelCtx, batch, &res));
-            Y_ENSURE(res.length() == N);
-        }
+        arrow::Datum res;
+        ARROW_OK(execFunc(&kernelCtx, batch, &res));
+        Y_ENSURE(res.length() == N);
     }
 }
 

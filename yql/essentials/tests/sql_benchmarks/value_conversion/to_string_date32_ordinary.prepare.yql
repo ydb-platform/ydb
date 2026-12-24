@@ -1,0 +1,5 @@
+SELECT
+    Unwrap(CAST('2000-03-15' AS Date32)) AS operand
+FROM
+    Input
+;

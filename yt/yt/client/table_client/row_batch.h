@@ -14,7 +14,9 @@ namespace NYT::NTableClient {
 struct TRowBatchDataWeights
 {
     //! Exact logical weights, including the base weight of one per row.
+    //! Contains one entry per batch row; consumers trust the producer's weights.
     TRange<i64> RowWeights;
+    //! Largest referenced value weight, excluding the per-row base weight.
     i64 MaxValueWeight = 0;
 };
 
@@ -216,6 +218,11 @@ struct IUnversionedColumnarRowBatch
 DEFINE_REFCOUNTED_TYPE(IUnversionedColumnarRowBatch)
 
 ////////////////////////////////////////////////////////////////////////////////
+
+//! Validates the range and buffers supported for writing: a dense column or a single dictionary layer.
+void ValidateColumnForWrite(
+    const IUnversionedColumnarRowBatch::TColumn& column,
+    i64 rowCount);
 
 //! Reads a scalar from a dense column or a single dictionary layer over dense values.
 //! |index| is relative to the column start; returned strings borrow the column buffers.

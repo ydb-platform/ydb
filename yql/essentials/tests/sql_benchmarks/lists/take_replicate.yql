@@ -1,0 +1,5 @@
+SELECT
+    ListTake(ListReplicate(item, 8ul), 2ul) AS value
+FROM
+    Input
+;

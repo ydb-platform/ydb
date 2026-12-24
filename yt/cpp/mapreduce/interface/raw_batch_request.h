@@ -66,7 +66,7 @@ public:
         const TYPath& linkPath,
         const TLinkOptions& options = {}) = 0;
 
-    virtual ::NThreading::TFuture<TLockId> Lock(
+    virtual ::NThreading::TFuture<TRawLockResult> Lock(
         const TTransactionId& transaction,
         const TYPath& path,
         ELockMode mode,

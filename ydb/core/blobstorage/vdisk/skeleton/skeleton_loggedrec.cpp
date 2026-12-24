@@ -163,7 +163,7 @@ namespace NKikimr {
         hull.AddHugeLogoBlob(ctx, genId, msg->Ingress, msg->HugeBlob, Seg.Point());
         // notify huge keeper
         if (msg->HugeBlob != TDiskPart()) {
-            ctx.Send(HugeKeeperId, new TEvHullHugeBlobLogged(msg->WriteId, msg->HugeBlob, Seg.Point(), true));
+            ctx.Send(HugeKeeperId, NActors::NewEvent<TEvHullHugeBlobLogged>(msg->WriteId, msg->HugeBlob, Seg.Point(), true));
         }
 
         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_VDISK_PUT, "TEvVPut: false",
@@ -312,7 +312,7 @@ namespace NKikimr {
     void TLoggedRecPhantoms::Replay(THull &hull, const TActorContext &ctx) {
         TEvDetectedPhantomBlob *msg = OrigEv->Get();
         hull.CollectPhantoms(ctx, msg->Phantoms, Seg);
-        TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvDetectedPhantomBlobCommitted, 0, OrigEv->Sender, {},
+        TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvDetectedPhantomBlobCommitted, 0, OrigEv->Sender, {},
             nullptr, OrigEv->Cookie));
     }
 
@@ -353,7 +353,7 @@ namespace NKikimr {
     void TLoggedRecAddBulkSst::Replay(THull &hull, const TActorContext &ctx) {
         hull.AddBulkSst(ctx, OrigEv->Get()->Essence, Seg);
         const auto& vCtx = hull.GetHullCtx()->VCtx;
-        SendVDiskResponse(ctx, OrigEv->Sender, new TEvAddBulkSstResult, OrigEv->Cookie, vCtx, {});
+        SendVDiskResponse(ctx, OrigEv->Sender, NActors::NewEvent<TEvAddBulkSstResult>(), OrigEv->Cookie, vCtx, {});
     }
 
     ///////////////////////////////////////////////////////////////////////////////////////////////////////

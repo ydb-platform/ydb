@@ -1,0 +1,8 @@
+$padding = EvaluateExpr(Unwrap(ListConcat(ListReplicate('abcdefghijklmnop', 16u))));
+$payload = ($rowIndex) -> (Substring(CAST($rowIndex AS String) || $padding, 0, 128));
+
+SELECT
+    AsDict((index * 3, $payload(index)), (index * 3 + 1, $payload(index)), (index * 3 + 2, $payload(index))) AS value
+FROM
+    Input
+;

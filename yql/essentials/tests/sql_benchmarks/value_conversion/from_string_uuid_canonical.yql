@@ -1,0 +1,5 @@
+SELECT
+    CAST(operand AS Uuid) AS result
+FROM
+    Input
+;

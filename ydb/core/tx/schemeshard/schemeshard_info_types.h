@@ -11,6 +11,7 @@
 
 #include <util/generic/yexception.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/table_metrics_settings.pb.h>
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/api/protos/ydb_coordination.pb.h>
@@ -97,6 +98,8 @@ struct TSplitSettings {
     TControlWrapper DisableForceShardSplit;
     TControlWrapper EnableSplitMergeFairScheduling;
     TControlWrapper MergeBySizeEnabled;
+    TControlWrapper MaxShardsToMerge;
+    TControlWrapper SplitMergeInFlightLimit;
 
     TSplitSettings()
         : SplitMergePartCountLimit(2000, -1, 1000000)
@@ -111,6 +114,8 @@ struct TSplitSettings {
         , DisableForceShardSplit(0, 0, 1)
         , EnableSplitMergeFairScheduling(0, 0, 1)
         , MergeBySizeEnabled(1, 0, 1)
+        , MaxShardsToMerge(64, 2, 100000)
+        , SplitMergeInFlightLimit(500, 1, 100000)
     {}
 
     void Register(TIntrusivePtr<NKikimr::TControlBoard>& icb) {
@@ -129,6 +134,8 @@ struct TSplitSettings {
 
         TControlBoard::RegisterSharedControl(EnableSplitMergeFairScheduling,   icb->SchemeShardControls.EnableSplitMergeFairScheduling);
         TControlBoard::RegisterSharedControl(MergeBySizeEnabled,               icb->SchemeShardControls.MergeBySizeEnabled);
+        TControlBoard::RegisterSharedControl(MaxShardsToMerge,                 icb->SchemeShardControls.MaxShardsToMerge);
+        TControlBoard::RegisterSharedControl(SplitMergeInFlightLimit,          icb->SchemeShardControls.SplitMergeInFlightLimit);
     }
 
     TForceShardSplitSettings GetForceShardSplitSettings() const {
@@ -172,7 +179,7 @@ struct TBackupToS3Settings {
         , EnableExternalTableImport(1, 0, 1)
         , EnableSysViewPermissionsExport(1, 0, 1)
         , EnableSysViewPermissionsImport(1, 0, 1)
-        , EnableKesusExport(0, 0, 1)
+        , EnableKesusExport(1, 0, 1)
         , EnableSecretsExport(0, 0, 1)
     {}
 
@@ -308,7 +315,7 @@ struct TPartitionConfigMerger {
         NKikimrSchemeOp::TPartitionConfig& result,
         const NKikimrSchemeOp::TPartitionConfig& src, const NKikimrSchemeOp::TPartitionConfig& changes,
         const ::google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription>& columns,
-        const TAppData* appData, const bool isServerlessDomain, TString& errDescr);
+        const TAppData* appData, const bool isServerlessDomain, TString& errDescr, bool allowDisabledKeyWithPrefixes = false);
 
     static bool ApplyChangesInColumnFamilies(
         NKikimrSchemeOp::TPartitionConfig& result,
@@ -2117,17 +2124,19 @@ struct TTopicInfo : TSimpleRefCount<TTopicInfo> {
 
     bool HasBalancer() const { return bool(BalancerTabletID); }
 
-    ui32 ExpectedShardCount() const {
+    static ui32 ExpectedShardCount(ui32 totalPartitionCount, ui32 maxPartsPerTablet) {
+        Y_ENSURE(totalPartitionCount);
+        Y_ENSURE(maxPartsPerTablet);
 
-        Y_ENSURE(TotalPartitionCount);
-        Y_ENSURE(MaxPartsPerTablet);
-
-        ui32 partsPerTablet = MaxPartsPerTablet;
-        ui32 pqTabletCount = TotalPartitionCount / partsPerTablet;
-        if (TotalPartitionCount % partsPerTablet) {
+        ui32 pqTabletCount = totalPartitionCount / maxPartsPerTablet;
+        if (totalPartitionCount % maxPartsPerTablet) {
             ++pqTabletCount;
         }
         return pqTabletCount;
+    }
+
+    ui32 ExpectedShardCount() const {
+        return ExpectedShardCount(TotalPartitionCount, MaxPartsPerTablet);
     }
 
     ui32 ShardCount() const {
@@ -2716,6 +2725,7 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
         AlterData->DiskQuotaExceeded = DiskQuotaExceeded;
         AlterData->SmallBlobsQuotaExceeded = SmallBlobsQuotaExceeded;
         AlterData->StorageSpaceExhausted = StorageSpaceExhausted;
+        AlterData->SeparateStorageSpaceErrors = SeparateStorageSpaceErrors;
 
         // Update usage and recheck quotas (which may have changed by an alter)
         AlterData->DiskSpaceUsage = DiskSpaceUsage;
@@ -3114,12 +3124,17 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
         return StorageSpaceExhausted;
     }
 
-    void SetStorageSpaceExhausted(bool value) {
-        StorageSpaceExhausted = value;
+    bool GetSeparateStorageSpaceErrors() const {
+        return SeparateStorageSpaceErrors;
     }
 
-    // Returns true when the value has changed and needs to be persisted and pushed to scheme board.
-    bool ApplyStorageSpaceExhausted(bool value, IQuotaCounters* counters);
+    void SetStorageSpaceState(bool exhausted, bool separateStorageSpaceErrors) {
+        StorageSpaceExhausted = exhausted;
+        SeparateStorageSpaceErrors = exhausted && separateStorageSpaceErrors;
+    }
+
+    // Returns true when the state needs to be persisted and pushed to scheme board.
+    bool ApplyStorageSpaceState(bool exhausted, bool separateStorageSpaceErrors, IQuotaCounters* counters);
 
     const NLoginProto::TSecurityState& GetSecurityState() const {
         return SecurityState;
@@ -3180,6 +3195,7 @@ private:
     bool DiskQuotaExceeded = false;
     bool SmallBlobsQuotaExceeded = false;
     bool StorageSpaceExhausted = false;
+    bool SeparateStorageSpaceErrors = false;
     // Cached (data_size_hard_quota / 10 TiB) factor used to derive the small-blobs quotas
     double SmallBlobsStorageUnits = 0;
 
@@ -4118,8 +4134,8 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     bool ShouldComputeTableChecksum(ui32 itemIdx) const {
         return EnableBackupTableChecksum && Kind != EKind::YT && itemIdx < Items.size()
-            && Items[itemIdx].SourcePathType == NKikimrSchemeOp::EPathTypeTable
-            && Items[itemIdx].ParentIdx == Max<ui32>();
+            && (Items[itemIdx].SourcePathType == NKikimrSchemeOp::EPathTypeTable
+                || Items[itemIdx].SourcePathType == NKikimrSchemeOp::EPathTypeTableIndex);
     }
 
     bool IsDropping() const {
@@ -4194,6 +4210,13 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
             CreateConsumers,
         };
 
+        struct TMaterializedIndex {
+            NBackup::TIndexMetadata Index;
+            Ydb::Table::CreateTableRequest Scheme;
+            NBackup::TMetadata Metadata;
+            TString ChecksumIssue;
+        };
+
         TString DstPathName;
         TPathId DstPathId;
         TString SrcPrefix;
@@ -4206,7 +4229,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         TMaybe<NKikimrSchemeOp::TModifyScheme> PreparedCreationQuery;
         TMaybeFail<Ydb::Scheme::ModifyPermissionsRequest> Permissions;
         NBackup::TMetadata Metadata;
-        TVector<std::pair<NBackup::TIndexMetadata, Ydb::Table::CreateTableRequest>> MaterializedIndexes;
+        TVector<TMaterializedIndex> MaterializedIndexes;
         NKikimrSchemeOp::TImportTableChangefeeds Changefeeds;
         TMaybe<NKikimrSchemeOp::TTableReplicationConfig> ReplicationConfig;
 
@@ -4351,6 +4374,11 @@ public:
 
     bool ShouldValidateTableChecksum() const {
         return EnableBackupTableChecksum && !GetSkipChecksumValidation();
+    }
+
+    bool ShouldValidateFileChecksum(const NBackup::TMetadata& metadata) const {
+        return !GetSkipChecksumValidation()
+            && (!metadata.HasVersion() || metadata.GetVersion() > 0);
     }
 
     Ydb::Import::ImportFromS3Settings::IndexPopulationMode GetIndexPopulationMode() const {
@@ -4941,15 +4969,23 @@ struct TFullBackupInfo : public TSimpleRefCount<TFullBackupInfo> {
 struct TSecretInfo : TSimpleRefCount<TSecretInfo> {
     using TPtr = TIntrusivePtr<TSecretInfo>;
 
-    TSecretInfo(const ui64 alterVersion)
+    TSecretInfo(const ui64 alterVersion, NKikimrSchemeOp::TSecretDescription::EMode mode)
         : AlterVersion(alterVersion)
     {
+        Description.SetMode(mode);
     }
 
     TSecretInfo(const ui64 alterVersion, NKikimrSchemeOp::TSecretDescription&& desc)
         : AlterVersion(alterVersion)
         , Description(std::move(desc))
     {
+        if (!Description.HasMode()) {
+            Description.SetMode(NKikimrSchemeOp::TSecretDescription::NONE);
+        }
+    }
+
+    NKikimrSchemeOp::TSecretDescription::EMode GetMode() const {
+        return Description.HasMode() ? Description.GetMode() : NKikimrSchemeOp::TSecretDescription::NONE;
     }
 
     TPtr CreateNextVersion() {
@@ -4962,12 +4998,10 @@ struct TSecretInfo : TSimpleRefCount<TSecretInfo> {
         return result;
     }
 
-    static TPtr New() {
-        return new TSecretInfo(0);
-    }
-
     static TPtr Create(NKikimrSchemeOp::TSecretDescription&& desc) {
-        TPtr result = New();
+        const auto mode = desc.HasMode() ? desc.GetMode() : NKikimrSchemeOp::TSecretDescription::NONE;
+
+        TPtr result = new TSecretInfo(0, mode);
         TPtr alterData = result->CreateNextVersion();
         alterData->Description = std::move(desc);
 

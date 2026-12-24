@@ -263,7 +263,7 @@ namespace NBridgeTest {
             const ui32 pileGroupId = pile->GetGroupId();
             const ui32 generation = GetGroupInfo(env, pileGroupId).GetGroupGeneration();
             env.Runtime->WrapInActorContext(edge, [&] {
-                auto *request = new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead);
+                auto *request = NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead);
                 request->ForceGroupGeneration = generation;
                 SendToBSProxy(edge, pileGroupId, request);
             });

@@ -1,4 +1,5 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/kqp/ut/rbo/effects/kqp_effects_helpers.h>
 #include <ydb/core/kqp/runtime/kqp_read_iterator_common.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
@@ -1467,7 +1468,7 @@ Y_UNIT_TEST(JoinInclusionTest) {
     tester.Run();
 }
 
-Y_UNIT_TEST(JoinWithComplexCondition) {
+Y_UNIT_TEST_TWIN(JoinWithComplexCondition, NewRbo) {
    TString stats = R"(
         {"/Root/Left":{"n_rows":3}, "/Root/Right":{"n_rows":3}}
     )";
@@ -1481,6 +1482,8 @@ Y_UNIT_TEST(JoinWithComplexCondition) {
 
     TKikimrSettings serverSettings;
     serverSettings.SetKqpSettings(settings);
+    serverSettings.SetWithSampleTables(false);
+    serverSettings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
 
     TKikimrRunner kikimr(serverSettings);
     auto db = kikimr.GetTableClient();
@@ -1522,6 +1525,10 @@ Y_UNIT_TEST(JoinWithComplexCondition) {
         UNIT_ASSERT(session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).GetValueSync().IsSuccess());
     }
 
+    if (NewRbo) {
+        EnableNewRbo(kikimr);
+    }
+
     {  // execute join with left filter before lookup join: l.Key1 = l.Key2 = l.Fk
         TExecDataQuerySettings execSettings;
         execSettings.CollectQueryStats(ECollectQueryStatsMode::Profile);
@@ -1537,16 +1544,12 @@ Y_UNIT_TEST(JoinWithComplexCondition) {
         )";
 
         auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), execSettings).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         CompareYson(R"([
             [[1];[1];[1];[1]]
         ])", FormatResultSetYson(result.GetResultSet(0)));
 
-        auto& stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
-        for (const auto& tableStats : stats.query_phases(0).table_access()) {
-            if (tableStats.name() == "/Root/Right") {
-                UNIT_ASSERT_VALUES_EQUAL(tableStats.reads().rows(), 1);
-            }
-        }
+        AssertTableReads(result, "/Root/Right", 1);
     }
 
     {  // execute left join with left filter for join keys before lookup join: l.Key1 = l.Key2 = l.Fk
@@ -1564,18 +1567,14 @@ Y_UNIT_TEST(JoinWithComplexCondition) {
         )";
 
         auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), execSettings).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         CompareYson(R"([
             [#;[3];#;#];
             [[1];[1];[1];[1]];
             [[2];[2];[20];#]
         ])", FormatResultSetYson(result.GetResultSet(0)));
 
-        auto& stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
-        for (const auto& tableStats : stats.query_phases(0).table_access()) {
-            if (tableStats.name() == "/Root/Right") {
-                UNIT_ASSERT_VALUES_EQUAL(tableStats.reads().rows(), 1);
-            }
-        }
+        AssertTableReads(result, "/Root/Right", 1);
     }
 
     {  // execute join with left filter before lookup join: l.Key1 = l.Key2 AND l.Value1 = l.Value2
@@ -1594,16 +1593,12 @@ Y_UNIT_TEST(JoinWithComplexCondition) {
         )";
 
         auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), execSettings).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         CompareYson(R"([
             [[2];[2];[2];["two"];["two"];["two"]]
         ])", FormatResultSetYson(result.GetResultSet(0)));
 
-        auto& stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
-        for (const auto& tableStats : stats.query_phases(0).table_access()) {
-            if (tableStats.name() == "/Root/Right") {
-                UNIT_ASSERT_VALUES_EQUAL(tableStats.reads().rows(), 1);
-            }
-        }
+        AssertTableReads(result, "/Root/Right", 1);
     }
 
     {  // execute left join with left filter for join keys before lookup join: l.Key1 = l.Key2 AND l.Value1 = l.Value2
@@ -1622,18 +1617,38 @@ Y_UNIT_TEST(JoinWithComplexCondition) {
         )";
 
         auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), execSettings).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         CompareYson(R"([
             [#;[3];#;["three"];["value3"];#];
             [[1];[1];#;["one"];["value1"];#];
             [[2];[2];[2];["two"];["two"];["two"]]
         ])", FormatResultSetYson(result.GetResultSet(0)));
 
-        auto& stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
-        for (const auto& tableStats : stats.query_phases(0).table_access()) {
-            if (tableStats.name() == "/Root/Right") {
-                UNIT_ASSERT_VALUES_EQUAL(tableStats.reads().rows(), 1);
-            }
+        AssertTableReads(result, "/Root/Right", 1);
+    }
+
+    // LeftOnly preserves rows whose lookup key failed an equality check.
+    {
+        if (NewRbo) {
+            // The original YqlSelect translator does not accept LEFT ONLY syntax.
+            auto config = serverSettings.AppConfig.GetTableServiceConfig();
+            config.SetEnableNewYqlParser(true);
+            config.SetDefaultCostBasedOptimizationLevel(0);
+            EnableNewRbo(kikimr, config);
         }
+
+        const TString query = R"(
+            SELECT l.Key1, l.Key2, l.Fk
+            FROM (SELECT Key1, Key2, Fk, COALESCE(Key2, 0l) AS Probe FROM `/Root/Left`) AS l
+            LEFT ONLY JOIN `/Root/Right` AS r
+                ON l.Probe = r.Key1 AND l.Fk = r.Key1
+            ORDER BY l.Key1, l.Key2
+        )";
+        auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(),
+            TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Profile)).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson(R"([[#;[3];#];[[2];[2];[20]]])", FormatResultSetYson(result.GetResultSet(0)));
+        AssertTableReads(result, "/Root/Right", 1);
     }
 }
 

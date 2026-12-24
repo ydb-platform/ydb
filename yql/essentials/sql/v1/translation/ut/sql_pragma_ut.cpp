@@ -7,6 +7,93 @@
 
 using namespace NSQLTranslationV1;
 
+namespace {
+
+NYql::TAstParseResult TranslateWithStrictPragmaValidation(const TString& query, NSQLTranslation::TTranslationSettings settings = {}) {
+    settings.LangVer = NYql::NFeature::StrictSqlPragmaArgsValidation.MinLangVer;
+    return SqlToYqlWithSettings(query, settings);
+}
+
+} // namespace
+
+Y_UNIT_TEST_SUITE(StrictSqlPragmaArgsValidation) {
+Y_UNIT_TEST(DefaultAndExplicitValues) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::MakeLangVersion(2026, 2);
+    const TString extra = "PRAGMA AutoCommit = 'extra'; SELECT 1;";
+    const TString strict = "PRAGMA StrictSqlPragmaArgsValidation = 'true'; ";
+    const TString bare = "PRAGMA StrictSqlPragmaArgsValidation; ";
+    const TString legacy = "PRAGMA StrictSqlPragmaArgsValidation = 'false'; ";
+    for (const auto& query : {extra, legacy + extra, strict + legacy + extra}) {
+        const auto result = SqlToYqlWithSettings(query, settings);
+        UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+    }
+    for (const auto& query : {strict + extra, bare + extra}) {
+        const auto optedIn = SqlToYqlWithSettings(query, settings);
+        UNIT_ASSERT(!optedIn.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(optedIn), "Expected 0 arguments for AutoCommit");
+    }
+
+    settings.LangVer = NYql::MakeLangVersion(2026, 3);
+    for (const auto& query : {extra, strict + extra, bare + extra}) {
+        const auto result = SqlToYqlWithSettings(query, settings);
+        UNIT_ASSERT(!result.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), "Expected 0 arguments for AutoCommit");
+    }
+    const auto rejected = SqlToYqlWithSettings(legacy + "SELECT 1;", settings);
+    UNIT_ASSERT(!rejected.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(rejected), "Cannot disable StrictSqlPragmaArgsValidation");
+}
+
+Y_UNIT_TEST(LegacyIgnoresAutoConvertArgument) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::MakeLangVersion(2026, 2);
+    const TString query = "SELECT Yson::ConvertToInt64(Yson::Parse('1'));";
+    const TString disable = "PRAGMA yson.AutoConvert = 'false'; ";
+    const auto legacy = SqlToYqlWithSettings(disable + query, settings);
+    const auto enabled = SqlToYqlWithSettings("PRAGMA yson.AutoConvert; " + query, settings);
+    const auto strict = SqlToYqlWithSettings("PRAGMA StrictSqlPragmaArgsValidation = 'true'; " + disable + query, settings);
+    UNIT_ASSERT(legacy.IsOk());
+    UNIT_ASSERT(enabled.IsOk());
+    UNIT_ASSERT(strict.IsOk());
+    UNIT_ASSERT_VALUES_EQUAL(legacy.Root->ToString(), enabled.Root->ToString());
+    UNIT_ASSERT_UNEQUAL(legacy.Root->ToString(), strict.Root->ToString());
+}
+
+Y_UNIT_TEST(InvalidValues) {
+    for (const auto version : {NYql::MakeLangVersion(2026, 2), NYql::MakeLangVersion(2026, 3)}) {
+        NSQLTranslation::TTranslationSettings settings;
+        settings.LangVer = version;
+        for (const TString& args : {" = DEFAULT", " = 'other'", " = 'strict'", " = 'legacy'", "('true', 'false')", "('true', DEFAULT)"}) {
+            const auto result = SqlToYqlWithSettings("PRAGMA StrictSqlPragmaArgsValidation" + args + "; SELECT 1;", settings);
+            UNIT_ASSERT_C(!result.IsOk(), args);
+            UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), "StrictSqlPragmaArgsValidation");
+        }
+    }
+}
+
+Y_UNIT_TEST(LegacyChecksAndStrictCounts) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::MakeLangVersion(2026, 2);
+    for (const auto& [pragma, expected] : std::initializer_list<std::pair<TString, TString>>{
+             {"GroupByLimit", "Expected unsigned integer literal"},
+             {"Warning('error')", "Expected arguments <action>, <issueId>"},
+             {"DqEngine", "Expected `disable|auto|force'"},
+             {"BlockEngine('auto', 'force')", "Expected `disable|auto|force'"},
+             {"yson.Strict('true', 'false')", "Expected 'true', 'false' or no parameter"},
+             {"EmptyStructDistinctFix", "Expected `legacy|fail|new'"},
+         }) {
+        const TString query = "PRAGMA " + pragma + "; SELECT 1;";
+        const auto legacy = SqlToYqlWithSettings(query, settings);
+        UNIT_ASSERT_C(!legacy.IsOk(), query);
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(legacy), expected);
+        const auto strict = SqlToYqlWithSettings("PRAGMA StrictSqlPragmaArgsValidation = 'true'; " + query, settings);
+        UNIT_ASSERT_C(!strict.IsOk(), query);
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(strict), "but got");
+    }
+}
+} // Y_UNIT_TEST_SUITE(StrictSqlPragmaArgsValidation)
+
 Y_UNIT_TEST_SUITE(TestBitStringSemanticsPragma) {
 
 Y_UNIT_TEST(LowersCallsInBothLanguageVersions) {
@@ -37,18 +124,34 @@ Y_UNIT_TEST(LowersCallsInBothLanguageVersions) {
 }
 
 Y_UNIT_TEST(RejectsInvalidModes) {
-    for (const TString& query : {
-             "PRAGMA TestBitStringSemantics; SELECT 1;",
-             "PRAGMA TestBitStringSemantics = 'other'; SELECT 1;",
-             "PRAGMA TestBitStringSemantics('legacy', 'new'); SELECT 1;",
+    for (const auto& [query, expected] : std::initializer_list<std::pair<TString, TString>>{
+             {"PRAGMA TestBitStringSemantics; SELECT 1;", "Expected 1 argument for TestBitStringSemantics, but got 0"},
+             {"PRAGMA TestBitStringSemantics = 'other'; SELECT 1;", "Expected `legacy|new|fail' argument for: TestBitStringSemantics"},
+             {"PRAGMA TestBitStringSemantics('legacy', 'new'); SELECT 1;", "Expected 1 argument for TestBitStringSemantics, but got 2"},
          }) {
-        const auto result = SqlToYql(query);
+        const auto result = TranslateWithStrictPragmaValidation(query);
         UNIT_ASSERT(!result.IsOk());
-        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), "Expected `legacy|new|fail' argument for: TestBitStringSemantics");
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), expected);
     }
 }
 
 } // Y_UNIT_TEST_SUITE(TestBitStringSemanticsPragma)
+
+Y_UNIT_TEST_SUITE(EmptyStructDistinctFixPragma) {
+Y_UNIT_TEST(RejectsInvalidModes) {
+    for (const auto& [query, expected] : std::initializer_list<std::pair<TString, TString>>{
+             {"PRAGMA EmptyStructDistinctFix; SELECT 1;", "Expected 1 argument for EmptyStructDistinctFix, but got 0"},
+             {"PRAGMA EmptyStructDistinctFix = 'other'; SELECT 1;", "Expected `legacy|fail|new' argument for: EmptyStructDistinctFix"},
+             {"PRAGMA EmptyStructDistinctFix('legacy', DEFAULT); SELECT 1;", "Expected `legacy|fail|new' argument for: EmptyStructDistinctFix"},
+             {"PRAGMA EmptyStructDistinctFix(DEFAULT, 'new'); SELECT 1;", "Expected `legacy|fail|new' argument for: EmptyStructDistinctFix"},
+             {"PRAGMA EmptyStructDistinctFix('legacy', 'new'); SELECT 1;", "Expected 1 argument for EmptyStructDistinctFix, but got 2"},
+         }) {
+        const auto result = TranslateWithStrictPragmaValidation(query);
+        UNIT_ASSERT(!result.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), expected);
+    }
+}
+} // Y_UNIT_TEST_SUITE(EmptyStructDistinctFixPragma)
 
 Y_UNIT_TEST_SUITE(SqlDynamicLibrary) {
 Y_UNIT_TEST(DeferredContentAndImportExpression) {
@@ -70,6 +173,38 @@ Y_UNIT_TEST(DeferredContentAndImportExpression) {
 } // Y_UNIT_TEST_SUITE(SqlDynamicLibrary)
 
 Y_UNIT_TEST_SUITE(SqlProjectSettings) {
+Y_UNIT_TEST(OptionalBooleanPragmas) {
+    for (const TString& name : {"OrderedColumns", "AnsiOptionalAs", "AnsiInForEmptyOrNullableItemsCollections", "yson.CastToString"}) {
+        const TString disable = name == "yson.CastToString" ? "yson.DisableCastToString" : "Disable" + name;
+        const TString query = "SELECT Yson::ConvertToInt64(Yson::Parse('1'));";
+        for (const auto& pragma : {name, disable}) {
+            const auto opposite = pragma == name ? disable : name;
+            const auto bare = TranslateWithStrictPragmaValidation("PRAGMA " + pragma + "; " + query);
+            UNIT_ASSERT_C(bare.IsOk(), bare.Issues.ToString());
+            for (const TString& statement : {pragma + "='true'", opposite + "='false'"}) {
+                const auto result = TranslateWithStrictPragmaValidation("PRAGMA " + statement + "; " + query);
+                UNIT_ASSERT_C(result.IsOk(), statement << ": " << result.Issues.ToString());
+                UNIT_ASSERT_VALUES_EQUAL(result.Root->ToString(), bare.Root->ToString());
+            }
+            UNIT_ASSERT(!TranslateWithStrictPragmaValidation("PRAGMA " + pragma + "='invalid'; SELECT 1;").IsOk());
+            UNIT_ASSERT(!TranslateWithStrictPragmaValidation("PRAGMA " + pragma + "('true', 'false'); SELECT 1;").IsOk());
+        }
+    }
+}
+
+Y_UNIT_TEST(RejectsExtraArgumentsForToggles) {
+    for (const TString& name : {"AutoCommit", "UnicodeLiterals"}) {
+        NSQLTranslation::TTranslationSettings settings;
+        settings.ProjectSettings.AddPragma(name, "extra");
+        const auto project = TranslateWithStrictPragmaValidation("SELECT 1;", settings);
+        const auto query = TranslateWithStrictPragmaValidation("PRAGMA " + name + " = 'extra'; SELECT 1;");
+        for (const auto* result : {&project, &query}) {
+            UNIT_ASSERT(!result->IsOk());
+            UNIT_ASSERT_STRING_CONTAINS(Err2Str(*result), "Expected 0 arguments");
+        }
+    }
+}
+
 Y_UNIT_TEST(LibrarySubsetRetainsScopedPragmas) {
     NYql::TProjectSettings settings;
     for (const TString& name : {"ClassicDivision", "CheckedOps", "StrictJoinKeyTypes", "DisableStrictJoinKeyTypes",
@@ -204,6 +339,44 @@ Y_UNIT_TEST(InvalidProjectPragmaNamesRespectStrictValidation) {
             }
         }
     }
+}
+
+Y_UNIT_TEST(YsonPragmasAcceptOmittedValues) {
+    const TString query = "SELECT Yson::ConvertToInt64(Yson::Parse('1'));";
+    for (const TString& name : {"yson.AutoConvert", "yson.Strict", "yson.DisableStrict", "yson.CastToString", "yson.DisableCastToString"}) {
+        NSQLTranslation::TTranslationSettings settings;
+        settings.StrictConfigValidation = true;
+        settings.ProjectSettings.AddPragma(name, TVector<TString>{});
+        const auto project = SqlToYqlWithSettings(query, settings);
+        const auto statement = SqlToYql("PRAGMA " + name + "; " + query);
+        UNIT_ASSERT_C(project.IsOk(), name << ": " << project.Issues.ToString());
+        UNIT_ASSERT_C(statement.IsOk(), name << ": " << statement.Issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(project.Root->ToString(), statement.Root->ToString());
+    }
+}
+
+Y_UNIT_TEST(YsonAutoConvertRespectsBooleanValue) {
+    const TString query = "SELECT Yson::ConvertToInt64(Yson::Parse('1'));";
+    const auto disabled = TranslateWithStrictPragmaValidation(query);
+    const auto enabled = TranslateWithStrictPragmaValidation("PRAGMA yson.AutoConvert; " + query);
+    UNIT_ASSERT(disabled.IsOk());
+    UNIT_ASSERT(enabled.IsOk());
+    UNIT_ASSERT_UNEQUAL(disabled.Root->ToString(), enabled.Root->ToString());
+
+    for (const TString& value : {"true", "false"}) {
+        NSQLTranslation::TTranslationSettings settings;
+        settings.ProjectSettings.AddPragma("yson.AutoConvert", value);
+        const auto project = TranslateWithStrictPragmaValidation(query, settings);
+        const auto statement = TranslateWithStrictPragmaValidation("PRAGMA yson.AutoConvert='" + value + "'; " + query);
+        const auto& expected = value == "true" ? enabled : disabled;
+        for (const auto* result : {&project, &statement}) {
+            UNIT_ASSERT_C(result->IsOk(), result->Issues.ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result->Root->ToString(), expected.Root->ToString());
+        }
+    }
+    const auto invalid = TranslateWithStrictPragmaValidation("PRAGMA yson.AutoConvert='invalid'; " + query);
+    UNIT_ASSERT(!invalid.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(invalid), "Expected 'true', 'false' or no parameter");
 }
 
 Y_UNIT_TEST(YsonProjectPragmaMatchesQueryPragma) {
@@ -363,10 +536,10 @@ Y_UNIT_TEST(UnknownProjectPragmasRespectStrictValidation) {
 }
 
 Y_UNIT_TEST(KnownProjectPragmasValidateValues) {
-    for (const auto& name : {"ClassicDivision", "yson.Strict"}) {
+    for (const auto& name : {"ClassicDivision", "yson.Strict", "yson.AutoConvert"}) {
         NSQLTranslation::TTranslationSettings settings;
         settings.ProjectSettings.AddPragma(name, "invalid");
-        const auto result = SqlToYqlWithSettings("SELECT 1;", settings);
+        const auto result = TranslateWithStrictPragmaValidation("SELECT 1;", settings);
         UNIT_ASSERT(!result.IsOk());
         UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToString(), "Expected");
     }

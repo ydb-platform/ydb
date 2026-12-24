@@ -1,9 +1,11 @@
 #include "export/export.h"
 #include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
 #include <ydb/core/driver_lib/federated_query/init/initializers.h>
+#include <ydb/core/driver_lib/http_proxy/init/initializers.h>
 #include <ydb/core/driver_lib/kqp/init/initializers.h>
 #include <ydb/core/driver_lib/run/main.h>
 #include <ydb/core/driver_lib/workload_manager/init/initializers.h>
+#include <ydb/core/http_proxy/auth_factory.h>
 #include <ydb/core/security/ticket_parser.h>
 #include <ydb/core/security/token_manager/token_manager.h>
 #include <ydb/core/sys_view/factory.h>
@@ -48,6 +50,7 @@ int main(int argc, char **argv) {
             .AdditionalComputationNodeFactories = factories->AdditionalComputationNodeFactories,
         }),
         NKikimr::CreateKqpServiceInitializer,
+        NKikimr::CreateHttpProxyServiceInitializer,
     };
 
     return ParameterizedMain(argc, argv, std::move(factories));

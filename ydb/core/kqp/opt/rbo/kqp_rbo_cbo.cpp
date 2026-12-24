@@ -335,7 +335,7 @@ bool TRBOProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerN
         }
         */
         case EJoinAlgoType::MapJoin: {
-            bool result = joinKind != EJoinKind::OuterJoin && joinKind != EJoinKind::Exclusion && right->Stats.ByteSize < 1e6;
+            bool result = joinKind != EJoinKind::OuterJoin && joinKind != EJoinKind::Exclusion && right->Stats.ByteSize < CONSTS_MAPJOIN_MAX_RIGHT_BYTES;
             return result;
         } case EJoinAlgoType::GraceJoin: {
             return true;

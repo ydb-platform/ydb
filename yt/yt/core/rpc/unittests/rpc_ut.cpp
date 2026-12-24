@@ -3,6 +3,10 @@
 #include <yt/yt/core/concurrency/async_stream_helpers.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
+#include <yt/yt/core/rpc/config.h>
+
+#include <contrib/libs/grpc/include/grpc/impl/channel_arg_names.h>
+
 #include <random>
 
 namespace NYT::NRpc {
@@ -1325,6 +1329,63 @@ TYPED_TEST(TGrpcTest, SendMessageLimit)
     auto error = WaitForFast(req->Invoke());
     EXPECT_EQ(NRpc::EErrorCode::ProtocolError, error.GetCode());
     EXPECT_THAT(error.GetMessage(), testing::HasSubstr("Sent message larger than max"));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TGrpcRequestTimeoutTest, GrpcDeadlinesDisabled)
+{
+    auto port = NTesting::GetFreePort();
+    auto address = Format("localhost:%v", static_cast<ui16>(port));
+    auto serverConfig = New<NGrpc::TServerConfig>();
+    serverConfig->EnableGrpcDeadlineTracker = false;
+    auto serverAddressConfig = New<NGrpc::TServerAddressConfig>();
+    serverAddressConfig->Address = address;
+    serverConfig->Addresses.push_back(std::move(serverAddressConfig));
+
+    auto channelConfig = New<NGrpc::TChannelConfig>();
+    channelConfig->Address = address;
+    // Let the server's YT RPC timer expire before the client closes the call.
+    channelConfig->GrpcArguments[GRPC_ARG_ENABLE_DEADLINE_CHECKS] = ConvertToNode(0);
+
+    auto workerPool = CreateThreadPool(/*threadCount*/ 1, "RpcTimeout");
+    auto memoryUsageTracker = New<TTestNodeMemoryTracker>(32_MB);
+    auto service = CreateTestService(
+        workerPool->GetInvoker(),
+        /*secure*/ false,
+        /*createChannel*/ {},
+        memoryUsageTracker,
+        /*useAuthenticator*/ false);
+
+    auto serviceConfig = New<TServiceConfig>();
+    serviceConfig->EnableErrorCodeCounter = true;
+    auto rpcConfig = New<TServerConfig>();
+    rpcConfig->Services.emplace(service->GetServiceId().ServiceName, ConvertToNode(serviceConfig));
+    auto server = NGrpc::CreateServer(serverConfig);
+    server->Configure(rpcConfig);
+    auto host = New<TTestServerHost>(
+        std::move(port),
+        std::move(server),
+        std::vector<IServicePtr>{service},
+        std::move(memoryUsageTracker));
+
+    TTestProxy proxy(NGrpc::CreateGrpcChannel(channelConfig));
+    auto invokeSlowCall = [&] () -> TError {
+        auto req = proxy.SlowCall();
+        req->SetTimeout(TDuration::MilliSeconds(100));
+        return WaitForFast(req->Invoke().WithTimeout(TDuration::Seconds(2)));
+    };
+    auto error = invokeSlowCall();
+    EXPECT_EQ(NYT::EErrorCode::Timeout, error.GetCode()) << ToString(error);
+
+    // Keep the wire deadline and remove the YT RPC timer for the second call.
+    service->DisableRequestTimeout();
+    auto lateReplyError = invokeSlowCall();
+    EXPECT_TRUE(lateReplyError.IsOK()) << ToString(lateReplyError);
+
+    host->TearDown();
+    EXPECT_EQ(1, service->GetErrorCodeCount("SlowCall", NYT::EErrorCode::Timeout));
+    EXPECT_EQ(0, service->GetErrorCodeCount("SlowCall", NYT::EErrorCode::Canceled));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

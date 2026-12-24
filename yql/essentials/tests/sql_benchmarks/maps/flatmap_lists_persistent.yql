@@ -1,0 +1,5 @@
+SELECT
+    ListFlatMap(values, ($items) -> (YQL::Append($items, 7L))) AS value
+FROM
+    Input
+;

@@ -121,7 +121,7 @@ void SetupServices(TTestBasicRuntime& runtime) {
     {
         TActorId edge = runtime.AllocateEdgeActor();
 
-        runtime.Send(new IEventHandle(GetNameserviceActorId(), edge, new TEvInterconnect::TEvListNodes));
+        runtime.Send(IEventHandle::Create(GetNameserviceActorId(), edge, NActors::NewEvent<TEvInterconnect::TEvListNodes>()));
         TAutoPtr<IEventHandle> handleNodesInfo;
         auto nodesInfo = runtime.GrabEdgeEventRethrow<TEvInterconnect::TEvNodesInfo>(handleNodesInfo);
 
@@ -213,7 +213,7 @@ void ReassignGroupDisk(TTestBasicRuntime& runtime, ui64 groupId, ui32 groupGener
 TMaybe<ui32> QueryNodeWardenGroupGeneration(TTestBasicRuntime& runtime, ui32 nodeIndex, ui32 nodeId, ui32 groupId,
         TDuration simTimeout = TDuration::Seconds(1)) {
     const TActorId edge = runtime.AllocateEdgeActor(nodeIndex);
-    runtime.Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), edge, new TEvNodeWardenQueryGroupInfo(groupId)), nodeIndex);
+    runtime.Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), edge, new TEvNodeWardenQueryGroupInfo(groupId)), nodeIndex);
     auto resp = runtime.GrabEdgeEvent<TEvNodeWardenGroupInfo>(edge, simTimeout);
     if (!resp) {
         return Nothing();
@@ -333,7 +333,7 @@ Y_UNIT_TEST_SUITE(NodeWardenDsProxyConfigRetrieval) {
         const TActorId warden = wardens.at(ownerNodeId);
         const TActorId oldClient = clients.at(warden);
         awaitingRegistration = true;
-        runtime.Send(new IEventHandle(TEvents::TSystem::Poison, 0, oldClient, {}, nullptr, 0));
+        runtime.Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, oldClient, {}, nullptr, 0));
         runtime.WaitFor("registration without unapplied local group", [&] {
             return registeredWithoutGroup && receivedComprehensive && clients.at(warden) != oldClient;
         }, TDuration::Seconds(10));
@@ -372,8 +372,8 @@ Y_UNIT_TEST_SUITE(NodeWardenDsProxyConfigRetrieval) {
         const TActorId sender = runtime.AllocateEdgeActor(ownerNodeIndex);
         const TActorId proxy = MakeBlobStorageProxyID(groupId);
         const TActorId wardenService = MakeBlobStorageNodeWardenID(ownerNodeId);
-        runtime.Send(new IEventHandle(proxy, sender,
-            new TEvBlobStorage::TEvPut(TLogoBlobID(1, 1, 1, 1, 1, 1), "1", TInstant::Max()),
+        runtime.Send(IEventHandle::Create(proxy, sender,
+            NActors::NewEvent<TEvBlobStorage::TEvPut>(TLogoBlobID(1, 1, 1, 1, 1, 1), "1", TInstant::Max()),
             IEventHandle::FlagForwardOnNondelivery, 0, &wardenService), ownerNodeIndex, true);
         auto result = runtime.GrabEdgeEvent<TEvBlobStorage::TEvPutResult>(sender);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
@@ -446,9 +446,9 @@ Y_UNIT_TEST_SUITE(NodeWardenDsProxyConfigRetrieval) {
         const TActorId sender = runtime.AllocateEdgeActor(0);
         const TActorId warden = MakeBlobStorageNodeWardenID(runtime.GetNodeId(0));
         Cerr << "=== Breaking pipe ===" << Endl;
-        runtime.Send(new IEventHandle(TEvents::TSystem::Poison, 0, clientId, TActorId(), {}, 0));
+        runtime.Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, clientId, TActorId(), {}, 0));
         Cerr << "=== Sending put ===" << Endl;
-        runtime.Send(new IEventHandle(recip, sender, new TEvBlobStorage::TEvPut(TLogoBlobID(1, 1, 1, 1, 1, 1), "1", TInstant::Max()),
+        runtime.Send(IEventHandle::Create(recip, sender, NActors::NewEvent<TEvBlobStorage::TEvPut>(TLogoBlobID(1, 1, 1, 1, 1, 1), "1", TInstant::Max()),
             IEventHandle::FlagForwardOnNondelivery, 0, &warden), 0, true);
         allowConfiguring = true;
         auto res = runtime.GrabEdgeEvent<TEvBlobStorage::TEvPutResult>(sender);
@@ -586,8 +586,8 @@ Y_UNIT_TEST_SUITE(NodeWardenDsProxyConfigRetrieval) {
             // Force pipe disconnect to trigger RegisterNode
             const TActorId ownerWardenActorId = nodeWardenActorIdByNodeId.at(ownerNodeId);
             const TActorId ownerClientId = connectedPipeClientByWarden.at(ownerWardenActorId);
-            runtime.Send(new IEventHandle(ownerWardenActorId, runtime.AllocateEdgeActor(ownerNodeIndex),
-                new TEvTabletPipe::TEvClientDestroyed(MakeBSControllerID(), ownerClientId, {})), ownerNodeIndex, true);
+            runtime.Send(IEventHandle::Create(ownerWardenActorId, runtime.AllocateEdgeActor(ownerNodeIndex),
+                NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(MakeBSControllerID(), ownerClientId, NActors::TActorId{})), ownerNodeIndex, true);
 
             runtime.WaitFor("owner pipe reconnect after ClientDestroyed", [&] {
                 return connectedPipeClientByWarden.contains(ownerWardenActorId) &&

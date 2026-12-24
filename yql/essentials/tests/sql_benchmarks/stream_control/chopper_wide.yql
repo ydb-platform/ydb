@@ -1,0 +1,16 @@
+$apply = ($items) -> {
+    $flow = YQL::ExpandMap(YQL::ToFlow($items), ($item) -> ($item));
+    $result = YQL::WideChopper(
+        $flow,
+        ($item) -> ($item),
+        ($key, $item) -> ($key != $item),
+        ($key, $group) -> (YQL::Take($group, 2UL))
+    );
+    RETURN ListLast(YQL::ForwardList(YQL::NarrowMap($result, ($item) -> ($item))));
+};
+
+SELECT
+    $apply(items) AS value
+FROM
+    Input
+;

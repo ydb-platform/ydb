@@ -19,12 +19,15 @@
 #include <util/system/align.h>
 #include <util/system/defaults.h>
 #include <util/system/tls.h>
+#include <util/system/unaligned_mem.h>
 #include <util/generic/scope.h>
 
 #include <unordered_map>
 #include <atomic>
 #include <memory>
+#include <cstddef>
 #include <source_location>
+#include <type_traits>
 
 namespace NKikimr {
 
@@ -113,22 +116,57 @@ struct TAllocState: public TAlignedPagePool {
         return AllocatorApi.Allocate != nullptr;
 #endif
     }
-    struct TListEntry {
-        TListEntry* Left = nullptr;
-        TListEntry* Right = nullptr;
+    template <bool TagLeft>
+    class TListEntryImpl {
+    public:
+        // PG headers share the left-link word with a pointer-aligned boxed vptr.
+        static constexpr uintptr_t PointerTag = 1;
 
-        void Link(TListEntry* root) noexcept;
+        static bool IsTagged(const void* memory) noexcept
+            requires(TagLeft)
+        {
+            static_assert(offsetof(TListEntryImpl, Left_) == 0);
+            return ReadUnaligned<uintptr_t>(memory) & PointerTag;
+        }
+        TListEntryImpl* GetLeft() const noexcept {
+            if constexpr (TagLeft) {
+                return reinterpret_cast<TListEntryImpl*>(Left_ & ~PointerTag);
+            } else {
+                return Left_;
+            }
+        }
+        TListEntryImpl* GetRight() const noexcept {
+            return Right_;
+        }
+        void Link(TListEntryImpl* root) noexcept;
         void Unlink() noexcept;
         void InitLinks() noexcept {
-            Left = Right = this;
+            SetLeft(this);
+            Right_ = this;
         }
         void Clear() noexcept {
-            Left = Right = nullptr;
+            SetLeft(nullptr);
+            Right_ = nullptr;
         }
         bool IsUnlinked() const noexcept {
-            return !Left && !Right;
+            return !GetLeft() && !Right_;
         }
+
+    private:
+        void SetLeft(TListEntryImpl* entry) noexcept {
+            if constexpr (TagLeft) {
+                Left_ = reinterpret_cast<uintptr_t>(entry) | PointerTag;
+            } else {
+                Left_ = entry;
+            }
+        }
+
+        std::conditional_t<TagLeft, uintptr_t, TListEntryImpl*> Left_ = {};
+        TListEntryImpl* Right_ = nullptr;
     };
+
+    using TListEntry = TListEntryImpl<false>;
+    using TPAllocListEntry = TListEntryImpl<true>;
 
 #ifndef NDEBUG
     TIntrusivePtr<TMemoryUsageHolder> DefaultMemInfo;
@@ -142,12 +180,13 @@ struct TAllocState: public TAlignedPagePool {
 
     std::array<TAllocPageHeader*, (TMemorySubPoolIdx)EMemorySubPool::Count> CurrentPages = EmptyCurrentPages;
     TListEntry OffloadedBlocksRoot;
-    TListEntry GlobalPAllocList;
-    TListEntry* CurrentPAllocList;
+    TPAllocListEntry GlobalPAllocList;
+    TPAllocListEntry* CurrentPAllocList;
     TListEntry ArrowBlocksRoot;
     TMkqlArrowHeader* CurrentArrowPages = nullptr; // page arena for small arrow allocations
     std::unordered_set<const void*> ArrowBuffers;
     bool EnableArrowTracking = true;
+    bool EnablePgExtensions = true;
 
     void* MainContext = nullptr;
     void* CurrentContext = nullptr;
@@ -171,7 +210,7 @@ struct TAllocState: public TAlignedPagePool {
     void KillAllBoxed();
     void InvalidateMemInfo();
     Y_NO_SANITIZE("address") Y_NO_SANITIZE("memory") size_t GetDeallocatedInPages() const;
-    static void CleanupPAllocList(TListEntry* root);
+    static void CleanupPAllocList(TPAllocListEntry* root);
     static void CleanupArrowList(TListEntry* root);
 
     void LockObject(::NKikimr::NUdf::TUnboxedValuePod value);
@@ -226,12 +265,19 @@ public:
     }
 
 private:
-    TAllocState::TListEntry PAllocList_;
-    TAllocState::TListEntry* Prev_ = nullptr;
+    TAllocState::TPAllocListEntry PAllocList_;
+    TAllocState::TPAllocListEntry* Prev_ = nullptr;
 };
 
-// TListEntry and IBoxedValue use the same place
-static_assert(sizeof(NUdf::IBoxedValue) == sizeof(TAllocState::TListEntry));
+static_assert(sizeof(TAllocState::TListEntry) == 2 * sizeof(void*));
+static_assert(alignof(TAllocState::TListEntry) == alignof(void*));
+static_assert(std::is_standard_layout_v<TAllocState::TListEntry>);
+static_assert(sizeof(TAllocState::TPAllocListEntry) == sizeof(TAllocState::TListEntry));
+static_assert(alignof(TAllocState::TPAllocListEntry) == alignof(TAllocState::TListEntry));
+static_assert(std::is_standard_layout_v<TAllocState::TPAllocListEntry>);
+static_assert(alignof(TAllocState::TPAllocListEntry) > TAllocState::TPAllocListEntry::PointerTag);
+// TPAllocListEntry and IBoxedValue use the same place.
+static_assert(sizeof(NUdf::IBoxedValue) == sizeof(TAllocState::TPAllocListEntry));
 
 class TBoxedValueWithFree: public NUdf::TBoxedValueBase {
 public:
@@ -240,18 +286,24 @@ public:
 
 struct TMkqlPAllocHeader {
     union {
-        TAllocState::TListEntry Entry;
+        TAllocState::TPAllocListEntry Entry;
         TBoxedValueWithFree Boxed;
     } U;
 
     size_t Size;
     ui64 Self; // should be placed right before pointer to allocated area, see GetMemoryChunkContext
+
+    bool IsBoxed() const noexcept {
+        return !decltype(U.Entry)::IsTagged(&U);
+    }
 };
 
 static_assert(sizeof(TMkqlPAllocHeader) ==
                   sizeof(size_t) +
-                      sizeof(TAllocState::TListEntry) +
+                      sizeof(TAllocState::TPAllocListEntry) +
                       sizeof(void*), "Padding is not allowed");
+static_assert(offsetof(TMkqlPAllocHeader, Size) == sizeof(TAllocState::TPAllocListEntry));
+static_assert(offsetof(TMkqlPAllocHeader, Self) == sizeof(TMkqlPAllocHeader) - sizeof(ui64));
 
 constexpr size_t ArrowAlignment = 64;
 
@@ -298,7 +350,7 @@ public:
 
     ~TScopedAlloc()
     {
-        if (!InitiallyAcquired_) {
+        if (!IsAttached()) {
             Acquire();
         }
         MyState_.KillAllBoxed();
@@ -312,6 +364,10 @@ public:
 
     void Acquire();
     void Release();
+
+    void SetPgExtensionsEnabled(bool enabled) {
+        MyState_.EnablePgExtensions = enabled;
+    }
 
     size_t GetUsed() const {
         return MyState_.GetUsed();

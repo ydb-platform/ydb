@@ -1,0 +1,6 @@
+SELECT
+    Just(index - 500000) AS value,
+    Unwrap(index / 2) AS fallback
+FROM
+    Input
+;

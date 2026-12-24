@@ -3,6 +3,9 @@
 #include "context.h"
 #include "source.h"
 
+#include <util/generic/algorithm.h>
+#include <util/generic/array_ref.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/overloaded.h>
 #include <util/generic/scope.h>
 #include <util/stream/output.h>
@@ -432,6 +435,9 @@ public:
 
         if (GroupBy) {
             item->Add(Q(Y(Q("group_by"), Q(BuildGroupBy(*GroupBy)))));
+            if (Where && !ctx.GroupByExprAfterWhere) {
+                item->Add(Q(Y(Q("group_by_expr_before_where"))));
+            }
             if (GroupBy->IsCompact) {
                 item->Add(Q(Y(Q("group_by_compact"))));
             }
@@ -535,7 +541,13 @@ private:
         }
 
         for (const auto& constraint : Source->Constraints) {
-            if (constraint.Condition && !constraint.Condition->Init(ctx, src)) {
+            if (!std::visit(TOverloaded{
+                                [](std::monostate) { return true; },
+                                [&](const TNonNull<TNodePtr>& condition) { return condition->Init(ctx, src); },
+                                [&](const TYqlJoinConstraint::TUsingColumns& columns) {
+                                    return NSQLTranslationV1::Init(ctx, src, columns, &TDeferredAtom::Build);
+                                },
+                            }, constraint.Condition)) {
                 return false;
             }
         }
@@ -740,7 +752,19 @@ private:
         return build(source.Node, source.Alias->Name, /*columns=*/{});
     }
 
+    TNodePtr BuildJoinConstraint(const TYqlJoinConstraint::TUsingColumns& constraint) const {
+        auto columns = Y();
+        for (const auto& column : constraint) {
+            columns->Add(column.GetLiteral() ? column.Build() : Y("EvaluateAtom", column.Build()));
+        }
+        return Q(std::move(columns));
+    }
+
     TNodePtr BuildJoinConstraint(const TYqlJoinConstraint& constraint) const {
+        if (const auto* usingColumns = std::get_if<TYqlJoinConstraint::TUsingColumns>(&constraint.Condition)) {
+            return Q(Y(Q(ToString(constraint.Kind)), Q("using"), BuildJoinConstraint(*usingColumns)));
+        }
+
         // YQL has no IMPLICIT CROSS JOIN (COMMA) over JOIN precedence.
         // Consider the following query:
         // FROM       (VALUES (01)      ) AS a(a)
@@ -752,9 +776,12 @@ private:
             kind = EYqlJoinKind::Inner;
         }
 
-        TNodePtr condition = constraint.Condition;
+        TNodePtr condition;
         if (constraint.Kind == EYqlJoinKind::Cross) {
+            YQL_ENSURE(std::holds_alternative<std::monostate>(constraint.Condition));
             condition = Y("Bool", Q("true"));
+        } else {
+            condition = std::get<TNonNull<TNodePtr>>(constraint.Condition);
         }
 
         return Q(Y(
@@ -774,43 +801,61 @@ private:
         return std::visit(
             TOverloaded{
                 [&](const TNodePtr& key) {
-                    return BuildYqlGroup(key);
+                    TNodePtr alias;
+                    if (const TString& label = key->GetLabel(); !label.empty()) {
+                        TPosition pos = key->GetLabelPos().GetOrElse(key->GetPos());
+                        alias = BuildQuotedAtom(std::move(pos), label);
+                    }
+
+                    return BuildYqlGroup(key, std::move(alias));
                 },
                 [&](const TGroupingSets::TRollup& rollup) {
-                    return BuildGroupingSet("rollup", rollup.Expressions);
+                    return BuildGroupingSet("rollup", {&rollup.Expressions, 1});
                 },
                 [&](const TGroupingSets::TCube& cube) {
-                    return BuildGroupingSet("cube", cube.Expressions);
+                    return BuildGroupingSet("cube", {&cube.Expressions, 1});
                 },
                 [&](const TGroupingSets& groupingSets) {
-                    return BuildGroupingSet(groupingSets);
+                    return BuildGroupingSet("sets", groupingSets.Sets);
                 },
             },
             element);
     }
 
-    TNodePtr BuildGroupingSet(const TGroupingSets& groupingSet) const {
-        TNodePtr node = Y("YqlGroupingSet", Q("sets"));
-        for (const TVector<TNodePtr>& set : groupingSet.Sets) {
-            node = L(std::move(node), Q(BuildList(set)));
+    TNodePtr BuildGroupingSet(const TString& kind, TArrayRef<const TVector<TNodePtr>> sets) const {
+        const bool hasAlias = AnyOf(sets, [](const auto& set) {
+            return AnyOf(set, [](const TNodePtr& key) { return !key->GetLabel().empty(); });
+        });
+
+        TNodePtr node = Y("YqlGroupingSet", Q(kind));
+        TNodePtr aliases = hasAlias ? Y(Q(kind)) : nullptr;
+        for (const auto& set : sets) {
+            TNodePtr keys = Y();
+            TNodePtr names = hasAlias ? Y() : nullptr;
+            for (const TNodePtr& key : set) {
+                keys = L(std::move(keys), key);
+                if (hasAlias) {
+                    TPosition pos = key->GetLabelPos().GetOrElse(key->GetPos());
+                    names = L(std::move(names), BuildQuotedAtom(std::move(pos), key->GetLabel()));
+                }
+            }
+
+            node = L(std::move(node), Q(std::move(keys)));
+            if (hasAlias) {
+                aliases = L(std::move(aliases), Q(std::move(names)));
+            }
         }
-        return BuildYqlGroup(std::move(node));
+
+        return BuildYqlGroup(std::move(node), hasAlias ? Q(std::move(aliases)) : nullptr);
     }
 
-    TNodePtr BuildGroupingSet(TString kind, const TVector<TNodePtr>& exprs) const {
-        return BuildYqlGroup(Y("YqlGroupingSet", Q(std::move(kind)), Q(BuildList(exprs))));
-    }
-
-    TNodePtr BuildList(const TVector<TNodePtr>& exprs) const {
-        TNodePtr list = Y();
-        for (TNodePtr e : exprs) {
-            list = L(std::move(list), std::move(e));
+    TNodePtr BuildYqlGroup(TNodePtr node, TNodePtr aliases = {}) const {
+        TNodePtr group = Y("YqlGroup", Y("Void"), Y("lambda", Q(Y()), std::move(node)));
+        if (aliases) {
+            group = L(std::move(group), std::move(aliases));
         }
-        return list;
-    }
 
-    TNodePtr BuildYqlGroup(TNodePtr node) const {
-        return Y("YqlGroup", Y("Void"), Y("lambda", Q(Y()), std::move(node)));
+        return group;
     }
 
     TNodePtr BuildWindows(const TMap<TString, TWindow>& windows) const {
@@ -1151,7 +1196,6 @@ public:
 
     struct TIn {
         TNodePtr Expression;
-        bool Compact = false;
     };
 
     using TVariant = std::variant<
@@ -1231,17 +1275,10 @@ private:
     TNodePtr ToSubLink(TNodePtr lambda, const TIn& in, const TContext& ctx) {
         TNodePtr compare = Y("lambda", Q(Y("value")), Y("==", in.Expression, "value"));
         TNodePtr link = Y("YqlSubLink", Q("any"), Y("Void"), Y("Void"), std::move(compare), std::move(lambda));
-        auto settings = Y();
         if (!ctx.AnsiInForEmptyOrNullableItemsCollections.Defined()) {
-            settings->Add(Q(Y(Q("warnNoAnsiIn"))));
+            link = L(std::move(link), Q(Y(Q(Y(Q("warnNoAnsiIn"))))));
         } else if (*ctx.AnsiInForEmptyOrNullableItemsCollections) {
-            settings->Add(Q(Y(Q("ansiIn"))));
-        }
-        if (in.Compact) {
-            settings->Add(Q(Y(Q("isCompact"))));
-        }
-        if (!ctx.AnsiInForEmptyOrNullableItemsCollections.Defined() || *ctx.AnsiInForEmptyOrNullableItemsCollections || in.Compact) {
-            link = L(std::move(link), Q(std::move(settings)));
+            link = L(std::move(link), Q(Y(Q(Y(Q("ansiIn"))))));
         }
         return link;
     }
@@ -1347,6 +1384,47 @@ TNodePtr ToTableExpression(TNodePtr source) {
     return ToTableExpression(TYqlSource{.Node = std::move(source)});
 }
 
+bool HasUnprojectedOrderByColumn(const TNodePtr& source) {
+    const auto* select = dynamic_cast<const TYqlSelectNode*>(source.Get());
+    if (!select || select->Args().SetItems.size() != 1 || select->Args().Limit || select->Args().Offset) {
+        return false;
+    }
+
+    const auto& item = select->Args().SetItems.front();
+    if (!item.OrderBy) {
+        return false;
+    }
+
+    THashSet<TString> projected;
+    for (const auto& term : item.Projection) {
+        if (term->IsAsterisk()) {
+            return false;
+        }
+        if (term->GetLabel()) {
+            projected.insert(term->GetLabel());
+        } else if (const auto* column = term->GetColumnName()) {
+            projected.insert(*column);
+            if (const auto* source = term->GetSourceName(); source && *source) {
+                projected.insert(DotJoin(*source, *column));
+            }
+        } else {
+            return false;
+        }
+    }
+
+    return AnyOf(item.OrderBy->Keys, [&](const auto& key) {
+        const auto* column = key->OrderExpr->GetColumnName();
+        if (!column) {
+            return false;
+        }
+        // ToTableExpression replaces the original source alias.
+        if (const auto* qualifier = key->OrderExpr->GetSourceName(); qualifier && *qualifier) {
+            return true;
+        }
+        return !projected.contains(*column) && !key->OrderExpr->CanBeType();
+    });
+}
+
 TYqlSelectArgs DestructYqlSelect(TNodePtr node) {
     const auto* select = dynamic_cast<const TYqlSelectNode*>(node.Get());
     YQL_ENSURE(select);
@@ -1408,10 +1486,9 @@ TNodePtr BuildYqlExistsSubquery(TNodePtr node) {
     return new TYqlSubLinkNode(std::move(node), variant);
 }
 
-TNodePtr BuildYqlInSubquery(TNodePtr node, TNodePtr expression, bool compact) {
+TNodePtr BuildYqlInSubquery(TNodePtr node, TNodePtr expression) {
     TYqlSubLinkNode::TIn variant = {
         .Expression = std::move(expression),
-        .Compact = compact,
     };
     return new TYqlSubLinkNode(std::move(node), std::move(variant));
 }

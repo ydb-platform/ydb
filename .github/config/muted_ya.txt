@@ -122,6 +122,7 @@ ydb/tests/compatibility/fq_streaming test_compatibility.py.TestStreamingCompatib
 ydb/tests/compatibility/indexes test_fulltext_index.py.TestFulltextIndex.test_fulltext_exact_feature_config[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/indexes test_fulltext_index.py.TestFulltextIndex.test_fulltext_index[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/indexes test_json_index.py.TestJsonIndex.test_json_index[rolling_stable-26-4-1_to_prestable-27-1-1-strict]
+ydb/tests/compatibility/indexes test_unique_index.py.TestUniqueIndex.test_unique_index[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/indexes test_vector_index.py.TestVectorIndex.test_vector_index[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-True]
@@ -154,6 +155,7 @@ ydb/tests/compatibility/topics test_topic.py.TestTopicMessagesBatchingDisabledRe
 ydb/tests/compatibility/topics test_topic.py.TestTopicMessagesBatchingDisabledRead.test_transactional_kafka_batch_rollback_is_not_read_after_batching_disable[restart_prestable-27-1-1_to_prestable-27-1-1]
 ydb/tests/compatibility/topics test_topic.py.TestTopicMessagesBatchingDisabledRead.test_transactional_plain_and_batched_messages_survive_batching_flag_disable[restart_prestable-27-1-1_to_prestable-27-1-1]
 ydb/tests/compatibility/topics test_topic.py.TestTopicRollingDowngrade.test_write_and_read_with_availability_period[rolling_stable-26-4-1_to_prestable-27-1-1]
+ydb/tests/compatibility/workloads test_snapshot_retention.py.TestSnapshotRetentionLegacyMixedCluster.test_snapshot_and_copy_with_default_flags[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/compatibility/workloads test_snapshot_retention.py.TestSnapshotRetentionLegacyRolling.test_snapshot_and_copy_during_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/workloads test_workload_manager.py.TestWorkloadManagerMixedCluster.test_workload_manager_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/fq/streaming py3test.[*/*] chunk

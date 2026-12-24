@@ -3,6 +3,7 @@
 #include <ydb/public/lib/ydb_cli/common/common.h>
 
 #include <util/datetime/base.h>
+#include <util/generic/function_ref.h>
 #include <util/generic/utility.h>
 
 #include <atomic>
@@ -17,10 +18,9 @@ inline void ValidateWorkloadWindow(ui32 seconds) {
 
 // waitUntil returns true if the workload finished before the deadline.
 // Returns the index of the first window that has not been reported.
-template <class TPrintWindow, class TWaitUntil, class TNow = decltype(&Now)>
-ui32 RunWorkloadStatsLoop(TInstant startTime, TInstant stopTime, TDuration windowDuration,
-                          TPrintWindow printWindow, TWaitUntil waitUntil,
-                          const std::atomic_bool* errorFlag = nullptr, TNow now = Now) {
+inline ui32 RunWorkloadStatsLoop(TInstant startTime, TInstant stopTime, TDuration windowDuration,
+                                 TFunctionRef<void(ui32)> printWindow, TFunctionRef<bool(TInstant)> waitUntil,
+                                 const std::atomic_bool* errorFlag = nullptr, TFunctionRef<TInstant()> now = &Now) {
     ui32 window = 1;
     auto nextWindow = startTime + windowDuration;
     while (!errorFlag || !errorFlag->load()) {

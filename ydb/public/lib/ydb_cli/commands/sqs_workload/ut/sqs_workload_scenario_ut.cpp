@@ -95,6 +95,17 @@ namespace NYdb::NConsoleClient {
             UNIT_ASSERT(option->GetHasArg() == NLastGetopt::NO_ARGUMENT);
         }
 
+        TVector<TString> ReadTimestampedStatsRow(const TString& output, size_t columns) {
+            const auto lines = StringSplitter(output).Split('\n').SkipEmpty().ToList<TStringBuf>();
+            UNIT_ASSERT_VALUES_EQUAL(lines.size(), 3);
+            UNIT_ASSERT(lines.front().EndsWith("Timestamp"));
+            const auto row = StringSplitter(lines.back()).Split(' ').SkipEmpty().ToList<TString>();
+            UNIT_ASSERT_VALUES_EQUAL(row.size(), columns);
+            TInstant timestamp;
+            UNIT_ASSERT(TInstant::TryParseIso8601(row.back(), timestamp));
+            return row;
+        }
+
         TClientCommand::TConfig MakeEmptyConfig() {
             static char arg0[] = "command";
             static char* argv[] = {arg0};
@@ -209,6 +220,57 @@ namespace NYdb::NConsoleClient {
                 UNIT_ASSERT_VALUES_EQUAL(row[2], seconds == 1 ? "6.000" : "3.000");
                 UNIT_ASSERT_VALUES_EQUAL(row[5], "6");
                 UNIT_ASSERT_VALUES_EQUAL(row[6], "0");
+            }
+        }
+
+        Y_UNIT_TEST(QuietWriterReportsTotalsExcludingWarmup) {
+            TStringStream output;
+            TSqsWorkloadStatsCollector collector(1, 0, /*quiet=*/true, /*printTimestamp=*/true,
+                /*windowDurationSec=*/5, /*totalDurationSec=*/3, /*warmupSec=*/1,
+                80.0, std::make_shared<std::atomic_bool>(false), output);
+            collector.AddPushAsyncRequestTaskToQueueEvent({});
+            collector.AddSentMessagesEvent({6 * 1024 * 1024, 6});
+
+            collector.PrintWindowStatsLoop(TInstant::Seconds(10), TInstant::Seconds(13), [](TInstant) { return true; });
+            UNIT_ASSERT(output.Str().empty());
+            collector.PrintTotalStats();
+
+            const auto row = ReadTimestampedStatsRow(output.Str(), 8);
+            UNIT_ASSERT_VALUES_EQUAL(row[0], "Total");
+            UNIT_ASSERT_VALUES_EQUAL(row[1], "3");
+            UNIT_ASSERT_VALUES_EQUAL(row[2], "3.000");
+            UNIT_ASSERT_VALUES_EQUAL(row[5], "6");
+        }
+
+        Y_UNIT_TEST(ReaderReportsPartialWindowOnlyAfterSuccessfulCompletion) {
+            for (bool failed : {false, true}) {
+                TStringStream output;
+                auto error = std::make_shared<std::atomic_bool>(false);
+                TSqsWorkloadStatsCollector collector(0, 1, /*quiet=*/false, /*printTimestamp=*/true,
+                    /*windowDurationSec=*/5, /*totalDurationSec=*/2, /*warmupSec=*/0, 80.0, error, output);
+                TSqsWorkloadStats::GotMessageEvent batch{4 * 1024 * 1024, 10, 8};
+                collector.AddGotMessageEvent(batch);
+
+                collector.PrintWindowStatsLoop(TInstant::Seconds(10), TInstant::Seconds(12), [&](TInstant deadline) {
+                    UNIT_ASSERT(deadline == TInstant::Max());
+                    collector.AddDeletedMessagesEvent({6});
+                    error->store(failed);
+                    return true;
+                });
+
+                UNIT_ASSERT_VALUES_EQUAL(collector.GetTotalReadMessages(), 8);
+                if (failed) {
+                    // Drain previously received messages, but do not report a successful window.
+                    const auto lines = StringSplitter(output.Str()).Split('\n').SkipEmpty().ToList<TStringBuf>();
+                    UNIT_ASSERT_VALUES_EQUAL(lines.size(), 2);
+                    continue;
+                }
+                const auto row = ReadTimestampedStatsRow(output.Str(), 15);
+                UNIT_ASSERT_VALUES_EQUAL(row[0], "1");
+                UNIT_ASSERT_VALUES_EQUAL(row[1], "4");
+                UNIT_ASSERT_VALUES_EQUAL(row[2], "2.000");
+                UNIT_ASSERT_VALUES_EQUAL(row[9], "6");
+                UNIT_ASSERT_VALUES_EQUAL(row[10], "3");
             }
         }
 

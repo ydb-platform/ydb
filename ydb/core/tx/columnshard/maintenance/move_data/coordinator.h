@@ -6,6 +6,9 @@
 #include <ydb/core/protos/tablet.pb.h>
 #include <ydb/core/tx/columnshard/common/blob.h>
 
+#include <ydb/library/actors/core/monotonic.h>
+
+#include <library/cpp/lwtrace/shuttle.h>
 #include <util/generic/hash_set.h>
 
 #include <deque>
@@ -23,8 +26,11 @@ class TMoveDataCoordinator {
 private:
     // On restart Hive resends the request; session progress is not persisted.
     struct TRequest {
+        ui64 Id = 0;
         TActorId Sender;
         THashSet<ui32> Groups;
+        TMonotonic QueuedAt = TMonotonic::Now();
+        NLWTrace::TOrbit Orbit = {};
     };
 
     enum class EPhase {
@@ -46,6 +52,7 @@ private:
     };
 
     TColumnShard* Self;
+    ui64 LastRequestId = 0;
     std::deque<TRequest> Requests;
     std::optional<TRequestState> State;
     bool AllPortionsLoaded = false;
@@ -57,6 +64,8 @@ private:
     void TransitToWaitingForGC(const TActorContext& ctx);
     void CollectPendingBlobDeletes();
     void OnGCTaskFinished(const TActorContext& ctx);
+    void TraceRequest(const char* event);
+    void TraceProgress(const char* phase);
     void ReportProgress();
     void ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse::EStatus status, const TActorContext& ctx);
     void UnsubscribeFromChanges();

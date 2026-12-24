@@ -1,11 +1,7 @@
 #include "meta.h"
 
 #include <ydb/core/formats/arrow/hash/calcer.h>
-<<<<<<< HEAD
-=======
-#include <ydb/core/local_indexes/bloom/sizing.h>
 #include <ydb/core/tx/columnshard/engines/scheme/index_info.h>
->>>>>>> f3d082d80a2 ([YDBBUGS-1477] Fix bloom indexes with mismatching numeric types. (#64516))
 #include <ydb/core/tx/columnshard/engines/storage/chunks/data.h>
 #include <ydb/core/tx/program/program.h>
 #include <ydb/core/tx/schemeshard/olap/schema/schema.h>
@@ -17,13 +13,9 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type_traits.h>
 #include <library/cpp/deprecated/atomic/atomic.h>
 
-<<<<<<< HEAD
-=======
-#include <bit>
 #include <cmath>
 #include <limits>
 
->>>>>>> f3d082d80a2 ([YDBBUGS-1477] Fix bloom indexes with mismatching numeric types. (#64516))
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
 namespace NKikimr::NOlap::NIndexes {
@@ -171,39 +163,17 @@ std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> TBloomIndexMeta::DoBui
 }
 
 bool TBloomIndexMeta::DoCheckValueImpl(const IBitsStorageViewer& data, const std::optional<ui64> category,
-<<<<<<< HEAD
-    const std::shared_ptr<arrow::Scalar>& value, const NArrow::NSSA::TIndexCheckOperation& op, const TIndexInfo&) const {
-    const ui32 hashesCount = Request.ResolvedHashesCount();
-    std::set<ui64> hashes;
-    AFL_VERIFY(op.GetOperation() == EOperation::Equals)("op", op.DebugString());
-    const ui32 bitsCount = data.GetBitsCount();
-    if (!!category) {
-        for (ui64 hashSeed = 0; hashSeed < hashesCount; ++hashSeed) {
-            const ui64 hash = NArrow::NHash::TXX64::CalcForScalar(value, hashSeed);
-            if (!data.Get(CombineHashes(*category, hash) % bitsCount)) {
-                return false;
-            }
-        }
-    } else {
-        for (ui64 hashSeed = 0; hashSeed < hashesCount; ++hashSeed) {
-            const ui64 hash = NArrow::NHash::TXX64::CalcForScalar(value, hashSeed);
-            if (!data.Get(hash % bitsCount)) {
-                return false;
-            }
-=======
     const std::shared_ptr<arrow::Scalar>& value, const NArrow::NSSA::TIndexCheckOperation& op, const TIndexInfo& info) const {
     auto hashValue = value;
     if (!category) {   // for subcolumns we do not know the target type
         hashValue = GetHashableScalar(value, info.GetColumnFieldVerified(GetColumnId())->type());
         if (!hashValue) {
             return true;
->>>>>>> f3d082d80a2 ([YDBBUGS-1477] Fix bloom indexes with mismatching numeric types. (#64516))
         }
     }
 
     const ui32 hashesCount = Request.ResolvedHashesCount();
-    YDB_LOG_VERIFY(op.GetOperation() == EOperation::Equals,
-        {"op", op.DebugString()});
+    AFL_VERIFY(op.GetOperation() == EOperation::Equals)("op", op.DebugString());
     const ui32 bitsCount = data.GetBitsCount();
     const auto checkCandidate = [&](const std::shared_ptr<arrow::Scalar>& candidate) {
         for (ui64 hashSeed = 0; hashSeed < hashesCount; ++hashSeed) {

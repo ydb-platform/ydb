@@ -1,22 +1,64 @@
+#include <ydb/core/formats/arrow/accessor/plain/accessor.h>
+#include <ydb/core/tx/columnshard/engines/scheme/index_info.h>
+#include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
+#include <ydb/core/tx/columnshard/engines/scheme/versions/snapshot_scheme.h>
+#include <ydb/core/tx/columnshard/engines/storage/chunks/column.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/bits_storage/abstract.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/bloom/meta.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/portions/extractor/default.h>
 #include <ydb/core/tx/columnshard/test_helper/helper.h>
 
-<<<<<<< HEAD
-=======
-#include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_binary.h>
-#include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/util.h>
->>>>>>> f3d082d80a2 ([YDBBUGS-1477] Fix bloom indexes with mismatching numeric types. (#64516))
 #include <library/cpp/testing/unittest/registar.h>
 
 namespace NKikimr::NOlap::NTest {
 
 namespace {
 
+constexpr ui32 PkColumnId = 1;
 constexpr ui32 ValueColumnId = 2;
 constexpr ui32 BloomIndexId = 1002;
+
+ISnapshotSchema::TPtr MakeBloomSchema(const NScheme::TTypeInfo& valueType, const double falsePositiveProbability) {
+    auto storages = TTestStoragesManager::GetInstance();
+    auto cache = std::make_shared<TSchemaObjectsCache>();
+
+    NKikimrSchemeOp::TColumnTableSchema proto;
+    const std::vector<NArrow::NTest::TTestColumn> columns = {
+        NArrow::NTest::TTestColumn("pk", NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)),
+        NArrow::NTest::TTestColumn("value", valueType),
+    };
+    *proto.MutableColumns()->Add() = columns[0].CreateColumn(PkColumnId);
+    *proto.MutableColumns()->Add() = columns[1].CreateColumn(ValueColumnId);
+    proto.AddKeyColumnNames("pk");
+    proto.SetVersion(1);
+
+    NIndexes::TRequestSettings request;
+    request.FalsePositiveProbability = falsePositiveProbability;
+    *proto.AddIndexes() = NIndexes::TIndexMetaContainer(
+        std::make_shared<NIndexes::TBloomIndexMeta>(BloomIndexId, "bloom_value", IStoragesManager::DefaultStorageId, false, ValueColumnId,
+            request, NIndexes::TReadDataExtractorContainer(std::make_shared<NIndexes::TDefaultDataExtractor>()),
+            NIndexes::IBitsStorageConstructor::GetDefault()))
+                              .SerializeToProto();
+
+    auto indexInfo = TIndexInfo::BuildFromProto(1, proto, storages, cache);
+    UNIT_ASSERT(indexInfo);
+    return std::make_shared<TSnapshotSchema>(cache->UpsertIndexInfo(std::move(*indexInfo)), TSnapshot(1, 1));
+}
+
+std::shared_ptr<NChunks::TChunkPreparation> BuildColumnChunkFromArray(
+    const ISnapshotSchema& schema, const ui32 columnId, const std::shared_ptr<arrow::Array>& column) {
+    auto loader = schema.GetIndexInfo().GetColumnLoaderVerified(columnId);
+    const auto& columnFeatures = schema.GetIndexInfo().GetColumnFeaturesVerified(columnId);
+    const auto& accessorConstructor = loader->GetAccessorConstructor();
+    auto accessor = std::make_shared<NArrow::NAccessor::TTrivialArray>(column);
+    const auto loadContext = loader->BuildAccessorContext(accessor->GetRecordsCount());
+    auto arrToWrite = accessorConstructor->Construct(accessor, loadContext);
+    UNIT_ASSERT(arrToWrite.IsSuccess());
+    auto blobAndMeta = accessorConstructor->SerializeToBlobAndMeta(*arrToWrite, loadContext);
+    return std::make_shared<NChunks::TChunkPreparation>(
+        std::move(blobAndMeta.Blob), *arrToWrite, TChunkAddress(columnId, 0), columnFeatures, std::move(blobAndMeta.Meta));
+}
 
 std::shared_ptr<NIndexes::TBloomIndexMeta> MakeBloomMeta(const double falsePositiveProbability, const ui32 columnId = ValueColumnId) {
     NIndexes::TRequestSettings request;
@@ -41,7 +83,7 @@ std::vector<TBloomCheck> MakeZeroChecks(const bool expected) {
 
 void CheckBloomValues(
     const NScheme::TTypeInfo& columnType, const std::shared_ptr<arrow::Scalar>& storedValue, const std::vector<TBloomCheck>& checks) {
-    const auto schema = MakeBloomSchema(columnType, NIndexes::NDefaults::FalsePositiveProbability, std::nullopt);
+    const auto schema = MakeBloomSchema(columnType, NIndexes::NDefaults::FalsePositiveProbability);
     const auto array = arrow::MakeArrayFromScalar(*storedValue, 1).ValueOrDie();
     const auto chunk = BuildColumnChunkFromArray(*schema, ValueColumnId, array);
     const THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>> data = { { ValueColumnId, { chunk } } };

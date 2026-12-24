@@ -3388,7 +3388,7 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             UPSERT INTO `/Root/bloomInt32PredicateTable` (id, v) VALUES (1, 5l);
         )");
 
-        CompactColumnTable(kikimr, "/Root/bloomInt32PredicateTable");
+        csController->WaitCompactions(TDuration::Seconds(5));
         ExecQuery(kikimr, UseQueryService, R"(
             ALTER OBJECT `/Root/bloomInt32PredicateTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);
         )");

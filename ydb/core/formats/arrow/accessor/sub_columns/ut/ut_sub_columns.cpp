@@ -436,11 +436,97 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
             std::make_shared<arrow::BinaryScalar>(std::make_shared<arrow::Buffer>((const ui8*)binaryJson.data(), binaryJson.size()), arrow::binary())));
     }
 
+<<<<<<< HEAD
     void CheckValueByPath(const NKikimr::NArrow::NAccessor::NSubColumns::TJsonPathAccessorTrie& jsonPathAccessorTrie, TStringBuf path, std::optional<TStringBuf> expected) {
         auto jsonPathAccessorResult = jsonPathAccessorTrie.GetAccessor(path);
         UNIT_ASSERT_C(jsonPathAccessorResult.IsSuccess(), TString(path) + " error: " + jsonPathAccessorResult.GetErrorMessage());
         auto jsonPathAccessor = jsonPathAccessorResult.DetachResult();
         UNIT_ASSERT(jsonPathAccessor->IsValid());
+=======
+
+
+    Y_UNIT_TEST(JsonPathResolutionMatchesExactPath) {
+        auto stats = BuildStats({ { R"("a"."b")", NSubColumns::EValueType::String } });
+
+        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, "$.a.b"), (TResolvedPath{0, NSubColumns::EValueType::String, ""}));
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionReturnsNoMatch) {
+        auto stats = BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson } });
+
+        CheckPathHasNoMatch(stats, "$.b");
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionMatchesQuotedMember) {
+        auto stats = BuildStats({ { R"("a.b")", NSubColumns::EValueType::String } });
+
+        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, "$.\"a.b\".c"), (TResolvedPath{0, NSubColumns::EValueType::String, "strict $.c"}));
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionRetainsArraySuffix) {
+        auto stats = BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson } });
+
+        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, "$.a[0].b"), (TResolvedPath{0, NSubColumns::EValueType::BinaryJson, "strict $[0].b"}));
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionMatchesAncestorBeforeUnstoredDescendant) {
+        auto stats = BuildStats({ { R"("d")", NSubColumns::EValueType::BinaryJson }, { R"("d"."e"."f")", NSubColumns::EValueType::BinaryJson } });
+
+        // A descendant stored path does not prevent selecting the longest stored ancestor.
+        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, "$.d.e"), (TResolvedPath{0, NSubColumns::EValueType::BinaryJson, "strict $.e"}));
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionRejectsInvalidPaths) {
+        auto stats = NSubColumns::TDictStats::BuildEmpty();
+
+        for (const auto& path : { "$.a.b.[2]", "$.b.", "$.c[]" }) {
+            UNIT_ASSERT(stats.ResolvePath(path).IsFail());
+        }
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionRetainsArrayAfterNonAsciiKey) {
+        auto stats = BuildStats({ { R"("ключ"."a")", NSubColumns::EValueType::BinaryJson } });
+
+        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, R"($."ключ".a[0])"),
+            (TResolvedPath{0, NSubColumns::EValueType::BinaryJson, "strict $[0]"}));
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionRetainsMemberAfterNonAsciiKey) {
+        auto stats = BuildStats({ { R"("ключ")", NSubColumns::EValueType::BinaryJson } });
+
+        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, R"($."ключ".a)"),
+            (TResolvedPath{0, NSubColumns::EValueType::BinaryJson, "strict $.a"}));
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionRetainsArrayAfterLineBreak) {
+        auto stats = BuildStats({ { R"("ключ"."a")", NSubColumns::EValueType::BinaryJson } });
+
+        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, "$.\"ключ\"\n.a[0]"),
+            (TResolvedPath{0, NSubColumns::EValueType::BinaryJson, "strict $[0]"}));
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionRetainsMemberAfterCrLf) {
+        auto stats = BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson } });
+
+        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, "$.a\r\n.b"),
+            (TResolvedPath{0, NSubColumns::EValueType::BinaryJson, "strict $.b"}));
+    }
+
+    void CheckMostSpecificStoredPath(const std::initializer_list<std::pair<TStringBuf, TStringBuf>>& columns, const TStringBuf otherName,
+        const TStringBuf otherValue, const TStringBuf path, const TStringBuf expected) {
+        auto array = BuildArrayWithStoredPaths(columns, otherName, otherValue);
+        auto accessorResult = array->GetPathAccessor(NSubColumns::ParseJsonPathAsSubcolumn(path).DetachResult(), 1);
+        UNIT_ASSERT_C(accessorResult.IsSuccess(), accessorResult.GetErrorMessage());
+        accessorResult.DetachResult()->VisitValues([expected](const std::optional<TStringBuf>& value) {
+            UNIT_ASSERT_VALUES_EQUAL(value, expected);
+        });
+    }
+
+    void CheckValueByPath(const std::shared_ptr<IChunkedArray>& accessor, TStringBuf path, std::optional<TStringBuf> expected) {
+        static const auto stats = BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson } });
+        auto pathInfo = ResolvePathVerified(stats, path);
+        NSubColumns::TJsonPathAccessor jsonPathAccessor(accessor, std::move(pathInfo.RemainingPath), pathInfo.ValueType);
+>>>>>>> b338f02564b ([YDBBUGS-1575] Fix handling of UTF-8 and newlines in JsonPath (#64758))
 
         int callsCount = 0;
         jsonPathAccessor->VisitValues([&](const std::optional<TStringBuf>& value) {

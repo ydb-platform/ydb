@@ -65,7 +65,20 @@ TString GetValidJoinKind(const TString& joinKind) {
 
 namespace {
 
-bool BadKeyTypeForHashJoin(const TTypeAnnotationNode* type) {
+bool IsMultiColumnBlockValue(const TTypeAnnotationNode& type) {
+    switch (type.GetKind()) {
+        case ETypeAnnotationKind::Tuple:
+        case ETypeAnnotationKind::Struct:
+            return true;
+        case ETypeAnnotationKind::Data:
+            return NUdf::GetDataTypeInfo(type.Cast<TDataExprType>()->GetSlot()).Features & NUdf::TzDateType;
+        default:
+            return false;
+    }
+}
+
+bool BadKeyTypeForHashJoin(const TTypeAnnotationNode* type, bool equalNulls) {
+    const bool nullable = type && type->HasOptionalOrNull();
     while (type && (type->GetKind() == ETypeAnnotationKind::Tagged || type->GetKind() == ETypeAnnotationKind::Optional)) {
         if (type->GetKind() == ETypeAnnotationKind::Tagged) {
             type = type->Cast<TTaggedExprType>()->GetBaseType();
@@ -76,6 +89,12 @@ bool BadKeyTypeForHashJoin(const TTypeAnnotationNode* type) {
 
     Y_ENSURE(type, "Null type for join key");
 
+    // Ordinary equality must reject NULLs inside a composite key. The block
+    // join compares the flattened components and can match two such NULLs.
+    if (!equalNulls && nullable && IsMultiColumnBlockValue(*type)) {
+        return true;
+    }
+
     switch (type->GetKind()) {
         case ETypeAnnotationKind::List:
         case ETypeAnnotationKind::Dict:
@@ -84,14 +103,14 @@ bool BadKeyTypeForHashJoin(const TTypeAnnotationNode* type) {
             return true;
         case ETypeAnnotationKind::Struct:
             for (const auto* item : type->Cast<TStructExprType>()->GetItems()) {
-                if (BadKeyTypeForHashJoin(item->GetItemType())) {
+                if (BadKeyTypeForHashJoin(item->GetItemType(), equalNulls)) {
                     return true;
                 }
             }
             return false;
         case ETypeAnnotationKind::Tuple:
             for (const auto* element : type->Cast<TTupleExprType>()->GetItems()) {
-                if (BadKeyTypeForHashJoin(element)) {
+                if (BadKeyTypeForHashJoin(element, equalNulls)) {
                     return true;
                 }
             }
@@ -99,6 +118,33 @@ bool BadKeyTypeForHashJoin(const TTypeAnnotationNode* type) {
         default:
             return false;
     }
+}
+
+// The block join flattens compound values. It cannot restore a separate
+// null bitmap for the enclosing value, including NULLs added by an outer join.
+bool CanPackBlockJoinOutput(const TTypeAnnotationNode& type) {
+    if (type.HasNestedOptional()) {
+        return false;
+    }
+    return type.GetKind() != ETypeAnnotationKind::Optional ||
+           !IsMultiColumnBlockValue(*type.Cast<TOptionalExprType>()->GetItemType());
+}
+
+bool CanPackBlockJoinOutputs(const TOpJoin& join, TExprContext& ctx) {
+    if (!join.Type || !join.Type->HasOptional()) {
+        return true;
+    }
+    // Only check columns returned by the join. Earlier rules may run before liveness analysis.
+    if (const auto& outputs = join.Props.Analysis.LiveOut) {
+        for (const auto id : *outputs) {
+            if (const auto* type = join.GetIUType(id, ctx); type && !CanPackBlockJoinOutput(*type)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    const auto& columns = join.Type->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>()->GetItems();
+    return AllOf(columns, [](const auto* column) { return CanPackBlockJoinOutput(*column->GetItemType()); });
 }
 
 } // anonymous namespace
@@ -115,7 +161,7 @@ EJoinAlgoType GetPhysicalJoinAlgo(const TOpJoin& join, const TRBOContext& ctx) {
 
 bool CanUseBlockHashJoin(const TOpJoin& join, const TRBOContext& ctx) {
     const auto& config = *ctx.KqpCtx.Config;
-    if (!config.GetUseBlockHashJoin()) {
+    if (!config.GetUseBlockHashJoin() || !CanPackBlockJoinOutputs(join, ctx.ExprCtx)) {
         return false;
     }
     const auto kind = GetValidJoinKind(join.JoinKind);
@@ -130,8 +176,8 @@ bool CanUseBlockHashJoin(const TOpJoin& join, const TRBOContext& ctx) {
         return false;
     }
     for (const auto& key : join.GetAllKeys()) {
-        if (BadKeyTypeForHashJoin(join.GetLeftInput()->GetIUType(key.first, ctx.ExprCtx)) ||
-            BadKeyTypeForHashJoin(join.GetRightInput()->GetIUType(key.second, ctx.ExprCtx))) {
+        if (BadKeyTypeForHashJoin(join.GetLeftInput()->GetIUType(key.first, ctx.ExprCtx), key.EqualNulls) ||
+            BadKeyTypeForHashJoin(join.GetRightInput()->GetIUType(key.second, ctx.ExprCtx), key.EqualNulls)) {
             return false;
         }
     }

@@ -38,17 +38,22 @@ inline std::optional<TString> ValidatePDiskSlotConfig(
     return {};
 }
 
+inline std::optional<TString> ValidatePDiskSchedulerConfig(
+        const NKikimrBlobStorage::TPDiskConfig& config,
+        TStringBuf context) {
+    if (auto error = TPDiskSchedulerConfig{}.Apply(&config)) {
+        return TStringBuilder() << context << " " << *error << " in PDiskConfig";
+    }
+    return {};
+}
+
 inline std::optional<TString> ValidatePDiskConfig(
         const NKikimrBlobStorage::TPDiskConfig& config,
         TStringBuf context) {
     if (auto error = ValidatePDiskSlotConfig(config, context)) {
         return error;
     }
-    if (auto error = TPDiskSchedulerConfig{}.Apply(&config)) {
-        return TStringBuilder() << context << " " << *error << " in PDiskConfig";
-    }
-
-    return {};
+    return ValidatePDiskSchedulerConfig(config, context);
 }
 
 } // namespace NKikimr

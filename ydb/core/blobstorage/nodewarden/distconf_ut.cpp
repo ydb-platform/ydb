@@ -1097,6 +1097,43 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         checkRejected(corrected);
     }
 
+    Y_UNIT_TEST_TWIN(ValidateInheritedPDiskSchedulerWeightsOnReassignment, useHostDefault) {
+        auto current = MakeStorageConfig(3, 2, {1});
+        const auto clean = current;
+        auto* host = current.MutableBlobStorageConfig()->MutableDefineHostConfig(1);
+        auto* legacy = useHostDefault ? host->MutableDefaultHostPDiskConfig()
+                                     : host->MutableDrive(0)->MutablePDiskConfig();
+        legacy->SetLowReadWeight(0);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&current);
+
+        auto next = current;
+        next.SetGeneration(current.GetGeneration() + 1);
+        // A direct host-only update must not introduce invalid weights for a future target.
+        const auto introduced = NStorage::ValidateConfigUpdate(clean, next);
+        UNIT_ASSERT(introduced);
+        UNIT_ASSERT_STRING_CONTAINS(*introduced, "LowReadWeight");
+        UNIT_ASSERT(!NStorage::ValidateConfigUpdate(current, next));
+
+        auto* ss = next.MutableBlobStorageConfig()->MutableServiceSet();
+        ss->Clear();
+        AddMultiVDiskGroup(next, {2}, TBlobStorageGroupType::ErasureNone);
+        auto* target = ss->MutablePDisks(0);
+        target->MutablePDiskConfig()->CopyFrom(*legacy);
+        const auto error = NStorage::ValidateConfigUpdate(current, next);
+        UNIT_ASSERT_C(!error, error.value_or(""));
+
+        auto checkRejected = [&] {
+            auto error = NStorage::ValidateConfigUpdate(current, next);
+            UNIT_ASSERT(error);
+            UNIT_ASSERT_STRING_CONTAINS(*error, "LowReadWeight");
+        };
+        target->SetPath("/dev/other");
+        checkRejected();
+        target->SetPath(host->GetDrive(0).GetPath());
+        target->MutablePDiskConfig()->SetLogWeight(42);
+        checkRejected();
+    }
+
     Y_UNIT_TEST(ValidateConfigUpdateKeepsInheritedPileOverride) {
         const auto current = MakeTwoPileConfigWithInheritedOverride();
         UNIT_ASSERT(!NStorage::ValidateConfig(current)); // The committed config stays valid after a rollback.

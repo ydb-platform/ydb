@@ -882,6 +882,26 @@ Y_UNIT_TEST_SUITE(StateStorageConfigValidation) {
         UNIT_ASSERT(err.empty());
     }
 
+    Y_UNIT_TEST(StartupPDiskSchedulerWarningsPreserveErrors) {
+        NKikimrConfig::TAppConfig config;
+        auto* bs = config.MutableBlobStorageConfig();
+        auto* host = bs->AddDefineHostConfig();
+        host->MutableDefaultHostPDiskConfig()->SetLogWeight(Max<ui64>());
+        auto* pdisk = bs->MutableServiceSet()->AddPDisks()->MutablePDiskConfig();
+        pdisk->SetLowReadWeight(0);
+
+        std::vector<TString> messages;
+        UNIT_ASSERT_EQUAL(ValidateConfig(config, messages, EConfigValidationMode::Startup), EValidationResult::Warn);
+        UNIT_ASSERT_VALUES_EQUAL(messages.size(), 2);
+        UNIT_ASSERT_STRING_CONTAINS(messages[0], "overflow");
+        UNIT_ASSERT_STRING_CONTAINS(messages[1], "LowReadWeight");
+
+        pdisk->SetMaxSlots(2);
+        messages.clear();
+        UNIT_ASSERT_EQUAL(ValidateConfig(config, messages, EConfigValidationMode::Startup), EValidationResult::Error);
+        UNIT_ASSERT_STRING_CONTAINS(messages.front(), "MaxSlots requires ExpectedSlotSize");
+    }
+
     Y_UNIT_TEST(ValidateConfigExpectedSlotSizeRequiresMaxSlots) {
         NKikimrConfig::TAppConfig proposed;
         auto* pdiskConfig = proposed.MutableBlobStorageConfig()

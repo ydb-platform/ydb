@@ -45,8 +45,6 @@ struct TLocalLookup {
         });
         Runtime.EnableScheduleForActor(
             Runtime.GetActorSystem(0)->LookupLocalService(NMetadata::NProvider::MakeServiceId(Runtime.GetNodeId(0))));
-        Runtime.GetAppData().FeatureFlags.SetEnableStreamingQueries(true);
-        Runtime.GetAppData().FeatureFlags.SetEnableStreamingQueriesCounters(true);
 
         NTopic::TReadSessionSettings settings;
         settings.WithoutConsumer().AppendTopics(NTopic::TTopicReadSettings(output).AppendPartitionIds(0));

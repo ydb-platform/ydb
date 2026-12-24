@@ -3,6 +3,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <algorithm>
+
 using TDataCenterState = NKikimrBlobStorage::TDataCenterState;
 
 using namespace NKikimr;
@@ -38,15 +40,74 @@ void RunCheckFailModel(TBlobStorageGroupType::EErasureSpecies erasure) {
 
 namespace {
 
-TBlobStorageGroupInfo MakeMirror3dcInfo(const TMirror3dcGroupState& realms) {
-    TBlobStorageGroupInfo::TDynamicInfo dynamic(TGroupId::Zero(), 1);
+TBlobStorageGroupInfo MakeMirror3dcInfo(const TMirror3dcGroupState& realms, ui32 domains = 4, ui32 generation = 1) {
+    TBlobStorageGroupInfo::TDynamicInfo dynamic(TGroupId::Zero(), generation);
     dynamic.Mirror3dcState = realms;
-    return TBlobStorageGroupInfo(TBlobStorageGroupInfo::TTopology(TBlobStorageGroupType::ErasureMirror3dc, 3, 4, 1), std::move(dynamic), "");
+    return TBlobStorageGroupInfo(TBlobStorageGroupInfo::TTopology(TBlobStorageGroupType::ErasureMirror3dc, 3, domains, 1), std::move(dynamic), "");
+}
+
+void CheckMetadataQuorumIntersection(const TBlobStorageGroupInfo& previous, const TBlobStorageGroupInfo& next) {
+    using TDisks = TBlobStorageGroupInfo::TGroupVDisks;
+    using TState = NKikimrBlobStorage::TGroupState;
+    TGroupQuorumTracker initial(&previous);
+    ui32 targets = 0;
+    for (const auto& disk : previous.GetVDisks()) {
+        const auto id = previous.GetVDiskId(disk.OrderNumber);
+        if (previous.IsWriteTargetRealm(id.FailRealm)) {
+            targets |= 1u << disk.OrderNumber;
+        } else {
+            initial.ExcludeDisk(id);
+        }
+    }
+
+    UNIT_ASSERT(next.CheckMetadataQuorumForGroup(~TDisks(&next.GetTopology())));
+    bool acknowledged = false;
+    for (ui32 mask = targets; mask; mask = (mask - 1) & targets) {
+        auto tracker = initial;
+        for (const auto& disk : previous.GetVDisks()) {
+            const ui32 bit = 1u << disk.OrderNumber;
+            if (targets & bit) {
+                tracker.ProcessReply(previous.GetVDiskId(disk.OrderNumber),
+                    mask & bit ? NKikimrProto::OK : NKikimrProto::ERROR);
+            }
+        }
+        if (tracker.CalculateStatus() != NKikimrProto::OK) {
+            continue;
+        }
+        acknowledged = true;
+        // The complement is the largest possible sync set disjoint from this acknowledged write.
+        // Disk order is unchanged across a realm-state transition.
+        const auto recipients = TDisks::CreateFromMask(&next.GetTopology(), mask);
+        UNIT_ASSERT_C(!next.CheckMetadataQuorumForGroup(~recipients),
+            TState::EState_Name(previous.GetMirror3dcState().State) << " -> "
+            << TState::EState_Name(next.GetMirror3dcState().State)
+            << " targets# " << targets << " acknowledged# " << mask);
+    }
+    UNIT_ASSERT(acknowledged);
 }
 
 } // namespace
 
 Y_UNIT_TEST_SUITE(TDsProxyQuorumTracker) {
+    Y_UNIT_TEST(MetadataWritesIntersectNextGenerationSync) {
+        for (const auto& edge : Mirror3dcAllowedGroupTransitions) {
+            auto before = *GetMirror3dcRealmStates(edge.From);
+            std::sort(before.begin(), before.end());
+            do {
+                auto after = *GetMirror3dcRealmStates(edge.To);
+                std::sort(after.begin(), after.end());
+                do {
+                    if (IsAllowedMirror3dcGroupTransition({edge.From, before}, {edge.To, after})) {
+                        for (ui32 domains : {3u, 4u}) {
+                            CheckMetadataQuorumIntersection(MakeMirror3dcInfo({edge.From, before}, domains, 1),
+                                MakeMirror3dcInfo({edge.To, after}, domains, 2));
+                        }
+                    }
+                } while (std::next_permutation(after.begin(), after.end()));
+            } while (std::next_permutation(before.begin(), before.end()));
+        }
+    }
+
     Y_UNIT_TEST(NormalMatchesLegacyAfterEveryReply) {
         const auto info = MakeMirror3dcInfo({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
         for (ui32 mask = 0; mask < (1u << 12); ++mask) {

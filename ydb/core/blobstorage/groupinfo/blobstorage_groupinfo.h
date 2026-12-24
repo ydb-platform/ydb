@@ -393,6 +393,8 @@ public:
     bool CheckQuorumForGroup(const TGroupVDisks& disks, EQuorum quorum = EQuorum::ReadWrite) const;
     // Client I/O and full sync require a supported realm configuration.
     bool CheckQuorumForConfiguredGroup(const TGroupVDisks& disks) const;
+    // Only for the generation boundary on an existing Hull, never for writes or lost-data recovery.
+    bool CheckMetadataQuorumForGroup(const TGroupVDisks& disks) const;
     bool CheckFailureModelForSubgroup(ui32 blobHash, const TSubgroupVDisks& failedDisks) const;
     bool CheckQuorumForSubgroup(ui32 blobHash, const TSubgroupVDisks& disks) const;
     bool CheckQuorumForLayout(ui32 blobHash, const TSubgroupPartLayout& parts, EQuorum quorum = EQuorum::ReadWrite) const;
@@ -404,6 +406,7 @@ public:
         bool allowNormalOsiris22 = false) const;
     // Prepare the realm roles in the blob's subgroup order for repeated checks.
     std::optional<TBlobQuorum> TryPrepareBlobQuorum(ui32 blobHash) const;
+    static bool HasMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config, const TGroupVDisks& unconfirmed);
     static bool CanHideMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config, const TGroupVDisks& uncertainDisks);
     const TTopology &GetTopology() const { return *Topology; }
     const TDynamicInfo &GetDynamicInfo() const { return Dynamic; }

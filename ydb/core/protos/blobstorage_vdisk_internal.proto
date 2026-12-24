@@ -1,5 +1,6 @@
 import "ydb/core/protos/base.proto";
 import "ydb/core/protos/blobstorage.proto";
+import "ydb/core/protos/blobstorage_base.proto";
 import "ydb/core/protos/blobstorage_disk.proto";
 import "ydb/core/protos/config.proto";
 
@@ -324,6 +325,18 @@ message TMetadataEntryPoint {
     optional uint32 HullCompSortedPartsNum = 3;
     reserved 4;
     optional TElectionState Election = 5;
+
+    message TGroupConfig {
+        // Only generation-bound placement and quorum fields. No key material or pool settings.
+        optional NKikimrBlobStorage.TGroupInfo CurrentGroup = 1;
+        optional fixed64 IncarnationGuid = 2;
+        optional uint32 MetadataGeneration = 3;
+        // The last distinct configuration seen by this incarnation, possibly across a gap.
+        optional NKikimrBlobStorage.TGroupInfo PreviousGroup = 4;
+        // Historical evidence only. A restart must establish current readiness again.
+        optional uint32 DurabilityReplicatedGeneration = 5;
+    }
+    optional TGroupConfig GroupConfig = 6;
 }
 
 message TChunkKeeperEntryPoint {

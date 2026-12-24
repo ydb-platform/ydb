@@ -93,6 +93,7 @@ Y_UNIT_TEST(LegacyAndElectionRoundTrip) {
     TMetadataEntryPoint decoded;
     UNIT_ASSERT(decoded.ParseFromString(legacy.SerializeAsString()));
     UNIT_ASSERT(!decoded.HasElection());
+    UNIT_ASSERT(!decoded.HasGroupConfig());
     UNIT_ASSERT_VALUES_EQUAL(decoded.GetHullCompLevel0MaxSstsAtOnce(), 7);
     UNIT_ASSERT_VALUES_EQUAL(decoded.GetHullCompSortedPartsNum(), 11);
 
@@ -116,6 +117,196 @@ Y_UNIT_TEST(LegacyAndElectionRoundTrip) {
     UNIT_ASSERT_VALUES_EQUAL(election.GetVotedFor().GetRing(), 1);
     UNIT_ASSERT_VALUES_EQUAL(election.GetVotedFor().GetDomain(), 2);
     UNIT_ASSERT_VALUES_EQUAL(election.GetVotedFor().GetVDisk(), 3);
+}
+
+Y_UNIT_TEST(GroupConfigRejectsRollbackAndSubstitution) {
+    const TBlobStorageGroupInfo info(TBlobStorageGroupType::ErasureMirror3dc, 1, 3, 3);
+    auto stored = MakeVDiskGroupConfig(info, 123);
+    stored.SetMetadataGeneration(6);
+    stored.MutableCurrentGroup()->SetGroupGeneration(7);
+    auto next = stored;
+    next.SetMetadataGeneration(7);
+    UNIT_ASSERT(CanStartWithGroupConfig(stored, next));
+    next.MutableCurrentGroup()->SetGroupGeneration(6);
+    UNIT_ASSERT(!CanStartWithGroupConfig(stored, next));
+    next = stored;
+    next.MutableCurrentGroup()->SetMirror3dcState(NKikimrBlobStorage::TGroupState::DC_FAILURE);
+    UNIT_ASSERT(!CanStartWithGroupConfig(stored, next));
+    next = stored;
+    next.MutableCurrentGroup()->MutableRings(0)->SetState(NKikimrBlobStorage::TDataCenterState::LEAVING);
+    UNIT_ASSERT(!CanStartWithGroupConfig(stored, next));
+    next = stored;
+    next.MutableCurrentGroup()->MutableRings(2)->MutableFailDomains(1)->MutableVDiskLocations(0)->SetVDiskSlotID(42);
+    UNIT_ASSERT(!CanStartWithGroupConfig(stored, next));
+    next.MutableCurrentGroup()->SetGroupGeneration(8);
+    UNIT_ASSERT(CanStartWithGroupConfig(stored, next));
+    next.MutableCurrentGroup()->SetGroupID(42);
+    UNIT_ASSERT(!CanStartWithGroupConfig(stored, next));
+}
+
+TVDiskGroupConfig MirrorConfig(ui32 generation, EMirror3dcGroupState state, ui64 guid = 123) {
+    TVDiskGroupConfig config;
+    config.SetIncarnationGuid(guid);
+    auto* group = config.MutableCurrentGroup();
+    group->SetGroupID(42);
+    group->SetGroupGeneration(generation);
+    group->SetErasureSpecies(TBlobStorageGroupType::ErasureMirror3dc);
+    group->SetMirror3dcState(state);
+    const auto roles = *GetMirror3dcRealmStates(state);
+    for (auto role : roles) {
+        auto* ring = group->AddRings();
+        ring->SetState(role);
+        auto* location = ring->AddFailDomains()->AddVDiskLocations();
+        location->SetNodeID(group->RingsSize());
+        location->SetPDiskID(1);
+        location->SetVDiskSlotID(1);
+    }
+    return config;
+}
+
+Y_UNIT_TEST(FirstSyncAfterRejoinSurvivesConfigCommitAndRestart) {
+    using G = NKikimrBlobStorage::TGroupState;
+    for (auto from : {G::DC_SOLO_RECOVERY_INV1, G::DC_SOLO_RECOVERY_INV2}) {
+        auto stored = MirrorConfig(11, from);
+        stored.SetMetadataGeneration(11);
+        auto next = MirrorConfig(12, G::DC_FAILURE_INV1);
+        PrepareMetadataSync(stored, next);
+        UNIT_ASSERT(NeedsTwoRealmSync(next));
+        UNIT_ASSERT(!CanConfirmLocalFinal(next, 1));
+        UNIT_ASSERT_VALUES_EQUAL(next.GetMetadataGeneration(), 11);
+        auto restart = [&](const TVDiskGroupConfig& saved, ui64 guid = 123) {
+            auto current = MirrorConfig(12, G::DC_FAILURE_INV1, guid);
+            PrepareMetadataSync(saved, current);
+            return current;
+        };
+        auto recovered = restart(next);
+        UNIT_ASSERT(NeedsTwoRealmSync(recovered));
+        UNIT_ASSERT(!CanConfirmLocalFinal(recovered, 1));
+        recovered.SetMetadataGeneration(12);
+        UNIT_ASSERT(!NeedsTwoRealmSync(restart(recovered)));
+        UNIT_ASSERT(CanConfirmLocalFinal(restart(recovered), 1));
+        UNIT_ASSERT(NeedsTwoRealmSync(restart(recovered, 456)));
+        UNIT_ASSERT(!restart(recovered, 456).HasMetadataGeneration());
+        UNIT_ASSERT(!CanConfirmLocalFinal(restart(recovered, 456), 1));
+        recovered.SetMetadataGeneration(13);
+        UNIT_ASSERT(!restart(recovered).HasMetadataGeneration());
+        UNIT_ASSERT(!CanConfirmLocalFinal(recovered, 1));
+        recovered.SetMetadataGeneration(11);
+        UNIT_ASSERT(NeedsTwoRealmSync(restart(recovered)));
+        UNIT_ASSERT(!CanConfirmLocalFinal(restart(recovered), 1));
+        recovered.ClearMetadataGeneration();
+        UNIT_ASSERT(NeedsTwoRealmSync(restart(recovered)));
+        UNIT_ASSERT(!CanConfirmLocalFinal(restart(recovered), 1));
+        UNIT_ASSERT(NeedsTwoRealmSync(restart({})));
+    }
+}
+
+Y_UNIT_TEST(FirstExclusionSurvivesRepeatedRestarts) {
+    using G = NKikimrBlobStorage::TGroupState;
+    auto first = MirrorConfig(11, G::DC_FAILURE);
+    first.SetMetadataGeneration(11);
+    auto next = MirrorConfig(12, G::DC_FAILURE_INV1);
+    PrepareMetadataSync(first, next);
+    for (unsigned restart = 0; restart < 3; ++restart) {
+        UNIT_ASSERT_VALUES_EQUAL(next.GetPreviousGroup().GetGroupGeneration(), 11);
+        UNIT_ASSERT(!NeedsTwoRealmSync(next));
+        UNIT_ASSERT(CanConfirmLocalFinal(next, 0));
+        auto same = MirrorConfig(12, G::DC_FAILURE_INV1);
+        PrepareMetadataSync(next, same);
+        next = std::move(same);
+    }
+    auto gap = MirrorConfig(13, G::DC_FAILURE_INV1);
+    PrepareMetadataSync(first, gap);
+    UNIT_ASSERT(NeedsTwoRealmSync(gap));
+    UNIT_ASSERT(!gap.HasMetadataGeneration());
+    UNIT_ASSERT(!CanConfirmLocalFinal(gap, 0));
+
+    auto moved = MirrorConfig(12, G::DC_FAILURE_INV1);
+    moved.MutableCurrentGroup()->MutableRings(0)->MutableFailDomains(0)->MutableVDiskLocations(0)->SetVDiskSlotID(7);
+    PrepareMetadataSync(first, moved);
+    UNIT_ASSERT(NeedsTwoRealmSync(moved));
+    UNIT_ASSERT(!CanConfirmLocalFinal(moved, 0));
+    next.SetMetadataGeneration(12);
+    auto pending = MirrorConfig(13, G::DC_FAILURE_INV2_PENDING);
+    PrepareMetadataSync(next, pending);
+    UNIT_ASSERT(CanConfirmLocalFinal(pending, 0));
+    auto active = MirrorConfig(14, G::DC_FAILURE_INV2);
+    PrepareMetadataSync(pending, active);
+    UNIT_ASSERT(!CanConfirmLocalFinal(active, 0));
+}
+
+Y_UNIT_TEST(SoloRecoveryRestartProofIsBoundToIncarnationAndRole) {
+    using G = NKikimrBlobStorage::TGroupState;
+    using DC = NKikimrBlobStorage::TDataCenterState;
+    for (auto [pending, active] : {std::pair{G::DC_SOLO_RECOVERY_INV1_PENDING, G::DC_SOLO_RECOVERY_INV1},
+            std::pair{G::DC_SOLO_RECOVERY_INV2_PENDING, G::DC_SOLO_RECOVERY_INV2}}) {
+        auto before = MirrorConfig(10, pending);
+        before.SetMetadataGeneration(10);
+        auto prepare = [&](const TVDiskGroupConfig& stored, ui64 guid = 123) {
+            auto config = MirrorConfig(11, active, guid);
+            PrepareMetadataSync(stored, config);
+            return config;
+        };
+        UNIT_ASSERT(!CanCancelSoloRecovery(prepare(before), 0)); // M10 alone is insufficient.
+        before.SetDurabilityReplicatedGeneration(10);
+        const auto valid = prepare(before);
+        UNIT_ASSERT(CanCancelSoloRecovery(valid, 0));
+        UNIT_ASSERT(CanConfirmLocalFinal(valid, 0));
+        UNIT_ASSERT(CanConfirmLocalFinal(prepare(valid), 0));
+        UNIT_ASSERT(!CanConfirmLocalFinal(prepare(valid, 456), 0));
+        UNIT_ASSERT(!CanConfirmLocalFinal(prepare({}), 0));
+        UNIT_ASSERT(!CanCancelSoloRecovery(valid, 1));
+        auto completed = valid;
+        completed.SetMetadataGeneration(11);
+        completed.SetDurabilityReplicatedGeneration(11);
+        UNIT_ASSERT(CanCancelSoloRecovery(prepare(completed), 0));
+        completed.SetDurabilityReplicatedGeneration(12);
+        UNIT_ASSERT(!CanCancelSoloRecovery(prepare(completed), 0));
+        auto revoked = valid;
+        revoked.ClearDurabilityReplicatedGeneration();
+        UNIT_ASSERT(!CanCancelSoloRecovery(prepare(revoked), 0));
+        auto changed = before;
+        changed.MutableCurrentGroup()->MutableRings(0)->SetState(DC::RECOVERING);
+        changed.MutableCurrentGroup()->MutableRings(1)->SetState(DC::INCLUDED);
+        UNIT_ASSERT(!CanCancelSoloRecovery(prepare(changed), 0));
+        changed = before;
+        changed.MutableCurrentGroup()->MutableRings(0)->MutableFailDomains(0)->MutableVDiskLocations(0)->SetPDiskID(7);
+        UNIT_ASSERT(!CanCancelSoloRecovery(prepare(changed), 0));
+        before.SetDurabilityReplicatedGeneration(9);
+        UNIT_ASSERT(!CanCancelSoloRecovery(prepare(before), 0));
+        before.SetDurabilityReplicatedGeneration(10);
+        before.SetMetadataGeneration(9);
+        UNIT_ASSERT(!CanCancelSoloRecovery(prepare(before), 0));
+    }
+}
+
+Y_UNIT_TEST(GroupConfigSurvivesElectionCommit) {
+    TMetadataActorFixture fixture(true);
+    const auto sender = fixture.Runtime.AllocateEdgeActor();
+    using G = NKikimrBlobStorage::TGroupState;
+    auto previous = MirrorConfig(10, G::DC_SOLO_RECOVERY_INV1_PENDING);
+    previous.SetMetadataGeneration(10);
+    previous.SetDurabilityReplicatedGeneration(10);
+    auto* config = NActors::NewEvent<TEvCommitVDiskMetadata>();
+    config->GroupConfig = MirrorConfig(11, G::DC_SOLO_RECOVERY_INV1);
+    PrepareMetadataSync(previous, *config->GroupConfig);
+    fixture.Send(sender, config, 1);
+    auto first = fixture.GrabLog();
+    UNIT_ASSERT(CanCancelSoloRecovery(fixture.Decode(first).GetGroupConfig(), 0));
+    fixture.Send(sender, NActors::NewEvent<TEvCommitVDiskMetadata>(MakeElectionState(5, 100)), 2);
+    fixture.Complete(first);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.GrabDone(sender)->Cookie, 1);
+    auto second = fixture.GrabLog();
+    const auto entry = fixture.Decode(second);
+    UNIT_ASSERT_VALUES_EQUAL(entry.GetElection().GetCurrentTerm(), 5);
+    UNIT_ASSERT_VALUES_EQUAL(entry.GetGroupConfig().GetIncarnationGuid(), 123);
+    UNIT_ASSERT_VALUES_EQUAL(entry.GetGroupConfig().GetCurrentGroup().GetGroupGeneration(), 11);
+    UNIT_ASSERT_VALUES_EQUAL(entry.GetGroupConfig().GetPreviousGroup().GetGroupGeneration(), 10);
+    UNIT_ASSERT_VALUES_EQUAL(entry.GetGroupConfig().GetMetadataGeneration(), 10);
+    UNIT_ASSERT_VALUES_EQUAL(entry.GetGroupConfig().GetDurabilityReplicatedGeneration(), 10);
+    UNIT_ASSERT(CanCancelSoloRecovery(entry.GetGroupConfig(), 0));
+    fixture.Complete(second);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.GrabDone(sender)->Cookie, 2);
 }
 
 Y_UNIT_TEST(UpdatesAreCommittedFifo) {

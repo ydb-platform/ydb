@@ -273,6 +273,26 @@ namespace NKikimr::NStorage {
         void AdvanceGeneration(const TQuery::TAdvanceGeneration& request);
         bool CanPrioritizeDataCenterChange(const TQuery::TChangeDataCenterState& command) const;
         void ChangeDataCenterState(const TQuery::TChangeDataCenterState& command);
+        struct TDataCenterCheck {
+            struct TGroup {
+                TIntrusivePtr<TBlobStorageGroupInfo> Current;
+                TMirror3dcGroupConfiguration Next;
+                TBlobStorageGroupInfo::TGroupVDisks Confirmed;
+                bool Ready = false;
+            };
+            THashMap<ui32, TGroup> Groups;
+            size_t Remaining = 0;
+            THashMap<ui64, TVDiskID> Queries;
+            ui64 Cookie = 0;
+            TMonotonic Deadline;
+            std::function<void()> OnReady;
+        };
+        std::optional<TDataCenterCheck> DataCenterCheck;
+        static constexpr ui64 DataCenterPollCookie = 3;
+        void CheckDataCenterGroups(const NKikimrBlobStorage::TStorageConfig& base,
+            const NKikimrBlobStorage::TStorageConfig& next, std::function<void()> onReady);
+        void PollDataCenterGroups();
+        void HandleDataCenterStatus(TEvBlobStorage::TEvVStatusResult::TPtr ev);
         void CheckDataCenterCapabilities(const TEvGather::TCollectConfigs& collected, const TQuery::TChangeDataCenterState& command,
             const NKikimrBlobStorage::TStorageConfig& next, const THashSet<TString>& activeDataCenters) const;
         void PromoteStaticGroup(const TPromoteStaticGroup& op);

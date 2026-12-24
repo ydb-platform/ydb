@@ -116,6 +116,95 @@ namespace NKikimr::NStorage {
         }
     }
 
+    void TInvokeRequestHandlerActor::CheckDataCenterGroups(const TStorageConfig& base,
+            const TStorageConfig& next, std::function<void()> onReady) {
+        // ApplyStaticDataCenterStates changes groups in place. Query the old
+        // generation, using the destination layout for the durability quorum.
+        auto& check = DataCenterCheck.emplace();
+        const auto& groups = base.GetBlobStorageConfig().GetServiceSet().GetGroups();
+        const auto& targets = next.GetBlobStorageConfig().GetServiceSet().GetGroups();
+        Y_ABORT_UNLESS(groups.size() == targets.size());
+        for (int i = 0; i < groups.size(); ++i) {
+            const auto& group = groups[i];
+            const auto& target = targets[i];
+            Y_ABORT_UNLESS(group.GetGroupID() == target.GetGroupID());
+            if (group.GetGroupGeneration() == target.GetGroupGeneration()) {
+                continue;
+            }
+            auto info = TBlobStorageGroupInfo::Parse(group, nullptr, nullptr);
+            TMirror3dcGroupConfiguration config{target.GetMirror3dcState(), {}};
+            for (ui32 realm = 0; realm < config.Realms.size(); ++realm) {
+                config.Realms[realm] = target.GetRings(realm).GetState();
+            }
+            check.Groups.emplace(group.GetGroupID(), TDataCenterCheck::TGroup{info, config, &info->GetTopology()});
+        }
+        check.Deadline = TActivationContext::Monotonic() + TDuration::Seconds(30);
+        check.OnReady = [this, generation = Self->ConfigRecoveryGeneration, current = TStorageConfigMeta(*Self->StorageConfig),
+                onReady = std::move(onReady)] {
+            if (generation != Self->ConfigRecoveryGeneration || !Self->StorageConfig
+                    || current != TStorageConfigMeta(*Self->StorageConfig)) {
+                throw TExRace() << "Configuration changed during data center recovery";
+            }
+            onReady();
+        };
+        PollDataCenterGroups();
+    }
+
+    void TInvokeRequestHandlerActor::PollDataCenterGroups() {
+        if (!DataCenterCheck) {
+            return;
+        }
+        auto& check = *DataCenterCheck;
+        if (check.Groups.empty()) {
+            auto ready = std::move(check.OnReady);
+            DataCenterCheck.reset();
+            return ready();
+        }
+        if (TActivationContext::Monotonic() >= check.Deadline) {
+            throw TExNoQuorum() << "Static groups did not confirm durability for the requested data center state";
+        }
+        // Never accumulate votes across polls, including for groups which were
+        // already ready while a different group was still catching up.
+        check.Queries.clear();
+        check.Remaining = check.Groups.size();
+        for (auto& [id, group] : check.Groups) {
+            group.Ready = false;
+            group.Confirmed = &group.Current->GetTopology();
+            for (const auto& disk : group.Current->GetVDisks()) {
+                const auto vdisk = group.Current->GetVDiskId(disk.OrderNumber);
+                if (IsIncluded(group.Next.Realms[vdisk.FailRealm])) {
+                    check.Queries.emplace(++check.Cookie, vdisk);
+                    Send(group.Current->GetActorId(disk.OrderNumber), new TEvBlobStorage::TEvVStatus(vdisk), 0, check.Cookie);
+                }
+            }
+        }
+        TActivationContext::Schedule(TDuration::Seconds(5), IEventHandle::Create(TEvents::TSystem::Wakeup, 0,
+            SelfId(), {}, nullptr, DataCenterPollCookie));
+    }
+
+    void TInvokeRequestHandlerActor::HandleDataCenterStatus(TEvBlobStorage::TEvVStatusResult::TPtr ev) {
+        auto& check = *DataCenterCheck;
+        const auto it = check.Queries.find(ev->Cookie);
+        if (it == check.Queries.end()) {
+            return;
+        }
+        const TVDiskID disk = it->second;
+        check.Queries.erase(it);
+        auto& group = check.Groups.at(disk.GroupID.GetRawId());
+        const auto& current = group.Current->GetMirror3dcState();
+        if (group.Ready || ev->Sender.NodeId() != group.Current->GetActorId(disk).NodeId()
+                || !NGroupSyncer::ConfirmsTransition(ev->Get()->Record, disk, {current.State, current.FailRealmStates}, group.Next)) {
+            return;
+        }
+        group.Confirmed |= TBlobStorageGroupInfo::TGroupVDisks(&group.Current->GetTopology(), disk);
+        group.Ready = NGroupSyncer::HasTransitionQuorum(group.Next, ~group.Confirmed);
+        if (group.Ready && !--check.Remaining) {
+            auto ready = std::move(check.OnReady);
+            DataCenterCheck.reset();
+            ready();
+        }
+    }
+
     void TInvokeRequestHandlerActor::ChangeDataCenterState(const TQuery::TChangeDataCenterState& command) {
         RunCommonChecks(/*requireScepter=*/false);
         if (command.GetName().empty() || !command.HasFailed()) {
@@ -190,8 +279,11 @@ namespace NKikimr::NStorage {
                 if (change.Next.GetFingerprint() != pending.GetFingerprint()) {
                     throw TExNoQuorum() << "The outstanding proposal does not match the requested data center failover";
                 }
-                PropositionMode = EPropositionMode::ResumeDataCenterFailover;
-                return StartPropositionImpl(&*result.ConfigToPropose, /*mindPrev=*/false, base, false);
+                ProposedStorageConfig = std::move(*result.ConfigToPropose);
+                return CheckDataCenterGroups(*base, ProposedStorageConfig, [this, savedBase = *base]() mutable {
+                    PropositionMode = EPropositionMode::ResumeDataCenterFailover;
+                    StartPropositionImpl(&ProposedStorageConfig, /*mindPrev=*/false, &savedBase, false);
+                });
             }
             const TStorageConfig& recovered = *result.RecoveredConfig;
             if (recovered.GetGeneration() < base->GetGeneration() || (recovered.GetGeneration() == base->GetGeneration()
@@ -212,7 +304,11 @@ namespace NKikimr::NStorage {
             if (!emergency) {
                 CheckDataCenterCapabilities(*collected, command, change.Next, change.ActiveDataCenters);
             }
-            StartPropositionImpl(&change.Next, /*mindPrev=*/!emergency, nullptr, false);
+            ProposedStorageConfig = std::move(change.Next);
+            CheckDataCenterGroups(recovered, ProposedStorageConfig, [this, emergency] {
+                RunCommonChecks(/*requireScepter=*/!emergency);
+                StartPropositionImpl(&ProposedStorageConfig, /*mindPrev=*/!emergency, nullptr, false);
+            });
         });
     }
 

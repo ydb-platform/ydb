@@ -33,9 +33,11 @@ namespace NKikimr {
 
     struct TEvPeerSyncedForGeneration : TEventLocal<TEvPeerSyncedForGeneration, TEvBlobStorage::EvPeerSyncedForGeneration> {
         TVDiskID Peer;
+        bool HasSnapshot;
 
-        explicit TEvPeerSyncedForGeneration(TVDiskID peer)
+        TEvPeerSyncedForGeneration(TVDiskID peer, bool hasSnapshot)
             : Peer(peer)
+            , HasSnapshot(hasSnapshot)
         {}
     };
 
@@ -60,6 +62,13 @@ namespace NKikimr {
             TInstant LastGood = {};
             // Local to this Skeleton lifetime. A restart must collect fresh evidence.
             std::optional<ui32> ReportedGeneration;
+            // Set after the full scan has been applied. Do not recover it from an incremental cursor.
+            std::optional<ui32> SnapshotGeneration;
+            ui64 SnapshotGuid = 0;
+
+            bool HasSnapshot(ui32 generation, ui64 guid) const {
+                return SnapshotGeneration == generation && SnapshotGuid == guid;
+            }
 
             TPeerSyncState();
             void Serialize(IOutputStream &s) const;
@@ -230,6 +239,9 @@ namespace NKikimr {
         const TString VDiskLogPrefix;
         TSyncNeighborsPtr Neighbors;
         NSyncer::TLocalSyncerState LocalSyncerState;
+        std::optional<ui32> ConfirmLocalFinalGeneration;
+        // The Syncer owns this until it starts the Scheduler.
+        bool RequireMetadataSnapshot = false;
         const TActorId NotifyId;
         std::optional<NKikimrConfig::TStoredCompatibilityInfo> StoredCompatibilityInfo;
         NKikimrConfig::TStoredCompatibilityInfo CurrentCompatibilityInfo;

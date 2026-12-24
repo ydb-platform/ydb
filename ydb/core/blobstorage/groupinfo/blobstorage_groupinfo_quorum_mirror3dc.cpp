@@ -372,6 +372,20 @@ bool TBlobStorageGroupInfo::CheckQuorumForGroup(const TGroupVDisks& disks, EQuor
     return CheckFailureModelForGroup(~disks, quorum);
 }
 
+bool TBlobStorageGroupInfo::CheckMetadataQuorumForGroup(const TGroupVDisks& disks) const {
+    // INV1 and INV2_PENDING still guarantee E=1+1. A complete surviving
+    // realm intersects every such layout. Only after promotion to INV2
+    // does E=2+2 allow two domains of a single realm to suffice.
+    // Requiring a new 2+2 write here would prevent failover to Solo.
+    const auto state = GetMirror3dcState().State;
+    if (Mirror3dcQuorum && (state == NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1
+            || state == NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2_PENDING
+            || state == NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2)) {
+        return CheckQuorumForGroup(disks, EQuorum::Read);
+    }
+    return CheckQuorumForConfiguredGroup(disks);
+}
+
 bool TBlobStorageGroupInfo::CheckQuorumForConfiguredGroup(const TGroupVDisks& disks) const {
     return (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || Mirror3dcQuorum) && CheckQuorumForGroup(disks);
 }
@@ -464,6 +478,17 @@ TStackVec<std::array<ui32, 3>, 7> TBlobStorageGroupInfo::TBlobQuorum::GetWriteQu
         }
     }
     return result;
+}
+
+bool TBlobStorageGroupInfo::HasMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config,
+        const TGroupVDisks& unconfirmed) {
+    // Consider the least available three domains in each realm of any subgroup.
+    auto available = CountFailedDomainsByRealm(unconfirmed);
+    for (ui32& count : available) {
+        count = 3 - Min<ui32>(3, count);
+    }
+    const TBlobQuorum quorum(config.Realms, config.State, *GetMirror3dcGroupLayouts(config.State));
+    return quorum.CheckEnsuredLayout(available);
 }
 
 bool TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config,

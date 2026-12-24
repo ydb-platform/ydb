@@ -584,4 +584,7 @@ message TFeatureFlags {
 
     // Enable only after the destination meets the EnableCdcHandoff rollout requirements.
     optional bool EnableCdcReplication = 445 [default = false];
+    // Persist and validate the VDisk group configuration and metadata progress.
+    // Require a Mirror3dc metadata snapshot when the previous generation cannot be verified.
+    optional bool EnableVDiskGroupConfigPersistence = 446 [default = false, (RequireRestart) = true];
 }

@@ -1914,6 +1914,9 @@ void TTenantsManager::Bootstrap(const TActorContext &ctx)
 
 void TTenantsManager::Detach()
 {
+    if (ShrinkHivePipe) {
+        NTabletPipe::CloseAndForgetClient(TActorIdentity(SelfId()), ShrinkHivePipe);
+    }
     PassAway();
 }
 
@@ -2320,6 +2323,29 @@ void TTenantsManager::OnTenantSlotBrokerPipeDestroyed(const TActorContext &ctx)
         RequestTenantSlotsStats(ctx);
 }
 
+void TTenantsManager::WatchPoolShrink(TTenant::TPtr tenant, TStoragePool::TPtr pool, const TActorContext &ctx)
+{
+    PoolsWaitingForShrinkDone.emplace(pool, tenant);
+    if (!ShrinkHivePipe) {
+        NTabletPipe::TClientConfig config;
+        config.RetryPolicy = FastConnectRetryPolicy();
+        ShrinkHivePipe = ctx.Register(NTabletPipe::CreateClient(SelfId(), AppData()->DomainsInfo->GetHive(), config));
+    }
+}
+
+void TTenantsManager::RetryPoolShrinks(const TActorContext &ctx)
+{
+    NTabletPipe::CloseAndForgetClient(TActorIdentity(SelfId()), ShrinkHivePipe);
+    auto pending = std::exchange(PoolsWaitingForShrinkDone, {});
+    for (const auto& [pool, tenant] : pending) {
+        auto it = tenant->StoragePools.find(pool->Kind);
+        if (GetTenant(tenant->Path) == tenant && !tenant->IsRemoving() && it != tenant->StoragePools.end()
+                && it->second == pool && pool->State == TStoragePool::SHRINKING && !pool->Worker) {
+            pool->Worker = ctx.RegisterWithSameMailbox(new TInitiateShrinkPool(SelfId(), tenant, pool));
+        }
+    }
+}
+
 void TTenantsManager::AllocateTenantPools(TTenant::TPtr tenant, const TActorContext &ctx)
 {
     if (!tenant->HasPoolsToCreate()) {
@@ -2338,12 +2364,21 @@ void TTenantsManager::AllocateTenantPools(TTenant::TPtr tenant, const TActorCont
 
     for (auto &pr : tenant->StoragePools) {
         if (pr.second->State != TStoragePool::ALLOCATED && !pr.second->Worker) {
+            if (PoolsWaitingForShrinkDone.contains(pr.second)) {
+                if (pr.second->State == TStoragePool::SHRINKING && !pr.second->GroupsToDecommit) {
+                    continue;
+                }
+                PoolsWaitingForShrinkDone.erase(pr.second);
+                if (PoolsWaitingForShrinkDone.empty()) {
+                    NTabletPipe::CloseAndForgetClient(TActorIdentity(SelfId()), ShrinkHivePipe);
+                }
+            }
             if (pr.second->AllocatedNumGroups > pr.second->GetGroups() || pr.second->State == TStoragePool::SHRINKING) {
-                if (pr.second->GroupsToDecommit.empty()) {
+                if (!pr.second->GroupsToDecommit) {
                     pr.second->Worker = ctx.RegisterWithSameMailbox(new TInitiateShrinkPool(SelfId(), tenant, pr.second));
                 } else {
-                    pr.second->Worker = ctx.RegisterWithSameMailbox(new TDecommitGroups(SelfId(), tenant, pr.second, std::move(pr.second->GroupsToDecommit)));
-                    pr.second->GroupsToDecommit.clear();
+                    pr.second->Worker = ctx.RegisterWithSameMailbox(new TDecommitGroups(SelfId(), tenant, pr.second, std::move(*pr.second->GroupsToDecommit)));
+                    pr.second->GroupsToDecommit.reset();
                 }
             } else {
                 pr.second->Worker = ctx.RegisterWithSameMailbox(new TPoolManip(SelfId(), Domain, tenant, pr.second, TPoolManip::ALLOCATE));
@@ -4081,14 +4116,19 @@ void TTenantsManager::Handle(TEvTabletPipe::TEvClientConnected::TPtr &ev, const 
     if (msg->ClientId == TenantSlotBrokerPipe
         && msg->Status != NKikimrProto::OK) {
         OnTenantSlotBrokerPipeDestroyed(ctx);
+    } else if (msg->ClientId == ShrinkHivePipe && msg->Status != NKikimrProto::OK) {
+        RetryPoolShrinks(ctx);
     }
 }
 
 void TTenantsManager::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr &ev, const TActorContext &ctx)
 {
     TEvTabletPipe::TEvClientDestroyed *msg = ev->Get();
-    if (msg->ClientId == TenantSlotBrokerPipe)
+    if (msg->ClientId == TenantSlotBrokerPipe) {
         OnTenantSlotBrokerPipeDestroyed(ctx);
+    } else if (msg->ClientId == ShrinkHivePipe) {
+        RetryPoolShrinks(ctx);
+    }
 }
 
 void TTenantsManager::Handle(TEvTenantSlotBroker::TEvSlotStats::TPtr &ev, const TActorContext &ctx)
@@ -4172,7 +4212,7 @@ void TTenantsManager::Handle(TEvHive::TEvShrinkStoragePoolDone::TPtr &ev, const 
     }
 
     auto groups = ev->Get()->Record.GetGroupsToRemove() | std::views::filter([&](ui32 group) { return !DecommittedGroups.contains(group); });
-    pool->GroupsToDecommit.assign(groups.begin(), groups.end());
+    pool->GroupsToDecommit.emplace(groups.begin(), groups.end());
 
     AllocateTenantPools(tenant, ctx);
 }

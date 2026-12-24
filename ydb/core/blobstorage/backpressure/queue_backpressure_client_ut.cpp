@@ -383,6 +383,26 @@ public:
         return Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVAssimilate>(VDisk);
     }
 
+    void RequestStatus(ui64 cookie) {
+        Runtime.Send(IEventHandle::Create(Queue, Edge, new TEvBlobStorage::TEvVStatus(VDiskId), 0, cookie));
+    }
+
+    TEvBlobStorage::TEvVStatus::TPtr GrabStatusRequest() {
+        return Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVStatus>(VDisk, TDuration::Seconds(1));
+    }
+
+    void ReplyStatus(const TEvBlobStorage::TEvVStatus::TPtr& request, ui64 incarnationGuid) {
+        Runtime.Send(IEventHandle::Create(Queue, VDisk, new TEvBlobStorage::TEvVStatusResult(NKikimrProto::OK, VDiskId,
+            true, true, false, incarnationGuid), 0, request->Cookie));
+    }
+
+    void ExpectStatus(ui64 cookie, ui64 incarnationGuid) {
+        auto result = Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVStatusResult>(Edge, TDuration::Seconds(1));
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->Cookie, cookie);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetIncarnationGuid(), incarnationGuid);
+    }
+
     void AdvanceTime(TDuration duration) {
         Runtime.SimulateSleep(duration);
     }
@@ -435,6 +455,25 @@ public:
         UNIT_ASSERT_STRING_CONTAINS(result->Get()->Record.GetErrorReason(), reason);
     }
 };
+
+Y_UNIT_TEST_SUITE(TBlobStorageQueueStatusTest) {
+    Y_UNIT_TEST(PendingStatusDoesNotAnswerLaterRequests) {
+        TQueueClockTest test;
+        test.RequestStatus(1);
+        const auto first = test.GrabStatusRequest();
+        UNIT_ASSERT(first);
+        test.RequestStatus(2);
+        test.RequestStatus(3);
+
+        test.ReplyStatus(first, 100);
+        test.ExpectStatus(1, 100);
+        const auto second = test.GrabStatusRequest();
+        UNIT_ASSERT(second);
+        test.ReplyStatus(second, 200);
+        test.ExpectStatus(2, 200);
+        test.ExpectStatus(3, 200);
+    }
+}
 
 Y_UNIT_TEST_SUITE(TBlobStorageQueueRecoveryEpochTest) {
     Y_UNIT_TEST(FollowsRepliesUntilDisconnect) {

@@ -57,3 +57,13 @@ class TTableClient {
 ```
 
 {% endif %}
+
+## Скан-запросы в `ExecuteYql` {#scripting-scan-query}
+
+В устаревшем Scripting Service метод `ExecuteYql` поддерживает выполнение блоков YQL-скрипта в режиме скан-запроса. Для новых приложений используйте [стандартные интерфейсы выполнения запросов](../query_execution/index.md).
+
+`PRAGMA ydb.ScanQuery = "true";` включает режим скан-запроса. [`COMMIT;`](../../yql/reference/syntax/commit.md) завершает текущий блок. Чтобы перестать принудительно использовать режим скан-запроса в последующих блоках, после `COMMIT;` укажите `PRAGMA ydb.ScanQuery = default;`.
+
+Каждый блок, который выполняется в режиме скан-запроса, должен возвращать ровно один результирующий набор и не может изменять данные. Например, если блоку нужны два отдельных результата, разделите возвращающие их `SELECT` с помощью `COMMIT;`.
+
+При нарушении ограничения на число результатов сервер возвращает [`PRECONDITION_FAILED`](../../reference/ydb-sdk/ydb-status-codes.md#precondition-failed) с сообщением `Scan query should have a single result set.`

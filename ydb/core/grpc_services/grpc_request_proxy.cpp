@@ -231,12 +231,17 @@ private:
             auto it = Databases.find(databaseName);
             if (it != Databases.end() && it->second.IsDatabaseReady()) {
                 database = &it->second;
-            } else if (emptyDatabaseMode == EEmptyDatabaseMode::AllowCertificateAuthWithoutSchemeBoard &&
-                       !maybeDatabaseName && !requestBaseCtx->GetYdbToken() &&
-                       !requestBaseCtx->FindClientCertPropertyValues().empty()) {
-                CheckRequestWithoutSchemeBoard(event, databaseName);
-                return;
             } else {
+                const bool canAuthenticateLocally =
+                    emptyDatabaseMode == EEmptyDatabaseMode::EmptyDatabaseAllowed &&
+                    !maybeDatabaseName &&
+                    !requestBaseCtx->GetYdbToken() &&
+                    !requestBaseCtx->FindClientCertPropertyValues().empty();
+                if (canAuthenticateLocally) {
+                    CheckRequestWithoutSchemeBoard(event, databaseName);
+                    return;
+                }
+
                 // No given database found, start update if possible
                 if (!DeferAndStartUpdate(databaseName, event, requestBaseCtx)) {
                     Counters->IncDatabaseUnavailableCounter();

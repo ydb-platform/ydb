@@ -455,8 +455,6 @@ struct TAuditMode {
 enum class EEmptyDatabaseMode {
     EmptyDatabaseAllowed,
     EmptyDatabaseForbidden,
-    // Only for RPCs that authorize callers independently of database ACLs.
-    AllowCertificateAuthWithoutSchemeBoard,
 };
 
 class ICheckerIface;

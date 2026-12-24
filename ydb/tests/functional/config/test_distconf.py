@@ -30,7 +30,9 @@ from test_config_with_metadata import check_replace_config_unknown_fields, fetch
 
 from ydb.public.api.grpc import ydb_config_v1_pb2_grpc as config_grpc
 from ydb.public.api.grpc.draft import ydb_bridge_v1_pb2_grpc as bridge_grpc
+from ydb.public.api.grpc.draft import ydb_distributed_storage_v1_pb2_grpc as storage_grpc
 from ydb.public.api.protos.draft import ydb_bridge_pb2 as bridge
+from ydb.public.api.protos.draft import ydb_distributed_storage_pb2 as storage
 import ydb.public.api.protos.ydb_config_pb2 as config
 from ydb.tests.oss.ydb_sdk_import import ydb
 
@@ -964,7 +966,7 @@ def test_cluster_rpcs_with_certificate_without_schemeshard(admin):
         simple_config=True,
         use_self_management=True,
         protected_mode=True,
-        extra_grpc_services=['config', 'bridge'],
+        extra_grpc_services=['config', 'bridge', 'distributed_storage'],
         bridge_config={'piles': [{'name': 'r1'}, {'name': 'r2'}]},
         # Pin the root SchemeShard to an absent node so SchemeBoard stays empty.
         system_tablets={'flat_schemeshard': [{'node': [3]}]},
@@ -1009,6 +1011,10 @@ def test_cluster_rpcs_with_certificate_without_schemeshard(admin):
             update = bridge.UpdateClusterStateRequest(updates=state.pile_states, expected_generation=state.generation)
             operation = bridge_stub.UpdateClusterState(update, timeout=10).operation
             assert operation.status == expected, operation
+
+            storage_stub = storage_grpc.DistributedStorageServiceStub(channel)
+            parts = storage_stub.StreamStorageState(storage.StorageStateRequest(), timeout=10)
+            assert [part.status for part in parts] == ([] if admin else [StatusIds.UNAUTHORIZED])
     finally:
         cluster.stop()
 

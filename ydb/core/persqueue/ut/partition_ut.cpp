@@ -4508,9 +4508,9 @@ Y_UNIT_TEST_F(ReplicationDataAckAfterPersist, TPartitionFixture)
     WaitProxyResponse({.Cookie = 19, .Offset = 3});
 
     // Persisting the batch frees PendingReplicationData for the next one.
-    event = THolder(NActors::NewEvent<TEvPQ::TEvReplicationData>());
+    event = NActors::MakeEventUnique<TEvPQ::TEvReplicationData>();
     event->OffsetsByConsumers = {{"first", 6}};
-    SendEvent(event.Release(), mirrorer, ActorId);
+    SendEvent(event.release(), mirrorer, ActorId);
     WaitCmdWrite({.MetaStartOffset = 0, .MetaEndOffset = 10,
         .UserInfos = {{0, {.Consumer = "first", .Session = "first-session", .Offset = 6}}}});
     SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);

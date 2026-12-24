@@ -186,6 +186,7 @@ public:
     NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinRightSidePow;
     NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinOutputMult;
     NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinOutputPow;
+    NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinMaxRightBytes;
 
     NCommon::TConfSetting<double, Static> OptCBOConstsGraceJoinLeftSideMult;
     NCommon::TConfSetting<double, Static> OptCBOConstsGraceJoinLeftSidePow;

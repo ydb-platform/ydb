@@ -220,9 +220,20 @@ class BundleProvenanceTest(unittest.TestCase):
     def test_valid_pinned_archive_and_matching_staged_directory_are_accepted(self):
         args, upstream = self.preparation()
         self.prepare(args, upstream)
-        manifest = json.loads((args.output / PLATFORM / "bundle.json").read_text())
+        manifest_bytes = (args.output / PLATFORM / "bundle.json").read_bytes()
+        manifest = json.loads(manifest_bytes)
         self.assertEqual(manifest["platform"], PLATFORM)
         self.assertIn(BROWSER, manifest["files"])
+
+        archive, = args.output.glob("*.tar.gz")
+        external = json.loads((args.output / (archive.name + ".manifest.json")).read_text())
+        self.assertEqual(external, {**manifest, "archive_sha256": digest(archive)})
+        with tarfile.open(archive, "r:gz") as packed:
+            files = [member.name for member in packed if member.isfile()]
+            self.assertCountEqual(files, [*manifest["files"], "bundle.json"])
+            self.assertEqual(packed.extractfile("bundle.json").read(), manifest_bytes)
+            for name, expected in manifest["files"].items():
+                self.assertEqual(hashlib.sha256(packed.extractfile(name).read()).hexdigest(), expected, name)
 
     def test_preparation_rejects_tampered_pinned_archive(self):
         args, upstream = self.preparation()

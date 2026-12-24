@@ -261,7 +261,7 @@ bool IsCdcConsumerRemoval(const TPath& path, const NKikimrSchemeOp::TPersQueueGr
         return false;
     }
 
-    if (alter.HasTotalGroupCount() || alter.HasBootstrapConfig() || alter.HasAllocate()) {
+    if (alter.HasTotalGroupCount() || alter.HasBootstrapConfig()) {
         return false;
     }
 

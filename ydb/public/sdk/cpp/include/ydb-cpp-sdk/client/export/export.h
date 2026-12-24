@@ -4,6 +4,9 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/operation/operation.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/s3_settings.h>
 
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
+
+#include <unordered_map>
 #include <variant>
 
 namespace NYdb::inline Dev {
@@ -105,6 +108,13 @@ struct TExportToS3Settings : public TOperationRequestSettings<TExportToS3Setting
         std::string Dst;
     };
 
+    // Use a non-recursive RPC. An empty list is rejected.
+    FLUENT_SETTING_DEFAULT(bool, ExplicitItems, false);
+
+    // Optional type checks for ExplicitItems, keyed by the exact TItem::Src.
+    using TExpectedTypes = std::unordered_map<std::string, NScheme::ESchemeEntryType>;
+    FLUENT_SETTING(TExpectedTypes, ExpectedTypes);
+
     FLUENT_SETTING_DEFAULT(EStorageClass, StorageClass, EStorageClass::NOT_SET);
     FLUENT_SETTING_VECTOR(TItem, Item);
     FLUENT_SETTING_OPTIONAL(std::string, Description);
@@ -154,6 +164,13 @@ struct TExportToFsSettings : public TOperationRequestSettings<TExportToFsSetting
         std::string Src;
         std::string Dst;
     };
+
+    // Use a non-recursive RPC. An empty list is rejected.
+    FLUENT_SETTING_DEFAULT(bool, ExplicitItems, false);
+
+    // Optional type checks for ExplicitItems, keyed by the exact TItem::Src.
+    using TExpectedTypes = std::unordered_map<std::string, NScheme::ESchemeEntryType>;
+    FLUENT_SETTING(TExpectedTypes, ExpectedTypes);
 
     FLUENT_SETTING(std::string, BasePath);
     FLUENT_SETTING_VECTOR(TItem, Item);

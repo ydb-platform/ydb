@@ -594,7 +594,7 @@ private:
         if (ReplayMessageUserView) {
             KqpCompileResult->ReplayMessageUserView = std::move(*ReplayMessageUserView);
         }
-        auto responseEv = MakeHolder<TEvKqp::TEvCompileResponse>(KqpCompileResult);
+        auto responseEv = NActors::MakeEventUnique<TEvKqp::TEvCompileResponse>(KqpCompileResult);
         responseEv->CacheOutput = std::move(cacheOutput);
         if (preCboSnapshot) {
             // A graph this compilation built wins over the one the optimizer resumed from.

@@ -100,15 +100,6 @@ public:
         return dropped.size() - before;
     }
 
-    void Clear(TVector<TValue>& dropped) {
-        dropped.reserve(dropped.size() + Index.size());
-        for (const TItem& item : Index) {
-            dropped.push_back(std::move(Mutable(item).Value.Value));
-        }
-        Index.clear();   // item destructors unlink from the list; counters need the reset below
-        List = TList(List.GetMaxSize());
-    }
-
     template <typename F>
     void ForEach(F&& f) const {
         for (const TItem& item : Index) {
@@ -117,7 +108,6 @@ public:
     }
 
     bool HasTtl() const { return Ttl != TDuration::Zero(); }
-    size_t Capacity() const { return List.GetMaxSize(); }
     size_t Size() const { return Index.size(); }
     size_t TotalWeight() const { return List.GetTotalSize(); }
 

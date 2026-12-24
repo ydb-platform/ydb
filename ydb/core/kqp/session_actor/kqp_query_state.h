@@ -178,8 +178,7 @@ public:
     TPreparedQueryHolder::TConstPtr PreparedQuery;
     TString QueryTextForLogging;
     TKqpCompileResult::TConstPtr CompileResult;
-    // The cache record the plan came from: a rejected plan invalidates it and nothing else.
-    TQueryCacheEntryToken PlanOrigin;
+    TPlanReuse Reuse;
 
     TVector<NKikimrKqp::TParameterDescription> ResultParams;
     TKqpStatsCompile CompileStats;
@@ -210,8 +209,6 @@ public:
     TString ClientAddress;
     NActors::TMonotonic StartedAt;
     bool CompilationRunning = false;
-    // A PREPARE compiled again after its query ID left the cache before the reply.
-    bool PrepareRecompiled = false;
 
     THashMap<NKikimr::TTableId, ui64> TableVersions;
 
@@ -472,10 +469,6 @@ public:
     }
 
     void FiilTablesAndViews(const google::protobuf::RepeatedPtrField< ::NKqpProto::TKqpTableInfo>& infos);
-
-    bool NeedCheckTableVersions() const {
-        return CompileStats.FromCache;
-    }
 
     TString ExtractQueryText() const {
         if (CompileResult) {

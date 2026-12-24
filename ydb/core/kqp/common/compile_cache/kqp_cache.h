@@ -66,6 +66,14 @@ public:
     }
 
 protected:
+    template <typename F>
+    void ClearWith(F&& onCleared) {
+        typename TStorage::TRetiredEntries retired;
+        TGuard<TAdaptiveLock> guard(Lock);
+        Storage.DetachEntries(retired);
+        onCleared();
+    }
+
     // Sampled before locking, so it reads no state the lock guards.
     TInstant NowFor(bool promote) const {
         return (promote || TtlEnabled.load(std::memory_order_relaxed)) ? TDerived::Now() : TInstant::Zero();
@@ -112,10 +120,6 @@ protected:
 
     size_t SizeLocked() const {
         return Storage.Size();
-    }
-
-    size_t CapacityLocked() const {
-        return Storage.Capacity();
     }
 
     template <typename F>

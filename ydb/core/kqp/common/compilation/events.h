@@ -117,7 +117,8 @@ struct TEvRecompileRequest: public TEventLocal<TEvRecompileRequest, TKqpEvents::
     TString Uid;
     TMaybe<TKqpQueryId> Query;
     bool IsQueryActionPrepare = false;
-    TQueryCacheEntryToken StaleEntry; // Entry rejected by the session's schema check.
+    bool IsWarmupCompilation = false;
+    TPlanReuse PreviousPlan; // The session may reject only the origin of the plan it checked.
 
     TInstant Deadline;
     TKqpDbCountersPtr DbCounters;
@@ -150,11 +151,7 @@ struct TEvCompileResponse: public TEventLocal<TEvCompileResponse, TKqpEvents::Ev
     std::shared_ptr<const TGenericPlan> CapturedGenericPlan;
     // The query declared table bindings, so its plan names the tables of this request.
     bool TableBindings = false;
-    // A joined PREPARE can receive metadata loaded before its request arrived.
-    bool CheckTableVersions = false;
-    // The cache record the plan came from, the only one a session that rejects the plan may invalidate; empty
-    // when the plan came from no record. Whether the UID resolves is the cache's to answer.
-    TQueryCacheEntryToken PlanOrigin;
+    TPlanReuse Reuse;
     TOptimizerCacheOutput CacheOutput; // compile actor to compile service only
     std::optional<TString> ReplayMessage;
 
@@ -187,13 +184,14 @@ struct TEvSplitResponse: public TEventLocal<TEvSplitResponse, TKqpEvents::EvSpli
 
 struct TEvCompileInvalidateRequest: public TEventLocal<TEvCompileInvalidateRequest,
     TKqpEvents::EvCompileInvalidateRequest> {
-    TEvCompileInvalidateRequest(const TString& uid, TQueryCacheEntryToken entry, TKqpDbCountersPtr dbCounters)
+    TEvCompileInvalidateRequest(const TString& uid, TQueryCacheEntryToken origin, TKqpDbCountersPtr dbCounters)
         : Uid(uid)
-        , PlanOrigin(std::move(entry))
+        , PlanOrigin(std::move(origin))
         , DbCounters(dbCounters) {}
 
     TString Uid;
     TQueryCacheEntryToken PlanOrigin;
+    std::weak_ptr<const TGenericPlan> GenericPlan;
     TKqpDbCountersPtr DbCounters;
 };
 

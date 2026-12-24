@@ -103,7 +103,9 @@ void TKqpQueryState::FiilTablesAndViews(const google::protobuf::RepeatedPtrField
 }
 
 std::unique_ptr<TEvTxProxySchemeCache::TEvNavigateKeySet> TKqpQueryState::BuildNavigateKeySet() {
-    TableVersions.clear();
+    if (!Reuse.CheckDependencies) {
+        return {};
+    }
 
     for (const auto& tx : PreparedQuery->GetPhysicalQuery().GetTransactions()) {
         FillTables(tx);
@@ -113,6 +115,9 @@ std::unique_ptr<TEvTxProxySchemeCache::TEvNavigateKeySet> TKqpQueryState::BuildN
     // tables too, otherwise a change to such a table never invalidates the compiled query.
     FiilTablesAndViews(PreparedQuery->GetPhysicalQuery().GetTableInfos());
     FiilTablesAndViews(PreparedQuery->GetPhysicalQuery().GetViewInfos());
+    if (TableVersions.empty() && Reuse.Revision) {
+        return {};
+    }
 
     auto navigate = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
     navigate->DatabaseName = Database;
@@ -140,7 +145,7 @@ bool TKqpQueryState::SaveAndCheckCompileResult(TEvKqp::TEvCompileResponse* ev) {
     if (!SaveAndCheckCompileResult(ev->CompileResult)) {
         return false;
     }
-    PlanOrigin = ev->PlanOrigin;
+    Reuse = ev->Reuse;
     Orbit = std::move(ev->Orbit);
 
     return true;
@@ -148,7 +153,10 @@ bool TKqpQueryState::SaveAndCheckCompileResult(TEvKqp::TEvCompileResponse* ev) {
 
 bool TKqpQueryState::SaveAndCheckCompileResult(TKqpCompileResult::TConstPtr compileResult) {
     CompilationRunning = false;
-    PlanOrigin = compileResult;
+    // A fresh recompile can skip navigation. Its snapshot must not inherit table IDs
+    // collected for the previous plan's dependency check.
+    TableVersions.clear();
+    Reuse = {};
     CompileResult = compileResult;
     YQL_ENSURE(CompileResult);
     MaxReadType = CompileResult->MaxReadType;
@@ -258,7 +266,7 @@ bool TKqpQueryState::TryGetFromCache(
     const auto lookup = GetCacheLookup(query);
     CompileStats = {};
 
-    auto compileResult = LookupCachedQuery(cache, lookup.Uid, query, {
+    const auto record = LookupCachedQuery(cache, lookup.Uid, query, {
         .DisablePgCompatibility = GetDisablePgCompatibility(),
         .Promote = lookup.KeepInCache,
         .UserSid = UserToken->GetUserSID(),
@@ -268,13 +276,12 @@ bool TKqpQueryState::TryGetFromCache(
         .Sender = sender,
         .ActorContext = TlsActivationContext->AsActorContext(),
         .Warmup = warmupAttribution,
-    }).GetPlan();
+    });
 
-    if (compileResult) {
-        if (SaveAndCheckCompileResult(compileResult)) {
-            CompileStats.FromCache = true;
-            return true;
-        }
+    if (auto plan = record.GetPlan(); plan && SaveAndCheckCompileResult(plan)) {
+        Reuse = TPlanReuse::Cached(record.Revision);
+        CompileStats.FromCache = true;
+        return true;
     }
 
     return false;
@@ -321,7 +328,8 @@ std::unique_ptr<TEvKqp::TEvRecompileRequest> TKqpQueryState::BuildReCompileReque
     auto request = std::make_unique<TEvKqp::TEvRecompileRequest>(UserToken, ClientAddress, CompileResult->Uid, std::move(query), isQueryActionPrepare,
         compileDeadline, DbCounters, gUCSettingsPtr, ApplicationName, std::move(cookie), UserRequestContext, std::move(Orbit), TempTablesState,
         false, nullptr, nullptr, UsePessimisticLocks(txCtx), GetCollectDiagnostics(), GetDisablePgCompatibility());
-    request->StaleEntry = PlanOrigin;
+    request->IsWarmupCompilation = IsWarmupCompilation_;
+    request->PreviousPlan = Reuse;
     return request;
 }
 
@@ -376,7 +384,7 @@ bool TKqpQueryState::PrepareNextStatementPart() {
     QueryData = {};
     PreparedQuery = {};
     CompileResult = {};
-    PlanOrigin.reset();
+    Reuse = {};
     CurrentTx = 0;
     TableVersions = {};
     MaxReadType = ETableReadType::Other;

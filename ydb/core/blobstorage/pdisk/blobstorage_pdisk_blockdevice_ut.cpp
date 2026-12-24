@@ -209,7 +209,10 @@ Y_UNIT_TEST_SUITE(TBlockDeviceTest) {
             }
 
             i64 GetEvents(ui64 min, ui64 max, TAsyncIoOperationResult* events, TDuration timeout) override {
-                if (Submitted && !Factory.ErrorInjected) {
+                if (Factory.DelayFirstWrite && Submitted == 1 && TInstant::Now() < Factory.Deadline) {
+                    return 0;
+                }
+                if (!Factory.DelayFirstWrite && Submitted && !Factory.ErrorInjected) {
                     Factory.ErrorInjected = true;
                     return -static_cast<i64>(EIoResult::IOError);
                 }
@@ -238,6 +241,8 @@ Y_UNIT_TEST_SUITE(TBlockDeviceTest) {
             void OnAsyncIoOperationCompletion(IAsyncIoOperation* op) override { Inner->OnAsyncIoOperationCompletion(op); }
         };
 
+        bool DelayFirstWrite = false;
+        const TInstant Deadline = TInstant::Now() + TDuration::Seconds(10);
         mutable bool ErrorInjected = false;
 
         std::unique_ptr<IAsyncIoContext> CreateAsyncIoContext(const TString& path, ui32 id,
@@ -262,6 +267,67 @@ Y_UNIT_TEST_SUITE(TBlockDeviceTest) {
         device.Destroy();
         UNIT_ASSERT(factory.ErrorInjected);
         UNIT_ASSERT_VALUES_EQUAL(AtomicGet(completed), 1);
+    }
+
+    void CheckDelayedFlushes(bool useBytes, ui32 inFlight, ui32 flushCount) {
+        TPDiskMon mon(new ::NMonitoring::TDynamicCounters, 0, nullptr);
+        TTestIoFactory factory;
+        factory.DelayFirstWrite = true;
+        TActorSystemCreator creator;
+        creator.GetActorSystem()->AppData<TAppData>()->IoContextFactory = &factory;
+        TIntrusivePtr<TSectorMap> map = new TSectorMap(4_MB, NSectorMap::DM_NONE);
+        TAlignedData data(4096);
+        memset(data.Get(), 0, data.Size());
+        TAtomic writes = 0;
+        struct TRecordFlush : TCompletionAction {
+            TVector<ui64>& Order;
+            explicit TRecordFlush(TVector<ui64>& order)
+                : Order(order)
+            {}
+
+            void Exec(TActorSystem*) override {
+                Order.push_back(OperationIdx);
+                delete this;
+            }
+
+            void Release(TActorSystem*) override {
+                delete this;
+            }
+        };
+        TVector<ui64> flushes;
+        THolder<IBlockDevice> device(CreateRealBlockDevice("", mon, 0, 0, inFlight, TDeviceMode::UseSubmitGetThread,
+                8, 0, map, 512_KB, nullptr, false, useBytes));
+        device->Initialize(std::make_shared<TPDiskCtx>(creator.GetActorSystem()));
+
+        // Zero-length flushes complete inline on the submit/get thread. Hold the first write's
+        // completion until the second write reaches the backend, parking every intervening flush.
+        auto* write = new TCompletionWorkerWithCounter(writes);
+        write->FlushAction = new TRecordFlush(flushes);
+        device->PwriteAsync(data.Get(), data.Size(), 0, write, {}, nullptr);
+        for (ui32 i = 0; i < flushCount; ++i) {
+            device->FlushAsync(new TRecordFlush(flushes), {});
+        }
+        device->PwriteSync(data.Get(), data.Size(), data.Size(), {}, nullptr);
+        UNIT_ASSERT(TInstant::Now() < factory.Deadline);
+        UNIT_ASSERT_VALUES_EQUAL(AtomicGet(writes), 1);
+        device.Destroy();
+        UNIT_ASSERT_VALUES_EQUAL(mon.DeviceInFlightReads->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(flushes.size(), flushCount + 1);
+        for (ui32 i = 0; i <= flushCount; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(flushes[i], i + 1);
+        }
+    }
+
+    Y_UNIT_TEST(DelayedFlushesDefaultWindow) {
+        CheckDelayedFlushes(false, 128, 126);
+    }
+
+    Y_UNIT_TEST(DelayedFlushesLargeWindow) {
+        CheckDelayedFlushes(false, 512, 300);
+    }
+
+    Y_UNIT_TEST(DelayedFlushesBytesFlightControl) {
+        CheckDelayedFlushes(true, 128, 600);
     }
 
     Y_UNIT_TEST(InvalidDeviceFlags) {

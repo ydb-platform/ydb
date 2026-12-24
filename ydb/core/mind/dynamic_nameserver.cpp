@@ -683,10 +683,10 @@ void TDynamicNameserver::Handle(TEvInterconnect::TEvGetNode::TPtr &ev, const TAc
             reply->Node = MakeHolder<TEvInterconnect::TNodeInfo>(it->first, it->second.Address,
                                                          it->second.Host, it->second.ResolveHost,
                                                          it->second.Port, it->second.Location);
-            ctx.Send(ev->Sender, reply.Release());
+            ctx.Send(ev->Sender, reply.release());
         } else if (config->ExpiredNodes.contains(nodeId)
                    && ctx.Now() < config->Epoch.End) {
-            ctx.Send(ev->Sender, reply.Release());
+            ctx.Send(ev->Sender, reply.release());
         } else {
             TCacheMiss* cacheMiss;
             const TMonotonic deadline = ev->Get()->Deadline;

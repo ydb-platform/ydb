@@ -918,11 +918,21 @@ namespace NKikimr {
                 << Info->GroupID);
         }
 
-        // sanity check for correct VDisk generation ??? possible race
-        Y_VERIFY_S(status == NKikimrProto::RACE || vdiskId.GroupGeneration <= Info->GroupGeneration ||
-            type == TEvBlobStorage::EvVStatusResult || type == TEvBlobStorage::EvVAssimilateResult,
-            "status# " << NKikimrProto::EReplyStatus_Name(status) << " vdiskId.GroupGeneration# " << vdiskId.GroupGeneration
-            << " Info->GroupGeneration# " << Info->GroupGeneration << " Response# " << SingleLineProto(record));
+        // A queued request can expire or fail after the VDisk switches to a newer generation.
+        const TActorId& nodeWardenId = MakeBlobStorageNodeWardenID(SelfId().NodeId());
+        if (vdiskId.GroupGeneration > Info->GroupGeneration && (status == NKikimrProto::RACE ||
+                (type != TEvBlobStorage::EvVStatusResult && type != TEvBlobStorage::EvVAssimilateResult))) {
+            if (group && (group->GetGroupID() != Info->GroupID.GetRawId() || group->GetGroupGeneration() != vdiskId.GroupGeneration)) {
+                return done(NKikimrProto::ERROR, "incorrect RecentGroup in VDisk response");
+            }
+            RacingGeneration = Max(RacingGeneration, vdiskId.GroupGeneration);
+            Send(nodeWardenId, NActors::NewEvent<TEvBlobStorage::TEvUpdateGroupInfo>(vdiskId.GroupID, vdiskId.GroupGeneration,
+                group ? std::make_optional(*group) : std::nullopt));
+            if (status != NKikimrProto::RACE) {
+                return done(NKikimrProto::ERROR, TStringBuilder() << "newer group generation in "
+                    << NKikimrProto::EReplyStatus_Name(status) << " reply from " << vdiskId);
+            }
+        }
 
         if (status != NKikimrProto::RACE && status != NKikimrProto::BLOCKED && status != NKikimrProto::DEADLINE) {
             return false; // these statuses are non-terminal
@@ -940,7 +950,6 @@ namespace NKikimr {
 
         // process the RACE status
         Y_ABORT_UNLESS(status == NKikimrProto::RACE);
-        const TActorId& nodeWardenId = MakeBlobStorageNodeWardenID(SelfId().NodeId());
         if (vdiskId.GroupGeneration < Info->GroupGeneration) { // vdisk is older than our group
             RacingDomains |= {&Info->GetTopology(), vdiskId};
             if (RacingDomains.GetNumSetItems() <= 1) {
@@ -952,13 +961,6 @@ namespace NKikimr {
                     return false;
                 }
             }
-        } else if (Info->GroupGeneration < vdiskId.GroupGeneration) { // our config is older that vdisk's one
-            if (group && (group->GetGroupID() != Info->GroupID.GetRawId() || group->GetGroupGeneration() != vdiskId.GroupGeneration)) {
-                return done(NKikimrProto::ERROR, "incorrect RecentGroup for RACE response");
-            }
-            RacingGeneration = Max(RacingGeneration, vdiskId.GroupGeneration);
-            Send(nodeWardenId, NActors::NewEvent<TEvBlobStorage::TEvUpdateGroupInfo>(vdiskId.GroupID, vdiskId.GroupGeneration,
-                group ? std::make_optional(*group) : std::nullopt));
         }
 
         // make NodeWarden restart the query just after proxy reconfiguration

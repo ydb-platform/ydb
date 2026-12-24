@@ -219,6 +219,32 @@ Y_UNIT_TEST_SUITE(TDSProxyIndexRestoreGet) {
         CheckRead(ERead::VerifyKeep, recovery, {1, 0, 0}, {}, NKikimrProto::UNKNOWN);
     }
 
+    Y_UNIT_TEST(NewerGenerationErrorUpdatesGroup) {
+        for (auto status : {NKikimrProto::DEADLINE, NKikimrProto::ERROR}) {
+            TTestBasicRuntime runtime;
+            SetupRuntime(runtime);
+            TDSProxyEnv env;
+            env.Configure(runtime, TBlobStorageGroupType::ErasureNone, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+            TTestState state(runtime, env.Info);
+            const TActorId warden = runtime.AllocateEdgeActor();
+            runtime.RegisterService(MakeBlobStorageNodeWardenID(runtime.GetNodeId()), warden);
+
+            runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+                NActors::NewEvent<TEvBlobStorage::TEvGet>(TLogoBlobID(1, 1, 1, 0, 1, 0), 0, 0, TInstant::Max(),
+                    NKikimrBlobStorage::FastRead, true, true)));
+            auto vget = state.GrabEventPtr<TEvBlobStorage::TEvVGet>();
+            auto reply = state.CreateEventResultPtr(vget, status);
+            reply->Get()->Record.MutableVDiskID()->SetGroupGeneration(env.Info->GroupGeneration + 1);
+            runtime.Send(reply.Release());
+
+            auto update = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvUpdateGroupInfo>(warden);
+            UNIT_ASSERT_VALUES_EQUAL(update->Get()->GroupId, env.Info->GroupID);
+            UNIT_ASSERT_VALUES_EQUAL(update->Get()->GroupGeneration, env.Info->GroupGeneration + 1);
+            auto result = state.GrabEventPtr<TEvBlobStorage::TEvGetResult>();
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
+        }
+    }
+
     Y_UNIT_TEST(RestartPreservesForceBlockTabletData) {
         TTestBasicRuntime runtime(1, false);
         runtime.SetDispatchTimeout(TDuration::Seconds(10));

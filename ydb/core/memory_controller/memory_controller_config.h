@@ -85,7 +85,8 @@ TResidentBudget GetResidentBudget(
     ui64 intentBytes,
     ui64 hardLimitBytes,
     bool hasMemTotalHardLimit,
-    bool hasAllocatorRetentionStats);
+    bool hasAllocatorRetentionStats,
+    ui64 pageCacheTargetBytes);
 
 GET_LIMIT(SoftLimit)
 GET_LIMIT(TargetUtilization)

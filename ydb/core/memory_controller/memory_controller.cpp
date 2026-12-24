@@ -3,6 +3,7 @@
 #include "consumer_collection.h"
 #include "memtable_collection.h"
 
+#include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/localdb.h>
 #include <ydb/core/base/memory_controller_iface.h>
@@ -415,9 +416,15 @@ private:
         // allocatedMemory = otherConsumption + consumersConsumption
         ui64 otherConsumption = SafeDiff(processMemoryInfo.AllocatedMemory, consumersConsumption);
 
+        ui64 pageCacheTargetBytes = DefaultTcMallocPageCacheTargetBytes;
+        if (const auto& icb = AppData(ctx)->Icb; HasAllocatorRetentionStats && icb) {
+            if (const auto target = icb->TCMallocControls.PageCacheTargetSize.AtomicLoad()) {
+                pageCacheTargetBytes = target->Get();
+            }
+        }
         const auto residentBudget = GetResidentBudget(
             processMemoryInfo, consumersConsumption, intentBytes, hardLimitBytes,
-            hasMemTotalHardLimit, HasAllocatorRetentionStats);
+            hasMemTotalHardLimit, HasAllocatorRetentionStats, pageCacheTargetBytes);
 
         // targetConsumersConsumption + otherConsumption + residentBudget.ExternalConsumption = targetUtilizationBytes
         const ui64 targetConsumersConsumption = SafeDiff(
@@ -973,7 +980,8 @@ TResidentBudget GetResidentBudget(
     ui64 intentBytes,
     ui64 hardLimitBytes,
     bool hasMemTotalHardLimit,
-    bool hasAllocatorRetentionStats)
+    bool hasAllocatorRetentionStats,
+    ui64 pageCacheTargetBytes)
 {
     TResidentBudget budget;
     // TCMalloc reports retained free bytes, including cache reserves after trimming.
@@ -1013,7 +1021,7 @@ TResidentBudget GetResidentBudget(
         static const float ResidentGrowthLimitPercent =
             NKikimrConfig::TMemoryControllerConfig().GetSoftLimitPercent();
         const ui64 residentBytes = observedRss
-            ? SafeDiff(observedRss, Min(DefaultTcMallocPageCacheTargetBytes, retainedBytes))
+            ? SafeDiff(observedRss, Min(pageCacheTargetBytes, retainedBytes))
             : allocatorFootprint;
         budget.GrowthHeadroom = getGrowthHeadroom(
             GetPercent(ResidentGrowthLimitPercent, hardLimitBytes), residentBytes);

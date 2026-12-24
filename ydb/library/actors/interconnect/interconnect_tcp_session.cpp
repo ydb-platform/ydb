@@ -548,6 +548,9 @@ namespace NActors {
     }
 
     void TInterconnectSessionTCP::SetNewConnection(TEvHandshakeDone::TPtr& ev) {
+        if (ev->Get()->NextPacket > OutputCounter) {
+            return RejectConfirmation(ev->Get()->NextPacket);
+        }
         if (ReceiverId) {
             // upon destruction of input session actor invoke this callback again
             ReestablishConnection(std::move(ev), false, TDisconnectReason::NewSession());
@@ -701,6 +704,9 @@ namespace NActors {
     void TInterconnectSessionTCP::Handle(TEvUpdateFromInputSession::TPtr& ev) {
         if (ev->Sender == ReceiverId) {
             TEvUpdateFromInputSession& msg = *ev->Get();
+            if (msg.ConfirmedByInput > OutputCounter) {
+                return RejectConfirmation(msg.ConfirmedByInput);
+            }
 
             // update ping time
             Ping = msg.Ping;
@@ -1400,6 +1406,15 @@ namespace NActors {
         ++PacketsGenerated;
 
         return packetSize;
+    }
+
+    void TInterconnectSessionTCP::RejectConfirmation(ui64 confirm) {
+        YDB_LOG_CRIT_COMP(::NActorsServices::INTERCONNECT_SESSION, "Peer confirmed an unsent packet",
+            {"logPrefix", LogPrefix},
+            {"marker", "ICS32"},
+            {"confirm", confirm},
+            {"outputCounter", OutputCounter});
+        Terminate(TDisconnectReason::FormatError());
     }
 
     void TInterconnectSessionTCP::DropConfirmed(ui64 confirm) {

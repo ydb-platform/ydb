@@ -1,5 +1,6 @@
 #include <ydb/library/actors/core/event_pb.h>
 #include <ydb/library/actors/interconnect/ut/lib/ic_test_cluster.h>
+#include <ydb/library/actors/interconnect/interconnect_channel.h>
 #include <ydb/library/actors/interconnect/interconnect_counters.h>
 #include <ydb/library/actors/interconnect/interconnect_metrics_aggregator.h>
 #include <ydb/library/actors/interconnect/uring_context.h>
@@ -1398,9 +1399,53 @@ void RunSubscriberLivenessCheck(bool useSessionV2, TDuration checkInterval) {
     }
 }
 
+void ExpectPacketFormatError(TTestICCluster& cluster, const TTcpPacketOutTask& packet) {
+    auto errors = cluster.GetCounters()->GetSubgroup("nodeId", "1")
+        ->GetSubgroup("subsystem", "disconnectReason")->GetCounter("FormatError", true);
+    const auto before = errors->Val();
+
+    // Send a complete checksummed frame on the idle peer socket.
+    TString bytes;
+    packet.OutgoingStream.ScanLastBytes(packet.GetPacketSize(), [&](TContiguousSpan span) {
+        bytes.append(span.data(), span.size());
+    });
+    const auto fd = GetSessionSocketFd(cluster, 2, 1);
+    UNIT_ASSERT_VALUES_EQUAL(send(fd, bytes.data(), bytes.size(), 0), bytes.size());
+    WaitForCondition(TDuration::Seconds(10), [&] {
+        return errors->Val() == before + 1;
+    }, "session disconnected with FormatError");
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(Interconnect) {
+
+    Y_UNIT_TEST(RejectsConfirmBeyondOutputCounter) {
+        TTestICCluster cluster(2, TChannelsConfig(), nullptr, nullptr, TTestICCluster::DISABLE_RDMA);
+        auto* receiver = new TDropRecipientActor;
+        const auto recipient = cluster.RegisterActor(receiver, 2);
+        cluster.RegisterActor(new TBurstSenderActor(recipient, 1, 16), 1);
+        WaitForCondition(TDuration::Seconds(10), [&] {
+            return receiver->GetReceived() == 1;
+        }, "initial delivery");
+        const ui64 sent = GetSessionCounter(cluster, 1, 2, "OutputCounter");
+        UNIT_ASSERT(sent);
+        WaitForCondition(TDuration::Seconds(10), [&] {
+            return GetSessionCounter(cluster, 1, 2, "LastConfirmed") == sent;
+        }, "confirmation of the last sent packet");
+
+        TSessionParams params;
+        params.UseXxhash = true;
+        NInterconnect::TOutgoingStream main, xdc;
+        TTcpPacketOutTask packet(params, main, xdc);
+        packet.Finish(0, sent + 1);
+        ExpectPacketFormatError(cluster, packet);
+
+        cluster.RegisterActor(new TBurstSenderActor(recipient, 1, 16), 1);
+        WaitForCondition(TDuration::Seconds(10), [&] {
+            return receiver->GetReceived() == 2;
+        }, "delivery after session replacement");
+    }
 
     Y_UNIT_TEST(ProcessUndeliveredAfterOversizedTcpEvent) {
         TTestICCluster cluster(2, TChannelsConfig(), nullptr, nullptr, TTestICCluster::DISABLE_RDMA);

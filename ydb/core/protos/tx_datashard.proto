@@ -463,6 +463,8 @@ message TKqpVectorSearchSettings {
     optional uint32 HnswEfSearch = 31 [default = 15];
     optional double HnswAdaptiveProbeRatio = 32 [default = 0];
     optional uint32 HnswAdaptiveOneProbeEfSearch = 33 [default = 0];
+    optional uint32 ScoreColumnIndex = 36;
+    optional TKqpTransaction.TColumnMeta EmbeddingColumn = 37;
 }
 
 message TKqpTaskInfo {
@@ -864,6 +866,8 @@ message TError {
         // This enum value is not supported in versions 23-2 and below and would be interpreted as OK due to how proto2 enums work.
         // Version 23-3 can handle the value, so it is safe to use only in the next major release after 23-3.
         DATABASE_DISK_SPACE_QUOTA_EXCEEDED = 20;
+        // Upload responses use uint32 Status. Older proto2 readers interpret an unknown TError.Kind as OK.
+        DATABASE_STORAGE_SPACE_EXHAUSTED = 21;
     }
 
     optional EKind Kind = 1;
@@ -1096,6 +1100,44 @@ message TEvSplitTransferSnapshot {
     // owner's LockNodeId, including broken locks that still need lifetime tracking.
     repeated TSplitSrcLockInfo Locks = 20;
     optional TIndexBuildUploadFence IndexBuildUploadFence = 21;
+    optional bool TransferLockChangeRecords = 22;
+}
+
+message TLockChangeRecordsCursor {
+    optional uint64 WriteTxId = 1;
+    optional uint64 RecordIndex = 2;
+}
+
+message TLockChangeRecord {
+    optional uint64 WriteTxId = 1;
+    optional uint32 Kind = 2;
+    optional NKikimrProto.TPathID PathId = 3;
+    optional NKikimrProto.TPathID TableId = 4;
+    optional uint64 SchemaVersion = 5;
+    optional bytes Body = 6;
+    optional uint64 RecordIndex = 7;
+}
+
+message TLockChangeRecordsPage {
+    repeated TLockChangeRecord Records = 1;
+    optional TLockChangeRecordsCursor Cursor = 2;
+}
+
+message TEvGetLockChangeRecords {
+    optional uint64 DstTabletId = 1;
+    optional TLockChangeRecordsCursor Cursor = 2;
+    optional uint64 MaxBytes = 3;
+}
+
+message TEvLockChangeRecords {
+    enum EStatus {
+        UNKNOWN = 0;
+        OK = 1;
+        WRONG_SHARD_STATE = 2;
+    }
+
+    optional EStatus Status = 1;
+    optional TLockChangeRecordsPage Page = 2;
 }
 
 message TEvSplitTransferSnapshotAck {
@@ -1258,6 +1300,8 @@ message TEvUploadRowsRequest {
     optional bool UpsertIfExists = 8 [ default = false ];
     optional uint64 SchemaVersion = 9;
     optional string UserSID = 10;
+    // Reject the upload while any column of the target table is being built.
+    optional bool RequireNoActiveColumnBuild = 17;
     optional bool DisableChangeCollection = 11 [ default = false ];
     optional TFillIfUnset FillIfUnset = 12;
     optional string DatabaseId = 13;
@@ -1273,6 +1317,7 @@ message TEvUploadRowsResponse {
     optional string ErrorDescription = 3;
     optional uint64 OverloadSubscribed = 4;
     optional bool FencedRowsApplied = 5;
+    repeated Ydb.Issue.IssueMessage Issues = 6;
 }
 
 message TEvReadColumnsRequest {
@@ -2956,6 +3001,12 @@ message TEvReadResult {
 
     optional TReadSamplingStats SamplingStats = 18;
 
+    // Canonical lower-is-better distances parallel to the rows in this result.
+    repeated double VectorScores = 19 [packed = true];
+    // With VectorTopK.ReturnCosineSimilarity, also return cosine similarity
+    // evaluated at SQL Float precision.
+    repeated float VectorCosineSimilarities = 21 [packed = true];
+
     // Data for the possibly partial result
     oneof ReadResult {
         TArrowBatch ArrowBatch = 900;
@@ -3322,50 +3373,6 @@ message TEvValidateUniqueIndexRequest {
     optional uint64 SeqNoRound = 7; // monotonically increasing sequence, second part
 
     optional NKikimrProto.TRowVersion Snapshot = 8;
-}
-
-// Durable database write fence. Stages only advance within an epoch.
-message TDatabaseFreezeState {
-    enum EStage {
-        UNKNOWN = 0; // Unset or unsupported stages must not open the write fence.
-        OPEN = 1;
-        FENCE_WRITES = 2;
-        DRAIN_INDEXES = 3;
-        DRAIN_CDC = 4;
-    }
-    optional uint64 Epoch = 1;
-    optional EStage Stage = 2;
-    repeated uint64 AcceptedTxIds = 3;
-    optional bool FinalHeartbeatsEmitted = 4;
-}
-
-// The caller must fence schema changes and split/merge in SchemeShard, wait for
-// already accepted scheme operations, and fix the participating shard set before
-// FENCE_WRITES. Keep this fence until OPEN. Freeze is not inherited by split/merge
-// destinations. CDC scan finalization and a pure legacy table Unfreeze remain
-// allowed locally; neither may remove the database fence. Keep CDC streams and
-// asynchronous indexes present at FENCE_WRITES intact until OPEN.
-// Cleanup of queued records for CDC streams or asynchronous indexes removed by
-// earlier scheme operations may remain pending when FENCE_WRITES is acknowledged.
-// Delivery to those removed destinations is not required, but record removal
-// transactions must commit before DRAIN_CDC acknowledges readiness.
-// DRAIN_CDC emits final resolved timestamps for surviving streams that enable
-// them, and waits for their delivery along with other change records.
-message TEvDatabaseFreeze {
-    optional uint64 Epoch = 1;
-    optional uint64 SchemeShardId = 2;
-    optional uint64 DomainOwnerId = 3;
-    optional uint64 DomainLocalPathId = 4;
-    optional TDatabaseFreezeState.EStage Stage = 5;
-}
-
-message TEvDatabaseFreezeResult {
-    optional uint64 Epoch = 1;
-    optional uint64 TabletId = 2;
-    optional TDatabaseFreezeState.EStage Stage = 3;
-    optional bool Ready = 4;
-    optional uint32 Status = 5; // Ydb.StatusIds.StatusCode
-    optional string Issue = 6;
 }
 
 message TEvValidateUniqueIndexResponse {

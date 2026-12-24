@@ -1829,6 +1829,16 @@ message TImmediateControlsConfig {
             MinValue: 0,
             MaxValue: 1,
             DefaultValue: 1 }];
+        optional uint64 MaxShardsToMerge = 22 [(ControlOptions) = {
+            Description: "Bounds the auto-merge walk: at most this many shards are merged into one operation (the byte caps cannot bound a stretch of empty shards)",
+            MinValue: 2,
+            MaxValue: 100000,
+            DefaultValue: 64 }];
+        optional uint64 SplitMergeInFlightLimit = 23 [(ControlOptions) = {
+            Description: "Default in-flight limit for split/merge operations when not explicitly configured via InFlightCounterConfig",
+            MinValue: 1,
+            MaxValue: 100000,
+            DefaultValue: 500 }];
     }
 
     message TTCMallocControls {
@@ -2778,6 +2788,15 @@ message TImmediateControlsConfig {
             DefaultValue: 16 }];
     }
     optional TViewerControls ViewerControls = 24;
+
+    message TReplicationControls {
+        optional uint64 DoneCommitTimeoutSeconds = 1 [(ControlOptions) = {
+            Description: "Time a GLOBAL replication waits on DONE to commit the changes its workers received",
+            MinValue: 0,
+            MaxValue: 86400,
+            DefaultValue: 30 }];
+    }
+    optional TReplicationControls ReplicationControls = 25;
 };
 
 message TMeteringConfig {
@@ -3274,6 +3293,9 @@ message TColumnShardConfig {
 
     optional TDeferredPortionLoadingSettings DeferredPortionLoadingSettings = 80;
     optional uint32 SubColumnsHeaderPrefetchBytes = 81 [default = 4096];
+    // A write is rejected if a row it produces takes more uncompressed bytes than this, 0 means no limit.
+    // The default is under the 8 MiB blob limit: a serialized value takes more bytes than the value itself.
+    optional uint64 MaxRowSizeBytes = 82 [default = 8192000];
 }
 
 // Cluster config for the database-wide small-blobs quota. Per-database limits are derived from
@@ -3836,6 +3858,10 @@ message TUdfStoreConfig {
     // When a node that stopped registering is forgotten, together with the
     // platform it was the last representative of.
     optional uint32 WasmCompileWorkerRetentionSeconds = 16 [default = 86400];
+
+    // Allow WASM modules to import functions from trusted NATIVE_UNSAFE libraries.
+    // Requires both EnableWasmUdf and EnableUnsafeNativeUdf.
+    optional bool EnableWasmNativeHostImports = 17 [default = false];
 }
 
 // Local path-prefix aliases. Rules are ordered and take effect on node restart.

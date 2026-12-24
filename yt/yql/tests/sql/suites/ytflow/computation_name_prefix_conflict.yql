@@ -1,0 +1,11 @@
+use plato;
+
+pragma Engine = "ytflow";
+pragma Ytflow.Cluster = "plato";
+pragma Ytflow.PipelinePath = "pipelines/test";
+
+pragma Ytflow.ComputationNamePrefix = "first";
+$stream = select * from Input;
+
+pragma Ytflow.ComputationNamePrefix = "second";
+insert into Output select * from $stream;

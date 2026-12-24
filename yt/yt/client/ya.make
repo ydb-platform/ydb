@@ -168,6 +168,7 @@ SRCS(
     table_client/versioned_io_options.cpp
     table_client/composite_compare.cpp
     table_client/columnar.cpp
+    table_client/columnar_data_weight.cpp
     table_client/record_codegen_cpp.cpp
     table_client/record_helpers.cpp
 

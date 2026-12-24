@@ -147,7 +147,7 @@ bool TReaderBufferMetrics::TakeLocked(TReceipt& receipt, std::uint64_t records) 
 void TReaderBufferMetrics::DropUndecoded(const void* response, int codec, const std::string& blob) noexcept {
     // The receipt counted the records the blob's header announced, as GetReadMessageCount does.
     std::uint64_t announced = 1;
-    if (codec == Ydb::Topic::CODEC_KAFKA_BATCH) {
+    if (codec == Ydb::Topic::CODEC_BATCH_KAFKA) {
         try {
             if (const auto header = NKafka::ReadKafkaBatchHeader(blob)) {
                 announced = static_cast<std::uint64_t>(header->RecordsCount);

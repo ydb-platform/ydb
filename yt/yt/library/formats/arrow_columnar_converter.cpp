@@ -764,10 +764,6 @@ void ValidateArrowColumnarSchema(const TTableSchemaPtr& schema)
         THROW_ERROR_EXCEPTION("Arrow columnar parsing requires a strict schema");
     }
 
-    if (schema->IsSorted()) {
-        THROW_ERROR_EXCEPTION("Arrow columnar parsing does not support sorted schemas");
-    }
-
     if (schema->HasComputedColumns()) {
         THROW_ERROR_EXCEPTION("Arrow columnar parsing does not support computed columns");
     }

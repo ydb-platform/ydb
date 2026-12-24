@@ -1,0 +1,5 @@
+SELECT
+    IF(index % 3L == 1L, Nothing(Int64?), Just(index)) AS item
+FROM
+    Input
+;

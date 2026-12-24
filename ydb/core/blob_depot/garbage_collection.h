@@ -17,6 +17,7 @@ namespace NKikimr::NBlobDepot {
 
         std::map<std::tuple<ui64, ui8>, TBarrier> Barriers;
         friend class TBlobDepot;
+        friend class TRecommissioner;
 
         // Requests that arrived before the data was loaded. They are all handed over to
         // TTxCollectGarbage in OnDataLoaded and nothing is queued after that.

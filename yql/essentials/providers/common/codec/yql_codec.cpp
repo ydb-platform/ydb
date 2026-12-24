@@ -938,12 +938,16 @@ NUdf::TUnboxedValue ReadYsonValue(TType* type,
 
                 case NUdf::TDataType<NUdf::TJsonDocument>::Id: {
                     const auto json = ReadYsonStringInResultFormat(cmd, buf);
-                    return ValueFromString(EDataSlot::JsonDocument, json.AsStringRef());
+                    auto value = ValueFromString(EDataSlot::JsonDocument, json.AsStringRef());
+                    YQL_ENSURE(value, "Invalid JsonDocument value");
+                    return value;
                 }
 
                 case NUdf::TDataType<NUdf::TDyNumber>::Id: {
                     const auto str = ReadYsonStringInResultFormat(cmd, buf);
-                    return ValueFromString(EDataSlot::DyNumber, str.AsStringRef());
+                    auto value = ValueFromString(EDataSlot::DyNumber, str.AsStringRef());
+                    YQL_ENSURE(value, "Invalid DyNumber value");
+                    return value;
                 }
 
                 case NUdf::TDataType<NUdf::TTzDate32>::Id: {

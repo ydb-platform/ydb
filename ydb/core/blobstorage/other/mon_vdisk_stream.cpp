@@ -36,7 +36,7 @@ namespace {
                     << "\r\n"
                     << msg << "\r\n";
 
-                Send(ev->Sender, new NMon::TEvHttpInfoRes(out.Str(), ev->Get()->SubRequestId, NMon::TEvHttpInfoRes::Custom),
+                Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(out.Str(), ev->Get()->SubRequestId, NMon::TEvHttpInfoRes::Custom),
                     0, ev->Cookie);
             };
 
@@ -68,7 +68,7 @@ namespace {
 
             const ui64 cookie = ++LastCookie;
             Send(MakeBlobStorageVDiskID(SelfId().NodeId(), pdiskId, vdiskSlotId),
-                new TEvBlobStorage::TEvMonStreamQuery(sessionId, {}, {}, fullMemRec),
+                NActors::NewEvent<TEvBlobStorage::TEvMonStreamQuery>(sessionId, TMaybe<ui64>{}, TMaybe<ui8>{}, fullMemRec),
                 IEventHandle::FlagTrackDelivery, cookie);
             RequestsInFlight[cookie] = std::make_tuple(ev->Sender, ev->Cookie, ev->Get()->SubRequestId);
         }
@@ -80,7 +80,7 @@ namespace {
             const auto& [sender, senderCookie, subRequestId] = it->second;
             TStringStream out;
             callback(out);
-            Send(sender, new NMon::TEvHttpInfoRes(out.Str(), subRequestId, NMon::TEvHttpInfoRes::Custom), 0, senderCookie);
+            Send(sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(out.Str(), subRequestId, NMon::TEvHttpInfoRes::Custom), 0, senderCookie);
             RequestsInFlight.erase(it);
         }
 

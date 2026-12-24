@@ -41,7 +41,7 @@ NKikimrBlobStorage::TDefineStoragePool ReadPool(TEnvironmentSetup& env, ui64 poo
 
 ui32 ReadinessCutoff(TEnvironmentSetup& env, const TActorId& vdisk) {
     const auto edge = env.Runtime->AllocateEdgeActor(vdisk.NodeId());
-    env.Runtime->Send(new IEventHandle(vdisk, edge, new TEvBlobStorage::TEvVCheckReadiness), vdisk.NodeId());
+    env.Runtime->Send(IEventHandle::Create(vdisk, edge, new TEvBlobStorage::TEvVCheckReadiness), vdisk.NodeId());
     const auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVCheckReadinessResult>(edge, true,
         env.Now() + TDuration::Seconds(5));
     UNIT_ASSERT(result);
@@ -55,8 +55,8 @@ ui32 RestartVDiskAndReadCutoff(TEnvironmentSetup& env, const TActorId& service, 
     const auto [node, pdisk, slot] = DecomposeVDiskServiceId(service);
     const auto& system = env.Runtime->GetNode(node)->ActorSystem;
     const auto before = system->LookupLocalService(service);
-    env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(node), {},
-        new TEvBlobStorage::TEvAskRestartVDisk(pdisk, vdisk)), node);
+    env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(node), {},
+        NActors::NewEvent<TEvBlobStorage::TEvAskRestartVDisk>(pdisk, vdisk)), node);
     env.Sim(TDuration::Seconds(5));
     UNIT_ASSERT_UNEQUAL(system->LookupLocalService(service), before);
     return ReadinessCutoff(env, service);
@@ -81,7 +81,7 @@ void SetHddThreshold(TEnvironmentSetup& env, ui32 size) {
         ->MutableVDiskPerformanceSettings()->AddVDiskTypes();
     rot->SetPDiskType(NKikimrBlobStorage::ROT);
     rot->SetMinHugeBlobSizeInBytes(size);
-    env.Runtime->Send(new IEventHandle(NConsole::MakeConfigsDispatcherID(1), edge, notification.release()), 1);
+    env.Runtime->Send(IEventHandle::Create(NConsole::MakeConfigsDispatcherID(1), edge, notification.release()), 1);
     env.WaitForEdgeActorEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(edge);
 }
 
@@ -97,8 +97,8 @@ TActorId SendProxyPutPair(TEnvironmentSetup& env, ui32 group, ui32& step, ui32 s
     const auto edge = env.Runtime->AllocateEdgeActor(1);
     for (ui32 i = 0; i != 2; ++i) {
         TLogoBlobID id(1000, 1, step++, 0, size, 0);
-        env.Runtime->Send(new IEventHandle(MakeBlobStorageProxyID(group), edge,
-            new TEvBlobStorage::TEvPut(id, TString(size, 'b'), TInstant::Max(), handleClass)), 1);
+        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageProxyID(group), edge,
+            NActors::NewEvent<TEvBlobStorage::TEvPut>(id, TString(size, 'b'), TInstant::Max(), handleClass)), 1);
     }
     return edge;
 }
@@ -221,7 +221,7 @@ Y_UNIT_TEST_SUITE(PerPoolHugeBlobSize) {
         ssd->SetPDiskType(NKikimrBlobStorage::SSD);
         ssd->SetMinHugeBlobSizeInBytes(8_KB);
         const auto edge = env.Runtime->AllocateEdgeActor(1);
-        env.Runtime->Send(new IEventHandle(NConsole::MakeConfigsDispatcherID(1), edge, notification.release()), 1);
+        env.Runtime->Send(IEventHandle::Create(NConsole::MakeConfigsDispatcherID(1), edge, notification.release()), 1);
         env.WaitForEdgeActorEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(edge);
         CheckPlacement(env, first, 3, 96_KB, false);
         CheckPlacement(env, second, 2, 32_KB, false);
@@ -355,7 +355,7 @@ Y_UNIT_TEST_SUITE(PerPoolHugeBlobSize) {
                 return true;
             };
             const TLogoBlobID id(1000, 1, 2, 0, 1, 0, 1);
-            env.Runtime->Send(new IEventHandle(slow, edge, new TEvBlobStorage::TEvVPut(id, TRope(TString("x")),
+            env.Runtime->Send(IEventHandle::Create(slow, edge, new TEvBlobStorage::TEvVPut(id, TRope(TString("x")),
                 info->GetVDiskId(0), false, nullptr, TInstant::Max(), NKikimrBlobStorage::AsyncBlob, false)), 1);
             env.Sim(TDuration::Seconds(1));
             UNIT_ASSERT(held);
@@ -363,7 +363,7 @@ Y_UNIT_TEST_SUITE(PerPoolHugeBlobSize) {
 
             flags.SetEnablePerPoolHugeBlobSize(false);
             SetHddThreshold(env, 16_KB);
-            env.Runtime->Send(new IEventHandle(disk.Queues.PutUserData.ActorId, {}, new TEvBSQueueResetConnection), 1);
+            env.Runtime->Send(IEventHandle::Create(disk.Queues.PutUserData.ActorId, {}, NActors::NewEvent<TEvBSQueueResetConnection>()), 1);
             env.Sim(TDuration::Seconds(5));
             UNIT_ASSERT_LT(disk.Queues.PutUserData.CostModel->GetMinHugeBlobPayloadSize(), 20_KB);
 
@@ -433,7 +433,7 @@ Y_UNIT_TEST_SUITE(PerPoolHugeBlobSize) {
         env.Runtime->FilterFunction = {};
         UNIT_ASSERT_LT(RestartVDiskAndReadCutoff(env, service, info->GetVDiskId(0)), 20_KB);
         // Establish a connection to the new VDisk before submitting the already formed batch.
-        env.Runtime->Send(new IEventHandle(queue, {}, new TEvBSQueueResetConnection), queue.NodeId());
+        env.Runtime->Send(IEventHandle::Create(queue, {}, NActors::NewEvent<TEvBSQueueResetConnection>()), queue.NodeId());
         env.Sim(TDuration::Seconds(5));
         env.Runtime->Send(batch.release(), queue.NodeId());
         WaitForPutPair(env, edge);
@@ -624,8 +624,8 @@ Y_UNIT_TEST_SUITE(PerPoolHugeBlobSize) {
                 return true;
             };
             Y_DEFER { env.Runtime->FilterFunction = {}; };
-            env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(node), {},
-                new TEvBlobStorage::TEvAskRestartVDisk(pdisk, info->GetVDiskId(0))), node);
+            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(node), {},
+                NActors::NewEvent<TEvBlobStorage::TEvAskRestartVDisk>(pdisk, info->GetVDiskId(0))), node);
             env.Sim(TDuration::Seconds(5));
             UNIT_ASSERT(held);
             const bool small = stage != TEvBlobStorage::EvCommitVDiskMetadataDone;

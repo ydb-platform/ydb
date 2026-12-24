@@ -1,0 +1,5 @@
+SELECT
+    AsList(7L, 9L) AS values
+FROM
+    Input
+;

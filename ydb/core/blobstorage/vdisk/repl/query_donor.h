@@ -124,7 +124,7 @@ namespace NKikimr {
         void PassAway() override {
             YDB_LOG_DEBUG_COMP(NKikimrServices::BS_VDISK_GET, "Finished query",
                 {"selfId", SelfId()});
-            Send(ParentId, new TEvents::TEvGone);
+            Send(ParentId, NActors::NewEvent<TEvents::TEvGone>());
             SendVDiskResponse(TActivationContext::AsActorContext(), Sender, Result.release(), Cookie, VCtx, Query->Record.GetHandleClass());
             TActorBootstrapped::PassAway();
         }

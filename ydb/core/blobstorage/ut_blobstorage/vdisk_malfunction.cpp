@@ -36,7 +36,7 @@ Y_UNIT_TEST_SUITE(VDiskMalfunction) {
             env.Runtime->WrapInActorContext(edge, [&] {
                 TString data = MakeData(100000);
                 TLogoBlobID blobId(1, 1, 1, 1, data.size(), cookie);
-                TEvBlobStorage::TEvPut* ev = new TEvBlobStorage::TEvPut(blobId, data, TInstant::Max());
+                TEvBlobStorage::TEvPut* ev = NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max());
                 SendToBSProxy(edge, groupId, ev);
             });
         };

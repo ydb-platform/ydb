@@ -770,8 +770,8 @@ namespace NProtobufJson {
 
         NJson::TJsonValue jsonValue;
         if (!config.AllowDuplicateJsonKeys) {
-            TMemoryInput in(json);
-            NDetail::ReadJsonTreeWithDuplicateKeyValidation(in, jsonCfg, jsonValue);
+            TJsonReaderValidationCallbacks callbacks(jsonValue, jsonCfg.MaxDepth);
+            Y_ENSURE(NJson::ReadJson(json, &jsonCfg, &callbacks), "Failed to parse JSON");
         } else {
             ReadJsonTree(json, &jsonCfg, &jsonValue, /* throwOnError = */ true);
         }

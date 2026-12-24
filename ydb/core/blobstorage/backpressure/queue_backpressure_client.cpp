@@ -36,6 +36,7 @@ class TVDiskBackpressureClientActor : public TActorBootstrapped<TVDiskBackpressu
     TBSProxyContextPtr BSProxyCtx;
     TString LogPrefix;
     const TString QueueName;
+    const std::function<void(ui64)> OnVGetResponse;
     const ::NMonitoring::TDynamicCounterPtr Counters;
     TBlobStorageQueue Queue;
     TActorId BlobStorageProxy;
@@ -100,9 +101,10 @@ public:
             const TBSProxyContextPtr& bspctx, const NBackpressure::TQueueClientId& clientId, const TString& queueName,
             ui32 interconnectChannel, bool /*local*/, TDuration watchdogTimeout,
             TIntrusivePtr<NBackpressure::TFlowRecord> &flowRecord, NMonitoring::TCountableBase::EVisibility visibility,
-            bool useActorSystemTime)
+            bool useActorSystemTime, std::function<void(ui64)> onVGetResponse)
         : BSProxyCtx(bspctx)
         , QueueName(queueName)
+        , OnVGetResponse(std::move(onVGetResponse))
         , Counters(counters->GetSubgroup("queue", queueName))
         , Queue(Counters, LogPrefix, bspctx, clientId, interconnectChannel,
                 (info ? info->Type : TErasureType::ErasureNone), visibility, useActorSystemTime)
@@ -191,7 +193,7 @@ private:
             if (!AssimilateRequests.empty()) {
                 wakeup = Min(wakeup, AssimilateRequests.begin()->second.Deadline);
             }
-            ctx.Schedule(wakeup - now, new TEvQueueWatchdog);
+            ctx.Schedule(wakeup - now, NActors::NewEvent<TEvQueueWatchdog>());
         }
     }
 
@@ -272,13 +274,13 @@ private:
 
     void SendToVDisk(const TActorContext& ctx, std::unique_ptr<IEventBase>&& ev, ui64 cookie = 0,
             NWilson::TTraceId&& traceId = {}) {
-        auto handle = std::make_unique<IEventHandle>(RemoteVDisk, SelfId(), ev.release(),
+        auto handle = IEventHandle::CreateUnique(RemoteVDisk, SelfId(), ev.release(),
             IEventHandle::MakeFlags(InterconnectChannel, IEventHandle::FlagTrackDelivery), cookie,
             nullptr, std::move(traceId));
         if (SessionId) {
             handle->Rewrite(TEvInterconnect::EvForward, SessionId);
         }
-        ctx.Send(handle.release());
+        ctx.Send(std::move(handle));
     }
 
     ////////////////////////////////////////////////////////////////////////
@@ -347,6 +349,11 @@ private:
 
         auto *msg = ev->Get();
         using TEv = std::decay_t<decltype(*msg)>;
+        if constexpr (std::is_same_v<TEv, TEvBlobStorage::TEvVGetResult>) {
+            if (OnVGetResponse) {
+                OnVGetResponse(msg->GetCachedByteSize());
+            }
+        }
         const auto& record = msg->Record;
         NKikimrProto::EReplyStatus status;
         ui64 msgId, sequenceId;
@@ -526,7 +533,7 @@ private:
 
                     if (PostponePumpDelay) {
                         if (!std::exchange(PostponePump, true)) {
-                            Schedule(PostponePumpDelay, new TEvPostponedPump);
+                            Schedule(PostponePumpDelay, NActors::NewEvent<TEvPostponedPump>());
                         }
                     } else {
                         Pump(ctx);
@@ -627,14 +634,14 @@ private:
                     {"errorReason", errorReason},
                     {"timeout", timeout},
                     {"marker", "BSQ96"});
-                ctx.Send(BlobStorageProxy, new TEvProxyQueueState(VDiskId, QueueId, false, false, false, nullptr));
+                ctx.Send(BlobStorageProxy, NActors::NewEvent<TEvProxyQueueState>(VDiskId, QueueId, false, false, false, nullptr));
                 Drain(ctx, status, errorReason);
                 break;
         }
         State = EState::INITIAL;
         ++CheckReadinessCookie;
         if (timeout != TDuration::Zero()) {
-            ctx.Schedule(timeout, new TEvRequestReadiness(CheckReadinessCookie));
+            ctx.Schedule(timeout, NActors::NewEvent<TEvRequestReadiness>(CheckReadinessCookie));
         } else {
             RequestReadiness(nullptr, ctx);
         }
@@ -745,7 +752,7 @@ private:
     }
 
     void SendConnectedQueueState(const TActorContext& ctx, TMonotonic requestedAt, bool usesPerPoolHugeBlobSize) {
-        ctx.Send(BlobStorageProxy, new TEvProxyQueueState(VDiskId, QueueId, true, ExtraBlockChecksSupport,
+        ctx.Send(BlobStorageProxy, NActors::NewEvent<TEvProxyQueueState>(VDiskId, QueueId, true, ExtraBlockChecksSupport,
             Checksumming, Queue.GetCostModel(), requestedAt, usesPerPoolHugeBlobSize));
     }
 
@@ -782,7 +789,7 @@ private:
         } else {
             // we're still not ready, but we're expecting notification; however, target VDisk could be killed and wiped
             // out and we will never get this notification
-            ctx.Schedule(TDuration::Seconds(10), new TEvRequestReadiness(CheckReadinessCookie));
+            ctx.Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvRequestReadiness>(CheckReadinessCookie));
             State = EState::EXPECT_READY_NOTIFY;
         }
     }
@@ -1027,7 +1034,7 @@ private:
 
         // set timer if we have job to do
         if (!RegisteredInUniversalScheduler && WorstDuration && !UpdateRequestTrackingStatsScheduled) {
-            ctx.Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+            ctx.Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
             UpdateRequestTrackingStatsScheduled = true;
         }
 
@@ -1051,7 +1058,7 @@ private:
     }
 
     void Unsubscribe(const ui32 nodeId, const TActorContext& ctx) {
-        ctx.Send(ctx.ActorSystem()->InterconnectProxy(nodeId), new TEvents::TEvUnsubscribe);
+        ctx.Send(ctx.ActorSystem()->InterconnectProxy(nodeId), NActors::NewEvent<TEvents::TEvUnsubscribe>());
         SessionId = {};
     }
 
@@ -1064,7 +1071,7 @@ private:
             {"VDiskId", VDiskId},
             {"isConnected", isConnected},
             {"marker", "BSQ35"});
-        ctx.Send(ev->Sender, new TEvProxyQueueState(VDiskId, QueueId, isConnected, isConnected && ExtraBlockChecksSupport,
+        ctx.Send(ev->Sender, NActors::NewEvent<TEvProxyQueueState>(VDiskId, QueueId, isConnected, isConnected && ExtraBlockChecksSupport,
             isConnected && Checksumming, Queue.GetCostModel()));
     }
 
@@ -1254,9 +1261,9 @@ IActor* CreateVDiskBackpressureClient(const TIntrusivePtr<TBlobStorageGroupInfo>
         const TBSProxyContextPtr& bspctx, const NBackpressure::TQueueClientId& clientId, const TString& queueName,
         ui32 interconnectChannel, bool local, TDuration watchdogTimeout,
         TIntrusivePtr<NBackpressure::TFlowRecord> &flowRecord, NMonitoring::TCountableBase::EVisibility visibility,
-        bool useActorSystemTime) {
+        bool useActorSystemTime, std::function<void(ui64)> onVGetResponse) {
     return new NBsQueue::TVDiskBackpressureClientActor(info, vdiskId, queueId, counters, bspctx, clientId, queueName,
-        interconnectChannel, local, watchdogTimeout, flowRecord, visibility, useActorSystemTime);
+        interconnectChannel, local, watchdogTimeout, flowRecord, visibility, useActorSystemTime, std::move(onVGetResponse));
 }
 
 } // NKikimr

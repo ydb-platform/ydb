@@ -1,0 +1,7 @@
+SELECT
+    IF(index == 0L, Just(index), Nothing(Int64?)) AS lhs,
+    IF(index != 0L, Just(index), Nothing(Int64?)) AS rhs,
+    IF(index == 0L, 0U, 1U) AS table_index
+FROM
+    Input
+;

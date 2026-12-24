@@ -1,0 +1,9 @@
+$padding = EvaluateExpr(Unwrap(ListConcat(ListReplicate('a', 128u))));
+
+SELECT
+    FALSE AS predicate,
+    Substring('T' || CAST(index AS String) || $padding, 0, 128) AS then_value,
+    Substring('F' || CAST(index AS String) || $padding, 0, 128) AS else_value
+FROM
+    Input
+;

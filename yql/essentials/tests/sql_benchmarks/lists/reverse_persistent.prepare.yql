@@ -1,0 +1,6 @@
+SELECT
+    AsList(index) AS items,
+    index + 7L AS item
+FROM
+    Input
+;

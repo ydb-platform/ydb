@@ -3,6 +3,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/stream/str.h>
 
+#include <array>
 #include <utility>
 
 namespace NYql {
@@ -62,14 +63,14 @@ Y_UNIT_TEST(AllShortByteStringsRoundTrip) {
 }
 
 Y_UNIT_TEST(InvalidEscapes) {
-    const std::pair<TStringBuf, EUnescapeResult> cases[] = {
+    const std::array<std::pair<TStringBuf, EUnescapeResult>, 6> cases = {{
         {"\\", EUnescapeResult::INVALID_ESCAPE_SEQUENCE},
         {"\\0\"", EUnescapeResult::INVALID_OCTAL},
         {"\\xG0\"", EUnescapeResult::INVALID_HEXADECIMAL},
         {"\\uD800\"", EUnescapeResult::INVALID_UNICODE},
         {"\\U00110000\"", EUnescapeResult::INVALID_UNICODE},
         {"", EUnescapeResult::INVALID_END},
-    };
+    }};
     for (const auto& [input, expected] : cases) {
         TString output;
         TStringOutput stream(output);

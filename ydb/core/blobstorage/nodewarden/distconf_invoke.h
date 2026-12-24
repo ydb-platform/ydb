@@ -97,6 +97,7 @@ namespace NKikimr::NStorage {
         void ExecuteQuery();
         bool NeedsConfigPrepare() const;
         void PrepareConfigBallot(bool retryHigher = true);
+        void RecoverVotingExit(std::function<void()> retry = {});
         void CompletePrepare(const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig& checkpoint);
         void RecoverAcceptedConfig(const NKikimrBlobStorage::TConfigBallot& ballot, const TPrepareConfigResult& prepared);
         bool AdoptVotingBase(const TProcessCollectConfigsResult& result);
@@ -210,6 +211,8 @@ namespace NKikimr::NStorage {
         void ReplaceStorageConfigResume(ui64 expectedMainYamlVersion, bool enablingDistconf);
         void ReplaceStorageConfigExecute();
         void StartCommitConfirmation(const NKikimrBlobStorage::TStorageConfig *expected = nullptr);
+        static std::vector<TSuccessfulDisk> GetCommittedDisks(const TEvGather::TCollectConfigs& collected,
+            const TStorageConfigMeta& expected, bool includeOlder = false);
         void RetrySelfHealConfirmationOrFinish(TResult::EStatus status, TStringBuf reason);
         void FinishConfigChange(const NKikimrBlobStorage::TStorageConfig& committed);
         void CollectCommittedConfig();
@@ -267,7 +270,7 @@ namespace NKikimr::NStorage {
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Configuration proposition
 
-        void AdvanceGeneration();
+        void AdvanceGeneration(const TQuery::TAdvanceGeneration& request);
         bool CanPrioritizeDataCenterChange(const TQuery::TChangeDataCenterState& command) const;
         void ChangeDataCenterState(const TQuery::TChangeDataCenterState& command);
         void CheckDataCenterCapabilities(const TEvGather::TCollectConfigs& collected, const TQuery::TChangeDataCenterState& command,

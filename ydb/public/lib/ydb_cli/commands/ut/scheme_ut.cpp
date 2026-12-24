@@ -9,6 +9,7 @@
 
 #include <util/generic/scope.h>
 #include <util/string/builder.h>
+#include <util/string/cast.h>
 
 #include <atomic>
 
@@ -28,8 +29,17 @@ public:
     Entry::Type ListedSourceType = Entry::DIRECTORY;
     Entry::Type ChildType = Entry::TABLE;
     bool DestinationPopulated = false;
+    TString ConcurrentDirectory;
+    bool WarnOnMkdir = false;
     Ydb::StatusIds::StatusCode SessionStatus = Ydb::StatusIds::SUCCESS;
     Ydb::StatusIds::StatusCode CopyStatus = Ydb::StatusIds::SCHEME_ERROR;
+    Ydb::StatusIds::StatusCode LeafListStatus = Ydb::StatusIds::SUCCESS;
+    Entry::Type ListedLeafType = Entry::DIRECTORY;
+    Entry::Type DestinationLeafType = Entry::DIRECTORY;
+    std::atomic_uint TreeReads = 0;
+    std::atomic_uint BranchReads = 0;
+    std::atomic_uint LeafReads = 0;
+    std::atomic_uint DirectoryCreations = 0;
     std::atomic_uint SessionAttempts = 0;
     std::atomic_uint CopyAttempts = 0;
     std::atomic_uint OwnerChanges = 0;
@@ -121,6 +131,31 @@ private:
             result.add_children()->set_type(Entry::SYS_VIEW);
         } else if (TStringBuf(request->path()).StartsWith("/Root/store/") && request->path() != "/Root/store/.sys") {
             result.mutable_self()->set_type(Entry::DIRECTORY);
+        } else if (request->path() == "/Root/tree") {
+            ++TreeReads;
+            result.mutable_self()->set_type(Entry::DIRECTORY);
+            // Put a copyable table before the branch that can fail preflight.
+            auto* table = result.add_children();
+            table->set_name("a");
+            table->set_type(Entry::TABLE);
+            auto* branch = result.add_children();
+            branch->set_name("branch");
+            branch->set_type(Entry::DIRECTORY);
+        } else if (request->path() == "/Root/tree/branch") {
+            ++BranchReads;
+            result.mutable_self()->set_type(Entry::DIRECTORY);
+            auto* leaf = result.add_children();
+            leaf->set_name("leaf");
+            leaf->set_type(Entry::DIRECTORY);
+        } else if (request->path() == "/Root/tree/branch/leaf") {
+            ++LeafReads;
+            if (LeafListStatus != Ydb::StatusIds::SUCCESS) {
+                return Reply(response, LeafListStatus);
+            }
+            result.mutable_self()->set_type(ListedLeafType);
+            auto* entry = result.add_children();
+            entry->set_name("item");
+            entry->set_type(ChildType);
         } else if (request->path() == "/Root/src") {
             result.mutable_self()->set_type(ListedSourceType);
             for (const auto* name : {"a", "b"}) {
@@ -133,8 +168,10 @@ private:
         } else if (ChildType == Entry::DATABASE && (request->path() == "/Root/src/a" || request->path() == "/Root/src/b")) {
             ++SubdomainReads;
             result.mutable_self()->set_type(Entry::DATABASE);
-        } else if (request->path() == "/Root/dst") {
-            result.mutable_self()->set_type(Entry::DIRECTORY);
+        } else if (request->path() == "/Root/dst" || request->path() == "/Root/dst/branch"
+            || request->path() == "/Root/dst/branch/leaf")
+        {
+            result.mutable_self()->set_type(request->path() == "/Root/dst/branch/leaf" ? DestinationLeafType : Entry::DIRECTORY);
             if (DestinationPopulated) {
                 result.add_children()->set_name("concurrent");
             }
@@ -146,9 +183,22 @@ private:
         return Reply(response);
     }
 
-    grpc::Status MakeDirectory(grpc::ServerContext*, const Ydb::Scheme::MakeDirectoryRequest*,
+    grpc::Status MakeDirectory(grpc::ServerContext*, const Ydb::Scheme::MakeDirectoryRequest* request,
         Ydb::Scheme::MakeDirectoryResponse* response) override
     {
+        if (request->path() == ConcurrentDirectory) {
+            // Another client created the directory after preflight. It is still empty.
+            auto* issue = response->mutable_operation()->add_issues();
+            issue->set_severity(static_cast<ui32>(NIssue::ESeverity::Error));
+            issue->set_message("Directory already exists");
+            return Reply(response);
+        }
+        if (WarnOnMkdir) {
+            auto* issue = response->mutable_operation()->add_issues();
+            issue->set_severity(static_cast<ui32>(NIssue::ESeverity::Warning));
+            issue->set_message("Unrelated warning");
+        }
+        ++DirectoryCreations;
         return Reply(response);
     }
 
@@ -167,8 +217,10 @@ private:
     {
         ++CopyAttempts;
         if (request->tables_size() != 1
-            || (request->tables(0).source_path() != "/Root/src" && request->tables(0).source_path() != "/Root/src/a")
-            || (request->tables(0).destination_path() != "/Root/dst" && request->tables(0).destination_path() != "/Root/dst/a"))
+            || (request->tables(0).source_path() != "/Root/src" && request->tables(0).source_path() != "/Root/src/a"
+                && request->tables(0).source_path() != "/Root/src/b" && request->tables(0).source_path() != "/Root/tree/a")
+            || (request->tables(0).destination_path() != "/Root/dst" && request->tables(0).destination_path() != "/Root/dst/a"
+                && request->tables(0).destination_path() != "/Root/dst/b"))
         {
             ++UnexpectedRequests;
         }
@@ -183,6 +235,21 @@ private:
     }
 };
 
+void CheckUnsupportedCopy(TServer& server, TVector<TString> args, TStringBuf path, NScheme::ESchemeEntryType type,
+                          bool recursive = false) {
+    UNIT_ASSERT_EXCEPTION_SATISFIES(server.Run(std::move(args)), yexception, [&](const yexception& ex) {
+        UNIT_ASSERT_STRING_CONTAINS(ex.what(), path);
+        UNIT_ASSERT_STRING_CONTAINS(ex.what(), ToString(type));
+        if (recursive) {
+            UNIT_ASSERT_STRING_CONTAINS(ex.what(), "--best-effort");
+        }
+        return true;
+    });
+    UNIT_ASSERT_VALUES_EQUAL(server.DirectoryCreations.load(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(server.CopyAttempts.load(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(server.UnexpectedRequests.load(), 0);
+}
+
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(SchemeOperations) {
@@ -192,7 +259,6 @@ Y_UNIT_TEST_SUITE(SchemeOperations) {
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "/", "dst"}, "/"), yexception, "cluster root");
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "/src", "dst"}, "/"), yexception, "Use --recursive");
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "/Root2/src", "dst"}), yexception, "connected database");
-        UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "-r", "/Root", "dst"}), yexception, "unsupported entry type");
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"rm", "-rf", "../dir"}), yexception, "Parent navigation");
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"rm", "-rf", "nested/t"}), yexception, "connected database");
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"rm", "-rf", "/"}, "/"), yexception, "cluster root");
@@ -225,9 +291,12 @@ Y_UNIT_TEST_SUITE(SchemeOperations) {
     }
 
     Y_UNIT_TEST(RejectUnsupportedTypes) {
+        TServer database;
+        CheckUnsupportedCopy(database, {"cp", "-r", "/Root", "dst"}, "/Root", NScheme::ESchemeEntryType::SubDomain);
+
         TServer topic;
         topic.SourceType = Entry::TOPIC;
-        UNIT_ASSERT_EXCEPTION_CONTAINS(topic.Run({"cp", "src", "dst"}), yexception, "unsupported entry type");
+        CheckUnsupportedCopy(topic, {"cp", "src", "dst"}, "/Root/src", NScheme::ESchemeEntryType::Topic);
 
         TServer volume;
         volume.SourceType = Entry::BLOCK_STORE_VOLUME;
@@ -245,6 +314,74 @@ Y_UNIT_TEST_SUITE(SchemeOperations) {
         destination.DestinationPopulated = true;
         UNIT_ASSERT_EXCEPTION_CONTAINS(destination.Run({"cp", "-r", "src", "dst"}), yexception, "no longer an empty directory");
         UNIT_ASSERT_VALUES_EQUAL(destination.SessionAttempts.load(), 0);
+
+        TServer replaced;
+        replaced.DestinationLeafType = Entry::TABLE;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(replaced.Run({"cp", "-r", "--best-effort", "tree", "dst"}), yexception,
+            "Destination is no longer an empty directory: /Root/dst/branch/leaf");
+        UNIT_ASSERT_VALUES_EQUAL(replaced.CopyAttempts.load(), 0);
+    }
+
+    Y_UNIT_TEST(RecursiveCopyRejectsConcurrentEmptyDirectory) {
+        const auto checkConflict = [](const TString& path, TVector<TString> args) {
+            TServer server;
+            server.ConcurrentDirectory = path;
+            server.CopyStatus = Ydb::StatusIds::SUCCESS;
+            UNIT_ASSERT_EXCEPTION_CONTAINS(server.Run(std::move(args)), yexception,
+                TString("Cannot confirm creation of a new directory: ") + path);
+            UNIT_ASSERT_VALUES_EQUAL(server.SessionAttempts.load(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(server.CopyAttempts.load(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(server.UnexpectedRequests.load(), 0);
+        };
+        for (const auto* path : {"/Root/dst", "/Root/dst/branch", "/Root/dst/branch/leaf"}) {
+            checkConflict(path, {"cp", "-r", "tree", "dst"});
+            checkConflict(path, {"cp", "-r", "--best-effort", "tree", "dst"});
+        }
+    }
+
+    Y_UNIT_TEST(RecursiveCopyAllowsMkdirWarnings) {
+        TServer server;
+        server.WarnOnMkdir = true;
+        server.CopyStatus = Ydb::StatusIds::SUCCESS;
+        UNIT_ASSERT_VALUES_EQUAL(server.Run({"cp", "-r", "src", "dst"}), EXIT_SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(server.CopyAttempts.load(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(server.UnexpectedRequests.load(), 0);
+    }
+
+    Y_UNIT_TEST(RecursiveCopyPreflightsTheWholeTreeBeforeWriting) {
+        TServer denied;
+        denied.LeafListStatus = Ydb::StatusIds::UNAUTHORIZED;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(denied.Run({"cp", "-r", "--best-effort", "tree", "dst"}), yexception, "UNAUTHORIZED");
+        UNIT_ASSERT_VALUES_EQUAL(denied.LeafReads.load(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(denied.DirectoryCreations.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(denied.CopyAttempts.load(), 0);
+
+        TServer changed;
+        changed.ListedLeafType = Entry::TABLE;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(changed.Run({"cp", "-r", "--best-effort", "tree", "dst"}), yexception, "/Root/tree/branch/leaf");
+        UNIT_ASSERT_VALUES_EQUAL(changed.DirectoryCreations.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(changed.CopyAttempts.load(), 0);
+    }
+
+    Y_UNIT_TEST(RecursiveCopyNeverListsUnsupportedObjects) {
+        for (auto type : {Entry::DATABASE, Entry::COLUMN_STORE, Entry::BACKUP_COLLECTION, Entry::COLUMN_TABLE, Entry::VIEW}) {
+            TServer strict;
+            strict.ChildType = type;
+            Entry entry;
+            entry.set_type(type);
+            CheckUnsupportedCopy(strict, {"cp", "-r", "tree", "dst"}, "/Root/tree/branch/leaf/item",
+                NScheme::TSchemeEntry(entry).Type, /* recursive */ true);
+
+            TServer skip;
+            skip.ChildType = type;
+            skip.CopyStatus = Ydb::StatusIds::SUCCESS;
+            UNIT_ASSERT_VALUES_EQUAL(skip.Run({"cp", "-r", "--best-effort", "tree", "dst"}), EXIT_FAILURE);
+            UNIT_ASSERT_VALUES_EQUAL(skip.UnexpectedRequests.load(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(skip.TreeReads.load(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(skip.BranchReads.load(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(skip.LeafReads.load(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(skip.CopyAttempts.load(), 1);
+        }
     }
 
     Y_UNIT_TEST(CopyRejectsConcurrentDestination) {

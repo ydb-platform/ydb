@@ -139,7 +139,7 @@ Y_UNIT_TEST_SUITE(BridgeClusterState) {
         const auto sender = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
 
         auto invoke = [&](std::unique_ptr<NStorage::TEvNodeConfigInvokeOnRoot> request) {
-            env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(1), sender, request.release()), 1);
+            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), sender, request.release()), 1);
             auto response = env.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(sender, false);
             UNIT_ASSERT_C(response->Get()->Record.GetStatus() ==
                 NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK, response->Get()->Record.DebugString());

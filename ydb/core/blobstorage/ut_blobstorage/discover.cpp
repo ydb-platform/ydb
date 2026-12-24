@@ -8,7 +8,7 @@ Y_UNIT_TEST_SUITE(Discover) {
     {
         TArrayHolder<TEvBlobStorage::TEvGet::TQuery> getQueries{new TEvBlobStorage::TEvGet::TQuery[1]};
         getQueries[0].Id = blobId;
-        auto ev = std::make_unique<TEvBlobStorage::TEvGet>(getQueries, 1, TInstant::Max(),
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(getQueries, 1, TInstant::Max(),
                 NKikimrBlobStorage::AsyncRead);
         if (readerTabletId && readerTabletGeneration) {
             ev->ReaderTabletData = {*readerTabletId, *readerTabletGeneration};
@@ -30,7 +30,7 @@ Y_UNIT_TEST_SUITE(Discover) {
     void SendPut(const TTestInfo &test, const TLogoBlobID &blobId, const TString &data,
             NKikimrProto::EReplyStatus status)
     {
-        std::unique_ptr<IEventBase> ev = std::make_unique<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max());
+        std::unique_ptr<IEventBase> ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max());
 
         test.Runtime->WrapInActorContext(test.Edge, [&] {
             SendToBSProxy(test.Edge, test.Info->GroupID, ev.release());
@@ -60,7 +60,7 @@ Y_UNIT_TEST_SUITE(Discover) {
 
         // block tablet generation
         ui32 blockedTabletGeneration = tabletGeneration + 1;
-        auto ev = std::make_unique<TEvBlobStorage::TEvDiscover>(
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscover>(
             tabletId,
             blockedTabletGeneration,
             false,
@@ -89,7 +89,7 @@ Y_UNIT_TEST_SUITE(Discover) {
             const TString& data) {
         for (const TLogoBlobID& id : ids) {
             env.Runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(id, data, TInstant::Max()));
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max()));
             });
             const auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
             UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
@@ -99,7 +99,7 @@ Y_UNIT_TEST_SUITE(Discover) {
     TAutoPtr<TEventHandle<TEvBlobStorage::TEvDiscoverResult>> RunDiscover(TEnvironmentSetup& env, TActorId edge,
             ui32 groupId, ui64 tabletId, bool discoverBlockedGeneration) {
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvDiscover(tabletId, 0, true, discoverBlockedGeneration,
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(tabletId, 0, true, discoverBlockedGeneration,
                 TInstant::Max(), 0, true));
         });
         return env.WaitForEdgeActorEvent<TEvBlobStorage::TEvDiscoverResult>(edge, false);
@@ -119,7 +119,7 @@ Y_UNIT_TEST_SUITE(Discover) {
         PutBlobs(env, edge, groupId, {id}, data);
 
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvBlock(tabletId, blockedGeneration, TInstant::Max()));
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvBlock>(tabletId, blockedGeneration, TInstant::Max()));
         });
         const auto block = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvBlockResult>(edge, false);
         UNIT_ASSERT_VALUES_EQUAL(block->Get()->Status, NKikimrProto::OK);

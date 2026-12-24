@@ -276,6 +276,70 @@ class TestRecursiveRemove:
             for directory in system_directories:
                 session.describe_table(f"{database_path}/{directory}/table")
 
+    def test_cleanup_progress_in_terminal(self, ydb_cluster, ydb_database, ydb_client_session):
+        node = ydb_cluster.nodes[1]
+        with ydb_client_session(ydb_database).checkout() as session:
+            for path in ("old/events", "old/totals", "current/events"):
+                create_table(session, path)
+
+        # The final count includes both tables and the directory itself.
+        args = [
+            "-e", f"grpc://{node.host}:{node.grpc_port}", "-d", ydb_database,
+            "scheme", "rmdir", "--force", "--recursive", "--in-flight", "2", "old",
+        ]
+        with pexpect.spawn(ydb_bin(), args, encoding="utf-8", dimensions=(24, 120), timeout=60) as cli:
+            cli.expect_exact("100%")
+            cli.expect_exact("3 / 3")
+            cli.expect(pexpect.EOF)
+        assert cli.exitstatus == 0
+        remaining = json.loads(execute_ydb_cli_command(node, ydb_database, ["scheme", "ls", "-R", "--format", "json", "."]))
+        paths = {entry["path"] for entry in remaining}
+        assert "current/events" in paths and "old" not in paths, paths
+
+    def test_confirm_archive_removal(self, ydb_cluster, ydb_database, ydb_client_session):
+        node = ydb_cluster.nodes[1]
+
+        def scheme(*args, answers=None):
+            command = ["scheme", *args]
+            if answers is None:
+                return execute_ydb_cli_command(node, ydb_database, command)
+            path = self.tmp_path / "answers"
+            path.write_text(answers)
+            with path.open("rb") as stdin:
+                return execute_ydb_cli_command(node, ydb_database, command, stdin=stdin)
+
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme("""
+                CREATE TABLE `archive/daily` (day Date NOT NULL, total Int64, PRIMARY KEY (day))
+                PARTITION BY HASH(day) WITH (STORE = COLUMN);
+            """)
+
+        # A request for table statistics on the enclosing directory should point
+        # out the mistake and still report the directory's permissions.
+        directory = yatest.common.execute([
+            ydb_bin(), "--endpoint", f"grpc://{node.host}:{node.grpc_port}", "--database", ydb_database,
+            "scheme", "describe", "archive", "--permissions", "--stats", "--partition-boundaries",
+        ])
+        assert b"<dir> archive" in directory.std_out and b"Effective permissions:" in directory.std_out
+        assert b"not a table" in directory.std_err and b"partition-boundaries" in directory.std_err
+        assert b'"stats"' in directory.std_err and b"have no effect" in directory.std_err
+
+        # Decline the default, single prompt. Both the directory and its table must survive.
+        scheme("rmdir", "-r", "archive", answers="\n")
+        description = scheme("describe", "archive/daily", "--stats")
+        assert "<column-table> daily" in description and "Approximate number of rows:" in description
+        columns = [line.split("│")[1:-1] for line in description.splitlines() if line.startswith("│")]
+        assert [(row[0].strip(), row[3].strip()) for row in columns[1:3]] == [("day", "K0"), ("total", "")]
+
+        # Approve only the table, leaving its parent in place for the next export.
+        scheme("rmdir", "-ri", "archive", answers="yes\nno\n")
+        assert json.loads(scheme("ls", "archive", "--format", "json")) == []
+
+        scheme("rmdir", "-I", "archive", answers="no\n")
+        assert "archive" in scheme("ls", ".").split()
+        scheme("rmdir", "-I", "archive", answers="yes\n")
+        assert "archive" not in scheme("ls", ".").split()
+
     def test_various_scheme_objects(self, ydb_cluster, ydb_database, ydb_client, ydb_client_session):
         database_path = ydb_database
         driver = ydb_client(database_path)
@@ -311,6 +375,17 @@ class TestRecursiveRemove:
             }
             assert len(inventory) == len(expected_entries)
             assert {entry["path"]: entry["type"] for entry in inventory} == expected_entries
+            # The line-oriented listing groups names by directory. Two different
+            # objects named "table" must still resolve to distinct paths.
+            listing = execute_ydb_cli_command(
+                ydb_cluster.nodes[1], database_path, ["scheme", "ls", "-R", "-1", "workspace"],
+            )
+            paths = []
+            for block in listing.strip().split("\n\n"):
+                heading, *names = block.splitlines()
+                directory = heading.removesuffix(":")
+                paths.extend(name if directory == "./" else f"{directory}/{name}" for name in names)
+            assert sorted(paths) == sorted(expected_entries), listing
             assert all(isinstance(entry["owner"], str) for entry in inventory)
             table_entry = next(entry for entry in inventory if entry["path"] == "table")
             for field in ("size", "created", "modified"):

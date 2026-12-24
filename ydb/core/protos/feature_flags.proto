@@ -489,10 +489,7 @@ message TFeatureFlags {
     optional bool EnableTopicWriteSessionsInitQuoting = 391 [default = false];
     optional bool EnableAsyncReplicationChecksumCheck = 392 [default = false];
     optional bool EnableIndexShadowDataRepair = 393 [default = false];
-    // (LOGBROKER-10680). Default false is
-    // the legacy zeroing behaviour that undercounted the consumed
-    // write quota.
-    optional bool EnablePQWriteQuotaAccountingFix = 394 [default = false];
+    optional bool EnablePQWriteQuotaAccountingFix = 394 [default = true, deprecated = true]; // deprecated: always true
     optional bool EnableColumnShardStats = 395 [default = false];
     optional bool EnableTopicReplication = 396 [default = false];
     optional bool EnableRebuildIndex = 397 [default = false];
@@ -574,4 +571,17 @@ message TFeatureFlags {
     // Until either layout is complete, handoffs can also restore a missing copy.
     optional bool EnableMirror3DCNormalOsirisLayout111Or22 = 438 [default = false];
     optional bool EnableGlobalReplicationAsyncIndexCommit = 439 [default = false, (RequireRestart) = true];
+    // Enable only after all nodes support restoring a decommitted group to physical storage.
+    optional bool EnableGroupRecommission = 440 [default = false];
+    // PersQueue cluster discovery returns only the local cluster.
+    optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
+    // Enable periodic storage usage reports from KeyValue tablets to SchemeShard for disk quota accounting.
+    optional bool EnablePeriodicKeyValueStats = 442 [default = false];
+    optional bool EnableStreamingQueryConsumerHint = 443 [default = false];
+    // Enable only after all KQP nodes understand TEvStartKqpTasksRequest.StagePrograms.
+    // TODO(KIKIMR-27292): when all older readers get updated, remove the flag.
+    optional bool EnableKqpStageProgramSharing = 444 [default = false];
+
+    // Enable only after the destination meets the EnableCdcHandoff rollout requirements.
+    optional bool EnableCdcReplication = 445 [default = false];
 }

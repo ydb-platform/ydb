@@ -135,7 +135,7 @@ public:
             payload = TString(received.GetData(), received.GetSize());
         }
 
-        Send(Edge, new TEvSendReceiveProbeResult(ev->Get()->IsSuccess(), TString(ev->Get()->GetErrSource()), std::move(payload), latency));
+        Send(Edge, NActors::NewEvent<TEvSendReceiveProbeResult>(ev->Get()->IsSuccess(), TString(ev->Get()->GetErrSource()), std::move(payload), latency));
     }
 
     STRICT_STFUNC(StateFunc,
@@ -159,7 +159,7 @@ public:
     }
 
     void Handle(TEvRdmaIoReceiveDone::TPtr& ev) {
-        Send(Edge, new TEvReceiveTerminalProbeResult(QpNum, TString(ev->Get()->GetErrSource())));
+        Send(Edge, NActors::NewEvent<TEvReceiveTerminalProbeResult>(QpNum, TString(ev->Get()->GetErrSource())));
     }
 
     STRICT_STFUNC(StateFunc,
@@ -194,7 +194,7 @@ public:
         if (cqImpl) {
             cqImpl->NotifyErr();
         }
-        Send(Edge, new TEvCqTerminalErrorTriggered(cqImpl != nullptr, TInstant::Now() - start));
+        Send(Edge, NActors::NewEvent<TEvCqTerminalErrorTriggered>(cqImpl != nullptr, TInstant::Now() - start));
     }
 
     STRICT_STFUNC(StateFunc,
@@ -573,7 +573,7 @@ TEST_P(TCqMode, NotifyErrFromActorNotifiesAllRegisteredQpActors) {
     }
 
     const TActorId notifier = rdma.ActorSystem->Register(new TNotifyCqTerminalErrorActor(rdma.Cq, edge));
-    rdma.ActorSystem->Send(new IEventHandle(notifier, edge, new TEvTriggerCqTerminalError()), 0);
+    rdma.ActorSystem->Send(IEventHandle::Create(notifier, edge, NActors::NewEvent<TEvTriggerCqTerminalError>()), 0);
 
     auto triggerResult = rdma.ActorSystem->GrabEdgeEvent<TEvCqTerminalErrorTriggered>(edge, TDuration::Seconds(5));
     ASSERT_TRUE(triggerResult);
@@ -628,7 +628,7 @@ TEST_P(TCqMode, ConcurrentRegisterAndNotifyErrEitherRejectsOrNotifies) {
         });
         registerThread.Start();
 
-        rdma.ActorSystem->Send(new IEventHandle(notifier, edge, new TEvTriggerCqTerminalError(ready, start)), 0);
+        rdma.ActorSystem->Send(IEventHandle::Create(notifier, edge, NActors::NewEvent<TEvTriggerCqTerminalError>(ready, start)), 0);
 
         auto triggerResult = rdma.ActorSystem->GrabEdgeEvent<TEvCqTerminalErrorTriggered>(edge, TDuration::Seconds(5));
         registerThread.Join();

@@ -1,4 +1,5 @@
 #include "mock_env.h"
+#include "mock_table.h"
 
 #include <util/string/split.h>
 
@@ -14,6 +15,7 @@
 
 #include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/public/api/grpc/ydb_cms_v1.grpc.pb.h>
+#include <ydb/public/api/grpc/ydb_import_v1.grpc.pb.h>
 
 #include <util/stream/file.h>
 #include <util/string/cast.h>
@@ -22,15 +24,16 @@
 #include <google/protobuf/text_format.h>
 
 #include <atomic>
+#include <set>
 
 namespace {
 
 class TDatabaseRestoreScheme : public TSchemeImpl {
 public:
     grpc::Status DescribePath(grpc::ServerContext*, const Ydb::Scheme::DescribePathRequest* request, Ydb::Scheme::DescribePathResponse* response) override {
-        CHECK_EXP(request->path() == "/", "Incorrect restore destination: " << request->path());
+        CHECK_EXP(request->path() == Destination, "Incorrect restore destination: " << request->path());
         Ydb::Scheme::DescribePathResult result;
-        result.mutable_self()->set_name("/");
+        result.mutable_self()->set_name(Destination);
         result.mutable_self()->set_type(Ydb::Scheme::Entry::DIRECTORY);
         response->mutable_operation()->set_ready(true);
         response->mutable_operation()->set_status(Ydb::StatusIds::SUCCESS);
@@ -56,6 +59,7 @@ public:
         return grpc::Status::OK;
     }
 
+    TString Destination = "/";
     TString Target = TEST_DATABASE + "/tenant";
     std::atomic<size_t> PermissionsCalls{0};
     std::atomic<size_t> ContentCalls{0};
@@ -71,11 +75,62 @@ public:
     }
 };
 
+class TSplitTable : public TMockTableService {
+public:
+    grpc::Status CreateTable(grpc::ServerContext*, const Ydb::Table::CreateTableRequest* request, Ydb::Table::CreateTableResponse* response) override {
+        Schema.mutable_columns()->CopyFrom(request->columns());
+        Schema.mutable_primary_key()->CopyFrom(request->primary_key());
+        response->mutable_operation()->set_ready(true);
+        response->mutable_operation()->set_status(Ydb::StatusIds::SUCCESS);
+        return grpc::Status::OK;
+    }
+
+    grpc::Status DescribeTable(grpc::ServerContext*, const Ydb::Table::DescribeTableRequest*, Ydb::Table::DescribeTableResponse* response) override {
+        auto result = Schema;
+        if (Split) {
+            auto* bound = result.add_shard_key_bounds();
+            bound->mutable_type()->mutable_tuple_type()->add_elements()->set_type_id(Ydb::Type::UINT64);
+            bound->mutable_value()->add_items()->set_uint64_value(10);
+        }
+        FillOperation(response, result);
+        return grpc::Status::OK;
+    }
+
+    std::atomic<bool> Split{false};
+    Ydb::Table::DescribeTableResult Schema;
+};
+
+class TSplitImport : public TMockGrpcServiceBase<Ydb::Import::V1::ImportService::Service> {
+public:
+    explicit TSplitImport(TSplitTable& table)
+        : Table(table)
+    {}
+
+    grpc::Status ImportData(grpc::ServerContext*, const Ydb::Import::ImportDataRequest* request, Ydb::Import::ImportDataResponse* response) override {
+        auto* operation = response->mutable_operation();
+        operation->set_ready(true);
+        if (!Table.Split.exchange(true)) {
+            Rejected = request->data();
+            operation->set_status(Ydb::StatusIds::PRECONDITION_FAILED);
+        } else {
+            Accepted.insert(request->data());
+            operation->set_status(Ydb::StatusIds::SUCCESS);
+            operation->mutable_result()->PackFrom(Ydb::Import::ImportDataResult{});
+        }
+        return grpc::Status::OK;
+    }
+
+    TSplitTable& Table;
+    TString Rejected;
+    std::multiset<TString> Accepted;
+};
+
 class TDatabaseRestoreFixture : public TCliTestFixture {
     void AddServices() override {
         AddService<TDiscoveryImpl>("localhost", FromString<ui16>(TStringBuf(GetAddress()).RNextTok(':')));
         AddService<TDatabaseRestoreScheme>();
         AddService<TDatabaseRestoreCms>();
+        AddService<TSplitImport>(*AddService<TSplitTable>());
     }
 };
 
@@ -136,6 +191,33 @@ Y_UNIT_TEST_F(RestoreEmptyDirectoryToRoot, TDatabaseRestoreFixture) {
     UNIT_ASSERT_VALUES_EQUAL(client.Restore(dump.Name(), "/", NYdb::NDump::TRestoreSettings().DryRun(true)).GetStatus(),
         NYdb::EStatus::SUCCESS);
     CheckExpectations();
+}
+
+Y_UNIT_TEST_F(RestoreAfterPartitionSplit, TDatabaseRestoreFixture) {
+    using namespace NYdb::NDump;
+    auto& scheme = Service<TDatabaseRestoreScheme>();
+    scheme.Destination = TEST_DATABASE;
+    scheme.ExpectListDirectory(TEST_DATABASE);
+    NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(GetAddress()).SetDatabase(TEST_DATABASE));
+    TClient client(driver);
+    TTempDir dump;
+    const auto table = TFsPath(dump.Name()).Child("orders");
+    table.MkDirs();
+    TFileOutput(table.Child(NFiles::TableScheme().FileName)).Write(R"(
+        columns { name: "id" type { type_id: UINT64 } not_null: true }
+        primary_key: "id"
+    )");
+    TFileOutput(table.Child("data_00.csv")).Write("11\n1\n10\n9\n");
+
+    // The first upload races with a shard split. Retry each new range exactly once.
+    const auto result = client.Restore(dump.Name(), TEST_DATABASE, TRestoreSettings()
+        .Mode(TRestoreSettings::EMode::ImportData).MaxInFlight(1).RestoreACL(false).RestoreIndexes(false));
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    CheckExpectations();
+    const auto& upload = Service<TSplitImport>();
+    UNIT_ASSERT_VALUES_EQUAL(upload.Rejected, "1\n9\n10\n11\n");
+    const std::multiset<TString> expected = {"1\n9\n", "10\n11\n"};
+    UNIT_ASSERT(upload.Accepted == expected);
 }
 
 Y_UNIT_TEST_F(DatabaseRestoreUsesOneTarget, TDatabaseRestoreFixture) {
@@ -300,7 +382,10 @@ Y_UNIT_TEST(RestoreRateLimiterHierarchy) {
     const TString source = GetYdbDatabase() + "/quota_source";
     const TString target = GetYdbDatabase() + "/quota_restored";
     RunYdb({"scheme", "mkdir", source}, {});
-    const auto node = coordination.CreateNode(source + "/limits").GetValueSync();
+    const auto node = coordination.CreateNode(source + "/limits", NYdb::NCoordination::TCreateNodeSettings()
+        .SessionGracePeriod(TDuration::Seconds(15))
+        .SelfCheckPeriod(TDuration::Seconds(2))
+        .RateLimiterCountersMode(NYdb::NCoordination::ERateLimiterCountersMode::DETAILED)).GetValueSync();
     UNIT_ASSERT_C(node.IsSuccess(), node.GetIssues().ToString());
 
     const std::pair<std::string, double> quotas[] = {{"checkout", 200}, {"checkout/refunds", 15}};
@@ -313,11 +398,21 @@ Y_UNIT_TEST(RestoreRateLimiterHierarchy) {
     const auto backup = GetOutputPath() / "quotas";
     RunYdb({"tools", "dump", "--path", source, "--output", backup.GetPath()}, {});
     RunYdb({"tools", "restore", "--path", target, "--input", backup.GetPath()}, {});
+    RunYdb({"tools", "restore", "--path", target, "--input", backup.GetPath(), "--dry-run"}, {});
+    const auto description = RunYdb({"scheme", "describe", target + "/limits"}, {});
+    UNIT_ASSERT_STRING_CONTAINS(description, "SessionGracePeriod: 15.000000s");
+    UNIT_ASSERT_STRING_CONTAINS(description, "SelfCheckPeriod: 2.000000s");
+    UNIT_ASSERT_STRING_CONTAINS(description, "RatelimiterCountersMode: DETAILED");
     for (const auto& [resource, rate] : quotas) {
         const auto restored = limiter.DescribeResource(target + "/limits", resource).GetValueSync();
         UNIT_ASSERT_C(restored.IsSuccess(), restored.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(restored.GetHierarchicalDrrProps().GetMaxUnitsPerSecond().value(), rate);
     }
+
+    RunYdb({"scheme", "rmdir", "--recursive", "--force", target}, {});
+    const auto removed = coordination.DescribeNode(target + "/limits").GetValueSync();
+    UNIT_ASSERT_VALUES_EQUAL(removed.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
+    UNIT_ASSERT_C(coordination.DescribeNode(source + "/limits").GetValueSync().IsSuccess(), source);
 }
 
 }

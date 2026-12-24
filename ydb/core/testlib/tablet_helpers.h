@@ -29,6 +29,7 @@ namespace NKikimr {
     ui64 GetTabletCumulativeCounter(TTestActorRuntime& runtime, ui64 tabletId, const TString& name, ui32 nodeIndex = 0);
     // RoCompleted + RwCompleted of a tx type, e.g. txName = "Hive/TxMonResumeTablet"
     ui64 GetTabletTxCompleted(TTestActorRuntime& runtime, ui64 tabletId, const TString& txName, ui32 nodeIndex = 0);
+    void SetFakeMediatorAutoAdvance(TTestActorRuntime& runtime, bool enabled);
     void SetupTabletServices(TTestActorRuntime& runtime, TAppPrepare* app = nullptr, bool mockDisk = false,
                              NFake::TStorage storage = {}, const NSharedCache::TSharedCacheConfig* sharedCacheConfig = nullptr, bool forceFollowers = false,
                              TVector<TIntrusivePtr<NFake::TProxyDS>> dsProxies = {});

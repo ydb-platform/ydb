@@ -14,18 +14,18 @@ namespace NKikimr::NBlobDepot {
             using TBlobStorageQuery::TBlobStorageQuery;
 
             void Initiate() override {
-                if (CheckBlockForTablet(Request.TabletId, std::nullopt, &BlockedGeneration) == NKikimrProto::OK) {
-                    EndWithSuccess(std::make_unique<TEvBlobStorage::TEvGetBlockResult>(NKikimrProto::OK,
-                        Request.TabletId, BlockedGeneration));
-                }
+                ConfirmBlock(Request.TabletId);
             }
 
-            void OnUpdateBlock() override {
-                YDB_LOG_DEBUG("OnUpdateBlock",
+            void OnBlockConfirmed(ui32 blockedGeneration) override {
+                YDB_LOG_DEBUG("OnBlockConfirmed",
                     {"marker", "BDA52"},
                     {"agentId", Agent.LogId},
-                    {"queryId", GetQueryId()});
-                Initiate();
+                    {"queryId", GetQueryId()},
+                    {"blockedGeneration", blockedGeneration});
+                BlockedGeneration = blockedGeneration;
+                EndWithSuccess(std::make_unique<TEvBlobStorage::TEvGetBlockResult>(NKikimrProto::OK,
+                    Request.TabletId, BlockedGeneration));
             }
 
             void ProcessResponse(ui64 /*id*/, TRequestContext::TPtr /*context*/, TResponse /*response*/) override {

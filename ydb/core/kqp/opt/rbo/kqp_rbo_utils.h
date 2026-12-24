@@ -31,9 +31,16 @@ TOrderedIUs<> GetAggregateOutputShuffle(const TOpAggregate& aggregate);
 TOrderedIUs<> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const TRBOContext& ctx);
 bool CanEliminateAggregateShuffle(const TOpAggregate& aggregate, const TRBOContext& ctx);
 
+void AddConstantJoinKeys(TOpJoin& join, bool match, TRBOContext& ctx, TPlanProps& props);
 bool JoinOutputsLeft(const TString& joinKind);
 bool JoinOutputsRight(const TString& joinKind);
 TString GetValidJoinKind(const TString& joinKind);
+EJoinAlgoType GetPhysicalJoinAlgo(const TOpJoin& join, const TRBOContext& ctx);
+// Filter inlining and stage assignment must agree on the physical implementation.
+bool CanUseBlockHashJoin(const TOpJoin& join, const TRBOContext& ctx);
+
+// Required partition keys at the join, regardless of how the inputs get there.
+std::pair<TOrderedIUs<>, TOrderedIUs<>> GetInputPartitioning(const TOpJoin& join, bool allowReuse);
 
 struct TJoinKeyTypes {
     const TTypeAnnotationNode* Left;

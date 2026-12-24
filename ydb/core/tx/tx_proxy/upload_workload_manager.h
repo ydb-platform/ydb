@@ -35,7 +35,6 @@ public:
         const TString& Database;
         const NSchemeCache::TDomainInfo* Domain;
         TFunctionRef<std::optional<NWorkloadManager::TBulkUpsertContext>()> GetBulkUpsertContext;
-        TFunctionRef<bool(TString&)> CheckAccess;
         NWilson::TSpan& Span;
     };
 

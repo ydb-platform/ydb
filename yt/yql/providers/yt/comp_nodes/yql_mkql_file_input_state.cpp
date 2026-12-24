@@ -1,5 +1,7 @@
 #include "yql_mkql_file_input_state.h"
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
+
 #include <yql/essentials/minikql/computation/mkql_block_impl.h>
 #include <yql/essentials/utils/yql_panic.h>
 

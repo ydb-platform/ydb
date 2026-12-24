@@ -1283,8 +1283,6 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
             const TFederatedQueryGrpcConfig fqConfig{
                 .Public = hasYandexQuery,
                 .Private = hasYandexQueryPrivate,
-                .Table = hasTableService,
-                .Scheme = hasSchemeService,
             };
             for (const auto& service : ModuleFactories->FederatedQueryGrpcServicesFactory->CreateGrpcServices(
                 fqConfig, ActorSystem.Get(), Counters, grpcRequestProxies[0]))

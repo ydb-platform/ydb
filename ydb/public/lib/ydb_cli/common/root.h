@@ -24,6 +24,7 @@ public:
     void SetFreeArgs(TConfig& config) override;
 
 protected:
+    virtual void AddConnectionOptions(TConfig& config);
     void ParseToken(TString& token, TString& tokenFile, const TString& envName, bool useDefaultToken = false);
     bool ParseProtocol(TConfig& config, TString& message);
     virtual void ParseCaCerts(TConfig& config);

@@ -1,7 +1,6 @@
 #include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
 #include <ydb/services/fq/grpc_service.h>
 #include <ydb/services/fq/private_grpc.h>
-#include <ydb/services/fq/ydb_over_fq.h>
 
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -38,29 +37,12 @@ namespace NKikimr {
             UNIT_ASSERT_VALUES_EQUAL(Count<NGRpcService::TGRpcFqPrivateTaskService>(services), 1);
         }
 
-        Y_UNIT_TEST(PublicApiIncludesPrivateApiOnceAndFqBackends) {
+        Y_UNIT_TEST(PublicApiIncludesPrivateApiOnce) {
             for (bool privateApi : {false, true}) {
                 const auto services = CreateServices({.Public = true, .Private = privateApi});
-                UNIT_ASSERT_VALUES_EQUAL(services.size(), 4);
-                UNIT_ASSERT_VALUES_EQUAL(Count<NGRpcService::TGRpcFederatedQueryService>(services), 1);
-                UNIT_ASSERT_VALUES_EQUAL(Count<NGRpcService::TGRpcFqPrivateTaskService>(services), 1);
-                UNIT_ASSERT_VALUES_EQUAL(Count<NGRpcService::TGrpcTableOverFqService>(services), 1);
-                UNIT_ASSERT_VALUES_EQUAL(Count<NGRpcService::TGrpcSchemeOverFqService>(services), 1);
-            }
-        }
-
-        Y_UNIT_TEST(YdbBackendsExcludeFqBackends) {
-            for (const auto config : {
-                     TFederatedQueryGrpcConfig{.Public = true, .Table = true},
-                     TFederatedQueryGrpcConfig{.Public = true, .Scheme = true},
-                     TFederatedQueryGrpcConfig{.Public = true, .Table = true, .Scheme = true}})
-            {
-                const auto services = CreateServices(config);
                 UNIT_ASSERT_VALUES_EQUAL(services.size(), 2);
                 UNIT_ASSERT_VALUES_EQUAL(Count<NGRpcService::TGRpcFederatedQueryService>(services), 1);
                 UNIT_ASSERT_VALUES_EQUAL(Count<NGRpcService::TGRpcFqPrivateTaskService>(services), 1);
-                UNIT_ASSERT_VALUES_EQUAL(Count<NGRpcService::TGrpcTableOverFqService>(services), 0);
-                UNIT_ASSERT_VALUES_EQUAL(Count<NGRpcService::TGrpcSchemeOverFqService>(services), 0);
             }
         }
     } // Y_UNIT_TEST_SUITE(FederatedQueryGrpcFactory)

@@ -346,8 +346,9 @@ message TEvNodeConfigInvokeOnRoot {
         optional uint32 ReplicasSpecificVolume = 7;
     }
 
-    message TAdvanceGeneration
-    {}
+    message TAdvanceGeneration {
+        TStorageConfigMeta RestoreVoterBase = 1;
+    }
 
     message TFetchStorageConfig {
         reserved 1;
@@ -523,6 +524,7 @@ message TEvNodeConfigInvokeOnRootResult {
         TStorageConfig Config = 1;
         // Confirms that this root honored RequireFresh.
         bool Fresh = 2;
+        TConfigBallot Ballot = 3;
     }
 
     message TFetchStorageConfig {

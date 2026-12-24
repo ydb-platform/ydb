@@ -305,6 +305,16 @@ using TNodePtr = INode::TPtr;
 
 bool Init(TContext& ctx, ISource* src, const TVector<TNodePtr>& nodes);
 
+template <typename T, typename TGetNode = std::identity>
+bool Init(TContext& ctx, ISource* src, const TVector<T>& nodes, TGetNode getNode = {}) {
+    for (const auto& node : nodes) {
+        if (!std::invoke(getNode, node)->Init(ctx, src)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 using TNodeResult = TSQLResult<TNonNull<TNodePtr>>;
 
 TNodeResult Wrap(TNodePtr node);

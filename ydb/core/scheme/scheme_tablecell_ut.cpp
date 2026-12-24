@@ -2,6 +2,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/vector.h>
+#include <util/stream/str.h>
 
 #include <yql/essentials/minikql/mkql_type_ops.h>
 
@@ -423,6 +424,15 @@ Y_UNIT_TEST_SUITE(Scheme) {
         UNIT_ASSERT_GT(CompareTypedCells(cell2, cell3, typeDescending), 0);
         UNIT_ASSERT_LT(CompareTypedCells(cell3, cell1, typeDescending), 0);
         UNIT_ASSERT_LT(CompareTypedCells(cell3, cell2, typeDescending), 0);
+    }
+
+    Y_UNIT_TEST(InvalidDecimalFormatting) {
+        const NScheme::TDecimalType type(3, 1);
+        const std::pair<ui64, i64> cell{1000, 0};
+        TStringStream out;
+        type.CellValueToStream(cell, out);
+        UNIT_ASSERT_VALUES_EQUAL(out.Str(), "[invalid decimal]");
+        UNIT_ASSERT_VALUES_EQUAL(type.CellValueToString(cell), out.Str());
     }
 
     Y_UNIT_TEST(CompareOrder) {

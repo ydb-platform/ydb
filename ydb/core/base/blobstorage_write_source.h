@@ -128,6 +128,8 @@ namespace NKikimr {
     XX(BlobDepotPut, 4003) \
     /* KeyValue component moves data to latest group in channel. */ \
     XX(BlobDepotMoveData, 4004) \
+    /* BlobDepot replays blobs, blocks and garbage collection on a recommissioning group. */ \
+    XX(BlobDepotRestore, 4005) \
     \
     /* KV: */ \
     \

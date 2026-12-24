@@ -16,6 +16,7 @@ PEERDIR(
     yql/essentials/parser/pg_wrapper
     yql/essentials/providers/common/provider
     yql/essentials/providers/config
+    yql/essentials/public/issue
     yql/essentials/public/udf/service/exception_policy
     yql/essentials/sql
     yql/essentials/sql/pg

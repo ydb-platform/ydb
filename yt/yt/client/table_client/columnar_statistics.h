@@ -1,6 +1,7 @@
 #pragma once
 
 #include "public.h"
+#include "row_batch.h"
 
 #include <yt/yt/core/misc/hyperloglog.h>
 
@@ -123,12 +124,31 @@ struct TColumnarStatistics
     //! keepHyperLogLogDigests only has effect when keepValueStatistics set to true.
     void Resize(int columnCount, bool keepValueStatistics = true, bool keepLargeStatistics = true);
 
+    //! Columns must have a valid dense or single-dictionary layout.
+    void Update(TRange<const IUnversionedColumnarRowBatch::TColumn*> columns, i64 rowCount);
     void Update(TRange<TUnversionedRow> rows);
     void Update(TRange<TVersionedRow> rows);
 
     TColumnarStatistics SelectByColumnNames(
         const TNameTablePtr& nameTable,
         const std::vector<TColumnStableName>& columnStableNames) const;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Buffers backing values must outlive #Finish().
+class TColumnarStatisticsAccumulator
+{
+public:
+    explicit TColumnarStatisticsAccumulator(TColumnarStatistics* statistics);
+
+    void Update(TUnversionedValue value);
+    void Finish(i64 rowCount);
+
+private:
+    TColumnarStatistics* const Statistics_;
+    std::vector<TUnversionedValue> MinValues_;
+    std::vector<TUnversionedValue> MaxValues_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

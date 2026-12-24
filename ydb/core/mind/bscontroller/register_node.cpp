@@ -685,7 +685,7 @@ void TBlobStorageController::OnWardenDisconnected(TNodeId nodeId, TActorId serve
         SysViewChangedVSlots.insert(it->first);
     }
     if (!updates.empty()) {
-        Send(SelfHealId, new TEvControllerUpdateSelfHealInfo(std::move(updates)));
+        Send(SelfHealId, NActors::NewEvent<TEvControllerUpdateSelfHealInfo>(std::move(updates)));
     }
     ScrubState.OnNodeDisconnected(nodeId);
     EraseKnownDrivesOnDisconnected(&node);

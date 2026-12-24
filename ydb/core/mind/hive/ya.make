@@ -18,6 +18,7 @@ SRCS(
     leader_tablet_info.h
     metrics.h
     monitoring.h
+    monitoring_tablets_count.h
     named_resources.h
     node_info.h
     object_distribution.h

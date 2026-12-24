@@ -3325,6 +3325,9 @@ namespace {
         if (isUniversal) {
             input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
         } else {
+            if (input->IsCallable("Union") && !EnsureDistinctRowType(input->Pos(), *structType, ctx)) {
+                return IGraphTransformer::TStatus::Error;
+            }
             input->SetTypeAnn(ctx.Expr.MakeType<TListExprType>(structType));
         }
 
@@ -3355,6 +3358,9 @@ namespace {
             input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
             return IGraphTransformer::TStatus::Ok;
         } else {
+            if (input->IsCallable("UnionPositional") && !EnsureDistinctRowType(input->Pos(), *resultStructType, ctx)) {
+                return IGraphTransformer::TStatus::Error;
+            }
             input->SetTypeAnn(ctx.Expr.MakeType<TListExprType>(resultStructType));
             return ctx.Types.SetColumnOrder(*input, resultColumnOrder, ctx.Expr);
         }
@@ -5832,11 +5838,12 @@ namespace {
         for (auto& column : columnOrder) {
             YQL_ENSURE(column->IsAtom());
             auto colName = TString(column->Content());
-            auto pos = FindOrReportMissingMember(colName, input->Head().Pos(), *structType, ctx.Expr);
+            const auto physicalName = order.AddColumn(colName);
+            auto pos = FindOrReportMissingMember(physicalName, input->Head().Pos(), *structType, ctx.Expr);
             if (!pos) {
                 return IGraphTransformer::TStatus::Error;
             }
-            inputColumns.erase(inputColumns.find(order.AddColumn(colName)));
+            inputColumns.erase(inputColumns.find(physicalName));
         }
 
         if (input->IsCallable("AssumeColumnOrderPartial")) {
@@ -6683,7 +6690,16 @@ namespace {
         }
     }
 
-    IGraphTransformer::TStatus SqlAggregateAllWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
+    bool EnsureDistinctRowType(TPositionHandle pos, const TStructExprType& rowType, TExtContext& ctx) {
+        if (rowType.GetSize() == 0 && ctx.Types.EmptyStructDistinctMode == EEmptyStructDistinctMode::Fail) {
+            ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(pos),
+                "DISTINCT on rows without columns changes behavior in language version 2026.03"));
+            return false;
+        }
+        return true;
+    }
+
+    IGraphTransformer::TStatus SqlAggregateAllWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
         if (!EnsureArgsCount(*input, 1, ctx.Expr)) {
             return IGraphTransformer::TStatus::Error;
         }
@@ -6712,6 +6728,9 @@ namespace {
         }
 
         auto inputStructType = inputItemType->Cast<TStructExprType>();
+        if (!EnsureDistinctRowType(input->Pos(), *inputStructType, ctx)) {
+            return IGraphTransformer::TStatus::Error;
+        }
         for (auto& item : inputStructType->GetItems()) {
             auto columnName = item->GetName();
             auto columnType = item->GetItemType();

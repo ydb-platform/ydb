@@ -1,0 +1,13 @@
+$apply = ($items) -> {
+    $result = YQL::CommonJoinCore(
+        YQL::ToFlow($items), AsAtom('Inner'), AsTuple(AsAtom('0')), AsTuple(AsAtom('1')),
+        AsTuple(AsAtom('0'), AsAtom('1')), AsTuple(), AsTuple(), AsAtom('2')
+    );
+    RETURN ListLast(YQL::ForwardList($result));
+};
+
+SELECT
+    $apply(items) AS value
+FROM
+    Input
+;

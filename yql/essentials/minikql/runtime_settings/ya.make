@@ -17,6 +17,10 @@ PEERDIR(
     library/cpp/hyperloglog
 )
 
+PEERDIR_FROM_POLICY(
+    ALLOW
+    yt/spark/yql-udf-plugin/native$
+)
 
 END()
 

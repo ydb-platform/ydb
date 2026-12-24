@@ -1,0 +1,5 @@
+SELECT
+    ListLength(ListFilter(ListFromRange(first, after_last), ($item) -> ($item < 0L))) AS value
+FROM
+    Input
+;

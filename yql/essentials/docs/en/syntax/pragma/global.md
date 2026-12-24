@@ -187,6 +187,41 @@ In the classical version, the result of integer division remains integer (by def
 If disabled, the result is always Double.
 `ClassicDivision` is a [scoped](#pragmascope) setting.
 
+## EmptyStructDistinctFix {#emptystructdistinctfix}
+
+| Arguments | Default | Allowed in project settings |
+| --- | --- | --- |
+| `'legacy'`, `'fail'`, or `'new'` | `'legacy'` before 2026.03, `'new'` starting with 2026.03 | No |
+
+Controls how `SELECT DISTINCT *` handles rows without columns. The pragma applies to the whole query. You can explicitly select any of the three modes in every supported language version.
+
+- `'legacy'` returns one empty row even when the input is empty.
+- `'fail'` raises a type-checking error whenever the input row type has no columns, regardless of the number of rows.
+- `'new'` returns no rows for empty input and one empty row for nonempty input.
+
+```yql
+PRAGMA EmptyStructDistinctFix = 'fail';
+```
+
+## StrictSqlPragmaArgsValidation {#strictsqlpragmaargsvalidation}
+
+| Arguments | Default | Allowed in project settings |
+| --- | --- | --- |
+| Optional boolean | `'false'` before 2026.03, `'true'` starting with 2026.03 | No |
+
+Controls argument validation for subsequent SQL pragmas in the module. Omitting the argument is equivalent to specifying `'true'`.
+
+- `'false'` uses each pragma's original checks. Some pragmas ignore extra arguments. This value is allowed only before 2026.03.
+- `'true'` checks the argument count against the minimum and maximum declared for each pragma before processing its values. Starting with 2026.03, strict validation is mandatory and setting `'false'` raises an error.
+
+To check a query before upgrading, put this line at the beginning of the module.
+
+```yql
+PRAGMA StrictSqlPragmaArgsValidation;
+```
+
+For example, strict mode rejects `PRAGMA AutoCommit = 'true';` because `AutoCommit` takes no arguments. Use `PRAGMA AutoCommit;` instead.
+
 ## TestBitStringSemantics {#testbitstringsemantics}
 
 | Arguments | Default | Allowed in project settings |

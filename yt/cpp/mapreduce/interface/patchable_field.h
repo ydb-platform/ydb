@@ -1,8 +1,10 @@
 #pragma once
 
-#include "fwd.h"
+#include "client.h"
 
 #include <library/cpp/yson/node/node.h>
+
+#include <util/generic/maybe.h>
 
 namespace NYT {
 
@@ -10,14 +12,27 @@ namespace NYT {
 
 namespace NDetail {
 
-const TNode::TMapType& GetDynamicConfiguration(const IClientPtr& client, const TString& configProfile);
+template <typename T>
+struct TPatchableFieldTraits
+{
+    using TValue = T;
+    static constexpr bool IsOptional = false;
+};
+
+template <typename T>
+struct TPatchableFieldTraits<TMaybe<T>>
+{
+    using TValue = T;
+    static constexpr bool IsOptional = true;
+};
 
 } // namespace NDetail
 
 ////////////////////////////////////////////////////////////////////////////////
 
 // |NYT::TConfig| field supporting per-client overriding with cluster configuration.
-// |T| must be one of |TNode| value types.
+// |name| is a remote config key or an absolute Cypress path starting with "//".
+// |T| must be a |TNode| value type or |TMaybe| of such a type.
 template <typename T>
 class TPatchableField
 {
@@ -29,18 +44,40 @@ public:
         , Value_(std::move(defaultValue))
     { }
 
-    const T& Get(const IClientPtr& client)
+    // Note: Get() can be used from multiple threads, so we can't return const T& here
+    T Get(const IClientPtr& client) const
     {
-        if (!Patched_) {
-            const auto& clusterConfig = NDetail::GetDynamicConfiguration(client, ConfigProfile);
+        if (Patched_) {
+            return Value_;
+        }
+
+        const bool isAbsolutePath = Name_.StartsWith("//");
+        const TNode* node = nullptr;
+        if (isAbsolutePath) {
+            node = &client->GetCachedCypressValue(Name_);
+        } else {
+            const auto& clusterConfig = client->GetDynamicConfiguration(ConfigProfile);
             auto iter = clusterConfig.find(Name_);
             if (!iter.IsEnd()) {
-                if (iter->second.IsOfType<T>()) {
-                    Value_ = iter->second.As<T>();
-                } else {
-                    ythrow yexception() << Name_ << " must be " << typeid(T).name();
+                node = &iter->second;
+            }
+        }
+
+        if (node && !node->IsUndefined()) {
+            using TTraits = NDetail::TPatchableFieldTraits<T>;
+            using TValue = typename TTraits::TValue;
+
+            if constexpr (TTraits::IsOptional) {
+                if (node->IsEntity()) {
+                    return Nothing();
                 }
             }
+
+            if (!node->IsOfType<TValue>()) {
+                ythrow yexception() << Name_ << " must be " << typeid(TValue).name();
+            }
+
+            return node->As<TValue>();
         }
         return Value_;
     }

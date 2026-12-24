@@ -5,6 +5,7 @@
 
 #include <library/cpp/json/json_writer.h>
 
+#include <util/stream/str.h>
 #include <util/string/builder.h>
 #include <util/generic/store_policy.h>
 
@@ -83,6 +84,11 @@ namespace NProtobufJson {
         TJsonWriterOutput(IOutputStream* outputStream, const TProto2JsonConfig& cfg)
             : TEmbedPolicy<NJson::TJsonWriter>(outputStream, CreateJsonWriterConfig(cfg))
             , TBaseJsonWriterOutput(*Ptr())
+        {
+        }
+
+        TJsonWriterOutput(TStdStringOutputStream& outputStream, const TProto2JsonConfig& cfg)
+            : TJsonWriterOutput(&outputStream, CreateJsonWriterConfig(cfg).SetUnbuffered(true))
         {
         }
 

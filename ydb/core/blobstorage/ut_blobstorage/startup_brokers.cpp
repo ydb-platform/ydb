@@ -100,7 +100,7 @@ namespace {
 
                 env.Runtime->WrapInActorContext(edge, [&] {
                     SendToBSProxy(edge, targets[targetIdx].GroupId,
-                        new TEvBlobStorage::TEvPut(blobId, std::move(data), TInstant::Max()));
+                        NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, std::move(data), TInstant::Max()));
                 });
 
                 auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false, TInstant::Max());
@@ -120,8 +120,8 @@ namespace {
         const auto [nodeId, pdiskId, vslotId] = DecomposeVDiskServiceId(vdiskServiceId);
         Y_UNUSED(nodeId);
         Y_UNUSED(vslotId);
-        env.Runtime->Send(new IEventHandle(brokerServiceId, ownerActorId,
-            new TEvAcquireVDiskOperationToken(vdiskServiceId, pdiskId)), ownerActorId.NodeId());
+        env.Runtime->Send(IEventHandle::Create(brokerServiceId, ownerActorId,
+            NActors::NewEvent<TEvAcquireVDiskOperationToken>(vdiskServiceId, pdiskId)), ownerActorId.NodeId());
     }
 
     void SendBrokerRelease(TEnvironmentSetup& env, const TActorId& ownerActorId,
@@ -130,8 +130,8 @@ namespace {
         const auto [nodeId, pdiskId, vslotId] = DecomposeVDiskServiceId(vdiskServiceId);
         Y_UNUSED(nodeId);
         Y_UNUSED(vslotId);
-        env.Runtime->Send(new IEventHandle(brokerServiceId, ownerActorId,
-            new TEvReleaseVDiskOperationToken(vdiskServiceId, pdiskId)), ownerActorId.NodeId());
+        env.Runtime->Send(IEventHandle::Create(brokerServiceId, ownerActorId,
+            NActors::NewEvent<TEvReleaseVDiskOperationToken>(vdiskServiceId, pdiskId)), ownerActorId.NodeId());
     }
 
     void WaitForBrokerToken(TEnvironmentSetup& env, const TActorId& ownerActorId, TStringBuf message) {
@@ -141,7 +141,7 @@ namespace {
 
     NKikimrBlobStorage::TSyncerStatus::EPhase GetSyncerPhase(TEnvironmentSetup& env, const TActorId& syncerId) {
         const TActorId edge = env.Runtime->AllocateEdgeActor(syncerId.NodeId(), __FILE__, __LINE__);
-        env.Runtime->Send(new IEventHandle(syncerId, edge, new TEvLocalStatus()), edge.NodeId());
+        env.Runtime->Send(IEventHandle::Create(syncerId, edge, NActors::NewEvent<TEvLocalStatus>()), edge.NodeId());
         auto res = env.WaitForEdgeActorEvent<TEvLocalStatusResult>(edge, true, env.Now() + TDuration::Seconds(30));
         UNIT_ASSERT_C(res, "expected syncer to reply to local status query");
         return res->Get()->Record.GetSyncerStatus().GetPhase();
@@ -149,17 +149,17 @@ namespace {
 
     void RestartVDisk(TEnvironmentSetup& env, const TTargetVDisk& target) {
         const TActorId edge = env.Runtime->AllocateEdgeActor(target.VDiskActorId.NodeId(), __FILE__, __LINE__);
-        env.Runtime->Send(new IEventHandle(
+        env.Runtime->Send(IEventHandle::Create(
             MakeBlobStorageNodeWardenID(target.VDiskActorId.NodeId()),
             edge,
-            new TEvBlobStorage::TEvAskRestartVDisk(target.PDiskId, target.VDiskId)),
+            NActors::NewEvent<TEvBlobStorage::TEvAskRestartVDisk>(target.PDiskId, target.VDiskId)),
             target.VDiskActorId.NodeId());
         env.Runtime->DestroyActor(edge);
     }
 
     bool IsVDiskRunning(TEnvironmentSetup& env, const TTargetVDisk& target) {
         const TActorId edge = env.Runtime->AllocateEdgeActor(target.VDiskActorId.NodeId(), __FILE__, __LINE__);
-        env.Runtime->Send(new IEventHandle(
+        env.Runtime->Send(IEventHandle::Create(
             target.VDiskActorId,
             edge,
             new TEvBlobStorage::TEvVStatus(target.VDiskId),
@@ -594,8 +594,8 @@ namespace {
             const TActorId sender = StashedCompletionEvent->Sender;
             StashedCompletionEvent.reset();
             const bool delivered = env.Runtime->WrapInActorContext(recipient, [&](IActor* actor) {
-                TAutoPtr<IEventHandle> ev(new IEventHandle(recipient, sender,
-                    new NPDisk::TEvYardInitResult(NKikimrProto::CORRUPTED, "local recovery broker test error")));
+                TAutoPtr<IEventHandle> ev(IEventHandle::Create(recipient, sender,
+                    NActors::NewEvent<NPDisk::TEvYardInitResult>(NKikimrProto::CORRUPTED, "local recovery broker test error")));
                 actor->Receive(ev);
             });
             UNIT_ASSERT_C(delivered, "failed to inject TEvYardInitResult into actor; recipient# " << recipient);
@@ -610,7 +610,7 @@ namespace {
 
         void PoisonSelectedSyncer(TEnvironmentSetup& env) const {
             UNIT_ASSERT(SelectedOwnerActor);
-            env.Runtime->Send(new IEventHandle(TEvents::TSystem::PoisonPill, 0, *SelectedOwnerActor, {}, nullptr, 0),
+            env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::PoisonPill, 0, *SelectedOwnerActor, {}, nullptr, 0),
                 SelectedOwnerActor->NodeId());
         }
     };

@@ -131,11 +131,6 @@ def parse_args():
         help='Role of this process: orchestrator or agent (set automatically by install).',
     )
     deploy.add_argument(
-        '--static-location',
-        metavar='PATH',
-        help='Path to the static files directory served by the orchestrator UI.',
-    )
-    deploy.add_argument(
         '--install-root',
         metavar='PATH',
         help=(
@@ -272,8 +267,6 @@ def main():
         argv_kwargs['yaml_config_location'] = args.yaml_config_location
     if args.database_config_location is not None:
         argv_kwargs['database_config_location'] = args.database_config_location
-    if args.static_location is not None:
-        argv_kwargs['static_location'] = args.static_location
     if getattr(args, 'install_root', None) is not None:
         argv_kwargs['install_root'] = args.install_root
     if getattr(args, 'kikimr_logs_directory', None) is not None:

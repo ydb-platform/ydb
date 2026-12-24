@@ -215,3 +215,16 @@ run_test_suite =
 - The module `yql/essentials/tools/yql_highlight` contains a tool to play with the reference highlighting implementation and to generate various representation of highlighting (e.g. in JSON).
 
 - The test suite data can be found at `yql/essentials/sql/v1/highlight/ut/suite.json`.
+
+## Language metadata
+
+Link `yql/essentials/sql/v1/highlight` to bundle stable language metadata
+(used by YDB CLI), or `yql/essentials/sql/v1/highlight/impl` for current
+metadata (used by internal YQL tools). Both use the same resource-free
+implementation in `common`. Choose one metadata variant per binary.
+
+The autocomplete `name/service/static` target follows the same convention:
+its default target uses stable JSONs and `/impl` uses current JSONs. Internal
+shared dependencies use `/common` to avoid selecting a metadata version
+transitively. Ranking continues to use current external statistics in both
+variants.

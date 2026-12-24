@@ -9,6 +9,7 @@
 #include <ydb/core/kqp/compile_service/kqp_column_expression_validation.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
 #include <ydb/core/scheme/scheme_type_info.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/datashard/datashard.h>
@@ -5462,7 +5463,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         fixture.Check("SELECT k, v FROM TestTable;", "[[1;[42u]]]");
     }
 
-    Y_UNIT_TEST_TWIN(DescribeTableHidesExpression, WithSequenceValue) {
+    Y_UNIT_TEST_TWIN(DescribeTableWithExpressionDefault, WithSequenceValue) {
         TTestFixture fixture;
         if constexpr (WithSequenceValue) {
             fixture.Exec(R"(
@@ -5482,7 +5483,6 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             NYdb::NTable::TDescribeTableSettings().WithSetVal(WithSequenceValue)).GetValueSync();
         UNIT_ASSERT_C(describe.IsSuccess(), describe.GetIssues().ToString());
 
-        // Column expressions are not part of the public API: the column describes without a default
         const auto& proto = NYdb::TProtoAccessor::GetProto(describe.GetTableDescription());
         bool found = false;
         for (const auto& column : proto.columns()) {
@@ -5490,8 +5490,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
                 continue;
             }
             found = true;
-            UNIT_ASSERT_VALUES_EQUAL_C(static_cast<int>(column.default_value_case()),
-                static_cast<int>(Ydb::Table::ColumnMeta::DEFAULT_VALUE_NOT_SET), column.ShortDebugString());
+            UNIT_ASSERT_C(column.has_default_from_expression(), column.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(column.default_from_expression().expression(), DefaultExpr);
         }
         UNIT_ASSERT_C(found, "column v not found in DescribeTable");
 

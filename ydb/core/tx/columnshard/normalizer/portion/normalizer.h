@@ -98,8 +98,7 @@ public:
 
     TConclusionStatus InitPortions(
         const NColumnShard::TTablesManager& tablesManager, NIceDb::TNiceDb& db, THashMap<ui64, TPortionAccessorConstructor>& portions);
-    TConclusionStatus InitColumns(
-        const NColumnShard::TTablesManager& tablesManager, NIceDb::TNiceDb& db, THashMap<ui64, TPortionAccessorConstructor>& portions);
+    TConclusionStatus InitColumns(NIceDb::TNiceDb& db, THashMap<ui64, TPortionAccessorConstructor>& portions);
     TConclusionStatus InitIndexes(NIceDb::TNiceDb& db, THashMap<ui64, TPortionAccessorConstructor>& portions);
 
     virtual TConclusion<std::vector<INormalizerTask::TPtr>> DoInit(
@@ -110,14 +109,22 @@ protected:
         std::vector<TPortionDataAccessor>&& portions, std::shared_ptr<THashMap<ui64, ISnapshotSchema::TPtr>> schemas) const = 0;
     virtual TConclusion<bool> DoInitImpl(const TNormalizationController& controller, NTabletFlatExecutor::TTransactionContext& txc) = 0;
 
-    virtual bool CheckPortion(const NColumnShard::TTablesManager& tablesManager, const TPortionDataAccessor& portionInfo) const = 0;
-
-    virtual std::set<ui32> GetColumnsFilter(const ISnapshotSchema::TPtr& schema) const {
-        return schema->GetPkColumnsIds();
-    }
+    virtual bool ShouldSkipPortion(const NColumnShard::TTablesManager& tablesManager, const TPortionDataAccessor& portionInfo) const = 0;
 
 private:
     NColumnShard::TBlobGroupSelector DsGroupSelector;
+};
+
+class TPortionsRemovalNormalizer: public TPortionsNormalizerBase {
+public:
+    using TPortionsNormalizerBase::TPortionsNormalizerBase;
+
+private:
+    bool ShouldSkipPortion(const NColumnShard::TTablesManager&, const TPortionDataAccessor& portion) const final;
+
+    TConclusion<bool> DoInitImpl(const TNormalizationController&, NTabletFlatExecutor::TTransactionContext&) final {
+        return true;
+    }
 };
 
 }   // namespace NKikimr::NOlap

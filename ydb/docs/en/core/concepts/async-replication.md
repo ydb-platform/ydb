@@ -153,16 +153,28 @@ For recommendations on grouping tables by application and consistency requiremen
 * The set of replicated objects is immutable and is generated when {{ ydb-short-name }} creates an asynchronous replication instance.
 * {{ ydb-short-name }} supports the following types of replicated objects:
 
-  * [row-based tables](datamodel/table.md#row-oriented-tables), including those with synchronous secondary indexes, including unique indexes, or with vector indexes. When restoring from a backup, [transfer the vector index data](../devops/async-replication-initial-sync.md#start-replication) together with the table data
-  * [user topics](datamodel/topic.md), explicitly specified when replication is created, with the `ROW` consistency level, if topic replication support is enabled in the cluster configuration. Auto-partitioning must be disabled; all partitions must be active, have consecutive IDs starting at zero, and have no parent or child partitions
-  * [directories](datamodel/dir.md)
+  * [Row-oriented tables](datamodel/table.md#row-oriented-tables), including tables with the following types of indexes:
 
-    {{ ydb-short-name }} will replicate all row-based tables that are located in the given directories and subdirectories at the time the asynchronous replication instance is created.
+    * [Synchronous secondary indexes](query_execution/secondary_indexes.md) (`GLOBAL SYNC`), including unique indexes (`GLOBAL UNIQUE`).
+    * [Asynchronous secondary indexes](query_execution/secondary_indexes.md) (`GLOBAL ASYNC`). By default, the destination creates the index and updates it from changes to the replica rows. If the destination omits the index, the replication instance description reports a warning for the table.
+    * [Vector indexes](../dev/vector-indexes.md) (`vector_kmeans_tree` and `hnsw`).
+    * [Full-text indexes](../dev/fulltext-indexes.md) (`fulltext_plain` and `fulltext_relevance`) and [JSON indexes](../dev/json-indexes.md) (`json`).
+    * [Local Bloom filters](../dev/bloom-skip-indexes.md) (`LOCAL USING bloom_filter`) on a primary key prefix.
+
+    For [initial synchronization through S3](../devops/async-replication-initial-sync.md), transfer vector, full-text, and JSON indexes together with their data. Replication cannot attach an index of these types if it was rebuilt during import.
+
+  * [User topics](datamodel/topic.md) under the following conditions:
+
+    * Topic replication is enabled in the destination cluster configuration.
+    * The [consistency level](#consistency-levels) is `ROW`.
+    * When replication creates a new destination topic, all source partitions must be active, have consecutive IDs starting at zero, and have no parent or child partitions.
+
+  * [Directories](datamodel/dir.md). Replication includes all row-oriented tables in the specified directories and their subdirectories at the time the replication instance is created.
 
 * During asynchronous replication, you cannot [add or delete columns](../yql/reference/syntax/alter_table/columns.md) in the source tables.
 * During asynchronous replication, replicas are available only for reading.
 
-* [Changefeeds (CDC)](cdc.md) are not supported as independent replication source objects and are not created automatically along with tables in the destination. If changefeed definitions have been restored from a backup along with the destination tables, these tables can be connected to replication. Messages from the source CDC streams are not copied in this case.
+* [Changefeeds](cdc.md) are not supported as independent replication source objects and are not created automatically along with tables in the destination. If changefeed definitions have been restored from a backup along with the destination tables, these tables can be connected to replication. Messages from the source changefeeds are not copied in this case.
 * Schema, permission, and owner changes made after replication starts are not transferred automatically. For permissions and owners, see [Initialization](#init).
 
 ## Error Handling During Asynchronous Replication {#error-handling}

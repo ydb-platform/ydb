@@ -158,8 +158,15 @@ def test_tools_infer_csv_quotes_identifiers(tmp_path):
     assert r"PRIMARY KEY (`key\az`)" in ddl
 
 
+class BaseImportTest(BaseCliTestWithDatabase):
+    def _read_imported_rows(self):
+        query = f"SELECT `key`, `id`, `value` FROM `{self.table_path}` ORDER BY `key`"
+        result = self.execute_ydb_cli_command(["sql", "-s", query, "--format", "json-unicode-array"])
+        return json.loads(result.stdout)
+
+
 @pytest.mark.parametrize("table_type", ["row", "column"])
-class TestImpex(BaseCliTestWithDatabase):
+class TestImpex(BaseImportTest):
 
     @classmethod
     def setup_class(cls):
@@ -218,11 +225,13 @@ class TestImpex(BaseCliTestWithDatabase):
             with path.open("w") as f:
                 f.writelines(data)
 
-    def run_import(self, ftype, data, additional_args=[], add_bom=False, threads=2):
+    def run_import(self, ftype, data, additional_args=[], add_bom=False, threads=2, verbose=False):
         path = self.tmp_path / "tempinput.{}".format(ftype)
         self.write_data_to_tmp_file(path, add_bom, data)
         thread_args = ["--threads", str(threads)] if threads is not None else []
-        self.execute_ydb_cli_command(["import", "file", ftype, "-p", self.table_path, "-i", str(path)] + self.get_header_flag(ftype) + thread_args + additional_args)
+        args = ["-v"] if verbose else []
+        args += ["import", "file", ftype, "-p", self.table_path, "-i", str(path)]
+        return self.execute_ydb_cli_command(args + self.get_header_flag(ftype) + thread_args + additional_args)
 
     def run_import_from_stdin(self, ftype, data, additional_args=[], add_bom=False, env=None):
         path = self.tmp_path / "tempinput.{}".format(ftype)
@@ -354,6 +363,9 @@ class TestImpex(BaseCliTestWithDatabase):
     def test_big_dataset(self, tmp_path, request, table_type, ftype, additional_args):
         self.init_test(tmp_path, table_type, request.node.name)
         self.gen_dataset(DATASET_SIZE, FILES_COUNT, ftype)
+        # Force multiple batches for CSV, newline-delimited CSV and JSON. TSV uses the same readers as CSV.
+        if table_type == "row" and ftype in ("csv", "json"):
+            additional_args = additional_args + ["--batch-bytes", "524288"]
         self.run_import_multiple_files(ftype, FILES_COUNT, additional_args)
         return self.validate_gen_data()
 
@@ -566,7 +578,9 @@ class TestImpex(BaseCliTestWithDatabase):
     @pytest.mark.parametrize("ftype,additional_args", ALL_PARAMS)
     def test_import_file_with_bom(self, tmp_path, request, table_type, ftype, additional_args):
         self.init_test(tmp_path, table_type, request.node.name)
-        self.run_import(ftype, DATA[ftype], additional_args, True)
+        result = self.run_import(ftype, DATA[ftype], additional_args, add_bom=True, verbose=ftype != "json")
+        if ftype != "json":
+            assert "BOM detected and skipped" in result.stderr
         return self.run_export(ftype)
 
     @pytest.mark.parametrize("ftype,additional_args", ALL_PARAMS)
@@ -621,24 +635,72 @@ class TestImpex(BaseCliTestWithDatabase):
         ]
         assert not list((cli_home / ".config" / "ydb" / "import_progress").iterdir())
 
-    def _read_imported_rows(self):
-        query = f"SELECT `key`, `id`, `value` FROM `{self.table_path}` ORDER BY `key`"
-        result = self.execute_ydb_cli_command(["sql", "-s", query, "--format", "json-unicode-array"])
-        return json.loads(result.stdout)
+    def test_tools_infer_csv_execute_already_exists(self, tmp_path, request, table_type):
+        self.init_test(tmp_path, table_type, request.node.name)
+        csv_path = tmp_path / "input.csv"
+        csv_path.write_text(DATA["csv"])
+        result = self.execute_ydb_cli_command([
+            "tools", "infer", "csv",
+            "-p", self.table_path,
+            "--execute",
+            "--header",
+            str(csv_path),
+        ], check_exit_code=False)
+        assert "CREATE TABLE" in result.stderr
+        assert "PRIMARY KEY" in result.stderr
+        assert "key" in result.stderr
+        assert "id" in result.stderr
+        assert "value" in result.stderr
+        assert "Status: GENERIC_ERROR" in result.stderr
+        assert "error: path exist" in result.stderr or "is used to reference multiple tables" in result.stderr
+        assert "terminate" not in result.stderr
+        assert result.exit_code == 1
 
-    def _prepare_infer_input(self, tmp_path, request):
-        self.tmp_path = tmp_path
-        self.table_path = self.root_dir + "/" + request.node.name
-        csv_path = self.tmp_path / "infer_input.csv"
-        self.write_data_to_tmp_file(csv_path, False, DATA["csv"])
-        return csv_path
 
-    def _verify_table_exists(self, table_path):
-        query = "SELECT count(*) FROM `{}`".format(table_path)
-        self.execute_ydb_cli_command(["table", "query", "execute", "-q", query, "-t", "scan"])
+class TestCsvImport(BaseImportTest):
+    def test_import_resumes_after_csv_conversion_error(self, tmp_path):
+        self.table_path = f"{self.root_dir}/{tmp_path.name}"
+        create_table(self.driver.table_client.session().create(), self.table_path, "row")
+        path = tmp_path / "orders.csv"
+        path.write_text("1,1111,placed\n2,N/A,delayed\n")
+        cli_home = tmp_path / "home"
+        cli_home.mkdir()
+        env = dict(os.environ, HOME=str(cli_home))
+        args = [
+            "import", "file", "csv", "-p", self.table_path, "--columns", "key,id,value",
+            "--threads", "1", "--max-in-flight", "1", "--batch-bytes", "1", str(path),
+        ]
+        result = self.execute_ydb_cli_command(args, env=env, check_exit_code=False)
+        assert result.exit_code == 1, result.stderr
+        assert f"in column `id` in file `{path}`" in result.stderr
+        assert 'received: "N/A"' in result.stderr
+        assert self._read_imported_rows() == [{"key": 1, "id": 1111, "value": "placed"}]
 
-    def test_tools_infer_csv_execute(self, tmp_path, request, table_type):
-        csv_path = self._prepare_infer_input(tmp_path, request)
+        # A retry must preserve a later edit to the confirmed row and report the same bad record.
+        self.execute_ydb_cli_command([
+            "sql", "-s", f'UPSERT INTO `{self.table_path}` (key, id, value) VALUES (1u, 1111ul, "shipped"u);',
+        ])
+        retry = self.execute_ydb_cli_command(args, env=env, check_exit_code=False)
+        assert retry.exit_code != 0
+        assert "Continuing from line 1" in retry.stderr
+        assert 'received: "N/A"' in retry.stderr
+        assert self._read_imported_rows() == [{"key": 1, "id": 1111, "value": "shipped"}]
+
+        # Replace the input with a corrected export. The CLI compares modification times in seconds.
+        modified = int(path.stat().st_mtime) + 1
+        path.write_text("1,1111,delivered\n2,2222,delayed\n")
+        os.utime(path, (modified, modified))
+        self.execute_ydb_cli_command(args, env=env)
+        assert self._read_imported_rows() == [
+            {"key": 1, "id": 1111, "value": "delivered"},
+            {"key": 2, "id": 2222, "value": "delayed"},
+        ]
+        assert not list((cli_home / ".config" / "ydb" / "import_progress").iterdir())
+
+    def test_tools_infer_csv_execute(self, tmp_path):
+        self.table_path = f"{self.root_dir}/{tmp_path.name}"
+        csv_path = tmp_path / "input.csv"
+        csv_path.write_text(DATA["csv"])
         import_args = ["import", "file", "csv", "-p", self.table_path, "--header", "--threads", "2", str(csv_path)]
         missing_table = self.execute_ydb_cli_command(import_args, check_exit_code=False)
         assert missing_table.exit_code != 0, missing_table.stdout
@@ -664,26 +726,12 @@ class TestImpex(BaseCliTestWithDatabase):
             {"key": 7, "id": 7777, "value": "seven"},
         ]
 
-    def test_tools_infer_csv_no_execute(self, tmp_path, request, table_type):
-        csv_path = self._prepare_infer_input(tmp_path, request)
-        # The first row contains valid identifiers, but fits the inferred
-        # string columns just like the later rows. It must stay data.
-        csv_path.write_text("alpha,beta\nnorth,closed\nsouth,active\n")
-        result = self.execute_ydb_cli_command([
-            "-v", "tools", "infer", "csv",
-            "-p", self.table_path,
-            str(csv_path),
-        ])
-        assert "CREATE TABLE" in result.stdout
-        assert "column0 Text NOT NULL" in result.stdout
-        assert "column1 Text" in result.stdout
-        assert "PRIMARY KEY (`column0`)" in result.stdout
-        assert "alpha Text" not in result.stdout
+    def test_tools_infer_csv_execute_with_profile(self, tmp_path):
+        self.table_path = f"{self.root_dir}/{tmp_path.name}"
+        csv_path = tmp_path / "input.csv"
+        csv_path.write_text(DATA["csv"])
 
-    def test_tools_infer_csv_execute_with_profile(self, tmp_path, request, table_type):
-        csv_path = self._prepare_infer_input(tmp_path, request)
-
-        profile_file = str(self.tmp_path / "profile.yaml")
+        profile_file = str(tmp_path / "profile.yaml")
         profile_content = {
             "profiles": {
                 "test_profile": {
@@ -712,24 +760,26 @@ class TestImpex(BaseCliTestWithDatabase):
         assert "key" in result
         assert "id" in result
         assert "value" in result
-        self._verify_table_exists(self.table_path)
+        assert self._read_imported_rows() == []
 
-    def test_tools_infer_csv_execute_already_exists(self, tmp_path, request, table_type):
-        self.init_test(tmp_path, table_type, request.node.name)
-        csv_path = self._prepare_infer_input(tmp_path, request)
-        result = self.execute_ydb_cli_command([
-            "tools", "infer", "csv",
-            "-p", self.table_path,
-            "--execute",
-            "--header",
-            str(csv_path),
-        ], check_exit_code=False)
-        assert "CREATE TABLE" in result.stderr
-        assert "PRIMARY KEY" in result.stderr
-        assert "key" in result.stderr
-        assert "id" in result.stderr
-        assert "value" in result.stderr
-        assert "Status: GENERIC_ERROR" in result.stderr
-        assert "error: path exist" in result.stderr or "is used to reference multiple tables" in result.stderr
-        assert "terminate" not in result.stderr
-        assert result.exit_code == 1
+
+def test_tools_infer_csv_no_execute(tmp_path):
+    # The first row contains valid identifiers but fits the inferred types just like the remaining data.
+    path = tmp_path / "regions.csv"
+    path.write_text("alpha,beta\nnorth,closed\nsouth,active\n")
+    args = ["tools", "infer", "csv", "--path", "regions", str(path)]
+    result = yatest.common.execute([ydb_bin(), "-v", *args])
+    assert b"All values in the first row can be used as data" in result.std_err
+    inferred = result.std_out
+    assert b"CREATE TABLE regions" in inferred
+    assert b"column0 Text NOT NULL" in inferred
+    assert b"column1 Text" in inferred
+    assert b"PRIMARY KEY (`column0`)" in inferred
+    assert b"alpha Text" not in inferred
+    assert yatest.common.execute([ydb_bin(), *args, "--gen-columns"]).std_out == inferred
+
+    # A numerical identifier in the first record cannot be a column name.
+    path.write_text("1,north\n2,south\n")
+    inferred = yatest.common.execute([ydb_bin(), *args]).std_out
+    assert b"column0 Int64 NOT NULL" in inferred
+    assert b"column1 Text" in inferred

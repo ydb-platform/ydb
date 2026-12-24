@@ -1,3 +1,7 @@
+* Fixed a deadlock when a session wait timed out and its callback called `GetSession` on the same `TQueryClient`.
+
+* Fixed `TCmsClient::RemoveDatabase` reporting `Unknown database` after successfully removing the database used for the connection.
+
 ## v3.31.0
 
 * Added `TWriteSessionSettings::WriterName`. Write sessions and producers with a non-empty writer name export `ydb.topic.writer.sending.messages`, `ydb.topic.writer.sending.bytes`, `ydb.topic.writer.written.messages` and `ydb.topic.writer.session.errors` through the driver's metric registry, labeled with `topic` and `writer.name`. `sending.bytes` counts uncompressed message bodies and is published only when the registry's counters implement `NMetrics::IDeltaCounter`. With a metric registry, a writer name must be unique among the registry's named writers that are not closed: a write session with invalid settings or a taken name closes with `BAD_REQUEST` and exports nothing, `CreateProducer` with a taken name throws `TContractViolation`, and the name is free again when the write session or producer is closed or destroyed. A producer counts its partition-inactive retries and its terminal stop in `session.errors`, not the retries of its internal sessions; federated write sessions export no writer metrics.
@@ -11,6 +15,8 @@
 * Added two UpDownCounters and one ObservableGauge for named Topic readers: `ydb.topic.reader.local_buffer.messages`, `ydb.topic.reader.credit_balance_bytes` and `ydb.topic.reader.local_buffer.message_age.max`.
 
 * Added `NMetrics::IObservableGaugeRegistry` and `NMetrics::IObservableGauge`. A metric registry that also implements `IObservableGaugeRegistry` gets the Topic Reader observable gauges `ydb.topic.reader.partition_session.count` and `ydb.topic.reader.commit_offset.lag.max` per topic. `ObservableGauge()` returns null when the registry cannot observe gauges, and the SDK does not ask it again; it throws on a transient failure, which the SDK retries. The OpenTelemetry plugin and the buffered registry implement the interface. The SDK observes points only for topics with active partition assignments; the OpenTelemetry plugin reports one 0 when such a series stops. With cumulative temporality opentelemetry-cpp 1.30.0 keeps exporting a stopped series (as 0) for the lifetime of the meter provider, so reader names or topics that change within a process add series up to the cardinality limit (2000 per gauge by default), beyond which the stopped series fold into one `otel.metric.overflow` point; delta temporality exports only current points.
+
+* Added draft `NMaintenance::TMaintenanceClient` to list cluster nodes and manage maintenance tasks, including locks, drain and cordon actions.
 
 * Added `TReadSessionEvent::TEndPartitionSessionEvent::GetChildPartitionKeyRanges()` to expose child key ranges after a split or merge.
 

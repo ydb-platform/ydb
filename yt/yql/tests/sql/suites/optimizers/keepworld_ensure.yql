@@ -1,0 +1,19 @@
+PRAGMA config.flags('OptimizerFlags', 'KeepWorld', 'CheckMissingWorld');
+
+USE plato;
+
+$message = (
+    SELECT
+        MIN(value)
+    FROM
+        Input
+);
+
+SELECT
+    Ensure(key, TRUE, $message ?? '') AS key,
+    Ensure(key, Just(TRUE), $message ?? '') AS optional_key
+FROM
+    Input
+ORDER BY
+    key
+;

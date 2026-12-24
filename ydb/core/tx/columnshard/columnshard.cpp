@@ -372,8 +372,7 @@ void TColumnShard::Handle(NActors::TEvents::TEvWakeup::TPtr& ev, const TActorCon
         YDB_LOG_DEBUG("",
             {"event", "TEvPrivate::TEvPeriodicWakeup::MANUAL"},
             {"tabletId", TabletID()});
-        const TMonotonic now = TMonotonic::Now();
-        GetProgressTxController().PingTimeouts(now);
+        GetProgressTxController().OnWakeup(ctx.Monotonic());
         ctx.Schedule(TDuration::Seconds(1), new NActors::TEvents::TEvWakeup(0));
     } else if (ev->Get()->Tag == 1) {
         DrainWriteQueue(ctx, true);
@@ -387,7 +386,7 @@ void TColumnShard::PublishShardCounters() {
     DataStats->PublishShardCounters(*Counters.GetTabletCounters());
 }
 
-ui64 TColumnShard::MemoryUsage() const {
+ui64 TColumnShard::GetMemoryUsage() const {
     ui64 memory = ProgressTxController->GetMemoryUsage() + ScanTxInFlight.size() * (sizeof(ui64) + sizeof(TInstant)) +
                   ScanGate.GetMemoryUsage() + (WriteGate ? WriteGate->GetMemoryUsage() : 0);
     memory += TablesManager.GetMemoryUsage();
@@ -404,7 +403,7 @@ void TColumnShard::PublishTabletResourceUsage(const TActorContext& ctx) {
     metrics->CPU.Increment(0, now);
     metrics->Network.Increment(0, now);
     metrics->StorageUser.Set(DataStats->GetBlobStorageBytes());
-    metrics->Memory.Set(MemoryUsage());
+    metrics->Memory.Set(GetMemoryUsage());
     metrics->TryUpdate(ctx);
 }
 

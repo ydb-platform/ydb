@@ -135,7 +135,7 @@ void TPutImpl::ProcessInterpilePutResult(TEvInterpilePutResult& ev, TLogContext&
 void TPutImpl::PrepareOneReply(NKikimrProto::EReplyStatus status, size_t blobIdx, TLogContext &logCtx,
         TString errorReason, TPutResultVec &outPutResults) {
     if (!std::exchange(IsDone[blobIdx], true)) {
-        auto ev = std::make_unique<TEvBlobStorage::TEvPutResult>(status, Blobs[blobIdx].BlobId, StatusFlags,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPutResult>(status, Blobs[blobIdx].BlobId, StatusFlags,
             Info->GroupID, ApproximateFreeSpaceShare);
         ev->ErrorReason = std::move(errorReason);
         const NLog::EPriority priority = GetPriorityForReply(Info->PutErrorMuteChecker, status);

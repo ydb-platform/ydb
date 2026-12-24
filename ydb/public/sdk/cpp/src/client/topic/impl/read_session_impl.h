@@ -384,13 +384,13 @@ private:
         // Decompress and notify about memory consumption changes.
         void operator()();
 
-        void Add(size_t batch, size_t message, size_t sourceDataSize, size_t estimatedDecompressedSize);
+        void Add(size_t batch, size_t message, size_t sourceDataSize, size_t estimatedDecompressedSize, size_t logicalMessagesCount);
 
         size_t AddedDataSize() const {
             return SourceDataSize;
         }
         size_t AddedMessagesCount() const {
-            return Messages.size();
+            return LogicalMessagesCount;
         }
 
         i64 GetEstimatedDecompressedSize() const {
@@ -405,6 +405,7 @@ private:
         i64 SourceDataSize = 0;
         i64 EstimatedDecompressedSize = 0;
         i64 DecompressedSize = 0;
+        size_t LogicalMessagesCount = 0;
         struct TMessageRange {
             size_t Batch;
             std::pair<size_t, size_t> MessageRange;
@@ -418,6 +419,15 @@ private:
                                             size_t batch,
                                             size_t message,
                                             const TDecompressionResult& codecResult);
+    TDecompressedData BuildDecompressedMessageData(TIntrusivePtr<TPartitionStreamImpl<UseMigrationProtocol>> partitionStream,
+                                                   size_t batch,
+                                                   size_t message,
+                                                   const TDecompressionResult& codecResult);
+    TDecompressedData BuildDecompressedBatchData(TIntrusivePtr<TPartitionStreamImpl<UseMigrationProtocol>> partitionStream,
+                                                 size_t batch,
+                                                 size_t message,
+                                                 const TDecompressionResult& codecResult) requires (!UseMigrationProtocol);
+    size_t GetSourceDataSize(size_t batch, size_t message) const;
     void PutDecompressedData(size_t batch,
                              size_t message,
                              TDecompressedData&& data);

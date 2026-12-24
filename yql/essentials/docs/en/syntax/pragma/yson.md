@@ -1,8 +1,8 @@
 # Yson
 
-Managing the default behavior of Yson UDF, for more information, see the [documentation](../../udf/list/yson.md) and, in particular, [Yson::Options](../../udf/list/yson.md#ysonoptions).
+Yson pragmas set the defaults for explicit and implicit [Yson UDF calls](../../udf/list/yson.md). See [Yson::Options](../../udf/list/yson.md#ysonoptions) for details.
 
-The Yson pragma affects all subsequent expressions up to the end of the module in which it occurs.
+Yson pragmas apply to subsequent expressions until the end of the module.
 
 ## `yson.AutoConvert` {#autoconvert}
 
@@ -10,7 +10,7 @@ The Yson pragma affects all subsequent expressions up to the end of the module i
 | --- | --- | --- |
 | Flag | false | Yes |
 
-Automatic conversion of values to the required data type in all Yson UDF calls, including implicit calls.
+Enables automatic conversion to the required type in explicit and implicit Yson UDF calls. With [strict SQL pragma argument validation](global.md#strictsqlpragmaargsvalidation), omit the value or specify `"true"` to enable conversion and specify `"false"` to disable it. When strict validation is disabled, this pragma ignores its argument and always enables conversion.
 
 ## `yson.Strict` {#strict}
 
@@ -32,6 +32,6 @@ An inverted version of `yson.Strict`. If the value is omitted or is `"true"`, it
 
 | Arguments | Allowed in project settings |
 | --- | --- |
-| None | Yes |
+| Optional boolean | Yes |
 
-`yson.CastToString` allows casting `Yson` to `String` with `CAST`. `yson.DisableCastToString` disallows this conversion. Use the form without arguments.
+With no value or with `"true"`, `yson.CastToString` allows `CAST` from `Yson` to `String`, and `yson.DisableCastToString` forbids it. Specifying `"false"` reverses the effect of either pragma.

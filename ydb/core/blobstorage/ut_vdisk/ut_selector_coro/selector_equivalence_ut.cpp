@@ -275,7 +275,7 @@ void CheckSuspendedCleanup(bool poison) {
     UNIT_ASSERT(input.Index->CurSlice.RefCount() > refs);
 
     if (poison) {
-        env.System->Send(new IEventHandle(id, {}, new TEvents::TEvPoisonPill));
+        env.System->Send(IEventHandle::Create(id, {}, new TEvents::TEvPoisonPill));
     } else {
         env.System->Cleanup();
     }
@@ -283,7 +283,7 @@ void CheckSuspendedCleanup(bool poison) {
         "suspended selector was not destroyed");
     UNIT_ASSERT_VALUES_EQUAL(input.Index->CurSlice.RefCount(), refs);
     if (poison) {
-        env.System->Send(new IEventHandle(recipient, {}, new TEvents::TEvWakeup));
+        env.System->Send(IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvents::TEvWakeup>()));
         UNIT_ASSERT(result.wait_for(std::chrono::seconds(60)) == std::future_status::ready);
         UNIT_ASSERT_C(!result.get().Task, "cancelled selector returned a compaction task");
     }

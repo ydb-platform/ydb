@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <limits>
 
 namespace NYT::NTableClient {
 
@@ -114,7 +115,94 @@ TUnversionedValue ReadDenseColumnarValue(const TColumn& column, i64 index, EValu
 
 ////////////////////////////////////////////////////////////////////////////////
 
+bool IsValidColumnarBitWidth(int width, EValueType type, bool isDictionary)
+{
+    if (isDictionary || type == EValueType::Int64 || type == EValueType::Uint64) {
+        return width == 8 || width == 16 || width == 32 || width == 64;
+    }
+
+    switch (type) {
+        case EValueType::Double:
+            return width == 32 || width == 64;
+
+        case EValueType::Boolean:
+            return width == 1;
+
+        default:
+            return IsStringLikeType(type) && width == 32;
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 } // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
+void ValidateColumnForWrite(const TColumn& column, i64 rowCount)
+{
+    if (!column.Type ||
+        column.StartIndex < 0 ||
+        rowCount < 0 ||
+        column.ValueCount < rowCount ||
+        column.StartIndex > std::numeric_limits<i64>::max() - column.ValueCount)
+    {
+        THROW_ERROR_EXCEPTION("Invalid columnar column range or type")
+            .With("start_index", column.StartIndex)
+            .With("value_count", column.ValueCount)
+            .With("row_count", rowCount);
+    }
+
+    // TODO(coteeq): Support RLE columns.
+    if (column.Rle) {
+        THROW_ERROR_EXCEPTION("RLE columns are not supported by columnar writes");
+    }
+
+    if (column.Dictionary) {
+        const auto* values = column.Dictionary->ValueColumn;
+        if (!values || values->Dictionary || values->Rle) {
+            THROW_ERROR_EXCEPTION("Nested dictionary and RLE columns are not supported");
+        }
+        ValidateColumnForWrite(*values, values->ValueCount);
+        if (GetWireType(column.Type) != GetWireType(values->Type)) {
+            THROW_ERROR_EXCEPTION("Columnar dictionary value type does not match the column type");
+        }
+    }
+
+    auto endIndex = column.StartIndex + column.ValueCount;
+    bool useNullBitmap = !column.Dictionary || !column.Dictionary->ZeroMeansNull;
+    if (useNullBitmap &&
+        column.NullBitmap &&
+        endIndex > std::ssize(column.NullBitmap->Data) * 8)
+    {
+        THROW_ERROR_EXCEPTION("Columnar null bitmap is too short");
+    }
+
+    if (!column.Values) {
+        return;
+    }
+
+    auto type = GetWireType(column.Type);
+    auto width = column.Values->BitWidth;
+    if (!IsValidColumnarBitWidth(width, type, column.Dictionary.has_value()) ||
+        endIndex > std::ssize(column.Values->Data) * 8 / width)
+    {
+        THROW_ERROR_EXCEPTION("Invalid columnar value buffer size or bit width")
+            .With("bit_width", width)
+            .With("buffer_size", column.Values->Data.Size())
+            .With("end_index", endIndex);
+    }
+
+    bool allowIntegerEncoding = !column.Dictionary &&
+        (type == EValueType::Int64 || type == EValueType::Uint64);
+    if (!allowIntegerEncoding && (column.Values->BaseValue != 0 || column.Values->ZigZagEncoded)) {
+        THROW_ERROR_EXCEPTION("Unsupported columnar base or zig-zag encoding");
+    }
+
+    if (!column.Dictionary && IsStringLikeType(type) && !column.Strings) {
+        THROW_ERROR_EXCEPTION("Missing columnar string buffer");
+    }
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 

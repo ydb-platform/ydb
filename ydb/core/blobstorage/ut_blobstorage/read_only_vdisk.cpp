@@ -42,7 +42,7 @@ struct TTetsEnv {
         const TLogoBlobID id(1, 1, step, 0, data.size(), 0);
         Cerr << "SEND TEvPut with key " << id.ToString() << Endl;
         const TActorId sender = Env.Runtime->AllocateEdgeActor(VDiskActorId.NodeId(), __FILE__, __LINE__);
-        auto ev = std::make_unique<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
         Env.Runtime->WrapInActorContext(sender, [&] {
             SendToBSProxy(sender, GroupInfo->GroupID, ev.release());
         });
@@ -55,7 +55,7 @@ struct TTetsEnv {
         const TLogoBlobID blobId(1, 1, step, 0, dataSize, 0);
         Cerr << "SEND TEvGet with key " << blobId.ToString() << Endl;
         const TActorId sender = Env.Runtime->AllocateEdgeActor(VDiskActorId.NodeId(), __FILE__, __LINE__);
-        auto ev = std::make_unique<TEvBlobStorage::TEvGet>(
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(
             blobId,
             /* shift */ 0,
             /* size */ dataSize,
@@ -119,7 +119,7 @@ struct TTetsEnv {
 
     auto SendCollectGarbage(ui32 step) {
         const TActorId sender = Env.Runtime->AllocateEdgeActor(VDiskActorId.NodeId(), __FILE__, __LINE__);
-        auto ev = std::make_unique<TEvBlobStorage::TEvCollectGarbage>(
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(
             1, ++CollectGeneration, 0,
             true, 1, step,
             nullptr, nullptr, TInstant::Max()
@@ -134,7 +134,7 @@ struct TTetsEnv {
 
     auto SendDiscover() {
         const TActorId sender = Env.Runtime->AllocateEdgeActor(VDiskActorId.NodeId(), __FILE__, __LINE__);
-        auto ev = std::make_unique<TEvBlobStorage::TEvDiscover>(
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscover>(
             1, 1, false, true, TInstant::Max(), 0, false
         );
         Env.Runtime->WrapInActorContext(sender, [&] {
@@ -169,7 +169,7 @@ struct TTetsEnv {
         auto constStream = TStringInput(conf);
         ev->Record = ParseFromTextFormat<NKikimr::TEvLoadTestRequest>(constStream);
         Env.Runtime->WrapInActorContext(sender, [&] {
-            Env.Runtime->Send(new IEventHandle(StorageLoadActorId, sender, ev.release()));
+            Env.Runtime->Send(IEventHandle::Create(StorageLoadActorId, sender, ev.release()));
         });
         {
             auto res = Env.WaitForEdgeActorEvent<TEvLoad::TEvLoadTestResponse>(sender, false);

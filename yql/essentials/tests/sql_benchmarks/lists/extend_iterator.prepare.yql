@@ -1,0 +1,7 @@
+SELECT
+    index AS first,
+    index + 4L AS after_last,
+    AsList(index + 4L, index + 5L, index + 6L) AS more
+FROM
+    Input
+;

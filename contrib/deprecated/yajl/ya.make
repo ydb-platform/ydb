@@ -21,4 +21,13 @@ SRCS(
     yajl_parser.cpp
 )
 
+# https://github.com/lloyd/yajl received no updates for 10 years.
+# Use either contrib/libs/json-c or contrib/libs/simdjson instead.
+PEERDIR_FROM_POLICY(
+    ALLOW
+    mail/
+    quality/
+    yt/
+)
+
 END()

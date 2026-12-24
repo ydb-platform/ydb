@@ -6,6 +6,7 @@ SRCS(
 )
 
 PEERDIR(
+    yt/cpp/mapreduce/interface/raw_io_interface
     library/cpp/testing/common
     yt/yt/client
 )

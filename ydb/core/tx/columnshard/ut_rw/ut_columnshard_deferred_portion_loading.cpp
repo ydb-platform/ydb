@@ -476,7 +476,7 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
         UNIT_ASSERT_VALUES_EQUAL(readValue(txId + 1), "2");
     }
 
-    Y_UNIT_TEST(CompactionRemovesNoTxPortionAfterItsCommitWhilePeerVoteIsPending) {
+    Y_UNIT_TEST(CompactionFollowsNoTxCommit) {
         TShardWithPortions shard({ .TilingJson = R"({"accumulator_portion_size_limit":1,"last_level_candidate_portions_overload":10})" });
         shard.Runtime.GetAppData().FeatureFlags.SetEnableCompactionOverloadDetection(false);
         for (ui32 i = 0; i < 12; ++i) {
@@ -501,6 +501,7 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
             return written->HasRemoveSnapshot();
         }, TDuration::Seconds(60));
         UNIT_ASSERT(written->GetRemoveSnapshotVerified() > written->RecordSnapshotMax());
+        UNIT_ASSERT(!written->IsAborted());
         shard.FinishDistributedCommit(txId, step);
     }
 

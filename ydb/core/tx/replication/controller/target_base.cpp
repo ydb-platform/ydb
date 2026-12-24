@@ -147,6 +147,10 @@ const TPathId& TTargetBase::GetDstPathId() const {
     return DstPathId;
 }
 
+bool TTargetBase::HasDstCreator() const {
+    return bool(DstCreator);
+}
+
 bool TTargetBase::IsExpectedDstCreator(const TActorId& actorId) const {
     return DstCreator && DstCreator == actorId;
 }

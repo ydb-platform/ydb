@@ -772,8 +772,9 @@ void TPartition::AddMetaKey(TEvKeyValue::TEvRequest* request) {
     meta.SetStartOffset(GetStartOffset());
     meta.SetEndOffset(GetEndOffset());
     meta.SetMirroredOffset(BlobEncoder.MirroredOffset);
-    meta.SetSubDomainDiskQuotaExceeded(SubDomainDiskQuotaExceeded);
+    meta.SetSubDomainOutOfSpace(SubDomainDiskQuotaExceeded || SubDomainStorageSpaceExhausted);
     if (SubDomainStorageSpaceKnown) {
+        meta.SetSubDomainDiskQuotaExceeded(SubDomainDiskQuotaExceeded);
         meta.SetSubDomainStorageSpaceExhausted(SubDomainStorageSpaceExhausted);
     }
     SubDomainSpaceStatusDirty = false;
@@ -3354,7 +3355,7 @@ void TPartition::RunPersist() {
         && PersistRequest->Record.CmdWriteSize() == 0
         && PersistRequest->Record.CmdRenameSize() == 0;
 
-    if (haveChanges || !requestEmpty || (HasSubDomainSpaceStatus() && SubDomainSpaceStatusDirty)) {
+    if (haveChanges || !requestEmpty || SubDomainSpaceStatusDirty) {
         // EndOffset still describes the previous KV state: accepted messages may
         // already be buffered, including an incomplete multipart message at offset 0.
         const auto hasNoBufferedMessages = [](const TPartitionBlobEncoder& encoder) {
@@ -5429,22 +5430,34 @@ void TPartition::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext
     const bool quota = status.GetSubDomainDiskQuotaExceeded();
     const bool storage = status.GetSubDomainStorageSpaceExhausted();
     const bool storageKnown = status.HasSubDomainStorageSpaceExhausted();
-    const bool statusBecameKnown = storageKnown && !SubDomainStorageSpaceKnown;
-    const bool changed = SubDomainDiskQuotaExceeded != quota || SubDomainStorageSpaceExhausted != storage
-        || (quota && SubDomainStorageSpaceKnown != storageKnown);
-    SubDomainStorageSpaceKnown = storageKnown;
-    if (changed) {
+    const bool wasBlocked = IsSubDomainOutOfSpace();
+    if (!quota && !storageKnown) {
+        // A legacy clear can be a startup placeholder. Resume live writes but keep
+        // the last confirmed state for metadata writes until the balancer confirms it.
+        if (!wasBlocked) {
+            return;
+        }
+        LegacySubDomainClear = true;
+    } else {
+        // Storage field presence distinguishes a legacy combined block from a confirmed quota violation.
+        const bool changed = SubDomainDiskQuotaExceeded != quota || SubDomainStorageSpaceExhausted != storage
+            || (quota && SubDomainStorageSpaceKnown != storageKnown);
+        SubDomainStorageSpaceKnown = storageKnown;
+        if (!changed && !LegacySubDomainClear) {
+            return;
+        }
+        LegacySubDomainClear = false;
         SubDomainDiskQuotaExceeded = quota;
         SubDomainStorageSpaceExhausted = storage;
-        SubDomainSpaceStatusDirty = true;
-        LOG_I("Topic subdomain space status changed",
-            {"topicName", TopicName()},
-            {"status", status.ShortDebugString()});
+        SubDomainSpaceStatusDirty |= changed;
     }
 
-    if (InitDone && (changed || (statusBecameKnown && SubDomainSpaceStatusDirty))) {
+    LOG_I("Topic subdomain space status changed",
+        {"topicName", TopicName()},
+        {"status", status.ShortDebugString()});
+    if (InitDone) {
         ProcessTxsAndUserActs(ctx);
-        if (changed && !quota && !storage) {
+        if (wasBlocked && !IsSubDomainOutOfSpace()) {
             ProcessReserveRequests(ctx);
         }
     }

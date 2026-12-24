@@ -7,6 +7,8 @@
 
 #include "fwd.h"
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/errors.h>
+
 #include <library/cpp/yson/node/node.h>
 
 #include <util/generic/yexception.h>
@@ -282,13 +284,6 @@ private:
     TYtError Error_;
     TVector<TFailedJobInfo> FailedJobInfo_;
 };
-
-///
-/// @brief Error that is thrown when trying to read from aborted reader.
-///
-class TInputStreamAbortedError
-    : public yexception
-{ };
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -3405,6 +3405,8 @@ function changeNodeState(element, url, oldClass, newClass) {
         if (ok && (action === 'SetDown' || action === 'SetFreeze')) {
             // Polls already in flight cannot overwrite this confirmed control state.
             element.nodeStateVersion = ++nodeStateVersion;
+            var field = action === 'SetDown' ? 'down' : 'freeze';
+            $(element).attr('aria-pressed', params.get(field) === '1' ? 'true' : 'false');
         }
         $(element).addClass(ok ? newClass : oldClass);
         if (!ok) {
@@ -3466,12 +3468,21 @@ function nodeMonitoringLink(node) {
     return $('<a>', {href, text: node.Name})[0].outerHTML;
 }
 
+function updateDrainDescription(element) {
+    var description = element.inProgress ? 'Drain request in progress' : element.drainError || 'Drain this node';
+    if ($(element).hasClass('blinking')) {
+        description += '; node is draining';
+    }
+    $(element).attr('title', description);
+}
+
 function drainNode(element, nodeId) {
     if (element.inProgress) {
         return;
     }
     element.inProgress = true;
-    $(element).attr('title', 'Drain request in progress').attr('aria-disabled', 'true').css({cursor: 'progress', opacity: 0.5});
+    updateDrainDescription(element);
+    $(element).attr('aria-disabled', 'true').css({cursor: 'progress', opacity: 0.5});
     $.ajax({
         type: 'POST',
         url: '?TabletID=' + hiveId + '&node=' + nodeId + '&page=DrainNode',
@@ -3479,16 +3490,17 @@ function drainNode(element, nodeId) {
         success: function(result) {
             var status = result && result.status;
             if (status === 'OK' || status === 'SCHEDULED') {
-                $(element).attr('title', 'Drain this node');
+                delete element.drainError;
             } else {
-                $(element).attr('title', 'Drain failed (' + (status || 'unknown status') + '); click to retry');
+                element.drainError = 'Drain failed (' + (status || 'unknown status') + '); activate to retry';
             }
         },
         error: function() {
-            $(element).attr('title', 'Drain request failed; click to retry');
+            element.drainError = 'Drain request failed; activate to retry';
         },
         complete: function() {
             element.inProgress = false;
+            updateDrainDescription(element);
             $(element).removeAttr('aria-disabled').css({cursor: 'pointer', opacity: ''});
         }
     });
@@ -4054,10 +4066,10 @@ function onFreshDataLong(result, pollStateVersion, generation) {
                         + '<td></td>'
                         + '<td></td>'
                         + '<td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>'
-                        + '<td style="text-align:center"><span role="button" tabindex="0" title="Toggle node availability" onclick="toggleDown(this,' + node.Id + ')" style="cursor:pointer" class="active-mark glyphicon glyphicon-ok"></span></td>'
-                        + '<td style="text-align:center"><span role="button" tabindex="0" title="Toggle node freeze" onclick="toggleFreeze(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-play"></span></td>'
-                        + '<td style="text-align:center"><span role="button" tabindex="0" title="Kick tablets on this node" onclick="kickNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-transfer"></span></td>'
-                        + '<td style="text-align:center"><span role="button" tabindex="0" title="Drain this node" onclick="drainNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-log-out"></span></td>'
+                        + '<td style="text-align:center"><span role="button" tabindex="0" aria-label="Mark node ' + node.Id + ' down" aria-pressed="false" title="Toggle node availability" onclick="toggleDown(this,' + node.Id + ')" style="cursor:pointer" class="active-mark glyphicon glyphicon-ok"></span></td>'
+                        + '<td style="text-align:center"><span role="button" tabindex="0" aria-label="Freeze node ' + node.Id + '" aria-pressed="false" title="Toggle node freeze" onclick="toggleFreeze(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-play"></span></td>'
+                        + '<td style="text-align:center"><span role="button" tabindex="0" aria-label="Kick tablets on node ' + node.Id + '" title="Kick tablets on this node" onclick="kickNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-transfer"></span></td>'
+                        + '<td style="text-align:center"><span role="button" tabindex="0" aria-label="Drain node ' + node.Id + '" title="Drain this node" onclick="drainNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-log-out"></span></td>'
                         + '</tr>').appendTo('#node_table > tbody').get(0);
                     nodeElement.cells[1].innerHTML = nodeMonitoringLink(node);
                     nodeElement.cells[2].textContent = node.DataCenter || '';
@@ -4074,14 +4086,17 @@ function onFreshDataLong(result, pollStateVersion, generation) {
                 if (!element[0].inProgress && pollStateVersion >= (element[0].nodeStateVersion || 0)) {
                     element.toggleClass('glyphicon-ok', !node.Down);
                     element.toggleClass('glyphicon-remove', !!node.Down);
+                    element.attr('aria-pressed', node.Down ? 'true' : 'false');
                 }
                 element = $(nodeElement.cells[15].children[0]);
                 if (!element[0].inProgress && pollStateVersion >= (element[0].nodeStateVersion || 0)) {
                     element.toggleClass('glyphicon-play', !node.Freeze);
                     element.toggleClass('glyphicon-pause', !!node.Freeze);
+                    element.attr('aria-pressed', node.Freeze ? 'true' : 'false');
                 }
                 element = $(nodeElement.cells[17].children[0]);
                 element.toggleClass('blinking', !!node.Drain);
+                updateDrainDescription(element[0]);
                 if (!old_node || old_node.Name != node.Name) {
                     nodeElement.cells[1].innerHTML = nodeMonitoringLink(node);
                 }

@@ -497,6 +497,8 @@ message TFeatureFlags {
     // Enables configuring column-table TTL on DyNumber, Date32, Datetime64 and Timestamp64.
     // Existing TTL settings continue to execute when the flag is disabled.
     optional bool EnableColumnShardExtendedTtlTypes = 366 [default = false];
+    optional bool EnablePartitionMappingTableMigrationPhase1 = 432 [default = false];
+    optional bool EnablePartitionMappingTableMigrationPhase2 = 436 [default = false];
     // PersQueue cluster discovery returns only the local cluster.
     optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
     optional bool EnableGlobalReplicationAsyncIndexCommit = 439 [default = false, (RequireRestart) = true];

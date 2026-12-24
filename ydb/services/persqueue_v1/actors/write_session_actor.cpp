@@ -613,6 +613,7 @@ void TWriteSessionActor<Protocol>::Handle(TEvDescribeTopicsResponse::TPtr& ev, c
     }
     AFL_ENSURE(entry.PQGroupInfo); // checked at ProcessMetaCacheTopicResponse()
     PQGroupInfo = entry.PQGroupInfo;
+    IsServerless = entry.DomainInfo && entry.DomainInfo->IsServerless();
     const auto& config = PQGroupInfo->Description;
     Chooser = PQGroupInfo->PartitionChooser;
     AFL_ENSURE(Chooser);
@@ -642,7 +643,7 @@ void TWriteSessionActor<Protocol>::Handle(TEvDescribeTopicsResponse::TPtr& ev, c
     if (AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()) {
         const auto& tabletConfig = config.GetPQTabletConfig();
         SetupCounters(tabletConfig.GetYcCloudId(), tabletConfig.GetYdbDatabaseId(),
-                        tabletConfig.GetYdbDatabasePath(), entry.DomainInfo->IsServerless(),
+                        tabletConfig.GetYdbDatabasePath(), IsServerless,
                       tabletConfig.GetYcFolderId());
     } else {
         SetupCounters();
@@ -783,6 +784,7 @@ void TWriteSessionActor<Protocol>::CreatePartitionChooser(const TActorContext& c
                                                                                     FullConverter,
                                                                                     SourceId,
                                                                                     preferedPartition,
+                                                                                    IsServerless,
                                                                                     InitSpan.GetTraceId()));
 }
 
@@ -1045,7 +1047,7 @@ void TWriteSessionActor<Protocol>::Handle(NPQ::TEvPartitionWriter::TEvInitResult
 
     if (!result.IsSuccess()) {
         const auto& error = result.GetError();
-        if (error.Response.HasErrorCode()) {
+        if (error.Response.HasErrorCode() && error.Response.GetErrorCode() != NPersQueue::NErrorCode::OK) {
             return CloseSession("status is not ok: " + error.Response.GetErrorReason(), ConvertOldCode(error.Response.GetErrorCode()), ctx);
         } else {
             return CloseSession("error at writer init: " + error.Reason, PersQueue::ErrorCode::ERROR, ctx);

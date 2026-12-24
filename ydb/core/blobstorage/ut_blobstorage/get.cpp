@@ -234,6 +234,46 @@ Y_UNIT_TEST_SUITE(Get) {
         TestRestoreWithSlowVDisks(TBlobStorageGroupType::ErasureMirror3of4, TEvBlobStorage::EvVPut, 1);
     }
 
+    // Three VDisks lose their data one after another, each one before the previous ones have been replicated. The blob can
+    // still be restored, as a handoff VDisk keeps an extra copy of the part of the last of them.
+    Y_UNIT_TEST(ReadWithThreeVDisksNotReplicatedBlock42) {
+        const TBlobStorageGroupType type = TBlobStorageGroupType::Erasure4Plus2Block;
+        TEnvironmentSetup env({
+            .NodeCount = type.BlobSubgroupSize(),
+            .VDiskReplPausedAtStart = true,
+            .Erasure = type,
+        });
+        const TTestInfo test = InitTest(env);
+        const auto& info = test.Info;
+
+        const TString data(4096, 'x');
+        const TLogoBlobID id(1, 1, 1, 0, data.size(), 0);
+        SendPut(test, id, data, NKikimrProto::OK);
+
+        TDataPartSet parts;
+        type.SplitData((TErasureType::ECrcMode)id.CrcMode(), data, parts);
+        env.PutBlob(info->GetVDiskInSubgroup(type.TotalPartCount(), id.Hash()), TLogoBlobID(id, 3),
+            parts.Parts[2].OwnedString.ConvertToString());
+        env.WaitForSync(info, id);
+
+        const ui32 numWiped = 3;
+        for (ui32 idx = 0; idx < numWiped; ++idx) {
+            const TVDiskID vdiskId = info->GetVDiskInSubgroup(idx, id.Hash());
+            const auto [nodeId, pdiskId, vslotId] = DecomposeVDiskServiceId(info->GetActorId(vdiskId));
+            env.Wipe(nodeId, pdiskId, vslotId, vdiskId);
+            env.Sim(TDuration::Seconds(30));
+            env.WaitForSync(info, id);
+        }
+        for (ui32 idx = 0; idx < numWiped; ++idx) {
+            const TVDiskID vdiskId = info->GetVDiskInSubgroup(idx, id.Hash());
+            env.CheckBlob(info->GetActorId(vdiskId), vdiskId, TLogoBlobID(id, idx + 1),
+                parts.Parts[idx].OwnedString.ConvertToString(), NKikimrProto::NOT_YET);
+        }
+
+        SendGet(test, id, data, NKikimrProto::OK);
+        SendGet(test, id, data, NKikimrProto::OK, {}, {}, true /*mustRestoreFirst*/);
+    }
+
     // The restoring Get reads the parts from three VDisks and has to ask them for their status later, as the other VDisks are
     // slow. The connections to numFailed of these three VDisks break one by one before they answer, but no data is lost.
     void TestRestoreWithFailedStatus(ui32 numFailed, NKikimrProto::EReplyStatus expectedStatus) {

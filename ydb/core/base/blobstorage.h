@@ -1164,6 +1164,7 @@ struct TEvBlobStorage {
             , ReplicationTarget(origin.ReplicationTarget)
             , ReplicationQueues(origin.ReplicationQueues)
             , Decommission(origin.Decommission)
+            , DoNotReportIndexRestoreGetMissingBlobs(origin.DoNotReportIndexRestoreGetMissingBlobs)
             , ReaderTabletData(origin.ReaderTabletData)
             , ForceBlockTabletData(origin.ForceBlockTabletData)
         {

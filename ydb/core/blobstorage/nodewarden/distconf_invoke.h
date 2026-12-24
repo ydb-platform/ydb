@@ -110,6 +110,8 @@ namespace NKikimr::NStorage {
         void UpdateConfig(TQuery::TUpdateConfig *request);
         void CheckStaticGroupStateUpdate(const NKikimrBlobStorage::TStorageConfig& proposed) const;
         void DescendCommittedStorageConfig(const TQuery::TDescendCommittedStorageConfig& request);
+        void ValidatePublishedBridgeConfig(const NKikimrBlobStorage::TStorageConfig& config) const;
+        void PropagateDisconnectedPileConfig(TStorageConfigPtr config);
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Reassign group disk logic

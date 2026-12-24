@@ -235,6 +235,7 @@ protected:
     friend class TTxMonEvent_Events;
     friend class TTxMonEvent_NodeInfo;
     friend class TTxMonEvent_ShrinkPool;
+    friend class TTxMonEvent_UpdateResources;
     friend class TTxKillNode;
     friend class TTxLoadEverything;
     friend class TTxRestartTablet;
@@ -882,10 +883,10 @@ public:
     void UpdateCounterTabletsDeleting();
     void UpdateCounterTabletsReassigning(i64 tabletsReassigningDiff);
     void UpdateCounterShrinkRemainingHistory();
-    void OnShrinkMoveDataSent(i64 inFlight, i64 queued);
-    void OnShrinkMoveDataAnswered(i64 inFlight, i64 queued);
+    void UpdateShrinkMoveDataCounters(i64 inFlightDiff, i64 queuedDiff);
+    void OnShrinkMoveDataSent();
+    void OnShrinkMoveDataAnswered();
     void OnShrinkMoveDataRetried();
-    void OnShrinkMoveDataFinished();
     // details are appended to the "from=X to=Y" of the Moved event
     void RecordTabletMove(TInstant timestamp, const TTabletInfo& tablet, const TNodeInfo& from, const TNodeInfo& to, EHiveEventReason reason, TString details = {});
     // details is the variable part of the description, reason covers the constant part

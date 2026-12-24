@@ -384,14 +384,10 @@ namespace NBridgeTest {
     }
 
     inline void SwitchBridgePileState(TEnvironmentSetup& env, ui32 pileIndex,
-            NKikimrBridge::TClusterState::EPileState state, ui32 nodeId = 1,
-            const NKikimrBridge::TClusterState* previousState = nullptr) {
+            NKikimrBridge::TClusterState::EPileState state, ui32 nodeId = 1) {
         using TState = NKikimrBridge::TClusterState;
         const auto deadline = env.Runtime->GetClock() + TDuration::Seconds(30);
         std::optional<std::pair<ui64, TState::EPileState>> previous;
-        if (previousState) {
-            previous.emplace(previousState->GetGeneration(), previousState->GetPerPileState(pileIndex));
-        }
         for (;;) {
             const auto config = QueryStorageConfig(env, nodeId, deadline);
             const auto& current = config.GetClusterState();

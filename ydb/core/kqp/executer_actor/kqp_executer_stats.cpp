@@ -1,8 +1,10 @@
 #include "kqp_executer_stats.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/kqp/common/kqp_resolve.h>
 #include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 #include <ydb/core/protos/kqp_stats.pb.h>
+#include <ydb/core/tx/columnshard/common/portion.h>
 
 namespace NKikimr::NKqp {
 
@@ -1392,6 +1394,54 @@ void TQueryExecutionStats::AddCsScanStats(ui64 stageId, NColumnShard::TScanStats
     } else {
         cumulative.emplace(std::move(delta));
     }
+}
+
+TColumnResolverFactory TQueryExecutionStats::GetColumnResolverFactory() const {
+    return [this](ui32 stageId) {
+        const NKqpProto::TKqpPhyTable* table = nullptr;
+        const NKikimrSchemeOp::TColumnTableSchema* schema = nullptr;
+        const auto* stage = StageStats.FindPtr(stageId);
+        if (stage && TasksGraph) {
+            const auto& meta = TasksGraph->GetStageInfo(stage->StageId).Meta;
+            for (const auto& candidate : meta.Tx.Body->GetTables()) {
+                if (MakeTableId(candidate.GetId()) == meta.TableId) {
+                    table = &candidate;
+                    break;
+                }
+            }
+            if (meta.ColumnTableInfoPtr) {
+                schema = &meta.ColumnTableInfoPtr->Description.GetSchema();
+            }
+        }
+        return [table, schema](ui32 columnId) -> TStringBuf {
+            using TSpecial = NOlap::NPortion::TSpecialColumns;
+            switch (columnId) {
+                case TSpecial::SPEC_COL_DELETE_FLAG_INDEX:
+                    return TSpecial::SPEC_COL_DELETE_FLAG;
+                case TSpecial::SPEC_COL_PLAN_STEP_INDEX:
+                    return TSpecial::SPEC_COL_PLAN_STEP;
+                case TSpecial::SPEC_COL_TX_ID_INDEX:
+                    return TSpecial::SPEC_COL_TX_ID;
+                case TSpecial::SPEC_COL_WRITE_ID_INDEX:
+                    return TSpecial::SPEC_COL_WRITE_ID;
+            }
+            if (table) {
+                const auto& columns = table->GetColumns();
+                if (const auto it = columns.find(columnId); it != columns.end()) {
+                    return it->second.GetId().GetName();
+                }
+            }
+            // Sharding may use columns outside the projection of the physical query.
+            if (schema) {
+                for (const auto& column : schema->GetColumns()) {
+                    if (column.GetId() == columnId) {
+                        return column.GetName();
+                    }
+                }
+            }
+            return {};
+        };
+    };
 }
 
 void TQueryExecutionStats::UpdateNodeStats(ui32 nodeId, const NYql::NDqProto::TEvNodeState& state) {

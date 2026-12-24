@@ -7,6 +7,7 @@
 
 #include "kqp_tasks_graph.h"
 #include <ydb/core/kqp/common/simple/current_query_stats.h>
+#include <ydb/core/kqp/query_plan/query_plan.h>
 
 #include <ydb/core/protos/cs_scan_stats.pb.h>
 #include <ydb/core/protos/query_stats.pb.h>
@@ -529,6 +530,7 @@ public:
         NYql::NDqProto::EComputeState state, TDuration collectLongTaskStatsTimeout);
     void UpdateNodeStats(ui32 nodeId, const NYql::NDqProto::TEvNodeState& state);
     void AddCsScanStats(ui64 stageId, NColumnShard::TScanStats&& delta);
+    TColumnResolverFactory GetColumnResolverFactory() const;
     void ExportExecStats(NYql::NDqProto::TDqExecutionStats& stats);
     void FillStageDurationUs(NYql::NDqProto::TDqStageStats& stats);
     ui64 EstimateCollectMem();

@@ -21,21 +21,6 @@ namespace NKikimr::NKqp {
             target.Truncate(std::ranges::unique(target).begin() - target.begin());
         }
 
-        void MergeMeasurement(NColumnShard::TMeasurement& target, const NColumnShard::TMeasurement& source, bool ignoreZeroMin = false) {
-            if (!source.GetCount()) {
-                return;
-            }
-            if (!target.GetCount()) {
-                target = source;
-                return;
-            }
-            target.SetSum(target.GetSum() + source.GetSum());
-            target.SetCount(target.GetCount() + source.GetCount());
-            const auto [lower, higher] = std::minmax({target.GetMin(), source.GetMin()});
-            target.SetMin(ignoreZeroMin && lower == 0 ? higher : lower);
-            target.SetMax(std::max(target.GetMax(), source.GetMax()));
-        }
-
         template <class T>
         void MergeColumns(google::protobuf::RepeatedPtrField<T>& target, const google::protobuf::RepeatedPtrField<T>& source,
                           auto key, auto merge) {
@@ -121,6 +106,21 @@ namespace NKikimr::NKqp {
         measurement.SetSum(value);
         measurement.SetMin(value);
         measurement.SetMax(value);
+    }
+
+    void MergeMeasurement(NColumnShard::TMeasurement& target, const NColumnShard::TMeasurement& source, bool ignoreZeroMin) {
+        if (!source.GetCount()) {
+            return;
+        }
+        if (!target.GetCount()) {
+            target = source;
+            return;
+        }
+        target.SetSum(target.GetSum() + source.GetSum());
+        target.SetCount(target.GetCount() + source.GetCount());
+        const auto [lower, higher] = std::minmax({target.GetMin(), source.GetMin()});
+        target.SetMin(ignoreZeroMin && lower == 0 ? higher : lower);
+        target.SetMax(std::max(target.GetMax(), source.GetMax()));
     }
 
     void MergeStepDetails(NColumnShard::TStep& target, const NColumnShard::TStep& source) {

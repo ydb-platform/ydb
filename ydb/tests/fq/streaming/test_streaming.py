@@ -4187,7 +4187,9 @@ FROM `{table_name}`"""
 
             expected_data = ['time to work', 'time to sleep']
             self.write_stream(input, endpoint=endpoint)
-            assert self.read_stream(len(expected_data), topic_path=self.output_topic, endpoint=endpoint) == expected_data
+            assert (
+                self.read_stream(len(expected_data), topic_path=self.output_topic, endpoint=endpoint) == expected_data
+            )
 
             kikimr.ydb_client.query(f'DROP STREAMING QUERY `{query_name}`;')
 

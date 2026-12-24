@@ -1478,6 +1478,9 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
         constexpr char pqSourceName[] = "sourceName";
         CreatePqSource(pqSourceName);
 
+        const auto completed = GetCounters()->GetSubgroup("subsystem", "checkpoint_coordinator")->GetCounter("CompletedCheckpoints", true);
+        const auto initial = completed->Val();
+
         constexpr char queryName[] = "streamingQuery";
         ExecQuery(fmt::format(R"(
             CREATE STREAMING QUERY `{query_name}` AS
@@ -1495,20 +1498,16 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
                 );
                 INSERT INTO `{pq_source}`.`{output_topic}`
                     SELECT part_id || "-" || offset || "-" || value FROM $input;
-            END DO;)",
-            "query_name"_a = queryName,
-            "pq_source"_a = pqSourceName,
-            "input_topic"_a = inputTopicName,
-            "output_topic"_a = outputTopicName
-        ));
+            END DO;)", "query_name"_a = queryName, "pq_source"_a = pqSourceName, "input_topic"_a = inputTopicName,
+            "output_topic"_a = outputTopicName));
 
         CheckScriptExecutionsCount(1, 1);
-        WaitCheckpointUpdate(GetStreamingQueryCheckpointId(queryName));
-
-        WriteTopicMessages(inputTopicName, {
-            R"({"key": 1, "value": "value1"})"
+        WaitFor(TEST_OPERATION_TIMEOUT, "first streaming checkpoint", [&] {
+            return completed->Val() > initial;
         });
-        ReadTopicMessages(outputTopicName, {"0-0-value1"});
+
+        WriteTopicMessage(inputTopicName, R"({"key": 1, "value": "value1"})");
+        ReadTopicMessages(outputTopicName, { "0-0-value1" });
     }
 
     Y_UNIT_TEST_F(ReadSystemColumnsWithoutRename, TStreamingTestFixture) {

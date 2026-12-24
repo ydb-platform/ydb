@@ -23,6 +23,8 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/scheduler_cookie.h>
 
+#include <util/generic/size_literals.h>
+
 #include <optional>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::SYSTEM_VIEWS
@@ -209,7 +211,7 @@ public:
 private:
     void HandleScanTimeout() {
         if (WaitingForAckSince && *WaitingForAckSince < ScanDeadline) {
-            // No timer is needed while the reader is paused. The next positive ACK rearms it.
+            // No timer is needed while the reader is paused. Resume it with the next page.
             RearmTimeoutOnAck = true;
             return;
         }
@@ -267,7 +269,7 @@ private:
         }
 
         if (AckReceived) {
-            StartScan();
+            OnAck(FreeSpace);
         }
     }
 
@@ -466,7 +468,16 @@ private:
     }
 
     void Handle(NKqp::TEvKqpCompute::TEvScanDataAck::TPtr& ev) {
-        FreeSpace = ev->Get()->FreeSpace;
+        OnAck(ev->Get()->FreeSpace);
+    }
+
+    void OnAck(ui64 bytes) {
+        // ReadColumns sends ACK(0) for every page. Once a reader advertises
+        // a byte budget, zero means its buffer is full.
+        if (bytes) {
+            UsesByteCredit = true;
+        }
+        FreeSpace = UsesByteCredit ? bytes : 1_KB;
         if (FreeSpace && WaitingForAckSince) {
             const auto now = TActivationContext::Monotonic();
             ScanDeadline += now - *WaitingForAckSince;
@@ -644,6 +655,7 @@ private:
 
     TMonotonic ScanDeadline;
     std::optional<TMonotonic> WaitingForAckSince;
+    bool UsesByteCredit = false;
     bool RearmTimeoutOnAck = false;
     ui32 NodesTotal = 0;
     ui32 NodesSucceeded = 0;

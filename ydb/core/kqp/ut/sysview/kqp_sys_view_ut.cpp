@@ -5,12 +5,14 @@
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/writer/json.h>
 
+#include <algorithm>
 #include <map>
 #include <optional>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <util/generic/scope.h>
+#include <util/generic/size_literals.h>
 #include <util/system/getpid.h>
 #include <ydb/core/sys_view/service/query_history.h>
 #include <ydb/core/sys_view/scan_factory/scan_factory.h>
@@ -1969,15 +1971,58 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         TString Buffer;
     };
 
+    static auto MakeReadColumnsClient(TKikimrRunner& kikimr) {
+        auto* formats = const_cast<TFormatFactory*>(kikimr.GetTestServer().GetRuntime()->GetAppData().FormatFactory);
+        UNIT_ASSERT(formats);
+        formats->RegisterBlockBuilder(std::make_unique<TByteCountingBlockBuilder>(), "clickhouse_native");
+
+        auto channel = grpc::CreateChannel(kikimr.GetEndpoint(), grpc::InsecureChannelCredentials());
+        auto stub = Ydb::ClickhouseInternal::V1::ClickhouseInternalService::NewStub(channel);
+        return [&kikimr, stub = std::move(stub)](const Ydb::ClickhouseInternal::ScanRequest& request) {
+            grpc::ClientContext context;
+            context.AddMetadata("x-ydb-database", "/Root");
+            Ydb::ClickhouseInternal::ScanResponse response;
+            const auto status = kikimr.RunCall([&] { return stub->Scan(&context, request, &response); });
+            UNIT_ASSERT_C(status.ok(), status.error_message());
+            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS,
+                response.operation().DebugString());
+            Ydb::ClickhouseInternal::ScanResult scan;
+            UNIT_ASSERT(response.operation().result().UnpackTo(&scan));
+            UNIT_ASSERT(!scan.blocks().empty());
+            return scan;
+        };
+    }
+
+    Y_UNIT_TEST(ReadColumnsSystemViewKeyPrefix) {
+        TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false));
+        auto read = MakeReadColumnsClient(kikimr);
+        Ydb::ClickhouseInternal::ScanRequest request;
+        request.set_table("/Root/.sys/hive_tablets");
+        request.add_columns("TabletId");
+        request.set_max_rows(1);
+
+        // Use the first TabletId as a prefix of (TabletId, FollowerId).
+        const auto first = read(request);
+        UNIT_ASSERT(!first.last_key().empty());
+        const auto tablet = TSerializedCellVec::ExtractCell(first.last_key(), 0);
+        request.set_from_key(TSerializedCellVec::Serialize({tablet}));
+        request.set_from_key_inclusive(true);
+        const auto inclusive = read(request);
+        UNIT_ASSERT_VALUES_EQUAL(inclusive.last_key(), first.last_key());
+
+        request.set_from_key_inclusive(false);
+        const auto exclusive = read(request);
+        UNIT_ASSERT(!exclusive.last_key().empty());
+        const auto next = TSerializedCellVec::ExtractCell(exclusive.last_key(), 0);
+        UNIT_ASSERT(next.AsValue<ui64>() > tablet.AsValue<ui64>());
+    }
+
     Y_UNIT_TEST(CompileCacheReadColumnsScanPages) {
-        // ClickhouseInternal.Scan acknowledges with its byte budget instead of zero
-        // credit, so the scanner keeps fetching pages until the view is exhausted.
+        // ClickhouseInternal.Scan sends ACK(0) initially and between pages.
         TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         runtime.GetAppData().FeatureFlags.SetEnableCompileCacheView(true);
-        auto* formats = const_cast<TFormatFactory*>(runtime.GetAppData().FormatFactory);
-        UNIT_ASSERT(formats);
-        formats->RegisterBlockBuilder(std::make_unique<TByteCountingBlockBuilder>(), "clickhouse_native");
+        auto scanColumns = MakeReadColumnsClient(kikimr);
         auto client = kikimr.GetTableClient();
         auto session = kikimr.RunCall([&] {
             return client.CreateSession().GetValueSync();
@@ -1986,7 +2031,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
 
         const TString probe = "read_columns_probe";
         const TString padding(1_KB, 'x');
-        const ui32 queries = 16;
+        const ui32 queries = 102;
         for (ui32 i = 0; i < queries; ++i) {
             auto populated = kikimr.RunCall([&] {
                 return session.GetSession().ExecuteDataQuery(
@@ -1996,7 +2041,6 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
             UNIT_ASSERT_C(populated.IsSuccess(), populated.GetIssues().ToString());
         }
 
-        const ui64 maxBytes = 4000;
         TVector<ui64> pageBudgets;
         const auto requestObserver = runtime.AddObserver<TEvKqp::TEvListQueryCacheQueriesRequest>(
             [&](TEvKqp::TEvListQueryCacheQueriesRequest::TPtr& ev) {
@@ -2012,48 +2056,52 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
 
         Ydb::ClickhouseInternal::ScanRequest request;
         request.set_table("/Root/.sys/compile_cache_queries");
-        request.add_columns("NodeId");
         request.add_columns("QueryId");
-        auto channel = grpc::CreateChannel(kikimr.GetEndpoint(), grpc::InsecureChannelCredentials());
-        auto stub = Ydb::ClickhouseInternal::V1::ClickhouseInternalService::NewStub(channel);
         auto read = [&] {
-            grpc::ClientContext context;
-            context.AddMetadata("x-ydb-database", "/Root");
-            Ydb::ClickhouseInternal::ScanResponse response;
-            const auto status = kikimr.RunCall([&] { return stub->Scan(&context, request, &response); });
-            UNIT_ASSERT_C(status.ok(), status.error_message());
-            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS,
-                response.operation().DebugString());
-            Ydb::ClickhouseInternal::ScanResult scan;
-            UNIT_ASSERT(response.operation().result().UnpackTo(&scan));
-            UNIT_ASSERT(!scan.blocks().empty());
+            pageBudgets.clear();
+            listedProbes = 0;
+            auto scan = scanColumns(request);
+            UNIT_ASSERT(!pageBudgets.empty());
+            for (ui64 budget : pageBudgets) {
+                UNIT_ASSERT_VALUES_EQUAL(budget, 1_KB);
+            }
             return scan;
         };
 
-        // Every cached probe reached the RPC across several pages, each bounded by the budget.
-        request.set_max_bytes(maxBytes);
+        // The lower bound is a NodeId prefix. The upper bound includes all
+        // hex query IDs on the local node, even though both bounds are exclusive.
+        const ui32 nodeId = runtime.GetNodeId(0);
+        request.set_from_key(TSerializedCellVec::Serialize({TCell::Make<ui32>(nodeId - 1)}));
+        request.set_to_key(TSerializedCellVec::Serialize({TCell::Make(nodeId), TCell("z", 1)}));
         const auto scan = read();
         UNIT_ASSERT_C(scan.eos(), scan.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(listedProbes, queries);
-        UNIT_ASSERT_C(pageBudgets.size() >= 2, pageBudgets.size());
-        for (ui64 budget : pageBudgets) {
-            UNIT_ASSERT_C(budget > 0 && budget <= maxBytes, budget);
-        }
+        UNIT_ASSERT(std::count(scan.blocks(0).begin(), scan.blocks(0).end(), '\n') >= queries);
 
-        // Each probe exceeds 1 KiB. Resume after the first row and check that
-        // the next RPC reduces its credit as it consumes the two requested rows.
+        // Query IDs fit in 10,001 bytes, so the row limit must stop this scan.
+        request.set_max_rows(101);
+        request.set_max_bytes(10001);
+        const auto rows = read();
+        UNIT_ASSERT(!rows.eos());
+        UNIT_ASSERT_VALUES_EQUAL(std::count(rows.blocks(0).begin(), rows.blocks(0).end(), '\n'), 101);
+
+        request.clear_max_rows();
+        request.set_max_bytes(64_KB);
+        request.add_columns("Query");
+        const auto bytes = read();
+        UNIT_ASSERT(!bytes.eos());
+        UNIT_ASSERT(bytes.blocks(0).size() >= 64_KB);
+        // The byte limit is checked after adding a complete row.
+        UNIT_ASSERT(bytes.blocks(0).size() < 64_KB + 2_KB);
+
+        // Each padded probe needs its own page, including on a resumed read.
         request.clear_max_bytes();
-        for (ui32 maxRows : {1u, 2u}) {
-            request.set_max_rows(maxRows);
-            pageBudgets.clear();
-            listedProbes = 0;
+        request.set_max_rows(1);
+        for (ui32 i = 0; i < 2; ++i) {
             const auto page = read();
             UNIT_ASSERT(!page.eos());
-            UNIT_ASSERT_VALUES_EQUAL(listedProbes, maxRows);
-            UNIT_ASSERT_VALUES_EQUAL(pageBudgets.size(), maxRows);
-            for (ui32 i = 0; i < maxRows; ++i) {
-                UNIT_ASSERT_VALUES_EQUAL(pageBudgets[i], (maxRows - i) * 1_KB);
-            }
+            UNIT_ASSERT_VALUES_EQUAL(listedProbes, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(pageBudgets.size(), 1u);
             UNIT_ASSERT(page.last_key() != request.from_key());
             request.set_from_key(page.last_key());
         }

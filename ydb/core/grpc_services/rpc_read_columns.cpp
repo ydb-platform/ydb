@@ -16,10 +16,7 @@
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/public/api/protos/ydb_clickhouse_internal.pb.h>
 
-#include <util/generic/size_literals.h>
 #include <util/string/vector.h>
-
-#include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::RPC_REQUEST
 
@@ -70,7 +67,6 @@ private:
     ui32 ShardReplyCount;
 
     TActorId SysViewScanActor;
-    bool IsCompileCacheScan = false;
     std::unique_ptr<IBlockBuilder> BlockBuilder;
     TVector<NScheme::TTypeInfo> ValueColumnTypes;
     ui64 SysViewMaxRows;
@@ -247,18 +243,6 @@ private:
         }
     }
 
-    void AckSystemView(const NActors::TActorContext& ctx, const TActorId& recipient) const {
-        ui64 credit = 0;
-        if (IsCompileCacheScan) {
-            // The compile cache scanner pauses on zero credit. ACKs carry only bytes,
-            // so budget its former 1 KiB fallback per remaining row.
-            const ui64 rowsLeft = SysViewMaxRows - SysViewRowsReceived;
-            const ui64 bytesLeft = SysViewMaxBytes - BlockBuilder->Bytes();
-            credit = std::min(bytesLeft, rowsLeft * 1_KB);
-        }
-        ctx.Send(recipient, NActors::NewEvent<NKqp::TEvKqpCompute::TEvScanDataAck>(credit));
-    }
-
     void ScanSystemView(const NActors::TActorContext& ctx) {
         if (SnapshotId) {
             Request->RaiseIssue(
@@ -269,11 +253,12 @@ private:
 
         const auto proto = GetProtoRequest();
 
-        if (auto maxRows = proto->max_rows(); maxRows && maxRows <= 100)
-            SysViewMaxRows = maxRows;
-
-        if (auto maxBytes = proto->max_bytes(); maxBytes && maxBytes <= 10000)
-            SysViewMaxBytes = maxBytes;
+        if (const auto maxRows = proto->max_rows()) {
+            SysViewMaxRows = Min<ui64>(maxRows, SysViewMaxRows);
+        }
+        if (const auto maxBytes = proto->max_bytes()) {
+            SysViewMaxBytes = Min<ui64>(maxBytes, SysViewMaxBytes);
+        }
 
         // List of columns requested by user
         TVector<std::pair<TString, NScheme::TTypeInfo>> valueColumnNamesAndTypes;
@@ -360,11 +345,9 @@ private:
                                       ctx);
             }
 
-            IsCompileCacheScan = sysViewInfo
-                ? sysViewInfo->GetType() == NKikimrSysView::ECompileCacheQueries
-                : entry.TableId.SysViewInfo == "compile_cache_queries";
             SysViewScanActor = ctx.Register(tableScanActor.Release());
-            AckSystemView(ctx, SysViewScanActor);
+
+            ctx.Send(SysViewScanActor, NActors::NewEvent<NKqp::TEvKqpCompute::TEvScanDataAck>(0));
         }
 
         TBase::Become(&TThis::StateSysViewScan);
@@ -433,11 +416,10 @@ private:
             TDbTupleRef rowKey(KeyColumnTypes.data(), row.data(), keyColumnCount);
 
             if (!skippedBeforeMinKey) {
-                int cmp = CompareTypedCellVectors(MinKey.GetCells().data(), rowKey.Cells().data(),
-                                                  KeyColumnTypes.data(),
-                                                  MinKey.GetCells().size(), rowKey.Cells().size());
-
-                // Skip rows before MinKey just in case (because currently sys view scan ignores key range)
+                // Some system views ignore the range. A partial from_key applies to the whole prefix.
+                const auto from = MinKey.GetCells();
+                const int cmp = CompareTypedCellVectors(from.data(), rowKey.Cells().data(),
+                                                        KeyColumnTypes.data(), from.size());
                 if (cmp > 0 || (cmp == 0 && !MinKeyInclusive)) {
                     YDB_LOG_DEBUG_CTX(ctx, "Skipped rows by sys view scan");
                     continue;
@@ -461,10 +443,6 @@ private:
                 SysViewRowsReceived >= SysViewMaxRows ||
                 BlockBuilder->Bytes() >= SysViewMaxBytes;
 
-        if (!done || !IsCompileCacheScan) {
-            AckSystemView(ctx, ev->Sender);
-        }
-
         if (done) {
             TString buffer = BlockBuilder->Finish();
             buffer.resize(BlockBuilder->Bytes());
@@ -475,6 +453,8 @@ private:
             Result.set_eos(ev->Get()->Finished && rowsExtracted == ev->Get()->Rows.size());
             return ReplySuccess(ctx);
         }
+
+        ctx.Send(ev->Sender, NActors::NewEvent<NKqp::TEvKqpCompute::TEvScanDataAck>(0));
     }
 
     void Handle(NKqp::TEvKqpCompute::TEvScanError::TPtr& ev, const TActorContext& ctx) {

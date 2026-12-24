@@ -1,0 +1,21 @@
+$rows = YQL::Self(AsAtom('0'));
+
+$windows = YQL::HoppingCore(
+    YQL::Iterator($rows),
+    ($row) -> ($row.time),
+    Interval('PT0.000002S'),
+    Interval('PT0.000004S'),
+    Interval('PT0S'),
+    ($row) -> ($row),
+    ($row, $state) -> ($row),
+    ($state) -> ($state),
+    ($state) -> ($state),
+    ($left, $right) -> ($left),
+    ($state, $time) -> ($state)
+);
+
+SELECT
+    time AS value
+FROM
+    AS_TABLE(YQL::ForwardList($windows))
+;

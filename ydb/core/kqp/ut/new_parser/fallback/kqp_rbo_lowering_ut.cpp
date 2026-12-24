@@ -91,6 +91,19 @@ struct TFixture : NTests::TIdTestContext {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpNewYqlRboLowering) {
+    Y_UNIT_TEST(ComputedAsTableSources) {
+        for (const TString sql : {
+                "SELECT r.id FROM AS_TABLE(ListMap(ListFromRange(1, 4), ($i) -> { RETURN AsStruct($i AS id); })) AS r;",
+                "$rows = ListMap(ListFromRange(1, 1), ($i) -> { RETURN AsStruct($i AS id); }); SELECT * FROM AS_TABLE($rows);",
+                "INSERT INTO t SELECT id, 'x' AS value, id AS a FROM AS_TABLE(ListMap(ListFromRange(1, 4), "
+                    "($i) -> { RETURN AsStruct($i AS id); }));"}) {
+            TFixture f;
+            const auto root = f.Run(sql);
+            UNIT_ASSERT(root);
+            UNIT_ASSERT(f.Lower());
+        }
+    }
+
     Y_UNIT_TEST(SequenceDefaultsAreWriteOperators) {
         TFixture f;
         f.SequenceKey = true;
@@ -379,6 +392,22 @@ Y_UNIT_TEST_SUITE(KqpNewYqlRboLowering) {
         for (const TString sql : {"SELECT MIN_BY(value, id) FROM t;", "SELECT MAX_BY(id, value) FROM t;"}) {
             TFixture f;
             UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run(sql), TNewYqlParserFallback, "unsupported RBO aggregation traits");
+        }
+    }
+
+    Y_UNIT_TEST(SetPresentationHintsFollowOuterSort) {
+        for (const TString op : {"UNION ALL", "UNION", "INTERSECT", "EXCEPT"}) {
+            for (const bool sorted : {false, true}) {
+                TFixture f;
+                auto root = f.Run("SELECT value AS z, id AS a FROM t " + op
+                    + " SELECT value AS z, id AS a FROM t" + (sorted ? " ORDER BY a;" : ";"));
+                const auto& columns = root->GetColumns().Items();
+                UNIT_ASSERT_VALUES_EQUAL(columns.size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(columns[0].second, "z");
+                UNIT_ASSERT_VALUES_EQUAL(columns[1].second, "a");
+                UNIT_ASSERT_VALUES_EQUAL(root->GetQueryColumns(),
+                    sorted ? TVector<TString>{} : (TVector<TString>{"z", "a"}));
+            }
         }
     }
 

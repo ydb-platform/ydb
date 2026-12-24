@@ -55,13 +55,11 @@ namespace NKikimr::NBsController {
         std::optional<TString> PendingYamlConfig;
         bool AllowUnknownFields = false;
         bool IsDryRun = false;
-        std::optional<std::optional<TString>> PendingStorageYamlConfig;
         std::optional<ui64> ExpectedYamlConfigVersion;
 
         struct TPendingCommitState {
-            std::optional<TYamlConfig> YamlConfig;
-            std::optional<NKikimrBlobStorage::TStorageConfig> StorageConfig;
-            std::optional<ui64> ExpectedStorageYamlConfigVersion;
+            TYamlConfig YamlConfig;
+            NKikimrBlobStorage::TStorageConfig StorageConfig;
         };
         std::optional<TPendingCommitState> PendingCommitState;
 

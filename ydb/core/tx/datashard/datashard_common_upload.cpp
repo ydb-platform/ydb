@@ -4,6 +4,8 @@
 
 #include <ydb/library/aclib/user_context.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr::NDataShard {
 
 TString CheckUploadKeySizeLimit(TConstArrayRef<TCell> keys) {
@@ -27,6 +29,35 @@ TString CheckUploadValueSizeLimit(TConstArrayRef<TCell> values) {
     }
     return {};
 }
+
+namespace {
+
+bool OnlyBuildingOrdinaryColumns(const TUserTable& table, const google::protobuf::RepeatedField<ui32>& columnIds) {
+    if (columnIds.empty()) {
+        return false;
+    }
+
+    for (const auto id : columnIds) {
+        const auto* column = table.Columns.FindPtr(id);
+        if (!column || !column->IsBuildInProgress || column->IsStoredGenerated) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool AllStoredColumnsProvided(const TUserTable& table, const google::protobuf::RepeatedField<ui32>& columnIds) {
+    for (const auto& [id, column] : table.Columns) {
+        if (column.IsStoredGenerated && !IsIn(columnIds, id)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+} // namespace
 
 template <typename TEvRequest, typename TEvResponse>
 TCommonUploadOps<TEvRequest, TEvResponse>::TCommonUploadOps(typename TEvRequest::TPtr& ev, bool breakLocks, bool collectChanges)
@@ -107,6 +138,17 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
         return true;
     }
 
+    if (record.GetRequireNoActiveColumnBuild()) {
+        const auto buildingColumn = FindIf(tableInfo.Columns.begin(), tableInfo.Columns.end(), [](const auto& item) {
+            return item.second.IsBuildInProgress;
+        });
+        if (buildingColumn != tableInfo.Columns.end()) {
+            SetError(NKikimrTxDataShard::TError::SCHEME_ERROR,
+                TStringBuilder() << "ImportData is unavailable while column " << buildingColumn->second.Name << " is being built");
+            return true;
+        }
+    }
+
     if (record.GetSchemaVersion() && tableInfo.GetTableSchemaVersion() &&
         record.GetSchemaVersion() != tableInfo.GetTableSchemaVersion())
     {
@@ -149,6 +191,18 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
     }
 
     const ui32 writeTableId = writeToTableShadow && shadowTableId ? shadowTableId : localTableId;
+
+    if (!fillIfUnset && writeTableId == localTableId) {
+        const auto& valueIds = record.GetRowScheme().GetValueColumnIds();
+        const bool defaultBackfill = upsertIfExists && OnlyBuildingOrdinaryColumns(tableInfo, valueIds);
+        if (!defaultBackfill && !AllStoredColumnsProvided(tableInfo, valueIds)) {
+            // A raw upload does not evaluate generated expressions. Raw imports may
+            // omit the schema version, so enforce this against the live table.
+            SetError(NKikimrTxDataShard::TError::SCHEME_ERROR,
+                "Upload requires values for all STORED generated columns");
+            return true;
+        }
+    }
 
     if constexpr (std::is_same_v<TEvRequest, TEvDataShard::TEvUploadRowsRequest>) {
         if (record.HasFencedRows()) {

@@ -1,0 +1,5 @@
+SELECT
+    AsTuple(index, AsTuple(2L)) AS value
+FROM
+    Input
+;

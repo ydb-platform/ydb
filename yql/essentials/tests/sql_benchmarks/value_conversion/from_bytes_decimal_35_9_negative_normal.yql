@@ -1,0 +1,5 @@
+SELECT
+    FromBytes(operand, Decimal(35, 9)) AS result
+FROM
+    Input
+;

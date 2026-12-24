@@ -1,4 +1,5 @@
 #include "settings.h"
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
@@ -7,14 +8,14 @@ ui32 GetMaxDenseEncodingVersion() {
 }
 
 TEncodingParams TEncodingParams::FromVersion(const ui32 version) {
-    YDB_LOG_VERIFY(version && version <= GetMaxDenseEncodingVersion(),
+    YDB_LOG_VERIFY_OR_THROW(version && version <= GetMaxDenseEncodingVersion(),
         {"version", version});
     return TEncodingParams{ .UseDenseEncoder = true };
 }
 
 TSettings::TColumnsDistributor::EColumnType TSettings::TColumnsDistributor::TakeAndDetect(const ui64 columnSize, const ui32 columnValuesCount) {
     if (!!PredSize) {
-        YDB_LOG_VERIFY(columnSize <= *PredSize,
+        YDB_LOG_VERIFY_OR_THROW(columnSize <= *PredSize,
             {"col", columnSize},
             {"pred", PredSize});
     }
@@ -22,7 +23,7 @@ TSettings::TColumnsDistributor::EColumnType TSettings::TColumnsDistributor::Take
     if (Settings.GetColumnsLimit() <= SeparatedCount) {
         return EColumnType::Other;
     }
-    YDB_LOG_VERIFY(SumSize >= CurrentColumnsSize,
+    YDB_LOG_VERIFY_OR_THROW(SumSize >= CurrentColumnsSize,
         {"sum", SumSize},
         {"columns", CurrentColumnsSize});
     if (!SumSize || 1.0 * CurrentColumnsSize / SumSize < 1 - Settings.GetOthersAllowedFraction()) {

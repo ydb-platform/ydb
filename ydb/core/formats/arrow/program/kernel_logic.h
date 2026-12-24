@@ -10,6 +10,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/function.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/kernel.h>
 #include <yql/essentials/core/arrow_kernels/request/request.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 
@@ -63,6 +64,9 @@ public:
     }
 
     virtual bool IsBoolInResult() const = 0;
+    virtual bool IsResultNonNullableForNonNullableInputs() const {
+        return false;
+    }
     std::optional<TIndexCheckOperation> GetIndexCheckerOperation() const {
         return DoGetIndexCheckerOperation();
     }
@@ -317,7 +321,7 @@ public:
             {
                 using enum TIndexCheckOperation::EOperation;
 
-                YDB_LOG_VERIFY(op == Less || op == LessOrEqual ||
+                YDB_LOG_VERIFY_OR_THROW(op == Less || op == LessOrEqual ||
                     op == Greater || op == GreaterOrEqual || op == Equals);
             }
 
@@ -333,7 +337,7 @@ public:
                 case TIndexCheckOperation::EOperation::GreaterOrEqual:
                     return (ui32)NYql::TKernelRequestBuilder::EBinaryOp::GreaterOrEqual;
                 default:
-                    YDB_LOG_VERIFY(false);
+                    YDB_LOG_VERIFY_OR_THROW(false);
             }
         }()),
           IsSimpleFunction(isSimpleFunction)
@@ -346,6 +350,10 @@ public:
 
     virtual bool IsBoolInResult() const override {
         return !IsSimpleFunction;
+    }
+
+    bool IsResultNonNullableForNonNullableInputs() const override {
+        return true;
     }
 };
 

@@ -79,7 +79,7 @@ class TFakeTabletHugeBlobChannelActor : public NActors::TActorBootstrapped<TFake
 
     void Handle(TEvents::TEvCompleted::TPtr &ev, const TActorContext &ctx) {
         Y_UNUSED(ev);
-        ctx.Schedule(WaitTime, new TEvents::TEvWakeup());
+        ctx.Schedule(WaitTime, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Timeout(const TActorContext &ctx) {

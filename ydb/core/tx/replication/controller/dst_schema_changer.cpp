@@ -2,6 +2,7 @@
 
 #include "logging.h"
 #include "private_events.h"
+#include "replication.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
@@ -18,6 +19,7 @@
 #include <util/stream/output.h>
 
 #include <algorithm>
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -94,6 +96,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
     }
 
     void Handle(TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved::TPtr& ev) {
+        if (ReplacedTxId && ev->Get()->TxId == ReplacedTxId) {
+            return Error(NKikimrScheme::StatusSchemeError, "recovered transaction id was not replaced");
+        }
         TxId = ev->Get()->TxId;
         ProposeAlter();
     }
@@ -368,7 +373,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         }
 
         TString dropped;
+        bool recoveredBuildPresent = false; // its build may hold the table snapshot: one build per barrier
         for (const auto& index : current.GetTableIndexes()) {
+            recoveredBuildPresent |= RecoveredBuildIndex && index.GetName() == RecoveredBuildIndex;
             const auto it = desired.find(index.GetName());
             if (it == desired.end()) {
                 if (dropped) {
@@ -396,9 +403,38 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             desired.erase(it);
         }
 
+        const bool skipUnsupported = SchemaSync && !FailsReplicationOnObjectError();
+        const bool syncIndexSupported = GlobalConsistency || AppData()->FeatureFlags.GetEnableAsyncReplicationRowSyncIndex();
         const NKikimrReplication::TSchemaChange::TIndex* added = nullptr;
         for (const auto& [name, index] : desired) {
+            if (CancelledIndexes.contains(name)) {
+                NotReplicatedIndexes.push_back({name, TString(IndexBuildCancelledReason)});
+                continue;
+            }
+
             if (index->GetType() == "GlobalSync") {
+                // schema sync skips a sync index this consistency cannot build
+                // after a recovered tx keep a recorded index deferred, unless that tx was saved for its build
+                const bool recorded = RecoveredTxWaited && RecordedNotReplicatedIndexes.contains(name)
+                    && name != RecoveredBuildIndex;
+                if (skipUnsupported && !syncIndexSupported) {
+                    NotReplicatedIndexes.push_back({name, "ADD SYNC INDEX replication requires global consistency"});
+                    continue;
+                }
+                if (skipUnsupported && recorded) {
+                    NotReplicatedIndexes.push_back({name, "ADD SYNC INDEX was left out of an earlier schema change"});
+                    continue;
+                }
+                if (skipUnsupported && recoveredBuildPresent) {
+                    NotReplicatedIndexes.push_back({name, "ADD SYNC INDEX waits for another index build"});
+                    continue;
+                }
+                if (skipUnsupported && (added || dropped || HasTableChanges() || DeferredSyncIndexes.contains(name))) {
+                    // e.g. skipped before the row sync index flag: the other changes go on without it
+                    DeferredSyncIndexes.insert(name);
+                    NotReplicatedIndexes.push_back({name, "ADD SYNC INDEX combined with other schema changes is not replicated"});
+                    continue;
+                }
                 if (added || dropped || HasTableChanges()) {
                     error = "combined ADD INDEX and other schema changes are not supported";
                     return false;
@@ -412,16 +448,19 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             // Keep the same filtering as initial destination creation. An
             // index excluded there does not become an ADD on a later snapshot.
             const bool asyncReplication = AppData()->FeatureFlags.GetEnableAsyncIndexReplication();
-            if (type == "GlobalUnique" || (type == "GlobalAsync" && asyncReplication)) {
+            // schema sync skips the index instead of failing the whole replication
+            if (!skipUnsupported && (type == "GlobalUnique" || (type == "GlobalAsync" && asyncReplication))) {
                 error = TStringBuilder() << "ADD INDEX replication is not supported: " << name;
                 return false;
             }
 
-            NotReplicatedIndexes.push_back(name);
+            NotReplicatedIndexes.push_back({name, type == "GlobalAsync" && !asyncReplication
+                ? TString("Async index replication is not enabled")
+                : TString(TStringBuilder() << "ADD INDEX of type " << type << " is not replicated")});
         }
 
         if (added) {
-            if (!GlobalConsistency && !AppData()->FeatureFlags.GetEnableAsyncReplicationRowSyncIndex()) {
+            if (!syncIndexSupported) {
                 error = "ADD SYNC INDEX replication requires global consistency";
                 return false;
             }
@@ -557,7 +596,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             // before all destination shards finish ProposedWaitParts. The
             // persisted TxId may still own an in-flight DDL after recovery.
             // A fresh TxId that was never proposed has nothing to wait for.
-            if (!AlterCompletionConfirmed && (StartedWithTxId || MayHaveProposedTxId)) {
+            if (!AlterCompletionConfirmed && (MayHaveProposedTxId || (StartedWithTxId && !RecoveredTxWaited))) {
                 return SubscribeTx(TxId);
             }
 
@@ -576,11 +615,23 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             return PassAway();
         }
 
-        if (!TxId) {
+        if (StartedWithTxId && !MayHaveProposedTxId && !RecoveredTxWaited && Alter.HasInitiateIndexBuild()
+            && SchemaSync && !FailsReplicationOnObjectError())
+        {
+            // never propose an index build under a recovered id that may still own another DDL
+            WaitingRecoveredTx = true;
+            return SubscribeTx(TxId);
+        }
+
+        if (!TxId || (RecoveredTxWaited && !MayHaveProposedTxId && Alter.HasInitiateIndexBuild())) {
             // A no-op description must not leave an unproposed transaction id
             // in durable barrier state: recovery would wait for it forever.
-            TxId = AllocatedTxId;
-            Send(Parent, new TEvPrivate::TEvSchemaChangeDstAlterTxId(ReplicationId, TargetId, TxId));
+            auto ev = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterTxId>(ReplicationId, TargetId, AllocatedTxId);
+            ev->ReplacedTxId = ReplacedTxId = TxId; // the build gets a fresh id, never the recovered one
+            if (Alter.HasInitiateIndexBuild()) {
+                ev->BuildIndex = Alter.GetInitiateIndexBuild().GetIndex().GetName();
+            }
+            Send(Parent, ev.Release());
             Become(&TThis::StatePersistTxId);
             return;
         }
@@ -653,6 +704,11 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 "SchemeShard completed an unexpected transaction id");
         }
 
+        if (std::exchange(WaitingRecoveredTx, false)) {
+            RecoveredTxWaited = true;
+            return DescribeDst();
+        }
+
         AlterCompletionConfirmed = true;
         // Re-describe before releasing workers. This makes replay after a
         // controller restart safe and catches an ambiguous completion result.
@@ -681,7 +737,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
     void Success() {
         auto result = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterResult>(ReplicationId, TargetId, TxId);
         result->NotReplicatedIndexes = std::move(NotReplicatedIndexes);
-        Sort(result->NotReplicatedIndexes);
+        SortBy(result->NotReplicatedIndexes, [](const auto& index) { return index.SrcPath; });
         Send(Parent, result.Release());
         PassAway();
     }
@@ -728,9 +784,13 @@ public:
         , TxId(settings.TxId)
         , StopBeforeTableChange(settings.StopBeforeTableChange)
         , GlobalConsistency(settings.GlobalConsistency)
+        , SchemaSync(settings.SchemaSync)
         , ReadyIndex(settings.IndexName)
         , SnapshotTxId(settings.SnapshotTxId)
         , CancelIndex(settings.CancelIndex)
+        , CancelledIndexes(settings.CancelledIndexes)
+        , RecordedNotReplicatedIndexes(settings.NotReplicatedIndexes)
+        , RecoveredBuildIndex(settings.TxId ? settings.RecoveredBuildIndex : TString()) // a name without its tx id is stale
         , StartedWithTxId(settings.TxId != 0)
     {
     }
@@ -764,13 +824,21 @@ private:
     ui64 AllocatedTxId = 0;
     const bool StopBeforeTableChange;
     const bool GlobalConsistency;
+    const bool SchemaSync;
     const TString ReadyIndex;
     const ui64 SnapshotTxId;
     const bool CancelIndex;
+    const THashSet<TString> CancelledIndexes;
+    const THashSet<TString> RecordedNotReplicatedIndexes;
+    const TString RecoveredBuildIndex;
     const bool StartedWithTxId;
     bool MayHaveProposedTxId = false;
     bool AlterCompletionConfirmed = false;
-    TVector<TString> NotReplicatedIndexes;
+    bool WaitingRecoveredTx = false;
+    bool RecoveredTxWaited = false;
+    ui64 ReplacedTxId = 0;
+    TVector<TNotReplicatedObject> NotReplicatedIndexes;
+    THashSet<TString> DeferredSyncIndexes; // left out of this alter, also on its re-describes
     TActorId PipeCache;
     NKikimrSchemeOp::TModifyScheme Alter;
     static constexpr auto RetryInterval = TDuration::Seconds(10);

@@ -10,6 +10,7 @@ ENDIF()
 PEERDIR(
     ydb/core/persqueue/events
     ydb/core/tx/replication/ut_helpers
+    ydb/public/sdk/cpp/src/client/draft
     library/cpp/testing/unittest
 )
 

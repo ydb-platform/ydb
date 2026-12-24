@@ -10,6 +10,7 @@ SDK defaults are used unchanged.
 """
 
 import inspect
+from contextvars import ContextVar
 import os
 from typing import Optional, Callable
 import ydb
@@ -17,6 +18,9 @@ from .publish_metrics import get_metrics_collector
 
 # Enable with: YDB_STRESS_EXTENDED_RETRIES=1
 EXTENDED_RETRIES_ENV = "YDB_STRESS_EXTENDED_RETRIES"
+
+# Only threads managed by run_thread_workloads set this. The owner's cleanup runs outside it.
+worker_stop = ContextVar("worker_stop", default=None)
 
 _EXTENDED_MAX_RETRIES = 50
 _EXTENDED_FAST_BACKOFF = ydb.BackoffSettings(ceiling=6, slot_duration=0.5)
@@ -41,9 +45,23 @@ def maybe_extended_retry_settings(retry_settings: Optional[ydb.RetrySettings] = 
     """If env is set and retry_settings is omitted, return extended policy; else pass through."""
     if retry_settings is not None:
         return retry_settings
-    if extended_retries_enabled():
+    stop = worker_stop.get()
+    if not extended_retries_enabled():
+        return None
+    if stop is None:
         return extended_retry_settings()
-    return None
+
+    def check_stop(error):
+        if stop.is_set():
+            raise error
+
+    # Leave room for an in-flight request after the last backoff within the shared 90s join.
+    return extended_retry_settings(
+        max_session_acquire_timeout=5,
+        on_ydb_error_callback=check_stop,
+        fast_backoff_settings=ydb.BackoffSettings(ceiling=4, slot_duration=0.5),
+        slow_backoff_settings=ydb.BackoffSettings(ceiling=2, slot_duration=2),
+    )
 
 
 class InstrumentedQuerySessionPool(ydb.QuerySessionPool):
@@ -86,6 +104,8 @@ class InstrumentedQuerySessionPool(ydb.QuerySessionPool):
         RetrySettings never lands in the parameters slot (which expects a dict).
         """
         retry_settings = maybe_extended_retry_settings(retry_settings)
+        if settings is None and worker_stop.get() is not None and extended_retries_enabled():
+            settings = ydb.BaseRequestSettings().with_timeout(60)
         if operation_name is None:
             operation_name = 'query_pool_execute'
         if not self.enable_metrics:

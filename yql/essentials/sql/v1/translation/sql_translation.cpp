@@ -1079,7 +1079,7 @@ TNodeResult TSqlTranslation::NamedExpr(
 
     if (nameTree) {
         exprNode = Wrap(SafeClone(TNodePtr(*exprNode)));
-        (*exprNode)->SetLabel(Id(*nameTree, *this));
+        (*exprNode)->SetLabel(Id(*nameTree, *this), Ctx_.Position(*nameTree));
     }
 
     return exprNode;
@@ -3777,7 +3777,17 @@ TNodePtr TSqlTranslation::NamedNode(const TRule_named_nodes_stmt& rule, TVector<
         return {};
     }
 
-    TNodePtr nodeExpr = nullptr;
+    const auto buildNamedNode = [&](TNonNull<TNodePtr> node) -> TNodeResult {
+        if (TNodePtr source = GetYqlSource(node)) {
+            // ToTableExpression moves ORDER BY above the projection.
+            if (HasUnprojectedOrderByColumn(source)) {
+                return UnsupportedYqlSelect(Ctx_, "ORDER BY column outside the projection of a named subquery without LIMIT");
+            }
+            return TNonNull(ToTableExpression(std::move(source)));
+        }
+        return node;
+    };
+
     switch (rule.GetBlock3().Alt_case()) {
         case TRule_named_nodes_stmt::TBlock3::kAlt1: {
             const auto& alt = rule.GetBlock3().GetAlt1().GetRule_expr1();
@@ -3786,16 +3796,7 @@ TNodePtr TSqlTranslation::NamedNode(const TRule_named_nodes_stmt& rule, TVector<
                     TSqlExpression expr(*this);
                     expr.SetYqlSelectProduced(true);
 
-                    TNodeResult node = expr.Build(alt);
-                    if (!node) {
-                        return std::unexpected(node.error());
-                    }
-
-                    if (TNodePtr source = GetYqlSource(*node)) {
-                        node = TNonNull(ToTableExpression(std::move(source)));
-                    }
-
-                    return node;
+                    return expr.Build(alt).and_then(buildNamedNode);
                 },
                 [&]() -> TNodePtr {
                     TSqlExpression expr(*this);
@@ -3814,12 +3815,7 @@ TNodePtr TSqlTranslation::NamedNode(const TRule_named_nodes_stmt& rule, TVector<
             const auto& alt = rule.GetBlock3().GetAlt2().GetRule_select_unparenthesized_stmt1();
             return YqlSelectOrLegacy(
                 [&]() -> TNodeResult {
-                    TNodeResult node = BuildYqlSelectSubExpr(*this, alt);
-                    if (!node) {
-                        return std::unexpected(node.error());
-                    }
-
-                    return TNonNull(ToTableExpression(GetYqlSource(*node)));
+                    return BuildYqlSelectSubExpr(*this, alt).and_then(buildNamedNode);
                 },
                 [&]() -> TNodePtr {
                     TSqlSelect select(*this);
@@ -4087,6 +4083,7 @@ TSQLStatus TSqlTranslation::FrameBound(const TRule_window_frame_bound& rule, TFr
             auto block = rule.GetAlt_window_frame_bound2().GetBlock1();
             switch (block.Alt_case()) {
                 case TRule_window_frame_bound_TAlt2_TBlock1::kAlt1: {
+                    TColumnRefScope scope(Ctx_, EColumnRefState::Deny);
                     TSqlExpression boundExpr(*this);
                     auto result = boundExpr.Build(block.GetAlt1().GetRule_expr1());
                     if (!result) {

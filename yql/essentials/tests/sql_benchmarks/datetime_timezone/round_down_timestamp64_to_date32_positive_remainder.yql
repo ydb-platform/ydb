@@ -1,0 +1,5 @@
+SELECT
+    YQL::RoundDown(value, Date32) AS result
+FROM
+    Input
+;

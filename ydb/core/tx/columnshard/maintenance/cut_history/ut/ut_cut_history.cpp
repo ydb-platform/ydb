@@ -215,7 +215,9 @@ public:
     }
 
     ui64 ReadRows(ui64 tableId = TableId) {
-        return ReadAllAsBatch(Runtime, tableId, NOlap::TSnapshot(ReadStep.Val(), 1), Table.Schema)->num_rows();
+        const auto* shard = Controller->GetTheOnlyShard();
+        const auto snapshot = shard->GetSnapshotOrdering().GetMaxAllowedScanSnapshot(shard->GetProgressTxController());
+        return ReadAllAsBatch(Runtime, tableId, snapshot, Table.Schema)->num_rows();
     }
 
     void PrepareTableForDrop() {

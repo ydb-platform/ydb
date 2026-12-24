@@ -114,7 +114,8 @@ public:
     TString GetDescription() const override {
         double progress = 0;
         if (!Operations.empty()) {
-            progress = 100.0 * (NextReassign - Operations.begin()) / Operations.size();
+            const auto completed = (NextReassign - Operations.begin()) - ReassignInFlight;
+            progress = 100.0 * completed / Operations.size();
         }
         return TStringBuilder() << "Reassign(" << Description << "): " << Sprintf("%.2f", progress) << "%";
     }
@@ -328,7 +329,7 @@ public:
             return;
         }
         --ReassignInFlight;
-        if (!checked || ev->Get()->Status != TEvPrivate::TEvRestartComplete::TabletDeleted) {
+        if (ev->Get()->Status != TEvPrivate::TEvRestartComplete::TabletDeleted) {
             ++TabletsDone;
         }
         ReassignNextTablet();

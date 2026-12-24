@@ -29,10 +29,14 @@ namespace NKikimr::NPersQueueTests {
         const TString TopicA = "topic-a";
         const TString TopicB = "topic-b";
 
-        TTopicSdkTestSetup CreateTwoTopicsSetup() {
-            TTopicSdkTestSetup setup = CreateSetup();
+        void CreateTwoTopics(TTopicSdkTestSetup& setup) {
             setup.CreateTopic(TopicA, TEST_CONSUMER, 1, 100);
             setup.CreateTopic(TopicB, TEST_CONSUMER, 1, 100);
+        }
+
+        TTopicSdkTestSetup CreateTwoTopicsSetup() {
+            TTopicSdkTestSetup setup = CreateSetup();
+            CreateTwoTopics(setup);
             return setup;
         }
 
@@ -47,7 +51,8 @@ namespace NKikimr::NPersQueueTests {
         // Next() describes server messages as "start_partition_session topic-a:0", "end_partition_session topic-a:0", "data topic-a:1 <message>", "committed topic-a:1 <offset>".
         class TReader {
         public:
-            TReader(TTopicSdkTestSetup& setup, bool autoPartitioningSupport, const TVector<i64>& partitionIds)
+            TReader(TTopicSdkTestSetup& setup, bool autoPartitioningSupport, const TVector<i64>& partitionIds,
+                    Ydb::StatusIds::StatusCode initStatus = Ydb::StatusIds::SUCCESS)
                 : Stub(Ydb::Topic::V1::TopicService::NewStub(grpc::CreateChannel(TStringBuilder() << "localhost:" << setup.GetServer().GrpcPort, grpc::InsecureChannelCredentials())))
             {
                 Context.AddMetadata(NYdb::YDB_DATABASE_HEADER, TString{setup.GetDatabase()});
@@ -65,7 +70,12 @@ namespace NKikimr::NPersQueueTests {
                     }
                 }
                 Send(init);
-                UNIT_ASSERT_VALUES_EQUAL(Next(1), "init");
+                TFromServer response;
+                UNIT_ASSERT_C(Stream->Read(&response), "no response to InitRequest");
+                UNIT_ASSERT_VALUES_EQUAL_C(response.status(), initStatus, response.ShortDebugString());
+                if (initStatus == Ydb::StatusIds::SUCCESS) {
+                    UNIT_ASSERT_C(response.has_init_response(), response.ShortDebugString());
+                }
             }
 
             ~TReader() {
@@ -185,6 +195,38 @@ namespace NKikimr::NPersQueueTests {
     } // namespace
 
     Y_UNIT_TEST_SUITE(ReadSessionMultiTopic) {
+
+        Y_UNIT_TEST(SkipsTopicWithRestrictedWriteMode) {
+            for (const auto* mode : {"unavailable", "prohibited"}) {
+                auto settings = TTopicSdkTestSetup::MakeServerSettings();
+                settings.FeatureFlags.SetEnableSkipReadTopicsWithRestrictedWriteMode(true);
+                TTopicSdkTestSetup setup("SkipRestrictedReadTopics", settings, false);
+                CreateTwoTopics(setup);
+                Write(setup, TopicA, 0, "message from topic a");
+
+                TTopicClient client = setup.MakeClient();
+                auto result = client.AlterTopic(TopicB, TAlterTopicSettings().BeginAlterAttributes()
+                    .Alter("_write_mode", mode).EndAlterAttributes()).GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+                TReader reader(setup, /*autoPartitioningSupport=*/true, /*partitionIds=*/{0});
+                UNIT_ASSERT_VALUES_EQUAL_C(reader.Next(1), "start_partition_session topic-a:0", mode);
+                reader.ConfirmStartPartitionSession("topic-a:0");
+                reader.ReadData();
+                UNIT_ASSERT_VALUES_EQUAL_C(reader.Next(1), "data topic-a:0 message from topic a", mode);
+            }
+        }
+
+        Y_UNIT_TEST(RejectsSessionWithRestrictedTopicByDefault) {
+            TTopicSdkTestSetup setup = CreateTwoTopicsSetup();
+            TTopicClient client = setup.MakeClient();
+            auto result = client.AlterTopic(TopicB, TAlterTopicSettings().BeginAlterAttributes()
+                .Alter("_write_mode", "prohibited").EndAlterAttributes()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+            TReader reader(setup, /*autoPartitioningSupport=*/true, /*partitionIds=*/{0}, Ydb::StatusIds::BAD_REQUEST);
+            UNIT_ASSERT_VALUES_EQUAL(reader.Next(1), "nothing more");
+        }
 
         Y_UNIT_TEST(EachSplitPartitionEndsItsOwnSession) {
             TTopicSdkTestSetup setup = CreateTwoTopicsSetup();

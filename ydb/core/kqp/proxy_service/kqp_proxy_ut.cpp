@@ -414,6 +414,7 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
 
     Y_UNIT_TEST(WmAdmissionDiskQuotaNotification) {
         CheckWmAdmissionResult(NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED, false);
+        CheckWmAdmissionResult(NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED, false);
         CheckWmAdmissionResult(NYql::TIssuesIds::KIKIMR_DISK_GROUP_OUT_OF_SPACE, false);
     }
 
@@ -438,20 +439,23 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
         };
         check(Ydb::StatusIds::SUCCESS, {}, EResult::ContinueInPool);
         check(Ydb::StatusIds::UNSUPPORTED, {}, EResult::ContinueWithoutPool);
-        for (auto status : {Ydb::StatusIds::OVERLOADED, Ydb::StatusIds::CANCELLED,
+        for (auto status : {Ydb::StatusIds::OVERLOADED, Ydb::StatusIds::CANCELLED, Ydb::StatusIds::UNAVAILABLE,
                             Ydb::StatusIds::INTERNAL_ERROR, Ydb::StatusIds::PRECONDITION_FAILED}) {
             check(status, {}, EResult::Reject);
         }
         for (auto code : {NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
+                          NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED,
                           NYql::TIssuesIds::KIKIMR_DISK_GROUP_OUT_OF_SPACE}) {
             NYql::TIssue issue("Disk space quota exceeded");
             issue.SetCode(code, NYql::TSeverityIds::S_ERROR);
             NYql::TIssues issues;
             issues.AddIssue(issue);
             check(Ydb::StatusIds::PRECONDITION_FAILED, issues, EResult::ContinueInPool);
+            check(Ydb::StatusIds::UNAVAILABLE, issues, EResult::ContinueInPool);
             check(Ydb::StatusIds::UNSUPPORTED, issues, EResult::ContinueWithoutPool);
             issues.AddIssue(NYql::TIssue("Another error"));
             check(Ydb::StatusIds::PRECONDITION_FAILED, issues, EResult::Reject);
+            check(Ydb::StatusIds::UNAVAILABLE, issues, EResult::Reject);
         }
     }
 
@@ -678,6 +682,64 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(handle);
             UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
         }
+    }
+
+    Y_UNIT_TEST(WarmupGateHoldsOnlyLocalWork) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableCompileCacheWarmup(true);
+        // The test server runs no warmup actor, so the gate on the tenant node stays closed until this fallback.
+        appConfig.MutableTableServiceConfig()->MutableCompileCacheWarmupConfig()->SetHardDeadlineSeconds(3600);
+
+        TPortManager tp;
+        auto settings = Tests::TServerSettings(tp.GetPort(2134))
+            .SetDomainName("Root")
+            .SetAppConfig(appConfig)
+            .SetDynamicNodeCount(1)
+            .AddStoragePoolType("hdd1");
+
+        Tests::TServer::TPtr server = new Tests::TServer(settings);
+        Tests::TClient client(settings);
+        client.InitRootScheme();
+
+        Tests::TTenants tenants(server);
+        Ydb::Cms::CreateDatabaseRequest request;
+        request.set_path("/Root/Test");
+        auto* storage = request.mutable_resources()->add_storage_units();
+        storage->set_unit_kind("hdd1");
+        storage->set_count(1);
+        tenants.CreateTenant(std::move(request));
+
+        auto runtime = server->GetRuntime();
+        const ui32 warmingNodeId = runtime->GetNodeId(tenants.List("/Root/Test")[0]);
+        const TActorId warmingProxy = MakeKqpProxyID(warmingNodeId);
+        const TActorId sender = runtime->AllocateEdgeActor();
+
+        auto executeOnWarmingNode = [&](const TString& sessionId) {
+            auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+            ev->Record.MutableRequest()->SetSessionId(sessionId);
+            ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
+            ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_SCRIPT);
+            ev->Record.MutableRequest()->SetQuery("SELECT 1; COMMIT;");
+            ev->Record.MutableRequest()->SetKeepSession(true);
+            runtime->Send(new IEventHandle(warmingProxy, sender, ev.Release()));
+            return runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender)->Get()->Record.GetYdbStatus();
+        };
+
+        // A session the node lost in a restart: BAD_SESSION, so the client recreates it instead of retrying here.
+        const TString lostSessionId = TStringBuilder() << "ydb://session/3?node_id=" << warmingNodeId
+            << "&id=ZjY5NWRlM2EtYWMyYjA5YWEtNzQ0MTVlYTMtM2Q4ZDgzOWQ=";
+        UNIT_ASSERT_VALUES_EQUAL(executeOnWarmingNode(lostSessionId), Ydb::StatusIds::BAD_SESSION);
+
+        // A session of another node: forwarded there.
+        const TString rootSessionId = CreateSession(runtime, MakeKqpProxyID(runtime->GetNodeId(0)), sender);
+        UNIT_ASSERT_VALUES_EQUAL(executeOnWarmingNode(rootSessionId), Ydb::StatusIds::SUCCESS);
+
+        // No session: the query would run here, so it is held.
+        UNIT_ASSERT_VALUES_EQUAL(executeOnWarmingNode(""), Ydb::StatusIds::UNAVAILABLE);
+
+        // A live session of this node: held as well.
+        const TString localSessionId = CreateSession(runtime, warmingProxy, sender);
+        UNIT_ASSERT_VALUES_EQUAL(executeOnWarmingNode(localSessionId), Ydb::StatusIds::UNAVAILABLE);
     }
 
     Y_UNIT_TEST(NodeDisconnectedTest) {

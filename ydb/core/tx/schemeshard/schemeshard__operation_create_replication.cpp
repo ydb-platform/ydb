@@ -519,9 +519,51 @@ public:
         }
 
         const auto& connectionParams = desc.GetConfig().GetSrcConnectionParams();
+        if (desc.GetConfig().HasConsumerName()) {
+            if (desc.GetConfig().GetConsumerName().empty()) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter, "CONSUMER must not be empty");
+                return result;
+            }
+            if (desc.GetConfig().HasTransferSpecific()) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter,
+                    "CONSUMER is not supported for transfers; use the transfer's CONSUMER option");
+                return result;
+            }
+        }
         if (connectionParams.HasCaCert() && !connectionParams.GetEnableSsl()) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, "CA_CERT has no effect in non-secure mode");
             return result;
+        }
+
+        // Validated before MaterializeLeaf, which would leave a refused path behind.
+        if (desc.GetConfig().HasBootstrap()) {
+            if (desc.GetConfig().HasTransferSpecific()) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter,
+                    "BOOTSTRAP is not supported for a transfer");
+                return result;
+            }
+            const auto bootstrap = desc.GetConfig().GetBootstrap();
+            const bool scans = bootstrap == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SCAN;
+            const bool switchover = bootstrap == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER;
+
+            // BOOTSTRAP names what INITIAL_SCAN only implied. Both may be given, but not with
+            // contradictory meanings.
+            if (desc.GetConfig().HasInitialScan() && desc.GetConfig().GetInitialScan() != scans) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter,
+                    "BOOTSTRAP and INITIAL_SCAN contradict each other");
+                return result;
+            }
+            // A switchover demotes tables the replication did not create, bypassing every
+            // protection a replica table has, so it needs a real cluster administrator. "All
+            // users are admins by default" does not count, as for an index implementation
+            // table alter.
+            const bool clusterAdmin = IsAdministrator(AppData(), context.UserToken.Get())
+                && !AppData()->AdministrationAllowedSIDs.empty();
+            if (switchover && !clusterAdmin) {
+                result->SetError(NKikimrScheme::StatusAccessDenied,
+                    "BOOTSTRAP = 'SWITCHOVER' requires a cluster administrator");
+                return result;
+            }
         }
 
         path.MaterializeLeaf(owner);
@@ -545,34 +587,8 @@ public:
         Strategy->Proccess(*desc.MutableConfig(), owner);
 
         if (desc.GetConfig().HasBootstrap()) {
-            const auto bootstrap = desc.GetConfig().GetBootstrap();
-            const bool scans = bootstrap == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SCAN;
-            const bool switchover = bootstrap == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER;
-
-            // BOOTSTRAP names what INITIAL_SCAN only implied. Both may be given, but not with
-            // contradictory meanings.
-            if (desc.GetConfig().HasInitialScan() && desc.GetConfig().GetInitialScan() != scans) {
-                result->SetError(NKikimrScheme::StatusInvalidParameter,
-                    "BOOTSTRAP and INITIAL_SCAN contradict each other");
-                return result;
-            }
-            if (desc.GetConfig().HasTransferSpecific()) {
-                result->SetError(NKikimrScheme::StatusInvalidParameter,
-                    "BOOTSTRAP is not supported for a transfer");
-                return result;
-            }
-            // A switchover demotes tables the replication did not create, bypassing every
-            // protection a replica table has, so it needs a real cluster administrator. "All
-            // users are admins by default" does not count, as for an index implementation
-            // table alter.
-            const bool clusterAdmin = IsAdministrator(AppData(), context.UserToken.Get())
-                && !AppData()->AdministrationAllowedSIDs.empty();
-            if (switchover && !clusterAdmin) {
-                result->SetError(NKikimrScheme::StatusAccessDenied,
-                    "BOOTSTRAP = 'SWITCHOVER' requires a cluster administrator");
-                return result;
-            }
-            desc.MutableConfig()->SetInitialScan(scans);
+            desc.MutableConfig()->SetInitialScan(
+                desc.GetConfig().GetBootstrap() == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SCAN);
         }
 
         if (desc.GetConfig().HasTransferSpecific()) {

@@ -116,7 +116,7 @@ private:
             }
 
             // nonconflicting: visible in the snapshot or own portions
-            auto nonconflicting = portion->IsVisible(Snapshot, true) || (OwnPortions.has_value() && OwnPortions->contains(writeId));
+            auto nonconflicting = portion->IsVisible(Snapshot) || (OwnPortions.has_value() && OwnPortions->contains(writeId));
             auto conflicting = !nonconflicting;
 
             if (nonconflicting && !WithNonconflicting || conflicting && !WithConflicting) {
@@ -147,7 +147,7 @@ private:
                 continue;
             }
 
-            auto nonconflicting = portion->IsVisible(Snapshot, true);
+            auto nonconflicting = portion->IsVisible(Snapshot);
             auto conflicting = !nonconflicting;
 
             // take compacted portions only if all the records are visible in the snapshot
@@ -188,7 +188,7 @@ private:
                 return true;
             }
 
-            auto nonconflicting = portion->IsVisible(Snapshot, true);
+            auto nonconflicting = portion->IsVisible(Snapshot);
             auto conflicting = !nonconflicting;
 
             // take compacted portions only if all the records are visible in the snapshot
@@ -810,7 +810,7 @@ bool TColumnEngineForLogs::ErasePortion(const TPortionInfo& portionInfo) {
             {"tabletId", TabletId});
         return false;
     } else {
-        Y_ABORT_UNLESS(spg.ErasePortion(portion));
+        Y_ABORT_UNLESS(spg.ErasePortionOnComplete(portion));
         return true;
     }
 }

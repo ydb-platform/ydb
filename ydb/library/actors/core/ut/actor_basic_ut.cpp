@@ -12,9 +12,10 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/algorithm.h>
-#include <library/cpp/deprecated/atomic/atomic.h>
 #include <util/system/rwlock.h>
 #include <util/system/hp_timer.h>
+
+#include <atomic>
 
 using namespace NActors;
 using namespace NActors::NTests;
@@ -33,7 +34,7 @@ Y_UNIT_TEST_SUITE(ActorBasic) {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         THPTimer Timer;
 
         //ui64 eventsPerPair = 100000000;

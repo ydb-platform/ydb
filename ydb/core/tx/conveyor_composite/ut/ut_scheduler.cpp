@@ -207,7 +207,7 @@ namespace NKikimr::NConveyorComposite {
             TIntrusivePtr<NMonitoring::TDynamicCounters> Counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
 
             explicit TSchedulerRuntimeFixture(const NKikimrConfig::TCompositeConveyorConfig& proto,
-                                              std::optional<bool> enableScheduling = true) {
+                std::optional<bool> enableScheduling = std::nullopt) {
                 Runtime.Initialize(NKikimr::TAppPrepare().Unwrap());
                 SetLocalSchedulerEnabled(true);
                 if (enableScheduling) {
@@ -912,7 +912,7 @@ namespace NKikimr::NConveyorComposite {
         }
 
         /* Scenario:
-            - An unset/false feature flag or disabled local scheduler routes credentialed processes to service.
+            - A disabled feature flag or local scheduler routes credentialed processes to service.
             - Processes share service identity, but preserve their scopes, queues and accounting.
             - Late accounting and subsequent registrations preserve service; the empty managed pool still updates NoTasks.
          */
@@ -921,7 +921,7 @@ namespace NKikimr::NConveyorComposite {
                 auto proto = BuildConfig({1}, {{{ESpecialTaskCategory::Scan, 1}, {ESpecialTaskCategory::Insert, 1}}});
                 proto.MutableWorkerPools(0)->SetSchedulingMode(NConfig::TProtoWorkerPool::NonSchedulable);
                 TSchedulerRuntimeFixture fixture(proto, flag);
-                fixture.SetLocalSchedulerEnabled(!flag.value_or(false));
+                fixture.SetLocalSchedulerEnabled(!flag.value_or(true));
                 const auto noTasks = fixture.FindNoTasks("WP::DEFAULT_SCHEDULABLE", ESpecialTaskCategory::Scan);
                 ui64 batches = 0;
                 auto routing = fixture.Runtime.AddObserver<TEvInternal::TEvTaskProcessedResult>([&](auto& ev) {

@@ -111,7 +111,7 @@ class TMirror3dcGetStrategy : public IStrategy {
                 return EStrategyOutcome::IN_PROGRESS;
             }
             const auto outcome = TMirror3dcPutStrategy(TEvBlobStorage::TEvPut::TacticMaxThroughput,
-                false, AcceleratePut).Process(*logCtx, *state, info, *blackboard, *groupDiskRequests,
+                {}, AcceleratePut).Process(*logCtx, *state, info, *blackboard, *groupDiskRequests,
                     accelerationParams);
             if (outcome == EStrategyOutcome::ERROR) {
                 // An outstanding read can still confirm the existing layout when repair cannot write.

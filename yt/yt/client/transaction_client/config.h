@@ -24,6 +24,8 @@ struct TRemoteTimestampProviderConfig
     //! together.
     TDuration BatchPeriod;
 
+    int MaxTimestampsPerRequest;
+
     bool EnableTimestampProviderDiscovery;
     TDuration TimestampProviderDiscoveryPeriod;
     TDuration TimestampProviderDiscoveryPeriodSplay;

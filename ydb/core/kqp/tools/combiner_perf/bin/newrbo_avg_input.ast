@@ -1,0 +1,21 @@
+(lambda '($stream)
+  (WideToBlocks
+    (FromFlow
+      (WideMap (ToFlow (WideFromBlocks $stream)) (lambda '($i)
+        (Unwrap (Div (Convert $i (DataType 'Uint64)) (Uint64 '16)))
+        (AggrAdd (Convert $i (DataType 'Int64)) (Int64 '-500000))
+        (If
+          (Or
+            (Equal
+              (Unwrap (Mod
+                (Unwrap (Div (Convert $i (DataType 'Uint64)) (Uint64 '16)))
+                (Uint64 '11)))
+              (Uint64 '0))
+            (Equal (Unwrap (Mod $i (Uint32 '3))) (Uint32 '0)))
+          (Nothing (OptionalType (DataType 'Double)))
+          (Just (Convert $i (DataType 'Double))))
+        (Just (Convert $i (DataType 'Double)))
+        (Convert $i (DataType 'Float))
+      ))
+    )
+  ))

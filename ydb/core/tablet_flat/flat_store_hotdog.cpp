@@ -40,7 +40,7 @@ void TPageCollectionProtoHelper::Do(TBundle *bundle, const TPartComponents &pc)
     bundle->MutablePageCollections()->Reserve(pc.PageCollectionComponents.size());
 
     for (auto &one : pc.PageCollectionComponents)
-        Bundle(bundle->AddPageCollections(), one.Id, one.RawMeta);
+        Bundle(bundle->AddPageCollections(), one.Id, one.GetRawMeta());
 
     if (auto &legacy = pc.Legacy)
         bundle->SetLegacy(legacy);

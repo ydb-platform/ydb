@@ -256,7 +256,7 @@ NPhysicalConvertionUtils::TStageBody TPhysicalSourceBuilder::BuildPhysicalOp() {
     TVector<std::pair<TString, TString>> renames;
     THashMap<TString, TString> olapNames;
     const auto computedColumns = Read.GetComputedColumns();
-    for (const auto id : Read.GetColumns()) {
+    for (const auto id : Read.GetSourceColumns()) {
         if (computedColumns.Contains(id)) {
             continue;
         }
@@ -298,11 +298,9 @@ NPhysicalConvertionUtils::TStageBody TPhysicalSourceBuilder::BuildPhysicalOp() {
             TKqpReadTableSettings settings;
             if (Read.SortDir != ESortDir::None) {
                 settings.SetSorting(Read.SortDir == ESortDir::Asc ? ERequestSorting::ASC : ERequestSorting::DESC);
-                if (Read.Limit) {
-                    settings.SetItemsLimit(Read.Limit);
-                }
-            } else if (Read.Limit) {
-                // As in the old optimizer, a read with a limit reads one shard at a time, so it stops at the limit.
+            }
+            if (Read.Limit) {
+                // Read one shard at a time so the limit applies across shards, including in key order.
                 settings.SetItemsLimit(Read.Limit);
                 settings.SequentialInFlight = 1;
             }

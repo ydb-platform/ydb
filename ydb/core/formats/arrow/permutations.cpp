@@ -9,20 +9,21 @@
 #include <ydb/library/services/services.pb.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 
 std::shared_ptr<arrow::UInt64Array> MakeSortPermutation(const std::vector<std::shared_ptr<arrow::Array>>& keyColumns, const bool andUnique) {
     std::optional<i64> count;
     for (auto&& i : keyColumns) {
-        YDB_LOG_VERIFY(i);
+        YDB_LOG_VERIFY_OR_THROW(i);
         if (!count) {
             count = i->length();
         } else {
-            YDB_LOG_VERIFY(*count == i->length());
+            YDB_LOG_VERIFY_OR_THROW(*count == i->length());
         }
     }
-    YDB_LOG_VERIFY(count);
+    YDB_LOG_VERIFY_OR_THROW(count);
     std::vector<TRawReplaceKey> points;
     points.reserve(*count);
     for (int i = 0; i < *count; ++i) {
@@ -50,7 +51,7 @@ std::shared_ptr<arrow::UInt64Array> MakeSortPermutation(const std::vector<std::s
     }
 
     arrow::UInt64Builder builder;
-    TStatusValidator::Validate(builder.Reserve(points.size()));
+    TStatusValidator::ValidateOrThrow(builder.Reserve(points.size()));
 
     TRawReplaceKey* predKey = nullptr;
     int predPosition = -1;
@@ -71,7 +72,7 @@ std::shared_ptr<arrow::UInt64Array> MakeSortPermutation(const std::vector<std::s
             isTrivial = false;
         }
         predPosition = point.GetPosition();
-        TStatusValidator::Validate(builder.Append(point.GetPosition()));
+        TStatusValidator::ValidateOrThrow(builder.Append(point.GetPosition()));
         predKey = &point;
     }
 
@@ -80,7 +81,7 @@ std::shared_ptr<arrow::UInt64Array> MakeSortPermutation(const std::vector<std::s
     }
 
     std::shared_ptr<arrow::UInt64Array> out;
-    TStatusValidator::Validate(builder.Finish(&out));
+    TStatusValidator::ValidateOrThrow(builder.Finish(&out));
     return out;
 }
 

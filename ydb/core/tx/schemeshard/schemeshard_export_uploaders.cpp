@@ -280,7 +280,7 @@ private:
                 return;
             }
             if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToS3Settings>) {
-                const TString marker(ItemIdx == Max<ui32>() ? ExportCompleteFileName : ExportDataCompleteFileName);
+                const TString marker(ItemIdx == Max<ui32>() ? NBackup::ExportCompleteFileName : ExportDataCompleteFileName);
                 NJson::TJsonValue content(NJson::JSON_MAP);
                 content["version"] = 1;
                 content["export_id"] = ToString(ExportId);
@@ -908,6 +908,12 @@ private:
                 .ObjectPath = item.GetSourcePath(),
                 .IV = item.HasIV() ? TMaybe<NBackup::TEncryptionIV>(NBackup::TEncryptionIV::FromBinaryString(item.GetIV())) : Nothing()
             });
+            for (const auto& [path, indexIV] : item.GetIndexIVs().GetIVs()) {
+                schemaMapping.Items.back().IndexIVs.emplace(path, NBackup::TEncryptionIV::FromBinaryString(indexIV));
+            }
+            for (const auto& index : item.GetIndexExportPrefixes().GetIndexes()) {
+                schemaMapping.Items.back().IndexExportPrefixes.emplace(index.GetImplTablePrefix(), index.GetExportPrefix());
+            }
         }
 
         TMaybe<NBackup::TEncryptionIV> iv;

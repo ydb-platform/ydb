@@ -35,5 +35,6 @@ IF (OS_LINUX AND USE_SSE4 != "no")
         commands/ut
         tests
         ut
+        ut/scheme
     )
 ENDIF()

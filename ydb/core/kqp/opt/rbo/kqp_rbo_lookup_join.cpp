@@ -96,19 +96,6 @@ bool IsCoveringTable(const TKikimrTableMetadata& meta, const TVector<TString>& c
     return std::all_of(columns.begin(), columns.end(), [&](const TString& column) { return meta.Columns.contains(column); });
 }
 
-// Rows found in a secondary index of the main table can be fetched from the main table by its primary key.
-bool IsSecondaryIndexOf(const TKikimrTableMetadata& mainMeta, const TString& indexTable) {
-    for (size_t i = 0; i < mainMeta.Indexes.size() && i < mainMeta.ImplTables.size(); ++i) {
-        const auto& index = mainMeta.Indexes[i];
-        const auto& implTable = mainMeta.ImplTables[i];
-        if (implTable && implTable->Name == indexTable) {
-            return (index.Type == TIndexDescription::EType::GlobalSync || index.Type == TIndexDescription::EType::GlobalSyncUnique)
-                && index.State == TIndexDescription::EIndexState::Ready;
-        }
-    }
-    return false;
-}
-
 // Returns how many leading key columns a lookup fixes: the point prefix and the join keys after it.
 size_t GetLookupKeyPrefixLen(const TVector<TString>& keyColumnNames, size_t pointPrefixLen, const THashSet<TString>& joinKeyColumns) {
     size_t len = pointPrefixLen;
@@ -154,6 +141,23 @@ std::pair<double, double> GetRowsAndBytes(const TKikimrTableMetadata& meta, cons
     return {static_cast<double>(mainTableMeta.RecordsCount), static_cast<double>(mainTableMeta.DataSize) * columnShare};
 }
 
+// Rows under a point prefix of prefixRows rows with one value of the key columns after it, which are spread over the
+// prefix as over the table
+std::optional<double> EstimateRowsPerJoinKey(const TKikimrTableMetadata& meta, size_t pointPrefixLen, size_t lookupPrefixLen,
+                                             double prefixRows, const TString& statsTable, const NYql::TTypeAnnotationContext* typeCtx) {
+    double distinct = 1;
+    for (size_t i = pointPrefixLen; i < lookupPrefixLen; ++i) {
+        const auto ndv = GetDistinctCount(typeCtx, statsTable, meta.KeyColumnNames[i]);
+        if (!ndv) {
+            return std::nullopt;
+        }
+        distinct *= *ndv;
+    }
+
+    prefixRows = std::max(prefixRows, 0.0);
+    return prefixRows / std::max(1.0, std::min(distinct, prefixRows));
+}
+
 } // anonymous namespace
 
 double EstimateRowsPerKeyPrefix(const TKikimrTableMetadata& meta, size_t prefixLen, double rows, const TString& statsTable,
@@ -176,16 +180,30 @@ double EstimateRowsPerKeyPrefix(const TKikimrTableMetadata& meta, size_t prefixL
 }
 
 double EstimateLookupCostPerLeftRow(const TKikimrTableMetadata& target, const TKikimrTableMetadata& mainTableMeta, bool covering,
-                                    size_t lookupPrefixLen, double points, const NYql::TTypeAnnotationContext* typeCtx) {
+                                    size_t lookupPrefixLen, double lookupsPerLeftRow, const NYql::TTypeAnnotationContext* typeCtx,
+                                    size_t pointPrefixLen, TMaybe<double> pointPrefixSelectivity) {
     const auto [rows, bytes] = GetRowsAndBytes(target, mainTableMeta);
     const double rowBytes = rows > 0 ? bytes / rows : 0;
-    const double fetched = points * EstimateRowsPerKeyPrefix(target, lookupPrefixLen, rows, mainTableMeta.Name, typeCtx);
-    double cost = 1000.0 * points + 1.0 * fetched * rowBytes;
+    double fetched = lookupsPerLeftRow * EstimateRowsPerKeyPrefix(target, lookupPrefixLen, rows, mainTableMeta.Name, typeCtx);
+
+    // The read's predicate estimates the rows under the point prefix, seeing the skew of its points and the correlation
+    // of its columns, which the product of the distinct counts of the key columns does not. It only raises the estimate:
+    // the join keys are spread over the prefix by their table-wide distinct counts, and a prefix holding few of their
+    // values has more rows per key than that.
+    if (pointPrefixSelectivity && pointPrefixLen < lookupPrefixLen && lookupPrefixLen < target.KeyColumnNames.size()) {
+        if (const auto perJoinKey = EstimateRowsPerJoinKey(target, pointPrefixLen, lookupPrefixLen, rows * *pointPrefixSelectivity,
+                                                           mainTableMeta.Name, typeCtx)) {
+            fetched = std::max(fetched, *perJoinKey);
+        }
+    }
+
+    double cost = 1000.0 * lookupsPerLeftRow + 1.0 * fetched * rowBytes;
 
     if (!covering) {
         // every row found in the index is looked up in the main table by its primary key
         const double mainRowBytes = mainTableMeta.RecordsCount > 0
             ? static_cast<double>(mainTableMeta.DataSize) / static_cast<double>(mainTableMeta.RecordsCount) : 0;
+
         cost += fetched * (1000.0 + 1.0 * mainRowBytes);
     }
 
@@ -351,7 +369,8 @@ std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, con
         if (!IsCoveringTable(*meta, readColumns)) {
             // Rows found in a non-covering index are fetched from the main table by a second lookup. Only an inner join
             // can drop the rows without a match before the second lookup, other joins would need its result for them.
-            if (!innerJoin || !IsLookupTable(*mainTableDesc.Metadata) || !IsSecondaryIndexOf(*mainTableDesc.Metadata, meta->Name)) {
+            const auto* index = FindIndexByImplTable(*mainTableDesc.Metadata, meta->Name);
+            if (!innerJoin || !IsLookupTable(*mainTableDesc.Metadata) || !index || !IsValidIndex(*index)) {
                 return;
             }
             mainTable = mainTableDesc.Metadata;
@@ -367,8 +386,9 @@ std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, con
 
         double cost = 0;
         if (costBased) {
-            const double points = prefix && prefix->ExpectedMaxPoints ? static_cast<double>(*prefix->ExpectedMaxPoints) : 1.0;
-            cost = EstimateLookupCostPerLeftRow(*meta, *mainTableDesc.Metadata, !mainTable, len, points, typeCtx);
+            const double lookupsPerLeftRow = prefix && prefix->ExpectedMaxPoints ? static_cast<double>(*prefix->ExpectedMaxPoints) : 1.0;
+            cost = EstimateLookupCostPerLeftRow(*meta, *mainTableDesc.Metadata, !mainTable, len, lookupsPerLeftRow, typeCtx, pointPrefixLen,
+                                                prefix ? prefix->Selectivity : Nothing());
         }
         candidates.push_back(TCandidate{TLookupJoinTarget{meta, prefix, mainTable, cost}, {len, !mainTable}});
     };

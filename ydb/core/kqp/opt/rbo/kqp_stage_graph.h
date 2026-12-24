@@ -137,30 +137,21 @@ struct TSourceConnection: public TConnection {
 };
 
 // Look up table rows using keys supplied by the selected producer output.
-// Table, Columns and Settings describe the lookup; InputType describes the rows
-// crossing the edge and may be filled in later during physical conversion.
+// Physical conversion supplies the key type and the columns needed by the consumer.
 struct TStreamLookupConnection: public TConnection {
     TIntrusivePtr<TConnection> Clone() const override { return MakeIntrusive<TStreamLookupConnection>(*this); }
-    TStreamLookupConnection(ui32 outputIndex, NYql::TExprNode::TPtr table, NYql::TExprNode::TPtr columns,
-                            NYql::TExprNode::TPtr inputType, NYql::TExprNode::TPtr settings)
+    TStreamLookupConnection(ui32 outputIndex, NYql::TExprNode::TPtr table, NYql::TExprNode::TPtr settings)
         : TConnection("StreamLookup", outputIndex)
-        , Table(table)
-        , Columns(columns)
-        , InputType(inputType)
-        , Settings(settings) {
+        , Table(std::move(table))
+        , Settings(std::move(settings)) {
     }
     virtual NYql::TExprNode::TPtr BuildConnection(NYql::TExprNode::TPtr inputStage, NYql::TPositionHandle pos, NYql::TExprContext& ctx, const TPhysicalNames& names) const override;
-
-    // In join mode the input type describes the tuples that the physical conversion builds at the
-    // end of the input stage, so it can only be filled in once that expression exists.
-    void SetInputType(NYql::TExprNode::TPtr inputType) {
-        InputType = std::move(inputType);
-    }
 
     NYql::TExprNode::TPtr Table;
     NYql::TExprNode::TPtr Columns;
     NYql::TExprNode::TPtr InputType;
     NYql::TExprNode::TPtr Settings;
+    bool MaterializeKeys = false;
 };
 
 // Pass producer rows through the sequencer for generated/default columns.
@@ -278,10 +269,8 @@ public:
     // Set the hash algorithm on a shuffle edge; throws for other connection kinds.
     void SetShuffleHashFunction(NYql::NDq::EHashShuffleFuncType type);
 
-    // Fill in the physical input row type after constructing lookup keys.
-    // Throws unless this is a stream lookup edge. A non-null type is required
-    // when BuildConnection is eventually called.
-    void SetStreamLookupInputType(NYql::TExprNode::TPtr type);
+    // Set the key type and fetched columns together before building the connection.
+    void SetStreamLookupSchema(NYql::TExprNode::TPtr inputType, NYql::TExprNode::TPtr columns);
 
 private:
     friend class TStageGraph;

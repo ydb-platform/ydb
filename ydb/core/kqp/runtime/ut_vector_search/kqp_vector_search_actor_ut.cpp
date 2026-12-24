@@ -26,7 +26,9 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <algorithm>
 #include <deque>
+#include <limits>
 #include <variant>
 
 namespace NKikimr::NKqp {
@@ -86,8 +88,7 @@ namespace NKikimr::NKqp {
         // Rejected by IClusters::IsExpectedFormat: 0xff is not a valid format byte.
         const TString BrokenVec = "\xff\xff\xff";
 
-        // One cell of a fake read row: Uint64 keys, String embeddings, or a null embedding.
-        using TFakeCell = std::variant<ui64, TString, std::monostate>;
+        using TFakeCell = std::variant<ui64, TString, float, double, std::monostate>;
         using TFakeRow = TVector<TFakeCell>;
 
         // A null cell: an unranked row, which AddCandidate scores as distance = max().
@@ -96,6 +97,12 @@ namespace NKikimr::NKqp {
         NUdf::TUnboxedValuePod MakeCellValue(const TFakeCell& cell) {
             if (const ui64* number = std::get_if<ui64>(&cell)) {
                 return NUdf::TUnboxedValuePod(*number);
+            }
+            if (const float* score = std::get_if<float>(&cell)) {
+                return NUdf::TUnboxedValuePod(*score);
+            }
+            if (const double* distance = std::get_if<double>(&cell)) {
+                return NUdf::TUnboxedValuePod(*distance);
             }
             if (const TString* text = std::get_if<TString>(&cell)) {
                 return MakeString(*text);
@@ -130,7 +137,7 @@ namespace NKikimr::NKqp {
 
         TIntrusivePtr<TVectorIndexLevelsCache> MakeLevelsCache() {
             auto cache = MakeIntrusive<TVectorIndexLevelsCache>();
-            // UseLevelCache is off until the cache has a non-zero byte cap.
+            cache->SetEnabled(true);
             cache->SetMaxBytes(1 << 20);
             return cache;
         }
@@ -221,8 +228,19 @@ namespace NKikimr::NKqp {
                 return *this;
             }
 
-            TSettingsBuilder& FullRangeHnsw() {
-                Settings.SetFullRangeHnsw(true);
+            TSettingsBuilder& UnprefixedHnsw() {
+                return EfSearch(NKikimr::NKMeans::DefaultHnswEfSearch);
+            }
+
+            TSettingsBuilder& AdaptiveHnsw(double ratio, ui32 oneProbeEf = 100) {
+                Settings.SetHnswAdaptiveProbeRatio(ratio);
+                Settings.SetHnswAdaptiveOneProbeEfSearch(oneProbeEf);
+                return *this;
+            }
+
+            TSettingsBuilder& EuclideanMetric() {
+                Settings.MutableIndexSettings()->set_metric(
+                    Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN);
                 return *this;
             }
 
@@ -419,6 +437,7 @@ namespace NKikimr::NKqp {
             EReadKind Kind = EReadKind::Level;
             NKikimrTxDataShard::TKqpReadRangesSourceSettings Settings;
             TVector<TSerializedCellVec> KeyPoints;
+            bool ExpandToFullShards = false;
             bool PassedAway = false;
             ui32 StatsDrains = 0;
             // Read-contract violations; TSearchEnv asserts them from the test thread (see Require).
@@ -734,6 +753,8 @@ namespace NKikimr::NKqp {
                             NUdf::TUnboxedValue element = row.GetElement(i);
                             if (OutputTypes[i].GetTypeId() == NScheme::NTypeIds::String) {
                                 decoded.push_back(TString(element.AsStringRef()));
+                            } else if (OutputTypes[i].GetTypeId() == NScheme::NTypeIds::Float) {
+                                decoded.push_back(ToString(element.Get<float>()));
                             } else {
                                 decoded.push_back(ToString(element.Get<ui64>()));
                             }
@@ -775,6 +796,7 @@ namespace NKikimr::NKqp {
             // Unless a test is about an error, an error is a failure: tests that only assert
             // that no rows came out would otherwise stay green if the actor failed the search.
             bool ExpectErrors = false;
+            bool EnableHnswIndex = true;
         };
 
         class TSearchEnv {
@@ -784,7 +806,7 @@ namespace NKikimr::NKqp {
                 , ExpectErrors(options.ExpectErrors)
                 , TargetVector(options.Input.empty() ? TString() : options.Input.front().Target)
             {
-                Runtime.Initialize(TAppPrepare().Unwrap());
+                Runtime.Initialize(TAppPrepare().SetEnableHnswIndex(options.EnableHnswIndex).Unwrap());
                 // Every Pump ends with an empty queue, which DispatchEvents answers by waiting
                 // in 10ms steps until this timeout expires (60s by default) and then throwing.
                 // No event here comes from a real thread -- Send is delivered inline, the rest
@@ -816,8 +838,8 @@ namespace NKikimr::NKqp {
                 auto factory = [this](const NKikimrTxDataShard::TKqpReadRangesSourceSettings* readSettings,
                                       TIntrusivePtr<NActors::TProtoArenaHolder>,
                                       const NActors::TActorId&,
-                                      TVector<TSerializedCellVec>&& keyPoints) {
-                    return CreateFakeRead(*readSettings, std::move(keyPoints));
+                                      TVector<TSerializedCellVec>&& keyPoints, bool expandToFullShards) {
+                    return CreateFakeRead(*readSettings, std::move(keyPoints), expandToFullShards);
                 };
 
                 auto settingsCopy = Settings;
@@ -966,11 +988,12 @@ namespace NKikimr::NKqp {
         private:
             std::pair<IDqComputeActorAsyncInput*, IActor*> CreateFakeRead(
                 const NKikimrTxDataShard::TKqpReadRangesSourceSettings& readSettings,
-                TVector<TSerializedCellVec>&& keyPoints)
+                TVector<TSerializedCellVec>&& keyPoints, bool expandToFullShards)
             {
                 auto observation = MakeIntrusive<TReadObservation>();
                 observation->Settings = readSettings;
                 observation->KeyPoints = keyPoints;
+                observation->ExpandToFullShards = expandToFullShards;
                 const TString& path = readSettings.GetTable().GetTablePath();
                 if (path == LevelTablePath) {
                     observation->Kind = EReadKind::Level;
@@ -1056,6 +1079,39 @@ namespace NKikimr::NKqp {
             return parents;
         }
 
+        void CheckAdaptiveParents(NKikimrTxDataShard::TKqpVectorSearchSettings settings,
+                const TVector<std::pair<TClusterId, TString>>& children, TVector<ui64> expectedParents,
+                ui32 expectedEf, bool cached) {
+            TIntrusivePtr<TVectorIndexLevelsCache> cache;
+            if (cached) {
+                cache = MakeLevelsCache();
+                PutCachedChildren(*cache, 0, children);
+            }
+            TSearchEnv env(std::move(settings), {.LevelsCache = cache});
+            env.Poll();
+            if (!cached) {
+                const auto& levelSettings = env.ObservedRead(EReadKind::Level)->Settings;
+                UNIT_ASSERT(!levelSettings.GetVectorTopK().HasHnswEfSearch());
+                TVector<TFakeRow> rows;
+                for (const auto& [id, centroid] : children) {
+                    rows.push_back(LevelRow(0, id, centroid));
+                }
+                auto& level = env.Read(EReadKind::Level);
+                level.Push(std::move(rows), true);
+                env.Wake(level);
+            }
+            auto parents = RangeParents(*env.ObservedRead(EReadKind::Posting));
+            std::sort(parents.begin(), parents.end());
+            std::sort(expectedParents.begin(), expectedParents.end());
+            UNIT_ASSERT_VALUES_EQUAL(parents, expectedParents);
+            UNIT_ASSERT_VALUES_EQUAL(env.ObservedRead(EReadKind::Posting)->Settings.GetVectorTopK().GetHnswEfSearch(), expectedEf);
+            auto& posting = env.Read(EReadKind::Posting);
+            posting.Push({{ui64(7), NearVec}, {ui64(8), FarVec}}, true);
+            env.Wake(posting);
+            UNIT_ASSERT(env.Finished());
+            UNIT_ASSERT_VALUES_EQUAL(env.RowKeys(), TVector<TString>{"7"});
+        }
+
     } // namespace
 
     Y_UNIT_TEST_SUITE(KqpVectorIndexLevelsCache) {
@@ -1083,6 +1139,54 @@ namespace NKikimr::NKqp {
             UNIT_ASSERT_VALUES_EQUAL(TString(data->BatchRows[0][1].AsBuf()), FarVec);
             UNIT_ASSERT_VALUES_EQUAL(TString(data->BatchRows[1][1].AsBuf()), WeakVec);
             UNIT_ASSERT_VALUES_EQUAL(TString(data->BatchRows[2][1].AsBuf()), NearVec);
+        }
+
+        Y_UNIT_TEST(PutSkipsEntryLargerThanCache) {
+            auto cache = MakeLevelsCache();
+            const auto tableId = LevelTablePathId();
+            const auto hugeKey = ParentCacheKey(0);
+            TString hugeCentroid(2 << 20, 'x');
+
+            {
+                auto huge = CachedChildren({{10, hugeCentroid}});
+                UNIT_ASSERT_C(EstimateCachedDataBytes(*huge) > cache->MaxBytes(),
+                    "Test entry should be larger than the cache");
+                cache->Put(tableId, hugeKey, std::move(huge));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 0u);
+            UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), 0u);
+            UNIT_ASSERT(!cache->Get(tableId, hugeKey));
+
+            const auto smallKey = ParentCacheKey(1);
+            cache->Put(tableId, smallKey, CachedChildren({{20, NearVec}}));
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 1u);
+
+            {
+                auto huge = CachedChildren({{30, hugeCentroid}});
+                cache->Put(tableId, hugeKey, std::move(huge));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 1u);
+            UNIT_ASSERT(cache->Get(tableId, smallKey));
+            UNIT_ASSERT(!cache->Get(tableId, hugeKey));
+        }
+
+        Y_UNIT_TEST(PutRemembersRejectedEntryUntilRoomAvailable) {
+            auto cache = MakeLevelsCache();
+            const auto tableId = LevelTablePathId();
+            const auto hugeKey = ParentCacheKey(2);
+            TString hugeCentroid(2 << 20, 'x');
+            auto huge = CachedChildren({{10, hugeCentroid}});
+            const size_t hugeBytes = EstimateCachedDataBytes(*huge);
+            UNIT_ASSERT_C(hugeBytes > cache->MaxBytes(), "Test entry should be larger than the cache");
+
+            cache->Put(tableId, hugeKey, std::move(huge));
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 0u);
+            UNIT_ASSERT_VALUES_EQUAL(cache->HasPut(), true);
+
+            cache->SetMaxBytes(hugeBytes);
+            cache->Put(tableId, hugeKey, CachedChildren({{10, hugeCentroid}}));
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 1u);
+            UNIT_ASSERT(cache->Get(tableId, hugeKey));
         }
 
         Y_UNIT_TEST(PutKeepsAlreadySortedRows) {
@@ -1172,12 +1276,12 @@ namespace NKikimr::NKqp {
             UNIT_ASSERT_VALUES_EQUAL(env.Observed().size(), 0u);
         }
 
-        Y_UNIT_TEST(FullRangeHnswPreservesReadConsistency) {
+        Y_UNIT_TEST(HnswFullRangePreservesReadConsistency) {
             for (const auto& [withSnapshot, followers] : {
                 std::pair{true, false}, std::pair{true, true},
                 std::pair{false, false}, std::pair{false, true}})
             {
-                auto builder = TSettingsBuilder().FullRangeHnsw().Covered().TopK(1).EfSearch(75);
+                auto builder = TSettingsBuilder().UnprefixedHnsw().Covered().TopK(1).EfSearch(75);
                 if (followers) {
                     builder.Followers();
                 }
@@ -1191,7 +1295,7 @@ namespace NKikimr::NKqp {
                 graphSettings->set_ef_construction(64);
                 graphSettings->set_min_rows(1);
                 graphSettings->set_delta_rows(100);
-                TSearchEnv env(std::move(indexSettings));
+                TSearchEnv env(std::move(indexSettings), {.EnableHnswIndex = false});
                 env.Poll();
 
                 UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Level), 0u);
@@ -1221,8 +1325,234 @@ namespace NKikimr::NKqp {
             }
         }
 
-        Y_UNIT_TEST(FullRangeHnswDeduplicatesOverlappingPostings) {
-            TSearchEnv env(TSettingsBuilder().FullRangeHnsw().Covered().Overlap(3).TopK(2).Build());
+        Y_UNIT_TEST(HnswShardRoutingPreservesConsistencyAndOverlap) {
+            for (const bool followers : {false, true}) {
+                for (const ui32 overlap : {1u, 3u}) {
+                    auto builder = TSettingsBuilder().UnprefixedHnsw().Covered().TopK(2).Overlap(overlap);
+                    if (followers) {
+                        builder.Followers().InconsistentReads();
+                    }
+                    TSearchEnv env(builder.Build());
+                    RunSingleLevel(env);
+                    const auto& settings = env.ObservedRead(EReadKind::Posting)->Settings;
+                    UNIT_ASSERT(env.ObservedRead(EReadKind::Posting)->ExpandToFullShards);
+                    UNIT_ASSERT(settings.HasRanges());
+                    UNIT_ASSERT_VALUES_EQUAL(settings.GetVectorTopK().DistinctColumnsSize(), overlap > 1 ? 1u : 0u);
+                    UNIT_ASSERT_VALUES_EQUAL(settings.GetUseFollowers(), followers);
+                    UNIT_ASSERT_VALUES_EQUAL(settings.HasSnapshot(), !followers);
+                    UNIT_ASSERT_VALUES_EQUAL(settings.GetAllowInconsistentReads(), followers);
+                    auto& posting = env.Read(EReadKind::Posting);
+                    if (overlap > 1) {
+                        posting.Push({{ui64(7), NearVec}, {ui64(7), NearVec}, {ui64(8), FarVec}}, true);
+                    } else {
+                        // Without overlap, each main PK has a single posting.
+                        posting.Push({{ui64(7), NearVec}, {ui64(8), FarVec}}, true);
+                    }
+                    env.Wake(posting);
+                    UNIT_ASSERT(env.Finished());
+                    UNIT_ASSERT_VALUES_EQUAL(env.RowKeys(), (TVector<TString>{"7", "8"}));
+                }
+            }
+        }
+
+        Y_UNIT_TEST(HnswShardRoutingFallsBackWhenHnswIsDisabled) {
+            TSearchEnv env(TSettingsBuilder().UnprefixedHnsw().Covered().TopK(1).Build(),
+                {.EnableHnswIndex = false});
+            env.Poll();
+
+            UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Level), 0u);
+            const auto& settings = env.ObservedRead(EReadKind::Posting)->Settings;
+            UNIT_ASSERT(settings.HasFullRange());
+            UNIT_ASSERT(!env.ObservedRead(EReadKind::Posting)->ExpandToFullShards);
+        }
+
+        Y_UNIT_TEST(HnswAdaptiveSingleProbeKeepsLevelPushdown) {
+            TSearchEnv env(TSettingsBuilder().UnprefixedHnsw()
+                .Covered().TopK(1).LevelTop(1).EfSearch(70).EuclideanMetric().AdaptiveHnsw(1.15).Build());
+            env.Poll();
+
+            const auto& level = env.ObservedRead(EReadKind::Level)->Settings;
+            UNIT_ASSERT(level.HasVectorTopK());
+            UNIT_ASSERT_VALUES_EQUAL(level.GetVectorTopK().GetLimit(), 1u);
+        }
+
+        Y_UNIT_TEST(HnswShardRoutingFallsBackWithoutCentroids) {
+            TSearchEnv env(TSettingsBuilder().UnprefixedHnsw().Covered().TopK(1).Build());
+            env.Poll();
+            auto& level = env.Read(EReadKind::Level);
+            level.Push({}, true);
+            env.Wake(level);
+
+            const auto& settings = env.ObservedRead(EReadKind::Posting)->Settings;
+            UNIT_ASSERT(settings.HasFullRange());
+            UNIT_ASSERT(!env.ObservedRead(EReadKind::Posting)->ExpandToFullShards);
+            auto& posting = env.Read(EReadKind::Posting);
+            posting.Push({{ui64(7), NearVec}}, true);
+            env.Wake(posting);
+            UNIT_ASSERT(env.Finished());
+            UNIT_ASSERT_VALUES_EQUAL(env.RowKeys(), TVector<TString>{"7"});
+        }
+
+        Y_UNIT_TEST(HnswAdaptiveProbeRatioUsesSquaredL2) {
+            // Target is (103,113): these centroids have Euclidean distances
+            // exactly 2 and 4. The squared-distance ratio is 4, rather than 2.
+            const TVector<std::pair<TClusterId, TString>> children{
+                {10, Vec({105, 113})}, {11, Vec({107, 113})}};
+            for (const bool cached : {false, true}) {
+                for (const bool followers : {false, true}) {
+                    for (const double ratio : {3.9, 4.0, 4.1}) {
+                        auto builder = TSettingsBuilder().UnprefixedHnsw()
+                            .Covered().TopK(1).EfSearch(70).EuclideanMetric().AdaptiveHnsw(ratio);
+                        if (followers) {
+                            builder.Followers().InconsistentReads();
+                        }
+                        const bool reduce = ratio < 4.0;
+                        CheckAdaptiveParents(builder.Build(), children,
+                            reduce ? TVector<ui64>{10} : TVector<ui64>{10, 11}, reduce ? 100 : 70, cached);
+                    }
+                }
+            }
+        }
+
+        Y_UNIT_TEST(HnswAdaptiveProbingUsesUnroundedIntegerL2) {
+            auto settings = TSettingsBuilder().UnprefixedHnsw()
+                .Covered().TopK(1).EfSearch(70).EuclideanMetric().AdaptiveHnsw(3.0).Build();
+            // The true squared distances are 2 and 4. Squaring the old
+            // integer distances (1 and 2) would incorrectly select one shard.
+            const TVector<std::pair<TClusterId, TString>> children{
+                {10, Vec({104, 114})}, {11, Vec({105, 113})}};
+            for (const bool cached : {false, true}) {
+                CheckAdaptiveParents(settings, children, {10, 11}, 70, cached);
+            }
+        }
+
+        Y_UNIT_TEST(HnswAdaptiveProbingUsesMetricSpecificThresholds) {
+            using TMetric = Ydb::Table::VectorIndexSettings;
+            const auto check = [](TMetric::Metric metric, double ratio,
+                    const TVector<std::pair<TClusterId, TString>>& children, bool reduce) {
+                auto settings = TSettingsBuilder().UnprefixedHnsw()
+                    .Covered().TopK(1).EfSearch(70).AdaptiveHnsw(ratio).Build();
+                settings.MutableIndexSettings()->set_metric(metric);
+                for (const bool cached : {false, true}) {
+                    CheckAdaptiveParents(settings, children, reduce ? TVector<ui64>{10} : TVector<ui64>{10, 11},
+                        reduce ? 100 : 70, cached);
+                }
+            };
+            const TVector<std::pair<TClusterId, TString>> l1{
+                {10, Vec({104, 114})}, {11, Vec({107, 113})}};
+            check(TMetric::DISTANCE_MANHATTAN, 1.9, l1, true);
+            check(TMetric::DISTANCE_MANHATTAN, 2.0, l1, false);
+            for (const auto metric : {TMetric::DISTANCE_COSINE, TMetric::SIMILARITY_COSINE}) {
+                check(metric, 1.15, {{10, NearVec}, {11, FarVec}}, true);
+                check(metric, 1.15, {{10, NearVec}, {11, NearVec}}, false);
+            }
+            const TVector<std::pair<TClusterId, TString>> innerProduct{
+                {10, Vec({2, 0})}, {11, Vec({1, 0})}};
+            check(TMetric::SIMILARITY_INNER_PRODUCT, 1.49, innerProduct, true);
+            check(TMetric::SIMILARITY_INNER_PRODUCT, 1.5, innerProduct, false);
+            check(TMetric::SIMILARITY_INNER_PRODUCT, 1.15, {{10, NearVec}, {11, NearVec}}, false);
+        }
+
+        Y_UNIT_TEST(HnswAdaptiveProbeRatioHandlesZeroAndTies) {
+            for (const bool cached : {false, true}) {
+                const auto settings = TSettingsBuilder().UnprefixedHnsw()
+                    .Covered().TopK(1).EfSearch(70).EuclideanMetric().AdaptiveHnsw(1.15).Build();
+                CheckAdaptiveParents(settings, {{10, NearVec}, {11, FarVec}}, {10}, 100, cached);
+                CheckAdaptiveParents(settings, {{10, NearVec}, {11, NearVec}}, {10, 11}, 70, cached);
+                // No reduction occurred when the index supplied one centroid.
+                CheckAdaptiveParents(settings, {{10, NearVec}}, {10}, 70, cached);
+                const auto noEfOverride = TSettingsBuilder().UnprefixedHnsw()
+                    .Covered().TopK(1).EfSearch(70).EuclideanMetric().AdaptiveHnsw(1.15, 0).Build();
+                CheckAdaptiveParents(noEfOverride, {{10, NearVec}, {11, FarVec}}, {10}, 70, cached);
+            }
+        }
+
+        Y_UNIT_TEST(HnswAdaptiveProbeRatioUnsupportedSettingsKeepProbes) {
+            for (const bool cached : {false, true}) {
+                for (const ui32 shape : {0u, 1u, 2u, 3u}) {
+                    auto settings = TSettingsBuilder().UnprefixedHnsw()
+                        .Covered().TopK(1).EfSearch(70).EuclideanMetric().AdaptiveHnsw(1.15).Build();
+                    switch (shape) {
+                        case 0: settings.SetHnswAdaptiveProbeRatio(0); break;
+                        case 1: settings.SetHnswAdaptiveProbeRatio(std::numeric_limits<double>::quiet_NaN()); break;
+                        case 2: settings.SetHnswAdaptiveProbeRatio(std::numeric_limits<double>::infinity()); break;
+                        case 3: settings.ClearHnswEfSearch(); break;
+                    }
+                    const ui32 expectedEf = settings.GetHnswEfSearch();
+                    CheckAdaptiveParents(std::move(settings), {{10, NearVec}, {11, FarVec}}, {10, 11}, expectedEf, cached);
+                }
+            }
+        }
+
+        Y_UNIT_TEST(HnswAdaptiveProbeRatioIgnoresMultilevelTrees) {
+            TSearchEnv env(TSettingsBuilder().UnprefixedHnsw()
+                .Covered().TopK(1).EfSearch(70).EuclideanMetric().AdaptiveHnsw(1.15).Levels(2).Build());
+            RunSingleLevel(env);
+            UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Posting), 0u);
+            auto& second = env.Read(EReadKind::Level);
+            second.Push({LevelRow(10, 20, NearVec), LevelRow(11, 21, FarVec)}, true);
+            env.Wake(second);
+            auto parents = RangeParents(*env.ObservedRead(EReadKind::Posting));
+            std::sort(parents.begin(), parents.end());
+            UNIT_ASSERT_VALUES_EQUAL(parents, (TVector<ui64>{20, 21}));
+            UNIT_ASSERT_VALUES_EQUAL(env.ObservedRead(EReadKind::Posting)->Settings.GetVectorTopK().GetHnswEfSearch(), 70u);
+            auto& posting = env.Read(EReadKind::Posting);
+            posting.Push({{ui64(7), NearVec}}, true);
+            env.Wake(posting);
+            UNIT_ASSERT(env.Finished());
+        }
+
+        Y_UNIT_TEST(HnswAdaptiveProbeRatioRestoresProbesForShortResults) {
+            for (const bool covered : {false, true}) {
+                for (const ui32 overlap : {1u, 3u}) {
+                    for (const ui32 topK : {2u, 3u}) {
+                        auto builder = TSettingsBuilder().UnprefixedHnsw()
+                            .EfSearch(70).EuclideanMetric().AdaptiveHnsw(1.15).TopK(topK).Overlap(overlap);
+                        if (covered) {
+                            builder.Covered();
+                        } else {
+                            builder.PostingEmbedding();
+                        }
+                        TSearchEnv env(builder.Build());
+                        RunSingleLevel(env);
+                        UNIT_ASSERT_VALUES_EQUAL(RangeParents(*env.ObservedRead(EReadKind::Posting)), TVector<ui64>{10});
+                        UNIT_ASSERT_VALUES_EQUAL(env.ObservedRead(EReadKind::Posting)->Settings.GetVectorTopK().GetHnswEfSearch(), 100u);
+                        auto& first = env.Read(EReadKind::Posting);
+                        first.Push({{ui64(7), NearVec}}, true);
+                        env.Wake(first);
+                        if (!covered) {
+                            // A posting key alone cannot establish that enough
+                            // visible main rows exist. Wait for the main read.
+                            UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Posting), 1u);
+                            auto& main = env.Read(EReadKind::Main);
+                            main.Push({{ui64(7), NearVec}}, true);
+                            env.Wake(main);
+                        }
+                        UNIT_ASSERT(!env.Finished());
+                        UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Posting), 2u);
+                        UNIT_ASSERT_VALUES_EQUAL(RangeParents(*env.ObservedRead(EReadKind::Posting, 1)), (TVector<ui64>{10, 11}));
+                        UNIT_ASSERT_VALUES_EQUAL(env.ObservedRead(EReadKind::Posting, 1)->Settings.GetVectorTopK().GetHnswEfSearch(), 70u);
+                        auto& retry = env.Read(EReadKind::Posting);
+                        retry.Push({{ui64(7), NearVec}, {ui64(8), FarVec}}, true);
+                        env.Wake(retry);
+                        if (!covered) {
+                            auto& main = env.Read(EReadKind::Main);
+                            main.Push({{ui64(7), NearVec}, {ui64(8), FarVec}}, true);
+                            env.Wake(main);
+                        }
+                        UNIT_ASSERT(env.Finished());
+                        UNIT_ASSERT_VALUES_EQUAL(env.RowKeys(), (TVector<TString>{"7", "8"}));
+                        // Even when the original probes cannot fill K, retry
+                        // just once and return every available row distinctly.
+                        UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Posting), 2u);
+                    }
+                }
+            }
+        }
+
+        Y_UNIT_TEST(HnswFullRangeDeduplicatesOverlappingPostings) {
+            TSearchEnv env(TSettingsBuilder().UnprefixedHnsw().Covered().Overlap(3).TopK(2).Build(),
+                {.EnableHnswIndex = false});
             env.Poll();
             UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Level), 0u);
             const auto& settings = env.ObservedRead(EReadKind::Posting)->Settings;
@@ -1236,8 +1566,9 @@ namespace NKikimr::NKqp {
             UNIT_ASSERT_VALUES_EQUAL(env.RowKeys(), (TVector<TString>{"7", "8"}));
         }
 
-        Y_UNIT_TEST(FullRangeHnswLooksUpUncoveredColumns) {
-            TSearchEnv env(TSettingsBuilder().FullRangeHnsw().PostingEmbedding().Followers().Lock(555).Build());
+        Y_UNIT_TEST(HnswFullRangeLooksUpUncoveredColumns) {
+            TSearchEnv env(TSettingsBuilder().UnprefixedHnsw().PostingEmbedding().Followers().Lock(555).Build(),
+                {.EnableHnswIndex = false});
             env.Poll();
             UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Level), 0u);
             const auto& settings = env.ObservedRead(EReadKind::Posting)->Settings;
@@ -1381,6 +1712,137 @@ namespace NKikimr::NKqp {
         }
 
         // ---- posting and main ----
+
+        Y_UNIT_TEST(CoveredScoresPreserveProjectedEmbedding) {
+            auto settings = TSettingsBuilder().UnprefixedHnsw().Covered().EuclideanMetric().TopK(2).Build();
+            settings.SetScoreColumnIndex(2);
+            FillColumn(*settings.AddOutputColumns(), 0, "score", NScheme::NTypeIds::Float);
+            settings.AddPostingOutputColumnIds(0);
+            settings.SetPostingEmbeddingColumnId(PostingEmbColumnId);
+            FillColumn(*settings.MutableEmbeddingColumn(), MainEmbColumnId, "emb", NScheme::NTypeIds::String);
+            TSearchEnv env(settings);
+            RunSingleLevel(env);
+            auto& posting = env.Read(EReadKind::Posting);
+            UNIT_ASSERT(env.ObservedRead(EReadKind::Posting)->Settings.GetVectorTopK().GetReturnScores());
+            UNIT_ASSERT(!env.ObservedRead(EReadKind::Posting)->Settings.GetVectorTopK().GetOmitVectorPayload());
+            // Deliberately contradict the vectors: the merge must use the score
+            // calculated on the shard, while returning projected vectors intact.
+            posting.Push({{ui64(7), NearVec, 5.0f}, {ui64(8), FarVec, 1.0f}}, true);
+            env.Wake(posting);
+            UNIT_ASSERT_VALUES_EQUAL(env.RowKeys(), (TVector<TString>{"8", "7"}));
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows()[0][1], FarVec);
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows()[0][2], "1");
+        }
+
+        Y_UNIT_TEST(CoveredScoresOmitUnprojectedEmbedding) {
+            auto settings = TSettingsBuilder().UnprefixedHnsw().Covered().EuclideanMetric().TopK(2).Build();
+            settings.MutableOutputColumns()->RemoveLast();
+            settings.MutablePostingOutputColumnIds()->RemoveLast();
+            settings.SetScoreColumnIndex(1);
+            FillColumn(*settings.AddOutputColumns(), 0, "score", NScheme::NTypeIds::Float);
+            settings.AddPostingOutputColumnIds(0);
+            settings.SetPostingEmbeddingColumnId(PostingEmbColumnId);
+            FillColumn(*settings.MutableEmbeddingColumn(), MainEmbColumnId, "emb", NScheme::NTypeIds::String);
+            TSearchEnv env(settings);
+            RunSingleLevel(env);
+            auto& posting = env.Read(EReadKind::Posting);
+            UNIT_ASSERT(env.ObservedRead(EReadKind::Posting)->Settings.GetVectorTopK().GetOmitVectorPayload());
+            UNIT_ASSERT_VALUES_EQUAL(env.ObservedRead(EReadKind::Posting)->Settings.GetVectorTopK().GetColumn(), 1);
+            posting.Push({{ui64(7), NullCell, 5.0f}, {ui64(8), NullCell, 1.0f}}, true);
+            env.Wake(posting);
+            UNIT_ASSERT_VALUES_EQUAL(env.RowKeys(), (TVector<TString>{"8", "7"}));
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows()[0].size(), 2);
+        }
+
+        Y_UNIT_TEST(InnerProductScoresBoundCandidatesAcrossBatches) {
+            auto settings = TSettingsBuilder().UnprefixedHnsw().Covered().InnerProductMetric().TopK(2).Build();
+            settings.MutableOutputColumns()->RemoveLast();
+            settings.MutablePostingOutputColumnIds()->RemoveLast();
+            settings.SetScoreColumnIndex(1);
+            FillColumn(*settings.AddOutputColumns(), 0, "score", NScheme::NTypeIds::Float);
+            settings.AddPostingOutputColumnIds(0);
+            settings.SetPostingEmbeddingColumnId(PostingEmbColumnId);
+            FillColumn(*settings.MutableEmbeddingColumn(), MainEmbColumnId, "emb", NScheme::NTypeIds::String);
+            TSearchEnv env(settings);
+            RunSingleLevel(env);
+            auto& posting = env.Read(EReadKind::Posting);
+            UNIT_ASSERT(env.ObservedRead(EReadKind::Posting)->Settings.GetVectorTopK().GetOmitVectorPayload());
+            // Scores are SQL similarities. Later batches must evict worse
+            // negative similarities even when the bounded heap is already full.
+            posting.Push({{ui64(1), NullCell, -4.0f}, {ui64(2), NullCell, -1.0f}}, false);
+            env.Wake(posting);
+            posting.Push({{ui64(3), NullCell, 3.0f}, {ui64(4), NullCell, 2.0f}}, false);
+            env.Wake(posting);
+            posting.Push({{ui64(5), NullCell, 2.0f}, {ui64(6), NullCell, 0.0f}}, true);
+            env.Wake(posting);
+            UNIT_ASSERT(env.Finished());
+            const auto keys = env.RowKeys();
+            UNIT_ASSERT_VALUES_EQUAL(keys.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(keys[0], "3");
+            UNIT_ASSERT(keys[1] == "4" || keys[1] == "5");
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows()[0][1], "3");
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows()[1][1], "2");
+        }
+
+        Y_UNIT_TEST(InvalidScoreColumnSettingsRejected) {
+            for (bool covered : {false, true}) {
+                TSettingsBuilder builder;
+                builder.UnprefixedHnsw();
+                if (covered) {
+                    builder.Covered();
+                }
+                auto settings = builder.Build();
+                settings.SetScoreColumnIndex(covered ? settings.OutputColumnsSize() : 0);
+                UNIT_ASSERT_EXCEPTION_CONTAINS(TSearchEnv{settings}, yexception,
+                    "Vector score column requires a covered posting read and a valid output position");
+            }
+        }
+
+        Y_UNIT_TEST(CosineScoresPreserveCanonicalRanking) {
+            auto settings = TSettingsBuilder().UnprefixedHnsw().Covered().TopK(1).Build();
+            settings.MutableOutputColumns()->RemoveLast();
+            settings.MutablePostingOutputColumnIds()->RemoveLast();
+            settings.SetScoreColumnIndex(1);
+            FillColumn(*settings.AddOutputColumns(), 0, "score", NScheme::NTypeIds::Float);
+            settings.AddPostingOutputColumnIds(0);
+            settings.SetPostingEmbeddingColumnId(PostingEmbColumnId);
+            FillColumn(*settings.MutableEmbeddingColumn(), MainEmbColumnId, "emb", NScheme::NTypeIds::String);
+            TSearchEnv env(settings);
+            RunSingleLevel(env);
+
+            const auto& top = env.ObservedRead(EReadKind::Posting)->Settings.GetVectorTopK();
+            UNIT_ASSERT(top.GetReturnCosineSimilarity());
+            UNIT_ASSERT(!top.GetReturnScores());
+            UNIT_ASSERT(top.GetOmitVectorPayload());
+            auto& posting = env.Read(EReadKind::Posting);
+            // SQL can round distinct cosine similarities to the same float.
+            posting.Push({{ui64(7), NullCell, 1.0f, 1e-8}, {ui64(8), NullCell, 1.0f, 1e-9},
+                {ui64(9), NullCell, 1.0f, std::numeric_limits<double>::quiet_NaN()}}, true);
+            env.Wake(posting);
+            UNIT_ASSERT(env.Finished());
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows()[0], (TVector<TString>{"8", "1"}));
+        }
+
+        Y_UNIT_TEST(CoveredScoreFirstUsesCanonicalOutputPositions) {
+            auto settings = TSettingsBuilder().UnprefixedHnsw().Covered().EuclideanMetric().TopK(2).Build();
+            settings.ClearOutputColumns();
+            settings.ClearPostingOutputColumnIds();
+            settings.SetScoreColumnIndex(0);
+            FillColumn(*settings.AddOutputColumns(), 0, "__ydb_vector_score", NScheme::NTypeIds::Float);
+            FillColumn(*settings.AddOutputColumns(), MainPkColumnId, "pk", NScheme::NTypeIds::Uint64);
+            settings.AddPostingOutputColumnIds(0);
+            settings.AddPostingOutputColumnIds(PostingPkColumnId);
+            settings.SetPostingEmbeddingColumnId(PostingEmbColumnId);
+            FillColumn(*settings.MutableEmbeddingColumn(), MainEmbColumnId, "emb", NScheme::NTypeIds::String);
+            TSearchEnv env(settings);
+            RunSingleLevel(env);
+            auto& posting = env.Read(EReadKind::Posting);
+            posting.Push({{ui64(7), NullCell, 5.0f}, {ui64(8), NullCell, 1.0f}}, true);
+            env.Wake(posting);
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows()[0], (TVector<TString>{"1", "8"}));
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows()[1], (TVector<TString>{"5", "7"}));
+        }
 
         Y_UNIT_TEST(CoveredIndexSkipsMainRead) {
             TSearchEnv env(TSettingsBuilder().Covered().Build());
@@ -1588,13 +2050,19 @@ namespace NKikimr::NKqp {
 
         Y_UNIT_TEST(PrefixedDirectPostingSkipsLevelTraversal) {
             const ui64 directRoot = NTableIndex::NKMeans::PostingParentFlag | 5;
-            TSearchEnv env(TSettingsBuilder().Prefixed().Build(), {.Input = {{Target, directRoot, false}}});
-            env.Poll();
+            for (const bool enableHnsw : {false, true}) {
+                TSearchEnv env(TSettingsBuilder().Prefixed().EfSearch(70).Build(),
+                    {.Input = {{Target, directRoot, false}}, .EnableHnswIndex = enableHnsw});
+                env.Poll();
 
-            // A root carrying the posting flag has no level subtree: straight to posting.
-            UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Level), 0u);
-            UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Posting), 1u);
-            UNIT_ASSERT_VALUES_EQUAL(RangeParents(*env.ObservedRead(EReadKind::Posting)), TVector<ui64>{directRoot});
+                // A root carrying the posting flag goes straight to its posting range.
+                UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Level), 0u);
+                UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Posting), 1u);
+                const auto posting = env.ObservedRead(EReadKind::Posting);
+                UNIT_ASSERT(!posting->ExpandToFullShards);
+                UNIT_ASSERT(!posting->Settings.HasFullRange());
+                UNIT_ASSERT_VALUES_EQUAL(RangeParents(*posting), TVector<ui64>{directRoot});
+            }
         }
 
         Y_UNIT_TEST(PrefixedMixedRootsReadBothWays) {

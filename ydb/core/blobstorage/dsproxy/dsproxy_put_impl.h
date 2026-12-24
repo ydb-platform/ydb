@@ -41,7 +41,7 @@ private:
     ui32 VMultiPutRequests = 0;
     ui32 VMultiPutResponses = 0;
     NActors::NLog::EPriority ResultPriority = NActors::NLog::PRI_DEBUG;
-    bool EnableRequestMod3x3ForMinLatecy = false;
+    const TMirror3dcPutOptions Mirror3dcPutOptions;
     bool EnableChecksumCalcAndValidation = false;
 
     const TEvBlobStorage::TEvPut::ETactic Tactic;
@@ -123,7 +123,7 @@ private:
 public:
     TPutImpl(const TIntrusivePtr<TBlobStorageGroupInfo> &info, const TIntrusivePtr<TGroupQueues> &state,
             TEvBlobStorage::TEvPut *ev, const TIntrusivePtr<TBlobStorageGroupProxyMon> &mon,
-            bool enableRequestMod3x3ForMinLatecy, TActorId recipient, ui64 cookie, NWilson::TTraceId traceId,
+            TMirror3dcPutOptions mirror3dcPutOptions, TActorId recipient, ui64 cookie, NWilson::TTraceId traceId,
             const TAccelerationParams& accelerationParams, bool enableChecksumCalcAndValidation)
         : Info(info)
         , Blackboard(info, state, ev->HandleClass, NKikimrBlobStorage::EGetHandleClass::AsyncRead)
@@ -132,12 +132,13 @@ public:
         , StatusFlags(0)
         , ApproximateFreeSpaceShare(0.f)
         , Mon(mon)
-        , EnableRequestMod3x3ForMinLatecy(enableRequestMod3x3ForMinLatecy)
+        , Mirror3dcPutOptions(mirror3dcPutOptions)
         , EnableChecksumCalcAndValidation(enableChecksumCalcAndValidation)
         , Tactic(ev->Tactic)
         , AccelerationParams(accelerationParams)
         , History(Info)
     {
+        WrittenBeyondBarrier[0] = ev->WrittenBeyondBarrier;
         BlobMap.emplace(ev->Id, Blobs.size());
         Blobs.emplace_back(std::move(*ev), recipient, cookie, std::move(traceId), /*single=*/ true);
 
@@ -149,7 +150,7 @@ public:
     TPutImpl(const TIntrusivePtr<TBlobStorageGroupInfo> &info, const TIntrusivePtr<TGroupQueues> &state,
             TBatchedVec<TEvBlobStorage::TEvPut::TPtr> &events, const TIntrusivePtr<TBlobStorageGroupProxyMon> &mon,
             NKikimrBlobStorage::EPutHandleClass putHandleClass, TEvBlobStorage::TEvPut::ETactic tactic,
-            bool enableRequestMod3x3ForMinLatecy, const TAccelerationParams& accelerationParams, bool enableChecksumCalcAndValidation)
+            TMirror3dcPutOptions mirror3dcPutOptions, const TAccelerationParams& accelerationParams, bool enableChecksumCalcAndValidation)
         : Info(info)
         , Blackboard(info, state, putHandleClass, NKikimrBlobStorage::EGetHandleClass::AsyncRead)
         , IsDone(events.size())
@@ -157,7 +158,7 @@ public:
         , StatusFlags(0)
         , ApproximateFreeSpaceShare(0.f)
         , Mon(mon)
-        , EnableRequestMod3x3ForMinLatecy(enableRequestMod3x3ForMinLatecy)
+        , Mirror3dcPutOptions(mirror3dcPutOptions)
         , EnableChecksumCalcAndValidation(enableChecksumCalcAndValidation)
         , Tactic(tactic)
         , AccelerationParams(accelerationParams)
@@ -170,6 +171,7 @@ public:
             Y_ABORT_UNLESS(msg.HandleClass == putHandleClass);
             Y_ABORT_UNLESS(msg.Tactic == tactic);
             BlobMap.emplace(msg.Id, Blobs.size());
+            WrittenBeyondBarrier[Blobs.size()] = msg.WrittenBeyondBarrier;
             Blobs.emplace_back(std::move(msg), ev->Sender, ev->Cookie, std::move(ev->TraceId), /*single=*/ false);
 
             auto& blob = Blobs.back();
@@ -317,16 +319,18 @@ public:
 
     void ProcessResponse(TEvBlobStorage::TEvVPutResult& msg) {
         ++VPutResponses;
-        ProcessResponseCommonPart(msg.Record);
-        ui32 orderNumber = GetOrderNumber(VDiskIDFromVDiskID(msg.Record.GetVDiskID()));
+        const TVDiskID disk = VDiskIDFromVDiskID(msg.Record.GetVDiskID());
+        ui32 orderNumber = GetOrderNumber(disk);
+        ProcessResponseCommonPart(msg.Record, disk);
         ProcessResponseBlob(orderNumber, msg.Record);
         History.AddVPutResult(orderNumber, msg.Record.GetStatus(), msg.Record.GetErrorReason());
     }
 
     void ProcessResponse(TEvBlobStorage::TEvVMultiPutResult& msg) {
         ++VMultiPutResponses;
-        ProcessResponseCommonPart(msg.Record);
-        ui32 orderNumber = GetOrderNumber(VDiskIDFromVDiskID(msg.Record.GetVDiskID()));
+        const TVDiskID disk = VDiskIDFromVDiskID(msg.Record.GetVDiskID());
+        ui32 orderNumber = GetOrderNumber(disk);
+        ProcessResponseCommonPart(msg.Record, disk);
         auto vputResult = History.CreateVPutResult(orderNumber, msg.Record.GetStatus(), msg.Record.GetErrorReason());
         for (const auto& item : msg.Record.GetItems()) {
             ProcessResponseBlob(orderNumber, item);
@@ -394,14 +398,15 @@ protected:
     }
 
     template<typename TProtobuf>
-    void ProcessResponseCommonPart(TProtobuf& record) {
+    void ProcessResponseCommonPart(const TProtobuf& record, const TVDiskID& disk) {
         Y_ABORT_UNLESS(record.HasStatus());
         const NKikimrProto::EReplyStatus status = record.GetStatus();
         Y_ABORT_UNLESS(status != NKikimrProto::RACE);
-        if (record.HasStatusFlags()) {
+        const bool normal = Info->IsInNormalState();
+        if (record.HasStatusFlags() && (normal || Info->IsFailRealmIncluded(disk.FailRealm))) {
             StatusFlags.Merge(record.GetStatusFlags());
         }
-        if (record.HasApproximateFreeSpaceShare()) {
+        if (record.HasApproximateFreeSpaceShare() && (normal || Info->IsWriteTargetRealm(disk.FailRealm))) {
             float share = record.GetApproximateFreeSpaceShare();
             if (ApproximateFreeSpaceShare == 0.f || share < ApproximateFreeSpaceShare) {
                 ApproximateFreeSpaceShare = share;

@@ -770,21 +770,24 @@ size_t TStorage::Compact() {
             ++Metrics.TotalDeletedByRetentionMessageCount;
         }
 
-        while (!Messages.empty() && canRemove(Messages.front())) {
-            auto& message = Messages.front();
+        // A later fast offset stays while any slow offset remains. Its group head may still be there.
+        if (SlowMessages.empty()) {
+            while (!Messages.empty() && canRemove(Messages.front())) {
+                auto& message = Messages.front();
 
-            switch (message.GetStatus()) {
-                case EMessageStatus::Unprocessed:
-                case EMessageStatus::Locked:
-                case EMessageStatus::Delayed:
-                    ++Metrics.TotalDeletedByRetentionMessageCount;
-                    break;
-                case EMessageStatus::Committed:
-                case EMessageStatus::DLQ:
-                    break;
+                switch (message.GetStatus()) {
+                    case EMessageStatus::Unprocessed:
+                    case EMessageStatus::Locked:
+                    case EMessageStatus::Delayed:
+                        ++Metrics.TotalDeletedByRetentionMessageCount;
+                        break;
+                    case EMessageStatus::Committed:
+                    case EMessageStatus::DLQ:
+                        break;
+                }
+                RemoveFirstMessageFromFastZone();
+                ++removed;
             }
-            RemoveFirstMessageFromFastZone();
-            ++removed;
         }
     }
 
@@ -1839,6 +1842,17 @@ size_t TStorage::GetMessageCount() const {
 
 ui64 TStorage::GetLastOffset() const {
     return FirstOffset + Messages.size();
+}
+
+static ui64 SaturatedDiff(ui64 a, ui64 b) {
+    return a >= b ? a - b : 0;
+}
+
+ui64 GetMessageCountInQueue(const TStorage& storage, ui64 partitionEndOffset) {
+    const auto& metrics = storage.GetMetrics();
+    ui64 uncommited = SaturatedDiff(metrics.InflightMessageCount, metrics.CommittedMessageCount);
+    ui64 unreaded = SaturatedDiff(partitionEndOffset, storage.GetLastOffset());
+    return uncommited + unreaded;
 }
 
 ui64 TStorage::GetFirstUncommittedOffset() const {

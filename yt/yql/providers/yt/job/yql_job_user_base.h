@@ -1,8 +1,8 @@
 #pragma once
 
 #include "yql_job_base.h"
+#include "yt_codec_job.h"
 
-#include <yt/yql/providers/yt/codec/yt_codec_job.h>
 #include <yql/essentials/providers/common/codec/yql_codec_type_flags.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node.h>
 #include <yql/essentials/minikql/computation/mkql_value_builder.h>
@@ -12,8 +12,7 @@
 #include <yql/essentials/minikql/mkql_terminator.h>
 
 #include <yt/cpp/mapreduce/interface/format.h>
-#include <yt/cpp/mapreduce/io/job_reader.h>
-#include <yt/cpp/mapreduce/io/job_writer.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/reader_impl_base.h>
 
 #include <util/generic/string.h>
 #include <util/generic/vector.h>

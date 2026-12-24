@@ -619,6 +619,25 @@ private:
             || call.NullTreatment != ENullTreatment::Default) {
             Unsupported(range, "aggregate and window call modifiers");
         }
+        TString normalizedName;
+        if (const auto* name = std::get_if<TName>(&call.Callable->Value); name && !name->Module) {
+            normalizedName = Identifier(name->Name);
+            const auto* explicitBinding = Bindings.Callables.FindPtr(normalizedName);
+            if ((explicitBinding && *explicitBinding) || NormalizeName(Ctx.GetPosition(pos), normalizedName)) {
+                // Preserve explicit callable bindings and the generic path's
+                // diagnostics before recognizing a named-argument constructor.
+                normalizedName.clear();
+            }
+        }
+        if (normalizedName == "asstruct") {
+            TExprNode::TListType members;
+            for (const auto& arg : call.Arguments) {
+                if (!arg.Alias) { Error(range, "AsStruct requires all arguments to be named"); }
+                members.push_back(Ctx.NewList(Pos(arg.Alias->Range),
+                    {Atom(Pos(arg.Alias->Range), Identifier(*arg.Alias)), Expression(*arg.Expression)}));
+            }
+            return Call(pos, "AsStruct", std::move(members));
+        }
         TExprNode::TListType args;
         for (const auto& arg : call.Arguments) {
             if (arg.Alias) { Unsupported(range, "named function arguments"); }
@@ -744,6 +763,7 @@ private:
         }
         static const THashMap<TString, TString> builtins = {
             {"nothing", "Nothing"}, {"listfromrange", "ListFromRange"}, {"listconcat", "ListConcat"},
+            {"listmap", "ListMap"},
             {"optionaltype", "OptionalType"}, {"listtype", "ListType"}, {"dicttype", "DictType"},
             {"tupletype", "TupleType"}, {"structtype", "StructType"}, {"varianttype", "VariantType"},
             {"callabletype", "CallableType"}, {"taggedtype", "TaggedType"}, {"streamtype", "StreamType"},

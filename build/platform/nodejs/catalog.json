@@ -285,6 +285,31 @@
           "arch": "arm64"
         }
       ]
+    },
+    "26.15.1": {
+      "add_date": "2026-12-18T08:55:55",
+      "resources": [
+        {
+          "id": 14573233671,
+          "platform": "linux",
+          "arch": "x64"
+        },
+        {
+          "id": 14573235158,
+          "platform": "linux",
+          "arch": "arm64"
+        },
+        {
+          "id": 14573236561,
+          "platform": "darwin",
+          "arch": "x64"
+        },
+        {
+          "id": 14573240223,
+          "platform": "darwin",
+          "arch": "arm64"
+        }
+      ]
     }
   }
 }

@@ -7,6 +7,8 @@
 #include <ydb/library/arrow_kernels/operations.h>
 #include <ydb/library/formats/arrow/scalar/serialization.h>
 
+#include <contrib/libs/apache/arrow/cpp/src/arrow/compute/exec.h>
+
 #include <cstring>
 
 namespace NKikimr::NOlap::NIndexes::NMinMax {
@@ -88,22 +90,38 @@ bool TIndexMeta::Skip(
 
     if (!chunkValue.Min()->is_valid) {
         return true;
-    } else {
-        switch (op.GetOperation()) {
-            case NArrow::NSSA::TIndexCheckOperation::EOperation::Equals:
-                return NArrow::NAccessor::NArrowCompare::Less(requestValue, chunkValue.Min()) ||
-                       NArrow::NAccessor::NArrowCompare::Greater(requestValue, chunkValue.Max());
-            case NArrow::NSSA::TIndexCheckOperation::EOperation::Less:
-                return NArrow::NAccessor::NArrowCompare::LessOrEqual(requestValue, chunkValue.Min());
-            case NArrow::NSSA::TIndexCheckOperation::EOperation::Greater:
-                return NArrow::NAccessor::NArrowCompare::GreaterOrEqual(requestValue, chunkValue.Max());
-            case NArrow::NSSA::TIndexCheckOperation::EOperation::LessOrEqual:
-                return NArrow::NAccessor::NArrowCompare::Less(requestValue, chunkValue.Min());
-            case NArrow::NSSA::TIndexCheckOperation::EOperation::GreaterOrEqual:
-                return NArrow::NAccessor::NArrowCompare::Greater(requestValue, chunkValue.Max());
-            default:
-                Y_ABORT("unexpected operation for min_max index");
+    }
+
+    static const auto intervalType = arrow::duration(arrow::TimeUnit::MICRO);
+    auto value = requestValue;
+    if (requestValue->type->id() == arrow::Type::INT64 && chunkValue.Min()->type->Equals(intervalType)) {
+        // SSA represents Interval literals as signed integers in microseconds.
+        value = requestValue->CastTo(intervalType).ValueOr(nullptr);
+        if (!value) {
+            return false;
         }
+    }
+
+    using ECompare = NKernels::EOperation;
+    const auto compare = [&](ECompare operation, const std::shared_ptr<arrow::Scalar>& bound) {
+        const auto result = arrow::compute::CallFunction(NArrow::NSSA::TSimpleFunction::GetFunctionName(operation), { value, bound });
+        return result.ok() && result->scalar_as<arrow::BooleanScalar>().value;
+    };
+
+    using EIndexOp = NArrow::NSSA::TIndexCheckOperation::EOperation;
+    switch (op.GetOperation()) {
+        case EIndexOp::Equals:
+            return compare(ECompare::Less, chunkValue.Min()) || compare(ECompare::Greater, chunkValue.Max());
+        case EIndexOp::Less:
+            return compare(ECompare::LessEqual, chunkValue.Min());
+        case EIndexOp::Greater:
+            return compare(ECompare::GreaterEqual, chunkValue.Max());
+        case EIndexOp::LessOrEqual:
+            return compare(ECompare::Less, chunkValue.Min());
+        case EIndexOp::GreaterOrEqual:
+            return compare(ECompare::Greater, chunkValue.Max());
+        default:
+            Y_ABORT("unexpected operation for min_max index");
     }
 }
 

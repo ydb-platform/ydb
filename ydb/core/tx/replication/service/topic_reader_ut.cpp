@@ -514,9 +514,11 @@ Y_UNIT_TEST_SUITE(RemoteTopicReader) {
             auto& runtime = Env.GetRuntime();
             NYdb::NTopic::TTopicClient topicClient(Env.GetDriver(), NYdb::NTopic::TTopicClientSettings()
                 .DiscoveryEndpoint(Env.GetEndpoint()).Database(Env.GetDatabase()));
+            runtime.AdvanceCurrentTime(TDuration::Minutes(2));
             ui64 retainedStartOffset = 0;
             for (ui32 attempt = 0; attempt < 10 && retainedStartOffset < InitialOffset + 1; ++attempt) {
-                runtime.AdvanceCurrentTime(TDuration::Minutes(2));
+                // Dispatch the partition's retention wakeups before fetching its offsets.
+                runtime.SimulateSleep(TDuration::Seconds(5));
                 auto description = Env.RunCall([&] {
                     return topicClient.DescribeTopic(TopicPath, NYdb::NTopic::TDescribeTopicSettings().IncludeStats(true)).ExtractValueSync();
                 });

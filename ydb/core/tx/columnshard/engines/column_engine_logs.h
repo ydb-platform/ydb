@@ -97,6 +97,11 @@ public:
         return &LastPortion;
     }
 
+    ui64 BuildNextPortionId(IDbWrapper& db) {
+        db.WriteCounter(LAST_PORTION, ++LastPortion);
+        return LastPortion;
+    }
+
     TInsertWriteId BuildNextInsertWriteId(IDbWrapper& db) {
         db.WriteCounter(LAST_INSERT_WRITE_ID, ++LastInsertWriteId);
         return TInsertWriteId(LastInsertWriteId);

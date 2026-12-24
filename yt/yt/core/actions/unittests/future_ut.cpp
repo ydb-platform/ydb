@@ -37,6 +37,29 @@ struct TNonAssignable
     const int Value = 0;
 };
 
+TEST_F(TFutureTest, IsSetOK)
+{
+    auto promise = NewPromise<int>();
+    auto future = promise.ToFuture();
+    auto voidFuture = future.AsVoid();
+    EXPECT_FALSE(promise.IsSetOK());
+    EXPECT_FALSE(future.IsSetOK());
+    EXPECT_FALSE(voidFuture.IsSetOK());
+
+    promise.Set(42);
+    EXPECT_TRUE(promise.IsSetOK());
+    EXPECT_TRUE(future.IsSetOK());
+    EXPECT_TRUE(voidFuture.IsSetOK());
+    EXPECT_EQ(42, future.GetOrCrash().Value());
+
+    auto failedPromise = NewPromise<int>();
+    auto failed = failedPromise.ToFuture();
+    failedPromise.Set(TError("oops"));
+    EXPECT_FALSE(failedPromise.IsSetOK());
+    EXPECT_FALSE(failed.IsSetOK());
+    EXPECT_FALSE(failed.AsVoid().IsSetOK());
+}
+
 TEST_F(TFutureTest, UniqueVoidOK)
 {
     auto promise = NewPromise<void>();
@@ -1475,6 +1498,147 @@ TEST_F(TFutureTest, AllCombinerDontPropagateCancelation)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST_F(TFutureTest, AllSetTimeout)
+{
+    auto promise = NewPromise<int>();
+    auto combined = AllSet(
+        std::vector{MakeFuture(42), promise.ToFuture()},
+        {.CancelInputOnShortcut = false, .Timeout = TDuration::Zero()});
+
+    auto results = WaitFor(combined)
+        .ValueOrThrow();
+    ASSERT_EQ(2u, results.size());
+    ASSERT_TRUE(results[0].IsOK());
+    EXPECT_EQ(42, results[0].Value());
+    EXPECT_EQ(NYT::EErrorCode::Timeout, results[1].GetCode());
+    EXPECT_FALSE(promise.IsCanceled());
+    promise.Set(17);
+}
+
+TEST_F(TFutureTest, TimedAllSetReleasesInputsOnCancelation)
+{
+    auto pending = NewPromise<TRefCountedPtr>();
+    TWeakPtr<TRefCounted> weak;
+    {
+        auto value = New<TRefCounted>();
+        weak = MakeWeak(value);
+        auto combined = AllSet(
+            std::vector{MakeFuture(std::move(value)), pending.ToFuture()},
+            {.PropagateCancelationToInput = false, .Timeout = TDuration::Minutes(1)});
+
+        EXPECT_TRUE(combined.Cancel(TError("Canceled")));
+        EXPECT_FALSE(pending.IsCanceled());
+    }
+
+    WaitFor(TDelayedExecutor::MakeDelayed(TDuration::Zero()))
+        .ThrowOnError();
+    EXPECT_TRUE(weak.IsExpired());
+}
+
+TEST_F(TFutureTest, SingleInputTimeout)
+{
+    auto promise = NewPromise<void>();
+    std::vector futures{promise.ToFuture()};
+    TFutureCombinerOptions options{
+        .CancelInputOnShortcut = false,
+        .Timeout = TDuration::Zero(),
+    };
+
+    EXPECT_EQ(NYT::EErrorCode::Timeout, WaitFor(AnySet(futures, options)).GetCode());
+    EXPECT_EQ(NYT::EErrorCode::Timeout, WaitFor(AllSucceeded(futures, options)).GetCode());
+    for (const auto& combined : {AnySucceeded(futures, options), AnyNSucceeded(futures, /*n*/ 1, options)}) {
+        auto error = WaitFor(combined);
+        EXPECT_EQ(NYT::EErrorCode::FutureCombinerFailure, error.GetCode());
+        ASSERT_EQ(1u, error.InnerErrors().size());
+        EXPECT_EQ(NYT::EErrorCode::Timeout, error.InnerErrors()[0].GetCode());
+    }
+    EXPECT_FALSE(promise.IsCanceled());
+}
+
+TEST_F(TFutureTest, AnySetTimeoutBeforeReadyInputCallback)
+{
+    auto queue = New<TActionQueue>();
+    auto invoker = CreateSuspendableInvoker(queue->GetInvoker());
+    WaitUntilSet(invoker->Suspend());
+
+    auto pending = NewPromise<int>();
+    auto ready = NewPromise<int>();
+    auto combined = AnySet(
+        std::vector{pending.ToFuture(), ready.ToFuture()},
+        {.Timeout = TDuration::Zero(), .TimeoutInvoker = invoker});
+
+    ready.ToFuture().AsVoid().Subscribe(BIND([invoker, combined] (const TError& /*error*/) {
+        invoker->Resume();
+        EXPECT_TRUE(combined.BlockingWait(TDuration::Seconds(5)));
+    }));
+    ready.Set(42);
+
+    EXPECT_EQ(NYT::EErrorCode::Timeout, combined.GetOrCrash().GetCode());
+}
+
+TEST_F(TFutureTest, AnyNSetTimeout)
+{
+    auto promise = NewPromise<int>();
+    auto combined = AnyNSet(
+        std::vector{promise.ToFuture(), MakeFuture(42), promise.ToFuture()},
+        /*n*/ 2,
+        {.Timeout = TDuration::Zero()});
+
+    auto results = WaitFor(combined)
+        .ValueOrThrow();
+    ASSERT_EQ(2u, results.size());
+    ASSERT_TRUE(results[0].IsOK());
+    EXPECT_EQ(42, results[0].Value());
+    EXPECT_EQ(NYT::EErrorCode::Timeout, results[1].GetCode());
+}
+
+TEST_F(TFutureTest, AnySetMatchingCancelationDuringTimeout)
+{
+    auto queue = New<TActionQueue>();
+    auto invoker = queue->GetInvoker();
+    auto pending = NewPromise<void>();
+    auto entered = NewPromise<void>();
+    auto resume = NewPromise<void>();
+    auto combined = AnySetMatching(
+        std::vector{pending.ToFuture()},
+        [entered, resume] (const TError& /*error*/) noexcept {
+            entered.Set();
+            EXPECT_TRUE(resume.ToFuture().BlockingWait(TDuration::Seconds(5)));
+            return false;
+        },
+        {
+            .PropagateCancelationToInput = false,
+            .Timeout = TDuration::Zero(),
+            .TimeoutInvoker = invoker,
+        });
+
+    ASSERT_TRUE(entered.ToFuture().BlockingWait(TDuration::Seconds(5)));
+    EXPECT_TRUE(combined.Cancel(TError("Canceled")));
+    resume.Set();
+    WaitFor(BIND([] { }).AsyncVia(invoker).Run())
+        .ThrowOnError();
+    EXPECT_FALSE(pending.IsCanceled());
+}
+
+TEST_F(TFutureTest, AnySetMatchingTimeout)
+{
+    auto queue = New<TActionQueue>();
+    auto invoker = queue->GetInvoker();
+    auto promise = NewPromise<void>();
+    auto combined = AnySetMatching(
+        std::vector{OKFuture, promise.ToFuture()},
+        [invoker] (const TError& error) noexcept {
+            return error.GetCode() == NYT::EErrorCode::Timeout && GetCurrentInvoker() == invoker.Get();
+        },
+        {.Timeout = TDuration::Zero(), .TimeoutInvoker = invoker});
+
+    auto result = WaitFor(combined)
+        .ValueOrThrow();
+    EXPECT_EQ(1, result.MatchingIndex);
+    ASSERT_TRUE(result.Results[0]);
+    EXPECT_TRUE(result.Results[0]->IsOK());
+}
+
 TEST_PI(TFutureTest, AllSetWithTimeoutWorks, testing::Bool())
 {
     bool cancelInputOnShortcut = GetParam();
@@ -1510,6 +1674,74 @@ TEST_PI(TFutureTest, AllSetWithTimeoutWorks, testing::Bool())
 
     EXPECT_TRUE(p3.IsSet());
     EXPECT_FALSE(resultOrError.Value()[2].IsOK());
+}
+
+TEST_F(TFutureTest, AllSetWithTimeoutBeforeReadyInputCallback)
+{
+    auto queue = New<TActionQueue>();
+    auto invoker = CreateSuspendableInvoker(queue->GetInvoker());
+    WaitUntilSet(invoker->Suspend());
+
+    auto promise = NewPromise<int>();
+    auto future = promise.ToFuture();
+    auto combined = AllSetWithTimeout(
+        std::vector{future},
+        TDuration::Zero(),
+        {.TimeoutInvoker = GetNullInvoker()},
+        invoker);
+
+    // Void handlers run before typed handlers.
+    future.AsVoid().Subscribe(BIND([invoker, combined] (const TError& /*error*/) {
+        invoker->Resume();
+        EXPECT_TRUE(combined.BlockingWait(TDuration::Seconds(5)));
+    }));
+    promise.Set(42);
+
+    auto results = WaitFor(combined)
+        .ValueOrThrow();
+    ASSERT_EQ(1u, results.size());
+    EXPECT_EQ(NYT::EErrorCode::Timeout, results[0].GetCode());
+}
+
+TEST_F(TFutureTest, AllSetReleasesSuspendedTimeoutInvoker)
+{
+    auto queue = New<TActionQueue>();
+    auto invoker = CreateSuspendableInvoker(queue->GetInvoker());
+    WaitUntilSet(invoker->Suspend());
+
+    auto promise = NewPromise<void>();
+    auto combined = AllSet(
+        std::vector{promise.ToFuture()},
+        {.Timeout = TDuration::Zero(), .TimeoutInvoker = std::move(invoker)});
+
+    ASSERT_TRUE(combined.BlockingWait(TDuration::Seconds(5)));
+    EXPECT_EQ(NYT::EErrorCode::Canceled, combined.GetOrCrash().GetCode());
+}
+
+TEST_F(TFutureTest, AllSetWithTimeoutInvokerDropsCallback)
+{
+    auto promise = NewPromise<void>();
+    auto combined = AllSetWithTimeout(
+        std::vector{promise.ToFuture()},
+        TDuration::Zero(),
+        {.CancelInputOnShortcut = false, .TimeoutInvoker = GetNullInvoker()});
+
+    ASSERT_TRUE(combined.BlockingWait(TDuration::Seconds(5)));
+    EXPECT_EQ(NYT::EErrorCode::Canceled, combined.GetOrCrash().GetCode());
+    EXPECT_FALSE(promise.IsCanceled());
+}
+
+TEST_F(TFutureTest, AllSetWithTimeoutDuplicateInput)
+{
+    auto promise = NewPromise<void>();
+    auto future = promise.ToFuture();
+    auto combined = AllSetWithTimeout(std::vector{future, future}, TDuration::Zero());
+
+    auto results = WaitFor(combined)
+        .ValueOrThrow();
+    ASSERT_EQ(2u, results.size());
+    EXPECT_EQ(NYT::EErrorCode::Timeout, results[0].GetCode());
+    EXPECT_EQ(NYT::EErrorCode::Timeout, results[1].GetCode());
 }
 
 TEST_F(TFutureTest, AllSetWithTimeoutFuturesAreReleased)
@@ -1878,9 +2110,11 @@ TEST_F(TFutureTest, WithDeadlineOnSetValue)
 TEST_F(TFutureTest, WithDeadlineWithError)
 {
     auto deadline = TInstant::Zero();
-    auto result = OKFuture.WithDeadline(deadline, {
-        .Error = TError("Update timed out"),
-    });
+    auto result = OKFuture.WithDeadline(
+        deadline,
+        {
+            .Error = TError("Update timed out"),
+        });
 
     const auto& error = result.GetOrCrash();
     EXPECT_EQ("Update timed out", error.GetMessage());
@@ -1900,9 +2134,11 @@ TEST_F(TFutureTest, WithDeadlineBeforeExpiry)
 TEST_F(TFutureTest, WithDeadlinePreservesCompletedError)
 {
     auto future = MakeFuture<int>(TError("Read failed").With("chunk_id", 42));
-    auto result = future.WithDeadline(TInstant::Zero(), {
-        .Error = TError("Read timed out"),
-    });
+    auto result = future.WithDeadline(
+        TInstant::Zero(),
+        {
+            .Error = TError("Read timed out"),
+        });
 
     EXPECT_EQ(future, result);
     EXPECT_EQ("Read failed", result.GetOrCrash().GetMessage());
@@ -1945,9 +2181,11 @@ TEST_F(TFutureTest, WithDeadlineCancelsInInvoker)
         canceled.Set();
     }));
 
-    auto result = promise.ToFuture().WithDeadline(TInstant::Zero(), {
-        .Invoker = invoker,
-    });
+    auto result = promise.ToFuture().WithDeadline(
+        TInstant::Zero(),
+        {
+            .Invoker = invoker,
+        });
     ASSERT_TRUE(result.IsSet());
     EXPECT_EQ(NYT::EErrorCode::Timeout, result.GetOrCrash().GetCode());
     EXPECT_FALSE(promise.IsCanceled());
@@ -2011,6 +2249,7 @@ TEST_F(TFutureTest, AbandonIsSet)
     auto future = promise.ToFuture();
     promise.Reset();
     EXPECT_TRUE(future.IsSet());
+    EXPECT_FALSE(future.IsSetOK());
 }
 
 TEST_F(TFutureTest, AbandonTryGet)

@@ -18,6 +18,8 @@ struct TStreamLimiterLog {
     TMutex Lock;
     TVector<std::pair<ui64, NYdb::EStatus>> Creates;
     TVector<TActorId> Requests;
+    TVector<TActorId> Grants; // creators, in the order each first received TEvAllowCreateStream
+    THashSet<TActorId> GatedRecipients;
     THashMap<TActorId, ui64> RequesterTargets;
     THashMap<ui64, ui32> Drops;
     std::atomic<ui32> HeldCreates = 0;
@@ -28,12 +30,12 @@ struct TStreamLimiterLog {
         }
     }
 
-    // Targets in the order their creators first asked for a slot.
-    TVector<ui64> GetInitialGrantOrder() {
+    // Targets in the order their creators first received a grant.
+    TVector<ui64> GetGrantOrder() {
         with_lock (Lock) {
             TVector<ui64> order;
-            for (const auto& requester : Requests) {
-                const ui64 target = RequesterTargets.Value(requester, 0);
+            for (const auto& creator : Grants) {
+                const ui64 target = RequesterTargets.Value(creator, 0);
                 if (Find(order, target) == order.end()) {
                     order.push_back(target);
                 }
@@ -103,6 +105,29 @@ private:
     TVector<TAutoPtr<IEventHandle>> Pending;
 };
 
+// Wraps a stream-creator actor to record when it first receives its grant.
+class TGrantRecipientGate: public TDecorator {
+public:
+    TGrantRecipientGate(THolder<IActor> actor, TActorId creator, std::shared_ptr<TStreamLimiterLog> log)
+        : TDecorator(std::move(actor))
+        , Creator(creator)
+        , Log(std::move(log))
+    {}
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext&) override {
+        if (ev->GetTypeRewrite() == TEvPrivate::TEvAllowCreateStream::EventType) {
+            with_lock (Log->Lock) {
+                Log->Grants.push_back(Creator);
+            }
+        }
+        return true;
+    }
+
+private:
+    TActorId Creator;
+    std::shared_ptr<TStreamLimiterLog> Log;
+};
+
 class TRegisterGateInstaller: public TActorRunnableItem::TImpl<TRegisterGateInstaller> {
 public:
     explicit TRegisterGateInstaller(THolder<IActor> installer)
@@ -136,6 +161,37 @@ TActorId InstallStreamLimiterGate(TSchemaSyncEnv& env, std::shared_ptr<TStreamLi
     runtime.Send(new IEventHandle(controller, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "gate not installed");
     return controller;
+}
+
+// Wraps a stream-creator actor on its own mailbox; it has no grant yet, so installing is race-free.
+void InstallGrantRecipientGate(TSchemaSyncEnv& env, TActorId creator, std::shared_ptr<TStreamLimiterLog> log) {
+    auto& runtime = env.Destination.GetRuntime();
+    const TActorId installed = runtime.AllocateEdgeActor();
+    THolder<IActor> installer(new TFunctorActor([creator, log] {
+        TMailbox& mailbox = TActivationContext::AsActorContext().Mailbox;
+        THolder<IActor> gate(new TGrantRecipientGate(THolder<IActor>(mailbox.DetachActor(creator.LocalId())), creator, log));
+        DoActorInit(TActivationContext::ActorSystem(), gate.Get(), creator, {});
+        mailbox.AttachActor(creator.LocalId(), gate.Release());
+    }, installed));
+    auto request = MakeHolder<TEvents::TEvResumeRunnable>(nullptr);
+    request->Item = new TRegisterGateInstaller(std::move(installer));
+    runtime.Send(new IEventHandle(creator, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
+    UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "grant gate not installed");
+}
+
+// Installs a grant-recipient gate on every creator recorded in Requests that isn't gated yet.
+void GateNewRequesters(TSchemaSyncEnv& env, std::shared_ptr<TStreamLimiterLog> log) {
+    TVector<TActorId> fresh;
+    with_lock (log->Lock) {
+        for (const auto& sender : log->Requests) {
+            if (log->GatedRecipients.insert(sender).second) {
+                fresh.push_back(sender);
+            }
+        }
+    }
+    for (const auto& creator : fresh) {
+        InstallGrantRecipientGate(env, creator, log);
+    }
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
@@ -269,6 +325,51 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/late"), "[]");
+    }
+
+    // The walks that see the source drop skip the row while its stream drop waits: the end of the cleanup forgets it.
+    Y_UNIT_TEST(BlockedJoinIsForgottenWhenSourceIsDroppedDuringCleanup) {
+        // No periodic rounds: only the requested ones and the one the end of the cleanup starts.
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {}, "/Root/src", {}, {}, "root@builtin", 0, 3600);
+        const auto rid = env.GetReplicationId();
+        auto requestRound = [&] {
+            ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
+                new TEvPrivate::TEvRunSchemaSyncRound(rid, true));
+        };
+        env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        requestRound();
+        env.WaitFor([&] {
+            return HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED)
+                && env.Describe().TargetsSize() == 1 && SrcStreams(env, "/Root/src/late") == 1;
+        }, "blocked join holding its stream drop");
+
+        const auto dropped = TInstant::Now();
+        env.Exec(env.Source, "DROP TABLE `/Root/src/late`;");
+        requestRound();
+        env.WaitFor([&] { return env.WalkedAfter(dropped); }, "walk after the source drop");
+        // No round in flight: the last one stays the last for a while.
+        auto lastRound = env.Describe().GetSchemaSync().GetLastRoundTime().ShortDebugString();
+        for (auto stableSince = TInstant::Now(); TInstant::Now() - stableSince < TDuration::Seconds(3);) {
+            Sleep(TDuration::MilliSeconds(100));
+            const auto round = env.Describe().GetSchemaSync().GetLastRoundTime().ShortDebugString();
+            if (round != lastRound) {
+                lastRound = round;
+                stableSince = TInstant::Now();
+            }
+        }
+        UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
+
+        env.SetDropStreamLimit(1);
+        env.PokeDropStreamQueue();
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 0; }, "stream drop of the dropped source");
+        // Well within the 30 s backoff of the blocked join.
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetObjectCount() == 0; },
+            "catalog row gone with the source", TDuration::Seconds(10));
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
     }
 
     struct TInjectedTarget {
@@ -405,6 +506,17 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         WaitBlockedAndClean(env, indexed);
     }
 
+    // DONE keeps the blocked join listed with its reason.
+    void CheckBlockedListedAtDone(const NKikimrReplication::TEvDescribeReplicationResult& desc) {
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 1, desc.ShortDebugString());
+        const auto object = desc.GetSchemaSync().GetObjects(0);
+        UNIT_ASSERT_VALUES_EQUAL(object.GetSrcPath(), "/Root/src/late");
+        UNIT_ASSERT_VALUES_EQUAL((int)object.GetState(), (int)NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED);
+        UNIT_ASSERT(!object.HasTargetId());
+        UNIT_ASSERT_STRING_CONTAINS(object.GetIssue(), "Not replicated: DONE before the object joined: ");
+    }
+
     void WaitTargetsGone(TSchemaSyncEnv& env) {
         NKikimrReplication::TEvDescribeReplicationResult desc;
         env.WaitFor([&] {
@@ -428,6 +540,48 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         env.RebootController();
         WaitTargetsGone(env);
         FreePathAndRejoin(env);
+    }
+
+    // The join fails while its index creator waits: the stopped creator is cleanup, not a failed target.
+    Y_UNIT_TEST(StoppedIndexCreatorIsNotAFailedTarget) {
+        TSchemaSyncEnv env;
+        BlockJoin(env);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Creating, TReplication::EStreamState::Removed},
+            {TReplication::ETargetKind::IndexTable, "/Root/src/late/by_value", "/Root/dst/late/by_value/indexImplTable",
+                TReplication::EDstState::Creating, TReplication::EStreamState::Ready},
+        });
+        env.SetDropStreamLimit(0);
+        env.RebootController();
+        const auto rid = env.GetReplicationId();
+        const auto column = [&](ui64 tid, const char* table, const char* key, const char* name) {
+            const auto row = env.LocalQuery(Sprintf(R"((
+                (let key '('('ReplicationId (Uint64 '%lu)) '('%s (Uint64 '%lu))))
+                (return (AsList (SetResult 'R (SelectRow '%s key '('%s)))))
+            ))", rid, key, tid, table, name)).GetValue().GetStruct(0).GetOptional();
+            return row.HasOptional() ? row.GetOptional().GetStruct(0).GetOptional().GetUint32() : 0u;
+        };
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            for (const auto& target : desc.GetTargets()) {
+                if (target.GetSrcPath().EndsWith("/by_value")
+                    && column(target.GetId(), "Targets", "Id", "DstState") == ui32(TReplication::EDstState::Error)
+                    && column(target.GetId(), "SrcStreams", "TargetId", "State") == ui32(TReplication::EStreamState::Removing))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }, "index creator stopped, its stream drop held");
+        env.WaitRound();
+        UNIT_ASSERT_VALUES_EQUAL(env.Counters()["SchemaSyncFailedTargets"], 0);
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetState().GetStandBy().IssuesSize(), 0, desc.ShortDebugString());
+
+        env.SetDropStreamLimit(1);
+        env.PokeDropStreamQueue();
+        WaitTargetsGone(env);
     }
 
     // A restart while the table target is parked behind an index target still being removed; the setup parks nothing.
@@ -478,7 +632,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             return desc.GetState().HasDone();
         }, "done");
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        CheckBlockedListedAtDone(desc);
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late"), 0);
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);
     }
@@ -521,7 +675,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             return desc.GetState().HasDone();
         }, "done");
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        CheckBlockedListedAtDone(desc);
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);
     }
 
@@ -555,7 +709,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             return desc.GetState().HasDone();
         }, "done");
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        CheckBlockedListedAtDone(desc);
         UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/late"), "[]");
     }
 
@@ -659,7 +813,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             return desc.GetState().HasDone();
         }, "done");
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        CheckBlockedListedAtDone(desc);
     }
 
     // The real remover fails and exits: the retry of a later round must start a new one for the same stream.
@@ -1111,8 +1265,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         const auto sameBatch = [&](auto first, auto second) {
             first();
             env.WaitFor([&] { return log->HeldCreates.load() == 1; }, "first create held");
+            GateNewRequesters(env, log); // the first creator has no grant yet: safe to gate it now
             second();
             env.WaitFor([&] { return log->HeldCreates.load() == 2; }, "second create held");
+            GateNewRequesters(env, log); // neither creator has a grant yet: both requests are still held
             release();
         };
 
@@ -1190,12 +1346,12 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             UNIT_ASSERT_C(t3Final == NYdb::EStatus::UNAUTHORIZED, "t3 final create status");
         }
         UNIT_ASSERT_C(t4Final == NYdb::EStatus::SUCCESS, "t4 final create status");
-        // The order of the initial grants: the first request holds the only slot.
-        const auto grants = log->GetInitialGrantOrder();
+        // The order recipients first received TEvAllowCreateStream: the first request holds the only slot.
+        const auto grants = log->GetGrantOrder();
         if (order == EForbiddenOrder::SameBatchForbiddenFirst) {
-            UNIT_ASSERT_C(grants.size() >= 2 && grants[0] == t3 && grants[1] == t4, "t4 not queued behind t3");
+            UNIT_ASSERT_C(grants.size() >= 2 && grants[0] == t3 && grants[1] == t4, "t4 not granted behind t3");
         } else if (order == EForbiddenOrder::SameBatchForbiddenLast) {
-            UNIT_ASSERT_C(grants.size() >= 2 && grants[0] == t4 && grants[1] == t3, "t3 not queued behind t4");
+            UNIT_ASSERT_C(grants.size() >= 2 && grants[0] == t4 && grants[1] == t3, "t3 not granted behind t4");
         }
 
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t4` (key, value) VALUES (2u, "b"u);)");

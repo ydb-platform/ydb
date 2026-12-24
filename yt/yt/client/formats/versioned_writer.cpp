@@ -45,7 +45,7 @@ TFuture<void> TVersionedWriter::Close()
 
 bool TVersionedWriter::Write(TRange<TVersionedRow> rows)
 {
-    if (!Result_.IsSet() || !Result_.GetOrCrash().IsOK()) {
+    if (!Result_.IsSetOK()) {
         return false;
     }
 
@@ -170,7 +170,7 @@ bool TVersionedWriter::Write(TRange<TVersionedRow> rows)
         return false;
     }
 
-    return Result_.IsSet() && Result_.GetOrCrash().IsOK();
+    return Result_.IsSetOK();
 }
 
 TFuture<void> TVersionedWriter::GetReadyEvent()

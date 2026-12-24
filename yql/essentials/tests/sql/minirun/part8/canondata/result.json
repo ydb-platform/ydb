@@ -800,6 +800,20 @@
             "uri": "https://{canondata_backend}/1781765/a173c93434bd360c8f12636e7cfb2943057a075d/resource.tar.gz#test.test_join-pushdown_all_sides-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[join-yqlselect_using_ordered-force-Debug]": [
+        {
+            "checksum": "94dc4b1702043272ed63a97dc40dc39f",
+            "size": 2412,
+            "uri": "https://{canondata_backend}/1775319/7d90e867f8b96f73647f88bae4f687f646e8cbac/resource.tar.gz#test.test_join-yqlselect_using_ordered-force-Debug_/opt.yql"
+        }
+    ],
+    "test.test[join-yqlselect_using_ordered-force-Results]": [
+        {
+            "checksum": "9f9bbb45537e297cb276bbd7833db5cb",
+            "size": 13242,
+            "uri": "https://{canondata_backend}/1775319/7d90e867f8b96f73647f88bae4f687f646e8cbac/resource.tar.gz#test.test_join-yqlselect_using_ordered-force-Results_/results.txt"
+        }
+    ],
     "test.test[json-json_value/on_empty-default.txt-Debug]": [
         {
             "checksum": "c7544e6f3f9666cc6ac051d09c49dff5",
@@ -1190,6 +1204,20 @@
             "checksum": "bfcf3b64b530170a1fe8ceb512f14cc6",
             "size": 1085,
             "uri": "https://{canondata_backend}/1781765/a173c93434bd360c8f12636e7cfb2943057a075d/resource.tar.gz#test.test_select_yql-group_by_a_having_b-default.txt-Results_/results.txt"
+        }
+    ],
+    "test.test[select_yql-group_by_alias_where_collision-2025_02-Debug]": [
+        {
+            "checksum": "08135ea1138d5a135280322d41ed37a7",
+            "size": 446,
+            "uri": "https://{canondata_backend}/1946324/925dc6d936fcb7e98bb465e1b0b4919eaa8847e3/resource.tar.gz#test.test_select_yql-group_by_alias_where_collision-2025_02-Debug_/opt.yql"
+        }
+    ],
+    "test.test[select_yql-group_by_alias_where_collision-2025_02-Results]": [
+        {
+            "checksum": "b18e1645e02b90f9f75a9dcca0e7fdd7",
+            "size": 689,
+            "uri": "https://{canondata_backend}/1946324/925dc6d936fcb7e98bb465e1b0b4919eaa8847e3/resource.tar.gz#test.test_select_yql-group_by_alias_where_collision-2025_02-Results_/results.txt"
         }
     ],
     "test.test[select_yql-group_by_nokey_promotion-default.txt-Debug]": [

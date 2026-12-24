@@ -4,6 +4,7 @@
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/logger/record.h>
+#include <util/charset/utf8.h>
 #include <util/string/cast.h>
 
 #include <algorithm>
@@ -41,7 +42,11 @@ public:
         if (json["microseconds"].IsUInteger()) {
             eventAt = TInstant::MicroSeconds(json["microseconds"].GetUInteger());
         }
-        Store->Log(level, TString(text.substr(0, 4096)), eventAt);
+        constexpr size_t MaxRetainedBytes = 4096;
+        const TStringBuf retained = text.size() > MaxRetainedBytes
+            ? Utf8TruncateRobust(text, MaxRetainedBytes)
+            : TStringBuf(text);
+        Store->Log(level, TString(retained), eventAt);
         Output->WriteData(TLogRecord(record.Priority, text.data(), text.size(), record.MetaFlags));
     }
 
@@ -75,13 +80,6 @@ int Rank(TStringBuf level) {
         return 5;
     }
     return 2;
-}
-
-bool ContainsFolded(TString haystack, TStringBuf needle) {
-    TString pattern(needle);
-    haystack.to_lower();
-    pattern.to_lower();
-    return haystack.Contains(pattern);
 }
 
 TString LogSummary(const TString& message) {
@@ -195,15 +193,47 @@ void TDiagnosticStore::History(TString type, NJson::TJsonValue details, TInstant
     }
 }
 
+TDiagnosticStore::TSearchText::TSearchText(TString text)
+    : Bytes(text)
+{
+    Bytes.to_lower();
+    switch (UTF8Detect<StrictUTF8::Yes>(TStringBuf(text))) {
+        case UTF8:
+            Unicode = ToLowerUTF8(text);
+            if (*Unicode == Bytes) {
+                Unicode = Bytes;
+            }
+            break;
+        case ASCII:
+            Unicode = Bytes;
+            break;
+        case NotUTF8:
+            break;
+    }
+}
+
+bool TDiagnosticStore::TSearchText::Contains(const TSearchText& pattern) const {
+    // Preserve the byte-based comparison if either operand is malformed.
+    if (Unicode && pattern.Unicode) {
+        return Unicode->Contains(*pattern.Unicode);
+    }
+    return Bytes.Contains(pattern.Bytes);
+}
+
 void TDiagnosticStore::Log(TString level, TString message, TInstant at) {
     NJson::TJsonValue row(NJson::JSON_MAP);
     row["level"] = std::move(level);
     row["summary"] = LogSummary(message);
     row["message"] = std::move(message);
     row["at"] = at.ToString();
+    TSearchText pile(row["message"].GetString());
+    std::lock_guard writerLock(LogWriteMutex);
+    // Every writer takes both locks, so the next cursor is stable while preparing the row.
+    row["cursor"] = BootId + ":" + ::ToString(NextLog + 1);
+    TSearchText search(NJson::WriteJson(row, false, true));
     std::lock_guard lock(Mutex);
-    row["cursor"] = BootId + ":" + ::ToString(++NextLog);
-    LogRows.push_back(std::move(row));
+    LogRows.push_back({std::move(row), std::move(search), std::move(pile)});
+    ++NextLog;
     if (LogRows.size() > 5000) {
         LogRows.pop_front();
     }
@@ -251,14 +281,13 @@ void TDiagnosticStore::Operation(TString id, NJson::TJsonValue value, bool inFli
     }
 }
 
+template <class TRow, class TMatches>
 NJson::TJsonValue TDiagnosticStore::Read(
-    const std::deque<NJson::TJsonValue>& rows,
+    const std::deque<TRow>& rows,
     ui64 produced,
     TStringBuf after,
-    TStringBuf level,
-    TStringBuf search,
-    TStringBuf pile,
-    std::optional<size_t> tailLimit) const
+    std::optional<size_t> tailLimit,
+    TMatches matches) const
 {
     NJson::TJsonValue result(NJson::JSON_MAP);
     result["boot_id"] = BootId;
@@ -266,14 +295,14 @@ NJson::TJsonValue TDiagnosticStore::Read(
     result["retained_count"] = static_cast<ui64>(rows.size());
     result["total_count"] = produced;
     result["dropped_count"] = produced - rows.size();
-    result["oldest_at"] = rows.empty() ? NJson::TJsonValue() : rows.front()["at"];
-    result["newest_at"] = rows.empty() ? NJson::TJsonValue() : rows.back()["at"];
+    result["oldest_at"] = rows.empty() ? NJson::TJsonValue() : RowValue(rows.front())["at"];
+    result["newest_at"] = rows.empty() ? NJson::TJsonValue() : RowValue(rows.back())["at"];
     result["rows"] = NJson::TJsonValue(NJson::JSON_ARRAY);
     bool found = after.empty();
     size_t first = 0;
     if (!after.empty()) {
         for (size_t i = 0; i < rows.size(); ++i) {
-            if (rows[i]["cursor"].GetString() == after) {
+            if (RowValue(rows[i])["cursor"].GetString() == after) {
                 found = true;
                 first = i + 1;
                 break;
@@ -289,15 +318,12 @@ NJson::TJsonValue TDiagnosticStore::Read(
     // captured ring. One additional match detects omitted cursor coverage.
     for (size_t i = rows.size(); i > first; --i) {
         const auto& row = rows[i - 1];
-        if ((level.empty() || Rank(row["level"].GetString()) >= Rank(level))
-            && (search.empty() || ContainsFolded(NJson::WriteJson(row, false, true), search))
-            && (pile.empty() || ContainsFolded(row["message"].GetString(), pile)))
-        {
+        if (matches(row)) {
             if (selected.size() == limit) {
                 tailClipped = true;
                 break;
             }
-            selected.push_back(&row);
+            selected.push_back(&RowValue(row));
         }
     }
     for (auto it = selected.rbegin(); it != selected.rend(); ++it) {
@@ -305,13 +331,13 @@ NJson::TJsonValue TDiagnosticStore::Read(
     }
     result["coverage_gap"] = gap;
     result["tail_clipped"] = tailClipped;
-    result["next_cursor"] = rows.empty() ? TString(after) : rows.back()["cursor"].GetString();
+    result["next_cursor"] = rows.empty() ? TString(after) : RowValue(rows.back())["cursor"].GetString();
     return result;
 }
 
 NJson::TJsonValue TDiagnosticStore::ReadHistory(TStringBuf after, std::optional<size_t> tailLimit) const {
     std::lock_guard lock(Mutex);
-    return Read(HistoryRows, NextHistory, after, {}, {}, {}, tailLimit);
+    return Read(HistoryRows, NextHistory, after, tailLimit, [](const auto&) { return true; });
 }
 
 NJson::TJsonValue TDiagnosticStore::ReadLogs(
@@ -321,8 +347,15 @@ NJson::TJsonValue TDiagnosticStore::ReadLogs(
     TStringBuf pile,
     std::optional<size_t> tailLimit) const
 {
+    const TSearchText searchPattern{TString(search)};
+    const TSearchText pilePattern{TString(pile)};
+    const int minimumRank = Rank(level);
     std::lock_guard lock(Mutex);
-    auto result = Read(LogRows, NextLog, after, level, search, pile, tailLimit);
+    auto result = Read(LogRows, NextLog, after, tailLimit, [&](const TLogRow& row) {
+        return (level.empty() || Rank(row.Value["level"].GetString()) >= minimumRank)
+            && (search.empty() || row.Search.Contains(searchPattern))
+            && (pile.empty() || row.Pile.Contains(pilePattern));
+    });
     result["capture_level"] = Level;
     result["debug_available"] = Level == "debug" || Level == "trace";
     return result;

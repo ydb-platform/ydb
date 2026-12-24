@@ -100,7 +100,7 @@ Y_UNIT_TEST_SUITE(BSCRestartPDisk) {
         const TActorId sender = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
         for (auto& pdisk : env.PDiskActors) {
             env.Runtime->WrapInActorContext(sender, [&] () {
-                env.Runtime->Send(new IEventHandle(EvBecomeError, 0, pdisk, sender, nullptr, 0));
+                env.Runtime->Send(IEventHandle::Create(EvBecomeError, 0, pdisk, sender, nullptr, 0));
             });
         }
 
@@ -134,7 +134,7 @@ Y_UNIT_TEST_SUITE(BSCRestartPDisk) {
         const TActorId sender = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
         for (size_t i = 0; i < env.PDiskActors.size() - 1; i++) {
             env.Runtime->WrapInActorContext(sender, [&] () {
-                env.Runtime->Send(new IEventHandle(EvBecomeError, 0, env.PDiskActors[i], sender, nullptr, 0));
+                env.Runtime->Send(IEventHandle::Create(EvBecomeError, 0, env.PDiskActors[i], sender, nullptr, 0));
             });
         }
 

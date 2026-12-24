@@ -1,9 +1,11 @@
 #include <ydb/core/formats/arrow/accessor/abstract/minmax_utils.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/meta.h>
 
+#include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/scalar.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/generic/ylimits.h>
 
 namespace NKikimr::NArrow::NAccessor {
 
@@ -38,20 +40,34 @@ Y_UNIT_TEST_SUITE(TMinMaxSerializationTests) {
         TMinMax minmax = *arrow::StructScalar::Make({ minScalar, maxScalar }, { "min", "max" }).ValueOrDie();
         CheckRoundTrip(minmax);
     }
+
+    Y_UNIT_TEST(ComputedIntervalBoundsRoundTrip) {
+        const auto type = arrow::duration(arrow::TimeUnit::MICRO);
+        arrow::DurationBuilder builder(type, arrow::default_memory_pool());
+        UNIT_ASSERT(builder.AppendValues({ -10, -20 }).ok());
+
+        const auto minmax = TMinMax::Compute(builder.Finish().ValueOrDie());
+        UNIT_ASSERT(minmax.Min()->Equals(arrow::DurationScalar(-20, type)));
+        UNIT_ASSERT(minmax.Max()->Equals(arrow::DurationScalar(-10, type)));
+        CheckRoundTrip(minmax);
+    }
 }
 
 namespace {
 
 using EOp = NArrow::NSSA::TIndexCheckOperation::EOperation;
+using NOlap::NIndexes::NMinMax::TIndexMeta;
+
+TMinMax MakeChunkFromScalars(const std::shared_ptr<arrow::Scalar>& min, const std::shared_ptr<arrow::Scalar>& max) {
+    return *arrow::StructScalar::Make({ min, max }, { "min", "max" }).ValueOrDie();
+}
 
 TMinMax MakeChunk(i32 min, i32 max) {
-    return *arrow::StructScalar::Make({ std::make_shared<arrow::Int32Scalar>(min), std::make_shared<arrow::Int32Scalar>(max) }, { "min", "max" })
-                .ValueOrDie();
+    return MakeChunkFromScalars(std::make_shared<arrow::Int32Scalar>(min), std::make_shared<arrow::Int32Scalar>(max));
 }
 
 bool Skip(TMinMax indexValues, i32 request, EOp op) {
-    return NOlap::NIndexes::NMinMax::TIndexMeta::Skip(
-        indexValues, std::make_shared<arrow::Int32Scalar>(request), NArrow::NSSA::TIndexCheckOperation(op, true));
+    return TIndexMeta::Skip(indexValues, std::make_shared<arrow::Int32Scalar>(request), NArrow::NSSA::TIndexCheckOperation(op, true));
 }
 
 }   // namespace
@@ -117,6 +133,26 @@ Y_UNIT_TEST_SUITE(TMinMaxIndexSkipCorrectness) {
         UNIT_ASSERT(Skip(indexValues, 15, EOp::Greater));
         UNIT_ASSERT(Skip(indexValues, 15, EOp::LessOrEqual));
         UNIT_ASSERT(Skip(indexValues, 15, EOp::GreaterOrEqual));
+    }
+
+    Y_UNIT_TEST(IntervalWithInt64Request) {
+        const auto type = arrow::duration(arrow::TimeUnit::MICRO);
+        const auto indexValues =
+            MakeChunkFromScalars(std::make_shared<arrow::DurationScalar>(-20, type), std::make_shared<arrow::DurationScalar>(-10, type));
+        UNIT_ASSERT(!TIndexMeta::Skip(indexValues, std::make_shared<arrow::Int64Scalar>(-15), { EOp::Equals, true }));
+        UNIT_ASSERT(TIndexMeta::Skip(indexValues, std::make_shared<arrow::Int64Scalar>(-25), { EOp::Equals, true }));
+    }
+
+    Y_UNIT_TEST(UInt64BoundsOutsideInt64Range) {
+        const auto bound = std::make_shared<arrow::UInt64Scalar>(Max<ui64>());
+        const auto indexValues = MakeChunkFromScalars(bound, bound);
+        UNIT_ASSERT(!TIndexMeta::Skip(indexValues, std::make_shared<arrow::Int64Scalar>(-1), { EOp::Greater, true }));
+        UNIT_ASSERT(TIndexMeta::Skip(indexValues, bound, { EOp::Greater, true }));
+    }
+
+    Y_UNIT_TEST(Int64UpperBoundOutsideExactDoubleRange) {
+        const auto indexValues = MakeChunkFromScalars(std::make_shared<arrow::Int64Scalar>(0), std::make_shared<arrow::Int64Scalar>(Max<i64>()));
+        UNIT_ASSERT(!TIndexMeta::Skip(indexValues, std::make_shared<arrow::DoubleScalar>(1.5), { EOp::Equals, true }));
     }
 
 }   // Y_UNIT_TEST_SUITE

@@ -1,6 +1,7 @@
 YQL_LIBRARY()
 
 PEERDIR(
+    ydb/library/conclusion/verify
     ydb/core/formats/arrow
     ydb/core/formats/arrow/accessor/abstract
     ydb/library/formats/arrow

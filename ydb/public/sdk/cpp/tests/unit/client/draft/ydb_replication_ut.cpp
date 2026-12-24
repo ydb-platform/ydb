@@ -140,6 +140,22 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         check();
     }
 
+    Y_UNIT_TEST(RunningStateIssues) {
+        Ydb::Replication::DescribeReplicationResult proto;
+        proto.mutable_running();
+        UNIT_ASSERT(TDescription(proto).GetRunningState().GetIssues().Empty());
+
+        auto* issue = proto.mutable_running()->add_issues();
+        issue->set_message("Schema sync degraded: 1 target(s) failed");
+        issue->set_severity(static_cast<uint32_t>(NIssue::ESeverity::Warning));
+        const TDescription desc(proto);
+        UNIT_ASSERT(desc.GetState() == TDescription::EState::Running);
+        const auto& issues = desc.GetRunningState().GetIssues();
+        UNIT_ASSERT_VALUES_EQUAL(issues.Size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(issues.begin()->GetMessage(), "Schema sync degraded: 1 target(s) failed");
+        UNIT_ASSERT(issues.begin()->GetSeverity() == NIssue::ESeverity::Warning);
+    }
+
     Y_UNIT_TEST(SchemaSyncAbsent) {
         const TDescription desc{Ydb::Replication::DescribeReplicationResult()};
         UNIT_ASSERT(!desc.GetSchemaSync());
@@ -168,7 +184,9 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         object.add_issues()->set_message("occupied");
         object.set_kind(TObject::KIND_TOPIC);
         sync.add_objects()->set_state(TObject::STATE_DROPPING);
-        sync.add_not_replicated("/src/a/by_vector");
+        auto& skipped = *sync.add_not_replicated_objects();
+        skipped.set_source_path("/src/a/by_vector");
+        skipped.set_reason("unsupported");
 
         const TDescription desc(proto);
         const auto& schemaSync = desc.GetSchemaSync();
@@ -187,7 +205,9 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         UNIT_ASSERT(schemaSync->Objects[0].Kind == TDescription::TSchemaSyncObject::EKind::Topic);
         UNIT_ASSERT(schemaSync->Objects[1].State == TDescription::TSchemaSyncObject::EState::Dropping);
         UNIT_ASSERT(schemaSync->Objects[1].Kind == TDescription::TSchemaSyncObject::EKind::Unspecified);
-        UNIT_ASSERT_VALUES_EQUAL(schemaSync->NotReplicated.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(schemaSync->NotReplicated[0], "/src/a/by_vector");
+        UNIT_ASSERT_VALUES_EQUAL(schemaSync->NotReplicatedObjects.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(schemaSync->NotReplicatedObjects[0].SourcePath, "/src/a/by_vector");
+        UNIT_ASSERT_VALUES_EQUAL(schemaSync->NotReplicatedObjects[0].Reason, "unsupported");
     }
+
 } // Y_UNIT_TEST_SUITE(ReplicationDescription)

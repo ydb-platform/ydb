@@ -12,11 +12,12 @@ namespace NKikimr::NOlap {
 class TModificationRestoreTask: public NDataReader::IRestoreTask, public NColumnShard::TMonitoringObjectsCounter<TModificationRestoreTask> {
 private:
     using TBase = NDataReader::IRestoreTask;
+    using EReadMode = TEvColumnShard::TEvInternalScan::EReadMode;
     NEvWrite::TWriteData WriteData;
     std::shared_ptr<IMerger> Merger;
     NArrow::TContainerWithIndexes<arrow::RecordBatch> IncomingData;
     const TWritingContext Context;
-    bool ReadOnlyConflicts;
+    const EReadMode ReadMode;
     virtual std::unique_ptr<TEvColumnShard::TEvInternalScan> DoBuildRequestInitiator() const override;
 
     using EErrorClass = NColumnShard::TEvPrivate::TEvWriteBlobsResult::EErrorClass;
@@ -39,7 +40,7 @@ public:
     virtual TDuration GetTimeout() const override;
 
     TModificationRestoreTask(NEvWrite::TWriteData&& writeData, const std::shared_ptr<IMerger>& merger,
-        const NArrow::TContainerWithIndexes<arrow::RecordBatch>& incomingData, const TWritingContext& context, const bool readOnlyConflicts);
+        const NArrow::TContainerWithIndexes<arrow::RecordBatch>& incomingData, const TWritingContext& context, const EReadMode readMode);
 };
 
 }   // namespace NKikimr::NOlap

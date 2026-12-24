@@ -5,6 +5,17 @@
 
 namespace NYql {
 
+struct TYqlUnionByName {
+    TColumnOrder Order;
+    TExprNode::TListType Renames;
+    TVector<const TStructExprType*> Types;
+};
+
+// Resolve Spark-compatible names and build per-input normalization lambdas and types.
+TMaybe<TYqlUnionByName> BuildYqlUnionByName(
+    const TExprNode& settings, const TExprNode::TListType& inputs,
+    TExprContext& ctx, const TTypeAnnotationContext& types);
+
 // A struct field matched to its bound star column, if there is one.
 struct TSqlStarItem {
     // Physical field read from the struct.

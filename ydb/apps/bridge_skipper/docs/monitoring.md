@@ -26,7 +26,7 @@ the browser's IANA zone with date-specific DST offsets.
 | --- | --- |
 | `cluster_id`, `mode`, `now`, `loop_age_ms` | Cluster, acknowledged Observe/Manual/Auto, current UTC and controller progress. |
 | `controller_boot_id`, `controller_ready`, `mode_revision`, `snapshot_revision` | Current-boot concurrency/eligibility tokens. A semantic revision changes for relevant state or availability changes. |
-| `database_status`, `database_revision`, `database_expires_in_ms` | Per-database storage owners, modes, per-pile synchronization, completeness and report time. A client polling with its last `X-Skipper-Database-Revision` receives the rest of the state without `database_status` while that revision is current. The revision changes when evidence expires. Each response includes the milliseconds until the next evidence expiry, or null when no expiry is pending. The dashboard uses this interval to mark the displayed report stale if polling stops. |
+| `database_status`, `database_revision`, `database_expires_in_ms` | Per-database storage owners, modes, per-pile synchronization, completeness and report time. The summary counts databases with known ordinary pools in `without_full_bridge_protection` and databases with incomplete owner or pool information and no known ordinary pools in `unknown_bridge_protection`. A client polling with its last `X-Skipper-Database-Revision` receives the rest of the state without `database_status` while that revision is current. The revision changes when evidence expires. Each response includes the milliseconds until the next evidence expiry, or null when no expiry is pending. The dashboard uses this interval to mark the displayed report stale if polling stops. |
 | `view`, `last_observed_view` | Fresh selected view, and last observed roles retained through gaps. Each includes decimal generation, exact pile names/states, lifecycle pending, conversion, source and send age. |
 | `generation_high_water` | Effective generation floor; can exceed acknowledged persistence during a failed save. |
 | `cards[]` | Canonical JSON/HTML projection in exact-name alphabetical order: state, compact current/last-known assessments, incident, evidence TTL/expiry, endpoint URI references and per-action availability/reasons. |
@@ -203,6 +203,14 @@ SUSPENDED_PILE_LOST NO_MUTATION_ENDPOINT STATE_WRITE_FAILED
 named `bridge_skipper`. Adapt the job selector and time thresholds to the
 deployed timing configuration and measured workload. The examples use the
 8 s evidence TTL and do not establish production timing qualification.
+`SkipperLoopStalled` fires after its condition persists for 30 s: the last
+controller tick is more than 5 s old, or a successful scrape has no loop-age
+series for that target. The latter covers stalls before the first tick.
+The rule matches on `job` and `instance`. Preserve both labels on `up` and
+`skipper_loop_age_seconds`, and assign each target a unique pair in the rule's
+query scope. Keep instance values distinct across clusters if the rule
+evaluates their metrics together. Run the rule tests with
+`promtool test rules alerts_test.yaml` from this directory.
 The stale-view rule warns above 4 s before the selected-view series disappears
 at expiry. Use 1 s scrape and rule-evaluation intervals for that short window;
 slower monitoring requires coordinated threshold and TTL adjustments.

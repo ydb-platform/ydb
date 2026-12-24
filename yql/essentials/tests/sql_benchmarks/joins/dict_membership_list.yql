@@ -1,0 +1,5 @@
+SELECT
+    YQL::JoinDict(lhs, rhs, AsAtom('LeftSemi')) AS value
+FROM
+    Input
+;

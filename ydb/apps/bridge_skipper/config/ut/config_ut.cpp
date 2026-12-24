@@ -56,6 +56,7 @@ Y_UNIT_TEST_SUITE(TSkipperConfiguration) {
             "timing: {state_poll_interval_seconds: 1, read_timeout_seconds: 5, round_interval_seconds: 10, "
             "selfcheck_operation_timeout_seconds: 12, evidence_ttl_seconds: 30, confirm_seconds: 20}\n"));
         UNIT_ASSERT_VALUES_EQUAL(config.Timing.ReadTimeout, TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(config.Timing.RoundInterval, TDuration::Seconds(10));
         UNIT_ASSERT_VALUES_EQUAL(config.Timing.SelfCheckClientTimeout, TDuration::Seconds(14));
         UNIT_ASSERT_VALUES_EQUAL(config.Timing.EvidenceTtl, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(config.Timing.Confirm, TDuration::Seconds(20));
@@ -132,6 +133,19 @@ Y_UNIT_TEST_SUITE(TSkipperConfiguration) {
         Reject("cluster_id: c\nendpoints: {a: [grpc://a:1, grpc://a:01]}\n", "duplicate endpoint");
     }
 
+    Y_UNIT_TEST(DetectsEquivalentIpv6EndpointsWithoutRewritingThem) {
+        Reject(
+            "cluster_id: c\nendpoints: {a: ['grpc://[2001:DB8:0:0:0:0:0:1]:2135'], b: ['grpc://[2001:db8::1]:2135']}\n",
+            "duplicate endpoint");
+        const auto config = ParseConfig(
+            "cluster_id: c\nendpoints: {"
+            "a: ['grpc://[2001:DB8:0:0:0:0:0:1]:2135'], "
+            "b: ['grpc://[2001:db8::1]:2136', 'grpc://[2001:db8::2]:2135']}\n");
+        const auto& endpoint = config.Endpoints.at("a").front();
+        UNIT_ASSERT_VALUES_EQUAL(endpoint.Uri, "grpc://[2001:DB8:0:0:0:0:0:1]:2135");
+        UNIT_ASSERT_VALUES_EQUAL(endpoint.Host, "[2001:DB8:0:0:0:0:0:1]");
+    }
+
     Y_UNIT_TEST(EveryTimingConstraintHasBoundaryCoverage) {
         Reject(Minimal("timing: {read_timeout_seconds: 7}\n"), "state_poll_interval_seconds + read_timeout_seconds < evidence_ttl_seconds");
         Reject(Minimal("timing: {state_poll_interval_seconds: 7}\n"), "state_poll_interval_seconds + read_timeout_seconds < evidence_ttl_seconds");
@@ -146,9 +160,11 @@ Y_UNIT_TEST_SUITE(TSkipperConfiguration) {
     }
 
     Y_UNIT_TEST(NumericAndTypedValidationCannotBeBypassed) {
-        for (const auto value : {"0", "-1", "1.5", "null", "true", "+1", "18446744073709551616", "18446744073709551615"}) {
+        for (const auto value : {"0", "-1", "1.5", "null", "true", "+1", "18446744073709551616"}) {
             UNIT_ASSERT_EXCEPTION(ParseConfig(Minimal(TStringBuilder() << "timing: {state_poll_interval_seconds: " << value << "}\n")), yexception);
         }
+        Reject(Minimal("timing: {state_poll_interval_seconds: 18446744073709551615}\n"),
+            "state_poll_interval_seconds is too large");
         Reject(Minimal("health_endpoints_per_pile: 0\n"), "positive decimal integer");
         Reject(Minimal("health_endpoints_per_pile: 4294967296\n"), "too large");
         Reject(Minimal("logging: {level: unknown}\n"), "unsupported logging.level");
@@ -225,6 +241,8 @@ Y_UNIT_TEST_SUITE(TSkipperConfiguration) {
             UNIT_ASSERT_VALUES_EQUAL(config.Http.Listen, listen);
             UNIT_ASSERT_VALUES_EQUAL(config.Http.TrustedAuthorities.size(), 3);
             UNIT_ASSERT_VALUES_EQUAL(config.Http.TrustedAuthorities[0], "proxy.example");
+            UNIT_ASSERT_VALUES_EQUAL(config.Http.TrustedAuthorities[1], "proxy.example:8443");
+            UNIT_ASSERT_VALUES_EQUAL(config.Http.TrustedAuthorities[2], "[2001:db8::1]:443");
         }
         UNIT_ASSERT(ParseConfig(Minimal("http: {trusted_authorities: []}\n")).Http.TrustedAuthorities.empty());
     }
@@ -254,12 +272,14 @@ Y_UNIT_TEST_SUITE(TSkipperConfiguration) {
         UNIT_ASSERT(ParseEntrypointArguments({"--help"}).Action == EEntrypointAction::Help);
         UNIT_ASSERT(ParseEntrypointArguments({"--version"}).Action == EEntrypointAction::Version);
         UNIT_ASSERT(ParseEntrypointArguments({"--config=c", "--state-dir=s", "--clear-pending-mutation"}).ClearPendingMutation);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(ParseEntrypointArguments({"--config=c", "--state-dir=s", "--clear-pending-mutation=true"}),
+            yexception, "--clear-pending-mutation does not take a value");
         UNIT_ASSERT(EntrypointHelp().Contains("--clear-pending-mutation"));
         for (const TVector<TString>& bad : {
                 TVector<TString>{}, {"--check-config"}, {"--config", "c"},
                 {"--config=c", "--state-dir=s", "--member-id=m"}, {"--token", "secret"},
                 {"--config", "--state-dir", "s"}, {"--config="}, {"--help=true"},
-                {"--help", "--version"}, {"--help", "--help"}, {"--clear-pending-mutation=true"},
+                {"--help", "--version"}, {"--help", "--help"},
                 {"--config=c", "--state-dir=s", "--clear-pending-mutation", "--clear-pending-mutation"}}) {
             UNIT_ASSERT_EXCEPTION(ParseEntrypointArguments(bad), yexception);
         }

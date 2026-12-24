@@ -490,9 +490,13 @@ std::pair<INode::TPtr, INode::TPtr> BuildDefaultExpressionSource(
     return {std::move(contextText), std::move(exprText)};
 }
 
-INode::TPtr CreateSetDefaultValueConstraint(const TDefaultExpression& defaultExpr, TPosition pos, const INode& node) {
+TNodePtr InitDefaultExpression(const TNodePtr& expr, TContext& ctx) {
+    return MakeIntrusive<TDefaultExpressionSource>(expr)->Build(ctx);
+}
+
+INode::TPtr CreateSetDefaultValueConstraint(const TDefaultExpression& defaultExpr, TNodePtr value, TPosition pos, const INode& node) {
     auto [contextText, exprText] = BuildDefaultExpressionSource(defaultExpr, pos);
-    return node.Q(node.Y(node.Q("setDefaultValue"), defaultExpr.Expr, contextText, exprText));
+    return node.Q(node.Y(node.Q("setDefaultValue"), std::move(value), contextText, exprText));
 }
 
 INode::TPtr CreateDefaultSourceConstraint(const TDefaultExpression& defaultExpr, TPosition pos, const INode& node) {
@@ -1385,11 +1389,12 @@ public:
 
                 if (col.Default && col.Default->Expr) {
                     const auto& defaultExpr = *col.Default;
-                    if (!defaultExpr.Expr->Init(ctx, src)) {
+                    auto value = InitDefaultExpression(defaultExpr.Expr, ctx);
+                    if (!value) {
                         return false;
                     }
 
-                    columnConstraints = L(columnConstraints, Q(Y(Q("default"), defaultExpr.Expr)));
+                    columnConstraints = L(columnConstraints, Q(Y(Q("default"), std::move(value))));
                     columnConstraints = L(columnConstraints, CreateDefaultSourceConstraint(defaultExpr, Pos_, *this));
                 }
 
@@ -1756,11 +1761,12 @@ public:
 
                 if (col.Default && col.Default->Expr) {
                     const auto& defaultExpr = *col.Default;
-                    if (!defaultExpr.Expr->Init(ctx, src)) {
+                    auto value = InitDefaultExpression(defaultExpr.Expr, ctx);
+                    if (!value) {
                         return false;
                     }
 
-                    columnConstraints = L(columnConstraints, Q(Y(Q("default"), defaultExpr.Expr)));
+                    columnConstraints = L(columnConstraints, Q(Y(Q("default"), std::move(value))));
                     columnConstraints = L(columnConstraints, CreateDefaultSourceConstraint(defaultExpr, Pos_, *this));
                 }
 
@@ -1860,11 +1866,12 @@ public:
                         YQL_ENSURE(col.Default->Expr);
 
                         const auto& defaultExpr = *col.Default;
-                        if (!defaultExpr.Expr->Init(ctx, src)) {
+                        auto value = InitDefaultExpression(defaultExpr.Expr, ctx);
+                        if (!value) {
                             return false;
                         }
 
-                        columnDesc = L(columnDesc, CreateSetDefaultValueConstraint(defaultExpr, Pos_, *this));
+                        columnDesc = L(columnDesc, CreateSetDefaultValueConstraint(defaultExpr, std::move(value), Pos_, *this));
                         columns = L(columns, Q(columnDesc));
 
                         break;

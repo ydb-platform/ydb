@@ -1243,7 +1243,9 @@ NApi::TPartitionTablesOptions SerializeOptionsForGetTablePartitions(
     NApi::TPartitionTablesOptions result;
     SetTransactionId(&result, transactionId);
     result.PartitionMode = ToApiTablePartitionMode(options.PartitionMode_);
-    result.DataWeightPerPartition = options.DataWeightPerPartition_;
+    if (options.DataWeightPerPartition_) {
+        result.DataWeightPerPartition = *options.DataWeightPerPartition_;
+    }
     if (options.MaxPartitionCount_) {
         result.MaxPartitionCount = *options.MaxPartitionCount_;
     }

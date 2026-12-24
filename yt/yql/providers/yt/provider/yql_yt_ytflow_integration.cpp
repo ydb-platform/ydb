@@ -9,6 +9,8 @@
 #include <yql/essentials/providers/common/schema/expr/yql_expr_schema.h>
 #include <yql/essentials/utils/log/log.h>
 
+#include <yt/cpp/mapreduce/interface/config.h>
+
 #include <yt/yql/providers/yt/expr_nodes/yql_yt_expr_nodes.h>
 #include <yt/yql/providers/yt/lib/row_spec/yql_row_spec.h>
 #include <yt/yql/providers/ytflow/expr_nodes/yql_ytflow_expr_nodes.h>

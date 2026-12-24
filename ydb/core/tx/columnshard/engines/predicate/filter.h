@@ -101,7 +101,7 @@ public:
         const NArrow::NMerger::TSortableBatchPosition& start, const NArrow::NMerger::TSortableBatchPosition& end) const;
     bool CheckPoint(const NArrow::NMerger::TSortableBatchPosition& point) const;
 
-    NArrow::TColumnFilter BuildFilter(const std::shared_ptr<NArrow::TGeneralContainer>& data) const;
+    [[nodiscard]] TConclusion<NArrow::TColumnFilter> BuildFilter(const std::shared_ptr<NArrow::TGeneralContainer>& data) const;
 
     std::set<std::string> GetColumnNames() const {
         std::set<std::string> result;

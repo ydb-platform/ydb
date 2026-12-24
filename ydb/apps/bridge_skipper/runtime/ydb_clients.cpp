@@ -258,15 +258,11 @@ public:
                         return;
                     }
                     TString mainYaml;
-                    TString storageYaml;
                     if (!config.Transient()) {
                         for (const auto& entry : config.GetConfigs()) {
                             if (std::holds_alternative<NYdb::NConfig::TMainConfigIdentity>(entry.Identity)) {
                                 Y_ENSURE(mainYaml.empty(), "ambiguous main config");
                                 mainYaml = entry.Config;
-                            } else if (std::holds_alternative<NYdb::NConfig::TStorageConfigIdentity>(entry.Identity)) {
-                                Y_ENSURE(storageYaml.empty(), "ambiguous storage config");
-                                storageYaml = entry.Config;
                             }
                         }
                     }
@@ -275,7 +271,7 @@ public:
                         finish(std::move(base));
                         return;
                     }
-                    const auto database = DiscoveryDatabase(mainYaml, storageYaml);
+                    const auto database = DiscoveryDatabase(mainYaml);
                     const auto endpoint = ParseEndpoint(base.Rpc.Request.Endpoint);
                     auto discovery = std::make_shared<NYdb::NDiscovery::TDiscoveryClient>(*driver,
                         MakePinnedClientSettings(endpoint).Database(Std(database)));
@@ -537,39 +533,26 @@ NYdb::TCommonClientSettings MakePinnedClientSettings(const TEndpoint& endpoint) 
         .DiscoveryMode(NYdb::EDiscoveryMode::Off);
 }
 
-TString DiscoveryDatabase(TStringBuf yaml, TStringBuf storageYaml) {
+TString DiscoveryDatabase(TStringBuf yaml) {
     try {
-        const auto parse = [](TStringBuf text) {
-            Y_ENSURE(text.size() <= 4 * 1024 * 1024);
-            const auto docs = YAML::LoadAll(std::string(text.data(), text.size()));
-            Y_ENSURE(docs.size() == 1);
-            const auto config = docs.front()["config"];
-            Y_ENSURE(config.IsMap());
-            return config;
-        };
-        const auto main = parse(yaml);
-        const auto storage = storageYaml.empty() ? YAML::Node(YAML::NodeType::Map) : parse(storageYaml);
-        // Node startup fills missing top-level keys from StorageConfig into
-        // MainConfig. Existing maps are kept whole, without recursive merging.
-        const auto field = [&](const char* key) {
-            const auto value = main[key];
-            return value.IsDefined() ? value : storage[key];
-        };
-        // Match YDB's raw YAML domain-name precedence. The v1 downgrade
-        // transform rejects dedicated storage and independently configured boards.
+        Y_ENSURE(yaml.size() <= 4 * 1024 * 1024);
+        const auto docs = YAML::LoadAll(std::string(yaml.data(), yaml.size()));
+        Y_ENSURE(docs.size() == 1);
+        const auto config = docs.front()["config"];
+        Y_ENSURE(config.IsMap());
         // TEphemeralInputFields.DomainName defaults to Root on the server.
         TString value = "Root";
-        const auto modernName = field("domain_name");
+        const auto modernName = config["domain_name"];
         if (modernName.IsDefined()) {
             Y_ENSURE(modernName.IsScalar());
             value = modernName.Scalar();
         }
-        const auto pools = field("storage_pool_types");
+        const auto pools = config["storage_pool_types"];
         Y_ENSURE(!pools.IsDefined() || pools.IsSequence());
         // MoveFields rebuilds the domain only for a nonempty top-level pool
         // list. Otherwise PrepareDomainsConfig keeps an existing domain name.
         if (!modernName.IsDefined() || !pools.IsDefined() || pools.size() == 0) {
-            const auto domainsConfig = field("domains_config");
+            const auto domainsConfig = config["domains_config"];
             if (domainsConfig.IsDefined()) {
                 Y_ENSURE(domainsConfig.IsMap());
                 const auto domains = domainsConfig["domain"];
@@ -821,8 +804,21 @@ TStateResult DecodeStateResult(
         view.Piles.emplace(TString(pile.PileName), static_cast<EPileState>(pile.State));
     }
     if (const auto& pending = result.GetPendingPileOperation()) {
-        const auto kind = pending->Kind == NYdb::NBridge::TPendingPileOperation::EKind::ADD ? "ADD"
-            : pending->Kind == NYdb::NBridge::TPendingPileOperation::EKind::REMOVE ? "REMOVE" : "UNKNOWN";
+        using EKind = NYdb::NBridge::TPendingPileOperation::EKind;
+        const char* kind = "UNKNOWN";
+        switch (pending->Kind) {
+            case EKind::ADD:
+                kind = "ADD";
+                break;
+            case EKind::REMOVE:
+                kind = "REMOVE";
+                break;
+            case EKind::ROLLBACK:
+                kind = "ROLLBACK";
+                break;
+            default:
+                break;
+        }
         view.Pending = TPendingOperation{kind, TString(pending->PileName), redactor.Redact(pending->ErrorReason)};
     }
     decoded.Error = ValidateClusterView(view);

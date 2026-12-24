@@ -12,7 +12,12 @@ groups:
           summary: "Skipper cannot be scraped"
           description: "Check the process, listener and scrape path. HTTP success alone does not prove loop progress."
       - alert: SkipperLoopStalled
-        expr: skipper_loop_age_seconds{job="bridge_skipper"} > 5
+        expr: |
+          skipper_loop_age_seconds{job="bridge_skipper"} > 5
+          or (
+            (up{job="bridge_skipper"} == 1)
+            unless on (job, instance) skipper_loop_age_seconds{job="bridge_skipper"}
+          )
         for: 30s
         labels:
           severity: critical

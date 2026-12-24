@@ -13,6 +13,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/record_batch.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/table.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAdapter {
 
@@ -29,7 +30,7 @@ public:
 
     [[nodiscard]] static std::shared_ptr<arrow::RecordBatch> AddColumn(const std::shared_ptr<arrow::RecordBatch>& batch,
         const std::shared_ptr<arrow::Field>& field, const std::shared_ptr<arrow::Array>& extCol) {
-        return TStatusValidator::GetValid(batch->AddColumn(batch->num_columns(), field, extCol));
+        return TStatusValidator::GetValidOrThrow(batch->AddColumn(batch->num_columns(), field, extCol));
     }
 
     [[nodiscard]] static std::shared_ptr<arrow::RecordBatch> Build(std::vector<std::shared_ptr<arrow::Field>>&& fields, std::vector<std::shared_ptr<TColumn>>&& columns, const ui32 count) {
@@ -53,7 +54,7 @@ public:
     }
     [[nodiscard]] static std::shared_ptr<arrow::Table> AddColumn(
         const std::shared_ptr<arrow::Table>& batch, const std::shared_ptr<arrow::Field>& field, const std::shared_ptr<arrow::Array>& extCol) {
-        return TStatusValidator::GetValid(batch->AddColumn(batch->num_columns(), field, std::make_shared<arrow::ChunkedArray>(extCol)));
+        return TStatusValidator::GetValidOrThrow(batch->AddColumn(batch->num_columns(), field, std::make_shared<arrow::ChunkedArray>(extCol)));
     }
 };
 
@@ -62,9 +63,9 @@ class TDataBuilderPolicy<TGeneralContainer> {
 public:
     using TColumn = NAccessor::IChunkedArray;
     [[nodiscard]] static std::shared_ptr<TGeneralContainer> Build(std::vector<std::shared_ptr<arrow::Field>>&& fields, std::vector<std::shared_ptr<TColumn>>&& columns, const ui32 count) {
-        Y_ABORT_UNLESS(columns.size());
+        YDB_ABORT_UNLESS_OR_THROW(columns.size());
         for (auto&& i : columns) {
-            Y_ABORT_UNLESS(i->GetRecordsCount() == count);
+            YDB_ABORT_UNLESS_OR_THROW(i->GetRecordsCount() == count);
         }
         return std::make_shared<TGeneralContainer>(std::make_shared<arrow::Schema>(std::move(fields)), std::move(columns));
     }

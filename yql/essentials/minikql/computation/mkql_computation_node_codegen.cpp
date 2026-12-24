@@ -1961,7 +1961,7 @@ void ValueRelease(EValueRepresentation kind, Value* pointer, const TCodegenConte
     }
 }
 
-std::pair<Value*, Value*> GetVariantParts(Value* variant, const TCodegenContext& ctx, BasicBlock*& block) {
+std::pair<Value*, Value*> GetVariantParts(Value* variant, const TCodegenContext& ctx, BasicBlock*& block, BasicBlock* rejected, TArrayRef<const ui32> acceptedIndices) {
     auto& context = ctx.Codegen.GetContext();
 
     const auto type = Type::getInt32Ty(context);
@@ -1999,6 +1999,15 @@ std::pair<Value*, Value*> GetVariantParts(Value* variant, const TCodegenContext&
         const auto idx = CallBoxedValueVirtualMethod<
             NUdf::TBoxedValueAccessor::EMethod::GetVariantIndex>(
             type, variant, ctx.Codegen, block);
+        if (rejected) {
+            // A buffered Switch row stays alive on rejection. Only materialize its payload on a match.
+            const auto matched = BasicBlock::Create(context, "matched_boxed_variant", ctx.Func);
+            const auto dispatch = SwitchInst::Create(idx, rejected, acceptedIndices.size(), block);
+            for (const auto accepted : acceptedIndices) {
+                dispatch->addCase(ConstantInt::get(type, accepted), matched);
+            }
+            block = matched;
+        }
         CallBoxedValueVirtualMethod<NUdf::TBoxedValueAccessor::EMethod::GetVariantItem>(
             place, variant, ctx.Codegen, block);
         const auto clean = new LoadInst(item->getType(), place, "clean", block);

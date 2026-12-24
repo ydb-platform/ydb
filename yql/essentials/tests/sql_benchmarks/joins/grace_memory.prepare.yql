@@ -1,0 +1,5 @@
+SELECT
+    index / 2L AS key
+FROM
+    Input
+;

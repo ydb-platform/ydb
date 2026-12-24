@@ -2,17 +2,25 @@
 
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
+#include <ydb/core/tx/columnshard/engines/portions/constructor_portion.h>
 
 namespace NKikimr::NColumnShard {
 
-void TInsertedPortion::Finalize(TColumnShard* shard, NTabletFlatExecutor::TTransactionContext& txc) {
+NOlap::TInsertWriteId TInsertedPortion::Finalize(TColumnShard* shard, NTabletFlatExecutor::TTransactionContext& txc) {
     YDB_LOG_VERIFY(PortionInfoConstructor);
-    auto* lastPortionId = shard->MutableIndexAs<NOlap::TColumnEngineForLogs>().GetLastPortionPointer();
-    PortionInfoConstructor->MutablePortionConstructor().SetPortionId(++*lastPortionId);
-    NOlap::TDbWrapper wrapper(txc.DB, nullptr);
-    wrapper.WriteCounter(NOlap::TColumnEngineForLogs::LAST_PORTION, *lastPortionId);
+    auto& constructor = PortionInfoConstructor->MutablePortionConstructor();
+    YDB_LOG_VERIFY(constructor.GetType() == NOlap::EPortionType::Written);
+    auto& written = static_cast<NOlap::TWrittenPortionInfoConstructor&>(constructor);
+
+    auto& index = shard->MutableIndexAs<NOlap::TColumnEngineForLogs>();
+    NOlap::TDbWrapper db(txc.DB, nullptr);
+    const auto insertWriteId = index.BuildNextInsertWriteId(db);
+    written.SetInsertWriteId(insertWriteId);
+    written.SetPortionId(index.BuildNextPortionId(db));
+
     PortionInfo = PortionInfoConstructor->Build(true);
-    PortionInfoConstructor = nullptr;
+    PortionInfoConstructor.reset();
+    return insertWriteId;
 }
 
 TWriteResult::TWriteResult(const std::shared_ptr<NEvWrite::TWriteMeta>& writeMeta, const ui64 dataSize,

@@ -10,6 +10,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
 
 namespace NKikimr::NPersQueueTests {
@@ -416,7 +417,9 @@ namespace NKikimr::NPersQueueTests {
             }
 
             ui64 txId = 1006;
-            SplitPartition(txId++, srcTopicFullName, 1, "\xC0", *ctx.Runtime());
+            // A local midpoint would give the same child IDs but different key ranges.
+            const std::string boundary("\xA0\x00", 2);
+            SplitPartition(txId++, srcTopicFullName, 1, TString{boundary}, *ctx.Runtime());
             for (TString name : {srcTopicFullName, dstTopicFullName}) {
                 PrintTopicDescription(name, "4", server);
             }
@@ -425,6 +428,14 @@ namespace NKikimr::NPersQueueTests {
 
             UNIT_ASSERT_VALUES_EQUAL(CountPartitionsByStatus(srcTopicFullName, server).Partitions, finalPartitionsCount);
             UNIT_ASSERT_VALUES_EQUAL(CountPartitionsByStatus(dstTopicFullName, server).Partitions, finalPartitionsCount);
+
+            const auto destination = GetTopicDescriptionSync(dstTopicFullName, server);
+            const auto& children = destination.GetTopicDescription().GetPartitions();
+            const auto left = FindIf(children, [](const auto& p) { return p.GetPartitionId() == 2; });
+            const auto right = FindIf(children, [](const auto& p) { return p.GetPartitionId() == 3; });
+            UNIT_ASSERT(left != children.end() && right != children.end());
+            UNIT_ASSERT(left->GetToBound() == boundary);
+            UNIT_ASSERT(right->GetFromBound() == boundary);
 
             THashMap<ui32, ui32> messagesPerPartition;
             // write to source topic

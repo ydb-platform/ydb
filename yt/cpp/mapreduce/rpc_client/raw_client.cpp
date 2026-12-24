@@ -521,7 +521,7 @@ TNodeId TRpcRawClient::Link(
     return UtilGuidFromYtGuid(result);
 }
 
-TLockId TRpcRawClient::Lock(
+TRawLockResult TRpcRawClient::Lock(
     TMutationId& mutationId,
     const TTransactionId& transactionId,
     const TYPath& path,
@@ -533,7 +533,10 @@ TLockId TRpcRawClient::Lock(
     auto newPath = AddPathPrefix(path, Config_->Prefix);
     auto future = Clients_.Light->LockNode(newPath, ToApiLockMode(mode), SerializeOptionsForLock(mutationId, transactionId, options));
     auto result = WaitAndProcess(future);
-    return UtilGuidFromYtGuid(result.LockId);
+    return {
+        .LockId = UtilGuidFromYtGuid(result.LockId),
+        .NodeId = UtilGuidFromYtGuid(result.NodeId),
+    };
 }
 
 void TRpcRawClient::Unlock(
@@ -1710,6 +1713,10 @@ std::unique_ptr<IOutputStreamWithResponse> TRpcRawClient::WriteTableFragment(
     clientBase->InitStreamingRequest(*req);
 
     req->set_signed_cookie(NYson::TYsonString(NodeToYsonString(cookie.Underlying(), NYson::EYsonFormat::Text)).ToString());
+
+    if (!Config_->TableWriter.Empty()) {
+        req->set_config(NodeToYsonString(Config_->TableWriter, NYson::EYsonFormat::Binary));
+    }
 
     if (format) {
         req->set_format(NYson::TYsonString(NodeToYsonString(format->Config, NYson::EYsonFormat::Text)).ToString());

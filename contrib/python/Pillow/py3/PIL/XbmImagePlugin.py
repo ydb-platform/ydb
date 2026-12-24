@@ -24,6 +24,10 @@ import re
 
 from . import Image, ImageFile
 
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import IO
+
 # XBM header
 xbm_head = re.compile(
     rb"\s*#define[ \t]+.*_width[ \t]+(?P<width>[0-9]+)[\r\n]+"
@@ -36,8 +40,8 @@ xbm_head = re.compile(
 )
 
 
-def _accept(prefix):
-    return prefix.lstrip()[:7] == b"#define"
+def _accept(prefix: bytes) -> bool:
+    return prefix.startswith((b"#define", b"\n#define", b"/*"))
 
 
 ##
@@ -48,26 +52,55 @@ class XbmImageFile(ImageFile.ImageFile):
     format = "XBM"
     format_description = "X11 Bitmap"
 
-    def _open(self):
-        m = xbm_head.match(self.fp.read(512))
+    def _open(self) -> None:
+        assert self.fp is not None
 
-        if not m:
+        width = None
+        height = None
+        x_hot = None
+        offset = None
+        starting = True
+        in_block_comment = False
+        while True:
+            line = self.fp.readline(75)
+            if not line:
+                break
+            line = line.rstrip()
+            if in_block_comment:
+                if line.endswith(b"*/"):
+                    in_block_comment = False
+                continue
+            if line.startswith(b"/*"):
+                in_block_comment = not line.endswith(b"*/")
+                continue
+            if starting and not line:
+                starting = False
+                continue
+            if not line.startswith(b"#define "):
+                if line.endswith(b"_bits[] = {"):
+                    offset = self.fp.tell()
+                break
+            value = int(line.split().pop())
+            if b"width " in line:
+                width = value
+            elif b"height " in line:
+                height = value
+            elif b"_x_hot " in line:
+                x_hot = value
+            elif b"_y_hot " in line:
+                if x_hot is not None:
+                    self.info["hotspot"] = x_hot, value
+        if width is None or height is None or offset is None:
             msg = "not a XBM file"
             raise SyntaxError(msg)
 
-        xsize = int(m.group("width"))
-        ysize = int(m.group("height"))
-
-        if m.group("hotspot"):
-            self.info["hotspot"] = (int(m.group("xhot")), int(m.group("yhot")))
-
         self._mode = "1"
-        self._size = xsize, ysize
+        self._size = width, height
 
-        self.tile = [("xbm", (0, 0) + self.size, m.end(), None)]
+        self.tile = [ImageFile._Tile("xbm", (0, 0, *self.size), offset)]
 
 
-def _save(im, fp, filename):
+def _save(im: Image.Image, fp: IO[bytes], filename: str | bytes) -> None:
     if im.mode != "1":
         msg = f"cannot write mode {im.mode} as XBM"
         raise OSError(msg)
@@ -82,7 +115,7 @@ def _save(im, fp, filename):
 
     fp.write(b"static char im_bits[] = {\n")
 
-    ImageFile._save(im, fp, [("xbm", (0, 0) + im.size, 0, None)])
+    ImageFile._save(im, fp, [ImageFile._Tile("xbm", (0, 0, *im.size))])
 
     fp.write(b"};\n")
 

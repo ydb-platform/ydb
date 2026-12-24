@@ -69,11 +69,145 @@ void CheckMapPullup(const TString& kind, bool fromLeft, EMapUse use, bool expect
 
 } // namespace
 
+Y_UNIT_TEST_SUITE(KqpRboRuleMatching) {
+    Y_UNIT_TEST(RepeatedSortKeysKeepTheFirstOrder) {
+        TIdTestContext f;
+        const auto a = f.Id(), b = f.Id();
+        TSortIUs order{{a, {false, true}}, {b, {true, false}}, {a, {true, false}}};
+        TIntrusivePtr<IOperator> input = MakeIntrusive<TOpSort>(f.Read({a, b}), f.Pos, std::move(order));
+        TEliminateDuplicateSortKeysRule rule;
+        UNIT_ASSERT(rule.QuickMatch(input));
+        UNIT_ASSERT(rule.MatchAndApply(input, f.RboCtx, f.Props));
+        const auto& keys = CastOperator<TOpSort>(*input).GetSortElements().Items();
+        UNIT_ASSERT_VALUES_EQUAL(keys.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(keys[0].first, a);
+        UNIT_ASSERT(!keys[0].second.Ascending && keys[0].second.NullsFirst);
+        UNIT_ASSERT_VALUES_EQUAL(keys[1].first, b);
+        UNIT_ASSERT(keys[1].second.Ascending && !keys[1].second.NullsFirst);
+        UNIT_ASSERT(!rule.MatchAndApply(input, f.RboCtx, f.Props));
+    }
+
+    Y_UNIT_TEST(FuseFiltersRevisitsTheReplacement) {
+        TIdTestContext f;
+        const auto a = f.Id(), b = f.Id(), c = f.Id();
+        const auto read = f.Read({a, b, c});
+        TIntrusivePtr<IOperator> input = read;
+        for (const auto id : {a, b, c}) {
+            input = MakeIntrusive<TOpFilter>(input, f.Pos, MakeBinaryPredicate("==", f.Column(id), f.Constant()));
+        }
+        auto root = f.Root(input, {{a, "a"}});
+        TVector<std::unique_ptr<IRule>> rules;
+        rules.emplace_back(std::make_unique<TFuseFiltersRule>());
+        TRuleBasedStage("Fuse filters", std::move(rules)).RunStage(*root, f.RboCtx);
+
+        const auto filter = CastOperator<TOpFilter>(root->GetInput());
+        UNIT_ASSERT(filter->GetInput() == read);
+        UNIT_ASSERT_VALUES_EQUAL(filter->GetFilterExpression().SplitConjunct().size(), 3);
+        UNIT_ASSERT(filter->GetFilterExpression().GetRawInputIUs() == read->GetOutputIUs());
+    }
+
+    Y_UNIT_TEST(KeylessInnerJoinBecomesCrossOnce) {
+        TIdTestContext f;
+        f.Config->SetUseBlockHashJoin(true);
+        f.Config->SetUseBlockHashJoinForCross(true);
+        f.Config->SetEnableInlineJoinFiltersAfterCBO(false);
+        const auto a = f.Id(), b = f.Id();
+        const auto predicate = MakeBinaryPredicate("<", f.Column(a), f.Column(b));
+        auto check = [&](IRule& rule) {
+            TIntrusivePtr<IOperator> input = MakeIntrusive<TOpJoin>(f.Read({a}), f.Read({b}), f.Pos, "Inner",
+                TJoinIUs{}, TVector<TExpression>{predicate});
+            input->Props.JoinAlgo = EJoinAlgoType::MapJoin;
+            UNIT_ASSERT_C(rule.MatchAndApply(input, f.RboCtx, f.Props), rule.RuleName);
+            const auto join = CastOperator<TOpJoin>(input);
+            UNIT_ASSERT_VALUES_EQUAL(join->JoinKind, "Cross");
+            UNIT_ASSERT(join->Props.JoinAlgo == EJoinAlgoType::MapJoin);
+            UNIT_ASSERT_VALUES_EQUAL(join->JoinFilters.size(), 1);
+            UNIT_ASSERT(!rule.MatchAndApply(input, f.RboCtx, f.Props));
+            UNIT_ASSERT(input == join);
+        };
+        TPushSimpleJoinFilterRule push;
+        TInlineJoinFiltersRule inlineFilters;
+        check(push);
+        check(inlineFilters);
+    }
+
+    Y_UNIT_TEST(IncompatibleLookupKeysSelectMapJoinOnce) {
+        TIdTestContext f;
+        f.QueryCtx->Type = EKikimrQueryType::Query;
+        f.Config->SetEnableKqpDataQueryStreamIdxLookupJoin(true);
+        auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+        table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+        table.Metadata->DoesExist = true;
+        table.Metadata->Name = "/Root/table";
+        table.Metadata->KeyColumnNames = {"key"};
+        table.Metadata->Columns["key"].Id = 1;
+
+        const auto a = f.Id("probe"), b = f.Id("key");
+        auto left = f.Read({a}), right = f.Read({b});
+        f.SetType(*left);
+        const auto* field = f.ExprCtx.MakeType<TItemExprType>(f.ExprCtx.GetIndexAsString(b), f.ExprCtx.MakeType<TDataExprType>(EDataSlot::Double));
+        right->Type = f.ExprCtx.MakeType<TListExprType>(f.ExprCtx.MakeType<TStructExprType>(TVector<const TItemExprType*>{field}));
+        TIntrusivePtr<IOperator> input = MakeIntrusive<TOpJoin>(left, right, f.Pos, "Inner", TJoinIUs{{a, b}});
+        TRewriteJoinToIndexLookupJoinRule rule;
+        UNIT_ASSERT(rule.MatchAndApply(input, f.RboCtx, f.Props));
+        UNIT_ASSERT(input->Kind == EOperator::Join);
+        UNIT_ASSERT(input->Props.JoinAlgo == EJoinAlgoType::MapJoin);
+        UNIT_ASSERT(!rule.MatchAndApply(input, f.RboCtx, f.Props));
+    }
+
+    Y_UNIT_TEST(DisableBlocksReportsOnlyTheTransition) {
+        TIdTestContext f;
+        f.Config->SetEnableWindowFunctionsV2(true);
+        f.TypeCtx.BlockEngineMode = NYql::EBlockEngineMode::Auto;
+        const auto read = f.Read({f.Id(), f.Id()});
+        TIntrusivePtr<IOperator> limit = MakeIntrusive<TOpLimit>(read, f.Pos, f.Constant(), EOpPhase::Undefined);
+        TDisableBlocksOnColumnsLimitRule rule;
+        f.Config->SetDisableOlapBlocksOnColumnsLimit(3);
+        UNIT_ASSERT(!rule.MatchAndApply(limit, f.RboCtx, f.Props));
+        UNIT_ASSERT(f.TypeCtx.BlockEngineMode == NYql::EBlockEngineMode::Auto);
+        f.Config->SetDisableOlapBlocksOnColumnsLimit(2);
+        UNIT_ASSERT(rule.MatchAndApply(limit, f.RboCtx, f.Props));
+        UNIT_ASSERT(f.TypeCtx.BlockEngineMode == NYql::EBlockEngineMode::Disable);
+        UNIT_ASSERT(!rule.MatchAndApply(limit, f.RboCtx, f.Props));
+
+        f.TypeCtx.BlockEngineMode = NYql::EBlockEngineMode::Auto;
+        TIntrusivePtr<IOperator> window = MakeIntrusive<TOpWindow>(read, f.Pos, TWindowIUs{}, TOrderedIUs<>{}, TSortIUs{}, TOpWindowFrame{});
+        UNIT_ASSERT(rule.MatchAndApply(window, f.RboCtx, f.Props));
+        UNIT_ASSERT(f.TypeCtx.BlockEngineMode == NYql::EBlockEngineMode::Disable);
+        UNIT_ASSERT(!rule.MatchAndApply(window, f.RboCtx, f.Props));
+    }
+}
+
 Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
-    Y_UNIT_TEST(KeylessLeftJoinKeysPreserveInputsAndFilters) {
-        for (const TString kind : {"Left", "Inner", "Right", "Full", "Cross"}) {
+    Y_UNIT_TEST(RemoveTrueJoinFilters) {
+        TSimplifyJoinFiltersRule rule;
+        for (const TString kind : {"Inner", "Cross", "Left", "LeftSemi", "LeftOnly", "Right", "RightSemi", "RightOnly", "Full", "Exclusion"}) {
+            TIdTestContext f;
+            const auto a = f.Id(), b = f.Id();
+            const auto always = MakeConstant("Bool", "true", f.Pos, &f.ExprCtx);
+            const auto predicate = MakeBinaryPredicate("<", f.Column(a), f.Column(b));
+            auto join = MakeIntrusive<TOpJoin>(f.Read({a}), f.Read({b}), f.Pos, kind, TJoinIUs{},
+                TVector<TExpression>{always, predicate, always});
+            TIntrusivePtr<IOperator> input = join;
+            UNIT_ASSERT(rule.MatchAndApply(input, f.RboCtx, f.Props));
+            UNIT_ASSERT_VALUES_EQUAL(join->JoinKind, kind);
+            UNIT_ASSERT_VALUES_EQUAL(join->JoinFilters.size(), 1);
+            UNIT_ASSERT(join->JoinFilters.front().GetExpressionBody() == predicate.GetExpressionBody());
+            UNIT_ASSERT(!rule.MatchAndApply(input, f.RboCtx, f.Props));
+
+            join->JoinFilters = {always};
+            UNIT_ASSERT(rule.MatchAndApply(input, f.RboCtx, f.Props));
+            UNIT_ASSERT(join->JoinFilters.empty());
+            UNIT_ASSERT_VALUES_EQUAL(join->JoinKind, kind == "Inner" ? TString("Cross") : kind);
+            UNIT_ASSERT(join->JoinKeys.Items().empty());
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(KeylessJoinKeysPreserveInputsAndFilters, UseBlockHashJoin) {
+        for (const TString kind : {"Left", "LeftSemi", "LeftOnly", "Full", "Inner", "Right", "RightSemi", "RightOnly", "Cross"}) {
             for (const bool keyed : {false, true}) {
                 TIdTestContext f;
+                f.Config->SetUseBlockHashJoin(UseBlockHashJoin);
                 const auto a = f.Id(), b = f.Id();
                 const auto left = f.Read({a}), right = f.Read({b});
                 TJoinIUs keys;
@@ -83,14 +217,17 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
                 const auto predicate = MakeConstant("Bool", "true", f.Pos, &f.ExprCtx);
                 auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, kind, std::move(keys), TVector<TExpression>{predicate});
                 TIntrusivePtr<IOperator> input = join;
-                TAddKeylessLeftJoinKeysRule rule;
-                const bool expected = kind == "Left" && !keyed;
+                TAddKeylessJoinKeysRule rule;
+                const bool candidate = !keyed && (kind == "Left" || kind == "LeftSemi" || kind == "LeftOnly" || kind == "Full");
+                UNIT_ASSERT_VALUES_EQUAL(rule.QuickMatch(input), candidate);
+                const bool expected = candidate && !UseBlockHashJoin;
                 UNIT_ASSERT_VALUES_EQUAL(rule.MatchAndApply(input, f.RboCtx, f.Props), expected);
                 UNIT_ASSERT(input == join);
                 UNIT_ASSERT_VALUES_EQUAL(join->JoinKind, kind);
                 UNIT_ASSERT_VALUES_EQUAL(join->JoinFilters.size(), 1);
                 UNIT_ASSERT(join->JoinFilters.front().GetExpressionBody() == predicate.GetExpressionBody());
                 if (!expected) {
+                    UNIT_ASSERT_VALUES_EQUAL(join->JoinKeys.Items().empty(), !keyed);
                     UNIT_ASSERT(join->GetLeftInput() == left && join->GetRightInput() == right);
                     continue;
                 }
@@ -107,7 +244,11 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
                     UNIT_ASSERT(value->IsCallable("Uint64"));
                     UNIT_ASSERT_VALUES_EQUAL(value->Head().Content(), "0");
                 }
-                auto root = f.Root(join, {{a, "left"}, {b, "right"}});
+                TOrderedIUs<TString> outputs{{a, "left"}};
+                if (kind != "LeftSemi" && kind != "LeftOnly") {
+                    outputs.Append(b, "right");
+                }
+                auto root = f.Root(join, std::move(outputs));
                 NTests::AssertIdInvariants(*join, root->PlanProps);
             }
         }

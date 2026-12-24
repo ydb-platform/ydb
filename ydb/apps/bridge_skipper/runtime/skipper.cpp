@@ -55,6 +55,25 @@ constexpr auto ManualCmsCheckBudget = TDuration::Seconds(2);
 constexpr auto DatabaseDirectoryPollInterval = TDuration::Seconds(20);
 constexpr auto MaxStorageRetryDelay = TDuration::Minutes(5);
 
+TInstant ReviewDeadlineUtc(TMonotonic deadline) {
+    // Retry if the scheduler advances while we sample the wall clock.
+    constexpr int MaxClockSamples = 3;
+    TInstant wallNow;
+    TMonotonic before;
+    TMonotonic after;
+    for (int attempt = 0; attempt < MaxClockSamples; ++attempt) {
+        before = NActors::TActivationContext::Monotonic();
+        wallNow = NActors::TActivationContext::Now();
+        after = NActors::TActivationContext::Monotonic();
+        if (before == after) {
+            break;
+        }
+    }
+    // Bound the retries and use the last interval's midpoint if all samples straddle a tick.
+    const auto monotonicNow = before + (after - before) / 2;
+    return wallNow + (deadline - monotonicNow);
+}
+
 using TSlot = std::pair<TString, EYdbMethod>;
 
 struct TEndpointData {
@@ -193,7 +212,7 @@ private:
     void HandleTick(TEvSkipper::TEvTick::TPtr& ev) {
         Tick();
         if (ev->Sender) {
-            Send(ev->Sender, new TEvSkipper::TEvTickComplete());
+            Send(ev->Sender, NActors::NewEvent<TEvSkipper::TEvTickComplete>());
         }
     }
 
@@ -209,7 +228,7 @@ private:
         Evaluate(now);
         Publish(now);
         if (!IsStopping() && Options.ScheduleTicks) {
-            Schedule(ControllerTickInterval, new TEvSkipper::TEvTick());
+            Schedule(ControllerTickInterval, NActors::NewEvent<TEvSkipper::TEvTick>());
         }
     }
 
@@ -245,7 +264,7 @@ private:
         const auto recipient = SelfId();
         if (method == EYdbMethod::SelfCheck) {
             Options.Clients->SelfCheck(std::move(request), [system, recipient](TSelfCheckResult result) {
-                system->Send(new NActors::IEventHandle(recipient, {}, new TEvSkipper::TEvSelfCheckReply(std::move(result))));
+                system->Send(NActors::IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvSkipper::TEvSelfCheckReply>(std::move(result))));
             });
             return true;
         }
@@ -253,7 +272,7 @@ private:
             endpoint.RepollConnectivity = false;
         }
         Options.Clients->GetState(std::move(request), method, [system, recipient](TStateResult result) {
-            system->Send(new NActors::IEventHandle(recipient, {}, new TEvSkipper::TEvStateReply(std::move(result))));
+            system->Send(NActors::IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvSkipper::TEvStateReply>(std::move(result))));
         });
         return true;
     }
@@ -367,7 +386,7 @@ private:
         auto* system = NActors::TActivationContext::ActorSystem();
         const auto recipient = SelfId();
         Options.Clients->Discover(std::move(request), [system, recipient](TInventoryResult result) {
-            system->Send(new NActors::IEventHandle(recipient, {}, new TEvSkipper::TEvInventoryReply(std::move(result))));
+            system->Send(NActors::IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvSkipper::TEvInventoryReply>(std::move(result))));
         });
     }
 
@@ -537,7 +556,7 @@ private:
         auto* system = NActors::TActivationContext::ActorSystem();
         const auto recipient = SelfId();
         Options.Clients->ReadDatabases(std::move(request), method, std::move(path), [system, recipient](TDatabaseResult result) {
-            system->Send(new NActors::IEventHandle(recipient, {}, new TEvSkipper::TEvDatabaseReply(std::move(result))));
+            system->Send(NActors::IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvSkipper::TEvDatabaseReply>(std::move(result))));
         });
     }
 
@@ -1214,7 +1233,7 @@ private:
         auto* system = NActors::TActivationContext::ActorSystem();
         const auto recipient = SelfId();
         if (!Options.Clients->Update(std::move(request), plan, authorization, [system, recipient](TUpdateResult result) {
-            system->Send(new NActors::IEventHandle(recipient, {}, new TEvSkipper::TEvUpdateReply(std::move(result))));
+            system->Send(NActors::IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvSkipper::TEvUpdateReply>(std::move(result))));
         })) {
             // Local preparation used up the authorization: no callback will
             // arrive and no invocation may be counted or own this slot.
@@ -1498,8 +1517,8 @@ private:
         const TString id = BootId + ":plan:" + ::ToString(++NextPlan);
         auto impactJson = AssessDatabases(*decision.Plan, command.Action, now, true).ToJson();
         // Keep only the reviewed assessment's digest for the lifetime of the plan.
-        Reviews.emplace(id, TReview{command, *decision.Plan, ModeRevision, now + TDuration::Seconds(120),
-            ImpactDigest(impactJson)});
+        const auto expiresAt = now + TDuration::Seconds(120);
+        Reviews.emplace(id, TReview{command, *decision.Plan, ModeRevision, expiresAt, ImpactDigest(impactJson)});
         ReviewOrder.push_back(id);
         while (ReviewOrder.size() > 256) {
             Reviews.erase(ReviewOrder.front());
@@ -1513,7 +1532,6 @@ private:
         result.Body["target_pile"] = command.Target ? NJson::TJsonValue(*command.Target) : NJson::TJsonValue();
         result.Body["cluster_id"] = Options.Config.ClusterId;
         result.Body["mode_revision"] = ::ToString(ModeRevision);
-        result.Body["expires_at"] = (NActors::TActivationContext::Now() + TDuration::Seconds(120)).ToString();
         result.Body["reason"] = decision.Reason;
         result.Body["before"] = UpdateJson(Selection.View->Piles);
         auto after = Selection.View->Piles;
@@ -1531,8 +1549,14 @@ private:
         result.Body["alternate_synchronized_piles"] = static_cast<ui64>(alternates.GetArray().size());
         result.Body["alternate_synchronized_pile_names"] = std::move(alternates);
         result.Body["cli_command"] = decision.CliCommand;
-        result.Body["pending_mutation"] = Desired.PendingMutation ? PlanJson(TPlan{Desired.PendingMutation->ExpectedGeneration,
-            Desired.PendingMutation->Update, decision.Plan->Endpoint}) : NJson::TJsonValue();
+        result.Body["pending_mutation"] = NJson::TJsonValue();
+        if (const auto& pending = Desired.PendingMutation) {
+            auto& item = result.Body["pending_mutation"];
+            item["expected_generation"] = ::ToString(pending->ExpectedGeneration);
+            item["update"] = UpdateJson(pending->Update);
+            item["kind"] = ToString(pending->Kind);
+            item["origin"] = ToString(pending->Origin);
+        }
         result.Body["evidence"] = NJson::TJsonValue(NJson::JSON_MAP);
         for (const auto& [name, verdict] : Health.Piles) {
             result.Body["evidence"][name]["verdict"] = ToString(verdict.Verdict);
@@ -1543,6 +1567,7 @@ private:
                 result.Body["evidence"][name]["reasons"].AppendValue(reason);
             }
         }
+        result.Body["expires_at"] = ReviewDeadlineUtc(expiresAt).ToString();
         return result;
     }
 
@@ -1627,12 +1652,14 @@ private:
             } else {
                 const auto review = Reviews.find(command.PlanId);
                 if (review == Reviews.end()) {
-                    result = Error(409, command.PlanId.StartsWith(BootId + ":plan:") ? "PLAN_CONSUMED" : "PLAN_UNKNOWN");
+                    // A retained ID without a review was consumed. Eviction forgets the ID as well.
+                    const bool consumed = std::find(ReviewOrder.begin(), ReviewOrder.end(), command.PlanId) != ReviewOrder.end();
+                    result = Error(409, consumed ? "PLAN_CONSUMED" : "PLAN_UNKNOWN");
                 } else if (const auto error = ReviewError(review->second, now)) {
                     result = *error;
                 } else if (!rechecked && review->second.Command.Action != EOperationKind::Rejoin) {
                     if (DatabaseRecheck) {
-                        Send(sender, new TEvSkipper::TEvCommandResult(Error(409, "DATABASE_RECHECK_IN_PROGRESS")), 0, cookie);
+                        Send(sender, NActors::NewEvent<TEvSkipper::TEvCommandResult>(Error(409, "DATABASE_RECHECK_IN_PROGRESS")), 0, cookie);
                         return;
                     }
                     const auto& uri = review->second.Plan.Endpoint;
@@ -1664,11 +1691,11 @@ private:
             }
             Publish(now);
         }
-        Send(sender, new TEvSkipper::TEvCommandResult(std::move(result)), 0, cookie);
+        Send(sender, NActors::NewEvent<TEvSkipper::TEvCommandResult>(std::move(result)), 0, cookie);
     }
 
     void HandleReady(TEvSkipper::TEvReady::TPtr& ev) {
-        Send(ev->Sender, new TEvSkipper::TEvReadyAck(), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<TEvSkipper::TEvReadyAck>(), 0, ev->Cookie);
     }
 
     void Publish(TMonotonic now) {
@@ -1742,7 +1769,7 @@ private:
     void HandleStop(TEvSkipper::TEvStop::TPtr& ev) {
         Stopping = true;
         Publish(NActors::TActivationContext::Monotonic());
-        Send(ev->Sender, new TEvSkipper::TEvStopped());
+        Send(ev->Sender, NActors::NewEvent<TEvSkipper::TEvStopped>());
     }
 
     STRICT_STFUNC(StateWork,

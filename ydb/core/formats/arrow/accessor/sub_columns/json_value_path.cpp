@@ -8,6 +8,7 @@
 #include <yql/essentials/types/binary_json/read.h>
 
 #include <algorithm>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
@@ -167,7 +168,7 @@ TJsonPathAccessor::TJsonPathAccessor(std::shared_ptr<IChunkedArray> accessor, TS
     if (!RemainingPath.empty()) {
         NYql::TIssues issues;
         RemainingPathPtr = NYql::NJsonPath::ParseJsonPath(RemainingPath, issues, 5);
-        YDB_LOG_VERIFY(issues.Empty(),
+        YDB_LOG_VERIFY_OR_THROW(issues.Empty(),
             {"remainingPath", RemainingPath},
             {"issues", issues});
     }
@@ -189,7 +190,7 @@ void TJsonPathAccessor::VisitValues(const TValuesVisitor& visitor) const {
     }
 
     ChunkedArrayAccessor->VisitValues([&](std::shared_ptr<arrow::Array> arr) {
-        YDB_LOG_VERIFY(arr);
+        YDB_LOG_VERIFY_OR_THROW(arr);
         for (int64_t i = 0; i < arr->length(); ++i) {
             if (arr->IsNull(i)) {
                 visitor(std::nullopt);

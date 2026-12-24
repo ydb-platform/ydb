@@ -2637,6 +2637,23 @@ Y_UNIT_TEST_SUITE(Http2ErrorHandling) {
         UNIT_ASSERT(srv.Error.empty());
     }
 
+    Y_UNIT_TEST(StreamSendWindowAdjustmentBounds) {
+        TStream stream;
+        stream.SendWindowSize = 1;
+        UNIT_ASSERT(stream.TryAdjustSendWindow(-2));
+        UNIT_ASSERT_VALUES_EQUAL(stream.SendWindowSize, -1);
+        UNIT_ASSERT(stream.TryAdjustSendWindow(-INT32_MAX));
+        UNIT_ASSERT_VALUES_EQUAL(stream.SendWindowSize, INT32_MIN);
+        UNIT_ASSERT(!stream.TryAdjustSendWindow(-1));
+        UNIT_ASSERT_VALUES_EQUAL(stream.SendWindowSize, INT32_MIN);
+
+        stream.SendWindowSize = MAX_WINDOW_SIZE - 1;
+        UNIT_ASSERT(stream.TryAdjustSendWindow(1));
+        UNIT_ASSERT_VALUES_EQUAL(stream.SendWindowSize, INT32_MAX);
+        UNIT_ASSERT(!stream.TryAdjustSendWindow(1));
+        UNIT_ASSERT_VALUES_EQUAL(stream.SendWindowSize, INT32_MAX);
+    }
+
     Y_UNIT_TEST(SettingsInitialWindowSizeAdjustsStreams) {
         TRawServerSession srv;
 

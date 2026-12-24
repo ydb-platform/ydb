@@ -77,7 +77,7 @@ void TOverloadManager::SyncPublication(bool force) {
 void TOverloadManager::Handle(const NOverload::TEvOverloadSubscribe::TPtr& ev) {
     auto record = ev->Get();
     OverloadSubscribers.AddOverloadSubscriber(record->GetColumnShardInfo(), record->GetPipeServerInfo(), record->GetOverloadSubscriberInfo());
-    TOverloadManagerServiceOperator::NotifyIfResourcesAvailable(true);
+    TOverloadManagerServiceOperator::NotifyIfResourcesAvailable();
     Counters.OnOverloadSubscribe();
 }
 

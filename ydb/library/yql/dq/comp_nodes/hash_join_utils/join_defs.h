@@ -1,6 +1,7 @@
 #pragma once
 
 #include <deque>
+#include <utility>
 #include <ydb/library/yql/dq/comp_nodes/hash_join_utils/layout_converter_common.h>
 #include <yql/essentials/minikql/mkql_alloc.h>
 #include "better_mkql_ensure.h"
@@ -93,24 +94,24 @@ struct TBucket {
 
     TPackResult BuildingPage;
     std::optional<TMKQLVector<ISpiller::TKey>> SpilledPages;
-    const TMKQLVector<TPackResult>& InMemoryPages() const {
+    const TMKQLDeque<TPackResult>& InMemoryPages() const {
         return InMemoryPages_;
     }
+    // Spill the oldest page first, so that spilled pages always precede the ones left in memory.
     std::optional<TPackResult> ReleaseAtMostOnePage() {
-        return GetBackOrNull(InMemoryPages_);
+        if (InMemoryPages_.empty()) {
+            return std::nullopt;
+        }
+        TPackResult page = std::move(InMemoryPages_.front());
+        InMemoryPages_.pop_front();
+        return page;
     }
-    TMKQLVector<TPackResult> ReleaseInMemoryPages() {
-        return std::move(InMemoryPages_);
+    TMKQLDeque<TPackResult> ReleaseInMemoryPages() {
+        return std::exchange(InMemoryPages_, {});
     }
 
     bool DetatchBuildingPage() {
         return DetatchBuildingPageIfLimitReached<0>();
-    }
-
-    TMKQLVector<TPackResult> DetatchPages() {
-        auto pages = std::move(InMemoryPages_);
-        InMemoryPages_.clear();
-        return pages;
     }
 
 
@@ -126,7 +127,7 @@ struct TBucket {
         return false;
     }
 private:
-TMKQLVector<TPackResult> InMemoryPages_;
+    TMKQLDeque<TPackResult> InMemoryPages_;
 };
 
 using TBuckets = TMKQLVector<TBucket>;

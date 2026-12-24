@@ -9,10 +9,14 @@ PEERDIR(
 SRCS(
     bridge_list_ut.cpp
     bridge_ut.cpp
+    database_ut.cpp
     cluster_ut.cpp
+    maintenance_ut.cpp
+    scheme_ut.cpp
     oidc_credentials_ut.cpp
     completion_ut.cpp
     embedded_client_ut.cpp
+    tablet_ut.cpp
 )
 
 END()

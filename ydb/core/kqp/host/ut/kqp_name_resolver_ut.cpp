@@ -68,6 +68,33 @@ struct TFixture {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpNewYqlNameResolution) {
+    Y_UNIT_TEST(ComputedAsTableFields) {
+        TFixture f;
+        for (const TString input : {
+                "ListMap(ListFromRange(1u, 5001u), ($i) -> { RETURN AsStruct($i AS i); })",
+                "AsList(AsStruct(1u AS i), AsStruct(2u AS i))",
+                "[AsStruct(1u AS i), AsStruct(2u AS i)]"}) {
+            f.Ok("SELECT r.i FROM AS_TABLE(" + input + ") AS r;");
+            UNIT_ASSERT_VALUES_EQUAL(f.Column(*f.Select().Columns[0].Expression).Name, "i");
+            f.Resolve("SELECT missing FROM AS_TABLE(" + input + ");");
+            UNIT_ASSERT(!f.Result.IsOk());
+            UNIT_ASSERT_STRING_CONTAINS(f.Result.Issues.ToString(), "Unknown column");
+        }
+        f.Ok("$mapper = ($i) -> { $row = AsStruct($i AS old); RETURN $row; }; "
+            "$rows = ListMap(ListFromRange(1u, 3u), $mapper); "
+            "$mapper = ($i) -> { RETURN AsStruct($i AS newer); }; "
+            "SELECT old FROM AS_TABLE($rows);");
+        f.Ok("SELECT r.k FROM AS_TABLE(ListMap(ListFromRange(1u, 1u), "
+            "($i) -> { RETURN AsStruct($i AS i); })) AS r(k);");
+        f.Resolve("SELECT * FROM AS_TABLE([AsStruct(1 AS i, 2 AS i)]);");
+        UNIT_ASSERT(!f.Result.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(f.Result.Issues.ToString(), "Duplicate struct member");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.Resolve("SELECT * FROM AS_TABLE([AsStruct(1 AS i), AsStruct(2 AS j)]);"),
+            TNewYqlParserFallback, "different struct fields");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.Resolve("SELECT * FROM AS_TABLE(ListMap([1], ($i) -> { RETURN $i; }));"),
+            TNewYqlParserFallback, "computed struct fields");
+    }
+
     Y_UNIT_TEST(SystemColumnsAreExplicitAndDoNotConsumeAliases) {
         TFixture f;
         f.AddTable("local", "/Root/t", {{"id", 1, "Int64", true}, {"value", 2, "String", false},

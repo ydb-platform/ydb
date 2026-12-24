@@ -39,7 +39,7 @@ namespace NKikimr {
         }
 
         void Wait(const TActorContext &ctx) {
-            ctx.Schedule(WaitPeriod, new TEvents::TEvWakeup());
+            ctx.Schedule(WaitPeriod, NActors::NewEvent<TEvents::TEvWakeup>());
             TThis::Become(&TThis::StateFuncWait);
         }
 

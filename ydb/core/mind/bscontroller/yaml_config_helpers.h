@@ -29,20 +29,12 @@ inline TString CompressSingleConfig(const TYamlConfig& configYaml) {
     return s.Str();
 }
 
-inline TString CompressStorageYamlConfig(const TString& storageConfigYaml) {
-    return NYamlConfig::CompressYamlString(storageConfigYaml);
-}
-
 inline TYamlConfig DecompressYamlConfig(const TString& buffer) {
     TStringInput s(buffer);
     TZstdDecompress zstd(&s);
     TYamlConfig res;
     Load(&zstd, res);
     return res;
-}
-
-inline TString DecompressStorageYamlConfig(const TString& buffer) {
-    return NYamlConfig::DecompressYamlString(buffer);
 }
 
 inline TString DecompressSingleConfig(const TString& buffer) {

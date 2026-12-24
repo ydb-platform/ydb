@@ -77,10 +77,13 @@ public:
     TListEndpointsResult(TStatus&& status, const Ydb::Discovery::ListEndpointsResult& endpoints);
     const std::vector<TEndpointInfo>& GetEndpointsInfo() const;
     const std::vector<TPileState>& GetPileStates() const;
+    // Location of the node that handled discovery, if provided by the server.
+    const std::string& GetSelfLocation() const;
 
 private:
     std::vector<TEndpointInfo> Info_;
     std::vector<TPileState> PileStates_;
+    std::string SelfLocation_;
 };
 
 using TAsyncListEndpointsResult = NThreading::TFuture<TListEndpointsResult>;

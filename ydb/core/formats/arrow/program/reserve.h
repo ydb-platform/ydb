@@ -1,6 +1,7 @@
 #pragma once
 #include "abstract.h"
 #include "original.h"
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 
@@ -48,7 +49,7 @@ public:
         , IndexContext(original.GetIndexContext())
         , Policy(policy)
     {
-        YDB_LOG_VERIFY(policy);
+        YDB_LOG_VERIFY_OR_THROW(policy);
     }
 };
 

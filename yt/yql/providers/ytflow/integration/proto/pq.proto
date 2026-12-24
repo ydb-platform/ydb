@@ -11,6 +11,7 @@ message TPQSourceMessage {
    optional string TopicPath = 4;
    optional bool UseSsl = 7; // grpcs
    optional bool AddBearerToToken = 8; // whether to use prefix "Bearer " in token
+   optional string ConsumerPath = 9;
 }
 
 message TPQSinkMessage {

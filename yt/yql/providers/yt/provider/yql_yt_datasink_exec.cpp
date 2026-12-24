@@ -879,9 +879,7 @@ private:
             NYT::TNode type;
             {
                 auto rowSpec = TYqlRowSpecInfo(tmpTable.RowSpec());
-                NYT::TNode spec;
-                rowSpec.FillCodecNode(spec[YqlRowSpecAttribute]);
-                outSpec = NYT::TNode::CreateMap()(TString{YqlIOSpecTables}, NYT::TNode::CreateList().Add(spec));
+                outSpec = MakeYtDqWriteOutputSpec(rowSpec, GetNativeYtTypeCompatibility(clusterStr, *config));
                 type = NCommon::TypeToYsonNode(rowSpec.GetExtendedType(ctx));
             }
 

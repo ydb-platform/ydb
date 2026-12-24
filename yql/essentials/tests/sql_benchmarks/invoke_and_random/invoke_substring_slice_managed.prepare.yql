@@ -1,0 +1,7 @@
+SELECT
+    EvaluateExpr(Unwrap(ListConcat(ListReplicate('a', 128u)))) AS value,
+    1u AS start,
+    64u AS count
+FROM
+    Input
+;

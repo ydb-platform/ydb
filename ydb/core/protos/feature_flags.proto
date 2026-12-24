@@ -337,7 +337,7 @@ message TFeatureFlags {
     optional bool EnableFulltextIndexRowId = 289 [default = true];
     optional bool EnableForcedColumnCompactions = 290 [default = true];
     optional bool EnableExportFiltering = 291 [default = false];
-    optional bool EnableNodeBrokerLongLease = 292 [default = false];
+    optional bool EnableNodeBrokerLongLease = 292 [default = true];
     optional bool EnableExportInParquet = 293 [default = false];
     optional bool EnableCutHistory = 294 [default = false];
     optional bool DisableOldSecretCreation = 295 [default = true];
@@ -424,7 +424,7 @@ message TFeatureFlags {
     optional bool EnableBackgroundAnalyzeChangeRatio = 347 [default = true];
     optional bool EnableAnalyzeSampling = 348 [default = true];
     // Applies to new processes; existing processes keep their scheduling mode.
-    optional bool EnableCompositeConveyorScheduling = 349 [default = false];
+    optional bool EnableCompositeConveyorScheduling = 349 [default = true];
     optional bool EnableCsIndexReadMemoryTracking = 350 [default = false];
     // Creates asynchronous indexes on newly created asynchronous replication destinations.
     optional bool EnableAsyncIndexReplication = 351 [default = true];
@@ -489,10 +489,7 @@ message TFeatureFlags {
     optional bool EnableTopicWriteSessionsInitQuoting = 391 [default = false];
     optional bool EnableAsyncReplicationChecksumCheck = 392 [default = false];
     optional bool EnableIndexShadowDataRepair = 393 [default = false];
-    // (LOGBROKER-10680). Default false is
-    // the legacy zeroing behaviour that undercounted the consumed
-    // write quota.
-    optional bool EnablePQWriteQuotaAccountingFix = 394 [default = false];
+    optional bool EnablePQWriteQuotaAccountingFix = 394 [default = true, deprecated = true]; // deprecated: always true
     optional bool EnableColumnShardStats = 395 [default = false];
     optional bool EnableTopicReplication = 396 [default = false];
     optional bool EnableRebuildIndex = 397 [default = false];
@@ -512,8 +509,9 @@ message TFeatureFlags {
     // Preparation only: unused until the lock-free page cache is integrated.
     optional bool EnableLockFreePageCache = 409 [default = false, (RequireRestart) = true];
     optional bool EnableVectorIndexTtl = 410 [default = true];
-    // ChooseProxy and ListEndpoints route PQConfig.GoodBalancers clients to even node IDs,
-    // and all other clients to odd node IDs.
+    // ChooseProxy and ListEndpoints prefix hostnames with "tmp-" for authorities in
+    // PQConfig.TemporaryBalancers, no prefix for GoodBalancers, and "bad-" otherwise.
+    // TemporaryBalancers takes precedence. All node IDs remain available.
     optional bool EnableBalancerNodeSplit = 411 [default = false];
     // Enable before CDC enrollment, once all eligible destination SchemeShard and DataShard
     // hosts have been upgraded and rollback to a version without CDC handoff is ruled out.
@@ -563,4 +561,24 @@ message TFeatureFlags {
     optional bool EnableKqpPeepholeCache = 433 [default = false];
     // Replicate ADD SYNC INDEX under ROW consistency; enable once every controller supports it.
     optional bool EnableAsyncReplicationRowSyncIndex = 434 [default = false];
+    // When a NORMAL group loses one DC, expand MinLatency writes from 2+2 to 3+3
+    // where possible. This leaves the initial 2+2+2 plan and the 2+2 quorum unchanged.
+    optional bool Enable3Plus3RequestsForMirror3DCMinLatencyPut = 435 [default = false];
+    optional bool EnablePartitionMappingTableMigrationPhase2 = 436 [default = false];
+     // Skip topics with restricted write mode when starting a read session with eligible topics.
+    optional bool EnableSkipReadTopicsWithRestrictedWriteMode = 437 [default = false];
+    // In NORMAL mirror-3-dc groups, let Osiris accept 2+2 as well as 1+1+1.
+    // Until either layout is complete, handoffs can also restore a missing copy.
+    optional bool EnableMirror3DCNormalOsirisLayout111Or22 = 438 [default = false];
+    optional bool EnableGlobalReplicationAsyncIndexCommit = 439 [default = false, (RequireRestart) = true];
+    // Enable only after all nodes support restoring a decommitted group to physical storage.
+    optional bool EnableGroupRecommission = 440 [default = false];
+    // PersQueue cluster discovery returns only the local cluster.
+    optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
+    // Enable periodic storage usage reports from KeyValue tablets to SchemeShard for disk quota accounting.
+    optional bool EnablePeriodicKeyValueStats = 442 [default = false];
+    optional bool EnableStreamingQueryConsumerHint = 443 [default = false];
+    // Enable only after all KQP nodes understand TEvStartKqpTasksRequest.StagePrograms.
+    // TODO(KIKIMR-27292): when all older readers get updated, remove the flag.
+    optional bool EnableKqpStageProgramSharing = 444 [default = false];
 }

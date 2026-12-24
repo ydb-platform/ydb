@@ -1,0 +1,14 @@
+SELECT
+    SUM(index) OVER (
+        ORDER BY
+            index
+        ROWS BETWEEN UNBOUNDED PRECEDING AND 3 PRECEDING
+    ) AS window_sum
+FROM (
+    SELECT
+        *
+    FROM
+        Input
+    ASSUME ORDER BY
+        index
+);

@@ -35,7 +35,7 @@ namespace NKikimr {
 
             // if there is no data, reply now
             if (!size) {
-                ctx.Send(item.Sender, new TEvIncrHugeReadResult(NKikimrProto::OK, {}), 0, item.Cookie);
+                ctx.Send(item.Sender, NActors::NewEvent<TEvIncrHugeReadResult>(NKikimrProto::OK, TString{}), 0, item.Cookie);
                 return true;
             }
 
@@ -60,11 +60,11 @@ namespace NKikimr {
                 } else {
                     status = NKikimrProto::ERROR;
                 }
-                ctx.Send(sender, new TEvIncrHugeReadResult(status, std::move(data)), 0, cookie);
+                ctx.Send(sender, NActors::NewEvent<TEvIncrHugeReadResult>(status, std::move(data)), 0, cookie);
             };
 
             // send request to yard
-            ctx.Send(Keeper.State.Settings.PDiskActorId, new NPDisk::TEvChunkRead(Keeper.State.PDiskParams->Owner,
+            ctx.Send(Keeper.State.Settings.PDiskActorId, NActors::NewEvent<NPDisk::TEvChunkRead>(Keeper.State.PDiskParams->Owner,
                     Keeper.State.PDiskParams->OwnerRound, locator.ChunkIdx, offsetInChunk, size,
                     NPriRead::HullOnlineOther, Keeper.RegisterYardCallback(MakeCallback(std::move(callback)))));
 

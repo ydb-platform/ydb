@@ -1,4 +1,5 @@
 #include "batch_iterator.h"
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NMerger {
 
@@ -9,25 +10,30 @@ NJson::TJsonValue TBatchIterator::DebugJson() const {
     return result;
 }
 
-NKikimr::NArrow::NMerger::TSortableBatchPosition::TFoundPosition TBatchIterator::SkipToLower(const TSortableBatchPosition& pos) {
+TConclusion<TSortableBatchPosition::TFoundPosition> TBatchIterator::SkipToLower(const TSortableBatchPosition& pos) try {
     const ui32 posStart = KeyColumns.GetPosition();
     auto result = KeyColumns.SkipToLower(pos);
+    if (result.IsFail()) {
+        return result;
+    }
     const i32 delta = IsReverse() ? (posStart - KeyColumns.GetPosition()) : (KeyColumns.GetPosition() - posStart);
-    YDB_LOG_VERIFY(delta >= 0);
-    YDB_LOG_VERIFY(VersionColumns.InitPosition(KeyColumns.GetPosition()),
+    YDB_LOG_VERIFY_OR_THROW(delta >= 0);
+    YDB_LOG_VERIFY_OR_THROW(VersionColumns.InitPosition(KeyColumns.GetPosition()),
         {"pos", KeyColumns.GetPosition()},
         {"size", VersionColumns.GetRecordsCount()},
         {"keySize", KeyColumns.GetRecordsCount()});
     if (FilterIterator && delta) {
-        YDB_LOG_VERIFY(FilterIterator->Next(delta));
+        YDB_LOG_VERIFY_OR_THROW(FilterIterator->Next(delta));
     }
     return result;
+} catch (const NConclusion::TVerifyFailedException& e) {
+    return TConclusionStatus::Fail(e.what());
 }
 
 bool TBatchIterator::Next() {
     const bool result = KeyColumns.NextPosition(ReverseSortKff) && VersionColumns.NextPosition(ReverseSortKff);
     if (FilterIterator) {
-        Y_ABORT_UNLESS(result == FilterIterator->Next(1));
+        YDB_ABORT_UNLESS_OR_THROW(result == FilterIterator->Next(1));
     }
     return result;
 }

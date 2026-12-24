@@ -74,11 +74,15 @@ TConclusionStatus TGeneralCompactColumnEngineChanges::DoConstructBlobs(TConstruc
             currentToMerge.emplace_back(std::make_shared<TReadPortionToMerge>(std::move(i), GranuleMeta, HasDeletions, PortionsIndexSnapshot));
         }
 
-        const auto buildPortionsToMerge = [&](const std::vector<std::shared_ptr<ISubsetToMerge>>& toMerge, const bool useDeletion) {
+        const auto buildPortionsToMerge = [&](const std::vector<std::shared_ptr<ISubsetToMerge>>& toMerge,
+                                              const bool useDeletion) -> TConclusion<std::vector<TPortionToMerge>> {
             std::vector<TPortionToMerge> result;
             for (auto&& i : toMerge) {
                 auto mergePortions = i->BuildPortionsToMerge(context, seqDataColumnIds, resultFiltered, usedPortionIds, useDeletion);
-                result.insert(result.end(), mergePortions.begin(), mergePortions.end());
+                if (mergePortions.IsFail()) {
+                    return mergePortions.GetError();
+                }
+                result.insert(result.end(), mergePortions->begin(), mergePortions->end());
             }
             return result;
         };
@@ -94,7 +98,11 @@ TConclusionStatus TGeneralCompactColumnEngineChanges::DoConstructBlobs(TConstruc
                 if (NYDBTest::TControllers::GetColumnShardController()->CheckPortionsToMergeOnCompaction(
                         sumMemory + i->GetColumnMaxChunkMemory(), subsetsCount) &&
                     subsetsCount > 1) {
-                    auto merged = BuildAppendedPortionsByChunks(context, buildPortionsToMerge(toMerge, false), resultFiltered, stats);
+                    auto mergePortions = buildPortionsToMerge(toMerge, false);
+                    if (mergePortions.IsFail()) {
+                        return mergePortions.GetError();
+                    }
+                    auto merged = BuildAppendedPortionsByChunks(context, mergePortions.DetachResult(), resultFiltered, stats);
                     if (merged.size()) {
                         appendedToMerge.emplace_back(
                             std::make_shared<TWritePortionsToMerge>(std::move(merged), GranuleMeta, HasDeletions, PortionsIndexSnapshot));
@@ -109,8 +117,11 @@ TConclusionStatus TGeneralCompactColumnEngineChanges::DoConstructBlobs(TConstruc
                 ++subsetsCount;
             }
             if (toMerge.size()) {
-                auto merged =
-                    BuildAppendedPortionsByChunks(context, buildPortionsToMerge(toMerge, appendedToMerge.empty()), resultFiltered, stats);
+                auto mergePortions = buildPortionsToMerge(toMerge, appendedToMerge.empty());
+                if (mergePortions.IsFail()) {
+                    return mergePortions.GetError();
+                }
+                auto merged = BuildAppendedPortionsByChunks(context, mergePortions.DetachResult(), resultFiltered, stats);
                 if (appendedToMerge.size()) {
                     if (merged.size()) {
                         appendedToMerge.emplace_back(

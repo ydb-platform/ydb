@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yql/essentials/minikql/mkql_program_builder.h>
+
 #include <util/generic/strbuf.h>
 #include <util/generic/vector.h>
 #include <util/system/types.h>
@@ -27,6 +29,8 @@ struct TBlockHashJoinSettings {
     TVector<ui32> EqualNullsKeys;
     bool Mark = false;
     TVector<ui32> MarkKeys;
+    // Logical input sides, before applying BuildSide.
+    EAnyJoinSettings Any = EAnyJoinSettings::None;
 
     bool LeftIsBuild() const { return BuildSide == EBuildSide::Left; }
 };

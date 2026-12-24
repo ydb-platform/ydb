@@ -1,0 +1,5 @@
+SELECT
+    Unwrap(CAST('2000-03-15T12:34:56Z' AS Datetime64)) AS operand
+FROM
+    Input
+;

@@ -29,14 +29,15 @@ public:
         , Value_(std::move(defaultValue))
     { }
 
-    const T& Get(const IClientPtr& client)
+    // Note: Get() can be used from multiple threads, so we can't return const T& here
+    T Get(const IClientPtr& client) const
     {
         if (!Patched_) {
             const auto& clusterConfig = NDetail::GetDynamicConfiguration(client, ConfigProfile);
             auto iter = clusterConfig.find(Name_);
             if (!iter.IsEnd()) {
                 if (iter->second.IsOfType<T>()) {
-                    Value_ = iter->second.As<T>();
+                    return iter->second.As<T>();
                 } else {
                     ythrow yexception() << Name_ << " must be " << typeid(T).name();
                 }

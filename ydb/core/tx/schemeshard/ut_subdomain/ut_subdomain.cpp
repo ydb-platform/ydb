@@ -4280,10 +4280,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                            {LsCheckDiskQuotaExceeded(false, "Topic was created"),
                             LsCheckDiskSpaceQuotaUsage(runtime, "Topic was created")});
 
-        ui64 balancerId = DescribePath(runtime, "/MyRoot/USER_1/Topic1").GetPathDescription().GetPersQueueGroup().GetBalancerTabletID();
+        const auto topic = DescribePath(runtime, "/MyRoot/USER_1/Topic1").GetPathDescription().GetPersQueueGroup();
+        const ui64 balancerId = topic.GetBalancerTabletID();
 
         auto stats = NPQ::GetReadBalancerPeriodicTopicStats(runtime, balancerId);
-        UNIT_ASSERT_EQUAL_C(false, stats->Record.GetSubDomainOutOfSpace(), "SubDomainOutOfSpace from ReadBalancer");
+        UNIT_ASSERT_EQUAL_C(false, stats->Record.GetSubDomainDiskQuotaExceeded(), "SubDomainDiskQuotaExceeded from ReadBalancer");
 
         auto msg = TString(24_MB, '_');
 
@@ -4296,7 +4297,38 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                             LsCheckDiskSpaceQuotaUsage(runtime, "Message 0 was written")});
 
         stats = NPQ::GetReadBalancerPeriodicTopicStats(runtime, balancerId);
-        UNIT_ASSERT_EQUAL_C(true, stats->Record.GetSubDomainOutOfSpace(), "SubDomainOutOfSpace from ReadBalancer after write");
+        UNIT_ASSERT_EQUAL_C(true, stats->Record.GetSubDomainDiskQuotaExceeded(), "SubDomainDiskQuotaExceeded from ReadBalancer after write");
+        UNIT_ASSERT(stats->Record.HasSubDomainStorageSpaceExhausted());
+        UNIT_ASSERT(!stats->Record.GetSubDomainStorageSpaceExhausted());
+
+        const auto sender = runtime.AllocateEdgeActor();
+        const ui64 tabletId = topic.GetPartitions(0).GetTabletId();
+        const auto scope = TPathId(TTestTxConfig::SchemeShard, DescribePath(runtime, "/MyRoot/USER_1").GetPathId());
+        auto checkReporting = [&](bool separate) {
+            ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender,
+                new TEvBlobStorage::TEvControllerDatabaseSpaceState(scope, true, separate));
+            env.SimulateSleep(runtime, TDuration::Seconds(1));
+            stats = NPQ::GetReadBalancerPeriodicTopicStats(runtime, balancerId);
+            UNIT_ASSERT(stats->Record.GetSubDomainDiskQuotaExceeded());
+            UNIT_ASSERT_VALUES_EQUAL(stats->Record.HasSubDomainStorageSpaceExhausted(), separate);
+            UNIT_ASSERT_VALUES_EQUAL(stats->Record.GetSubDomainStorageSpaceExhausted(), separate);
+        };
+        checkReporting(false);
+        checkReporting(true);
+
+        bool reportedStorage = false;
+        const auto observer = runtime.AddObserver<TEvPQ::TEvSubDomainStatus>([&](auto& ev) {
+            const auto& status = ev->Get()->Record;
+            if (status.GetSubDomainDiskQuotaExceeded()) {
+                reportedStorage = status.GetSubDomainStorageSpaceExhausted();
+            }
+        });
+        RebootTablet(runtime, tabletId, sender);
+        runtime.WaitFor("read balancer resends both causes on reconnect", [&] { return reportedStorage; }, TDuration::Seconds(10));
+
+        checkReporting(false);
+        runtime.WaitFor("read balancer returns to combined reporting", [&] { return !reportedStorage; }, TDuration::Seconds(10));
+        checkReporting(true);
 
         TestDropPQGroup(runtime, ++txId, "/MyRoot/USER_1", "Topic1");
         env.TestWaitNotification(runtime, txId);
@@ -4391,26 +4423,44 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
 
         // BS_CONTROLLER reports its storage exhausted
         const TActorId sender = runtime.AllocateEdgeActor();
-        auto setExhausted = [&](bool exhausted) {
+        auto setExhausted = [&](bool exhausted, bool separate = false) {
             ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, new TEvBlobStorage::TEvControllerDatabaseSpaceState(
-                TPathId(TTestTxConfig::SchemeShard, subDomainPathId), exhausted));
+                TPathId(TTestTxConfig::SchemeShard, subDomainPathId), exhausted, separate));
             env.SimulateSleep(runtime, TDuration::MilliSeconds(100));
         };
-        auto checkState = [](bool exhausted) {
+        auto checkState = [](bool exhausted, bool separate = false) {
             return [=](const NKikimrScheme::TEvDescribeSchemeResult& record) {
                 const auto& state = record.GetPathDescription().GetDomainDescription().GetDomainState();
                 UNIT_ASSERT_VALUES_EQUAL(state.GetStorageSpaceExhausted(), exhausted);
-                UNIT_ASSERT_VALUES_EQUAL(state.GetDiskQuotaExceeded(), exhausted);
+                UNIT_ASSERT_VALUES_EQUAL(state.HasStorageSpaceExhausted(), exhausted);
+                UNIT_ASSERT_VALUES_EQUAL(state.GetDiskQuotaExceeded(), exhausted && !separate);
+                UNIT_ASSERT_VALUES_EQUAL(state.HasDiskQuotaExceeded(), exhausted && !separate);
+                UNIT_ASSERT_VALUES_EQUAL(state.GetSeparateStorageSpaceErrors(), exhausted && separate);
+                UNIT_ASSERT_VALUES_EQUAL(state.HasSeparateStorageSpaceErrors(), exhausted && separate);
             };
         };
         const TString counter = "SchemeShard/StorageSpaceExhausted";
         setExhausted(true);
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {checkState(true)});
+        const auto version = TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {checkState(true)}).Version;
         TestDescribeResult(DescribePath(runtime, "/MyRoot"), {checkState(false)}); // other databases are not affected
         CheckSimpleCounter(runtime, counter, 1);
 
+        setExhausted(true, true);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {checkState(true, true), NLs::PathVersionEqual(version + 1)});
+        CheckSimpleCounter(runtime, counter, 1);
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {checkState(true, true), NLs::PathVersionEqual(version + 1)});
+        requests.clear();
+
+        setExhausted(true);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {checkState(true), NLs::PathVersionEqual(version + 2)});
+        CheckSimpleCounter(runtime, counter, 1);
+
+        setExhausted(false, true);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {checkState(false, true), NLs::PathVersionEqual(version + 3)});
         setExhausted(false);
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {checkState(false)});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {checkState(false), NLs::PathVersionEqual(version + 3)});
         CheckSimpleCounter(runtime, counter, 0);
 
         // the subscription is dropped when the database is removed, and so is its contribution to the counter

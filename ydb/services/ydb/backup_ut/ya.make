@@ -26,6 +26,7 @@ PEERDIR(
     library/cpp/testing/hook
     ydb/core/backup/common
     ydb/core/protos
+    ydb/core/protos/schemeshard
     ydb/core/testlib/pg
     ydb/core/tx/columnshard/hooks/testing
     ydb/core/tx/columnshard/test_helper

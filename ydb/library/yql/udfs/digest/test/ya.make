@@ -1,4 +1,4 @@
-YQL_UDF_MINITEST()
+YQL_UDF_TEST()
 
 DEPENDS(
     ydb/library/yql/udfs/digest

@@ -1,5 +1,6 @@
 #include <ydb/apps/bridge_skipper/http/http.h>
 #include <ydb/apps/bridge_skipper/http/page.h>
+#include <ydb/apps/bridge_skipper/runtime/diagnostics.h>
 #include <ydb/library/actors/http/http_proxy.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 
@@ -196,6 +197,25 @@ double Sample(
 } // namespace
 
 Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
+    Y_UNIT_TEST(OperationIdAcceptsAnEncodedPathSegment) {
+        auto snapshot = Startup();
+        auto diagnostics = std::make_shared<TDiagnosticStore>("boot");
+        snapshot.Diagnostics = diagnostics;
+        NJson::TJsonValue operation(NJson::JSON_MAP);
+        operation["operation_id"] = "boot:operation:7";
+        diagnostics->Operation("boot:operation:7", operation, false);
+        const auto now = TMonotonic::Seconds(100);
+        const auto wallNow = TInstant::Seconds(100);
+
+        const auto raw = RouteHttpRequest("GET", "/api/operations/boot:operation:7", snapshot, now, wallNow);
+        const auto encoded = RouteHttpRequest("GET", "/api/operations/boot%3Aoperation%3A7?ignored=1", snapshot, now, wallNow);
+        const auto unknown = RouteHttpRequest("GET", "/api/operations/boot%3Aoperation%3A8", snapshot, now, wallNow);
+        UNIT_ASSERT_VALUES_EQUAL(raw.Status, 200);
+        UNIT_ASSERT_VALUES_EQUAL(encoded.Status, 200);
+        UNIT_ASSERT_VALUES_EQUAL(encoded.Body, raw.Body);
+        UNIT_ASSERT_VALUES_EQUAL(unknown.Status, 404);
+    }
+
     Y_UNIT_TEST(DatabaseStorageOwnersAndFreshness) {
         auto snapshot = Full();
         const auto now = TMonotonic::Seconds(100);
@@ -206,18 +226,27 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
         storage->Owners["/Root/shared"][TString("b")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
         snapshot.Databases.Storage = storage;
         TDatabaseCatalog catalog;
-        catalog["/Root/tenant"] = {TString("/Root/shared"), now, now + TDuration::Minutes(1)};
+        const auto ownerTtl = TDuration::Seconds(2);
+        catalog["/Root/tenant"] = {TString("/Root/shared"), now, now + ownerTtl};
         snapshot.Databases.Catalog = std::make_shared<TDatabaseDirectory>(catalog);
         snapshot.Databases.CatalogSentAt = now;
         const auto state = Json(RenderStateJson(snapshot, now, TInstant::Now()));
         const auto& status = state["database_status"];
         const auto revision = state["database_revision"].GetString();
-        UNIT_ASSERT_VALUES_EQUAL(state["database_expires_in_ms"].GetUInteger(), snapshot.EvidenceTtl.MilliSeconds());
+        UNIT_ASSERT_VALUES_EQUAL(state["database_expires_in_ms"].GetUInteger(), ownerTtl.MilliSeconds());
         const auto unchanged = Json(RouteHttpRequest("GET", "/api/state", snapshot, now + TDuration::Seconds(1),
             TInstant::Now(), revision).Body);
         UNIT_ASSERT(!unchanged.Has("database_status"));
         UNIT_ASSERT_VALUES_EQUAL(unchanged["database_expires_in_ms"].GetUInteger(),
-            (snapshot.EvidenceTtl - TDuration::Seconds(1)).MilliSeconds());
+            (ownerTtl - TDuration::Seconds(1)).MilliSeconds());
+        const auto ownerExpired = Json(RenderStateJson(snapshot, now + ownerTtl, TInstant::Now(), revision));
+        const auto& expiredOwnerStatus = ownerExpired["database_status"];
+        UNIT_ASSERT_VALUES_EQUAL(expiredOwnerStatus["without_full_bridge_protection"].GetUInteger(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(expiredOwnerStatus["unknown_bridge_protection"].GetUInteger(), 1);
+        UNIT_ASSERT(expiredOwnerStatus["coverage_issue"].GetString().empty());
+        UNIT_ASSERT(expiredOwnerStatus["databases"].GetArray().back()["incomplete"].GetBoolean());
+        UNIT_ASSERT_STRING_CONTAINS(RenderPage(snapshot, now + ownerTtl, TInstant::Now()),
+            "2 databases · 1 without full bridge protection · 1 with unknown bridge protection");
         const auto expired = Json(RenderStateJson(snapshot, now + snapshot.EvidenceTtl, TInstant::Now(), revision));
         UNIT_ASSERT(expired.Has("database_status"));
         const auto allExpired = Json(RenderStateJson(snapshot, now + TDuration::Minutes(1), TInstant::Now()));
@@ -232,6 +261,7 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
         UNIT_ASSERT_STRING_CONTAINS(page, "<span id=\"database-summary\">2 databases · 2 without full bridge protection");
         UNIT_ASSERT_STRING_CONTAINS(page, "<span id=\"database-observed\"> · Observed <time datetime=\"" + storage->ObservedAt.ToString() + "\">");
         UNIT_ASSERT_VALUES_EQUAL(status["without_full_bridge_protection"].GetUInteger(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(status["unknown_bridge_protection"].GetUInteger(), 0);
         const auto& tenant = status["databases"].GetArray().back();
         UNIT_ASSERT_VALUES_EQUAL(tenant["path"].GetString(), "/Root/tenant");
         UNIT_ASSERT_VALUES_EQUAL(tenant["copies"][0]["mode"].GetString(), "ORDINARY");
@@ -270,12 +300,14 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
     }
 
     Y_UNIT_TEST(PendingSummaryOnlyUsesTheMatchingTypedAttempt) {
-        for (const TString mismatch : {"superset", "rejected_maintenance", "manual_prepare", "new_generation", "none"}) {
+        for (const TString mismatch : {"superset", "kind", "rejected_maintenance", "manual_prepare", "new_generation", "none"}) {
             auto snapshot = Full();
             snapshot.LastMutation->Status = "SUCCESS";
             snapshot.LastMutation->Outcome = EMutationOutcome::Success;
             if (mismatch == "superset") {
                 snapshot.PersistentState.PendingMutation->Update["c"] = EPileState::Disconnected;
+            } else if (mismatch == "kind") {
+                snapshot.LastMutation->Kind = EOperationKind::TakeOffline;
             } else if (mismatch == "rejected_maintenance") {
                 snapshot.LastMutation->Kind = EOperationKind::TakeOffline;
                 snapshot.LastMutation->Plan.Update = {{"b", EPileState::Suspended}};
@@ -371,8 +403,15 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
         snapshot.BootUtc = TInstant::Seconds(1);
         const auto page = RenderPage(snapshot, TMonotonic::Seconds(100), TInstant::Seconds(100));
         UNIT_ASSERT_STRING_CONTAINS(page, "cluster&lt;script&gt;&amp;&quot;");
-        UNIT_ASSERT_STRING_CONTAINS(page, "PRIMARY");
-        UNIT_ASSERT_STRING_CONTAINS(page, "SYNCHRONIZED");
+        const auto pileState = [&](TStringBuf cardMarker) {
+            const auto begin = page.find(cardMarker);
+            UNIT_ASSERT_C(begin != TString::npos, cardMarker);
+            const auto end = page.find("</article>", begin);
+            UNIT_ASSERT_C(end != TString::npos, cardMarker);
+            return ElementText(TStringBuf(page).SubStr(begin, end - begin), "<span class=\"state-badge\">");
+        };
+        UNIT_ASSERT_VALUES_EQUAL(pileState("data-testid=\"pile-card\" data-pile-name=\"\""), "PRIMARY");
+        UNIT_ASSERT_VALUES_EQUAL(pileState("data-testid=\"pile-card\" data-pile-name=\"b\""), "SYNCHRONIZED");
         UNIT_ASSERT_STRING_CONTAINS(page, "9007199254740993");
         UNIT_ASSERT_STRING_CONTAINS(page, "UTC");
         UNIT_ASSERT_STRING_CONTAINS(page, "Empty pile name");
@@ -461,11 +500,12 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
     Y_UNIT_TEST(AbsoluteEventTimestampDoesNotMoveWithWallClock) {
         auto snapshot = Full();
         snapshot.BootAt = TMonotonic::Seconds(1);
-        snapshot.BootUtc = TInstant::Seconds(1);
-        const auto a = BuildPresentation(snapshot, TMonotonic::Seconds(100), TInstant::Seconds(100));
-        const auto b = BuildPresentation(snapshot, TMonotonic::Seconds(100), TInstant::Seconds(1000));
-        UNIT_ASSERT_VALUES_EQUAL(a["piles"][1]["down_since"].GetString(), b["piles"][1]["down_since"].GetString());
-        UNIT_ASSERT_VALUES_EQUAL(a["last_mutation"]["sent_at"].GetString(), b["last_mutation"]["sent_at"].GetString());
+        snapshot.BootUtc = TInstant::Seconds(1001);
+        for (const auto wallNow : {TInstant::Seconds(1100), TInstant::Seconds(2000)}) {
+            const auto state = BuildPresentation(snapshot, TMonotonic::Seconds(100), wallNow);
+            UNIT_ASSERT_VALUES_EQUAL(state["piles"][1]["down_since"].GetString(), TInstant::Seconds(1070).ToString());
+            UNIT_ASSERT_VALUES_EQUAL(state["last_mutation"]["sent_at"].GetString(), TInstant::Seconds(1090).ToString());
+        }
     }
 
     Y_UNIT_TEST(NeverSampledAssessmentIsUnavailableWhileRetainedEvidenceStillExpires) {
@@ -678,6 +718,41 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
             snapshot.Piles.erase("b");
             state = BuildPresentation(snapshot, TMonotonic::Seconds(100), TInstant::Seconds(100));
             UNIT_ASSERT_VALUES_EQUAL(state["cards"][1]["assessment"].GetString(), "not_assessed");
+        }
+    }
+
+    Y_UNIT_TEST(SwitchoverAvailabilityExpiresWithTargetAssessment) {
+        auto snapshot = Startup();
+        snapshot.Mode = EMode::Manual;
+        snapshot.ControllerReady = true;
+        snapshot.EvidenceTtl = TDuration::Seconds(30);
+        snapshot.Selection.Blocker.reset();
+
+        TClusterView view;
+        view.Generation = 1;
+        view.Piles = {{"a", EPileState::Primary}, {"b", EPileState::Synchronized}};
+        view.SentAt = TMonotonic::Seconds(99);
+        snapshot.Selection.View = view;
+        const auto targetSentAt = TMonotonic::Seconds(70);
+        snapshot.Piles["a"].Verdict = {EPileVerdict::Healthy, {}, false, true, view.SentAt};
+        snapshot.Piles["b"].Verdict = {EPileVerdict::Healthy, {}, false, true, targetSentAt};
+
+        auto& switchover = snapshot.Actions["b"][EOperationKind::Switchover];
+        switchover.Kind = EDecisionKind::Ready;
+        switchover.Plan = TPlan{view.Generation, {{"b", EPileState::Promoted}}, view.Endpoint};
+        switchover.Reason = "Ready";
+
+        for (const ui64 ageMs : {29999, 30000, 30001}) {
+            const bool fresh = ageMs < snapshot.EvidenceTtl.MilliSeconds();
+            const auto now = targetSentAt + TDuration::MilliSeconds(ageMs);
+            const auto state = Json(RenderStateJson(snapshot, now, TInstant::Seconds(100)));
+            const auto& target = state["cards"][1];
+            UNIT_ASSERT_VALUES_EQUAL(target["name"].GetString(), "b");
+            UNIT_ASSERT(target["state_current"].GetBoolean());
+            UNIT_ASSERT_VALUES_EQUAL(target["assessment"].GetString(), fresh ? "available" : "expired");
+            const auto& action = target["actions"]["switchover"];
+            UNIT_ASSERT_VALUES_EQUAL(action["available"].GetBoolean(), fresh);
+            UNIT_ASSERT_VALUES_EQUAL(action["reason"].GetString(), fresh ? "Ready" : "Fresh target assessment required");
         }
     }
 
@@ -978,8 +1053,8 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
             request->EnsureEnoughSpaceAvailable(wire.size());
             memcpy(request->Pos(), wire.data(), wire.size());
             request->Advance(wire.size());
-            runtime.Send(new NActors::IEventHandle(actor, sender,
-                new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)), 0, true);
+            runtime.Send(NActors::IEventHandle::Create(actor, sender,
+                NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)), 0, true);
             TAutoPtr<NActors::IEventHandle> event;
             const auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(event);
             UNIT_ASSERT_VALUES_EQUAL(response->Response->Status, status);

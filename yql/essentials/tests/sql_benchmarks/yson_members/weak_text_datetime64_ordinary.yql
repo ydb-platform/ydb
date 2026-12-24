@@ -1,0 +1,5 @@
+SELECT
+    WeakField(field, Datetime64) AS result
+FROM
+    Input
+;

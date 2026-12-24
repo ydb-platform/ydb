@@ -577,7 +577,9 @@ TAstParseResult TranslateDefaultExpression(const TString& query, const TString& 
         return result;
     }
 
-    auto translated = translator.TextAndMessageToAst(query, *message, tokens, settings);
+    // The raw SELECT was checked before adding the compiler-owned row source.
+    const TString queryWithSource = TStringBuilder() << query << DefaultSourceClause;
+    auto translated = translator.TextToAst(queryWithSource, settings, nullptr, nullptr);
     translated.Issues.AddIssues(result.Issues);
     return translated;
 }

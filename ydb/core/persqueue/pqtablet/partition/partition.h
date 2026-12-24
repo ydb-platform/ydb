@@ -374,6 +374,8 @@ private:
     ui64 GetCompactionZoneEmptyStartOffset() const;
     bool IsQuotingEnabled() const;
     bool WaitingForPreviousBlobQuota() const;
+    bool IsSubDomainOutOfSpace() const;
+    bool HasSubDomainSpaceStatus() const;
     bool WaitingForSubDomainQuota(const ui64 withSize = 0) const;
     std::pair<TInstant, TInstant> GetTime(const TUserInfo& userInfo, ui64 offset) const;
     ui32 NextChannel(bool isHead, ui32 blobSize);
@@ -591,7 +593,8 @@ public:
 
     TPartition(ui64 tabletId, const TPartitionId& partition, const TActorId& tablet, ui32 tabletGeneration, const TActorId& blobCache,
                const NPersQueue::TTopicConverterPtr& topicConverter, TString dcId, bool isServerless,
-               const NKikimrPQ::TPQTabletConfig& config, const std::shared_ptr<TTabletCountersBase>& counters, bool SubDomainOutOfSpace, ui32 numChannels,
+               const NKikimrPQ::TPQTabletConfig& config, const std::shared_ptr<TTabletCountersBase>& counters,
+               const NKikimrPQ::TEvSubDomainStatus& subDomainStatus, ui32 numChannels,
                const TActorId& writeQuoterActorId,
                const TActorId& batchProcessorActorId,
                TIntrusivePtr<NJaegerTracing::TSamplingThrottlingControl> samplingControl,
@@ -1098,7 +1101,10 @@ private:
     TInstant CurrentTimestamp;
 
     bool DiskIsFull;
-    bool SubDomainOutOfSpace;
+    bool SubDomainDiskQuotaExceeded;
+    bool SubDomainStorageSpaceExhausted;
+    bool SubDomainStorageSpaceKnown;
+    bool SubDomainSpaceStatusDirty = false;
 
     TSet<THasDataReq> HasDataRequests;
     TSet<THasDataDeadline> HasDataDeadlines;
@@ -1168,7 +1174,6 @@ private:
     // Writing blob with topic quota variables.
     // BlobQuotaSize / MessagesQuotaSize belong to TopicQuotaRequestCookie, not to the KV write
     // cycle. The next quota request may already be in flight when HandleWriteResponse runs.
-    // With EnablePQWriteQuotaAccountingFix off (default), HandleWriteResponse zeroes them (legacy).
     ui64 TopicQuotaRequestCookie = 0;
     ui64 NextTopicWriteQuotaRequestCookie = 1;
     ui64 BlobQuotaSize = 0;
@@ -1215,6 +1220,7 @@ private:
 
     TRowVersion LastEmittedHeartbeat;
     TRowVersion LastEmittedSchemaChange;
+    bool SchemaChangeEmittedInCurrentWrite = false;
     TMessageQueue PendingSchemaChangeResponses;
 
     const NKikimrPQ::TPQTabletConfig::TPartition* GetPartitionConfig(const NKikimrPQ::TPQTabletConfig& config);

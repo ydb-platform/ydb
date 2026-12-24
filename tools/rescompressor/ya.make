@@ -9,3 +9,5 @@ ENDIF()
 RECURSE(
     bin
 )
+
+RECURSE_FOR_TESTS(tests)

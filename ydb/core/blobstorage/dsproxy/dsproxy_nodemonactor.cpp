@@ -51,7 +51,7 @@ public:
     }
 
     void HandleWakeup() {
-        Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+        Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
         Mon->PutResponseTime.Update();
 
         Mon->PutTabletLogResponseTime.Update();
@@ -81,7 +81,7 @@ public:
             }
         }
 
-        Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+        Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
     }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

@@ -14,6 +14,7 @@ SRCS(
     manifest.cpp
     compile.cpp
     module_catalog.cpp
+    native_host.cpp
     registry_helpers.cpp
     single_module_loader.cpp
     system_libraries.cpp

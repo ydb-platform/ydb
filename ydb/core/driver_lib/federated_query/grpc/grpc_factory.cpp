@@ -2,7 +2,6 @@
 
 #include <ydb/services/fq/grpc_service.h>
 #include <ydb/services/fq/private_grpc.h>
-#include <ydb/services/fq/ydb_over_fq.h>
 
 namespace NKikimr {
     namespace {
@@ -16,10 +15,6 @@ namespace NKikimr {
                 if (config.Public) {
                     services.emplace_back(new NGRpcService::TGRpcFederatedQueryService(actorSystem, counters, requestProxy));
                     services.emplace_back(new NGRpcService::TGRpcFqPrivateTaskService(actorSystem, counters, requestProxy));
-                    if (!config.Table && !config.Scheme) {
-                        services.emplace_back(new NGRpcService::TGrpcTableOverFqService(actorSystem, counters, requestProxy));
-                        services.emplace_back(new NGRpcService::TGrpcSchemeOverFqService(actorSystem, counters, requestProxy));
-                    }
                 } else if (config.Private) {
                     services.emplace_back(new NGRpcService::TGRpcFqPrivateTaskService(actorSystem, counters, requestProxy));
                 }

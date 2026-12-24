@@ -28,4 +28,5 @@ arcanum:
           name: fbp_team
           assign: 999
           ship: 1
+          neuroship: allow
           ignore_self_ship: false

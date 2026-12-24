@@ -1,0 +1,5 @@
+SELECT
+    YQL::RoundDown(value, Timestamp) AS result
+FROM
+    Input
+;

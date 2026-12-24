@@ -7,6 +7,7 @@
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/opt/kqp_query_plan.h>
+#include <ydb/core/kqp/ut/common/kqp_stream_lookup_ut_helpers.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -1597,13 +1598,10 @@ Y_UNIT_TEST_TWIN(NodeMemQueryAllocatedProfile, EnableComputeSchedulerMemory) {
     UNIT_ASSERT_GT_C(histories, 0, *res.PlanJson);
 }
 
-Y_UNIT_TEST_TWIN(StreamLookupStats, StreamLookupJoin) {
-    NKikimrConfig::TAppConfig app;
-    app.MutableTableServiceConfig()->SetEnableKqpDataQueryStreamIdxLookupJoin(StreamLookupJoin);
-
-    TKikimrRunner kikimr{ TKikimrSettings(app) };
-    auto db = kikimr.GetTableClient();
-    auto session = db.CreateSession().GetValueSync().GetSession();
+void CheckStreamLookupStats(bool streamLookupJoin, bool newRbo) {
+    TKikimrRunner kikimr(StreamLookupSettings(streamLookupJoin, newRbo));
+    auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+    CreateStreamLookupTables(session);
 
     TExecDataQuerySettings settings;
     settings.CollectQueryStats(ECollectQueryStatsMode::Full);
@@ -1614,22 +1612,25 @@ Y_UNIT_TEST_TWIN(StreamLookupStats, StreamLookupJoin) {
     )", TTxControl::BeginTx().CommitTx(), settings).ExtractValueSync();
     UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 
-    Cerr << result.GetQueryPlan() << Endl;
+    CompareYsonUnordered(R"([[[1u];["One"];[-1]];[[2u];["Two"];[0]]])", FormatResultSetYson(result.GetResultSet(0)));
 
     NJson::TJsonValue plan;
     NJson::ReadJsonTree(result.GetQueryPlan(), &plan, true);
-    auto streamLookup = FindPlanNodeByKv(plan, "Node Type", "TableLookup");
-    UNIT_ASSERT(streamLookup.IsDefined());
+    // The simplified plan keeps the lookup separate from the implicit result limit.
+    FindRequiredPlanNodeByKv(plan.GetMapSafe().at("SimplifiedPlan"), "Node Type", "TableLookup");
 
     auto& stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
 
-    if (StreamLookupJoin) {
+    if (streamLookupJoin) {
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).affected_shards(), 2);
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).partitions_count(), 1);
     } else {
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).name(), "/Root/KeyValue");
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).reads().rows(), 2);
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).affected_shards(), 1);
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).name(), "/Root/TwoShard");
@@ -1639,6 +1640,14 @@ Y_UNIT_TEST_TWIN(StreamLookupStats, StreamLookupJoin) {
     AssertTableStats(result, "/Root/TwoShard", {
         .ExpectedReads = 2,
     });
+}
+
+Y_UNIT_TEST_TWIN(StreamLookupStats, StreamLookupJoin) {
+    CheckStreamLookupStats(StreamLookupJoin, /*newRbo=*/false);
+}
+
+Y_UNIT_TEST_TWIN(StreamLookupStatsNewRbo, StreamLookupJoin) {
+    CheckStreamLookupStats(StreamLookupJoin, /*newRbo=*/true);
 }
 
 Y_UNIT_TEST(SelfJoin) {

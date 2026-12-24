@@ -111,6 +111,15 @@ THostPort HostPort(TStringBuf address) {
     return {TString(host), static_cast<ui16>(number)};
 }
 
+TString CanonicalIpv6Host(TStringBuf host) {
+    in6_addr ip;
+    const TString text(host.substr(1, host.size() - 2));
+    Require(inet_pton(AF_INET6, text.c_str(), &ip) == 1, "invalid IPv6 address");
+    char buffer[INET6_ADDRSTRLEN] = {};
+    Require(inet_ntop(AF_INET6, &ip, buffer, sizeof(buffer)), "invalid IPv6 address");
+    return TString("[") + buffer + "]";
+}
+
 TString ReadBounded(const TString& path, size_t maxBytes, TStringBuf kind) {
     // Read one byte beyond the bound, including for streams whose size is unknown.
     TFileInput input(path);
@@ -144,7 +153,7 @@ void ValidateConfig(const TConfig& config) {
     for (const auto& [pile, endpoints] : config.Endpoints) {
         for (const auto& endpoint : endpoints) {
             Require(scheme.empty() || scheme == endpoint.Scheme, "mixed grpc/grpcs endpoint schemes are forbidden");
-            TString key = endpoint.Host;
+            TString key = endpoint.Host.StartsWith('[') ? CanonicalIpv6Host(endpoint.Host) : endpoint.Host;
             key.to_lower();
             key += ":" + ::ToString(endpoint.Port);
             Require(seen.insert(key).second, "duplicate endpoint");
@@ -195,12 +204,7 @@ THttpAuthority ParseHttpAuthority(TStringBuf authority) {
         result.Port = parsed.Port;
     }
     if (result.Host.StartsWith('[')) {
-        in6_addr ip;
-        const TString text(TStringBuf(result.Host).substr(1, result.Host.size() - 2));
-        Require(inet_pton(AF_INET6, text.c_str(), &ip) == 1, "invalid IPv6 authority");
-        char buffer[INET6_ADDRSTRLEN] = {};
-        Require(inet_ntop(AF_INET6, &ip, buffer, sizeof(buffer)), "invalid IPv6 authority");
-        result.Host = TString("[") + buffer + "]";
+        result.Host = CanonicalIpv6Host(result.Host);
         result.Numeric = true;
     } else {
         in_addr ip;

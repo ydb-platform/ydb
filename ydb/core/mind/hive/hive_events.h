@@ -101,10 +101,13 @@ struct TEvPrivate {
 
         TFullTabletId TabletId;
         TString Status;
+        // Node confirmed by an accepted running status, or zero for an early notification.
+        TNodeId ConfirmedNodeId;
 
-        TEvRestartComplete(TFullTabletId tabletId, const TString& status)
+        TEvRestartComplete(TFullTabletId tabletId, const TString& status, TNodeId confirmedNodeId = 0)
             : TabletId(tabletId)
             , Status(status)
+            , ConfirmedNodeId(confirmedNodeId)
         {}
     };
 

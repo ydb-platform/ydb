@@ -6,6 +6,7 @@
 #include <yql/essentials/public/issue/yql_issue.h>
 
 #include <util/generic/string.h>
+#include <util/generic/ylimits.h>
 
 #include <memory>
 
@@ -32,12 +33,17 @@ struct TRowColumn {
     TString TypeMod;
 };
 
+struct TRowProgramValue {
+    TString Serialized;
+    ui64 CellBytes;
+};
+
 class IRowProgram {
 public:
     virtual ~IRowProgram() = default;
 
     // Input cells follow the supplied schema. The result is a single serialized cell.
-    virtual TString Evaluate(TConstArrayRef<TCell> input) = 0;
+    virtual TRowProgramValue Evaluate(TConstArrayRef<TCell> input, ui64 maxSerializedBytes = Max<ui64>()) = 0;
 };
 
 struct TRowProgramResult {

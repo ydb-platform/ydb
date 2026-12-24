@@ -1,0 +1,52 @@
+The private _IntegralLike is only defined in typeshed. Allow importing PIL._typing at runtime.
+
+--- a/PIL/_typing.py
++++ b/PIL/_typing.py
+@@ -5,10 +5,14 @@
+ import os
+ import sys
+ from collections.abc import Sequence
+-from numbers import _IntegralLike as IntegralLike
+ from typing import Any, Protocol, TypeVar
+ 
+ TYPE_CHECKING = False
++if TYPE_CHECKING:
++    from numbers import _IntegralLike as IntegralLike
++else:
++    from numbers import Integral as IntegralLike
++
+ if TYPE_CHECKING:
+     try:
+         import numpy.typing as npt
+--- a/PIL/Image.py
++++ b/PIL/Image.py
+@@ -208,10 +208,13 @@
+     import mmap
+     from xml.etree.ElementTree import Element
+ 
+-    from IPython.lib.pretty import PrettyPrinter
+-
+     from . import ImageFile, ImageFilter, ImagePalette, ImageQt, TiffImagePlugin
+     from ._typing import CapsuleType, NumpyArray, StrOrBytesPath
++
++    class PrettyPrinter(Protocol):
++        def text(self, obj: str, /) -> None: ...
++
++
+ ID: list[str] = []
+ OPEN: dict[
+     str,
+--- a/PIL/ImageShow.py
++++ b/PIL/ImageShow.py
+@@ -356,7 +356,10 @@
+ 
+ 
+ try:
+-    from IPython.display import display as ipython_display
++    if TYPE_CHECKING:
++        def ipython_display(image: Image.Image, /) -> None: ...
++    else:
++        from IPython.display import display as ipython_display
+ except ImportError:
+     pass
+ else:

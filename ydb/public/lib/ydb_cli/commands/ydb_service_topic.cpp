@@ -25,7 +25,10 @@
 #include <util/string/join.h>
 #include <util/string/strip.h>
 
-#define TIMESTAMP_FORMAT_OPTION_DESCRIPTION "Timestamp may be specified in unix time format (seconds from 1970.01.01) or in ISO-8601 format (like 2020-07-10T15:00:00Z)"
+#include <google/protobuf/util/time_util.h>
+
+#define TIMESTAMP_FORMAT_OPTION_DESCRIPTION "Timestamp may be specified in unix time format (seconds from 1970.01.01) " \
+    "or in ISO-8601 format with separators (like 2020-07-10T15:00:00Z). Digits-only values are treated as Unix seconds."
 
 namespace NYdb::NConsoleClient {
     namespace {
@@ -129,12 +132,30 @@ namespace NYdb::NConsoleClient {
         return [destination](const TString& opt) {
             ui64 seconds = 0;
             if (TryFromString(opt, seconds)) { // unix time
+                // Compact ISO-8601 basic dates (YYYYMMDD) are also all-digit and would be
+                // silently treated as Unix seconds (e.g. 20261217 -> 1970-08-23).
+                TInstant asIso;
+                if (opt.size() == 8 && TInstant::TryParseIso8601(opt, asIso)) {
+                    throw std::runtime_error(TStringBuilder()
+                        << "ambiguous timestamp \"" << opt
+                        << "\": an 8-digit value can be either Unix seconds or an ISO-8601 basic date. "
+                        << "Use a dashed ISO-8601 date (e.g. 2026-12-17) or a non-ambiguous Unix seconds value");
+                }
+                if (seconds > static_cast<ui64>(::google::protobuf::util::TimeUtil::kTimestampMaxSeconds)) {
+                    throw std::runtime_error(TStringBuilder()
+                        << "timestamp \"" << opt << "\" is out of range. "
+                        << "Use Unix seconds (not milliseconds) or ISO-8601");
+                }
                 destination->ConstructInPlace(TInstant::Seconds(seconds));
                 return;
             }
 
             TInstant time;
             if (TInstant::TryParseIso8601(opt, time)) {
+                if (time.Seconds() > static_cast<ui64>(::google::protobuf::util::TimeUtil::kTimestampMaxSeconds)) {
+                    throw std::runtime_error(TStringBuilder()
+                        << "timestamp \"" << opt << "\" is out of range");
+                }
                 destination->ConstructInPlace(time);
                 return;
             }
@@ -691,6 +712,7 @@ namespace NYdb::NConsoleClient {
     TCommandTopicConsumerOffset::TCommandTopicConsumerOffset()
         : TClientCommandTree("offset", {}, "Consumer offset operations") {
         AddCommand(std::make_unique<TCommandTopicConsumerCommitOffset>());
+        AddCommand(std::make_unique<TCommandTopicConsumerResetOffset>());
     }
 
 
@@ -967,6 +989,68 @@ namespace NYdb::NConsoleClient {
 
         TStatus status = topicClient.CommitOffset(TopicName, PartitionId_, ConsumerName_, Offset_).GetValueSync();
         NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
+        return EXIT_SUCCESS;
+    }
+
+    TCommandTopicConsumerResetOffset::TCommandTopicConsumerResetOffset()
+        : TYdbCommand("reset", {}, "Reset consumer offsets on all topic partitions. "
+            "This closes active read sessions for the consumer. "
+            "If the operation fails, some offsets may already have changed.") {
+    }
+
+    void TCommandTopicConsumerResetOffset::Config(TConfig& config) {
+        TYdbCommand::Config(config);
+        config.Opts->AddLongOption('c', "consumer", "Consumer whose offsets will be reset")
+            .Required()
+            .StoreResult(&ConsumerName_);
+
+        config.Opts->AddLongOption("position",
+                "Target position: earliest, latest, or a write-time cutoff. "
+                "By default the server rounds the cutoff down to whole seconds. "
+                TIMESTAMP_FORMAT_OPTION_DESCRIPTION)
+            .Required()
+            .RequiredArgument("POSITION")
+            .Completer(NLastGetopt::NComp::Choice({
+                {"earliest", "First retained message"},
+                {"latest", "End of the partition"},
+            }))
+            .Handler([this](const TString& opt) {
+                Position_ = opt;
+                if (opt == "earliest" || opt == "latest") {
+                    return;
+                }
+                TimestampOptionHandler(&FromWrittenAt_)(opt);
+            });
+
+        config.Opts->SetFreeArgsNum(1);
+        SetFreeArgTitle(0, "<topic-path>", "Topic path");
+        SetSchemePathCompletionForTopics(config.Opts->GetOpts().GetFreeArgSpec(0));
+    }
+
+    void TCommandTopicConsumerResetOffset::Parse(TConfig& config) {
+        TYdbCommand::Parse(config);
+        ParseTopicName(config, 0);
+    }
+
+    int TCommandTopicConsumerResetOffset::Run(TConfig& config) {
+        auto driver = CreateDriver(config);
+        NYdb::NTopic::TTopicClient topicClient(driver);
+
+        NYdb::NTopic::TResetOffsetSettings settings;
+        if (Position_ == "earliest") {
+            settings.Earliest();
+        } else if (Position_ == "latest") {
+            settings.Latest();
+        } else if (FromWrittenAt_) {
+            settings.FromWrittenAt(*FromWrittenAt_);
+        } else {
+            throw TMisuseException() << "Invalid --position value '" << Position_
+                << "'. It must be earliest, latest, or a timestamp.";
+        }
+
+        TStatus status = topicClient.ResetOffset(TopicName, ConsumerName_, settings).GetValueSync();
+        NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
+        Cout << "OK" << Endl;
         return EXIT_SUCCESS;
     }
 

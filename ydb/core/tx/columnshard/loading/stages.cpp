@@ -161,6 +161,24 @@ bool TSpecialValuesInitializer::DoExecute(NTabletFlatExecutor::TTransactionConte
         Self->SnapshotOrdering.SetLastCompletedTx({ lastCompletedStep, lastCompletedTx });
     }
     {
+        ui64 noTxStep = 0;
+        ui64 noTxId = 0;
+        if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::LastCommittedNoTxStep, noTxStep) ||
+            !Schema::GetSpecialValueOpt(db, Schema::EValueIds::LastCommittedNoTxId, noTxId)) {
+            return false;
+        }
+        Self->SnapshotOrdering.AdvanceNoTxCommitSnapshot({ noTxStep, noTxId });
+    }
+    {
+        ui64 internalStep = 0;
+        ui64 internalTxId = 0;
+        if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::LastInternalCommitStep, internalStep) ||
+            !Schema::GetSpecialValueOpt(db, Schema::EValueIds::LastInternalCommitTxId, internalTxId)) {
+            return false;
+        }
+        Self->SnapshotOrdering.AdvanceInternalCommitSnapshot({ internalStep, internalTxId });
+    }
+    {
         ui64 lastCleanupStep = 0;
         ui64 lastCleanupTxId = 0;
         if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::LastCleanupSnapshotStep, lastCleanupStep)) {

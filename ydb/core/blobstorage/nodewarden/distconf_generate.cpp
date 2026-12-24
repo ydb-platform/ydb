@@ -6,7 +6,6 @@
 #include <ydb/core/mind/bscontroller/group_geometry_info.h>
 #include <ydb/library/yaml_config/yaml_config_helpers.h>
 #include <ydb/library/yaml_json/yaml_to_json.h>
-#include <library/cpp/streams/zstd/zstd.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
 
@@ -108,26 +107,6 @@ namespace NKikimr::NStorage {
 
         if (const auto& error = UpdateConfigComposite(*config, Cfg->StartupConfigYaml, std::nullopt)) {
             return TStringBuilder() << "failed to update config yaml: " << *error;
-        }
-
-        if (Cfg->StartupStorageYaml) {
-            ui64 storageVersion = 0;
-            try {
-                storageVersion = NYamlConfig::GetStorageMetadata(*Cfg->StartupStorageYaml).Version.value_or(0);
-            } catch (const std::exception& ex) {
-                return TStringBuilder() << "failed to parse initial storage YAML: " << ex.what();
-            }
-            if (storageVersion) {
-                return TStringBuilder() << "initial storage config version must be zero";
-            }
-
-            TString s;
-            if (TStringOutput output(s); true) {
-                TZstdCompress zstd(&output);
-                zstd << *Cfg->StartupStorageYaml;
-            }
-            config->SetCompressedStorageYaml(s);
-            config->SetExpectedStorageYamlVersion(storageVersion + 1);
         }
 
         if (Cfg->DomainsConfig && Cfg->DomainsConfig->StateStorageSize() == 1) { // the StateStorage config is already defined explicitly, just migrate it
@@ -319,6 +298,10 @@ namespace NKikimr::NStorage {
             for (const auto& pdiskFilter : selfManagementConfig.GetPDiskFilter()) {
                 bool m = true;
                 for (const auto& p : pdiskFilter.GetProperty()) {
+                    if (HasUnknownPDiskFilterFields(p)) {
+                        m = false;
+                        break;
+                    }
                     bool pMatch = false;
                     switch (p.GetPropertyCase()) {
                         case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kType:

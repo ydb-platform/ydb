@@ -2,8 +2,9 @@
 #include "hive_log.h"
 #include "hive_schema.h"
 #include "monitoring.h"
-#include "tx__set_down.h"
+#include "monitoring_tablets_count.h"
 #include "tx__reassign_tablets.h"
+#include "tx__set_down.h"
 
 #include <ydb/core/base/mon_auth.h>
 #include <ydb/core/protos/counters_keyvalue.pb.h>
@@ -23,9 +24,6 @@
 
 namespace NKikimr {
 namespace NHive {
-
-static constexpr ui64 MAX_REASSIGNS_WITHOUT_CONFIRMATION = 1000;
-static constexpr i64 REASSIGN_CONFIRMATION_ERROR_MARGIN = 10;
 
 TString GetMonUser(const NMon::TEvRemoteHttpInfo* ev) {
     const auto& query = ev->ExtendedQuery;
@@ -63,6 +61,23 @@ static bool ParseMonUnsigned(const TCgiParameters& params, const TString& name, 
     const auto& text = params.Get(name);
     return !text.empty() && AllOf(text, [](char c) { return c >= '0' && c <= '9'; })
         && TryFromString(text, value);
+}
+
+// Absence keeps the caller's default; a supplied flag must have an explicit meaning.
+static bool ParseMonBool(const TCgiParameters& params, const TString& name, bool& value, bool required = false) {
+    if (!params.contains(name)) {
+        return !required;
+    }
+    const auto& text = params.Get(name);
+    if (text == "1" || text == "true") {
+        value = true;
+        return true;
+    }
+    if (text == "0" || text == "false") {
+        value = false;
+        return true;
+    }
+    return false;
 }
 
 // These handlers answer through NMon::TEvRemoteJsonInfoRes instead of this helper:
@@ -109,14 +124,36 @@ static TString GetTabletInfoUrl(ui64 hiveId, TTabletId tabletId) {
     return TStringBuilder() << "?TabletID=" << hiveId << "&page=TabletInfo&tablet=" << tabletId << "&format=html";
 }
 
+static TString GetFollowerSectionId(TFollowerId followerId) {
+    return TStringBuilder() << "follower-" << followerId;
+}
+
+static TString GetTabletInfoUrl(ui64 hiveId, TFullTabletId tabletId) {
+    TStringBuilder url;
+    url << GetTabletInfoUrl(hiveId, tabletId.first);
+    if (tabletId.second != 0) {
+        url << '#' << GetFollowerSectionId(tabletId.second);
+    }
+    return url;
+}
+
 static TString GetTabletInfoLink(ui64 hiveId, TFullTabletId tabletId) {
     TStringBuilder str;
-    str << "<a href='" << GetTabletInfoUrl(hiveId, tabletId.first) << "'>" << tabletId.first;
+    str << "<a href='" << GetTabletInfoUrl(hiveId, tabletId) << "'>" << tabletId.first;
     if (tabletId.second != 0) {
         str << "." << tabletId.second;
     }
     str << "</a>";
     return str;
+}
+
+// Preserve the external proxy prefix when switching to another node's monitoring pages.
+static TString GetNodeMonitoringScript() {
+    return R"___(<script>
+function nodeMonitoringUrl(path) {
+    return window.location.pathname.replace(/\/(?:node\/\d+\/)?tablets\/app(?:\/secure)?\/?$/, path);
+}
+</script>)___";
 }
 
 // Keep Hive configuration separate from the shared monlib table initializers.
@@ -135,6 +172,12 @@ $(function() {
     });
     var params = new URLSearchParams(location.search);
     $('.hive-table-sortable').each(function(index) {
+        // Server-selected modes need separate sort histories, independent of query spelling.
+        var sortMode = $(this).attr('data-sort-mode');
+        var tableId = 'hive-' + params.get('TabletID') + '-' + (params.get('page') || 'Landing') + '-' + index;
+        if (sortMode) {
+            tableId += '-' + sortMode;
+        }
         var textSorters = {};
         $(this).find('thead tr:first-child th').each(function(column) {
             if ($(this).hasClass('sorter-hive-tablet-id')) {
@@ -152,7 +195,7 @@ $(function() {
                 filter_useParsedData: false,
                 zebra: ['even', 'odd'],
                 // Hive routes share a pathname; filters and top-N must not change the key.
-                storage_tableId: 'hive-' + params.get('TabletID') + '-' + (params.get('page') || 'Landing') + '-' + index
+                storage_tableId: tableId
             }
         });
     });
@@ -439,7 +482,7 @@ public:
 
         out << "<script>$('.container').css('width', 'auto');</script>";
         out << GetHivePagesLine(Self->TabletID(), Event.Get());
-        out << "<table class='table hive-table-sortable'>";
+        out << "<table class='table hive-table-sortable'" << (Sort == "weight" ? " data-sort-mode='weight'" : "") << ">";
         out << "<thead>";
         out << "<tr><th>Tablet</th><th class='sorter-hive-tablet-id'>ID</th><th>Generation</th><th>Node</th><th>State</th><th>VolatileState</th><th>LastAlive</th><th>Restarts</th><th>BootState</th><th>Weight</th><th>Resources</th>"
             << "<th>AllowedMetrics</th><th class='sorter-false'></th></tr>";
@@ -466,7 +509,7 @@ public:
                 << tabletId.first << "\">"
                 << TTabletTypes::TypeToStr(x.GetLeader().Type)
                 << "</a></td>";
-            out << "<td><a href='" << GetTabletInfoUrl(Self->TabletID(), tabletId.first) << "'>" << tabletId.first << '.' << tabletId.second << "</a></td>";
+            out << "<td><a href='" << GetTabletInfoUrl(Self->TabletID(), tabletId) << "'>" << tabletId.first << '.' << tabletId.second << "</a></td>";
             out << "<td style='text-align:right'>" << x.GetLeader().KnownGeneration << "</td>";
             out << "<td";
             if (x.NodeId == 0) {
@@ -548,7 +591,7 @@ public:
             out << "<td>" << x.Local << "</td>";
             out << "<td>" << x.ServicedDomains << "</td>";
             out << "<td>" << x.GetTabletsScheduled() << "</td>";
-            out << "<td>" << x.GetTabletsTotal() - x.GetTabletsScheduled() << "</td>";
+            out << "<td>" << x.GetTabletsRunning() << "</td>";
             out << "<td>" << GetResourceValuesText(x.ResourceValues) << "</td>";
             out << "<td>" << GetResourceValuesText(x.ResourceTotalValues) << "</td>";
             out << "<td>" << x.NodeTotalUsage << "</td>";
@@ -591,6 +634,7 @@ public:
         TInstant aliveLine = TInstant::Now() - TDuration::Minutes(10);
 
         NJson::TJsonValue& jsonNodes = jsonData["Nodes"];
+        jsonNodes.SetType(NJson::JSON_ARRAY);
         for (TNodeInfo* nodeInfo : nodeInfos) {
             TNodeInfo& node = *nodeInfo;
             TNodeId id = node.Id;
@@ -669,7 +713,7 @@ public:
         for (const auto& [domainKey, domainInfo] : Self->Domains) {
             out << "<tr>";
             out << "<td>" << domainKey << "</td>";
-            out << "<td>" << domainInfo.Path << "</td>";
+            out << "<td>" << EncodeHtmlPcdata(domainInfo.Path) << "</td>";
             if (domainInfo.HiveId) {
                 out << "<td><a href='?TabletID=" << domainInfo.HiveId << "'>" << domainInfo.HiveId << "</a></td>";
                 if (domainInfo.HiveId == Self->TabletID()) {
@@ -698,27 +742,66 @@ public:
                 out << "<td>-</td>";
             }
             out << "<td>" << domainInfo.TabletsTotal << "</td>";
-            if (domainInfo.Stopped) {
-                out << "<td><form method='POST' action='?TabletID=" << Self->HiveId << "&page=StopDomain'>";
-                out << "<input type='hidden' name='TabletID' value='" << Self->HiveId << "'/>";
-                out << "<input type='hidden' name='ss' value='" << domainKey.first << "'/>";
-                out << "<input type='hidden' name='path' value='" << domainKey.second << "'/>";
-                out << "<input type='hidden' name='stop' value='0'/>";
-                out << "<button type='submit'>Resume</button>";
-                out << "</form></td>";
-            } else {
-                out << "<td><form method='POST' action='?TabletID=" << Self->HiveId << "&page=StopDomain'>";
-                out << "<input type='hidden' name='TabletID' value='" << Self->HiveId << "'/>";
-                out << "<input type='hidden' name='ss' value='" << domainKey.first << "'/>";
-                out << "<input type='hidden' name='path' value='" << domainKey.second << "'/>";
-                out << "<input type='hidden' name='stop' value='1'/>";
-                out << "<button type='submit'>Stop</button>";
-                out << "</form></td>";
-            }
+            out << "<td><form class='hive-domain-action' method='POST' action='?TabletID=" << Self->HiveId << "&page=StopDomain'>";
+            out << "<input type='hidden' name='TabletID' value='" << Self->HiveId << "'/>";
+            out << "<input type='hidden' name='ss' value='" << domainKey.first << "'/>";
+            out << "<input type='hidden' name='path' value='" << domainKey.second << "'/>";
+            out << "<input type='hidden' name='stop' value='" << (domainInfo.Stopped ? "0" : "1") << "'/>";
+            out << "<button type='submit'>" << (domainInfo.Stopped ? "Resume" : "Stop") << "</button>";
+            out << "<span class='hive-domain-result' role='status' aria-live='polite'></span>";
+            out << "</form></td>";
             out << "</tr>";
         }
         out << "</tbody>";
         out << "</table>";
+        out << R"___(<script>
+$(function() {
+    $('.hive-domain-action').on('submit', function(event) {
+        event.preventDefault();
+        var form = $(this);
+        if (form.data('blocked')) {
+            return;
+        }
+        form.data('blocked', true);
+        var button = form.find('button');
+        var stop = form.find('input[name=stop]');
+        var stopping = stop.val() === '1';
+        var action = stopping ? 'Stop' : 'Resume';
+        var result = form.find('.hive-domain-result');
+        button.prop('disabled', true);
+        result.text(action + ' requested; waiting for confirmation...');
+
+        function unknown() {
+            result.text(action + ' outcome unknown. Refresh the tenants view to check the state before retrying.');
+        }
+        $.ajax({
+            url: form.attr('action'),
+            method: 'POST',
+            data: form.serialize(),
+            dataType: 'json',
+            timeout: 60000
+        }).done(function(data) {
+            if (!data || data.status !== 'OK') {
+                unknown();
+                return;
+            }
+            // OK confirms the domain flag, while tablet stop/resume work is queued.
+            stop.val(stopping ? '0' : '1');
+            button.text(stopping ? 'Resume' : 'Stop').prop('disabled', false);
+            form.data('blocked', false);
+            result.text(action + ' confirmed for the tenant. Tablet changes may still be in progress.');
+        }).fail(function(xhr) {
+            if (xhr.responseJSON && typeof xhr.responseJSON.error === 'string') {
+                result.text(action + ' failed: ' + xhr.responseJSON.error);
+                button.prop('disabled', false);
+                form.data('blocked', false);
+            } else {
+                unknown();
+            }
+        });
+    });
+});
+</script>)___";
     }
 };
 
@@ -779,17 +862,34 @@ public:
         out << "</thead>";
 
         out << "<tbody>";
-        for (const auto& pr : Self->Tablets) {
-            TTabletId id = pr.first;
-            const TTabletInfo& tablet = pr.second;
+        const auto renderTablet = [&](const TTabletInfo& tablet) {
+            const auto [tabletId, followerId] = tablet.GetFullTabletId();
+            TStringBuilder id;
+            id << tabletId;
+            if (followerId != 0) {
+                id << "." << followerId;
+            }
 
             out << "<tr>";
-            out << "<td data-text='" << id << "'><a href='" << GetTabletMonRoot(Event.Get()) << "tablets?TabletID=" << id << "'>" << id << "</a>" << GetTabletInfoIcon(Self->TabletID(), id) << "</td>";
+            out << "<td data-text='" << id << "'>";
+            if (followerId == 0) {
+                out << "<a href='" << GetTabletMonRoot(Event.Get()) << "tablets?TabletID=" << tabletId << "'>" << id << "</a>"
+                    << GetTabletInfoIcon(Self->TabletID(), tabletId);
+            } else {
+                out << GetTabletInfoLink(Self->TabletID(), tablet.GetFullTabletId());
+            }
+            out << "</td>";
             out << GetResourceValuesHtml(tablet.GetResourceValues());
             out << "<td>" << tablet.GetUsageImpact() << "</td>";
             out << "<td>" << (tablet.IsPinnedToNode() ? "pinned" : (tablet.IsHighImpact() ? "high-impact" : "")) << "</td>";
             out << "<td>" << EncodeHtmlPcdata(tablet.GetResourceValues().NamedResources.ToString()) << "</td>";
             out << "</tr>";
+        };
+        for (const auto& [id, leader] : Self->Tablets) {
+            renderTablet(leader);
+            for (const auto& follower : leader.Followers) {
+                renderTablet(follower);
+            }
         }
         out <<"</tbody>";
         out << "</table>";
@@ -920,11 +1020,103 @@ public:
         return false;
     }
 
+    struct TConfigSetting {
+        TString Name;
+        TSchemeIds::State CompatibilityParam = TSchemeIds::State::DefaultState;
+    };
+
+    static const TVector<TConfigSetting>& ConfigSettings() {
+        // Keep validation and application tied to the same supported settings.
+        static const TVector<TConfigSetting> settings = {
+            {"MaxTabletsScheduled", TSchemeIds::State::MaxTabletsScheduled},
+            {"MaxBootBatchSize", TSchemeIds::State::MaxBootBatchSize},
+            {"DrainInflight", TSchemeIds::State::DrainInflight},
+            {"MaxResourceCPU", TSchemeIds::State::MaxResourceCPU},
+            {"MaxResourceMemory", TSchemeIds::State::MaxResourceMemory},
+            {"MaxResourceNetwork", TSchemeIds::State::MaxResourceNetwork},
+            {"MaxResourceCounter", TSchemeIds::State::MaxResourceCounter},
+            {"MinScatterToBalance", TSchemeIds::State::MinScatterToBalance},
+            {"MinCPUScatterToBalance"},
+            {"MinMemoryScatterToBalance"},
+            {"MinNetworkScatterToBalance"},
+            {"MinCounterScatterToBalance"},
+            {"MaxNodeUsageToKick", TSchemeIds::State::MaxNodeUsageToKick},
+            {"NodeUsageRangeToKick"},
+            {"ResourceChangeReactionPeriod", TSchemeIds::State::ResourceChangeReactionPeriod},
+            {"TabletKickCooldownPeriod", TSchemeIds::State::TabletKickCooldownPeriod},
+            {"SpreadNeighbours", TSchemeIds::State::SpreadNeighbours},
+            {"DefaultUnitIOPS", TSchemeIds::State::DefaultUnitIOPS},
+            {"DefaultUnitThroughput", TSchemeIds::State::DefaultUnitThroughput},
+            {"DefaultUnitSize", TSchemeIds::State::DefaultUnitSize},
+            {"StorageOvercommit", TSchemeIds::State::StorageOvercommit},
+            {"StorageBalanceStrategy", TSchemeIds::State::StorageBalanceStrategy},
+            {"StorageSelectStrategy", TSchemeIds::State::StorageSelectStrategy},
+            {"StorageSafeMode", TSchemeIds::State::StorageSafeMode},
+            {"RequestSequenceSize", TSchemeIds::State::RequestSequenceSize},
+            {"MinRequestSequenceSize", TSchemeIds::State::MinRequestSequenceSize},
+            {"MaxRequestSequenceSize", TSchemeIds::State::MaxRequestSequenceSize},
+            {"MetricsWindowSize", TSchemeIds::State::MetricsWindowSize},
+            {"ResourceOvercommitment", TSchemeIds::State::ResourceOvercommitment},
+            {"NodeBalanceStrategy"},
+            {"TabletBalanceStrategy"},
+            {"MinPeriodBetweenBalance"},
+            {"BalancerInflight"},
+            {"MaxMovementsOnAutoBalancer"},
+            {"ContinueAutoBalancer"},
+            {"MinPeriodBetweenEmergencyBalance"},
+            {"EmergencyBalancerInflight"},
+            {"MaxMovementsOnEmergencyBalancer"},
+            {"ContinueEmergencyBalancer"},
+            {"MinNodeUsageToBalance"},
+            {"MinPeriodBetweenReassign"},
+            {"NodeSelectStrategy"},
+            {"CheckMoveExpediency"},
+            {"SpaceUsagePenaltyThreshold"},
+            {"SpaceUsagePenalty"},
+            {"WarmUpBootWaitingPeriod"},
+            {"MaxWarmUpPeriod"},
+            {"WarmUpEnabled"},
+            {"ObjectImbalanceToBalance"},
+            {"DataCenterImbalanceToBalance"},
+            {"MaxMovementsOnDataCenterBalancer"},
+            {"ChannelBalanceStrategy"},
+            {"MaxChannelHistorySize"},
+            {"StorageInfoRefreshFrequency"},
+            {"MinStorageScatterToBalance"},
+            {"MinGroupUsageToBalance"},
+            {"StorageBalancerInflight"},
+            {"LessSystemTabletsMoves"},
+            {"ScaleRecommendationRefreshFrequency"},
+            {"ScaleOutWindowSize"},
+            {"ScaleInWindowSize"},
+            {"TargetTrackingCPUMargin"},
+            {"DryRunTargetTrackingCPU"},
+            {"NodeRestartsForPenalty"},
+            {"NodeRestartPenaltyCooldownSeconds"},
+            {"BalanceCountersRefreshFrequency"},
+            {"DataCenterChangeReactionPeriod"},
+            {"TabletEventHistorySize"},
+            {"NodeEventHistorySize"},
+            {"CountersExportMode"},
+            {"BridgeTabletPlacement"},
+            {"ExcludeSharedCacheFromNodeMemoryUsage"},
+        };
+        return settings;
+    }
+
     bool ValidateConfig(const TCgiParameters& params) {
         const auto* descriptor = Self->DatabaseConfig.GetDescriptor();
         for (const auto& [param, value] : params) {
             const auto* field = descriptor->FindFieldByName(param);
-            if (!field || field->is_repeated() || value.empty()) {
+            if (!field) {
+                continue;
+            }
+            const bool supported = AnyOf(ConfigSettings(), [&](const auto& setting) { return setting.Name == param; })
+                || param == "BalancerIgnoreTabletTypes" || param == "DefaultTabletLimit";
+            if (!supported) {
+                return InvalidConfig(param, "setting is not supported by this endpoint");
+            }
+            if (field->is_repeated() || value.empty()) {
                 continue;
             }
             switch (field->cpp_type()) {
@@ -1108,77 +1300,9 @@ public:
         const NKikimrConfig::THiveConfig previousConfig = Self->CurrentConfig;
         const NKikimrConfig::THiveConfig previousDatabaseConfig = Self->DatabaseConfig;
 
-        UpdateConfig(db, "MaxTabletsScheduled", configUpdates, TSchemeIds::State::MaxTabletsScheduled);
-        UpdateConfig(db, "MaxBootBatchSize", configUpdates, TSchemeIds::State::MaxBootBatchSize);
-        UpdateConfig(db, "DrainInflight", configUpdates, TSchemeIds::State::DrainInflight);
-        UpdateConfig(db, "MaxResourceCPU", configUpdates, TSchemeIds::State::MaxResourceCPU);
-        UpdateConfig(db, "MaxResourceMemory", configUpdates, TSchemeIds::State::MaxResourceMemory);
-        UpdateConfig(db, "MaxResourceNetwork", configUpdates, TSchemeIds::State::MaxResourceNetwork);
-        UpdateConfig(db, "MaxResourceCounter", configUpdates, TSchemeIds::State::MaxResourceCounter);
-        UpdateConfig(db, "MinScatterToBalance", configUpdates, TSchemeIds::State::MinScatterToBalance);
-        UpdateConfig(db, "MinCPUScatterToBalance", configUpdates);
-        UpdateConfig(db, "MinMemoryScatterToBalance", configUpdates);
-        UpdateConfig(db, "MinNetworkScatterToBalance", configUpdates);
-        UpdateConfig(db, "MinCounterScatterToBalance", configUpdates);
-        UpdateConfig(db, "MaxNodeUsageToKick", configUpdates, TSchemeIds::State::MaxNodeUsageToKick);
-        UpdateConfig(db, "NodeUsageRangeToKick", configUpdates);
-        UpdateConfig(db, "ResourceChangeReactionPeriod", configUpdates, TSchemeIds::State::ResourceChangeReactionPeriod);
-        UpdateConfig(db, "TabletKickCooldownPeriod", configUpdates, TSchemeIds::State::TabletKickCooldownPeriod);
-        UpdateConfig(db, "SpreadNeighbours", configUpdates, TSchemeIds::State::SpreadNeighbours);
-        UpdateConfig(db, "DefaultUnitIOPS", configUpdates, TSchemeIds::State::DefaultUnitIOPS);
-        UpdateConfig(db, "DefaultUnitThroughput", configUpdates, TSchemeIds::State::DefaultUnitThroughput);
-        UpdateConfig(db, "DefaultUnitSize", configUpdates, TSchemeIds::State::DefaultUnitSize);
-        UpdateConfig(db, "StorageOvercommit", configUpdates, TSchemeIds::State::StorageOvercommit);
-        UpdateConfig(db, "StorageBalanceStrategy", configUpdates, TSchemeIds::State::StorageBalanceStrategy);
-        UpdateConfig(db, "StorageSelectStrategy", configUpdates, TSchemeIds::State::StorageSelectStrategy);
-        UpdateConfig(db, "StorageSafeMode", configUpdates, TSchemeIds::State::StorageSafeMode);
-        UpdateConfig(db, "RequestSequenceSize", configUpdates, TSchemeIds::State::RequestSequenceSize);
-        UpdateConfig(db, "MinRequestSequenceSize", configUpdates, TSchemeIds::State::MinRequestSequenceSize);
-        UpdateConfig(db, "MaxRequestSequenceSize", configUpdates, TSchemeIds::State::MaxRequestSequenceSize);
-        UpdateConfig(db, "MetricsWindowSize", configUpdates, TSchemeIds::State::MetricsWindowSize);
-        UpdateConfig(db, "ResourceOvercommitment", configUpdates, TSchemeIds::State::ResourceOvercommitment);
-        UpdateConfig(db, "NodeBalanceStrategy", configUpdates);
-        UpdateConfig(db, "TabletBalanceStrategy", configUpdates);
-        UpdateConfig(db, "MinPeriodBetweenBalance", configUpdates);
-        UpdateConfig(db, "BalancerInflight", configUpdates);
-        UpdateConfig(db, "MaxMovementsOnAutoBalancer", configUpdates);
-        UpdateConfig(db, "ContinueAutoBalancer", configUpdates);
-        UpdateConfig(db, "MinPeriodBetweenEmergencyBalance", configUpdates);
-        UpdateConfig(db, "EmergencyBalancerInflight", configUpdates);
-        UpdateConfig(db, "MaxMovementsOnEmergencyBalancer", configUpdates);
-        UpdateConfig(db, "ContinueEmergencyBalancer", configUpdates);
-        UpdateConfig(db, "MinNodeUsageToBalance", configUpdates);
-        UpdateConfig(db, "MinPeriodBetweenReassign", configUpdates);
-        UpdateConfig(db, "NodeSelectStrategy", configUpdates);
-        UpdateConfig(db, "CheckMoveExpediency", configUpdates);
-        UpdateConfig(db, "SpaceUsagePenaltyThreshold", configUpdates);
-        UpdateConfig(db, "SpaceUsagePenalty", configUpdates);
-        UpdateConfig(db, "WarmUpBootWaitingPeriod", configUpdates);
-        UpdateConfig(db, "MaxWarmUpPeriod", configUpdates);
-        UpdateConfig(db, "WarmUpEnabled", configUpdates);
-        UpdateConfig(db, "ObjectImbalanceToBalance", configUpdates);
-        UpdateConfig(db, "DataCenterImbalanceToBalance", configUpdates);
-        UpdateConfig(db, "MaxMovementsOnDataCenterBalancer", configUpdates);
-        UpdateConfig(db, "ChannelBalanceStrategy", configUpdates);
-        UpdateConfig(db, "MaxChannelHistorySize", configUpdates);
-        UpdateConfig(db, "StorageInfoRefreshFrequency", configUpdates);
-        UpdateConfig(db, "MinStorageScatterToBalance", configUpdates);
-        UpdateConfig(db, "MinGroupUsageToBalance", configUpdates);
-        UpdateConfig(db, "StorageBalancerInflight", configUpdates);
-        UpdateConfig(db, "LessSystemTabletsMoves", configUpdates);
-        UpdateConfig(db, "ScaleRecommendationRefreshFrequency", configUpdates);
-        UpdateConfig(db, "ScaleOutWindowSize", configUpdates);
-        UpdateConfig(db, "ScaleInWindowSize", configUpdates);
-        UpdateConfig(db, "TargetTrackingCPUMargin", configUpdates);
-        UpdateConfig(db, "DryRunTargetTrackingCPU", configUpdates);
-        UpdateConfig(db, "NodeRestartsForPenalty", configUpdates);
-        UpdateConfig(db, "BalanceCountersRefreshFrequency", configUpdates);
-        UpdateConfig(db, "DataCenterChangeReactionPeriod", configUpdates);
-        UpdateConfig(db, "TabletEventHistorySize", configUpdates);
-        UpdateConfig(db, "NodeEventHistorySize", configUpdates);
-        UpdateConfig(db, "CountersExportMode", configUpdates);
-        UpdateConfig(db, "BridgeTabletPlacement", configUpdates);
-        UpdateConfig(db, "ExcludeSharedCacheFromNodeMemoryUsage", configUpdates);
+        for (const auto& setting : ConfigSettings()) {
+            UpdateConfig(db, setting.Name, configUpdates, setting.CompatibilityParam);
+        }
 
         if (params.contains("BalancerIgnoreTabletTypes")) {
             auto value = params.Get("BalancerIgnoreTabletTypes");
@@ -1493,7 +1617,9 @@ public:
         if (TString tooltip = BuildParamTooltip(field)) {
             // the tooltip is HTML, so it is escaped twice: entities decoded on attribute parsing
             // are rendered as HTML by the bootstrap tooltip (data-html)
-            descriptionIcon = TStringBuilder() << " <span style='cursor:help' data-toggle='tooltip' data-html='true' title='" << EncodeHtmlPcdata(tooltip) << "'>&#9432;</span>";
+            descriptionIcon = TStringBuilder() << " <button type='button' aria-label='Help for " << EncodeHtmlPcdata(field->name())
+                << "' style='cursor:help;border:0;background:transparent;padding:0;font:inherit' data-toggle='tooltip' data-html='true' title='"
+                << EncodeHtmlPcdata(tooltip) << "'>&#9432;</button>";
         }
         return descriptionIcon;
     }
@@ -1703,6 +1829,7 @@ public:
         ShowConfig(out, "TargetTrackingCPUMargin");
         ShowConfig(out, "DryRunTargetTrackingCPU");
         ShowConfig(out, "NodeRestartsForPenalty");
+        ShowConfig(out, "NodeRestartPenaltyCooldownSeconds");
         ShowConfig(out, "BalanceCountersRefreshFrequency");
         ShowConfig(out, "DataCenterChangeReactionPeriod");
         ShowConfig(out, "TabletEventHistorySize");
@@ -1843,7 +1970,13 @@ public:
                }
 
                $(function() {
-                   $("[data-toggle='tooltip']").tooltip({container: 'body'});
+                   $("[data-toggle='tooltip']").tooltip({container: 'body'}).on('click', function() {
+                       $(this).tooltip('show');
+                   }).on('keydown', function(event) {
+                       if (event.key === 'Escape') {
+                           $(this).tooltip('hide');
+                       }
+                   });
                    $.each(initialSettings.settings, function(name) {
                        var input = $('#' + name);
                        if (input.length) {
@@ -1852,6 +1985,15 @@ public:
                    });
                    readMetrics($('#allowedMetrics'), initialSettings);
                });
+
+               function settingsRequestUrl(data) {
+                   var url = new URL(document.URL);
+                   url.hash = '';
+                   $.each(data, function(name, value) {
+                       url.searchParams.set(name, value);
+                   });
+                   return url.href;
+               }
 
                function updateConfig(button, data, name, resetMetrics) {
                    var row = $(button).closest('.row');
@@ -1868,7 +2010,7 @@ public:
                    configStatus(row, 'Saving...');
                    $.ajax({
                        type: 'POST',
-                       url: document.URL + '&' + $.param(data),
+                       url: settingsRequestUrl(data),
                        dataType: 'json',
                        success: function(result) {
                            var valid = result && result.status === 'ok' && (name
@@ -1982,9 +2124,12 @@ public:
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_TABLET_AVAILABILITY; }
 
     static TTabletTypes::EType ParseTabletType(const TString& str) {
-        auto parsed = FromStringWithDefault<ui32>(str, TTabletTypes::TypeInvalid);
-        parsed = std::min<ui32>(parsed, TTabletTypes::TypeInvalid);
-        return TTabletTypes::EType(parsed);
+        int parsed;
+        if (!TryFromString(str, parsed) || !TTabletTypes::EType_IsValid(parsed)) {
+            return TTabletTypes::TypeInvalid;
+        }
+        const auto type = static_cast<TTabletTypes::EType>(parsed);
+        return IsValidTabletType(type) ? type : TTabletTypes::TypeInvalid;
     }
 
     bool Execute(TTransactionContext &txc, const TActorContext&) override {
@@ -2004,6 +2149,13 @@ public:
         auto changeType = ParseTabletType(cgi.Get("changetype"));
         auto maxCount = TryFromString<ui64>(cgi.Get("maxcount"));
         auto resetType = ParseTabletType(cgi.Get("resettype"));
+        if ((cgi.Has("changetype") && (changeType == TTabletTypes::TypeInvalid || !maxCount))
+            || (cgi.Has("maxcount") && (!maxCount || changeType == TTabletTypes::TypeInvalid))
+            || (cgi.Has("resettype") && resetType == TTabletTypes::TypeInvalid))
+        {
+            return true;
+        }
+
         TStringBuilder eventDetails;
         if (changeType != TTabletTypes::TypeInvalid && maxCount) {
             ChangeRequest = true;
@@ -2214,7 +2366,7 @@ public:
                "<tbody id='named_resource_rows'></tbody></table></details>";
 
         out << "<div id='global-setting-status' role='status' aria-live='polite'></div>";
-        out << "<table id='node_table' class='table simple-table2 table-hover table-condensed'>";
+        out << "<table id='node_table' tabindex='-1' aria-label='Nodes' class='table simple-table2 table-hover table-condensed'>";
         out << "<thead><tr>"
                "<th rowspan='2' style='min-width:70px'>Node</th>"
                "<th rowspan='2' style='min-width:280px'>Name</th>"
@@ -2303,11 +2455,11 @@ public:
         out << "<div class='row' style='margin-top:50px'>";
 
         out << "<div class='form-group'><label for='tablets_group' style='padding-right:10px'>Groups of Tablet:</label>";
-        out << "<input type='text' id='tablets_group'><input type='submit' value='open' onclick=\"window.open(document.URL + '&page=Groups&tablet_id=' + this.previousSibling.value);\">";
+        out << "<input type='text' id='tablets_group'><input type='submit' value='open' onclick=\"window.open('?TabletID=" << Self->HiveId << "&page=Groups&tablet_id=' + encodeURIComponent(this.previousSibling.value));\">";
         out << "</div>";
 
         out << "<div class='form-group'><label for='groups_tablet' style='padding-right:10px'>Tablets of Group:</label>";
-        out << "<input type='text' id='groups_tablet'><input type='submit' value='open' onclick=\"window.open(document.URL + '&page=Groups&group_id=' + this.previousSibling.value);\">";
+        out << "<input type='text' id='groups_tablet'><input type='submit' value='open' onclick=\"window.open('?TabletID=" << Self->HiveId << "&page=Groups&group_id=' + encodeURIComponent(this.previousSibling.value));\">";
         out << "</div>";
 
         out << "</div>";
@@ -2567,7 +2719,7 @@ public:
                                        <summary style='display:list-item'> This will restart all tablets. You probably don't want do that on a running production database.</summary>
                                        <label for='tenant_name'> Please enter the tenant name to confirm you know what you are doing</label>
                                        <div in='tenant_name' class='input-group' style='width:100%'>
-                                           <input id='tenant_name' type='text' class='form-control'>
+                                           <input id='tenant_name' type='text' class='form-control' required>
                                        </div>
                                        <br>
                                        <div id='rebalance_error' class='text-danger' role='alert'></div>
@@ -2606,7 +2758,7 @@ public:
                    </div>
                </div>
                )___";
-        out << "<script>";
+        out << GetNodeMonitoringScript() << "<script>";
         out << "var hiveId = '" << Self->HiveId << "';";
         out << "var maxReassigns = " << MAX_REASSIGNS_WITHOUT_CONFIRMATION << ";";
         out << "var reassignConfirmationMargin = " << REASSIGN_CONFIRMATION_ERROR_MARGIN << ";";
@@ -2664,6 +2816,7 @@ var tablets_found = [];
 var tablets_found_filters = null;
 var reassign_query_id = 0;
 var Nodes = {};
+var nodeStateVersion = 0;
 var lastTypesHtml;
 
 function validateReassignChannels() {
@@ -2690,15 +2843,30 @@ function reassignFiltersMatch(filters) {
     return filters !== null && JSON.stringify(filters) === JSON.stringify(getReassignFilters());
 }
 
+function isReassignPreview(result) {
+    return Array.isArray(result) && result.every(function(tablet) {
+        return tablet && typeof tablet.tabletId === 'string'
+            && /^[1-9][0-9]{0,19}$/.test(tablet.tabletId)
+            && (tablet.tabletId.length < 20 || tablet.tabletId <= '18446744073709551615')
+            && Array.isArray(tablet.channels) && tablet.channels.length > 0
+            && tablet.channels.every(function(channel) {
+                return Number.isInteger(channel) && channel >= 0 && channel <= 255;
+            });
+    });
+}
+
 function invalidateReassignQuery() {
     ++reassign_query_id;
     tablets_found = [];
     tablets_found_filters = null;
     updateReassignControls();
     $('#tablets_found_group').parent().css({visibility: 'hidden'});
+    $('#tablets_found').text('-');
     $('#confirm_tablets_group').css({visibility: 'hidden'});
     $('#confirm_tablets').val('');
-    $('#status_text').text('');
+    if (!reassign_operation) {
+        $('#status_text').text('');
+    }
 }
 
 $('#confirm_tablets').on('input', function() { this.setCustomValidity(''); });
@@ -2732,8 +2900,13 @@ function queryTablets() {
     }
     $.ajax({
         url: url,
+        dataType: 'json',
         success: function(result) {
             if (reassign_operation || query_id !== reassign_query_id || !reassignFiltersMatch(filters)) {
+                return;
+            }
+            if (!isReassignPreview(result)) {
+                $('#status_text').text(getCommandError({responseJSON: result}, 'invalid preview response'));
                 return;
             }
             tablets_found = result;
@@ -2750,14 +2923,13 @@ function queryTablets() {
             if (reassign_operation || query_id !== reassign_query_id || !reassignFiltersMatch(filters)) {
                 return;
             }
-            $('#status_text').text(status);
+            $('#status_text').text(getCommandError(jqXHR, status));
         }
     });
 }
 
 var tablets_processed = 0;
 var tablets_reassigned = 0;
-var tablets_failed = 0;
 var tablets_skipped = 0;
 var current_inflight = 0;
 var reassign_operation = null;
@@ -2770,10 +2942,10 @@ function updateReassignControls() {
 }
 
 function updateReassignProgress() {
-    var completed = tablets_processed - current_inflight;
+    var completed = tablets_processed - current_inflight - reassign_operation.unknown_tablets.length;
     var total = reassign_operation.tablets.length;
     var value = total ? Math.floor(completed * 100 / total) : 100;
-    $('#tablets_processed').text(tablets_reassigned);
+    $('#tablets_processed').text(completed);
     $('#current_inflight').text(current_inflight);
     $('#progress_bar').css('width', value + '%').attr('aria-valuenow', value).text(value + '%');
 }
@@ -2782,64 +2954,90 @@ function finishReassign(operation) {
     if (reassign_operation !== operation) {
         return;
     }
+    invalidateReassignQuery();
     reassign_operation = null;
-    tablets_found = [];
-    tablets_found_filters = null;
     updateReassignControls();
+}
+
+function reassignStatus(operation) {
+    var unknown = operation.unknown_tablets.length;
+    var status = unknown ? 'Stopped. ' : (operation.cancelled ? 'Cancelled. ' : 'Completed. ');
+    status += 'Reassigned: ' + tablets_reassigned + ', skipped: ' + tablets_skipped + '.';
+    if (unknown) {
+        status += ' Unknown outcome for tablets: ' + operation.unknown_tablets.join(', ')
+            + '. These operations may still be running. No more tablets will be started.'
+            + ' Verify their state in Hive before retrying. Not started: '
+            + (operation.tablets.length - tablets_processed) + '.';
+    }
+    return status;
+}
+
+function markReassignUnknown(operation, tablet) {
+    operation.unknown_tablets.push(tablet.tabletId);
+    $('#status_text').text(reassignStatus(operation));
 }
 
 function continueReassign() {
     var operation = reassign_operation;
     while (!operation.cancelled
+        && operation.unknown_tablets.length === 0
         && tablets_processed < operation.tablets.length
-        && current_inflight < operation.max_inflight) {
-        var tablet = operation.tablets[tablets_processed];
+        && current_inflight < operation.max_inflight)
+    {
+        let tablet = operation.tablets[tablets_processed];
         tablets_processed++;
         current_inflight++;
         $('#current_inflight').text(current_inflight);
+        var url = ('?TabletID=' + hiveId
+            + '&page=ReassignTablet&tablet=' + tablet.tabletId
+            + '&channel=' + tablet.channels
+            + '&wait=1'
+            + '&async=' + (operation.async ? '1' : '0'));
+        if (operation.filters.storage_pool) {
+            url += '&storagePool=' + encodeURIComponent(operation.filters.storage_pool);
+        }
+        if (operation.filters.storage_group) {
+            url += '&group=' + operation.filters.storage_group;
+        }
+        // The query already applied percent to the full selection.
         $.ajax({
             type: 'POST',
-            url: ('?TabletID=' + hiveId
-                + '&page=ReassignTablet&tablet=' + tablet.tabletId
-                + '&channel=' + tablet.channels
-                + '&wait=1'
-                + '&async=' + (operation.async ? '1' : '0')),
+            url: url,
             success: function(result) {
-                if (result && result.total === 1) {
+                if (result && result.error === undefined && result.total === 1) {
                     tablets_reassigned++;
-                } else if (result && result.total === 0) {
+                } else if (result && result.error === undefined && result.total === 0) {
                     tablets_skipped++;
                 } else {
-                    tablets_failed++;
+                    markReassignUnknown(operation, tablet);
                 }
             },
             error: function() {
-                tablets_failed++;
+                markReassignUnknown(operation, tablet);
             },
             complete: function() {
                 current_inflight--;
                 updateReassignProgress();
+                if (operation.unknown_tablets.length) {
+                    $('#status_text').text(reassignStatus(operation));
+                }
                 continueReassign();
             }
         });
     }
     if (current_inflight === 0
-        && (operation.cancelled || tablets_processed >= operation.tablets.length)) {
-        $('#status_text').text((operation.cancelled ? 'Cancelled. ' : 'Completed. ')
-            + 'Reassigned: ' + tablets_reassigned + ', skipped: ' + tablets_skipped + ', failed: ' + tablets_failed + '.');
+        && (operation.cancelled || operation.unknown_tablets.length || tablets_processed >= operation.tablets.length))
+    {
+        $('#status_text').text(reassignStatus(operation));
         finishReassign(operation);
     }
 }
 
 function cancel() {
     ++reassign_query_id;
-    if (reassign_operation) {
+    if (reassign_operation && reassign_operation.mode === 'browser') {
         reassign_operation.cancelled = true;
-        if (reassign_operation.mode === 'browser') {
-            continueReassign();
-        } else {
-            $('#status_text').text('');
-        }
+        continueReassign();
     }
     $('#tablets_processed_group').parent().css({visibility: 'hidden'});
     $('#current_inflight_group').parent().css({visibility: 'hidden'});
@@ -2885,7 +3083,9 @@ function reassignGroups() {
     if ($('#store_state').val() == 'browser') {
         reassign_operation = {
             mode: 'browser',
+            unknown_tablets: [],
             tablets: tablets_found.slice(),
+            filters: filters,
             max_inflight: max_inflight,
             async: $('#reassign_async')[0].checked,
             cancelled: false
@@ -2898,7 +3098,6 @@ function reassignGroups() {
         $('#status_text').text('');
         tablets_processed = 0;
         tablets_reassigned = 0;
-        tablets_failed = 0;
         tablets_skipped = 0;
         current_inflight = 0;
         updateReassignProgress();
@@ -2937,23 +3136,28 @@ function reassignGroups() {
         }
         url = url + '&inflight=' + max_inflight;
         url = url + '&async=' + (async ? '1' : '0');
-        var operation = {mode: 'actor', cancelled: false};
+        var operation = {mode: 'actor'};
         reassign_operation = operation;
         updateReassignControls();
         $('#status_text').text('Starting reassign actor...');
         $.ajax({
             type: 'POST',
             url: url,
+            dataType: 'json',
             success: function(result) {
-                if (reassign_operation === operation && !operation.cancelled) {
+                if (reassign_operation === operation) {
+                    if (!result || result.error !== undefined || !Number.isSafeInteger(result.tablets) || result.tablets < 0) {
+                        $('#status_text').text(getReassignLaunchError({responseJSON: result}));
+                        return;
+                    }
                     $('#status_text').text(result.tablets > 0
                         ? 'Started reassign actor for ' + result.tablets + ' tablets.'
                         : 'No tablets matched. Query again.');
                 }
             },
             error: function(jqXHR, status) {
-                if (reassign_operation === operation && !operation.cancelled) {
-                    $('#status_text').text(jqXHR.responseJSON && jqXHR.responseJSON.error || status);
+                if (reassign_operation === operation) {
+                    $('#status_text').text(getReassignLaunchError(jqXHR));
                 }
             },
             complete: function() {
@@ -2961,6 +3165,15 @@ function reassignGroups() {
             }
         });
     }
+}
+
+function getReassignLaunchError(jqXHR) {
+    if (jqXHR.status === 400 && jqXHR.responseJSON
+        && typeof jqXHR.responseJSON.error === 'string' && jqXHR.responseJSON.error)
+    {
+        return jqXHR.responseJSON.error;
+    }
+    return 'Reassign actor launch outcome is unknown. Check Subactors before retrying.';
 }
 
 function getMoveDataUrl() {
@@ -3134,6 +3347,10 @@ function changeNodeState(element, url, oldClass, newClass) {
         if (!isCurrent()) {
             return;
         }
+        if (ok && (action === 'SetDown' || action === 'SetFreeze')) {
+            // Polls already in flight cannot overwrite this confirmed control state.
+            element.nodeStateVersion = ++nodeStateVersion;
+        }
         $(element).addClass(ok ? newClass : oldClass);
         if (!ok) {
             $('<span class="node-request-error text-danger" role="alert"></span>')
@@ -3190,7 +3407,7 @@ function kickNode(element, nodeId) {
 
 // node monitoring through the mon proxy, it needs neither the node's host nor its port
 function nodeMonitoringLink(node) {
-    const href = window.location.pathname.replace(/\/(?:node\/\d+\/)?tablets\/app(?:\/secure)?\/?$/, '/node/' + node.Id + '/internal');
+    const href = nodeMonitoringUrl('/node/' + node.Id + '/internal');
     return $('<a>', {href, text: node.Name})[0].outerHTML;
 }
 
@@ -3269,12 +3486,26 @@ function rebalanceTablets() {
     });
 }
 
+var rebalanceDialogGeneration = 0;
+
+$('#rebalance').on('show.bs.modal hide.bs.modal', function() {
+    ++rebalanceDialogGeneration;
+    $('#tenant_name').val('');
+    $('#rebalance_error').text('');
+});
+
 function rebalanceTabletsFromScratch() {
     var button = $('#button_rebalance');
     if (button.prop('disabled')) {
         return;
     }
-    var tenant_name = $('#tenant_name').val();
+    var tenant = document.getElementById('tenant_name');
+    if (!tenant.reportValidity()) {
+        return;
+    }
+    var tenant_name = tenant.value;
+    tenant.value = '';
+    var generation = rebalanceDialogGeneration;
     button.prop('disabled', true);
     $('#rebalance_error').text('');
     $.ajax({
@@ -3282,6 +3513,9 @@ function rebalanceTabletsFromScratch() {
         url: '?TabletID=' + hiveId + '&page=RebalanceFromScratch&tenantName=' + encodeURIComponent(tenant_name),
         dataType: 'json',
         success: function(result) {
+            if (generation !== rebalanceDialogGeneration) {
+                return;
+            }
             if (result && result.status === 'ACCEPTED') {
                 $('#rebalance').modal('hide');
             } else {
@@ -3289,6 +3523,9 @@ function rebalanceTabletsFromScratch() {
             }
         },
         error: function(jqXHR) {
+            if (generation !== rebalanceDialogGeneration) {
+                return;
+            }
             $('#rebalance_error').text((jqXHR.responseJSON && jqXHR.responseJSON.error) || 'Rebalance request failed. Please try again.');
         },
         complete: function() {
@@ -3336,11 +3573,11 @@ $(document).on('show.bs.modal', '.modal', function() {
 });
 
 function showConfirmationModal(message, onConfirm, onDismiss) {
-    var modal = $('<div class="modal fade" tabindex="-1" role="dialog" data-backdrop="static">'
+    var modal = $('<div class="modal fade" tabindex="-1" role="dialog" aria-label="Confirmation" data-backdrop="static">'
         + '<div class="modal-dialog" role="document">'
         + '<div class="modal-content">'
         + '<div class="modal-header">'
-        + '<button type="button" class="close" data-dismiss="modal">&times;</button>'
+        + '<button type="button" class="close" data-dismiss="modal" aria-label="Close">&times;</button>'
         + '<h4 class="modal-title">Confirmation</h4>'
         + '</div>'
         + '<div class="modal-body">' + message + '</div>'
@@ -3438,9 +3675,9 @@ function disableType(element, node, type) {
 function changeDefaultTabletLimit(button, val, tabletTypeName) {
     let text = '';
     if (val.split(':')[1] == '0') {
-        text = 'Prohibit starting tablets of type <b>' + tabletTypeName + '</b> on every node';
+        text = 'Prohibit starting tablets of type <b>' + tabletTypeName + '</b> by default. Per-node limits take precedence.';
     } else {
-        text = 'Remove the local limit for <b>' + tabletTypeName + '</b> on every node. The CMS limit will apply.';
+        text = 'Remove the Hive default override for <b>' + tabletTypeName + '</b>. The CMS default will apply. Per-node limits take precedence.';
     }
     applySetting(button, 'DefaultTabletLimit', val, text);
 }
@@ -3484,8 +3721,10 @@ function applySetting(button, name, val, text) {
                     var forbidden = result.tabletLimits[type] === '0';
                     var removing = val.split(':')[1] !== '0';
                     feedback(removing && forbidden
-                        ? 'Local override removed. CMS still prohibits this tablet type.'
-                        : forbidden ? 'This tablet type is prohibited on every node.' : 'The effective limit allows this tablet type.');
+                        ? 'Hive default override removed. The CMS default still prohibits this tablet type. Per-node limits take precedence.'
+                        : forbidden
+                            ? 'The default limit prohibits this tablet type. Per-node limits take precedence.'
+                            : 'The default limit does not prohibit this tablet type. Per-node limits take precedence.');
                     modal.data('completed', true);
                     modal.find('.confirm-btn').hide();
                     modal.find('.cancel-btn').text('Close');
@@ -3522,6 +3761,53 @@ function updateMoveHistory(result) {
     }
 }
 
+// Capture immediately before a refresh, so a delayed response cannot reclaim focus.
+function captureNodeTableFocus() {
+    var table = document.getElementById('node_table');
+    var element = document.activeElement;
+    if (!table.contains(element)) {
+        return null;
+    }
+    var cell = element.closest('td, th');
+    var row = cell && cell.parentElement;
+    var controls = cell ? Array.from(cell.querySelectorAll('a[href], button, [tabindex="0"]')) : [];
+    return {
+        element: element,
+        rowId: row && row.id,
+        rowIndex: row && row.sectionRowIndex,
+        cellIndex: cell && cell.cellIndex,
+        globalType: !!element.closest('#types'),
+        type: element.getAttribute('data-tablet-type'),
+        controlIndex: controls.indexOf(element)
+    };
+}
+
+function restoreNodeTableFocus(focus) {
+    if (!focus || document.activeElement === focus.element) {
+        return;
+    }
+    // Leave focus alone if another control acquired it during the update.
+    if (document.activeElement !== document.body) {
+        return;
+    }
+    var table = document.getElementById('node_table');
+    var row = focus.rowId && document.getElementById(focus.rowId);
+    if (!row && !focus.globalType) {
+        var rows = table.tBodies[0].rows;
+        row = rows[Math.min(focus.rowIndex, rows.length - 1)];
+    }
+    var cell = focus.globalType ? document.getElementById('types') : row && row.cells[focus.cellIndex];
+    var target = focus.element.isConnected ? focus.element : null;
+    if (!target && cell) {
+        var controls = Array.from(cell.querySelectorAll('a[href], button, [tabindex="0"]'));
+        target = controls.find(function(control) {
+            return focus.type !== null && control.getAttribute('data-tablet-type') === focus.type;
+        }) || controls[Math.min(Math.max(focus.controlIndex, 0), controls.length - 1)];
+    }
+    target = target || (row && row.querySelector('a[href], button, [tabindex="0"]')) || table;
+    target.focus({preventScroll: true});
+}
+
 function fillDataShort(result) {
     if (!result || typeof result !== 'object' || !("TotalTablets" in result)) {
         toggleAlert();
@@ -3545,7 +3831,10 @@ function fillDataShort(result) {
             $('#objectImbalance').html(result.ObjectImbalance);
             $('#storageScatter').html(result.StorageScatter);
             if (lastTypesHtml !== result.Types) {
+                var typeFocus = captureNodeTableFocus();
                 $('#types').html(result.Types);
+                $('#types .box').attr({role: 'button', tabindex: '0'});
+                restoreNodeTableFocus(typeFocus);
                 lastTypesHtml = result.Types;
             }
 
@@ -3606,7 +3895,8 @@ function onFreshDataShort(result) {
     setTimeout(function(){updateDataShort();}, 500);
 }
 
-function onFreshDataLong(result) {
+function onFreshDataLong(result, pollStateVersion) {
+    var focus = captureNodeTableFocus();
     var i, nlen;
     try {
         updatingNodes = true;
@@ -3657,12 +3947,12 @@ function onFreshDataLong(result) {
                     }
                 }
                 var element = $(nodeElement.cells[14].children[0]);
-                if (!element[0].inProgress) {
+                if (!element[0].inProgress && pollStateVersion >= (element[0].nodeStateVersion || 0)) {
                     element.toggleClass('glyphicon-ok', !node.Down);
                     element.toggleClass('glyphicon-remove', !!node.Down);
                 }
                 element = $(nodeElement.cells[15].children[0]);
-                if (!element[0].inProgress) {
+                if (!element[0].inProgress && pollStateVersion >= (element[0].nodeStateVersion || 0)) {
                     element.toggleClass('glyphicon-play', !node.Freeze);
                     element.toggleClass('glyphicon-pause', !!node.Freeze);
                 }
@@ -3733,6 +4023,7 @@ function onFreshDataLong(result) {
         updatingNodes = false;
         toggleAlert();
     }
+    restoreNodeTableFocus(focus);
     setTimeout(function(){updateDataLong();}, 500 + (nlen || 0) * 10);
 }
 
@@ -3750,8 +4041,9 @@ function updateDataShort() {
 }
 
 function updateDataLong() {
+    var pollStateVersion = nodeStateVersion;
     $.ajax({url: ('?TabletID=' + hiveId + '&page=LandingData&nodes=1&moves=1'),
-        success: function(result){ onFreshDataLong(result); },
+        success: function(result){ onFreshDataLong(result, pollStateVersion); },
         error: function(){ toggleAlert(); setTimeout(updateDataLong, 1000); }
     });
 }
@@ -3882,7 +4174,6 @@ public:
         ui64 tablets = 0;
         ui64 runningTablets = 0;
         ui64 aliveNodes = 0;
-        THashMap<ui32, TVector<TTabletsRunningInfo>> tabletsByNodeByType;
 
         TSet<TTabletTypes::EType> reassignTabletTypes;
 
@@ -3906,30 +4197,6 @@ public:
             }
             if (!pr.second.IsUnknown()) {
                 ++nodes;
-            }
-            auto& tabletsByType = tabletsByNodeByType[pr.first];
-            tabletsByType.reserve(Self->SeenTabletTypes.size());
-            for (auto tabletType : Self->SeenTabletTypes) {
-                tabletsByType.emplace_back(pr.first, tabletType);
-                auto& current = tabletsByType.back();
-                current.MaxCount = pr.second.GetMaxCountForTabletType(tabletType);
-                if (auto itAvailability = pr.second.TabletAvailability.find(tabletType); itAvailability != pr.second.TabletAvailability.end()) {
-                    current.Explicit = itAvailability->second.IsSet;
-                }
-                auto tabletsRunningIt = pr.second.TabletsRunningByType.find(tabletType);
-                if (tabletsRunningIt == pr.second.TabletsRunningByType.end()) {
-                    continue;
-                }
-                for (const auto* tablet : tabletsRunningIt->second) {
-                    if (tablet == nullptr) {
-                        continue;
-                    }
-                    if (tablet->IsLeader()) {
-                        ++current.LeaderCount;
-                    } else {
-                        ++current.FollowerCount;
-                    }
-                }
             }
         }
 
@@ -4028,14 +4295,29 @@ public:
                 jsonNode["Running"] = node.Tablets[TTabletInfo::EVolatileState::TABLET_VOLATILE_STATE_RUNNING].size();
                 {
                     TString types;
-                    auto nodeTabletTypes = tabletsByNodeByType.find(node.Id);
-                    if (nodeTabletTypes != tabletsByNodeByType.end()) {
-                        for (auto it = nodeTabletTypes->second.begin(); it != nodeTabletTypes->second.end(); ++it) {
-                            if (!types.empty()) {
-                                types += ' ';
-                            }
-                            types += it->ToHTML();
+                    for (auto tabletType : Self->SeenTabletTypes) {
+                        TTabletsRunningInfo current(node.Id, tabletType);
+                        current.MaxCount = node.GetMaxCountForTabletType(tabletType);
+                        if (auto it = node.TabletAvailability.find(tabletType); it != node.TabletAvailability.end()) {
+                            current.Explicit = it->second.IsSet;
                         }
+                        if (auto it = node.TabletsRunningByType.find(tabletType); it != node.TabletsRunningByType.end()) {
+                            for (const auto* tablet : it->second) {
+                                if (tablet == nullptr) {
+                                    continue;
+                                }
+                                if (tablet->IsLeader()) {
+                                    ++current.LeaderCount;
+                                } else {
+                                    ++current.FollowerCount;
+                                }
+                            }
+                        }
+
+                        if (!types.empty()) {
+                            types += ' ';
+                        }
+                        types += current.ToHTML();
                     }
                     jsonNode["Types"] = types;
                 }
@@ -4173,7 +4455,10 @@ public:
     }
 };
 
-class TTxMonEvent_KickNode : public TTransactionBase<THive> {
+class TTxMonEvent_KickNode
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
 public:
     const TActorId Source;
     const TNodeId NodeId;
@@ -4184,6 +4469,7 @@ public:
 
     TTxMonEvent_KickNode(const TActorId& source, TNodeId nodeId, TSelf* hive, NMon::TEvRemoteHttpInfo::TPtr& ev)
         : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
         , Source(source)
         , NodeId(nodeId)
         , Event(ev->Release())
@@ -4191,7 +4477,7 @@ public:
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_KICK_NODE; }
 
-    bool Execute(TTransactionContext&, const TActorContext&) override {
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             Response = R"({"error":"Must use POST request"})";
             Status = THttpStatus::BAD_REQUEST;
@@ -4204,6 +4490,12 @@ public:
                 tablet->Kick();
                 ++kicked;
             }
+            NIceDb::TNiceDb db(txc.DB);
+            NJson::TJsonValue operation;
+            operation["Command"] = "KickNode";
+            operation["Node"] = NodeId;
+            operation["TabletsKicked"] = kicked;
+            WriteOperation(db, operation, "Hive UI: node tablets kicked");
             Kicked = kicked;
             Response = "{\"TabletsKicked\":" + ToString(kicked) + "}";
         } else {
@@ -4230,6 +4522,12 @@ public:
     }
 };
 
+// These actors only wait for a command result; stopping them does not cancel the command.
+static NMon::TEvRemoteBinaryInfoRes* MakeInterruptedMonWaitResponse() {
+    return MakeRawHttpEvent(THttpStatus::SERVICE_UNAVAILABLE,
+        R"({"status":"ERROR","error":"Waiting for command result was interrupted. The command may still be running."})");
+}
+
 class TDrainNodeWaitActor : public TActor<TDrainNodeWaitActor>, public ISubActor {
 public:
     TActorId Source;
@@ -4251,6 +4549,7 @@ public:
     }
 
     void Cleanup() override {
+        Send(Source, MakeInterruptedMonWaitResponse());
         PassAway();
     }
 
@@ -4267,13 +4566,16 @@ public:
 
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            cFunc(TEvents::TSystem::PoisonPill, PassAway);
+            cFunc(TEvents::TSystem::PoisonPill, Cleanup);
             hFunc(TEvHive::TEvDrainNodeResult, Handle);
         }
     }
 };
 
-class TTxMonEvent_DrainNode : public TTransactionBase<THive> {
+class TTxMonEvent_DrainNode
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
 public:
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
     TActorId Source;
@@ -4284,6 +4586,7 @@ public:
 
     TTxMonEvent_DrainNode(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
         , Event(ev->Release())
         , Source(source)
     {
@@ -4294,10 +4597,18 @@ public:
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_DRAIN_NODE; }
 
-    bool Execute(TTransactionContext&, const TActorContext& ctx) override {
-        if (Event->GetMethod() != HTTP_METHOD_POST) {
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
+        if (Event->GetMethod() != HTTP_METHOD_POST || !Self->FindNode(NodeId)) {
             Ok = false;
             return true;
+        }
+        if (Self->FindNode(NodeId)->Drain || !Self->BalancerNodes.contains(NodeId)) {
+            NIceDb::TNiceDb db(txc.DB);
+            NJson::TJsonValue operation;
+            operation["Command"] = "DrainNode";
+            operation["Phase"] = "Requested";
+            operation["Node"] = NodeId;
+            WriteOperation(db, operation, "Hive UI: node drain requested");
         }
         TActorId waitActorId;
         TDrainNodeWaitActor* waitActor = nullptr;
@@ -4328,7 +4639,10 @@ public:
     }
 };
 
-class TTxMonEvent_Rebalance : public TTransactionBase<THive> {
+class TTxMonEvent_Rebalance
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
 public:
     const TActorId Source;
     int MaxMovements = 1000;
@@ -4340,6 +4654,7 @@ public:
 
     TTxMonEvent_Rebalance(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
         , Source(source)
         , Event(ev->Release())
     {
@@ -4350,7 +4665,7 @@ public:
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_REBALANCE; }
 
-    bool Execute(TTransactionContext&, const TActorContext&) override {
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             Response = R"({"error":"Must use POST request"})";
             Status = THttpStatus::BAD_REQUEST;
@@ -4366,6 +4681,15 @@ public:
             .MaxMovements = MaxMovements,
             .MaxInFlight = MaxInFlight,
         });
+        if (started) {
+            NIceDb::TNiceDb db(txc.DB);
+            NJson::TJsonValue operation;
+            operation["Command"] = "Rebalance";
+            operation["Phase"] = "Requested";
+            operation["MaxMovements"] = MaxMovements;
+            operation["MaxInFlight"] = MaxInFlight;
+            WriteOperation(db, operation, "Hive UI: manual rebalance requested");
+        }
         Response = started ? R"({"status":"STARTED"})"
             : R"({"status":"NOT_STARTED","error":"Another balancer is already running"})";
         Status = started ? THttpStatus::OK : THttpStatus::CONFLICT;
@@ -4383,7 +4707,10 @@ public:
     }
 };
 
-class TTxMonEvent_StorageRebalance : public TTransactionBase<THive> {
+class TTxMonEvent_StorageRebalance
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
 public:
     const TActorId Source;
     TStorageBalancerSettings Settings;
@@ -4394,6 +4721,7 @@ public:
 
     TTxMonEvent_StorageRebalance(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
         , Source(source)
         , Event(ev->Release())
     {
@@ -4406,7 +4734,7 @@ public:
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_REBALANCE; }
 
-    bool Execute(TTransactionContext&, const TActorContext&) override {
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             Response = R"({"error":"Must use POST request"})";
             Status = THttpStatus::BAD_REQUEST;
@@ -4418,6 +4746,16 @@ public:
             return true;
         }
         bool started = Self->StartHiveStorageBalancer(Settings);
+        if (started) {
+            NIceDb::TNiceDb db(txc.DB);
+            NJson::TJsonValue operation;
+            operation["Command"] = "StorageRebalance";
+            operation["Phase"] = "Requested";
+            operation["StoragePool"] = Settings.StoragePool;
+            operation["NumReassigns"] = Settings.NumReassigns;
+            operation["MaxInFlight"] = Settings.MaxInFlight;
+            WriteOperation(db, operation, "Hive UI: storage rebalance requested");
+        }
         Response = started ? R"({"status":"STARTED"})"
             : R"({"status":"NOT_STARTED","error":"Another balancer is already running"})";
         Status = started ? THttpStatus::OK : THttpStatus::CONFLICT;
@@ -4436,7 +4774,10 @@ public:
     }
 };
 
-class TTxMonEvent_RebalanceFromScratch : public TTransactionBase<THive> {
+class TTxMonEvent_RebalanceFromScratch
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
 public:
     const TActorId Source;
     TString TenantName;
@@ -4446,6 +4787,7 @@ public:
 
     TTxMonEvent_RebalanceFromScratch(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
         , Source(source)
         , Event(ev->Release())
     {
@@ -4458,13 +4800,12 @@ public:
         auto domainId = Self->GetMySubDomainKey();
         auto* domainInfo = Self->FindDomain(domainId);
         if (!domainInfo || !domainInfo->Path) {
-            // In the non-normal case of not knowing our domain, allow anything
-            return true;
+            return false;
         }
         return TenantName == domainInfo->Path;
     }
 
-    bool Execute(TTransactionContext&, const TActorContext&) override {
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             Response = R"({"error":"Must use POST request"})";
             Status = THttpStatus::BAD_REQUEST;
@@ -4480,6 +4821,13 @@ public:
             {"user", GetMonUserForLog(Event.Get())},
             {"tenantName", TenantName},
             {"tabletsCount", Self->Tablets.size()});
+        NIceDb::TNiceDb db(txc.DB);
+        NJson::TJsonValue operation;
+        operation["Command"] = "RebalanceFromScratch";
+        operation["Phase"] = "Requested";
+        operation["TenantName"] = TenantName;
+        operation["TabletsCount"] = Self->Tablets.size();
+        WriteOperation(db, operation, "Hive UI: rebalance from scratch requested");
         for (const auto& tablet : Self->Tablets) {
             Self->Execute(Self->CreateForceRestartTablet(tablet.second.GetFullTabletId()));
         }
@@ -4541,10 +4889,10 @@ class TTxMonEvent_ReassignTablet : public TTxMonReassignBase {
 
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
     bool Wait = true;
-    i64 NumTablets = MAX_REASSIGNS_WITHOUT_CONFIRMATION;
+    i64 NumTablets = 0;
 
     bool CheckTabletsCount(ui64 count) override {
-        if (count > MAX_REASSIGNS_WITHOUT_CONFIRMATION && std::abs(static_cast<i64>(count) - NumTablets) > REASSIGN_CONFIRMATION_ERROR_MARGIN) {
+        if (!IsMonitoringTabletsCountConfirmed(count, NumTablets)) {
             Error = "must confirm number of tablets";
             return false;
         }
@@ -4635,7 +4983,7 @@ public:
     bool DryRun = false;
     bool Wait = false;
     ui32 MaxInFlight = 1;
-    i64 NumTablets = MAX_REASSIGNS_WITHOUT_CONFIRMATION;
+    i64 NumTablets = 0;
     ui64 TabletsFound = 0;
 
     TTxMonEvent_MoveData(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
@@ -4654,8 +5002,9 @@ public:
             }
         }
         StoragePool = params.Get("storagePool");
-        DryRun = FromStringWithDefault(params.Get("dryRun"), DryRun);
-        Wait = FromStringWithDefault(params.Get("wait"), Wait);
+        if (!ParseMonBool(params, "dryRun", DryRun) || !ParseMonBool(params, "wait", Wait)) {
+            Error = "dryRun and wait must be 0, 1, false or true when supplied";
+        }
         if (!ParseMonUnsigned(params, "inflight", MaxInFlight) || MaxInFlight < 1 || MaxInFlight > 10) {
             Error = "inflight must be an integer between 1 and 10";
         }
@@ -4718,7 +5067,7 @@ public:
             Wait = false;
             return true;
         }
-        if (TabletsFound > MAX_REASSIGNS_WITHOUT_CONFIRMATION && std::abs(static_cast<i64>(TabletsFound) - NumTablets) > REASSIGN_CONFIRMATION_ERROR_MARGIN) {
+        if (!IsMonitoringTabletsCountConfirmed(TabletsFound, NumTablets)) {
             Error = "must confirm number of tablets";
             return true;
         }
@@ -4778,6 +5127,7 @@ public:
     }
 
     void Cleanup() override {
+        Send(Source, MakeInterruptedMonWaitResponse());
         PassAway();
     }
 
@@ -4796,21 +5146,27 @@ public:
 
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            cFunc(TEvents::TSystem::PoisonPill, PassAway);
+            cFunc(TEvents::TSystem::PoisonPill, Cleanup);
             hFunc(TEvHive::TEvInitMigrationReply, Handle);
         }
     }
 };
 
-class TTxMonEvent_InitMigration : public TTransactionBase<THive> {
+class TTxMonEvent_InitMigration
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
 public:
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
     const TActorId Source;
     bool Wait = true;
     TString Error;
+    std::unique_ptr<TEvHive::TEvInitMigration> Request;
+    TActorId WaitActorId;
 
     TTxMonEvent_InitMigration(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
         , Event(ev->Release())
         , Source(source)
     {
@@ -4819,7 +5175,7 @@ public:
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_INIT_MIGRATION; }
 
-    bool Execute(TTransactionContext&, const TActorContext& ctx) override {
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             Error = "Must use POST request";
             return true;
@@ -4842,18 +5198,33 @@ public:
                 return true;
             }
         }
-        TActorId waitActorId;
+        const bool canStart = Self->MigrationState == NKikimrHive::MIGRATION_READY
+            || Self->MigrationState == NKikimrHive::MIGRATION_COMPLETE;
+        const bool hasDomain = ev->Record.GetMigrationFilter().GetFilterDomain().GetSchemeShard()
+            || Self->GetMySubDomainKey().GetSchemeShard();
+        if (canStart && hasDomain) {
+            NIceDb::TNiceDb db(txc.DB);
+            NJson::TJsonValue operation;
+            operation["Command"] = "InitMigration";
+            operation["Phase"] = "Requested";
+            operation["Request"] = ev->Record.ShortDebugString();
+            const auto domain = ev->Record.GetMigrationFilter().HasFilterDomain()
+                ? TSubDomainKey(ev->Record.GetMigrationFilter().GetFilterDomain()) : Self->GetMySubDomainKey();
+            operation["EffectiveDomain"]["SchemeShard"] = domain.GetSchemeShard();
+            operation["EffectiveDomain"]["PathId"] = domain.GetPathId();
+            WriteOperation(db, operation, "Hive UI: migration requested");
+        }
         TInitMigrationWaitActor* waitActor = nullptr;
         if (Wait) {
             waitActor = new TInitMigrationWaitActor(Source, Self);
-            waitActorId = ctx.RegisterWithSameMailbox(waitActor);
+            WaitActorId = ctx.RegisterWithSameMailbox(waitActor);
             Self->SubActors.emplace_back(waitActor);
         }
         YDB_LOG_INFO("Hive UI: migration requested",
             {"logPrefix", GetLogPrefix()},
             {"user", GetMonUserForLog(Event.Get())},
             {"request", ev->Record.ShortDebugString()});
-        ctx.Send(new IEventHandle(Self->SelfId(), waitActorId, ev.release()));
+        Request = std::move(ev);
         return true;
     }
 
@@ -4861,6 +5232,7 @@ public:
         if (Error) {
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, TStringBuilder() << "{\"error\":\"" << Error << "\"}"));
         } else {
+            ctx.Send(new IEventHandle(Self->SelfId(), WaitActorId, Request.release()));
             if (!Wait) {
                 ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes("{}"));
             }
@@ -4889,6 +5261,7 @@ public:
     }
 
     void Cleanup() override {
+        Send(Source, MakeInterruptedMonWaitResponse());
         PassAway();
     }
 
@@ -4907,7 +5280,7 @@ public:
 
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            cFunc(TEvents::TSystem::PoisonPill, PassAway);
+            cFunc(TEvents::TSystem::PoisonPill, Cleanup);
             hFunc(TEvHive::TEvQueryMigrationReply, Handle);
         }
     }
@@ -4945,15 +5318,17 @@ class TMoveTabletWaitActor : public TActor<TMoveTabletWaitActor>, public ISubAct
 public:
     TActorId Source;
     THive* Hive;
+    TNodeId RequestedNodeId;
 
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
         return NKikimrServices::TActivity::HIVE_MON_REQUEST;
     }
 
-    TMoveTabletWaitActor(const TActorId& source, THive* hive)
+    TMoveTabletWaitActor(const TActorId& source, THive* hive, TNodeId requestedNodeId)
         : TActor(&TMoveTabletWaitActor::StateWork)
         , Source(source)
         , Hive(hive)
+        , RequestedNodeId(requestedNodeId)
     {}
 
     void PassAway() override {
@@ -4962,6 +5337,7 @@ public:
     }
 
     void Cleanup() override {
+        Send(Source, MakeInterruptedMonWaitResponse());
         PassAway();
     }
 
@@ -4972,28 +5348,39 @@ public:
     void Handle(TEvPrivate::TEvRestartComplete::TPtr& result) {
         NJson::TJsonValue response;
         response["status"] = result->Get()->Status;
+        response["requestedNodeId"] = RequestedNodeId;
+        response["completed"] = result->Get()->ConfirmedNodeId != 0;
+        response["actualNodeId"] = NJson::TJsonValue();
+        if (result->Get()->ConfirmedNodeId) {
+            response["actualNodeId"] = result->Get()->ConfirmedNodeId;
+        }
         Send(Source, new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false)));
         PassAway();
     }
 
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            cFunc(TEvents::TSystem::PoisonPill, PassAway);
+            cFunc(TEvents::TSystem::PoisonPill, Cleanup);
             hFunc(TEvPrivate::TEvRestartComplete, Handle);
         }
     }
 };
 
-class TTxMonEvent_MoveTablet : public TTransactionBase<THive> {
+class TTxMonEvent_MoveTablet
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
 public:
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
     const TActorId Source;
     TTabletId TabletId = 0;
     TNodeId NodeId = 0;
     bool Wait = true;
+    bool Accepted = false;
 
     TTxMonEvent_MoveTablet(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
         , Event(ev->Release())
         , Source(source)
     {
@@ -5005,7 +5392,7 @@ public:
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_MOVE_TABLET; }
 
-    bool Execute(TTransactionContext&, const TActorContext& ctx) override {
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Must use POST request"})"));
             return true;
@@ -5020,8 +5407,29 @@ public:
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Node not found"})"));
             return true;
         }
+        NIceDb::TNiceDb db(txc.DB);
+        NJson::TJsonValue operation;
+        operation["Command"] = "MoveTablet";
+        operation["Phase"] = "Requested";
+        operation["Tablet"] = TabletId;
+        operation["FromNode"] = tablet->NodeId;
+        operation["RequestedNode"] = NodeId;
+        WriteOperation(db, operation, "Hive UI: tablet move requested");
+        Accepted = true;
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        if (!Accepted) {
+            return;
+        }
+        auto* tablet = Self->FindTablet(TabletId);
+        if (!tablet) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Tablet not found"})"));
+            return;
+        }
         if (Wait) {
-            TMoveTabletWaitActor* waitActor = new TMoveTabletWaitActor(Source, Self);
+            TMoveTabletWaitActor* waitActor = new TMoveTabletWaitActor(Source, Self, NodeId);
             TActorId waitActorId = ctx.RegisterWithSameMailbox(waitActor);
             tablet->ActorsToNotifyOnRestart.emplace_back(waitActorId);
             Self->SubActors.emplace_back(waitActor);
@@ -5034,16 +5442,18 @@ public:
             {"tabletId", TabletId},
             {"fromNodeId", tablet->NodeId},
             {"toNodeId", NodeId});
-        Self->RecordTabletEvent(*tablet, EHiveEventType::Moved, EHiveEventReason::ManualMove,
-            TStringBuilder() << "from=" << tablet->NodeId << " to=" << NodeId);
+        Self->RecordTabletEvent(*tablet, EHiveEventType::MoveRequested, EHiveEventReason::ManualMove,
+            TStringBuilder() << "from=" << tablet->NodeId << " requestedNode=" << NodeId);
         Self->Execute(Self->CreateRestartTablet(tablet->GetFullTabletId(), NodeId));
         if (!Wait) {
-            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes("{}"));
+            NJson::TJsonValue response;
+            response["accepted"] = true;
+            response["requestedNodeId"] = NodeId;
+            response["completed"] = false;
+            response["actualNodeId"] = NJson::TJsonValue();
+            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false)));
         }
-        return true;
     }
-
-    void Complete(const TActorContext&) override {}
 };
 
 class TStopTabletWaitActor : public TActor<TStopTabletWaitActor>, public ISubActor {
@@ -5067,6 +5477,7 @@ public:
     }
 
     void Cleanup() override {
+        Send(Source, MakeInterruptedMonWaitResponse());
         PassAway();
     }
 
@@ -5081,7 +5492,7 @@ public:
 
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            cFunc(TEvents::TSystem::PoisonPill, PassAway);
+            cFunc(TEvents::TSystem::PoisonPill, Cleanup);
             hFunc(TEvHive::TEvStopTabletResult, Handle);
         }
     }
@@ -5145,6 +5556,8 @@ public:
     const TActorId Source;
     TSubDomainKey DomainId;
     bool Stop = true;
+    bool ValidStop = false;
+    bool Applied = false;
 
     TTxMonEvent_StopDomain(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
@@ -5156,7 +5569,7 @@ public:
         ui64 ssId = FromStringWithDefault<ui64>(cgi.Get("ss"), 0);
         ui64 pathId = FromStringWithDefault<ui64>(cgi.Get("path"), 0);
         DomainId = {ssId, pathId};
-        Stop = FromStringWithDefault(cgi.Get("stop"), Stop);
+        ValidStop = ParseMonBool(cgi, "stop", Stop);
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_STOP_TABLET; }
@@ -5166,11 +5579,16 @@ public:
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Must use POST request"})"));
             return true;
         }
+        if (!ValidStop) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"stop must be 0, 1, false or true when supplied"})"));
+            return true;
+        }
         TDomainInfo* domain = Self->FindDomain(DomainId);
         if (domain != nullptr) {
             NIceDb::TNiceDb db(txc.DB);
             db.Table<Schema::SubDomain>().Key(DomainId).Update<Schema::SubDomain::Stopped>(Stop);
             domain->Stopped = Stop;
+            Applied = true;
             for (const auto& [tabletId, tablet] : Self->Tablets) {
                 if (tablet.NodeFilter.ObjectDomain == DomainId) {
                     if (Stop) {
@@ -5192,6 +5610,9 @@ public:
     }
 
     void Complete(const TActorContext&) override {
+        if (!Applied) {
+            return;
+        }
         if (Stop) {
             Self->ProcessPendingStopTablet();
         } else {
@@ -5221,6 +5642,7 @@ public:
     }
 
     void Cleanup() override {
+        Send(Source, MakeInterruptedMonWaitResponse());
         PassAway();
     }
 
@@ -5235,7 +5657,7 @@ public:
 
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            cFunc(TEvents::TSystem::PoisonPill, PassAway);
+            cFunc(TEvents::TSystem::PoisonPill, Cleanup);
             hFunc(TEvHive::TEvResumeTabletResult, Handle);
         }
     }
@@ -5589,6 +6011,7 @@ public:
         NJson::TJsonValue result;
         result = MakeFrom(static_cast<const TTabletInfo&>(tablet)); // base properties
         result["Id"] = TStringBuilder() << tablet.GetFullTabletId();
+        result["FollowerId"] = tablet.Id;
         result["FollowerGroupId"] = tablet.FollowerGroup.Id;
         return result;
     }
@@ -5639,11 +6062,15 @@ public:
         "Statistics", "FollowerGroups", "ActorsToNotify", "ActorsToNotifyOnRestart",
     };
     // Id and Type are in the header, Node duplicates NodeId for a running tablet, Events and Followers are rendered as sections
-    static constexpr TStringBuf HIDDEN_FIELDS[] = {"Id", "Type", "Node", "Events", "Followers"};
+    static constexpr TStringBuf HIDDEN_FIELDS[] = {"Id", "FollowerId", "Type", "Node", "Events", "Followers"};
 
     // scalar fields as a two-column table, Events as an event table, Followers as nested sections
     void RenderFields(IOutputStream& out, const NJson::TJsonValue& fields, const TString& title) const {
-        out << "<h4>" << EncodeHtmlPcdata(title) << "</h4>";
+        out << "<h4";
+        if (fields.Has("FollowerId")) {
+            out << " id='" << GetFollowerSectionId(fields["FollowerId"].GetUInteger()) << "'";
+        }
+        out << ">" << EncodeHtmlPcdata(title) << "</h4>";
         out << "<table class='table simple-table2'><tbody>";
         auto renderField = [&](TStringBuf key) {
             out << "<tr><th>" << EncodeHtmlPcdata(TString(key)) << "</th><td>";
@@ -5682,6 +6109,7 @@ public:
         out << "<body>";
         if (Result.Has("error")) {
             out << "<p>Tablet " << TabletId << ": " << EncodeHtmlPcdata(Result["error"].GetStringRobust()) << "</p>";
+            out << GetHivePagesLine(Self->TabletID(), Event.Get());
         } else {
             out << "<h3>Tablet " << TabletId << " " << EncodeHtmlPcdata(Result["Type"].GetStringRobust()) << "</h3>";
             // The same pages the standard tablet page (tablet_flat_executed.cpp) links to.
@@ -5749,7 +6177,10 @@ public:
 
 };
 
-class TTxMonEvent_ResetTablet : public TTransactionBase<THive> {
+class TTxMonEvent_ResetTablet
+    : public TTransactionBase<THive>
+    , public TLoggedTransaction
+{
     class TResetter : public TActorBootstrapped<TResetter> {
         TIntrusivePtr<TTabletStorageInfo> Info;
         const TActorId Source;
@@ -5778,32 +6209,39 @@ class TTxMonEvent_ResetTablet : public TTransactionBase<THive> {
         void Handle(TEvTablet::TEvResetTabletResult::TPtr& ev, const TActorContext& ctx) {
             ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(Sprintf("{\"status\": \"%s\"}",
                 NKikimrProto::EReplyStatus_Name(ev->Get()->Status).data())));
+            Die(ctx);
         }
     };
 
 public:
     const TActorId Source;
     TTabletId TabletId = 0;
-    TString User;
     TString Error;
     TIntrusivePtr<TTabletStorageInfo> Info;
     ui32 KnownGeneration = 0;
 
     TTxMonEvent_ResetTablet(const TActorId& source, TTabletId tabletId, TString user, TSelf* hive)
         : TBase(hive)
+        , TLoggedTransaction(user, hive)
         , Source(source)
         , TabletId(tabletId)
-        , User(std::move(user))
     {
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_RESET_TABLET; }
 
-    bool Execute(TTransactionContext&, const TActorContext& /*ctx*/) override {
+    bool Execute(TTransactionContext& txc, const TActorContext& /*ctx*/) override {
         if (TabletId) {
             if (TLeaderTabletInfo* tablet = Self->FindTablet(TabletId)) {
                 Info = tablet->TabletStorageInfo;
                 KnownGeneration = tablet->KnownGeneration;
+                NIceDb::TNiceDb db(txc.DB);
+                NJson::TJsonValue operation;
+                operation["Command"] = "ResetTablet";
+                operation["Phase"] = "Requested";
+                operation["Tablet"] = TabletId;
+                operation["KnownGeneration"] = KnownGeneration;
+                WriteOperation(db, operation, "Hive UI: tablet reset requested");
             } else {
                 Error = "tablet not found";
             }
@@ -5817,7 +6255,7 @@ public:
         if (Info) {
             YDB_LOG_INFO("Hive UI: tablet reset requested",
                 {"logPrefix", GetLogPrefix()},
-                {"user", User},
+                {"user", GetUserForLog()},
                 {"tabletId", TabletId},
                 {"knownGeneration", KnownGeneration});
             ctx.Register(new TResetter(std::move(Info), Source, KnownGeneration));
@@ -5840,6 +6278,7 @@ public:
     TTabletId OldSchemeShard = 0;
     TObjectId OldPathId = 0;
     bool Success = false;
+    bool ValidParams = false;
 
     TTxMonEvent_SetDomain(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
@@ -5848,11 +6287,14 @@ public:
         , Source(source)
     {
         auto cgi = GetParams(Event.Get());
-        TabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), TabletId);
-        SchemeShard = FromStringWithDefault<TTabletId>(cgi.Get("schemeshard"), SchemeShard);
-        PathId = FromStringWithDefault<TObjectId>(cgi.Get("pathid"), PathId);
-        OldSchemeShard = FromStringWithDefault<TTabletId>(cgi.Get("oldSchemeshard"), OldSchemeShard);
-        OldPathId = FromStringWithDefault<TObjectId>(cgi.Get("oldPathid"), OldPathId);
+        auto parse = [&](const TString& name, auto& value, bool required = false) {
+            const auto count = cgi.count(name);
+            return count == 0 ? !required : count == 1 && ParseMonUnsigned(cgi, name, value);
+        };
+        ValidParams = parse("tablet", TabletId, true) && TabletId != 0
+            && parse("schemeshard", SchemeShard, true) && parse("pathid", PathId, true)
+            && parse("oldSchemeshard", OldSchemeShard) && parse("oldPathid", OldPathId)
+            && ((SchemeShard == 0) == (PathId == 0));
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_SET_DOMAIN; }
@@ -5860,6 +6302,11 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Must use POST request"})"));
+            return true;
+        }
+        if (!ValidParams) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST,
+                R"json({"status":"ERROR","error":"Invalid tablet or domain parameters; specify both schemeshard and pathid (both zero to reset)"})json"));
             return true;
         }
         TLeaderTabletInfo* tablet = Self->FindTablet(TabletId);
@@ -6021,6 +6468,35 @@ public:
     }
 };
 
+// These commands used to launch their actors directly from the monitoring dispatcher.
+// Commit their accepted request before handing it to the asynchronous actor.
+class TTxMonEvent_ActorRequest
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
+    THolder<IActor> Actor;
+    NJson::TJsonValue Operation;
+
+public:
+    TTxMonEvent_ActorRequest(NMon::TEvRemoteHttpInfo::TPtr& ev, THive* hive,
+            IActor* actor, NJson::TJsonValue operation)
+        : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
+        , Actor(actor)
+        , Operation(std::move(operation))
+    {}
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        NIceDb::TNiceDb db(txc.DB);
+        WriteOperation(db, Operation, "Hive UI: manual actor command requested");
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        ctx.RegisterWithSameMailbox(Actor.Release());
+    }
+};
+
 class TTxMonEvent_Groups : public TTransactionBase<THive> {
 public:
     const TActorId Source;
@@ -6065,7 +6541,12 @@ public:
         out << "<tbody>";
 
         NIceDb::TNiceDb db(txc.DB);
-        auto tabletChannelGenRowset = db.Table<Schema::TabletChannelGen>().Range().Select();
+        const bool hasTabletFilter = params.contains("tablet_id");
+        const TTabletId firstTabletId = hasTabletFilter ? filterTabletId : 0;
+        const TTabletId lastTabletId = hasTabletFilter ? filterTabletId : Max<TTabletId>();
+        // Equal inclusive Tablet prefixes include every channel and generation of that tablet.
+        auto tabletChannelGenRowset = db.Table<Schema::TabletChannelGen>()
+            .GreaterOrEqual(firstTabletId).LessOrEqual(lastTabletId).Select();
         if (!tabletChannelGenRowset.IsReady())
             return false;
         while (!tabletChannelGenRowset.EndOfSet()) {
@@ -6210,7 +6691,7 @@ public:
         } else {
             out << "<p><a href=\"?TabletID=" << Self->HiveId << "&page=Storage&kinds=true\">Turn on kinds grouping</a></p>";
         }
-        out << "<table class='table hive-table-sortable'>";
+        out << "<table class='table hive-table-sortable'" << (Kinds ? " data-sort-mode='kinds'" : "") << ">";
         out << "<thead>";
         if (Kinds) {
             out << "<tr><th>Storage Pool</th><th>Group ID</th><th>Binding Kind</th><th>AUs</th><th>Acq. IOPS</th><th>Max. IOPS</th><th>Acq. Size</th><th>Max. Size</th>"
@@ -6228,7 +6709,7 @@ public:
                     GetUnitKinds(prStorageGroup.second, kindMap);
                     for (const auto& [kind, units] : kindMap) {
                         out << "<tr>";
-                        out << "<td>" << prStoragePool.second.Name << "</td>";
+                        out << "<td>" << EncodeHtmlPcdata(prStoragePool.second.Name) << "</td>";
                         out << "<td style='text-align:right'>" << prStorageGroup.second.Id << "</td>";
                         out << "<td style='text-align:right'>" << kind.ToString() << "</td>";
                         out << "<td style='text-align:right'>" << units << "</td>";
@@ -6245,7 +6726,7 @@ public:
                 } else {
                     const TStorageGroupInfo& group = prStorageGroup.second;
                     out << "<tr>";
-                    out << "<td>" << prStoragePool.second.Name << "</td>";
+                    out << "<td>" << EncodeHtmlPcdata(prStoragePool.second.Name) << "</td>";
                     out << "<td style='text-align:right'>" << group.Id << "</td>";
                     out << "<td style='text-align:right'>" << group.Units.size() << "</td>";
                     out << "<td style='text-align:right'>" << Sprintf("%.2f", group.AcquiredResources.IOPS) << "</td>";
@@ -6268,7 +6749,10 @@ public:
     }
 };
 
-class TTxMonEvent_Subactors : public TTransactionBase<THive> {
+class TTxMonEvent_Subactors
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
 public:
     const TActorId Source;
     THolder<NMon::TEvRemoteHttpInfo> Event;
@@ -6276,6 +6760,7 @@ public:
 
     TTxMonEvent_Subactors(const TActorId &source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf *hive)
         : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
         , Source(source)
         , Event(ev->Release())
     {
@@ -6284,19 +6769,29 @@ public:
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_SUBACTORS; }
 
-    bool Execute(TTransactionContext &txc, const TActorContext& ctx) override {
-        Y_UNUSED(txc);
+    bool Execute(TTransactionContext &txc, const TActorContext&) override {
         if (SubActorToStop && Event->GetMethod() == HTTP_METHOD_POST) {
-            Self->StopSubActor(*SubActorToStop);
+            for (const auto* actor : Self->SubActors) {
+                if (actor->GetId() == *SubActorToStop) {
+                    NIceDb::TNiceDb db(txc.DB);
+                    NJson::TJsonValue operation;
+                    operation["Command"] = "StopSubactor";
+                    operation["Phase"] = "Requested";
+                    operation["Subactor"] = *SubActorToStop;
+                    operation["Description"] = actor->GetDescription();
+                    WriteOperation(db, operation, "Hive UI: subactor stop requested");
+                    Self->StopSubActor(*SubActorToStop);
+                    break;
+                }
+            }
         }
-        TStringStream str;
-        RenderHTMLPage(str);
-        ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(str.Str()));
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
-        Y_UNUSED(ctx);
+        TStringStream str;
+        RenderHTMLPage(str);
+        ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(str.Str()));
     }
 
     void RenderHTMLPage(IOutputStream& out) {
@@ -6322,7 +6817,7 @@ public:
         for (const auto* subActor: Self->SubActors) {
             out << "<tr>";
             out << "<td>" << subActor->GetId() << "</td>";
-            out << "<td>" << subActor->GetDescription() << "</td>";
+            out << "<td>" << EncodeHtmlPcdata(subActor->GetDescription()) << "</td>";
             out << "<td>" << subActor->StartTime << "</td>";
             out << "<td><form method='POST'>";
             out << "<input type='hidden' name='TabletID' value='" << Self->HiveId << "'/>";
@@ -6377,7 +6872,7 @@ public:
             for (const auto& entry : pool.RemainingHistory) {
                 byTablet[entry.Tablet].push_back(&entry);
             }
-            out << "<h4>" << name << "</h4>";
+            out << "<h4>" << EncodeHtmlPcdata(name) << "</h4>";
             out << "<p>inactive groups: " << pool.GroupsToRemove.size();
             for (size_t i = 0; i < pool.GroupsToRemove.size(); ++i) {
                 out << (i ? ", " : " (") << pool.GroupsToRemove[i];
@@ -6411,7 +6906,7 @@ public:
                 continue;
             }
             anyActor = true;
-            out << "<p>" << description << " &middot; started at " << subActor->StartTime << "</p>";
+            out << "<p>" << EncodeHtmlPcdata(description) << " &middot; started at " << subActor->StartTime << "</p>";
         }
         if (!anyActor) {
             out << "<p>no MoveData actor is running</p>";
@@ -6469,9 +6964,9 @@ public:
                 out << TInstant::MilliSeconds(operationsRowset.GetValue<Schema::OperationsLog::OperationTimestamp>());
             }
             out << "</td>";
-            out << "<td>" << (user.empty() ? "anonymous" : user.c_str()) << "</td>";
+            out << "<td>" << (user.empty() ? TString("anonymous") : EncodeHtmlPcdata(user)) << "</td>";
             out << "<td>";
-            out << operationsRowset.GetValue<Schema::OperationsLog::Operation>();
+            out << EncodeHtmlPcdata(operationsRowset.GetValue<Schema::OperationsLog::Operation>());
             out << "</td>";
             out << "</tr>";
             if (!operationsRowset.Next()) {
@@ -6769,6 +7264,7 @@ public:
                     jsonInfo[name] = value;
                 }
                 NJson::TJsonValue& jsonTablets = json["Tablets"];
+                jsonTablets.SetType(NJson::JSON_MAP);
                 for (const auto& [type, tablets] : node->TabletsRunningByType) {
                     if (tablets.empty()) {
                         continue;
@@ -6786,6 +7282,7 @@ public:
                         jsonTablet["TabletId"] = tablet->GetFullTabletId().first;
                         jsonTablet["TabletIdString"] = ToString(tablet->GetFullTabletId().first);
                         jsonTablet["FollowerId"] = tablet->GetFullTabletId().second;
+                        jsonTablet["State"] = TTabletInfo::EVolatileStateName(tablet->GetVolatileState());
                     }
                 }
                 NJson::TJsonValue& events = json["Events"];
@@ -6810,14 +7307,20 @@ public:
         out << "<body>";
         if (node == nullptr) {
             out << "<p>Node " << NodeId << " is not known to this Hive.</p>";
+            out << GetHivePagesLine(Self->TabletID(), Event.Get());
         } else {
             out << "<h3>Node " << NodeId << " " << EncodeHtmlPcdata(node->Name) << "</h3>";
-            // node monitoring through the mon proxy (/node/<id>/..., as other Hive-adjacent pages do) and directly on the host (as the Nodes tab does)
-            out << "<p>Node pages: <a href='/node/" << NodeId << "/'>Monitoring</a>"
+            out << GetNodeMonitoringScript();
+            out << "<p id='node-pages'>Node pages: <a href='/node/" << NodeId << "/'>Monitoring</a>"
                 << " | <a href='/node/" << NodeId << "/tablets'>Tablets</a>"
                 << " | <a href='/node/" << NodeId << "/actors/nodewarden'>Node warden</a>"
                 << " | <a href='/node/" << NodeId << "/counters'>Counters</a>";
             out << "</p>";
+            out << R"___(<script>
+document.querySelectorAll('#node-pages a').forEach(function(link) {
+    link.setAttribute('href', nodeMonitoringUrl(link.getAttribute('href')));
+});
+</script>)___";
             out << GetHivePagesLine(Self->TabletID(), Event.Get(), TStringBuilder()
                 << "<a href='?TabletID=" << Self->TabletID() << "&page=Events&kind=node'>All recent node events</a>"
                 << " | <a href='?TabletID=" << Self->TabletID() << "&page=NodeInfo&node=" << NodeId << "&format=json'>JSON</a>");
@@ -6829,7 +7332,7 @@ public:
             out << "</tbody>";
             out << "</table>";
             out << "<h4>Tablets</h4>";
-            out << "<p>Running tablets of this node by type, at most " << MaxTablets << " per type are listed in no particular order (use &tablets=N to change).</p>";
+            out << "<p>Starting and running tablets of this node by type (TabletsRunningByType above), at most " << MaxTablets << " per type are listed in no particular order (use &tablets=N to change).</p>";
             out << "<table class='table simple-table2'>";
             out << "<thead><tr><th>Type</th><th>Count</th><th>Tablets</th></tr></thead>";
             out << "<tbody>";
@@ -6844,7 +7347,8 @@ public:
                         out << ", ... " << (tablets.size() - MaxTablets) << " more";
                         break;
                     }
-                    out << (listed++ ? ", " : "") << GetTabletInfoLink(Self->TabletID(), tablet->GetFullTabletId());
+                    out << (listed++ ? ", " : "") << GetTabletInfoLink(Self->TabletID(), tablet->GetFullTabletId())
+                        << " (" << TTabletInfo::EVolatileStateName(tablet->GetVolatileState()) << ")";
                 }
                 out << "</td></tr>";
             }
@@ -6889,7 +7393,7 @@ public:
         TStringStream out;
         out << "<div>";
         out << GetHivePagesLine(Self->TabletID(), Event.Get());
-        out << "<form id='dynamicForm' method='POST'>";
+        out << "<form id='dynamicForm' method='POST' onsubmit='event.preventDefault(); prepareAndSubmit();'>";
         out << R"(
             <div class="form-group">
                 <label for='page' style='display:block'>Operation type</label>
@@ -6918,6 +7422,9 @@ public:
                 </select>
                 <input type="text" id="custom_page" name="custom_page"
                        style='display:none'>
+                <p>Flags for these commands accept 0, 1, false or true. SetDown requires a custom down parameter;
+                    SetFreeze requires freeze. MoveData defaults to dryRun=0 and wait=0 when omitted.
+                    StopDomain defaults to stop=1 when omitted.</p>
                 <p id="migrationHelp" style="display:none">InitMigration sends JSON. To filter the migration,
                     add a custom parameter named MigrationFilter with a JSON object as its value.</p>
             </div>
@@ -6937,14 +7444,14 @@ public:
                     <div class="key-value-pair">
                         <input type="text" name="key[]" placeholder="key">
                         <input type="text" name="value[]" placeholder="value">
-                        <button type='button' class='glyphicon glyphicon-remove-sign' onclick='removeKeyValuePair(this)' style='border:none'></button>
+                        <button type='button' aria-label='Remove custom parameter' class='glyphicon glyphicon-remove-sign' onclick='removeKeyValuePair(this)' style='border:none'></button>
                     </div>
                 </div>
-                <button type='button' class='glyphicon glyphicon-plus' onclick='addKeyValuePair()' style='border:none'></button>
+                <button type='button' aria-label='Add custom parameter' class='glyphicon glyphicon-plus' onclick='addKeyValuePair()' style='border:none'></button>
             </div>
         )";
 
-        out << "<button type='button' class='btn btn-info' onclick='prepareAndSubmit()'>Send request</button>";
+        out << "<button id='sendRequest' type='submit' class='btn btn-info'>Send request</button>";
 
         out << "</form></div>";
 
@@ -6952,6 +7459,13 @@ public:
         out << "var hiveId = '" << Self->TabletID() << "';";
 
         out << R"(
+                var manualRequestInFlight = false;
+
+                function setManualRequestInFlight(inFlight) {
+                    manualRequestInFlight = inFlight;
+                    document.getElementById('sendRequest').disabled = inFlight;
+                }
+
                 function toggleCustomInput() {
                     const pageSelect = document.getElementById('page');
                     const customInput = document.getElementById('custom_page');
@@ -6973,7 +7487,7 @@ public:
                     newPair.innerHTML = `
                         <input type="text" name="key[]" placeholder="key">
                         <input type="text" name="value[]" placeholder="value">
-                        <button type='button' class='glyphicon glyphicon-remove-sign' style='border:none' onclick='removeKeyValuePair(this)'></button>
+                        <button type='button' aria-label='Remove custom parameter' class='glyphicon glyphicon-remove-sign' style='border:none' onclick='removeKeyValuePair(this)'></button>
                     `;
                     container.appendChild(newPair);
                 }
@@ -7000,7 +7514,7 @@ public:
                             } else {
                                 data[key] = value;
                             }
-                        } else {
+                        } else if (key !== 'wait' || value !== '') {
                             data[key] = value;
                         }
                     }
@@ -7008,7 +7522,7 @@ public:
                     const values = formData.getAll('value[]');
 
                     for (let i = 0; i < keys.length; i++) {
-                        if (keys[i].trim() && values[i].trim()) {
+                        if (keys[i].trim()) {
                             data[keys[i]] = values[i];
                         }
                     }
@@ -7016,17 +7530,24 @@ public:
                 }
 
                 function sendPostRequest(data) {
+                    if (manualRequestInFlight) {
+                        return;
+                    }
+
                     const options = {
                         url: ('?TabletID=' + hiveId),
                         method: 'POST',
                         data: data,
                         dataType: 'json',
-                        success: function(d) {
-                            alert(JSON.stringify(d));
+                        success: function(d, textStatus, xhr) {
+                            alert(xhr.responseText);
                         },
                         error: function(xhr) {
                             const response = xhr.responseJSON;
                             alert(response && response.error ? response.error : 'Request failed (HTTP ' + xhr.status + ')');
+                        },
+                        complete: function() {
+                            setManualRequestInFlight(false);
                         }
                     };
                     if (data.page === 'InitMigration') {
@@ -7047,7 +7568,13 @@ public:
                             options.data = '{"MigrationFilter":' + data.MigrationFilter + '}';
                         }
                     }
-                    $.ajax(options);
+                    setManualRequestInFlight(true);
+                    try {
+                        $.ajax(options);
+                    } catch (error) {
+                        setManualRequestInFlight(false);
+                        throw error;
+                    }
                 }
             </script>
         )";
@@ -7059,29 +7586,54 @@ public:
     void Complete(const TActorContext&) override {}
 };
 
-bool THive::IsSafeOperation(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorContext& ctx) {
-    NMon::TEvRemoteHttpInfo* httpInfo = ev->Get();
-    if (httpInfo->GetMethod() != HTTP_METHOD_POST) {
-        ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Must use POST request"})"));
-        return false;
+TMaybe<TMonDestroyTarget> ValidateMonDestroyRequest(HTTP_METHOD method, bool enabled,
+        const TCgiParameters& params, TString& error)
+{
+    if (method != HTTP_METHOD_POST) {
+        error = "Must use POST request";
+        return Nothing();
     }
-    if (!GetEnableDestroyOperations()) {
-        ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, "{\"error\":\"destroy operations are disabled\"}"));
-        return false;
+    if (!enabled) {
+        error = "destroy operations are disabled";
+        return Nothing();
     }
-    TCgiParameters cgi(httpInfo->Cgi());
+    for (const auto* name : {"page", "tablet", "owner", "owner_idx", "key"}) {
+        if (params.count(name) > 1) {
+            error = "duplicate operation parameters";
+            return Nothing();
+        }
+    }
+
+    const bool reset = params.Get("page") == "ResetTablet";
+    const bool byTablet = !params.Get("tablet").empty();
+    const bool byOwner = !params.Get("owner").empty() || !params.Get("owner_idx").empty();
+    TMonDestroyTarget target;
+    const bool knownOperation = reset || params.Get("page") == "DeleteTablet";
+    const bool invalidTarget = byTablet == byOwner || (reset && !byTablet);
+    if (!knownOperation || invalidTarget) {
+        error = "specify tablet or (owner, owner_idx); ResetTablet requires tablet";
+        return Nothing();
+    }
+    if (byTablet) {
+        if (!ParseMonUnsigned(params, "tablet", target.TabletId) || !target.TabletId) {
+            error = "invalid tablet parameter";
+            return Nothing();
+        }
+    } else if (params.Get("owner").empty() || params.Get("owner_idx").empty()
+            || !ParseMonUnsigned(params, "owner", target.Owner)
+            || !ParseMonUnsigned(params, "owner_idx", target.OwnerIdx))
+    {
+        error = "invalid owner or owner_idx parameter";
+        return Nothing();
+    }
+
     TStringBuilder keyData;
-    keyData << cgi.Get("tablet") << cgi.Get("owner") << cgi.Get("owner_idx");
-    if (keyData.empty()) {
-        ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, "{\"error\":\"tablet, owner or owner_idx parameters not set\"}"));
-        return false;
+    keyData << params.Get("tablet") << params.Get("owner") << params.Get("owner_idx");
+    if (MD5::Data(keyData) != params.Get("key")) {
+        error = "key parameter is incorrect";
+        return Nothing();
     }
-    TString key = MD5::Data(keyData);
-    if (key != cgi.Get("key")) {
-        ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, "{\"error\":\"key parameter is incorrect\"}"));
-        return false;
-    }
-    return true;
+    return target;
 }
 
 void THive::CreateEvMonitoring(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorContext& ctx) {
@@ -7101,11 +7653,21 @@ void THive::CreateEvMonitoring(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorCo
         return Execute(new TTxMonEvent_DbState(ev->Sender, ev, this), ctx);
     if (page == "SetDown") {
         TNodeId nodeId = FromStringWithDefault<TNodeId>(cgi.Get("node"), 0);
-        return Execute(new TTxMonEvent_SetDown(ev->Sender, nodeId, FromStringWithDefault<i32>(cgi.Get("down"), 0) != 0, this, ev), ctx);
+        bool down = false;
+        if (!ParseMonBool(cgi, "down", down, true)) {
+            ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"down is required and must be 0, 1, false or true"})"));
+            return;
+        }
+        return Execute(new TTxMonEvent_SetDown(ev->Sender, nodeId, down, this, ev), ctx);
     }
     if (page == "SetFreeze") {
         TNodeId nodeId = FromStringWithDefault<TNodeId>(cgi.Get("node"), 0);
-        return Execute(new TTxMonEvent_SetFreeze(ev->Sender, nodeId, FromStringWithDefault<i32>(cgi.Get("freeze"), 0) != 0, this, ev), ctx);
+        bool freeze = false;
+        if (!ParseMonBool(cgi, "freeze", freeze, true)) {
+            ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"freeze is required and must be 0, 1, false or true"})"));
+            return;
+        }
+        return Execute(new TTxMonEvent_SetFreeze(ev->Sender, nodeId, freeze, this, ev), ctx);
     }
     if (page == "KickNode") {
         TNodeId nodeId = FromStringWithDefault<TNodeId>(cgi.Get("node"), 0);
@@ -7156,34 +7718,49 @@ void THive::CreateEvMonitoring(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorCo
     if (page == "ObjectStats") {
         return Execute(new TTxMonEvent_ObjectStats(ev->Sender, this), ctx);
     }
-    if (page == "ResetTablet") {
-        if (IsSafeOperation(ev, ctx)) {
-            TTabletId tabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), 0);
-            return Execute(new TTxMonEvent_ResetTablet(ev->Sender, tabletId, GetMonUserForLog(httpInfo), this), ctx);
+    if (page == "ResetTablet" || page == "DeleteTablet") {
+        TString error;
+        const auto target = ValidateMonDestroyRequest(httpInfo->GetMethod(), GetEnableDestroyOperations(), cgi, error);
+        if (!target) {
+            ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST,
+                TStringBuilder() << "{\"error\":\"" << error << "\"}"));
+            return;
         }
-        return;
-    }
-    if (page == "DeleteTablet") {
-        if (IsSafeOperation(ev, ctx)) {
-            if (cgi.Has("owner") && cgi.Has("owner_idx")) {
-                ui64 owner = FromStringWithDefault<ui64>(cgi.Get("owner"), 0);
-                ui64 ownerIdx = FromStringWithDefault<ui64>(cgi.Get("owner_idx"), 0);
-                YDB_LOG_INFO("Hive UI: tablet delete requested",
-                    {"logPrefix", GetLogPrefix()},
-                    {"user", GetMonUserForLog(httpInfo)},
-                    {"owner", owner},
-                    {"ownerIdx", ownerIdx});
-                ctx.RegisterWithSameMailbox(new TDeleteTabletActor(ev->Sender, owner, ownerIdx, this));
-            } else if (cgi.Has("tablet")) {
-                TTabletId tabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), 0);
-                YDB_LOG_INFO("Hive UI: tablet delete requested",
-                    {"logPrefix", GetLogPrefix()},
-                    {"user", GetMonUserForLog(httpInfo)},
-                    {"tabletId", tabletId});
-                ctx.RegisterWithSameMailbox(new TDeleteTabletActor(ev->Sender, tabletId, this));
-            } else {
-                ctx.Send(ev->Sender, new NMon::TEvRemoteJsonInfoRes(R"({"error":"tablet or (owner, owner_idx) params must be specified"})"));
+        if (page == "ResetTablet") {
+            return Execute(new TTxMonEvent_ResetTablet(ev->Sender, target->TabletId, GetMonUser(httpInfo), this), ctx);
+        }
+
+        NJson::TJsonValue operation;
+        operation["Command"] = "DeleteTablet";
+        operation["Phase"] = "Requested";
+        if (!target->TabletId) {
+            const auto it = OwnerToTablet.find({target->Owner, target->OwnerIdx});
+            if (it == OwnerToTablet.end()) {
+                ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Tablet not found"})"));
+                return;
             }
+            operation["Owner"] = target->Owner;
+            operation["OwnerIdx"] = target->OwnerIdx;
+            operation["Tablet"] = it->second;
+            YDB_LOG_INFO("Hive UI: tablet delete requested",
+                {"logPrefix", GetLogPrefix()},
+                {"user", GetMonUserForLog(httpInfo)},
+                {"owner", target->Owner},
+                {"ownerIdx", target->OwnerIdx});
+            Execute(new TTxMonEvent_ActorRequest(ev, this,
+                new TDeleteTabletActor(ev->Sender, target->Owner, target->OwnerIdx, this), std::move(operation)), ctx);
+        } else {
+            if (!FindTablet(target->TabletId)) {
+                ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Tablet not found"})"));
+                return;
+            }
+            operation["Tablet"] = target->TabletId;
+            YDB_LOG_INFO("Hive UI: tablet delete requested",
+                {"logPrefix", GetLogPrefix()},
+                {"user", GetMonUserForLog(httpInfo)},
+                {"tabletId", target->TabletId});
+            Execute(new TTxMonEvent_ActorRequest(ev, this,
+                new TDeleteTabletActor(ev->Sender, target->TabletId, this), std::move(operation)), ctx);
         }
         return;
     }
@@ -7203,25 +7780,43 @@ void THive::CreateEvMonitoring(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorCo
         TTabletId tabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), 0);
         TTabletInfo* tablet = FindTablet(tabletId);
         if (tablet != nullptr) {
+            ui64 cpu = 0;
+            ui64 kv = 0;
+            ui64 memory = 0;
+            ui64 network = 0;
+            if (!ParseMonUnsigned(cgi, "cpu", cpu) || !ParseMonUnsigned(cgi, "kv", kv)
+                || !ParseMonUnsigned(cgi, "memory", memory) || !ParseMonUnsigned(cgi, "network", network))
+            {
+                ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST,
+                    R"({"error":"cpu, kv, memory and network must be unsigned 64-bit integers"})"));
+                return;
+            }
+
             NKikimrHive::TTabletMetrics metrics;
             metrics.SetTabletID(tabletId);
-            if (cgi.Get("cpu")) {
-                metrics.MutableResourceUsage()->SetCPU(FromStringWithDefault<ui64>(cgi.Get("cpu"), 0));
+            if (cgi.contains("cpu")) {
+                metrics.MutableResourceUsage()->SetCPU(cpu);
             }
-            if (cgi.Get("kv")) {
-                metrics.MutableResourceUsage()->SetMemory(FromStringWithDefault<ui64>(cgi.Get("kv"), 0));
+            if (cgi.contains("kv")) {
+                metrics.MutableResourceUsage()->SetMemory(kv);
             }
-            if (cgi.Get("memory")) {
-                metrics.MutableResourceUsage()->SetMemory(FromStringWithDefault<ui64>(cgi.Get("memory"), 0));
+            if (cgi.contains("memory")) {
+                metrics.MutableResourceUsage()->SetMemory(memory);
             }
-            if (cgi.Get("network")) {
-                metrics.MutableResourceUsage()->SetNetwork(FromStringWithDefault<ui64>(cgi.Get("network"), 0));
+            if (cgi.contains("network")) {
+                metrics.MutableResourceUsage()->SetNetwork(network);
             }
             YDB_LOG_INFO("Hive UI: tablet resource usage update requested",
                 {"logPrefix", GetLogPrefix()},
                 {"user", GetMonUserForLog(httpInfo)},
                 {"metrics", metrics.ShortDebugString()});
-            ctx.RegisterWithSameMailbox(new TUpdateResourcesActor(ev->Sender, SelfId(), metrics));
+            NJson::TJsonValue operation;
+            operation["Command"] = "UpdateResources";
+            operation["Phase"] = "Requested";
+            operation["Tablet"] = tabletId;
+            operation["Metrics"] = metrics.ShortDebugString();
+            Execute(new TTxMonEvent_ActorRequest(ev, this,
+                new TUpdateResourcesActor(ev->Sender, SelfId(), metrics), std::move(operation)), ctx);
             return;
         }
         ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::NOT_FOUND, R"({"error":"Tablet not found"})"));

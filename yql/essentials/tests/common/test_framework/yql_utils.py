@@ -657,13 +657,6 @@ def get_gateway_cfg_patch(cfg):
     return None
 
 
-def is_with_final_result_issues(cfg):
-    for item in cfg:
-        if item[0] == 'with_final_result_issues':
-            return True
-    return False
-
-
 def skip_test_if_required(cfg):
     for item in cfg:
         if item[0] == 'skip_test':

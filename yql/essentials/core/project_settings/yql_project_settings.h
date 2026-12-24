@@ -21,8 +21,11 @@ struct TProjectSettings {
     TString DefaultCluster;
     NYT::TNode Attributes = NYT::TNode::CreateMap();
     TVector<TFile> Files;
+    NYT::TNode Parameters = NYT::TNode::CreateMap();
 
     void ValidateFiles() const;
+    void ValidateParameters() const;
+    void AddParameterDefaults(NYT::TNode& values) const;
 
     void AddPragma(TString name, TVector<TString> values);
 

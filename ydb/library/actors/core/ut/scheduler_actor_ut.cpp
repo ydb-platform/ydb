@@ -3,8 +3,10 @@
 #include "executor_pool_basic.h"
 #include "scheduler_actor.h"
 #include "scheduler_basic.h"
+#include "scheduler_deadline.h"
 #include "events.h"
 #include "event_local.h"
+#include "event_bundle.h"
 #include "hfunc.h"
 #include <ydb/library/actors/interconnect/poller/poller_actor.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -12,6 +14,23 @@
 #include <util/system/sanitizers.h>
 
 using namespace NActors;
+
+Y_UNIT_TEST_SUITE(SchedulerDeadline) {
+    Y_UNIT_TEST(RoundingAtTimestampLimit) {
+        using namespace NSchedulerPrivate;
+        for (ui64 alignment : {ui64(1024), ui64(1) << 20}) {
+            ui64 lastBoundary = MaxTimestamp - (alignment - 1);
+            UNIT_ASSERT_VALUES_EQUAL(SaturatingAlignUp(alignment, alignment), alignment);
+            UNIT_ASSERT_VALUES_EQUAL(SaturatingAlignUp(alignment + 1, alignment), 2 * alignment);
+            UNIT_ASSERT_VALUES_EQUAL(SaturatingAlignUp(lastBoundary - 1, alignment), lastBoundary);
+            UNIT_ASSERT_VALUES_EQUAL(SaturatingAlignUp(lastBoundary, alignment), lastBoundary);
+            UNIT_ASSERT_VALUES_EQUAL(SaturatingAlignUp(lastBoundary + 1, alignment), MaxTimestamp);
+            UNIT_ASSERT_VALUES_EQUAL(SaturatingAlignUp(MaxTimestamp, alignment), MaxTimestamp);
+            UNIT_ASSERT_VALUES_EQUAL(SaturatingAdd(lastBoundary - alignment, alignment), lastBoundary);
+            UNIT_ASSERT_VALUES_EQUAL(SaturatingAdd(lastBoundary, alignment), MaxTimestamp);
+        }
+    }
+}
 
 Y_UNIT_TEST_SUITE(SchedulerActor) {
     class TTestActor: public TActorBootstrapped<TTestActor> {
@@ -33,7 +52,7 @@ Y_UNIT_TEST_SUITE(SchedulerActor) {
         void Bootstrap(const TActorContext& ctx) {
             LastWakeup = ctx.Now();
             Become(&TThis::StateFunc);
-            ctx.Schedule(ScheduleDelta, new TEvents::TEvWakeup());
+            ctx.Schedule(ScheduleDelta, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(TEvents::TEvWakeup::TPtr& /*ev*/, const TActorContext& ctx) {
@@ -44,7 +63,7 @@ Y_UNIT_TEST_SUITE(SchedulerActor) {
             if (AtomicIncrement(EventsProcessed) == EventsTotalCount) {
                 DoneEvent.Signal();
             } else {
-                ctx.Schedule(ScheduleDelta, new TEvents::TEvWakeup());
+                ctx.Schedule(ScheduleDelta, NActors::NewEvent<TEvents::TEvWakeup>());
             }
         }
 
@@ -146,14 +165,14 @@ Y_UNIT_TEST_SUITE(SchedulerActorLinux) {
             if (ActorTimers == EActorTimers::Single) {
                 // Exercise the executor's schedule reader, in addition to the
                 // actor system reader used by the other tests.
-                Schedule(TDuration::MilliSeconds(10), new TEvTimer(1, Observation.Destroyed));
+                Schedule(TDuration::MilliSeconds(10), NActors::NewEvent<TEvTimer>(1, Observation.Destroyed));
             } else if (ActorTimers == EActorTimers::Ordered) {
                 const auto now = TActivationContext::Monotonic();
                 // One executor worker keeps the scheduler from consuming a
                 // partial batch if this handler is preempted by the OS.
-                Schedule(now + TDuration::MilliSeconds(1500), new TEvTimer(3, Observation.Destroyed));
-                Schedule(now + TDuration::MilliSeconds(100), new TEvTimer(2, Observation.Destroyed));
-                Schedule(now, new TEvTimer(1, Observation.Destroyed));
+                Schedule(now + TDuration::MilliSeconds(1500), NActors::NewEvent<TEvTimer>(3, Observation.Destroyed));
+                Schedule(now + TDuration::MilliSeconds(100), NActors::NewEvent<TEvTimer>(2, Observation.Destroyed));
+                Schedule(now, NActors::NewEvent<TEvTimer>(1, Observation.Destroyed));
             }
         }
 
@@ -171,24 +190,26 @@ Y_UNIT_TEST_SUITE(SchedulerActorLinux) {
     public:
         THolder<TActorSystem> System;
 
-        TFixture() {
+        explicit TFixture(bool useSchedulerActor = true) {
             TSchedulerConfig config;
-            config.UseSchedulerActor = true;
+            config.UseSchedulerActor = useSchedulerActor;
             auto setup = MakeHolder<TActorSystemSetup>();
             setup->NodeId = 0;
             setup->ExecutorsCount = 1;
             setup->Executors.Reset(new TAutoPtr<IExecutorPool>[1]);
             setup->Executors[0] = new TBasicExecutorPool(0, 1, 10, "scheduler-test");
 
-            THolder<IActor> poller(CreatePollerActor());
-            THolder<IActor> scheduler(CreateSchedulerActor(config));
-            UNIT_ASSERT(poller);
-            UNIT_ASSERT(scheduler);
-            setup->LocalServices.emplace_back(MakePollerActorId(),
-                TActorSetupCmd(poller.Release(), TMailboxType::ReadAsFilled, 0));
-            setup->LocalServices.emplace_back(MakeSchedulerActorId(),
-                TActorSetupCmd(scheduler.Release(), TMailboxType::ReadAsFilled, 0));
-            // On Linux this is TMockSchedulerThread: it initializes the clocks
+            if (useSchedulerActor) {
+                THolder<IActor> poller(CreatePollerActor());
+                THolder<IActor> scheduler(CreateSchedulerActor(config));
+                UNIT_ASSERT(poller);
+                UNIT_ASSERT(scheduler);
+                setup->LocalServices.emplace_back(MakePollerActorId(),
+                    TActorSetupCmd(poller.Release(), TMailboxType::ReadAsFilled, 0));
+                setup->LocalServices.emplace_back(MakeSchedulerActorId(),
+                    TActorSetupCmd(scheduler.Release(), TMailboxType::ReadAsFilled, 0));
+            }
+            // In actor mode on Linux, TMockSchedulerThread initializes the clocks
             // but cannot deliver timers. Both factories must use the same config.
             setup->Scheduler = CreateSchedulerThread(config);
             System = MakeHolder<TActorSystem>(setup);
@@ -202,7 +223,7 @@ Y_UNIT_TEST_SUITE(SchedulerActorLinux) {
         void Schedule(TActorId recipient, TMonotonic deadline, ui64 id,
                       TAtomic& destroyed, ISchedulerCookie* cookie = nullptr) {
             System->Schedule(deadline,
-                new IEventHandle(recipient, TActorId(), new TEvTimer(id, destroyed)), cookie);
+                IEventHandle::Create(recipient, TActorId(), NActors::NewEvent<TEvTimer>(id, destroyed)), cookie);
         }
 
         void WaitAndStop(TObservation& observation) {
@@ -260,6 +281,32 @@ Y_UNIT_TEST_SUITE(SchedulerActorLinux) {
         UNIT_ASSERT(!delivered.Detach());
     }
 
+    Y_UNIT_TEST(DeliversCancelsAndDrainsBundledTimer) {
+        for (bool useSchedulerActor : {false, true}) {
+            TObservation observation;
+            TFixture fixture(useSchedulerActor);
+            const auto recipient = fixture.System->Register(new TReceiver(observation, 1));
+            const auto now = fixture.System->Monotonic();
+            auto cancelled = MakeBundledWithCookie<TEvTimer>({.Recipient = recipient}, 99, observation.CancelledDestroyed);
+            UNIT_ASSERT(cancelled.OwnerCookie.Detach());
+            fixture.System->Schedule(now, cancelled.Event.release(), cancelled.SchedulerCookie.Release());
+            auto pending = MakeBundledWithCookie<TEvTimer>({.Recipient = recipient}, 100, observation.PendingDestroyed);
+            fixture.System->Schedule(now + TDuration::Hours(24), pending.Event.release(), pending.SchedulerCookie.Release());
+            auto delivered = MakeBundledWithCookie<TEvTimer>({.Recipient = recipient}, 1, observation.Destroyed);
+            fixture.System->Schedule(now, delivered.Event.release(), delivered.SchedulerCookie.Release());
+
+            fixture.WaitAndStop(observation);
+            fixture.System->Cleanup();
+            UNIT_ASSERT_VALUES_EQUAL(observation.Delivered.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(observation.Delivered.front(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(AtomicGet(observation.Destroyed), 1);
+            UNIT_ASSERT_VALUES_EQUAL(AtomicGet(observation.CancelledDestroyed), 1);
+            UNIT_ASSERT_VALUES_EQUAL(AtomicGet(observation.PendingDestroyed), 1);
+            UNIT_ASSERT(!delivered.OwnerCookie.Detach());
+            UNIT_ASSERT(!pending.OwnerCookie.Detach());
+        }
+    }
+
     Y_UNIT_TEST(CancelsAlreadyQueuedTimer) {
         TObservation observation;
         TSchedulerCookieHolder cancelled(ISchedulerCookie::Make2Way());
@@ -285,6 +332,32 @@ Y_UNIT_TEST_SUITE(SchedulerActorLinux) {
         UNIT_ASSERT_VALUES_EQUAL(observation.Delivered[0], 1);
         UNIT_ASSERT_VALUES_EQUAL(AtomicGet(observation.CancelledDestroyed), 1);
         UNIT_ASSERT_VALUES_EQUAL(AtomicGet(observation.Destroyed), 1);
+    }
+
+    void CheckFarDeadlinesStayPending(bool useSchedulerActor) {
+        TObservation observation;
+        TFixture fixture(useSchedulerActor);
+        TActorId recipient = fixture.System->Register(new TReceiver(observation, 1));
+        ui64 max = TMonotonic::Max().MicroSeconds();
+        ui64 tick = TSchedulerConfig().ResolutionMicroseconds;
+        ui64 bucket = 1u << 20; // Same intrasecond bucket as both implementations.
+        fixture.Schedule(recipient, TMonotonic::MicroSeconds(max - bucket + 1), 2, observation.PendingDestroyed);
+        fixture.Schedule(recipient, TMonotonic::MicroSeconds(max - tick + 1), 3, observation.PendingDestroyed);
+        fixture.Schedule(recipient, TMonotonic::Max(), 4, observation.PendingDestroyed);
+
+        // The ordinary timer uses the same FIFO reader, after all far deadlines.
+        fixture.Schedule(recipient, fixture.System->Monotonic() + TDuration::MilliSeconds(20), 1, observation.Destroyed);
+        fixture.WaitAndStop(observation);
+        UNIT_ASSERT_VALUES_EQUAL(observation.Delivered.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(observation.Delivered[0], 1);
+    }
+
+    Y_UNIT_TEST(FarDeadlinesStayPendingWithSchedulerActor) {
+        CheckFarDeadlinesStayPending(true);
+    }
+
+    Y_UNIT_TEST(FarDeadlinesStayPendingWithSchedulerThread) {
+        CheckFarDeadlinesStayPending(false);
     }
 
     Y_UNIT_TEST(StopsWithPendingTimers) {

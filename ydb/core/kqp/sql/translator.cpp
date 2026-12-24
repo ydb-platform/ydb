@@ -2,11 +2,13 @@
 
 #include <yql/essentials/ast/yql_ast_escaping.h>
 #include <yql/essentials/core/sql_types/normalize_name.h>
+#include <yql/essentials/sql/settings/translation_settings.h>
 #include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
 #include <yql/essentials/sql/v1/lexer/antlr4/lexer.h>
 #include <yql/essentials/sql/v1/lexer/antlr4_ansi/lexer.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4/proto_parser.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4_ansi/proto_parser.h>
+#include <yql/essentials/sql/v1/proto_parser/proto_parser.h>
 #include <yql/essentials/sql/v1/translation/antlr_token.h>
 #include <yql/essentials/sql/v1/translation/sql.h>
 #include <yql/essentials/sql/v1/translation/sql_query.h>
@@ -289,6 +291,50 @@ namespace NKikimr::NKqp {
             const bool Ansi_;
         };
 
+        // The text of a plain or backquoted identifier, empty for a keyword.
+        TStringBuf IdentifierText(const TRule_id& id) {
+            return id.HasAlt_id1() ? TStringBuf(id.GetAlt_id1().GetRule_identifier1().GetToken1().GetValue()) : TStringBuf();
+        }
+
+        // The value token of the only statement of `ast` if that statement is the bindings pragma.
+        const TToken* TableBindingsValue(const TSQLv1ParserAST& ast) {
+            if (!ast.GetRule_sql_query().HasAlt_sql_query1()) {
+                return nullptr;
+            }
+            const auto& statements = ast.GetRule_sql_query().GetAlt_sql_query1().GetRule_sql_stmt_list1();
+            if (!statements.HasBlock2() || statements.GetBlock2().Block2Size() != 0
+                || statements.GetBlock2().Block3Size() != 1) {
+                return nullptr;
+            }
+            const auto& statement = statements.GetBlock2().GetRule_sql_stmt1();
+            if (statement.HasBlock1() || !statement.GetRule_sql_stmt_core2().HasAlt_sql_stmt_core1()) {
+                return nullptr;
+            }
+            const auto& pragma = statement.GetRule_sql_stmt_core2().GetAlt_sql_stmt_core1().GetRule_pragma_stmt1();
+            const auto& prefix = pragma.GetRule_opt_id_prefix_or_type2();
+            if (!prefix.HasBlock1() || !prefix.GetBlock1().GetRule_an_id_or_type1().HasAlt_an_id_or_type1()) {
+                return nullptr;
+            }
+            const auto& provider = prefix.GetBlock1().GetRule_an_id_or_type1().GetAlt_an_id_or_type1().GetRule_id_or_type1();
+            if (!provider.HasAlt_id_or_type1()) {
+                return nullptr;
+            }
+            const auto providerName = IdentifierText(provider.GetAlt_id_or_type1().GetRule_id1());
+            if (!AsciiEqualsIgnoreCase(providerName, "ydb") && !AsciiEqualsIgnoreCase(providerName, "kikimr")) {
+                return nullptr;
+            }
+            if (!pragma.GetRule_an_id3().HasAlt_an_id1()) {
+                return nullptr;
+            }
+            // The translator matches pragma names in this normalized form.
+            TString name(IdentifierText(pragma.GetRule_an_id3().GetAlt_an_id1().GetRule_id1()));
+            if (NYql::NormalizeName({}, name) || name != "tablebindings" || !pragma.HasBlock4() || !pragma.GetBlock4().HasAlt1()) {
+                return nullptr;
+            }
+            const auto& value = pragma.GetBlock4().GetAlt1().GetRule_pragma_value2();
+            return value.HasAlt_pragma_value3() ? &value.GetAlt_pragma_value3().GetToken1() : nullptr;
+        }
+
     } // namespace
 
     NSQLTranslation::TTranslatorPtr MakeKqpSqlV1Translator(bool isAmbiguityError, bool enableRemoteEmbedderAlias) {
@@ -304,6 +350,44 @@ namespace NKikimr::NKqp {
             parsers.Antlr4Ansi = MakeIntrusive<TKqpSqlParserFactory>(std::move(parsers.Antlr4Ansi), /*ansi=*/true);
         }
         return NSQLTranslationV1::MakeTranslator(lexers, parsers);
+    }
+
+    TMaybe<TTableBindingsPragma> SplitTableBindings(TStringBuf sql) {
+        // Use the YQL literal decoder to skip escaped quotes and semicolons in the JSON.
+        // The parser below must confirm both the exact token and the statement terminator.
+        const auto begin = sql.find_first_of("'\";");
+        if (begin == TStringBuf::npos || sql[begin] == ';') {
+            return Nothing();
+        }
+        TTableBindingsPragma result;
+        TStringOutput out(result.Value);
+        size_t consumed = 0;
+        if (NYql::UnescapeArbitraryAtom(sql.Tail(begin + 1), sql[begin], &out, &consumed) != NYql::EUnescapeResult::OK) {
+            return Nothing();
+        }
+        const auto literal = sql.SubStr(begin, consumed + 1);
+        const auto end = sql.find(';', begin + literal.size());
+        if (end == TStringBuf::npos) {
+            return Nothing();
+        }
+
+        const TString statement(sql.Head(end + 1));
+        NSQLTranslation::TTranslationSettings settings;
+        NYql::TIssues issues;
+        if (!NSQLTranslation::ParseTranslationSettings(statement, settings, issues) || settings.PgParser || settings.AnsiLexer) {
+            return Nothing();
+        }
+        NSQLTranslationV1::TParsers parsers;
+        parsers.Antlr4 = NSQLTranslationV1::MakeAntlr4ParserFactory();
+        google::protobuf::Arena arena;
+        const auto* ast = NSQLTranslationV1::SqlAST(parsers, statement, "query", issues,
+            NSQLTranslation::SQL_MAX_PARSER_ERRORS, /*ansiLexer=*/false, &arena);
+        const auto* token = ast ? TableBindingsValue(static_cast<const NSQLv1Generated::TSQLv1ParserAST&>(*ast)) : nullptr;
+        if (!token || TStringBuf(token->GetValue()) != literal) {
+            return Nothing();
+        }
+        result.Rest = sql.Tail(end + 1);
+        return result;
     }
 
 } // namespace NKikimr::NKqp

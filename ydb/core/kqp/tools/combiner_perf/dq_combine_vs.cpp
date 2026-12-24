@@ -427,7 +427,7 @@ TRunResult RunTestOverGraph(
         result.ReferenceTime = measureGraphTime(graphRunWc, false);
         result.ReferenceMaxRSSDelta = GetMaxRSSDelta(maxRssBefore);
     } else {
-        result.ResultTime = measureGraphTime(graphRunDq, true);
+        result.Execution.emplace().ThreadTime = measureGraphTime(graphRunDq, true);
         result.MaxRSSDelta = GetMaxRSSDelta(maxRssBefore);
     }
 

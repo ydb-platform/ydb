@@ -3,7 +3,7 @@ YQL_LIBRARY()
 SRCDIR(yt/yql/providers/yt/codec/codegen/llvm16)
 
 PEERDIR(
-    yql/essentials/minikql/codegen/llvm16
+    yql/essentials/minikql/computation/llvm16
 )
 
 USE_LLVM_BC16()

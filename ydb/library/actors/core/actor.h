@@ -812,7 +812,7 @@ namespace NActors {
 
         template <class TEvent, class ... TEventArgs>
         bool Send(TActorId recipient, TEventArgs&& ... args) const {
-            return Send(recipient, MakeHolder<TEvent>(std::forward<TEventArgs>(args)...));
+            return Send(recipient, NActors::NewEvent<TEvent>(std::forward<TEventArgs>(args)...));
         }
 
         template <ESendingType SendingType>

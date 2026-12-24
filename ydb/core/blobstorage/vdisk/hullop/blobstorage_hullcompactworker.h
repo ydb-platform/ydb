@@ -65,7 +65,7 @@ namespace NKikimr {
                     }
                     auto partsPtr = MakeIntrusive<NPDisk::TEvChunkWrite::TRopeAlignedParts>(std::move(buffer), fullSize);
                     void *cookie = nullptr;
-                    auto write = std::make_unique<NPDisk::TEvChunkWrite>(Worker->PDiskCtx->Dsk->Owner,
+                    auto write = NActors::MakeEventUnique<NPDisk::TEvChunkWrite>(Worker->PDiskCtx->Dsk->Owner,
                         Worker->PDiskCtx->Dsk->OwnerRound, preallocatedLocation.ChunkIdx, preallocatedLocation.Offset,
                         partsPtr, cookie, true, NPriWrite::HullComp, TWriteSource::HullCompactWorkerWrite,
                         false);
@@ -553,7 +553,7 @@ namespace NKikimr {
                     ExpectingBlobRestoration = true;
                     const auto needed = NMatrix::TVectorType::MakeOneHot(payload.PartIdx, GType.TotalPartCount());
                     TEvRestoreCorruptedBlob::TItem item(payload.BlobId, needed, GType, payload.Location, payload.Id);
-                    return new TEvRestoreCorruptedBlob(now + RestoreDeadline, {1u, item}, false, true);
+                    return NActors::NewEvent<TEvRestoreCorruptedBlob>(now + RestoreDeadline, std::vector<TEvRestoreCorruptedBlob::TItem>{1u, item}, false, true);
                 } else {
                     Y_VERIFY_S(status == NKikimrProto::OK, HullCtx->VCtx->VDiskLogPrefix
                         << " Status# " << static_cast<int>(status)
@@ -969,7 +969,7 @@ namespace NKikimr {
             ChunkReservePending += num;
             // Compaction output: this is what gives space back, so it is not held behind
             // the static group reserve the way a write of newly accepted data is.
-            return std::make_unique<NPDisk::TEvChunkReserve>(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound, num,
+            return NActors::MakeEventUnique<NPDisk::TEvChunkReserve>(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound, num,
                 /*forHousekeeping=*/true);
         }
 

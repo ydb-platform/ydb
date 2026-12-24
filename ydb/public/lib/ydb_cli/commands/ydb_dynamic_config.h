@@ -64,8 +64,6 @@ private:
     bool StripMetadata = false;
     TString OutDir;
     bool AllowEmptyDatabase = false;
-    bool DedicatedStorageSection = false;
-    bool DedicatedClusterSection = false;
     bool FetchInternalState = false;
     bool FetchExplicitSections = false;
 };

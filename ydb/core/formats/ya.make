@@ -5,6 +5,7 @@ RECURSE(
 LIBRARY()
 
 PEERDIR(
+    ydb/library/conclusion/verify
     ydb/core/scheme
 )
 

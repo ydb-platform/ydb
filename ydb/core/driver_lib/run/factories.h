@@ -12,7 +12,6 @@
 #include <ydb/core/base/grpc_service_factory.h>
 
 #include <ydb/core/ymq/actor/auth_factory.h>
-#include <ydb/core/http_proxy/auth_factory.h>
 
 #include <ydb/library/folder_service/folder_service.h>
 #include <ydb/library/folder_service/proto/config.pb.h>
@@ -38,6 +37,10 @@ namespace NKikimr::NKqp {
 } // namespace NKikimr::NKqp
 
 namespace NKikimr {
+
+namespace NHttpProxy {
+class IAuthFactory;
+}
 
 namespace NSysView {
     class ISystemViewScanFactory;

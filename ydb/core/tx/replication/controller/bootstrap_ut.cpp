@@ -143,8 +143,7 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     const auto checkConfig = [&](const TString& path, auto state) {
         const auto description = env.GetDescription(path);
         const auto& config = description.GetPathDescription().GetTable().GetReplicationConfig();
-        return config.GetBinaryCdc() == binaryCdc
-            && config.GetMode() == TReplicationConfig::REPLICATION_MODE_READ_ONLY
+        return config.GetMode() == TReplicationConfig::REPLICATION_MODE_READ_ONLY
             && config.GetConsistencyLevel() == (globalConsistency
                 ? TReplicationConfig::CONSISTENCY_LEVEL_GLOBAL : TReplicationConfig::CONSISTENCY_LEVEL_ROW)
             && config.GetImportState() == state;

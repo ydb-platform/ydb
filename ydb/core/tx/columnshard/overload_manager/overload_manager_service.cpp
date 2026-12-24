@@ -53,6 +53,10 @@ void TOverloadManagerServiceOperator::NotifyIfResourcesAvailable(bool force) {
         WritesInFlight.Val() <= GetShardWritesInFlyLimit() * WritesInFlightSoftLimitCoefficient &&
         WritesSizeInFlight.Val() <= GetShardWritesSizeInFlyLimit() * WritesInFlightSizeSoftLimitCoefficient) {
         ResourcesStatus = EResourcesStatus::Ok;
+        // Mailbox cleanup during TActorSystem::Stop runs on the stop thread, which has no activation context.
+        if (!NActors::TlsActivationContext) {
+            return;
+        }
         auto& context = NActors::TActorContext::AsActorContext();
         context.Send(MakeServiceId(), new NOverload::TEvOverloadResourcesReleased());
     }

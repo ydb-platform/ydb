@@ -5,6 +5,7 @@
 
 #include <util/datetime/base.h>
 #include <util/generic/serialized_enum.h>
+#include <util/string/ascii.h>
 
 #include <format>
 #include <string>
@@ -83,7 +84,7 @@ void TVectorWorkloadParams::ConfigureCommonOpts(NLastGetopt::TOpts& opts) {
 
 void TVectorWorkloadParams::ConfigureIndexOpts(NLastGetopt::TOpts& opts) {
     NVector::ConfigureVectorOpts(opts, &VectorOpts);
-    opts.AddLongOption("index-type", "Type of index. Possible values: 'None', 'KmeansTree'")
+    opts.AddLongOption("index-type", "Type of index. Possible values: 'None', 'KmeansTree', 'HNSW'")
         .DefaultValue(IndexType).StoreResult(&IndexType);
     opts.AddLongOption("distance", "Distance/similarity function. "
             "Possible values: 'inner_product', 'cosine', 'euclidean', 'manhattan'")
@@ -92,13 +93,44 @@ void TVectorWorkloadParams::ConfigureIndexOpts(NLastGetopt::TOpts& opts) {
         .StoreResult(&KmeansTreeLevels);
     opts.AddLongOption("kmeans-tree-clusters", "Number of clusters in kmeans. If not set, auto-detected by server. Reference: https://ydb.tech/docs/dev/vector-indexes#kmeans-tree-type")
         .StoreResult(&KmeansTreeClusters);
+    opts.AddLongOption("hnsw-min-rows", "Minimum rows per partition to build an HNSW graph")
+        .DefaultValue(1).StoreResult(&HnswMinRows);
 }
 
-TString TVectorWorkloadParams::GetDistanceDDL() const {
-    if (Distance == "inner_product" || Distance == "cosine_similarity") {
-        return "similarity=" + Distance;
+TString TVectorWorkloadParams::GetBuildIndexQuery() const {
+    if (IndexType == "None") {
+        return {};
     }
-    return "distance=" + Distance;
+
+    const bool hnsw = AsciiEqualsIgnoreCase(IndexType, "HNSW");
+    const bool similarity = Distance == "inner_product" || Distance == "cosine_similarity";
+    TStringBuilder query;
+    query << "ALTER TABLE `" << GetFullTableName(TableOpts.Name.c_str()) << "`\n";
+    query << "ADD INDEX `" << IndexName << "`\n";
+    query << "GLOBAL USING " << (hnsw ? "hnsw" : "vector_kmeans_tree") << "\n";
+    query << (KmeansTreePrefixed ? "ON (prefix, embedding)\n" : "ON (embedding)\n");
+    if (KmeansTreeCovering) {
+        query << "COVER (id)\n";
+    }
+    query << "WITH (\n";
+    query << "    " << (similarity ? "similarity=" : "distance=") << Distance;
+    // A zero dimension lets the server detect the vector type and dimension
+    // from existing data, such as a dataset imported from S3.
+    if (VectorOpts.VectorDimension) {
+        query << ",\n    vector_type=" << VectorOpts.VectorType;
+        query << ",\n    vector_dimension=" << VectorOpts.VectorDimension;
+    }
+    if (KmeansTreeLevels) {
+        query << ",\n    levels=" << KmeansTreeLevels;
+    }
+    if (KmeansTreeClusters) {
+        query << ",\n    clusters=" << KmeansTreeClusters;
+    }
+    if (hnsw && HnswMinRows) {
+        query << ",\n    min_rows=" << *HnswMinRows;
+    }
+    query << "\n);";
+    return query;
 }
 
 TVector<TString> TVectorWorkloadParams::GetColumns() const {
@@ -139,7 +171,7 @@ void TVectorWorkloadParams::Init() {
             }
             EmbeddingColumn = keyColumns.back();
 
-            // Extract the distance metric from index settings
+            // Both K-means and HNSW expose their vector settings as TKMeansTreeSettings.
             const auto& indexSettings = std::get<NYdb::NTable::TKMeansTreeSettings>(index.GetIndexSettings());
             Metric = indexSettings.Settings.Metric;
             VectorOpts.VectorDimension = indexSettings.Settings.VectorDimension;

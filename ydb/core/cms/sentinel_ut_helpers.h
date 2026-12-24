@@ -124,7 +124,7 @@ public:
     }
 
     void UpdateConfig() {
-        Send(new IEventHandle(Sentinel, TActorId(), new TEvSentinel::TEvUpdateConfig));
+        Send(IEventHandle::Create(Sentinel, TActorId(), NActors::NewEvent<TEvSentinel::TEvUpdateConfig>()));
         TDispatchOptions options;
         options.FinalEvents.emplace_back(TEvSentinel::TEvConfigUpdated::EventType);
         UNIT_ASSERT(DispatchEvents(options));
@@ -163,7 +163,7 @@ public:
             pdisk.SetState(state);
         }
 
-        Send(new IEventHandle(Sentinel, TActorId(), new TEvSentinel::TEvUpdateState));
+        Send(IEventHandle::Create(Sentinel, TActorId(), NActors::NewEvent<TEvSentinel::TEvUpdateState>()));
     }
 
     explicit TTestEnv(ui32 nodeCount, ui32 pdisks, NKikimrCms::TCmsConfig config = {})
@@ -304,7 +304,7 @@ public:
                 .Markers = {NKikimrCms::EMarker::MARKER_DISK_FAULTY},
             });
 
-            Send(new IEventHandle(Sentinel, TActorId(), new TEvSentinel::TEvUpdateHostMarkers(std::move(v))));
+            Send(IEventHandle::Create(Sentinel, TActorId(), NActors::NewEvent<TEvSentinel::TEvUpdateHostMarkers>(std::move(v))));
         } else {
             auto v = TVector<NCms::TEvSentinel::TEvUpdateHostMarkers::THostMarkers>();
             v.push_back({
@@ -312,7 +312,7 @@ public:
                 .Markers = {},
             });
 
-            Send(new IEventHandle(Sentinel, TActorId(), new TEvSentinel::TEvUpdateHostMarkers(std::move(v))));
+            Send(IEventHandle::Create(Sentinel, TActorId(), NActors::NewEvent<TEvSentinel::TEvUpdateHostMarkers>(std::move(v))));
         }
     }
 

@@ -339,7 +339,7 @@ Y_UNIT_TEST_SUITE(UserCountersTest) {
         user->GetDetailedCounters()->APIStatuses.AddError("AccessDeniedException", 2);
         user->GetDetailedCounters()->APIStatuses.AddError("AccessDeniedException1", 4); // unknown
         ++*user->GetTransactionCounters()->TransactionsCount;
-        ++*user->GetTransactionCounters()->QueryTypeCounters[EQueryId::WRITE_MESSAGE_ID].TransactionsFailed;
+        ++*user->GetTransactionCounters()->QueryTypeCounters[EQueryId::SET_QUEUE_ATTRIBUTES_ID].TransactionsFailed;
 
         ++*user->YmqActionCounters[EAction::CreateQueue].Errors;
 
@@ -359,8 +359,8 @@ Y_UNIT_TEST_SUITE(UserCountersTest) {
                                 { "user=my_user/StatusesByType/status_code=Unknown", 4 },
                                 { "user=total/queue=total/TransactionsCount", 1 },
                                 { "user=my_user/queue=total/TransactionsCount", 1 },
-                                { "user=total/queue=total/TransactionsFailedByType/query_type=WRITE_MESSAGE_ID", 1 },
-                                { "user=my_user/queue=total/TransactionsFailedByType/query_type=WRITE_MESSAGE_ID", 1 },
+                                { "user=total/queue=total/TransactionsFailedByType/query_type=SET_QUEUE_ATTRIBUTES_ID", 1 },
+                                { "user=my_user/queue=total/TransactionsFailedByType/query_type=SET_QUEUE_ATTRIBUTES_ID", 1 },
                             });
         AssertCountersAbsent(core,
                              {
@@ -479,7 +479,7 @@ Y_UNIT_TEST_SUITE(QueueCountersTest) {
         ++*queue->YmqActionCounters[EAction::SendMessageBatch].Errors;
         ++*queue->GetDetailedCounters()->ReceiveMessage_KeysInvalidated;
         ++*queue->GetTransactionCounters()->TransactionRetryTimeouts;
-        ++*queue->GetTransactionCounters()->QueryTypeCounters[EQueryId::DELETE_MESSAGE_ID].TransactionsCount;
+        ++*queue->GetTransactionCounters()->QueryTypeCounters[EQueryId::LIST_QUEUES_ID].TransactionsCount;
 
         // path fixer
         auto x = [cloudMode](const TString& path) -> TString {
@@ -506,9 +506,9 @@ Y_UNIT_TEST_SUITE(QueueCountersTest) {
                                 { x("user=my_user/queue=total/TransactionRetryTimeouts"), 1 },
                                 { x("user=my_user/queue=my_queue/TransactionRetryTimeouts"), 1 },
 
-                                { x("user=total/queue=total/TransactionsByType/query_type=DELETE_MESSAGE_ID"), 1 },
-                                { x("user=my_user/queue=total/TransactionsByType/query_type=DELETE_MESSAGE_ID"), 1 },
-                                { x("user=my_user/queue=my_queue/TransactionsByType/query_type=DELETE_MESSAGE_ID"), 1 },
+                                { x("user=total/queue=total/TransactionsByType/query_type=LIST_QUEUES_ID"), 1 },
+                                { x("user=my_user/queue=total/TransactionsByType/query_type=LIST_QUEUES_ID"), 1 },
+                                { x("user=my_user/queue=my_queue/TransactionsByType/query_type=LIST_QUEUES_ID"), 1 },
                             });
         AssertCountersAbsent(core,
                              {

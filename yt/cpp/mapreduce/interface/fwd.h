@@ -5,6 +5,7 @@
 ///
 /// Header containing mostly forward declarations of types.
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/fwd.h>
 
 #include <util/generic/fwd.h>
 #include <util/system/types.h>
@@ -93,6 +94,9 @@ namespace NYT {
 
     struct TConfig;
     using TConfigPtr = ::TIntrusivePtr<TConfig>;
+
+    template <typename T>
+    class TPatchableField;
 
     ////////////////////////////////////////////////////////////////////////////////
     // cypress.h
@@ -229,14 +233,6 @@ namespace NYT {
 
     class IBlobTableReader;
     using IBlobTableReaderPtr = ::TIntrusivePtr<IBlobTableReader>;
-
-    class TRawTableReader;
-
-    using TRawTableReaderPtr = ::TIntrusivePtr<TRawTableReader>;
-
-    class TRawTableWriter;
-
-    using TRawTableWriterPtr = ::TIntrusivePtr<TRawTableWriter>;
 
     template <class T, class = void>
     class TTableReader;

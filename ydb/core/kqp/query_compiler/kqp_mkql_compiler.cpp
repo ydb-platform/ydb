@@ -9,6 +9,7 @@
 #include <ydb/library/yql/providers/dq/expr_nodes/dqs_expr_nodes.h>
 #include <yql/essentials/core/dq_integration/yql_dq_integration.h>
 #include <ydb/library/yql/dq/comp_nodes/type_utils.h>
+#include <ydb/library/yql/dq/type_ann/dq_native_aggregation.h>
 #include <yql/essentials/minikql/mkql_node_builder.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <type_traits>
@@ -507,6 +508,10 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
 
     compiler->AddCallable(TDqPhyHashCombine::CallableName(), [&ctx](const TExprNode& node, TMkqlBuildContext& buildCtx) {
         TDqPhyHashCombine hc(&node);
+        TDqNativeAggregationParams native;
+        TString metadataError;
+        YQL_ENSURE(NDq::ParseNativeAggregationMetadata(node, native, metadataError), "" << metadataError);
+        native = NDq::FilterNativeAggregations(node, native);
         const auto flow = MkqlBuildExpr(*node.Child(0U), buildCtx);
         i64 memLimit = 0LL;
         const bool isAggregate = !TryFromString<i64>(node.Child(1U)->Content(), memLimit);
@@ -530,9 +535,9 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
         if (isAggregate) {
             const auto initLambda = node.Child(3U);
             const bool isStatePersistable = initLambda->GetTypeAnn()->IsPersistable();
-            return ctx.PgmBuilder().DqHashAggregate(flow, isStatePersistable, keyExtractor, init, update, finish);
+            return ctx.PgmBuilder().DqHashAggregate(flow, isStatePersistable, keyExtractor, init, update, finish, native);
         } else {
-            return ctx.PgmBuilder().DqHashCombine(flow, memLimit, keyExtractor, init, update, finish);
+            return ctx.PgmBuilder().DqHashCombine(flow, memLimit, keyExtractor, init, update, finish, native);
         }
     });
 

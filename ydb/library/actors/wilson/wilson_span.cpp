@@ -106,7 +106,7 @@ namespace NWilson {
 
     void TSpan::Send() {
         if (Data->ActorSystem) {
-            Data->ActorSystem->Send(new IEventHandle(MakeWilsonUploaderId(), {}, new TEvWilson(&Data->Span)));
+            Data->ActorSystem->Send(IEventHandle::Create(MakeWilsonUploaderId(), {}, NActors::NewEvent<TEvWilson>(&Data->Span)));
         }
         Data->Sent = true;
     }

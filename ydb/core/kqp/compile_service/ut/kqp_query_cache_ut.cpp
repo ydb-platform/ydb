@@ -1,3 +1,4 @@
+#include <ydb/core/base/counters.h>
 #include <ydb/core/kqp/ut/common/kqp_compile_cache_helpers.h>
 #include <ydb/core/kqp/common/kqp_table_signature.h>
 #include <ydb/core/kqp/compile_service/kqp_compile_service.h>
@@ -176,7 +177,8 @@ struct TLookupFixture {
     }
 
     TKqpLogRuntime Runtime;
-    TIntrusivePtr<TKqpCounters> Counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>());
+    ::NMonitoring::TDynamicCounterPtr Root = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+    TIntrusivePtr<TKqpCounters> Counters = MakeIntrusive<TKqpCounters>(Root);
 };
 
 } // namespace
@@ -205,6 +207,24 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
         column.SetNotNullInProgress = true;
         const auto settingNotNull = signature();
         UNIT_ASSERT(settingNotNull != ready && settingNotNull != building);
+    }
+
+    Y_UNIT_TEST_TWIN(LookupCountersHaveOneOwner, V2) {
+        TClockFixture clock;
+        TLookupFixture lookup;
+        // Give the caller and cache different counters so a hit attributed to the wrong one is visible.
+        auto root = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        auto counters = MakeIntrusive<TKqpCounters>(root);
+        auto cache = CreateKqpQueryCache(V2, 1, TDuration::Zero(), counters);
+        cache->Publish(MakeResult("p", "SELECT 1"), {.OnMiss = ECacheMissPolicy::Insert});
+        UNIT_ASSERT(lookup.ByText(*cache, "SELECT 1", "user@builtin").GetPlan());
+        const auto hits = [](const auto& group) {
+            return GetServiceCounters(group, "ydb")->GetNamedCounter("name", "table.query.compilation.cache_hits", true)->Val();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(hits(root), V2 ? 1 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(hits(lookup.Root), V2 ? 0 : 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheSize->Val(), V2 ? 1 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(lookup.Counters->CompileQueryCacheSize->Val(), V2 ? 0 : 1);
     }
 
     Y_UNIT_TEST_TWIN(EntriesAndIndexes, V2) {
@@ -713,11 +733,17 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         UNIT_ASSERT(!cache->LookupByUid("b", false)); // lazy expiry
         check(0, 0);
         UNIT_ASSERT_VALUES_EQUAL(cache->EraseExpiredQueries(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheEvicted->Val(), 2);
         check(0, 0);
+        cache->Publish(a, {.OnMiss = ECacheMissPolicy::Insert});
+        cache->Publish(MakeResult("c", "SELECT 3"), {.OnMiss = ECacheMissPolicy::Insert});
         cache->Publish(b, {.PreCboGraph = MakePreCboGraph(10), .OnMiss = ECacheMissPolicy::Insert});
+        UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheEvicted->Val(), 3);
+        UNIT_ASSERT(cache->EraseByUid("c"));
         check(1, 10);
         cache->Clear();
         check(0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheEvicted->Val(), 3);
     }
 
     // Snapshots have their own byte budget: one that does not fit is stored as its plan.

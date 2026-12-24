@@ -452,6 +452,7 @@ struct TEvBlobStorage {
         EvSyncerTailRead,
         EvSyncerTailFragment,
         EvSyncerTailSpoolError,
+        EvPeerSyncedForGeneration,
 
         EvYardInitResult = EvPut + 9 * 512,                     /// 268 636 672
         EvLogResult,
@@ -536,6 +537,7 @@ struct TEvBlobStorage {
         EvDrainFullSyncTail,
         EvCancelFullSyncJob,
         EvAdoptFullSyncTail,
+        EvSyncerFullSyncQuorumReady,
 
         // internal proxy interface
         EvUnusedLocal1 = EvPut + 10 * 512, // Not used.    /// 268 637 184
@@ -1162,6 +1164,7 @@ struct TEvBlobStorage {
             , ReplicationTarget(origin.ReplicationTarget)
             , ReplicationQueues(origin.ReplicationQueues)
             , Decommission(origin.Decommission)
+            , DoNotReportIndexRestoreGetMissingBlobs(origin.DoNotReportIndexRestoreGetMissingBlobs)
             , ReaderTabletData(origin.ReaderTabletData)
             , ForceBlockTabletData(origin.ForceBlockTabletData)
         {

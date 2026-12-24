@@ -30,6 +30,18 @@ do {                            \
 
 Y_UNIT_TEST_SUITE(TDSProxyGetTest) {
 
+Y_UNIT_TEST(CloneKeepsIndexRestoreMissingBlobReportingFlag) {
+    for (const bool suppressReport : {false, true}) {
+        const TLogoBlobID id(1, 1, 1, 0, 4, 1);
+        TEvBlobStorage::TEvGet request(id, 0, 4, TInstant::Max(),
+            NKikimrBlobStorage::FastRead, true, true);
+        request.DoNotReportIndexRestoreGetMissingBlobs = suppressReport;
+
+        const TEvBlobStorage::TEvGet clone(TEvBlobStorage::CloneEventPolicy, request);
+        UNIT_ASSERT_VALUES_EQUAL(clone.DoNotReportIndexRestoreGetMissingBlobs, suppressReport);
+    }
+}
+
 Y_UNIT_TEST(Mirror3dcBatchGetKeepsPerBlobErrors) {
     for (bool mustRestore : {false, true}) {
         for (const auto [phantomCheck, errorMask] : {std::pair{false, 1u}, {false, 7u}, {true, 1u}, {true, 7u}}) {

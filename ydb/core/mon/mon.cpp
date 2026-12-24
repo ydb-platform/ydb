@@ -229,7 +229,8 @@ IEventHandle* GetRequestAuthAndCheckHandle(
     const TString& database,
     const TString& ticket,
     TString peerName,
-    TString requestId)
+    TString requestId,
+    TString clientCertificate)
 {
     if (requestId.empty()) {
         requestId = CreateGuidAsString();
@@ -248,7 +249,8 @@ IEventHandle* GetRequestAuthAndCheckHandle(
             owner,
             NGRpcService::TAuditMode::Modifying(NGRpcService::TAuditMode::TLogClassConfig::ClusterAdmin),
             std::move(peerName),
-            std::move(requestId)),
+            std::move(requestId),
+            std::move(clientCertificate)),
         IEventHandle::FlagTrackDelivery
     );
 }
@@ -264,11 +266,11 @@ NActors::IEventHandle* SelectAuthorizationScheme(
     TStringBuf authorization = headers["Authorization"];
     TString requestId(headers["x-request-id"]);
     if (!authorization.empty()) {
-        return GetRequestAuthAndCheckHandle(owner, database, TString(authorization), NMonitoring::NAudit::ExtractRemoteAddress(request), requestId);
+        return GetRequestAuthAndCheckHandle(owner, database, TString(authorization), NMonitoring::NAudit::ExtractRemoteAddress(request), requestId, /* clientCertificate */ {});
     } else if (!ydbSessionId.empty()) {
-        return GetRequestAuthAndCheckHandle(owner, database, TString("Login ") + TString(ydbSessionId), NMonitoring::NAudit::ExtractRemoteAddress(request), requestId);
+        return GetRequestAuthAndCheckHandle(owner, database, TString("Login ") + TString(ydbSessionId), NMonitoring::NAudit::ExtractRemoteAddress(request), requestId, /* clientCertificate */ {});
     } else if (!request->MTlsClientCertificate.empty()) {
-        return GetRequestAuthAndCheckHandle(owner, database, request->MTlsClientCertificate, NMonitoring::NAudit::ExtractRemoteAddress(request), requestId);
+        return GetRequestAuthAndCheckHandle(owner, database, /* ticket */ {}, NMonitoring::NAudit::ExtractRemoteAddress(request), requestId, request->MTlsClientCertificate);
     } else {
         return nullptr;
     }
@@ -359,9 +361,10 @@ NActors::IEventHandle* TMon::DefaultAuthorizer(const NActors::TActorId& owner, N
     return GetRequestAuthAndCheckHandle(
         owner,
         event->Database,
-        "",
+        /* ticket */ {},
         NMonitoring::NAudit::ExtractRemoteAddress(request),
-        TString(NHttp::THeaders(request->Headers)["x-request-id"]));
+        TString(NHttp::THeaders(request->Headers)["x-request-id"]),
+        /* clientCertificate */ {});
 }
 
 // compatibility layer

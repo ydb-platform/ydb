@@ -42,7 +42,7 @@ TKikimrSettings RemoteTaskSettings(ui32 channelVersion) {
 
 TActorId StartDistributedCount(TTestActorRuntime& runtime) {
     auto edge = runtime.AllocateEdgeActor();
-    auto query = MakeHolder<TEvKqp::TEvQueryRequest>();
+    auto query = THolder(NActors::NewEvent<TEvKqp::TEvQueryRequest>());
     ActorIdToProto(edge, query->Record.MutableRequestActorId());
     auto& request = *query->Record.MutableRequest();
     request.SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
@@ -184,6 +184,89 @@ void TestLateRemoteTaskStart(ui32 channelVersion, ELateRemoteTaskStart outcome) 
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpExecuter) {
+
+    Y_UNIT_TEST_TWIN(ExecuteSharedStageProgram, SourceRead) {
+        auto settings = RemoteTaskSettings(2);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableKqpStageProgramSharing(true);
+        auto* service = settings.AppConfig.MutableTableServiceConfig();
+        service->SetEnableKqpScanQuerySourceRead(SourceRead);
+        service->MutableAggregationConfig()->SetDSScanMinimalThreads(4);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+
+        // A successful query alone would also pass if the optimizer selected a
+        // single task or moved the parameter to an unrelated stage.
+        bool sharedRead = false;
+        const auto observer = runtime.AddObserver<TEvKqpNode::TEvStartKqpTasksRequest>([&](auto& ev) {
+            if (ev->Sender.NodeId() == ev->GetRecipientRewrite().NodeId()) {
+                return;
+            }
+            const NKikimrKqp::TEvStartKqpTasksRequest& request = ev->Get()->Record;
+            for (const auto& [stageId, shared] : request.GetStagePrograms()) {
+                if (shared.GetParameters().empty() || shared.GetProgram().GetRaw().empty()) {
+                    continue;
+                }
+                size_t readers = 0;
+                for (const auto& task : request.GetTasks()) {
+                    if (task.GetStageId() != stageId) {
+                        continue;
+                    }
+                    UNIT_ASSERT(!task.HasProgram());
+                    UNIT_ASSERT(task.GetParameters().empty());
+                    if (SourceRead) {
+                        for (const auto& input : task.GetInputs()) {
+                            if (input.GetSource().GetSettings().Is<NKikimrTxDataShard::TKqpReadRangesSourceSettings>()) {
+                                ++readers;
+                                break;
+                            }
+                        }
+                    } else if (task.GetMeta().Is<NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta>()) {
+                        ++readers;
+                    }
+                }
+                sharedRead |= readers >= 2;
+            }
+        });
+
+        const auto edge = runtime.AllocateEdgeActor();
+        auto query = MakeHolder<TEvKqp::TEvQueryRequest>();
+        ActorIdToProto(edge, query->Record.MutableRequestActorId());
+        auto& request = *query->Record.MutableRequest();
+        request.SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
+        request.SetType(NKikimrKqp::QUERY_TYPE_SQL_SCAN);
+        request.SetDatabase("/Root");
+        request.SetQuery(R"(
+            DECLARE $x AS Uint64;
+            SELECT COUNT(*), COALESCE(SUM(Key + $x), 0ul)
+            FROM `/Root/EightShard` WHERE Key >= $x;
+        )");
+        auto& x = (*request.MutableYdbParameters())["$x"];
+        x.mutable_type()->set_type_id(Ydb::Type::UINT64);
+        x.mutable_value()->set_uint64_value(102);
+        NDataShard::NKqpHelpers::SendRequest(runtime, edge, std::move(query));
+
+        size_t rows = 0;
+        while (true) {
+            TAutoPtr<IEventHandle> handle;
+            auto [reply, data] = runtime.GrabEdgeEventsRethrow<TEvKqp::TEvQueryResponse, TEvKqpExecuter::TEvStreamData>(
+                handle, TDuration::Seconds(10));
+            if (reply) {
+                UNIT_ASSERT_VALUES_EQUAL_C(reply->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS, reply->Record.DebugString());
+                break;
+            }
+            UNIT_ASSERT(data);
+            for (const auto& row : data->Record.resultset().rows()) {
+                ++rows;
+                UNIT_ASSERT_VALUES_EQUAL(row.items(0).uint64_value(), 23u);
+                UNIT_ASSERT_VALUES_EQUAL(row.items(1).uint64_value(), 13093u);
+            }
+            auto ack = MakeHolder<TEvKqpExecuter::TEvStreamDataAck>(data->Record.GetSeqNo(), data->Record.GetChannelId());
+            ack->Record.SetFreeSpace(1_MB);
+            runtime.Send(new IEventHandle(handle->Sender, edge, ack.Release()));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(rows, 1u);
+        UNIT_ASSERT_C(sharedRead, "Expected multiple remote readers sharing a parameterized stage, SourceRead=" << SourceRead);
+    }
 
     Y_UNIT_TEST_TWIN(LateRemoteTaskComputeStateDuringShutdown, ChannelsV2) {
         TestLateRemoteTaskStart(ChannelsV2 ? 2 : 1, ELateRemoteTaskStart::ComputeState);

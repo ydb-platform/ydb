@@ -2,9 +2,6 @@
 
 #include "arrow_columnar_converter.h"
 #include "arrow_conversion.h"
-#include "arrow_metadata_constants.h"
-
-#include <yt/yt/core/yson/pull_parser.h>
 
 #include <yt/yt/client/formats/parser.h>
 
@@ -13,12 +10,16 @@
 #include <yt/yt/client/table_client/schema.h>
 #include <yt/yt/client/table_client/table_consumer.h>
 #include <yt/yt/client/table_client/unversioned_row.h>
-#include <yt/yt/client/table_client/value_consumer.h>
 #include <yt/yt/client/table_client/validate_logical_type.h>
+#include <yt/yt/client/table_client/value_consumer.h>
+
+#include <yt/yt/library/arrow_metadata/constants.h>
 
 #include <yt/yt/library/decimal/decimal.h>
 
 #include <yt/yt/library/tz_types/tz_types.h>
+
+#include <yt/yt/core/yson/pull_parser.h>
 
 #include <library/cpp/yt/memory/chunked_output_stream.h>
 
@@ -40,6 +41,7 @@
 
 namespace NYT::NFormats {
 
+using namespace NArrow;
 using namespace NArrowConversion;
 using namespace NDecimal;
 using namespace NTableClient;

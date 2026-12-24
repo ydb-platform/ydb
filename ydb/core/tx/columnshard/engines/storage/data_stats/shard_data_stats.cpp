@@ -125,6 +125,20 @@ void TShardDataStats::CommitInsertedPortionOnExecute(const NOlap::TPortionInfo& 
     }
 }
 
+void TShardDataStats::TruncateTableOnExecute(const TInternalPathId pathId) {
+    if (auto it = Granules.find(pathId); it != Granules.end()) {
+        it->second.MoveActiveToRemoved(Total);
+    }
+    if (auto it = Essentials.find(pathId); it != Essentials.end()) {
+        for (auto& [storageId, stats] : it->second) {
+            if (stats.GetRows()) {
+                stats.ClearRows();
+                StorageStatsToPersist.emplace(pathId, storageId);
+            }
+        }
+    }
+}
+
 void TShardDataStats::AddPortionOnLoad(const std::shared_ptr<NOlap::TPortionInfo>& portion) {
     const auto group = GetPortionGroup(*portion);
     AddToGroup(*portion, group);
@@ -231,8 +245,9 @@ void TShardDataStats::RecalculateEssentials(NOlap::IDbWrapper& db) {
 
 void TShardDataStats::DoAddPortionOnComplete(const std::shared_ptr<NOlap::TPortionInfo>& portion) {
     SchemaVersionsInUse[portion->GetSchemaVersionVerified()].Inc();
-    PortionsMetadataRamBytes += portion->GetMetadataMemorySize();
-    Counters.OnIndexMetadataUsageBytes(AllShardsPortionsMetadataRamBytes.Add(portion->GetMetadataMemorySize()));
+    const auto bytes = portion->GetMetadataMemorySize();
+    PortionsMetadataRamBytes += bytes;
+    Counters.OnIndexMetadataUsageBytes(AllShardsPortionsMetadataRamBytes.Add(bytes));
     if (portion->IsCommitted()) {
         PortionSizeHistograms.OnNewPortion(portion);
     }
@@ -246,9 +261,10 @@ void TShardDataStats::DoRemovePortionOnComplete(const std::shared_ptr<NOlap::TPo
     if (schemaVersion->second.Dec() == 0) {
         SchemaVersionsInUse.erase(schemaVersion);
     }
-    PortionsMetadataRamBytes -= portion->GetMetadataMemorySize();
+    const auto bytes = portion->GetMetadataMemorySize();
+    PortionsMetadataRamBytes -= bytes;
     YDB_LOG_VERIFY(PortionsMetadataRamBytes >= 0);
-    Counters.OnIndexMetadataUsageBytes(AllShardsPortionsMetadataRamBytes.Sub(portion->GetMetadataMemorySize()));
+    Counters.OnIndexMetadataUsageBytes(AllShardsPortionsMetadataRamBytes.Sub(bytes));
     if (group != EPortionGroup::Uncommitted) {
         PortionSizeHistograms.OnDropPortion(portion);
     }

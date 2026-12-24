@@ -342,9 +342,9 @@ message TEvReadPersistentBufferResult {
     uint64 VChunkIndex = 4;
     uint32 OffsetInBytes = 5;
     uint32 SizeInBytes = 6;
-    // Same raw XXH3_64(data) per MinSectorSize block of ReadResult payload as
-    // TEvWritePersistentBuffer.Checksums, no identity/salt mixed in. Successful writes always store
-    // checksums, so a successful read of a live record returns exactly one value per aligned block.
+    // Stored raw XXH3_64(data) per MinSectorSize block of the ReadResult payload, in the same
+    // format as TEvWritePersistentBuffer.Checksums. Returned when DDisk checksums are enabled
+    // and the record stores payload checksums. Otherwise empty, even on a successful read.
     // Forwarded verbatim by TWritePersistentBuffersRequestActor when re-replicating a record via
     // TEvReadThenWritePersistentBuffers.
     repeated fixed64 Checksums = 7;

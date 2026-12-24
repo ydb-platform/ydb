@@ -34,6 +34,15 @@ ui64 TLockFeatures::GetTxId() const {
     return TxId;
 }
 
+bool TLockFeatures::HasReadLockForTable(const TSchemeShardLocalPathId pathId) const {
+    for (const auto& event : Events) {
+        if (event->GetPathId().GetSchemeShardLocalPathId() == pathId) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool TOperationsManager::Load(NTabletFlatExecutor::TTransactionContext& txc) {
     NIceDb::TNiceDb db(txc.DB);
     {
@@ -161,21 +170,23 @@ void TOperationsManager::BreakConflictingTxs(const ui64 lockId) {
     BreakConflictingTxs(lock);
 }
 
+void TOperationsManager::BreakReadLocksForTable(const TSchemeShardLocalPathId pathId) {
+    for (auto& [_, lock] : LockFeatures) {
+        if (!lock.IsBroken() && !lock.IsAborting() && lock.HasReadLockForTable(pathId)) {
+            lock.SetBroken();
+        }
+    }
+}
+
 void TOperationsManager::BreakUnplannedLocksForTable(TColumnShard& owner, const TSchemeShardLocalPathId pathId) {
     for (auto& [lockId, lock] : LockFeatures) {
         // An abort is already cleaning up this lock.
         if (lock.IsAborting()) {
             continue;
         }
-        const auto matchesPath = [&](const TUnifiedPathId& operationPathId) {
-            return operationPathId.SchemeShardLocalPathId == pathId;
-        };
-        bool matches = false;
+        bool matches = lock.HasReadLockForTable(pathId);
         for (const auto& operation : lock.GetWriteOperations()) {
-            matches |= matchesPath(operation->GetPathId());
-        }
-        for (const auto& event : lock.GetEvents()) {
-            matches |= matchesPath(event.GetObjectVerified().GetPathId());
+            matches |= operation->GetPathId().GetSchemeShardLocalPathId() == pathId;
         }
         if (!matches) {
             continue;

@@ -106,7 +106,7 @@ namespace NKikimr::NBsController {
     void TBlobStorageController::TConsoleInteraction::MakeGetBlock() {
         YDB_LOG_DEBUG("Issuing GetBlock for BSC",
             {"marker", "BSC34"});
-        auto ev = std::make_unique<TEvBlobStorage::TEvGetBlock>(Self.TabletID(), TInstant::Max());
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGetBlock>(Self.TabletID(), TInstant::Max());
         auto bsProxyEv = CreateEventForBSProxy(Self.SelfId(), Self.Info()->GroupFor(0, Self.Executor()->Generation()),
             ev.release(), 0);
         TActivationContext::Schedule(GetBlockBackoff.Next(), bsProxyEv);

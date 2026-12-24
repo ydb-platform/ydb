@@ -1,4 +1,5 @@
 #include "common.h"
+#include "pending_commit_checkpoint_proxy.h"
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/fq/libs/checkpoint_storage/proto/graph_description.pb.h>
@@ -276,13 +277,13 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         });
     }
 
-    void WaitForDeferredWriteAck(TStreamingTestFixture & fixture) {
+    void WaitForDeferredWriteAck(TStreamingTestFixture & fixture, i64 minUnpublishedBytes = 1) {
         // Registration precedes the write. Only the deferred sink contributes unpublished bytes.
         const auto sink = fixture.GetCounters()->GetSubgroup("subsystem", "DqSinkTracker")->GetSubgroup("sink", "PqSink");
         const auto unpublished = sink->GetCounter("DeferredPublication/UnpublishedDataSize");
         const auto inFlyData = sink->GetCounter("InFlyData");
         WaitFor(TStreamingTestFixture::TEST_OPERATION_TIMEOUT, "deferred write acknowledgement", [&] {
-            return unpublished->Val() > 0 && inFlyData->Val() == 0;
+            return unpublished->Val() >= minUnpublishedBytes && inFlyData->Val() == 0;
         });
     }
 
@@ -1231,6 +1232,132 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
             ReadTopicMessages(firstOutputTopicName, { "A-2025-08-25T00:00:00.000000Z-1", "A-2025-08-26T00:00:00.000000Z-1",
                                                         "B-2025-08-26T00:00:00.000000Z-1" }, dispositionFirst, /* sort */ true, LocalTopics);
         }
+    }
+
+    Y_UNIT_TEST_TWIN_F(RecoverPartiallyPublishedCheckpoint, PublishLocalFirst, TStreamingWithSchemaSecretsTestFixture) {
+        InternalInitFederatedQuerySetupFactory = true;
+        auto& flags = *SetupAppConfig().MutableFeatureFlags();
+        flags.SetEnableExactlyOnceTopicsWriting(true);
+        flags.SetEnableTopicDeferredPublish(true);
+        flags.SetEnableStreamingQueriesCounters(false);
+
+        ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
+        const auto externalOutput = MakeExternalName("externalOutput");
+        CreateScopedTopicExt("inputTopic", std::nullopt, /* local */ true);
+        CreateScopedTopicExt("localOutput", std::nullopt, /* local */ true);
+        CreateScopedTopic(externalOutput);
+        CreatePqSourceBasicAuth("pqSource", /* useSchemaSecrets */ true);
+        const auto localClient = GetDeferredPublishClient(/* local */ true, BUILTIN_ACL_ROOT);
+        const auto externalClient =
+            GetDeferredPublishClient(/* local */ false, "", NYdb::CreateLoginCredentialsProviderFactory({ .User = "root", .Password = "1234" }));
+
+        const auto resumeCheckpoints = BlockCheckpointCreation();
+        TScopedPendingCommitCheckpointProxy checkpoints(GetRuntime());
+        const auto queryName = MakeExternalName("partialPublish");
+        ExecQuery(fmt::format(R"(
+            CREATE STREAMING QUERY `{query_name}` WITH (CHECKPOINT_INTERVAL = "PT1S") AS DO BEGIN
+                $data = SELECT Data FROM inputTopic;
+                INSERT INTO localOutput WITH (DELIVERY_GUARANTEE = "exactly_once") SELECT Data FROM $data;
+                INSERT INTO pqSource.`{external_output}` WITH (DELIVERY_GUARANTEE = "exactly_once") SELECT Data FROM $data;
+            END DO;)", "query_name"_a = queryName, "external_output"_a = externalOutput));
+        const auto checkpointId = GetStreamingQueryCheckpointId(queryName);
+        const std::vector<std::string> batch(/* count */ 2, "same");
+        const auto batchBytes = batch.size() * batch.front().size();
+        WriteTopicMessages("inputTopic", batch, /* partition */ 0, /* local */ true);
+        WaitForPublicationWrites(/* count */ 1, queryName, *localClient);
+        WaitForPublicationWrites(/* count */ 1, queryName, *externalClient);
+        WaitForDeferredWriteAck(*this, 2 * batchBytes);
+        resumeCheckpoints();
+        WaitFor(TEST_OPERATION_TIMEOUT, "persisted PendingCommit checkpoint", [&] {
+            return checkpoints.State->Stored.load() == 1;
+        });
+        UNIT_ASSERT(!checkpoints.State->Failed.load());
+        EnsureTopicEndOffset("localOutput", /* endOffset */ 0, /* local */ true);
+        EnsureTopicEndOffset(externalOutput, /* endOffset */ 0);
+
+        const auto savedLocal = ValidatePublicationsCount(/* count */ 1, queryName, *localClient).front().IntPublicationId;
+        const auto savedExternal = ValidatePublicationsCount(/* count */ 1, queryName, *externalClient).front().IntPublicationId;
+
+        // This write is outside the saved checkpoint and must be replayed under a new publication.
+        const std::string replayed = "replayed";
+        WriteTopicMessage("inputTopic", replayed, /* partition */ 0, /* local */ true);
+        const auto waitForNextPublication = [&](TDeferredPublishClient& client, ui64 saved) {
+            WaitForPublicationWrites(/* count */ 2, queryName, client);
+            const auto publications = ValidatePublicationsCount(/* count */ 2, queryName, client);
+            return publications.front().IntPublicationId == saved ? publications.back().IntPublicationId : publications.front().IntPublicationId;
+        };
+        const auto staleLocal = waitForNextPublication(*localClient, savedLocal);
+        const auto staleExternal = waitForNextPublication(*externalClient, savedExternal);
+        WaitForDeferredWriteAck(*this, 2 * (batchBytes + replayed.size()));
+
+        // Simulate one successful publish whose acknowledgement never reached the coordinator.
+        CommitPublication(PublishLocalFirst ? savedLocal : savedExternal, PublishLocalFirst ? *localClient : *externalClient);
+        EnsureTopicEndOffset("localOutput", PublishLocalFirst ? batch.size() : 0, /* local */ true);
+        EnsureTopicEndOffset(externalOutput, PublishLocalFirst ? 0 : batch.size());
+
+        ExecQuery(fmt::format("ALTER STREAMING QUERY `{query_name}` SET (RUN = FALSE);", "query_name"_a = queryName));
+        ExecQuery(fmt::format("ALTER STREAMING QUERY `{query_name}` SET (RUN = TRUE);", "query_name"_a = queryName));
+        WaitFor(TEST_OPERATION_TIMEOUT, "restored checkpoint recommitted by new coordinator", [&] {
+            return checkpoints.State->Restored.load() && checkpoints.State->Recommitted.load();
+        });
+        WaitForPublicationWrites(/* count */ 1, queryName, *localClient, staleLocal);
+        WaitForPublicationWrites(/* count */ 1, queryName, *externalClient, staleExternal);
+        ValidatePublicationsCount(/* count */ 1, queryName, *localClient);
+        ValidatePublicationsCount(/* count */ 1, queryName, *externalClient);
+        ReadTopicMessages("localOutput", batch, TInstant::Zero(), /* sort */ false, /* local */ true);
+        ReadTopicMessages(externalOutput, batch, TInstant::Zero());
+
+        WriteTopicMessage("inputTopic", "after", /* partition */ 0, /* local */ true);
+        checkpoints.ResumeCommit();
+        checkpoints.ResumeCreation();
+        WaitCheckpointUpdate(checkpointId);
+        const std::vector<std::string> expected = { "same", "same", replayed, "after" };
+        ReadTopicMessages("localOutput", expected, TInstant::Zero(), /* sort */ false, /* local */ true);
+        ReadTopicMessages(externalOutput, expected, TInstant::Zero());
+        ValidatePublicationsCount(/* count */ 0, queryName, *localClient);
+        ValidatePublicationsCount(/* count */ 0, queryName, *externalClient);
+        ExecQuery(fmt::format("DROP STREAMING QUERY `{query_name}`;", "query_name"_a = queryName));
+    }
+
+    Y_UNIT_TEST_TWIN_F(ExactlyOnceReadFromWithPendingWrite, Latest, TStreamingTestFixture) {
+        InternalInitFederatedQuerySetupFactory = true;
+        auto& flags = *SetupAppConfig().MutableFeatureFlags();
+        flags.SetEnableExactlyOnceTopicsWriting(true);
+        flags.SetEnableTopicDeferredPublish(true);
+        flags.SetEnableStreamingQueriesCounters(false);
+        flags.SetEnableStreamingQueryReadFrom(true);
+        flags.SetEnableStreamingQueryDisposition(false);
+
+        ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
+        CreateScopedTopicExt("inputTopic", std::nullopt, /* local */ true);
+        CreateScopedTopicExt("outputTopic", std::nullopt, /* local */ true);
+        const auto client = GetDeferredPublishClient(/* local */ true, BUILTIN_ACL_ROOT);
+        ExecQuery(R"(
+            CREATE STREAMING QUERY rewindQuery WITH (CHECKPOINT_INTERVAL = "PT1S") AS DO BEGIN
+                INSERT INTO outputTopic WITH (DELIVERY_GUARANTEE = "exactly_once") SELECT Data FROM inputTopic;
+            END DO;)");
+        const auto checkpointId = GetStreamingQueryCheckpointId("rewindQuery");
+        WriteTopicMessage("inputTopic", "committed", /* partition */ 0, /* local */ true);
+        ReadTopicMessage("outputTopic", "committed", TInstant::Zero(), /* local */ true);
+        WaitCheckpointUpdate(checkpointId);
+
+        ExecQuery(R"(ALTER STREAMING QUERY rewindQuery SET (CHECKPOINT_INTERVAL = "PT1H");)");
+        WriteTopicMessage("inputTopic", "pending", /* partition */ 0, /* local */ true);
+        WaitForPublicationWrites(/* count */ 1, "rewindQuery", *client);
+        WaitForDeferredWriteAck(*this);
+        EnsureTopicEndOffset("outputTopic", /* endOffset */ 1, /* local */ true);
+
+        ExecQuery(fmt::format(R"(ALTER STREAMING QUERY rewindQuery SET (READ_FROM = {position}, CHECKPOINT_INTERVAL = "PT1S");)",
+            "position"_a = Latest ? "LATEST" : "EARLIEST"));
+        WaitCheckpointUpdate(checkpointId);
+        WriteTopicMessage("inputTopic", "live", /* partition */ 0, /* local */ true);
+        const std::vector<std::string> expected =
+            Latest ? std::vector<std::string>{ "committed", "live" } : std::vector<std::string>{ "committed", "committed", "pending", "live" };
+        ReadTopicMessages("outputTopic", expected, TInstant::Zero(), /* sort */ false, /* local */ true);
+        WaitCheckpointUpdate(checkpointId);
+        EnsureTopicEndOffset("outputTopic", expected.size(), /* local */ true);
+        ValidatePublicationsCount(/* count */ 0, "rewindQuery", *client);
+        ExecQuery("DROP STREAMING QUERY rewindQuery;");
     }
 
     Y_UNIT_TEST_F(RecoveryStreamingQueryWithExactlyOnceWriting, TStreamingWithSchemaSecretsTestFixture) {

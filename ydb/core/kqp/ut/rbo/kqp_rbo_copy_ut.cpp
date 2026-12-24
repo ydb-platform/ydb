@@ -186,7 +186,7 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
         }
     }
 
-    Y_UNIT_TEST(CopiesSecondaryOnlyPortWithoutMergingItsNamespaceWithTheProducer) {
+    Y_UNIT_TEST(CopiesSecondaryReplicateOutputWithoutMergingItsNamespaceWithTheProducer) {
         TIdTestContext f;
         const auto source = f.Id("Key");
         auto hub = TReplicate::Create(f.Read({source}), f.Pos, f.Props.InfoUnitRegistry);
@@ -199,12 +199,12 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
         auto copy = retained->Copy(root->PlanProps.InfoUnitRegistry, renames);
         UNIT_ASSERT(copy);
         AssertFreshGraph(*retained, *copy, root->PlanProps);
-        auto& port = CastOperator<TOpReplicate>(*copy);
-        UNIT_ASSERT_VALUES_EQUAL(port.GetIndex(), retained->GetIndex());
-        UNIT_ASSERT(!port.IsPrimary());
-        UNIT_ASSERT(port.GetOutputIUs() == TUnorderedIUs{renames.At(result)});
-        UNIT_ASSERT(port.GetInput()->GetOutputIUs() == TUnorderedIUs{renames.At(source)});
-        UNIT_ASSERT_VALUES_EQUAL(port.GetRebindings().At(renames.At(source)), renames.At(result));
+        auto& replicateOutput = CastOperator<TOpReplicate>(*copy);
+        UNIT_ASSERT_VALUES_EQUAL(replicateOutput.GetIndex(), retained->GetIndex());
+        UNIT_ASSERT(!replicateOutput.IsPrimary());
+        UNIT_ASSERT(replicateOutput.GetOutputIUs() == TUnorderedIUs{renames.At(result)});
+        UNIT_ASSERT(replicateOutput.GetInput()->GetOutputIUs() == TUnorderedIUs{renames.At(source)});
+        UNIT_ASSERT_VALUES_EQUAL(replicateOutput.GetRebindings().At(renames.At(source)), renames.At(result));
         UNIT_ASSERT(renames.At(source) != renames.At(result));
         UNIT_ASSERT_VALUES_EQUAL(root->PlanToString(f.ExprCtx), before);
     }

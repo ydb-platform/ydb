@@ -1,5 +1,6 @@
 #include "histogram_borders.h"
 
+#include <util/generic/size_literals.h>
 #include <util/string/cast.h>
 
 namespace NKikimr::NColumnShard {
@@ -46,5 +47,29 @@ const std::set<i64> THistorgamBorders::PortionWidthBorders = [] {
     }
     return result;
 }();
+
+NMonitoring::IHistogramCollectorPtr THistorgamBorders::TaskCountHistogram() {
+    NMonitoring::TBucketBounds bounds;
+    for (ui32 i = 1; i <= 8; ++i) {
+        bounds.push_back(i);
+    }
+    // Every base is a power of two, so its 1.25 and 1.5 are whole numbers too.
+    for (ui64 base = 8; base < 16384; base *= 2) {
+        bounds.push_back(double(base + base / 4));
+        bounds.push_back(double(base + base / 2));
+        bounds.push_back(double(base * 2));
+    }
+    return NMonitoring::ExplicitHistogram(bounds);
+}
+
+NMonitoring::IHistogramCollectorPtr THistorgamBorders::TaskBytesHistogram() {
+    NMonitoring::TBucketBounds bounds;
+    for (ui64 base = 1_MB; base <= 32_GB; base *= 2) {
+        bounds.push_back(double(base));
+        bounds.push_back(double(base + base / 4));
+        bounds.push_back(double(base + base / 2));
+    }
+    return NMonitoring::ExplicitHistogram(bounds);
+}
 
 }   // namespace NKikimr::NColumnShard

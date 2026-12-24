@@ -274,6 +274,7 @@ bool TTablesManagerInitializer::DoPrecharge(NTabletFlatExecutor::TTransactionCon
     return (int)Schema::Precharge<Schema::SchemaPresetInfo>(db, txc.DB.GetScheme()) &
            (int)Schema::Precharge<Schema::SchemaPresetVersionInfo>(db, txc.DB.GetScheme()) &
            (int)Schema::Precharge<Schema::TableInfo>(db, txc.DB.GetScheme()) &
+           (int)Schema::Precharge<Schema::TableTruncateMarkers>(db, txc.DB.GetScheme()) &
            (int)Schema::Precharge<Schema::TableVersionInfo>(db, txc.DB.GetScheme()) &
            (int)Schema::Precharge<Schema::TtlSettingsPresetInfo>(db, txc.DB.GetScheme()) &
            (int)Schema::Precharge<Schema::TtlSettingsPresetVersionInfo>(db, txc.DB.GetScheme());

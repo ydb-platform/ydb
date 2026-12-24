@@ -410,8 +410,8 @@ namespace TEvDataShard {
         EvS3DirectWriteFinishResult,
         EvS3DirectWriteAbort,
 
-        EvDatabaseFreeze,
-        EvDatabaseFreezeResult,
+        EvDatabaseFreeze_DEPRECATED,
+        EvDatabaseFreezeResult_DEPRECATED,
 
         EvDeltaKMeansRequest,
         EvDeltaKMeansResponse,
@@ -419,16 +419,13 @@ namespace TEvDataShard {
         EvPublishChecksumResult,
         EvPublishChecksumResultResponse,
 
+        EvGetLockChangeRecords,
+        EvLockChangeRecords,
+
         EvEnd
     };
 
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_TX_DATASHARD), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_TX_DATASHARD)");
-    struct TEvDatabaseFreeze : public TEventPB<TEvDatabaseFreeze,
-        NKikimrTxDataShard::TEvDatabaseFreeze, EvDatabaseFreeze> {};
-
-    struct TEvDatabaseFreezeResult : public TEventPB<TEvDatabaseFreezeResult,
-        NKikimrTxDataShard::TEvDatabaseFreezeResult, EvDatabaseFreezeResult> {};
-
     struct TEvGetShardState : public TEventPB<TEvGetShardState, NKikimrTxDataShard::TEvGetShardState,
         TEvDataShard::EvGetShardState> {
         TEvGetShardState()
@@ -2090,6 +2087,12 @@ namespace TEvDataShard {
             }
         }
     };
+
+    struct TEvGetLockChangeRecords : TEventPB<TEvGetLockChangeRecords,
+        NKikimrTxDataShard::TEvGetLockChangeRecords, EvGetLockChangeRecords> {};
+
+    struct TEvLockChangeRecords : TEventPB<TEvLockChangeRecords,
+        NKikimrTxDataShard::TEvLockChangeRecords, EvLockChangeRecords> {};
 
     struct TEvGetReplicationSourceOffsets
         : public TEventPB<TEvGetReplicationSourceOffsets,

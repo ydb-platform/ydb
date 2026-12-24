@@ -37,6 +37,8 @@
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 #include <util/stream/str.h>
 
+#include <optional>
+
 namespace NKikimrScheme {
     class TEvDescribeSchemeResult;
 }
@@ -325,6 +327,7 @@ enum class EType {
     COMMON,
     BOOTSTRAP_CLUSTER,
     TRIGGER_REDISCOVERY,
+    CLUSTER_MANAGEMENT,
 };
 
 } // NRuntimeEvents
@@ -370,6 +373,8 @@ public:
     virtual void RaiseIssue(const NYql::TIssue& issue) = 0;
     virtual void RaiseIssues(const NYql::TIssues& issues) = 0;
     virtual bool GetDiskQuotaExceeded() const = 0;
+    // Absent when a quota flag may also represent storage exhaustion.
+    virtual std::optional<bool> GetStorageSpaceExhausted() const { return std::nullopt; }
 
 };
 
@@ -555,6 +560,7 @@ public:
     }
     virtual void SetAuditLogHook(TAuditLogHook&& hook) = 0;
     virtual void SetDiskQuotaExceeded(bool disk) = 0;
+    virtual void SetStorageSpaceExhausted(bool) {}
 
     virtual EEmptyDatabaseMode GetEmptyDatabaseMode() const {
         return EEmptyDatabaseMode::EmptyDatabaseForbidden;
@@ -1300,14 +1306,14 @@ private:
 template <ui32 TRpcId, typename TReq, typename TResp, bool IsOperation, typename TDerived, NRuntimeEvents::EType RuntimeEventType = NRuntimeEvents::EType::COMMON, class TMethodAccessorTraits = TYdbGrpcMethodAccessorTraits<TReq, TResp, IsOperation>>
 class TGRpcRequestWrapperImpl
     : public std::conditional_t<IsOperation,
-        TGrpcResponseSenderImpl<TGRpcRequestWrapperImpl<TRpcId, TReq, TResp, IsOperation, TDerived>>,
+        TGrpcResponseSenderImpl<TGRpcRequestWrapperImpl<TRpcId, TReq, TResp, IsOperation, TDerived, RuntimeEventType, TMethodAccessorTraits>>,
         IRequestNoOpCtx>
     , public std::conditional_t<TRpcId == TRpcServices::EvGrpcRuntimeRequest,
         TEvProxyRuntimeEventWithType<RuntimeEventType>,
         TEvProxyLegacyEvent<TRpcId, TDerived>>
 {
     friend class TProtoResponseHelper;
-    friend class TGrpcResponseSenderImpl<TGRpcRequestWrapperImpl<TRpcId, TReq, TResp, IsOperation, TDerived>>;
+    friend class TGrpcResponseSenderImpl<TGRpcRequestWrapperImpl>;
 
 public:
     using TRequest = TReq;
@@ -1411,6 +1417,14 @@ public:
 
     bool GetDiskQuotaExceeded() const override {
         return QuotaExceeded ? QuotaExceeded->disk() : false;
+    }
+
+    void SetStorageSpaceExhausted(bool exhausted) override {
+        StorageSpaceExhausted = exhausted;
+    }
+
+    std::optional<bool> GetStorageSpaceExhausted() const override {
+        return StorageSpaceExhausted;
     }
 
     bool Validate(TString&) override {
@@ -1707,6 +1721,7 @@ private:
     NYql::TIssueManager IssueManager;
     Ydb::CostInfo* CostInfo = nullptr;
     Ydb::QuotaExceeded* QuotaExceeded = nullptr;
+    std::optional<bool> StorageSpaceExhausted;
     ui64 Ru = 0;
     TRespHook RespHook;
     TMaybe<NRpcService::TRlPath> RlPath;
@@ -1987,7 +2002,8 @@ public:
         NActors::TActorId sender,
         TAuditMode auditMode,
         TString peerName,
-        TString requestId
+        TString requestId,
+        TString clientCertificate = {}
     )
         : Database(database)
         , YdbToken(ydbToken)
@@ -1996,6 +2012,7 @@ public:
         , AuditMode(auditMode)
         , PeerName(std::move(peerName))
         , RequestId(std::move(requestId))
+        , ClientCertificate(std::move(clientCertificate))
     {}
 
     // IRequestProxyCtx
@@ -2056,7 +2073,10 @@ public:
     }
 
     TVector<TStringBuf> FindClientCertPropertyValues() const override {
-        return {};
+        if (ClientCertificate.empty()) {
+            return {};
+        }
+        return {ClientCertificate};
     }
 
     void StartTracing(NWilson::TSpan&& span) override {
@@ -2205,6 +2225,7 @@ public:
     TAuditMode AuditMode;
     TString PeerName;
     TString RequestId;
+    TString ClientCertificate; // Client certificate of the TLS connection, never taken from the HTTP request itself
     EHttpDatabaseAccessVerdict DatabaseAccessVerdict = EHttpDatabaseAccessVerdict::Ok;
 
     inline static const TString EmptySerializedTokenMessage;

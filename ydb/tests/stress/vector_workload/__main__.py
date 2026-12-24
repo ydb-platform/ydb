@@ -17,7 +17,7 @@ if __name__ == '__main__':
     parser.add_argument('--warmup', default=0, type=int, help='Warmup duration in seconds before measured run (default: 0, disabled)')
     parser.add_argument('--rows', default=10000, type=int, help='Number of rows in generated database (default: 10000)')
     parser.add_argument('--threads', default=10, type=int, help='Number of threads for load testing (default: 10)')
-    parser.add_argument('--index-type', default=None, help='Type of vector index (default: KmeansTree)')
+    parser.add_argument('--index-type', default=None, help='Type of vector index: KmeansTree or HNSW (default: KmeansTree)')
     parser.add_argument('--clusters', default=None, type=int, help='Number of clusters in kmeans tree (default: server auto-detect)')
     parser.add_argument('--levels', default=None, type=int, help='Number of levels in kmeans tree (default: server auto-detect)')
     parser.add_argument('--s3-endpoint', default=None, help='S3 endpoint for dataset import (required for --mode=s3)')

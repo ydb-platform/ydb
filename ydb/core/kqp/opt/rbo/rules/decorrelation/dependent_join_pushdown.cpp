@@ -73,17 +73,17 @@ bool NeedsNullSafeEncoding(const TIntrusivePtr<IOperator>& leftInput, TInfoUnitI
     return true;
 }
 
-// Only Replicate ports share an operator, each port under its own IDs. Adds a
-// port reading the operator in `slot`; `columns` maps the slot's IDs to the port's.
+// Add a Replicate output for the operator in `slot`. Each consumer has its own IDs.
+// `columns` maps the slot's IDs to those of the new output.
 TIntrusivePtr<IOperator> ShareInput(TIntrusivePtr<IOperator>& slot, TPositionHandle pos, TPlanProps& props, TSubstitutions& columns) {
     if (slot->Kind != EOperator::Replicate) {
         auto hub = TReplicate::Create(std::move(slot), pos, props.InfoUnitRegistry);
         slot = hub->AddOutput();
     }
-    auto& port = CastOperator<TOpReplicate>(*slot);
-    auto copy = port.GetReplicate().AddOutput();
-    for (const auto source : port.GetReplicate().GetInput()->GetOutputIUs()) {
-        columns.Add(port.IsPrimary() ? source : port.GetRebindings().At(source), copy->GetRebindings().At(source));
+    auto& replicateOutput = CastOperator<TOpReplicate>(*slot);
+    auto copy = replicateOutput.GetReplicate().AddOutput();
+    for (const auto source : replicateOutput.GetReplicate().GetInput()->GetOutputIUs()) {
+        columns.Add(replicateOutput.IsPrimary() ? source : replicateOutput.GetRebindings().At(source), copy->GetRebindings().At(source));
     }
     return copy;
 }
@@ -109,11 +109,10 @@ TSortIUs SubstituteSortKeys(const TSortIUs& keys, const TSubstitutions& substitu
     return result;
 }
 
-// A copy of the port's producer for this consumer only: the top operator with
-// fresh definitions, reading the producer's inputs through new ports.
-// `outputs` maps the port's columns to the copy's.
-TIntrusivePtr<IOperator> CopyForConsumer(TOpReplicate& port, TSubstitutions& outputs, TPlanProps& props) {
-    auto& producer = port.GetReplicate().GetInput();
+// Copy the producer for this consumer with fresh definitions and new Replicate
+// outputs for its inputs. `outputs` maps the original column IDs to the copy's.
+TIntrusivePtr<IOperator> CopyForConsumer(TOpReplicate& replicateOutput, TSubstitutions& outputs, TPlanProps& props) {
+    auto& producer = replicateOutput.GetReplicate().GetInput();
     const auto pos = producer->Pos;
     // Producer columns -> copy columns: shared inputs first, then definitions.
     TSubstitutions copied;
@@ -130,7 +129,7 @@ TIntrusivePtr<IOperator> CopyForConsumer(TOpReplicate& port, TSubstitutions& out
     }
 
     for (const auto source : producer->GetOutputIUs()) {
-        outputs.Add(port.IsPrimary() ? source : port.GetRebindings().At(source), Substitute(source, copied));
+        outputs.Add(replicateOutput.IsPrimary() ? source : replicateOutput.GetRebindings().At(source), Substitute(source, copied));
     }
     return copy;
 }
@@ -178,13 +177,13 @@ TIntrusivePtr<IOperator> RestoreEmptyGroupCounts(const TIntrusivePtr<TOpDependen
 }
 
 // The keys of the sort that orders the rows a limit takes, under the limit's IDs. Maps, filters and
-// Replicate ports keep the order and the sort keys; a port exposes them under its own IDs.
+// Each Replicate output preserves ordering and exposes the sort keys under its own IDs.
 TSortIUs FindLimitOrdering(const TIntrusivePtr<IOperator>& input) {
-    TVector<TOpReplicate*> ports;
+    TVector<TOpReplicate*> replicateOutputs;
     auto* op = input.Get();
     while (op->Kind == EOperator::Map || op->Kind == EOperator::Filter || op->Kind == EOperator::Replicate) {
         if (op->Kind == EOperator::Replicate && !CastOperator<TOpReplicate>(*op).IsPrimary()) {
-            ports.push_back(&CastOperator<TOpReplicate>(*op));
+            replicateOutputs.push_back(&CastOperator<TOpReplicate>(*op));
         }
         op = op->GetChild(0).Get();
     }
@@ -193,7 +192,7 @@ TSortIUs FindLimitOrdering(const TIntrusivePtr<IOperator>& input) {
     }
 
     auto keys = CastOperator<TOpSort>(*op).GetSortElements();
-    for (auto it = ports.rbegin(); it != ports.rend(); ++it) {
+    for (auto it = replicateOutputs.rbegin(); it != replicateOutputs.rend(); ++it) {
         keys = SubstituteSortKeys(keys, (*it)->GetRebindings());
     }
     return keys;
@@ -658,7 +657,7 @@ bool TPushDependentJoinThroughReplicateRule::QuickMatch(const TIntrusivePtr<IOpe
     return IsDependentJoinOver(input, EOperator::Replicate);
 }
 
-// Only Replicate ports share an operator. Push through a port as through any
+// Only Replicate outputs share an operator. Push through an output as through any
 // shared operator: this consumer gets its own copy of the producer.
 TIntrusivePtr<IOperator> TPushDependentJoinThroughReplicateRule::SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input, TRBOContext& ctx,
                                                                                     TPlanProps& props) {
@@ -668,11 +667,11 @@ TIntrusivePtr<IOperator> TPushDependentJoinThroughReplicateRule::SimpleMatchAndA
         return input;
     }
 
-    auto port = CastOperator<TOpReplicate>(body);
+    auto replicateOutput = CastOperator<TOpReplicate>(body);
     if (TOpReplicate::TryCollapse(body, ctx.ExprCtx, props)) {
         return PushInto(dependentJoin, body);
     }
-    const auto& producer = *port->GetReplicate().GetInput();
+    const auto& producer = *replicateOutput->GetReplicate().GetInput();
     // CopyWithInputs does not clone subplan call bindings and their captures.
     // Full subtree copying can handle them; this shallow-copy path cannot.
     if (!producer.GetSubplanIUs(props.Subplans).Empty() || !CanDuplicateOperator(producer)) {
@@ -680,7 +679,7 @@ TIntrusivePtr<IOperator> TPushDependentJoinThroughReplicateRule::SimpleMatchAndA
     }
 
     TSubstitutions outputs;
-    auto copy = CopyForConsumer(*port, outputs, props);
+    auto copy = CopyForConsumer(*replicateOutput, outputs, props);
     RebindConsumers(*dependentJoin, outputs, props.Subplans);
     return PushInto(dependentJoin, copy);
 }
@@ -759,12 +758,12 @@ TSubplanDomain MakeSubplanDomain(TIntrusivePtr<IOperator>& caller, const TUnorde
         "Correlation parameters must be produced by the caller");
     auto hub = TReplicate::Create(std::move(caller), pos, props.InfoUnitRegistry);
     caller = hub->AddOutput();
-    auto port = hub->AddOutput();
+    auto replicateOutput = hub->AddOutput();
     TPairedIUs keys;
     for (const auto id : parameters) {
-        keys.Add(id, *port->GetRebindings().Find(id));
+        keys.Add(id, *replicateOutput->GetRebindings().Find(id));
     }
-    auto domain = MakeDomainProjection(port, keys.Right(), pos);
+    auto domain = MakeDomainProjection(replicateOutput, keys.Right(), pos);
     return {std::move(domain), std::move(keys)};
 }
 

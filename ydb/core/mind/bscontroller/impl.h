@@ -1984,6 +1984,7 @@ private:
             EvRetryBridgeConversion,
             EvRetryBridgePileOperation,
             EvRetryBridgeGroupModes,
+            EvRetryUnsyncedBridgePiles,
             EvCheckBridgeGroupModes,
             EvProcessSyncers,
             EvRetrySyncers,
@@ -2591,13 +2592,6 @@ private:
     bool BridgeSyncNodeRatesDirty = true; // syncer placement or the limit has changed since BridgeSyncNodeRate was found
     THashMap<TNodeId, ui64> SentBridgeSyncNodeRates; // the rate last sent to a node by this BSC instance
 
-    bool CheckingUnsyncedBridgePiles = false;
-    bool NotifyBridgeSyncFinishedErrors = false;
-    bool RecheckUnsyncedBridgePiles = false;
-    ui32 NumPendingBridgeSyncFinishedResponses = 0;
-
-    void CheckUnsyncedBridgePiles();
-
     // BSC part of an operation driven by distconf state, performed until it succeeds: it is checked again when the state
     // changes while the step is running, and retried after a while when it fails
     struct TRetriableStep {
@@ -2613,6 +2607,15 @@ private:
     // returns true when the step has to be checked again right away
     bool FinishRetriableStep(TRetriableStep& step, bool failed);
     void OnRetriableStepRetry(TRetriableStep& step);
+
+    // reset parts of the groups in the piles to be synced and notify distconf of the piles having all of them synced
+    TRetriableStep UnsyncedBridgePilesStep{TEvPrivate::EvRetryUnsyncedBridgePiles};
+    bool NotifyBridgeSyncFinishedErrors = false;
+    ui32 NumPendingBridgeSyncFinishedResponses = 0;
+
+    void CheckUnsyncedBridgePiles();
+    void OnUnsyncedBridgePilesStepDone(bool failed);
+    void HandleRetryUnsyncedBridgePiles();
 
     TRetriableStep BridgeConversionStep{TEvPrivate::EvRetryBridgeConversion};
 
@@ -3064,7 +3067,6 @@ public:
         // piles: the ones not reset for the current sync of the pile yet are reset now, and if everything is synced
         // already (e.g. the notification got lost with the restart), distconf gets notified
         if (StorageConfig && BridgeInfo) {
-            RecheckUnsyncedBridgePiles = true;
             CheckUnsyncedBridgePiles();
         }
 
@@ -3233,13 +3235,13 @@ public:
             Execute(CreateTxUpdateLastSeenReady(std::move(timingQ)));
         }
         if (!updates.empty()) {
-            Send(SelfHealId, new TEvControllerUpdateSelfHealInfo(std::move(updates)));
+            Send(SelfHealId, NActors::NewEvent<TEvControllerUpdateSelfHealInfo>(std::move(updates)));
         }
     }
 
     void ScheduleVSlotReadyUpdate() {
         if (!VSlotReadyTimestampQ.empty() && !std::exchange(VSlotReadyUpdateScheduled, true)) {
-            Schedule(VSlotReadyTimestampQ.front().first, new TEvPrivate::TEvVSlotReadyUpdate);
+            Schedule(VSlotReadyTimestampQ.front().first, NActors::NewEvent<TEvPrivate::TEvVSlotReadyUpdate>());
         }
     }
 
@@ -3272,7 +3274,7 @@ public:
                 Y_DEBUG_ABORT_UNLESS(false);
             }
         }
-        Schedule(TDuration::Seconds(15), new TEvPrivate::TEvVSlotNotReadyHistogramUpdate);
+        Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvPrivate::TEvVSlotNotReadyHistogramUpdate>());
     }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

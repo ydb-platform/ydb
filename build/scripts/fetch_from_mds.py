@@ -29,7 +29,7 @@ def fetch(args):
 
     _, sha1, file_name = parts
     url = "{}://{}/{}".format(args.scheme, args.entrypoint, args.key)
-    fetched_file = fetch_from.fetch_url(url, False, file_name, expected_sha1=sha1)
+    fetched_file = fetch_from.fetch_url(url, file_name, expected_sha1=sha1)
 
     return fetched_file, file_name
 

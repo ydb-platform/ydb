@@ -300,12 +300,14 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
     }
 
     Y_UNIT_TEST(PendingSummaryOnlyUsesTheMatchingTypedAttempt) {
-        for (const TString mismatch : {"superset", "rejected_maintenance", "manual_prepare", "new_generation", "none"}) {
+        for (const TString mismatch : {"superset", "kind", "rejected_maintenance", "manual_prepare", "new_generation", "none"}) {
             auto snapshot = Full();
             snapshot.LastMutation->Status = "SUCCESS";
             snapshot.LastMutation->Outcome = EMutationOutcome::Success;
             if (mismatch == "superset") {
                 snapshot.PersistentState.PendingMutation->Update["c"] = EPileState::Disconnected;
+            } else if (mismatch == "kind") {
+                snapshot.LastMutation->Kind = EOperationKind::TakeOffline;
             } else if (mismatch == "rejected_maintenance") {
                 snapshot.LastMutation->Kind = EOperationKind::TakeOffline;
                 snapshot.LastMutation->Plan.Update = {{"b", EPileState::Suspended}};
@@ -401,8 +403,15 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
         snapshot.BootUtc = TInstant::Seconds(1);
         const auto page = RenderPage(snapshot, TMonotonic::Seconds(100), TInstant::Seconds(100));
         UNIT_ASSERT_STRING_CONTAINS(page, "cluster&lt;script&gt;&amp;&quot;");
-        UNIT_ASSERT_STRING_CONTAINS(page, "PRIMARY");
-        UNIT_ASSERT_STRING_CONTAINS(page, "SYNCHRONIZED");
+        const auto pileState = [&](TStringBuf cardMarker) {
+            const auto begin = page.find(cardMarker);
+            UNIT_ASSERT_C(begin != TString::npos, cardMarker);
+            const auto end = page.find("</article>", begin);
+            UNIT_ASSERT_C(end != TString::npos, cardMarker);
+            return ElementText(TStringBuf(page).SubStr(begin, end - begin), "<span class=\"state-badge\">");
+        };
+        UNIT_ASSERT_VALUES_EQUAL(pileState("data-testid=\"pile-card\" data-pile-name=\"\""), "PRIMARY");
+        UNIT_ASSERT_VALUES_EQUAL(pileState("data-testid=\"pile-card\" data-pile-name=\"b\""), "SYNCHRONIZED");
         UNIT_ASSERT_STRING_CONTAINS(page, "9007199254740993");
         UNIT_ASSERT_STRING_CONTAINS(page, "UTC");
         UNIT_ASSERT_STRING_CONTAINS(page, "Empty pile name");
@@ -491,11 +500,12 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
     Y_UNIT_TEST(AbsoluteEventTimestampDoesNotMoveWithWallClock) {
         auto snapshot = Full();
         snapshot.BootAt = TMonotonic::Seconds(1);
-        snapshot.BootUtc = TInstant::Seconds(1);
-        const auto a = BuildPresentation(snapshot, TMonotonic::Seconds(100), TInstant::Seconds(100));
-        const auto b = BuildPresentation(snapshot, TMonotonic::Seconds(100), TInstant::Seconds(1000));
-        UNIT_ASSERT_VALUES_EQUAL(a["piles"][1]["down_since"].GetString(), b["piles"][1]["down_since"].GetString());
-        UNIT_ASSERT_VALUES_EQUAL(a["last_mutation"]["sent_at"].GetString(), b["last_mutation"]["sent_at"].GetString());
+        snapshot.BootUtc = TInstant::Seconds(1001);
+        for (const auto wallNow : {TInstant::Seconds(1100), TInstant::Seconds(2000)}) {
+            const auto state = BuildPresentation(snapshot, TMonotonic::Seconds(100), wallNow);
+            UNIT_ASSERT_VALUES_EQUAL(state["piles"][1]["down_since"].GetString(), TInstant::Seconds(1070).ToString());
+            UNIT_ASSERT_VALUES_EQUAL(state["last_mutation"]["sent_at"].GetString(), TInstant::Seconds(1090).ToString());
+        }
     }
 
     Y_UNIT_TEST(NeverSampledAssessmentIsUnavailableWhileRetainedEvidenceStillExpires) {
@@ -1043,8 +1053,8 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
             request->EnsureEnoughSpaceAvailable(wire.size());
             memcpy(request->Pos(), wire.data(), wire.size());
             request->Advance(wire.size());
-            runtime.Send(new NActors::IEventHandle(actor, sender,
-                new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)), 0, true);
+            runtime.Send(NActors::IEventHandle::Create(actor, sender,
+                NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)), 0, true);
             TAutoPtr<NActors::IEventHandle> event;
             const auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(event);
             UNIT_ASSERT_VALUES_EQUAL(response->Response->Status, status);

@@ -3022,8 +3022,8 @@ private:
         if (operationStatus && !finalizationStatus) {
             // Script execution operation was finished, and there is not finalization stage or finalization finished
 
-            if (!HasRetryPolicy) {
-                // No retries is planned for script execution => considered as finalized
+            if (!HasRetryPolicy || (RunnerCancellationAccepted.has_value() && !ev->Get()->WaitRetry)) {
+                // After a runner response, a finished execution without a retry lease needs no further cancellation.
                 return ReplyAlreadyStopped();
             }
 
@@ -3129,6 +3129,7 @@ private:
             return;
         }
         RunScriptActor = {};
+        ResetSessionSubscribe();
 
         NYql::TIssues issues;
         NYql::IssuesFromMessage(ev->Get()->Record.GetIssues(), issues);
@@ -3159,6 +3160,13 @@ private:
                 return ReplyNotFound();
             }
 
+            if (HasRetryPolicy) {
+                // The runner may have accepted cancellation after sending a retryable finalization request.
+                // Verify the persisted operation state before acknowledging cancellation to the caller.
+                RunnerCancellationAccepted = RunnerCancellationAccepted.value_or(false) || !alreadyFinished;
+                return ScheduleRetryOrReply(status, NYql::TIssues{}, /* immediate */ true);
+            }
+
             if (alreadyFinished) {
                 return ReplyAlreadyStopped();
             }
@@ -3171,16 +3179,18 @@ private:
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
+        if (ev->Cookie != CancellationCookie || !RunScriptActor) {
+            return;
+        }
+
         const auto reason = ev->Get()->Reason;
         YDB_LOG_WARN("[ScriptExecutions] Delivery failed",
             {"logPrefix", LogPrefix()},
             {"reason", reason},
             {"runScriptActor", ev->Sender});
 
-        if (ev->Cookie != CancellationCookie || !RunScriptActor) {
-            return;
-        }
         RunScriptActor = {};
+        ResetSessionSubscribe();
 
         ScheduleRetryOrReply(Ydb::StatusIds::UNAVAILABLE,
             TStringBuilder() << "Failed to deliver cancel request to destination (delivery problem, reason: " << reason << ")",
@@ -3189,14 +3199,16 @@ private:
 
     void Handle(TEvInterconnect::TEvNodeDisconnected::TPtr& ev) {
         const auto nodeId = ev->Get()->NodeId;
+        if (ev->Cookie != CancellationCookie || !SubscribedOnSession || nodeId != *SubscribedOnSession || !RunScriptActor) {
+            return;
+        }
+
         YDB_LOG_WARN("[ScriptExecutions] Delivery failed to RunScriptActor, node disconnected",
             {"logPrefix", LogPrefix()},
             {"nodeId", nodeId});
 
-        if (!RunScriptActor || nodeId != RunScriptActor.NodeId()) {
-            return;
-        }
         RunScriptActor = {};
+        ResetSessionSubscribe();
 
         ScheduleRetryOrReply(
             Ydb::StatusIds::UNAVAILABLE, "Failed to deliver cancel request to destination (node disconnected)", /* immediate */ false);
@@ -3277,7 +3289,7 @@ private:
                 delay = TDuration::Zero();
             }
 
-            YDB_LOG_WARN("[ScriptExecutions] Scheduling cancel retry",
+            YDB_LOG(status == Ydb::StatusIds::SUCCESS && issues.Empty() ? PRI_DEBUG : PRI_WARN, "[ScriptExecutions] Scheduling cancel retry",
                 {"logPrefix", LogPrefix()},
                 {"error", issues.ToOneLineString()},
                 {"delay", *delay});
@@ -3287,6 +3299,9 @@ private:
             return;
         }
 
+        if (status == Ydb::StatusIds::SUCCESS) {
+            return Reply(Ydb::StatusIds::ABORTED, AddRootIssue("Script execution cancellation retry limit exceeded", issues));
+        }
         Reply(status, issues);
     }
 
@@ -3303,6 +3318,9 @@ private:
     }
 
     void ReplyAlreadyStopped() {
+        if (RunnerCancellationAccepted.value_or(false)) {
+            return Reply(Ydb::StatusIds::SUCCESS);
+        }
         YDB_LOG_WARN("[ScriptExecutions] Script execution operation is already finished",
             {"logPrefix", LogPrefix()});
         return Reply(Request->Get()->Settings.FailOnAlreadyStopped ? Ydb::StatusIds::PRECONDITION_FAILED : Ydb::StatusIds::SUCCESS,
@@ -3339,6 +3357,7 @@ private:
     TActorId RunScriptActor;
     bool EntryExists = true;
     bool HasRetryPolicy = false;
+    std::optional<bool> RunnerCancellationAccepted;
     ui64 CancellationCookie = 0;
     TMaybe<ui32> SubscribedOnSession;
     TRetryPolicy::IRetryState::TPtr RetryState;

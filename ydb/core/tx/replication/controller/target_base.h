@@ -64,6 +64,7 @@ public:
     EDstState GetDstState() const override;
     void SetDstState(const EDstState value) override;
 
+    bool HasDstCreator() const override;
     bool IsExpectedDstCreator(const TActorId& actorId) const override;
     bool IsExpectedDstAlterer(const TActorId& actorId) const override;
     bool IsExpectedWorkerRegistar(const TActorId& actorId) const override;

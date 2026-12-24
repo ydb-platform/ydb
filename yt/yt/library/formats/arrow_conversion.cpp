@@ -1,11 +1,11 @@
 #include "arrow_conversion.h"
 
-#include "arrow_helpers.h"
-#include "arrow_metadata_constants.h"
-
 #include <yt/yt/client/table_client/helpers.h>
 #include <yt/yt/client/table_client/logical_type.h>
 #include <yt/yt/client/table_client/validate_logical_type.h>
+
+#include <yt/yt/library/arrow_metadata/constants.h>
+#include <yt/yt/library/arrow_metadata/find_yt_type.h>
 
 #include <yt/yt/library/numeric/util.h>
 
@@ -13,6 +13,7 @@
 
 namespace NYT::NFormats::NArrowConversion {
 
+using namespace NArrow;
 using namespace NTableClient;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -442,21 +443,21 @@ i64 CheckAndTransformTimestamp(
 
 bool HasEmptyStructTypeInMetadata(const std::shared_ptr<arrow20::Field>& schemaField)
 {
-    return GetArrowMetadataYTType(schemaField) == YTTypeMetadataValueEmptyStruct;
+    return FindYTTypeInMetadata(schemaField) == YTTypeMetadataValueEmptyStruct;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
 bool HasNestedOptionalTypeInMetadata(const std::shared_ptr<arrow20::Field>& schemaField)
 {
-    return GetArrowMetadataYTType(schemaField) == YTTypeMetadataValueNestedOptional;
+    return FindYTTypeInMetadata(schemaField) == YTTypeMetadataValueNestedOptional;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
 bool HasYsonTypeInMetadata(const std::shared_ptr<arrow20::Field>& schemaField)
 {
-    return GetArrowMetadataYTType(schemaField) == YTTypeMetadataValueYson;
+    return FindYTTypeInMetadata(schemaField) == YTTypeMetadataValueYson;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

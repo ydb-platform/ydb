@@ -137,12 +137,9 @@ namespace NActors {
             }
 
             auto builder = NInterconnect::NRdma::CreateIbVerbsBuilder(1);
-            const TActorId selfId = Session.SelfId();
+            // Each connection has its own input actor, even if the session survives a reconnect.
             builder->AddSendVerb(std::span<const NInterconnect::NRdma::TSendSge>(sgList.data(), sgList.size()),
-                [selfId, regions{std::move(regions)}](TActorSystem* as, NInterconnect::NRdma::TEvRdmaIoDone* ioDone) {
-                    as->Send(selfId, ioDone);
-                    Y_UNUSED(regions);
-                });
+                NInterconnect::NRdma::MakeSendCallback(Session.SelfId(), Session.RdmaQp, std::move(regions), Session.ReceiverId.LocalId()));
 
             if (Session.RdmaCq->DoWrBatchAsync(Session.RdmaQp, std::move(builder))) {
                 YDB_LOG_ERROR("RDMA send post failed",
@@ -222,7 +219,7 @@ namespace NActors {
             Proxy->Common->Settings.MaxSerializedEventSize, Params, Proxy->Common->RdmaMemPool);
         if (const TDuration interval = Proxy->Common->Settings.SubscriberLivenessCheckInterval;
                 interval != TDuration::Zero()) {
-            Schedule(interval, new TEvCheckSubscriberLiveness);
+            Schedule(interval, NActors::NewEvent<TEvCheckSubscriberLiveness>());
         }
 
         SetPrefix(YDB_LOG_CREATE_MESSAGE(
@@ -263,7 +260,7 @@ namespace NActors {
     }
 
     void TInterconnectSessionTCP::CloseInputSession() {
-        Send(ReceiverId, new TEvInterconnect::TEvCloseInputSession);
+        Send(ReceiverId, NActors::NewEvent<TEvInterconnect::TEvCloseInputSession>());
     }
 
     IInterconnectSession::ERdmaState TInterconnectSessionTCP::GetRdmaState() const {
@@ -309,7 +306,7 @@ namespace NActors {
 
         ReceiveContext->Terminated = true; // prevent further message generation by receiving actor
         for (const auto& kv : Subscribers) {
-            Send(kv.first, new TEvInterconnect::TEvNodeDisconnected(Proxy->PeerNodeId), 0, kv.second.Cookie);
+            Send(kv.first, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Proxy->PeerNodeId), 0, kv.second.Cookie);
             Proxy->Metrics->AddSubscribersByActivity(kv.second.ActivityIndex, -1);
         }
         Proxy->Metrics->SubSubscribersCount(Subscribers.size());
@@ -439,7 +436,7 @@ namespace NActors {
             {"sender", msg->Event->Sender});
         UpdateSubscriber(msg->Event->Sender, msg->Event->Cookie, msg->ActivityIndex, std::move(msg->EventTypeName),
             std::move(msg->StackTrace));
-        Send(msg->Event->Sender, new TEvInterconnect::TEvNodeConnected(Proxy->PeerNodeId, DirectSession), 0, msg->Event->Cookie);
+        Send(msg->Event->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeConnected>(Proxy->PeerNodeId, DirectSession), 0, msg->Event->Cookie);
 
         EnqueueForward(TAutoPtr<IEventHandle>(msg->Event.Release()));
     }
@@ -455,7 +452,7 @@ namespace NActors {
                 // Reparent event to the delay span
                 d.Event->TraceId = d.Span.GetTraceId();
             }
-            Schedule(Proxy->Common->Settings.EventDelay, new TEvInterconnect::TEvForwardDelayed);
+            Schedule(Proxy->Common->Settings.EventDelay, NActors::NewEvent<TEvInterconnect::TEvForwardDelayed>());
         } else {
             Enqueue(ev);
         }
@@ -475,7 +472,7 @@ namespace NActors {
             {"marker", "ICS04"},
             {"sender", ev->Sender});
         UpdateSubscriber(ev->Sender, ev->Cookie);
-        Send(ev->Sender, new TEvInterconnect::TEvNodeConnected(Proxy->PeerNodeId, DirectSession), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeConnected>(Proxy->PeerNodeId, DirectSession), 0, ev->Cookie);
     }
 
     void TInterconnectSessionTCP::Unsubscribe(STATEFN_SIG) {
@@ -497,7 +494,7 @@ namespace NActors {
         }
 
         RegisterSubscriberLivenessChecker(SelfId(), Subscribers);
-        Schedule(interval, new TEvCheckSubscriberLiveness);
+        Schedule(interval, NActors::NewEvent<TEvCheckSubscriberLiveness>());
     }
 
     void TInterconnectSessionTCP::UpdateSubscriber(const TActorId& actorId, ui64 cookie, ui32 activityIndex, TString eventTypeName,
@@ -544,10 +541,13 @@ namespace NActors {
             {"counter", msg->Counter},
             {"lastInputSerial", lastInputSerial});
 
-        return MakeHolder<TEvHandshakeAck>(msg->Peer, lastInputSerial, Params);
+        return THolder<TEvHandshakeAck>(NActors::NewEvent<TEvHandshakeAck>(msg->Peer, lastInputSerial, Params));
     }
 
     void TInterconnectSessionTCP::SetNewConnection(TEvHandshakeDone::TPtr& ev) {
+        if (ev->Get()->NextPacket > OutputCounter) {
+            return RejectConfirmation(ev->Get()->NextPacket);
+        }
         if (ReceiverId) {
             // upon destruction of input session actor invoke this callback again
             ReestablishConnection(std::move(ev), false, TDisconnectReason::NewSession());
@@ -627,10 +627,10 @@ namespace NActors {
         YDB_LOG_DEBUG_COMP(::NActorsServices::INTERCONNECT_SESSION, "Registering socket in PollerActor",
             {"logPrefix", LogPrefix},
             {"marker", "ICS11"});
-        const bool success = Send(MakePollerActorId(), new TEvPollerRegister(Socket, ReceiverId, SelfId()));
+        const bool success = Send(MakePollerActorId(), NActors::NewEvent<TEvPollerRegister>(Socket, ReceiverId, SelfId()));
         Y_ABORT_UNLESS(success);
         if (XdcSocket) {
-            const bool success = Send(MakePollerActorId(), new TEvPollerRegister(XdcSocket, ReceiverId, SelfId()));
+            const bool success = Send(MakePollerActorId(), NActors::NewEvent<TEvPollerRegister>(XdcSocket, ReceiverId, SelfId()));
             Y_ABORT_UNLESS(success);
         }
 
@@ -701,6 +701,9 @@ namespace NActors {
     void TInterconnectSessionTCP::Handle(TEvUpdateFromInputSession::TPtr& ev) {
         if (ev->Sender == ReceiverId) {
             TEvUpdateFromInputSession& msg = *ev->Get();
+            if (msg.ConfirmedByInput > OutputCounter) {
+                return RejectConfirmation(msg.ConfirmedByInput);
+            }
 
             // update ping time
             Ping = msg.Ping;
@@ -739,7 +742,7 @@ namespace NActors {
             Y_ABORT_UNLESS(ReceiveContext->UpdateInFlight);
             ReceiveContext->UpdateInFlight = false;
             if (ReceiveContext->NextUpdatePending) {
-                Send(ev->Sender, new TEvConfirmUpdate);
+                Send(ev->Sender, NActors::NewEvent<TEvConfirmUpdate>());
             }
         }
     }
@@ -747,9 +750,9 @@ namespace NActors {
     void TInterconnectSessionTCP::IssueRam(bool batching) {
         const auto& batchPeriod = Proxy->Common->Settings.BatchPeriod;
         if (!RamInQueue || (!batching && RamInQueue->Batching && batchPeriod != TDuration())) {
-            auto ev = std::make_unique<TEvRam>(batching);
+            auto ev = NActors::MakeEventUnique<TEvRam>(batching);
             RamInQueue = ev.get();
-            auto handle = std::make_unique<IEventHandle>(SelfId(), SelfId(), ev.release());
+            auto handle = IEventHandle::CreateUnique(SelfId(), SelfId(), ev.release());
             if (batching && batchPeriod != TDuration()) {
                 TActivationContext::Schedule(batchPeriod, handle.release());
             } else {
@@ -1024,7 +1027,7 @@ namespace NActors {
         }
 
         if (sendPollerReady) {
-            Send(SelfId(), new TEvPollerReady(msg->Socket, false, true));
+            Send(SelfId(), NActors::NewEvent<TEvPollerReady>(msg->Socket, false, true));
         }
     }
 
@@ -1135,6 +1138,9 @@ namespace NActors {
     }
 
     void TInterconnectSessionTCP::Handle(NInterconnect::NRdma::TEvRdmaIoDone::TPtr& ev) {
+        if (!Socket || !RdmaQp || ev->Cookie != ReceiverId.LocalId()) {
+            return;
+        }
         ++RdmaSendWrCompleted;
         if (!ev->Get()->IsSuccess()) {
             YDB_LOG_NOTICE("RDMA send failed",
@@ -1248,7 +1254,7 @@ namespace NActors {
             ? Min(ForcePacketTimestamp, ClockSkewPingTimestamp)
             : ForcePacketTimestamp;
         if (nextFlushTimestamp != TMonotonic::Max() && (FlushSchedule.empty() || nextFlushTimestamp < FlushSchedule.top())) {
-            Schedule(nextFlushTimestamp, new TEvFlush);
+            Schedule(nextFlushTimestamp, NActors::NewEvent<TEvFlush>());
             FlushSchedule.push(nextFlushTimestamp);
             MaxFlushSchedule = Max(MaxFlushSchedule, FlushSchedule.size());
             ++FlushEventsScheduled;
@@ -1400,6 +1406,15 @@ namespace NActors {
         ++PacketsGenerated;
 
         return packetSize;
+    }
+
+    void TInterconnectSessionTCP::RejectConfirmation(ui64 confirm) {
+        YDB_LOG_CRIT_COMP(::NActorsServices::INTERCONNECT_SESSION, "Peer confirmed an unsent packet",
+            {"logPrefix", LogPrefix},
+            {"marker", "ICS32"},
+            {"confirm", confirm},
+            {"outputCounter", OutputCounter});
+        Terminate(TDisconnectReason::FormatError());
     }
 
     void TInterconnectSessionTCP::DropConfirmed(ui64 confirm) {
@@ -1592,7 +1607,7 @@ namespace NActors {
         }
 
         if (connected && reschedule) {
-            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+            Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 
@@ -2042,7 +2057,7 @@ namespace NActors {
             renderSubscriberGroups("Subscription history", SubscriberHistory, SubscriberHistoryOverflow);
         }
 
-        auto h = std::make_unique<IEventHandle>(ev->Recipient, ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+        auto h = IEventHandle::CreateUnique(ev->Recipient, ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
         if (ReceiverId) {
             h->Rewrite(h->Type, ReceiverId);
         }
@@ -2052,8 +2067,8 @@ namespace NActors {
     void TInterconnectSessionKiller::Bootstrap() {
         auto sender = SelfId();
         const auto eventFabric = [&sender](const TActorId& recp) -> IEventHandle* {
-            auto ev = new TEvSessionBufferSizeRequest();
-            return new IEventHandle(recp, sender, ev, IEventHandle::FlagTrackDelivery);
+            auto ev = NActors::NewEvent<TEvSessionBufferSizeRequest>();
+            return IEventHandle::Create(recp, sender, ev, IEventHandle::FlagTrackDelivery);
         };
         RepliesNumber = TActivationContext::ActorSystem()->BroadcastToProxies(eventFabric);
         Become(&TInterconnectSessionKiller::StateFunc);

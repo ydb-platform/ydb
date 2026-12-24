@@ -176,6 +176,12 @@ void TGranuleMeta::UpsertPortionOnLoad(const std::shared_ptr<TPortionInfo>& port
         YDB_LOG_VERIFY(!Portions.contains(portion->GetPortionId()));
         AddInsertedPortion(std::static_pointer_cast<TWrittenPortionInfo>(portion), /*onLoad=*/true);
     } else {
+        if (!Truncates.empty() && !portion->HasRemoveSnapshot()) {
+            const auto truncate = Truncates.lower_bound(portion->GetAppearanceSnapshotVerified());
+            if (truncate != Truncates.end()) {
+                portion->SetRemoveSnapshot(*truncate);
+            }
+        }
         auto portionId = portion->GetPortionId();
         YDB_LOG_VERIFY(Portions.emplace(portionId, portion).second);
         if (IntervalTree) {
@@ -342,7 +348,7 @@ void TGranuleMeta::CommitPortionOnExecute(
     NTabletFlatExecutor::TTransactionContext& txc, const TInsertWriteId insertWriteId, const TSnapshot& snapshot) const {
     auto it = InsertedPortions.find(insertWriteId);
     YDB_LOG_VERIFY(it != InsertedPortions.end());
-    it->second->SetCommitSnapshot(snapshot);
+    it->second->Commit(snapshot);
     TDbWrapper wrapper(txc.DB, nullptr);
     it->second->CommitToDatabase(wrapper);
     DataStats->CommitInsertedPortionOnExecute(*it->second);
@@ -359,7 +365,7 @@ void TGranuleMeta::CommitImmediateOnExecute(
     auto writtenPortion = std::static_pointer_cast<TWrittenPortionInfo>(portionImpl);
 
     YDB_LOG_VERIFY(!InsertedPortions.contains(writtenPortion->GetInsertWriteId()));
-    writtenPortion->SetCommitSnapshot(snapshot);
+    writtenPortion->Commit(snapshot);
     TDbWrapper wrapper(txc.DB, nullptr);
     portion.SaveToDatabase(wrapper, FirstPKColumnId, false);
     DataStats->AddPortionOnExecute(*writtenPortion);

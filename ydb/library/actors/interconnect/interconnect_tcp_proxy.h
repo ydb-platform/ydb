@@ -619,7 +619,7 @@ namespace NActors {
 
         void Handle(TEvGetSecureSocket::TPtr ev) {
             auto socket = MakeIntrusive<NInterconnect::TSecureSocket>(*ev->Get()->Socket, SecureContext);
-            Send(ev->Sender, new TEvSecureSocket(std::move(socket)));
+            Send(ev->Sender, NActors::NewEvent<TEvSecureSocket>(std::move(socket)));
         }
 
         TDeque<THolder<IEventHandle>> PendingIncomingHandshakeEvents;

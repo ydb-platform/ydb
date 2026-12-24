@@ -156,7 +156,7 @@ protected:
 
     void ScheduleNextTimeoutChunk(TDuration remaining) {
         this->Schedule(Min(TimeoutChunkSize, remaining),
-            new NActors::TEvents::TEvWakeup(EEvWakeupTag::TimeoutTag));
+            NActors::NewEvent<NActors::TEvents::TEvWakeup>(EEvWakeupTag::TimeoutTag));
     }
 
 public:
@@ -190,7 +190,7 @@ public:
                 }
                 if (reportStatsSettings->MaxInterval) {
                     CA_LOG_D("Set periodic stats " << reportStatsSettings->MaxInterval << ", has checkpoints: " << (Checkpoints ? "true" : "false"));
-                    this->Schedule(reportStatsSettings->MaxInterval, new NActors::TEvents::TEvWakeup(EEvWakeupTag::PeriodicStatsTag));
+                    this->Schedule(reportStatsSettings->MaxInterval, NActors::NewEvent<NActors::TEvents::TEvWakeup>(EEvWakeupTag::PeriodicStatsTag));
                 }
             }
 
@@ -224,9 +224,19 @@ protected:
         NWilson::TTraceId traceId = {},
         TIntrusivePtr<NActors::TProtoArenaHolder> arena = nullptr,
         const TGUCSettings::TPtr& GUCSettings = nullptr)
+        : TDqComputeActorBase(executerId, txId, TDqTaskSettings(task, std::move(arena)), std::move(asyncIoFactory),
+            functionRegistry, settings, memoryLimits, ownMemoryQuota, passExceptions, taskCounters, std::move(traceId), GUCSettings)
+    {}
+
+    TDqComputeActorBase(const NActors::TActorId& executerId, const TTxId& txId, TDqTaskSettings&& task,
+        IDqAsyncIoFactory::TPtr asyncIoFactory,
+        const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
+        const TComputeRuntimeSettings& settings, const TComputeMemoryLimits& memoryLimits,
+        bool ownMemoryQuota, bool passExceptions, const ::NMonitoring::TDynamicCounterPtr& taskCounters,
+        NWilson::TTraceId traceId, const TGUCSettings::TPtr& GUCSettings = nullptr)
         : ExecuterId(executerId)
         , TxId(txId)
-        , Task(task, std::move(arena))
+        , Task(std::move(task))
         , CoreRuntimeSettings(DeserializeRuntimeSettingsFromProto(Task.GetProgram().GetRuntimeSettings()))
         , RuntimeSettings(settings)
         , MemoryLimits(memoryLimits)
@@ -869,7 +879,7 @@ protected:
             Checkpoints // After finish graph should continue checkpoints distribution
         )) {
             ResumeEventScheduled = true;
-            this->Send(this->SelfId(), new TEvDqCompute::TEvResumeExecution{source});
+            this->Send(this->SelfId(), NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(source));
         }
     }
 
@@ -1359,7 +1369,7 @@ protected:
 
                     const auto statsInterval = RuntimeSettings.ReportStatsSettings->MaxInterval;
                     CA_LOG_T("Schedule next periodic stats " << statsInterval);
-                    this->Schedule(statsInterval, new NActors::TEvents::TEvWakeup(EEvWakeupTag::PeriodicStatsTag));
+                    this->Schedule(statsInterval, NActors::NewEvent<NActors::TEvents::TEvWakeup>(EEvWakeupTag::PeriodicStatsTag));
                 }
                 break;
             }
@@ -2022,7 +2032,7 @@ protected:
             DefaultMonitoringPage(str, cgi);
         }
 
-        this->Send(ev->Sender, new NActors::NMon::TEvHttpInfoRes(str.Str()));
+        this->Send(ev->Sender, NActors::NewEvent<NActors::NMon::TEvHttpInfoRes>(str.Str()));
     }
 
 protected:
@@ -2047,7 +2057,9 @@ protected:
         NDqProto::TWatermark watermark;
         NDqProto::TCheckpoint checkpoint;
 
-        const ui64 dataSize = !outputInfo.Finished ? sink->Pop(dataBatch, bytes) : 0;
+        // Row capacity limits data only. Control records can still be popped at the head of the queue.
+        const ui64 freeRows = outputInfo.AsyncOutput->GetFreeRows();
+        const ui64 dataSize = !outputInfo.Finished && freeRows ? sink->Pop(dataBatch, bytes, freeRows) : 0;
         const bool hasWatermark = sink->Pop(watermark);
         const bool hasCheckpoint = sink->Pop(checkpoint);
         if (!dataSize && !hasCheckpoint) {
@@ -2339,7 +2351,7 @@ protected:
 
         // Resources must be cleaned up from compute actor handler, so just schedule failure event
         CA_LOG_E("Sink[" << outputIndex << "] fatal error: " << issues.ToOneLineString());
-        this->Send(this->SelfId(), new TEvPrivate::TEvAsyncOutputError(fatalCode, issues));
+        this->Send(this->SelfId(), NActors::NewEvent<typename TEvPrivate::TEvAsyncOutputError>(fatalCode, issues));
         it->second.Failed = true;
     }
 
@@ -2353,7 +2365,7 @@ protected:
         }
 
         CA_LOG_E("OutputTransform[" << outputIndex << "] fatal error: " << issues.ToOneLineString());
-        this->Send(this->SelfId(), new TEvPrivate::TEvAsyncOutputError(fatalCode, issues));
+        this->Send(this->SelfId(), NActors::NewEvent<typename TEvPrivate::TEvAsyncOutputError>(fatalCode, issues));
         it->second.Failed = true;
     }
 
@@ -2404,13 +2416,13 @@ protected:
         }
         if (checkTime && WatermarksTracker.AddScheduledIdlenessCheck(*checkTime)) {
             CA_LOG_T("Schedule next idleness check at " << checkTime);
-            this->Schedule(*checkTime, new TEvPrivate::TEvCheckIdleness(*checkTime));
+            this->Schedule(*checkTime, NActors::NewEvent<typename TEvPrivate::TEvCheckIdleness>(*checkTime));
         }
     }
 
     void ScheduleSourceIdlenessCheck(TInstant checkTime) {
         CA_LOG_T("Schedule next source idleness check at " << checkTime);
-        this->Schedule(checkTime, new TEvPrivate::TEvCheckIdleness(checkTime));
+        this->Schedule(checkTime, NActors::NewEvent<typename TEvPrivate::TEvCheckIdleness>(checkTime));
     }
 
     bool AllAsyncOutputsFinished() const {

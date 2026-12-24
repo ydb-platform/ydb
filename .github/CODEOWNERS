@@ -176,6 +176,7 @@
 /ydb/library/yql/dq/actors/compute/dq_compute_actor_checkpoints.* @ydb-platform/fq
 /ydb/library/yql/dq/actors/compute/ut/dq_async_compute_actor_ut.cpp @ydb-platform/fq
 /ydb/library/yql/dq/actors/compute/ut/dq_compute_actor_checkpoints_ut.cpp @ydb-platform/fq
+/ydb/library/yql/dq/actors/compute/ut/dq_stream_lookup_ut.cpp @ydb-platform/fq
 /ydb/library/yql/dq/actors/compute/ut/dq_sync_compute_actor_ut.cpp @ydb-platform/fq
 /ydb/library/yql/dq/actors/compute/ut/mock_lookup_factory.* @ydb-platform/fq
 /ydb/library/yql/dq/actors/input_transforms/ @ydb-platform/fq

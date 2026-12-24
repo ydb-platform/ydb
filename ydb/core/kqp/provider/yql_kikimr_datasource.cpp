@@ -12,6 +12,7 @@
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/core/protos/kqp_lookup_source.pb.h>
 #include <ydb/library/table_digest/aggregate.h>
+#include <ydb/library/yql/dq/comp_nodes/dq_native_aggregation.h>
 #include <ydb/library/yql/dq/expr_nodes/dq_expr_nodes.h>
 #include <ydb/library/yql/providers/dq/expr_nodes/dqs_expr_nodes.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
@@ -686,6 +687,15 @@ protected:
         TExprContext& ctx) final
     {
         YQL_ENSURE(SessionCtx->Query().Type != EKikimrQueryType::Unspecified);
+
+        if (name == "dqhashaggregationdescriptorversion") {
+            // A bound on the shared registration would also reject KQP settings during initialization
+            NCommon::TDispatcher<TKikimrSettings> pragma;
+            pragma.AddSetting("DqHashAggregationDescriptorVersion", &TKikimrSettings::DqHashAggregationDescriptorVersion)
+                .Upper(NMiniKQL::DqNativeAggregationVersion);
+            return pragma.Dispatch(SessionCtx->Config(), cluster, name, value, NCommon::ISettingDispatcher::EStage::STATIC,
+                NCommon::GetErrorCallback(pos, ctx), {});
+        }
 
         auto normalizedValue = value;
         if (name == "DisableBlockExecution" && !normalizedValue) {

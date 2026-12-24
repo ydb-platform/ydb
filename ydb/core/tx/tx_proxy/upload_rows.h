@@ -26,6 +26,7 @@ enum class EUploadRowsMode {
 struct TColumnBuildTarget {
     ui64 BuildId;
     ui32 ColumnId;
+    ui64 SourceTabletId = 0;
 };
 
 using TUploadTypes = TVector<std::pair<TString, Ydb::Type>>;

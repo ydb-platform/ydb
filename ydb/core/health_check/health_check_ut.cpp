@@ -51,7 +51,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime->AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        runtime->Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, ev, 0));
+        runtime->Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, ev, 0));
         NHealthCheck::TEvSelfCheckResult* result = runtime->GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle);
 
         UNIT_ASSERT(result != nullptr);
@@ -60,7 +60,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
     }
 
     Y_UNIT_TEST(Basic) {
-        BasicTest(new NHealthCheck::TEvSelfCheckRequest());
+        BasicTest(NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>());
     }
 
     Y_UNIT_TEST(BootstrapTabletReachability) {
@@ -94,23 +94,23 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId selfCheck;
         auto configObserver = runtime.AddObserver<NConsole::TEvConfigsDispatcher::TEvGetConfigRequest>([&](auto&& ev) {
             if (ev->Get()->ConfigItemKinds == TVector<ui32>{NKikimrConsole::TConfigItem::BootstrapConfigItem}) {
-                auto* response = new NConsole::TEvConfigsDispatcher::TEvGetConfigResponse();
+                auto* response = NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvGetConfigResponse>();
                 response->Config = config;
                 selfCheck = ev->Sender;
-                runtime.Send(new IEventHandle(selfCheck, ev->Recipient, response), selfCheck.NodeId() - first);
+                runtime.Send(IEventHandle::Create(selfCheck, ev->Recipient, response), selfCheck.NodeId() - first);
                 ev.Reset();
             }
         });
         auto nodeObserver = runtime.AddObserver<TEvWhiteboard::TEvSystemStateResponse>([&](auto&& ev) {
             if (ev->Recipient == selfCheck && ev->Sender.NodeId() == offline) {
                 const auto actor = ev->Recipient;
-                runtime.Send(new IEventHandle(actor, actor, new TEvInterconnect::TEvNodeDisconnected(offline)));
+                runtime.Send(IEventHandle::Create(actor, actor, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(offline)));
                 ev.Reset();
             }
         });
 
         const auto sender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest()));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>()));
         TAutoPtr<IEventHandle> handle;
         const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
         using TFlag = Ydb::Monitoring::StatusFlag;
@@ -140,7 +140,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         nodeObserver.Remove();
         config->MutableBootstrapConfig()->ClearTablet();
         addTablet(105, {first, second, absent, absent + 1});
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest()));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>()));
         const auto quorumLoss = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
         UNIT_ASSERT_VALUES_EQUAL_C(quorumLoss.self_check_result(), Ydb::Monitoring::SelfCheck::DEGRADED, quorumLoss.ShortDebugString());
 
@@ -160,7 +160,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         addTablet(107, {first, second});
         addTablet(108, {first, second, absent});
         addTablet(109, {first, second, third});
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest()));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>()));
         const auto bridgeResult = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
         THashSet<TString> missingPrimary{"107", "108"};
         for (const auto& issue : bridgeResult.issue_log()) {
@@ -176,11 +176,11 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
     }
 
     Y_UNIT_TEST(BasicNodeCheckRequest) {
-        BasicTest(new NHealthCheck::TEvNodeCheckRequest());
+        BasicTest(NActors::NewEvent<NHealthCheck::TEvNodeCheckRequest>());
     }
 
     Y_UNIT_TEST(DatabaseDoesNotExist) {
-        auto ev = std::make_unique<NHealthCheck::TEvSelfCheckRequest>();
+        auto ev = NActors::MakeEventUnique<NHealthCheck::TEvSelfCheckRequest>();
         ev->Database = "/Root/this/db/does/not/exist";
         auto result = BasicTest(ev.release());
         Cerr << result.ShortDebugString() << Endl;
@@ -217,13 +217,13 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
                 }
             });
 
-        auto ev = std::make_unique<NHealthCheck::TEvSelfCheckRequest>();
+        auto ev = NActors::MakeEventUnique<NHealthCheck::TEvSelfCheckRequest>();
         ev->Database = database;
         ev->Request.set_return_verbose_status(true);
         if (timeout) {
             ev->Request.mutable_operation_params()->mutable_operation_timeout()->set_seconds(5);
         }
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, ev.release(), 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, ev.release(), 0));
 
         TAutoPtr<IEventHandle> handle;
         const auto* response = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle, TDuration::Minutes(2));
@@ -628,7 +628,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
             it->Host = host;
         }
         auto newEv = IEventHandle::Downcast<TEvInterconnect::TEvNodesInfo>(
-            new IEventHandle((*ev)->Recipient, (*ev)->Sender, new TEvInterconnect::TEvNodesInfo(nodes))
+            IEventHandle::Create((*ev)->Recipient, (*ev)->Sender, NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes))
         );
         ev->Swap(newEv);
     }
@@ -694,9 +694,9 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         };
         runtime.SetObserverFunc(observerFunc);
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_merge_records(isMergeRecords);
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         return runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
     }
 
@@ -822,11 +822,11 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         };
         runtime.SetObserverFunc(observerFunc);
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_merge_records(true);
         request->Request.set_return_hints(returnHints);
 
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         return runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
     }
 
@@ -881,14 +881,14 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
             bridgeInfo->StaticNodeIdToPile[runtime.GetNodeId(1)] = &bridgeInfo->Piles.back();
         }
 
-        auto* nodeWardenStorageConfig = new TEvNodeWardenStorageConfig(std::make_shared<NKikimrBlobStorage::TStorageConfig>(), false, nullptr);
+        auto* nodeWardenStorageConfig = NActors::NewEvent<TEvNodeWardenStorageConfig>(std::make_shared<NKikimrBlobStorage::TStorageConfig>(), false, nullptr);
         nodeWardenStorageConfig->BridgeInfo = bridgeInfo;
-        runtime.Send(new IEventHandle(GetNameserviceActorId(), runtime.AllocateEdgeActor(), nodeWardenStorageConfig));
+        runtime.Send(IEventHandle::Create(GetNameserviceActorId(), runtime.AllocateEdgeActor(), nodeWardenStorageConfig));
 
         if (bridgeModeEnabled) {
             // NodeWarden defers bridge-mode queries until it has bridge information.
-            runtime.Send(new IEventHandle(MakeBlobStorageNodeWardenID(runtime.GetNodeId(0)), sender,
-                new TEvNodeWardenStorageConfig(std::make_shared<NKikimrBlobStorage::TStorageConfig>(), false, bridgeInfo)));
+            runtime.Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(runtime.GetNodeId(0)), sender,
+                NActors::NewEvent<TEvNodeWardenStorageConfig>(std::make_shared<NKikimrBlobStorage::TStorageConfig>(), false, bridgeInfo)));
         }
 
         const ui32 ordinaryGroupId = GROUP_START_ID + 1000;
@@ -976,13 +976,13 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         };
         runtime.SetObserverFunc(observerFunc);
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_merge_records(true);
         if (registry == EBridgePileRegistry::MissingConfigReply) {
             request->Request.set_return_verbose_status(true);
         }
 
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         return runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
     }
 
@@ -1091,7 +1091,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
             node.Location = TNodeLocation(dataCenter, {}, TStringBuilder() << "rack-" << node.NodeId, "unit-1");
         }
         auto newEv = IEventHandle::Downcast<TEvInterconnect::TEvNodesInfo>(
-            new IEventHandle((*ev)->Recipient, (*ev)->Sender, new TEvInterconnect::TEvNodesInfo(nodes))
+            IEventHandle::Create((*ev)->Recipient, (*ev)->Sender, NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes))
         );
         ev->Swap(newEv);
     }
@@ -1198,9 +1198,9 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         };
         runtime.SetObserverFunc(observerFunc);
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_merge_records(true);
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         return runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
     }
 
@@ -1344,8 +1344,8 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         };
         runtime.SetObserverFunc(observerFunc);
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         NHealthCheck::TEvSelfCheckResult* result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle);
 
         int storageIssuesCount = 0;
@@ -1387,8 +1387,8 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         };
         runtime.SetObserverFunc(observerFunc);
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         NHealthCheck::TEvSelfCheckResult* result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle);
 
         int storageIssuesCount = 0;
@@ -1961,13 +1961,13 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
             }
         });
 
-        auto request = std::make_unique<NHealthCheck::TEvSelfCheckRequest>();
+        auto request = NActors::MakeEventUnique<NHealthCheck::TEvSelfCheckRequest>();
         request->Database = "/Root/serverless";
         request->Request.set_return_verbose_status(true);
         if (timeout) {
             request->Request.mutable_operation_params()->mutable_operation_timeout()->set_seconds(5);
         }
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request.release(), 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request.release(), 0));
 
         TAutoPtr<IEventHandle> handle;
         const auto* response = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle, TDuration::Minutes(2));
@@ -2128,10 +2128,10 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_return_verbose_status(true);
         request->Database = "/Root/serverless";
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
         Ctest << result.ShortDebugString();
         UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck::GOOD);
@@ -2233,10 +2233,10 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_return_verbose_status(true);
         request->Database = "/Root/serverless";
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
 
         Ctest << result.ShortDebugString();
@@ -2344,9 +2344,9 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_return_verbose_status(true);
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
         Ctest << result.ShortDebugString();
         UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck::GOOD);
@@ -2448,9 +2448,9 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_return_verbose_status(true);
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
         Ctest << result.ShortDebugString();
         UNIT_ASSERT(HasTabletIssue(result));
@@ -2550,9 +2550,9 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_return_verbose_status(true);
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
 
         Ctest << result.ShortDebugString();
@@ -2648,10 +2648,10 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_return_verbose_status(true);
         request->Database = "/Root/serverless";
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
 
         Ctest << result.ShortDebugString();
@@ -2764,9 +2764,9 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_return_verbose_status(true);
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
 
         UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck::EMERGENCY);
@@ -2913,9 +2913,9 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_return_verbose_status(true);
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
 
         Ctest << result.ShortDebugString();
@@ -3064,10 +3064,10 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_return_verbose_status(true);
         request->Database = "/Root/database";
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
 
         Ctest << result.ShortDebugString();
@@ -3118,10 +3118,10 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_return_verbose_status(true);
         request->Database = "/Root";
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
 
         Ctest << result.ShortDebugString() << Endl;
@@ -3198,9 +3198,9 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.mutable_operation_params()->mutable_operation_timeout()->set_seconds(20);
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         const TInstant start = runtime.GetCurrentTime();
 
         TDispatchOptions opts;
@@ -3210,8 +3210,8 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
 
         // pipe to bsc fails after bsc requests were already timed out
         for (const auto& actor : bscClients) {
-            runtime.Send(new IEventHandle(actor, actor,
-                new TEvTabletPipe::TEvClientConnected(bscId, NKikimrProto::ERROR, TActorId(), TActorId(), false, false, 0)));
+            runtime.Send(IEventHandle::Create(actor, actor,
+                NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(bscId, NKikimrProto::ERROR, TActorId(), TActorId(), false, false, 0)));
         }
         runtime.SimulateSleep(TDuration::Seconds(1));
         // bsc requests must not be accounted twice, so we still wait for hive
@@ -3250,9 +3250,9 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         bridgeInfo->SelfNodePile = bridgeInfo->Piles.data();
         bridgeInfo->StaticNodeIdToPile[runtime.GetNodeId(0)] = &bridgeInfo->Piles[0];
 
-        auto* nodeWardenStorageConfig = new TEvNodeWardenStorageConfig(std::make_shared<NKikimrBlobStorage::TStorageConfig>(), false, nullptr);
+        auto* nodeWardenStorageConfig = NActors::NewEvent<TEvNodeWardenStorageConfig>(std::make_shared<NKikimrBlobStorage::TStorageConfig>(), false, nullptr);
         nodeWardenStorageConfig->BridgeInfo = bridgeInfo;
-        runtime.Send(new IEventHandle(GetNameserviceActorId(), runtime.AllocateEdgeActor(), nodeWardenStorageConfig));
+        runtime.Send(IEventHandle::Create(GetNameserviceActorId(), runtime.AllocateEdgeActor(), nodeWardenStorageConfig));
 
         auto observerFunc = [&](TAutoPtr<IEventHandle>& ev) {
             auto type = ev->GetTypeRewrite();
@@ -3280,10 +3280,10 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_return_verbose_status(true);
         request->Database = "/Root";
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
 
         Ctest << result.ShortDebugString() << Endl;
@@ -3397,9 +3397,9 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
             for (ui32 node = 0; node < scenario.StaticNodes; ++node) {
                 bridgeInfo->StaticNodeIdToPile[runtime.GetNodeId(node)] = &bridgeInfo->Piles[0];
             }
-            auto* config = new TEvNodeWardenStorageConfig(std::make_shared<NKikimrBlobStorage::TStorageConfig>(), false, nullptr);
+            auto* config = NActors::NewEvent<TEvNodeWardenStorageConfig>(std::make_shared<NKikimrBlobStorage::TStorageConfig>(), false, nullptr);
             config->BridgeInfo = bridgeInfo;
-            runtime.Send(new IEventHandle(GetNameserviceActorId(), runtime.AllocateEdgeActor(), config));
+            runtime.Send(IEventHandle::Create(GetNameserviceActorId(), runtime.AllocateEdgeActor(), config));
         }
 
         ui32 groupId = 0;
@@ -3551,14 +3551,14 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
 
         TActorId sender = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
-        auto* request = new NHealthCheck::TEvSelfCheckRequest;
+        auto* request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_return_verbose_status(true);
         request->Request.set_merge_records(scenario.MergeRecords);
         if (scenario.OperationTimeout) {
             SetDuration(scenario.OperationTimeout, *request->Request.mutable_operation_params()->mutable_operation_timeout());
         }
         request->Database = "/Root";
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
         Ctest << result.ShortDebugString() << Endl;
         return result;
@@ -4099,10 +4099,10 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_return_verbose_status(true);
         request->Database = "/Root";
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
 
         Ctest << result.ShortDebugString() << Endl;
@@ -4167,7 +4167,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         runtime->AdvanceCurrentTime(TDuration::Minutes(5));
 
         TAutoPtr<IEventHandle> handle;
-        runtime->Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest(), 0));
+        runtime->Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>(), 0));
         auto result = runtime->GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
         Cerr << result.ShortDebugString();
 
@@ -4198,7 +4198,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         runtime->AdvanceCurrentTime(TDuration::Minutes(5));
 
         TAutoPtr<IEventHandle> handle;
-        runtime->Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest(), 0));
+        runtime->Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>(), 0));
         auto result = runtime->GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
         Cerr << result.ShortDebugString();
 
@@ -4236,7 +4236,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         runtime->AdvanceCurrentTime(TDuration::Minutes(5));
 
         TAutoPtr<IEventHandle> handle;
-        runtime->Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest(), 0));
+        runtime->Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>(), 0));
         auto result = runtime->GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
         Cerr << result.ShortDebugString();
 
@@ -4269,7 +4269,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
 
         {
             TAutoPtr<IEventHandle> handle;
-            runtime->Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest(), 0));
+            runtime->Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>(), 0));
             auto result = runtime->GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
             Cerr << result.ShortDebugString() << Endl;
 
@@ -4282,7 +4282,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
 
         {
             TAutoPtr<IEventHandle> handle;
-            runtime->Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest(), 0));
+            runtime->Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>(), 0));
             auto result = runtime->GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
             Cerr << result.ShortDebugString() << Endl;
 
@@ -4322,7 +4322,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         runtime->AdvanceCurrentTime(TDuration::Minutes(5));
 
         TAutoPtr<IEventHandle> handle;
-        runtime->Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest(), 0));
+        runtime->Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>(), 0));
         auto result = runtime->GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
         Cerr << result.ShortDebugString();
 
@@ -4413,9 +4413,9 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         server.StartPQTablets(10);
 
         TAutoPtr<IEventHandle> handle;
-        auto ev = std::make_unique<NHealthCheck::TEvSelfCheckRequest>();
+        auto ev = NActors::MakeEventUnique<NHealthCheck::TEvSelfCheckRequest>();
         ev->Database = "/Root/database";
-        runtime->Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, ev.release(), 0));
+        runtime->Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, ev.release(), 0));
         runtime->GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle);
 
         UNIT_ASSERT_VALUES_EQUAL(infoObserver.TabletCount, tabletObserver.TabletCount / 2);
@@ -4449,11 +4449,11 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         ChangeNodeRestartsPerPeriod(runtime, sender, restartsYellow, restartsOrange);
 
         TAutoPtr<IEventHandle> handle;
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_return_verbose_status(true);
         request->Database = "/Root/database";
 
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
         Ctest << result.ShortDebugString() << Endl;
 
@@ -4556,7 +4556,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
                         nodes->begin()->NodeId = nodeId;
                     }
                     auto newEv = IEventHandle::Downcast<TEvInterconnect::TEvNodesInfo>(
-                        new IEventHandle((*x)->Recipient, (*x)->Sender, new TEvInterconnect::TEvNodesInfo(nodes))
+                        IEventHandle::Create((*x)->Recipient, (*x)->Sender, NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes))
                     );
                     x->Swap(newEv);
                     break;
@@ -4604,9 +4604,9 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         runtime.SetObserverFunc(observerFunc);
 
         TAutoPtr<IEventHandle> handle;
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_return_verbose_status(true);
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
 
         if (layoutCorrect) {
@@ -4696,9 +4696,9 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         runtime.SetObserverFunc(observerFunc);
 
         TAutoPtr<IEventHandle> handle;
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_return_verbose_status(true);
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
 
         bool pdiskIssueFoundInResult = false;
@@ -4735,10 +4735,10 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
                         if (!targetActor) {
                             targetActor = ev->Recipient;
                             runtime.Send(ev.Release());
-                            runtime.Send(new IEventHandle(
+                            runtime.Send(IEventHandle::Create(
                                 *targetActor,
                                 sender,
-                                new NHealthCheck::TEvPrivate::TEvRetryNodeWhiteboard(1, TEvWhiteboard::TEvSystemStateRequest::EventType)
+                                NActors::NewEvent<NHealthCheck::TEvPrivate::TEvRetryNodeWhiteboard>(1, TEvWhiteboard::TEvSystemStateRequest::EventType)
                             ));
 
                         }
@@ -4750,7 +4750,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
             return TTestActorRuntime::EEventAction::PROCESS;
         };
         runtime.SetObserverFunc(observerFunc);
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest(), 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>(), 0));
 
         auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
         UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck::GOOD);
@@ -4777,11 +4777,11 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
             auto nodeId = ev->Sender.NodeId();
             Cerr << "Observing " << ev->ToString() << Endl;
             runtime.Send(ev.Release());
-            runtime.Send(new IEventHandle(actor, sender, new TEvInterconnect::TEvNodeDisconnected(nodeId)));
+            runtime.Send(IEventHandle::Create(actor, sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(nodeId)));
         });
 
         TBlockEvents<TEvHive::TEvResponseHiveInfo> block(runtime); // just make it arrive later
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest(), 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>(), 0));
         runtime.DispatchEvents({}, TDuration::MilliSeconds(500));
         block.Stop().Unblock();
         auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
@@ -4855,14 +4855,14 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
             auto nodeId = ev->Sender.NodeId();
             auto nodeIdx = nodeId - runtime.GetNodeId(0);
             if (nodeIdx < deadNodes) {
-                runtime.Send(new IEventHandle(actor, actor, new TEvInterconnect::TEvNodeDisconnected(nodeId)), actor.NodeId() - runtime.GetNodeId(0));
+                runtime.Send(IEventHandle::Create(actor, actor, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(nodeId)), actor.NodeId() - runtime.GetNodeId(0));
                 ev.Reset();
             }
         });
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest();
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_merge_records(true);
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
         Cerr << result.ShortDebugString() << Endl;
         if (expectedStatus) {
@@ -4956,10 +4956,10 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_return_verbose_status(true);
         request->Database = "/Root";
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
 
         Ctest << result.ShortDebugString() << Endl;
@@ -4995,9 +4995,9 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         bridgeInfo->StaticNodeIdToPile[runtime.GetNodeId(2)] = &bridgeInfo->Piles[1];
         bridgeInfo->StaticNodeIdToPile[runtime.GetNodeId(3)] = &bridgeInfo->Piles[1];
 
-        auto* nodeWardenStorageConfig = new TEvNodeWardenStorageConfig(std::make_shared<NKikimrBlobStorage::TStorageConfig>(), false, nullptr);
+        auto* nodeWardenStorageConfig = NActors::NewEvent<TEvNodeWardenStorageConfig>(std::make_shared<NKikimrBlobStorage::TStorageConfig>(), false, nullptr);
         nodeWardenStorageConfig->BridgeInfo = bridgeInfo;
-        runtime.Send(new IEventHandle(GetNameserviceActorId(), runtime.AllocateEdgeActor(), nodeWardenStorageConfig));
+        runtime.Send(IEventHandle::Create(GetNameserviceActorId(), runtime.AllocateEdgeActor(), nodeWardenStorageConfig));
 
         auto configObserver = runtime.AddObserver<TEvNodeWardenStorageConfig>([&](TEvNodeWardenStorageConfig::TPtr& ev) {
             ev->Get()->BridgeInfo = bridgeInfo;
@@ -5034,10 +5034,10 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        auto *request = new NHealthCheck::TEvSelfCheckRequest;
+        auto *request = NActors::NewEvent<NHealthCheck::TEvSelfCheckRequest>();
         request->Request.set_return_verbose_status(true);
         request->Database = "/Root";
-        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
+        runtime.Send(IEventHandle::Create(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
 
         Ctest << result.ShortDebugString() << Endl;

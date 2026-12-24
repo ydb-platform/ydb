@@ -263,7 +263,7 @@ private:
             {"issues", result.Issues().ToOneLineString()});
 
         const auto status = GetYdbStatus(result);
-        auto responseEv = MakeHolder<TEvKqp::TEvSplitResponse>(
+        auto responseEv = NActors::MakeEventUnique<TEvKqp::TEvSplitResponse>(
             status, result.Issues(),
             QueryId, std::move(result.Exprs), std::move(result.World), std::move(result.Ctx));
         AsyncSplitResult.Reset();
@@ -271,7 +271,7 @@ private:
         // End the spans before the receiver can consume the result.
         FinishCompileTrace(status);
         EndQueryTraceSpan(CompileActorSpan, status);
-        Send(Owner, responseEv.Release(), 0, 0, CompileActorSpan.GetTraceId());
+        Send(Owner, responseEv.release(), 0, 0, CompileActorSpan.GetTraceId());
 
         Counters->ReportCompileFinish(DbCounters);
 
@@ -284,8 +284,8 @@ private:
             NYql::TIssue issue(NYql::TPosition(), "PostgreSQL syntax is not supported");
             return ReplyError(Ydb::StatusIds::BAD_REQUEST, {issue});
         }
-        TimeoutTimerActorId = CreateLongTimer(ctx, CompilationTimeout, new IEventHandle(SelfId(), SelfId(),
-            new TEvents::TEvWakeup()));
+        TimeoutTimerActorId = CreateLongTimer(ctx, CompilationTimeout, IEventHandle::Create(SelfId(), SelfId(),
+            NActors::NewEvent<TEvents::TEvWakeup>()));
 
         const auto prepareSettings = PrepareCompilationSettings(ctx);
         AsyncSplitResult = KqpHost->SplitQuery(QueryRef, prepareSettings);
@@ -298,8 +298,7 @@ private:
 
         auto callback = [actorSystem, selfId](const TFuture<bool>& future) {
             bool finished = future.GetValue();
-            auto processEv = MakeHolder<TEvKqp::TEvContinueProcess>(0, finished);
-            actorSystem->Send(selfId, processEv.Release());
+            actorSystem->Send(selfId, NActors::NewEvent<TEvKqp::TEvContinueProcess>(0, finished));
         };
 
         AsyncSplitResult->Continue().Apply(callback);
@@ -336,8 +335,8 @@ private:
             {"queryText", GetQueryTextForLog(QueryId.Text())},
             {"startTime", StartTime});
 
-        TimeoutTimerActorId = CreateLongTimer(ctx, CompilationTimeout, new IEventHandle(SelfId(), SelfId(),
-            new TEvents::TEvWakeup()));
+        TimeoutTimerActorId = CreateLongTimer(ctx, CompilationTimeout, IEventHandle::Create(SelfId(), SelfId(),
+            NActors::NewEvent<TEvents::TEvWakeup>()));
 
         TYqlLogScope logScope(ctx, NKikimrServices::KQP_YQL, YqlName, UserRequestContext->TraceId);
 
@@ -463,8 +462,7 @@ private:
 
         auto callback = [actorSystem, selfId](const TFuture<bool>& future) {
             bool finished = future.GetValue();
-            auto processEv = MakeHolder<TEvKqp::TEvContinueProcess>(0, finished);
-            actorSystem->Send(selfId, processEv.Release());
+            actorSystem->Send(selfId, NActors::NewEvent<TEvKqp::TEvContinueProcess>(0, finished));
         };
 
         AsyncCompileResult->Continue().Apply(callback);
@@ -591,7 +589,7 @@ private:
         if (ReplayMessageUserView) {
             KqpCompileResult->ReplayMessageUserView = std::move(*ReplayMessageUserView);
         }
-        auto responseEv = MakeHolder<TEvKqp::TEvCompileResponse>(KqpCompileResult);
+        auto responseEv = NActors::MakeEventUnique<TEvKqp::TEvCompileResponse>(KqpCompileResult);
         responseEv->PreCboSnapshot = std::move(preCboSnapshot);
 
         responseEv->CacheOutput = std::move(cacheOutput);
@@ -621,7 +619,7 @@ private:
         FinishCompileTrace(KqpCompileResult->Status);
         auto compileSpanId = CompileActorSpan.GetTraceId();
         EndQueryTraceSpan(CompileActorSpan, KqpCompileResult->Status);
-        Send(Owner, responseEv.Release(), 0, 0, std::move(compileSpanId));
+        Send(Owner, responseEv.release(), 0, 0, std::move(compileSpanId));
 
         Counters->ReportCompileFinish(DbCounters);
 

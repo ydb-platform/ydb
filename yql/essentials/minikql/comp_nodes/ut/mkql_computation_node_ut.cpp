@@ -10,15 +10,13 @@
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 
 #include <cfloat>
+#include <cmath>
 #include <array>
 #include <utility>
-#include <random>
 
 namespace NKikimr::NMiniKQL {
 
 namespace {
-
-constexpr auto TotalSambles = 222222U;
 
 template <typename T>
 void AssertNumericValuesEqual(T actual, T expected) {
@@ -30,70 +28,6 @@ void AssertNumericValuesEqual(T actual, T expected) {
 }
 
 } // namespace
-
-std::vector<std::pair<i8, double>> MakeSamples() {
-    std::default_random_engine eng;
-    std::uniform_int_distribution<int> keys(-100, +100);
-    std::uniform_real_distribution<double> unif(-999.0, +999.0);
-
-    std::vector<std::pair<i8, double>> samples(TotalSambles);
-
-    eng.seed(std::time(nullptr));
-    std::generate(samples.begin(), samples.end(), [&] {
-        return std::pair<i8, double>{keys(eng), unif(eng)};
-    });
-    return samples;
-}
-
-std::vector<std::pair<ui16, double>> MakeOtherSamples() {
-    std::default_random_engine eng;
-    std::uniform_int_distribution<ui16> keys(0U, 65535U);
-    std::uniform_real_distribution<double> unif(-999.0, +999.0);
-
-    std::vector<std::pair<ui16, double>> samples(TotalSambles);
-
-    eng.seed(std::time(nullptr));
-    std::generate(samples.begin(), samples.end(), [&] {
-        return std::pair<ui16, double>{keys(eng), unif(eng)};
-    });
-    return samples;
-}
-
-std::vector<std::tuple<ui64, std::string, std::string, double, double, double, double>> MakeTpchSamples() {
-    std::default_random_engine eng;
-    std::uniform_int_distribution<ui64> dates(694303200000000ULL, 9124596000000005ULL);
-    std::uniform_int_distribution<int> keys(0U, 3U);
-    std::uniform_real_distribution<double> prices(900., 105000.0);
-    std::uniform_real_distribution<double> taxes(0., 0.08);
-    std::uniform_real_distribution<double> discs(0., 0.1);
-    std::uniform_real_distribution<double> qntts(1., 50.);
-
-    std::random_device rd;
-    std::mt19937 gen(rd());
-
-    std::vector<std::tuple<ui64, std::string, std::string, double, double, double, double>> samples(TotalSambles);
-
-    eng.seed(std::time(nullptr));
-
-    std::generate(samples.begin(), samples.end(), [&]() {
-        switch (keys(gen)) {
-            case 0U:
-                return std::make_tuple(dates(gen), "N", "O", prices(gen), taxes(gen), discs(gen), qntts(gen));
-            case 1U:
-                return std::make_tuple(dates(gen), "A", "F", prices(gen), taxes(gen), discs(gen), qntts(gen));
-            case 2U:
-                return std::make_tuple(dates(gen), "N", "F", prices(gen), taxes(gen), discs(gen), qntts(gen));
-            case 3U:
-                return std::make_tuple(dates(gen), "R", "F", prices(gen), taxes(gen), discs(gen), qntts(gen));
-        }
-        Y_ABORT("Unexpected");
-    });
-    return samples;
-}
-
-extern const std::vector<std::pair<i8, double>> I8Samples = MakeSamples();
-extern const std::vector<std::pair<ui16, double>> Ui16Samples = MakeOtherSamples();
-extern const std::vector<std::tuple<ui64, std::string, std::string, double, double, double, double>> TpchSamples = MakeTpchSamples();
 
 Y_UNIT_TEST_SUITE(TMiniKQLComputationNodeTest) {
 Y_UNIT_TEST_LLVM(TestEmbeddedByteAt) {
@@ -3036,114 +2970,27 @@ Y_UNIT_TEST_LLVM(TestSqueezeToListWithLimit) {
     AssertUnboxedValueElementEqual(full, TVector<float>{0.0F, 1.1F, -3.14F});
 }
 
-Y_UNIT_TEST_LLVM(TestPerfHolders) {
-    TSetup<LLVM> setup;
-    TProgramBuilder& pb = *setup.PgmBuilder;
-
-    const auto ui32Type = pb.NewDataType(NUdf::TDataType<ui32>::Id);
-    const auto strType = pb.NewDataType(NUdf::TDataType<char*>::Id);
-    const auto structType = pb.NewStructType({{"key", ui32Type}, {"value", strType}});
-    const auto mark = pb.NewDataLiteral<NUdf::EDataSlot::String>("!");
-
-    const auto listType = pb.NewListType(structType);
-    TCallableBuilder listRet(pb.GetTypeEnvironment(), "TestList", listType);
-    const auto listNode = listRet.Build();
-
-    const auto pgmReturn = pb.Map(pb.LazyList(TRuntimeNode(listNode, /*isImmediate=*/false)),
-                                  [&](TRuntimeNode item) {
-                                      return pb.NewStruct({{"key", pb.Member(item, "key")},
-                                                           {"value", pb.AggrConcat(mark, pb.Member(item, "value"))}});
-                                  });
-
-    std::vector<ui32> src(10000U);
-    std::iota(src.begin(), src.end(), 0U);
-
-    const auto myStructFactory = [](const THolderFactory& factory, ui32 i) {
-        NUdf::TUnboxedValue* itemsPtr = nullptr;
-        const auto structObj = factory.CreateDirectArrayHolder(2U, itemsPtr);
-        itemsPtr[0] = NUdf::TUnboxedValuePod(ui32(i));
-        itemsPtr[1] = MakeString("ABCDEFGHIJKL");
-        return structObj;
+Y_UNIT_TEST(TestGrepReusedRow) {
+    TSetup<false> setup;
+    auto& builder = *setup.PgmBuilder;
+    using TRow = NTest::TStructType<NTest::TStructMember<"key", ui32>, NTest::TStructMember<"value", TStringBuf>>;
+    const auto input = builder.Arg(NTest::ConvertToMinikqlType<TRow>(builder));
+    const auto needle = builder.NewDataLiteral<NUdf::EDataSlot::String>("ABCDE");
+    const auto matches = builder.Equals(builder.Member(input, "value"), needle);
+    const auto graph = setup.BuildGraph(matches, {input.GetNode()});
+    auto* entry = graph->GetEntryPoint(0, /*require=*/true);
+    NUdf::TUnboxedValue* fields = nullptr;
+    const NUdf::TUnboxedValue row = graph->GetHolderFactory().CreateDirectArrayHolder(2, fields);
+    fields[0] = NUdf::TUnboxedValuePod(ui32(0));
+    const auto evaluate = [&](TStringBuf text) {
+        fields[1] = NUdf::TUnboxedValuePod::Embedded(text);
+        entry->SetValue(graph->GetContext(), NUdf::TUnboxedValue(row));
+        return graph->GetValue().Get<bool>();
     };
 
-    const auto t1 = TInstant::Now();
-    {
-        const auto graph = setup.BuildGraph(pgmReturn, {listNode});
-        NUdf::TUnboxedValue* items = nullptr;
-        graph->GetEntryPoint(0, /*require=*/true)->SetValue(graph->GetContext(), graph->GetHolderFactory().CreateDirectArrayHolder(src.size(), items));
-        std::transform(src.cbegin(), src.cend(), items, std::bind(myStructFactory, std::ref(graph->GetHolderFactory()), std::placeholders::_1));
-
-        const auto iterator = graph->GetValue().GetListIterator();
-        ui32 i = 0U;
-        for (NUdf::TUnboxedValue current; iterator.Next(current); ++i) {
-            UNIT_ASSERT_VALUES_EQUAL(current.GetElement(0).template Get<ui32>(), i);
-            UNBOXED_VALUE_STR_EQUAL(current.GetElement(1), "!ABCDEFGHIJKL");
-        }
-    }
-
-    const auto t2 = TInstant::Now();
-    Cout << t2 - t1 << Endl;
-}
-
-Y_UNIT_TEST_LLVM(TestPerfGrep) {
-    TSetup<LLVM> setup;
-    TProgramBuilder& pb = *setup.PgmBuilder;
-
-    const auto ui32Type = pb.NewDataType(NUdf::TDataType<ui32>::Id);
-    const auto strType = pb.NewDataType(NUdf::TDataType<char*>::Id);
-    auto structType = pb.NewEmptyStructType();
-    structType = pb.NewStructType(structType, "key", ui32Type);
-    structType = pb.NewStructType(structType, "value", strType);
-    const auto keyIndex = AS_TYPE(TStructType, structType)->GetMemberIndex("key");
-    const auto valueIndex = AS_TYPE(TStructType, structType)->GetMemberIndex("value");
-
-    TRuntimeNode rowArg = pb.Arg(structType);
-
-    const auto pgmReturn = pb.Equals(pb.Member(rowArg, "value"),
-                                     pb.NewDataLiteral<NUdf::EDataSlot::String>("ABCDE"));
-
-    const auto t1 = TInstant::Now();
-    {
-        const auto graph = setup.BuildGraph(pgmReturn, {rowArg.GetNode()});
-        const auto row = graph->GetEntryPoint(0, /*require=*/true);
-
-        NUdf::TUnboxedValue* items = nullptr;
-        const auto structObj = graph->GetHolderFactory().CreateDirectArrayHolder(2, items);
-        graph->Prepare();
-        const ui32 n = 10000;
-        for (ui32 i = 0; i < n; ++i) {
-            items[keyIndex] = NUdf::TUnboxedValuePod(i);
-            items[valueIndex] = NUdf::TUnboxedValuePod::Embedded("ABCDF");
-            row->SetValue(graph->GetContext(), NUdf::TUnboxedValuePod(structObj));
-            const bool keep = graph->GetValue().template Get<bool>();
-            UNIT_ASSERT(!keep);
-        }
-    }
-
-    const auto t2 = TInstant::Now();
-    Cout << t2 - t1 << Endl;
-}
-
-Y_NO_INLINE NUdf::TUnboxedValuePod SpecialFunc(const NUdf::TUnboxedValuePod* args) {
-    const auto stringRef = args[1].AsStringRef();
-    return NUdf::TUnboxedValuePod(stringRef.Size() == 5 && std::memcmp(stringRef.Data(), "ABCDE", 5) == 0);
-}
-
-Y_UNIT_TEST_LLVM(TestPerfGrepSpecialFunc) {
-    const auto t1 = TInstant::Now();
-    {
-        std::array<NUdf::TUnboxedValuePod, 2> items;
-        const ui32 n = 10000;
-        for (ui32 i = 0; i < n; ++i) {
-            items[0] = NUdf::TUnboxedValuePod(i);
-            items[1] = NUdf::TUnboxedValuePod::Embedded("ABCDF");
-            bool keep = SpecialFunc(items.data()).template Get<bool>();
-            UNIT_ASSERT(!keep);
-        }
-    }
-
-    const auto t2 = TInstant::Now();
-    Cout << t2 - t1 << Endl;
+    UNIT_ASSERT(evaluate("ABCDE"));
+    UNIT_ASSERT(!evaluate("ABCDF"));
+    UNIT_ASSERT(evaluate("ABCDE"));
 }
 
 Y_UNIT_TEST_LLVM(TestBuiltinsAdd) {

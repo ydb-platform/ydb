@@ -143,6 +143,9 @@ std::optional<TString> FormatSimpleExpression(TExprNode::TPtr node, const TExprN
     if (auto literal = FormatAtomLiteral(node)) {
         return literal;
     }
+    if (auto param = TMaybeNode<TCoParameter>(node)) {
+        return param.Cast().Name().StringValue();
+    }
     if (node->IsCallable("Member")) {
         if (node->ChildrenSize() == 2 && node->Child(1)->IsAtom()) {
             if (node->Child(0) == row) {
@@ -155,16 +158,17 @@ std::optional<TString> FormatSimpleExpression(TExprNode::TPtr node, const TExprN
     if (node->IsCallable({"SafeCast", "Just", "Unwrap", "Convert"})) {
         return node->ChildrenSize() >= 1 ? FormatSimpleExpression(node->ChildPtr(0), row, registry, depth + 1) : std::optional<TString>();
     }
-    if (node->IsCallable("Coalesce")) {
+    if (node->IsCallable({"Coalesce", "Min"})) {
         if (node->ChildrenSize() != 2) {
             return {};
         }
-        auto value = FormatSimpleExpression(node->ChildPtr(0), row, registry, depth + 1);
-        auto fallback = FormatSimpleExpression(node->ChildPtr(1), row, registry, depth + 1);
-        if (!value || !fallback) {
+        auto left = FormatSimpleExpression(node->ChildPtr(0), row, registry, depth + 1);
+        auto right = FormatSimpleExpression(node->ChildPtr(1), row, registry, depth + 1);
+        if (!left || !right) {
             return {};
         }
-        return TStringBuilder() << "Coalesce(" << *value << ", " << *fallback << ")";
+        const auto separator = node->IsCallable("Min") ? "," : ", ";
+        return TStringBuilder() << node->Content() << "(" << *left << separator << *right << ")";
     }
     if (IsBinaryCallable(node->Content())) {
         return FormatSimpleBinary(node, row, registry, depth);

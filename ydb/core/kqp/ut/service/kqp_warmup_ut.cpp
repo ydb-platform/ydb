@@ -34,7 +34,7 @@ namespace {
         const NACLib::TUserToken& token, const TString& query, Ydb::ResultSet* result = nullptr)
     {
         auto edge = runtime.AllocateEdgeActor(nodeIndex);
-        auto event = std::make_unique<TEvKqp::TEvQueryRequest>();
+        auto event = NActors::MakeEventUnique<TEvKqp::TEvQueryRequest>();
         event->Record.SetUserToken(token.SerializeAsString());
         auto& request = *event->Record.MutableRequest();
         request.SetDatabase("/Root");
@@ -46,7 +46,7 @@ namespace {
         request.MutableQueryCachePolicy()->set_keep_in_cache(true);
         request.MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
         request.MutableTxControl()->set_commit_tx(true);
-        runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId(nodeIndex)), edge,
+        runtime.Send(IEventHandle::Create(MakeKqpProxyID(runtime.GetNodeId(nodeIndex)), edge,
             event.release()), nodeIndex);
         auto response = runtime.GrabEdgeEvent<TEvKqp::TEvQueryResponse>(edge, TDuration::Seconds(10));
         UNIT_ASSERT(response);
@@ -449,8 +449,8 @@ namespace {
             env.Runtime.DispatchEvents(opts, TDuration::Seconds(1));
         }
 
-        env.Runtime.Send(new IEventHandle(warmupActorId, warmupEdge,
-            new TEvStartWarmup(env.NodeCount, CollectNodeIds(env))), env.NodeId);
+        env.Runtime.Send(IEventHandle::Create(warmupActorId, warmupEdge,
+            NActors::NewEvent<TEvStartWarmup>(env.NodeCount, CollectNodeIds(env))), env.NodeId);
         return env.Runtime.GrabEdgeEvent<TEvKqpWarmupComplete>(warmupEdge, timeout);
     }
 
@@ -1476,8 +1476,8 @@ namespace {
                 env.Runtime.DispatchEvents(opts, TDuration::Seconds(1));
             }
 
-            env.Runtime.Send(new IEventHandle(warmupActorId, warmupEdge,
-                new TEvStartWarmup(env.NodeCount, CollectNodeIds(env))), env.NodeId);
+            env.Runtime.Send(IEventHandle::Create(warmupActorId, warmupEdge,
+                NActors::NewEvent<TEvStartWarmup>(env.NodeCount, CollectNodeIds(env))), env.NodeId);
             auto warmupComplete = env.Runtime.GrabEdgeEvent<TEvKqpWarmupComplete>(
                 warmupEdge, warmupActorConfig.HardDeadline + TDuration::Seconds(5));
 
@@ -1524,8 +1524,8 @@ namespace {
                 env.Runtime.DispatchEvents(opts, TDuration::Seconds(1));
             }
 
-            env.Runtime.Send(new IEventHandle(warmupActorId, warmupEdge,
-                new TEvStartWarmup(env.NodeCount, CollectNodeIds(env))), env.NodeId);
+            env.Runtime.Send(IEventHandle::Create(warmupActorId, warmupEdge,
+                NActors::NewEvent<TEvStartWarmup>(env.NodeCount, CollectNodeIds(env))), env.NodeId);
             auto warmupComplete = env.Runtime.GrabEdgeEvent<TEvKqpWarmupComplete>(
                 warmupEdge, warmupActorConfig.HardDeadline + TDuration::Seconds(1));
 

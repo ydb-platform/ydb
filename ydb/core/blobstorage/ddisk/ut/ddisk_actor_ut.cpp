@@ -1081,6 +1081,10 @@ public:
     }
 };
 
+TIntrusivePtr<NMonitoring::TDynamicCounters> GetPersistentBufferCounters(TTestContext&, const TDiskHandle& disk) {
+    return disk.DiskCounters->GetSubgroup("subsystem", "persistent_buffer");
+}
+
 #if defined(__linux__)
 // The test thread controls completions outside actor activation, including the
 // interval before DDisk handles an error-retry event. No kernel ring is needed.
@@ -1157,10 +1161,6 @@ public:
 
 TIntrusivePtr<NMonitoring::TDynamicCounters> GetDirectIoCounters(TTestContext&, const TDiskHandle& disk) {
     return disk.DiskCounters->GetSubgroup("subsystem", "direct_io");
-}
-
-TIntrusivePtr<NMonitoring::TDynamicCounters> GetPersistentBufferCounters(TTestContext&, const TDiskHandle& disk) {
-    return disk.DiskCounters->GetSubgroup("subsystem", "persistent_buffer");
 }
 
 TIntrusivePtr<NMonitoring::TDynamicCounters> GetPersistentBufferEraseCounters(const TDiskHandle& disk) {
@@ -4223,10 +4223,43 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         auto held = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
         SendToDDisk(ctx, disk.PBServiceId, new NDDisk::TEvUnregisterPersistentBuffer(second), 101);
         auto close = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+        auto checkRemoval = [&](TStringBuf stage, std::optional<TDuration> timeLeft) {
+            auto request = NActors::MakeEventUnique<NDDisk::TEvGetPersistentBufferInfo>();
+            request->MonQuery.emplace().TabletId = 101;
+            auto reply = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(ctx, disk.PBServiceId, request.release());
+            UNIT_ASSERT(reply->Get()->MonInfo);
+            const auto& registrations = reply->Get()->MonInfo->Registrations;
+            UNIT_ASSERT_VALUES_EQUAL(registrations.size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(registrations.front().RemovalStage, stage);
+            const auto& remaining = registrations.front().RemovalTimeLeft;
+            UNIT_ASSERT_VALUES_EQUAL(remaining.has_value(), timeLeft.has_value());
+            if (timeLeft) {
+                UNIT_ASSERT_VALUES_EQUAL(*remaining, *timeLeft);
+            }
+        };
+        auto advance = [&] {
+            ctx.Runtime.Schedule(TDuration::MilliSeconds(50),
+                IEventHandle::Create(ctx.Edge, ctx.Edge, NActors::NewEvent<TEvents::TEvWakeup>()), nullptr, NodeId);
+            WaitFromDDisk<TEvents::TEvWakeup>(ctx);
+        };
+        checkRemoval("Close", std::nullopt);
         ctx.ReplyRawWriteOk(disk, *close);
+        advance(); // Let the close completion reach the actor before querying the grace interval.
+        checkRemoval("Wait", TDuration::MilliSeconds(150));
+        ctx.Runtime.SetWallClockOffset(TDuration::Seconds(1));
+        advance();
+        checkRemoval("Wait", TDuration::MilliSeconds(100));
+        ctx.Runtime.SetWallClockOffset(TDuration::Zero());
         auto remove = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+        checkRemoval("Remove", std::nullopt);
         ctx.ReplyRawWriteOk(disk, *remove);
         AssertStatus(WaitFromDDisk<NDDisk::TEvUnregisterPersistentBufferResult>(ctx), TReplyStatus::OK);
+        auto snapshotRequest = NActors::MakeEventUnique<NDDisk::TEvGetPersistentBufferInfo>();
+        snapshotRequest->MonQuery.emplace();
+        auto snapshot = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(ctx, disk.PBServiceId, snapshotRequest.release());
+        UNIT_ASSERT_VALUES_EQUAL(snapshot->Get()->MonInfo->RegistrationCount, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(snapshot->Get()->MonInfo->Tablets.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(snapshot->Get()->MonInfo->Tablets.front().TabletId, 100u);
         ctx.ReplyRawWriteOk(disk, *held);
         AssertStatus(WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx), TReplyStatus::OK);
         // the removal released the connection, so check over a new one of the same generation
@@ -6745,6 +6778,11 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             ctx, disk.PBServiceId, new NDDisk::TEvReadPersistentBuffer(creds, readSelector, lsn, 1, {true}));
         AssertStatus(readResult, TReplyStatus::OK);
         UNIT_ASSERT_VALUES_EQUAL(readResult->Get()->GetPayload(0).ConvertToString(), payload.substr(BlockSize * 3, BlockSize * 5));
+
+        const NDDisk::TBlockSelector outOfBoundsSelector{3, BlockSize * 3, BlockSize * 8};
+        auto outOfBoundsResult = SendToDDiskAndWait<NDDisk::TEvReadPersistentBufferResult>(
+            ctx, disk.PBServiceId, new NDDisk::TEvReadPersistentBuffer(creds, outOfBoundsSelector, lsn, 1, {true}));
+        AssertStatus(outOfBoundsResult, TReplyStatus::INCORRECT_REQUEST);
     }
 
     Y_UNIT_TEST(PersistentBufferReadThenWriteTunnel) {
@@ -12855,12 +12893,115 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             persistentBufferChunks, persistentBufferUniqueId, chunkData);
         const NDDisk::TQueryCredentials creds2 = Connect(ctx, disk2.PBServiceId, TabletId, 1);
         UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk2)->GetCounter("RegisteredTablets", false)->Val(), 2);
+        auto restoredRequest = NActors::MakeEventUnique<NDDisk::TEvGetPersistentBufferInfo>();
+        restoredRequest->MonQuery.emplace().TabletId = TabletId;
+        auto restored = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(ctx, disk2.PBServiceId, restoredRequest.release());
+        UNIT_ASSERT_VALUES_EQUAL(restored->Get()->MonInfo->RegistrationCount, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(restored->Get()->MonInfo->LiveBytes, firstPayload.size());
+        UNIT_ASSERT_VALUES_EQUAL(restored->Get()->MonInfo->Tablets.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(restored->Get()->MonInfo->Tablets.front().Records, 1u);
         SendToDDisk(ctx, disk2.PBServiceId, NActors::NewEvent<NDDisk::TEvGetPersistentBufferInfo>(false, false));
         auto info = WaitFromDDisk<NDDisk::TEvPersistentBufferInfo>(ctx);
         UNIT_ASSERT_VALUES_EQUAL(info->Get()->AllocatedChunks, persistentBufferChunks.size());
         UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk2)->GetCounter("AllocatedChunks", false)->Val(),
             persistentBufferChunks.size());
         readRestored(disk2, creds2, 1, firstPayload);
+    }
+
+    Y_UNIT_TEST(PersistentBufferMonitorRestoresLiveBytesAfterPartialErase) {
+        for (bool fastErase : {false, true}) {
+            TTestContext ctx;
+            ctx.Runtime.RegisterService(MakeBlobStorageNodeWardenID(NodeId), ctx.Edge);
+            constexpr ui32 PDiskId = 189;
+            constexpr ui32 SlotId = 1;
+            constexpr ui64 TabletId = 189;
+            ui64 persistentBufferUniqueId = 0;
+            NDDisk::TBlockSelector selector{1, 0, BlockSize};
+            std::unordered_map<ui32, TString> chunkData;
+            std::vector<ui32> persistentBufferChunks;
+
+            // Persist every acknowledged raw write, including erase metadata. The
+            // erased record's original header remains on disk until recovery replays it.
+            auto saveWrite = [&](const TDiskHandle& disk) {
+                auto raw = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+                TString data = raw->Get()->Data.ConvertToString();
+                if (!persistentBufferUniqueId) {
+                    auto* header = reinterpret_cast<const NDDisk::TPersistentBufferHeader*>(data.data());
+                    persistentBufferUniqueId = header->PersistentBufferUniqueId;
+                    UNIT_ASSERT(persistentBufferUniqueId);
+                }
+                auto& chunk = chunkData.try_emplace(raw->Get()->ChunkIdx, TTestContext::ChunkSize, '\0').first->second;
+                memcpy(chunk.Detach() + raw->Get()->Offset, data.data(), data.size());
+                ctx.ReplyRawWriteOk(disk, *raw);
+                return data;
+            };
+            auto assertSnapshot = [&](const TDiskHandle& disk, ui64 records) {
+                auto request = NActors::MakeEventUnique<NDDisk::TEvGetPersistentBufferInfo>();
+                request->MonQuery.emplace().TabletId = TabletId;
+                auto reply = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(ctx, disk.PBServiceId, request.release());
+                UNIT_ASSERT(reply->Get()->MonInfo);
+                auto& mon = *reply->Get()->MonInfo;
+                UNIT_ASSERT_VALUES_EQUAL(mon.State, "Ready");
+                UNIT_ASSERT_VALUES_EQUAL(mon.RegistrationCount, 1u);
+                UNIT_ASSERT_VALUES_EQUAL(mon.Tablets.size(), 1u);
+                UNIT_ASSERT_VALUES_EQUAL(mon.Tablets.front().Records, records);
+                UNIT_ASSERT_VALUES_EQUAL_C(mon.LiveBytes, records * BlockSize, "fastErase=" << fastErase);
+                UNIT_ASSERT_VALUES_EQUAL(mon.Tablets.front().LiveBytes, records * BlockSize);
+                UNIT_ASSERT_VALUES_EQUAL(mon.Registrations.size(), 1u);
+                UNIT_ASSERT_VALUES_EQUAL(mon.Registrations.front().Records, records);
+                UNIT_ASSERT_VALUES_EQUAL(mon.Registrations.front().LiveBytes, records * BlockSize);
+            };
+
+            auto disk1 = ctx.CreateDDisk(PDiskId, SlotId);
+            auto creds1 = Connect(ctx, disk1.PBServiceId, TabletId, 1);
+            chunkData = ctx.RegistrationImages.at(disk1.PBServiceId);
+            if (fastErase) {
+                // Fast erase requires the ownership barrier to use the same
+                // generation as the records; registration itself writes generation 0.
+                SendToDDisk(ctx, disk1.PBServiceId, new NDDisk::TEvErasePersistentBuffer(creds1, 0));
+                saveWrite(disk1);
+                AssertStatus(WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx), TReplyStatus::OK);
+            }
+            // A single LSN takes the zeroing path, not fast erase. Keep LSN 3 live.
+            for (ui64 lsn : {1u, 2u, 3u}) {
+                auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+                    creds1, selector, lsn, NDDisk::TWriteInstruction(0));
+                write->AddPayloadThenChecksum(TRope(MakeData('P', BlockSize)));
+                SendToDDisk(ctx, disk1.PBServiceId, write.release());
+                saveWrite(disk1);
+                AssertStatus(WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx), TReplyStatus::OK);
+            }
+            assertSnapshot(disk1, 3);
+
+            if (fastErase) {
+                SendToDDisk(ctx, disk1.PBServiceId, new NDDisk::TEvBatchErasePersistentBuffer(creds1, {{1, 1}, {2, 1}}));
+            } else {
+                SendToDDisk(ctx, disk1.PBServiceId, new NDDisk::TEvErasePersistentBuffer(creds1, 2));
+            }
+            TString eraseData = saveWrite(disk1);
+            auto* eraseHeader = reinterpret_cast<const NDDisk::TPersistentBufferHeader*>(eraseData.data());
+            // Do not accidentally cover the zeroing-erase fallback instead of
+            // the metadata replay path whose Size accounting regressed.
+            UNIT_ASSERT(eraseHeader->Flags & (fastErase
+                ? NDDisk::TPersistentBufferHeader::IS_ERASE : NDDisk::TPersistentBufferHeader::IS_BARRIER));
+            AssertStatus(WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx), TReplyStatus::OK);
+            assertSnapshot(disk1, 1);
+
+            for (ui32 i = 0; i < PersistentBufferInitChunks; ++i) {
+                persistentBufferChunks.push_back(disk1.FirstChunkId + i);
+            }
+            StopDDisk(ctx, disk1);
+
+            auto disk2 = CreateDDiskWithRestoredChunkData(ctx, PDiskId, SlotId,
+                persistentBufferChunks, persistentBufferUniqueId, chunkData);
+            auto creds2 = Connect(ctx, disk2.PBServiceId, TabletId, 1);
+            auto list = SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(ctx, disk2.PBServiceId,
+                new NDDisk::TEvListPersistentBuffer(creds2));
+            AssertStatus(list, TReplyStatus::OK);
+            UNIT_ASSERT_VALUES_EQUAL(list->Get()->Record.RecordsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(list->Get()->Record.GetRecords(0).GetLsn(), 3u);
+            assertSnapshot(disk2, 1);
+        }
     }
 
     using TWriteRaw = std::unique_ptr<TEventHandle<NPDisk::TEvChunkWriteRaw>>;
@@ -17351,6 +17492,189 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         }
     }
 
+    Y_UNIT_TEST(PersistentBufferMonitorExpiresSpaceAndOccupancyTogether) {
+        TTestContext ctx;
+        auto disk = CreateDDiskWithRestoredChunkData(ctx, 122, 1, {100, 101, 102, 103}, 1, {});
+        auto snapshot = [&] {
+            auto request = NActors::MakeEventUnique<NDDisk::TEvGetPersistentBufferInfo>();
+            request->MonQuery.emplace().SummaryOnly = true;
+            return SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(ctx, disk.PBServiceId, request.release());
+        };
+        auto check = ctx.WaitPDiskRequest<NPDisk::TEvCheckSpace>(disk);
+        auto* space = NActors::NewEvent<NPDisk::TEvCheckSpaceResult>(NKikimrProto::OK, 0, 0, 0, 0, 0, 0, 0, "", 0);
+        space->NormalizedOccupancy = 0.8;
+        ctx.SendPDiskResponse(disk, *check, space);
+        auto fresh = snapshot();
+        UNIT_ASSERT_VALUES_EQUAL(fresh->Get()->AllocatedChunks, 4u);
+        UNIT_ASSERT(fresh->Get()->MonInfo);
+        UNIT_ASSERT_VALUES_EQUAL(fresh->Get()->MonInfo->AllocatedChunks, 4u);
+        UNIT_ASSERT(fresh->Get()->MonInfo->PDiskSpace);
+        UNIT_ASSERT(fresh->Get()->MonInfo->NormalizedOccupancy == 0.8);
+        for (ui32 i = 0; i < 4; ++i) {
+            auto next = ctx.WaitPDiskRequest<NPDisk::TEvCheckSpace>(disk);
+            ctx.SendPDiskResponse(disk, *next,
+                NActors::NewEvent<NPDisk::TEvCheckSpaceResult>(NKikimrProto::ERROR, 0, 0, 0, 0, 0, 0, 0, "failed", 0));
+        }
+        auto stale = snapshot();
+        UNIT_ASSERT(!stale->Get()->MonInfo->PDiskSpace);
+        UNIT_ASSERT(!stale->Get()->MonInfo->NormalizedOccupancy);
+    }
+
+    Y_UNIT_TEST(PersistentBufferMonitorInfoUsesDirectBlockGroupAggregates) {
+        TTestContext ctx;
+        TDiskHandle disk = ctx.CreateDDisk(6, 1);
+        ui64 tabletId = 42;
+        ui64 emptyTabletId = 43;
+        NDDisk::TBlockSelector selector{3, 0, BlockSize};
+        auto credsDbg0 = Connect(ctx, disk.PBServiceId, tabletId, 1, /*directBlockGroupIndex=*/0);
+        auto credsDbg2 = Connect(ctx, disk.PBServiceId, tabletId, 1, /*directBlockGroupIndex=*/2);
+        Connect(ctx, disk.PBServiceId, emptyTabletId, 1);
+
+        auto write = [&](NDDisk::TQueryCredentials creds, ui64 lsn, char fill) {
+            auto request = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+                creds, selector, lsn, NDDisk::TWriteInstruction(0));
+            request->AddPayloadThenChecksum(TRope(MakeData(fill, BlockSize)));
+            SendToDDisk(ctx, disk.PBServiceId, request.release());
+            auto raw = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+            ctx.ReplyRawWriteOk(disk, *raw);
+            AssertStatus(WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx), TReplyStatus::OK);
+        };
+
+        write(credsDbg0, 10, 'A');
+        // Connection tokens resolve generation server-side, so establish a real newer session
+        // instead of mutating credentials that CheckQuery would overwrite.
+        auto generation2 = Connect(ctx, disk.PBServiceId, tabletId, 2, /*directBlockGroupIndex=*/0,
+            /*registerBuffer=*/false);
+        write(generation2, 1, 'B');
+        write(credsDbg2, 10, 'C');
+
+        auto request = NActors::MakeEventUnique<NDDisk::TEvGetPersistentBufferInfo>();
+        request->MonQuery.emplace();
+        request->MonQuery->TabletId = tabletId;
+        request->MonQuery->DirectBlockGroupIndex = 0;
+        request->MonQuery->AfterTabletId = emptyTabletId;
+        auto info = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(ctx, disk.PBServiceId, request.release());
+
+        UNIT_ASSERT(info->Get()->MonInfo);
+        auto& mon = *info->Get()->MonInfo;
+        UNIT_ASSERT_VALUES_EQUAL(mon.State, "Ready");
+        UNIT_ASSERT_VALUES_EQUAL(mon.RegistrationCount, 3u);
+        UNIT_ASSERT_VALUES_EQUAL(mon.LiveBytes, 3 * BlockSize);
+        UNIT_ASSERT_VALUES_EQUAL(mon.Tablets.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(mon.Tablets[0].TabletId, tabletId);
+        UNIT_ASSERT_VALUES_EQUAL(mon.Tablets[0].Records, 3u);
+        UNIT_ASSERT_VALUES_EQUAL(mon.Tablets[0].LiveBytes, 3 * BlockSize);
+        UNIT_ASSERT_VALUES_EQUAL(mon.Tablets[0].Registrations, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(mon.Registrations.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(mon.Registrations[0].DirectBlockGroupIndex, 0u);
+        UNIT_ASSERT(mon.Registrations[0].Registered);
+        UNIT_ASSERT_VALUES_EQUAL(mon.Registrations[0].Records, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(mon.Registrations[1].DirectBlockGroupIndex, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(mon.Registrations[1].Records, 1u);
+        auto listRequest = NActors::MakeEventUnique<NDDisk::TEvGetPersistentBufferInfo>();
+        listRequest->MonQuery.emplace();
+        auto list = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(ctx, disk.PBServiceId, listRequest.release());
+        UNIT_ASSERT(list->Get()->MonInfo);
+        UNIT_ASSERT_VALUES_EQUAL(list->Get()->MonInfo->Tablets.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(list->Get()->MonInfo->Tablets[1].TabletId, emptyTabletId);
+        UNIT_ASSERT_VALUES_EQUAL(list->Get()->MonInfo->Tablets[1].Records, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(list->Get()->MonInfo->Tablets[1].Registrations, 1u);
+        auto spaceRequest = NActors::MakeEventUnique<NDDisk::TEvGetPersistentBufferInfo>();
+        spaceRequest->MonQuery.emplace().SummaryOnly = true;
+        auto space = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(ctx, disk.PBServiceId, spaceRequest.release());
+        UNIT_ASSERT(space->Get()->MonInfo);
+        UNIT_ASSERT_VALUES_EQUAL(space->Get()->MonInfo->AllocatedChunks, mon.AllocatedChunks);
+        UNIT_ASSERT_VALUES_EQUAL(space->Get()->MonInfo->ChunkSize, mon.ChunkSize);
+        UNIT_ASSERT(space->Get()->MonInfo->Tablets.empty());
+        UNIT_ASSERT(space->Get()->MonInfo->Registrations.empty());
+        UNIT_ASSERT_VALUES_EQUAL(space->Get()->MonInfo->LiveBytes, 3 * BlockSize);
+        UNIT_ASSERT_VALUES_EQUAL(space->Get()->MonInfo->RegistrationCount, 3u);
+
+        // SummaryOnly limits the monitoring snapshot, not the independent legacy fields.
+        auto mixedRequest = NActors::MakeEventUnique<NDDisk::TEvGetPersistentBufferInfo>(true, true);
+        mixedRequest->MonQuery.emplace().SummaryOnly = true;
+        auto mixed = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(ctx, disk.PBServiceId, mixedRequest.release());
+        UNIT_ASSERT(mixed->Get()->MonInfo->Tablets.empty());
+        UNIT_ASSERT(mixed->Get()->MonInfo->Registrations.empty());
+        UNIT_ASSERT_VALUES_EQUAL(mixed->Get()->TabletsTotal, 3u);
+        UNIT_ASSERT_VALUES_EQUAL(mixed->Get()->TabletInfos.size(), 3u);
+        UNIT_ASSERT(!mixed->Get()->FreeSpace.empty());
+
+        // Erasing generation 1 in DBG 0 must leave generation 2 and DBG 2 intact.
+        SendToDDisk(ctx, disk.PBServiceId, new NDDisk::TEvBatchErasePersistentBuffer(generation2, {{10, 1}}));
+        auto erase = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+        ctx.ReplyRawWriteOk(disk, *erase);
+        AssertStatus(WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx), TReplyStatus::OK);
+        auto afterRequest = NActors::MakeEventUnique<NDDisk::TEvGetPersistentBufferInfo>();
+        afterRequest->MonQuery.emplace().TabletId = tabletId;
+        auto after = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(ctx, disk.PBServiceId, afterRequest.release());
+        UNIT_ASSERT_VALUES_EQUAL(after->Get()->MonInfo->LiveBytes, 2 * BlockSize);
+        UNIT_ASSERT_VALUES_EQUAL(after->Get()->MonInfo->Tablets[0].Records, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(after->Get()->MonInfo->Registrations[0].Records, 1u);
+
+    }
+
+    Y_UNIT_TEST(PersistentBufferMonitorInfoPaginatesRegisteredTablets) {
+        TTestContext ctx;
+        auto disk = ctx.CreateDDisk(6, 1);
+        for (ui64 id = 1; id <= 201; ++id) {
+            Connect(ctx, disk.PBServiceId, id, 1);
+        }
+        std::optional<ui64> after;
+        ui64 expected = 1;
+        do {
+            auto request = NActors::MakeEventUnique<NDDisk::TEvGetPersistentBufferInfo>();
+            request->MonQuery.emplace().AfterTabletId = after;
+            auto reply = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(ctx, disk.PBServiceId, request.release());
+            auto& mon = *reply->Get()->MonInfo;
+            UNIT_ASSERT_VALUES_EQUAL(mon.RegistrationCount, 201u);
+            UNIT_ASSERT_VALUES_EQUAL(mon.LiveBytes, 0u);
+            UNIT_ASSERT(mon.Tablets.size() <= NDDisk::TPersistentBufferSnapshotQuery::MaxRows);
+            for (auto& tablet : mon.Tablets) {
+                UNIT_ASSERT_VALUES_EQUAL(tablet.TabletId, expected++);
+                UNIT_ASSERT_VALUES_EQUAL(tablet.Registrations, 1u);
+                UNIT_ASSERT_VALUES_EQUAL(tablet.Records, 0u);
+            }
+            if (!mon.MoreTablets) {
+                break;
+            }
+            UNIT_ASSERT(!mon.Tablets.empty());
+            after = mon.Tablets.back().TabletId;
+        } while (true);
+        UNIT_ASSERT_VALUES_EQUAL(expected, 202u);
+    }
+
+    Y_UNIT_TEST(PersistentBufferMonitorInfoCountsAllRecordsWithoutRecordPages) {
+        TTestContext ctx;
+        TDiskHandle disk = ctx.CreateDDisk(6, 1);
+        ui64 tabletId = 55;
+        auto creds = Connect(ctx, disk.PBServiceId, tabletId, 1);
+        NDDisk::TBlockSelector selector{3, 0, BlockSize};
+        for (ui64 lsn = 1; lsn <= NDDisk::TPersistentBufferSnapshotQuery::MaxRows + 1; ++lsn) {
+            auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+                creds, selector, lsn, NDDisk::TWriteInstruction(0));
+            write->AddPayloadThenChecksum(TRope(MakeData('P', BlockSize)));
+            SendToDDisk(ctx, disk.PBServiceId, write.release());
+            auto raw = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+            ctx.ReplyRawWriteOk(disk, *raw);
+            AssertStatus(WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx), TReplyStatus::OK);
+        }
+
+        auto firstRequest = NActors::MakeEventUnique<NDDisk::TEvGetPersistentBufferInfo>();
+        firstRequest->MonQuery.emplace();
+        firstRequest->MonQuery->TabletId = tabletId;
+        firstRequest->MonQuery->AfterTabletId = tabletId;
+        auto first = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(ctx, disk.PBServiceId, firstRequest.release());
+        UNIT_ASSERT(first->Get()->MonInfo);
+        auto& mon = *first->Get()->MonInfo;
+        UNIT_ASSERT_VALUES_EQUAL(mon.Tablets.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(mon.Tablets[0].Records, NDDisk::TPersistentBufferSnapshotQuery::MaxRows + 1);
+        UNIT_ASSERT_VALUES_EQUAL(mon.Tablets[0].LiveBytes, (NDDisk::TPersistentBufferSnapshotQuery::MaxRows + 1) * BlockSize);
+        UNIT_ASSERT(!mon.MoreTablets);
+        UNIT_ASSERT_VALUES_EQUAL(mon.Registrations.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(mon.Registrations[0].Records, NDDisk::TPersistentBufferSnapshotQuery::MaxRows + 1);
+    }
+
     namespace {
 
     // Delivers a TEvConnect to the service as if it arrived over the given interconnect session.
@@ -17736,5 +18060,6 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     }
 
 } // Y_UNIT_TEST_SUITE
+
 
 } // NKikimr

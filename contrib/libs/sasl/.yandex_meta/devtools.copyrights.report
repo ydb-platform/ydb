@@ -29,6 +29,17 @@
 # FILE_INCLUDE - include all file data into licenses text file
 # =======================
 
+KEEP     COPYRIGHT_SERVICE_LABEL 10396d39c395b7683fa5cbcdb9b20e9f
+BELONGS ya.make
+    License text:
+         * Copyright (C) 2011-2012 Howard Chu, All rights reserved. <hyc@symas.com>
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        sasldb/db_lmdb.c [5:5]
+
 KEEP     COPYRIGHT_SERVICE_LABEL 52d04947d1b5663f48469dd954686f7f
 BELONGS ya.make
     License text:
@@ -123,16 +134,5 @@ BELONGS ya.make
         plugins/otp.h [5:5]
         plugins/plain.c [6:6]
         plugins/sasldb.c [6:6]
-        sasldb/db_none.c [6:6]
+        sasldb/allockey.c [6:6]
         sasldb/sasldb.h [6:6]
-
-KEEP     COPYRIGHT_SERVICE_LABEL cc6d4f50a75c7857e89fa85aafd00b4d
-BELONGS ya.make
-    License text:
-         * Copyright (c) 1998-2004 Carnegie Mellon University.  All rights reserved.
-    Scancode info:
-        Original SPDX id: COPYRIGHT_SERVICE_LABEL
-        Score           : 100.00
-        Match type      : COPYRIGHT
-    Files with this license:
-        config-win.h [5:5]

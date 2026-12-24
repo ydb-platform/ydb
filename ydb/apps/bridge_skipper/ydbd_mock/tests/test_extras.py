@@ -56,7 +56,11 @@ class NPileTest(ExtraCase):
         await c.kill("pile3")
         op = await self.update(c, c.label("pile1"), ("pile3", DISC))
         self.assertEqual(op.status, model.SUCCESS, operations.issue_texts(op))
-        await wait_until(lambda: c.inst("pile2").state.generation == 2, message="pile2 follows")
+        survivors = ("pile1", "pile2")
+        await wait_until(lambda: all(c.inst(p).state.generation == 2 for p in survivors),
+                         message="both survivors at generation 2")
+        for pile in survivors:
+            self.assertEqual(self.stored(c, pile, "pile3"), "DISCONNECTED", pile)
 
 
 class MinorityTest(ExtraCase):

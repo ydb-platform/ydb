@@ -5141,6 +5141,117 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
         TestDescribeResult(DescribeById(runtime, implPathId), {NLs::PathNotExist});
     }
 
+    // A drop accepted before a restart keeps the parent's metadata until it commits
+    Y_UNIT_TEST(RecoverIndexWithoutMetadataUnderDroppedTableRestartedDrop) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        SetupLogging(runtime);
+        ui64 txId = 100;
+
+        CreateTableWithIndex(runtime, env, txId, "Dead");
+
+        const TPathId tablePathId = GetPathId(DescribePath(runtime, "/MyRoot/Dead"));
+        const TPathId indexPathId = GetPathId(DescribePath(runtime, "/MyRoot/Dead/ValueIndex"));
+        const auto impl = DescribePrivatePath(runtime, "/MyRoot/Dead/ValueIndex/indexImplTable", true);
+        const TPathId implPathId = GetPathId(impl);
+        TVector<ui64> implShards;
+        for (const auto& part : impl.GetPathDescription().GetTablePartitions()) {
+            implShards.push_back(part.GetDatashardId());
+        }
+
+        EraseIndexMetadata(runtime, indexPathId, tablePathId);
+
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> planBlocker(runtime);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("drop accepted", [&]{ return !planBlocker.empty(); });
+
+        planBlocker.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("drop re-proposed", [&]{ return !planBlocker.empty(); });
+        env.SimulateSleep(runtime, TDuration::Seconds(5));
+        TestDescribeResult(DescribeById(runtime, indexPathId), {NLs::PathExist});
+        TestDescribeResult(DescribeById(runtime, implPathId), {NLs::PathExist});
+        UNIT_ASSERT(HasLocalRow(runtime, "Tables", tablePathId.LocalPathId));
+
+        planBlocker.Stop().Unblock();
+        env.TestWaitTabletDeletion(runtime, implShards);
+        for (int i = 0; i < 100 && DescribeById(runtime, indexPathId).GetStatus() != NKikimrScheme::StatusPathDoesNotExist; ++i) {
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        }
+        TestDescribeResult(DescribeById(runtime, indexPathId), {NLs::PathNotExist});
+        TestDescribeResult(DescribeById(runtime, implPathId), {NLs::PathNotExist});
+        WaitDroppedTableCleaned(runtime, tablePathId);
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        TestDescribeResult(DescribeById(runtime, indexPathId), {NLs::PathNotExist});
+    }
+
+    // The children of the impl table are addressed by id: a new table may take the old name
+    Y_UNIT_TEST(RecoverIndexWithStreamWithoutMetadataUnderReplacedTable) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableChangefeedsOnIndexTables(true));
+        SetupLogging(runtime);
+        ui64 txId = 100;
+
+        CreateTableWithIndex(runtime, env, txId, "Dead");
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot/Dead/ValueIndex", R"(
+            TableName: "indexImplTable"
+            StreamDescription {
+                Name: "Stream"
+                Mode: ECdcStreamModeKeysOnly
+                Format: ECdcStreamFormatProto
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const TPathId tablePathId = GetPathId(DescribePath(runtime, "/MyRoot/Dead"));
+        const TPathId indexPathId = GetPathId(DescribePath(runtime, "/MyRoot/Dead/ValueIndex"));
+        const auto impl = DescribePrivatePath(runtime, "/MyRoot/Dead/ValueIndex/indexImplTable", true);
+        const TPathId implPathId = GetPathId(impl);
+        const TPathId streamPathId = GetPathId(DescribePrivatePath(runtime, "/MyRoot/Dead/ValueIndex/indexImplTable/Stream"));
+        const auto streamImpl = DescribePrivatePath(runtime, "/MyRoot/Dead/ValueIndex/indexImplTable/Stream/streamImpl");
+        const TPathId streamImplPathId = GetPathId(streamImpl);
+        TVector<ui64> tablets;
+        for (const auto& part : impl.GetPathDescription().GetTablePartitions()) {
+            tablets.push_back(part.GetDatashardId());
+        }
+        for (const auto& part : streamImpl.GetPathDescription().GetPersQueueGroup().GetPartitions()) {
+            tablets.push_back(part.GetTabletId());
+        }
+
+        EraseIndexMetadata(runtime, indexPathId, tablePathId);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> dropBlocker(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).GetInternal();
+        });
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("orphan drop", [&]{ return !dropBlocker.empty(); });
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Dead"
+            Columns { Name: "key" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        dropBlocker.Stop().Unblock();
+        env.TestWaitTabletDeletion(runtime, tablets);
+
+        auto check = [&]() {
+            for (const auto& pathId : {indexPathId, implPathId, streamPathId, streamImplPathId}) {
+                TestDescribeResult(DescribeById(runtime, pathId), {NLs::PathNotExist});
+            }
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/Dead"), {NLs::PathExist, NLs::IsTable, NLs::IndexesCount(0)});
+        };
+        for (int i = 0; i < 100 && DescribeById(runtime, indexPathId).GetStatus() != NKikimrScheme::StatusPathDoesNotExist; ++i) {
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        }
+        check();
+        WaitDroppedTableCleaned(runtime, tablePathId);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        check();
+    }
+
     ui64 CreateMigratedTenant(TTestBasicRuntime& runtime, TTestEnv& env, ui64& txId, const std::function<void()>& populate) {
         TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "Tenant")");
         TestAlterSubDomain(runtime, ++txId, "/MyRoot", R"(
@@ -5525,20 +5636,28 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
             UNIT_ASSERT_VALUES_EQUAL(prefixes(), 2);
         }
 
-        // Its filter is either prefix: neither survives a successful drop
+        // Either prefix may be Second's: First takes none
         TestDropTableIndex(runtime, ++txId, "/MyRoot", R"(
             TableName: "Bloom"
             IndexName: "First"
         )");
         env.TestWaitNotification(runtime, txId);
-        UNIT_ASSERT_VALUES_EQUAL(prefixes(), 0);
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/Bloom"), {NLs::PathExist, NLs::IndexesCount(1)});
+        for (int i = 0; i < 2; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(prefixes(), 2);
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/Bloom"), {NLs::PathExist, NLs::IndexesCount(1)});
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/Bloom/Second"),
+                {NLs::PathExist, NLs::IndexType(NKikimrSchemeOp::EIndexTypeInvalid)});
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+            env.SimulateSleep(runtime, TDuration::Seconds(1));
+        }
 
+        // The last one owns whatever is left
         TestDropTableIndex(runtime, ++txId, "/MyRoot", R"(
             TableName: "Bloom"
             IndexName: "Second"
         )");
         env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT_VALUES_EQUAL(prefixes(), 0);
 
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
         env.SimulateSleep(runtime, TDuration::Seconds(1));
@@ -5546,32 +5665,51 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
         UNIT_ASSERT_VALUES_EQUAL(prefixes(), 0);
     }
 
-    // idx_bloom_2 takes prefix 2 by name, which leaves prefix 1 to the custom-named index
-    Y_UNIT_TEST(RecoverPrefixBloomIndexesByElimination) {
+    // A length-one index may be named idx_bloom_2: names do not resolve prefixes
+    Y_UNIT_TEST(RecoverPrefixBloomIndexesIgnoringNames) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         SetupLogging(runtime);
         runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
         ui64 txId = 100;
 
-        CreateTwoBloomIndexes(runtime, env, txId, "Custom", "idx_bloom_2");
-        EraseIndexMetadata(runtime, GetPathId(DescribePath(runtime, "/MyRoot/Bloom/Custom")));
+        CreateTwoBloomIndexes(runtime, env, txId, "idx_bloom_2", "Custom");
+        auto prefixLens = [&]() {
+            TStringBuilder result;
+            const auto config = DescribePath(runtime, "/MyRoot/Bloom", true).GetPathDescription().GetTable().GetPartitionConfig();
+            for (const auto& prefix : config.GetByKeyFilterPrefixes()) {
+                result << prefix.GetPrefixLength() << ";";
+            }
+            return TString(result);
+        };
         EraseIndexMetadata(runtime, GetPathId(DescribePath(runtime, "/MyRoot/Bloom/idx_bloom_2")));
+        EraseIndexMetadata(runtime, GetPathId(DescribePath(runtime, "/MyRoot/Bloom/Custom")));
 
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        for (const auto* name : {"idx_bloom_2", "Custom"}) {
+            TestDescribeResult(DescribePath(runtime, TStringBuilder() << "/MyRoot/Bloom/" << name),
+                {NLs::PathExist, NLs::IndexType(NKikimrSchemeOp::EIndexTypeInvalid)});
+        }
+
+        TestDropTableIndex(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Bloom"
+            IndexName: "idx_bloom_2"
+        )");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT_VALUES_EQUAL(prefixLens(), "1;2;");
+
+        // A single unresolved index with several unclaimed prefixes is still not restored
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
         TestDescribeResult(DescribePath(runtime, "/MyRoot/Bloom/Custom"),
-            {NLs::IndexType(NKikimrSchemeOp::EIndexTypeLocalBloomFilter), NLs::IndexKeys({"Key1"})});
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/Bloom/idx_bloom_2"),
-            {NLs::IndexType(NKikimrSchemeOp::EIndexTypeLocalBloomFilter), NLs::IndexKeys({"Key1", "Key2"})});
+            {NLs::PathExist, NLs::IndexType(NKikimrSchemeOp::EIndexTypeInvalid)});
 
         TestDropTableIndex(runtime, ++txId, "/MyRoot", R"(
             TableName: "Bloom"
             IndexName: "Custom"
         )");
         env.TestWaitNotification(runtime, txId);
-        const auto config = DescribePath(runtime, "/MyRoot/Bloom", true).GetPathDescription().GetTable().GetPartitionConfig();
-        UNIT_ASSERT_VALUES_EQUAL(config.ByKeyFilterPrefixesSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(0).GetPrefixLength(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(prefixLens(), "");
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Bloom"), {NLs::PathExist, NLs::IndexesCount(0)});
     }
 
 } // TBackupCollectionTests

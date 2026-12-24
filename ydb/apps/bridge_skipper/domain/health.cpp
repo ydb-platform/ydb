@@ -383,6 +383,11 @@ THealthEvaluation EvaluatePiles(
 
     std::set<TString> keptPiles;
     for (const auto& [pile, pileState] : view.Piles) {
+        // A host fallback invalidates older BSC evidence even for piles
+        // that have not reached stage two yet.
+        if (newHostFallback) {
+            state.CleanEvidenceFrom[pile] = now;
+        }
         auto participation = IsParticipating(pile, pileState, evaluation.Connectivity);
         TMonotonic participationAt = pileState == EPileState::NotSynchronized ? TMonotonic{} : view.SentAt;
         if (pileState == EPileState::NotSynchronized && participation) {
@@ -456,7 +461,7 @@ THealthEvaluation EvaluatePiles(
         bool allRedOrReplicating = !bsc.empty();
         bool anyReplicating = false;
         bool clean = !bsc.empty() && !hostFallback && participation.value_or(false);
-        bool newConflict = newHostFallback || (bsc.empty() && newFallback);
+        bool newConflict = bsc.empty() && newFallback;
         TMonotonic newestBsc;
         for (const auto& [reply, isNew] : bsc) {
             const auto part = Part(*reply, pile);

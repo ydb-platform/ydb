@@ -143,18 +143,11 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             }
         }
 
-        const NKikimrSchemeOp::TByKeyFilterPrefix* match = nullptr;
-        for (const auto* prefix : unclaimed) {
-            if (index->Name == TStringBuilder() << "idx_bloom_" << prefix->GetPrefixLength()) {
-                match = prefix;
-            }
-        }
-        if (!match && unclaimed.size() == 1) {
-            match = unclaimed.front();
-        }
-        if (!match) {
+        // The name is no evidence: a custom index may be called idx_bloom_<N>
+        if (unclaimed.size() != 1) {
             return nullptr;
         }
+        const auto* match = unclaimed.front();
 
         NKikimrSchemeOp::TIndexCreationConfig config;
         for (ui32 i = 0; i < match->GetPrefixLength(); ++i) {
@@ -218,21 +211,21 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             item.HasChildren = subtree.size() > 1;
         }
 
-        // A recovered prefix can make another one unambiguous; migrated indexes predate prefix Bloom
-        for (bool progress = true; progress;) {
-            progress = false;
-            for (auto& item : broken) {
-                if (item.Bloom || item.Quarantined || item.Busy || item.HasChildren
-                    || item.Parent->Dropped() || !Self->IsLocalId(item.Index->PathId))
-                {
-                    continue;
-                }
-                item.Bloom = RecoverPrefixBloomIndex(item.Index, item.Parent, recoveredVersion);
-                if (item.Bloom) {
-                    Self->Indexes.Set(item.Index->PathId, item.Bloom->AlterData);
-                    progress = true;
-                }
+        // Only the single unresolved index of a table with a single unclaimed prefix owns it for sure
+        THashMap<TPathId, ui32> unresolvedPerTable;
+        for (const auto& item : broken) {
+            if (!item.HasChildren) {
+                ++unresolvedPerTable[item.Parent->PathId];
             }
+        }
+        // Migrated indexes predate prefix Bloom
+        for (auto& item : broken) {
+            if (item.Quarantined || item.Busy || item.HasChildren || item.Parent->Dropped()
+                || !Self->IsLocalId(item.Index->PathId) || unresolvedPerTable.at(item.Parent->PathId) != 1)
+            {
+                continue;
+            }
+            item.Bloom = RecoverPrefixBloomIndex(item.Index, item.Parent, recoveredVersion);
         }
 
         THashSet<TPathId> tablesToClean;

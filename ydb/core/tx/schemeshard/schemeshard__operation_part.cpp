@@ -127,7 +127,13 @@ void TSubOperationState::IgnoreMessages(TSet<ui32> mgsIds) {
     MsgToIgnore.swap(mgsIds);
 }
 
-ISubOperation::TPtr CascadeDropTableChildren(TVector<ISubOperation::TPtr>& result, const TOperationId& id, const TPath& table) {
+ISubOperation::TPtr CascadeDropTableChildren(TVector<ISubOperation::TPtr>& result, const TOperationId& id, const TPath& table, bool byPathId) {
+    auto addressById = [byPathId](TTxTransaction& tx, const TPathId& pathId) {
+        if (byPathId) {
+            tx.SetInternal(true);
+            pathId.ToProto(tx.MutableDrop()->MutablePathId());
+        }
+    };
     for (const auto& [childName, childPathId] : table.Base()->GetChildren()) {
         TPath child = table.Child(childName);
         {
@@ -169,11 +175,13 @@ ISubOperation::TPtr CascadeDropTableChildren(TVector<ISubOperation::TPtr>& resul
         } else if (child.IsTableIndex()) {
             auto dropIndex = TransactionTemplate(table.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpDropTableIndex);
             dropIndex.MutableDrop()->SetName(ToString(child.Base()->Name));
+            addressById(dropIndex, childPathId);
 
             result.push_back(CreateDropTableIndex(NextPartId(id, result), dropIndex));
         } else if (child.IsCdcStream()) {
             auto dropStream = TransactionTemplate(table.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpDropCdcStreamImpl);
             dropStream.MutableDrop()->SetName(ToString(child.Base()->Name));
+            addressById(dropStream, childPathId);
 
             result.push_back(CreateDropCdcStreamImpl(NextPartId(id, result), dropStream));
         }
@@ -217,14 +225,16 @@ ISubOperation::TPtr CascadeDropTableChildren(TVector<ISubOperation::TPtr>& resul
             if (implPath.Base()->IsTable()) {
                 auto dropIndexTable = TransactionTemplate(child.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpDropTable);
                 dropIndexTable.MutableDrop()->SetName(ToString(implPath.Base()->Name));
+                addressById(dropIndexTable, implPathId);
 
                 result.push_back(CreateDropTable(NextPartId(id, result), dropIndexTable));
-                if (auto reject = CascadeDropTableChildren(result, id, implPath)) {
+                if (auto reject = CascadeDropTableChildren(result, id, implPath, byPathId)) {
                     return reject;
                 }
             } else if (implPath.Base()->IsPQGroup()) {
                 auto dropPQGroup = TransactionTemplate(child.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpDropPersQueueGroup);
                 dropPQGroup.MutableDrop()->SetName(ToString(implPath.Base()->Name));
+                addressById(dropPQGroup, implPathId);
 
                 result.push_back(CreateDropPQ(NextPartId(id, result), dropPQGroup));
             }

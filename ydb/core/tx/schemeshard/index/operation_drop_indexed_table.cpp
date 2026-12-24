@@ -395,7 +395,7 @@ static TVector<ISubOperation::TPtr> DropOrphanedIndexes(TOperationId nextId, con
             implTableDropping.MutableDrop()->SetName(impl.LeafName());
             implId.ToProto(implTableDropping.MutableDrop()->MutablePathId());
             result.push_back(CreateDropTable(NextPartId(nextId, result), implTableDropping));
-            if (auto reject = CascadeDropTableChildren(result, nextId, impl)) {
+            if (auto reject = CascadeDropTableChildren(result, nextId, impl, true)) {
                 return {reject};
             }
         }

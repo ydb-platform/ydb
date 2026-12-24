@@ -3,7 +3,6 @@
 
 #include <ydb/core/util/backoff.h>
 
-#include <util/generic/algorithm.h>
 #include <util/generic/deque.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
@@ -11,15 +10,29 @@
 namespace NKikimr::NSchemeShard {
 namespace {
 
-bool HasOrphanedIndexes(const TSchemeShard* ss, const TPathId& tableId) {
+enum class EOrphans {
+    None,
+    Dropping, // a drop is accepted but not committed, e.g. before a restart
+    Alive,
+};
+
+EOrphans GetOrphanedIndexes(const TSchemeShard* ss, const TPathId& tableId) {
     const auto* table = ss->PathsById.FindPtr(tableId);
     if (!table || !(*table)->Dropped()) {
-        return false;
+        return EOrphans::None;
     }
-    return AnyOf((*table)->GetChildren(), [&](const auto& child) {
-        const auto& path = ss->PathsById.at(child.second);
-        return path->IsTableIndex() && !path->Dropped() && !path->PlannedToDrop();
-    });
+    auto result = EOrphans::None;
+    for (const auto& [_, childId] : (*table)->GetChildren()) {
+        const auto& path = ss->PathsById.at(childId);
+        if (!path->IsTableIndex() || path->Dropped()) {
+            continue;
+        }
+        if (!path->PlannedToDrop()) {
+            return EOrphans::Alive;
+        }
+        result = EOrphans::Dropping;
+    }
+    return result;
 }
 
 // Internal DROP TABLE per dropped table, so impl datashards go through the regular drop protocol
@@ -61,7 +74,7 @@ private:
     }
 
     void Process(const TActorContext& ctx) {
-        while (!Pending.empty() && !HasOrphanedIndexes(SchemeShard, Pending.front())) {
+        while (!Pending.empty() && GetOrphanedIndexes(SchemeShard, Pending.front()) == EOrphans::None) {
             SchemeShard->CleanDroppedTable(Pending.front(), ctx.MakeFor(SchemeShardId));
             Pending.pop_front();
             Backoff.Reset();
@@ -70,6 +83,9 @@ private:
             YDB_LOG_NOTICE_CTX(ctx, "OrphanedIndexesDropper: finished",
                 {"schemeshard", SchemeShard->TabletID()});
             return PassAway();
+        }
+        if (GetOrphanedIndexes(SchemeShard, Pending.front()) == EOrphans::Dropping) {
+            return Retry("waiting for the accepted drop", ctx);
         }
 
         const auto txId = SchemeShard->GetCachedTxId(ctx.MakeFor(SchemeShardId));
@@ -113,7 +129,7 @@ private:
 
     void Completed(const TActorContext& ctx) {
         InFlight = InvalidTxId;
-        if (HasOrphanedIndexes(SchemeShard, Pending.front())) {
+        if (GetOrphanedIndexes(SchemeShard, Pending.front()) != EOrphans::None) {
             return Retry("indexes are still alive", ctx);
         }
         Process(ctx);
@@ -128,7 +144,7 @@ private:
             Send(SchemeShardId, new TEvSchemeShard::TEvNotifyTxCompletion(record.GetTxId()));
             return;
         }
-        if (!HasOrphanedIndexes(SchemeShard, Pending.front())) {
+        if (GetOrphanedIndexes(SchemeShard, Pending.front()) != EOrphans::Alive) {
             return Completed(ctx);
         }
         const TString reason = TStringBuilder() << NKikimrScheme::EStatus_Name(record.GetStatus()) << ": " << record.GetReason();
@@ -156,6 +172,13 @@ void TSchemeShard::CleanDroppedTable(const TPathId& tableId, const TActorContext
     const auto* path = PathsById.FindPtr(tableId);
     if (!path || !(*path)->Dropped() || !Tables.contains(tableId)) {
         return;
+    }
+    // PersistRemoveTable erases the index metadata of its children
+    for (const auto& [_, childId] : (*path)->GetChildren()) {
+        const auto& child = PathsById.at(childId);
+        if (child->IsTableIndex() && !child->Dropped()) {
+            return;
+        }
     }
     for (const auto& [_, txState] : TxInFlight) {
         if (txState.TargetPathId == tableId || txState.SourcePathId == tableId) {

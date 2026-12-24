@@ -117,7 +117,9 @@ public:
 
         auto result = MakeHolder<TProposeResponse>(NKikimrScheme::StatusAccepted, ui64(OperationId.GetTxId()), context.SS->TabletID());
 
-        const auto streamPath = op.HasId()
+        const auto streamPath = Transaction.GetInternal() && op.HasPathId()
+            ? TPath::Init(TPathId::FromProto(op.GetPathId()), context.SS)
+            : op.HasId()
             ? TPath::Init(context.SS->MakeLocalId(op.GetId()), context.SS)
             : TPath::Resolve(workingDir, context.SS).Dive(streamName);
         {

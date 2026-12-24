@@ -517,8 +517,13 @@ TVector<ISubOperation::TPtr> CreateDropIndex(TOperationId nextId, const TTxTrans
         if (it->second->Type == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
             droppedPrefixLens.push_back(it->second->IndexKeys.size());
         } else if (context.SS->IsUnresolvedLocalIndex(indexPath.Base()->PathId)) {
-            // Its prefix is unknown: drop every prefix no Bloom index claims rather than leave its filter
-            droppedPrefixLens = UnclaimedPrefixLengths(mainTablePath, context);
+            // Prefix unknown: only the last unresolved index takes the unclaimed ones, never another's filter
+            const auto unresolved = CountIf(mainTablePath.Base()->GetChildren(), [&](const auto& child) {
+                return context.SS->IsUnresolvedLocalIndex(child.second) && !context.SS->PathsById.at(child.second)->PlannedToDrop();
+            });
+            if (unresolved == 1) {
+                droppedPrefixLens = UnclaimedPrefixLengths(mainTablePath, context);
+            }
         }
     }
 

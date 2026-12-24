@@ -239,6 +239,22 @@ class TController::TTxAlterReplication: public TTxBase {
         }
     }
 
+    // A connection ALTER (allowed only while PAUSED or DONE) accepts the source as it is now: the next walk stores its identity.
+    void ForgetSourceIdentityWhilePaused(NIceDb::TNiceDb& db, const TActorContext& ctx) {
+        auto& state = Replication->GetSchemaSync();
+        if (!IsSchemaSync(Replication->GetConfig()) || Replication->GetDesiredState() != TReplication::EState::Paused
+            || (!state.SourceDatabaseIdentity && state.SourceRootIdentities.empty()))
+        {
+            return;
+        }
+        YDB_LOG_NOTICE_CTX(ctx, "Stored source identity cleared by a connection alter while paused",
+            {"rid", Replication->GetId()},
+            {"database", state.SourceDatabaseIdentity});
+        state.SourceDatabaseIdentity.clear();
+        state.SourceRootIdentities.clear();
+        PersistSchemaSyncState(db, Replication->GetId(), state);
+    }
+
     // Rounds stop once DONE is requested, so no round would ever confirm or release a hold.
     void FailHeldTargets(NIceDb::TNiceDb& db, const TActorContext& ctx) {
         const auto rid = Replication->GetId();
@@ -363,6 +379,9 @@ public:
 >>>>>>> 7c5ddc215ae (feat: follow the row tables under a directory in async replication schema sync (#61977))
         if (!alter && RetryPausedBootstrap(*Replication, db, ctx)) {
             issue.clear();
+        }
+        if (!alter && !record.HasSwitchState()) {
+            ForgetSourceIdentityWhilePaused(db, ctx);
         }
         if (ResetFailedSchemaBarriers) {
             RecoverFailedSchemaBarriers(db);

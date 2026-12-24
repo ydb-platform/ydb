@@ -47,11 +47,12 @@ public:
 // test can inspect all requests from a poll, including the absence of a request.
 class TLookup : public TActor<TLookup>, public IDqAsyncLookupSource {
 public:
-    TLookup()
+    explicit TLookup(size_t maxKeys)
         : TActor(&TLookup::ReceiveEvent)
+        , MaxKeys(maxKeys)
     {}
 
-    size_t GetMaxSupportedKeysInRequest() const override { return 100; }
+    size_t GetMaxSupportedKeysInRequest() const override { return MaxKeys; }
     size_t GetMaxSupportedFullscanRequest() const override { return 100; }
     void AsyncLookup(std::weak_ptr<TUnboxedValueMap>) override { Y_ABORT(); }
 
@@ -68,6 +69,7 @@ public:
         }
     }
 
+    const size_t MaxKeys;
     TVector<THolder<TEvLookupRequest>> Requests;
 };
 
@@ -91,8 +93,8 @@ struct TLookupTest {
             NKikimrServices::EServiceKikimr_Name<NActors::NLog::EComponent>);
         Runtime.SetDispatchTimeout(TDuration::Seconds(5));
         Edge = Runtime.AllocateEdgeActor();
-        Io->RegisterLookupSource("controlled", [this](IDqAsyncIoFactory::TLookupSourceArguments&&) {
-            Source = new TLookup();
+        Io->RegisterLookupSource("controlled", [this](IDqAsyncIoFactory::TLookupSourceArguments&& args) {
+            Source = new TLookup(args.MaxKeysInRequest);
             return std::pair{Source, Source};
         });
 
@@ -259,6 +261,49 @@ Y_UNIT_TEST_SUITE(DqStreamLookup) {
 
             test.Input->Keys = {1, 3};
             UNIT_ASSERT_VALUES_EQUAL(test.Poll(), (TRows{{1, 10}, {3, 30}}));
+            UNIT_ASSERT(test.Source->Requests.empty());
+        }
+    }
+
+    Y_UNIT_TEST(BatchDistinctKeys) {
+        for (i32 count : {999, 1000, 1001}) {
+            TLookupTest test(0, /* maxDelayedRows */ 2000);
+            TLookupTest::TRows expected;
+            for (i32 key = 1; key <= count; ++key) {
+                test.Input->Keys.push_back(key);
+                expected.emplace_back(key, key + 1);
+                if (key == 1 || key == 998) {
+                    test.Input->Keys.push_back(key);
+                    expected.emplace_back(key, key + 1);
+                }
+            }
+
+            UNIT_ASSERT(test.Poll().empty());
+            TLookupTest::TRows actual;
+            for (i32 first = 1; first <= count; first += 1000) {
+                auto& requests = test.Source->Requests;
+                UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(requests.front()->FullscanLimit, 0);
+                auto keys = requests.front()->Request.lock();
+                UNIT_ASSERT(keys);
+                const i32 end = Min(first + 1000, count + 1);
+                UNIT_ASSERT_VALUES_EQUAL(keys->size(), end - first);
+                for (i32 key = first; key < end; ++key) {
+                    auto it = keys->find(test.Input->Row(key));
+                    UNIT_ASSERT(it != keys->end());
+                    NUdf::TUnboxedValue* items;
+                    it->second = test.Factory.CreateDirectArrayHolder(1, items);
+                    items[0] = test.Input->Row(key + 1);
+                }
+                requests.clear();
+                test.Runtime.Send(test.TransformId, test.Source->SelfId(),
+                    new IDqAsyncLookupSource::TEvLookupResult(keys, keys->size(), 0));
+                keys.reset();
+                auto rows = test.Poll();
+                actual.insert(actual.end(), rows.begin(), rows.end());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(actual, expected);
+            UNIT_ASSERT(test.Input->Keys.empty());
             UNIT_ASSERT(test.Source->Requests.empty());
         }
     }

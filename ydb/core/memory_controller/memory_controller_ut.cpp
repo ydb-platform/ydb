@@ -1010,10 +1010,10 @@ Y_UNIT_TEST(AllocatorPressureCapsGrowthUntilResidentMemoryFalls) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), expected);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit"), 6_GB + expected);
     };
-    checkGrant(256_MB);
+    checkGrant(768_MB);
 
     memory.Rss = 15_GB;
-    checkGrant(0);
+    checkGrant(512_MB);
     memory.Rss = 16_GB;
     checkGrant(0);
 
@@ -1036,7 +1036,7 @@ Y_UNIT_TEST(AllocatorPressureCapsGrowthUntilResidentMemoryFalls) {
     checkGrant(1_GB);
 }
 
-Y_UNIT_TEST(AllocatorPressureUsesRetentionWithoutHigherRss) {
+Y_UNIT_TEST(AllocatorPressureCreditsMeasuredRssAndFallsBackToAllocatorFootprint) {
     auto config = AllocatorPressureConfig();
     config.SetHardLimitBytes(20_GB);
     config.SetSoftLimitBytes(12_GB);
@@ -1055,11 +1055,11 @@ Y_UNIT_TEST(AllocatorPressureUsesRetentionWithoutHigherRss) {
             /* hasAllocatorRetentionStats */ true);
         UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, expectedHeadroom);
     };
-    checkHeadroom(20_GB, 256_MB);
+    checkHeadroom(20_GB, 4_GB + 512_MB);
 
     memory.Rss.reset();
     memory.AnonRss = 15_GB - 128_MB;
-    checkHeadroom(20_GB, 128_MB);
+    checkHeadroom(20_GB, 640_MB);
 
     memory.AnonRss.reset();
     checkHeadroom(20_GB, 256_MB);
@@ -1068,7 +1068,7 @@ Y_UNIT_TEST(AllocatorPressureUsesRetentionWithoutHigherRss) {
     memory.CGroupLimit = 10_GB;
     memory.Rss = 7_GB + 256_MB;
     memory.AllocatorCachesMemory = 128_MB;
-    checkHeadroom(10_GB, 256_MB);
+    checkHeadroom(10_GB, 384_MB);
 }
 
 Y_UNIT_TEST(AllocatorPressureIgnoresCumulativeFreesWithoutRetentionStats) {
@@ -1097,7 +1097,7 @@ Y_UNIT_TEST(AllocatorPressureHostBudgetDoesNotCountFileRssTwice) {
         memory, 6_GB, /* inFlightReadBytes */ 0, 20_GB, /* hasMemTotalHardLimit */ true,
         /* hasAllocatorRetentionStats */ true);
     UNIT_ASSERT_VALUES_EQUAL(budget.ExternalConsumption, 256_MB);
-    UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, 256_MB);
+    UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, 5_GB + 512_MB);
 }
 
 Y_UNIT_TEST(AllocatorPressureHostBudgetUsesAllocatorFootprintWhenRssIsMissing) {
@@ -1126,13 +1126,13 @@ Y_UNIT_TEST(AllocatorGrowthAccountsForOutstandingConsumerUsage) {
                    /* hasAllocatorRetentionStats */ true)
             .GrowthHeadroom;
     };
-    // Measured residency is 650 MiB, but outstanding usage fills the 750 MiB growth budget
-    UNIT_ASSERT_VALUES_EQUAL(headroom(350_MB), 0);
-    UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB), 25_MB);
-    UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB, 50_MB), 25_MB);
+    // The retained-memory credit leaves 500 MiB before pending usage
+    UNIT_ASSERT_VALUES_EQUAL(headroom(350_MB), 400_MB);
+    UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB), 425_MB);
+    UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB, 50_MB), 425_MB);
 
     memory.Rss = 700_MB;
-    UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB), 0);
+    UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB), 375_MB);
 
     // Process allocations include unrelated memory and exceed the SharedCache report
     memory.AllocatedMemory = 700_MB;
@@ -1160,10 +1160,11 @@ Y_UNIT_TEST(AllocatorPressureGrowthLimitIsIndependentOfLiveSoftLimit) {
             /* hasAllocatorRetentionStats */ true);
         UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, expected);
     };
-    checkHeadroom(14_GB - 256_MB, 1_GB + 256_MB);
-    checkHeadroom(14_GB, 1_GB);
-    checkHeadroom(15_GB - 256_MB, 256_MB);
-    checkHeadroom(15_GB, 0);
+    checkHeadroom(14_GB - 256_MB, 1_GB + 768_MB);
+    checkHeadroom(14_GB, 1_GB + 512_MB);
+    checkHeadroom(15_GB - 256_MB, 768_MB);
+    checkHeadroom(15_GB, 512_MB);
+    checkHeadroom(15_GB + 512_MB, 0);
 }
 
 Y_UNIT_TEST(OverTargetConsumptionLimitsElasticConsumers) {

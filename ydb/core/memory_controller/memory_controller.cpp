@@ -950,7 +950,10 @@ TResidentBudget GetResidentBudget(
         // Host-wide accounting already includes non-anonymous pages in external consumption
         const ui64 observedRss =
             hasMemTotalHardLimit ? anonRss : Max(info.Rss.value_or(0), anonRss);
-        const ui64 residentBytes = Max(observedRss, allocatorFootprint);
+        constexpr ui64 RetainedRssCreditBytes = 512_MB;
+        const ui64 residentBytes = observedRss
+            ? SafeDiff(observedRss, Min(RetainedRssCreditBytes, retainedBytes))
+            : allocatorFootprint;
         // Pending page bodies can still increase RSS after TBlockIO allocates their buffers.
         // Charge their full size against growth headroom even if it overlaps the allocator footprint.
         const ui64 outstandingBytes =

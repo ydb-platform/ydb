@@ -328,14 +328,13 @@ message TMetadataEntryPoint {
 
     message TGroupConfig {
         // Only generation-bound placement and quorum fields. No key material or pool settings.
-        optional NKikimrBlobStorage.TGroupInfo Group = 1;
+        optional NKikimrBlobStorage.TGroupInfo CurrentGroup = 1;
         optional fixed64 IncarnationGuid = 2;
-        // May lag behind Group while a metadata sync is in progress.
         optional uint32 MetadataGeneration = 3;
-        // The first sync after rejoining from Solo must cover both included realms.
-        optional bool RequireTwoRealmSync = 4;
-        // The included disk completed replication before widening W from 2 to 2+2.
-        optional bool ReplicatedBeforeSoloRecovery = 5;
+        // The last distinct configuration seen by this incarnation, possibly across a gap.
+        optional NKikimrBlobStorage.TGroupInfo PreviousGroup = 4;
+        // Historical evidence only. A restart must establish current readiness again.
+        optional uint32 DurabilityReplicatedGeneration = 5;
     }
     optional TGroupConfig GroupConfig = 6;
 }

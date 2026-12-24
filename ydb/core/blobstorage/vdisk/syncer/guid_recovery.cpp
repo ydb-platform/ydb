@@ -746,7 +746,7 @@ namespace NKikimr {
             EPhase Phase = PhaseNotSet;
             TActorId FirstRunActorId;
             const bool ReadOnly;
-            const std::optional<ui32> ConfirmLocalFinalGeneration;
+            std::optional<ui32> ConfirmLocalFinalGeneration;
             ui32 PendingPeerGuidWrites = 0;
             std::optional<TOutcome> PendingOutcome;
 
@@ -779,6 +779,7 @@ namespace NKikimr {
                 GInfo = ev->Get()->NewInfo;
 
                 if (GInfo->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
+                    ConfirmLocalFinalGeneration = ev->Get()->ConfirmLocalFinalGeneration;
                     DecisionMaker.AbandomOngoingRequests(ctx);
                     DecisionMaker.RestartSurvey(*GInfo);
                     Bootstrap(ctx);

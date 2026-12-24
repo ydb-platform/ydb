@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ydb/core/protos/blobstorage_pdisk_config.pb.h>
+#include "pdisk_scheduler_config.h"
 
 #include <util/generic/string.h>
 #include <util/string/builder.h>
@@ -9,7 +9,7 @@
 
 namespace NKikimr {
 
-inline std::optional<TString> ValidatePDiskConfig(
+inline std::optional<TString> ValidatePDiskSlotConfig(
         const NKikimrBlobStorage::TPDiskConfig& config,
         TStringBuf context) {
     const bool hasExpectedSlotCount = config.HasExpectedSlotCount() && config.GetExpectedSlotCount();
@@ -33,6 +33,19 @@ inline std::optional<TString> ValidatePDiskConfig(
         return TStringBuilder() << context
             << " MaxSlots requires ExpectedSlotSize"
             << " in PDiskConfig";
+    }
+
+    return {};
+}
+
+inline std::optional<TString> ValidatePDiskConfig(
+        const NKikimrBlobStorage::TPDiskConfig& config,
+        TStringBuf context) {
+    if (auto error = ValidatePDiskSlotConfig(config, context)) {
+        return error;
+    }
+    if (auto error = TPDiskSchedulerConfig{}.Apply(&config)) {
+        return TStringBuilder() << context << " " << *error << " in PDiskConfig";
     }
 
     return {};

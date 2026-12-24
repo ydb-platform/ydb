@@ -2916,13 +2916,16 @@ void TPDisk::ProcessChangeExpectedSlotCount(TChangeExpectedSlotCount& request) {
 void TPDisk::ConfigureCbs(ui32 ownerId, EGate gate, ui64 weight) {
     NSchLab::TCbs *cbs = ForsetiScheduler.GetCbs(ownerId, gate);
     if (cbs) {
-        cbs->Weight = weight;
+        cbs->Weight = Max<ui64>(weight, 1);
     }
 }
 
-void TPDisk::SchedulerConfigure(const TPDiskSchedulerConfig& cfg, ui32 ownerId) {
+std::optional<TString> TPDisk::SchedulerConfigure(const TPDiskSchedulerConfig& cfg, ui32 ownerId) {
     // TODO(cthulhu): Check OwnerRound here
-    ui64 bytesTotalWeight = cfg.LogWeight + cfg.FreshWeight + cfg.CompWeight;
+    if (auto error = cfg.Validate()) {
+        return error;
+    }
+    const ui64 bytesTotalWeight = cfg.LogWeight + cfg.FreshWeight + cfg.CompWeight;
     ConfigureCbs(ownerId, GateLog, cfg.LogWeight * cfg.BytesSchedulerWeight);
     ConfigureCbs(ownerId, GateFresh, cfg.FreshWeight * cfg.BytesSchedulerWeight);
     ConfigureCbs(ownerId, GateComp, cfg.CompWeight * cfg.BytesSchedulerWeight);
@@ -2934,6 +2937,7 @@ void TPDisk::SchedulerConfigure(const TPDiskSchedulerConfig& cfg, ui32 ownerId) 
     ConfigureCbs(ownerId, GateSyncLog, cfg.SyncLogWeight * bytesTotalWeight);
     ConfigureCbs(ownerId, GateLow, cfg.LowReadWeight);
     ForsetiScheduler.UpdateTotalWeight();
+    return {};
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -3539,12 +3543,15 @@ void TPDisk::ProcessFastOperationsQueue() {
                 break;
             case ERequestType::RequestConfigureScheduler: {
                 const auto& cfgReq = static_cast<TConfigureScheduler&>(*req);
-                SchedulerConfigure(cfgReq.SchedulerCfg, cfgReq.OwnerId);
-                Cfg->SchedulerCfg = cfgReq.SchedulerCfg;
+                const auto error = SchedulerConfigure(cfgReq.SchedulerCfg, cfgReq.OwnerId);
+                if (!error) {
+                    Cfg->SchedulerCfg = cfgReq.SchedulerCfg;
+                }
                 if (cfgReq.Sender) {
                     Mon.YardConfigureScheduler.CountResponse();
                     PCtx->ActorSystem->Send(cfgReq.Sender,
-                        NActors::NewEvent<NPDisk::TEvConfigureSchedulerResult>(NKikimrProto::OK, TString()));
+                        NActors::NewEvent<NPDisk::TEvConfigureSchedulerResult>(
+                            error ? NKikimrProto::ERROR : NKikimrProto::OK, error.value_or(TString())));
                 }
                 break;
             }

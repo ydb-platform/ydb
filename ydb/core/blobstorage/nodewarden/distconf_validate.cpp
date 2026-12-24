@@ -61,25 +61,34 @@ namespace NKikimr::NStorage {
     std::optional<TString> ValidateConfigUpdate(const NKikimrBlobStorage::TNodeWardenServiceSet& current,
             const NKikimrBlobStorage::TNodeWardenServiceSet& proposed, const THashSet<ui32>& invalidatedNodeIds,
             const THashSet<TBridgePileId>& removedPileIds) {
-        THashMap<std::tuple<ui32, ui32>, std::tuple<TString, ui64>> pdisks;
+        THashMap<std::tuple<ui32, ui32>, const NKikimrBlobStorage::TNodeWardenServiceSet::TPDisk*> pdisks;
         for (const auto& pdisk : current.GetPDisks()) {
             if (const auto [_, inserted] = pdisks.try_emplace(std::tuple(pdisk.GetNodeID(), pdisk.GetPDiskID()),
-                    pdisk.GetPath(), pdisk.GetPDiskGuid()); !inserted) {
+                    &pdisk); !inserted) {
                 return "duplicate NodeID:PDiskID in current config";
             }
         }
         THashSet<std::tuple<ui32, ui32>> invalidatedPDiskIds;
         for (const auto& pdisk : proposed.GetPDisks()) {
-            if (invalidatedNodeIds.contains(pdisk.GetNodeID())) { // this node gets invalidated, skip it
-                continue;
-            }
-            if (const auto it = pdisks.find(std::make_tuple(pdisk.GetNodeID(), pdisk.GetPDiskID())); it != pdisks.end()) {
-                const auto& [path, pdiskGuid] = it->second;
-                if (path != pdisk.GetPath()) {
+            const auto it = pdisks.find(std::make_tuple(pdisk.GetNodeID(), pdisk.GetPDiskID()));
+            if (it != pdisks.end() && !invalidatedNodeIds.contains(pdisk.GetNodeID())) {
+                const auto& previous = *it->second;
+                if (previous.GetPath() != pdisk.GetPath()) {
                     invalidatedPDiskIds.insert(it->first);
-                } else if (pdiskGuid != pdisk.GetPDiskGuid()) {
+                } else if (previous.GetPDiskGuid() != pdisk.GetPDiskGuid()) {
                     return TStringBuilder() << "PDiskGuid gets changed for pdisk " << pdisk.GetNodeID() << ':'
                         << pdisk.GetPDiskID();
+                } else if (google::protobuf::util::MessageDifferencer::Equals(
+                        previous.GetPDiskConfig(), pdisk.GetPDiskConfig())) {
+                    // A committed configuration must remain recoverable even if its scheduler weights are invalid.
+                    continue;
+                }
+            }
+            if (pdisk.HasPDiskConfig()) {
+                const TString context = TStringBuilder() << "pdisk NodeID# " << pdisk.GetNodeID()
+                    << " PDiskID# " << pdisk.GetPDiskID();
+                if (auto error = ::NKikimr::ValidatePDiskConfig(pdisk.GetPDiskConfig(), context)) {
+                    return error;
                 }
             }
         }
@@ -183,7 +192,7 @@ namespace NKikimr::NStorage {
     std::optional<TString> ValidateConfigUpdate(const NKikimrConfig::TBlobStorageConfig& current,
             const NKikimrConfig::TBlobStorageConfig& proposed, const THashSet<ui32>& invalidatedNodeIds,
             const THashSet<TBridgePileId>& removedPileIds) {
-        if (current.HasServiceSet() && proposed.HasServiceSet()) {
+        if (proposed.HasServiceSet()) {
             if (auto error = ValidateConfigUpdate(current.GetServiceSet(), proposed.GetServiceSet(), invalidatedNodeIds,
                     removedPileIds)) {
                 return error;
@@ -297,7 +306,7 @@ namespace NKikimr::NStorage {
             }
         }
 
-        if (current.HasBlobStorageConfig() && proposed.HasBlobStorageConfig()) {
+        if (proposed.HasBlobStorageConfig()) {
             if (auto error = ValidateConfigUpdate(current.GetBlobStorageConfig(), proposed.GetBlobStorageConfig(),
                     invalidatedNodeIds, removedPileIds)) {
                 return error;
@@ -337,7 +346,7 @@ namespace NKikimr::NStorage {
             const ui32 pdiskId = pdisk.GetPDiskID();
             if (pdisk.HasPDiskConfig()) {
                 const TString context = TStringBuilder() << "pdisk NodeID# " << nodeId << " PDiskID# " << pdiskId;
-                if (auto error = ::NKikimr::ValidatePDiskConfig(pdisk.GetPDiskConfig(), context)) {
+                if (auto error = ::NKikimr::ValidatePDiskSlotConfig(pdisk.GetPDiskConfig(), context)) {
                     return error;
                 }
             }

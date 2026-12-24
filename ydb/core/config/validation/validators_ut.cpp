@@ -845,6 +845,43 @@ Y_UNIT_TEST_SUITE(StateStorageConfigValidation) {
         UNIT_ASSERT_EQUAL(res, EValidationResult::Error);
     }
 
+    Y_UNIT_TEST(ValidateConfigPDiskSchedulerWeights) {
+        NKikimrConfig::TAppConfig proposed;
+        auto* cfg = proposed.MutableBlobStorageConfig()
+            ->AddDefineHostConfig()
+            ->AddDrive()
+            ->MutablePDiskConfig();
+        auto checkError = [&](TStringBuf field) {
+            std::vector<TString> err;
+            UNIT_ASSERT_EQUAL(ValidateConfig(proposed, err), EValidationResult::Error);
+            UNIT_ASSERT_VALUES_EQUAL(err.size(), 1);
+            UNIT_ASSERT_C(err[0].Contains(field), err[0]);
+            cfg->Clear();
+        };
+
+        for (const char* name : {"BytesSchedulerWeight", "LogWeight", "FreshWeight", "CompWeight",
+                "SyncLogWeight", "HugeWeight", "FastReadWeight", "OtherReadWeight", "LoadWeight", "LowReadWeight"}) {
+            const auto* field = cfg->GetDescriptor()->FindFieldByName(name);
+            UNIT_ASSERT(field);
+            cfg->GetReflection()->SetUInt64(cfg, field, 0);
+            checkError(name);
+        }
+
+        cfg->SetLogWeight(Max<ui64>());
+        checkError("overflow");
+        cfg->SetLogWeight(2);
+        cfg->SetBytesSchedulerWeight(Max<ui64>());
+        checkError("overflow");
+        cfg->SetFastReadWeight(Max<ui64>());
+        checkError("overflow");
+
+        cfg->SetBytesSchedulerWeight(2);
+        cfg->SetLowReadWeight(42);
+        std::vector<TString> err;
+        UNIT_ASSERT_EQUAL(ValidateConfig(proposed, err), EValidationResult::Ok);
+        UNIT_ASSERT(err.empty());
+    }
+
     Y_UNIT_TEST(ValidateConfigExpectedSlotSizeRequiresMaxSlots) {
         NKikimrConfig::TAppConfig proposed;
         auto* pdiskConfig = proposed.MutableBlobStorageConfig()

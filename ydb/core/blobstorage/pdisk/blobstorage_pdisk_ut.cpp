@@ -5808,6 +5808,57 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         });
     }
 
+    Y_UNIT_TEST(ConfigureSchedulerRejectsInvalidOverlay) {
+        TPDiskSchedulerConfig cfg;
+        NKikimrBlobStorage::TPDiskConfig drive;
+        drive.SetLogWeight(1ull << 32);
+        UNIT_ASSERT(!cfg.Apply(&drive));
+
+        NKikimrBlobStorage::TPDiskConfig overlay;
+        overlay.SetBytesSchedulerWeight(1ull << 32);
+        overlay.SetLowReadWeight(42);
+        UNIT_ASSERT(!TPDiskSchedulerConfig{}.Apply(&overlay));
+        const auto before = cfg.ToString(false);
+        UNIT_ASSERT(cfg.Apply(&overlay));
+        UNIT_ASSERT_VALUES_EQUAL(cfg.ToString(false), before);
+    }
+
+    Y_UNIT_TEST(ConfigureSchedulerRejectsInvalidWeights) {
+        TActorTestContext testCtx{{}};
+        TVDiskMock vdisk(&testCtx);
+        vdisk.InitFull();
+
+        const auto owner = vdisk.PDiskParams->Owner;
+        auto weights = [&] {
+            return testCtx.SafeRunOnPDisk([&](NPDisk::TPDisk* pdisk) {
+                TVector<ui64> values;
+                for (ui8 gate = NPDisk::GateLog; gate <= NPDisk::GateLow; ++gate) {
+                    if (auto* cbs = pdisk->ForsetiScheduler.GetCbs(owner, gate)) {
+                        values.push_back(cbs->Weight);
+                    }
+                }
+                return std::pair{pdisk->Cfg->SchedulerCfg.ToString(false), values};
+            });
+        };
+        const auto before = weights();
+        auto reject = [&](const TPDiskSchedulerConfig& cfg) {
+            auto* ev = NActors::NewEvent<NPDisk::TEvConfigureScheduler>(owner, vdisk.PDiskParams->OwnerRound);
+            ev->SchedulerCfg = cfg;
+            testCtx.TestResponse<NPDisk::TEvConfigureSchedulerResult>(ev, NKikimrProto::ERROR);
+            UNIT_ASSERT(weights() == before);
+        };
+
+        reject({.LogWeight = 42, .LowReadWeight = 0});
+        reject({.BytesSchedulerWeight = 1ull << 32, .LogWeight = 1ull << 32});
+        reject({.SyncLogWeight = Max<ui64>()});
+        reject({.LogWeight = Max<ui64>()});
+
+        testCtx.SafeRunOnPDisk([&](NPDisk::TPDisk* pdisk) {
+            pdisk->ConfigureCbs(owner, NPDisk::GateLow, 0);
+            UNIT_ASSERT_VALUES_EQUAL(pdisk->ForsetiScheduler.GetCbs(owner, NPDisk::GateLow)->Weight, 1);
+        });
+    }
+
     Y_UNIT_TEST(CheckChunkReadOperationPriorities) {
         using namespace NPriRead;
         std::vector<ui8> PriRead = {SyncLog, HullComp, HullOnlineRt, HullOnlineOther, HullLoad, HullLow};

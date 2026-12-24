@@ -8,6 +8,7 @@
 #include <util/system/sanitizers.h>
 
 #include <array>
+#include <functional>
 
 namespace NKikimr {
     namespace NBarriers {
@@ -16,13 +17,14 @@ namespace NKikimr {
         // TTreeEntry -- entry of the index tree for key [TabletId, Channel]
         ////////////////////////////////////////////////////////////////////////////////////////////
         class TTreeEntry {
+            friend class TMemView;
         private:
             TBarrierChain SoftBarrier;
             TBarrierChain HardBarrier;
 
         public:
             void Update(
-                    const TIngressCache *ingrCache,
+                    const TBlobStorageGroupInfo& info,
                     bool gcOnlySynced,
                     const TKeyBarrier &key,
                     const TMemRecBarrier &memRec);
@@ -48,6 +50,7 @@ namespace NKikimr {
             TIndexKey() = default;
             explicit TIndexKey(ui64 tabletId, ui8 channel);
             ui64 GetTabletId() const { return TabletId; }
+            ui8 GetChannel() const { return Channel; }
             size_t Hash() const;
             bool operator ==(const TIndexKey &v) const;
             void Output(IOutputStream &str) const;
@@ -90,6 +93,7 @@ namespace NKikimr {
             // The writer filters ignored barriers and duplicate deletions before detaching a shard.
             bool IgnoresBarrier(const TKeyBarrier &key) const;
             void Update(
+                    const TBlobStorageGroupInfo& info,
                     bool gcOnlySynced,
                     const TKeyBarrier &key,
                     const TMemRecBarrier &memRec);
@@ -152,6 +156,7 @@ namespace NKikimr {
             friend class TMemView;
 
             struct TDirectory final : TAtomicRefCount<TDirectory> {
+                TIntrusivePtr<TBlobStorageGroupInfo> GroupInfo;
                 static constexpr size_t ShardCount = 256;
                 std::array<TCowPtr<TIntrusivePtr<TTree>>, ShardCount> Shards;
 
@@ -168,6 +173,7 @@ namespace NKikimr {
             const TTree *FindShard(ui64 tabletId) const;
 
         public:
+            const TBlobStorageGroupInfo& GetGroupInfo() const { return *Directory->GroupInfo; }
             TMemViewSnap(const TMemViewSnap &) = default;
             TMemViewSnap(TMemViewSnap &&) = default;
             TMemViewSnap &operator=(const TMemViewSnap &) = default;
@@ -194,7 +200,11 @@ namespace NKikimr {
             TTree &GetWritableShard(size_t shardIndex);
 
         public:
-            TMemView(TIntrusivePtr<TIngressCache> ingressCache, bool gcOnlySynced, bool dropBarriersOnTabletDeletion);
+            TMemView(TIntrusivePtr<TIngressCache> ingressCache, TIntrusivePtr<TBlobStorageGroupInfo> info,
+                    bool gcOnlySynced, bool dropBarriersOnTabletDeletion);
+            const TBlobStorageGroupInfo& GetGroupInfo() const { return *Directory->GroupInfo; }
+            using TOnAdvance = std::function<void(ui64, ui8, const TCurrentBarrier&)>;
+            void UpdateGroupInfo(const TIntrusivePtr<TBlobStorageGroupInfo>& info, const TOnAdvance& onAdvance);
             void Update(const TKeyBarrier &key, const TMemRecBarrier &memRec);
             void MarkTabletDeleted(ui64 tabletId);
             void MarkTabletsDeleted(const THashSet<ui64> &tabletIds);

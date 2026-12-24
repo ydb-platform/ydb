@@ -39,13 +39,14 @@ TVDiskContextPtr CreateVDiskContext(const TBlobStorageGroupInfo& info) {
         nullptr, NPDisk::DEVICE_TYPE_UNKNOWN);
 }
 
-TIntrusivePtr<THullCtx> CreateHullCtx(const TBlobStorageGroupInfo& info, ui32 chunkSize, ui32 compWorthReadSize) {
+TIntrusivePtr<THullCtx> CreateHullCtx(const TIntrusivePtr<TBlobStorageGroupInfo>& info, ui32 chunkSize, ui32 compWorthReadSize) {
     auto baseInfo = TVDiskConfig::TBaseInfo::SampleForTests();
-    return MakeIntrusive<THullCtx>(CreateVDiskContext(info), MakeIntrusive<TVDiskConfig>(baseInfo), chunkSize, compWorthReadSize, true, true, true, true, 1u,
+    return MakeIntrusive<THullCtx>(CreateVDiskContext(*info), info, MakeIntrusive<TVDiskConfig>(baseInfo),
+        chunkSize, compWorthReadSize, true, true, true, true, 1u,
         1u, 0.5, TDuration::Minutes(5), TDuration::Seconds(1), 8u, 8u);
 }
 
-TIntrusivePtr<THullDs> CreateHullDs(const TBlobStorageGroupInfo& info, ui32 chunkSize) {
+TIntrusivePtr<THullDs> CreateHullDs(const TIntrusivePtr<TBlobStorageGroupInfo>& info, ui32 chunkSize) {
     auto hullDs = MakeIntrusive<THullDs>(CreateHullCtx(info, chunkSize, 256 * 1024));
     hullDs->LogoBlobs = MakeIntrusive<TLogoBlobsDs>(TLevelIndexSettings(hullDs->HullCtx, 0, 0, 0, TDuration::Zero(),
         0, false, false), std::make_shared<TRopeArena>(TRopeArenaBackend::Allocate));
@@ -58,7 +59,7 @@ Y_UNIT_TEST_SUITE(HullReplWriteSst) {
         TVector<TVDiskID> vdisks;
         auto groupInfo = MakeIntrusive<TBlobStorageGroupInfo>(erasure);
         auto replCtx = CreateReplCtx(vdisks, groupInfo, chunkSize);
-        auto hullDs = CreateHullDs(*groupInfo, chunkSize);
+        TIntrusivePtr<THullDs> hullDs = CreateHullDs(groupInfo, chunkSize);
         TReplSstStreamWriter writer(replCtx, hullDs);
         NMatrix::TVectorType persistedParts(0, groupInfo->Type.TotalPartCount());
         ui64 index = 1;

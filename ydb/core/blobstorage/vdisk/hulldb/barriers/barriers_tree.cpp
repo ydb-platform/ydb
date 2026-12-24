@@ -10,15 +10,15 @@ namespace NKikimr {
         // TTreeEntry -- entry of the index tree for key [TabletId, Channel]
         ////////////////////////////////////////////////////////////////////////////////////////////
         void TTreeEntry::Update(
-                const TIngressCache *ingrCache,
+                const TBlobStorageGroupInfo& info,
                 bool gcOnlySynced,
                 const TKeyBarrier &key,
                 const TMemRecBarrier &memRec)
         {
             if (key.Hard) {
-                HardBarrier.Update(ingrCache, gcOnlySynced, key, memRec);
+                HardBarrier.Update(info, gcOnlySynced, key, memRec);
             } else {
-                SoftBarrier.Update(ingrCache, gcOnlySynced, key, memRec);
+                SoftBarrier.Update(info, gcOnlySynced, key, memRec);
             }
         }
 
@@ -78,6 +78,7 @@ namespace NKikimr {
         }
 
         void TTree::Update(
+                const TBlobStorageGroupInfo& info,
                 bool gcOnlySynced,
                 const TKeyBarrier &key,
                 const TMemRecBarrier &memRec)
@@ -93,7 +94,7 @@ namespace NKikimr {
             }
 
             // update entry
-            it->second.Update(IngressCache.Get(), gcOnlySynced, key, memRec);
+            it->second.Update(info, gcOnlySynced, key, memRec);
 
             auto hardBarrierOpt = it->second.GetHardBarrier();
             if (hardBarrierOpt && hardBarrierOpt->IsDead()) {
@@ -242,13 +243,51 @@ namespace NKikimr {
         ////////////////////////////////////////////////////////////////////////////////////////////
         // TMemView
         ////////////////////////////////////////////////////////////////////////////////////////////
-        TMemView::TMemView(TIntrusivePtr<TIngressCache> ingressCache, bool gcOnlySynced,
-                bool dropBarriersOnTabletDeletion)
+        TMemView::TMemView(TIntrusivePtr<TIngressCache> ingressCache, TIntrusivePtr<TBlobStorageGroupInfo> info,
+                bool gcOnlySynced, bool dropBarriersOnTabletDeletion)
             : IngressCache(std::move(ingressCache))
             , GCOnlySynced(gcOnlySynced)
             , DropBarriersOnTabletDeletion(dropBarriersOnTabletDeletion)
             , Directory(new TDirectory)
-        {}
+        {
+            Directory.Mutable()->GroupInfo = std::move(info);
+        }
+
+        void TMemView::UpdateGroupInfo(const TIntrusivePtr<TBlobStorageGroupInfo>& info, const TOnAdvance& onAdvance) {
+            if (Directory->GroupInfo == info) {
+                return;
+            }
+            bool recheck = GCOnlySynced && info->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
+                && GetGroupInfo().GetMirror3dcState() != info->GetMirror3dcState();
+            Directory.Mutable()->GroupInfo = info;
+            if (!recheck) {
+                return;
+            }
+
+            // Detach only shards with newly confirmed barriers. Existing snapshots
+            // keep both their original quorum rules and their original cutoffs.
+            TVector<std::pair<TIndexKey, TCurrentBarrier>> ready;
+            for (size_t i = 0; i < TDirectory::ShardCount; ++i) {
+                const TTree* shard = Directory->Shards[i].Get();
+                if (!shard) {
+                    continue;
+                }
+                for (const auto& [key, entry] : shard->Index) {
+                    if (TMaybe<TCurrentBarrier> barrier = entry.SoftBarrier.FindNewQuorum(*info)) {
+                        ready.emplace_back(key, *barrier);
+                    }
+                }
+                if (ready.empty()) {
+                    continue;
+                }
+                TTree& writable = GetWritableShard(i);
+                for (const auto& [key, barrier] : ready) {
+                    writable.Index.at(key).SoftBarrier.Advance(barrier);
+                    onAdvance(key.GetTabletId(), key.GetChannel(), barrier);
+                }
+                ready.clear();
+            }
+        }
 
         TTree &TMemView::GetWritableShard(size_t shardIndex) {
             // Only the writer captures and detaches the current directory. Detach it first so
@@ -265,7 +304,7 @@ namespace NKikimr {
             const size_t shardIndex = TDirectory::GetShardIndex(key.TabletId);
             const auto &shard = Directory->Shards[shardIndex];
             if (!shard || !shard->IgnoresBarrier(key)) {
-                GetWritableShard(shardIndex).Update(GCOnlySynced, key, memRec);
+                GetWritableShard(shardIndex).Update(GetGroupInfo(), GCOnlySynced, key, memRec);
             }
         }
 

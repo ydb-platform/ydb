@@ -129,6 +129,7 @@ namespace NKikimr {
             const std::function<void(const TDiskPart&)>& callback) const;
         void ResumeSoftBarriers();
         void BuildBarrierCache();
+        void UpdateBarrierGroupInfo(const TIntrusivePtr<TBlobStorageGroupInfo>& info);
         void BuildBlocksCache();
         TSatisfactionRank GetSatisfactionRank(EHullDbType t, ESatisfactionRankType s) const;
         void OutputHtmlForDb(IOutputStream &str) const;

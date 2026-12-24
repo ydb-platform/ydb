@@ -290,7 +290,7 @@ void ParseBlock(TBuffer& buffer, TVDiskState& vs, const TBlobStorageGroupInfo& i
             }
 
             auto ingress = TBarrierIngress::CreateFromRaw(r.Ingress);
-            if (Write2x2Candidates || ingress.IsQuorum(ingressCache.Get())) {
+            if (Write2x2Candidates || ingress.IsQuorum(info)) {
                 auto& key = r.Hard ? barrier.HardKey : barrier.SoftKey;
                 auto& value = r.Hard ? barrier.Hard : barrier.Soft;
                 if (!value || key < it->first) { // newer barrier with quorum wins

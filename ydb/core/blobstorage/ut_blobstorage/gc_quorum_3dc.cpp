@@ -63,12 +63,24 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         }
         UNIT_ASSERT_LT(primary, 3u);
         const TVDiskID lagging = normal->GetVDiskInSubgroup(primary, kept.Hash());
-        const TActorId client = runtime->AllocateEdgeActor(1);
+        // Put a control blob on the same primary to verify that the barrier really advances.
+        TLogoBlobID obsolete;
+        for (ui32 cookie = 0; cookie < 1000; ++cookie) {
+            TLogoBlobID candidate(kept.TabletID(), 1, 2, kept.Channel(), data.size(), cookie);
+            if (normal->GetVDiskInSubgroup(primary, candidate.Hash()) == lagging) {
+                obsolete = candidate;
+                break;
+            }
+        }
+        UNIT_ASSERT(obsolete);
+        const TActorId client = runtime->AllocateEdgeActor(env.Settings.ControllerNodeId);
 
         // Place the data in all three realms before setting Keep. The transition's repair
         // scan has no missing part to restore in the surviving realm.
         for (ui32 part = 0; part < 3; ++part) {
-            env.PutBlob(normal->GetVDiskInSubgroup(part, kept.Hash()), TLogoBlobID(kept, part + 1), data);
+            for (const auto& id : {kept, obsolete}) {
+                env.PutBlob(normal->GetVDiskInSubgroup(part, id.Hash()), TLogoBlobID(id, part + 1), data);
+            }
         }
 
         // Keep is written only to the other two realms. B and C pull it into Hull.
@@ -183,7 +195,21 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         UNIT_ASSERT_VALUES_EQUAL(ui32(solo->GetFailRealmState(survivor)), ui32(TDataCenterState::INCLUDED));
 
         UNIT_ASSERT(sawLocalFullSync);
-        UNIT_ASSERT(HasKeep(env, client, solo->GetVDiskId(normal->GetOrderNumber(lagging)), kept));
+        const TVDiskID disk = solo->GetVDiskId(normal->GetOrderNumber(lagging));
+        UNIT_ASSERT(HasKeep(env, client, disk, kept));
+        runtime->FilterFunction = {};
+        runtime->WrapInActorContext(client, [&] {
+            SendToBSProxy(client, solo->GroupID, new TEv::TEvCollectGarbage(
+                kept.TabletID(), kept.Generation(), 2, kept.Channel(), true, obsolete.Generation(), obsolete.Step(),
+                nullptr, nullptr, env.Now() + TDuration::Seconds(30), false));
+        });
+        auto collected = env.WaitForEdgeActorEvent<TEv::TEvCollectGarbageResult>(client, false);
+        UNIT_ASSERT_VALUES_EQUAL(collected->Get()->Status, NKikimrProto::OK);
+        env.Sim(TDuration::Seconds(30));
+        const auto service = solo->GetActorId(disk);
+        env.CompactVDisk(service);
+        env.CheckBlob(service, disk, TLogoBlobID(kept, primary + 1), data);
+        env.CheckBlob(service, disk, TLogoBlobID(obsolete, primary + 1), data, NKikimrProto::NODATA);
     }
 
     void RestartRealm(TEnvironmentSetup& env, const TBlobStorageGroupInfo& info, ui32 realm) {
@@ -947,6 +973,62 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
 
     Y_UNIT_TEST(DonorRestartPreservesDeferredSoftBarrier) {
         CheckSoftBarrierDuringSync(EBarrierRecovery::Donor);
+    }
+
+    Y_UNIT_TEST(SoftGcInSurvivingRealm) {
+        using TState = NKikimrBlobStorage::TGroupState;
+        using TRole = NKikimrBlobStorage::TDataCenterState;
+        TEnvironmentSetup env(TEnvironmentSetup::TSettings{
+            .NodeCount = 9,
+            .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+        });
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(30));
+        ui32 groupId = env.GetGroups().front();
+        auto configure = [&](TState::EState state, TRole::EState secondRealm) {
+            NKikimrBlobStorage::TConfigRequest request;
+            request.SetIgnoreGroupFailModelChecks(true);
+            request.SetIgnoreDegradedGroupsChecks(state == TState::DC_SOLO_INV1);
+            NKikimrBlobStorage::TDefineGroupState::TGroupDefinition* group =
+                request.AddCommand()->MutableDefineGroupState()->AddGroups();
+            group->SetGroupId(groupId);
+            group->SetGroupState(state);
+            group->AddFailRealmStates(TRole::EXCLUDED);
+            group->AddFailRealmStates(secondRealm);
+            group->AddFailRealmStates(TRole::INCLUDED);
+            NKikimrBlobStorage::TConfigResponse response = env.Invoke(request);
+            UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+            env.Sim(TDuration::Seconds(30));
+        };
+        configure(TState::DC_FAILURE_INV1, TRole::INCLUDED);
+        configure(TState::DC_SOLO_INV1, TRole::EXCLUDED);
+
+        TIntrusivePtr<TBlobStorageGroupInfo> info = env.GetGroupInfo(groupId);
+        UNIT_ASSERT(info->GetMirror3dcState().State == TState::DC_SOLO_INV1);
+        TString data(32, 'x');
+        TLogoBlobID id(100500, 1, 1, 0, data.size(), 0);
+        for (ui32 idx = 0; idx < 3; ++idx) {
+            TVDiskID disk = info->GetVDiskInSubgroup(idx, id.Hash());
+            if (!info->IsFailRealmIncluded(disk.FailRealm)) {
+                continue;
+            }
+            TLogoBlobID part(id, idx + 1);
+            TActorId actor = info->GetActorId(disk);
+            env.PutBlob(disk, part, data);
+            env.CheckBlob(actor, disk, part, data);
+
+            TActorId edge = env.Runtime->AllocateEdgeActor(actor.NodeId());
+            env.Runtime->WrapInActorContext(edge, [&] {
+                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvCollectGarbage(id.TabletID(), 1, 1,
+                    id.Channel(), true, id.Generation(), id.Step(), nullptr, nullptr, TInstant::Max(), false));
+            });
+            UNIT_ASSERT_VALUES_EQUAL(env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCollectGarbageResult>(edge)->Get()->Status,
+                NKikimrProto::OK);
+            env.Sim(TDuration::Seconds(30));
+            env.CheckBlob(actor, disk, part, data, NKikimrProto::NODATA);
+            return;
+        }
+        UNIT_FAIL("No disk in the included realm");
     }
 
     Y_UNIT_TEST(GcQuorum) {

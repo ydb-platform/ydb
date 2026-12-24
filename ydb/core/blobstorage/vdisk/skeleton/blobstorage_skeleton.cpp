@@ -2274,6 +2274,8 @@ namespace NKikimr {
         void MarkMetadataReady() {
             GenerationSync->MetadataReady = true;
             GenerationSync->CommitPending = false;
+            // Recheck old ingress and replay deferred updates under the same confirmed configuration.
+            Hull->UpdateBarrierGroupInfo(GInfo);
             Hull->ResumeSoftBarriers();
         }
 
@@ -2911,6 +2913,10 @@ namespace NKikimr {
             Hull = std::make_shared<THull>(Db->LsnMngr, PDiskCtx, HugeBlobCtx, MinHugeBlobInBytes,
                 Db->SkeletonID, Config->BalancingEnableDelete, std::move(*ev->Get()->Uncond),
                 TActivationContext::ActorSystem(), Config->BarrierValidation, Db->HugeKeeperID);
+            // Managed disks install the new barrier quorum when metadata is ready.
+            if (!HullCtx->WaitForMetadataOnStartup) {
+                Hull->UpdateBarrierGroupInfo(GInfo);
+            }
             ActiveActors.Insert(Hull->RunHullServices(Config, HullLogCtx, Db->SyncLogFirstLsnToKeep,
                 Db->LoggerID, Db->LogCutterID, ctx), ctx, NKikimrServices::BLOBSTORAGE);
 
@@ -3464,6 +3470,9 @@ namespace NKikimr {
             GInfo = msg->NewInfo;
             VCtx->GetOutOfSpaceState().UpdateGroup(*GInfo);
             if (Hull) {
+                if (!HullCtx->WaitForMetadataOnStartup) {
+                    Hull->UpdateBarrierGroupInfo(GInfo);
+                }
                 ApplyHugeBlobSize(ctx);
             }
             LeaderState.AdvanceGeneration(msg->NewVDiskId);
@@ -3600,7 +3609,7 @@ namespace NKikimr {
             // generation independent self VDisk Id
             auto genIndSelfVDiskId = SelfVDiskId;
             genIndSelfVDiskId.GroupGeneration = -1;
-            LocalDbRecoveryID = ctx.Register(CreateDatabaseLocalRecoveryActor(VCtx, Config, genIndSelfVDiskId, SelfId(),
+            LocalDbRecoveryID = ctx.Register(CreateDatabaseLocalRecoveryActor(VCtx, GInfo, Config, genIndSelfVDiskId, SelfId(),
                 *SkeletonFrontIDPtr, Arena));
             ActiveActors.Insert(LocalDbRecoveryID, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
             UpdateWhiteboard(ctx);

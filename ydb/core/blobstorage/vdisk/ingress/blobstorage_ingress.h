@@ -186,7 +186,7 @@ namespace NKikimr {
         // create ingress for myself (self vdisk id is stored in cache)
         TBarrierIngress(const TIngressCache *cache);
 
-        bool IsQuorum(const TIngressCache *cache) const;
+        bool IsQuorum(const TBlobStorageGroupInfo& info) const;
         TString ToString(const TIngressCache *cache) const;
 
         static TBarrierIngress CreateFromRaw(ui32 raw);

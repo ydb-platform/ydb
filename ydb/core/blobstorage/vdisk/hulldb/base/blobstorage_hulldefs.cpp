@@ -107,7 +107,8 @@ namespace NKikimr {
         str << "{Id# " << Id << " IssueKeepFlag# " << IssueKeepFlag << "}";
     }
 
-    THullCtx::THullCtx(TVDiskContextPtr vctx, const TIntrusivePtr<TVDiskConfig> vcfg, ui32 chunkSize, ui32 compWorthReadSize,
+    THullCtx::THullCtx(TVDiskContextPtr vctx, TIntrusivePtr<TBlobStorageGroupInfo> groupInfo,
+            const TIntrusivePtr<TVDiskConfig> vcfg, ui32 chunkSize, ui32 compWorthReadSize,
             bool freshCompaction, bool gcOnlySynced, bool allowKeepFlags, bool barrierValidation, ui32 hullSstSizeInChunksFresh,
             ui32 hullSstSizeInChunksLevel, double hullCompReadBatchEfficiencyThreshold, TDuration hullCompStorageRatioCalcPeriod,
             TDuration hullCompStorageRatioMaxCalcDuration, ui32 hullCompLevel0MaxSstsAtOnce, ui32 hullCompSortedPartsNum,
@@ -115,6 +116,7 @@ namespace NKikimr {
         : VCtx(std::move(vctx))
         , VCfg(vcfg)
         , IngressCache(TIngressCache::Create(VCtx->Top, VCtx->ShortSelfVDisk))
+        , InitialGroupInfo(std::move(groupInfo))
         , ChunkSize(chunkSize)
         , AppendBlockSize(appendBlockSize)
         , CompWorthReadSize(compWorthReadSize)

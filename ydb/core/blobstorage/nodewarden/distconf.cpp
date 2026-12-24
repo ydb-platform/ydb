@@ -264,7 +264,10 @@ namespace NKikimr::NStorage {
         }
         FanOutReversePush(&config); // send this configuration to all direct bound nodes (before they get possibly unbound)
         ApplyStorageConfig(config);
+        StoreCommittedStorageConfig(config);
+    }
 
+    void TDistributedConfigKeeper::StoreCommittedStorageConfig(const NKikimrBlobStorage::TStorageConfig& config) {
         if (!CommittedStorageConfig || CommittedStorageConfig->GetGeneration() < config.GetGeneration()) {
             if (!LocalCommittedStorageConfig) {
                 // we don't have locally committed storage config yet
@@ -333,6 +336,12 @@ namespace NKikimr::NStorage {
 
         // apply volatile config locally
         ApplyStorageConfig(msg.Config);
+        if (IsSelfStatic && Binding && IsBridged() && msg.CommittedConfig && !Halted &&
+                BridgeInfo->SelfNodePile->State == NKikimrBridge::TClusterState::DISCONNECTED &&
+                TStorageConfigMeta(*msg.CommittedConfig) == TStorageConfigMeta(*StorageConfig) && CheckFingerprint(*msg.CommittedConfig)) {
+            // The root may already see our applied generation and skip this branch on the reverse push.
+            StoreCommittedStorageConfig(*msg.CommittedConfig);
+        }
 
         if (IsBridged() && IsSelfStatic && Binding && Binding->SessionId && StorageConfig->GetGeneration()
             && (!LocalCommittedStorageConfig

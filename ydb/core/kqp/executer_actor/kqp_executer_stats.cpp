@@ -1017,7 +1017,7 @@ void TQueryExecutionStats::Prepare() {
         case Ydb::Table::QueryStatsCollection::STATS_COLLECTION_FULL:
             // stages
             for (auto& [stageId, info] : TasksGraph->GetStagesInfo()) {
-                auto [it, inserted] = StageStats.try_emplace(stageId);
+                auto [it, inserted] = StageStats.try_emplace(stageId.StageId);
                 Y_ENSURE(inserted);
                 it->second.StageId = stageId;
                 if (info.Meta.ColumnTableInfoPtr) {
@@ -1026,7 +1026,7 @@ void TQueryExecutionStats::Prepare() {
             }
             // tasks
             for (auto& task : TasksGraph->GetTasks()) {
-                auto& stageStats = StageStats[task.StageId];
+                auto& stageStats = StageStats[task.StageId.StageId];
                 stageStats.Task2Index.emplace(task.Id, stageStats.Task2Index.size());
             }
             // connections
@@ -1034,7 +1034,7 @@ void TQueryExecutionStats::Prepare() {
                 auto& info = TasksGraph->GetStageInfo(stageStats.StageId);
                 auto& stage = info.Meta.GetStage(info.Id);
                 for (const auto& input : stage.GetInputs()) {
-                    auto& peerStageStats = StageStats[TasksGraph->MakeStageId(stageStats.StageId.TxId, input.GetStageIndex())];
+                    auto& peerStageStats = StageStats[TasksGraph->MakeStageId(stageStats.StageId.TxId, input.GetStageIndex()).StageId];
                     stageStats.InputStages.push_back(&peerStageStats);
                     stageStats.Input.emplace(peerStageStats.StageId.StageId, 0);
                     peerStageStats.OutputStages.push_back(&stageStats);
@@ -1320,7 +1320,7 @@ void TQueryExecutionStats::UpdateTaskStats(ui32 nodeId, ui64 taskId, const NYql:
         if (CollectBasicStats(StatsMode)) {
             if (CollectFullStats(StatsMode)) {
                 auto stageId = TasksGraph->GetTask(taskId).StageId;
-                auto [it, inserted] = StageStats.try_emplace(stageId);
+                auto [it, inserted] = StageStats.try_emplace(stageId.StageId);
                 TStageExecutionStats& stageStats = it->second;
                 if (inserted) {
                     stageStats.StageId = stageId;
@@ -1375,7 +1375,7 @@ void TQueryExecutionStats::UpdateTaskStats(ui32 nodeId, ui64 taskId, const NYql:
     }
 }
 
-void TQueryExecutionStats::AddCsScanStats(const TStageId& stageId, NColumnShard::TScanStats&& delta) {
+void TQueryExecutionStats::AddCsScanStats(ui64 stageId, NColumnShard::TScanStats&& delta) {
     if (!CollectProfileStats(StatsMode) || !delta.MetastepsSize()) {
         return;
     }
@@ -1674,7 +1674,7 @@ void TQueryExecutionStats::ExportExecStats(NYql::NDqProto::TDqExecutionStats& st
             }
 
             for (auto& [stageId, stageStat] : StageStats) {
-                auto it = protoStages.find(stageStat.StageId.StageId);
+                auto it = protoStages.find(stageId);
                 YQL_ENSURE(it != protoStages.end());
                 auto& stageStats = *it->second;
                 stageStats.SetTotalTasksCount(stageStat.Task2Index.size());
@@ -1780,7 +1780,7 @@ void TQueryExecutionStats::ExportExecStats(NYql::NDqProto::TDqExecutionStats& st
 
                 if (CollectProfileStats(StatsMode)) {
                     NKqpProto::TKqpStageExtraStats extraStats;
-                    auto it = ShardsCountByNode.find(stageId.StageId);
+                    auto it = ShardsCountByNode.find(stageId);
                     if (it != ShardsCountByNode.end()) {
                         for (auto&& n : it->second) {
                             auto& nodeStat = *extraStats.AddNodeStats();

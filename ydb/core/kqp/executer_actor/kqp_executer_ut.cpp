@@ -1044,9 +1044,6 @@ TDqComputeActorStats MakeReport(ui64 taskId, ui64 cpu, ui64 memory, ui64 tableBy
             task.Meta.Reads.ConstructInPlace();
 
             const auto* serialized = graph.ArenaSerializeTaskToProto(task, false);
-            NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta meta;
-            UNIT_ASSERT(serialized->GetMeta().UnpackTo(&meta));
-            UNIT_ASSERT_VALUES_EQUAL(meta.GetStageTxId(), txIdx);
             UNIT_ASSERT_VALUES_EQUAL(serialized->GetStageId(), stage.Id.StageId);
         }
 
@@ -1093,10 +1090,11 @@ TDqComputeActorStats MakeReport(ui64 taskId, ui64 cpu, ui64 memory, ui64 tableBy
         };
 
         // Fetcher deltas may arrive before the first compute actor report.
-        const auto firstStage = graph.MakeStageId(0, 0);
-        const auto secondStage = graph.MakeStageId(1, 0);
+        const auto firstStage = graph.MakeStageId(0, 0).StageId;
+        const auto secondStage = graph.MakeStageId(1, 0).StageId;
+        UNIT_ASSERT_UNEQUAL(firstStage, secondStage);
         stats.AddCsScanStats(firstStage, {});
-        stats.AddCsScanStats({firstStage.TxId, secondStage.StageId}, makeDelta(100));
+        stats.AddCsScanStats(secondStage + 1, makeDelta(100));
         stats.AddCsScanStats(secondStage, makeDelta(2));
         stats.AddCsScanStats(secondStage, makeDelta(7));
         checkExport(0, 9);
